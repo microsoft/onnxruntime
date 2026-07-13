@@ -507,6 +507,17 @@ void GetMLComputeUnitsForSelection(gsl::span<const OrtHardwareDevice* const> dev
                                    const char* requested_compute_units, std::string& compute_units) {
   EpFactoryInternal factory{std::make_unique<CoreMLEpFactory>()};
 
+  InlinedVector<OrtEpDevice, 3> ep_devices;
+  InlinedVector<const OrtEpDevice*, 3> selected_ep_devices;
+  // Reserve capacity in ep_devices to keep the pointers in selected_ep_devices
+  // valid as devices are added.
+  ep_devices.reserve(devices.size());
+  selected_ep_devices.reserve(devices.size());
+  for (const OrtHardwareDevice* device : devices) {
+    ep_devices.emplace_back().device = device;
+    selected_ep_devices.push_back(&ep_devices.back());
+  }
+
   OrtSessionOptions session_options{};
   if (requested_compute_units != nullptr) {
     const std::string key = OrtSessionOptions::GetProviderOptionPrefix(kCoreMLExecutionProvider) +
@@ -515,7 +526,7 @@ void GetMLComputeUnitsForSelection(gsl::span<const OrtHardwareDevice* const> dev
   }
 
   std::unique_ptr<IExecutionProvider> ep;
-  ASSERT_ORTSTATUS_OK(factory.CreateIExecutionProvider(devices.data(), nullptr, devices.size(), &session_options,
+  ASSERT_ORTSTATUS_OK(factory.CreateIExecutionProvider(selected_ep_devices, &session_options,
                                                        logging::LoggingManager::DefaultLogger().ToExternal(), &ep));
   ASSERT_NE(ep, nullptr);
 

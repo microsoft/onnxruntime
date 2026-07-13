@@ -1065,8 +1065,7 @@ TEST(ModelPackageTest, LoadModelPackageAndRunInference_PreferCpu) {
 // before the ORT CPU EP. The package has no variant for the plugin EP, so variant selection continues to the
 // ORT CPU EP.
 // The variant includes provider options, so the default CreateSession path requires the ORT CPU EP's OrtEpDevice.
-// ORT saves the device selected by the policy. No OrtEpDevice instances are passed to the CPU provider,
-// so its GetEpDevices returns an empty list.
+// The built-in CPU EP reports the selected OrtEpDevice through GetEpDevices().
 TEST(ModelPackageTest, VariantSelection_FallsBackToOrtCpuEpVariant) {
   const auto package_root = std::filesystem::temp_directory_path() / "ort_mp_ort_cpu_fallback";
   auto variant = MakeVariant("cpu_variant", kCpuExecutionProvider, "cpu");
@@ -1398,6 +1397,38 @@ TEST(ModelPackageTest, CreateSession_CreatesEpForVariantDeviceType) {
       EXPECT_EQ(observations->created, 2u);
     }
   }
+
+  std::error_code ec;
+  std::filesystem::remove_all(package_root, ec);
+}
+
+// Verify that calling CreateSession without session options passes the variant's
+// device_id option to the built-in CPU EP factory. The EP is added with
+// SessionOptionsAppendExecutionProvider_V2 so ORT can capture its OrtEpDevice.
+TEST(ModelPackageTest, CreateSession_AppliesProviderOptionsToV2InternalEp) {
+  const auto package_root = std::filesystem::temp_directory_path() / "ort_mp_v2_internal_ep";
+  auto variant = MakeVariant("cpu_variant", kCpuExecutionProvider, "cpu");
+  variant.provider_options = std::unordered_map<std::string, std::string>{{"device_id", "1"}};
+  BuildPackage(package_root, "model_1", {variant});
+
+  const OrtEpDevice* cpu_ep = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Utils::GetEp(*ort_env, kCpuExecutionProvider, cpu_ep));
+  ASSERT_NE(cpu_ep, nullptr) << "The ORT CPU EP did not publish an OrtEpDevice.";
+  Ort::SessionOptions selection_options;
+  const std::unordered_map<std::string, std::string> ep_options;
+  selection_options.AppendExecutionProvider_V2(*ort_env, {Ort::ConstEpDevice{cpu_ep}}, ep_options);
+  auto observations = std::make_shared<ProviderObservations>();
+  auto& cpu_factory = static_cast<OrtSessionOptions*>(selection_options)->provider_factories.back();
+  cpu_factory = std::make_shared<RecordingProviderFactory>(kCpuExecutionProvider, observations, cpu_factory);
+  auto component = SelectPackageComponent(package_root, "model_1", selection_options);
+  ASSERT_EQ(component.GetSelectedVariantName(), "cpu_variant");
+
+  Ort::Session session = component.CreateSession(*ort_env);
+  EXPECT_EQ(GetInputEpName(session), kCpuExecutionProvider);
+  const std::string key = OrtSessionOptions::GetProviderOptionPrefix(kCpuExecutionProvider) + "device_id";
+  ASSERT_EQ(observations->config.count(key), 1u);
+  EXPECT_EQ(observations->config.at(key), "1");
+  ASSERT_NO_FATAL_FAILURE(CheckSquareModel(session));
 
   std::error_code ec;
   std::filesystem::remove_all(package_root, ec);
