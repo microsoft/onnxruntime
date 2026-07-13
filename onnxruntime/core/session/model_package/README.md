@@ -79,16 +79,19 @@ variant can carry per-consumer payloads side by side.
 
 ## Variant selection
 
-`ModelPackageOptions(env, session_options)` records the EPs in priority
-order and saves their device information and metadata. When a policy
-selects the EPs, ORT records the selected devices and the factory used
-to create each EP. For explicitly added EPs, device information comes
-from the provider's `GetEpDevices()`, which currently returns devices
-only for plugin EPs. ORT saves the provider factories from the session
-options so it can create legacy EPs again. Some saved factories depend on
-the original session options. For example, the XNNPACK factory reads those
-options when creating an EP. Do not release those session options until all
-sessions using the saved factories have been created.
+ModelPackageOptions(env, session_options) records EPs in priority order.
+For EPs added with OrtApi::SessionOptionsAppendExecutionProvider_V2 or
+selected by a policy, ORT copies the OrtEpDevice pointers returned by
+GetEpDevices() and keeps a pointer to the associated OrtEpFactory for
+compatibility checks. ORT does not capture OrtEpDevice pointers for EPs
+added with OrtApi::SessionOptionsAppendExecutionProvider or a
+provider-specific append function.
+
+ORT keeps the provider factories for explicitly added EPs so it can
+reuse them when creating sessions. Some factories hold a pointer to the
+original session options. For example, the XNNPACK EP reads those
+options during construction. Keep those options valid until all sessions
+using those factories have been created.
 
 When EPs are added explicitly, only EPs created by the provider factories
 in the session options are recorded. Adding the built-in CPU EP as "CPU"
@@ -204,7 +207,8 @@ options are not copied on the default path. To use TensorRT plugin
 domains, for example, pass session options containing those domains. On
 the default path, non-empty package provider_options cause an error if no
 OrtEpDevice instances were captured for the selected EP. Devices are
-captured for the built-in CPU EP only when it is selected by a policy.
+captured for the built-in CPU EP only when it is added with
+SessionOptionsAppendExecutionProvider_V2 or selected by a policy.
 
 When the caller supplies no EP factories, ORT adds only the EP selected for
 the variant, apart from the usual built-in CPU EP fallback. CreateSession

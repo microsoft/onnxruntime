@@ -172,4 +172,21 @@ TEST_F(OptionalProviderProbeTest, RetainedPluginProbeCanRetryWithoutLeakingRefer
   EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_LIFETIME_EVENTS"), "_LU");
 }
 
+// Verify that ProviderLibrary opens the library at the original path
+// after the caller overwrites the input string in place.
+TEST_F(OptionalProviderProbeTest, ProviderLibraryKeepsItsOwnCopyOfThePath) {
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_shared_LIBRARY, shared_path_));
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_plugin_LIBRARY, plugin_path_));
+  const ScopedEnvironmentVariables events{EnvVarMap{{"ORT_TEST_PLUGIN_LIFETIME_EVENTS", "_"}}};
+  PathString path = plugin_path_.native();
+  ProviderLibrary library{path.c_str(), true, ProviderLibraryPathType::Absolute};
+  auto unload = gsl::finally([&]() { library.Unload(); });
+  for (auto& ch : path) {
+    ch = ORT_TSTR('x');
+  }
+
+  EXPECT_FALSE(library.Load(true).IsOK());
+  EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_LIFETIME_EVENTS"), "_L");
+}
+
 }  // namespace onnxruntime::test

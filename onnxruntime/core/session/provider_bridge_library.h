@@ -4,6 +4,7 @@
 #pragma once
 
 #include <mutex>
+#include "core/common/path_string.h"
 #include "core/session/onnxruntime_c_api.h"
 
 namespace onnxruntime {
@@ -26,7 +27,9 @@ struct ProviderLibrary {
 
  private:
   std::mutex mutex_;
-  const ORTCHAR_T* const filename_;
+  // Keep a copy of the path so Load() can use it after the input string is destroyed,
+  // including when reloading after Unload().
+  const PathString filename_;
   bool unload_;
   const bool absolute_;
   bool initialized_{};
