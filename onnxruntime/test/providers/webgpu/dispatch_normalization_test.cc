@@ -430,6 +430,68 @@ class WebGpuDispatchExecutionTest : public ::testing::Test {
   std::unique_ptr<IExecutionProvider> ep_;
 };
 
+// Exercise the common dispatch gate without an OpKernelContext. A shader input
+// with a backing view must read its offset from uniforms.
+class BindingBudgetProgram final : public Program<BindingBudgetProgram> {
+ public:
+  explicit BindingBudgetProgram(size_t views) : Program{"BindingBudgetProbe"}, views_{views} {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    size_t views = 0;
+    auto& body = shader.MainFunctionBody();
+    body << "if (global_idx > 0u) { return; }\nvar sum = 0.0;\n";
+    for (size_t i = 0; i < Inputs().size(); ++i) {
+      const auto& input = shader.AddInput("arg" + std::to_string(i), ShaderUsage::None);
+      const auto read = input.GetByOffset("0u");
+      if (read.find("uniforms.") != std::string::npos) ++views;
+      body << "sum += " << read << ";\n";
+    }
+    ORT_RETURN_IF_NOT(views == views_, "Expected ", views_, " input views, got ", views);
+    const auto& output = shader.AddOutput("result", ShaderUsage::None);
+    body << output.SetByOffset("0u", "sum") << ";\n";
+    return Status::OK();
+  }
+
+ private:
+  size_t views_;
+};
+
+TEST_F(WebGpuDispatchExecutionTest, StorageBindingBudget) {
+  const auto limit = WebGpuContextFactory::GetContext(Ep().GetDeviceId()).DeviceLimits().maxStorageBuffersPerShaderStage;
+  std::vector<float> data{3.f}, result{0.f};
+  auto source = CreateStorageBuffer(Ep(), data);
+  auto destination = CreateStorageBuffer(Ep(), result);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor input(DataTypeImpl::GetType<float>(), TensorShape{1}, source.Get(), info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{1}, destination.Get(), info);
+  for (const auto count : {limit - 1, limit, limit + 1}) {
+    SCOPED_TRACE(count);
+    BindingBudgetProgram program{count < limit ? 0u : count - limit + 2u};
+    for (uint32_t i = 0; i < count; ++i) {
+      program.AddInput(ProgramInput::Packable({&input, ProgramTensorMetadataDependency::Type}));
+    }
+    program.AddOutput({&output, ProgramTensorMetadataDependency::None}).SetDispatchGroupSize(1);
+    ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, destination.Get(), result));
+    EXPECT_EQ(result.front(), 3.f * count);
+    for (const auto& original : program.Inputs()) {
+      EXPECT_EQ(original.tensor, &input);
+      EXPECT_FALSE(original.is_buffer_view);
+    }
+  }
+  for (uint32_t eligible : {0u, 2u}) {
+    BindingBudgetProgram program{0};
+    for (uint32_t i = 0; i < limit + 1; ++i) {
+      if (i < eligible) {
+        program.AddInput(ProgramInput::Packable({&input, ProgramTensorMetadataDependency::Type}));
+      } else {
+        program.AddInput({&input, ProgramTensorMetadataDependency::Type});
+      }
+    }
+    program.AddOutput({&output, ProgramTensorMetadataDependency::None}).SetDispatchGroupSize(1);
+    ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(RunProgramForStatus(Ep(), program), "after eligible input packing");
+  }
+}
+
 TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {
   constexpr uint32_t M = 4;
   constexpr uint32_t N = 64;

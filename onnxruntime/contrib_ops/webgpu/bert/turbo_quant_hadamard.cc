@@ -246,8 +246,8 @@ Status TurboQuantApplyRotaryAndCopyToQuantizedKVCache(onnxruntime::webgpu::Compu
 
   program.AddInput({packedQKV, ProgramTensorMetadataDependency::TypeAndRank});
   program.AddInputs({
-      {cos_cache, ProgramTensorMetadataDependency::TypeAndRank},
-      {sin_cache, ProgramTensorMetadataDependency::Rank},
+      ProgramInput::Packable({cos_cache, ProgramTensorMetadataDependency::TypeAndRank}),
+      ProgramInput::Packable({sin_cache, ProgramTensorMetadataDependency::Rank}),
   });
 
   if (use_seqlen_k) {

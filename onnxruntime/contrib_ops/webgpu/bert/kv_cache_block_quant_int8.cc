@@ -234,8 +234,8 @@ Status BlockQuantInt8ApplyRotaryAndCopyToKvCache(
       multi_rotary_cache_concat_offset};
   program.AddInput({packedQKV, ProgramTensorMetadataDependency::TypeAndRank});
   program.AddInputs({
-      {cos_cache, ProgramTensorMetadataDependency::TypeAndRank},
-      {sin_cache, ProgramTensorMetadataDependency::Rank},
+      ProgramInput::Packable({cos_cache, ProgramTensorMetadataDependency::TypeAndRank}),
+      ProgramInput::Packable({sin_cache, ProgramTensorMetadataDependency::Rank}),
   });
   if (use_seqlen_k) {
     program.AddInput({seqlen_k, ProgramTensorMetadataDependency::None});

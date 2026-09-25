@@ -242,6 +242,13 @@ struct ProgramInput {
                                  uint32_t offset_in_elements,
                                  int component = 1);
 
+  // Only mark read-only inputs whose shader supports storage views and arbitrary element offsets.
+  // Existing views and the indirect dispatch buffer retain their original bindings.
+  static ProgramInput Packable(ProgramInput input) {
+    input.can_pack = true;
+    return input;
+  }
+
   const Tensor* tensor;
   ProgramTensorMetadataDependency dependency;
   ProgramVariableDataType var_type;
@@ -249,6 +256,7 @@ struct ProgramInput {
   TensorShape override_shape;
   bool is_buffer_view{false};
   uint32_t buffer_offset_in_elements{0};
+  bool can_pack{false};
 };
 
 struct ProgramOutput {
@@ -440,12 +448,11 @@ class ProgramBase {
   std::vector<ProgramOverridableConstantValue> overridable_constants_;
 
   friend class details::ProgramWrapper;
+  friend class ComputeContextBase;
 };
 
 namespace details {
-// class ProgramWrapper is for accessing private constructor of ProgramBase.
-// only ProgramWrapper can access the constructor of ProgramBase because ProgramWrapper is the only friend class of
-// ProgramBase. This design is used to prevent direct instantiation or inheritance from ProgramBase.
+// ProgramWrapper provides derived programs access to the private ProgramBase constructor.
 class ProgramWrapper : public ProgramBase {
  protected:
   template <typename... Args>

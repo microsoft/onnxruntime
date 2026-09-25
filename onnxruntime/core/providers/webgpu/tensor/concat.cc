@@ -161,14 +161,26 @@ Status Concat::ComputeInternal(ComputeContext& context) const {
   }
 
   const uint32_t output_elements = onnxruntime::narrow<uint32_t>(out_shape.Size() / components);
-  const uint32_t max_inputs_per_concat = context.DeviceLimits().maxStorageBuffersPerShaderStage - 1;
+  // Like Split, reserve all segments of the common tensor in every batch.
+  const auto& limits = context.DeviceLimits();
+  const auto binding_count = [&limits](const Tensor& tensor) {
+    return GetStorageBufferSegmentCount(tensor.SizeInBytes(), limits.maxStorageBufferBindingSize);
+  };
+  const uint64_t output_bindings = binding_count(*prepare.output_tensor);
   uint32_t group_start = 0;
   for (size_t first = 0; first < inputs.size();) {
-    const size_t count = std::min<size_t>(max_inputs_per_concat, inputs.size() - first);
+    uint64_t bindings = output_bindings;
+    size_t count = 0;
     uint32_t group_elements = 0;
-    for (size_t i = 0; i < count; ++i) {
-      group_elements += segment_sizes[first + i];
+    for (; first + count < inputs.size(); ++count) {
+      const auto input_bindings = binding_count(*inputs[first + count]);
+      if (bindings + input_bindings > limits.maxStorageBuffersPerShaderStage) break;
+      bindings += input_bindings;
+      group_elements += segment_sizes[first + count];
     }
+    ORT_RETURN_IF(count == 0, "Concat input and output need ", binding_count(*inputs[first]), " + ",
+                  output_bindings, " storage buffer bindings, exceeding maxStorageBuffersPerShaderStage (",
+                  limits.maxStorageBuffersPerShaderStage, ").");
     const uint32_t output_size = outer_count * group_elements;
 
     ConcatProgram program{is_int64};

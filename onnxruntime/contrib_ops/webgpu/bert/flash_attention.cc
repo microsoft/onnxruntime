@@ -2546,8 +2546,8 @@ Status RunSplitPackedQKVWithRotaryEmbeddingAndCopyKV(onnxruntime::webgpu::Comput
       .AddInput({packedQKV, ProgramTensorMetadataDependency::TypeAndRank, components})
       .AddInputs({
           {seqlen_k, ProgramTensorMetadataDependency::TypeAndRank},
-          {cos_cache, ProgramTensorMetadataDependency::TypeAndRank, components},
-          {sin_cache, ProgramTensorMetadataDependency::Rank, components},
+          ProgramInput::Packable({cos_cache, ProgramTensorMetadataDependency::TypeAndRank, components}),
+          ProgramInput::Packable({sin_cache, ProgramTensorMetadataDependency::Rank, components}),
       });
   if (prepare_indirect_dispatch) {
     program.AddInput({total_seqlen, ProgramTensorMetadataDependency::None});

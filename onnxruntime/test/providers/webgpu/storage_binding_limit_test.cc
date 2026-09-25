@@ -1,0 +1,548 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "gtest/gtest.h"
+#include "core/providers/webgpu/webgpu_context.h"
+#include "core/providers/webgpu/webgpu_provider_factory_creator.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
+#include "core/session/inference_session.h"
+#include "core/session/IOBinding.h"
+#include "test/util/include/test_environment.h"
+#include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
+
+namespace onnxruntime::test {
+namespace {
+
+class StorageBindingOpTester : public OpTester {
+ public:
+  using OpTester::GetInputData;
+  using OpTester::OpTester;
+  void MarkExecuted() { SetTestFunctionCalled(); }
+};
+
+// Use an actual eight-binding device even on GPUs whose adapter supports more.
+class WebGpuStorageBindingTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    auto bootstrap = DefaultWebGpuExecutionProvider();
+    ASSERT_NE(bootstrap, nullptr);
+    const auto& bootstrap_context = webgpu::WebGpuContextFactory::GetContext(0);
+    instance_ = bootstrap_context.Instance();
+    wgpu::RequestAdapterOptions request;
+    request.backendType = bootstrap_context.AdapterInfo().backendType;
+    wgpu::Adapter adapter;
+    auto adapter_future = instance_.RequestAdapter(
+        &request, wgpu::CallbackMode::WaitAnyOnly,
+        [](wgpu::RequestAdapterStatus status, wgpu::Adapter value, wgpu::StringView, wgpu::Adapter* result) {
+          if (status == wgpu::RequestAdapterStatus::Success) *result = std::move(value);
+        },
+        &adapter);
+    ASSERT_EQ(instance_.WaitAny(adapter_future, UINT64_MAX), wgpu::WaitStatus::Success);
+    ASSERT_NE(adapter, nullptr);
+    wgpu::Limits limits;
+    ASSERT_EQ(adapter.GetLimits(&limits), wgpu::Status::Success);
+    limits.maxStorageBuffersPerShaderStage = 8;
+    std::vector<wgpu::FeatureName> features{wgpu::FeatureName::ImplicitDeviceSynchronization};
+    for (auto feature : {wgpu::FeatureName::ShaderF16, wgpu::FeatureName::Subgroups,
+                         wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix}) {
+      if (adapter.HasFeature(feature)) features.push_back(feature);
+    }
+    wgpu::DeviceDescriptor descriptor;
+    descriptor.requiredLimits = &limits;
+    descriptor.requiredFeatures = features.data();
+    descriptor.requiredFeatureCount = features.size();
+    auto device_future = adapter.RequestDevice(
+        &descriptor, wgpu::CallbackMode::WaitAnyOnly,
+        [](wgpu::RequestDeviceStatus status, wgpu::Device value, wgpu::StringView, wgpu::Device* result) {
+          if (status == wgpu::RequestDeviceStatus::Success) *result = std::move(value);
+        },
+        &device_);
+    ASSERT_EQ(instance_.WaitAny(device_future, UINT64_MAX), wgpu::WaitStatus::Success);
+    ASSERT_NE(device_, nullptr);
+  }
+
+  std::unique_ptr<IExecutionProvider> CreateEp(const ConfigOptions& extra_options = {}, uint64_t max_binding_size = 0) {
+    ConfigOptions options = extra_options;
+    using namespace webgpu::options;
+    ORT_THROW_IF_ERROR(options.AddConfigEntry(kDeviceId, "32757"));
+    ORT_THROW_IF_ERROR(options.AddConfigEntry(kWebGpuInstance, std::to_string(reinterpret_cast<uintptr_t>(instance_.Get())).c_str()));
+    ORT_THROW_IF_ERROR(options.AddConfigEntry(kWebGpuDevice, std::to_string(reinterpret_cast<uintptr_t>(device_.Get())).c_str()));
+    ORT_THROW_IF_ERROR(options.AddConfigEntry(kPreserveDevice, "0"));
+    WebGpuExecutionProviderTestOptions test_options;
+    test_options.max_storage_buffer_binding_size = max_binding_size;
+    auto ep = max_binding_size == 0
+                  ? WebGpuProviderFactoryCreator::Create(options)->CreateProvider()
+                  : WebGpuProviderFactoryCreator::CreateForTesting(options, test_options)->CreateProvider();
+    ORT_ENFORCE(webgpu::WebGpuContextFactory::GetContext(32757).DeviceLimits().maxStorageBuffersPerShaderStage == 8);
+    return ep;
+  }
+
+  void Run(OpTester& test, const ConfigOptions& extra_options = {}, uint64_t max_binding_size = 0) {
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(CreateEp(extra_options, max_binding_size));
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+
+  void RunCapturedPackedGqa(StorageBindingOpTester& test, const ConfigOptions& options, int bits) {
+    test.MarkExecuted();
+    auto& model = test.BuildModel();
+    ASSERT_STATUS_OK(model.MainGraph().Resolve());
+    const std::string bytes = model.ToProto().SerializeAsString();
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    InferenceSession session(session_options, GetEnvironment());
+    auto provider = CreateEp(options);
+    auto* ep = provider.get();
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+    ASSERT_STATUS_OK(session.Load(bytes.data(), static_cast<int>(bytes.size())));
+    ASSERT_STATUS_OK(session.Initialize());
+    OrtMemoryInfo gpu_info(WEBGPU_BUFFER, OrtDeviceAllocator,
+                           ep->GetDevice());
+    auto allocator = session.GetAllocator(gpu_info);
+    ASSERT_NE(allocator, nullptr);
+    auto cpu_allocator = std::make_shared<CPUAllocator>();
+    auto transfer = ep->GetDataTransfer();
+    std::unique_ptr<IOBinding> binding;
+    ASSERT_STATUS_OK(session.NewIOBinding(&binding));
+    InlinedHashMap<std::string, OrtValue> inputs;
+    for (const auto& input : test.GetInputData()) {
+      if (!input.def.Exists()) continue;
+      const auto& cpu = input.data.Get<Tensor>();
+      Tensor gpu(cpu.DataType(), cpu.Shape(), allocator);
+      ASSERT_STATUS_OK(transfer->CopyTensor(cpu, gpu));
+      OrtValue value;
+      Tensor::InitOrtValue(std::move(gpu), value);
+      inputs.emplace(input.def.Name(), value);
+      ASSERT_STATUS_OK(binding->BindInput(input.def.Name(), value));
+    }
+    OrtValue output;
+    Tensor::InitOrtValue(Tensor(DataTypeImpl::GetType<float>(), TensorShape{1, 1, 32}, allocator), output);
+    ASSERT_STATUS_OK(binding->BindOutput("output", output));
+    ASSERT_STATUS_OK(binding->BindOutput("present_key", inputs.at("past_key")));
+    ASSERT_STATUS_OK(binding->BindOutput("present_value", inputs.at("past_value")));
+    float initial_key_scale = 0.f;
+    for (int run = 0; run < 3; ++run) {
+      if (run == 2) {
+        // Changing caches on replay proves that the packing copies are captured,
+        // rather than accidentally reusing data left by the warmup/capture runs.
+        for (auto& input : test.GetInputData()) {
+          if (input.def.Name() != "cos_cache" && input.def.Name() != "query") continue;
+          auto& cpu = *input.data.GetMutable<Tensor>();
+          if (input.def.Name() == "cos_cache") {
+            std::fill_n(cpu.MutableData<float>(), cpu.Shape().Size(), 2.f);
+          } else {
+            std::fill_n(cpu.MutableData<float>() + 48, 16, 0.f);
+            cpu.MutableData<float>()[48] = 3.f;
+          }
+          ASSERT_STATUS_OK(transfer->CopyTensor(cpu, *inputs.at(input.def.Name()).GetMutable<Tensor>()));
+        }
+      }
+      ASSERT_STATUS_OK(binding->SynchronizeInputs());
+      ASSERT_STATUS_OK(session.Run(RunOptions{}, *binding));
+      Tensor result(DataTypeImpl::GetType<float>(), output.Get<Tensor>().Shape(), cpu_allocator);
+      ASSERT_STATUS_OK(transfer->CopyTensor(output.Get<Tensor>(), result));
+      for (int i = 0; i < 32; ++i) {
+        // A 16-element impulse transforms to unit coordinates 1/4. Q4 snaps
+        // those to its outer centroid 0.2377; the inverse transform scales by 4.
+        const float quantized_impulse_factor = bits == 4 ? 4.f * .2377f : 1.f;
+        const float expected = i % 16 == 0 ? (run == 2 ? 3.f : 2.f) * quantized_impulse_factor : 0.f;
+        EXPECT_NEAR(result.Data<float>()[i], expected, 1e-4f);
+      }
+      const auto& key = inputs.at("past_key").Get<Tensor>();
+      Tensor key_copy(key.DataType(), key.Shape(), cpu_allocator);
+      ASSERT_STATUS_OK(transfer->CopyTensor(key, key_copy));
+      if (bits == 0) {
+        for (int i = 0; i < 16; ++i) EXPECT_NEAR(key_copy.Data<float>()[i], run == 2 ? 2.f : 1.f, 1e-5f);
+      } else {
+        // Each quantized row starts with an fp32 scale. Doubling cosine must
+        // double that scale on replay, exercising the captured packing copy.
+        const float scale = key_copy.Data<float>()[0];
+        ASSERT_GT(scale, 0.f);
+        if (run == 0) initial_key_scale = scale;
+        EXPECT_NEAR(scale, initial_key_scale * (run == 2 ? 2.f : 1.f), initial_key_scale * 1e-4f);
+      }
+    }
+    EXPECT_TRUE(ep->IsGraphCaptured(0));
+  }
+
+  bool HasFP16() const { return device_.HasFeature(wgpu::FeatureName::ShaderF16); }
+
+ private:
+  wgpu::Instance instance_;
+  wgpu::Device device_;
+};
+
+TEST_F(WebGpuStorageBindingTest, EinsumManyInputs) {
+  for (int count : {7, 8, 9, 17, 33}) {
+    SCOPED_TRACE(count);
+    OpTester test("Einsum", 12);
+    std::string equation;
+    for (int i = 0; i < count; ++i) {
+      if (i) equation += ',';
+      equation += 'i';
+      test.AddInput<float>(("X" + std::to_string(i)).c_str(), {3}, {1.f, 2.f, .5f});
+    }
+    test.AddAttribute("equation", equation + "->i");
+    test.AddOutput<float>("Y", {3}, {1.f, std::ldexp(1.f, count), std::ldexp(1.f, -count)});
+    Run(test);
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, EinsumOddFP16AndScalarReduction) {
+  if (!HasFP16()) GTEST_SKIP() << "shader-f16 is unavailable";
+  for (int size : {3, 5}) {
+    for (bool reduce : {false, true}) {
+      OpTester test("Einsum", 12);
+      std::string equation;
+      for (int i = 0; i < 9; ++i) {
+        if (i) equation += ',';
+        equation += 'i';
+        test.AddInput<MLFloat16>(("X" + std::to_string(i)).c_str(), {size}, std::vector<MLFloat16>(size, MLFloat16(1.f)));
+      }
+      test.AddAttribute("equation", equation + (reduce ? "->" : "->i"));
+      test.AddOutput<MLFloat16>("Y", reduce ? std::vector<int64_t>{} : std::vector<int64_t>{size},
+                                std::vector<MLFloat16>(reduce ? 1 : size, MLFloat16(reduce ? static_cast<float>(size) : 1.f)));
+      Run(test);
+    }
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, SplitManyOutputs) {
+  for (int count : {7, 8, 9, 17, 33}) {
+    for (int inner : {3, 4}) {
+      for (bool include_empty : {false, true}) {
+        SCOPED_TRACE(testing::Message() << count << " outputs, inner=" << inner);
+        std::vector<int64_t> sizes;
+        for (int i = 0; i < count; ++i) sizes.push_back(i % 4 + (include_empty ? 0 : 1));
+        const int64_t total = std::accumulate(sizes.begin(), sizes.end(), int64_t{0});
+        std::vector<float> input(2 * total * inner);
+        std::iota(input.begin(), input.end(), 1.f);
+        OpTester test("Split", 13);
+        test.AddAttribute<int64_t>("axis", -2);
+        test.AddInput<float>("X", {2, total, inner}, input);
+        test.AddInput<int64_t>("split", {count}, sizes, true);
+        int64_t offset = 0;
+        for (int i = 0; i < count; ++i) {
+          std::vector<float> expected;
+          for (int outer = 0; outer < 2; ++outer) {
+            const auto begin = input.begin() + (outer * total + offset) * inner;
+            expected.insert(expected.end(), begin, begin + sizes[i] * inner);
+          }
+          test.AddOutput<float>(("Y" + std::to_string(i)).c_str(), {2, sizes[i], inner}, expected);
+          offset += sizes[i];
+        }
+        Run(test);
+      }
+    }
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, ConcatManyInputsAndEmptyInputs) {
+  for (bool empty_prefix : {false, true}) {
+    OpTester test("Concat", 13);
+    test.AddAttribute<int64_t>("axis", 1);
+    std::vector<float> expected;
+    for (int outer = 0; outer < 2; ++outer) {
+      for (int i = 0; i < 17; ++i) expected.insert(expected.end(), 3, static_cast<float>(i + outer));
+    }
+    if (empty_prefix) {
+      for (int i = 0; i < 9; ++i) test.AddInput<float>(("empty" + std::to_string(i)).c_str(), {2, 0, 3}, {});
+    }
+    for (int i = 0; i < 17; ++i) {
+      const float value = static_cast<float>(i);
+      test.AddInput<float>(("X" + std::to_string(i)).c_str(), {2, 1, 3}, {value, value, value, value + 1, value + 1, value + 1});
+    }
+    test.AddOutput<float>("Y", {2, 17, 3}, expected);
+    Run(test);
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, VariadicMinMaxManyInputs) {
+  for (const char* op : {"Min", "Max"}) {
+    OpTester test(op, 13);
+    for (int i = 0; i < 17; ++i) test.AddInput<float>(("X" + std::to_string(i)).c_str(), {2}, {static_cast<float>(i), static_cast<float>(-i)});
+    test.AddOutput<float>("Y", {2}, std::string_view(op) == "Max" ? std::vector<float>{16, 0} : std::vector<float>{0, -16});
+    Run(test);
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, GRUAllOptionalInputs) {
+  for (int64_t linear : {0, 1}) {
+    std::vector<float> state{.25f, -.5f}, output;
+    const std::vector<float> x{1, 2, 3, 4};
+    for (int t = 0; t < 2; ++t) {
+      for (int b = 0; b < 2; ++b) {
+        if (t >= 2 - b) {
+          output.push_back(0);
+          continue;
+        }
+        const float candidate = std::tanh(x[t * 2 + b] + .25f * state[b] + (linear ? .2f : .3f));
+        state[b] = .5f * (state[b] + candidate);
+        output.push_back(state[b]);
+      }
+    }
+    OpTester test("GRU", 14);
+    test.AddAttribute<int64_t>("hidden_size", 1);
+    test.AddAttribute("linear_before_reset", linear);
+    test.AddInput<float>("X", {2, 2, 1}, x);
+    test.AddInput<float>("W", {1, 3, 1}, {0, 0, 1}, true);
+    test.AddInput<float>("R", {1, 3, 1}, {0, 0, .5f}, true);
+    test.AddInput<float>("B", {1, 6}, {0, 0, .1f, 0, 0, .2f}, true);
+    test.AddInput<int32_t>("sequence_lens", {2}, {2, 1});
+    test.AddInput<float>("initial_h", {1, 2, 1}, {.25f, -.5f});
+    test.AddOutput<float>("Y", {2, 1, 2, 1}, output);
+    test.AddOutput<float>("Y_h", {1, 2, 1}, state);
+    Run(test);
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, LSTMAllOptionalInputs) {
+  OpTester test("LSTM", 14);
+  test.AddAttribute<int64_t>("hidden_size", 1);
+  test.AddInput<float>("X", {2, 2, 1}, {1, 2, 3, 4});
+  test.AddInput<float>("W", {1, 4, 1}, std::vector<float>(4, 0), true);
+  test.AddInput<float>("R", {1, 4, 1}, std::vector<float>(4, 0), true);
+  test.AddInput<float>("B", {1, 8}, std::vector<float>(8, 0), true);
+  test.AddInput<int32_t>("sequence_lens", {2}, {2, 1});
+  test.AddInput<float>("initial_h", {1, 2, 1}, {0, 0});
+  test.AddInput<float>("initial_c", {1, 2, 1}, {2, 4});
+  test.AddInput<float>("P", {1, 3}, {0, 0, 0}, true);
+  test.AddOutput<float>("Y", {2, 1, 2, 1}, {.5f * std::tanh(1.f), .5f * std::tanh(2.f), .5f * std::tanh(.5f), 0});
+  test.AddOutput<float>("Y_h", {1, 2, 1}, {.5f * std::tanh(.5f), .5f * std::tanh(2.f)});
+  test.AddOutput<float>("Y_c", {1, 2, 1}, {.5f, 2});
+  Run(test);
+}
+
+TEST_F(WebGpuStorageBindingTest, StepwiseRecurrentStates) {
+  // The full f32 projection exceeds one 256-byte segment. Each individual
+  // state, input and output fits, forcing the stepwise kernels.
+  constexpr int steps = 24;
+  for (bool lstm : {false, true}) {
+    const int gates = lstm ? 4 : 3;
+    OpTester test(lstm ? "LSTM" : "GRU", 14);
+    test.AddAttribute<int64_t>("hidden_size", 1);
+    test.AddInput<float>("X", {steps, 1, 1}, std::vector<float>(steps, 1.f));
+    test.AddInput<float>("W", {1, gates, 1}, std::vector<float>(gates, 0.f));
+    test.AddInput<float>("R", {1, gates, 1}, std::vector<float>(gates, 0.f));
+    test.AddInput<float>("B", {1, gates * 2}, std::vector<float>(gates * 2, 0.f));
+    test.AddInput<int32_t>("sequence_lens", {1}, {steps});
+    test.AddInput<float>("initial_h", {1, 1, 1}, {1.f});
+    if (lstm) {
+      test.AddInput<float>("initial_c", {1, 1, 1}, {1.f});
+      test.AddInput<float>("P", {1, 3}, {0.f, 0.f, 0.f});
+    }
+    std::vector<float> expected;
+    float state = 1.f;
+    for (int i = 0; i < steps; ++i) {
+      state *= 0.5f;
+      expected.push_back(lstm ? 0.5f * std::tanh(state) : state);
+    }
+    test.AddOutput<float>("Y", {steps, 1, 1, 1}, expected);
+    test.AddOutput<float>("Y_h", {1, 1, 1}, {expected.back()});
+    if (lstm) test.AddOutput<float>("Y_c", {1, 1, 1}, {state});
+    Run(test, {}, 256);
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, StepwiseLstmWithSegmentedSequence) {
+  // X and Y each need two segments. Packing the two states alone cannot
+  // reduce ten bindings to eight, so the cell must write Y separately.
+  OpTester test("LSTM", 14);
+  test.AddAttribute<int64_t>("hidden_size", 1);
+  test.AddInput<float>("X", {3, 22, 1}, std::vector<float>(66, 1.f));
+  test.AddInput<float>("W", {1, 4, 1}, {0, 0, 0, 1});
+  test.AddInput<float>("R", {1, 4, 1}, {0, 0, 0, 0});
+  std::vector<float> expected;
+  float cell = 0.f;
+  for (int t = 0; t < 3; ++t) {
+    cell = .5f * (cell + std::tanh(1.f));
+    expected.insert(expected.end(), 22, .5f * std::tanh(cell));
+  }
+  test.AddOutput<float>("Y", {3, 1, 22, 1}, expected);
+  Run(test, {}, 256);
+}
+
+TEST_F(WebGpuStorageBindingTest, EinsumPackedViewsAcrossStorageSegments) {
+  OpTester test("Einsum", 12);
+  std::string equation;
+  for (int i = 0; i < 33; ++i) {
+    if (i) equation += ',';
+    equation += 'i';
+    test.AddInput<float>(("X" + std::to_string(i)).c_str(), {3}, {1.f, 1.f, 1.f});
+  }
+  test.AddAttribute("equation", equation + "->i");
+  test.AddOutput<float>("Y", {3}, {1.f, 1.f, 1.f});
+  Run(test, {}, 256);
+}
+
+TEST_F(WebGpuStorageBindingTest, ConcatAndSplitCountStorageSegments) {
+  std::vector<float> values(320);
+  std::iota(values.begin(), values.end(), 1.f);
+  for (bool split : {false, true}) {
+    OpTester test(split ? "Split" : "Concat", 13);
+    test.AddAttribute<int64_t>("axis", 0);
+    if (split) {
+      test.AddInput<float>("X", {320}, values);
+      test.AddInput<int64_t>("split", {4}, {80, 80, 80, 80}, true);
+      for (int i = 0; i < 4; ++i) {
+        test.AddOutput<float>(("Y" + std::to_string(i)).c_str(), {80},
+                              std::vector<float>(values.begin() + i * 80, values.begin() + (i + 1) * 80));
+      }
+    } else {
+      for (int i = 0; i < 4; ++i) {
+        test.AddInput<float>(("X" + std::to_string(i)).c_str(), {80},
+                             std::vector<float>(values.begin() + i * 80, values.begin() + (i + 1) * 80));
+      }
+      test.AddOutput<float>("Y", {320}, values);
+    }
+    Run(test, {}, 256);
+  }
+}
+
+#ifndef DISABLE_CONTRIB_OPS
+TEST_F(WebGpuStorageBindingTest, VarlenNGramWithBothHistoryOutputs) {
+  OpTester test("VarlenNGramHashMapping", 1, kMSDomain);
+  test.AddAttribute<int64_t>("max_ngram_size", 3);
+  test.AddAttribute<int64_t>("n_head_per_ngram", 2);
+  test.AddAttribute<int64_t>("pad_id", 0);
+  test.AddAttribute<int64_t>("reset_on_eos", 1);
+  test.AddInput<int32_t>("input_ids", {1}, {6});
+  test.AddInput<int32_t>("multipliers", {3}, {11, 13, 17});
+  test.AddInput<int32_t>("vocab_sizes", {4}, {101, 103, 107, 109});
+  test.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, 1});
+  test.AddInput<int32_t>("past_ids", {1, 2}, {4, 5});
+  test.AddOptionalInputEdge<int32_t>();
+  test.AddInput<int32_t>("eos_token_id", {}, {9});
+  test.AddInput<int32_t>("segment_ids", {1}, {1});
+  test.AddInput<int32_t>("past_segment_ids", {1, 2}, {0, 0});
+  // Segment change resets both earlier tokens to EOS for hashing.
+  test.AddOutput<int32_t>("hash_ids", {1, 4}, {55, 55, 67, 65});
+  test.AddOutput<int32_t>("present_ids", {1, 2}, {5, 6});
+  test.AddOutput<int32_t>("present_segment_ids", {1, 2}, {0, 1});
+  Run(test);
+}
+
+TEST_F(WebGpuStorageBindingTest, MatMulNBitsQkvPacksScales) {
+  OpTester test("MatMulNBitsQkv", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", 32);
+  test.AddAttribute<int64_t>("Nq", 4);
+  test.AddAttribute<int64_t>("Nkv", 2);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", 32);
+  test.AddAttribute<int64_t>("accuracy_level", 0);
+  test.AddAttribute<float>("epsilon", 1e-6f);
+  test.AddInput<float>("A", {1, 32}, std::vector<float>(32, 1.f));
+  test.AddOptionalInputEdge<float>();
+  test.AddInput<float>("norm_scale", {32}, std::vector<float>(32, 1.f), true);
+  for (int i = 0; i < 3; ++i) {
+    const int n = i == 0 ? 4 : 2;
+    test.AddInput<uint8_t>(("B" + std::to_string(i)).c_str(), {n, 1, 16}, std::vector<uint8_t>(n * 16, 0x99), true);
+    test.AddInput<float>(("scales" + std::to_string(i)).c_str(), {n, 1}, std::vector<float>(n, static_cast<float>(i + 1)), true);
+    test.AddOptionalInputEdge<float>();
+    test.AddOutput<float>(("Y" + std::to_string(i)).c_str(), {1, n},
+                          std::vector<float>(n, 32.f * static_cast<float>(i + 1) / std::sqrt(1.f + 1e-6f)));
+  }
+  Run(test);
+}
+
+TEST_F(WebGpuStorageBindingTest, VarlenCausalConvAllOptionalInputs) {
+  OpTester test("VarlenCausalConvWithState", 1, kMSDomain);
+  test.AddAttribute<int64_t>("state_update_capacity", 2);
+  test.AddAttribute("activation", "none");
+  test.AddInput<float>("input", {3, 2}, {2, 4, 6, 8, 10, 12});
+  test.AddInput<float>("weight", {2, 1, 3}, {1, 2, 3, 2, 1, .5f}, true);
+  test.AddInput<int32_t>("cu_seqlens", {3}, {0, 2, 3});
+  test.AddInput<float>("bias", {2}, {.3f, -.2f}, true);
+  test.AddInput<float>("initial_state", {2, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8}, true);
+  test.AddInput<int32_t>("capture_count", {2}, {1, 1});
+  test.AddOutput<float>("output", {3, 2}, {11.3f, 11.8f, 24.3f, 15.8f, 47.3f, 27.8f});
+  test.AddOutput<float>("final_state", {2, 2, 2}, {2, 6, 4, 8, 6, 10, 8, 12});
+  test.AddOutput<float>("state_update", {2, 2, 2}, {2, 4, 0, 0, 10, 12, 0, 0});
+  Run(test);
+}
+
+TEST_F(WebGpuStorageBindingTest, GQAFusedQKNormRotary) {
+  constexpr int head_size = 16;
+  OpTester test("GroupQueryAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", 2);
+  test.AddAttribute<int64_t>("kv_num_heads", 1);
+  test.AddAttribute<int64_t>("do_rotary", 1);
+  test.AddAttribute<float>("qk_norm_epsilon", 1e-5f);
+  test.AddInput<float>("query", {1, 1, 2 * head_size}, std::vector<float>(2 * head_size, 1.f));
+  test.AddInput<float>("key", {1, 1, head_size}, std::vector<float>(head_size, 1.f));
+  test.AddInput<float>("value", {1, 1, head_size}, std::vector<float>(head_size, 2.f));
+  test.AddInput<float>("past_key", {1, 1, 4, head_size}, std::vector<float>(4 * head_size, 1.f));
+  test.AddInput<float>("past_value", {1, 1, 4, head_size}, std::vector<float>(4 * head_size, 2.f));
+  test.AddInput<int32_t>("seqlens_k", {1}, {4});
+  test.AddInput<int32_t>("total_sequence_length", {1}, {5}, true);
+  test.AddInput<float>("cos_cache", {8, head_size / 2}, std::vector<float>(4 * head_size, 1.f));
+  test.AddInput<float>("sin_cache", {8, head_size / 2}, std::vector<float>(4 * head_size, 0.f));
+  test.AddInput<int64_t>("position_ids", {1, 1}, {4});
+  for (int i = 0; i < 4; ++i) test.AddOptionalInputEdge<float>();
+  test.AddInput<float>("q_norm_weight", {head_size}, std::vector<float>(head_size, 1.f));
+  test.AddInput<float>("k_norm_weight", {head_size}, std::vector<float>(head_size, 1.f));
+  test.AddOutput<float>("output", {1, 1, 2 * head_size}, std::vector<float>(2 * head_size, 2.f));
+  std::vector<float> expected_key(4 * head_size, 1.f);
+  expected_key.insert(expected_key.end(), head_size, 1.f / std::sqrt(1.f + 1e-5f));
+  test.AddOutput<float>("present_key", {1, 1, 5, head_size}, expected_key);
+  test.AddOutput<float>("present_value", {1, 1, 5, head_size}, std::vector<float>(5 * head_size, 2.f));
+  Run(test);
+}
+
+TEST_F(WebGpuStorageBindingTest, GQAPackedRotaryIndirectDispatch) {
+  constexpr int head_size = 16;
+  for (int bits : {0, 4, 8}) {
+    SCOPED_TRACE(bits);
+    const int cache_head_size = bits == 0 ? head_size : 1 + head_size * bits / 32;
+    StorageBindingOpTester test("GroupQueryAttention", 1, kMSDomain);
+    if (bits != 0) test.AddShapeToTensorData(false);
+    test.AddAttribute<int64_t>("num_heads", 2);
+    test.AddAttribute<int64_t>("kv_num_heads", 1);
+    test.AddAttribute<int64_t>("do_rotary", 1);
+    std::vector<float> qkv(3 * head_size, 1.f);
+    qkv.insert(qkv.end(), head_size, 0.f);
+    qkv[3 * head_size] = 2.f;
+    test.AddInput<float>("query", {1, 1, 4 * head_size}, qkv);
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<float>();
+    test.AddInput<float>("past_key", {1, 1, 8, cache_head_size}, std::vector<float>(8 * cache_head_size, 0.f));
+    test.AddInput<float>("past_value", {1, 1, 8, cache_head_size}, std::vector<float>(8 * cache_head_size, 0.f));
+    test.AddInput<int32_t>("seqlens_k", {1}, {0});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {1});
+    test.AddInput<float>("cos_cache", {8, head_size / 2}, std::vector<float>(4 * head_size, 1.f));
+    test.AddInput<float>("sin_cache", {8, head_size / 2}, std::vector<float>(4 * head_size, 0.f));
+    test.AddOptionalInputEdge<int64_t>();
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<float>();
+    std::vector<float> expected_output(2 * head_size, 0.f);
+    expected_output[0] = expected_output[head_size] = 2.f;
+    test.AddOutput<float>("output", {1, 1, 2 * head_size}, expected_output);
+    std::vector<float> expected_key(8 * cache_head_size, 0.f), expected_value(8 * cache_head_size, 0.f);
+    std::fill_n(expected_key.begin(), head_size, 1.f);
+    expected_value[0] = 2.f;
+    test.AddOutput<float>("present_key", {1, 1, 8, cache_head_size}, expected_key);
+    test.AddOutput<float>("present_value", {1, 1, 8, cache_head_size}, expected_value);
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableGraphCapture, "1"));
+    if (bits != 0) {
+      ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kKvCacheQuantizationBits, std::to_string(bits).c_str()));
+    }
+    RunCapturedPackedGqa(test, options, bits);
+  }
+}
+
+#endif
+
+}  // namespace
+}  // namespace onnxruntime::test

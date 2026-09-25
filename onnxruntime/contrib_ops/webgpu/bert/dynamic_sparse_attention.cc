@@ -663,21 +663,6 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
       parameters.max_selected > 0 && (!selected_from_auxiliary || parameters.auxiliary_sequence_length > 0);
   const bool has_auxiliary_value = auxiliary_value != nullptr;
   const bool use_smooth_softmax = use_smooth_softmax_ && head_sink == nullptr;
-  const uint32_t required_storage_buffers =
-      5u +                         // prepared Q, main K/V, seqlens, and output
-      (has_selection ? 2u : 0u) +  // selected indices and counts
-      (selected_from_auxiliary && has_selection
-           ? 1u + static_cast<uint32_t>(has_auxiliary_value)
-           : 0u) +  // auxiliary K and optional distinct V
-      static_cast<uint32_t>(head_sink != nullptr);
-  if (required_storage_buffers > context.DeviceLimits().maxStorageBuffersPerShaderStage) {
-    return ORT_MAKE_STATUS(
-        ONNXRUNTIME, NOT_IMPLEMENTED,
-        "DynamicSparseAttention (WebGPU): attention configuration requires ",
-        required_storage_buffers, " storage buffers, but the device supports ",
-        context.DeviceLimits().maxStorageBuffersPerShaderStage,
-        " per shader stage. Use shared auxiliary K/V, omit head_sink, or use an adapter with a higher limit.");
-  }
 
   const TensorShape output_shape(
       {parameters.batch_size, parameters.sequence_length, parameters.query_hidden_size});
@@ -830,8 +815,8 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   }
   if (parameters.do_rotary) {
     append_kv_program.AddInputs({
-        {cos_cache, ProgramTensorMetadataDependency::TypeAndRank},
-        {sin_cache, ProgramTensorMetadataDependency::TypeAndRank},
+        ProgramInput::Packable({cos_cache, ProgramTensorMetadataDependency::TypeAndRank}),
+        ProgramInput::Packable({sin_cache, ProgramTensorMetadataDependency::TypeAndRank}),
     });
   }
   if (has_position_ids) {
@@ -878,11 +863,11 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   }
   if (has_selection) {
     attention_program.AddInputs({
-        {selected_indices, ProgramTensorMetadataDependency::TypeAndRank},
-        {selected_counts, ProgramTensorMetadataDependency::TypeAndRank},
+        ProgramInput::Packable({selected_indices, ProgramTensorMetadataDependency::TypeAndRank}),
+        ProgramInput::Packable({selected_counts, ProgramTensorMetadataDependency::TypeAndRank}),
     });
   }
-  attention_program.AddInput({seqlens_k, ProgramTensorMetadataDependency::TypeAndRank});
+  attention_program.AddInput(ProgramInput::Packable({seqlens_k, ProgramTensorMetadataDependency::TypeAndRank}));
   if (head_sink != nullptr) {
     attention_program.AddInput({head_sink, ProgramTensorMetadataDependency::TypeAndRank});
   }

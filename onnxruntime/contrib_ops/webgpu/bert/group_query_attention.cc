@@ -198,8 +198,8 @@ Status RunFusedQKRotaryEmbedding(onnxruntime::webgpu::ComputeContext& context,
           {query_in, ProgramTensorMetadataDependency::TypeAndRank},
           {key_in, k_input_dep},
           {seqlen_k, ProgramTensorMetadataDependency::TypeAndRank},
-          {cos_cache, ProgramTensorMetadataDependency::Rank},
-          {sin_cache, ProgramTensorMetadataDependency::Rank},
+          ProgramInput::Packable({cos_cache, ProgramTensorMetadataDependency::Rank}),
+          ProgramInput::Packable({sin_cache, ProgramTensorMetadataDependency::Rank}),
       })
       .AddOutputs({
           {query_out, ProgramTensorMetadataDependency::None},

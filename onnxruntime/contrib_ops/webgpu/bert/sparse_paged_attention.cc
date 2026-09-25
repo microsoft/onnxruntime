@@ -334,6 +334,7 @@ Status RunSparseMainPartial(onnxruntime::webgpu::ComputeContext& context,
   const uint32_t local_window_size =
       parameters.local_window_size > 0 ? static_cast<uint32_t>(parameters.local_window_size) : 0u;
 
+  using onnxruntime::webgpu::ProgramInput;
   SparsePagedAttentionMainProgram program{parameters.head_size, is_causal, use_local_window,
                                           use_selected, dedup_selected, slot_mapping != nullptr,
                                           direct_output};
@@ -345,12 +346,12 @@ Status RunSparseMainPartial(onnxruntime::webgpu::ComputeContext& context,
       {block_table, ProgramTensorMetadataDependency::TypeAndRank},
   });
   if (slot_mapping != nullptr) {
-    program.AddInputs({{slot_mapping, ProgramTensorMetadataDependency::TypeAndRank}});
+    program.AddInput(ProgramInput::Packable({slot_mapping, ProgramTensorMetadataDependency::TypeAndRank}));
   }
   if (use_selected) {
     program.AddInputs({
-        {selected_indices, ProgramTensorMetadataDependency::TypeAndRank},
-        {selected_counts, ProgramTensorMetadataDependency::TypeAndRank},
+        ProgramInput::Packable({selected_indices, ProgramTensorMetadataDependency::TypeAndRank}),
+        ProgramInput::Packable({selected_counts, ProgramTensorMetadataDependency::TypeAndRank}),
     });
   }
   program
@@ -922,17 +923,7 @@ Status SparsePagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext
       partial_main = context.CreateGPUTensor(float_type, partial_shape);
       main_output = &partial_main;
     }
-    ORT_RETURN_IF_ERROR(CheckStageStorageBindings(
-        context, direct_output ? "main attention" : "main partial attention",
-        {{query_for_attention, "query"},
-         {key_cache_out, "key_cache"},
-         {value_cache_out, "value_cache"},
-         {&token_meta, "token_meta"},
-         {block_table, "block_table"},
-         {slot_mapping, "slot_mapping"},
-         {main_uses_selected ? selected_indices : nullptr, "selected_indices"},
-         {main_uses_selected ? selected_counts : nullptr, "selected_counts"},
-         {main_output, direct_output ? "output" : "partial"}}));
+    // RunProgram accounts for shared selection and slot-mapping storage before enforcing the limit.
     ORT_RETURN_IF_ERROR(RunSparseMainPartial(
         context, parameters, is_causal_, local_plus_selected, main_uses_selected,
         local_plus_selected && main_uses_selected, slot_mapping, direct_output,

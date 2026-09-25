@@ -219,10 +219,10 @@ Status VarlenCausalConvWithState::ComputeInternal(ComputeContext& context) const
       num_invocations / WORKGROUP_SIZE + static_cast<uint32_t>(num_invocations % WORKGROUP_SIZE != 0);
 
   program.AddInput({input, ProgramTensorMetadataDependency::Type})
-      .AddInput({weight, ProgramTensorMetadataDependency::None})
+      .AddInput(ProgramInput::Packable({weight, ProgramTensorMetadataDependency::None}))
       .AddInput({cu_seqlens, ProgramTensorMetadataDependency::None});
   if (has_bias) {
-    program.AddInput({bias, ProgramTensorMetadataDependency::None});
+    program.AddInput(ProgramInput::Packable({bias, ProgramTensorMetadataDependency::None}));
   }
   if (has_state && !state_in_final_state) {
     program.AddInput({initial_state, ProgramTensorMetadataDependency::None});

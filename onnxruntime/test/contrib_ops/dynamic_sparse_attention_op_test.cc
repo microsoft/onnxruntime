@@ -4442,7 +4442,7 @@ TEST(DynamicSparseAttentionTest, LocalPlusSelectedAuxiliaryJointSoftmaxSharedKv_
   RunDynamicSparseAttentionCase(c, std::move(webgpu_ep));
 }
 
-TEST(DynamicSparseAttentionTest, RejectsAttentionStageAboveStorageBufferLimit_WebGPU) {
+TEST(DynamicSparseAttentionTest, PacksSelectionInputsAtStorageBufferLimit_WebGPU) {
   ConfigOptions config_options;
   ASSERT_STATUS_OK(
       config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
@@ -4467,13 +4467,18 @@ TEST(DynamicSparseAttentionTest, RejectsAttentionStageAboveStorageBufferLimit_We
   c.selected_counts = {1};
   c.seqlens_k = {0};
   c.head_sink = {0.0f};
-  c.expected_output.assign(8, 0.0f);
+  // Equal logits for local V=2, auxiliary V=4 and the zero-valued sink.
+  c.expected_output.assign(8, 2.0f);
   c.expected_present_key = c.key;
   c.expected_present_value = c.value;
 
-  RunDynamicSparseAttentionCase(
-      c, std::move(webgpu_ep), OpTester::ExpectResult::kExpectFailure,
-      "requires 9 storage buffers, but the device supports 8");
+  RunDynamicSparseAttentionCase(c, std::move(webgpu_ep));
+
+  // A distinct value adds a tenth binding, requiring all three metadata tensors to share storage.
+  c.auxiliary_kv_shared = 0;
+  c.auxiliary_value.assign(16, 7.0f);
+  c.expected_output.assign(8, 3.0f);
+  RunDynamicSparseAttentionCase(c, WebGpuExecutionProviderWithOptions(config_options));
 }
 
 TEST(DynamicSparseAttentionTest, PaddingZeroAndOutOfRangeSelectionsAreGuarded_WebGPU) {
@@ -4588,6 +4593,12 @@ TEST(DynamicSparseAttentionTest, QkRmsNormPartialInterleavedRotary_WebGPU) {
   std::fill(c.expected_present_value.begin() + 16, c.expected_present_value.end(), 3.0f);
 
   RunDynamicSparseAttentionCase<float>(c, std::move(webgpu_ep));
+
+  // Explicit positions add a ninth binding to the K/V append stage.
+  c.position_ids = {1};
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  RunDynamicSparseAttentionCase<float>(c, WebGpuExecutionProviderWithOptions(options));
 }
 
 TEST(DynamicSparseAttentionTest, ExplicitPositionIdsApplyToQueryAndNewKey_WebGPU) {

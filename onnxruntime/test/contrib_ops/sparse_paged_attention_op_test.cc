@@ -15,6 +15,11 @@
 #include "default_providers.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/asserts.h"
+
+#ifdef USE_WEBGPU
+#include "core/providers/webgpu/webgpu_provider_options.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -716,6 +721,24 @@ TEST(SparsePagedAttention, WebGpu_SelectedMainWritesAndReadsPagedCache) {
   tester.SetOutputTolerance(0.01f);
   RunWebGpu(tester);
 }
+
+#ifdef USE_WEBGPU
+TEST(SparsePagedAttention, WebGpu_SelectedMainAtStorageBufferLimit) {
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  auto ep = WebGpuExecutionProviderWithOptions(options);
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+
+  OpTester tester("SparsePagedAttention", 1, kMSDomain);
+  AddCommonInputs(tester, 2.0f);
+  tester.AddOutput<MLFloat16>("output", {1, kHeadSize}, HalfVector(2.0f));
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(std::move(ep));
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+}
+#endif
 
 TEST(SparsePagedAttention, WebGpu_SelectedAuxiliaryWritesDirectOutput) {
   if (DefaultWebGpuExecutionProvider() == nullptr) {
