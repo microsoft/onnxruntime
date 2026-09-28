@@ -377,8 +377,9 @@ SubgroupMatrixTilingSelector MakeIntelTilingSelector(const ComputeContextBase& c
 Status SubgroupMatrixMatMulProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& input_a = shader.AddInput("input_a", ShaderUsage::UseUniform);
   const auto& input_b = shader.AddInput("input_b", ShaderUsage::UseUniform);
+  const ShaderVariableHelper* bias = nullptr;
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
   const auto& output = shader.AddOutput(
       "output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
@@ -388,7 +389,7 @@ Status SubgroupMatrixMatMulProgram::GenerateShaderCode(ShaderHelper& shader) con
       << "fn write_output(output_offset: u32, bias_offset: u32, value_in: output_value_t) {\n"
          "  var value = value_in;\n";
   if (has_bias_) {
-    additional_implementation << "  value += output_value_t(bias[bias_offset]);\n";
+    additional_implementation << "  value += output_value_t(" << bias->GetByOffset("bias_offset") << ");\n";
   }
   additional_implementation
       << "  " << GetActivationSnippet(activation_, "output_value_t", "output_element_t") << "\n"

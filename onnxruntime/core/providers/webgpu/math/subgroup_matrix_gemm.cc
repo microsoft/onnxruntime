@@ -228,6 +228,9 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelpe
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k),
                              WGSL_TEMPLATE_PARAMETER(trans_a, trans_a),
                              WGSL_TEMPLATE_PARAMETER(trans_b, trans_b),
+                             WGSL_TEMPLATE_VARIABLE(input_a, input_a),
+                             WGSL_TEMPLATE_VARIABLE(input_b, input_b),
+                             WGSL_TEMPLATE_VARIABLE(input_c, input_c),
                              WGSL_TEMPLATE_VARIABLE(output, output));
 }
 

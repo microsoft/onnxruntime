@@ -17,7 +17,7 @@
 #param q_tokens_param
 #param use_seqlen_k
 #param use_seqlens_q
-#use .getByOffset .setByOffset
+#use .getByOffset .setByOffset .subgroupMatrixLoad
 
 const head_size: u32 = head_size_param;
 const num_heads: u32 = num_heads_param;
@@ -50,10 +50,10 @@ $MAIN {
   let kv = workgroup_idx % kv_num_heads;
   let split_idx = workgroup_idx / kv_num_heads;
 #if indirect_split
-  if (split_idx >= split_range[2]) {
+  if (split_idx >= split_range.getByOffset(2u)) {
     return;
   }
-  let total_length = split_range[0];
+  let total_length = split_range.getByOffset(0u);
 #else
   if (split_idx >= uniforms.num_splits) {
     return;
@@ -75,7 +75,7 @@ $MAIN {
 #endif
   let past_length = total_length - min(total_length, q_length);
 #if indirect_split
-  let k_begin = (split_range[1] + split_idx) * uniforms.chunk;
+  let k_begin = (split_range.getByOffset(1u) + split_idx) * uniforms.chunk;
 #elif has_local_window
   // Splits start at the tile holding row 0's first key, the earliest in the call.
   let first_end = min(total_length, past_length + 1u);
@@ -129,12 +129,12 @@ $MAIN {
     }
     for (var d = 0u; d < head_size; d += 16u) {
       let kd = k_base + d;
-      let km0 = subgroupMatrixLoad<subgroup_matrix_right<matrix_t, 8, 8>, col_major>(&key_cache, kd, kv_stride);
-      let km1 = subgroupMatrixLoad<subgroup_matrix_right<matrix_t, 8, 8>, col_major>(&key_cache, kd + 8u, kv_stride);
+      let km0 = key_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_t, 8, 8, col_major, kd, kv_stride);
+      let km1 = key_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_t, 8, 8, col_major, kd + 8u, kv_stride);
       for (var t = 0u; t < q_tokens; t++) {
         let q_base = (t * num_heads + head_base) * head_size + d;
-        let q0 = subgroupMatrixLoad<subgroup_matrix_left<matrix_t, 8, 8>, row_major>(&q, q_base, head_size);
-        let q1 = subgroupMatrixLoad<subgroup_matrix_left<matrix_t, 8, 8>, row_major>(&q, q_base + 8u, head_size);
+        let q0 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_t, 8, 8, row_major, q_base, head_size);
+        let q1 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_t, 8, 8, row_major, q_base + 8u, head_size);
         qk[t] = subgroupMatrixMultiplyAccumulate(q0, km0, qk[t]);
         qk[t] = subgroupMatrixMultiplyAccumulate(q1, km1, qk[t]);
       }

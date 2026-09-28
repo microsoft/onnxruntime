@@ -169,7 +169,7 @@ $MAIN {
     let out_col = n_tile * kTileN + j * kLaneCols + c;
     if (out_col < uniforms.N && batch < uniforms.batch_count) {
 #if has_bias
-      sum += f32(bias[out_col + uniforms.weight_idx * uniforms.N]);
+      sum += f32(bias.getByOffset(out_col + uniforms.weight_idx * uniforms.N));
 #endif
       output.setByOffset(batch * uniforms.M * uniforms.N + r * uniforms.N + out_col, output_element_t(sum));
     }

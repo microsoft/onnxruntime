@@ -176,8 +176,6 @@ std::unordered_map<ReduceOpType, std::string> reduce_op_shared_code_map = {
 };
 
 std::unordered_map<ReduceOpType, std::string> reduce_op_init_values_map = {
-    {ReduceOpType::Max, "_A[offset]"},
-    {ReduceOpType::Min, "_A[offset]"},
     {ReduceOpType::Mean, "0"},
     {ReduceOpType::Sum, "0"},
     {ReduceOpType::Prod, "1"},

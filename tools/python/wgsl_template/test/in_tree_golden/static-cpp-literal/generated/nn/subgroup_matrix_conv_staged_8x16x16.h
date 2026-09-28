@@ -21,6 +21,7 @@ Status ApplyTemplate<"nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template">(Sha
   auto& __param_tile_k = params.param_tile_k;
 
   // Extract variables
+  auto* __var_input_b = params.var_input_b;
   auto* __var_input_src = params.var_input_src;
 
 //   1 | // Copyright (c) Microsoft Corporation. All rights reserved.
@@ -338,8 +339,10 @@ ss << "            let c = (i % (kTileN / 4u)) * 4u;\n";
 ss << "            var v = vec4<f16>();\n";
 // 172 |             if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {
 ss << "            if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {\n";
-// 173 |                 v = input_b[((k0 + r) * uniforms.N_b + n_tile_start + c) / 4u];
-ss << "                v = input_b[((k0 + r) * uniforms.N_b + n_tile_start + c) / 4u];\n";
+// 173 |                 v = input_b.getByOffset(((k0 + r) * uniforms.N_b + n_tile_start + c) / 4u);
+ss << "                v = ";
+ss << __var_input_b->GetByOffset("((k0 + r) * uniforms.N_b + n_tile_start + c) / 4u");
+ss << ";\n";
 // 174 |             }
 ss << "            }\n";
 // 175 |             let s = kElemsA + r * kStrideB + c;
@@ -367,8 +370,10 @@ ss << "            let c = (i % (kTileK / 4u)) * 4u;\n";
 ss << "            var v = vec4<f16>();\n";
 // 187 |             if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {
 ss << "            if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {\n";
-// 188 |                 v = input_b[((n_tile_start + r) * uniforms.K + k0 + c) / 4u];
-ss << "                v = input_b[((n_tile_start + r) * uniforms.K + k0 + c) / 4u];\n";
+// 188 |                 v = input_b.getByOffset(((n_tile_start + r) * uniforms.K + k0 + c) / 4u);
+ss << "                v = ";
+ss << __var_input_b->GetByOffset("((n_tile_start + r) * uniforms.K + k0 + c) / 4u");
+ss << ";\n";
 // 189 |             }
 ss << "            }\n";
 // 190 |             let s = kElemsA + r * kStrideB + c;

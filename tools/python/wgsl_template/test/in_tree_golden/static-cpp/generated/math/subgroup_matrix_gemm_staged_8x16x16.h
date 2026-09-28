@@ -82,74 +82,74 @@ Status ApplyTemplate<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template">(S
 //  52 | #use .getByOffset .setByOffset
 //  53 |
 //  54 | const kSgMatM: u32 = u32(sg_mat_m);              // Subgroup matrix M dimension (rows)
-ss << __str_32;
+ss << __str_65;
 ss << __param_sg_mat_m;
 ss << __str_17;
 //  55 | const kSgMatN: u32 = u32(sg_mat_n);              // Subgroup matrix N dimension (columns)
-ss << __str_33;
+ss << __str_66;
 ss << __param_sg_mat_n;
 ss << __str_17;
 //  56 | const kSgMatK: u32 = u32(sg_mat_k);              // Subgroup matrix K dimension (reduction)
-ss << __str_34;
+ss << __str_67;
 ss << __param_sg_mat_k;
 ss << __str_17;
 //  57 | const kSgMatCountM: u32 = u32(sg_mat_count_m);   // Number of subgroup matrices per subgroup along M
-ss << __str_35;
+ss << __str_68;
 ss << __param_sg_mat_count_m;
 ss << __str_17;
 //  58 | const kSgMatCountN: u32 = u32(sg_mat_count_n);   // Number of subgroup matrices per subgroup along N
-ss << __str_36;
+ss << __str_69;
 ss << __param_sg_mat_count_n;
 ss << __str_17;
 //  59 | const kSgGridM: u32 = u32(sg_grid_m);            // Subgroups splitting the tile along M
-ss << __str_224;
+ss << __str_230;
 ss << __param_sg_grid_m;
 ss << __str_17;
 //  60 | const kSgGridN: u32 = u32(sg_grid_n);            // Subgroups splitting the tile along N
-ss << __str_225;
+ss << __str_231;
 ss << __param_sg_grid_n;
 ss << __str_17;
 //  61 | const kTileM: u32 = kSgMatM * kSgMatCountM * kSgGridM;  // Tile size along M (output rows per workgroup)
-ss << __str_226;
+ss << __str_232;
 //  62 | const kTileN: u32 = kSgMatN * kSgMatCountN * kSgGridN;  // Tile size along N (output columns per workgroup)
-ss << __str_227;
+ss << __str_233;
 //  63 | const kSubgroupSize: u32 = 32;                   // Lanes per subgroup
-ss << __str_40;
+ss << __str_73;
 //  64 | const kTileK: u32 = u32(tile_k);                 // K depth of A and B staged in shared memory per step
-ss << __str_228;
+ss << __str_234;
 ss << __param_tile_k;
 ss << __str_17;
 //  65 | const kWorkgroupSize: u32 = kSgGridM * kSgGridN * kSubgroupSize;
-ss << __str_229;
+ss << __str_235;
 //  66 | // Staged slices keep the operand's stored layout; each row is padded by 8
 ss << __str_5;
 //  67 | // elements (16 bytes) to spread shared-memory banks.
 //  68 | #if trans_a
 if (__param_trans_a) {
 //  69 | const kStrideA: u32 = kTileM + 8u;               // A slice is [kTileK, kTileM] (stored [K, M])
-ss << __str_230;
+ss << __str_236;
 //  70 | const kElemsA: u32 = kTileK * kStrideA;
-ss << __str_231;
+ss << __str_237;
 //  71 | #else
 } else {
 //  72 | const kStrideA: u32 = kTileK + 8u;               // A slice is [kTileM, kTileK] (stored [M, K])
-ss << __str_232;
+ss << __str_238;
 //  73 | const kElemsA: u32 = kTileM * kStrideA;
-ss << __str_233;
+ss << __str_239;
 //  74 | #endif
 }
 //  75 | #if trans_b
 if (__param_trans_b) {
 //  76 | const kStrideB: u32 = kTileK + 8u;               // B slice is [kTileN, kTileK] (stored [N, K])
-ss << __str_234;
+ss << __str_240;
 //  77 | const kElemsB: u32 = kTileN * kStrideB;
-ss << __str_235;
+ss << __str_241;
 //  78 | #else
 } else {
 //  79 | const kStrideB: u32 = kTileN + 8u;               // B slice is [kTileK, kTileN] (stored [K, N])
-ss << __str_236;
+ss << __str_242;
 //  80 | const kElemsB: u32 = kTileK * kStrideB;
-ss << __str_237;
+ss << __str_243;
 //  81 | #endif
 }
 //  82 |
@@ -159,7 +159,7 @@ ss << __str_237;
 //  86 | // of the tile size. The host checks its size against the device limit with
 //  87 | // StagedScratchElems (subgroup_matrix_tiling.h), which must match this layout.
 //  88 | var<workgroup> scratch: array<f16, max(kElemsA + kElemsB, kTileM * kTileN)>;
-ss << __str_238;
+ss << __str_244;
 //  89 |
 ss << __str_5;
 //  90 | $MAIN {
@@ -173,230 +173,230 @@ ss << __str_5;
 //  95 |     // true linear index, invariant under normalization, laid out as
 //  96 |     // m_tile * num_n_tile + n_tile.
 //  97 |     let num_n_tile = (uniforms.N + kTileN - 1u) / kTileN;
-ss << __str_42;
+ss << __str_75;
 //  98 |     let n_tile = workgroup_idx % num_n_tile;   // which kTileN-wide column tile
-ss << __str_43;
+ss << __str_76;
 //  99 |     let m_tile = workgroup_idx / num_n_tile;   // which kTileM-tall row tile
-ss << __str_44;
+ss << __str_77;
 // 100 |     let n_tile_start = n_tile * kTileN;
-ss << __str_45;
+ss << __str_78;
 // 101 |     let m_tile_start = m_tile * kTileM;
-ss << __str_46;
+ss << __str_79;
 // 102 |     let sg_index = local_idx / kSubgroupSize;
-ss << __str_50;
+ss << __str_83;
 // 103 |     let m_base = (sg_index % kSgGridM) * kSgMatM * kSgMatCountM;  // first tile row of this subgroup's cell
-ss << __str_239;
+ss << __str_245;
 // 104 |     let n_base = (sg_index / kSgGridM) * kSgMatN * kSgMatCountN;  // first tile column of this subgroup's cell
-ss << __str_240;
+ss << __str_246;
 // 105 |     var sg_mat_c0_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_53;
+ss << __str_86;
 ss << __param_sg_mat_n;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_55;
+ss << __str_88;
 // 106 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 107 |     var sg_mat_c0_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_56;
+ss << __str_89;
 ss << __param_sg_mat_n;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_55;
+ss << __str_88;
 // 108 | #endif
 }
 // 109 | #if sg_mat_count_m >= 2
 if (__param_sg_mat_count_m >= 2) {
 // 110 |     var sg_mat_c1_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_59;
+ss << __str_92;
 ss << __param_sg_mat_n;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_55;
+ss << __str_88;
 // 111 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 112 |     var sg_mat_c1_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_60;
+ss << __str_93;
 ss << __param_sg_mat_n;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_55;
+ss << __str_88;
 // 113 | #endif
 }
 // 114 | #endif
 }
 // 115 |     for (var k0: u32 = 0u; k0 < uniforms.K; k0 = k0 + kTileK) {
-ss << __str_241;
+ss << __str_247;
 // 116 |         // The barrier keeps the previous slices alive until every subgroup has read them.
 ss << __str_5;
 // 117 |         workgroupBarrier();
-ss << __str_242;
+ss << __str_248;
 // 118 | #if trans_a
 if (__param_trans_a) {
 // 119 |         // A stored [K, M]: stage the [kTileK, kTileM] slice, vec4 along M.
 // 120 |         for (var i: u32 = local_idx; i < kTileK * kTileM / 4u; i = i + kWorkgroupSize) {
-ss << __str_243;
+ss << __str_249;
 // 121 |             let r = i / (kTileM / 4u);
-ss << __str_244;
+ss << __str_250;
 // 122 |             let c = (i % (kTileM / 4u)) * 4u;
-ss << __str_245;
+ss << __str_251;
 // 123 |             var v = vec4<f16>();
-ss << __str_246;
+ss << __str_252;
 // 124 |             if (k0 + r < uniforms.K && m_tile_start + c < uniforms.M) {
-ss << __str_247;
+ss << __str_253;
 // 125 |                 v = input_a.getByOffset(((k0 + r) * uniforms.M + m_tile_start + c) / 4u);
-ss << __str_248;
-ss << __var_input_a->GetByOffset(__str_218);
+ss << __str_254;
+ss << __var_input_a->GetByOffset(__str_224);
 ss << __str_29;
 // 126 |             }
-ss << __str_202;
+ss << __str_208;
 // 127 |             let s = r * kStrideA + c;
-ss << __str_249;
+ss << __str_255;
 // 128 |             scratch[s] = v.x;
-ss << __str_250;
+ss << __str_256;
 // 129 |             scratch[s + 1u] = v.y;
-ss << __str_251;
+ss << __str_257;
 // 130 |             scratch[s + 2u] = v.z;
-ss << __str_252;
+ss << __str_258;
 // 131 |             scratch[s + 3u] = v.w;
-ss << __str_253;
+ss << __str_259;
 // 132 |         }
-ss << __str_204;
+ss << __str_210;
 // 133 | #else
 } else {
 // 134 |         // A stored [M, K]: stage the [kTileM, kTileK] slice, vec4 along K.
 // 135 |         for (var i: u32 = local_idx; i < kTileM * kTileK / 4u; i = i + kWorkgroupSize) {
-ss << __str_254;
+ss << __str_260;
 // 136 |             let r = i / (kTileK / 4u);
-ss << __str_255;
+ss << __str_261;
 // 137 |             let c = (i % (kTileK / 4u)) * 4u;
-ss << __str_256;
+ss << __str_262;
 // 138 |             var v = vec4<f16>();
-ss << __str_246;
+ss << __str_252;
 // 139 |             if (m_tile_start + r < uniforms.M && k0 + c < uniforms.K) {
-ss << __str_257;
+ss << __str_263;
 // 140 |                 v = input_a.getByOffset(((m_tile_start + r) * uniforms.K + k0 + c) / 4u);
-ss << __str_248;
-ss << __var_input_a->GetByOffset(__str_219);
+ss << __str_254;
+ss << __var_input_a->GetByOffset(__str_225);
 ss << __str_29;
 // 141 |             }
-ss << __str_202;
+ss << __str_208;
 // 142 |             let s = r * kStrideA + c;
-ss << __str_249;
+ss << __str_255;
 // 143 |             scratch[s] = v.x;
-ss << __str_250;
+ss << __str_256;
 // 144 |             scratch[s + 1u] = v.y;
-ss << __str_251;
+ss << __str_257;
 // 145 |             scratch[s + 2u] = v.z;
-ss << __str_252;
+ss << __str_258;
 // 146 |             scratch[s + 3u] = v.w;
-ss << __str_253;
+ss << __str_259;
 // 147 |         }
-ss << __str_204;
+ss << __str_210;
 // 148 | #endif
 }
 // 149 | #if trans_b
 if (__param_trans_b) {
 // 150 |         // B stored [N, K]: stage the [kTileN, kTileK] slice, vec4 along K.
 // 151 |         for (var i: u32 = local_idx; i < kTileN * kTileK / 4u; i = i + kWorkgroupSize) {
-ss << __str_258;
+ss << __str_264;
 // 152 |             let r = i / (kTileK / 4u);
-ss << __str_255;
+ss << __str_261;
 // 153 |             let c = (i % (kTileK / 4u)) * 4u;
-ss << __str_256;
+ss << __str_262;
 // 154 |             var v = vec4<f16>();
-ss << __str_246;
+ss << __str_252;
 // 155 |             if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {
-ss << __str_259;
+ss << __str_265;
 // 156 |                 v = input_b.getByOffset(((n_tile_start + r) * uniforms.K + k0 + c) / 4u);
-ss << __str_248;
-ss << __var_input_b->GetByOffset(__str_220);
+ss << __str_254;
+ss << __var_input_b->GetByOffset(__str_226);
 ss << __str_29;
 // 157 |             }
-ss << __str_202;
+ss << __str_208;
 // 158 |             let s = kElemsA + r * kStrideB + c;
-ss << __str_260;
+ss << __str_266;
 // 159 |             scratch[s] = v.x;
-ss << __str_250;
+ss << __str_256;
 // 160 |             scratch[s + 1u] = v.y;
-ss << __str_251;
+ss << __str_257;
 // 161 |             scratch[s + 2u] = v.z;
-ss << __str_252;
+ss << __str_258;
 // 162 |             scratch[s + 3u] = v.w;
-ss << __str_253;
+ss << __str_259;
 // 163 |         }
-ss << __str_204;
+ss << __str_210;
 // 164 | #else
 } else {
 // 165 |         // B stored [K, N]: stage the [kTileK, kTileN] slice, vec4 along N.
 // 166 |         for (var i: u32 = local_idx; i < kTileK * kTileN / 4u; i = i + kWorkgroupSize) {
-ss << __str_261;
+ss << __str_267;
 // 167 |             let r = i / (kTileN / 4u);
-ss << __str_262;
+ss << __str_268;
 // 168 |             let c = (i % (kTileN / 4u)) * 4u;
-ss << __str_263;
+ss << __str_269;
 // 169 |             var v = vec4<f16>();
-ss << __str_246;
+ss << __str_252;
 // 170 |             if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {
-ss << __str_264;
+ss << __str_270;
 // 171 |                 v = input_b.getByOffset(((k0 + r) * uniforms.N + n_tile_start + c) / 4u);
-ss << __str_248;
-ss << __var_input_b->GetByOffset(__str_221);
+ss << __str_254;
+ss << __var_input_b->GetByOffset(__str_227);
 ss << __str_29;
 // 172 |             }
-ss << __str_202;
+ss << __str_208;
 // 173 |             let s = kElemsA + r * kStrideB + c;
-ss << __str_260;
+ss << __str_266;
 // 174 |             scratch[s] = v.x;
-ss << __str_250;
+ss << __str_256;
 // 175 |             scratch[s + 1u] = v.y;
-ss << __str_251;
+ss << __str_257;
 // 176 |             scratch[s + 2u] = v.z;
-ss << __str_252;
+ss << __str_258;
 // 177 |             scratch[s + 3u] = v.w;
-ss << __str_253;
+ss << __str_259;
 // 178 |         }
-ss << __str_204;
+ss << __str_210;
 // 179 | #endif
 }
 // 180 |         workgroupBarrier();
-ss << __str_242;
+ss << __str_248;
 // 181 |         for (var kk: u32 = 0u; kk < kTileK; kk = kk + kSgMatK) {
-ss << __str_265;
+ss << __str_271;
 // 182 | #if trans_b
 if (__param_trans_b) {
 // 183 |             // op(B)[k, n] lives at (n, k) of the [kTileN, kTileK] slice: column-major load.
 // 184 |             var sg_mat_b0 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(&scratch, kElemsA + (n_base + 0u * kSgMatN) * kStrideB + kk, kStrideB);
-ss << __str_266;
+ss << __str_272;
 ss << __param_sg_mat_n;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_k;
-ss << __str_267;
+ss << __str_273;
 // 185 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 186 |             var sg_mat_b1 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(&scratch, kElemsA + (n_base + 1u * kSgMatN) * kStrideB + kk, kStrideB);
-ss << __str_268;
+ss << __str_274;
 ss << __param_sg_mat_n;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_k;
-ss << __str_269;
+ss << __str_275;
 // 187 | #endif
 }
 // 188 | #else
 } else {
 // 189 |             var sg_mat_b0 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(&scratch, kElemsA + kk * kStrideB + n_base + 0u * kSgMatN, kStrideB);
-ss << __str_266;
+ss << __str_272;
 ss << __param_sg_mat_n;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_k;
-ss << __str_270;
+ss << __str_276;
 // 190 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 191 |             var sg_mat_b1 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(&scratch, kElemsA + kk * kStrideB + n_base + 1u * kSgMatN, kStrideB);
-ss << __str_268;
+ss << __str_274;
 ss << __param_sg_mat_n;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_k;
-ss << __str_271;
+ss << __str_277;
 // 192 | #endif
 }
 // 193 | #endif
@@ -405,63 +405,63 @@ ss << __str_271;
 if (__param_trans_a) {
 // 195 |             // op(A)[m, k] lives at (k, m) of the [kTileK, kTileM] slice: column-major load.
 // 196 |             var sg_mat_a0 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, col_major>(&scratch, kk * kStrideA + m_base + 0u * kSgMatM, kStrideA);
-ss << __str_272;
+ss << __str_278;
 ss << __param_sg_mat_k;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_273;
+ss << __str_279;
 // 197 | #if sg_mat_count_m >= 2
 if (__param_sg_mat_count_m >= 2) {
 // 198 |             var sg_mat_a1 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, col_major>(&scratch, kk * kStrideA + m_base + 1u * kSgMatM, kStrideA);
-ss << __str_274;
+ss << __str_280;
 ss << __param_sg_mat_k;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_275;
+ss << __str_281;
 // 199 | #endif
 }
 // 200 | #else
 } else {
 // 201 |             var sg_mat_a0 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(&scratch, (m_base + 0u * kSgMatM) * kStrideA + kk, kStrideA);
-ss << __str_272;
+ss << __str_278;
 ss << __param_sg_mat_k;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_276;
+ss << __str_282;
 // 202 | #if sg_mat_count_m >= 2
 if (__param_sg_mat_count_m >= 2) {
 // 203 |             var sg_mat_a1 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(&scratch, (m_base + 1u * kSgMatM) * kStrideA + kk, kStrideA);
-ss << __str_274;
+ss << __str_280;
 ss << __param_sg_mat_k;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_277;
+ss << __str_283;
 // 204 | #endif
 }
 // 205 | #endif
 }
 // 206 |             sg_mat_c0_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b0, sg_mat_c0_0);
-ss << __str_278;
+ss << __str_284;
 // 207 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 208 |             sg_mat_c0_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b1, sg_mat_c0_1);
-ss << __str_279;
+ss << __str_285;
 // 209 | #endif
 }
 // 210 | #if sg_mat_count_m >= 2
 if (__param_sg_mat_count_m >= 2) {
 // 211 |             sg_mat_c1_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b0, sg_mat_c1_0);
-ss << __str_280;
+ss << __str_286;
 // 212 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 213 |             sg_mat_c1_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b1, sg_mat_c1_1);
-ss << __str_281;
+ss << __str_287;
 // 214 | #endif
 }
 // 215 | #endif
 }
 // 216 |         }
-ss << __str_204;
+ss << __str_210;
 // 217 |     }
 ss << __str_20;
 // 218 |     // Every subgroup must finish reading the staged slices before scratch holds the output.
@@ -469,23 +469,23 @@ ss << __str_5;
 // 219 |     workgroupBarrier();
 ss << __str_26;
 // 220 |     let cell = m_base * kTileN + n_base;
-ss << __str_282;
+ss << __str_288;
 // 221 |     subgroupMatrixStore<row_major>(&scratch, cell + 0u * kSgMatM * kTileN + 0u * kSgMatN, sg_mat_c0_0, kTileN);
-ss << __str_283;
+ss << __str_289;
 // 222 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 223 |     subgroupMatrixStore<row_major>(&scratch, cell + 0u * kSgMatM * kTileN + 1u * kSgMatN, sg_mat_c0_1, kTileN);
-ss << __str_284;
+ss << __str_290;
 // 224 | #endif
 }
 // 225 | #if sg_mat_count_m >= 2
 if (__param_sg_mat_count_m >= 2) {
 // 226 |     subgroupMatrixStore<row_major>(&scratch, cell + 1u * kSgMatM * kTileN + 0u * kSgMatN, sg_mat_c1_0, kTileN);
-ss << __str_285;
+ss << __str_291;
 // 227 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 228 |     subgroupMatrixStore<row_major>(&scratch, cell + 1u * kSgMatM * kTileN + 1u * kSgMatN, sg_mat_c1_1, kTileN);
-ss << __str_286;
+ss << __str_292;
 // 229 | #endif
 }
 // 230 | #endif
@@ -494,31 +494,31 @@ ss << __str_286;
 // 232 |     workgroupBarrier();
 ss << __str_26;
 // 233 |     for (var i: u32 = local_idx; i < kTileM * kTileN; i = i + kWorkgroupSize) {
-ss << __str_287;
+ss << __str_293;
 // 234 |         let global_m = m_tile_start + i / kTileN;
-ss << __str_288;
+ss << __str_294;
 // 235 |         let global_n = n_tile_start + i % kTileN;
-ss << __str_289;
+ss << __str_295;
 // 236 |         if (global_m < uniforms.M && global_n < uniforms.N) {
-ss << __str_290;
+ss << __str_296;
 // 237 |             var val = output_element_t(scratch[i]) * output_element_t(uniforms.alpha);
-ss << __str_291;
+ss << __str_297;
 // 238 | #if has_c
 if (__param_has_c) {
 // 239 |             val += output_element_t(uniforms.beta) *
-ss << __str_292;
+ss << __str_298;
 // 240 |                    input_c.getByOffset(global_m * uniforms.c_stride_m + global_n * uniforms.c_stride_n);
-ss << __str_293;
-ss << __var_input_c->GetByOffset(__str_222);
+ss << __str_299;
+ss << __var_input_c->GetByOffset(__str_228);
 ss << __str_29;
 // 241 | #endif
 }
 // 242 |             output.setByOffset(global_m * uniforms.N + global_n, val);
-ss << __str_294;
-ss << __var_output->SetByOffset(__str_223, __str_31);
+ss << __str_124;
+ss << __var_output->SetByOffset(__str_229, __str_64);
 ss << __str_29;
 // 243 |         }
-ss << __str_204;
+ss << __str_210;
 // 244 |     }
 ss << __str_20;
 // 245 | }  // MAIN

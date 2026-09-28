@@ -420,15 +420,18 @@ std::string ShaderVariableHelper::GetByOffsetImpl(std::string_view offset, bool 
   SS(ss, kStringInitialSizeGetByOffsetImpl);
   const std::string storage_offset = StorageOffset(offset);
 
-  if (usage_ & ShaderUsage::UseGetByOffsetSegments) {
-    if (use_storage_type &&
-        (type_ == ProgramVariableDataType::Int64 || type_ == ProgramVariableDataType::Uint64)) {
+  if (segments_ > 1) {
+    if (use_storage_type) {
       usage_ |= ShaderUsage::UseGetByOffsetSegmentsStorage;
       ss << "get_" << name_ << "_by_offset_storage(" << offset << ")";
       return SS_GET(ss);
     }
+    usage_ |= ShaderUsage::UseGetByOffsetSegments;
     ss << "get_" << name_ << "_by_offset(" << offset << ")";
     return SS_GET(ss);
+  }
+  if (use_storage_type) {
+    return MakeStringWithClassicLocale(storage_name_, "[", storage_offset, "]");
   }
   switch (type_) {
     case onnxruntime::webgpu::ProgramVariableDataType::InvalidType:
@@ -436,11 +439,7 @@ std::string ShaderVariableHelper::GetByOffsetImpl(std::string_view offset, bool 
       break;
     case onnxruntime::webgpu::ProgramVariableDataType::Int64:
     case onnxruntime::webgpu::ProgramVariableDataType::Uint64:
-      if (use_storage_type) {
-        ss << storage_name_ << "[" << storage_offset << "]";
-      } else {
-        ss << ElementType() << "(" << storage_name_ << "[" << storage_offset << "].x)";
-      }
+      ss << ElementType() << "(" << storage_name_ << "[" << storage_offset << "].x)";
       break;
     case onnxruntime::webgpu::ProgramVariableDataType::Boolx4:
       ss << "vec4<bool>(bool("
@@ -465,8 +464,7 @@ std::string ShaderVariableHelper::SetByOffsetImpl(std::string_view offset, std::
   const std::string storage_offset = StorageOffset(offset);
 
   if (usage_ & ShaderUsage::UseSetByOffsetSegments) {
-    if (use_storage_type &&
-        (type_ == ProgramVariableDataType::Int64 || type_ == ProgramVariableDataType::Uint64)) {
+    if (use_storage_type) {
       usage_ |= ShaderUsage::UseSetByOffsetSegmentsStorage;
       ss << "set_" << name_ << "_by_offset_storage(" << offset << "," << value << ");";
       return SS_GET(ss);
@@ -482,29 +480,23 @@ std::string ShaderVariableHelper::SetByOffsetImpl(std::string_view offset, std::
     return SS_GET(ss);
   }
 
+  if (use_storage_type) {
+    return MakeStringWithClassicLocale(storage_name_, "[", storage_offset, "]=", value, ";");
+  }
+
   switch (type_) {
     case onnxruntime::webgpu::ProgramVariableDataType::InvalidType:
       ORT_THROW("Invalid type");
       break;
     case onnxruntime::webgpu::ProgramVariableDataType::Int64:
-      if (use_storage_type) {
-        // Value is already storage type (vec2<u32>), use directly
-        ss << storage_name_ << "[" << storage_offset << "]=" << value << ";";
-      } else {
-        // Value is i32, sign-extend to int64 (vec2<u32>)
-        ss << storage_name_ << "[" << storage_offset << "]=vec2<u32>(u32("
-           << value << "), select(0u, 0xFFFFFFFFu, i32(" << value << ") < 0));";
-      }
+      // Value is i32, sign-extend to int64 (vec2<u32>).
+      ss << storage_name_ << "[" << storage_offset << "]=vec2<u32>(u32("
+         << value << "), select(0u, 0xFFFFFFFFu, i32(" << value << ") < 0));";
       break;
     case onnxruntime::webgpu::ProgramVariableDataType::Uint64:
-      if (use_storage_type) {
-        // Value is already storage type (vec2<u32>), use directly
-        ss << storage_name_ << "[" << storage_offset << "]=" << value << ";";
-      } else {
-        // Value is u32, zero-extend to uint64 (vec2<u32>)
-        ss << storage_name_ << "[" << storage_offset << "]=vec2<u32>(u32("
-           << value << "), 0u);";
-      }
+      // Value is u32, zero-extend to uint64 (vec2<u32>).
+      ss << storage_name_ << "[" << storage_offset << "]=vec2<u32>(u32("
+         << value << "), 0u);";
       break;
     case onnxruntime::webgpu::ProgramVariableDataType::Boolx4:
       ss << storage_name_ << "[" << storage_offset
@@ -530,6 +522,67 @@ std::string ShaderVariableHelper::SetByOffsetImpl(std::string_view offset, std::
   }
 
   return SS_GET(ss);
+}
+
+std::string ShaderVariableHelper::AtomicPointer(std::string_view word_offset) const {
+  ORT_ENFORCE(segments_ == 1, "Atomic storage access requires a single buffer segment: ", name_);
+  const uint32_t element_bytes = BYTES[static_cast<int>(type_)];
+  if (use_uniform_storage_offset_) {
+    if (element_bytes == 4) {
+      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset]");
+    }
+    if (element_bytes % 4 == 0) {
+      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset * ",
+                                         element_bytes / 4, "u]");
+    }
+    ORT_ENFORCE(element_bytes == 2 && 4 % element_bytes == 0,
+                "Atomic buffer view element size is unsupported: ", name_);
+    ORT_ENFORCE(storage_offset_in_elements_ % 2 == 0,
+                "Atomic f16 buffer view must be aligned to a 32-bit word: ", name_);
+    return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset / 2u]");
+  }
+  const uint64_t byte_offset = static_cast<uint64_t>(storage_offset_in_elements_) * element_bytes;
+  ORT_ENFORCE(byte_offset % 4 == 0, "Atomic buffer view must be aligned to a 32-bit word: ", name_);
+  if (byte_offset == 0) {
+    return MakeStringWithClassicLocale("&", storage_name_, "[", word_offset, "]");
+  }
+  return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + ", byte_offset / 4, "u]");
+}
+
+void ShaderVariableHelper::ValidateSubgroupMatrixStorage() const {
+  ORT_ENFORCE(segments_ == 1, "Subgroup matrix storage access requires a single buffer segment: ", name_);
+  ORT_ENFORCE(type_ == ProgramVariableDataType::Float16 ||
+                  type_ == ProgramVariableDataType::Float32 ||
+                  type_ == ProgramVariableDataType::Uint32 ||
+                  type_ == ProgramVariableDataType::Int8x4 ||
+                  type_ == ProgramVariableDataType::Uint8x4,
+              "Subgroup matrix storage must use scalar floating-point or 32-bit word elements: ", name_);
+  ORT_ENFORCE(type_ != ProgramVariableDataType::Float16 || storage_offset_in_elements_ % 2 == 0,
+              "Subgroup matrix f16 buffer view must be aligned to a 32-bit word: ", name_);
+}
+
+std::string ShaderVariableHelper::SubgroupMatrixLoad(std::string_view matrix_type, std::string_view layout,
+                                                     std::string_view offset, std::string_view stride) const {
+  ValidateSubgroupMatrixStorage();
+  return MakeStringWithClassicLocale("subgroupMatrixLoad<", matrix_type, ", ", layout, ">(&", storage_name_,
+                                     ", ", StorageOffset(offset), ", ", stride, ")");
+}
+
+std::string ShaderVariableHelper::SubgroupMatrixLoad(std::string_view kind, std::string_view element_type,
+                                                     std::string_view columns, std::string_view rows,
+                                                     std::string_view layout, std::string_view offset,
+                                                     std::string_view stride) const {
+  ValidateSubgroupMatrixStorage();
+  return MakeStringWithClassicLocale("subgroupMatrixLoad<", kind, "<", element_type, ", ", columns, ", ", rows,
+                                     ">, ", layout, ">(&", storage_name_, ", ", StorageOffset(offset), ", ", stride,
+                                     ")");
+}
+
+std::string ShaderVariableHelper::SubgroupMatrixStore(std::string_view layout, std::string_view offset,
+                                                      std::string_view value, std::string_view stride) const {
+  ValidateSubgroupMatrixStorage();
+  return MakeStringWithClassicLocale("subgroupMatrixStore<", layout, ">(&", storage_name_,
+                                     ", ", StorageOffset(offset), ", ", value, ", ", stride, ");");
 }
 
 std::string ShaderVariableHelper::StorageOffset(std::string_view offset) const {

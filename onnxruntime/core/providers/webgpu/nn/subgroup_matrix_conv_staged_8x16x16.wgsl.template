@@ -170,7 +170,7 @@ $MAIN {
             let c = (i % (kTileN / 4u)) * 4u;
             var v = vec4<f16>();
             if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {
-                v = input_b[((k0 + r) * uniforms.N_b + n_tile_start + c) / 4u];
+                v = input_b.getByOffset(((k0 + r) * uniforms.N_b + n_tile_start + c) / 4u);
             }
             let s = kElemsA + r * kStrideB + c;
             scratch[s] = v.x;
@@ -185,7 +185,7 @@ $MAIN {
             let c = (i % (kTileK / 4u)) * 4u;
             var v = vec4<f16>();
             if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {
-                v = input_b[((n_tile_start + r) * uniforms.K + k0 + c) / 4u];
+                v = input_b.getByOffset(((n_tile_start + r) * uniforms.K + k0 + c) / 4u);
             }
             let s = kElemsA + r * kStrideB + c;
             scratch[s] = v.x;
