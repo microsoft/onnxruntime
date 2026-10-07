@@ -3529,7 +3529,7 @@ static common::Status ValidateInputsOutputs(gsl::span<const std::string> names,
                                             const InputOutputDefMetaMap& input_output_meta_map,
                                             ArgType arg_type,
                                             [[maybe_unused]] const SessionState& session_state,
-                                            int session_id) {
+                                            uint32_t session_id) {
   ORT_ENFORCE(arg_type == ArgType::kInput || arg_type == ArgType::kOutput, "Valid values kInput, kOutput");
 
   const bool is_inputs = arg_type == ArgType::kInput;
@@ -3682,7 +3682,7 @@ static common::Status ValidateInputs(gsl::span<const std::string> feed_names,
                                      gsl::span<const OrtValue> feeds,
                                      const InputOutputDefMetaMap& input_def_map,
                                      const SessionState& session_state,
-                                     int session_id) {
+                                     uint32_t session_id) {
   return ValidateInputsOutputs(feed_names, feeds, input_def_map, ArgType::kInput, session_state, session_id);
 }
 
@@ -3690,7 +3690,7 @@ static common::Status ValidateOutputs(gsl::span<const std::string> output_names,
                                       const std::vector<OrtValue>* p_fetches,
                                       const InputOutputDefMetaMap& output_def_map,
                                       const SessionState& session_state,
-                                      int session_id) {
+                                      uint32_t session_id) {
   if (output_names.empty()) {
     return common::Status(common::ONNXRUNTIME, common::INVALID_ARGUMENT, "At least one output should be requested.");
   }
