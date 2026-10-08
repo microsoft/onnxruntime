@@ -73,6 +73,16 @@ export const binding =
     /** @internal Compares native WebGPU buffer handles for binding lifetime tests. */
     // eslint-disable-next-line @typescript-eslint/naming-convention
     __testGpuBuffersAlias: (first: Tensor, second: Tensor) => boolean;
+    /** @internal Available only in ORT_NODEJS_TEST_EP_CONTEXT builds. */
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    __testCompileEpContextModel?: (
+      libraryPath: string,
+      registrationName: string,
+      inputModel: Buffer,
+    ) => { model: Buffer; context: Buffer; contextName: string };
+    /** @internal Available only in ORT_NODEJS_TEST_EP_CONTEXT builds. */
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    __testUnregisterEpContextPlugin?: (registrationName: string) => void;
   };
 
 let ortInitialized = false;
