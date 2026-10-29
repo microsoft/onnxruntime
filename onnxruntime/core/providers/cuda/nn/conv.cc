@@ -85,6 +85,7 @@ Status Conv<T, NHWC>::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr 
         nhwc_dims.push_back(orig_shape[perm[i]]);
       }
 
+      // Untagged: kernel-lifetime buffer, filled at init on the synchronized default stream.
       W_ = Tensor::Create(tensor.DataType(), TensorShape(nhwc_dims), std::move(alloc));
 
       auto status = cuda::Transpose::DoTranspose(GetDeviceProp(),
