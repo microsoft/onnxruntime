@@ -20,6 +20,7 @@
 #include "core/common/logging/sinks/clog_sink.h"
 #include "core/common/span_utils.h"
 #include "core/framework/allocator.h"
+#include "core/framework/TensorSeq.h"
 #include "core/graph/graph.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/session/allocator_adapters.h"
@@ -48,6 +49,14 @@ void AddFloatValueInfo(ONNX_NAMESPACE::ValueInfoProto* vi, const char* name,
   }
 }
 
+// The element shape is left unset: it is whatever the sequence ops infer, and declaring one here
+// would only give graph resolution a chance to disagree with that.
+void AddFloatSequenceValueInfo(ONNX_NAMESPACE::ValueInfoProto* vi, const char* name) {
+  vi->set_name(name);
+  vi->mutable_type()->mutable_sequence_type()->mutable_elem_type()->mutable_tensor_type()->set_elem_type(
+      ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+}
+
 // Single Softmax node over X[2,3,4]. With opset >= 13 the kernel transposes `axis` to the innermost
 // dim first, and that transpose is what allocates the two intermediates; when `axis` is already the
 // innermost dim the kernel works in place on the input and output and allocates nothing.
@@ -72,6 +81,60 @@ std::string BuildSoftmaxModelBytes(int64_t axis) {
   attr->set_name("axis");
   attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
   attr->set_i(axis);
+
+  return model.SerializeAsString();
+}
+
+// SequenceConstruct copies A and B, SequenceInsert copies C and the two elements it carries over, and
+// SequenceErase copies the two it keeps.
+//
+// `with_identity` appends an Identity over the sequence and makes that the graph output. IdentityOp
+// copies the elements only if its output does not alias its input, and the planner never aliases a
+// graph output.
+std::string BuildSequenceModelBytes(bool with_identity) {
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
+  auto* opset = model.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(17);
+
+  auto* graph = model.mutable_graph();
+  graph->set_name("sequence_stream_allocation");
+  AddFloatValueInfo(graph->add_input(), "A", {2, 3});
+  AddFloatValueInfo(graph->add_input(), "B", {2, 3});
+  AddFloatValueInfo(graph->add_input(), "C", {2, 3});
+  AddFloatValueInfo(graph->add_output(), "Y", {2, 3});
+  AddFloatSequenceValueInfo(graph->add_output(), with_identity ? "S3" : "S2");
+
+  // Scalar int64 positions. Both are CPU inputs in the CUDA kernel defs, so they never reach the
+  // device allocator being recorded.
+  auto add_position = [graph](const char* name, int64_t value) {
+    auto* init = graph->add_initializer();
+    init->set_name(name);
+    init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    init->add_int64_data(value);
+  };
+  add_position("erase_pos", 0);
+  add_position("at_pos", 1);
+
+  auto add_node = [graph](const char* name, const char* op_type,
+                          std::initializer_list<const char*> inputs, const char* output) {
+    auto* node = graph->add_node();
+    node->set_name(name);
+    node->set_op_type(op_type);
+    for (const char* input : inputs) {
+      node->add_input(input);
+    }
+    node->add_output(output);
+  };
+
+  add_node("construct", "SequenceConstruct", {"A", "B"}, "S0");   // [A, B]
+  add_node("insert", "SequenceInsert", {"S0", "C"}, "S1");        // [A, B, C]
+  add_node("erase", "SequenceErase", {"S1", "erase_pos"}, "S2");  // [B, C]
+  add_node("at", "SequenceAt", {"S2", "at_pos"}, "Y");            // C
+  if (with_identity) {
+    add_node("identity", "Identity", {"S2"}, "S3");  // [B, C]
+  }
 
   return model.SerializeAsString();
 }
@@ -151,6 +214,10 @@ class CudaKernelStreamAllocationTest : public ::testing::Test {
 
   static std::vector<float> ReadFetch(const OrtValue& value) { return ReadTensor(value.Get<Tensor>()); }
 
+  static std::vector<float> ReadSeqElement(const OrtValue& value, size_t index) {
+    return ReadTensor(value.Get<TensorSeq>().Get(index));
+  }
+
   std::shared_ptr<StreamRecordingCudaAllocator> recorder_;
   std::unique_ptr<OrtAllocatorImplWrappingIAllocator> ort_allocator_;
   // Declared last so it is destroyed first, before the allocator it holds a reference to.
@@ -194,6 +261,42 @@ TEST_F(CudaKernelStreamAllocationTest, SoftmaxTransposeIntermediatesAreOnTheRunS
   EXPECT_NEAR(y[0] + y[4] + y[8], 1.0f, 1e-5f);
   EXPECT_LT(y[0], y[4]);
   EXPECT_LT(y[4], y[8]);
+}
+
+// The element copies in SequenceConstruct, SequenceInsert, SequenceErase and IdentityOp.
+TEST_F(CudaKernelStreamAllocationTest, SequenceElementCopiesAreOnTheRunStream) {
+  std::vector<float> a_data{1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+  std::vector<float> b_data{10.f, 20.f, 30.f, 40.f, 50.f, 60.f};
+  std::vector<float> c_data{100.f, 200.f, 300.f, 400.f, 500.f, 600.f};
+
+  NameMLValMap feeds;
+  feeds.emplace("A", CpuInput(a_data, {2, 3}));
+  feeds.emplace("B", CpuInput(b_data, {2, 3}));
+  feeds.emplace("C", CpuInput(c_data, {2, 3}));
+
+  // Without Identity: 2 (construct) + 3 (insert) + 2 (erase) element copies, plus the graph's own
+  // tensors. The exact total depends on how the inputs reach the device, so the baseline is
+  // measured rather than predicted, and only the floor the element copies establish is asserted.
+  const std::vector<std::string> baseline_names{"Y", "S2"};
+  std::vector<OrtValue> baseline_fetches;
+  ASSERT_NO_FATAL_FAILURE(
+      RunRecorded(BuildSequenceModelBytes(/*with_identity*/ false), feeds, baseline_names, baseline_fetches));
+  ASSERT_GE(recorder_->stream_allocs, 7);
+  const int baseline_tagged = recorder_->stream_allocs;
+
+  const std::vector<std::string> output_names{"Y", "S3"};
+  std::vector<OrtValue> fetches;
+  ASSERT_NO_FATAL_FAILURE(
+      RunRecorded(BuildSequenceModelBytes(/*with_identity*/ true), feeds, output_names, fetches));
+  // A zero delta would mean Identity's output was aliased after all and its copy loop never ran.
+  EXPECT_EQ(recorder_->stream_allocs, baseline_tagged + 2)
+      << "The Identity node should add exactly one stream tagged allocation per sequence element.";
+
+  // SequenceAt(1) of [B, C] is C, and the sequence output is [B, C] either way.
+  EXPECT_EQ(ReadFetch(fetches[0]), c_data);
+  ASSERT_EQ(fetches[1].Get<TensorSeq>().Size(), static_cast<size_t>(2));
+  EXPECT_EQ(ReadSeqElement(fetches[1], 0), b_data);
+  EXPECT_EQ(ReadSeqElement(fetches[1], 1), c_data);
 }
 
 }  // namespace test
