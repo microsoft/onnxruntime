@@ -1,0 +1,184 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+//
+// Subgroup-size-16 MatMul/Gemm kernel for Intel GPUs. Computes alpha * A x B for one batch slice per
+// z-workgroup; mm_write applies the epilogue (bias, activation, output layout).
+//
+// The caller defines mm_readA, mm_readB, mm_write and their type aliases. When has_batch_dims is set it also
+// defines `batchIndices` (the indices of the batch slice) before this template's main body.
+//
+// Workgroup: workgroup_rows x workgroup_cols invocations, where each row of workgroup_cols invocations is exactly
+// one subgroup. An invocation computes rows_per_invocation rows x 4 columns of the output. The columns are
+// workgroup_cols apart, or adjacent in one vec4 when is_vec4 is set.
+//
+// K loop: B tiles of tile_k rows are double-buffered in workgroup memory. While the current tile is used, the next
+// one is loaded into registers, so its global-memory latency overlaps the math and each tile needs one barrier.
+// A is read per subgroup lane: subgroupBroadcast takes lane indices, so A is not addressed by tileCol.
+//
+#use loop
+
+// Output rows per invocation.
+#param rows_per_invocation
+// Invocations along X (one subgroup) and subgroups along Y of a workgroup.
+#param workgroup_cols
+#param workgroup_rows
+// K depth of a tile.
+#param tile_k
+// Width of a B tile row in workgroup memory: workgroup_cols vec4 values, or four times as many scalars.
+#param b_columns
+// B tile rows an invocation loads per tile, and B elements it loads per row (one vec4, or four scalars).
+#param b_rows_per_invocation
+#param b_col_loads
+// A registers per invocation: ceil(rows / 4) vec4 values with vec4 A loads, else one scalar per row.
+#param a_register_count
+// With vec4 A loads one broadcast serves k_steps_per_group K steps of a row, else each step broadcasts.
+#param k_groups
+#param k_steps_per_group
+#param a_vec4
+#param is_vec4
+#param use_f32_accumulation
+#param has_alpha
+#param has_batch_dims
+#param need_handle_matmul
+
+#if use_f32_accumulation
+alias acc_element_t = f32;
+#else
+alias acc_element_t = output_element_t;
+#endif
+
+// With an empty A or B (Gemm), the inputs and their type aliases are absent and the product is zero.
+#if need_handle_matmul
+var<workgroup> mm_Bsub: array<array<array<b_value_t, b_columns>, tile_k>, 2>;
+#endif
+
+$MAIN {
+  let batch = i32(logical_workgroup_id.z);
+  let tileCol = i32(local_id.x % workgroup_cols);
+  let localRow = i32(local_id.x / workgroup_cols);
+  let globalRowStart = i32(logical_workgroup_id.y) * (workgroup_rows * rows_per_invocation) + localRow * rows_per_invocation;
+  let globalColStart = i32(logical_workgroup_id.x) * b_columns + tileCol;
+  var acc: array<vec4<acc_element_t>, rows_per_invocation>;
+
+#if need_handle_matmul
+  let lane = i32(sg_id);
+  let numTiles = (uniforms.dim_inner - 1) / tile_k + 1;
+  var b_cache: vec4<b_element_t>;
+  var a_regs: array<a_value_t, a_register_count>;
+
+  // Load tile 0 of B into buffer 0.
+  loop(b_row_i, 0, b_rows_per_invocation) {
+    loop(b_col_i, 0, b_col_loads) {
+      mm_Bsub[0][localRow * b_rows_per_invocation + b_row_i][tileCol + b_col_i * workgroup_cols] =
+          mm_readB(batch, localRow * b_rows_per_invocation + b_row_i, globalColStart + b_col_i * workgroup_cols
+#if has_batch_dims
+                   , batchIndices
+#endif
+                   );
+    }
+  }
+  workgroupBarrier();
+
+  for (var t = 0; t < i32(numTiles); t++) {
+    let kStart = t * tile_k;
+    let curr = t % 2;
+
+    // Prefetch the next B tile into registers. mm_readB returns zero past dim_inner, so the prefetch in the last
+    // iteration is harmless.
+    var next_b: array<array<b_value_t, b_col_loads>, b_rows_per_invocation>;
+    loop(b_row_i, 0, b_rows_per_invocation) {
+      loop(b_col_i, 0, b_col_loads) {
+        next_b[b_row_i][b_col_i] =
+            mm_readB(batch, kStart + tile_k + localRow * b_rows_per_invocation + b_row_i, globalColStart + b_col_i * workgroup_cols
+#if has_batch_dims
+                     , batchIndices
+#endif
+                     );
+      }
+    }
+
+#if a_vec4
+    // Lane l holds row (l / 4 + 4 * slot) and vec4 column (l % 4) of the A tile. With fewer than 4 rows the extra
+    // lanes load duplicates.
+    loop(a_slot_i, 0, a_register_count) {
+#if rows_per_invocation >= 4
+      a_regs[a_slot_i] = mm_readA(batch, globalRowStart + lane / 4 + 4 * a_slot_i, kStart / 4 + lane % 4
+#else
+      a_regs[a_slot_i] = mm_readA(batch, globalRowStart + (lane / 4) % rows_per_invocation, kStart / 4 + lane % 4
+#endif
+#if has_batch_dims
+                                    , batchIndices
+#endif
+                                    );
+    }
+#else
+    // Every lane holds K element `lane` of each row.
+    loop(a_row_i, 0, rows_per_invocation) {
+      a_regs[a_row_i] = mm_readA(batch, globalRowStart + a_row_i, kStart + lane
+#if has_batch_dims
+                                   , batchIndices
+#endif
+                                   );
+    }
+#endif
+
+    loop(k_group_i, 0, k_groups) {
+      {
+#if a_vec4
+        // Broadcast lane (row % 4) * 4 + k_group of each row: its vec4 holds K steps 4 * k_group .. 4 * k_group + 3.
+        var a_row: array<a_value_t, rows_per_invocation>;
+        loop(a_bcast_i, 0, rows_per_invocation) {
+          a_row[a_bcast_i] = subgroupBroadcast(a_regs[a_bcast_i / 4], (a_bcast_i % 4) * 4 + k_group_i);
+        }
+#endif
+        loop(k_step_i, 0, k_steps_per_group) {
+          {
+            const k_row = k_group_i * k_steps_per_group + k_step_i;
+#if is_vec4
+            b_cache = mm_Bsub[curr][k_row][tileCol];
+#else
+            b_cache = vec4<b_element_t>(mm_Bsub[curr][k_row][tileCol],
+                                        mm_Bsub[curr][k_row][tileCol + workgroup_cols],
+                                        mm_Bsub[curr][k_row][tileCol + 2 * workgroup_cols],
+                                        mm_Bsub[curr][k_row][tileCol + 3 * workgroup_cols]);
+#endif
+            loop(acc_row_i, 0, rows_per_invocation) {
+#if a_vec4
+              acc[acc_row_i] += acc_element_t(a_row[acc_row_i][k_step_i]) * vec4<acc_element_t>(b_cache);
+#else
+              acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_regs[acc_row_i], k_row)) * vec4<acc_element_t>(b_cache);
+#endif
+            }
+          }
+        }
+      }
+    }
+
+    // The other buffer was last read in iteration t - 1, which every invocation finished before its barrier.
+    loop(b_row_i, 0, b_rows_per_invocation) {
+      loop(b_col_i, 0, b_col_loads) {
+        mm_Bsub[1 - curr][localRow * b_rows_per_invocation + b_row_i][tileCol + b_col_i * workgroup_cols] =
+            next_b[b_row_i][b_col_i];
+      }
+    }
+    workgroupBarrier();
+  }
+
+#if has_alpha
+  loop(alpha_row_i, 0, rows_per_invocation) {
+    acc[alpha_row_i] *= acc_element_t(uniforms.alpha);
+  }
+#endif
+#endif
+
+  loop(out_row_i, 0, rows_per_invocation) {
+#if is_vec4
+    mm_write(batch, globalRowStart + out_row_i, globalColStart, output_value_t(acc[out_row_i]));
+#else
+    loop(out_col_i, 0, 4) {
+      mm_write(batch, globalRowStart + out_row_i, globalColStart + out_col_i * workgroup_cols,
+               output_value_t(acc[out_row_i][out_col_i]));
+    }
+#endif
+  }
+}
