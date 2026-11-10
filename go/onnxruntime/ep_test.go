@@ -293,8 +293,8 @@ func TestEPRegistryLifetime(t *testing.T) {
 	if err := UnregisterExecutionProviderLibrary("go_unknown"); err == nil || !strings.Contains(err.Error(), "protected options") {
 		t.Fatalf("clone protection: %v", err)
 	}
-	if !clone.protected {
-		t.Fatal("clone lost protection")
+	if !clone.successfulV2 || !clone.protected {
+		t.Fatal("clone lost selection state")
 	}
 	checkEPAdd(t, clone, false)
 	checkEPAdd(t, clone, true)
@@ -315,8 +315,8 @@ func TestEPRegistryLifetime(t *testing.T) {
 		if !errors.As(err, &native) {
 			t.Fatalf("expected native append error, got %v", err)
 		}
-		if !o.protected {
-			t.Fatal("failed append protection")
+		if !o.protected || o.successfulV2 {
+			t.Fatal("failed append protection/state")
 		}
 		if err := UnregisterExecutionProviderLibrary("go_unknown"); err == nil || !strings.Contains(err.Error(), "protected options") {
 			t.Fatalf("failed append unload guard: %v", err)
@@ -401,6 +401,9 @@ func TestEPRegistryLifetime(t *testing.T) {
 			if err != nil {
 				o.Close()
 				t.Fatal(err)
+			}
+			if !clone.policyAttempted {
+				t.Fatal("clone lost policy state")
 			}
 			var session *Session
 			if fromBytes {

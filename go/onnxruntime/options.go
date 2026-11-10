@@ -16,12 +16,16 @@ import (
 // SessionOptions configures how a Session is created. While a session is being
 // created from them, mutations return an error and Close defers native release.
 type SessionOptions struct {
-	handle     *C.OrtSessionOptions
-	mu         sync.Mutex
-	creationMu sync.Mutex
-	creating   bool
-	closed     bool
-	protected  bool
+	handle          *C.OrtSessionOptions
+	mu              sync.Mutex
+	creationMu      sync.Mutex
+	creating        bool
+	closed          bool
+	protected       bool
+	policyAttempted bool
+	successfulV2    bool
+	legacyProvider  bool
+	resources       sessionResources
 }
 
 // NewSessionOptions creates a new SessionOptions with default values.
@@ -114,14 +118,19 @@ func (o *SessionOptions) AppendExecutionProvider(name string, options map[string
 		return err
 	}
 	defer o.unlock()
+	var err error
 	switch name {
 	case "CUDA", "CUDAExecutionProvider":
-		return o.appendCUDA(options)
+		err = o.appendCUDA(options)
 	case "TensorRT", "TensorrtExecutionProvider":
-		return o.appendTensorRT(options)
+		err = o.appendTensorRT(options)
 	default:
-		return o.appendGenericProvider(name, options)
+		err = o.appendGenericProvider(name, options)
 	}
+	if err == nil {
+		o.legacyProvider = true
+	}
+	return err
 }
 
 // Clone creates a copy of the session options. The copy shares legacy provider
@@ -141,7 +150,15 @@ func (o *SessionOptions) Clone() (*SessionOptions, error) {
 }
 
 // cloneLocked requires the source options mutex and package mu.
+// Constructors use the same native snapshot as public Clone. Retain the buffer
+// only after native cloning and source-buffer restoration succeed.
 func (o *SessionOptions) cloneLocked() (*SessionOptions, error) {
+	return o.cloneLockedWithRestore(restoreSourceModelBuffer, releaseNativeOptions)
+}
+
+// The operation parameters keep native restoration failure testable without a
+// public fault-injection setting. Both callers hold the source and package locks.
+func (o *SessionOptions) cloneLockedWithRestore(restore func(*SessionOptions) error, release func(*SessionOptions)) (*SessionOptions, error) {
 	var out *C.OrtSessionOptions
 	if err := checkStatus(C.ort_CloneSessionOptions(o.handle, &out)); err != nil {
 		if out != nil {
@@ -149,7 +166,14 @@ func (o *SessionOptions) cloneLocked() (*SessionOptions, error) {
 		}
 		return nil, wrapErr("clone session options", err)
 	}
-	clone := &SessionOptions{handle: out}
+	clone := &SessionOptions{handle: out, policyAttempted: o.policyAttempted, successfulV2: o.successfulV2, legacyProvider: o.legacyProvider, resources: o.resources}
+	if o.resources.source != nil {
+		if err := restore(clone); err != nil {
+			release(clone)
+			return nil, err
+		}
+	}
+	clone.resources.retain()
 	if o.protected {
 		clone.protectLocked()
 	}
@@ -400,10 +424,11 @@ func (o *SessionOptions) Close() error {
 	return nil
 }
 
-// releaseLocked requires o.mu.
+// releaseLocked requires o.mu; native options must precede their resources.
 func (o *SessionOptions) releaseLocked() {
 	if o.handle != nil {
 		releaseNativeOptions(o)
+		o.resources.release()
 		mu.Lock()
 		if o.protected {
 			protectedOptionsCount--
@@ -529,6 +554,19 @@ func validateStringMap(values map[string]string, context string) error {
 		}
 	}
 	return nil
+}
+
+// SetDeterministicCompute requests deterministic kernels where supported by the
+// provider. Requires API 17. It does not guarantee determinism for every kernel.
+func (o *SessionOptions) SetDeterministicCompute(enabled bool) error {
+	if err := checkInit(); err != nil {
+		return err
+	}
+	if err := o.lockUsable("set deterministic compute"); err != nil {
+		return err
+	}
+	defer o.unlock()
+	return wrapErr("set deterministic compute", checkStatus(C.ort_SetDeterministicCompute(o.handle, C.bool(enabled))))
 }
 
 func releaseNativeOptions(o *SessionOptions) {

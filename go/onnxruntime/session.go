@@ -30,6 +30,7 @@ type Session struct {
 	outputs   []IOInfo
 	nameCache map[string]*C.char
 	closed    bool
+	resources sessionResources
 }
 
 // NewSession creates a session from an ONNX model file.
@@ -406,6 +407,7 @@ func (s *Session) Close() error {
 	s.nameCache = nil
 	C.ort_ReleaseSession(s.handle)
 	s.handle = nil
+	s.resources.release()
 	sessionCount.Add(-1)
 	return nil
 }
@@ -433,6 +435,9 @@ func reserveSessionCreationWithClone(opts *SessionOptions, clone func(*SessionOp
 	if err := checkInit(); err != nil {
 		return nil, nil, err
 	}
+	if err := opts.validateSessionResourcesLocked(); err != nil {
+		return nil, nil, err
+	}
 	opts.creating = true
 	inFlightSessionCreates++
 	snapshot, err := clone(opts)
@@ -445,7 +450,13 @@ func reserveSessionCreationWithClone(opts *SessionOptions, clone func(*SessionOp
 	return snapshot, env, nil
 }
 
+// Transfer the exact buffer after native construction
+// and introspection succeed. Failed construction releases both with the snapshot.
 func finishSessionCreation(source, snapshot *SessionOptions, session *Session) {
+	if session != nil {
+		session.resources = snapshot.resources
+		snapshot.resources = sessionResources{}
+	}
 	_ = snapshot.Close()
 	source.mu.Lock()
 	source.creating = false

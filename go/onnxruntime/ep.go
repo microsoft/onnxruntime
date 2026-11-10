@@ -365,6 +365,9 @@ func (o *SessionOptions) AppendExecutionProviderV2(devices []*EPDevice, options 
 	}
 	o.protectLocked()
 	err := checkStatus(C.ort_SessionOptionsAppendExecutionProvider_V2(o.handle, env, &pointers[0], C.size_t(len(pointers)), kp, vp, C.size_t(len(keys))))
+	if err == nil {
+		o.successfulV2 = true
+	}
 	return wrapErr("append execution provider V2", err)
 }
 
@@ -389,7 +392,11 @@ func (o *SessionOptions) SetEPSelectionPolicy(policy ExecutionProviderDevicePoli
 	if policy < ExecutionProviderDevicePolicyDefault || policy > ExecutionProviderDevicePolicyMinOverallPower {
 		return fmt.Errorf("ort: invalid EP selection policy %d", policy)
 	}
+	if o.resources.source != nil && apiVersion < policyBufferAPI {
+		return policyBufferError(apiVersion)
+	}
 	o.protectLocked()
+	o.policyAttempted = true
 	return wrapErr("set EP selection policy", checkStatus(C.ort_SessionOptionsSetEpSelectionPolicy(o.handle, C.OrtExecutionProviderDevicePolicy(policy))))
 }
 

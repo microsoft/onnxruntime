@@ -11,8 +11,15 @@
 // SessionOptions.IsMemPatternEnabled require API 27. Unsupported operations
 // return an OrtError with ErrorCodeNotImplemented.
 // Plugin registration, discovery, V2 selection and device policies require API 22.
+// Deterministic compute requires API 17; I/O binding synchronization requires API 10.
+// Weightless source model buffers require API 29. The binding copies source bytes
+// into native storage and retains them through clones and sessions until Close.
+// Buffer sessions require successful explicit V2 selection or, from API 32, a
+// selection policy. Below API 32 a policy with a buffer is rejected because native
+// policy selection omits the buffer. Fresh options reset selection state.
+// Public clones and private constructor snapshots restore the native buffer.
 // Linux CPU race tests cover ORT 1.27.0/API 27, 1.28.3/API 28,
-// 1.29.1/API 29, 1.30.0/API 30, and 1.31.0/API 31.
+// 1.29.1/API 29, 1.30.0/API 30, 1.31.0/API 31, and 1.32.0/API 32.
 // Opt-in plugin tests require a selected-provider compute event in the native
 // profile. WebGPU 0.4.0 with ORT 1.31.0 covers standard Mul only. The test
 // proves execution on the plugin EP, not which adapter the plugin selected.
