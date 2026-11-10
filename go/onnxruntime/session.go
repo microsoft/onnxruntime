@@ -450,7 +450,7 @@ func reserveSessionCreationWithClone(opts *SessionOptions, clone func(*SessionOp
 	return snapshot, env, nil
 }
 
-// Transfer the exact buffer after native construction
+// Transfer the exact buffer and reader registration after native construction
 // and introspection succeed. Failed construction releases both with the snapshot.
 func finishSessionCreation(source, snapshot *SessionOptions, session *Session) {
 	if session != nil {

@@ -491,6 +491,8 @@ func TestAPIFeatureGates(t *testing.T) {
 		minimum int
 		call    func() error
 	}{
+		{"SetEPContextDataReader", 31, func() error { return opts.SetEPContextDataReader(func(string) ([]byte, error) { return nil, nil }, 1) }},
+		{"ClearEPContextDataReader", 31, func() error { return opts.ClearEPContextDataReader() }},
 		{"SetDeterministicCompute", 17, func() error { return opts.SetDeterministicCompute(true) }},
 		{"SynchronizeInputs", 10, func() error { return featureGateSynchronize(t, true) }},
 		{"SynchronizeOutputs", 10, func() error { return featureGateSynchronize(t, false) }},
@@ -785,6 +787,7 @@ func TestEPIntegrationOptIn(t *testing.T) {
 	for _, tc := range []struct{ variable, selector string }{
 		{"ORT_TEST_WEBGPU_EP_PATH", "^TestEPWebGPUIntegration$"},
 		{"ORT_TEST_PLUGIN_EP_PATH", "^TestEPPluginIntegration$"},
+		{"ORT_TEST_PLUGIN_EP_PATH", "^TestEPContextPluginIntegration$"},
 	} {
 		for _, value := range []string{"", "/definitely/missing/plugin.so", invalid} {
 			t.Run(tc.selector+"/"+value, func(t *testing.T) {

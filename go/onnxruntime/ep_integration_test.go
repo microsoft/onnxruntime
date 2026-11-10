@@ -2,6 +2,7 @@ package onnxruntime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -225,4 +227,109 @@ func copyPluginDirectory(t *testing.T, path string) string {
 func TestEPPluginIntegration(t *testing.T) {
 	path := integrationPluginPath(t, "ORT_TEST_PLUGIN_EP_PATH")
 	pluginInferenceLifecycle(t, copyPluginDirectory(t, path), "go_example_ep", false)
+}
+
+func TestEPContextPluginIntegration(t *testing.T) {
+	path := integrationPluginPath(t, "ORT_TEST_PLUGIN_EP_PATH")
+	d := pluginDevice(t, "go_example_ep", path, false)
+	if APIVersion() < 31 {
+		t.Fatal("EPContext reader integration requires API 31")
+	}
+	directory := t.TempDir()
+	model := filepath.Join(directory, "context.onnx")
+	o := pluginOptions(t, d)
+	for key, value := range map[string]string{"ep.context_enable": "1", "ep.context_embed_mode": "0", "ep.context_file_path": model} {
+		if err := o.AddConfigEntry(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := NewSession(testdataPath("mul_f32.onnx"), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeEPResource(t, s)
+	closeEPResource(t, o)
+	if _, err := os.Stat(model); err != nil {
+		t.Fatalf("generated EPContext model: %v", err)
+	}
+	payloads, err := filepath.Glob(filepath.Join(directory, "*.ctx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payloads) != 1 {
+		t.Fatalf("expected one external EPContext payload, got %v", payloads)
+	}
+	payloadPath := payloads[0]
+	payload, err := os.ReadFile(payloadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(payload) != "binary_data" {
+		t.Fatalf("example context payload: %q", payload)
+	}
+	logicalName := filepath.Base(payloadPath)
+	if err := os.Remove(payloadPath); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	reader := func(name string) ([]byte, error) {
+		calls.Add(1)
+		if name != logicalName {
+			return nil, fmt.Errorf("context name %q, expected %q", name, logicalName)
+		}
+		return payload, nil
+	}
+	load := pluginOptions(t, d)
+	if err := load.SetEPContextDataReader(reader, uint64(len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := NewSession(model, load)
+	if err != nil {
+		t.Fatalf("load context with reader: %v", err)
+	}
+	closeEPResource(t, loaded)
+	closeEPResource(t, load)
+	if calls.Load() == 0 {
+		t.Fatal("EPContext reader was not called")
+	}
+	t.Logf("reader loaded logical payload %q (%d bytes)", logicalName, len(payload))
+	// A valid fallback file must never hide a configured reader failure.
+	if err := os.WriteFile(payloadPath, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range contextReaderFailureCases(payload) {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := pluginOptions(t, d)
+			var invoked atomic.Int32
+			if err := opts.SetEPContextDataReader(func(name string) ([]byte, error) { invoked.Add(1); return tc.reader(name) }, tc.limit); err != nil {
+				t.Fatal(err)
+			}
+			failed, err := NewSession(model, opts)
+			if failed != nil {
+				closeEPResource(t, failed)
+			}
+			requireOrtCode(t, err, tc.code)
+			if invoked.Load() == 0 || !strings.Contains(err.Error(), tc.diagnostic) {
+				t.Fatalf("reader failure did not propagate: calls %d, %v", invoked.Load(), err)
+			}
+		})
+	}
+	t.Run("unsupported_read", func(t *testing.T) {
+		opts := pluginOptions(t, d)
+		if err := opts.AddConfigEntry("ep.example_ep.test_ep_context_data_support", "0"); err != nil {
+			t.Fatal(err)
+		}
+		var invoked atomic.Int32
+		if err := opts.SetEPContextDataReader(func(string) ([]byte, error) { invoked.Add(1); return payload, nil }, uint64(len(payload))); err != nil {
+			t.Fatal(err)
+		}
+		failed, err := NewSession(model, opts)
+		if failed != nil {
+			closeEPResource(t, failed)
+		}
+		var native *OrtError
+		if !errors.As(err, &native) || native.Code != ErrorCodeFail || !strings.Contains(err.Error(), "does not support the registered EPContext data read callback") || invoked.Load() != 0 {
+			t.Fatalf("unsupported READ: calls %d, error %v", invoked.Load(), err)
+		}
+	})
 }
