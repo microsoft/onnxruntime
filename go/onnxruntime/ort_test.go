@@ -23,6 +23,7 @@ const initRaceEnv = "ORT_TEST_INIT_RACE"
 
 const initRetryEnv = "ORT_TEST_INIT_RETRY"
 const initFailureEnv = "ORT_TEST_INIT_FAILURE"
+const epShutdownEnv = "ORT_TEST_EP_SHUTDOWN"
 
 var testRuntimePath string
 
@@ -58,7 +59,7 @@ func TestMain(m *testing.M) {
 		}
 	}
 	code := m.Run()
-	if !IsInitialized() {
+	if !IsInitialized() && (os.Getenv(epShutdownEnv) != "1" || !shutdown.Load()) {
 		println("failed to init ORT: tests did not initialize the runtime")
 		code = 1
 	}
@@ -247,6 +248,18 @@ func TestInitBadPathRetryable(t *testing.T) {
 			t.Fatalf("expected uninitialized build-info error, got %v", err)
 		}
 		var opts *SessionOptions
+		for _, call := range []func() error{
+			func() error { return RegisterExecutionProviderLibrary("", "") },
+			func() error { return UnregisterExecutionProviderLibrary("") },
+			func() error { _, err := GetEPDevices(); return err },
+			func() error { return opts.AppendExecutionProviderV2(nil, nil) },
+			func() error { return opts.SetEPSelectionPolicy(-1) },
+		} {
+			if err := call(); !errors.Is(err, errNotInitialized) {
+				t.Fatalf("pre-init plugin operation: %v", err)
+			}
+		}
+
 		if _, err := opts.GetExecutionMode(); !errors.Is(err, errNotInitialized) {
 			t.Fatalf("pre-init getter: %v", err)
 		}
@@ -485,6 +498,40 @@ func TestAPIFeatureGates(t *testing.T) {
 			}
 			return err
 		}},
+		{"RegisterExecutionProviderLibrary", 22, func() error {
+			err := RegisterExecutionProviderLibrary("go_feature_missing", filepath.Join(t.TempDir(), "missing-plugin"))
+			if APIVersion() >= 22 {
+				var native *OrtError
+				if !errors.As(err, &native) {
+					t.Fatalf("expected native load error, got %v", err)
+				}
+				return nil
+			}
+			return err
+		}},
+		{"UnregisterExecutionProviderLibrary", 22, func() error {
+			err := UnregisterExecutionProviderLibrary("go_feature_unknown")
+			if APIVersion() >= 22 {
+				var native *OrtError
+				if !errors.As(err, &native) {
+					t.Fatalf("expected native unregister error, got %v", err)
+				}
+				return nil
+			}
+			return err
+		}},
+		{"GetEPDevices", 22, func() error { _, err := GetEPDevices(); return err }},
+		{"AppendExecutionProviderV2", 22, func() error {
+			if APIVersion() < 22 {
+				return opts.AppendExecutionProviderV2(nil, nil)
+			}
+			if !hasCPUEPDevice(t) {
+				return nil // no device to append; the policy case covers the API 22 gate
+			}
+			return opts.AppendExecutionProviderV2([]*EPDevice{cpuEPDevice(t)}, nil)
+		}},
+		{"SetEPSelectionPolicy", 22, func() error { return opts.SetEPSelectionPolicy(ExecutionProviderDevicePolicyPreferCPU) }},
+
 		{"GetExecutionMode", 27, func() error {
 			mode, err := opts.GetExecutionMode()
 			if err == nil && mode != ExecutionModeSequential {
@@ -512,7 +559,7 @@ func TestAPIFeatureGates(t *testing.T) {
 			if !errors.As(err, &native) || native.Code != ErrorCodeNotImplemented {
 				t.Fatalf("expected typed unsupported error, got %v", err)
 			}
-			for _, text := range []string{"requires API 27", "negotiated API " + strconv.Itoa(APIVersion())} {
+			for _, text := range []string{"requires API " + strconv.Itoa(tc.minimum), "negotiated API " + strconv.Itoa(APIVersion())} {
 				if !strings.Contains(native.Msg, text) {
 					t.Errorf("missing %q in %q", text, native.Msg)
 				}
@@ -681,3 +728,52 @@ static const char* ORT_API_CALL get_version(void) { return "injected-runtime"; }
 static const OrtApiBase base = {get_api, get_version};
 ORT_EXPORT const OrtApiBase* ORT_API_CALL OrtGetApiBase(void) { return &base; }
 `
+
+func integrationPluginPath(t *testing.T, variable string) string {
+	t.Helper()
+	path, present := os.LookupEnv(variable)
+	if !present {
+		t.Skipf("%s is absent", variable)
+	}
+	if path == "" {
+		t.Fatalf("%s is explicitly empty", variable)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("%s plugin file %q: %v", variable, path, err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("%s plugin path %q is not a regular file", variable, path)
+	}
+	return path
+}
+
+func TestEPIntegrationOptIn(t *testing.T) {
+	invalid := filepath.Join(t.TempDir(), "invalid_plugin.so")
+	if err := os.WriteFile(invalid, []byte("not a plugin library"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ variable, selector string }{
+		{"ORT_TEST_WEBGPU_EP_PATH", "^TestEPWebGPUIntegration$"},
+		{"ORT_TEST_PLUGIN_EP_PATH", "^TestEPPluginIntegration$"},
+	} {
+		for _, value := range []string{"", "/definitely/missing/plugin.so", invalid} {
+			t.Run(tc.selector+"/"+value, func(t *testing.T) {
+				out, err := runRuntimeChild(t, ".", testRuntimePath, "", tc.selector, tc.variable+"="+value)
+				diagnostic := "register plugin"
+				switch value {
+				case "":
+					diagnostic = "explicitly empty"
+				case "/definitely/missing/plugin.so":
+					diagnostic = "plugin file"
+				}
+				if err == nil || !strings.Contains(string(out), diagnostic) {
+					t.Fatalf("opt-in negative: %v\n%s", err, out)
+				}
+				if strings.Contains(string(out), "is not available") {
+					t.Fatalf("API negotiation wrote to stderr:\n%s", out)
+				}
+			})
+		}
+	}
+}
