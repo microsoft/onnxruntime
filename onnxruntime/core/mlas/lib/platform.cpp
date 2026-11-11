@@ -1172,6 +1172,9 @@ Return Value:
         // add new sqn-lasx kernel
         this->QNBitGemmDispatch = &MlasSQNBitGemmDispatchLasx;
 
+        this->CastF16ToF32Kernel = &MlasCastF16ToF32KernelLasx;
+        this->CastF32ToF16Kernel = &MlasCastF32ToF16KernelLasx;
+
         this->GemmU8S8Dispatch = &MlasGemmU8X8DispatchLSX;
         this->GemmU8U8Dispatch = &MlasGemmU8X8DispatchLSX;
         this->GemmS8S8Dispatch = &MlasGemmS8X8DispatchLSX;

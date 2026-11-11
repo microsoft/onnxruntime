@@ -1189,7 +1189,7 @@ Status QMoECPU<T>::PrePackQNBitExperts(const Tensor& tensor, int input_idx, Allo
   // Same two-step sequence as MatMulNBits::PrePack: pack the quantized data, then (where the
   // platform folds them into B) finalize the scales / block sums with a nullptr QuantBData call.
   bool finalize_scales = (qnbit_compute_type_ == SQNBIT_CompInt8);
-#if !defined(MLAS_TARGET_AMD64_IX86)
+#if !defined(MLAS_TARGET_AMD64_IX86) && !defined(MLAS_TARGET_LARCH64)
   finalize_scales = finalize_scales && (nbits == 8 || packed.scales_packed);
 #endif
 
