@@ -1,2 +1,11 @@
 Small snippet extracted from a real model.
 Use https://github.com/microsoft/onnxconverter-common/blob/master/onnxconverter_common/onnx2py.py to edit if needed.
+
+nhwc_conv_clip_relu.basic.ort is the ORT format version of the model with level 1 (aka 'basic') optimizations
+applied, used by the XNNPACK EP unit tests. Before converting, the opset imports were reduced to the ONNX domain only
+(nhwc_conv_clip_relu.onnx also imports ORT-internal domains such as com.ms.internal.nhwc), so that the ORT format model,
+like one converted from a framework export, doesn't import the internal NHWC domain. To regenerate it:
+  - copy nhwc_conv_clip_relu.onnx and remove every opset import except the ONNX domain ('' or 'ai.onnx')
+  - $ ORT_CONVERT_ONNX_MODELS_TO_ORT_OPTIMIZATION_LEVEL=basic python -m onnxruntime.tools.convert_onnx_models_to_ort \
+        --optimization_style=Fixed <copy>.onnx
+  - rename the output to nhwc_conv_clip_relu.basic.ort
