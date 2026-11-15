@@ -180,6 +180,7 @@ TEST(MathOpTest, ShrinkDoublePrecision) {
   test.AddAttribute("lambd", 0.0f);
   test.AddInput<double>("X", {4}, {16777217.0, -16777217.0, 1e40, -1e40});
   test.AddOutput<double>("Y", {4}, {16777217.0, -16777217.0, 1e40, -1e40});
+  test.SetOutputTolerance(0.0f, 0.0f);
   test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
 }
 
@@ -217,6 +218,98 @@ TEST(MathOpTest, ShrinkUint32LimitsAndPrecision) {
   test.AddInput<uint32_t>("X", {2}, {16777217, std::numeric_limits<uint32_t>::max()});
   test.AddOutput<uint32_t>("Y", {2}, {16777217, std::numeric_limits<uint32_t>::max()});
   test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
+TEST(MathOpTest, ShrinkInt32Saturation) {
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", 4294967296.0f);
+    test.AddAttribute("lambd", 0.0f);
+    test.AddInput<int32_t>("X", {1}, {-1});
+    test.AddOutput<int32_t>("Y", {1}, {std::numeric_limits<int32_t>::max()});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", 4294967296.0f);
+    test.AddAttribute("lambd", 0.0f);
+    test.AddInput<int32_t>("X", {1}, {1});
+    test.AddOutput<int32_t>("Y", {1}, {std::numeric_limits<int32_t>::min()});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(MathOpTest, ShrinkUint32Saturation) {
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", -4294967296.0f);
+    test.AddAttribute("lambd", 0.0f);
+    test.AddInput<uint32_t>("X", {1}, {1});
+    test.AddOutput<uint32_t>("Y", {1}, {std::numeric_limits<uint32_t>::max()});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", 4294967296.0f);
+    test.AddAttribute("lambd", 0.0f);
+    test.AddInput<uint32_t>("X", {1}, {1});
+    test.AddOutput<uint32_t>("Y", {1}, {0});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(MathOpTest, ShrinkInt64LargeOffsetSaturation) {
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", 18446744073709551616.0f);
+    test.AddAttribute("lambd", 0.0f);
+    test.AddInput<int64_t>("X", {2}, {-1, 1});
+    test.AddOutput<int64_t>("Y", {2}, {std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", -18446744073709551616.0f);
+    test.AddAttribute("lambd", 0.0f);
+    test.AddInput<int64_t>("X", {2}, {-1, 1});
+    test.AddOutput<int64_t>("Y", {2}, {std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(MathOpTest, ShrinkUint64LargeOffsetSaturation) {
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", 18446744073709551616.0f);
+    test.AddAttribute("lambd", -1.0f);
+    test.AddInput<uint64_t>("X", {1}, {0});
+    test.AddOutput<uint64_t>("Y", {1}, {std::numeric_limits<uint64_t>::max()});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", -18446744073709551616.0f);
+    test.AddAttribute("lambd", -1.0f);
+    test.AddInput<uint64_t>("X", {1}, {0});
+    test.AddOutput<uint64_t>("Y", {1}, {0});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", 18446744073709551616.0f);
+    test.AddAttribute("lambd", 0.0f);
+    test.AddInput<uint64_t>("X", {1}, {1});
+    test.AddOutput<uint64_t>("Y", {1}, {0});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+  {
+    OpTester test("Shrink", 9);
+    test.AddAttribute("bias", -18446744073709551616.0f);
+    test.AddAttribute("lambd", 0.0f);
+    test.AddInput<uint64_t>("X", {1}, {1});
+    test.AddOutput<uint64_t>("Y", {1}, {std::numeric_limits<uint64_t>::max()});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
 }
 
 TEST(MathOpTest, ShrinkThresholdMisclassificationBoundary) {
