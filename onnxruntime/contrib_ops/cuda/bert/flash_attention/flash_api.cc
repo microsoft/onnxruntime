@@ -406,21 +406,16 @@ Status mha_varlen_fwd(const cudaDeviceProp& dprops,
 
   params.total_q = total_q;
   params.dprops = &dprops;
-  const bool pure_decode = max_seqlen_q == 1 && total_q == batch_size;
   if (num_splits > 1) {
-    ORT_RETURN_IF_NOT(pure_decode || batch_size == 1,
-                      "FlashAttention varlen split-KV requires one query token per sequence or a single sequence.");
+    ORT_RETURN_IF_NOT(max_seqlen_q > 0 && max_seqlen_q <= 64,
+                      "FlashAttention varlen split-KV requires 1 <= max_seqlen_q <= 64.");
+    ORT_RETURN_IF_NOT(is_split_kv_head_size_supported(head_size),
+                      "FlashAttention varlen split-KV requires matching accumulator and kernel head strides.");
     ORT_RETURN_IF_NOT(softmax_lse_accum != nullptr && out_accum != nullptr,
                       "FlashAttention varlen split-KV requires LSE and output accumulator workspaces.");
-    // Varlen normally uses cu_seqlens_q and leaves the batch stride at zero. In pure decode the
-    // packed output has exactly one row per batch, so the split-combine kernel can address it as
-    // a dense [batch, 1, heads, head_size] tensor. A single sequence's packed rows are already a
-    // dense [1, max_seqlen_q, heads, head_size] prefix; max_seqlen_q is a replay-wide bound there,
-    // so cu_seqlens_q[1] (its live query count) limits the rows the combine kernel writes.
+    // combine_attn_seqk_parallel resolves per-sequence offsets from cu_seqlens_q when present; keep
+    // o_batch_stride consistent with dense callers as a fallback.
     params.o_batch_stride = static_cast<int64_t>(max_seqlen_q) * num_heads * head_size;
-    if (!pure_decode) {
-      params.seqused_q = cu_seqlens_q + 1;
-    }
     params.num_splits = num_splits;
     params.softmax_lseaccum_ptr = softmax_lse_accum;
     params.oaccum_ptr = out_accum;
@@ -439,8 +434,8 @@ Status mha_varlen_fwd(const cudaDeviceProp& dprops,
     params.page_block_size = 1;
   }
 
-  if (use_tile64_kernel) {
-    ORT_RETURN_IF_NOT(head_size == 128 && is_causal && !paged_KV && num_splits <= 1,
+  if (use_tile64_kernel && num_splits <= 1) {
+    ORT_RETURN_IF_NOT(head_size == 128 && is_causal && !paged_KV,
                       "FlashAttention tile64 prefill requires causal dense H128 attention without split-combine.");
     if (params.is_bf16) {
       run_mha_fwd_hdim128_tile64_bf16(params, stream);
@@ -456,6 +451,17 @@ Status mha_varlen_fwd(const cudaDeviceProp& dprops,
 bool is_supported(const cudaDeviceProp& dprops, size_t head_size, size_t num_heads, size_t num_heads_k) {
   return (dprops.major >= 8) && (head_size % 8 == 0) &&
          (head_size <= kFlashAttentionMaxHeadSize) && (num_heads % num_heads_k == 0);
+}
+
+bool is_split_kv_head_size_supported(int head_size) {
+  if (head_size <= 0 || static_cast<size_t>(head_size) > kFlashAttentionMaxHeadSize) {
+    return false;
+  }
+  bool matching_stride = false;
+  HEADDIM_SWITCH(head_size, [&] {
+    matching_stride = (head_size + 31) / 32 * 32 == kHeadDim;
+  });
+  return matching_stride;
 }
 
 // This API is used when past key and value are present... since cached, these are assumed to have sequence length
