@@ -3420,6 +3420,18 @@ TEST(ContribOpVarlenCausalConvWithStateTest, StateUpdateCapacityIsBounded) {
   tester.Run(OpTester::ExpectResult::kExpectFailure, "state_update_capacity must be in [0, 32]");
 }
 
+TEST(ContribOpVarlenCausalConvWithStateTest, StateUpdateCapacity15WideBlock) {
+  VarlenCausalConvCase c;
+  c.seq_lens = {16, 12};
+  c.channels = 8;
+  c.kernel_size = 4;
+  c.with_initial_state = true;
+  c.state_update_capacity = 15;
+  c.capture_count = {15, 11};
+  c.verify_compact_replay = true;
+  RunVarlenCausalConvCase(c);
+}
+
 TEST(ContribOpVarlenCausalConvWithStateTest, CpuFloatFp16Bf16RaggedDilationAndCompactCapture) {
   {
     VarlenCausalConvCase c;

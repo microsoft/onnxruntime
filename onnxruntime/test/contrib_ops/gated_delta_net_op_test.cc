@@ -3632,6 +3632,20 @@ TEST(GatedDeltaNetTest, StateUpdateCapacityIsBounded) {
            "state_update_capacity must be in [0, 32]");
 }
 
+TEST(GatedDeltaNetTest, StateUpdateCapacity15CapturesWideBlock) {
+  if (NeedSkipGatedDeltaNetTest()) return;
+  Geometry g{28, 2, 2, 4, 128, 128};
+  Options options;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  options.state_update_capacity = 15;
+  Inputs in = MakeInputs(g, 181);
+  in.cu_seqlens = {0, 16, 28};
+  in.capture_count = {15, 11};
+  RunCase(g, options, in, 3e-2f, 3e-2f, false);
+}
+
 // The plan decision is pure host code, so the consumer-Blackwell shared-memory budget can
 // be checked without an SM120 device. CUTLASS records sm120_smem_capacity_bytes = 101376
 // against SM90/SM100's 232448.

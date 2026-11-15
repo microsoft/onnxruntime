@@ -5352,7 +5352,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               channel_offset < 0 || channel_offset > std::numeric_limits<int>::max() ||
               history < 0 || history > std::numeric_limits<int>::max() ||
               state_layout < -1 || state_layout > 1 ||
-              state_update_capacity < 0 || state_update_capacity > 8) {
+              state_update_capacity < 0 || state_update_capacity > kMaxStateUpdateCapacity) {
             fail_shape_inference("CausalConvWithState: invalid extended attributes");
           }
           if (input_channels != 0 || channel_offset != 0 || history != 0 || state_layout != -1 ||
