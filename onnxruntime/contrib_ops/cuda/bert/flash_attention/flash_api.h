@@ -148,6 +148,7 @@ std::tuple<size_t, size_t, size_t> get_num_splits_and_buffer_sizes(size_t batch_
                                                                    size_t num_heads, size_t head_size, size_t num_SMs);
 
 bool is_supported(const cudaDeviceProp& dprops, size_t head_size, size_t num_heads, size_t num_heads_k);
+bool is_split_kv_head_size_supported(int head_size);
 
 // Template version that checks for bf16 type in quick build mode
 template <typename T>
