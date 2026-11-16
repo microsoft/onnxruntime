@@ -14,9 +14,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock as mock
 import urllib.error
 from pathlib import Path
-from unittest import mock
 
 with mock.patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
     import promote_docker_base_images as promotion
