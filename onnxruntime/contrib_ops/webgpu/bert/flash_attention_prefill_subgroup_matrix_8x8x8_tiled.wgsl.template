@@ -24,6 +24,10 @@ var<workgroup> row_sum: array<f32, q_rows>;
 var<workgroup> row_scale: array<f32, q_rows>;
 $MAIN {
   let head = workgroup_idx / uniforms.num_seq_tile;
+  // Dispatch normalization can add workgroups beyond the last head.
+  if (head >= num_heads) {
+    return;
+  }
   let q_tile_start = (workgroup_idx % uniforms.num_seq_tile) * q_rows;
   // Shift the final query tile backward so every matrix load stays in bounds.
   let q_start = min(q_tile_start, uniforms.new_sequence_length - q_rows);

@@ -27,6 +27,7 @@
 #include "test/util/include/asserts.h"
 
 #if !defined(DISABLE_CONTRIB_OPS)
+#include "contrib_ops/webgpu/bert/flash_attention.h"
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
 #endif
@@ -224,6 +225,129 @@ void CheckResultsAndPadding(gsl::span<const float> output_data, size_t output_si
 }
 
 #if !defined(DISABLE_CONTRIB_OPS)
+void CheckFlashAttentionMatrixPadding(WebGpuExecutionProvider& ep, const SubgroupMatrixConfig& config,
+                                      uint32_t head_size, bool tiled, bool paged) {
+  SCOPED_TRACE(::testing::Message() << config.M << "x" << config.N << "x" << config.K
+                                    << ", head_size=" << head_size << ", tiled=" << tiled << ", paged=" << paged);
+  constexpr uint32_t heads = 7, cache_length = 128;
+  const bool matrix_8x8x8 = config.Is(8, 8, 8);
+  const uint32_t query_rows = tiled ? 32u : matrix_8x8x8 ? 64u
+                                                         : 2u * config.M;
+  const uint32_t threads = matrix_8x8x8 ? query_rows / 8u * config.subgroupSize : 4u * config.subgroupSize;
+  std::array<uint32_t, 3> physical{heads, 1, 1};
+  ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical[0], physical[1], physical[2], 5));
+  const uint32_t padded_heads = physical[0] * physical[1] * physical[2];
+  ASSERT_GT(padded_heads, heads);
+  const size_t output_size = query_rows * heads * head_size;
+  const MLFloat16 canary(-123.0f);
+  // Keep surplus heads physically in bounds so robustness cannot hide their writes.
+  std::vector<MLFloat16> q_data(query_rows * padded_heads * head_size, MLFloat16(0.0f));
+  std::vector<MLFloat16> k_data(cache_length * padded_heads * head_size, MLFloat16(0.0f));
+  std::vector<MLFloat16> v_data(k_data.size(), MLFloat16(0.5f));
+  std::vector<MLFloat16> output_data(q_data.size(), canary);
+  std::vector<int32_t> block_data{0}, seqlen_k_data{static_cast<int32_t>(query_rows - 1)},
+      seqlens_q_data{static_cast<int32_t>(query_rows)};
+  auto q_buffer = CreateStorageBuffer(ep, q_data);
+  auto k_buffer = CreateStorageBuffer(ep, k_data);
+  auto v_buffer = CreateStorageBuffer(ep, v_data);
+  auto output_buffer = CreateStorageBuffer(ep, output_data);
+  auto block_buffer = CreateStorageBuffer(ep, block_data);
+  auto seqlen_k_buffer = CreateStorageBuffer(ep, seqlen_k_data);
+  auto seqlens_q_buffer = CreateStorageBuffer(ep, seqlens_q_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  const auto dtype = DataTypeImpl::GetType<MLFloat16>();
+  Tensor q(dtype, {query_rows, padded_heads * head_size}, q_buffer.Get(), memory_info);
+  Tensor k(dtype, {padded_heads, cache_length, head_size}, k_buffer.Get(), memory_info);
+  Tensor v(dtype, k.Shape(), v_buffer.Get(), memory_info);
+  Tensor output(dtype, q.Shape(), output_buffer.Get(), memory_info);
+  Tensor blocks(DataTypeImpl::GetType<int32_t>(), {1, 1}, block_buffer.Get(), memory_info);
+  Tensor seqlen_k(DataTypeImpl::GetType<int32_t>(), {1}, seqlen_k_buffer.Get(), memory_info);
+  Tensor seqlens_q(DataTypeImpl::GetType<int32_t>(), {1}, seqlens_q_buffer.Get(), memory_info);
+  auto run = [&](auto& program) {
+    program.AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank, 4})
+        .SetWorkgroupSize(tiled ? 256u : threads)
+        .SetDispatchGroupSize(physical[0], physical[1], physical[2])
+        .CacheHint(head_size, tiled, config.M, config.N, config.K, static_cast<uint32_t>(config.componentType));
+    if (WebGpuContextFactory::GetContext(0).DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
+      program.SetSubgroupSize(config.subgroupSize);
+    }
+    RunAndReadProgram(ep, program, output_buffer.Get(), output_data);
+  };
+  if (paged) {
+    contrib::webgpu::FlashAttentionPagedPrefillSubgroupMatrixProgram program{
+        static_cast<int>(head_size), heads, false, config, query_rows, tiled};
+    program.AddInputs({{&q, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&k, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&v, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&blocks, ProgramTensorMetadataDependency::Rank},
+                       {&seqlen_k, ProgramTensorMetadataDependency::None},
+                       {&seqlens_q, ProgramTensorMetadataDependency::None}})
+        .AddUniformVariables({{query_rows}, {1u}, {1.0f}, {1u}, {cache_length}, {heads}});
+    ASSERT_NO_FATAL_FAILURE(run(program));
+  } else {
+    contrib::webgpu::FlashAttentionPrefillSubgroupMatrixProgram program{
+        static_cast<int>(head_size), heads, false, false, false, false, config, query_rows, tiled};
+    program.AddInputs({{&q, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&k, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&v, ProgramTensorMetadataDependency::TypeAndRank, 1}})
+        .AddUniformVariables({{query_rows}, {1u}, {1.0f}, {1u}, {cache_length}, {query_rows}});
+    ASSERT_NO_FATAL_FAILURE(run(program));
+  }
+  EXPECT_TRUE(std::all_of(output_data.begin(), output_data.begin() + output_size,
+                          [](MLFloat16 value) { return value.ToFloat() == 0.5f; }));
+  EXPECT_TRUE(std::all_of(output_data.begin() + output_size, output_data.end(),
+                          [canary](MLFloat16 value) { return value == canary; }))
+      << "Normalization-added workgroups modified output padding.";
+}
+
+TEST(WebGpuDispatchNormalizationTest, FlashAttentionMatrixPrefillPreservesPadding) {
+  ConfigOptions options;
+#ifdef _WIN32
+  // Intel subgroup matrices are available through Vulkan rather than D3D12.
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kDawnBackendType, webgpu::options::kDawnBackendType_Vulkan));
+#endif
+  std::unique_ptr<IExecutionProvider> provider;
+  try {
+    provider = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  } catch (const OnnxRuntimeException& error) {
+    GTEST_SKIP() << "WebGPU matrix backend is unavailable: " << error.what();
+  }
+  auto& ep = static_cast<WebGpuExecutionProvider&>(*provider);
+  ep.SetLogger(&DefaultLoggingManager().DefaultLogger());
+  const auto& context = WebGpuContextFactory::GetContext(0);
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix)) {
+    GTEST_SKIP() << "Subgroup matrices are unavailable.";
+  }
+  const auto& configs = context.SubgroupMatrixConfigs();
+  const auto& adapter = context.AdapterInfo();
+  constexpr auto f16 = wgpu::SubgroupMatrixComponentType::F16;
+  constexpr auto f32 = wgpu::SubgroupMatrixComponentType::F32;
+  bool tested = false;
+  for (const SubgroupMatrixConfig preference : {SubgroupMatrixConfig{f16, f32, 16, 16, 16, 32, false},
+                                                {f16, f32, 8, 16, 16, 16, false},
+                                                {f16, f32, 8, 8, 8, 32, false},
+                                                {f32, f32, 8, 8, 8, 32, false}}) {
+    const auto config = webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+        {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+        context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl), {preference});
+    if (!config || context.DeviceLimits().maxComputeWorkgroupStorageSize < 26368u ||
+        context.DeviceLimits().maxComputeInvocationsPerWorkgroup < 256u ||
+        context.DeviceLimits().maxComputeWorkgroupSizeX < 256u) {
+      continue;
+    }
+    for (uint32_t head_size : {128u, 256u}) {
+      const bool tiled = head_size == 256u && config->Is(8, 8, 8) && config->componentType == f16;
+      for (bool paged : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(CheckFlashAttentionMatrixPadding(ep, *config, head_size, tiled, paged));
+      }
+    }
+    tested = true;
+  }
+  if (!tested) {
+    GTEST_SKIP() << "No supported prefill matrix configuration.";
+  }
+}
+
 void CheckQLoRADownPadding(WebGpuExecutionProvider& ep, bool dp4a, bool subgroups) {
   auto& context = WebGpuContextFactory::GetContext(0);
   const auto& adapter = context.AdapterInfo();
