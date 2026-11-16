@@ -261,9 +261,9 @@ bool TryFuse(Graph& graph, Node& softmax, const InlinedHashSet<std::string_view>
        q_type->tensor_type().elem_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16)) {
     return false;
   }
-  // The WebGPU kernel multiplies Q by the scale in FP16 before the dot product, whereas the original graph scales the
-  // logits. A scale above 1 can overflow FP16 there even when the logits are finite; one of at most 1 cannot.
-  if (q_type->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 && std::abs(scale) > 1.0f) {
+  // The WebGPU kernel multiplies Q by the scale in the input type before the dot product, whereas the original graph
+  // scales the logits. A scale above 1 can overflow there even when the logits are finite; one of at most 1 cannot.
+  if (std::abs(scale) > 1.0f) {
     return false;
   }
 
