@@ -24,6 +24,7 @@
 #param tile_v
 #param subgroup_min_size // 0 = disable subgroup reduction
 #param use_prefill_shader
+#param prefill_num_subgroups
 
 // Update rule constants
 #define UPDATE_LINEAR 0
@@ -85,35 +86,60 @@ fn prefill_state(local_idx: u32, workgroup_idx: u32, sg_id: u32) {
       state[j] *= exp_g;
       let retrieved = subgroupAdd(state[j] * k);
       let preout = subgroupAdd(state[j] * q);
+#if prefill_num_subgroups == 1
+      // A single subgroup needs neither shared partials nor a barrier.
+      let v_base = (bt * uniforms.num_heads + head_idx) * uniforms.head_dim_v + dv_idx;
+      let beta_val = f32(beta.getByOffset(bt * uniforms.num_heads + head_idx));
+      let delta = beta_val * (vtype(value.getByOffset(v_base + j)) - retrieved);
+      state[j] += k * delta;
+      if (local_idx == 0u) {
+        output.setByOffset(v_base + j, otype((preout + delta * factors.y) * uniforms.scale));
+      }
+#else
       if (sg_id == 0u) {
         prefill_ret[partial_base + sg_idx * TILE_V + j] = retrieved;
         prefill_out[partial_base + sg_idx * TILE_V + j] = preout;
       }
+#endif
     }
+#if prefill_num_subgroups > 1
     workgroupBarrier();
     let v_base = (bt * uniforms.num_heads + head_idx) * uniforms.head_dim_v + dv_idx;
     let beta_val = f32(beta.getByOffset(bt * uniforms.num_heads + head_idx));
     for (var j = 0u; j < TILE_V; j++) {
       var retrieved_sum = vtype(0.0);
+#if prefill_num_subgroups == 4
       retrieved_sum += prefill_ret[partial_base + j];
       retrieved_sum += prefill_ret[partial_base + TILE_V + j];
       retrieved_sum += prefill_ret[partial_base + 2u * TILE_V + j];
       retrieved_sum += prefill_ret[partial_base + 3u * TILE_V + j];
+#else
+      for (var sg = 0u; sg < PREFILL_MAX_SG; sg++) {
+        retrieved_sum += prefill_ret[partial_base + sg * TILE_V + j];
+      }
+#endif
       let delta = beta_val * (vtype(value.getByOffset(v_base + j)) - retrieved_sum);
       state[j] += k * delta;
       {
         let kq_sum = factors.y;
         var preout_sum = vtype(0.0);
+#if prefill_num_subgroups == 4
         preout_sum += prefill_out[partial_base + j];
         preout_sum += prefill_out[partial_base + TILE_V + j];
         preout_sum += prefill_out[partial_base + 2u * TILE_V + j];
         preout_sum += prefill_out[partial_base + 3u * TILE_V + j];
+#else
+        for (var sg = 0u; sg < PREFILL_MAX_SG; sg++) {
+          preout_sum += prefill_out[partial_base + sg * TILE_V + j];
+        }
+#endif
         let result = otype((preout_sum + delta * kq_sum) * uniforms.scale);
         if (local_idx == 0u) {
           output.setByOffset(v_base + j, result);
         }
       }
     }
+#endif
   }
   for (var j = 0u; j < TILE_V; j++) {
     present_state.setByOffset(state_idx + j, otype(state[j]));

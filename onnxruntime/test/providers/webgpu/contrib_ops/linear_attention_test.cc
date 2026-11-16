@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_CONTRIB_OPS)
+
 #include <cmath>
 #include <type_traits>
 #include <vector>
@@ -141,5 +143,30 @@ TEST(WebGpuLinearAttentionTest, PrefillFloat32InverseGQA) {
   RunPrefill<float>(1, 16, 2, 4, 1, 128, 128, true);
 }
 
+TEST(WebGpuLinearAttentionTest, PrefillFloat16KeyDimensions) {
+  for (int dk = 32; dk <= 256; dk += 32) {
+    for (bool with_initial_state : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "dk=" << dk << ", state=" << with_initial_state);
+      RunPrefill<MLFloat16>(2, 17, 2, 2, 1, dk, 128, with_initial_state);
+    }
+  }
+}
+
+TEST(WebGpuLinearAttentionTest, PrefillFloat32KeyDimensionsInverseGQA) {
+  for (int dk : {32, 96, 160, 224, 256}) {
+    SCOPED_TRACE(dk);
+    RunPrefill<float>(1, 16, 1, 2, 1, dk, 128, true);
+  }
+}
+
+TEST(WebGpuLinearAttentionTest, PrefillFloat16KeyDimensionFallback) {
+  for (int dk : {31, 33, 127, 129, 255}) {
+    SCOPED_TRACE(dk);
+    RunPrefill<MLFloat16>(1, 17, 2, 2, 1, dk, 128, true);
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime
+
+#endif  // !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_CONTRIB_OPS)
