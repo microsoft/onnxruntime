@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cuda/moe/moe_packed.h"
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+#include "contrib_ops/cuda/moe/moe_packed_sm90.h"
+#endif
 #include "contrib_ops/cuda/moe/moe_group_router_impl.h"
 
 #include <gsl/util>
@@ -5193,6 +5196,33 @@ bool CanLaunchMoEPackedAllGpuPipe(const MoEPackedParams& params, const void* inp
   return can_fc1 && can_fc2;
 }
 
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+bool IsMoEPackedSm90WgmmaType(int type) {
+  using namespace gguf_quant;
+  switch (type) {
+    case kGgmlTypeF32:
+    case kGgmlTypeF16:
+    case kGgmlTypeBF16:
+    case kGgmlTypeQ2_0:
+    case kGgmlTypeQ4_0:
+    case kGgmlTypeQ5_0:
+    case kGgmlTypeQ8_0:
+    case kGgmlTypeQ4_K:
+    case kGgmlTypeQ5_K:
+    case kGgmlTypeQ6_K:
+    case kGgmlTypeIQ2_XXS:
+    case kGgmlTypeIQ2_XS:
+    case kGgmlTypeIQ2_S:
+    case kGgmlTypeIQ3_XXS:
+    case kGgmlTypeIQ4_NL:
+    case kGgmlTypeIQ4_XS:
+      return true;
+    default:
+      return false;
+  }
+}
+#endif
+
 template <typename CudaT>
 Status DispatchMoEPackedCuda(
     cudaStream_t stream,
@@ -5262,6 +5292,28 @@ Status DispatchMoEPackedCuda(
 #else
   const bool use_nvfp4_prefill_128 = false;
 #endif
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+  bool use_sm90_wgmma_prefill = false;
+  // WGMMA uses compact expert banks and plain SwiGLU without per-expert scales.
+  if (use_prefill_tiles && total_routes > 640 && params.sm90_wgmma_supported &&
+      !params.relu_squared && !params.situ_activation &&
+      params.gate_up_scales == nullptr && params.down_scales == nullptr &&
+      params.expert_to_slot == nullptr && params.physical_slots <= 0 &&
+      params.borrowed_weights == nullptr &&
+      (params.gate_exp_stride_bytes == 0 ||
+       params.gate_exp_stride_bytes == params.inter_size * params.gate_row_bytes) &&
+      (params.up_exp_stride_bytes == 0 ||
+       params.up_exp_stride_bytes == params.inter_size * params.up_row_bytes) &&
+      params.hidden_size % 128 == 0 && params.inter_size % 128 == 0 &&
+      IsMoEPackedSm90WgmmaType(params.gate_type) && IsMoEPackedSm90WgmmaType(params.up_type) &&
+      IsMoEPackedSm90WgmmaType(params.down_type)) {
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamIsCapturing(stream, &capture_status)));
+    use_sm90_wgmma_prefill = capture_status == cudaStreamCaptureStatusNone;
+  }
+#else
+  constexpr bool use_sm90_wgmma_prefill = false;
+#endif
   const int max_tiles = use_relu_iq2_prefill_64
                             ? ((total_routes + 63) / 64 + params.num_experts)
                             : (use_prefill_tiles
@@ -5272,7 +5324,7 @@ Status DispatchMoEPackedCuda(
   (void)actual_max_tiles;
   // Compact tile descriptors each contain at least one route. Keep workspace offsets unchanged.
   const int launch_tiles = std::min(
-      use_nvfp4_prefill_128
+      (use_nvfp4_prefill_128 || use_sm90_wgmma_prefill)
           ? ((total_routes + 127) / 128 + params.num_experts)
           : ((use_general_prefill_64 || use_exl3_prefill_64)
                  ? ((total_routes + 63) / 64 + params.num_experts)
@@ -5433,13 +5485,13 @@ Status DispatchMoEPackedCuda(
     }
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-    // 2. Build expert-grouped tiles (8 routes/tile in decode, 64 for large prefill / IQ2 ReLU2, 32 otherwise)
+    // 2. Build expert-grouped tiles (128 routes for native large prefill, 64 or 32 otherwise, 8 for decode).
     if (params.expert_to_slot != nullptr) {
       ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoERemapExpertIndicesInPlace(
           topk_indices, params.expert_to_slot, static_cast<int>(total_routes), stream)));
     }
     const int tile_expert_bound = params.physical_slots > 0 ? params.physical_slots : params.num_experts;
-    if (use_nvfp4_prefill_128) {
+    if (use_nvfp4_prefill_128 || use_sm90_wgmma_prefill) {
       BuildMoEPackedTilesKernel<128><<<1, 512, 0, stream>>>(
           topk_indices, total_routes, tile_expert_bound, sorted_routes, tiles, d_num_tiles);
     } else if (use_relu_iq2_prefill_64 || use_general_prefill_64 || use_exl3_prefill_64) {
@@ -5461,8 +5513,14 @@ Status DispatchMoEPackedCuda(
         params, fc1_out, fc2_out, nullptr, nullptr, nullptr, use_exl3_prefill_tiles, use_exl3_prefill_64));
   } else if (use_tensor_cores) {
     if constexpr (kIsBf16) {
-      if (params.relu_squared && params.gate_type == gguf_quant::kGgmlTypeIQ2_XXS &&
-          params.down_type == gguf_quant::kGgmlTypeIQ2_XXS) {
+      if (use_sm90_wgmma_prefill) {
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+        ORT_RETURN_IF_ERROR(CUDA_CALL(LaunchMoEPackedSm90WgmmaPrefillCuda(
+            stream, launch_tiles, input, gate_weights, up_weights, down_weights,
+            sorted_routes, tiles, d_num_tiles, params, fc1_out, fc2_out)));
+#endif
+      } else if (params.relu_squared && params.gate_type == gguf_quant::kGgmlTypeIQ2_XXS &&
+                 params.down_type == gguf_quant::kGgmlTypeIQ2_XXS) {
         const bool aligned_input = (reinterpret_cast<uintptr_t>(input) & 15u) == 0 && params.hidden_size % 8 == 0;
         const bool aligned_gate = (reinterpret_cast<uintptr_t>(gate_weights) & 1u) == 0;
         const bool aligned_fc1_out = (reinterpret_cast<uintptr_t>(fc1_out) & 15u) == 0 && params.inter_size % 8 == 0;
@@ -7346,7 +7404,7 @@ Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_byt
   return Status::OK();
 }
 
-Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported) {
+Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported, bool* sm90_wgmma_supported) {
   int previous_device = -1;
   CUDA_RETURN_IF_ERROR(cudaGetDevice(&previous_device));
   auto restore_device = gsl::finally([previous_device, device_id]() {
@@ -7362,6 +7420,21 @@ Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported) {
   CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, MoEPackedFc1DecodeWarpKSplitKernel<8, 1, -1>));
   // binaryVersion can be >= 80 after JIT of compute_75 PTX, whose MMA body is still unsupported.
   supported = attributes.ptxVersion >= 80;
+  if (sm90_wgmma_supported != nullptr) {
+    *sm90_wgmma_supported = false;
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+    if (supported) {
+      int major = 0;
+      int minor = 0;
+      CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id));
+      CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id));
+      if (major == 9 && minor == 0) {
+        CUDA_RETURN_IF_ERROR(InitMoEPackedSm90WgmmaKernels());
+        *sm90_wgmma_supported = true;
+      }
+    }
+#endif
+  }
   return Status::OK();
 }
 

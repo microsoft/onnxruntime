@@ -1033,6 +1033,25 @@ class TestGgufPackedOps(unittest.TestCase):
                         ref = _round_to_dtype(a @ target.T, dtype)
                         np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
 
+    def test_matmul_packed_sm90_wgmma(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires a CUDA build with Hopper SM90a kernels")
+        rng = np.random.default_rng(20261116)
+        dtype = TensorProto.BFLOAT16
+        for gtype, block_elems, block_bytes, k, n in (
+            (14, 256, 210, 2560, 6144),  # Q6_K grid split-K
+            (8, 32, 34, 4096, 2561),  # Q8_0 grid split-K with an odd output width
+            (8, 32, 34, 256, 32768),  # Q8_0 direct write without split-K
+        ):
+            raw = _make_synthetic_gguf_rows(rng, n, k, gtype, block_elems, block_bytes, quant_scale=2**-8)
+            weights = _round_to_dtype(_dequantize_weights(raw, k, gtype), dtype)
+            session = _session(_matmul_model(k, n, raw.shape[1], gtype, dtype), "CUDAExecutionProvider", "0")
+            for m in (9, 17):
+                with self.subTest(gtype=gtype, k=k, n=n, m=m):
+                    a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+                    got = session.run(None, {"A_f32": a, "B": raw})[0]
+                    np.testing.assert_allclose(got, _round_to_dtype(a @ weights.T, dtype), rtol=1e-2, atol=2e-3)
+
     def test_matmul_packed_weight_rounding_across_dispatch(self):
         k = 32
         for dtype in self.activation_dtypes:
@@ -1309,6 +1328,12 @@ class TestGgufPackedOps(unittest.TestCase):
                 self._check_moe(
                     16, hidden, 256, TensorProto.BFLOAT16, (fmt,) * 3, (48, 520), True, quant_scale=quant_scale
                 )
+
+    def test_moe_packed_sm90_wgmma_prefill(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires a CUDA build with Hopper SM90a kernels")
+        formats = ((18, 256, 98), (18, 256, 98), (20, 32, 18))
+        self._check_moe(8, 512, 256, TensorProto.BFLOAT16, formats, (161, 257), True, quant_scale=2**-10)
 
     def test_gather_packed_unaligned_weights(self):
         rng = np.random.default_rng(44)
