@@ -44,8 +44,6 @@ struct KV {
 #define FROM(idx) (left_dim + (idx) * mid_dim + right_dim)
 #define TO(idx) (left_dim * K / dimension + (idx) * mid_dim + right_dim)
 #define TRIVIAL (1 == largest ? type_min : type_max)
-#define BIGGER(n, m) (n.key > m.key ? n : (n.key < m.key ? m : (n.val > m.val ? (1 == largest ? m : n) : (1 == largest ? n : m))))
-#define SMALLER(n, m) (n.key < m.key ? n : (n.key > m.key ? m : (n.val < m.val ? (1 == largest ? m : n) : (1 == largest ? n : m))))
 #define IS_SMALLER(n, m) (n.key < m.key || !(n.key > m.key) && (1 == largest ? n.val > m.val : n.val < m.val))
 #define LESS(n, m) ((n) <= (m) ? (n) : (m))
 
@@ -55,13 +53,17 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
   int64_t bid = blockIdx.x;
   int64_t bdim = blockDim.x;
   extern __shared__ char shared_mem[];
-  auto S = (KV<T>*)(shared_mem);
+  // Keys and indices sit in two arrays. As pairs, their 16-byte stride put up to eight lanes in one bank.
+  auto S_val = reinterpret_cast<int64_t*>(shared_mem);
+  auto S_key = reinterpret_cast<T*>(S_val + aligned_dimension);
+  auto load = [&](int64_t i) { return KV<T>{S_key[i], S_val[i]}; };
+  auto store = [&](int64_t i, const KV<T>& kv) { S_key[i] = kv.key; S_val[i] = kv.val; };
   auto mid_dim = axis == size - 1 ? 1 : elem_nums[axis + 1];
   auto left_dim = bid / mid_dim * elem_nums[axis];
   auto right_dim = axis == size - 1 ? 0 : bid % elem_nums[axis + 1];
   for (auto i = tid; i < aligned_dimension; i += bdim) {
-    S[i].key = i < dimension ? X[FROM(i)] : TRIVIAL;
-    S[i].val = i;
+    S_key[i] = i < dimension ? X[FROM(i)] : TRIVIAL;
+    S_val[i] = i;
   }
   __syncthreads();
   // sort each K
@@ -73,11 +75,12 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
       auto j = i + inc;
       if (j < aligned_dimension) {
         auto reverse = (dir & i) == 0;
-        auto swap = reverse ^ IS_SMALLER(S[i], S[j]);
+        auto a = load(i);
+        auto b = load(j);
+        auto swap = reverse ^ IS_SMALLER(a, b);
         if (swap) {
-          auto tmp = S[i];
-          S[i] = S[j];
-          S[j] = tmp;
+          store(i, b);
+          store(j, a);
         }
       }
       __syncthreads();
@@ -90,7 +93,18 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
     auto i = (tid << 1) - (tid & (len - 1));
     auto j = i + len;
     if (i % dir < aligned_K && j < aligned_dimension) {
-      S[i] = 1 == largest ? BIGGER(S[i], S[j]) : SMALLER(S[i], S[j]);
+      // Entry j replaces entry i when its key wins, or on a tie when its index is smaller.
+      // The indices are read only on a tie.
+      T a = S_key[i];
+      T b = S_key[j];
+      bool take_j = 1 == largest ? b > a : b < a;
+      if (!(a < b) && !(a > b)) {
+        take_j = S_val[j] < S_val[i];
+      }
+      if (take_j) {
+        S_key[i] = b;
+        S_val[i] = S_val[j];
+      }
     }
     __syncthreads();
     for (auto inc = aligned_K >> 1; inc > 0; inc >>= 1) {
@@ -98,11 +112,12 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
       auto jj = ii + inc;
       if (ii % dir < aligned_K && jj < aligned_dimension) {
         auto reverse = (dir & ii) == 0;
-        auto swap = reverse ^ IS_SMALLER(S[ii], S[jj]);
+        auto a = load(ii);
+        auto b = load(jj);
+        auto swap = reverse ^ IS_SMALLER(a, b);
         if (swap) {
-          auto tmp = S[ii];
-          S[ii] = S[jj];
-          S[jj] = tmp;
+          store(ii, b);
+          store(jj, a);
         }
       }
       __syncthreads();
@@ -115,25 +130,25 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
       auto start = aligned_K - K;
       if (tid >= start && tid < aligned_K) {
         auto to = TO(aligned_K - 1 - tid);
-        V[to] = S[tid].key;
-        I[to] = S[tid].val;
+        V[to] = S_key[tid];
+        I[to] = S_val[tid];
       }
     } else {
       if (tid < K) {
         auto to = TO(tid);
-        V[to] = S[tid].key;
-        I[to] = S[tid].val;
+        V[to] = S_key[tid];
+        I[to] = S_val[tid];
       }
     }
   } else {
     if (1 == largest) {
       auto start = aligned_K - K;
       if (tid < start) {
-        S[tid].val = aligned_dimension;
+        S_val[tid] = aligned_dimension;
       }
     } else {
       if (tid >= K && tid < aligned_K) {
-        S[tid].val = aligned_dimension;
+        S_val[tid] = aligned_dimension;
       }
     }
     __syncthreads();
@@ -146,11 +161,12 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
         auto j = i + inc;
         if (j < aligned_K) {
           auto reverse = (dir & i) == 0;
-          auto swap = reverse ^ (S[i].val < S[j].val);
+          auto a = load(i);
+          auto b = load(j);
+          auto swap = reverse ^ (a.val < b.val);
           if (swap) {
-            auto tmp = S[i];
-            S[i] = S[j];
-            S[j] = tmp;
+            store(i, b);
+            store(j, a);
           }
         }
         __syncthreads();
@@ -159,8 +175,8 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
     }
     if (tid < K) {
       auto to = TO(tid);
-      V[to] = S[tid].key;
-      I[to] = S[tid].val;
+      V[to] = S_key[tid];
+      I[to] = S_val[tid];
     }
   }
 }
