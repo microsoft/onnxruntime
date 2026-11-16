@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -72,24 +74,20 @@ WorkPlan MakeWorkPlan(int batch_size, int sequence_length, int num_heads, int kv
   return plan;
 }
 
-// Both reductions keep independent lanes so they vectorize without -ffast-math.
-float RowMax(const float* x, std::ptrdiff_t n) {
-  constexpr std::ptrdiff_t kLanes = 8;
-  float lanes[kLanes] = {kLowest, kLowest, kLowest, kLowest, kLowest, kLowest, kLowest, kLowest};
-  std::ptrdiff_t i = 0;
-  for (; i + kLanes <= n; i += kLanes) {
-    for (std::ptrdiff_t j = 0; j < kLanes; ++j) {
-      lanes[j] = x[i + j] > lanes[j] ? x[i + j] : lanes[j];
-    }
+// Round the denominator's upper bound up to a power of two to avoid a logarithm per tile
+// and make accumulator rescaling infrequent.
+float RoundUpBound(float minimum, float& log_bound) {
+  minimum = std::max(minimum, 1.0f);
+  if (!std::isfinite(minimum)) {
+    log_bound = minimum;
+    return minimum;
   }
-  float result = std::max(std::max(std::max(lanes[0], lanes[1]), std::max(lanes[2], lanes[3])),
-                          std::max(std::max(lanes[4], lanes[5]), std::max(lanes[6], lanes[7])));
-  for (; i < n; ++i) {
-    result = std::max(result, x[i]);
-  }
-  return result;
+  const uint32_t bits = (std::bit_cast<uint32_t>(minimum) + 0x007fffffu) & 0x7f800000u;
+  log_bound = static_cast<float>(static_cast<int>(bits >> 23) - 127) * 0.6931471805599453f;
+  return std::bit_cast<float>(bits);
 }
 
+// Independent lanes keep the sum vectorizable without -ffast-math.
 float RowSum(const float* x, std::ptrdiff_t n) {
   constexpr std::ptrdiff_t kLanes = 8;
   float lanes[kLanes] = {};
@@ -149,7 +147,7 @@ struct WorkerBuffers {
   void* packed_v;  // value tile likewise
   float* scores;   // one GEMM row block x one tile
   float* bias;     // fp32 copy of a bias segment (fp16 bias)
-  float* state;    // m, l and acc of the task's rows, unless they go to the split buffer
+  float* state;    // m, l, bound and acc of the task's rows, unless they go to the split buffer
 };
 
 template <typename T>
@@ -184,12 +182,11 @@ class GroupedAttention {
   // Runs the online softmax of the rows of tokens [s_begin, s_end) of (b, kv head) over cached rows
   // [kv_begin, kv_end). Row r is token s_begin + r / group_size and query head kv * group_size + r % group_size. Each
   // tile is loaded and packed once (or read in place, with half_cache) and then multiplied against every GEMM row
-  // block that sees it. On return m, l and acc hold each row's running max, running sum and unnormalized sum of
-  // exp(score - max) * V; l is 0 for a row that saw no cached row. With a sink, the running max starts at the sink
-  // logit, as the softmax's max includes it, so acc stays bounded when the sink outweighs the scores; the sink's own
-  // term joins the sum only in WriteRows, once per row however the cache is split.
+  // block that sees it. l and acc hold sum(exp(score - m)) and sum(exp(score - m) * V), divided by bound.
+  // Normally bound is a power of two folded into the exp offset, so most tiles need no accumulator rescale.
+  // The sink seeds m but joins l only in WriteRows, once across all splits.
   void AttendRows(int b, int kv, std::ptrdiff_t s_begin, std::ptrdiff_t s_end, std::ptrdiff_t kv_begin,
-                  std::ptrdiff_t kv_end, const WorkerBuffers& w, float* m, float* l, float* acc) const {
+                  std::ptrdiff_t kv_end, const WorkerBuffers& w, float* m, float* l, float* bounds, float* acc) const {
     const std::ptrdiff_t group = plan_.group_size;
     const std::ptrdiff_t rows = (s_end - s_begin) * group;
     const size_t head_size = static_cast<size_t>(args_.head_size);
@@ -203,6 +200,7 @@ class GroupedAttention {
       std::fill_n(m, rows, kLowest);
     }
     std::fill_n(l, rows, 0.0f);
+    std::fill_n(bounds, rows, 1.0f);
     std::fill_n(acc, static_cast<size_t>(rows) * v_head_size, 0.0f);
 
     kv_begin = std::max(kv_begin, Low(High(b, s_begin)));
@@ -310,26 +308,44 @@ class GroupedAttention {
             AddBias(b, kv * group + i % group, s, tile_begin + begin, count, w.bias, x);
           }
 
-          const float m_new = std::max(m[r], RowMax(x, count));
+          float minimum, maximum;
+          MlasFindMinMaxElement(x, &minimum, &maximum, static_cast<size_t>(count));
+          const float m_new = std::max(m[r], maximum);
+          const float alpha = m_new > m[r] ? (l[r] != 0.0f ? std::exp(m[r] - m_new) : 0.0f) : 1.0f;
+          const float previous_scale = bounds[r] * alpha;
+          float log_bound;
+          const float previous_mass = l[r] * previous_scale;
+          float bound = RoundUpBound(previous_mass + static_cast<float>(count), log_bound);
+          // Keep the fused exponents above log(FLT_MIN), including rounding margin.
+          const bool fuse = minimum - m_new - log_bound >= -87.0f;
           for (std::ptrdiff_t j = 0; j < count; ++j) {
-            x[j] -= m_new;
+            x[j] = (x[j] - m_new) - (fuse ? log_bound : 0.0f);
           }
           MlasComputeExp(x, x, static_cast<size_t>(count));
-          const float sum = RowSum(x, count);
+          float sum = RowSum(x, count);
+          // MLAS exp can flush subnormals. Keep the existing exp-then-scale order for those rare rows.
+          if (!fuse) {
+            bound = std::max(previous_mass + sum, 1.0f);
+            if (bound != 1.0f) {
+              const float inv = 1.0f / bound;
+              for (std::ptrdiff_t j = 0; j < count; ++j) {
+                x[j] *= inv;
+              }
+              sum *= inv;
+            }
+          }
           std::fill(score, x, 0.0f);
           std::fill(score + end, score + n, 0.0f);
-          if (m_new > m[r]) {
-            if (l[r] > 0.0f) {
-              const float alpha = std::exp(m[r] - m_new);
-              l[r] *= alpha;
-              float* a = acc + static_cast<size_t>(r) * v_head_size;
-              for (size_t c = 0; c < v_head_size; ++c) {
-                a[c] *= alpha;
-              }
+          const float keep = previous_scale / bound;
+          if (keep != 1.0f && l[r] != 0.0f) {
+            float* a = acc + static_cast<size_t>(r) * v_head_size;
+            for (size_t c = 0; c < v_head_size; ++c) {
+              a[c] *= keep;
             }
-            m[r] = m_new;
           }
-          l[r] += sum;
+          m[r] = m_new;
+          l[r] = keep * l[r] + sum;
+          bounds[r] = bound;
         }
 
         float* out = acc + static_cast<size_t>(r0) * v_head_size;
@@ -351,9 +367,9 @@ class GroupedAttention {
     }
   }
 
-  // Normalizes the rows of acc in place, folding in the head sink, and writes them to the output.
+  // Normalizes the bounded accumulator, folding in the head sink once.
   void WriteRows(int b, int kv, std::ptrdiff_t s_begin, std::ptrdiff_t rows, const float* m, const float* l,
-                 float* acc) const {
+                 const float* bounds, float* acc) const {
     const std::ptrdiff_t group = plan_.group_size;
     const size_t v_head_size = static_cast<size_t>(args_.v_head_size);
     for (std::ptrdiff_t r = 0; r < rows; ++r) {
@@ -364,7 +380,7 @@ class GroupedAttention {
         const float sink = Sink(h);
         const float row_max = std::max(m[r], sink);
         const float kept = l[r] > 0.0f ? std::exp(m[r] - row_max) : 0.0f;
-        factor = kept / (l[r] * kept + std::exp(sink - row_max));
+        factor = kept / (l[r] * kept + std::exp(sink - row_max) / bounds[r]);
       } else if (l[r] > 0.0f) {
         factor = 1.0f / l[r];
       }
@@ -478,8 +494,8 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
   const size_t packed_v_size = pack_v ? AlignFloats(packed_v_bytes / sizeof(float) + 1) : 0;
   const size_t score_size = AlignFloats(SafeInt<size_t>(sub_rows) * tile);
   const size_t bias_size = kConvert && args.attention_bias != nullptr ? AlignFloats(tile) : 0;
-  // Softmax state of one task: m[row_block], l[row_block], acc[row_block][v_head_size].
-  const size_t state_size = AlignFloats(SafeInt<size_t>(row_block) * (SafeInt<size_t>(v_head_size) + 2));
+  // Softmax state of one task: m[row_block], l[row_block], bound[row_block], acc[row_block][v_head_size].
+  const size_t state_size = AlignFloats(SafeInt<size_t>(row_block) * (SafeInt<size_t>(v_head_size) + 3));
   const size_t worker_size = SafeInt<size_t>(q_size) + k_size + v_size + packed_k_size + packed_v_size + score_size +
                              bias_size + (split ? 0 : state_size);
   const std::ptrdiff_t worker_count = std::min<std::ptrdiff_t>(thread_count, plan.task_count);
@@ -525,14 +541,15 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
 
       float* m = split ? partial.get() + static_cast<size_t>(task) * state_size : w.state;
       float* l = m + row_block;
-      float* acc = l + row_block;
+      float* bounds = l + row_block;
+      float* acc = bounds + row_block;
       if (s_begin >= s_end) {
         continue;
       }
       const std::ptrdiff_t kv_begin = split_index * plan.kv_chunk;
-      attention.AttendRows(b, kv, s_begin, s_end, kv_begin, kv_begin + plan.kv_chunk, w, m, l, acc);
+      attention.AttendRows(b, kv, s_begin, s_end, kv_begin, kv_begin + plan.kv_chunk, w, m, l, bounds, acc);
       if (!split) {
-        attention.WriteRows(b, kv, s_begin, (s_end - s_begin) * plan.group_size, m, l, acc);
+        attention.WriteRows(b, kv, s_begin, (s_end - s_begin) * plan.group_size, m, l, bounds, acc);
       }
     }
   });
@@ -541,14 +558,15 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
     return Status::OK();
   }
 
-  // Merges the split states of each row: out = sum_c exp(m_c - M) acc_c / sum_c exp(m_c - M) l_c.
+  // Normalize split weights before multiplying their bounded accumulators, not after summing their values.
   const std::ptrdiff_t merge_workers = std::min<std::ptrdiff_t>(thread_count, plan.row_tasks);
   auto merged = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(state_size) * merge_workers);
   std::atomic<std::ptrdiff_t> next_merge{0};
   ThreadPool::TrySimpleParallelFor(thread_pool, merge_workers, [&](std::ptrdiff_t worker) {
     float* m = merged.get() + static_cast<size_t>(worker) * state_size;
     float* l = m + row_block;
-    float* acc = l + row_block;
+    float* bounds = l + row_block;
+    float* acc = bounds + row_block;
     for (std::ptrdiff_t row_task = next_merge++; row_task < plan.row_tasks; row_task = next_merge++) {
       int b = 0;
       int kv = 0;
@@ -576,20 +594,28 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
         for (std::ptrdiff_t c = 0; c < plan.kv_splits; ++c) {
           const float* state = states + static_cast<size_t>(c) * state_size;
           const float split_sum = state[row_block + r];
+          if (split_sum != 0.0f) {
+            sum += (std::exp(state[r] - row_max) * state[2 * row_block + r]) * split_sum;
+          }
+        }
+        const float inv = 1.0f / std::max(sum, 1.0f);
+        for (std::ptrdiff_t c = 0; c < plan.kv_splits; ++c) {
+          const float* state = states + static_cast<size_t>(c) * state_size;
+          const float split_sum = state[row_block + r];
           if (split_sum == 0.0f) {
             continue;  // this split saw no cached row of this query row
           }
-          const float weight = std::exp(state[r] - row_max);
-          sum += weight * split_sum;
-          const float* a = state + 2 * row_block + static_cast<size_t>(r) * v_head_size;
+          const float weight = (std::exp(state[r] - row_max) * state[2 * row_block + r]) * inv;
+          const float* a = state + 3 * row_block + static_cast<size_t>(r) * v_head_size;
           for (size_t d = 0; d < v_head_size; ++d) {
             out[d] += weight * a[d];
           }
         }
         m[r] = row_max;
-        l[r] = sum;
+        l[r] = sum * inv;
+        bounds[r] = std::max(sum, 1.0f);
       }
-      attention.WriteRows(b, kv, s_begin, rows, m, l, acc);
+      attention.WriteRows(b, kv, s_begin, rows, m, l, bounds, acc);
     }
   });
   return Status::OK();
