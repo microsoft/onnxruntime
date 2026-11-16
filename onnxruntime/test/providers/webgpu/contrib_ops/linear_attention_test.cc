@@ -166,6 +166,31 @@ TEST(WebGpuLinearAttentionTest, PrefillFloat16KeyDimensionFallback) {
   }
 }
 
+TEST(WebGpuLinearAttentionTest, PrefillFloat16ValueDimensions) {
+  for (int dv : {4, 12, 16, 32, 64, 96, 124, 128, 132, 192, 256, 512}) {
+    for (bool with_initial_state : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "dv=" << dv << ", state=" << with_initial_state);
+      RunPrefill<MLFloat16>(2, 17, 2, 2, 1, 128, dv, with_initial_state);
+    }
+  }
+}
+
+TEST(WebGpuLinearAttentionTest, PrefillFloat32ValueDimensionsInverseGQA) {
+  for (int dk : {32, 96, 160, 256}) {
+    for (int dv : {4, 12, 96, 132, 256}) {
+      SCOPED_TRACE(::testing::Message() << "dk=" << dk << ", dv=" << dv);
+      RunPrefill<float>(1, 16, 1, 2, 1, dk, dv, true);
+    }
+  }
+}
+
+TEST(WebGpuLinearAttentionTest, PrefillFloat16ValueDimensionFallback) {
+  for (int dv : {1, 3, 5, 63, 127, 129}) {
+    SCOPED_TRACE(dv);
+    RunPrefill<MLFloat16>(1, 17, 2, 2, 1, 128, dv, true);
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime
 

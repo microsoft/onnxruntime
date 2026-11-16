@@ -318,7 +318,7 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
   // When subgroup is enabled, use larger tile_v for better data reuse.
   // Only expand for longer sequences (>=16) where the benefit outweighs the
   // increased register pressure and shared memory usage.
-  // Keep the existing NVIDIA tile tuning independent of fast-path eligibility.
+  // Keep the NVIDIA tile tuning for per-row decay and standard-GQA fallbacks too.
   const bool use_small_prefill_tile = context.AdapterInfo().vendor == std::string_view{"nvidia"} &&
                                       update_rule_ == LinearAttentionUpdateRule::GatedDelta &&
                                       head_dim_k == 128 && head_dim_v == 128;
@@ -328,9 +328,10 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
   const bool request_subgroup_32 = subgroup_min_size > 0 && adapter.subgroupMinSize <= 32 &&
                                    adapter.subgroupMaxSize >= 32 &&
                                    context.HasFeature(wgpu::FeatureName::SubgroupSizeControl);
+  // Keep wider values on generic tiling to avoid NVIDIA regressions.
   const bool use_prefill_shader = (fixed_subgroup_32 || request_subgroup_32) &&
                                   update_rule_ == LinearAttentionUpdateRule::GatedDelta &&
-                                  head_dim_k % 32 == 0 && head_dim_v == 128 &&
+                                  head_dim_k % 32 == 0 && head_dim_v % 4 == 0 && head_dim_v <= 256 &&
                                   seq_length >= 16 && q_num_heads_ <= kv_num_heads_ &&
                                   decay->Shape().GetDims().back() == kv_num_heads_;
   if (use_prefill_shader) {
