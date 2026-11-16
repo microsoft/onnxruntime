@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -27,6 +28,7 @@
 #include "test/common/tensor_op_test_utils.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/unittest_util/graph_transform_test_builder.h"
 #include "test/util/include/inference_session_wrapper.h"
 #include "test/util/include/test/test_environment.h"
 #ifdef USE_CUDA
@@ -41,6 +43,12 @@ namespace test {
 
 #ifndef ENABLE_TRAINING
 
+// The CUDA MoE GEMM runner supports SM80 and later.
+static constexpr int kMoEMinCudaArch = 800;
+
+// Attribute validation failures are raised while constructing the kernel, before any SM80+ GEMM dispatch.
+static constexpr int kMoEMinCudaArchForValidation = 750;
+
 // The CUTLASS SIMT kernel (128x128x8 tile) used on the CUDA MoE path requires minimum
 // problem dimensions. For float on SM80+, both hidden_size and inter_size must be >= 128.
 // For fp16/bf16 on SM90 TMA WS path, K (hidden_size) must be >= 64.
@@ -53,8 +61,6 @@ static void RunMoETest(const std::vector<float>& input, const std::vector<float>
                        const std::vector<float>& fc2_experts_bias, const std::vector<float>& output_data, int num_rows,
                        int num_experts, int hidden_size, int inter_size, std::string activation_type,
                        int normalize_routing_weights = 1, int top_k = 1, bool use_float16 = false) {
-  constexpr int min_cuda_arch = 700;
-
   std::vector<int64_t> input_dims = {num_rows, hidden_size};
   std::vector<int64_t> router_probs_dims = {num_rows, num_experts};
   std::vector<int64_t> fc1_experts_weights_dims = {num_experts, inter_size, hidden_size};
@@ -65,7 +71,7 @@ static void RunMoETest(const std::vector<float>& input, const std::vector<float>
   std::vector<int64_t> output_dims = {num_rows, hidden_size};
 
   // CUDA path: only run when dimensions are large enough for CUTLASS kernels.
-  bool enable_cuda = HasCudaEnvironment(min_cuda_arch) &&
+  bool enable_cuda = HasCudaEnvironment(kMoEMinCudaArch) &&
                      hidden_size >= kMoEMinCudaDim && inter_size >= kMoEMinCudaDim;
   if (enable_cuda) {
     OpTester tester("MoE", 1, onnxruntime::kMSDomain);
@@ -150,12 +156,114 @@ static void RunMoETest(const std::vector<float>& input, const std::vector<float>
   }
 }
 
+template <typename T>
+static void RunMoEIntermediateInputOutputTest() {
+  const std::vector<int64_t> shape{3, 2};
+  const std::vector<float> tokens{1.0f, 2.0f, -1.0f, -2.0f, 0.5f, -1.5f};
+  std::vector<T> fc1(12, T(0.0f));
+  std::vector<T> fc2;
+  for (int expert = 0; expert < 3; ++expert) {
+    fc1[expert * 4] = T(static_cast<float>(expert + 1));
+    fc1[expert * 4 + 3] = T(1.0f);
+    fc2.push_back(T(static_cast<float>(expert + 1)));
+    fc2.push_back(T(static_cast<float>(-expert - 1)));
+  }
+
+  for (const std::string input_source : {"input", "add", "reshape(add)"}) {
+    for (bool expose_moe : {false, true}) {
+      for (bool normalize : {false, true}) {
+        SCOPED_TRACE(MakeString("input_source=", input_source, ", expose_moe=", expose_moe,
+                                ", normalize=", normalize));
+        Model model("MoEIntermediateInputOutput", false, ModelMetaData(), PathString(),
+                    IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 20}, {kMSDomain, 1}}, {},
+                    DefaultLoggingManager().DefaultLogger());
+        ModelTestBuilder builder(model.MainGraph());
+        std::vector<T> input;
+        for (float value : tokens) {
+          input.push_back(T(input_source == "input" ? value : value * 0.5f));
+        }
+        auto* moe_input = builder.MakeInput<T>(shape, input);
+        if (input_source != "input") {
+          auto* sum = builder.MakeIntermediate();
+          builder.AddNode("Add", {moe_input, moe_input}, {sum});
+          moe_input = sum;
+          if (input_source == "reshape(add)") {
+            moe_input = builder.MakeIntermediate();
+            builder.AddNode("Reshape", {sum, builder.MakeInitializer<int64_t>({2}, {-1, 2})}, {moe_input});
+          }
+        }
+        auto* logits = builder.MakeInput<T>({3, 3}, {T(0.0f), T(1.0f), T(2.0f),
+                                                     T(0.0f), T(1.0f), T(2.0f),
+                                                     T(0.0f), T(1.0f), T(2.0f)});
+        auto* y = builder.MakeOutput();
+        auto* moe_output = expose_moe ? builder.MakeOutput() : builder.MakeIntermediate();
+        auto& moe = builder.AddNode("MoE",
+                                    {moe_input, logits, builder.MakeInitializer<T>({3, 2, 2}, fc1),
+                                     builder.MakeOptionalTensor(), builder.MakeInitializer<T>({3, 2, 1}, fc2)},
+                                    {moe_output}, kMSDomain);
+        moe.AddAttribute("k", int64_t{2});
+        moe.AddAttribute("activation_type", std::string("swiglu"));
+        moe.AddAttribute("swiglu_fusion", int64_t{1});
+        moe.AddAttribute("activation_alpha", 1.0f);
+        moe.AddAttribute("activation_beta", 0.0f);
+        moe.AddAttribute("normalize_routing_weights", static_cast<int64_t>(normalize));
+        builder.AddNode("Relu", {moe_output}, {y});
+        builder.SetGraphOutputs();
+        ASSERT_STATUS_OK(model.MainGraph().Resolve());
+        const std::string model_data = model.ToProto().SerializeAsString();
+
+        SessionOptions options;
+        options.graph_optimization_level = TransformerLevel::Default;
+        options.intra_op_param.thread_pool_size = 1;
+        InferenceSession session(options, GetEnvironment());
+        ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultCpuExecutionProvider()));
+        ASSERT_STATUS_OK(session.Load(model_data.data(), static_cast<int>(model_data.size())));
+        ASSERT_STATUS_OK(session.Initialize());
+
+        // The two largest logits select experts 1 and 2, with interleaved gate/up FC1 rows.
+        std::vector<float> expected(tokens.size(), 0.0f);
+        const float denominator = (normalize ? 0.0f : 1.0f) + std::exp(1.0f) + std::exp(2.0f);
+        for (size_t row = 0; row < 3; ++row) {
+          for (int expert = 1; expert < 3; ++expert) {
+            const float gate = static_cast<float>(expert + 1) * tokens[2 * row];
+            expected[2 * row] += std::exp(static_cast<float>(expert)) / denominator *
+                                 static_cast<float>(expert + 1) * gate / (1.0f + std::exp(-gate)) * tokens[2 * row + 1];
+          }
+          expected[2 * row + 1] = -expected[2 * row];
+        }
+        for (int run = 0; run < 2; ++run) {
+          std::vector<OrtValue> fetches;
+          ASSERT_STATUS_OK(session.Run(RunOptions(), builder.feeds_, builder.output_names_, &fetches));
+          ASSERT_EQ(fetches.size(), expose_moe ? 2U : 1U);
+          for (size_t output = 0; output < fetches.size(); ++output) {
+            const auto& tensor = fetches[output].Get<Tensor>();
+            ASSERT_EQ(tensor.Shape(), TensorShape(shape));
+            const T* actual = tensor.Data<T>();
+            for (size_t i = 0; i < expected.size(); ++i) {
+              const float value = output == 0 ? std::max(expected[i], 0.0f) : expected[i];
+              EXPECT_NEAR(static_cast<float>(actual[i]), value, (std::is_same_v<T, float> ? 1e-5f : 0.02f));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(MoETest, IntermediateInputOutputFloat32) {
+  RunMoEIntermediateInputOutputTest<float>();
+}
+
+TEST(MoETest, IntermediateInputOutputFloat16) {
+  RunMoEIntermediateInputOutputTest<MLFloat16>();
+}
+
 // TODO(wy): Add python parity tests that can serve as examples. Need cutlass upgrade to build cutlass extensions to
 // add weights preprocesser to onnxruntime_pybind_quant.cc
 template <typename ElementType>
-static void RunCudaReluSquaredMoETest(int minimum_cuda_arch, int expert_weight_bits = 0) {
-  if (!HasCudaEnvironment(minimum_cuda_arch)) {
-    GTEST_SKIP() << "CUDA architecture does not support the test element type";
+static void RunCudaReluSquaredMoETest(int expert_weight_bits = 0) {
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
 
   constexpr int num_rows = 2;
@@ -242,24 +350,375 @@ static void RunCudaReluSquaredMoETest(int minimum_cuda_arch, int expert_weight_b
 }
 
 TEST(MoETest, CudaReluSquaredFloat32) {
-  RunCudaReluSquaredMoETest<float>(700);
+  RunCudaReluSquaredMoETest<float>();
 }
 
 TEST(MoETest, CudaReluSquaredFloat16) {
-  RunCudaReluSquaredMoETest<MLFloat16>(700);
+  RunCudaReluSquaredMoETest<MLFloat16>();
 }
 
 TEST(MoETest, CudaReluSquaredBFloat16) {
-  RunCudaReluSquaredMoETest<BFloat16>(800);
+  RunCudaReluSquaredMoETest<BFloat16>();
 }
 
 TEST(MoETest, CudaReluSquaredQuantizedInt4) {
-  RunCudaReluSquaredMoETest<MLFloat16>(750, 4);
+  RunCudaReluSquaredMoETest<MLFloat16>(4);
 }
 
 TEST(MoETest, CudaReluSquaredQuantizedInt8) {
-  RunCudaReluSquaredMoETest<MLFloat16>(750, 8);
+  RunCudaReluSquaredMoETest<MLFloat16>(8);
 }
+
+template <typename ElementType>
+static void RunCudaGeluWithFc3Test(int bias_mask, int top_k) {
+  SCOPED_TRACE(::testing::Message() << "bias_mask=" << bias_mask << ", top_k=" << top_k);
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
+  }
+
+  constexpr int rows = 6;
+  constexpr int experts = 2;
+  constexpr int hidden = 128;
+  constexpr int inter = 128;
+  std::vector<ElementType> input(rows * hidden);
+  std::vector<ElementType> expected(rows * hidden);
+  std::vector<ElementType> router_probs(rows * experts);
+  std::vector<ElementType> fc1(experts * inter * hidden, ElementType(0.0f));
+  std::vector<ElementType> fc2(experts * hidden * inter, ElementType(0.0f));
+  std::vector<ElementType> fc3(fc1.size(), ElementType(0.0f));
+  std::vector<ElementType> fc1_bias(experts * inter);
+  std::vector<ElementType> fc3_bias(experts * inter);
+  for (int expert = 0; expert < experts; ++expert) {
+    for (int channel = 0; channel < hidden; ++channel) {
+      const int diagonal = (expert * inter + channel) * hidden + channel;
+      fc1[diagonal] = ElementType(static_cast<float>(expert + 1));
+      fc2[diagonal] = ElementType(1.0f);
+      fc3[diagonal] = ElementType(static_cast<float>(3 - expert));
+      fc1_bias[expert * inter + channel] = ElementType(0.125f * (expert + 1));
+      fc3_bias[expert * inter + channel] = ElementType(-0.25f * (expert + 1));
+    }
+  }
+  for (int row = 0; row < rows; ++row) {
+    router_probs[row * experts] = ElementType(row % 2 == 0 ? 1.0f : 0.0f);
+    router_probs[row * experts + 1] = ElementType(row % 2 == 0 ? 0.0f : 1.0f);
+    for (int channel = 0; channel < hidden; ++channel) {
+      const float value = static_cast<float>((channel + row) % 17 - 8) * 0.25f;
+      input[row * hidden + channel] = ElementType(value);
+      float result = 0.0f;
+      for (int expert = 0; expert < experts; ++expert) {
+        const float logit = static_cast<float>(router_probs[row * experts + expert]);
+        const float routing_weight = top_k == 1 ? (logit > 0.5f ? 1.0f : 0.0f)
+                                                : std::exp(logit) / (std::exp(1.0f) + 1.0f);
+        const float gate = value * (expert + 1) + ((bias_mask & 1) ? 0.125f * (expert + 1) : 0.0f);
+        const float up = value * (3 - expert) + ((bias_mask & 2) ? -0.25f * (expert + 1) : 0.0f);
+        const float gelu = 0.5f * gate *
+                           (1.0f + std::tanh(0.7978845608f * (gate + 0.044715f * gate * gate * gate)));
+        result += routing_weight * gelu * up;
+      }
+      expected[row * hidden + channel] = ElementType(result);
+    }
+  }
+
+  OpTester tester("MoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", top_k);
+  tester.AddAttribute<std::string>("activation_type", "gelu");
+  tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+  tester.AddInput<ElementType>("input", {rows, hidden}, input);
+  tester.AddInput<ElementType>("router_probs", {rows, experts}, router_probs);
+  tester.AddInput<ElementType>("fc1_experts_weights", {experts, inter, hidden}, fc1);
+  if (bias_mask & 1) {
+    tester.AddInput<ElementType>("fc1_experts_bias", {experts, inter}, fc1_bias);
+  } else {
+    tester.AddOptionalInputEdge<ElementType>();
+  }
+  tester.AddInput<ElementType>("fc2_experts_weights", {experts, hidden, inter}, fc2);
+  tester.AddOptionalInputEdge<ElementType>();
+  tester.AddInput<ElementType>("fc3_experts_weights", {experts, inter, hidden}, fc3);
+  if (bias_mask & 2) {
+    tester.AddInput<ElementType>("fc3_experts_bias", {experts, inter}, fc3_bias);
+  }
+  tester.AddOutput<ElementType>("output", {rows, hidden}, expected);
+  tester.SetOutputTolerance(std::is_same_v<ElementType, BFloat16> ? 0.02f : 0.001f);
+  if constexpr (std::is_same_v<ElementType, float>) {
+    tester.SetOutputAbsErr("output", 5e-5f);
+    tester.SetOutputRelErr("output", 0.0f);
+  }
+  SessionOptions options;
+  ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1"));
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCudaExecutionProvider());
+  tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+}
+
+TEST(MoETest, CudaGeluWithFc3Float32) {
+  for (int bias_mask : {0, 1, 2, 3})
+    for (int top_k : {1, 2}) RunCudaGeluWithFc3Test<float>(bias_mask, top_k);
+}
+
+TEST(MoETest, CudaGeluWithFc3Float16) {
+  for (int bias_mask : {0, 1, 2, 3})
+    for (int top_k : {1, 2}) RunCudaGeluWithFc3Test<MLFloat16>(bias_mask, top_k);
+}
+
+TEST(MoETest, CudaGeluWithFc3BFloat16) {
+  for (int bias_mask : {0, 1, 2, 3})
+    for (int top_k : {1, 2}) RunCudaGeluWithFc3Test<BFloat16>(bias_mask, top_k);
+}
+
+template <typename ElementType>
+static void RunCudaGegluTest(bool quantized, int fusion, int rows = 2, int top_k = 2,
+                             const std::string& expected_failure = "", bool has_bias = false,
+                             int fc1_bits = 4, int fc2_bits = 4) {
+  SCOPED_TRACE(::testing::Message() << "fusion=" << fusion << ", rows=" << rows << ", top_k=" << top_k
+                                    << ", bias=" << has_bias << ", fc1_bits=" << fc1_bits << ", fc2_bits=" << fc2_bits);
+  ASSERT_TRUE(fc1_bits == 2 || fc1_bits == 4);
+  ASSERT_TRUE(fc2_bits == 2 || fc2_bits == 4);
+  const int min_cuda_arch = expected_failure.empty() ? kMoEMinCudaArch : kMoEMinCudaArchForValidation;
+  if (!HasCudaEnvironment(min_cuda_arch)) {
+    GTEST_SKIP() << "CUDA SM" << min_cuda_arch / 10 << " or later is required";
+  }
+  constexpr int experts = 2;
+  constexpr int hidden = 128;
+  constexpr int inter = 128;
+  constexpr int block = 32;
+  constexpr float fp32_abs_tolerance = 3e-5f;
+  constexpr float low_precision_tolerance = std::is_same_v<ElementType, BFloat16> ? 0.02f : 0.001f;
+  const bool amplify_tanh_difference = !quantized && !std::is_same_v<ElementType, float>;
+  float max_erf_tanh_separation = 0.0f;
+  float max_erf_tanh_tolerance_ratio = 0.0f;
+  std::vector<ElementType> input(rows * hidden);
+  std::vector<ElementType> expected(rows * hidden);
+  std::vector<ElementType> router_probs(rows * experts);
+  std::vector<ElementType> fc1(experts * 2 * inter * hidden, ElementType(0.0f));
+  std::vector<ElementType> fc2(experts * hidden * inter, ElementType(0.0f));
+  std::vector<ElementType> fc1_bias(experts * 2 * inter);
+  std::vector<uint8_t> qfc1(fc1.size() / (8 / fc1_bits), fc1_bits == 2 ? 0xAA : 0x88);
+  std::vector<uint8_t> qfc2(fc2.size() / (8 / fc2_bits), fc2_bits == 2 ? 0xAA : 0x88);
+  auto set_weight = [](auto& dense, auto& packed, size_t index, int value, int bits) {
+    dense[index] = ElementType(static_cast<float>(value));
+    const int pack_size = 8 / bits;
+    const int shift = static_cast<int>(index % pack_size) * bits;
+    const auto mask = static_cast<uint8_t>(((1 << bits) - 1) << shift);
+    packed[index / pack_size] = static_cast<uint8_t>(
+        (packed[index / pack_size] & ~mask) | ((value + (1 << (bits - 1))) << shift));
+  };
+  for (int expert = 0; expert < experts; ++expert) {
+    for (int channel = 0; channel < hidden; ++channel) {
+      const int gate_row = fusion == 1 ? channel * 2 : channel;
+      const int up_row = fusion == 1 ? channel * 2 + 1 : inter + channel;
+      set_weight(fc1, qfc1, (expert * 2 * inter + gate_row) * hidden + channel,
+                 fc1_bits == 2 ? 1 - 2 * expert : expert + 1, fc1_bits);
+      set_weight(fc1, qfc1, (expert * 2 * inter + up_row) * hidden + channel,
+                 fc1_bits == 2 ? -1 - expert : 3 - expert, fc1_bits);
+      set_weight(fc2, qfc2, (expert * hidden + channel) * inter + channel, 1, fc2_bits);
+      if (amplify_tanh_difference && channel < 2) {
+        fc2[(expert * hidden + channel) * inter + channel] = ElementType(256.0f);
+      }
+      fc1_bias[expert * 2 * inter + gate_row] =
+          ElementType(0.125f * (expert + 1) + 0.03125f * (channel % 5 - 2));
+      fc1_bias[expert * 2 * inter + up_row] =
+          ElementType(-0.375f * (expert + 1) + 0.0625f * (channel % 3 - 1));
+    }
+  }
+  for (int row = 0; row < rows; ++row) {
+    // Despite the schema input name, CUDA consumes logits and applies softmax.
+    router_probs[row * experts] = ElementType(row % 2 == 0 ? 1.0f : 0.0f);
+    router_probs[row * experts + 1] = ElementType(row % 2 == 0 ? 0.0f : 1.0f);
+    for (int channel = 0; channel < hidden; ++channel) {
+      // Negative-tail channels amplify the tanh/erf difference past FP16/BF16 tolerances.
+      const float value = amplify_tanh_difference && channel < 2
+                              ? (channel == 0 ? -3.0f : -1.5f)
+                              : static_cast<float>((channel + row) % 17 - 8) * 0.25f;
+      input[row * hidden + channel] = ElementType(value);
+      float result = 0.0f;
+      float erf_result = 0.0f;
+      for (int expert = 0; expert < experts; ++expert) {
+        const float logit = static_cast<float>(router_probs[row * experts + expert]);
+        const float routing_weight = top_k == 1 ? (logit > 0.5f ? 1.0f : 0.0f)
+                                                : std::exp(logit) / (std::exp(1.0f) + 1.0f);
+        // Compute logical gate/up values without reading the serialized FC1 layout.
+        const float gate = value * static_cast<float>(fc1_bits == 2 ? 1 - 2 * expert : expert + 1) +
+                           (has_bias ? 0.125f * (expert + 1) + 0.03125f * (channel % 5 - 2) : 0.0f);
+        const float up = value * static_cast<float>(fc1_bits == 2 ? -1 - expert : 3 - expert) +
+                         (has_bias ? -0.375f * (expert + 1) + 0.0625f * (channel % 3 - 1) : 0.0f);
+        const float gelu = 0.5f * gate *
+                           (1.0f + std::tanh(0.7978845608f * (gate + 0.044715f * gate * gate * gate)));
+        result += routing_weight * gelu * up;
+        const float erf_gelu = 0.5f * gate * (1.0f + std::erf(gate / std::sqrt(2.0f)));
+        erf_result += routing_weight * erf_gelu * up;
+      }
+      if (amplify_tanh_difference && channel < 2) {
+        result *= 256.0f;
+        erf_result *= 256.0f;
+      }
+      expected[row * hidden + channel] = ElementType(result);
+      max_erf_tanh_separation = std::max(max_erf_tanh_separation, std::abs(result - erf_result));
+      const float rounded_result = static_cast<float>(expected[row * hidden + channel]);
+      const float rounded_erf_result = static_cast<float>(ElementType(erf_result));
+      max_erf_tanh_tolerance_ratio = std::max(
+          max_erf_tanh_tolerance_ratio,
+          std::abs(rounded_result - rounded_erf_result) /
+              (low_precision_tolerance * (1.0f + std::abs(rounded_result))));
+    }
+  }
+  if (amplify_tanh_difference) {
+    ASSERT_GT(max_erf_tanh_tolerance_ratio, 2.0f);
+  }
+  OpTester tester(quantized ? "QMoE" : "MoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", top_k);
+  tester.AddAttribute<std::string>("activation_type", "geglu");
+  tester.AddAttribute<int64_t>("swiglu_fusion", fusion);
+  tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+  tester.AddInput<ElementType>("input", {rows, hidden}, input);
+  tester.AddInput<ElementType>("router_probs", {rows, experts}, router_probs);
+  if (quantized) {
+    tester.AddAttribute<int64_t>("expert_weight_bits", fc2_bits);
+    tester.AddAttribute<int64_t>("fc1_expert_weight_bits", fc1_bits);
+    tester.AddAttribute<int64_t>("fc3_expert_weight_bits", fc1_bits);
+    tester.AddAttribute<int64_t>("block_size", block);
+    tester.AddAttribute<int64_t>("weights_prepacked", 0);
+    tester.AddInput<uint8_t>("fc1_experts_weights", {experts, 2 * inter, hidden / (8 / fc1_bits)}, qfc1, true);
+    tester.AddInput<ElementType>("fc1_scales", {experts, 2 * inter, hidden / block},
+                                 std::vector<ElementType>(experts * 2 * inter * hidden / block, ElementType(1.0f)), true);
+    if (has_bias) {
+      tester.AddInput<ElementType>("fc1_experts_bias", {experts, 2 * inter}, fc1_bias);
+    } else {
+      tester.AddOptionalInputEdge<ElementType>();
+    }
+    tester.AddInput<uint8_t>("fc2_experts_weights", {experts, hidden, inter / (8 / fc2_bits)}, qfc2, true);
+    tester.AddInput<ElementType>("fc2_scales", {experts, hidden, inter / block},
+                                 std::vector<ElementType>(experts * hidden * inter / block, ElementType(1.0f)), true);
+  } else {
+    tester.AddInput<ElementType>("fc1_experts_weights", {experts, 2 * inter, hidden}, fc1);
+    if (has_bias) {
+      tester.AddInput<ElementType>("fc1_experts_bias", {experts, 2 * inter}, fc1_bias);
+    } else {
+      tester.AddOptionalInputEdge<ElementType>();
+    }
+    tester.AddInput<ElementType>("fc2_experts_weights", {experts, hidden, inter}, fc2);
+  }
+  tester.AddOutput<ElementType>("output", {rows, hidden}, expected);
+  tester.SetOutputTolerance(low_precision_tolerance);
+  if constexpr (std::is_same_v<ElementType, float>) {
+    // CUTLASS uses hardware fast-tanh: its activation error is amplified by
+    // the up projection (2.3e-5 observed on SM80 for this input sweep).
+    // Independently require ample separation from an erf-GELU implementation.
+    ASSERT_GT(max_erf_tanh_separation, 10.0f * fp32_abs_tolerance);
+    tester.SetOutputAbsErr("output", fp32_abs_tolerance);
+    tester.SetOutputRelErr("output", 0.0f);
+  }
+  SessionOptions options;
+  ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1"));
+  if (quantized && (fc1_bits == 2 || fc2_bits == 2)) {
+    // Keep raw [E,N,K/pack] tensors live for the integer dense-dequantization fallback.
+    ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry("session.disable_prepacking", "1"));
+  }
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCudaExecutionProvider());
+  tester.Run(options, expected_failure.empty() ? OpTester::ExpectResult::kExpectSuccess : OpTester::ExpectResult::kExpectFailure,
+             expected_failure, {}, nullptr, &providers);
+}
+
+TEST(MoETest, CudaGegluFloat32) {
+  for (int fusion : {1, 2})
+    for (int rows : {1, 17})
+      for (int top_k : {1, 2}) RunCudaGegluTest<float>(false, fusion, rows, top_k);
+}
+
+TEST(MoETest, CudaGegluFloat16) {
+  for (int fusion : {1, 2})
+    for (int rows : {1, 17})
+      for (int top_k : {1, 2}) RunCudaGegluTest<MLFloat16>(false, fusion, rows, top_k);
+}
+
+TEST(MoETest, CudaGegluBFloat16) {
+  for (int fusion : {1, 2})
+    for (int rows : {1, 17})
+      for (int top_k : {1, 2}) RunCudaGegluTest<BFloat16>(false, fusion, rows, top_k);
+}
+
+TEST(MoETest, CudaGegluQuantizedInt4Float16) {
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
+  }
+  testing::internal::CaptureStderr();
+  for (int fusion : {1, 2})
+    for (int rows : {1, 17})
+      for (int top_k : {1, 2}) RunCudaGegluTest<MLFloat16>(true, fusion, rows, top_k);
+  const auto log = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(log.find("No valid GEMM config found"), std::string::npos) << log;
+}
+
+#if !defined(ORT_QUICK_BUILD) && defined(ENABLE_BF16)
+TEST(MoETest, CudaGegluQuantizedInt4BFloat16) {
+  for (int fusion : {1, 2})
+    for (int rows : {1, 17})
+      for (int top_k : {1, 2}) RunCudaGegluTest<BFloat16>(true, fusion, rows, top_k);
+}
+#endif
+
+TEST(MoETest, CudaGegluRequiresFusedWeights) {
+  RunCudaGegluTest<float>(false, 0, 1, 1, "GEGLU requires fused FC1 gate/up weights");
+  RunCudaGegluTest<MLFloat16>(true, 0, 1, 1, "GEGLU requires fused FC1 gate/up weights");
+}
+
+TEST(MoETest, CudaGegluBiasFloat32) {
+  for (int fusion : {1, 2})
+    for (int rows : {1, 17})
+      for (int top_k : {1, 2}) RunCudaGegluTest<float>(false, fusion, rows, top_k, "", true);
+}
+
+TEST(MoETest, CudaGegluBiasFloat16) {
+  for (int fusion : {1, 2})
+    for (int rows : {1, 17})
+      for (int top_k : {1, 2}) RunCudaGegluTest<MLFloat16>(false, fusion, rows, top_k, "", true);
+}
+
+TEST(MoETest, CudaGegluBiasBFloat16) {
+  for (int fusion : {1, 2})
+    for (int rows : {1, 17})
+      for (int top_k : {1, 2}) RunCudaGegluTest<BFloat16>(false, fusion, rows, top_k, "", true);
+}
+
+TEST(MoETest, CudaGegluBiasTmaSm90) {
+#if defined(USE_CUDA) && defined(HAS_SM90_OR_LATER) && !defined(EXCLUDE_SM_90) && !defined(_MSC_VER)
+  if (!HasCudaEnvironment(900) || GetCudaArchitecture() != 900) {
+    GTEST_SKIP() << "SM90 is required for the Hopper TMA activation regression";
+  }
+  // Non-MSVC SM90 builds provide TMA tactics first; pin that tactic instead of profiling.
+  ScopedEnvironmentVariables env{{{"ORT_FORCE_DETERMINISTIC_MOE", "1"}}};
+  for (int fusion : {1, 2}) {
+    for (int rows : {1, 17}) {
+      for (int top_k : {1, 2}) {
+        RunCudaGegluTest<MLFloat16>(false, fusion, rows, top_k, "", true);
+#if defined(ENABLE_BF16)
+        RunCudaGegluTest<BFloat16>(false, fusion, rows, top_k, "", true);
+#endif
+      }
+    }
+  }
+#else
+  GTEST_SKIP() << "Hopper TMA grouped GEMMs are not compiled in this build";
+#endif
+}
+
+TEST(MoETest, CudaGegluQuantizedInt2AndMixedWidthFloat16) {
+  for (const auto& bits : {std::pair{2, 2}, std::pair{2, 4}, std::pair{4, 2}})
+    for (int fusion : {1, 2})
+      for (int rows : {1, 17})
+        for (int top_k : {1, 2})
+          RunCudaGegluTest<MLFloat16>(true, fusion, rows, top_k, "", true, bits.first, bits.second);
+}
+
+#if defined(ENABLE_BF16)
+TEST(MoETest, CudaGegluQuantizedInt2AndMixedWidthBFloat16) {
+  for (const auto& bits : {std::pair{2, 2}, std::pair{2, 4}, std::pair{4, 2}})
+    for (int fusion : {1, 2})
+      for (int rows : {1, 17})
+        for (int top_k : {1, 2})
+          RunCudaGegluTest<BFloat16>(true, fusion, rows, top_k, "", true, bits.first, bits.second);
+}
+#endif
 
 static void RunQMoETest(const std::vector<float>& input, const std::vector<float>& router_probs,
                         const std::vector<uint8_t>& fc1_experts_weights,
@@ -270,11 +729,10 @@ static void RunQMoETest(const std::vector<float>& input, const std::vector<float
                         int inter_size, std::string activation_type, int normalize_routing_weights = 1, int top_k = 1, int expert_weight_bits = 4) {
   ORT_ENFORCE(expert_weight_bits == 2 || expert_weight_bits == 4 || expert_weight_bits == 8,
               "Unsupported expert_weight_bits: ", expert_weight_bits);
-  constexpr int min_cuda_arch = 700;
   const int64_t pack_size = 8 / expert_weight_bits;
 
   // Test CUDA execution provider (skip when dimensions are too small for CUTLASS).
-  bool enable_cuda = HasCudaEnvironment(min_cuda_arch) &&
+  bool enable_cuda = HasCudaEnvironment(kMoEMinCudaArch) &&
                      hidden_size >= kMoEMinCudaDim && inter_size >= kMoEMinCudaDim;
   if (enable_cuda) {
     OpTester cuda_tester("QMoE", 1, onnxruntime::kMSDomain);
@@ -2014,6 +2472,111 @@ TEST(MoETest, QMoETest_MixedWidthNonSquareLayouts) {
   RunQMoEMixedWidthContractTest(false, DefaultCpuExecutionProvider(), "CPU", false, false, 8, 16, true);
 }
 
+TEST(MoETest, ZeroHiddenSizeRejectedOnCPU) {
+  {
+    OpTester tester("MoE", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("k", 1);
+    tester.AddAttribute<std::string>("activation_type", "gelu");
+    tester.AddInput<float>("input", {2, 0}, {});
+    tester.AddInput<float>("router_probs", {2, 2}, std::vector<float>(4, 0.0f));
+    tester.AddInput<float>("fc1_experts_weights", {2, 1, 4}, std::vector<float>(8, 0.0f));
+    tester.AddOptionalInputEdge<float>();
+    tester.AddInput<float>("fc2_experts_weights", {2, 4, 1}, std::vector<float>(8, 0.0f));
+    tester.AddOptionalInputEdge<float>();
+    tester.AddOutput<float>("output", {2, 0}, {});
+
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectFailure, "hidden_size must be positive",
+               {}, nullptr, &providers);
+  }
+
+  {
+    OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("k", 1);
+    tester.AddAttribute<std::string>("activation_type", "gelu");
+    tester.AddAttribute<int64_t>("expert_weight_bits", 4);
+    tester.AddInput<MLFloat16>("input", {2, 0}, {});
+    tester.AddInput<MLFloat16>("router_probs", {2, 2}, std::vector<MLFloat16>(4));
+    tester.AddInput<uint8_t>("fc1_experts_weights", {2, 0, 2}, {});
+    tester.AddInput<MLFloat16>("fc1_scales", {2, 4}, std::vector<MLFloat16>(8, MLFloat16(1.0f)));
+    tester.AddOptionalInputEdge<MLFloat16>();
+    tester.AddInput<uint8_t>("fc2_experts_weights", {2, 4, 0}, {});
+    tester.AddInput<MLFloat16>("fc2_scales", {2, 0}, {});
+    tester.AddOptionalInputEdge<MLFloat16>();
+    tester.AddOptionalInputEdge<uint8_t>();
+    tester.AddOptionalInputEdge<float>();
+    tester.AddOptionalInputEdge<MLFloat16>();
+    tester.AddOutput<MLFloat16>("output", {2, 0}, {});
+
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectFailure, "hidden_size must be positive",
+               {}, nullptr, &providers);
+  }
+}
+
+TEST(MoETest, ZeroIntermediateSizeRejectedOnCPU) {
+  {
+    OpTester tester("MoE", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("k", 1);
+    tester.AddAttribute<std::string>("activation_type", "gelu");
+    tester.AddInput<float>("input", {2, 4}, std::vector<float>(8, 0.0f));
+    tester.AddInput<float>("router_probs", {2, 2}, std::vector<float>(4, 0.0f));
+    tester.AddInput<float>("fc1_experts_weights", {2, 4, 0}, {});
+    tester.AddOptionalInputEdge<float>();
+    tester.AddInput<float>("fc2_experts_weights", {2, 0, 4}, {});
+    tester.AddOptionalInputEdge<float>();
+    tester.AddOutput<float>("output", {2, 4}, std::vector<float>(8, 0.0f));
+
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectFailure, "inter_size must be positive",
+               {}, nullptr, &providers);
+  }
+
+  {
+    OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("k", 1);
+    tester.AddAttribute<std::string>("activation_type", "gelu");
+    tester.AddAttribute<int64_t>("expert_weight_bits", 4);
+    tester.AddInput<MLFloat16>("input", {2, 4}, std::vector<MLFloat16>(8));
+    tester.AddInput<MLFloat16>("router_probs", {2, 2}, std::vector<MLFloat16>(4));
+    tester.AddInput<uint8_t>("fc1_experts_weights", {2, 4, 0}, {});
+    tester.AddInput<MLFloat16>("fc1_scales", {2, 0}, {});
+    tester.AddOptionalInputEdge<MLFloat16>();
+    tester.AddInput<uint8_t>("fc2_experts_weights", {2, 0, 2}, {});
+    tester.AddInput<MLFloat16>("fc2_scales", {2, 4}, std::vector<MLFloat16>(8, MLFloat16(1.0f)));
+    tester.AddOptionalInputEdge<MLFloat16>();
+    tester.AddOptionalInputEdge<uint8_t>();
+    tester.AddOptionalInputEdge<float>();
+    tester.AddOptionalInputEdge<MLFloat16>();
+    tester.AddOutput<MLFloat16>("output", {2, 4}, std::vector<MLFloat16>(8));
+
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectFailure, "inter_size must be positive",
+               {}, nullptr, &providers);
+  }
+}
+
+TEST(MoETest, ZeroRowsWithPositiveHiddenSizeRemainsSupportedOnCPU) {
+  OpTester tester("MoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", 1);
+  tester.AddAttribute<std::string>("activation_type", "gelu");
+  tester.AddInput<float>("input", {0, 4}, {});
+  tester.AddInput<float>("router_probs", {0, 2}, {});
+  tester.AddInput<float>("fc1_experts_weights", {2, 4, 4}, std::vector<float>(32, 0.0f));
+  tester.AddOptionalInputEdge<float>();
+  tester.AddInput<float>("fc2_experts_weights", {2, 4, 4}, std::vector<float>(32, 0.0f));
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOutput<float>("output", {0, 4}, {});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+}
+
 #if defined(USE_CUDA)
 TEST(MoETest, QMoETest_MixedWidthContract_CUDA) {
   if (!HasCudaEnvironment(700)) {
@@ -2170,8 +2733,8 @@ static void RunQMoEMixedWidthCudaIdentityTest(int64_t fc1_bits, int64_t fc2_bits
 }
 
 TEST(MoETest, QMoETest_MixedWidthCudaBlockWise) {
-  if (!HasCudaEnvironment(700)) {
-    GTEST_SKIP() << "CUDA device with compute capability 7.0 or newer is required.";
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
   RunQMoEMixedWidthCudaIdentityTest(2, 4);
   RunQMoEMixedWidthCudaIdentityTest(4, 2);
@@ -2183,8 +2746,8 @@ TEST(MoETest, QMoETest_MixedWidthCudaBlockWise) {
 }
 
 TEST(MoETest, QMoETest_MixedWidthCudaCanonicalNonSquare) {
-  if (!HasCudaEnvironment(700)) {
-    GTEST_SKIP() << "CUDA device with compute capability 7.0 or newer is required.";
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
   RunQMoEMixedWidthCudaIdentityTest(
       2, 4, /*max_scratch_bytes=*/0, /*fused_swiglu=*/false, /*with_zero_points=*/false,
@@ -2192,8 +2755,8 @@ TEST(MoETest, QMoETest_MixedWidthCudaCanonicalNonSquare) {
 }
 
 TEST(MoETest, QMoETest_MixedWidthCudaSingleBlock) {
-  if (!HasCudaEnvironment(700)) {
-    GTEST_SKIP() << "CUDA device with compute capability 7.0 or newer is required.";
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
   RunQMoEMixedWidthCudaIdentityTest(
       2, 4, /*max_scratch_bytes=*/0, /*fused_swiglu=*/false, /*with_zero_points=*/true,
@@ -2217,8 +2780,8 @@ TEST(MoETest, QMoETest_MixedWidthCudaScratchLimit) {
 }
 
 TEST(MoETest, QMoETest_MixedWidthCudaFusedSwiGLU) {
-  if (!HasCudaEnvironment(700)) {
-    GTEST_SKIP() << "CUDA device with compute capability 7.0 or newer is required.";
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
   RunQMoEMixedWidthCudaIdentityTest(2, 4, 0, true);
 }
@@ -2504,22 +3067,11 @@ TEST(MoETest, QMoETest_Int2CudaCachedScalesDecodeThenPrefill) {
   const auto profile_prefix = std::filesystem::temp_directory_path() / "qmoe_int2_cached_scales";
 #endif
   SessionOptions session_options;
-#if defined(ENABLE_CUDA_PROFILING)
-  session_options.enable_profiling = true;
-  session_options.profile_file_prefix = profile_prefix.native();
-#endif
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   InferenceSessionWrapper session(session_options, GetEnvironment());
   ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
   ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
   ASSERT_STATUS_OK(session.Initialize());
-
-#if defined(ENABLE_CUDA_PROFILING)
-  const std::string setup_profile_path = session.EndProfiling();
-  std::error_code setup_profile_error;
-  std::filesystem::remove(setup_profile_path, setup_profile_error);
-  session.StartProfiling(profile_prefix.string());
-#endif
 
   const auto run_rows = [&session](int64_t num_rows) {
     std::vector<MLFloat16> input(static_cast<size_t>(num_rows * hidden_size), MLFloat16(0.1f));
@@ -2546,6 +3098,10 @@ TEST(MoETest, QMoETest_Int2CudaCachedScalesDecodeThenPrefill) {
   };
 
   const std::vector<float> first_decode = run_rows(1);
+#if defined(ENABLE_CUDA_PROFILING)
+  // Start once after warmup: restarting the profiler retains events from initialization.
+  session.StartProfiling(profile_prefix.string());
+#endif
   const std::vector<float> second_decode = run_rows(1);
   ASSERT_EQ(first_decode.size(), static_cast<size_t>(hidden_size));
   ASSERT_EQ(first_decode, second_decode);
@@ -2891,8 +3447,8 @@ TEST(MoETest, QMoETest_MixedWidthCudaPackedPrefillDisabled) {
 }
 
 TEST(MoETest, QMoETest_MixedWidthCudaBlock32DenseFallbackWithoutPrefill) {
-  if (!HasCudaEnvironment(700)) {
-    GTEST_SKIP() << "CUDA device with compute capability 7.0 or newer is required.";
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
   ScopedEnvironmentVariables scoped_env_vars{{{"ORT_ENABLE_QMOE_INT2_PREFILL", "0"}}};
   for (const auto& weight_bits : {std::pair<int64_t, int64_t>{2, 4}, {2, 2}, {4, 2}}) {
@@ -3556,6 +4112,7 @@ TEST(MoETest, QMoETest_Int3AndMixedWidthCudaPrefillParity) {
 //     and 20 tokens x top-4 = 80 routes for prefill (or 80-route kCompact80 in INT4).
 // The kernel choice is not observable through the op, so each case is compared with a host reference that rounds
 // every dequantized weight to BF16 and accumulates in FP32, which the kernels match up to the summation order.
+// INT2 also rounds FC1 projections to BF16 before activation.
 // fc1_scale_exp and fc2_scale_exp multiply the FC1 and FC2 scales by 2^exp (power-of-two scaling is exact in BF16),
 // the input is divided by 2^fc1_scale_exp so the FC1 results are unchanged, and the output is 2^fc2_scale_exp times the
 // unscaled one, which the tolerance follows. int3_tc_min_routes, when set, is ep.cuda.qmoe_int3_tc_min_routes.
@@ -3653,7 +4210,7 @@ static void RunQMoEBf16TensorCoreGemvParityCase(int64_t bits, int64_t block_size
           gate += x[c] * gate_w[c];
           up += x[c] * up_w[c];
         }
-        if (bits == 3 && num_rows >= 16) {
+        if (bits == 2 || (bits == 3 && num_rows >= 16)) {
           gate = round_bf16(gate);
           up = round_bf16(up);
         }
@@ -5067,8 +5624,8 @@ TEST(MoETest, QMoETest_Int3CudaRejectsInvalidZeroPoints) {
 }
 
 TEST(MoETest, QMoETest_MixedWidthCudaAsymmetricZeroPoints) {
-  if (!HasCudaEnvironment(700)) {
-    GTEST_SKIP() << "CUDA device with compute capability 7.0 or newer is required.";
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
   RunQMoEMixedWidthCudaIdentityTest(
       2, 4, /*max_scratch_bytes=*/0, /*fused_swiglu=*/false, /*with_zero_points=*/true,
@@ -5163,6 +5720,35 @@ TEST(MoETest, QMoETest_MixedWidthCudaRejectsUnsafeFallbackInputs) {
   RunQMoEMixedWidthCudaInvalidFallbackInputTest(
       64, 64, 32, false, false, "fc1_scales must match the activation type", true);
 }
+
+#if defined(ENABLE_BF16)
+TEST(MoETest, QMoETest_Bf16Int2TensorCoreGemvParity) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  for (int64_t block_size : {32, 64, 128}) {
+    for (const auto& shape : {std::pair<int64_t, int64_t>{512, 384},
+                              std::pair<int64_t, int64_t>{512, 512},
+                              std::pair<int64_t, int64_t>{512, 640},
+                              std::pair<int64_t, int64_t>{512, 768},
+                              std::pair<int64_t, int64_t>{640, 512},
+                              std::pair<int64_t, int64_t>{1024, 640}}) {
+      RunQMoEBf16TensorCoreGemvParityCase(/*bits=*/2, block_size, shape.first, shape.second);
+    }
+  }
+}
+
+TEST(MoETest, QMoETest_Bf16Int2TensorCoreGemvExtremeScales) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  for (const char* disable : {"0", "1"}) {
+    RunQMoEBf16TensorCoreGemvParityCase(/*bits=*/2, 64, 512, 512, disable);
+  }
+  RunQMoEBf16TensorCoreGemvParityCase(/*bits=*/2, 64, 512, 512, nullptr, /*fc1_scale_exp=*/40, /*fc2_scale_exp=*/-40);
+  RunQMoEBf16TensorCoreGemvParityCase(/*bits=*/2, 64, 512, 512, nullptr, /*fc1_scale_exp=*/-40, /*fc2_scale_exp=*/40);
+}
+#endif  // ENABLE_BF16
 #endif
 
 static void RunQMoEMixedWidthZeroPointTest(bool block_wise, bool invalid_fc2_shape) {
@@ -6265,6 +6851,285 @@ TEST(MoETest, QMoETest_CPU_RouterWeights) {
   run_test(1, expected_output_norm);
 }
 
+// Pack from logical [E,N,K] codes without using the shared-layout implementation.
+static std::vector<uint8_t> PackQMoEInt2Sm80(const std::vector<uint8_t>& codes,
+                                             int64_t experts, int64_t n, int64_t k) {
+  std::vector<uint8_t> packed(static_cast<size_t>(experts * n * k / 4), 0);
+  for (int64_t e = 0; e < experts; ++e) {
+    for (int64_t c = 0; c < n; ++c) {
+      for (int64_t i = 0; i < k; ++i) {
+        const int64_t byte = e * n * k / 4 + (c / 8) * (2 * k) + (i / 64) * 128 +
+                             (c % 8) * 16 + 2 * (i % 8) + (i % 64) / 32;
+        const int shift = static_cast<int>(2 * ((i % 32) / 8));
+        packed[static_cast<size_t>(byte)] |= static_cast<uint8_t>(codes[static_cast<size_t>((e * n + c) * k + i)] << shift);
+      }
+    }
+  }
+  return packed;
+}
+
+template <typename T>
+static void RunQMoECpuPrepackedInt2Test(int64_t block, bool sm80_shape, bool bias1, bool bias2, bool cuda = false,
+                                        bool extreme = false, bool bias_cancel = false, int64_t hidden = 128,
+                                        int64_t inter = 256, bool default_activation_overflow = false) {
+  constexpr int64_t rows = 5, experts = 3;
+  std::vector<T> input(static_cast<size_t>(rows * hidden));
+  for (size_t i = 0; i < input.size(); ++i) input[i] = T((static_cast<int>(i * 7 % 23) - 11) * 0.03125f);
+  const std::vector<T> logits = {T(1.0f), T(4.0f), T(2.0f), T(5.0f), T(3.0f), T(1.0f), T(2.0f), T(1.0f), T(5.0f),
+                                 T(3.0f), T(3.0f), T(1.0f), T(4.0f), T(1.0f), T(4.0f)};
+  std::vector<uint8_t> codes1(static_cast<size_t>(experts * 2 * inter * hidden));
+  std::vector<uint8_t> codes2(static_cast<size_t>(experts * hidden * inter));
+  auto make_codes = [](std::vector<uint8_t>& codes, int64_t n, int64_t k) {
+    for (int64_t e = 0; e < experts; ++e) {
+      for (int64_t c = 0; c < n; ++c) {
+        for (int64_t i = 0; i < k; ++i) {
+          codes[static_cast<size_t>((e * n + c) * k + i)] =
+              static_cast<uint8_t>((i * 13 + c * 7 + e * 3 + (i * c) % 11) % 4);
+        }
+      }
+    }
+  };
+  make_codes(codes1, 2 * inter, hidden);
+  make_codes(codes2, hidden, inter);
+  if (extreme) {
+    std::fill(input.begin(), input.end(), T(0.0f));
+    for (int64_t r = 0; r < rows; ++r) {
+      input[static_cast<size_t>(r * hidden)] = T(!default_activation_overflow && r % 2 ? -40000.0f : 40000.0f);
+    }
+    for (int64_t n = 0; n < experts * 2 * inter; ++n) {
+      std::fill_n(codes1.data() + n * hidden, hidden, n % 2 == 0 ? uint8_t{0} : uint8_t{3});
+    }
+    std::fill(codes2.begin(), codes2.end(), uint8_t{3});
+  }
+  if (bias_cancel) {
+    // Identical rows make the FC2 projection identical per row, so one bias per expert can cancel it exactly.
+    for (int64_t r = 1; r < rows; ++r) {
+      std::copy_n(input.begin(), hidden, input.begin() + r * hidden);
+    }
+  }
+  const auto weights1 = PackQMoEInt2Sm80(codes1, experts, 2 * inter, hidden);
+  const auto weights2 = PackQMoEInt2Sm80(codes2, experts, hidden, inter);
+  std::vector<T> scales1(static_cast<size_t>(experts * 2 * inter * hidden / block));
+  std::vector<T> scales2(static_cast<size_t>(experts * hidden * inter / block));
+  for (size_t i = 0; i < scales1.size(); ++i) scales1[i] = T(0.015625f * static_cast<float>(1 + i % 3));
+  for (size_t i = 0; i < scales2.size(); ++i) scales2[i] = T(0.015625f * static_cast<float>(1 + i % 5));
+  if (bias_cancel) {
+    std::fill(scales2.begin(), scales2.end(), T(64.0f));
+  }
+  if (extreme) {
+    std::fill(scales2.begin(), scales2.end(), T(1.0f / 1024.0f));
+    for (int64_t n = 0; n < experts * 2 * inter; ++n) {
+      std::fill_n(scales1.data() + n * hidden / block, hidden / block, T(n % 2 == 0 ? 1.0f : 1e-6f));
+    }
+  }
+  std::vector<T> b1(static_cast<size_t>(experts * 2 * inter)), b2(static_cast<size_t>(experts * hidden));
+  for (size_t i = 0; i < b1.size(); ++i) b1[i] = T((static_cast<int>(i % 5) - 2) * 0.03125f);
+  for (size_t i = 0; i < b2.size(); ++i) b2[i] = T((static_cast<int>(i % 7) - 3) * 0.0625f);
+
+  // Compute each expert in natural order with CUDA prefill projection and output boundaries.
+  std::vector<float> expert_outputs(static_cast<size_t>(rows * experts * hidden));
+  for (int64_t r = 0; r < rows; ++r) {
+    for (int64_t e = 0; e < experts; ++e) {
+      std::vector<float> activated(static_cast<size_t>(inter));
+      for (int64_t j = 0; j < inter; ++j) {
+        double projections[2]{};
+        for (int p = 0; p < 2; ++p) {
+          const int64_t n = 2 * j + p;
+          double sum = 0.0;
+          for (int64_t i = 0; i < hidden; ++i) {
+            const int code = codes1[static_cast<size_t>((e * 2 * inter + n) * hidden + i)];
+            const double scale = static_cast<float>(scales1[static_cast<size_t>((e * 2 * inter + n) * (hidden / block) + i / block)]);
+            sum += static_cast<float>(input[static_cast<size_t>(r * hidden + i)]) * (code - 2) * scale;
+          }
+          projections[p] = static_cast<float>(T(static_cast<float>(sum))) +
+                           (bias1 ? static_cast<float>(b1[static_cast<size_t>(e * 2 * inter + n)]) : 0.0f);
+        }
+        const double gate = extreme && !default_activation_overflow ? std::min(projections[0], 100000.0) : projections[0];
+        const double up = projections[1];
+        if (default_activation_overflow) {
+          ASSERT_EQ(gate, -std::numeric_limits<double>::infinity());
+          ASSERT_TRUE(std::isfinite(up));
+        }
+        const double silu = gate == -std::numeric_limits<double>::infinity() ? 0.0 : gate / (1.0 + std::exp(-gate));
+        activated[static_cast<size_t>(j)] = static_cast<float>(T(static_cast<float>(silu * up)));
+      }
+      for (int64_t n = 0; n < hidden; ++n) {
+        double sum = 0.0;
+        for (int64_t i = 0; i < inter; ++i) {
+          const int code = codes2[static_cast<size_t>((e * hidden + n) * inter + i)];
+          const double scale = static_cast<float>(scales2[static_cast<size_t>((e * hidden + n) * (inter / block) + i / block)]);
+          sum += activated[static_cast<size_t>(i)] * (code - 2) * scale;
+        }
+        // The projection is rounded to the activation type; the FP32 bias is added afterwards, like CUDA.
+        expert_outputs[static_cast<size_t>((r * experts + e) * hidden + n)] = static_cast<float>(T(static_cast<float>(sum)));
+      }
+    }
+  }
+  for (int64_t r = 0; r < rows; ++r) {
+    for (int64_t e = 0; e < experts; ++e) {
+      for (int64_t n = 0; n < hidden; ++n) {
+        const size_t bias_index = static_cast<size_t>(e * hidden + n);
+        auto& output = expert_outputs[static_cast<size_t>((r * experts + e) * hidden + n)];
+        if (bias_cancel && r == 0) b2[bias_index] = T(-output);
+        if (bias2) output += static_cast<float>(b2[bias_index]);
+      }
+    }
+  }
+
+  struct RoutingCase {
+    int64_t top_k;
+    bool explicit_weights;
+    bool normalize;
+    int zero_sum;  // 1: all selected weights zero, 2: nonzero selected weights cancel.
+  };
+  for (const auto& route : {RoutingCase{1, true, false, 0}, {1, true, true, 0}, {2, true, false, 0}, {2, true, true, 0}, {2, true, true, 1}, {2, true, true, 2}, {2, false, true, 0}, {2, false, false, 0}}) {
+    // Packed CUDA INT2 routing consumes logits; explicit overrides are covered by the CPU cases.
+    if (cuda && route.explicit_weights) continue;
+    SCOPED_TRACE(testing::Message() << "block=" << block << " sm80_shape=" << sm80_shape
+                                    << " top_k=" << route.top_k << " explicit=" << route.explicit_weights
+                                    << " normalize=" << route.normalize << " zero_sum=" << route.zero_sum);
+    std::vector<T> router_weights(static_cast<size_t>(rows * experts)), expected(static_cast<size_t>(rows * hidden));
+    for (int64_t r = 0; r < rows; ++r) {
+      std::array<int64_t, experts> ranking{0, 1, 2};
+      std::sort(ranking.begin(), ranking.end(), [&](int64_t a, int64_t b) {
+        const float x = static_cast<float>(logits[static_cast<size_t>(r * experts + a)]);
+        const float y = static_cast<float>(logits[static_cast<size_t>(r * experts + b)]);
+        return x > y || (x == y && a < b);
+      });
+      float denominator = 0;
+      std::array<float, experts> probabilities{};
+      for (int64_t j = 0; j < experts; ++j) {
+        const auto e = ranking[static_cast<size_t>(j)];
+        const float weight = route.zero_sum == 1   ? (j < route.top_k ? 0.0f : 1.0f)
+                             : route.zero_sum == 2 ? (j == 0 ? 0.25f : (j == 1 ? -0.25f : 1.0f))
+                                                   : 0.25f * static_cast<float>(j + 1);
+        router_weights[static_cast<size_t>(r * experts + e)] = T(weight);
+        probabilities[static_cast<size_t>(j)] = route.explicit_weights
+                                                    ? weight
+                                                    : std::exp(static_cast<float>(logits[static_cast<size_t>(r * experts + e)]) -
+                                                               static_cast<float>(logits[static_cast<size_t>(r * experts + ranking[0])]));
+        if (j < route.top_k || (!route.explicit_weights && !route.normalize)) {
+          denominator += probabilities[static_cast<size_t>(j)];
+        }
+      }
+      for (int64_t n = 0; n < hidden; ++n) {
+        float sum = 0;
+        for (int64_t j = 0; j < route.top_k; ++j) {
+          const float probability = probabilities[static_cast<size_t>(j)];
+          const float scale = route.explicit_weights ? probability
+                              : denominator == 0     ? 0.0f
+                                                     : probability / denominator;
+          sum += scale * expert_outputs[static_cast<size_t>((r * experts + ranking[static_cast<size_t>(j)]) * hidden + n)];
+        }
+        expected[static_cast<size_t>(r * hidden + n)] = T(sum);
+      }
+    }
+
+    OpTester tester("QMoE", 1, kMSDomain);
+    tester.AddAttribute<int64_t>("expert_weight_bits", 2);
+    tester.AddAttribute<int64_t>("weights_prepacked", 1);
+    tester.AddAttribute<int64_t>("block_size", block);
+    tester.AddAttribute<int64_t>("k", route.top_k);
+    tester.AddAttribute<int64_t>("normalize_routing_weights", route.normalize);
+    tester.AddAttribute<std::string>("activation_type", "swiglu");
+    tester.AddAttribute<int64_t>("swiglu_fusion", 1);
+    if (extreme && !default_activation_overflow) tester.AddAttribute<float>("swiglu_limit", 100000.0f);
+    tester.AddInput<T>("input", {rows, hidden}, input);
+    tester.AddInput<T>("router_probs", {rows, experts}, logits);
+    tester.AddInput<uint8_t>("fc1_experts_weights", sm80_shape ? std::vector<int64_t>{experts, hidden, inter / 2} : std::vector<int64_t>{experts, 2 * inter, hidden / 4}, weights1, true);
+    tester.AddInput<T>("fc1_scales", {experts, 2 * inter, hidden / block}, scales1, true);
+    if (bias1)
+      tester.AddInput<T>("fc1_experts_bias", {experts, 2 * inter}, b1, true);
+    else
+      tester.AddOptionalInputEdge<T>();
+    tester.AddInput<uint8_t>("fc2_experts_weights", sm80_shape ? std::vector<int64_t>{experts, inter, hidden / 4} : std::vector<int64_t>{experts, hidden, inter / 4}, weights2, true);
+    tester.AddInput<T>("fc2_scales", {experts, hidden, inter / block}, scales2, true);
+    if (bias2)
+      tester.AddInput<T>("fc2_experts_bias", {experts, hidden}, b2, true);
+    else
+      tester.AddOptionalInputEdge<T>();
+    if (route.explicit_weights) {
+      tester.AddOptionalInputEdge<uint8_t>();  // fc3_experts_weights
+      tester.AddOptionalInputEdge<T>();        // fc3_scales
+      tester.AddOptionalInputEdge<T>();        // fc3_experts_bias
+      tester.AddOptionalInputEdge<uint8_t>();  // fc1_zero_points
+      tester.AddOptionalInputEdge<uint8_t>();  // fc2_zero_points
+      tester.AddOptionalInputEdge<uint8_t>();  // fc3_zero_points
+      tester.AddInput<T>("router_weights", {rows, experts}, router_weights);
+    }
+    tester.AddOutput<T>("output", {rows, hidden}, expected);
+    tester.SetOutputTolerance(std::is_same_v<T, BFloat16> ? 0.002f : (std::is_same_v<T, MLFloat16> ? 0.0002f : 1e-5f));
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(cuda ? DefaultCudaExecutionProvider() : DefaultCpuExecutionProvider());
+    SessionOptions options;
+    options.intra_op_param.thread_pool_size = 4;
+    if (cuda) {
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry("ep.cuda.qmoe_int_dequant_max_scratch_bytes", "1"));
+    }
+    tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+}
+
+TEST(MoETest, QMoETest_CPU_PrepackedInt2_Float32) {
+  RunQMoECpuPrepackedInt2Test<float>(32, false, false, false);
+  RunQMoECpuPrepackedInt2Test<float>(128, true, true, true);
+}
+
+TEST(MoETest, QMoETest_CPU_PrepackedInt2_Float16) {
+  RunQMoECpuPrepackedInt2Test<MLFloat16>(64, false, true, false);
+  RunQMoECpuPrepackedInt2Test<MLFloat16>(32, true, false, true);
+  RunQMoECpuPrepackedInt2Test<MLFloat16>(64, true, false, true, /*cuda=*/false, /*extreme=*/false,
+                                         /*bias_cancel=*/true);
+}
+
+TEST(MoETest, QMoETest_CPU_PrepackedInt2_BFloat16) {
+  RunQMoECpuPrepackedInt2Test<BFloat16>(128, false, false, true);
+  RunQMoECpuPrepackedInt2Test<BFloat16>(64, true, true, false);
+  RunQMoECpuPrepackedInt2Test<BFloat16>(128, false, false, true, /*cuda=*/false, /*extreme=*/false,
+                                        /*bias_cancel=*/true);
+}
+
+#ifdef USE_CUDA
+TEST(MoETest, QMoETest_PrepackedInt2_DefaultSwiGluNegativeInfinity) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "SM80 or later is required for packed INT2.";
+  for (bool prefill : {false, true}) {
+    SCOPED_TRACE(prefill ? "grouped prefill gated activation" : "decode fused SwiGLU");
+    ScopedEnvironmentVariables env{{{"ORT_DISABLE_MOE_GEMV", prefill ? "1" : "0"},
+                                    {"ORT_ENABLE_QMOE_INT2_PREFILL", prefill ? "1" : "0"}}};
+    RunQMoECpuPrepackedInt2Test<MLFloat16>(64, true, false, false, /*cuda=*/true,
+                                           /*extreme=*/true, /*bias_cancel=*/false,
+                                           /*hidden=*/512, /*inter=*/1024, /*default_activation_overflow=*/true);
+  }
+}
+
+TEST(MoETest, QMoETest_PrepackedInt2_CpuCudaDecodeAndPrefill) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "SM80 or later is required for packed INT2.";
+  // Both providers consume the same independently packed, immutable SM80 banks and natural-order reference.
+  // The decode arm uses hidden=512/inter=1024, which meets the GEMV minimum dimension of 512 for both FC1 and FC2,
+  // and disables packed prefill so a failure to reach GEMV falls back to dense dequant, which the 1-byte scratch cap
+  // rejects. The prefill arm disables GEMV so the grouped-GEMM path runs.
+  for (bool prefill : {false, true}) {
+    ScopedEnvironmentVariables env{{{"ORT_DISABLE_MOE_GEMV", prefill ? "1" : "0"},
+                                    {"ORT_ENABLE_QMOE_INT2_PREFILL", prefill ? "1" : "0"}}};
+    const int64_t hidden = prefill ? 128 : 512;
+    const int64_t inter = prefill ? 256 : 1024;
+    for (int64_t block : {32, 64, 128}) {
+      for (bool cuda : {false, true}) {
+        RunQMoECpuPrepackedInt2Test<MLFloat16>(block, true, true, true, cuda, false, false, hidden, inter);
+        RunQMoECpuPrepackedInt2Test<MLFloat16>(block, false, false, false, cuda, true, false, hidden, inter);
+        RunQMoECpuPrepackedInt2Test<MLFloat16>(block, true, false, true, cuda, false, true, hidden, inter);
+#if defined(ENABLE_BF16)
+        RunQMoECpuPrepackedInt2Test<BFloat16>(block, true, true, true, cuda, false, false, hidden, inter);
+        RunQMoECpuPrepackedInt2Test<BFloat16>(block, false, false, false, cuda, true, false, hidden, inter);
+        RunQMoECpuPrepackedInt2Test<BFloat16>(block, true, false, true, cuda, false, true, hidden, inter);
+#endif
+      }
+    }
+  }
+}
+#endif
+
 // Test for CPU MoE implementation
 static void RunMoECpuTest(const std::vector<float>& input, const std::vector<float>& router_probs,
                           const std::vector<float>& fc1_experts_weights, const std::vector<float>& fc2_experts_weights,
@@ -6512,8 +7377,8 @@ static void ConfigureCudaMoeRoutingTester(
 }
 
 TEST(MoETest, MoECudaLogHasCounterUpdateSchema) {
-  if (!HasCudaEnvironment(700)) {
-    GTEST_SKIP() << "CUDA device with compute capability 7.0 or newer is required.";
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
   auto execution_provider = DefaultCudaExecutionProvider();
   ASSERT_NE(execution_provider, nullptr);
@@ -6545,8 +7410,8 @@ TEST(MoETest, MoECudaLogHasCounterUpdateSchema) {
 }
 
 TEST(MoETest, QMoECudaTiledLogHasOneCounterUpdate) {
-  if (!HasCudaEnvironment(700)) {
-    GTEST_SKIP() << "CUDA device with compute capability 7.0 or newer is required.";
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
   auto execution_provider = DefaultCudaExecutionProvider();
   ASSERT_NE(execution_provider, nullptr);
