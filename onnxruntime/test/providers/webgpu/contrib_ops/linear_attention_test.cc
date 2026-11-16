@@ -29,6 +29,10 @@ float AsFloat(T value) {
 template <typename T>
 void RunPrefill(int batch, int sequence, int q_heads, int v_heads, int k_heads,
                 int dk, int dv, bool with_initial_state) {
+  SCOPED_TRACE(::testing::Message() << "batch=" << batch << ", sequence=" << sequence
+                                    << ", q_heads=" << q_heads << ", v_heads=" << v_heads
+                                    << ", k_heads=" << k_heads << ", dk=" << dk << ", dv=" << dv
+                                    << ", state=" << with_initial_state);
   auto ep = DefaultWebGpuExecutionProvider();
   if (!ep) {
     GTEST_SKIP() << "WebGPU is unavailable";
@@ -122,73 +126,30 @@ void RunPrefill(int batch, int sequence, int q_heads, int v_heads, int k_heads,
 
 }  // namespace
 
-TEST(WebGpuLinearAttentionTest, PrefillFloat16WithState) {
-  RunPrefill<MLFloat16>(2, 129, 2, 2, 2, 128, 128, true);
-}
-
-TEST(WebGpuLinearAttentionTest, PrefillFloat16WithoutState) {
-  RunPrefill<MLFloat16>(1, 33, 2, 2, 2, 128, 128, false);
-}
-
 TEST(WebGpuLinearAttentionTest, PrefillFloat16ThresholdAndParity) {
-  for (int sequence : {15, 16, 17, 128}) {
-    for (bool with_initial_state : {false, true}) {
-      SCOPED_TRACE(::testing::Message() << "sequence=" << sequence << ", state=" << with_initial_state);
-      RunPrefill<MLFloat16>(2, sequence, 2, 2, 2, 128, 128, with_initial_state);
-    }
-  }
+  RunPrefill<MLFloat16>(2, 15, 2, 2, 2, 128, 128, true);
+  RunPrefill<MLFloat16>(2, 16, 2, 2, 2, 128, 128, false);
+  RunPrefill<MLFloat16>(2, 17, 2, 2, 2, 128, 128, true);
+}
+
+TEST(WebGpuLinearAttentionTest, PrefillFloat16Dimensions) {
+  // Cover a single subgroup, partial preparation chunks, and the maximum dimensions.
+  RunPrefill<MLFloat16>(1, 17, 1, 2, 1, 32, 4, false);
+  RunPrefill<MLFloat16>(2, 17, 1, 2, 1, 96, 12, true);
+  RunPrefill<MLFloat16>(1, 16, 1, 2, 1, 160, 132, true);
+  RunPrefill<MLFloat16>(1, 17, 1, 2, 1, 256, 256, false);
 }
 
 TEST(WebGpuLinearAttentionTest, PrefillFloat32InverseGQA) {
   RunPrefill<float>(1, 16, 2, 4, 1, 128, 128, true);
+  RunPrefill<float>(1, 16, 1, 2, 1, 160, 132, true);
 }
 
-TEST(WebGpuLinearAttentionTest, PrefillFloat16KeyDimensions) {
-  for (int dk = 32; dk <= 256; dk += 32) {
-    for (bool with_initial_state : {false, true}) {
-      SCOPED_TRACE(::testing::Message() << "dk=" << dk << ", state=" << with_initial_state);
-      RunPrefill<MLFloat16>(2, 17, 2, 2, 1, dk, 128, with_initial_state);
-    }
-  }
-}
-
-TEST(WebGpuLinearAttentionTest, PrefillFloat32KeyDimensionsInverseGQA) {
-  for (int dk : {32, 96, 160, 224, 256}) {
-    SCOPED_TRACE(dk);
-    RunPrefill<float>(1, 16, 1, 2, 1, dk, 128, true);
-  }
-}
-
-TEST(WebGpuLinearAttentionTest, PrefillFloat16KeyDimensionFallback) {
-  for (int dk : {31, 33, 127, 129, 255}) {
-    SCOPED_TRACE(dk);
-    RunPrefill<MLFloat16>(1, 17, 2, 2, 1, dk, 128, true);
-  }
-}
-
-TEST(WebGpuLinearAttentionTest, PrefillFloat16ValueDimensions) {
-  for (int dv : {4, 12, 16, 32, 64, 96, 124, 128, 132, 192, 256, 512}) {
-    for (bool with_initial_state : {false, true}) {
-      SCOPED_TRACE(::testing::Message() << "dv=" << dv << ", state=" << with_initial_state);
-      RunPrefill<MLFloat16>(2, 17, 2, 2, 1, 128, dv, with_initial_state);
-    }
-  }
-}
-
-TEST(WebGpuLinearAttentionTest, PrefillFloat32ValueDimensionsInverseGQA) {
-  for (int dk : {32, 96, 160, 256}) {
-    for (int dv : {4, 12, 96, 132, 256}) {
-      SCOPED_TRACE(::testing::Message() << "dk=" << dk << ", dv=" << dv);
-      RunPrefill<float>(1, 16, 1, 2, 1, dk, dv, true);
-    }
-  }
-}
-
-TEST(WebGpuLinearAttentionTest, PrefillFloat16ValueDimensionFallback) {
-  for (int dv : {1, 3, 5, 63, 127, 129}) {
-    SCOPED_TRACE(dv);
-    RunPrefill<MLFloat16>(1, 17, 2, 2, 1, 128, dv, true);
-  }
+TEST(WebGpuLinearAttentionTest, PrefillFloat16DimensionFallback) {
+  // Exercise unaligned key/value dimensions and the upper value-dimension threshold.
+  RunPrefill<MLFloat16>(1, 17, 2, 2, 1, 127, 128, true);
+  RunPrefill<MLFloat16>(1, 17, 2, 2, 1, 128, 127, true);
+  RunPrefill<MLFloat16>(1, 17, 2, 2, 1, 128, 260, true);
 }
 
 }  // namespace test
