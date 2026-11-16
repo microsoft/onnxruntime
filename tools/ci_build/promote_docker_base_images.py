@@ -21,7 +21,6 @@ from pathlib import Path
 from resolve_docker_base_image import GHCR_BASE_PREFIX, ghcr_repository, load_manifest
 
 WORKFLOW = "promote_base_images.yml"
-PILOT_BRANCH = "eserscor-2026-11-12-base-image-promotion"
 ACR_REGISTRY = "onnxruntimebuildcache.azurecr.io"
 MANIFEST_TYPES = (
     "application/vnd.oci.image.index.v1+json",
@@ -139,30 +138,22 @@ def check_build_args(build_args):
                 f"complete redistribution/public-visibility approvals, then run 'Promote approved base images' "
                 f"({WORKFLOW}) on main with family={family}, and retry CI. For example: "
                 f"gh workflow run {WORKFLOW} --repo microsoft/onnxruntime --ref main -f family={family}. "
-                f"Before the workflow reaches main, an authorized maintainer can instead rerun the approved "
-                f"upstream promotion run for {PILOT_BRANCH} in Actions; that pilot promotes all approved families. "
                 "This job will not fall back to ACR or trigger publication."
             )
         if digest_bytes(raw) != digest:
             raise RegistryError(f"GHCR manifest does not match the approved digest for {approved[reference]}")
 
 
-def require_trusted_context(selection):
-    event = os.environ.get("GITHUB_EVENT_NAME")
-    ref = os.environ.get("GITHUB_REF")
-    allowed = (event == "workflow_dispatch" and ref == "refs/heads/main") or (
-        event == "push" and ref == f"refs/heads/{PILOT_BRANCH}" and selection == "all"
-    )
+def require_trusted_context():
     expected = {
         "GITHUB_REPOSITORY": "microsoft/onnxruntime",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
         "GITHUB_REF_PROTECTED": "true",
-        "GITHUB_WORKFLOW_REF": f"microsoft/onnxruntime/.github/workflows/{WORKFLOW}@{ref}",
+        "GITHUB_WORKFLOW_REF": f"microsoft/onnxruntime/.github/workflows/{WORKFLOW}@refs/heads/main",
     }
-    if not allowed or any(os.environ.get(key) != value for key, value in expected.items()):
-        raise ValueError(
-            "Promotion requires the upstream workflow_dispatch workflow on protected main "
-            "or a protected, exact-branch pilot push promoting all approved families"
-        )
+    if any(os.environ.get(key) != value for key, value in expected.items()):
+        raise ValueError("Promotion requires the upstream workflow_dispatch workflow on protected main")
 
 
 def run_command(arguments):
@@ -207,7 +198,7 @@ def copy_image(family, image, registry, authfile):
 
 
 def promote(selection):
-    require_trusted_context(selection)
+    require_trusted_context()
     images = approved_images(selection)
     password = os.environ.pop("GHCR_TOKEN", "")
     username = os.environ.get("GITHUB_ACTOR", "")
@@ -269,7 +260,7 @@ def main():
         if args.command == "check":
             check_build_args(args.build_args)
         elif args.command == "validate":
-            require_trusted_context(args.family)
+            require_trusted_context()
             approved_images(args.family)
         else:
             promote(args.family)

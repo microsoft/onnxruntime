@@ -1,10 +1,6 @@
 name: Promote approved base images
 
 on:
-  # Temporary bootstrap: new dispatch workflows are not available before reaching main.
-  push:
-    branches:
-      - eserscor-2026-11-12-base-image-promotion
   workflow_dispatch:
     inputs:
       family:
@@ -24,18 +20,9 @@ jobs:
     if: >-
       github.repository == 'microsoft/onnxruntime' &&
       github.ref_protected == true &&
-      (
-        (
-          github.event_name == 'workflow_dispatch' &&
-          github.ref == 'refs/heads/main' &&
-          github.workflow_ref == 'microsoft/onnxruntime/.github/workflows/promote_base_images.yml@refs/heads/main'
-        ) ||
-        (
-          github.event_name == 'push' &&
-          github.ref == 'refs/heads/eserscor-2026-11-12-base-image-promotion' &&
-          github.workflow_ref == 'microsoft/onnxruntime/.github/workflows/promote_base_images.yml@refs/heads/eserscor-2026-11-12-base-image-promotion'
-        )
-      )
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'microsoft/onnxruntime/.github/workflows/promote_base_images.yml@refs/heads/main'
     environment: base-image-promotion
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -44,7 +31,7 @@ jobs:
       id-token: write
       packages: write
     env:
-      PROMOTION_FAMILY: ${{ github.event_name == 'push' && 'all' || inputs.family }}
+      PROMOTION_FAMILY: ${{ inputs.family }}
       AZURE_CORE_OUTPUT: none
       AZURE_CORE_COLLECT_TELEMETRY: 'false'
       AZURE_LOGIN_PRE_CLEANUP: 'true'

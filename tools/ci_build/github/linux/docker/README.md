@@ -101,9 +101,8 @@ and digest against the exact source bytes. Reruns request the same full-platform
 copy rather than skipping it based on the root digest. No manifest conversion is requested.
 This does not copy unrelated OCI referrers or establish new scan/signing approval.
 
-The workflow only runs in `microsoft/onnxruntime`, either on protected `main` for
-`workflow_dispatch`, or on the exact protected pilot branch below for `push`.
-Both paths require approval through the configured promotion environment and use
+The workflow only runs in `microsoft/onnxruntime` on protected `main` for
+`workflow_dispatch`. It requires approval through the configured promotion environment and uses
 the triggering commit's reviewed code. The Python helper checks the same repository,
 event, protected ref and workflow path before credentials are accessed. There is no
 `pull_request_target`, fork checkout or automatic publishing from a consumer job.
@@ -121,9 +120,8 @@ Before enabling promotion or relying on anonymous fork consumption:
    payloads. An approved inventory pin is not evidence of licensing or public
    redistribution authorization, and promotion is not a clean-scan claim.
 2. Configure the `base-image-promotion` GitHub environment with required
-   reviewers and deployment branches restricted to `main` (and the exact pilot
-   branch only during pre-merge testing); protect and require review of those
-   branches. An environment name in YAML does not create these protections.
+   reviewers and deployment branches restricted to `main`; protect and require
+   review of `main`. An environment name in YAML does not create these protections.
 3. Configure an Azure OIDC reader identity for this environment's subject
    `repo:microsoft/onnxruntime:environment:base-image-promotion` and audience
    `api://AzureADTokenExchange`. Grant only the ACR/repository read permissions
@@ -131,8 +129,8 @@ Before enabling promotion or relying on anonymous fork consumption:
    federation does not automatically authorize this environment.
 4. Supply public configuration variables `ACR_READ_CLIENT_ID`,
    `AZURE_TENANT_ID` and `ACR_PROMOTION_SUBSCRIPTION_ID` at repository or environment
-   scope. Client/tenant names align with the ACR reader configuration. The pilot
-   found that the existing generic `AZURE_SUBSCRIPTION_ID` points to a different
+   scope. Client/tenant names align with the ACR reader configuration. The
+   existing generic `AZURE_SUBSCRIPTION_ID` points to a different
    subscription than `onnxruntimebuildcache`; do not reuse it or change it globally.
    Owners must independently verify the registry's subscription and configure the
    distinct `ACR_PROMOTION_SUBSCRIPTION_ID` for promotion.
@@ -150,37 +148,11 @@ the desired **family** (or **all**). Equivalent CLI invocation:
 gh workflow run promote_base_images.yml --repo microsoft/onnxruntime --ref main -f family=all
 ```
 
-### Pre-merge integration test
+### Consumer integration testing
 
-GitHub requires a new `workflow_dispatch` workflow to exist on the default branch
-before it can be manually dispatched. To test the actual promotion implementation
-without merging to `main`, a temporary `push` trigger is restricted to this exact
-upstream branch:
-
-```text
-eserscor-2026-11-12-base-image-promotion
-```
-
-An owner must first protect that branch, require review, and configure the
-`base-image-promotion` environment's required reviewers and deployment branch
-allowlist to include that exact branch. The environment-specific Azure OIDC trust,
-ACR read permissions, scoped subscription configuration and redistribution approvals
-above are still required. Branch/environment settings are not changed by this code.
-Do not weaken the guards or supply credentials to a fork to get around these prerequisites.
-
-After review, an authorized maintainer pushes the reviewed commit to that branch
-in `microsoft/onnxruntime` and approves the environment deployment. This invokes the
-same promotion job and helper as the production path, with `family=all`, so every
-approved family needed by downstream CI is available. It is a real publication,
-not a dry run. The same branch name in a fork, unprotected upstream branches,
-other protected branches and PR events cannot promote.
-
-Once an owner approves public visibility and verifies anonymous pulls, dispatch
-the existing CI workflow against the test branch:
-
-```shell
-gh workflow run linux_minimal_build.yml --repo microsoft/onnxruntime --ref eserscor-2026-11-12-base-image-promotion
-```
+Once approved images have been promoted and an owner has verified public visibility
+and anonymous pulls, existing CI workflows can test consumer changes on a test branch.
+Promotion itself is only available from protected `main`; branch pushes never publish.
 
 For fork validation, put the reviewed changes on a branch in a fork and open an
 ordinary pull request against upstream `main`, without merging it. Existing
@@ -193,12 +165,6 @@ Rerun the same approved promotion run from Actions to test idempotence; an
 authorized maintainer can also use `gh run rerun <promotion-run-id> --repo microsoft/onnxruntime`.
 Do not delete packages or invent a new pin to exercise missing-image/collision
 handling; use the offline mocks for those negative cases.
-
-Remove the temporary push trigger, pilot job-guard alternative, Python
-`PILOT_BRANCH` allowance, pilot-specific tests/error guidance and this section
-before the final production merge. Owners should then remove the pilot branch
-from the environment deployment allowlist. Production remains manual on protected
-`main`; consumer PR jobs never publish.
 
 New GHCR packages may be **private**, even for a public repository. Following
 redistribution approval, a package owner must explicitly make each package public

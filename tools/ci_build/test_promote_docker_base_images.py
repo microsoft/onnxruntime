@@ -259,53 +259,28 @@ class PromotionTests(unittest.TestCase):
                 promotion.promote("all")
             command.assert_not_called()
         with mock.patch.dict(os.environ, TRUSTED_CONTEXT, clear=True):
-            promotion.require_trusted_context("all")
+            promotion.require_trusted_context()
 
-    def test_exact_protected_upstream_pilot_push_is_allowed(self):
-        context = TRUSTED_CONTEXT | {
-            "GITHUB_EVENT_NAME": "push",
-            "GITHUB_REF": f"refs/heads/{promotion.PILOT_BRANCH}",
-            "GITHUB_WORKFLOW_REF": (
-                f"microsoft/onnxruntime/.github/workflows/{promotion.WORKFLOW}@refs/heads/{promotion.PILOT_BRANCH}"
-            ),
-        }
-        with mock.patch.dict(os.environ, context, clear=True):
-            promotion.require_trusted_context("all")
-
-    def test_pilot_rejects_forks_other_events_refs_and_selections_before_credentials(self):
-        context = TRUSTED_CONTEXT | {
-            "GITHUB_EVENT_NAME": "push",
-            "GITHUB_REF": f"refs/heads/{promotion.PILOT_BRANCH}",
-            "GITHUB_WORKFLOW_REF": (
-                f"microsoft/onnxruntime/.github/workflows/{promotion.WORKFLOW}@refs/heads/{promotion.PILOT_BRANCH}"
-            ),
-        }
-        for key, value in (
-            ("GITHUB_REPOSITORY", "fork/onnxruntime"),
-            ("GITHUB_EVENT_NAME", "pull_request"),
-            ("GITHUB_EVENT_NAME", "pull_request_target"),
-            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
-            ("GITHUB_REF", "refs/heads/main"),
-            ("GITHUB_REF", "refs/heads/another-protected-branch"),
-            ("GITHUB_REF", f"refs/tags/{promotion.PILOT_BRANCH}"),
-            ("GITHUB_REF_PROTECTED", "false"),
-            ("GITHUB_WORKFLOW_REF", TRUSTED_CONTEXT["GITHUB_WORKFLOW_REF"]),
+    def test_pushes_and_non_main_dispatches_rejected_before_credentials(self):
+        for event, ref in (
+            ("push", "refs/heads/main"),
+            ("push", "refs/heads/feature"),
+            ("workflow_dispatch", "refs/heads/feature"),
         ):
-            with (
-                self.subTest(key=key, value=value),
-                mock.patch.dict(os.environ, context | {key: value}, clear=True),
-                mock.patch.object(promotion, "run_command") as command,
-                self.assertRaisesRegex(ValueError, "exact-branch pilot"),
-            ):
-                promotion.promote("all")
-            command.assert_not_called()
-        with (
-            mock.patch.dict(os.environ, context, clear=True),
-            mock.patch.object(promotion, "run_command") as command,
-            self.assertRaisesRegex(ValueError, "all approved families"),
-        ):
-            promotion.promote("cpu_x64_almalinux8_gcc14")
-        command.assert_not_called()
+            context = TRUSTED_CONTEXT | {
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_REF": ref,
+                "GITHUB_WORKFLOW_REF": f"microsoft/onnxruntime/.github/workflows/{promotion.WORKFLOW}@{ref}",
+            }
+            for selection in ("all", "cpu_x64_almalinux8_gcc14"):
+                with (
+                    self.subTest(event=event, ref=ref, selection=selection),
+                    mock.patch.dict(os.environ, context, clear=True),
+                    mock.patch.object(promotion, "run_command") as command,
+                    self.assertRaisesRegex(ValueError, "protected main"),
+                ):
+                    promotion.promote(selection)
+                command.assert_not_called()
 
     def test_cli_rejects_untrusted_context_before_credentials_with_no_stdout(self):
         result = subprocess.run(
