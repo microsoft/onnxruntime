@@ -7019,7 +7019,7 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
               "MoEPacked relu2 currently requires IQ2_XXS gate and down weights");
   if constexpr (std::is_same_v<T, BFloat16>) {
     ORT_ENFORCE(GetDeviceProp().major >= 8, "MoEPacked BF16 requires compute capability 8.0 or higher");
-    ORT_THROW_IF_ERROR(GetMoEPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_));
+    ORT_THROW_IF_ERROR(GetMoEPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_, &sm90_wgmma_supported_));
   }
 #ifdef BUILD_CUDA_EP_AS_PLUGIN
   if (info.GetKernelInfo().GetOutputCount() >= 1) {
@@ -9914,6 +9914,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   max_params.routed_scaling_factor = routed_scaling_factor_;
   max_params.routing_epsilon = routing_epsilon_;
   max_params.bf16_tc_supported = bf16_tc_supported_;
+  max_params.sm90_wgmma_supported = sm90_wgmma_supported_;
   max_params.relu_squared = relu_squared;
   max_params.situ_activation = situ_activation;
   max_params.situ_beta = situ_beta_;
