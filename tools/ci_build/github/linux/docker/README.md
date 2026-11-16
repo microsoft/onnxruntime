@@ -23,8 +23,10 @@ approval: complete the validation and scan gates before merging consumer changes
 
 ## Central base-image configuration
 
-[`base-images.json`](base-images.json) is the source of truth for image
-repositories, immutable digests, promotion tags and known producer build IDs.
+[`base-images.json`](base-images.json) is the source of truth for the shared
+ACR `repository_path`, immutable digests, promotion tags and known producer build IDs.
+Each key in `images` is the image name as well as its family identifier; there is
+no duplicate per-entry image name or full registry URL.
 Its `dockerfile_defaults` map selects a family for each managed Dockerfile.
 For routine base refreshes, update only the affected `images` entries in this
 manifest. Tags are provenance metadata; builds always use `repository@digest`.
@@ -37,9 +39,15 @@ Both call `resolve_docker_base_image.py`, using the Dockerfile's configured
 default when no family or explicit `BASEIMAGE` argument is supplied.
 Unknown families and conflicting family/explicit-image selections fail.
 ADO and local helper calls continue to resolve ACR references. The GitHub wrapper
-uses `--registry ghcr` and resolves managed families to
-`ghcr.io/microsoft/onnxruntime/base/<family>@<inventory-digest>`. Both registries use
-the same inventory pins; no second digest inventory is maintained.
+uses `--registry ghcr`. Each entry's boolean `is_staging` selects either
+`ghcr.io/microsoft/onnxruntime/base/<family>` (`false`, also the default when
+omitted) or `ghcr.io/microsoft/onnxruntime/base/staging-<family>` (`true`).
+Strings such as `"false"` and numeric values are rejected, not coerced.
+The source is always `onnxruntimebuildcache.azurecr.io/<repository_path>/<family>`;
+the shared path is restricted to `internal/azureml/onnxruntime/build`.
+Registry hosts and the GHCR namespace are fixed in code. The `staging-` prefix
+is reserved for GHCR destinations, not inventory family keys. Both registries
+use the same inventory digest; no second digest inventory is maintained.
 
 The resolver CLI writes a single line to stdout: with `--family` alone, an
 immutable `repository@sha256:digest` reference; with `--dockerfile`, shell-quoted
@@ -79,16 +87,19 @@ supported for custom images and historical packaging metadata.
 ADO remains the trusted producer and stages images in ACR. The
 [`Promote approved base images`](../../../../../.github/workflows/promote_base_images.yml)
 workflow copies inventory-approved images without rebuilding them. Its manual path accepts
-one `family` from `base-images.json`, or `all`; it does not accept registry
+one `family` from `base-images.json`, or `all`, and a `channel` of `staging`
+(the default) or `production`. It does not accept registry
 locations, tags, digests, scripts or checkout refs as inputs.
 
 The mapping is:
 
 | Purpose | Reference |
 | --- | --- |
-| Source | `<inventory repository>@<inventory digest>` |
+| Source | `onnxruntimebuildcache.azurecr.io/<repository_path>/<family>@<inventory digest>` |
 | Promoted version | `ghcr.io/microsoft/onnxruntime/base/<family>:<inventory tag>` |
-| GitHub build input | `ghcr.io/microsoft/onnxruntime/base/<family>@<inventory digest>` |
+| GitHub build input | Production or staging repository selected by `is_staging`, pinned with `@<inventory digest>` |
+| Staging version | `ghcr.io/microsoft/onnxruntime/base/staging-<family>:<inventory tag>` |
+| Staging build input | `ghcr.io/microsoft/onnxruntime/base/staging-<family>@<inventory digest>` |
 
 Skopeo copies directly between registries, without a Docker daemon.
 [`skopeo copy --all --preserve-digests`](https://github.com/containers/skopeo/blob/v1.15.0/docs/skopeo-copy.1.md)
@@ -101,9 +112,13 @@ and digest against the exact source bytes. Reruns request the same full-platform
 copy rather than skipping it based on the root digest. No manifest conversion is requested.
 This does not copy unrelated OCI referrers or establish new scan/signing approval.
 
-The workflow only runs in `microsoft/onnxruntime` on protected `main` for
-`workflow_dispatch`. It requires approval through the configured promotion environment and uses
-the triggering commit's reviewed code. The Python helper checks the same repository,
+The workflow only runs by manual dispatch in `microsoft/onnxruntime` on protected
+`base-image-staging`. Pushes and dispatches on `main` cannot publish.
+The explicit `channel` input selects `staging-<family>` or the production `<family>`
+repository, independently of the JSON's `is_staging` consumer selection. Both
+channels use the `base-image-promotion` environment and its configured approvers,
+configuration variables and Azure OIDC trust. Each run uses
+the triggering commit's reviewed code and inventory. The Python helper checks the same repository,
 event, protected ref and workflow path before credentials are accessed. There is no
 `pull_request_target`, fork checkout or automatic publishing from a consumer job.
 Workflow concurrency serializes promotions across all families. Registry
@@ -112,14 +127,91 @@ owners must reserve this destination namespace for this workflow and prevent
 other writers from racing it. Promotion of `all` is not transactional; an error
 stops further copies but does not roll back already verified images.
 
+### Testing candidate base images
+
+Use the protected upstream `base-image-staging` branch to review candidate
+`base-images.json` pins and producer metadata without changing the inventory on
+`main`. Once this workflow exists on the default branch, an authorized maintainer
+can manually publish a selected family (or `all`) from the reviewed staging-branch
+inventory, first using `channel=staging`:
+
+```shell
+gh workflow run promote_base_images.yml --repo microsoft/onnxruntime \
+  --ref base-image-staging -f family=cpu_x64_almalinux8_gcc14 -f channel=staging
+```
+
+After a trusted staging run publishes a candidate, a developer tests it by changing
+only that family's JSON entry on their own development branch, pushing that branch
+and opening a **draft PR against `main`**. No PR targeting `base-image-staging` is
+required for this flow. For example, change these fields under
+`images.cpu_x64_almalinux8_gcc14`:
+
+```json
+{
+  "is_staging": true,
+  "digest": "sha256:<candidate digest>"
+}
+```
+
+Keep the shared `repository_path` and family key, and record the correct tag,
+producer build and producer source commit for the candidate. `is_staging` changes
+only the GHCR image name, not the ACR source or the image digest. Existing Docker
+consumers automatically use that checkout's selected GHCR repository and digest
+on developer branches and ordinary fork PRs, without workflow changes or channel
+inputs. The digest is the image's content digest, not a Git commit or a tag.
+Changing only `tag` does not change the image tested.
+
+The test inventory must match the candidate digests already promoted by a trusted
+upstream staging run. PR jobs only consume images and cannot publish bases.
+New, unpromoted staging pins fail with staging-specific promotion instructions.
+The draft PR's `main` target matches the ordinary CI branch filters, while its
+JSON selects staging images. Consumer workflows retain their existing trigger
+filters; they do not need to accept PRs targeting the staging branch.
+
+Explicit staging `BASEIMAGE` references are checked against the checkout's selected
+repository and digest too; an unselected production/staging repository is rejected.
+ADO/local defaults remain ACR and ignore the GHCR selection when choosing their base.
+
+After validation, submit the tested pins and producer metadata for review into
+`main`, but **publish production before merging**. Manually run the same workflow
+on `base-image-staging` with `channel=production`:
+
+```shell
+gh workflow run promote_base_images.yml --repo microsoft/onnxruntime \
+  --ref base-image-staging -f family=cpu_x64_almalinux8_gcc14 -f channel=production
+```
+
+Confirm that the reviewed inventory at the triggering commit contains exactly
+the tested digest and producer metadata; the staging branch may have advanced
+since testing. Production copies that immutable ACR digest into `<family>`, not
+a mutable staging tag. Wait for successful production verification and confirm
+anonymous access, then change the developer PR's `is_staging` to `false` without
+changing the tested digest. Run CI against the production references before
+merging. There is no post-merge promotion step: `main` changes only after every
+required production image already exists.
+
+This makes the consumer inventory cutover atomic with the PR merge, not a
+transaction spanning Git and the registry. A failed or partial promotion leaves
+`main` on its previous pins; do not merge until all required copies succeed.
+
+Staging requires the protected staging branch to be allowed by the shared
+promotion environment, plus approved package access and visibility. The branch,
+environment settings and staging package visibility are not changed by this
+code. Separate package names isolate image references, not token authority:
+GitHub's repository `GITHUB_TOKEN` is not namespace-scoped. Staging code must be
+trusted and reviewed because it can publish both channels. Staging images also
+require redistribution approval and verified anonymous access before fork tests.
+
 ### Consumer integration testing
 
 Once approved images have been promoted and an owner has verified public visibility
 and anonymous pulls, existing CI workflows can test consumer changes on a test branch.
-Promotion itself is only available from protected `main`; branch pushes never publish.
+Both promotion channels require a manual dispatch from the protected upstream
+staging branch; consumer branches cannot publish.
 
-For fork validation, put the reviewed changes on a branch in a fork and open an
-ordinary pull request against upstream `main`, without merging it. Existing
+For fork validation, push the JSON changes to a development branch in a fork and
+open a draft pull request against upstream `main`, without merging it. The PR's
+JSON selects production or staging bases. Existing
 `pull_request` CI then tests the proposed GHCR consumer changes from the PR merge
 ref. Confirm the GHCR preflight and Docker build/pull work without ACR login.
 The promotion workflow must not run in that PR or gain publisher credentials.

@@ -8,6 +8,14 @@ on:
         type: string
         required: true
         default: all
+      channel:
+        description: 'Destination image names; publish production before merging consumer pins'
+        type: choice
+        required: true
+        default: staging
+        options:
+          - staging
+          - production
 
 permissions: {}
 
@@ -19,10 +27,10 @@ jobs:
   promote:
     if: >-
       github.repository == 'microsoft/onnxruntime' &&
-      github.ref_protected == true &&
       github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      github.workflow_ref == 'microsoft/onnxruntime/.github/workflows/promote_base_images.yml@refs/heads/main'
+      github.ref == 'refs/heads/base-image-staging' &&
+      github.ref_protected == true &&
+      github.workflow_ref == 'microsoft/onnxruntime/.github/workflows/promote_base_images.yml@refs/heads/base-image-staging'
     environment: base-image-promotion
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -32,6 +40,7 @@ jobs:
       packages: write
     env:
       PROMOTION_FAMILY: ${{ inputs.family }}
+      PROMOTION_CHANNEL: ${{ inputs.channel }}
       AZURE_CORE_OUTPUT: none
       AZURE_CORE_COLLECT_TELEMETRY: 'false'
       AZURE_LOGIN_PRE_CLEANUP: 'true'
@@ -45,7 +54,9 @@ jobs:
           persist-credentials: false
 
       - name: Validate selection and trust boundary before login
-        run: python3 tools/ci_build/promote_docker_base_images.py validate --family "$PROMOTION_FAMILY"
+        run: >-
+          python3 tools/ci_build/promote_docker_base_images.py validate
+          --family "$PROMOTION_FAMILY" --channel "$PROMOTION_CHANNEL"
 
       - name: Install registry copy tool
         run: |
@@ -68,7 +79,9 @@ jobs:
       - name: Copy and verify approved manifests and layers
         env:
           GHCR_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_build/promote_docker_base_images.py promote --family "$PROMOTION_FAMILY"
+        run: >-
+          python3 tools/ci_build/promote_docker_base_images.py promote
+          --family "$PROMOTION_FAMILY" --channel "$PROMOTION_CHANNEL"
 
       - name: Remove isolated Azure credential cache
         if: always()

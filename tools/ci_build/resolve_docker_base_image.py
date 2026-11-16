@@ -18,33 +18,50 @@ from pathlib import Path
 
 DOCKER_DIR = Path(__file__).resolve().parent / "github" / "linux" / "docker"
 MANIFEST_PATH = DOCKER_DIR / "base-images.json"
-ACR_BASE_PREFIX = "onnxruntimebuildcache.azurecr.io/internal/azureml/onnxruntime/build/"
+ACR_REGISTRY = "onnxruntimebuildcache.azurecr.io"
+ACR_REPOSITORY_PATH = "internal/azureml/onnxruntime/build"
+ACR_BASE_PREFIX = f"{ACR_REGISTRY}/{ACR_REPOSITORY_PATH}/"
 GHCR_BASE_PREFIX = "ghcr.io/microsoft/onnxruntime/base/"
 
 
 def load_manifest():
     with MANIFEST_PATH.open(encoding="utf-8") as stream:
         manifest = json.load(stream)
+    if manifest.get("repository_path") != ACR_REPOSITORY_PATH:
+        raise ValueError(f"repository_path must be the approved ACR path {ACR_REPOSITORY_PATH!r}")
     for family, image in manifest["images"].items():
-        repository, digest, tag = (image.get(field) for field in ("repository", "digest", "tag"))
-        if not isinstance(repository, str) or not re.fullmatch(r"[a-z0-9._/-]+", repository):
-            raise ValueError(f"Invalid repository for image family {family!r}")
+        if "repository" in image or "ghcr_repository" in image:
+            raise ValueError(
+                f"Use the shared repository_path and is_staging instead of repository fields for {family!r}"
+            )
+        digest, tag = (image.get(field) for field in ("digest", "tag"))
         if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValueError(f"Invalid digest for image family {family!r}")
         if not isinstance(tag, str) or not re.fullmatch(r"[\w][\w.-]{0,127}", tag, flags=re.ASCII):
             raise ValueError(f"Invalid tag for image family {family!r}")
+        ghcr_repository(family, image)
     for dockerfile, family in manifest["dockerfile_defaults"].items():
         if family not in manifest["images"]:
             raise ValueError(f"Unknown default image family {family!r} for {dockerfile}")
     return manifest
 
 
-def ghcr_repository(family, image):
-    if not re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", family):
+def acr_repository(family):
+    if not re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", family) or family.startswith("staging-"):
         raise ValueError(f"Invalid base-image family: {family!r}")
-    if image["repository"] != ACR_BASE_PREFIX + family:
-        raise ValueError(f"Unapproved source repository for {family!r}")
-    return GHCR_BASE_PREFIX + family
+    return ACR_BASE_PREFIX + family
+
+
+def ghcr_repository(family, image, channel=None):
+    acr_repository(family)
+    is_staging = image.get("is_staging", False)
+    if not isinstance(is_staging, bool):
+        raise ValueError(f"is_staging must be a boolean for {family!r}")
+    if channel is not None:
+        if channel not in ("production", "staging"):
+            raise ValueError(f"Unknown GHCR base-image channel: {channel!r}")
+        is_staging = channel == "staging"
+    return GHCR_BASE_PREFIX + ("staging-" if is_staging else "") + family
 
 
 def resolve_family(family, manifest=None, registry="acr"):
@@ -55,7 +72,7 @@ def resolve_family(family, manifest=None, registry="acr"):
     if family not in manifest["images"]:
         raise ValueError(f"Unknown Docker base-image family: {family!r}")
     image = manifest["images"][family]
-    repository = ghcr_repository(family, image) if registry == "ghcr" else image["repository"]
+    repository = ghcr_repository(family, image) if registry == "ghcr" else acr_repository(family)
     return f"{repository}@{image['digest']}"
 
 

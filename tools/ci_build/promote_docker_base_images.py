@@ -18,10 +18,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from resolve_docker_base_image import GHCR_BASE_PREFIX, ghcr_repository, load_manifest
+from resolve_docker_base_image import ACR_REGISTRY, GHCR_BASE_PREFIX, acr_repository, ghcr_repository, load_manifest
 
 WORKFLOW = "promote_base_images.yml"
-ACR_REGISTRY = "onnxruntimebuildcache.azurecr.io"
+STAGING_BRANCH = "base-image-staging"
 MANIFEST_TYPES = (
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -130,30 +130,34 @@ def check_build_args(build_args):
         if reference not in approved:
             raise ValueError(f"GHCR base is not an approved inventory digest: {reference}")
         repository, digest = reference.split("@")
+        family = approved[reference]
+        channel = "staging" if images[family].get("is_staging", False) else "production"
         raw = Ghcr().manifest(repository, digest)
         if raw is None:
-            family = approved[reference]
             raise RegistryError(
                 f"Required GHCR base image is missing: {reference}. An authorized upstream maintainer must "
                 f"complete redistribution/public-visibility approvals, then run 'Promote approved base images' "
-                f"({WORKFLOW}) on main with family={family}, and retry CI. For example: "
-                f"gh workflow run {WORKFLOW} --repo microsoft/onnxruntime --ref main -f family={family}. "
+                f"({WORKFLOW}) on {STAGING_BRANCH} with family={family} and channel={channel}, and retry CI. "
+                "The reviewed inventory on that branch must contain this exact digest. For example: "
+                f"gh workflow run {WORKFLOW} --repo microsoft/onnxruntime --ref {STAGING_BRANCH} "
+                f"-f family={family} -f channel={channel}. "
                 "This job will not fall back to ACR or trigger publication."
             )
         if digest_bytes(raw) != digest:
-            raise RegistryError(f"GHCR manifest does not match the approved digest for {approved[reference]}")
+            raise RegistryError(f"GHCR manifest does not match the approved digest for {family}")
 
 
 def require_trusted_context():
+    ref = f"refs/heads/{STAGING_BRANCH}"
     expected = {
         "GITHUB_REPOSITORY": "microsoft/onnxruntime",
         "GITHUB_EVENT_NAME": "workflow_dispatch",
-        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REF": ref,
         "GITHUB_REF_PROTECTED": "true",
-        "GITHUB_WORKFLOW_REF": f"microsoft/onnxruntime/.github/workflows/{WORKFLOW}@refs/heads/main",
+        "GITHUB_WORKFLOW_REF": f"microsoft/onnxruntime/.github/workflows/{WORKFLOW}@{ref}",
     }
     if any(os.environ.get(key) != value for key, value in expected.items()):
-        raise ValueError("Promotion requires the upstream workflow_dispatch workflow on protected main")
+        raise ValueError(f"Promotion requires the upstream workflow_dispatch workflow on protected {STAGING_BRANCH}")
 
 
 def run_command(arguments):
@@ -164,10 +168,10 @@ def run_command(arguments):
     return result.stdout
 
 
-def copy_image(family, image, registry, authfile):
-    repository = ghcr_repository(family, image)
+def copy_image(family, image, registry, authfile, *, channel):
+    repository = ghcr_repository(family, image, channel)
     digest, tag = image["digest"], image["tag"]
-    source = f"{image['repository']}@{digest}"
+    source = f"{acr_repository(family)}@{digest}"
     source_raw = run_command(["skopeo", "inspect", "--authfile", str(authfile), "--raw", f"docker://{source}"])
     if digest_bytes(source_raw) != digest:
         raise RegistryError(f"ACR source manifest differs from the approved digest for {family}")
@@ -197,8 +201,10 @@ def copy_image(family, image, registry, authfile):
     print(f"Verified {repository}:{tag} -> {digest}")
 
 
-def promote(selection):
+def promote(selection, *, channel):
     require_trusted_context()
+    if channel not in ("staging", "production"):
+        raise ValueError(f"Unknown promotion channel: {channel!r}")
     images = approved_images(selection)
     password = os.environ.pop("GHCR_TOKEN", "")
     username = os.environ.get("GITHUB_ACTOR", "")
@@ -246,14 +252,16 @@ def promote(selection):
         authfile.chmod(0o600)
         registry = Ghcr(username, password)
         for family, image in images.items():
-            copy_image(family, image, registry, authfile)
+            copy_image(family, image, registry, authfile, channel=channel)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("validate", "promote"):
-        commands.add_parser(command).add_argument("--family", required=True)
+        subparser = commands.add_parser(command)
+        subparser.add_argument("--family", required=True)
+        subparser.add_argument("--channel", choices=("staging", "production"), required=True)
     commands.add_parser("check").add_argument("--build-args", required=True)
     args = parser.parse_args()
     try:
@@ -263,7 +271,7 @@ def main():
             require_trusted_context()
             approved_images(args.family)
         else:
-            promote(args.family)
+            promote(args.family, channel=args.channel)
     except (ValueError, KeyError, OSError, RuntimeError) as error:
         parser.exit(1, f"Base-image {args.command} failed: {error}\n")
 
