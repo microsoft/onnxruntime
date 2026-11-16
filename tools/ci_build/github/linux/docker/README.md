@@ -112,42 +112,6 @@ owners must reserve this destination namespace for this workflow and prevent
 other writers from racing it. Promotion of `all` is not transactional; an error
 stops further copies but does not roll back already verified images.
 
-### Owner prerequisites and operation
-
-Before enabling promotion or relying on anonymous fork consumption:
-
-1. Approve redistribution of each producer image and its included SDKs/vendor
-   payloads. An approved inventory pin is not evidence of licensing or public
-   redistribution authorization, and promotion is not a clean-scan claim.
-2. Configure the `base-image-promotion` GitHub environment with required
-   reviewers and deployment branches restricted to `main`; protect and require
-   review of `main`. An environment name in YAML does not create these protections.
-3. Configure an Azure OIDC reader identity for this environment's subject
-   `repo:microsoft/onnxruntime:environment:base-image-promotion` and audience
-   `api://AzureADTokenExchange`. Grant only the ACR/repository read permissions
-   needed for the approved source namespace, not ACR write. The existing PR-reader
-   federation does not automatically authorize this environment.
-4. Supply public configuration variables `ACR_READ_CLIENT_ID`,
-   `AZURE_TENANT_ID` and `ACR_PROMOTION_SUBSCRIPTION_ID` at repository or environment
-   scope. Client/tenant names align with the ACR reader configuration. The
-   existing generic `AZURE_SUBSCRIPTION_ID` points to a different
-   subscription than `onnxruntimebuildcache`; do not reuse it or change it globally.
-   Owners must independently verify the registry's subscription and configure the
-   distinct `ACR_PROMOTION_SUBSCRIPTION_ID` for promotion.
-   Variables are resolved at the workflow boundary, not inside composite actions.
-5. Allow the workflow's `GITHUB_TOKEN` to publish these GHCR packages with
-   `packages:write`. For pre-existing packages, grant this repository Actions
-   access and check package ownership/association. Do not substitute a personal
-   token or grant publisher credentials to fork jobs.
-
-After those approvals and once the workflow is on `main`, an authorized upstream maintainer can select
-**Actions > Promote approved base images > Run workflow**, choose **main** and
-the desired **family** (or **all**). Equivalent CLI invocation:
-
-```shell
-gh workflow run promote_base_images.yml --repo microsoft/onnxruntime --ref main -f family=all
-```
-
 ### Consumer integration testing
 
 Once approved images have been promoted and an owner has verified public visibility
