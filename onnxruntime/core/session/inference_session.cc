@@ -2701,6 +2701,16 @@ std::basic_string<ORTCHAR_T> GenerateProfileFilePath(std::basic_string<ORTCHAR_T
 static void ResolveMemoryPatternFlags(SessionState& session_state) {
   session_state.ResolveMemoryPatternFlag();
 
+#if !defined(ORT_MINIMAL_BUILD)
+  if (!session_state.GetEnableMemoryPattern() &&
+      !session_state.GetExecutionPlan()->workspace_allocation_plan.empty()) {
+    LOGS(session_state.Logger(), WARNING)
+        << kOrtSessionOptionsEnableStaticWorkspacePreallocation
+        << " is inactive because memory-pattern optimization is disabled for this graph. "
+           "Supported kernels will use dynamic scratch.";
+  }
+#endif
+
   for (const auto& entry : session_state.GetSubgraphSessionStateMap()) {
     for (const auto& name_to_subgraph_session_state : entry.second) {
       ResolveMemoryPatternFlags(*name_to_subgraph_session_state.second);
@@ -3049,6 +3059,13 @@ common::Status InferenceSession::Initialize() {
       SetWeightHash(model_weight_hash);
 #endif
     }
+#endif
+
+#if !defined(ORT_MINIMAL_BUILD)
+    ORT_RETURN_IF(session_options_.config_options.GetConfigOrDefault(
+                      kOrtSessionOptionsEnableStaticWorkspacePreallocation, "0") == "1" &&
+                      session_options_.execution_mode != ORT_SEQUENTIAL,
+                  "Workspace memory-pattern planning requires sequential execution mode.");
 #endif
 
     // now that we have all the execution providers, create the session state

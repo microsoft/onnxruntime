@@ -54,6 +54,19 @@ ConvPlanCacheSnapshot GetConvPlanCacheForTest(const void* kernel, int32_t elemen
 // Node and Tensor are borrowed core objects. The provider-side accessors forward
 // their addresses back to ProviderHost; neither type crosses this link boundary.
 #if !defined(USE_CUDA_MINIMAL) && !defined(DISABLE_CONTRIB_OPS) && !defined(BUILD_CUDA_EP_AS_PLUGIN)
+struct CudaWorkspaceUsageForTest {
+  size_t planned_regions;
+  size_t dynamic_regions;
+  contrib::cuda::GQABackend backend;
+  int flash_num_splits;
+};
+
+// The caller must supply a GroupQueryAttention<MLFloat16, MLFloat16> kernel.
+CudaWorkspaceUsageForTest GetGroupQueryAttentionWorkspaceUsageForTest(const void* kernel);
+
+size_t GetXQARequiredSharedMemoryBytesForTest(
+    const cudaDeviceProp& device_prop, int head_size, int num_heads, int kv_num_heads);
+
 std::optional<contrib::cuda::GQAWorkspaceEstimateConfig> GetGroupQueryAttentionWorkspaceEstimateConfigForTest(
     const void* node, bool head_sink_is_constant_initializer = false,
     int64_t max_total_sequence_length = 0,

@@ -1460,6 +1460,9 @@ struct ProviderHost {
   virtual Status SelectCudaRuntimeFusion(
       const GraphViewer&, const IExecutionProvider::IKernelLookup&, const GraphOptimizerRegistry&,
       const std::string& rule_id, std::vector<std::unique_ptr<ComputeCapability>>& capabilities) = 0;
+
+  virtual Status OpKernelContext__GetPreallocatedWorkspace(OpKernelContext* p, int slot_id,
+                                                           size_t requested_bytes, void** workspace) = 0;
 };
 
 #if defined(_MSC_VER) && !defined(__clang__)
