@@ -519,7 +519,7 @@ The grouped path is used when ALL of the following hold. Otherwise FP32 steps th
 - No output QK capture
 - `local_window_size != 0`
 - `present_key` and `present_value` are provided, or the cache is read only (`kv_sequence_length == 0` with both present outputs omitted)
-- Not FP32 single-token decode with `num_heads == kv_num_heads` on a non-x64 CPU, ARM64EC included. MLAS has no single-row kernel for the grouped kernel's `Q*K'` product there, and its GEMV decode kernel is faster for that step.
+- Not FP32 single-token decode with `num_heads == kv_num_heads` on a non-x64 CPU, ARM64EC included. MLAS has no single-row kernel for the grouped kernel's `Q*K'` product there, and its GEMV decode kernel is faster for that step. On x64, GEMV is retained for up to 2048 cached rows when the batch's K and V footprint over those rows is at most 16 MiB and no local window is requested. This protects warm-cache latency for short ungrouped steps without rerouting FP16, grouped heads, windowed attention, larger cache footprints, or long contexts. Windowed steps keep the grouped kernel, which skips masked cache rows instead of reading the whole range before masking it.
 - For FP16 caches where MLAS has FP16 GEMMs (ARM64 with FP16 arithmetic): at least 2 query heads per KV head, and either a decode-sized step (at most 16 query rows, `sequence_length * num_heads / kv_num_heads`) with at least 4096 attended cached rows (`total_sequence_length`, capped at `local_window_size`), or a larger step on a CPU with FEAT_FHM. Other FP16 steps keep the naive path there; see [FP16 caches on ARM64](#fp16-caches-on-arm64).
 
 Causal and bidirectional attention, local windows, softcap, attention bias, smooth softmax, head sink, rotary embeddings, packed QKV, ragged and right-padded batches, shared and separate past/present buffers, and the sliding-window cache are all supported.
@@ -784,6 +784,24 @@ One layer, 4 threads pinned to physical cores of a Xeon w5-2565X, LLC flushed be
 | 24 / 8 / 128 | 32.4 → 5.86 | 21.3 → 7.75 | 113.6 → 81.4 |
 | 32 / 8 / 128 | 48.0 → 6.00 | 28.2 → 7.92 | 154.2 → 105.6 |
 | 28 / 4 / 128 | 42.6 → 3.59 | 24.4 → 4.53 | 152.5 → 95.6 |
+
+#### Warm-cache dispatch checks
+
+Cache-evicted measurements alone do not characterize short decode. Use
+`onnxruntime/test/python/transformers/benchmark_gqa_cpu_dispatch.py` for shared
+past/present buffers, both warm and evicted caches, and FP32 and FP16. Compare
+builds in separate alternating processes, pinned to the same physical cores:
+
+```bash
+python benchmark_gqa_cpu_dispatch.py --heads 8 --kv-heads 8 --cache warm --batches 9 --calls 200
+python benchmark_gqa_cpu_dispatch.py --heads 8 --kv-heads 8 --cache evicted --batches 9 --calls 5
+```
+
+Repeat with `--heads 32 --kv-heads 32` and `--dtype fp16`. The default lengths
+span 1K through 32K; `--spinning 0` also checks sleeping worker threads. Eviction
+is outside the timed interval, using a 512 MiB buffer by default. Warm results
+are medians of batch means. The short FP32 GEMV exception trades some evicted-cache
+throughput for warm-cache latency; it does not apply to FP16 or grouped heads.
 
 ## Current CPU Limitations
 

@@ -807,7 +807,7 @@ Status GroupQueryAttention<T>::Compute(OpKernelContext* context) const {
     if (CanApplyAttentionGrouped<T>(output_qk != nullptr,
                                     attention_present_key != nullptr && attention_present_value != nullptr,
                                     read_only_cache, parameters.sequence_length,
-                                    parameters.total_sequence_length)) {
+                                    parameters.total_sequence_length, parameters.batch_size, parameters.head_size)) {
       return ApplyAttentionGrouped(q_rotary, k_data, v_data, head_sink_data,
                                    attention_bias, attention_bias_offsets, attention_past_key, attention_past_value,
                                    output, attention_present_key, attention_present_value, attention_seqlens_k,
@@ -815,7 +815,7 @@ Status GroupQueryAttention<T>::Compute(OpKernelContext* context) const {
     }
 
     // fp32 flash path: MLAS's tiled online-softmax kernel for prefill and its GEMV kernel for single-token decode, which
-    // off x64 is still faster than the grouped kernel when every query head has its own KV head.
+    // serves short cache-resident ungrouped decode on x64, and all ungrouped decode off x64.
     if constexpr (std::is_same_v<T, float>) {
       const bool use_flash = !disable_gqa_flash_ &&
                              is_unidirectional_ &&

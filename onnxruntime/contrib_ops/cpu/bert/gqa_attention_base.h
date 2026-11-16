@@ -1369,25 +1369,37 @@ class GQAAttentionBase {
   // attention, local windows, softcap, attention bias and smooth softmax/head sink; other steps take another path.
   template <typename T>
   bool CanApplyAttentionGrouped(bool has_output_qk, bool has_present, bool read_only_cache, int sequence_length,
-                                int total_sequence_length) const {
-#if !defined(MLAS_TARGET_AMD64)
+                                int total_sequence_length, int batch_size, int head_size) const {
     if constexpr (std::is_same_v<T, float>) {
+#if defined(MLAS_TARGET_AMD64)
+      // Short ungrouped decode can stay warm in cache, where GEMV avoids the grouped kernel's tile overhead.
+      // Bound the total KV footprint as well as the per-head length: many heads benefit from tiled cache reads
+      // even at short lengths. FP16 still uses the grouped path to avoid converting whole caches per head.
+      constexpr int kMaxGemvLength = 2048;
+      constexpr int64_t kMaxGemvCacheBytes = 16 * 1024 * 1024;
+      if (sequence_length == 1 && num_heads_ == kv_num_heads_ && local_window_size_ < 0 && head_size > 0 &&
+          total_sequence_length > 0 && total_sequence_length <= kMaxGemvLength) {
+        const int64_t bytes_per_head = 2 * static_cast<int64_t>(head_size) * total_sequence_length * sizeof(float);
+        if (static_cast<int64_t>(batch_size) * num_heads_ <= kMaxGemvCacheBytes / bytes_per_head) {
+          return false;
+        }
+      }
+#else
       // Ungrouped fp32 decode (one query row per KV head) is faster in MLAS's GEMV decode kernel off x64 (ARM64EC
       // included), where MLAS has no single-row kernel for the grouped kernel's Q*K' product.
       if (sequence_length == 1 && num_heads_ == kv_num_heads_) {
         return false;
       }
-    }
-#else
-    ORT_UNUSED_PARAMETER(sequence_length);
 #endif
+    }
+    ORT_UNUSED_PARAMETER(batch_size);
+    ORT_UNUSED_PARAMETER(head_size);
+    ORT_UNUSED_PARAMETER(total_sequence_length);
     if constexpr (std::is_same_v<T, MLFloat16>) {
       if (MlasGQASupported<T>(CblasNoTrans, CblasTrans) && MlasGQASupported<T>(CblasNoTrans, CblasNoTrans) &&
           !UseGroupedFp16(sequence_length, total_sequence_length)) {
         return false;
       }
-    } else {
-      ORT_UNUSED_PARAMETER(total_sequence_length);
     }
     return !disable_gqa_flash_ && !kv_quant_enabled_ && !has_output_qk && local_window_size_ != 0 &&
            (has_present || read_only_cache);
