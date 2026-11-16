@@ -3208,36 +3208,36 @@ TEST(GroupQueryAttentionTest, GroupedFlashAttention_Reference_CPU) {
   }
 }
 
-// A sink far above every score keeps the output small even when sum(exp(score - max score) * V) overflows fp32: with
-// scores 80 below the sink and values of 1e37, 128 cached rows give about 23102. The sink has to bound the running
-// max from the start, in every split of the cache.
-TEST(GroupQueryAttentionTest, GroupedFlashAttention_SinkBoundsAccumulator_CPU) {
+namespace {
+
+template <typename T>
+void CheckGroupedFlashAccumulator(float score_offset,
+                                  float value_magnitude = std::is_same_v<T, float> ? 1e37f : 60000.0f) {
   concurrency::ThreadPool thread_pool(&Env::Default(), ThreadOptions{}, nullptr, 4, concurrency::kSpinDurationDefault,
                                       false);
-  constexpr int head_size = 16;
-  constexpr float kValue = 1e37f;
-  constexpr float kScoreBelowSink = -80.0f;
-  for (int total_length : {128, 1500}) {
-    for (int group_size : {1, 4}) {
-      for (bool per_head_sink : {false, true}) {
+  constexpr int head_size = 128;
+  for (int total_length : {128, 2048}) {
+    for (int group_size : {1, 3}) {
+      for (int sink : {0, 1, 2}) {
         for (concurrency::ThreadPool* pool : {static_cast<concurrency::ThreadPool*>(nullptr), &thread_pool}) {
           SCOPED_TRACE(testing::Message() << "total_length=" << total_length << " group=" << group_size
-                                          << " head_sink=" << per_head_sink << " threads=" << (pool ? 4 : 1));
+                                          << " sink=" << sink << " score_offset=" << score_offset
+                                          << " threads=" << (pool ? 4 : 1));
           const int num_heads = group_size;
-          std::vector<float> head_sink(num_heads);
-          std::vector<float> query(static_cast<size_t>(num_heads) * head_size, 0.0f);
+          std::vector<T> head_sink(num_heads);
+          std::vector<T> query(static_cast<size_t>(num_heads) * head_size, T(0.0f));
           for (int h = 0; h < num_heads; ++h) {
-            head_sink[h] = per_head_sink ? 0.5f * static_cast<float>(h + 1) : 0.0f;
-            query[static_cast<size_t>(h) * head_size] = head_sink[h] + kScoreBelowSink;
+            head_sink[h] = T(sink == 2 ? 0.5f * static_cast<float>(h + 1) : 0.0f);
+            query[static_cast<size_t>(h) * head_size] = T(static_cast<float>(head_sink[h]) + score_offset);
           }
-          std::vector<float> key(static_cast<size_t>(total_length) * head_size, 0.0f);
-          for (int t = 0; t < total_length; ++t) key[static_cast<size_t>(t) * head_size] = 1.0f;
-          const std::vector<float> value(key.size(), kValue);
-          std::vector<float> output(query.size(), 0.0f);
+          std::vector<T> key(static_cast<size_t>(total_length) * head_size, T(0.0f));
+          for (int t = 0; t < total_length; ++t) key[static_cast<size_t>(t) * head_size] = T(1.0f);
+          const std::vector<T> value(key.size(), T(value_magnitude));
+          std::vector<T> output(query.size(), T(0.0f));
           const std::vector<int32_t> total_lengths{total_length};
           const std::vector<int32_t> causal_offsets{total_length - 1};
 
-          contrib::GroupedFlashAttentionArgs<float> args;
+          contrib::GroupedFlashAttentionArgs<T> args;
           args.batch_size = 1;
           args.sequence_length = 1;
           args.num_heads = num_heads;
@@ -3255,16 +3255,74 @@ TEST(GroupQueryAttentionTest, GroupedFlashAttention_SinkBoundsAccumulator_CPU) {
           args.o_seq_stride = args.o_batch_stride = output.size();
           args.total_lengths = total_lengths.data();
           args.causal_offsets = causal_offsets.data();
-          args.use_sink = true;
-          args.head_sink = per_head_sink ? head_sink.data() : nullptr;
+          args.use_sink = sink != 0;
+          args.head_sink = sink == 2 ? head_sink.data() : nullptr;
           ASSERT_STATUS_OK(contrib::RunGroupedFlashAttention(args, std::make_shared<CPUAllocator>(), pool));
 
-          const double weight = std::exp(static_cast<double>(kScoreBelowSink));
-          const double expected = static_cast<double>(kValue) * total_length * weight / (1.0 + total_length * weight);
+          const double weight = std::exp(static_cast<double>(score_offset));
+          const double expected =
+              static_cast<double>(value_magnitude) * total_length * weight /
+              ((sink != 0 ? 1.0 : 0.0) + total_length * weight);
+          const double tolerance = std::is_same_v<T, float> ? 1e-4 : 1e-3;
           for (size_t i = 0; i < output.size(); ++i) {
-            ASSERT_NEAR(output[i], expected, expected * 1e-4) << "element " << i;
+            ASSERT_TRUE(std::isfinite(static_cast<float>(output[i]))) << "element " << i;
+            ASSERT_NEAR(static_cast<float>(output[i]), expected, expected * tolerance) << "element " << i;
           }
         }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+// Seeding the maximum with the sink protects scores below it, but scores equal to it also need a bounded PV
+// accumulator, both within a tile and while merging splits. FP16 exercises the in-place half-cache kernels on ARM64.
+TEST(GroupQueryAttentionTest, GroupedFlashAttention_SinkBoundsAccumulator_CPU) {
+  CheckGroupedFlashAccumulator<float>(-80.0f);
+  CheckGroupedFlashAccumulator<float>(-85.0f);
+  CheckGroupedFlashAccumulator<float>(0.0f);
+  CheckGroupedFlashAccumulator<float>(80.0f);
+  CheckGroupedFlashAccumulator<float>(0.0f, 1e38f);
+  CheckGroupedFlashAccumulator<MLFloat16>(0.0f);
+}
+
+// The short ungrouped GEMV fallback must stay bounded too, including its KV-split path with fewer heads than threads.
+TEST(GroupQueryAttentionTest, UngroupedDecodeLargeFiniteValues_CPU) {
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", std::string("0")}}};
+  constexpr int head_size = 128;
+  constexpr float value = 1e38f;
+  for (int heads : {1, 8}) {
+    for (int total : {128, 2048}) {
+      for (int threads : {1, 4}) {
+        SCOPED_TRACE(testing::Message() << "heads=" << heads << " total=" << total << " threads=" << threads);
+        OpTester tester("GroupQueryAttention", 1, kMSDomain);
+        tester.AddAttribute<int64_t>("num_heads", heads);
+        tester.AddAttribute<int64_t>("kv_num_heads", heads);
+        tester.AddInput<float>("query", {1, 1, heads * head_size}, std::vector<float>(heads * head_size, 0.0f));
+        tester.AddInput<float>("key", {1, 1, heads * head_size}, std::vector<float>(heads * head_size, 0.0f));
+        tester.AddInput<float>("value", {1, 1, heads * head_size}, std::vector<float>(heads * head_size, value));
+        const size_t past_size = static_cast<size_t>(heads) * (total - 1) * head_size;
+        tester.AddInput<float>("past_key", {1, heads, total - 1, head_size}, std::vector<float>(past_size, 0.0f));
+        tester.AddInput<float>("past_value", {1, heads, total - 1, head_size}, std::vector<float>(past_size, value));
+        tester.AddInput<int32_t>("seqlens_k", {1}, {total - 1});
+        tester.AddInput<int32_t>("total_sequence_length", {1}, {total});
+        tester.AddOutput<float>("output", {1, 1, heads * head_size}, std::vector<float>(heads * head_size, value));
+        const size_t present_size = static_cast<size_t>(heads) * total * head_size;
+        tester.AddOutput<float>("present_key", {1, heads, total, head_size}, std::vector<float>(present_size, 0.0f));
+        tester.AddOutput<float>("present_value", {1, heads, total, head_size}, std::vector<float>(present_size, value));
+        tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+          const float* output = fetches[0].Get<Tensor>().Data<float>();
+          for (int i = 0; i < heads * head_size; ++i) {
+            ASSERT_TRUE(std::isfinite(output[i]));
+            EXPECT_NEAR(static_cast<double>(output[i]) / value, 1.0, 2e-5);
+          }
+        });
+        SessionOptions options;
+        options.intra_op_param.thread_pool_size = threads;
+        std::vector<std::unique_ptr<IExecutionProvider>> providers;
+        providers.push_back(DefaultCpuExecutionProvider());
+        tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
       }
     }
   }

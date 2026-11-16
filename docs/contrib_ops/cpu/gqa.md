@@ -493,7 +493,16 @@ New K/V rows are first appended to the present cache (parallel over batch × kv_
 2. The cache is walked in tiles of 128 rows. Each tile is copied (FP32) or converted (FP16) once into an FP32 scratch tile and, when a GEMM row block has more than one query row, packed once as the GEMM B operand, then used by every GEMM row block (up to 8 blocks of 128 rows) of the task. One-row blocks (decode with `num_heads == kv_num_heads`) skip the packing and fold the scale into the query, so MLAS uses its single-row kernels. A KV head is therefore read once per task, not once per query head.
    For FP16 caches where `MlasHalfAttnAccelerationSupported()` (ARM64 with FP16 arithmetic), steps of at most 16 query rows (`sequence_length * num_heads / kv_num_heads`, i.e. decode) skip the copy: `MlasHalfAttnQK` and `MlasHalfAttnPV` read each FP16 tile in place, widen it in registers (FCVTL) and accumulate in FP32; on CPUs with FEAT_FHM, `Q*K'` multiplies the FP16 query and key directly with FMLAL, which gives the same FP32 scores. Larger steps convert each tile once, which is faster once enough query rows share it.
 3. **QK GEMM** with the scale as alpha, then per row: softcap, attention bias (with the windowed-cache offsets), and the causal / local-window bounds of that row's token. Tiles outside a block's bounds are skipped.
-4. **Online softmax** in FP32 (running max `m`, sum `l`, rescale of the accumulator when the max grows). With smooth softmax or `head_sink`, `m` starts at the sink logit, so the accumulator stays bounded when the sink outweighs the scores; the sink's own term joins `l` only in the finalize step, once however the cache is split.
+4. **Online softmax** in FP32 keeps the maximum `m`, an exponential scale `c`, and scaled sums
+   `l = sum(exp(score - m)) / c` and `acc = sum(exp(score - m) * V) / c`.
+   Before each tile, the next bound is at least `old_l * old_c * exp(old_m - new_m) + valid_rows`.
+   Rounding this bound up to a power of two makes its log cheap and lets most tiles skip accumulator
+   rescaling. The log of the bound is folded into the existing exp pass, rather than multiplying all
+   probabilities in another pass. Finalization divides by the scaled `l`.
+   Very small probabilities retain exp-then-scale with the actual denominator to avoid additional
+   underflow. Split weights include each split's scale and are normalized before multiplying its
+   bounded output. With smooth softmax or `head_sink`, `m` starts at the sink logit; the sink term
+   `exp(sink - m) / c` joins the denominator only once, after merging.
 5. **SV GEMM** accumulates `P × V_tile` into the row accumulators.
 6. **Finalize**: divide by `l`, folding in the smooth-softmax or `head_sink` logit, and write the rows (converted back to FP16 for FP16 outputs). Rows past `query_seqlens` are not written.
 

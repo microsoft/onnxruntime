@@ -544,7 +544,13 @@ MlasFlashDecodingGQAThreaded(
 #endif
         *partial_l = rowsum;
 
-        // Step 4: S_exp * V_block -> partial_output (M = 1)
+        // Normalize before PV so large finite values cannot overflow an unnormalized partial output.
+        const float inv_l = rowsum > 0.0f ? 1.0f / rowsum : 0.0f;
+        for (size_t t = 0; t < row_size_kv; ++t) {
+            scores[t] *= inv_l;
+        }
+
+        // Step 4: P * V_block -> normalized partial_output (M = 1)
         const float* v_block = v_cache_head + static_cast<size_t>(ir) * static_cast<size_t>(head_size);
         // The masked prefix has zero weight; avoid reading its values as well as its keys.
         MlasGQADecodeSV(scores + visible_start, v_block + visible_start * head_size,
@@ -613,10 +619,17 @@ MlasFlashDecodingGQAReduceThreaded(
             continue;
         }
 
-        // Accumulate rescaled outputs and l values
+        // Normalize chunk weights before merging their normalized outputs.
         float global_l = 0.0f;
         memset(output_ptr, 0, static_cast<size_t>(head_size) * sizeof(float));
 
+        for (ptrdiff_t c = 0; c < kv_chunk_count; ++c) {
+            const float* partial = partials_base + c * partial_stride;
+            if (partial[1] > 0.0f) {
+                global_l += std::exp(partial[0] - global_m) * partial[1];
+            }
+        }
+        const float inv_l = global_l > 0.0f ? 1.0f / global_l : 0.0f;
         for (ptrdiff_t c = 0; c < kv_chunk_count; ++c) {
             const float* partial = partials_base + c * partial_stride;
             float chunk_m = partial[0];
@@ -627,20 +640,10 @@ MlasFlashDecodingGQAReduceThreaded(
                 continue;  // masked chunk contributes nothing
             }
 
-            float rescale = std::exp(chunk_m - global_m);
-            global_l += rescale * chunk_l;
-
-            // partial_output = S_exp * V where sum(S_exp) = l_c (unnormalized).
-            // Rescale by exp(m_c - global_m) to align all chunks to the same max.
+            const float rescale = (std::exp(chunk_m - global_m) * chunk_l) * inv_l;
             for (ptrdiff_t i = 0; i < head_size; ++i) {
                 output_ptr[i] += rescale * chunk_output[i];
             }
-        }
-
-        // output = sum_c(rescale_c * partial_output_c) / global_l
-        float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
-        for (ptrdiff_t i = 0; i < head_size; ++i) {
-            output_ptr[i] *= inv_l;
         }
     }
 }
@@ -778,13 +781,14 @@ MlasGQADecodeGQAThreaded(
         float rowsum = MlasComputeSumExpF32Kernel(scores, scores, total_seqlen, &negmax);
 #endif
 
-        // Step 4: S_exp * V GEMV -> temp_output, then normalize by 1/l.
-        MlasGQADecodeSV(scores, v_cache_head, total_seqlen, head_size, temp_output);
-
         const float inv_l = (rowsum > 0.0f) ? (1.0f / rowsum) : 0.0f;
-        for (ptrdiff_t h = 0; h < head_size; ++h) {
-            output_ptr[h] = temp_output[h] * inv_l;
+        for (ptrdiff_t t = 0; t < total_seqlen; ++t) {
+            scores[t] *= inv_l;
         }
+        // Step 4: normalized P * V GEMV, with no potentially overflowing intermediate sum.
+        MlasGQADecodeSV(scores, v_cache_head, total_seqlen, head_size, temp_output);
+        // Keep the repeatedly updated accumulator private to this worker: output head boundaries can share lines.
+        std::copy_n(temp_output, head_size, output_ptr);
     }
 }
 
