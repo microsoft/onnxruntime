@@ -24,7 +24,6 @@
 #param tile_v
 #param subgroup_min_size // 0 = disable subgroup reduction
 #param use_prefill_shader
-#param prefill_num_subgroups
 
 // Update rule constants
 #define UPDATE_LINEAR 0
@@ -46,21 +45,63 @@ alias otype = output_element_t;
 const TILE_V: u32 = tile_v;
 
 #if use_prefill_shader
-// Preserve the original reduction order while using one barrier per token.
-// Alternating partial buffers are not reused until the following token's
-// barrier guarantees every subgroup has consumed the preceding partials.
-const PREFILL_MAX_SG: u32 = (workgroup_size_x + subgroup_min_size - 1u) / subgroup_min_size;
-var<workgroup> prefill_ret: array<vtype, 2u * PREFILL_MAX_SG * TILE_V>;
-var<workgroup> prefill_out: array<vtype, 2u * PREFILL_MAX_SG * TILE_V>;
+// Alternate buffers so the next token's barrier protects previous reads.
+// Partial subgroups use additional rounds, keeping the usual shared-memory footprint.
+const PREFILL_SG_TILE: u32 = workgroup_size_x / 32u;
+var<workgroup> prefill_ret: array<vtype, 2u * PREFILL_SG_TILE * TILE_V>;
+var<workgroup> prefill_out: array<vtype, 2u * PREFILL_SG_TILE * TILE_V>;
 
-fn prefill_state(local_idx: u32, workgroup_idx: u32, sg_id: u32) {
+struct PrefillReduction {
+  retrieved: vtype,
+  preout: vtype,
+}
+
+fn prefill_reduce(retrieved: vtype, preout: vtype, sg_idx: u32, num_sgs: u32,
+                  partial_base: u32, j: u32) -> PrefillReduction {
+  if (num_sgs == 1u) {
+    return PrefillReduction(retrieved, preout);
+  }
+  var result = PrefillReduction(vtype(0.0), vtype(0.0));
+  for (var first_sg = 0u; first_sg < num_sgs; first_sg += PREFILL_SG_TILE) {
+    let in_tile = sg_idx >= first_sg && sg_idx - first_sg < PREFILL_SG_TILE;
+    if (subgroupElect() && in_tile) {
+      let slot = partial_base + (sg_idx - first_sg) * TILE_V + j;
+      prefill_ret[slot] = retrieved;
+      prefill_out[slot] = preout;
+    }
+    workgroupBarrier();
+    let populated = min(PREFILL_SG_TILE, num_sgs - first_sg);
+    if (populated == 4u) {
+      // Preserve the original four-subgroup arithmetic order.
+      result.retrieved += prefill_ret[partial_base + j];
+      result.retrieved += prefill_ret[partial_base + TILE_V + j];
+      result.retrieved += prefill_ret[partial_base + 2u * TILE_V + j];
+      result.retrieved += prefill_ret[partial_base + 3u * TILE_V + j];
+      result.preout += prefill_out[partial_base + j];
+      result.preout += prefill_out[partial_base + TILE_V + j];
+      result.preout += prefill_out[partial_base + 2u * TILE_V + j];
+      result.preout += prefill_out[partial_base + 3u * TILE_V + j];
+    } else {
+      for (var sg = 0u; sg < populated; sg++) {
+        result.retrieved += prefill_ret[partial_base + sg * TILE_V + j];
+        result.preout += prefill_out[partial_base + sg * TILE_V + j];
+      }
+    }
+    if (first_sg + PREFILL_SG_TILE < num_sgs) {
+      // Every invocation must consume this tile before the next round overwrites it.
+      workgroupBarrier();
+    }
+  }
+  return result;
+}
+
+fn prefill_state(local_idx: u32, workgroup_idx: u32, sg_idx: u32, num_sgs: u32) {
   let bh = workgroup_idx / uniforms.num_dv_tiles;
   let dv_idx = (workgroup_idx % uniforms.num_dv_tiles) * TILE_V;
   let batch_idx = bh / uniforms.num_heads;
   let head_idx = bh % uniforms.num_heads;
   let k_head_idx = head_idx / uniforms.kv_per_k_head;
   let q_head_idx = head_idx * uniforms.q_num_heads / uniforms.num_heads;
-  let sg_idx = local_idx / 32u;
   let state_idx = (bh * uniforms.head_dim_k + local_idx) * uniforms.head_dim_v + dv_idx;
   var state: array<vtype, TILE_V>;
 #if has_initial_state
@@ -79,72 +120,26 @@ fn prefill_state(local_idx: u32, workgroup_idx: u32, sg_id: u32) {
     let k = f32(key.getByOffset(k_idx));
     let q = f32(query.getByOffset(q_idx));
     let factors = decay.getByOffset(bt * uniforms.num_heads + head_idx);
-    let exp_g = factors.x;
-    let kq_base = (t & 1u) * PREFILL_MAX_SG;
-    let partial_base = kq_base * TILE_V;
-    for (var j = 0u; j < TILE_V; j++) {
-      state[j] *= exp_g;
-      let retrieved = subgroupAdd(state[j] * k);
-      let preout = subgroupAdd(state[j] * q);
-#if prefill_num_subgroups == 1
-      // A single subgroup needs neither shared partials nor a barrier.
-      let v_base = (bt * uniforms.num_heads + head_idx) * uniforms.head_dim_v + dv_idx;
-      let beta_val = f32(beta.getByOffset(bt * uniforms.num_heads + head_idx));
-      let delta = beta_val * (vtype(value.getByOffset(v_base + j)) - retrieved);
-      state[j] += k * delta;
-      if (local_idx == 0u) {
-        output.setByOffset(v_base + j, otype((preout + delta * factors.y) * uniforms.scale));
-      }
-#else
-      if (sg_id == 0u) {
-        prefill_ret[partial_base + sg_idx * TILE_V + j] = retrieved;
-        prefill_out[partial_base + sg_idx * TILE_V + j] = preout;
-      }
-#endif
-    }
-#if prefill_num_subgroups > 1
-    workgroupBarrier();
+    let partial_base = (t & 1u) * PREFILL_SG_TILE * TILE_V;
     let v_base = (bt * uniforms.num_heads + head_idx) * uniforms.head_dim_v + dv_idx;
     let beta_val = f32(beta.getByOffset(bt * uniforms.num_heads + head_idx));
     for (var j = 0u; j < TILE_V; j++) {
-      var retrieved_sum = vtype(0.0);
-#if prefill_num_subgroups == 4
-      retrieved_sum += prefill_ret[partial_base + j];
-      retrieved_sum += prefill_ret[partial_base + TILE_V + j];
-      retrieved_sum += prefill_ret[partial_base + 2u * TILE_V + j];
-      retrieved_sum += prefill_ret[partial_base + 3u * TILE_V + j];
-#else
-      for (var sg = 0u; sg < PREFILL_MAX_SG; sg++) {
-        retrieved_sum += prefill_ret[partial_base + sg * TILE_V + j];
-      }
-#endif
-      let delta = beta_val * (vtype(value.getByOffset(v_base + j)) - retrieved_sum);
+      state[j] *= factors.x;
+      let retrieved = subgroupAdd(state[j] * k);
+      let preout = subgroupAdd(state[j] * q);
+      let reduced = prefill_reduce(retrieved, preout, sg_idx, num_sgs, partial_base, j);
+      let delta = beta_val * (vtype(value.getByOffset(v_base + j)) - reduced.retrieved);
       state[j] += k * delta;
-      {
-        let kq_sum = factors.y;
-        var preout_sum = vtype(0.0);
-#if prefill_num_subgroups == 4
-        preout_sum += prefill_out[partial_base + j];
-        preout_sum += prefill_out[partial_base + TILE_V + j];
-        preout_sum += prefill_out[partial_base + 2u * TILE_V + j];
-        preout_sum += prefill_out[partial_base + 3u * TILE_V + j];
-#else
-        for (var sg = 0u; sg < PREFILL_MAX_SG; sg++) {
-          preout_sum += prefill_out[partial_base + sg * TILE_V + j];
-        }
-#endif
-        let result = otype((preout_sum + delta * kq_sum) * uniforms.scale);
-        if (local_idx == 0u) {
-          output.setByOffset(v_base + j, result);
-        }
+      if (local_idx == 0u) {
+        output.setByOffset(v_base + j, otype((reduced.preout + delta * factors.y) * uniforms.scale));
       }
     }
-#endif
   }
   for (var j = 0u; j < TILE_V; j++) {
     present_state.setByOffset(state_idx + j, otype(state[j]));
   }
 }
+
 #else
 // Shared memory for parallel reduction across dk threads.
 #if update_rule == UPDATE_DELTA || update_rule == UPDATE_GATED_DELTA
@@ -181,7 +176,7 @@ $MAIN {
   }
 
 #if use_prefill_shader
-  prefill_state(local_idx, workgroup_idx, sg_id);
+  prefill_state(local_idx, workgroup_idx, subgroup_index, subgroup_count);
 #else
   // Identify which (batch, head, dv_tile) this workgroup handles
   let bh = workgroup_idx / uniforms.num_dv_tiles;

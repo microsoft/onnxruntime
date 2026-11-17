@@ -41,72 +41,18 @@ LinearAttentionUpdateRule ParseUpdateRule(const std::string& rule_str) {
 // - Reductions across dk (for S^T @ k and S^T @ q) use shared memory
 //
 
-// Every state tile uses the same scalar decay and k.q for a given token/head.
-// Compute them once before entering the sequential state-update loop.
-class LinearAttentionPrepareProgram final : public Program<LinearAttentionPrepareProgram> {
- public:
-  explicit LinearAttentionPrepareProgram(uint32_t head_dim_k)
-      : Program{"LinearAttentionPrepare"}, head_dim_k_{head_dim_k} {}
-
-  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
-      {"workgroup_count", ProgramUniformVariableDataType::Uint32},
-      {"num_heads", ProgramUniformVariableDataType::Uint32},
-      {"q_num_heads", ProgramUniformVariableDataType::Uint32},
-      {"n_k_heads", ProgramUniformVariableDataType::Uint32},
-      {"kv_per_k_head", ProgramUniformVariableDataType::Uint32});
-
-  Status GenerateShaderCode(ShaderHelper& shader) const override {
-    const auto& query = shader.AddInput("query", ShaderUsage::UseUniform);
-    const auto& key = shader.AddInput("key", ShaderUsage::UseUniform);
-    const auto& decay = shader.AddInput("decay", ShaderUsage::UseUniform);
-    const auto& prepared = shader.AddOutput("prepared", ShaderUsage::UseUniform);
-    shader.MainFunctionBody() << R"(
-  if (workgroup_idx >= uniforms.workgroup_count) { return; }
-  let bt = workgroup_idx / uniforms.num_heads;
-  let head = workgroup_idx % uniforms.num_heads;
-  let q_head = head * uniforms.q_num_heads / uniforms.num_heads;
-  let k_head = head / uniforms.kv_per_k_head;
-)";
-    for (uint32_t base = 0; base < head_dim_k_; base += 128) {
-      const uint32_t rows = std::min(128u, head_dim_k_ - base);
-      if (base > 0) {
-        shader.MainFunctionBody() << "{\n";
-      }
-      if (rows < 128) {
-        shader.MainFunctionBody() << "var product = vec4<f32>(0.0);\nif (local_idx < " << rows / 4 << "u) {\n";
-      }
-      const std::string offset = std::to_string(head_dim_k_ / 4) + "u + " +
-                                 (base > 0 ? std::to_string(base / 4) + "u + " : "") + "local_idx";
-      shader.MainFunctionBody() << "let q = vec4<f32>("
-                                << query.GetByOffset("(bt * uniforms.q_num_heads + q_head) * " + offset) << ");\n"
-                                << "let k = vec4<f32>("
-                                << key.GetByOffset("(bt * uniforms.n_k_heads + k_head) * " + offset) << ");\n"
-                                << (rows < 128 ? "product = k * q;\n}\n" : "let product = k * q;\n");
-      if (base == 0) {
-        shader.MainFunctionBody() << "var sum = 0.0;\n";
-      }
-      // Emit fixed chunks so the 128-row shader retains its original arithmetic.
-      shader.MainFunctionBody() << "for (var part = 0u; part < " << rows / 32 << R"(u; part++) {
-    let rows = subgroupShuffle(product, part * 8u + sg_id / 4u);
-    sum += subgroupAdd(rows[sg_id % 4u]);
-  }
-)";
-      if (base > 0) {
-        shader.MainFunctionBody() << "}\n";
-      }
-    }
-    shader.MainFunctionBody() << R"(
-  if (local_idx == 0u) {
-    )" << prepared.SetByOffset("workgroup_idx", "vec2<f32>(exp(f32(" + decay.GetByOffset("workgroup_idx") + ")), sum)")
-                              << R"(
-  }
-)";
-    return Status::OK();
-  }
-
- private:
-  uint32_t head_dim_k_;
-};
+Status LinearAttentionPrepareProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& query = shader.AddInput("query", ShaderUsage::UseUniform);
+  const auto& key = shader.AddInput("key", ShaderUsage::UseUniform);
+  const auto& decay = shader.AddInput("decay", ShaderUsage::UseUniform);
+  const auto& prepared = shader.AddOutput("prepared", ShaderUsage::UseUniform);
+  return WGSL_TEMPLATE_APPLY(shader, "bert/linear_attention_prepare.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(head_dim_k, head_dim_k_),
+                             WGSL_TEMPLATE_VARIABLE(decay, decay),
+                             WGSL_TEMPLATE_VARIABLE(key, key),
+                             WGSL_TEMPLATE_VARIABLE(prepared, prepared),
+                             WGSL_TEMPLATE_VARIABLE(query, query));
+}
 
 Status LinearAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const bool use_vec4 = (components_ == 4);
@@ -153,7 +99,6 @@ Status LinearAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
                              WGSL_TEMPLATE_PARAMETER(decay_broadcast_dk, decay_broadcast_dk_),
                              WGSL_TEMPLATE_PARAMETER(has_initial_state, has_initial_state_),
                              WGSL_TEMPLATE_PARAMETER(initial_state_in_present_state, initial_state_in_present_state_),
-                             WGSL_TEMPLATE_PARAMETER(prefill_num_subgroups, WorkgroupSizeX() / 32),
                              WGSL_TEMPLATE_PARAMETER(subgroup_min_size, subgroup_min_size_),
                              WGSL_TEMPLATE_PARAMETER(tile_v, tile_v_),
                              WGSL_TEMPLATE_PARAMETER(update_rule, update_rule_int),
@@ -312,7 +257,8 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
   int tile_v = (components == 4) ? 1 : std::min(4, onnxruntime::narrow<int>(head_dim_v));
 
   // subgroup_min_size > 0 enables subgroup-based reduction; 0 falls back to barrier-tree.
-  int subgroup_min_size = context.HasFeature(wgpu::FeatureName::Subgroups)
+  int subgroup_min_size = context.HasFeature(wgpu::FeatureName::Subgroups) &&
+                                  context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId)
                               ? static_cast<int>(context.AdapterInfo().subgroupMinSize)
                               : 0;
   // When subgroup is enabled, use larger tile_v for better data reuse.
@@ -381,6 +327,7 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
         .AddOutput({&prepared, ProgramTensorMetadataDependency::TypeAndRank, 2})
         .CacheHint(head_dim_k)
         .SetWorkgroupSize(32)
+        .SetUseSubgroupId(true)
         .SetDispatchGroupSize(prepare_workgroups)
         .AddUniformVariables({{prepare_workgroups},
                               {static_cast<uint32_t>(kv_num_heads_)},
@@ -420,7 +367,8 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
   program.AddOutputs({{output, ProgramTensorMetadataDependency::TypeAndRank, components},
                       {present_state, ProgramTensorMetadataDependency::TypeAndRank, components}});
 
-  program.SetDispatchGroupSize(num_workgroups)
+  program.SetUseSubgroupId(use_prefill_shader)
+      .SetDispatchGroupSize(num_workgroups)
       .SetWorkgroupSize(workgroup_size)
       .CacheHint(std::to_string(static_cast<int>(update_rule_)),
                  has_initial_state, initial_state_in_present_state, has_decay, has_beta,

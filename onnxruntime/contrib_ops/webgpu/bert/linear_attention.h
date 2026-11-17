@@ -26,6 +26,25 @@ enum class LinearAttentionUpdateRule {
 
 LinearAttentionUpdateRule ParseUpdateRule(const std::string& rule_str);
 
+// Compute scalar decay and k.q once per token/head for the prefill kernel.
+class LinearAttentionPrepareProgram final : public Program<LinearAttentionPrepareProgram> {
+ public:
+  explicit LinearAttentionPrepareProgram(uint32_t head_dim_k)
+      : Program{"LinearAttentionPrepare"}, head_dim_k_{head_dim_k} {}
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
+      {"workgroup_count", ProgramUniformVariableDataType::Uint32},
+      {"num_heads", ProgramUniformVariableDataType::Uint32},
+      {"q_num_heads", ProgramUniformVariableDataType::Uint32},
+      {"n_k_heads", ProgramUniformVariableDataType::Uint32},
+      {"kv_per_k_head", ProgramUniformVariableDataType::Uint32});
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override;
+
+ private:
+  uint32_t head_dim_k_;
+};
+
 // WebGPU program for the fused linear attention kernel.
 // Each workgroup processes one (batch, head, dv_tile) combination.
 // Threads within a workgroup (one per dk row) cooperate on reductions.
