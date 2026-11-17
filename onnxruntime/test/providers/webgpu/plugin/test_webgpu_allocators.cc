@@ -368,6 +368,92 @@ int VerifyPublicAllocSubmitsReusedBufferClear(Ort::Env& env, Ort::ConstEpDevice 
   return 0;
 }
 
+int VerifyFailedRunReclaimsUnobservedSpares(Ort::Env& env, Ort::ConstEpDevice ep_device) {
+  auto procs = dawn::native::GetProcs();
+  dawnProcSetProcs(&procs);
+  Ort::SessionOptions options;
+  options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  options.AppendExecutionProvider_V2(
+      env, {ep_device}, {{"dawnProcTable", std::to_string(reinterpret_cast<uintptr_t>(&procs))}});
+  Ort::Session session(env, ORT_TSTR("testdata/mul_1.onnx"), options);
+  Ort::Allocator allocator(session, ep_device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT));
+  void* spare = allocator.Alloc(3072);
+  // Pin independently so a recycled native address cannot look like cache reuse.
+  wgpu::Buffer pinned{static_cast<WGPUBuffer>(spare)};
+  allocator.Free(spare);
+
+  const auto cpu_memory = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+  constexpr std::array<int64_t, 2> shape{3, 2};
+  std::array<float, 6> data{};
+  auto input = Ort::Value::CreateTensor<float>(cpu_memory, data.data(), data.size(), shape.data(), shape.size());
+  Ort::IoBinding binding(session);
+  binding.BindInput("X", input);
+  binding.BindOutput("Y", ep_device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT));
+  Ort::RunOptions run_options;
+  run_options.SetTerminate();
+  Ort::Status status{Ort::GetApi().RunWithBinding(session, run_options, binding)};
+  ORT_ENFORCE(!status.IsOK() && status.GetErrorMessage().find("Exiting due to terminate flag") != std::string::npos,
+              "Expected a host executor cancellation after OnRunStart.");
+  auto replacement = allocator.GetAllocation(3072);
+  ORT_ENFORCE(replacement.get() != spare, "Failed-run maintenance did not reclaim the unobserved spare.");
+  std::fputs("Plugin failed-run marker triggered immediate cache maintenance\n", stderr);
+  return 0;
+}
+
+// Override the reported device limit after creation so every adapter can exercise
+// the boundary without requiring a large allocation or a larger-than-default limit.
+constexpr uint64_t kUnalignedBufferLimit = 4096 + 7;
+WGPUStatus GetUnalignedBufferLimit(WGPUDevice device, WGPULimits* limits) {
+  const auto status = dawn::native::GetProcs().deviceGetLimits(device, limits);
+  if (status == WGPUStatus_Success) {
+    ORT_ENFORCE(limits->maxBufferSize >= kUnalignedBufferLimit, "Device cannot support the test buffer limit.");
+    limits->maxBufferSize = kUnalignedBufferLimit;
+  }
+  return status;
+}
+
+int VerifyUnalignedLimitRoundTrip(Ort::Env& env, Ort::ConstEpDevice ep_device) {
+  auto procs = dawn::native::GetProcs();
+  procs.deviceGetLimits = GetUnalignedBufferLimit;
+  dawnProcSetProcs(&procs);
+  Ort::SessionOptions options;
+  options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  options.AppendExecutionProvider_V2(
+      env, {ep_device}, {{"dawnProcTable", std::to_string(reinterpret_cast<uintptr_t>(&procs))}, {"storageBufferCacheMode", "bucket"}});
+  Ort::Session session(env, ORT_TSTR("testdata/mul_1.onnx"), options);
+  Ort::Allocator allocator(session, ep_device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT));
+  constexpr size_t bytes = kUnalignedBufferLimit - 3;
+  constexpr int64_t shape = bytes;
+  std::vector<uint8_t> data(bytes, 37);
+  std::vector<uint8_t> result(bytes);
+  const auto cpu_memory = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+  auto source = Ort::Value::CreateTensor<uint8_t>(cpu_memory, data.data(), bytes, &shape, 1);
+  auto output = Ort::Value::CreateTensor<uint8_t>(cpu_memory, result.data(), bytes, &shape, 1);
+  std::optional<Ort::MemoryAllocation> allocation{allocator.GetAllocation(bytes)};
+  auto buffer = static_cast<WGPUBuffer>(allocation->get());
+  wgpu::Buffer pinned{buffer};
+  ORT_ENFORCE(pinned.GetSize() >= bytes && pinned.GetSize() <= kUnalignedBufferLimit,
+              "Allocation did not respect the device limit.");
+  // The tensor is a view; release it before returning its allocation to the cache.
+  auto tensor = Ort::Value::CreateTensor(ep_device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT),
+                                         allocation->get(), bytes, &shape, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+  Ort::ThrowOnError(env.CopyTensor(source, tensor, nullptr));
+  Ort::ThrowOnError(env.CopyTensor(tensor, output, nullptr));
+  ORT_ENFORCE(result == data, "Readback under the unaligned limit corrupted data.");
+  tensor = Ort::Value{nullptr};
+  allocation.reset();
+  auto reused = allocator.GetAllocation(bytes);
+  ORT_ENFORCE(reused.get() == buffer, "Expected cached reacquisition before run maintenance.");
+  auto cleared = Ort::Value::CreateTensor(ep_device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT),
+                                          reused.get(), bytes, &shape, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+  Ort::ThrowOnError(env.CopyTensor(cleared, output, nullptr));
+  ORT_ENFORCE(std::all_of(result.begin(), result.end(), [](uint8_t value) { return value == 0; }),
+              "Cached reacquisition did not clear the complete buffer.");
+  ORT_ENFORCE(pinned.GetSize() % 4 == 0, "Cached buffer capacity is not copy/clear aligned.");
+  std::fputs("Unaligned-limit cached zeroing and data round trip passed\n", stderr);
+  return 0;
+}
+
 int VerifyInstanceNormScratchAllocationsStayBatched(Ort::Env& env, Ort::ConstEpDevice ep_device) {
   constexpr std::array<int64_t, 4> shape{1, 2, 2, 3};
   constexpr std::array<int64_t, 1> parameter_shape{2};
@@ -774,6 +860,24 @@ TEST_F(WebGpuSessionAllocatorDeathTest, PublicSessionAllocSubmitsReusedBufferCle
   ASSERT_EXIT(
       std::_Exit(VerifyPublicAllocSubmitsReusedBufferClear(Env(), EpDevice(), true)),
       ::testing::ExitedWithCode(0), "Ordinary Alloc submitted the reused-buffer clear before readback");
+#endif
+}
+
+TEST_F(WebGpuSessionAllocatorDeathTest, FailedRunMarkerTriggersCacheMaintenanceThroughPlugin) {
+#if defined(BUILD_DAWN_SHARED_LIBRARY)
+  GTEST_SKIP() << "Independent pinned handles require the native Dawn proc table.";
+#else
+  ASSERT_EXIT(std::_Exit(VerifyFailedRunReclaimsUnobservedSpares(Env(), EpDevice())),
+              ::testing::ExitedWithCode(0), "Plugin failed-run marker triggered immediate cache maintenance");
+#endif
+}
+
+TEST_F(WebGpuSessionAllocatorDeathTest, BucketUnalignedLimitSupportsCachedZeroingAndReadback) {
+#if defined(BUILD_DAWN_SHARED_LIBRARY)
+  GTEST_SKIP() << "The custom limit requires a replaceable Dawn proc table.";
+#else
+  ASSERT_EXIT(std::_Exit(VerifyUnalignedLimitRoundTrip(Env(), EpDevice())),
+              ::testing::ExitedWithCode(0), "Unaligned-limit cached zeroing and data round trip passed");
 #endif
 }
 

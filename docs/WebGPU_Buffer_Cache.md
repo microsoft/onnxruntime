@@ -12,7 +12,8 @@ automatically. No bucket table configuration is required.
   reuse over a wider range of growing requests; finer classes can retain more
   abandoned capacities and increase physical allocations. If rounding exceeds the
   device's buffer-size limit, reduce padding to fit while covering the requested
-  size; the resulting capacity need not be a multiple of 16 bytes.
+  size and four-byte clear/copy alignment; the resulting capacity need not be a
+  multiple of 16 bytes. Reject requests whose four-byte padding cannot fit.
 - Spare counts follow actual demand. There is no fixed per-size count limit or
   total spare-byte cap that would force an otherwise reusable working set to be
   recreated. Different sessions can reuse compatible spares from the shared
@@ -21,7 +22,8 @@ automatically. No bucket table configuration is required.
   window ends after 16 successful runs across the sessions using this context's
   pool. Each session records its peak simultaneous demand per capacity within
   that window, including live buffers carried into a run and buffers awaiting
-  submission. Graph replay counts as a run; initial capture does not count twice.
+  submission, and its maximum acquisition count per run. Graph replay counts as a
+  run; initial capture does not count twice.
 - At a window boundary, a session with completed runs and no active run replaces
   its retained demand with its window peaks. Unused capacities can then lose their
   spare reservation. Sessions without completed runs preserve their previous
@@ -31,17 +33,23 @@ automatically. No bucket table configuration is required.
   waits for ordinary maintenance. A session stores retained and window peaks
   rather than a history array per run.
 - Shared spare demand sums each session's retained, window and active-run maximum
-  after subtracting its outstanding buffers. Acquisition follows the current
-  borrower, regardless of the recording used to release the buffer. Free buffers
-  have no session owner and can serve any compatible request.
+  after subtracting its outstanding buffers, bounded by its recent maximum
+  acquisition count. For example, two carried inputs plus two acquired outputs
+  have a simultaneous peak of four, but need at most two spares for the next run.
+  This avoids reserving four old-size spares when those inputs and outputs later
+  return after a size change. Other sessions' reservations still contribute to
+  the sum. Acquisition follows the current borrower, regardless of the recording
+  used to release the buffer. Free buffers have no session owner and can serve
+  any compatible request.
 - Pauses between runs do not age retained demand, so a chat can reuse its working
   set after a long gap. Session destruction removes its contribution immediately.
   Allocations outside tracked runs share the spare pool without reserving extra
   demand; surplus can be reclaimed at the next run or session-release maintenance.
 - The same global 16-run window controls demand statistics and ordinary
   reclamation. A smaller observed working set replaces an earlier peak at a
-  window boundary or when a deferred run finishes. Late returns from maintenance check
-  only that buffer's size class; starting another run ends that return opportunity.
+  window boundary or when a deferred run finishes. Returns after a run ends check
+  only that buffer's size class against the shared spare target; starting another
+  run ends that return opportunity.
   Unsuccessful runs and session release trigger maintenance immediately, without
   advancing or resetting the successful-run counter. Failures can raise observed
   demand but do not justify reducing it. Partial submissions do not count as runs.

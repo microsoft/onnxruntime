@@ -1707,6 +1707,61 @@ TEST_F(WebGpuBucketCacheTest, LateReturnAfterActiveSessionRemovalDoesNotRetainSp
   EXPECT_NE(replacement.Get(), live.Get());
 }
 
+TEST_F(WebGpuBucketCacheTest, LateInputsDoNotDuplicateSpareDemandOrEvictAnotherSessionsWorkingSet) {
+  manager_->OnRunStart(recording_);
+  std::array<wgpu::Buffer, 2> inputs{Create(1537), Create(1537)};
+  manager_->OnRunEnd(recording_, true);
+  manager_->OnRunStart(recording_);
+  std::array<wgpu::Buffer, 2> outputs{Create(1537), Create(1537)};
+  manager_->OnRunEnd(recording_, true);
+
+  webgpu::CommandRecordingState slow;
+  manager_->OnRunStart(slow);
+  std::array<wgpu::Buffer, 3> other;
+  for (auto& buffer : other) {
+    buffer = wgpu::Buffer::Acquire(manager_->Create(slow, 1537, kUsage));
+  }
+  manager_->OnRunEnd(slow, true);
+  for (auto& buffer : other) {
+    manager_->Release(wgpu::Buffer{buffer}.MoveToCHandle());
+  }
+  const auto pinned_other = other;
+  for (auto& buffer : inputs) {
+    manager_->Release(wgpu::Buffer{buffer}.MoveToCHandle());
+  }
+
+  // The slow session may need its three spares later in its next run. The fast
+  // session changes capacity and returns its two carried inputs after Run ends.
+  manager_->OnRunStart(slow);
+  manager_->OnRunStart(recording_);
+  std::array<wgpu::Buffer, 2> larger{Create(3073), Create(3073)};
+  manager_->OnRunEnd(recording_, true);
+  for (auto& buffer : outputs) {
+    manager_->Release(wgpu::Buffer{buffer}.MoveToCHandle());
+  }
+  const auto was_original = [&](WGPUBuffer buffer) {
+    const auto contains = [buffer](const auto& buffers) {
+      return std::any_of(buffers.begin(), buffers.end(),
+                         [buffer](const auto& original) { return original.Get() == buffer; });
+    };
+    return contains(inputs) || contains(outputs) || contains(pinned_other);
+  };
+  for (size_t i = 0; i < other.size(); ++i) {
+    auto reused = wgpu::Buffer::Acquire(manager_->Create(slow, 1537, kUsage));
+    EXPECT_TRUE(was_original(reused.Get()));
+    other[i] = std::move(reused);
+  }
+  // Two fast-session spares remain, rather than its four-buffer live peak.
+  webgpu::CommandRecordingState observer;
+  auto first = wgpu::Buffer::Acquire(manager_->Create(observer, 1537, kUsage));
+  auto second = wgpu::Buffer::Acquire(manager_->Create(observer, 1537, kUsage));
+  auto extra = wgpu::Buffer::Acquire(manager_->Create(observer, 1537, kUsage));
+  EXPECT_TRUE(was_original(first.Get()));
+  EXPECT_TRUE(was_original(second.Get()));
+  EXPECT_FALSE(was_original(extra.Get()));
+  manager_->OnRunEnd(slow, true);
+}
+
 TEST_F(WebGpuBucketCacheTest, UnattributedBuffersRemainReusableUntilRunMaintenance) {
   auto original = Create(1537);
   manager_->Release(wgpu::Buffer{original}.MoveToCHandle());
@@ -1854,16 +1909,28 @@ void TestBucketRoundingFitsDeviceBufferLimit(size_t limit) {
             SCOPED_TRACE(static_cast<int>(mode));
             webgpu::BufferManager manager(context, mode, webgpu::BufferCacheMode::Disabled,
                                           webgpu::BufferCacheMode::Disabled, webgpu::BufferCacheMode::Disabled);
-            for (const size_t request : {limit - 16, limit - 1, limit}) {
+            const size_t aligned_limit = limit & ~size_t{3};
+            for (const size_t request : {aligned_limit - 16, aligned_limit - 1, aligned_limit}) {
               SCOPED_TRACE(testing::Message() << "limit=" << limit << ", request=" << request);
               context.PushErrorScope();
               auto buffer = wgpu::Buffer::Acquire(manager.Create(ep.Recording(), request, usage));
               EXPECT_GE(buffer.GetSize(), request);
               EXPECT_LE(buffer.GetSize(), limit);
+              EXPECT_EQ(buffer.GetSize() % 4, 0u);
+              std::vector<uint8_t> data(request, 37);
+              std::vector<uint8_t> result(request);
+              manager.Upload(ep.Recording(), data.data(), buffer.Get(), request);
+              manager.Download(ep.Recording(), buffer.Get(), result.data(), request);
+              EXPECT_EQ(result, data);
               manager.Release(wgpu::Buffer{buffer}.MoveToCHandle());
-              auto reused = wgpu::Buffer::Acquire(manager.Create(ep.Recording(), request, usage));
+              auto reused = wgpu::Buffer::Acquire(manager.Create(ep.Recording(), request, usage, true));
               EXPECT_EQ(reused.Get(), buffer.Get());
+              manager.Download(ep.Recording(), reused.Get(), result.data(), request);
+              EXPECT_TRUE(std::all_of(result.begin(), result.end(), [](uint8_t value) { return value == 0; }));
               ASSERT_STATUS_OK(context.PopErrorScope());
+            }
+            if (limit % 4 != 0) {
+              EXPECT_THROW(manager.Create(ep.Recording(), limit, usage), OnnxRuntimeException);
             }
           }
         },

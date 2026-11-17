@@ -160,17 +160,32 @@ class BucketCacheManager : public IBufferCacheManager {
     size_t peak = 0;
     size_t window_peak = 0;
     size_t retained_peak = 0;
+    size_t acquisitions = 0;
+    size_t window_acquisitions = 0;
+    size_t retained_acquisitions = 0;
 
     size_t RecentPeak(bool active) const {
       return std::max({retained_peak, window_peak, active ? peak : size_t{0}});
     }
 
+    size_t SpareDemand(bool active) const {
+      const auto recent_peak = RecentPeak(active);
+      // A run cannot reuse more spares than it acquires. Carried live inputs
+      // still contribute to peak, but must not become a second spare working set
+      // after a size change (e.g. two inputs plus two replacements need two spares).
+      const auto acquired = std::max({retained_acquisitions, window_acquisitions,
+                                      active ? acquisitions : size_t{0}});
+      return recent_peak > unavailable ? std::min(recent_peak - unavailable, acquired) : 0;
+    }
+
     void AdvanceWindow() {
       retained_peak = window_peak;
       window_peak = 0;
+      retained_acquisitions = window_acquisitions;
+      window_acquisitions = 0;
     }
   };
-  struct Session {
+  struct SessionDemandState {
     bool active = false;
     bool completed_in_window = false;
     bool window_update_pending = false;
@@ -178,7 +193,7 @@ class BucketCacheManager : public IBufferCacheManager {
     InlinedHashMap<size_t, Demand> demand;
   };
   struct BorrowedBuffer {
-    std::shared_ptr<Session> session;
+    std::shared_ptr<SessionDemandState> session;
     size_t capacity;
   };
   using BufferQueue = std::deque<wgpu::Buffer>;
@@ -211,6 +226,7 @@ class BucketCacheManager : public IBufferCacheManager {
     auto& demand = session->demand[capacity];
     ++demand.unavailable;
     if (session->active) {
+      ++demand.acquisitions;
       demand.peak = std::max(demand.peak, demand.unavailable);
     }
   }
@@ -230,10 +246,7 @@ class BucketCacheManager : public IBufferCacheManager {
       for (const auto& [recording, session] : sessions_) {
         if (auto it = session->demand.find(capacity); it != session->demand.end()) {
           const auto& demand = it->second;
-          const auto peak = demand.RecentPeak(session->active);
-          if (peak > demand.unavailable) {
-            keep += peak - demand.unavailable;
-          }
+          keep += demand.SpareDemand(session->active);
         }
       }
       TrimBucket(buffers, keep);
@@ -243,13 +256,14 @@ class BucketCacheManager : public IBufferCacheManager {
   void OnRunStart(const CommandRecordingState& recording) override {
     auto& session = sessions_[&recording];
     if (!session) {
-      session = std::make_shared<Session>();
+      session = std::make_shared<SessionDemandState>();
     }
     session->active = true;
     session->trim_late_returns = false;
     for (auto& [capacity, demand] : session->demand) {
       // Include carried-over live inputs, not just allocations made in this run.
       demand.peak = demand.unavailable;
+      demand.acquisitions = 0;
     }
   }
 
@@ -265,14 +279,19 @@ class BucketCacheManager : public IBufferCacheManager {
     const bool update = completed && session.window_update_pending;
     for (auto& [capacity, demand] : session.demand) {
       demand.window_peak = std::max(demand.window_peak, demand.peak);
+      demand.window_acquisitions = std::max(demand.window_acquisitions, demand.acquisitions);
       if (update) {
         demand.AdvanceWindow();
       } else if (!completed) {
         // Failure is not evidence that this session's previous demand decreased.
         demand.retained_peak = std::max(demand.retained_peak, demand.peak);
+        demand.retained_acquisitions = std::max(demand.retained_acquisitions, demand.acquisitions);
       }
     }
     session.active = false;
+    // Inputs often return after OnRunEnd. Enforce this size class's spare bound
+    // on those returns without scanning the pool between 16-run cleanup batches.
+    session.trim_late_returns = true;
     if (!completed) {
       Trim();
     } else {
@@ -299,7 +318,7 @@ class BucketCacheManager : public IBufferCacheManager {
   void OnRefresh(GraphCaptureState /*graph_capture_state*/) override {}
 
  private:
-  std::shared_ptr<Session> Retire(WGPUBuffer buffer) {
+  std::shared_ptr<SessionDemandState> Retire(WGPUBuffer buffer) {
     auto it = borrowed_.find(buffer);
     if (it == borrowed_.end()) {
       return nullptr;
@@ -329,9 +348,7 @@ class BucketCacheManager : public IBufferCacheManager {
         // Per capacity, sum remaining observed demand over all sessions. Live
         // and pending buffers are unavailable; free buffers can serve any borrower.
         const auto peak = demand.RecentPeak(session->active);
-        if (peak > demand.unavailable) {
-          spare_demand[it->first] += peak - demand.unavailable;
-        }
+        spare_demand[it->first] += demand.SpareDemand(session->active);
         if (demand.unavailable == 0 && peak == 0) {
           session->demand.erase(it++);
         } else {
@@ -367,7 +384,7 @@ class BucketCacheManager : public IBufferCacheManager {
 
   size_t runs_since_cleanup_ = 0;
   InlinedHashMap<size_t, BufferQueue> buckets_;
-  InlinedHashMap<const CommandRecordingState*, std::shared_ptr<Session>> sessions_;
+  InlinedHashMap<const CommandRecordingState*, std::shared_ptr<SessionDemandState>> sessions_;
   InlinedHashMap<WGPUBuffer, BorrowedBuffer> borrowed_;
 };
 
@@ -704,8 +721,11 @@ WGPUBuffer BufferManager::Create(CommandRecordingState& recording, size_t size, 
     buffer_size = cache.CalculateBufferSize(size);
     // Rounding must not make an otherwise valid allocation exceed the device limit.
     if (buffer_size > context_.DeviceLimits().maxBufferSize && size <= context_.DeviceLimits().maxBufferSize) {
-      // Preserve padding when possible, including when the limit is not 16-byte aligned.
-      buffer_size = std::min(NormalizeBufferSize(size), static_cast<size_t>(context_.DeviceLimits().maxBufferSize));
+      // Clears and copies require four-byte alignment even when the device limit is unaligned.
+      const auto aligned_limit = static_cast<size_t>(context_.DeviceLimits().maxBufferSize) & ~size_t{3};
+      buffer_size = std::min(NormalizeBufferSize(size), aligned_limit);
+      ORT_ENFORCE(buffer_size >= size,
+                  "Requested buffer cannot fit within maxBufferSize with the required four-byte alignment.");
     }
     buffer = cache.TryAcquireCachedBuffer(buffer_size);
     if (buffer) {
@@ -790,7 +810,8 @@ void BufferManager::Download(CommandRecordingState& recording, WGPUBuffer src, v
   ORT_THROW_IF_ERROR(context_.EncodeDeferredDispatches(recording));
 
   EnforceBufferUnmapped(context_, src);
-  auto buffer_size = NormalizeBufferSize(size);
+  auto buffer_size = NormalizeCopySize(size);
+  ORT_ENFORCE(buffer_size <= wgpuBufferGetSize(src), "Readback copy exceeds the source buffer capacity.");
 
   wgpu::BufferDescriptor desc{};
   desc.size = buffer_size;
