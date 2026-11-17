@@ -24,6 +24,39 @@ Abstract:
 
         .text
 
+// Keep the polynomial and split exponent reconstruction aligned with the Exp
+// kernel. Input is in ymm5; output is a cancellation-free sigmoid in ymm0.
+        .macro ComputeLogistic
+        vpcmpeqd ymm0,ymm0,ymm0
+        vpslld  ymm0,ymm0,31
+        vorps   ymm0,ymm0,ymm5
+        vmaxps  ymm0,ymm4,ymm0
+        vbroadcastss ymm2,.LExpConstants_Log2Reciprocal[rax]
+        vbroadcastss ymm3,.LExpConstants_Log2High[rax]
+        vfmadd213ps ymm2,ymm0,ymm8
+        vsubps  ymm1,ymm2,ymm8
+        vfmadd231ps ymm0,ymm1,ymm3
+        vfmadd231ps ymm0,ymm1,ymm9
+        vmovaps ymm1,ymm10
+        vfmadd213ps ymm1,ymm0,ymm11
+        vpslld  ymm2,ymm2,23
+        vfmadd213ps ymm1,ymm0,ymm12
+        vpminsd ymm3,ymm2,ymm7
+        vfmadd213ps ymm1,ymm0,ymm13
+        vpmaxsd ymm3,ymm3,ymm6
+        vfmadd213ps ymm1,ymm0,ymm14
+        vpsubd  ymm2,ymm2,ymm3
+        vpaddd  ymm3,ymm3,ymm7
+        vpaddd  ymm2,ymm2,ymm7
+        vfmadd213ps ymm1,ymm0,ymm15
+        vmulps  ymm0,ymm0,ymm2
+        vfmadd213ps ymm1,ymm0,ymm2
+        vmulps  ymm1,ymm1,ymm3
+        vblendvps ymm0,ymm7,ymm1,ymm5            # numerator: x < 0 ? exp(x) : 1
+        vaddps  ymm1,ymm1,ymm7                   # denominator: 1 + exp(-abs(x))
+        vdivps  ymm0,ymm0,ymm1
+        .endm
+
 /*++
 
 Routine Description:
@@ -46,44 +79,25 @@ Return Value:
 
         FUNCTION_ENTRY MlasComputeLogisticF32KernelFma3
 
-        lea     rax,C_UNDERSCORE(MlasLogisticConstants)[rip]
-        vbroadcastss ymm4,.LLogisticConstants_LowerRange[rax]
-        vbroadcastss ymm5,.LLogisticConstants_UpperRange[rax]
-        vbroadcastss ymm6,.LLogisticConstants_alpha_9[rax]
-        vbroadcastss ymm7,.LLogisticConstants_alpha_7[rax]
-        vbroadcastss ymm8,.LLogisticConstants_alpha_5[rax]
-        vbroadcastss ymm9,.LLogisticConstants_alpha_3[rax]
-        vbroadcastss ymm10,.LLogisticConstants_alpha_1[rax]
-        vbroadcastss ymm11,.LLogisticConstants_beta_10[rax]
-        vbroadcastss ymm12,.LLogisticConstants_beta_6[rax]
-        vbroadcastss ymm13,.LLogisticConstants_beta_4[rax]
-        vbroadcastss ymm14,.LLogisticConstants_beta_2[rax]
-        vbroadcastss ymm15,.LLogisticConstants_beta_0[rax]
+        lea     rax,C_UNDERSCORE(MlasExpConstants)[rip]
+        vbroadcastss ymm4,.LExpConstants_LowerRange[rax]
+        vbroadcastss ymm6,.LExpConstants_MinimumExponent[rax]
+        vbroadcastss ymm7,.LExpConstants_MaximumExponent[rax] # also float32 1.0
+        vbroadcastss ymm8,.LExpConstants_RoundingBias[rax]
+        vbroadcastss ymm9,.LExpConstants_Log2Low[rax]
+        vbroadcastss ymm10,.LExpConstants_poly_0[rax]
+        vbroadcastss ymm11,.LExpConstants_poly_1[rax]
+        vbroadcastss ymm12,.LExpConstants_poly_2[rax]
+        vbroadcastss ymm13,.LExpConstants_poly_3[rax]
+        vbroadcastss ymm14,.LExpConstants_poly_4[rax]
+        vbroadcastss ymm15,.LExpConstants_poly_56[rax]
 
         sub     rdx,8
         jb      .LProcessRemainingCount
 
 .LComputeLogisticBy8Loop:
-        vmaxps  ymm0,ymm4,YMMWORD PTR [rdi]     # clamp lower bound
-        vmovaps ymm2,ymm7
-        vminps  ymm0,ymm5,ymm0                  # clamp upper bound
-        vmulps  ymm1,ymm0,ymm0                  # x2
-        vbroadcastss ymm3,.LLogisticConstants_beta_8[rax]
-        vfmadd231ps ymm2,ymm1,ymm6              # p = x2 * alpha_9 + alpha_7
-        vfmadd213ps ymm2,ymm1,ymm8              # p = x2 * p + alpha_5
-        vfmadd213ps ymm2,ymm1,ymm9              # p = x2 * p + alpha_3
-        vfmadd213ps ymm2,ymm1,ymm10             # p = x2 * p + alpha_1
-        vfmadd231ps ymm3,ymm1,ymm11             # q = x2 * beta_10 + beta_8
-        vfmadd213ps ymm3,ymm1,ymm12             # q = x2 * q + beta_6
-        vfmadd213ps ymm3,ymm1,ymm13             # q = x2 * q + beta_4
-        vfmadd213ps ymm3,ymm1,ymm14             # q = x2 * q + beta_2
-        vfmadd213ps ymm3,ymm1,ymm15             # q = x2 * q + beta_0
-        vmulps  ymm2,ymm0,ymm2                  # p = x * p
-        vbroadcastss ymm0,.LLogisticConstants_one_half[rax]
-        vdivps  ymm2,ymm2,ymm3
-        vxorps  ymm3,ymm3,ymm3
-        vaddps  ymm0,ymm2,ymm0                  # logistic = p / q + 0.5
-        vmaxps  ymm0,ymm3,ymm0                  # clamp lower bound
+        vmovups ymm5,YMMWORD PTR [rdi]
+        ComputeLogistic
         add     rdi,8*4                         # advance input by 8 elements
         vmovups YMMWORD PTR [rsi],ymm0
         add     rsi,8*4                         # advance output by 8 elements
@@ -96,26 +110,9 @@ Return Value:
         neg     rdx
         lea     r10,C_UNDERSCORE(MlasMaskMoveTableAvx)[rip+8*4]
         vmovups ymm2,YMMWORD PTR [r10+rdx*4]
-        vmaskmovps ymm0,ymm2,YMMWORD PTR [rdi]
-        vmaxps  ymm0,ymm4,ymm0                  # clamp lower bound
-        vminps  ymm0,ymm5,ymm0                  # clamp upper bound
-        vmulps  ymm1,ymm0,ymm0                  # x2
-        vbroadcastss ymm3,.LLogisticConstants_beta_8[rax]
-        vfmadd231ps ymm7,ymm1,ymm6              # p = x2 * alpha_9 + alpha_7
-        vfmadd213ps ymm7,ymm1,ymm8              # p = x2 * p + alpha_5
-        vfmadd213ps ymm7,ymm1,ymm9              # p = x2 * p + alpha_3
-        vfmadd213ps ymm7,ymm1,ymm10             # p = x2 * p + alpha_1
-        vfmadd231ps ymm3,ymm1,ymm11             # q = x2 * beta_10 + beta_8
-        vfmadd213ps ymm3,ymm1,ymm12             # q = x2 * q + beta_6
-        vfmadd213ps ymm3,ymm1,ymm13             # q = x2 * q + beta_4
-        vfmadd213ps ymm3,ymm1,ymm14             # q = x2 * q + beta_2
-        vfmadd213ps ymm3,ymm1,ymm15             # q = x2 * q + beta_0
-        vmulps  ymm7,ymm0,ymm7                  # p = x * p
-        vbroadcastss ymm0,.LLogisticConstants_one_half[rax]
-        vdivps  ymm7,ymm7,ymm3
-        vxorps  ymm3,ymm3,ymm3
-        vaddps  ymm0,ymm7,ymm0                  # logistic = p / q + 0.5
-        vmaxps  ymm0,ymm3,ymm0                  # clamp lower bound
+        vmaskmovps ymm5,ymm2,YMMWORD PTR [rdi]
+        ComputeLogistic
+        vmovups ymm2,YMMWORD PTR [r10+rdx*4]
         vmaskmovps YMMWORD PTR [rsi],ymm2,ymm0
 
 .LExitKernel:
