@@ -168,6 +168,65 @@ void AddMlaInputs(OpTester& tester, const MlaTestCase& c, const MlaTestData& d) 
   tester.AddInput<int32_t>("total_sequence_length", {1}, {c.total_sequence_length});
 }
 
+TEST(MultiHeadLatentAttentionTest, LargeFiniteValues) {
+  // Four causal prompt rows reproduce the single-tile overflow. Longer decode checks both tile updates and the
+  // split-cache merge, including a partial final tile.
+  for (int total : {4, 257, 2049}) {
+    const int sequence = total == 4 ? 4 : 1;
+    for (int threads : {1, 4}) {
+      for (float query : {0.0f, 1.0f}) {
+        for (float value : {1e38f, -1e38f}) {
+          SCOPED_TRACE(testing::Message() << "total=" << total << " threads=" << threads << " value=" << value
+                                          << " query=" << query);
+          OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
+          tester.AddAttribute<int64_t>("num_heads", 1);
+          tester.AddAttribute<int64_t>("v_head_size", 1);
+          tester.AddAttribute<float>("scale", 1.0f);
+          tester.AddInput<float>("query", {1, sequence, 1}, std::vector<float>(sequence, query));
+          tester.AddInput<float>("key", {1, sequence, 1}, std::vector<float>(sequence, value));
+          tester.AddInput<float>("past_kv", {1, 1, total - sequence, 1},
+                                 std::vector<float>(total - sequence, value));
+          tester.AddInput<int32_t>("seqlens_k", {1}, {total - 1});
+          tester.AddInput<int32_t>("total_sequence_length", {1}, {total});
+          tester.AddOutput<float>("output", {1, sequence, 1}, std::vector<float>(sequence, value));
+          tester.AddOutput<float>("present_kv", {1, 1, total, 1}, std::vector<float>(total, value));
+          tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+            const float* output = fetches[0].Get<Tensor>().Data<float>();
+            for (int i = 0; i < sequence; ++i) {
+              ASSERT_TRUE(std::isfinite(output[i]));
+              EXPECT_NEAR(static_cast<double>(output[i]) / value, 1.0, 2e-5);
+            }
+          });
+          SessionOptions options;
+          options.intra_op_param.thread_pool_size = threads;
+          std::vector<std::unique_ptr<IExecutionProvider>> providers;
+          providers.push_back(DefaultCpuExecutionProvider());
+          tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+        }
+      }
+    }
+  }
+}
+
+TEST(MultiHeadLatentAttentionTest, SmallProbabilitiesLargeValues) {
+  OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", 1);
+  tester.AddAttribute<int64_t>("v_head_size", 1);
+  tester.AddAttribute<int64_t>("v_offset", 1);
+  tester.AddAttribute<float>("scale", 1.0f);
+  tester.AddInput<float>("query", {1, 4, 2}, {1, 0, 1, 0, 1, 0, 1, 0});
+  tester.AddInput<float>("key", {1, 4, 2}, {0, 0, -86, 1e38f, -86, 1e38f, -86, 1e38f});
+  tester.AddOptionalInputEdge<float>();
+  tester.AddInput<int32_t>("seqlens_k", {1}, {3});
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {4});
+  const float contribution = static_cast<float>(std::exp(-86.0) * static_cast<double>(1e38f));
+  tester.AddOutput<float>("output", {1, 4, 1}, {0, contribution, 2 * contribution, 3 * contribution});
+  tester.SetOutputTolerance(2e-5f);
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+}
+
 template <typename T>
 void RunMlaTest(const MlaTestCase& c) {
   const MlaTestData d = MakeTestData<T>(c);
