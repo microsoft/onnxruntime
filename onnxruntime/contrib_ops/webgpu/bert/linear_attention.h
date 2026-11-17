@@ -29,8 +29,8 @@ LinearAttentionUpdateRule ParseUpdateRule(const std::string& rule_str);
 // Compute scalar decay and k.q once per token/head for the prefill kernel.
 class LinearAttentionPrepareProgram final : public Program<LinearAttentionPrepareProgram> {
  public:
-  explicit LinearAttentionPrepareProgram(uint32_t head_dim_k)
-      : Program{"LinearAttentionPrepare"}, head_dim_k_{head_dim_k} {}
+  explicit LinearAttentionPrepareProgram(uint32_t head_dim_k, bool use_subgroups = true)
+      : Program{"LinearAttentionPrepare"}, head_dim_k_{head_dim_k}, use_subgroups_{use_subgroups} {}
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"workgroup_count", ProgramUniformVariableDataType::Uint32},
@@ -43,6 +43,7 @@ class LinearAttentionPrepareProgram final : public Program<LinearAttentionPrepar
 
  private:
   uint32_t head_dim_k_;
+  bool use_subgroups_;
 };
 
 // WebGPU program for the fused linear attention kernel.

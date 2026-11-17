@@ -3,9 +3,14 @@
 
 #use .getByOffset .setByOffset
 #param head_dim_k
+#param use_subgroup_id
+#param use_subgroups
 
 const HEAD_DIM_K: u32 = head_dim_k;
 var<workgroup> partials: array<f32, 32>;
+#if use_subgroups && !use_subgroup_id
+var<workgroup> prepare_population: u32;
+#endif
 
 $MAIN {
   if (workgroup_idx >= uniforms.workgroup_count) { return; }
@@ -16,7 +21,17 @@ $MAIN {
   let q_base = (bt * uniforms.q_num_heads + q_head) * (HEAD_DIM_K / 4u);
   let k_base = (bt * uniforms.n_k_heads + k_head) * (HEAD_DIM_K / 4u);
   var sum = 0.0;
-  if (subgroup_count == 1u) {
+#if use_subgroups
+#if use_subgroup_id
+  let full_subgroup = subgroup_count == 1u;
+#else
+  let population = subgroupAdd(1u);
+  if (local_idx == 0u) {
+    prepare_population = population;
+  }
+  let full_subgroup = workgroupUniformLoad(&prepare_population) == 32u;
+#endif
+  if (full_subgroup) {
     // All 32 invocations belong to one full subgroup. Index loads by lane,
     // independently of the mapping from local invocation indices to lanes.
     // Fixed 128-row chunks preserve the original 128-row arithmetic order.
@@ -33,7 +48,9 @@ $MAIN {
         sum += subgroupAdd(rows[sg_id % 4u]);
       }
     }
-  } else {
+  } else
+#endif
+  {
     // WGSL permits partially populated subgroups. Use a workgroup reduction
     // when the 32-invocation workgroup is split across multiple subgroups.
     for (var row = local_idx; row < HEAD_DIM_K / 4u; row += 32u) {

@@ -245,28 +245,15 @@ class SubgroupLayoutTestProgram final : public Program<SubgroupLayoutTestProgram
   Status GenerateShaderCode(ShaderHelper& shader) const override {
     auto prefix = std::move(shader.MainFunctionBody()).str();
     shader.MainFunctionBody() = OStringStream{4096};
+    inner_.SetUseSubgroupId(this->UseSubgroupId());
     ORT_RETURN_IF_ERROR(inner_.GenerateShaderCode(shader));
     auto body = std::move(shader.MainFunctionBody()).str();
     Replace(body, "local_idx", "test_local_idx");
     if (partial_) {
       Replace(body, "subgroup_count", "(2u * subgroup_count)");
       Replace(body, "subgroup_index", "(2u * subgroup_index + sg_id / 16u)");
-      auto implementation = std::move(shader.AdditionalImplementation()).str();
-      Replace(implementation, "subgroupAdd(state[j] * k)", "test_subgroup_add(state[j] * k)");
-      Replace(implementation, "subgroupAdd(state[j] * q)", "test_subgroup_add(state[j] * q)");
-      Replace(implementation, "subgroupElect()", "(subgroupExclusiveAdd(1u) % 16u == 0u)");
-      shader.AdditionalImplementation() = OStringStream{4096};
-      shader.AdditionalImplementation() << implementation;
-      if constexpr (std::is_same_v<Inner, contrib::webgpu::LinearAttentionProgram>) {
-        shader.AdditionalImplementation() << R"(
-fn test_subgroup_add(value: vtype) -> vtype {
-  let lane = subgroupExclusiveAdd(1u);
-  let low = subgroupAdd(select(vtype(0.0), value, lane < 16u));
-  let high = subgroupAdd(select(vtype(0.0), value, lane >= 16u));
-  return select(high, low, lane < 16u);
-}
-)";
-      }
+      Replace(body, "subgroupElect()", "(subgroupExclusiveAdd(1u) % 16u == 0u)");
+      Replace(body, "subgroupAdd(1u)", "16u");
     }
     shader.MainFunctionBody() = OStringStream{4096};
     shader.MainFunctionBody() << prefix
@@ -285,13 +272,12 @@ fn test_subgroup_add(value: vtype) -> vtype {
   }
 
   bool partial_;
-  Inner inner_;
+  mutable Inner inner_;
 };
 
 bool SupportsLinearAttentionSubgroupTest(const WebGpuContext& context) {
   const auto& adapter = context.AdapterInfo();
   return context.DeviceHasFeature(wgpu::FeatureName::Subgroups) &&
-         context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
          ((adapter.subgroupMinSize == 32 && adapter.subgroupMaxSize == 32) ||
           (adapter.subgroupMinSize <= 32 && adapter.subgroupMaxSize >= 32 &&
            context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)));
@@ -299,7 +285,6 @@ bool SupportsLinearAttentionSubgroupTest(const WebGpuContext& context) {
 
 TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPrepareIgnoresLocalLaneMapping) {
   const auto& context = WebGpuContextFactory::GetContext(0);
-  if (!SupportsLinearAttentionSubgroupTest(context)) GTEST_SKIP();
   constexpr uint32_t dk = 32;
   std::vector<float> q_data(dk), k_data(dk), decay_data{0.0f}, result(2);
   float expected = 0.0f;
@@ -317,11 +302,17 @@ TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPrepareIgnoresLocalLaneMappin
   Tensor k(DataTypeImpl::GetType<float>(), {1, 1, dk}, k_buffer.Get(), info);
   Tensor decay(DataTypeImpl::GetType<float>(), {1, 1, 1}, decay_buffer.Get(), info);
   Tensor output(DataTypeImpl::GetType<float>(), {1, 1, 2}, output_buffer.Get(), info);
-  for (bool partial : {false, true}) {
-    SCOPED_TRACE(partial);
-    SubgroupLayoutTestProgram<contrib::webgpu::LinearAttentionPrepareProgram> program(partial, dk);
-    program.SetUseSubgroupId(true).SetWorkgroupSize(32).SetDispatchGroupSize(1).CacheHint("prepare", partial);
-    if (context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) program.SetSubgroupSize(32);
+  // Native IDs, subgroup-only setup, partial populations, and no subgroups.
+  for (int variant : {0, 1, 2, 3, 4}) {
+    const bool subgroups = variant != 4;
+    const bool ids = variant < 2;
+    const bool partial = variant == 1 || variant == 3;
+    if (subgroups && !SupportsLinearAttentionSubgroupTest(context)) continue;
+    if (ids && !context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId)) continue;
+    SCOPED_TRACE(variant);
+    SubgroupLayoutTestProgram<contrib::webgpu::LinearAttentionPrepareProgram> program(partial, dk, subgroups);
+    program.SetUseSubgroupId(ids).SetWorkgroupSize(32).SetDispatchGroupSize(1).CacheHint("prepare", variant);
+    if (subgroups && context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) program.SetSubgroupSize(32);
     program.AddInputs({{&q, ProgramTensorMetadataDependency::TypeAndRank, 4},
                        {&k, ProgramTensorMetadataDependency::TypeAndRank, 4},
                        {&decay, ProgramTensorMetadataDependency::TypeAndRank}})
@@ -335,10 +326,20 @@ TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPrepareIgnoresLocalLaneMappin
 
 TEST_F(WebGpuDispatchExecutionTest, LinearAttentionUsesActualSubgroupLayout) {
   const auto& context = WebGpuContextFactory::GetContext(0);
-  if (!SupportsLinearAttentionSubgroupTest(context)) GTEST_SKIP();
   constexpr uint32_t sequence = 17, dv = 4;
-  for (const auto& [dk, partial] : {std::pair{64u, false}, std::pair{64u, true}, std::pair{32u, true}}) {
-    SCOPED_TRACE(::testing::Message() << "dk=" << dk << ", partial=" << partial);
+  struct Case {
+    uint32_t dk;
+    bool partial;
+    bool subgroups;
+    bool ids;
+  };
+  for (const auto& [dk, partial, subgroups, ids] : {
+           Case{64, false, true, true}, Case{64, false, true, false},
+           Case{64, true, true, true}, Case{64, true, true, false},
+           Case{32, true, true, false}, Case{96, false, false, false}}) {
+    if (subgroups && !SupportsLinearAttentionSubgroupTest(context)) continue;
+    if (ids && !context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId)) continue;
+    SCOPED_TRACE(::testing::Message() << "dk=" << dk << ", partial=" << partial << ", subgroups=" << subgroups << ", ids=" << ids);
     std::vector<float> q_data(sequence * dk), k_data(sequence * dk, 1.0f / dk);
     std::vector<float> v_data(sequence * dv), initial_data(dk * dv, 1.0f), decay_data(sequence * 2);
     std::vector<float> beta_data(sequence, 0.5f), output_data(sequence * dv), state_data(dk * dv);
@@ -382,9 +383,9 @@ TEST_F(WebGpuDispatchExecutionTest, LinearAttentionUsesActualSubgroupLayout) {
     Tensor output(DataTypeImpl::GetType<float>(), {1, sequence, dv}, output_buffer.Get(), info);
     Tensor state(DataTypeImpl::GetType<float>(), {1, 1, dk, dv}, state_buffer.Get(), info);
     SubgroupLayoutTestProgram<contrib::webgpu::LinearAttentionProgram> program(
-        partial, contrib::webgpu::LinearAttentionUpdateRule::GatedDelta, true, false, true, true, true, 1, 4, 32, true);
-    program.SetUseSubgroupId(true).SetWorkgroupSize(dk).SetDispatchGroupSize(1).CacheHint("state", dk, partial);
-    if (context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) program.SetSubgroupSize(32);
+        partial, contrib::webgpu::LinearAttentionUpdateRule::GatedDelta, true, false, true, true, true, 1, 4, subgroups ? 32 : 0, true);
+    program.SetUseSubgroupId(ids).SetWorkgroupSize(dk).SetDispatchGroupSize(1).CacheHint("state", dk, partial, subgroups, ids);
+    if (subgroups && context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) program.SetSubgroupSize(32);
     program.AddInputs({{&q, ProgramTensorMetadataDependency::TypeAndRank},
                        {&k, ProgramTensorMetadataDependency::TypeAndRank},
                        {&v, ProgramTensorMetadataDependency::TypeAndRank, 4},
@@ -415,10 +416,10 @@ TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPreservesPaddingAfterNormaliz
                                     ? static_cast<int>(context.AdapterInfo().subgroupMinSize)
                                     : 0;
   const bool fixed_subgroup_32 = subgroup_min_size == 32 && context.AdapterInfo().subgroupMaxSize == 32;
-  for (int variant : {0, 1, 2}) {
-    const bool use_subgroups = variant != 0;
-    const bool use_prefill_shader = variant == 2;
-    if (use_prefill_shader && !SupportsLinearAttentionSubgroupTest(context)) continue;
+  for (int variant : {0, 1, 2, 3, 4}) {
+    const bool use_subgroups = variant == 1 || variant == 2 || variant == 4;
+    const bool use_prefill_shader = variant >= 2;
+    if (use_prefill_shader && use_subgroups && !SupportsLinearAttentionSubgroupTest(context)) continue;
     if (use_subgroups && subgroup_min_size == 0) continue;
     SCOPED_TRACE(variant);
     // Back an extra batch with valid storage: a missing guard must change the
@@ -453,11 +454,10 @@ TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPreservesPaddingAfterNormaliz
     Tensor state(DataTypeImpl::GetType<float>(), state_shape, state_buffer.Get(), memory_info);
     contrib::webgpu::LinearAttentionProgram program{
         contrib::webgpu::LinearAttentionUpdateRule::GatedDelta, true, false, true, true, true,
-        /*tile_v=*/1, /*components=*/4, use_prefill_shader ? 32 : use_subgroups ? subgroup_min_size
-                                                                                : 0,
+        /*tile_v=*/1, /*components=*/4, use_subgroups ? (use_prefill_shader ? 32 : subgroup_min_size) : 0,
         use_prefill_shader};
-    program.SetUseSubgroupId(use_prefill_shader);
-    if (use_prefill_shader && !fixed_subgroup_32) {
+    program.SetUseSubgroupId(variant == 2 && context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId));
+    if (use_prefill_shader && use_subgroups && !fixed_subgroup_32) {
       program.SetSubgroupSize(32);
     }
     program.AddInputs({{&q, ProgramTensorMetadataDependency::TypeAndRank},
@@ -471,7 +471,7 @@ TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPreservesPaddingAfterNormaliz
         .AddUniformVariables({{uint32_t{1}}, {uint32_t{1}}, {sequence}, {dimension}, {tiles}, {1.0f}, {tiles}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
         .SetWorkgroupSize(dimension)
         .SetDispatchGroupSize(physical[0], physical[1], physical[2])
-        .CacheHint("padding-regression", use_subgroups, subgroup_min_size, use_prefill_shader);
+        .CacheHint("padding-regression", variant, subgroup_min_size);
     ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
     Ep().BufferManager().Download(Ep().Recording(), state_buffer.Get(), state_data.data(), state_data.size() * sizeof(float));
     // k=0 and decay=0 preserve the unit state; q sums to one.

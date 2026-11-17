@@ -24,6 +24,7 @@
 #param tile_v
 #param subgroup_min_size // 0 = disable subgroup reduction
 #param use_prefill_shader
+#param use_subgroup_id
 
 // Update rule constants
 #define UPDATE_LINEAR 0
@@ -45,100 +46,15 @@ alias otype = output_element_t;
 const TILE_V: u32 = tile_v;
 
 #if use_prefill_shader
-// Alternate buffers so the next token's barrier protects previous reads.
-// Partial subgroups use additional rounds, keeping the usual shared-memory footprint.
-const PREFILL_SG_TILE: u32 = workgroup_size_x / 32u;
-var<workgroup> prefill_ret: array<vtype, 2u * PREFILL_SG_TILE * TILE_V>;
-var<workgroup> prefill_out: array<vtype, 2u * PREFILL_SG_TILE * TILE_V>;
-
-struct PrefillReduction {
-  retrieved: vtype,
-  preout: vtype,
-}
-
-fn prefill_reduce(retrieved: vtype, preout: vtype, sg_idx: u32, num_sgs: u32,
-                  partial_base: u32, j: u32) -> PrefillReduction {
-  if (num_sgs == 1u) {
-    return PrefillReduction(retrieved, preout);
-  }
-  var result = PrefillReduction(vtype(0.0), vtype(0.0));
-  for (var first_sg = 0u; first_sg < num_sgs; first_sg += PREFILL_SG_TILE) {
-    let in_tile = sg_idx >= first_sg && sg_idx - first_sg < PREFILL_SG_TILE;
-    if (subgroupElect() && in_tile) {
-      let slot = partial_base + (sg_idx - first_sg) * TILE_V + j;
-      prefill_ret[slot] = retrieved;
-      prefill_out[slot] = preout;
-    }
-    workgroupBarrier();
-    let populated = min(PREFILL_SG_TILE, num_sgs - first_sg);
-    if (populated == 4u) {
-      // Preserve the original four-subgroup arithmetic order.
-      result.retrieved += prefill_ret[partial_base + j];
-      result.retrieved += prefill_ret[partial_base + TILE_V + j];
-      result.retrieved += prefill_ret[partial_base + 2u * TILE_V + j];
-      result.retrieved += prefill_ret[partial_base + 3u * TILE_V + j];
-      result.preout += prefill_out[partial_base + j];
-      result.preout += prefill_out[partial_base + TILE_V + j];
-      result.preout += prefill_out[partial_base + 2u * TILE_V + j];
-      result.preout += prefill_out[partial_base + 3u * TILE_V + j];
-    } else {
-      for (var sg = 0u; sg < populated; sg++) {
-        result.retrieved += prefill_ret[partial_base + sg * TILE_V + j];
-        result.preout += prefill_out[partial_base + sg * TILE_V + j];
-      }
-    }
-    if (first_sg + PREFILL_SG_TILE < num_sgs) {
-      // Every invocation must consume this tile before the next round overwrites it.
-      workgroupBarrier();
-    }
-  }
-  return result;
-}
-
-fn prefill_state(local_idx: u32, workgroup_idx: u32, sg_idx: u32, num_sgs: u32) {
-  let bh = workgroup_idx / uniforms.num_dv_tiles;
-  let dv_idx = (workgroup_idx % uniforms.num_dv_tiles) * TILE_V;
-  let batch_idx = bh / uniforms.num_heads;
-  let head_idx = bh % uniforms.num_heads;
-  let k_head_idx = head_idx / uniforms.kv_per_k_head;
-  let q_head_idx = head_idx * uniforms.q_num_heads / uniforms.num_heads;
-  let state_idx = (bh * uniforms.head_dim_k + local_idx) * uniforms.head_dim_v + dv_idx;
-  var state: array<vtype, TILE_V>;
-#if has_initial_state
-  for (var j = 0u; j < TILE_V; j++) {
-#if initial_state_in_present_state
-    state[j] = vtype(present_state.getByOffset(state_idx + j));
-#else
-    state[j] = vtype(initial_state.getByOffset(state_idx + j));
+const PREFILL_SG_COUNT: u32 = workgroup_size_x / 32u;
+// The two reductions reuse the same storage. Subgroup partials alternate banks;
+// the shared-memory fallback needs one slot per state row.
+var<workgroup> prefill_ret: array<vtype, workgroup_size_x * TILE_V>;
+var<workgroup> prefill_out: array<vtype, workgroup_size_x * TILE_V>;
+#if subgroup_min_size && !use_subgroup_id
+var<workgroup> prefill_next_slot: atomic<u32>;
+var<workgroup> prefill_subgroups: u32;
 #endif
-  }
-#endif
-  for (var t = 0u; t < uniforms.seq_length; t++) {
-    let bt = batch_idx * uniforms.seq_length + t;
-    let q_idx = (bt * uniforms.q_num_heads + q_head_idx) * uniforms.head_dim_k + local_idx;
-    let k_idx = (bt * uniforms.n_k_heads + k_head_idx) * uniforms.head_dim_k + local_idx;
-    let k = f32(key.getByOffset(k_idx));
-    let q = f32(query.getByOffset(q_idx));
-    let factors = decay.getByOffset(bt * uniforms.num_heads + head_idx);
-    let partial_base = (t & 1u) * PREFILL_SG_TILE * TILE_V;
-    let v_base = (bt * uniforms.num_heads + head_idx) * uniforms.head_dim_v + dv_idx;
-    let beta_val = f32(beta.getByOffset(bt * uniforms.num_heads + head_idx));
-    for (var j = 0u; j < TILE_V; j++) {
-      state[j] *= factors.x;
-      let retrieved = subgroupAdd(state[j] * k);
-      let preout = subgroupAdd(state[j] * q);
-      let reduced = prefill_reduce(retrieved, preout, sg_idx, num_sgs, partial_base, j);
-      let delta = beta_val * (vtype(value.getByOffset(v_base + j)) - reduced.retrieved);
-      state[j] += k * delta;
-      if (local_idx == 0u) {
-        output.setByOffset(v_base + j, otype((reduced.preout + delta * factors.y) * uniforms.scale));
-      }
-    }
-  }
-  for (var j = 0u; j < TILE_V; j++) {
-    present_state.setByOffset(state_idx + j, otype(state[j]));
-  }
-}
 
 #else
 // Shared memory for parallel reduction across dk threads.
@@ -176,7 +92,33 @@ $MAIN {
   }
 
 #if use_prefill_shader
-  prefill_state(local_idx, workgroup_idx, subgroup_index, subgroup_count);
+#if subgroup_min_size
+  let leader = subgroupElect();
+#if use_subgroup_id
+  let slot = subgroup_index;
+  let count = subgroup_count;
+#else
+  // Allocate dense slots once per workgroup, without the subgroup_id feature.
+  var slot_plus_one = 0u;
+  if (leader) {
+    slot_plus_one = atomicAdd(&prefill_next_slot, 1u) + 1u;
+  }
+  let slot = subgroupMax(slot_plus_one) - 1u;
+  workgroupBarrier();
+  if (local_idx == 0u) {
+    prefill_subgroups = atomicLoad(&prefill_next_slot);
+  }
+  let count = workgroupUniformLoad(&prefill_subgroups);
+#endif
+  // With the requested size of 32, this count proves every subgroup is full.
+  if (count == PREFILL_SG_COUNT) {
+    prefill_state_subgroup(local_idx, workgroup_idx, slot, leader);
+  } else {
+    prefill_state_shared(local_idx, workgroup_idx);
+  }
+#else
+  prefill_state_shared(local_idx, workgroup_idx);
+#endif
 #else
   // Identify which (batch, head, dv_tile) this workgroup handles
   let bh = workgroup_idx / uniforms.num_dv_tiles;
