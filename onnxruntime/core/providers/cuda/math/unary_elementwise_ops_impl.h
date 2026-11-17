@@ -34,6 +34,7 @@ namespace cuda {
   UNARY_OP_NAME_EXPR(Sin, _Sin(a))         \
   UNARY_OP_NAME_EXPR(Cos, _Cos(a))         \
   UNARY_OP_NAME_EXPR(Tan, _Tan(a))         \
+  UNARY_OP_NAME_EXPR(Sinh, _Sinh(a))       \
   UNARY_OP_NAME_EXPR(Sign, _Sign(a))
 
 #define UNARY_ELEMENTWISE_IMPL_DECLARATION(name) \
