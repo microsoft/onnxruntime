@@ -294,13 +294,14 @@ __device__ __forceinline__ void WarpSoftmaxTopN(const T* row_logits, int num_exp
                                                 float& denom) {
   const int lane = LaneId();
 
-  // Padding lanes carry (-inf, INT_MAX) so that valid -inf expert scores sort ahead.
+  // Padding slots use the minimum packed key so that every valid expert, including one with a
+  // -inf or negative-NaN logit, sorts ahead of them (as in WarpMergeSorter::Sort).
   float local_max = kNegativeInfinity;
 #pragma unroll
   for (int j = 0; j < kItemsPerLane; ++j) {
     const int idx = j * kWarpSize + lane;
     const float logit = (idx < num_experts) ? static_cast<float>(row_logits[idx]) : kNegativeInfinity;
-    keys[j] = PackStableSortKey(logit, (idx < num_experts) ? idx : INT_MAX);
+    keys[j] = (idx < num_experts) ? PackStableSortKey(logit, idx) : kPaddingSortKey;
     local_max = fmaxf(local_max, logit);
   }
 
