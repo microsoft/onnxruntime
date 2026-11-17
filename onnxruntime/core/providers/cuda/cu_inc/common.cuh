@@ -336,6 +336,18 @@ template <>
 __device__ __inline__ half _Atan(half a) { return half(atanf((float)a)); }
 
 template <typename T>
+__device__ __inline__ T _Asinh(T a);
+
+template <>
+__device__ __inline__ float _Asinh(float a) { return asinhf(a); }
+
+template <>
+__device__ __inline__ double _Asinh(double a) { return asinh(a); }
+
+template <>
+__device__ __inline__ half _Asinh(half a) { return half(asinhf((float)a)); }
+
+template <typename T>
 __device__ __inline__ T _Exp(T a);
 
 template <>
@@ -554,6 +566,9 @@ __device__ __inline__ BFloat16 _Cosh(BFloat16 a) { return coshf(static_cast<floa
 
 template <>
 __device__ __inline__ BFloat16 _Atan(BFloat16 a) { return atanf(static_cast<float>(a)); }
+
+template <>
+__device__ __inline__ BFloat16 _Asinh(BFloat16 a) { return asinhf(static_cast<float>(a)); }
 
 template <>
 __device__ __inline__ BFloat16 _Tanh(BFloat16 a) { return tanhf(static_cast<float>(a)); }
