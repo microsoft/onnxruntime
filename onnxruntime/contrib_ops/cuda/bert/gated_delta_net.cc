@@ -9,6 +9,7 @@
 #include <string>
 #include <type_traits>
 
+#include "contrib_ops/cpu/bert/attention_common.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/cuda_session_options.h"
 #include "core/providers/cuda/cuda_common.h"
@@ -90,8 +91,9 @@ GatedDeltaNet<T>::GatedDeltaNet(const OpKernelInfo& info) : CudaKernel(info) {
   chunk_size_ = static_cast<int>(chunk_size);
   const int64_t state_update_capacity =
       info.GetAttrOrDefault<int64_t>("state_update_capacity", 0);
-  ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= 8,
-              "state_update_capacity must be in [0, 8], got ", state_update_capacity);
+  ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= kMaxStateUpdateCapacity,
+              "state_update_capacity must be in [0, ", kMaxStateUpdateCapacity, "], got ",
+              state_update_capacity);
   state_update_capacity_ = static_cast<int>(state_update_capacity);
   qk_l2_norm_ = info.GetAttrOrDefault<int64_t>("qk_l2_norm", 0) != 0;
 
