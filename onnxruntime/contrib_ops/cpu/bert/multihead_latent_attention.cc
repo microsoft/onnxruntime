@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -51,6 +53,18 @@ constexpr int kMinKvChunk = 512;   // cached rows per split of the cache, at lea
 constexpr int kMergeRows = 8;      // query rows per merge task
 constexpr int kCopyRows = 4096;    // past rows per copy task
 constexpr float kLowest = std::numeric_limits<float>::lowest();
+
+// Round the denominator's upper bound up to a power of two for an exact reciprocal.
+float RoundUpBound(float minimum, float& log_bound) {
+  minimum = std::max(minimum, 1.0f);
+  if (!std::isfinite(minimum)) {
+    log_bound = minimum;
+    return minimum;
+  }
+  const uint32_t bits = (std::bit_cast<uint32_t>(minimum) + 0x007fffffu) & 0x7f800000u;
+  log_bound = static_cast<float>(static_cast<int>(bits >> 23) - 127) * 0.6931471805599453f;
+  return std::bit_cast<float>(bits);
+}
 
 template <typename T>
 struct LatentAttentionArgs {
@@ -134,12 +148,13 @@ WorkPlan MakeWorkPlan(int batch_size, int sequence_length, int num_heads, int ma
 }
 
 // Runs the online softmax for query rows [row_begin, row_begin + row_count) of batch entry b over cached rows
-// [kv_begin, kv_end). On return m, l and acc hold each row's running max, running sum and sum of
-// exp(score - max) * V, not yet normalized; l is 0 for a row that saw no cached row.
+// [kv_begin, kv_end). l and acc share an upper-bound scale folded into the exp offset.
+// Using the split's row count as the bound avoids rescaling unless the maximum changes.
+// m holds the running max; empty rows have l = acc = 0.
 template <typename T>
 void AttendRowBlock(const LatentAttentionArgs<T>& args, const WorkPlan& plan, int b, std::ptrdiff_t row_begin,
                     int row_count, std::ptrdiff_t kv_begin, std::ptrdiff_t kv_end, [[maybe_unused]] float* q_buffer, [[maybe_unused]] float* k_buffer,
-                    float* scores, float* m, float* l, float* acc) {
+                    float* scores, float* bound_buffer, float* m, float* l, float* acc) {
   const size_t head_size = static_cast<size_t>(args.head_size);
   const size_t v_head_size = static_cast<size_t>(args.v_head_size);
   const int past_rows = args.past_rows[b];
@@ -147,6 +162,7 @@ void AttendRowBlock(const LatentAttentionArgs<T>& args, const WorkPlan& plan, in
 
   std::fill_n(m, row_count, kLowest);
   std::fill_n(l, row_count, 0.0f);
+  std::fill_n(bound_buffer, row_count, 1.0f);
   std::fill_n(acc, static_cast<size_t>(row_count) * v_head_size, 0.0f);
 
   // The first row of the block sees the fewest cached rows and the last row the most.
@@ -155,6 +171,9 @@ void AttendRowBlock(const LatentAttentionArgs<T>& args, const WorkPlan& plan, in
   if (kv_begin >= kv_end) {
     return;
   }
+  float log_bound;
+  const float split_bound = RoundUpBound(static_cast<float>(kv_end - kv_begin), log_bound);
+  const float inverse_bound = 1.0f / split_bound;
 
   const size_t q_offset = (static_cast<size_t>(b) * plan.rows_per_batch + row_begin) * head_size;
   const float* q = nullptr;
@@ -195,21 +214,40 @@ void AttendRowBlock(const LatentAttentionArgs<T>& args, const WorkPlan& plan, in
         std::fill_n(s, n, 0.0f);
         continue;
       }
-      const float m_new = std::max(m[i], MlasReduceMaximum(s, static_cast<size_t>(valid)));
-      const float sum = MlasComputeSumExp(s, s, static_cast<size_t>(valid), -m_new);
-      std::fill(s + valid, s + n, 0.0f);
-      if (m_new > m[i]) {
-        if (l[i] > 0.0f) {
-          const float alpha = std::exp(m[i] - m_new);
-          l[i] *= alpha;
-          float* a = acc + static_cast<size_t>(i) * v_head_size;
-          for (size_t c = 0; c < v_head_size; ++c) {
-            a[c] *= alpha;
+      float minimum, maximum;
+      MlasFindMinMaxElement(s, &minimum, &maximum, static_cast<size_t>(valid));
+      const float m_new = std::max(m[i], maximum);
+      const float alpha = m_new > m[i] ? (l[i] != 0.0f ? std::exp(m[i] - m_new) : 0.0f) : 1.0f;
+      const float previous_scale = bound_buffer[i] * alpha;
+      float bound = split_bound;
+      float inv = inverse_bound;
+      const float offset = m_new + log_bound;
+      // Large logits can swallow log_bound in a float addition; exp may also flush subnormal probabilities.
+      // Retain exp-then-scale for those rows. -87 leaves rounding margin above log(FLT_MIN).
+      const bool fuse = std::abs((offset - m_new) - log_bound) <= 1e-5f &&
+                        minimum - m_new - log_bound >= -87.0f;
+      float sum = MlasComputeSumExp(s, s, static_cast<size_t>(valid), -(fuse ? offset : m_new));
+      if (!fuse) {
+        bound = std::max(l[i] * previous_scale + sum, 1.0f);
+        inv = 1.0f / bound;
+        if (bound != 1.0f) {
+          for (int j = 0; j < valid; ++j) {
+            s[j] *= inv;
           }
+          sum *= inv;
         }
-        m[i] = m_new;
       }
-      l[i] += sum;
+      std::fill(s + valid, s + n, 0.0f);
+      const float keep = previous_scale * inv;
+      if (keep != 1.0f && l[i] != 0.0f) {
+        float* a = acc + static_cast<size_t>(i) * v_head_size;
+        for (size_t c = 0; c < v_head_size; ++c) {
+          a[c] *= keep;
+        }
+      }
+      m[i] = m_new;
+      l[i] = keep * l[i] + sum;
+      bound_buffer[i] = bound;
       used = std::max(used, valid);
     }
 
@@ -219,14 +257,16 @@ void AttendRowBlock(const LatentAttentionArgs<T>& args, const WorkPlan& plan, in
   }
 }
 
-// Normalizes rows of acc in place and writes them to out.
+// The split merge already normalizes its output; unsplit rows divide by their scaled denominator here.
 template <typename T>
 void WriteOutputRows(float* acc, const float* l, int row_count, size_t v_head_size, T* out) {
-  for (int i = 0; i < row_count; ++i) {
-    const float inv = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
-    float* a = acc + static_cast<size_t>(i) * v_head_size;
-    for (size_t c = 0; c < v_head_size; ++c) {
-      a[c] *= inv;
+  if (l != nullptr) {
+    for (int i = 0; i < row_count; ++i) {
+      const float inv = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
+      float* a = acc + static_cast<size_t>(i) * v_head_size;
+      for (size_t c = 0; c < v_head_size; ++c) {
+        a[c] *= inv;
+      }
     }
   }
   const size_t count = static_cast<size_t>(row_count) * v_head_size;
@@ -258,7 +298,8 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
   const size_t q_size = SafeInt<size_t>(kConvert ? row_block : 0) * head_size;
   const size_t k_size = SafeInt<size_t>(kConvert ? kKvTile : 0) * head_size;
   const size_t score_size = SafeInt<size_t>(row_block) * kKvTile;
-  const size_t state_size = SafeInt<size_t>(row_block) * (v_head_size + 2);
+  const size_t state_rows = (row_block + 15) / 16 * 16;
+  const size_t state_size = (SafeInt<size_t>(row_block) * v_head_size + 3 * state_rows + 15) / 16 * 16;
   const size_t worker_size = SafeInt<size_t>(q_size) + k_size + score_size + (split ? 0 : state_size);
   const std::ptrdiff_t worker_count = std::min<std::ptrdiff_t>(thread_count, plan.task_count);
 
@@ -267,7 +308,8 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
   if (split) {
     partial = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(state_size) * plan.task_count);
   }
-  // Softmax state of a row block over one split of the cache: m[row_block], l[row_block], acc[row_block][Dv].
+  // Pad the scalar arrays so the accumulator keeps cache-line alignment after adding the bound.
+  // State over one split: m[state_rows], l[state_rows], bound[state_rows], acc[row_block][Dv].
   auto split_state = [&](int b, std::ptrdiff_t block, std::ptrdiff_t split_index) {
     const size_t index = (static_cast<size_t>(b) * plan.row_blocks + block) * plan.kv_splits + split_index;
     return partial.get() + index * state_size;
@@ -290,9 +332,11 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
       const std::ptrdiff_t kv_end = kv_begin + plan.kv_chunk;
 
       float* m = split ? split_state(b, block, split_index) : scores + score_size;
-      float* l = m + row_block;
-      float* acc = l + row_block;
-      AttendRowBlock(args, plan, b, row_begin, row_count, kv_begin, kv_end, q_buffer, k_buffer, scores, m, l, acc);
+      float* l = m + state_rows;
+      float* bound_buffer = l + state_rows;
+      float* acc = bound_buffer + state_rows;
+      AttendRowBlock(args, plan, b, row_begin, row_count, kv_begin, kv_end, q_buffer, k_buffer, scores, bound_buffer,
+                     m, l, acc);
       if (!split) {
         WriteOutputRows(acc, l, row_count, v_head_size,
                         args.output + (static_cast<size_t>(b) * plan.rows_per_batch + row_begin) * v_head_size);
@@ -304,7 +348,7 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
     return Status::OK();
   }
 
-  // Merges the split states of each query row: out = sum_c exp(m_c - M) acc_c / sum_c exp(m_c - M) l_c.
+  // Include each split's scale and normalize the weights before multiplying its bounded output.
   const std::ptrdiff_t merge_groups = CeilDiv(plan.rows_per_batch, kMergeRows);
   const std::ptrdiff_t merge_tasks = static_cast<std::ptrdiff_t>(args.batch_size) * merge_groups;
   auto merged = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(merge_tasks) * kMergeRows * v_head_size);
@@ -313,7 +357,6 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
     const std::ptrdiff_t row_begin = task % merge_groups * kMergeRows;
     const int row_count = static_cast<int>(std::min<std::ptrdiff_t>(kMergeRows, plan.rows_per_batch - row_begin));
     float* out = merged.get() + static_cast<size_t>(task) * kMergeRows * v_head_size;
-    float sums[kMergeRows];
     for (int i = 0; i < row_count; ++i) {
       const std::ptrdiff_t row = row_begin + i;
       const std::ptrdiff_t block = row / plan.row_block;
@@ -321,7 +364,7 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
       float max_m = kLowest;
       for (std::ptrdiff_t c = 0; c < plan.kv_splits; ++c) {
         const float* state = split_state(b, block, c);
-        if (state[row_block + r] > 0.0f) {
+        if (state[state_rows + r] > 0.0f) {
           max_m = std::max(max_m, state[r]);
         }
       }
@@ -330,20 +373,26 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
       float sum = 0.0f;
       for (std::ptrdiff_t c = 0; c < plan.kv_splits; ++c) {
         const float* state = split_state(b, block, c);
-        const float l = state[row_block + r];
+        const float l = state[state_rows + r];
+        if (l > 0.0f) {
+          sum += (std::exp(state[r] - max_m) * state[2 * state_rows + r]) * l;
+        }
+      }
+      const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+      for (std::ptrdiff_t c = 0; c < plan.kv_splits; ++c) {
+        const float* state = split_state(b, block, c);
+        const float l = state[state_rows + r];
         if (!(l > 0.0f)) {
           continue;  // this split saw no cached row of this query row
         }
-        const float w = std::exp(state[r] - max_m);
-        sum += w * l;
-        const float* a = state + 2 * row_block + r * v_head_size;
+        const float w = (std::exp(state[r] - max_m) * state[2 * state_rows + r]) * inv;
+        const float* a = state + 3 * state_rows + r * v_head_size;
         for (size_t d = 0; d < v_head_size; ++d) {
           o[d] += w * a[d];
         }
       }
-      sums[i] = sum;
     }
-    WriteOutputRows(out, sums, row_count, v_head_size,
+    WriteOutputRows(out, nullptr, row_count, v_head_size,
                     args.output + (static_cast<size_t>(b) * plan.rows_per_batch + row_begin) * v_head_size);
   });
   return Status::OK();
