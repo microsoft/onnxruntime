@@ -15,12 +15,16 @@
 //   Key identity: output = scale * (S_old^T @ q + delta * (k^T @ q))
 //
 
+#use .getByOffset .setByOffset
+
 #param use_vec4
 #param has_initial_state
 #param initial_state_in_present_state
 #param decay_broadcast_dk
 #param tile_v
 #param subgroup_min_size // 0 = disable subgroup reduction
+#param use_prefill_shader
+#param use_subgroup_id
 
 // Update rule constants
 #define UPDATE_LINEAR 0
@@ -41,6 +45,18 @@ alias otype = output_element_t;
 
 const TILE_V: u32 = tile_v;
 
+#if use_prefill_shader
+const PREFILL_SG_COUNT: u32 = workgroup_size_x / 32u;
+// The two reductions reuse the same storage. Subgroup partials alternate banks;
+// the shared-memory fallback needs one slot per state row.
+var<workgroup> prefill_ret: array<vtype, workgroup_size_x * TILE_V>;
+var<workgroup> prefill_out: array<vtype, workgroup_size_x * TILE_V>;
+#if subgroup_min_size && !use_subgroup_id
+var<workgroup> prefill_next_slot: atomic<u32>;
+var<workgroup> prefill_subgroups: u32;
+#endif
+
+#else
 // Shared memory for parallel reduction across dk threads.
 #if update_rule == UPDATE_DELTA || update_rule == UPDATE_GATED_DELTA
 #if subgroup_min_size
@@ -66,8 +82,44 @@ var<workgroup> sg_buf: array<vtype, MAX_SG * TILE_V>;
 var<workgroup> reduction_buf: array<vtype, workgroup_size_x * TILE_V>;
 #endif
 #endif
+#endif
 
 $MAIN {
+  // Dispatch normalization may add padding groups. Return uniformly before
+  // accessing tensors or reaching any workgroup barriers.
+  if (workgroup_idx >= uniforms.batch_size * uniforms.num_heads * uniforms.num_dv_tiles) {
+    return;
+  }
+
+#if use_prefill_shader
+#if subgroup_min_size
+  let leader = subgroupElect();
+#if use_subgroup_id
+  let slot = subgroup_index;
+  let count = subgroup_count;
+#else
+  // Allocate dense slots once per workgroup, without the subgroup_id feature.
+  var slot_plus_one = 0u;
+  if (leader) {
+    slot_plus_one = atomicAdd(&prefill_next_slot, 1u) + 1u;
+  }
+  let slot = subgroupMax(slot_plus_one) - 1u;
+  workgroupBarrier();
+  if (local_idx == 0u) {
+    prefill_subgroups = atomicLoad(&prefill_next_slot);
+  }
+  let count = workgroupUniformLoad(&prefill_subgroups);
+#endif
+  // With the requested size of 32, this count proves every subgroup is full.
+  if (count == PREFILL_SG_COUNT) {
+    prefill_state_subgroup(local_idx, workgroup_idx, slot, leader);
+  } else {
+    prefill_state_shared(local_idx, workgroup_idx);
+  }
+#else
+  prefill_state_shared(local_idx, workgroup_idx);
+#endif
+#else
   // Identify which (batch, head, dv_tile) this workgroup handles
   let bh = workgroup_idx / uniforms.num_dv_tiles;
   let dv_tile_idx = workgroup_idx % uniforms.num_dv_tiles;
@@ -101,9 +153,9 @@ $MAIN {
     for (var j = 0u; j < TILE_V; j++) {
       if (dv_start + j < uniforms.head_dim_v) {
 #if initial_state_in_present_state
-        state[j] = vtype(present_state[state_base + j]);
+        state[j] = vtype(present_state.getByOffset(state_base + j));
 #else
-        state[j] = vtype(initial_state[state_base + j]);
+        state[j] = vtype(initial_state.getByOffset(state_base + j));
 #endif
       }
     }
@@ -117,18 +169,18 @@ $MAIN {
     if (dk_idx < uniforms.head_dim_k) {
       let k_head_idx = head_idx / uniforms.kv_per_k_head;
       let k_idx = bt_offset * packed_dk_k + k_head_idx * uniforms.head_dim_k + dk_idx;
-      k_val = f32(key[k_idx]);
+      k_val = f32(key.getByOffset(k_idx));
     }
 
     // Step 1: Apply decay (for gated and gated_delta modes)
 #if update_rule == UPDATE_GATED || update_rule == UPDATE_GATED_DELTA
     // Apply exponential decay: S *= exp(decay)
 #if decay_broadcast_dk
-    let exp_g = exp(f32(decay[bt_offset * uniforms.num_heads + head_idx]));
+    let exp_g = exp(f32(decay.getByOffset(bt_offset * uniforms.num_heads + head_idx)));
 #else
     var exp_g: f32 = 1.0;
     if (dk_idx < uniforms.head_dim_k) {
-      exp_g = exp(f32(decay[bt_offset * packed_dk_kv + head_idx * uniforms.head_dim_k + dk_idx]));
+      exp_g = exp(f32(decay.getByOffset(bt_offset * packed_dk_kv + head_idx * uniforms.head_dim_k + dk_idx)));
     }
 #endif
     for (var j = 0u; j < TILE_V; j++) {
@@ -152,7 +204,7 @@ $MAIN {
     }
     var q0_val: f32 = 0.0;
     if (dk_idx < uniforms.head_dim_k) {
-      q0_val = f32(query[bt_offset * packed_dk_q + q_head_0 * uniforms.head_dim_k + dk_idx]);
+      q0_val = f32(query.getByOffset(bt_offset * packed_dk_q + q_head_0 * uniforms.head_dim_k + dk_idx));
     }
 
     // Fused reduction: compute retrieved = S^T@k, pre_output = S^T@q_0,
@@ -186,12 +238,12 @@ $MAIN {
         preout_sum += sg_preout[sg * TILE_V + j];
         kq_dot += sg_kq[sg];
       }
-      let beta_val = f32(beta[beta_base]);
+      let beta_val = f32(beta.getByOffset(beta_base));
       if (dv_start + j < uniforms.head_dim_v) {
-        let v_val = vtype(value[v_base + j]);
+        let v_val = vtype(value.getByOffset(v_base + j));
         let delta_j = beta_val * (v_val - retrieved_sum);
         broadcast_buf[j] = delta_j;
-        output[bt_offset * packed_dv_out + out_head_0 * uniforms.head_dim_v + dv_start + j] = otype((preout_sum + delta_j * kq_dot) * uniforms.scale);
+        output.setByOffset(bt_offset * packed_dv_out + out_head_0 * uniforms.head_dim_v + dv_start + j, otype((preout_sum + delta_j * kq_dot) * uniforms.scale));
       } else {
         broadcast_buf[j] = vtype(0.0);
       }
@@ -219,16 +271,16 @@ $MAIN {
     let v_base = bt_offset * packed_dv + head_idx * uniforms.head_dim_v + dv_start;
     let beta_base = bt_offset * uniforms.num_heads + head_idx;
     if (dk_idx == 0u) {
-      let beta_val = f32(beta[beta_base]);
+      let beta_val = f32(beta.getByOffset(beta_base));
       let kq_dot = red_kq[0];
       for (var j = 0u; j < TILE_V; j++) {
         if (dv_start + j < uniforms.head_dim_v) {
           let retrieved = red_retrieved[j * workgroup_size_x];
           let pre_out = red_preout[j * workgroup_size_x];
-          let v_val = vtype(value[v_base + j]);
+          let v_val = vtype(value.getByOffset(v_base + j));
           let delta_j = beta_val * (v_val - retrieved);
           broadcast_buf[j] = delta_j;
-          output[bt_offset * packed_dv_out + out_head_0 * uniforms.head_dim_v + dv_start + j] = otype((pre_out + delta_j * kq_dot) * uniforms.scale);
+          output.setByOffset(bt_offset * packed_dv_out + out_head_0 * uniforms.head_dim_v + dv_start + j, otype((pre_out + delta_j * kq_dot) * uniforms.scale));
         } else {
           broadcast_buf[j] = vtype(0.0);
         }
@@ -249,7 +301,7 @@ $MAIN {
       let q_head_g = head_idx * uniforms.heads_per_group + qg;
       var qg_val: f32 = 0.0;
       if (dk_idx < uniforms.head_dim_k) {
-        qg_val = f32(query[bt_offset * packed_dk_q + q_head_g * uniforms.head_dim_k + dk_idx]);
+        qg_val = f32(query.getByOffset(bt_offset * packed_dk_q + q_head_g * uniforms.head_dim_k + dk_idx));
       }
 #if subgroup_min_size
       // Subgroup reduction of state*qg
@@ -268,7 +320,7 @@ $MAIN {
           preout_sum += sg_preout[sg * TILE_V + j];
         }
         if (dv_start + j < uniforms.head_dim_v) {
-          output[bt_offset * packed_dv_out + q_head_g * uniforms.head_dim_v + dv_start + j] = otype(preout_sum * uniforms.scale);
+          output.setByOffset(bt_offset * packed_dv_out + q_head_g * uniforms.head_dim_v + dv_start + j, otype(preout_sum * uniforms.scale));
         }
       }
 #else
@@ -287,7 +339,7 @@ $MAIN {
       if (dk_idx == 0u) {
         for (var j = 0u; j < TILE_V; j++) {
           if (dv_start + j < uniforms.head_dim_v) {
-            output[bt_offset * packed_dv_out + q_head_g * uniforms.head_dim_v + dv_start + j] = otype(red_preout[j * workgroup_size_x] * uniforms.scale);
+            output.setByOffset(bt_offset * packed_dv_out + q_head_g * uniforms.head_dim_v + dv_start + j, otype(red_preout[j * workgroup_size_x] * uniforms.scale));
           }
         }
       }
@@ -300,7 +352,7 @@ $MAIN {
     let v_base = bt_offset * packed_dv + head_idx * uniforms.head_dim_v + dv_start;
     for (var j = 0u; j < TILE_V; j++) {
       if (dv_start + j < uniforms.head_dim_v) {
-        state[j] += k_val * vtype(value[v_base + j]);
+        state[j] += k_val * vtype(value.getByOffset(v_base + j));
       }
     }
 
@@ -311,7 +363,7 @@ $MAIN {
         let q_head_idx = head_idx * uniforms.heads_per_group + qg;
         var q_val_g: f32 = 0.0;
         if (dk_idx < uniforms.head_dim_k) {
-          q_val_g = f32(query[bt_offset * packed_dk_q + q_head_idx * uniforms.head_dim_k + dk_idx]);
+          q_val_g = f32(query.getByOffset(bt_offset * packed_dk_q + q_head_idx * uniforms.head_dim_k + dk_idx));
         }
 #if subgroup_min_size
         for (var j = 0u; j < TILE_V; j++) {
@@ -329,7 +381,7 @@ $MAIN {
           }
           let out_base = bt_offset * packed_dv_out + q_head_idx * uniforms.head_dim_v + dv_start;
           if (dv_start + j < uniforms.head_dim_v) {
-            output[out_base + j] = otype(preout_sum * uniforms.scale);
+            output.setByOffset(out_base + j, otype(preout_sum * uniforms.scale));
           }
         }
 #else
@@ -349,7 +401,7 @@ $MAIN {
           let out_base = bt_offset * packed_dv_out + q_head_idx * uniforms.head_dim_v + dv_start;
           for (var j = 0u; j < TILE_V; j++) {
             if (dv_start + j < uniforms.head_dim_v) {
-              output[out_base + j] = otype(reduction_buf[j * workgroup_size_x] * uniforms.scale);
+              output.setByOffset(out_base + j, otype(reduction_buf[j * workgroup_size_x] * uniforms.scale));
             }
           }
         }
@@ -361,7 +413,7 @@ $MAIN {
       let q_head_inv = head_idx * uniforms.q_num_heads / uniforms.num_heads;
       var q_val_inv: f32 = 0.0;
       if (dk_idx < uniforms.head_dim_k) {
-        q_val_inv = f32(query[bt_offset * packed_dk_q + q_head_inv * uniforms.head_dim_k + dk_idx]);
+        q_val_inv = f32(query.getByOffset(bt_offset * packed_dk_q + q_head_inv * uniforms.head_dim_k + dk_idx));
       }
 #if subgroup_min_size
       for (var j = 0u; j < TILE_V; j++) {
@@ -379,7 +431,7 @@ $MAIN {
         }
         let out_base = bt_offset * packed_dv_out + head_idx * uniforms.head_dim_v + dv_start;
         if (dv_start + j < uniforms.head_dim_v) {
-          output[out_base + j] = otype(preout_sum * uniforms.scale);
+          output.setByOffset(out_base + j, otype(preout_sum * uniforms.scale));
         }
       }
 #else
@@ -399,7 +451,7 @@ $MAIN {
         let out_base = bt_offset * packed_dv_out + head_idx * uniforms.head_dim_v + dv_start;
         for (var j = 0u; j < TILE_V; j++) {
           if (dv_start + j < uniforms.head_dim_v) {
-            output[out_base + j] = otype(reduction_buf[j * workgroup_size_x] * uniforms.scale);
+            output.setByOffset(out_base + j, otype(reduction_buf[j * workgroup_size_x] * uniforms.scale));
           }
         }
       }
@@ -414,8 +466,9 @@ $MAIN {
     let state_base = ((batch_idx * uniforms.num_heads + head_idx) * uniforms.head_dim_k + dk_idx) * uniforms.head_dim_v + dv_start;
     for (var j = 0u; j < TILE_V; j++) {
       if (dv_start + j < uniforms.head_dim_v) {
-        present_state[state_base + j] = otype(state[j]);
+        present_state.setByOffset(state_base + j, otype(state[j]));
       }
     }
   }
+#endif
 } // MAIN

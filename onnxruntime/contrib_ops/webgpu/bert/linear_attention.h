@@ -26,6 +26,26 @@ enum class LinearAttentionUpdateRule {
 
 LinearAttentionUpdateRule ParseUpdateRule(const std::string& rule_str);
 
+// Compute scalar decay and k.q once per token/head for the prefill kernel.
+class LinearAttentionPrepareProgram final : public Program<LinearAttentionPrepareProgram> {
+ public:
+  explicit LinearAttentionPrepareProgram(uint32_t head_dim_k, bool use_subgroups = true)
+      : Program{"LinearAttentionPrepare"}, head_dim_k_{head_dim_k}, use_subgroups_{use_subgroups} {}
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
+      {"workgroup_count", ProgramUniformVariableDataType::Uint32},
+      {"num_heads", ProgramUniformVariableDataType::Uint32},
+      {"q_num_heads", ProgramUniformVariableDataType::Uint32},
+      {"n_k_heads", ProgramUniformVariableDataType::Uint32},
+      {"kv_per_k_head", ProgramUniformVariableDataType::Uint32});
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override;
+
+ private:
+  uint32_t head_dim_k_;
+  bool use_subgroups_;
+};
+
 // WebGPU program for the fused linear attention kernel.
 // Each workgroup processes one (batch, head, dv_tile) combination.
 // Threads within a workgroup (one per dk row) cooperate on reductions.
@@ -34,7 +54,7 @@ class LinearAttentionProgram final : public Program<LinearAttentionProgram> {
   LinearAttentionProgram(LinearAttentionUpdateRule update_rule, bool has_initial_state,
                          bool initial_state_in_present_state,
                          bool has_decay, bool has_beta, bool decay_broadcast_dk, int tile_v, int components,
-                         int subgroup_min_size)
+                         int subgroup_min_size, bool use_prefill_shader)
       : Program{"LinearAttention"},
         update_rule_(update_rule),
         has_initial_state_(has_initial_state),
@@ -44,7 +64,8 @@ class LinearAttentionProgram final : public Program<LinearAttentionProgram> {
         decay_broadcast_dk_(decay_broadcast_dk),
         tile_v_(tile_v),
         components_(components),
-        subgroup_min_size_(subgroup_min_size) {}
+        subgroup_min_size_(subgroup_min_size),
+        use_prefill_shader_(use_prefill_shader) {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
@@ -71,6 +92,7 @@ class LinearAttentionProgram final : public Program<LinearAttentionProgram> {
   int tile_v_;
   int components_;
   int subgroup_min_size_;
+  bool use_prefill_shader_;
 };
 
 // Kernel for LinearAttention
