@@ -792,6 +792,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   xqa_inputs.k_quant_type = k_quant_type_;
   xqa_inputs.v_quant_type = v_quant_type_;
 
+#if USE_FLASH_ATTENTION
   // Single-token decode shapes the split decode kernel handles (group_query_attention_split_decode.h).
   // It runs on the Flash path, replacing PrepareQKV and the Flash split-KV kernels.
   const bool split_decode_shape_ok =
@@ -809,7 +810,6 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
        (!parameters.rotary_interleaved && parameters.rotary_dim == parameters.head_size));
   // When opted in, these shapes take the split decode kernel in place of XQA, cuDNN SDPA and the Flash
   // fast-decode kernel, provided Flash can run and the dispatch policy permits it in this phase.
-#if USE_FLASH_ATTENTION
   const bool prefer_split_decode = split_decode_shape_ok &&
                                    IsGQABackendPermitted(execution_phase, GQAReachableBackend::Flash) &&
                                    IsGQAFlashEligibleSeqFree<T>(device_prop,
