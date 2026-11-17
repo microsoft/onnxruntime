@@ -12,16 +12,14 @@ Abstract:
 
     This module implements routines to compute the logistic function.
 
-    This implementation uses the same polynomial coefficients and algorithm as
-    found in Eigen. Our usage requires building platform specific versions of
-    the algorithm to target different instruction sets. The implementation below
-    targets the base instruction set (typically SSE2) while assembly
-    implementations target newer instruction sets (such as FMA3).
+    The generic kernel uses a bounded exponential to preserve the negative tail.
+    Platform-specific kernels may use different approximations.
 
 --*/
 
 #include "mlasi.h"
 #include "elementwise_constants.h"
+#include "exp.h"
 
 //
 // Bundles the floating point constants for use by kernels written in assembly.
@@ -71,71 +69,45 @@ Return Value:
 
 --*/
 {
+    const auto Zero = MlasZeroFloat32x4();
+    const auto One = MlasBroadcastFloat32x4(1.0f);
+    const auto SignBit = MlasBroadcastFloat32x4(-0.0f);
+    const auto Compute = [&](MLAS_FLOAT32X4 Value) {
+        const auto Exp = MlasComputeExpVector(MlasOrFloat32x4(Value, SignBit));
+
+        // Compute the smaller ratio to avoid negative-tail cancellation and premature
+        // positive saturation from rounding 1 + exp(-x).
+        const auto Ratio = MlasDivideFloat32x4(Exp, MlasAddFloat32x4(One, Exp));
+        return MlasBlendFloat32x4(Ratio, MlasSubtractFloat32x4(One, Ratio),
+                                 MlasGreaterThanFloat32x4(Value, Zero));
+    };
+
+    while (N >= 16) {
+        const auto Result0 = Compute(MlasLoadFloat32x4(Input));
+        const auto Result1 = Compute(MlasLoadFloat32x4(Input + 4));
+        const auto Result2 = Compute(MlasLoadFloat32x4(Input + 8));
+        const auto Result3 = Compute(MlasLoadFloat32x4(Input + 12));
+        MlasStoreFloat32x4(Output, Result0);
+        MlasStoreFloat32x4(Output + 4, Result1);
+        MlasStoreFloat32x4(Output + 8, Result2);
+        MlasStoreFloat32x4(Output + 12, Result3);
+        Input += 16;
+        Output += 16;
+        N -= 16;
+    }
+
     while (N >= 4) {
-
-        MLAS_FLOAT32X4 Value = MlasLoadFloat32x4(Input);
-
-        Value = MlasMaximumFloat32x4(MlasBroadcastFloat32x4(MlasLogisticConstants.LowerRange), Value);
-        Value = MlasMinimumFloat32x4(MlasBroadcastFloat32x4(MlasLogisticConstants.UpperRange), Value);
-
-        MLAS_FLOAT32X4 ValueSquared = MlasMultiplyFloat32x4(Value, Value);
-
-        MLAS_FLOAT32X4 p;
-        p = MlasMultiplyAddFloat32x4(ValueSquared, MlasBroadcastFloat32x4(MlasLogisticConstants.alpha_9),
-            MlasBroadcastFloat32x4(MlasLogisticConstants.alpha_7));
-        p = MlasMultiplyAddFloat32x4(p, ValueSquared, MlasBroadcastFloat32x4(MlasLogisticConstants.alpha_5));
-        p = MlasMultiplyAddFloat32x4(p, ValueSquared, MlasBroadcastFloat32x4(MlasLogisticConstants.alpha_3));
-        p = MlasMultiplyAddFloat32x4(p, ValueSquared, MlasBroadcastFloat32x4(MlasLogisticConstants.alpha_1));
-        p = MlasMultiplyFloat32x4(p, Value);
-
-        MLAS_FLOAT32X4 q;
-        q = MlasMultiplyAddFloat32x4(ValueSquared, MlasBroadcastFloat32x4(MlasLogisticConstants.beta_10),
-            MlasBroadcastFloat32x4(MlasLogisticConstants.beta_8));
-        q = MlasMultiplyAddFloat32x4(q, ValueSquared, MlasBroadcastFloat32x4(MlasLogisticConstants.beta_6));
-        q = MlasMultiplyAddFloat32x4(q, ValueSquared, MlasBroadcastFloat32x4(MlasLogisticConstants.beta_4));
-        q = MlasMultiplyAddFloat32x4(q, ValueSquared, MlasBroadcastFloat32x4(MlasLogisticConstants.beta_2));
-        q = MlasMultiplyAddFloat32x4(q, ValueSquared, MlasBroadcastFloat32x4(MlasLogisticConstants.beta_0));
-
-        MlasStoreFloat32x4(Output, MlasClampFloat32x4(
-            MlasAddFloat32x4(MlasDivideFloat32x4(p, q), MlasBroadcastFloat32x4(0.5f)),
-            0.0f,
-            1.0f));
-
+        MlasStoreFloat32x4(Output, Compute(MlasLoadFloat32x4(Input)));
         Input += 4;
         Output += 4;
         N -= 4;
     }
 
     while (N > 0) {
-
-        float Value = *Input++;
-
-        // This odd two-step process exists to ensure an input value of NaN carries through
-        // without modification because "std::min" and "std::max" return unreliable results
-        // when NaNs are involved, and it's clear from the test's reference outputs that
-        // they want a NaN on output whenever the input is a NaN.
-        float v_tmp;
-        v_tmp = (Value < MlasLogisticConstants.LowerRange) ? MlasLogisticConstants.LowerRange : Value;
-        Value = (v_tmp > MlasLogisticConstants.UpperRange) ? MlasLogisticConstants.UpperRange : v_tmp;
-
-        float ValueSquared = Value * Value;
-
-        float p;
-        p = ValueSquared * MlasLogisticConstants.alpha_9 + MlasLogisticConstants.alpha_7;
-        p = p * ValueSquared + MlasLogisticConstants.alpha_5;
-        p = p * ValueSquared + MlasLogisticConstants.alpha_3;
-        p = p * ValueSquared + MlasLogisticConstants.alpha_1;
-        p = p * Value;
-
-        float q;
-        q = ValueSquared * MlasLogisticConstants.beta_10 + MlasLogisticConstants.beta_8;
-        q = q * ValueSquared + MlasLogisticConstants.beta_6;
-        q = q * ValueSquared + MlasLogisticConstants.beta_4;
-        q = q * ValueSquared + MlasLogisticConstants.beta_2;
-        q = q * ValueSquared + MlasLogisticConstants.beta_0;
-
-        *Output++ = std::clamp((p / q) + 0.5f, 0.0f, 1.0f);
-
+        const float Value = *Input++;
+        const float Exp = std::exp(-std::abs(Value));
+        const float Ratio = Exp / (1.0f + Exp);
+        *Output++ = Value > 0.0f ? 1.0f - Ratio : Ratio;
         N -= 1;
     }
 }
