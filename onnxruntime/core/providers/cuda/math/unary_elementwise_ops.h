@@ -128,6 +128,13 @@ class Sinh final : public UnaryElementwise {
 };
 
 template <typename T>
+class Cosh final : public UnaryElementwise {
+ public:
+  Cosh(const OpKernelInfo& info) : UnaryElementwise(info) {}
+  Status ComputeInternal(OpKernelContext* context) const override;
+};
+
+template <typename T>
 class Cos final : public UnaryElementwise {
  public:
   Cos(const OpKernelInfo& info) : UnaryElementwise(info) {}

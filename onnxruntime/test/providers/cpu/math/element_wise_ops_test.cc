@@ -4332,6 +4332,41 @@ TEST(MathOpTest, Cosh) {
   TrigFloatTest<::coshf>(test, {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f});
 }
 
+TEST(MathOpTest, CoshDouble) {
+  OpTester test("Cosh", 9);
+  TrigDoubleTest<::cosh>(test, {1.1, -1.1, 2.2, -2.2});
+}
+
+TEST(MathOpTest, CoshFloat16) {
+  if (DefaultCudaExecutionProvider().get() != nullptr) {  // MLFloat16 type not supported on CPU
+    OpTester test("Cosh", 9);
+    TrigFloat16Test<::coshf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+  }
+}
+
+TEST(MathOpTest, Cosh_Opset22) {
+  OpTester test("Cosh", 22);
+  TrigFloatTest<::coshf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+}
+
+#ifdef USE_CUDA
+TEST(MathOpTest, Cosh_BFloat16_Opset22_CUDA) {
+  if (!HasCudaEnvironment(530)) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+
+  OpTester test("Cosh", 22);
+  std::vector<int64_t> dims{4};
+  test.AddInput<BFloat16>("input", dims, MakeBFloat16({1.1f, -1.1f, 2.2f, -2.2f}));
+  test.AddOutput<BFloat16>("output", dims, MakeBFloat16({std::cosh(1.1f), std::cosh(-1.1f), std::cosh(2.2f), std::cosh(-2.2f)}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
+
 TEST(MathOpTest, Asinh) {
   OpTester test("Asinh", 9);
   TrigFloatTest<::asinhf>(test, {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f});
