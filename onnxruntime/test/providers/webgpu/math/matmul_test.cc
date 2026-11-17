@@ -384,9 +384,13 @@ class WebGpuMatMulGemvTest : public ::testing::Test {
         }
       }
     };
+    // Exclude FP16 subgroup-matrix kernels while testing automatic GEMV selection.
+    ConfigOptions provider_options;
+    ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation, "1"));
     WebGpuExecutionProviderTestOptions options{};
     options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::Gemv;
-    auto ep = force_gemv ? WebGpuExecutionProviderWithTestOptions(options) : DefaultWebGpuExecutionProvider();
+    auto ep = force_gemv ? WebGpuExecutionProviderWithTestOptions(options)
+                         : WebGpuExecutionProviderWithOptions(provider_options);
     ASSERT_NE(ep, nullptr);
 
     auto y_dims = a_dims;
@@ -424,6 +428,16 @@ TEST_F(WebGpuMatMulGemvTest, AutomaticSelection) {
   for (int64_t m = 1; m <= 8; ++m) {
     Run({m, 2049}, 2049, 48, true);
   }
+}
+
+TEST_F(WebGpuMatMulGemvTest, DecodeSmallOutput) {
+  for (int64_t m = 1; m <= 8; ++m) {
+    Run({m, 1024}, 1024, 16, true);
+  }
+  Run({1, 1, 1024}, 1024, 16, true);
+  Run({2, 2, 1024}, 1024, 16, true);
+  Run({3, 1025}, 1025, 16, true);
+  Run({1, 1023}, 1023, 16, false);
 }
 
 TEST_F(WebGpuMatMulGemvTest, GuardFallbacks) {
