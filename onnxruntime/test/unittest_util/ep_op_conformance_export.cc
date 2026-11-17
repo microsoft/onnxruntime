@@ -2,6 +2,18 @@
 
 #include "test/unittest_util/base_tester.h"
 
+#if defined(ORT_NO_EXCEPTIONS)
+
+namespace onnxruntime::test {
+
+void BaseTester::ExportEpOpConformanceCase(const Model&, const std::unordered_map<std::string, OrtValue>&) {
+  ORT_THROW("EP op conformance export requires C++ exceptions");
+}
+
+}  // namespace onnxruntime::test
+
+#else
+
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -142,7 +154,7 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
     }
   }
 
-  std::vector<std::pair<std::string, std::string>> files;
+  std::vector<std::pair<std::string, std::string> > files;
   auto input_files = ep_op_conformance::Json::array();
   auto output_files = ep_op_conformance::Json::array();
   auto comparisons = ep_op_conformance::Json::object();
@@ -238,5 +250,7 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
 }
 
 }  // namespace onnxruntime::test
+
+#endif
 
 #endif

@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,35 @@ from create_cases_from_json import (
     validate_fields,
     verify_generated,
 )
+
+
+class BuildConfigurationTest(unittest.TestCase):
+    @unittest.skipUnless((ROOT.parents[2] / "cmake/CMakeLists.txt").is_file(), "Parent build is not in the source kit")
+    def test_parent_runner_requires_exceptions(self):
+        cmake = shutil.which("cmake")
+        if cmake is None:
+            self.skipTest("CMake is required for the parent-build configuration check")
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.run(
+                [
+                    cmake,
+                    "-S",
+                    str(ROOT.parents[2] / "cmake"),
+                    "-B",
+                    str(Path(temporary) / "build"),
+                    "-Donnxruntime_BUILD_EP_OP_CONFORMANCE_TESTS=ON",
+                    "-Donnxruntime_BUILD_SHARED_LIB=ON",
+                    "-Donnxruntime_MINIMAL_BUILD=OFF",
+                    "-Donnxruntime_EXTENDED_MINIMAL_BUILD=OFF",
+                    "-Donnxruntime_DISABLE_EXCEPTIONS=ON",
+                    "-Donnxruntime_ENABLE_PYTHON=OFF",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires C++ exceptions", result.stdout + result.stderr)
 
 
 class DefinitionFieldsTest(unittest.TestCase):

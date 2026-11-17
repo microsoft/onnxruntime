@@ -586,6 +586,10 @@ if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TESTS)
     message(FATAL_ERROR "The EP op conformance runner loads ONNX models; "
                         "minimal runtimes without ONNX model loading are not supported")
   endif()
+  if(onnxruntime_DISABLE_EXCEPTIONS)
+    message(FATAL_ERROR "The EP op conformance runner requires C++ exceptions; "
+                        "set onnxruntime_DISABLE_EXCEPTIONS=OFF")
+  endif()
   if(CMAKE_CROSSCOMPILING OR ANDROID OR IOS)
     message(FATAL_ERROR "EP op conformance main-build integration is not yet supported for "
                         "cross-compilation, Android, or iOS")

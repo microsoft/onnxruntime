@@ -128,6 +128,70 @@ class PilotTest(unittest.TestCase):
         report = self.replay(1, self.scalar)
         self.assertEqual(report["results"][0]["phase"], "execution_or_comparison")
 
+    def test_multiple_outputs_match_by_name_and_all_are_checked(self):
+        document = json.loads((self.scalar / "case.json").read_text(encoding="utf-8"))
+        node = onnx.helper.make_node(
+            "Split", ["X"], ["first", "second"], name=document["required_nodes"][0], axis=0, split=[1, 2]
+        )
+        graph = onnx.helper.make_graph(
+            [node],
+            "multiple_outputs",
+            [onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [3])],
+            [
+                onnx.helper.make_tensor_value_info("first", onnx.TensorProto.FLOAT, [1]),
+                onnx.helper.make_tensor_value_info("second", onnx.TensorProto.FLOAT, [2]),
+            ],
+        )
+        model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 11)], ir_version=10)
+        onnx.save_model(model, self.scalar / document["model"])
+        for filename, name, values in (
+            ("input.pb", "X", [2, 4, 6]),
+            ("first.pb", "first", [2]),
+        ):
+            onnx.save_tensor(
+                numpy_helper.from_array(np.asarray(values, dtype=np.float32), name), self.scalar / filename
+            )
+        comparison = {name: {"atol": 0, "rtol": 0, "nan_equal": False} for name in ("first", "second")}
+        for output_paths in (["first.pb", "second.pb"], ["second.pb", "first.pb"]):
+            with self.subTest(output_paths=output_paths):
+                self.manifest(datasets=[{"inputs": ["input.pb"], "outputs": output_paths}], comparison=comparison)
+                for values, expected_code in (([4, 6], 0), ([4, 7], 1)):
+                    onnx.save_tensor(
+                        numpy_helper.from_array(np.asarray(values, dtype=np.float32), "second"),
+                        self.scalar / "second.pb",
+                    )
+                    report = self.replay(expected_code, self.scalar)
+                    if expected_code:
+                        self.assertEqual(report["results"][0]["phase"], "execution_or_comparison")
+                    else:
+                        self.assertEqual(report["passed"], 1)
+
+    def test_report_write_failure_is_error(self):
+        profile = self.root / "profile.json"
+        profile.write_text(json.dumps(self.profile), encoding="utf-8")
+        result = subprocess.run(
+            [
+                str(SETTINGS.runner),
+                "--runtime",
+                str(SETTINGS.runtime),
+                "--profile",
+                str(profile),
+                "--cases",
+                str(self.cases),
+                "--report",
+                str(self.root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        report = json.loads(result.stderr)
+        self.assertEqual(report["status"], "ERROR")
+        self.assertIn("Cannot write", report["error"])
+        self.assertEqual(report["passed"], 3)
+        self.assertTrue(all(case["status"] == "PASS" for case in report["results"]))
+
     def test_wrong_shape_fails(self):
         path = self.scalar / "test_data_set_0/output_0.pb"
         tensor = onnx.load_tensor(path)
@@ -372,6 +436,13 @@ class PilotTest(unittest.TestCase):
         self.plugin()
         self.profile["device_index"] = 100000
         self.assertIn("device is unavailable", self.replay(2)["error"])
+
+    def test_plugin_cannot_select_preexisting_provider(self):
+        self.plugin()
+        self.profile["ep_name"] = "CPUExecutionProvider"
+        report = self.replay(2, self.scalar)
+        self.assertIn("Requested plugin device is unavailable", report["error"])
+        self.assertEqual(report["results"], [])
 
     def test_cpp_export_plugin_replay(self):
         self.plugin()

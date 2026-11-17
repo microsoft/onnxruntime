@@ -442,6 +442,8 @@ target-local. Configuration errors distinguish this runner's contract from integ
 
 - Static-only runtimes are incompatible with this runner's dynamic loading, and minimal runtimes lack its required
   ONNX model loading. Emscripten requires a separate WebAssembly host rather than the native-library loader.
+- The parent-build runner requires C++ exceptions (`onnxruntime_DISABLE_EXCEPTIONS=OFF`). Export and its test target
+  are unavailable in exception-disabled unit-test builds.
 - Cross-compilation and Android/iOS deployment are not yet supported or validated;
   their rejection is a current integration limit, not an inherent restriction of the portable case contract.
 

@@ -110,11 +110,16 @@ struct Target {
         library = profile_path.parent_path() / library;
       }
 
+      std::set<const OrtEpDevice*> existing_devices;
+      for (const auto& device : env.GetEpDevices()) {
+        existing_devices.insert(device);
+      }
+
       env.RegisterExecutionProviderLibrary(profile.at("registration_name").get<std::string>().c_str(),
                                            fs::absolute(library).c_str());
       std::vector<Ort::ConstEpDevice> matching;
       for (const auto& device : env.GetEpDevices()) {
-        if (ep_name == device.EpName()) {
+        if (!existing_devices.count(device) && ep_name == device.EpName()) {
           matching.push_back(device);
         }
       }
@@ -353,6 +358,7 @@ int main(int argc, char** argv) {
     std::cout << report.dump(2) << '\n';
     return failures || !passes ? 1 : 0;
   } catch (const std::exception& error) {
+    report["status"] = "ERROR";
     report["error"] = error.what();
     std::cerr << report.dump(2) << '\n';
     if (!report_path.empty()) {

@@ -1664,7 +1664,7 @@ block()
     DEPENDS ${onnxruntime_provider_test_deps}
   )
 
-  if(NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_REDUCED_OPS_BUILD)
+  if(NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_REDUCED_OPS_BUILD AND NOT onnxruntime_DISABLE_EXCEPTIONS)
     AddTest(
       TARGET onnxruntime_ep_op_conformance_export_test
       SOURCES ${TEST_SRC_DIR}/providers/cpu/ep_op_conformance_export_test.cc ${onnxruntime_unittest_main_src}
