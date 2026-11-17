@@ -288,6 +288,18 @@ __device__ __inline__ half _Sin(half a) {
 }
 
 template <typename T>
+__device__ __inline__ T _Tan(T a);
+
+template <>
+__device__ __inline__ float _Tan(float a) { return tanf(a); }
+
+template <>
+__device__ __inline__ double _Tan(double a) { return tan(a); }
+
+template <>
+__device__ __inline__ half _Tan(half a) { return half(tanf((float)a)); }
+
+template <typename T>
 __device__ __inline__ T _Exp(T a);
 
 template <>
@@ -494,6 +506,9 @@ __device__ __inline__ BFloat16 _Cos(BFloat16 a) { return cosf(static_cast<float>
 
 template <>
 __device__ __inline__ BFloat16 _Sin(BFloat16 a) { return sinf(static_cast<float>(a)); }
+
+template <>
+__device__ __inline__ BFloat16 _Tan(BFloat16 a) { return tanf(static_cast<float>(a)); }
 
 template <>
 __device__ __inline__ BFloat16 _Tanh(BFloat16 a) { return tanhf(static_cast<float>(a)); }

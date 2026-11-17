@@ -261,8 +261,10 @@ UNARY_OP_VERSIONED_HFD(Round, 11, 21)
 UNARY_OP_HFD(Round, 22)
 UNARY_OP_VERSIONED_HFD(Cos, 7, 21)
 UNARY_OP_VERSIONED_HFD(Sin, 7, 21)
+UNARY_OP_VERSIONED_HFD(Tan, 7, 21)
 UNARY_OP_HFDX(Cos, 22)
 UNARY_OP_HFDX(Sin, 22)
+UNARY_OP_HFDX(Tan, 22)
 
 }  // namespace cuda
 }  // namespace onnxruntime

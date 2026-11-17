@@ -4229,6 +4229,41 @@ TEST(MathOpTest, Tan) {
   TrigFloatTest<::tanf>(test, {-100.0f, -50.0f, 0.0f, 50.0f, 100.0f});
 }
 
+TEST(MathOpTest, TanDouble) {
+  OpTester test("Tan");
+  TrigDoubleTest<::tan>(test, {1.1, -1.1, 2.2, -2.2});
+}
+
+TEST(MathOpTest, TanFloat16) {
+  if (DefaultCudaExecutionProvider().get() != nullptr) {  // MLFloat16 type not supported on CPU
+    OpTester test("Tan");
+    TrigFloat16Test<::tanf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+  }
+}
+
+TEST(MathOpTest, Tan_Opset22) {
+  OpTester test("Tan", 22);
+  TrigFloatTest<::tanf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+}
+
+#ifdef USE_CUDA
+TEST(MathOpTest, Tan_BFloat16_Opset22_CUDA) {
+  if (!HasCudaEnvironment(530)) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+
+  OpTester test("Tan", 22);
+  std::vector<int64_t> dims{4};
+  test.AddInput<BFloat16>("input", dims, MakeBFloat16({1.1f, -1.1f, 2.2f, -2.2f}));
+  test.AddOutput<BFloat16>("output", dims, MakeBFloat16({std::tan(1.1f), std::tan(-1.1f), std::tan(2.2f), std::tan(-2.2f)}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
+
 TEST(MathOpTest, Asin) {
   OpTester test("Asin");
   float abs_error =
