@@ -269,7 +269,8 @@ static void CreateOutput(OpKernelContext& context,
 
     int64_t out_offset = output_idx * num_cols;
 
-    for (int64_t row = 0; row < num_rows; ++row) {
+    // Empty slices still have indices and counts, but no output elements to address.
+    for (int64_t row = 0; num_cols > 0 && row < num_rows; ++row) {
       // copy num_cols items from entries to output
       if (std::is_same<T, std::string>::value) {
         std::copy(item, item + onnxruntime::narrow<size_t>(num_cols), &Y_data[onnxruntime::narrow<size_t>(out_offset)]);
