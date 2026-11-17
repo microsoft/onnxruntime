@@ -406,5 +406,71 @@ TEST(Unique, EmptyInput) {
   test.Run();
 }
 
+template <typename T>
+void RunUniqueEmptyAxisSlicesTest(int opset_version = 11) {
+  for (bool sorted : {false, true}) {
+    for (int64_t axis : {int64_t{0}, int64_t{1}, int64_t{-2}}) {
+      const bool first_axis = axis == 0;
+      const std::vector<int64_t> X_dims = first_axis ? std::vector<int64_t>{2, 0, 3}
+                                                     : std::vector<int64_t>{2, 3, 0};
+      const std::vector<int64_t> Y_dims = first_axis ? std::vector<int64_t>{1, 0, 3}
+                                                     : std::vector<int64_t>{2, 1, 0};
+      const int64_t num_slices = first_axis ? 2 : 3;
+      SCOPED_TRACE(MakeString("axis=", axis, ", sorted=", sorted));
+      RunUniqueTest<T>(X_dims, {}, &axis, sorted, Y_dims, {}, {1}, {0},
+                       {num_slices}, std::vector<int64_t>(static_cast<size_t>(num_slices), 0),
+                       {1}, {num_slices}, opset_version);
+    }
+
+    constexpr int64_t axis = 1;
+    RunUniqueTest<T>({0, 2, 3}, {}, &axis, sorted, {0, 1, 3}, {}, {1}, {0}, {2}, {0, 0}, {1}, {2},
+                     opset_version);
+  }
+}
+
+TEST(Unique, EmptyAxisSlices) {
+  RunUniqueEmptyAxisSlicesTest<float>();
+  RunUniqueEmptyAxisSlicesTest<double>();
+  RunUniqueEmptyAxisSlicesTest<int64_t>();
+  RunUniqueEmptyAxisSlicesTest<int8_t>();
+  RunUniqueEmptyAxisSlicesTest<std::string>();
+  RunUniqueEmptyAxisSlicesTest<BFloat16>(28);
+}
+
+TEST(Unique, EmptyAxisSlicesOptionalOutputs) {
+  for (bool sorted : {false, true}) {
+    for (int outputs = 0; outputs < 7; ++outputs) {
+      SCOPED_TRACE(MakeString("outputs=", outputs, ", sorted=", sorted));
+      OpTester test("Unique", 11);
+      test.AddAttribute("axis", int64_t{1});
+      test.AddAttribute("sorted", static_cast<int64_t>(sorted));
+      test.AddInput<int64_t>("X", {2, 3, 0}, {});
+      test.AddOutput<int64_t>("Y", {2, 1, 0}, {});
+      if (outputs & 1) {
+        test.AddOutput<int64_t>("indices", {1}, {0});
+      } else {
+        test.AddOptionalOutputEdge<int64_t>();
+      }
+      if (outputs & 2) {
+        test.AddOutput<int64_t>("inverse_indices", {3}, {0, 0, 0});
+      } else {
+        test.AddOptionalOutputEdge<int64_t>();
+      }
+      if (outputs & 4) {
+        test.AddOutput<int64_t>("counts", {1}, {3});
+      }
+      test.Run();
+    }
+  }
+}
+
+TEST(Unique, EmptyInputHasNoSlices) {
+  for (bool sorted : {false, true}) {
+    RunUniqueTest<int64_t>({2, 0, 3}, {}, nullptr, sorted, {0}, {}, {0}, {}, {0}, {}, {0}, {});
+    constexpr int64_t axis = 1;
+    RunUniqueTest<int64_t>({2, 0, 3}, {}, &axis, sorted, {2, 0, 3}, {}, {0}, {}, {0}, {}, {0}, {});
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime
