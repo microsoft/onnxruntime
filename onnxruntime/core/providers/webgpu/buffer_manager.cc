@@ -170,12 +170,21 @@ class BucketCacheManager : public IBufferCacheManager {
 
     size_t SpareDemand(bool active) const {
       const auto recent_peak = RecentPeak(active);
-      // A run cannot reuse more spares than it acquires. Carried live inputs
-      // still contribute to peak, but must not become a second spare working set
-      // after a size change (e.g. two inputs plus two replacements need two spares).
-      const auto acquired = std::max({retained_acquisitions, window_acquisitions,
-                                      active ? acquisitions : size_t{0}});
-      return recent_peak > unavailable ? std::min(recent_peak - unavailable, acquired) : 0;
+      if (recent_peak <= unavailable) {
+        return 0;
+      }
+      const auto spare = recent_peak - unavailable;
+      // Keep the full working set while this size is still acquired. At request
+      // reset, both input and output buffers return; the next prefill and decode
+      // need both sets again. An active run may acquire more buffers later.
+      if (active || acquisitions != 0) {
+        return spare;
+      }
+      // A completed run that stopped acquiring this size may have carried inputs
+      // from an older size class. Bound that idle reservation without duplicating
+      // its entire former live working set after those inputs return.
+      const auto acquired = std::max(retained_acquisitions, window_acquisitions);
+      return std::min(spare, acquired);
     }
 
     void AdvanceWindow() {
@@ -226,8 +235,12 @@ class BucketCacheManager : public IBufferCacheManager {
     auto& demand = session->demand[capacity];
     ++demand.unavailable;
     if (session->active) {
+      const bool first_acquisition = demand.acquisitions == 0;
       ++demand.acquisitions;
       demand.peak = std::max(demand.peak, demand.unavailable);
+      if (first_acquisition) {
+        TrimUnusedNeighbor(*session, capacity);
+      }
     }
   }
 
@@ -286,6 +299,7 @@ class BucketCacheManager : public IBufferCacheManager {
         // Failure is not evidence that this session's previous demand decreased.
         demand.retained_peak = std::max(demand.retained_peak, demand.peak);
         demand.retained_acquisitions = std::max(demand.retained_acquisitions, demand.acquisitions);
+        demand.acquisitions = std::max(demand.retained_acquisitions, demand.window_acquisitions);
       }
     }
     session.active = false;
@@ -318,6 +332,31 @@ class BucketCacheManager : public IBufferCacheManager {
   void OnRefresh(GraphCaptureState /*graph_capture_state*/) override {}
 
  private:
+  void TrimUnusedNeighbor(const SessionDemandState& borrower, size_t capacity) {
+    for (const auto& [other_capacity, demand] : borrower.demand) {
+      const auto smaller = std::min(capacity, other_capacity);
+      const auto larger = std::max(capacity, other_capacity);
+      if (other_capacity == capacity || larger - smaller > smaller / 4 ||
+          demand.unavailable != 0 || demand.acquisitions != 0) {
+        continue;
+      }
+      auto bucket = buckets_.find(other_capacity);
+      if (bucket == buckets_.end() || bucket->second.empty()) {
+        continue;
+      }
+      // Reusing a neighboring size is evidence of a size change. Reduce only
+      // this borrower's unused reservation before another prefill raises the
+      // peak; other active or paused sessions retain their complete demand.
+      size_t keep = 0;
+      for (const auto& [recording, session] : sessions_) {
+        if (auto it = session->demand.find(other_capacity); it != session->demand.end()) {
+          keep += it->second.SpareDemand(session.get() != &borrower && session->active);
+        }
+      }
+      TrimBucket(bucket->second, keep);
+    }
+  }
+
   std::shared_ptr<SessionDemandState> Retire(WGPUBuffer buffer) {
     auto it = borrowed_.find(buffer);
     if (it == borrowed_.end()) {

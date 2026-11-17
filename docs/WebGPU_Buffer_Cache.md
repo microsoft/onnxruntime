@@ -33,14 +33,24 @@ automatically. No bucket table configuration is required.
   waits for ordinary maintenance. A session stores retained and window peaks
   rather than a history array per run.
 - Shared spare demand sums each session's retained, window and active-run maximum
-  after subtracting its outstanding buffers, bounded by its recent maximum
-  acquisition count. For example, two carried inputs plus two acquired outputs
-  have a simultaneous peak of four, but need at most two spares for the next run.
-  This avoids reserving four old-size spares when those inputs and outputs later
-  return after a size change. Other sessions' reservations still contribute to
-  the sum. Acquisition follows the current borrower, regardless of the recording
-  used to release the buffer. Free buffers have no session owner and can serve
-  any compatible request.
+  after subtracting its outstanding buffers. Preserve this full working set while
+  the session's run is active or its latest run acquired that capacity: after a
+  request resets, prefill and first decode may need both the former input and
+  output sets again. Once a completed run stops acquiring that capacity, bound
+  its contribution by the recent maximum acquisition count. For example, two
+  carried inputs plus two acquired outputs have a simultaneous peak of four.
+  Keep all four when the request resets, but reserve at most two after a run
+  changes size and stops acquiring the old capacity. Other sessions' reservations
+  still contribute to the sum. Acquisition follows the current borrower,
+  regardless of the recording used to release the buffer. Free buffers have no
+  session owner and can serve any compatible request.
+- The first acquisition of a capacity in a run also reduces that session's
+  unused reservation in neighboring size classes (within 25% of the smaller
+  capacity) to the acquisition bound. This avoids carrying an entire larger
+  working set into a smaller request's prefill. Other active and paused
+  sessions keep their own reservations, including buffers they may acquire
+  later in a run. Only the affected cached buckets are inspected; ordinary
+  whole-pool maintenance still follows the global 16-run window.
 - Pauses between runs do not age retained demand, so a chat can reuse its working
   set after a long gap. Session destruction removes its contribution immediately.
   Allocations outside tracked runs share the spare pool without reserving extra

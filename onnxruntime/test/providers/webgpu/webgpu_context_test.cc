@@ -2128,6 +2128,84 @@ TEST_F(WebGpuBucketCacheTest, LateReturnAfterActiveSessionRemovalDoesNotRetainSp
   EXPECT_NE(replacement.Get(), live.Get());
 }
 
+TEST_F(WebGpuBucketCacheTest, RequestResetRetainsBothInputAndOutputWorkingSets) {
+  manager_->OnRunStart(recording_);
+  std::array<wgpu::Buffer, 2> inputs{Create(1537), Create(1537)};
+  manager_->OnRunEnd(recording_, true);
+  manager_->OnRunStart(recording_);
+  std::array<wgpu::Buffer, 2> outputs{Create(1537), Create(1537)};
+  manager_->OnRunEnd(recording_, true);
+  const std::array<wgpu::Buffer, 4> pinned{inputs[0], inputs[1], outputs[0], outputs[1]};
+  for (auto& buffer : inputs) {
+    manager_->Release(buffer.MoveToCHandle());
+  }
+  for (auto& buffer : outputs) {
+    manager_->Release(buffer.MoveToCHandle());
+  }
+  // Prefill borrows one set. First decode needs another while its inputs are
+  // still live, even though each previous run acquired only two buffers.
+  manager_->OnRunStart(recording_);
+  inputs = {Create(1537), Create(1537)};
+  manager_->OnRunEnd(recording_, true);
+  manager_->OnRunStart(recording_);
+  outputs = {Create(1537), Create(1537)};
+  for (const auto& buffer : {inputs[0], inputs[1], outputs[0], outputs[1]}) {
+    EXPECT_TRUE(std::any_of(pinned.begin(), pinned.end(),
+                            [&](const auto& original) { return original.Get() == buffer.Get(); }));
+  }
+  manager_->OnRunEnd(recording_, true);
+  for (auto& buffer : inputs) {
+    manager_->Release(buffer.MoveToCHandle());
+  }
+  for (auto& buffer : outputs) {
+    manager_->Release(buffer.MoveToCHandle());
+  }
+}
+
+TEST_F(WebGpuBucketCacheTest, SizeChangeTrimsOnlyBorrowersUnusedNeighborReservation) {
+  manager_->OnRunStart(recording_);
+  std::array<wgpu::Buffer, 2> inputs{Create(1537), Create(1537)};
+  manager_->OnRunEnd(recording_, true);
+  manager_->OnRunStart(recording_);
+  std::array<wgpu::Buffer, 2> outputs{Create(1537), Create(1537)};
+  manager_->OnRunEnd(recording_, true);
+  webgpu::CommandRecordingState slow;
+  manager_->OnRunStart(slow);
+  std::array<wgpu::Buffer, 3> other;
+  for (auto& buffer : other) {
+    buffer = wgpu::Buffer::Acquire(manager_->Create(slow, 1537, kUsage));
+  }
+  manager_->OnRunEnd(slow, true);
+  for (const auto& buffer : {inputs[0], inputs[1], outputs[0], outputs[1], other[0], other[1], other[2]}) {
+    manager_->Release(wgpu::Buffer{buffer}.MoveToCHandle());
+  }
+  const auto was_original = [&](WGPUBuffer buffer) {
+    for (const auto& original : {inputs[0], inputs[1], outputs[0], outputs[1], other[0], other[1], other[2]}) {
+      if (original.Get() == buffer) {
+        return true;
+      }
+    }
+    return false;
+  };
+  // The slow run has not acquired anything yet, but can still need three
+  // buffers later. Only the fast borrower's extra pair may be reduced.
+  manager_->OnRunStart(slow);
+  manager_->OnRunStart(recording_);
+  auto larger = Create(1800);
+  webgpu::CommandRecordingState observer;
+  std::array<wgpu::Buffer, 6> borrowed;
+  for (size_t i = 0; i < borrowed.size(); ++i) {
+    borrowed[i] = wgpu::Buffer::Acquire(manager_->Create(observer, 1537, kUsage));
+    EXPECT_EQ(was_original(borrowed[i].Get()), i < 5);
+  }
+  manager_->OnRunEnd(recording_, true);
+  manager_->OnRunEnd(slow, true);
+  manager_->Release(larger.MoveToCHandle());
+  for (auto& buffer : borrowed) {
+    manager_->Release(buffer.MoveToCHandle());
+  }
+}
+
 TEST_F(WebGpuBucketCacheTest, LateInputsDoNotDuplicateSpareDemandOrEvictAnotherSessionsWorkingSet) {
   manager_->OnRunStart(recording_);
   std::array<wgpu::Buffer, 2> inputs{Create(1537), Create(1537)};
