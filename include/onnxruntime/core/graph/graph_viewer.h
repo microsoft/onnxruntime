@@ -37,6 +37,13 @@ class GraphViewer {
   */
   explicit GraphViewer(const Graph& graph, const IndexedSubGraph& filter_info);
 
+  /**
+  Construct a filtered view, reusing an unfiltered viewer's topological orders.
+  The graph must not have changed since parent_viewer was constructed. Construct a new parent viewer after
+  graph mutations, including changes to node priorities. The orders are copied, so parent_viewer need not outlive this view.
+  */
+  explicit GraphViewer(const GraphViewer& parent_viewer, const IndexedSubGraph& filter_info);
+
   /** Gets the Graph name. */
   const std::string& Name() const noexcept;
 
@@ -206,7 +213,7 @@ class GraphViewer {
 
  private:
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(GraphViewer);
-  GraphViewer(const Graph& graph, const IndexedSubGraph* filter_info);
+  GraphViewer(const Graph& graph, const IndexedSubGraph* filter_info, const GraphViewer* parent_viewer = nullptr);
 
   const Graph* graph_;
   ConstGraphNodes graph_nodes_;

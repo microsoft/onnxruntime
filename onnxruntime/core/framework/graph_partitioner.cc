@@ -1232,10 +1232,13 @@ static Status PartitionOnnxFormatModelImpl(Graph& graph, FuncManager& func_mgr,
       std::vector<IExecutionProvider::FusedNodeAndGraph> nodes_and_viewers;
       nodes_and_viewers.reserve(nodes_to_compile.size());
 
+      // All graph mutations precede this batch; finalizing fusion happens after Compile.
+      // Keep the orders local to this batch rather than caching them across graph mutations or EPs.
+      const GraphViewer parent_viewer{graph};
       for (size_t j = 0, end = nodes_to_compile.size(); j < end; j++) {
         auto* node = nodes_to_compile[j];
         const auto& cur_capability = *capabilities_to_compile[j];
-        auto graph_viewer = std::make_unique<GraphViewer>(graph, *cur_capability.sub_graph);
+        auto graph_viewer = std::make_unique<GraphViewer>(parent_viewer, *cur_capability.sub_graph);
 
         if (disable_model_compile && graph_viewer_has_non_compiled_node(*graph_viewer)) {
           return ORT_MAKE_STATUS(ONNXRUNTIME, MODEL_REQUIRES_COMPILATION, "User disabled EP compilation but EP '",
