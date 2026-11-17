@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
+
 #include "core/providers/webgpu/nn/conv.h"
 #include "core/providers/webgpu/nn/conv2d_mm.h"
 #include "core/providers/webgpu/nn/conv3d_naive.h"
@@ -14,6 +16,20 @@
 
 namespace onnxruntime {
 namespace webgpu {
+
+namespace {
+
+bool IsPointwiseConv3D(const ConvAttributes& attrs, const TensorShape& kernel_shape) {
+  // Empty attribute vectors use the Conv defaults. With unit strides and a unit
+  // kernel, VALID/SAME_UPPER/SAME_LOWER also resolve to zero padding.
+  return attrs.group == 1 && kernel_shape.NumDimensions() == 5 &&
+         kernel_shape[2] == 1 && kernel_shape[3] == 1 && kernel_shape[4] == 1 &&
+         std::all_of(attrs.strides.begin(), attrs.strides.end(), [](int64_t v) { return v == 1; }) &&
+         std::all_of(attrs.dilations.begin(), attrs.dilations.end(), [](int64_t v) { return v == 1; }) &&
+         std::all_of(attrs.pads.begin(), attrs.pads.end(), [](int64_t v) { return v == 0; });
+}
+
+}  // namespace
 
 Status TransposeKernel(ComputeContext& context, const Tensor* kernel, const TensorShape& kernel_shape, Tensor* transposed_kernel, const InlinedVector<size_t>& perm) {
   // Transpose weights
@@ -101,7 +117,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   const bool has_bias = bias != nullptr;
   TensorShape input_shape = input->Shape();
   ORT_ENFORCE(kernel != nullptr, "Conv kernel tensor is required.");
-  // Prepacked kernels are stored permuted; recover the logical OIHW shape.
+  // Prepacked kernels are stored permuted; recover the logical Conv weight shape.
   TensorShape kernel_shape = kernel->Shape();
   switch (kernel_layout_) {
     case KernelLayout::OIHW:
@@ -111,6 +127,9 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       break;
     case KernelLayout::OHWI:
       kernel_shape = TensorShape(TensorShapeVector{kernel_shape[0], kernel_shape[3], kernel_shape[1], kernel_shape[2]});
+      break;
+    case KernelLayout::IO:
+      kernel_shape = TensorShape({kernel_shape[1], kernel_shape[0], 1, 1, 1});
       break;
   }
   std::vector<uint32_t> pads;
@@ -128,11 +147,41 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   if (rank > 5) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Only Conv1d, Conv2d, and Conv3d are supported.");
   } else if (rank == 5) {
-    // Conv3D - use naive per-element shader (matching JS implementation)
     if (conv_attrs_.group != 1) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "Conv3D does not support grouped convolution (group=", conv_attrs_.group, ").");
     }
+    if (IsPointwiseConv3D(conv_attrs_, kernel_shape)) {
+      const auto input_channels = kernel_shape[1];
+      const auto spatial_size = is_channels_last ? input_shape.Slice(1, 4).Size()
+                                                 : input_shape.SizeFromDimension(2);
+      Tensor transposed_kernel;
+      const Tensor* matmul_kernel = kernel;
+      if constexpr (is_channels_last) {
+        if (kernel_layout_ != KernelLayout::IO) {
+          ORT_RETURN_IF_ERROR(TransposeKernel(context, kernel, {output_channels, input_channels},
+                                              &transposed_kernel, {1, 0}));
+          matmul_kernel = &transposed_kernel;
+        }
+      }
+      // NCDHW keeps batch as a broadcast MatMul dimension: flattening it with
+      // spatial positions would interleave channels from different images.
+      Tensor matmul_a = is_channels_last
+                            ? CreateTensorView(*input, {batch, spatial_size, input_channels})
+                            : CreateTensorView(*matmul_kernel, {1, output_channels, input_channels});
+      Tensor matmul_b = is_channels_last
+                            ? CreateTensorView(*matmul_kernel, {input_channels, output_channels})
+                            : CreateTensorView(*input, {batch, input_channels, spatial_size});
+      std::vector<const Tensor*> matmul_inputs{&matmul_a, &matmul_b};
+      if (has_bias) {
+        matmul_inputs.push_back(bias);
+      }
+      const bool matmul_b_is_constant = is_channels_last && prepacked_kernel_ != nullptr;
+      return matmul_compute_dispatcher_.Compute(context, activation_, matmul_inputs, output,
+                                                is_channels_last, matmul_b_is_constant);
+    }
+
+    ORT_ENFORCE(kernel_layout_ == KernelLayout::OIHW, "Conv3D fallback requires untransposed weights.");
     const auto output_size = static_cast<uint32_t>(output_shape.Size());
     const auto kernel_depth = static_cast<uint32_t>(kernel_shape[2]);
     const auto kernel_height = static_cast<uint32_t>(kernel_shape[3]);
@@ -360,6 +409,21 @@ Status Conv<is_channels_last, is_fused>::PrePackInternal(ComputeContextBase& con
 
   const auto& kernel_shape = tensor.Shape();
   const auto& dims = kernel_shape.GetDims();
+
+  if (dims.size() == 5) {
+    if constexpr (is_channels_last) {
+      // Use exactly the runtime predicate: the naive Conv3D fallback cannot read IO.
+      if (IsPointwiseConv3D(conv_attrs_, kernel_shape)) {
+        Tensor weights = CreateTensorView(tensor, {dims[0], dims[1]});
+        prepacked_kernel_ = std::make_unique<Tensor>(tensor.DataType(), TensorShape{dims[1], dims[0]}, alloc);
+        const InlinedVector<size_t> perm{1, 0};
+        ORT_RETURN_IF_ERROR(Transpose::DoTranspose(context, perm, weights, *prepacked_kernel_));
+        kernel_layout_ = KernelLayout::IO;
+        is_packed = true;
+      }
+    }
+    return Status::OK();
+  }
 
   // Conv kernels must be 4D: [O, I, H, W]
   if (dims.size() != 4) {

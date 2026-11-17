@@ -108,6 +108,8 @@ class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::Co
         weight_shape = TensorShape(
             TensorShapeVector{weight_shape[0], weight_shape[3], weight_shape[1], weight_shape[2]});
         break;
+      case KernelLayout::IO:
+        return Status::OK();
     }
     if (!CanApplySubgroupMatrixConv(context, is_channels_last, weight_shape,
                                     narrow<uint32_t>(conv_attrs.group), weight->DataType())) {

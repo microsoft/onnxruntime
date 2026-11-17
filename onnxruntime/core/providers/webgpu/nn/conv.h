@@ -26,6 +26,7 @@ enum class KernelLayout {
   OIHW,  // No prepacked tensor -- the kernel is read straight from input 1.
   HWIO,  // Consumed by grouped conv, the 1x1/same_size MatMul path and Conv2dMM.
   OHWI,  // Consumed by the Im2ColMatMul path only.
+  IO,    // Rank-2 [Cin, Cout], consumed by channels-last pointwise Conv3D only.
 };
 
 template <bool is_channels_last, bool is_fused>
