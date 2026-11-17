@@ -75,9 +75,11 @@ Return Value:
     const auto Compute = [&](MLAS_FLOAT32X4 Value) {
         const auto Exp = MlasComputeExpVector(MlasOrFloat32x4(Value, SignBit));
 
-        // For x <= 0, exp(x)/(1+exp(x)) avoids cancellation; exp(-|x|) cannot overflow.
-        const auto Numerator = MlasBlendFloat32x4(Exp, One, MlasGreaterThanFloat32x4(Value, Zero));
-        return MlasDivideFloat32x4(Numerator, MlasAddFloat32x4(One, Exp));
+        // Compute the smaller ratio to avoid negative-tail cancellation and premature
+        // positive saturation from rounding 1 + exp(-x).
+        const auto Ratio = MlasDivideFloat32x4(Exp, MlasAddFloat32x4(One, Exp));
+        return MlasBlendFloat32x4(Ratio, MlasSubtractFloat32x4(One, Ratio),
+                                 MlasGreaterThanFloat32x4(Value, Zero));
     };
 
     while (N >= 16) {
@@ -104,7 +106,8 @@ Return Value:
     while (N > 0) {
         const float Value = *Input++;
         const float Exp = std::exp(-std::abs(Value));
-        *Output++ = (Value > 0.0f ? 1.0f : Exp) / (1.0f + Exp);
+        const float Ratio = Exp / (1.0f + Exp);
+        *Output++ = Value > 0.0f ? 1.0f - Ratio : Ratio;
         N -= 1;
     }
 }

@@ -147,7 +147,8 @@ class TestTensorQuantOverridesOption(unittest.TestCase):
 
         self.assertEqual(sig_out_zp.int32_data[0], self.default_zp_scales["SIG_OUT"][0])
         self.assertEqual(sig_out_zp.data_type, self.default_act_qtype)
-        self.assertEqual(sig_out_sc.float_data[0], self.default_zp_scales["SIG_OUT"][1])
+        # Calibrated Sigmoid/Conv scales can vary with FP32 kernel rounding.
+        np.testing.assert_allclose(sig_out_sc.float_data[0], self.default_zp_scales["SIG_OUT"][1], rtol=1e-6, atol=0)
 
         self.assertEqual(wgt_zp.int32_data[0], self.default_zp_scales["WGT"][0])
         self.assertEqual(wgt_zp.data_type, self.default_wgt_qtype)
@@ -156,11 +157,11 @@ class TestTensorQuantOverridesOption(unittest.TestCase):
         self.assertEqual(bias_zp.int32_data[0], self.default_zp_scales["BIAS"][0])
         self.assertEqual(bias_zp.data_type, self.default_bias_qtype)
         np_array = onnx.numpy_helper.to_array(bias_sc)
-        self.assertEqual(np_array[0], self.default_zp_scales["BIAS"][1])
+        np.testing.assert_allclose(np_array[0], self.default_zp_scales["BIAS"][1], rtol=1e-6, atol=0)
 
         self.assertEqual(out_zp.int32_data[0], self.default_zp_scales["OUT"][0])
         self.assertEqual(out_zp.data_type, self.default_act_qtype)
-        self.assertEqual(out_sc.float_data[0], self.default_zp_scales["OUT"][1])
+        np.testing.assert_allclose(out_sc.float_data[0], self.default_zp_scales["OUT"][1], rtol=1e-6, atol=0)
 
     def test_qdq_default_per_channel(self):
         """
@@ -190,7 +191,7 @@ class TestTensorQuantOverridesOption(unittest.TestCase):
 
         self.assertEqual(sig_out_zp.int32_data[0], self.default_zp_scales["SIG_OUT"][0])
         self.assertEqual(sig_out_zp.data_type, self.default_act_qtype)
-        self.assertEqual(sig_out_sc.float_data[0], self.default_zp_scales["SIG_OUT"][1])
+        np.testing.assert_allclose(sig_out_sc.float_data[0], self.default_zp_scales["SIG_OUT"][1], rtol=1e-6, atol=0)
 
         self.assertEqual(wgt_zp.data_type, self.default_wgt_qtype_per_channel)
         for index, zp in enumerate(self.default_zp_scales_per_channel["WGT"][0]):
@@ -207,12 +208,11 @@ class TestTensorQuantOverridesOption(unittest.TestCase):
 
         num_bias_scales = len(self.default_zp_scales_per_channel["BIAS"][1])
         actual_bias_scales = struct.unpack(f"<{num_bias_scales}f", bias_sc.raw_data)
-        for index, scale in enumerate(self.default_zp_scales_per_channel["BIAS"][1]):
-            self.assertEqual(actual_bias_scales[index], scale)
+        np.testing.assert_allclose(actual_bias_scales, self.default_zp_scales_per_channel["BIAS"][1], rtol=1e-6, atol=0)
 
         self.assertEqual(out_zp.int32_data[0], self.default_zp_scales["OUT"][0])
         self.assertEqual(out_zp.data_type, self.default_act_qtype)
-        self.assertEqual(out_sc.float_data[0], self.default_zp_scales["OUT"][1])
+        np.testing.assert_allclose(out_sc.float_data[0], self.default_zp_scales["OUT"][1], rtol=1e-6, atol=0)
 
     def test_qdq_overrides1(self):
         """

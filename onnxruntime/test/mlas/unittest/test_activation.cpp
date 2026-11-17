@@ -299,7 +299,7 @@ TEST_P(MlasLogisticTest, RelativeAccuracy) {
       -87.0f, -80.0f, -40.0f, -20.0f, std::nextafter(-18.0f, -19.0f),
       -18.0f, std::nextafter(-18.0f, -17.0f), -17.0516262054f,
       -17.0502529144f, -17.0403594971f, -17.0335273743f, -16.0f,
-      -10.0f, -4.0f, -1.0f, -0.0f, 0.0f, 1.0f, 4.0f, 18.0f, 40.0f, 87.0f};
+      -10.0f, -4.0f, -1.0f, -0.0f, 0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 17.0f, 18.0f, 40.0f, 87.0f};
   constexpr size_t counts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65};
   MatrixGuardBuffer<float> input_buffer;
   MatrixGuardBuffer<float> output_buffer;
@@ -331,8 +331,10 @@ TEST_P(MlasLogisticTest, SpecialValues) {
   const float infinity = std::numeric_limits<float>::infinity();
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const float maximum = std::numeric_limits<float>::max();
-  const float values[] = {nan, -nan, -infinity, -maximum, -104.0f, -0.0f, 0.0f, 104.0f, maximum, infinity};
-  const float expected[] = {nan, nan, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 1.0f, 1.0f, 1.0f};
+  const float values[] = {nan, -nan, -infinity, -maximum, -104.0f, -0.0f, 0.0f, 6.0f, 17.0f, 18.0f, 104.0f, maximum, infinity};
+  const float expected[] = {
+      nan, nan, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f,
+      static_cast<float>(1.0 / (1.0 + std::exp(-6.0))), std::nextafter(1.0f, 0.0f), 1.0f, 1.0f, 1.0f, 1.0f};
   float output[_countof(values)];
   for (size_t count : {size_t{1}, _countof(values)}) {
     for (size_t offset = 0; offset < _countof(values); offset += count) {

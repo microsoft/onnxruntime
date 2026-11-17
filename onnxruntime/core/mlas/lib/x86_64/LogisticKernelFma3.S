@@ -52,9 +52,10 @@ Abstract:
         vmulps  ymm0,ymm0,ymm2
         vfmadd213ps ymm1,ymm0,ymm2
         vmulps  ymm1,ymm1,ymm3
-        vblendvps ymm0,ymm7,ymm1,ymm5            # numerator: x < 0 ? exp(x) : 1
-        vaddps  ymm1,ymm1,ymm7                   # denominator: 1 + exp(-abs(x))
-        vdivps  ymm0,ymm0,ymm1
+        vaddps  ymm0,ymm1,ymm7                   # denominator: 1 + exp(-abs(x))
+        vdivps  ymm1,ymm1,ymm0
+        vsubps  ymm0,ymm7,ymm1
+        vblendvps ymm0,ymm0,ymm1,ymm5
         .endm
 
 /*++
