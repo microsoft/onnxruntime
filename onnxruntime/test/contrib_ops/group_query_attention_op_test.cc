@@ -3287,6 +3287,68 @@ TEST(GroupQueryAttentionTest, GroupedFlashAttention_SinkBoundsAccumulator_CPU) {
   CheckGroupedFlashAccumulator<MLFloat16>(0.0f);
 }
 
+// Where the scale goes in the Q*K' GEMM. A magnifying scale must not overflow a query element whose scaled dots are
+// finite (all-zero keys make every score exactly zero), and a shrinking one must not leave an unscaled dot of 2^128
+// whose scaled value is finite. One-row blocks (group 1) use an unpacked GEMM on x64; larger groups, and all groups
+// elsewhere, a packed one that takes the scale as alpha, which overflows on the second case like the other paths.
+TEST(GroupQueryAttentionTest, GroupedFlashAttention_QkScaleOverflow_CPU) {
+  constexpr int head_size = 8;
+  auto run = [](int group_size, int total_length, float scale, float q0, float k0, float v0) {
+    const int num_heads = group_size;
+    std::vector<float> query(static_cast<size_t>(num_heads) * head_size, 0.0f);
+    for (int h = 0; h < num_heads; ++h) query[static_cast<size_t>(h) * head_size] = q0;
+    std::vector<float> key(static_cast<size_t>(total_length) * head_size, 0.0f);
+    key[0] = k0;
+    std::vector<float> value(key.size(), v0);
+    value[0] = 1.0f;
+    std::vector<float> output(query.size(), 0.0f);
+    const std::vector<int32_t> total_lengths{total_length};
+    const std::vector<int32_t> causal_offsets{total_length - 1};
+
+    contrib::GroupedFlashAttentionArgs<float> args;
+    args.batch_size = 1;
+    args.sequence_length = 1;
+    args.num_heads = num_heads;
+    args.kv_num_heads = 1;
+    args.head_size = args.v_head_size = head_size;
+    args.query = query.data();
+    args.q_head_stride = args.q_seq_stride = head_size;
+    args.q_batch_stride = query.size();
+    args.key = key.data();
+    args.value = value.data();
+    args.k_row_stride = args.v_row_stride = head_size;
+    args.k_head_stride = args.v_head_stride = args.k_batch_stride = args.v_batch_stride = key.size();
+    args.output = output.data();
+    args.o_head_stride = head_size;
+    args.o_seq_stride = args.o_batch_stride = output.size();
+    args.total_lengths = total_lengths.data();
+    args.causal_offsets = causal_offsets.data();
+    args.scale = scale;
+    EXPECT_STATUS_OK(contrib::RunGroupedFlashAttention(args, std::make_shared<CPUAllocator>(), nullptr));
+    return output;
+  };
+
+  for (int total_length : {2, 300}) {
+    for (int group_size : {1, 3}) {
+      SCOPED_TRACE(testing::Message() << "scale 2, group=" << group_size << " total_length=" << total_length);
+      const std::vector<float> output = run(group_size, total_length, 2.0f, 2e38f, 0.0f, 1.0f);
+      for (size_t i = 0; i < output.size(); ++i) {
+        ASSERT_NEAR(output[i], 1.0f, 1e-6f) << "element " << i;
+      }
+    }
+#if defined(MLAS_TARGET_AMD64)
+    // The operator's default scale, 1/sqrt(head_size). The first row's score is about 1.2e38 and every other one is
+    // zero, so the output is the first row of V.
+    SCOPED_TRACE(testing::Message() << "default scale, group=1 total_length=" << total_length);
+    const std::vector<float> output = run(1, total_length, 1.0f / std::sqrt(static_cast<float>(head_size)),
+                                          std::ldexp(1.0f, 126), 4.0f, 0.0f);
+    for (size_t i = 0; i < output.size(); ++i) {
+      ASSERT_NEAR(output[i], i == 0 ? 1.0f : 0.0f, 1e-6f) << "element " << i;
+    }
+#endif
+  }
+}
+
 // The short ungrouped GEMV fallback must stay bounded too, including its KV-split path with fewer heads than threads.
 TEST(GroupQueryAttentionTest, UngroupedDecodeLargeFiniteValues_CPU) {
   ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", std::string("0")}}};

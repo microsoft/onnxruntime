@@ -157,7 +157,12 @@ class GroupedAttention {
   // instead of converting it to fp32 for SGEMM.
   GroupedAttention(const GroupedFlashAttentionArgs<T>& args, const WorkPlan& plan, bool pack_k, bool pack_v,
                    bool half_cache)
-      : args_(args), plan_(plan), pack_k_(pack_k), pack_v_(pack_v), half_cache_(half_cache) {}
+      : args_(args),
+        plan_(plan),
+        pack_k_(pack_k),
+        pack_v_(pack_v),
+        half_cache_(half_cache),
+        prescale_q_(!pack_k && !half_cache && std::abs(args.scale) <= 1.0f) {}
 
   // Cached rows [Low(High(b, s)), High(b, s)) are visible to query token s of batch entry b. Both bounds are
   // non-decreasing in s.
@@ -220,8 +225,7 @@ class GroupedAttention {
         LoadRows(q, args_.q_head_stride, group, head_size, w.q + offset);
       }
     }
-    if (!pack_k_ && !half_cache_) {
-      // The unpacked Q*K' GEMM takes alpha = 1, so a one-row block reaches MLAS's single-row kernel.
+    if (prescale_q_) {
       const size_t q_count = static_cast<size_t>(rows) * head_size;
       for (size_t i = 0; i < q_count; ++i) w.q[i] *= args_.scale;
     }
@@ -283,9 +287,14 @@ class GroupedAttention {
           MlasGemm(CblasNoTrans, static_cast<size_t>(sub_rows), static_cast<size_t>(n), head_size, args_.scale, q,
                    head_size, w.packed_k, 0.0f, w.scores, static_cast<size_t>(n), nullptr, args_.mlas_config);
         } else {
+          // alpha = 1 keeps a one-row block on MLAS's single-row kernel, so the scale goes into the query or the scores.
           MlasGemm(CblasNoTrans, CblasTrans, static_cast<size_t>(sub_rows), static_cast<size_t>(n), head_size,
                    1.0f, q, head_size, w.k, head_size, 0.0f, w.scores, static_cast<size_t>(n), nullptr,
                    args_.mlas_config);
+          if (!prescale_q_) {
+            const size_t score_count = static_cast<size_t>(sub_rows) * static_cast<size_t>(n);
+            for (size_t j = 0; j < score_count; ++j) w.scores[j] *= args_.scale;
+          }
         }
 
         for (std::ptrdiff_t i = 0; i < sub_rows; ++i) {
@@ -428,6 +437,10 @@ class GroupedAttention {
   const bool pack_k_;
   const bool pack_v_;
   const bool half_cache_;
+  // Where the unpacked fp32 Q*K' GEMM applies the scale. A shrinking scale goes into the query (head_size multiplies
+  // per row), where it can't overflow a finite element; a magnifying one goes into the finished dots, which then only
+  // overflow where the scaled dot would too. Either order alone overflows on some inputs whose scaled dots are finite.
+  const bool prescale_q_;
 };
 
 // Scratch sizes are rounded up to whole cache lines so every buffer keeps the allocator's alignment, which the packed

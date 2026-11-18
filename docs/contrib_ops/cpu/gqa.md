@@ -490,7 +490,7 @@ The non-quantized path (`ApplyAttentionGrouped` in `gqa_attention_base.h`, kerne
 New K/V rows are first appended to the present cache (parallel over batch × kv_heads). Then, per task:
 
 1. A task owns one (batch, KV head) pair, a block of query tokens and a chunk of the cache. Its rows are the (token, head) pairs of all `num_heads / kv_num_heads` query heads that read this KV head, so the group's heads form the GEMM M dimension.
-2. The cache is walked in tiles of 128 rows. Each tile is copied (FP32) or converted (FP16) once into an FP32 scratch tile and, when a GEMM row block has more than one query row, packed once as the GEMM B operand, then used by every GEMM row block (up to 8 blocks of 128 rows) of the task. One-row blocks (decode with `num_heads == kv_num_heads`) skip the packing and fold the scale into the query, so MLAS uses its single-row kernels. A KV head is therefore read once per task, not once per query head.
+2. The cache is walked in tiles of 128 rows. Each tile is copied (FP32) or converted (FP16) once into an FP32 scratch tile and, when a GEMM row block has more than one query row, packed once as the GEMM B operand, then used by every GEMM row block (up to 8 blocks of 128 rows) of the task. One-row blocks (decode with `num_heads == kv_num_heads`) skip the packing so MLAS uses its single-row kernels, which take no alpha: the scale is applied to the query when `|scale| <= 1` and to the finished QK dots otherwise, so applying it can't overflow where the scaled dot is finite. A KV head is therefore read once per task, not once per query head.
    For FP16 caches where `MlasHalfAttnAccelerationSupported()` (ARM64 with FP16 arithmetic), steps of at most 16 query rows (`sequence_length * num_heads / kv_num_heads`, i.e. decode) skip the copy: `MlasHalfAttnQK` and `MlasHalfAttnPV` read each FP16 tile in place, widen it in registers (FCVTL) and accumulate in FP32; on CPUs with FEAT_FHM, `Q*K'` multiplies the FP16 query and key directly with FMLAL, which gives the same FP32 scores. Larger steps convert each tile once, which is faster once enough query rows share it.
 3. **QK GEMM** with the scale as alpha, then per row: softcap, attention bias (with the windowed-cache offsets), and the causal / local-window bounds of that row's token. Tiles outside a block's bounds are skipped.
 4. **Online softmax** in FP32 keeps the maximum `m`, an exponential scale `c`, and scaled sums
@@ -503,6 +503,11 @@ New K/V rows are first appended to the present cache (parallel over batch × kv_
    underflow. Split weights include each split's scale and are normalized before multiplying its
    bounded output. With smooth softmax or `head_sink`, `m` starts at the sink logit; the sink term
    `exp(sink - m) / c` joins the denominator only once, after merging.
+   Scaling probabilities before they multiply V (here and in the FP32 GEMV decode kernel) avoids large
+   unnormalized sums. A probability too small for FP32 (below about `2^-150`, or `2^-126` with denormals
+   flushed to zero) rounds to zero first, so its term is lost even where its product with a huge V would
+   be representable; many such terms can add up to more than the output's rounding error. Final FP32
+   rounding can still overflow to inf for outputs within a few ULPs of the FP32 maximum.
 5. **SV GEMM** accumulates `P × V_tile` into the row accumulators.
 6. **Finalize**: divide by `l`, folding in the smooth-softmax or `head_sink` logit, and write the rows (converted back to FP16 for FP16 outputs). Rows past `query_seqlens` are not written.
 
