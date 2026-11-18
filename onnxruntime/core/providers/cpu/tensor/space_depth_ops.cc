@@ -3,6 +3,7 @@
 
 #include "core/providers/cpu/tensor/space_depth_ops.h"
 #include "core/common/eigen_common_wrapper.h"
+#include "core/platform/threadpool.h"
 #include <array>
 
 namespace onnxruntime {
@@ -106,6 +107,80 @@ static void SpaceDepthOpCpuImpl(const T* input_data, T* output_data,
           .shuffle(permutation);
 }
 
+namespace {
+
+// Writes one DepthToSpace output row: element (w * kBlock + j) is column w of
+// input row j, where consecutive input rows are src_stride elements apart.
+template <typename T, std::ptrdiff_t kBlock>
+void InterleaveRow(const T* src, std::ptrdiff_t src_stride, T* dst, std::ptrdiff_t width) {
+  for (std::ptrdiff_t w = 0; w < width; ++w) {
+    for (std::ptrdiff_t j = 0; j < kBlock; ++j) {
+      dst[w * kBlock + j] = src[j * src_stride + w];
+    }
+  }
+}
+
+template <typename T>
+void InterleaveRow(const T* src, std::ptrdiff_t src_stride, T* dst, std::ptrdiff_t width,
+                   std::ptrdiff_t block) {
+  for (std::ptrdiff_t w = 0; w < width; ++w) {
+    for (std::ptrdiff_t j = 0; j < block; ++j) {
+      dst[w * block + j] = src[j * src_stride + w];
+    }
+  }
+}
+
+// DepthToSpace written as row interleaves. A work item is one (batch, output
+// channel, input row) and writes the `blocksize` output rows built from it, so
+// every load and store walks contiguous memory.
+template <typename T>
+void DepthToSpaceImpl(const T* input, T* output, bool is_dcr, std::ptrdiff_t batch,
+                      std::ptrdiff_t input_depth, std::ptrdiff_t height, std::ptrdiff_t width,
+                      std::ptrdiff_t blocksize, concurrency::ThreadPool* thread_pool) {
+  const std::ptrdiff_t bs = blocksize;
+  const std::ptrdiff_t output_depth = input_depth / (bs * bs);
+  const std::ptrdiff_t plane = height * width;
+  const std::ptrdiff_t output_row = width * bs;
+  // Input channel for output (c, block row i, block column j):
+  //   DCR: (i * bs + j) * output_depth + c
+  //   CRD: c * bs * bs + i * bs + j
+  const std::ptrdiff_t c_stride = (is_dcr ? 1 : bs * bs) * plane;
+  const std::ptrdiff_t i_stride = (is_dcr ? bs * output_depth : bs) * plane;
+  const std::ptrdiff_t j_stride = (is_dcr ? output_depth : 1) * plane;
+
+  const double bytes = static_cast<double>(bs * bs * width) * sizeof(T);
+  const TensorOpCost cost{bytes, bytes, static_cast<double>(bs * bs * width)};
+  concurrency::ThreadPool::TryParallelFor(
+      thread_pool, batch * output_depth * height, cost,
+      [&](std::ptrdiff_t first, std::ptrdiff_t last) {
+        for (std::ptrdiff_t item = first; item < last; ++item) {
+          const std::ptrdiff_t h = item % height;
+          const std::ptrdiff_t nc = item / height;  // n * output_depth + c
+          const std::ptrdiff_t n = nc / output_depth;
+          const std::ptrdiff_t c = nc % output_depth;
+          const T* src = input + n * input_depth * plane + c * c_stride + h * width;
+          T* dst = output + (nc * height + h) * bs * output_row;
+          for (std::ptrdiff_t i = 0; i < bs; ++i) {
+            switch (bs) {
+              case 2:
+                InterleaveRow<T, 2>(src, j_stride, dst, width);
+                break;
+              case 4:
+                InterleaveRow<T, 4>(src, j_stride, dst, width);
+                break;
+              default:
+                InterleaveRow<T>(src, j_stride, dst, width, bs);
+                break;
+            }
+            src += i_stride;
+            dst += output_row;
+          }
+        }
+      });
+}
+
+}  // namespace
+
 Status SpaceToDepth::Compute(OpKernelContext* context) const {
   const auto* tensor_pointer = context->Input<Tensor>(0);
   if (tensor_pointer == nullptr) return Status(common::ONNXRUNTIME, common::FAIL, "input count mismatch");
@@ -202,55 +277,25 @@ Status DepthToSpace::Compute(OpKernelContext* context) const {
 
   Tensor& output = *context->Output(0, {batch, output_depth, output_height, output_width});
 
-  // handle DCR and CRD format
-  auto dim1 = is_dcr_ ? blocksize_ : input_depth / blocksize_ / blocksize_;
-  auto dim3 = is_dcr_ ? input_depth / blocksize_ / blocksize_ : blocksize_;
-
-  auto permutation = is_dcr_ ? std::array<Eigen::DenseIndex, IntermediateTensorRank>{{0, 3, 4, 1, 5, 2}}
-                             : std::array<Eigen::DenseIndex, IntermediateTensorRank>{{0, 1, 4, 2, 5, 3}};
+  const auto n = onnxruntime::narrow<std::ptrdiff_t>(batch);
+  const auto c = onnxruntime::narrow<std::ptrdiff_t>(input_depth);
+  const auto h = onnxruntime::narrow<std::ptrdiff_t>(input_height);
+  const auto w = onnxruntime::narrow<std::ptrdiff_t>(input_width);
+  const auto bs = onnxruntime::narrow<std::ptrdiff_t>(blocksize_);
+  concurrency::ThreadPool* thread_pool = context->GetOperatorThreadPool();
 
   if (input.IsDataType<float>()) {
-    SpaceDepthOpCpuImpl<float>(input.Data<float>(), output.MutableData<float>(), permutation,
-                               onnxruntime::narrow<std::ptrdiff_t>(batch),
-                               onnxruntime::narrow<std::ptrdiff_t>(dim1),
-                               onnxruntime::narrow<std::ptrdiff_t>(blocksize_),
-                               onnxruntime::narrow<std::ptrdiff_t>(dim3),
-                               onnxruntime::narrow<std::ptrdiff_t>(input_height),
-                               onnxruntime::narrow<std::ptrdiff_t>(input_width),
-                               onnxruntime::narrow<std::ptrdiff_t>(input_depth / blocksize_ / blocksize_),
-                               onnxruntime::narrow<std::ptrdiff_t>(input_height),
-                               onnxruntime::narrow<std::ptrdiff_t>(blocksize_),
-                               onnxruntime::narrow<std::ptrdiff_t>(input_width),
-                               onnxruntime::narrow<std::ptrdiff_t>(blocksize_));
+    DepthToSpaceImpl<float>(input.Data<float>(), output.MutableData<float>(), is_dcr_, n, c, h, w, bs,
+                            thread_pool);
   } else if (input.IsDataType<double>()) {
-    SpaceDepthOpCpuImpl<double>(input.Data<double>(), output.MutableData<double>(), permutation,
-                                onnxruntime::narrow<std::ptrdiff_t>(batch),
-                                onnxruntime::narrow<std::ptrdiff_t>(dim1),
-                                onnxruntime::narrow<std::ptrdiff_t>(blocksize_),
-                                onnxruntime::narrow<std::ptrdiff_t>(dim3),
-                                onnxruntime::narrow<std::ptrdiff_t>(input_height),
-                                onnxruntime::narrow<std::ptrdiff_t>(input_width),
-                                onnxruntime::narrow<std::ptrdiff_t>(input_depth / blocksize_ / blocksize_),
-                                onnxruntime::narrow<std::ptrdiff_t>(input_height),
-                                onnxruntime::narrow<std::ptrdiff_t>(blocksize_),
-                                onnxruntime::narrow<std::ptrdiff_t>(input_width),
-                                onnxruntime::narrow<std::ptrdiff_t>(blocksize_));
+    DepthToSpaceImpl<double>(input.Data<double>(), output.MutableData<double>(), is_dcr_, n, c, h, w, bs,
+                             thread_pool);
   } else if (input.IsDataType<uint8_t>() || input.IsDataType<int8_t>()) {
     // uint8_t and int8_t share a single implementation: the op only moves 8-bit
     // elements around, so the signedness of the data does not matter.
-    SpaceDepthOpCpuImpl<uint8_t>(static_cast<const uint8_t*>(input.DataRaw()),
-                                 static_cast<uint8_t*>(output.MutableDataRaw()), permutation,
-                                 onnxruntime::narrow<std::ptrdiff_t>(batch),
-                                 onnxruntime::narrow<std::ptrdiff_t>(dim1),
-                                 onnxruntime::narrow<std::ptrdiff_t>(blocksize_),
-                                 onnxruntime::narrow<std::ptrdiff_t>(dim3),
-                                 onnxruntime::narrow<std::ptrdiff_t>(input_height),
-                                 onnxruntime::narrow<std::ptrdiff_t>(input_width),
-                                 onnxruntime::narrow<std::ptrdiff_t>(input_depth / blocksize_ / blocksize_),
-                                 onnxruntime::narrow<std::ptrdiff_t>(input_height),
-                                 onnxruntime::narrow<std::ptrdiff_t>(blocksize_),
-                                 onnxruntime::narrow<std::ptrdiff_t>(input_width),
-                                 onnxruntime::narrow<std::ptrdiff_t>(blocksize_));
+    DepthToSpaceImpl<uint8_t>(static_cast<const uint8_t*>(input.DataRaw()),
+                              static_cast<uint8_t*>(output.MutableDataRaw()), is_dcr_, n, c, h, w, bs,
+                              thread_pool);
   } else {
     // user will not see this as the kernel doesn't claim support for types other than float, double, uint8_t and int8_t
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Unsupported input type in DepthToSpace op: ", input.DataType());
