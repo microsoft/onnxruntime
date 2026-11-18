@@ -4,8 +4,10 @@
 #include "core/common/cpuid_info.h"
 
 #include <iostream>
+#include <memory>
 #include <optional>
 
+#include "core/common/cpuid_arm_fhm.h"
 #include "core/common/logging/logging.h"
 #include "core/common/logging/severity.h"
 #include "core/platform/check_intel.h"
@@ -265,14 +267,34 @@ void CPUIDInfo::ArmLinuxInit() {
 
 #elif defined(_WIN32)  // ^ defined(__linux__)
 
+namespace {
+
+// Active logical processors in all processor groups, or 0 if they can't be counted. Not GetActiveProcessorCount:
+// that is only declared for the desktop API partition, and this file also builds for WindowsStore.
+size_t ActiveProcessorCountAllGroups() {
+  DWORD length = 0;
+  if (::GetLogicalProcessorInformationEx(RelationGroup, nullptr, &length) ||
+      ::GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+    return 0;
+  }
+  auto buffer = std::make_unique<char[]>(length);
+  auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.get());
+  if (!::GetLogicalProcessorInformationEx(RelationGroup, info, &length) || info->Relationship != RelationGroup) {
+    return 0;
+  }
+  size_t count = 0;
+  for (WORD group = 0; group < info->Group.ActiveGroupCount; ++group) {
+    count += info->Group.GroupInfo[group].ActiveProcessorCount;
+  }
+  return count;
+}
+
+}  // namespace
+
 void CPUIDInfo::ArmWindowsInit() {
   // Read MIDR register values from Windows registry
   // There should be one per CPU
   std::vector<uint64_t> midr_values{};
-  // FEAT_FHM, from each core's ID_AA64ISAR0_EL1 (CP 4030 = ARM64_SYSREG(3, 0, 0, 6, 0)), bits [51:48] != 0. cpuinfo
-  // can't be used here: on Windows it reports FHM whenever PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE is set, but
-  // Armv8.2 cores can have FP16 arithmetic without FHM. Stays false if any core's value can't be read.
-  bool all_cores_have_fhm = true;
 
   // TODO!! Don't support multiple processor group yet!!
   constexpr int MAX_CORES = 64;
@@ -306,16 +328,21 @@ void CPUIDInfo::ArmWindowsInit() {
     }
 
     midr_values.push_back(midr_value);
-
-    uint64_t isar0_value = 0;
-    data_size = sizeof(isar0_value);
-    if (::RegGetValueA(HKEY_LOCAL_MACHINE, processor_subkey, "CP 4030", RRF_RT_REG_QWORD,
-                       nullptr, &isar0_value, &data_size) != ERROR_SUCCESS ||
-        ((isar0_value >> 48) & 0xF) == 0) {
-      all_cores_have_fhm = false;
-    }
   }
-  const bool registry_fhm = !midr_values.empty() && all_cores_have_fhm;
+
+  // FEAT_FHM, from each processor's ID_AA64ISAR0_EL1 (CP 4030 = ARM64_SYSREG(3, 0, 0, 6, 0)). cpuinfo can't be used
+  // here: on Windows it reports FHM whenever PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE is set, but Armv8.2 cores can
+  // have FP16 arithmetic without FHM, and there is no PF_ constant for FHM. The MIDR scan above stops at its first
+  // unreadable key and at MAX_CORES - 1, so this checks every active processor, in all groups, separately. Like the
+  // rest of CPUIDInfo, it is a snapshot of the processors active at initialization.
+  const bool registry_fhm = AllProcessorsHaveFhm(
+      ActiveProcessorCountAllGroups(), [&](size_t processor, uint64_t& isar0) {
+        snprintf(processor_subkey, MAX_VALUE_NAME, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%d",
+                 static_cast<int>(processor));
+        unsigned long data_size = sizeof(isar0);
+        return ::RegGetValueA(HKEY_LOCAL_MACHINE, processor_subkey, "CP 4030", RRF_RT_REG_QWORD,
+                              nullptr, &isar0, &data_size) == ERROR_SUCCESS;
+      });
 
   // process midr_values
   {
