@@ -99,6 +99,16 @@ jobs:
           ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
           DocUpdateNeeded: 'false'
 
+      - name: Generate EP Op Conformance Cases
+        shell: pwsh
+        run: |
+          python.exe onnxruntime/test/ep_op_conformance/tools/create_cases_from_json.py `
+            --definitions onnxruntime/test/ep_op_conformance/cases/basic.json `
+            --build-output "$env:GITHUB_WORKSPACE/build/RelWithDebInfo/ep_op_conformance/generated-cases"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
       - name: Stage EP Op Conformance Build Outputs
         shell: pwsh
         run: |
@@ -114,7 +124,7 @@ jobs:
           Copy-Item "$generated/cases" "$infrastructure/generated" -Recurse
           foreach ($destination in @("$cpu/bin", "$infrastructure/bin")) {
             Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" $destination
-            Copy-Item "$build/ep_op_conformance/RelWithDebInfo/onnxruntime_ep_op_conformance_test.exe" $destination
+            Copy-Item "$build/ep_op_conformance/RelWithDebInfo/ep_op_conformance_test_runner.exe" $destination
             if (Test-Path "$build/RelWithDebInfo/onnxruntime_providers_shared.dll") {
               Copy-Item "$build/RelWithDebInfo/onnxruntime_providers_shared.dll" $destination
             }

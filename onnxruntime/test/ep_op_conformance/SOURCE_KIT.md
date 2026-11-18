@@ -5,23 +5,39 @@ WebGPU parity. The accompanying case archive and runtime/plugin fixture have ind
 
 ## Build
 
-On Windows x64 with Visual Studio 2022, CMake 3.26+, and Python 3.10+:
+On Windows x64 with Visual Studio 2022, CMake 3.28+, Python 3.10+, and the ORT SDK matching the runtime under test
+(API 24 or newer):
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DEP_OP_CONFORMANCE_FETCH_DEPS=ON
+$OrtSdk = 'C:/sdk/onnxruntime'
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+  "-DEP_OP_CONFORMANCE_ORT_INCLUDE_DIR=$OrtSdk/include"
 cmake --build build --config Release --parallel 4
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The kit uses only its own public ORT headers under `include/`, plus hash-pinned public ONNX, protobuf, and JSON
-dependencies downloaded by CMake. No ORT checkout, source build, private headers, or private libraries are needed.
+Infrastructure self-tests are enabled by default. Configure with `-DEP_OP_CONFORMANCE_BUILD_TESTS=OFF` to build
+only the runner and its dependencies, without the comparator executable or CTest checks. Omit the `ctest` command
+in that configuration.
+
+The kit does not bundle ORT headers. Supply the matching SDK's public header directory explicitly; CI supplies it
+from the separate matching runtime SDK/plugin fixture. CMake downloads hash-pinned public ONNX, protobuf, and JSON
+dependencies. No ORT checkout, source build, private headers, or private libraries are needed.
 Python may be used by dependency generation during the build. The license, third-party notices, and version file
 accompany these sources. Build dependencies and archive hashes are declared in the top-level CMake file.
+
+Alternatively, provide all five explicit dependency paths: `EP_OP_CONFORMANCE_JSON_INCLUDE_DIR`,
+`EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR`, `EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR`,
+`EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY`, and `EP_OP_CONFORMANCE_PROTOBUF_LIBRARY`.
+The include directories provide JSON, generated ONNX protobuf, and matching protobuf headers; the libraries must
+be compatible static ONNX protobuf and protobuf libraries. Set all five paths to use existing dependencies, or
+leave all five unset to fetch them; partial inputs are rejected. There is no separate fetch toggle.
+`EP_OP_CONFORMANCE_ORT_INCLUDE_DIR` remains required in either mode.
 
 ## Execute
 
 ```powershell
-./build/Release/onnxruntime_ep_op_conformance_test.exe --runtime C:/runtime/onnxruntime.dll `
+./build/Release/ep_op_conformance_test_runner.exe --runtime C:/runtime/onnxruntime.dll `
   --profile examples/cpu.json --cases C:/cases/positive --report reports/cpu.json
 ```
 
@@ -32,15 +48,16 @@ not the separate ORT 1.24.4 CPU smoke. Profile library paths are relative to the
 profile shows the bounded selection; `registration_name` determines the sample plugin's reported name.
 
 The packaged contract document records the case, profile, CLI, comparison, assignment, exit-code, and report
-contracts, and distinguishes implemented facilities from future plans. The source manifest identifies the revision,
-header API, and every packaged file hash. The companion case artifact contains canonical `cases.zip`, a separate
+contracts, and distinguishes implemented facilities from future plans. The source manifest identifies the revision
+and every packaged file hash; the native fixture manifest records its SDK header API and header hashes.
+The companion case artifact contains canonical `cases.zip`, a separate
 CI-only `negative-fixtures.zip`, and producer/input digests; binaries are never independently authored goldens.
 `tools/ci/package_artifacts.py verify` checks the three CI artifacts before compilation. Native scenario reports
 retain the three package manifests and exact generation metadata.
 
 ## Package Cases
 
-`tools/create_cases_from_json.py --definitions cases/pilot.json --output C:/cases/generated` creates cases from
+`tools/create_cases_from_json.py --definitions cases/basic.json --output C:/cases/generated` creates cases from
 authored JSON into a fresh directory. For build integration, `--build-output` maintains a single `cases/` directory
 and `current.json` provenance/hash record. Unchanged inputs reuse the files; changed inputs regenerate the entire set
 and replace the previous output only after success, without retaining historical copies. Existing JSON-generated

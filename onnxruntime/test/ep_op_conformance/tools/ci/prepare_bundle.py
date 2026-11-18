@@ -30,7 +30,7 @@ def prepare(runner: Path, runtime: Path, output: Path, cases=None, plugin=None):
     try:
         binary = output / "bin"
         binary.mkdir()
-        shutil.copy2(runner, binary / "onnxruntime_ep_op_conformance_test.exe")
+        shutil.copy2(runner, binary / "ep_op_conformance_test_runner.exe")
         shutil.copy2(runtime, binary / "onnxruntime.dll")
         shared = runtime.with_name("onnxruntime_providers_shared.dll")
         if shared.is_file():
@@ -40,7 +40,7 @@ def prepare(runner: Path, runtime: Path, output: Path, cases=None, plugin=None):
         shutil.copy2(ROOT / "tools/ci/run_bundle_checks.ps1", output / "run_bundle_checks.ps1")
         (output / "reports").mkdir()
 
-        definitions = ROOT / "cases/pilot.json"
+        definitions = ROOT / "cases/basic.json"
         if cases:
             shutil.copytree(cases, output / "cases/positive")
         else:
@@ -121,15 +121,10 @@ def prepare(runner: Path, runtime: Path, output: Path, cases=None, plugin=None):
             ROOT / "tools/package_cases.py",
             ROOT / "tools/ci/run_bundle_checks.ps1",
         ]
-        public_headers = (
-            ROOT / "include" if (ROOT / "include").is_dir() else ROOT.parents[2] / "include/onnxruntime/core/session"
-        )
-        source_files.extend(sorted(public_headers.glob("*.h")))
-        source_base = ROOT if (ROOT / "include").is_dir() else ROOT.parents[2]
         metadata = {
             "schema_version": 1,
             "source_revision": os.environ.get("GITHUB_SHA"),
-            "source_hashes": {path.relative_to(source_base).as_posix(): sha256(path) for path in source_files},
+            "source_hashes": {path.relative_to(ROOT).as_posix(): sha256(path) for path in source_files},
             "producer_packages": {name: importlib.metadata.version(name) for name in ("numpy", "onnx", "protobuf")},
             "runtime_sha256": sha256(runtime),
             "runtime_prerequisite": "Microsoft Visual C++ 2015-2022 x64 Redistributable (on windows-2022)",

@@ -1,16 +1,16 @@
-# EP Operator Conformance Pilot
+# EP Operator Conformance
 
 This is a narrow native prototype, not complete generic-test migration, WebGPU parity, or a released conformance kit. The
 [design](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/ep_operator_conformance_design.md)
 and [workstream](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md)
-define the agreed architecture and future extraction gates. This README describes the implemented bounded pilot
+define the agreed architecture and future extraction gates. This README describes the bounded implementation
 and its draft contracts. Local revised checks pass; the new workflow has not been run on GitHub. EP-specific
 unit-test migration and separate browser/Wasm continuity are out of scope.
 
 The external audience is EP implementers. Planned distribution is versioned standalone runner source plus immutable
 generated cases and contracts/provenance; prebuilt runners are optional. CI source-kit packaging and opt-in main ORT
 build integration are implemented; release publication remains separate. The standalone commands below use this
-checkout's public headers without building ORT; [source-kit instructions](SOURCE_KIT.md) use only packaged headers. The
+checkout's public headers without building ORT; [source-kit instructions](SOURCE_KIT.md) use consumer-supplied SDK headers. The
 [CI rollout](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md#work-packages)
 separates initial source-built CPU/source-kit validation from later provider-workflow adoption.
 
@@ -23,7 +23,7 @@ separates initial source-built CPU/source-kit validation from later provider-wor
 - [tools/create_cases_from_json.py](tools/create_cases_from_json.py): Python/ONNX producer for independently authored
   JSON definitions, with optional managed build output.
 - [tools/package_cases.py](tools/package_cases.py): reusable archive creation and verification for existing cases.
-- [cases/pilot.json](cases/pilot.json): scalar Mul, initializer Mul, and broadcast Add, once per dataset.
+- [cases/basic.json](cases/basic.json): scalar Mul, initializer Mul, and broadcast Add, once per dataset.
 - [examples/cpu.json](examples/cpu.json), [examples/dml.json](examples/dml.json), and
   [examples/sample_plugin.json](examples/sample_plugin.json): CPU, legacy DirectML, and sample-plugin profiles.
 - [../unittest_util/ep_op_conformance_export.cc](../unittest_util/ep_op_conformance_export.cc) and
@@ -38,13 +38,13 @@ or Python are required at runner execution time. Python is used only for generat
 
 ## Supported slice
 
-The pilot handles named inline dense float32 tensors, standard-domain successful cases, authored expected outputs,
+The runner handles named inline dense float32 tensors, standard-domain successful cases, authored expected outputs,
 initializers versus feeds, scalar shapes, explicit per-output comparison policies, and **one execution per dataset**
 on the case's session. Neither authoring JSON nor the generated manifest accepts `repeat_count`. Export rejects
 `num_run_calls_ != 1`, rather than silently reducing a C++ test to one run.
 
 Actual output dtype, rank, dimensions, and element count must match exactly; there is no broadcasting or dtype
-coercion. The pilot has one float32 comparison policy and no `mode` field. Finite values pass when
+coercion. The runner has one float32 comparison policy and no `mode` field. Finite values pass when
 
 $$
 |a-e| \leq \mathrm{atol} + \mathrm{rtol}\,|e|
@@ -119,51 +119,68 @@ it does not require an ID-derived directory name, and the C++ export API still a
 
 ## Build the standalone runner
 
-[CMakeLists.txt](CMakeLists.txt) is independent of the main ORT build. It requires CMake 3.26+, a C++20 toolchain, public
-ORT headers exposing the required APIs, nlohmann JSON headers, and matching generated ONNX protobuf headers/libraries
+[CMakeLists.txt](CMakeLists.txt) declares a standalone project that also works as an ORT subproject. It requires
+CMake 3.28+, a C++20 toolchain, public
+ORT headers from the SDK matching the runtime under test (API 24 or newer), nlohmann JSON headers, and matching
+generated ONNX protobuf headers/libraries
 and protobuf headers/library. Match architecture, configuration, and C++ runtime across dependencies. The runtime
 library is selected later by `--runtime`, not linked here.
 
-The simplest build fetches hash-pinned public dependencies: ONNX 1.17.0, protobuf 3.21.12, and nlohmann JSON 3.11.3.
-It uses this checkout's public ORT headers by default, not its private libraries. Python is needed during the ONNX
-dependency build; it is not linked into the runner. These PowerShell examples start at the repository root:
+Infrastructure self-tests are enabled by default. Set `EP_OP_CONFORMANCE_BUILD_TESTS=OFF` to omit the comparator
+executable and CTest checks, and build only the runner target and its dependencies. The option does not disable
+parent-build case generation.
+
+Leaving all five dependency paths below unset builds hash-pinned public dependencies: ONNX 1.17.0, protobuf 3.21.12,
+and nlohmann JSON 3.11.3. ORT headers are not bundled or fetched: always supply `EP_OP_CONFORMANCE_ORT_INCLUDE_DIR`
+explicitly. Python is needed during
+the ONNX dependency build; it is not linked into the runner. These PowerShell examples start at the repository root
+and use headers for the runtime built from this checkout:
 
 ```powershell
 $Repo = (Get-Location).Path
-$PilotBuild = Join-Path $Repo 'build/ep_op_conformance/native'
-cmake -S "$Repo/onnxruntime/test/ep_op_conformance" -B "$PilotBuild" `
-  -G 'Visual Studio 17 2022' -A x64 -DEP_OP_CONFORMANCE_FETCH_DEPS=ON `
+$ConformanceBuild = Join-Path $Repo 'build/ep_op_conformance/native'
+cmake -S "$Repo/onnxruntime/test/ep_op_conformance" -B "$ConformanceBuild" `
+  -G 'Visual Studio 17 2022' -A x64 `
+  "-DEP_OP_CONFORMANCE_ORT_INCLUDE_DIR=$Repo/include/onnxruntime/core/session" `
   "-DPYTHON_EXECUTABLE=$Repo/.venv/Scripts/python.exe"
-cmake --build "$PilotBuild" --config Release --target onnxruntime_ep_op_conformance_test ep_op_conformance_comparison_test
-ctest --test-dir "$PilotBuild" -C Release --output-on-failure -R '^ep_op_conformance_comparison$'
+cmake --build "$ConformanceBuild" --config Release --target ep_op_conformance_test_runner ep_op_conformance_comparison_test
+ctest --test-dir "$ConformanceBuild" -C Release --output-on-failure -R '^ep_op_conformance_comparison$'
 ```
 
-Reuse the ORT build/test Python environment described below before configuring. Alternatively, supply all six cache paths
-with `EP_OP_CONFORMANCE_FETCH_DEPS=OFF` (the default) in a separate build directory. Manual mode requires static
-ONNX-ML `onnx_proto`, compatible protobuf headers and a static protobuf library, plus JSON headers. The protobuf version
+Reuse the ORT build/test Python environment described below before configuring. Alternatively, select explicit mode
+in a separate build directory by supplying all five settings: `EP_OP_CONFORMANCE_JSON_INCLUDE_DIR`,
+`EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR`, `EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR`,
+`EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY`, and `EP_OP_CONFORMANCE_PROTOBUF_LIBRARY`.
+Supply either all five paths or none; a partial set is a configuration error. No fetch toggle is required.
+The main ORT build uses this same explicit mode with its existing dependency targets and their public include paths.
+Explicit mode requires static ONNX-ML `onnx_proto`, compatible protobuf headers and a static protobuf library,
+plus JSON headers. The protobuf version
 and runtime must match the generated ONNX code; full-generated code requires full protobuf. The fetched ONNX 1.17.0,
 lite protobuf 3.21.12, and JSON 3.11.3 configuration is the tested standalone example, not an exact-version restriction
-on manual dependencies. Other combinations have not been independently validated. Shared ONNX/protobuf dependencies
+on explicit dependencies. Other combinations have not been independently validated. Shared ONNX/protobuf dependencies
 are not supported. Replace paths with your dependency build paths;
 use an appropriate toolchain/generator for your platform. On other platforms substitute native executable and
 shared-library filenames. A single-configuration generator also needs `-DCMAKE_BUILD_TYPE=Release`.
 
 ```powershell
 $Repo = (Get-Location).Path
-$PilotBuild = Join-Path $Repo 'build/ep_op_conformance/native'
-cmake -S "$Repo/onnxruntime/test/ep_op_conformance" -B "$PilotBuild" `
-  "-DORT_PUBLIC_INCLUDE_DIR=$Repo/include/onnxruntime/core/session" `
-  '-DJSON_INCLUDE_DIR=C:/deps/json/include' `
-  '-DONNX_PROTO_INCLUDE_DIR=C:/deps/onnx-generated' `
-  '-DPROTOBUF_INCLUDE_DIR=C:/deps/protobuf/include' `
-  '-DONNX_PROTO_LIBRARY=C:/deps/lib/onnx_proto.lib' `
-  '-DPROTOBUF_LIBRARY=C:/deps/lib/libprotobuf-lite.lib'
-cmake --build "$PilotBuild" --config Release --target onnxruntime_ep_op_conformance_test ep_op_conformance_comparison_test
-ctest --test-dir "$PilotBuild" -C Release --output-on-failure -R '^ep_op_conformance_comparison$'
+$ConformanceBuild = Join-Path $Repo 'build/ep_op_conformance/explicit'
+cmake -S "$Repo/onnxruntime/test/ep_op_conformance" -B "$ConformanceBuild" `
+  "-DEP_OP_CONFORMANCE_ORT_INCLUDE_DIR=$Repo/include/onnxruntime/core/session" `
+  '-DEP_OP_CONFORMANCE_JSON_INCLUDE_DIR=C:/deps/json/include' `
+  '-DEP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR=C:/deps/onnx-generated' `
+  '-DEP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR=C:/deps/protobuf/include' `
+  '-DEP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY=C:/deps/lib/onnx_proto.lib' `
+  '-DEP_OP_CONFORMANCE_PROTOBUF_LIBRARY=C:/deps/lib/libprotobuf-lite.lib'
+cmake --build "$ConformanceBuild" --config Release --target ep_op_conformance_test_runner ep_op_conformance_comparison_test
+ctest --test-dir "$ConformanceBuild" -C Release --output-on-failure -R '^ep_op_conformance_comparison$'
 ```
 
-All six cache paths are required in manual-dependency mode. `ORT_PUBLIC_INCLUDE_DIR` contains `onnxruntime_cxx_api.h`; `JSON_INCLUDE_DIR` contains
-`nlohmann/json.hpp`; `ONNX_PROTO_INCLUDE_DIR` contains generated `onnx/onnx-ml.pb.h`. CMake also links the platform's
+`EP_OP_CONFORMANCE_ORT_INCLUDE_DIR` contains `onnxruntime_cxx_api.h`;
+`EP_OP_CONFORMANCE_JSON_INCLUDE_DIR` contains `nlohmann/json.hpp`;
+`EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR` contains generated `onnx/onnx-ml.pb.h`;
+`EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR` contains matching protobuf headers.
+The library settings identify the corresponding static library files. CMake also links the platform's
 dynamic-loader library where needed. The registered CTest above checks the comparator, not full EP execution.
 
 ## Generate independent data cases
@@ -178,7 +195,7 @@ python -m pip install numpy onnx
 $RunRoot = Join-Path $Repo ('build/ep_op_conformance/run-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff'))
 $DataCases = Join-Path $RunRoot 'data_cases'
 python onnxruntime/test/ep_op_conformance/tools/create_cases_from_json.py `
-  --definitions onnxruntime/test/ep_op_conformance/cases/pilot.json --output "$DataCases"
+  --definitions onnxruntime/test/ep_op_conformance/cases/basic.json --output "$DataCases"
 ```
 
 Choose a fresh output directory each time. The generator refuses an existing destination. Each case contains
@@ -219,7 +236,7 @@ The CLI requires exactly these four option/value pairs. `--cases` accepts one ca
 immediate children contain case manifests; it is not a recursive search. The report's parent directory must exist.
 
 ```powershell
-$Runner = Join-Path $PilotBuild 'Release/onnxruntime_ep_op_conformance_test.exe'
+$Runner = Join-Path $ConformanceBuild 'Release/ep_op_conformance_test_runner.exe'
 & $Runner --runtime C:/sdk/ort/onnxruntime.dll `
   --profile "$Repo/onnxruntime/test/ep_op_conformance/examples/cpu.json" `
   --cases "$DataCases" --report "$RunRoot/cpu.json"
@@ -353,10 +370,9 @@ python onnxruntime/test/ep_op_conformance/tools/test_runner.py `
 
 Use a runtime and sample plugin built from matching sources; the current example plugin requires newer APIs than
 the runner's minimum. Omitting an optional plugin/exported-cases argument reports those tests as skipped, not
-validated. To register this suite in the standalone CTest build, reconfigure it with
-`EP_OP_CONFORMANCE_TEST_RUNTIME`, `EP_OP_CONFORMANCE_TEST_PLUGIN`, `EP_OP_CONFORMANCE_TEST_CPP_CASES`, and `Python3_EXECUTABLE` pointing
-to these same files/directories and the producer virtual environment. Then run `ctest --test-dir "$PilotBuild" -C
-Release --output-on-failure`. None of these developer-test settings introduces Python into native runner execution.
+validated. CI and developers invoke this suite directly using the command above; CMake does not register it with
+CTest or configure its runtime/plugin/case paths. The comparator retains CTest integration when
+`EP_OP_CONFORMANCE_BUILD_TESTS=ON`. Python is required for the integration suite, not native runner execution.
 
 The checked-in sample profile resolves `example_plugin_ep.dll` beside the profile. Stage both together or use a
 profile with an absolute library path. Its reasoned Add skip applies to the three data-defined cases, not a
@@ -374,8 +390,8 @@ existing build; no additional full ORT build is introduced. Two independent reus
   without checkout, Python setup, a plugin fixture, or infrastructure tests.
 - [Infrastructure validation](../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) checks out the same
   revision to run generator/package tests and C++ export/replay integration checks using relocated build outputs.
-  It publishes hash-manifested source-kit, case/scenario, and matching runtime/plugin artifacts. A no-checkout job
-  verifies them and compiles packaged source with kit-local public headers and pinned public dependencies. A fresh
+  It publishes hash-manifested source-kit, case/scenario, and matching runtime SDK/plugin artifacts. A no-checkout job
+  verifies them and compiles packaged source with the fixture SDK's public headers and pinned public dependencies. A fresh
   execution job has neither source/build trees nor Python setup, restricts PATH to System32, and runs 20
   matching-runtime CPU/plugin checks plus nine separate ORT 1.24.4 CPU compatibility checks.
 
@@ -410,7 +426,7 @@ and a required JSON array of `runs-on` labels; there is no default runner:
          "JobId=ep-op-conformance-cpu-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}"]
 ```
 
-The Windows bundle contains `bin/onnxruntime_ep_op_conformance_test.exe`, `bin/onnxruntime.dll`, `cases/`,
+The Windows bundle contains `bin/ep_op_conformance_test_runner.exe`, `bin/onnxruntime.dll`, `cases/`,
 `profile.json`, and optional `generation.json`. Include provider DLLs and native dependencies as required. Plugin
 library paths are resolved relative to the profile; keep them bundle-relative. Callers supply a compatible runtime,
 profile/options/skips, and Windows runner labels with the required hardware, drivers, and host dependencies already
@@ -421,24 +437,29 @@ hardware coverage. Linux/macOS bundle layouts and browser/Wasm execution are not
 
 ### Main-build CPU execution
 
-Use the normal ORT build/test Python environment with NumPy and ONNX installed, then enable the opt-in main CMake
-switch. Generation uses the build's `Python_EXECUTABLE`:
+Use the normal ORT build/test Python environment with NumPy and ONNX installed. Enable the opt-in main CMake
+switch to build the runner, then generate cases explicitly:
 
 ```powershell
 python tools/ci_build/build.py --config Release --build_dir build/Windows --build_shared_lib --update --build --parallel `
   --cmake_extra_defines onnxruntime_BUILD_EP_OP_CONFORMANCE_TESTS=ON
 $MainBuild = 'build/Windows/Release'
 $Generated = "$MainBuild/ep_op_conformance/generated-cases"
+python onnxruntime/test/ep_op_conformance/tools/create_cases_from_json.py `
+  --definitions onnxruntime/test/ep_op_conformance/cases/basic.json --build-output "$Generated"
+if ($LASTEXITCODE -ne 0) { throw 'Case generation failed' }
 New-Item -ItemType Directory -Force "$MainBuild/ep_op_conformance/reports/Release" | Out-Null
-& "$MainBuild/ep_op_conformance/Release/onnxruntime_ep_op_conformance_test.exe" `
+& "$MainBuild/ep_op_conformance/Release/ep_op_conformance_test_runner.exe" `
   --runtime "$MainBuild/Release/onnxruntime.dll" `
   --profile onnxruntime/test/ep_op_conformance/examples/cpu.json `
   --cases "$Generated/cases" --report "$MainBuild/ep_op_conformance/reports/Release/cpu.json"
 if ($LASTEXITCODE -ne 0) { throw 'CPU EP conformance failed' }
 ```
 
-The direct target `onnxruntime_ep_op_conformance_test` also builds its runtime and case prerequisites. C++20 remains
-target-local. Configuration errors distinguish this runner's contract from integration paths not yet enabled:
+In the parent ORT build, the direct target `ep_op_conformance_test_runner` also builds the runtime; case
+generation is a separate step. C++20 is the subproject default; a higher selected standard is preserved, and other
+ORT targets are unaffected.
+Configuration errors distinguish this runner's contract from integration paths not yet enabled:
 
 - Static-only runtimes are incompatible with this runner's dynamic loading, and minimal runtimes lack its required
   ONNX model loading. Emscripten requires a separate WebAssembly host rather than the native-library loader.
@@ -448,7 +469,7 @@ target-local. Configuration errors distinguish this runner's contract from integ
   their rejection is a current integration limit, not an inherent restriction of the portable case contract.
 
 [tools/create_cases_from_json.py](tools/create_cases_from_json.py) with `--build-output` maintains one `cases/`
-directory and a `current.json` provenance/hash record. Each build checks the definitions, generator, and installed
+directory and a `current.json` provenance/hash record. Each invocation checks the definitions, generator, and installed
 NumPy/ONNX/protobuf versions. Unchanged inputs reuse the existing files; changed inputs regenerate the entire set
 in temporary storage and replace the previous output only after success. No historical case sets are retained.
 Producer versions are recorded, not separately pinned or enforced. This skips unchanged generation, not individual
@@ -487,8 +508,8 @@ needed for packaging. [tools/test_package_cases.py](tools/test_package_cases.py)
 ### CI source-kit preparation
 
 [tools/ci/package_artifacts.py](tools/ci/package_artifacts.py) provides `create`, `verify`, and `stage` commands. `create` takes
-`--generated`, `--runner`, `--runtime`, `--plugin`, `--revision`, and a fresh `--output`. It packages source with public
-header closure/notices/contracts, exact main-build positives plus derived scenarios, and matching native fixtures
+`--generated`, `--runner`, `--runtime`, `--plugin`, `--revision`, and a fresh `--output`. It packages source with
+notices/contracts, exact main-build positives plus derived scenarios, and matching native runtime SDK/plugin fixtures
 as three independent CI artifacts. The case artifact contains a canonical `cases.zip` created by the reusable
 packager and a separate `negative-fixtures.zip` with CI-only kind `ci-fixtures`, created using the same archive/hash
 mechanics without canonical validation. No public option bypasses case validation. `verify` takes `--source`,
@@ -496,7 +517,7 @@ mechanics without canonical validation. No public option bypasses case validatio
 `stage` adds `--runner` and a fresh `--output`; optional `--minimum-runtime` selects CPU-only smoke instead of the
 matching fixture. Scenario bytes/profiles are checked against the producer package, never maintained as goldens.
 [tools/test_infrastructure.py](tools/test_infrastructure.py) checks generation reuse/invalidation, immutability,
-package hashes, revision agreement, and header closure using the ORT build/test Python environment.
+package hashes, revision agreement, and fixture SDK header closure using the ORT build/test Python environment.
 
 To rehearse with that environment and a fresh destination:
 
@@ -506,8 +527,9 @@ python onnxruntime/test/ep_op_conformance/tools/ci/prepare_bundle.py `
 & "$RunRoot/cpu-bundle/run_bundle_checks.ps1" -ExpectedRuntimeVersion '1.24.4'
 ```
 
-Preparation writes source/public-header/tool hashes, runtime and bundle-file hashes, and producer package versions
-to `prepared.json`; packaged staging also retains all three manifests and generation metadata. Consumption checks
+Preparation writes source/tool hashes, runtime and bundle-file hashes, and producer package versions
+to `prepared.json`; packaged staging also retains all three manifests, including the fixture SDK header hashes,
+and generation metadata. Consumption checks
 file hashes before execution and retains this provenance with reports. This is bounded bundle provenance, not
 complete device/plugin provenance or a released conformance kit. Outputs must be fresh and are never overwritten.
 
@@ -526,11 +548,12 @@ consumers use the same corpus and checks with target-specific setup/options and 
 
 The runner prints and writes JSON with schema version, loaded runtime version, profile, per-case status, duration,
 assignment evidence on successful assignment, and failure phase/reason where available. Cases are `PASS`, `FAIL`, or
-profile-declared `SKIP`. Session, assignment, and execution/comparison errors fail the case; setup/input errors give
-run status `ERROR`. Exit code is 0 for a run with at least one pass and no failures, 1 for case failure or no passes
-(including all skipped), and 2 for setup/input/report errors. Empty selection, duplicate IDs, or invalid data do not
-pass. A profile skip does not bypass artifact validation. A runner PASS covers only selected cases, not complete
-generic-test population or WebGPU parity accounting.
+profile-declared `SKIP`. Session, assignment, and execution/comparison errors fail the case. Exit code is 0 for a run
+with at least one pass and no failures, 1 for case failure or no passes (including all skipped), and 2 for
+setup/input/report errors. For exit 2, the runner prints a plain-text diagnostic to stdout and does not attempt to
+write an error report; no report file is guaranteed. Callers must check the exit code before reading a report.
+Empty selection, duplicate IDs, or invalid data do not pass. A profile skip does not bypass artifact validation.
+A runner PASS covers only selected cases, not complete generic-test population or WebGPU parity accounting.
 
 Producer `source` metadata records the JSON definition filename or C++ suite/test/file/line. For JSON generation,
 the top-level `id` identifies the authored entry without repeating it in `source`. Each case result retains that
@@ -559,4 +582,4 @@ Real WebGPU and an existing non-plugin non-CPU EP still need successful runs. Th
 harness, not WebGPU, and assignment proves ORT dispatch rather than internal hardware execution. No existing
 generic C++ cases have been migrated/retired. WebGPU generic parity with additions/changes accounted for, equivalent
 coverage for all existing consumers before C++ retirement, and separately owned EP-specific/browser continuity are
-still required before extraction. The pilot subset, successful builds, or converter alone cannot satisfy that gate.
+still required before extraction. The supported subset, successful builds, or converter alone cannot satisfy that gate.

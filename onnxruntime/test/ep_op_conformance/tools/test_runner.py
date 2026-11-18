@@ -17,13 +17,13 @@ ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = None
 
 
-class PilotTest(unittest.TestCase):
+class RunnerTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.cases = self.root / "cases"
-        generate(ROOT / "cases/pilot.json", self.cases)
+        generate(ROOT / "cases/basic.json", self.cases)
         self.profile = {"schema_version": 1, "kind": "builtin", "ep_name": "CPUExecutionProvider"}
         self.scalar_id = "ai.onnx.Mul.opset14.float32_scalar"
         self.scalar = self.cases / case_directory_name(self.scalar_id)
@@ -46,6 +46,9 @@ class PilotTest(unittest.TestCase):
         ]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, expected_code, result.stdout + result.stderr)
+        if expected_code == 2:
+            self.assertFalse(report.exists())
+            return result.stdout
         return json.loads(report.read_text(encoding="utf-8"))
 
     def manifest(self, **changes):
@@ -186,11 +189,12 @@ class PilotTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        report = json.loads(result.stderr)
-        self.assertEqual(report["status"], "ERROR")
-        self.assertIn("Cannot write", report["error"])
-        self.assertEqual(report["passed"], 3)
-        self.assertTrue(all(case["status"] == "PASS" for case in report["results"]))
+        self.assertIn("Cannot write", result.stdout)
+
+    def test_invalid_arguments_return_nonzero(self):
+        result = subprocess.run([str(SETTINGS.runner)], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Usage:", result.stdout)
 
     def test_wrong_shape_fails(self):
         path = self.scalar / "test_data_set_0/output_0.pb"
@@ -201,35 +205,35 @@ class PilotTest(unittest.TestCase):
 
     def test_missing_required_node_rejected(self):
         self.manifest(required_nodes=["missing"])
-        self.assertIn("Required node absent", self.replay(2)["error"])
+        self.assertIn("Required node absent", self.replay(2))
 
     def test_empty_datasets_rejected(self):
         self.manifest(datasets=[])
-        self.assertIn("no datasets", self.replay(2)["error"])
+        self.assertIn("no datasets", self.replay(2))
 
     def test_unknown_schema_rejected(self):
         self.manifest(schema_version=2)
-        self.assertEqual(self.replay(2)["status"], "ERROR")
+        self.replay(2)
 
     def test_fractional_repeat_count_rejected(self):
         self.manifest(repeat_count=1.5)
-        self.assertIn("Unsupported field", self.replay(2)["error"])
+        self.assertIn("Unsupported field", self.replay(2))
 
     def test_excessive_repeat_count_rejected(self):
         self.manifest(repeat_count=2**32 + 1)
-        self.assertIn("Unsupported field", self.replay(2)["error"])
+        self.assertIn("Unsupported field", self.replay(2))
 
     def test_removed_provider_name_rejected(self):
         self.profile["provider_name"] = "CPU"
-        self.assertIn("Unsupported field", self.replay(2)["error"])
+        self.assertIn("Unsupported field", self.replay(2))
 
     def test_removed_cpu_kind_rejected(self):
         self.profile["kind"] = "cpu"
-        self.assertIn("Unknown target kind", self.replay(2)["error"])
+        self.assertIn("Unknown target kind", self.replay(2))
 
     def test_nonobject_options_rejected(self):
         self.profile["options"] = []
-        self.assertEqual(self.replay(2)["status"], "ERROR")
+        self.replay(2)
 
     def test_multiple_datasets_execute(self):
         path = self.scalar / "case.json"
@@ -238,7 +242,7 @@ class PilotTest(unittest.TestCase):
         self.assertEqual(self.replay(cases=self.scalar)["passed"], 1)
 
     def test_unrepresentable_definitions_rejected(self):
-        original = json.loads((ROOT / "cases/pilot.json").read_text(encoding="utf-8"))
+        original = json.loads((ROOT / "cases/basic.json").read_text(encoding="utf-8"))
         mutations = (
             ("case", "repeat_count", 2),
             ("case", "attributes", {}),
@@ -261,11 +265,11 @@ class PilotTest(unittest.TestCase):
 
     def test_irrelevant_profile_fields_rejected(self):
         self.profile["library"] = "ignored.dll"
-        self.assertIn("Unsupported field", self.replay(2)["error"])
+        self.assertIn("Unsupported field", self.replay(2))
 
     def test_unknown_field_rejected(self):
         self.manifest(ignored_assertion=True)
-        self.assertIn("Unsupported field", self.replay(2)["error"])
+        self.assertIn("Unsupported field", self.replay(2))
 
     def test_invalid_source_rejected(self):
         path = self.scalar / "case.json"
@@ -273,33 +277,33 @@ class PilotTest(unittest.TestCase):
         for source in (None, {}, [], "source.json"):
             with self.subTest(source=source):
                 self.manifest(source=source)
-                self.assertIn("source provenance", self.replay(2)["error"])
+                self.assertIn("source provenance", self.replay(2))
 
         del original["source"]
         path.write_text(json.dumps(original), encoding="utf-8")
-        self.assertEqual(self.replay(2)["status"], "ERROR")
+        self.replay(2)
 
     def test_parent_path_rejected(self):
         self.manifest(model="../model.onnx")
-        self.assertIn("escape", self.replay(2)["error"])
+        self.assertIn("escape", self.replay(2))
 
     def test_invalid_tensor_rejected(self):
         path = self.scalar / "test_data_set_0/output_0.pb"
         tensor = onnx.load_tensor(path)
         tensor.raw_data = b""
         path.write_bytes(tensor.SerializeToString())
-        self.assertIn("tensor data size", self.replay(2)["error"])
+        self.assertIn("tensor data size", self.replay(2))
 
     def test_contradictory_tensor_payload_rejected(self):
         path = self.scalar / "test_data_set_0/output_0.pb"
         tensor = onnx.load_tensor(path)
         tensor.int32_data.append(6)
         path.write_bytes(tensor.SerializeToString())
-        self.assertIn("float32", self.replay(2)["error"])
+        self.assertIn("float32", self.replay(2))
 
     def test_invalid_tolerance_rejected(self):
         self.manifest(comparison={"Y": {"atol": -1, "rtol": 0, "nan_equal": True}})
-        self.assertEqual(self.replay(2)["status"], "ERROR")
+        self.replay(2)
 
     def test_exact_comparison_executes(self):
         self.manifest(comparison={"Y": {"atol": 0, "rtol": 0, "nan_equal": True}})
@@ -343,13 +347,13 @@ class PilotTest(unittest.TestCase):
         for mode in ("default", "op_tester_float32", "unknown"):
             with self.subTest(mode=mode):
                 self.manifest(comparison={"Y": {"atol": 0, "rtol": 0, "nan_equal": True, "mode": mode}})
-                self.assertIn("Unsupported field", self.replay(2)["error"])
+                self.assertIn("Unsupported field", self.replay(2))
 
     def test_tolerances_must_fit_float32(self):
         for absolute, relative in ((1e100, 0), (0, 1e100)):
             with self.subTest(absolute=absolute, relative=relative):
                 self.manifest(comparison={"Y": {"atol": absolute, "rtol": relative, "nan_equal": True}})
-                self.assertIn("fit float32", self.replay(2)["error"])
+                self.assertIn("fit float32", self.replay(2))
 
     def test_nonfloat_initializer_rejected(self):
         case = self.cases / case_directory_name("ai.onnx.Mul.opset14.float32_initializer")
@@ -357,27 +361,27 @@ class PilotTest(unittest.TestCase):
         model = onnx.load_model(path)
         model.graph.initializer[0].data_type = onnx.TensorProto.INT64
         path.write_bytes(model.SerializeToString())
-        self.assertIn("float32", self.replay(2, case)["error"])
+        self.assertIn("float32", self.replay(2, case))
 
     def test_custom_domain_rejected(self):
         path = self.scalar / "model.onnx"
         model = onnx.load_model(path)
         model.graph.node[0].domain = "custom"
         path.write_bytes(model.SerializeToString())
-        self.assertIn("standard-domain", self.replay(2, self.scalar)["error"])
+        self.assertIn("standard-domain", self.replay(2, self.scalar))
 
     def test_duplicate_case_rejected(self):
         shutil.copytree(self.scalar, self.cases / "duplicate")
-        self.assertIn("Duplicate case ID", self.replay(2)["error"])
+        self.assertIn("Duplicate case ID", self.replay(2))
 
     def test_empty_selection_rejected(self):
         empty = self.root / "empty"
         empty.mkdir()
-        self.assertIn("No cases selected", self.replay(2, empty)["error"])
+        self.assertIn("No cases selected", self.replay(2, empty))
 
     def test_unknown_skip_rejected(self):
         self.profile["skips"] = {"unknown": "not a waiver"}
-        self.assertIn("Skip must name", self.replay(2)["error"])
+        self.assertIn("Skip must name", self.replay(2))
 
     def test_all_skipped_is_not_green(self):
         self.profile["skips"] = {self.scalar_id: "test all-skipped disposition"}
@@ -387,11 +391,11 @@ class PilotTest(unittest.TestCase):
 
     def test_missing_provider_rejected(self):
         self.profile.update(kind="builtin", ep_name="MissingExecutionProvider")
-        self.assertIn("unavailable", self.replay(2)["error"])
+        self.assertIn("unavailable", self.replay(2))
 
     def test_generation_is_deterministic_and_immutable(self):
         other = self.root / "other"
-        generate(ROOT / "cases/pilot.json", other)
+        generate(ROOT / "cases/basic.json", other)
 
         def hashes(root):
             return {
@@ -402,7 +406,7 @@ class PilotTest(unittest.TestCase):
 
         self.assertEqual(hashes(self.cases), hashes(other))
         with self.assertRaisesRegex(ValueError, "already exists"):
-            generate(ROOT / "cases/pilot.json", other)
+            generate(ROOT / "cases/basic.json", other)
 
     def test_cpp_export_cpu_replay(self):
         if SETTINGS.exported_cases is None:
@@ -435,14 +439,13 @@ class PilotTest(unittest.TestCase):
     def test_plugin_unavailable_device_is_error(self):
         self.plugin()
         self.profile["device_index"] = 100000
-        self.assertIn("device is unavailable", self.replay(2)["error"])
+        self.assertIn("device is unavailable", self.replay(2))
 
     def test_plugin_cannot_select_preexisting_provider(self):
         self.plugin()
         self.profile["ep_name"] = "CPUExecutionProvider"
         report = self.replay(2, self.scalar)
-        self.assertIn("Requested plugin device is unavailable", report["error"])
-        self.assertEqual(report["results"], [])
+        self.assertIn("Requested plugin device is unavailable", report)
 
     def test_cpp_export_plugin_replay(self):
         self.plugin()

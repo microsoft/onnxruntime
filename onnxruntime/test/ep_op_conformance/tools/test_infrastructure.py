@@ -21,6 +21,103 @@ from create_cases_from_json import (
 
 
 class BuildConfigurationTest(unittest.TestCase):
+    def test_explicit_mode_and_language_standard(self):
+        cmake = shutil.which("cmake")
+        if cmake is None:
+            self.skipTest("CMake is required for the standalone configuration check")
+        dependencies = (
+            "EP_OP_CONFORMANCE_JSON_INCLUDE_DIR",
+            "EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR",
+            "EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR",
+            "EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY",
+            "EP_OP_CONFORMANCE_PROTOBUF_LIBRARY",
+        )
+        for standard, supplied, build_tests, error in (
+            (17, dependencies, True, "requires at least C++20"),
+            (98, dependencies, True, "requires at least C++20"),
+            *(
+                (23, dependencies[:index] + dependencies[index + 1 :], True, f"missing {name}")
+                for index, name in enumerate(dependencies)
+            ),
+            (23, dependencies, True, ""),
+            (23, dependencies, False, ""),
+            (23, dependencies[:1], True, "Set all dependency paths or leave all unset"),
+        ):
+            with (
+                self.subTest(standard=standard, supplied=supplied, build_tests=build_tests),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                (root / "onnxruntime_cxx_api.h").touch()
+                result = subprocess.run(
+                    [
+                        cmake,
+                        "-S",
+                        str(ROOT),
+                        "-B",
+                        str(root / "build"),
+                        "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+                        f"-DEP_OP_CONFORMANCE_BUILD_TESTS={'ON' if build_tests else 'OFF'}",
+                        f"-DEP_OP_CONFORMANCE_ORT_INCLUDE_DIR={root}",
+                        *[f"-D{name}={'unused' if name in supplied else ''}" for name in dependencies],
+                        f"-DCMAKE_CXX_STANDARD={standard}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, " ".join((result.stdout + result.stderr).split()))
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    cache = (root / "build/CMakeCache.txt").read_text(encoding="utf-8")
+                    self.assertIn("CMAKE_PROJECT_NAME:STATIC=ort_ep_op_conformance", cache)
+                    self.assertIn("CMAKE_CXX_STANDARD:UNINITIALIZED=23", cache)
+                    self.assertNotIn("EP_OP_CONFORMANCE_FETCH_DEPS", cache)
+                    self.assertNotIn("BUILD_TESTING:", cache)
+                    for suffix in ("RUNTIME", "PLUGIN", "CPP_CASES"):
+                        self.assertNotIn(f"EP_OP_CONFORMANCE_TEST_{suffix}:", cache)
+                    targets = (root / "build/CMakeFiles/TargetDirectories.txt").read_text(encoding="utf-8")
+                    self.assertIn("ep_op_conformance_test_runner.dir", targets)
+                    self.assertEqual("ep_op_conformance_comparison_test.dir" in targets, build_tests)
+                    ctest = root / "build/CTestTestfile.cmake"
+                    if build_tests:
+                        registered_tests = ctest.read_text(encoding="utf-8")
+                        self.assertIn("ep_op_conformance_comparison", registered_tests)
+                        self.assertNotIn("ep_op_conformance_runner", registered_tests)
+                    else:
+                        self.assertFalse(ctest.exists())
+
+    def test_standalone_runner_requires_consumer_sdk(self):
+        cmake = shutil.which("cmake")
+        if cmake is None:
+            self.skipTest("CMake is required for the standalone configuration check")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            shutil.copy2(ROOT / "CMakeLists.txt", source)
+            shutil.copytree(ROOT / "runner", source / "runner")
+            (source / "include").mkdir()
+            (source / "include/onnxruntime_cxx_api.h").touch()
+            (source / "artifact.json").write_text("{}", encoding="utf-8")
+            result = subprocess.run(
+                [
+                    cmake,
+                    "-S",
+                    str(source),
+                    "-B",
+                    str(root / "build"),
+                    "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Set EP_OP_CONFORMANCE_ORT_INCLUDE_DIR", result.stdout + result.stderr)
+
     @unittest.skipUnless((ROOT.parents[2] / "cmake/CMakeLists.txt").is_file(), "Parent build is not in the source kit")
     def test_parent_runner_requires_exceptions(self):
         cmake = shutil.which("cmake")
@@ -115,7 +212,7 @@ class GenerationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             script = ROOT / "tools/create_cases_from_json.py"
-            arguments = [sys.executable, "-B", str(script), "--definitions", str(ROOT / "cases/pilot.json")]
+            arguments = [sys.executable, "-B", str(script), "--definitions", str(ROOT / "cases/basic.json")]
             for destination in (("--output", root / "direct"), ("--build-output", root / "build")):
                 subprocess.run([*arguments, destination[0], str(destination[1])], check=True, capture_output=True)
             metadata = json.loads((root / "build/current.json").read_text())
@@ -144,8 +241,8 @@ class GenerationTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.definitions = self.root / "pilot.json"
-        self.definitions.write_bytes((ROOT / "cases/pilot.json").read_bytes())
+        self.definitions = self.root / "basic.json"
+        self.definitions.write_bytes((ROOT / "cases/basic.json").read_bytes())
         self.destination = self.root / "output" / "cases"
 
     def test_cases_written_before_next_case_is_built(self):
@@ -313,8 +410,8 @@ class InfrastructureTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.definitions = self.root / "pilot.json"
-        self.definitions.write_bytes((ROOT / "cases/pilot.json").read_bytes())
+        self.definitions = self.root / "basic.json"
+        self.definitions.write_bytes((ROOT / "cases/basic.json").read_bytes())
         self.generated = self.root / "generated"
         materialize(self.definitions, self.generated)
 
@@ -384,7 +481,10 @@ class InfrastructureTest(unittest.TestCase):
     def test_package_roundtrip_and_header_closure(self):
         output = self.package()
         self.assertEqual(verify_all(output / "source-kit", output / "cases", output / "fixture"), "test-revision")
-        self.assertTrue((output / "source-kit/include/onnxruntime_ep_c_api.h").is_file())
+        self.assertFalse((output / "source-kit/include").exists())
+        self.assertTrue((output / "fixture/include/onnxruntime_ep_c_api.h").is_file())
+        self.assertNotIn("source_header_api", verify(output / "source-kit", "source-kit"))
+        self.assertIn("source_header_api", verify(output / "fixture", "fixture"))
         self.assertFalse(list((output / "source-kit").rglob("*.dll")))
         self.assertFalse(list((output / "source-kit").rglob("*.exe")))
         with zipfile.ZipFile(output / "cases/cases.zip") as canonical:
@@ -412,6 +512,34 @@ class InfrastructureTest(unittest.TestCase):
                 self.root / "runner.exe",
             )
 
+    def test_packaged_tools_stage_without_checkout_headers(self):
+        output = self.package()
+        staged = self.root / "staged"
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(output / "source-kit/tools/ci/package_artifacts.py"),
+                "stage",
+                "--source",
+                str(output / "source-kit"),
+                "--cases",
+                str(output / "cases"),
+                "--fixture",
+                str(output / "fixture"),
+                "--runner",
+                str(self.root / "runner.exe"),
+                "--output",
+                str(staged),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        metadata = json.loads((staged / "prepared.json").read_text(encoding="utf-8"))
+        self.assertIn("runner/main.cc", metadata["source_hashes"])
+        self.assertFalse(any(name.startswith("include/") for name in metadata["source_hashes"]))
+
     def test_package_tamper_rejected(self):
         output = self.package()
         (output / "fixture/onnxruntime.dll").write_bytes(b"corrupt")
@@ -421,6 +549,12 @@ class InfrastructureTest(unittest.TestCase):
     def test_package_missing_dependency_rejected(self):
         output = self.package()
         (output / "fixture/example_plugin_ep.dll").unlink()
+        with self.assertRaisesRegex(ValueError, "closure"):
+            verify(output / "fixture", "fixture")
+
+    def test_package_missing_sdk_header_rejected(self):
+        output = self.package()
+        (output / "fixture/include/onnxruntime_cxx_api.h").unlink()
         with self.assertRaisesRegex(ValueError, "closure"):
             verify(output / "fixture", "fixture")
 

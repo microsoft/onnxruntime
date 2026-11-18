@@ -2101,8 +2101,14 @@ if(onnxruntime_BUILD_UNIT_TESTS)
 endif()
 
 if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TESTS)
-  set(EP_OP_CONFORMANCE_PARENT_BUILD ON)
+  set(EP_OP_CONFORMANCE_JSON_INCLUDE_DIR "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
+  set(EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR "$<TARGET_PROPERTY:onnx_proto,INTERFACE_INCLUDE_DIRECTORIES>")
+  set(EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR "$<TARGET_PROPERTY:${PROTOBUF_LIB},INTERFACE_INCLUDE_DIRECTORIES>")
+  set(EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY onnx_proto)
+  set(EP_OP_CONFORMANCE_PROTOBUF_LIBRARY "${PROTOBUF_LIB}")
+  set(EP_OP_CONFORMANCE_ORT_INCLUDE_DIR "${ONNXRUNTIME_ROOT}/../include/onnxruntime/core/session")
   add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance" "ep_op_conformance")
+  add_dependencies(ep_op_conformance_test_runner onnxruntime)
 endif()
 
 # Include precompiled header configuration for providers

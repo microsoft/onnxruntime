@@ -70,12 +70,12 @@ jobs:
           } finally {
             Pop-Location
           }
-          & $python "$tools/test_runner.py" --runner "$root/bin/onnxruntime_ep_op_conformance_test.exe" `
+          & $python "$tools/test_runner.py" --runner "$root/bin/ep_op_conformance_test_runner.exe" `
             --runtime "$root/bin/onnxruntime.dll" --plugin-library "$root/bin/example_plugin_ep.dll" `
             --exported-cases $env:ORT_EP_OP_CONFORMANCE_EXPORT_DIR
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python "$tools/ci/package_artifacts.py" create --generated "$root/generated" `
-            --runner "$root/bin/onnxruntime_ep_op_conformance_test.exe" --runtime "$root/bin/onnxruntime.dll" `
+            --runner "$root/bin/ep_op_conformance_test_runner.exe" --runtime "$root/bin/onnxruntime.dll" `
             --plugin "$root/bin/example_plugin_ep.dll" --output "$env:RUNNER_TEMP/ep-op-conformance-packages" `
             --revision $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -133,7 +133,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/ep-op-conformance/cases
 
-      - name: Download Matching Runtime And Plugin By Immutable ID
+      - name: Download Matching Runtime SDK And Plugin By Immutable ID
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           artifact-ids: ${{ needs.checks.outputs.fixture-id }}
@@ -169,10 +169,11 @@ jobs:
           $python = "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/python.exe"
           New-Item -ItemType Directory -Force "$root/diagnostics" | Out-Null
           & $cmake -S "$root/source" -B "$root/build" -G 'Visual Studio 17 2022' -A x64 `
-            -DEP_OP_CONFORMANCE_FETCH_DEPS=ON "-DPYTHON_EXECUTABLE=$python" *> "$root/diagnostics/configure.log"
+            "-DEP_OP_CONFORMANCE_ORT_INCLUDE_DIR=$root/fixture/include" `
+            "-DPYTHON_EXECUTABLE=$python" *> "$root/diagnostics/configure.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$root/diagnostics/configure.log" -Tail 80; exit 1 }
           & $cmake --build "$root/build" --config RelWithDebInfo `
-            --target onnxruntime_ep_op_conformance_test ep_op_conformance_comparison_test --parallel 4 *> "$root/diagnostics/build.log"
+            --target ep_op_conformance_test_runner ep_op_conformance_comparison_test --parallel 4 *> "$root/diagnostics/build.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$root/diagnostics/build.log" -Tail 80; exit 1 }
           & "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/ctest.exe" --test-dir "$root/build" `
             -C RelWithDebInfo --output-on-failure *> "$root/diagnostics/test.log"
@@ -185,7 +186,7 @@ jobs:
           $runtime = & $python -I -c "import onnxruntime; from pathlib import Path; assert onnxruntime.__version__ == '1.24.4'; print(Path(onnxruntime.__file__).parent / 'capi' / 'onnxruntime.dll')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $common = @('--source', "$root/source", '--cases', "$root/cases", '--fixture', "$root/fixture", `
-                      '--runner', "$root/build/RelWithDebInfo/onnxruntime_ep_op_conformance_test.exe", '--revision', $env:GITHUB_SHA)
+                      '--runner', "$root/build/RelWithDebInfo/ep_op_conformance_test_runner.exe", '--revision', $env:GITHUB_SHA)
           & $python -B "$root/source/tools/ci/package_artifacts.py" stage @common --output "$root/native/matching"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python -B "$root/source/tools/ci/package_artifacts.py" stage @common --output "$root/native/minimum" --minimum-runtime $runtime

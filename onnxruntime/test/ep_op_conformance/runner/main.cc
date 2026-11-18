@@ -138,7 +138,7 @@ struct Target {
       }
 
       if (ep_name == "CPUExecutionProvider" && profile.contains("options") && !profile.at("options").empty()) {
-        throw std::runtime_error("Pilot CPU target does not accept provider options");
+        throw std::runtime_error("CPU target does not accept provider options");
       }
 
       if (ep_name == "DmlExecutionProvider") {
@@ -173,7 +173,7 @@ struct Target {
       for (const auto& [key, value] : settings) {
         static_cast<void>(value);
         if (key != "device_id") {
-          throw std::runtime_error("Unsupported DirectML pilot option: " + key);
+          throw std::runtime_error("Unsupported DirectML option: " + key);
         }
       }
 
@@ -253,8 +253,6 @@ void ExecuteDataset(Ort::Session& session, const ep_op_conformance::Dataset& dat
 }  // namespace
 
 int main(int argc, char** argv) {
-  Json report{{"schema_version", 1}, {"results", Json::array()}, {"status", "ERROR"}};
-  fs::path report_path;
   try {
     if (argc != 9) {
       throw std::runtime_error("Usage: runner --runtime PATH --profile PATH --cases DIRECTORY --report PATH");
@@ -271,12 +269,13 @@ int main(int argc, char** argv) {
       }
     }
 
-    report_path = args.at("--report");
     Runtime runtime(args.at("--runtime"));
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
     Target target(env, runtime, args.at("--profile"));
-    report["runtime_version"] = runtime.version;
-    report["profile"] = target.profile;
+    Json report{{"schema_version", 1},
+                {"results", Json::array()},
+                {"runtime_version", runtime.version},
+                {"profile", target.profile}};
 
     std::vector<fs::path> directories;
     const auto root = args.at("--cases");
@@ -354,19 +353,11 @@ int main(int argc, char** argv) {
     report["passed"] = passes;
     report["failed"] = failures;
     report["skipped"] = skips.size();
-    ep_op_conformance::WriteFile(report_path, report.dump(2));
+    ep_op_conformance::WriteFile(args.at("--report"), report.dump(2));
     std::cout << report.dump(2) << '\n';
     return failures || !passes ? 1 : 0;
   } catch (const std::exception& error) {
-    report["status"] = "ERROR";
-    report["error"] = error.what();
-    std::cerr << report.dump(2) << '\n';
-    if (!report_path.empty()) {
-      try {
-        ep_op_conformance::WriteFile(report_path, report.dump(2));
-      } catch (const std::exception&) {
-      }
-    }
+    std::cout << error.what() << '\n';
     return 2;
   }
 }

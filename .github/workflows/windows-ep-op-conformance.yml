@@ -44,7 +44,7 @@ jobs:
         run: |
           $root = "$env:RUNNER_TEMP/ep-op-conformance"
           New-Item -ItemType Directory "$root/reports" | Out-Null
-          & "$root/bin/onnxruntime_ep_op_conformance_test.exe" `
+          & "$root/bin/ep_op_conformance_test_runner.exe" `
             --runtime "$root/bin/onnxruntime.dll" --profile "$root/profile.json" `
             --cases "$root/cases" --report "$root/reports/conformance.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

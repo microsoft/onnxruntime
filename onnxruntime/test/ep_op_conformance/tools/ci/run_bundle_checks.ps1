@@ -43,7 +43,7 @@ function Invoke-Scenario {
             Remove-Item -LiteralPath $reportPath
         }
 
-        $process.StartInfo.FileName = Join-Path $bundle 'bin/onnxruntime_ep_op_conformance_test.exe'
+        $process.StartInfo.FileName = Join-Path $bundle 'bin/ep_op_conformance_test_runner.exe'
         $process.StartInfo.WorkingDirectory = $bundle
         $process.StartInfo.UseShellExecute = $false
         $process.StartInfo.RedirectStandardOutput = $true
@@ -67,16 +67,15 @@ function Invoke-Scenario {
         $stdout.GetAwaiter().GetResult() | Set-Content -LiteralPath (Join-Path $reports "$Name.stdout.log")
         $stderr.GetAwaiter().GetResult() | Set-Content -LiteralPath (Join-Path $reports "$Name.stderr.log")
         Assert-Condition ($process.ExitCode -eq $ExitCode) "$Name returned $($process.ExitCode), expected $ExitCode"
-        $report = Get-Content -Raw -LiteralPath $reportPath | ConvertFrom-Json -AsHashtable
-        Assert-Condition ($report.schema_version -eq 1) "$Name report schema mismatch"
-        Assert-Condition ($report.status -ceq $Status) "$Name status $($report.status), expected $Status"
-        if ($ExpectedRuntimeVersion -and $report.ContainsKey('runtime_version')) {
-            Assert-Condition ($report.runtime_version -ceq $ExpectedRuntimeVersion) "$Name runtime version mismatch"
-        }
-        if ($Status -eq 'ERROR') {
-            Assert-Condition ($report.error -match $ErrorPattern) "$Name did not report the expected setup error"
-            Assert-Condition (@($report.results).Count -eq 0) "$Name unexpectedly executed cases"
+        if ($ExitCode -eq 2) {
+            Assert-Condition ($stdout.GetAwaiter().GetResult() -match $ErrorPattern) "$Name did not report the expected setup error"
         } else {
+            $report = Get-Content -Raw -LiteralPath $reportPath | ConvertFrom-Json -AsHashtable
+            Assert-Condition ($report.schema_version -eq 1) "$Name report schema mismatch"
+            Assert-Condition ($report.status -ceq $Status) "$Name status $($report.status), expected $Status"
+            if ($ExpectedRuntimeVersion) {
+                Assert-Condition ($report.runtime_version -ceq $ExpectedRuntimeVersion) "$Name runtime version mismatch"
+            }
             Assert-Condition ($report.profile.kind -ceq $Kind) "$Name target kind mismatch"
             Assert-Condition ($report.profile.ep_name -ceq $EpName) "$Name target name mismatch"
             Assert-Condition ($report.passed -eq $Passed) "$Name pass count mismatch"

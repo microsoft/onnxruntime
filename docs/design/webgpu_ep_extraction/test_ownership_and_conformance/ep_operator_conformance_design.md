@@ -91,12 +91,12 @@ The EP op conformance suite should be a second layer:
 | Layer | Purpose | Dependencies |
 | --- | --- | --- |
 | `onnxruntime_provider_test` | In-tree provider and operator regression testing | ORT-private libraries and helpers |
-| `onnxruntime_ep_op_conformance_test` | Portable EP operator conformance | Public ORT APIs and released case data |
+| `ep_op_conformance_test_runner` | Portable EP operator conformance | Public ORT APIs and released case data |
 
 ## Case ownership and storage
 
 ORT owns canonical portable cases, producer tools, shared execution/validation code, and migration verification.
-The current pilot lives under `onnxruntime/test/ep_op_conformance/`, with `cases/pilot.json`, `tools/create_cases_from_json.py`,
+The current pilot lives under `onnxruntime/test/ep_op_conformance/`, with `cases/basic.json`, `tools/create_cases_from_json.py`,
 `runner/`, and `examples/`. The private producer is in `unittest_util/ep_op_conformance_export.cc` and `base_tester`.
 The versioned draft contracts below describe the bounded pilot; they are not formal JSON Schema implementations.
 Conversion tooling, broader schemas, and release-kit packaging remain future work.
@@ -427,9 +427,10 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
   VERSION
 ```
 
-The source kit must include its public ORT header closure, standalone build files, dependency declarations, applicable
-notices, and usage/contract documentation. Header discovery must be kit-relative, never an accidental fallback to an
-ORT checkout. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
+The source kit must include standalone build files, dependency declarations, applicable notices, and usage/contract
+documentation, but not ORT headers. Consumers supply the public headers from the SDK matching their runtime through
+`EP_OP_CONFORMANCE_ORT_INCLUDE_DIR`; the parent ORT build supplies its own header path. No checkout-relative header fallback is
+permitted. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
 at build time. A built runner requires only cases, a profile, a compatible native runtime/provider, and their native
 dependencies at execution. Offline dependency acquisition is not an initial requirement.
 
@@ -463,7 +464,7 @@ A plugin profile supplies the library, registration name, canonical EP name, dev
 The pilot CLI is:
 
 ```powershell
-onnxruntime_ep_op_conformance_test `
+ep_op_conformance_test_runner `
   --runtime .\runtime\onnxruntime.dll `
   --profile .\provider-profile.json `
   --cases .\cases `
@@ -491,20 +492,21 @@ dependencies must be staged or discoverable. There is no dependency on authoring
 | Report v1 field | Meaning |
 | --- | --- |
 | `schema_version` | Integer `1` |
-| `status` | Run `PASS`, `FAIL`, or setup/input/report `ERROR` |
-| `runtime_version`, `profile` | Loaded ORT version and parsed target profile, when setup reaches those steps |
-| `results` | One terminal result per selected valid case when setup/input validation permits execution |
+| `status` | Run `PASS` or `FAIL` |
+| `runtime_version`, `profile` | Loaded ORT version and parsed target profile |
+| `results` | One terminal result per selected valid case |
 | Result `id`, `status`, `duration_ms` | Stable case ID, `PASS`/`FAIL`/`SKIP`, elapsed milliseconds |
 | Result `source` | Manifest provenance object retained unchanged, including on skips/failures |
 | Result `reason`, `phase` | Skip/failure reason; failures identify `session`, `assignment`, or `execution_or_comparison` |
 | Result `assignment` | Successful assignment evidence entries with `node`, `ep_name`, `operator`; not an internal hardware trace |
-| `passed`, `failed`, `skipped` | Totals for a completed case loop; may be absent on run-level errors |
-| `error` | Run-level diagnostic when an error prevents normal completion |
+| `passed`, `failed`, `skipped` | Totals for a completed case loop |
 
-The runner prints the report and writes it when possible; report-write failure is an error, not a pass. Exit `0`
+The runner writes the report file and prints its JSON to stdout; report-write failure is an error, not a pass. Exit `0`
 requires at least one pass and no failures; exit `1` means case failure or zero passes (including all skipped);
-exit `2` means setup/input/report error. A profile skip does not avoid artifact validation. No device, corrupt
-artifacts, unknown skips, empty selection, and invalid profiles cannot turn into a successful skipped run.
+exit `2` means setup/input/report error, with a plain-text diagnostic on stdout and no error-report write attempt.
+No report file is guaranteed for exit `2`; callers must check the exit code before reading it.
+A profile skip does not avoid artifact validation. No device, corrupt artifacts, unknown skips, empty selection,
+and invalid profiles cannot turn into a successful skipped run.
 
 Producer provenance is currently `source: {definition}` for JSON generation, with the top-level `id` identifying the
 authored entry, and
@@ -512,8 +514,9 @@ authored entry, and
 reproducibility records or runtime source-file dependencies. Full reports/kits should additionally record suite and
 schema revisions, source revision/local patch identity, model/tensor/profile hashes, generator version/seeds, runtime
 and EP/plugin version/hash, selected device/environment, per-dataset/check evidence, and coverage selection. Unknown
-EP provenance stays unknown, not fabricated. The CPU CI bundle's `prepared.json` records source/public-header/tool,
-runtime, and staged-file hashes plus producer package versions; its consumer verifies staged-file hashes. Complete
+EP provenance stays unknown, not fabricated. The CPU CI bundle's `prepared.json` records source/tool, runtime, and
+staged-file hashes plus producer package versions; packaged staging retains SDK header hashes in the matching
+runtime fixture manifest. Its consumer verifies staged-file hashes. Complete
 generic-report hashes, device/plugin provenance, release metadata, richer summaries, and migration equivalence checks
 remain future work; a selected-case PASS does not prove migration completeness.
 
@@ -523,7 +526,7 @@ remain future work; a selected-case PASS does not prove migration completeness.
 | --- | --- |
 | Author/build | JSON-to-artifact generation needs Python, NumPy, and ONNX; C++ capture needs the ORT-private test build. The proposed artifact-to-JSON converter is migration tooling. Native build needs C++20, CMake, public ORT headers, nlohmann JSON, and matching ONNX/protobuf headers and libraries. |
 | Preparation | Generate immutable positive cases and separate derived negative fixtures. Package source, cases, profiles, provenance, and compatible native runtime/provider fixtures. Python and checkout access are permitted here. |
-| Consumer build | Build the standalone packaged source outside an ORT checkout with public dependencies and kit-local headers. Compiler, CMake, Python, and hash-pinned dependency downloads are permitted. |
+| Consumer build | Build the standalone packaged source outside an ORT checkout with public dependencies and an explicitly supplied matching ORT SDK. CI supplies headers from its separate runtime SDK/plugin fixture. Compiler, CMake, Python, and hash-pinned dependency downloads are permitted. |
 | Execution | Run the native executable against generated artifacts, runtime, and optional plugin. No source checkout, Python, generator, or private ORT test libraries are required. Dynamic native dependencies still must be present. |
 
 ### CI responsibilities
@@ -618,9 +621,9 @@ The profile, not the display label, selects the EP. This does not add provider a
 
 The [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) checks out the same
 revision, tests generation/packaging and C++ export/replay using relocated main-build binaries, and publishes exact
-positives, derived scenarios/profiles, runner source, and matching runtime/plugin fixtures. Source/case/fixture
+positives, derived scenarios/profiles, runner source, and matching runtime SDK/plugin fixtures. Source/case/fixture
 manifests independently record revisions, versions, API, input/producer identity, and file hashes. Its no-checkout
-source-kit job verifies agreement, builds packaged sources against kit-local headers and hash-pinned public dependencies,
+source-kit job verifies agreement, builds packaged sources against the fixture SDK headers and hash-pinned public dependencies,
 and validates the native comparator. It stages bundles for a fresh execution job without source/build directories or
 Python setup. PATH is restricted to System32. Matching-runtime plugin scenarios enforce two mandatory
 Mul passes, comparison failure, unskipped Add session failure with fallback prohibited, reasoned skips, and intended

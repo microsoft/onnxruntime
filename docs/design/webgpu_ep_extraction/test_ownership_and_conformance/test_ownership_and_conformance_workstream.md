@@ -35,7 +35,7 @@ See the [pilot README](../../../../onnxruntime/test/ep_op_conformance/README.md)
 | --- | --- |
 | EP op conformance suite | The portable operator cases together with their execution and result semantics |
 | EP op conformance kit | Planned versioned distribution of standalone runner source, generated cases, contracts, and provenance; optional prebuilt runners |
-| Runner source kit | Buildable standalone source, public header closure, dependency declarations, notices, documentation, and version/hash metadata; no private ORT libraries |
+| Runner source kit | Buildable standalone source, consumer SDK requirements, dependency declarations, notices, documentation, and version/hash metadata; no bundled ORT headers or private libraries |
 | Case archive | Immutable platform-neutral generated cases and associated contract/provenance metadata, independently identifiable from runner source |
 | Provider profile | Target setup/options and explicit, reviewable case exclusions; no alternate goldens or pilot comparison overrides |
 | Migration target set | The generic C++ operator tests to migrate, including their variants and assertions and additions/changes during migration |
@@ -242,7 +242,8 @@ unsupported configurations, and immutable case bytes with revision/hash metadata
 
 **Implemented:** a separate infrastructure workflow consumes the existing ORT build outputs by immutable ID, runs
 generation/package and C++ export/replay tests, and publishes three hash-manifested artifacts with source/API/corpus
-metadata. Its downstream no-checkout job builds kit-local public sources and stages matching-plugin and
+metadata. Its downstream no-checkout job builds kit-local public sources using headers from the separate matching
+runtime SDK/plugin fixture and stages matching-plugin and
 minimum-runtime CPU bundles. A fresh native job has no checkout/source/build tree and restricts PATH. This workflow
 does not gate the sibling CPU conformance job. Branch-protection owners must review the separate CPU and
 infrastructure check names. Release publication remains separate. Remote execution is pending. Local rehearsal built the packaged

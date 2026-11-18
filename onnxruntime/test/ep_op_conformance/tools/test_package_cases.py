@@ -24,7 +24,7 @@ class PackageCasesTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.cases = self.root / "cases"
-        generate(ROOT / "cases/pilot.json", self.cases)
+        generate(ROOT / "cases/basic.json", self.cases)
         self.archive = self.root / "cases.zip"
         self.manifest = next(self.cases.glob("*/case.json"))
         self.document = json.loads(self.manifest.read_text())

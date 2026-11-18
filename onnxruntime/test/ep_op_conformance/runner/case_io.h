@@ -89,7 +89,7 @@ inline FloatTensor ReadTensor(const onnx::TensorProto& proto, bool require_name 
       proto.has_segment() || proto.data_location() == onnx::TensorProto::EXTERNAL || proto.external_data_size() ||
       proto.int32_data_size() || proto.int64_data_size() || proto.uint64_data_size() || proto.double_data_size() ||
       proto.string_data_size()) {
-    throw std::runtime_error("Pilot requires named, inline, dense float32 TensorProto");
+    throw std::runtime_error("Conformance runner requires named, inline, dense float32 TensorProto");
   }
 
   FloatTensor tensor{proto.name(), {proto.dims().begin(), proto.dims().end()}, {}};
@@ -111,7 +111,7 @@ inline FloatTensor ReadTensor(const onnx::TensorProto& proto, bool require_name 
 
     const uint16_t endian_check = 1;
     if (*reinterpret_cast<const unsigned char*>(&endian_check) != 1) {
-      throw std::runtime_error("Pilot raw float data requires little-endian host");
+      throw std::runtime_error("Conformance runner raw float data requires little-endian host");
     }
 
     tensor.values.resize(count);
@@ -140,18 +140,18 @@ inline FloatTensor ReadTensor(const fs::path& path) {
 
 inline std::set<std::string> ValidateModel(const onnx::ModelProto& model) {
   if (!model.has_graph() || model.functions_size() || model.training_info_size()) {
-    throw std::runtime_error("Pilot does not support functions or training graphs");
+    throw std::runtime_error("Conformance runner does not support functions or training graphs");
   }
 
   const auto& graph = model.graph();
   if (graph.node_size() == 0 || graph.sparse_initializer_size()) {
-    throw std::runtime_error("Pilot requires a nonempty dense graph");
+    throw std::runtime_error("Conformance runner requires a nonempty dense graph");
   }
 
   for (const auto* values : {&graph.input(), &graph.output(), &graph.value_info()}) {
     for (const auto& value : *values) {
       if (!value.type().has_tensor_type() || value.type().tensor_type().elem_type() != onnx::TensorProto::FLOAT) {
-        throw std::runtime_error("Pilot requires float32 tensor model values");
+        throw std::runtime_error("Conformance runner requires float32 tensor model values");
       }
     }
   }
@@ -164,14 +164,14 @@ inline std::set<std::string> ValidateModel(const onnx::ModelProto& model) {
   for (const auto& node : graph.node()) {
     if ((!node.domain().empty() && node.domain() != "ai.onnx") || node.name().empty() ||
         !names.insert(node.name()).second) {
-      throw std::runtime_error("Pilot requires uniquely named standard-domain nodes");
+      throw std::runtime_error("Conformance runner requires uniquely named standard-domain nodes");
     }
 
     for (const auto& attribute : node.attribute()) {
       if (attribute.has_g() || attribute.graphs_size() || attribute.has_sparse_tensor() ||
           attribute.sparse_tensors_size() || attribute.type() == onnx::AttributeProto::GRAPH ||
           attribute.type() == onnx::AttributeProto::GRAPHS) {
-        throw std::runtime_error("Pilot does not support nested graphs or sparse attributes");
+        throw std::runtime_error("Conformance runner does not support nested graphs or sparse attributes");
       }
 
       if (attribute.has_t()) {

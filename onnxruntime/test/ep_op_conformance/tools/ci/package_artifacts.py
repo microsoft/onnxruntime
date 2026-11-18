@@ -50,10 +50,6 @@ def create(generated, runtime, plugin, output, revision, runner):
         shutil.copy2(ROOT / "SOURCE_KIT.md", kit / "README.md")
         for directory in ("runner", "tools", "examples", "cases"):
             shutil.copytree(ROOT / directory, kit / directory, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        headers = source / "include/onnxruntime/core/session"
-        (kit / "include").mkdir()
-        for header in headers.glob("*.h"):
-            shutil.copy2(header, kit / "include" / header.name)
         for name in ("LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"):
             shutil.copy2(source / name, kit / name)
         shutil.copy2(
@@ -61,12 +57,9 @@ def create(generated, runtime, plugin, output, revision, runner):
             / "docs/design/webgpu_ep_extraction/test_ownership_and_conformance/ep_operator_conformance_design.md",
             kit / "CONTRACT.md",
         )
-        api_header = (headers / "onnxruntime_c_api.h").read_text(encoding="utf-8")
-        source_api = int(re.search(r"#define ORT_API_VERSION (\d+)", api_header)[1])
         common = {
             "ort_version": (source / "VERSION_NUMBER").read_text().strip(),
             "minimum_runtime_api": 24,
-            "source_header_api": source_api,
         }
         seal(
             kit, "source-kit", revision, **common, dependency_build="CMake FetchContent hash-pinned public dependencies"
@@ -107,11 +100,18 @@ def create(generated, runtime, plugin, output, revision, runner):
         for binary in (runtime, plugin, runtime.with_name("onnxruntime_providers_shared.dll")):
             if binary in (runtime, plugin) or binary.exists():
                 shutil.copy2(binary, fixture / binary.name)
+        headers = source / "include/onnxruntime/core/session"
+        (fixture / "include").mkdir()
+        for header in headers.glob("*.h"):
+            shutil.copy2(header, fixture / "include" / header.name)
+        api_header = (headers / "onnxruntime_c_api.h").read_text(encoding="utf-8")
+        source_api = int(re.search(r"#define ORT_API_VERSION (\d+)", api_header)[1])
         seal(
             fixture,
             "fixture",
             revision,
             **common,
+            source_header_api=source_api,
             host_prerequisite="Windows x64; MSVC 2015-2022 redistributable",
             plugin_runtime_contract="Runtime and example_plugin_ep built together in this source job",
         )
@@ -125,7 +125,7 @@ def verify_all(source, cases, fixture, revision=None):
     revision = kit["source_revision"]
     corpus = verify(cases, "cases", revision)
     native = verify(fixture, "fixture", revision)
-    for field in ("ort_version", "minimum_runtime_api", "source_header_api"):
+    for field in ("ort_version", "minimum_runtime_api"):
         if kit[field] != corpus[field] or kit[field] != native[field]:
             raise ValueError(f"Package compatibility metadata mismatch: {field}")
     generation = json.loads((cases / "generation.json").read_text(encoding="utf-8"))
@@ -141,7 +141,7 @@ def verify_all(source, cases, fixture, revision=None):
     ):
         raise ValueError("Case provenance mismatch")
     for name, digest in generation["inputs"].items():
-        path = source / ("cases" if name == "pilot.json" else "tools") / name
+        path = source / ("cases" if name == "basic.json" else "tools") / name
         if sha256(path) != digest:
             raise ValueError(f"Case input differs from source kit: {name}")
     return revision
