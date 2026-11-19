@@ -824,7 +824,7 @@ The current CPU GroupQueryAttention implementation has a few important limitatio
 - The default AVX512 quantized KV-cache GEMM path preserves FP32 query and attention-probability operands; the approximate VNNI QK path is opt-in only.
 - Hardware dispatch affects performance, but should not change default numeric semantics.
 - The quantized flash attention path does not support softcap, smooth softmax, head sink, or QK output capture, and the non-quantized (grouped) path does not support QK output capture. These fall back to the naive path.
-- On ARM64 with FP16 arithmetic, FP16 decode over fewer than 4096 cached rows, FP16 steps with `num_heads == kv_num_heads`, and FP16 prefill on CPUs without FEAT_FHM still accumulate in FP16 (naive path); see [FP16 caches on ARM64](#fp16-caches-on-arm64).
+- On ARM64 with FP16 arithmetic, FP16 decode over fewer than 4096 cached rows, FP16 steps with `num_heads == kv_num_heads`, and FP16 prefill on CPUs without FEAT_FHM still accumulate in FP16 (naive path); see [FP16 caches on ARM64](#fp16-caches-on-arm64). There the softmax denominator is an FP16 sum of at most 1 per attended row, so when more than 65504 rows score close to the maximum (near-uniform attention over a 64K cache) it overflows and the output becomes zero.
 - The MLAS quantized GEMM helpers operate on one per-batch/per-head tile at a time; outer parallelism is managed by the GQA kernel (or by the flash attention kernel internally).
 
 ## Future Work
