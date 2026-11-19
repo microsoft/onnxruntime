@@ -629,10 +629,10 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
         for (std::ptrdiff_t c = 0; c < plan.kv_splits; ++c) {
           const float* state = states + static_cast<size_t>(c) * state_size;
           const float split_sum = state[row_block + r];
-          if (split_sum == 0.0f) {
-            continue;  // this split saw no cached row of this query row
-          }
-          const float weight = (std::exp(state[r] - row_max) * state[2 * row_block + r]) * inv;
+          // A split without mass (no cached row of this query row, or only zero weights) joins with weight 0: its
+          // accumulator is zero unless a NaN or infinite V met a zero weight, which then propagates as unsplit.
+          const float weight =
+              split_sum != 0.0f ? (std::exp(state[r] - row_max) * state[2 * row_block + r]) * inv : 0.0f;
           const float* a = state + 3 * row_block + static_cast<size_t>(r) * v_head_size;
           for (size_t d = 0; d < v_head_size; ++d) {
             out[d] += weight * a[d];

@@ -3410,6 +3410,69 @@ TEST(GroupQueryAttentionTest, GroupedFlashAttention_NearMaxValuesStayFinite_CPU)
   }
 }
 
+// A NaN or infinite V at a visible row whose weight is zero (its score far below the sink, or a -inf bias) gives NaN,
+// as softmax followed by P*V does, whether or not the cache is split across threads.
+TEST(GroupQueryAttentionTest, GroupedFlashAttention_ZeroWeightNonFiniteValue_CPU) {
+  concurrency::ThreadPool thread_pool(&Env::Default(), ThreadOptions{}, nullptr, 4, concurrency::kSpinDurationDefault,
+                                      false);
+  constexpr int group_size = 3;
+  constexpr int head_size = 8;
+  constexpr int total_length = 1024;
+  constexpr int masked_rows = 512;
+  for (const bool use_sink : {true, false}) {
+    for (const float bad_value : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+      for (concurrency::ThreadPool* pool : {static_cast<concurrency::ThreadPool*>(nullptr), &thread_pool}) {
+        SCOPED_TRACE(testing::Message() << "sink=" << use_sink << " V=" << bad_value << " threads=" << (pool ? 4 : 1));
+        const std::vector<float> query(static_cast<size_t>(group_size) * head_size, 0.0f);
+        const std::vector<float> key(static_cast<size_t>(total_length) * head_size, 0.0f);
+        std::vector<float> value(key.size(), 1.0f);
+        value[0] = bad_value;
+        std::vector<float> bias(total_length, 0.0f);
+        std::fill_n(bias.begin(), masked_rows, use_sink ? -1000.0f : -std::numeric_limits<float>::infinity());
+        const std::vector<float> head_sink(group_size, 0.0f);
+        std::vector<float> output(query.size(), 0.0f);
+        const std::vector<int32_t> total_lengths{total_length};
+        const std::vector<int32_t> causal_offsets{total_length - 1};
+
+        contrib::GroupedFlashAttentionArgs<float> args;
+        args.batch_size = 1;
+        args.sequence_length = 1;
+        args.num_heads = group_size;
+        args.kv_num_heads = 1;
+        args.head_size = args.v_head_size = head_size;
+        args.query = query.data();
+        args.q_head_stride = args.q_seq_stride = head_size;
+        args.q_batch_stride = query.size();
+        args.key = key.data();
+        args.value = value.data();
+        args.k_row_stride = args.v_row_stride = head_size;
+        args.k_head_stride = args.v_head_stride = args.k_batch_stride = args.v_batch_stride = key.size();
+        args.output = output.data();
+        args.o_head_stride = head_size;
+        args.o_seq_stride = args.o_batch_stride = output.size();
+        args.total_lengths = total_lengths.data();
+        args.causal_offsets = causal_offsets.data();
+        args.attention_bias = bias.data();
+        args.use_sink = use_sink;
+        args.head_sink = use_sink ? head_sink.data() : nullptr;
+        ASSERT_STATUS_OK(contrib::RunGroupedFlashAttention(args, std::make_shared<CPUAllocator>(), pool));
+
+        const double expected = (total_length - masked_rows) / (total_length - masked_rows + (use_sink ? 1.0 : 0.0));
+        for (int h = 0; h < group_size; ++h) {
+          for (int d = 0; d < head_size; ++d) {
+            const float actual = output[static_cast<size_t>(h) * head_size + d];
+            if (d == 0) {
+              EXPECT_TRUE(std::isnan(actual)) << "head " << h << " got " << actual;
+            } else {
+              EXPECT_NEAR(actual, expected, 1e-6) << "head " << h << " element " << d;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 // The short ungrouped GEMV fallback must stay bounded too, including its KV-split path with fewer heads than threads.
 TEST(GroupQueryAttentionTest, UngroupedDecodeLargeFiniteValues_CPU) {
   ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", std::string("0")}}};
