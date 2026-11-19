@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
 """Create portable operator cases from authored JSON, with optional managed build output."""
 
 import argparse

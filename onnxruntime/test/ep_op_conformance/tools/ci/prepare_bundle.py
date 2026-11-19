@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
 """Assemble Windows native infrastructure-check bundles, including negative fixtures."""
 
 import argparse

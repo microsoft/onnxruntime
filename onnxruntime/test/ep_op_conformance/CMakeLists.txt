@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
 cmake_minimum_required(VERSION 3.28)
 project(ort_ep_op_conformance LANGUAGES CXX)
 
@@ -10,7 +13,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(EP_OP_CONFORMANCE_BUILD_TESTS "Build conformance infrastructure self-tests" ON)
 
-set(EP_OP_CONFORMANCE_ORT_INCLUDE_DIR "" CACHE PATH "Public headers from the SDK matching the ORT runtime under test")
 set(EP_OP_CONFORMANCE_JSON_INCLUDE_DIR "" CACHE PATH "Directory containing nlohmann/json.hpp")
 set(EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR "" CACHE PATH "Directory containing generated onnx/onnx-ml.pb.h")
 set(EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR "" CACHE PATH "Matching protobuf include directory")
@@ -23,10 +25,9 @@ set(explicit_dependency_options
   EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY
   EP_OP_CONFORMANCE_PROTOBUF_LIBRARY)
 
-if(NOT EP_OP_CONFORMANCE_ORT_INCLUDE_DIR OR
-   NOT EXISTS "${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}/onnxruntime_cxx_api.h")
-  message(FATAL_ERROR
-    "Set EP_OP_CONFORMANCE_ORT_INCLUDE_DIR to the public headers from the SDK matching the ORT runtime under test")
+set(ort_include_dir "${CMAKE_CURRENT_SOURCE_DIR}/runner/ort_1_24_4")
+if(NOT EXISTS "${ort_include_dir}/onnxruntime_cxx_api.h")
+  message(FATAL_ERROR "Vendored ORT 1.24.4 headers are missing")
 endif()
 
 set(has_explicit_dependencies OFF)
@@ -80,7 +81,7 @@ endif()
 add_executable(ep_op_conformance_test_runner runner/main.cc)
 target_compile_definitions(ep_op_conformance_test_runner PRIVATE ORT_API_MANUAL_INIT ONNX_ML=1 ONNX_API=)
 target_include_directories(ep_op_conformance_test_runner SYSTEM PRIVATE
-  "${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}"
+  "${ort_include_dir}"
   "${EP_OP_CONFORMANCE_JSON_INCLUDE_DIR}"
   "${EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR}"
   "${EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR}")

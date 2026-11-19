@@ -9,8 +9,8 @@ unit-test migration and separate browser/Wasm continuity are out of scope.
 
 The external audience is EP implementers. Planned distribution is versioned standalone runner source plus immutable
 generated cases and contracts/provenance; prebuilt runners are optional. CI source-kit packaging and opt-in main ORT
-build integration are implemented; release publication remains separate. The standalone commands below use this
-checkout's public headers without building ORT; [source-kit instructions](SOURCE_KIT.md) use consumer-supplied SDK headers. The
+build integration are implemented; release publication remains separate. Standalone and parent builds use the
+vendored ORT 1.24.4 public headers (API 24); [source-kit instructions](SOURCE_KIT.md) need no external ORT SDK. The
 [CI rollout](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md#work-packages)
 separates initial source-built CPU/source-kit validation from later provider-workflow adoption.
 
@@ -120,28 +120,24 @@ it does not require an ID-derived directory name, and the C++ export API still a
 ## Build the standalone runner
 
 [CMakeLists.txt](CMakeLists.txt) declares a standalone project that also works as an ORT subproject. It requires
-CMake 3.28+, a C++20 toolchain, public
-ORT headers from the SDK matching the runtime under test (API 24 or newer), nlohmann JSON headers, and matching
-generated ONNX protobuf headers/libraries
-and protobuf headers/library. Match architecture, configuration, and C++ runtime across dependencies. The runtime
+CMake 3.28+, a C++20 toolchain, nlohmann JSON headers, matching generated ONNX protobuf headers/libraries,
+and protobuf headers/library. ORT 1.24.4 public headers (API 24) are vendored under
+[runner/ort_1_24_4](runner/ort_1_24_4/README.md). Match architecture, configuration, and C++ runtime across dependencies. The runtime
 library is selected later by `--runtime`, not linked here.
 
 Infrastructure self-tests are enabled by default. Set `EP_OP_CONFORMANCE_BUILD_TESTS=OFF` to omit the comparator
-executable and CTest checks, and build only the runner target and its dependencies. The option does not disable
-parent-build case generation.
+executable and CTest checks, and build only the runner target and its dependencies. Case generation is a separate step.
 
 Leaving all five dependency paths below unset builds hash-pinned public dependencies: ONNX 1.17.0, protobuf 3.21.12,
-and nlohmann JSON 3.11.3. ORT headers are not bundled or fetched: always supply `EP_OP_CONFORMANCE_ORT_INCLUDE_DIR`
-explicitly. Python is needed during
-the ONNX dependency build; it is not linked into the runner. These PowerShell examples start at the repository root
-and use headers for the runtime built from this checkout:
+and nlohmann JSON 3.11.3. ORT headers are bundled and are not fetched or selected by the runtime under test.
+Python is needed during the ONNX dependency build; it is not linked into the runner. These PowerShell examples
+start at the repository root:
 
 ```powershell
 $Repo = (Get-Location).Path
 $ConformanceBuild = Join-Path $Repo 'build/ep_op_conformance/native'
 cmake -S "$Repo/onnxruntime/test/ep_op_conformance" -B "$ConformanceBuild" `
   -G 'Visual Studio 17 2022' -A x64 `
-  "-DEP_OP_CONFORMANCE_ORT_INCLUDE_DIR=$Repo/include/onnxruntime/core/session" `
   "-DPYTHON_EXECUTABLE=$Repo/.venv/Scripts/python.exe"
 cmake --build "$ConformanceBuild" --config Release --target ep_op_conformance_test_runner ep_op_conformance_comparison_test
 ctest --test-dir "$ConformanceBuild" -C Release --output-on-failure -R '^ep_op_conformance_comparison$'
@@ -166,7 +162,6 @@ shared-library filenames. A single-configuration generator also needs `-DCMAKE_B
 $Repo = (Get-Location).Path
 $ConformanceBuild = Join-Path $Repo 'build/ep_op_conformance/explicit'
 cmake -S "$Repo/onnxruntime/test/ep_op_conformance" -B "$ConformanceBuild" `
-  "-DEP_OP_CONFORMANCE_ORT_INCLUDE_DIR=$Repo/include/onnxruntime/core/session" `
   '-DEP_OP_CONFORMANCE_JSON_INCLUDE_DIR=C:/deps/json/include' `
   '-DEP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR=C:/deps/onnx-generated' `
   '-DEP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR=C:/deps/protobuf/include' `
@@ -176,7 +171,6 @@ cmake --build "$ConformanceBuild" --config Release --target ep_op_conformance_te
 ctest --test-dir "$ConformanceBuild" -C Release --output-on-failure -R '^ep_op_conformance_comparison$'
 ```
 
-`EP_OP_CONFORMANCE_ORT_INCLUDE_DIR` contains `onnxruntime_cxx_api.h`;
 `EP_OP_CONFORMANCE_JSON_INCLUDE_DIR` contains `nlohmann/json.hpp`;
 `EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR` contains generated `onnx/onnx-ml.pb.h`;
 `EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR` contains matching protobuf headers.
@@ -390,8 +384,8 @@ existing build; no additional full ORT build is introduced. Two independent reus
   without checkout, Python setup, a plugin fixture, or infrastructure tests.
 - [Infrastructure validation](../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) checks out the same
   revision to run generator/package tests and C++ export/replay integration checks using relocated build outputs.
-  It publishes hash-manifested source-kit, case/scenario, and matching runtime SDK/plugin artifacts. A no-checkout job
-  verifies them and compiles packaged source with the fixture SDK's public headers and pinned public dependencies. A fresh
+  It publishes hash-manifested source-kit, case/scenario, and matching runtime/plugin artifacts. A no-checkout job
+  verifies them and compiles packaged source with its vendored ORT 1.24.4 headers and pinned public dependencies. A fresh
   execution job has neither source/build trees nor Python setup, restricts PATH to System32, and runs 20
   matching-runtime CPU/plugin checks plus nine separate ORT 1.24.4 CPU compatibility checks.
 
@@ -442,7 +436,7 @@ switch to build the runner, then generate cases explicitly:
 
 ```powershell
 python tools/ci_build/build.py --config Release --build_dir build/Windows --build_shared_lib --update --build --parallel `
-  --cmake_extra_defines onnxruntime_BUILD_EP_OP_CONFORMANCE_TESTS=ON
+  --cmake_extra_defines onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON
 $MainBuild = 'build/Windows/Release'
 $Generated = "$MainBuild/ep_op_conformance/generated-cases"
 python onnxruntime/test/ep_op_conformance/tools/create_cases_from_json.py `
@@ -505,19 +499,35 @@ Structurally valid but wrong expected outputs cannot be identified without an in
 include deliberately invalid CI scenarios in distributable cases. No runtime, plugin, EP selection, or ORT build is
 needed for packaging. [tools/test_package_cases.py](tools/test_package_cases.py) covers this packaging interface.
 
-### CI source-kit preparation
+### Preparing a source kit
+
+[tools/package_source_kit.py](tools/package_source_kit.py) packages the runner sources, build files, tools, examples,
+case definitions, notices, and a revision/hash manifest. Run it from an ORT checkout using the same Python/ONNX
+environment as case packaging:
+
+```powershell
+python onnxruntime/test/ep_op_conformance/tools/package_source_kit.py `
+  --output "$RunRoot/source-kit" --revision "$Revision"
+```
+
+The destination must be fresh. This command needs no runtime, runner, or plugin binaries. It does not generate
+cases or prepare CI scenarios, and the internal design document is not included. The vendored ORT 1.24.4 public
+headers are included with the runner sources.
+
+### CI artifact preparation
 
 [tools/ci/package_artifacts.py](tools/ci/package_artifacts.py) provides `create`, `verify`, and `stage` commands. `create` takes
-`--generated`, `--runner`, `--runtime`, `--plugin`, `--revision`, and a fresh `--output`. It packages source with
-notices/contracts, exact main-build positives plus derived scenarios, and matching native runtime SDK/plugin fixtures
-as three independent CI artifacts. The case artifact contains a canonical `cases.zip` created by the reusable
-packager and a separate `negative-fixtures.zip` with CI-only kind `ci-fixtures`, created using the same archive/hash
+`--generated`, `--runner`, `--runtime`, `--plugin`, `--revision`, and a fresh `--output`. It delegates source-kit creation
+to the reusable kit builder, and separately packages exact main-build positives plus derived scenarios and matching
+native runtime/plugin fixtures as three independent CI artifacts. The case artifact contains a canonical
+`cases.zip` created by the reusable packager and a separate `negative-fixtures.zip` with CI-only kind `ci-fixtures`,
+created using the same archive/hash
 mechanics without canonical validation. No public option bypasses case validation. `verify` takes `--source`,
 `--cases`, `--fixture`, and optional `--revision`.
 `stage` adds `--runner` and a fresh `--output`; optional `--minimum-runtime` selects CPU-only smoke instead of the
 matching fixture. Scenario bytes/profiles are checked against the producer package, never maintained as goldens.
 [tools/test_infrastructure.py](tools/test_infrastructure.py) checks generation reuse/invalidation, immutability,
-package hashes, revision agreement, and fixture SDK header closure using the ORT build/test Python environment.
+package hashes, revision agreement, and vendored header closure using the ORT build/test Python environment.
 
 To rehearse with that environment and a fresh destination:
 
@@ -528,7 +538,7 @@ python onnxruntime/test/ep_op_conformance/tools/ci/prepare_bundle.py `
 ```
 
 Preparation writes source/tool hashes, runtime and bundle-file hashes, and producer package versions
-to `prepared.json`; packaged staging also retains all three manifests, including the fixture SDK header hashes,
+to `prepared.json`; packaged staging also retains all three manifests, including the source kit's vendored header hashes,
 and generation metadata. Consumption checks
 file hashes before execution and retains this provenance with reports. This is bounded bundle provenance, not
 complete device/plugin provenance or a released conformance kit. Outputs must be fresh and are never overwritten.

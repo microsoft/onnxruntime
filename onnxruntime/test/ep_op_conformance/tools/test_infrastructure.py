@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
 import json
 import shutil
 import subprocess
@@ -18,6 +21,7 @@ from create_cases_from_json import (
     validate_fields,
     verify_generated,
 )
+from package_source_kit import create as create_source_kit
 
 
 class BuildConfigurationTest(unittest.TestCase):
@@ -48,7 +52,6 @@ class BuildConfigurationTest(unittest.TestCase):
                 tempfile.TemporaryDirectory() as temporary,
             ):
                 root = Path(temporary)
-                (root / "onnxruntime_cxx_api.h").touch()
                 result = subprocess.run(
                     [
                         cmake,
@@ -58,7 +61,6 @@ class BuildConfigurationTest(unittest.TestCase):
                         str(root / "build"),
                         "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
                         f"-DEP_OP_CONFORMANCE_BUILD_TESTS={'ON' if build_tests else 'OFF'}",
-                        f"-DEP_OP_CONFORMANCE_ORT_INCLUDE_DIR={root}",
                         *[f"-D{name}={'unused' if name in supplied else ''}" for name in dependencies],
                         f"-DCMAKE_CXX_STANDARD={standard}",
                     ],
@@ -75,6 +77,7 @@ class BuildConfigurationTest(unittest.TestCase):
                     self.assertIn("CMAKE_PROJECT_NAME:STATIC=ort_ep_op_conformance", cache)
                     self.assertIn("CMAKE_CXX_STANDARD:UNINITIALIZED=23", cache)
                     self.assertNotIn("EP_OP_CONFORMANCE_FETCH_DEPS", cache)
+                    self.assertNotIn("EP_OP_CONFORMANCE_ORT_INCLUDE_DIR", cache)
                     self.assertNotIn("BUILD_TESTING:", cache)
                     for suffix in ("RUNTIME", "PLUGIN", "CPP_CASES"):
                         self.assertNotIn(f"EP_OP_CONFORMANCE_TEST_{suffix}:", cache)
@@ -89,7 +92,7 @@ class BuildConfigurationTest(unittest.TestCase):
                     else:
                         self.assertFalse(ctest.exists())
 
-    def test_standalone_runner_requires_consumer_sdk(self):
+    def test_standalone_runner_requires_vendored_headers(self):
         cmake = shutil.which("cmake")
         if cmake is None:
             self.skipTest("CMake is required for the standalone configuration check")
@@ -99,6 +102,7 @@ class BuildConfigurationTest(unittest.TestCase):
             source.mkdir()
             shutil.copy2(ROOT / "CMakeLists.txt", source)
             shutil.copytree(ROOT / "runner", source / "runner")
+            shutil.rmtree(source / "runner/ort_1_24_4")
             (source / "include").mkdir()
             (source / "include/onnxruntime_cxx_api.h").touch()
             (source / "artifact.json").write_text("{}", encoding="utf-8")
@@ -116,7 +120,7 @@ class BuildConfigurationTest(unittest.TestCase):
                 check=False,
             )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Set EP_OP_CONFORMANCE_ORT_INCLUDE_DIR", result.stdout + result.stderr)
+        self.assertIn("Vendored ORT 1.24.4 headers are missing", result.stdout + result.stderr)
 
     @unittest.skipUnless((ROOT.parents[2] / "cmake/CMakeLists.txt").is_file(), "Parent build is not in the source kit")
     def test_parent_runner_requires_exceptions(self):
@@ -131,7 +135,7 @@ class BuildConfigurationTest(unittest.TestCase):
                     str(ROOT.parents[2] / "cmake"),
                     "-B",
                     str(Path(temporary) / "build"),
-                    "-Donnxruntime_BUILD_EP_OP_CONFORMANCE_TESTS=ON",
+                    "-Donnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON",
                     "-Donnxruntime_BUILD_SHARED_LIB=ON",
                     "-Donnxruntime_MINIMAL_BUILD=OFF",
                     "-Donnxruntime_EXTENDED_MINIMAL_BUILD=OFF",
@@ -402,6 +406,48 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(set(self.root.iterdir()), {self.definitions, output})
 
 
+class SourceKitTest(unittest.TestCase):
+    def test_create_without_runtime_or_plugin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "source-kit"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "tools/package_source_kit.py"),
+                    "--output",
+                    str(output),
+                    "--revision",
+                    "test-revision",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            metadata = verify(output, "source-kit", "test-revision")
+            self.assertEqual(metadata["minimum_runtime_api"], 24)
+            self.assertIn("runner/main.cc", metadata["files"])
+            self.assertIn("tools/package_source_kit.py", metadata["files"])
+            headers = output / "runner/ort_1_24_4"
+            self.assertEqual(len(list(headers.glob("*.h"))), 12)
+            self.assertIn("#define ORT_API_VERSION 24", (headers / "onnxruntime_c_api.h").read_text(encoding="utf-8"))
+            self.assertFalse((output / "CONTRACT.md").exists())
+            self.assertFalse((output / "include").exists())
+            self.assertFalse(list(output.rglob("*.dll")))
+            self.assertFalse(list(output.rglob("*.exe")))
+
+    def test_existing_destination_preserved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "source-kit"
+            output.mkdir()
+            sentinel = output / "keep.txt"
+            sentinel.write_text("existing output")
+            with self.assertRaisesRegex(ValueError, "immutable"):
+                create_source_kit(output, "test-revision")
+            self.assertEqual(list(output.iterdir()), [sentinel])
+            self.assertEqual(sentinel.read_text(), "existing output")
+
+
 class InfrastructureTest(unittest.TestCase):
     def setUp(self):
         revision = patch.dict("os.environ", {"GITHUB_SHA": "test-revision"})
@@ -482,9 +528,11 @@ class InfrastructureTest(unittest.TestCase):
         output = self.package()
         self.assertEqual(verify_all(output / "source-kit", output / "cases", output / "fixture"), "test-revision")
         self.assertFalse((output / "source-kit/include").exists())
-        self.assertTrue((output / "fixture/include/onnxruntime_ep_c_api.h").is_file())
+        self.assertFalse((output / "source-kit/CONTRACT.md").exists())
+        self.assertTrue((output / "source-kit/runner/ort_1_24_4/onnxruntime_ep_c_api.h").is_file())
+        self.assertFalse((output / "fixture/include").exists())
         self.assertNotIn("source_header_api", verify(output / "source-kit", "source-kit"))
-        self.assertIn("source_header_api", verify(output / "fixture", "fixture"))
+        self.assertNotIn("source_header_api", verify(output / "fixture", "fixture"))
         self.assertFalse(list((output / "source-kit").rglob("*.dll")))
         self.assertFalse(list((output / "source-kit").rglob("*.exe")))
         with zipfile.ZipFile(output / "cases/cases.zip") as canonical:
@@ -552,11 +600,11 @@ class InfrastructureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "closure"):
             verify(output / "fixture", "fixture")
 
-    def test_package_missing_sdk_header_rejected(self):
+    def test_package_missing_vendored_header_rejected(self):
         output = self.package()
-        (output / "fixture/include/onnxruntime_cxx_api.h").unlink()
+        (output / "source-kit/runner/ort_1_24_4/onnxruntime_cxx_api.h").unlink()
         with self.assertRaisesRegex(ValueError, "closure"):
-            verify(output / "fixture", "fixture")
+            verify(output / "source-kit", "source-kit")
 
     def test_package_revision_mismatch_rejected(self):
         output = self.package()
@@ -575,7 +623,7 @@ class InfrastructureTest(unittest.TestCase):
     def test_package_compatibility_mismatch_rejected(self):
         output = self.package()
         fixture = output / "fixture"
-        seal(fixture, "fixture", "test-revision", ort_version="bad", minimum_runtime_api=24, source_header_api=32)
+        seal(fixture, "fixture", "test-revision", ort_version="bad", minimum_runtime_api=24)
         with self.assertRaisesRegex(ValueError, "compatibility"):
             verify_all(output / "source-kit", output / "cases", fixture)
 

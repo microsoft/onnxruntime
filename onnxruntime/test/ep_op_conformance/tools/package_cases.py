@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
 """Package existing conformance cases without regenerating models or expected outputs."""
 
 import argparse

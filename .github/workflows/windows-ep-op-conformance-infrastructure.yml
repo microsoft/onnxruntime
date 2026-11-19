@@ -133,7 +133,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/ep-op-conformance/cases
 
-      - name: Download Matching Runtime SDK And Plugin By Immutable ID
+      - name: Download Matching Runtime And Plugin By Immutable ID
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           artifact-ids: ${{ needs.checks.outputs.fixture-id }}
@@ -169,7 +169,6 @@ jobs:
           $python = "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/python.exe"
           New-Item -ItemType Directory -Force "$root/diagnostics" | Out-Null
           & $cmake -S "$root/source" -B "$root/build" -G 'Visual Studio 17 2022' -A x64 `
-            "-DEP_OP_CONFORMANCE_ORT_INCLUDE_DIR=$root/fixture/include" `
             "-DPYTHON_EXECUTABLE=$python" *> "$root/diagnostics/configure.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$root/diagnostics/configure.log" -Tail 80; exit 1 }
           & $cmake --build "$root/build" --config RelWithDebInfo `

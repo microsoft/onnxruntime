@@ -427,10 +427,10 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
   VERSION
 ```
 
-The source kit must include standalone build files, dependency declarations, applicable notices, and usage/contract
-documentation, but not ORT headers. Consumers supply the public headers from the SDK matching their runtime through
-`EP_OP_CONFORMANCE_ORT_INCLUDE_DIR`; the parent ORT build supplies its own header path. No checkout-relative header fallback is
-permitted. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
+The source kit must include standalone build files, dependency declarations, applicable notices, usage/contract
+documentation, and the vendored ORT 1.24.4 public headers (API 24) under `runner/ort_1_24_4`. Both standalone and
+parent ORT builds use this fixed header baseline independently of the runtime under test. No external ORT SDK
+header input is required. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
 at build time. A built runner requires only cases, a profile, a compatible native runtime/provider, and their native
 dependencies at execution. Offline dependency acquisition is not an initial requirement.
 
@@ -515,8 +515,8 @@ reproducibility records or runtime source-file dependencies. Full reports/kits s
 schema revisions, source revision/local patch identity, model/tensor/profile hashes, generator version/seeds, runtime
 and EP/plugin version/hash, selected device/environment, per-dataset/check evidence, and coverage selection. Unknown
 EP provenance stays unknown, not fabricated. The CPU CI bundle's `prepared.json` records source/tool, runtime, and
-staged-file hashes plus producer package versions; packaged staging retains SDK header hashes in the matching
-runtime fixture manifest. Its consumer verifies staged-file hashes. Complete
+staged-file hashes plus producer package versions; packaged staging retains vendored header hashes in the source
+kit manifest. Its consumer verifies staged-file hashes. Complete
 generic-report hashes, device/plugin provenance, release metadata, richer summaries, and migration equivalence checks
 remain future work; a selected-case PASS does not prove migration completeness.
 
@@ -546,7 +546,7 @@ must route corpus, producer, runner, profile, and relevant public API changes to
 
 ### Shared build and case artifacts
 
-The standalone CMake runner is exposed through `onnxruntime_BUILD_EP_OP_CONFORMANCE_TESTS=ON` as an opt-in ORT subproject.
+The standalone CMake runner is exposed through `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON` as an opt-in ORT subproject.
 Both modes build the same
 sources and public API boundary. The parent build supplies public ONNX/protobuf/JSON targets and includes, without
 private ORT libraries, a second dependency-fetch stack, or a second runner implementation. C++20 stays target-local.
@@ -621,9 +621,9 @@ The profile, not the display label, selects the EP. This does not add provider a
 
 The [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) checks out the same
 revision, tests generation/packaging and C++ export/replay using relocated main-build binaries, and publishes exact
-positives, derived scenarios/profiles, runner source, and matching runtime SDK/plugin fixtures. Source/case/fixture
+positives, derived scenarios/profiles, runner source with vendored public headers, and matching runtime/plugin fixtures. Source/case/fixture
 manifests independently record revisions, versions, API, input/producer identity, and file hashes. Its no-checkout
-source-kit job verifies agreement, builds packaged sources against the fixture SDK headers and hash-pinned public dependencies,
+source-kit job verifies agreement, builds packaged sources against the vendored ORT 1.24.4 headers and hash-pinned public dependencies,
 and validates the native comparator. It stages bundles for a fresh execution job without source/build directories or
 Python setup. PATH is restricted to System32. Matching-runtime plugin scenarios enforce two mandatory
 Mul passes, comparison failure, unskipped Add session failure with fallback prohibited, reasoned skips, and intended

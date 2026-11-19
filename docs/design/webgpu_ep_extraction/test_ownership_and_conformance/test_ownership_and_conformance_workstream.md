@@ -218,7 +218,7 @@ a strict sequence and are distinct from the design's generic-test migration phas
 
 ### 1. Main-build integration and CPU CI
 
-**Implemented:** `onnxruntime_BUILD_EP_OP_CONFORMANCE_TESTS=ON` exposes the existing project using parent public
+**Implemented:** `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON` exposes the existing project using parent public
 dependency targets. Generation reuses the build's `Python_EXECUTABLE` and records installed producer package versions.
 The runner target depends on input-keyed build-tree cases and the shared runtime, but registers no provider execution
 with CTest. The Windows source workflow enables this option and hands a CPU-only native bundle to a dedicated job

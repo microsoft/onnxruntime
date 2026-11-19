@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
 """Package CI source/native fixtures using the reusable canonical-case archive tool."""
 
 import argparse
@@ -23,6 +26,7 @@ from package_cases import (
     write_archive,
     write_json,
 )
+from package_source_kit import create as create_source_kit
 
 from ci.prepare_bundle import prepare
 
@@ -45,25 +49,11 @@ def create(generated, runtime, plugin, output, revision, runner):
     source = ROOT.parents[2]
     try:
         kit = output / "source-kit"
-        kit.mkdir(parents=True)
-        shutil.copy2(ROOT / "CMakeLists.txt", kit)
-        shutil.copy2(ROOT / "SOURCE_KIT.md", kit / "README.md")
-        for directory in ("runner", "tools", "examples", "cases"):
-            shutil.copytree(ROOT / directory, kit / directory, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        for name in ("LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"):
-            shutil.copy2(source / name, kit / name)
-        shutil.copy2(
-            source
-            / "docs/design/webgpu_ep_extraction/test_ownership_and_conformance/ep_operator_conformance_design.md",
-            kit / "CONTRACT.md",
-        )
+        create_source_kit(kit, revision)
         common = {
             "ort_version": (source / "VERSION_NUMBER").read_text().strip(),
             "minimum_runtime_api": 24,
         }
-        seal(
-            kit, "source-kit", revision, **common, dependency_build="CMake FetchContent hash-pinned public dependencies"
-        )
         cases = output / "cases"
         cases.mkdir()
         package_cases(
@@ -100,18 +90,11 @@ def create(generated, runtime, plugin, output, revision, runner):
         for binary in (runtime, plugin, runtime.with_name("onnxruntime_providers_shared.dll")):
             if binary in (runtime, plugin) or binary.exists():
                 shutil.copy2(binary, fixture / binary.name)
-        headers = source / "include/onnxruntime/core/session"
-        (fixture / "include").mkdir()
-        for header in headers.glob("*.h"):
-            shutil.copy2(header, fixture / "include" / header.name)
-        api_header = (headers / "onnxruntime_c_api.h").read_text(encoding="utf-8")
-        source_api = int(re.search(r"#define ORT_API_VERSION (\d+)", api_header)[1])
         seal(
             fixture,
             "fixture",
             revision,
             **common,
-            source_header_api=source_api,
             host_prerequisite="Windows x64; MSVC 2015-2022 redistributable",
             plugin_runtime_contract="Runtime and example_plugin_ep built together in this source job",
         )
