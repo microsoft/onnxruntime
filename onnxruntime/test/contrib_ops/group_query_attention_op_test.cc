@@ -3349,6 +3349,67 @@ TEST(GroupQueryAttentionTest, GroupedFlashAttention_QkScaleOverflow_CPU) {
   }
 }
 
+// Attention is a convex combination of V, so finite values a few ULPs below FLT_MAX must not round to infinity, in
+// the final normalization (unsplit) or in the merge of cache splits (four threads).
+TEST(GroupQueryAttentionTest, GroupedFlashAttention_NearMaxValuesStayFinite_CPU) {
+  concurrency::ThreadPool thread_pool(&Env::Default(), ThreadOptions{}, nullptr, 4, concurrency::kSpinDurationDefault,
+                                      false);
+  constexpr int head_size = 8;
+  const float value = std::nextafter(std::nextafter(std::numeric_limits<float>::max(), 0.0f), 0.0f);
+  struct NearMaxCase {
+    int total_length;
+    bool use_sink;
+    float sink;
+    bool split;
+  };
+  for (const NearMaxCase& c : {NearMaxCase{15, true, -40.0f, false}, NearMaxCase{15, false, 0.0f, false},
+                               NearMaxCase{255, true, -40.0f, false}, NearMaxCase{1000, false, 0.0f, true},
+                               NearMaxCase{2049, true, 5.0f, true}}) {
+    for (int group_size : {1, 3}) {
+      SCOPED_TRACE(testing::Message() << "total_length=" << c.total_length << " group=" << group_size
+                                      << " sink=" << (c.use_sink ? c.sink : -INFINITY) << " split=" << c.split);
+      const int num_heads = group_size;
+      const std::vector<float> head_sink(num_heads, c.sink);
+      const std::vector<float> query(static_cast<size_t>(num_heads) * head_size, 0.0f);
+      const std::vector<float> key(static_cast<size_t>(c.total_length) * head_size, 0.0f);
+      const std::vector<float> values(key.size(), value);
+      std::vector<float> output(query.size(), 0.0f);
+      const std::vector<int32_t> total_lengths{c.total_length};
+      const std::vector<int32_t> causal_offsets{c.total_length - 1};
+
+      contrib::GroupedFlashAttentionArgs<float> args;
+      args.batch_size = 1;
+      args.sequence_length = 1;
+      args.num_heads = num_heads;
+      args.kv_num_heads = 1;
+      args.head_size = args.v_head_size = head_size;
+      args.query = query.data();
+      args.q_head_stride = args.q_seq_stride = head_size;
+      args.q_batch_stride = query.size();
+      args.key = key.data();
+      args.value = values.data();
+      args.k_row_stride = args.v_row_stride = head_size;
+      args.k_head_stride = args.v_head_stride = args.k_batch_stride = args.v_batch_stride = key.size();
+      args.output = output.data();
+      args.o_head_stride = head_size;
+      args.o_seq_stride = args.o_batch_stride = output.size();
+      args.total_lengths = total_lengths.data();
+      args.causal_offsets = causal_offsets.data();
+      args.use_sink = c.use_sink;
+      args.head_sink = c.use_sink ? head_sink.data() : nullptr;
+      ASSERT_STATUS_OK(contrib::RunGroupedFlashAttention(args, std::make_shared<CPUAllocator>(),
+                                                         c.split ? &thread_pool : nullptr));
+
+      const double expected = static_cast<double>(value) * c.total_length /
+                              (c.total_length + (c.use_sink ? std::exp(static_cast<double>(c.sink)) : 0.0));
+      for (size_t i = 0; i < output.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(output[i])) << "element " << i;
+        ASSERT_NEAR(output[i] / expected, 1.0, 1e-5) << "element " << i;
+      }
+    }
+  }
+}
+
 // The short ungrouped GEMV fallback must stay bounded too, including its KV-split path with fewer heads than threads.
 TEST(GroupQueryAttentionTest, UngroupedDecodeLargeFiniteValues_CPU) {
   ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", std::string("0")}}};

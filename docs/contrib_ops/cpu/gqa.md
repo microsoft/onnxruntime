@@ -506,8 +506,11 @@ New K/V rows are first appended to the present cache (parallel over batch × kv_
    Scaling probabilities before they multiply V (here and in the FP32 GEMV decode kernel) avoids large
    unnormalized sums. A probability too small for FP32 (below about `2^-150`, or `2^-126` with denormals
    flushed to zero) rounds to zero first, so its term is lost even where its product with a huge V would
-   be representable; many such terms can add up to more than the output's rounding error. Final FP32
-   rounding can still overflow to inf for outputs within a few ULPs of the FP32 maximum.
+   be representable; many such terms can add up to more than the output's rounding error. Where finite
+   inputs round past the FP32 maximum in the final normalization or the split merge, the output is
+   clamped to the maximum. The `P × V` accumulation of a tile isn't: with values within a few ULPs of the
+   FP32 maximum it can still round to inf, which stays inf even if a later tile's larger score would
+   have scaled it down.
 5. **SV GEMM** accumulates `P × V_tile` into the row accumulators.
 6. **Finalize**: divide by `l`, folding in the smooth-softmax or `head_sink` logit, and write the rows (converted back to FP16 for FP16 outputs). Rows past `query_seqlens` are not written.
 

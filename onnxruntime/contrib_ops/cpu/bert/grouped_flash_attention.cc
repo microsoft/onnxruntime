@@ -395,7 +395,9 @@ class GroupedAttention {
       }
       float* a = acc + static_cast<size_t>(r) * v_head_size;
       for (size_t c = 0; c < v_head_size; ++c) {
-        a[c] *= factor;
+        // The output is a convex combination of V, so a finite accumulator can only round past FLT_MAX.
+        const float x = a[c] * factor;
+        a[c] = std::isinf(x) && std::isfinite(a[c]) ? std::copysign(std::numeric_limits<float>::max(), x) : x;
       }
       T* out = args_.output + static_cast<size_t>(b) * args_.o_batch_stride +
                static_cast<size_t>(s) * args_.o_seq_stride + static_cast<size_t>(h) * args_.o_head_stride;
@@ -622,6 +624,20 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
           const float* a = state + 3 * row_block + static_cast<size_t>(r) * v_head_size;
           for (size_t d = 0; d < v_head_size; ++d) {
             out[d] += weight * a[d];
+          }
+        }
+        // The merged row is a convex combination of V, so finite split outputs can only round past FLT_MAX.
+        for (size_t d = 0; d < v_head_size; ++d) {
+          if (std::isinf(out[d])) {
+            bool finite = true;
+            for (std::ptrdiff_t c = 0; c < plan.kv_splits; ++c) {
+              const float* state = states + static_cast<size_t>(c) * state_size;
+              finite = finite && (state[row_block + r] == 0.0f ||
+                                  std::isfinite(state[3 * row_block + static_cast<size_t>(r) * v_head_size + d]));
+            }
+            if (finite) {
+              out[d] = std::copysign(std::numeric_limits<float>::max(), out[d]);
+            }
           }
         }
         m[r] = row_max;
