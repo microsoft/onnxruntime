@@ -93,12 +93,17 @@ def generate(definitions: Path, destination: Path):
 def write_cases(cases, definitions, destination):
     identities = set()
     for case in cases:
-        validate_fields(case, ("id", "operator", "opset", "inputs", "outputs", "comparison"))
+        validate_fields(case, ("id", "operator", "opset", "inputs", "outputs", "comparison"), ("domain",))
         identity = case["id"]
         directory = case_directory_name(identity)
         if identity.lower() in identities:
             raise ValueError(f"Duplicate case ID (case-insensitive): {identity}")
         identities.add(identity.lower())
+        domain = case.get("domain", "")
+        if not isinstance(domain, str):
+            raise ValueError("Invalid operator domain: expected a string")
+        if domain == "ai.onnx":
+            domain = ""
         if (
             not isinstance(case["operator"], str)
             or not case["operator"]
@@ -134,7 +139,11 @@ def write_cases(cases, definitions, destination):
             if not definition.get("initializer", False)
         ]
         node = helper.make_node(
-            case["operator"], [value.name for value in inputs], [value.name for value in outputs], name="node1"
+            case["operator"],
+            [value.name for value in inputs],
+            [value.name for value in outputs],
+            name="node1",
+            domain=domain or None,
         )
         graph = helper.make_graph(
             [node],
@@ -143,7 +152,7 @@ def write_cases(cases, definitions, destination):
             [value_info(value) for value in outputs],
             initializer=initializers,
         )
-        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", case["opset"])], ir_version=10)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid(domain, case["opset"])], ir_version=10)
         onnx.checker.check_model(model)
         files = {"model.onnx": model.SerializeToString(deterministic=True)}
         dataset = {"inputs": [], "outputs": []}

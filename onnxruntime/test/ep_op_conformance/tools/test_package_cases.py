@@ -57,6 +57,21 @@ class PackageCasesTest(unittest.TestCase):
                         archive.read("cases/" + path.relative_to(self.cases).as_posix()), path.read_bytes()
                     )
 
+    def test_non_onnx_domain_and_opsets_preserved_without_registered_schema(self):
+        path = self.manifest.parent / self.document["model"]
+        model = onnx.load_model(path)
+        model.graph.node[0].domain = "com.example"
+        model.opset_import[0].domain = "com.example"
+        model.opset_import[0].version = 3
+        model.opset_import.add(domain="", version=14)
+        path.write_bytes(model.SerializeToString())
+        self.create()
+        metadata = package_cases.verify_cases_archive(self.archive)
+        description = next(case for case in metadata["cases"] if case["id"] == self.document["id"])
+        self.assertEqual(description["opsets"], {"com.example": 3, "": 14})
+        with zipfile.ZipFile(self.archive) as archive:
+            self.assertEqual(archive.read("cases/" + path.relative_to(self.cases).as_posix()), path.read_bytes())
+
     def test_newer_model_versions_are_recorded_not_rejected_by_installed_schemas(self):
         path = self.manifest.parent / self.document["model"]
         model = onnx.load_model(path)

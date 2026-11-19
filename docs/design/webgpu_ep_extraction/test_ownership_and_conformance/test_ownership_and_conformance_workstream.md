@@ -165,14 +165,14 @@ CPU uses an ordinary session; legacy EPs use applicable public append APIs; plug
 `GetEpDevices`, and `AppendExecutionProvider_V2`. Legacy provider DLLs are not automatically plugin API libraries.
 Requested unavailable providers/devices fail explicitly; the pilot is not a universal adapter implementation.
 
-The revised bounded contract covers inline dense float32, standard-domain successful cases, exact dtype/shape,
+The revised bounded contract covers inline dense float32, successful cases in runtime-supported domains, exact dtype/shape,
 absolute-plus-relative comparison with explicit NaN/infinity rules, once-per-dataset execution, required named target
 assignment, and no CPU fallback for non-CPU targets. Neither authoring nor manifest has `repeat_count`; the exporter
 rejects `num_run_calls_ != 1`. Profiles use only `builtin`/`plugin` and canonical `ep_name`, with CPU implicit in the
 built-in path and compatibility adapters internal. The opt-in `ConfigEpOpConformanceExport(directory, id)` captures once
 before the provider loop and continues original execution; unsupported custom verifiers/errors/settings are rejected.
 
-A small CPU-authored Mul export fixture and independent scalar Mul, initializer Mul, and broadcast Add data
+CPU-authored Mul and contrib Gelu export fixtures and independent scalar Mul, initializer Mul, and broadcast Add data
 definitions exist. They use one artifact loader/comparator. No existing shared authored variant has been retired;
 neither full generic migration/WebGPU parity nor an existing variant's canonical-source transfer is established.
 

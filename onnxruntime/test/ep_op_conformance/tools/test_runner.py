@@ -88,6 +88,34 @@ class RunnerTest(unittest.TestCase):
             )
             self.assertEqual(result["source"], manifest["source"])
 
+    def test_contrib_domain_assignment_and_execution(self):
+        definitions = self.root / "gelu.json"
+        definitions.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "cases": [
+                        {
+                            "id": "com.microsoft.Gelu.opset1.float32_vector",
+                            "domain": "com.microsoft",
+                            "operator": "Gelu",
+                            "opset": 1,
+                            "inputs": [{"name": "X", "shape": [3], "values": [-1, 0, 1]}],
+                            "outputs": [{"name": "Y", "shape": [3], "values": [-0.15865525, 0, 0.84134475]}],
+                            "comparison": {"atol": 1e-6, "rtol": 0, "nan_equal": False},
+                        }
+                    ],
+                }
+            )
+        )
+        cases = self.root / "contrib-cases"
+        generate(definitions, cases)
+        report = self.replay(cases=cases)
+        self.assertEqual(report["passed"], 1)
+        result = report["results"][0]
+        self.assertEqual(result["id"], "com.microsoft.Gelu.opset1.float32_vector")
+        self.assertEqual(result["assignment"][0]["ep_name"], "CPUExecutionProvider")
+
     def test_native_execution_without_source_or_python(self):
         staging = self.root / "native"
         staging.mkdir()
@@ -366,12 +394,16 @@ class RunnerTest(unittest.TestCase):
         path.write_bytes(model.SerializeToString())
         self.assertIn("float32", self.replay(2, case))
 
-    def test_custom_domain_rejected(self):
+    def test_unregistered_domain_fails_session_not_artifact_validation(self):
         path = self.scalar / "model.onnx"
         model = onnx.load_model(path)
-        model.graph.node[0].domain = "custom"
+        model.graph.node[0].domain = "test.unregistered"
+        model.opset_import.add(domain="test.unregistered", version=1)
         path.write_bytes(model.SerializeToString())
-        self.assertIn("standard-domain", self.replay(2, self.scalar))
+        report = self.replay(1, self.scalar)
+        self.assertEqual(report["results"][0]["phase"], "session")
+        self.assertIn("test.unregistered", report["results"][0]["reason"])
+        self.assertIn("not a registered", report["results"][0]["reason"])
 
     def test_duplicate_case_rejected(self):
         shutil.copytree(self.scalar, self.cases / "duplicate")

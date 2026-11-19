@@ -131,8 +131,6 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
   auto required_nodes = ep_op_conformance::Json::array();
   size_t node_index = 0;
   for (auto& node : *graph.mutable_node()) {
-    ORT_ENFORCE(node.domain().empty() || node.domain() == "ai.onnx",
-                "EP op conformance export only supports standard ONNX operators");
     if (node.name().empty()) {
       std::string name;
       do {

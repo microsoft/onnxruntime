@@ -225,8 +225,8 @@ def validate_cases(root):
         tensors = list(model.graph.initializer)
         nodes = set()
         for node in model.graph.node:
-            if node.domain not in ("", "ai.onnx") or not node.name or node.name in nodes:
-                raise ValueError("Expected uniquely named standard-domain nodes")
+            if not node.name or node.name in nodes:
+                raise ValueError("Expected uniquely named nodes")
             nodes.add(node.name)
             for attribute in node.attribute:
                 if attribute.type in (

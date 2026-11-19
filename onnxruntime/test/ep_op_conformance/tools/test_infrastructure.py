@@ -219,6 +219,51 @@ class GenerationTest(unittest.TestCase):
         self.definitions.write_bytes((ROOT / "cases/basic.json").read_bytes())
         self.destination = self.root / "output" / "cases"
 
+    def test_operator_domain_and_opset_preserved(self):
+        document = json.loads(self.definitions.read_text())
+        document["cases"] = [document["cases"][0]]
+        case = document["cases"][0]
+        case.update(id="com.example.Mul.opset3.float32_scalar", domain="com.example", opset=3)
+        self.definitions.write_text(json.dumps(document))
+        generate(self.definitions, self.destination)
+        model = onnx.load(self.destination / case_directory_name(case["id"]) / "model.onnx")
+        self.assertEqual(model.graph.node[0].domain, "com.example")
+        self.assertEqual([(entry.domain, entry.version) for entry in model.opset_import], [("com.example", 3)])
+
+    def test_explicit_onnx_domains_preserve_existing_artifacts(self):
+        document = json.loads(self.definitions.read_text())
+        generate(self.definitions, self.destination)
+        expected = {
+            path.relative_to(self.destination): path.read_bytes()
+            for path in self.destination.rglob("*")
+            if path.is_file()
+        }
+        for index, domain in enumerate(("", "ai.onnx")):
+            with self.subTest(domain=domain):
+                for case in document["cases"]:
+                    case["domain"] = domain
+                self.definitions.write_text(json.dumps(document))
+                destination = self.root / f"explicit-{index}"
+                generate(self.definitions, destination)
+                self.assertEqual(
+                    expected,
+                    {
+                        path.relative_to(destination): path.read_bytes()
+                        for path in destination.rglob("*")
+                        if path.is_file()
+                    },
+                )
+
+    def test_invalid_operator_domain_rejected(self):
+        document = json.loads(self.definitions.read_text())
+        for domain in (None, False, 1, [], {}):
+            with self.subTest(domain=domain):
+                document["cases"][0]["domain"] = domain
+                self.definitions.write_text(json.dumps(document))
+                with self.assertRaisesRegex(ValueError, "Invalid operator domain"):
+                    generate(self.definitions, self.destination)
+                self.assertFalse(self.destination.exists())
+
     def test_cases_written_before_next_case_is_built(self):
         document = json.loads(self.definitions.read_text())
         original_check = onnx.checker.check_model
@@ -399,6 +444,12 @@ class SourceKitTest(unittest.TestCase):
             self.assertIn("runner/CMakeLists.txt", metadata["files"])
             self.assertIn("runner/main.cc", metadata["files"])
             self.assertIn("tools/package_source_kit.py", metadata["files"])
+            self.assertIn("TEST_CONTRACTS.md", metadata["files"])
+            self.assertEqual(
+                (output / "TEST_CONTRACTS.md").read_bytes(), (ROOT / "docs/TEST_CONTRACTS.md").read_bytes()
+            )
+            self.assertEqual((output / "README.md").read_bytes(), (ROOT / "docs/SOURCE_KIT.md").read_bytes())
+            self.assertIn("[test contracts](TEST_CONTRACTS.md)", (output / "README.md").read_text(encoding="utf-8"))
             headers = output / "runner/ort_1_24_4"
             self.assertEqual(len(list(headers.glob("*.h"))), 12)
             self.assertIn("#define ORT_API_VERSION 24", (headers / "onnxruntime_c_api.h").read_text(encoding="utf-8"))

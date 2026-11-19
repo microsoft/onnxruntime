@@ -171,6 +171,34 @@ TEST_F(EpOpConformanceExportTest, MulFloat32Vector) {
   EXPECT_EQ(source_path, "onnxruntime/test/providers/cpu/ep_op_conformance_export_test.cc");
 }
 
+#ifndef DISABLE_CONTRIB_OPS
+TEST_F(EpOpConformanceExportTest, PreservesContribDomainAndOpset) {
+  constexpr const char* kGeluId = "com.microsoft.Gelu.opset1.float32_vector";
+  const auto directory = root_ / (std::string("case-") + kGeluId);
+  OpTester tester("Gelu", 1, kMSDomain);
+  tester.AddInput<float>("X", {3}, {-1.0f, 0.0f, 1.0f});
+  tester.AddOutput<float>("Y", {3}, {-0.15865525f, 0.0f, 0.84134475f}, false, 0.0f, 1e-6f);
+  tester.ConfigEpOpConformanceExport(directory.string(), kGeluId);
+  ASSERT_NO_THROW(RunOnCpu(tester));
+
+  const auto exported = ep_op_conformance::ReadCase(directory);
+  EXPECT_EQ(exported.manifest.at("id"), kGeluId);
+  ONNX_NAMESPACE::ModelProto model;
+  ASSERT_TRUE(model.ParseFromString(exported.model));
+  ASSERT_EQ(model.graph().node_size(), 1);
+  EXPECT_EQ(model.graph().node(0).domain(), kMSDomain);
+  EXPECT_EQ(model.graph().node(0).op_type(), "Gelu");
+  bool has_opset = false;
+  for (const auto& import : model.opset_import()) {
+    if (import.domain() == kMSDomain) {
+      EXPECT_EQ(import.version(), 1);
+      has_opset = true;
+    }
+  }
+  EXPECT_TRUE(has_opset);
+}
+#endif
+
 TEST_F(EpOpConformanceExportTest, RejectsMultipleRuns) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);

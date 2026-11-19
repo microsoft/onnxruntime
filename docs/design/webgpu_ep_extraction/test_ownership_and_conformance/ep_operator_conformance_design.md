@@ -142,8 +142,8 @@ uses `test_data_set_0/`; the exporter uses flat tensor files. Manifest-relative 
 
 ### Authoring JSON v1 (revised draft)
 
-The bounded generator represents one standard-domain node without attributes, subgraphs, or functions. Its model
-uses IR version 10, one authored opset import, and node name `node1`. This is not yet a general ONNX graph language.
+The bounded generator represents one node in an authored domain without attributes, subgraphs, or functions. Its model
+uses IR version 10, one opset import for that domain, and node name `node1`. This is not yet a general ONNX graph language.
 Unknown fields and unsupported representations must be rejected, not silently ignored.
 
 | Object | Fields and constraints |
@@ -151,7 +151,8 @@ Unknown fields and unsupported representations must be rejected, not silently ig
 | Document | Required `schema_version: 1`; nonempty `cases` array |
 | Case | Required `id`, `operator`, `opset`, `inputs`, `outputs`, `comparison`; no run-count field |
 | `id` | Structured case ID following the convention below; unique ignoring ASCII case; stable semantic identity, not an ordinal |
-| `operator`, `opset` | Standard ONNX operator name and supported positive integer opset; generated model must pass ONNX checking |
+| `domain` | Optional string, default `""` (ONNX); `"ai.onnx"` is normalized to `""`; other domains are preserved |
+| `operator`, `opset` | Operator name and positive integer opset within the selected domain; generated model must pass ONNX checking; custom-domain schemas are validated by the target runtime |
 | `inputs` | Ordered array of tensor definitions; order is the node input order; unique nonempty names |
 | `outputs` | Nonempty ordered array of authored expected tensors covering all outputs; unique names |
 | Tensor | Required `name`, `shape`, `values`; optional boolean `initializer` for an input, default false |
@@ -159,7 +160,7 @@ Unknown fields and unsupported representations must be rejected, not silently ig
 | `initializer` | True retains that input in the model's initializers and omits it from runtime feeds; not a comparison option |
 | `comparison` | Required `atol`, `rtol` (finite nonnegative numbers) and `nan_equal` (boolean); expanded to a policy for each output |
 
-New IDs follow the [case ID convention](../../../../onnxruntime/test/ep_op_conformance/README.md#case-id-convention):
+New IDs follow the [case ID convention](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#case-ids):
 `<domain>.<operator>.opset<version>.<descriptive_variant>`, with no mandatory dtype slot. IDs are stable and
 provider-neutral, while the model and tensors remain authoritative. Dots separate components, and the final variant
 contains only ASCII letters, digits, and underscores. The generator validates the structured syntax and
@@ -168,7 +169,7 @@ without restricting domain prefixes. Manifests, reports, and skip profiles retai
 
 This subset has implicit float32 type, finite JSON values representable as finite float32, one generated dataset, and
 one execution per dataset. No `repeat_count` exists in authoring or manifest v1. JSON definitions cannot express
-missing optional slots, nonstandard domains, attributes, arbitrary graphs, expected errors, or custom validators.
+missing optional slots, attributes, arbitrary graphs, expected errors, or custom validators.
 The generator must reject these rather than coerce them into this subset. Authored values are converted to float32
 once; generation must not obtain expected values by executing the EP under test.
 
@@ -223,9 +224,9 @@ The pilot tensor encoding is named, inline, dense float32 only: concrete dimensi
 either `float_data` or correctly sized `raw_data`, no external data or segments. Raw float bytes require a
 little-endian host in this pilot. Sparse tensors, containers, optional values, strings, other dtypes, and mixed-type
 storage are not implemented. Export additionally rejects functions/training graphs, nested/sparse graph attributes,
-nonstandard-domain nodes, and unsupported session/assertion behavior. Producer checks and runtime validation must
-not silently remove unsupported semantics; the exporter and JSON-to-artifact generator need not have identical
-authoring expressivity.
+and unsupported session/assertion behavior. Operator domains and their opset imports are preserved; the runtime must
+provide the schemas and execution support. Producer checks and runtime validation must not silently remove unsupported
+semantics; the exporter and JSON-to-artifact generator need not have identical authoring expressivity.
 
 ### Temporary C++ canonical source
 

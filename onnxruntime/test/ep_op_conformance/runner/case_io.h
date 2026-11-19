@@ -165,9 +165,8 @@ inline std::set<std::string> ValidateModel(const onnx::ModelProto& model) {
 
   std::set<std::string> names;
   for (const auto& node : graph.node()) {
-    if ((!node.domain().empty() && node.domain() != "ai.onnx") || node.name().empty() ||
-        !names.insert(node.name()).second) {
-      throw std::runtime_error("Conformance runner requires uniquely named standard-domain nodes");
+    if (node.name().empty() || !names.insert(node.name()).second) {
+      throw std::runtime_error("Conformance runner requires uniquely named nodes");
     }
 
     for (const auto& attribute : node.attribute()) {
