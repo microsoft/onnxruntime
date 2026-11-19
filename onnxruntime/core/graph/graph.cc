@@ -2848,6 +2848,22 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
         }
       }
 
+      // ONNX shape inference can't read data from an external file either, so a constant shape or length input
+      // saved as external data (e.g. Reshape's shape) would fail the load. Read it into a temporary TensorProto,
+      // with the same location rules as loading the initializer itself. If that fails, hand over the initializer
+      // as before.
+      if (utils::HasExternalDataInFile(*initializer)) {
+        std::unique_ptr<ExternalDataInfo> external_data_info;
+        auto temp_tensor_proto = std::make_unique<ONNX_NAMESPACE::TensorProto>();
+        if (ExternalDataInfo::Create(initializer->external_data(), external_data_info).IsOK() &&
+            utils::ValidateExternalDataPath(graph_.ModelPath(), external_data_info->GetRelPath()).IsOK() &&
+            utils::TensorProtoWithExternalDataToTensorProto(*initializer, graph_.ModelPath(), *temp_tensor_proto)
+                .IsOK()) {
+          temp_tensor_protos_.push_back(std::move(temp_tensor_proto));
+          return temp_tensor_protos_.back().get();
+        }
+      }
+
       return initializer;
     }
 

@@ -20,6 +20,7 @@
 #include "core/graph/model.h"
 #include "core/graph/model_editor_api_types.h"
 #include "core/graph/model_helpers.h"
+#include "core/graph/model_saving_options.h"
 #include "core/graph/node_attr_utils.h"
 #include "core/graph/op.h"
 #include "core/graph/ort_format_load_options.h"
@@ -32,6 +33,8 @@
 #include "onnx/defs/function.h"
 #include "core/graph/function_impl.h"
 #include "test/unittest_util/framework_test_utils.h"
+#include "test/unittest_util/graph_transform_test_builder.h"
+#include "test/util/include/temp_dir.h"
 
 #ifdef __GNUC__
 #define UNUSED __attribute__((unused))
@@ -4079,6 +4082,90 @@ TEST_F(GraphTest, ExcessiveSubgraphDepthRejectedFromLvalueProto) {
   ASSERT_FALSE(status.IsOK());
   EXPECT_EQ(status.Code(), common::NOT_IMPLEMENTED);
   EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("exceeds the maximum supported depth"));
+}
+
+// Shape inference reads constant initializers such as Reshape's shape or GQA's total_sequence_length. When such an
+// initializer is saved as external data in a file, loading the model must still infer the shapes that depend on it.
+TEST_F(GraphTest, ShapeInferenceReadsInitializersFromExternalDataFile) {
+  enum class Op { kReshape,
+                  kGroupQueryAttention,
+                  kMultiHeadLatentAttention };
+  // A lambda, so a failed assertion for one op still runs the others.
+  auto check = [&](Op op) {
+    TemporaryDirectory tmp_dir(ORT_TSTR("shape_inference_external_data_test"));
+    const std::filesystem::path model_path = std::filesystem::path(tmp_dir.Path()) / ORT_TSTR("model.onnx");
+    const std::filesystem::path data_path = ORT_TSTR("model.onnx.data");
+
+    // The output whose shape depends on the initializer's value, and its expected shape.
+    std::string checked_output;
+    std::vector<int64_t> expected_shape;
+    {
+      const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 20}, {kMSDomain, 1}};
+      Model model("external_shape_data", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                  domain_to_version, {}, *logger_);
+      Graph& graph = model.MainGraph();
+      ModelTestBuilder builder(graph);
+      NodeArg* output = builder.MakeOutput();
+      if (op == Op::kReshape) {
+        NodeArg* data = builder.MakeInput<float>(std::vector<int64_t>{2, 4});
+        NodeArg* shape = builder.MakeInitializer<int64_t>({2}, {4, 2});
+        builder.AddNode("Reshape", {data, shape}, {output});
+        checked_output = output->Name();
+        expected_shape = {4, 2};
+      } else {
+        NodeArg* empty = builder.MakeEmptyInput();
+        NodeArg* query = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 16});
+        NodeArg* key = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 8});
+        NodeArg* seqlens_k = builder.MakeInput<int32_t>(std::vector<int64_t>{1});
+        NodeArg* total_sequence_length = builder.MakeInitializer<int32_t>({1}, {4});
+        NodeArg* present_key = builder.MakeOutput();
+        if (op == Op::kGroupQueryAttention) {
+          NodeArg* value = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 8});
+          NodeArg* present_value = builder.MakeOutput();
+          Node& node = builder.AddNode("GroupQueryAttention",
+                                       {query, key, value, empty, empty, seqlens_k, total_sequence_length},
+                                       {output, present_key, present_value}, kMSDomain);
+          node.AddAttribute("num_heads", int64_t{2});
+          node.AddAttribute("kv_num_heads", int64_t{1});
+          expected_shape = {1, 1, 4, 8};
+        } else {
+          Node& node = builder.AddNode("MultiHeadLatentAttention",
+                                       {query, key, empty, seqlens_k, total_sequence_length},
+                                       {output, present_key}, kMSDomain);
+          node.AddAttribute("num_heads", int64_t{2});
+          node.AddAttribute("v_head_size", int64_t{4});
+          node.AddAttribute("v_offset", int64_t{4});
+          node.AddAttribute("scale", 0.5f);
+          expected_shape = {1, 1, 4, 8};
+        }
+        checked_output = present_key->Name();
+      }
+      builder.SetGraphOutputs();
+      ASSERT_STATUS_OK(graph.Resolve());
+      ASSERT_STATUS_OK(Model::SaveWithExternalInitializers(model, model_path, data_path, ModelSavingOptions(1)));
+    }
+
+    ONNX_NAMESPACE::ModelProto model_proto;
+    ASSERT_STATUS_OK(Model::Load(model_path.native(), model_proto));
+    ASSERT_EQ(model_proto.graph().initializer_size(), 1);
+    ASSERT_TRUE(utils::HasExternalDataInFile(model_proto.graph().initializer(0)));
+
+    std::shared_ptr<Model> loaded;
+    ASSERT_STATUS_OK(Model::Load(model_path.native(), loaded, nullptr, *logger_));
+    const NodeArg* arg = loaded->MainGraph().GetNodeArg(checked_output);
+    ASSERT_NE(arg, nullptr);
+    const auto* shape = arg->Shape();
+    ASSERT_NE(shape, nullptr);
+    ASSERT_EQ(shape->dim_size(), static_cast<int>(expected_shape.size()));
+    for (int i = 0; i < shape->dim_size(); ++i) {
+      ASSERT_TRUE(shape->dim(i).has_dim_value()) << "dim " << i;
+      EXPECT_EQ(shape->dim(i).dim_value(), expected_shape[i]) << "dim " << i;
+    }
+  };
+  for (Op op : {Op::kReshape, Op::kGroupQueryAttention, Op::kMultiHeadLatentAttention}) {
+    SCOPED_TRACE(testing::Message() << "op=" << static_cast<int>(op));
+    check(op);
+  }
 }
 
 }  // namespace test
