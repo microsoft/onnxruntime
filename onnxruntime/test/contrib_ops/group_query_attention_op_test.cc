@@ -3595,14 +3595,18 @@ TEST(GroupQueryAttentionTest, GroupedFlashAttentionMatchesPerHeadPath_CPU) {
 }
 
 // Runs fp16 GQA over an 8K cache, new_tokens of which are new (causal), and returns the largest relative L2 error per
-// (token, head) of the output against fp64. fp16 rounding of the output alone gives about 2e-4.
-static double Fp16AttentionErrorVsFp64(int new_tokens) {
+// (token, head) of the output against fp64. fp16 rounding of the output alone gives about 2e-4. With padded_length,
+// the new tokens are the valid rows of a right-padded chunk of that many rows (query_seqlens).
+static double Fp16AttentionErrorVsFp64(int new_tokens, int padded_length = 0) {
   constexpr int num_heads = 6;
   constexpr int kv_num_heads = 2;
   constexpr int group_size = num_heads / kv_num_heads;
   constexpr int head_size = 128;
   constexpr int total_length = 8192;
   const int past_length = total_length - new_tokens;
+  const int rows = std::max(new_tokens, padded_length);
+  // Room for the whole padded chunk after the past rows.
+  const int capacity = past_length + rows;
 
   std::mt19937 random(11);
   std::normal_distribution<float> distribution(0.0f, 1.0f);
@@ -3611,8 +3615,8 @@ static double Fp16AttentionErrorVsFp64(int new_tokens) {
     for (auto& value : values) value = MLFloat16(distribution(random));
     return values;
   };
-  const size_t q_size = static_cast<size_t>(new_tokens) * num_heads * head_size;
-  const size_t new_kv_size = static_cast<size_t>(new_tokens) * kv_num_heads * head_size;
+  const size_t q_size = static_cast<size_t>(rows) * num_heads * head_size;
+  const size_t new_kv_size = static_cast<size_t>(rows) * kv_num_heads * head_size;
   const std::vector<MLFloat16> query = make(q_size);
   const std::vector<MLFloat16> new_key = make(new_kv_size);
   const std::vector<MLFloat16> new_value = make(new_kv_size);
@@ -3622,20 +3626,33 @@ static double Fp16AttentionErrorVsFp64(int new_tokens) {
   OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
   tester.AddAttribute<int64_t>("num_heads", num_heads);
   tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
-  tester.AddInput<MLFloat16>("query", {1, new_tokens, num_heads * head_size}, query);
-  tester.AddInput<MLFloat16>("key", {1, new_tokens, kv_num_heads * head_size}, new_key);
-  tester.AddInput<MLFloat16>("value", {1, new_tokens, kv_num_heads * head_size}, new_value);
+  tester.AddInput<MLFloat16>("query", {1, rows, num_heads * head_size}, query);
+  tester.AddInput<MLFloat16>("key", {1, rows, kv_num_heads * head_size}, new_key);
+  tester.AddInput<MLFloat16>("value", {1, rows, kv_num_heads * head_size}, new_value);
   tester.AddInput<MLFloat16>("past_key", {1, kv_num_heads, past_length, head_size}, past_key);
   tester.AddInput<MLFloat16>("past_value", {1, kv_num_heads, past_length, head_size}, past_value);
   tester.AddInput<int32_t>("seqlens_k", {1}, {total_length - 1});
-  tester.AddInput<int32_t>("total_sequence_length", {1}, {total_length});
-  const size_t present_size = static_cast<size_t>(kv_num_heads) * total_length * head_size;
-  tester.AddOutput<MLFloat16>("output", {1, new_tokens, num_heads * head_size}, std::vector<MLFloat16>(q_size));
-  tester.AddOutput<MLFloat16>("present_key", {1, kv_num_heads, total_length, head_size},
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {capacity});
+  if (padded_length > 0) {
+    tester.AddOptionalInputEdge<MLFloat16>();  // cos_cache
+    tester.AddOptionalInputEdge<MLFloat16>();  // sin_cache
+    tester.AddOptionalInputEdge<int64_t>();    // position_ids
+    tester.AddOptionalInputEdge<MLFloat16>();  // attention_bias
+    tester.AddOptionalInputEdge<MLFloat16>();  // head_sink
+    tester.AddOptionalInputEdge<float>();      // k_scale
+    tester.AddOptionalInputEdge<float>();      // v_scale
+    tester.AddOptionalInputEdge<MLFloat16>();  // q_norm_weight
+    tester.AddOptionalInputEdge<MLFloat16>();  // k_norm_weight
+    tester.AddInput<int32_t>("query_seqlens", {1}, {new_tokens});
+  }
+  const size_t present_size = static_cast<size_t>(kv_num_heads) * capacity * head_size;
+  tester.AddOutput<MLFloat16>("output", {1, rows, num_heads * head_size}, std::vector<MLFloat16>(q_size));
+  tester.AddOutput<MLFloat16>("present_key", {1, kv_num_heads, capacity, head_size},
                               std::vector<MLFloat16>(present_size));
-  tester.AddOutput<MLFloat16>("present_value", {1, kv_num_heads, total_length, head_size},
+  tester.AddOutput<MLFloat16>("present_value", {1, kv_num_heads, capacity, head_size},
                               std::vector<MLFloat16>(present_size));
-  tester.SetOutputTolerance(1e6f);  // compared below
+  // Compared below. Padding rows of the output and cache rows past the chunk are unspecified.
+  tester.SetCustomOutputVerifier([](const std::vector<OrtValue>&, const std::string&) {});
 
   SessionOptions session_options;
   session_options.intra_op_param.thread_pool_size = 4;
@@ -3694,6 +3711,11 @@ static double Fp16AttentionErrorVsFp64(int new_tokens) {
 // sums the scores and the softmax-weighted values in fp16, which at this length is off by about 1e-2 relative to fp64.
 TEST(GroupQueryAttentionTest, Fp16DecodeMatchesFp64_CPU) {
   EXPECT_LT(Fp16AttentionErrorVsFp64(1), 1e-3);
+}
+
+// A decode step right-padded to a fixed chunk (query_seqlens) must take the same path as the unpadded step.
+TEST(GroupQueryAttentionTest, Fp16PaddedDecodeMatchesFp64_CPU) {
+  EXPECT_LT(Fp16AttentionErrorVsFp64(1, /*padded_length*/ 6), 1e-3);
 }
 
 // fp16 prefill over a long cache accumulates in fp32 except on ARM64 cores with fp16 arithmetic but without FEAT_FHM

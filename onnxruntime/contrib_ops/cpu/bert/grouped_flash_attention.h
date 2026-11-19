@@ -91,5 +91,11 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
 // once enough rows share the tile.
 bool GroupedFlashAttentionReadsHalfCache(int sequence_length, int group_size);
 
+// The query tokens per batch entry that RunGroupedFlashAttention computes: the longest valid prefix of a right-padded
+// chunk, max_b min(query_lengths[b], sequence_length), or sequence_length without query_lengths. The kernel plans its
+// work and picks its fp16 cache reads from this count, so the valid rows of a padded step are computed exactly as in
+// the same step without the padding.
+int GroupedFlashAttentionQueryRows(int batch_size, int sequence_length, const int* query_lengths);
+
 }  // namespace contrib
 }  // namespace onnxruntime

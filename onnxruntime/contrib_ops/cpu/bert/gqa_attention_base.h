@@ -1369,7 +1369,8 @@ class GQAAttentionBase {
   // attention, local windows, softcap, attention bias and smooth softmax/head sink; other steps take another path.
   template <typename T>
   bool CanApplyAttentionGrouped(bool has_output_qk, bool has_present, bool read_only_cache, int sequence_length,
-                                int total_sequence_length, int batch_size, int head_size) const {
+                                int total_sequence_length, int batch_size, int head_size,
+                                const int32_t* query_seqlens = nullptr) const {
     if constexpr (std::is_same_v<T, float>) {
 #if defined(MLAS_TARGET_AMD64)
       // Short ungrouped decode can stay warm in cache, where GEMV avoids the grouped kernel's tile overhead.
@@ -1396,8 +1397,10 @@ class GQAAttentionBase {
     ORT_UNUSED_PARAMETER(head_size);
     ORT_UNUSED_PARAMETER(total_sequence_length);
     if constexpr (std::is_same_v<T, MLFloat16>) {
+      // A right-padded chunk is classified by its valid rows, so it computes them as the same chunk without padding.
       if (MlasGQASupported<T>(CblasNoTrans, CblasTrans) && MlasGQASupported<T>(CblasNoTrans, CblasNoTrans) &&
-          !UseGroupedFp16(sequence_length, total_sequence_length)) {
+          !UseGroupedFp16(GroupedFlashAttentionQueryRows(batch_size, sequence_length, query_seqlens),
+                          total_sequence_length)) {
         return false;
       }
     }

@@ -456,13 +456,25 @@ bool GroupedFlashAttentionReadsHalfCache(int sequence_length, int group_size) {
          MlasHalfAttnAccelerationSupported();
 }
 
+int GroupedFlashAttentionQueryRows(int batch_size, int sequence_length, const int* query_lengths) {
+  if (query_lengths == nullptr) {
+    return sequence_length;
+  }
+  int rows = 0;
+  for (int b = 0; b < batch_size; ++b) {
+    rows = std::max(rows, std::min(query_lengths[b], sequence_length));
+  }
+  return rows;
+}
+
 template <typename T>
 Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, AllocatorPtr allocator,
                                 ThreadPool* thread_pool) {
   ORT_RETURN_IF(args.num_heads <= 0 || args.kv_num_heads <= 0 || args.num_heads % args.kv_num_heads != 0,
                 "num_heads must be a positive multiple of kv_num_heads.");
   ORT_RETURN_IF(args.head_size <= 0 || args.v_head_size <= 0, "head sizes must be positive.");
-  if (args.batch_size <= 0 || args.sequence_length <= 0) {
+  const int query_rows = GroupedFlashAttentionQueryRows(args.batch_size, args.sequence_length, args.query_lengths);
+  if (args.batch_size <= 0 || query_rows <= 0) {
     return Status::OK();
   }
 
@@ -472,7 +484,7 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
     max_total_length = std::max<std::ptrdiff_t>(max_total_length, args.total_lengths[b]);
   }
   const int thread_count = std::max(1, ThreadPool::DegreeOfParallelism(thread_pool));
-  const WorkPlan plan = MakeWorkPlan(args.batch_size, args.sequence_length, args.num_heads, args.kv_num_heads,
+  const WorkPlan plan = MakeWorkPlan(args.batch_size, query_rows, args.num_heads, args.kv_num_heads,
                                      std::max<std::ptrdiff_t>(max_total_length, 1), thread_count);
 
   const size_t head_size = static_cast<size_t>(args.head_size);
@@ -496,7 +508,7 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
 #endif
   // fp16 tiles read in place need no fp32 copy and no packing. Every task of the step has at most row_block rows.
   const bool half_cache = !std::is_same_v<T, float> &&
-                          GroupedFlashAttentionReadsHalfCache(args.sequence_length, static_cast<int>(plan.group_size));
+                          GroupedFlashAttentionReadsHalfCache(query_rows, static_cast<int>(plan.group_size));
   const bool can_pack = !half_cache && packed_k_bytes > 0 && packed_v_bytes > 0;
   const bool pack_k = can_pack && (sub_rows > 1 || !kSingleRowTransposedKernel);
   const bool pack_v = can_pack && sub_rows > 1;
