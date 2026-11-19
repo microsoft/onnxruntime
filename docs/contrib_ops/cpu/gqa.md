@@ -511,12 +511,12 @@ New K/V rows are first appended to the present cache (parallel over batch × kv_
    clamped to the maximum. The `P × V` accumulation of a tile isn't: with values within a few ULPs of the
    FP32 maximum it can still round to inf, which stays inf even if a later tile's larger score would
    have scaled it down.
-5. **SV GEMM** accumulates `P × V_tile` into the row accumulators.
+5. **SV GEMM** accumulates `P × V_tile` into the row accumulators. Masked columns of a tile get zero weight but stay in the GEMM, so a NaN or infinite V row reaches every row of a GEMM row block that multiplies its tile, including rows that don't attend it. Which rows those are depends on the tiling, and so on the thread count; on the naive path such a row reaches every row.
 6. **Finalize**: divide by `l`, folding in the smooth-softmax or `head_sink` logit, and write the rows (converted back to FP16 for FP16 outputs). Rows past `query_seqlens` are not written.
 
 ### Work split and split-KV decode
 
-Tasks take as many GEMM row blocks as possible while there are still at least as many tasks as threads, so prefill loads each tile once for many query rows. When there are fewer tasks than about 4 per thread (2 for prefill-sized tasks), typically in decode or with few KV heads, caches whose attendable part `T` (with `local_window_size`, from the first query token's window on) is longer than 512 rows are split into at most `ceil(T / 512)` chunks, each a multiple of 128 rows except the last. Each chunk keeps its own `(m, l, acc)` state and a second parallel pass merges the chunks with a log-sum-exp reduction; a chunk whose softmax sum is NaN still takes part, and a chunk without mass joins with weight 0, so NaN scores, and NaN or infinite values at zero weight, propagate as they do without a split. Planning arithmetic uses `std::ptrdiff_t` over the int32 lengths.
+Tasks take as many GEMM row blocks as possible while there are still at least as many tasks as threads, so prefill loads each tile once for many query rows. When there are fewer tasks than about 4 per thread (2 for prefill-sized tasks), typically in decode or with few KV heads, caches whose attendable part `T` (with `local_window_size`, from the first query token's window on) is longer than 512 rows are split into at most `ceil(T / 512)` chunks, each a multiple of 128 rows except the last. Each chunk keeps its own `(m, l, acc)` state and a second parallel pass merges the chunks with a log-sum-exp reduction; a chunk whose softmax sum is NaN still takes part, and a chunk without mass joins with weight 0, so NaN scores, and NaN or infinite values at zero weight, propagate as they do without a split. Because the token blocks and the cache splits depend on the thread count, outputs can differ in the last bits between intra-op thread counts (about 1e-7 for FP32, one or two ULPs for FP16); at a fixed thread count they are deterministic. Planning arithmetic uses `std::ptrdiff_t` over the int32 lengths.
 
 ### Activation Conditions
 
@@ -792,6 +792,8 @@ One layer, 4 threads pinned to physical cores of a Xeon w5-2565X, LLC flushed be
 | 24 / 8 / 128 | 32.4 → 5.86 | 21.3 → 7.75 | 113.6 → 81.4 |
 | 32 / 8 / 128 | 48.0 → 6.00 | 28.2 → 7.92 | 154.2 → 105.6 |
 | 28 / 4 / 128 | 42.6 → 3.59 | 24.4 → 4.53 | 152.5 → 95.6 |
+
+Ungrouped FP32 steps of a few tokens (`num_heads == kv_num_heads`, 2 to 16 query tokens, such as speculative decoding verification) are about 1.1x to 1.3x slower than on the `MlasFlashAttentionGQA` tiled path they used before, on x64 and on Neoverse N1; the gap closes at about 64 tokens, and grouped heads and longer prompts are faster.
 
 #### Warm-cache dispatch checks
 
