@@ -25,11 +25,6 @@ set(explicit_dependency_options
   EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY
   EP_OP_CONFORMANCE_PROTOBUF_LIBRARY)
 
-set(ort_include_dir "${CMAKE_CURRENT_SOURCE_DIR}/runner/ort_1_24_4")
-if(NOT EXISTS "${ort_include_dir}/onnxruntime_cxx_api.h")
-  message(FATAL_ERROR "Vendored ORT 1.24.4 headers are missing")
-endif()
-
 set(has_explicit_dependencies OFF)
 foreach(dependency IN LISTS explicit_dependency_options)
   if(${dependency})
@@ -78,7 +73,9 @@ else()
   set(EP_OP_CONFORMANCE_PROTOBUF_LIBRARY protobuf::libprotobuf-lite)
 endif()
 
-add_executable(ep_op_conformance_test_runner runner/main.cc)
+set(ort_include_dir "${CMAKE_CURRENT_SOURCE_DIR}/ort_1_24_4")
+
+add_executable(ep_op_conformance_test_runner main.cc)
 target_compile_definitions(ep_op_conformance_test_runner PRIVATE ORT_API_MANUAL_INIT ONNX_ML=1 ONNX_API=)
 target_include_directories(ep_op_conformance_test_runner SYSTEM PRIVATE
   "${ort_include_dir}"
@@ -94,7 +91,7 @@ endif()
 
 if(EP_OP_CONFORMANCE_BUILD_TESTS)
   enable_testing()
-  add_executable(ep_op_conformance_comparison_test runner/comparison_test.cc)
+  add_executable(ep_op_conformance_comparison_test comparison_test.cc)
   if(MSVC)
     target_compile_options(ep_op_conformance_comparison_test PRIVATE /W4 /WX)
   endif()

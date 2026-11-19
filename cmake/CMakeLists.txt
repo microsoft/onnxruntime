@@ -2104,7 +2104,7 @@ if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
   set(EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR "$<TARGET_PROPERTY:${PROTOBUF_LIB},INTERFACE_INCLUDE_DIRECTORIES>")
   set(EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY onnx_proto)
   set(EP_OP_CONFORMANCE_PROTOBUF_LIBRARY "${PROTOBUF_LIB}")
-  add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance" "ep_op_conformance")
+  add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance/runner" "ep_op_conformance")
   add_dependencies(ep_op_conformance_test_runner onnxruntime)
 endif()
 

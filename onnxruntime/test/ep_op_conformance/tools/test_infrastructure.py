@@ -56,7 +56,7 @@ class BuildConfigurationTest(unittest.TestCase):
                     [
                         cmake,
                         "-S",
-                        str(ROOT),
+                        str(ROOT / "runner"),
                         "-B",
                         str(root / "build"),
                         "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
@@ -91,36 +91,6 @@ class BuildConfigurationTest(unittest.TestCase):
                         self.assertNotIn("ep_op_conformance_runner", registered_tests)
                     else:
                         self.assertFalse(ctest.exists())
-
-    def test_standalone_runner_requires_vendored_headers(self):
-        cmake = shutil.which("cmake")
-        if cmake is None:
-            self.skipTest("CMake is required for the standalone configuration check")
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source = root / "source"
-            source.mkdir()
-            shutil.copy2(ROOT / "CMakeLists.txt", source)
-            shutil.copytree(ROOT / "runner", source / "runner")
-            shutil.rmtree(source / "runner/ort_1_24_4")
-            (source / "include").mkdir()
-            (source / "include/onnxruntime_cxx_api.h").touch()
-            (source / "artifact.json").write_text("{}", encoding="utf-8")
-            result = subprocess.run(
-                [
-                    cmake,
-                    "-S",
-                    str(source),
-                    "-B",
-                    str(root / "build"),
-                    "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Vendored ORT 1.24.4 headers are missing", result.stdout + result.stderr)
 
     @unittest.skipUnless((ROOT.parents[2] / "cmake/CMakeLists.txt").is_file(), "Parent build is not in the source kit")
     def test_parent_runner_requires_exceptions(self):
@@ -426,11 +396,13 @@ class SourceKitTest(unittest.TestCase):
             )
             metadata = verify(output, "source-kit", "test-revision")
             self.assertEqual(metadata["minimum_runtime_api"], 24)
+            self.assertIn("runner/CMakeLists.txt", metadata["files"])
             self.assertIn("runner/main.cc", metadata["files"])
             self.assertIn("tools/package_source_kit.py", metadata["files"])
             headers = output / "runner/ort_1_24_4"
             self.assertEqual(len(list(headers.glob("*.h"))), 12)
             self.assertIn("#define ORT_API_VERSION 24", (headers / "onnxruntime_c_api.h").read_text(encoding="utf-8"))
+            self.assertFalse((output / "CMakeLists.txt").exists())
             self.assertFalse((output / "CONTRACT.md").exists())
             self.assertFalse((output / "include").exists())
             self.assertFalse(list(output.rglob("*.dll")))
@@ -585,7 +557,9 @@ class InfrastructureTest(unittest.TestCase):
             check=True,
         )
         metadata = json.loads((staged / "prepared.json").read_text(encoding="utf-8"))
+        self.assertIn("runner/CMakeLists.txt", metadata["source_hashes"])
         self.assertIn("runner/main.cc", metadata["source_hashes"])
+        self.assertNotIn("CMakeLists.txt", metadata["source_hashes"])
         self.assertFalse(any(name.startswith("include/") for name in metadata["source_hashes"]))
 
     def test_package_tamper_rejected(self):

@@ -18,7 +18,6 @@ def create(output, revision):
     source = ROOT.parents[2]
     try:
         output.mkdir(parents=True)
-        shutil.copy2(ROOT / "CMakeLists.txt", output)
         shutil.copy2(ROOT / "SOURCE_KIT.md", output / "README.md")
         for directory in ("runner", "tools", "examples", "cases"):
             shutil.copytree(ROOT / directory, output / directory, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))

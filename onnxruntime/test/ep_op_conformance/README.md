@@ -119,7 +119,7 @@ it does not require an ID-derived directory name, and the C++ export API still a
 
 ## Build the standalone runner
 
-[CMakeLists.txt](CMakeLists.txt) declares a standalone project that also works as an ORT subproject. It requires
+[runner/CMakeLists.txt](runner/CMakeLists.txt) declares a standalone project that also works as an ORT subproject. It requires
 CMake 3.28+, a C++20 toolchain, nlohmann JSON headers, matching generated ONNX protobuf headers/libraries,
 and protobuf headers/library. ORT 1.24.4 public headers (API 24) are vendored under
 [runner/ort_1_24_4](runner/ort_1_24_4/README.md). Match architecture, configuration, and C++ runtime across dependencies. The runtime
@@ -136,7 +136,7 @@ start at the repository root:
 ```powershell
 $Repo = (Get-Location).Path
 $ConformanceBuild = Join-Path $Repo 'build/ep_op_conformance/native'
-cmake -S "$Repo/onnxruntime/test/ep_op_conformance" -B "$ConformanceBuild" `
+cmake -S "$Repo/onnxruntime/test/ep_op_conformance/runner" -B "$ConformanceBuild" `
   -G 'Visual Studio 17 2022' -A x64 `
   "-DPYTHON_EXECUTABLE=$Repo/.venv/Scripts/python.exe"
 cmake --build "$ConformanceBuild" --config Release --target ep_op_conformance_test_runner ep_op_conformance_comparison_test
@@ -161,7 +161,7 @@ shared-library filenames. A single-configuration generator also needs `-DCMAKE_B
 ```powershell
 $Repo = (Get-Location).Path
 $ConformanceBuild = Join-Path $Repo 'build/ep_op_conformance/explicit'
-cmake -S "$Repo/onnxruntime/test/ep_op_conformance" -B "$ConformanceBuild" `
+cmake -S "$Repo/onnxruntime/test/ep_op_conformance/runner" -B "$ConformanceBuild" `
   '-DEP_OP_CONFORMANCE_JSON_INCLUDE_DIR=C:/deps/json/include' `
   '-DEP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR=C:/deps/onnx-generated' `
   '-DEP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR=C:/deps/protobuf/include' `

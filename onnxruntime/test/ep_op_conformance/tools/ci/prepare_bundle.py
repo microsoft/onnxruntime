@@ -115,7 +115,7 @@ def prepare(runner: Path, runtime: Path, output: Path, cases=None, plugin=None):
 
         source_files = [
             definitions,
-            ROOT / "CMakeLists.txt",
+            ROOT / "runner/CMakeLists.txt",
             ROOT / "runner/main.cc",
             ROOT / "runner/case_io.h",
             ROOT / "runner/comparison.h",

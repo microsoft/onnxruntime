@@ -8,7 +8,7 @@ WebGPU parity. The accompanying case archive and runtime/plugin fixture have ind
 On Windows x64 with Visual Studio 2022, CMake 3.28+, and Python 3.10+:
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S runner -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release --parallel 4
 ctest --test-dir build -C Release --output-on-failure
 ```
@@ -22,7 +22,7 @@ Both standalone and parent builds use this fixed baseline. No separate ORT SDK i
 CMake downloads hash-pinned public ONNX, protobuf, and JSON dependencies. No ORT checkout, source build, private
 headers, or private libraries are needed.
 Python may be used by dependency generation during the build. The license, third-party notices, and version file
-accompany these sources. Build dependencies and archive hashes are declared in the top-level CMake file.
+accompany these sources. Build dependencies and archive hashes are declared in `runner/CMakeLists.txt`.
 
 Alternatively, provide all five explicit dependency paths: `EP_OP_CONFORMANCE_JSON_INCLUDE_DIR`,
 `EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR`, `EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR`,

@@ -168,7 +168,7 @@ jobs:
           $cmake = "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/cmake.exe"
           $python = "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/python.exe"
           New-Item -ItemType Directory -Force "$root/diagnostics" | Out-Null
-          & $cmake -S "$root/source" -B "$root/build" -G 'Visual Studio 17 2022' -A x64 `
+          & $cmake -S "$root/source/runner" -B "$root/build" -G 'Visual Studio 17 2022' -A x64 `
             "-DPYTHON_EXECUTABLE=$python" *> "$root/diagnostics/configure.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$root/diagnostics/configure.log" -Tail 80; exit 1 }
           & $cmake --build "$root/build" --config RelWithDebInfo `
