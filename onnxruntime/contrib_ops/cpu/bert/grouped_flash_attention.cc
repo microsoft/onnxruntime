@@ -45,7 +45,7 @@ struct WorkPlan {
 };
 
 WorkPlan MakeWorkPlan(int batch_size, int sequence_length, int num_heads, int kv_num_heads,
-                      std::ptrdiff_t max_total_length, int thread_count) {
+                      std::ptrdiff_t max_kv_length, int thread_count) {
   WorkPlan plan{};
   plan.group_size = num_heads / kv_num_heads;
   plan.sub_tokens = std::clamp<std::ptrdiff_t>(kSubBlockRows / plan.group_size, 1, sequence_length);
@@ -65,11 +65,11 @@ WorkPlan MakeWorkPlan(int batch_size, int sequence_length, int num_heads, int kv
   // (decode) tasks aim at four tasks per thread, large ones at two, which also bounds the split state's memory.
   const std::ptrdiff_t wanted_tasks = (plan.row_block <= kSubBlockRows ? 4 : 2) * static_cast<std::ptrdiff_t>(thread_count);
   std::ptrdiff_t kv_splits = 1;
-  if (thread_count > 1 && plan.row_tasks < wanted_tasks && max_total_length > kMinKvChunk) {
-    kv_splits = std::min(CeilDiv(wanted_tasks, plan.row_tasks), CeilDiv(max_total_length, kMinKvChunk));
+  if (thread_count > 1 && plan.row_tasks < wanted_tasks && max_kv_length > kMinKvChunk) {
+    kv_splits = std::min(CeilDiv(wanted_tasks, plan.row_tasks), CeilDiv(max_kv_length, kMinKvChunk));
   }
-  plan.kv_chunk = std::max(kKvTile, CeilDiv(CeilDiv(max_total_length, kv_splits), kKvTile) * kKvTile);
-  plan.kv_splits = std::max<std::ptrdiff_t>(1, CeilDiv(max_total_length, plan.kv_chunk));
+  plan.kv_chunk = std::max(kKvTile, CeilDiv(CeilDiv(max_kv_length, kv_splits), kKvTile) * kKvTile);
+  plan.kv_splits = std::max<std::ptrdiff_t>(1, CeilDiv(max_kv_length, plan.kv_chunk));
   plan.task_count = plan.row_tasks * plan.kv_splits;
   return plan;
 }
@@ -138,6 +138,19 @@ void CopyRows(const T* src, size_t src_stride, std::ptrdiff_t rows, size_t count
   }
 }
 
+// Cached rows [VisibleLow(args, VisibleHigh(args, b, s)), VisibleHigh(args, b, s)) are visible to query token s of
+// batch entry b. Both bounds are non-decreasing in s.
+template <typename T>
+std::ptrdiff_t VisibleHigh(const GroupedFlashAttentionArgs<T>& args, int b, std::ptrdiff_t s) {
+  const std::ptrdiff_t total = args.total_lengths[b];
+  return args.causal ? std::min<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(args.causal_offsets[b]) + s + 1, total)
+                     : total;
+}
+template <typename T>
+std::ptrdiff_t VisibleLow(const GroupedFlashAttentionArgs<T>& args, std::ptrdiff_t high) {
+  return args.local_window_size > 0 && high > args.local_window_size ? high - args.local_window_size : 0;
+}
+
 // Per-worker scratch.
 struct WorkerBuffers {
   float* q;        // the task's query rows, fp32 (or fp16 when fp16 tiles are read in place)
@@ -164,16 +177,8 @@ class GroupedAttention {
         half_cache_(half_cache),
         prescale_q_(!pack_k && !half_cache && std::abs(args.scale) <= 1.0f) {}
 
-  // Cached rows [Low(High(b, s)), High(b, s)) are visible to query token s of batch entry b. Both bounds are
-  // non-decreasing in s.
-  std::ptrdiff_t High(int b, std::ptrdiff_t s) const {
-    const std::ptrdiff_t total = args_.total_lengths[b];
-    return args_.causal ? std::min<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(args_.causal_offsets[b]) + s + 1, total)
-                        : total;
-  }
-  std::ptrdiff_t Low(std::ptrdiff_t high) const {
-    return args_.local_window_size > 0 && high > args_.local_window_size ? high - args_.local_window_size : 0;
-  }
+  std::ptrdiff_t High(int b, std::ptrdiff_t s) const { return VisibleHigh(args_, b, s); }
+  std::ptrdiff_t Low(std::ptrdiff_t high) const { return VisibleLow(args_, high); }
 
   // Valid query tokens [s_begin, s_end) of token block `block`; empty for a block past query_lengths[b].
   void BlockTokens(int b, std::ptrdiff_t block, std::ptrdiff_t& s_begin, std::ptrdiff_t& s_end) const {
@@ -478,14 +483,16 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
     return Status::OK();
   }
 
-  std::ptrdiff_t max_total_length = 0;
+  // No query token sees a cached row before the first token's window, so the cache is split from there on.
+  auto first_visible = [&](int b) { return VisibleLow(args, VisibleHigh(args, b, 0)); };
+  std::ptrdiff_t max_visible_length = 0;
   for (int b = 0; b < args.batch_size; ++b) {
     ORT_RETURN_IF(args.total_lengths[b] < 0, "total length must not be negative.");
-    max_total_length = std::max<std::ptrdiff_t>(max_total_length, args.total_lengths[b]);
+    max_visible_length = std::max<std::ptrdiff_t>(max_visible_length, args.total_lengths[b] - first_visible(b));
   }
   const int thread_count = std::max(1, ThreadPool::DegreeOfParallelism(thread_pool));
   const WorkPlan plan = MakeWorkPlan(args.batch_size, query_rows, args.num_heads, args.kv_num_heads,
-                                     std::max<std::ptrdiff_t>(max_total_length, 1), thread_count);
+                                     std::max<std::ptrdiff_t>(max_visible_length, 1), thread_count);
 
   const size_t head_size = static_cast<size_t>(args.head_size);
   const size_t v_head_size = static_cast<size_t>(args.v_head_size);
@@ -573,7 +580,7 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
       if (s_begin >= s_end) {
         continue;
       }
-      const std::ptrdiff_t kv_begin = split_index * plan.kv_chunk;
+      const std::ptrdiff_t kv_begin = first_visible(b) + split_index * plan.kv_chunk;
       attention.AttendRows(b, kv, s_begin, s_end, kv_begin, kv_begin + plan.kv_chunk, w, m, l, bounds, acc);
       if (!split) {
         attention.WriteRows(b, kv, s_begin, (s_end - s_begin) * plan.group_size, m, l, bounds, acc);

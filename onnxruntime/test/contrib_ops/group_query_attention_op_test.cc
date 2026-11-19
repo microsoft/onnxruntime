@@ -3193,6 +3193,8 @@ TEST(GroupQueryAttentionTest, GroupedFlashAttention_Reference_CPU) {
   const std::vector<GroupedFlashCase> cases = {
       {"decode_split", 1, {1500, 777}, {1499, 776}, {}},
       {"decode_window_softcap_bias_sink", 1, {1300, 900}, {1299, 899}, {}, true, 257, 30.0f, true, 2},
+      // Long enough to split the window across threads, which starts off the 128-row tile grid.
+      {"decode_window_split", 1, {3000, 1700}, {2999, 1699}, {}, true, 1100},
       {"prefill_past_padded", 37, {637, 20}, {600, 0}, {37, 20}, true, -1, 0.0f, false, 1},
       {"prefill_window_bias", 150, {1150, 150}, {1000, 0}, {}, true, 300, 0.0f, true, 0},
       {"bidirectional_bias", 5, {700, 5}, {695, 0}, {}, false, -1, 0.0f, true, 0},
