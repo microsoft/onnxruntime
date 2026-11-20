@@ -5,7 +5,6 @@
 
 import argparse
 import json
-import re
 import shutil
 import sys
 import tempfile
@@ -13,13 +12,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from create_cases_from_json import read_generated
 from package_cases import create as package_cases
 from package_cases import (
     extract_archive,
     inventory,
     seal,
-    sha256,
     verify,
     verify_archive,
     verify_cases_archive,
@@ -33,19 +30,9 @@ from ci.prepare_bundle import prepare
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def check_generated(generated):
-    metadata = read_generated(generated)
-    if not re.fullmatch(r"[0-9a-f]{64}", metadata["input_digest"]):
-        raise ValueError("Invalid generated case identity")
-    return generated / "cases", metadata
-
-
 def create(generated, runtime, plugin, output, revision, runner):
     if output.exists():
         raise ValueError("Output exists; packages are immutable")
-    positive, generation = check_generated(generated)
-    if generation["source_revision"] not in (None, revision):
-        raise ValueError("Generated case source revision mismatch")
     source = ROOT.parents[2]
     try:
         kit = output / "source-kit"
@@ -57,16 +44,15 @@ def create(generated, runtime, plugin, output, revision, runner):
         cases = output / "cases"
         cases.mkdir()
         package_cases(
-            positive,
+            generated,
             cases / "cases.zip",
             common["ort_version"],
             revision,
             source / "LICENSE",
             source / "ThirdPartyNotices.txt",
-            provenance=generation,
         )
         scratch = output / "preparation"
-        prepare(runner, runtime, scratch, positive, plugin)
+        prepare(runner, runtime, scratch, generated, plugin)
         shutil.rmtree(scratch / "cases/positive")
         negative = scratch / "negative-fixtures"
         negative.mkdir()
@@ -74,14 +60,11 @@ def create(generated, runtime, plugin, output, revision, runner):
         shutil.move(scratch / "profiles", negative / "profiles")
         write_archive(negative, cases / "negative-fixtures.zip", "ci-fixtures", revision)
         shutil.rmtree(scratch)
-        write_json(cases / "generation.json", generation)
         seal(
             cases,
             "cases",
             revision,
             **common,
-            corpus_digest=generation["input_digest"],
-            producer_packages=generation["producer_packages"],
         )
         fixture = output / "fixture"
         fixture.mkdir()
@@ -111,22 +94,8 @@ def verify_all(source, cases, fixture, revision=None):
     for field in ("ort_version", "minimum_runtime_api"):
         if kit[field] != corpus[field] or kit[field] != native[field]:
             raise ValueError(f"Package compatibility metadata mismatch: {field}")
-    generation = json.loads((cases / "generation.json").read_text(encoding="utf-8"))
-    canonical = verify_cases_archive(cases / "cases.zip", revision)
+    verify_cases_archive(cases / "cases.zip", revision)
     verify_archive(cases / "negative-fixtures.zip", "ci-fixtures", revision)
-    positive_files = {
-        name.removeprefix("cases/"): digest for name, digest in canonical["files"].items() if name.startswith("cases/")
-    }
-    if (
-        generation["input_digest"] != corpus["corpus_digest"]
-        or positive_files != generation["files"]
-        or canonical["provenance"] != generation
-    ):
-        raise ValueError("Case provenance mismatch")
-    for name, digest in generation["inputs"].items():
-        path = source / ("cases" if name == "basic.json" else "tools") / name
-        if sha256(path) != digest:
-            raise ValueError(f"Case input differs from source kit: {name}")
     return revision
 
 
@@ -140,21 +109,17 @@ def stage(source, cases, fixture, runner, output, minimum_runtime=None, revision
         extract_archive(cases / "negative-fixtures.zip", root / "negative", "ci-fixtures", revision)
         prepare(runner, runtime, output, root / "canonical/cases", plugin)
         if plugin:
-            actual = {
-                name: digest for name, digest in inventory(output / "cases").items() if not name.startswith("positive/")
-            }
+            actual = [name for name in inventory(output / "cases") if not name.startswith("positive/")]
             if actual != inventory(root / "negative/cases"):
-                raise ValueError("Derived scenario bytes differ from the producer package")
+                raise ValueError("Derived scenario paths differ from the producer package")
             if inventory(output / "profiles") != inventory(root / "negative/profiles"):
                 raise ValueError("Derived profiles differ from the producer package")
-    shutil.copy2(cases / "generation.json", output / "generation.json")
     metadata = json.loads((output / "prepared.json").read_text(encoding="utf-8"))
     metadata["source_revision"] = revision
     metadata["package_manifests"] = {
         name: json.loads((path / "artifact.json").read_text(encoding="utf-8"))
         for name, path in (("source", source), ("cases", cases), ("fixture", fixture))
     }
-    metadata["files"]["generation.json"] = sha256(output / "generation.json")
     write_json(output / "prepared.json", metadata)
 
 

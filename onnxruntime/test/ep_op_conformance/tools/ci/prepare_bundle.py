@@ -17,7 +17,7 @@ import numpy as np
 import onnx
 from create_cases_from_json import generate
 from onnx import numpy_helper
-from package_cases import sha256, write_json
+from package_cases import inventory, write_json
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -113,33 +113,16 @@ def prepare(runner: Path, runtime: Path, output: Path, cases=None, plugin=None):
             for name, profile in plugin_profiles.items():
                 write_json(output / "profiles" / f"{name}.json", profile)
 
-        source_files = [
-            definitions,
-            ROOT / "runner/CMakeLists.txt",
-            ROOT / "runner/main.cc",
-            ROOT / "runner/case_io.h",
-            ROOT / "runner/comparison.h",
-            ROOT / "tools/create_cases_from_json.py",
-            Path(__file__).resolve(),
-            ROOT / "tools/package_cases.py",
-            ROOT / "tools/ci/run_bundle_checks.ps1",
-        ]
         metadata = {
             "schema_version": 1,
             "source_revision": os.environ.get("GITHUB_SHA"),
-            "source_hashes": {path.relative_to(ROOT).as_posix(): sha256(path) for path in source_files},
             "producer_packages": {name: importlib.metadata.version(name) for name in ("numpy", "onnx", "protobuf")},
-            "runtime_sha256": sha256(runtime),
             "runtime_prerequisite": "Microsoft Visual C++ 2015-2022 x64 Redistributable (on windows-2022)",
             "positive_case_ids": case_ids,
             "positive_case_directories": case_directories,
             "mutation_case_id": mutation_id,
             "plugin": bool(plugin),
-            "files": {
-                path.relative_to(output).as_posix(): sha256(path)
-                for path in sorted(output.rglob("*"))
-                if path.is_file()
-            },
+            "files": inventory(output),
         }
         write_json(output / "prepared.json", metadata)
     except Exception:

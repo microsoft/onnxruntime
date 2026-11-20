@@ -4,7 +4,6 @@
 """Package existing conformance cases without regenerating models or expected outputs."""
 
 import argparse
-import hashlib
 import json
 import math
 import re
@@ -18,21 +17,9 @@ import onnx
 from onnx import numpy_helper
 
 
-def stream_sha256(stream):
-    digest = hashlib.sha256()
-    for block in iter(lambda: stream.read(1024 * 1024), b""):
-        digest.update(block)
-    return digest.hexdigest()
-
-
 def write_json(path, document):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
-def sha256(path):
-    with path.open("rb") as stream:
-        return stream_sha256(stream)
 
 
 def safe_relative_path(relative):
@@ -59,7 +46,7 @@ def safe_relative_path(relative):
 def inventory(root):
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"Package root must be a directory, not a symlink: {root}")
-    result = {}
+    result = []
     portable_names = set()
     for path in sorted(root.rglob("*"), key=lambda path: path.relative_to(root).as_posix()):
         if path.is_symlink():
@@ -70,7 +57,7 @@ def inventory(root):
             raise ValueError(f"Case-insensitive package path collision: {relative}")
         portable_names.add(relative.casefold())
         if path.is_file() and relative != "artifact.json":
-            result[relative] = sha256(path)
+            result.append(relative)
     return result
 
 
@@ -94,19 +81,21 @@ def validate_metadata(metadata, kind, revision=None):
         raise ValueError("Unsupported package schema or kind")
     if not metadata.get("source_revision") or (revision and metadata["source_revision"] != revision):
         raise ValueError("Package source revision mismatch")
-    if not isinstance(metadata.get("files"), dict):
+    if not isinstance(metadata.get("files"), list):
         raise ValueError("Package file inventory is required")
-    for relative, digest in metadata["files"].items():
+    names = set()
+    for relative in metadata["files"]:
         safe_relative_path(relative)
-        if relative == "artifact.json" or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        if relative == "artifact.json" or relative.casefold() in names:
             raise ValueError("Invalid package file inventory")
+        names.add(relative.casefold())
 
 
 def verify(root, kind, revision=None):
     metadata = json.loads((root / "artifact.json").read_text(encoding="utf-8"))
     validate_metadata(metadata, kind, revision)
-    if inventory(root) != metadata["files"]:
-        raise ValueError("Package file hashes or dependency closure mismatch")
+    if inventory(root) != sorted(metadata["files"]):
+        raise ValueError("Package dependency closure mismatch")
     return metadata
 
 
@@ -153,10 +142,6 @@ def read_archive(archive, kind, revision=None):
     validate_metadata(document, kind, revision)
     if {entry.filename for entry in archive.infolist()} != {*document["files"], "artifact.json"}:
         raise ValueError("Archive dependency closure mismatch")
-    for relative, expected in document["files"].items():
-        with archive.open(relative) as source:
-            if stream_sha256(source) != expected:
-                raise ValueError(f"Archive file hashes differ: {relative}")
     return document
 
 
@@ -317,13 +302,11 @@ def create(cases, output, version, revision, license_path, notices, provenance=N
         raise ValueError("Producer provenance must be a JSON object")
     if output.resolve().is_relative_to(cases.resolve()):
         raise ValueError("Archive output must be outside its input directory")
-    original = inventory(cases)
-    descriptions = validate_cases(cases)
+    validate_cases(cases)
     with tempfile.TemporaryDirectory(prefix="ort-conformance-package-") as temporary:
         root = Path(temporary)
         shutil.copytree(cases, root / "cases")
-        if inventory(root / "cases") != original:
-            raise ValueError("Case files changed during packaging")
+        descriptions = validate_cases(root / "cases")
         shutil.copy2(license_path, root / "LICENSE")
         shutil.copy2(notices, root / "ThirdPartyNotices.txt")
         write_archive(
@@ -360,7 +343,9 @@ if __name__ == "__main__":
     pack.add_argument("--version", required=True)
     pack.add_argument("--revision", required=True)
     pack.add_argument("--provenance", type=Path, help="Optional JSON producer provenance to retain in the manifest.")
-    check = commands.add_parser("verify", help="Verify hashes, dependency closure and supported case structure.")
+    check = commands.add_parser(
+        "verify", help="Verify source revision, dependency closure and supported case structure."
+    )
     check.add_argument("--archive", required=True, type=Path)
     check.add_argument("--revision")
     arguments = parser.parse_args()

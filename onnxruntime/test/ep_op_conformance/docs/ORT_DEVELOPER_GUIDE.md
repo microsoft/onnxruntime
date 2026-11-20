@@ -8,15 +8,15 @@ start with the [EP developer guide](EP_DEVELOPER_GUIDE.md). File formats and exe
 ## Repository setup
 
 Run the examples from the ORT repository root. Create a Python environment once, or activate an existing development
-environment with NumPy and ONNX installed:
+environment. Install the dependencies used by the tools and Python tests:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install numpy onnx
 
 $Repo = (Get-Location).Path
 $Conformance = Join-Path $Repo 'onnxruntime/test/ep_op_conformance'
+python -m pip install -r "$Conformance/tools/requirements.txt"
 $RunRoot = Join-Path $Repo ('build/ep_op_conformance/run-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff'))
 $Cases = Join-Path $RunRoot 'cases'
 $Reports = Join-Path $RunRoot 'reports'
@@ -24,7 +24,7 @@ New-Item -ItemType Directory -Force "$Reports" | Out-Null
 ```
 
 The commands below use Windows x64 paths and the normal ORT build environment. Adapt paths and shared-library names
-for other native platforms. Output destinations must be fresh unless a managed `--build-output` is used.
+for other native platforms. Generation and packaging destinations must be fresh.
 
 ## Authoring operator tests
 
@@ -53,7 +53,7 @@ Author definitions as JSON. For example, this defines a scalar multiplication:
 ```
 
 Pass the definitions file to `tools/create_cases_from_json.py --definitions PATH --output PATH`. To generate the
-checked-in Mul/Add cases:
+checked-in cases:
 
 ```powershell
 python "$Conformance/tools/create_cases_from_json.py" `
@@ -73,9 +73,8 @@ Generation produces one `case-<id>` directory containing `case.json`, `model.onn
 files. JSON definitions are not runner inputs. Treat generated artifacts as immutable and regenerate them when
 definitions change. The [authoring contract](TEST_CONTRACTS.md#authoring-json) specifies supported values and fields.
 
-For repeated generation in a build, use `--build-output PATH` instead of `--output`. It maintains `cases/` plus
-`current.json` metadata. Unchanged definitions, generator, and producer package versions reuse verified bytes;
-changed inputs replace the complete case set after successful generation. Pass `PATH/cases` to the runner.
+Generate the complete shared case set for each run. There is no incremental generation or cache reuse; use a fresh
+output directory. Provider-specific skips belong in target profiles, not in the published case set.
 
 ## Building with ORT
 
@@ -162,7 +161,7 @@ fall back to CPU. A passing CPU run alone does not establish parity for another 
 ## Packaging cases and sources
 
 Case packaging preserves generated or exported model/tensor bytes. It checks structure, path safety, dependency
-closure, identities, and hashes, not mathematical correctness or runtime/provider compatibility:
+closure, identities, and model/tensor formats, not mathematical correctness or runtime/provider compatibility:
 
 ```powershell
 $Revision = git rev-parse HEAD
@@ -172,13 +171,15 @@ python "$Conformance/tools/package_cases.py" verify --archive "$RunRoot/cases.zi
 python "$Conformance/tools/package_source_kit.py" --output "$RunRoot/source-kit" --revision "$Revision"
 ```
 
-Extracted case archives contain `cases/`, notices, and a provenance/hash manifest. Supply applicable notices for the
-inputs; `--provenance` optionally retains a producer JSON object. Model IR and per-domain opset requirements are
+Extracted case archives contain `cases/`, notices, and a manifest identifying the source commit and file paths.
+Supply applicable notices for the inputs; `--provenance` optionally retains a producer JSON object. Model IR and per-domain opset requirements are
 recorded, not validated against the installed package's schema ceiling.
 
-Source kits include the runner, bundled headers, tools, examples, case definitions, and test contracts. They need no
-native binaries as packaging inputs. Runtime/plugin fixtures and negative-scenario preparation remain CI-only under
-`tools/ci/`; release publication and version policy are not implemented.
+Source kits contain only runner sources, bundled public headers, build files, build instructions, and notices. Cases,
+profiles, Python tools and requirements, repository tests, and CI scripts are not bundled. Case archives are separate
+deliverables identified by the same source commit; the source commit is recorded without per-file content hashes.
+Runtime/plugin fixtures and negative-scenario preparation remain CI-only under `tools/ci/`; release publication and
+version policy are not implemented.
 
 ## Checking the infrastructure
 
@@ -206,6 +207,8 @@ executes a prepared bundle without a checkout or Python. Callers supply an immut
 
 The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)
 tests export/replay and packaging, builds the standalone source kit, and checks native staged execution.
+Preparation uses scripts and requirements from a repository checkout while building a source kit outside that
+checkout. Native execution requires neither the checkout nor the kit.
 [CI tools](../tools/ci/package_artifacts.py) prepare/verify/stage matching source, case, and runtime/plugin artifacts;
 negative scenarios belong in infrastructure fixtures, not the shared case corpus. Keep native reports and provenance
 as CI artifacts. Provider execution and infrastructure validation have separate check results.

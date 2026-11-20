@@ -50,12 +50,15 @@ jobs:
 
       - name: Install Infrastructure Test Dependencies
         run: |
-          python -m pip install -r tools/ci_build/github/windows/python/requirements.txt
+          python -m pip install -r onnxruntime/test/ep_op_conformance/tools/ci/requirements.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Infrastructure And Package Source Kit
         run: |
           $root = "$env:RUNNER_TEMP/ep-op-conformance-inputs"
+          if ((Get-Content -LiteralPath "$root/source_revision.txt" -Raw).Trim() -cne $env:GITHUB_SHA) {
+            throw 'Build input source revision mismatch'
+          }
           $tools = 'onnxruntime/test/ep_op_conformance/tools'
           $python = (Get-Command python.exe).Source
           & $python "$tools/test_infrastructure.py" -v
@@ -119,6 +122,11 @@ jobs:
     outputs:
       bundle-id: ${{ steps.bundle.outputs.artifact-id }}
     steps:
+      - name: Checkout Infrastructure Sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: false
+
       - name: Download Source Kit By Immutable ID
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -146,26 +154,36 @@ jobs:
           python-version: '3.12'
           architecture: x64
 
+      - name: Setup Preparation Build Tools  # TODO update to use wrapper action
+        uses: microsoft/onnxruntime-github-actions/setup-build-tools@d19341fb036c43a947a2c0e4a53ad4d15e10bc5c # v0.0.9
+        with:
+          cmake-version: '3.31.6'
+          cmake-hash: '0f1584e8666cf4a65ec514bd02afe281caabf1d45d2c963f3151c41484f457386aa03273ab25776a670be02725354ce0b46f3a5121857416da37366342a833a0'
+          add-cmake-to-path: 'true'
+          disable-terrapin: 'true'
+
       - name: Install Isolated Preparation Dependencies
         run: |
-          if (Test-Path "$env:GITHUB_WORKSPACE/.git") { throw 'Consumer must not have a source checkout' }
           python -m venv "$env:RUNNER_TEMP/ep-op-conformance-venv"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/python.exe" -m pip install `
-            cmake==3.31.6 numpy==2.2.6 onnx==1.17.0 protobuf==3.20.3 onnxruntime==1.24.4
+            -r "$env:GITHUB_WORKSPACE/onnxruntime/test/ep_op_conformance/tools/ci/requirements.txt"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Source Case And Fixture Provenance
         run: |
           $root = "$env:RUNNER_TEMP/ep-op-conformance"
-          & "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/python.exe" -B "$root/source/tools/ci/package_artifacts.py" verify `
+          $tools = "$env:GITHUB_WORKSPACE/onnxruntime/test/ep_op_conformance/tools"
+          & "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/python.exe" -B "$tools/ci/package_artifacts.py" verify `
             --source "$root/source" --cases "$root/cases" --fixture "$root/fixture" --revision $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Standalone Packaged Public API Consumer
+        working-directory: ${{ runner.temp }}/ep-op-conformance
         run: |
           $root = "$env:RUNNER_TEMP/ep-op-conformance"
-          $cmake = "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/cmake.exe"
+          $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
+          $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'
           $python = "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/python.exe"
           New-Item -ItemType Directory -Force "$root/diagnostics" | Out-Null
           & $cmake -S "$root/source/runner" -B "$root/build" -G 'Visual Studio 17 2022' -A x64 `
@@ -174,21 +192,22 @@ jobs:
           & $cmake --build "$root/build" --config RelWithDebInfo `
             --target ep_op_conformance_test_runner ep_op_conformance_comparison_test --parallel 4 *> "$root/diagnostics/build.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$root/diagnostics/build.log" -Tail 80; exit 1 }
-          & "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/ctest.exe" --test-dir "$root/build" `
+          & $ctest --test-dir "$root/build" `
             -C RelWithDebInfo --output-on-failure *> "$root/diagnostics/test.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$root/diagnostics/test.log"; exit 1 }
 
       - name: Stage Matching Plugin And Separate Minimum-Runtime CPU Bundles
         run: |
           $root = "$env:RUNNER_TEMP/ep-op-conformance"
+          $tools = "$env:GITHUB_WORKSPACE/onnxruntime/test/ep_op_conformance/tools"
           $python = "$env:RUNNER_TEMP/ep-op-conformance-venv/Scripts/python.exe"
           $runtime = & $python -I -c "import onnxruntime; from pathlib import Path; assert onnxruntime.__version__ == '1.24.4'; print(Path(onnxruntime.__file__).parent / 'capi' / 'onnxruntime.dll')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $common = @('--source', "$root/source", '--cases', "$root/cases", '--fixture', "$root/fixture", `
                       '--runner', "$root/build/RelWithDebInfo/ep_op_conformance_test_runner.exe", '--revision', $env:GITHUB_SHA)
-          & $python -B "$root/source/tools/ci/package_artifacts.py" stage @common --output "$root/native/matching"
+          & $python -B "$tools/ci/package_artifacts.py" stage @common --output "$root/native/matching"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python -B "$root/source/tools/ci/package_artifacts.py" stage @common --output "$root/native/minimum" --minimum-runtime $runtime
+          & $python -B "$tools/ci/package_artifacts.py" stage @common --output "$root/native/minimum" --minimum-runtime $runtime
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Publish Immutable Native Bundles

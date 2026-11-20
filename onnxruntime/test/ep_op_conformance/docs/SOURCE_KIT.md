@@ -1,9 +1,11 @@
 # EP Operator Conformance Source Kit
 
-Use this source kit to build a standalone native runner and validate your plugin EP against portable operator cases.
-It includes public ORT headers, tools, examples, and case definitions. Supply prepared case artifacts, an ORT runtime
-compatible with your plugin, and your plugin libraries separately. The [test contracts](TEST_CONTRACTS.md) define
-case artifacts, target profiles, comparisons, and reports.
+Use this source kit to build the standalone native EP operator conformance runner. It contains runner sources, public
+ORT headers, build files, build instructions, and notices. The package manifest identifies the source commit and lists
+the packaged file paths.
+
+Case archives, target profiles, an ORT runtime compatible with your plugin, and plugin libraries are supplied
+separately. The kit does not contain case definitions, Python tooling or tests, or CI scripts.
 
 ## Build
 
@@ -36,59 +38,3 @@ The include directories provide JSON, generated ONNX protobuf, and matching prot
 be compatible static ONNX protobuf and protobuf libraries. Set all five paths to use existing dependencies, or
 leave all five unset to fetch them; partial inputs are rejected. There is no separate fetch toggle.
 The same bundled ORT headers are used in either mode.
-
-## Prepare cases and a plugin profile
-
-Obtain a prepared case archive from your test producer and extract it into a fresh directory. The kit's authoring
-JSON definitions are not runnable artifacts:
-
-```powershell
-$CaseRoot = 'C:/ep-conformance-work/suite'
-Expand-Archive -LiteralPath 'C:/tests/cases.zip' -DestinationPath "$CaseRoot"
-$Cases = Join-Path $CaseRoot 'cases'
-```
-
-If you already have runnable cases, point `$Cases` at their parent directory instead. Keep all model, tensor, and
-manifest files together. Case archives preserve those files and record their hashes and model requirements.
-
-A profile such as `C:/ep/profile.json` selects your plugin:
-
-```json
-{
-  "schema_version": 1,
-  "kind": "plugin",
-  "ep_name": "YourExecutionProvider",
-  "library": "./myprovider.dll",
-  "registration_name": "ep_op_conformance_plugin",
-  "device_index": 0,
-  "options": {}
-}
-```
-
-Replace the example library and provider identity with yours. Library paths are relative to the profile file unless
-absolute; `ep_name` must match devices exposed by the registered library. `device_index` selects within the newly
-registered matching devices. `options` contains provider-specific string keys and values. Optional `skips` maps
-selected case IDs to nonempty reasons; exclusions cannot turn an all-skipped run into a pass.
-
-## Execute
-
-```powershell
-$Reports = 'C:/ep-conformance-work/reports'
-New-Item -ItemType Directory -Force "$Reports" | Out-Null
-& $Runner --runtime 'C:/ort/onnxruntime.dll' --profile 'C:/ep/profile.json' `
-  --cases "$Cases" --report "$Reports/plugin.json"
-if ($LASTEXITCODE -ne 0) { throw 'Conformance run failed; inspect stdout and any report produced' }
-```
-
-Native execution needs no Python or source kit. Runtime/provider dependencies must be loadable, including the MSVC
-x64 redistributable on Windows and your provider's device/driver dependencies. The runtime must support API 24,
-your plugin, and the cases' model/operator requirements. Your plugin cannot pass by falling back to CPU.
-
-Completed runs write JSON to the report and stdout. Exit `0` requires at least one passing case and no failures;
-`1` indicates case failure or an all-skipped run. Exit `2` prints a setup/input/report error without guaranteeing
-a valid report. See the [execution and result contracts](TEST_CONTRACTS.md#cli-and-results).
-
-The source manifest identifies the revision and every packaged file hash, including the bundled headers and contract
-reference. Keep the report with the tested plugin build identity, case version, and profile when using the runner
-in CI. A passing run establishes conformance for the selected cases, not complete operator coverage or device
-certification. Supported model/tensor forms and profile rules are defined in the test contracts.

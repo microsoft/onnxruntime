@@ -142,9 +142,8 @@ try {
     $metadata = Get-Content -Raw -LiteralPath (Join-Path $bundle 'prepared.json') | ConvertFrom-Json -AsHashtable
     Assert-Condition ($metadata.schema_version -eq 1) 'Unsupported prepared bundle schema'
     Assert-Condition (@($metadata.positive_case_ids).Count -gt 1) 'Expected multiple canonical positive cases'
-    foreach ($entry in $metadata.files.GetEnumerator()) {
-        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bundle $entry.Key)).Hash
-        Assert-Condition ($hash -ieq $entry.Value) "Bundle hash mismatch: $($entry.Key)"
+    foreach ($relative in $metadata.files) {
+        Assert-Condition (Test-Path -LiteralPath (Join-Path $bundle $relative) -PathType Leaf) "Missing bundle file: $relative"
     }
     Copy-Item -LiteralPath (Join-Path $bundle 'prepared.json') -Destination (Join-Path $reports 'provenance.json')
     $total = @($metadata.positive_case_ids).Count

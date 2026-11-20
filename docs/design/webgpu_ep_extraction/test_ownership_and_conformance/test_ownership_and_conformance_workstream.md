@@ -35,7 +35,7 @@ See the [pilot README](../../../../onnxruntime/test/ep_op_conformance/README.md)
 | --- | --- |
 | EP op conformance suite | The portable operator cases together with their execution and result semantics |
 | EP op conformance kit | Planned versioned distribution of standalone runner source, generated cases, contracts, and provenance; optional prebuilt runners |
-| Runner source kit | Buildable standalone source, consumer SDK requirements, dependency declarations, notices, documentation, and version/hash metadata; no bundled ORT headers or private libraries |
+| Runner source kit | Runner source, bundled public ORT headers, build files and dependency declarations, notices, build instructions, and commit/path metadata; no cases, Python tooling, CI scripts, or private libraries |
 | Case archive | Immutable platform-neutral generated cases and associated contract/provenance metadata, independently identifiable from runner source |
 | Provider profile | Target setup/options and explicit, reviewable case exclusions; no alternate goldens or pilot comparison overrides |
 | Migration target set | The generic C++ operator tests to migrate, including their variants and assertions and additions/changes during migration |
@@ -181,7 +181,8 @@ runner and generation. Its independent [provider workflow](../../../../.github/w
 native runner directly against the canonical cases and source-built CPU runtime, without CTest registration.
 The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) owns
 generation/package tests, C++ export/replay, and source-kit packaging. Its downstream jobs build packaged source
-without checkout and execute native bundles without source/build trees or Python setup. They check hashes, intended
+outside the checkout using repository CI scripts, then execute native bundles without source/build trees or Python
+setup. They check source revisions, safe paths, dependency closure, intended
 phases/diagnostics, assignment/fallback, and skip rules, with a separate ORT 1.24.4 compatibility smoke. CPU conformance
 does not depend on infrastructure test results. This remains local validation, not a remotely passed workflow.
 Windows system libraries, PowerShell, and the MSVC redistributable remain host prerequisites.
@@ -205,7 +206,7 @@ and release kits remain future work; static and browser/Wasm hosts remain separa
   applicability before extraction. CI should expose unaccounted tests/variants where practical.
 - Required source variants/checks must all be selected, executed, and pass in each required native lane. Missing IDs,
   filtered/shard gaps, new skips, weaker checks, and unsupported exports block the gate even if selected cases pass.
-- Stable case IDs identify semantic variants; content digests/revisions are separate. Source reorderings must not
+- Stable case IDs identify semantic variants; source commits identify the published case sets. Source reorderings must not
   silently rename cases. Generated artifacts are immutable, never edited independently of the canonical source.
 - Every C++ test in the applicable target set must have an equivalent replacement. Broader generic migration
   continues after the WebGPU milestone with existing non-migrated coverage intact.
@@ -219,31 +220,31 @@ a strict sequence and are distinct from the design's generic-test migration phas
 ### 1. Main-build integration and CPU CI
 
 **Implemented:** `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON` exposes the existing project using parent public
-dependency targets. Generation reuses the build's `Python_EXECUTABLE` and records installed producer package versions.
-The runner target depends on input-keyed build-tree cases and the shared runtime, but registers no provider execution
-with CTest. The Windows source workflow enables this option and hands a CPU-only native bundle to a dedicated job
+dependency targets. The runner target depends on the shared runtime, but registers no provider execution
+with CTest. The Windows source workflow separately generates the complete shared case set into a fresh directory,
+records the source commit, and hands a CPU-only native bundle to a dedicated job
 that invokes the runner directly. Local direct-target and explicit CPU execution checks pass; the normal GitHub
 workflow remains to be exercised.
 
 **Deliverables:** expose the standalone runner through the main [CMake entry](../../../../cmake/CMakeLists.txt) and
 enable it in the existing
 [Windows x64 CPU source workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml). Add
-build-tree case generation and explicit execution in a dedicated CPU job against its shared runtime with a builtin
+fresh case generation and explicit execution in a dedicated CPU job against its shared runtime with a builtin
 CPU profile. The build switch and job interface above are implemented.
 
 **Dependencies:** reuse the existing standalone project and parent-provided public dependency targets under the
 [shared build and artifact requirements](ep_operator_conformance_design.md#shared-build-and-case-artifacts).
 
 **Completion:** direct-target and normal workflow builds pass; CPU executes all applicable canonical IDs with blocking
-assignment/output checks and retained reports. Verify no-change and changed-input rebuild behavior, rejection of
-unsupported configurations, and immutable case bytes with revision/hash metadata ready for package 2.
+assignment/output checks and retained reports. Verify fresh generation, rejection of unsupported configurations,
+and immutable case bytes with source-commit metadata ready for package 2.
 
 ### 2. Source-kit and plugin validation CI
 
 **Implemented:** a separate infrastructure workflow consumes the existing ORT build outputs by immutable ID, runs
-generation/package and C++ export/replay tests, and publishes three hash-manifested artifacts with source/API/corpus
-metadata. Its downstream no-checkout job builds kit-local public sources using headers from the separate matching
-runtime SDK/plugin fixture and stages matching-plugin and
+generation/package and C++ export/replay tests, and publishes three artifacts with source-commit/API/path
+metadata. Its downstream preparation job uses same-commit checkout scripts to build kit-local public sources outside
+the checkout using bundled public headers, then stages matching-plugin and
 minimum-runtime CPU bundles. A fresh native job has no checkout/source/build tree and restricts PATH. This workflow
 does not gate the sibling CPU conformance job. Branch-protection owners must review the separate CPU and
 infrastructure check names. Release publication remains separate. Remote execution is pending. Local rehearsal built the packaged
@@ -262,10 +263,10 @@ verified matching fixture. Call the consumer in the same CPU workflow DAG with a
 immutable artifact IDs; `needs` cannot span independent workflow runs. The source job publishes neutral build inputs;
 infrastructure-specific packaging happens only in the infrastructure workflow.
 
-**Completion:** on Windows x64, build the packaged source without an ORT checkout and pass the
+**Completion:** on Windows x64, build the packaged source outside the ORT checkout and pass the
 [plugin validation scenarios](ep_operator_conformance_design.md#source-kit-and-plugin-validation), including mandatory
 supported cases, intended negative outcomes, a separate ORT 1.24.4 CPU smoke, and final isolated native execution.
-Verify hashes, revisions, dependency closure, and retained build/run diagnostics. This proves source-kit consumption
+Verify source revisions, safe paths, dependency closure, and retained build/run diagnostics. This proves source-kit consumption
 and harness behavior, not release publication or WebGPU parity.
 
 ### 3. Existing EP CI adoption

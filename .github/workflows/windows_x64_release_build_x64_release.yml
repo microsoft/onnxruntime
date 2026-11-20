@@ -104,7 +104,7 @@ jobs:
         run: |
           python.exe onnxruntime/test/ep_op_conformance/tools/create_cases_from_json.py `
             --definitions onnxruntime/test/ep_op_conformance/cases/basic.json `
-            --build-output "$env:GITHUB_WORKSPACE/build/RelWithDebInfo/ep_op_conformance/generated-cases"
+            --output "$env:RUNNER_TEMP/ep-op-conformance-generated"
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
@@ -115,13 +115,13 @@ jobs:
           $build = "$env:GITHUB_WORKSPACE/build/RelWithDebInfo"
           $cpu = "$env:RUNNER_TEMP/ep-op-conformance-handoff/cpu"
           $infrastructure = "$env:RUNNER_TEMP/ep-op-conformance-handoff/infrastructure"
-          New-Item -ItemType Directory "$cpu/bin", "$infrastructure/bin", "$infrastructure/generated" | Out-Null
-          $generated = "$build/ep_op_conformance/generated-cases"
-          Copy-Item "$generated/cases" "$cpu/cases" -Recurse
+          New-Item -ItemType Directory "$cpu/bin", "$infrastructure/bin" | Out-Null
+          $generated = "$env:RUNNER_TEMP/ep-op-conformance-generated"
+          Copy-Item "$generated" "$cpu/cases" -Recurse
           Copy-Item onnxruntime/test/ep_op_conformance/examples/cpu.json "$cpu/profile.json"
-          Copy-Item "$generated/current.json" "$cpu/generation.json"
-          Copy-Item "$generated/current.json" "$infrastructure/generated"
-          Copy-Item "$generated/cases" "$infrastructure/generated" -Recurse
+          Set-Content -LiteralPath "$cpu/source_revision.txt" -Value $env:GITHUB_SHA -Encoding utf8
+          Set-Content -LiteralPath "$infrastructure/source_revision.txt" -Value $env:GITHUB_SHA -Encoding utf8
+          Copy-Item "$generated" "$infrastructure/generated" -Recurse
           foreach ($destination in @("$cpu/bin", "$infrastructure/bin")) {
             Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" $destination
             Copy-Item "$build/ep_op_conformance/RelWithDebInfo/ep_op_conformance_test_runner.exe" $destination
@@ -156,7 +156,7 @@ jobs:
         with:
           name: ep-op-conformance-main-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ github.workspace }}/build/RelWithDebInfo/ep_op_conformance/generated-cases/current.json
+            ${{ runner.temp }}/ep-op-conformance-handoff/cpu/source_revision.txt
             ${{ github.workspace }}/build/RelWithDebInfo/Testing/Temporary/LastTest.log
           if-no-files-found: warn
           retention-days: 14

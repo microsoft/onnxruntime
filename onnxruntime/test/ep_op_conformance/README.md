@@ -14,4 +14,4 @@ cases, and reports results as JSON.
 ## References
 
 - [Test contracts](docs/TEST_CONTRACTS.md): case formats, target profiles, execution rules, comparisons, and reports.
-- [Source kit](docs/SOURCE_KIT.md): standalone build requirements and usage without an ORT checkout.
+- [Source kit](docs/SOURCE_KIT.md): standalone build requirements and dependency options.

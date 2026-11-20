@@ -19,9 +19,7 @@ def create(output, revision):
     try:
         output.mkdir(parents=True)
         shutil.copy2(ROOT / "docs/SOURCE_KIT.md", output / "README.md")
-        shutil.copy2(ROOT / "docs/TEST_CONTRACTS.md", output / "TEST_CONTRACTS.md")
-        for directory in ("runner", "tools", "examples", "cases"):
-            shutil.copytree(ROOT / directory, output / directory, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(ROOT / "runner", output / "runner")
         for name in ("LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"):
             shutil.copy2(source / name, output / name)
         seal(

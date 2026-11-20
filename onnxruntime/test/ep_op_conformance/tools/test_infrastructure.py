@@ -12,14 +12,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import onnx
-from ci.package_artifacts import ROOT, check_generated, create, seal, verify, verify_all
+from ci.package_artifacts import ROOT, create, seal, verify, verify_all
 from create_cases_from_json import (
     case_directory_name,
     generate,
-    identity,
-    materialize,
     validate_fields,
-    verify_generated,
 )
 from package_source_kit import create as create_source_kit
 
@@ -182,27 +179,17 @@ class CaseNamingTest(unittest.TestCase):
 
 
 class GenerationTest(unittest.TestCase):
-    def test_direct_and_build_output_cli(self):
+    def test_fresh_output_cli(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             script = ROOT / "tools/create_cases_from_json.py"
             arguments = [sys.executable, "-B", str(script), "--definitions", str(ROOT / "cases/basic.json")]
-            for destination in (("--output", root / "direct"), ("--build-output", root / "build")):
-                subprocess.run([*arguments, destination[0], str(destination[1])], check=True, capture_output=True)
-            metadata = json.loads((root / "build/current.json").read_text())
-            generated = root / "build" / metadata["directory"]
-            expected = {
-                path.relative_to(root / "direct"): path.read_bytes()
-                for path in (root / "direct").rglob("*")
-                if path.is_file()
-            }
+            generated = root / "cases"
+            subprocess.run([*arguments, "--output", str(generated)], check=True, capture_output=True)
+            self.assertEqual(len(list(generated.glob("*/case.json"))), 3)
             self.assertEqual(
-                expected,
-                {path.relative_to(generated): path.read_bytes() for path in generated.rglob("*") if path.is_file()},
-            )
-            self.assertEqual(metadata["directory"], "cases")
-            subprocess.run(
-                [*arguments, "--build-output", str(root / "build"), "--verify"], check=True, capture_output=True
+                {path.name for path in root.iterdir()},
+                {"cases"},
             )
             for invalid in (
                 ("--output", str(root / "new"), "--verify"),
@@ -371,55 +358,6 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(sentinel.read_text(), "existing output")
         self.assertEqual(list(self.destination.iterdir()), [sentinel])
 
-    def test_build_output_replaced_without_retaining_history(self):
-        output = self.root / "build"
-        materialize(self.definitions, output)
-        before = json.loads((output / "current.json").read_text())
-        document = json.loads(self.definitions.read_text())
-        document["cases"].pop()
-        self.definitions.write_text(json.dumps(document))
-        materialize(self.definitions, output)
-        after = json.loads((output / "current.json").read_text())
-        self.assertNotEqual(before["input_digest"], after["input_digest"])
-        self.assertEqual({path.name for path in output.iterdir()}, {"cases", "current.json"})
-        self.assertEqual(len(list((output / "cases").glob("*/case.json"))), 2)
-        self.assertEqual(set(self.root.iterdir()), {self.definitions, output})
-        verify_generated(self.definitions, output)
-
-    def test_failed_build_generation_preserves_previous_output(self):
-        output = self.root / "build"
-        materialize(self.definitions, output)
-        original = {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
-        self.definitions.write_text("invalid JSON")
-        with self.assertRaises(json.JSONDecodeError):
-            materialize(self.definitions, output)
-        self.assertEqual(
-            original, {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
-        )
-        self.assertEqual(set(self.root.iterdir()), {self.definitions, output})
-
-    def test_failed_build_publish_restores_previous_output(self):
-        output = self.root / "build"
-        materialize(self.definitions, output)
-        original = {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
-        self.definitions.write_text(self.definitions.read_text() + "\n")
-        original_rename = Path.rename
-
-        def rename(path, target):
-            if path.name == "generated":
-                raise OSError("simulated publish failure")
-            return original_rename(path, target)
-
-        with (
-            patch("create_cases_from_json.Path.rename", new=rename),
-            self.assertRaisesRegex(OSError, "publish failure"),
-        ):
-            materialize(self.definitions, output)
-        self.assertEqual(
-            original, {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
-        )
-        self.assertEqual(set(self.root.iterdir()), {self.definitions, output})
-
 
 class SourceKitTest(unittest.TestCase):
     def test_create_without_runtime_or_plugin(self):
@@ -443,13 +381,12 @@ class SourceKitTest(unittest.TestCase):
             self.assertEqual(metadata["minimum_runtime_api"], 24)
             self.assertIn("runner/CMakeLists.txt", metadata["files"])
             self.assertIn("runner/main.cc", metadata["files"])
-            self.assertIn("tools/package_source_kit.py", metadata["files"])
-            self.assertIn("TEST_CONTRACTS.md", metadata["files"])
             self.assertEqual(
-                (output / "TEST_CONTRACTS.md").read_bytes(), (ROOT / "docs/TEST_CONTRACTS.md").read_bytes()
+                {path.name for path in output.iterdir()},
+                {"runner", "README.md", "LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER", "artifact.json"},
             )
+            self.assertFalse(list(output.rglob("test_*.py")))
             self.assertEqual((output / "README.md").read_bytes(), (ROOT / "docs/SOURCE_KIT.md").read_bytes())
-            self.assertIn("[test contracts](TEST_CONTRACTS.md)", (output / "README.md").read_text(encoding="utf-8"))
             headers = output / "runner/ort_1_24_4"
             self.assertEqual(len(list(headers.glob("*.h"))), 12)
             self.assertIn("#define ORT_API_VERSION 24", (headers / "onnxruntime_c_api.h").read_text(encoding="utf-8"))
@@ -482,7 +419,7 @@ class InfrastructureTest(unittest.TestCase):
         self.definitions = self.root / "basic.json"
         self.definitions.write_bytes((ROOT / "cases/basic.json").read_bytes())
         self.generated = self.root / "generated"
-        materialize(self.definitions, self.generated)
+        generate(self.definitions, self.generated)
 
     def package(self):
         runtime = self.root / "onnxruntime.dll"
@@ -494,58 +431,6 @@ class InfrastructureTest(unittest.TestCase):
         output = self.root / "package"
         create(self.generated, runtime, plugin, output, "test-revision", runner)
         return output
-
-    def test_unchanged_generation_reuses_bytes(self):
-        positive, metadata = check_generated(self.generated)
-        times = {path: path.stat().st_mtime_ns for path in positive.rglob("*") if path.is_file()}
-        materialize(self.definitions, self.generated)
-        self.assertEqual(metadata, check_generated(self.generated)[1])
-        self.assertTrue(all(path.stat().st_mtime_ns == stamp for path, stamp in times.items()))
-
-    def test_generation_records_source_revision(self):
-        self.assertEqual(check_generated(self.generated)[1]["source_revision"], "test-revision")
-
-    def test_changed_input_replaces_cases_in_place(self):
-        positive, original = check_generated(self.generated)
-        document = json.loads(self.definitions.read_text())
-        document["cases"][0]["comparison"]["atol"] = 0.25
-        self.definitions.write_text(json.dumps(document))
-        materialize(self.definitions, self.generated)
-        updated, metadata = check_generated(self.generated)
-        self.assertEqual(positive, updated)
-        self.assertNotEqual(original["input_digest"], metadata["input_digest"])
-        self.assertNotEqual(original["files"], metadata["files"])
-        self.assertEqual({path.name for path in self.generated.iterdir()}, {"cases", "current.json"})
-
-    def test_mutated_generated_bytes_rejected(self):
-        positive, _ = check_generated(self.generated)
-        next(positive.rglob("model.onnx")).write_bytes(b"corrupt")
-        with self.assertRaisesRegex(ValueError, "immutable"):
-            materialize(self.definitions, self.generated)
-
-    def test_missing_generated_file_rejected(self):
-        positive, _ = check_generated(self.generated)
-        next(positive.rglob("model.onnx")).unlink()
-        with self.assertRaisesRegex(ValueError, "immutable"):
-            verify_generated(self.definitions, self.generated)
-
-    def test_producer_versions_recorded_without_enforcement(self):
-        packages = {"numpy": "test-numpy", "onnx": "test-onnx", "protobuf": "test-protobuf"}
-        with patch("create_cases_from_json.importlib.metadata.version", side_effect=packages.__getitem__):
-            self.assertEqual(identity(self.definitions)["producer_packages"], packages)
-
-    def test_changed_producer_versions_replace_cases_in_place(self):
-        positive, original = check_generated(self.generated)
-        with patch("create_cases_from_json.importlib.metadata.version", return_value="changed-version"):
-            with self.assertRaisesRegex(ValueError, "input identity mismatch"):
-                verify_generated(self.definitions, self.generated)
-            materialize(self.definitions, self.generated)
-            verify_generated(self.definitions, self.generated)
-        updated, metadata = check_generated(self.generated)
-        self.assertEqual(positive, updated)
-        self.assertEqual(metadata["producer_packages"], dict.fromkeys(("numpy", "onnx", "protobuf"), "changed-version"))
-        self.assertNotEqual(original["input_digest"], metadata["input_digest"])
-        self.assertEqual({path.name for path in self.generated.iterdir()}, {"cases", "current.json"})
 
     def test_package_roundtrip_and_header_closure(self):
         output = self.package()
@@ -566,10 +451,7 @@ class InfrastructureTest(unittest.TestCase):
             profile = json.loads(negative.read("profiles/plugin.json"))
         self.assertTrue(set(profile["skips"]).issubset(identities))
         self.assertTrue(all(not identity.startswith("case-") for identity in profile["skips"]))
-        self.assertEqual(
-            check_generated(self.generated)[1]["files"],
-            json.loads((output / "cases/generation.json").read_text())["files"],
-        )
+        self.assertEqual(verify(output / "source-kit", "source-kit")["source_revision"], "test-revision")
 
     def test_package_cannot_overwrite(self):
         output = self.package()
@@ -583,14 +465,14 @@ class InfrastructureTest(unittest.TestCase):
                 self.root / "runner.exe",
             )
 
-    def test_packaged_tools_stage_without_checkout_headers(self):
+    def test_checkout_tools_stage_external_source_kit(self):
         output = self.package()
         staged = self.root / "staged"
         subprocess.run(
             [
                 sys.executable,
                 "-B",
-                str(output / "source-kit/tools/ci/package_artifacts.py"),
+                str(ROOT / "tools/ci/package_artifacts.py"),
                 "stage",
                 "--source",
                 str(output / "source-kit"),
@@ -606,17 +488,19 @@ class InfrastructureTest(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+            cwd=self.root,
         )
         metadata = json.loads((staged / "prepared.json").read_text(encoding="utf-8"))
-        self.assertIn("runner/CMakeLists.txt", metadata["source_hashes"])
-        self.assertIn("runner/main.cc", metadata["source_hashes"])
-        self.assertNotIn("CMakeLists.txt", metadata["source_hashes"])
-        self.assertFalse(any(name.startswith("include/") for name in metadata["source_hashes"]))
+        self.assertEqual(metadata["source_revision"], "test-revision")
+        self.assertIn("runner/CMakeLists.txt", metadata["package_manifests"]["source"]["files"])
+        self.assertNotIn("source_hashes", metadata)
+        self.assertNotIn("runtime_sha256", metadata)
+        self.assertFalse((output / "source-kit/tools").exists())
 
-    def test_package_tamper_rejected(self):
+    def test_package_extra_file_rejected(self):
         output = self.package()
-        (output / "fixture/onnxruntime.dll").write_bytes(b"corrupt")
-        with self.assertRaisesRegex(ValueError, "hashes"):
+        (output / "fixture/extra.txt").write_bytes(b"extra")
+        with self.assertRaisesRegex(ValueError, "closure"):
             verify(output / "fixture", "fixture")
 
     def test_package_missing_dependency_rejected(self):
@@ -640,7 +524,7 @@ class InfrastructureTest(unittest.TestCase):
         output = self.package()
         path = output / "fixture/artifact.json"
         metadata = json.loads(path.read_text())
-        metadata["files"]["../outside"] = "bad"
+        metadata["files"].append("../outside")
         path.write_text(json.dumps(metadata))
         with self.assertRaisesRegex(ValueError, "Unsafe"):
             verify(output / "fixture", "fixture")

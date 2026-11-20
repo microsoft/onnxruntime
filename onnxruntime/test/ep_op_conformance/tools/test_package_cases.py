@@ -1,7 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-import hashlib
 import json
 import subprocess
 import sys
@@ -50,6 +49,8 @@ class PackageCasesTest(unittest.TestCase):
         metadata = package_cases.verify_cases_archive(self.archive, "test-revision")
         self.assertEqual(len(metadata["cases"]), 3)
         self.assertEqual(metadata["cases"][0]["opsets"], {"": 14})
+        self.assertEqual(metadata["source_revision"], "test-revision")
+        self.assertIsInstance(metadata["files"], list)
         with zipfile.ZipFile(self.archive) as archive:
             for path in self.cases.rglob("*"):
                 if path.is_file():
@@ -169,16 +170,16 @@ class PackageCasesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "artifact.json"):
             self.create()
 
-    def test_changed_input_during_packaging_rejected(self):
+    def test_copied_case_structure_is_validated(self):
         original = package_cases.shutil.copytree
 
         def copytree(source, destination, *args, **kwargs):
-            self.mutate(source={"definition": "changed.json"})
+            self.mutate(ignored_assertion=True)
             return original(source, destination, *args, **kwargs)
 
         with (
             patch("package_cases.shutil.copytree", side_effect=copytree),
-            self.assertRaisesRegex(ValueError, "changed"),
+            self.assertRaisesRegex(ValueError, "fields"),
         ):
             self.create()
         self.assertFalse(self.archive.exists())
@@ -199,14 +200,14 @@ class PackageCasesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "closure"):
             package_cases.verify_cases_archive(self.archive)
 
-    def test_archive_changed_content_rejected(self):
+    def test_archive_contents_are_not_hashed(self):
         self.create()
         changed = self.root / "changed.zip"
         with zipfile.ZipFile(self.archive) as source, zipfile.ZipFile(changed, "w") as target:
             for entry in source.infolist():
                 target.writestr(entry, b"changed" if entry.filename == "LICENSE" else source.read(entry))
-        with self.assertRaisesRegex(ValueError, "hashes"):
-            package_cases.verify_cases_archive(changed)
+        metadata = package_cases.verify_cases_archive(changed, "test-revision")
+        self.assertEqual(metadata["source_revision"], "test-revision")
 
     def test_case_insensitive_paths_rejected(self):
         for relative in ("CON.txt", "directory/file.", "directory/file ", "directory/file:stream", "directory/file?"):
@@ -240,7 +241,7 @@ class PackageCasesTest(unittest.TestCase):
                     "schema_version": 1,
                     "kind": "ci-fixtures",
                     "source_revision": "test-revision",
-                    "files": {name: hashlib.sha256(b"data").hexdigest() for name in paths},
+                    "files": list(paths),
                 }
                 with zipfile.ZipFile(self.archive, "w") as archive:
                     for name in paths:

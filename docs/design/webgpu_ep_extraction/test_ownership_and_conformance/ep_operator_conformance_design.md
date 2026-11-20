@@ -410,26 +410,27 @@ declarations, tags, and tolerance overrides require future explicit contracts; t
 The required distribution is source-first: versioned standalone runner source plus an immutable generated case
 archive, contracts, and provenance. EP implementers may compile the runner; they do not need an ORT source build,
 private libraries, or producer tooling to consume the cases. Prebuilt runners may be offered for tested platforms,
-but are not a universal release obligation. A possible kit layout is:
+but are not a universal release obligation. Cases are distributed separately. The source-kit layout is:
 
 ```text
 onnxruntime-ep-op-conformance-<ORT_VERSION>/
   runner/
     CMakeLists.txt
-    sources/
-    include/
-  cases/
-    onnx/
-    contrib/
-  schemas/
-  examples/
+    main.cc
+    case_io.h
+    comparison.h
+    comparison_test.cc
+    ort_1_24_4/
+  README.md
+  artifact.json
   LICENSE
   ThirdPartyNotices.txt
-  VERSION
+  VERSION_NUMBER
 ```
 
-The source kit must include standalone build files, dependency declarations, applicable notices, usage/contract
-documentation, and the vendored ORT 1.24.4 public headers (API 24) under `runner/ort_1_24_4`. Both standalone and
+The source kit includes only runner sources, standalone build files, dependency declarations, applicable notices,
+build documentation, and the vendored ORT 1.24.4 public headers (API 24) under `runner/ort_1_24_4`. Case definitions,
+profiles, Python tooling/tests/requirements, and CI scripts remain in the repository. Both standalone and
 parent ORT builds use this fixed header baseline independently of the runtime under test. No external ORT SDK
 header input is required. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
 at build time. A built runner requires only cases, a profile, a compatible native runtime/provider, and their native
@@ -437,21 +438,22 @@ dependencies at execution. Offline dependency acquisition is not an initial requ
 
 Runner binaries are platform-specific; generated cases and contracts should be platform-neutral. Source availability
 does not establish portability on untested platforms. The initial source-kit CI target is Windows x64. Source and
-case archives must be independently identifiable and record source/schema/corpus revisions, producer/build dependency
-versions, hashes, and compatible runtime/API/operator requirements. API 24 is the runner minimum, not a promise
+case archives are independently identifiable by their source commit and record schema versions, file-path inventories,
+and compatible runtime/API/operator requirements. Third-party dependency downloads retain their checksums;
+source/case/native packages do not use custom content hashes. API 24 is the runner minimum, not a promise
 that a particular plugin built against newer headers works on ORT 1.24.
 
 Packaging in PR CI should exercise the eventual release-preparation path, but ephemeral CI artifacts are not published
 release kits. Release/nightly ownership, version policy, publication, and platform coverage remain separate follow-up
 work. `tools/package_cases.py` implements reusable creation and verification of versioned archives from existing
-JSON-generated or C++-exported case directories, preserving case/model/tensor bytes and recording hashes,
-provenance, and model IR/opset requirements. It validates supported structure and dependency closure, not mathematical
-correctness or EP compatibility. CI reuses its archive/hash mechanics for a separate, explicitly CI-only negative
+JSON-generated or C++-exported case directories, preserving case/model/tensor bytes and recording the source commit,
+file paths, provenance, and model IR/opset requirements. It validates supported structure and dependency closure, not mathematical
+correctness or EP compatibility. CI reuses its archive mechanics for a separate, explicitly CI-only negative
 fixture archive; public canonical-case commands do not bypass validation. `tools/create_cases_from_json.py` supports
-fresh direct output or one managed build output. Unchanged inputs avoid regeneration; changed inputs replace the
-whole generated set after successful generation, without retaining historical copies. Provenance and file hashes
-remain recorded independently of directory naming. Source-kit/runtime packaging and bundle checks remain CI-only in `tools/ci/`;
-a release installation/publication interface is not implemented.
+fresh output only, with no caching or incremental generation. Publish the complete shared case set for a commit;
+profiles declare reasoned provider exclusions. `tools/package_source_kit.py` creates the runner-only source kit.
+Runtime fixture packaging and bundle checks remain CI-only in `tools/ci/`; a release installation/publication interface
+is not implemented.
 
 An external EP should test against at least:
 
@@ -513,12 +515,10 @@ Producer provenance is currently `source: {definition}` for JSON generation, wit
 authored entry, and
 `source: {suite, test, file, line}` for C++ export. Keep source metadata with the artifact. These are not complete
 reproducibility records or runtime source-file dependencies. Full reports/kits should additionally record suite and
-schema revisions, source revision/local patch identity, model/tensor/profile hashes, generator version/seeds, runtime
-and EP/plugin version/hash, selected device/environment, per-dataset/check evidence, and coverage selection. Unknown
-EP provenance stays unknown, not fabricated. The CPU CI bundle's `prepared.json` records source/tool, runtime, and
-staged-file hashes plus producer package versions; packaged staging retains vendored header hashes in the source
-kit manifest. Its consumer verifies staged-file hashes. Complete
-generic-report hashes, device/plugin provenance, release metadata, richer summaries, and migration equivalence checks
+schema revisions, source commit, generator version/seeds, runtime and EP/plugin versions, selected device/environment,
+per-dataset/check evidence, and coverage selection. Unknown EP provenance stays unknown, not fabricated.
+The CI bundle's `prepared.json` records the source commit, staged paths, package manifests, and producer package versions.
+Its consumer checks that staged files exist. Complete device/plugin provenance, release metadata, richer summaries, and migration equivalence checks
 remain future work; a selected-case PASS does not prove migration completeness.
 
 ## Dependencies and CI
@@ -527,7 +527,7 @@ remain future work; a selected-case PASS does not prove migration completeness.
 | --- | --- |
 | Author/build | JSON-to-artifact generation needs Python, NumPy, and ONNX; C++ capture needs the ORT-private test build. The proposed artifact-to-JSON converter is migration tooling. Native build needs C++20, CMake, public ORT headers, nlohmann JSON, and matching ONNX/protobuf headers and libraries. |
 | Preparation | Generate immutable positive cases and separate derived negative fixtures. Package source, cases, profiles, provenance, and compatible native runtime/provider fixtures. Python and checkout access are permitted here. |
-| Consumer build | Build the standalone packaged source outside an ORT checkout with public dependencies and an explicitly supplied matching ORT SDK. CI supplies headers from its separate runtime SDK/plugin fixture. Compiler, CMake, Python, and hash-pinned dependency downloads are permitted. |
+| Consumer build | Build the standalone packaged source outside the checkout using its bundled ORT public headers and public dependencies. CI preparation scripts and Python requirements come from the checkout. Compiler, CMake, Python, and hash-pinned dependency downloads are permitted. |
 | Execution | Run the native executable against generated artifacts, runtime, and optional plugin. No source checkout, Python, generator, or private ORT test libraries are required. Dynamic native dependencies still must be present. |
 
 ### CI responsibilities
@@ -562,24 +562,19 @@ register a provider run with CTest. Provider CI jobs invoke the runner directly 
 profile, generated cases, and writable report path. Comparator/exporter unit tests retain CTest integration.
 Per-EP corpus execution does not invoke the full Python developer/negative harness.
 
-Generate cases deterministically into the build tree once per workflow/input set, sharing exact bytes and metadata
+Generate cases into a fresh output directory once per workflow, sharing the complete case set and source commit
 between build/test jobs. Generation reuses the ORT build's Python environment and dependency policy; it does not use
 an installed ORT wheel as an output oracle.
-Track canonical definitions and producer inputs so changed inputs invalidate generation,
-unchanged builds avoid regeneration, and stale or mixed cases cannot survive. Handle the generator's existing-output
-refusal through fresh input-keyed directories or narrowly owned staging, never hand-edited generated files.
-Negative fixtures remain separate from canonical positives. The producer uses the build's `Python_EXECUTABLE` and
-records installed NumPy, ONNX, and protobuf versions without separately pinning or enforcing them. Inputs and producer
-versions form a digest-named immutable directory and metadata under the build tree. Changed input or producer versions
-select a fresh directory; an unchanged direct-target build does not regenerate. The dedicated CPU job invokes only
-the native runner against the canonical corpus.
+There is no generation cache or incremental update. Existing output directories are rejected; never hand-edit
+generated files. Negative fixtures remain separate from canonical positives. CI preparation records installed NumPy,
+ONNX, and protobuf versions. The dedicated CPU job invokes only the native runner against the canonical corpus.
 
 Independent EP workflows may initially regenerate using the same source revision and compatible producer dependencies,
 recording their actual versions. PR changes use their own cases/generator, not a mutable latest-main archive or a cache
 treated as authority. No
 cross-workflow artifact service is required. Profiles contain setup and reasoned support exclusions, never alternate
 goldens, models, tolerances, or validators. Retain reports/logs even on failure, with exact case selection, revisions,
-hashes, runtime/profile identity, and available plugin/device provenance.
+runtime/profile identity, and available plugin/device provenance.
 
 ### Source-kit and plugin validation
 
@@ -589,9 +584,10 @@ The external consumer depends on that producer and downloads narrow source-kit, 
 artifacts by immutable IDs. This publication and reusable consumer are implemented in the Windows CPU workflow DAG;
 remote workflow execution remains pending.
 
-The consumer has no ORT checkout and compiles the packaged source, not a staged prebuilt runner. Build-time tooling is
-allowed; isolation is a focused final native-execution check with source/build directories unavailable and Python
-removed from the execution environment. Verify artifact hashes/revision agreement and native dependency closure;
+Preparation checks out the same commit for CI scripts and compiles the packaged source outside that checkout, not a
+staged prebuilt runner. Build-time tooling is allowed; isolation is a focused final native-execution check with
+source/build directories unavailable and Python removed from the execution environment.
+Verify source revision agreement, safe paths, supported structure, and native dependency closure;
 retain configure/build/test logs even on failure. Reuse existing canonical cases, fixture helpers, native comparison,
 and scenario checks rather than maintaining a second corpus or validation framework.
 
@@ -613,7 +609,7 @@ weakening compatibility declarations. This integration smoke proves harness beha
 subproject and publishes separate build handoffs for two independent reusable workflows. The
 [generic provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml), called with
 `ep-name: CPUExecutionProvider`, receives the main-build runner/runtime,
-exact canonical cases, CPU profile, and generation metadata. It runs the native executable directly, without checkout,
+the complete canonical case set, CPU profile, and source commit. It runs the native executable directly, without checkout,
 Python setup, the example plugin, or infrastructure tests, and retains its report even on failure.
 Other Windows EP callers reuse the same bundle layout with a target-specific profile and compatible native libraries.
 Inputs supply the expected `ep-name` for job/report naming and runner labels; successful execution must report that
@@ -623,13 +619,14 @@ The profile, not the display label, selects the EP. This does not add provider a
 The [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) checks out the same
 revision, tests generation/packaging and C++ export/replay using relocated main-build binaries, and publishes exact
 positives, derived scenarios/profiles, runner source with vendored public headers, and matching runtime/plugin fixtures. Source/case/fixture
-manifests independently record revisions, versions, API, input/producer identity, and file hashes. Its no-checkout
-source-kit job verifies agreement, builds packaged sources against the vendored ORT 1.24.4 headers and hash-pinned public dependencies,
+manifests independently record source commits, versions, API, and path inventories. Its preparation job uses scripts
+from a same-commit checkout, verifies agreement, builds packaged sources outside the checkout against the vendored
+ORT 1.24.4 headers and hash-pinned public dependencies,
 and validates the native comparator. It stages bundles for a fresh execution job without source/build directories or
 Python setup. PATH is restricted to System32. Matching-runtime plugin scenarios enforce two mandatory
 Mul passes, comparison failure, unskipped Add session failure with fallback prohibited, reasoned skips, and intended
 library/device/profile/artifact/skip errors. A separate bundle runs nine CPU checks on ORT 1.24.4; the current plugin
-never runs against that older runtime. Package/generation provenance is retained with native reports; configure,
+never runs against that older runtime. Package provenance is retained with native reports; configure,
 build, and test logs are uploaded even on failure. No remote workflow result is claimed. The Windows host supplies
 PowerShell and the MSVC redistributable. CPU conformance and infrastructure validation depend only on the common ORT
 build, not on each other's test results. Branch-protection owners must review their separate check names.
@@ -700,5 +697,5 @@ validation. Pilot completion is infrastructure evidence only, not extraction rea
 
 - Identify the target generic C++ tests and applicable EP lanes, and verify migration equivalence against them.
 - Add concrete-migration-required encodings/validators, negative-stage semantics, and explicit partial-assignment rules.
-- Finalize schema evolution, provenance hashes, and deterministic conversion/generation checks.
+- Finalize schema evolution, provenance, and deterministic conversion/generation checks.
 - Define release artifacts, dependency packaging, large-data distribution, and later host integration separately.

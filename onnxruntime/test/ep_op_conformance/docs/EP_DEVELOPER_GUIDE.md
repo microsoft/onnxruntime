@@ -70,7 +70,8 @@ Python is not needed to execute prepared cases.
 
 ### Obtain case artifacts
 
-Use a case archive prepared by your test producer. Extract it into a fresh directory:
+Use the complete shared case archive prepared by your test producer for the selected commit. Cases are distributed
+separately from the runner source kit; your provider profile specifies any skips. Extract the archive into a fresh directory:
 
 ```powershell
 $CaseArchive = 'C:/tests/cases.zip'
@@ -81,19 +82,6 @@ $Cases = Join-Path $CaseRoot 'cases'
 
 If you already have runnable case directories, set `$Cases` to their parent instead. Keep the model, tensor, and
 manifest files together; do not pass an authoring JSON file to the runner.
-
-Alternatively, generate the included Mul/Add examples locally. Source kits include their JSON definitions, not
-generated artifacts. With Python 3.10+ available, create a virtual environment (or activate an existing one) and
-generate into a fresh directory:
-
-```powershell
-python -m venv "$Work/.venv"
-& "$Work/.venv/Scripts/Activate.ps1"
-python -m pip install numpy onnx
-$Cases = Join-Path $Work 'example-cases'
-python "$Conformance/tools/create_cases_from_json.py" `
-  --definitions "$Conformance/cases/basic.json" --output "$Cases"
-```
 
 ### Configure your plugin
 
@@ -135,7 +123,8 @@ compatible with your plugin and the cases' operator schemas and model versions.
 
 `--cases` selects either one directory containing `case.json` or the immediate case-directory children of a
 directory. Selection is not recursive. Choose the case set for your validation run without changing its expected
-outputs or comparison policies.
+outputs or comparison policies. For shared-suite validation, run the complete case set and declare provider exclusions
+in the profile rather than removing case directories.
 
 The profile can include `skips`, a map from exact selected case IDs to nonempty reasons. Unknown IDs are errors;
 skipped artifacts are still validated, and an all-skipped run cannot pass. Exclusions do not modify comparisons or
@@ -163,7 +152,3 @@ Cases currently use dense float32 tensors and successful models in domains suppo
 The runtime must provide the required operator schemas and your EP must support execution. Profiles do not currently
 configure custom-op library registration. See [supported models and tensors](TEST_CONTRACTS.md#models-and-tensors)
 for the exact format limits.
-
-To add cases, author provider-neutral JSON definitions with expected outputs and comparison policies, then run
-`tools/create_cases_from_json.py` as above with your definitions file. The [authoring contract](TEST_CONTRACTS.md#authoring-json)
-defines the supported fields and generator limits.
