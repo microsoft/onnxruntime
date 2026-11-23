@@ -37,15 +37,32 @@ __global__ void StageHostInput(const uint32_t* flag, const uint4* src, uint4* ds
   }
 }
 
-template <typename CudaT>
-__device__ __forceinline__ CudaT ApplyMatMulPackedActivation(CudaT val, int activation_type) {
-  if (activation_type == 0) return val;
-  const float v = gguf_cuda::CudaTypeToFloat<CudaT>(val);
+template <typename CudaT, typename OutT>
+__device__ __forceinline__ OutT FinalizeMatMulPackedScalar(
+    float sum, const float* global_scale, int activation_type, float softcap) {
+  const float scaled = global_scale ? (sum * *global_scale) : sum;
+  if (activation_type == 0) {
+    if constexpr (std::is_same_v<OutT, float>) {
+      return scaled;
+    } else {
+      return gguf_cuda::FloatToCudaType<OutT>(scaled);
+    }
+  }
+  const float v = gguf_cuda::CudaTypeToFloat<CudaT>(gguf_cuda::FloatToCudaType<CudaT>(scaled));
+  float res = v;
   if (activation_type == 1) {
     const float pos = v < 0.0f ? 0.0f : v;
-    return gguf_cuda::FloatToCudaType<CudaT>(pos * pos);
+    res = pos * pos;
+  } else if (activation_type == 2) {
+    res = v / (1.0f + expf(-v));
+  } else if (activation_type == 3 && softcap > 0.0f) {
+    res = softcap * tanhf(v / softcap);
   }
-  return gguf_cuda::FloatToCudaType<CudaT>(v / (1.0f + expf(-v)));
+  if constexpr (std::is_same_v<OutT, float>) {
+    return res;
+  } else {
+    return gguf_cuda::FloatToCudaType<OutT>(res);
+  }
 }
 
 // Warp-K-Split Tensor-Core BF16 GEMV/GEMM kernel for M in 1..8 on large-N projections (e.g. lm_head).
@@ -56,13 +73,21 @@ __device__ __forceinline__ CudaT ApplyMatMulPackedActivation(CudaT val, int acti
 // computes everything while that kernel still runs and waits for it only before storing, because `y` may reuse memory
 // the previous op still reads.
 template <int KW, int MT, int kCompileType, int kChunk = 32, bool kAlignedNvfp4Rows = false,
-          bool kAlignedQ8Rows = false, bool kFullNvfp4Tile = false, bool kComputeFirst = false>
+          bool kAlignedQ8Rows = false, bool kFullNvfp4Tile = false, typename OutT = __nv_bfloat16,
+          bool kComputeFirst = false>
 __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
     const __nv_bfloat16* __restrict__ a,
     MatMulPackedParams p,
-    __nv_bfloat16* __restrict__ y,
+    OutT* __restrict__ y,
     int m_rt) {
   constexpr int kThreads = KW * 32;
+  using namespace onnxruntime::contrib::gguf_quant;
+  constexpr int kLutU64Count = (kCompileType == kGgmlTypeIQ1_S)
+                                   ? 1024
+                                   : ((kCompileType == kGgmlTypeIQ3_XXS)
+                                          ? 128
+                                          : ((kCompileType == kGgmlTypeIQ3_S) ? 256 : 1));
+  __shared__ uint64_t s_lut[kLutU64Count];
   __shared__ float s_red[KW][MT * 16][8];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if constexpr (kComputeFirst) {
@@ -72,6 +97,19 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
 #endif
 
   const int tid = static_cast<int>(threadIdx.x);
+  if constexpr (kCompileType == kGgmlTypeIQ1_S) {
+    uint32_t* s_lut32 = reinterpret_cast<uint32_t*>(s_lut);
+    for (int i = tid; i < 2048; i += kThreads) s_lut32[i] = __ldg(gguf_cuda::iq1s_grid_gpu + i);
+    __syncthreads();
+  } else if constexpr (kCompileType == kGgmlTypeIQ3_S) {
+    uint32_t* s_lut32 = reinterpret_cast<uint32_t*>(s_lut);
+    for (int i = tid; i < 512; i += kThreads) s_lut32[i] = __ldg(iq3s_grid + i);
+    __syncthreads();
+  } else if constexpr (kCompileType == kGgmlTypeIQ3_XXS) {
+    uint32_t* s_lut32 = reinterpret_cast<uint32_t*>(s_lut);
+    for (int i = tid; i < 256; i += kThreads) s_lut32[i] = __ldg(iq3xxs_grid + i);
+    __syncthreads();
+  }
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int g = lane >> 2;  // 0..7
@@ -191,9 +229,11 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
 #endif
       if constexpr (kCompileType == gguf_quant::kGgmlTypeQ6_K && kChunk == 128) {
     // Process one 128-element Q6_K half-superblock per warp step so d, qh (32B), and ql (64B)
-    // are loaded once per 128 weights with zero cross-warp superblock cache-line duplication.
+    // are loaded once per 128 weights with zero cross-warp superblock cache-line duplication,
+    // and split any remainder half-superblocks across KW warps at sb32 granularity.
     const int num_halves = p.k >> 7;
-    for (int half_idx = warp; half_idx < num_halves; half_idx += KW) {
+    const int full_halves = (num_halves / KW) * KW;
+    for (int half_idx = warp; half_idx < full_halves; half_idx += KW) {
       gguf_cuda::Q6KHalf128Stage<kAlignedQ8Rows> st_lo[MT];
       gguf_cuda::Q6KHalf128Stage<kAlignedQ8Rows> st_hi[MT];
 #pragma unroll
@@ -223,6 +263,24 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
           gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
           gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
         }
+      }
+    }
+    for (int sb32_idx = (full_halves << 2) + warp; sb32_idx < (p.k >> 5); sb32_idx += KW) {
+      const __nv_bfloat16* a_ptr = a_row + sb32_idx * 32 + t * 8;
+      const uint4 b_vec = a_valid
+                              ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(a_ptr))
+                                           : gguf_cuda::LoadU4Dev(a_ptr))
+                              : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        float w_lo[8] = {};
+        float w_hi[8] = {};
+        if (valid_lo[m]) gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeQ6_K>(row_ptrs_lo[m], sb32_idx, t, w_lo);
+        if (valid_hi[m]) gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeQ6_K>(row_ptrs_hi[m], sb32_idx, t, w_hi);
+        const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(w_lo);
+        const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(w_hi);
+        gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+        gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
       }
     }
   } else if constexpr (kChunk != 32) {
@@ -353,6 +411,77 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
         }
       }
     }
+  } else if constexpr (kCompileType == gguf_quant::kGgmlTypeQ8_0) {
+    if ((p.k & 63) == 0 && ((reinterpret_cast<uintptr_t>(p.b_data) | static_cast<uintptr_t>(p.row_bytes)) & 3u) == 0) {
+      const int num_pairs = p.k >> 6;
+      const int full_pairs = (num_pairs / KW) * KW;
+      for (int pair_idx = warp; pair_idx < full_pairs; pair_idx += KW) {
+        const __nv_bfloat16* xp0 = a_row + pair_idx * 64 + t * 8;
+        const uint4 b0 = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(xp0)) : gguf_cuda::LoadU4Dev(xp0))
+                                 : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 b1 = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(xp0 + 32)) : gguf_cuda::LoadU4Dev(xp0 + 32))
+                                 : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          uint4 e0 = make_uint4(0u, 0u, 0u, 0u), e1 = e0, o0 = e0, o1 = e0;
+          if (valid_lo[m]) gguf_cuda::DecodeQ8_0Pair64AlignedBf16x2(row_ptrs_lo[m] + pair_idx * 68, t, e0, e1);
+          if (valid_hi[m]) gguf_cuda::DecodeQ8_0Pair64AlignedBf16x2(row_ptrs_hi[m] + pair_idx * 68, t, o0, o1);
+          gguf_cuda::MmaBf16(acc[m], e0.x, o0.x, e0.y, o0.y, b0.x, b0.y);
+          gguf_cuda::MmaBf16(acc[m], e0.z, o0.z, e0.w, o0.w, b0.z, b0.w);
+          gguf_cuda::MmaBf16(acc[m], e1.x, o1.x, e1.y, o1.y, b1.x, b1.y);
+          gguf_cuda::MmaBf16(acc[m], e1.z, o1.z, e1.w, o1.w, b1.z, b1.w);
+        }
+      }
+      for (int sb32_idx = (full_pairs << 1) + warp; sb32_idx < (p.k >> 5); sb32_idx += KW) {
+        const __nv_bfloat16* a_ptr = a_row + sb32_idx * 32 + t * 8;
+        const uint4 b_vec = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(a_ptr)) : gguf_cuda::LoadU4Dev(a_ptr))
+                                    : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          float w_lo[8] = {}, w_hi[8] = {};
+          if (valid_lo[m]) gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeQ8_0>(row_ptrs_lo[m], sb32_idx, t, w_lo);
+          if (valid_hi[m]) gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeQ8_0>(row_ptrs_hi[m], sb32_idx, t, w_hi);
+          const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(w_lo);
+          const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(w_hi);
+          gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+          gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+        }
+      }
+    } else {
+      const int num_sb32 = p.k >> 5;
+      for (int sb32_idx = warp; sb32_idx < num_sb32; sb32_idx += KW) {
+        const __nv_bfloat16* a_ptr = a_row + sb32_idx * 32 + t * 8;
+        const uint4 b_vec = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(a_ptr)) : gguf_cuda::LoadU4Dev(a_ptr))
+                                    : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          float w_lo[8] = {}, w_hi[8] = {};
+          if (valid_lo[m]) gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeQ8_0>(row_ptrs_lo[m], sb32_idx, t, w_lo);
+          if (valid_hi[m]) gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeQ8_0>(row_ptrs_hi[m], sb32_idx, t, w_hi);
+          const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(w_lo);
+          const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(w_hi);
+          gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+          gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+        }
+      }
+    }
+  } else if constexpr (kCompileType == gguf_quant::kGgmlTypeBF16) {
+    const int num_sb32 = p.k >> 5;
+    for (int sb32_idx = warp; sb32_idx < num_sb32; sb32_idx += KW) {
+      const int k_off = sb32_idx * 32 + t * 8;
+      const __nv_bfloat16* a_ptr = a_row + k_off;
+      const uint4 b_vec = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(a_ptr)) : gguf_cuda::LoadU4Dev(a_ptr))
+                                  : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        const uint4 e_vec = valid_lo[m] ? gguf_cuda::LoadU4Dev(reinterpret_cast<const __nv_bfloat16*>(row_ptrs_lo[m]) + k_off)
+                                        : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 o_vec = valid_hi[m] ? gguf_cuda::LoadU4Dev(reinterpret_cast<const __nv_bfloat16*>(row_ptrs_hi[m]) + k_off)
+                                        : make_uint4(0u, 0u, 0u, 0u);
+        gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+        gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+      }
+    }
   } else {
     const int num_sb32 = p.k >> 5;
     for (int sb32_idx = warp; sb32_idx < num_sb32; sb32_idx += KW) {
@@ -365,11 +494,21 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
       for (int m = 0; m < MT; ++m) {
         float w_lo[8] = {};
         float w_hi[8] = {};
-        if (valid_lo[m]) {
-          gguf_cuda::DecodeGgufSubBlock8Tpl<kCompileType>(row_ptrs_lo[m], p.ggml_type, sb32_idx, t, w_lo);
-        }
-        if (valid_hi[m]) {
-          gguf_cuda::DecodeGgufSubBlock8Tpl<kCompileType>(row_ptrs_hi[m], p.ggml_type, sb32_idx, t, w_hi);
+        if constexpr (kCompileType == kGgmlTypeIQ1_S || kCompileType == kGgmlTypeIQ3_S ||
+                      kCompileType == kGgmlTypeIQ3_XXS) {
+          if (valid_lo[m]) {
+            gguf_cuda::DecodeGgufSubBlock8SmemLutTpl<kCompileType>(row_ptrs_lo[m], p.ggml_type, sb32_idx, t, s_lut, w_lo);
+          }
+          if (valid_hi[m]) {
+            gguf_cuda::DecodeGgufSubBlock8SmemLutTpl<kCompileType>(row_ptrs_hi[m], p.ggml_type, sb32_idx, t, s_lut, w_hi);
+          }
+        } else {
+          if (valid_lo[m]) {
+            gguf_cuda::DecodeGgufSubBlock8Tpl<kCompileType>(row_ptrs_lo[m], p.ggml_type, sb32_idx, t, w_lo);
+          }
+          if (valid_hi[m]) {
+            gguf_cuda::DecodeGgufSubBlock8Tpl<kCompileType>(row_ptrs_hi[m], p.ggml_type, sb32_idx, t, w_hi);
+          }
         }
         // Warp-synchronous MMA requires every lane, including padded output rows.
         const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(w_lo);
@@ -405,17 +544,17 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
         sum += s_red[w][rl][row_m];
       }
       y[static_cast<int64_t>(row_m) * p.n + col] =
-          ApplyMatMulPackedActivation(
-              __float2bfloat16_rn(p.global_scale ? sum * *p.global_scale : sum), p.activation_type);
+          FinalizeMatMulPackedScalar<__nv_bfloat16, OutT>(
+              sum, p.global_scale, p.activation_type, p.softcap);
     }
   }
 }
 
-template <typename CudaT, int M_FIXED, int NR, int KW, int kCompileType>
+template <typename CudaT, int M_FIXED, int NR, int KW, int kCompileType, typename OutT = CudaT>
 __global__ __launch_bounds__(256) void MatMulPackedGemvKernel(
     const CudaT* __restrict__ a,
     MatMulPackedParams p,
-    CudaT* __restrict__ y,
+    OutT* __restrict__ y,
     int m_rt) {
   constexpr int kWarpsPerBlock = 8;
   constexpr int kGroupsPerBlock = kWarpsPerBlock / KW;
@@ -586,16 +725,14 @@ __global__ __launch_bounds__(256) void MatMulPackedGemvKernel(
 #pragma unroll
             for (int m = 0; m < M_FIXED; ++m) {
               y[static_cast<int64_t>(m) * p.n + n_out] =
-                  ApplyMatMulPackedActivation(
-                      gguf_cuda::FloatToCudaType<CudaT>(p.global_scale ? acc[r][m] * *p.global_scale : acc[r][m]),
-                      p.activation_type);
+                  FinalizeMatMulPackedScalar<CudaT, OutT>(
+                      acc[r][m], p.global_scale, p.activation_type, p.softcap);
             }
           } else {
             for (int m = 0; m < M; ++m) {
               y[static_cast<int64_t>(m) * p.n + n_out] =
-                  ApplyMatMulPackedActivation(
-                      gguf_cuda::FloatToCudaType<CudaT>(p.global_scale ? acc[r][m] * *p.global_scale : acc[r][m]),
-                      p.activation_type);
+                  FinalizeMatMulPackedScalar<CudaT, OutT>(
+                      acc[r][m], p.global_scale, p.activation_type, p.softcap);
             }
           }
         }
@@ -638,17 +775,15 @@ __global__ __launch_bounds__(256) void MatMulPackedGemvKernel(
             for (int m = 0; m < M_FIXED; ++m) {
               const float sum = reduce_warps(m);
               y[static_cast<int64_t>(m) * p.n + n_out] =
-                  ApplyMatMulPackedActivation(
-                      gguf_cuda::FloatToCudaType<CudaT>(p.global_scale ? sum * *p.global_scale : sum),
-                      p.activation_type);
+                  FinalizeMatMulPackedScalar<CudaT, OutT>(
+                      sum, p.global_scale, p.activation_type, p.softcap);
             }
           } else {
             for (int m = 0; m < M; ++m) {
               const float sum = reduce_warps(m);
               y[static_cast<int64_t>(m) * p.n + n_out] =
-                  ApplyMatMulPackedActivation(
-                      gguf_cuda::FloatToCudaType<CudaT>(p.global_scale ? sum * *p.global_scale : sum),
-                      p.activation_type);
+                  FinalizeMatMulPackedScalar<CudaT, OutT>(
+                      sum, p.global_scale, p.activation_type, p.softcap);
             }
           }
         }
@@ -709,8 +844,30 @@ template <int kCompileType, bool kAligned>
 __global__ __launch_bounds__(256) void MatMulPackedBf16DequantFastKernel(
     MatMulPackedParams p, __nv_bfloat16* __restrict__ w_out) {
   constexpr int kWarpsPerBlock = 8;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
+  using namespace onnxruntime::contrib::gguf_quant;
+  constexpr int kLutU64Count = (kCompileType == kGgmlTypeIQ1_S)
+                                   ? 1024
+                                   : ((kCompileType == kGgmlTypeIQ3_XXS)
+                                          ? 128
+                                          : ((kCompileType == kGgmlTypeIQ3_S) ? 256 : 1));
+  __shared__ uint64_t s_lut[kLutU64Count];
+  const int tid = static_cast<int>(threadIdx.x);
+  if constexpr (kCompileType == kGgmlTypeIQ1_S) {
+    uint32_t* s_lut32 = reinterpret_cast<uint32_t*>(s_lut);
+    for (int i = tid; i < 2048; i += 256) s_lut32[i] = __ldg(gguf_cuda::iq1s_grid_gpu + i);
+    __syncthreads();
+  } else if constexpr (kCompileType == kGgmlTypeIQ3_S) {
+    uint32_t* s_lut32 = reinterpret_cast<uint32_t*>(s_lut);
+    for (int i = tid; i < 512; i += 256) s_lut32[i] = __ldg(iq3s_grid + i);
+    __syncthreads();
+  } else if constexpr (kCompileType == kGgmlTypeIQ3_XXS) {
+    uint32_t* s_lut32 = reinterpret_cast<uint32_t*>(s_lut);
+    for (int i = tid; i < 256; i += 256) s_lut32[i] = __ldg(iq3xxs_grid + i);
+    __syncthreads();
+  }
+
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
   const int n_out = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp;
   if (n_out >= p.n) return;
 
@@ -742,6 +899,13 @@ __global__ __launch_bounds__(256) void MatMulPackedBf16DequantFastKernel(
       gguf_cuda::DecodeQ8StageToBf16(raw, d, low, high);
       dst_u4[0] = UnpackMmaPairToContiguousBf16(low);
       dst_u4[1] = UnpackMmaPairToContiguousBf16(high);
+    } else if constexpr (kCompileType == kGgmlTypeIQ1_S || kCompileType == kGgmlTypeIQ3_S ||
+                         kCompileType == kGgmlTypeIQ3_XXS) {
+      float lo8[8], hi8[8];
+      gguf_cuda::DecodeGgufSubBlock8SmemLutTpl<kCompileType>(row_ptr, p.ggml_type, sb32_idx, half16 * 2, s_lut, lo8);
+      gguf_cuda::DecodeGgufSubBlock8SmemLutTpl<kCompileType>(row_ptr, p.ggml_type, sb32_idx, half16 * 2 + 1, s_lut, hi8);
+      dst_u4[0] = gguf_cuda::PackFloat8ToBf16x2(lo8);
+      dst_u4[1] = gguf_cuda::PackFloat8ToBf16x2(hi8);
     } else {
       float w_vals[16];
       gguf_cuda::DecodeGgufSubBlock16Impl<kCompileType>(row_ptr, sb32_idx, half16, w_vals);
@@ -786,6 +950,30 @@ void LaunchMatMulPackedBf16PrefillDequant(
     case kGgmlTypeQ6_K:
       MatMulPackedBf16DequantFastKernel<kGgmlTypeQ6_K, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
       return;
+    case kGgmlTypeQ4_K:
+      MatMulPackedBf16DequantFastKernel<kGgmlTypeQ4_K, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      return;
+    case kGgmlTypeQ5_K:
+      MatMulPackedBf16DequantFastKernel<kGgmlTypeQ5_K, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      return;
+    case kGgmlTypeQ3_K:
+      MatMulPackedBf16DequantFastKernel<kGgmlTypeQ3_K, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      return;
+    case kGgmlTypeIQ4_XS:
+      MatMulPackedBf16DequantFastKernel<kGgmlTypeIQ4_XS, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      return;
+    case kGgmlTypeIQ3_S:
+      MatMulPackedBf16DequantFastKernel<kGgmlTypeIQ3_S, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      return;
+    case kGgmlTypeIQ3_XXS:
+      MatMulPackedBf16DequantFastKernel<kGgmlTypeIQ3_XXS, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      return;
+    case kGgmlTypeIQ1_S:
+      MatMulPackedBf16DequantFastKernel<kGgmlTypeIQ1_S, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      return;
+    case kGgmlTypeBF16:
+      MatMulPackedBf16DequantFastKernel<kGgmlTypeBF16, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      return;
     default:
       MatMulPackedDequantKernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
       return;
@@ -811,26 +999,23 @@ int GetMatMulPackedPrefillMaxN(const MatMulPackedParams& params) {
   return static_cast<int>(std::min<int64_t>(params.n, max_n));
 }
 
-template <typename SrcT, typename DstT>
+template <typename SrcT, typename DstT, typename RoundT = DstT>
 __global__ void MatMulPackedCastTileKernel(
     const SrcT* src, DstT* dst, int columns, int src_stride, int dst_stride,
-    const float* global_scale = nullptr, int activation_type = 0) {
+    const float* global_scale = nullptr, int activation_type = 0, float softcap = 0.0f) {
   const int row = static_cast<int>(blockIdx.y);
   const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (col < columns) {
-    DstT val = gguf_cuda::FloatToCudaType<DstT>(
-        gguf_cuda::CudaTypeToFloat<SrcT>(src[static_cast<int64_t>(row) * src_stride + col]) *
-        (global_scale ? *global_scale : 1.0f));
-    if constexpr (!std::is_same_v<DstT, float>) {
-      val = ApplyMatMulPackedActivation(val, activation_type);
-    }
-    dst[static_cast<int64_t>(row) * dst_stride + col] = val;
+    const float sum = gguf_cuda::CudaTypeToFloat<SrcT>(src[static_cast<int64_t>(row) * src_stride + col]);
+    dst[static_cast<int64_t>(row) * dst_stride + col] =
+        FinalizeMatMulPackedScalar<RoundT, DstT>(sum, global_scale, activation_type, softcap);
   }
 }
 
+template <typename CudaT, typename OutT>
 Status LaunchMatMulPackedFp32Prefill(
-    cublasHandle_t cublas, cudaStream_t stream, const half* a,
-    const MatMulPackedParams& params, float* workspace, half* y, int m) {
+    cublasHandle_t cublas, cudaStream_t stream, const CudaT* a,
+    const MatMulPackedParams& params, float* workspace, OutT* y, int m) {
   const int max_n = std::min(kMatMulPackedPrefillNTile, params.n);
   const int max_m = std::min(kMatMulPackedPrefillMTile, m);
   float* weights = workspace;
@@ -843,13 +1028,13 @@ Status LaunchMatMulPackedFp32Prefill(
     tile_params.n = std::min(max_n, params.n - n0);
     tile_params.b_data = params.b_data + static_cast<size_t>(SafeInt<size_t>(n0) * params.row_bytes);
     const dim3 weight_grid(static_cast<unsigned int>((tile_params.n + 7) / 8));
-    MatMulPackedDequantKernel<float, half><<<weight_grid, 256, 0, stream>>>(tile_params, weights);
+    MatMulPackedDequantKernel<float, CudaT><<<weight_grid, 256, 0, stream>>>(tile_params, weights);
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
     for (int m0 = 0; m0 < m;) {
       const int tile_m = std::min(max_m, m - m0);
       const dim3 activation_grid((static_cast<unsigned int>(params.k) + 255) / 256,
                                  static_cast<unsigned int>(tile_m));
-      MatMulPackedCastTileKernel<<<activation_grid, 256, 0, stream>>>(
+      MatMulPackedCastTileKernel<CudaT, float, float><<<activation_grid, 256, 0, stream>>>(
           a + static_cast<int64_t>(m0) * params.k, activations, params.k, params.k, params.k);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
       CUBLAS_RETURN_IF_ERROR(cublasGemmEx(
@@ -858,9 +1043,9 @@ Status LaunchMatMulPackedFp32Prefill(
           &beta, output, CUDA_R_32F, tile_params.n, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
       const dim3 output_grid((static_cast<unsigned int>(tile_params.n) + 255) / 256,
                              static_cast<unsigned int>(tile_m));
-      MatMulPackedCastTileKernel<<<output_grid, 256, 0, stream>>>(
+      MatMulPackedCastTileKernel<float, OutT, CudaT><<<output_grid, 256, 0, stream>>>(
           output, y + static_cast<int64_t>(m0) * params.n + n0, tile_params.n, tile_params.n, params.n,
-          params.global_scale, params.activation_type);
+          params.global_scale, params.activation_type, params.softcap);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
       m0 += tile_m;
     }
@@ -869,12 +1054,12 @@ Status LaunchMatMulPackedFp32Prefill(
   return Status::OK();
 }
 
-template <typename CudaT, int NR, int KW, int kCompileType>
+template <typename CudaT, int NR, int KW, int kCompileType, typename OutT = CudaT>
 void LaunchMatMulPackedGemvByMWithNR(
     cudaStream_t stream,
     const CudaT* a,
     const MatMulPackedParams& params,
-    CudaT* y,
+    OutT* y,
     int m) {
   constexpr int kWarpsPerBlock = 8;
   constexpr int kGroupsPerBlock = kWarpsPerBlock / KW;
@@ -883,52 +1068,52 @@ void LaunchMatMulPackedGemvByMWithNR(
   const dim3 block(256);
   switch (m) {
     case 1:
-      MatMulPackedGemvKernel<CudaT, 1, NR, KW, kCompileType><<<grid, block, 0, stream>>>(a, params, y, 1);
+      MatMulPackedGemvKernel<CudaT, 1, NR, KW, kCompileType, OutT><<<grid, block, 0, stream>>>(a, params, y, 1);
       return;
     case 2:
-      MatMulPackedGemvKernel<CudaT, 2, NR, KW, kCompileType><<<grid, block, 0, stream>>>(a, params, y, 2);
+      MatMulPackedGemvKernel<CudaT, 2, NR, KW, kCompileType, OutT><<<grid, block, 0, stream>>>(a, params, y, 2);
       return;
     case 4:
-      MatMulPackedGemvKernel<CudaT, 4, NR, KW, kCompileType><<<grid, block, 0, stream>>>(a, params, y, 4);
+      MatMulPackedGemvKernel<CudaT, 4, NR, KW, kCompileType, OutT><<<grid, block, 0, stream>>>(a, params, y, 4);
       return;
     case 7:
-      MatMulPackedGemvKernel<CudaT, 7, NR, KW, kCompileType><<<grid, block, 0, stream>>>(a, params, y, 7);
+      MatMulPackedGemvKernel<CudaT, 7, NR, KW, kCompileType, OutT><<<grid, block, 0, stream>>>(a, params, y, 7);
       return;
     case 8:
-      MatMulPackedGemvKernel<CudaT, 8, NR, KW, kCompileType><<<grid, block, 0, stream>>>(a, params, y, 8);
+      MatMulPackedGemvKernel<CudaT, 8, NR, KW, kCompileType, OutT><<<grid, block, 0, stream>>>(a, params, y, 8);
       return;
     default:
-      MatMulPackedGemvKernel<CudaT, 0, NR, KW, kCompileType><<<grid, block, 0, stream>>>(a, params, y, m);
+      MatMulPackedGemvKernel<CudaT, 0, NR, KW, kCompileType, OutT><<<grid, block, 0, stream>>>(a, params, y, m);
       return;
   }
 }
 
-template <typename CudaT, int kCompileType>
+template <typename CudaT, int kCompileType, typename OutT = CudaT>
 void LaunchMatMulPackedGemvByM(
     cudaStream_t stream,
     dim3 grid,
     const CudaT* a,
     const MatMulPackedParams& params,
-    CudaT* y,
+    OutT* y,
     int m) {
   (void)grid;
   if (m == 1) {
-    LaunchMatMulPackedGemvByMWithNR<CudaT, 1, 1, kCompileType>(stream, a, params, y, m);
+    LaunchMatMulPackedGemvByMWithNR<CudaT, 1, 1, kCompileType, OutT>(stream, a, params, y, m);
     return;
   }
   if (params.n >= 512 && params.k >= 2560) {
-    LaunchMatMulPackedGemvByMWithNR<CudaT, 2, 2, kCompileType>(stream, a, params, y, m);
+    LaunchMatMulPackedGemvByMWithNR<CudaT, 2, 2, kCompileType, OutT>(stream, a, params, y, m);
     return;
   }
-  LaunchMatMulPackedGemvByMWithNR<CudaT, 1, 1, kCompileType>(stream, a, params, y, m);
+  LaunchMatMulPackedGemvByMWithNR<CudaT, 1, 1, kCompileType, OutT>(stream, a, params, y, m);
 }
 
-template <int KW, int MT>
+template <int KW, int MT, typename OutT = __nv_bfloat16>
 void LaunchMatMulPackedBf16TcWarpKSplit(
     cudaStream_t stream,
     const __nv_bfloat16* a,
     const MatMulPackedParams& params,
-    __nv_bfloat16* y,
+    OutT* y,
     int m_int) {
   using namespace onnxruntime::contrib::gguf_quant;
   constexpr int kRowsPerBlock = MT * 16;
@@ -936,81 +1121,110 @@ void LaunchMatMulPackedBf16TcWarpKSplit(
   constexpr unsigned int kBlock = KW * 32;
   switch (params.ggml_type) {
     case kGgmlTypeQ8_0:
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0><<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
       return;
     case kGgmlTypeQ6_K:
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K><<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
       return;
     case kGgmlTypeQ5_K:
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ5_K><<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ5_K, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      return;
+    case kGgmlTypeQ4_K:
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ4_K, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      return;
+    case kGgmlTypeQ3_K:
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ3_K, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      return;
+    case kGgmlTypeBF16:
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeBF16, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
       return;
     case kGgmlTypeIQ4_XS:
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ4_XS><<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ4_XS, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      return;
+    case kGgmlTypeIQ3_S:
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ3_S, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      return;
+    case kGgmlTypeIQ3_XXS:
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ3_XXS, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      return;
+    case kGgmlTypeIQ1_S:
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ1_S, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
       return;
     default:
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, -1><<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, -1, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
       return;
   }
 }
 
-template <int KW, int MT, int kChunk>
+template <int KW, int MT, int kChunk, typename OutT = __nv_bfloat16>
 void LaunchMatMulPackedBf16ContiguousK(
     cudaStream_t stream,
     const __nv_bfloat16* a,
     const MatMulPackedParams& params,
-    __nv_bfloat16* y,
+    OutT* y,
     int rows) {
   const dim3 grid(static_cast<unsigned int>((params.n + MT * 16 - 1) / (MT * 16)));
   using namespace onnxruntime::contrib::gguf_quant;
   switch (params.ggml_type) {
     case kGgmlTypeQ8_0:
       if ((reinterpret_cast<uintptr_t>(params.b_data) & 15u) == 0 && (params.row_bytes & 15) == 0) {
-        MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, kChunk, false, true>
+        MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, kChunk, false, true, false, OutT>
             <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
         return;
       }
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, kChunk>
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, kChunk, false, false, false, OutT>
           <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
       return;
     case kGgmlTypeIQ2_XXS:
       if ((reinterpret_cast<uintptr_t>(params.b_data) & 1u) == 0) {
-        MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_XXS, kChunk, false, true>
+        MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_XXS, kChunk, false, true, false, OutT>
             <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
         return;
       }
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_XXS, kChunk>
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_XXS, kChunk, false, false, false, OutT>
           <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
       return;
     case kGgmlTypeNVFP4:
       if ((reinterpret_cast<uintptr_t>(params.b_data) & 3u) == 0 && (params.row_bytes & 3) == 0) {
         if (rows == 8 && params.n % (MT * 16) == 0 &&
             (reinterpret_cast<uintptr_t>(a) & 15u) == 0 && params.k % 8 == 0) {
-          MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeNVFP4, kChunk, true, false, true>
+          MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeNVFP4, kChunk, true, false, true, OutT>
               <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
           return;
         }
-        MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeNVFP4, kChunk, true>
+        MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeNVFP4, kChunk, true, false, false, OutT>
             <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
         return;
       }
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeNVFP4, kChunk>
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeNVFP4, kChunk, false, false, false, OutT>
           <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
       return;
     case kGgmlTypeQ6_K:
       if ((reinterpret_cast<uintptr_t>(params.b_data) & 3u) == 0 && (params.row_bytes & 3) == 0) {
-        MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, kChunk, false, true>
+        MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, kChunk, false, true, false, OutT>
             <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
         return;
       }
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, kChunk>
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, kChunk, false, false, false, OutT>
           <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
       return;
     case kGgmlTypeQ5_K:
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ5_K, kChunk>
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ5_K, kChunk, false, false, false, OutT>
           <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
       return;
     case kGgmlTypeIQ4_XS:
-      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ4_XS, kChunk>
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ4_XS, kChunk, false, false, false, OutT>
           <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
       return;
     default:
@@ -1019,16 +1233,17 @@ void LaunchMatMulPackedBf16ContiguousK(
 }
 
 // Q6_K-only launch of the contiguous-K tensor-core kernel (KW warps, MT 16-row tiles per CTA).
-template <int KW, int MT>
+template <int KW, int MT, typename OutT = __nv_bfloat16>
 void LaunchMatMulPackedQ6KContiguousK(cudaStream_t stream, const __nv_bfloat16* a, const MatMulPackedParams& params,
-                                      __nv_bfloat16* y, int rows) {
+                                      OutT* y, int rows) {
   using namespace onnxruntime::contrib::gguf_quant;
   const dim3 grid(static_cast<unsigned int>((params.n + MT * 16 - 1) / (MT * 16)));
   if ((reinterpret_cast<uintptr_t>(params.b_data) & 3u) == 0 && (params.row_bytes & 3) == 0) {
-    MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, 128, false, true><<<grid, KW * 32, 0, stream>>>(
+    MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, 128, false, true, false, OutT><<<grid, KW * 32, 0, stream>>>(
         a, params, y, rows);
   } else {
-    MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, 128><<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
+    MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, 128, false, false, false, OutT><<<grid, KW * 32, 0, stream>>>(
+        a, params, y, rows);
   }
 }
 
@@ -1044,7 +1259,8 @@ bool LaunchMatMulPackedQ6KNarrowPdl(cudaStream_t stream, const __nv_bfloat16* a,
     return v == nullptr || std::atoi(v) != 0;
   }();
   static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
-  if (!enabled || !params.b_is_constant || !q6::Supports(params.k, params.n) || !sm90_images.Get([](int device) {
+  if (!enabled || !params.b_is_constant || params.activation_type == 3 || !q6::Supports(params.k, params.n) ||
+      !sm90_images.Get([](int device) {
         return onnxruntime::cuda::DeviceRunsSm90Kernels(device, q6::Q6KNarrowKernel<true>,
                                                         q6::Q6KNarrowKernel<false>);
       })) {
@@ -1071,7 +1287,8 @@ bool LaunchMatMulPackedQ6KWidePdl(cudaStream_t stream, const __nv_bfloat16* a, c
     return v != nullptr ? std::atoi(v) : 1;
   }();
   static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
-  if (mode == 0 || !params.b_is_constant || (params.k % 128) != 0 || !sm90_images.Get([](int device) {
+  if (mode == 0 || params.softcap > 0.0f || !params.b_is_constant || (params.k % 128) != 0 ||
+      !sm90_images.Get([](int device) {
         return onnxruntime::cuda::DeviceRunsSm90Kernels(
             device, q6::Q6KWidePdlKernel<true, 4, 2>, q6::Q6KWidePdlKernel<false, 4, 2>,
             q6::Q6KWidePdlKernel<true, 4, 1>, q6::Q6KWidePdlKernel<false, 4, 1>);
@@ -1092,8 +1309,9 @@ bool LaunchMatMulPackedQ6KWidePdl(cudaStream_t stream, const __nv_bfloat16* a, c
 // The Q8_0 <16, 1, 64> decode launch (the shared-expert down projection) captured directly behind the MoEPacked wait
 // kernel: launched with programmatic dependent launch in compute-first mode, it computes during the CPU expert wait and
 // only stores after it. ORT_MATMUL_PACKED_COMPUTE_FIRST=0 disables it. Returns false when not applicable.
+template <typename OutT>
 bool LaunchMatMulPackedQ8ComputeFirst(cudaStream_t stream, const __nv_bfloat16* a, const MatMulPackedParams& params,
-                                      __nv_bfloat16* y, int rows) {
+                                      OutT* y, int rows) {
   using namespace onnxruntime::contrib::gguf_quant;
   constexpr int KW = 16;
   constexpr int MT = 1;
@@ -1104,8 +1322,8 @@ bool LaunchMatMulPackedQ8ComputeFirst(cudaStream_t stream, const __nv_bfloat16* 
   static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
   if (!enabled || params.ggml_type != kGgmlTypeQ8_0 || !sm90_images.Get([](int device) {
         return onnxruntime::cuda::DeviceRunsSm90Kernels(
-            device, MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, false, false, true>,
-            MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, true, false, true>);
+            device, MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, false, false, OutT, true>,
+            MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, true, false, OutT, true>);
       }) ||
       !DirectlyFollowsMoEPackedWait(stream, a, static_cast<size_t>(rows) * params.k * sizeof(__nv_bfloat16))) {
     return false;
@@ -1121,14 +1339,14 @@ bool LaunchMatMulPackedQ8ComputeFirst(cudaStream_t stream, const __nv_bfloat16* 
   config.numAttrs = 1;
   const bool aligned = (reinterpret_cast<uintptr_t>(params.b_data) & 15u) == 0 && (params.row_bytes & 15) == 0;
   const cudaError_t err =
-      aligned ? cudaLaunchKernelEx(&config,
-                                   MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, true, false,
-                                                                      true>,
-                                   a, params, y, rows)
-              : cudaLaunchKernelEx(&config,
-                                   MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, false,
-                                                                      false, true>,
-                                   a, params, y, rows);
+      aligned ? cudaLaunchKernelEx(
+                    &config,
+                    MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, true, false, OutT, true>,
+                    a, params, y, rows)
+              : cudaLaunchKernelEx(
+                    &config,
+                    MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, false, false, OutT, true>,
+                    a, params, y, rows);
   if (err != cudaSuccess) {
     static_cast<void>(cudaGetLastError());
     return false;
@@ -1136,7 +1354,7 @@ bool LaunchMatMulPackedQ8ComputeFirst(cudaStream_t stream, const __nv_bfloat16* 
   return true;
 }
 
-template <typename CudaT>
+template <typename CudaT, typename OutT = CudaT>
 Status DispatchMatMulPackedCuda(
     cublasHandle_t cublas,
     cudaStream_t stream,
@@ -1144,7 +1362,7 @@ Status DispatchMatMulPackedCuda(
     const CudaT* a,
     const MatMulPackedParams& params,
     void* scratch_w,
-    CudaT* y,
+    OutT* y,
     int64_t m) {
   ORT_RETURN_IF_NOT(params.k > 0 && params.k <= kMatMulPackedMaxDimension &&
                         params.n > 0 && params.n <= kMatMulPackedMaxDimension &&
@@ -1166,14 +1384,22 @@ Status DispatchMatMulPackedCuda(
         if (params.n < 32768) {
           const int ctas = (params.n + 15) / 16;
           if (ctas >= 640) {
-            if (!LaunchMatMulPackedQ6KWidePdl(stream, a, params, y, m_int)) {
-              LaunchMatMulPackedQ6KContiguousK<4, 1>(stream, a, params, y, m_int);
+            bool launched_wide_pdl = false;
+            if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+              launched_wide_pdl = LaunchMatMulPackedQ6KWidePdl(stream, a, params, y, m_int);
+            }
+            if (!launched_wide_pdl) {
+              LaunchMatMulPackedQ6KContiguousK<4, 1, OutT>(stream, a, params, y, m_int);
             }
             return CUDA_CALL(cudaGetLastError());
           }
           if (ctas <= 200) {
-            if (!LaunchMatMulPackedQ6KNarrowPdl(stream, a, params, y, m_int)) {
-              LaunchMatMulPackedQ6KContiguousK<20, 1>(stream, a, params, y, m_int);
+            bool launched_pdl = false;
+            if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+              launched_pdl = LaunchMatMulPackedQ6KNarrowPdl(stream, a, params, y, m_int);
+            }
+            if (!launched_pdl) {
+              LaunchMatMulPackedQ6KContiguousK<20, 1, OutT>(stream, a, params, y, m_int);
             }
             return CUDA_CALL(cudaGetLastError());
           }
@@ -1181,20 +1407,22 @@ Status DispatchMatMulPackedCuda(
         const int num_halves = params.k >> 7;
         if ((num_halves % 10) == 0) {
           if (params.n >= 32768) {
-            LaunchMatMulPackedBf16ContiguousK<10, 2, 128>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<10, 2, 128, OutT>(stream, a, params, y, m_int);
           } else {
-            LaunchMatMulPackedBf16ContiguousK<10, 1, 128>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<10, 1, 128, OutT>(stream, a, params, y, m_int);
           }
         } else if ((num_halves % 8) == 0) {
           if (params.n >= 32768) {
-            LaunchMatMulPackedBf16ContiguousK<8, 2, 128>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 2, 128, OutT>(stream, a, params, y, m_int);
           } else {
-            LaunchMatMulPackedBf16ContiguousK<8, 1, 128>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 1, 128, OutT>(stream, a, params, y, m_int);
           }
+        } else if (num_halves >= 8) {
+          LaunchMatMulPackedBf16ContiguousK<8, 1, 128, OutT>(stream, a, params, y, m_int);
         } else if (params.n <= 2560) {
-          LaunchMatMulPackedBf16ContiguousK<4, 1, 128>(stream, a, params, y, m_int);
+          LaunchMatMulPackedBf16ContiguousK<4, 1, 128, OutT>(stream, a, params, y, m_int);
         } else {
-          LaunchMatMulPackedBf16ContiguousK<4, 2, 128>(stream, a, params, y, m_int);
+          LaunchMatMulPackedBf16ContiguousK<4, 2, 128, OutT>(stream, a, params, y, m_int);
         }
         return CUDA_CALL(cudaGetLastError());
       }
@@ -1205,34 +1433,41 @@ Status DispatchMatMulPackedCuda(
         const bool wide = params.ggml_type == kGgmlTypeNVFP4 && params.k % 128 == 0;
         if (params.n >= 65536) {
           if (wide)
-            LaunchMatMulPackedBf16ContiguousK<8, 4, 128>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 4, 128, OutT>(stream, a, params, y, m_int);
           else
-            LaunchMatMulPackedBf16ContiguousK<8, 4, 64>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 4, 64, OutT>(stream, a, params, y, m_int);
         } else if (params.n >= 32768) {
           if (wide)
-            LaunchMatMulPackedBf16ContiguousK<8, 2, 128>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 2, 128, OutT>(stream, a, params, y, m_int);
           else
-            LaunchMatMulPackedBf16ContiguousK<8, 2, 64>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 2, 64, OutT>(stream, a, params, y, m_int);
         } else if (params.n >= 8192) {
           if (wide)
-            LaunchMatMulPackedBf16ContiguousK<8, 1, 128>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 1, 128, OutT>(stream, a, params, y, m_int);
           else
-            LaunchMatMulPackedBf16ContiguousK<8, 1, 64>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 1, 64, OutT>(stream, a, params, y, m_int);
         } else {
           if (wide) {
-            LaunchMatMulPackedBf16ContiguousK<16, 1, 128>(stream, a, params, y, m_int);
-          } else if (!LaunchMatMulPackedQ8ComputeFirst(stream, a, params, y, m_int)) {
-            LaunchMatMulPackedBf16ContiguousK<16, 1, 64>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<16, 1, 128, OutT>(stream, a, params, y, m_int);
+          } else if (!LaunchMatMulPackedQ8ComputeFirst<OutT>(stream, a, params, y, m_int)) {
+            LaunchMatMulPackedBf16ContiguousK<16, 1, 64, OutT>(stream, a, params, y, m_int);
           }
         }
         return CUDA_CALL(cudaGetLastError());
       }
+      if (params.bf16_tc_supported && !params.allow_unrounded_gemv &&
+          params.ggml_type == kGgmlTypeQ8_0 && (params.k >> 5) >= 8) {
+        LaunchMatMulPackedBf16TcWarpKSplit<8, 1, OutT>(stream, a, params, y, m_int);
+        return CUDA_CALL(cudaGetLastError());
+      }
       if ((params.n >= kMatMulPackedBf16TcMinN || !params.allow_unrounded_gemv) &&
           params.bf16_tc_supported) {
-        if (params.n <= 2560) {
-          LaunchMatMulPackedBf16TcWarpKSplit<4, 1>(stream, a, params, y, m_int);
+        if ((params.k >> 5) >= 8) {
+          LaunchMatMulPackedBf16TcWarpKSplit<8, 1, OutT>(stream, a, params, y, m_int);
+        } else if (params.n <= 2560) {
+          LaunchMatMulPackedBf16TcWarpKSplit<4, 1, OutT>(stream, a, params, y, m_int);
         } else {
-          LaunchMatMulPackedBf16TcWarpKSplit<4, 2>(stream, a, params, y, m_int);
+          LaunchMatMulPackedBf16TcWarpKSplit<4, 2, OutT>(stream, a, params, y, m_int);
         }
         return CUDA_CALL(cudaGetLastError());
       }
@@ -1243,33 +1478,39 @@ Status DispatchMatMulPackedCuda(
 
     switch (params.ggml_type) {
       case kGgmlTypeQ8_0:
-        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeQ8_0>(stream, grid, a, params, y, m_int);
+        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeQ8_0, OutT>(stream, grid, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
       case kGgmlTypeQ6_K:
-        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeQ6_K>(stream, grid, a, params, y, m_int);
+        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeQ6_K, OutT>(stream, grid, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
       case kGgmlTypeQ5_K:
-        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeQ5_K>(stream, grid, a, params, y, m_int);
+        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeQ5_K, OutT>(stream, grid, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
       case kGgmlTypeIQ4_XS:
-        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeIQ4_XS>(stream, grid, a, params, y, m_int);
+        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeIQ4_XS, OutT>(stream, grid, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
       case kGgmlTypeBF16:
-        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeBF16>(stream, grid, a, params, y, m_int);
+        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeBF16, OutT>(stream, grid, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
       default:
-        LaunchMatMulPackedGemvByM<CudaT, -1>(stream, grid, a, params, y, m_int);
+        LaunchMatMulPackedGemvByM<CudaT, -1, OutT>(stream, grid, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
     }
   }
 
-  ORT_RETURN_IF_NOT(scratch_w != nullptr, "MatMulPacked prefill requires non-null scratch_w");
   if constexpr (std::is_same_v<CudaT, half>) {
     if (params.fp32_prefill) {
-      return LaunchMatMulPackedFp32Prefill(cublas, stream, a, params, static_cast<float*>(scratch_w), y,
-                                           static_cast<int>(m));
+      ORT_RETURN_IF_NOT(scratch_w != nullptr, "MatMulPacked prefill requires non-null scratch_w");
+      return LaunchMatMulPackedFp32Prefill<half, OutT>(
+          cublas, stream, a, params, static_cast<float*>(scratch_w), y, static_cast<int>(m));
     }
   }
+
+  const bool direct_bf16_weights =
+      std::is_same_v<CudaT, __nv_bfloat16> && params.ggml_type == gguf_quant::kGgmlTypeBF16 &&
+      params.b_data != nullptr && (reinterpret_cast<uintptr_t>(params.b_data) & 15u) == 0;
+  ORT_RETURN_IF_NOT((direct_bf16_weights && params.global_scale == nullptr) || scratch_w != nullptr,
+                    "MatMulPacked prefill requires non-null scratch_w");
 
   // FP32 compute alone still permits FP16/BF16 split-K reductions.
   cublasMath_t previous_math_mode = CUBLAS_DEFAULT_MATH;
@@ -1285,13 +1526,14 @@ Status DispatchMatMulPackedCuda(
     }
   });
 
-  const int max_tile_n = GetMatMulPackedPrefillMaxN(params);
+  const int max_tile_n = direct_bf16_weights ? params.n : GetMatMulPackedPrefillMaxN(params);
   float* d_zero = nullptr;
   cublasPointerMode_t previous_ptr_mode = CUBLAS_POINTER_MODE_HOST;
   bool using_device_ptr_mode = false;
   if (params.global_scale != nullptr) {
     d_zero = reinterpret_cast<float*>(
-        static_cast<CudaT*>(scratch_w) + static_cast<size_t>(SafeInt<size_t>(max_tile_n) * params.k));
+        static_cast<CudaT*>(scratch_w) +
+        (direct_bf16_weights ? size_t{0} : static_cast<size_t>(SafeInt<size_t>(max_tile_n) * params.k)));
     CUDA_RETURN_IF_ERROR(cudaMemsetAsync(d_zero, 0, sizeof(float), stream));
     CUBLAS_RETURN_IF_ERROR(cublasGetPointerMode(cublas, &previous_ptr_mode));
     if (previous_ptr_mode != CUBLAS_POINTER_MODE_DEVICE) {
@@ -1310,18 +1552,23 @@ Status DispatchMatMulPackedCuda(
   const float* alpha_ptr = params.global_scale ? params.global_scale : &alpha;
   const float* beta_ptr = params.global_scale ? d_zero : &beta;
   const cudaDataType_t data_type = is_bf16 ? CUDA_R_16BF : CUDA_R_16F;
+  const cudaDataType_t out_data_type = std::is_same_v<OutT, float> ? CUDA_R_32F : data_type;
   Status gemm_status = Status::OK();
   for (int n0 = 0; n0 < params.n;) {
     MatMulPackedParams tile_params = params;
     tile_params.n = std::min(max_tile_n, params.n - n0);
     tile_params.b_data = params.b_data + static_cast<size_t>(SafeInt<size_t>(n0) * params.row_bytes);
-    if constexpr (std::is_same_v<CudaT, __nv_bfloat16>) {
+    const void* w_gemm = scratch_w;
+    if (direct_bf16_weights) {
+      w_gemm = tile_params.b_data;
+    } else if constexpr (std::is_same_v<CudaT, __nv_bfloat16>) {
       LaunchMatMulPackedBf16PrefillDequant(stream, tile_params, static_cast<__nv_bfloat16*>(scratch_w));
+      gemm_status = CUDA_CALL(cudaGetLastError());
     } else {
       const dim3 grid(static_cast<unsigned int>((tile_params.n + 7) / 8));
       MatMulPackedDequantKernel<CudaT><<<grid, 256, 0, stream>>>(tile_params, static_cast<CudaT*>(scratch_w));
+      gemm_status = CUDA_CALL(cudaGetLastError());
     }
-    gemm_status = CUDA_CALL(cudaGetLastError());
     if (!gemm_status.IsOK()) break;
 
     // Column-major [N, M] is row-major [M, N]; retain the full N leading dimension for every tile.
@@ -1333,7 +1580,7 @@ Status DispatchMatMulPackedCuda(
         static_cast<int>(m),
         params.k,
         alpha_ptr,
-        scratch_w,
+        w_gemm,
         data_type,
         params.k,
         a,
@@ -1341,7 +1588,7 @@ Status DispatchMatMulPackedCuda(
         params.k,
         beta_ptr,
         y + n0,
-        data_type,
+        out_data_type,
         params.n,
         CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1352,9 +1599,9 @@ Status DispatchMatMulPackedCuda(
       for (int64_t m0 = 0; m0 < m && gemm_status.IsOK(); m0 += kMaxGridRows) {
         const dim3 output_grid((static_cast<unsigned int>(tile_params.n) + 255) / 256,
                                static_cast<unsigned int>(std::min<int64_t>(kMaxGridRows, m - m0)));
-        CudaT* tile_y = y + m0 * params.n + n0;
-        MatMulPackedCastTileKernel<<<output_grid, 256, 0, stream>>>(
-            tile_y, tile_y, tile_params.n, params.n, params.n, nullptr, params.activation_type);
+        OutT* tile_y = y + m0 * params.n + n0;
+        MatMulPackedCastTileKernel<OutT, OutT, CudaT><<<output_grid, 256, 0, stream>>>(
+            tile_y, tile_y, tile_params.n, params.n, params.n, nullptr, params.activation_type, params.softcap);
         gemm_status = CUDA_CALL(cudaGetLastError());
       }
       if (!gemm_status.IsOK()) break;
@@ -1371,7 +1618,9 @@ Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m
                         params.n > 0 && params.n <= kMatMulPackedMaxDimension &&
                         m >= 0 && m <= std::numeric_limits<int>::max(),
                     "MatMulPacked workspace parameters exceed the supported range");
-  if (m <= 8) {
+  if (m <= 8 || (!params.fp32_prefill && params.ggml_type == gguf_quant::kGgmlTypeBF16 &&
+                 params.global_scale == nullptr && params.b_data != nullptr &&
+                 (reinterpret_cast<uintptr_t>(params.b_data) & 15u) == 0)) {
     workspace_bytes = 0;
     return Status::OK();
   }
@@ -1427,11 +1676,21 @@ Status LaunchMatMulPackedCuda(
     void* y,
     int64_t m) {
   if (is_bf16) {
-    return DispatchMatMulPackedCuda<__nv_bfloat16>(
+    if (params.output_float) {
+      return DispatchMatMulPackedCuda<__nv_bfloat16, float>(
+          cublas, stream, true, static_cast<const __nv_bfloat16*>(a), params,
+          scratch_w, static_cast<float*>(y), m);
+    }
+    return DispatchMatMulPackedCuda<__nv_bfloat16, __nv_bfloat16>(
         cublas, stream, true, static_cast<const __nv_bfloat16*>(a), params,
         scratch_w, static_cast<__nv_bfloat16*>(y), m);
   }
-  return DispatchMatMulPackedCuda<half>(
+  if (params.output_float) {
+    return DispatchMatMulPackedCuda<half, float>(
+        cublas, stream, false, static_cast<const half*>(a), params,
+        scratch_w, static_cast<float*>(y), m);
+  }
+  return DispatchMatMulPackedCuda<half, half>(
       cublas, stream, false, static_cast<const half*>(a), params,
       scratch_w, static_cast<half*>(y), m);
 }

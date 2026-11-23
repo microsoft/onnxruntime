@@ -1469,6 +1469,124 @@ void LaunchSoftmaxTopK(
   }
 }
 
+namespace {
+__device__ __forceinline__ float LoadRouterVal(const void* ptr, int dtype, int64_t idx) {
+  if (dtype == 0) return __ldg(static_cast<const float*>(ptr) + idx);
+  if (dtype == 1) return __half2float(__ldg(static_cast<const half*>(ptr) + idx));
+  return __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(ptr) + idx));
+}
+
+__global__ __launch_bounds__(32) void SigmoidBiasTopKKernel(
+    const void* __restrict__ logits,
+    int logits_dtype,
+    const void* __restrict__ router_bias,
+    int bias_dtype,
+    float* __restrict__ topk_scales,
+    int* __restrict__ topk_indices,
+    int num_rows,
+    int num_experts,
+    int k,
+    bool normalize_scales,
+    float routed_scaling_factor) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= num_rows) return;
+  const int lane = static_cast<int>(threadIdx.x);
+
+  constexpr int kMaxPerLane = 16;  // up to 512 experts
+  float p_val[kMaxPerLane];
+  float s_val[kMaxPerLane];
+  int e_id[kMaxPerLane];
+  const int iters = (num_experts + 31) >> 5;
+  for (int i = 0; i < iters; ++i) {
+    const int e = lane + (i << 5);
+    if (e < num_experts) {
+      const float lg = LoadRouterVal(logits, logits_dtype, static_cast<int64_t>(row) * num_experts + e);
+      const float p = 1.0f / (1.0f + expf(-lg));
+      const float b = (router_bias != nullptr) ? LoadRouterVal(router_bias, bias_dtype, e) : 0.0f;
+      p_val[i] = p;
+      s_val[i] = p + b;
+      e_id[i] = e;
+    } else {
+      p_val[i] = 0.0f;
+      s_val[i] = -INFINITY;
+      e_id[i] = 0x7fffffff;
+    }
+  }
+
+  float sel_p = 0.0f;
+  int sel_e = -1;
+  for (int step = 0; step < k; ++step) {
+    float best_s = -INFINITY;
+    float best_p = 0.0f;
+    int best_e = 0x7fffffff;
+    int best_slot = -1;
+    for (int i = 0; i < iters; ++i) {
+      if (s_val[i] > best_s || (s_val[i] == best_s && e_id[i] < best_e)) {
+        best_s = s_val[i];
+        best_p = p_val[i];
+        best_e = e_id[i];
+        best_slot = i;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float o_s = __shfl_xor_sync(0xffffffffu, best_s, off);
+      const float o_p = __shfl_xor_sync(0xffffffffu, best_p, off);
+      const int o_e = __shfl_xor_sync(0xffffffffu, best_e, off);
+      if (o_s > best_s || (o_s == best_s && o_e < best_e)) {
+        best_s = o_s;
+        best_p = o_p;
+        best_e = o_e;
+      }
+    }
+    if (lane == step) {
+      sel_p = best_p;
+      sel_e = best_e;
+    }
+    for (int i = 0; i < iters; ++i) {
+      if (e_id[i] == best_e && best_slot == i) {
+        s_val[i] = -INFINITY;
+        e_id[i] = 0x7fffffff;
+      }
+    }
+  }
+
+  float scale = sel_p;
+  if (normalize_scales) {
+    float sum_p = (lane < k) ? sel_p : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sum_p += __shfl_xor_sync(0xffffffffu, sum_p, off);
+    }
+    scale = sel_p / (sum_p + 1e-20f);
+  }
+  scale *= routed_scaling_factor;
+  if (lane < k) {
+    topk_indices[static_cast<int64_t>(row) * k + lane] = sel_e;
+    topk_scales[static_cast<int64_t>(row) * k + lane] = scale;
+  }
+}
+}  // namespace
+
+void LaunchSigmoidBiasTopK(
+    const void* logits,
+    int logits_dtype,
+    const void* router_bias,
+    int bias_dtype,
+    float* topk_scales,
+    int* topk_indices,
+    int num_rows,
+    int num_experts,
+    int k,
+    bool normalize_scales,
+    float routed_scaling_factor,
+    cudaStream_t stream) {
+  if (num_rows <= 0 || k <= 0 || k > num_experts || num_experts > 512 || k > 32) return;
+  SigmoidBiasTopKKernel<<<static_cast<unsigned int>(num_rows), 32, 0, stream>>>(
+      logits, logits_dtype, router_bias, bias_dtype, topk_scales, topk_indices,
+      num_rows, num_experts, k, normalize_scales, routed_scaling_factor);
+}
+
 template <typename T>
 __global__ void QMoEPrePackZPKernel(const uint8_t* zp, const T* scales, T* out, int num_elements, float offset) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;

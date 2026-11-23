@@ -44,6 +44,11 @@ class PagedAttention final : public CudaKernel {
   bool is_latent_kv_;
   int v_head_size_;
   int rotary_offset_;
+  float qk_clip_{0.0f};
+  float rel_clip_{0.0f};
+  bool v_rms_norm_{false};
+  float log_scale_floor_{0.0f};
+  float log_scale_alpha_{0.0f};
   bool has_explicit_scale_;
   bool disable_flash_attention_;
   bool disable_memory_efficient_attention_;
@@ -64,6 +69,7 @@ class PagedAttention final : public CudaKernel {
   bool enable_cudnn_paged_;
   bool auto_enable_cudnn_paged_;
   bool skip_input_sanitizer_;
+  bool bf16_tc_supported_{false};
   // -1 = not yet resolved, 0 = the kernel needs more shared memory than this device allows,
   // 1 = it fits. Resolved once per node because it only depends on head_size / group size.
   mutable std::atomic<int> xqa_shared_memory_ok_{-1};

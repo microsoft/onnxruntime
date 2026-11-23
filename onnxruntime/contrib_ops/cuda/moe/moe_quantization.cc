@@ -325,7 +325,10 @@ namespace cuda {
                                  DataTypeImpl::GetTensorType<BFloat16>(),      \
                                  DataTypeImpl::GetTensorType<Float8E8M0>(),    \
                                  DataTypeImpl::GetTensorType<Float8E4M3FN>()}) \
-          .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>()),         \
+          .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>())          \
+          .TypeConstraint("T_ROUTER", {DataTypeImpl::GetTensorType<float>(),   \
+                                       DataTypeImpl::GetTensorType<MLFloat16>(), \
+                                       DataTypeImpl::GetTensorType<BFloat16>()}), \
       QMoE);
 
 REGISTER_KERNEL_TYPED(MLFloat16)
@@ -1886,7 +1889,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   // Offload-managed NVFP4 keeps raw scales and initializers on the host or in raw GPU copies, which the native
   // block-scaled kernels (swizzled scales, device weight pointers) cannot consume.
   const bool route_native_fp4 =
-      fp4_native_available && !offload_node_registered_ &&
+      fp4_native_available && !offload_node_registered_ && !is_situ_ &&
       (!nvfp4_weights_row_major_ || (packed_fp4_fc1_block_scales_ != nullptr &&
                                      packed_fp4_fc2_block_scales_ != nullptr)) &&
       (fp4_native_max_tokens_per_expert_ <= 0 || avg_tokens_per_expert <= fp4_native_max_tokens_per_expert_) &&
@@ -1897,7 +1900,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
         static_cast<int64_t>(moe_params.num_rows) < fp4_prefill_min_tokens_);
 #if defined(HAS_SM90_OR_LATER) && defined(USE_DEEP_GEMM)
   const bool use_fp4_deep_gemm =
-      enable_fp4_deep_gemm_ && moe_params.num_rows > 0 &&
+      enable_fp4_deep_gemm_ && !is_situ_ && moe_params.num_rows > 0 &&
       moe_params.num_rows <= onnxruntime::llm::kernels::deep_gemm_sm90::kMaxTokensPerExpert &&
       moe_params.num_experts == fp4_deep_gemm_num_experts_ &&
       moe_params.hidden_size == onnxruntime::llm::kernels::deep_gemm_sm90::kHiddenSize &&
@@ -1973,8 +1976,10 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     const int64_t expanded = moe_params.num_rows * static_cast<int64_t>(k_);
     const int64_t fc1_n = moe_params.inter_size * 2;
     const int gemv_group_size = is_nvfp4 ? 16 : 32;
+    const int64_t max_gemv_rows =
+        (use_raw_nvfp4_gemv && nvfp4_weights_row_major_ && !is_fp16_ && sm_ >= 89) ? int64_t{4096} : int64_t{256};
     use_fp4_gemv =
-        moe_params.num_rows > 0 && moe_params.num_rows <= 256 && expanded > 0 &&
+        moe_params.num_rows > 0 && moe_params.num_rows <= max_gemv_rows && expanded > 0 &&
         gemv::is_moe_gemv_fp4_supported(sm_, expanded, fc1_n, moe_params.hidden_size, gemv_group_size,
                                         gemv::MoeGemvConfig::kDefault, fc1_gemv_sm80_layout, use_raw_nvfp4_gemv,
                                         nvfp4_weights_row_major_) &&
@@ -2087,7 +2092,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
                             ? std::numeric_limits<int>::max()
                             : fp8_fused_max_rows_,
                         65535 / k_);
-  const bool use_fp8_fused = is_block_fp8 && enable_fp8_fused_ &&
+  const bool use_fp8_fused = is_block_fp8 && enable_fp8_fused_ && !is_situ_ &&
                              (kernel_activation_type == ActivationType::Silu ||
                               kernel_activation_type == ActivationType::Swiglu) &&
                              moe_params.num_rows <= fp8_max_fused_rows;
@@ -2164,7 +2169,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   // dense grouped-GEMM tile loop, so profiling/sizing the dense runner here would be pure
   // overhead (mutex, two dense-tactic profiling launches, and an unused large workspace
   // allocation). Skip it entirely for that path; workspace_size stays 0.
-  if (!use_packed_int && !use_fp8_fused) {
+  if (!use_fp4_gemv && !use_packed_int && !use_fp8_fused) {
     std::lock_guard<std::mutex> profiler_lock(mGemmProfilerMutex);
 
     // Profiling launches grouped-GEMM kernels, records/synchronizes CUDA events, and
@@ -2351,6 +2356,12 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
 
   bool is_fp16 = input->IsDataType<MLFloat16>();
   bool is_bf16 = input->IsDataType<BFloat16>();
+  const Tensor* router_bias_opt = context->Input<Tensor>(14);
+  auto dtype_code = [](const Tensor* t) -> int {
+    if (!t || t->IsDataType<float>()) return 0;
+    if (t->IsDataType<MLFloat16>()) return 1;
+    return 2;
+  };
   auto route_tile = [&](int64_t row_offset, int64_t tile_rows) {
     onnxruntime::llm::kernels::cutlass_kernels::FusedRoutingParams fused_routing;
     const size_t router_element_offset =
@@ -2360,9 +2371,32 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     const void* tile_router_probs =
         reinterpret_cast<const char*>(router_probs->DataRaw()) + router_byte_offset;
 
+    if (routing_type_ == 1) {
+      ORT_ENFORCE(moe_params.num_experts <= 512 && k_ <= 32,
+                  "QMoE sigmoid routing supports num_experts <= 512 and k <= 32, got num_experts=",
+                  moe_params.num_experts, ", k=", k_);
+      ORT_ENFORCE(!router_bias_opt || router_bias_opt->Shape() == TensorShape({moe_params.num_experts}),
+                  "QMoE sigmoid routing expects optional input 14 (router_bias) with shape [num_experts].");
+      LaunchSigmoidBiasTopK(
+          tile_router_probs,
+          dtype_code(router_probs),
+          router_bias_opt ? router_bias_opt->DataRaw() : nullptr,
+          dtype_code(router_bias_opt),
+          expert_scales,
+          expert_indices,
+          static_cast<int>(tile_rows),
+          static_cast<int>(moe_params.num_experts),
+          static_cast<int>(k_),
+          normalize_routing_weights_,
+          routed_scaling_factor_,
+          stream);
+      return fused_routing;
+    }
+
     // Fused routing remains limited to an untiled one-row request; a one-row final tile
     // continues using the same routing implementation as the preceding tiles.
     if (!row_tile_plan.IsTiled() && !is_fp4_family && !use_packed_int && !is_block_fp8 &&
+        router_probs->DataType() == input->DataType() &&
         onnxruntime::llm::kernels::cutlass_kernels::isFusedMoeRoutingSupported(
             tile_rows, static_cast<int>(moe_params.num_experts),
             static_cast<int>(moe_params.num_experts) / parallelism_config.ep_size,
@@ -2371,7 +2405,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
       fused_routing.token_selected_experts = expert_indices;
       fused_routing.token_final_scales = expert_scales;
       fused_routing.normalize_routing_weights = normalize_routing_weights_;
-    } else if (is_fp16) {
+    } else if (router_probs->IsDataType<MLFloat16>()) {
       LaunchSoftmaxTopK(
           reinterpret_cast<const half*>(tile_router_probs),
           expert_scales,
@@ -2381,7 +2415,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
           static_cast<int>(k_),
           normalize_routing_weights_,
           stream);
-    } else if (is_bf16) {
+    } else if (router_probs->IsDataType<BFloat16>()) {
       LaunchSoftmaxTopK(
           reinterpret_cast<const __nv_bfloat16*>(tile_router_probs),
           expert_scales,
@@ -2951,6 +2985,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     params.beta = activation_beta_;
     params.limit = swiglu_limit_;
     params.swiglu_limit_after_activation = swiglu_limit_after_activation_;
+    params.is_situ = is_situ_;
     params.stream = stream;
     const size_t prefill_bytes = packed_prefill_workspace_bytes;
     auto prefill_workspace = GetScratchBuffer<void>(prefill_bytes, GetComputeStream(context));
@@ -3029,6 +3064,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     act_params.swiglu_fusion = swiglu_fusion;
     act_params.limit = swiglu_limit_;
     act_params.swiglu_limit_after_activation = swiglu_limit_after_activation_;
+    act_params.is_situ = is_situ_;
     auto run_packed_int_gemv = [&](auto* type_ptr) {
       using T = std::remove_pointer_t<decltype(type_ptr)>;
       const auto* fc1_bias = fc1_experts_bias_optional
@@ -3169,6 +3205,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     act_params.swiglu_fusion = swiglu_fusion;
     act_params.limit = swiglu_limit_;
     act_params.swiglu_limit_after_activation = swiglu_limit_after_activation_;
+    act_params.is_situ = is_situ_;
 
     // Decode routing (softmax + top-k + expert maps) in one single-CTA launch for the raw row-major NVFP4 GEMV route;
     // bit-identical to LaunchSoftmaxTopK + fusedBuildExpertMapsSortFirstToken (env ORT_FP4_GEMV_FUSED_ROUTE=0 disables).
@@ -3184,8 +3221,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
 #else
     constexpr bool routing_snapshot_active = false;
 #endif
-    if (fp4_gemv_fused_route && use_raw_nvfp4_gemv && nvfp4_weights_row_major_ && sm_ >= 90 &&
-        !routing_snapshot_active && (is_fp16 || is_bf16)) {
+    if (routing_type_ == 0 && fp4_gemv_fused_route && use_raw_nvfp4_gemv && nvfp4_weights_row_major_ && sm_ >= 90 &&
+        !routing_snapshot_active && router_probs->DataType() == input->DataType() && (is_fp16 || is_bf16)) {
       if (is_fp16) {
         fused_route_launched = LaunchFusedRouteMaps(
             static_cast<const half*>(router_probs->DataRaw()), expert_scales, expert_indices, p_r2u,
@@ -3892,6 +3929,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   activation_params.swiglu_fusion = swiglu_fusion;
   activation_params.limit = swiglu_limit_;
   activation_params.swiglu_limit_after_activation = swiglu_limit_after_activation_;
+  activation_params.is_situ = is_situ_;
   if (split_fp8_fc1) {
     activation_params.alpha = 1.0f;
     activation_params.beta = 0.0f;
@@ -4106,6 +4144,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
 }
 
 Status QMoE::ComputeInt3(OpKernelContext* context) const {
+  ORT_RETURN_IF_NOT(!is_situ_ && routing_type_ == 0 && routed_scaling_factor_ == 1.0f,
+                    "INT3 QMoE does not support activation_type='situ' or sigmoid routing.");
   const bool use_prepacked_int3 =
       enable_int3_tc_prepack_ && packed_fc1_weights_ && packed_fc1_scales_ &&
       packed_fc2_weights_ && packed_fc2_scales_;

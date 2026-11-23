@@ -176,6 +176,10 @@ class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MatMulPacked);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MatMulPacked);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MoEPacked);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MoEPacked);
+class CUDA_MS_OP_CLASS_NAME(1, InklingAttnRes);
+class CUDA_MS_OP_CLASS_NAME(1, InklingLoopControl);
+class CUDA_MS_OP_CLASS_NAME(1, InklingMarkovHead);
+class CUDA_MS_OP_CLASS_NAME(1, InklingAttnProj);
 class CUDA_MS_OP_CLASS_NAME(1, Mamba2Verify);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, MRotaryEmbedding);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MRotaryEmbedding);
@@ -568,6 +572,10 @@ Status RegisterCudaContribKernels(KernelRegistry& kernel_registry) {
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MatMulPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MoEPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MoEPacked)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, InklingAttnRes)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, InklingLoopControl)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, InklingMarkovHead)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, InklingAttnProj)>,
       BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, Mamba2Verify)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, MRotaryEmbedding)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MRotaryEmbedding)>,

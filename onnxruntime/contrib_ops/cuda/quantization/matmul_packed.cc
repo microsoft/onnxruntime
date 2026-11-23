@@ -61,16 +61,18 @@ int OrtCudaMatMulPackedSetHostReady(const void* input, const uint32_t* ready) {
   return 1;
 }
 
-#define REGISTER_MATMUL_PACKED_CUDA(T)                                     \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                           \
-      MatMulPacked,                                                        \
-      kMSDomain, 1,                                                        \
-      T,                                                                   \
-      kCudaExecutionProvider,                                              \
-      (*KernelDefBuilder::Create())                                        \
-          .TypeConstraint("T1", DataTypeImpl::GetTensorType<T>())          \
-          .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>())    \
-          .TypeConstraint("Tscale", DataTypeImpl::GetTensorType<float>()), \
+#define REGISTER_MATMUL_PACKED_CUDA(T)                                            \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                  \
+      MatMulPacked,                                                               \
+      kMSDomain, 1,                                                               \
+      T,                                                                          \
+      kCudaExecutionProvider,                                                     \
+      (*KernelDefBuilder::Create())                                               \
+          .TypeConstraint("T1", DataTypeImpl::GetTensorType<T>())                 \
+          .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>())           \
+          .TypeConstraint("Tscale", DataTypeImpl::GetTensorType<float>())         \
+          .TypeConstraint("TOut", {DataTypeImpl::GetTensorType<T>(),              \
+                                   DataTypeImpl::GetTensorType<float>()}),        \
       MatMulPacked<T>);
 
 REGISTER_MATMUL_PACKED_CUDA(MLFloat16)
@@ -102,13 +104,27 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
   allow_unrounded_gemv_ = policy == "1";
   const Tensor* constant_b = nullptr;
   b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
+  softcap_ = info.GetAttrOrDefault<float>("softcap", 0.0f);
+  ORT_ENFORCE(std::isfinite(softcap_) && softcap_ >= 0.0f, "MatMulPacked requires finite softcap >= 0");
+  output_dtype_ = info.GetAttrOrDefault<int64_t>("output_dtype", 0);
+  if (output_dtype_ != 0) {
+    constexpr int64_t kExpectedNative =
+        std::is_same_v<T, BFloat16> ? ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16
+                                    : ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+    ORT_ENFORCE(output_dtype_ == ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
+                    output_dtype_ == kExpectedNative,
+                "MatMulPacked unsupported output_dtype=", output_dtype_, " for activation type");
+  }
   std::string act = info.GetAttrOrDefault<std::string>("activation_type", "none");
   if (act == "none" || act.empty()) {
-    activation_type_ = 0;
+    activation_type_ = (softcap_ > 0.0f) ? 3 : 0;
   } else if (act == "relu2" || act == "relu_squared") {
     activation_type_ = 1;
   } else if (act == "silu" || act == "swish") {
     activation_type_ = 2;
+  } else if (act == "softcap") {
+    ORT_ENFORCE(softcap_ > 0.0f, "MatMulPacked activation_type='softcap' requires softcap > 0");
+    activation_type_ = 3;
   } else {
     ORT_THROW("MatMulPacked: unsupported activation_type=", act);
   }
@@ -144,9 +160,11 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   ORT_RETURN_IF_NOT((n_ + 7) / 8 <= GetDeviceProp().maxGridSize[0],
                     "MatMulPacked N exceeds the CUDA grid limit");
   const int64_t scratch_rows = std::min<int64_t>(n_, kMatMulPackedPrefillNTile);
+  const bool output_float = (output_dtype_ == ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  const size_t out_elem_bytes = output_float ? sizeof(float) : sizeof(T);
   ORT_RETURN_IF_NOT(PackedTensorBytesFit(m, k_, sizeof(T)) &&
                         PackedTensorBytesFit(n_, expected_rb, 1) &&
-                        PackedTensorBytesFit(m, n_, sizeof(T)) &&
+                        PackedTensorBytesFit(m, n_, out_elem_bytes) &&
                         (m <= 8 || PackedTensorBytesFit(scratch_rows, k_, sizeof(T))),
                     "MatMulPacked tensor byte size exceeds the supported address range");
   constexpr bool is_bf16 = std::is_same_v<T, BFloat16>;
@@ -166,6 +184,8 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   params.ggml_type = static_cast<int>(ggml_type_);
   params.activation_type = activation_type_;
   params.l2_cache_bytes = GetDeviceProp().l2CacheSize;
+  params.softcap = softcap_;
+  params.output_float = output_float;
   params.bf16_tc_supported = bf16_tc_supported_;
   params.fp32_prefill = !is_bf16 && ggml_type_ != gguf_quant::kGgmlTypeF16;
   size_t workspace_bytes = 0;

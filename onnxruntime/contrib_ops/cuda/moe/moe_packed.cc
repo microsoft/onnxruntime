@@ -5291,7 +5291,8 @@ int64_t MoEPackedOffloadState::RunColdDecodeFusedQ8(const MoEPackedColdGroup* gr
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())         \
           .TypeConstraint("TR", {DataTypeImpl::GetTensorType<T>(),       \
                                  DataTypeImpl::GetTensorType<float>()})  \
-          .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>()), \
+          .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>())  \
+          .TypeConstraint("TS", DataTypeImpl::GetTensorType<float>()),   \
       MoEPacked<T>);
 
 REGISTER_MOE_PACKED_CUDA(MLFloat16)
@@ -5313,16 +5314,30 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
               "MoEPacked routing_epsilon must be finite and >= 0");
   activation_type_ = info.GetAttrOrDefault<std::string>("activation_type", "swiglu");
   if (activation_type_ == "relu_squared") activation_type_ = "relu2";
-  ORT_ENFORCE(activation_type_ == "swiglu" || activation_type_ == "relu2",
-              "MoEPacked supports activation_type='swiglu' or 'relu2' ('relu_squared' alias)");
+  ORT_ENFORCE(activation_type_ == "swiglu" || activation_type_ == "relu2" || activation_type_ == "situ",
+              "MoEPacked supports activation_type='swiglu', 'relu2' ('relu_squared' alias), or 'situ'");
+  routing_type_ = info.GetAttrOrDefault<std::string>("routing_type", "softmax");
+  ORT_ENFORCE(routing_type_ == "softmax" || routing_type_ == "sigmoid",
+              "MoEPacked supports routing_type='softmax' or 'sigmoid'");
+  situ_beta_ = info.GetAttrOrDefault<float>("situ_beta", 4.0f);
+  situ_linear_beta_ = info.GetAttrOrDefault<float>("situ_linear_beta", 25.0f);
+  ORT_ENFORCE(std::isfinite(situ_beta_) && situ_beta_ > 0.0f &&
+                  std::isfinite(situ_linear_beta_) && situ_linear_beta_ >= 0.0f,
+              "MoEPacked situ_beta must be > 0 and situ_linear_beta must be >= 0");
   ORT_ENFORCE(info.GetAttr<int64_t>("gate_type", &gate_type_).IsOK(), "MoEPacked requires gate_type");
   up_type_ = info.GetAttrOrDefault<int64_t>("up_type", -1);
-  ORT_ENFORCE(activation_type_ != "swiglu" || up_type_ >= 0, "MoEPacked swiglu requires up_type");
+  if ((activation_type_ == "swiglu" || activation_type_ == "situ") && up_type_ < 0) {
+    // Omitted up_type defaults to gate_type for fused [num_experts, 2 * inter_size, row_bytes] gate_up weights.
+    up_type_ = gate_type_;
+  }
   ORT_ENFORCE(info.GetAttr<int64_t>("down_type", &down_type_).IsOK(), "MoEPacked requires down_type");
-  ORT_ENFORCE(gguf_quant::IsGgmlTypeSupported(gate_type_), "MoEPacked: unsupported gate_type=", gate_type_);
-  ORT_ENFORCE(activation_type_ != "swiglu" || gguf_quant::IsGgmlTypeSupported(up_type_),
+  const auto is_type_ok = [](int64_t gt) {
+    return gguf_quant::IsGgmlTypeSupported(gt) || gt == gguf_quant::kGgmlTypeNVFP4;
+  };
+  ORT_ENFORCE(is_type_ok(gate_type_), "MoEPacked: unsupported gate_type=", gate_type_);
+  ORT_ENFORCE(activation_type_ == "relu2" || is_type_ok(up_type_),
               "MoEPacked: unsupported up_type=", up_type_);
-  ORT_ENFORCE(gguf_quant::IsGgmlTypeSupported(down_type_), "MoEPacked: unsupported down_type=", down_type_);
+  ORT_ENFORCE(is_type_ok(down_type_), "MoEPacked: unsupported down_type=", down_type_);
   ORT_ENFORCE(activation_type_ != "relu2" ||
                   (gate_type_ == gguf_quant::kGgmlTypeIQ2_XXS && down_type_ == gguf_quant::kGgmlTypeIQ2_XXS),
               "MoEPacked relu2 currently requires IQ2_XXS gate and down weights");
@@ -5906,18 +5921,26 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* up_w = context->Input<Tensor>(3);
   const Tensor* down_w = context->Input<Tensor>(4);
   const Tensor* router_weights = context->InputCount() > 5 ? context->Input<Tensor>(5) : nullptr;
+  const Tensor* gate_up_scales = context->InputCount() > 6 ? context->Input<Tensor>(6) : nullptr;
+  const Tensor* down_scales = context->InputCount() > 7 ? context->Input<Tensor>(7) : nullptr;
+  const Tensor* router_bias = context->InputCount() > 8 ? context->Input<Tensor>(8) : nullptr;
   const bool relu_squared = activation_type_ == "relu2";
+  const bool situ_activation = activation_type_ == "situ";
+  const bool sigmoid_routing = routing_type_ == "sigmoid";
+  const bool fused_gate_up = !relu_squared && (up_w == nullptr);
   ORT_RETURN_IF_NOT(input && router_probs && gate_w && down_w,
                     "MoEPacked requires input, router_probs, gate and down weights");
   ORT_RETURN_IF_NOT((router_probs->IsDataType<float>() || router_probs->DataType() == input->DataType()) &&
                         (!router_weights || router_weights->DataType() == router_probs->DataType()),
                     "MoEPacked routing tensors must share FP32 or the activation type");
-  ORT_RETURN_IF_NOT(router_weights || k_ <= 16, "MoEPacked softmax routing requires k <= 16");
-  ORT_RETURN_IF_NOT(router_weights || (routed_scaling_factor_ == 1.0f && routing_epsilon_ == 0.0f),
-                    "MoEPacked routed_scaling_factor and routing_epsilon require router_weights");
-  ORT_RETURN_IF_NOT(relu_squared ? !up_w : up_w != nullptr,
-                    "MoEPacked swiglu requires up weights; relu2 requires omitted up weights");
-  ORT_RETURN_IF((relu_squared || router_weights || router_probs->IsDataType<float>()) &&
+  ORT_RETURN_IF_NOT(router_weights || sigmoid_routing || k_ <= 16, "MoEPacked softmax routing requires k <= 16");
+  ORT_RETURN_IF_NOT(router_weights || sigmoid_routing || (routed_scaling_factor_ == 1.0f && routing_epsilon_ == 0.0f),
+                    "MoEPacked routed_scaling_factor and routing_epsilon require router_weights or sigmoid routing");
+  ORT_RETURN_IF_NOT(!relu_squared || !up_w,
+                    "MoEPacked relu2 requires omitted up weights");
+  ORT_RETURN_IF((relu_squared || situ_activation || fused_gate_up || sigmoid_routing ||
+                 gate_up_scales || down_scales || router_bias ||
+                 router_weights || router_probs->IsDataType<float>()) &&
                     (gate_w->Location().device.Type() == OrtDevice::CPU ||
                      down_w->Location().device.Type() == OrtDevice::CPU),
                 "MoEPacked hybrid offload supports only SwiGLU with activation-type softmax routing");
@@ -5935,7 +5958,9 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   const int64_t hidden_size = in_shape[last_axis];
   const int64_t num_rows = in_shape.SizeToDimension(last_axis);
   const int64_t num_experts = gw_shape[0];
-  const int64_t inter_size = gw_shape[1];
+  ORT_RETURN_IF_NOT(!fused_gate_up || (gw_shape[1] % 2 == 0 && up_type_ == gate_type_),
+                    "MoEPacked fused gate_up weights must have even out_dim and matching gate_type/up_type");
+  const int64_t inter_size = fused_gate_up ? (gw_shape[1] / 2) : gw_shape[1];
 
   ORT_RETURN_IF_NOT(hidden_size > 0 && hidden_size <= kMoEPackedMaxDimension &&
                         inter_size > 0 && inter_size <= kMoEPackedMaxDimension,
@@ -5946,6 +5971,12 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
                     "MoEPacked router_probs must be [num_rows, num_experts]");
   ORT_RETURN_IF_NOT(!router_weights || router_weights->Shape() == router_probs->Shape(),
                     "MoEPacked router_weights must be [num_rows, num_experts]");
+  ORT_RETURN_IF_NOT(!gate_up_scales || gate_up_scales->Shape() == TensorShape({num_experts}),
+                    "MoEPacked gate_up_scales must be [num_experts]");
+  ORT_RETURN_IF_NOT(!down_scales || down_scales->Shape() == TensorShape({num_experts}),
+                    "MoEPacked down_scales must be [num_experts]");
+  ORT_RETURN_IF_NOT(!router_bias || (sigmoid_routing && router_bias->Shape() == TensorShape({num_experts})),
+                    "MoEPacked router_bias requires sigmoid routing and shape [num_experts]");
   ORT_RETURN_IF_NOT((!up_w || up_w->Shape()[0] == num_experts) && dw_shape[0] == num_experts,
                     "MoEPacked expert count mismatch");
   ORT_RETURN_IF_NOT((!up_w || up_w->Shape()[1] == inter_size) && dw_shape[1] == hidden_size,
@@ -5964,7 +5995,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   constexpr bool is_bf16 = std::is_same_v<T, BFloat16>;
   ORT_RETURN_IF_NOT(PackedTensorBytesFit(num_rows, hidden_size, sizeof(T)) &&
                         PackedTensorBytesFit(num_rows, num_experts, router_probs->DataType()->Size()) &&
-                        PackedTensorBytesFit(num_experts * inter_size, exp_gate_rb, 1) &&
+                        PackedTensorBytesFit(num_experts * gw_shape[1], exp_gate_rb, 1) &&
                         PackedTensorBytesFit(num_experts * inter_size, exp_up_rb, 1) &&
                         PackedTensorBytesFit(num_experts * hidden_size, exp_down_rb, 1),
                     "MoEPacked tensor byte size exceeds the supported address range");
@@ -6911,13 +6942,22 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   max_params.routing_epsilon = routing_epsilon_;
   max_params.bf16_tc_supported = bf16_tc_supported_;
   max_params.relu_squared = relu_squared;
+  max_params.situ_activation = situ_activation;
+  max_params.situ_beta = situ_beta_;
+  max_params.situ_linear_beta = situ_linear_beta_;
+  max_params.sigmoid_routing = sigmoid_routing;
   max_params.router_is_float = router_probs->IsDataType<float>();
+  max_params.router_bias = router_bias ? router_bias->Data<float>() : nullptr;
+  max_params.gate_up_scales = gate_up_scales ? gate_up_scales->Data<float>() : nullptr;
+  max_params.down_scales = down_scales ? down_scales->Data<float>() : nullptr;
   max_params.gate_type = static_cast<int>(gate_type_);
   max_params.up_type = static_cast<int>(relu_squared ? gate_type_ : up_type_);
   max_params.down_type = static_cast<int>(down_type_);
   max_params.gate_row_bytes = exp_gate_rb;
   max_params.up_row_bytes = exp_up_rb;
   max_params.down_row_bytes = exp_down_rb;
+  max_params.gate_exp_stride_bytes = (fused_gate_up ? 2 : 1) * inter_size * exp_gate_rb;
+  max_params.up_exp_stride_bytes = fused_gate_up ? max_params.gate_exp_stride_bytes : (inter_size * exp_up_rb);
 
   size_t ws_bytes = 0;
   ORT_RETURN_IF_ERROR(GetMoEPackedWorkspaceBytes(max_params, sizeof(T), ws_bytes));
@@ -6928,6 +6968,8 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   const uint8_t* in_bytes = static_cast<const uint8_t*>(input->DataRaw());
   const uint8_t* rp_bytes = static_cast<const uint8_t*>(router_probs->DataRaw());
   uint8_t* out_bytes = static_cast<uint8_t*>(output->MutableDataRaw());
+  const uint8_t* up_base = up_w ? up_w->Data<uint8_t>()
+                                : (gate_w->Data<uint8_t>() + static_cast<size_t>(fused_gate_up ? (inter_size * exp_gate_rb) : 0));
 
   for (int64_t r0 = 0; r0 < num_rows;) {
     const int64_t chunk_rows = std::min<int64_t>(kMoEPackedMaxChunkRows, num_rows - r0);
@@ -6943,7 +6985,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         in_bytes + input_offset,
         rp_bytes + router_offset,
         gate_w->Data<uint8_t>(),
-        up_w ? up_w->Data<uint8_t>() : gate_w->Data<uint8_t>(),
+        up_base,
         down_w->Data<uint8_t>(),
         chunk_params,
         workspace.get(),

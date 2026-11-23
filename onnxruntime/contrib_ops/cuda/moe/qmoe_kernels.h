@@ -63,6 +63,20 @@ void LaunchSoftmaxTopK(
     float min_expert_weight = 0.0f,
     bool renormalize_after_prune = false);
 
+void LaunchSigmoidBiasTopK(
+    const void* logits,
+    int logits_dtype,
+    const void* router_bias,
+    int bias_dtype,
+    float* topk_scales,
+    int* topk_indices,
+    int num_rows,
+    int num_experts,
+    int k,
+    bool normalize_scales,
+    float routed_scaling_factor,
+    cudaStream_t stream);
+
 // Decode-only fused routing: softmax + top-k (bit-identical to LaunchSoftmaxTopK) and the (expert, token)-sorted expert
 // maps of fusedBuildExpertMapsSortFirstToken in one single-CTA launch. Returns false (nothing launched) outside its
 // envelope: (1..8 rows, 512 experts, k in {1, 2, 4, 6, 8, 10}) or (1..8 rows, 256 experts, k in {1, 2, 4, 6, 8}),
