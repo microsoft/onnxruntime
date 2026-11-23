@@ -14,6 +14,9 @@
 #include <gsl/gsl>
 #include <gtest/gtest.h>
 
+#include "core/common/endian.h"
+#include "core/common/endian_utils.h"
+#include "core/framework/tensorprotoutils.h"
 #include "core/graph/constants.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/session/onnxruntime_cxx_api.h"
@@ -1738,6 +1741,16 @@ void MoveInitializerDataToFile(ONNX_NAMESPACE::TensorProto& initializer, const O
   }
   initializer.clear_raw_data();
   initializer.clear_float_data();
+
+  if constexpr (onnxruntime::endian::native != onnxruntime::endian::little) {
+    size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(initializer.data_type()));
+
+    if (element_size > 1) {
+      onnxruntime::utils::SwapByteOrderInplace(
+          element_size,
+          gsl::make_span(reinterpret_cast<std::byte*>(data.data()), data.size()));
+    }
+  }
 
   {
     std::ofstream data_stream{std::basic_string<ORTCHAR_T>{data_file}, std::ios::binary};
