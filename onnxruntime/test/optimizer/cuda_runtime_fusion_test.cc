@@ -1278,7 +1278,8 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedDiscoveryIsReadOnlyAndAcceptanceOwnsInde
     const auto original_bias_name = fixture.bias->Name();
     fixture.Branch(true);
     const auto bias_name = fixture.bias->Name();
-    const auto bits = fixture.graph.GetConstantInitializer(fixture.bias->Name(), false)->raw_data();
+    const auto bits_proto = fixture.graph.GetConstantInitializer(fixture.bias->Name(), false);
+    const auto bits = bits_proto->raw_data();
     if (in_memory) fixture.OwnBias();
     ASSERT_STATUS_OK(fixture.graph.Resolve());
     ASSERT_EQ(fixture.graph.NumberOfNodes(), 10);
@@ -1311,7 +1312,23 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedDiscoveryIsReadOnlyAndAcceptanceOwnsInde
     OrtValue flat_owned;
     ASSERT_TRUE(fixture.graph.GetOrtValueInitializer(flat->Name(), flat_owned, false));
     EXPECT_EQ(flat_owned.Get<Tensor>().Shape(), (TensorShape{10240}));
-    EXPECT_EQ(std::memcmp(flat_owned.Get<Tensor>().DataRaw(), bits.data(), bits.size()), 0);
+
+    if constexpr (onnxruntime::endian::native == onnxruntime::endian::little) {
+      EXPECT_EQ(std::memcmp(flat_owned.Get<Tensor>().DataRaw(), bits.data(), bits.size()), 0);
+    } else {
+      std::vector<char> data_native;
+      data_native.resize(flat_owned.Get<Tensor>().SizeInBytes());
+
+      size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(bits_proto->data_type()));
+
+      auto src_span = gsl::make_span(reinterpret_cast<const unsigned char*>(flat_owned.Get<Tensor>().DataRaw()), data_native.size());
+      auto dst_span = gsl::make_span(reinterpret_cast<unsigned char*>(data_native.data()), data_native.size());
+      ORT_THROW_IF_ERROR(onnxruntime::utils::ReadLittleEndian(element_size, src_span, dst_span));
+
+      EXPECT_EQ(data_native.size(), bits.size());
+      EXPECT_EQ(std::memcmp(data_native.data(), bits.data(), bits.size()), 0);
+    }
+
     if (in_memory) {
       EXPECT_EQ(source_owned.Get<Tensor>().Shape(), (TensorShape{1, 10240, 1}));
       EXPECT_NE(flat_owned.Get<Tensor>().DataRaw(), source_owned.Get<Tensor>().DataRaw());
