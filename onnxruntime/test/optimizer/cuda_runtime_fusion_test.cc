@@ -1455,7 +1455,8 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedSharedBiasCopiesSurviveSourcePruningWith
   MobiusGraph fixture;
   fixture.Branch(true);
   fixture.Branch(true);
-  const auto bits = fixture.graph.GetConstantInitializer(fixture.bias->Name(), false)->raw_data();
+  const auto bits_proto = fixture.graph.GetConstantInitializer(fixture.bias->Name(), false);
+  const auto bits = bits_proto->raw_data();
   const auto bias_name = fixture.bias->Name();
   fixture.OwnBias();
   OrtValue source;
@@ -1500,7 +1501,22 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedSharedBiasCopiesSurviveSourcePruningWith
   EXPECT_FALSE(fixture.graph.IsInitializedTensor(bias_name));
   for (const auto& flat : flat_copies) {
     EXPECT_EQ(flat.Get<Tensor>().Shape(), (TensorShape{10240}));
-    EXPECT_EQ(std::memcmp(flat.Get<Tensor>().DataRaw(), bits.data(), bits.size()), 0);
+
+    if constexpr (onnxruntime::endian::native == onnxruntime::endian::little) {
+      EXPECT_EQ(std::memcmp(flat.Get<Tensor>().DataRaw(), bits.data(), bits.size()), 0);
+    } else {
+      std::vector<char> data_native;
+      data_native.resize(flat.Get<Tensor>().SizeInBytes());
+
+      size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(bits_proto->data_type()));
+
+      auto src_span = gsl::make_span(reinterpret_cast<const unsigned char*>(flat.Get<Tensor>().DataRaw()), data_native.size());
+      auto dst_span = gsl::make_span(reinterpret_cast<unsigned char*>(data_native.data()), data_native.size());
+      ORT_THROW_IF_ERROR(onnxruntime::utils::ReadLittleEndian(element_size, src_span, dst_span));
+
+      EXPECT_EQ(data_native.size(), bits.size());
+      EXPECT_EQ(std::memcmp(data_native.data(), bits.data(), bits.size()), 0);
+    }
   }
 }
 
