@@ -501,6 +501,12 @@ static const char* const kOrtSessionOptionsCudaFpAIntBGemvPairedK = "ep.cuda.fpa
 /// Opt in with "1" to wave-aware fp16/int4 M=8 GEMV tiles on sm_12x; "0" or unset keeps the default dispatch.
 static const char* const kOrtSessionOptionsCudaFpAIntBGemvWaveAware = "ep.cuda.fpa_intb_gemv_wave_aware";
 
+/// Opt in with "1" to a tensor-core kernel for bf16/int4 MatMulNBits with M <= 16 on sm_12x (block_size 32, no zero
+/// points or bias, SM80-interleaved layout, not under deterministic compute); "0" or unset (default) keeps the default
+/// dispatch. Its sums are in a different order, so results can differ in the last bits.
+/// Overrides the process-wide ORT_FPA_INTB_SHORT_GEMM environment variable. Requires the fpA_intB path.
+static const char* const kOrtSessionOptionsCudaFpAIntBShortGemm = "ep.cuda.fpa_intb_short_gemm";
+
 /// Declared total KV-length envelope (accumulated past + current tokens) for CUDA
 /// GroupQueryAttention workspace estimation. A positive value enables non-windowed Level-1
 /// estimation using this bound; "0" or unset (default) leaves non-windowed estimation unavailable.

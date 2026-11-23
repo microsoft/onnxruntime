@@ -507,15 +507,55 @@ Status ReduceComputeCore(const AllocatorPtr& gpu_allocator, const CudaKernel* ke
     }
   }
 
-  // Preserve the optimized matrix reductions above and the existing cuDNN path when available.
-  // Without cuDNN, use a general CUDA kernel for plain ReduceSum axis layouts that cannot be
-  // represented as a contiguous matrix reduction.
+  // Preserve the optimized matrix reductions above and use ORT's native CUDA reduction kernels when:
+  // (a) cuDNN is absent or rank > 8 (supporting both ReduceSum and ReduceMean without cuDNN), or
+  // (b) like the matrix reductions, fast_reduction is on (it is off under deterministic compute) and the reduction is
+  //     a single middle span [outer, R <= 64, inner >= 8], which cuDNN runs as a low-occupancy strided kernel behind
+  //     BF16->FP32 Cast buffers.
   if constexpr (ReduceTensorIndices == CUDNN_REDUCE_TENSOR_NO_INDICES) {
-    if ((cudnn_handle == nullptr || input_shape.NumDimensions() > 8) &&
-        cudnn_reduce_op == CUDNN_REDUCE_TENSOR_ADD &&
+    if ((cudnn_reduce_op == CUDNN_REDUCE_TENSOR_ADD || cudnn_reduce_op == CUDNN_REDUCE_TENSOR_AVG) &&
         !calculate_log && !calculate_sqt && !log_sum_exp) {
-      return reduce_sum_nd(stream, reinterpret_cast<const CudaT*>(input.Data<T>()),
-                           reinterpret_cast<CudaT*>(output.MutableData<T>()), input_shape.GetDims(), axes);
+      bool use_native_nd = (cudnn_handle == nullptr || input_shape.NumDimensions() > 8);
+      if (!use_native_nd && fast_reduction && input_shape.NumDimensions() <= 16 && !axes.empty()) {
+        const auto dims = input_shape.GetDims();
+        const int rank = static_cast<int>(dims.size());
+        bool reduced[16]{};
+        bool valid_axes = true;
+        for (int64_t ax : axes) {
+          const int64_t norm = ax < 0 ? ax + rank : ax;
+          if (norm < 0 || norm >= rank || reduced[norm]) {
+            valid_axes = false;
+            break;
+          }
+          reduced[norm] = true;
+        }
+        if (valid_axes && !reduced[rank - 1]) {
+          int reduced_spans = 0;
+          int64_t r_count = 1;
+          int64_t inner_count = 1;
+          for (int i = 0; i < rank;) {
+            const bool is_r = reduced[i];
+            int64_t seg = 1;
+            while (i < rank && reduced[i] == is_r) {
+              seg *= dims[i++];
+            }
+            if (is_r) {
+              ++reduced_spans;
+              r_count = seg;
+            } else if (i == rank) {
+              inner_count = seg;
+            }
+          }
+          if (reduced_spans == 1 && r_count >= 1 && r_count <= 64 && inner_count >= 8) {
+            use_native_nd = true;
+          }
+        }
+      }
+      if (use_native_nd) {
+        return reduce_sum_nd(stream, reinterpret_cast<const CudaT*>(input.Data<T>()),
+                             reinterpret_cast<CudaT*>(output.MutableData<T>()), input_shape.GetDims(), axes,
+                             cudnn_reduce_op == CUDNN_REDUCE_TENSOR_AVG);
+      }
     }
   }
 

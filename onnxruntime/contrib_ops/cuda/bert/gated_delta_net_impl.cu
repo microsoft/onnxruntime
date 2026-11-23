@@ -878,6 +878,177 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
 }
 
 // ---------------------------------------------------------------------------
+// Staged decode engine for the Qwen3.8 verify window: the QwenS2 geometry of the warp kernel above, at most
+// kMaxTok tokens of one sequence.
+//
+// One CTA owns a v-head and kWarps * kCols value columns. Its warps first L2-normalize one token's q and k each,
+// with exactly the warp kernel's arithmetic, into shared memory together with the token's decay and beta. The
+// token loop then reads only shared memory and registers, and every warp carries kCols independent columns
+// through it, so the per-token global loads and the duplicated normalization of the warp kernel are gone. The
+// results are bit-identical to the warp kernel.
+//
+// When pack.active_rows holds a count below the window, the later tokens are not run: their outputs are zero,
+// their transitions are not captured and final_state is the state after the active tokens. GenAI commits a
+// window that is shorter than all of its rows by replaying captured transitions, and it never accepts a token
+// past the active rows, so neither the skipped outputs nor final_state is read in that case.
+// ---------------------------------------------------------------------------
+constexpr int kStagedMaxTokens = 8;
+
+template <typename T, int kWarps, int kCols, bool InputTypeGates>
+__global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKernel(VariantPack<T> pack,
+                                                                                   KernelParams p) {
+  constexpr int DK = 128;
+  constexpr int kDV = 128;
+  constexpr int kRegs = DK / 32;
+  p.num_heads_q = p.num_heads_k = 16;
+  p.num_heads_v = 48;
+  p.decay_per_key_dim_flag = 0;
+  __shared__ float s_q[kStagedMaxTokens][DK];
+  __shared__ float s_k[kStagedMaxTokens][DK];
+  __shared__ float s_decay[kStagedMaxTokens];
+  __shared__ float s_beta[kStagedMaxTokens];
+
+  const int lane = threadIdx.x;
+  const int warp = threadIdx.y;
+  const int hv = blockIdx.y;
+  const int hq = hv * p.num_heads_q / p.num_heads_v;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+  const int col0 = (blockIdx.z * kWarps + warp) * kCols;
+  const int seq_len = static_cast<int>(p.uniform_len);
+  int run_len = seq_len;
+  if (pack.active_rows != nullptr) {
+    const int64_t active = *pack.active_rows;
+    if (active > 0 && active < seq_len) run_len = static_cast<int>(active);
+  }
+  const int capture_count = min(CaptureCount(pack, p, 0, seq_len), run_len);
+
+  const int64_t packed_stride = (static_cast<int64_t>(p.num_heads_q) + p.num_heads_k) * DK +
+                                static_cast<int64_t>(p.num_heads_v) * kDV;
+  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * kDV;
+
+  float s[kCols][kRegs];
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+    const int64_t st_off = static_cast<int64_t>(hv) * kDV * DK + static_cast<int64_t>(col0 + c) * DK;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      s[c][i] = pack.initial_state != nullptr ? pack.initial_state[st_off + lane + i * 32] : 0.0f;
+    }
+  }
+  // Lane t holds token t's value of each owned column.
+  float v_lane[kCols];
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+    v_lane[c] = lane < run_len
+                    ? static_cast<float>(pack.value[lane * packed_stride + hv * kDV + col0 + c])
+                    : 0.0f;
+  }
+
+  for (int t = warp; t < run_len; t += kWarps) {
+    const int64_t gi = static_cast<int64_t>(t) * p.num_heads_v + hv;
+    float kv[kRegs], qv[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      const int k = lane + i * 32;
+      kv[i] = static_cast<float>(pack.key[t * packed_stride + hk * DK + k]);
+      qv[i] = static_cast<float>(pack.query[t * packed_stride + hq * DK + k]);
+    }
+    float nq = 0.0f, nk = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      nq += qv[i] * qv[i];
+      nk += kv[i] * kv[i];
+    }
+    const float rq = rsqrtf(WarpReduceK<DK>(nq) + 1e-12f);
+    const float rk = rsqrtf(WarpReduceK<DK>(nk) + 1e-12f);
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      s_q[t][lane + i * 32] = qv[i] * rq;
+      s_k[t][lane + i * 32] = kv[i] * rk;
+    }
+    if (lane == 0) {
+      s_decay[t] = __expf(EffectiveDecay(LoadGate<T>(pack.decay, gi, InputTypeGates), pack.a_log, pack.dt_bias, hv,
+                                         GateActivation::kSoftplusDecay, p.gate_lower_bound));
+      s_beta[t] = EffectiveBeta(LoadGate<T>(pack.beta, gi, InputTypeGates), BetaActivation::kSigmoid);
+    }
+  }
+  __syncthreads();
+
+  for (int t = 0; t < run_len; ++t) {
+    float kv[kRegs], qv[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      kv[i] = s_k[t][lane + i * 32];
+      qv[i] = s_q[t][lane + i * 32];
+    }
+    const float decay_scalar = s_decay[t];
+    const float beta_t = s_beta[t];
+    float r[kCols];
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) s[c][i] *= decay_scalar;
+      r[c] = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) r[c] += s[c][i] * kv[i];
+    }
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) r[c] = WarpReduceK<DK>(r[c]);
+    float delta[kCols];
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) delta[c] = beta_t * (__shfl_sync(0xffffffffu, v_lane[c], t) - r[c]);
+
+    if (t < capture_count) {
+      float* update_decay = StateUpdateDecay(pack, p, 0, t, hv, DK, kDV);
+      if (blockIdx.z == 0 && warp == 0 && lane == 0 && update_decay != nullptr) *update_decay = decay_scalar;
+      float* update_key = StateUpdateKey(pack, p, 0, t, hk, DK, kDV);
+      if (blockIdx.z == 0 && warp == 0 && hv == hk * p.num_heads_v / p.num_heads_k && update_key != nullptr) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) update_key[lane + i * 32] = kv[i];
+      }
+      float* update_delta = StateUpdateDelta(pack, p, 0, t, hv, DK, kDV);
+      if (lane < kCols && update_delta != nullptr) {
+        float d = delta[0];
+#pragma unroll
+        for (int c = 1; c < kCols; ++c) d = lane == c ? delta[c] : d;
+        update_delta[col0 + lane] = d;
+      }
+    }
+
+    float o[kCols];
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      o[c] = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        s[c][i] += kv[i] * delta[c];
+        o[c] += s[c][i] * qv[i];
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) o[c] = WarpReduceK<DK>(o[c]);
+    if (lane < kCols) {
+      float out = o[0];
+#pragma unroll
+      for (int c = 1; c < kCols; ++c) out = lane == c ? o[c] : out;
+      pack.output[t * v_stride + hv * kDV + col0 + lane] = static_cast<T>(p.scale * out);
+    }
+  }
+  for (int t = run_len; t < seq_len; ++t) {
+    if (lane < kCols) pack.output[t * v_stride + hv * kDV + col0 + lane] = static_cast<T>(0.0f);
+  }
+
+  if (pack.final_state != nullptr) {
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      const int64_t st_off = static_cast<int64_t>(hv) * kDV * DK + static_cast<int64_t>(col0 + c) * DK;
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) pack.final_state[st_off + lane + i * 32] = s[c][i];
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Generic recurrent engine: any head geometry the warp kernel cannot take.
 // One CTA per (sequence, v-head); the [DK x DV] state lives in shared memory.
 // ---------------------------------------------------------------------------
@@ -1067,6 +1238,16 @@ void LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
             p.beta_activation == BetaActivation::kSigmoid && p.update_rule == UpdateRule::kGatedDelta &&
             p.qk_l2_norm && p.decay_per_key_dim_flag == 0 &&
             !p.state_update_tail_pass && !p.short_row_tail_pass) {
+          static const int staged = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_STAGED", 1);
+          if (staged != 0) {
+            constexpr int kStagedWarps = 4;
+            constexpr int kStagedCols = 4;
+            static_assert(kStagedMaxTokens >= 8, "the staged kernel must hold every token of the window");
+            const dim3 staged_grid(1, desc.num_heads_v, desc.head_size_v / (kStagedWarps * kStagedCols));
+            GatedDeltaNetDecodeQwenStagedKernel<T, kStagedWarps, kStagedCols, InputTypeGates>
+                <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+            break;
+          }
           GatedDeltaNetDecodeWarpKernel<T, 128, Warps, InputTypeGates, PackedQkv, true>
               <<<grid, block, 0, stream>>>(pack, p, desc.head_size_v);
           break;

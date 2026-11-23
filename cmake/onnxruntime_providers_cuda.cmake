@@ -70,6 +70,10 @@
       "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cpu_avx2.cc"
       PROPERTIES COMPILE_FLAGS "/arch:AVX2"
     )
+    set_source_files_properties(
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cpu_avx512.cc"
+      PROPERTIES COMPILE_FLAGS "/arch:AVX512"
+    )
   endif()
 
   if(onnxruntime_MINIMAL_BUILD)

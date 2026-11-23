@@ -3551,6 +3551,33 @@ class TestPagedAttentionAttentionMetadata(unittest.TestCase):
     def test_batch_one(self):
         parity_check_paged_attention(self._config(batch_size=1), sdpa_kernel=SDPA_KERNEL_DECODER_ATTENTION)
 
+    @parameterized.expand([("causal", True), ("non_causal", False)])
+    def test_single_sequence_multi_query_split_kv_local_window(self, _, causal):
+        # The lower bound lets FlashAttention split the keys of one sequence's multi-token step (a
+        # speculative or block-drafting window). Only the tiles from the window's left edge on are
+        # partitioned, so with a context far longer than the window every split still has work.
+        past, new, window = 6000, 8, 2048
+        config = self._config(
+            batch_size=1,
+            sequence_length=new,
+            total_sequence_length=past + new + 256,
+            num_heads=8,
+            kv_num_heads=2,
+            head_size=128,
+            local=True,
+            is_causal=causal,
+            attention_metadata_shape=[3],
+        )
+        config.attention_metadata_override = numpy.array([new, past + new, past + new], dtype=numpy.int32)
+        parity_check_paged_attention(
+            config,
+            rtol=5e-3,
+            atol=5e-3,
+            new_seqlens_override=torch.tensor([new], dtype=torch.int32),
+            past_seqlens_override=torch.tensor([past], dtype=torch.int32),
+            local_window_size_override=window,
+        )
+
     def test_negative_entry_is_rejected(self):
         config = self._config()
         config.attention_metadata_override = numpy.array([-1, 1024], dtype=numpy.int32)

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "contrib_ops/cuda/moe/moe_packed_handoff.h"
 #include "contrib_ops/cuda/moe/qmoe_fused_route.cuh"
 #include "contrib_ops/cuda/moe/moe_packed_iq2.cuh"
 #include "contrib_ops/cuda/moe/qmoe_kernels.h"
@@ -18,6 +19,9 @@
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/cuda_per_device_flag.h"
+// Include env_var_utils.h after cuda_common.h (see hyper_connection_low_rank_mix_impl.cu).
+#include "core/platform/env_var_utils.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -161,22 +165,30 @@ cudaError_t DispatchFullScoreRouting(const T* scores, const T* mixing, int* indi
 constexpr int kMoEPackedMaxExperts = 512;
 constexpr int kMoEPackedMaxK = 16;
 
-// Softmax + top-k over 512 experts for arbitrary num_rows (8 warps per CTA, 1 warp per row).
-// Uses the exact same warp reduction and tie-breaking key as FusedSoftmaxTopKMapsKernel.
+template <const uint8_t* MoEPackedSlotWeights::*Weight>
+__device__ __forceinline__ const uint8_t* ResidentWeight(
+    const MoEPackedParams& p, const uint8_t* bank, int slot, int64_t expert_bytes) {
+  if (p.borrowed_weights != nullptr && slot >= p.native_slots) {
+    return p.borrowed_weights[slot - p.native_slots].*Weight;
+  }
+  return bank + static_cast<int64_t>(slot) * expert_bytes;
+}
+
+// Softmax + top-k over 512 experts for one row, computed by one warp (lane = threadIdx.x & 31). Uses the exact same
+// warp reduction and tie-breaking key as FusedSoftmaxTopKMapsKernel. With `s_scales`/`s_indices`, routes below
+// kMoEPackedMaxDecodeRoutes are also written to those shared-memory copies.
 template <typename CudaT>
-__global__ __launch_bounds__(256) void MoEPackedSoftmaxTopK512Kernel(
+__device__ __forceinline__ void MoEPackedSoftmaxTopK512Warp(
     const CudaT* __restrict__ logits,
     float* __restrict__ topk_scales,
     int* __restrict__ topk_indices,
-    int num_rows,
+    int row,
+    int lane,
     int k,
-    bool normalize_scales) {
+    bool normalize_scales,
+    float* s_scales = nullptr,
+    int* s_indices = nullptr) {
   constexpr int num_experts = 512;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int row = static_cast<int>(blockIdx.x) * 8 + warp;
-  if (row >= num_rows) return;
-
   const CudaT* row_logits = logits + static_cast<size_t>(row) * num_experts;
   float scores[16];
   uint32_t keys[16];
@@ -208,28 +220,47 @@ __global__ __launch_bounds__(256) void MoEPackedSoftmaxTopK512Kernel(
   }
   const float max_val = local_max;
 
+  // Each lane sorts its 16 keys (descending, bitonic network), so every round only takes the warp max of the lanes'
+  // first keys and the winning lane drops its first key. Keys are unique, so the winners are those of a full scan per
+  // round (as before), at about 0.4 us less per call.
+#pragma unroll
+  for (int kk = 2; kk <= 16; kk <<= 1) {
+#pragma unroll
+    for (int jj = kk >> 1; jj > 0; jj >>= 1) {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const int l = i ^ jj;
+        if (l > i) {
+          const uint32_t a = keys[i];
+          const uint32_t b = keys[l];
+          const bool desc = (i & kk) == 0;
+          keys[i] = desc ? max(a, b) : min(a, b);
+          keys[l] = desc ? min(a, b) : max(a, b);
+        }
+      }
+    }
+  }
   uint32_t winners[kMoEPackedMaxK];
 #pragma unroll
   for (int r = 0; r < kMoEPackedMaxK; ++r) {
     if (r < k) {
-      uint32_t best = keys[0];
-#pragma unroll
-      for (int j = 1; j < 16; ++j) {
-        best = max(best, keys[j]);
-      }
+      const uint32_t head = keys[0];
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-      winners[r] = __reduce_max_sync(0xFFFFFFFFu, best);
+      winners[r] = __reduce_max_sync(0xFFFFFFFFu, head);
 #else
+      uint32_t best = head;
 #pragma unroll
       for (int offset = 16; offset >= 1; offset >>= 1) {
         best = max(best, __shfl_xor_sync(0xFFFFFFFFu, best, offset));
       }
       winners[r] = best;
 #endif
+      const bool take = head == winners[r];
 #pragma unroll
-      for (int j = 0; j < 16; ++j) {
-        keys[j] = keys[j] == winners[r] ? 0u : keys[j];
+      for (int j = 0; j < 15; ++j) {
+        keys[j] = take ? keys[j + 1] : keys[j];
       }
+      keys[15] = take ? 0u : keys[15];
     } else {
       winners[r] = 0u;
     }
@@ -274,12 +305,34 @@ __global__ __launch_bounds__(256) void MoEPackedSoftmaxTopK512Kernel(
   const float denom = onnxruntime::cuda::topk::TopKNormalizeDenom(normalize_scales, scale_sum);
   if (lane < k) {
     const int expert = 0x1FFF - static_cast<int>(selected & 0x1FFFu);
-    topk_scales[static_cast<size_t>(row) * k + lane] = normalize_scales ? (prob / denom) : prob;
+    const float scale = normalize_scales ? (prob / denom) : prob;
+    topk_scales[static_cast<size_t>(row) * k + lane] = scale;
     topk_indices[static_cast<size_t>(row) * k + lane] = expert;
+    const int route = row * k + lane;
+    if (s_scales != nullptr && route < kMoEPackedMaxDecodeRoutes) {
+      s_scales[route] = scale;
+      s_indices[route] = expert;
+    }
   }
 }
 
-// Generic Softmax + TopK, including independent FP32 logits.
+// Softmax + top-k over 512 experts for arbitrary num_rows (8 warps per CTA, 1 warp per row).
+template <typename CudaT>
+__global__ __launch_bounds__(256) void MoEPackedSoftmaxTopK512Kernel(
+    const CudaT* __restrict__ logits,
+    float* __restrict__ topk_scales,
+    int* __restrict__ topk_indices,
+    int num_rows,
+    int k,
+    bool normalize_scales) {
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+  if (row >= num_rows) return;
+  MoEPackedSoftmaxTopK512Warp(logits, topk_scales, topk_indices, row, lane, k, normalize_scales);
+}
+
+// Generic Softmax + TopK for num_experts != 512, including independent FP32 logits.
 template <typename CudaT>
 __global__ __launch_bounds__(256) void MoEPackedSoftmaxTopKGenericKernel(
     const CudaT* __restrict__ logits,
@@ -487,7 +540,9 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
     const MoEPackedTile* __restrict__ tiles,
     const int* __restrict__ d_num_tiles,
     MoEPackedParams p,
-    __nv_bfloat16* __restrict__ fc1_out) {
+    __nv_bfloat16* __restrict__ fc1_out,
+    const uint8_t* const* __restrict__ uva_gate_ptrs = nullptr,
+    const uint8_t* const* __restrict__ uva_up_ptrs = nullptr) {
   const int tile_idx = static_cast<int>(blockIdx.y);
   if (tile_idx >= __ldg(d_num_tiles)) return;
 
@@ -541,6 +596,14 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
   const int t = lane & 3;   // 0..3
   const int cta_ch_base = static_cast<int>(blockIdx.x) * (MT * 8);
 
+  const uint8_t* exp_gate_base = (uva_gate_ptrs != nullptr)
+                                     ? uva_gate_ptrs[expert]
+                                     : ResidentWeight<&MoEPackedSlotWeights::gate>(
+                                           p, gate_weights, expert, p.inter_size * p.gate_row_bytes);
+  const uint8_t* exp_up_base = (uva_up_ptrs != nullptr)
+                                   ? uva_up_ptrs[expert]
+                                   : ResidentWeight<&MoEPackedSlotWeights::up>(
+                                         p, up_weights, expert, p.inter_size * p.up_row_bytes);
   const uint8_t* gate_ptrs[MT];
   const uint8_t* up_ptrs[MT];
   bool valid_rows[MT];
@@ -549,10 +612,9 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
   for (int m = 0; m < MT; ++m) {
     const int j_out = cta_ch_base + m * 8 + g;
     valid_rows[m] = (j_out < p.inter_size);
-    const int64_t exp_row_idx =
-        static_cast<int64_t>(expert) * p.inter_size + (valid_rows[m] ? j_out : 0);
-    gate_ptrs[m] = gate_weights + exp_row_idx * p.gate_row_bytes;
-    up_ptrs[m] = up_weights + exp_row_idx * p.up_row_bytes;
+    const int64_t row_off = static_cast<int64_t>(valid_rows[m] ? j_out : 0);
+    gate_ptrs[m] = exp_gate_base + row_off * p.gate_row_bytes;
+    up_ptrs[m] = exp_up_base + row_off * p.up_row_bytes;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       acc[m][i] = 0.0f;
@@ -566,8 +628,8 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
 
   if constexpr ((kGateUpType == kGgmlTypeIQ3_XXS || kGateUpType == kGgmlTypeIQ2_S || kGateUpType == kGgmlTypeIQ4_XS)) {
     if ((p.hidden_size & 127) == 0 &&
-        (reinterpret_cast<uintptr_t>(gate_weights) & 1u) == 0 &&
-        (reinterpret_cast<uintptr_t>(up_weights) & 1u) == 0 &&
+        (reinterpret_cast<uintptr_t>(exp_gate_base) & 1u) == 0 &&
+        (reinterpret_cast<uintptr_t>(exp_up_base) & 1u) == 0 &&
         (p.gate_row_bytes & 1) == 0 && (p.up_row_bytes & 1) == 0) {
       const int num_halves = p.hidden_size >> 7;
       for (int half_idx = warp; half_idx < num_halves; half_idx += KW) {
@@ -597,8 +659,8 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
                 const auto* au16 = reinterpret_cast<const uint16_t*>(u_blk + 66 + 4 * ib);
                 const uint32_t aux_g = static_cast<uint32_t>(__ldg(ag16)) | (static_cast<uint32_t>(__ldg(ag16 + 1)) << 16);
                 const uint32_t aux_u = static_cast<uint32_t>(__ldg(au16)) | (static_cast<uint32_t>(__ldg(au16 + 1)) << 16);
-                const float dbg = dg * (0.5f + static_cast<float>(aux_g >> 28));
-                const float dbu = du * (0.5f + static_cast<float>(aux_u >> 28));
+                const float dbg = dg * (0.5f + gguf_cuda::SmallUIntToFloatDev(aux_g >> 28));
+                const float dbu = du * (0.5f + gguf_cuda::SmallUIntToFloatDev(aux_u >> 28));
                 const uint8_t sg = gguf_cuda::Iq2xsSignsDev(aux_g >> (7 * t));
                 const uint8_t su = gguf_cuda::Iq2xsSignsDev(aux_u >> (7 * t));
                 const uint16_t q2_g = __ldg(reinterpret_cast<const uint16_t*>(g_blk + 2 + 8 * ib + 2 * t));
@@ -610,10 +672,10 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
                 float g_vals[8], u_vals[8];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                  g_vals[j] = ((sg & (1u << j)) ? -dbg : dbg) * static_cast<float>(static_cast<uint8_t>(g1 >> (8 * j)));
-                  g_vals[j + 4] = ((sg & (1u << (j + 4))) ? -dbg : dbg) * static_cast<float>(static_cast<uint8_t>(g2 >> (8 * j)));
-                  u_vals[j] = ((su & (1u << j)) ? -dbu : dbu) * static_cast<float>(static_cast<uint8_t>(u1 >> (8 * j)));
-                  u_vals[j + 4] = ((su & (1u << (j + 4))) ? -dbu : dbu) * static_cast<float>(static_cast<uint8_t>(u2 >> (8 * j)));
+                  g_vals[j] = ((sg & (1u << j)) ? -dbg : dbg) * gguf_cuda::U8ByteToFloatDev(g1, j);
+                  g_vals[j + 4] = ((sg & (1u << (j + 4))) ? -dbg : dbg) * gguf_cuda::U8ByteToFloatDev(g2, j);
+                  u_vals[j] = ((su & (1u << j)) ? -dbu : dbu) * gguf_cuda::U8ByteToFloatDev(u1, j);
+                  u_vals[j + 4] = ((su & (1u << (j + 4))) ? -dbu : dbu) * gguf_cuda::U8ByteToFloatDev(u2, j);
                 }
                 const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(g_vals);
                 const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(u_vals);
@@ -667,8 +729,8 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
                 const uint8_t u_sc = static_cast<uint8_t>((u_sc4 >> (8 * q)) & 0xFFu);
                 const uint8_t g_qh = static_cast<uint8_t>((g_qh4 >> (8 * q)) & 0xFFu);
                 const uint8_t u_qh = static_cast<uint8_t>((u_qh4 >> (8 * q)) & 0xFFu);
-                const float dbg = dg * (0.5f + static_cast<float>((g_sc >> sc_nibble_shift) & 0xFu));
-                const float dbu = du * (0.5f + static_cast<float>((u_sc >> sc_nibble_shift) & 0xFu));
+                const float dbg = dg * (0.5f + gguf_cuda::SmallUIntToFloatDev((g_sc >> sc_nibble_shift) & 0xFu));
+                const float dbu = du * (0.5f + gguf_cuda::SmallUIntToFloatDev((u_sc >> sc_nibble_shift) & 0xFu));
                 const int g_idx = static_cast<int>(__ldg(g_blk + 2 + 4 * ib + t)) | ((static_cast<int>(g_qh) << qh_shift_l) & 0x300);
                 const int u_idx = static_cast<int>(__ldg(u_blk + 2 + 4 * ib + t)) | ((static_cast<int>(u_qh) << qh_shift_l) & 0x300);
                 const uint64_t gg64 = s_lut[g_idx];
@@ -678,8 +740,10 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
                 float g_vals[8], u_vals[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                  g_vals[j] = ((sg & (1u << j)) ? -dbg : dbg) * static_cast<float>(static_cast<uint8_t>(gg64 >> (8 * j)));
-                  u_vals[j] = ((su & (1u << j)) ? -dbu : dbu) * static_cast<float>(static_cast<uint8_t>(ug64 >> (8 * j)));
+                  g_vals[j] = ((sg & (1u << j)) ? -dbg : dbg) *
+                              gguf_cuda::U8ByteToFloatDev(static_cast<uint32_t>(gg64 >> (32 * (j >> 2))), j & 3);
+                  u_vals[j] = ((su & (1u << j)) ? -dbu : dbu) *
+                              gguf_cuda::U8ByteToFloatDev(static_cast<uint32_t>(ug64 >> (32 * (j >> 2))), j & 3);
                 }
                 const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(g_vals);
                 const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(u_vals);
@@ -696,8 +760,6 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
         const uint4 b_vec = x_valid
                                 ? gguf_cuda::LoadU4Dev(x_row + sb32_idx * 32 + t * 8)
                                 : make_uint4(0u, 0u, 0u, 0u);
-        uint32_t s_lut_unrep_dummy = 0;
-        (void)s_lut_unrep_dummy;
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
           if (valid_rows[m]) {
@@ -845,9 +907,11 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc1S
   const int j_out = (static_cast<int>(blockIdx.x) * kWarps + warp) * 8 + g;
   const bool valid_row = (j_out < p.inter_size);
 
-  const int64_t exp_row_idx = static_cast<int64_t>(expert) * p.inter_size + (valid_row ? j_out : 0);
-  const uint8_t* gate_row_ptr = gate_weights + exp_row_idx * p.gate_row_bytes;
-  const uint8_t* up_row_ptr = up_weights + exp_row_idx * p.up_row_bytes;
+  const int row_offset = valid_row ? j_out : 0;
+  const uint8_t* gate_row_ptr = ResidentWeight<&MoEPackedSlotWeights::gate>(
+      p, gate_weights, expert, p.inter_size * p.gate_row_bytes) + row_offset * p.gate_row_bytes;
+  const uint8_t* up_row_ptr = ResidentWeight<&MoEPackedSlotWeights::up>(
+      p, up_weights, expert, p.inter_size * p.up_row_bytes) + row_offset * p.up_row_bytes;
 
   float acc[kMaxSubTiles][4];
 #pragma unroll
@@ -952,7 +1016,8 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc2B
     const MoEPackedTile* __restrict__ tiles,
     const int* __restrict__ d_num_tiles,
     MoEPackedParams p,
-    __nv_bfloat16* __restrict__ fc2_out) {
+    __nv_bfloat16* __restrict__ fc2_out,
+    const uint8_t* const* __restrict__ uva_down_ptrs = nullptr) {
   const int tile_idx = static_cast<int>(blockIdx.y);
   if (tile_idx >= __ldg(d_num_tiles)) return;
 
@@ -1012,9 +1077,12 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc2B
   const bool valid_lo = (r_lo < p.hidden_size);
   const bool valid_hi = (r_hi < p.hidden_size);
 
-  const int64_t exp_base = static_cast<int64_t>(expert) * p.hidden_size;
-  const uint8_t* down_row_lo = down_weights + (exp_base + (valid_lo ? r_lo : 0)) * p.down_row_bytes;
-  const uint8_t* down_row_hi = down_weights + (exp_base + (valid_hi ? r_hi : 0)) * p.down_row_bytes;
+  const uint8_t* exp_down_base = (uva_down_ptrs != nullptr)
+                                     ? uva_down_ptrs[expert]
+                                     : ResidentWeight<&MoEPackedSlotWeights::down>(
+                                           p, down_weights, expert, p.hidden_size * p.down_row_bytes);
+  const uint8_t* down_row_lo = exp_down_base + static_cast<int64_t>(valid_lo ? r_lo : 0) * p.down_row_bytes;
+  const uint8_t* down_row_hi = exp_down_base + static_cast<int64_t>(valid_hi ? r_hi : 0) * p.down_row_bytes;
 
   float acc[kMaxSubTiles][4];
 #pragma unroll
@@ -1031,7 +1099,7 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc2B
       const __nv_bfloat16* fc1_row =
           fc1_out + static_cast<int64_t>(route_valid ? s_routes[g] : 0) * p.inter_size;
       if constexpr (kDownType == kGgmlTypeIQ4_NL) {
-        if ((reinterpret_cast<uintptr_t>(down_weights) & 3u) == 0 &&
+        if ((reinterpret_cast<uintptr_t>(exp_down_base) & 3u) == 0 &&
             (p.down_row_bytes & 3) == 0 &&
             (p.inter_size & 63) == 0 &&
             (reinterpret_cast<uintptr_t>(fc1_out) & 15u) == 0) {
@@ -1173,6 +1241,789 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc2B
   }
 }
 
+// Warp-K-Split Tensor-Core BF16 FC2 decode kernel (KW=4 warps split inter_size into 3x64 pairs/warp for inter=768,
+// computing MT*16=32 hidden_size channels per CTA across up to 8 routes with 4 KB shared-memory reduction).
+template <int KW, int MT, int kDownType>
+__global__ __launch_bounds__(KW * 32) void MoEPackedFc2DecodeWarpKSplitKernel(
+    const __nv_bfloat16* __restrict__ fc1_out,
+    const uint8_t* __restrict__ down_weights,
+    const int* __restrict__ sorted_routes,
+    const MoEPackedTile* __restrict__ tiles,
+    const int* __restrict__ d_num_tiles,
+    MoEPackedParams p,
+    __nv_bfloat16* __restrict__ fc2_out,
+    const uint8_t* const* __restrict__ uva_down_ptrs = nullptr) {
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= __ldg(d_num_tiles)) return;
+
+  constexpr int kThreads = KW * 32;
+  using namespace onnxruntime::contrib::gguf_quant;
+  constexpr int kLutU64Count = (kDownType == kGgmlTypeIQ2_S)
+                                   ? 1024
+                                   : ((kDownType == kGgmlTypeIQ2_XS)
+                                          ? 512
+                                          : ((kDownType == kGgmlTypeIQ2_XXS)
+                                                 ? 256
+                                                 : ((kDownType == kGgmlTypeIQ3_XXS) ? 128 : 1)));
+
+  __shared__ uint64_t s_lut[kLutU64Count];
+  __shared__ float s_red[KW][MT * 16][8];
+  __shared__ int s_routes[8];
+
+  const MoEPackedTile tile = tiles[tile_idx];
+  const int count = tile.count;
+  const int expert = tile.expert;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < 8) {
+    s_routes[tid] = (tid < count) ? __ldg(&sorted_routes[tile.start_route + tid]) : 0;
+  }
+  if constexpr (kDownType == kGgmlTypeIQ2_XXS) {
+    for (int i = tid; i < 256; i += kThreads) s_lut[i] = __ldg(iq2xxs_grid + i);
+  } else if constexpr (kDownType == kGgmlTypeIQ2_XS) {
+    for (int i = tid; i < 512; i += kThreads) s_lut[i] = __ldg(iq2xs_grid + i);
+  } else if constexpr (kDownType == kGgmlTypeIQ2_S) {
+    for (int i = tid; i < 1024; i += kThreads) s_lut[i] = __ldg(iq2s_grid + i);
+  } else if constexpr (kDownType == kGgmlTypeIQ3_XXS) {
+    uint32_t* s_lut32 = reinterpret_cast<uint32_t*>(s_lut);
+    for (int i = tid; i < 256; i += kThreads) s_lut32[i] = __ldg(iq3xxs_grid + i);
+  }
+  __syncthreads();
+
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;  // 0..7
+  const int t = lane & 3;   // 0..3
+  const int cta_ch_base = static_cast<int>(blockIdx.x) * (MT * 16);
+
+  const uint8_t* exp_down_base = (uva_down_ptrs != nullptr)
+                                     ? uva_down_ptrs[expert]
+                                     : ResidentWeight<&MoEPackedSlotWeights::down>(
+                                           p, down_weights, expert, p.hidden_size * p.down_row_bytes);
+  const uint8_t* down_lo[MT];
+  const uint8_t* down_hi[MT];
+  bool valid_lo[MT];
+  bool valid_hi[MT];
+  float acc[MT][4];
+#pragma unroll
+  for (int m = 0; m < MT; ++m) {
+    const int r_lo = cta_ch_base + m * 16 + 2 * g;
+    const int r_hi = r_lo + 1;
+    valid_lo[m] = (r_lo < p.hidden_size);
+    valid_hi[m] = (r_hi < p.hidden_size);
+    down_lo[m] = exp_down_base + static_cast<int64_t>(valid_lo[m] ? r_lo : 0) * p.down_row_bytes;
+    down_hi[m] = exp_down_base + static_cast<int64_t>(valid_hi[m] ? r_hi : 0) * p.down_row_bytes;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[m][i] = 0.0f;
+  }
+
+  const bool route_valid = (g < count);
+  const __nv_bfloat16* fc1_row =
+      fc1_out + static_cast<int64_t>(route_valid ? s_routes[g] : 0) * p.inter_size;
+  const bool x_aligned = ((reinterpret_cast<uintptr_t>(fc1_out) & 15u) == 0);
+
+  if constexpr (kDownType == kGgmlTypeIQ4_NL) {
+    if ((reinterpret_cast<uintptr_t>(exp_down_base) & 3u) == 0 &&
+        (p.down_row_bytes & 3) == 0 &&
+        (p.inter_size & 63) == 0 && x_aligned) {
+      const int num_pairs = p.inter_size >> 6;
+      for (int pair_idx = warp; pair_idx < num_pairs; pair_idx += KW) {
+        const uint4 b_vec0 = route_valid
+                                 ? __ldg(reinterpret_cast<const uint4*>(fc1_row + pair_idx * 64 + t * 8))
+                                 : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 b_vec1 = route_valid
+                                 ? __ldg(reinterpret_cast<const uint4*>(fc1_row + pair_idx * 64 + 32 + t * 8))
+                                 : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          if (valid_lo[m]) {
+            uint4 e0, e1;
+            uint4 o0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 o1 = o0;
+            gguf_cuda::DecodeIq4NlPair64AlignedBf16x2(down_lo[m] + pair_idx * 36, t, e0, e1);
+            if (valid_hi[m]) {
+              gguf_cuda::DecodeIq4NlPair64AlignedBf16x2(down_hi[m] + pair_idx * 36, t, o0, o1);
+            }
+            gguf_cuda::MmaBf16(acc[m], e0.x, o0.x, e0.y, o0.y, b_vec0.x, b_vec0.y);
+            gguf_cuda::MmaBf16(acc[m], e0.z, o0.z, e0.w, o0.w, b_vec0.z, b_vec0.w);
+            gguf_cuda::MmaBf16(acc[m], e1.x, o1.x, e1.y, o1.y, b_vec1.x, b_vec1.y);
+            gguf_cuda::MmaBf16(acc[m], e1.z, o1.z, e1.w, o1.w, b_vec1.z, b_vec1.w);
+          }
+        }
+      }
+    } else {
+      const int num_sb32 = p.inter_size >> 5;
+      for (int sb32_idx = warp; sb32_idx < num_sb32; sb32_idx += KW) {
+        const uint4 b_vec = route_valid
+                                ? __ldg(reinterpret_cast<const uint4*>(fc1_row + sb32_idx * 32 + t * 8))
+                                : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          if (valid_lo[m]) {
+            float d_lo[8];
+            float d_hi[8] = {};
+            gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeIQ4_NL>(down_lo[m], sb32_idx, t, d_lo);
+            if (valid_hi[m]) {
+              gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeIQ4_NL>(down_hi[m], sb32_idx, t, d_hi);
+            }
+            const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(d_lo);
+            const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(d_hi);
+            gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+            gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+          }
+        }
+      }
+    }
+  } else {
+    const int num_sb32 = p.inter_size >> 5;
+    for (int sb32_idx = warp; sb32_idx < num_sb32; sb32_idx += KW) {
+      const uint4 b_vec = route_valid
+                              ? __ldg(reinterpret_cast<const uint4*>(fc1_row + sb32_idx * 32 + t * 8))
+                              : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        if (valid_lo[m]) {
+          float d_lo[8];
+          float d_hi[8] = {};
+          gguf_cuda::DecodeGgufSubBlock8SmemLutTpl<kDownType>(down_lo[m], p.down_type, sb32_idx, t, s_lut, d_lo);
+          if (valid_hi[m]) {
+            gguf_cuda::DecodeGgufSubBlock8SmemLutTpl<kDownType>(down_hi[m], p.down_type, sb32_idx, t, s_lut, d_hi);
+          }
+          const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(d_lo);
+          const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(d_hi);
+          gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+          gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < MT; ++m) {
+    const int ch_lo = m * 16 + 2 * g;
+    s_red[warp][ch_lo + 0][2 * t + 0] = acc[m][0];
+    s_red[warp][ch_lo + 0][2 * t + 1] = acc[m][1];
+    s_red[warp][ch_lo + 1][2 * t + 0] = acc[m][2];
+    s_red[warp][ch_lo + 1][2 * t + 1] = acc[m][3];
+  }
+  __syncthreads();
+
+  if constexpr (KW * 32 == 128 && MT == 2) {
+    const int pair_c = tid >> 3;   // 0..15 => channels 2*pair_c, 2*pair_c + 1
+    const int r_slot = tid & 7;    // 0..7
+    const int ch0 = cta_ch_base + 2 * pair_c;
+    if (r_slot < count && ch0 < p.hidden_size) {
+      float v0 = 0.0f, v1 = 0.0f;
+#pragma unroll
+      for (int w = 0; w < KW; ++w) {
+        v0 += s_red[w][2 * pair_c + 0][r_slot];
+        v1 += s_red[w][2 * pair_c + 1][r_slot];
+      }
+      const int route = s_routes[r_slot];
+      __nv_bfloat16* dst = fc2_out + static_cast<int64_t>(route) * p.hidden_size + ch0;
+      if (ch0 + 1 < p.hidden_size && ((p.hidden_size & 1) == 0)) {
+        *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+      } else {
+        dst[0] = __float2bfloat16_rn(v0);
+        if (ch0 + 1 < p.hidden_size) dst[1] = __float2bfloat16_rn(v1);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pipelined decode FC1/FC2 for GPU-resident expert tiles (ORT_MOE_PACKED_DECODE_PIPE, default 1).
+//
+// The WarpKSplit kernels read each lane's weight bytes with scattered 1- to 4-byte loads and spend about eight
+// instructions per weight; they reach 40-65% of DRAM bandwidth. These kernels run one CTA per SM. A producer warp
+// streams the weight rows of each work item into shared memory with TMA bulk copies, and kGroups consumer groups of
+// four warps decode them. A work item is one tile (expert) and either 8 FC1 channels (8 gate and 8 up rows) or 16
+// FC2 rows; the CTA takes items blockIdx.x, blockIdx.x + gridDim.x, ... in order, and CTA-local item j goes to group
+// j % kGroups and buffer j % kBufs. Each group splits K over its four warps, issues the MMAs in the same order and
+// reduces the warps in the same order as the WarpKSplit kernels, and every decoded weight is the same BF16 value, so
+// the outputs are bit-identical.
+//
+// The producer keeps at most kDepth copies in flight: copies issued together share the bandwidth and complete
+// together, so issuing a whole buffer ring at once would leave the consumers idle until all of it had arrived.
+// Buffer handoff: the consumer of fill f of a buffer arrives on empty[buffer]; the producer waits for that before
+// fill f + 1. A consumer of fill f first waits for issued[buffer] > f, which implies that fill f - 1 has completed,
+// so its parity wait on full[buffer] cannot be satisfied by the previous fill.
+constexpr int kMoEPackedPipeGroups = 4;
+constexpr int kMoEPackedPipeThreads = 128 * kMoEPackedPipeGroups + 32;
+constexpr int kMoEPackedPipeDepth = 2;
+constexpr int kMoEPackedPipeRedBytes = 4 * 16 * 8 * static_cast<int>(sizeof(float));
+
+__device__ __forceinline__ uint32_t PipeSmemAddr(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void PipeMbarInit(uint64_t* bar) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(PipeSmemAddr(bar)) : "memory");
+}
+
+__device__ __forceinline__ void PipeMbarArrive(uint64_t* bar) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(PipeSmemAddr(bar)) : "memory");
+}
+
+__device__ __forceinline__ bool PipeMbarTryWait(uint64_t* bar, uint32_t parity) {
+  uint32_t done;
+  asm volatile(
+      "{\n"
+      ".reg .pred p;\n"
+      "mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+      "selp.u32 %0, 1, 0, p;\n"
+      "}\n"
+      : "=r"(done)
+      : "r"(PipeSmemAddr(bar)), "r"(parity)
+      : "memory");
+  return done != 0;
+}
+
+__device__ __forceinline__ void PipeMbarWait(uint64_t* bar, uint32_t parity) {
+  while (!PipeMbarTryWait(bar, parity)) {
+  }
+}
+
+// Arms `bar` for `bytes` and copies them; the copies complete the barrier's current phase.
+__device__ __forceinline__ void PipeBulkCopy(uint8_t* dst, const uint8_t* src, uint32_t bytes, uint64_t* bar) {
+#if __CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8)
+  // A .shared::cluster destination (the only form before PTX 8.6) makes the driver reserve about 3.4 GB of device
+  // memory on the kernel's first launch (RTX 5090, driver 610.88), which the expert slots then cannot use.
+  asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
+                   PipeSmemAddr(dst)),
+               "l"(src), "r"(bytes), "r"(PipeSmemAddr(bar))
+               : "memory");
+#else
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
+                   PipeSmemAddr(dst)),
+               "l"(src), "r"(bytes), "r"(PipeSmemAddr(bar))
+               : "memory");
+#endif
+}
+
+__device__ __forceinline__ void PipeArmAndCopy(uint64_t* bar, uint8_t* dst0, const uint8_t* src0, uint8_t* dst1,
+                                               const uint8_t* src1, uint32_t bytes) {
+  const uint32_t total = src1 != nullptr ? 2 * bytes : bytes;
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(PipeSmemAddr(bar)), "r"(total)
+               : "memory");
+  PipeBulkCopy(dst0, src0, bytes, bar);
+  if (src1 != nullptr) PipeBulkCopy(dst1, src1, bytes, bar);
+}
+
+__device__ __forceinline__ void PipeGroupBarrier(int id) {
+  asm volatile("bar.sync %0, 128;" ::"r"(id) : "memory");
+}
+
+__device__ __forceinline__ void PipeConsumersBarrier() {
+  asm volatile("bar.sync %0, %1;" ::"r"(kMoEPackedPipeGroups + 1), "r"(128 * kMoEPackedPipeGroups) : "memory");
+}
+#endif
+
+__device__ __forceinline__ uint32_t PipePackBf16x2(float lo, float hi) {
+  const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+  return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+// Applies sign bits 2j and 2j+1 of s to the BF16 pair w (values 2j, 2j+1). The product moves bit 2j to bit 15 and bit
+// 2j+1 to bit 31 without carries into them (s < 256). Round-to-nearest is sign-symmetric, so this equals rounding the
+// signed products, as the WarpKSplit decode does.
+template <int j>
+__device__ __forceinline__ uint32_t PipeSignPairBf16(uint32_t w, uint32_t s) {
+  constexpr uint32_t kMul = (1u << (15 - 2 * j)) + (1u << (30 - 2 * j));
+  return w ^ ((s * kMul) & 0x80008000u);
+}
+
+__device__ __forceinline__ uint32_t PipePrmt(uint32_t a, uint32_t b, uint32_t sel) {
+  uint32_t r;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
+  return r;
+}
+
+// 0.5f + SmallUIntToFloatDev(n) for n < 16: 2^23 + n - (2^23 - 0.5) is n + 0.5 exactly.
+__device__ __forceinline__ float PipeHalfPlusNibble(uint32_t n) {
+  return __uint_as_float(0x4B000000u | n) - 8388607.5f;
+}
+
+__device__ __forceinline__ uint16_t PipeSmemU16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+
+// Signed BF16 values RN(d * b) of the 8 grid bytes b of (g1, g2). fma(d, 2^23 + b, -d * 2^23) has an exact product
+// and an exact addend (d * 2^23 only scales d), so its single rounding gives RN(d * b).
+__device__ __forceinline__ uint4 PipeIq3GridBf16(uint32_t g1, uint32_t g2, float d, uint32_t s) {
+  const float neg_d_2p23 = d * -8388608.0f;
+  float v[8];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    v[j] = fmaf(d, __uint_as_float(__byte_perm(g1, 0x4B000000u, 0x7540u | j)), neg_d_2p23);
+    v[j + 4] = fmaf(d, __uint_as_float(__byte_perm(g2, 0x4B000000u, 0x7540u | j)), neg_d_2p23);
+  }
+  uint4 r;
+  r.x = PipeSignPairBf16<0>(PipePackBf16x2(v[0], v[1]), s);
+  r.y = PipeSignPairBf16<1>(PipePackBf16x2(v[2], v[3]), s);
+  r.z = PipeSignPairBf16<2>(PipePackBf16x2(v[4], v[5]), s);
+  r.w = PipeSignPairBf16<3>(PipePackBf16x2(v[6], v[7]), s);
+  return r;
+}
+
+// IQ2_S grid bytes are 8, 25 or 43. Entry e holds, for value pair j of grid entry e, the prmt selector (bits 16j..16j+15)
+// that picks the BF16 halves of {d*8, d*25 | d*43, d*43} for the pair's two grid bytes.
+__device__ __forceinline__ uint64_t PipeIq2sSelectors(uint64_t grid) {
+  uint64_t sel = 0;
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    const uint32_t b = static_cast<uint32_t>(grid >> (8 * v)) & 0xFFu;
+    const uint32_t c = b == 8u ? 0u : (b == 25u ? 1u : 2u);
+    sel |= static_cast<uint64_t>((2u * c) | ((2u * c + 1u) << 4)) << (8 * v);
+  }
+  return sel;
+}
+
+__device__ __forceinline__ uint4 PipeIq2sGridBf16(uint64_t sel, float d, uint32_t s) {
+  const uint32_t a = PipePackBf16x2(d * 8.0f, d * 25.0f);
+  const float p43 = d * 43.0f;
+  const uint32_t b = PipePackBf16x2(p43, p43);
+  const uint32_t lo = static_cast<uint32_t>(sel);
+  const uint32_t hi = static_cast<uint32_t>(sel >> 32);
+  uint4 r;
+  r.x = PipeSignPairBf16<0>(PipePrmt(a, b, lo), s);
+  r.y = PipeSignPairBf16<1>(PipePrmt(a, b, lo >> 16), s);
+  r.z = PipeSignPairBf16<2>(PipePrmt(a, b, hi), s);
+  r.w = PipeSignPairBf16<3>(PipePrmt(a, b, hi >> 16), s);
+  return r;
+}
+
+// One 128-element half super-block (ip) of the gate and up rows of lane row g, from shared memory: the arithmetic of
+// the IQ3_XXS and IQ2_S paths of MoEPackedFc1DecodeWarpKSplitKernel.
+template <int kGateUpType>
+__device__ __forceinline__ void PipeFc1Half(const uint8_t* g_blk, const uint8_t* u_blk, int ip, int t,
+                                            const uint64_t* s_lut, const uint4 (&b_vecs)[4], float (&acc)[4]) {
+  using namespace onnxruntime::contrib::gguf_quant;
+  if constexpr (kGateUpType == kGgmlTypeIQ3_XXS) {
+    const uint32_t* s_lut32 = reinterpret_cast<const uint32_t*>(s_lut);
+    const float dg = gguf_cuda::Fp16ToFloatDev(PipeSmemU16(g_blk)) * 0.5f;
+    const float du = gguf_cuda::Fp16ToFloatDev(PipeSmemU16(u_blk)) * 0.5f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int ib = ip * 4 + q;
+      const uint32_t aux_g = static_cast<uint32_t>(PipeSmemU16(g_blk + 66 + 4 * ib)) |
+                             (static_cast<uint32_t>(PipeSmemU16(g_blk + 68 + 4 * ib)) << 16);
+      const uint32_t aux_u = static_cast<uint32_t>(PipeSmemU16(u_blk + 66 + 4 * ib)) |
+                             (static_cast<uint32_t>(PipeSmemU16(u_blk + 68 + 4 * ib)) << 16);
+      const float dbg = dg * PipeHalfPlusNibble(aux_g >> 28);
+      const float dbu = du * PipeHalfPlusNibble(aux_u >> 28);
+      const uint16_t q2_g = PipeSmemU16(g_blk + 2 + 8 * ib + 2 * t);
+      const uint16_t q2_u = PipeSmemU16(u_blk + 2 + 8 * ib + 2 * t);
+      const uint4 e_vec = PipeIq3GridBf16(s_lut32[(q2_g & 0xFFu) * 4 + t], s_lut32[(q2_g >> 8) * 4 + t], dbg,
+                                          gguf_cuda::Iq2xsSignsDev(aux_g >> (7 * t)));
+      const uint4 o_vec = PipeIq3GridBf16(s_lut32[(q2_u & 0xFFu) * 4 + t], s_lut32[(q2_u >> 8) * 4 + t], dbu,
+                                          gguf_cuda::Iq2xsSignsDev(aux_u >> (7 * t)));
+      gguf_cuda::MmaBf16(acc, e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vecs[q].x, b_vecs[q].y);
+      gguf_cuda::MmaBf16(acc, e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vecs[q].z, b_vecs[q].w);
+    }
+  } else if constexpr (kGateUpType == kGgmlTypeIQ4_XS) {
+    // Super-block rows are 8-byte multiples (136 B each), so the 4-byte quant words below are aligned in the stage.
+    const float dg = gguf_cuda::Fp16ToFloatDev(PipeSmemU16(g_blk));
+    const float du = gguf_cuda::Fp16ToFloatDev(PipeSmemU16(u_blk));
+    const uint16_t g_sh = PipeSmemU16(g_blk + 2);
+    const uint16_t u_sh = PipeSmemU16(u_blk + 2);
+    const uint16_t g_sl2 = PipeSmemU16(g_blk + 4 + 2 * ip);
+    const uint16_t u_sl2 = PipeSmemU16(u_blk + 4 + 2 * ip);
+    const int shift = (t >> 1) * 4;
+    const int off = (t & 1) * 8;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int ib = ip * 4 + q;
+      const int g_ls = static_cast<int>(((g_sl2 >> (4 * q)) & 0xFu) | (((g_sh >> (2 * ib)) & 3u) << 4)) - 32;
+      const int u_ls = static_cast<int>(((u_sl2 >> (4 * q)) & 0xFu) | (((u_sh >> (2 * ib)) & 3u) << 4)) - 32;
+      const uint32_t gq0 = *reinterpret_cast<const uint32_t*>(g_blk + 8 + ib * 16 + off);
+      const uint32_t gq1 = *reinterpret_cast<const uint32_t*>(g_blk + 12 + ib * 16 + off);
+      const uint32_t uq0 = *reinterpret_cast<const uint32_t*>(u_blk + 8 + ib * 16 + off);
+      const uint32_t uq1 = *reinterpret_cast<const uint32_t*>(u_blk + 12 + ib * 16 + off);
+      const uint4 e_vec = gguf_cuda::PackIq4NlWordsToBf16x2(gq0, gq1, shift, dg * static_cast<float>(g_ls));
+      const uint4 o_vec = gguf_cuda::PackIq4NlWordsToBf16x2(uq0, uq1, shift, du * static_cast<float>(u_ls));
+      gguf_cuda::MmaBf16(acc, e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vecs[q].x, b_vecs[q].y);
+      gguf_cuda::MmaBf16(acc, e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vecs[q].z, b_vecs[q].w);
+    }
+  } else {
+    static_assert(kGateUpType == kGgmlTypeIQ2_S, "unsupported pipelined FC1 type");
+    const float dg = gguf_cuda::Fp16ToFloatDev(PipeSmemU16(g_blk)) * 0.25f;
+    const float du = gguf_cuda::Fp16ToFloatDev(PipeSmemU16(u_blk)) * 0.25f;
+    const uint32_t g_sc4 = static_cast<uint32_t>(PipeSmemU16(g_blk + 74 + 4 * ip)) |
+                           (static_cast<uint32_t>(PipeSmemU16(g_blk + 76 + 4 * ip)) << 16);
+    const uint32_t u_sc4 = static_cast<uint32_t>(PipeSmemU16(u_blk + 74 + 4 * ip)) |
+                           (static_cast<uint32_t>(PipeSmemU16(u_blk + 76 + 4 * ip)) << 16);
+    // Bits 2t and 2t+1 of qh byte q hold the high index bits of lane t; this shift moves them to bits 8q, 8q+1.
+    const uint32_t g_qh = (static_cast<uint32_t>(PipeSmemU16(g_blk + 66 + 4 * ip)) |
+                           (static_cast<uint32_t>(PipeSmemU16(g_blk + 68 + 4 * ip)) << 16)) >>
+                          (2 * t);
+    const uint32_t u_qh = (static_cast<uint32_t>(PipeSmemU16(u_blk + 66 + 4 * ip)) |
+                           (static_cast<uint32_t>(PipeSmemU16(u_blk + 68 + 4 * ip)) << 16)) >>
+                          (2 * t);
+    const int sc_shift = 4 * (t >> 1);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int ib = ip * 4 + q;
+      const float dbg = dg * PipeHalfPlusNibble((g_sc4 >> (8 * q + sc_shift)) & 0xFu);
+      const float dbu = du * PipeHalfPlusNibble((u_sc4 >> (8 * q + sc_shift)) & 0xFu);
+      const uint32_t g_hi = (q == 0 ? (g_qh << 8) : (g_qh >> (8 * q - 8))) & 0x300u;
+      const uint32_t u_hi = (q == 0 ? (u_qh << 8) : (u_qh >> (8 * q - 8))) & 0x300u;
+      const uint4 e_vec = PipeIq2sGridBf16(s_lut[g_blk[2 + 4 * ib + t] | g_hi], dbg, g_blk[34 + 4 * ib + t]);
+      const uint4 o_vec = PipeIq2sGridBf16(s_lut[u_blk[2 + 4 * ib + t] | u_hi], dbu, u_blk[34 + 4 * ib + t]);
+      gguf_cuda::MmaBf16(acc, e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vecs[q].x, b_vecs[q].y);
+      gguf_cuda::MmaBf16(acc, e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vecs[q].z, b_vecs[q].w);
+    }
+  }
+}
+
+// Shared memory of a pipelined kernel: kBufs buffers of stage_bytes (128-byte aligned), the LUT, one reduction
+// buffer per group, the full and empty barriers and the issued counters.
+struct MoEPackedPipeLayout {
+  int stage_stride;
+  int lut_offset;
+  int red_offset;
+  int bar_offset;
+  int issued_offset;
+  int total;
+};
+
+__host__ __device__ inline MoEPackedPipeLayout MoEPackedPipeSmem(int stage_bytes, int bufs, int lut_bytes) {
+  MoEPackedPipeLayout l{};
+  l.stage_stride = (stage_bytes + 127) & ~127;
+  l.lut_offset = bufs * l.stage_stride;
+  l.red_offset = l.lut_offset + lut_bytes;
+  l.bar_offset = l.red_offset + kMoEPackedPipeGroups * kMoEPackedPipeRedBytes;
+  l.issued_offset = l.bar_offset + 2 * bufs * static_cast<int>(sizeof(uint64_t));
+  l.total = l.issued_offset + bufs * static_cast<int>(sizeof(int));
+  return l;
+}
+
+template <int kGateUpType>
+struct MoEPackedPipeFc1Type {
+  static constexpr bool kIq2s = kGateUpType == onnxruntime::contrib::gguf_quant::kGgmlTypeIQ2_S;
+  // IQ4_XS needs no grid table: its values come from the register-only IQ4_NL lookup.
+  static constexpr bool kIq4xs = kGateUpType == onnxruntime::contrib::gguf_quant::kGgmlTypeIQ4_XS;
+  static constexpr int kBlockBytes = kIq2s ? 82 : (kIq4xs ? 136 : 98);  // bytes of a 256-element super-block
+  static constexpr int kLutBytes = kIq2s ? 1024 * 8 : (kIq4xs ? 0 : 256 * 4 * 4);
+  // sm_120 allows about 99 KB of shared memory per block: four IQ4_XS stages (21,760 B each for K = 2560) fit.
+  static constexpr int kBufs = kIq2s ? 6 : (kIq4xs ? 4 : 5);
+};
+
+constexpr int kMoEPackedPipeFc2Bufs = 8;
+
+// FC1 + SwiGLU. Requires hidden_size % 256 == 0, inter_size % 8 == 0, 16-byte aligned input rows and 16-byte multiples
+// for 8 weight rows and for each expert (checked by LaunchMoEPackedFc1Pipe).
+template <int kGateUpType>
+__global__ __launch_bounds__(kMoEPackedPipeThreads, 1) void MoEPackedFc1PipeKernel(
+    const __nv_bfloat16* __restrict__ input,
+    const uint8_t* __restrict__ gate_weights,
+    const uint8_t* __restrict__ up_weights,
+    const int* __restrict__ sorted_routes,
+    const MoEPackedTile* __restrict__ tiles,
+    const int* __restrict__ d_num_tiles,
+    MoEPackedParams p,
+    __nv_bfloat16* __restrict__ fc1_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  using namespace onnxruntime::contrib::gguf_quant;
+  using Type = MoEPackedPipeFc1Type<kGateUpType>;
+  constexpr int kBufs = Type::kBufs;
+  constexpr int KW = 4;
+  // Without PDL both are no-ops. FC2 reads only FC1's output after its own griddepcontrol.wait.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  const int row_bytes = static_cast<int>(p.gate_row_bytes);
+  const int half_bytes = 8 * row_bytes;
+  const MoEPackedPipeLayout layout = MoEPackedPipeSmem(2 * half_bytes, kBufs, Type::kLutBytes);
+  extern __shared__ __align__(128) uint8_t pipe_smem[];
+  uint64_t* s_lut = reinterpret_cast<uint64_t*>(pipe_smem + layout.lut_offset);
+  uint64_t* full = reinterpret_cast<uint64_t*>(pipe_smem + layout.bar_offset);
+  uint64_t* empty = full + kBufs;
+  volatile int* s_issued = reinterpret_cast<volatile int*>(pipe_smem + layout.issued_offset);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int cpt = p.inter_size >> 3;
+  const int items = __ldg(d_num_tiles) * cpt;
+  const int first = static_cast<int>(blockIdx.x);
+  const int stride = static_cast<int>(gridDim.x);
+  const int local_items = items > first ? (items - 1 - first) / stride + 1 : 0;
+  if (local_items == 0) return;
+  const int64_t expert_bytes = static_cast<int64_t>(p.inter_size) * row_bytes;
+  constexpr int kProducer = 128 * kMoEPackedPipeGroups;
+
+  auto issue = [&](int j) {
+    const int item = first + j * stride;
+    const int buf = j % kBufs;
+    const int tile_idx = item / cpt;
+    const int cb = item - tile_idx * cpt;
+    const int expert = __ldg(&tiles[tile_idx].expert);
+    const int64_t off = static_cast<int64_t>(cb) * half_bytes;
+    uint8_t* dst = pipe_smem + buf * layout.stage_stride;
+    PipeArmAndCopy(&full[buf], dst,
+                   ResidentWeight<&MoEPackedSlotWeights::gate>(p, gate_weights, expert, expert_bytes) + off,
+                   dst + half_bytes,
+                   ResidentWeight<&MoEPackedSlotWeights::up>(p, up_weights, expert, expert_bytes) + off,
+                   static_cast<uint32_t>(half_bytes));
+    s_issued[buf] = j / kBufs + 1;
+  };
+
+  if (tid == kProducer) {
+#pragma unroll
+    for (int b = 0; b < kBufs; ++b) {
+      PipeMbarInit(&full[b]);
+      PipeMbarInit(&empty[b]);
+      s_issued[b] = 0;
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+
+  if (tid >= kProducer) {
+    if (tid == kProducer) {
+      for (int j = 0; j < local_items; ++j) {
+        const int buf = j % kBufs;
+        const int fill = j / kBufs;
+        if (fill > 0) PipeMbarWait(&empty[buf], static_cast<uint32_t>(fill - 1) & 1u);
+        if (j >= kMoEPackedPipeDepth) {
+          const int prev = j - kMoEPackedPipeDepth;
+          PipeMbarWait(&full[prev % kBufs], static_cast<uint32_t>(prev / kBufs) & 1u);
+        }
+        issue(j);
+      }
+    }
+    return;
+  }
+
+  // The LUT is built while the first copies are in flight.
+  if constexpr (Type::kIq2s) {
+    for (int i = tid; i < 1024; i += kProducer) s_lut[i] = PipeIq2sSelectors(__ldg(iq2s_grid + i));
+  } else if constexpr (!Type::kIq4xs) {
+    // Replicated 4x across banks [entry * 4 + lane % 4], as in the WarpKSplit kernel.
+    uint32_t* s_lut32 = reinterpret_cast<uint32_t*>(s_lut);
+    for (int i = tid; i < 256 * 4; i += kProducer) s_lut32[i] = __ldg(iq3xxs_grid + (i >> 2));
+  }
+  PipeConsumersBarrier();
+
+  const int group = tid >> 7;
+  const int warp = (tid >> 5) & 3;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const bool leader = (tid & 127) == 0;
+  float(*s_red)[16][8] = reinterpret_cast<float(*)[16][8]>(pipe_smem + layout.red_offset +
+                                                           group * kMoEPackedPipeRedBytes);
+  for (int j = group; j < local_items; j += kMoEPackedPipeGroups) {
+    const int item = first + j * stride;
+    const int buf = j % kBufs;
+    const int fill = j / kBufs;
+    const int tile_idx = item / cpt;
+    const int ch_base = (item - tile_idx * cpt) * 8;
+    const MoEPackedTile tile = tiles[tile_idx];
+    const bool x_valid = g < tile.count;
+    const int x_route = x_valid ? __ldg(&sorted_routes[tile.start_route + g]) : 0;
+    const __nv_bfloat16* x_row = input + static_cast<int64_t>(x_route / p.k) * p.hidden_size;
+    const uint8_t* stage_gate = pipe_smem + buf * layout.stage_stride + g * row_bytes;
+    const uint8_t* stage_up = stage_gate + half_bytes;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    while (s_issued[buf] <= fill) {
+    }
+    PipeMbarWait(&full[buf], static_cast<uint32_t>(fill) & 1u);
+    for (int half_idx = warp; half_idx < (p.hidden_size >> 7); half_idx += KW) {
+      uint4 b_vecs[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        b_vecs[q] = x_valid ? __ldg(reinterpret_cast<const uint4*>(x_row + half_idx * 128 + q * 32 + t * 8))
+                            : make_uint4(0u, 0u, 0u, 0u);
+      }
+      const int blk = (half_idx >> 1) * Type::kBlockBytes;
+      PipeFc1Half<kGateUpType>(stage_gate + blk, stage_up + blk, half_idx & 1, t, s_lut, b_vecs, acc);
+    }
+    s_red[warp][g][2 * t + 0] = acc[0];
+    s_red[warp][g][2 * t + 1] = acc[1];
+    s_red[warp][g + 8][2 * t + 0] = acc[2];
+    s_red[warp][g + 8][2 * t + 1] = acc[3];
+    PipeGroupBarrier(group + 1);
+    if (leader) PipeMbarArrive(&empty[buf]);
+    const int gtid = tid & 127;
+    const int col = gtid >> 3;
+    const int ch = gtid & 7;
+    if (gtid < 64 && col < tile.count && ch_base + ch < p.inter_size) {
+      float g_raw = 0.0f;
+      float u_raw = 0.0f;
+#pragma unroll
+      for (int w = 0; w < KW; ++w) {
+        g_raw += s_red[w][ch][col];
+        u_raw += s_red[w][ch + 8][col];
+      }
+      const float g_val = __bfloat162float(__float2bfloat16_rn(g_raw));
+      const float u_val = __bfloat162float(__float2bfloat16_rn(u_raw));
+      const float swiglu = u_val * (g_val / (1.0f + expf(-g_val)));
+      const int route = __ldg(&sorted_routes[tile.start_route + col]);
+      fc1_out[static_cast<int64_t>(route) * p.inter_size + ch_base + ch] = __float2bfloat16_rn(swiglu);
+    }
+    PipeGroupBarrier(group + 1);
+  }
+#endif
+}
+
+__device__ __forceinline__ uint4 PipeIq4NlWordsBf16(uint32_t q0, uint32_t q1, int shift, float d, const float* s_kv) {
+  float out[8];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    out[j] = d * s_kv[(q0 >> (8 * j + shift)) & 0xFu];
+    out[j + 4] = d * s_kv[(q1 >> (8 * j + shift)) & 0xFu];
+  }
+  return gguf_cuda::PackFloat8ToBf16x2(out);
+}
+
+// DecodeIq4NlPair64AlignedBf16x2 from shared memory, with the code values read from an exact FP32 table.
+__device__ __forceinline__ void PipeIq4NlPair(const uint8_t* pair_ptr, int t, const float* s_kv, uint4& out0,
+                                              uint4& out1) {
+  const auto* p32 = reinterpret_cast<const uint32_t*>(pair_ptr);
+  const int shift = (t >> 1) * 4;
+  const int off = (t & 1) * 2;
+  const uint32_t w0 = p32[0];
+  const float d0 = gguf_cuda::Fp16ToFloatDev(static_cast<uint16_t>(w0 & 0xFFFFu));
+  const uint32_t a0 = (off == 0) ? w0 : p32[2];
+  const uint32_t b0 = p32[off + 1];
+  const uint32_t c0 = p32[off + 2];
+  out0 = PipeIq4NlWordsBf16(__funnelshift_r(a0, b0, 16), __funnelshift_r(b0, c0, 16), shift, d0, s_kv);
+  const float d1 = gguf_cuda::Fp16ToFloatDev(static_cast<uint16_t>(p32[4] >> 16));
+  out1 = PipeIq4NlWordsBf16(p32[5 + off], p32[6 + off], shift, d1, s_kv);
+}
+
+// FC2 for IQ4_NL down weights. Requires inter_size % 64 == 0, hidden_size % 16 == 0 and down_row_bytes % 4 == 0
+// (checked by LaunchMoEPackedFc2Pipe). Launched with PDL after FC1: the weights do not depend on FC1, so the producer
+// streams them right away, and the consumers wait for FC1 before reading its output.
+__global__ __launch_bounds__(kMoEPackedPipeThreads, 1) void MoEPackedFc2PipeKernel(
+    const __nv_bfloat16* __restrict__ fc1_out,
+    const uint8_t* __restrict__ down_weights,
+    const int* __restrict__ sorted_routes,
+    const MoEPackedTile* __restrict__ tiles,
+    const int* __restrict__ d_num_tiles,
+    MoEPackedParams p,
+    __nv_bfloat16* __restrict__ fc2_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  using namespace onnxruntime::contrib::gguf_quant;
+  constexpr int kBufs = kMoEPackedPipeFc2Bufs;
+  constexpr int KW = 4;
+  const int row_bytes = static_cast<int>(p.down_row_bytes);
+  const int stage_bytes = 16 * row_bytes;
+  const MoEPackedPipeLayout layout = MoEPackedPipeSmem(stage_bytes, kBufs, 16 * static_cast<int>(sizeof(float)));
+  extern __shared__ __align__(128) uint8_t pipe_smem[];
+  float* s_kv = reinterpret_cast<float*>(pipe_smem + layout.lut_offset);
+  uint64_t* full = reinterpret_cast<uint64_t*>(pipe_smem + layout.bar_offset);
+  uint64_t* empty = full + kBufs;
+  volatile int* s_issued = reinterpret_cast<volatile int*>(pipe_smem + layout.issued_offset);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int cpt = p.hidden_size >> 4;
+  // Written before FC1 started, so it may be read before griddepcontrol.wait.
+  const int items = __ldg(d_num_tiles) * cpt;
+  const int first = static_cast<int>(blockIdx.x);
+  const int stride = static_cast<int>(gridDim.x);
+  const int local_items = items > first ? (items - 1 - first) / stride + 1 : 0;
+  if (local_items == 0) return;
+  const int64_t expert_bytes = static_cast<int64_t>(p.hidden_size) * row_bytes;
+  constexpr int kProducer = 128 * kMoEPackedPipeGroups;
+
+  if (tid == kProducer) {
+#pragma unroll
+    for (int b = 0; b < kBufs; ++b) {
+      PipeMbarInit(&full[b]);
+      PipeMbarInit(&empty[b]);
+      s_issued[b] = 0;
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  if (tid < 16) s_kv[tid] = static_cast<float>(kvalues_iq4nl[tid]);
+  __syncthreads();
+
+  if (tid >= kProducer) {
+    if (tid == kProducer) {
+      for (int j = 0; j < local_items; ++j) {
+        const int item = first + j * stride;
+        const int buf = j % kBufs;
+        const int fill = j / kBufs;
+        if (fill > 0) PipeMbarWait(&empty[buf], static_cast<uint32_t>(fill - 1) & 1u);
+        if (j >= kMoEPackedPipeDepth) {
+          const int prev = j - kMoEPackedPipeDepth;
+          PipeMbarWait(&full[prev % kBufs], static_cast<uint32_t>(prev / kBufs) & 1u);
+        }
+        const int tile_idx = item / cpt;
+        const int cb = item - tile_idx * cpt;
+        const int expert = __ldg(&tiles[tile_idx].expert);
+        PipeArmAndCopy(&full[buf], pipe_smem + buf * layout.stage_stride,
+                       ResidentWeight<&MoEPackedSlotWeights::down>(p, down_weights, expert, expert_bytes) +
+                           static_cast<int64_t>(cb) * stage_bytes,
+                       nullptr, nullptr, static_cast<uint32_t>(stage_bytes));
+        s_issued[buf] = fill + 1;
+      }
+    }
+    return;
+  }
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+
+  const int group = tid >> 7;
+  const int warp = (tid >> 5) & 3;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const bool leader = (tid & 127) == 0;
+  float(*s_red)[16][8] = reinterpret_cast<float(*)[16][8]>(pipe_smem + layout.red_offset +
+                                                           group * kMoEPackedPipeRedBytes);
+  for (int j = group; j < local_items; j += kMoEPackedPipeGroups) {
+    const int item = first + j * stride;
+    const int buf = j % kBufs;
+    const int fill = j / kBufs;
+    const int tile_idx = item / cpt;
+    const int ch_base = (item - tile_idx * cpt) * 16;
+    const MoEPackedTile tile = tiles[tile_idx];
+    const bool route_valid = g < tile.count;
+    const int my_route = route_valid ? __ldg(&sorted_routes[tile.start_route + g]) : 0;
+    const __nv_bfloat16* fc1_row = fc1_out + static_cast<int64_t>(my_route) * p.inter_size;
+    const uint8_t* lo_row = pipe_smem + buf * layout.stage_stride + 2 * g * row_bytes;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    while (s_issued[buf] <= fill) {
+    }
+    PipeMbarWait(&full[buf], static_cast<uint32_t>(fill) & 1u);
+    for (int pair_idx = warp; pair_idx < (p.inter_size >> 6); pair_idx += KW) {
+      const uint4 b_vec0 = route_valid ? __ldg(reinterpret_cast<const uint4*>(fc1_row + pair_idx * 64 + t * 8))
+                                       : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 b_vec1 = route_valid ? __ldg(reinterpret_cast<const uint4*>(fc1_row + pair_idx * 64 + 32 + t * 8))
+                                       : make_uint4(0u, 0u, 0u, 0u);
+      uint4 e0, e1, o0, o1;
+      PipeIq4NlPair(lo_row + pair_idx * 36, t, s_kv, e0, e1);
+      PipeIq4NlPair(lo_row + row_bytes + pair_idx * 36, t, s_kv, o0, o1);
+      gguf_cuda::MmaBf16(acc, e0.x, o0.x, e0.y, o0.y, b_vec0.x, b_vec0.y);
+      gguf_cuda::MmaBf16(acc, e0.z, o0.z, e0.w, o0.w, b_vec0.z, b_vec0.w);
+      gguf_cuda::MmaBf16(acc, e1.x, o1.x, e1.y, o1.y, b_vec1.x, b_vec1.y);
+      gguf_cuda::MmaBf16(acc, e1.z, o1.z, e1.w, o1.w, b_vec1.z, b_vec1.w);
+    }
+    s_red[warp][2 * g + 0][2 * t + 0] = acc[0];
+    s_red[warp][2 * g + 0][2 * t + 1] = acc[1];
+    s_red[warp][2 * g + 1][2 * t + 0] = acc[2];
+    s_red[warp][2 * g + 1][2 * t + 1] = acc[3];
+    PipeGroupBarrier(group + 1);
+    if (leader) PipeMbarArrive(&empty[buf]);
+    const int gtid = tid & 127;
+    const int pair_c = gtid >> 3;
+    const int r_slot = gtid & 7;
+    if (gtid < 64 && r_slot < tile.count) {
+      float v0 = 0.0f, v1 = 0.0f;
+#pragma unroll
+      for (int w = 0; w < KW; ++w) {
+        v0 += s_red[w][2 * pair_c + 0][r_slot];
+        v1 += s_red[w][2 * pair_c + 1][r_slot];
+      }
+      const int route = __ldg(&sorted_routes[tile.start_route + r_slot]);
+      *reinterpret_cast<__nv_bfloat162*>(fc2_out + static_cast<int64_t>(route) * p.hidden_size + ch_base +
+                                         2 * pair_c) = __floats2bfloat162_rn(v0, v1);
+    }
+    PipeGroupBarrier(group + 1);
+  }
+#endif
+}
+
 // SIMT fallback for FP16 and BF16 builds without Tensor Core bodies.
 template <typename CudaT, bool kUseShared>
 __global__ __launch_bounds__(256) void MoEPackedFc1SwiGLUSimtKernel(
@@ -1210,9 +2061,10 @@ __global__ __launch_bounds__(256) void MoEPackedFc1SwiGLUSimtKernel(
   const int j_out = static_cast<int>(blockIdx.x) * 8 + warp;
   if (j_out >= p.inter_size) return;
 
-  const int64_t exp_row_idx = static_cast<int64_t>(expert) * p.inter_size + j_out;
-  const uint8_t* gate_row_ptr = gate_weights + exp_row_idx * p.gate_row_bytes;
-  const uint8_t* up_row_ptr = up_weights + exp_row_idx * p.up_row_bytes;
+  const uint8_t* gate_row_ptr = ResidentWeight<&MoEPackedSlotWeights::gate>(
+      p, gate_weights, expert, p.inter_size * p.gate_row_bytes) + j_out * p.gate_row_bytes;
+  const uint8_t* up_row_ptr = ResidentWeight<&MoEPackedSlotWeights::up>(
+      p, up_weights, expert, p.inter_size * p.up_row_bytes) + j_out * p.up_row_bytes;
 
   float gate_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   float up_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1309,8 +2161,8 @@ __global__ __launch_bounds__(256) void MoEPackedFc2SimtKernel(
   const int n_out = static_cast<int>(blockIdx.x) * 8 + warp;
   if (n_out >= p.hidden_size) return;
 
-  const int64_t exp_row_idx = static_cast<int64_t>(expert) * p.hidden_size + n_out;
-  const uint8_t* down_row_ptr = down_weights + exp_row_idx * p.down_row_bytes;
+  const uint8_t* down_row_ptr = ResidentWeight<&MoEPackedSlotWeights::down>(
+      p, down_weights, expert, p.hidden_size * p.down_row_bytes) + n_out * p.down_row_bytes;
 
   float down_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
@@ -1438,7 +2290,9 @@ void LaunchMoEPackedFc1DecodeBf16TcDispatch(
     const MoEPackedTile* tiles,
     const int* d_num_tiles,
     const MoEPackedParams& params,
-    __nv_bfloat16* fc1_out) {
+    __nv_bfloat16* fc1_out,
+    const uint8_t* const* uva_gate_ptrs = nullptr,
+    const uint8_t* const* uva_up_ptrs = nullptr) {
   using namespace onnxruntime::contrib::gguf_quant;
   constexpr int KW = 4;
   constexpr int MT = 2;
@@ -1447,46 +2301,46 @@ void LaunchMoEPackedFc1DecodeBf16TcDispatch(
     switch (params.gate_type) {
       case kGgmlTypeIQ2_XXS:
         MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_XXS><<<grid, kBlock, 0, stream>>>(
-            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
         return;
       case kGgmlTypeIQ2_XS:
         MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_XS><<<grid, kBlock, 0, stream>>>(
-            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
         return;
       case kGgmlTypeIQ2_S:
         MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_S><<<grid, kBlock, 0, stream>>>(
-            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
         return;
       case kGgmlTypeIQ3_XXS:
         MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ3_XXS><<<grid, kBlock, 0, stream>>>(
-            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
         return;
       case kGgmlTypeIQ4_XS:
         MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ4_XS><<<grid, kBlock, 0, stream>>>(
-            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
         return;
       case kGgmlTypeIQ4_NL:
         MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ4_NL><<<grid, kBlock, 0, stream>>>(
-            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
         return;
       case kGgmlTypeQ2_0:
         MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, kGgmlTypeQ2_0><<<grid, kBlock, 0, stream>>>(
-            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
         return;
       case kGgmlTypeQ5_0:
         MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, kGgmlTypeQ5_0><<<grid, kBlock, 0, stream>>>(
-            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
         return;
       case kGgmlTypeQ8_0:
         MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0><<<grid, kBlock, 0, stream>>>(
-            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
         return;
       default:
         break;
     }
   }
   MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, -1><<<grid, kBlock, 0, stream>>>(
-      input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+      input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
 }
 
 template <int kMaxSubTiles>
@@ -1559,49 +2413,50 @@ void LaunchMoEPackedFc2Bf16TcDispatch(
     const MoEPackedTile* tiles,
     const int* d_num_tiles,
     const MoEPackedParams& params,
-    __nv_bfloat16* fc2_out) {
+    __nv_bfloat16* fc2_out,
+    const uint8_t* const* uva_down_ptrs = nullptr) {
   using namespace onnxruntime::contrib::gguf_quant;
   constexpr unsigned int kBlock = (kMaxSubTiles == 1) ? 128u : 256u;
   switch (params.down_type) {
     case kGgmlTypeQ2_0:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, kGgmlTypeQ2_0><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
     case kGgmlTypeIQ4_NL:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, kGgmlTypeIQ4_NL><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
     case kGgmlTypeQ5_0:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, kGgmlTypeQ5_0><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
     case kGgmlTypeIQ2_XXS:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, kGgmlTypeIQ2_XXS><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
     case kGgmlTypeIQ2_XS:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, kGgmlTypeIQ2_XS><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
     case kGgmlTypeIQ2_S:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, kGgmlTypeIQ2_S><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
     case kGgmlTypeIQ3_XXS:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, kGgmlTypeIQ3_XXS><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
     case kGgmlTypeIQ4_XS:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, kGgmlTypeIQ4_XS><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
     case kGgmlTypeQ8_0:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, kGgmlTypeQ8_0><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
     default:
       MoEPackedFc2Bf16TcKernel<kMaxSubTiles, -1><<<grid, kBlock, 0, stream>>>(
-          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
       return;
   }
 }
@@ -1874,6 +2729,184 @@ __global__ __launch_bounds__(256, 2) void MoEPackedReluIq2PrefillTcKernel(
   }
 }
 
+void LaunchMoEPackedFc2DecodeBf16TcDispatch(
+    cudaStream_t stream,
+    dim3 grid,
+    const __nv_bfloat16* fc1_out,
+    const uint8_t* down_weights,
+    const int* sorted_routes,
+    const MoEPackedTile* tiles,
+    const int* d_num_tiles,
+    const MoEPackedParams& params,
+    __nv_bfloat16* fc2_out,
+    const uint8_t* const* uva_down_ptrs = nullptr) {
+  using namespace onnxruntime::contrib::gguf_quant;
+  constexpr int KW = 4;
+  constexpr int MT = 2;
+  constexpr unsigned int kBlock = KW * 32;
+  switch (params.down_type) {
+    case kGgmlTypeQ2_0:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, kGgmlTypeQ2_0><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+    case kGgmlTypeIQ4_NL:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ4_NL><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+    case kGgmlTypeQ5_0:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, kGgmlTypeQ5_0><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+    case kGgmlTypeIQ2_XXS:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_XXS><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+    case kGgmlTypeIQ2_XS:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_XS><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+    case kGgmlTypeIQ2_S:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ2_S><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+    case kGgmlTypeIQ3_XXS:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ3_XXS><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+    case kGgmlTypeIQ4_XS:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, kGgmlTypeIQ4_XS><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+    case kGgmlTypeQ8_0:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+    default:
+      MoEPackedFc2DecodeWarpKSplitKernel<KW, MT, -1><<<grid, kBlock, 0, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
+      return;
+  }
+}
+
+struct MoEPackedPipeDevice {
+  bool available{false};
+  int sms{0};
+  int max_smem{0};
+};
+
+// The pipelined kernels need sm_90+ instructions (bulk copies, mbarrier parity waits, griddepcontrol); a kernel image
+// JIT-compiled from older PTX would contain empty bodies.
+MoEPackedPipeDevice GetMoEPackedPipeDevice() {
+  static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_DECODE_PIPE", 1) != 0;
+  static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
+  MoEPackedPipeDevice dev{};
+  if (!enabled || !sm90_images.Get([](int device) {
+        return onnxruntime::cuda::DeviceRunsSm90Kernels(
+            device, MoEPackedFc2PipeKernel, MoEPackedFc1PipeKernel<gguf_quant::kGgmlTypeIQ2_S>,
+            MoEPackedFc1PipeKernel<gguf_quant::kGgmlTypeIQ3_XXS>);
+      })) {
+    return dev;
+  }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&dev.sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&dev.max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return MoEPackedPipeDevice{};
+  }
+  dev.available = dev.sms > 0;
+  return dev;
+}
+
+template <typename Kernel>
+bool PrepareMoEPackedPipeKernel(Kernel kernel, const MoEPackedPipeDevice& dev, int smem) {
+  if (smem > dev.max_smem) return false;
+  return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess;
+}
+
+// MoEPackedFc1PipeKernel for the resident tiles of the offload decode; returns false (launching nothing) when the
+// shapes, types or alignment do not fit it.
+bool LaunchMoEPackedFc1Pipe(cudaStream_t stream, const __nv_bfloat16* input, const uint8_t* gate_bank,
+                            const uint8_t* up_bank, const int* sorted_routes, const MoEPackedTile* tiles,
+                            const int* d_num_tiles, const MoEPackedParams& params, __nv_bfloat16* fc1_out) {
+  using namespace onnxruntime::contrib::gguf_quant;
+  const bool iq2s = params.gate_type == kGgmlTypeIQ2_S;
+  const bool iq4xs = params.gate_type == kGgmlTypeIQ4_XS;
+  const int block_bytes = iq2s ? 82 : (iq4xs ? 136 : 98);
+  if ((!iq2s && !iq4xs && params.gate_type != kGgmlTypeIQ3_XXS) || params.up_type != params.gate_type ||
+      params.up_row_bytes != params.gate_row_bytes || params.hidden_size % 256 != 0 || params.inter_size % 8 != 0 ||
+      params.gate_row_bytes != static_cast<int64_t>(params.hidden_size / 256) * block_bytes ||
+      (8 * params.gate_row_bytes) % 16 != 0 ||
+      (((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(gate_bank) |
+         reinterpret_cast<uintptr_t>(up_bank)) & 15u) != 0)) {
+    return false;
+  }
+  // Every expert slot, including borrowed ones, starts at a bank base plus a multiple of the expert size.
+  const int64_t expert_bytes = static_cast<int64_t>(params.inter_size) * params.gate_row_bytes;
+  if (expert_bytes % 16 != 0) return false;
+  const MoEPackedPipeDevice dev = GetMoEPackedPipeDevice();
+  if (!dev.available) return false;
+  const int stage_bytes = static_cast<int>(16 * params.gate_row_bytes);
+  if (iq2s) {
+    using Type = MoEPackedPipeFc1Type<kGgmlTypeIQ2_S>;
+    const int smem = MoEPackedPipeSmem(stage_bytes, Type::kBufs, Type::kLutBytes).total;
+    if (!PrepareMoEPackedPipeKernel(MoEPackedFc1PipeKernel<kGgmlTypeIQ2_S>, dev, smem)) return false;
+    MoEPackedFc1PipeKernel<kGgmlTypeIQ2_S><<<dev.sms, kMoEPackedPipeThreads, smem, stream>>>(
+        input, gate_bank, up_bank, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+  } else if (iq4xs) {
+    using Type = MoEPackedPipeFc1Type<kGgmlTypeIQ4_XS>;
+    const int smem = MoEPackedPipeSmem(stage_bytes, Type::kBufs, Type::kLutBytes).total;
+    if (!PrepareMoEPackedPipeKernel(MoEPackedFc1PipeKernel<kGgmlTypeIQ4_XS>, dev, smem)) return false;
+    MoEPackedFc1PipeKernel<kGgmlTypeIQ4_XS><<<dev.sms, kMoEPackedPipeThreads, smem, stream>>>(
+        input, gate_bank, up_bank, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+  } else {
+    using Type = MoEPackedPipeFc1Type<kGgmlTypeIQ3_XXS>;
+    const int smem = MoEPackedPipeSmem(stage_bytes, Type::kBufs, Type::kLutBytes).total;
+    if (!PrepareMoEPackedPipeKernel(MoEPackedFc1PipeKernel<kGgmlTypeIQ3_XXS>, dev, smem)) return false;
+    MoEPackedFc1PipeKernel<kGgmlTypeIQ3_XXS><<<dev.sms, kMoEPackedPipeThreads, smem, stream>>>(
+        input, gate_bank, up_bank, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+  }
+  return true;
+}
+
+// MoEPackedFc2PipeKernel for IQ4_NL down weights, launched with PDL after FC1 when the driver accepts it.
+bool LaunchMoEPackedFc2Pipe(cudaStream_t stream, const __nv_bfloat16* fc1_out, const uint8_t* down_bank,
+                            const int* sorted_routes, const MoEPackedTile* tiles, const int* d_num_tiles,
+                            const MoEPackedParams& params, __nv_bfloat16* fc2_out) {
+  using namespace onnxruntime::contrib::gguf_quant;
+  if (params.down_type != kGgmlTypeIQ4_NL || params.inter_size % 64 != 0 || params.hidden_size % 16 != 0 ||
+      params.down_row_bytes != static_cast<int64_t>(params.inter_size / 32) * 18 ||
+      (((reinterpret_cast<uintptr_t>(fc1_out) | reinterpret_cast<uintptr_t>(down_bank)) & 15u) != 0) ||
+      (static_cast<int64_t>(params.hidden_size) * params.down_row_bytes) % 16 != 0) {
+    return false;
+  }
+  const MoEPackedPipeDevice dev = GetMoEPackedPipeDevice();
+  if (!dev.available) return false;
+  const int smem = MoEPackedPipeSmem(static_cast<int>(16 * params.down_row_bytes), kMoEPackedPipeFc2Bufs,
+                                     16 * static_cast<int>(sizeof(float)))
+                       .total;
+  if (!PrepareMoEPackedPipeKernel(MoEPackedFc2PipeKernel, dev, smem)) return false;
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(static_cast<unsigned int>(dev.sms));
+  config.blockDim = dim3(kMoEPackedPipeThreads);
+  config.dynamicSmemBytes = static_cast<size_t>(smem);
+  config.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attr;
+  config.numAttrs = 1;
+  if (cudaLaunchKernelEx(&config, MoEPackedFc2PipeKernel, fc1_out, down_bank, sorted_routes, tiles, d_num_tiles,
+                         params, fc2_out) == cudaSuccess) {
+    return true;
+  }
+  // An older driver can reject the programmatic serialization attribute; a plain launch is always correct.
+  static_cast<void>(cudaGetLastError());
+  MoEPackedFc2PipeKernel<<<dev.sms, kMoEPackedPipeThreads, smem, stream>>>(fc1_out, down_bank, sorted_routes, tiles,
+                                                                           d_num_tiles, params, fc2_out);
+  return true;
+}
+
 template <typename CudaT>
 Status DispatchMoEPackedCuda(
     cudaStream_t stream,
@@ -2061,16 +3094,16 @@ Status DispatchMoEPackedCuda(
         }
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-        // 4. Tensor-Core FC2 (128 hidden_size channels/CTA in prefill, 64 hidden_size channels/CTA in decode)
+        // 4. Tensor-Core FC2 (128 hidden_size channels/CTA in prefill, 32 hidden_size channels/CTA in decode)
         if (use_prefill_tiles) {
           const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 127) / 128),
                               static_cast<unsigned int>(launch_tiles));
           LaunchMoEPackedFc2Bf16TcDispatch<4>(
               stream, fc2_grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
         } else {
-          const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 63) / 64),
+          const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 31) / 32),
                               static_cast<unsigned int>(launch_tiles));
-          LaunchMoEPackedFc2Bf16TcDispatch<1>(
+          LaunchMoEPackedFc2DecodeBf16TcDispatch(
               stream, fc2_grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
         }
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
@@ -2118,7 +3151,41 @@ Status DispatchMoEPackedCuda(
   return CUDA_CALL(cudaGetLastError());
 }
 
-template <int kTileRoutes, typename CudaT>
+// Workspace slot (in the 256-byte padding of the cold-count slot) with a bit per decode row that has a cold route; the
+// other rows' CPU partial sums are zero, so the finalize does not read them over PCIe.
+__device__ __forceinline__ int* MoEPackedColdRowsSlot(int* d_cold_count) { return d_cold_count + 48; }
+__device__ __forceinline__ const int* MoEPackedColdRowsSlot(const int* d_cold_count) { return d_cold_count + 48; }
+
+// Copies the first `rows` rows of `input` into the pinned host buffer the CPU experts read, with `threads` threads
+// numbered `t0`, then (with `fence`) fences so the copy is visible to the host before any later doorbell write.
+template <typename CudaT>
+__device__ __forceinline__ void MoEPackedCopyInputToHost(const CudaT* __restrict__ input, MoEPackedDecodePinned* pinned,
+                                                         int rows, int hidden_size, int t0, int threads,
+                                                         bool fence = true) {
+  const int total_elems = rows * hidden_size;
+  const uint16_t* src_u16 = reinterpret_cast<const uint16_t*>(input);
+  // I/O-bound inputs may only be element-aligned.
+  if ((total_elems & 7) == 0 && (reinterpret_cast<uintptr_t>(input) & 15u) == 0) {
+    const int total_u4 = total_elems >> 3;
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_u16);
+    uint4* dst_u4 = reinterpret_cast<uint4*>(pinned->host_input);
+    for (int idx = t0; idx < total_u4; idx += threads) {
+      dst_u4[idx] = src_u4[idx];
+    }
+  } else {
+    for (int idx = t0; idx < total_elems; idx += threads) {
+      pinned->host_input[idx] = src_u16[idx];
+    }
+  }
+  if (fence) __threadfence_system();
+}
+
+// Routes the decode rows: resident experts (tiles for the GPU), PCIe UVA experts (tiles read over the bus) and cold
+// experts (a list for the CPU experts), then rings the CPU doorbell. The doorbell is rung as soon as the cold list
+// and the input rows are in pinned memory; the GPU tiles are built after it, while the CPU experts already run.
+// With kFusedTopK the kernel also computes the softmax + top-10 over the 512 router logits (one warp per active row,
+// the same arithmetic as MoEPackedSoftmaxTopK512Kernel) while the other warps copy the input rows to the host.
+template <int kTileRoutes, typename CudaT, bool kFusedTopK = false>
 __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKernel(
     const CudaT* __restrict__ input,
     float* __restrict__ topk_scales,
@@ -2136,39 +3203,121 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
     int* __restrict__ d_num_tiles,
     int* __restrict__ d_seq_counter,
     int* __restrict__ d_cold_count,
-    MoEPackedDecodePinned* __restrict__ pinned) {
+    MoEPackedDecodePinned* __restrict__ pinned,
+    const uint8_t* const* __restrict__ d_uva_gate_ptrs,
+    const uint8_t* const* __restrict__ d_uva_up_ptrs,
+    const uint8_t* const* __restrict__ d_uva_down_ptrs,
+    int uva_share_256,
+    int* __restrict__ uva_sorted_routes,
+    MoEPackedTile* __restrict__ uva_tiles,
+    int* __restrict__ d_uva_num_tiles,
+    int active_rows,
+    const int64_t* __restrict__ d_active_rows = nullptr,
+    const CudaT* __restrict__ router_logits = nullptr,
+    bool normalize_scales = true) {
+  __shared__ int s_exp_counts[kMoEPackedMaxExperts];
   __shared__ int s_counts[kMoEPackedMaxExperts];
   __shared__ int s_cursor[kMoEPackedMaxExperts];
+  __shared__ int s_uva_cursor[kMoEPackedMaxExperts];
+  __shared__ uint8_t s_exp_mode[kMoEPackedMaxExperts];
+  __shared__ int s_slot[kMoEPackedMaxExperts];
+  __shared__ int s_route_e[kMoEPackedMaxDecodeRoutes];
+  __shared__ float s_route_sc[kMoEPackedMaxDecodeRoutes];
   __shared__ int s_warp_routes[16];
   __shared__ int s_warp_tiles[16];
   __shared__ int s_cold_count;
+  __shared__ int s_cold_rows;
+  __shared__ int s_total_uva_cands;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int total_routes = num_rows * k;
 
+  s_exp_counts[tid] = 0;
   s_counts[tid] = 0;
+  s_exp_mode[tid] = 0;
   if (tid == 0) {
     s_cold_count = 0;
+    s_cold_rows = 0;
+    s_total_uva_cands = 0;
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // Launched with programmatic dependent launch behind the router, which triggers at its start: this CTA becomes
+  // resident during the router and reads nothing before it finishes. It never triggers early itself, because FC1/FC2
+  // rely on the tiles being complete when FC1 starts.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  int dyn_active = active_rows;
+  if (d_active_rows != nullptr) {
+    const int64_t raw_cap = *d_active_rows;
+    if (raw_cap > 0 && raw_cap < num_rows) {
+      dyn_active = (dyn_active > 0 && dyn_active < static_cast<int>(raw_cap))
+                       ? dyn_active
+                       : static_cast<int>(raw_cap);
+    }
+  }
+  const int eff_rows = (dyn_active > 0 && dyn_active < num_rows) ? dyn_active : num_rows;
+  const int active_routes = eff_rows * k;
+
+  // Rows past eff_rows are never routed, so only the active rows need their top-k. The routes and expert_to_slot are
+  // also kept in shared memory, so the route passes below make no global round trips.
+  bool input_copied = false;
+  if constexpr (kFusedTopK) {
+    if (warp < eff_rows) {
+      MoEPackedSoftmaxTopK512Warp(router_logits, topk_scales, topk_indices, warp, lane, k, normalize_scales,
+                                  s_route_sc, s_route_e);
+    } else {
+      // The slot table is read while the host writes are in flight, before the fence that waits for them.
+      const int t0 = tid - eff_rows * 32;
+      const int threads = 512 - eff_rows * 32;
+      MoEPackedCopyInputToHost(input, pinned, eff_rows, hidden_size, t0, threads, false);
+      for (int e = t0; e < num_experts; e += threads) s_slot[e] = expert_to_slot[e];
+      __threadfence_system();
+    }
+    input_copied = eff_rows < 16;
+    if (!input_copied && tid < num_experts) s_slot[tid] = expert_to_slot[tid];
+  } else {
+    if (tid < num_experts) s_slot[tid] = expert_to_slot[tid];
+    for (int r = tid; r < active_routes && r < kMoEPackedMaxDecodeRoutes; r += 512) {
+      s_route_e[r] = topk_indices[r];
+      s_route_sc[r] = topk_scales[r];
+    }
   }
   __syncthreads();
 
+  // Without PCIe UVA experts a route is cold exactly when its expert has no resident slot, so this one pass also
+  // builds the cold list for the doorbell; the per-expert modes for the GPU tiles are set after the doorbell.
+  const bool uva_routes = uva_share_256 > 0;
   for (int r = tid; r < total_routes; r += 512) {
+    const bool cached = r < kMoEPackedMaxDecodeRoutes;
+    if (r >= active_routes) {
+      topk_scales[r] = 0.0f;
+      topk_indices[r] = -1;
+      if (cached) {
+        pinned->all_topk_experts[r] = -1;
+        s_route_e[r] = -1;
+        s_route_sc[r] = 0.0f;
+      }
+      continue;
+    }
     const int rank = r % k;
-    int e = topk_indices[r];
-    float sc = topk_scales[r];
-    const int slot = (static_cast<unsigned int>(e) < static_cast<unsigned int>(num_experts)) ? expert_to_slot[e] : -1;
+    int e = cached ? s_route_e[r] : topk_indices[r];
+    float sc = cached ? s_route_sc[r] : topk_scales[r];
+    const int slot = (static_cast<unsigned int>(e) < static_cast<unsigned int>(num_experts)) ? s_slot[e] : -1;
     if (min_expert_weight > 0.0f && rank > 0 && sc < min_expert_weight && (!skip_tail_cold_only || slot < 0)) {
       sc = 0.0f;
       e = -1;
       topk_scales[r] = 0.0f;
       topk_indices[r] = -1;
     }
-    if (e >= 0 && sc > 0.0f) {
-      if (slot >= 0 && slot < resident_slots) {
-        atomicAdd(&s_counts[slot], 1);
-      } else {
+    if (cached) {
+      pinned->all_topk_experts[r] = (sc > 0.0f) ? e : -1;
+    }
+    if (e >= 0 && e < num_experts && sc > 0.0f) {
+      atomicAdd(&s_exp_counts[e], 1);
+      if (!uva_routes && !(slot >= 0 && slot < resident_slots)) {
         topk_scales[r] = 0.0f;
         const int c_idx = atomicAdd(&s_cold_count, 1);
         if (c_idx < kMoEPackedMaxDecodeRoutes) {
@@ -2176,11 +3325,108 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
           pinned->cold_experts[c_idx] = e;
           pinned->cold_scales[c_idx] = sc;
         }
+        atomicOr(&s_cold_rows, 1 << (r / k));
+        sc = 0.0f;
       }
+    }
+    if (cached) {
+      s_route_e[r] = e;
+      s_route_sc[r] = sc;
     }
   }
   __syncthreads();
 
+  const int e_cnt = (tid < num_experts) ? s_exp_counts[tid] : 0;
+  if (uva_routes) {
+    const int my_slot = (e_cnt > 0) ? s_slot[tid] : -1;
+    const bool is_vram = (e_cnt > 0 && my_slot >= 0 && my_slot < resident_slots);
+    const bool is_miss = (e_cnt > 0 && !is_vram);
+    const bool can_uva = is_miss && (d_uva_gate_ptrs != nullptr) && (d_uva_gate_ptrs[tid] != nullptr) &&
+                         (d_uva_up_ptrs != nullptr) && (d_uva_up_ptrs[tid] != nullptr) &&
+                         (d_uva_down_ptrs != nullptr) && (d_uva_down_ptrs[tid] != nullptr);
+    if (is_vram) {
+      s_counts[my_slot] = e_cnt;
+      s_exp_mode[tid] = 1;
+    }
+    const int total_miss_distinct = __syncthreads_count(is_miss);
+    int u_scan = can_uva ? 1 : 0;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int u_up = __shfl_up_sync(0xFFFFFFFFu, u_scan, offset);
+      if (lane >= offset) u_scan += u_up;
+    }
+    if (lane == 31) s_warp_routes[warp] = u_scan;
+    __syncthreads();
+    if (warp == 0) {
+      int wu = (lane < 16) ? s_warp_routes[lane] : 0;
+#pragma unroll
+      for (int offset = 1; offset < 16; offset <<= 1) {
+        const int wu_up = __shfl_up_sync(0xFFFFFFFFu, wu, offset);
+        if (lane >= offset) wu += wu_up;
+      }
+      if (lane < 16) s_warp_routes[lane] = wu;
+      if (lane == 15) s_total_uva_cands = wu;
+    }
+    __syncthreads();
+    const int uva_rank = ((warp > 0) ? s_warp_routes[warp - 1] : 0) + u_scan - (can_uva ? 1 : 0);
+    const int target_uva = min(s_total_uva_cands, (total_miss_distinct * uva_share_256 + 128) >> 8);
+    if (can_uva && uva_rank < target_uva) {
+      s_exp_mode[tid] = 2;
+    } else if (is_miss) {
+      s_exp_mode[tid] = 3;
+    }
+    __syncthreads();
+
+    // Cold routes for the CPU experts, then the doorbell; the GPU tiles below do not delay the CPU.
+    for (int r = tid; r < total_routes; r += 512) {
+      const bool cached = r < kMoEPackedMaxDecodeRoutes;
+      const int e = cached ? s_route_e[r] : topk_indices[r];
+      const float sc = cached ? s_route_sc[r] : topk_scales[r];
+      if (sc > 0.0f && static_cast<unsigned int>(e) < static_cast<unsigned int>(num_experts) && s_exp_mode[e] == 3) {
+        topk_scales[r] = 0.0f;
+        if (cached) s_route_sc[r] = 0.0f;
+        const int c_idx = atomicAdd(&s_cold_count, 1);
+        if (c_idx < kMoEPackedMaxDecodeRoutes) {
+          pinned->cold_routes[c_idx] = r;
+          pinned->cold_experts[c_idx] = e;
+          pinned->cold_scales[c_idx] = sc;
+        }
+        atomicOr(&s_cold_rows, 1 << (r / k));
+      }
+    }
+    __syncthreads();
+  }
+  const int cc = s_cold_count;
+  if (cc > 0 && !input_copied) {
+    MoEPackedCopyInputToHost(input, pinned, eff_rows, hidden_size, tid, 512);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    *d_cold_count = cc;
+    *MoEPackedColdRowsSlot(d_cold_count) = s_cold_rows;
+    // Unsigned arithmetic keeps the sequence well defined across the 32-bit wrap.
+    const int seq = static_cast<int>(static_cast<unsigned int>(*d_seq_counter) + 1u);
+    *d_seq_counter = seq;
+    pinned->num_rows = eff_rows;
+    pinned->cold_count = cc;
+    if (cc <= 0) {
+      pinned->doorbell_done = seq;
+    }
+    __threadfence_system();
+    pinned->doorbell_seq = seq;
+  }
+  if (!uva_routes) {
+    const int my_slot = (e_cnt > 0) ? s_slot[tid] : -1;
+    if (e_cnt > 0 && my_slot >= 0 && my_slot < resident_slots) {
+      s_counts[my_slot] = e_cnt;
+      s_exp_mode[tid] = 1;
+    } else if (e_cnt > 0) {
+      s_exp_mode[tid] = 3;
+    }
+    __syncthreads();
+  }
+
+  // Prefix scan 1: VRAM resident tiles
   const int c = (tid < resident_slots) ? s_counts[tid] : 0;
   const int n_tiles = (c + kTileRoutes - 1) / kTileRoutes;
 
@@ -2230,20 +3476,6 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
   if (tid < resident_slots) {
     s_cursor[tid] = exc_r;
   }
-  __syncthreads();
-
-  for (int r = tid; r < total_routes; r += 512) {
-    const int e = topk_indices[r];
-    const float sc = topk_scales[r];
-    if (sc > 0.0f && static_cast<unsigned int>(e) < static_cast<unsigned int>(num_experts)) {
-      const int slot = expert_to_slot[e];
-      if (slot >= 0 && slot < resident_slots) {
-        const int pos = atomicAdd(&s_cursor[slot], 1);
-        sorted_routes[pos] = r;
-      }
-    }
-  }
-
   if (tid < resident_slots && n_tiles > 0) {
     for (int t = 0; t < n_tiles; ++t) {
       MoEPackedTile tile{};
@@ -2255,49 +3487,93 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
       tiles[exc_t + t] = tile;
     }
   }
-
-  const int cc = s_cold_count;
-  if (cc > 0) {
-    const int total_elems = num_rows * hidden_size;
-    const uint16_t* src_u16 = reinterpret_cast<const uint16_t*>(input);
-    // I/O-bound inputs may only be element-aligned.
-    if ((total_elems & 7) == 0 && (reinterpret_cast<uintptr_t>(input) & 15u) == 0) {
-      const int total_u4 = total_elems >> 3;
-      const uint4* src_u4 = reinterpret_cast<const uint4*>(src_u16);
-      uint4* dst_u4 = reinterpret_cast<uint4*>(pinned->host_input);
-      for (int idx = tid; idx < total_u4; idx += 512) {
-        dst_u4[idx] = src_u4[idx];
-      }
-    } else {
-      for (int idx = tid; idx < total_elems; idx += 512) {
-        pinned->host_input[idx] = src_u16[idx];
-      }
-    }
-    __threadfence_system();
-  }
   __syncthreads();
 
-  if (tid == 0) {
-    *d_cold_count = cc;
-    // Unsigned arithmetic keeps the sequence well defined across the 32-bit wrap.
-    const int seq = static_cast<int>(static_cast<unsigned int>(*d_seq_counter) + 1u);
-    *d_seq_counter = seq;
-    pinned->num_rows = num_rows;
-    pinned->cold_count = cc;
-    if (cc <= 0) {
-      pinned->doorbell_done = seq;
+  // Prefix scan 2: GPU PCIe UVA cold-expert tiles (tile.expert = actual expert index tid)
+  if (uva_share_256 > 0 && d_uva_num_tiles != nullptr && uva_tiles != nullptr) {
+    const int uc = (s_exp_mode[tid] == 2) ? e_cnt : 0;
+    const int un_tiles = (uc + kTileRoutes - 1) / kTileRoutes;
+    int ur_scan = uc;
+    int ut_scan = un_tiles;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int ur_up = __shfl_up_sync(0xFFFFFFFFu, ur_scan, offset);
+      const int ut_up = __shfl_up_sync(0xFFFFFFFFu, ut_scan, offset);
+      if (lane >= offset) {
+        ur_scan += ur_up;
+        ut_scan += ut_up;
+      }
     }
-    __threadfence_system();
-    pinned->doorbell_seq = seq;
-    __threadfence_system();
+    if (lane == 31) {
+      s_warp_routes[warp] = ur_scan;
+      s_warp_tiles[warp] = ut_scan;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      int wr = (lane < 16) ? s_warp_routes[lane] : 0;
+      int wt = (lane < 16) ? s_warp_tiles[lane] : 0;
+#pragma unroll
+      for (int offset = 1; offset < 16; offset <<= 1) {
+        const int wr_up = __shfl_up_sync(0xFFFFFFFFu, wr, offset);
+        const int wt_up = __shfl_up_sync(0xFFFFFFFFu, wt, offset);
+        if (lane >= offset) {
+          wr += wr_up;
+          wt += wt_up;
+        }
+      }
+      if (lane < 16) {
+        s_warp_routes[lane] = wr;
+        s_warp_tiles[lane] = wt;
+      }
+      if (lane == 15) {
+        *d_uva_num_tiles = wt;
+      }
+    }
+    __syncthreads();
+    const int uw_r_base = (warp > 0) ? s_warp_routes[warp - 1] : 0;
+    const int uw_t_base = (warp > 0) ? s_warp_tiles[warp - 1] : 0;
+    const int uexc_r = uw_r_base + ur_scan - uc;
+    const int uexc_t = uw_t_base + ut_scan - un_tiles;
+    if (s_exp_mode[tid] == 2) {
+      s_uva_cursor[tid] = uexc_r;
+      for (int t = 0; t < un_tiles; ++t) {
+        MoEPackedTile tile{};
+        tile.expert = tid;
+        tile.start_route = uexc_r + t * kTileRoutes;
+        const int rem = uc - t * kTileRoutes;
+        tile.count = rem < kTileRoutes ? rem : kTileRoutes;
+        tile.pad = 0;
+        uva_tiles[uexc_t + t] = tile;
+      }
+    }
+    __syncthreads();
+  } else if (tid == 0 && d_uva_num_tiles != nullptr) {
+    *d_uva_num_tiles = 0;
+  }
+
+  for (int r = tid; r < total_routes; r += 512) {
+    const bool cached = r < kMoEPackedMaxDecodeRoutes;
+    const int e = cached ? s_route_e[r] : topk_indices[r];
+    const float sc = cached ? s_route_sc[r] : topk_scales[r];
+    if (sc > 0.0f && static_cast<unsigned int>(e) < static_cast<unsigned int>(num_experts)) {
+      const uint8_t mode = s_exp_mode[e];
+      if (mode == 1) {
+        sorted_routes[atomicAdd(&s_cursor[s_slot[e]], 1)] = r;
+      } else if (mode == 2) {
+        uva_sorted_routes[atomicAdd(&s_uva_cursor[e], 1)] = r;
+      }
+    }
   }
 }
 
 __global__ void MoEPackedDoorbellWaitKernel(
     const int* __restrict__ d_seq_counter,
     const int* __restrict__ d_cold_count,
-    MoEPackedDecodePinned* __restrict__ pinned) {
-  if (*d_cold_count <= 0) return;
+    MoEPackedDecodePinned* __restrict__ pinned,
+    int* __restrict__ d_wait_done) {
+  if (*d_cold_count <= 0) {
+    return;
+  }
   const int target_seq = *d_seq_counter;
   volatile int32_t* done_ptr = &pinned->doorbell_done;
   // Wrap-safe: the CPU has not finished target_seq while done - target is negative.
@@ -2307,11 +3583,156 @@ __global__ void MoEPackedDoorbellWaitKernel(
 #endif
   }
   __threadfence_system();
+  if (d_wait_done != nullptr) {
+    // Device memory, so the L2 prefetch can watch for the end of the wait without PCIe reads.
+    *reinterpret_cast<volatile int*>(d_wait_done) = target_seq;
+    __threadfence();
+  }
+}
+
+constexpr int kMoEPackedL2PrefetchBlocks = 32;
+__device__ unsigned int g_moe_packed_l2_prefetch_sink;
+
+// One lane per block issues bulk L2 prefetches over the ranges laid end to end, 128 KiB per step. After a step the
+// lane reads its last 16 bytes, so at most one step per block is in flight, and it stops once the wait for the CPU
+// experts is over: from then on the GPU's own kernels need the memory bandwidth.
+__global__ void MoEPackedL2PrefetchKernel(MoEPackedL2PrefetchRanges ranges,
+                                          const int* __restrict__ d_seq_counter,
+                                          const int* __restrict__ d_cold_count,
+                                          const int* __restrict__ d_wait_done) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (threadIdx.x != 0 || *d_cold_count <= 0) return;
+  const int target_seq = *d_seq_counter;
+  const volatile int* done_ptr = d_wait_done;
+  unsigned long long total = 0;
+  for (int r = 0; r < ranges.count; ++r) total += ranges.bytes[r];
+  constexpr unsigned long long kStep = 128ull << 10;
+  unsigned int acc = 0;
+  for (unsigned long long o0 = static_cast<unsigned long long>(blockIdx.x) * kStep; o0 < total;
+       o0 += static_cast<unsigned long long>(gridDim.x) * kStep) {
+    if (static_cast<int>(static_cast<unsigned int>(*done_ptr) - static_cast<unsigned int>(target_seq)) >= 0) break;
+    const unsigned long long o1 = o0 + kStep < total ? o0 + kStep : total;
+    int r = 0;
+    unsigned long long base = 0;
+    const char* last = nullptr;
+    for (unsigned long long o = o0; o < o1;) {
+      while (r + 1 < ranges.count && o >= base + ranges.bytes[r]) base += ranges.bytes[r++];
+      const unsigned long long in_range = ranges.bytes[r] - (o - base);
+      unsigned long long take = o1 - o < in_range ? o1 - o : in_range;
+      take = take < 32768ull ? take : 32768ull;
+      const char* src = ranges.ptr[r] + (o - base);
+      const unsigned int bytes = static_cast<unsigned int>(take & ~15ull);
+      if (bytes != 0) {
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
+        last = src + bytes - 16;
+      }
+      o += take;
+    }
+    if (last != nullptr) {
+      const uint4 w = __ldcg(reinterpret_cast<const uint4*>(last));
+      acc ^= w.x ^ w.y ^ w.z ^ w.w;
+    }
+  }
+  if (acc == 0x9e3779b9u) g_moe_packed_l2_prefetch_sink = acc;  // keeps the pacing loads
+#else
+  static_cast<void>(ranges);
+  static_cast<void>(d_seq_counter);
+  static_cast<void>(d_cold_count);
+  static_cast<void>(d_wait_done);
+#endif
 }
 
 // The vectorized finalize reads 8 FP32 cold partial sums at a time; hidden_size % 8 == 0 keeps rows 32-byte aligned.
 static_assert(offsetof(MoEPackedDecodePinned, host_cold_output) % 16 == 0,
               "MoEPacked cold partial sums must be 16-byte aligned for float4 loads");
+
+// MoEPackedDoorbellWaitKernel + MoEPackedOffloadFinalizeVec8Kernel in one kernel: every block sums its resident
+// routes first, then its first thread waits for the CPU experts and the block adds their partial sums. The sums
+// are taken in the same order as the two kernels take them. The successor may launch at once (programmatic
+// dependent launch) and prepare while the CPU experts run.
+template <typename CudaT>
+__global__ __launch_bounds__(256) void MoEPackedOffloadWaitFinalizeVec8Kernel(
+    const CudaT* __restrict__ fc2_out,
+    const float* __restrict__ topk_scales,
+    const int* __restrict__ d_seq_counter,
+    const int* __restrict__ d_cold_count,
+    MoEPackedDecodePinned* __restrict__ pinned,
+    int* __restrict__ d_wait_done,
+    int num_rows,
+    int hidden_size,
+    int k,
+    CudaT* __restrict__ output) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+  const int row = static_cast<int>(blockIdx.y);
+  const int col8 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 8;
+  const bool active = row < num_rows && col8 < hidden_size;
+  float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  if (active) {
+    const float* scales = topk_scales + static_cast<int64_t>(row) * k;
+    const CudaT* row_fc2 = fc2_out + static_cast<int64_t>(row) * k * hidden_size + col8;
+    for (int r = 0; r < k; ++r) {
+      const float sc = __ldg(scales + r);
+      if (sc != 0.0f) {
+        const uint4 v_u4 = __ldg(reinterpret_cast<const uint4*>(row_fc2 + static_cast<int64_t>(r) * hidden_size));
+        const CudaT* vals = reinterpret_cast<const CudaT*>(&v_u4);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          sum[j] += sc * gguf_cuda::CudaTypeToFloat<CudaT>(vals[j]);
+        }
+      }
+    }
+  }
+  if (*d_cold_count > 0) {
+    const int cold_rows = *MoEPackedColdRowsSlot(d_cold_count);
+    if (threadIdx.x == 0) {
+      const int target_seq = *d_seq_counter;
+      const volatile int32_t* done_ptr = &pinned->doorbell_done;
+      // Wrap-safe: the CPU has not finished target_seq while done - target is negative.
+      while (static_cast<int>(static_cast<unsigned int>(*done_ptr) - static_cast<unsigned int>(target_seq)) < 0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        __nanosleep(64);
+#endif
+      }
+      __threadfence_system();
+      if (d_wait_done != nullptr && blockIdx.x == 0 && blockIdx.y == 0) {
+        // Device memory, so the L2 prefetch can watch for the end of the wait without PCIe reads.
+        *reinterpret_cast<volatile int*>(d_wait_done) = target_seq;
+      }
+    }
+    __syncthreads();
+    if (active) {
+      // Only rows below the CPU's row count can have cold routes; the CPU wrote +0 for the others.
+      if ((cold_rows >> row) & 1) {
+        const float* cold_row = pinned->host_cold_output + static_cast<int64_t>(row) * hidden_size + col8;
+        const float4 c_lo = __ldcv(reinterpret_cast<const float4*>(cold_row));
+        const float4 c_hi = __ldcv(reinterpret_cast<const float4*>(cold_row + 4));
+        sum[0] += c_lo.x;
+        sum[1] += c_lo.y;
+        sum[2] += c_lo.z;
+        sum[3] += c_lo.w;
+        sum[4] += c_hi.x;
+        sum[5] += c_hi.y;
+        sum[6] += c_hi.z;
+        sum[7] += c_hi.w;
+      } else {
+        // The CPU wrote +0 for a row without cold routes; adding it keeps the sign of a zero sum as before.
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sum[j] += 0.0f;
+      }
+    }
+  }
+  if (active) {
+    uint4 out_u4;
+    CudaT* out_vals = reinterpret_cast<CudaT*>(&out_u4);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      out_vals[j] = gguf_cuda::FloatToCudaType<CudaT>(sum[j]);
+    }
+    *reinterpret_cast<uint4*>(output + static_cast<int64_t>(row) * hidden_size + col8) = out_u4;
+  }
+}
 
 template <typename CudaT>
 __global__ __launch_bounds__(256) void MoEPackedOffloadFinalizeVec8Kernel(
@@ -2341,7 +3762,7 @@ __global__ __launch_bounds__(256) void MoEPackedOffloadFinalizeVec8Kernel(
       }
     }
   }
-  if (*d_cold_count > 0) {
+  if (*d_cold_count > 0 && row < pinned->num_rows) {
     const float* cold_row = pinned->host_cold_output + static_cast<int64_t>(row) * hidden_size + col8;
     const float4 c_lo = *reinterpret_cast<const float4*>(cold_row);
     const float4 c_hi = *reinterpret_cast<const float4*>(cold_row + 4);
@@ -2386,7 +3807,7 @@ __global__ __launch_bounds__(256) void MoEPackedOffloadFinalizeKernel(
       sum += sc * gguf_cuda::CudaTypeToFloat<CudaT>(row_fc2[static_cast<int64_t>(r) * hidden_size]);
     }
   }
-  if (*d_cold_count > 0) {
+  if (*d_cold_count > 0 && row < pinned->num_rows) {
     sum += pinned->host_cold_output[static_cast<int64_t>(row) * hidden_size + col];
   }
   output[static_cast<int64_t>(row) * hidden_size + col] = gguf_cuda::FloatToCudaType<CudaT>(sum);
@@ -2449,10 +3870,23 @@ Status DispatchMoEPackedOffloadDecodeCuda(
     bool skip_tail_cold_only,
     void* d_decode_ws,
     MoEPackedDecodePinned* pinned_dev,
-    CudaT* output) {
+    CudaT* output,
+    const uint8_t* const* d_uva_gate_ptrs,
+    const uint8_t* const* d_uva_up_ptrs,
+    const uint8_t* const* d_uva_down_ptrs,
+    int uva_share_256,
+    int active_rows,
+    const int64_t* d_active_rows,
+    const MoEPackedL2Prefetch* l2_prefetch) {
   if (params.num_rows == 0) return Status::OK();
-  const int total_routes = params.num_rows * params.k;
+  const int eff_rows = (active_rows > 0 && active_rows < params.num_rows) ? active_rows : params.num_rows;
+  const int total_routes = eff_rows * params.k;
   const int max_tiles = total_routes;
+  constexpr bool kIsBf16 = std::is_same<CudaT, __nv_bfloat16>::value;
+  const int eff_uva_share = (kIsBf16 && params.bf16_tc_supported &&
+                             d_uva_gate_ptrs != nullptr && d_uva_up_ptrs != nullptr && d_uva_down_ptrs != nullptr)
+                                ? uva_share_256
+                                : 0;
 
   uint8_t* ws_ptr = static_cast<uint8_t*>(d_decode_ws);
   int* d_seq_counter = reinterpret_cast<int*>(ws_ptr);
@@ -2476,17 +3910,32 @@ Status DispatchMoEPackedOffloadDecodeCuda(
   int* d_num_tiles = reinterpret_cast<int*>(ws_ptr);
   ws_ptr += AlignUpWorkspace(sizeof(int));
 
+  int* uva_sorted_routes = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(int));
+
+  MoEPackedTile* uva_tiles = reinterpret_cast<MoEPackedTile*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(MoEPackedTile));
+
+  int* d_uva_num_tiles = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(sizeof(int));
+
   CudaT* fc1_out = reinterpret_cast<CudaT*>(ws_ptr);
   ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * params.inter_size * sizeof(CudaT));
 
   CudaT* fc2_out = reinterpret_cast<CudaT*>(ws_ptr);
 
-  // 1. Softmax + TopK
+  // 1. Softmax + TopK, fused into the classify kernel below unless tail substitution runs between them.
+  static const bool fuse_route =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_FUSED_ROUTE", 1) != 0;
+  const bool tail_sub = tail_sub_threshold > 0.0f && params.num_rows <= kMoEPackedMaxDecodeRows &&
+                        tail_sub_min_rank < params.k;
+  const bool fused_topk = fuse_route && !tail_sub && params.num_experts == 512 &&
+                          params.num_rows <= kMoEPackedMaxDecodeRows;
   const dim3 route_grid(static_cast<unsigned int>((params.num_rows + 7) / 8));
-  if (params.num_experts == 512) {
+  if (!fused_topk && params.num_experts == 512) {
     MoEPackedSoftmaxTopK512Kernel<CudaT><<<route_grid, 256, 0, stream>>>(
         router_probs, topk_scales, topk_indices, params.num_rows, params.k, params.normalize_routing_weights);
-  } else {
+  } else if (!fused_topk) {
     MoEPackedSoftmaxTopKGenericKernel<CudaT><<<route_grid, 256, 0, stream>>>(
         router_probs, topk_scales, topk_indices, params.num_rows, params.num_experts, params.k,
         params.normalize_routing_weights);
@@ -2494,22 +3943,61 @@ Status DispatchMoEPackedOffloadDecodeCuda(
   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
   // 2. Optional Tail Expert Substitution (substitutes low-probability cold tail experts with resident GPU experts)
-  if (tail_sub_threshold > 0.0f && params.num_rows <= kMoEPackedMaxDecodeRows &&
-      tail_sub_min_rank < params.k) {
+  if (tail_sub) {
     ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoETailSubstitution(
         router_probs, topk_scales, topk_indices, d_expert_to_slot,
         params.num_rows, params.num_experts, params.k, tail_sub_min_rank,
         tail_sub_threshold, params.normalize_routing_weights, stream, nullptr)));
   }
 
-  // 3. Classify resident vs cold routes, build resident tiles, and ring CPU doorbell
-  MoEPackedOffloadClassifyAndBuildTilesKernel<8, CudaT><<<1, 512, 0, stream>>>(
-      input, topk_scales, topk_indices, d_expert_to_slot, params.num_rows, params.num_experts,
-      params.hidden_size, params.k, resident_slots, min_expert_weight, skip_tail_cold_only,
-      sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev);
+  // 3. Classify resident vs GPU-UVA vs CPU-cold routes, ring the CPU doorbell, then build the GPU tiles
+  if (fused_topk) {
+    // Programmatic dependent launch behind the router (the kernel waits before reading anything); a plain launch when
+    // the image lacks sm_90 code, whose kernel would not wait, or when the driver rejects the attribute.
+    const auto classify = MoEPackedOffloadClassifyAndBuildTilesKernel<8, CudaT, true>;
+    static onnxruntime::cuda::CudaPerDeviceFlag classify_sm90_image;
+    const bool classify_pdl = classify_sm90_image.Get(
+        [classify](int device) { return onnxruntime::cuda::DeviceRunsSm90Kernels(device, classify); });
+    bool launched = false;
+    if (classify_pdl) {
+      cudaLaunchConfig_t config = {};
+      config.gridDim = dim3(1);
+      config.blockDim = dim3(512);
+      config.stream = stream;
+      cudaLaunchAttribute attr[1];
+      attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attr[0].val.programmaticStreamSerializationAllowed = 1;
+      config.attrs = attr;
+      config.numAttrs = 1;
+      launched = cudaLaunchKernelEx(
+                     &config, classify, input, topk_scales, topk_indices, d_expert_to_slot, params.num_rows,
+                     params.num_experts, params.hidden_size, params.k, resident_slots, min_expert_weight,
+                     skip_tail_cold_only, sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
+                     d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share, uva_sorted_routes, uva_tiles,
+                     d_uva_num_tiles, eff_rows, d_active_rows, router_probs,
+                     params.normalize_routing_weights) == cudaSuccess;
+      if (!launched) static_cast<void>(cudaGetLastError());
+    }
+    if (!launched) {
+      classify<<<1, 512, 0, stream>>>(
+          input, topk_scales, topk_indices, d_expert_to_slot, params.num_rows, params.num_experts,
+          params.hidden_size, params.k, resident_slots, min_expert_weight, skip_tail_cold_only,
+          sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
+          d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share,
+          uva_sorted_routes, uva_tiles, d_uva_num_tiles, eff_rows, d_active_rows, router_probs,
+          params.normalize_routing_weights);
+    }
+  } else {
+    MoEPackedOffloadClassifyAndBuildTilesKernel<8, CudaT><<<1, 512, 0, stream>>>(
+        input, topk_scales, topk_indices, d_expert_to_slot, params.num_rows, params.num_experts,
+        params.hidden_size, params.k, resident_slots, min_expert_weight, skip_tail_cold_only,
+        sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
+        d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share,
+        uva_sorted_routes, uva_tiles, d_uva_num_tiles, eff_rows, d_active_rows);
+  }
   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-  // 4. Execute GPU-resident expert tiles on Tensor Cores (overlapped with CPU doorbell cold-expert execution)
+  // 4. Execute GPU-resident expert tiles + PCIe UVA cold-expert tiles on Tensor Cores (overlapped with CPU doorbell)
   if (resident_slots > 0 && gpu_gate_bank != nullptr && gpu_up_bank != nullptr && gpu_down_bank != nullptr) {
     bool launched_tensor_cores = false;
     if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
@@ -2517,14 +4005,20 @@ Status DispatchMoEPackedOffloadDecodeCuda(
       if (params.bf16_tc_supported) {
         const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 15) / 16),
                             static_cast<unsigned int>(max_tiles));
-        LaunchMoEPackedFc1DecodeBf16TcDispatch(
-            stream, fc1_grid, input, gpu_gate_bank, gpu_up_bank, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+        if (!LaunchMoEPackedFc1Pipe(stream, input, gpu_gate_bank, gpu_up_bank, sorted_routes, tiles, d_num_tiles,
+                                    params, fc1_out)) {
+          LaunchMoEPackedFc1DecodeBf16TcDispatch(
+              stream, fc1_grid, input, gpu_gate_bank, gpu_up_bank, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+        }
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-        const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 63) / 64),
+        const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 31) / 32),
                             static_cast<unsigned int>(max_tiles));
-        LaunchMoEPackedFc2Bf16TcDispatch<1>(
-            stream, fc2_grid, fc1_out, gpu_down_bank, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+        if (!LaunchMoEPackedFc2Pipe(stream, fc1_out, gpu_down_bank, sorted_routes, tiles, d_num_tiles, params,
+                                    fc2_out)) {
+          LaunchMoEPackedFc2DecodeBf16TcDispatch(
+              stream, fc2_grid, fc1_out, gpu_down_bank, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+        }
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
         launched_tensor_cores = true;
       }
@@ -2535,12 +4029,54 @@ Status DispatchMoEPackedOffloadDecodeCuda(
           params, fc1_out, fc2_out));
     }
   }
+  if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
+    if (eff_uva_share > 0) {
+      const int max_uva_tiles = std::min(max_tiles, ((total_routes * eff_uva_share + 255) >> 8) + 8);
+      const dim3 uva_fc1_grid(static_cast<unsigned int>((params.inter_size + 15) / 16),
+                              static_cast<unsigned int>(max_uva_tiles));
+      LaunchMoEPackedFc1DecodeBf16TcDispatch(
+          stream, uva_fc1_grid, input, nullptr, nullptr, uva_sorted_routes, uva_tiles, d_uva_num_tiles,
+          params, fc1_out, d_uva_gate_ptrs, d_uva_up_ptrs);
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-  // 5. Wait for CPU doorbell completion and combine resident + cold outputs
-  MoEPackedDoorbellWaitKernel<<<1, 1, 0, stream>>>(d_seq_counter, d_cold_count, pinned_dev);
-  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+      const dim3 uva_fc2_grid(static_cast<unsigned int>((params.hidden_size + 31) / 32),
+                              static_cast<unsigned int>(max_uva_tiles));
+      LaunchMoEPackedFc2DecodeBf16TcDispatch(
+          stream, uva_fc2_grid, fc1_out, nullptr, uva_sorted_routes, uva_tiles, d_uva_num_tiles,
+          params, fc2_out, d_uva_down_ptrs);
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    }
+  }
+
+  // 5. Wait for CPU doorbell completion and combine resident + cold outputs. While the CPU experts run, a side
+  // stream pulls the next layer's dense weights into L2; the next MoE layer joins it. The wait publishes its end in
+  // the padding of the cold-count slot (workspace slots are 256-byte aligned).
+  int* d_wait_done = nullptr;
+  if (l2_prefetch != nullptr && l2_prefetch->ranges.count > 0) {
+    d_wait_done = d_cold_count + 16;
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaEventRecord(l2_prefetch->fork, stream)));
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamWaitEvent(l2_prefetch->side, l2_prefetch->fork, 0)));
+    MoEPackedL2PrefetchKernel<<<kMoEPackedL2PrefetchBlocks, 32, 0, l2_prefetch->side>>>(
+        l2_prefetch->ranges, d_seq_counter, d_cold_count, d_wait_done);
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaEventRecord(l2_prefetch->join, l2_prefetch->side)));
+  }
+  static const bool fuse_wait =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_FUSED_WAIT", 1) != 0;
   // IO-bound output may only be element-aligned.
-  if ((params.hidden_size & 7) == 0 && (reinterpret_cast<uintptr_t>(output) & 15u) == 0) {
+  const bool vec8 = (params.hidden_size & 7) == 0 && (reinterpret_cast<uintptr_t>(output) & 15u) == 0;
+  if (fuse_wait && vec8) {
+    const dim3 fin_grid(static_cast<unsigned int>(((params.hidden_size >> 3) + 255) / 256),
+                        static_cast<unsigned int>(params.num_rows));
+    MoEPackedOffloadWaitFinalizeVec8Kernel<CudaT><<<fin_grid, 256, 0, stream>>>(
+        fc2_out, topk_scales, d_seq_counter, d_cold_count, pinned_dev, d_wait_done, params.num_rows,
+        params.hidden_size, params.k, output);
+    RecordMoEPackedWaitNode(stream, output, static_cast<size_t>(params.num_rows) * params.hidden_size * sizeof(CudaT));
+    return CUDA_CALL(cudaGetLastError());
+  }
+  MoEPackedDoorbellWaitKernel<<<1, 1, 0, stream>>>(d_seq_counter, d_cold_count, pinned_dev, d_wait_done);
+  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+  if (vec8) {
     const int vec_cols = params.hidden_size >> 3;
     const dim3 fin_grid(static_cast<unsigned int>((vec_cols + 255) / 256),
                         static_cast<unsigned int>(params.num_rows));
@@ -2556,6 +4092,55 @@ Status DispatchMoEPackedOffloadDecodeCuda(
 }
 
 }  // namespace
+
+namespace {
+
+struct MoEPackedWaitNode {
+  cudaStream_t stream = nullptr;
+  unsigned long long capture_id = 0;
+  cudaGraphNode_t node = nullptr;
+  uintptr_t output_begin = 0;
+  uintptr_t output_end = 0;
+};
+
+// The ops of one session run execute on one thread; a query from another thread finds no record and falls back.
+thread_local MoEPackedWaitNode t_moe_packed_wait_node;
+
+// The single node the next kernel captured on `stream` will depend on (and the capture id), or nullptr.
+cudaGraphNode_t SoleCaptureDependency(cudaStream_t stream, unsigned long long& capture_id) {
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  const cudaGraphNode_t* deps = nullptr;
+  size_t count = 0;
+#if CUDART_VERSION >= 13000
+  const cudaError_t err = cudaStreamGetCaptureInfo(stream, &status, &capture_id, nullptr, &deps, nullptr, &count);
+#else
+  const cudaError_t err = cudaStreamGetCaptureInfo(stream, &status, &capture_id, nullptr, &deps, &count);
+#endif
+  if (err != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return nullptr;
+  }
+  return status == cudaStreamCaptureStatusActive && count == 1 ? deps[0] : nullptr;
+}
+
+}  // namespace
+
+void RecordMoEPackedWaitNode(cudaStream_t stream, const void* output, size_t output_bytes) {
+  MoEPackedWaitNode& record = t_moe_packed_wait_node;
+  record.node = SoleCaptureDependency(stream, record.capture_id);
+  record.stream = stream;
+  record.output_begin = reinterpret_cast<uintptr_t>(output);
+  record.output_end = record.output_begin + output_bytes;
+}
+
+bool DirectlyFollowsMoEPackedWait(cudaStream_t stream, const void* input, size_t input_bytes) {
+  const MoEPackedWaitNode& record = t_moe_packed_wait_node;
+  if (record.node == nullptr || record.stream != stream) return false;
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(input);
+  if (begin < record.output_end && record.output_begin < begin + input_bytes) return false;
+  unsigned long long capture_id = 0;
+  return SoleCaptureDependency(stream, capture_id) == record.node && capture_id == record.capture_id;
+}
 
 Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes, size_t& workspace_bytes) {
   ORT_RETURN_IF_NOT(params.num_rows >= 0 && params.num_rows <= kMoEPackedMaxOffloadChunkRows &&
@@ -2651,19 +4236,28 @@ Status LaunchMoEPackedOffloadDecodeCuda(
     bool skip_tail_cold_only,
     void* d_decode_ws,
     MoEPackedDecodePinned* pinned_dev,
-    void* output) {
+    void* output,
+    const uint8_t* const* d_uva_gate_ptrs,
+    const uint8_t* const* d_uva_up_ptrs,
+    const uint8_t* const* d_uva_down_ptrs,
+    int uva_share_256,
+    int active_rows,
+    const int64_t* d_active_rows,
+    const MoEPackedL2Prefetch* l2_prefetch) {
   if (is_bf16) {
     return DispatchMoEPackedOffloadDecodeCuda<__nv_bfloat16>(
         stream, static_cast<const __nv_bfloat16*>(input), static_cast<const __nv_bfloat16*>(router_probs),
         gpu_gate_bank, gpu_up_bank, gpu_down_bank, d_expert_to_slot, resident_slots, params,
         tail_sub_threshold, tail_sub_min_rank, min_expert_weight, skip_tail_cold_only,
-        d_decode_ws, pinned_dev, static_cast<__nv_bfloat16*>(output));
+        d_decode_ws, pinned_dev, static_cast<__nv_bfloat16*>(output),
+        d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, uva_share_256, active_rows, d_active_rows, l2_prefetch);
   }
   return DispatchMoEPackedOffloadDecodeCuda<half>(
       stream, static_cast<const half*>(input), static_cast<const half*>(router_probs),
       gpu_gate_bank, gpu_up_bank, gpu_down_bank, d_expert_to_slot, resident_slots, params,
       tail_sub_threshold, tail_sub_min_rank, min_expert_weight, skip_tail_cold_only,
-      d_decode_ws, pinned_dev, static_cast<half*>(output));
+      d_decode_ws, pinned_dev, static_cast<half*>(output),
+      d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, uva_share_256, active_rows, d_active_rows, l2_prefetch);
 }
 
 Status LaunchMoEPackedSoftmaxTopKCuda(
@@ -2741,9 +4335,9 @@ Status LaunchMoEPackedGroupTilesCuda(
           stream, fc1_grid, in_bf16, gate_bank, up_bank, d_sorted_routes, d_tiles, d_num_tiles, params, fc1_bf16);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-      const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 63) / 64),
+      const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 31) / 32),
                           static_cast<unsigned int>(max_tiles));
-      LaunchMoEPackedFc2Bf16TcDispatch<1>(
+      LaunchMoEPackedFc2DecodeBf16TcDispatch(
           stream, fc2_grid, fc1_bf16, down_bank, d_sorted_routes, d_tiles, d_num_tiles, params, fc2_bf16);
     }
   } else if (is_bf16) {
@@ -2754,6 +4348,76 @@ Status LaunchMoEPackedGroupTilesCuda(
     return LaunchMoEPackedSimtTiles<half>(
         stream, static_cast<const half*>(input), gate_bank, up_bank, down_bank, d_sorted_routes, d_tiles,
         d_num_tiles, max_tiles, params, static_cast<half*>(d_fc1_out), static_cast<half*>(d_fc2_out));
+  }
+  return CUDA_CALL(cudaGetLastError());
+}
+
+template <typename CudaT>
+__global__ __launch_bounds__(256) void MoEPackedScatterRoutesVec8Kernel(
+    const CudaT* __restrict__ src_rows,
+    const int32_t* __restrict__ dst_route_indices,
+    int num_cpu_routes,
+    int hidden_size,
+    CudaT* __restrict__ fc2_out) {
+  const int i = static_cast<int>(blockIdx.y);
+  const int col8 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 8;
+  if (i >= num_cpu_routes || col8 >= hidden_size) return;
+  const int dst_r = dst_route_indices[i];
+  const uint4 v = *reinterpret_cast<const uint4*>(src_rows + static_cast<int64_t>(i) * hidden_size + col8);
+  *reinterpret_cast<uint4*>(fc2_out + static_cast<int64_t>(dst_r) * hidden_size + col8) = v;
+}
+
+template <typename CudaT>
+__global__ __launch_bounds__(256) void MoEPackedScatterRoutesKernel(
+    const CudaT* __restrict__ src_rows,
+    const int32_t* __restrict__ dst_route_indices,
+    int num_cpu_routes,
+    int hidden_size,
+    CudaT* __restrict__ fc2_out) {
+  const int i = static_cast<int>(blockIdx.y);
+  const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (i >= num_cpu_routes || col >= hidden_size) return;
+  const int dst_r = dst_route_indices[i];
+  fc2_out[static_cast<int64_t>(dst_r) * hidden_size + col] =
+      src_rows[static_cast<int64_t>(i) * hidden_size + col];
+}
+
+Status LaunchMoEPackedScatterRoutesCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* d_src_rows,
+    const int32_t* d_dst_route_indices,
+    int num_cpu_routes,
+    int hidden_size,
+    void* d_fc2_out) {
+  if (num_cpu_routes <= 0) return Status::OK();
+  if ((hidden_size & 7) == 0 &&
+      (reinterpret_cast<uintptr_t>(d_src_rows) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(d_fc2_out) & 15u) == 0) {
+    const int vec_cols = hidden_size >> 3;
+    const dim3 grid(static_cast<unsigned int>((vec_cols + 255) / 256),
+                    static_cast<unsigned int>(num_cpu_routes));
+    if (is_bf16) {
+      MoEPackedScatterRoutesVec8Kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(d_src_rows), d_dst_route_indices, num_cpu_routes, hidden_size,
+          static_cast<__nv_bfloat16*>(d_fc2_out));
+    } else {
+      MoEPackedScatterRoutesVec8Kernel<half><<<grid, 256, 0, stream>>>(
+          static_cast<const half*>(d_src_rows), d_dst_route_indices, num_cpu_routes, hidden_size,
+          static_cast<half*>(d_fc2_out));
+    }
+    return CUDA_CALL(cudaGetLastError());
+  }
+  const dim3 grid(static_cast<unsigned int>((hidden_size + 255) / 256),
+                  static_cast<unsigned int>(num_cpu_routes));
+  if (is_bf16) {
+    MoEPackedScatterRoutesKernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(d_src_rows), d_dst_route_indices, num_cpu_routes, hidden_size,
+        static_cast<__nv_bfloat16*>(d_fc2_out));
+  } else {
+    MoEPackedScatterRoutesKernel<half><<<grid, 256, 0, stream>>>(
+        static_cast<const half*>(d_src_rows), d_dst_route_indices, num_cpu_routes, hidden_size,
+        static_cast<half*>(d_fc2_out));
   }
   return CUDA_CALL(cudaGetLastError());
 }

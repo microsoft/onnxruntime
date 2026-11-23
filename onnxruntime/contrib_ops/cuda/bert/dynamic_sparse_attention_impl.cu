@@ -122,11 +122,17 @@ __global__ void ValidateInputsKernel(const int32_t* selected_indices,
                                      const float* value_scale,
                                      int cache_channels,
                                      const int32_t* committed_length,
-                                     int committed_length_stride) {
+                                     int committed_length_stride,
+                                     const int64_t* active_rows = nullptr) {
   const int row = static_cast<int>(blockIdx.x);
   const int b = row / sequence_length;
   const int s = row - b * sequence_length;
   if (b >= batch_size) {
+    return;
+  }
+  // Rows past the active count of a batch-1 verify window are not computed (their selections are not produced),
+  // so they are not validated either.
+  if (row >= dsa_prefill::ActiveRows(active_rows, batch_size * sequence_length)) {
     return;
   }
   if (row == 0 && key_scale != nullptr) {
@@ -406,13 +412,19 @@ __global__ void AppendKvKernel(const T* query,
                                bool key_fp16,
                                bool value_fp16,
                                const float* key_scale,
-                               const float* value_scale) {
+                               const float* value_scale,
+                               const int64_t* active_rows = nullptr) {
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
     return;
   }
   const int kv_head = block % kv_num_heads;
   const int row = block / kv_num_heads;
+  // A row past the active count of a batch-1 verify window is never committed: its cache position lies past the
+  // committed length, and the next window writes it again before any row can attend to it.
+  if (row >= dsa_prefill::ActiveRows(active_rows, block_count / kv_num_heads)) {
+    return;
+  }
   const int b = row / sequence_length;
   const int s = row - b * sequence_length;
   const int64_t destination_sequence_64 =
@@ -1679,7 +1691,10 @@ __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* part
                                                                T* output,
                                                                int query_block_count,
                                                                int split_count,
-                                                               int head_size) {
+                                                               int head_size,
+                                                               const int64_t* active_rows = nullptr,
+                                                               dsa_prefill::DecodeSplitPlan plan = {},
+                                                               int num_heads = 1) {
   const int query_block = static_cast<int>(blockIdx.x);
   if (query_block >= query_block_count) {
     return;
@@ -1687,47 +1702,88 @@ __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* part
 
   const int h = static_cast<int>(threadIdx.x);
   const int lane = h & 31;
+  if (plan.enabled) {
+    const int active = dsa_prefill::ActiveRows(active_rows, query_block_count / num_heads);
+    if (query_block / num_heads >= active) {
+      // A row past the active count is never accepted; it gets a zero output instead of a stale one.
+      if (h < head_size) {
+        output[static_cast<int64_t>(query_block) * head_size + h] = FromFloat<T>(0.0f);
+      }
+      return;
+    }
+    split_count = plan.splits[active];
+  }
   const int partial_start = query_block * split_count;
   __shared__ float max_logit;
   __shared__ float denominator;
-  __shared__ float split_scales[kSharedScales ? 32 : 1];
-  __shared__ unsigned active_splits;
+  __shared__ float split_scales[kSharedScales ? dsa_prefill::kMaxPlanSplits : 1];
+  __shared__ unsigned active_splits[2];
+  __shared__ float warp_max[2];
+  __shared__ float warp_sum[2];
 
   if constexpr (kSharedScales) {
-    if (h < 32) {
-      const float split_max = lane < split_count ? partial_max[partial_start + lane] : -FLT_MAX;
+    // Up to 64 splits: lane l of warp w owns split 32 w + l. With at most 32 splits the second warp has no active
+    // split, which keeps the result bit-identical to a one-warp reduction.
+    const int w = h >> 5;
+    float split_max = -FLT_MAX;
+    if (h < dsa_prefill::kMaxPlanSplits) {
+      split_max = h < split_count ? partial_max[partial_start + h] : -FLT_MAX;
       float value = split_max;
       for (int offset = 16; offset > 0; offset >>= 1) {
         value = fmaxf(value, __shfl_down_sync(0xffffffff, value, offset));
       }
-      const float maximum = __shfl_sync(0xffffffff, value, 0);
-      const float sum = lane < split_count ? partial_sum[partial_start + lane] : 0.0f;
-      const bool active = lane < split_count && sum != 0.0f;
+      if (lane == 0) {
+        warp_max[w] = value;
+      }
+    }
+    __syncthreads();
+    if (h < dsa_prefill::kMaxPlanSplits) {
+      const float maximum = split_count > 32 ? fmaxf(warp_max[0], warp_max[1]) : warp_max[0];
+      const float sum = h < split_count ? partial_sum[partial_start + h] : 0.0f;
+      const bool active = h < split_count && sum != 0.0f;
       const float factor = active ? expf(split_max - maximum) : 0.0f;
-      split_scales[lane] = factor;
+      split_scales[h] = factor;
       const unsigned mask = __ballot_sync(0xffffffff, active);
-      value = active ? sum * factor : 0.0f;
+      float value = active ? sum * factor : 0.0f;
       for (int offset = 16; offset > 0; offset >>= 1) {
         value += __shfl_down_sync(0xffffffff, value, offset);
       }
       if (lane == 0) {
-        denominator = value;
-        active_splits = mask;
+        warp_sum[w] = value;
+        active_splits[w] = mask;
       }
+    }
+    __syncthreads();
+    if (h == 0) {
+      denominator = split_count > 32 ? warp_sum[0] + warp_sum[1] : warp_sum[0];
     }
     __syncthreads();
 
     if (h < head_size) {
       float accumulator = 0.0f;
-      const unsigned mask = active_splits;
-      const int end = mask == 0 ? 0 : 32 - __clz(mask);
-      for (int split = 0; split < end; ++split) {
-        // Do not skip an active split whose scale underflows: zero times a
-        // nonfinite partial must retain the generic path's behavior.
-        if (mask & (1u << split)) {
-          const int64_t partial_offset =
-              static_cast<int64_t>(partial_start + split) * head_size + h;
-          accumulator += partial_output[partial_offset] * split_scales[split];
+      for (int half = 0; half < (split_count > 32 ? 2 : 1); ++half) {
+        const unsigned mask = active_splits[half];
+        const int end = mask == 0 ? 0 : 32 - __clz(mask);
+        // Load eight splits' partials before adding them in split order, so the loads overlap instead of each
+        // one waiting for the previous add.
+        for (int base = 0; base < end; base += 8) {
+          float values[8];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const int bit = base + j;
+            values[j] = bit < end && (mask & (1u << bit))
+                            ? partial_output[static_cast<int64_t>(partial_start + half * 32 + bit) * head_size + h]
+                            : 0.0f;
+          }
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const int bit = base + j;
+            // Do not skip an active split whose scale underflows: zero times a
+            // nonfinite partial must retain the generic path's behavior.
+            if (bit < end && (mask & (1u << bit))) {
+              accumulator += values[j] * split_scales[half * 32 + bit];
+            }
+          }
         }
       }
       output[static_cast<int64_t>(query_block) * head_size + h] =
@@ -1899,6 +1955,14 @@ int GetGroupedDecodeSplitCount(const DynamicSparseAttentionParameters& parameter
   return static_cast<int>(std::min({candidate_splits, occupancy_splits, max_splits}));
 }
 
+// Workspace splits of the FP16-KV tensor-core decode kernel: one 64-candidate tile per split at most, up to
+// kMaxPlanSplits. A selection of token_budget + compress_ratio - 1 candidates has a nearly empty last tile, so a cap
+// of 8 splits (the generic grouped-decode choice for 8 rows) left 5 tiles on every split of a 33-tile row.
+int GetFp16TcDecodeWorkspaceSplits(const DynamicSparseAttentionParameters& parameters) {
+  const int64_t tiles = (static_cast<int64_t>(parameters.max_selected) + dsa_prefill::kTile - 1) / dsa_prefill::kTile;
+  return static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(tiles, dsa_prefill::kMaxPlanSplits)));
+}
+
 // Split count of the tensor-core INT8 decode kernel: one CTA per (row, KV head, split), each consuming at least one
 // 64-candidate tile. The automatic choice is the smallest power-of-two number of tiles per split with which all CTAs
 // fit one wave of the device, resident_ctas being the SM count times the CTAs per SM that the kernel's shared-memory
@@ -1990,15 +2054,30 @@ size_t GetDynamicSparseAttentionWorkspaceSize(
 
   const size_t query_blocks =
       static_cast<size_t>(parameters.batch_size) * parameters.sequence_length * parameters.num_heads;
-  const size_t split_count =
+  size_t split_count =
       grouped_decode
           ? GetGroupedDecodeSplitCount(parameters)
           : GetAttentionSplitCount(parameters);
   if (split_count == 1 && !grouped_decode) {
     return 0;
   }
+  if (grouped_decode && fp16_cache) {
+    split_count = std::max<size_t>(split_count, GetFp16TcDecodeWorkspaceSplits(parameters));
+  }
   return SafeInt<size_t>(query_blocks) * split_count *
          (static_cast<size_t>(parameters.head_size) + 2);
+}
+
+// Clears the validation outputs: one kernel node in place of one or two memset nodes, which each add several
+// microseconds of dependency latency inside a CUDA graph.
+__global__ void ResetValidationStateKernel(int32_t* error_flag, uint32_t* hash_table, size_t hash_elements) {
+  const size_t first = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (first == 0) {
+    *error_flag = 0;
+  }
+  for (size_t i = first; i < hash_elements; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    hash_table[i] = std::numeric_limits<uint32_t>::max();
+  }
 }
 
 Status ValidateDynamicSparseAttentionOnDevice(
@@ -2015,8 +2094,8 @@ Status ValidateDynamicSparseAttentionOnDevice(
     const float* key_scale,
     const float* value_scale,
     const int32_t* committed_length,
-    int committed_length_stride) {
-  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(error_flag, 0, sizeof(int32_t), stream));
+    int committed_length_stride,
+    const int64_t* active_rows) {
   const int64_t row_count =
       static_cast<int64_t>(parameters.batch_size) * parameters.sequence_length;
   const size_t validation_hash_entries = GetValidationHashEntries(parameters);
@@ -2024,9 +2103,13 @@ Status ValidateDynamicSparseAttentionOnDevice(
       UseSharedValidationHashTable(parameters, max_shared_memory_per_block);
   const size_t validation_hash_elements =
       use_shared_hash_table ? 0 : static_cast<size_t>(row_count) * validation_hash_entries;
-  if (validation_hash_elements > 0) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(
-        validation_bitmap, 0xff, validation_hash_elements * sizeof(uint32_t), stream));
+  {
+    constexpr int kResetThreads = 256;
+    const size_t reset_blocks =
+        std::min<size_t>(std::max<size_t>((validation_hash_elements + kResetThreads - 1) / kResetThreads, 1), 1024);
+    ResetValidationStateKernel<<<static_cast<int>(reset_blocks), kResetThreads, 0, stream>>>(
+        error_flag, validation_bitmap, validation_hash_elements);
+    CUDA_RETURN_IF_ERROR(cudaGetLastError());
   }
   ORT_RETURN_IF_ERROR(CheckBlockCount(row_count, "validation"));
   int validation_threads = 32;
@@ -2045,7 +2128,7 @@ Status ValidateDynamicSparseAttentionOnDevice(
       parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
       validation_bitmap, validation_hash_entries, use_shared_hash_table, error_flag,
       key_scale, value_scale, parameters.kv_num_heads * parameters.head_size,
-      committed_length, committed_length_stride);
+      committed_length, committed_length_stride, active_rows);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
   if (!copy_result_to_host) {
@@ -2177,7 +2260,7 @@ Status LaunchDynamicSparseAttention(
       parameters.rotary_dim, parameters.rotary_max_position, parameters.rotary_offset,
       parameters.rotary_interleaved, parameters.is_packed_qkv,
       parameters.qk_norm_epsilon, data.quantized_cache, data.fp16_cache,
-      data.query_fp16, data.key_fp16, data.value_fp16, data.key_scale, data.value_scale);
+      data.query_fp16, data.key_fp16, data.value_fp16, data.key_scale, data.value_scale, data.active_rows);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
   ORT_RETURN_IF_ERROR(CheckBlockCount(query_blocks, "attention"));
@@ -2381,15 +2464,52 @@ Status LaunchDynamicSparseAttention(
   }
   if (use_grouped_decode) {
     const int workspace_splits = GetGroupedDecodeSplitCount(parameters, data.quantized_cache);
-    const int split_count =
+    // GetDynamicSparseAttentionWorkspaceSize sizes the FP16-KV decode workspace for this many splits.
+    const int fp16_tc_workspace_splits =
+        data.fp16_cache ? std::max(workspace_splits, GetFp16TcDecodeWorkspaceSplits(parameters)) : workspace_splits;
+    int split_count =
         use_int8_tc_decode
             ? GetInt8TcDecodeSplitCount(parameters, workspace_splits, data.decode_int8_tc_tiles_per_split,
                                         int8_tc_decode_resident_ctas)
             : (use_fp16_tc_decode
-                   ? GetInt8TcDecodeSplitCount(parameters, workspace_splits, data.decode_int8_tc_tiles_per_split,
-                                               fp16_tc_decode_resident_ctas, use_fp16_tc_decode_tile32 ? 32 : 64)
+                   ? GetInt8TcDecodeSplitCount(parameters, fp16_tc_workspace_splits,
+                                               data.decode_int8_tc_tiles_per_split, fp16_tc_decode_resident_ctas,
+                                               use_fp16_tc_decode_tile32 ? 32 : 64)
                    : workspace_splits);
-    const int64_t partial_blocks = query_blocks * split_count;
+    // Split plan of the FP16-KV tensor-core decode kernel (see dsa_prefill::DecodeSplitPlan): the splits per row are
+    // chosen like GetInt8TcDecodeSplitCount but for the rows that are active, and the grid holds enough CTAs for the
+    // largest of the plans the active-row count can select.
+    dsa_prefill::DecodeSplitPlan plan;
+    int grid_splits = split_count;
+    const int rows = parameters.batch_size * parameters.sequence_length;
+    static const bool use_split_plan = ParseEnvironmentVariableWithDefault<int>("ORT_DSA_DECODE_SPLIT_PLAN", 1) != 0;
+    if (use_fp16_tc_decode && use_split_plan && rows <= dsa_prefill::kMaxPlanRows &&
+        threads >= dsa_prefill::kMaxPlanSplits) {
+      const int cand_tile = use_fp16_tc_decode_tile32 ? 32 : 64;
+      const int64_t tiles = (static_cast<int64_t>(parameters.max_selected) + cand_tile - 1) / cand_tile;
+      const int64_t plan_split_cap = std::min<int64_t>(fp16_tc_workspace_splits, dsa_prefill::kMaxPlanSplits);
+      const int first_active = data.active_rows != nullptr ? 1 : rows;
+      plan.enabled = 1;
+      grid_splits = 1;
+      for (int active = 1; active <= rows; ++active) {
+        int64_t tiles_per_split = data.decode_int8_tc_tiles_per_split;
+        if (tiles_per_split <= 0) {
+          tiles_per_split = 1;
+          while (tiles_per_split * std::max(fp16_tc_decode_resident_ctas, 1) <
+                 tiles * active * parameters.kv_num_heads) {
+            tiles_per_split *= 2;
+          }
+        }
+        const int splits = static_cast<int>(
+            std::max<int64_t>(1, std::min<int64_t>((tiles + tiles_per_split - 1) / tiles_per_split, plan_split_cap)));
+        plan.splits[active] = splits;
+        if (active >= first_active) {
+          grid_splits = std::max(grid_splits, (active * splits + rows - 1) / rows);
+        }
+      }
+      split_count = plan.splits[rows];
+    }
+    const int64_t partial_blocks = query_blocks * (plan.enabled ? grid_splits : split_count);
     const int64_t grouped_blocks =
         static_cast<int64_t>(parameters.batch_size) * parameters.sequence_length * parameters.kv_num_heads *
         GetGroupedHeadTiles(parameters, grouped_decode_heads_per_block) * split_count;
@@ -2434,7 +2554,7 @@ Status LaunchDynamicSparseAttention(
     } else if (use_fp16_tc_decode) {
       if constexpr (std::is_same_v<T, __nv_bfloat16>) {
         const dim3 grid(static_cast<unsigned>(parameters.batch_size * parameters.sequence_length),
-                        static_cast<unsigned>(parameters.kv_num_heads), static_cast<unsigned>(split_count));
+                        static_cast<unsigned>(parameters.kv_num_heads), static_cast<unsigned>(grid_splits));
         if (use_fp16_tc_decode_tile32) {
           dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 32>
               <<<grid, dsa_prefill::kThreads, dsa_prefill::kFp16TcTile32SplitKSharedBytes, stream>>>(
@@ -2442,7 +2562,7 @@ Status LaunchDynamicSparseAttention(
                   reinterpret_cast<const __half*>(data.present_value), data.selected_indices, data.selected_counts,
                   data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
                   parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
-                  parameters.max_selected, parameters.scale);
+                  parameters.max_selected, parameters.scale, data.active_rows, plan);
         } else {
           dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 64>
               <<<grid, dsa_prefill::kThreads, dsa_prefill::kFp16TcTile64SplitKSharedBytes, stream>>>(
@@ -2450,7 +2570,7 @@ Status LaunchDynamicSparseAttention(
                   reinterpret_cast<const __half*>(data.present_value), data.selected_indices, data.selected_counts,
                   data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
                   parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
-                  parameters.max_selected, parameters.scale);
+                  parameters.max_selected, parameters.scale, data.active_rows, plan);
         }
       }
     } else if (data.quantized_cache) {
@@ -2521,23 +2641,22 @@ Status LaunchDynamicSparseAttention(
           launch_non_quantized_decode(heads_tag, warp_local_tag, std::false_type{});
         }
       };
-      if (parameters.cache_capacity <= 131072) {
-        if (grouped_decode_heads_per_block == 12) {
-          dispatch_fp16(std::integral_constant<int, 12>{}, std::true_type{});
-        } else {
-          dispatch_fp16(std::integral_constant<int, kGroupedDecodeQueryHeadsPerBlock>{}, std::true_type{});
-        }
+      if (grouped_decode_heads_per_block == 12) {
+        dispatch_fp16(std::integral_constant<int, 12>{}, std::true_type{});
       } else {
-        if (grouped_decode_heads_per_block == 12) {
-          dispatch_fp16(std::integral_constant<int, 12>{}, std::false_type{});
-        } else {
-          dispatch_fp16(std::integral_constant<int, kGroupedDecodeQueryHeadsPerBlock>{}, std::false_type{});
-        }
+        dispatch_fp16(std::integral_constant<int, kGroupedDecodeQueryHeadsPerBlock>{}, std::true_type{});
       }
     }
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
-    if (split_count <= 32) {
+    if (plan.enabled) {
+      // The plan's kernels map rows and splits the same way; the shared-scale merge handles up to 64 splits.
+      MergeGroupedDecodeDynamicSparseAttentionKernel<T, true>
+          <<<static_cast<int>(query_blocks), threads, 0, stream>>>(
+              partial_max, partial_sum, partial_output, data.output,
+              static_cast<int>(query_blocks), split_count, parameters.head_size, data.active_rows, plan,
+              parameters.num_heads);
+    } else if (split_count <= 32) {
       static const int shared_scales =
           ParseEnvironmentVariableWithDefault<int>("ORT_DSA_SHARED_SCALE_MERGE", 1);
       ORT_ENFORCE(shared_scales == 0 || shared_scales == 1,

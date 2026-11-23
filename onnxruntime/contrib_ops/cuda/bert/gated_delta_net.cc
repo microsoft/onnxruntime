@@ -23,6 +23,9 @@ using onnxruntime::cuda::CudaKernel;
 using onnxruntime::cuda::OrtToCudaType;
 namespace gdn = gated_delta_net;
 
+// Defined in moe/moe_packed.cc.
+const int64_t* GetMoEPackedDecodeActiveRowsDevicePtr(int device_id, cudaStream_t stream) noexcept;
+
 #define REGISTER_KERNEL_TYPED(T)                                           \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                           \
       GatedDeltaNet,                                                       \
@@ -479,6 +482,11 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   pack.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
   pack.final_state = final_state != nullptr ? final_state->MutableData<float>() : nullptr;
   pack.state_update = state_update != nullptr ? state_update->MutableData<float>() : nullptr;
+  // A batch-1 verify window only needs the rows the MoE offload computes (see VariantPack::active_rows).
+  static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_ACTIVE_ROWS", 1) != 0;
+  if (use_active_rows && direct_packed_decode && batch == 1 && total_tokens >= 2) {
+    pack.active_rows = GetMoEPackedDecodeActiveRowsDevicePtr(GetDeviceId(), Stream(context));
+  }
 
   // Only the inactive case is cleared. While capture is active the kernels write just the
   // captured prefix, and the schema declares the remaining entries unspecified.

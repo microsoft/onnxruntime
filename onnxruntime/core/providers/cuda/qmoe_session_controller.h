@@ -840,6 +840,54 @@ class QMoESessionController {
           }
         }
       }
+      // DXGI Budget/CurrentUsage and cudaMemGetInfo on WDDM are per-process and blind to dedicated VRAM already
+      // held by other processes; query NVML by adapter UUID for true device-wide free physical VRAM.
+      struct NvmlMemInfo {
+        unsigned long long total;
+        unsigned long long free;
+        unsigned long long used;
+      };
+      struct NvmlDynamic {
+        using FnInit = int (*)();
+        using FnByUuid = int (*)(const char*, void**);
+        using FnByIdx = int (*)(unsigned int, void**);
+        using FnMem = int (*)(void*, NvmlMemInfo*);
+        FnByUuid by_uuid{nullptr};
+        FnByIdx by_idx{nullptr};
+        FnMem mem{nullptr};
+        bool ok{false};
+      };
+      static const NvmlDynamic nvml = []() {
+        NvmlDynamic n{};
+        HMODULE mod = LoadLibraryW(L"nvml.dll");
+        if (!mod) return n;
+        auto init_fn = reinterpret_cast<NvmlDynamic::FnInit>(GetProcAddress(mod, "nvmlInit_v2"));
+        if (!init_fn) init_fn = reinterpret_cast<NvmlDynamic::FnInit>(GetProcAddress(mod, "nvmlInit"));
+        n.by_uuid = reinterpret_cast<NvmlDynamic::FnByUuid>(GetProcAddress(mod, "nvmlDeviceGetHandleByUUID"));
+        n.by_idx = reinterpret_cast<NvmlDynamic::FnByIdx>(GetProcAddress(mod, "nvmlDeviceGetHandleByIndex_v2"));
+        n.mem = reinterpret_cast<NvmlDynamic::FnMem>(GetProcAddress(mod, "nvmlDeviceGetMemoryInfo"));
+        n.ok = init_fn && (n.by_uuid || n.by_idx) && n.mem && (init_fn() == 0);
+        return n;
+      }();
+      if (nvml.ok) {
+        const auto* u = reinterpret_cast<const uint8_t*>(prop.uuid.bytes);
+        char uuid_str[64]{};
+        std::snprintf(uuid_str, sizeof(uuid_str),
+                      "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                      u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                      u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+        void* nvml_dev = nullptr;
+        int rc = nvml.by_uuid ? nvml.by_uuid(uuid_str, &nvml_dev) : -1;
+        if (rc != 0 && nvml.by_idx) {
+          rc = nvml.by_idx(static_cast<unsigned int>(device_id), &nvml_dev);
+        }
+        NvmlMemInfo m{};
+        if (rc == 0 && nvml_dev != nullptr && nvml.mem(nvml_dev, &m) == 0 && m.total > 0) {
+          // m.free already reflects all processes' dedicated VRAM usage; keep 640 MiB OS/WDDM margin.
+          const uint64_t nvml_usable = (m.free > (640ULL << 20)) ? (m.free - (640ULL << 20)) : 0ULL;
+          usable_free = std::min(usable_free, nvml_usable);
+        }
+      }
     } else {
       usable_free = (usable_free > wddm_os_reserve) ? (usable_free - wddm_os_reserve) : 0ULL;
     }
@@ -1252,7 +1300,7 @@ class QMoESessionController {
       if (!policy.device_working_bytes_explicit && policy.device_working_bytes < (560ULL << 20)) {
         policy.device_working_bytes = 560ULL << 20;
       }
-      uint64_t auto_pinned_target = 192ULL << 20;
+      uint64_t auto_pinned_target = 288ULL << 20;
       bool has_sufficient_ram = true;
 #if defined(_WIN32)
       MEMORYSTATUSEX mem_stat{};
@@ -1407,10 +1455,12 @@ class QMoESessionController {
       }
     }
 
-    // Moves node `idx` to one more resident slot. Spare slots exist only while a node is adaptively and partially
-    // resident, so the byte delta (and the node cap) is computed from the complete resident+spare cost before/after.
+    // Moves node `idx` to one more resident slot. Spare slots exist only while a QMoE node is adaptively and partially
+    // resident (MoEPacked promotes in-place into unpinned resident slots and allocates no spare slots).
     auto spare_slots_for = [&](size_t idx, int32_t resident) -> int32_t {
-      return (is_adaptive && resident > 0 && resident < nodes[idx]->GetSourceDescriptor().num_experts) ? 2 : 0;
+      const auto& desc = nodes[idx]->GetSourceDescriptor();
+      if (desc.op_type == "MoEPacked") return 0;
+      return (is_adaptive && resident > 0 && resident < desc.num_experts) ? 2 : 0;
     };
     auto try_add_slot = [&](size_t idx) -> bool {
       const auto& desc = nodes[idx]->GetSourceDescriptor();
@@ -1716,6 +1766,58 @@ class QMoESessionController {
       total_resident_slots += plan.resident_slots;
       total_spare_slots += plan.spare_slots;
     }
+
+#if defined(_WIN32)
+    // On >=48 GiB Windows hosts with unbounded cold RAM cache, prefetch cold file-mapped experts sequentially into
+    // physical RAM at session initialization (preserving >=6 GiB free RAM) to eliminate 4 KB SSD page faults on the
+    // critical path of prefill and doorbell decode.
+    if (!use_bounded_file_cache && partial_layers > 0) {
+      char pf_buf[8]{};
+      const DWORD pf_len = GetEnvironmentVariableA("ORT_QMOE_WIN_PREFETCH_COLD", pf_buf, sizeof(pf_buf));
+      if (!(pf_len > 0 && pf_buf[0] == '0')) {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys >= (48ULL << 30) && ms.ullAvailPhys > (14ULL << 30)) {
+          uint64_t pf_budget = std::min<uint64_t>(ms.ullAvailPhys - (12ULL << 30), 20ULL << 30);
+          std::vector<WIN32_MEMORY_RANGE_ENTRY> batch;
+          batch.reserve(512);
+          uint64_t batch_bytes = 0;
+          size_t max_rank = 0;
+          for (size_t i = 0; i < num_layers; ++i) {
+            max_rank = std::max(max_rank, per_layer_ranked[i].size());
+          }
+          for (size_t r = 0; r < max_rank && pf_budget > 0; ++r) {
+            for (size_t i = 0; i < num_layers && pf_budget > 0; ++i) {
+              if (r < static_cast<size_t>(resident_counts[i]) || r >= per_layer_ranked[i].size()) continue;
+              const int32_t exp = per_layer_ranked[i][r];
+              const auto& desc = nodes[i]->GetSourceDescriptor();
+              if (exp < 0 || exp >= desc.num_experts) continue;
+              for (const auto& opt_bank : desc.banks) {
+                if (!opt_bank.has_value() || !opt_bank->host_data || opt_bank->bytes_per_expert == 0) continue;
+                if (opt_bank->bytes_per_expert > pf_budget) {
+                  pf_budget = 0;
+                  break;
+                }
+                const uint8_t* ptr = static_cast<const uint8_t*>(opt_bank->host_data) +
+                                     static_cast<size_t>(exp) * opt_bank->bytes_per_expert;
+                batch.push_back({const_cast<uint8_t*>(ptr), opt_bank->bytes_per_expert});
+                batch_bytes += opt_bank->bytes_per_expert;
+                pf_budget -= opt_bank->bytes_per_expert;
+                if (batch.size() >= 512 || batch_bytes >= (128ULL << 20)) {
+                  static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), batch.size(), batch.data(), 0));
+                  batch.clear();
+                  batch_bytes = 0;
+                }
+              }
+            }
+          }
+          if (!batch.empty()) {
+            static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), batch.size(), batch.data(), 0));
+          }
+        }
+      }
+    }
+#endif
 
 #if defined(_WIN32)
     static_cast<void>(SetProcessWorkingSetSizeEx(

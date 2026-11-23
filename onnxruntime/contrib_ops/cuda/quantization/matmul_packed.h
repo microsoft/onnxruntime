@@ -34,6 +34,9 @@ struct MatMulPackedParams {
   bool fp32_prefill{false};
 };
 
+Status StageMatMulPackedHostInput(cudaStream_t stream, const uint32_t* ready,
+                                 const void* host_input, void* device_input, size_t bytes);
+
 Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported);
 
 Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m, size_t& workspace_bytes);

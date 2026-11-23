@@ -37,6 +37,23 @@ constexpr size_t kPBytes = kMaxGroup * kPStride * sizeof(__nv_bfloat16);
 // sQ is only used to load qf[][] into registers before the tile loop and aliases sK thereafter.
 constexpr size_t kSharedBytes = 2 * kKBytes + kSBytes + kPBytes + 2 * kMaxGroup * sizeof(float);
 
+// Split plan of the split-K decode kernels for a grid of at most kMaxPlanRows query rows: splits[a] is the number of
+// splits per (row, KV head) when the first a rows are active (DynamicSparseAttentionData::active_rows). The kernels map
+// their linear CTA index over the active rows only, so a window with fewer active rows gets more, shorter splits from
+// the same captured grid; the merge kernel reads the same entry.
+constexpr int kMaxPlanRows = 8;
+constexpr int kMaxPlanSplits = 64;
+struct DecodeSplitPlan {
+  int enabled = 0;
+  int splits[kMaxPlanRows + 1] = {};
+};
+
+__device__ __forceinline__ int ActiveRows(const int64_t* active_rows, int rows) {
+  if (active_rows == nullptr) return rows;
+  const int64_t active = *active_rows;
+  return active > 0 && active < rows ? static_cast<int>(active) : rows;
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t SmemAddr(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -457,7 +474,9 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
     int kv_num_heads,
     int capacity,
     int max_selected,
-    float scale) {
+    float scale,
+    const int64_t* __restrict__ active_rows = nullptr,
+    DecodeSplitPlan plan = {}) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(kCandTile == 32 || kCandTile == 64, "kCandTile must be 32 or 64");
   constexpr int kCandPStride = kCandTile + 8;
@@ -479,7 +498,19 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const int warp = tid >> 5;
   const int r0 = lane >> 2;
   const int t = lane & 3;
-  const int row = blockIdx.x;
+  int row = blockIdx.x;
+  int split = static_cast<int>(blockIdx.z);
+  if constexpr (kSplitK) {
+    if (plan.enabled) {
+      // Spread the grid's CTAs of this KV head over the active rows: plan.splits[active] splits per row.
+      const int active = ActiveRows(active_rows, static_cast<int>(gridDim.x));
+      split_count = plan.splits[active];
+      const int linear = static_cast<int>(blockIdx.x * gridDim.z + blockIdx.z);
+      row = linear / split_count;
+      split = linear - row * split_count;
+      if (row >= active) return;
+    }
+  }
   const int kv_head = blockIdx.y;
   const int batch = row / sequence_length;
   const int s = row - batch * sequence_length;
@@ -498,7 +529,6 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   int tile_begin = 0;
   int tiles = (count + kCandTile - 1) / kCandTile;
   if constexpr (kSplitK) {
-    const int split = static_cast<int>(blockIdx.z);
     const int tiles_per_split = (tiles + split_count - 1) / split_count;
     const int first = min(tiles, split * tiles_per_split);
     tiles = min(tiles, first + tiles_per_split) - first;
@@ -829,7 +859,6 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const float sum1 = (ls1.x + ls1.y) + (ls1.z + ls1.w);
 
   if constexpr (kSplitK) {
-    const int split = static_cast<int>(blockIdx.z);
     const int partial_block0 = (row * num_heads + kv_head * group + r0) * split_count + split;
     const int partial_block1 = partial_block0 + 8 * split_count;
     if (warp == 0 && t == 0) {
@@ -888,6 +917,8 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   (void)capacity;
   (void)max_selected;
   (void)scale;
+  (void)active_rows;
+  (void)plan;
 #endif
 }
 

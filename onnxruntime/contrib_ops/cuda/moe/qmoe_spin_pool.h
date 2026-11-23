@@ -188,6 +188,27 @@ inline bool IsWinEnvEnabled(const char* name, bool default_value) noexcept {
   return std::strcmp(buf, "0") != 0;
 }
 
+inline void DisableWindowsPowerThrottlingCurrentThread() noexcept {
+#if defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+  static std::once_flag proc_once;
+  std::call_once(proc_once, []() {
+    PROCESS_POWER_THROTTLING_STATE ps{};
+    ps.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    ps.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    ps.StateMask = 0;
+    static_cast<void>(SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &ps, sizeof(ps)));
+  });
+#endif
+#if defined(THREAD_POWER_THROTTLING_CURRENT_VERSION) && defined(THREAD_POWER_THROTTLING_EXECUTION_SPEED)
+  THREAD_POWER_THROTTLING_STATE ts{};
+  ts.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+  ts.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+  ts.StateMask = 0;
+  static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &ts, sizeof(ts)));
+#endif
+  static_cast<void>(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
+}
+
 inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nullptr) {
   DWORD_PTR proc_mask = 0, sys_mask = 0;
   if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) || proc_mask == 0) {
@@ -528,6 +549,7 @@ class SpinPool final {
       }
     }
 #elif defined(_WIN32)
+    DisableWindowsPowerThrottlingCurrentThread();
     const int cpu = CpuForWorker(worker_idx);
     if (cpu >= 0 && cpu < static_cast<int>(sizeof(DWORD_PTR) * 8)) {
       if (SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{1} << cpu) != 0) {

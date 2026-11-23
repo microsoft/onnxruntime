@@ -36,6 +36,12 @@ struct alignas(16) MoEPackedTile {
   int pad;
 };
 
+struct MoEPackedSlotWeights {
+  const uint8_t* gate{};
+  const uint8_t* up{};
+  const uint8_t* down{};
+};
+
 struct alignas(64) MoEPackedDecodePinned {
   volatile int32_t doorbell_seq{0};
   volatile int32_t doorbell_done{0};
@@ -43,7 +49,9 @@ struct alignas(64) MoEPackedDecodePinned {
   int32_t cold_count{0};
   int32_t cold_routes[kMoEPackedMaxDecodeRoutes];
   int32_t cold_experts[kMoEPackedMaxDecodeRoutes];
+  int32_t all_topk_experts[kMoEPackedMaxDecodeRoutes];
   float cold_scales[kMoEPackedMaxDecodeRoutes];
+  int32_t staged_expert_to_slot[512];
   uint16_t host_input[kMoEPackedMaxDecodeRows * kMoEPackedMaxHiddenSize];
   // FP32 sum of the scaled cold-route outputs per token. The finalize kernel adds it to the FP32 resident sum and
   // rounds to T once, as the GPU-only path does; rounding this partial sum to T first would round the output twice.
@@ -69,6 +77,25 @@ struct MoEPackedParams {
   int64_t gate_row_bytes{0};
   int64_t up_row_bytes{0};
   int64_t down_row_bytes{0};
+  int native_slots{0};
+  const MoEPackedSlotWeights* borrowed_weights{nullptr};
+};
+
+inline constexpr int kMoEPackedL2PrefetchMaxRanges = 16;
+
+struct MoEPackedL2PrefetchRanges {
+  const char* ptr[kMoEPackedL2PrefetchMaxRanges];
+  unsigned long long bytes[kMoEPackedL2PrefetchMaxRanges];
+  int count;
+};
+
+// Weights pulled into L2 on a side stream while this layer's GPU work waits for its CPU experts (see
+// decode_l2_prefetch.h). The fork follows the resident experts, so the prefetch does not compete with them.
+struct MoEPackedL2Prefetch {
+  MoEPackedL2PrefetchRanges ranges{};
+  cudaStream_t side{};
+  cudaEvent_t fork{};
+  cudaEvent_t join{};
 };
 
 Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes, size_t& workspace_bytes);
@@ -104,7 +131,14 @@ Status LaunchMoEPackedOffloadDecodeCuda(
     bool skip_tail_cold_only,
     void* d_decode_ws,
     MoEPackedDecodePinned* pinned_dev,
-    void* output);
+    void* output,
+    const uint8_t* const* d_uva_gate_ptrs = nullptr,
+    const uint8_t* const* d_uva_up_ptrs = nullptr,
+    const uint8_t* const* d_uva_down_ptrs = nullptr,
+    int uva_share_256 = 0,
+    int active_rows = 0,
+    const int64_t* d_active_rows = nullptr,
+    const MoEPackedL2Prefetch* l2_prefetch = nullptr);
 
 Status LaunchMoEPackedSoftmaxTopKCuda(
     cudaStream_t stream,
@@ -131,6 +165,15 @@ Status LaunchMoEPackedGroupTilesCuda(
     int max_tiles,
     const MoEPackedParams& params,
     void* d_fc1_out,
+    void* d_fc2_out);
+
+Status LaunchMoEPackedScatterRoutesCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* d_src_rows,
+    const int32_t* d_dst_route_indices,
+    int num_cpu_routes,
+    int hidden_size,
     void* d_fc2_out);
 
 Status LaunchMoEPackedFinalizeOnlyCuda(

@@ -4,19 +4,38 @@
 #include "contrib_ops/cuda/quantization/matmul_packed.h"
 
 #include <algorithm>
+#include <cuda/atomic>
 #include <gsl/util>
 #include <type_traits>
 
+#include "contrib_ops/cuda/moe/moe_packed_handoff.h"
 #include "contrib_ops/cuda/quantization/gguf_quant_cuda.cuh"
+#include "contrib_ops/cuda/quantization/matmul_packed_q6k_pdl.cuh"
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
 namespace {
+
+__global__ void StageHostInput(const uint32_t* flag, const uint4* src, uint4* dst, size_t vectors) {
+  if (threadIdx.x == 0) {
+    const ::cuda::atomic_ref<const uint32_t, ::cuda::thread_scope_system> ready(*flag);
+    while (ready.load(::cuda::memory_order_acquire) == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+      __nanosleep(128);
+#endif
+    }
+  }
+  __syncthreads();
+  for (size_t i = threadIdx.x; i < vectors; i += blockDim.x) {
+    dst[i] = __ldcg(src + i);
+  }
+}
 
 template <typename CudaT>
 __device__ __forceinline__ CudaT ApplyMatMulPackedActivation(CudaT val, int activation_type) {
@@ -32,8 +51,12 @@ __device__ __forceinline__ CudaT ApplyMatMulPackedActivation(CudaT val, int acti
 // Warp-K-Split Tensor-Core BF16 GEMV/GEMM kernel for M in 1..8 on large-N projections (e.g. lm_head).
 // KW warps (KW*32 threads) split K across the KW warps with zero __syncthreads() in the K-loop,
 // while computing MT*16 output columns per CTA.
+// kComputeFirst: launched with programmatic dependent launch right behind a kernel that triggers at its start and
+// whose own start implies that `a` is complete (the MoEPacked wait, see DirectlyFollowsMoEPackedWait). The kernel then
+// computes everything while that kernel still runs and waits for it only before storing, because `y` may reuse memory
+// the previous op still reads.
 template <int KW, int MT, int kCompileType, int kChunk = 32, bool kAlignedNvfp4Rows = false,
-          bool kAlignedQ8Rows = false, bool kFullNvfp4Tile = false>
+          bool kAlignedQ8Rows = false, bool kFullNvfp4Tile = false, bool kComputeFirst = false>
 __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
     const __nv_bfloat16* __restrict__ a,
     MatMulPackedParams p,
@@ -41,6 +64,12 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
     int m_rt) {
   constexpr int kThreads = KW * 32;
   __shared__ float s_red[KW][MT * 16][8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if constexpr (kComputeFirst) {
+    // The next kernel waits for this one before it reads `y`.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
+#endif
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -359,6 +388,11 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
     s_red[warp][m * 16 + g + 8][2 * t + 1] = acc[m][3];
   }
   __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if constexpr (kComputeFirst) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
+#endif
 
   for (int idx = tid; idx < MT * 16 * 8; idx += kThreads) {
     const int row_m = idx / (MT * 16);
@@ -960,9 +994,105 @@ void LaunchMatMulPackedBf16ContiguousK(
       MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, kChunk>
           <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
       return;
+    case kGgmlTypeQ5_K:
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ5_K, kChunk>
+          <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
+      return;
+    case kGgmlTypeIQ4_XS:
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ4_XS, kChunk>
+          <<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
+      return;
     default:
       ORT_THROW("MatMulPacked contiguous-K kernel does not support packed_type=", params.ggml_type);
   }
+}
+
+// Q6_K-only launch of the contiguous-K tensor-core kernel (KW warps, MT 16-row tiles per CTA).
+template <int KW, int MT>
+void LaunchMatMulPackedQ6KContiguousK(cudaStream_t stream, const __nv_bfloat16* a, const MatMulPackedParams& params,
+                                      __nv_bfloat16* y, int rows) {
+  using namespace onnxruntime::contrib::gguf_quant;
+  const dim3 grid(static_cast<unsigned int>((params.n + MT * 16 - 1) / (MT * 16)));
+  if ((reinterpret_cast<uintptr_t>(params.b_data) & 3u) == 0 && (params.row_bytes & 3) == 0) {
+    MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, 128, false, true><<<grid, KW * 32, 0, stream>>>(
+        a, params, y, rows);
+  } else {
+    MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ6_K, 128><<<grid, KW * 32, 0, stream>>>(a, params, y, rows);
+  }
+}
+
+// ORT_MATMUL_PACKED_Q6K_PDL (default 1): run the <20, 1> Q6_K launch as matmul_packed_q6k_pdl::Q6KNarrowKernel, which
+// issues all weight loads before waiting for the producer kernel (programmatic dependent launch) and gives
+// bit-identical outputs. Returns false (launching nothing) when the current device or its loaded image lacks sm_90
+// support.
+bool LaunchMatMulPackedQ6KNarrowPdl(cudaStream_t stream, const __nv_bfloat16* a, const MatMulPackedParams& params,
+                                    __nv_bfloat16* y, int rows) {
+  namespace q6 = matmul_packed_q6k_pdl;
+  static const bool enabled = [] {
+    const char* v = std::getenv("ORT_MATMUL_PACKED_Q6K_PDL");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
+  if (!enabled || !q6::Supports(params.k, params.n) || !sm90_images.Get([](int device) {
+        return onnxruntime::cuda::DeviceRunsSm90Kernels(device, q6::Q6KNarrowKernel<true>,
+                                                        q6::Q6KNarrowKernel<false>);
+      })) {
+    return false;
+  }
+  const q6::Params p{params.b_data, params.global_scale, params.row_bytes, params.k, params.n, params.activation_type};
+  const bool aligned = (reinterpret_cast<uintptr_t>(params.b_data) & 3u) == 0 && (params.row_bytes & 3) == 0;
+  if (q6::Launch(stream, a, p, y, rows, aligned) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  return true;
+}
+
+// The Q8_0 <16, 1, 64> decode launch (the shared-expert down projection) captured directly behind the MoEPacked wait
+// kernel: launched with programmatic dependent launch in compute-first mode, it computes during the CPU expert wait and
+// only stores after it. ORT_MATMUL_PACKED_COMPUTE_FIRST=0 disables it. Returns false when not applicable.
+bool LaunchMatMulPackedQ8ComputeFirst(cudaStream_t stream, const __nv_bfloat16* a, const MatMulPackedParams& params,
+                                      __nv_bfloat16* y, int rows) {
+  using namespace onnxruntime::contrib::gguf_quant;
+  constexpr int KW = 16;
+  constexpr int MT = 1;
+  static const bool enabled = [] {
+    const char* v = std::getenv("ORT_MATMUL_PACKED_COMPUTE_FIRST");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
+  if (!enabled || params.ggml_type != kGgmlTypeQ8_0 || !sm90_images.Get([](int device) {
+        return onnxruntime::cuda::DeviceRunsSm90Kernels(
+            device, MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, false, false, true>,
+            MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, true, false, true>);
+      }) ||
+      !DirectlyFollowsMoEPackedWait(stream, a, static_cast<size_t>(rows) * params.k * sizeof(__nv_bfloat16))) {
+    return false;
+  }
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(static_cast<unsigned int>((params.n + MT * 16 - 1) / (MT * 16)));
+  config.blockDim = dim3(KW * 32);
+  config.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attr;
+  config.numAttrs = 1;
+  const bool aligned = (reinterpret_cast<uintptr_t>(params.b_data) & 15u) == 0 && (params.row_bytes & 15) == 0;
+  const cudaError_t err =
+      aligned ? cudaLaunchKernelEx(&config,
+                                   MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, true, false,
+                                                                      true>,
+                                   a, params, y, rows)
+              : cudaLaunchKernelEx(&config,
+                                   MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, false,
+                                                                      false, true>,
+                                   a, params, y, rows);
+  if (err != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  return true;
 }
 
 template <typename CudaT>
@@ -989,34 +1119,68 @@ Status DispatchMatMulPackedCuda(
     if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
       if (params.bf16_tc_supported && !params.allow_unrounded_gemv &&
           params.ggml_type == kGgmlTypeQ6_K && (params.k % 128) == 0) {
-        const int num_halves = params.k >> 7;
-        if (params.n <= 1024 && (num_halves % 10) == 0) {
-          LaunchMatMulPackedBf16ContiguousK<10, 1, 128>(stream, a, params, y, m_int);
-        } else if (params.n <= 2560) {
-          if ((num_halves % 8) == 0) {
-            LaunchMatMulPackedBf16ContiguousK<8, 1, 128>(stream, a, params, y, m_int);
-          } else {
-            LaunchMatMulPackedBf16ContiguousK<4, 1, 128>(stream, a, params, y, m_int);
+        // Below the LM-head width, choose the warps per CTA from the CTA count (one 16-row tile each): wide outputs
+        // (640+ CTAs) run 4 warps that each stream several 128-weight halves, narrow ones (<= 200 CTAs, fewer than
+        // two per SM) run 20 warps so that the K split still keeps every SM busy.
+        if (params.n < 32768) {
+          const int ctas = (params.n + 15) / 16;
+          if (ctas >= 640) {
+            LaunchMatMulPackedQ6KContiguousK<4, 1>(stream, a, params, y, m_int);
+            return CUDA_CALL(cudaGetLastError());
           }
+          if (ctas <= 200) {
+            if (!LaunchMatMulPackedQ6KNarrowPdl(stream, a, params, y, m_int)) {
+              LaunchMatMulPackedQ6KContiguousK<20, 1>(stream, a, params, y, m_int);
+            }
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+        const int num_halves = params.k >> 7;
+        if ((num_halves % 10) == 0) {
+          if (params.n >= 32768) {
+            LaunchMatMulPackedBf16ContiguousK<10, 2, 128>(stream, a, params, y, m_int);
+          } else {
+            LaunchMatMulPackedBf16ContiguousK<10, 1, 128>(stream, a, params, y, m_int);
+          }
+        } else if ((num_halves % 8) == 0) {
+          if (params.n >= 32768) {
+            LaunchMatMulPackedBf16ContiguousK<8, 2, 128>(stream, a, params, y, m_int);
+          } else {
+            LaunchMatMulPackedBf16ContiguousK<8, 1, 128>(stream, a, params, y, m_int);
+          }
+        } else if (params.n <= 2560) {
+          LaunchMatMulPackedBf16ContiguousK<4, 1, 128>(stream, a, params, y, m_int);
         } else {
           LaunchMatMulPackedBf16ContiguousK<4, 2, 128>(stream, a, params, y, m_int);
         }
         return CUDA_CALL(cudaGetLastError());
       }
       if (params.bf16_tc_supported && !params.allow_unrounded_gemv && params.k % 64 == 0 &&
-          (params.ggml_type == kGgmlTypeQ8_0 || params.ggml_type == kGgmlTypeIQ2_XXS ||
+          (params.ggml_type == kGgmlTypeQ8_0 || params.ggml_type == kGgmlTypeQ5_K ||
+           params.ggml_type == kGgmlTypeIQ4_XS || params.ggml_type == kGgmlTypeIQ2_XXS ||
            params.ggml_type == kGgmlTypeNVFP4)) {
         const bool wide = params.ggml_type == kGgmlTypeNVFP4 && params.k % 128 == 0;
-        if (params.n >= 8192) {
+        if (params.n >= 65536) {
           if (wide)
-            LaunchMatMulPackedBf16ContiguousK<4, 2, 128>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 4, 128>(stream, a, params, y, m_int);
           else
-            LaunchMatMulPackedBf16ContiguousK<4, 2, 64>(stream, a, params, y, m_int);
+            LaunchMatMulPackedBf16ContiguousK<8, 4, 64>(stream, a, params, y, m_int);
+        } else if (params.n >= 32768) {
+          if (wide)
+            LaunchMatMulPackedBf16ContiguousK<8, 2, 128>(stream, a, params, y, m_int);
+          else
+            LaunchMatMulPackedBf16ContiguousK<8, 2, 64>(stream, a, params, y, m_int);
+        } else if (params.n >= 8192) {
+          if (wide)
+            LaunchMatMulPackedBf16ContiguousK<8, 1, 128>(stream, a, params, y, m_int);
+          else
+            LaunchMatMulPackedBf16ContiguousK<8, 1, 64>(stream, a, params, y, m_int);
         } else {
-          if (wide)
+          if (wide) {
             LaunchMatMulPackedBf16ContiguousK<16, 1, 128>(stream, a, params, y, m_int);
-          else
+          } else if (!LaunchMatMulPackedQ8ComputeFirst(stream, a, params, y, m_int)) {
             LaunchMatMulPackedBf16ContiguousK<16, 1, 64>(stream, a, params, y, m_int);
+          }
         }
         return CUDA_CALL(cudaGetLastError());
       }
@@ -1201,6 +1365,13 @@ Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported) {
   CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, MatMulPackedBf16TcWarpKSplitKernel<4, 2, -1>));
   supported = attributes.ptxVersion >= 80;
   return Status::OK();
+}
+
+Status StageMatMulPackedHostInput(cudaStream_t stream, const uint32_t* ready,
+                                 const void* host_input, void* device_input, size_t bytes) {
+  StageHostInput<<<1, 256, 0, stream>>>(ready, static_cast<const uint4*>(host_input),
+                                      static_cast<uint4*>(device_input), bytes / sizeof(uint4));
+  return CUDA_CALL(cudaGetLastError());
 }
 
 Status LaunchMatMulPackedCuda(
