@@ -1350,6 +1350,8 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedExternalBiasDiscoveryDoesNotOpenFilesAnd
     fixture.Branch(true);
     auto proto = *fixture.graph.GetConstantInitializer(fixture.bias->Name(), false);
     const auto bits = proto.raw_data();
+    auto bits_type = proto.data_type();
+    ORT_UNUSED_PARAMETER(bits_type);
     if (available) {
       std::ofstream file(cleanup.path, std::ios::binary);
       file.write(bits.data(), static_cast<std::streamsize>(bits.size()));
@@ -1378,7 +1380,22 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedExternalBiasDiscoveryDoesNotOpenFilesAnd
     OrtValue flat;
     ASSERT_TRUE(fixture.graph.GetOrtValueInitializer(target->InputDefs()[2]->Name(), flat, false));
     EXPECT_EQ(flat.Get<Tensor>().Shape(), (TensorShape{10240}));
-    EXPECT_EQ(std::memcmp(flat.Get<Tensor>().DataRaw(), bits.data(), bits.size()), 0);
+
+    if constexpr (onnxruntime::endian::native == onnxruntime::endian::little) {
+      EXPECT_EQ(std::memcmp(flat.Get<Tensor>().DataRaw(), bits.data(), bits.size()), 0);
+    } else {
+      std::vector<char> data_native;
+      data_native.resize(flat.Get<Tensor>().SizeInBytes());
+
+      size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(bits_type));
+
+      auto src_span = gsl::make_span(reinterpret_cast<const unsigned char*>(flat.Get<Tensor>().DataRaw()), data_native.size());
+      auto dst_span = gsl::make_span(reinterpret_cast<unsigned char*>(data_native.data()), data_native.size());
+      ORT_THROW_IF_ERROR(onnxruntime::utils::ReadLittleEndian(element_size, src_span, dst_span));
+
+      EXPECT_EQ(data_native.size(), bits.size());
+      EXPECT_EQ(std::memcmp(data_native.data(), bits.data(), bits.size()), 0);
+    }
   }
 }
 
