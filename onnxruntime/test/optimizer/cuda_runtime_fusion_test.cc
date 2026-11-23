@@ -10,6 +10,8 @@
 #include <limits>
 #include <optional>
 
+#include "core/common/endian.h"
+#include "core/common/endian_utils.h"
 #include "core/framework/op_kernel.h"
 #include "core/framework/tensor_external_data_info.h"
 #include "core/framework/tensorprotoutils.h"
@@ -731,7 +733,22 @@ TEST_F(CUDARuntimeFusionHostTest, ContractFamilyIsIndependentOfDimensionsAndDtyp
           OrtValue flat;
           if (fixture.graph.GetOrtValueInitializer(target.InputDefs()[2]->Name(), flat, false)) {
             EXPECT_EQ(flat.Get<Tensor>().Shape(), (TensorShape{dims[0]}));
-            EXPECT_EQ(std::memcmp(flat.Get<Tensor>().DataRaw(), bias_bits.data(), bias_bits.size()), 0);
+
+            if constexpr (onnxruntime::endian::native == onnxruntime::endian::little) {
+              EXPECT_EQ(std::memcmp(flat.Get<Tensor>().DataRaw(), bias_bits.data(), bias_bits.size()), 0);
+            } else {
+              std::vector<char> data_native;
+              data_native.resize(flat.Get<Tensor>().SizeInBytes());
+
+              size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(type));
+
+              auto src_span = gsl::make_span(reinterpret_cast<const unsigned char*>(flat.Get<Tensor>().DataRaw()), data_native.size());
+              auto dst_span = gsl::make_span(reinterpret_cast<unsigned char*>(data_native.data()), data_native.size());
+              ORT_THROW_IF_ERROR(onnxruntime::utils::ReadLittleEndian(element_size, src_span, dst_span));
+
+              EXPECT_EQ(data_native.size(), bias_bits.size());
+              EXPECT_EQ(std::memcmp(data_native.data(), bias_bits.data(), bias_bits.size()), 0);
+            }
           } else {
             const auto* proto = fixture.graph.GetConstantInitializer(target.InputDefs()[2]->Name(), false);
             ASSERT_NE(proto, nullptr);
