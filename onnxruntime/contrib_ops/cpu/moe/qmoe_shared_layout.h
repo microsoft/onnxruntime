@@ -577,6 +577,7 @@ struct SwiGluParams {
   float alpha = 1.0f;
   float beta = 0.0f;
   float limit = std::numeric_limits<float>::infinity();
+  bool is_situ = false;
 };
 
 uint8_t WeightCodeAt(const uint8_t* weights, int64_t n_total, int64_t k_total, int64_t n, int64_t k);

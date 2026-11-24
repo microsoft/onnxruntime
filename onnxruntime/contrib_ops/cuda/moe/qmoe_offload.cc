@@ -735,6 +735,18 @@ struct QMoEOffload::SharedLayerCache {
         return sp;
       }
     }
+    if (fc1_w != nullptr && scope != nullptr) {
+      for (auto& [key, vec] : mreg) {
+        if (key.first != dev_id) continue;
+        for (auto vit = vec.rbegin(); vit != vec.rend(); ++vit) {
+          auto sp = vit->lock();
+          if (sp && sp->owner != nullptr && sp->session_scope == scope && sp->fc1_w_id == fc1_w &&
+              sp->num_experts == num_e && sp->hidden_size == hid && sp->inter_size == inter) {
+            return sp;
+          }
+        }
+      }
+    }
     return nullptr;
   }
 };
@@ -1309,7 +1321,8 @@ bool TryPrepareQMoEPrefillDmaLayer(
   }
   if (!has_offload_cache) return false;
 
-  if (layer_index == 0 && ConsumeQMoEPrefillNewTurn(req_session_scope)) {
+  const bool consumed_new_turn = ConsumeQMoEPrefillNewTurn(req_session_scope);
+  if (consumed_new_turn) {
     g_step_prefill_remaining_tokens.store(0, std::memory_order_release);
     FinalizeQMoEPrefillAndSeedDecode(device_id, exec_stream, req_session_scope);
   }
@@ -1415,11 +1428,14 @@ bool TryPrepareQMoEPrefillDmaLayer(
     state.hist_layer_cap = required_hist_layers;
   }
 
-  if (layer_index == 0) {
+  const bool is_first_stage_layer =
+      (layer_index == 0) || !state.prefill_active ||
+      (!state.dense_layers.empty() && layer_index == state.dense_layers.begin()->first);
+  if (is_first_stage_layer) {
     if (ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SUPPRESS_PREFILL_SPIN", 0) == 1) {
       qmoe::CpuBudgetGroup::Default().EnterPrefillOrAuxPhase(g_shared_spin_pool_ptr.load(std::memory_order_acquire));
     }
-    const bool new_turn = ConsumeQMoEPrefillNewTurn(req_session_scope);
+    const bool new_turn = consumed_new_turn || ConsumeQMoEPrefillNewTurn(req_session_scope);
     if (new_turn || !state.prefill_active) {
       state.total_prefill_tokens_accum = 0;
       state.buffered_layer[0] = state.buffered_layer[1] = -1;
@@ -2110,15 +2126,46 @@ void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const 
     }
   }
 
-  const int total_routes = static_cast<int>(total_tokens) * 10;
+  std::map<int64_t, const uint8_t*> dense_fc1_by_layer;
+  if (!host_hist.empty()) {
+    std::lock_guard<std::mutex> dl_lock(state.mutex);
+    for (const auto& [dl_idx, dl] : state.dense_layers) {
+      dense_fc1_by_layer[dl_idx] = dl.fc1_w;
+    }
+  }
+
+  std::vector<int> merged_hist;
   for (const auto& [l_idx, owner] : layers) {
     if (total_tokens <= 8192) {
       owner->RestoreDecodeExtensionConfig();
     }
-    const int* l_hist = (!host_hist.empty() && l_idx >= 0 && l_idx < hist_layers &&
-                         owner->num_experts_ <= hist_stride)
-                            ? (host_hist.data() + static_cast<size_t>(l_idx) * static_cast<size_t>(hist_stride))
-                            : nullptr;
+    const int* l_hist = nullptr;
+    int share_visits = 1;
+    if (!host_hist.empty() && l_idx >= 0 && l_idx < hist_layers && owner->num_experts_ <= hist_stride) {
+      const uint8_t* owner_fc1 = owner->nvfp4_fc1_w_ ? static_cast<const uint8_t*>(owner->nvfp4_fc1_w_->DataRaw()) : nullptr;
+      if (owner_fc1 != nullptr) {
+        merged_hist.assign(static_cast<size_t>(owner->num_experts_), 0);
+        share_visits = 0;
+        for (const auto& [dl_idx, dl_fc1] : dense_fc1_by_layer) {
+          if (dl_fc1 == owner_fc1 && dl_idx >= 0 && dl_idx < hist_layers) {
+            const int* src_h = host_hist.data() + static_cast<size_t>(dl_idx) * static_cast<size_t>(hist_stride);
+            for (int e = 0; e < owner->num_experts_; ++e) {
+              merged_hist[static_cast<size_t>(e)] += src_h[e];
+            }
+            ++share_visits;
+          }
+        }
+        if (share_visits > 0) {
+          l_hist = merged_hist.data();
+        } else {
+          share_visits = 1;
+          l_hist = host_hist.data() + static_cast<size_t>(l_idx) * static_cast<size_t>(hist_stride);
+        }
+      } else {
+        l_hist = host_hist.data() + static_cast<size_t>(l_idx) * static_cast<size_t>(hist_stride);
+      }
+    }
+    const int total_routes = static_cast<int>(total_tokens) * std::max(1, static_cast<int>(owner->k_)) * share_visits;
     owner->RestoreAndSeedResidentSlab(l_hist, total_routes, seed_enabled, restore_stream);
   }
   if (restore_stream) {
@@ -2690,8 +2737,11 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info,
       v4_policy_(policy),
       v4_plan_(plan) {
   ORT_ENFORCE(!swiglu_limit_after_activation_, "QMoE offload does not support post-activation SwiGLU clipping.");
-  ORT_ENFORCE(!is_situ_ && routing_type_ == 0 && routed_scaling_factor_ == 1.0f,
-              "QMoE offload does not support activation_type='situ' or sigmoid routing.");
+  const bool is_int3_planned = (desc.quant_type == "int" && desc.weight_bits == 3 && desc.weights_prepacked == 0);
+  ORT_ENFORCE(!is_int3_planned || (!is_situ_ && routing_type_ == 0 && routed_scaling_factor_ == 1.0f),
+              "INT3 QMoE offload does not support activation_type='situ' or sigmoid routing.");
+  ORT_ENFORCE((routing_type_ == 0 || routing_type_ == 1) && std::isfinite(routed_scaling_factor_),
+              "QMoE offload supports only softmax or sigmoid routing with finite routed_scaling_factor.");
   for (size_t b = 0; b < 6; ++b) {
     if (desc.banks[b].has_value() && !desc.banks[b]->external_file_path.empty()) {
       v4_bank_paths_[b] = desc.banks[b]->external_file_path.string();
@@ -2778,8 +2828,12 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info,
 QMoEOffload::QMoEOffload(const OpKernelInfo& info)
     : CudaKernel(info), MoEBase(info, GetDeviceProp()) {
   ORT_ENFORCE(!swiglu_limit_after_activation_, "QMoE offload does not support post-activation SwiGLU clipping.");
-  ORT_ENFORCE(!is_situ_ && routing_type_ == 0 && routed_scaling_factor_ == 1.0f,
-              "QMoEOffload does not support activation_type='situ' or sigmoid routing.");
+  const std::string init_quant_type = info.GetAttrOrDefault<std::string>("quant_type", "int");
+  const bool init_nvfp4_or_mxfp4 = (init_quant_type == "nvfp4" || init_quant_type == "mxfp4" || init_quant_type == "fp4");
+  ORT_ENFORCE(init_nvfp4_or_mxfp4 || (!is_situ_ && routing_type_ == 0 && routed_scaling_factor_ == 1.0f),
+              "Legacy INT4 QMoEOffload does not support activation_type='situ' or sigmoid routing.");
+  ORT_ENFORCE((routing_type_ == 0 || routing_type_ == 1) && std::isfinite(routed_scaling_factor_),
+              "QMoEOffload supports only softmax or sigmoid routing with finite routed_scaling_factor.");
   ::onnxruntime::cuda::SetQMoEDeviceArenasShrunkHook(&OnQMoEDeviceArenasShrunk);
   staging_optimization_ = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_OFFLOAD_STAGING_OPT", 0);
   ORT_ENFORCE(staging_optimization_ >= 0 && staging_optimization_ <= 3,
@@ -2896,8 +2950,10 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info)
                 "QMoEOffload does not support mixed expert weight widths.");
   }
 
-  ORT_ENFORCE(activation_type_ == ck::ActivationType::Swiglu && swiglu_fusion_ == 1 && !use_sparse_mixer_,
-              "QMoEOffload requires fused interleaved SwiGLU and full softmax top-k routing.");
+  ORT_ENFORCE(activation_type_ == ck::ActivationType::Swiglu &&
+                  (nvfp4_mode_ ? (swiglu_fusion_ == 0 || swiglu_fusion_ == 1) : (swiglu_fusion_ == 1)) &&
+                  !use_sparse_mixer_,
+              "QMoEOffload requires fused interleaved SwiGLU/SITU and use_sparse_mixer=0.");
   const auto normalize = info.GetAttrOrDefault<int64_t>("normalize_routing_weights", 0);
   ORT_ENFORCE((normalize == 0 || normalize == 1) &&
                   info.GetAttrOrDefault<int64_t>("use_sparse_mixer", 0) == 0 &&
@@ -3203,6 +3259,8 @@ QMoEOffload::~QMoEOffload() {
     std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
     owned_layer_cache_->owner = nullptr;
     owned_layer_cache_->slab_ptr = nullptr;
+    owned_layer_cache_->slot_table_dev_ptr = nullptr;
+    owned_layer_cache_->expert_slot_ptr = nullptr;
     owned_layer_cache_->file_store_ptr = nullptr;
   }
   // If a sticky CUDA context error occurred and device quiescence cannot be guaranteed,
@@ -3535,8 +3593,12 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   // before the value reaches workspace planning or the runner activation parameters.
   swiglu_fusion_ = 1;
 
-  for (int index : {8, 9, 10, 11, 12, 13, 14, 17, 18, 19, 20}) {
+  for (int index : {8, 9, 10, 11, 12, 13, 17, 18, 19, 20}) {
     ORT_ENFORCE(!InputExists(info, index), "QMoEOffload FP4/INT4 unsupported input slot ", index, " is present.");
+  }
+  if (InputExists(info, 14)) {
+    ORT_ENFORCE(routing_type_ == 1 && !int3_bank_mode_,
+                "QMoEOffload input slot 14 (router_bias) requires sigmoid routing on non-INT3 banks.");
   }
 
   layer_index_ = v4_planned_mode_ ? static_cast<int64_t>(v4_plan_.layer_index)
@@ -3748,12 +3810,20 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
             ParseEnvironmentVariableWithDefault<int>("ORT_FORCE_DETERMINISTIC_MOE", 0)) == 1;
     resident_slots_ = std::clamp(static_cast<int>(v4_plan_.resident_slots), 0, num_experts_);
     base_resident_slots_ = resident_slots_;
+    core_resident_slots_ = std::clamp(
+        static_cast<int>(v4_plan_.core_resident_slots > 0 ? v4_plan_.core_resident_slots : resident_slots_),
+        0, resident_slots_);
+    max_resident_slots_ = resident_slots_;
     configured_decode_extension_slots_ = 0;
     decode_extension_slots_ = 0;
     spare_slots_ = std::clamp(static_cast<int>(v4_plan_.spare_slots), 0, 2);
-    if (resident_slots_ == 0 || resident_slots_ == num_experts_ || deterministic_replay_) spare_slots_ = 0;
+    if (resident_slots_ == 0 || (resident_slots_ == num_experts_ && core_resident_slots_ >= num_experts_) ||
+        deterministic_replay_) {
+      spare_slots_ = 0;
+    }
     dummy_slots_ = 0;
     physical_slots_ = resident_slots_ + spare_slots_ + dummy_slots_;
+    max_physical_slots_ = physical_slots_;
     dummy_slot_index_ = -1;
   } else {
     deterministic_replay_ =
@@ -3805,6 +3875,9 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     if (resident_slots_ == 0 || resident_slots_ == num_experts_ || deterministic_replay_) spare_slots_ = 0;
     dummy_slots_ = 0;  // MoeGemvFp4DecodeKernel natively skips slot < 0 without reading weights!
     physical_slots_ = resident_slots_ + spare_slots_ + dummy_slots_;
+    core_resident_slots_ = resident_slots_;
+    max_resident_slots_ = resident_slots_;
+    max_physical_slots_ = physical_slots_;
     dummy_slot_index_ = -1;
   }
   last_cold_routes_.resize(num_experts_);
@@ -4145,7 +4218,39 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
         onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_DISABLE_INT3_TENSORCORE_PREFILL", 0) != 0;
   }
 
-  if (resident_slots_ > 0) {
+  if (v4_planned_mode_ && v4_plan_.shared_weight_primary_layer >= 0) {
+    resident_promotions_ = 0;
+    resident_log_ = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_LOG", 0) == 1;
+    const uint8_t* fc1_w_ptr = nvfp4_fc1_w_ ? static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()) : nullptr;
+    shared_primary_cache_ = SharedLayerCache::FindMatching(
+        device_id_, v4_plan_.shared_weight_primary_layer, num_experts_, hidden_size_, inter_size_,
+        fc1_w_ptr, session_controller_.get());
+    ORT_ENFORCE(shared_primary_cache_ != nullptr && shared_primary_cache_->owner != nullptr,
+                "QMoEOffload shared-weight follower layer ", layer_index_,
+                " failed to locate primary layer cache ", v4_plan_.shared_weight_primary_layer, ".");
+    resident_slots_ = shared_primary_cache_->resident_slots;
+    base_resident_slots_ = resident_slots_;
+    core_resident_slots_ = shared_primary_cache_->owner->core_resident_slots_;
+    max_resident_slots_ = shared_primary_cache_->owner->max_resident_slots_;
+    physical_slots_ = shared_primary_cache_->physical_slots;
+    max_physical_slots_ = shared_primary_cache_->owner->max_physical_slots_;
+    spare_slots_ = std::max(0, physical_slots_ - resident_slots_ - dummy_slots_);
+    resident_bank_offsets_ = shared_primary_cache_->bank_offsets;
+    resident_slab_bytes_ = shared_primary_cache_->owner->resident_slab_bytes_;
+    if (nvfp4_mode_ && !mxfp4_mode_ && !int4_bank_mode_ && !int3_bank_mode_ &&
+        nvfp4_fc1_w_ && nvfp4_fc1_s_ && nvfp4_fc2_w_ && nvfp4_fc2_s_) {
+      const float* fc1_g_base = nvfp4_fc1_g_ ? nvfp4_fc1_g_->Data<float>() : default_global_scales_.data();
+      const float* fc2_g_base = nvfp4_fc2_g_ ? nvfp4_fc2_g_->Data<float>() : default_global_scales_.data();
+      RegisterQMoEDenseLayerHostWeights(
+          device_id_, layer_index_, num_experts_, hidden_size_, inter_size_,
+          static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()),
+          static_cast<const uint8_t*>(nvfp4_fc1_s_->DataRaw()),
+          fc1_g_base,
+          static_cast<const uint8_t*>(nvfp4_fc2_w_->DataRaw()),
+          static_cast<const uint8_t*>(nvfp4_fc2_s_->DataRaw()),
+          fc2_g_base);
+    }
+  } else if (resident_slots_ > 0) {
     if (v4_planned_mode_) {
       resident_promotions_ =
           (!deterministic_replay_ && v4_plan_.enable_background_promotion && spare_slots_ > 0)
@@ -4162,11 +4267,12 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     if (resident_promotions_ == 0 && stream_promotions_ == 0) {
       spare_slots_ = 0;
       physical_slots_ = resident_slots_ + spare_slots_ + dummy_slots_;
+      max_physical_slots_ = physical_slots_;
     }
-    resident_decay_routes_ = std::max(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_DECAY_ROUTES", 4096), 1);
+    resident_decay_routes_ = std::max(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_DECAY_ROUTES", 1024), 1);
     resident_phase_scores_ = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_PHASE_SCORES", 0) == 1;
     resident_margin_percent_ = std::clamp(
-        ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_MARGIN_PERCENT", 125), 100, 10000);
+        ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_MARGIN_PERCENT", 115), 100, 10000);
     marginal_row_weight_ = static_cast<float>(std::clamp(
                                ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_MARGINAL_ROW_WEIGHT_PCT", 80), 0, 100)) /
                            100.0f;
@@ -4174,9 +4280,9 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
                                ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_PRESENCE_EMA_WEIGHT_PCT", 200), 0, 10000)) /
                            100.0f;
     step_promo_budget_ = std::clamp(
-        ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_STEP_PROMOTION_BUDGET", 48), 0, 256);
+        ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_STEP_PROMOTION_BUDGET", 6), 0, 256);
     step_promo_bytes_ = static_cast<size_t>(std::clamp(
-                            ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_STEP_PROMOTION_MIB", 96), 0, 4096))
+                            ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_STEP_PROMOTION_MIB", 16), 0, 4096))
                         << 20;
     if (resident_promotions_ > 0 && !all_expert_banks_registered_ && !host_complement_mode_ &&
         !(file_expert_store_.IsInitialized() && host_cache_mapped_) &&
@@ -4200,12 +4306,26 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     }
     resident_log_ = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_LOG", 0) == 1;
 
-    size_t slab_bytes = 0;
-    for (size_t bank = 0; bank < resident_bank_bytes_.size(); ++bank) {
-      resident_bank_offsets_[bank] = AddSlab(SafeInt<size_t>(resident_bank_bytes_[bank]) * physical_slots_, slab_bytes);
+    if (v4_planned_mode_ && core_resident_slots_ < resident_slots_ && nvfp4_fc1_b_ == nullptr) {
+      vmm_resident_slab_ = onnxruntime::cuda::CudaVmmMultiBankBuffer::TryCreate(
+          device_id_, resident_bank_bytes_.data(), resident_bank_bytes_.size(), physical_slots_,
+          core_resident_slots_ + spare_slots_ + dummy_slots_);
     }
-    resident_slab_bytes_ = slab_bytes;
-    resident_slab_ = AllocateReservedDeviceSlab(slab_bytes);
+    if (vmm_resident_slab_) {
+      for (size_t bank = 0; bank < resident_bank_bytes_.size(); ++bank) {
+        resident_bank_offsets_[bank] = vmm_resident_slab_->BankOffset(bank);
+      }
+      resident_slab_bytes_ = vmm_resident_slab_->MaxMappedBytes();
+      resident_slab_ = ResidentSlab(vmm_resident_slab_->BasePtr(), [](uint8_t*) {});
+    } else {
+      core_resident_slots_ = resident_slots_;
+      size_t slab_bytes = 0;
+      for (size_t bank = 0; bank < resident_bank_bytes_.size(); ++bank) {
+        resident_bank_offsets_[bank] = AddSlab(SafeInt<size_t>(resident_bank_bytes_[bank]) * physical_slots_, slab_bytes);
+      }
+      resident_slab_bytes_ = slab_bytes;
+      resident_slab_ = AllocateReservedDeviceSlab(slab_bytes);
+    }
     if (nvfp4_fc1_b_ != nullptr) {
       resident_fc1_bias_bytes_ = SafeInt<size_t>(physical_slots_) * 2 * inter_size_ * sizeof(uint16_t);
       resident_fc1_bias_slab_ = AllocateReservedDeviceSlab(resident_fc1_bias_bytes_);
@@ -4214,7 +4334,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     // Double-buffered device slot table: 2 epochs * num_experts_ (v3 Section 7.5 / F3).
     slot_table_dev_ = GetTransientScratchBuffer<uint8_t>(SafeInt<size_t>(2) * num_experts_ * sizeof(int));
     ORT_ENFORCE(resident_slab_ != nullptr && slot_table_dev_ != nullptr,
-                "QMoEOffload NVFP4 failed to allocate resident slab of ", slab_bytes, " bytes.");
+                "QMoEOffload NVFP4 failed to allocate resident slab of ", resident_slab_bytes_, " bytes.");
     slot_expert_.assign(physical_slots_, -1);
     expert_slot_.assign(num_experts_, -1);
     file_store_expert_slot_.assign(num_experts_, -1);
@@ -4297,14 +4417,17 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     if (ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_PREPOPULATE", 1) == 1) {
       const float init_ema = static_cast<float>(k_) / static_cast<float>(std::max(1, num_experts_));
       std::vector<int> init_slot_ids(base_resident_slots_);
-      for (int slot = 0; slot < base_resident_slots_; ++slot) {
-        const int expert = initial_experts_[slot];
-        ORT_ENFORCE(expert >= 0 && expert < num_experts_ && expert_slot_[expert] < 0,
-                    "QMoEOffload invalid or duplicate initial_experts entry ", expert, " at slot ", slot, ".");
-        init_slot_ids[slot] = slot;
-        slot_expert_[slot] = expert;
-        expert_slot_[expert] = slot;
-        const float prior = 4.0f + static_cast<float>(base_resident_slots_ - slot) * 0.25f;
+      for (int idx = 0; idx < base_resident_slots_; ++idx) {
+        const int expert = initial_experts_[idx];
+        const int phys_slot = (vmm_resident_slab_ && idx >= core_resident_slots_) ? (idx + spare_slots_) : idx;
+        ORT_ENFORCE(expert >= 0 && expert < num_experts_ && expert_slot_[expert] < 0 && phys_slot < physical_slots_,
+                    "QMoEOffload invalid or duplicate initial_experts entry ", expert, " at slot ", phys_slot, ".");
+        init_slot_ids[idx] = phys_slot;
+        slot_expert_[phys_slot] = expert;
+        expert_slot_[expert] = phys_slot;
+        const float prior =
+            2.5f + 5.5f * (static_cast<float>(base_resident_slots_ - idx) /
+                           static_cast<float>(std::max(1, base_resident_slots_)));
         expert_score_[expert] = prior;
         expert_presence_ema_[expert] = init_ema;
         if (resident_phase_scores_) decode_score_[expert] = prior;
@@ -5211,8 +5334,9 @@ Status QMoEOffload::EnsurePersistentDecodeState(OpKernelContext* context, size_t
     if (decode_state_->doorbell_seq_dev) {
       CUDA_RETURN_IF_ERROR(cudaMemsetAsync(decode_state_->doorbell_seq_dev, 0, sizeof(uint64_t), stream));
     }
-    if (!expert_slot_.empty()) {
-      std::memcpy(decode_state_->pinned_slot_table, expert_slot_.data(),
+    const auto& eff_exp_slot = EffectiveExpertSlot();
+    if (!eff_exp_slot.empty()) {
+      std::memcpy(decode_state_->pinned_slot_table, eff_exp_slot.data(),
                   SafeInt<size_t>(num_experts_) * sizeof(int));
     }
   }
@@ -5605,7 +5729,7 @@ Status QMoEOffload::StepBetweenRuns(cudaStream_t stream) const {
   ORT_RETURN_IF(decode_state_ && !decode_state_->pinned,
                 "QMoEOffload persistent decode pinned buffers were reclaimed; captured CUDA graph is invalid and must be recaptured before replay.");
   const bool new_turn_env =
-      (layer_index_ == 0 && !IsInQMoEWarmup(session_controller_.get()) &&
+      (!IsInQMoEWarmup(session_controller_.get()) &&
        ConsumeQMoEPrefillNewTurn(session_controller_.get()));
   if (layer_index_ == 0 && !IsInQMoEWarmup(session_controller_.get())) {
     MaybeTrimPostWarmupWorkingSet(session_controller_.get());
@@ -5640,15 +5764,23 @@ Status QMoEOffload::StepBetweenRuns(cudaStream_t stream) const {
   const bool should_promote_step =
       !in_step_prefill && !prev_doorbell_in_flight &&
       (!doorbell_enabled_ || !decode_state_ || last_promoted_async_seq_ < async_launched_seq_);
-  if (resident_slots_ > 0 && !IsInQMoEWarmup(session_controller_.get()) && async_work_ && !cross_layer_promo &&
-      should_promote_step) {
+  if (!shared_primary_cache_ && resident_slots_ > 0 && !IsInQMoEWarmup(session_controller_.get()) &&
+      async_work_ && !cross_layer_promo && should_promote_step) {
     last_promoted_async_seq_ = async_launched_seq_;
     if (decode_state_) {
       decode_state_->last_promoted_seq = decode_state_->launched_seq;
     }
-    const auto& prev_routes = sync_routes_pending_ ? last_cold_routes_ : async_work_->expert_routes;
-    ORT_RETURN_IF_ERROR(PromoteResident(stream, prev_routes));
-    sync_routes_pending_ = false;
+    if (sync_routes_pending_) {
+      ORT_RETURN_IF_ERROR(PromoteResident(stream, last_cold_routes_));
+      sync_routes_pending_ = false;
+    } else {
+      InlinedVector<InlinedVector<int>> snap_routes;
+      {
+        std::lock_guard<std::mutex> score_lk(score_mutex_);
+        snap_routes = async_work_->expert_routes;
+      }
+      ORT_RETURN_IF_ERROR(PromoteResident(stream, snap_routes));
+    }
     if (slot_table_dirty_) {
       int* dst_table = CurrentSlotTableDev();
       if (owned_layer_cache_) {
@@ -5723,6 +5855,12 @@ size_t QMoEOffload::LendResidentSlab() const {
   if (!nvfp4_mode_ || resident_slots_ <= 0 || resident_slab_bytes_ == 0 || !resident_slab_) {
     return 0;
   }
+  if (vmm_resident_slab_) {
+    if (vmm_lent_target_slots_ < physical_slots_) {
+      vmm_lent_target_slots_ = physical_slots_;
+    }
+    return EvictElasticBytes(vmm_resident_slab_->MappedBytes());
+  }
   if (promo_stream_) {
     static_cast<void>(cudaStreamSynchronize(promo_stream_));
   }
@@ -5749,6 +5887,190 @@ size_t QMoEOffload::LendResidentSlab() const {
   expert_slot_.assign(num_experts_, -1);
   slot_table_dirty_ = true;
   return resident_slab_bytes_;
+}
+
+size_t QMoEOffload::EvictElasticBytes(size_t min_bytes_to_free) const noexcept {
+  if (shared_primary_cache_ || !vmm_resident_slab_ || min_bytes_to_free == 0 || !slot_table_dev_) return 0;
+  if (vmm_resident_slab_->ChooseTargetSlotsForFreeBytes(min_bytes_to_free) >= physical_slots_) return 0;
+  DoorbellService::Instance().WaitForNodeIdle(this);
+  DoorbellService::Instance().CancelPendingPromo(this);
+
+  int prev_dev = -1;
+  const bool have_prev = (device_id_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
+  const bool restore_dev = have_prev && prev_dev != device_id_;
+  if (device_id_ >= 0 && (!have_prev || prev_dev != device_id_) && cudaSetDevice(device_id_) != cudaSuccess) return 0;
+  auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
+    if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
+  });
+
+  if (promo_stream_) static_cast<void>(cudaStreamSynchronize(promo_stream_));
+  static_cast<void>(cudaDeviceSynchronize());
+
+  if (!host_complement_mode_ && file_expert_store_.IsInitialized()) {
+    for (const auto& p : pending_promotions_) {
+      if (p.holds_store_lease) file_expert_store_.ReleaseLease(p.candidate);
+    }
+  }
+  pending_promotions_.clear();
+
+  const int old_res = resident_slots_;
+  const int32_t target_phys = vmm_resident_slab_->ChooseTargetSlotsForFreeBytes(min_bytes_to_free);
+  if (target_phys >= physical_slots_) return 0;
+
+  const int new_res_cap = std::max(0, static_cast<int>(target_phys) - spare_slots_ - dummy_slots_);
+  for (int s = target_phys; s < physical_slots_; ++s) {
+    const int exp = slot_expert_[s];
+    if (exp >= 0 && exp < num_experts_) {
+      expert_slot_[exp] = -1;
+    }
+    slot_expert_[s] = -1;
+  }
+  // Preserve `spare_slots_` empty slots inside `[0, target_phys)` when prior promotions filled spare slots.
+  int occupied = 0;
+  for (int s = 0; s < target_phys; ++s) {
+    if (slot_expert_[s] >= 0) ++occupied;
+  }
+  while (occupied > new_res_cap) {
+    int victim_s = -1;
+    float worst_score = std::numeric_limits<float>::infinity();
+    for (int s = std::max(0, core_resident_slots_); s < target_phys; ++s) {
+      const int exp = slot_expert_[s];
+      if (exp >= 0 && exp < num_experts_) {
+        const float sc = expert_score_[exp];
+        if (sc <= worst_score) {
+          worst_score = sc;
+          victim_s = s;
+        }
+      }
+    }
+    if (victim_s < 0) break;
+    const int v_exp = slot_expert_[victim_s];
+    expert_slot_[v_exp] = -1;
+    slot_expert_[victim_s] = -1;
+    --occupied;
+  }
+  if (int* dst_table = CurrentSlotTableDev()) {
+    static_cast<void>(cudaMemcpy(dst_table, expert_slot_.data(),
+                                 static_cast<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
+  }
+  const size_t freed = vmm_resident_slab_->ShrinkToSlots(target_phys);
+  physical_slots_ = vmm_resident_slab_->ActiveSlots();
+  resident_slots_ = std::max(0, physical_slots_ - spare_slots_ - dummy_slots_);
+  base_resident_slots_ = resident_slots_;
+  slot_table_dirty_ = false;
+  if (owned_layer_cache_) {
+    std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
+    owned_layer_cache_->resident_slots = resident_slots_;
+    owned_layer_cache_->physical_slots = physical_slots_;
+  }
+  if (old_res >= num_experts_ && resident_slots_ < num_experts_ && session_controller_) {
+    session_controller_->BumpGraphGeneration();
+  }
+  return freed;
+}
+
+size_t QMoEOffload::RestoreElasticBytes() const noexcept {
+  if (shared_primary_cache_ || !vmm_resident_slab_ || physical_slots_ >= max_physical_slots_ || !slot_table_dev_) {
+    return 0;
+  }
+  vmm_lent_target_slots_ = 0;
+  DoorbellService::Instance().WaitForNodeIdle(this);
+  DoorbellService::Instance().CancelPendingPromo(this);
+
+  int prev_dev = -1;
+  const bool have_prev = (device_id_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
+  const bool restore_dev = have_prev && prev_dev != device_id_;
+  if (device_id_ >= 0 && (!have_prev || prev_dev != device_id_) && cudaSetDevice(device_id_) != cudaSuccess) return 0;
+  auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
+    if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
+  });
+
+  if (promo_stream_) static_cast<void>(cudaStreamSynchronize(promo_stream_));
+  if (!promo_stream_) {
+    int least_prio = 0, greatest_prio = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess) {
+      static_cast<void>(cudaStreamCreateWithPriority(&promo_stream_, cudaStreamNonBlocking, least_prio));
+    } else {
+      static_cast<void>(cudaStreamCreateWithFlags(&promo_stream_, cudaStreamNonBlocking));
+    }
+  }
+  if (!host_complement_mode_ && file_expert_store_.IsInitialized()) {
+    for (const auto& p : pending_promotions_) {
+      if (p.holds_store_lease) file_expert_store_.ReleaseLease(p.candidate);
+    }
+  }
+  pending_promotions_.clear();
+
+  const size_t before_bytes = vmm_resident_slab_->MappedBytes();
+  const int old_phys = physical_slots_;
+  const int grown = vmm_resident_slab_->GrowToSlots(max_physical_slots_);
+  if (grown <= old_phys) return 0;
+
+  if (static_cast<int>(slot_expert_.size()) < max_physical_slots_) {
+    slot_expert_.resize(max_physical_slots_, -1);
+  }
+  physical_slots_ = grown;
+  resident_slots_ = std::max(0, grown - spare_slots_ - dummy_slots_);
+  base_resident_slots_ = resident_slots_;
+  if (!host_complement_mode_ && promo_stream_ != nullptr) {
+    int occupied = 0;
+    for (int s = 0; s < grown; ++s) {
+      if (slot_expert_[s] >= 0) ++occupied;
+    }
+    const int fill_start = std::max(old_phys, core_resident_slots_ + spare_slots_);
+    std::vector<int> exps_to_copy;
+    std::vector<int> slots_to_copy;
+    size_t rank_cursor = 0;
+    for (int s = fill_start; s < grown && occupied < resident_slots_; ++s) {
+      if (slot_expert_[s] >= 0) continue;
+      while (rank_cursor < ranked_experts_.size()) {
+        const int cand = ranked_experts_[rank_cursor++];
+        if (cand >= 0 && cand < num_experts_ && expert_slot_[cand] < 0) {
+          exps_to_copy.push_back(cand);
+          slots_to_copy.push_back(s);
+          slot_expert_[s] = cand;
+          expert_slot_[cand] = s;
+          ++occupied;
+          break;
+        }
+      }
+    }
+    if (!exps_to_copy.empty()) {
+      try {
+        BatchCopyExpertsToResidentSlots(exps_to_copy.data(), slots_to_copy.data(),
+                                        static_cast<int>(exps_to_copy.size()), promo_stream_);
+        static_cast<void>(cudaStreamSynchronize(promo_stream_));
+      } catch (...) {
+        for (size_t i = 0; i < exps_to_copy.size(); ++i) {
+          expert_slot_[exps_to_copy[i]] = -1;
+          slot_expert_[slots_to_copy[i]] = -1;
+        }
+      }
+    }
+    if (host_slot_table_dirty_ && file_expert_store_.IsInitialized()) {
+      file_expert_store_.SnapshotExpertToSlot(file_store_expert_slot_.data(), num_experts_);
+      if (int* dst_table = CurrentSlotTableDev()) {
+        static_cast<void>(cudaMemcpy(dst_table + num_experts_, file_store_expert_slot_.data(),
+                                     static_cast<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
+      }
+      host_slot_table_dirty_ = false;
+    }
+  }
+  if (int* dst_table = CurrentSlotTableDev()) {
+    static_cast<void>(cudaMemcpy(dst_table, expert_slot_.data(),
+                                 static_cast<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
+  }
+  slot_table_dirty_ = false;
+  if (owned_layer_cache_) {
+    std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
+    owned_layer_cache_->resident_slots = resident_slots_;
+    owned_layer_cache_->physical_slots = physical_slots_;
+  }
+  if (session_controller_) {
+    session_controller_->BumpGraphGeneration();
+  }
+  const size_t after_bytes = vmm_resident_slab_->MappedBytes();
+  return after_bytes >= before_bytes ? (after_bytes - before_bytes) : 0;
 }
 
 size_t QMoEOffload::ReclaimDecodeExtension() const {
@@ -5834,7 +6156,150 @@ void QMoEOffload::RestoreDecodeExtensionConfig() const {
   }
 }
 
+uint8_t* QMoEOffload::EffectiveResidentSlabPtr() const noexcept {
+  if (shared_primary_cache_) {
+    return (shared_primary_cache_->owner != nullptr) ? shared_primary_cache_->slab_ptr : nullptr;
+  }
+  return resident_slab_.get();
+}
+
+const int* QMoEOffload::EffectiveSlotTableDev() const noexcept {
+  if (shared_primary_cache_) {
+    return (shared_primary_cache_->owner != nullptr) ? shared_primary_cache_->slot_table_dev_ptr : nullptr;
+  }
+  return CurrentSlotTableDev();
+}
+
+const InlinedVector<int>& QMoEOffload::EffectiveExpertSlot() const noexcept {
+  if (shared_primary_cache_ && shared_primary_cache_->owner != nullptr &&
+      shared_primary_cache_->expert_slot_ptr != nullptr) {
+    return *shared_primary_cache_->expert_slot_ptr;
+  }
+  return expert_slot_;
+}
+
+const InlinedVector<int>& QMoEOffload::EffectiveSlotExpert() const noexcept {
+  if (shared_primary_cache_ && shared_primary_cache_->owner != nullptr) {
+    return shared_primary_cache_->owner->slot_expert_;
+  }
+  return slot_expert_;
+}
+
+const std::array<size_t, 6>& QMoEOffload::EffectiveResidentBankOffsets() const noexcept {
+  if (shared_primary_cache_ && shared_primary_cache_->owner != nullptr) {
+    return shared_primary_cache_->bank_offsets;
+  }
+  return resident_bank_offsets_;
+}
+
+int QMoEOffload::EffectivePhysicalSlots() const noexcept {
+  if (shared_primary_cache_ && shared_primary_cache_->owner != nullptr) {
+    return shared_primary_cache_->physical_slots;
+  }
+  return physical_slots_;
+}
+
+int QMoEOffload::EffectiveMaxPhysicalSlots() const noexcept {
+  if (shared_primary_cache_ && shared_primary_cache_->owner != nullptr) {
+    const auto* owner = shared_primary_cache_->owner;
+    return std::max(owner->physical_slots_, owner->max_physical_slots_);
+  }
+  return std::max(physical_slots_, max_physical_slots_);
+}
+
+int QMoEOffload::EffectiveResidentSlots() const noexcept {
+  if (shared_primary_cache_ && shared_primary_cache_->owner != nullptr) {
+    return shared_primary_cache_->resident_slots;
+  }
+  return resident_slots_;
+}
+
+bool QMoEOffload::CanRunFullGpuFastPath(int64_t rows) const noexcept {
+  if (!nvfp4_mode_ || mxfp4_mode_ || int4_bank_mode_ || int3_bank_mode_ || int2_bank_mode_) return false;
+  if (sm_ < 89 || !is_bf16_ || (hidden_size_ % 128) != 0 || (inter_size_ % 128) != 0) return false;
+  if (rows <= 0 || rows > max_sync_tile_tokens_ || rows * k_ > 65536) return false;
+  if (EffectiveResidentSlots() < num_experts_ || EffectiveResidentSlabPtr() == nullptr) return false;
+  const QMoEOffload* owner = EffectiveScoreOwner();
+  if (!owner->pending_promotions_.empty() || (owner != this ? false : slot_table_dirty_)) return false;
+  const size_t routes = static_cast<size_t>(rows) * static_cast<size_t>(k_);
+  const size_t est_gpu =
+      5u * ((routes * sizeof(int) + 255u) & ~size_t{255u}) +
+      ((routes * static_cast<size_t>(hidden_size_) * sizeof(uint16_t) + 255u) & ~size_t{255u}) +
+      ((routes * static_cast<size_t>(inter_size_) * sizeof(uint16_t) + 255u) & ~size_t{255u}) + 4096u;
+  return est_gpu <= shared_gpu_limit_;
+}
+
+bool QMoEOffload::TryGetFullResidentNvfp4View(FullResidentNvfp4View* out) const noexcept {
+  if (!out || !nvfp4_mode_ || mxfp4_mode_ || int4_bank_mode_ || int3_bank_mode_ || int2_bank_mode_) return false;
+  if (nvfp4_fc1_b_ != nullptr || nvfp4_fc2_b_ != nullptr || fc2_bias_gpu_ != nullptr || min_expert_weight_ > 0.0f) {
+    return false;
+  }
+  if (EffectiveResidentSlots() < num_experts_) return false;
+  const uint8_t* slab = EffectiveResidentSlabPtr();
+  const int* slot_table = EffectiveSlotTableDev();
+  if (!slab || !slot_table) return false;
+  const QMoEOffload* owner = EffectiveScoreOwner();
+  if (!owner->pending_promotions_.empty() || owner->slot_table_dirty_) return false;
+  const auto& offs = EffectiveResidentBankOffsets();
+  out->fc1_w = slab + offs[0];
+  out->fc2_w = slab + offs[1];
+  out->fc1_s = slab + offs[2];
+  out->fc2_s = slab + offs[3];
+  out->fc1_g = reinterpret_cast<const float*>(slab + offs[4]);
+  out->fc2_g = reinterpret_cast<const float*>(slab + offs[5]);
+  out->slot_table_dev = slot_table;
+  return true;
+}
+
+const void* QMoEOffload::EffectiveResidentFc1BiasPtr() const noexcept {
+  const QMoEOffload* src = (shared_primary_cache_ && shared_primary_cache_->owner != nullptr)
+                               ? shared_primary_cache_->owner
+                               : this;
+  return src->resident_fc1_bias_slab_ ? src->resident_fc1_bias_slab_.get() : nullptr;
+}
+
+const QMoEOffload* QMoEOffload::EffectiveScoreOwner() const noexcept {
+  return (shared_primary_cache_ && shared_primary_cache_->owner != nullptr) ? shared_primary_cache_->owner : this;
+}
+
+void QMoEOffload::LaunchOffloadRouterTopK(const Tensor* router, const Tensor* router_bias_opt,
+                                          size_t row_offset, int tile_rows, float* scales, int* indices,
+                                          float softmax_min_w, cudaStream_t stream) const {
+  auto dtype_code = [](const Tensor* t) -> int {
+    if (!t || t->IsDataType<float>()) return 0;
+    if (t->IsDataType<MLFloat16>()) return 1;
+    return 2;
+  };
+  const size_t elem_off = SafeInt<size_t>(row_offset) * static_cast<size_t>(num_experts_);
+  const void* router_ptr =
+      static_cast<const uint8_t*>(router->DataRaw()) + elem_off * router->DataType()->Size();
+  if (routing_type_ == 1) {
+    LaunchSigmoidBiasTopK(
+        router_ptr, dtype_code(router),
+        router_bias_opt ? router_bias_opt->DataRaw() : nullptr,
+        dtype_code(router_bias_opt),
+        scales, indices, tile_rows, num_experts_, static_cast<int>(k_),
+        normalize_routing_weights_, routed_scaling_factor_, stream);
+  } else if (router->IsDataType<float>()) {
+    LaunchSoftmaxTopK(reinterpret_cast<const float*>(router_ptr), scales, indices, tile_rows, num_experts_,
+                      static_cast<int>(k_), normalize_routing_weights_, stream,
+                      softmax_min_w, renorm_after_prune_);
+  } else if (router->IsDataType<BFloat16>()) {
+    LaunchSoftmaxTopK(reinterpret_cast<const __nv_bfloat16*>(router_ptr), scales, indices, tile_rows, num_experts_,
+                      static_cast<int>(k_), normalize_routing_weights_, stream,
+                      softmax_min_w, renorm_after_prune_);
+  } else {
+    LaunchSoftmaxTopK(reinterpret_cast<const half*>(router_ptr), scales, indices, tile_rows, num_experts_,
+                      static_cast<int>(k_), normalize_routing_weights_, stream,
+                      softmax_min_w, renorm_after_prune_);
+  }
+}
+
 void QMoEOffload::SyncPrefillSlotTables(cudaStream_t stream) const {
+  if (shared_primary_cache_ && shared_primary_cache_->owner != nullptr) {
+    shared_primary_cache_->owner->SyncPrefillSlotTables(stream);
+    return;
+  }
   if (!nvfp4_mode_ || !slot_table_dev_) return;
   if (!pending_promotions_.empty()) {
     if (promo_stream_) {
@@ -6231,6 +6696,27 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
     slot_table_dirty_ = true;
   }
 
+  if (vmm_resident_slab_ && vmm_lent_target_slots_ > physical_slots_) {
+    const int grown = vmm_resident_slab_->GrowToSlots(vmm_lent_target_slots_);
+    if (grown > physical_slots_) {
+      if (static_cast<int>(slot_expert_.size()) < grown) {
+        slot_expert_.resize(grown, -1);
+      }
+      physical_slots_ = grown;
+      resident_slots_ = std::max(0, grown - spare_slots_ - dummy_slots_);
+      base_resident_slots_ = resident_slots_;
+      if (owned_layer_cache_) {
+        std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
+        owned_layer_cache_->resident_slots = resident_slots_;
+        owned_layer_cache_->physical_slots = physical_slots_;
+      }
+      if (session_controller_) {
+        session_controller_->BumpGraphGeneration();
+      }
+    }
+    vmm_lent_target_slots_ = 0;
+  }
+
   const bool was_lent = (resident_slab_ == nullptr);
   if (was_lent) {
     resident_slab_ = AllocateReservedDeviceSlab(resident_slab_bytes_);
@@ -6249,7 +6735,10 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
   }
 
   bool modified = was_lent;
-  const int init_slots = base_resident_slots_ > 0 ? base_resident_slots_ : resident_slots_;
+  const int init_slots = std::min(resident_slots_, base_resident_slots_ > 0 ? base_resident_slots_ : resident_slots_);
+  auto phys_slot_for_init = [&](int idx) noexcept -> int {
+    return (vmm_resident_slab_ && idx >= core_resident_slots_) ? (idx + spare_slots_) : idx;
+  };
   if (!enable_seeding) {
     if (decode_state_ && decode_state_->doorbell_done_host && decode_state_->doorbell_req_host) {
       if (stream) {
@@ -6271,7 +6760,8 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
     for (int slot = 0; slot < init_slots; ++slot) {
       const int e = (static_cast<size_t>(slot) < initial_experts_.size()) ? initial_experts_[slot] : slot;
       if (e >= 0 && e < num_experts_) {
-        const float prior = 4.0f + static_cast<float>(init_slots - slot) * 0.25f;
+        const float prior =
+            2.5f + 5.5f * (static_cast<float>(init_slots - slot) / static_cast<float>(std::max(1, init_slots)));
         expert_score_[e] = prior;
         if (static_cast<size_t>(e) < expert_presence_ema_.size()) expert_presence_ema_[e] = init_ema;
         if (resident_phase_scores_) decode_score_[e] = prior;
@@ -6284,52 +6774,67 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
     for (auto& r : last_cold_routes_) r.clear();
 
     if (was_lent) {
-      std::vector<int> restore_experts(init_slots);
-      std::vector<int> restore_slots(init_slots);
-      for (int slot = 0; slot < init_slots; ++slot) {
-        const int e = (static_cast<size_t>(slot) < initial_experts_.size()) ? initial_experts_[slot] : slot;
-        restore_experts[slot] = e;
-        restore_slots[slot] = slot;
-        slot_expert_[slot] = e;
-        expert_slot_[e] = slot;
+      slot_expert_.assign(std::max(physical_slots_, max_physical_slots_), -1);
+      std::vector<int> restore_experts;
+      std::vector<int> restore_slots;
+      for (int idx = 0; idx < init_slots; ++idx) {
+        const int pslot = phys_slot_for_init(idx);
+        if (pslot >= physical_slots_) continue;
+        const int e = (static_cast<size_t>(idx) < initial_experts_.size()) ? initial_experts_[idx] : idx;
+        restore_experts.push_back(e);
+        restore_slots.push_back(pslot);
+        slot_expert_[pslot] = e;
+        expert_slot_[e] = pslot;
       }
-      BatchCopyExpertsToResidentSlots(restore_experts.data(), restore_slots.data(), init_slots, stream);
+      if (!restore_experts.empty()) {
+        BatchCopyExpertsToResidentSlots(restore_experts.data(), restore_slots.data(),
+                                        static_cast<int>(restore_experts.size()), stream);
+      }
     } else {
       DoorbellService::Instance().WaitForNodeIdle(this);
       if (async_work_) {
         for (auto& r : async_work_->expert_routes) r.clear();
       }
+      if (static_cast<int>(slot_expert_.size()) < std::max(physical_slots_, max_physical_slots_)) {
+        slot_expert_.resize(std::max(physical_slots_, max_physical_slots_), -1);
+      }
       bool matches = true;
-      for (int slot = 0; slot < init_slots; ++slot) {
-        const int e = (static_cast<size_t>(slot) < initial_experts_.size()) ? initial_experts_[slot] : slot;
-        if (slot_expert_[slot] != e) {
+      std::vector<uint8_t> want_phys(static_cast<size_t>(physical_slots_), 0);
+      for (int idx = 0; idx < init_slots; ++idx) {
+        const int pslot = phys_slot_for_init(idx);
+        if (pslot >= physical_slots_) continue;
+        want_phys[static_cast<size_t>(pslot)] = 1;
+        const int e = (static_cast<size_t>(idx) < initial_experts_.size()) ? initial_experts_[idx] : idx;
+        if (slot_expert_[pslot] != e) {
           matches = false;
           break;
         }
       }
-      for (int slot = init_slots; slot < physical_slots_; ++slot) {
-        if (slot_expert_[slot] >= 0) {
-          expert_slot_[slot_expert_[slot]] = -1;
-          slot_expert_[slot] = -1;
+      for (int pslot = 0; pslot < physical_slots_; ++pslot) {
+        if (!want_phys[static_cast<size_t>(pslot)] && slot_expert_[pslot] >= 0) {
+          expert_slot_[slot_expert_[pslot]] = -1;
+          slot_expert_[pslot] = -1;
           modified = true;
         }
       }
       if (!matches) {
-        std::vector<int> prev_slot_expert = std::vector<int>(slot_expert_.begin(), slot_expert_.end());
-        slot_expert_.assign(physical_slots_, -1);
+        std::vector<int> prev_slot_expert(slot_expert_.begin(), slot_expert_.end());
+        slot_expert_.assign(std::max(physical_slots_, max_physical_slots_), -1);
         expert_slot_.assign(num_experts_, -1);
         std::vector<int> restore_experts;
         std::vector<int> restore_slots;
-        for (int slot = 0; slot < init_slots; ++slot) {
-          const int e = (static_cast<size_t>(slot) < initial_experts_.size()) ? initial_experts_[slot] : slot;
-          if (static_cast<size_t>(slot) >= prev_slot_expert.size() || prev_slot_expert[slot] != e) {
+        for (int idx = 0; idx < init_slots; ++idx) {
+          const int pslot = phys_slot_for_init(idx);
+          if (pslot >= physical_slots_) continue;
+          const int e = (static_cast<size_t>(idx) < initial_experts_.size()) ? initial_experts_[idx] : idx;
+          if (static_cast<size_t>(pslot) >= prev_slot_expert.size() || prev_slot_expert[pslot] != e) {
             restore_experts.push_back(e);
-            restore_slots.push_back(slot);
+            restore_slots.push_back(pslot);
           } else if (host_cache_bytes_ > 0) {
             file_expert_store_.Evict(e);
           }
-          slot_expert_[slot] = e;
-          expert_slot_[e] = slot;
+          slot_expert_[pslot] = e;
+          expert_slot_[e] = pslot;
         }
         if (!restore_experts.empty()) {
           BatchCopyExpertsToResidentSlots(
@@ -7237,9 +7742,9 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
 template <typename ActT, typename ParallelRunner>
 int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host_input, int tile_rows, ActT* host_result,
                                 int* host_cpu_ids, bool compact, ParallelRunner&& run_parallel,
-                                const char* skip_experts) const {
+                                const char* skip_experts, bool monotonic_ticket_runner) const {
   using ExpertCall = CpuWork::ExpertCall;
-  const qmoe_shared::SwiGluParams activation{activation_alpha_, activation_beta_, swiglu_limit_};
+  const qmoe_shared::SwiGluParams activation{activation_alpha_, activation_beta_, swiglu_limit_, is_situ_};
   const size_t call_rows = qmoe_shared::kMaxRowsPerCall;
   const size_t group_calls = file_expert_store_.IsInitialized()
                                  ? std::min(static_cast<size_t>(group_count), file_expert_store_.CacheSlots())
@@ -7270,8 +7775,14 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
   if (work.result.size() < need_result) work.result.resize(need_result);
   cpu_expert_invocations_.fetch_add(calls.size(), std::memory_order_relaxed);
   const bool use_ssd = !host_complement_mode_ && file_expert_store_.IsInitialized();
-  const int fc1_tasks = (2 * inter_size_ + fc1_cols_ - 1) / fc1_cols_;
-  const int fc2_tasks = (hidden_size_ + fc2_cols_ - 1) / fc2_cols_;
+  static const bool fc_cols_explicit =
+      std::getenv("ORT_QMOE_SHARED_FC1_COLS") != nullptr || std::getenv("ORT_QMOE_SHARED_FC2_COLS") != nullptr;
+  const bool widen_ram_tiles =
+      !use_ssd && !fc_cols_explicit && !deterministic_replay_ && calls.size() >= 6 && cpu_threads_ >= 8;
+  const int eff_fc1_cols = widen_ram_tiles ? std::max(fc1_cols_, 256) : fc1_cols_;
+  const int eff_fc2_cols = widen_ram_tiles ? std::max(fc2_cols_, 512) : fc2_cols_;
+  const int fc1_tasks = (2 * inter_size_ + eff_fc1_cols - 1) / eff_fc1_cols;
+  const int fc2_tasks = (hidden_size_ + eff_fc2_cols - 1) / eff_fc2_cols;
   const bool timed = cpu_timing_ && tile_rows <= std::max(4, async_max_tokens_);
   auto now = [] { return std::chrono::steady_clock::now(); };
   auto ns = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -7529,8 +8040,8 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
     }
     const auto t_fc1 = timed ? now() : std::chrono::steady_clock::time_point{};
     auto fc1_task_for_slot = [&](int slot, int col_tile) {
-      const int begin = col_tile * fc1_cols_;
-      const int end = std::min(begin + fc1_cols_, 2 * inter_size_);
+      const int begin = col_tile * eff_fc1_cols;
+      const int end = std::min(begin + eff_fc1_cols, 2 * inter_size_);
       const int cnt = group[slot].count;
       const float* act_in = (static_cast<size_t>(slot) < CpuWork::kMaxGroupSlots)
                                 ? work.slot_act_in[slot]
@@ -7630,8 +8141,8 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
       }
     }
     auto fc2_task_for_slot = [&](int slot, int col_tile) {
-      const int begin = col_tile * fc2_cols_;
-      const int end = std::min(begin + fc2_cols_, hidden_size_);
+      const int begin = col_tile * eff_fc2_cols;
+      const int end = std::min(begin + eff_fc2_cols, hidden_size_);
       const uint8_t* ssd_blk = use_ssd ? group_ssd_leases[slot].data : nullptr;
       if (int3_bank_mode_) {
         const auto nv_view = (static_cast<size_t>(slot) < CpuWork::kMaxGroupSlots)
@@ -7735,7 +8246,8 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
     const ptrdiff_t total_fc1 = static_cast<ptrdiff_t>(group_size) * fc1_tasks;
     const ptrdiff_t total_fc2 = static_cast<ptrdiff_t>(group_size) * fc2_tasks;
     bool group_ok = true;
-    if (use_ssd && per_expert_ready && static_cast<size_t>(group_size) <= CpuWork::kMaxGroupSlots) {
+    if (monotonic_ticket_runner && use_ssd && per_expert_ready &&
+        static_cast<size_t>(group_size) <= CpuWork::kMaxGroupSlots) {
       auto on_slot_lease_ready = [&](int s, const qmoe_shared::ExpertBlockLease& lease) {
         if (nvfp4_mode_) {
           work.slot_view[s] = make_nvfp4_view(group[s].expert, lease.data);
@@ -7747,6 +8259,30 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
           use_ssd ? group_ssd_leases.data() : nullptr, use_ssd ? lease_held.data() : nullptr,
           fc1_tasks, fc2_tasks, work.slot_ready.get(), work.fc1_done.get(),
           on_slot_lease_ready, fc1_task_for_slot, fc2_task_for_slot, run_parallel);
+      t_fc2 = timed ? now() : std::chrono::steady_clock::time_point{};
+    } else if (monotonic_ticket_runner && !use_ssd && !deterministic_replay_ &&
+               static_cast<size_t>(group_size) <= CpuWork::kMaxGroupSlots) {
+      auto fused_ram_task = [&](ptrdiff_t task) {
+        if (task < total_fc1) {
+          const int slot = static_cast<int>(task) / fc1_tasks;
+          const int col_tile = static_cast<int>(task) % fc1_tasks;
+          fc1_task_for_slot(slot, col_tile);
+          work.fc1_done[slot].value.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+          const ptrdiff_t fc2_idx = task - total_fc1;
+          const int slot = static_cast<int>(fc2_idx) / fc2_tasks;
+          const int col_tile = static_cast<int>(fc2_idx) % fc2_tasks;
+          while (work.fc1_done[slot].value.load(std::memory_order_acquire) < fc1_tasks) {
+#if defined(_MSC_VER) && (defined(_M_AMD64) || defined(_M_IX86))
+            _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+          }
+          fc2_task_for_slot(slot, col_tile);
+        }
+      };
+      run_parallel(total_fc1 + total_fc2, fused_ram_task);
       t_fc2 = timed ? now() : std::chrono::steady_clock::time_point{};
     } else {
       run_parallel(total_fc1, fc1_task);
@@ -7810,11 +8346,22 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                           router->Location().device.Type() == OrtDevice::GPU,
                       "QMoEOffload input and router_probs must be on CUDA.");
     if (is_bf16_) {
-      ORT_RETURN_IF_NOT(input->IsDataType<BFloat16>() && router->IsDataType<BFloat16>(),
-                        "QMoEOffload BFloat16 kernel requires BFloat16 input and router_probs.");
+      ORT_RETURN_IF_NOT(input->IsDataType<BFloat16>() &&
+                            (router->IsDataType<BFloat16>() || router->IsDataType<float>() || router->IsDataType<MLFloat16>()),
+                        "QMoEOffload BFloat16 kernel requires BFloat16 input and float/bf16/fp16 router_probs.");
     } else {
-      ORT_RETURN_IF_NOT(input->IsDataType<MLFloat16>() && router->IsDataType<MLFloat16>(),
-                        "QMoEOffload MLFloat16 kernel requires MLFloat16 input and router_probs.");
+      ORT_RETURN_IF_NOT(input->IsDataType<MLFloat16>() &&
+                            (router->IsDataType<MLFloat16>() || router->IsDataType<float>() || router->IsDataType<BFloat16>()),
+                        "QMoEOffload MLFloat16 kernel requires MLFloat16 input and float/fp16/bf16 router_probs.");
+    }
+    if (routing_type_ == 1) {
+      const Tensor* r_bias = context->Input<Tensor>(14);
+      ORT_RETURN_IF_NOT(num_experts_ <= 512 && k_ <= 32,
+                        "QMoEOffload sigmoid routing requires num_experts <= 512 and k <= 32.");
+      ORT_RETURN_IF_NOT(!r_bias || (r_bias->Location().device.Type() == OrtDevice::GPU &&
+                                    r_bias->Shape() == TensorShape({num_experts_}) &&
+                                    (r_bias->IsDataType<float>() || r_bias->IsDataType<BFloat16>() || r_bias->IsDataType<MLFloat16>())),
+                        "QMoEOffload optional input 14 (router_bias) must be a CUDA float/bf16/fp16 tensor of shape [num_experts].");
     }
     if (phase) {
       ORT_RETURN_IF_NOT(phase->IsDataType<int8_t>(), "QMoEOffload token_phase must be int8.");
@@ -7869,10 +8416,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     }
   }
   const bool full_gpu_fast_path =
-      nvfp4_mode_ && (resident_slots_ == num_experts_) && (resident_slab_ != nullptr) &&
-      pending_promotions_.empty() && !slot_table_dirty_ &&
-      (route_rows == nullptr) && (route_calls == nullptr) && (counts == nullptr) && (phase == nullptr) &&
-      (rows <= max_sync_tile_tokens_);
+      CanRunFullGpuFastPath(rows) &&
+      (route_rows == nullptr) && (route_calls == nullptr) && (counts == nullptr) && (phase == nullptr);
   if ((async_ && rows <= async_max_tokens_) || full_gpu_fast_path) {
     return ComputeSharedAsync(context, input, router, bias, phase, output, route_rows, route_calls, counts,
                               static_cast<int>(rows));
@@ -7908,8 +8453,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     return prefill_qmoe_->ComputeInternal(context);
   }
 
-  std::shared_ptr<SharedLayerCache> borrowed_cache;
-  if (!v4_planned_mode_ && nvfp4_mode_ && resident_slots_ == 0 &&
+  std::shared_ptr<SharedLayerCache> borrowed_cache = shared_primary_cache_;
+  if (!borrowed_cache && !v4_planned_mode_ && nvfp4_mode_ && resident_slots_ == 0 &&
       ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARE_TARGET_SLAB", 1) == 1) {
     const uint8_t* my_fc1_w = nvfp4_fc1_w_ ? static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()) : nullptr;
     const void* my_scope = session_controller_.get();
@@ -7924,7 +8469,12 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   }
 
   const bool resident = (resident_slots_ > 0) || (borrowed_cache != nullptr);
-  const int eff_physical_slots = borrowed_cache ? borrowed_cache->physical_slots : physical_slots_;
+  const int eff_physical_slots = borrowed_cache
+                                     ? (borrowed_cache->owner
+                                            ? std::max(borrowed_cache->owner->physical_slots_,
+                                                       borrowed_cache->owner->max_physical_slots_)
+                                            : borrowed_cache->physical_slots)
+                                     : std::max(physical_slots_, max_physical_slots_);
   const auto& eff_bank_offsets = borrowed_cache ? borrowed_cache->bank_offsets : resident_bank_offsets_;
   const InlinedVector<int>& eff_expert_slot = borrowed_cache ? *borrowed_cache->expert_slot_ptr : expert_slot_;
   int wave_experts = stream_wave_;
@@ -8281,6 +8831,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   runner_activation.beta = activation_beta_;
   runner_activation.limit = swiglu_limit_;
   runner_activation.swiglu_fusion = swiglu_fusion_;
+  runner_activation.is_situ = is_situ_;
   uint8_t* slab = borrowed_cache ? borrowed_cache->slab_ptr : (resident ? resident_slab_.get() : nullptr);
   const auto quantization = (!nvfp4_mode_ && resident)
                                 ? ck::QuantParams::GroupWise(32, slab + eff_bank_offsets[2], slab + eff_bank_offsets[3])
@@ -8535,21 +9086,14 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     MaybeTrimPostWarmupWorkingSet(session_controller_.get());
   }
 
+  const Tensor* router_bias_opt = (routing_type_ == 1) ? context->Input<Tensor>(14) : nullptr;
   for (int64_t start = 0; start < rows;) {
     const int tile_rows = static_cast<int>(std::min<int64_t>(tile_limit, rows - start));
     const int routes = SafeInt<int>(tile_rows) * k_;
     const size_t activation_start = SafeInt<size_t>(start) * hidden_size_;
-    const size_t router_start = SafeInt<size_t>(start) * num_experts_;
 
-    if (is_bf16_) {
-      LaunchSoftmaxTopK(reinterpret_cast<const __nv_bfloat16*>(router->DataRaw()) + router_start,
-                        scales, indices, tile_rows, num_experts_, static_cast<int>(k_), normalize_routing_weights_, stream,
-                        min_expert_weight_, renorm_after_prune_);
-    } else {
-      LaunchSoftmaxTopK(reinterpret_cast<const half*>(router->DataRaw()) + router_start,
-                        scales, indices, tile_rows, num_experts_, static_cast<int>(k_), normalize_routing_weights_, stream,
-                        min_expert_weight_, renorm_after_prune_);
-    }
+    LaunchOffloadRouterTopK(router, router_bias_opt, static_cast<size_t>(start), tile_rows, scales, indices,
+                            min_expert_weight_, stream);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
     CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(host_indices, indices, SafeInt<size_t>(routes) * sizeof(int), cudaMemcpyDeviceToHost, stream));
     if (phase) {
@@ -8673,16 +9217,17 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     const char* skip_experts = nullptr;
     int cpu_rows_written = 0;
     bool cpu_tail_executed = tile_no_cpu_tail;
+    const bool is_monotonic_runner = (unified_cpu_service_ && cpu_threads_ > 0);
     auto run_cpu_tail_experts = [&]() {
       if (cpu_tail_executed) return;
       cpu_tail_executed = true;
       cpu_rows_written = is_bf16_
                              ? RunColdExperts(cpu_work, group_calls, reinterpret_cast<const BFloat16*>(host_input),
                                               tile_rows, reinterpret_cast<BFloat16*>(host_result), host_cpu_ids,
-                                              resident || streaming, parallel_runner, skip_experts)
+                                              resident || streaming, parallel_runner, skip_experts, is_monotonic_runner)
                              : RunColdExperts(cpu_work, group_calls, reinterpret_cast<const MLFloat16*>(host_input),
                                               tile_rows, reinterpret_cast<MLFloat16*>(host_result), host_cpu_ids,
-                                              resident || streaming, parallel_runner, skip_experts);
+                                              resident || streaming, parallel_runner, skip_experts, is_monotonic_runner);
     };
 
     uint64_t tile_stream_routes = 0;
@@ -9323,7 +9868,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
     CUDA_RETURN_IF_ERROR(drain.Synchronize());
 
-    if (resident_slots_ > 0) {
+    if (!shared_primary_cache_ && resident_slots_ > 0) {
       // A warm-up run only skips the scoring and the selection of new promotions; a slot table that is already dirty
       // is still uploaded and the drain still completes.
       if (!in_warmup) {
@@ -9372,15 +9917,16 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     inv_rec->has_main_stream = true;
     if (!in_warmup) {
       inv_rec->commit_observation = [this, staged = std::move(staged_sync_routes), obs_phase_rows, obs_phase_expert_rows]() {
+        const QMoEOffload* score_owner = EffectiveScoreOwner();
         for (const auto& r : staged) {
-          RecordResidentRoute(r.phase, r.expert, r.hit);
+          score_owner->RecordResidentRoute(r.phase, r.expert, r.hit);
         }
-        CommitInvocationObservation(obs_phase_rows, obs_phase_expert_rows);
+        score_owner->CommitInvocationObservation(obs_phase_rows, obs_phase_expert_rows);
       };
     }
     session_controller_->RegisterInvocation(std::move(inv_rec));
   } else if (!in_warmup) {
-    CommitInvocationObservation(obs_phase_rows, obs_phase_expert_rows);
+    EffectiveScoreOwner()->CommitInvocationObservation(obs_phase_rows, obs_phase_expert_rows);
   }
   if (!final_device_done_) {
     CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&final_device_done_, cudaEventDisableTiming));
@@ -9455,7 +10001,11 @@ void QMoEOffload::RunAsyncCpu(AsyncTile& tile) const {
   }
 
   // Pass 2: Record validated routes and classify cold misses on the callback thread (overlapped with GPU GEMV).
-  const bool track_resident_scores = (resident_slots_ > 0 && resident_promotions_ > 0 && !in_warmup);
+  const QMoEOffload* score_owner = EffectiveScoreOwner();
+  const auto& eff_expert_slot = EffectiveExpertSlot();
+  const bool has_eff_resident = (resident_slots_ > 0 && static_cast<int>(eff_expert_slot.size()) >= num_experts_);
+  const bool track_resident_scores =
+      (has_eff_resident && score_owner->resident_slots_ > 0 && score_owner->resident_promotions_ > 0 && !in_warmup);
   const bool stage_obs = (tile.staged_for_run_end && tile.invocation != nullptr);
   struct StagedAsyncRouteObs {
     int phase;
@@ -9483,17 +10033,19 @@ void QMoEOffload::RunAsyncCpu(AsyncTile& tile) const {
       const size_t statistic = static_cast<size_t>(token_phase) * num_experts_ + expert;
       if (tile.route_rows) ++tile.route_rows[statistic];
       if (tile.route_calls) tile.route_calls[statistic] = 1;
-      if (resident_slots_ > 0) {
+      if (has_eff_resident) {
+        const bool is_hit = (eff_expert_slot[expert] >= 0);
         if (track_resident_scores) {
           const uint8_t prev_rows = work.expert_invocation_rows[expert]++;
-          const float weight = (prev_rows == 0) ? 1.0f : marginal_row_weight_;
+          const float weight = (prev_rows == 0) ? 1.0f : score_owner->marginal_row_weight_;
           if (stage_obs) {
-            staged_routes.push_back({token_phase, expert, expert_slot_[expert] >= 0, weight});
+            staged_routes.push_back({token_phase, expert, is_hit, weight});
           } else {
-            RecordResidentRoute(token_phase, expert, expert_slot_[expert] >= 0, weight);
+            std::lock_guard<std::mutex> score_lk(score_owner->score_mutex_);
+            score_owner->RecordResidentRoute(token_phase, expert, is_hit, weight);
           }
         }
-        if (expert_slot_[expert] >= 0) {
+        if (is_hit) {
           continue;
         }
       }
@@ -9520,11 +10072,13 @@ void QMoEOffload::RunAsyncCpu(AsyncTile& tile) const {
     SharedSpinPool(threads).ParallelFor(count, function, pool_task_batch_);
   };
   if (is_bf16_) {
+    std::lock_guard<std::mutex> score_lk(score_mutex_);
     RunColdExperts(work, group_calls_, static_cast<const BFloat16*>(tile.host_input), tile.tile_rows,
-                   static_cast<BFloat16*>(tile.host_result), nullptr, false, pool_runner);
+                   static_cast<BFloat16*>(tile.host_result), nullptr, false, pool_runner, nullptr, true);
   } else {
+    std::lock_guard<std::mutex> score_lk(score_mutex_);
     RunColdExperts(work, group_calls_, static_cast<const MLFloat16*>(tile.host_input), tile.tile_rows,
-                   static_cast<MLFloat16*>(tile.host_result), nullptr, false, pool_runner);
+                   static_cast<MLFloat16*>(tile.host_result), nullptr, false, pool_runner, nullptr, true);
   }
   if (tile.timing) tile.timing->Record(tile.trace_call, qmoe::CallbackEvent::ColdExpertsEnd);
   if (timed) {
@@ -9534,6 +10088,19 @@ void QMoEOffload::RunAsyncCpu(AsyncTile& tile) const {
     g_last_end_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count());
   }
   if (track_resident_scores && !async_failed_.load(std::memory_order_acquire)) {
+    if (score_owner != this) {
+      std::lock_guard<std::mutex> score_lk(score_owner->score_mutex_);
+      if (score_owner->async_work_ &&
+          score_owner->async_work_->expert_routes.size() == work.expert_routes.size()) {
+        for (int e = 0; e < num_experts_; ++e) {
+          const auto& follower_cold = work.expert_routes[e];
+          if (!follower_cold.empty()) {
+            auto& primary_cold = score_owner->async_work_->expert_routes[e];
+            primary_cold.insert(primary_cold.end(), follower_cold.begin(), follower_cold.end());
+          }
+        }
+      }
+    }
     if (stage_obs) {
       std::vector<uint8_t> committed_inv_rows(
           work.expert_invocation_rows.begin(), work.expert_invocation_rows.end());
@@ -9545,26 +10112,31 @@ void QMoEOffload::RunAsyncCpu(AsyncTile& tile) const {
            committed_inv_rows = std::move(committed_inv_rows),
            committed_tile_routes]() {
             if (async_failed_.load(std::memory_order_acquire)) return;
+            const QMoEOffload* owner = EffectiveScoreOwner();
+            std::lock_guard<std::mutex> score_lk(owner->score_mutex_);
             for (const auto& r : staged_routes) {
-              RecordResidentRoute(r.phase, r.expert, r.hit, r.weight);
+              owner->RecordResidentRoute(r.phase, r.expert, r.hit, r.weight);
             }
-            if (continuous_decay_) {
-              CommitInvocationObservation(obs_phase_rows, obs_phase_expert_rows, committed_inv_rows.data());
-            } else if (!resident_phase_scores_) {
-              routes_since_decay_ += committed_tile_routes;
-              if (routes_since_decay_ >= resident_decay_routes_) {
-                for (auto& score : expert_score_) score *= 0.5f;
-                routes_since_decay_ = 0;
+            if (owner->continuous_decay_) {
+              owner->CommitInvocationObservation(obs_phase_rows, obs_phase_expert_rows, committed_inv_rows.data());
+            } else if (!owner->resident_phase_scores_) {
+              owner->routes_since_decay_ += committed_tile_routes;
+              if (owner->routes_since_decay_ >= owner->resident_decay_routes_) {
+                for (auto& score : owner->expert_score_) score *= 0.5f;
+                owner->routes_since_decay_ = 0;
               }
             }
           };
-    } else if (continuous_decay_) {
-      CommitInvocationObservation(obs_phase_rows, obs_phase_expert_rows, work.expert_invocation_rows.data());
-    } else if (!resident_phase_scores_) {
-      routes_since_decay_ += tile.tile_rows * static_cast<int>(k_);
-      if (routes_since_decay_ >= resident_decay_routes_) {
-        for (auto& score : expert_score_) score *= 0.5f;
-        routes_since_decay_ = 0;
+    } else {
+      std::lock_guard<std::mutex> score_lk(score_owner->score_mutex_);
+      if (score_owner->continuous_decay_) {
+        score_owner->CommitInvocationObservation(obs_phase_rows, obs_phase_expert_rows, work.expert_invocation_rows.data());
+      } else if (!score_owner->resident_phase_scores_) {
+        score_owner->routes_since_decay_ += tile.tile_rows * static_cast<int>(k_);
+        if (score_owner->routes_since_decay_ >= score_owner->resident_decay_routes_) {
+          for (auto& score : score_owner->expert_score_) score *= 0.5f;
+          score_owner->routes_since_decay_ = 0;
+        }
       }
     }
   }
@@ -9669,11 +10241,11 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
     }
     if (g_prefill_dma_active.load(std::memory_order_acquire)) {
       FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get());
-    } else if (layer_index_ == 0 && !IsInQMoEWarmup(session_controller_.get()) &&
+    } else if (!IsInQMoEWarmup(session_controller_.get()) &&
                ConsumeQMoEPrefillNewTurn(session_controller_.get())) {
       FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get());
     }
-    if (resident_slots_ > 0 && !IsInQMoEWarmup(session_controller_.get())) {
+    if (!shared_primary_cache_ && resident_slots_ > 0 && !IsInQMoEWarmup(session_controller_.get())) {
       const bool cross_layer_promo =
           doorbell_enabled_ && spare_slots_ > 0 && bg_promo_stream_ &&
           ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_CROSS_LAYER_PROMO", 0) == 1;
@@ -9691,8 +10263,19 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
         }
       }
       if (!pending_promotions_.empty() || (allow_new_promo && (sync_routes_pending_ || async_work_ != nullptr))) {
-        const auto& prev_routes = sync_routes_pending_ ? last_cold_routes_ : async_work_->expert_routes;
-        ORT_RETURN_IF_ERROR(PromoteResident(stream, prev_routes, allow_new_promo ? 0 : -1));
+        if (sync_routes_pending_) {
+          ORT_RETURN_IF_ERROR(PromoteResident(stream, last_cold_routes_, allow_new_promo ? 0 : -1));
+        } else if (async_work_ != nullptr) {
+          InlinedVector<InlinedVector<int>> snap_routes;
+          {
+            std::lock_guard<std::mutex> score_lk(score_mutex_);
+            snap_routes = async_work_->expert_routes;
+          }
+          ORT_RETURN_IF_ERROR(PromoteResident(stream, snap_routes, allow_new_promo ? 0 : -1));
+        } else {
+          InlinedVector<InlinedVector<int>> empty_routes;
+          ORT_RETURN_IF_ERROR(PromoteResident(stream, empty_routes, -1));
+        }
       }
       sync_routes_pending_ = false;
       if (slot_table_dirty_) {
@@ -9718,13 +10301,18 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
   // O(1) check on common partial-resident decode path; full scan only when resident_slots_ == num_experts_ or slot 0 is empty.
   bool has_any_resident = false;
   bool all_experts_resident = false;
-  if (resident_slots_ > 0 && resident_slab_ != nullptr) {
-    if (resident_slots_ < num_experts_ && !slot_expert_.empty() && slot_expert_[0] >= 0) {
+  uint8_t* eff_slab_ptr = EffectiveResidentSlabPtr();
+  const auto& eff_slot_expert = EffectiveSlotExpert();
+  const int eff_phys_slots = EffectivePhysicalSlots();
+  const int eff_res_slots = EffectiveResidentSlots();
+  if (eff_res_slots > 0 && eff_slab_ptr != nullptr) {
+    if (eff_res_slots < num_experts_ && !eff_slot_expert.empty() && eff_slot_expert[0] >= 0) {
       has_any_resident = true;
     } else {
       int active_residents = 0;
-      for (int idx = 0; idx < resident_slots_ + spare_slots_; ++idx) {
-        if (slot_expert_[idx] >= 0) ++active_residents;
+      const int scan_cap = std::min(static_cast<int>(eff_slot_expert.size()), eff_phys_slots);
+      for (int idx = 0; idx < scan_cap; ++idx) {
+        if (eff_slot_expert[idx] >= 0) ++active_residents;
       }
       has_any_resident = (active_residents > 0);
       all_experts_resident = (active_residents == num_experts_);
@@ -9733,7 +10321,8 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
   const bool has_diag_outputs = (route_rows != nullptr || route_calls != nullptr || counts != nullptr);
   const bool resident = has_any_resident;
   const bool static_full_resident = all_experts_resident &&
-                                    pending_promotions_.empty() && !slot_table_dirty_ &&
+                                    EffectiveScoreOwner()->pending_promotions_.empty() &&
+                                    (!slot_table_dirty_ || shared_primary_cache_ != nullptr) &&
                                     !has_diag_outputs && !trace_call && (phase == nullptr);
   const bool use_persistent_decode =
       !static_full_resident &&
@@ -9755,6 +10344,9 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
   const size_t resident_row_bytes = SafeInt<size_t>(route_slots) * hidden_size_ * elem_size;
   const size_t nvfp4_inter_bytes = nvfp4_mode_ ? static_cast<size_t>(SafeInt<size_t>(route_slots) * inter_size_ * elem_size) : size_t{0};
   const bool has_bias = (bias != nullptr) || (fc2_bias_gpu_ != nullptr);
+  const bool fused_static_full_resident =
+      static_full_resident && nvfp4_mode_ && is_bf16_ && !has_bias && fuse_merge_finalize_ &&
+      (hidden_size_ & 7) == 0 && k_ <= 16;
   const bool use_doorbell =
       doorbell_enabled_ && use_persistent_decode && resident && !static_full_resident && compute_rows <= 256;
   const bool aux = async_aux_ && resident && !static_full_resident && !use_doorbell;
@@ -9762,18 +10354,18 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
   size_t gpu_bytes = 0;
   const size_t scale_offset = AddSlab(route_bytes, gpu_bytes);
   const size_t index_offset = AddSlab(route_bytes, gpu_bytes);
-  const size_t unit_offset = AddSlab(route_bytes, gpu_bytes);
-  const size_t identity_offset = AddSlab(route_bytes, gpu_bytes);
-  const size_t contribution_offset = AddSlab(contribution_bytes, gpu_bytes);
+  const size_t unit_offset = fused_static_full_resident ? 0 : AddSlab(route_bytes, gpu_bytes);
+  const size_t identity_offset = fused_static_full_resident ? 0 : AddSlab(route_bytes, gpu_bytes);
+  const size_t contribution_offset = fused_static_full_resident ? 0 : AddSlab(contribution_bytes, gpu_bytes);
   const size_t bias_offset = has_bias ? AddSlab(contribution_bytes, gpu_bytes) : 0;
   const size_t hit_ids_offset = resident ? AddSlab(route_bytes, gpu_bytes) : 0;
   const size_t hit_compact_offset = resident ? AddSlab(route_bytes, gpu_bytes) : 0;
   const size_t hit_flag_offset = resident ? AddSlab(route_bytes, gpu_bytes) : 0;
-  const size_t permutation_offset = resident ? AddSlab(route_bytes, gpu_bytes) : 0;
+  const size_t permutation_offset = (resident && !fused_static_full_resident) ? AddSlab(route_bytes, gpu_bytes) : 0;
   const size_t gathered_offset = (!nvfp4_mode_ && resident) ? AddSlab(resident_row_bytes, gpu_bytes) : 0;
   const size_t wave_output_offset = resident ? AddSlab(resident_row_bytes, gpu_bytes) : 0;
   const size_t nvfp4_inter_offset = (nvfp4_mode_ && resident) ? AddSlab(nvfp4_inter_bytes, gpu_bytes) : 0;
-  const size_t cpu_rows_offset = resident ? AddSlab(contribution_bytes, gpu_bytes) : 0;
+  const size_t cpu_rows_offset = (resident && !fused_static_full_resident) ? AddSlab(contribution_bytes, gpu_bytes) : 0;
   const size_t workspace_offset = (!nvfp4_mode_ && resident) ? AddSlab(resident_workspace_bytes_, gpu_bytes) : 0;
 
   size_t host_bytes = 0;
@@ -9816,9 +10408,9 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
 
   auto* scales = reinterpret_cast<float*>(base + scale_offset);
   auto* indices = reinterpret_cast<int*>(base + index_offset);
-  auto* unit_scales = reinterpret_cast<float*>(base + unit_offset);
-  auto* identity = reinterpret_cast<int*>(base + identity_offset);
-  auto* contributions = base + contribution_offset;
+  auto* unit_scales = fused_static_full_resident ? nullptr : reinterpret_cast<float*>(base + unit_offset);
+  auto* identity = fused_static_full_resident ? nullptr : reinterpret_cast<int*>(base + identity_offset);
+  auto* contributions = fused_static_full_resident ? nullptr : (base + contribution_offset);
   auto* route_bias = has_bias ? (base + bias_offset) : nullptr;
   auto* host_indices = pinned_base ? reinterpret_cast<int*>(pinned_base + host_index_offset) : nullptr;
   auto* host_phases = pinned_base ? reinterpret_cast<int8_t*>(pinned_base + host_phase_offset) : nullptr;
@@ -9827,11 +10419,11 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
   auto* hit_ids = reinterpret_cast<int*>(base + hit_ids_offset);
   auto* hit_compact = reinterpret_cast<int*>(base + hit_compact_offset);
   auto* hit_flag = reinterpret_cast<int*>(base + hit_flag_offset);
-  auto* permutation = reinterpret_cast<int*>(base + permutation_offset);
+  auto* permutation = fused_static_full_resident ? nullptr : reinterpret_cast<int*>(base + permutation_offset);
   auto* gathered = base + gathered_offset;
   auto* wave_output = base + wave_output_offset;
   auto* nvfp4_inter_buf = base + nvfp4_inter_offset;
-  auto* cpu_rows = base + cpu_rows_offset;
+  auto* cpu_rows = fused_static_full_resident ? nullptr : (base + cpu_rows_offset);
   auto* workspace = reinterpret_cast<char*>(base + workspace_offset);
 
   const void* bias_gpu_ptr = fc2_bias_gpu_ ? fc2_bias_gpu_.get()
@@ -9875,13 +10467,16 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
     runner_activation.beta = activation_beta_;
     runner_activation.limit = swiglu_limit_;
     runner_activation.swiglu_fusion = swiglu_fusion_;
-    uint8_t* slab = resident_slab_.get();
+    runner_activation.is_situ = is_situ_;
+    uint8_t* slab = EffectiveResidentSlabPtr();
+    const auto& eff_bank_offs = EffectiveResidentBankOffsets();
+    const int eff_phys = EffectiveMaxPhysicalSlots();
     if (nvfp4_mode_) {
-      const uint8_t* fc1_w = slab + resident_bank_offsets_[0];
-      const uint8_t* fc2_w = slab + resident_bank_offsets_[1];
-      const uint8_t* fc1_s = slab + resident_bank_offsets_[2];
-      const uint8_t* fc2_s = slab + resident_bank_offsets_[3];
-      const void* fc1_bias_dev = resident_fc1_bias_slab_ ? resident_fc1_bias_slab_.get() : nullptr;
+      const uint8_t* fc1_w = slab + eff_bank_offs[0];
+      const uint8_t* fc2_w = slab + eff_bank_offs[1];
+      const uint8_t* fc1_s = slab + eff_bank_offs[2];
+      const uint8_t* fc2_s = slab + eff_bank_offs[3];
+      const void* fc1_bias_dev = EffectiveResidentFc1BiasPtr();
       if (int3_bank_mode_) {
         Int3MoeParams p{};
         p.tensor_core_min_routes = int3_tc_min_routes_;
@@ -9890,7 +10485,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
         p.activation = nvfp4_inter_buf;
         p.fc2_partial = wave_output;
         p.experts = hit_compact;
-        p.num_experts = physical_slots_;
+        p.num_experts = eff_phys;
         p.fc1 = {fc1_w, fc1_s, nullptr, fc1_bias_dev, 3};
         p.fc2 = {fc2_w, fc2_s, nullptr, bias_gpu_ptr, 3};
         p.rows = tile_rows;
@@ -9925,7 +10520,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
               reinterpret_cast<const __nv_bfloat16*>(fc1_s),
               static_cast<const __nv_bfloat16*>(fc1_bias_dev),
               reinterpret_cast<__nv_bfloat16*>(nvfp4_inter_buf),
-              nullptr, hit_compact, physical_slots_, routes, inter_size_, hidden_size_, int2_block_size_, sm_,
+              nullptr, hit_compact, eff_phys, routes, inter_size_, hidden_size_, int2_block_size_, sm_,
               runner_activation, hit_ids, tile_rows, nullptr, stream
 #if __has_include("contrib_ops/cuda/cuda_session_options.h")
               ,
@@ -9939,7 +10534,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
               reinterpret_cast<const __nv_bfloat16*>(fc2_s),
               nullptr,
               reinterpret_cast<__nv_bfloat16*>(wave_output),
-              nullptr, hit_compact, physical_slots_, routes, hidden_size_, inter_size_, int2_block_size_, sm_, stream
+              nullptr, hit_compact, eff_phys, routes, hidden_size_, inter_size_, int2_block_size_, sm_, stream
 #if __has_include("contrib_ops/cuda/cuda_session_options.h")
               ,
               moe_tc_min_rows_
@@ -9953,7 +10548,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
               reinterpret_cast<const half*>(fc1_s),
               static_cast<const half*>(fc1_bias_dev),
               reinterpret_cast<half*>(nvfp4_inter_buf),
-              nullptr, hit_compact, physical_slots_, routes, inter_size_, hidden_size_, int2_block_size_, sm_,
+              nullptr, hit_compact, eff_phys, routes, inter_size_, hidden_size_, int2_block_size_, sm_,
               runner_activation, hit_ids, tile_rows, nullptr, stream
 #if __has_include("contrib_ops/cuda/cuda_session_options.h")
               ,
@@ -9967,7 +10562,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
               reinterpret_cast<const half*>(fc2_s),
               nullptr,
               reinterpret_cast<half*>(wave_output),
-              nullptr, hit_compact, physical_slots_, routes, hidden_size_, inter_size_, int2_block_size_, sm_, stream
+              nullptr, hit_compact, eff_phys, routes, hidden_size_, inter_size_, int2_block_size_, sm_, stream
 #if __has_include("contrib_ops/cuda/cuda_session_options.h")
               ,
               moe_tc_min_rows_
@@ -9985,7 +10580,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
               reinterpret_cast<const __nv_bfloat16*>(fc1_s),
               static_cast<const __nv_bfloat16*>(fc1_bias_dev),
               reinterpret_cast<__nv_bfloat16*>(nvfp4_inter_buf),
-              nullptr, hit_compact, physical_slots_, routes, inter_size_, hidden_size_, 32, sm_,
+              nullptr, hit_compact, eff_phys, routes, inter_size_, hidden_size_, 32, sm_,
               runner_activation, hit_ids, tile_rows, nullptr, stream,
               moe_tc_min_rows_);
           CUDA_RETURN_IF_ERROR(cudaGetLastError());
@@ -9995,7 +10590,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
               reinterpret_cast<const __nv_bfloat16*>(fc2_s),
               nullptr,
               reinterpret_cast<__nv_bfloat16*>(wave_output),
-              nullptr, hit_compact, physical_slots_, routes, hidden_size_, inter_size_, 32, sm_, stream,
+              nullptr, hit_compact, eff_phys, routes, hidden_size_, inter_size_, 32, sm_, stream,
               moe_tc_min_rows_);
           CUDA_RETURN_IF_ERROR(cudaGetLastError());
           if (resident_log_ && fc1_tc && fc2_tc) {
@@ -10009,7 +10604,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
               reinterpret_cast<const half*>(fc1_s),
               static_cast<const half*>(fc1_bias_dev),
               reinterpret_cast<half*>(nvfp4_inter_buf),
-              nullptr, hit_compact, physical_slots_, routes, inter_size_, hidden_size_, 32, sm_,
+              nullptr, hit_compact, eff_phys, routes, inter_size_, hidden_size_, 32, sm_,
               runner_activation, hit_ids, tile_rows, nullptr, stream,
               moe_tc_min_rows_);
           CUDA_RETURN_IF_ERROR(cudaGetLastError());
@@ -10019,54 +10614,54 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
               reinterpret_cast<const half*>(fc2_s),
               nullptr,
               reinterpret_cast<half*>(wave_output),
-              nullptr, hit_compact, physical_slots_, routes, hidden_size_, inter_size_, 32, sm_, stream,
+              nullptr, hit_compact, eff_phys, routes, hidden_size_, inter_size_, 32, sm_, stream,
               moe_tc_min_rows_);
           CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
         return Status::OK();
       }
-      const float* fc1_g = reinterpret_cast<const float*>(slab + resident_bank_offsets_[4]);
-      const float* fc2_g = reinterpret_cast<const float*>(slab + resident_bank_offsets_[5]);
+      const float* fc1_g = reinterpret_cast<const float*>(slab + eff_bank_offs[4]);
+      const float* fc2_g = reinterpret_cast<const float*>(slab + eff_bank_offs[5]);
       const int fp4_group = mxfp4_mode_ ? 32 : 16;
       if (is_bf16_) {
         gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<__nv_bfloat16>(
             reinterpret_cast<const __nv_bfloat16*>(input->DataRaw()), fc1_w,
             nullptr, fc1_s, fc1_g, static_cast<const __nv_bfloat16*>(fc1_bias_dev),
-            reinterpret_cast<__nv_bfloat16*>(nvfp4_inter_buf), nullptr, hit_compact, physical_slots_,
+            reinterpret_cast<__nv_bfloat16*>(nvfp4_inter_buf), nullptr, hit_compact, eff_phys,
             routes, inter_size_, hidden_size_, fp4_group, sm_, runner_activation, gemv::MoeGemvConfig::kDefault,
-            false, true, hit_ids, tile_rows, stream, true, false);
+            false, true, hit_ids, tile_rows, stream, true, nvfp4_fc1_decode_scale_eligible_);
         CUDA_RETURN_IF_ERROR(cudaGetLastError());
         gemv::launch_moe_gemv_fp4_symmetric<__nv_bfloat16>(
             reinterpret_cast<const __nv_bfloat16*>(nvfp4_inter_buf), fc2_w, nullptr, fc2_s, fc2_g, nullptr,
-            reinterpret_cast<__nv_bfloat16*>(wave_output), nullptr, hit_compact, physical_slots_,
+            reinterpret_cast<__nv_bfloat16*>(wave_output), nullptr, hit_compact, eff_phys,
             routes, hidden_size_, inter_size_, fp4_group, sm_, gemv::MoeGemvConfig::kDefault,
-            false, true, stream, true, false);
+            false, true, stream, true, nvfp4_fc2_decode_scale_eligible_);
         CUDA_RETURN_IF_ERROR(cudaGetLastError());
       } else {
         gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<half>(
             reinterpret_cast<const half*>(input->DataRaw()), fc1_w,
             nullptr, fc1_s, fc1_g, static_cast<const half*>(fc1_bias_dev),
-            reinterpret_cast<half*>(nvfp4_inter_buf), nullptr, hit_compact, physical_slots_,
+            reinterpret_cast<half*>(nvfp4_inter_buf), nullptr, hit_compact, eff_phys,
             routes, inter_size_, hidden_size_, fp4_group, sm_, runner_activation, gemv::MoeGemvConfig::kDefault,
-            false, true, hit_ids, tile_rows, stream, true, false);
+            false, true, hit_ids, tile_rows, stream, true, nvfp4_fc1_decode_scale_eligible_);
         CUDA_RETURN_IF_ERROR(cudaGetLastError());
         gemv::launch_moe_gemv_fp4_symmetric<half>(
             reinterpret_cast<const half*>(nvfp4_inter_buf), fc2_w, nullptr, fc2_s, fc2_g, nullptr,
-            reinterpret_cast<half*>(wave_output), nullptr, hit_compact, physical_slots_,
+            reinterpret_cast<half*>(wave_output), nullptr, hit_compact, eff_phys,
             routes, hidden_size_, inter_size_, fp4_group, sm_, gemv::MoeGemvConfig::kDefault,
-            false, true, stream, true, false);
+            false, true, stream, true, nvfp4_fc2_decode_scale_eligible_);
         CUDA_RETURN_IF_ERROR(cudaGetLastError());
       }
       return Status::OK();
     }
-    const auto quantization = ck::QuantParams::GroupWise(32, slab + resident_bank_offsets_[2], slab + resident_bank_offsets_[3]);
+    const auto quantization = ck::QuantParams::GroupWise(32, slab + eff_bank_offs[2], slab + eff_bank_offs[3]);
     CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadGather(reinterpret_cast<const half*>(input->DataRaw()), hit_ids,
                                                  reinterpret_cast<half*>(gathered), compute_rows, hidden_size_,
                                                  static_cast<int>(k_), stream));
     runner_->runMoe(reinterpret_cast<half*>(gathered), nullptr, hit_compact, unit_scales,
-                    slab + resident_bank_offsets_[0], reinterpret_cast<const void*>(slab + resident_bank_offsets_[4]), activation_type_,
-                    slab + resident_bank_offsets_[1], nullptr, quantization, compute_rows, hidden_size_, inter_size_,
-                    physical_slots_, 1, workspace, reinterpret_cast<half*>(wave_output), permutation, parallelism, runner_activation, {}, stream);
+                    slab + eff_bank_offs[0], reinterpret_cast<const void*>(slab + eff_bank_offs[4]), activation_type_,
+                    slab + eff_bank_offs[1], nullptr, quantization, compute_rows, hidden_size_, inter_size_,
+                    eff_phys, 1, workspace, reinterpret_cast<half*>(wave_output), permutation, parallelism, runner_activation, {}, stream);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
     return Status::OK();
   };
@@ -10090,31 +10685,42 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
   };
 
   auto enqueue = [&]() -> Status {
+    const Tensor* router_bias_opt = (routing_type_ == 1) ? context->Input<Tensor>(14) : nullptr;
+    const int* eff_slot_table_dev = EffectiveSlotTableDev();
     const float softmax_min_w = (!resident || !skip_tail_cold_only_) ? min_expert_weight_ : 0.0f;
-    if (is_bf16_) {
-      LaunchSoftmaxTopK(reinterpret_cast<const __nv_bfloat16*>(router->DataRaw()), scales, indices, tile_rows, num_experts_,
-                        static_cast<int>(k_), normalize_routing_weights_, stream,
-                        softmax_min_w, renorm_after_prune_);
-    } else {
-      LaunchSoftmaxTopK(reinterpret_cast<const half*>(router->DataRaw()), scales, indices, tile_rows, num_experts_,
-                        static_cast<int>(k_), normalize_routing_weights_, stream,
-                        softmax_min_w, renorm_after_prune_);
-    }
+    LaunchOffloadRouterTopK(router, router_bias_opt, 0, tile_rows, scales, indices, softmax_min_w, stream);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
     if (v4_planned_mode_ && v4_policy_.tail_substitution_threshold > 0.0f &&
         tile_rows <= kQMoETailSubstitutionMaxRows && k_ > 0 && k_ <= 32 &&
         v4_policy_.tail_substitution_min_rank < static_cast<int>(k_) &&
-        resident && !all_experts_resident) {
+        resident && !all_experts_resident && eff_slot_table_dev != nullptr) {
       auto* telemetry = use_persistent_decode ? decode_state_->telemetry : nullptr;
-      if (is_bf16_) {
+      if (routing_type_ == 1) {
+        auto dtype_code = [](const Tensor* t) -> int {
+          if (!t || t->IsDataType<float>()) return 0;
+          if (t->IsDataType<MLFloat16>()) return 1;
+          return 2;
+        };
+        CUDA_RETURN_IF_ERROR(LaunchQMoESigmoidTailSubstitution(
+            router->DataRaw(), dtype_code(router),
+            router_bias_opt ? router_bias_opt->DataRaw() : nullptr, dtype_code(router_bias_opt),
+            scales, indices, eff_slot_table_dev, tile_rows, num_experts_, static_cast<int>(k_),
+            v4_policy_.tail_substitution_min_rank, v4_policy_.tail_substitution_threshold,
+            normalize_routing_weights_, routed_scaling_factor_, stream, telemetry));
+      } else if (router->IsDataType<float>()) {
         CUDA_RETURN_IF_ERROR(LaunchQMoETailSubstitution(
-            reinterpret_cast<const __nv_bfloat16*>(router->DataRaw()), scales, indices, CurrentSlotTableDev(),
+            reinterpret_cast<const float*>(router->DataRaw()), scales, indices, eff_slot_table_dev,
+            tile_rows, num_experts_, static_cast<int>(k_), v4_policy_.tail_substitution_min_rank,
+            v4_policy_.tail_substitution_threshold, normalize_routing_weights_, stream, telemetry));
+      } else if (router->IsDataType<BFloat16>()) {
+        CUDA_RETURN_IF_ERROR(LaunchQMoETailSubstitution(
+            reinterpret_cast<const __nv_bfloat16*>(router->DataRaw()), scales, indices, eff_slot_table_dev,
             tile_rows, num_experts_, static_cast<int>(k_), v4_policy_.tail_substitution_min_rank,
             v4_policy_.tail_substitution_threshold, normalize_routing_weights_, stream, telemetry));
       } else {
         CUDA_RETURN_IF_ERROR(LaunchQMoETailSubstitution(
-            reinterpret_cast<const half*>(router->DataRaw()), scales, indices, CurrentSlotTableDev(),
+            reinterpret_cast<const half*>(router->DataRaw()), scales, indices, eff_slot_table_dev,
             tile_rows, num_experts_, static_cast<int>(k_), v4_policy_.tail_substitution_min_rank,
             v4_policy_.tail_substitution_threshold, normalize_routing_weights_, stream, telemetry));
       }
@@ -10124,48 +10730,59 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
     // Skip CPU D2H, host callback, and H2D result upload when all E experts are resident on GPU.
     if (static_full_resident) {
       CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadClassify(
-          indices, CurrentSlotTableDev(), num_experts_, routes,
+          indices, eff_slot_table_dev, num_experts_, routes,
           compute_rows, hit_ids, hit_compact, hit_flag, stream, dummy_slot_index_,
-          unit_scales, identity, nvfp4_mode_ ? static_cast<int>(k_) : 0));
+          fused_static_full_resident ? nullptr : unit_scales,
+          fused_static_full_resident ? nullptr : identity,
+          nvfp4_mode_ ? static_cast<int>(k_) : 0));
       ORT_RETURN_IF_ERROR(enqueue_hits());
-      if (is_bf16_) {
-        CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadMerge(
+      if (fused_static_full_resident && !finalize_bias_gpu_ptr) {
+        CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadMergeFinalizeCombine(
             reinterpret_cast<const __nv_bfloat16*>(wave_output),
-            reinterpret_cast<const __nv_bfloat16*>(cpu_rows), hit_flag,
-            reinterpret_cast<__nv_bfloat16*>(contributions), routes, hidden_size_,
-            tile_rows, static_cast<int>(k_), stream));
-      } else {
-        CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadMerge(
-            reinterpret_cast<const half*>(wave_output),
-            reinterpret_cast<const half*>(cpu_rows), hit_flag,
-            reinterpret_cast<half*>(contributions), routes, hidden_size_,
-            tile_rows, static_cast<int>(k_), stream));
-      }
-      if (finalize_bias_gpu_ptr) {
-        if (is_bf16_) {
-          CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatterBias(
-              reinterpret_cast<const __nv_bfloat16*>(finalize_bias_gpu_ptr), indices, identity,
-              reinterpret_cast<__nv_bfloat16*>(route_bias), routes, hidden_size_, num_experts_, stream));
-        } else {
-          CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatterBias(
-              reinterpret_cast<const half*>(finalize_bias_gpu_ptr), indices, identity,
-              reinterpret_cast<half*>(route_bias), routes, hidden_size_, num_experts_, stream));
-        }
-      }
-      if (is_bf16_) {
-        ck::finalizeMoeRoutingKernelLauncher<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16>(
-            reinterpret_cast<const __nv_bfloat16*>(contributions),
+            nullptr, hit_flag, scales,
             reinterpret_cast<__nv_bfloat16*>(output->MutableDataRaw()),
-            finalize_bias_gpu_ptr ? reinterpret_cast<const __nv_bfloat16*>(route_bias) : nullptr,
-            scales, identity, nullptr, identity, nullptr, tile_rows, hidden_size_,
-            static_cast<int>(k_), routes, parallelism, false, stream);
+            nullptr, hidden_size_, tile_rows, static_cast<int>(k_),
+            stream, nullptr, nullptr, 0));
       } else {
-        ck::finalizeMoeRoutingKernelLauncher<half, half, half>(
-            reinterpret_cast<const half*>(contributions),
-            reinterpret_cast<half*>(output->MutableDataRaw()),
-            finalize_bias_gpu_ptr ? reinterpret_cast<const half*>(route_bias) : nullptr,
-            scales, identity, nullptr, identity, nullptr, tile_rows, hidden_size_,
-            static_cast<int>(k_), routes, parallelism, false, stream);
+        if (is_bf16_) {
+          CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadMerge(
+              reinterpret_cast<const __nv_bfloat16*>(wave_output),
+              reinterpret_cast<const __nv_bfloat16*>(cpu_rows), hit_flag,
+              reinterpret_cast<__nv_bfloat16*>(contributions), routes, hidden_size_,
+              tile_rows, static_cast<int>(k_), stream));
+        } else {
+          CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadMerge(
+              reinterpret_cast<const half*>(wave_output),
+              reinterpret_cast<const half*>(cpu_rows), hit_flag,
+              reinterpret_cast<half*>(contributions), routes, hidden_size_,
+              tile_rows, static_cast<int>(k_), stream));
+        }
+        if (finalize_bias_gpu_ptr) {
+          if (is_bf16_) {
+            CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatterBias(
+                reinterpret_cast<const __nv_bfloat16*>(finalize_bias_gpu_ptr), indices, identity,
+                reinterpret_cast<__nv_bfloat16*>(route_bias), routes, hidden_size_, num_experts_, stream));
+          } else {
+            CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatterBias(
+                reinterpret_cast<const half*>(finalize_bias_gpu_ptr), indices, identity,
+                reinterpret_cast<half*>(route_bias), routes, hidden_size_, num_experts_, stream));
+          }
+        }
+        if (is_bf16_) {
+          ck::finalizeMoeRoutingKernelLauncher<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16>(
+              reinterpret_cast<const __nv_bfloat16*>(contributions),
+              reinterpret_cast<__nv_bfloat16*>(output->MutableDataRaw()),
+              finalize_bias_gpu_ptr ? reinterpret_cast<const __nv_bfloat16*>(route_bias) : nullptr,
+              scales, identity, nullptr, identity, nullptr, tile_rows, hidden_size_,
+              static_cast<int>(k_), routes, parallelism, false, stream);
+        } else {
+          ck::finalizeMoeRoutingKernelLauncher<half, half, half>(
+              reinterpret_cast<const half*>(contributions),
+              reinterpret_cast<half*>(output->MutableDataRaw()),
+              finalize_bias_gpu_ptr ? reinterpret_cast<const half*>(route_bias) : nullptr,
+              scales, identity, nullptr, identity, nullptr, tile_rows, hidden_size_,
+              static_cast<int>(k_), routes, parallelism, false, stream);
+        }
       }
       CUDA_RETURN_IF_ERROR(cudaGetLastError());
       ORT_RETURN_IF_ERROR(record_slot_and_final_events());
@@ -10212,13 +10829,13 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
       const int input_vec4_count =
           static_cast<int>((SafeInt<size_t>(tile_rows) * hidden_size_ * elem_size) / sizeof(uint4));
       CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadClassify(
-          indices, CurrentSlotTableDev(), num_experts_, routes,
+          indices, eff_slot_table_dev, num_experts_, routes,
           compute_rows, hit_ids, hit_compact, hit_flag, stream, dummy_slot_index_,
           unit_scales, identity, nvfp4_mode_ ? static_cast<int>(k_) : 0,
           host_indices, input->DataRaw(), host_input, input_vec4_count,
           decode_state_->doorbell_seq_dev, decode_state_->doorbell_req_host,
           decode_state_->doorbell_tile_rows_host, tile_rows,
-          v4_policy_.skip_zero_cold_doorbell && resident_promotions_ == 0 &&
+          v4_policy_.skip_zero_cold_doorbell && EffectiveScoreOwner()->resident_promotions_ == 0 &&
               !DoorbellService::Instance().CrossLayerPromotionEnabled(),
           decode_state_->doorbell_done_host, decode_state_->telemetry,
           skip_tail_cold_only_ ? scales : nullptr,
@@ -10329,7 +10946,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
 
     if (resident) {
       CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadClassify(
-          indices, CurrentSlotTableDev(), num_experts_, routes,
+          indices, eff_slot_table_dev, num_experts_, routes,
           compute_rows, hit_ids, hit_compact, hit_flag, stream, dummy_slot_index_,
           unit_scales, identity, nvfp4_mode_ ? static_cast<int>(k_) : 0,
           nullptr, nullptr, nullptr, 0,

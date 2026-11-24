@@ -1864,12 +1864,26 @@ bool ValidateNodeForMoeOffload(const Node& node,
     }
   }
   const std::string act_type = moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("activation_type", ""));
-  if (act_type != "swiglu") {
-    out_reason = "unsupported activation_type='" + act_type + "' (expected 'swiglu')";
+  const bool is_int3_node = (quant_type == "int" && weight_bits == 3);
+  if (act_type != "swiglu" && act_type != "situ") {
+    out_reason = "unsupported activation_type='" + act_type + "' (expected 'swiglu' or 'situ')";
+    return false;
+  }
+  if (is_int3_node && act_type != "swiglu") {
+    out_reason = "INT3 QMoE offload requires activation_type='swiglu'";
+    return false;
+  }
+  const std::string routing_type =
+      moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("routing_type", "softmax"));
+  if (routing_type != "softmax" && routing_type != "sigmoid") {
+    out_reason = "unsupported routing_type='" + routing_type + "' (expected 'softmax' or 'sigmoid')";
+    return false;
+  }
+  if (is_int3_node && routing_type != "softmax") {
+    out_reason = "INT3 QMoE offload requires routing_type='softmax'";
     return false;
   }
   const int64_t swiglu_fusion = get_int_attr("swiglu_fusion", 0);
-  const bool is_int3_node = (quant_type == "int" && weight_bits == 3);
   if (is_int3_node ? (swiglu_fusion != 1) : (swiglu_fusion != 0 && swiglu_fusion != 1)) {
     out_reason = "unsupported swiglu_fusion=" + std::to_string(swiglu_fusion) + " (expected interleaved SwiGLU)";
     return false;
@@ -1891,11 +1905,15 @@ bool ValidateNodeForMoeOffload(const Node& node,
            !input_defs[idx]->Name().empty();
   };
   for (size_t bad_slot : {size_t{8}, size_t{9}, size_t{10}, size_t{11}, size_t{12}, size_t{13},
-                          size_t{14}, size_t{17}, size_t{18}, size_t{19}, size_t{20}}) {
+                          size_t{17}, size_t{18}, size_t{19}, size_t{20}}) {
     if (input_exists(bad_slot)) {
       out_reason = "unsupported optional input slot " + std::to_string(bad_slot) + " is present";
       return false;
     }
+  }
+  if (input_exists(14) && routing_type != "sigmoid") {
+    out_reason = "optional input slot 14 (router_bias) requires routing_type='sigmoid'";
+    return false;
   }
   for (size_t req_slot : {size_t{2}, size_t{3}, size_t{5}, size_t{6}}) {
     if (!input_exists(req_slot)) {

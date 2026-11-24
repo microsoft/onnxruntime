@@ -142,6 +142,10 @@ cudaError_t LaunchQMoEOffloadClassify(
     int top_k_for_cold_prune = 0, const float* topk_scales_for_telemetry = nullptr);
 
 cudaError_t LaunchQMoETailSubstitution(
+    const float* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr);
+cudaError_t LaunchQMoETailSubstitution(
     const half* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
     bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr);
@@ -149,6 +153,14 @@ cudaError_t LaunchQMoETailSubstitution(
     const __nv_bfloat16* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
     bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr);
+cudaError_t LaunchQMoESigmoidTailSubstitution(
+    const void* logits, int logits_dtype, const void* router_bias, int bias_dtype,
+    float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, float routed_scaling_factor,
+    cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr);
+cudaError_t LaunchQMoERemapExpertIndicesInPlace(
+    int* expert_indices, const int* slot_table_dev, int64_t count, cudaStream_t stream);
 cudaError_t LaunchQMoEOffloadMerge(
     const half* wave_output, const half* cpu_rows, const int* hit_flag, half* contributions,
     int route_count, int hidden_size, int tile_rows, int k, cudaStream_t stream,

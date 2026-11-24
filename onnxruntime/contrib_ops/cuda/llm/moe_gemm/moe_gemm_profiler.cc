@@ -143,27 +143,6 @@ std::optional<MoeGemmProfiler::Config> MoeGemmProfiler::runProfiling(int maxM, c
     return std::nullopt;
   }
 
-  // RAII guards so any throw between allocation and the end of this function still releases
-  // the workspace, the profiling stream, and the timing events. Without these, exceptions
-  // escaping backend_.prepare(), cudaEventRecord(), or cudaEventSynchronize() would leak.
-  // On the built-in CUDA EP an out-of-memory Alloc() throws instead of returning nullptr. Both mean no config, so the
-  // caller falls back to tactics[0] and a later profiler of the same problem retries.
-  void* workspace = nullptr;
-  try {
-    workspace = allocator_->Alloc(workspace_size);
-  } catch (const std::exception& e) {
-    ORT_LLM_LOG_WARNING(onnxruntime::MakeString(
-        "Failed to allocate workspace (", workspace_size, " bytes) for MoE GEMM profiling: ", e.what()));
-    return std::nullopt;
-  }
-  if (!workspace) {
-    ORT_LLM_LOG_WARNING("Failed to allocate workspace for MoE GEMM profiling");
-    return std::nullopt;
-  }
-  std::unique_ptr<void, std::function<void(void*)>> workspace_guard(
-      workspace, [a = allocator_](void* p) { if (p) a->Free(p); });
-  auto* workspace_ptr = static_cast<char*>(workspace);
-
   // Run profiling on the caller-supplied stream (the ORT compute stream) when one is provided,
   // so every profiler kernel is strictly ordered with the surrounding compute-stream work and
   // shares its stream context with the temp allocator. Profiling on a private side stream instead
@@ -180,6 +159,29 @@ std::optional<MoeGemmProfiler::Config> MoeGemmProfiler::runProfiling(int maxM, c
     CUDA_CALL_THROW(cudaStreamCreate(&stream));
     stream_guard.reset(stream);
   }
+
+  // Reserve() keeps this one-off scratch out of the arena so profiling across many MoE nodes and M buckets
+  // does not permanently grow the BFC arena; synchronize the profiling stream before returning reserved memory.
+  void* workspace = nullptr;
+  try {
+    workspace = allocator_->Reserve(workspace_size);
+  } catch (const std::exception& e) {
+    ORT_LLM_LOG_WARNING(onnxruntime::MakeString(
+        "Failed to reserve workspace (", workspace_size, " bytes) for MoE GEMM profiling: ", e.what()));
+    return std::nullopt;
+  }
+  if (!workspace) {
+    ORT_LLM_LOG_WARNING("Failed to allocate workspace for MoE GEMM profiling");
+    return std::nullopt;
+  }
+  std::unique_ptr<void, std::function<void(void*)>> workspace_guard(
+      workspace, [a = allocator_, stream](void* p) {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+          cudaGetLastError();
+        }
+        a->Free(p);
+      });
+  auto* workspace_ptr = static_cast<char*>(workspace);
 
   cudaEvent_t start = nullptr;
   cudaEvent_t stop = nullptr;

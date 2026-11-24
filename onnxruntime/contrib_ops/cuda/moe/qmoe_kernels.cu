@@ -508,6 +508,14 @@ cudaError_t LaunchQMoETailSubstitutionImpl(
 }
 
 cudaError_t LaunchQMoETailSubstitution(
+    const float* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry) {
+  return LaunchQMoETailSubstitutionImpl(logits, topk_scales, topk_indices, expert_slot, num_rows,
+                                        num_experts, k, min_rank, threshold, normalize_scales, stream, telemetry);
+}
+
+cudaError_t LaunchQMoETailSubstitution(
     const half* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
     bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry) {
@@ -1586,6 +1594,165 @@ void LaunchSigmoidBiasTopK(
   SigmoidBiasTopKKernel<<<static_cast<unsigned int>(num_rows), 32, 0, stream>>>(
       logits, logits_dtype, router_bias, bias_dtype, topk_scales, topk_indices,
       num_rows, num_experts, k, normalize_scales, routed_scaling_factor);
+}
+
+namespace {
+__global__ void QMoESigmoidTailSubstitutionKernel(
+    const void* __restrict__ logits, int logits_dtype,
+    const void* __restrict__ router_bias, int bias_dtype,
+    float* __restrict__ topk_scales, int* __restrict__ topk_indices,
+    const int* __restrict__ expert_slot,
+    int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, float routed_scaling_factor,
+    QMoEOffloadTelemetry* telemetry) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int64_t row_base = static_cast<int64_t>(row) * num_experts;
+  int* row_indices = topk_indices + row * k;
+  float* row_scales = topk_scales + row * k;
+
+  extern __shared__ uint32_t selected[];
+  const int mask_words = num_experts / 32 + (num_experts % 32 != 0);
+  for (int word = lane; word < mask_words; word += 32) selected[word] = 0;
+  __syncwarp();
+
+  int cold_before = 0;
+  float raw_p_sum = 0.0f;
+  for (int rank = lane; rank < k; rank += 32) {
+    const int expert = row_indices[rank];
+    if (expert >= 0 && expert < num_experts) {
+      atomicOr(selected + expert / 32, uint32_t{1} << (expert % 32));
+      cold_before += expert_slot[expert] < 0;
+      const float lg = LoadRouterVal(logits, logits_dtype, row_base + expert);
+      raw_p_sum += 1.0f / (1.0f + expf(-lg));
+    }
+  }
+  __syncwarp();
+  for (int offset = 16; offset > 0; offset /= 2) {
+    cold_before += __shfl_down_sync(0xffffffffu, cold_before, offset);
+    raw_p_sum += __shfl_down_sync(0xffffffffu, raw_p_sum, offset);
+  }
+  cold_before = __shfl_sync(0xffffffffu, cold_before, 0);
+  raw_p_sum = __shfl_sync(0xffffffffu, raw_p_sum, 0);
+  if (cold_before == 0) return;
+
+  int substitutions = 0;
+  for (int rank = min_rank; rank < k; ++rank) {
+    const int expert = row_indices[rank];
+    if (expert < 0 || expert >= num_experts || expert_slot[expert] >= 0) continue;
+    const float orig_lg = LoadRouterVal(logits, logits_dtype, row_base + expert);
+    const float orig_p = 1.0f / (1.0f + expf(-orig_lg));
+    const float orig_b = (router_bias != nullptr) ? LoadRouterVal(router_bias, bias_dtype, expert) : 0.0f;
+    const float orig_sel = orig_p + orig_b;
+
+    float best_sel = -FLT_MAX;
+    float best_p = 0.0f;
+    int best_expert = num_experts;
+    for (int candidate = lane; candidate < num_experts; candidate += 32) {
+      if (expert_slot[candidate] < 0 ||
+          (selected[candidate / 32] & (uint32_t{1} << (candidate % 32))) != 0) continue;
+      const float c_lg = LoadRouterVal(logits, logits_dtype, row_base + candidate);
+      const float c_p = 1.0f / (1.0f + expf(-c_lg));
+      const float c_b = (router_bias != nullptr) ? LoadRouterVal(router_bias, bias_dtype, candidate) : 0.0f;
+      const float c_sel = c_p + c_b;
+      if (c_sel > best_sel || (c_sel == best_sel && candidate < best_expert)) {
+        best_sel = c_sel;
+        best_p = c_p;
+        best_expert = candidate;
+      }
+    }
+    for (int offset = 16; offset > 0; offset /= 2) {
+      const float o_sel = __shfl_down_sync(0xffffffffu, best_sel, offset);
+      const float o_p = __shfl_down_sync(0xffffffffu, best_p, offset);
+      const int o_exp = __shfl_down_sync(0xffffffffu, best_expert, offset);
+      if (lane + offset < 32 && (o_sel > best_sel || (o_sel == best_sel && o_exp < best_expert))) {
+        best_sel = o_sel;
+        best_p = o_p;
+        best_expert = o_exp;
+      }
+    }
+    best_sel = __shfl_sync(0xffffffffu, best_sel, 0);
+    best_p = __shfl_sync(0xffffffffu, best_p, 0);
+    best_expert = __shfl_sync(0xffffffffu, best_expert, 0);
+
+    const float orig_norm_share = orig_p / (raw_p_sum + 1e-20f);
+    const float sel_gap = fmaxf(0.0f, orig_sel - best_sel);
+    const float p_gap = fmaxf(0.0f, orig_p - best_p) / (raw_p_sum + 1e-20f);
+    const float eff_gap = fminf(sel_gap, p_gap);
+    const bool share_ok = !normalize_scales || min_rank == 0 || orig_norm_share <= fmaxf(threshold * 4.0f, 0.16f);
+    if (best_expert < num_experts && eff_gap <= threshold && share_ok) {
+      if (lane == 0) {
+        row_indices[rank] = best_expert;
+        selected[expert / 32] &= ~(uint32_t{1} << (expert % 32));
+        selected[best_expert / 32] |= uint32_t{1} << (best_expert % 32);
+      }
+      raw_p_sum += (best_p - orig_p);
+      ++substitutions;
+      __syncwarp();
+    }
+  }
+  if (substitutions == 0) return;
+
+  float final_p = 0.0f;
+  if (lane < k) {
+    const int e = row_indices[lane];
+    if (e >= 0 && e < num_experts) {
+      const float lg = LoadRouterVal(logits, logits_dtype, row_base + e);
+      final_p = 1.0f / (1.0f + expf(-lg));
+    }
+  }
+  float final_sum = final_p;
+  for (int offset = 16; offset > 0; offset /= 2) {
+    final_sum += __shfl_xor_sync(0xffffffffu, final_sum, offset);
+  }
+  if (lane < k) {
+    const float sc = normalize_scales ? (final_p / (final_sum + 1e-20f)) : final_p;
+    row_scales[lane] = sc * routed_scaling_factor;
+  }
+  if (lane == 0 && telemetry != nullptr) {
+    telemetry->substituted_routes_count[row] += substitutions;
+    telemetry->zero_cold_conversions_count[row] += cold_before == substitutions;
+  }
+}
+}  // namespace
+
+cudaError_t LaunchQMoESigmoidTailSubstitution(
+    const void* logits, int logits_dtype, const void* router_bias, int bias_dtype,
+    float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, float routed_scaling_factor,
+    cudaStream_t stream, QMoEOffloadTelemetry* telemetry) {
+  if (num_rows <= 0 || num_rows > kQMoETailSubstitutionMaxRows || k <= 0 || k > 32 ||
+      k > num_experts || num_experts > 512 || min_rank < 0 || min_rank >= k ||
+      threshold <= 0.0f || logits == nullptr || topk_scales == nullptr ||
+      topk_indices == nullptr || expert_slot == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t mask_bytes = static_cast<size_t>(num_experts / 32 + (num_experts % 32 != 0)) * sizeof(uint32_t);
+  QMoESigmoidTailSubstitutionKernel<<<static_cast<unsigned int>(num_rows), 32, mask_bytes, stream>>>(
+      logits, logits_dtype, router_bias, bias_dtype, topk_scales, topk_indices, expert_slot,
+      num_experts, k, min_rank, threshold, normalize_scales, routed_scaling_factor, telemetry);
+  return cudaGetLastError();
+}
+
+__global__ void QMoERemapExpertIndicesInPlaceKernel(
+    int* __restrict__ indices, const int* __restrict__ slot_table, int64_t count) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < count) {
+    const int e = indices[idx];
+    if (e >= 0) {
+      indices[idx] = slot_table[e];
+    }
+  }
+}
+
+cudaError_t LaunchQMoERemapExpertIndicesInPlace(
+    int* expert_indices, const int* slot_table_dev, int64_t count, cudaStream_t stream) {
+  if (count <= 0 || !expert_indices || !slot_table_dev) return cudaSuccess;
+  constexpr int kThreads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
+  QMoERemapExpertIndicesInPlaceKernel<<<blocks, kThreads, 0, stream>>>(expert_indices, slot_table_dev, count);
+  return cudaGetLastError();
 }
 
 template <typename T>

@@ -53,6 +53,9 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   }
   Status InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeOffloadSessionPolicy& policy,
                                 const onnxruntime::moe_offload::MoeNodeExecutionPlan& plan) override;
+  size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept override;
+  size_t RestoreElasticBytes() noexcept override;
+  size_t CurrentElasticEvictedBytes() const noexcept override;
 
  private:
   // PrePack helpers - each handles one category of input tensor.

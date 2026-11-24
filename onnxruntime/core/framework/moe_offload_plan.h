@@ -102,6 +102,7 @@ struct MoeOffloadSessionPolicy {
   bool pinned_bytes_explicit{false};          // True when session.moe.offload.pinned_bytes was explicitly set
   uint64_t reserve_device_bytes{0};           // External KV/state/capture/child-session reserve
   bool reserve_device_bytes_explicit{false};  // True when session.moe.offload.reserve_device_bytes was explicitly set
+  uint64_t elastic_reclaim_bytes{0};          // Optional VMM elastic expert tail budget reclaimable as KV grows
   std::string budget_group{};                 // Optional cross-session budget group name (empty = per-session)
   uint64_t gpu_device_mem_limit{0};           // Per-session cap on CUDA device allocations, in bytes (0 = no limit)
 
@@ -381,6 +382,12 @@ struct MoeOffloadSessionPolicy {
                                  "'; expected 'auto' or non-negative integer bytes.");
         } else {
           out.reserve_device_bytes_explicit = true;
+        }
+      } else if (key == "session.moe.offload.elastic_reclaim_bytes") {
+        if (!TryParseUint64(val, out.elastic_reclaim_bytes)) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                 "Invalid ", key, " value '", val,
+                                 "'; expected non-negative integer bytes.");
         }
       } else if (key == kOrtSessionOptionsMoeOffloadBudgetGroup) {
         out.budget_group = std::string(TrimAscii(val));
@@ -788,8 +795,11 @@ struct MoeBackendCapabilities {
 
 struct MoeNodeExecutionPlan {
   int32_t layer_index{0};
+  int32_t shared_weight_primary_layer{-1};
+  bool part_of_shared_weight_group{false};
   int32_t num_experts{0};
   int32_t resident_slots{0};
+  int32_t core_resident_slots{0};
   int32_t spare_slots{0};
   int32_t dummy_slots{0};
   int32_t host_cache_slots{0};
@@ -815,6 +825,12 @@ class IMoeOffloadNode {
   virtual const MoeBackendCapabilities& GetBackendCapabilities() const noexcept = 0;
   virtual common::Status InitializeAdmittedPlan(const MoeOffloadSessionPolicy& policy,
                                                 const MoeNodeExecutionPlan& plan) = 0;
+  virtual size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept {
+    (void)target_bytes_to_free;
+    return 0;
+  }
+  virtual size_t RestoreElasticBytes() noexcept { return 0; }
+  virtual size_t CurrentElasticEvictedBytes() const noexcept { return 0; }
 };
 
 }  // namespace onnxruntime::moe_offload

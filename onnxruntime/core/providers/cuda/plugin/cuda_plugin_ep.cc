@@ -13,6 +13,7 @@
 #include "onnxruntime_cxx_api.h"
 
 #include "cuda_ep_factory.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "ep/api.h"  // onnxruntime::ep::ApiInit(), onnxruntime::ep::Api()
 
 #ifndef _WIN32
@@ -135,6 +136,10 @@ EXPORT_SYMBOL OrtStatus* CreateEpFactories(
 EXPORT_SYMBOL OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
   delete static_cast<onnxruntime::cuda_plugin::CudaEpFactory*>(factory);
   return nullptr;
+}
+
+EXPORT_SYMBOL uint64_t OrtCudaMoeSetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes) noexcept {
+  return onnxruntime::cuda::QMoESessionController::SetDeviceElasticReclaimBytes(device_id, reclaim_bytes);
 }
 
 }  // extern "C"

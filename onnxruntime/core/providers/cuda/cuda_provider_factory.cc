@@ -17,6 +17,7 @@
 
 #include "core/common/status.h"
 #include "core/providers/cuda/cuda_execution_provider.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "core/providers/cuda/cuda_execution_provider_info.h"
 #include "core/providers/cuda/cuda_allocator.h"
 #include "core/providers/cuda/cuda_stream_handle.h"
@@ -1138,5 +1139,12 @@ OrtStatus* CreateEpFactories(const char* /*registration_name*/, const OrtApiBase
 OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
   delete static_cast<CudaEpFactory*>(factory);
   return nullptr;
+}
+
+#if !defined(_WIN32)
+__attribute__((visibility("default")))
+#endif
+uint64_t OrtCudaMoeSetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes) noexcept {
+  return onnxruntime::cuda::QMoESessionController::SetDeviceElasticReclaimBytes(device_id, reclaim_bytes);
 }
 }
