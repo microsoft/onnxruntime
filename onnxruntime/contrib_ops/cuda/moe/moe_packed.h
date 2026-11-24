@@ -195,12 +195,14 @@ struct MoEPackedSessionSettings {
   static constexpr int kDefaultPromosPerStep = 16;
   static constexpr int kDefaultPromosPerLayer = 2;
   static constexpr int kDefaultCpuSpinUs = 2000;
+  static constexpr int kDefaultPromoPaceGbps = 48;
 
   bool cpu_wide_rows{false};                     // ep.cuda.moe_packed_cpu_wide_rows
   bool cross_layer{false};                       // ep.cuda.moe_packed_cross_layer
   bool pooled_host_spares{false};                // ep.cuda.moe_packed_slot_policy is "pooled"
   int promos_per_step{kDefaultPromosPerStep};    // ep.cuda.moe_packed_promo_max
   int promos_per_layer{kDefaultPromosPerLayer};  // ep.cuda.moe_packed_promo_per_layer
+  int promo_pace_gbps{kDefaultPromoPaceGbps};    // ep.cuda.moe_packed_promo_pace_gbps
   bool host_vmm_prefault{false};                 // ep.cuda.moe_packed_host_vmm_prefault
   int cpu_spin_us{kDefaultCpuSpinUs};            // ep.cuda.moe_packed_cpu_spin_us
   bool l2_prefetch{false};                       // ep.cuda.moe_packed_l2_prefetch

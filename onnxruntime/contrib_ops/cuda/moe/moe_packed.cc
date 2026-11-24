@@ -206,6 +206,12 @@ constexpr const char* kSlotPolicyConfig = "ep.cuda.moe_packed_slot_policy";
 constexpr const char* kPromoMaxConfig = "ep.cuda.moe_packed_promo_max";
 // Expert promotions per layer and decode step, an integer in [0, 64]; 0 disables promotions. Default 2.
 constexpr const char* kPromoPerLayerConfig = "ep.cuda.moe_packed_promo_per_layer";
+// The rate in GB/s at which promotion copies are issued, an integer in [1, 1024]: 512 KiB chunks issued at most this
+// fast while a decode replay runs and the CPU experts are idle. Default 48, about 1.7 times the 28 GB/s of the PCIe
+// 4.0 x16 link on which it was tuned: a window's chunks then finish early in the next CPU expert step instead of
+// leaving the link idle. A rate well above the link's moves more of the copies into the CPU expert steps, which then
+// share the host DRAM bandwidth with them.
+constexpr const char* kPromoPaceGbpsConfig = "ep.cuda.moe_packed_promo_pace_gbps";
 // "1": the first run reads in every page of the pinned host expert slabs, and a background thread reads in the mapped
 // pages of each cold expert without a pinned copy, so the CPU experts do not page-fault in decode. Default "0".
 constexpr const char* kHostVmmPrefaultConfig = "ep.cuda.moe_packed_host_vmm_prefault";
@@ -253,6 +259,9 @@ MoEPackedSessionSettings ResolveMoEPackedSessionSettings(const OpKernelInfo& inf
   s.promos_per_layer = ResolveInt(
       info, kPromoPerLayerConfig,
       EnvIntOrDefault("ORT_MOE_PACKED_PROMO_PER_LAYER", Settings::kDefaultPromosPerLayer, 0, 64), 0, 64);
+  s.promo_pace_gbps = ResolveInt(
+      info, kPromoPaceGbpsConfig,
+      EnvIntOrDefault("ORT_MOE_PACKED_PROMO_PACE_GBPS", Settings::kDefaultPromoPaceGbps, 1, 1024), 1, 1024);
   s.host_vmm_prefault =
       ResolveOnOff(info, kHostVmmPrefaultConfig, GetEnvironmentVar("ORT_MOE_PACKED_HOST_VMM_PREFAULT") == "1");
   int env_spin_us = Settings::kDefaultCpuSpinUs;
@@ -1913,6 +1922,7 @@ struct MoEPackedOffloadState {
   bool host_vmm_prefault{false};
   int promos_per_step{MoEPackedSessionSettings::kDefaultPromosPerStep};
   int promos_per_layer{MoEPackedSessionSettings::kDefaultPromosPerLayer};
+  int promo_pace_gbps{MoEPackedSessionSettings::kDefaultPromoPaceGbps};
   uint64_t decode_ema_steps{0};
   std::atomic<bool> has_decode_misses{false};
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> session_controller;
@@ -3372,10 +3382,10 @@ class MoEPackedDecodePromoManager {
   }
 
   // Worker: the victim D2H swaps and incoming H2D copies, in order on the promotion stream behind phase A's table
-  // upload. By default the copies are paced: chunks spaced by their transfer time and issued only while a replay is in
-  // flight and the CPU experts are idle, so that at most one chunk is moving when the next layer's experts start
-  // reading host DRAM, instead of a whole batch competing with them. ORT_MOE_PACKED_PROMO_PACE=0 issues the batch at
-  // once.
+  // upload. By default the copies are paced: 512 KiB chunks issued at most at the session's rate
+  // (ep.cuda.moe_packed_promo_pace_gbps) and only while a replay is in flight and the CPU experts are idle, so that a
+  // few chunks at most are moving when the next layer's experts start reading host DRAM, instead of a whole batch
+  // competing with them. ORT_MOE_PACKED_PROMO_PACE=0 issues the batch at once.
   void IssuePromotionCopies() noexcept {
     std::vector<PendingPromo> items;
     int dev_id = 0;
@@ -3386,8 +3396,10 @@ class MoEPackedDecodePromoManager {
     }
     static const size_t chunk_bytes =
         static_cast<size_t>(EnvIntOrDefault("ORT_MOE_PACKED_PROMO_PACE_KB", 512, 64, 1 << 20)) << 10;
-    static const int pace_gbps = EnvIntOrDefault("ORT_MOE_PACKED_PROMO_PACE_GBPS", 24, 1, 1024);
     static const int max_wait_us = EnvIntOrDefault("ORT_MOE_PACKED_PROMO_PACE_MAX_WAIT_US", 400, 0, 1000000);
+    // A batch holds the promotions of one session, whose nodes share one configuration.
+    const int pace_gbps =
+        items.empty() ? MoEPackedSessionSettings::kDefaultPromoPaceGbps : std::max(items.front().st->promo_pace_gbps, 1);
     const bool paced = PacedCopies();
     bool ok = cudaSetDevice(dev_id) == cudaSuccess && cudaStreamWaitEvent(promo_stream_, table_event_, 0) == cudaSuccess;
     auto not_before = std::chrono::steady_clock::now();
@@ -5467,6 +5479,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   st->host_vmm_prefault = settings_.host_vmm_prefault;
   st->promos_per_step = settings_.promos_per_step;
   st->promos_per_layer = settings_.promos_per_layer;
+  st->promo_pace_gbps = settings_.promo_pace_gbps;
   st->session_controller = GetQMoESessionController();
   st->x_f32_buf.resize(static_cast<size_t>(kMoEPackedMaxDecodeRows) * kMoEPackedMaxHiddenSize, 0.0f);
   st->inter_buf.resize(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * st->inter_size, 0.0f);
