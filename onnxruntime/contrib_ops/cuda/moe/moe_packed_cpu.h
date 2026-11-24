@@ -16,6 +16,18 @@
 #define ORT_MOE_PACKED_CPU_X86_64 0
 #endif
 
+// Marks a kernel definition that MSVC /Qspectre must not fence. /Qspectre puts an LFENCE inside the per-block loops
+// of these kernels (after the scale and index byte loads). An LFENCE waits for every earlier load, so each 256-weight
+// block waits for its in-flight DRAM reads; on a Zen 5 desktop CPU cold experts ran 10-25% slower and cached ones
+// about 1.5x slower. The kernels only read model weights, activations and constant tables: table indices are masked
+// weight bits, in range by construction, and loop bounds come from validated tensor shapes, so no bounds check guards
+// a load a caller controls. The translation units are still compiled with /Qspectre; only these functions skip it.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define ORT_MOE_PACKED_CPU_KERNEL __declspec(spectre(nomitigation))
+#else
+#define ORT_MOE_PACKED_CPU_KERNEL
+#endif
+
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {

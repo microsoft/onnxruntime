@@ -88,7 +88,7 @@ inline __m256 SignXorAvx2(uint8_t signs) {
 }
 
 template <int RT>
-void GgufDotRowAvx2Tpl(
+ORT_MOE_PACKED_CPU_KERNEL void GgufDotRowAvx2Tpl(
     const uint8_t* down_row,
     int down_type,
     int K,
@@ -312,7 +312,7 @@ void GgufDotRowAvx2Tpl(
 }
 
 template <int RT>
-void GgufDualDotRowAvx2Tpl(
+ORT_MOE_PACKED_CPU_KERNEL void GgufDualDotRowAvx2Tpl(
     const uint8_t* gate_row,
     const uint8_t* up_row,
     int gate_type,
@@ -565,7 +565,7 @@ void GgufDualDotRowAvx2Tpl(
 }
 
 template <int RT>
-void GgufDualDot2ChAvx2Tpl(
+ORT_MOE_PACKED_CPU_KERNEL void GgufDualDot2ChAvx2Tpl(
     const uint8_t* gate_row0,
     const uint8_t* up_row0,
     const uint8_t* gate_row1,
@@ -733,6 +733,7 @@ void GgufDualDot2ChAvx2Tpl(
 
 }  // namespace
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool GgufDotRowAvx2(const uint8_t* row, int type, int K, const float* const* x_rows, int R, float* dots) {
   if (type != kGgmlTypeIQ4_NL && type != kGgmlTypeQ2_0 && type != kGgmlTypeIQ2_S && type != kGgmlTypeIQ2_XXS &&
       type != kGgmlTypeIQ2_XS && type != kGgmlTypeIQ3_XXS && type != kGgmlTypeIQ4_XS && type != kGgmlTypeQ5_0) {
@@ -748,6 +749,7 @@ bool GgufDotRowAvx2(const uint8_t* row, int type, int K, const float* const* x_r
   return true;
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool GgufDualDotRowAvx2(const uint8_t* gate_row, const uint8_t* up_row, int type, int K,
                         const float* const* x_rows, int R, float* gate_dots, float* up_dots) {
   if (type != kGgmlTypeIQ2_S && type != kGgmlTypeIQ2_XXS && type != kGgmlTypeIQ2_XS && type != kGgmlTypeIQ3_XXS &&
@@ -764,6 +766,7 @@ bool GgufDualDotRowAvx2(const uint8_t* gate_row, const uint8_t* up_row, int type
   return true;
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool GgufDualDot2ChAvx2(const uint8_t* gate_row0, const uint8_t* up_row0, const uint8_t* gate_row1,
                         const uint8_t* up_row1, int type, int K, const float* const* x_rows, int R,
                         float* gate_dots0, float* up_dots0, float* gate_dots1, float* up_dots1) {
@@ -782,6 +785,7 @@ bool GgufDualDot2ChAvx2(const uint8_t* gate_row0, const uint8_t* up_row0, const 
   return true;
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 int GgufDotRowsBy4Avx2(const uint8_t* row0, size_t row_bytes, int n_rows, int type, int K,
                        const float* const* x_rows, int R, float* dots, int dots_ld) {
   int c = 0;
@@ -979,6 +983,7 @@ inline void Hsum4Avx2Local(__m256 a0, __m256 a1, __m256 a2, __m256 a3, float* ou
   _mm_storeu_ps(out4, _mm_add_ps(_mm256_castps256_ps128(t2), _mm256_extractf128_ps(t2, 1)));
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 inline void QuantizeBlockQ8Avx2Local(const float* x, gguf_quant::GgufQ8Block* blk) noexcept {
   const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
   const __m256 x0 = _mm256_loadu_ps(x + 0);
@@ -1039,6 +1044,7 @@ inline __m256i UnpackQ2_0_32Local(const uint8_t* qs8, __m256i mask2_256) noexcep
   return _mm256_and_si256(v2, mask2_256);
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 inline void AccumIq2S32Q8Local(const uint8_t* qs_ib, const uint8_t* signs_ib, uint32_t qh_b, uint8_t sc,
                                float d_0125_q8d, __m256i x_q_32, __m256& acc) noexcept {
   const __m256i grid_u8 = _mm256_set_epi64x(
@@ -1058,6 +1064,7 @@ inline void AccumIq2S32Q8Local(const uint8_t* qs_ib, const uint8_t* signs_ib, ui
   acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(p16, ls_v)), _mm256_set1_ps(d_0125_q8d), acc);
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 inline void AccumIq3Xxs32Q8Local(const uint8_t* qs_ib, uint32_t aux32, float d_025_q8d,
                                  __m256i x_q_32, __m256& acc) noexcept {
   const __m256i grid_u8 = _mm256_setr_epi32(
@@ -1075,6 +1082,7 @@ inline void AccumIq3Xxs32Q8Local(const uint8_t* qs_ib, uint32_t aux32, float d_0
   acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(p16, ls_v)), _mm256_set1_ps(d_025_q8d), acc);
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 inline void AccumIq4Nl32Q8Local(const uint8_t* qs16, __m256i lut_256, __m256i mask4_256,
                                 __m256i ax_u8, __m256i x_q_32, int16_t sub_scale_i16,
                                 float scale_f32, __m256& acc) noexcept {
@@ -1088,6 +1096,7 @@ inline void AccumIq4Nl32Q8Local(const uint8_t* qs16, __m256i lut_256, __m256i ma
 
 }  // namespace
 
+ORT_MOE_PACKED_CPU_KERNEL
 void QuantizeRowQ8Avx2(const float* x, int K, gguf_quant::GgufQ8Block* out_q8) noexcept {
   const int nb = K / 32;
   for (int b = 0; b < nb; ++b) {
@@ -1095,6 +1104,7 @@ void QuantizeRowQ8Avx2(const float* x, int K, gguf_quant::GgufQ8Block* out_q8) n
   }
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRowQ8Avx2Entry(int type, const uint8_t* row, const gguf_quant::GgufQ8Block* x_q8, int K, float* out) noexcept {
   __m256 acc = _mm256_setzero_ps();
   if (type == kGgmlTypeIQ2_S) {
@@ -1179,6 +1189,7 @@ bool VecDotRowQ8Avx2Entry(int type, const uint8_t* row, const gguf_quant::GgufQ8
   return false;
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRow4xQ8Avx2Entry(int type, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
                             const gguf_quant::GgufQ8Block* x_q8, int K, float* out4) noexcept {
   if (!VecDotRowQ8Avx2Entry(type, r0, x_q8, K, &out4[0])) return false;
@@ -1188,6 +1199,7 @@ bool VecDotRow4xQ8Avx2Entry(int type, const uint8_t* r0, const uint8_t* r1, cons
   return true;
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRow4xQ8Batch2Avx2Entry(int type, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
                                   const gguf_quant::GgufQ8Block* x_qa, const gguf_quant::GgufQ8Block* x_qb,
                                   int K, float* out4_a, float* out4_b) noexcept {
@@ -1195,6 +1207,7 @@ bool VecDotRow4xQ8Batch2Avx2Entry(int type, const uint8_t* r0, const uint8_t* r1
          VecDotRow4xQ8Avx2Entry(type, r0, r1, r2, r3, x_qb, K, out4_b);
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRow4xQ8Batch4Avx2Entry(int type, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
                                   const gguf_quant::GgufQ8Block* x_qa, const gguf_quant::GgufQ8Block* x_qb,
                                   const gguf_quant::GgufQ8Block* x_qc, const gguf_quant::GgufQ8Block* x_qd,

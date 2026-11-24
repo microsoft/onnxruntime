@@ -238,7 +238,7 @@ MOE_PACKED_AVX512_INLINE void DpSignedPair64(
 }
 
 template <int B>
-bool VecDotRow4xQ8BatchTplAvx512(
+ORT_MOE_PACKED_CPU_KERNEL bool VecDotRow4xQ8BatchTplAvx512(
     int type,
     const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
     const GgufQ8Block* const (&x_arr)[B],
@@ -560,7 +560,7 @@ MOE_PACKED_AVX512_INLINE void PrefetchRowSlice(const RowPrefetch* pf, int i, int
 // holds 4 * B <= 8 ZMM accumulators (acc01, acc23, acc45, acc67) in zmm0..zmm31 with zero spills,
 // halving activation loads and keeping both Zen 5 512-bit VNNI execution pipes saturated.
 template <int B>
-bool VecDotRow8xQ8BatchTplAvx512(
+ORT_MOE_PACKED_CPU_KERNEL bool VecDotRow8xQ8BatchTplAvx512(
     int type,
     const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
     const uint8_t* r4, const uint8_t* r5, const uint8_t* r6, const uint8_t* r7,
@@ -782,6 +782,7 @@ bool VecDotRow8xQ8BatchTplAvx512(
 
 }  // namespace
 
+ORT_MOE_PACKED_CPU_KERNEL
 void ConvertActRowToFloatAvx512(const uint16_t* src, bool is_bf16, int count, float* dst, int* out_nnz) noexcept {
   int nnz = 0;
   int i = 0;
@@ -861,6 +862,7 @@ MOE_PACKED_AVX512_INLINE __m512 SwiGLURound16(__m512 gate, __m512 up) noexcept {
 
 }  // namespace
 
+ORT_MOE_PACKED_CPU_KERNEL
 void SwiGLURoundActAvx512(const float* gate, const float* up, bool is_bf16, int count, float* out) noexcept {
   int i = 0;
   if (is_bf16) {
@@ -880,6 +882,7 @@ void SwiGLURoundActAvx512(const float* gate, const float* up, bool is_bf16, int 
   }
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 void QuantizeRowQ8Avx512(const float* x, int K, GgufQ8Block* out_q8) noexcept {
   const int nb = K / 32;
   const __m512 sign_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
@@ -935,6 +938,7 @@ void QuantizeRowQ8Avx512(const float* x, int K, GgufQ8Block* out_q8) noexcept {
   }
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRowQ8Avx512(int type, const uint8_t* row, const GgufQ8Block* x_q8, int K, float* out) noexcept {
   float out4[4];
   const GgufQ8Block* x_arr[1] = {x_q8};
@@ -946,6 +950,7 @@ bool VecDotRowQ8Avx512(int type, const uint8_t* row, const GgufQ8Block* x_q8, in
   return true;
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRow4xQ8Avx512(int type, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
                          const GgufQ8Block* x_q8, int K, float* out4) noexcept {
   const GgufQ8Block* x_arr[1] = {x_q8};
@@ -953,6 +958,7 @@ bool VecDotRow4xQ8Avx512(int type, const uint8_t* r0, const uint8_t* r1, const u
   return VecDotRow4xQ8BatchTplAvx512<1>(type, r0, r1, r2, r3, x_arr, K, out_arr);
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRow4xQ8Batch2Avx512(int type, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
                                const GgufQ8Block* x_qa, const GgufQ8Block* x_qb,
                                int K, float* out4_a, float* out4_b) noexcept {
@@ -961,6 +967,7 @@ bool VecDotRow4xQ8Batch2Avx512(int type, const uint8_t* r0, const uint8_t* r1, c
   return VecDotRow4xQ8BatchTplAvx512<2>(type, r0, r1, r2, r3, x_arr, K, out_arr);
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRow8xQ8Avx512(int type, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
                          const uint8_t* r4, const uint8_t* r5, const uint8_t* r6, const uint8_t* r7,
                          const GgufQ8Block* x_q8, int K, float* out8, const RowPrefetch* pf) noexcept {
@@ -969,6 +976,7 @@ bool VecDotRow8xQ8Avx512(int type, const uint8_t* r0, const uint8_t* r1, const u
   return VecDotRow8xQ8BatchTplAvx512<1>(type, r0, r1, r2, r3, r4, r5, r6, r7, x_arr, K, out_arr, pf);
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRow8xQ8Batch2Avx512(int type, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
                                const uint8_t* r4, const uint8_t* r5, const uint8_t* r6, const uint8_t* r7,
                                const GgufQ8Block* x_qa, const GgufQ8Block* x_qb,
@@ -978,6 +986,7 @@ bool VecDotRow8xQ8Batch2Avx512(int type, const uint8_t* r0, const uint8_t* r1, c
   return VecDotRow8xQ8BatchTplAvx512<2>(type, r0, r1, r2, r3, r4, r5, r6, r7, x_arr, K, out_arr, pf);
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRow4xQ8Batch4Avx512(int type, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
                                const GgufQ8Block* x_qa, const GgufQ8Block* x_qb,
                                const GgufQ8Block* x_qc, const GgufQ8Block* x_qd,
@@ -987,6 +996,7 @@ bool VecDotRow4xQ8Batch4Avx512(int type, const uint8_t* r0, const uint8_t* r1, c
   return VecDotRow4xQ8BatchTplAvx512<4>(type, r0, r1, r2, r3, x_arr, K, out_arr);
 }
 
+ORT_MOE_PACKED_CPU_KERNEL
 bool VecDotRow4xQ8Batch8Avx512(int type, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
                                const GgufQ8Block* const* x8, int K, float* const* out8) noexcept {
   const GgufQ8Block* x_arr[8] = {x8[0], x8[1], x8[2], x8[3], x8[4], x8[5], x8[6], x8[7]};
