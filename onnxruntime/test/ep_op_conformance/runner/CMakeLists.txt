@@ -4,13 +4,6 @@
 cmake_minimum_required(VERSION 3.28)
 project(ort_ep_op_conformance LANGUAGES CXX)
 
-if(NOT DEFINED CMAKE_CXX_STANDARD)
-  set(CMAKE_CXX_STANDARD 20)
-elseif(CMAKE_CXX_STANDARD STREQUAL "98" OR CMAKE_CXX_STANDARD LESS 20)
-  message(FATAL_ERROR "EP op conformance requires at least C++20")
-endif()
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
 option(EP_OP_CONFORMANCE_BUILD_TESTS "Build conformance infrastructure self-tests" ON)
 
 set(EP_OP_CONFORMANCE_JSON_INCLUDE_DIR "" CACHE PATH "Directory containing nlohmann/json.hpp")
@@ -18,6 +11,7 @@ set(EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR "" CACHE PATH "Directory containing
 set(EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR "" CACHE PATH "Matching protobuf include directory")
 set(EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY "" CACHE FILEPATH "Static ONNX protobuf library")
 set(EP_OP_CONFORMANCE_PROTOBUF_LIBRARY "" CACHE FILEPATH "Matching static protobuf library")
+
 set(explicit_dependency_options
   EP_OP_CONFORMANCE_JSON_INCLUDE_DIR
   EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR
@@ -38,8 +32,11 @@ if(has_explicit_dependencies)
       message(FATAL_ERROR "Set all dependency paths or leave all unset to fetch them; missing ${dependency}")
     endif()
   endforeach()
-else()
+endif()
+
+if(NOT has_explicit_dependencies)
   include(FetchContent)
+
   set(protobuf_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(protobuf_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   set(protobuf_MSVC_STATIC_RUNTIME OFF CACHE BOOL "" FORCE)
@@ -61,11 +58,14 @@ else()
     URL https://codeload.github.com/onnx/onnx/tar.gz/refs/tags/v1.17.0
     URL_HASH SHA256=8d5e983c36037003615e5a02d36b18fc286541bf52de1a78f6cf9f32005a820e
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  FetchContent_MakeAvailable(onnx)
+
   FetchContent_Declare(nlohmann_json
     URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.11.3
     URL_HASH SHA256=0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-  FetchContent_MakeAvailable(onnx nlohmann_json)
+  FetchContent_MakeAvailable(nlohmann_json)
+
   set(EP_OP_CONFORMANCE_JSON_INCLUDE_DIR "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
   set(EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR "$<TARGET_PROPERTY:onnx_proto,INTERFACE_INCLUDE_DIRECTORIES>")
   set(EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR "$<TARGET_PROPERTY:protobuf::libprotobuf-lite,INTERFACE_INCLUDE_DIRECTORIES>")
@@ -76,6 +76,7 @@ endif()
 set(ort_include_dir "${CMAKE_CURRENT_SOURCE_DIR}/ort_1_24_4")
 
 add_executable(ep_op_conformance_test_runner main.cc)
+target_compile_features(ep_op_conformance_test_runner PRIVATE cxx_std_20)
 target_compile_definitions(ep_op_conformance_test_runner PRIVATE ORT_API_MANUAL_INIT ONNX_ML=1 ONNX_API=)
 target_include_directories(ep_op_conformance_test_runner SYSTEM PRIVATE
   "${ort_include_dir}"
@@ -92,6 +93,7 @@ endif()
 if(EP_OP_CONFORMANCE_BUILD_TESTS)
   enable_testing()
   add_executable(ep_op_conformance_comparison_test comparison_test.cc)
+  target_compile_features(ep_op_conformance_comparison_test PRIVATE cxx_std_20)
   if(MSVC)
     target_compile_options(ep_op_conformance_comparison_test PRIVATE /W4 /WX)
   endif()

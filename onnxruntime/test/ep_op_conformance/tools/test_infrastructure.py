@@ -34,19 +34,17 @@ class BuildConfigurationTest(unittest.TestCase):
             "EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY",
             "EP_OP_CONFORMANCE_PROTOBUF_LIBRARY",
         )
-        for standard, supplied, build_tests, error in (
-            (17, dependencies, True, "requires at least C++20"),
-            (98, dependencies, True, "requires at least C++20"),
+        for supplied, build_tests, error in (
             *(
-                (23, dependencies[:index] + dependencies[index + 1 :], True, f"missing {name}")
+                (dependencies[:index] + dependencies[index + 1 :], True, f"missing {name}")
                 for index, name in enumerate(dependencies)
             ),
-            (23, dependencies, True, ""),
-            (23, dependencies, False, ""),
-            (23, dependencies[:1], True, "Set all dependency paths or leave all unset"),
+            (dependencies, True, ""),
+            (dependencies, False, ""),
+            (dependencies[:1], True, "Set all dependency paths or leave all unset"),
         ):
             with (
-                self.subTest(standard=standard, supplied=supplied, build_tests=build_tests),
+                self.subTest(supplied=supplied, build_tests=build_tests),
                 tempfile.TemporaryDirectory() as temporary,
             ):
                 root = Path(temporary)
@@ -60,7 +58,6 @@ class BuildConfigurationTest(unittest.TestCase):
                         "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
                         f"-DEP_OP_CONFORMANCE_BUILD_TESTS={'ON' if build_tests else 'OFF'}",
                         *[f"-D{name}={'unused' if name in supplied else ''}" for name in dependencies],
-                        f"-DCMAKE_CXX_STANDARD={standard}",
                     ],
                     capture_output=True,
                     text=True,
@@ -73,7 +70,6 @@ class BuildConfigurationTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     cache = (root / "build/CMakeCache.txt").read_text(encoding="utf-8")
                     self.assertIn("CMAKE_PROJECT_NAME:STATIC=ort_ep_op_conformance", cache)
-                    self.assertIn("CMAKE_CXX_STANDARD:UNINITIALIZED=23", cache)
                     self.assertNotIn("EP_OP_CONFORMANCE_FETCH_DEPS", cache)
                     self.assertNotIn("EP_OP_CONFORMANCE_ORT_INCLUDE_DIR", cache)
                     self.assertNotIn("BUILD_TESTING:", cache)
