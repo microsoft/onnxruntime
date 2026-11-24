@@ -5506,9 +5506,19 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             }
 
             TensorShapeProto state_shape;
-            // batch_size = cumulative_sequence_length.dim(0) - 1
+            // batch_size = cumulative_sequence_length.dim(0) - 1; propagate symbolic batch dim from state inputs
+            // when cumulative_sequence_length.dim(0) is symbolic so AllocationPlanner can apply MayInplace(9,1)/(10,2).
             if (cu_dim.has_dim_value()) {
               state_shape.add_dim()->set_dim_value(cu_dim.dim_value() - 1);
+            } else if (hasInputShape(ctx, 4) && getInputShape(ctx, 4).dim_size() == 3 &&
+                       (getInputShape(ctx, 4).dim(0).has_dim_value() || getInputShape(ctx, 4).dim(0).has_dim_param())) {
+              *state_shape.add_dim() = getInputShape(ctx, 4).dim(0);
+            } else if (hasInputShape(ctx, 9) && getInputShape(ctx, 9).dim_size() == 3 &&
+                       (getInputShape(ctx, 9).dim(0).has_dim_value() || getInputShape(ctx, 9).dim(0).has_dim_param())) {
+              *state_shape.add_dim() = getInputShape(ctx, 9).dim(0);
+            } else if (hasInputShape(ctx, 5) && getInputShape(ctx, 5).dim_size() == 1 &&
+                       (getInputShape(ctx, 5).dim(0).has_dim_value() || getInputShape(ctx, 5).dim(0).has_dim_param())) {
+              *state_shape.add_dim() = getInputShape(ctx, 5).dim(0);
             } else {
               state_shape.add_dim();  // unknown batch size
             }

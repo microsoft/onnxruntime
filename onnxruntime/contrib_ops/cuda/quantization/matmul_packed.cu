@@ -465,6 +465,53 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
         }
       }
     }
+  } else if constexpr (kCompileType == gguf_quant::kGgmlTypeIQ4_XS) {
+    // Bit-exact sb32_idx warp partitioning with direct SWAR PackIq4NlWordsToBf16x2 unpack.
+    const bool aligned2 = ((reinterpret_cast<uintptr_t>(p.b_data) | static_cast<uintptr_t>(p.row_bytes)) & 1u) == 0;
+    const int num_sb32 = p.k >> 5;
+    const int shift = (t >> 1) * 4;
+    const int off = (t & 1) * 8;
+    for (int sb32_idx = warp; sb32_idx < num_sb32; sb32_idx += KW) {
+      const __nv_bfloat16* a_ptr = a_row + sb32_idx * 32 + t * 8;
+      const uint4 b_vec = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(a_ptr)) : gguf_cuda::LoadU4Dev(a_ptr))
+                                  : make_uint4(0u, 0u, 0u, 0u);
+      const int sb256 = sb32_idx >> 3;
+      const int ib = sb32_idx & 7;
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        uint4 e_vec = make_uint4(0u, 0u, 0u, 0u), o_vec = e_vec;
+        if (aligned2) {
+          if (valid_lo[m]) {
+            const uint8_t* blk = row_ptrs_lo[m] + static_cast<int64_t>(sb256) * 136;
+            const float d = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(blk)));
+            const uint16_t sh = __ldg(reinterpret_cast<const uint16_t*>(blk + 2));
+            const uint8_t sl = __ldg(blk + 4 + (ib >> 1));
+            const int ls = static_cast<int>(((sl >> (4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4)) - 32;
+            const uint32_t q0 = gguf_cuda::ReadU32Unaligned2BDev(blk + 8 + ib * 16 + off);
+            const uint32_t q1 = gguf_cuda::ReadU32Unaligned2BDev(blk + 12 + ib * 16 + off);
+            e_vec = gguf_cuda::PackIq4NlWordsToBf16x2(q0, q1, shift, d * static_cast<float>(ls));
+          }
+          if (valid_hi[m]) {
+            const uint8_t* blk = row_ptrs_hi[m] + static_cast<int64_t>(sb256) * 136;
+            const float d = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(blk)));
+            const uint16_t sh = __ldg(reinterpret_cast<const uint16_t*>(blk + 2));
+            const uint8_t sl = __ldg(blk + 4 + (ib >> 1));
+            const int ls = static_cast<int>(((sl >> (4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4)) - 32;
+            const uint32_t q0 = gguf_cuda::ReadU32Unaligned2BDev(blk + 8 + ib * 16 + off);
+            const uint32_t q1 = gguf_cuda::ReadU32Unaligned2BDev(blk + 12 + ib * 16 + off);
+            o_vec = gguf_cuda::PackIq4NlWordsToBf16x2(q0, q1, shift, d * static_cast<float>(ls));
+          }
+        } else {
+          float w_lo[8] = {}, w_hi[8] = {};
+          if (valid_lo[m]) gguf_cuda::DecodeGgufSubBlock8Tpl<kCompileType>(row_ptrs_lo[m], p.ggml_type, sb32_idx, t, w_lo);
+          if (valid_hi[m]) gguf_cuda::DecodeGgufSubBlock8Tpl<kCompileType>(row_ptrs_hi[m], p.ggml_type, sb32_idx, t, w_hi);
+          e_vec = gguf_cuda::PackFloat8ToBf16x2(w_lo);
+          o_vec = gguf_cuda::PackFloat8ToBf16x2(w_hi);
+        }
+        gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+        gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+      }
+    }
   } else if constexpr (kCompileType == gguf_quant::kGgmlTypeBF16) {
     const int num_sb32 = p.k >> 5;
     for (int sb32_idx = warp; sb32_idx < num_sb32; sb32_idx += KW) {
@@ -1453,11 +1500,6 @@ Status DispatchMatMulPackedCuda(
             LaunchMatMulPackedBf16ContiguousK<16, 1, 64, OutT>(stream, a, params, y, m_int);
           }
         }
-        return CUDA_CALL(cudaGetLastError());
-      }
-      if (params.bf16_tc_supported && !params.allow_unrounded_gemv &&
-          params.ggml_type == kGgmlTypeQ8_0 && (params.k >> 5) >= 8) {
-        LaunchMatMulPackedBf16TcWarpKSplit<8, 1, OutT>(stream, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
       }
       if ((params.n >= kMatMulPackedBf16TcMinN || !params.allow_unrounded_gemv) &&

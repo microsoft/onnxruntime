@@ -4285,8 +4285,8 @@ __global__ __launch_bounds__(128) void RelDecodeCombineKernel(
   attn_out[th * 128 + tid] = __float2bfloat16_rn(o_val * sink_sig * g_sig);
 }
 
-template <bool kInt8Kv>
-__global__ __launch_bounds__(192) void RelPrefillTcKernel(
+template <bool kInt8Kv, int kBlockM = 32>
+__global__ __launch_bounds__((kBlockM / 16) * 96, (kBlockM == 32) ? 2 : 1) void RelPrefillTcKernel(
     const __nv_bfloat16* __restrict__ q_prep,
     const void* __restrict__ key_cache,
     const void* __restrict__ value_cache,
@@ -4301,11 +4301,13 @@ __global__ __launch_bounds__(192) void RelPrefillTcKernel(
     const int32_t* __restrict__ block_table,
     RelPagedAttentionParams p,
     __nv_bfloat16* __restrict__ attn_out) {
-  constexpr int kBlockM = 32;
+  static_assert(kBlockM == 32 || kBlockM == 64, "kBlockM must be 32 or 64");
+  constexpr int kThreads = (kBlockM / 16) * 96;
   constexpr int kBlockN = 32;
   constexpr int kStride = 136;
 
-  const int m_tile = static_cast<int>(blockIdx.x);
+  // Schedule longest causal query tiles first (LPT) so light early query tiles fill tail raggedness.
+  const int m_tile = static_cast<int>(gridDim.x - 1u - blockIdx.x);
   const int hk = static_cast<int>(blockIdx.y);
   const int seq = static_cast<int>(blockIdx.z);
 
@@ -4335,9 +4337,9 @@ __global__ __launch_bounds__(192) void RelPrefillTcKernel(
   __shared__ float s_ks[128];
   __shared__ float s_vs[128];
 
-  for (int idx = tid; idx < 3 * kBlockM * 16; idx += 192) {
-    const int gh = idx >> 9;
-    const int ql = (idx >> 4) & 31;
+  for (int idx = tid; idx < 3 * kBlockM * 16; idx += kThreads) {
+    const int gh = idx / (kBlockM * 16);
+    const int ql = (idx >> 4) & (kBlockM - 1);
     const int m = idx & 15;
     const int q_abs = tile_q0 + ql;
     s_r[gh][ql][m] = (q_abs < q_len)
@@ -4382,6 +4384,8 @@ __global__ __launch_bounds__(192) void RelPrefillTcKernel(
 
   const int tile_pos_min = past + tile_q0;
   const int tile_pos_max = past + min(q_len, tile_q0 + kBlockM) - 1;
+  const int warp_pos_min = past + warp_q0;
+  const int warp_pos_max = past + min(q_len, warp_q0 + 16) - 1;
   const int kv_begin = (p.local_window_size > 0)
                            ? ((max(0, tile_pos_min - (p.local_window_size - 1)) / kBlockN) * kBlockN)
                            : 0;
@@ -4389,7 +4393,7 @@ __global__ __launch_bounds__(192) void RelPrefillTcKernel(
   const int32_t* seq_bt = block_table + static_cast<int64_t>(seq) * p.max_blocks_per_seq;
 
   for (int n0 = kv_begin; n0 < kv_end; n0 += kBlockN) {
-    for (int u4_idx = tid; u4_idx < 512; u4_idx += 192) {
+    for (int u4_idx = tid; u4_idx < 512; u4_idx += kThreads) {
       const int kn = u4_idx >> 4;
       const int col8 = (u4_idx & 15) << 3;
       const int k_pos = n0 + kn;
@@ -4419,7 +4423,10 @@ __global__ __launch_bounds__(192) void RelPrefillTcKernel(
     }
     __syncthreads();
 
-    {
+    const bool warp_tile_active =
+        (warp_q0 < q_len) && (n0 <= warp_pos_max) &&
+        (p.local_window_size <= 0 || (warp_pos_min - (n0 + 31)) < p.local_window_size);
+    if (warp_tile_active) {
       float s_frag[4][4] = {};
 #pragma unroll
       for (int kt = 0; kt < 8; ++kt) {
@@ -4434,8 +4441,8 @@ __global__ __launch_bounds__(192) void RelPrefillTcKernel(
 
       float row0_tile_max = -INFINITY;
       float row1_tile_max = -INFINITY;
-      const bool fast_far_tile = (tile_pos_min - (n0 + 31) >= 1024) && (n0 + 32 <= seqlen_k) &&
-                                 (p.local_window_size <= 0 || (tile_pos_max - n0) < p.local_window_size);
+      const bool fast_far_tile = (warp_pos_min - (n0 + 31) >= 1024) && (n0 + 32 <= seqlen_k) &&
+                                 (p.local_window_size <= 0 || (warp_pos_max - n0) < p.local_window_size);
       if (fast_far_tile) {
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
@@ -4764,12 +4771,12 @@ Status LaunchRelPagedAttentionCuda(
                     8u,
                     static_cast<unsigned int>(p.batch_size));
     if (p.int8_kv) {
-      RelPrefillTcKernel<true><<<grid, 192, 0, stream>>>(
+      RelPrefillTcKernel<true, 32><<<grid, 192, 0, stream>>>(
           q_prep, key_cache, value_cache, k_scale, v_scale, r_prep, rel_bias,
           static_cast<const __nv_bfloat16*>(gate_raw), static_cast<const __nv_bfloat16*>(sink_raw),
           cu_seqlens, past_seqlens, block_table, p, static_cast<__nv_bfloat16*>(attn_out));
     } else {
-      RelPrefillTcKernel<false><<<grid, 192, 0, stream>>>(
+      RelPrefillTcKernel<false, 32><<<grid, 192, 0, stream>>>(
           q_prep, key_cache, value_cache, nullptr, nullptr, r_prep, rel_bias,
           static_cast<const __nv_bfloat16*>(gate_raw), static_cast<const __nv_bfloat16*>(sink_raw),
           cu_seqlens, past_seqlens, block_table, p, static_cast<__nv_bfloat16*>(attn_out));

@@ -765,7 +765,9 @@ __global__ __launch_bounds__(256) void InklingMarkovFoldTopKStage1Kernel(
     float* __restrict__ part_vals,
     int32_t* __restrict__ part_ids) {
   constexpr int R = 256;
-  const int cta = static_cast<int>(blockIdx.x);
+  // Bidirectional CTA sweep across odd/even steps keeps ~77% of the 54.4 MB fold_weight hot in L2.
+  const int cta = (step & 1) ? (kMarkovPartBlocks - 1 - static_cast<int>(blockIdx.x))
+                             : static_cast<int>(blockIdx.x);
   const int b = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;  // 0..7
@@ -801,19 +803,24 @@ __global__ __launch_bounds__(256) void InklingMarkovFoldTopKStage1Kernel(
       float d = 0.0f;
       uint32_t q0 = 0u, q1 = 0u;
       if (w_aligned4) {
-        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(w_row + (blk_idx >> 1) * 68);
-        if ((blk_idx & 1) == 0) {
-          const uint32_t head0 = __ldg(p32);
-          d = gguf_cuda::Fp16ToFloatDev(static_cast<uint16_t>(head0 & 0xFFFFu));
-          const uint32_t w0 = (sub == 0) ? head0 : __ldg(p32 + 2 * sub);
-          const uint32_t w1 = __ldg(p32 + 2 * sub + 1);
-          const uint32_t w2 = __ldg(p32 + 2 * sub + 2);
-          q0 = __funnelshift_r(w0, w1, 16);
-          q1 = __funnelshift_r(w1, w2, 16);
+        const int pair_idx = lane >> 3;
+        const int pl = lane & 7;
+        const int pair_base_lane = pair_idx << 3;
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(w_row + pair_idx * 68);
+        const uint32_t w_lo = __ldg(p32 + 2 * pl);
+        const uint32_t w_hi = __ldg(p32 + 2 * pl + 1);
+        const uint32_t w_tail = (pl == 7) ? __ldg(p32 + 16) : 0u;
+        const uint32_t next_lo = __shfl_down_sync(0xffffffffu, w_lo, 1);
+        const uint32_t h0 = __shfl_sync(0xffffffffu, w_lo, pair_base_lane);
+        const uint32_t h8 = __shfl_sync(0xffffffffu, w_lo, pair_base_lane + 4);
+        if (pl < 4) {
+          d = gguf_cuda::Fp16ToFloatDev(static_cast<uint16_t>(h0 & 0xFFFFu));
+          q0 = __funnelshift_r(w_lo, w_hi, 16);
+          q1 = __funnelshift_r(w_hi, next_lo, 16);
         } else {
-          d = gguf_cuda::Fp16ToFloatDev(static_cast<uint16_t>(__ldg(p32 + 8) >> 16));
-          q0 = __ldg(p32 + 9 + 2 * sub);
-          q1 = __ldg(p32 + 10 + 2 * sub);
+          d = gguf_cuda::Fp16ToFloatDev(static_cast<uint16_t>(h8 >> 16));
+          q0 = w_hi;
+          q1 = (pl == 7) ? w_tail : next_lo;
         }
       } else {
         const uint8_t* blk = w_row + blk_idx * 34;
@@ -931,41 +938,25 @@ __global__ __launch_bounds__(256) void InklingMarkovFoldTopKStage2Kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  const int total_cands = kMarkovPartBlocks * top_k;  // <= 4096 (<= 16 per thread!)
+  const int total_cands = kMarkovPartBlocks * top_k;  // <= 4096 (1 sorted partition of top_k per thread!)
   __shared__ float s_wmax_v[8];
   __shared__ int32_t s_wmax_i[8];
   __shared__ float s_top_v[kMarkovMaxTopK];
   __shared__ int32_t s_winner_i;
 
-  const float* pv = part_vals + static_cast<int64_t>(b) * total_cands;
-  const int32_t* pi = part_ids + static_cast<int64_t>(b) * total_cands;
-  float rv[kMarkovMaxTopK];
-  int32_t ri[kMarkovMaxTopK];
-#pragma unroll
-  for (int c = 0; c < kMarkovMaxTopK; ++c) {
-    const int idx = tid + c * 256;
-    if (idx < total_cands) {
-      rv[c] = __ldg(pv + idx);
-      ri[c] = __ldg(pi + idx);
-    } else {
-      rv[c] = -INFINITY;
-      ri[c] = INT32_MAX;
-    }
-  }
+  // Each Stage1 partition (cta == tid) wrote its top_k entries in descending order; merge via per-thread head cursor.
+  const float* pv = part_vals + static_cast<int64_t>(b) * total_cands + tid * top_k;
+  const int32_t* pi = part_ids + static_cast<int64_t>(b) * total_cands + tid * top_k;
+  int pos = 0;
+  float cur_v = (top_k > 0) ? __ldg(pv) : -INFINITY;
+  int32_t cur_i = (top_k > 0) ? __ldg(pi) : INT32_MAX;
 
   int32_t* dst_ids = candidate_ids + (static_cast<int64_t>(b) * num_draft_tokens + step) * top_k;
   float* dst_scores = scores + (static_cast<int64_t>(b) * num_draft_tokens + step) * top_k * top_k;
 
   for (int k = 0; k < top_k; ++k) {
-    float best_v = rv[0];
-    int32_t best_i = ri[0];
-#pragma unroll
-    for (int c = 1; c < kMarkovMaxTopK; ++c) {
-      if (rv[c] > best_v || (rv[c] == best_v && ri[c] < best_i)) {
-        best_v = rv[c];
-        best_i = ri[c];
-      }
-    }
+    float best_v = cur_v;
+    int32_t best_i = cur_i;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
       const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
@@ -1002,11 +993,14 @@ __global__ __launch_bounds__(256) void InklingMarkovFoldTopKStage2Kernel(
     }
     __syncthreads();
     const int32_t win = s_winner_i;
-#pragma unroll
-    for (int c = 0; c < kMarkovMaxTopK; ++c) {
-      if (win < INT32_MAX && ri[c] == win) {
-        rv[c] = -INFINITY;
-        ri[c] = INT32_MAX;
+    if (win < INT32_MAX && cur_i == win) {
+      ++pos;
+      if (pos < top_k) {
+        cur_v = __ldg(pv + pos);
+        cur_i = __ldg(pi + pos);
+      } else {
+        cur_v = -INFINITY;
+        cur_i = INT32_MAX;
       }
     }
   }

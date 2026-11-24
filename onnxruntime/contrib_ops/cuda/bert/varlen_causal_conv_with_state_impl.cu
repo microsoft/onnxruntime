@@ -581,6 +581,8 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvSerialK4Kernel(
     const T* __restrict__ residual,
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ capture_count,
+    const T* __restrict__ copy_base_state,
+    const T* __restrict__ copy_base_upd,
     T* __restrict__ output,
     T* __restrict__ final_state,
     T* __restrict__ state_update,
@@ -601,7 +603,28 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvSerialK4Kernel(
     int out_state_channels,
     int out_slice_offset) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= static_cast<int64_t>(batch_size) * channels) return;
+  const int64_t slice_items = static_cast<int64_t>(batch_size) * channels;
+  if (idx >= slice_items) {
+    const int non_slice_channels = out_state_channels - channels;
+    const int64_t rem_idx = idx - slice_items;
+    if (non_slice_channels <= 0 || rem_idx >= static_cast<int64_t>(batch_size) * non_slice_channels) return;
+    const int b = static_cast<int>(rem_idx / non_slice_channels);
+    const int rem = static_cast<int>(rem_idx % non_slice_channels);
+    const int c_out = (rem < out_slice_offset) ? rem : (rem + channels);
+    if (copy_base_state != nullptr && final_state != nullptr) {
+      const int64_t off = (static_cast<int64_t>(b) * out_state_channels + c_out) * 3;
+      final_state[off + 0] = copy_base_state[off + 0];
+      final_state[off + 1] = copy_base_state[off + 1];
+      final_state[off + 2] = copy_base_state[off + 2];
+    }
+    if (copy_base_upd != nullptr && state_update != nullptr) {
+      for (int p = 0; p < state_update_capacity; ++p) {
+        const int64_t u_off = (static_cast<int64_t>(b) * state_update_capacity + p) * out_state_channels + c_out;
+        state_update[u_off] = copy_base_upd[u_off];
+      }
+    }
+    return;
+  }
   const int b = static_cast<int>(idx / channels);
   const int c = static_cast<int>(idx % channels);
 
@@ -911,55 +934,69 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillKernel(
   const int grp = (kernel_delta != nullptr) ? (c / group_size) : 0;
 
   if (kernel_size == 4) {
+    constexpr int kTokensPerBlock = 32;
     const int64_t w_base = static_cast<int64_t>(c) * 4;
     const float w0 = ReadConvWeightElem(weight_t, weight_f32, w_base + 0);
     const float w1 = ReadConvWeightElem(weight_t, weight_f32, w_base + 1);
     const float w2 = ReadConvWeightElem(weight_t, weight_f32, w_base + 2);
     const float w3 = ReadConvWeightElem(weight_t, weight_f32, w_base + 3);
+    const int num_chunks = (total_tokens + kTokensPerBlock - 1) / kTokensPerBlock;
 
-    for (int tok = static_cast<int>(blockIdx.y); tok < total_tokens; tok += static_cast<int>(gridDim.y)) {
-      const int b = FindVarlenSeqIndex(cu_seqlens, batch_size, tok);
-      const int32_t start = __ldg(cu_seqlens + b);
-      const int32_t end = __ldg(cu_seqlens + b + 1);
-      if (tok < start || tok >= end) continue;
-
-      const int pos = tok - start;
-      const T* p_ptr =
-          initial_state + (static_cast<int64_t>(b) * past_state_channels + state_slice_offset + c) * 3;
-      const float s0 = (pos >= 3) ? to_float(input[static_cast<int64_t>(tok - 3) * channels + c])
-                                  : to_float(p_ptr[pos]);
-      const float s1 = (pos >= 2) ? to_float(input[static_cast<int64_t>(tok - 2) * channels + c])
-                                  : to_float(p_ptr[pos + 1]);
-      const float s2 = (pos >= 1) ? to_float(input[static_cast<int64_t>(tok - 1) * channels + c])
-                                  : to_float(p_ptr[pos + 2]);
-      const float cur = to_float(input[static_cast<int64_t>(tok) * channels + c]);
-
-      float acc = bias_val + w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
-      if (kernel_delta != nullptr) {
-        if (delta_group_major) {
-          const int64_t d_base =
-              (static_cast<int64_t>(tok) * groups + grp) * projected_taps + delta_offset;
-          acc += to_float(kernel_delta[d_base + 0]) * cur +
-                 to_float(kernel_delta[d_base + 1]) * s2 +
-                 to_float(kernel_delta[d_base + 2]) * s1 +
-                 to_float(kernel_delta[d_base + 3]) * s0;
-        } else {
-          const int64_t d_base =
-              (static_cast<int64_t>(tok) * projected_taps + delta_offset) * groups + grp;
-          acc += to_float(kernel_delta[d_base + 0 * groups]) * cur +
-                 to_float(kernel_delta[d_base + 1 * groups]) * s2 +
-                 to_float(kernel_delta[d_base + 2 * groups]) * s1 +
-                 to_float(kernel_delta[d_base + 3 * groups]) * s0;
+    for (int chunk = static_cast<int>(blockIdx.y); chunk < num_chunks; chunk += static_cast<int>(gridDim.y)) {
+      const int tok_begin = chunk * kTokensPerBlock;
+      const int tok_limit = min(total_tokens, tok_begin + kTokensPerBlock);
+      int tok = tok_begin;
+      while (tok < tok_limit) {
+        const int b = FindVarlenSeqIndex(cu_seqlens, batch_size, tok);
+        const int32_t start = __ldg(cu_seqlens + b);
+        const int32_t end = __ldg(cu_seqlens + b + 1);
+        if (tok < start || tok >= end || end > total_tokens) {
+          ++tok;
+          continue;
+        }
+        const int run_end = min(tok_limit, static_cast<int>(end));
+        const int pos0 = tok - start;
+        const T* p_ptr =
+            initial_state + (static_cast<int64_t>(b) * past_state_channels + state_slice_offset + c) * 3;
+        float s0 = (pos0 >= 3) ? to_float(input[static_cast<int64_t>(tok - 3) * channels + c])
+                               : to_float(p_ptr[pos0]);
+        float s1 = (pos0 >= 2) ? to_float(input[static_cast<int64_t>(tok - 2) * channels + c])
+                               : to_float(p_ptr[pos0 + 1]);
+        float s2 = (pos0 >= 1) ? to_float(input[static_cast<int64_t>(tok - 1) * channels + c])
+                               : to_float(p_ptr[pos0 + 2]);
+        for (; tok < run_end; ++tok) {
+          const float cur = to_float(input[static_cast<int64_t>(tok) * channels + c]);
+          float acc = bias_val + w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+          if (kernel_delta != nullptr) {
+            if (delta_group_major) {
+              const int64_t d_base =
+                  (static_cast<int64_t>(tok) * groups + grp) * projected_taps + delta_offset;
+              acc += to_float(kernel_delta[d_base + 0]) * cur +
+                     to_float(kernel_delta[d_base + 1]) * s2 +
+                     to_float(kernel_delta[d_base + 2]) * s1 +
+                     to_float(kernel_delta[d_base + 3]) * s0;
+            } else {
+              const int64_t d_base =
+                  (static_cast<int64_t>(tok) * projected_taps + delta_offset) * groups + grp;
+              acc += to_float(kernel_delta[d_base + 0 * groups]) * cur +
+                     to_float(kernel_delta[d_base + 1 * groups]) * s2 +
+                     to_float(kernel_delta[d_base + 2 * groups]) * s1 +
+                     to_float(kernel_delta[d_base + 3 * groups]) * s0;
+            }
+          }
+          if (skip_connection) acc += cur;
+          acc *= output_scale;
+          if (apply_silu) acc = VarlenSilu(acc);
+          T y = from_float<T>(acc);
+          if (residual != nullptr) {
+            y = from_float<T>(to_float(residual[static_cast<int64_t>(tok) * channels + c]) + to_float(y));
+          }
+          output[static_cast<int64_t>(tok) * channels + c] = y;
+          s0 = s1;
+          s1 = s2;
+          s2 = cur;
         }
       }
-      if (skip_connection) acc += cur;
-      acc *= output_scale;
-      if (apply_silu) acc = VarlenSilu(acc);
-      T y = from_float<T>(acc);
-      if (residual != nullptr) {
-        y = from_float<T>(to_float(residual[static_cast<int64_t>(tok) * channels + c]) + to_float(y));
-      }
-      output[static_cast<int64_t>(tok) * channels + c] = y;
     }
     return;
   }
@@ -1022,6 +1059,8 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillStateKernel(
     const T* __restrict__ initial_state,
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ capture_count,
+    const T* __restrict__ copy_base_state,
+    const T* __restrict__ copy_base_upd,
     T* __restrict__ final_state,
     T* __restrict__ state_update,
     int batch_size,
@@ -1035,7 +1074,26 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillStateKernel(
     int state_update_capacity) {
   const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   const int b = static_cast<int>(blockIdx.y);
-  if (c >= channels || b >= batch_size) return;
+  if (b >= batch_size) return;
+  if (c >= channels) {
+    const int non_slice_channels = out_state_channels - channels;
+    const int rem = c - channels;
+    if (non_slice_channels <= 0 || rem >= non_slice_channels) return;
+    const int c_out = (rem < out_slice_offset) ? rem : (rem + channels);
+    if (copy_base_state != nullptr && final_state != nullptr) {
+      const int64_t off = (static_cast<int64_t>(b) * out_state_channels + c_out) * pad;
+      for (int k = 0; k < pad; ++k) {
+        final_state[off + k] = copy_base_state[off + k];
+      }
+    }
+    if (copy_base_upd != nullptr && state_update != nullptr) {
+      for (int pos = 0; pos < state_update_capacity; ++pos) {
+        const int64_t u_off = (static_cast<int64_t>(b) * state_update_capacity + pos) * out_state_channels + c_out;
+        state_update[u_off] = copy_base_upd[u_off];
+      }
+    }
+    return;
+  }
   if (__ldg(cu_seqlens) != 0 || __ldg(cu_seqlens + batch_size) != total_tokens) return;
 
   const int32_t start = __ldg(cu_seqlens + b);
@@ -1141,37 +1199,55 @@ Status LaunchVarlenCausalConvWithStateKernel(
                       "VarlenCausalConvWithState extended mode requires kernel_size in 1..8 and dilation=1");
     const int pad = kernel_size - 1;
     const T* residual = static_cast<const T*>(ext->residual);
+    const T* base_st = static_cast<const T*>(ext->base_final_state);
+    const T* base_up = static_cast<const T*>(ext->base_state_update);
+    const bool need_st_copy = (base_st != nullptr && final_state != nullptr && base_st != final_state);
+    const bool need_up_copy = (base_up != nullptr && state_update != nullptr && base_up != state_update);
+    const int non_slice_channels = ext->out_state_channels - channels;
+    const bool want_copy = (need_st_copy || need_up_copy) && non_slice_channels > 0;
+    const bool can_fuse_copy = want_copy && (initial_state != final_state || ext->state_slice_offset == ext->out_slice_offset);
+    bool copy_fused = false;
+
     if (total_tokens > batch_size * 16 && batch_size <= 65535) {
       const unsigned int ch_blocks = static_cast<unsigned int>((channels + 255) / 256);
-      const unsigned int tok_grid = static_cast<unsigned int>(std::min(total_tokens, 65535));
-      // When initial_state aliases final_state, read initial_state into final_state/state_update first only after
-      // computing output if needed, or copy state first? Wait: VarlenExtendedConvPrefillKernel reads initial_state
-      // for pos < pad, so launch PrefillKernel BEFORE PrefillStateKernel so initial_state == final_state is 100% safe!
+      const int tok_units = (kernel_size == 4) ? ((total_tokens + 31) / 32) : total_tokens;
+      const unsigned int tok_grid = static_cast<unsigned int>(std::min(std::max(1, tok_units), 65535));
       VarlenExtendedConvPrefillKernel<T><<<dim3(ch_blocks, tok_grid), 256, 0, stream>>>(
           input, weight, ext->weight_f32, bias, initial_state, kernel_delta, residual,
           cu_seqlens, output, batch_size, total_tokens, channels, kernel_size, apply_silu,
           ext->skip_connection, ext->output_scale, projected_taps, groups, group_size,
           delta_offset, ext->delta_group_major, ext->past_state_channels, ext->state_slice_offset);
       CUDA_RETURN_IF_ERROR(cudaGetLastError());
-      VarlenExtendedConvPrefillStateKernel<T><<<dim3(ch_blocks, static_cast<unsigned int>(batch_size)), 256, 0, stream>>>(
-          input, initial_state, cu_seqlens, capture_count, final_state, state_update,
+      const unsigned int st_ch_blocks = can_fuse_copy
+                                            ? static_cast<unsigned int>((ext->out_state_channels + 255) / 256)
+                                            : ch_blocks;
+      VarlenExtendedConvPrefillStateKernel<T><<<dim3(st_ch_blocks, static_cast<unsigned int>(batch_size)), 256, 0, stream>>>(
+          input, initial_state, cu_seqlens, capture_count,
+          can_fuse_copy && need_st_copy ? base_st : nullptr,
+          can_fuse_copy && need_up_copy ? base_up : nullptr,
+          final_state, state_update,
           batch_size, total_tokens, channels, pad, ext->past_state_channels, ext->state_slice_offset,
           ext->out_state_channels, ext->out_slice_offset, state_update_capacity);
       CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      copy_fused = can_fuse_copy;
     } else if (kernel_size == 4 && dilation == 1) {
-      const int64_t total_bc = static_cast<int64_t>(batch_size) * channels;
+      const int64_t total_bc = static_cast<int64_t>(batch_size) * (can_fuse_copy ? ext->out_state_channels : channels);
       const int64_t blocks = (total_bc + 255) / 256;
       ORT_RETURN_IF_NOT(blocks <= std::numeric_limits<int>::max(),
                         "VarlenCausalConvWithState grid exceeds INT_MAX blocks");
       const unsigned int grid = static_cast<unsigned int>(blocks);
       VarlenExtendedConvSerialK4Kernel<T><<<grid, 256, 0, stream>>>(
           input, weight, ext->weight_f32, bias, initial_state, kernel_delta, residual,
-          cu_seqlens, capture_count, output, final_state, state_update,
+          cu_seqlens, capture_count,
+          can_fuse_copy && need_st_copy ? base_st : nullptr,
+          can_fuse_copy && need_up_copy ? base_up : nullptr,
+          output, final_state, state_update,
           batch_size, total_tokens, channels, apply_silu,
           ext->skip_connection, ext->output_scale, state_update_capacity,
           projected_taps, groups, group_size, delta_offset, ext->delta_group_major,
           ext->past_state_channels, ext->state_slice_offset, ext->out_state_channels, ext->out_slice_offset);
       CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      copy_fused = can_fuse_copy;
     } else {
       const int64_t total_bc = static_cast<int64_t>(batch_size) * channels;
       const int64_t blocks = (total_bc + 255) / 256;
@@ -1188,12 +1264,7 @@ Status LaunchVarlenCausalConvWithStateKernel(
       CUDA_RETURN_IF_ERROR(cudaGetLastError());
     }
 
-    const T* base_st = static_cast<const T*>(ext->base_final_state);
-    const T* base_up = static_cast<const T*>(ext->base_state_update);
-    const bool need_st_copy = (base_st != nullptr && final_state != nullptr && base_st != final_state);
-    const bool need_up_copy = (base_up != nullptr && state_update != nullptr && base_up != state_update);
-    const int non_slice_channels = ext->out_state_channels - channels;
-    if ((need_st_copy || need_up_copy) && non_slice_channels > 0) {
+    if (want_copy && !copy_fused) {
       const int64_t copy_items = static_cast<int64_t>(batch_size) * non_slice_channels;
       const unsigned int copy_grid = static_cast<unsigned int>(std::min<int64_t>(256, (copy_items + 255) / 256));
       VarlenCopyStateNonSliceKernel<T><<<copy_grid, 256, 0, stream>>>(
