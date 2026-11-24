@@ -91,6 +91,7 @@ inline bool IsGgmlTypeSupported(int64_t ggml_type) {
     case kGgmlTypeIQ3_S:
     case kGgmlTypeIQ2_S:
     case kGgmlTypeIQ4_XS:
+    case kGgmlTypeNVFP4:
     case kGgmlTypeQ2_0:
       return true;
     default:
@@ -1145,6 +1146,38 @@ inline uint32_t ReadU32Le(const uint8_t* p) {
          (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+struct Fp8E4M3LutCpu {
+  float values[256];
+  constexpr Fp8E4M3LutCpu() : values{} {
+    for (int b = 0; b < 256; ++b) {
+      const int s = (b >> 7) & 1;
+      const int e = (b >> 3) & 0xF;
+      const int m = b & 0x7;
+      float v = 0.0f;
+      if (e == 15 && m == 7) {
+        v = 0.0f;
+      } else if (e == 0) {
+        v = static_cast<float>(m) * (1.0f / 512.0f);
+      } else {
+        float scale = 1.0f;
+        if (e >= 10) {
+          scale = static_cast<float>(1 << (e - 10));
+        } else {
+          scale = 1.0f / static_cast<float>(1 << (10 - e));
+        }
+        v = static_cast<float>(8 + m) * scale;
+      }
+      values[b] = (s != 0 && v != 0.0f) ? -v : v;
+    }
+  }
+};
+
+inline constexpr Fp8E4M3LutCpu kFp8E4M3LutCpu{};
+
+inline float Fp8E4M3ToFloatCpu(uint8_t bits) noexcept {
+  return kFp8E4M3LutCpu.values[bits];
+}
+
 inline void GetScaleMinK4Cpu(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
   if (j < 4) {
     d = q[j] & 63;
@@ -1540,6 +1573,23 @@ inline bool DequantizeGgufRowCpu(const uint8_t* src, int ggml_type, int64_t K, f
             }
             y += 8;
           }
+        }
+      }
+      return true;
+    }
+    case kGgmlTypeNVFP4: {
+      const int64_t nb = K / 64;
+      for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t* blk = src + i * 36;
+        float* y = dst + i * 64;
+        for (int g = 0; g < 4; ++g) {
+          const float dh = 0.5f * Fp8E4M3ToFloatCpu(blk[g]);
+          const uint8_t* codes = blk + 4 + g * 8;
+          for (int j = 0; j < 8; ++j) {
+            y[j + 0] = dh * static_cast<float>(kvalues_fp4[codes[j] & 0xF]);
+            y[j + 8] = dh * static_cast<float>(kvalues_fp4[codes[j] >> 4]);
+          }
+          y += 16;
         }
       }
       return true;

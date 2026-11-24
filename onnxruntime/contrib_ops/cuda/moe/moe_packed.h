@@ -78,6 +78,8 @@ struct MoEPackedParams {
   const float* router_bias{nullptr};
   const float* gate_up_scales{nullptr};
   const float* down_scales{nullptr};
+  const int* expert_to_slot{nullptr};
+  int physical_slots{0};
   int gate_type{0};
   int up_type{0};
   int down_type{0};
@@ -160,6 +162,14 @@ Status LaunchMoEPackedSoftmaxTopKCuda(
     int k,
     bool normalize_scales);
 
+Status LaunchMoEPackedRoutingCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* router_probs,
+    const MoEPackedParams& params,
+    float* topk_scales,
+    int* topk_indices);
+
 Status LaunchMoEPackedGroupTilesCuda(
     cudaStream_t stream,
     bool is_bf16,
@@ -234,6 +244,9 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   }
   Status InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeOffloadSessionPolicy& policy,
                                 const onnxruntime::moe_offload::MoeNodeExecutionPlan& plan) override;
+  size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept override;
+  size_t RestoreElasticBytes() noexcept override;
+  size_t CurrentElasticEvictedBytes() const noexcept override;
 
  private:
   int64_t k_{1};

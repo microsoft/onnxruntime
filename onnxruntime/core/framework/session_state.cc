@@ -1734,7 +1734,7 @@ bool IsMoeOffloadExpertInputIndex(std::string_view op_type, size_t input_idx) no
     return (input_idx >= 2 && input_idx <= 13) || input_idx == 15 || input_idx == 16;
   }
   if (op_type == "MoEPacked") {
-    return input_idx >= 2 && input_idx <= 4;
+    return (input_idx >= 2 && input_idx <= 4) || input_idx == 6 || input_idx == 7;
   }
   return false;
 }
@@ -1763,8 +1763,14 @@ bool ValidateNodeForMoeOffload(const Node& node,
   if (node.OpType() == "MoEPacked") {
     const std::string act_type =
         moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("activation_type", "swiglu"));
-    if (act_type != "swiglu") {
-      out_reason = "unsupported activation_type='" + act_type + "' for MoEPacked offload (expected 'swiglu')";
+    if (act_type != "swiglu" && act_type != "situ") {
+      out_reason = "unsupported activation_type='" + act_type + "' for MoEPacked offload (expected 'swiglu' or 'situ')";
+      return false;
+    }
+    const std::string routing_type =
+        moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("routing_type", "softmax"));
+    if (routing_type != "softmax" && routing_type != "sigmoid") {
+      out_reason = "unsupported routing_type='" + routing_type + "' for MoEPacked offload (expected 'softmax' or 'sigmoid')";
       return false;
     }
     const int64_t top_k = get_int_attr("k", 0);
@@ -1773,46 +1779,77 @@ bool ValidateNodeForMoeOffload(const Node& node,
       return false;
     }
     const auto& input_defs = node.InputDefs();
-    if (input_defs.size() < 5) {
-      out_reason = "MoEPacked requires 5 inputs";
+    if (input_defs.size() < 5 || input_defs.size() > 9) {
+      out_reason = "MoEPacked offload requires 5..9 inputs";
       return false;
     }
-    for (size_t i = 0; i < 5; ++i) {
-      if (input_defs[i] == nullptr || !input_defs[i]->Exists() || input_defs[i]->Name().empty()) {
-        out_reason = "MoEPacked missing required input " + std::to_string(i);
+    auto mp_input_exists = [&](size_t idx) -> bool {
+      return idx < input_defs.size() && input_defs[idx] != nullptr && input_defs[idx]->Exists() &&
+             !input_defs[idx]->Name().empty();
+    };
+    for (size_t req_i : {size_t{0}, size_t{1}, size_t{2}, size_t{4}}) {
+      if (!mp_input_exists(req_i)) {
+        out_reason = "MoEPacked missing required input " + std::to_string(req_i);
         return false;
       }
     }
+    if (mp_input_exists(5)) {
+      out_reason = "MoEPacked offload does not support input 5 (router_weights)";
+      return false;
+    }
+    if (mp_input_exists(8) && routing_type != "sigmoid") {
+      out_reason = "MoEPacked input 8 (router_bias) requires routing_type='sigmoid'";
+      return false;
+    }
+    const bool has_separate_up = mp_input_exists(3);
     const auto* gw_tp = get_constant_initializer(input_defs[2]->Name());
-    const auto* uw_tp = get_constant_initializer(input_defs[3]->Name());
+    const auto* uw_tp = has_separate_up ? get_constant_initializer(input_defs[3]->Name()) : nullptr;
     const auto* dw_tp = get_constant_initializer(input_defs[4]->Name());
-    if (!gw_tp || !uw_tp || !dw_tp) {
-      out_reason = "MoEPacked expert weight inputs 2..4 must be constant initializers";
+    if (!gw_tp || (has_separate_up && !uw_tp) || !dw_tp) {
+      out_reason = "MoEPacked expert weight inputs must be constant initializers";
       return false;
     }
     for (size_t i : {size_t{2}, size_t{3}, size_t{4}}) {
-      if (graph_output_names.find(input_defs[i]->Name()) != graph_output_names.end()) {
+      if (mp_input_exists(i) && graph_output_names.find(input_defs[i]->Name()) != graph_output_names.end()) {
         out_reason = "MoEPacked expert initializer '" + input_defs[i]->Name() + "' is also a graph output";
         return false;
       }
     }
     if (gw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
-        uw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
+        (uw_tp && uw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8) ||
         dw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
-        gw_tp->dims_size() != 3 || uw_tp->dims_size() != 3 || dw_tp->dims_size() != 3) {
-      out_reason = "MoEPacked expert weight inputs 2..4 must be 3D UINT8 tensors";
+        gw_tp->dims_size() != 3 || (uw_tp && uw_tp->dims_size() != 3) || dw_tp->dims_size() != 3) {
+      out_reason = "MoEPacked expert weight inputs must be 3D UINT8 tensors";
       return false;
     }
     const int64_t experts = gw_tp->dims(0);
-    const int64_t inter = gw_tp->dims(1);
+    if (!has_separate_up && (gw_tp->dims(1) % 2) != 0) {
+      out_reason = "MoEPacked fused gate_up weights must have even dim 1";
+      return false;
+    }
+    const int64_t inter = has_separate_up ? gw_tp->dims(1) : (gw_tp->dims(1) / 2);
     const int64_t hidden = dw_tp->dims(1);
     if (experts <= 0 || experts > 512 || top_k > experts ||
-        uw_tp->dims(0) != experts || dw_tp->dims(0) != experts ||
-        uw_tp->dims(1) != inter || inter <= 0 || hidden <= 0 ||
+        (uw_tp && uw_tp->dims(0) != experts) || dw_tp->dims(0) != experts ||
+        (uw_tp && uw_tp->dims(1) != inter) || inter <= 0 || hidden <= 0 ||
         (inter % 32) != 0 || (hidden % 32) != 0 ||
-        gw_tp->dims(2) <= 0 || uw_tp->dims(2) <= 0 || dw_tp->dims(2) <= 0) {
+        gw_tp->dims(2) <= 0 || (uw_tp && uw_tp->dims(2) <= 0) || dw_tp->dims(2) <= 0) {
       out_reason = "MoEPacked expert weight dimensions are invalid for offload";
       return false;
+    }
+    for (size_t s_slot : {size_t{6}, size_t{7}}) {
+      if (mp_input_exists(s_slot)) {
+        const auto* stp = get_constant_initializer(input_defs[s_slot]->Name());
+        if (!stp || stp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
+            stp->dims_size() != 1 || stp->dims(0) != experts) {
+          out_reason = "MoEPacked scale input " + std::to_string(s_slot) + " must be a constant 1D FLOAT [num_experts] initializer";
+          return false;
+        }
+        if (graph_output_names.find(input_defs[s_slot]->Name()) != graph_output_names.end()) {
+          out_reason = "MoEPacked scale initializer '" + input_defs[s_slot]->Name() + "' is also a graph output";
+          return false;
+        }
+      }
     }
     return true;
   }

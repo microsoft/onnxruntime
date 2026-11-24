@@ -116,6 +116,13 @@ bool GgufDualDot2ChAvx2(const uint8_t* gate_row0, const uint8_t* up_row0, const 
 // dots[r * dots_ld + i] = dot(row_i, x_rows[r]). Returns n, or 0 when `type` has no AVX2 kernel.
 int GgufDotRowsBy4Avx2(const uint8_t* row0, size_t row_bytes, int n_rows, int type, int K,
                        const float* const* x_rows, int R, float* dots, int dots_ld);
+
+// Vectorized BF16-rounded FC1 SwiGLU / SiTU activation over `count` elements:
+//   gv = RoundBf16(gate_in[i] * gu_scale), uv = RoundBf16(up_in[i] * gu_scale)
+//   out[i] = RoundBf16(situ ? (beta * tanh(gv / beta) * sigmoid(gv)) * (lin_beta > 0 ? lin_beta * tanh(uv / lin_beta) : uv)
+//                           : uv * gv * sigmoid(gv)).
+void ApplyFc1ActBf16Avx2(const float* gate_in, const float* up_in, float* out, int count,
+                         float gu_scale, bool situ, float situ_beta, float situ_linear_beta);
 #endif
 
 }  // namespace moe_packed_cpu

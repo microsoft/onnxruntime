@@ -1062,14 +1062,14 @@ class QMoESessionController {
       }
       policy_initialized_ = true;
     }
-    if (inout_layer_index < 0) {
+    auto is_used = [&](int32_t id) {
+      for (auto* existing : moe_nodes_) {
+        if (existing && existing->GetSourceDescriptor().layer_index == id) return true;
+      }
+      return false;
+    };
+    if (inout_layer_index < 0 || is_used(inout_layer_index)) {
       int32_t next_id = static_cast<int32_t>(moe_nodes_.size());
-      auto is_used = [&](int32_t id) {
-        for (auto* existing : moe_nodes_) {
-          if (existing && existing->GetSourceDescriptor().layer_index == id) return true;
-        }
-        return false;
-      };
       while (is_used(next_id)) ++next_id;
       inout_layer_index = next_id;
     }
@@ -1521,7 +1521,7 @@ class QMoESessionController {
     std::vector<bool> has_followers(num_layers, false);
     auto shares_identical_expert_banks = [](const onnxruntime::moe_offload::MoeExpertSourceDescriptor& a,
                                             const onnxruntime::moe_offload::MoeExpertSourceDescriptor& b) noexcept {
-      if (a.op_type != "QMoE" || b.op_type != "QMoE") return false;
+      if (a.op_type != b.op_type || (a.op_type != "QMoE" && a.op_type != "MoEPacked")) return false;
       if (a.quant_type != b.quant_type || a.num_experts != b.num_experts ||
           a.hidden_size != b.hidden_size || a.inter_size != b.inter_size ||
           a.block_size != b.block_size || a.weight_bits != b.weight_bits ||

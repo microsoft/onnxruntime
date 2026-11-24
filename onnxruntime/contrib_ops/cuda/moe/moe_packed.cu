@@ -4065,7 +4065,8 @@ Status DispatchMoEPackedCuda(
       ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_ALLGPU_FINALIZE_PDL", 1) != 0;
 
   const bool can_fuse_topk_tiles =
-      use_allgpu_fused_topk && !params.sigmoid_routing && !params.router_weights && !params.router_is_float &&
+      use_allgpu_fused_topk && params.expert_to_slot == nullptr && params.physical_slots <= 0 &&
+      !params.sigmoid_routing && !params.router_weights && !params.router_is_float &&
       params.num_experts == 512 && !use_prefill_tiles && !use_relu_iq2_prefill_64 &&
       params.num_rows <= 16 && params.k <= kMoEPackedMaxK && total_routes <= kMoEPackedMaxDecodeRoutes;
 
@@ -4141,15 +4142,20 @@ Status DispatchMoEPackedCuda(
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
     // 2. Build expert-grouped tiles (8 routes/tile in decode, 64 for large prefill / IQ2 ReLU2, 32 otherwise)
+    if (params.expert_to_slot != nullptr) {
+      ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoERemapExpertIndicesInPlace(
+          topk_indices, params.expert_to_slot, static_cast<int>(total_routes), stream)));
+    }
+    const int tile_expert_bound = params.physical_slots > 0 ? params.physical_slots : params.num_experts;
     if (use_relu_iq2_prefill_64 || use_general_prefill_64) {
       BuildMoEPackedTilesKernel<64><<<1, 512, 0, stream>>>(
-          topk_indices, total_routes, params.num_experts, sorted_routes, tiles, d_num_tiles);
+          topk_indices, total_routes, tile_expert_bound, sorted_routes, tiles, d_num_tiles);
     } else if (use_prefill_tiles) {
       BuildMoEPackedTilesKernel<32><<<1, 512, 0, stream>>>(
-          topk_indices, total_routes, params.num_experts, sorted_routes, tiles, d_num_tiles);
+          topk_indices, total_routes, tile_expert_bound, sorted_routes, tiles, d_num_tiles);
     } else {
       BuildMoEPackedTilesKernel<8><<<1, 512, 0, stream>>>(
-          topk_indices, total_routes, params.num_experts, sorted_routes, tiles, d_num_tiles);
+          topk_indices, total_routes, tile_expert_bound, sorted_routes, tiles, d_num_tiles);
     }
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
   }
@@ -5046,7 +5052,7 @@ template <typename CudaT>
 Status DispatchMoEPackedOffloadDecodeCuda(
     cudaStream_t stream,
     const CudaT* input,
-    const CudaT* router_probs,
+    const void* router_probs,
     const uint8_t* gpu_gate_bank,
     const uint8_t* gpu_up_bank,
     const uint8_t* gpu_down_bank,
@@ -5113,30 +5119,63 @@ Status DispatchMoEPackedOffloadDecodeCuda(
 
   CudaT* fc2_out = reinterpret_cast<CudaT*>(ws_ptr);
 
-  // 1. Softmax + TopK, fused into the classify kernel below unless tail substitution runs between them.
+  // 1. Router (sigmoid+bias or softmax + TopK, fused into classify below when standard 512-expert softmax applies)
   static const bool fuse_route =
       onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_FUSED_ROUTE", 1) != 0;
   const bool tail_sub = tail_sub_threshold > 0.0f && params.num_rows <= kMoEPackedMaxDecodeRows &&
                         tail_sub_min_rank < params.k;
-  const bool fused_topk = fuse_route && !tail_sub && params.num_experts == 512 &&
-                          params.num_rows <= kMoEPackedMaxDecodeRows;
+  const bool fused_topk = fuse_route && !tail_sub && !params.sigmoid_routing && !params.router_is_float &&
+                          params.num_experts == 512 && params.num_rows <= kMoEPackedMaxDecodeRows;
   const dim3 route_grid(static_cast<unsigned int>((params.num_rows + 7) / 8));
-  if (!fused_topk && params.num_experts == 512) {
-    MoEPackedSoftmaxTopK512Kernel<CudaT><<<route_grid, 256, 0, stream>>>(
-        router_probs, topk_scales, topk_indices, params.num_rows, params.k, params.normalize_routing_weights);
-  } else if (!fused_topk) {
-    MoEPackedSoftmaxTopKGenericKernel<CudaT><<<route_grid, 256, 0, stream>>>(
-        router_probs, topk_scales, topk_indices, params.num_rows, params.num_experts, params.k,
-        params.normalize_routing_weights);
+  if (!fused_topk) {
+    if (params.sigmoid_routing) {
+      const auto route_sig = [&](const auto* logits) {
+        return DispatchSigmoidBiasRouting(
+            logits, params.router_bias, topk_indices, topk_scales,
+            params.num_rows, params.num_experts, params.k, params.normalize_routing_weights,
+            params.routed_scaling_factor, params.routing_epsilon, stream);
+      };
+      ORT_RETURN_IF_ERROR(CUDA_CALL(params.router_is_float ? route_sig(static_cast<const float*>(router_probs))
+                                                           : route_sig(static_cast<const CudaT*>(router_probs))));
+    } else if (params.router_is_float) {
+      MoEPackedSoftmaxTopKGenericKernel<float><<<route_grid, 256, 0, stream>>>(
+          static_cast<const float*>(router_probs), topk_scales, topk_indices,
+          params.num_rows, params.num_experts, params.k, params.normalize_routing_weights);
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    } else if (params.num_experts == 512) {
+      MoEPackedSoftmaxTopK512Kernel<CudaT><<<route_grid, 256, 0, stream>>>(
+          static_cast<const CudaT*>(router_probs), topk_scales, topk_indices,
+          params.num_rows, params.k, params.normalize_routing_weights);
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    } else {
+      MoEPackedSoftmaxTopKGenericKernel<CudaT><<<route_grid, 256, 0, stream>>>(
+          static_cast<const CudaT*>(router_probs), topk_scales, topk_indices,
+          params.num_rows, params.num_experts, params.k, params.normalize_routing_weights);
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    }
   }
-  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
   // 2. Optional Tail Expert Substitution (substitutes low-probability cold tail experts with resident GPU experts)
   if (tail_sub) {
-    ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoETailSubstitution(
-        router_probs, topk_scales, topk_indices, d_expert_to_slot,
-        params.num_rows, params.num_experts, params.k, tail_sub_min_rank,
-        tail_sub_threshold, params.normalize_routing_weights, stream, nullptr)));
+    if (params.sigmoid_routing) {
+      const int logits_dt = params.router_is_float
+                                ? 0
+                                : (std::is_same<CudaT, __nv_bfloat16>::value ? 2 : 1);
+      ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoESigmoidTailSubstitution(
+          router_probs, logits_dt, params.router_bias, 0, topk_scales, topk_indices, d_expert_to_slot,
+          params.num_rows, params.num_experts, params.k, tail_sub_min_rank,
+          tail_sub_threshold, params.normalize_routing_weights, params.routed_scaling_factor, stream, nullptr)));
+    } else if (params.router_is_float) {
+      ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoETailSubstitution(
+          static_cast<const float*>(router_probs), topk_scales, topk_indices, d_expert_to_slot,
+          params.num_rows, params.num_experts, params.k, tail_sub_min_rank,
+          tail_sub_threshold, params.normalize_routing_weights, stream, nullptr)));
+    } else {
+      ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoETailSubstitution(
+          static_cast<const CudaT*>(router_probs), topk_scales, topk_indices, d_expert_to_slot,
+          params.num_rows, params.num_experts, params.k, tail_sub_min_rank,
+          tail_sub_threshold, params.normalize_routing_weights, stream, nullptr)));
+    }
   }
 
   // 3. Classify resident vs GPU-UVA vs CPU-cold routes, ring the CPU doorbell, then build the GPU tiles
@@ -5163,7 +5202,7 @@ Status DispatchMoEPackedOffloadDecodeCuda(
                      params.num_experts, params.hidden_size, params.k, resident_slots, min_expert_weight,
                      skip_tail_cold_only, sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
                      d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share, uva_sorted_routes, uva_tiles,
-                     d_uva_num_tiles, eff_rows, d_active_rows, router_probs,
+                     d_uva_num_tiles, eff_rows, d_active_rows, static_cast<const CudaT*>(router_probs),
                      params.normalize_routing_weights) == cudaSuccess;
       if (!launched) static_cast<void>(cudaGetLastError());
     }
@@ -5173,8 +5212,8 @@ Status DispatchMoEPackedOffloadDecodeCuda(
           params.hidden_size, params.k, resident_slots, min_expert_weight, skip_tail_cold_only,
           sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
           d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share,
-          uva_sorted_routes, uva_tiles, d_uva_num_tiles, eff_rows, d_active_rows, router_probs,
-          params.normalize_routing_weights);
+          uva_sorted_routes, uva_tiles, d_uva_num_tiles, eff_rows, d_active_rows,
+          static_cast<const CudaT*>(router_probs), params.normalize_routing_weights);
     }
   } else {
     MoEPackedOffloadClassifyAndBuildTilesKernel<8, CudaT><<<1, 512, 0, stream>>>(
@@ -5435,14 +5474,14 @@ Status LaunchMoEPackedOffloadDecodeCuda(
     const MoEPackedL2Prefetch* l2_prefetch) {
   if (is_bf16) {
     return DispatchMoEPackedOffloadDecodeCuda<__nv_bfloat16>(
-        stream, static_cast<const __nv_bfloat16*>(input), static_cast<const __nv_bfloat16*>(router_probs),
+        stream, static_cast<const __nv_bfloat16*>(input), router_probs,
         gpu_gate_bank, gpu_up_bank, gpu_down_bank, d_expert_to_slot, resident_slots, params,
         tail_sub_threshold, tail_sub_min_rank, min_expert_weight, skip_tail_cold_only,
         d_decode_ws, pinned_dev, static_cast<__nv_bfloat16*>(output),
         d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, uva_share_256, active_rows, d_active_rows, l2_prefetch);
   }
   return DispatchMoEPackedOffloadDecodeCuda<half>(
-      stream, static_cast<const half*>(input), static_cast<const half*>(router_probs),
+      stream, static_cast<const half*>(input), router_probs,
       gpu_gate_bank, gpu_up_bank, gpu_down_bank, d_expert_to_slot, resident_slots, params,
       tail_sub_threshold, tail_sub_min_rank, min_expert_weight, skip_tail_cold_only,
       d_decode_ws, pinned_dev, static_cast<half*>(output),
@@ -5481,6 +5520,44 @@ Status LaunchMoEPackedSoftmaxTopKCuda(
     }
   }
   return CUDA_CALL(cudaGetLastError());
+}
+
+Status LaunchMoEPackedRoutingCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* router_probs,
+    const MoEPackedParams& params,
+    float* topk_scales,
+    int* topk_indices) {
+  if (params.num_rows <= 0) return Status::OK();
+  if (params.sigmoid_routing) {
+    if (params.router_is_float) {
+      return CUDA_CALL(DispatchSigmoidBiasRouting(
+          static_cast<const float*>(router_probs), params.router_bias, topk_indices, topk_scales,
+          params.num_rows, params.num_experts, params.k, params.normalize_routing_weights,
+          params.routed_scaling_factor, params.routing_epsilon, stream));
+    }
+    if (is_bf16) {
+      return CUDA_CALL(DispatchSigmoidBiasRouting(
+          static_cast<const __nv_bfloat16*>(router_probs), params.router_bias, topk_indices, topk_scales,
+          params.num_rows, params.num_experts, params.k, params.normalize_routing_weights,
+          params.routed_scaling_factor, params.routing_epsilon, stream));
+    }
+    return CUDA_CALL(DispatchSigmoidBiasRouting(
+        static_cast<const half*>(router_probs), params.router_bias, topk_indices, topk_scales,
+        params.num_rows, params.num_experts, params.k, params.normalize_routing_weights,
+        params.routed_scaling_factor, params.routing_epsilon, stream));
+  }
+  if (params.router_is_float) {
+    const dim3 route_grid(static_cast<unsigned int>((params.num_rows + 7) / 8));
+    MoEPackedSoftmaxTopKGenericKernel<float><<<route_grid, 256, 0, stream>>>(
+        static_cast<const float*>(router_probs), topk_scales, topk_indices,
+        params.num_rows, params.num_experts, params.k, params.normalize_routing_weights);
+    return CUDA_CALL(cudaGetLastError());
+  }
+  return LaunchMoEPackedSoftmaxTopKCuda(
+      stream, is_bf16, router_probs, topk_scales, topk_indices,
+      params.num_rows, params.num_experts, params.k, params.normalize_routing_weights);
 }
 
 Status LaunchMoEPackedGroupTilesCuda(
