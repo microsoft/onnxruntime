@@ -425,7 +425,9 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const size_t value_row_bytes = static_cast<size_t>(num_heads_v) * head_size_v * sizeof(T);
   const bool direct_packed_decode = is_packed_qkv && plan.engine == gdn::Engine::kRecurrent &&
                                     plan.warp_specialized && total_tokens <= 8LL * batch;
-  const size_t unpacked_qkv_bytes = is_packed_qkv && !direct_packed_decode
+  const bool direct_packed_qkv =
+      direct_packed_decode || (is_packed_qkv && plan.engine == gdn::Engine::kChunked);
+  const size_t unpacked_qkv_bytes = is_packed_qkv && !direct_packed_qkv
                                         ? static_cast<size_t>(total_tokens) *
                                               (query_row_bytes + key_row_bytes + value_row_bytes)
                                         : 0;
@@ -439,7 +441,7 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const CudaT* query_data = reinterpret_cast<const CudaT*>(query->Data<T>());
   const CudaT* key_data = key != nullptr ? reinterpret_cast<const CudaT*>(key->Data<T>()) : nullptr;
   const CudaT* value_data = value != nullptr ? reinterpret_cast<const CudaT*>(value->Data<T>()) : nullptr;
-  if (direct_packed_decode) {
+  if (direct_packed_qkv) {
     key_data = query_data + query_row_bytes / sizeof(T);
     value_data = key_data + key_row_bytes / sizeof(T);
   } else if (is_packed_qkv) {
@@ -467,7 +469,7 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   pack.query = query_data;
   pack.key = key_data;
   pack.value = value_data;
-  pack.packed_qkv = direct_packed_decode;
+  pack.packed_qkv = direct_packed_qkv;
   pack.cu_seqlens = cu_seqlens != nullptr ? cu_seqlens->Data<int32_t>() : nullptr;
   pack.capture_count = desc.state_update_active ? capture_count->Data<int32_t>() : nullptr;
   pack.decay = decay != nullptr ? decay->DataRaw() : nullptr;
