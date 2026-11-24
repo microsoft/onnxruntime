@@ -20,7 +20,11 @@
 // beta * C[m, n] added. C is broadcastable to [M, N]; the host encodes the
 // broadcast as element strides c_stride_m / c_stride_n (0 for a broadcast dim).
 //
-// Workgroup: split_k subgroups x 32 lanes (split_k in {1,2,4,8}).
+// The kernel has two modes, picked by the host through tile_k: direct mode
+// (tile_k == 0), described first, and staged mode (tile_k > 0), described at the
+// end of this comment.
+//
+// Direct mode workgroup: split_k subgroups x 32 lanes (split_k in {1,2,4,8}).
 // Tile: kTileM x kTileN, chosen adaptively by the host. Each subgroup computes
 // the whole tile as kSgMatCountM x kSgMatCountN subgroup matrices.
 // kSgMatCountM is in {1,2,4,8} (TileM in {8,16,32,64}) and kSgMatCountN is in
@@ -29,10 +33,11 @@
 // each accumulates its own partial tile in shared memory, and the partials are
 // summed at write-out.
 //
-// Preconditions enforced by the host: K % sg_mat_k == 0; the load row stride is
-// even (Intel f16 subgroupMatrixLoad reads columns as 32-bit pairs), i.e. N even
-// when trans_b == 0 and M even when trans_a == 1; and the tile fits the matrix
-// (kTileM <= M, kTileN <= N - the host falls back otherwise).
+// Direct mode preconditions enforced by the host: K % sg_mat_k == 0; the load
+// row stride is even (Intel f16 subgroupMatrixLoad reads columns as 32-bit
+// pairs), i.e. N even when trans_b == 0 and M even when trans_a == 1; and the
+// tile fits the matrix (kTileM <= M, kTileN <= N - the host falls back
+// otherwise).
 //
 // M and N may otherwise be any size: a trailing partial tile is shifted back to end
 // exactly at M / N so no operand load runs past the end of A or B, and the
@@ -43,6 +48,21 @@
 // silently returns a different, valid tile, which would corrupt the in-range rows
 // of that tile too.
 // Gemm is strictly 2D (no batching).
+//
+// Staged mode (tile_k > 0, split_k == 1): the workgroup is a sg_grid_m x sg_grid_n
+// grid of subgroups (sg_grid_m * sg_grid_n * 32 lanes) and the tile is
+// kTileM x kTileN with each subgroup owning a kSgMatCountM x kSgMatCountN cell
+// (at most 2x2). Every kTileK deep step the whole
+// workgroup cooperatively copies the A and B slices into shared memory with vec4
+// global loads, keeping each operand in its stored layout (so op(X) = X^T is a
+// col_major subgroupMatrixLoad from shared memory), and the subgroups load their
+// operands from there. This shares every global load across the whole workgroup
+// instead of each subgroup re-reading its operands from global memory. Staging
+// loads are bounds checked and zero filled, so no tile shift is needed and M and N
+// only need the vec4 alignment of the contiguous dimension of each operand:
+// K % 4 (given by K % sg_mat_k), M % 4 when trans_a, N % 4 when !trans_b. The host
+// enforces these and the tiling limits above in IsStagedTilingSupported
+// (subgroup_matrix_tiling.h).
 
 #param has_c
 #param trans_a
@@ -53,6 +73,9 @@
 #param sg_mat_count_m
 #param sg_mat_count_n
 #param split_k
+#param sg_grid_m
+#param sg_grid_n
+#param tile_k
 
 #use .setByOffset
 
@@ -61,16 +84,45 @@ const kSgMatN: u32 = u32(sg_mat_n);              // Subgroup matrix N dimension 
 const kSgMatK: u32 = u32(sg_mat_k);              // Subgroup matrix K dimension (reduction)
 const kSgMatCountM: u32 = u32(sg_mat_count_m);   // Number of subgroup matrices per tile along M
 const kSgMatCountN: u32 = u32(sg_mat_count_n);   // Number of subgroup matrices per tile along N
-const kTileM: u32 = kSgMatM * kSgMatCountM;      // Tile size along M (output rows per workgroup)
-const kTileN: u32 = kSgMatN * kSgMatCountN;      // Tile size along N (output columns per workgroup)
+const kSgGridM: u32 = u32(sg_grid_m);            // Subgroups splitting the tile along M (staged mode)
+const kSgGridN: u32 = u32(sg_grid_n);            // Subgroups splitting the tile along N (staged mode)
+const kTileM: u32 = kSgMatM * kSgMatCountM * kSgGridM;  // Tile size along M (output rows per workgroup)
+const kTileN: u32 = kSgMatN * kSgMatCountN * kSgGridN;  // Tile size along N (output columns per workgroup)
 const kSplitK: u32 = u32(split_k);               // Number of subgroups cooperating along K
 const kSubgroupSize: u32 = 32;                   // Lanes per subgroup
+#if tile_k > 0
+const kTileK: u32 = u32(tile_k);                 // K depth of A and B staged in shared memory per step
+const kWorkgroupSize: u32 = kSgGridM * kSgGridN * kSubgroupSize;
+// Staged slices keep the operand's stored layout; each row is padded by 8
+// elements (16 bytes) to spread shared-memory banks.
+#if trans_a
+const kStrideA: u32 = kTileM + 8u;               // A slice is [kTileK, kTileM] (stored [K, M])
+const kElemsA: u32 = kTileK * kStrideA;
+#else
+const kStrideA: u32 = kTileK + 8u;               // A slice is [kTileM, kTileK] (stored [M, K])
+const kElemsA: u32 = kTileM * kStrideA;
+#endif
+#if trans_b
+const kStrideB: u32 = kTileK + 8u;               // B slice is [kTileN, kTileK] (stored [N, K])
+const kElemsB: u32 = kTileN * kStrideB;
+#else
+const kStrideB: u32 = kTileN + 8u;               // B slice is [kTileK, kTileN] (stored [K, N])
+const kElemsB: u32 = kTileK * kStrideB;
+#endif
+#endif
 
 // Scratch space for kSplitK partial [kTileM, kTileN] tiles, row-major. Each
 // split-K subgroup accumulates its slice of K into its own slot; the slots are
 // summed during write-back. Storing here also lets us write to global memory
 // with M/N bounds checks for dimensions that are not multiples of the tile size.
+// In staged mode it holds the A and B slices during the K loop and the single
+// output tile after it. The host checks its size against the device limit with
+// StagedScratchElems (subgroup_matrix_tiling.h), which must match this layout.
+#if tile_k > 0
+var<workgroup> scratch: array<f16, max(kElemsA + kElemsB, kTileM * kTileN)>;
+#else
 var<workgroup> scratch: array<f16, kTileM * kTileN * kSplitK>;
+#endif
 
 $MAIN {
     // Recover the logical (n_tile, m_tile) from the flattened workgroup index. The
@@ -84,6 +136,153 @@ $MAIN {
     let m_tile = workgroup_idx / num_n_tile;   // which kTileM-tall row tile
     let n_tile_start = n_tile * kTileN;
     let m_tile_start = m_tile * kTileM;
+#if tile_k > 0
+    // ---- Staged mode: see the header comment. ----
+    let sg_index = local_idx / kSubgroupSize;
+    let m_base = (sg_index % kSgGridM) * kSgMatM * kSgMatCountM;  // first tile row of this subgroup's cell
+    let n_base = (sg_index / kSgGridM) * kSgMatN * kSgMatCountN;  // first tile column of this subgroup's cell
+    var sg_mat_c0_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+#if sg_mat_count_n >= 2
+    var sg_mat_c0_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+#endif
+#if sg_mat_count_m >= 2
+    var sg_mat_c1_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+#if sg_mat_count_n >= 2
+    var sg_mat_c1_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+#endif
+#endif
+    for (var k0: u32 = 0u; k0 < uniforms.K; k0 = k0 + kTileK) {
+        // The barrier keeps the previous slices alive until every subgroup has read them.
+        workgroupBarrier();
+#if trans_a
+        // A stored [K, M]: stage the [kTileK, kTileM] slice, vec4 along M.
+        for (var i: u32 = local_idx; i < kTileK * kTileM / 4u; i = i + kWorkgroupSize) {
+            let r = i / (kTileM / 4u);
+            let c = (i % (kTileM / 4u)) * 4u;
+            var v = vec4<f16>();
+            if (k0 + r < uniforms.K && m_tile_start + c < uniforms.M) {
+                v = input_a[((k0 + r) * uniforms.M + m_tile_start + c) / 4u];
+            }
+            let s = r * kStrideA + c;
+            scratch[s] = v.x;
+            scratch[s + 1u] = v.y;
+            scratch[s + 2u] = v.z;
+            scratch[s + 3u] = v.w;
+        }
+#else
+        // A stored [M, K]: stage the [kTileM, kTileK] slice, vec4 along K.
+        for (var i: u32 = local_idx; i < kTileM * kTileK / 4u; i = i + kWorkgroupSize) {
+            let r = i / (kTileK / 4u);
+            let c = (i % (kTileK / 4u)) * 4u;
+            var v = vec4<f16>();
+            if (m_tile_start + r < uniforms.M && k0 + c < uniforms.K) {
+                v = input_a[((m_tile_start + r) * uniforms.K + k0 + c) / 4u];
+            }
+            let s = r * kStrideA + c;
+            scratch[s] = v.x;
+            scratch[s + 1u] = v.y;
+            scratch[s + 2u] = v.z;
+            scratch[s + 3u] = v.w;
+        }
+#endif
+#if trans_b
+        // B stored [N, K]: stage the [kTileN, kTileK] slice, vec4 along K.
+        for (var i: u32 = local_idx; i < kTileN * kTileK / 4u; i = i + kWorkgroupSize) {
+            let r = i / (kTileK / 4u);
+            let c = (i % (kTileK / 4u)) * 4u;
+            var v = vec4<f16>();
+            if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {
+                v = input_b[((n_tile_start + r) * uniforms.K + k0 + c) / 4u];
+            }
+            let s = kElemsA + r * kStrideB + c;
+            scratch[s] = v.x;
+            scratch[s + 1u] = v.y;
+            scratch[s + 2u] = v.z;
+            scratch[s + 3u] = v.w;
+        }
+#else
+        // B stored [K, N]: stage the [kTileK, kTileN] slice, vec4 along N.
+        for (var i: u32 = local_idx; i < kTileK * kTileN / 4u; i = i + kWorkgroupSize) {
+            let r = i / (kTileN / 4u);
+            let c = (i % (kTileN / 4u)) * 4u;
+            var v = vec4<f16>();
+            if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {
+                v = input_b[((k0 + r) * uniforms.N + n_tile_start + c) / 4u];
+            }
+            let s = kElemsA + r * kStrideB + c;
+            scratch[s] = v.x;
+            scratch[s + 1u] = v.y;
+            scratch[s + 2u] = v.z;
+            scratch[s + 3u] = v.w;
+        }
+#endif
+        workgroupBarrier();
+        for (var kk: u32 = 0u; kk < kTileK; kk = kk + kSgMatK) {
+#if trans_b
+            // op(B)[k, n] lives at (n, k) of the [kTileN, kTileK] slice: column-major load.
+            var sg_mat_b0 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(&scratch, kElemsA + (n_base + 0u * kSgMatN) * kStrideB + kk, kStrideB);
+#if sg_mat_count_n >= 2
+            var sg_mat_b1 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(&scratch, kElemsA + (n_base + 1u * kSgMatN) * kStrideB + kk, kStrideB);
+#endif
+#else
+            var sg_mat_b0 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(&scratch, kElemsA + kk * kStrideB + n_base + 0u * kSgMatN, kStrideB);
+#if sg_mat_count_n >= 2
+            var sg_mat_b1 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(&scratch, kElemsA + kk * kStrideB + n_base + 1u * kSgMatN, kStrideB);
+#endif
+#endif
+#if trans_a
+            // op(A)[m, k] lives at (k, m) of the [kTileK, kTileM] slice: column-major load.
+            var sg_mat_a0 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, col_major>(&scratch, kk * kStrideA + m_base + 0u * kSgMatM, kStrideA);
+#if sg_mat_count_m >= 2
+            var sg_mat_a1 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, col_major>(&scratch, kk * kStrideA + m_base + 1u * kSgMatM, kStrideA);
+#endif
+#else
+            var sg_mat_a0 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(&scratch, (m_base + 0u * kSgMatM) * kStrideA + kk, kStrideA);
+#if sg_mat_count_m >= 2
+            var sg_mat_a1 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(&scratch, (m_base + 1u * kSgMatM) * kStrideA + kk, kStrideA);
+#endif
+#endif
+            sg_mat_c0_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b0, sg_mat_c0_0);
+#if sg_mat_count_n >= 2
+            sg_mat_c0_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b1, sg_mat_c0_1);
+#endif
+#if sg_mat_count_m >= 2
+            sg_mat_c1_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b0, sg_mat_c1_0);
+#if sg_mat_count_n >= 2
+            sg_mat_c1_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b1, sg_mat_c1_1);
+#endif
+#endif
+        }
+    }
+    // Every subgroup must finish reading the staged slices before scratch holds the output.
+    workgroupBarrier();
+    let cell = m_base * kTileN + n_base;
+    subgroupMatrixStore<row_major>(&scratch, cell + 0u * kSgMatM * kTileN + 0u * kSgMatN, sg_mat_c0_0, kTileN);
+#if sg_mat_count_n >= 2
+    subgroupMatrixStore<row_major>(&scratch, cell + 0u * kSgMatM * kTileN + 1u * kSgMatN, sg_mat_c0_1, kTileN);
+#endif
+#if sg_mat_count_m >= 2
+    subgroupMatrixStore<row_major>(&scratch, cell + 1u * kSgMatM * kTileN + 0u * kSgMatN, sg_mat_c1_0, kTileN);
+#if sg_mat_count_n >= 2
+    subgroupMatrixStore<row_major>(&scratch, cell + 1u * kSgMatM * kTileN + 1u * kSgMatN, sg_mat_c1_1, kTileN);
+#endif
+#endif
+    // Make every cell visible before all threads write out the tile.
+    workgroupBarrier();
+    for (var i: u32 = local_idx; i < kTileM * kTileN; i = i + kWorkgroupSize) {
+        let global_m = m_tile_start + i / kTileN;
+        let global_n = n_tile_start + i % kTileN;
+        if (global_m < uniforms.M && global_n < uniforms.N) {
+            var val = output_element_t(scratch[i]) * output_element_t(uniforms.alpha);
+#if has_c
+            val += output_element_t(uniforms.beta) *
+                   input_c[global_m * uniforms.c_stride_m + global_n * uniforms.c_stride_n];
+#endif
+            output.setByOffset(global_m * uniforms.N + global_n, val);
+        }
+    }
+#else
+    // ---- Direct mode: every subgroup loads its operands from global memory. ----
     // Shift a trailing partial tile back so its operand loads stay inside A and B.
     // The max() only guards the u32 subtraction; the host guarantees the tile fits.
     let global_base_n = min(n_tile_start, max(uniforms.N, kTileN) - kTileN);
@@ -568,4 +767,5 @@ $MAIN {
             }
         }
     }
+#endif  // tile_k > 0
 }  // MAIN
