@@ -2214,8 +2214,12 @@ struct MoEPackedOffloadState {
     } catch (const std::exception&) {
       return Status::OK();
     }
+    if (session_controller) {
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaSetDevice(session_controller->DeviceId())));
+    }
     MoEPackedDecodePinned* h_ptr = nullptr;
-    cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&h_ptr), kDecodePinnedBytes, cudaHostAllocMapped);
+    cudaError_t err = cudaHostAlloc(
+        reinterpret_cast<void**>(&h_ptr), kDecodePinnedBytes, cudaHostAllocMapped | cudaHostAllocPortable);
     if (err != cudaSuccess) {
       return CUDA_CALL(err);
     }
@@ -4453,6 +4457,7 @@ MoEPackedOffloadState::~MoEPackedOffloadState() {
          session_controller->PinnedBudget()->GetStats().peak > 0)
             ? session_controller->PinnedBudget()->GetStats().peak
             : (MoEPackedSharedPrefillWaveStaging::kWaveExperts * slot_bytes);
+    const int logged_slots = shared_primary ? 0 : resident_slots;
     std::fprintf(stderr,
                  "QMoEOffload staging layer=%d weight_banks=2 pinned_bytes=%zu\n"
                  "QMoEOffload resident layer=%d slots=%d hit_routes=%llu routes=%llu promotions=%llu\n"
@@ -4461,7 +4466,7 @@ MoEPackedOffloadState::~MoEPackedOffloadState() {
                  "QMoEOffload stream layer=%d tiles=%llu experts=%llu routes=%llu cpu_routes=0 waves=%llu reused_promotions=0 "
                  "staged_experts=%llu\n",
                  eff_layer, logged_pinned_bytes,
-                 eff_layer, resident_slots,
+                 eff_layer, logged_slots,
                  static_cast<unsigned long long>(p_hits + d_hit_routes),
                  static_cast<unsigned long long>(p_routes + d_routes),
                  static_cast<unsigned long long>(total_promotions.load()),
@@ -4804,7 +4809,7 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
 
   // 3. Pass 1: Parallel FC1 (64-channel tiles + 8-row ZMM VNNI + vectorized AVX-512 SwiGLU + Q8 quant)
   constexpr int kFc1TileCh = 64;
-  constexpr int kFc2TileCols = 64;
+  constexpr int kFc2TileCols = 32;
   const int fc1_tiles_per_group = (inter_size + kFc1TileCh - 1) / kFc1TileCh;
   const int total_fc1_tasks = num_groups * fc1_tiles_per_group;
   const int total_fc2_tasks = (hidden_size + kFc2TileCols - 1) / kFc2TileCols;
@@ -5033,9 +5038,9 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
   });
   const auto t_fc1 = std::chrono::steady_clock::now();
 
-  // 4. Pass 2: Parallel FC2 partitioned by 64-column output slices across all cold groups
-  MoEPackedParallelPool::Instance().ParallelFor(cpu_threads, total_fc2_tasks, [&](int fc2_idx) {
-    const int col_start = fc2_idx * kFc2TileCols;
+  // 4. Pass 2: Parallel FC2 partitioned by 32-column output slices across all cold groups (lock-free, L1-resident inter_buf)
+  MoEPackedParallelPool::Instance().ParallelFor(cpu_threads, total_fc2_tasks, [&](int task_idx) {
+    const int col_start = task_idx * kFc2TileCols;
     const int col_end = std::min(hidden_size, col_start + kFc2TileCols);
     const int col_cnt = col_end - col_start;
 
@@ -5901,7 +5906,17 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
       offload_capabilities_.cpu_slot_bytes = slot_bytes;
       offload_capabilities_.min_host_cache_slots = 1;
 
+      auto fmt_prio = [](int64_t gt) -> int32_t {
+        if (gt == gguf_quant::kGgmlTypeQ3_K || gt == gguf_quant::kGgmlTypeQ4_K ||
+            gt == gguf_quant::kGgmlTypeQ5_K || gt == gguf_quant::kGgmlTypeQ6_K ||
+            gt == gguf_quant::kGgmlTypeIQ4_XS || gt == gguf_quant::kGgmlTypeIQ3_S ||
+            gt == gguf_quant::kGgmlTypeIQ1_S) {
+          return 2;
+        }
+        return 0;
+      };
       controller->RegisterMoeOffloadNode(this, offload_policy_, offload_layer_index_);
+      controller->SetNodeFormatPriority(this, std::max(fmt_prio(gate_type_), fmt_prio(down_type_)));
       offload_source_desc_.layer_index = offload_layer_index_;
       offload_node_registered_ = true;
     }
@@ -6153,7 +6168,9 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
             st->d_res_down_scales.get(), slot_dn_sc.data(),
             slot_dn_sc.size() * sizeof(float), cudaMemcpyHostToDevice)));
       }
-      if (!permanent_uploaded.empty()) {
+      const bool bounded_host_evict =
+          plan.use_file_backing && plan.host_cache_slots < st->num_experts - st->core_slots;
+      if (!permanent_uploaded.empty() && (!st->is_adaptive || st->vmm_resident_buf != nullptr || bounded_host_evict)) {
         onnxruntime::cuda::QMoESessionController::EvictUploadedHostPages(offload_source_desc_, permanent_uploaded);
       }
     }
@@ -6634,6 +6651,16 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
                     " bytes for 1 row) exceeds session.moe.offload.device_working_bytes (",
                     offload_policy_.device_working_bytes, ").");
       auto workspace = GetScratchBuffer<uint8_t>(ws_bytes, GetComputeStream(context));
+      if (!st.InWarmup()) {
+        const uint64_t total_r = static_cast<uint64_t>(num_rows * k_);
+        if (num_rows <= offload_policy_.async_max_tokens && num_rows <= kMoEPackedMaxDecodeRows) {
+          st.decode_calls.fetch_add(1, std::memory_order_relaxed);
+          st.decode_routes.fetch_add(total_r, std::memory_order_relaxed);
+        } else {
+          st.prefill_routes.fetch_add(total_r, std::memory_order_relaxed);
+          st.prefill_hit_routes.fetch_add(total_r, std::memory_order_relaxed);
+        }
+      }
       const uint8_t* in_bytes_full = static_cast<const uint8_t*>(input->DataRaw());
       const uint8_t* rp_bytes_full = static_cast<const uint8_t*>(router_probs->DataRaw());
       uint8_t* out_bytes_full = static_cast<uint8_t*>(output->MutableDataRaw());
@@ -6996,19 +7023,34 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       }
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamSynchronize(stream)));
 
-      // 2b. Bucket routes by expert on CPU
-      std::vector<std::vector<int>> exp_routes(static_cast<size_t>(num_experts));
+      // 2b. Bucket routes by expert on CPU with zero heap churn (two-pass flat counting sort)
+      std::array<int, 512> exp_counts{};
+      std::array<int, 513> exp_offsets{};
       bool any_pruned = false;
       for (int r = 0; r < total_routes; ++r) {
         const int e = h_topk_idx[r];
         if (min_expert_weight > 0.0f && (r % static_cast<int>(k_)) > 0 &&
             h_topk_scales[r] < min_expert_weight) {
           h_topk_scales[r] = 0.0f;
+          h_topk_idx[r] = -1;
           any_pruned = true;
           continue;
         }
         if (e >= 0 && e < num_experts) {
-          exp_routes[static_cast<size_t>(e)].push_back(r);
+          ++exp_counts[static_cast<size_t>(e)];
+        }
+      }
+      for (int e = 0; e < num_experts; ++e) {
+        exp_offsets[static_cast<size_t>(e + 1)] = exp_offsets[static_cast<size_t>(e)] + exp_counts[static_cast<size_t>(e)];
+      }
+      std::vector<int> flat_routes(static_cast<size_t>(exp_offsets[static_cast<size_t>(num_experts)]));
+      {
+        std::array<int, 513> wr = exp_offsets;
+        for (int r = 0; r < total_routes; ++r) {
+          const int e = h_topk_idx[r];
+          if (e >= 0 && e < num_experts) {
+            flat_routes[static_cast<size_t>(wr[static_cast<size_t>(e)]++)] = r;
+          }
         }
       }
 
@@ -7020,7 +7062,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         for (int e = 0; e < num_experts; ++e) {
           owner.expert_ema[static_cast<size_t>(e)] =
               0.85f * owner.expert_ema[static_cast<size_t>(e)] +
-              prefill_ema_scale * static_cast<float>(exp_routes[static_cast<size_t>(e)].size());
+              prefill_ema_scale * static_cast<float>(exp_counts[static_cast<size_t>(e)]);
         }
       }
 
@@ -7032,16 +7074,17 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       {
         std::lock_guard<std::mutex> state_lk(owner.state_mu);
         for (int e = 0; e < num_experts; ++e) {
-          const auto& rvec = exp_routes[static_cast<size_t>(e)];
-          if (rvec.empty()) continue;
+          const int c = exp_counts[static_cast<size_t>(e)];
+          if (c == 0) continue;
+          const int off = exp_offsets[static_cast<size_t>(e)];
           const int slot = owner.host_expert_to_slot[static_cast<size_t>(e)];
           if (slot >= 0 && (slot < owner.active_physical_slots ||
                             (owner.d_borrowed_weights && slot >= owner.resident_slots))) {
             const int start_r = res_route_cnt;
-            for (int r : rvec) {
-              h_res_sorted_routes[res_route_cnt++] = r;
-            }
-            const int c = static_cast<int>(rvec.size());
+            std::memcpy(h_res_sorted_routes + res_route_cnt,
+                        flat_routes.data() + off,
+                        static_cast<size_t>(c) * sizeof(int));
+            res_route_cnt += c;
             const int n_t = (c + tile_cap - 1) / tile_cap;
             for (int t = 0; t < n_t; ++t) {
               MoEPackedTile tile{};
@@ -7077,7 +7120,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           if (can_cpu_split && cold_experts.size() > promo_head + 8) {
             std::sort(cold_experts.begin() + static_cast<ptrdiff_t>(promo_head), cold_experts.end(),
                       [&](int a, int b) {
-                        return exp_routes[static_cast<size_t>(a)].size() < exp_routes[static_cast<size_t>(b)].size();
+                        return exp_counts[static_cast<size_t>(a)] < exp_counts[static_cast<size_t>(b)];
                       });
             const double slot_mib = static_cast<double>(st.slot_bytes) / (1024.0 * 1024.0);
             const double gpu_dma_us_per_exp = slot_mib * 39.5;
@@ -7092,14 +7135,15 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
             size_t split_end = promo_head;
             for (size_t idx = promo_head; idx < cold_experts.size(); ++idx) {
               const int ce = cold_experts[idx];
-              const int R = static_cast<int>(exp_routes[static_cast<size_t>(ce)].size());
+              const int R = exp_counts[static_cast<size_t>(ce)];
               if (R <= 0 || R > MoEPackedPrefillCpuSplitRunner::kMaxRoutesPerExpert) break;
               if (cpu_split_route_cnt + R > MoEPackedPrefillCpuSplitRunner::kMaxCpuSplitRoutes) break;
               const double cost_e = cpu_base_us_per_exp + 3.4 * static_cast<double>(R);
               if (cpu_est_us + cost_e > gpu_rem_us - gpu_dma_us_per_exp) break;
-              for (int r : exp_routes[static_cast<size_t>(ce)]) {
-                h_cpu_routes[cpu_split_route_cnt++] = r;
-              }
+              const int off_ce = exp_offsets[static_cast<size_t>(ce)];
+              std::memcpy(h_cpu_routes + cpu_split_route_cnt, flat_routes.data() + off_ce,
+                          static_cast<size_t>(R) * sizeof(int32_t));
+              cpu_split_route_cnt += R;
               cpu_experts.push_back(ce);
               cpu_offsets.push_back(cpu_split_route_cnt);
               cpu_est_us += cost_e;
@@ -7126,16 +7170,23 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           }
         }
 #if defined(_WIN32)
-        if (r0 == 0 && !cold_experts.empty() && st.stream_tiles.load(std::memory_order_relaxed) <= 1) {
+        const std::string sync_pf_env = GetEnvironmentVar("ORT_MOE_PACKED_SYNC_PREFETCH");
+        const bool want_sync_prefetch =
+            !owner.is_evictable_host_expert.empty() || (!sync_pf_env.empty() && sync_pf_env != "0");
+        if (want_sync_prefetch && r0 == 0 && !cold_experts.empty()) {
           MEMORYSTATUSEX mem_stat{};
           mem_stat.dwLength = sizeof(mem_stat);
-          if (GlobalMemoryStatusEx(&mem_stat) && mem_stat.ullTotalPhys < (48ULL << 30) &&
-              mem_stat.ullAvailPhys >= (2ULL << 30)) {
+          if (GlobalMemoryStatusEx(&mem_stat) && mem_stat.ullAvailPhys >= (2ULL << 30)) {
+            const bool fused_host = (st.host_gate_exp_stride == st.gate_exp_bytes + st.up_exp_bytes);
             std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
-            ranges.reserve(cold_experts.size() * 3);
+            ranges.reserve(cold_experts.size() * (fused_host ? 2 : 3));
             for (int ce : cold_experts) {
-              ranges.push_back({const_cast<uint8_t*>(st.host_gate_w + static_cast<size_t>(ce) * st.host_gate_exp_stride), st.gate_exp_bytes});
-              ranges.push_back({const_cast<uint8_t*>(st.host_up_w + static_cast<size_t>(ce) * st.host_up_exp_stride), st.up_exp_bytes});
+              if (fused_host) {
+                ranges.push_back({const_cast<uint8_t*>(st.host_gate_w + static_cast<size_t>(ce) * st.host_gate_exp_stride), st.host_gate_exp_stride});
+              } else {
+                ranges.push_back({const_cast<uint8_t*>(st.host_gate_w + static_cast<size_t>(ce) * st.host_gate_exp_stride), st.gate_exp_bytes});
+                ranges.push_back({const_cast<uint8_t*>(st.host_up_w + static_cast<size_t>(ce) * st.host_up_exp_stride), st.up_exp_bytes});
+              }
               ranges.push_back({const_cast<uint8_t*>(st.host_down_w + static_cast<size_t>(ce) * st.down_exp_bytes), st.down_exp_bytes});
             }
             static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0));
@@ -7165,12 +7216,16 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       }
 
       // 2d. Double-buffered streaming waves for cold experts (CPU parallel staging + H2D copy_stream + GPU Tensor-Core compute)
-      // During dummy-token Warmup(), run at most 1 wave to warm wave buffers and Tensor-Core kernels without faulting 40 GiB.
+      // Use a fast-start 8-expert Wave 0 when num_cold > 8 so H2D + GPU compute kick off in half the latency while Wave 1
+      // stages a full wave_experts batch in parallel.
       const int num_cold = in_warmup ? std::min<int>(static_cast<int>(cold_experts.size()), wave_experts)
                                      : static_cast<int>(cold_experts.size());
       for (size_t i = static_cast<size_t>(num_cold); i < cold_experts.size(); ++i) {
-        for (int r : exp_routes[static_cast<size_t>(cold_experts[i])]) {
-          h_topk_scales[r] = 0.0f;
+        const int ce = cold_experts[i];
+        const int off = exp_offsets[static_cast<size_t>(ce)];
+        const int c = exp_counts[static_cast<size_t>(ce)];
+        for (int idx = 0; idx < c; ++idx) {
+          h_topk_scales[flat_routes[static_cast<size_t>(off + idx)]] = 0.0f;
           any_pruned = true;
         }
       }
@@ -7179,7 +7234,21 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
             d_topk_scales, h_topk_scales, static_cast<size_t>(total_routes) * sizeof(float),
             cudaMemcpyHostToDevice, stream)));
       }
-      const int num_waves = (num_cold + wave_experts - 1) / wave_experts;
+      const int wave0_cap = (!in_warmup && num_cold > 8 && wave_experts >= 16) ? 8 : wave_experts;
+      const int num_waves = (num_cold <= 0)
+                                ? 0
+                                : (num_cold <= wave0_cap
+                                       ? 1
+                                       : (1 + (num_cold - wave0_cap + wave_experts - 1) / wave_experts));
+      auto wave_bounds = [&](int w_idx, int& e_begin, int& w_cnt) {
+        if (w_idx == 0) {
+          e_begin = 0;
+          w_cnt = std::min(wave0_cap, num_cold);
+        } else {
+          e_begin = wave0_cap + (w_idx - 1) * wave_experts;
+          w_cnt = std::min(wave_experts, num_cold - e_begin);
+        }
+      };
       if (num_waves > 0) {
         ORT_RETURN_IF_ERROR(
             wave_staging.EnsureBankCapacity(static_cast<size_t>(wave_experts) * st.slot_bytes, sess_pinned));
@@ -7191,8 +7260,9 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
 
       auto stage_and_enqueue_wave = [&](int w_idx) -> Status {
         const int b = w_idx & 1;
-        const int e_begin = w_idx * wave_experts;
-        const int w_cnt = std::min(wave_experts, num_cold - e_begin);
+        int e_begin = 0;
+        int w_cnt = 0;
+        wave_bounds(w_idx, e_begin, w_cnt);
         const size_t w_gate_bytes = static_cast<size_t>(w_cnt) * st.gate_exp_bytes;
         const size_t w_up_bytes = static_cast<size_t>(w_cnt) * st.up_exp_bytes;
         const size_t w_down_bytes = static_cast<size_t>(w_cnt) * st.down_exp_bytes;
@@ -7265,12 +7335,13 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         int w_tile_cnt = 0;
         for (int local_s = 0; local_s < w_cnt; ++local_s) {
           const int exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
-          const auto& rvec = exp_routes[static_cast<size_t>(exp)];
+          const int off = exp_offsets[static_cast<size_t>(exp)];
+          const int c = exp_counts[static_cast<size_t>(exp)];
           const int start_r = w_route_cnt;
-          for (int r : rvec) {
-            wave_staging.pinned_sorted_routes[b][w_route_cnt++] = r;
-          }
-          const int c = static_cast<int>(rvec.size());
+          std::memcpy(wave_staging.pinned_sorted_routes[b] + w_route_cnt,
+                      flat_routes.data() + off,
+                      static_cast<size_t>(c) * sizeof(int));
+          w_route_cnt += c;
           const int n_t = (c + tile_cap - 1) / tile_cap;
           for (int t = 0; t < n_t; ++t) {
             MoEPackedTile tile{};
@@ -7364,15 +7435,16 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       }
       for (int w_idx = 0; w_idx < num_waves; ++w_idx) {
         const int b = w_idx & 1;
-        const int e_begin = w_idx * wave_experts;
-        const int w_cnt = std::min(wave_experts, num_cold - e_begin);
+        int e_begin = 0;
+        int w_cnt = 0;
+        wave_bounds(w_idx, e_begin, w_cnt);
         const size_t w_gate_bytes = static_cast<size_t>(w_cnt) * st.gate_exp_bytes;
         const size_t w_up_bytes = static_cast<size_t>(w_cnt) * st.up_exp_bytes;
 
         int w_route_cnt = 0;
         for (int local_s = 0; local_s < w_cnt; ++local_s) {
           const int exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
-          w_route_cnt += static_cast<int>(exp_routes[static_cast<size_t>(exp)].size());
+          w_route_cnt += exp_counts[static_cast<size_t>(exp)];
         }
         const int w_tile_cnt = *wave_staging.pinned_num_tiles[b];
         if (!in_warmup) {
@@ -7411,7 +7483,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           for (int local_s = 0; local_s < w_cnt && promoted_in_wave < max_wave_promos; ++local_s) {
             const int exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
             if (owner.host_expert_to_slot[static_cast<size_t>(exp)] >= 0) continue;
-            const size_t cand_routes = exp_routes[static_cast<size_t>(exp)].size();
+            const size_t cand_routes = static_cast<size_t>(exp_counts[static_cast<size_t>(exp)]);
             const float cand_score = owner.expert_ema[static_cast<size_t>(exp)];
             if (cand_score < 1.2f || cand_routes < 2) continue;
             int best_victim_slot = -1;
@@ -7421,7 +7493,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
               const int v_exp = owner.slot_to_expert[static_cast<size_t>(vs)];
               if (v_exp == MoEPackedOffloadState::kLentSlot) continue;
               if (v_exp >= 0 && v_exp < owner.num_experts &&
-                  exp_routes[static_cast<size_t>(v_exp)].size() * 4 <= cand_routes &&
+                  static_cast<size_t>(exp_counts[static_cast<size_t>(v_exp)]) * 4 <= cand_routes &&
                   owner.expert_ema[static_cast<size_t>(v_exp)] < lowest_score) {
                 lowest_score = owner.expert_ema[static_cast<size_t>(v_exp)];
                 best_victim_slot = vs;
@@ -7435,7 +7507,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
                 auto slot = incoming_pinned ? owner.TakeHostSlot() : MoEPackedOffloadState::HostSlot{};
                 if (!slot) {
                   slot = owner.TakeColderHostSlot(
-                      v_exp, [&](int e) { return !exp_routes[static_cast<size_t>(e)].empty(); });
+                      v_exp, [&](int e) { return exp_counts[static_cast<size_t>(e)] > 0; });
                 }
                 if (slot) {
                   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
