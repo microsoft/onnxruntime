@@ -517,7 +517,7 @@ authored entry, and
 reproducibility records or runtime source-file dependencies. Full reports/kits should additionally record suite and
 schema revisions, source commit, generator version/seeds, runtime and EP/plugin versions, selected device/environment,
 per-dataset/check evidence, and coverage selection. Unknown EP provenance stays unknown, not fabricated.
-The CI bundle's `prepared.json` records the source commit, staged paths, package manifests, and producer package versions.
+The single-run infrastructure job uses the main-build binaries and generated cases directly. Package manifests and prepared-bundle metadata are not needed for same-run CI.
 Its consumer checks that staged files exist. Complete device/plugin provenance, release metadata, richer summaries, and migration equivalence checks
 remain future work; a selected-case PASS does not prove migration completeness.
 

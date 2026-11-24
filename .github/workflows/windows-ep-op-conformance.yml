@@ -60,6 +60,5 @@ jobs:
           name: ep-op-conformance-${{ inputs.ep-name }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/ep-op-conformance/reports
-            ${{ runner.temp }}/ep-op-conformance/source_revision.txt
           if-no-files-found: warn
           retention-days: 14

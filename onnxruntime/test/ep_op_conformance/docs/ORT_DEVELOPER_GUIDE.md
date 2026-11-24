@@ -73,8 +73,8 @@ Generation produces one `case-<id>` directory containing `case.json`, `model.onn
 files. JSON definitions are not runner inputs. Treat generated artifacts as immutable and regenerate them when
 definitions change. The [authoring contract](TEST_CONTRACTS.md#authoring-json) specifies supported values and fields.
 
-Generate the complete shared case set for each run. There is no incremental generation or cache reuse; use a fresh
-output directory. Provider-specific skips belong in target profiles, not in the published case set.
+Generate the complete shared case set for each run. Provider-specific skips belong in target profiles, not in the
+published case set.
 
 ## Building with ORT
 
@@ -209,9 +209,9 @@ The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-
 tests export/replay and packaging, builds the standalone source kit, and checks native staged execution.
 Preparation uses scripts and requirements from a repository checkout while building a source kit outside that
 checkout. Native execution requires neither the checkout nor the kit.
-[CI tools](../tools/ci/package_artifacts.py) prepare/verify/stage matching source, case, and runtime/plugin artifacts;
-negative scenarios belong in infrastructure fixtures, not the shared case corpus. Keep native reports and provenance
-as CI artifacts. Provider execution and infrastructure validation have separate check results.
+Infrastructure CI uses the main-build runtime/plugin and generated cases directly. Negative scenarios belong in
+infrastructure fixtures, not the shared case corpus. Keep native reports and diagnostics as CI artifacts.
+Provider execution and infrastructure validation have separate check results.
 
 ## Remaining work
 

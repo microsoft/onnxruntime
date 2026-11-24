@@ -7,18 +7,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 import onnx
-from ci.package_artifacts import ROOT, create, seal, verify, verify_all
 from create_cases_from_json import (
     case_directory_name,
     generate,
     validate_fields,
 )
+from package_cases import verify
 from package_source_kit import create as create_source_kit
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class BuildConfigurationTest(unittest.TestCase):
@@ -406,135 +407,6 @@ class SourceKitTest(unittest.TestCase):
                 create_source_kit(output, "test-revision")
             self.assertEqual(list(output.iterdir()), [sentinel])
             self.assertEqual(sentinel.read_text(), "existing output")
-
-
-class InfrastructureTest(unittest.TestCase):
-    def setUp(self):
-        revision = patch.dict("os.environ", {"GITHUB_SHA": "test-revision"})
-        revision.start()
-        self.addCleanup(revision.stop)
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.definitions = self.root / "basic.json"
-        self.definitions.write_bytes((ROOT / "cases/basic.json").read_bytes())
-        self.generated = self.root / "generated"
-        generate(self.definitions, self.generated)
-
-    def package(self):
-        runtime = self.root / "onnxruntime.dll"
-        plugin = self.root / "example_plugin_ep.dll"
-        runtime.write_bytes(b"runtime fixture")
-        plugin.write_bytes(b"plugin fixture")
-        runner = self.root / "runner.exe"
-        runner.write_bytes(b"runner fixture")
-        output = self.root / "package"
-        create(self.generated, runtime, plugin, output, "test-revision", runner)
-        return output
-
-    def test_package_roundtrip_and_header_closure(self):
-        output = self.package()
-        self.assertEqual(verify_all(output / "source-kit", output / "cases", output / "fixture"), "test-revision")
-        self.assertFalse((output / "source-kit/include").exists())
-        self.assertFalse((output / "source-kit/CONTRACT.md").exists())
-        self.assertTrue((output / "source-kit/runner/ort_1_24_4/onnxruntime_ep_c_api.h").is_file())
-        self.assertFalse((output / "fixture/include").exists())
-        self.assertNotIn("source_header_api", verify(output / "source-kit", "source-kit"))
-        self.assertNotIn("source_header_api", verify(output / "fixture", "fixture"))
-        self.assertFalse(list((output / "source-kit").rglob("*.dll")))
-        self.assertFalse(list((output / "source-kit").rglob("*.exe")))
-        with zipfile.ZipFile(output / "cases/cases.zip") as canonical:
-            identities = {entry["id"] for entry in json.loads(canonical.read("artifact.json"))["cases"]}
-            self.assertFalse(any("wrong-output" in name for name in canonical.namelist()))
-        with zipfile.ZipFile(output / "cases/negative-fixtures.zip") as negative:
-            self.assertIn("cases/wrong-output/case.json", negative.namelist())
-            profile = json.loads(negative.read("profiles/plugin.json"))
-        self.assertTrue(set(profile["skips"]).issubset(identities))
-        self.assertTrue(all(not identity.startswith("case-") for identity in profile["skips"]))
-        self.assertEqual(verify(output / "source-kit", "source-kit")["source_revision"], "test-revision")
-
-    def test_package_cannot_overwrite(self):
-        output = self.package()
-        with self.assertRaisesRegex(ValueError, "immutable"):
-            create(
-                self.generated,
-                self.root / "onnxruntime.dll",
-                self.root / "example_plugin_ep.dll",
-                output,
-                "test-revision",
-                self.root / "runner.exe",
-            )
-
-    def test_checkout_tools_stage_external_source_kit(self):
-        output = self.package()
-        staged = self.root / "staged"
-        subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(ROOT / "tools/ci/package_artifacts.py"),
-                "stage",
-                "--source",
-                str(output / "source-kit"),
-                "--cases",
-                str(output / "cases"),
-                "--fixture",
-                str(output / "fixture"),
-                "--runner",
-                str(self.root / "runner.exe"),
-                "--output",
-                str(staged),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            cwd=self.root,
-        )
-        metadata = json.loads((staged / "prepared.json").read_text(encoding="utf-8"))
-        self.assertEqual(metadata["source_revision"], "test-revision")
-        self.assertIn("runner/CMakeLists.txt", metadata["package_manifests"]["source"]["files"])
-        self.assertNotIn("source_hashes", metadata)
-        self.assertNotIn("runtime_sha256", metadata)
-        self.assertFalse((output / "source-kit/tools").exists())
-
-    def test_package_extra_file_rejected(self):
-        output = self.package()
-        (output / "fixture/extra.txt").write_bytes(b"extra")
-        with self.assertRaisesRegex(ValueError, "closure"):
-            verify(output / "fixture", "fixture")
-
-    def test_package_missing_dependency_rejected(self):
-        output = self.package()
-        (output / "fixture/example_plugin_ep.dll").unlink()
-        with self.assertRaisesRegex(ValueError, "closure"):
-            verify(output / "fixture", "fixture")
-
-    def test_package_missing_vendored_header_rejected(self):
-        output = self.package()
-        (output / "source-kit/runner/ort_1_24_4/onnxruntime_cxx_api.h").unlink()
-        with self.assertRaisesRegex(ValueError, "closure"):
-            verify(output / "source-kit", "source-kit")
-
-    def test_package_revision_mismatch_rejected(self):
-        output = self.package()
-        with self.assertRaisesRegex(ValueError, "revision"):
-            verify_all(output / "source-kit", output / "cases", output / "fixture", "other-revision")
-
-    def test_package_unsafe_path_rejected(self):
-        output = self.package()
-        path = output / "fixture/artifact.json"
-        metadata = json.loads(path.read_text())
-        metadata["files"].append("../outside")
-        path.write_text(json.dumps(metadata))
-        with self.assertRaisesRegex(ValueError, "Unsafe"):
-            verify(output / "fixture", "fixture")
-
-    def test_package_compatibility_mismatch_rejected(self):
-        output = self.package()
-        fixture = output / "fixture"
-        seal(fixture, "fixture", "test-revision", ort_version="bad", minimum_runtime_api=24)
-        with self.assertRaisesRegex(ValueError, "compatibility"):
-            verify_all(output / "source-kit", output / "cases", fixture)
 
 
 if __name__ == "__main__":

@@ -119,15 +119,10 @@ jobs:
           $generated = "$env:RUNNER_TEMP/ep-op-conformance-generated"
           Copy-Item "$generated" "$cpu/cases" -Recurse
           Copy-Item onnxruntime/test/ep_op_conformance/examples/cpu.json "$cpu/profile.json"
-          Set-Content -LiteralPath "$cpu/source_revision.txt" -Value $env:GITHUB_SHA -Encoding utf8
-          Set-Content -LiteralPath "$infrastructure/source_revision.txt" -Value $env:GITHUB_SHA -Encoding utf8
           Copy-Item "$generated" "$infrastructure/generated" -Recurse
           foreach ($destination in @("$cpu/bin", "$infrastructure/bin")) {
             Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" $destination
             Copy-Item "$build/ep_op_conformance/RelWithDebInfo/ep_op_conformance_test_runner.exe" $destination
-            if (Test-Path "$build/RelWithDebInfo/onnxruntime_providers_shared.dll") {
-              Copy-Item "$build/RelWithDebInfo/onnxruntime_providers_shared.dll" $destination
-            }
           }
           Copy-Item "$build/RelWithDebInfo/example_plugin_ep.dll", `
             "$build/RelWithDebInfo/onnxruntime_ep_op_conformance_export_test.exe" "$infrastructure/bin"
@@ -156,7 +151,6 @@ jobs:
         with:
           name: ep-op-conformance-main-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/ep-op-conformance-handoff/cpu/source_revision.txt
             ${{ github.workspace }}/build/RelWithDebInfo/Testing/Temporary/LastTest.log
           if-no-files-found: warn
           retention-days: 14

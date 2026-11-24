@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Create portable operator cases from authored JSON in a fresh output directory."""
+"""Create portable operator cases from JSON definitions."""
 
 import argparse
 import json
@@ -65,26 +65,6 @@ def tensor(definition, allow_initializer=False):
 
 def value_info(value):
     return helper.make_tensor_value_info(value.name, value.data_type, list(value.dims))
-
-
-def generate(definitions: Path, destination: Path):
-    if destination.exists():
-        raise ValueError("Destination already exists; generated cases are immutable")
-    document = json.loads(definitions.read_text(encoding="utf-8"))
-    validate_fields(document, ("schema_version", "cases"))
-    if (
-        type(document["schema_version"]) is not int
-        or document["schema_version"] != 1
-        or not isinstance(document["cases"], list)
-        or not document["cases"]
-    ):
-        raise ValueError("Unsupported definition version or empty case set")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".ep-op-conformance-", dir=destination.parent) as temporary:
-        staging = Path(temporary) / "cases"
-        staging.mkdir()
-        write_cases(document["cases"], definitions, staging)
-        staging.rename(destination)
 
 
 def write_cases(cases, definitions, destination):
@@ -174,11 +154,32 @@ def write_cases(cases, definitions, destination):
             target.write_bytes(contents)
 
 
+def generate(definitions: Path, destination: Path):
+    if destination.exists():
+        raise ValueError("Destination already exists; generated cases are immutable")
+    document = json.loads(definitions.read_text(encoding="utf-8"))
+    validate_fields(document, ("schema_version", "cases"))
+    if (
+        type(document["schema_version"]) is not int
+        or document["schema_version"] != 1
+        or not isinstance(document["cases"], list)
+        or not document["cases"]
+    ):
+        raise ValueError("Unsupported definition version or empty case set")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".ep-op-conformance-", dir=destination.parent) as temporary:
+        staging = Path(temporary) / "cases"
+        staging.mkdir()
+        write_cases(document["cases"], definitions, staging)
+        staging.rename(destination)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Create ONNX models, tensor datasets and case manifests from authored JSON definitions."
+        description="Create ONNX models, tensor datasets and case manifests from JSON definitions."
     )
     parser.add_argument("--definitions", required=True, type=Path, help="Schema-version-1 JSON definitions file.")
-    parser.add_argument("--output", required=True, type=Path, help="Fresh directory for generated cases.")
+    parser.add_argument("--output", required=True, type=Path, help="Output directory for generated cases.")
     arguments = parser.parse_args()
+
     generate(arguments.definitions, arguments.output)
