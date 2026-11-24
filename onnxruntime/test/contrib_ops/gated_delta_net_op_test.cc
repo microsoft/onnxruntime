@@ -1720,9 +1720,13 @@ TEST(GatedDeltaNetTest, DirectPackedQkvBFloat16ExactParity) {
   TestDirectPackedQkvParity<BFloat16>();
 }
 
+// The staged decode kernel that serves packed QKV in the Qwen3.8 geometry sums the rows of a state column in another
+// order than the warp kernel, so it matches the unpacked path within rounding.
 template <typename T>
 void TestQwenS2PackedParity() {
   if (NeedSkipGatedDeltaNetTest()) return;
+  constexpr float kOutputTolerance = std::is_same_v<T, BFloat16> ? 2e-2f : 4e-3f;
+  constexpr float kStateTolerance = 1e-5f;
   for (int tokens : {1, 2, 8}) {
     Geometry geometry{tokens, 1, 16, 48, 128, 128};
     Options options;
@@ -1740,18 +1744,31 @@ void TestQwenS2PackedParity() {
       const auto& expected = reference[index].Get<Tensor>();
       const auto& actual = packed[index].Get<Tensor>();
       ASSERT_EQ(expected.Shape(), actual.Shape());
-      ASSERT_EQ(expected.SizeInBytes(), actual.SizeInBytes());
-      EXPECT_EQ(std::memcmp(expected.DataRaw(), actual.DataRaw(), expected.SizeInBytes()), 0)
-          << "tokens=" << tokens << " output=" << index;
+      const int64_t count = expected.Shape().Size();
+      if (expected.IsDataType<float>()) {
+        const float* e = expected.Data<float>();
+        const float* a = actual.Data<float>();
+        for (int64_t i = 0; i < count; ++i) {
+          ASSERT_NEAR(a[i], e[i], kStateTolerance * (1.0f + std::abs(e[i])))
+              << "tokens=" << tokens << " output=" << index << " element " << i;
+        }
+      } else {
+        const T* e = expected.Data<T>();
+        const T* a = actual.Data<T>();
+        for (int64_t i = 0; i < count; ++i) {
+          ASSERT_NEAR(a[i].ToFloat(), e[i].ToFloat(), kOutputTolerance * (1.0f + std::abs(e[i].ToFloat())))
+              << "tokens=" << tokens << " output=" << index << " element " << i;
+        }
+      }
     }
   }
 }
 
-TEST(GatedDeltaNetTest, QwenS2PackedFloat16ExactParity) {
+TEST(GatedDeltaNetTest, QwenS2PackedFloat16MatchesUnpacked) {
   TestQwenS2PackedParity<MLFloat16>();
 }
 
-TEST(GatedDeltaNetTest, QwenS2PackedBFloat16ExactParity) {
+TEST(GatedDeltaNetTest, QwenS2PackedBFloat16MatchesUnpacked) {
   TestQwenS2PackedParity<BFloat16>();
 }
 
