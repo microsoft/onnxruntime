@@ -4717,7 +4717,23 @@ static OrtStatus* ORT_API_CALL HandleCompileApiInitializer(
     Ort::ConstValue value{initializer_value};
     const size_t byte_size = value.GetTensorSizeInBytes();
     const int64_t offset = handler_state.external_file->tellp();
-    handler_state.external_file->write(static_cast<const char*>(value.GetTensorRawData()), byte_size);
+
+    if constexpr (onnxruntime::endian::native == onnxruntime::endian::little) {
+      handler_state.external_file->write(static_cast<const char*>(value.GetTensorRawData()), byte_size);
+    } else {
+      std::vector<char> external_data_le;
+
+      size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(initializer_value->Get<Tensor>().GetElementType()));
+
+      external_data_le.resize(byte_size);
+
+      onnxruntime::utils::WriteLittleEndian(element_size,
+                                            gsl::make_span(reinterpret_cast<const unsigned char*>(value.GetTensorRawData()), byte_size),
+                                            gsl::make_span(reinterpret_cast<unsigned char*>(external_data_le.data()), byte_size));
+
+      handler_state.external_file->write(external_data_le.data(), byte_size);
+    }
+
     handler_state.external_file->flush();
 
     Ort::ExternalInitializerInfo external_info{nullptr};
