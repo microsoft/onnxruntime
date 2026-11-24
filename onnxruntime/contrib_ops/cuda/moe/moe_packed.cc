@@ -6956,7 +6956,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       const int chunk_rows = static_cast<int>(std::min<int64_t>(max_chunk, num_rows - r0));
       const int total_routes = chunk_rows * static_cast<int>(k_);
       const bool use_prefill_tiles = is_bf16 && bf16_tc_supported_ && (total_routes >= 2048);
-      const int tile_cap = use_prefill_tiles ? 32 : 8;
+      const int tile_cap = use_prefill_tiles ? 64 : 8;
       // Same bound as GetMoEPackedWorkspaceBytes; every tile holds at least one route.
       const int max_tiles_alloc =
           (total_routes <= 128) ? total_routes : ((total_routes + 7) / 8 + static_cast<int>(num_experts));

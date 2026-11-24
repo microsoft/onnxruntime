@@ -5587,13 +5587,13 @@ Status LaunchMoEPackedGroupTilesCuda(
     if (use_prefill_tiles) {
       const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 63) / 64),
                           static_cast<unsigned int>(max_tiles));
-      LaunchMoEPackedFc1Bf16TcDispatch<4>(
+      LaunchMoEPackedFc1Bf16TcDispatch<8>(
           stream, fc1_grid, in_bf16, gate_bank, up_bank, d_sorted_routes, d_tiles, d_num_tiles, params, fc1_bf16);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
       const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 127) / 128),
                           static_cast<unsigned int>(max_tiles));
-      LaunchMoEPackedFc2Bf16TcDispatch<4>(
+      LaunchMoEPackedFc2Bf16TcDispatch<8>(
           stream, fc2_grid, fc1_bf16, down_bank, d_sorted_routes, d_tiles, d_num_tiles, params, fc2_bf16);
     } else {
       const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8),

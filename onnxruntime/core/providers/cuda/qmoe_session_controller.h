@@ -2095,40 +2095,25 @@ class QMoESessionController {
             }
           }
         }
-        if (has_moe_packed_nodes) {
-          // For MoEPacked nodes, drain lowest-visit, lowest-format-priority slabs whole (core_counts -> 0) before
-          // touching multi-visit slabs or higher-priority formats.
-          std::vector<size_t> shrink_order;
-          for (size_t rev = 0; rev < num_layers; ++rev) {
-            const size_t idx = num_layers - 1 - rev;
-            if (nodes[idx]->GetSourceDescriptor().op_type == "MoEPacked" && can_shrink_core(idx)) {
-              shrink_order.push_back(idx);
-            }
-          }
-          std::stable_sort(shrink_order.begin(), shrink_order.end(), [&](size_t a, size_t b) {
-            if (visit_counts[a] != visit_counts[b]) return visit_counts[a] < visit_counts[b];
-            const auto ita = fmt_priorities.find(nodes[a]);
-            const auto itb = fmt_priorities.find(nodes[b]);
-            const int32_t pa = (ita != fmt_priorities.end()) ? ita->second : 0;
-            const int32_t pb = (itb != fmt_priorities.end()) ? itb->second : 0;
-            return pa < pb;
-          });
-          for (size_t idx : shrink_order) {
-            while (planned_elastic_bytes < policy.elastic_reclaim_bytes && can_shrink_core(idx)) {
-              --core_counts[idx];
-              planned_elastic_bytes += nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
-            }
-          }
+        // Drain lowest-visit, lowest-format-priority outer slabs whole (core_counts -> min_core) before breaking
+        // additional 128/128 slabs so the maximum number of layers keep pure-GPU fast paths without VMM overhead.
+        std::vector<size_t> shrink_order;
+        for (size_t rev = 0; rev < num_layers; ++rev) {
+          const size_t idx = num_layers - 1 - rev;
+          if (can_shrink_core(idx)) shrink_order.push_back(idx);
         }
-        bool shrink_progress = true;
-        while (planned_elastic_bytes < policy.elastic_reclaim_bytes && shrink_progress) {
-          shrink_progress = false;
-          for (size_t rev = 0; rev < num_layers && planned_elastic_bytes < policy.elastic_reclaim_bytes; ++rev) {
-            const size_t idx = num_layers - 1 - rev;
-            if (nodes[idx]->GetSourceDescriptor().op_type == "MoEPacked" || !can_shrink_core(idx)) continue;
+        std::stable_sort(shrink_order.begin(), shrink_order.end(), [&](size_t a, size_t b) {
+          if (visit_counts[a] != visit_counts[b]) return visit_counts[a] < visit_counts[b];
+          const auto ita = fmt_priorities.find(nodes[a]);
+          const auto itb = fmt_priorities.find(nodes[b]);
+          const int32_t pa = (ita != fmt_priorities.end()) ? ita->second : 0;
+          const int32_t pb = (itb != fmt_priorities.end()) ? itb->second : 0;
+          return pa < pb;
+        });
+        for (size_t idx : shrink_order) {
+          while (planned_elastic_bytes < policy.elastic_reclaim_bytes && can_shrink_core(idx)) {
             --core_counts[idx];
             planned_elastic_bytes += nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
-            shrink_progress = true;
           }
         }
       }
