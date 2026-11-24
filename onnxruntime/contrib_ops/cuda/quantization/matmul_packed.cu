@@ -794,6 +794,17 @@ void LaunchMatMulPackedBf16PrefillDequant(
 
 int GetMatMulPackedPrefillMaxN(const MatMulPackedParams& params) {
   if (params.fp32_prefill) return std::min(kMatMulPackedPrefillNTile, params.n);
+  static const bool l2_tile_enabled = [] {
+    const char* v = std::getenv("ORT_MATMUL_PACKED_L2_PREFILL_TILE");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  if (l2_tile_enabled && params.l2_cache_bytes >= (16 << 20)) {
+    const int64_t l2_scratch_elems =
+        (static_cast<int64_t>(params.l2_cache_bytes) * 2 / 3) / static_cast<int64_t>(sizeof(__nv_bfloat16));
+    int64_t tile_n = (l2_scratch_elems / std::max(1, params.k)) & ~int64_t{255};
+    tile_n = std::clamp<int64_t>(tile_n, 2048, 32768);
+    return static_cast<int>(std::min<int64_t>(params.n, tile_n));
+  }
   constexpr int64_t kMaxBf16ScratchElems = int64_t{18560} * 4096;
   const int64_t max_n = std::clamp<int64_t>(
       kMaxBf16ScratchElems / std::max(1, params.k), kMatMulPackedPrefillNTile, 32768);

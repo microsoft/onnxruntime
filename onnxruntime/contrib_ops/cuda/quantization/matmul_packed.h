@@ -35,6 +35,7 @@ struct MatMulPackedParams {
   int activation_type{0};
   bool bf16_tc_supported{false};
   bool fp32_prefill{false};
+  int l2_cache_bytes{0};
 };
 
 Status StageMatMulPackedHostInput(cudaStream_t stream, const uint32_t* ready,
