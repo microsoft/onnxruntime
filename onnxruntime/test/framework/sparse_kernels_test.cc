@@ -2105,7 +2105,17 @@ TEST(SparseTensorConversionTests, SparseTensorProtoToDense_Complex64) {
   ASSERT_STATUS_OK(utils::SparseTensorProtoToDenseTensorProto(sparse, model_path, dense));
   const std::array<float, 4> expected{1.0f, 2.0f, 0.0f, 0.0f};
   ASSERT_EQ(dense.raw_data().size(), expected.size() * sizeof(float));
-  EXPECT_EQ(0, memcmp(dense.raw_data().data(), expected.data(), dense.raw_data().size()));
+  if constexpr (onnxruntime::endian::native == onnxruntime::endian::little) {
+    EXPECT_EQ(0, memcmp(dense.raw_data().data(), expected.data(), dense.raw_data().size()));
+  } else {
+    auto data_native = dense.raw_data();
+
+    onnxruntime::utils::SwapByteOrderInplace(
+        sizeof(float),
+        gsl::make_span(reinterpret_cast<std::byte*>(data_native.data()), data_native.size()));
+
+    EXPECT_EQ(0, memcmp(data_native.data(), expected.data(), data_native.size()));
+  }
 }
 
 TEST(SparseTensorConversionTests, SparseTensorProtoToDense_Complex128) {
