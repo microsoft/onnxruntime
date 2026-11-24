@@ -1933,6 +1933,76 @@ class TestGgufPackedOps(unittest.TestCase):
                         np.testing.assert_array_equal(got, single_rows)
                         np.testing.assert_allclose(got, ref, rtol=3e-2, atol=3e-2)
 
+    def test_moe_packed_cuda_offload_cpu_wide_rows_match_narrow_rows(self):
+        self._require_moe_offload()
+        # ep.cuda.moe_packed_cpu_wide_rows decodes the weights of a cold expert once for the three to eight decode rows
+        # routed to it instead of once per two or four rows; the results must not change.
+        num_experts, hidden_size, inter_size, top_k = 4, 1024, 256, 2
+        formats = ((18, 256, 98), (18, 256, 98), (22, 256, 82))  # IQ3_XXS / IQ2_S
+        rng = np.random.default_rng(34117)
+        raw_weights, _, slot_bytes = self._offload_moe_weights(
+            rng, num_experts, hidden_size, inter_size, formats, quant_scale=2**-10
+        )
+        for dtype in self.activation_dtypes:
+            model = self._offload_moe_model(num_experts, hidden_size, top_k, dtype, formats, raw_weights)
+            narrow_session, wide_session = (
+                self._offload_session(
+                    model,
+                    1 * slot_bytes + 4096,
+                    {"ep.cuda.moe_packed_cpu_q8_dot": "1", "ep.cuda.moe_packed_cpu_wide_rows": wide_rows},
+                )
+                for wide_rows in ("0", "1")
+            )
+            for m in (3, 5, 8):
+                x = rng.standard_normal((m, hidden_size), dtype=np.float32) * 0.2
+                # Every row routes to cold experts 2 and 3.
+                logits = np.tile(np.array([[-2.0, -1.5, 2.0, 1.0]], dtype=np.float32), (m, 1))
+                narrow = self._run_offload_decode_rows(narrow_session, x, logits, dtype)
+                wide = self._run_offload_decode_rows(wide_session, x, logits, dtype)
+                with self.subTest(dtype=dtype, m=m):
+                    np.testing.assert_array_equal(wide, narrow)
+
+    def test_moe_packed_cuda_offload_session_settings(self):
+        self._require_moe_offload()
+        num_experts, hidden_size, inter_size, top_k = 4, 256, 256, 2
+        formats = ((20, 32, 18), (20, 32, 18), (20, 32, 18))  # IQ4_NL
+        rng = np.random.default_rng(34118)
+        raw_weights, weights, _ = self._offload_moe_weights(rng, num_experts, hidden_size, inter_size, formats)
+        dtype = TensorProto.BFLOAT16
+        model = self._offload_moe_model(num_experts, hidden_size, top_k, dtype, formats, raw_weights)
+        settings = {
+            "ep.cuda.moe_packed_cpu_wide_rows": "1",
+            "ep.cuda.moe_packed_cross_layer": "1",
+            "ep.cuda.moe_packed_slot_policy": "pooled",
+            "ep.cuda.moe_packed_promo_max": "32",
+            "ep.cuda.moe_packed_promo_per_layer": "4",
+            "ep.cuda.moe_packed_host_vmm_prefault": "1",
+            "ep.cuda.moe_packed_cpu_spin_us": "10000",
+            "ep.cuda.moe_packed_l2_prefetch": "1",
+        }
+        # No resident experts: every decode route runs on the CPU.
+        session = self._offload_session(model, 4096, settings)
+        x = rng.standard_normal((4, hidden_size), dtype=np.float32) * 0.2
+        logits = rng.standard_normal((4, num_experts), dtype=np.float32)
+        got = self._run_offload_decode_rows(session, x, logits, dtype)
+        ref = _moe_reference(x, logits, *weights, top_k, dtype, True, round_weights=False)
+        self._assert_rounding_parity(got, ref, dtype)
+        del session
+        gc.collect()
+
+        for key, value in (
+            ("ep.cuda.moe_packed_cpu_wide_rows", "2"),
+            ("ep.cuda.moe_packed_cross_layer", "true"),
+            ("ep.cuda.moe_packed_slot_policy", "shared"),
+            ("ep.cuda.moe_packed_promo_max", "257"),
+            ("ep.cuda.moe_packed_promo_per_layer", "-1"),
+            ("ep.cuda.moe_packed_host_vmm_prefault", ""),
+            ("ep.cuda.moe_packed_cpu_spin_us", "10ms"),
+            ("ep.cuda.moe_packed_l2_prefetch", "on"),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(Exception, key):
+                self._offload_session(model, 4096, {key: value})
+
     def test_moe_packed_cuda_offload_device_working_bytes_includes_metadata_banks(self):
         self._require_moe_offload()
         num_experts, hidden_size, inter_size, top_k = 4, 256, 64, 2

@@ -137,7 +137,7 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   const Tensor* prev_block_output = context->Input<Tensor>(5);
   const Tensor* prev_post_gate = context->Input<Tensor>(6);
 
-  if (decode_l2_prefetch::Enabled()) {
+  if (decode_l2_prefetch::Active()) {
     // The down then up matrices, in the order the kernels read them; the keys tell the two apart.
     auto note = [&](const void* key, const int8_t* q8, int64_t rows, int64_t cols, const Tensor* fallback) {
       if (q8 != nullptr) {

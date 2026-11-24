@@ -30,9 +30,11 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -58,6 +60,7 @@
 #include "core/common/parse_string.h"
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
+#include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime {
@@ -175,6 +178,90 @@ int GetNodeCpuQ8Mode(const void* node) {
 void EraseNodeCpuQ8Mode(const void* node) {
   std::lock_guard<std::mutex> lk(NodeCpuQ8ModeMutex());
   NodeCpuQ8ModeMap().erase(node);
+}
+
+// The environment variable `name` as an integer clamped to [lo, hi] (text that is not a number reads as 0), or `def`
+// when it is not set.
+int EnvIntOrDefault(const char* name, int def, int lo, int hi) {
+  const std::string v = GetEnvironmentVar(name);
+  if (v.empty()) return def;
+  return std::clamp(std::atoi(v.c_str()), lo, hi);
+}
+
+// Session config entries of the offload decode path. Each overrides the environment variable named after it (upper
+// case with the ORT_ prefix, e.g. ORT_MOE_PACKED_CPU_WIDE_ROWS). An entry with an invalid value fails session
+// initialization; the entries only apply to nodes whose experts are offloaded (session.moe.offload.mode).
+//
+// "1": a CPU expert that three to eight rows of a decode window route to decodes its weights once for all of them
+// instead of once per two or four rows. Results are unchanged. Default "0".
+constexpr const char* kCpuWideRowsConfig = "ep.cuda.moe_packed_cpu_wide_rows";
+// "1": promotions can move a hot expert into a slot that another compatible layer of the session lends. Applies to
+// adaptive layers with VMM device and pinned host expert banks and more than 32 resident slots, without tail
+// substitution or a minimum expert weight. Default "0".
+constexpr const char* kCrossLayerConfig = "ep.cuda.moe_packed_cross_layer";
+// "pooled": layers that lend slots share their spare pinned host slots; "legacy" (default) keeps each layer's spares to
+// itself, which limits the slots it can lend. Only matters with ep.cuda.moe_packed_cross_layer.
+constexpr const char* kSlotPolicyConfig = "ep.cuda.moe_packed_slot_policy";
+// Expert promotions per decode step, an integer in [0, 256]; 0 disables promotions. Default 16.
+constexpr const char* kPromoMaxConfig = "ep.cuda.moe_packed_promo_max";
+// Expert promotions per layer and decode step, an integer in [0, 64]; 0 disables promotions. Default 2.
+constexpr const char* kPromoPerLayerConfig = "ep.cuda.moe_packed_promo_per_layer";
+// "1": the first run reads in every page of the pinned host expert slabs, and a background thread reads in the mapped
+// pages of each cold expert without a pinned copy, so the CPU experts do not page-fault in decode. Default "0".
+constexpr const char* kHostVmmPrefaultConfig = "ep.cuda.moe_packed_host_vmm_prefault";
+// Microseconds that idle CPU expert workers spin before they sleep, an integer in [0, 1000000]. Default 2000. The
+// sessions of a process that use the same number of CPU expert threads share one pool, which spins for the longest
+// time any of them asks for.
+constexpr const char* kCpuSpinUsConfig = "ep.cuda.moe_packed_cpu_spin_us";
+// "1": while the GPU waits for a layer's CPU experts, a side stream prefetches into L2 the weights that the session
+// reads before its next MoE layer. Default "0".
+constexpr const char* kL2PrefetchConfig = "ep.cuda.moe_packed_l2_prefetch";
+
+bool ResolveOnOff(const OpKernelInfo& info, const char* key, bool env_value) {
+  const std::optional<std::string> value = info.GetConfigOptions().GetConfigEntry(key);
+  if (!value.has_value()) return env_value;
+  ORT_ENFORCE(*value == "0" || *value == "1", key, " must be \"0\" or \"1\", got \"", *value, "\"");
+  return *value == "1";
+}
+
+int ResolveInt(const OpKernelInfo& info, const char* key, int env_value, int lo, int hi) {
+  const std::optional<std::string> value = info.GetConfigOptions().GetConfigEntry(key);
+  if (!value.has_value()) return env_value;
+  int parsed = 0;
+  ORT_ENFORCE(TryParseStringWithClassicLocale(*value, parsed) && parsed >= lo && parsed <= hi, key,
+              " must be an integer in [", lo, ", ", hi, "], got \"", *value, "\"");
+  return parsed;
+}
+
+// The settings of a node: each session config entry when the session has it, else the environment variable with the
+// parsing it always had, else the default.
+MoEPackedSessionSettings ResolveMoEPackedSessionSettings(const OpKernelInfo& info) {
+  using Settings = MoEPackedSessionSettings;
+  Settings s;
+  s.cpu_wide_rows = ResolveOnOff(info, kCpuWideRowsConfig, GetEnvironmentVar("ORT_MOE_PACKED_CPU_WIDE_ROWS") == "1");
+  s.cross_layer = ResolveOnOff(info, kCrossLayerConfig, GetEnvironmentVar("ORT_MOE_PACKED_CROSS_LAYER") == "1");
+  if (const std::optional<std::string> policy = info.GetConfigOptions().GetConfigEntry(kSlotPolicyConfig)) {
+    ORT_ENFORCE(*policy == "legacy" || *policy == "pooled", kSlotPolicyConfig,
+                " must be \"legacy\" or \"pooled\", got \"", *policy, "\"");
+    s.pooled_host_spares = *policy == "pooled";
+  } else {
+    s.pooled_host_spares = GetEnvironmentVar("ORT_MOE_PACKED_SLOT_POLICY") == "pooled";
+  }
+  s.promos_per_step = ResolveInt(
+      info, kPromoMaxConfig, EnvIntOrDefault("ORT_MOE_PACKED_PROMO_MAX", Settings::kDefaultPromosPerStep, 0, 256), 0,
+      256);
+  s.promos_per_layer = ResolveInt(
+      info, kPromoPerLayerConfig,
+      EnvIntOrDefault("ORT_MOE_PACKED_PROMO_PER_LAYER", Settings::kDefaultPromosPerLayer, 0, 64), 0, 64);
+  s.host_vmm_prefault =
+      ResolveOnOff(info, kHostVmmPrefaultConfig, GetEnvironmentVar("ORT_MOE_PACKED_HOST_VMM_PREFAULT") == "1");
+  int env_spin_us = Settings::kDefaultCpuSpinUs;
+  const std::string spin = GetEnvironmentVar("ORT_MOE_PACKED_CPU_SPIN_US");
+  if (!spin.empty()) static_cast<void>(TryParseStringWithClassicLocale(spin, env_spin_us));
+  s.cpu_spin_us = ResolveInt(info, kCpuSpinUsConfig, std::clamp(env_spin_us, 0, 1000000), 0, 1000000);
+  s.l2_prefetch = ResolveOnOff(info, kL2PrefetchConfig,
+                               ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_L2_PREFETCH", 0) != 0);
+  return s;
 }
 
 // Round-to-nearest-even BF16 bits. NaN keeps its sign and is forced quiet so that truncation cannot turn it into
@@ -495,6 +582,15 @@ class MoEPackedParallelPool {
     return Pool(threads).CpuForWorker(worker_idx);
   }
 
+  // Sessions with the same thread count share a pool, which spins for the longest time any of them asks for
+  // (ep.cuda.moe_packed_cpu_spin_us). A pool built later starts with that time.
+  void RequestSpinUs(int threads, int spin_us) {
+    std::lock_guard<std::mutex> lock(spin_mutex_);
+    const auto [it, first] = requested_spin_us_.try_emplace(threads, spin_us);
+    if (!first) it->second = std::max(it->second, spin_us);
+    if (qmoe::SpinPool* pool = registry_.Find(threads)) pool->SetSpinDurationUs(it->second);
+  }
+
   template <typename Fn>
   void ParallelFor(int threads, int num_tasks, Fn&& fn) {
     if (num_tasks <= 0) return;
@@ -510,6 +606,8 @@ class MoEPackedParallelPool {
 
   void Shutdown() noexcept {
     registry_.Shutdown();
+    std::lock_guard<std::mutex> lock(spin_mutex_);
+    requested_spin_us_.clear();
   }
 
  private:
@@ -517,20 +615,24 @@ class MoEPackedParallelPool {
   ~MoEPackedParallelPool() = default;
 
   qmoe::SpinPool& Pool(int threads) {
-    return registry_.GetOrCreate(threads, [](int n) {
-      // ORT_MOE_PACKED_CPU_SPIN_US: how long idle workers spin before they sleep. A decode cycle leaves them idle
-      // between target windows (drafting and host work), and a sleeping pool delays the next window's first layer.
-      static const int spin_us = [] {
-        int v = 2000;
-        const std::string s = GetEnvironmentVar("ORT_MOE_PACKED_CPU_SPIN_US");
-        if (!s.empty()) static_cast<void>(TryParseStringWithClassicLocale(s, v));
-        return std::clamp(v, 0, 1000000);
-      }();
-      return std::make_unique<qmoe::SpinPool>(n, spin_us);
+    // Idle workers spin before they sleep: a decode cycle leaves them idle between target windows (drafting and host
+    // work), and a sleeping pool delays the next window's first layer.
+    bool built = false;
+    qmoe::SpinPool& pool = registry_.GetOrCreate(threads, [&built](int n) {
+      built = true;
+      return std::make_unique<qmoe::SpinPool>(n, MoEPackedSessionSettings::kDefaultCpuSpinUs);
     });
+    if (built) {
+      std::lock_guard<std::mutex> lock(spin_mutex_);
+      const auto it = requested_spin_us_.find(threads);
+      if (it != requested_spin_us_.end()) pool.SetSpinDurationUs(it->second);
+    }
+    return pool;
   }
 
   qmoe::SpinPoolRegistry registry_;
+  std::mutex spin_mutex_;
+  std::unordered_map<int, int> requested_spin_us_;
 };
 
 // The L3 cache domains (CCDs on Ryzen) of the CPU expert pool's participants. Lines one domain's cores prefetch are of
@@ -1024,9 +1126,9 @@ class HostVmmSlabPool {
 
   // The cold-expert slabs' pages are locked in RAM, but a trimmed working set (the session trims it once it has
   // loaded) still drops their CPU page-table entries, and the CPU experts then soft-fault every 4 KiB page of an expert
-  // the first time a decode step reads it, with all workers waiting on the working-set lock. With
-  // ORT_MOE_PACKED_HOST_VMM_PREFAULT=1 the first run raises the working-set minimum to keep them, touches every page
-  // once on the CPU expert pool, and locks the slabs where the mapping allows it.
+  // the first time a decode step reads it, with all workers waiting on the working-set lock. With host VMM prefault
+  // (ep.cuda.moe_packed_host_vmm_prefault) the first run raises the working-set minimum to keep them, touches every
+  // page once on the CPU expert pool, and locks the slabs where the mapping allows it.
   template <typename ParallelFor>
   void PrefaultOnce(ParallelFor&& parallel_for) noexcept {
     static std::once_flag once;
@@ -1115,14 +1217,11 @@ class HostVmmSlabPool {
 
 // A cold expert without a pinned host copy is computed from the model file's mapping. The session trims the working
 // set after loading, and elastic KV reclaim and promotions keep turning GPU experts into such experts, so the CPU
-// experts would take ~500 page faults (~2 ms) the first time they read one. With ORT_MOE_PACKED_HOST_VMM_PREFAULT=1
-// these experts are queued here, and a background thread reads their pages in ahead of the decode steps.
+// experts would take ~500 page faults (~2 ms) the first time they read one. With host VMM prefault
+// (ep.cuda.moe_packed_host_vmm_prefault) these experts are queued here, and a background thread reads their pages in
+// ahead of the decode steps.
 class MappedExpertWarmer {
  public:
-  static bool Enabled() {
-    static const bool on = GetEnvironmentVar("ORT_MOE_PACKED_HOST_VMM_PREFAULT") == "1";
-    return on;
-  }
   static MappedExpertWarmer& Instance() {
     static MappedExpertWarmer* warmer = new MappedExpertWarmer();  // the thread outlives static destruction
     return *warmer;
@@ -1809,6 +1908,11 @@ struct MoEPackedOffloadState {
   // -1 when the node has no ep.cuda.moe_packed_cpu_q8_dot session config; ORT_MOE_PACKED_CPU_Q8_DOT applies then.
   int cpu_q8_dot_mode{-1};
   int cpu_threads{1};
+  // From the node's MoEPackedSessionSettings.
+  bool cpu_wide_rows{false};
+  bool host_vmm_prefault{false};
+  int promos_per_step{MoEPackedSessionSettings::kDefaultPromosPerStep};
+  int promos_per_layer{MoEPackedSessionSettings::kDefaultPromosPerLayer};
   uint64_t decode_ema_steps{0};
   std::atomic<bool> has_decode_misses{false};
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> session_controller;
@@ -1922,7 +2026,7 @@ struct MoEPackedOffloadState {
   }
   // Queues a cold expert that has no pinned host copy for MappedExpertWarmer.
   void WarmIfMapped(int exp) const {
-    if (exp >= 0 && exp < num_experts && MappedExpertWarmer::Enabled() && !IsColdPinned(exp)) {
+    if (exp >= 0 && exp < num_experts && host_vmm_prefault && !IsColdPinned(exp)) {
       MappedExpertWarmer::Instance().Warm(ColdGatePtr(exp), gate_exp_bytes, ColdUpPtr(exp), up_exp_bytes,
                                           ColdDownPtr(exp), down_exp_bytes);
     }
@@ -2671,9 +2775,6 @@ class MoEPackedPrefillCpuSplitRunner {
 // so no target or drafter launch ever waits for a promotion.
 class MoEPackedDecodePromoManager {
  public:
-  static constexpr int kMaxPromosPerStep = 16;
-  static constexpr int kMaxPromosPerLayer = 2;
-
   static MoEPackedDecodePromoManager& Instance() {
     static MoEPackedDecodePromoManager mgr;
     return mgr;
@@ -2901,12 +3002,6 @@ class MoEPackedDecodePromoManager {
     MoEPackedOffloadState& VictimState() const noexcept { return donor ? *donor : *st; }
   };
 
-  static int PromoEnvInt(const char* name, int def, int lo, int hi) {
-    const std::string v = GetEnvironmentVar(name);
-    if (v.empty()) return def;
-    return std::clamp(std::atoi(v.c_str()), lo, hi);
-  }
-
   MoEPackedOffloadState* FindHostSpare(MoEPackedOffloadState& donor, size_t reserve = 2) const noexcept {
     if (donor.free_host_slots.size() > reserve) return &donor;
     MoEPackedOffloadState* spare = nullptr;
@@ -3059,8 +3154,17 @@ class MoEPackedDecodePromoManager {
       finish(false);
       return;
     }
-    static const int max_per_step = PromoEnvInt("ORT_MOE_PACKED_PROMO_MAX", kMaxPromosPerStep, 0, 256);
-    static const int max_per_layer = PromoEnvInt("ORT_MOE_PACKED_PROMO_PER_LAYER", kMaxPromosPerLayer, 0, 64);
+    // The limits of the session (ep.cuda.moe_packed_promo_max / ep.cuda.moe_packed_promo_per_layer); its nodes share
+    // one configuration.
+    int max_per_step = MoEPackedSessionSettings::kDefaultPromosPerStep;
+    int max_per_layer = MoEPackedSessionSettings::kDefaultPromosPerLayer;
+    const auto session_state = std::find_if(states.begin(), states.end(), [ctrl](const auto* st) {
+      return st != nullptr && st->session_controller.get() == ctrl;
+    });
+    if (session_state != states.end()) {
+      max_per_step = (*session_state)->promos_per_step;
+      max_per_layer = (*session_state)->promos_per_layer;
+    }
     if (max_per_step == 0 || max_per_layer == 0) {
       finish(false);
       return;
@@ -3281,9 +3385,9 @@ class MoEPackedDecodePromoManager {
       dev_id = pending_dev_id_;
     }
     static const size_t chunk_bytes =
-        static_cast<size_t>(PromoEnvInt("ORT_MOE_PACKED_PROMO_PACE_KB", 512, 64, 1 << 20)) << 10;
-    static const int pace_gbps = PromoEnvInt("ORT_MOE_PACKED_PROMO_PACE_GBPS", 24, 1, 1024);
-    static const int max_wait_us = PromoEnvInt("ORT_MOE_PACKED_PROMO_PACE_MAX_WAIT_US", 400, 0, 1000000);
+        static_cast<size_t>(EnvIntOrDefault("ORT_MOE_PACKED_PROMO_PACE_KB", 512, 64, 1 << 20)) << 10;
+    static const int pace_gbps = EnvIntOrDefault("ORT_MOE_PACKED_PROMO_PACE_GBPS", 24, 1, 1024);
+    static const int max_wait_us = EnvIntOrDefault("ORT_MOE_PACKED_PROMO_PACE_MAX_WAIT_US", 400, 0, 1000000);
     const bool paced = PacedCopies();
     bool ok = cudaSetDevice(dev_id) == cudaSuccess && cudaStreamWaitEvent(promo_stream_, table_event_, 0) == cudaSuccess;
     auto not_before = std::chrono::steady_clock::now();
@@ -4708,9 +4812,9 @@ int64_t MoEPackedOffloadState::RunColdDecodeFusedQ8(const MoEPackedColdGroup* gr
     size_t seg_bytes{0};
     int units_per_seg{0}, pf_units{0}, pf_quota{0};
   };
-  // ORT_MOE_PACKED_CPU_WIDE_ROWS=1: an expert that three to eight rows of the window route to has its weights decoded
-  // once for all of them (gate/up and down), instead of once per two or four rows. Results are unchanged.
-  static const bool wide_rows = GetEnvironmentVar("ORT_MOE_PACKED_CPU_WIDE_ROWS") == "1";
+  // With ep.cuda.moe_packed_cpu_wide_rows, an expert that three to eight rows of the window route to has its weights
+  // decoded once for all of them (gate/up and down), instead of once per two or four rows. Results are unchanged.
+  const bool wide_rows = cpu_wide_rows;
 
   DomainWork work[MoEPackedCpuDomains::kMaxDomains];
   int total_fc1 = 0;
@@ -5217,6 +5321,7 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
       if (parsed_q8_mode >= 0) {
         SetNodeCpuQ8Mode(this, parsed_q8_mode);
       }
+      settings_ = ResolveMoEPackedSessionSettings(info);
       offload_source_desc_.op_type = "MoEPacked";
       offload_source_desc_.quant_type = "gguf";
       offload_source_desc_.stable_node_id = info.node().Name();
@@ -5297,7 +5402,7 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
 template <typename T>
 MoEPacked<T>::~MoEPacked() {
   EraseNodeCpuQ8Mode(this);
-  if (decode_l2_prefetch::Enabled()) decode_l2_prefetch::Registry::Instance().ForgetMoeLayer(GetSessionKey(), this);
+  decode_l2_prefetch::Registry::Instance().ForgetMoeLayer(GetSessionKey(), this);
   if (offload_node_registered_) {
     if (auto controller = GetQMoESessionController()) {
       if (offload_state_ != nullptr) {
@@ -5358,6 +5463,10 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   st->cpu_execution_enabled = (policy.cpu_execution != onnxruntime::moe_offload::CpuExecutionMode::kDisabled);
   st->cpu_q8_dot_mode = GetNodeCpuQ8Mode(this);
   st->cpu_threads = MoEPackedParallelPool::ResolveThreads(policy.cpu_threads);
+  st->cpu_wide_rows = settings_.cpu_wide_rows;
+  st->host_vmm_prefault = settings_.host_vmm_prefault;
+  st->promos_per_step = settings_.promos_per_step;
+  st->promos_per_layer = settings_.promos_per_layer;
   st->session_controller = GetQMoESessionController();
   st->x_f32_buf.resize(static_cast<size_t>(kMoEPackedMaxDecodeRows) * kMoEPackedMaxHiddenSize, 0.0f);
   st->inter_buf.resize(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * st->inter_size, 0.0f);
@@ -5637,7 +5746,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
     }
 #endif
     // Restrict loans to GPU-backed, adaptive layers whose evictions have a pinned host destination.
-    if (GetEnvironmentVar("ORT_MOE_PACKED_CROSS_LAYER") == "1" && st->is_adaptive &&
+    if (settings_.cross_layer && st->is_adaptive &&
         st->vmm_weights && st->session_controller && st->HasHostVmm() && st->resident_slots > 32 &&
         st->num_experts <= 512 && st->tail_sub_threshold == 0.0f && st->min_expert_weight == 0.0f) {
       const size_t extra_slots = static_cast<size_t>(st->num_experts - st->resident_slots);
@@ -5647,7 +5756,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
       st->d_borrowed_weights = IAllocator::MakeUniquePtr<MoEPackedSlotWeights>(alloc, extra_slots, false, nullptr);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemset(
           st->d_borrowed_weights.get(), 0, extra_slots * sizeof(MoEPackedSlotWeights))));
-      st->share_host_spares = GetEnvironmentVar("ORT_MOE_PACKED_SLOT_POLICY") == "pooled";
+      st->share_host_spares = settings_.pooled_host_spares;
     }
     size_t decode_ws_bytes = 0;
     decode_ws_bytes += AlignUp256(sizeof(int));
@@ -5702,13 +5811,15 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   }
   MoEPackedDecodePromoManager::Instance().Register(st.get());
   MoEPackedDoorbellService::Instance().Register(st.get(), want_hybrid_decode);
+  // After Register, so that the CPU pool's shutdown when the last live state goes cannot drop this request.
+  MoEPackedParallelPool::Instance().RequestSpinUs(st->cpu_threads, settings_.cpu_spin_us);
   offload_state_ = std::move(st);
   return Status::OK();
 }
 
 template <typename T>
 Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
-  if (decode_l2_prefetch::Enabled()) {
+  if (settings_.l2_prefetch) {
     auto& registry = decode_l2_prefetch::Registry::Instance();
     registry.NoteMoeLayer(GetSessionKey(), this);
     // Creates the side stream during the first (uncaptured) run; graph capture prohibits it.
@@ -5791,8 +5902,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
     MoEPackedOffloadState& st = *offload_state_;
     ORT_RETURN_IF(st.residency_publish_failed.load(std::memory_order_acquire),
                   "MoEPacked residency table is invalid; recreate the session");
-    static const bool prefault_host_vmm = GetEnvironmentVar("ORT_MOE_PACKED_HOST_VMM_PREFAULT") == "1";
-    if (prefault_host_vmm) {
+    if (st.host_vmm_prefault) {
       HostVmmSlabPool::Instance().PrefaultOnce([&](int n, auto&& fn) {
         MoEPackedParallelPool::Instance().ParallelFor(st.cpu_threads, n, fn);
       });
@@ -5890,7 +6000,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       st.SetResidentParams(p);
       MoEPackedL2Prefetch l2{};
       decode_l2_prefetch::Registry::Lane* lane = nullptr;
-      if (decode_l2_prefetch::Enabled()) {
+      if (settings_.l2_prefetch) {
         static const size_t budget = [&] {
           const int mb = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_L2_PREFETCH_MB", 0);
           return mb > 0 ? static_cast<size_t>(mb) << 20 : static_cast<size_t>(GetDeviceProp().l2CacheSize) / 4 * 3;

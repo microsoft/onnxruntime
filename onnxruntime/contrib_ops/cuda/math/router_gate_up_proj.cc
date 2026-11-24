@@ -147,7 +147,7 @@ Status RouterGateUpProj<T>::ComputeInternal(OpKernelContext* context) const {
 
   constexpr bool is_bf16 = std::is_same_v<T, BFloat16>;
   const void* w_ptr = (w_router_ != nullptr) ? w_router_ : w->DataRaw();
-  if (decode_l2_prefetch::Enabled()) {
+  if (decode_l2_prefetch::Active()) {
     if (w_router_ != nullptr) {
       const size_t router_bytes =
           (static_cast<size_t>(packed_k_ * router_size_) * sizeof(uint16_t) + 255u) & ~size_t{255u};

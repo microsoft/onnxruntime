@@ -6,32 +6,28 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
-#include "core/platform/env_var_utils.h"
-
 namespace onnxruntime::contrib::cuda::decode_l2_prefetch {
 
-// While a MoE layer's GPU work waits for its CPU experts, DRAM is idle. With ORT_MOE_PACKED_L2_PREFETCH=1 the layer
-// pulls the dense weights that the session reads before its next MoE layer (hyper-connections, attention or linear
-// attention projections, router and shared expert) into L2, so those latency-bound kernels read from L2.
+// While a MoE layer's GPU work waits for its CPU experts, DRAM is idle. With L2 prefetch (the MoEPacked session config
+// entry ep.cuda.moe_packed_l2_prefetch, or ORT_MOE_PACKED_L2_PREFETCH) the layer pulls the dense weights that the session
+// reads before its next MoE layer (hyper-connections, attention or linear attention projections, router and shared
+// expert) into L2, so those latency-bound kernels read from L2.
 //
 // The weight ops report their device weights on every non-captured Compute. Only the first pass after each MoE layer
-// is recorded, in execution order. A segment ends at the next MoE layer, or without a successor at a read too large
-// for L2 (the LM head), which leaves the last layer without a prefetch.
+// is recorded, in execution order, and only for sessions whose MoE layers prefetch. A segment ends at the next MoE
+// layer, or without a successor at a read too large for L2 (the LM head), which leaves the last layer without a
+// prefetch.
 struct Range {
   const void* ptr;
   size_t bytes;
 };
-
-inline bool Enabled() {
-  static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_L2_PREFETCH", 0) != 0;
-  return enabled;
-}
 
 class Registry {
  public:
@@ -42,6 +38,9 @@ class Registry {
     static Registry* registry = new Registry();  // outlives the sessions' kernels at process exit
     return *registry;
   }
+
+  // Whether any session prefetches. The weight ops check it before they take the lock.
+  bool Active() const noexcept { return active_sessions_.load(std::memory_order_relaxed) != 0; }
 
   void NoteWeights(const void* session, const void* op, const void* ptr, size_t bytes) {
     if (ptr == nullptr) return;
@@ -65,6 +64,7 @@ class Registry {
   void NoteMoeLayer(const void* session, const void* moe) {
     std::lock_guard<std::mutex> lock(mutex_);
     Session& s = sessions_[session];
+    active_sessions_.store(sessions_.size(), std::memory_order_relaxed);
     if (s.current != nullptr && s.current != moe) {
       Segment& prev = s.segments[s.current];
       if (!prev.closed) {
@@ -108,6 +108,7 @@ class Registry {
   Lane* LaneFor(const void* session, cudaStream_t stream) {
     std::lock_guard<std::mutex> lock(mutex_);
     Lane& lane = sessions_[session].lane;
+    active_sessions_.store(sessions_.size(), std::memory_order_relaxed);
     if (lane.side == nullptr) {
       if (CaptureId(stream) != 0) return nullptr;
       if (cudaStreamCreateWithFlags(&lane.side, cudaStreamNonBlocking) != cudaSuccess ||
@@ -158,6 +159,7 @@ class Registry {
       if (!s.segments.empty()) return;
       lane = s.lane;
       sessions_.erase(it);
+      active_sessions_.store(sessions_.size(), std::memory_order_relaxed);
     }
     if (lane.side != nullptr) {
       static_cast<void>(cudaEventDestroy(lane.fork));
@@ -191,10 +193,14 @@ class Registry {
 
   std::mutex mutex_;
   std::unordered_map<const void*, Session> sessions_;
+  std::atomic<size_t> active_sessions_{0};
 };
 
+// Whether any session prefetches; the weight ops skip reporting their weights otherwise.
+inline bool Active() noexcept { return Registry::Instance().Active(); }
+
 inline void NoteWeights(const void* session, const void* op, const void* ptr, size_t bytes) {
-  if (Enabled()) Registry::Instance().NoteWeights(session, op, ptr, bytes);
+  if (Active()) Registry::Instance().NoteWeights(session, op, ptr, bytes);
 }
 
 }  // namespace onnxruntime::contrib::cuda::decode_l2_prefetch

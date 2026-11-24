@@ -188,6 +188,24 @@ Status LaunchMoEPackedFinalizeOnlyCuda(
 
 struct MoEPackedOffloadState;
 
+// Offload decode settings of a MoEPacked node. Each comes from its ep.cuda.moe_packed_* session config entry when the
+// session has it, else from the ORT_MOE_PACKED_* environment variable of the same name, else the default; see
+// ResolveMoEPackedSessionSettings in moe_packed.cc.
+struct MoEPackedSessionSettings {
+  static constexpr int kDefaultPromosPerStep = 16;
+  static constexpr int kDefaultPromosPerLayer = 2;
+  static constexpr int kDefaultCpuSpinUs = 2000;
+
+  bool cpu_wide_rows{false};                     // ep.cuda.moe_packed_cpu_wide_rows
+  bool cross_layer{false};                       // ep.cuda.moe_packed_cross_layer
+  bool pooled_host_spares{false};                // ep.cuda.moe_packed_slot_policy is "pooled"
+  int promos_per_step{kDefaultPromosPerStep};    // ep.cuda.moe_packed_promo_max
+  int promos_per_layer{kDefaultPromosPerLayer};  // ep.cuda.moe_packed_promo_per_layer
+  bool host_vmm_prefault{false};                 // ep.cuda.moe_packed_host_vmm_prefault
+  int cpu_spin_us{kDefaultCpuSpinUs};            // ep.cuda.moe_packed_cpu_spin_us
+  bool l2_prefetch{false};                       // ep.cuda.moe_packed_l2_prefetch
+};
+
 template <typename T>
 class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoeOffloadNode {
  public:
@@ -221,6 +239,7 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   onnxruntime::moe_offload::MoeNodeExecutionPlan offload_plan_{};
   int32_t offload_layer_index_{-1};
   bool offload_node_registered_{false};
+  MoEPackedSessionSettings settings_{};
   std::shared_ptr<MoEPackedOffloadState> offload_state_;
 };
 

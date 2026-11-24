@@ -623,6 +623,13 @@ class SpinPoolRegistry final {
     return *it->second;
   }
 
+  // The pool with `threads` participants, or nullptr when it has not been built.
+  SpinPool* Find(int threads) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = pools_.find(threads);
+    return it == pools_.end() ? nullptr : it->second.get();
+  }
+
   // Stops and joins every pool; callers must guarantee that none is in use. Pools are rebuilt on demand afterwards.
   void Shutdown() noexcept {
     std::unordered_map<int, std::unique_ptr<SpinPool>> retired;
