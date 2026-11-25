@@ -1709,8 +1709,14 @@ int GgufDotRowsBy4Avx2(const uint8_t* row0, size_t row_bytes, int n_rows, int ty
             const __m256 w1 = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_lo, 8))));
             const __m256 w2 = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_hi)));
             const __m256 w3 = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_hi, 8))));
-            acc0 = _mm256_fmadd_ps(w0, x0, _mm256_fmadd_ps(w1, x1, _mm256_fmadd_ps(w2, x2, _mm256_fmadd_ps(w3, x3, acc0))));
-            acc1 = _mm256_fmadd_ps(w0, y0, _mm256_fmadd_ps(w1, y1, _mm256_fmadd_ps(w2, y2, _mm256_fmadd_ps(w3, y3, acc1))));
+            acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+            acc0 = _mm256_fmadd_ps(w1, x1, acc0);
+            acc0 = _mm256_fmadd_ps(w2, x2, acc0);
+            acc0 = _mm256_fmadd_ps(w3, x3, acc0);
+            acc1 = _mm256_fmadd_ps(w0, y0, acc1);
+            acc1 = _mm256_fmadd_ps(w1, y1, acc1);
+            acc1 = _mm256_fmadd_ps(w2, y2, acc1);
+            acc1 = _mm256_fmadd_ps(w3, y3, acc1);
           };
           step_q8_2(dr0 + i * 34, a0_0, a0_1);
           step_q8_2(dr1 + i * 34, a1_0, a1_1);

@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -18,7 +19,6 @@
 
 #include <filesystem>
 #include <fstream>
-#include <vector>
 #endif
 
 #include "gtest/gtest.h"
@@ -58,6 +58,15 @@ class MockOffloadNode final : public moe_offload::IMoeOffloadNode {
   moe_offload::MoeBackendCapabilities& Capabilities() { return capabilities_; }
   const moe_offload::MoeNodeExecutionPlan& Plan() const { return plan_; }
   int InitializeCalls() const { return initialize_calls_; }
+  int EvictCalls() const { return evict_calls_; }
+  int RestoreCalls() const { return restore_calls_; }
+  void ResetElasticCallCounts() {
+    evict_calls_ = 0;
+    restore_calls_ = 0;
+  }
+  void SetRuntimeEvictCapBytes(size_t max_evictable_bytes) {
+    max_evictable_override_ = max_evictable_bytes;
+  }
 
   const moe_offload::MoeExpertSourceDescriptor& GetSourceDescriptor() const noexcept override { return descriptor_; }
   const moe_offload::MoeBackendCapabilities& GetBackendCapabilities() const noexcept override { return capabilities_; }
@@ -65,7 +74,35 @@ class MockOffloadNode final : public moe_offload::IMoeOffloadNode {
                                         const moe_offload::MoeNodeExecutionPlan& plan) override {
     plan_ = plan;
     ++initialize_calls_;
+    if (plan_.shared_weight_primary_layer < 0 && plan_.resident_slots > plan_.core_resident_slots) {
+      elastic_capacity_bytes_ =
+          static_cast<size_t>(plan_.resident_slots - plan_.core_resident_slots) *
+          static_cast<size_t>(capabilities_.gpu_slot_bytes);
+    } else {
+      elastic_capacity_bytes_ = 0;
+    }
+    evicted_bytes_ = 0;
     return common::Status::OK();
+  }
+
+  bool HasElasticSlab() const noexcept override { return elastic_capacity_bytes_ > 0; }
+  size_t CurrentElasticEvictedBytes() const noexcept override { return evicted_bytes_; }
+  size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept override {
+    ++evict_calls_;
+    const size_t cap = std::min(elastic_capacity_bytes_, max_evictable_override_);
+    if (evicted_bytes_ >= cap || target_bytes_to_free == 0) return 0;
+    const size_t avail = cap - evicted_bytes_;
+    const size_t slot = static_cast<size_t>(std::max<uint64_t>(1, capabilities_.gpu_slot_bytes));
+    size_t want_rounded = ((target_bytes_to_free + slot - 1) / slot) * slot;
+    const size_t freed = std::min(avail, want_rounded);
+    evicted_bytes_ += freed;
+    return freed;
+  }
+  size_t RestoreElasticBytes() noexcept override {
+    ++restore_calls_;
+    const size_t restored = evicted_bytes_;
+    evicted_bytes_ = 0;
+    return restored;
   }
 
  private:
@@ -73,6 +110,11 @@ class MockOffloadNode final : public moe_offload::IMoeOffloadNode {
   moe_offload::MoeBackendCapabilities capabilities_;
   moe_offload::MoeNodeExecutionPlan plan_;
   int initialize_calls_ = 0;
+  size_t elastic_capacity_bytes_ = 0;
+  size_t evicted_bytes_ = 0;
+  size_t max_evictable_override_ = std::numeric_limits<size_t>::max();
+  int evict_calls_ = 0;
+  int restore_calls_ = 0;
 };
 
 // Static placement with an explicit device budget gives a deterministic plan that does not depend on free GPU memory.
@@ -734,6 +776,207 @@ TEST(QMoEOffloadAdmissionTest, FullyResidentPlanDiscardsHostPagesOfCleanSharedMa
   EXPECT_EQ(bytes[0], kFileByte);
 }
 #endif  // defined(__linux__)
+
+TEST(QMoEOffloadAdmissionTest, ElasticWholeLayerDrainSubSlabAndMultiSlabWithQMoEFloor) {
+  constexpr int32_t kExperts = 16;
+  const uint64_t kFullNodeBytes = kFixedTableBytes + kExperts * kDeviceSlotBytes;
+
+  // Sub-slab target (5 slots = 500 bytes): only the last QMoE layer shrinks; layers 0 and 1 stay 16/16 pure-GPU.
+  {
+    MockOffloadNode l0(0, kExperts), l1(1, kExperts), l2(2, kExperts);
+    MoeOffloadSessionPolicy policy = StaticPolicy(3 * kFullNodeBytes);
+    policy.elastic_reclaim_bytes = 5 * kDeviceSlotBytes;
+    ASSERT_TRUE(PlanSession(policy, {&l0, &l1, &l2}).IsOK());
+    EXPECT_EQ(l0.Plan().core_resident_slots, 16);
+    EXPECT_EQ(l1.Plan().core_resident_slots, 16);
+    EXPECT_EQ(l2.Plan().core_resident_slots, 11);
+  }
+
+  // Multi-slab target (18 slots = 1800 bytes): layer 2 stops at QMoE's 4-expert floor (freeing 12 slots),
+  // layer 1 shrinks by the remaining 6 slots to 10, and layer 0 remains untouched at 16/16.
+  {
+    MockOffloadNode l0(0, kExperts), l1(1, kExperts), l2(2, kExperts);
+    MoeOffloadSessionPolicy policy = StaticPolicy(3 * kFullNodeBytes);
+    policy.elastic_reclaim_bytes = 18 * kDeviceSlotBytes;
+    ASSERT_TRUE(PlanSession(policy, {&l0, &l1, &l2}).IsOK());
+    EXPECT_EQ(l0.Plan().core_resident_slots, 16);
+    EXPECT_EQ(l1.Plan().core_resident_slots, 10);
+    EXPECT_EQ(l2.Plan().core_resident_slots, 4);
+  }
+
+  // Mixed MoEPacked + QMoE session: MoEPacked can drain down to 0, while QMoE retains its 4-expert floor.
+  {
+    MockOffloadNode qmoe0(0, kExperts), qmoe1(1, kExperts), packed2(2, kExperts);
+    qmoe0.Descriptor().op_type = "QMoE";
+    qmoe1.Descriptor().op_type = "QMoE";
+    packed2.Descriptor().op_type = "MoEPacked";
+    MoeOffloadSessionPolicy policy = StaticPolicy(3 * kFullNodeBytes);
+    policy.elastic_reclaim_bytes = 30 * kDeviceSlotBytes;
+    ASSERT_TRUE(PlanSession(policy, {&qmoe0, &qmoe1, &packed2}).IsOK());
+    EXPECT_EQ(packed2.Plan().core_resident_slots, 0);
+    EXPECT_EQ(qmoe1.Plan().core_resident_slots, 4);
+    EXPECT_EQ(qmoe0.Plan().core_resident_slots, 14);
+  }
+}
+
+TEST(QMoEOffloadAdmissionTest, ElasticBalancedShrinkAndRuntimeEvictionForAlreadyPartialQMoELayers) {
+  constexpr int32_t kExperts = 128;
+  constexpr int32_t kAdmittedPerLayer = 64;
+  MockOffloadNode l0(0, kExperts), l1(1, kExperts);
+  l0.Descriptor().op_type = "QMoE";
+  l1.Descriptor().op_type = "QMoE";
+
+  const uint64_t budget = 2 * (kFixedTableBytes + kAdmittedPerLayer * kDeviceSlotBytes);
+  MoeOffloadSessionPolicy policy = StaticPolicy(budget);
+  policy.elastic_reclaim_bytes = 60 * kDeviceSlotBytes;
+
+  QMoESessionController controller(/*device_id=*/0);
+  int32_t idx0 = 0, idx1 = 1;
+  controller.RegisterMoeOffloadNode(&l0, policy, idx0);
+  controller.RegisterMoeOffloadNode(&l1, policy, idx1);
+  QMoESessionController::SessionPlanReport report;
+  ASSERT_TRUE(controller.PlanAndAdmitSession(report).IsOK());
+
+  ASSERT_EQ(l0.Plan().resident_slots, 64);
+  ASSERT_EQ(l1.Plan().resident_slots, 64);
+  // Already-partial QMoE layers must shrink balanced ([34, 34]) instead of greedy ([64, 4]).
+  EXPECT_EQ(l0.Plan().core_resident_slots, 34);
+  EXPECT_EQ(l1.Plan().core_resident_slots, 34);
+
+  uint64_t evicted = 0;
+  bool has_elastic = false;
+  ASSERT_TRUE(controller.TrySetSessionElasticReclaimBytes(20 * kDeviceSlotBytes, evicted, false, &has_elastic).IsOK());
+  EXPECT_TRUE(has_elastic);
+  EXPECT_EQ(evicted, 20 * kDeviceSlotBytes);
+  EXPECT_EQ(l0.CurrentElasticEvictedBytes(), 10 * kDeviceSlotBytes);
+  EXPECT_EQ(l1.CurrentElasticEvictedBytes(), 10 * kDeviceSlotBytes);
+
+  ASSERT_TRUE(controller.TrySetSessionElasticReclaimBytes(0, evicted).IsOK());
+  EXPECT_EQ(evicted, 0u);
+  EXPECT_EQ(l0.CurrentElasticEvictedBytes(), 0u);
+  EXPECT_EQ(l1.CurrentElasticEvictedBytes(), 0u);
+}
+
+TEST(QMoEOffloadAdmissionTest, ElasticVictimOrderRespectsSharedLayersFormatPriorityAndReverseOrderTies) {
+  constexpr int32_t kExperts = 16;
+  const uint64_t kFullNodeBytes = kFixedTableBytes + kExperts * kDeviceSlotBytes;
+  const std::vector<uint8_t> sentinel_shared_bank(static_cast<size_t>(kExperts) * 256, 0x5Au);
+
+  auto configure_nodes = [&](MockOffloadNode& shared_prim,
+                             MockOffloadNode& shared_foll,
+                             MockOffloadNode& hi_prio,
+                             MockOffloadNode& tie_early,
+                             MockOffloadNode& tie_late,
+                             QMoESessionController& controller,
+                             const MoeOffloadSessionPolicy& policy) {
+    for (MockOffloadNode* n : {&shared_prim, &shared_foll, &hi_prio, &tie_early, &tie_late}) {
+      n->Descriptor().op_type = "QMoE";
+    }
+    moe_offload::MoeExpertBankSlice bank;
+    bank.kind = moe_offload::ExpertBankKind::kFc1Weights;
+    bank.bytes_per_expert = 256;
+    bank.host_data = sentinel_shared_bank.data();
+    bank.total_bytes = sentinel_shared_bank.size();
+    shared_prim.Descriptor().banks[static_cast<size_t>(moe_offload::ExpertBankKind::kFc1Weights)] = bank;
+    shared_foll.Descriptor().banks[static_cast<size_t>(moe_offload::ExpertBankKind::kFc1Weights)] = bank;
+
+    int32_t i0 = 0, i1 = 1, i2 = 2, i3 = 3, i4 = 4;
+    controller.RegisterMoeOffloadNode(&shared_prim, policy, i0);
+    controller.RegisterMoeOffloadNode(&shared_foll, policy, i1);
+    controller.RegisterMoeOffloadNode(&hi_prio, policy, i2);
+    controller.RegisterMoeOffloadNode(&tie_early, policy, i3);
+    controller.RegisterMoeOffloadNode(&tie_late, policy, i4);
+    controller.SetNodeFormatPriority(&shared_prim, 0);
+    controller.SetNodeFormatPriority(&hi_prio, 20);
+    controller.SetNodeFormatPriority(&tie_early, 5);
+    controller.SetNodeFormatPriority(&tie_late, 5);
+  };
+
+  // 4 unique primary slabs (shared_prim, hi_prio, tie_early, tie_late), each 16/16 with 12 shrinkable QMoE slots.
+  // Reclaiming 30 slots must drain tie_late (12) -> tie_early (12) -> hi_prio (6) while leaving shared_prim 16/16.
+  {
+    MockOffloadNode shared_prim(0, kExperts), shared_foll(1, kExperts), hi_prio(2, kExperts),
+        tie_early(3, kExperts), tie_late(4, kExperts);
+    MoeOffloadSessionPolicy policy = StaticPolicy(4 * kFullNodeBytes);
+    policy.elastic_reclaim_bytes = 30 * kDeviceSlotBytes;
+    QMoESessionController controller(/*device_id=*/0);
+    configure_nodes(shared_prim, shared_foll, hi_prio, tie_early, tie_late, controller, policy);
+    QMoESessionController::SessionPlanReport report;
+    ASSERT_TRUE(controller.PlanAndAdmitSession(report).IsOK());
+
+    EXPECT_EQ(tie_late.Plan().core_resident_slots, 4);
+    EXPECT_EQ(tie_early.Plan().core_resident_slots, 4);
+    EXPECT_EQ(hi_prio.Plan().core_resident_slots, 10);
+    EXPECT_EQ(shared_prim.Plan().core_resident_slots, 16);
+    EXPECT_EQ(shared_foll.Plan().core_resident_slots, 16);
+
+    // Verify identical victim order at runtime: reclaiming 15 slots drains tie_late (12) + tie_early (3),
+    // leaving hi_prio and shared_prim untouched.
+    uint64_t evicted = 0;
+    ASSERT_TRUE(controller.TrySetSessionElasticReclaimBytes(15 * kDeviceSlotBytes, evicted).IsOK());
+    EXPECT_EQ(evicted, 15 * kDeviceSlotBytes);
+    EXPECT_EQ(tie_late.CurrentElasticEvictedBytes(), 12 * kDeviceSlotBytes);
+    EXPECT_EQ(tie_early.CurrentElasticEvictedBytes(), 3 * kDeviceSlotBytes);
+    EXPECT_EQ(hi_prio.CurrentElasticEvictedBytes(), 0u);
+    EXPECT_EQ(hi_prio.EvictCalls(), 0);
+    EXPECT_EQ(shared_prim.CurrentElasticEvictedBytes(), 0u);
+  }
+}
+
+TEST(QMoEOffloadAdmissionTest, RuntimeElasticReclaimStopsAtTargetContinuesOnPartialNodeAndRestoresZero) {
+  constexpr int32_t kExperts = 16;
+  const uint64_t kFullNodeBytes = kFixedTableBytes + kExperts * kDeviceSlotBytes;
+
+  MockOffloadNode l0(0, kExperts), l1(1, kExperts), l2(2, kExperts);
+  l0.Descriptor().op_type = "QMoE";
+  l1.Descriptor().op_type = "QMoE";
+  l2.Descriptor().op_type = "QMoE";
+  MoeOffloadSessionPolicy policy = StaticPolicy(3 * kFullNodeBytes);
+  policy.elastic_reclaim_bytes = 36 * kDeviceSlotBytes;  // 12 elastic slots (1200B) on each of the 3 layers
+
+  QMoESessionController controller(/*device_id=*/0);
+  int32_t i0 = 0, i1 = 1, i2 = 2;
+  controller.RegisterMoeOffloadNode(&l0, policy, i0);
+  controller.RegisterMoeOffloadNode(&l1, policy, i1);
+  controller.RegisterMoeOffloadNode(&l2, policy, i2);
+  QMoESessionController::SessionPlanReport report;
+  ASSERT_TRUE(controller.PlanAndAdmitSession(report).IsOK());
+  ASSERT_EQ(l0.Plan().core_resident_slots, 4);
+  ASSERT_EQ(l1.Plan().core_resident_slots, 4);
+  ASSERT_EQ(l2.Plan().core_resident_slots, 4);
+
+  // 1) Target 800B (< 1200B single slab): l2 satisfies the request alone; l1 and l0 are never called.
+  uint64_t evicted = 0;
+  ASSERT_TRUE(controller.TrySetSessionElasticReclaimBytes(8 * kDeviceSlotBytes, evicted).IsOK());
+  EXPECT_EQ(evicted, 8 * kDeviceSlotBytes);
+  EXPECT_EQ(l2.EvictCalls(), 1);
+  EXPECT_EQ(l1.EvictCalls(), 0);
+  EXPECT_EQ(l0.EvictCalls(), 0);
+
+  // 2) Restore to 0B.
+  ASSERT_TRUE(controller.TrySetSessionElasticReclaimBytes(0, evicted).IsOK());
+  EXPECT_EQ(evicted, 0u);
+  EXPECT_EQ(l2.CurrentElasticEvictedBytes(), 0u);
+
+  // 3) Cap l2 to free at most 500B (less than requested 1400B): controller continues to l1 for the remaining 900B
+  //    and still stops before touching l0.
+  l0.ResetElasticCallCounts();
+  l1.ResetElasticCallCounts();
+  l2.ResetElasticCallCounts();
+  l2.SetRuntimeEvictCapBytes(5 * kDeviceSlotBytes);
+  ASSERT_TRUE(controller.TrySetSessionElasticReclaimBytes(14 * kDeviceSlotBytes, evicted).IsOK());
+  EXPECT_EQ(evicted, 14 * kDeviceSlotBytes);
+  EXPECT_EQ(l2.CurrentElasticEvictedBytes(), 5 * kDeviceSlotBytes);
+  EXPECT_EQ(l1.CurrentElasticEvictedBytes(), 9 * kDeviceSlotBytes);
+  EXPECT_EQ(l0.CurrentElasticEvictedBytes(), 0u);
+  EXPECT_EQ(l0.EvictCalls(), 0);
+
+  // 4) Target 0 restores all elastic memory.
+  ASSERT_TRUE(controller.TrySetSessionElasticReclaimBytes(0, evicted).IsOK());
+  EXPECT_EQ(evicted, 0u);
+  EXPECT_EQ(l2.CurrentElasticEvictedBytes(), 0u);
+  EXPECT_EQ(l1.CurrentElasticEvictedBytes(), 0u);
+}
 
 }  // namespace test
 }  // namespace cuda

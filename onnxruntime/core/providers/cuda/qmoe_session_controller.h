@@ -706,6 +706,7 @@ class QMoESessionController {
       std::vector<onnxruntime::moe_offload::IMoeOffloadNode*> nodes;
       std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, int32_t> fmt_priorities;
       std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, uint32_t> visit_counts_map;
+      std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, bool> whole_drain_map;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         if (from_run_controls) {
@@ -725,6 +726,7 @@ class QMoESessionController {
         nodes = moe_nodes_;
         fmt_priorities = node_format_priority_;
         visit_counts_map = node_visit_count_;
+        whole_drain_map = node_whole_layer_drain_;
       }
 
       auto release_reclaim = [this](bool* active) noexcept {
@@ -784,17 +786,56 @@ class QMoESessionController {
         }
       }
 
-      // Drain MoEPacked whole slabs in priority order first so maximum layers stay on pure-GPU fast path, then
-      // balance eviction across any remaining QMoE elastic slabs.
-      std::vector<onnxruntime::moe_offload::IMoeOffloadNode*> packed_evict_order;
-      packed_evict_order.reserve(nodes.size());
+      auto uses_whole_layer_drain = [&](const onnxruntime::moe_offload::IMoeOffloadNode* node) -> bool {
+        if (!node) return false;
+        const auto it = whole_drain_map.find(node);
+        if (it != whole_drain_map.end()) return it->second;
+        return node->GetSourceDescriptor().op_type == "MoEPacked";
+      };
+
+      // First, balance eviction evenly across already-partial QMoE nodes that own an elastic VMM slab so no partial
+      // QMoE layer is greedily drained down to 4 experts while another stays at full partial residency, and intact
+      // 128/128 pure-GPU slabs are not broken when already-partial layers suffice.
+      std::vector<onnxruntime::moe_offload::IMoeOffloadNode*> balanced_nodes;
+      balanced_nodes.reserve(nodes.size());
       for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
-        if (*it && (*it)->GetSourceDescriptor().op_type == "MoEPacked") {
-          packed_evict_order.push_back(*it);
+        if (*it && !uses_whole_layer_drain(*it) && (*it)->HasElasticSlab()) {
+          balanced_nodes.push_back(*it);
         }
       }
-      if (!packed_evict_order.empty() && current < target_reclaim_bytes) {
-        std::stable_sort(packed_evict_order.begin(), packed_evict_order.end(),
+      while (!balanced_nodes.empty() && current < target_reclaim_bytes) {
+        const uint64_t rem = target_reclaim_bytes - current;
+        const uint64_t n_bal = static_cast<uint64_t>(balanced_nodes.size());
+        const uint64_t fair_share = (rem + n_bal - 1) / n_bal;
+        bool made_progress = false;
+        for (auto* node : balanced_nodes) {
+          if (current >= target_reclaim_bytes) break;
+          const uint64_t slot_step = std::max<uint64_t>(1, node->GetBackendCapabilities().gpu_slot_bytes);
+          const uint64_t step_for_node = std::max<uint64_t>(slot_step, fair_share);
+          const size_t want = static_cast<size_t>(std::min<uint64_t>(target_reclaim_bytes - current, step_for_node));
+          size_t freed = 0;
+          common::Status st = node->TryEvictElasticBytes(want, freed);
+          if (!st.IsOK() && first_err.IsOK()) first_err = st;
+          if (freed > 0) {
+            current += freed;
+            made_progress = true;
+          }
+        }
+        if (!made_progress) break;
+      }
+
+      // Next, drain whole-slab candidates (MoEPacked nodes and initially-fully-resident QMoE slabs) in
+      // (visit_count ASC, format_priority ASC, reverse-layer) order so the maximum number of layers remain on
+      // zero-doorbell, zero-H2D-streaming pure-GPU fast paths.
+      std::vector<onnxruntime::moe_offload::IMoeOffloadNode*> whole_evict_order;
+      whole_evict_order.reserve(nodes.size());
+      for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+        if (*it && uses_whole_layer_drain(*it)) {
+          whole_evict_order.push_back(*it);
+        }
+      }
+      if (!whole_evict_order.empty() && current < target_reclaim_bytes) {
+        std::stable_sort(whole_evict_order.begin(), whole_evict_order.end(),
                          [&](const auto* a, const auto* b) {
                            const auto va_it = visit_counts_map.find(a);
                            const auto vb_it = visit_counts_map.find(b);
@@ -807,7 +848,7 @@ class QMoESessionController {
                            const int32_t pb = (itb != fmt_priorities.end()) ? itb->second : 0;
                            return pa < pb;
                          });
-        for (auto* node : packed_evict_order) {
+        for (auto* node : whole_evict_order) {
           if (current >= target_reclaim_bytes) break;
           const size_t want = static_cast<size_t>(target_reclaim_bytes - current);
           size_t freed = 0;
@@ -817,27 +858,6 @@ class QMoESessionController {
             current += freed;
           }
         }
-      }
-
-      // Balance eviction evenly across QMoE nodes that own an elastic VMM slab so no outer layer is drained down
-      // to 4 experts and starved into heavy DDR5 cold-expert bandwidth.
-      while (current < target_reclaim_bytes) {
-        const uint64_t rem = target_reclaim_bytes - current;
-        const size_t step_per_node = std::max<size_t>(16ULL << 20, static_cast<size_t>((rem + 11) / 12));
-        bool made_progress = false;
-        for (auto it = nodes.rbegin(); it != nodes.rend() && current < target_reclaim_bytes; ++it) {
-          auto* node = *it;
-          if (!node || node->GetSourceDescriptor().op_type == "MoEPacked") continue;
-          const size_t want = static_cast<size_t>(std::min<uint64_t>(target_reclaim_bytes - current, step_per_node));
-          size_t freed = 0;
-          common::Status st = node->TryEvictElasticBytes(want, freed);
-          if (!st.IsOK() && first_err.IsOK()) first_err = st;
-          if (freed > 0) {
-            current += freed;
-            made_progress = true;
-          }
-        }
-        if (!made_progress) break;
       }
       out_evicted_bytes = sum_evicted();
       return first_err;
@@ -1120,6 +1140,7 @@ class QMoESessionController {
     state_cv_.wait(lock, [this]() { return !reclaim_in_progress_; });
     node_format_priority_.erase(node);
     node_visit_count_.erase(node);
+    node_whole_layer_drain_.erase(node);
     moe_nodes_.erase(std::remove(moe_nodes_.begin(), moe_nodes_.end(), node), moe_nodes_.end());
   }
 
@@ -2064,6 +2085,21 @@ class QMoESessionController {
       }
     }
 
+    std::vector<uint8_t> whole_layer_drain(num_layers, 0);
+    for (size_t i = 0; i < num_layers; ++i) {
+      if (primary_of[i] >= 0) continue;
+      const auto& desc = nodes[i]->GetSourceDescriptor();
+      if (desc.op_type == "MoEPacked" || resident_counts[i] >= desc.num_experts) {
+        whole_layer_drain[i] = 1;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (size_t i = 0; i < num_layers; ++i) {
+        node_whole_layer_drain_[nodes[i]] = (primary_of[i] < 0) && (whole_layer_drain[i] != 0);
+      }
+    }
+
     // Partition admitted `resident_counts` into Permanent Core `[0, core_counts[i])` and Elastic VMM Tail
     // `[core_counts[i], resident_counts[i])` across unique primary layers when `policy.elastic_reclaim_bytes > 0`.
     // Prefer single-visit outer layers (`!has_followers[idx]`) before multi-visit looped core layers (`has_followers[idx]`)
@@ -2080,13 +2116,16 @@ class QMoESessionController {
           const int32_t min_core = node_is_packed ? 0 : std::min<int32_t>(resident_counts[idx], 4);
           return core_counts[idx] > min_core && nodes[idx]->GetBackendCapabilities().gpu_slot_bytes > 0;
         };
+        // For already-partially-resident QMoE layers (which have no 128/128 pure-GPU fast path to preserve),
+        // shrink balanced across layers (peeling coldest profile-ranked tails first, then reverse round-robin)
+        // so no partial QMoE layer is greedily drained down to 4 experts.
         if (!global_ranked_pairs.empty()) {
           for (auto it = global_ranked_pairs.rbegin();
                it != global_ranked_pairs.rend() && planned_elastic_bytes < policy.elastic_reclaim_bytes; ++it) {
             auto lit = layer_to_idx.find(it->first);
             if (lit == layer_to_idx.end()) continue;
             const size_t idx = (primary_of[lit->second] >= 0) ? static_cast<size_t>(primary_of[lit->second]) : lit->second;
-            if (!can_shrink_core(idx)) continue;
+            if (whole_layer_drain[idx] || !can_shrink_core(idx)) continue;
             const int32_t tail_rank = core_counts[idx] - 1;
             if (static_cast<size_t>(tail_rank) < per_layer_ranked[idx].size() &&
                 per_layer_ranked[idx][static_cast<size_t>(tail_rank)] == it->second) {
@@ -2095,12 +2134,24 @@ class QMoESessionController {
             }
           }
         }
-        // Drain lowest-visit, lowest-format-priority outer slabs whole (core_counts -> min_core) before breaking
-        // additional 128/128 slabs so the maximum number of layers keep pure-GPU fast paths without VMM overhead.
+        bool partial_qmoe_progress = true;
+        while (planned_elastic_bytes < policy.elastic_reclaim_bytes && partial_qmoe_progress) {
+          partial_qmoe_progress = false;
+          for (size_t rev = 0; rev < num_layers && planned_elastic_bytes < policy.elastic_reclaim_bytes; ++rev) {
+            const size_t idx = num_layers - 1 - rev;
+            if (whole_layer_drain[idx] || !can_shrink_core(idx)) continue;
+            --core_counts[idx];
+            planned_elastic_bytes += nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
+            partial_qmoe_progress = true;
+          }
+        }
+        // For MoEPacked slabs and initially-fully-resident QMoE slabs, drain lowest-visit, lowest-format-priority
+        // slabs whole (core_counts -> min_core) before breaking additional 128/128 slabs so the maximum number of
+        // layers keep pure-GPU fast paths without VMM overhead.
         std::vector<size_t> shrink_order;
         for (size_t rev = 0; rev < num_layers; ++rev) {
           const size_t idx = num_layers - 1 - rev;
-          if (can_shrink_core(idx)) shrink_order.push_back(idx);
+          if (whole_layer_drain[idx] && can_shrink_core(idx)) shrink_order.push_back(idx);
         }
         std::stable_sort(shrink_order.begin(), shrink_order.end(), [&](size_t a, size_t b) {
           if (visit_counts[a] != visit_counts[b]) return visit_counts[a] < visit_counts[b];
@@ -2458,6 +2509,7 @@ class QMoESessionController {
   std::vector<onnxruntime::moe_offload::IMoeOffloadNode*> moe_nodes_;
   std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, int32_t> node_format_priority_;
   std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, uint32_t> node_visit_count_;
+  std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, bool> node_whole_layer_drain_;
 
   struct ActiveControllerEntry {
     QMoESessionController* ctrl{nullptr};
