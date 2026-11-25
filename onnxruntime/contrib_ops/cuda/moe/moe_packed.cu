@@ -777,8 +777,10 @@ __global__ __launch_bounds__(512) void BuildMoEPackedResidentTilesKernel(
     int num_experts,
     int* __restrict__ sorted_routes,
     MoEPackedTile* __restrict__ tiles,
-    int* __restrict__ d_num_tiles) {
+    int* __restrict__ d_num_tiles,
+    int* __restrict__ d_exp_counts) {
   __shared__ int s_counts[kMoEPackedMaxExperts];
+  __shared__ int s_exp_counts[kMoEPackedMaxExperts];
   __shared__ int s_cursor[kMoEPackedMaxExperts];
   __shared__ int s_warp_routes[16];
   __shared__ int s_warp_tiles[16];
@@ -788,18 +790,36 @@ __global__ __launch_bounds__(512) void BuildMoEPackedResidentTilesKernel(
   const int lane = tid & 31;
 
   s_counts[tid] = 0;
+  if (d_exp_counts != nullptr) {
+    s_exp_counts[tid] = 0;
+  }
   __syncthreads();
 
   for (int r = tid; r < total_routes; r += 512) {
     const int e = topk_indices[r];
     if (static_cast<unsigned int>(e) < static_cast<unsigned int>(num_experts)) {
-      const int slot = expert_to_slot[e];
-      if (static_cast<unsigned int>(slot) < static_cast<unsigned int>(active_slots)) {
-        atomicAdd(&s_counts[slot], 1);
+      if (d_exp_counts != nullptr) {
+        atomicAdd(&s_exp_counts[e], 1);
+      }
+      if (active_slots > 0 && expert_to_slot != nullptr) {
+        const int slot = expert_to_slot[e];
+        if (static_cast<unsigned int>(slot) < static_cast<unsigned int>(active_slots)) {
+          atomicAdd(&s_counts[slot], 1);
+        }
       }
     }
   }
   __syncthreads();
+
+  if (d_exp_counts != nullptr && tid < num_experts) {
+    d_exp_counts[tid] = s_exp_counts[tid];
+  }
+  if (active_slots <= 0 || expert_to_slot == nullptr) {
+    if (tid == 0) {
+      *d_num_tiles = 0;
+    }
+    return;
+  }
 
   const int c = (tid < active_slots) ? s_counts[tid] : 0;
   const int n_tiles = (c + kTileRoutes - 1) / kTileRoutes;
@@ -3571,13 +3591,14 @@ void LaunchMoEPackedFc2DecodeBf16TcDispatch(
     const MoEPackedTile* tiles,
     const int* d_num_tiles,
     const MoEPackedParams& params,
-    __nv_bfloat16* fc2_out) {
+    __nv_bfloat16* fc2_out,
+    const uint8_t* const* uva_down_ptrs = nullptr) {
   if ((params.inter_size % 384) == 0 && (params.inter_size % 512) != 0) {
     LaunchMoEPackedFc2DecodeBf16TcDispatchImpl<6>(
-        stream, grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+        stream, grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
   } else {
     LaunchMoEPackedFc2DecodeBf16TcDispatchImpl<8>(
-        stream, grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+        stream, grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out, uva_down_ptrs);
   }
 }
 
@@ -5755,24 +5776,28 @@ Status LaunchMoEPackedBuildResidentTilesCuda(
     int num_experts,
     int* d_sorted_routes,
     MoEPackedTile* d_tiles,
-    int* d_num_tiles) {
+    int* d_num_tiles,
+    int* d_exp_counts) {
   ORT_RETURN_IF_NOT(active_physical_slots <= kMoEPackedMaxExperts && num_experts <= kMoEPackedMaxExperts,
                     "MoEPacked resident tile builder exceeds kMoEPackedMaxExperts");
-  if (total_routes <= 0 || active_physical_slots <= 0) {
+  if (total_routes <= 0 || (active_physical_slots <= 0 && d_exp_counts == nullptr)) {
+    if (d_exp_counts != nullptr && num_experts > 0) {
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemsetAsync(d_exp_counts, 0, static_cast<size_t>(num_experts) * sizeof(int), stream)));
+    }
     return CUDA_CALL(cudaMemsetAsync(d_num_tiles, 0, sizeof(int), stream));
   }
   if (tile_cap == 64) {
     BuildMoEPackedResidentTilesKernel<64><<<1, 512, 0, stream>>>(
         d_topk_indices, d_expert_to_slot, active_physical_slots, total_routes, num_experts,
-        d_sorted_routes, d_tiles, d_num_tiles);
+        d_sorted_routes, d_tiles, d_num_tiles, d_exp_counts);
   } else if (tile_cap == 32) {
     BuildMoEPackedResidentTilesKernel<32><<<1, 512, 0, stream>>>(
         d_topk_indices, d_expert_to_slot, active_physical_slots, total_routes, num_experts,
-        d_sorted_routes, d_tiles, d_num_tiles);
+        d_sorted_routes, d_tiles, d_num_tiles, d_exp_counts);
   } else {
     BuildMoEPackedResidentTilesKernel<8><<<1, 512, 0, stream>>>(
         d_topk_indices, d_expert_to_slot, active_physical_slots, total_routes, num_experts,
-        d_sorted_routes, d_tiles, d_num_tiles);
+        d_sorted_routes, d_tiles, d_num_tiles, d_exp_counts);
   }
   return CUDA_CALL(cudaGetLastError());
 }

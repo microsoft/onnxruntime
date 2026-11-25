@@ -184,7 +184,8 @@ Status LaunchMoEPackedBuildResidentTilesCuda(
     int num_experts,
     int* d_sorted_routes,
     MoEPackedTile* d_tiles,
-    int* d_num_tiles);
+    int* d_num_tiles,
+    int* d_exp_counts = nullptr);
 
 Status LaunchMoEPackedBuildWaveTilesCuda(
     cudaStream_t stream,

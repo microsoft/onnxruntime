@@ -25,6 +25,7 @@
 #include "test/common/cuda_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
+#include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/test_environment.h"
 
 #if defined(USE_CUDA) && !defined(USE_CUDA_MINIMAL)
@@ -1490,6 +1491,149 @@ TEST(MoEPackedRoutingTest, AlignedAndUnalignedIqPrefillDecodersMatchCpuReference
     RunIqSwigluPrefillCase(fmt.ggml_type, fmt.block_bytes, /*rows=*/1040, /*experts=*/8,
                            /*topk=*/2, /*partial_offload=*/true, /*unaligned_weights=*/false, offload_out);
     ASSERT_FALSE(offload_out.empty());
+  }
+}
+
+TEST(MoEPackedRoutingTest, AsyncWavePrefillDemandFilteredStagingAndExactHitCounters) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "Requires CUDA SM80+";
+  constexpr int kRows = 1040;
+  constexpr int kExperts = 8;
+  constexpr int kTopK = 2;
+  constexpr int kHidden = 256;
+  constexpr int kInter = 256;
+  constexpr int kGgmlType = 23;     // IQ4_XS
+  constexpr int kBlockBytes = 136;
+
+  std::mt19937 rng(77123u);
+  auto fill_bank = [&](int out_rows) {
+    std::vector<uint8_t> bank(static_cast<size_t>(kExperts) * out_rows * kBlockBytes);
+    for (auto& b : bank) b = static_cast<uint8_t>(rng());
+    for (size_t blk = 0; blk < bank.size(); blk += kBlockBytes) {
+      const MLFloat16 scale(static_cast<float>(128 + (rng() % 512)) / 16777216.f);
+      bank[blk + 0] = static_cast<uint8_t>(scale.val);
+      bank[blk + 1] = static_cast<uint8_t>(scale.val >> 8);
+    }
+    return bank;
+  };
+  const auto gate = fill_bank(kInter);
+  const auto up = fill_bank(kInter);
+  const auto down = fill_bank(kHidden);
+
+  std::vector<BFloat16> input(static_cast<size_t>(kRows) * kHidden);
+  for (auto& v : input) v = BFloat16(static_cast<float>(static_cast<int>(rng() % 129) - 64) / 64.f);
+
+  std::vector<float> gate_f(static_cast<size_t>(kExperts) * kInter * kHidden);
+  std::vector<float> up_f(static_cast<size_t>(kExperts) * kInter * kHidden);
+  std::vector<float> down_f(static_cast<size_t>(kExperts) * kHidden * kInter);
+  for (int r = 0; r < kExperts * kInter; ++r) {
+    ASSERT_TRUE(contrib::gguf_quant::DequantizeGgufRowCpu(
+        gate.data() + static_cast<size_t>(r) * kBlockBytes, kGgmlType, kHidden, gate_f.data() + static_cast<size_t>(r) * kHidden));
+    ASSERT_TRUE(contrib::gguf_quant::DequantizeGgufRowCpu(
+        up.data() + static_cast<size_t>(r) * kBlockBytes, kGgmlType, kHidden, up_f.data() + static_cast<size_t>(r) * kHidden));
+  }
+  for (int r = 0; r < kExperts * kHidden; ++r) {
+    ASSERT_TRUE(contrib::gguf_quant::DequantizeGgufRowCpu(
+        down.data() + static_cast<size_t>(r) * kBlockBytes, kGgmlType, kInter, down_f.data() + static_cast<size_t>(r) * kInter));
+  }
+  for (auto& v : gate_f) v = BFloat16(v).ToFloat();
+  for (auto& v : up_f) v = BFloat16(v).ToFloat();
+  for (auto& v : down_f) v = BFloat16(v).ToFloat();
+
+  const float s0 = BFloat16(2.0f).ToFloat();
+  const float s1 = BFloat16(1.0f).ToFloat();
+  const float p1 = std::exp(s1 - s0);
+  const float w0 = 1.0f / (1.0f + p1);
+  const float w1 = p1 / (1.0f + p1);
+
+  ScopedEnvironmentVariables scoped_env{EnvVarMap{{"ORT_QMOE_SHARED_RESIDENT_LOG", "1"}}};
+
+  // Admit exactly 4 of 8 experts (experts 0..3 resident; experts 4..7 cold).
+  for (bool route_cold_only : {false, true}) {
+    SCOPED_TRACE(route_cold_only ? "cold_only" : "resident_only");
+    std::vector<BFloat16> logits(static_cast<size_t>(kRows) * kExperts, BFloat16(-64.0f));
+    std::vector<BFloat16> expected(static_cast<size_t>(kRows) * kHidden);
+    std::vector<float> act(kInter), mixed(kHidden);
+
+    for (int row = 0; row < kRows; ++row) {
+      std::fill(mixed.begin(), mixed.end(), 0.f);
+      for (int rank = 0; rank < kTopK; ++rank) {
+        const int expert = route_cold_only ? (4 + rank) : rank;
+        logits[static_cast<size_t>(row) * kExperts + expert] = BFloat16(rank == 0 ? 2.0f : 1.0f);
+        const float rw = (rank == 0) ? w0 : w1;
+        for (int ch = 0; ch < kInter; ++ch) {
+          const float* gw = gate_f.data() + static_cast<size_t>(expert * kInter + ch) * kHidden;
+          const float* uw = up_f.data() + static_cast<size_t>(expert * kInter + ch) * kHidden;
+          double gsum = 0.0, usum = 0.0;
+          for (int k = 0; k < kHidden; ++k) {
+            const double xv = static_cast<double>(input[static_cast<size_t>(row) * kHidden + k].ToFloat());
+            gsum += xv * gw[k];
+            usum += xv * uw[k];
+          }
+          const float gv = BFloat16(static_cast<float>(gsum)).ToFloat();
+          const float uv = BFloat16(static_cast<float>(usum)).ToFloat();
+          act[ch] = BFloat16((gv / (1.0f + std::exp(-gv))) * uv).ToFloat();
+        }
+        for (int col = 0; col < kHidden; ++col) {
+          const float* dw = down_f.data() + static_cast<size_t>(expert * kHidden + col) * kInter;
+          double dsum = 0.0;
+          for (int k = 0; k < kInter; ++k) dsum += static_cast<double>(act[k]) * dw[k];
+          mixed[col] = std::fma(rw, BFloat16(static_cast<float>(dsum)).ToFloat(), mixed[col]);
+        }
+      }
+      for (int col = 0; col < kHidden; ++col) {
+        expected[static_cast<size_t>(row) * kHidden + col] = BFloat16(mixed[col]);
+      }
+    }
+
+    testing::internal::CaptureStderr();
+    {
+      OpTester test("MoEPacked", 1, kMSDomain);
+      test.AddAttribute("k", int64_t{kTopK});
+      test.AddAttribute("activation_type", std::string("swiglu"));
+      test.AddAttribute("normalize_routing_weights", int64_t{1});
+      test.AddAttribute("gate_type", int64_t{kGgmlType});
+      test.AddAttribute("up_type", int64_t{kGgmlType});
+      test.AddAttribute("down_type", int64_t{kGgmlType});
+      test.AddInput<BFloat16>("input", {kRows, kHidden}, input);
+      test.AddInput<BFloat16>("router_probs", {kRows, kExperts}, logits);
+      test.AddInput<uint8_t>("gate", {kExperts, kInter, kBlockBytes}, gate, true);
+      test.AddInput<uint8_t>("up", {kExperts, kInter, kBlockBytes}, up, true);
+      test.AddInput<uint8_t>("down", {kExperts, kHidden, kBlockBytes}, down, true);
+      test.AddOutput<BFloat16>("output", {kRows, kHidden}, expected);
+      test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+        ASSERT_EQ(fetches.size(), 1u);
+        const auto actual = fetches[0].Get<Tensor>().DataAsSpan<BFloat16>();
+        ASSERT_EQ(actual.size(), expected.size());
+        VerifyBf16SwigluParity(actual.data(), expected);
+      });
+
+      SessionOptions so;
+      const uint64_t slot_bytes = static_cast<uint64_t>(3 * kInter * kBlockBytes);
+      const uint64_t budget_for_four_experts = 4096ULL + 4ULL * slot_bytes;
+      ASSERT_TRUE(so.config_options.AddConfigEntry("session.moe.offload.mode", "required").IsOK());
+      ASSERT_TRUE(so.config_options.AddConfigEntry("session.moe.offload.placement", "static").IsOK());
+      ASSERT_TRUE(so.config_options
+                      .AddConfigEntry("session.moe.offload.device_expert_bytes",
+                                      std::to_string(budget_for_four_experts).c_str())
+                      .IsOK());
+      std::vector<std::unique_ptr<IExecutionProvider>> providers;
+      providers.push_back(DefaultCudaExecutionProvider());
+      test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+      ASSERT_FALSE(test.GetFetches().empty());
+    }
+    const std::string log = testing::internal::GetCapturedStderr();
+    if (!route_cold_only) {
+      // [21.2] & [21.3]: 2080 routes all hitting resident experts must stage 0 cold experts, 0 waves, and record 100% hits.
+      EXPECT_NE(log.find("resident_phase layer=0 phase=0 hit_routes=2080 routes=2080"), std::string::npos) << log;
+      EXPECT_NE(log.find("QMoEOffload stream layer=0 tiles=1 experts=0 routes=0 cpu_routes=0 waves=0"), std::string::npos)
+          << log;
+    } else {
+      // [21.2] & [21.3]: 2080 routes hitting only 2 of 4 cold experts must stage only 2 cold experts (not all 4)
+      // and record 0 resident hits (not a 50% uniform estimate) + 2080 stream routes.
+      EXPECT_NE(log.find("resident_phase layer=0 phase=0 hit_routes=0 routes=2080"), std::string::npos) << log;
+      EXPECT_NE(log.find("QMoEOffload stream layer=0 tiles=1 experts=2 routes=2080 cpu_routes=0 waves=1"), std::string::npos)
+          << log;
+    }
   }
 }
 
