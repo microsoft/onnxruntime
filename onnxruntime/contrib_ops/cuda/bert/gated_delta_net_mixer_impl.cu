@@ -1,0 +1,595 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// GatedDeltaNetMixer for a speculative decoding verify window: the causal convolution, the gated delta rule and the
+// gated RMS normalization of a Gated DeltaNet layer in one kernel (sm_90+; older GPUs run the unfused composition).
+//
+// A thread block cluster of two CTAs owns a value head of one sequence. Each CTA convolves the query and key
+// channels of the head's key head and its own 64 value channels, rounded to T as CausalConvWithState does,
+// normalizes query and key and runs the recurrence with the arithmetic of the staged decode kernel of GatedDeltaNet:
+// eight lanes carry a value column with its state in registers, and each group of eight lanes carries two columns,
+// which share the loads of the key and query. The CTAs write the rounded output rows into each other's shared memory,
+// and a warp then normalizes a row of the head with the arithmetic of GatedRMSNormWarp128Kernel.
+//
+// Any input, including the recurrent state and the convolution history, may be written by the previous kernel, so
+// the kernel waits (griddepcontrol.wait) before its first global load. It then triggers its dependents at once: the
+// output projection loads its weights while this kernel runs.
+
+#include "contrib_ops/cuda/bert/gated_delta_net_mixer_impl.h"
+
+#include <cooperative_groups.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
+#include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
+#include "core/providers/cuda/cu_inc/cuda_type_helper.cuh"
+#include "core/providers/cuda/cuda_common.h"
+
+namespace onnxruntime {
+namespace contrib {
+namespace cuda {
+namespace gated_delta_net_mixer {
+
+namespace {
+
+namespace cg = cooperative_groups;
+namespace gdn = gated_delta_net;
+
+constexpr int kGroups = 2;                       // CTAs per value head: the cluster size
+constexpr int kGroupCols = kHeadSize / kGroups;  // value columns per CTA
+constexpr int kLanesPerCol = 8;                  // lanes that share a value column in the recurrence
+constexpr int kColGroups = 32 / kLanesPerCol;    // lane groups per warp
+constexpr int kColsPerGroup = 2;                 // columns a lane group carries (they share the key and query)
+constexpr int kRecurrenceWarps = kGroupCols / (kColGroups * kColsPerGroup);
+constexpr int kConvChannels = 2 * kHeadSize + kGroupCols;  // query, key and this CTA's value channels
+constexpr int kGateThread0 = kConvChannels;                // the threads after the channels compute a token's gates
+constexpr int kWarps = (kConvChannels + kMaxTokens + 31) / 32 > kRecurrenceWarps
+                           ? (kConvChannels + kMaxTokens + 31) / 32
+                           : kRecurrenceWarps;
+constexpr int kThreads = kWarps * 32;
+constexpr int kRegs = kHeadSize / 32;                            // query/key elements per lane in the normalization
+constexpr int kNormRows = (kMaxTokens + kGroups - 1) / kGroups;  // output rows each CTA normalizes
+static_assert(kWarps >= kMaxTokens && kWarps >= kRecurrenceWarps && kWarps >= kNormRows,
+              "a warp per token, per recurrence column block and per output row");
+
+__device__ __forceinline__ float WarpReduce(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+  return v;
+}
+
+// SigmoidFloat of linear_attention_gates_impl.cu, which keeps the exponent argument non-positive. Both sides are
+// computed and selected, so the lanes of a warp do not diverge on the sign.
+__device__ __forceinline__ float SigmoidFloat(float x) {
+  const float positive = 1.0f / (1.0f + expf(-x));
+  const float e = expf(x);
+  const float negative = e / (1.0f + e);
+  return x > 0.0f ? positive : negative;
+}
+
+template <typename T>
+__device__ __forceinline__ void Unpack4(uint2 u, float (&v)[4]) {
+  const uint16_t b0 = static_cast<uint16_t>(u.x & 0xffffu);
+  const uint16_t b1 = static_cast<uint16_t>(u.x >> 16);
+  const uint16_t b2 = static_cast<uint16_t>(u.y & 0xffffu);
+  const uint16_t b3 = static_cast<uint16_t>(u.y >> 16);
+  v[0] = to_float(*reinterpret_cast<const T*>(&b0));
+  v[1] = to_float(*reinterpret_cast<const T*>(&b1));
+  v[2] = to_float(*reinterpret_cast<const T*>(&b2));
+  v[3] = to_float(*reinterpret_cast<const T*>(&b3));
+}
+
+template <typename T>
+__device__ __forceinline__ uint2 Pack4(const float (&v)[4]) {
+  const T t0 = from_float<T>(v[0]);
+  const T t1 = from_float<T>(v[1]);
+  const T t2 = from_float<T>(v[2]);
+  const T t3 = from_float<T>(v[3]);
+  uint2 u;
+  u.x = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&t0)) |
+        (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&t1)) << 16);
+  u.y = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&t2)) |
+        (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&t3)) << 16);
+  return u;
+}
+
+// One warp normalizes one 128-wide row: lane l owns elements 4l..4l+3. This is the arithmetic of
+// GatedRMSNormWarp128Kernel.
+template <typename T, bool kSilu>
+__device__ __forceinline__ uint2 GatedNormRow(uint2 xv2, uint2 gv2, uint2 sv2, float epsilon) {
+  float xv[4], gv[4], sv[4];
+  Unpack4<T>(xv2, xv);
+  Unpack4<T>(gv2, gv);
+  Unpack4<T>(sv2, sv);
+  float sum_sq = (xv[0] * xv[0] + xv[1] * xv[1]) + (xv[2] * xv[2] + xv[3] * xv[3]);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+  }
+  const float inv_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + epsilon);
+  float yv[4];
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    const float z = gv[m];
+    const float normalized = xv[m] * inv_rms * sv[m];
+    const float activated_gate = kSilu ? (z * SigmoidFloat(z)) : SigmoidFloat(z);
+    yv[m] = normalized * activated_gate;
+  }
+  return Pack4<T>(yv);
+}
+
+__device__ __forceinline__ int OutputHead(int hv, int num_heads_qk, int group_size, bool transpose) {
+  if (!transpose) return hv;
+  const int hk = hv / group_size;
+  return (hv - hk * group_size) * num_heads_qk + hk;
+}
+
+template <typename T>
+__device__ __forceinline__ uint2 LoadU2(const T* p) {
+  return *reinterpret_cast<const uint2*>(p);
+}
+
+// Convolution of one channel: the CausalConvWithState projection kernel's arithmetic for a 4-tap kernel.
+struct ConvChannel {
+  float w[kKernelSize];
+  float bias;
+  float last[kKernelSize - 1];  // the channel's last kernel_size - 1 history entries, oldest first
+};
+
+template <typename T>
+__device__ __forceinline__ void LoadConvChannel(const Params<T>& p, int b, int conv_channels, int ch, ConvChannel& c) {
+#pragma unroll
+  for (int tap = 0; tap < kKernelSize; ++tap) c.w[tap] = to_float(p.conv_weight[static_cast<int64_t>(ch) * kKernelSize + tap]);
+  c.bias = p.conv_bias == nullptr ? 0.0f : to_float(p.conv_bias[ch]);
+  const T* past = p.past_conv + (static_cast<int64_t>(b) * conv_channels + ch) * p.state_length +
+                  (p.state_length - (kKernelSize - 1));
+#pragma unroll
+  for (int i = 0; i < kKernelSize - 1; ++i) c.last[i] = to_float(past[i]);
+}
+
+// Output of position t, reading the channel's inputs x[0..t] (x[s] for s < 0 come from the history).
+template <typename T>
+__device__ __forceinline__ float ConvAt(const ConvChannel& c, const float (&x)[kMaxTokens], int t) {
+  float sum = c.bias;
+#pragma unroll
+  for (int tap = 0; tap < kKernelSize; ++tap) {
+    const int source = t - (kKernelSize - 1) + tap;
+    sum += (source >= 0 ? x[source >= 0 ? source : 0] : c.last[source < 0 ? kKernelSize - 1 + source : 0]) * c.w[tap];
+  }
+  sum = sum / (1.0f + expf(-sum));
+  return to_float(from_float<T>(sum));
+}
+
+// Writes the channel's present state, which ends with its last state_length inputs, and its compact state update.
+template <typename T>
+__device__ __forceinline__ void StoreConvState(const Params<T>& p, int b, int conv_channels, int ch,
+                                               const T (&x_raw)[kMaxTokens]) {
+  const int64_t row = (static_cast<int64_t>(b) * conv_channels + ch) * p.state_length;
+  T* present = p.present_conv + row;
+  // Input s lands at position s + state_length - seq_len; the positions before the first input keep history.
+  const int shift = p.state_length - p.seq_len;
+#pragma unroll
+  for (int s = 0; s < kMaxTokens; ++s) {
+    if (s < p.seq_len && s + shift >= 0) present[s + shift] = x_raw[s];
+  }
+  for (int pos = 0; pos < shift; ++pos) present[pos] = p.past_conv[row + p.seq_len + pos];
+  if (p.conv_update != nullptr) {
+#pragma unroll
+    for (int t = 0; t < kMaxTokens; ++t) {
+      if (t < p.capacity) {
+        p.conv_update[(static_cast<int64_t>(b) * p.capacity + t) * conv_channels + ch] =
+            t < p.seq_len ? x_raw[t] : from_float<T>(0.0f);
+      }
+    }
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ float* UpdateDecay(const Params<T>& p, int b, int t, int hv) {
+  const int64_t row = static_cast<int64_t>(p.capacity) *
+                      (p.num_heads_v + (p.num_heads_qk + p.num_heads_v) * static_cast<int64_t>(kHeadSize));
+  return p.state_update + b * row + static_cast<int64_t>(t) * p.num_heads_v + hv;
+}
+
+template <typename T>
+__device__ __forceinline__ float* UpdateKey(const Params<T>& p, int b, int t, int hk) {
+  const int64_t row = static_cast<int64_t>(p.capacity) *
+                      (p.num_heads_v + (p.num_heads_qk + p.num_heads_v) * static_cast<int64_t>(kHeadSize));
+  return p.state_update + b * row + static_cast<int64_t>(p.capacity) * p.num_heads_v +
+         (static_cast<int64_t>(t) * p.num_heads_qk + hk) * kHeadSize;
+}
+
+template <typename T>
+__device__ __forceinline__ float* UpdateDelta(const Params<T>& p, int b, int t, int hv) {
+  const int64_t row = static_cast<int64_t>(p.capacity) *
+                      (p.num_heads_v + (p.num_heads_qk + p.num_heads_v) * static_cast<int64_t>(kHeadSize));
+  return p.state_update + b * row +
+         static_cast<int64_t>(p.capacity) * (p.num_heads_v + static_cast<int64_t>(p.num_heads_qk) * kHeadSize) +
+         (static_cast<int64_t>(t) * p.num_heads_v + hv) * kHeadSize;
+}
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+// Split cluster barrier: arrive makes this thread's prior shared memory writes visible to the threads of the cluster
+// that wait on the barrier afterwards.
+__device__ __forceinline__ void ClusterArrive() { asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory"); }
+__device__ __forceinline__ void ClusterArriveRelaxed() {
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+}
+__device__ __forceinline__ void ClusterWait() { asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+// Clusters and griddepcontrol need sm_90; the host launches this kernel only for an image built for sm_90+.
+template <typename T, bool kSilu>
+__global__ void GatedDeltaNetMixerKernel(const Params<T>) {}
+#else
+template <typename T, bool kSilu>
+__global__ void __launch_bounds__(kThreads) __cluster_dims__(kGroups, 1, 1)
+    GatedDeltaNetMixerKernel(const Params<T> p) {
+  __shared__ __align__(16) float s_q[kMaxTokens][kHeadSize];
+  __shared__ __align__(16) float s_k[kMaxTokens][kHeadSize];
+  __shared__ float s_v[kMaxTokens][kGroupCols];
+  __shared__ float s_delta[kMaxTokens][kGroupCols];
+  __shared__ float s_decay[kMaxTokens];
+  __shared__ float s_beta[kMaxTokens];
+  // The rounded recurrence output of the whole head: each CTA writes its columns here and into its peers' copies.
+  __shared__ __align__(16) T s_row[kMaxTokens][kHeadSize];
+
+  // Every CTA of the cluster must have started before a peer writes its shared memory; the wait is before the
+  // recurrence.
+  ClusterArriveRelaxed();
+  cg::cluster_group cluster = cg::this_cluster();
+  const int lane = threadIdx.x;
+  const int warp = threadIdx.y;
+  const int tid = warp * 32 + lane;
+  const int rank = static_cast<int>(cluster.block_rank());  // the column group, blockIdx.x
+  const int hv = blockIdx.y;
+  const int b = blockIdx.z;
+  const int group_size = p.num_heads_v / p.num_heads_qk;
+  const int hk = hv / group_size;
+  const bool first_of_key_head = hv == hk * group_size;
+  const int seq_len = p.seq_len;
+  const int key_width = p.num_heads_qk * kHeadSize;
+  const int conv_channels = 2 * key_width + p.num_heads_v * kHeadSize;
+  // Recurrence warp w carries local columns w * kColGroups + lane / kLanesPerCol and that plus kGroupCols / 2.
+  const bool recurrence = warp < kRecurrenceWarps;
+  const int local_col = warp * kColGroups + lane / kLanesPerCol;
+  const int j = lane % kLanesPerCol;
+
+  // Convolution channel tid of the CTA: [0, 128) the key head's query, [128, 256) its key, then this CTA's values.
+  // Rank 0 of the first value head of each key head writes the query and key states.
+  const int ch = tid < kHeadSize       ? hk * kHeadSize + tid
+                 : tid < 2 * kHeadSize ? key_width + hk * kHeadSize + tid - kHeadSize
+                 : tid < kConvChannels ? 2 * key_width + hv * kHeadSize + rank * kGroupCols + tid - 2 * kHeadSize
+                                       : -1;
+  const bool writes_state = ch >= 0 && (tid >= 2 * kHeadSize || (rank == 0 && first_of_key_head));
+
+  // The recurrent state and the convolution history and weights may be written by the kernel this one depends on,
+  // like the projections, so every global load comes after the wait.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  // The output projection is launched with programmatic dependent launch and loads its weights before it waits.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  // Read the whole incoming state before writing any of it, as the state may be updated in place.
+  float4 st[kColsPerGroup][4];
+  if (recurrence) {
+#pragma unroll
+    for (int c = 0; c < kColsPerGroup; ++c) {
+      const float* state_row = p.past_state + ((static_cast<int64_t>(b) * p.num_heads_v + hv) * kHeadSize +
+                                               rank * kGroupCols + local_col + c * (kGroupCols / 2)) *
+                                                  kHeadSize;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) st[c][i] = *reinterpret_cast<const float4*>(state_row + 32 * i + 4 * j);
+    }
+  }
+  ConvChannel conv;
+  if (ch >= 0) LoadConvChannel(p, b, conv_channels, ch, conv);
+
+  // Issue every load of the producers' outputs before any of them is used. The convolution and the gates are
+  // computed for the whole window; only the recurrence stops at the active rows.
+  const int64_t token0 = static_cast<int64_t>(b) * seq_len;
+  T raw[kMaxTokens];
+  {
+    const T* in = p.projected + token0 * p.projected_stride + ch;
+#pragma unroll
+    for (int t = 0; t < kMaxTokens; ++t) {
+      raw[t] = ch >= 0 && t < seq_len ? in[t * p.projected_stride] : from_float<T>(0.0f);
+    }
+  }
+  const int gate_token = tid - kGateThread0;
+  const bool gate_thread = gate_token >= 0 && gate_token < seq_len;
+  float raw_decay = 0.0f, raw_beta = 0.0f;
+  if (gate_thread) {
+    raw_decay = gdn::LoadGate<T>(p.decay, (token0 + gate_token) * p.decay_stride + hv, p.gates_in_input_type);
+    raw_beta = gdn::LoadGate<T>(p.beta, (token0 + gate_token) * p.beta_stride + hv, p.gates_in_input_type);
+  }
+  // Warp w normalizes output row kGroups * w + rank (see the end).
+  const int norm_row = kGroups * warp + rank;
+  const bool has_row = warp < kNormRows && norm_row < seq_len;
+  const int head = OutputHead(hv, p.num_heads_qk, group_size, p.transpose_heads);
+  uint2 gv2 = make_uint2(0u, 0u);
+  uint2 sv2 = make_uint2(0u, 0u);
+  if (has_row) {
+    gv2 = LoadU2(p.z + (token0 + norm_row) * p.z_stride + head * kHeadSize + lane * 4);
+    sv2 = LoadU2(p.norm_weight + lane * 4);
+  }
+  const bool captures = p.state_update != nullptr && p.capture_count != nullptr && p.capacity > 0;
+  const int requested_captures = captures ? p.capture_count[b] : 0;
+  int run_len = seq_len;
+  if (p.active_rows != nullptr) {
+    const int64_t active = *p.active_rows;
+    if (active > 0 && active < seq_len) run_len = static_cast<int>(active);
+  }
+
+  if (gate_thread) {
+    // The gates of the token, as GatedDeltaNet computes them. The softplus decay has no lower bound.
+    s_decay[gate_token] = __expf(
+        gdn::EffectiveDecay(raw_decay, p.a_log, p.dt_bias, hv, gdn::GateActivation::kSoftplusDecay, 0.0f));
+    s_beta[gate_token] = gdn::EffectiveBeta(raw_beta, gdn::BetaActivation::kSigmoid);
+  }
+  if (ch >= 0) {
+    float x[kMaxTokens];
+#pragma unroll
+    for (int t = 0; t < kMaxTokens; ++t) x[t] = to_float(raw[t]);
+#pragma unroll
+    for (int t = 0; t < kMaxTokens; ++t) {
+      if (t < seq_len) {
+        const float out = ConvAt<T>(conv, x, t);
+        if (tid < kHeadSize) {
+          s_q[t][tid] = out;
+        } else if (tid < 2 * kHeadSize) {
+          s_k[t][tid - kHeadSize] = out;
+        } else {
+          s_v[t][tid - 2 * kHeadSize] = out;
+        }
+      }
+    }
+    if (writes_state) StoreConvState(p, b, conv_channels, ch, raw);
+  }
+  __syncthreads();
+
+  // L2-normalize query and key, one warp per token, as GatedDeltaNet does.
+  if (warp < seq_len) {
+    const int t = warp;
+    float kv[kRegs], qv[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      kv[i] = s_k[t][lane + i * 32];
+      qv[i] = s_q[t][lane + i * 32];
+    }
+    float nq = 0.0f, nk = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      nq += qv[i] * qv[i];
+      nk += kv[i] * kv[i];
+    }
+    const float rq = rsqrtf(WarpReduce(nq) + 1e-12f);
+    const float rk = rsqrtf(WarpReduce(nk) + 1e-12f);
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      s_q[t][lane + i * 32] = qv[i] * rq;
+      s_k[t][lane + i * 32] = kv[i] * rk;
+    }
+  }
+  __syncthreads();
+  ClusterWait();
+
+  if (recurrence) {
+    for (int t = 0; t < run_len; ++t) {
+      float4 kk[4], qq[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        kk[i] = *reinterpret_cast<const float4*>(&s_k[t][32 * i + 4 * j]);
+        qq[i] = *reinterpret_cast<const float4*>(&s_q[t][32 * i + 4 * j]);
+      }
+      const float decay = s_decay[t];
+      const float beta = s_beta[t];
+#pragma unroll
+      for (int c = 0; c < kColsPerGroup; ++c) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          st[c][i].x *= decay;
+          st[c][i].y *= decay;
+          st[c][i].z *= decay;
+          st[c][i].w *= decay;
+        }
+      }
+      float delta[kColsPerGroup];
+#pragma unroll
+      for (int c = 0; c < kColsPerGroup; ++c) {
+        const float retrieved = gdn::ColumnDot8Lanes(st[c], kk);
+        delta[c] = beta * (s_v[t][local_col + c * (kGroupCols / 2)] - retrieved);
+      }
+#pragma unroll
+      for (int c = 0; c < kColsPerGroup; ++c) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          st[c][i].x = fmaf(kk[i].x, delta[c], st[c][i].x);
+          st[c][i].y = fmaf(kk[i].y, delta[c], st[c][i].y);
+          st[c][i].z = fmaf(kk[i].z, delta[c], st[c][i].z);
+          st[c][i].w = fmaf(kk[i].w, delta[c], st[c][i].w);
+        }
+      }
+#pragma unroll
+      for (int c = 0; c < kColsPerGroup; ++c) {
+        const float out = gdn::ColumnDot8Lanes(st[c], qq);
+        if (j == 0) {
+          const int col = local_col + c * (kGroupCols / 2);
+          s_row[t][rank * kGroupCols + col] = static_cast<T>(p.scale * out);
+          s_delta[t][col] = delta[c];
+        }
+      }
+    }
+    if (j == 0) {
+      for (int t = run_len; t < seq_len; ++t) {
+#pragma unroll
+        for (int c = 0; c < kColsPerGroup; ++c) {
+          s_row[t][rank * kGroupCols + local_col + c * (kGroupCols / 2)] = static_cast<T>(0.0f);
+        }
+      }
+    }
+  }
+  __syncthreads();
+  // Copy this CTA's columns of the rows into the peers' copies, 16 bytes per thread.
+  constexpr int kChunksPerRow = kGroupCols * static_cast<int>(sizeof(T)) / 16;
+  if (tid < seq_len * kChunksPerRow) {
+    const int t = tid / kChunksPerRow;
+    const int offset = t * kHeadSize + rank * kGroupCols + (tid % kChunksPerRow) * (16 / static_cast<int>(sizeof(T)));
+    const uint4 chunk = *reinterpret_cast<const uint4*>(&s_row[0][0] + offset);
+#pragma unroll
+    for (int r = 1; r < kGroups; ++r) {
+      *reinterpret_cast<uint4*>(cluster.map_shared_rank(&s_row[0][0], (rank + r) % kGroups) + offset) = chunk;
+    }
+  }
+  // After this barrier every CTA holds the whole rows and no CTA touches a peer's shared memory again. No global
+  // store is pending here, which keeps the fence of the arrive cheap.
+  ClusterArrive();
+  ClusterWait();
+
+  if (has_row) {
+    // Rank r normalizes rows r, r + kGroups, ...
+    *reinterpret_cast<uint2*>(p.output + ((token0 + norm_row) * p.num_heads_v + head) * kHeadSize + lane * 4) =
+        GatedNormRow<T, kSilu>(LoadU2(&s_row[norm_row][lane * 4]), gv2, sv2, p.epsilon);
+  }
+  if (recurrence) {
+#pragma unroll
+    for (int c = 0; c < kColsPerGroup; ++c) {
+      float* state_row = p.present_state + ((static_cast<int64_t>(b) * p.num_heads_v + hv) * kHeadSize +
+                                            rank * kGroupCols + local_col + c * (kGroupCols / 2)) *
+                                               kHeadSize;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) *reinterpret_cast<float4*>(state_row + 32 * i + 4 * j) = st[c][i];
+    }
+  }
+  if (captures) {
+    const int capture_count = min(max(0, min(min(requested_captures, p.capacity), seq_len)), run_len);
+    for (int idx = tid; idx < capture_count * kGroupCols; idx += kThreads) {
+      const int t = idx / kGroupCols;
+      UpdateDelta(p, b, t, hv)[rank * kGroupCols + idx % kGroupCols] = s_delta[t][idx % kGroupCols];
+    }
+    if (rank == 0) {
+      if (tid < capture_count) *UpdateDecay(p, b, tid, hv) = s_decay[tid];
+      if (first_of_key_head) {
+        for (int idx = tid; idx < capture_count * kHeadSize; idx += kThreads) {
+          UpdateKey(p, b, idx / kHeadSize, hk)[idx % kHeadSize] = s_k[idx / kHeadSize][idx % kHeadSize];
+        }
+      }
+    }
+  }
+}
+#endif
+
+// One warp per (token, value head): normalizes the recurrence output core [tokens, Hv, 128] into output at the head's
+// output position.
+template <typename T, bool kSilu>
+__global__ void __launch_bounds__(128) GatedDeltaNetMixerNormKernel(const T* core, const T* z, int64_t z_stride,
+                                                                    const T* norm_weight, T* output, int64_t rows,
+                                                                    int num_heads_qk, int num_heads_v, float epsilon,
+                                                                    bool transpose_heads) {
+  const int lane = threadIdx.x & 31;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const int64_t token = row / num_heads_v;
+  const int hv = static_cast<int>(row - token * num_heads_v);
+  const int head = OutputHead(hv, num_heads_qk, num_heads_v / num_heads_qk, transpose_heads);
+  const uint2 xv2 = LoadU2(core + row * kHeadSize + lane * 4);
+  const uint2 gv2 = LoadU2(z + token * z_stride + head * kHeadSize + lane * 4);
+  const uint2 sv2 = LoadU2(norm_weight + lane * 4);
+  *reinterpret_cast<uint2*>(output + (token * num_heads_v + head) * kHeadSize + lane * 4) =
+      GatedNormRow<T, kSilu>(xv2, gv2, sv2, epsilon);
+}
+
+template <typename T, bool kSilu>
+cudaError_t LaunchFused(const Params<T>& p, cudaStream_t stream) {
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(kGroups, static_cast<unsigned int>(p.num_heads_v), static_cast<unsigned int>(p.batch));
+  config.blockDim = dim3(32, kWarps, 1);
+  config.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attr;
+  for (int pdl = 1; pdl >= 0; --pdl) {
+    config.numAttrs = pdl;
+    const cudaError_t err = cudaLaunchKernelEx(&config, GatedDeltaNetMixerKernel<T, kSilu>, p);
+    if (err == cudaSuccess || pdl == 0) return err;
+    static_cast<void>(cudaGetLastError());
+  }
+  return cudaErrorUnknown;
+}
+
+}  // namespace
+
+bool SupportsFused(int batch, int seq_len, int num_heads_qk, int num_heads_v, int head_size_qk, int head_size_v,
+                   int kernel_size, int state_length, size_t sizeof_t) {
+  return batch > 0 && batch <= 65535 && seq_len > 0 && seq_len <= kMaxTokens && num_heads_qk > 0 &&
+         num_heads_v > 0 && num_heads_v <= 65535 && num_heads_v % num_heads_qk == 0 &&
+         head_size_qk == kHeadSize && head_size_v == kHeadSize && kernel_size == kKernelSize &&
+         state_length >= kKernelSize - 1 && state_length <= kMaxStateLength && sizeof_t == 2;
+}
+
+// Clusters and griddepcontrol are compiled only for sm_90+. A kernel image JIT-compiled from older PTX holds the empty
+// stub, so the fused kernel runs only when the loaded image was built for sm_90+.
+template <typename T>
+bool FusedKernelAvailable(int sm_major) {
+  if (sm_major < 9) return false;
+  static thread_local int cached_device = -1;
+  static thread_local bool cached_available = false;
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  if (device != cached_device) {
+    auto image_ok = [](auto kernel) {
+      cudaFuncAttributes attributes{};
+      return cudaFuncGetAttributes(&attributes, kernel) == cudaSuccess && attributes.ptxVersion >= 90 &&
+             attributes.binaryVersion >= 90;
+    };
+    cached_available = image_ok(GatedDeltaNetMixerKernel<T, true>) && image_ok(GatedDeltaNetMixerKernel<T, false>);
+    static_cast<void>(cudaGetLastError());
+    cached_device = device;
+  }
+  return cached_available;
+}
+
+template <typename T>
+Status LaunchGatedDeltaNetMixer(const Params<T>& p, cudaStream_t stream) {
+  const cudaError_t err = p.silu_gate ? LaunchFused<T, true>(p, stream) : LaunchFused<T, false>(p, stream);
+  CUDA_RETURN_IF_ERROR(err);
+  return Status::OK();
+}
+
+template <typename T>
+Status LaunchGatedDeltaNetMixerNorm(const T* core, const T* z, int64_t z_stride, const T* norm_weight, T* output,
+                                    int64_t tokens, int num_heads_qk, int num_heads_v, float epsilon, bool silu_gate,
+                                    bool transpose_heads, cudaStream_t stream) {
+  const int64_t rows = tokens * num_heads_v;
+  const unsigned int blocks = static_cast<unsigned int>((rows + 3) / 4);
+  if (silu_gate) {
+    GatedDeltaNetMixerNormKernel<T, true><<<blocks, 128, 0, stream>>>(core, z, z_stride, norm_weight, output, rows,
+                                                                      num_heads_qk, num_heads_v, epsilon,
+                                                                      transpose_heads);
+  } else {
+    GatedDeltaNetMixerNormKernel<T, false><<<blocks, 128, 0, stream>>>(core, z, z_stride, norm_weight, output, rows,
+                                                                       num_heads_qk, num_heads_v, epsilon,
+                                                                       transpose_heads);
+  }
+  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  return Status::OK();
+}
+
+#define INSTANTIATE(T)                                                                                                 \
+  template bool FusedKernelAvailable<T>(int);                                                                          \
+  template Status LaunchGatedDeltaNetMixer<T>(const Params<T>&, cudaStream_t);                                         \
+  template Status LaunchGatedDeltaNetMixerNorm<T>(const T*, const T*, int64_t, const T*, T*, int64_t, int, int, float, \
+                                                  bool, bool, cudaStream_t);
+INSTANTIATE(half)
+INSTANTIATE(__nv_bfloat16)
+#undef INSTANTIATE
+
+}  // namespace gated_delta_net_mixer
+}  // namespace cuda
+}  // namespace contrib
+}  // namespace onnxruntime
