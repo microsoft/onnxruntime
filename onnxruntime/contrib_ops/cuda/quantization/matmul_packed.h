@@ -25,6 +25,9 @@ struct MatMulPackedParams {
   const uint8_t* b_data{nullptr};
   const float* global_scale{nullptr};
   bool allow_unrounded_gemv{false};
+  // B is a constant initializer: a kernel launched with programmatic dependent launch may read it before it waits for
+  // the producer of A.
+  bool b_is_constant{false};
   int k{0};
   int n{0};
   int64_t row_bytes{0};
@@ -64,6 +67,7 @@ class MatMulPacked final : public CudaKernel {
   int activation_type_{0};
   bool bf16_tc_supported_{false};
   bool allow_unrounded_gemv_{false};
+  bool b_is_constant_{false};
 };
 
 }  // namespace cuda

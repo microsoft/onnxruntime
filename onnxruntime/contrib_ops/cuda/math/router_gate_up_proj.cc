@@ -147,6 +147,7 @@ Status RouterGateUpProj<T>::ComputeInternal(OpKernelContext* context) const {
 
   constexpr bool is_bf16 = std::is_same_v<T, BFloat16>;
   const void* w_ptr = (w_router_ != nullptr) ? w_router_ : w->DataRaw();
+  // The prefetch keeps the address for later decode steps: the kernel's prepacked buffer or a constant W only.
   if (decode_l2_prefetch::Active()) {
     if (w_router_ != nullptr) {
       const size_t router_bytes =
@@ -154,7 +155,7 @@ Status RouterGateUpProj<T>::ComputeInternal(OpKernelContext* context) const {
       const size_t q8_bytes = (static_cast<size_t>(packed_k_ * rest) + 255u) & ~size_t{255u};
       const size_t scale_bytes = static_cast<size_t>((packed_k_ / 32) * rest) * sizeof(uint16_t);
       decode_l2_prefetch::NoteWeights(GetSessionKey(), this, w_router_, router_bytes + q8_bytes + scale_bytes);
-    } else if (w->Location().device.Type() == OrtDevice::GPU) {
+    } else if (weight_is_constant_ && w->Location().device.Type() == OrtDevice::GPU) {
       decode_l2_prefetch::NoteWeights(GetSessionKey(), this, w->DataRaw(), w->SizeInBytes());
     }
   }

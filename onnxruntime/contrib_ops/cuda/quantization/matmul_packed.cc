@@ -100,6 +100,8 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
   ORT_ENFORCE(policy == "0" || policy == "1",
               kOrtSessionOptionsCudaMatMulPackedAllowUnroundedGemv, " must be 0 or 1");
   allow_unrounded_gemv_ = policy == "1";
+  const Tensor* constant_b = nullptr;
+  b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
   std::string act = info.GetAttrOrDefault<std::string>("activation_type", "none");
   if (act == "none" || act.empty()) {
     activation_type_ = 0;
@@ -151,7 +153,9 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
 
   MatMulPackedParams params{};
   params.b_data = b->Data<uint8_t>();
-  if (b->Location().device.Type() == OrtDevice::GPU) {
+  params.b_is_constant = b_is_constant_;
+  // The prefetch keeps the address for later decode steps, which only a constant B keeps valid.
+  if (b_is_constant_ && b->Location().device.Type() == OrtDevice::GPU) {
     decode_l2_prefetch::NoteWeights(GetSessionKey(), this, params.b_data, b->SizeInBytes());
   }
   params.global_scale = global_scale ? global_scale->Data<float>() : nullptr;

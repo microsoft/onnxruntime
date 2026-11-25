@@ -841,7 +841,8 @@ class QMoESessionController {
         }
       }
       // DXGI Budget/CurrentUsage and cudaMemGetInfo on WDDM are per-process and blind to dedicated VRAM already
-      // held by other processes; query NVML by adapter UUID for true device-wide free physical VRAM.
+      // held by other processes; query NVML by adapter UUID for true device-wide free physical VRAM. A CUDA ordinal
+      // is not an NVML index (CUDA_VISIBLE_DEVICES reorders devices), so without a UUID match NVML is not used.
       struct NvmlMemInfo {
         unsigned long long total;
         unsigned long long free;
@@ -850,23 +851,21 @@ class QMoESessionController {
       struct NvmlDynamic {
         using FnInit = int (*)();
         using FnByUuid = int (*)(const char*, void**);
-        using FnByIdx = int (*)(unsigned int, void**);
         using FnMem = int (*)(void*, NvmlMemInfo*);
         FnByUuid by_uuid{nullptr};
-        FnByIdx by_idx{nullptr};
         FnMem mem{nullptr};
         bool ok{false};
       };
       static const NvmlDynamic nvml = []() {
         NvmlDynamic n{};
-        HMODULE mod = LoadLibraryW(L"nvml.dll");
+        // The display driver installs NVML in System32; never search the application or current directory.
+        HMODULE mod = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod) return n;
         auto init_fn = reinterpret_cast<NvmlDynamic::FnInit>(GetProcAddress(mod, "nvmlInit_v2"));
         if (!init_fn) init_fn = reinterpret_cast<NvmlDynamic::FnInit>(GetProcAddress(mod, "nvmlInit"));
         n.by_uuid = reinterpret_cast<NvmlDynamic::FnByUuid>(GetProcAddress(mod, "nvmlDeviceGetHandleByUUID"));
-        n.by_idx = reinterpret_cast<NvmlDynamic::FnByIdx>(GetProcAddress(mod, "nvmlDeviceGetHandleByIndex_v2"));
         n.mem = reinterpret_cast<NvmlDynamic::FnMem>(GetProcAddress(mod, "nvmlDeviceGetMemoryInfo"));
-        n.ok = init_fn && (n.by_uuid || n.by_idx) && n.mem && (init_fn() == 0);
+        n.ok = init_fn && n.by_uuid && n.mem && (init_fn() == 0);
         return n;
       }();
       if (nvml.ok) {
@@ -877,12 +876,9 @@ class QMoESessionController {
                       u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
                       u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
         void* nvml_dev = nullptr;
-        int rc = nvml.by_uuid ? nvml.by_uuid(uuid_str, &nvml_dev) : -1;
-        if (rc != 0 && nvml.by_idx) {
-          rc = nvml.by_idx(static_cast<unsigned int>(device_id), &nvml_dev);
-        }
         NvmlMemInfo m{};
-        if (rc == 0 && nvml_dev != nullptr && nvml.mem(nvml_dev, &m) == 0 && m.total > 0) {
+        if (nvml.by_uuid(uuid_str, &nvml_dev) == 0 && nvml_dev != nullptr && nvml.mem(nvml_dev, &m) == 0 &&
+            m.total > 0) {
           // m.free already reflects all processes' dedicated VRAM usage; keep 640 MiB OS/WDDM margin.
           const uint64_t nvml_usable = (m.free > (640ULL << 20)) ? (m.free - (640ULL << 20)) : 0ULL;
           usable_free = std::min(usable_free, nvml_usable);

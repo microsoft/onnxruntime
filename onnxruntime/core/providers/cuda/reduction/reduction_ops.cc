@@ -937,10 +937,12 @@ Status ReduceKernel<allow_multi_axes>::ComputeImpl(OpKernelContext* ctx, cudnnRe
     }                                                                                                                     \
                                                                                                                           \
     if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {                                             \
-      if (cudnn_reduce_op == CUDNN_REDUCE_TENSOR_ADD &&                                                                   \
+      /* The native kernel accumulates in double and saturates like the cuDNN path below; a mean truncates. */            \
+      if ((cudnn_reduce_op == CUDNN_REDUCE_TENSOR_ADD || cudnn_reduce_op == CUDNN_REDUCE_TENSOR_AVG) &&                   \
           !calculate_log_ && !calculate_sqt_ && !log_sum_exp_) {                                                          \
         return reduce_sum_nd(Stream(ctx), reinterpret_cast<const CudaT*>(X->Data<T>()),                                   \
-                             reinterpret_cast<CudaT*>(Y->MutableData<T>()), X->Shape().GetDims(), axes);                  \
+                             reinterpret_cast<CudaT*>(Y->MutableData<T>()), X->Shape().GetDims(), axes,                   \
+                             cudnn_reduce_op == CUDNN_REDUCE_TENSOR_AVG);                                                 \
       }                                                                                                                   \
     }                                                                                                                     \
                                                                                                                           \
@@ -989,7 +991,8 @@ Status ReduceKernel<allow_multi_axes>::ComputeImpl(OpKernelContext* ctx, cudnnRe
   }
 
 // Integer reduction specializations.
-// cuDNN does not natively support integer tensor reductions, so the strategy is:
+// Sums and means of int32 and int64 run the native reduce_sum_nd kernel. For the other reductions cuDNN, which does not
+// natively support integer tensor reductions, is used as follows:
 //   1. Cast integer input → double (device kernel via Impl_Cast)
 //   2. Perform cuDNN reduction in double precision (CUDNN_DATA_DOUBLE)
 //   3. Cast double result → integer (device kernel via Impl_SaturatingCastFromDouble)

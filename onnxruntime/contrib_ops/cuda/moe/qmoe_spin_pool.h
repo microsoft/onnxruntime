@@ -188,7 +188,10 @@ inline bool IsWinEnvEnabled(const char* name, bool default_value) noexcept {
   return std::strcmp(buf, "0") != 0;
 }
 
-inline void DisableWindowsPowerThrottlingCurrentThread() noexcept {
+// Opts the calling CPU expert thread (spin worker, doorbell or prefill split worker) out of EcoQoS power throttling.
+// ORT_QMOE_CPU_THREAD_PRIORITY=highest also raises it to THREAD_PRIORITY_HIGHEST. That is opt-in: these threads busy-wait
+// on their cores, and at a raised priority they would preempt the host application's normal-priority threads there.
+inline void ConfigureWindowsCpuExpertThread() noexcept {
 #if defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
   static std::once_flag proc_once;
   std::call_once(proc_once, []() {
@@ -206,7 +209,12 @@ inline void DisableWindowsPowerThrottlingCurrentThread() noexcept {
   ts.StateMask = 0;
   static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &ts, sizeof(ts)));
 #endif
-  static_cast<void>(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
+  static const bool raise_priority = [] {
+    char buf[16]{};
+    const DWORD n = GetEnvironmentVariableA("ORT_QMOE_CPU_THREAD_PRIORITY", buf, static_cast<DWORD>(sizeof(buf)));
+    return n > 0 && n < sizeof(buf) && _stricmp(buf, "highest") == 0;
+  }();
+  if (raise_priority) static_cast<void>(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
 }
 
 inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nullptr) {
@@ -549,7 +557,7 @@ class SpinPool final {
       }
     }
 #elif defined(_WIN32)
-    DisableWindowsPowerThrottlingCurrentThread();
+    ConfigureWindowsCpuExpertThread();
     const int cpu = CpuForWorker(worker_idx);
     if (cpu >= 0 && cpu < static_cast<int>(sizeof(DWORD_PTR) * 8)) {
       if (SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{1} << cpu) != 0) {

@@ -1361,6 +1361,10 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
           if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(params, stream)) {
             last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=short GEMM" << std::endl;
+            }
             return CUDA_CALL(cudaGetLastError());
           }
         }

@@ -62,6 +62,7 @@
 #include "core/framework/allocator.h"
 #include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/decode_active_rows.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -808,7 +809,8 @@ struct CuVmmDriverApi {
     static const CuVmmDriverApi api = []() {
       CuVmmDriverApi a{};
 #if defined(_WIN32)
-      HMODULE mod = LoadLibraryA("nvcuda.dll");
+      // The CUDA runtime has already loaded the driver from System32; never search other directories.
+      HMODULE mod = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
       auto sym = [&](const char* name) -> void* {
         return mod ? reinterpret_cast<void*>(GetProcAddress(mod, name)) : nullptr;
       };
@@ -1774,30 +1776,6 @@ struct MoEPackedSharedPrefillWaveStaging {
   }
 };
 
-namespace {
-std::atomic<const int64_t*> g_moe_packed_decode_active_rows_ptr[16]{};
-
-const int64_t* GetDecodeActiveRowsDevicePtr(int device_id) noexcept {
-  if (device_id < 0 || device_id >= 16) return nullptr;
-  return g_moe_packed_decode_active_rows_ptr[device_id].load(std::memory_order_acquire);
-}
-}  // namespace
-
-// The device word GenAI bound with OrtCudaMoEPackedBindDecodeActiveRowsPtr (null when unbound). It holds the active
-// rows of the verify steps that the GenAI engine replays from CUDA graphs, so it applies only while `stream` is being
-// captured: an eager run of a few rows, such as the tail of a prefill, computes every row. GatedDeltaNet, the QSA indexer
-// and DynamicSparseAttention stop at the same verify rows as the MoE offload.
-const int64_t* GetMoEPackedDecodeActiveRowsDevicePtr(int device_id, cudaStream_t stream) noexcept {
-  const int64_t* active_rows = GetDecodeActiveRowsDevicePtr(device_id);
-  if (active_rows == nullptr || stream == nullptr) return nullptr;
-  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
-    static_cast<void>(cudaGetLastError());
-    return nullptr;
-  }
-  return capture == cudaStreamCaptureStatusActive ? active_rows : nullptr;
-}
-
 // One cold expert of a decode step's layer and the rows of the verify window routed to it.
 struct MoEPackedColdGroup {
   int expert;
@@ -2320,7 +2298,7 @@ class MoEPackedDoorbellService {
   void Loop() {
     qmoe::NameCurrentThread("moepacked-db");
 #if defined(_WIN32)
-    qmoe::DisableWindowsPowerThrottlingCurrentThread();
+    qmoe::ConfigureWindowsCpuExpertThread();
     int init_threads = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -2543,7 +2521,7 @@ class MoEPackedPrefillCpuSplitRunner {
 
   void WorkerLoop() {
 #if defined(_WIN32)
-    qmoe::DisableWindowsPowerThrottlingCurrentThread();
+    qmoe::ConfigureWindowsCpuExpertThread();
 #endif
     std::vector<int> tok_to_compact;
     std::vector<int> unique_tokens;
@@ -3635,7 +3613,8 @@ class MoEPackedDecodePromoManager {
       };
       static const NvmlDyn nvml = []() {
         NvmlDyn n{};
-        HMODULE mod = LoadLibraryW(L"nvml.dll");
+        // The display driver installs NVML in System32; never search the application or current directory.
+        HMODULE mod = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod) return n;
         auto init_fn = reinterpret_cast<NvmlDyn::FnInit>(GetProcAddress(mod, "nvmlInit_v2"));
         if (!init_fn) init_fn = reinterpret_cast<NvmlDyn::FnInit>(GetProcAddress(mod, "nvmlInit"));
@@ -6069,7 +6048,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       p.up_row_bytes = exp_up_rb;
       p.down_row_bytes = exp_down_rb;
 
-      const int64_t* d_active_rows = GetMoEPackedDecodeActiveRowsDevicePtr(st.device_id, Stream(context));
+      const int64_t* d_active_rows = onnxruntime::cuda::CapturedDecodeActiveRows(Stream(context));
       st.SetResidentParams(p);
       MoEPackedL2Prefetch l2{};
       decode_l2_prefetch::Registry::Lane* lane = nullptr;
@@ -6957,12 +6936,9 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
 }  // namespace contrib
 }  // namespace onnxruntime
 
-// GenAI binds the device word that holds the active verify row count of its decode steps; null unbinds it. The binding
-// is process-wide per device: the caller keeps the word alive until it unbinds it, and only one session per device may
-// bind one.
-ORT_MOE_PACKED_EXPORT void OrtCudaMoEPackedBindDecodeActiveRowsPtr(int device_id, const int64_t* d_active_rows_ptr) {
-  if (device_id >= 0 && device_id < 16) {
-    onnxruntime::contrib::cuda::g_moe_packed_decode_active_rows_ptr[device_id].store(
-        d_active_rows_ptr, std::memory_order_release);
-  }
+// The run config entry that passes the active row count of a captured decode verify window (see
+// core/providers/cuda/decode_active_rows.h). An application can look this export up to learn that the provider honors
+// the entry.
+ORT_MOE_PACKED_EXPORT const char* OrtCudaDecodeActiveRowsRunConfigKey() {
+  return onnxruntime::cuda::kDecodeActiveRowsRunConfig;
 }

@@ -3,10 +3,9 @@
 
 #pragma once
 
-#include <mutex>
-
 #include "core/providers/cuda/cuda_kernel.h"
 #include "contrib_ops/cuda/cuda_session_options.h"
+#include "contrib_ops/cuda/utils/per_thread_side_lanes.h"
 #include "contrib_ops/cpu/bert/dynamic_sparse_attention_helper.h"
 
 namespace onnxruntime {
@@ -17,19 +16,9 @@ template <typename T>
 class DynamicSparseAttention final : public onnxruntime::cuda::CudaKernel {
  public:
   explicit DynamicSparseAttention(const OpKernelInfo& info);
-  ~DynamicSparseAttention() override;
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
-  // Side stream for the input validation in captured graphs (see ComputeInternal).
-  struct ValidationLane {
-    cudaStream_t side{};
-    cudaEvent_t fork{};
-    cudaEvent_t join{};
-  };
-  // The lane once created, which happens outside stream capture; nullptr before that or if creation failed.
-  ValidationLane* GetValidationLane(cudaStream_t stream) const;
-
   int num_heads_;
   int kv_num_heads_;
   int local_window_size_;
@@ -49,10 +38,8 @@ class DynamicSparseAttention final : public onnxruntime::cuda::CudaKernel {
   DynamicSparseAttentionMode attention_mode_;
   DynamicSparseAttentionKvSource selected_kv_source_;
   bool validation_side_stream_;
-  mutable std::mutex validation_lane_mutex_;
-  mutable ValidationLane validation_lane_;
-  mutable bool validation_lane_ready_{false};
-  mutable bool validation_lane_failed_{false};
+  // Side streams for the input validation in captured graphs (see ComputeInternal).
+  mutable PerThreadCudaSideLanes validation_lanes_;
 };
 
 }  // namespace cuda

@@ -13,6 +13,7 @@
 #include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/providers/cuda/decode_active_rows.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -20,9 +21,6 @@ namespace cuda {
 
 using namespace onnxruntime::cuda;
 namespace psai = onnxruntime::contrib::packed_sparse_attention_indexer;
-
-// Defined in moe/moe_packed.cc.
-const int64_t* GetMoEPackedDecodeActiveRowsDevicePtr(int device_id, cudaStream_t stream) noexcept;
 
 #define REGISTER_KERNEL_TYPED(K, T, TState)                                 \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                            \
@@ -177,37 +175,6 @@ PackedSparseAttentionIndexer<T, TState>::PackedSparseAttentionIndexer(const OpKe
                    output_capacity_ <= std::numeric_limits<int>::max()),
               "PackedSparseAttentionIndexer: max_output_entries must cover the original selection capacity");
   rotate_side_stream_ = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_ROTATE_SIDE_STREAM", 1) != 0;
-}
-
-template <typename T, typename TState>
-PackedSparseAttentionIndexer<T, TState>::~PackedSparseAttentionIndexer() {
-  // Errors are ignored: at process exit the CUDA context may already be gone.
-  if (rotate_lane_.join != nullptr) static_cast<void>(cudaEventDestroy(rotate_lane_.join));
-  if (rotate_lane_.fork != nullptr) static_cast<void>(cudaEventDestroy(rotate_lane_.fork));
-  if (rotate_lane_.stream != nullptr) static_cast<void>(cudaStreamDestroy(rotate_lane_.stream));
-}
-
-template <typename T, typename TState>
-const QsaSideLane* PackedSparseAttentionIndexer<T, TState>::GetRotateLane(cudaStream_t stream) const {
-  std::lock_guard<std::mutex> lock(rotate_lane_mutex_);
-  if (rotate_lane_ready_) return &rotate_lane_;
-  if (rotate_lane_failed_) return nullptr;
-  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &capture_status) != cudaSuccess) {
-    static_cast<void>(cudaGetLastError());
-    return nullptr;
-  }
-  // Streams are created outside capture only; a capture before any uncaptured run keeps the rotation in line.
-  if (capture_status != cudaStreamCaptureStatusNone) return nullptr;
-  if (cudaStreamCreateWithFlags(&rotate_lane_.stream, cudaStreamNonBlocking) != cudaSuccess ||
-      cudaEventCreateWithFlags(&rotate_lane_.fork, cudaEventDisableTiming) != cudaSuccess ||
-      cudaEventCreateWithFlags(&rotate_lane_.join, cudaEventDisableTiming) != cudaSuccess) {
-    static_cast<void>(cudaGetLastError());
-    rotate_lane_failed_ = true;
-    return nullptr;
-  }
-  rotate_lane_ready_ = true;
-  return &rotate_lane_;
 }
 
 template <typename T, typename TState>
@@ -432,7 +399,7 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
   // skips the same rows under the same switch (see PackedSparseAttentionIndexerParams::active_rows).
   static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_ACTIVE_ROWS", 1) != 0;
   if (use_active_rows && batch_size == 1 && total_tokens >= 2 && total_tokens <= 8) {
-    params.active_rows = GetMoEPackedDecodeActiveRowsDevicePtr(GetDeviceId(), Stream(context));
+    params.active_rows = CapturedDecodeActiveRows(Stream(context));
   }
 
   auto float_workspace = GetScratchBuffer<float>(GetQsaPackedWorkspaceFloatCount(params), GetComputeStream(context));
@@ -446,11 +413,12 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
                               ? reinterpret_cast<const CudaT*>(key->Data<T>())
                               : query_data + query_width;
   // In captured graphs, which replay every decode step, the query rotation runs on a side lane next to the key-state
-  // update; the selection joins it before reading the rotated query, so the op's stream sees no change.
+  // update; the selection joins it before reading the rotated query, so the op's stream sees no change. A thread whose
+  // first run captures has no lane yet and keeps the rotation in line.
   cudaStream_t stream = Stream(context);
   const QsaSideLane* side_lane = nullptr;
   if (rotate_side_stream_) {
-    const QsaSideLane* lane = GetRotateLane(stream);
+    const QsaSideLane* lane = rotate_lanes_.Get(stream);
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &capture_status));
     if (lane != nullptr && capture_status == cudaStreamCaptureStatusActive) side_lane = lane;

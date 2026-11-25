@@ -1023,8 +1023,8 @@ void LaunchMatMulPackedQ6KContiguousK(cudaStream_t stream, const __nv_bfloat16* 
 
 // ORT_MATMUL_PACKED_Q6K_PDL (default 1): run the <20, 1> Q6_K launch as matmul_packed_q6k_pdl::Q6KNarrowKernel, which
 // issues all weight loads before waiting for the producer kernel (programmatic dependent launch) and gives
-// bit-identical outputs. Returns false (launching nothing) when the current device or its loaded image lacks sm_90
-// support.
+// bit-identical outputs. It applies only to a constant B, which no kernel of the run writes. Returns false (launching
+// nothing) when B is not constant or the current device or its loaded image lacks sm_90 support.
 bool LaunchMatMulPackedQ6KNarrowPdl(cudaStream_t stream, const __nv_bfloat16* a, const MatMulPackedParams& params,
                                     __nv_bfloat16* y, int rows) {
   namespace q6 = matmul_packed_q6k_pdl;
@@ -1033,7 +1033,7 @@ bool LaunchMatMulPackedQ6KNarrowPdl(cudaStream_t stream, const __nv_bfloat16* a,
     return v == nullptr || std::atoi(v) != 0;
   }();
   static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
-  if (!enabled || !q6::Supports(params.k, params.n) || !sm90_images.Get([](int device) {
+  if (!enabled || !params.b_is_constant || !q6::Supports(params.k, params.n) || !sm90_images.Get([](int device) {
         return onnxruntime::cuda::DeviceRunsSm90Kernels(device, q6::Q6KNarrowKernel<true>,
                                                         q6::Q6KNarrowKernel<false>);
       })) {

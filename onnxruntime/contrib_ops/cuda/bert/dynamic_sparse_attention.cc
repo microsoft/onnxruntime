@@ -13,15 +13,13 @@
 #include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/providers/cuda/decode_active_rows.h"
 
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
 using namespace onnxruntime::cuda;
-
-// Defined in moe/moe_packed.cc.
-const int64_t* GetMoEPackedDecodeActiveRowsDevicePtr(int device_id, cudaStream_t stream) noexcept;
 
 #define REGISTER_KERNEL_TYPED(T, ...)                                          \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                               \
@@ -127,38 +125,6 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
       info.GetAttrOrDefault<std::string>("attention_mode", "selected_only"));
   selected_kv_source_ = ParseKvSource(
       info.GetAttrOrDefault<std::string>("selected_kv_source", "main"));
-}
-
-template <typename T>
-DynamicSparseAttention<T>::~DynamicSparseAttention() {
-  // Errors are ignored: at process exit the CUDA context may already be gone.
-  if (validation_lane_.join != nullptr) static_cast<void>(cudaEventDestroy(validation_lane_.join));
-  if (validation_lane_.fork != nullptr) static_cast<void>(cudaEventDestroy(validation_lane_.fork));
-  if (validation_lane_.side != nullptr) static_cast<void>(cudaStreamDestroy(validation_lane_.side));
-}
-
-template <typename T>
-typename DynamicSparseAttention<T>::ValidationLane* DynamicSparseAttention<T>::GetValidationLane(
-    cudaStream_t stream) const {
-  std::lock_guard<std::mutex> lock(validation_lane_mutex_);
-  if (validation_lane_ready_) return &validation_lane_;
-  if (validation_lane_failed_) return nullptr;
-  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &capture_status) != cudaSuccess) {
-    static_cast<void>(cudaGetLastError());
-    return nullptr;
-  }
-  // Streams are created outside capture only; a capture before any uncaptured run keeps the validation in line.
-  if (capture_status != cudaStreamCaptureStatusNone) return nullptr;
-  if (cudaStreamCreateWithFlags(&validation_lane_.side, cudaStreamNonBlocking) != cudaSuccess ||
-      cudaEventCreateWithFlags(&validation_lane_.fork, cudaEventDisableTiming) != cudaSuccess ||
-      cudaEventCreateWithFlags(&validation_lane_.join, cudaEventDisableTiming) != cudaSuccess) {
-    static_cast<void>(cudaGetLastError());
-    validation_lane_failed_ = true;
-    return nullptr;
-  }
-  validation_lane_ready_ = true;
-  return &validation_lane_;
 }
 
 template <typename T>
@@ -309,7 +275,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_ACTIVE_ROWS", 1) != 0;
   if (use_active_rows && parameters.batch_size == 1 && parameters.sequence_length >= 2 &&
       parameters.sequence_length <= 8) {
-    data.active_rows = GetMoEPackedDecodeActiveRowsDevicePtr(GetDeviceId(), Stream(context));
+    data.active_rows = CapturedDecodeActiveRows(Stream(context));
   }
 
   cudaStream_t stream = Stream(context);
@@ -333,13 +299,13 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   // on a side stream next to the attention and join this stream before the op ends. The workspace stays allocated
   // until then.
   IAllocatorUniquePtr<uint32_t> validation_workspace;
-  ValidationLane* validation_lane = nullptr;
+  const CudaSideLane* validation_lane = nullptr;
   struct LaneJoin {
     cudaStream_t stream;
-    ValidationLane* lane = nullptr;
+    const CudaSideLane* lane = nullptr;
     ~LaneJoin() {
       if (lane != nullptr) {
-        static_cast<void>(cudaEventRecord(lane->join, lane->side));
+        static_cast<void>(cudaEventRecord(lane->join, lane->stream));
         static_cast<void>(cudaStreamWaitEvent(stream, lane->join, 0));
       }
     }
@@ -356,14 +322,15 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
             : 0;
     cudaStream_t validation_stream = stream;
     if (validation_side_stream_ && !strict_validation_) {
-      validation_lane = GetValidationLane(stream);
+      // A thread whose first run captures has no lane yet and keeps the validation in line.
+      validation_lane = validation_lanes_.Get(stream);
       cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
       CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &capture_status));
       if (validation_lane != nullptr && capture_status == cudaStreamCaptureStatusActive) {
         CUDA_RETURN_IF_ERROR(cudaEventRecord(validation_lane->fork, stream));
-        CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(validation_lane->side, validation_lane->fork, 0));
+        CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(validation_lane->stream, validation_lane->fork, 0));
         lane_join.lane = validation_lane;
-        validation_stream = validation_lane->side;
+        validation_stream = validation_lane->stream;
       }
     }
     ORT_RETURN_IF_ERROR(ValidateDynamicSparseAttentionOnDevice(

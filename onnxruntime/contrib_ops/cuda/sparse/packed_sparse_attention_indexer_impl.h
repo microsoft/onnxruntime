@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "contrib_ops/cuda/utils/per_thread_side_lanes.h"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime {
@@ -55,11 +56,7 @@ size_t GetCsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams&
 
 // A second stream (with fork and join events, all owned by the caller) on which the QSA query rotation runs next to
 // the key-state update; the selection kernels wait for it.
-struct QsaSideLane {
-  cudaStream_t stream = nullptr;
-  cudaEvent_t fork = nullptr;
-  cudaEvent_t join = nullptr;
-};
+using QsaSideLane = CudaSideLane;
 Status LaunchValidatePackedIndexerReuse(cudaStream_t stream, const int32_t* cumulative_lengths,
                                         const int32_t* past_sequence_lengths, const int32_t* past_state_lengths,
                                         int32_t* indices, int32_t* counts, int32_t* status,

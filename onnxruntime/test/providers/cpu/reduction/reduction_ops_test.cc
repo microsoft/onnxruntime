@@ -2070,6 +2070,46 @@ TEST(ReductionOpTest, ReduceMean_bfloat16_cuda_opset18) {
   execution_providers.push_back(DefaultCudaExecutionProvider());
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
+
+// One reduced middle span [outer, R <= 64, inner >= 8] runs ORT's native CUDA reduction instead of cuDNN.
+TEST(ReductionOpTest, ReduceMean_middle_axis_native_cuda) {
+  constexpr int64_t outer = 2, reduce = 3, inner = 16;
+  std::vector<float> data(outer * reduce * inner);
+  std::vector<float> expected(outer * inner, 0.0f);
+  for (int64_t o = 0; o < outer; ++o) {
+    for (int64_t r = 0; r < reduce; ++r) {
+      for (int64_t i = 0; i < inner; ++i) {
+        const float value = static_cast<float>((o * 7 + r * 5 + i * 3) % 17) - 8.0f;
+        data[(o * reduce + r) * inner + i] = value;
+        expected[o * inner + i] += value;
+      }
+    }
+  }
+  for (float& value : expected) value /= static_cast<float>(reduce);
+
+  OpTester test("ReduceMean", 18);
+  test.AddAttribute("keepdims", static_cast<int64_t>(0));
+  test.AddInput<MLFloat16>("data", {outer, reduce, inner}, FloatsToMLFloat16s(data));
+  test.AddInput<int64_t>("axes", {1}, {1}, true);
+  test.AddOutput<MLFloat16>("reduced", {outer, inner}, FloatsToMLFloat16s(expected));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+// Integer means run the native CUDA reduction too; they truncate toward zero.
+TEST(ReductionOpTest, ReduceMean_int32_native_cuda) {
+  OpTester test("ReduceMean", 18);
+  test.AddAttribute("keepdims", static_cast<int64_t>(0));
+  test.AddInput<int32_t>("data", {2, 3}, {-7, 0, 0, 7, 1, 0});
+  test.AddInput<int64_t>("axes", {1}, {1}, true);
+  test.AddOutput<int32_t>("reduced", {2}, {-2, 2});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
 #endif
 
 #ifdef USE_DNNL

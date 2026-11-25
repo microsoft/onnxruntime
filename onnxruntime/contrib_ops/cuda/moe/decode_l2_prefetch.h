@@ -111,13 +111,15 @@ class Registry {
     active_sessions_.store(sessions_.size(), std::memory_order_relaxed);
     if (lane.side == nullptr) {
       if (CaptureId(stream) != 0) return nullptr;
-      if (cudaStreamCreateWithFlags(&lane.side, cudaStreamNonBlocking) != cudaSuccess ||
-          cudaEventCreateWithFlags(&lane.fork, cudaEventDisableTiming) != cudaSuccess ||
-          cudaEventCreateWithFlags(&lane.join, cudaEventDisableTiming) != cudaSuccess) {
+      Lane created{};
+      if (cudaStreamCreateWithFlags(&created.side, cudaStreamNonBlocking) != cudaSuccess ||
+          cudaEventCreateWithFlags(&created.fork, cudaEventDisableTiming) != cudaSuccess ||
+          cudaEventCreateWithFlags(&created.join, cudaEventDisableTiming) != cudaSuccess) {
         static_cast<void>(cudaGetLastError());
-        lane = Lane{};
+        DestroyLane(created);
         return nullptr;
       }
+      lane = created;
     }
     return &lane;
   }
@@ -161,11 +163,7 @@ class Registry {
       sessions_.erase(it);
       active_sessions_.store(sessions_.size(), std::memory_order_relaxed);
     }
-    if (lane.side != nullptr) {
-      static_cast<void>(cudaEventDestroy(lane.fork));
-      static_cast<void>(cudaEventDestroy(lane.join));
-      static_cast<void>(cudaStreamDestroy(lane.side));
-    }
+    DestroyLane(lane);
   }
 
   static unsigned long long CaptureId(cudaStream_t stream) {
@@ -179,6 +177,13 @@ class Registry {
   }
 
  private:
+  // Errors are ignored: at process exit the CUDA context may already be gone.
+  static void DestroyLane(const Lane& lane) noexcept {
+    if (lane.join != nullptr) static_cast<void>(cudaEventDestroy(lane.join));
+    if (lane.fork != nullptr) static_cast<void>(cudaEventDestroy(lane.fork));
+    if (lane.side != nullptr) static_cast<void>(cudaStreamDestroy(lane.side));
+  }
+
   struct Segment {
     std::vector<Range> ranges;
     std::vector<const void*> ops;

@@ -23,6 +23,8 @@ class HyperConnectionLowRankMix final : public onnxruntime::cuda::CudaKernel {
   float gate_div_;
   float gate_mul_;
   bool weights_are_constant_{false};
+  bool down_weight_is_constant_{false};
+  bool up_weight_is_constant_{false};
   // PrePack the down/up weights as hc8 (INT8 with an FP16 scale per 32 rows). Opt-in: it changes the results slightly.
   bool enable_hc8_{false};
 

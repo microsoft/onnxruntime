@@ -39,10 +39,10 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
   ORT_ENFORCE(num_branches_ > 0, "HyperConnectionLowRankMix requires a positive num_branches");
   ORT_ENFORCE(gate_div_ != 0.0f, "gate_div must be non-zero");
   const Tensor* constant_input = nullptr;
-  weights_are_constant_ = info.TryGetConstantInput(1, &constant_input) &&
-                          info.TryGetConstantInput(2, &constant_input) &&
-                          info.TryGetConstantInput(3, &constant_input) &&
-                          info.TryGetConstantInput(4, &constant_input);
+  down_weight_is_constant_ = info.TryGetConstantInput(2, &constant_input);
+  up_weight_is_constant_ = info.TryGetConstantInput(3, &constant_input);
+  weights_are_constant_ = info.TryGetConstantInput(1, &constant_input) && down_weight_is_constant_ &&
+                          up_weight_is_constant_ && info.TryGetConstantInput(4, &constant_input);
   // hc8 halves the weight traffic of the decode kernels but rounds the weights to INT8 (one FP16 scale per 32 rows),
   // so it is opt-in: session config ep.cuda.hyper_connection_hc8 ("0" or "1"), else ORT_HYPER_CONNECTION_HC8 (default
   // off).
@@ -138,18 +138,20 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   const Tensor* prev_post_gate = context->Input<Tensor>(6);
 
   if (decode_l2_prefetch::Active()) {
-    // The down then up matrices, in the order the kernels read them; the keys tell the two apart.
-    auto note = [&](const void* key, const int8_t* q8, int64_t rows, int64_t cols, const Tensor* fallback) {
+    // The down then up matrices, in the order the kernels read them; the keys tell the two apart. The prefetch keeps
+    // the addresses for later decode steps: the kernel's packed buffers or constant weights only.
+    auto note = [&](const void* key, const int8_t* q8, int64_t rows, int64_t cols, const Tensor* fallback,
+                    bool fallback_is_constant) {
       if (q8 != nullptr) {
         const size_t q8_bytes = (static_cast<size_t>(rows * cols) + 255u) & ~size_t{255u};
         decode_l2_prefetch::NoteWeights(GetSessionKey(), key, q8,
                                         q8_bytes + static_cast<size_t>((rows / 32) * cols) * sizeof(uint16_t));
-      } else if (fallback != nullptr && fallback->Location().device.Type() == OrtDevice::GPU) {
+      } else if (fallback != nullptr && fallback_is_constant && fallback->Location().device.Type() == OrtDevice::GPU) {
         decode_l2_prefetch::NoteWeights(GetSessionKey(), key, fallback->DataRaw(), fallback->SizeInBytes());
       }
     };
-    note(&down_q8_, down_q8_, down_k_, down_rank_, down_weight);
-    note(&up_q8_, up_q8_, up_rank_, up_k_, up_weight);
+    note(&down_q8_, down_q8_, down_k_, down_rank_, down_weight, down_weight_is_constant_);
+    note(&up_q8_, up_q8_, up_rank_, up_k_, up_weight, up_weight_is_constant_);
   }
 
   hyper_connection::StreamShape params;
