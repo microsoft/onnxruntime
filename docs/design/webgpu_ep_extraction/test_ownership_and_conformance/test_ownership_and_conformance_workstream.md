@@ -13,7 +13,7 @@ applicable CI lanes, and incrementally migrate the repository's generic operator
 integration, not the end state. Plugin EPs use the same corpus, execution, and comparison through plugin setup.
 
 Before WebGPU extraction, migrate **all WebGPU-applicable generic operator tests**, preserving equivalent execution
-and relevant assertions in applicable WebGPU lanes. Export alone, a converter round trip, a representative subset,
+and relevant assertions in applicable WebGPU lanes. Export alone, a JSON generation check, a representative subset,
 or continued private test-binary execution does not satisfy that milestone. Missing tester functionality cannot be
 turned into a skip and counted as migration. Broader repository migration continues after the WebGPU milestone.
 
@@ -34,9 +34,9 @@ See the [pilot README](../../../../onnxruntime/test/ep_op_conformance/README.md)
 | Term | Meaning |
 | --- | --- |
 | EP op conformance suite | The portable operator cases together with their execution and result semantics |
-| EP op conformance kit | Planned versioned distribution of standalone runner source, generated cases, contracts, and provenance; optional prebuilt runners |
-| Runner source kit | Runner source, bundled public ORT headers, build files and dependency declarations, notices, build instructions, and commit/path metadata; no cases, Python tooling, CI scripts, or private libraries |
-| Case archive | Immutable platform-neutral generated cases and associated contract/provenance metadata, independently identifiable from runner source |
+| EP op conformance kit | Planned versioned distribution bundling standalone runner source with the cases generated from the same commit, contracts, and provenance; optional prebuilt runners from that commit |
+| Runner source kit | Current CI package of runner source, bundled public ORT headers, build files and dependency declarations, notices, build instructions, and commit/path metadata; to be merged with the case archive into the kit |
+| Case archive | Current CI package of immutable platform-neutral generated cases and associated contract/provenance metadata; to be merged with the runner source kit into the kit |
 | Provider profile | Target setup/options and explicit, reviewable case exclusions; no alternate goldens or pilot comparison overrides |
 | Migration target set | The generic C++ operator tests to migrate, including their variants and assertions and additions/changes during migration |
 | WebGPU generic parity | Migration of all WebGPU-applicable generic tests with equivalent execution/assertions in applicable WebGPU lanes |
@@ -109,26 +109,30 @@ they migrate. A thin in-tree consumer may reuse artifacts and shared validation;
 
 ## C++ migration workflow
 
-This pilot revision documents the process; it does not implement the converter or migrate existing cases:
+This pilot revision documents the process; it does not implement JSON export or migrate existing cases. The
+[migration readiness plan](migration_readiness_plan.md#r5-migration-tooling) replaces the earlier
+export-artifacts-then-convert route with direct JSON export:
 
 The target C++ tests define the migration scope. Migration moves a test from C++ to the canonical conformance form
 and removes the original C++ case. It requires equivalent execution and assertions in blocking CI for every applicable
 existing EP consumer and lane. A retained C++ copy, including a placeholder, means the test is not fully migrated.
 
-1. Export concrete ONNX models, inputs, authored expected outputs, explicit comparison policies, assignment
-  requirements, and source provenance from the generic C++ variant. Continue original checks during validation.
-2. Convert those artifacts to readable JSON for review/check-in, then generate executable model/tensor/manifest
-  artifacts from JSON for the same native runner. JSON becomes the single canonical definition at transfer.
+1. Export readable JSON definitions directly from the generic C++ variant: graph, inputs, authored expected outputs,
+  explicit comparison policies, and `migrated_from` provenance; the generator derives assignment requirements. No
+  artifact-to-JSON converter is used. Continue original checks during validation.
+2. Review and check in the JSON, then generate executable model/tensor/manifest artifacts from it for the same native
+  runner. JSON becomes the single canonical definition at transfer.
 3. Preserve graph semantics, dtypes, initializer roles, assignment, and assertions. Reject anything unrepresentable;
   add tester functionality only for concrete migration needs, each with focused tests. Do not silently cast or drop.
-4. Validate artifact-to-JSON-to-artifact round trips and equivalent execution/checks in applicable lanes. Audit custom
-  verifiers and assertions outside export, such as `GetFetches()` checks and guards, before claiming equivalence.
+4. Validate that artifacts generated from the exported JSON execute with checks equivalent to the original C++ test in
+  applicable lanes. Audit custom verifiers and assertions outside export, such as `GetFetches()` checks and guards,
+  before claiming equivalence.
 5. Transfer canonical ownership to JSON and remove the original C++ case only after verifying equivalent replacement
   coverage in every applicable existing EP CI lane. Until then, keep C++ canonical and preserve its execution.
   Generated binaries are always derived, never a second maintained test corpus.
 
 The [design](ep_operator_conformance_design.md#c-migration-workflow-proposed) specifies the acceptance criteria.
-The current float32 single-node authoring subset cannot represent all generic tests; unsupported conversion is a
+The current float32 single-node authoring subset cannot represent all generic tests; unsupported export is a
 migration blocker, not completed coverage or a reason to weaken existing assertions.
 
 ## Regression protection before extraction
@@ -192,7 +196,7 @@ plugin and fresh C++ capture, and 10 comparator checks pass. CPU/sample-plugin r
 are verified. Minimum-runtime CPU checks pass on ORT 1.24.4; canonical generic Azure append reaches the expected
 CPU-fallback session rejection, not successful Azure inference. DirectML 1.24.4 failed device setup on this host; no
 successful existing non-plugin non-CPU or real WebGPU run is established. The sample plugin validates the harness,
-and assignment proves ORT dispatch rather than internal hardware use. Converter/migration, broader values/validators,
+and assignment proves ORT dispatch rather than internal hardware use. JSON export/migration, broader values/validators,
 and release kits remain future work; static and browser/Wasm hosts remain separate.
 
 ## Coverage continuity rules
@@ -271,6 +275,9 @@ and harness behavior, not release publication or WebGPU parity.
 
 ### 3. Existing EP CI adoption
 
+The [migration readiness plan](migration_readiness_plan.md) details the EP lane inventory, phases, and the gate that
+must pass before generic migration begins in earnest.
+
 **Deliverables:** integrate all supported built-in EPs incrementally in their existing applicable runtime lanes.
 Start with these workflow changes, preserving normal dependencies and device setup:
 
@@ -296,11 +303,12 @@ evidence. Representative integrations do not complete all-EP adoption or the Web
 ### 4. Incremental generic migration
 
 **Dependencies:** before migrating each case, package 3 must establish blocking replacement execution with equivalent
-assertions in every applicable existing EP CI lane, including CPU through package 1. Export, conversion tooling, and
-trial validation may proceed earlier as preparation, with the original C++ case remaining canonical and running.
+assertions in every applicable existing EP CI lane, including CPU through package 1. JSON export tooling and trial
+validation may proceed earlier as preparation, with the original C++ case remaining canonical and running.
+Migration in earnest starts after the [readiness gate](migration_readiness_plan.md#migration-readiness-gate).
 
-Move each generic C++ test to the canonical conformance form through concrete export, readable JSON, generation,
-and round-trip checks, removing the original C++ case as part of the move. Extend the tester for concrete needs with
+Move each generic C++ test to the canonical conformance form through direct JSON export, generation, and equivalent
+execution checks, removing the original C++ case as part of the move. Extend the tester for concrete needs with
 focused tests.
 
 ### 5. WebGPU parity gate
@@ -313,8 +321,9 @@ of unrelated EP adoption or generic migration. EP-specific/browser continuity re
 
 ### 6. Broader migration and distribution
 
-Broader generic migration may proceed alongside WebGPU work and continues after its parity milestone. Use the
-validated packaging from package 2 as the release-preparation path for immutable source-kit/case previews and
+Broader generic migration may proceed alongside WebGPU work and continues after its parity milestone. Merge the
+runner source kit and case archive into one kit per commit; runner and cases are supported only as a same-commit
+pair. Use the validated packaging from package 2 as the release-preparation path for immutable kit previews and
 compatible release/nightly kits, with optional prebuilt runners. Kit publication does not depend on completed
 migration; publication and release ownership remain to be established.
 
@@ -363,8 +372,9 @@ before extraction, but remains in the broader migration target. Loss of applicab
   equivalent applicable-lane execution; broader generic-test migration continues afterwards.
 - Broader migration completes when every repository generic C++ operator test has an equivalent portable replacement
   for its applicable EP consumers and CI lanes, including additions and changes during migration.
-- ORT publishes and consumes usable immutable runner source and generated case archives, with compatible runtime
-  requirements and provenance recorded; prebuilt runners remain optional for tested platforms.
+- ORT publishes and consumes usable immutable kits bundling runner source with the generated cases from the same
+  commit, with compatible runtime requirements and provenance recorded; prebuilt runners remain optional for tested
+  platforms.
 - CPU, legacy public-append targets, and plugin targets share case bytes and validators; no target-specific golden
   corpus or independently maintained validation path exists.
 - Canonical-source transfers preserve every applicable existing consumer; JSON is the single maintained definition
@@ -375,5 +385,6 @@ before extraction, but remains in the broader migration target. Loss of applicab
 
 - Which applicability evidence and CI checks best expose additions and changes to the generic test population?
 - Which concrete migrations next require dtype support, bounded validators, expected-error stages, or partial assignment?
-- What release/schema compatibility and provenance contracts should preview and release kits enforce?
+- What compatibility policy should provider profiles and run reports follow across kit versions? Authoring JSON and
+  case manifests need none, because runner and cases ship as a same-commit pair.
 - Which later host integrations can reuse the portable contract without changing its meaning?

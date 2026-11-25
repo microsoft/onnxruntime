@@ -120,16 +120,21 @@ semantics. Custom verifiers, expected failures, and disabled/sorted verification
 do not capture arbitrary follow-up C++ assertions. The [comparison contract](TEST_CONTRACTS.md#execution-and-comparison)
 also identifies the legacy infinity-comparison behavior that portable replay does not retain.
 
-Export is a transition tool, not an automated conversion of C++ source into authoring JSON. Before retiring a test:
+The current exporter writes replay artifacts, not authoring JSON. Direct JSON export from `OpTester` is proposed
+migration tooling, not implemented yet. Before retiring a test:
 
 1. Export and replay it while keeping the original test running.
 2. Preserve each authored variant, expected result, comparison policy, and any additional assertions in an equivalent
-   supported form. Reauthor JSON cases explicitly where appropriate; an artifact-to-JSON converter is not implemented.
+   supported form. The current exporter does not write authoring JSON, and no artifact-to-JSON converter is planned;
+   the proposed migration tooling will export JSON directly from `OpTester`.
 3. Establish equivalent blocking execution in every applicable EP CI lane before removing the original coverage.
 
-A retained C++ case plus an exported copy is not a completed migration. Broader migration and extraction requirements
-are described in the [design](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/ep_operator_conformance_design.md)
-and [workstream](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md).
+A retained C++ case plus an exported copy is not a completed migration. Begin migration in earnest only after the
+[readiness gate](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#migration-readiness-gate).
+Broader migration and extraction requirements
+are described in the [design](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/ep_operator_conformance_design.md),
+[workstream](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md),
+and [migration readiness plan](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md).
 
 ## Built-in EP integration
 
@@ -215,6 +220,6 @@ Provider execution and infrastructure validation have separate check results.
 
 ## Remaining work
 
-Remaining work includes broader dtypes/model forms, expected-error cases, custom validators, artifact-to-JSON
-conversion, broader EP CI adoption, and release publication. The existing generic C++ test corpus has not been
+Remaining work includes broader dtypes/model forms, expected-error cases, custom validators, direct JSON export from
+`OpTester`, broader EP CI adoption, and release publication. The existing generic C++ test corpus has not been
 migrated into this suite. Browser/Wasm hosting and EP-specific test migration are separate workstreams.
