@@ -1980,6 +1980,7 @@ class TestGgufPackedOps(unittest.TestCase):
             "ep.cuda.moe_packed_host_vmm_prefault": "1",
             "ep.cuda.moe_packed_cpu_spin_us": "10000",
             "ep.cuda.moe_packed_l2_prefetch": "1",
+            "ep.cuda.moe_packed_cpu_thread_priority": "highest",
         }
         # No resident experts: every decode route runs on the CPU.
         session = self._offload_session(model, 4096, settings)
@@ -1988,6 +1989,11 @@ class TestGgufPackedOps(unittest.TestCase):
         got = self._run_offload_decode_rows(session, x, logits, dtype)
         ref = _moe_reference(x, logits, *weights, top_k, dtype, True, round_weights=False)
         self._assert_rounding_parity(got, ref, dtype)
+        if sys.platform == "win32":
+            # The CPU expert pool's workers raise themselves before the jobs that follow the request.
+            priorities = self._windows_thread_priorities("qmoe-spin")
+            self.assertTrue(priorities)
+            self.assertTrue(all(p == 2 for p in priorities), priorities)  # THREAD_PRIORITY_HIGHEST
         del session
         gc.collect()
 
@@ -2001,9 +2007,58 @@ class TestGgufPackedOps(unittest.TestCase):
             ("ep.cuda.moe_packed_host_vmm_prefault", ""),
             ("ep.cuda.moe_packed_cpu_spin_us", "10ms"),
             ("ep.cuda.moe_packed_l2_prefetch", "on"),
+            ("ep.cuda.moe_packed_cpu_thread_priority", "high"),
         ):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(Exception, key):
                 self._offload_session(model, 4096, {key: value})
+
+    @staticmethod
+    def _windows_thread_priorities(description):
+        """The priorities of the threads of this process whose description is `description`."""
+        kernel32 = ctypes.WinDLL("kernel32")
+
+        class ThreadEntry32(ctypes.Structure):
+            _fields_ = (
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ThreadID", ctypes.c_uint32),
+                ("th32OwnerProcessID", ctypes.c_uint32),
+                ("tpBasePri", ctypes.c_long),
+                ("tpDeltaPri", ctypes.c_long),
+                ("dwFlags", ctypes.c_uint32),
+            )
+
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Thread32First.argtypes = (ctypes.c_void_p, ctypes.POINTER(ThreadEntry32))
+        kernel32.Thread32Next.argtypes = (ctypes.c_void_p, ctypes.POINTER(ThreadEntry32))
+        kernel32.OpenThread.restype = ctypes.c_void_p
+        kernel32.GetThreadDescription.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p))
+        kernel32.GetThreadPriority.argtypes = (ctypes.c_void_p,)
+        kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        thread_query_limited_information = 0x0800
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+        priorities = []
+        try:
+            entry = ThreadEntry32()
+            entry.dwSize = ctypes.sizeof(entry)
+            pid = kernel32.GetCurrentProcessId()
+            more = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+            while more:
+                if entry.th32OwnerProcessID == pid:
+                    thread = kernel32.OpenThread(thread_query_limited_information, False, entry.th32ThreadID)
+                    if thread:
+                        name = ctypes.c_wchar_p()
+                        # Any non-negative HRESULT is a success (it can be HRESULT_FROM_NT(STATUS_SUCCESS)).
+                        if kernel32.GetThreadDescription(thread, ctypes.byref(name)) >= 0:
+                            if name.value == description:
+                                priorities.append(kernel32.GetThreadPriority(thread))
+                            kernel32.LocalFree(ctypes.cast(name, ctypes.c_void_p))
+                        kernel32.CloseHandle(thread)
+                more = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snapshot)
+        return priorities
 
     @staticmethod
     def _loaded_cuda_ep_function(name):

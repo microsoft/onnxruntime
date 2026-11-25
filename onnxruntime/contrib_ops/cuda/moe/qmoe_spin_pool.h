@@ -189,8 +189,6 @@ inline bool IsWinEnvEnabled(const char* name, bool default_value) noexcept {
 }
 
 // Opts the calling CPU expert thread (spin worker, doorbell or prefill split worker) out of EcoQoS power throttling.
-// ORT_QMOE_CPU_THREAD_PRIORITY=highest also raises it to THREAD_PRIORITY_HIGHEST. That is opt-in: these threads busy-wait
-// on their cores, and at a raised priority they would preempt the host application's normal-priority threads there.
 inline void ConfigureWindowsCpuExpertThread() noexcept {
 #if defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
   static std::once_flag proc_once;
@@ -209,12 +207,32 @@ inline void ConfigureWindowsCpuExpertThread() noexcept {
   ts.StateMask = 0;
   static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &ts, sizeof(ts)));
 #endif
-  static const bool raise_priority = [] {
+}
+
+// Whether the CPU expert threads of the process run at THREAD_PRIORITY_HIGHEST, where other threads cannot preempt them
+// on their cores. It is opt-in, since raised busy-waiting threads preempt the host application's normal-priority
+// threads there: ORT_QMOE_CPU_THREAD_PRIORITY=highest, or a session that asks for it (RaiseWindowsCpuExpertThreads).
+// The threads serve every session, so they stay raised once any session asked.
+inline std::atomic<bool>& WindowsCpuExpertThreadsRaised() noexcept {
+  static std::atomic<bool> raised{[] {
     char buf[16]{};
     const DWORD n = GetEnvironmentVariableA("ORT_QMOE_CPU_THREAD_PRIORITY", buf, static_cast<DWORD>(sizeof(buf)));
     return n > 0 && n < sizeof(buf) && _stricmp(buf, "highest") == 0;
-  }();
-  if (raise_priority) static_cast<void>(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
+  }()};
+  return raised;
+}
+
+inline void RaiseWindowsCpuExpertThreads() noexcept {
+  WindowsCpuExpertThreadsRaised().store(true, std::memory_order_relaxed);
+}
+
+// Raises the calling CPU expert thread once that is asked for; `raised` is the thread's state. The threads call it
+// before each job, so a session created after they started still raises them.
+inline void UpdateWindowsCpuExpertThreadPriority(bool& raised) noexcept {
+  if (!raised && WindowsCpuExpertThreadsRaised().load(std::memory_order_relaxed)) {
+    static_cast<void>(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
+    raised = true;
+  }
 }
 
 inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nullptr) {
@@ -376,6 +394,15 @@ inline size_t SpinPoolBatchSize(size_t count, size_t threads, size_t requested) 
 inline void NameCurrentThread(const char* name) noexcept {
 #if defined(__linux__)
   static_cast<void>(pthread_setname_np(pthread_self(), name));
+#elif defined(_WIN32)
+  // SetThreadDescription needs Windows 10 1607, so it is looked up; earlier systems keep the thread unnamed.
+  using SetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+  static const auto set_description = reinterpret_cast<SetThreadDescriptionFn>(
+      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"));
+  if (set_description == nullptr) return;
+  wchar_t wide[32]{};
+  for (size_t i = 0; i + 1 < std::size(wide) && name[i] != '\0'; ++i) wide[i] = static_cast<wchar_t>(name[i]);
+  static_cast<void>(set_description(GetCurrentThread(), wide));
 #else
   static_cast<void>(name);
 #endif
@@ -558,6 +585,7 @@ class SpinPool final {
     }
 #elif defined(_WIN32)
     ConfigureWindowsCpuExpertThread();
+    bool raised_priority = false;
     const int cpu = CpuForWorker(worker_idx);
     if (cpu >= 0 && cpu < static_cast<int>(sizeof(DWORD_PTR) * 8)) {
       if (SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{1} << cpu) != 0) {
@@ -570,6 +598,9 @@ class SpinPool final {
     (void)worker_idx;
 #endif
     while (!stop_.load(std::memory_order_relaxed)) {
+#if defined(_WIN32) && !defined(QMOE_SPIN_POOL_LINUX_AFFINITY)
+      UpdateWindowsCpuExpertThreadPriority(raised_priority);
+#endif
       RunTasks();
       auto idle_since = std::chrono::steady_clock::now();
       for (uint32_t spins = 1; !stop_.load(std::memory_order_relaxed); ++spins) {

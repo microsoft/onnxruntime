@@ -223,6 +223,12 @@ constexpr const char* kCpuSpinUsConfig = "ep.cuda.moe_packed_cpu_spin_us";
 // "1": while the GPU waits for a layer's CPU experts, a side stream prefetches into L2 the weights that the session
 // reads before its next MoE layer. Default "0".
 constexpr const char* kL2PrefetchConfig = "ep.cuda.moe_packed_l2_prefetch";
+// "highest": on Windows the CPU expert threads (the pool's workers, the doorbell and the prefill split workers) run at
+// THREAD_PRIORITY_HIGHEST, so other threads do not preempt them on their cores; "normal" (default) leaves them at
+// normal priority. At the raised priority they preempt the host application's normal-priority threads on those cores,
+// so only a process that dedicates them to inference should ask for it. The threads serve every session of the process,
+// so they stay raised once any session asked (or with ORT_QMOE_CPU_THREAD_PRIORITY=highest).
+constexpr const char* kCpuThreadPriorityConfig = "ep.cuda.moe_packed_cpu_thread_priority";
 
 bool ResolveOnOff(const OpKernelInfo& info, const char* key, bool env_value) {
   const std::optional<std::string> value = info.GetConfigOptions().GetConfigEntry(key);
@@ -271,6 +277,11 @@ MoEPackedSessionSettings ResolveMoEPackedSessionSettings(const OpKernelInfo& inf
   s.cpu_spin_us = ResolveInt(info, kCpuSpinUsConfig, std::clamp(env_spin_us, 0, 1000000), 0, 1000000);
   s.l2_prefetch = ResolveOnOff(info, kL2PrefetchConfig,
                                ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_L2_PREFETCH", 0) != 0);
+  if (const std::optional<std::string> priority = info.GetConfigOptions().GetConfigEntry(kCpuThreadPriorityConfig)) {
+    ORT_ENFORCE(*priority == "normal" || *priority == "highest", kCpuThreadPriorityConfig,
+                " must be \"normal\" or \"highest\", got \"", *priority, "\"");
+    s.raise_cpu_thread_priority = *priority == "highest";
+  }
   return s;
 }
 
@@ -2299,6 +2310,7 @@ class MoEPackedDoorbellService {
     qmoe::NameCurrentThread("moepacked-db");
 #if defined(_WIN32)
     qmoe::ConfigureWindowsCpuExpertThread();
+    bool raised_priority = false;
     int init_threads = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -2315,6 +2327,9 @@ class MoEPackedDoorbellService {
     auto last_active = std::chrono::steady_clock::now();
     for (;;) {
       if (stop_.load(std::memory_order_acquire)) return;
+#if defined(_WIN32)
+      qmoe::UpdateWindowsCpuExpertThreadPriority(raised_priority);
+#endif
       bool did_work = false;
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -2522,6 +2537,7 @@ class MoEPackedPrefillCpuSplitRunner {
   void WorkerLoop() {
 #if defined(_WIN32)
     qmoe::ConfigureWindowsCpuExpertThread();
+    bool raised_priority = false;
 #endif
     std::vector<int> tok_to_compact;
     std::vector<int> unique_tokens;
@@ -2542,6 +2558,9 @@ class MoEPackedPrefillCpuSplitRunner {
         total_routes = job_total_routes_;
         has_job_ = false;
       }
+#if defined(_WIN32)
+      qmoe::UpdateWindowsCpuExpertThreadPriority(raised_priority);
+#endif
 
       if (st != nullptr && total_routes > 0 && !job_experts_.empty()) {
         const int hidden_size = st->hidden_size;
@@ -5365,6 +5384,9 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
         SetNodeCpuQ8Mode(this, parsed_q8_mode);
       }
       settings_ = ResolveMoEPackedSessionSettings(info);
+#if defined(_WIN32)
+      if (settings_.raise_cpu_thread_priority) qmoe::RaiseWindowsCpuExpertThreads();
+#endif
       offload_source_desc_.op_type = "MoEPacked";
       offload_source_desc_.quant_type = "gguf";
       offload_source_desc_.stable_node_id = info.node().Name();
