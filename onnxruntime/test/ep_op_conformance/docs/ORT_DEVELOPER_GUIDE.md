@@ -183,11 +183,11 @@ version policy are not implemented.
 
 ## Checking the infrastructure
 
-The comparator is registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the default):
+Runner unit tests are registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the default):
 
 ```powershell
-cmake --build "$OrtBuild" --config Release --target ep_op_conformance_comparison_test
-ctest --test-dir "$OrtBuild/ep_op_conformance" -C Release --output-on-failure -R '^ep_op_conformance_comparison$'
+cmake --build "$OrtBuild" --config Release --target ep_op_conformance_unit_tests
+ctest --test-dir "$OrtBuild/ep_op_conformance" -C Release --output-on-failure -R '^ep_op_conformance_unit_tests$'
 python -m unittest discover -s "$Conformance/tools" -p 'test_infrastructure.py'
 python -m unittest discover -s "$Conformance/tools" -p 'test_package_cases.py'
 python "$Conformance/tools/test_runner.py" --runner "$Runner" --runtime "$Runtime" -v

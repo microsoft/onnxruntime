@@ -2,7 +2,6 @@
 # Licensed under the MIT License.
 
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,98 +19,6 @@ from package_cases import verify
 from package_source_kit import create as create_source_kit
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-class BuildConfigurationTest(unittest.TestCase):
-    def test_explicit_mode_and_language_standard(self):
-        cmake = shutil.which("cmake")
-        if cmake is None:
-            self.skipTest("CMake is required for the standalone configuration check")
-        dependencies = (
-            "EP_OP_CONFORMANCE_JSON_INCLUDE_DIR",
-            "EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR",
-            "EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR",
-            "EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY",
-            "EP_OP_CONFORMANCE_PROTOBUF_LIBRARY",
-        )
-        for supplied, build_tests, error in (
-            *(
-                (dependencies[:index] + dependencies[index + 1 :], True, f"missing {name}")
-                for index, name in enumerate(dependencies)
-            ),
-            (dependencies, True, ""),
-            (dependencies, False, ""),
-            (dependencies[:1], True, "Set all dependency paths or leave all unset"),
-        ):
-            with (
-                self.subTest(supplied=supplied, build_tests=build_tests),
-                tempfile.TemporaryDirectory() as temporary,
-            ):
-                root = Path(temporary)
-                result = subprocess.run(
-                    [
-                        cmake,
-                        "-S",
-                        str(ROOT / "runner"),
-                        "-B",
-                        str(root / "build"),
-                        "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
-                        f"-DEP_OP_CONFORMANCE_BUILD_TESTS={'ON' if build_tests else 'OFF'}",
-                        *[f"-D{name}={'unused' if name in supplied else ''}" for name in dependencies],
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if error:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(error, " ".join((result.stdout + result.stderr).split()))
-                else:
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    cache = (root / "build/CMakeCache.txt").read_text(encoding="utf-8")
-                    self.assertIn("CMAKE_PROJECT_NAME:STATIC=ort_ep_op_conformance", cache)
-                    self.assertNotIn("EP_OP_CONFORMANCE_FETCH_DEPS", cache)
-                    self.assertNotIn("EP_OP_CONFORMANCE_ORT_INCLUDE_DIR", cache)
-                    self.assertNotIn("BUILD_TESTING:", cache)
-                    for suffix in ("RUNTIME", "PLUGIN", "CPP_CASES"):
-                        self.assertNotIn(f"EP_OP_CONFORMANCE_TEST_{suffix}:", cache)
-                    targets = (root / "build/CMakeFiles/TargetDirectories.txt").read_text(encoding="utf-8")
-                    self.assertIn("ep_op_conformance_test_runner.dir", targets)
-                    self.assertEqual("ep_op_conformance_comparison_test.dir" in targets, build_tests)
-                    ctest = root / "build/CTestTestfile.cmake"
-                    if build_tests:
-                        registered_tests = ctest.read_text(encoding="utf-8")
-                        self.assertIn("ep_op_conformance_comparison", registered_tests)
-                        self.assertNotIn("ep_op_conformance_runner", registered_tests)
-                    else:
-                        self.assertFalse(ctest.exists())
-
-    @unittest.skipUnless((ROOT.parents[2] / "cmake/CMakeLists.txt").is_file(), "Parent build is not in the source kit")
-    def test_parent_runner_requires_exceptions(self):
-        cmake = shutil.which("cmake")
-        if cmake is None:
-            self.skipTest("CMake is required for the parent-build configuration check")
-        with tempfile.TemporaryDirectory() as temporary:
-            result = subprocess.run(
-                [
-                    cmake,
-                    "-S",
-                    str(ROOT.parents[2] / "cmake"),
-                    "-B",
-                    str(Path(temporary) / "build"),
-                    "-Donnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON",
-                    "-Donnxruntime_BUILD_SHARED_LIB=ON",
-                    "-Donnxruntime_MINIMAL_BUILD=OFF",
-                    "-Donnxruntime_EXTENDED_MINIMAL_BUILD=OFF",
-                    "-Donnxruntime_DISABLE_EXCEPTIONS=ON",
-                    "-Donnxruntime_ENABLE_PYTHON=OFF",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("requires C++ exceptions", result.stdout + result.stderr)
 
 
 class DefinitionFieldsTest(unittest.TestCase):
@@ -378,6 +285,7 @@ class SourceKitTest(unittest.TestCase):
             self.assertEqual(metadata["minimum_runtime_api"], 24)
             self.assertIn("runner/CMakeLists.txt", metadata["files"])
             self.assertIn("runner/main.cc", metadata["files"])
+            self.assertIn("runner/test/comparison_test.cc", metadata["files"])
             self.assertEqual(
                 {path.name for path in output.iterdir()},
                 {"runner", "README.md", "LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER", "artifact.json"},

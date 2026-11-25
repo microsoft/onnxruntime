@@ -6,85 +6,81 @@ project(ort_ep_op_conformance LANGUAGES CXX)
 
 option(EP_OP_CONFORMANCE_BUILD_TESTS "Build conformance infrastructure self-tests" ON)
 
-set(EP_OP_CONFORMANCE_JSON_INCLUDE_DIR "" CACHE PATH "Directory containing nlohmann/json.hpp")
-set(EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR "" CACHE PATH "Directory containing generated onnx/onnx-ml.pb.h")
-set(EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR "" CACHE PATH "Matching protobuf include directory")
-set(EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY "" CACHE FILEPATH "Static ONNX protobuf library")
-set(EP_OP_CONFORMANCE_PROTOBUF_LIBRARY "" CACHE FILEPATH "Matching static protobuf library")
+set(cxx_standard_version 20)
+set(cxx_standard_compile_feature cxx_std_${cxx_standard_version})
 
-set(explicit_dependency_options
-  EP_OP_CONFORMANCE_JSON_INCLUDE_DIR
-  EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR
-  EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR
-  EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY
-  EP_OP_CONFORMANCE_PROTOBUF_LIBRARY)
-
-set(has_explicit_dependencies OFF)
-foreach(dependency IN LISTS explicit_dependency_options)
-  if(${dependency})
-    set(has_explicit_dependencies ON)
+# Within an ORT build, ORT's earlier declarations of these names take precedence (fetched or found via vcpkg).
+# Keep versions and archives aligned with ORT's cmake/deps.txt so standalone and in-repo builds match.
+include(FetchContent)
+block(SCOPE_FOR VARIABLES)
+  # Abseil requires everything using it to share one explicitly configured C++ >= 17 standard.
+  if(NOT DEFINED CMAKE_CXX_STANDARD)
+    set(CMAKE_CXX_STANDARD ${cxx_standard_version})
   endif()
-endforeach()
 
-if(has_explicit_dependencies)
-  foreach(dependency IN LISTS explicit_dependency_options)
-    if(NOT ${dependency})
-      message(FATAL_ERROR "Set all dependency paths or leave all unset to fetch them; missing ${dependency}")
-    endif()
-  endforeach()
-endif()
+  set(ABSL_PROPAGATE_CXX_STD ON)
+  set(ABSL_BUILD_TESTING OFF)
+  FetchContent_Declare(abseil_cpp
+    URL https://github.com/abseil/abseil-cpp/archive/refs/tags/20250814.0.zip
+    URL_HASH SHA256=b2bdcf6682d8cb53df365bcc5d6c318a22e55821d9978a10fdb61404c026daff
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
-if(NOT has_explicit_dependencies)
-  include(FetchContent)
-
-  set(protobuf_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(protobuf_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-  set(protobuf_MSVC_STATIC_RUNTIME OFF CACHE BOOL "" FORCE)
-  set(protobuf_WITH_ZLIB OFF CACHE BOOL "" FORCE)
-  set(protobuf_INSTALL ON CACHE BOOL "" FORCE)
+  set(protobuf_BUILD_TESTS OFF)
+  set(protobuf_BUILD_SHARED_LIBS OFF)
+  set(protobuf_MSVC_STATIC_RUNTIME OFF)
+  set(protobuf_WITH_ZLIB OFF)
+  set(protobuf_INSTALL OFF)
   FetchContent_Declare(protobuf
-    URL https://codeload.github.com/protocolbuffers/protobuf/tar.gz/refs/tags/v21.12
-    URL_HASH SHA256=22fdaf641b31655d4b2297f9981fa5203b2866f8332d3c6333f6b0107bb320de
+    URL https://github.com/protocolbuffers/protobuf/releases/download/v33.6/protobuf-33.6.tar.gz
+    URL_HASH SHA256=16498d7dc7967e9b100632138babd4b86b61592beeccdd556f67539d9c231355
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-  FetchContent_MakeAvailable(protobuf)
 
-  set(ONNX_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(ONNX_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
-  set(ONNX_USE_LITE_PROTO ON CACHE BOOL "" FORCE)
-  set(ONNX_ML ON CACHE BOOL "" FORCE)
-  set(ONNX_GEN_PB_TYPE_STUBS OFF CACHE BOOL "" FORCE)
-  set(ONNX_USE_PROTOBUF_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  set(ONNX_BUILD_TESTS OFF)
+  set(ONNX_BUILD_PYTHON OFF)
+  set(ONNX_USE_LITE_PROTO ON)
+  set(ONNX_ML ON)
+  set(ONNX_GEN_PB_TYPE_STUBS OFF)
+  set(ONNX_USE_PROTOBUF_SHARED_LIBS OFF)
+  set(ONNX_INSTALL OFF)
   FetchContent_Declare(onnx
-    URL https://codeload.github.com/onnx/onnx/tar.gz/refs/tags/v1.17.0
-    URL_HASH SHA256=8d5e983c36037003615e5a02d36b18fc286541bf52de1a78f6cf9f32005a820e
+    URL https://github.com/onnx/onnx/archive/refs/tags/v1.23.2.zip
+    URL_HASH SHA256=8e1d61e61314c15fcb5a0b2ee512e7113428a47b4e7f0e525e22e9300981f938
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-  FetchContent_MakeAvailable(onnx)
 
   FetchContent_Declare(nlohmann_json
-    URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.11.3
-    URL_HASH SHA256=0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406
+    URL https://github.com/nlohmann/json/archive/refs/tags/v3.11.3.zip
+    URL_HASH SHA256=04022b05d806eb5ff73023c280b68697d12b93e1b7267a0b22a1a39ec7578069
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-  FetchContent_MakeAvailable(nlohmann_json)
 
-  set(EP_OP_CONFORMANCE_JSON_INCLUDE_DIR "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
-  set(EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR "$<TARGET_PROPERTY:onnx_proto,INTERFACE_INCLUDE_DIRECTORIES>")
-  set(EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR "$<TARGET_PROPERTY:protobuf::libprotobuf-lite,INTERFACE_INCLUDE_DIRECTORIES>")
-  set(EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY onnx_proto)
-  set(EP_OP_CONFORMANCE_PROTOBUF_LIBRARY protobuf::libprotobuf-lite)
+  FetchContent_MakeAvailable(abseil_cpp protobuf onnx nlohmann_json)
+
+  if(EP_OP_CONFORMANCE_BUILD_TESTS)
+    FetchContent_Declare(googletest
+      URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.zip
+      URL_HASH SHA256=40d4ec942217dcc84a9ebe2a68584ada7d4a33a8ee958755763278ea1c5e18ff
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(googletest)
+  endif()
+endblock()
+
+if(TARGET libprotobuf-lite AND TARGET utf8_validity)
+  # Protobuf's public headers include utf8_validity.h, but libprotobuf-lite links utf8_validity PRIVATE, so consumers
+  # such as onnx_proto don't get its include directory.
+  # To work around it, we append the utf8_validity to libprotobuf-lite's link interface.
+  # ORT happens to patch protobuf to make this link PUBLIC, which is fine since duplicates in the link interface are
+  # allowed.
+  target_link_libraries(libprotobuf-lite INTERFACE utf8_validity)
 endif()
 
-set(ort_include_dir "${CMAKE_CURRENT_SOURCE_DIR}/ort_1_24_4")
+if(NOT TARGET onnx_proto)
+  add_library(onnx_proto ALIAS ONNX::onnx_proto)
+endif()
 
 add_executable(ep_op_conformance_test_runner main.cc)
-target_compile_features(ep_op_conformance_test_runner PRIVATE cxx_std_20)
+target_compile_features(ep_op_conformance_test_runner PRIVATE ${cxx_standard_compile_feature})
 target_compile_definitions(ep_op_conformance_test_runner PRIVATE ORT_API_MANUAL_INIT ONNX_ML=1 ONNX_API=)
-target_include_directories(ep_op_conformance_test_runner SYSTEM PRIVATE
-  "${ort_include_dir}"
-  "${EP_OP_CONFORMANCE_JSON_INCLUDE_DIR}"
-  "${EP_OP_CONFORMANCE_ONNX_PROTO_INCLUDE_DIR}"
-  "${EP_OP_CONFORMANCE_PROTOBUF_INCLUDE_DIR}")
-target_link_libraries(ep_op_conformance_test_runner PRIVATE
-  "${EP_OP_CONFORMANCE_ONNX_PROTO_LIBRARY}" "${EP_OP_CONFORMANCE_PROTOBUF_LIBRARY}" ${CMAKE_DL_LIBS})
+target_include_directories(ep_op_conformance_test_runner SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ort_1_24_4")
+target_link_libraries(ep_op_conformance_test_runner PRIVATE onnx_proto nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
 
 if(MSVC)
   target_compile_options(ep_op_conformance_test_runner PRIVATE /W4 /WX)
@@ -92,10 +88,12 @@ endif()
 
 if(EP_OP_CONFORMANCE_BUILD_TESTS)
   enable_testing()
-  add_executable(ep_op_conformance_comparison_test comparison_test.cc)
-  target_compile_features(ep_op_conformance_comparison_test PRIVATE cxx_std_20)
+  add_executable(ep_op_conformance_unit_tests test/comparison_test.cc)
+  target_compile_features(ep_op_conformance_unit_tests PRIVATE ${cxx_standard_compile_feature})
+  target_include_directories(ep_op_conformance_unit_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(ep_op_conformance_unit_tests PRIVATE GTest::gtest_main)
   if(MSVC)
-    target_compile_options(ep_op_conformance_comparison_test PRIVATE /W4 /WX)
+    target_compile_options(ep_op_conformance_unit_tests PRIVATE /W4 /WX)
   endif()
-  add_test(NAME ep_op_conformance_comparison COMMAND ep_op_conformance_comparison_test)
+  add_test(NAME ep_op_conformance_unit_tests COMMAND ep_op_conformance_unit_tests)
 endif()
