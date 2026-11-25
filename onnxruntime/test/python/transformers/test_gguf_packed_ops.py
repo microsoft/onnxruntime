@@ -2005,6 +2005,67 @@ class TestGgufPackedOps(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(Exception, key):
                 self._offload_session(model, 4096, {key: value})
 
+    @staticmethod
+    def _loaded_cuda_ep_function(name):
+        # An export of the CUDA EP library that the sessions loaded (the in-tree provider and the plugin share the file
+        # name), so that it acts on their process-wide state. None when the library or the export is not found.
+        library = None
+        if sys.platform == "win32":
+            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+            handle = kernel32.GetModuleHandleW("onnxruntime_providers_cuda.dll")
+            if handle:
+                library = ctypes.CDLL("onnxruntime_providers_cuda.dll", handle=handle)
+        elif os.path.exists("/proc/self/maps"):
+            with open("/proc/self/maps", encoding="utf-8") as maps:
+                paths = [
+                    line.split()[-1] for line in maps if line.rstrip().endswith("/libonnxruntime_providers_cuda.so")
+                ]
+            if paths:
+                library = ctypes.CDLL(paths[0])
+        return getattr(library, name, None) if library is not None else None
+
+    def test_moe_packed_cuda_offload_vram_reclaim_keeps_expert_weights(self):
+        self._require_moe_offload()
+        # Reclaiming VRAM retires GPU slots and copies each retired expert to a pinned host slot. Once the spares run
+        # out, the slot comes from a colder pinned expert, which falls back to its initializer bytes. Prefill waves then
+        # mix pinned experts, copied directly, with staged ones. Outputs must not change.
+        num_experts, hidden_size, inter_size, top_k = 64, 256, 64, 4
+        formats = ((16, 256, 66), (16, 256, 66), (42, 64, 18))  # IQ2_XXS / Q2_0
+        rng = np.random.default_rng(2031)
+        raw_weights, weights, slot_bytes = self._offload_moe_weights(rng, num_experts, hidden_size, inter_size, formats)
+        dtype = TensorProto.FLOAT16
+        model = self._offload_moe_model(num_experts, hidden_size, top_k, dtype, formats, raw_weights)
+
+        def check(session, m):
+            x = rng.standard_normal((m, hidden_size), dtype=np.float32) * 0.2
+            logits = rng.standard_normal((m, num_experts), dtype=np.float32)
+            got = self._run_offload_decode_rows(session, x, logits, dtype)
+            ref = _moe_reference(x, logits, *weights, top_k, dtype, True)
+            np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-3)
+
+        with mock.patch.dict(os.environ, {"ORT_QMOE_SHARED_RESIDENT_LOG": "1"}), self._capture_native_stderr() as cap:
+            # About 40 resident experts (the loans telemetry needs more than 32), and the host holds the other 24 plus
+            # six spare slots.
+            session = self._offload_session(model, 40 * slot_bytes + 4096, {"ep.cuda.moe_packed_cross_layer": "1"})
+            check(session, 1)
+            ensure_free_vram = self._loaded_cuda_ep_function("OrtCudaMoEPackedEnsureFreeVram")
+            if ensure_free_vram is not None:
+                ensure_free_vram.argtypes = [ctypes.c_int, ctypes.c_uint64]
+                ensure_free_vram.restype = ctypes.c_int
+                # No device has this much free memory: the layer retires half of its resident experts.
+                ensure_free_vram(0, 1 << 62)
+                # Decode, then a 64-row prefill whose waves include the demoted experts, then decode again.
+                for m in (1, 3, 64, 2):
+                    check(session, m)
+            del session
+            gc.collect()
+        if ensure_free_vram is None:
+            self.skipTest("OrtCudaMoEPackedEnsureFreeVram is not exported by a loaded CUDA EP library")
+        self.assertRegex(cap[0], r"QMoEOffload loans layer=0 .* demoted=[1-9]")
+        self.assertRegex(cap[0], r"QMoEOffload stream layer=0 .* staged_experts=[1-9]")
+
     def test_moe_packed_cuda_offload_device_working_bytes_includes_metadata_banks(self):
         self._require_moe_offload()
         num_experts, hidden_size, inter_size, top_k = 4, 256, 64, 2

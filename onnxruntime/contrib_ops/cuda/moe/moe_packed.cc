@@ -1953,6 +1953,8 @@ struct MoEPackedOffloadState {
   std::vector<uint8_t> is_evictable_host_expert;
   std::vector<int32_t> decode_touched_evictable_experts;
   std::vector<float> expert_ema;
+  // Position of each expert in the load-time ranking (0 = most routed); breaks EMA ties in TakeColderHostSlot.
+  std::vector<int32_t> profile_rank;
   std::vector<float> x_f32_buf;
   std::vector<float> inter_buf;
   std::vector<gguf_quant::GgufQ8Block> x_q8_buf;
@@ -1974,6 +1976,7 @@ struct MoEPackedOffloadState {
   // Slab lifetime covers every registered layer. Pointer triples can move between compatible layers.
   std::vector<HostSlot> host_slots;
   std::vector<HostSlot> free_host_slots;
+  std::atomic<uint64_t> demoted_host_slots{0};
 
   bool HasHostVmm() const noexcept { return !host_slots.empty(); }
   // CPU experts use Q8_0 activations only when opted in; otherwise decode uses FP32 dot products and prefill keeps
@@ -1991,6 +1994,36 @@ struct MoEPackedOffloadState {
     const HostSlot slot = free_host_slots.back();
     free_host_slots.pop_back();
     return slot;
+  }
+  // When no spare is left, an expert leaving the GPU takes the pinned slot of this layer's coldest host expert (lowest
+  // EMA, then least routed in the load-time ranking), provided that expert is colder than `victim`. Otherwise the
+  // victim, often routed again soon, would run from file-backed pages that the OS may page out under memory pressure
+  // and read back from disk. The demoted expert falls back to its file-backed weights, which hold the same bytes.
+  // `skip(e)` excludes experts whose slot may still be read. The caller ensures nothing else reads host_slots
+  // concurrently.
+  template <typename Skip>
+  HostSlot TakeColderHostSlot(int victim, const Skip& skip) {
+    if (victim < 0 || victim >= num_experts || host_slots.empty()) return {};
+    int coldest = -1;
+    {
+      const std::lock_guard score_lock(decode_scores_mutex);
+      float coldest_ema = expert_ema[static_cast<size_t>(victim)];
+      for (int e = 0; e < num_experts; ++e) {
+        const size_t i = static_cast<size_t>(e);
+        if (!host_slots[i] || host_expert_to_slot[i] >= 0) continue;
+        const float ema = expert_ema[i];
+        const bool colder = ema < coldest_ema ||
+                            (coldest >= 0 && ema == coldest_ema &&
+                             profile_rank[i] > profile_rank[static_cast<size_t>(coldest)]);
+        if (colder && !skip(e)) {
+          coldest = e;
+          coldest_ema = ema;
+        }
+      }
+    }
+    if (coldest < 0) return {};
+    demoted_host_slots.fetch_add(1, std::memory_order_relaxed);
+    return std::exchange(host_slots[static_cast<size_t>(coldest)], {});
   }
 
   BackingSlot BackingFor(int slot) noexcept {
@@ -2074,6 +2107,8 @@ struct MoEPackedOffloadState {
   std::atomic<uint64_t> stream_experts{0};
   std::atomic<uint64_t> stream_routes{0};
   std::atomic<uint64_t> stream_waves{0};
+  // Prefill wave experts without a pinned host copy, which the CPU copies into the staging bank.
+  std::atomic<uint64_t> stream_staged_experts{0};
   std::atomic<bool> prefill_touched_evictable{false};
 
   bool InWarmup() const noexcept {
@@ -3359,13 +3394,22 @@ class MoEPackedDecodePromoManager {
       }
       it.backing = backing;
       if (it.donor == nullptr) it.destination_slot = it.victim_slot;
-      // A mapped-file incoming expert frees no pinned slot: moving its victim to pinned
-      // storage would steadily consume the pool. Keep such exchanges backed by the file.
+      // A mapped-file incoming expert frees no pinned slot, so its victim must not consume the spare pool. Such a
+      // victim, like one that finds no spare, takes the slot of a colder host expert in its layer instead.
       const bool incoming_pinned = static_cast<bool>(st->GetHostSlot(it.cold_exp));
-      if (!empty_slot && donor.HasHostVmm() && incoming_pinned &&
-          !donor.GetHostSlot(old_exp)) {
-        it.spare_owner = st->share_host_spares ? FindHostSpare(donor) : &donor;
-        if (it.spare_owner) it.eviction_host_slot = it.spare_owner->TakeHostSlot();
+      if (!empty_slot && donor.HasHostVmm() && !donor.GetHostSlot(old_exp)) {
+        if (incoming_pinned) {
+          it.spare_owner = st->share_host_spares ? FindHostSpare(donor) : &donor;
+          if (it.spare_owner) it.eviction_host_slot = it.spare_owner->TakeHostSlot();
+        }
+        if (!it.eviction_host_slot) {
+          // Skip this batch's incoming experts: the worker copies them from their slots after this phase.
+          it.eviction_host_slot = donor.TakeColderHostSlot(old_exp, [&](int e) {
+            return std::any_of(pending_.begin(), pending_.end(),
+                               [&](const PendingPromo& p) { return p.st == &donor && p.cold_exp == e; });
+          });
+          it.spare_owner = it.eviction_host_slot ? &donor : nullptr;
+        }
       }
       if (it.donor && !st->share_host_spares && !empty_slot && !donor.GetHostSlot(old_exp) &&
           !it.eviction_host_slot) continue;
@@ -3447,7 +3491,7 @@ class MoEPackedDecodePromoManager {
 
   // A promotion whose copies were not (all) issued: the victim slots stay unmapped (their weights may be partly
   // overwritten; selection refills empty slots first), the victims stay cold on their original host copy, and the
-  // reserved Host-VMM spare slots return to the free list.
+  // reserved Host-VMM slots return to the free list. A colder expert whose slot was taken stays file-backed.
   void RollbackPendingLocked() noexcept {
     for (const auto& it : pending_) {
       auto& donor = it.VictimState();
@@ -3696,21 +3740,26 @@ class MoEPackedDecodePromoManager {
           const int32_t exp = st->slot_to_expert[static_cast<size_t>(s)];
           if (exp >= 0 && exp < st->num_experts && st->host_expert_to_slot[static_cast<size_t>(exp)] == s) {
             if (st->HasHostVmm() && !st->GetHostSlot(exp)) {
-              // KV growth retires GPU slots without returning incoming host slots. Preserve
-              // five of the original six pinned spares per layer for the steady-state swaps.
+              // KV growth retires GPU slots without returning incoming host slots. Preserve five of the original
+              // six pinned spares per layer for the steady-state swaps; beyond them, take a colder expert's slot.
               auto* pool = st->share_host_spares ? FindHostSpare(*st, /*reserve=*/5) : st;
-              if (pool) {
-                if (const auto spare = pool->TakeHostSlot()) {
-                  const auto gpu = st->NativeWeights(s);
-                  if (cudaMemcpy(spare.gate, gpu.gate, st->gate_exp_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-                      cudaMemcpy(spare.up, gpu.up, st->up_exp_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-                      cudaMemcpy(spare.down, gpu.down, st->down_exp_bytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
-                    st->host_slots[static_cast<size_t>(exp)] = spare;
-                  } else {
-                    pool->free_host_slots.push_back(spare);
-                    std::fprintf(stderr, "QMoEOffload failed to copy elastic victim %d:%d; using its original weights\n",
-                                 st->layer_index, exp);
-                  }
+              auto slot = pool ? pool->TakeHostSlot() : MoEPackedOffloadState::HostSlot{};
+              if (!slot) {
+                pool = st;
+                slot = st->TakeColderHostSlot(exp, [](int) { return false; });
+              }
+              if (slot) {
+                // The cudaDeviceSynchronize below completes these copies before the bank shrinks.
+                const auto gpu = st->NativeWeights(s);
+                if (cudaMemcpyAsync(slot.gate, gpu.gate, st->gate_exp_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpyAsync(slot.up, gpu.up, st->up_exp_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpyAsync(slot.down, gpu.down, st->down_exp_bytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                  st->host_slots[static_cast<size_t>(exp)] = slot;
+                } else {
+                  static_cast<void>(cudaGetLastError());
+                  pool->free_host_slots.push_back(slot);
+                  std::fprintf(stderr, "QMoEOffload failed to copy elastic victim %d:%d; using its original weights\n",
+                               st->layer_index, exp);
                 }
               }
             }
@@ -4033,7 +4082,8 @@ MoEPackedOffloadState::~MoEPackedOffloadState() {
                  "QMoEOffload resident layer=%d slots=%d hit_routes=%llu routes=%llu promotions=%llu\n"
                  "QMoEOffload resident_phase layer=%d phase=0 hit_routes=%llu routes=%llu\n"
                  "QMoEOffload resident_phase layer=%d phase=1 hit_routes=%llu routes=%llu\n"
-                 "QMoEOffload stream layer=%d tiles=%llu experts=%llu routes=%llu cpu_routes=0 waves=%llu reused_promotions=0\n",
+                 "QMoEOffload stream layer=%d tiles=%llu experts=%llu routes=%llu cpu_routes=0 waves=%llu reused_promotions=0 "
+                 "staged_experts=%llu\n",
                  eff_layer, logged_pinned_bytes,
                  eff_layer, resident_slots,
                  static_cast<unsigned long long>(p_hits + d_hit_routes),
@@ -4045,16 +4095,18 @@ MoEPackedOffloadState::~MoEPackedOffloadState() {
                  static_cast<unsigned long long>(stream_tiles.load()),
                  static_cast<unsigned long long>(stream_experts.load()),
                  static_cast<unsigned long long>(stream_routes.load()),
-                 static_cast<unsigned long long>(stream_waves.load()));
+                 static_cast<unsigned long long>(stream_waves.load()),
+                 static_cast<unsigned long long>(stream_staged_experts.load()));
     if (d_borrowed_weights) {
       const auto lent = std::count(slot_to_expert.begin(), slot_to_expert.begin() + resident_slots, kLentSlot);
       const auto borrowed = std::count_if(slot_to_expert.begin() + resident_slots, slot_to_expert.end(),
                                           [](int e) { return e >= 0; });
-      std::fprintf(stderr, "QMoEOffload loans layer=%d lent=%lld borrowed=%lld host_spares=%zu mapped_experts=%llu "
-                           "live=%d expert_bytes=%zu\n",
+      std::fprintf(stderr,
+                   "QMoEOffload loans layer=%d lent=%lld borrowed=%lld host_spares=%zu mapped_experts=%llu "
+                   "live=%d expert_bytes=%zu demoted=%llu\n",
                    eff_layer, static_cast<long long>(lent), static_cast<long long>(borrowed),
                    free_host_slots.size(), static_cast<unsigned long long>(decode_mapped_experts),
-                   live_resident_slots, slot_bytes);
+                   live_resident_slots, slot_bytes, static_cast<unsigned long long>(demoted_host_slots.load()));
     }
   }
   if (log_cpu) {
@@ -5488,6 +5540,14 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   st->has_initial_profile = !plan.initial_resident_experts.empty();
   st->host_expert_to_slot.assign(static_cast<size_t>(st->num_experts), -1);
   st->expert_ema.assign(static_cast<size_t>(st->num_experts), 0.0f);
+  st->profile_rank.assign(static_cast<size_t>(st->num_experts), st->num_experts);
+  for (size_t r = 0; r < plan.ranked_experts.size(); ++r) {
+    const int32_t exp = plan.ranked_experts[r];
+    if (exp >= 0 && exp < st->num_experts) {
+      st->profile_rank[static_cast<size_t>(exp)] =
+          std::min(st->profile_rank[static_cast<size_t>(exp)], static_cast<int32_t>(r));
+    }
+  }
 
   st->slot_to_expert.reserve(static_cast<size_t>(st->resident_slots));
   if (st->resident_slots == st->num_experts) {
@@ -6524,13 +6584,11 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         const size_t w_up_bytes = static_cast<size_t>(w_cnt) * st.up_exp_bytes;
         const size_t w_down_bytes = static_cast<size_t>(w_cnt) * st.down_exp_bytes;
 
-        bool wave_all_pinned = true;
+        // Experts with a pinned host copy (a Host-VMM slot or a registered file span) are copied to the GPU straight
+        // from it; the CPU first copies the file-backed ones into this wave's pinned bank, at their wave positions.
+        std::vector<int> staged;
         for (int local_s = 0; local_s < w_cnt; ++local_s) {
-          const int exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
-          if (!st.IsColdPinned(exp)) {
-            wave_all_pinned = false;
-            break;
-          }
+          if (!st.IsColdPinned(cold_experts[static_cast<size_t>(e_begin + local_s)])) staged.push_back(local_s);
         }
 
         if (wave_staging.bank_in_flight[b]) {
@@ -6538,14 +6596,14 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           ORT_RETURN_IF_ERROR(CUDA_CALL(cudaEventSynchronize(wave_staging.h2d_done[b])));
         }
 
-        if (!wave_all_pinned) {
-          uint8_t* p_gate = wave_staging.pinned_bank[b];
-          uint8_t* p_up = p_gate + w_gate_bytes;
-          uint8_t* p_down = p_up + w_up_bytes;
-
-          MoEPackedParallelPool::Instance().ParallelFor(st.cpu_threads, w_cnt * 3, [&](int task_idx) {
-            const int local_s = task_idx / 3;
-            const int bank_id = task_idx - local_s * 3;
+        uint8_t* p_gate = wave_staging.pinned_bank[b];
+        uint8_t* p_up = p_gate + w_gate_bytes;
+        uint8_t* p_down = p_up + w_up_bytes;
+        if (!staged.empty()) {
+          const int num_tasks = static_cast<int>(staged.size()) * 3;
+          MoEPackedParallelPool::Instance().ParallelFor(st.cpu_threads, num_tasks, [&](int task_idx) {
+            const int local_s = staged[static_cast<size_t>(task_idx / 3)];
+            const int bank_id = task_idx % 3;
             const int exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
             if (bank_id == 0) {
               std::memcpy(p_gate + static_cast<size_t>(local_s) * st.gate_exp_bytes,
@@ -6558,6 +6616,9 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
                           st.ColdDownPtr(exp), st.down_exp_bytes);
             }
           });
+          if (!in_warmup) {
+            st.stream_staged_experts.fetch_add(static_cast<uint64_t>(staged.size()), std::memory_order_relaxed);
+          }
           // Release uploaded file-backed pages only when host RAM is critically low (< 3 GiB): discarding them makes
           // every later prefill chunk and decode miss fault the experts back in from storage.
           if (!st.is_evictable_host_expert.empty() && AvailablePhysicalMemoryBytes() < (3ULL << 30)) {
@@ -6601,47 +6662,50 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         if (wave_staging.bank_in_flight[b]) {
           ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamWaitEvent(wave_staging.copy_stream, wave_staging.compute_done[b], 0)));
         }
-        if (wave_all_pinned) {
+        if (staged.size() == static_cast<size_t>(w_cnt)) {
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
+              wave_staging.gpu_bank[b], wave_staging.pinned_bank[b],
+              w_gate_bytes + w_up_bytes + w_down_bytes,
+              cudaMemcpyHostToDevice, wave_staging.copy_stream)));
+        } else {
           uint8_t* g_dst = wave_staging.gpu_bank[b];
           uint8_t* u_dst = g_dst + w_gate_bytes;
           uint8_t* d_dst = u_dst + w_up_bytes;
+          const auto sources = [&](int local_s) -> std::array<const uint8_t*, 3> {
+            const int exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
+            if (st.IsColdPinned(exp)) return {st.ColdGatePtr(exp), st.ColdUpPtr(exp), st.ColdDownPtr(exp)};
+            const size_t s = static_cast<size_t>(local_s);
+            return {p_gate + s * st.gate_exp_bytes, p_up + s * st.up_exp_bytes, p_down + s * st.down_exp_bytes};
+          };
           for (int local_s = 0; local_s < w_cnt;) {
-            const int first_exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
-            const uint8_t* g_src0 = st.ColdGatePtr(first_exp);
-            const uint8_t* u_src0 = st.ColdUpPtr(first_exp);
-            const uint8_t* d_src0 = st.ColdDownPtr(first_exp);
+            const auto src0 = sources(local_s);
             int run_len = 1;
             while (local_s + run_len < w_cnt) {
-              const int next_exp = cold_experts[static_cast<size_t>(e_begin + local_s + run_len)];
-              if (st.ColdGatePtr(next_exp) != g_src0 + static_cast<size_t>(run_len) * st.gate_exp_bytes ||
-                  st.ColdUpPtr(next_exp) != u_src0 + static_cast<size_t>(run_len) * st.up_exp_bytes ||
-                  st.ColdDownPtr(next_exp) != d_src0 + static_cast<size_t>(run_len) * st.down_exp_bytes) {
+              const auto next = sources(local_s + run_len);
+              if (next[0] != src0[0] + static_cast<size_t>(run_len) * st.gate_exp_bytes ||
+                  next[1] != src0[1] + static_cast<size_t>(run_len) * st.up_exp_bytes ||
+                  next[2] != src0[2] + static_cast<size_t>(run_len) * st.down_exp_bytes) {
                 break;
               }
               ++run_len;
             }
             ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
                 g_dst + static_cast<size_t>(local_s) * st.gate_exp_bytes,
-                g_src0,
+                src0[0],
                 static_cast<size_t>(run_len) * st.gate_exp_bytes,
                 cudaMemcpyHostToDevice, wave_staging.copy_stream)));
             ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
                 u_dst + static_cast<size_t>(local_s) * st.up_exp_bytes,
-                u_src0,
+                src0[1],
                 static_cast<size_t>(run_len) * st.up_exp_bytes,
                 cudaMemcpyHostToDevice, wave_staging.copy_stream)));
             ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
                 d_dst + static_cast<size_t>(local_s) * st.down_exp_bytes,
-                d_src0,
+                src0[2],
                 static_cast<size_t>(run_len) * st.down_exp_bytes,
                 cudaMemcpyHostToDevice, wave_staging.copy_stream)));
             local_s += run_len;
           }
-        } else {
-          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
-              wave_staging.gpu_bank[b], wave_staging.pinned_bank[b],
-              w_gate_bytes + w_up_bytes + w_down_bytes,
-              cudaMemcpyHostToDevice, wave_staging.copy_stream)));
         }
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
             wave_staging.d_wave_sorted_routes[b], wave_staging.pinned_sorted_routes[b],
@@ -6724,23 +6788,31 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
             if (best_victim_slot >= 0) {
               slot_claimed[static_cast<size_t>(best_victim_slot)] = 1;
               const int v_exp = st.slot_to_expert[static_cast<size_t>(best_victim_slot)];
-              if (st.GetHostSlot(exp) && v_exp >= 0 && v_exp < st.num_experts &&
-                  !st.GetHostSlot(v_exp) && !st.free_host_slots.empty()) {
-                const auto spare = st.TakeHostSlot();
-                ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
-                    spare.gate,
-                    st.gpu_gate_bank + static_cast<size_t>(best_victim_slot) * st.gate_exp_bytes,
-                    st.gate_exp_bytes, cudaMemcpyDeviceToHost, stream)));
-                ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
-                    spare.up,
-                    st.gpu_up_bank + static_cast<size_t>(best_victim_slot) * st.up_exp_bytes,
-                    st.up_exp_bytes, cudaMemcpyDeviceToHost, stream)));
-                ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
-                    spare.down,
-                    st.gpu_down_bank + static_cast<size_t>(best_victim_slot) * st.down_exp_bytes,
-                    st.down_exp_bytes, cudaMemcpyDeviceToHost, stream)));
-                st.host_slots[v_exp] = spare;
-                st.free_host_slots.push_back(std::exchange(st.host_slots[exp], {}));
+              if (v_exp >= 0 && v_exp < st.num_experts && st.HasHostVmm() && !st.GetHostSlot(v_exp)) {
+                // A mapped incoming expert frees no slot; its victim takes a colder host expert's slot instead. The
+                // CPU-split runner and the wave staging read only experts that this chunk routes.
+                const bool incoming_pinned = static_cast<bool>(st.GetHostSlot(exp));
+                auto slot = incoming_pinned ? st.TakeHostSlot() : MoEPackedOffloadState::HostSlot{};
+                if (!slot) {
+                  slot = st.TakeColderHostSlot(
+                      v_exp, [&](int e) { return !exp_routes[static_cast<size_t>(e)].empty(); });
+                }
+                if (slot) {
+                  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
+                      slot.gate,
+                      st.gpu_gate_bank + static_cast<size_t>(best_victim_slot) * st.gate_exp_bytes,
+                      st.gate_exp_bytes, cudaMemcpyDeviceToHost, stream)));
+                  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
+                      slot.up,
+                      st.gpu_up_bank + static_cast<size_t>(best_victim_slot) * st.up_exp_bytes,
+                      st.up_exp_bytes, cudaMemcpyDeviceToHost, stream)));
+                  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
+                      slot.down,
+                      st.gpu_down_bank + static_cast<size_t>(best_victim_slot) * st.down_exp_bytes,
+                      st.down_exp_bytes, cudaMemcpyDeviceToHost, stream)));
+                  st.host_slots[v_exp] = slot;
+                  if (incoming_pinned) st.free_host_slots.push_back(std::exchange(st.host_slots[exp], {}));
+                }
               }
               if (v_exp >= 0) st.host_expert_to_slot[static_cast<size_t>(v_exp)] = -1;
               if (v_exp >= 0) st.WarmIfMapped(v_exp);
