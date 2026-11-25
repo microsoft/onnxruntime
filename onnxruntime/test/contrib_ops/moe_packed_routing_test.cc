@@ -44,10 +44,10 @@ FullRoutingInputs<T> MakeFullRoutingInputs(int rows, int experts, int k,
   return result;
 }
 
-void RunMoeCuda(OpTester& test) {
+void RunMoeCuda(OpTester& test, float abs_tol = 0.f, float rel_tol = 0.f) {
   std::vector<std::unique_ptr<IExecutionProvider>> providers;
   providers.push_back(DefaultCudaExecutionProvider());
-  test.SetOutputTolerance(0, 0);
+  test.SetOutputTolerance(abs_tol, rel_tol);
   test.Run(SessionOptions{}, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
   ASSERT_FALSE(test.GetFetches().empty()) << "The CUDA test must actually execute";
 }
@@ -807,6 +807,267 @@ TEST(MoEPackedRoutingTest, Iq2NonuniformSingleProductOracleAndEightNineRowEquiva
           ASSERT_EQ(output[index].val, decode_output[index].val) << "index=" << index;
         }
       }
+    }
+  }
+}
+
+TEST(MoEPackedRoutingTest, Iq3XxsNonFiniteScalePreservesSignedInfinity) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "Requires CUDA SM80+";
+  using namespace contrib::gguf_quant;
+  constexpr int hidden = 256;
+  constexpr int intermediate = 64;
+  const int gate_rb = static_cast<int>(GgmlRowBytes(kGgmlTypeIQ3_XXS, hidden));
+  const int down_rb = static_cast<int>(GgmlRowBytes(kGgmlTypeF16, intermediate));
+
+  // Verify both +inf (gate=+inf, up=+finite -> SiLU(+inf)*up = +inf) and -inf (gate=+finite, up=-inf -> SiLU(gate)*(-inf) = -inf)
+  // across decode (rows=1, Fc1Pipe on SM90+) and prefill (rows=129, Fc1SwiGLUBf16Tc). Without the non-finite guard in
+  // PipeIq3GridBf16, fma(inf, 2^23 + b, -inf * 2^23) produces NaN instead of signed infinity.
+  for (bool positive_inf : {true, false}) {
+    std::vector<uint8_t> gate(static_cast<size_t>(intermediate) * gate_rb, 0);
+    std::vector<uint8_t> up(static_cast<size_t>(intermediate) * gate_rb, 0);
+    const uint16_t one_bits = 0x3C00u;
+    const uint16_t inf_bits = positive_inf ? 0x7C00u : 0xFC00u;
+    if (positive_inf) {
+      gate[0] = static_cast<uint8_t>(inf_bits & 0xFFu);
+      gate[1] = static_cast<uint8_t>(inf_bits >> 8);
+      up[0] = static_cast<uint8_t>(one_bits & 0xFFu);
+      up[1] = static_cast<uint8_t>(one_bits >> 8);
+    } else {
+      gate[0] = static_cast<uint8_t>(one_bits & 0xFFu);
+      gate[1] = static_cast<uint8_t>(one_bits >> 8);
+      up[0] = static_cast<uint8_t>(inf_bits & 0xFFu);
+      up[1] = static_cast<uint8_t>(inf_bits >> 8);
+    }
+
+    std::vector<uint8_t> down(static_cast<size_t>(hidden) * down_rb, 0);
+    const MLFloat16 one_f16(1.0f);
+    for (int col = 0; col < hidden; ++col) {
+      auto* row = down.data() + static_cast<size_t>(col) * down_rb;
+      row[0] = static_cast<uint8_t>(one_f16.val & 0xFFu);
+      row[1] = static_cast<uint8_t>(one_f16.val >> 8);
+    }
+
+    for (int rows : {1, 129}) {
+      SCOPED_TRACE(testing::Message() << "positive_inf=" << positive_inf << " rows=" << rows);
+      // Fill all 256 elements with 1.0f so every element of the +/-inf IQ3_XXS block contributes
+      // 1.0 * (+/-inf) = +/-inf rather than IEEE 0.0 * inf = NaN.
+      std::vector<BFloat16> input(static_cast<size_t>(rows) * hidden, BFloat16(1.f));
+      const BFloat16 expected_val = BFloat16::FromBits(positive_inf ? 0x7F80u : 0xFF80u);
+      OpTester test("MoEPacked", 1, kMSDomain);
+      test.AddAttribute("k", int64_t{1});
+      test.AddAttribute("activation_type", std::string("swiglu"));
+      test.AddAttribute("gate_type", static_cast<int64_t>(kGgmlTypeIQ3_XXS));
+      test.AddAttribute("up_type", static_cast<int64_t>(kGgmlTypeIQ3_XXS));
+      test.AddAttribute("down_type", static_cast<int64_t>(kGgmlTypeF16));
+      test.AddAttribute("normalize_routing_weights", int64_t{0});
+      test.AddInput<BFloat16>("input", {rows, hidden}, input);
+      test.AddInput<BFloat16>("router_probs", {rows, 1}, std::vector<BFloat16>(rows, BFloat16(0.f)));
+      test.AddInput<uint8_t>("gate", {1, intermediate, gate_rb}, gate, true);
+      test.AddInput<uint8_t>("up", {1, intermediate, gate_rb}, up, true);
+      test.AddInput<uint8_t>("down", {1, hidden, down_rb}, down, true);
+      test.AddInput<BFloat16>("router_weights", {rows, 1}, std::vector<BFloat16>(rows, BFloat16(1.f)));
+      test.AddOutput<BFloat16>("output", {rows, hidden},
+                               std::vector<BFloat16>(static_cast<size_t>(rows) * hidden, expected_val));
+      RunMoeCuda(test);
+    }
+  }
+}
+
+TEST(MoEPackedRoutingTest, Q20Fc2PipePreserves32ElementWarpKCancellation) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "Requires CUDA SM80+";
+  using namespace contrib::gguf_quant;
+  constexpr int hidden = 64;
+  constexpr int intermediate = 512;
+  const int gate_rb = static_cast<int>(GgmlRowBytes(kGgmlTypeF16, hidden));
+  const int down_rb = static_cast<int>(GgmlRowBytes(kGgmlTypeQ2_0, intermediate));
+
+  // Produce fc1[0] = 2^24, fc1[32] = 1, fc1[256] = -2^24 (all other channels 0) via SwiGLU:
+  // SiLU(4096) == 4096 in BF16, so up = {4096, 1/4096, -4096} gives exact {2^24, 1, -2^24}.
+  std::vector<uint8_t> gate(static_cast<size_t>(intermediate) * gate_rb, 0);
+  std::vector<uint8_t> up(static_cast<size_t>(intermediate) * gate_rb, 0);
+  auto set_f16 = [&](std::vector<uint8_t>& buf, int ch, float val) {
+    const MLFloat16 h(val);
+    auto* ptr = buf.data() + static_cast<size_t>(ch) * gate_rb;
+    ptr[0] = static_cast<uint8_t>(h.val & 0xFFu);
+    ptr[1] = static_cast<uint8_t>(h.val >> 8);
+  };
+  set_f16(gate, 0, 4096.f);
+  set_f16(up, 0, 4096.f);
+  set_f16(gate, 32, 4096.f);
+  set_f16(up, 32, 1.f / 4096.f);
+  set_f16(gate, 256, 4096.f);
+  set_f16(up, 256, -4096.f);
+
+  // Q2_0 down weights: every 64-element block has d = 1.0 and all 2-bit codes = 2 (weight = (2 - 1) * 1.0 = +1).
+  std::vector<uint8_t> down(static_cast<size_t>(hidden) * down_rb, 0);
+  const MLFloat16 one_f16(1.0f);
+  for (int col = 0; col < hidden; ++col) {
+    for (int blk = 0; blk < intermediate / 64; ++blk) {
+      auto* ptr = down.data() + static_cast<size_t>(col) * down_rb + static_cast<size_t>(blk) * 18;
+      ptr[0] = static_cast<uint8_t>(one_f16.val & 0xFFu);
+      ptr[1] = static_cast<uint8_t>(one_f16.val >> 8);
+      for (int b = 0; b < 16; ++b) ptr[2 + b] = 0xAAu;  // four 2-bit codes of value 2 per byte
+    }
+  }
+
+  std::vector<BFloat16> input(hidden, BFloat16(0.f));
+  input[0] = BFloat16(1.f);
+
+  // With the 32-element subblock warp partition (warp w sums sb32 = w, w + 4, ...), warp 0 cancels
+  // fc1[0] (+2^24) and fc1[256] (-2^24) while warp 1 preserves fc1[32] (+1), yielding 1.0.
+  OpTester test("MoEPacked", 1, kMSDomain);
+  test.AddAttribute("k", int64_t{1});
+  test.AddAttribute("activation_type", std::string("swiglu"));
+  test.AddAttribute("gate_type", static_cast<int64_t>(kGgmlTypeF16));
+  test.AddAttribute("up_type", static_cast<int64_t>(kGgmlTypeF16));
+  test.AddAttribute("down_type", static_cast<int64_t>(kGgmlTypeQ2_0));
+  test.AddAttribute("normalize_routing_weights", int64_t{0});
+  test.AddInput<BFloat16>("input", {1, hidden}, input);
+  test.AddInput<BFloat16>("router_probs", {1, 1}, std::vector<BFloat16>{BFloat16(0.f)});
+  test.AddInput<uint8_t>("gate", {1, intermediate, gate_rb}, gate, true);
+  test.AddInput<uint8_t>("up", {1, intermediate, gate_rb}, up, true);
+  test.AddInput<uint8_t>("down", {1, hidden, down_rb}, down, true);
+  test.AddInput<BFloat16>("router_weights", {1, 1}, std::vector<BFloat16>{BFloat16(1.f)});
+  test.AddOutput<BFloat16>("output", {1, hidden}, std::vector<BFloat16>(hidden, BFloat16(1.f)));
+  RunMoeCuda(test);
+}
+
+TEST(MoEPackedRoutingTest, QuantizedPrefill32And64RouteTilesParity) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "Requires CUDA SM80+";
+  using namespace contrib::gguf_quant;
+  // hidden=256 (aligned for IQ2_S/IQ3_XXS/IQ4_XS), intermediate=192 (multiple of 64 for IQ4_NL and partial 128-ch tile).
+  constexpr int experts = 3;
+  constexpr int topk = 2;
+  constexpr int hidden = 256;
+  constexpr int intermediate = 192;
+  constexpr int unique_rows = 8;
+
+  for (int gate_type : {kGgmlTypeIQ2_S, kGgmlTypeIQ3_XXS, kGgmlTypeIQ4_XS}) {
+    const int gate_rb = static_cast<int>(GgmlRowBytes(gate_type, hidden));
+    const int down_rb = static_cast<int>(GgmlRowBytes(kGgmlTypeIQ4_NL, intermediate));
+    std::mt19937 rng(91000u + static_cast<unsigned>(gate_type));
+
+    auto fill_bank = [&](std::vector<uint8_t>& bank, int type, int row_bytes, int total_rows) {
+      bank.resize(static_cast<size_t>(total_rows) * row_bytes);
+      for (auto& byte : bank) byte = static_cast<uint8_t>(rng());
+      const int blk_bytes = (type == kGgmlTypeIQ2_S)
+                                ? 82
+                                : ((type == kGgmlTypeIQ3_XXS) ? 98 : ((type == kGgmlTypeIQ4_XS) ? 136 : 18));
+      for (size_t off = 0; off < bank.size(); off += blk_bytes) {
+        const float denom = (type == kGgmlTypeIQ4_NL) ? 65536.f : 262144.f;
+        const MLFloat16 scale(static_cast<float>(128 + rng() % 256) / denom);
+        bank[off] = static_cast<uint8_t>(scale.val & 0xFFu);
+        bank[off + 1] = static_cast<uint8_t>(scale.val >> 8);
+      }
+    };
+
+    std::vector<uint8_t> gate, up, down;
+    fill_bank(gate, gate_type, gate_rb, experts * intermediate);
+    fill_bank(up, gate_type, gate_rb, experts * intermediate);
+    fill_bank(down, kGgmlTypeIQ4_NL, down_rb, experts * hidden);
+
+    std::vector<float> gate_f(static_cast<size_t>(experts) * intermediate * hidden);
+    std::vector<float> up_f(static_cast<size_t>(experts) * intermediate * hidden);
+    std::vector<float> down_f(static_cast<size_t>(experts) * hidden * intermediate);
+    for (int r = 0; r < experts * intermediate; ++r) {
+      ASSERT_TRUE(DequantizeGgufRowCpu(gate.data() + static_cast<size_t>(r) * gate_rb, gate_type, hidden,
+                                       gate_f.data() + static_cast<size_t>(r) * hidden));
+      ASSERT_TRUE(DequantizeGgufRowCpu(up.data() + static_cast<size_t>(r) * gate_rb, gate_type, hidden,
+                                       up_f.data() + static_cast<size_t>(r) * hidden));
+    }
+    for (int r = 0; r < experts * hidden; ++r) {
+      ASSERT_TRUE(DequantizeGgufRowCpu(down.data() + static_cast<size_t>(r) * down_rb, kGgmlTypeIQ4_NL, intermediate,
+                                       down_f.data() + static_cast<size_t>(r) * intermediate));
+    }
+    for (auto& v : gate_f) v = BFloat16(v).ToFloat();
+    for (auto& v : up_f) v = BFloat16(v).ToFloat();
+    for (auto& v : down_f) v = BFloat16(v).ToFloat();
+
+    // Precompute reference outputs for `unique_rows` input/route templates, then tile across 32-route (>128)
+    // and 64-route (>=4096) prefill batch sizes with non-tile-multiple per-expert route counts.
+    std::vector<BFloat16> tmpl_input(static_cast<size_t>(unique_rows) * hidden);
+    for (auto& v : tmpl_input) {
+      v = BFloat16(static_cast<float>(static_cast<int>(rng() % 65) - 32) / 32.f);
+    }
+    std::vector<int32_t> tmpl_indices(static_cast<size_t>(unique_rows) * topk);
+    std::vector<float> tmpl_weights(static_cast<size_t>(unique_rows) * topk);
+    std::vector<BFloat16> tmpl_expected(static_cast<size_t>(unique_rows) * hidden);
+    std::vector<float> fc1_buf(intermediate), mixed(hidden);
+    for (int r = 0; r < unique_rows; ++r) {
+      // Skew routing toward expert 0 so expert 0 gets >64 routes while experts 1/2 get partial tiles.
+      const int e0 = (r % 4 == 3) ? 1 : 0;
+      const int e1 = (e0 == 0) ? ((r & 1) ? 1 : 2) : 2;
+      const float w0 = BFloat16(0.625f).ToFloat();
+      const float w1 = BFloat16(0.375f).ToFloat();
+      tmpl_indices[r * topk + 0] = e0;
+      tmpl_indices[r * topk + 1] = e1;
+      tmpl_weights[r * topk + 0] = w0;
+      tmpl_weights[r * topk + 1] = w1;
+      std::fill(mixed.begin(), mixed.end(), 0.f);
+      for (int rank = 0; rank < topk; ++rank) {
+        const int exp = tmpl_indices[r * topk + rank];
+        const float w = tmpl_weights[r * topk + rank];
+        for (int ch = 0; ch < intermediate; ++ch) {
+          const auto* gw = gate_f.data() + (static_cast<size_t>(exp) * intermediate + ch) * hidden;
+          const auto* uw = up_f.data() + (static_cast<size_t>(exp) * intermediate + ch) * hidden;
+          double sg = 0.0, su = 0.0;
+          for (int k = 0; k < hidden; ++k) {
+            const double x = static_cast<double>(tmpl_input[static_cast<size_t>(r) * hidden + k].ToFloat());
+            sg += x * gw[k];
+            su += x * uw[k];
+          }
+          const float g_val = BFloat16(static_cast<float>(sg)).ToFloat();
+          const float u_val = BFloat16(static_cast<float>(su)).ToFloat();
+          const float silu = g_val / (1.0f + std::exp(-g_val));
+          fc1_buf[ch] = BFloat16(u_val * silu).ToFloat();
+        }
+        for (int ch = 0; ch < hidden; ++ch) {
+          const auto* dw = down_f.data() + (static_cast<size_t>(exp) * hidden + ch) * intermediate;
+          double sum = 0.0;
+          for (int k = 0; k < intermediate; ++k) sum += static_cast<double>(fc1_buf[k]) * dw[k];
+          const float fc2 = BFloat16(static_cast<float>(sum)).ToFloat();
+          mixed[ch] = std::fma(w, fc2, mixed[ch]);
+        }
+      }
+      for (int ch = 0; ch < hidden; ++ch) {
+        tmpl_expected[static_cast<size_t>(r) * hidden + ch] = BFloat16(mixed[ch]);
+      }
+    }
+
+    // rows=69 -> 138 total routes (> 128, 32-route tile); rows=2053 -> 4106 total routes (>= 4096, 64-route tile).
+    for (int rows : {69, 2053}) {
+      SCOPED_TRACE(testing::Message() << "gate_type=" << gate_type << " rows=" << rows);
+      std::vector<BFloat16> input(static_cast<size_t>(rows) * hidden);
+      std::vector<BFloat16> expected(static_cast<size_t>(rows) * hidden);
+      std::vector<int32_t> indices(static_cast<size_t>(rows) * topk);
+      std::vector<float> weights(static_cast<size_t>(rows) * topk);
+      for (int r = 0; r < rows; ++r) {
+        const int t = r % unique_rows;
+        std::copy_n(tmpl_input.data() + static_cast<size_t>(t) * hidden, hidden,
+                    input.data() + static_cast<size_t>(r) * hidden);
+        std::copy_n(tmpl_expected.data() + static_cast<size_t>(t) * hidden, hidden,
+                    expected.data() + static_cast<size_t>(r) * hidden);
+        std::copy_n(tmpl_indices.data() + static_cast<size_t>(t) * topk, topk,
+                    indices.data() + static_cast<size_t>(r) * topk);
+        std::copy_n(tmpl_weights.data() + static_cast<size_t>(t) * topk, topk,
+                    weights.data() + static_cast<size_t>(r) * topk);
+      }
+      OpTester test("MoEPacked", 1, kMSDomain);
+      test.AddAttribute("k", static_cast<int64_t>(topk));
+      test.AddAttribute("activation_type", std::string("swiglu"));
+      test.AddAttribute("normalize_routing_weights", int64_t{0});
+      test.AddAttribute("gate_type", static_cast<int64_t>(gate_type));
+      test.AddAttribute("up_type", static_cast<int64_t>(gate_type));
+      test.AddAttribute("down_type", static_cast<int64_t>(kGgmlTypeIQ4_NL));
+      test.AddInput<BFloat16>("input", {rows, hidden}, input);
+      const auto routing = MakeFullRoutingInputs<BFloat16>(rows, experts, topk, indices, weights);
+      test.AddInput<BFloat16>("router_probs", {rows, experts}, routing.scores);
+      test.AddInput<uint8_t>("gate", {experts, intermediate, gate_rb}, gate, true);
+      test.AddInput<uint8_t>("up", {experts, intermediate, gate_rb}, up, true);
+      test.AddInput<uint8_t>("down", {experts, hidden, down_rb}, down, true);
+      test.AddInput<BFloat16>("router_weights", {rows, experts}, routing.weights);
+      test.AddOutput<BFloat16>("output", {rows, hidden}, expected);
+      RunMoeCuda(test, 2e-2f, 2e-2f);
     }
   }
 }

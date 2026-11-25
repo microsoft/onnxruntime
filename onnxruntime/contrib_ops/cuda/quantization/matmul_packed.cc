@@ -165,6 +165,7 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   params.row_bytes = expected_rb;
   params.ggml_type = static_cast<int>(ggml_type_);
   params.activation_type = activation_type_;
+  params.l2_cache_bytes = GetDeviceProp().l2CacheSize;
   params.bf16_tc_supported = bf16_tc_supported_;
   params.fp32_prefill = !is_bf16 && ggml_type_ != gguf_quant::kGgmlTypeF16;
   size_t workspace_bytes = 0;

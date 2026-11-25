@@ -794,6 +794,17 @@ void LaunchMatMulPackedBf16PrefillDequant(
 
 int GetMatMulPackedPrefillMaxN(const MatMulPackedParams& params) {
   if (params.fp32_prefill) return std::min(kMatMulPackedPrefillNTile, params.n);
+  static const bool l2_tile_enabled = [] {
+    const char* v = std::getenv("ORT_MATMUL_PACKED_L2_PREFILL_TILE");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  if (l2_tile_enabled && params.l2_cache_bytes >= (16 << 20)) {
+    const int64_t l2_scratch_elems =
+        (static_cast<int64_t>(params.l2_cache_bytes) * 2 / 3) / static_cast<int64_t>(sizeof(__nv_bfloat16));
+    int64_t tile_n = (l2_scratch_elems / std::max(1, params.k)) & ~int64_t{255};
+    tile_n = std::clamp<int64_t>(tile_n, 2048, 32768);
+    return static_cast<int>(std::min<int64_t>(params.n, tile_n));
+  }
   constexpr int64_t kMaxBf16ScratchElems = int64_t{18560} * 4096;
   const int64_t max_n = std::clamp<int64_t>(
       kMaxBf16ScratchElems / std::max(1, params.k), kMatMulPackedPrefillNTile, 32768);
@@ -1048,6 +1059,36 @@ bool LaunchMatMulPackedQ6KNarrowPdl(cudaStream_t stream, const __nv_bfloat16* a,
   return true;
 }
 
+// ORT_MATMUL_PACKED_Q6K_WIDE_PDL:
+//   1 (default): bit-identical <4, 2> PDL (32 rows/CTA, 2x weight MLP + 2x activation reuse)
+//   2: bit-identical <4, 1> PDL (16 rows/CTA)
+//   0: off (legacy non-PDL <4, 1>)
+bool LaunchMatMulPackedQ6KWidePdl(cudaStream_t stream, const __nv_bfloat16* a, const MatMulPackedParams& params,
+                                  __nv_bfloat16* y, int rows) {
+  namespace q6 = matmul_packed_q6k_pdl;
+  static const int mode = [] {
+    const char* v = std::getenv("ORT_MATMUL_PACKED_Q6K_WIDE_PDL");
+    return v != nullptr ? std::atoi(v) : 1;
+  }();
+  static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
+  if (mode == 0 || !params.b_is_constant || (params.k % 128) != 0 || !sm90_images.Get([](int device) {
+        return onnxruntime::cuda::DeviceRunsSm90Kernels(
+            device, q6::Q6KWidePdlKernel<true, 4, 2>, q6::Q6KWidePdlKernel<false, 4, 2>,
+            q6::Q6KWidePdlKernel<true, 4, 1>, q6::Q6KWidePdlKernel<false, 4, 1>);
+      })) {
+    return false;
+  }
+  const q6::Params p{params.b_data, params.global_scale, params.row_bytes, params.k, params.n, params.activation_type};
+  const bool aligned = (reinterpret_cast<uintptr_t>(params.b_data) & 3u) == 0 && (params.row_bytes & 3) == 0;
+  const cudaError_t err = (mode == 2) ? q6::LaunchWide<4, 1>(stream, a, p, y, rows, aligned)
+                                      : q6::LaunchWide<4, 2>(stream, a, p, y, rows, aligned);
+  if (err != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  return true;
+}
+
 // The Q8_0 <16, 1, 64> decode launch (the shared-expert down projection) captured directly behind the MoEPacked wait
 // kernel: launched with programmatic dependent launch in compute-first mode, it computes during the CPU expert wait and
 // only stores after it. ORT_MATMUL_PACKED_COMPUTE_FIRST=0 disables it. Returns false when not applicable.
@@ -1125,7 +1166,9 @@ Status DispatchMatMulPackedCuda(
         if (params.n < 32768) {
           const int ctas = (params.n + 15) / 16;
           if (ctas >= 640) {
-            LaunchMatMulPackedQ6KContiguousK<4, 1>(stream, a, params, y, m_int);
+            if (!LaunchMatMulPackedQ6KWidePdl(stream, a, params, y, m_int)) {
+              LaunchMatMulPackedQ6KContiguousK<4, 1>(stream, a, params, y, m_int);
+            }
             return CUDA_CALL(cudaGetLastError());
           }
           if (ctas <= 200) {

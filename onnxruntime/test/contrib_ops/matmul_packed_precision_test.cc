@@ -709,6 +709,81 @@ TEST(MatMulPackedPrecisionTest, Q6KBf16ContiguousHalfSuperblockAndPrefillParity)
   }
 }
 
+TEST(MatMulPackedPrecisionTest, Q6KBf16WidePdlPartialTileAndRuntimeWeightParity) {
+  if (!HasCudaEnvironment(900)) GTEST_SKIP() << "Requires CUDA SM90+";
+  // N=10241 has ctas=(10241+15)/16=641 >= 640 (selects Q6KWidePdlKernel<kAlignedRows, 4, 2>) and leaves a partial
+  // 32-column last tile (10241 % 32 == 1). Cover both 4B-aligned rows (K=2560, row_bytes=2100) and 2B-aligned rows
+  // (K=1280, row_bytes=1050), M=1 and M=8, plus runtime (non-constant) B fallback.
+  constexpr int n = 10241;
+  constexpr std::array<int, 8> active{0, 17, 63, 128, 255, 511, 1023, 1279};
+  for (int k : {2560, 1280}) {
+    const int row_bytes = (k / 256) * 210;
+    std::vector<uint8_t> packed(static_cast<size_t>(n) * row_bytes);
+    for (int col = 0; col < n; ++col) {
+      for (int block = 0; block < k / 256; ++block) {
+        auto* bytes = packed.data() + (static_cast<size_t>(col) * (k / 256) + block) * 210;
+        for (int b = 0; b < 192; ++b) {
+          bytes[b] = static_cast<uint8_t>((col * 17 + block * 11 + b * 23) & 0xFF);
+        }
+        for (int s = 0; s < 16; ++s) {
+          bytes[192 + s] = static_cast<uint8_t>(static_cast<int8_t>(((col + block * 3 + s * 5) % 31) - 15));
+        }
+        const MLFloat16 d(0.03125f * ((col + block) % 2 ? -1.f : 1.f));
+        bytes[208] = static_cast<uint8_t>(d.val);
+        bytes[209] = static_cast<uint8_t>(d.val >> 8);
+      }
+    }
+    for (int rows : {1, 8}) {
+      std::vector<BFloat16> a(static_cast<size_t>(rows) * k, BFloat16(0.f));
+      std::vector<BFloat16> expected(static_cast<size_t>(rows) * n);
+      for (int row = 0; row < rows; ++row) {
+        for (int index : active) {
+          if (index < k) {
+            a[static_cast<size_t>(row) * k + index] = BFloat16(static_cast<float>((index + row) % 5 - 2) * 0.5f);
+          }
+        }
+        for (int col = 0; col < n; ++col) {
+          float sum = 0.f;
+          for (int index : active) {
+            if (index >= k) continue;
+            const auto* blk = packed.data() + static_cast<size_t>(col) * row_bytes + (index / 256) * 210;
+            const float d = MLFloat16::FromBits(
+                                static_cast<uint16_t>(blk[208] | (static_cast<uint16_t>(blk[209]) << 8)))
+                                .ToFloat();
+            const int in_sb = index % 256;
+            const int ip = in_sb / 128;
+            const int rem128 = in_sb % 128;
+            const int q_grp = rem128 / 32;
+            const int l = rem128 % 32;
+            const int is = l / 16;
+            const int8_t sc = static_cast<int8_t>(blk[192 + 8 * ip + 2 * q_grp + is]);
+            const uint8_t ql_byte = blk[64 * ip + 32 * (q_grp & 1) + l];
+            const uint8_t qh_byte = blk[128 + 32 * ip + l];
+            const int q = static_cast<int>(((ql_byte >> ((q_grp >> 1) * 4)) & 0xFu) |
+                                           (((qh_byte >> (2 * q_grp)) & 3u) << 4)) -
+                          32;
+            const float w_bf16 = BFloat16(d * static_cast<float>(sc) * static_cast<float>(q)).ToFloat();
+            sum += a[static_cast<size_t>(row) * k + index].ToFloat() * w_bf16;
+          }
+          expected[static_cast<size_t>(row) * n + col] = BFloat16(sum);
+        }
+      }
+      for (bool b_is_initializer : {true, false}) {
+        if (!b_is_initializer && (k != 2560 || rows != 1)) continue;
+        SCOPED_TRACE(testing::Message() << "k=" << k << " rows=" << rows << " b_init=" << b_is_initializer);
+        OpTester test("MatMulPacked", 1, kMSDomain);
+        test.AddAttribute("K", static_cast<int64_t>(k));
+        test.AddAttribute("N", static_cast<int64_t>(n));
+        test.AddAttribute("packed_type", int64_t{14});
+        test.AddInput<BFloat16>("A", {rows, k}, a);
+        test.AddInput<uint8_t>("B", {n, row_bytes}, packed, b_is_initializer);
+        test.AddOutput<BFloat16>("Y", {rows, n}, expected);
+        RunPackedCuda(test);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace onnxruntime::test
 #endif

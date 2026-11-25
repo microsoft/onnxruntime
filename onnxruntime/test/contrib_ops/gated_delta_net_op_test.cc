@@ -1723,6 +1723,50 @@ TEST(GatedDeltaNetTest, DirectPackedQkvBFloat16ExactParity) {
 // The staged decode kernel that serves packed QKV in the Qwen3.8 geometry sums the rows of a state column in another
 // order than the warp kernel, so it matches the unpacked path within rounding.
 template <typename T>
+void TestDirectPackedQkvChunkedRaggedCaptureParity() {
+  if (NeedSkipGatedDeltaNetTest()) return;
+  // Ragged cu_seqlens spanning short (< chunk_size), 1-token, and long (> chunk_size) sequences
+  // with active state-update capture, forcing chunked execution and packed recurrent tail.
+  const std::vector<int32_t> cu_seqlens = {0, 3, 21, 22, 91};
+  const std::vector<int32_t> capture_count = {2, 4, 1, 3};
+  const Geometry geometry{cu_seqlens.back(), static_cast<int>(cu_seqlens.size()) - 1, 2, 4, 128, 128};
+  Inputs inputs = MakeInputs(geometry, 313);
+  inputs.cu_seqlens = cu_seqlens;
+  inputs.capture_count = capture_count;
+  for (bool input_type_gates : {false, true}) {
+    Options options;
+    options.chunk_size = 16;
+    options.state_update_capacity = 4;
+    options.qk_l2_norm = 1;
+    options.gate_activation = "softplus";
+    options.beta_activation = "sigmoid";
+    options.gates_in_input_type = input_type_gates;
+    std::vector<OrtValue> reference, packed;
+    RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, false, &reference);
+    RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, false, &packed,
+                    false, false, nullptr, 0, true);
+    ASSERT_EQ(reference.size(), 3u);
+    ASSERT_EQ(reference.size(), packed.size());
+    for (size_t index = 0; index < reference.size(); ++index) {
+      const auto& expected = reference[index].Get<Tensor>();
+      const auto& actual = packed[index].Get<Tensor>();
+      ASSERT_EQ(expected.Shape(), actual.Shape());
+      ASSERT_EQ(expected.SizeInBytes(), actual.SizeInBytes());
+      EXPECT_EQ(std::memcmp(expected.DataRaw(), actual.DataRaw(), expected.SizeInBytes()), 0)
+          << "output_index=" << index << " input_type_gates=" << input_type_gates;
+    }
+  }
+}
+
+TEST(GatedDeltaNetTest, DirectPackedQkvChunkedRaggedCaptureFloat16Parity) {
+  TestDirectPackedQkvChunkedRaggedCaptureParity<MLFloat16>();
+}
+
+TEST(GatedDeltaNetTest, DirectPackedQkvChunkedRaggedCaptureBFloat16Parity) {
+  TestDirectPackedQkvChunkedRaggedCaptureParity<BFloat16>();
+}
+
+template <typename T>
 void TestQwenS2PackedParity() {
   if (NeedSkipGatedDeltaNetTest()) return;
   constexpr float kOutputTolerance = std::is_same_v<T, BFloat16> ? 2e-2f : 4e-3f;

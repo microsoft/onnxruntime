@@ -511,9 +511,12 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
   // Uniform across the CTA: seq_len depends only on blockIdx.x.
   if (IsRecurrentTailRow(pack, p, b, seq_len)) return;
 
-  const int64_t q_stride = static_cast<int64_t>(p.num_heads_q) * DK;
-  const int64_t k_stride = static_cast<int64_t>(p.num_heads_k) * DK;
-  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * DV;
+  const int64_t out_stride = static_cast<int64_t>(p.num_heads_v) * DV;
+  const int64_t packed_stride =
+      static_cast<int64_t>(p.num_heads_q) * DK + static_cast<int64_t>(p.num_heads_k) * DK + out_stride;
+  const int64_t q_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  const int64_t v_stride = pack.packed_qkv ? packed_stride : out_stride;
   const int64_t st_off = (static_cast<int64_t>(b) * p.num_heads_v + hv) * DV * DK;
 
   const bool needs_decay = pack.decay != nullptr &&
@@ -524,12 +527,13 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
 
   constexpr bool kCheckFp16 =
       std::is_same_v<T, __nv_bfloat16> && kBf16Prec == Bf16Precision::kFp16;
-  // The uint4 global loads need 16-byte aligned base pointers; a valid tensor may start at any
+  // The uint4 global loads need 16-byte aligned base pointers and row strides; a valid tensor may start at any
   // 2-byte offset inside an allocation, so fall back to the scalar loads when it does not.
   constexpr bool kVecIo =
       !kCheckFp16 && sizeof(T) == 2 && (DK % 8) == 0 && (DV % 8) == 0 && (kDVB % 8) == 0;
   const bool vec_in =
-      kVecIo && IsAligned16(pack.key) && IsAligned16(pack.query) && IsAligned16(pack.value);
+      kVecIo && IsAligned16(pack.key) && IsAligned16(pack.query) && IsAligned16(pack.value) &&
+      ((q_stride * sizeof(T)) & 15) == 0;
 
   for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
     const int r = idx / kDVB, c = idx % kDVB;
@@ -650,29 +654,29 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
       if constexpr (kBf16Prec == Bf16Precision::kBf16) {
         __syncthreads();
         RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
-            smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+            smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
             warp_id, lane);
       } else if constexpr (kBf16Prec == Bf16Precision::kFp16) {
         const bool out_of_fp16 = __syncthreads_or(thread_out_of_fp16) != 0;
         if (!out_of_fp16) {
           RunChunkedStep<T, __half, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
-              smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+              smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
               warp_id, lane);
         } else {
           RunChunkedStepExactBf16Fallback<T, DK, DV, BT>(
-              smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+              smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
               warp_id, lane);
         }
       } else {
         __syncthreads();
         RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT>(
-            smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+            smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
             warp_id, lane);
       }
     } else {
       __syncthreads();
       RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
-          smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+          smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
           warp_id, lane);
     }
   }
