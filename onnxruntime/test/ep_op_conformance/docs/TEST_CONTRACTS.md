@@ -1,18 +1,23 @@
 # EP Operator Test Contracts
 
-This document defines the formats and execution rules used by the EP operator conformance tools. JSON documents use
-`schema_version: 1`; unknown versions and fields are rejected by their respective readers. There is no separate
-JSON Schema file.
+This document defines the formats and execution rules used by the EP operator conformance tools. Unknown fields are
+rejected by each reader. Case manifests, target profiles, and reports use `schema_version: 1`, and unknown versions
+are rejected. Authoring JSON has no version field: only the generator in the same source tree reads it. There is no
+separate JSON Schema file.
 
 ## Authoring JSON
 
-The JSON generator accepts one document containing the following fields. All fields are required unless noted.
+The JSON generator accepts one or more definition files or directories. For a directory, it reads every `*.json`
+file directly inside it, in sorted order; subdirectories are not searched and a directory without definition files
+is rejected. Case IDs must be unique across all inputs, and either every case is generated or none is. Each
+document contains the following fields. All fields are required unless noted.
 
 | Object | Fields and rules |
 | --- | --- |
-| Document | Integer `schema_version: 1`; nonempty `cases` array |
+| Document | Nonempty `cases` array |
 | Case | `id`, nonempty `operator` string, positive integer `opset`, `inputs`, nonempty `outputs`, `comparison` |
 | Case addition | Optional string `domain`, default `""` (ONNX); `"ai.onnx"` is normalized to `""` |
+| Case addition | Optional `migrated_from` object with nonempty `suite` and `test` strings naming the Google Test the case was exported from |
 | Tensor | Nonempty `name`, concrete `shape`, flat numeric `values` array |
 | Input addition | Optional boolean `initializer`, default `false`; not allowed on outputs |
 | Comparison | Numeric `atol` and `rtol`, boolean `nan_equal`; applied to every output of this authored case |
@@ -87,7 +92,7 @@ case-ai.onnx.Mul.opset14.float32_scalar/
 | `required_nodes` | Nonempty array of unique, nonempty node names present in the model |
 | `datasets` | Nonempty array of objects with `inputs` and `outputs` arrays of relative TensorProto paths |
 | `comparison` | Map from every graph output name to its comparison policy; no extra entries |
-| `source` | Nonempty provenance object, such as a definition filename or C++ suite/test/file/line |
+| `source` | Nonempty provenance object. Generated cases record the definition file name as `definition` and, when present, the authoring `migrated_from` object |
 
 All manifest fields are required. Paths resolve from the case directory, must exist, and must remain inside that
 directory after symlink resolution. Absolute paths and `..` traversal are rejected. Distributable case archives

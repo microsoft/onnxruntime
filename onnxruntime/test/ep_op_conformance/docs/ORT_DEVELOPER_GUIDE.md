@@ -35,7 +35,6 @@ Author definitions as JSON. For example, this defines a scalar multiplication:
 
 ```json
 {
-  "schema_version": 1,
   "cases": [
     {
       "id": "ai.onnx.Mul.opset14.float32_scalar",
@@ -52,12 +51,13 @@ Author definitions as JSON. For example, this defines a scalar multiplication:
 }
 ```
 
-Pass the definitions file to `tools/create_cases_from_json.py --definitions PATH --output PATH`. To generate the
-checked-in cases:
+Pass definition files or directories to `tools/create_cases_from_json.py --definitions PATH... --output PATH`. A
+directory contributes every `*.json` file directly inside it, and case IDs must be unique across all inputs. To
+generate the checked-in cases:
 
 ```powershell
 python "$Conformance/tools/create_cases_from_json.py" `
-  --definitions "$Conformance/cases/basic.json" --output "$Cases"
+  --definitions "$Conformance/cases" --output "$Cases"
 ```
 
 The generator supports a single node without attributes and one float32 dataset. The optional `domain` field

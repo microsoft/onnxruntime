@@ -262,6 +262,87 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(sentinel.read_text(), "existing output")
         self.assertEqual(list(self.destination.iterdir()), [sentinel])
 
+    def write_definitions(self, path, cases):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"cases": cases}), encoding="utf-8")
+        return path
+
+    def basic_cases(self):
+        return json.loads(self.definitions.read_text())["cases"]
+
+    def test_migrated_from_recorded_in_manifest_source(self):
+        cases = self.basic_cases()
+        cases[0]["migrated_from"] = {"suite": "MathOpTest", "test": "Mul/0"}
+        generate(self.write_definitions(self.definitions, cases), self.destination)
+        for case in cases:
+            manifest = json.loads((self.destination / case_directory_name(case["id"]) / "case.json").read_text())
+            expected = {"definition": "basic.json"}
+            if "migrated_from" in case:
+                expected["migrated_from"] = {"suite": "MathOpTest", "test": "Mul/0"}
+            self.assertEqual(manifest["source"], expected)
+
+    def test_invalid_migrated_from_rejected(self):
+        for origin in (
+            None,
+            "MathOpTest.Mul",
+            {"suite": "MathOpTest"},
+            {"suite": "", "test": "Mul"},
+            {"suite": "MathOpTest", "test": 1},
+            {"suite": "S", "test": "T", "file": "x.cc"},
+        ):
+            with self.subTest(origin=origin):
+                cases = self.basic_cases()
+                cases[0]["migrated_from"] = origin
+                with self.assertRaises(ValueError):
+                    generate(self.write_definitions(self.definitions, cases), self.destination)
+                self.assertFalse(self.destination.exists())
+
+    def test_schema_version_is_an_unknown_field(self):
+        self.definitions.write_text(json.dumps({"schema_version": 1, "cases": self.basic_cases()}))
+        with self.assertRaisesRegex(ValueError, "unsupported: schema_version"):
+            generate(self.definitions, self.destination)
+
+    def test_multiple_files_and_directories_generate_one_case_set(self):
+        cases = self.basic_cases()
+        directory = self.root / "definitions"
+        self.write_definitions(directory / "b.json", [cases[1]])
+        self.write_definitions(directory / "a.json", [cases[0]])
+        self.write_definitions(directory / "nested" / "ignored.json", [{"invalid": True}])
+        (directory / "notes.txt").write_text("not a definition")
+        single = self.write_definitions(self.root / "single.json", [cases[2]])
+        generate([directory, single], self.destination)
+        sources = {
+            json.loads(path.read_text())["id"]: json.loads(path.read_text())["source"]["definition"]
+            for path in self.destination.glob("*/case.json")
+        }
+        self.assertEqual(sources, {cases[0]["id"]: "a.json", cases[1]["id"]: "b.json", cases[2]["id"]: "single.json"})
+
+    def test_duplicate_ids_across_files_rejected(self):
+        cases = self.basic_cases()
+        first = self.write_definitions(self.root / "first.json", [cases[0]])
+        duplicate = dict(cases[1], id=cases[0]["id"].upper().replace("OPSET", "opset"))
+        second = self.write_definitions(self.root / "second.json", [duplicate])
+        with self.assertRaisesRegex(ValueError, "Duplicate case ID"):
+            generate([first, second], self.destination)
+        self.assertFalse(self.destination.exists())
+
+    def test_empty_directory_rejected(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        with self.assertRaisesRegex(ValueError, "no \\*.json files"):
+            generate([empty], self.destination)
+        self.assertFalse(self.destination.exists())
+
+    def test_directory_cli(self):
+        directory = self.root / "definitions"
+        cases = self.basic_cases()
+        self.write_definitions(directory / "a.json", cases[:2])
+        extra = self.write_definitions(self.root / "extra.json", cases[2:])
+        script = ROOT / "tools/create_cases_from_json.py"
+        command = [sys.executable, "-B", str(script), "--definitions", str(directory), str(extra)]
+        subprocess.run([*command, "--output", str(self.destination)], check=True, capture_output=True)
+        self.assertEqual(len(list(self.destination.glob("*/case.json"))), len(cases))
+
 
 class SourceKitTest(unittest.TestCase):
     def test_create_without_runtime_or_plugin(self):

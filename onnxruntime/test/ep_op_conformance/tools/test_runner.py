@@ -93,7 +93,6 @@ class RunnerTest(unittest.TestCase):
         definitions.write_text(
             json.dumps(
                 {
-                    "schema_version": 1,
                     "cases": [
                         {
                             "id": "com.microsoft.Gelu.opset1.float32_vector",

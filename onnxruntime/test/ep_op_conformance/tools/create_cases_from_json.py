@@ -67,10 +67,21 @@ def value_info(value):
     return helper.make_tensor_value_info(value.name, value.data_type, list(value.dims))
 
 
-def write_cases(cases, definitions, destination):
-    identities = set()
+def migrated_from(case):
+    if "migrated_from" not in case:
+        return {}
+    origin = case["migrated_from"]
+    validate_fields(origin, ("suite", "test"))
+    if any(not isinstance(origin[key], str) or not origin[key] for key in ("suite", "test")):
+        raise ValueError("Invalid migrated_from: suite and test must be nonempty strings")
+    return {"migrated_from": {"suite": origin["suite"], "test": origin["test"]}}
+
+
+def write_cases(cases, definitions, destination, identities):
     for case in cases:
-        validate_fields(case, ("id", "operator", "opset", "inputs", "outputs", "comparison"), ("domain",))
+        validate_fields(
+            case, ("id", "operator", "opset", "inputs", "outputs", "comparison"), ("domain", "migrated_from")
+        )
         identity = case["id"]
         directory = case_directory_name(identity)
         if identity.lower() in identities:
@@ -145,7 +156,7 @@ def write_cases(cases, definitions, destination):
             "required_nodes": ["node1"],
             "datasets": [dataset],
             "comparison": {value.name: comparison for value in outputs},
-            "source": {"definition": definitions.name},
+            "source": {"definition": definitions.name, **migrated_from(case)},
         }
         files["case.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
         for relative, contents in files.items():
@@ -154,23 +165,40 @@ def write_cases(cases, definitions, destination):
             target.write_bytes(contents)
 
 
-def generate(definitions: Path, destination: Path):
+def definition_files(inputs):
+    files = []
+    for path in inputs:
+        if path.is_dir():
+            found = sorted(entry for entry in path.glob("*.json") if entry.is_file())
+            if not found:
+                raise ValueError(f"Definition directory contains no *.json files: {path}")
+            files.extend(found)
+        else:
+            files.append(path)
+    if not files:
+        raise ValueError("No definition files specified")
+    return files
+
+
+def generate(definitions, destination: Path):
+    """Generate cases from one or more definition files or directories into a fresh destination."""
     if destination.exists():
         raise ValueError("Destination already exists; generated cases are immutable")
-    document = json.loads(definitions.read_text(encoding="utf-8"))
-    validate_fields(document, ("schema_version", "cases"))
-    if (
-        type(document["schema_version"]) is not int
-        or document["schema_version"] != 1
-        or not isinstance(document["cases"], list)
-        or not document["cases"]
-    ):
-        raise ValueError("Unsupported definition version or empty case set")
+    inputs = [definitions] if isinstance(definitions, Path) else list(definitions)
+    documents = []
+    for path in definition_files(inputs):
+        document = json.loads(path.read_text(encoding="utf-8"))
+        validate_fields(document, ("cases",))
+        if not isinstance(document["cases"], list) or not document["cases"]:
+            raise ValueError(f"Empty or invalid case set in {path.name}")
+        documents.append((path, document["cases"]))
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".ep-op-conformance-", dir=destination.parent) as temporary:
         staging = Path(temporary) / "cases"
         staging.mkdir()
-        write_cases(document["cases"], definitions, staging)
+        identities = set()
+        for path, cases in documents:
+            write_cases(cases, path, staging, identities)
         staging.rename(destination)
 
 
@@ -178,7 +206,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Create ONNX models, tensor datasets and case manifests from JSON definitions."
     )
-    parser.add_argument("--definitions", required=True, type=Path, help="Schema-version-1 JSON definitions file.")
+    parser.add_argument(
+        "--definitions",
+        required=True,
+        type=Path,
+        nargs="+",
+        help="JSON definition files, or directories whose *.json files are read in sorted order.",
+    )
     parser.add_argument("--output", required=True, type=Path, help="Output directory for generated cases.")
     arguments = parser.parse_args()
 

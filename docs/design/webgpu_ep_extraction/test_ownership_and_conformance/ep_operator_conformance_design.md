@@ -141,18 +141,21 @@ The model owns graph structure, attributes, opsets, graph types/shapes, and init
 assignment requirements, and source provenance. Do not duplicate values in the generated manifest. The generator
 uses `test_data_set_0/`; the exporter uses flat tensor files. Manifest-relative paths support either layout.
 
-### Authoring JSON v1 (revised draft)
+### Authoring JSON (revised draft)
 
 The bounded generator represents one node in an authored domain without attributes, subgraphs, or functions. Its model
 uses IR version 10, one opset import for that domain, and node name `node1`. This is not yet a general ONNX graph language.
-Unknown fields and unsupported representations must be rejected, not silently ignored.
+Unknown fields and unsupported representations must be rejected, not silently ignored. Authoring JSON has no version
+field because only the generator in the same source tree reads it. The generator accepts one or more definition files
+or directories of `*.json` files and enforces unique case IDs across all of them.
 
 | Object | Fields and constraints |
 | --- | --- |
-| Document | Required `schema_version: 1`; nonempty `cases` array |
+| Document | Nonempty `cases` array |
 | Case | Required `id`, `operator`, `opset`, `inputs`, `outputs`, `comparison`; no run-count field |
 | `id` | Structured case ID following the convention below; unique ignoring ASCII case; stable semantic identity, not an ordinal |
 | `domain` | Optional string, default `""` (ONNX); `"ai.onnx"` is normalized to `""`; other domains are preserved |
+| `migrated_from` | Optional `{suite, test}` naming the Google Test the case was exported from; copied into manifest `source` |
 | `operator`, `opset` | Operator name and positive integer opset within the selected domain; generated model must pass ONNX checking; custom-domain schemas are validated by the target runtime |
 | `inputs` | Ordered array of tensor definitions; order is the node input order; unique nonempty names |
 | `outputs` | Nonempty ordered array of authored expected tensors covering all outputs; unique names |
@@ -169,14 +172,13 @@ case-insensitive uniqueness, then writes `case-<id>` directories. This prefix av
 without restricting domain prefixes. Manifests, reports, and skip profiles retain the unprefixed logical ID.
 
 This subset has implicit float32 type, finite JSON values representable as finite float32, one generated dataset, and
-one execution per dataset. No `repeat_count` exists in authoring or manifest v1. JSON definitions cannot express
+one execution per dataset. No `repeat_count` exists in authoring JSON or manifest v1. JSON definitions cannot express
 missing optional slots, attributes, arbitrary graphs, expected errors, or custom validators.
 The generator must reject these rather than coerce them into this subset. Authored values are converted to float32
 once; generation must not obtain expected values by executing the EP under test.
 
 ```json
 {
-  "schema_version": 1,
   "cases": [{
     "id": "ai.onnx.Mul.opset13.float32_scalar",
     "operator": "Mul",

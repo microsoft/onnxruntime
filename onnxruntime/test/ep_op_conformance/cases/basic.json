@@ -1,5 +1,4 @@
 {
-  "schema_version": 1,
   "cases": [
     {
       "id": "ai.onnx.Mul.opset14.float32_scalar",
