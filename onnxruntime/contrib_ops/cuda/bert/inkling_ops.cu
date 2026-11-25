@@ -1206,8 +1206,7 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
     } else if (w_type == gguf_quant::kGgmlTypeQ8_0 && (p.k & 63) == 0 &&
                ((reinterpret_cast<uintptr_t>(w_base) | static_cast<uintptr_t>(rb)) & 3u) == 0) {
       const int num_pairs = p.k >> 6;
-      const int full_pairs = (num_pairs / 8) * 8;
-      for (int pair_idx = k_split; pair_idx < full_pairs; pair_idx += 8) {
+      for (int pair_idx = k_split; pair_idx < num_pairs; pair_idx += 8) {
         const __nv_bfloat16* xp0 = x_row + pair_idx * 64 + t * 8;
         const uint4 b0 = tok_valid ? (x_aligned ? __ldg(reinterpret_cast<const uint4*>(xp0)) : gguf_cuda::LoadU4Dev(xp0))
                                    : make_uint4(0u, 0u, 0u, 0u);
@@ -1220,18 +1219,6 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
         gguf_cuda::MmaBf16(acc, e0.z, o0.z, e0.w, o0.w, b0.z, b0.w);
         gguf_cuda::MmaBf16(acc, e1.x, o1.x, e1.y, o1.y, b1.x, b1.y);
         gguf_cuda::MmaBf16(acc, e1.z, o1.z, e1.w, o1.w, b1.z, b1.w);
-      }
-      for (int sb = (full_pairs << 1) + k_split; sb < (p.k >> 5); sb += 8) {
-        const __nv_bfloat16* xp = x_row + sb * 32 + t * 8;
-        const uint4 b_vec = tok_valid ? (x_aligned ? __ldg(reinterpret_cast<const uint4*>(xp)) : gguf_cuda::LoadU4Dev(xp))
-                                      : make_uint4(0u, 0u, 0u, 0u);
-        float w_lo[8] = {}, w_hi[8] = {};
-        if (valid_lo) gguf_cuda::DecodeGgufSubBlock8Impl<gguf_quant::kGgmlTypeQ8_0>(ptr_lo, sb, t, w_lo);
-        if (valid_hi) gguf_cuda::DecodeGgufSubBlock8Impl<gguf_quant::kGgmlTypeQ8_0>(ptr_hi, sb, t, w_hi);
-        const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(w_lo);
-        const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(w_hi);
-        gguf_cuda::MmaBf16(acc, e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
-        gguf_cuda::MmaBf16(acc, e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
       }
     } else if (w_type == gguf_quant::kGgmlTypeBF16) {
       const int num_sb32 = p.k >> 5;  // 72 -> 9 per warp!
@@ -1265,7 +1252,7 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
     }
   }
 
-  __shared__ float s_red[8][16][8];
+  __shared__ float s_red[8][16][9];
   s_red[k_split][g][2 * t + 0] = acc[0];
   s_red[k_split][g][2 * t + 1] = acc[1];
   s_red[k_split][8 + g][2 * t + 0] = acc[2];
@@ -1286,7 +1273,7 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
 }
 
 // Fast GPU GGUF row dequantizer -> BF16 [num_rows, K] for prefill cuBLAS GEMMs!
-// Grid: (num_rows, (K / 32 + 7) / 8), Block: 256 (8 warps, 1 sb32 per warp).
+// All 32 lanes per warp are active (8 sb32 blocks * 4 sub-blocks per warp = 64 sb32 blocks per 256-thread CTA).
 __global__ __launch_bounds__(256) void InklingDequantRowsBf16Kernel(
     const uint8_t* __restrict__ src_u8,
     int64_t row_bytes,
@@ -1295,18 +1282,14 @@ __global__ __launch_bounds__(256) void InklingDequantRowsBf16Kernel(
     int k,
     __nv_bfloat16* __restrict__ dst_bf16) {
   const int row = static_cast<int>(blockIdx.x);
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int sb32 = static_cast<int>(blockIdx.y) * 8 + warp;
+  const int sb32 = static_cast<int>(blockIdx.y) * 64 + (static_cast<int>(threadIdx.x) >> 2);
+  const int l = static_cast<int>(threadIdx.x) & 3;
   if (row >= num_rows || sb32 * 32 >= k) return;
 
-  if ((lane & 7) == 0) {
-    const int l = lane >> 3;  // 0..3
-    float vals[8];
-    DecodeInklingProjSubBlock8(src_u8 + static_cast<int64_t>(row) * row_bytes, ggml_type, sb32, l, vals);
-    uint4 packed = gguf_cuda::PackFloat8ToBf16x2(vals);
-    *reinterpret_cast<uint4*>(dst_bf16 + static_cast<int64_t>(row) * k + sb32 * 32 + l * 8) = packed;
-  }
+  float vals[8];
+  DecodeInklingProjSubBlock8(src_u8 + static_cast<int64_t>(row) * row_bytes, ggml_type, sb32, l, vals);
+  uint4 packed = gguf_cuda::PackFloat8ToBf16x2(vals);
+  *reinterpret_cast<uint4*>(dst_bf16 + static_cast<int64_t>(row) * k + sb32 * 32 + l * 8) = packed;
 }
 
 __global__ __launch_bounds__(256) void InklingUnpackAttnProjKernel(
@@ -1329,12 +1312,11 @@ __global__ __launch_bounds__(256) void InklingUnpackAttnProjKernel(
   const int kvd_cols = include_kvd ? 64 : 0;
   const int total_cols = n_q + kv_cols + n_r + n_gate + n_sink + kvd_cols;
   const int u4_per_row = total_cols >> 3;
-  const int64_t total_u4 = static_cast<int64_t>(num_tokens) * u4_per_row;
+  const int u4_idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (u4_idx >= u4_per_row) return;
 
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       idx < total_u4; idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    const int tok = static_cast<int>(idx / u4_per_row);
-    const int col = static_cast<int>(idx % u4_per_row) << 3;
+  const int col = u4_idx << 3;
+  for (int tok = static_cast<int>(blockIdx.y); tok < num_tokens; tok += static_cast<int>(gridDim.y)) {
     const uint4 val = __ldg(reinterpret_cast<const uint4*>(packed_out + static_cast<int64_t>(tok) * total_cols + col));
     if (col < n_q) {
       StoreU4Dev(q_raw + static_cast<int64_t>(tok) * n_q + col, val);
@@ -1680,7 +1662,7 @@ Status LaunchInklingAttnProjCuda(
   ws += Align256(SafeInt<size_t>(max_w_rows) * p.k * sizeof(__nv_bfloat16));
   __nv_bfloat16* y_buf = reinterpret_cast<__nv_bfloat16*>(ws);
 
-  const unsigned int k_grid = static_cast<unsigned int>(((p.k / 32) + 7) / 8);
+  const unsigned int k_grid = static_cast<unsigned int>(((p.k / 32) + 63) / 64);
   auto deq = [&](const uint8_t* src, int64_t rb, int gtype, int rows, int dst_row_off) {
     InklingDequantRowsBf16Kernel<<<dim3(static_cast<unsigned int>(rows), k_grid), 256, 0, stream>>>(
         src, rb, gtype, rows, p.k, w_buf + static_cast<int64_t>(dst_row_off) * p.k);
@@ -1737,8 +1719,8 @@ Status LaunchInklingAttnProjCuda(
       y_buf, CUDA_R_16BF, cols,
       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 
-  const int64_t total_u4 = static_cast<int64_t>(p.num_tokens) * (cols >> 3);
-  const unsigned int unpack_grid = static_cast<unsigned int>(std::min<int64_t>(4096, (total_u4 + 255) / 256));
+  const dim3 unpack_grid(static_cast<unsigned int>(std::max(1, ((cols >> 3) + 255) / 256)),
+                         static_cast<unsigned int>(std::clamp<int>(p.num_tokens, 1, 65535)));
   InklingUnpackAttnProjKernel<<<unpack_grid, 256, 0, stream>>>(
       y_buf,
       static_cast<__nv_bfloat16*>(q_raw),

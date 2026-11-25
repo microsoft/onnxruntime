@@ -414,8 +414,7 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
   } else if constexpr (kCompileType == gguf_quant::kGgmlTypeQ8_0) {
     if ((p.k & 63) == 0 && ((reinterpret_cast<uintptr_t>(p.b_data) | static_cast<uintptr_t>(p.row_bytes)) & 3u) == 0) {
       const int num_pairs = p.k >> 6;
-      const int full_pairs = (num_pairs / KW) * KW;
-      for (int pair_idx = warp; pair_idx < full_pairs; pair_idx += KW) {
+      for (int pair_idx = warp; pair_idx < num_pairs; pair_idx += KW) {
         const __nv_bfloat16* xp0 = a_row + pair_idx * 64 + t * 8;
         const uint4 b0 = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(xp0)) : gguf_cuda::LoadU4Dev(xp0))
                                  : make_uint4(0u, 0u, 0u, 0u);
@@ -430,21 +429,6 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
           gguf_cuda::MmaBf16(acc[m], e0.z, o0.z, e0.w, o0.w, b0.z, b0.w);
           gguf_cuda::MmaBf16(acc[m], e1.x, o1.x, e1.y, o1.y, b1.x, b1.y);
           gguf_cuda::MmaBf16(acc[m], e1.z, o1.z, e1.w, o1.w, b1.z, b1.w);
-        }
-      }
-      for (int sb32_idx = (full_pairs << 1) + warp; sb32_idx < (p.k >> 5); sb32_idx += KW) {
-        const __nv_bfloat16* a_ptr = a_row + sb32_idx * 32 + t * 8;
-        const uint4 b_vec = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(a_ptr)) : gguf_cuda::LoadU4Dev(a_ptr))
-                                    : make_uint4(0u, 0u, 0u, 0u);
-#pragma unroll
-        for (int m = 0; m < MT; ++m) {
-          float w_lo[8] = {}, w_hi[8] = {};
-          if (valid_lo[m]) gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeQ8_0>(row_ptrs_lo[m], sb32_idx, t, w_lo);
-          if (valid_hi[m]) gguf_cuda::DecodeGgufSubBlock8Impl<kGgmlTypeQ8_0>(row_ptrs_hi[m], sb32_idx, t, w_hi);
-          const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(w_lo);
-          const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(w_hi);
-          gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
-          gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
         }
       }
     } else {

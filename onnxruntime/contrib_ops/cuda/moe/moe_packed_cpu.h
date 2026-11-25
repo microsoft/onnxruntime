@@ -123,6 +123,8 @@ int GgufDotRowsBy4Avx2(const uint8_t* row0, size_t row_bytes, int n_rows, int ty
 //                           : uv * gv * sigmoid(gv)).
 void ApplyFc1ActBf16Avx2(const float* gate_in, const float* up_in, float* out, int count,
                          float gu_scale, bool situ, float situ_beta, float situ_linear_beta);
+
+void ConvertBf16ToFp32Avx2(const uint16_t* src, float* dst, int count);
 #endif
 
 }  // namespace moe_packed_cpu

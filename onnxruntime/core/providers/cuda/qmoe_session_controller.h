@@ -2063,6 +2063,27 @@ class QMoESessionController {
         for (size_t idx : prim_order) {
           while (try_add_slot(idx)) {
           }
+          // When adaptive spares (+2 slots) block the penultimate cur -> cur+1 step even though full num_experts
+          // requires 0 spares (same or fewer physical slots than cur + 2), upgrade directly to full residency.
+          const auto& desc = nodes[idx]->GetSourceDescriptor();
+          const int32_t cur = resident_counts[idx];
+          const int32_t full = desc.num_experts;
+          if (cur > 0 && cur < full && full <= max_resident_slots_for_node[idx]) {
+            const uint64_t slot_cost = nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
+            const uint64_t old_slots = static_cast<uint64_t>(cur + spare_slots_for(idx, cur));
+            const uint64_t full_slots = static_cast<uint64_t>(full);
+            if (full_slots * slot_cost <= node_slot_budget_bytes[idx]) {
+              if (full_slots <= old_slots) {
+                remaining_gpu += (old_slots - full_slots) * slot_cost;
+                resident_counts[idx] = full;
+                spare_counts[idx] = 0;
+              } else if ((full_slots - old_slots) * slot_cost <= remaining_gpu) {
+                remaining_gpu -= (full_slots - old_slots) * slot_cost;
+                resident_counts[idx] = full;
+                spare_counts[idx] = 0;
+              }
+            }
+          }
         }
       } else {
         // Uniform proportional water-filling pass across all primary layers.

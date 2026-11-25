@@ -170,6 +170,34 @@ Status LaunchMoEPackedRoutingCuda(
     float* topk_scales,
     int* topk_indices);
 
+struct MoEPackedWaveExperts {
+  int32_t ids[32];
+};
+
+Status LaunchMoEPackedBuildResidentTilesCuda(
+    cudaStream_t stream,
+    int tile_cap,
+    const int* d_topk_indices,
+    const int* d_expert_to_slot,
+    int active_physical_slots,
+    int total_routes,
+    int num_experts,
+    int* d_sorted_routes,
+    MoEPackedTile* d_tiles,
+    int* d_num_tiles);
+
+Status LaunchMoEPackedBuildWaveTilesCuda(
+    cudaStream_t stream,
+    int tile_cap,
+    const int* d_topk_indices,
+    const MoEPackedWaveExperts& wave_experts,
+    int w_cnt,
+    int total_routes,
+    int num_experts,
+    int* d_sorted_routes,
+    MoEPackedTile* d_tiles,
+    int* d_num_tiles);
+
 Status LaunchMoEPackedGroupTilesCuda(
     cudaStream_t stream,
     bool is_bf16,

@@ -31,6 +31,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -1605,6 +1606,18 @@ struct MoEPackedSharedPrefillWaveStaging {
     return Status::OK();
   }
 
+  void DrainStreamsOnError(cudaStream_t compute_stream) noexcept {
+    if (copy_stream) {
+      static_cast<void>(cudaStreamSynchronize(copy_stream));
+    }
+    if (compute_stream) {
+      static_cast<void>(cudaStreamSynchronize(compute_stream));
+    }
+    bank_in_flight[0] = false;
+    bank_in_flight[1] = false;
+    last_use_pending = false;
+  }
+
   // Requires the owning device to be current.
   void ReleaseAll() {
     std::lock_guard<std::mutex> lk(mu);
@@ -1929,6 +1942,7 @@ struct MoEPackedOffloadState {
   std::vector<float> host_gate_up_scales;
   std::vector<float> host_down_scales;
 
+  mutable std::shared_mutex evict_mu;
   mutable std::mutex state_mu;
   std::shared_ptr<MoEPackedOffloadState> shared_primary;
   std::vector<int32_t> ranked_experts;
@@ -4189,6 +4203,7 @@ Status MoEPackedOffloadState::TryEvictElasticBytes(size_t min_bytes_to_free, siz
     if (shared_primary || !vmm_resident_buf || min_bytes_to_free == 0 || !d_expert_to_slot) {
       return Status::OK();
     }
+    std::unique_lock<std::shared_mutex> evict_lk(evict_mu);
     {
       std::lock_guard<std::mutex> lk(state_mu);
       if (vmm_resident_buf->ChooseTargetSlotsForFreeBytes(min_bytes_to_free) >= active_physical_slots) {
@@ -4274,6 +4289,7 @@ Status MoEPackedOffloadState::TryRestoreElasticBytes(size_t& out_restored) noexc
   out_restored = 0;
   try {
     if (shared_primary || !vmm_resident_buf || !d_expert_to_slot) return Status::OK();
+    std::unique_lock<std::shared_mutex> evict_lk(evict_mu);
     {
       std::lock_guard<std::mutex> lk(state_mu);
       if (active_physical_slots >= max_physical_slots && vmm_resident_buf->EvictedBytes() == 0) {
@@ -4737,8 +4753,15 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
     } else
 #endif
     if (is_bf16) {
-      for (int c = 0; c < hidden_size; ++c) {
-        dst[c] = gguf_quant::Bf16BitsToFloatCpu(src[c]);
+#if ORT_MOE_PACKED_CPU_X86_64
+      if (UseAvx2CpuKernels()) {
+        moe_packed_cpu::ConvertBf16ToFp32Avx2(src, dst, hidden_size);
+      } else
+#endif
+      {
+        for (int c = 0; c < hidden_size; ++c) {
+          dst[c] = gguf_quant::Bf16BitsToFloatCpu(src[c]);
+        }
       }
     } else {
       for (int c = 0; c < hidden_size; ++c) {
@@ -6578,6 +6601,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
     if (num_rows == 0) return Status::OK();
     MoEPackedOffloadState& st = *offload_state_;
     MoEPackedOffloadState& owner = *st.EffectiveOwner();
+    std::shared_lock<std::shared_mutex> run_lk(owner.evict_mu);
     ORT_RETURN_IF(owner.residency_publish_failed.load(std::memory_order_acquire),
                   "MoEPacked residency table is invalid; recreate the session");
     if (owner.host_vmm_prefault && !st.shared_primary) {
@@ -6788,12 +6812,23 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
 
     MoEPackedParams max_params{};
     fill_common_params(max_params);
+    const bool in_warmup = st.InWarmup();
+    const bool can_async_wave_prefill =
+        needs_streaming &&
+        !in_warmup &&
+        min_expert_weight <= 0.0f &&
+        wave_experts <= 32 &&
+        owner.is_evictable_host_expert.empty() &&
+        ((num_rows * k_) >= 8192 || (occ_slots * 2 >= st.num_experts && (num_rows * k_) >= 4096));
 
     auto& wave_staging = MoEPackedSharedPrefillWaveStaging::ForDevice(GetDeviceId());
     std::lock_guard<std::mutex> wave_lk(wave_staging.mu);
-    ORT_RETURN_IF_ERROR(wave_staging.WaitForPreviousUse());
+    if (!can_async_wave_prefill) {
+      ORT_RETURN_IF_ERROR(wave_staging.WaitForPreviousUse());
+    }
     if ((!needs_streaming && (wave_staging.bank_bytes > 0 || wave_staging.device_route_cap > 0)) ||
         (wave_staging.bank_bytes > 0 && wave_staging.bank_session_pinned_budget != sess_pinned)) {
+      ORT_RETURN_IF_ERROR(wave_staging.WaitForPreviousUse());
       ORT_RETURN_IF_ERROR(wave_staging.WaitForBanks());
       wave_staging.FreeBanks();
       if (!needs_streaming) {
@@ -6801,6 +6836,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       }
     }
     if (wave_staging.pinned_route_cap > 0 && wave_staging.route_session_pinned_budget != sess_pinned) {
+      ORT_RETURN_IF_ERROR(wave_staging.WaitForPreviousUse());
       ORT_RETURN_IF_ERROR(wave_staging.WaitForBanks());
       wave_staging.FreePinnedRouteBuffers();
     }
@@ -6896,6 +6932,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         ((policy.device_working_bytes > 0 &&
           ws_bytes + 2 * kept_bank_bytes + kept_wave_meta_gpu > policy.device_working_bytes) ||
          (kept_route_pinned + 2 * kept_bank_bytes > avail_pinned))) {
+      ORT_RETURN_IF_ERROR(wave_staging.WaitForPreviousUse());
       ORT_RETURN_IF_ERROR(wave_staging.WaitForBanks());
       wave_staging.FreeBanks();
     }
@@ -6909,6 +6946,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         policy.device_working_bytes > 0 &&
         ws_bytes + 2 * std::max(req_bank_bytes, wave_staging.bank_bytes) + kept_wave_meta_gpu >
             policy.device_working_bytes) {
+      ORT_RETURN_IF_ERROR(wave_staging.WaitForPreviousUse());
       ORT_RETURN_IF_ERROR(wave_staging.WaitForBanks());
       wave_staging.FreeWaveDeviceRouteBuffers();
     }
@@ -6940,17 +6978,20 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
     MoEPackedTile* h_res_tiles = use_pinned_routes ? wave_staging.pinned_res_tiles : pageable_res_tiles.data();
     int32_t* h_res_num_tiles = use_pinned_routes ? wave_staging.pinned_res_num_tiles : &pageable_res_num_tiles;
     cudaStream_t stream = Stream(context);
-    // Copies enqueued below read the shared pinned buffers after this call returns, including on error paths.
-    auto record_staging_use = gsl::finally([&wave_staging, stream, use_pinned_routes]() {
-      if (use_pinned_routes) {
-        static_cast<void>(wave_staging.RecordUse(stream));
+    if (can_async_wave_prefill && wave_staging.last_use_pending) {
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamWaitEvent(stream, wave_staging.last_use_done, 0)));
+    }
+    bool prefill_completed_ok = false;
+    // Drain both streams on any failure before local pageable buffers or shared staging locks unwind.
+    auto cleanup_prefill_on_error = gsl::finally([&wave_staging, stream, &prefill_completed_ok]() {
+      if (!prefill_completed_ok) {
+        wave_staging.DrainStreamsOnError(stream);
       }
     });
 
     const uint8_t* in_bytes = static_cast<const uint8_t*>(input->DataRaw());
     const uint8_t* rp_bytes = static_cast<const uint8_t*>(router_probs->DataRaw());
     uint8_t* out_bytes = static_cast<uint8_t*>(output->MutableDataRaw());
-    const bool in_warmup = st.InWarmup();
 
     for (int64_t r0 = 0; r0 < num_rows; r0 += max_chunk) {
       const int chunk_rows = static_cast<int>(std::min<int64_t>(max_chunk, num_rows - r0));
@@ -7003,9 +7044,214 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           gguf_quant::SupportsGgufQ8VecDotCpu(st.up_type) &&
           gguf_quant::SupportsGgufQ8VecDotCpu(st.down_type) &&
           cpu_split_runner.EnsureHostBuffers(st.device_id, chunk_rows, static_cast<int>(hidden_size));
-
       ORT_RETURN_IF_ERROR(LaunchMoEPackedRoutingCuda(
           stream, is_bf16, chunk_rp, chunk_params, d_topk_scales, d_topk_indices));
+
+      const bool use_async_chunk =
+          can_async_wave_prefill &&
+          (total_routes >= 8192 || (occ_slots * 2 >= st.num_experts && total_routes >= 4096));
+      if (use_async_chunk) {
+        int active_slots = 0;
+        std::vector<int> cold_experts;
+        cold_experts.reserve(static_cast<size_t>(num_experts));
+        {
+          std::lock_guard<std::mutex> state_lk(owner.state_mu);
+          active_slots = owner.active_physical_slots;
+          for (int e = 0; e < num_experts; ++e) {
+            const int slot = owner.host_expert_to_slot[static_cast<size_t>(e)];
+            if (slot < 0 || slot >= active_slots) {
+              cold_experts.push_back(e);
+            }
+          }
+          std::sort(cold_experts.begin(), cold_experts.end(), [&](int a, int b) {
+            return owner.expert_ema[static_cast<size_t>(a)] > owner.expert_ema[static_cast<size_t>(b)];
+          });
+        }
+        const int num_cold = static_cast<int>(cold_experts.size());
+        const int est_hit_routes =
+            static_cast<int>((static_cast<int64_t>(num_experts - num_cold) * total_routes) / std::max<int64_t>(1, num_experts));
+        st.prefill_routes.fetch_add(static_cast<uint64_t>(total_routes), std::memory_order_relaxed);
+        st.prefill_hit_routes.fetch_add(static_cast<uint64_t>(est_hit_routes), std::memory_order_relaxed);
+        st.stream_tiles.fetch_add(1, std::memory_order_relaxed);
+
+        if (active_slots > 0) {
+          const int max_res_tiles =
+              std::min(total_routes, (total_routes + tile_cap - 1) / tile_cap + active_slots);
+          ORT_RETURN_IF_ERROR(LaunchMoEPackedBuildResidentTilesCuda(
+              stream, tile_cap, d_topk_indices, owner.d_expert_to_slot.get(), active_slots,
+              total_routes, static_cast<int>(num_experts), d_sorted_routes, d_tiles, d_num_tiles));
+          MoEPackedParams res_params = chunk_params;
+          res_params.gate_up_scales = owner.d_res_gate_up_scales.get();
+          res_params.down_scales = owner.d_res_down_scales.get();
+          ORT_RETURN_IF_ERROR(LaunchMoEPackedGroupTilesCuda(
+              stream, is_bf16, use_prefill_tiles, chunk_in,
+              owner.gpu_gate_bank, owner.gpu_up_bank, owner.gpu_down_bank,
+              d_sorted_routes, d_tiles, d_num_tiles, max_res_tiles, res_params, d_fc1_out, d_fc2_out));
+        }
+
+        const int wave0_cap = (num_cold > 8 && wave_experts >= 16) ? 8 : wave_experts;
+        const int num_waves = (num_cold <= 0)
+                                  ? 0
+                                  : (num_cold <= wave0_cap
+                                         ? 1
+                                         : (1 + (num_cold - wave0_cap + wave_experts - 1) / wave_experts));
+        auto wave_bounds_async = [&](int w_idx, int& e_begin, int& w_cnt) {
+          if (w_idx == 0) {
+            e_begin = 0;
+            w_cnt = std::min(wave0_cap, num_cold);
+          } else {
+            e_begin = wave0_cap + (w_idx - 1) * wave_experts;
+            w_cnt = std::min(wave_experts, num_cold - e_begin);
+          }
+        };
+        if (num_waves > 0) {
+          const size_t exact_bank = static_cast<size_t>(wave_experts) * st.slot_bytes;
+          size_t alloc_bank = exact_bank;
+          if (wave_staging.bank_bytes == 0) {
+            const size_t q5k_est_bank =
+                static_cast<size_t>(wave_experts) *
+                ((static_cast<size_t>(hidden_size) * static_cast<size_t>(inter_size) * 3 * 22) / 32 + 4096);
+            const size_t cur_route_pinned =
+                MoEPackedSharedPrefillWaveStaging::RoutePinnedBytes(wave_staging.pinned_route_cap);
+            const size_t max_pin_bank = (avail_pinned > cur_route_pinned) ? ((avail_pinned - cur_route_pinned) / 2) : exact_bank;
+            const size_t wave_dev_meta =
+                MoEPackedSharedPrefillWaveStaging::WaveRouteDeviceBytes(wave_staging.device_route_cap);
+            const size_t max_dev_bank =
+                (policy.device_working_bytes > ws_bytes + wave_dev_meta)
+                    ? ((policy.device_working_bytes - ws_bytes - wave_dev_meta) / 2)
+                    : (policy.device_working_bytes == 0 ? q5k_est_bank : exact_bank);
+            alloc_bank = std::max(exact_bank, std::min(q5k_est_bank, std::min(max_pin_bank, max_dev_bank)));
+          }
+          Status bank_st = wave_staging.EnsureBankCapacity(alloc_bank, sess_pinned);
+          if (!bank_st.IsOK() && alloc_bank > exact_bank) {
+            static_cast<void>(cudaGetLastError());
+            bank_st = wave_staging.EnsureBankCapacity(exact_bank, sess_pinned);
+          }
+          ORT_RETURN_IF_ERROR(bank_st);
+        }
+        st.stream_experts.fetch_add(static_cast<uint64_t>(num_cold), std::memory_order_relaxed);
+        st.stream_waves.fetch_add(static_cast<uint64_t>(num_waves), std::memory_order_relaxed);
+        st.stream_routes.fetch_add(static_cast<uint64_t>(total_routes - est_hit_routes), std::memory_order_relaxed);
+
+        auto stage_and_enqueue_wave_async = [&](int w_idx) -> Status {
+          const int b = w_idx & 1;
+          int e_begin = 0;
+          int w_cnt = 0;
+          wave_bounds_async(w_idx, e_begin, w_cnt);
+          const size_t w_gate_bytes = static_cast<size_t>(w_cnt) * st.gate_exp_bytes;
+          const size_t w_up_bytes = static_cast<size_t>(w_cnt) * st.up_exp_bytes;
+          const size_t w_down_bytes = static_cast<size_t>(w_cnt) * st.down_exp_bytes;
+
+          if (wave_staging.bank_in_flight[b]) {
+            ORT_RETURN_IF_ERROR(CUDA_CALL(cudaEventSynchronize(wave_staging.h2d_done[b])));
+          }
+          uint8_t* p_gate = wave_staging.pinned_bank[b];
+          uint8_t* p_up = p_gate + w_gate_bytes;
+          uint8_t* p_down = p_up + w_up_bytes;
+
+          MoEPackedParallelPool::Instance().ParallelFor(st.cpu_threads, w_cnt * 3, [&](int task_idx) {
+            const int local_s = task_idx / 3;
+            const int bank_id = task_idx - local_s * 3;
+            const int exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
+            if (bank_id == 0) {
+              std::memcpy(p_gate + static_cast<size_t>(local_s) * st.gate_exp_bytes,
+                          st.host_gate_w + static_cast<size_t>(exp) * st.host_gate_exp_stride, st.gate_exp_bytes);
+            } else if (bank_id == 1) {
+              std::memcpy(p_up + static_cast<size_t>(local_s) * st.up_exp_bytes,
+                          st.host_up_w + static_cast<size_t>(exp) * st.host_up_exp_stride, st.up_exp_bytes);
+            } else {
+              std::memcpy(p_down + static_cast<size_t>(local_s) * st.down_exp_bytes,
+                          st.host_down_w + static_cast<size_t>(exp) * st.down_exp_bytes, st.down_exp_bytes);
+            }
+          });
+          if (!st.host_gate_up_scales.empty()) {
+            for (int local_s = 0; local_s < w_cnt; ++local_s) {
+              const int exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
+              wave_staging.pinned_wave_gu_scales[b][local_s] = st.host_gate_up_scales[static_cast<size_t>(exp)];
+            }
+          }
+          if (!st.host_down_scales.empty()) {
+            for (int local_s = 0; local_s < w_cnt; ++local_s) {
+              const int exp = cold_experts[static_cast<size_t>(e_begin + local_s)];
+              wave_staging.pinned_wave_dn_scales[b][local_s] = st.host_down_scales[static_cast<size_t>(exp)];
+            }
+          }
+
+          if (wave_staging.bank_in_flight[b]) {
+            ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamWaitEvent(wave_staging.copy_stream, wave_staging.compute_done[b], 0)));
+          }
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
+              wave_staging.gpu_bank[b], wave_staging.pinned_bank[b],
+              w_gate_bytes + w_up_bytes + w_down_bytes,
+              cudaMemcpyHostToDevice, wave_staging.copy_stream)));
+          if (!st.host_gate_up_scales.empty()) {
+            ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
+                wave_staging.d_wave_gu_scales[b], wave_staging.pinned_wave_gu_scales[b],
+                static_cast<size_t>(w_cnt) * sizeof(float),
+                cudaMemcpyHostToDevice, wave_staging.copy_stream)));
+          }
+          if (!st.host_down_scales.empty()) {
+            ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
+                wave_staging.d_wave_dn_scales[b], wave_staging.pinned_wave_dn_scales[b],
+                static_cast<size_t>(w_cnt) * sizeof(float),
+                cudaMemcpyHostToDevice, wave_staging.copy_stream)));
+          }
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaEventRecord(wave_staging.h2d_done[b], wave_staging.copy_stream)));
+          wave_staging.bank_in_flight[b] = true;
+          return Status::OK();
+        };
+
+        if (num_waves > 0) {
+          ORT_RETURN_IF_ERROR(stage_and_enqueue_wave_async(0));
+        }
+        for (int w_idx = 0; w_idx < num_waves; ++w_idx) {
+          const int b = w_idx & 1;
+          int e_begin = 0;
+          int w_cnt = 0;
+          wave_bounds_async(w_idx, e_begin, w_cnt);
+          const size_t w_gate_bytes = static_cast<size_t>(w_cnt) * st.gate_exp_bytes;
+          const size_t w_up_bytes = static_cast<size_t>(w_cnt) * st.up_exp_bytes;
+
+          MoEPackedWaveExperts wave_exp_ids{};
+          for (int local_s = 0; local_s < w_cnt; ++local_s) {
+            wave_exp_ids.ids[local_s] = cold_experts[static_cast<size_t>(e_begin + local_s)];
+          }
+          const int max_wave_tiles =
+              std::min(total_routes, (total_routes + tile_cap - 1) / tile_cap + w_cnt);
+
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamWaitEvent(stream, wave_staging.h2d_done[b], 0)));
+          ORT_RETURN_IF_ERROR(LaunchMoEPackedBuildWaveTilesCuda(
+              stream, tile_cap, d_topk_indices, wave_exp_ids, w_cnt,
+              total_routes, static_cast<int>(num_experts),
+              wave_staging.d_wave_sorted_routes[b], wave_staging.d_wave_tiles[b], wave_staging.d_wave_num_tiles[b]));
+
+          const uint8_t* g_bank = wave_staging.gpu_bank[b];
+          const uint8_t* u_bank = g_bank + w_gate_bytes;
+          const uint8_t* d_bank = u_bank + w_up_bytes;
+          MoEPackedParams wave_params = chunk_params;
+          wave_params.gate_up_scales = st.host_gate_up_scales.empty() ? nullptr : wave_staging.d_wave_gu_scales[b];
+          wave_params.down_scales = st.host_down_scales.empty() ? nullptr : wave_staging.d_wave_dn_scales[b];
+          ORT_RETURN_IF_ERROR(LaunchMoEPackedGroupTilesCuda(
+              stream, is_bf16, use_prefill_tiles, chunk_in,
+              g_bank, u_bank, d_bank,
+              wave_staging.d_wave_sorted_routes[b], wave_staging.d_wave_tiles[b], wave_staging.d_wave_num_tiles[b],
+              max_wave_tiles, wave_params, d_fc1_out, d_fc2_out));
+
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaEventRecord(wave_staging.compute_done[b], stream)));
+          if (w_idx + 1 < num_waves) {
+            ORT_RETURN_IF_ERROR(stage_and_enqueue_wave_async(w_idx + 1));
+          }
+        }
+
+        ORT_RETURN_IF_ERROR(LaunchMoEPackedFinalizeOnlyCuda(
+            stream, is_bf16, d_fc2_out, d_topk_scales, chunk_rows,
+            static_cast<int>(hidden_size), static_cast<int>(k_), chunk_out));
+        continue;
+      }
+
+      if (can_async_wave_prefill) {
+        ORT_RETURN_IF_ERROR(wave_staging.WaitForPreviousUse());
+      }
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
           h_topk_idx, d_topk_indices, static_cast<size_t>(total_routes) * sizeof(int32_t),
           cudaMemcpyDeviceToHost, stream)));
@@ -7610,6 +7856,10 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamSynchronize(stream)));
       }
     }
+    if (use_pinned_routes) {
+      ORT_RETURN_IF_ERROR(wave_staging.RecordUse(stream));
+    }
+    prefill_completed_ok = true;
     return Status::OK();
   }
 
