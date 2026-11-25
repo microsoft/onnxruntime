@@ -8,6 +8,7 @@ VERS_1.0 {
     OrtCudaMoEPacked*;
     OrtCudaMatMulPacked*;
     OrtCudaMoeSetDeviceElasticReclaimBytes;
+    OrtCudaMoeTrySetDeviceElasticReclaimBytes;
     _binary_*;
 
   # Hide everything else.

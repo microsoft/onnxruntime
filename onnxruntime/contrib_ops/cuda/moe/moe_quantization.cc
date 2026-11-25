@@ -1331,6 +1331,20 @@ Status QMoE::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeOffloadSe
   return Status::OK();
 }
 
+bool QMoE::HasElasticSlab() const noexcept {
+  return offload_backend_ ? offload_backend_->HasElasticSlab() : false;
+}
+
+Status QMoE::TryEvictElasticBytes(size_t target_bytes_to_free, size_t& out_freed) noexcept {
+  out_freed = 0;
+  return offload_backend_ ? offload_backend_->TryEvictElasticBytes(target_bytes_to_free, out_freed) : Status::OK();
+}
+
+Status QMoE::TryRestoreElasticBytes(size_t& out_restored) noexcept {
+  out_restored = 0;
+  return offload_backend_ ? offload_backend_->TryRestoreElasticBytes(out_restored) : Status::OK();
+}
+
 size_t QMoE::EvictElasticBytes(size_t target_bytes_to_free) noexcept {
   return offload_backend_ ? offload_backend_->EvictElasticBytes(target_bytes_to_free) : 0;
 }
@@ -1480,20 +1494,27 @@ bool AcquireOffloadPrefillWeights(const OffloadPrefillWeightRequest& request, in
                                   QMoEPrefillPassDmaView& dma_view, std::optional<QMoEPrefillDmaLease>& dma_lease,
                                   QMoEResidentLayerSlabView& resident_view) {
   static_cast<void>(cudaGetDevice(&device_id));
+  const auto host_global_scale = [](const Tensor* scale, const void* fallback) -> const float* {
+    return (scale != nullptr && scale->Location().device.Type() == OrtDevice::CPU)
+               ? scale->Data<float>()
+               : static_cast<const float*>(fallback);
+  };
+  const float* fc1_g_host = host_global_scale(request.fc1_global_scale, request.fc1_global_scale_fallback);
+  const float* fc2_g_host = host_global_scale(request.fc2_global_scale, request.fc2_global_scale_fallback);
+  QMoEHostBankSignature sig{};
+  sig.fc1_w = request.fc1_weights;
+  sig.fc2_w = request.fc2_weights;
+  sig.fc1_s = request.fc1_block_scales;
+  sig.fc2_s = request.fc2_block_scales;
+  sig.fc1_g = fc1_g_host;
+  sig.fc2_g = fc2_g_host;
   if (request.multi_pass) {
-    const auto host_global_scale = [](const Tensor* scale, const void* fallback) -> const float* {
-      return (scale != nullptr && scale->Location().device.Type() == OrtDevice::CPU)
-                 ? scale->Data<float>()
-                 : static_cast<const float*>(fallback);
-    };
     dma_lease.emplace(device_id, request.stream);
     if (TryPrepareQMoEPrefillDmaLayer(
             device_id, request.layer_index, request.num_experts, request.hidden_size, request.inter_size,
             request.runner_num_experts, request.num_rows, request.element_size,
-            request.fc1_weights, request.fc1_block_scales,
-            host_global_scale(request.fc1_global_scale, request.fc1_global_scale_fallback),
-            request.fc2_weights, request.fc2_block_scales,
-            host_global_scale(request.fc2_global_scale, request.fc2_global_scale_fallback),
+            request.fc1_weights, request.fc1_block_scales, fc1_g_host,
+            request.fc2_weights, request.fc2_block_scales, fc2_g_host,
             request.stream, &dma_view, request.session_scope, request.planned_live_bytes)) {
       return true;
     }
@@ -1501,7 +1522,7 @@ bool AcquireOffloadPrefillWeights(const OffloadPrefillWeightRequest& request, in
   }
   static_cast<void>(TryGetQMoEResidentLayerSlabView(
       device_id, request.layer_index, request.num_experts, request.hidden_size, request.inter_size, &resident_view,
-      request.stream, request.fc1_weights, request.session_scope));
+      request.stream, request.fc1_weights, request.session_scope, &sig));
   return false;
 }
 

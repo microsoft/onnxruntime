@@ -825,6 +825,15 @@ class IMoeOffloadNode {
   virtual const MoeBackendCapabilities& GetBackendCapabilities() const noexcept = 0;
   virtual common::Status InitializeAdmittedPlan(const MoeOffloadSessionPolicy& policy,
                                                 const MoeNodeExecutionPlan& plan) = 0;
+  virtual bool HasElasticSlab() const noexcept { return false; }
+  virtual common::Status TryEvictElasticBytes(size_t target_bytes_to_free, size_t& out_freed) noexcept {
+    out_freed = EvictElasticBytes(target_bytes_to_free);
+    return common::Status::OK();
+  }
+  virtual common::Status TryRestoreElasticBytes(size_t& out_restored) noexcept {
+    out_restored = RestoreElasticBytes();
+    return common::Status::OK();
+  }
   virtual size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept {
     (void)target_bytes_to_free;
     return 0;

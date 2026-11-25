@@ -678,6 +678,7 @@ struct QMoEOffload::SharedLayerCache {
   const QMoEOffload* owner = nullptr;
   const void* session_scope = nullptr;
   const uint8_t* fc1_w_id = nullptr;
+  QMoEHostBankSignature host_sig{};
   qmoe_shared::FileExpertStore* file_store_ptr = nullptr;
   qmoe_shared::Nvfp4ExpertBlockLayout nvfp4_layout{};
   bool host_cache_mapped = false;
@@ -694,11 +695,11 @@ struct QMoEOffload::SharedLayerCache {
     static std::map<std::pair<int, int64_t>, std::vector<std::weak_ptr<SharedLayerCache>>> reg;
     return reg;
   }
-  static void Register(const std::shared_ptr<SharedLayerCache>& entry) {
+  static void RegisterForLayer(int64_t target_layer, const std::shared_ptr<SharedLayerCache>& entry) {
     if (!entry) return;
     std::lock_guard<std::mutex> lock(Mutex());
-    Registry()[{entry->device_id, entry->layer_index}] = entry;
-    auto& vec = MultiRegistry()[{entry->device_id, entry->layer_index}];
+    Registry()[{entry->device_id, target_layer}] = entry;
+    auto& vec = MultiRegistry()[{entry->device_id, target_layer}];
     vec.erase(std::remove_if(vec.begin(), vec.end(),
                              [&entry](const std::weak_ptr<SharedLayerCache>& w) {
                                auto sp = w.lock();
@@ -707,10 +708,31 @@ struct QMoEOffload::SharedLayerCache {
               vec.end());
     vec.push_back(entry);
   }
+  static void Register(const std::shared_ptr<SharedLayerCache>& entry) {
+    if (!entry) return;
+    RegisterForLayer(entry->layer_index, entry);
+  }
+  static bool SignatureCompatible(const SharedLayerCache& sp,
+                                  const QMoEHostBankSignature* req_sig,
+                                  bool require_full_signature) noexcept {
+    if (!req_sig) return !require_full_signature;
+    if (require_full_signature) {
+      return sp.host_sig.MatchesAllPresent(*req_sig);
+    }
+    if (req_sig->fc1_w && sp.host_sig.fc1_w && req_sig->fc1_w != sp.host_sig.fc1_w) return false;
+    if (req_sig->fc2_w && sp.host_sig.fc2_w && req_sig->fc2_w != sp.host_sig.fc2_w) return false;
+    if (req_sig->fc1_s && sp.host_sig.fc1_s && req_sig->fc1_s != sp.host_sig.fc1_s) return false;
+    if (req_sig->fc2_s && sp.host_sig.fc2_s && req_sig->fc2_s != sp.host_sig.fc2_s) return false;
+    if (req_sig->fc1_g && sp.host_sig.fc1_g && req_sig->fc1_g != sp.host_sig.fc1_g) return false;
+    if (req_sig->fc2_g && sp.host_sig.fc2_g && req_sig->fc2_g != sp.host_sig.fc2_g) return false;
+    return true;
+  }
   static std::shared_ptr<SharedLayerCache> FindMatching(int dev_id, int64_t l_idx,
                                                         int num_e, int hid, int inter,
                                                         const uint8_t* fc1_w = nullptr,
-                                                        const void* scope = nullptr) {
+                                                        const void* scope = nullptr,
+                                                        const QMoEHostBankSignature* req_sig = nullptr,
+                                                        const std::array<size_t, 6>* req_bank_bytes = nullptr) {
     std::lock_guard<std::mutex> lock(Mutex());
     auto& mreg = MultiRegistry();
     auto mit = mreg.find({dev_id, l_idx});
@@ -721,6 +743,8 @@ struct QMoEOffload::SharedLayerCache {
         if (sp->num_experts != num_e || sp->hidden_size != hid || sp->inter_size != inter) continue;
         if (fc1_w != nullptr && sp->fc1_w_id != nullptr && sp->fc1_w_id != fc1_w) continue;
         if (scope != nullptr && sp->session_scope != nullptr && sp->session_scope != scope) continue;
+        if (req_bank_bytes != nullptr && sp->bank_bytes != *req_bank_bytes) continue;
+        if (!SignatureCompatible(*sp, req_sig, /*require_full_signature=*/false)) continue;
         return sp;
       }
     }
@@ -731,17 +755,22 @@ struct QMoEOffload::SharedLayerCache {
       if (sp && sp->owner != nullptr &&
           sp->num_experts == num_e && sp->hidden_size == hid && sp->inter_size == inter &&
           (fc1_w == nullptr || sp->fc1_w_id == nullptr || sp->fc1_w_id == fc1_w) &&
-          (scope == nullptr || sp->session_scope == nullptr || sp->session_scope == scope)) {
+          (scope == nullptr || sp->session_scope == nullptr || sp->session_scope == scope) &&
+          (req_bank_bytes == nullptr || sp->bank_bytes == *req_bank_bytes) &&
+          SignatureCompatible(*sp, req_sig, /*require_full_signature=*/false)) {
         return sp;
       }
     }
-    if (fc1_w != nullptr && scope != nullptr) {
+    // Cross-layer lookup requires EVERY expert bank pointer and layout size to match, not just FC1 weights.
+    if (scope != nullptr && req_sig != nullptr && (req_sig->fc1_w != nullptr || req_sig->expert_blocks != nullptr)) {
       for (auto& [key, vec] : mreg) {
         if (key.first != dev_id) continue;
         for (auto vit = vec.rbegin(); vit != vec.rend(); ++vit) {
           auto sp = vit->lock();
-          if (sp && sp->owner != nullptr && sp->session_scope == scope && sp->fc1_w_id == fc1_w &&
-              sp->num_experts == num_e && sp->hidden_size == hid && sp->inter_size == inter) {
+          if (sp && sp->owner != nullptr && sp->session_scope == scope &&
+              sp->num_experts == num_e && sp->hidden_size == hid && sp->inter_size == inter &&
+              (req_bank_bytes == nullptr || sp->bank_bytes == *req_bank_bytes) &&
+              SignatureCompatible(*sp, req_sig, /*require_full_signature=*/true)) {
             return sp;
           }
         }
@@ -914,10 +943,17 @@ bool EnqueuePrefillPassDmaLocked(
   if (pass_start >= wl.num_experts) return false;
   const int count = std::min(runner_num_experts, wl.num_experts - pass_start);
 
+  QMoEHostBankSignature wl_sig{};
+  wl_sig.fc1_w = wl.fc1_w;
+  wl_sig.fc2_w = wl.fc2_w;
+  wl_sig.fc1_s = wl.fc1_s;
+  wl_sig.fc2_s = wl.fc2_s;
+  wl_sig.fc1_g = wl.fc1_g;
+  wl_sig.fc2_g = wl.fc2_g;
   std::shared_ptr<QMoEOffload::SharedLayerCache> locked =
       QMoEOffload::SharedLayerCache::FindMatching(
           device_id, target_layer, wl.num_experts, wl.hidden_size, wl.inter_size,
-          wl.fc1_w, state.active_session_scope);
+          wl.fc1_w, state.active_session_scope, &wl_sig);
   const InlinedVector<int>* expert_slot_ptr = nullptr;
   const InlinedVector<int32_t>* host_slot_ptr = nullptr;
   qmoe_shared::FileExpertStore* file_store_ptr = nullptr;
@@ -1128,11 +1164,12 @@ bool TryGetQMoEResidentLayerSlabView(
     QMoEResidentLayerSlabView* out_view,
     cudaStream_t stream,
     const uint8_t* fc1_w_id,
-    const void* session_scope) {
+    const void* session_scope,
+    const QMoEHostBankSignature* host_sig) {
   if (!out_view || layer_index < 0) return false;
   std::shared_ptr<QMoEOffload::SharedLayerCache> locked =
       QMoEOffload::SharedLayerCache::FindMatching(
-          device_id, layer_index, num_experts, hidden_size, inter_size, fc1_w_id, session_scope);
+          device_id, layer_index, num_experts, hidden_size, inter_size, fc1_w_id, session_scope, host_sig);
   if (!locked || locked->num_experts != num_experts || locked->hidden_size != hidden_size ||
       locked->inter_size != inter_size || !locked->slot_table_dev_ptr ||
       locked->resident_slots <= 0) {
@@ -1293,8 +1330,15 @@ bool TryPrepareQMoEPrefillDmaLayer(
   bool has_uncached_cold_experts = false;
   const void* req_session_scope = session_scope;
   const QMoEOffload* matched_owner = nullptr;
+  QMoEHostBankSignature dma_sig{};
+  dma_sig.fc1_w = fc1_w;
+  dma_sig.fc2_w = fc2_w;
+  dma_sig.fc1_s = fc1_s;
+  dma_sig.fc2_s = fc2_s;
+  dma_sig.fc1_g = fc1_g;
+  dma_sig.fc2_g = fc2_g;
   if (auto matched = QMoEOffload::SharedLayerCache::FindMatching(
-          device_id, layer_index, num_experts, hidden_size, inter_size, fc1_w, session_scope)) {
+          device_id, layer_index, num_experts, hidden_size, inter_size, fc1_w, session_scope, &dma_sig)) {
     if (matched->resident_slots >= 0) {
       has_offload_cache = true;
       req_session_scope = matched->session_scope;
@@ -1790,7 +1834,7 @@ bool TryPrepareQMoEPrefillDmaLayer(
   QMoEResidentLayerSlabView res_view{};
   static_cast<void>(TryGetQMoEResidentLayerSlabView(
       device_id, layer_index, num_experts, hidden_size, inter_size, &res_view, exec_stream, fc1_w,
-      req_session_scope));
+      req_session_scope, &dma_sig));
   state.use_uva_in_dma_pass =
       (res_view.host_fc1_weights != nullptr) &&
       (ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_PREFILL_DMA_USE_HOST_UVA", 0) != 0);
@@ -2742,6 +2786,8 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info,
               "INT3 QMoE offload does not support activation_type='situ' or sigmoid routing.");
   ORT_ENFORCE((routing_type_ == 0 || routing_type_ == 1) && std::isfinite(routed_scaling_factor_),
               "QMoE offload supports only softmax or sigmoid routing with finite routed_scaling_factor.");
+  ORT_ENFORCE(routing_type_ == 1 || routed_scaling_factor_ == 1.0f,
+              "QMoE offload softmax routing only supports routed_scaling_factor=1.0.");
   for (size_t b = 0; b < 6; ++b) {
     if (desc.banks[b].has_value() && !desc.banks[b]->external_file_path.empty()) {
       v4_bank_paths_[b] = desc.banks[b]->external_file_path.string();
@@ -2834,6 +2880,8 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info)
               "Legacy INT4 QMoEOffload does not support activation_type='situ' or sigmoid routing.");
   ORT_ENFORCE((routing_type_ == 0 || routing_type_ == 1) && std::isfinite(routed_scaling_factor_),
               "QMoEOffload supports only softmax or sigmoid routing with finite routed_scaling_factor.");
+  ORT_ENFORCE(routing_type_ == 1 || routed_scaling_factor_ == 1.0f,
+              "QMoEOffload softmax routing only supports routed_scaling_factor=1.0.");
   ::onnxruntime::cuda::SetQMoEDeviceArenasShrunkHook(&OnQMoEDeviceArenasShrunk);
   staging_optimization_ = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_OFFLOAD_STAGING_OPT", 0);
   ORT_ENFORCE(staging_optimization_ >= 0 && staging_optimization_ <= 3,
@@ -3937,10 +3985,11 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   const int default_stream_rows =
       ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_STREAM_ROWS",
                                                is_int_bank ? default_int_stream_rows : 0);
+  const int min_resident_slots = std::min(resident_slots_, core_resident_slots_);
   const bool cpu_disabled_streaming =
       (v4_planned_mode_ &&
        v4_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled &&
-       resident_slots_ < num_experts_);
+       min_resident_slots < num_experts_);
   if (cpu_disabled_streaming) {
     async_ = false;
     doorbell_enabled_ = false;
@@ -3960,7 +4009,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   } else {
     stream_rows_ = std::clamp(
         static_cast<int>(info.GetAttrOrDefault<int64_t>("stream_rows", default_stream_rows)), 0, 8192);
-    if (is_int_bank && stream_rows_ > 0 && resident_slots_ >= num_experts_) {
+    if (is_int_bank && stream_rows_ > 0 && min_resident_slots >= num_experts_) {
       stream_rows_ = 0;
     }
   }
@@ -4129,7 +4178,8 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   }
 
 #if defined(__linux__)
-  const int default_pin_experts = (host_cache_bytes_ == 0 && resident_slots_ < num_experts_) ? 1 : 0;
+  const bool is_planned_follower = (v4_planned_mode_ && v4_plan_.shared_weight_primary_layer >= 0);
+  const int default_pin_experts = (!is_planned_follower && host_cache_bytes_ == 0 && min_resident_slots < num_experts_) ? 1 : 0;
 #else
   const int default_pin_experts = 0;
 #endif
@@ -4222,12 +4272,14 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     resident_promotions_ = 0;
     resident_log_ = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_LOG", 0) == 1;
     const uint8_t* fc1_w_ptr = nvfp4_fc1_w_ ? static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()) : nullptr;
+    const QMoEHostBankSignature my_sig = BuildHostBankSignature();
     shared_primary_cache_ = SharedLayerCache::FindMatching(
         device_id_, v4_plan_.shared_weight_primary_layer, num_experts_, hidden_size_, inter_size_,
-        fc1_w_ptr, session_controller_.get());
+        fc1_w_ptr, session_controller_.get(), &my_sig, &resident_bank_bytes_);
     ORT_ENFORCE(shared_primary_cache_ != nullptr && shared_primary_cache_->owner != nullptr,
                 "QMoEOffload shared-weight follower layer ", layer_index_,
                 " failed to locate primary layer cache ", v4_plan_.shared_weight_primary_layer, ".");
+    SharedLayerCache::RegisterForLayer(layer_index_, shared_primary_cache_);
     resident_slots_ = shared_primary_cache_->resident_slots;
     base_resident_slots_ = resident_slots_;
     core_resident_slots_ = shared_primary_cache_->owner->core_resident_slots_;
@@ -4309,7 +4361,8 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     if (v4_planned_mode_ && core_resident_slots_ < resident_slots_ && nvfp4_fc1_b_ == nullptr) {
       vmm_resident_slab_ = onnxruntime::cuda::CudaVmmMultiBankBuffer::TryCreate(
           device_id_, resident_bank_bytes_.data(), resident_bank_bytes_.size(), physical_slots_,
-          core_resident_slots_ + spare_slots_ + dummy_slots_);
+          core_resident_slots_ + spare_slots_ + dummy_slots_,
+          session_controller_ ? session_controller_->BudgetAccount() : nullptr);
     }
     if (vmm_resident_slab_) {
       for (size_t bank = 0; bank < resident_bank_bytes_.size(); ++bank) {
@@ -4492,6 +4545,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     owned_layer_cache_->owner = this;
     owned_layer_cache_->session_scope = session_controller_.get();
     owned_layer_cache_->fc1_w_id = nvfp4_fc1_w_ ? static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()) : nullptr;
+    owned_layer_cache_->host_sig = BuildHostBankSignature();
     if (host_cache_bytes_ > 0 && file_expert_store_.IsInitialized()) {
       owned_layer_cache_->file_store_ptr = &file_expert_store_;
       owned_layer_cache_->nvfp4_layout = nvfp4_layout_;
@@ -4517,15 +4571,19 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
         prefill_qmoe_ = std::make_unique<QMoE>(info);
       }
     }
-  } else if (v4_planned_mode_ && nvfp4_mode_ && nvfp4_fc1_w_ && nvfp4_fc1_s_ && nvfp4_fc2_w_ && nvfp4_fc2_s_) {
+  } else if (v4_planned_mode_) {
     slot_table_dev_ = GetTransientScratchBuffer<uint8_t>(SafeInt<size_t>(2) * num_experts_ * sizeof(int));
     expert_slot_.assign(num_experts_, -1);
     file_store_expert_slot_.assign(num_experts_, -1);
+    if (host_cache_bytes_ > 0 && file_expert_store_.IsInitialized()) {
+      file_expert_store_.SnapshotExpertToSlot(file_store_expert_slot_.data(), num_experts_);
+    }
     CUDA_CALL_THROW(cudaMemcpy(CurrentSlotTableDev(), expert_slot_.data(),
                                SafeInt<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
     CUDA_CALL_THROW(cudaMemcpy(CurrentSlotTableDev() + num_experts_, file_store_expert_slot_.data(),
                                SafeInt<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
     slot_table_dirty_ = false;
+    host_slot_table_dirty_ = false;
     int dev_id = device_id_;
     owned_layer_cache_ = std::make_shared<SharedLayerCache>();
     owned_layer_cache_->device_id = dev_id;
@@ -4542,9 +4600,19 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     owned_layer_cache_->expert_slot_ptr = &expert_slot_;
     owned_layer_cache_->owner = this;
     owned_layer_cache_->session_scope = session_controller_.get();
-    owned_layer_cache_->fc1_w_id = static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw());
+    owned_layer_cache_->fc1_w_id = nvfp4_fc1_w_ ? static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()) : nullptr;
+    owned_layer_cache_->host_sig = BuildHostBankSignature();
+    if (host_cache_bytes_ > 0 && file_expert_store_.IsInitialized()) {
+      owned_layer_cache_->file_store_ptr = &file_expert_store_;
+      owned_layer_cache_->nvfp4_layout = nvfp4_layout_;
+      owned_layer_cache_->host_cache_mapped = host_cache_mapped_;
+      if (file_expert_store_.CacheBase() != nullptr) {
+        owned_layer_cache_->host_slot_ptr = &file_store_expert_slot_;
+      }
+    }
     SharedLayerCache::Register(owned_layer_cache_);
-    if (!mxfp4_mode_ && !int4_bank_mode_ && !int3_bank_mode_) {
+    if (nvfp4_mode_ && !mxfp4_mode_ && !int4_bank_mode_ && !int3_bank_mode_ &&
+        nvfp4_fc1_w_ && nvfp4_fc1_s_ && nvfp4_fc2_w_ && nvfp4_fc2_s_) {
       const float* fc1_g_base = nvfp4_fc1_g_ ? nvfp4_fc1_g_->Data<float>() : default_global_scales_.data();
       const float* fc2_g_base = nvfp4_fc2_g_ ? nvfp4_fc2_g_->Data<float>() : default_global_scales_.data();
       RegisterQMoEDenseLayerHostWeights(
@@ -5889,188 +5957,311 @@ size_t QMoEOffload::LendResidentSlab() const {
   return resident_slab_bytes_;
 }
 
-size_t QMoEOffload::EvictElasticBytes(size_t min_bytes_to_free) const noexcept {
-  if (shared_primary_cache_ || !vmm_resident_slab_ || min_bytes_to_free == 0 || !slot_table_dev_) return 0;
-  if (vmm_resident_slab_->ChooseTargetSlotsForFreeBytes(min_bytes_to_free) >= physical_slots_) return 0;
-  DoorbellService::Instance().WaitForNodeIdle(this);
-  DoorbellService::Instance().CancelPendingPromo(this);
-
-  int prev_dev = -1;
-  const bool have_prev = (device_id_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
-  const bool restore_dev = have_prev && prev_dev != device_id_;
-  if (device_id_ >= 0 && (!have_prev || prev_dev != device_id_) && cudaSetDevice(device_id_) != cudaSuccess) return 0;
-  auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
-    if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
-  });
-
-  if (promo_stream_) static_cast<void>(cudaStreamSynchronize(promo_stream_));
-  static_cast<void>(cudaDeviceSynchronize());
-
-  if (!host_complement_mode_ && file_expert_store_.IsInitialized()) {
-    for (const auto& p : pending_promotions_) {
-      if (p.holds_store_lease) file_expert_store_.ReleaseLease(p.candidate);
+Status QMoEOffload::TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) const noexcept {
+  out_freed = 0;
+  try {
+    if (shared_primary_cache_ || !vmm_resident_slab_ || min_bytes_to_free == 0 || !slot_table_dev_) {
+      return Status::OK();
     }
-  }
-  pending_promotions_.clear();
-
-  const int old_res = resident_slots_;
-  const int32_t target_phys = vmm_resident_slab_->ChooseTargetSlotsForFreeBytes(min_bytes_to_free);
-  if (target_phys >= physical_slots_) return 0;
-
-  const int new_res_cap = std::max(0, static_cast<int>(target_phys) - spare_slots_ - dummy_slots_);
-  for (int s = target_phys; s < physical_slots_; ++s) {
-    const int exp = slot_expert_[s];
-    if (exp >= 0 && exp < num_experts_) {
-      expert_slot_[exp] = -1;
+    if (v4_planned_mode_ &&
+        v4_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled &&
+        stream_rows_ <= 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "QMoEOffload elastic eviction requires GPU streaming when cpu_execution='disabled'.");
     }
-    slot_expert_[s] = -1;
-  }
-  // Preserve `spare_slots_` empty slots inside `[0, target_phys)` when prior promotions filled spare slots.
-  int occupied = 0;
-  for (int s = 0; s < target_phys; ++s) {
-    if (slot_expert_[s] >= 0) ++occupied;
-  }
-  while (occupied > new_res_cap) {
-    int victim_s = -1;
-    float worst_score = std::numeric_limits<float>::infinity();
-    for (int s = std::max(0, core_resident_slots_); s < target_phys; ++s) {
-      const int exp = slot_expert_[s];
-      if (exp >= 0 && exp < num_experts_) {
-        const float sc = expert_score_[exp];
-        if (sc <= worst_score) {
-          worst_score = sc;
-          victim_s = s;
-        }
+    if (vmm_resident_slab_->ChooseTargetSlotsForFreeBytes(min_bytes_to_free) >= physical_slots_) {
+      return Status::OK();
+    }
+    DoorbellService::Instance().WaitForNodeIdle(this);
+    DoorbellService::Instance().CancelPendingPromo(this);
+
+    int prev_dev = -1;
+    const bool have_prev = (device_id_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
+    const bool restore_dev = have_prev && prev_dev != device_id_;
+    if (device_id_ >= 0 && (!have_prev || prev_dev != device_id_)) {
+      cudaError_t dev_err = cudaSetDevice(device_id_);
+      if (dev_err != cudaSuccess) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload cudaSetDevice failed: ", cudaGetErrorString(dev_err));
       }
     }
-    if (victim_s < 0) break;
-    const int v_exp = slot_expert_[victim_s];
-    expert_slot_[v_exp] = -1;
-    slot_expert_[victim_s] = -1;
-    --occupied;
+    auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
+      if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
+    });
+
+    if (promo_stream_) {
+      cudaError_t sync_err = cudaStreamSynchronize(promo_stream_);
+      if (sync_err != cudaSuccess) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                               "QMoEOffload promo_stream sync failed before eviction: ",
+                               cudaGetErrorString(sync_err));
+      }
+    }
+    cudaError_t dev_sync_err = cudaDeviceSynchronize();
+    if (dev_sync_err != cudaSuccess) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "QMoEOffload device sync failed before eviction: ",
+                             cudaGetErrorString(dev_sync_err));
+    }
+
+    const int old_res = resident_slots_;
+    const int32_t target_phys = vmm_resident_slab_->ChooseTargetSlotsForFreeBytes(min_bytes_to_free);
+    if (target_phys >= physical_slots_) return Status::OK();
+
+    InlinedVector<int> next_slot_expert = slot_expert_;
+    InlinedVector<int> next_expert_slot = expert_slot_;
+
+    const int new_res_cap = std::max(0, static_cast<int>(target_phys) - spare_slots_ - dummy_slots_);
+    for (int s = target_phys; s < physical_slots_; ++s) {
+      const int exp = next_slot_expert[s];
+      if (exp >= 0 && exp < num_experts_) {
+        next_expert_slot[exp] = -1;
+      }
+      next_slot_expert[s] = -1;
+    }
+    // Preserve `spare_slots_` empty slots inside `[0, target_phys)` when prior promotions filled spare slots.
+    int occupied = 0;
+    for (int s = 0; s < target_phys; ++s) {
+      if (next_slot_expert[s] >= 0) ++occupied;
+    }
+    while (occupied > new_res_cap) {
+      int victim_s = -1;
+      float worst_score = std::numeric_limits<float>::infinity();
+      for (int s = std::max(0, core_resident_slots_); s < target_phys; ++s) {
+        const int exp = next_slot_expert[s];
+        if (exp >= 0 && exp < num_experts_) {
+          const float sc = expert_score_[exp];
+          if (sc <= worst_score) {
+            worst_score = sc;
+            victim_s = s;
+          }
+        }
+      }
+      if (victim_s < 0) break;
+      const int v_exp = next_slot_expert[victim_s];
+      next_expert_slot[v_exp] = -1;
+      next_slot_expert[victim_s] = -1;
+      --occupied;
+    }
+
+    int* dst_table = CurrentSlotTableDev();
+    if (!dst_table) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload missing device slot table during eviction.");
+    }
+    cudaError_t copy_err = cudaMemcpy(dst_table, next_expert_slot.data(),
+                                      static_cast<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice);
+    if (copy_err != cudaSuccess) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "QMoEOffload device slot-table upload failed before eviction: ",
+                             cudaGetErrorString(copy_err));
+    }
+
+    if (!host_complement_mode_ && file_expert_store_.IsInitialized()) {
+      for (const auto& p : pending_promotions_) {
+        if (p.holds_store_lease) file_expert_store_.ReleaseLease(p.candidate);
+      }
+    }
+    pending_promotions_.clear();
+
+    slot_expert_ = std::move(next_slot_expert);
+    expert_slot_ = std::move(next_expert_slot);
+
+    bool all_unmapped = true;
+    const size_t freed = vmm_resident_slab_->ShrinkToSlots(target_phys, &all_unmapped);
+    physical_slots_ = vmm_resident_slab_->ActiveSlots();
+    resident_slots_ = std::max(0, physical_slots_ - spare_slots_ - dummy_slots_);
+    base_resident_slots_ = resident_slots_;
+    slot_table_dirty_ = false;
+    if (owned_layer_cache_) {
+      std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
+      owned_layer_cache_->resident_slots = resident_slots_;
+      owned_layer_cache_->physical_slots = physical_slots_;
+    }
+    if (old_res >= num_experts_ && resident_slots_ < num_experts_ && session_controller_) {
+      session_controller_->BumpGraphGeneration();
+    }
+    out_freed = freed;
+    if (!all_unmapped) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "QMoEOffload VMM unmap failed on one or more pages; retained mapped handles.");
+    }
+    return Status::OK();
+  } catch (const std::exception& ex) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload TryEvictElasticBytes exception: ", ex.what());
+  } catch (...) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload TryEvictElasticBytes unknown exception.");
   }
-  if (int* dst_table = CurrentSlotTableDev()) {
-    static_cast<void>(cudaMemcpy(dst_table, expert_slot_.data(),
-                                 static_cast<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
-  }
-  const size_t freed = vmm_resident_slab_->ShrinkToSlots(target_phys);
-  physical_slots_ = vmm_resident_slab_->ActiveSlots();
-  resident_slots_ = std::max(0, physical_slots_ - spare_slots_ - dummy_slots_);
-  base_resident_slots_ = resident_slots_;
-  slot_table_dirty_ = false;
-  if (owned_layer_cache_) {
-    std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
-    owned_layer_cache_->resident_slots = resident_slots_;
-    owned_layer_cache_->physical_slots = physical_slots_;
-  }
-  if (old_res >= num_experts_ && resident_slots_ < num_experts_ && session_controller_) {
-    session_controller_->BumpGraphGeneration();
-  }
+}
+
+size_t QMoEOffload::EvictElasticBytes(size_t min_bytes_to_free) const noexcept {
+  size_t freed = 0;
+  static_cast<void>(TryEvictElasticBytes(min_bytes_to_free, freed));
   return freed;
 }
 
+Status QMoEOffload::TryRestoreElasticBytes(size_t& out_restored) const noexcept {
+  out_restored = 0;
+  try {
+    if (shared_primary_cache_ || !vmm_resident_slab_ || !slot_table_dev_) {
+      return Status::OK();
+    }
+    if (physical_slots_ >= max_physical_slots_ && vmm_resident_slab_->EvictedBytes() == 0) {
+      return Status::OK();
+    }
+    vmm_lent_target_slots_ = 0;
+    DoorbellService::Instance().WaitForNodeIdle(this);
+    DoorbellService::Instance().CancelPendingPromo(this);
+
+    int prev_dev = -1;
+    const bool have_prev = (device_id_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
+    const bool restore_dev = have_prev && prev_dev != device_id_;
+    if (device_id_ >= 0 && (!have_prev || prev_dev != device_id_)) {
+      cudaError_t dev_err = cudaSetDevice(device_id_);
+      if (dev_err != cudaSuccess) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload cudaSetDevice failed: ", cudaGetErrorString(dev_err));
+      }
+    }
+    auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
+      if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
+    });
+
+    if (promo_stream_) {
+      cudaError_t sync_err = cudaStreamSynchronize(promo_stream_);
+      if (sync_err != cudaSuccess) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                               "QMoEOffload promo_stream sync failed before restore: ",
+                               cudaGetErrorString(sync_err));
+      }
+    }
+    if (!promo_stream_) {
+      int least_prio = 0, greatest_prio = 0;
+      if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess) {
+        static_cast<void>(cudaStreamCreateWithPriority(&promo_stream_, cudaStreamNonBlocking, least_prio));
+      } else {
+        static_cast<void>(cudaStreamCreateWithFlags(&promo_stream_, cudaStreamNonBlocking));
+      }
+    }
+    if (!host_complement_mode_ && file_expert_store_.IsInitialized()) {
+      for (const auto& p : pending_promotions_) {
+        if (p.holds_store_lease) file_expert_store_.ReleaseLease(p.candidate);
+      }
+    }
+    pending_promotions_.clear();
+
+    const size_t before_bytes = vmm_resident_slab_->MappedBytes();
+    const int old_phys = physical_slots_;
+    const int grown = vmm_resident_slab_->GrowToSlots(max_physical_slots_);
+    if (grown <= old_phys) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "QMoEOffload VMM GrowToSlots failed to grow past ", old_phys, " slots.");
+    }
+
+    if (static_cast<int>(slot_expert_.size()) < max_physical_slots_) {
+      slot_expert_.resize(max_physical_slots_, -1);
+    }
+    physical_slots_ = grown;
+    resident_slots_ = std::max(0, grown - spare_slots_ - dummy_slots_);
+    base_resident_slots_ = resident_slots_;
+    Status copy_status = Status::OK();
+    if (!host_complement_mode_ && promo_stream_ != nullptr) {
+      int occupied = 0;
+      for (int s = 0; s < grown; ++s) {
+        if (slot_expert_[s] >= 0) ++occupied;
+      }
+      const int fill_start = std::max(old_phys, core_resident_slots_ + spare_slots_);
+      std::vector<int> exps_to_copy;
+      std::vector<int> slots_to_copy;
+      size_t rank_cursor = 0;
+      for (int s = fill_start; s < grown && occupied < resident_slots_; ++s) {
+        if (slot_expert_[s] >= 0) continue;
+        while (rank_cursor < ranked_experts_.size()) {
+          const int cand = ranked_experts_[rank_cursor++];
+          if (cand >= 0 && cand < num_experts_ && expert_slot_[cand] < 0) {
+            exps_to_copy.push_back(cand);
+            slots_to_copy.push_back(s);
+            slot_expert_[s] = cand;
+            expert_slot_[cand] = s;
+            ++occupied;
+            break;
+          }
+        }
+      }
+      if (!exps_to_copy.empty()) {
+        try {
+          BatchCopyExpertsToResidentSlots(exps_to_copy.data(), slots_to_copy.data(),
+                                          static_cast<int>(exps_to_copy.size()), promo_stream_);
+          cudaError_t sync_err = cudaStreamSynchronize(promo_stream_);
+          if (sync_err != cudaSuccess) {
+            for (size_t i = 0; i < exps_to_copy.size(); ++i) {
+              expert_slot_[exps_to_copy[i]] = -1;
+              slot_expert_[slots_to_copy[i]] = -1;
+            }
+            copy_status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                          "QMoEOffload restore expert upload failed: ",
+                                          cudaGetErrorString(sync_err));
+          }
+        } catch (const std::exception& ex) {
+          for (size_t i = 0; i < exps_to_copy.size(); ++i) {
+            expert_slot_[exps_to_copy[i]] = -1;
+            slot_expert_[slots_to_copy[i]] = -1;
+          }
+          copy_status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload restore expert copy failed: ", ex.what());
+        } catch (...) {
+          for (size_t i = 0; i < exps_to_copy.size(); ++i) {
+            expert_slot_[exps_to_copy[i]] = -1;
+            slot_expert_[slots_to_copy[i]] = -1;
+          }
+          copy_status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload restore expert copy failed.");
+        }
+      }
+      if (host_slot_table_dirty_ && file_expert_store_.IsInitialized()) {
+        file_expert_store_.SnapshotExpertToSlot(file_store_expert_slot_.data(), num_experts_);
+        if (int* dst_table = CurrentSlotTableDev()) {
+          if (cudaMemcpy(dst_table + num_experts_, file_store_expert_slot_.data(),
+                         static_cast<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess) {
+            host_slot_table_dirty_ = false;
+          }
+        }
+      }
+    }
+    bool table_uploaded = false;
+    if (int* dst_table = CurrentSlotTableDev()) {
+      cudaError_t copy_err = cudaMemcpy(dst_table, expert_slot_.data(),
+                                        static_cast<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice);
+      if (copy_err == cudaSuccess) {
+        table_uploaded = true;
+      } else if (copy_status.IsOK()) {
+        copy_status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                      "QMoEOffload restore slot-table upload failed: ",
+                                      cudaGetErrorString(copy_err));
+      }
+    }
+    slot_table_dirty_ = !table_uploaded;
+    if (owned_layer_cache_) {
+      std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
+      owned_layer_cache_->resident_slots = resident_slots_;
+      owned_layer_cache_->physical_slots = physical_slots_;
+    }
+    if (session_controller_) {
+      session_controller_->BumpGraphGeneration();
+    }
+    const size_t after_bytes = vmm_resident_slab_->MappedBytes();
+    out_restored = after_bytes >= before_bytes ? (after_bytes - before_bytes) : 0;
+    if (copy_status.IsOK() && grown < max_physical_slots_) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "QMoEOffload VMM partially restored ", grown, " of ", max_physical_slots_, " slots.");
+    }
+    return copy_status;
+  } catch (const std::exception& ex) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload TryRestoreElasticBytes exception: ", ex.what());
+  } catch (...) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload TryRestoreElasticBytes unknown exception.");
+  }
+}
+
 size_t QMoEOffload::RestoreElasticBytes() const noexcept {
-  if (shared_primary_cache_ || !vmm_resident_slab_ || physical_slots_ >= max_physical_slots_ || !slot_table_dev_) {
-    return 0;
-  }
-  vmm_lent_target_slots_ = 0;
-  DoorbellService::Instance().WaitForNodeIdle(this);
-  DoorbellService::Instance().CancelPendingPromo(this);
-
-  int prev_dev = -1;
-  const bool have_prev = (device_id_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
-  const bool restore_dev = have_prev && prev_dev != device_id_;
-  if (device_id_ >= 0 && (!have_prev || prev_dev != device_id_) && cudaSetDevice(device_id_) != cudaSuccess) return 0;
-  auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
-    if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
-  });
-
-  if (promo_stream_) static_cast<void>(cudaStreamSynchronize(promo_stream_));
-  if (!promo_stream_) {
-    int least_prio = 0, greatest_prio = 0;
-    if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess) {
-      static_cast<void>(cudaStreamCreateWithPriority(&promo_stream_, cudaStreamNonBlocking, least_prio));
-    } else {
-      static_cast<void>(cudaStreamCreateWithFlags(&promo_stream_, cudaStreamNonBlocking));
-    }
-  }
-  if (!host_complement_mode_ && file_expert_store_.IsInitialized()) {
-    for (const auto& p : pending_promotions_) {
-      if (p.holds_store_lease) file_expert_store_.ReleaseLease(p.candidate);
-    }
-  }
-  pending_promotions_.clear();
-
-  const size_t before_bytes = vmm_resident_slab_->MappedBytes();
-  const int old_phys = physical_slots_;
-  const int grown = vmm_resident_slab_->GrowToSlots(max_physical_slots_);
-  if (grown <= old_phys) return 0;
-
-  if (static_cast<int>(slot_expert_.size()) < max_physical_slots_) {
-    slot_expert_.resize(max_physical_slots_, -1);
-  }
-  physical_slots_ = grown;
-  resident_slots_ = std::max(0, grown - spare_slots_ - dummy_slots_);
-  base_resident_slots_ = resident_slots_;
-  if (!host_complement_mode_ && promo_stream_ != nullptr) {
-    int occupied = 0;
-    for (int s = 0; s < grown; ++s) {
-      if (slot_expert_[s] >= 0) ++occupied;
-    }
-    const int fill_start = std::max(old_phys, core_resident_slots_ + spare_slots_);
-    std::vector<int> exps_to_copy;
-    std::vector<int> slots_to_copy;
-    size_t rank_cursor = 0;
-    for (int s = fill_start; s < grown && occupied < resident_slots_; ++s) {
-      if (slot_expert_[s] >= 0) continue;
-      while (rank_cursor < ranked_experts_.size()) {
-        const int cand = ranked_experts_[rank_cursor++];
-        if (cand >= 0 && cand < num_experts_ && expert_slot_[cand] < 0) {
-          exps_to_copy.push_back(cand);
-          slots_to_copy.push_back(s);
-          slot_expert_[s] = cand;
-          expert_slot_[cand] = s;
-          ++occupied;
-          break;
-        }
-      }
-    }
-    if (!exps_to_copy.empty()) {
-      try {
-        BatchCopyExpertsToResidentSlots(exps_to_copy.data(), slots_to_copy.data(),
-                                        static_cast<int>(exps_to_copy.size()), promo_stream_);
-        static_cast<void>(cudaStreamSynchronize(promo_stream_));
-      } catch (...) {
-        for (size_t i = 0; i < exps_to_copy.size(); ++i) {
-          expert_slot_[exps_to_copy[i]] = -1;
-          slot_expert_[slots_to_copy[i]] = -1;
-        }
-      }
-    }
-    if (host_slot_table_dirty_ && file_expert_store_.IsInitialized()) {
-      file_expert_store_.SnapshotExpertToSlot(file_store_expert_slot_.data(), num_experts_);
-      if (int* dst_table = CurrentSlotTableDev()) {
-        static_cast<void>(cudaMemcpy(dst_table + num_experts_, file_store_expert_slot_.data(),
-                                     static_cast<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
-      }
-      host_slot_table_dirty_ = false;
-    }
-  }
-  if (int* dst_table = CurrentSlotTableDev()) {
-    static_cast<void>(cudaMemcpy(dst_table, expert_slot_.data(),
-                                 static_cast<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
-  }
-  slot_table_dirty_ = false;
-  if (owned_layer_cache_) {
-    std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
-    owned_layer_cache_->resident_slots = resident_slots_;
-    owned_layer_cache_->physical_slots = physical_slots_;
-  }
-  if (session_controller_) {
-    session_controller_->BumpGraphGeneration();
-  }
-  const size_t after_bytes = vmm_resident_slab_->MappedBytes();
-  return after_bytes >= before_bytes ? (after_bytes - before_bytes) : 0;
+  size_t restored = 0;
+  static_cast<void>(TryRestoreElasticBytes(restored));
+  return restored;
 }
 
 size_t QMoEOffload::ReclaimDecodeExtension() const {
@@ -6214,13 +6405,58 @@ int QMoEOffload::EffectiveResidentSlots() const noexcept {
   return resident_slots_;
 }
 
+bool QMoEOffload::AllExpertsMappedOnGpu() const noexcept {
+  const QMoEOffload* owner = EffectiveScoreOwner();
+  if (owner->physical_slots_ < num_experts_ || static_cast<int>(owner->expert_slot_.size()) < num_experts_) {
+    return false;
+  }
+  for (int e = 0; e < num_experts_; ++e) {
+    const int s = owner->expert_slot_[e];
+    if (s < 0 || s >= owner->physical_slots_ ||
+        (static_cast<size_t>(s) < owner->slot_expert_.size() && owner->slot_expert_[s] != e)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+QMoEHostBankSignature QMoEOffload::BuildHostBankSignature() const noexcept {
+  QMoEHostBankSignature sig{};
+  sig.fc1_w = nvfp4_fc1_w_ ? nvfp4_fc1_w_->DataRaw() : nullptr;
+  sig.fc2_w = nvfp4_fc2_w_ ? nvfp4_fc2_w_->DataRaw() : nullptr;
+  sig.fc1_s = nvfp4_fc1_s_ ? nvfp4_fc1_s_->DataRaw() : nullptr;
+  sig.fc2_s = nvfp4_fc2_s_ ? nvfp4_fc2_s_->DataRaw() : nullptr;
+  sig.fc1_g = nvfp4_fc1_g_ ? nvfp4_fc1_g_->DataRaw() : nullptr;
+  sig.fc2_g = nvfp4_fc2_g_ ? nvfp4_fc2_g_->DataRaw() : nullptr;
+  sig.fc1_b = nvfp4_fc1_b_ ? nvfp4_fc1_b_->DataRaw() : nullptr;
+  sig.fc2_b = nvfp4_fc2_b_ ? nvfp4_fc2_b_->DataRaw() : nullptr;
+  sig.expert_blocks = expert_blocks_ ? expert_blocks_->DataRaw() : nullptr;
+  return sig;
+}
+
+qmoe_shared::FileExpertStore& QMoEOffload::EffectiveFileExpertStore() const noexcept {
+  if (shared_primary_cache_ && shared_primary_cache_->file_store_ptr != nullptr) {
+    return *shared_primary_cache_->file_store_ptr;
+  }
+  return file_expert_store_;
+}
+
+bool QMoEOffload::EffectiveHasBoundedHostCache() const noexcept {
+  if (shared_primary_cache_ && shared_primary_cache_->owner != nullptr) {
+    return shared_primary_cache_->owner->host_cache_bytes_ > 0 &&
+           shared_primary_cache_->file_store_ptr != nullptr &&
+           shared_primary_cache_->file_store_ptr->IsInitialized();
+  }
+  return host_cache_bytes_ > 0 && file_expert_store_.IsInitialized();
+}
+
 bool QMoEOffload::CanRunFullGpuFastPath(int64_t rows) const noexcept {
   if (!nvfp4_mode_ || mxfp4_mode_ || int4_bank_mode_ || int3_bank_mode_ || int2_bank_mode_) return false;
   if (sm_ < 89 || !is_bf16_ || (hidden_size_ % 128) != 0 || (inter_size_ % 128) != 0) return false;
   if (rows <= 0 || rows > max_sync_tile_tokens_ || rows * k_ > 65536) return false;
   if (EffectiveResidentSlots() < num_experts_ || EffectiveResidentSlabPtr() == nullptr) return false;
   const QMoEOffload* owner = EffectiveScoreOwner();
-  if (!owner->pending_promotions_.empty() || (owner != this ? false : slot_table_dirty_)) return false;
+  if (!owner->pending_promotions_.empty() || owner->slot_table_dirty_ || !owner->AllExpertsMappedOnGpu()) return false;
   const size_t routes = static_cast<size_t>(rows) * static_cast<size_t>(k_);
   const size_t est_gpu =
       5u * ((routes * sizeof(int) + 255u) & ~size_t{255u}) +
@@ -6239,7 +6475,7 @@ bool QMoEOffload::TryGetFullResidentNvfp4View(FullResidentNvfp4View* out) const 
   const int* slot_table = EffectiveSlotTableDev();
   if (!slab || !slot_table) return false;
   const QMoEOffload* owner = EffectiveScoreOwner();
-  if (!owner->pending_promotions_.empty() || owner->slot_table_dirty_) return false;
+  if (!owner->pending_promotions_.empty() || owner->slot_table_dirty_ || !owner->AllExpertsMappedOnGpu()) return false;
   const auto& offs = EffectiveResidentBankOffsets();
   out->fc1_w = slab + offs[0];
   out->fc2_w = slab + offs[1];
@@ -6279,7 +6515,8 @@ void QMoEOffload::LaunchOffloadRouterTopK(const Tensor* router, const Tensor* ro
         router_bias_opt ? router_bias_opt->DataRaw() : nullptr,
         dtype_code(router_bias_opt),
         scales, indices, tile_rows, num_experts_, static_cast<int>(k_),
-        normalize_routing_weights_, routed_scaling_factor_, stream);
+        normalize_routing_weights_, routed_scaling_factor_, stream,
+        softmax_min_w, renorm_after_prune_);
   } else if (router->IsDataType<float>()) {
     LaunchSoftmaxTopK(reinterpret_cast<const float*>(router_ptr), scales, indices, tile_rows, num_experts_,
                       static_cast<int>(k_), normalize_routing_weights_, stream,
@@ -6696,15 +6933,59 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
     slot_table_dirty_ = true;
   }
 
+  bool vmm_grown = false;
   if (vmm_resident_slab_ && vmm_lent_target_slots_ > physical_slots_) {
+    const int old_phys = physical_slots_;
     const int grown = vmm_resident_slab_->GrowToSlots(vmm_lent_target_slots_);
-    if (grown > physical_slots_) {
+    if (grown > old_phys) {
       if (static_cast<int>(slot_expert_.size()) < grown) {
         slot_expert_.resize(grown, -1);
       }
       physical_slots_ = grown;
       resident_slots_ = std::max(0, grown - spare_slots_ - dummy_slots_);
       base_resident_slots_ = resident_slots_;
+      if (!host_complement_mode_) {
+        int occupied = 0;
+        for (int s = 0; s < grown; ++s) {
+          if (slot_expert_[s] >= 0) ++occupied;
+        }
+        const int fill_start = std::max(old_phys, core_resident_slots_ + spare_slots_);
+        std::vector<int> exps_to_copy;
+        std::vector<int> slots_to_copy;
+        size_t rank_cursor = 0;
+        const auto& rank_src = !ranked_experts_.empty() ? ranked_experts_ : initial_experts_;
+        for (int s = fill_start; s < grown && occupied < resident_slots_; ++s) {
+          if (slot_expert_[s] >= 0) continue;
+          int chosen = -1;
+          while (rank_cursor < rank_src.size()) {
+            const int cand = rank_src[rank_cursor++];
+            if (cand >= 0 && cand < num_experts_ && expert_slot_[cand] < 0) {
+              chosen = cand;
+              break;
+            }
+          }
+          if (chosen < 0) {
+            for (int e = 0; e < num_experts_; ++e) {
+              if (expert_slot_[e] < 0) {
+                chosen = e;
+                break;
+              }
+            }
+          }
+          if (chosen < 0) break;
+          exps_to_copy.push_back(chosen);
+          slots_to_copy.push_back(s);
+          slot_expert_[s] = chosen;
+          expert_slot_[chosen] = s;
+          ++occupied;
+        }
+        if (!exps_to_copy.empty()) {
+          BatchCopyExpertsToResidentSlots(exps_to_copy.data(), slots_to_copy.data(),
+                                          static_cast<int>(exps_to_copy.size()), stream);
+          slot_table_dirty_ = true;
+          vmm_grown = true;
+        }
+      }
       if (owned_layer_cache_) {
         std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
         owned_layer_cache_->resident_slots = resident_slots_;
@@ -6734,7 +7015,7 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
     last_slab_ptr_ = resident_slab_.get();
   }
 
-  bool modified = was_lent;
+  bool modified = was_lent || vmm_grown;
   const int init_slots = std::min(resident_slots_, base_resident_slots_ > 0 ? base_resident_slots_ : resident_slots_);
   auto phys_slot_for_init = [&](int idx) noexcept -> int {
     return (vmm_resident_slab_ && idx >= core_resident_slots_) ? (idx + spare_slots_) : idx;
@@ -6862,70 +7143,73 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
           if (resident_phase_scores_) decode_score_[e] = expert_score_[e];
         }
       }
-      return;
-    }
-    // Apply continuous exponential decay for the prompt routes before adding the prompt bonus
-    // so multi-turn workloads never inflate minimum resident scores and stall PromoteResident.
-    std::vector<float> combined_scores(num_experts_);
-    const auto& base_scores = (resident_phase_scores_ && !decode_score_.empty()) ? decode_score_ : expert_score_;
-    for (int e = 0; e < num_experts_; ++e) combined_scores[e] = base_scores[e];
-    if (prompt_hist != nullptr && total_prompt_routes > 0) {
-      const float avg_routes = static_cast<float>(total_prompt_routes) / static_cast<float>(num_experts_);
-      const float bonus_weight =
-          static_cast<float>(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_PREFILL_SEED_WEIGHT", 150)) / 100.0f;
-      for (int e = 0; e < num_experts_; ++e) {
-        if (prompt_hist[e] > 0) {
-          combined_scores[e] += bonus_weight * (static_cast<float>(prompt_hist[e]) / avg_routes);
+      if (!modified && !slot_table_dirty_) {
+        return;
+      }
+    } else {
+      // Apply continuous exponential decay for the prompt routes before adding the prompt bonus
+      // so multi-turn workloads never inflate minimum resident scores and stall PromoteResident.
+      std::vector<float> combined_scores(num_experts_);
+      const auto& base_scores = (resident_phase_scores_ && !decode_score_.empty()) ? decode_score_ : expert_score_;
+      for (int e = 0; e < num_experts_; ++e) combined_scores[e] = base_scores[e];
+      if (prompt_hist != nullptr && total_prompt_routes > 0) {
+        const float avg_routes = static_cast<float>(total_prompt_routes) / static_cast<float>(num_experts_);
+        const float bonus_weight =
+            static_cast<float>(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_PREFILL_SEED_WEIGHT", 150)) / 100.0f;
+        for (int e = 0; e < num_experts_; ++e) {
+          if (prompt_hist[e] > 0) {
+            combined_scores[e] += bonus_weight * (static_cast<float>(prompt_hist[e]) / avg_routes);
+          }
         }
       }
-    }
-    const int max_seed_swaps = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_PREFILL_MAX_SEED_SWAPS", 0);
-    if (was_lent || max_seed_swaps > 0) {
-      std::vector<int> order(num_experts_);
-      for (int e = 0; e < num_experts_; ++e) order[e] = e;
-      std::partial_sort(order.begin(), order.begin() + init_slots, order.end(),
-                        [&](int a, int b) {
-                          if (combined_scores[a] != combined_scores[b]) return combined_scores[a] > combined_scores[b];
-                          return a < b;
-                        });
-      if (was_lent) {
-        std::vector<int> restore_experts(init_slots);
-        std::vector<int> restore_slots(init_slots);
-        for (int slot = 0; slot < init_slots; ++slot) {
-          const int e = order[slot];
-          restore_experts[slot] = e;
-          restore_slots[slot] = slot;
-          slot_expert_[slot] = e;
-          expert_slot_[e] = slot;
-          const float floor_score = 4.0f + static_cast<float>(init_slots - slot) * 0.25f;
-          expert_score_[e] = std::max({expert_score_[e], combined_scores[e], floor_score});
-          if (resident_phase_scores_) decode_score_[e] = expert_score_[e];
-        }
-        BatchCopyExpertsToResidentSlots(restore_experts.data(), restore_slots.data(), init_slots, stream);
-      } else {
-        const float margin_scale = static_cast<float>(resident_margin_percent_) / 100.0f;
-        int swaps = 0;
-        for (int idx = 0; idx < resident_slots_ && swaps < max_seed_swaps; ++idx) {
-          const int cand = order[idx];
-          if (expert_slot_[cand] >= 0) continue;
-          int victim_slot = -1;
-          float lowest = std::numeric_limits<float>::infinity();
-          for (int s = 0; s < resident_slots_ + spare_slots_; ++s) {
-            const int cur_e = slot_expert_[s];
-            if (cur_e >= 0 && combined_scores[cur_e] < lowest) {
-              lowest = combined_scores[cur_e];
-              victim_slot = s;
-            }
+      const int max_seed_swaps = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_PREFILL_MAX_SEED_SWAPS", 0);
+      if (was_lent || max_seed_swaps > 0) {
+        std::vector<int> order(num_experts_);
+        for (int e = 0; e < num_experts_; ++e) order[e] = e;
+        std::partial_sort(order.begin(), order.begin() + init_slots, order.end(),
+                          [&](int a, int b) {
+                            if (combined_scores[a] != combined_scores[b]) return combined_scores[a] > combined_scores[b];
+                            return a < b;
+                          });
+        if (was_lent) {
+          std::vector<int> restore_experts(init_slots);
+          std::vector<int> restore_slots(init_slots);
+          for (int slot = 0; slot < init_slots; ++slot) {
+            const int e = order[slot];
+            restore_experts[slot] = e;
+            restore_slots[slot] = slot;
+            slot_expert_[slot] = e;
+            expert_slot_[e] = slot;
+            const float floor_score = 4.0f + static_cast<float>(init_slots - slot) * 0.25f;
+            expert_score_[e] = std::max({expert_score_[e], combined_scores[e], floor_score});
+            if (resident_phase_scores_) decode_score_[e] = expert_score_[e];
           }
-          if (victim_slot < 0 || combined_scores[cand] < lowest * margin_scale + 2.0f) break;
-          const int evicted = slot_expert_[victim_slot];
-          expert_slot_[evicted] = -1;
-          CopyExpertToResidentSlot(cand, victim_slot, stream);
-          slot_expert_[victim_slot] = cand;
-          expert_slot_[cand] = victim_slot;
-          ++swaps;
-          ++resident_promoted_;
-          modified = true;
+          BatchCopyExpertsToResidentSlots(restore_experts.data(), restore_slots.data(), init_slots, stream);
+        } else {
+          const float margin_scale = static_cast<float>(resident_margin_percent_) / 100.0f;
+          int swaps = 0;
+          for (int idx = 0; idx < resident_slots_ && swaps < max_seed_swaps; ++idx) {
+            const int cand = order[idx];
+            if (expert_slot_[cand] >= 0) continue;
+            int victim_slot = -1;
+            float lowest = std::numeric_limits<float>::infinity();
+            for (int s = 0; s < resident_slots_ + spare_slots_; ++s) {
+              const int cur_e = slot_expert_[s];
+              if (cur_e >= 0 && combined_scores[cur_e] < lowest) {
+                lowest = combined_scores[cur_e];
+                victim_slot = s;
+              }
+            }
+            if (victim_slot < 0 || combined_scores[cand] < lowest * margin_scale + 2.0f) break;
+            const int evicted = slot_expert_[victim_slot];
+            expert_slot_[evicted] = -1;
+            CopyExpertToResidentSlot(cand, victim_slot, stream);
+            slot_expert_[victim_slot] = cand;
+            expert_slot_[cand] = victim_slot;
+            ++swaps;
+            ++resident_promoted_;
+            modified = true;
+          }
         }
       }
     }
@@ -7746,8 +8030,10 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
   using ExpertCall = CpuWork::ExpertCall;
   const qmoe_shared::SwiGluParams activation{activation_alpha_, activation_beta_, swiglu_limit_, is_situ_};
   const size_t call_rows = qmoe_shared::kMaxRowsPerCall;
-  const size_t group_calls = file_expert_store_.IsInitialized()
-                                 ? std::min(static_cast<size_t>(group_count), file_expert_store_.CacheSlots())
+  auto& eff_store = EffectiveFileExpertStore();
+  const bool eff_has_bounded_cache = EffectiveHasBoundedHostCache();
+  const size_t group_calls = eff_store.IsInitialized()
+                                 ? std::min(static_cast<size_t>(group_count), eff_store.CacheSlots())
                                  : static_cast<size_t>(group_count);
   auto& expert_routes = work.expert_routes;
   auto& calls = work.calls;
@@ -7774,7 +8060,7 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
   if (work.intermediate.size() < need_inter) work.intermediate.resize(need_inter);
   if (work.result.size() < need_result) work.result.resize(need_result);
   cpu_expert_invocations_.fetch_add(calls.size(), std::memory_order_relaxed);
-  const bool use_ssd = !host_complement_mode_ && file_expert_store_.IsInitialized();
+  const bool use_ssd = !host_complement_mode_ && eff_store.IsInitialized();
   static const bool fc_cols_explicit =
       std::getenv("ORT_QMOE_SHARED_FC1_COLS") != nullptr || std::getenv("ORT_QMOE_SHARED_FC2_COLS") != nullptr;
   const bool widen_ram_tiles =
@@ -7860,33 +8146,34 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
     InlinedVector<uint8_t> lease_held;
     InlinedVector<int> miss_load_slots;
     struct GroupLeaseGuard {
-      const QMoEOffload* self;
+      qmoe_shared::FileExpertStore* store;
       InlinedVector<int32_t>* expert_ids;
       InlinedVector<uint8_t>* held;
       InlinedVector<int>* miss_slots;
       ~GroupLeaseGuard() noexcept {
-        if (miss_slots && expert_ids && held) {
+        if (store && miss_slots && expert_ids && held) {
           for (int m_slot : *miss_slots) {
             if (m_slot >= 0 && static_cast<size_t>(m_slot) < expert_ids->size()) {
-              static_cast<void>(self->file_expert_store_.FinishLoadExpert((*expert_ids)[m_slot], false, nullptr));
+              static_cast<void>(store->FinishLoadExpert((*expert_ids)[m_slot], false, nullptr));
               (*held)[m_slot] = 0;
             }
           }
           miss_slots->clear();
         }
-        if (held && expert_ids) {
+        if (store && held && expert_ids) {
           for (size_t s = 0; s < held->size(); ++s) {
             if ((*held)[s]) {
-              self->file_expert_store_.ReleaseLease((*expert_ids)[s]);
+              store->ReleaseLease((*expert_ids)[s]);
               (*held)[s] = 0;
             }
           }
         }
       }
-    } group_lease_guard{this, &group_expert_ids, &lease_held, &miss_load_slots};
+    } group_lease_guard{&eff_store, &group_expert_ids, &lease_held, &miss_load_slots};
     const bool allow_fused_miss_load =
-        use_ssd && per_expert_ready && static_cast<size_t>(group_size) <= CpuWork::kMaxGroupSlots &&
-        static_cast<size_t>(group_size) <= file_expert_store_.CacheSlots();
+        monotonic_ticket_runner && use_ssd && per_expert_ready &&
+        static_cast<size_t>(group_size) <= CpuWork::kMaxGroupSlots &&
+        static_cast<size_t>(group_size) <= eff_store.CacheSlots();
     if (use_ssd) {
       group_expert_ids.resize(group_size);
       lease_held.assign(static_cast<size_t>(group_size), 0);
@@ -7896,11 +8183,11 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
       for (int slot = 0; slot < group_size; ++slot) {
         group_expert_ids[slot] = static_cast<int32_t>(group[slot].expert);
       }
-      if (file_expert_store_.TryAcquireGroupCached(
+      if (eff_store.TryAcquireGroupCached(
               group_expert_ids.data(), static_cast<size_t>(group_size), group_ssd_leases.data())) {
         std::fill(lease_held.begin(), lease_held.end(), uint8_t{1});
       } else {
-        if (host_cache_bytes_ > 0) host_slot_table_dirty_ = true;
+        if (eff_has_bounded_cache) EffectiveScoreOwner()->host_slot_table_dirty_ = true;
         if (allow_fused_miss_load) {
           InlinedVector<int> sync_miss_slots;
           for (int slot = 0; slot < group_size; ++slot) {
@@ -7915,10 +8202,10 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
               group_ssd_leases[slot] = group_ssd_leases[dup_leader];
               continue;
             }
-            if (file_expert_store_.TryAcquireCached(group_expert_ids[slot], &group_ssd_leases[slot])) {
+            if (eff_store.TryAcquireCached(group_expert_ids[slot], &group_ssd_leases[slot])) {
               lease_held[slot] = 1;
             } else {
-              const int st = file_expert_store_.BeginLoadExpert(
+              const int st = eff_store.BeginLoadExpert(
                   group_expert_ids[slot], &work.slot_load_dst[slot], &group_ssd_leases[slot]);
               if (st == 0) {
                 lease_held[slot] = 1;
@@ -7931,7 +8218,7 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
             }
           }
           for (int s : sync_miss_slots) {
-            if (!file_expert_store_.AcquireReady(group_expert_ids[s], &group_ssd_leases[s])) {
+            if (!eff_store.AcquireReady(group_expert_ids[s], &group_ssd_leases[s])) {
               ORT_THROW("QMoEOffload FileExpertStore AcquireReady failed for expert ", group_expert_ids[s]);
             }
             lease_held[s] = 1;
@@ -7941,10 +8228,10 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
               }
             }
           }
-        } else if (group_size > 1 && static_cast<size_t>(group_size) <= file_expert_store_.CacheSlots()) {
+        } else if (group_size > 1 && static_cast<size_t>(group_size) <= eff_store.CacheSlots()) {
           InlinedVector<int> miss_slots;
           for (int slot = 0; slot < group_size; ++slot) {
-            if (file_expert_store_.TryAcquireCached(group_expert_ids[slot], &group_ssd_leases[slot])) {
+            if (eff_store.TryAcquireCached(group_expert_ids[slot], &group_ssd_leases[slot])) {
               lease_held[slot] = 1;
             } else {
               miss_slots.push_back(slot);
@@ -7952,7 +8239,7 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
           }
           auto acquire_task = [&](ptrdiff_t idx) noexcept {
             const int s = miss_slots[static_cast<size_t>(idx)];
-            lease_held[s] = file_expert_store_.AcquireReady(group_expert_ids[s], &group_ssd_leases[s]) ? 1 : 0;
+            lease_held[s] = eff_store.AcquireReady(group_expert_ids[s], &group_ssd_leases[s]) ? 1 : 0;
           };
           if (miss_slots.size() > 1) {
             run_parallel(static_cast<ptrdiff_t>(miss_slots.size()), acquire_task);
@@ -7966,7 +8253,7 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
             }
           }
         } else {
-          ORT_ENFORCE(file_expert_store_.AcquireGroupReady(
+          ORT_ENFORCE(eff_store.AcquireGroupReady(
                           group_expert_ids.data(), static_cast<size_t>(group_size), group_ssd_leases.data()),
                       "QMoEOffload FileExpertStore AcquireGroupReady failed.");
           std::fill(lease_held.begin(), lease_held.end(), uint8_t{1});
@@ -7980,7 +8267,7 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
         for (size_t s = 0; s < next_size; ++s) {
           next_ids.push_back(static_cast<int32_t>(calls[next_first + s].expert));
         }
-        file_expert_store_.Prefetch(next_ids.data(), next_ids.size(), ++ssd_prefetch_gen_);
+        eff_store.Prefetch(next_ids.data(), next_ids.size(), ++EffectiveScoreOwner()->ssd_prefetch_gen_);
       }
     }
     constexpr int kReadyDoneVal = qmoe_shared::FileExpertStore::kLoadChunksPerExpert + 1;
@@ -8254,7 +8541,7 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
         }
       };
       group_ok = qmoe_shared::RunReadyFirstFusedColdExpertGroup<CpuWork::kMaxGroupSlots>(
-          file_expert_store_, group_size, use_ssd ? group_expert_ids.data() : nullptr,
+          eff_store, group_size, use_ssd ? group_expert_ids.data() : nullptr,
           miss_load_slots.data(), miss_load_slots.size(), work.slot_load_dst.data(),
           use_ssd ? group_ssd_leases.data() : nullptr, use_ssd ? lease_held.data() : nullptr,
           fc1_tasks, fc2_tasks, work.slot_ready.get(), work.fc1_done.get(),
@@ -8292,7 +8579,7 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
     if (use_ssd) {
       for (int slot = 0; slot < group_size; ++slot) {
         if (lease_held[slot]) {
-          file_expert_store_.ReleaseLease(group_expert_ids[slot]);
+          eff_store.ReleaseLease(group_expert_ids[slot]);
           lease_held[slot] = 0;
         }
       }
@@ -8549,8 +8836,10 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       streaming && !v4_planned_mode_ ? std::max(shared_gpu_limit_, stream_gpu_limit_) : shared_gpu_limit_;
   const size_t effective_pinned_limit =
       streaming && !v4_planned_mode_ ? std::max(shared_pinned_limit_, stream_pinned_limit_) : shared_pinned_limit_;
+  auto& eff_wave_store = EffectiveFileExpertStore();
+  const bool eff_wave_bounded_cache = EffectiveHasBoundedHostCache();
   const bool int_bank_uses_cache =
-      (int4_bank_mode_ || int3_bank_mode_ || int2_bank_mode_) && host_cache_bytes_ > 0 && file_expert_store_.IsInitialized();
+      (int4_bank_mode_ || int3_bank_mode_ || int2_bank_mode_) && eff_wave_bounded_cache;
   size_t pinned_avail = effective_pinned_limit;
   if (streaming && session_controller_ && session_controller_->PinnedBudget()) {
     const auto stats = session_controller_->PinnedBudget()->GetStats();
@@ -9186,7 +9475,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
         if (nvfp4_mode_) {
           ORT_RETURN_IF_ERROR(launch_nvfp4_gemv_pair(
               gathered, slab, eff_bank_offsets,
-              resident_fc1_bias_slab_ ? resident_fc1_bias_slab_.get() : nullptr,
+              EffectiveResidentFc1BiasPtr(),
               hit_compact + h_off, hit_ids + h_off, eff_physical_slots, compute_rows, wave_output, false));
         } else {
           runner_->runMoe(reinterpret_cast<half*>(gathered), nullptr, hit_compact + h_off, unit_scales,
@@ -9254,7 +9543,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       const int waves = static_cast<int>((stream_count + wave_experts - 1) / wave_experts);
 #if defined(_WIN32)
       if (!in_warmup && start == 0 && (int4_bank_mode_ || int2_bank_mode_ || (int3_bank_mode_ && !expert_blocks_)) &&
-          !(host_cache_bytes_ > 0 && file_expert_store_.IsInitialized()) &&
+          !eff_wave_bounded_cache &&
           nvfp4_fc1_w_ && nvfp4_fc2_w_ && nvfp4_fc1_s_ && nvfp4_fc2_s_) {
         static const bool enable_win_prefetch =
             ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_WIN_PREFETCH_MMAP", 1) == 1;
@@ -9286,7 +9575,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       std::array<InlinedVector<int32_t>, 2> bank_leased_experts;
       auto release_bank_leases = [&](int b_idx) noexcept {
         if (!bank_leased_experts[b_idx].empty()) {
-          file_expert_store_.ReleaseGroupLeases(
+          eff_wave_store.ReleaseGroupLeases(
               bank_leased_experts[b_idx].data(), bank_leased_experts[b_idx].size());
           bank_leased_experts[b_idx].clear();
         }
@@ -9306,7 +9595,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
             }
           }
         }
-      } bank_lease_guard{shared.copy_stream, &file_expert_store_, &bank_leased_experts};
+      } bank_lease_guard{shared.copy_stream, &eff_wave_store, &bank_leased_experts};
       for (int wave = 0; wave < waves; ++wave) {
         const int bank_idx = wave & 1;
         const size_t first = static_cast<size_t>(wave) * wave_experts;
@@ -9353,17 +9642,17 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
               pinned_base + wave_stage_offset + static_cast<size_t>(stage_weight_banks) * (w1_span + w2_span) +
               static_cast<size_t>(bank_idx) * (s1_span + s2_span);
           uint8_t* wave_s2_pinned = wave_s1_pinned + s1_span;
-          if (host_cache_bytes_ > 0 && file_expert_store_.IsInitialized()) {
-            host_slot_table_dirty_ = true;
+          if (eff_wave_bounded_cache) {
+            EffectiveScoreOwner()->host_slot_table_dirty_ = true;
             const std::array<size_t, 4> sources{nvfp4_layout_.fc1_weights, nvfp4_layout_.fc2_weights,
                                                 nvfp4_layout_.fc1_scales, nvfp4_layout_.fc2_scales};
-            if (file_expert_store_.CacheSlots() < 2 * static_cast<size_t>(wave_experts)) {
+            if (eff_wave_store.CacheSlots() < 2 * static_cast<size_t>(wave_experts)) {
               for (int r = 0; r < count; ++r) {
                 const int32_t exp_id = static_cast<int32_t>(stream_list[first + r]);
                 qmoe_shared::ExpertBlockLease lease{};
                 qmoe_shared::ScopedExpertLease lease_guard;
-                host_slot_table_dirty_ = true;
-                ORT_RETURN_IF_NOT(lease_guard.AcquireReady(file_expert_store_, exp_id, &lease),
+                EffectiveScoreOwner()->host_slot_table_dirty_ = true;
+                ORT_RETURN_IF_NOT(lease_guard.AcquireReady(eff_wave_store, exp_id, &lease),
                                   "QMoEOffload FileExpertStore AcquireReady failed during GPU streaming.");
                 lease_guard.SetDeviceReadBarrier(&SynchronizeStreamBarrier, shared.copy_stream);
                 lease_guard.MarkDeviceReadsQueued();
@@ -9408,13 +9697,13 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                 bank_leased_experts[bank_idx][static_cast<size_t>(r)] = static_cast<int32_t>(stream_list[first + r]);
               }
               InlinedVector<qmoe_shared::ExpertBlockLease> wave_leases(static_cast<size_t>(count));
-              if (!file_expert_store_.TryAcquireGroupCached(
+              if (!eff_wave_store.TryAcquireGroupCached(
                       bank_leased_experts[bank_idx].data(), static_cast<size_t>(count), wave_leases.data())) {
-                host_slot_table_dirty_ = true;
+                EffectiveScoreOwner()->host_slot_table_dirty_ = true;
                 InlinedVector<int> miss_r;
                 InlinedVector<uint8_t> acq_ok(static_cast<size_t>(count), 0);
                 for (int r = 0; r < count; ++r) {
-                  if (file_expert_store_.TryAcquireCached(bank_leased_experts[bank_idx][r], &wave_leases[r])) {
+                  if (eff_wave_store.TryAcquireCached(bank_leased_experts[bank_idx][r], &wave_leases[r])) {
                     acq_ok[r] = 1;
                   } else {
                     miss_r.push_back(r);
@@ -9422,7 +9711,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                 }
                 auto acq_fn = [&](ptrdiff_t idx) noexcept {
                   const int r = miss_r[static_cast<size_t>(idx)];
-                  acq_ok[r] = file_expert_store_.AcquireReady(bank_leased_experts[bank_idx][r], &wave_leases[r]) ? 1 : 0;
+                  acq_ok[r] = eff_wave_store.AcquireReady(bank_leased_experts[bank_idx][r], &wave_leases[r]) ? 1 : 0;
                 };
                 if (miss_r.size() > 1 && unified_cpu_service_ && cpu_threads_ > 0) {
                   SharedSpinPool(cpu_threads_).ParallelFor(static_cast<ptrdiff_t>(miss_r.size()), acq_fn, 1);
@@ -9432,7 +9721,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                 for (int r = 0; r < count; ++r) {
                   if (!acq_ok[r]) {
                     for (int k = 0; k < count; ++k) {
-                      if (acq_ok[k]) file_expert_store_.ReleaseLease(bank_leased_experts[bank_idx][k]);
+                      if (acq_ok[k]) eff_wave_store.ReleaseLease(bank_leased_experts[bank_idx][k]);
                     }
                     bank_leased_experts[bank_idx].clear();
                     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload FileExpertStore AcquireReady failed during GPU streaming.");
@@ -9446,7 +9735,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                 for (size_t i = 0; i < next_wave_cnt; ++i) {
                   pf_ids[i] = static_cast<int32_t>(stream_list[next_wave_first + i]);
                 }
-                file_expert_store_.Prefetch(pf_ids.data(), pf_ids.size(), ++ssd_prefetch_gen_);
+                eff_wave_store.Prefetch(pf_ids.data(), pf_ids.size(), ++EffectiveScoreOwner()->ssd_prefetch_gen_);
               }
               if (xpose_scales) {
                 auto stage_ssd_scales_fn = [&](ptrdiff_t r_idx) noexcept {
@@ -9647,7 +9936,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                                                        resident_bank_bytes_[bank], static_cast<size_t>(run_len),
                                                        cudaMemcpyHostToDevice, shared.copy_stream));
               }
-            } else if (host_cache_bytes_ > 0 && file_expert_store_.IsInitialized()) {
+            } else if (eff_wave_bounded_cache) {
               const std::array<size_t, 6> sources{nvfp4_layout_.fc1_weights, nvfp4_layout_.fc2_weights,
                                                   nvfp4_layout_.fc1_scales, nvfp4_layout_.fc2_scales,
                                                   nvfp4_layout_.fc1_global_scale, nvfp4_layout_.fc2_global_scale};
@@ -9655,7 +9944,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                 const int exp_id = first_exp + r;
                 qmoe_shared::ExpertBlockLease lease{};
                 qmoe_shared::ScopedExpertLease lease_guard;
-                ORT_RETURN_IF_NOT(lease_guard.AcquireReady(file_expert_store_, exp_id, &lease),
+                EffectiveScoreOwner()->host_slot_table_dirty_ = true;
+                ORT_RETURN_IF_NOT(lease_guard.AcquireReady(eff_wave_store, exp_id, &lease),
                                   "QMoEOffload FileExpertStore AcquireReady failed during GPU streaming.");
                 lease_guard.SetDeviceReadBarrier(&SynchronizeStreamBarrier, shared.copy_stream);
                 lease_guard.MarkDeviceReadsQueued();

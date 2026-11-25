@@ -16,6 +16,7 @@
 #include <gsl/gsl>
 
 #include "core/common/status.h"
+#include "core/providers/cuda/cuda_moe_elastic_api.h"
 #include "core/providers/cuda/cuda_execution_provider.h"
 #include "core/providers/cuda/qmoe_session_controller.h"
 #include "core/providers/cuda/cuda_execution_provider_info.h"
@@ -1138,6 +1139,31 @@ OrtStatus* CreateEpFactories(const char* /*registration_name*/, const OrtApiBase
 
 OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
   delete static_cast<CudaEpFactory*>(factory);
+  return nullptr;
+}
+
+#if !defined(_WIN32)
+__attribute__((visibility("default")))
+#endif
+OrtStatus* OrtCudaMoeTrySetDeviceElasticReclaimBytes(int device_id,
+                                                     uint64_t reclaim_bytes,
+                                                     uint64_t* out_evicted_bytes) noexcept {
+  const OrtApi* ort_api = ErrorHelper::ort_api;
+  auto make_status = [ort_api](OrtErrorCode code, const char* msg) noexcept -> OrtStatus* {
+    return ort_api ? ort_api->CreateStatus(code, msg) : reinterpret_cast<OrtStatus*>(uintptr_t{1});
+  };
+  if (out_evicted_bytes == nullptr) {
+    return make_status(ORT_INVALID_ARGUMENT, "OrtCudaMoeTrySetDeviceElasticReclaimBytes: out_evicted_bytes is null.");
+  }
+  *out_evicted_bytes = 0;
+  uint64_t evicted = 0;
+  onnxruntime::common::Status st =
+      onnxruntime::cuda::QMoESessionController::TrySetDeviceElasticReclaimBytes(device_id, reclaim_bytes, evicted);
+  *out_evicted_bytes = evicted;
+  if (!st.IsOK()) {
+    const OrtErrorCode code = (st.Code() == onnxruntime::common::INVALID_ARGUMENT) ? ORT_INVALID_ARGUMENT : ORT_FAIL;
+    return make_status(code, st.ErrorMessage().c_str());
+  }
   return nullptr;
 }
 

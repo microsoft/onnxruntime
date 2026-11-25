@@ -25,6 +25,8 @@ class QMoE;
 struct QMoEResidentLayerSlabView;
 struct QMoEPrefillPassDmaView;
 
+struct QMoEHostBankSignature;
+
 class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
  public:
   explicit QMoEOffload(const OpKernelInfo& info);
@@ -46,6 +48,9 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   void SyncPrefillSlotTables(cudaStream_t stream = nullptr) const;
   bool CanRunFullGpuFastPath(int64_t rows) const noexcept;
   bool TryGetFullResidentNvfp4View(FullResidentNvfp4View* out) const noexcept;
+  bool HasElasticSlab() const noexcept { return vmm_resident_slab_ != nullptr; }
+  Status TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) const noexcept;
+  Status TryRestoreElasticBytes(size_t& out_restored) const noexcept;
   size_t EvictElasticBytes(size_t min_bytes_to_free) const noexcept;
   size_t RestoreElasticBytes() const noexcept;
   size_t CurrentElasticEvictedBytes() const noexcept {
@@ -58,7 +63,8 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   friend bool TryGetQMoEResidentLayerSlabView(int device_id, int64_t layer_index, int num_experts,
                                               int hidden_size, int inter_size, QMoEResidentLayerSlabView* out_view,
                                               cudaStream_t stream, const uint8_t* fc1_w_id,
-                                              const void* session_scope);
+                                              const void* session_scope,
+                                              const QMoEHostBankSignature* host_sig);
   friend bool TryPrepareQMoEPrefillDmaLayer(
       int device_id, int64_t layer_index, int num_experts, int hidden_size, int inter_size,
       int runner_num_experts, int64_t tile_rows, size_t elem_size,
@@ -191,6 +197,10 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   int EffectiveResidentSlots() const noexcept;
   const void* EffectiveResidentFc1BiasPtr() const noexcept;
   const QMoEOffload* EffectiveScoreOwner() const noexcept;
+  qmoe_shared::FileExpertStore& EffectiveFileExpertStore() const noexcept;
+  bool EffectiveHasBoundedHostCache() const noexcept;
+  bool AllExpertsMappedOnGpu() const noexcept;
+  QMoEHostBankSignature BuildHostBankSignature() const noexcept;
 
   void CopyOrTransposeScaleBankToHost(size_t bank, const uint8_t* src, uint8_t* dst) const noexcept;
   uint8_t* AcquireStagedScaleBuffer(size_t bytes) const;

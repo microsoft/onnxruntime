@@ -3,3 +3,4 @@ EXPORTS
     CreateEpFactories
     ReleaseEpFactory
     OrtCudaMoeSetDeviceElasticReclaimBytes
+    OrtCudaMoeTrySetDeviceElasticReclaimBytes

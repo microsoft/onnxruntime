@@ -36,6 +36,8 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include "core/providers/cuda/cuda_device_memory_budget.h"
+
 namespace onnxruntime::cuda {
 
 struct CudaDriverVmmApi {
@@ -118,7 +120,8 @@ class CudaVmmMultiBankBuffer {
       const size_t* bank_slot_bytes,
       size_t num_banks,
       int32_t max_slots,
-      int32_t min_slots) noexcept {
+      int32_t min_slots,
+      std::shared_ptr<SessionBudgetAccount> budget_account = nullptr) noexcept {
     if (device_id < 0 || !bank_slot_bytes || num_banks == 0 || num_banks > kMaxBanks || max_slots <= 0) {
       return nullptr;
     }
@@ -160,6 +163,7 @@ class CudaVmmMultiBankBuffer {
       buf->max_slots_ = max_slots;
       buf->min_slots_ = std::clamp<int32_t>(min_slots, 0, max_slots);
       buf->granularity_ = gran;
+      buf->budget_account_ = std::move(budget_account);
       buf->prop_ = prop;
       buf->access_desc_.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
       buf->access_desc_.location.id = device_id;
@@ -263,7 +267,9 @@ class CudaVmmMultiBankBuffer {
 
   // Unmaps and releases tail physical pages above `new_slots` (`>= min_slots_`).
   // Caller MUST have updated device routing tables and synchronized active GPU streams first.
-  size_t ShrinkToSlots(int32_t new_slots) noexcept {
+  // If `out_all_unmapped != nullptr`, sets `*out_all_unmapped = false` if any page failed to unmap.
+  size_t ShrinkToSlots(int32_t new_slots, bool* out_all_unmapped = nullptr) noexcept {
+    if (out_all_unmapped) *out_all_unmapped = true;
     std::lock_guard<std::mutex> lk(mu_);
     new_slots = std::clamp<int32_t>(new_slots, min_slots_, max_slots_);
     if (new_slots >= active_slots_ || va_base_ == 0) return 0;
@@ -271,9 +277,13 @@ class CudaVmmMultiBankBuffer {
     const auto& api = CudaDriverVmmApi::Instance();
     int prev_dev = -1;
     const bool restore_dev = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device_id_);
-    if (restore_dev) static_cast<void>(cudaSetDevice(device_id_));
+    if (restore_dev && cudaSetDevice(device_id_) != cudaSuccess) {
+      if (out_all_unmapped) *out_all_unmapped = false;
+      return 0;
+    }
 
     size_t freed = 0;
+    bool all_unmapped = true;
     for (size_t b = 0; b < num_banks_; ++b) {
       const size_t needed_bytes = bank_slot_bytes_[b] * static_cast<size_t>(new_slots);
       const size_t needed_pages = (needed_bytes + granularity_ - 1) / granularity_;
@@ -281,15 +291,16 @@ class CudaVmmMultiBankBuffer {
       for (size_t p = needed_pages; p < handles.size(); ++p) {
         if (handles[p] != 0) {
           const CUdeviceptr page_va = va_base_ + bank_va_offsets_[b] + p * granularity_;
-          static_cast<void>(api.mem_unmap(page_va, granularity_));
-          static_cast<void>(api.mem_release(handles[p]));
-          handles[p] = 0;
-          if (mapped_bytes_ >= granularity_) mapped_bytes_ -= granularity_;
+          if (!UnmapAndReleasePageLocked(api, page_va, handles[p])) {
+            all_unmapped = false;
+            continue;
+          }
           freed += granularity_;
         }
       }
     }
     active_slots_ = new_slots;
+    if (out_all_unmapped) *out_all_unmapped = all_unmapped;
     if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
     return freed;
   }
@@ -317,6 +328,24 @@ class CudaVmmMultiBankBuffer {
   }
 
  private:
+  // Unmaps `page_va` and releases `handle` only if `cuMemUnmap` succeeds, updating `mapped_bytes_` and `budget_account_`.
+  bool UnmapAndReleasePageLocked(const CudaDriverVmmApi& api,
+                                 CUdeviceptr page_va,
+                                 CUmemGenericAllocationHandle& handle) noexcept {
+    if (handle == 0) return true;
+    if (api.mem_unmap(page_va, granularity_) != CUDA_SUCCESS) {
+      // Page remains mapped; keep `handle` and `mapped_bytes_` intact so future growth does not re-map the VA
+      // and future shrink/teardown can retry cleanup.
+      return false;
+    }
+    if (budget_account_) budget_account_->BeginFree(granularity_);
+    const bool rel_ok = (api.mem_release(handle) == CUDA_SUCCESS);
+    if (budget_account_) budget_account_->FinishFree(granularity_, rel_ok);
+    handle = 0;
+    if (mapped_bytes_ >= granularity_) mapped_bytes_ -= granularity_;
+    return true;
+  }
+
   int32_t GrowToSlotsLocked(int32_t target_slots) noexcept {
     target_slots = std::clamp<int32_t>(target_slots, active_slots_, max_slots_);
     const auto& api = CudaDriverVmmApi::Instance();
@@ -327,6 +356,15 @@ class CudaVmmMultiBankBuffer {
       auto& handles = bank_handles_[b];
       for (size_t p = 0; p < needed_pages; ++p) {
         if (handles[p] != 0) continue;
+        SessionBudgetAccount::CombinedReservation page_res;
+        if (budget_account_) {
+          try {
+            page_res = budget_account_->Reserve(granularity_);
+          } catch (...) {
+            oom = true;
+            break;
+          }
+        }
         CUmemGenericAllocationHandle h = 0;
         if (api.mem_create(&h, granularity_, &prop_, 0) != CUDA_SUCCESS || h == 0) {
           oom = true;
@@ -339,11 +377,18 @@ class CudaVmmMultiBankBuffer {
           break;
         }
         if (api.mem_set_access(page_va, granularity_, &access_desc_, 1) != CUDA_SUCCESS) {
-          static_cast<void>(api.mem_unmap(page_va, granularity_));
-          static_cast<void>(api.mem_release(h));
+          if (api.mem_unmap(page_va, granularity_) == CUDA_SUCCESS) {
+            static_cast<void>(api.mem_release(h));
+          } else {
+            // Unmap failed after map; retain handle and commit charge so VA/budget accounting remains truthful.
+            if (page_res.Active()) page_res.Commit();
+            handles[p] = h;
+            mapped_bytes_ += granularity_;
+          }
           oom = true;
           break;
         }
+        if (page_res.Active()) page_res.Commit();
         handles[p] = h;
         mapped_bytes_ += granularity_;
       }
@@ -371,10 +416,7 @@ class CudaVmmMultiBankBuffer {
       for (size_t p = keep_pages; p < bank_handles_[b].size(); ++p) {
         if (bank_handles_[b][p] != 0) {
           const CUdeviceptr page_va = va_base_ + bank_va_offsets_[b] + p * granularity_;
-          static_cast<void>(api.mem_unmap(page_va, granularity_));
-          static_cast<void>(api.mem_release(bank_handles_[b][p]));
-          bank_handles_[b][p] = 0;
-          if (mapped_bytes_ >= granularity_) mapped_bytes_ -= granularity_;
+          static_cast<void>(UnmapAndReleasePageLocked(api, page_va, bank_handles_[b][p]));
         }
       }
     }
@@ -385,21 +427,26 @@ class CudaVmmMultiBankBuffer {
   void ReleaseAllLocked() noexcept {
     if (va_base_ == 0) return;
     const auto& api = CudaDriverVmmApi::Instance();
+    bool any_still_mapped = false;
     for (size_t b = 0; b < num_banks_; ++b) {
       for (size_t p = 0; p < bank_handles_[b].size(); ++p) {
         if (bank_handles_[b][p] != 0) {
           const CUdeviceptr page_va = va_base_ + bank_va_offsets_[b] + p * granularity_;
-          static_cast<void>(api.mem_unmap(page_va, granularity_));
-          static_cast<void>(api.mem_release(bank_handles_[b][p]));
-          bank_handles_[b][p] = 0;
+          if (!UnmapAndReleasePageLocked(api, page_va, bank_handles_[b][p])) {
+            any_still_mapped = true;
+          }
         }
       }
-      bank_handles_[b].clear();
+      if (!any_still_mapped) {
+        bank_handles_[b].clear();
+      }
     }
-    static_cast<void>(api.address_free(va_base_, total_va_bytes_));
-    va_base_ = 0;
-    total_va_bytes_ = 0;
-    mapped_bytes_ = 0;
+    if (!any_still_mapped) {
+      static_cast<void>(api.address_free(va_base_, total_va_bytes_));
+      va_base_ = 0;
+      total_va_bytes_ = 0;
+      mapped_bytes_ = 0;
+    }
     active_slots_ = 0;
   }
 
@@ -410,6 +457,7 @@ class CudaVmmMultiBankBuffer {
   int32_t min_slots_{0};
   int32_t active_slots_{0};
   size_t granularity_{0};
+  std::shared_ptr<SessionBudgetAccount> budget_account_;
   CUdeviceptr va_base_{0};
   size_t total_va_bytes_{0};
   size_t mapped_bytes_{0};

@@ -1495,7 +1495,9 @@ __global__ __launch_bounds__(32) void SigmoidBiasTopKKernel(
     int num_experts,
     int k,
     bool normalize_scales,
-    float routed_scaling_factor) {
+    float routed_scaling_factor,
+    float min_expert_weight,
+    bool renormalize_after_prune) {
   const int row = static_cast<int>(blockIdx.x);
   if (row >= num_rows) return;
   const int lane = static_cast<int>(threadIdx.x);
@@ -1570,6 +1572,26 @@ __global__ __launch_bounds__(32) void SigmoidBiasTopKKernel(
     scale = sel_p / (sum_p + 1e-20f);
   }
   scale *= routed_scaling_factor;
+  if (min_expert_weight > 0.0f && k > 1) {
+    const bool pruned = (lane >= 1 && lane < k && scale < min_expert_weight);
+    if (pruned) {
+      scale = 0.0f;
+      sel_e = -2;
+    }
+    if (renormalize_after_prune) {
+      const unsigned any_pruned = __ballot_sync(0xffffffffu, pruned);
+      if (any_pruned != 0u) {
+        float kept_sum = (lane < k && !pruned) ? scale : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          kept_sum += __shfl_xor_sync(0xffffffffu, kept_sum, off);
+        }
+        if (kept_sum > kTopKNormalizeEpsilon && lane < k && !pruned) {
+          scale *= (routed_scaling_factor / kept_sum);
+        }
+      }
+    }
+  }
   if (lane < k) {
     topk_indices[static_cast<int64_t>(row) * k + lane] = sel_e;
     topk_scales[static_cast<int64_t>(row) * k + lane] = scale;
@@ -1589,11 +1611,14 @@ void LaunchSigmoidBiasTopK(
     int k,
     bool normalize_scales,
     float routed_scaling_factor,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    float min_expert_weight,
+    bool renormalize_after_prune) {
   if (num_rows <= 0 || k <= 0 || k > num_experts || num_experts > 512 || k > 32) return;
   SigmoidBiasTopKKernel<<<static_cast<unsigned int>(num_rows), 32, 0, stream>>>(
       logits, logits_dtype, router_bias, bias_dtype, topk_scales, topk_indices,
-      num_rows, num_experts, k, normalize_scales, routed_scaling_factor);
+      num_rows, num_experts, k, normalize_scales, routed_scaling_factor,
+      min_expert_weight, renormalize_after_prune);
 }
 
 namespace {
