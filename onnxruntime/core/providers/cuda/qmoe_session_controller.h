@@ -705,6 +705,7 @@ class QMoESessionController {
     try {
       std::vector<onnxruntime::moe_offload::IMoeOffloadNode*> nodes;
       std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, int32_t> fmt_priorities;
+      std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, uint32_t> visit_counts_map;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         if (from_run_controls) {
@@ -723,6 +724,7 @@ class QMoESessionController {
         reclaim_in_progress_ = true;
         nodes = moe_nodes_;
         fmt_priorities = node_format_priority_;
+        visit_counts_map = node_visit_count_;
       }
 
       auto release_reclaim = [this](bool* active) noexcept {
@@ -794,6 +796,11 @@ class QMoESessionController {
       if (!packed_evict_order.empty() && current < target_reclaim_bytes) {
         std::stable_sort(packed_evict_order.begin(), packed_evict_order.end(),
                          [&](const auto* a, const auto* b) {
+                           const auto va_it = visit_counts_map.find(a);
+                           const auto vb_it = visit_counts_map.find(b);
+                           const uint32_t va = (va_it != visit_counts_map.end()) ? va_it->second : 1u;
+                           const uint32_t vb = (vb_it != visit_counts_map.end()) ? vb_it->second : 1u;
+                           if (va != vb) return va < vb;
                            const auto ita = fmt_priorities.find(a);
                            const auto itb = fmt_priorities.find(b);
                            const int32_t pa = (ita != fmt_priorities.end()) ? ita->second : 0;
@@ -1112,6 +1119,7 @@ class QMoESessionController {
     std::unique_lock<std::mutex> lock(mutex_);
     state_cv_.wait(lock, [this]() { return !reclaim_in_progress_; });
     node_format_priority_.erase(node);
+    node_visit_count_.erase(node);
     moe_nodes_.erase(std::remove(moe_nodes_.begin(), moe_nodes_.end(), node), moe_nodes_.end());
   }
 
@@ -1902,6 +1910,31 @@ class QMoESessionController {
       return true;
     };
 
+    std::vector<uint32_t> visit_counts(num_layers, 1);
+    std::vector<int32_t> format_prios(num_layers, 0);
+    bool has_moe_packed_nodes = false;
+    bool use_priority_full_pack = false;
+    for (size_t i = 0; i < num_layers; ++i) {
+      const bool node_is_packed = (nodes[i]->GetSourceDescriptor().op_type == "MoEPacked");
+      if (node_is_packed) has_moe_packed_nodes = true;
+      if (primary_of[i] >= 0) {
+        ++visit_counts[static_cast<size_t>(primary_of[i])];
+        if (node_is_packed) use_priority_full_pack = true;
+      } else {
+        auto it = fmt_priorities.find(nodes[i]);
+        if (it != fmt_priorities.end() && it->second > 0) {
+          format_prios[i] = it->second;
+          if (node_is_packed) use_priority_full_pack = true;
+        }
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (size_t i = 0; i < num_layers; ++i) {
+        if (primary_of[i] < 0) node_visit_count_[nodes[i]] = visit_counts[i];
+      }
+    }
+
     // Check if full GPU residency fits when mode == kAuto and no explicit smaller cap was set.
     if (policy.mode == onnxruntime::moe_offload::OffloadMode::kAuto &&
         all_unconstrained &&
@@ -1993,22 +2026,6 @@ class QMoESessionController {
         per_layer_ranked[i].resize(static_cast<size_t>(ne));
         for (int32_t e = 0; e < ne; ++e) per_layer_ranked[i][static_cast<size_t>(e)] = e;
       }
-      const bool is_moe_packed = !nodes.empty() && nodes[0]->GetSourceDescriptor().op_type == "MoEPacked";
-      std::vector<uint32_t> visit_counts(num_layers, 1);
-      std::vector<int32_t> format_prios(num_layers, 0);
-      bool use_priority_full_pack = false;
-      for (size_t i = 0; i < num_layers; ++i) {
-        if (primary_of[i] >= 0) {
-          ++visit_counts[static_cast<size_t>(primary_of[i])];
-          if (is_moe_packed) use_priority_full_pack = true;
-        } else {
-          auto it = fmt_priorities.find(nodes[i]);
-          if (it != fmt_priorities.end() && it->second > 0) {
-            format_prios[i] = it->second;
-            if (is_moe_packed) use_priority_full_pack = true;
-          }
-        }
-      }
       if (use_priority_full_pack) {
         // Pack multi-visit shared layers (e.g. 3x looped core layers) and slower K-quant/IQ4_XS layers to full 128/128
         // GPU residency first so they execute via the zero-doorbell, zero-H2D-streaming LaunchMoEPackedCuda fast path.
@@ -2054,13 +2071,13 @@ class QMoESessionController {
     std::vector<int32_t> core_counts = resident_counts;
     uint64_t planned_elastic_bytes = 0;
     if (policy.elastic_reclaim_bytes > 0) {
-      const bool is_moe_packed = !nodes.empty() && nodes[0]->GetSourceDescriptor().op_type == "MoEPacked";
       for (int pass = 0; pass < 2 && planned_elastic_bytes < policy.elastic_reclaim_bytes; ++pass) {
         const bool allow_shared_primaries = (pass == 1);
         auto can_shrink_core = [&](size_t idx) -> bool {
           if (primary_of[idx] >= 0) return false;
           if (!allow_shared_primaries && has_followers[idx]) return false;
-          const int32_t min_core = is_moe_packed ? 0 : std::min<int32_t>(resident_counts[idx], 4);
+          const bool node_is_packed = (nodes[idx]->GetSourceDescriptor().op_type == "MoEPacked");
+          const int32_t min_core = node_is_packed ? 0 : std::min<int32_t>(resident_counts[idx], 4);
           return core_counts[idx] > min_core && nodes[idx]->GetBackendCapabilities().gpu_slot_bytes > 0;
         };
         if (!global_ranked_pairs.empty()) {
@@ -2078,15 +2095,18 @@ class QMoESessionController {
             }
           }
         }
-        if (is_moe_packed) {
-          // For MoEPacked, drain lowest-format-priority outer slabs whole (core_counts -> 0) before touching K-quant
-          // or breaking additional full-resident slabs.
+        if (has_moe_packed_nodes) {
+          // For MoEPacked nodes, drain lowest-visit, lowest-format-priority slabs whole (core_counts -> 0) before
+          // touching multi-visit slabs or higher-priority formats.
           std::vector<size_t> shrink_order;
           for (size_t rev = 0; rev < num_layers; ++rev) {
             const size_t idx = num_layers - 1 - rev;
-            if (can_shrink_core(idx)) shrink_order.push_back(idx);
+            if (nodes[idx]->GetSourceDescriptor().op_type == "MoEPacked" && can_shrink_core(idx)) {
+              shrink_order.push_back(idx);
+            }
           }
           std::stable_sort(shrink_order.begin(), shrink_order.end(), [&](size_t a, size_t b) {
+            if (visit_counts[a] != visit_counts[b]) return visit_counts[a] < visit_counts[b];
             const auto ita = fmt_priorities.find(nodes[a]);
             const auto itb = fmt_priorities.find(nodes[b]);
             const int32_t pa = (ita != fmt_priorities.end()) ? ita->second : 0;
@@ -2099,17 +2119,16 @@ class QMoESessionController {
               planned_elastic_bytes += nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
             }
           }
-        } else {
-          bool shrink_progress = true;
-          while (planned_elastic_bytes < policy.elastic_reclaim_bytes && shrink_progress) {
-            shrink_progress = false;
-            for (size_t rev = 0; rev < num_layers && planned_elastic_bytes < policy.elastic_reclaim_bytes; ++rev) {
-              const size_t idx = num_layers - 1 - rev;
-              if (!can_shrink_core(idx)) continue;
-              --core_counts[idx];
-              planned_elastic_bytes += nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
-              shrink_progress = true;
-            }
+        }
+        bool shrink_progress = true;
+        while (planned_elastic_bytes < policy.elastic_reclaim_bytes && shrink_progress) {
+          shrink_progress = false;
+          for (size_t rev = 0; rev < num_layers && planned_elastic_bytes < policy.elastic_reclaim_bytes; ++rev) {
+            const size_t idx = num_layers - 1 - rev;
+            if (nodes[idx]->GetSourceDescriptor().op_type == "MoEPacked" || !can_shrink_core(idx)) continue;
+            --core_counts[idx];
+            planned_elastic_bytes += nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
+            shrink_progress = true;
           }
         }
       }
@@ -2453,6 +2472,7 @@ class QMoESessionController {
   onnxruntime::moe_offload::MoeOffloadSessionPolicy policy_;
   std::vector<onnxruntime::moe_offload::IMoeOffloadNode*> moe_nodes_;
   std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, int32_t> node_format_priority_;
+  std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, uint32_t> node_visit_count_;
 
   struct ActiveControllerEntry {
     QMoESessionController* ctrl{nullptr};
