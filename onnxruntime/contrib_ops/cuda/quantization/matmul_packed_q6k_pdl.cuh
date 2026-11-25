@@ -136,8 +136,10 @@ __global__ void __launch_bounds__(kThreads, 1)
   }
 }
 
-// Wide Q6_K decode GEMV (e.g., qkv_gate / qkv following HcUpPreHc8Tc8Kernel): preloads the first 128-weight half per
-// warp before griddepcontrol.wait so weight streaming overlaps the producer's tail, then streams remaining halves.
+// Wide Q6_K decode GEMV (e.g., qkv_gate / qkv following HcUpPreHc8Tc8Kernel): requires constant B weights
+// (params.b_is_constant, proven independent of any preceding producer) so each warp can safely preload its first
+// 128-weight half before griddepcontrol.wait to overlap weight streaming with the producer's tail, then stream the
+// remaining halves.
 template <bool kAlignedRows, int kWarpCount, int MT>
 __global__ void __launch_bounds__(kWarpCount * 32, 2)
     Q6KWidePdlKernel(const __nv_bfloat16* __restrict__ a, Params p, __nv_bfloat16* __restrict__ y, int m_rt) {

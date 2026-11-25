@@ -1071,7 +1071,7 @@ bool LaunchMatMulPackedQ6KWidePdl(cudaStream_t stream, const __nv_bfloat16* a, c
     return v != nullptr ? std::atoi(v) : 1;
   }();
   static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
-  if (mode == 0 || (params.k % 128) != 0 || !sm90_images.Get([](int device) {
+  if (mode == 0 || !params.b_is_constant || (params.k % 128) != 0 || !sm90_images.Get([](int device) {
         return onnxruntime::cuda::DeviceRunsSm90Kernels(
             device, q6::Q6KWidePdlKernel<true, 4, 2>, q6::Q6KWidePdlKernel<false, 4, 2>,
             q6::Q6KWidePdlKernel<true, 4, 1>, q6::Q6KWidePdlKernel<false, 4, 1>);
