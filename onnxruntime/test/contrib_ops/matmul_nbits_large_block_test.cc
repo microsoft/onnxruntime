@@ -26,6 +26,7 @@
 #include "core/framework/allocator.h"
 #include "core/framework/prepacked_weights_container.h"
 #include "core/framework/tensor.h"
+#include "core/framework/tensorprotoutils.h"
 #include "core/graph/constants.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -224,7 +225,7 @@ ONNX_NAMESPACE::ModelProto BuildModel(const Weights& w, const NBitsTensors& t, c
       // Keep offsets aligned for memory mapping.
       data_blob->append((4096 - data_blob->size() % 4096) % 4096, '\0');
     } else {
-      init->set_raw_data(bytes);
+      onnxruntime::utils::SetRawDataInTensorProto(*init, bytes.data(), bytes.size());
     }
   };
 
