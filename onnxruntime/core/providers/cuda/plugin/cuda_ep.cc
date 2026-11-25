@@ -29,6 +29,7 @@
 
 #include "core/graph/constants.h"
 #include "core/providers/cuda/cuda_nhwc_ops.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_tactic_cache.h"
 
 namespace onnxruntime {
@@ -688,6 +689,16 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunStartImpl(
   EXCEPTION_TO_STATUS_BEGIN
 
   auto* ep = static_cast<CudaEp*>(this_ptr);
+  onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
+  const int64_t* decode_active_rows = nullptr;
+  if (run_options != nullptr) {
+    const char* entry =
+        ep->factory_.GetOrtApi().GetRunConfigEntry(run_options, onnxruntime::cuda::kDecodeActiveRowsRunConfig);
+    std::string error;
+    if (entry != nullptr && !onnxruntime::cuda::ParseDecodeActiveRowsAddress(entry, decode_active_rows, error)) {
+      return ep->factory_.GetOrtApi().CreateStatus(ORT_INVALID_ARGUMENT, error.c_str());
+    }
+  }
   QMoEControllerRunRollback controller_rollback;
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> qmoe_controller;
   if (ep->EpImpl() != nullptr) {
@@ -765,6 +776,7 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunStartImpl(
     ep->factory_.MarkSessionGraphCapture(ep->config_.device_id, ep->config_.budget_account.get());
     context.cuda_graph.CaptureBegin(id);
     IsThreadCapturingCudaGraph() = true;
+    onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = decode_active_rows;
   }
 
   controller_rollback.Release();
@@ -778,6 +790,7 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunEndImpl(
     OrtEp* this_ptr, const OrtRunOptions* run_options, bool sync_stream) noexcept {
   EXCEPTION_TO_STATUS_BEGIN
 
+  onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
   auto* ep = static_cast<CudaEp*>(this_ptr);
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> qmoe_controller;
   if (ep->EpImpl() != nullptr) {

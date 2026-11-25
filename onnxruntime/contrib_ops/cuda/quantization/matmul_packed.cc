@@ -4,10 +4,14 @@
 #include "contrib_ops/cuda/quantization/matmul_packed.h"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 
 #include "contrib_ops/cpu/quantization/gguf_quant_tables.h"
+#include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
 #include "core/providers/cuda/cuda_common.h"
@@ -18,6 +22,17 @@ namespace contrib {
 namespace cuda {
 
 namespace {
+struct HostInputRegistry {
+  std::mutex mutex;
+  std::unordered_map<const void*, const uint32_t*> inputs;
+  std::atomic<bool> nonempty{false};
+};
+
+HostInputRegistry& HostInputs() {
+  static HostInputRegistry registry;
+  return registry;
+}
+
 bool PackedTensorBytesFit(int64_t rows, int64_t columns, size_t element_bytes) {
   size_t row_bytes = 0;
   size_t bytes = 0;
@@ -27,6 +42,24 @@ bool PackedTensorBytesFit(int64_t rows, int64_t columns, size_t element_bytes) {
          bytes <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max());
 }
 }  // namespace
+
+#if defined(_WIN32)
+extern "C" __declspec(dllexport)
+#else
+extern "C" __attribute__((visibility("default")))
+#endif
+int OrtCudaMatMulPackedSetHostReady(const void* input, const uint32_t* ready) {
+  if (!input) return 0;
+  auto& registry = HostInputs();
+  const std::lock_guard lock(registry.mutex);
+  if (ready) {
+    if (!registry.inputs.emplace(input, ready).second) return 0;
+  } else {
+    registry.inputs.erase(input);
+  }
+  registry.nonempty.store(!registry.inputs.empty(), std::memory_order_release);
+  return 1;
+}
 
 #define REGISTER_MATMUL_PACKED_CUDA(T)                                     \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                           \
@@ -67,6 +100,8 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
   ORT_ENFORCE(policy == "0" || policy == "1",
               kOrtSessionOptionsCudaMatMulPackedAllowUnroundedGemv, " must be 0 or 1");
   allow_unrounded_gemv_ = policy == "1";
+  const Tensor* constant_b = nullptr;
+  b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
   std::string act = info.GetAttrOrDefault<std::string>("activation_type", "none");
   if (act == "none" || act.empty()) {
     activation_type_ = 0;
@@ -118,6 +153,11 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
 
   MatMulPackedParams params{};
   params.b_data = b->Data<uint8_t>();
+  params.b_is_constant = b_is_constant_;
+  // The prefetch keeps the address for later decode steps, which only a constant B keeps valid.
+  if (b_is_constant_ && b->Location().device.Type() == OrtDevice::GPU) {
+    decode_l2_prefetch::NoteWeights(GetSessionKey(), this, params.b_data, b->SizeInBytes());
+  }
   params.global_scale = global_scale ? global_scale->Data<float>() : nullptr;
   params.allow_unrounded_gemv = allow_unrounded_gemv_;
   params.k = static_cast<int>(k_);
@@ -127,7 +167,6 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   params.activation_type = activation_type_;
   params.bf16_tc_supported = bf16_tc_supported_;
   params.fp32_prefill = !is_bf16 && ggml_type_ != gguf_quant::kGgmlTypeF16;
-
   size_t workspace_bytes = 0;
   ORT_RETURN_IF_ERROR(GetMatMulPackedWorkspaceBytes(params, m, workspace_bytes));
 
@@ -142,11 +181,32 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
     scratch_w = GetScratchBuffer<uint8_t>(workspace_bytes, GetComputeStream(context));
   }
 
+  const void* a_data = a->DataRaw();
+  IAllocatorUniquePtr<uint8_t> scratch_a;
+  // Stage at the actual consumer. Letting the projection CTAs read host memory directly repeats
+  // the same input transfers and can turn a small GEMM into a PCIe-bound one.
+  auto& registry = HostInputs();
+  if (registry.nonempty.load(std::memory_order_acquire)) {
+    const uint32_t* ready = nullptr;
+    {
+      const std::lock_guard lock(registry.mutex);
+      const auto it = registry.inputs.find(a->DataRaw());
+      if (it != registry.inputs.end()) ready = it->second;
+    }
+    if (ready) {
+      const size_t bytes = a->SizeInBytes();
+      ORT_RETURN_IF_NOT(bytes % 16 == 0 && reinterpret_cast<uintptr_t>(a_data) % 16 == 0,
+                        "MatMulPacked staged activation must be 16-byte aligned");
+      scratch_a = GetScratchBuffer<uint8_t>(bytes, GetComputeStream(context));
+      ORT_RETURN_IF_ERROR(StageMatMulPackedHostInput(Stream(context), ready, a_data, scratch_a.get(), bytes));
+      a_data = scratch_a.get();
+    }
+  }
   return LaunchMatMulPackedCuda(
       GetCublasHandle(context),
       Stream(context),
       is_bf16,
-      a->DataRaw(),
+      a_data,
       params,
       scratch_w ? scratch_w.get() : nullptr,
       y->MutableDataRaw(),

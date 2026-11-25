@@ -188,6 +188,35 @@ inline bool IsWinEnvEnabled(const char* name, bool default_value) noexcept {
   return std::strcmp(buf, "0") != 0;
 }
 
+// Opts the calling CPU expert thread (spin worker, doorbell or prefill split worker) out of EcoQoS power throttling.
+// ORT_QMOE_CPU_THREAD_PRIORITY=highest also raises it to THREAD_PRIORITY_HIGHEST. That is opt-in: these threads busy-wait
+// on their cores, and at a raised priority they would preempt the host application's normal-priority threads there.
+inline void ConfigureWindowsCpuExpertThread() noexcept {
+#if defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+  static std::once_flag proc_once;
+  std::call_once(proc_once, []() {
+    PROCESS_POWER_THROTTLING_STATE ps{};
+    ps.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    ps.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    ps.StateMask = 0;
+    static_cast<void>(SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &ps, sizeof(ps)));
+  });
+#endif
+#if defined(THREAD_POWER_THROTTLING_CURRENT_VERSION) && defined(THREAD_POWER_THROTTLING_EXECUTION_SPEED)
+  THREAD_POWER_THROTTLING_STATE ts{};
+  ts.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+  ts.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+  ts.StateMask = 0;
+  static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &ts, sizeof(ts)));
+#endif
+  static const bool raise_priority = [] {
+    char buf[16]{};
+    const DWORD n = GetEnvironmentVariableA("ORT_QMOE_CPU_THREAD_PRIORITY", buf, static_cast<DWORD>(sizeof(buf)));
+    return n > 0 && n < sizeof(buf) && _stricmp(buf, "highest") == 0;
+  }();
+  if (raise_priority) static_cast<void>(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
+}
+
 inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nullptr) {
   DWORD_PTR proc_mask = 0, sys_mask = 0;
   if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) || proc_mask == 0) {
@@ -528,6 +557,7 @@ class SpinPool final {
       }
     }
 #elif defined(_WIN32)
+    ConfigureWindowsCpuExpertThread();
     const int cpu = CpuForWorker(worker_idx);
     if (cpu >= 0 && cpu < static_cast<int>(sizeof(DWORD_PTR) * 8)) {
       if (SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{1} << cpu) != 0) {
@@ -599,6 +629,13 @@ class SpinPoolRegistry final {
       it = pools_.emplace(threads, std::move(pool)).first;
     }
     return *it->second;
+  }
+
+  // The pool with `threads` participants, or nullptr when it has not been built.
+  SpinPool* Find(int threads) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = pools_.find(threads);
+    return it == pools_.end() ? nullptr : it->second.get();
   }
 
   // Stops and joins every pool; callers must guarantee that none is in use. Pools are rebuilt on demand afterwards.

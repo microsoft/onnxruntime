@@ -13,6 +13,7 @@
 #include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/providers/cuda/decode_active_rows.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -118,6 +119,8 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
       ReadCudaSessionOption(info, kOrtSessionOptionsCudaDsaDecodeInt8TcTilesPerSplit,
                             "ORT_DSA_DECODE_INT8_TC_TILES_PER_SPLIT", 0, 0, std::numeric_limits<int>::max());
   strict_validation_ = ParseEnvironmentVariableWithDefault<bool>(kStrictValidation, false);
+  // ORT_DSA_VALIDATION_SIDE_STREAM=0 keeps the input validation on the op's stream in captured graphs.
+  validation_side_stream_ = ParseEnvironmentVariableWithDefault<int>("ORT_DSA_VALIDATION_SIDE_STREAM", 1) != 0;
   attention_mode_ = ParseAttentionMode(
       info.GetAttrOrDefault<std::string>("attention_mode", "selected_only"));
   selected_kv_source_ = ParseKvSource(
@@ -267,6 +270,13 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   data.present_key = reinterpret_cast<CudaT*>(key_cache);
   data.present_value = reinterpret_cast<CudaT*>(value_cache);
   data.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
+  // A batch-1 verify window only needs the rows the MoE offload computes (see DynamicSparseAttentionData). The QSA
+  // indexer skips the same rows under the same switch, so their selections are never read.
+  static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_ACTIVE_ROWS", 1) != 0;
+  if (use_active_rows && parameters.batch_size == 1 && parameters.sequence_length >= 2 &&
+      parameters.sequence_length <= 8) {
+    data.active_rows = CapturedDecodeActiveRows(Stream(context));
+  }
 
   cudaStream_t stream = Stream(context);
   if (strict_validation_) {
@@ -284,23 +294,51 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     validation_error_scratch = GetScratchBuffer<int32_t>(1, GetComputeStream(context));
     validation_error = validation_error_scratch.get();
   }
+  // Nothing in this op reads the validation status: it is an output (aggregated over the layers and checked when
+  // the speculative prefix is committed). So in captured graphs, which replay every decode step, its two kernels run
+  // on a side stream next to the attention and join this stream before the op ends. The workspace stays allocated
+  // until then.
+  IAllocatorUniquePtr<uint32_t> validation_workspace;
+  const CudaSideLane* validation_lane = nullptr;
+  struct LaneJoin {
+    cudaStream_t stream;
+    const CudaSideLane* lane = nullptr;
+    ~LaneJoin() {
+      if (lane != nullptr) {
+        static_cast<void>(cudaEventRecord(lane->join, lane->stream));
+        static_cast<void>(cudaStreamWaitEvent(stream, lane->join, 0));
+      }
+    }
+  } lane_join{stream};
   if (validation_error != nullptr) {
     const size_t validation_workspace_elements =
         GetDynamicSparseAttentionValidationWorkspaceSize(
             parameters, GetDeviceProp().sharedMemPerBlock);
-    auto validation_workspace =
-        GetScratchBuffer<uint32_t>(validation_workspace_elements, GetComputeStream(context));
+    validation_workspace = GetScratchBuffer<uint32_t>(validation_workspace_elements, GetComputeStream(context));
     const int committed_length_stride =
         (committed_length != nullptr && committed_length->Shape().Size() == parameters.batch_size &&
          parameters.batch_size > 1)
             ? 1
             : 0;
+    cudaStream_t validation_stream = stream;
+    if (validation_side_stream_ && !strict_validation_) {
+      // A thread whose first run captures has no lane yet and keeps the validation in line.
+      validation_lane = validation_lanes_.Get(stream);
+      cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+      CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &capture_status));
+      if (validation_lane != nullptr && capture_status == cudaStreamCaptureStatusActive) {
+        CUDA_RETURN_IF_ERROR(cudaEventRecord(validation_lane->fork, stream));
+        CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(validation_lane->stream, validation_lane->fork, 0));
+        lane_join.lane = validation_lane;
+        validation_stream = validation_lane->stream;
+      }
+    }
     ORT_RETURN_IF_ERROR(ValidateDynamicSparseAttentionOnDevice(
-        stream, data.selected_indices, data.selected_counts, data.seqlens_k,
+        validation_stream, data.selected_indices, data.selected_counts, data.seqlens_k,
         data.position_ids, parameters, validation_error, validation_workspace.get(),
         GetDeviceProp().sharedMemPerBlock, strict_validation_, data.key_scale, data.value_scale,
         committed_length == nullptr ? nullptr : committed_length->Data<int32_t>(),
-        committed_length_stride));
+        committed_length_stride, data.active_rows));
   }
 
   const size_t attention_workspace_elements =

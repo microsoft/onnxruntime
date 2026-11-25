@@ -5,6 +5,7 @@
 
 #include "core/providers/cuda/cuda_kernel.h"
 #include "contrib_ops/cuda/cuda_session_options.h"
+#include "contrib_ops/cuda/utils/per_thread_side_lanes.h"
 #include "contrib_ops/cpu/bert/dynamic_sparse_attention_helper.h"
 
 namespace onnxruntime {
@@ -36,6 +37,9 @@ class DynamicSparseAttention final : public onnxruntime::cuda::CudaKernel {
   int decode_int8_tc_tiles_per_split_;
   DynamicSparseAttentionMode attention_mode_;
   DynamicSparseAttentionKvSource selected_kv_source_;
+  bool validation_side_stream_;
+  // Side streams for the input validation in captured graphs (see ComputeInternal).
+  mutable PerThreadCudaSideLanes validation_lanes_;
 };
 
 }  // namespace cuda

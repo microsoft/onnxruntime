@@ -36,6 +36,12 @@ struct alignas(16) MoEPackedTile {
   int pad;
 };
 
+struct MoEPackedSlotWeights {
+  const uint8_t* gate{};
+  const uint8_t* up{};
+  const uint8_t* down{};
+};
+
 struct alignas(64) MoEPackedDecodePinned {
   volatile int32_t doorbell_seq{0};
   volatile int32_t doorbell_done{0};
@@ -43,7 +49,9 @@ struct alignas(64) MoEPackedDecodePinned {
   int32_t cold_count{0};
   int32_t cold_routes[kMoEPackedMaxDecodeRoutes];
   int32_t cold_experts[kMoEPackedMaxDecodeRoutes];
+  int32_t all_topk_experts[kMoEPackedMaxDecodeRoutes];
   float cold_scales[kMoEPackedMaxDecodeRoutes];
+  int32_t staged_expert_to_slot[512];
   uint16_t host_input[kMoEPackedMaxDecodeRows * kMoEPackedMaxHiddenSize];
   // FP32 sum of the scaled cold-route outputs per token. The finalize kernel adds it to the FP32 resident sum and
   // rounds to T once, as the GPU-only path does; rounding this partial sum to T first would round the output twice.
@@ -69,6 +77,25 @@ struct MoEPackedParams {
   int64_t gate_row_bytes{0};
   int64_t up_row_bytes{0};
   int64_t down_row_bytes{0};
+  int native_slots{0};
+  const MoEPackedSlotWeights* borrowed_weights{nullptr};
+};
+
+inline constexpr int kMoEPackedL2PrefetchMaxRanges = 16;
+
+struct MoEPackedL2PrefetchRanges {
+  const char* ptr[kMoEPackedL2PrefetchMaxRanges];
+  unsigned long long bytes[kMoEPackedL2PrefetchMaxRanges];
+  int count;
+};
+
+// Weights pulled into L2 on a side stream while this layer's GPU work waits for its CPU experts (see
+// decode_l2_prefetch.h). The fork follows the resident experts, so the prefetch does not compete with them.
+struct MoEPackedL2Prefetch {
+  MoEPackedL2PrefetchRanges ranges{};
+  cudaStream_t side{};
+  cudaEvent_t fork{};
+  cudaEvent_t join{};
 };
 
 Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes, size_t& workspace_bytes);
@@ -104,7 +131,14 @@ Status LaunchMoEPackedOffloadDecodeCuda(
     bool skip_tail_cold_only,
     void* d_decode_ws,
     MoEPackedDecodePinned* pinned_dev,
-    void* output);
+    void* output,
+    const uint8_t* const* d_uva_gate_ptrs = nullptr,
+    const uint8_t* const* d_uva_up_ptrs = nullptr,
+    const uint8_t* const* d_uva_down_ptrs = nullptr,
+    int uva_share_256 = 0,
+    int active_rows = 0,
+    const int64_t* d_active_rows = nullptr,
+    const MoEPackedL2Prefetch* l2_prefetch = nullptr);
 
 Status LaunchMoEPackedSoftmaxTopKCuda(
     cudaStream_t stream,
@@ -133,6 +167,15 @@ Status LaunchMoEPackedGroupTilesCuda(
     void* d_fc1_out,
     void* d_fc2_out);
 
+Status LaunchMoEPackedScatterRoutesCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* d_src_rows,
+    const int32_t* d_dst_route_indices,
+    int num_cpu_routes,
+    int hidden_size,
+    void* d_fc2_out);
+
 Status LaunchMoEPackedFinalizeOnlyCuda(
     cudaStream_t stream,
     bool is_bf16,
@@ -144,6 +187,26 @@ Status LaunchMoEPackedFinalizeOnlyCuda(
     void* output);
 
 struct MoEPackedOffloadState;
+
+// Offload decode settings of a MoEPacked node. Each comes from its ep.cuda.moe_packed_* session config entry when the
+// session has it, else from the ORT_MOE_PACKED_* environment variable of the same name, else the default; see
+// ResolveMoEPackedSessionSettings in moe_packed.cc.
+struct MoEPackedSessionSettings {
+  static constexpr int kDefaultPromosPerStep = 16;
+  static constexpr int kDefaultPromosPerLayer = 2;
+  static constexpr int kDefaultCpuSpinUs = 2000;
+  static constexpr int kDefaultPromoPaceGbps = 48;
+
+  bool cpu_wide_rows{false};                     // ep.cuda.moe_packed_cpu_wide_rows
+  bool cross_layer{false};                       // ep.cuda.moe_packed_cross_layer
+  bool pooled_host_spares{false};                // ep.cuda.moe_packed_slot_policy is "pooled"
+  int promos_per_step{kDefaultPromosPerStep};    // ep.cuda.moe_packed_promo_max
+  int promos_per_layer{kDefaultPromosPerLayer};  // ep.cuda.moe_packed_promo_per_layer
+  int promo_pace_gbps{kDefaultPromoPaceGbps};    // ep.cuda.moe_packed_promo_pace_gbps
+  bool host_vmm_prefault{false};                 // ep.cuda.moe_packed_host_vmm_prefault
+  int cpu_spin_us{kDefaultCpuSpinUs};            // ep.cuda.moe_packed_cpu_spin_us
+  bool l2_prefetch{false};                       // ep.cuda.moe_packed_l2_prefetch
+};
 
 template <typename T>
 class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoeOffloadNode {
@@ -178,6 +241,7 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   onnxruntime::moe_offload::MoeNodeExecutionPlan offload_plan_{};
   int32_t offload_layer_index_{-1};
   bool offload_node_registered_{false};
+  MoEPackedSessionSettings settings_{};
   std::shared_ptr<MoEPackedOffloadState> offload_state_;
 };
 

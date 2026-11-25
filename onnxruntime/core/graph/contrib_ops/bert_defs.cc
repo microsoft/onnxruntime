@@ -53,7 +53,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "metadata sets error bits in ctl[5] (4: invalid row count or state, 16: invalid result ring) and mutes "
                 "the request. The status words are OR-ed together and a non-zero value sets bit 2 of ctl[5].")
         .Attr("head_rows",
-              "Number of verifier rows, 3 through 8. Non-muted requests must provide exactly this many "
+              "Number of verifier rows, 3 through 8. Non-muted requests must provide 2 through this many "
               "rows. Default is 8.",
               AttributeProto::INT, static_cast<int64_t>(8))
         .Input(0, "next_tokens", "Verifier predictions with shape [batch, rows], or [rows] for batch one.", "I64")
@@ -64,8 +64,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(2, "status", "Verifier status words, shared by all batch items.", "I32")
         .Input(3, "ctl",
                "Control state, 16 int64 words per batch item: [0] pending token, [1] length, [3] muted flag, "
-               "[4] ring sequence number, [5] error flags, [6] accepted count, [7] cache length. Other words are "
-               "preserved.",
+               "[4] ring sequence number, [5] error flags, [6] accepted count, [7] cache length, [14] active "
+               "verify rows (a value in 1 through rows - 1 accepts only from the first that many rows). Other "
+               "words are preserved.",
                "I64")
         .Input(4, "ctx_commit", "Committed context, two int64 words per batch item.", "I64")
         .Input(5, "prefixes",

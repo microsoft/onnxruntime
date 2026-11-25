@@ -4,6 +4,9 @@ VERS_1.0 {
     GetProvider;
     CreateEpFactories;
     ReleaseEpFactory;
+    # Entry points of the CUDA contrib ops that GenAI resolves at run time (absent without contrib ops).
+    OrtCudaMoEPacked*;
+    OrtCudaMatMulPacked*;
     _binary_*;
 
   # Hide everything else.

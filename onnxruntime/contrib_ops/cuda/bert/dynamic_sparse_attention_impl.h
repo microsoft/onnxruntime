@@ -60,6 +60,10 @@ struct DynamicSparseAttentionData {
   int decode_int8_tc_tiles_per_split = 0;
   const float* key_scale = nullptr;
   const float* value_scale = nullptr;
+  // Device scalar with the number of leading query rows a batch-1 speculative verify window needs (the count the
+  // MoE offload computes); a value in [1, rows) lets the decode path skip the later rows, whose outputs are zero.
+  // Null otherwise.
+  const int64_t* active_rows = nullptr;
 };
 
 size_t GetDynamicSparseAttentionValidationWorkspaceSize(
@@ -87,7 +91,8 @@ Status ValidateDynamicSparseAttentionOnDevice(
     const float* key_scale = nullptr,
     const float* value_scale = nullptr,
     const int32_t* committed_length = nullptr,
-    int committed_length_stride = 0);
+    int committed_length_stride = 0,
+    const int64_t* active_rows = nullptr);
 
 template <typename T>
 Status LaunchDynamicSparseAttention(

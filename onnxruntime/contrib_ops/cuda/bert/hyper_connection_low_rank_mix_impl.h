@@ -31,6 +31,10 @@ struct HyperConnectionLowRankMixTensors {
   const T* norm_scale = nullptr;
   const T* down_weight = nullptr;
   const T* up_weight = nullptr;
+  const int8_t* down_q8 = nullptr;
+  const void* down_scale_f16 = nullptr;
+  const int8_t* up_q8 = nullptr;
+  const void* up_scale_f16 = nullptr;
   const T* inject_weight = nullptr;
   const T* prev_block_output = nullptr;  // prologue inputs; both null or both non-null
   const T* prev_post_gate = nullptr;
@@ -39,6 +43,14 @@ struct HyperConnectionLowRankMixTensors {
   T* streams_out = nullptr;  // optional on the unfused path; required on the fused path when the prologue is present
 };
 
+template <typename T>
+Status QuantizeHyperConnectionHc8AlongRows(cudaStream_t stream, const T* src, int64_t rows, int64_t cols,
+                                           int8_t* dst_q8, void* dst_scale_f16);
+
+template <typename T>
+Status DequantizeHyperConnectionHc8AlongRows(cudaStream_t stream, const int8_t* src_q8, const void* src_scale_f16,
+                                             int64_t rows, int64_t cols, T* dst);
+
 // Rows up to this value use the two-kernel fused path; larger inputs use the cuBLAS based path.
 constexpr int64_t kHyperConnectionLowRankMixMaxFusedRows = 8;
 
@@ -46,6 +58,11 @@ constexpr int64_t kHyperConnectionLowRankMixMaxFusedRows = 8;
 template <typename T>
 bool CanUseFusedHyperConnectionLowRankMix(const cudaDeviceProp& device_prop,
                                           const HyperConnectionLowRankMixConfig& config);
+
+// True when the fused kernels also support hc8 (prepacked INT8) weights for this problem. With hc8 weights the
+// 16-bit weights are released, so a problem the fused hc8 kernels cannot run takes the unfused path, which
+// dequantizes them.
+bool CanUseFusedHyperConnectionLowRankMixHc8(const HyperConnectionLowRankMixConfig& config);
 
 // Number of float elements of scratch memory the fused path needs.
 size_t HyperConnectionLowRankMixFusedScratchElements(const HyperConnectionLowRankMixConfig& config);

@@ -13,6 +13,7 @@
 #include "contrib_ops/cuda/cuda_session_options.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/platform/env_var_utils.h"
 
 namespace onnxruntime {
@@ -479,6 +480,12 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   pack.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
   pack.final_state = final_state != nullptr ? final_state->MutableData<float>() : nullptr;
   pack.state_update = state_update != nullptr ? state_update->MutableData<float>() : nullptr;
+  // A batch-1 verify window only needs the rows the MoE offload computes (see VariantPack::active_rows and
+  // core/providers/cuda/decode_active_rows.h).
+  static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_ACTIVE_ROWS", 1) != 0;
+  if (use_active_rows && direct_packed_decode && batch == 1 && total_tokens >= 2) {
+    pack.active_rows = onnxruntime::cuda::CapturedDecodeActiveRows(Stream(context));
+  }
 
   // Only the inactive case is cleared. While capture is active the kernels write just the
   // captured prefix, and the schema declares the remaining entries unspecified.
