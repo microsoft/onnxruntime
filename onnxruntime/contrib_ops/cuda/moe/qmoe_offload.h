@@ -11,6 +11,7 @@
 #include "core/providers/cuda/cuda_kernel.h"
 #include "core/common/inlined_containers.h"
 #include "core/framework/moe_offload_plan.h"
+#include "core/providers/cuda/cuda_vmm_buffer.h"
 #include "core/providers/cuda/qmoe_session_controller.h"
 #include "contrib_ops/cuda/moe/moe_base.h"
 #include "contrib_ops/cuda/moe/qmoe_offload_plan.h"
@@ -24,6 +25,8 @@ class QMoE;
 struct QMoEResidentLayerSlabView;
 struct QMoEPrefillPassDmaView;
 
+struct QMoEHostBankSignature;
+
 class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
  public:
   explicit QMoEOffload(const OpKernelInfo& info);
@@ -32,8 +35,27 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
               const onnxruntime::moe_offload::MoeExpertSourceDescriptor& desc,
               const onnxruntime::moe_offload::MoeNodeExecutionPlan& plan);
   ~QMoEOffload() override;
+  struct FullResidentNvfp4View {
+    const uint8_t* fc1_w = nullptr;
+    const uint8_t* fc1_s = nullptr;
+    const float* fc1_g = nullptr;
+    const uint8_t* fc2_w = nullptr;
+    const uint8_t* fc2_s = nullptr;
+    const float* fc2_g = nullptr;
+    const int* slot_table_dev = nullptr;
+  };
   Status ComputeInternal(OpKernelContext* context) const override;
   void SyncPrefillSlotTables(cudaStream_t stream = nullptr) const;
+  bool CanRunFullGpuFastPath(int64_t rows) const noexcept;
+  bool TryGetFullResidentNvfp4View(FullResidentNvfp4View* out) const noexcept;
+  bool HasElasticSlab() const noexcept { return vmm_resident_slab_ != nullptr; }
+  Status TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) const noexcept;
+  Status TryRestoreElasticBytes(size_t& out_restored) const noexcept;
+  size_t EvictElasticBytes(size_t min_bytes_to_free) const noexcept;
+  size_t RestoreElasticBytes() const noexcept;
+  size_t CurrentElasticEvictedBytes() const noexcept {
+    return vmm_resident_slab_ ? vmm_resident_slab_->EvictedBytes() : 0;
+  }
   // Stops the process-wide doorbell and shared CPU pool threads unless a backend is alive. Reached through
   // ShutdownQMoEBackgroundServices() in qmoe_background_services.h.
   static void ShutdownBackgroundServices() noexcept;
@@ -41,7 +63,8 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   friend bool TryGetQMoEResidentLayerSlabView(int device_id, int64_t layer_index, int num_experts,
                                               int hidden_size, int inter_size, QMoEResidentLayerSlabView* out_view,
                                               cudaStream_t stream, const uint8_t* fc1_w_id,
-                                              const void* session_scope);
+                                              const void* session_scope,
+                                              const QMoEHostBankSignature* host_sig);
   friend bool TryPrepareQMoEPrefillDmaLayer(
       int device_id, int64_t layer_index, int num_experts, int hidden_size, int inter_size,
       int runner_num_experts, int64_t tile_rows, size_t elem_size,
@@ -156,11 +179,28 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   template <typename ActT, typename ParallelRunner>
   int RunColdExperts(CpuWork& work, int group_calls, const ActT* host_input, int tile_rows, ActT* host_result,
                      int* host_cpu_ids, bool compact, ParallelRunner&& run_parallel,
-                     const char* skip_experts = nullptr) const;
+                     const char* skip_experts = nullptr, bool monotonic_ticket_runner = false) const;
   Status ComputeSharedAsync(OpKernelContext* context, const Tensor* input, const Tensor* router, const Tensor* bias,
                             const Tensor* phase, Tensor* output, int32_t* route_rows, int32_t* route_calls,
                             int32_t* counts, int tile_rows) const;
   void RunAsyncCpu(AsyncTile& tile) const;
+  void LaunchOffloadRouterTopK(const Tensor* router, const Tensor* router_bias_opt,
+                               size_t row_offset, int tile_rows, float* scales, int* indices,
+                               float softmax_min_w, cudaStream_t stream) const;
+  uint8_t* EffectiveResidentSlabPtr() const noexcept;
+  const int* EffectiveSlotTableDev() const noexcept;
+  const InlinedVector<int>& EffectiveExpertSlot() const noexcept;
+  const InlinedVector<int>& EffectiveSlotExpert() const noexcept;
+  const std::array<size_t, 6>& EffectiveResidentBankOffsets() const noexcept;
+  int EffectivePhysicalSlots() const noexcept;
+  int EffectiveMaxPhysicalSlots() const noexcept;
+  int EffectiveResidentSlots() const noexcept;
+  const void* EffectiveResidentFc1BiasPtr() const noexcept;
+  const QMoEOffload* EffectiveScoreOwner() const noexcept;
+  qmoe_shared::FileExpertStore& EffectiveFileExpertStore() const noexcept;
+  bool EffectiveHasBoundedHostCache() const noexcept;
+  bool AllExpertsMappedOnGpu() const noexcept;
+  QMoEHostBankSignature BuildHostBankSignature() const noexcept;
 
   void CopyOrTransposeScaleBankToHost(size_t bank, const uint8_t* src, uint8_t* dst) const noexcept;
   uint8_t* AcquireStagedScaleBuffer(size_t bytes) const;
@@ -298,11 +338,17 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   std::unique_ptr<qmoe::CallbackTiming> callback_timing_;
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> session_controller_;
   std::shared_ptr<SharedLayerCache> owned_layer_cache_;
+  std::shared_ptr<SharedLayerCache> shared_primary_cache_;
   std::unique_ptr<QMoE> prefill_qmoe_;
 
   // Dynamic per-layer GPU expert cache with in-slab spare and dummy slots: P = C + S + D (v3 Section 7.4/7.5 / F3).
   mutable int resident_slots_ = 0;             // C: logical resident capacity (including decode_extension_slots_)
-  int base_resident_slots_ = 0;                // Base static resident capacity from model attributes
+  mutable int base_resident_slots_ = 0;        // Base static resident capacity from model attributes / VMM active slots
+  int core_resident_slots_ = 0;                // Permanent core resident capacity protected from VMM elastic eviction
+  int max_resident_slots_ = 0;                 // Initial admitted resident capacity before VMM elastic eviction
+  int max_physical_slots_ = 0;                 // Initial physical slot capacity reserved in VMM virtual address space
+  mutable int vmm_lent_target_slots_ = 0;      // Saved physical_slots_ when LendResidentSlab temporarily shrinks VMM
+  mutable std::mutex score_mutex_;             // Guards cross-layer follower cold-route / un-staged score updates
   int configured_decode_extension_slots_ = 0;  // Configured extension slots for <= 8k decode
   mutable int decode_extension_slots_ = 0;     // Additional reclaimable decode resident slots from prefill headroom
   int spare_slots_ = 0;                        // S: spare physical slots for promotions
@@ -327,6 +373,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   std::vector<int> ranked_experts_;
   size_t resident_workspace_bytes_ = 0;
   size_t stream_workspace_bytes_ = 0;
+  mutable std::unique_ptr<onnxruntime::cuda::CudaVmmMultiBankBuffer> vmm_resident_slab_;
   mutable ResidentSlab resident_slab_;
   mutable const uint8_t* last_slab_ptr_ = nullptr;
   ResidentSlab slot_table_dev_;

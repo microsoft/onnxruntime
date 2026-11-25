@@ -10,12 +10,23 @@
 #include <memory>
 #include <random>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
+#include <cuda_runtime.h>
+
+#include "contrib_ops/cpu/moe/qmoe_shared_layout.h"
 #include "contrib_ops/cpu/quantization/gguf_quant_tables.h"
+#include "contrib_ops/cuda/moe/moe_packed_cpu.h"
+#include "core/graph/model.h"
+#include "core/graph/node_attr_utils.h"
+#include "core/session/inference_session.h"
 #include "gtest/gtest.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/unittest_util/framework_test_utils.h"
+#include "test/util/include/scoped_env_vars.h"
+#include "test/util/include/test_environment.h"
 
 #if defined(USE_CUDA) && !defined(USE_CUDA_MINIMAL)
 namespace onnxruntime::test {
@@ -1068,6 +1079,560 @@ TEST(MoEPackedRoutingTest, QuantizedPrefill32And64RouteTilesParity) {
       test.AddInput<BFloat16>("router_weights", {rows, experts}, routing.weights);
       test.AddOutput<BFloat16>("output", {rows, hidden}, expected);
       RunMoeCuda(test, 2e-2f, 2e-2f);
+    }
+  }
+}
+
+#if ORT_MOE_PACKED_CPU_X86_64
+TEST(MoEPackedRoutingTest, Avx2SituSmallInputAndNanRegression) {
+  if (!onnxruntime::contrib::qmoe_shared::CpuHasAvx2FmaF16c()) {
+    GTEST_SKIP() << "Requires AVX2 + FMA + F16C";
+  }
+  const float nan_v = std::numeric_limits<float>::quiet_NaN();
+  alignas(32) const float gate_in[8] = {1.0f, -1.0f, 1e-4f, -1e-4f, 0.0f, 0.5f, nan_v, 1.0f};
+  alignas(32) const float up_in[8] = {1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1e-3f, 1.0f, nan_v};
+  alignas(32) float out[8] = {};
+  constexpr float kBeta = 4.0f;
+  constexpr float kLinearBeta = 1e8f;
+  onnxruntime::contrib::cuda::moe_packed_cpu::ApplyFc1ActBf16Avx2(
+      gate_in, up_in, out, 8, /*gu_scale=*/1.0f, /*situ=*/true, kBeta, kLinearBeta);
+
+  auto eval_ref = [](float gd, float ud) -> float {
+    const float gv = BFloat16(gd).ToFloat();
+    const float uv = BFloat16(ud).ToFloat();
+    const float sig = 1.0f / (1.0f + std::exp(-gv));
+    const float g_act = (kBeta * std::tanh(gv / kBeta)) * sig;
+    const float u_act = (kLinearBeta * std::tanh(uv / kLinearBeta));
+    return BFloat16(g_act * u_act).ToFloat();
+  };
+
+  EXPECT_FLOAT_EQ(out[0], 0.71484375f);
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_FLOAT_EQ(out[i], eval_ref(gate_in[i], up_in[i])) << "i=" << i;
+  }
+  EXPECT_TRUE(std::isnan(out[6]));
+  EXPECT_TRUE(std::isnan(out[7]));
+}
+
+TEST(MoEPackedRoutingTest, Q8_0Fc2BatchMatchesSingleTokenUnderExtremeCancellation) {
+  if (!onnxruntime::contrib::qmoe_shared::CpuHasAvx2FmaF16c()) {
+    GTEST_SKIP() << "Requires AVX2 + FMA + F16C";
+  }
+  constexpr int kTypeQ8_0 = 8;
+  constexpr int kK = 32;
+  constexpr size_t kRowBytes = 34;
+  constexpr int kNRows = 4;
+
+  // Unit Q8_0 weights (scale d = 1.0f = 0x3C00, all qs = +1).
+  std::vector<uint8_t> weights(kNRows * kRowBytes, 0);
+  for (int c = 0; c < kNRows; ++c) {
+    uint8_t* blk = weights.data() + c * kRowBytes;
+    blk[0] = 0x00;
+    blk[1] = 0x3C;
+    for (int j = 0; j < 32; ++j) {
+      blk[2 + j] = 1;
+    }
+  }
+
+  // Activations [2^25, -2^25, 1, 0] at lane offsets 0/8/16/24 (all other lanes zero).
+  // Forward accumulation (((0 + 2^25) - 2^25) + 1) + 0 == 1, whereas reverse w3->w0 collapses 1 into -2^25 -> 0.
+  alignas(32) float x0[kK] = {};
+  alignas(32) float x1[kK] = {};
+  alignas(32) float x2[kK] = {};
+  x0[0] = 0x1p25f;
+  x0[8] = -0x1p25f;
+  x0[16] = 1.0f;
+  x0[24] = 0.0f;
+
+  x1[0] = -0x1p25f;
+  x1[8] = 0x1p25f;
+  x1[16] = 0.0f;
+  x1[24] = 2.0f;
+
+  x2[0] = 0x1p25f;
+  x2[8] = -0x1p25f;
+  x2[16] = 3.0f;
+  x2[24] = 0.0f;
+
+  const float* single_ptrs_0[1] = {x0};
+  const float* single_ptrs_1[1] = {x1};
+  const float* single_ptrs_2[1] = {x2};
+  const float* paired_ptrs[2] = {x0, x1};
+  const float* triple_ptrs[3] = {x0, x1, x2};
+
+  float single_0[4] = {}, single_1[4] = {}, single_2[4] = {};
+  float paired[8] = {};
+  float triple[12] = {};
+
+  ASSERT_EQ(onnxruntime::contrib::cuda::moe_packed_cpu::GgufDotRowsBy4Avx2(
+                weights.data(), kRowBytes, kNRows, kTypeQ8_0, kK, single_ptrs_0, 1, single_0, 4),
+            kNRows);
+  ASSERT_EQ(onnxruntime::contrib::cuda::moe_packed_cpu::GgufDotRowsBy4Avx2(
+                weights.data(), kRowBytes, kNRows, kTypeQ8_0, kK, single_ptrs_1, 1, single_1, 4),
+            kNRows);
+  ASSERT_EQ(onnxruntime::contrib::cuda::moe_packed_cpu::GgufDotRowsBy4Avx2(
+                weights.data(), kRowBytes, kNRows, kTypeQ8_0, kK, single_ptrs_2, 1, single_2, 4),
+            kNRows);
+  ASSERT_EQ(onnxruntime::contrib::cuda::moe_packed_cpu::GgufDotRowsBy4Avx2(
+                weights.data(), kRowBytes, kNRows, kTypeQ8_0, kK, paired_ptrs, 2, paired, 4),
+            kNRows);
+  ASSERT_EQ(onnxruntime::contrib::cuda::moe_packed_cpu::GgufDotRowsBy4Avx2(
+                weights.data(), kRowBytes, kNRows, kTypeQ8_0, kK, triple_ptrs, 3, triple, 4),
+            kNRows);
+
+  for (int c = 0; c < kNRows; ++c) {
+    EXPECT_FLOAT_EQ(single_0[c], 1.0f) << "c=" << c;
+    EXPECT_FLOAT_EQ(single_1[c], 2.0f) << "c=" << c;
+    EXPECT_FLOAT_EQ(single_2[c], 3.0f) << "c=" << c;
+    EXPECT_FLOAT_EQ(paired[0 * 4 + c], single_0[c]) << "c=" << c;
+    EXPECT_FLOAT_EQ(paired[1 * 4 + c], single_1[c]) << "c=" << c;
+    EXPECT_FLOAT_EQ(triple[0 * 4 + c], single_0[c]) << "c=" << c;
+    EXPECT_FLOAT_EQ(triple[1 * 4 + c], single_1[c]) << "c=" << c;
+    EXPECT_FLOAT_EQ(triple[2 * 4 + c], single_2[c]) << "c=" << c;
+  }
+}
+#endif
+
+void VerifyBf16SwigluParity(const BFloat16* actual, const std::vector<BFloat16>& expected) {
+  const auto ordered_bits = [](BFloat16 value) {
+    return (value.val & 0x8000) ? 0x8000 - (value.val & 0x7fff) : 0x8000 + value.val;
+  };
+  size_t mismatches = 0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const float got = actual[i].ToFloat();
+    const float exp = expected[i].ToFloat();
+    ASSERT_TRUE(std::isfinite(got)) << "element " << i;
+    const int ulps = std::abs(ordered_bits(actual[i]) - ordered_bits(expected[i]));
+    const float abs_diff = std::abs(got - exp);
+    ASSERT_TRUE(ulps <= 3 || abs_diff <= 2e-3f) << "element " << i << " actual=" << got << " expected=" << exp
+                                                << " ulps=" << ulps;
+    mismatches += (ulps != 0);
+  }
+  EXPECT_LE(mismatches, std::max<size_t>(4, expected.size() / 100));
+}
+
+void RunIqSwigluPrefillCase(int ggml_type, int block_bytes, int rows, int experts, int topk,
+                            bool partial_offload, bool unaligned_weights,
+                            std::vector<BFloat16>& out_actual) {
+  out_actual.clear();
+  constexpr int hidden = 768;       // > 512 => multiple K chunks (512 + 256)
+  constexpr int intermediate = 256;
+  const int gate_row_bytes = (hidden / 256) * block_bytes;
+  const int down_row_bytes = (intermediate / 256) * block_bytes;
+
+  std::mt19937 rng(91000u + static_cast<uint32_t>(ggml_type * 97 + rows * 7));
+  auto fill_bank = [&](int out_rows, int row_bytes) {
+    const float scale_denom = (ggml_type == 23) ? 16777216.f : 1048576.f;
+    std::vector<uint8_t> bank(static_cast<size_t>(experts) * out_rows * row_bytes);
+    for (auto& b : bank) b = static_cast<uint8_t>(rng());
+    for (size_t blk = 0; blk < bank.size(); blk += static_cast<size_t>(block_bytes)) {
+      const MLFloat16 scale(static_cast<float>(128 + (rng() % 512)) / scale_denom);
+      bank[blk + 0] = static_cast<uint8_t>(scale.val);
+      bank[blk + 1] = static_cast<uint8_t>(scale.val >> 8);
+    }
+    return bank;
+  };
+  const auto gate = fill_bank(intermediate, gate_row_bytes);
+  const auto up = fill_bank(intermediate, gate_row_bytes);
+  const auto down = fill_bank(hidden, down_row_bytes);
+
+  std::vector<BFloat16> input(static_cast<size_t>(rows) * hidden);
+  for (auto& v : input) {
+    v = BFloat16(static_cast<float>(static_cast<int>(rng() % 129) - 64) / 64.f);
+  }
+
+  std::vector<float> gate_f(static_cast<size_t>(experts) * intermediate * hidden);
+  std::vector<float> up_f(static_cast<size_t>(experts) * intermediate * hidden);
+  std::vector<float> down_f(static_cast<size_t>(experts) * hidden * intermediate);
+  for (int r = 0; r < experts * intermediate; ++r) {
+    ASSERT_TRUE(contrib::gguf_quant::DequantizeGgufRowCpu(
+        gate.data() + static_cast<size_t>(r) * gate_row_bytes, ggml_type, hidden, gate_f.data() + static_cast<size_t>(r) * hidden));
+    ASSERT_TRUE(contrib::gguf_quant::DequantizeGgufRowCpu(
+        up.data() + static_cast<size_t>(r) * gate_row_bytes, ggml_type, hidden, up_f.data() + static_cast<size_t>(r) * hidden));
+  }
+  for (int r = 0; r < experts * hidden; ++r) {
+    ASSERT_TRUE(contrib::gguf_quant::DequantizeGgufRowCpu(
+        down.data() + static_cast<size_t>(r) * down_row_bytes, ggml_type, intermediate,
+        down_f.data() + static_cast<size_t>(r) * intermediate));
+  }
+  for (auto& v : gate_f) v = BFloat16(v).ToFloat();
+  for (auto& v : up_f) v = BFloat16(v).ToFloat();
+  for (auto& v : down_f) v = BFloat16(v).ToFloat();
+
+  const float s0 = BFloat16(2.0f).ToFloat();
+  const float s1 = BFloat16(1.0f).ToFloat();
+  const float p1 = std::exp(s1 - s0);
+  const float soft_w0 = 1.0f / (1.0f + p1);
+  const float soft_w1 = p1 / (1.0f + p1);
+
+  std::vector<int32_t> indices(static_cast<size_t>(rows) * topk);
+  std::vector<float> weights(static_cast<size_t>(rows) * topk);
+  std::vector<BFloat16> softmax_logits;
+  if (partial_offload) {
+    softmax_logits.assign(static_cast<size_t>(rows) * experts, BFloat16(-64.0f));
+  }
+  for (int row = 0; row < rows; ++row) {
+    for (int rank = 0; rank < topk; ++rank) {
+      const int expert = (row + rank) % experts;
+      indices[row * topk + rank] = expert;
+      if (partial_offload) {
+        softmax_logits[static_cast<size_t>(row) * experts + expert] = BFloat16(rank == 0 ? 2.0f : 1.0f);
+        weights[row * topk + rank] = (rank == 0) ? soft_w0 : soft_w1;
+      } else {
+        weights[row * topk + rank] = BFloat16(rank == 0 ? 0.625f : 0.375f).ToFloat();
+      }
+    }
+  }
+
+  // Compute expert outputs once per unique (row_pattern, expert), or directly per (row, rank).
+  std::vector<BFloat16> expected(static_cast<size_t>(rows) * hidden);
+  std::vector<float> act(intermediate), mixed(hidden);
+  for (int row = 0; row < rows; ++row) {
+    std::fill(mixed.begin(), mixed.end(), 0.f);
+    for (int rank = 0; rank < topk; ++rank) {
+      const int expert = indices[row * topk + rank];
+      const float rw = weights[row * topk + rank];
+      for (int ch = 0; ch < intermediate; ++ch) {
+        const float* gw = gate_f.data() + static_cast<size_t>(expert * intermediate + ch) * hidden;
+        const float* uw = up_f.data() + static_cast<size_t>(expert * intermediate + ch) * hidden;
+        double gsum = 0.0, usum = 0.0;
+        for (int k = 0; k < hidden; ++k) {
+          const double xv = static_cast<double>(input[static_cast<size_t>(row) * hidden + k].ToFloat());
+          gsum += xv * gw[k];
+          usum += xv * uw[k];
+        }
+        const float gv = BFloat16(static_cast<float>(gsum)).ToFloat();
+        const float uv = BFloat16(static_cast<float>(usum)).ToFloat();
+        const float silu = gv / (1.0f + std::exp(-gv));
+        act[ch] = BFloat16(silu * uv).ToFloat();
+      }
+      for (int col = 0; col < hidden; ++col) {
+        const float* dw = down_f.data() + static_cast<size_t>(expert * hidden + col) * intermediate;
+        double dsum = 0.0;
+        for (int k = 0; k < intermediate; ++k) {
+          dsum += static_cast<double>(act[k]) * dw[k];
+        }
+        const float fc2 = BFloat16(static_cast<float>(dsum)).ToFloat();
+        mixed[col] = std::fma(rw, fc2, mixed[col]);
+      }
+    }
+    for (int col = 0; col < hidden; ++col) {
+      expected[static_cast<size_t>(row) * hidden + col] = BFloat16(mixed[col]);
+    }
+  }
+
+  const auto routing = MakeFullRoutingInputs<BFloat16>(rows, experts, topk, indices, weights);
+
+  if (!unaligned_weights) {
+    OpTester test("MoEPacked", 1, kMSDomain);
+    test.AddAttribute("k", static_cast<int64_t>(topk));
+    test.AddAttribute("activation_type", std::string("swiglu"));
+    test.AddAttribute("normalize_routing_weights", int64_t{partial_offload ? 1 : 0});
+    test.AddAttribute("gate_type", static_cast<int64_t>(ggml_type));
+    test.AddAttribute("up_type", static_cast<int64_t>(ggml_type));
+    test.AddAttribute("down_type", static_cast<int64_t>(ggml_type));
+    test.AddInput<BFloat16>("input", {rows, hidden}, input);
+    test.AddInput<BFloat16>("router_probs", {rows, experts}, partial_offload ? softmax_logits : routing.scores);
+    test.AddInput<uint8_t>("gate", {experts, intermediate, gate_row_bytes}, gate, true);
+    test.AddInput<uint8_t>("up", {experts, intermediate, gate_row_bytes}, up, true);
+    test.AddInput<uint8_t>("down", {experts, hidden, down_row_bytes}, down, true);
+    if (!partial_offload) {
+      test.AddInput<BFloat16>("router_weights", {rows, experts}, routing.weights);
+    }
+    test.AddOutput<BFloat16>("output", {rows, hidden}, expected);
+    test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+      ASSERT_EQ(fetches.size(), 1u);
+      const auto actual = fetches[0].Get<Tensor>().DataAsSpan<BFloat16>();
+      ASSERT_EQ(actual.size(), expected.size());
+      VerifyBf16SwigluParity(actual.data(), expected);
+    });
+
+    SessionOptions so;
+    if (partial_offload) {
+      const uint64_t slot_bytes =
+          static_cast<uint64_t>(2 * intermediate * gate_row_bytes + hidden * down_row_bytes);
+      const uint64_t budget_for_half_experts = 4096ULL + static_cast<uint64_t>(experts / 2) * slot_bytes;
+      ASSERT_TRUE(so.config_options.AddConfigEntry("session.moe.offload.mode", "required").IsOK());
+      ASSERT_TRUE(so.config_options.AddConfigEntry("session.moe.offload.placement", "static").IsOK());
+      ASSERT_TRUE(so.config_options
+                      .AddConfigEntry("session.moe.offload.device_expert_bytes",
+                                      std::to_string(budget_for_half_experts).c_str())
+                      .IsOK());
+    }
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCudaExecutionProvider());
+    test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+    ASSERT_FALSE(test.GetFetches().empty());
+    const auto actual = test.GetFetches()[0].Get<Tensor>().DataAsSpan<BFloat16>();
+    out_actual.assign(actual.begin(), actual.end());
+    return;
+  }
+
+  // Unaligned (+1 byte offset) device weight buffers to exercise the fallback decoder path.
+  std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 14}, {kMSDomain, 1}};
+  Model model("moe_packed_unaligned_test", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, DefaultLoggingManager().DefaultLogger());
+  Graph& graph = model.MainGraph();
+
+  ONNX_NAMESPACE::TypeProto bf16_t, u8_t;
+  bf16_t.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+  u8_t.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+
+  std::vector<NodeArg*> in_args = {
+      &graph.GetOrCreateNodeArg("input", &bf16_t),
+      &graph.GetOrCreateNodeArg("router_probs", &bf16_t),
+      &graph.GetOrCreateNodeArg("gate", &u8_t),
+      &graph.GetOrCreateNodeArg("up", &u8_t),
+      &graph.GetOrCreateNodeArg("down", &u8_t),
+      &graph.GetOrCreateNodeArg("router_weights", &bf16_t),
+  };
+  std::vector<NodeArg*> out_args = {&graph.GetOrCreateNodeArg("output", &bf16_t)};
+  NodeAttributes attrs = {
+      {"k", utils::MakeAttribute("k", static_cast<int64_t>(topk))},
+      {"activation_type", utils::MakeAttribute("activation_type", std::string("swiglu"))},
+      {"normalize_routing_weights", utils::MakeAttribute("normalize_routing_weights", int64_t{0})},
+      {"gate_type", utils::MakeAttribute("gate_type", static_cast<int64_t>(ggml_type))},
+      {"up_type", utils::MakeAttribute("up_type", static_cast<int64_t>(ggml_type))},
+      {"down_type", utils::MakeAttribute("down_type", static_cast<int64_t>(ggml_type))},
+  };
+  graph.AddNode("moe", "MoEPacked", "", in_args, out_args, &attrs, kMSDomain);
+  ASSERT_TRUE(graph.Resolve().IsOK());
+
+  std::string serialized;
+  model.ToProto().SerializeToString(&serialized);
+  SessionOptions so;
+  InferenceSession session(so, GetEnvironment());
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  ASSERT_NE(cuda_ep, nullptr);
+  IExecutionProvider* ep_ptr = cuda_ep.get();
+  ASSERT_TRUE(session.RegisterExecutionProvider(std::move(cuda_ep)).IsOK());
+  const OrtMemoryInfo* gpu_mem_ptr = nullptr;
+  for (const auto& alloc : ep_ptr->CreatePreferredAllocators()) {
+    if (alloc->Info().device.Type() == OrtDevice::GPU && alloc->Info().mem_type == OrtMemTypeDefault) {
+      gpu_mem_ptr = &alloc->Info();
+      break;
+    }
+  }
+  ASSERT_NE(gpu_mem_ptr, nullptr);
+  const OrtMemoryInfo cuda_mem = *gpu_mem_ptr;
+  ASSERT_TRUE(session.Load(serialized.data(), static_cast<int>(serialized.size())).IsOK());
+  ASSERT_TRUE(session.Initialize().IsOK());
+
+  struct CudaBuffer {
+    uint8_t* ptr = nullptr;
+    ~CudaBuffer() {
+      if (ptr) cudaFree(ptr);
+    }
+  };
+  auto make_unaligned_u8 = [&](const std::vector<uint8_t>& host_vec, const TensorShape& shape, CudaBuffer& buf) {
+    ORT_ENFORCE(cudaMalloc(reinterpret_cast<void**>(&buf.ptr), host_vec.size() + 16) == cudaSuccess);
+    ORT_ENFORCE(cudaMemcpy(buf.ptr + 1, host_vec.data(), host_vec.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    OrtValue val;
+    Tensor::InitOrtValue(DataTypeImpl::GetType<uint8_t>(), shape, buf.ptr + 1, cuda_mem, val);
+    return val;
+  };
+  auto make_cpu_bf16 = [&](std::vector<BFloat16>& vec, const TensorShape& shape) {
+    auto cpu_alloc = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+    OrtValue val;
+    Tensor::InitOrtValue(DataTypeImpl::GetType<BFloat16>(), shape, vec.data(), cpu_alloc->Info(), val);
+    return val;
+  };
+
+  CudaBuffer gate_buf, up_buf, down_buf;
+  auto probs_copy = routing.scores;
+  auto weights_copy = routing.weights;
+  NameMLValMap feeds{
+      {"input", make_cpu_bf16(input, {rows, hidden})},
+      {"router_probs", make_cpu_bf16(probs_copy, {rows, experts})},
+      {"gate", make_unaligned_u8(gate, {experts, intermediate, gate_row_bytes}, gate_buf)},
+      {"up", make_unaligned_u8(up, {experts, intermediate, gate_row_bytes}, up_buf)},
+      {"down", make_unaligned_u8(down, {experts, hidden, down_row_bytes}, down_buf)},
+      {"router_weights", make_cpu_bf16(weights_copy, {rows, experts})},
+  };
+  const std::vector<std::string> output_names = {"output"};
+  std::vector<OrtValue> fetches;
+  ASSERT_TRUE(session.Run(RunOptions{}, feeds, output_names, &fetches).IsOK());
+  ASSERT_EQ(fetches.size(), 1u);
+  const auto actual = fetches[0].Get<Tensor>().DataAsSpan<BFloat16>();
+  ASSERT_EQ(actual.size(), expected.size());
+  VerifyBf16SwigluParity(actual.data(), expected);
+  out_actual.assign(actual.begin(), actual.end());
+}
+
+TEST(MoEPackedRoutingTest, AlignedAndUnalignedIqPrefillDecodersMatchCpuReference) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "Requires CUDA SM80+";
+  struct IqCase {
+    int ggml_type;
+    int block_bytes;
+    const char* name;
+  };
+  const IqCase formats[] = {
+      {18, 98, "IQ3_XXS"},
+      {23, 136, "IQ4_XS"},
+      {22, 82, "IQ2_S"},
+  };
+  for (const auto& fmt : formats) {
+    SCOPED_TRACE(fmt.name);
+    // All-GPU prefill (>128 routes: 73 * 2 = 146 routes => 73 routes/expert = full 64-route tile + partial 9-route tile),
+    // exercising both aligned fast-path decoder and +1-byte unaligned fallback across multiple K chunks (hidden = 768).
+    std::vector<BFloat16> aligned_out, unaligned_out, offload_out;
+    RunIqSwigluPrefillCase(fmt.ggml_type, fmt.block_bytes, /*rows=*/73, /*experts=*/2,
+                           /*topk=*/2, /*partial_offload=*/false, /*unaligned_weights=*/false, aligned_out);
+    RunIqSwigluPrefillCase(fmt.ggml_type, fmt.block_bytes, /*rows=*/73, /*experts=*/2,
+                           /*topk=*/2, /*partial_offload=*/false, /*unaligned_weights=*/true, unaligned_out);
+    ASSERT_EQ(aligned_out.size(), unaligned_out.size());
+    ASSERT_FALSE(aligned_out.empty());
+    for (size_t i = 0; i < aligned_out.size(); ++i) {
+      ASSERT_EQ(aligned_out[i].val, unaligned_out[i].val) << "aligned vs unaligned mismatch at " << i;
+    }
+
+    // Partially resident LaunchMoEPackedGroupTilesCuda (>=2048 routes: 1040 * 2 = 2080 routes across 8 experts =>
+    // 260 = 4 * 64 + 4 routes/expert, 4 resident + 4 cold streaming experts).
+    RunIqSwigluPrefillCase(fmt.ggml_type, fmt.block_bytes, /*rows=*/1040, /*experts=*/8,
+                           /*topk=*/2, /*partial_offload=*/true, /*unaligned_weights=*/false, offload_out);
+    ASSERT_FALSE(offload_out.empty());
+  }
+}
+
+TEST(MoEPackedRoutingTest, AsyncWavePrefillDemandFilteredStagingAndExactHitCounters) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "Requires CUDA SM80+";
+  constexpr int kRows = 1040;
+  constexpr int kExperts = 8;
+  constexpr int kTopK = 2;
+  constexpr int kHidden = 256;
+  constexpr int kInter = 256;
+  constexpr int kGgmlType = 23;     // IQ4_XS
+  constexpr int kBlockBytes = 136;
+
+  std::mt19937 rng(77123u);
+  auto fill_bank = [&](int out_rows) {
+    std::vector<uint8_t> bank(static_cast<size_t>(kExperts) * out_rows * kBlockBytes);
+    for (auto& b : bank) b = static_cast<uint8_t>(rng());
+    for (size_t blk = 0; blk < bank.size(); blk += kBlockBytes) {
+      const MLFloat16 scale(static_cast<float>(128 + (rng() % 512)) / 16777216.f);
+      bank[blk + 0] = static_cast<uint8_t>(scale.val);
+      bank[blk + 1] = static_cast<uint8_t>(scale.val >> 8);
+    }
+    return bank;
+  };
+  const auto gate = fill_bank(kInter);
+  const auto up = fill_bank(kInter);
+  const auto down = fill_bank(kHidden);
+
+  std::vector<BFloat16> input(static_cast<size_t>(kRows) * kHidden);
+  for (auto& v : input) v = BFloat16(static_cast<float>(static_cast<int>(rng() % 129) - 64) / 64.f);
+
+  std::vector<float> gate_f(static_cast<size_t>(kExperts) * kInter * kHidden);
+  std::vector<float> up_f(static_cast<size_t>(kExperts) * kInter * kHidden);
+  std::vector<float> down_f(static_cast<size_t>(kExperts) * kHidden * kInter);
+  for (int r = 0; r < kExperts * kInter; ++r) {
+    ASSERT_TRUE(contrib::gguf_quant::DequantizeGgufRowCpu(
+        gate.data() + static_cast<size_t>(r) * kBlockBytes, kGgmlType, kHidden, gate_f.data() + static_cast<size_t>(r) * kHidden));
+    ASSERT_TRUE(contrib::gguf_quant::DequantizeGgufRowCpu(
+        up.data() + static_cast<size_t>(r) * kBlockBytes, kGgmlType, kHidden, up_f.data() + static_cast<size_t>(r) * kHidden));
+  }
+  for (int r = 0; r < kExperts * kHidden; ++r) {
+    ASSERT_TRUE(contrib::gguf_quant::DequantizeGgufRowCpu(
+        down.data() + static_cast<size_t>(r) * kBlockBytes, kGgmlType, kInter, down_f.data() + static_cast<size_t>(r) * kInter));
+  }
+  for (auto& v : gate_f) v = BFloat16(v).ToFloat();
+  for (auto& v : up_f) v = BFloat16(v).ToFloat();
+  for (auto& v : down_f) v = BFloat16(v).ToFloat();
+
+  const float s0 = BFloat16(2.0f).ToFloat();
+  const float s1 = BFloat16(1.0f).ToFloat();
+  const float p1 = std::exp(s1 - s0);
+  const float w0 = 1.0f / (1.0f + p1);
+  const float w1 = p1 / (1.0f + p1);
+
+  ScopedEnvironmentVariables scoped_env{EnvVarMap{{"ORT_QMOE_SHARED_RESIDENT_LOG", "1"}}};
+
+  // Admit exactly 4 of 8 experts (experts 0..3 resident; experts 4..7 cold).
+  for (bool route_cold_only : {false, true}) {
+    SCOPED_TRACE(route_cold_only ? "cold_only" : "resident_only");
+    std::vector<BFloat16> logits(static_cast<size_t>(kRows) * kExperts, BFloat16(-64.0f));
+    std::vector<BFloat16> expected(static_cast<size_t>(kRows) * kHidden);
+    std::vector<float> act(kInter), mixed(kHidden);
+
+    for (int row = 0; row < kRows; ++row) {
+      std::fill(mixed.begin(), mixed.end(), 0.f);
+      for (int rank = 0; rank < kTopK; ++rank) {
+        const int expert = route_cold_only ? (4 + rank) : rank;
+        logits[static_cast<size_t>(row) * kExperts + expert] = BFloat16(rank == 0 ? 2.0f : 1.0f);
+        const float rw = (rank == 0) ? w0 : w1;
+        for (int ch = 0; ch < kInter; ++ch) {
+          const float* gw = gate_f.data() + static_cast<size_t>(expert * kInter + ch) * kHidden;
+          const float* uw = up_f.data() + static_cast<size_t>(expert * kInter + ch) * kHidden;
+          double gsum = 0.0, usum = 0.0;
+          for (int k = 0; k < kHidden; ++k) {
+            const double xv = static_cast<double>(input[static_cast<size_t>(row) * kHidden + k].ToFloat());
+            gsum += xv * gw[k];
+            usum += xv * uw[k];
+          }
+          const float gv = BFloat16(static_cast<float>(gsum)).ToFloat();
+          const float uv = BFloat16(static_cast<float>(usum)).ToFloat();
+          act[ch] = BFloat16((gv / (1.0f + std::exp(-gv))) * uv).ToFloat();
+        }
+        for (int col = 0; col < kHidden; ++col) {
+          const float* dw = down_f.data() + static_cast<size_t>(expert * kHidden + col) * kInter;
+          double dsum = 0.0;
+          for (int k = 0; k < kInter; ++k) dsum += static_cast<double>(act[k]) * dw[k];
+          mixed[col] = std::fma(rw, BFloat16(static_cast<float>(dsum)).ToFloat(), mixed[col]);
+        }
+      }
+      for (int col = 0; col < kHidden; ++col) {
+        expected[static_cast<size_t>(row) * kHidden + col] = BFloat16(mixed[col]);
+      }
+    }
+
+    testing::internal::CaptureStderr();
+    {
+      OpTester test("MoEPacked", 1, kMSDomain);
+      test.AddAttribute("k", int64_t{kTopK});
+      test.AddAttribute("activation_type", std::string("swiglu"));
+      test.AddAttribute("normalize_routing_weights", int64_t{1});
+      test.AddAttribute("gate_type", int64_t{kGgmlType});
+      test.AddAttribute("up_type", int64_t{kGgmlType});
+      test.AddAttribute("down_type", int64_t{kGgmlType});
+      test.AddInput<BFloat16>("input", {kRows, kHidden}, input);
+      test.AddInput<BFloat16>("router_probs", {kRows, kExperts}, logits);
+      test.AddInput<uint8_t>("gate", {kExperts, kInter, kBlockBytes}, gate, true);
+      test.AddInput<uint8_t>("up", {kExperts, kInter, kBlockBytes}, up, true);
+      test.AddInput<uint8_t>("down", {kExperts, kHidden, kBlockBytes}, down, true);
+      test.AddOutput<BFloat16>("output", {kRows, kHidden}, expected);
+      test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+        ASSERT_EQ(fetches.size(), 1u);
+        const auto actual = fetches[0].Get<Tensor>().DataAsSpan<BFloat16>();
+        ASSERT_EQ(actual.size(), expected.size());
+        VerifyBf16SwigluParity(actual.data(), expected);
+      });
+
+      SessionOptions so;
+      const uint64_t slot_bytes = static_cast<uint64_t>(3 * kInter * kBlockBytes);
+      const uint64_t budget_for_four_experts = 4096ULL + 4ULL * slot_bytes;
+      ASSERT_TRUE(so.config_options.AddConfigEntry("session.moe.offload.mode", "required").IsOK());
+      ASSERT_TRUE(so.config_options.AddConfigEntry("session.moe.offload.placement", "static").IsOK());
+      ASSERT_TRUE(so.config_options
+                      .AddConfigEntry("session.moe.offload.device_expert_bytes",
+                                      std::to_string(budget_for_four_experts).c_str())
+                      .IsOK());
+      std::vector<std::unique_ptr<IExecutionProvider>> providers;
+      providers.push_back(DefaultCudaExecutionProvider());
+      test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+      ASSERT_FALSE(test.GetFetches().empty());
+    }
+    const std::string log = testing::internal::GetCapturedStderr();
+    if (!route_cold_only) {
+      // [21.2] & [21.3]: 2080 routes all hitting resident experts must stage 0 cold experts, 0 waves, and record 100% hits.
+      EXPECT_NE(log.find("resident_phase layer=0 phase=0 hit_routes=2080 routes=2080"), std::string::npos) << log;
+      EXPECT_NE(log.find("QMoEOffload stream layer=0 tiles=1 experts=0 routes=0 cpu_routes=0 waves=0"), std::string::npos)
+          << log;
+    } else {
+      // [21.2] & [21.3]: 2080 routes hitting only 2 of 4 cold experts must stage only 2 cold experts (not all 4)
+      // and record 0 resident hits (not a 50% uniform estimate) + 2080 stream routes.
+      EXPECT_NE(log.find("resident_phase layer=0 phase=0 hit_routes=0 routes=2080"), std::string::npos) << log;
+      EXPECT_NE(log.find("QMoEOffload stream layer=0 tiles=1 experts=2 routes=2080 cpu_routes=0 waves=1"), std::string::npos)
+          << log;
     }
   }
 }

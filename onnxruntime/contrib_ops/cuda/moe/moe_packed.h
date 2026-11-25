@@ -69,14 +69,25 @@ struct MoEPackedParams {
   float routing_epsilon{0.0f};
   bool bf16_tc_supported{false};
   bool relu_squared{false};
+  bool situ_activation{false};
+  float situ_beta{4.0f};
+  float situ_linear_beta{25.0f};
+  bool sigmoid_routing{false};
   bool router_is_float{false};
   const void* router_weights{nullptr};
+  const float* router_bias{nullptr};
+  const float* gate_up_scales{nullptr};
+  const float* down_scales{nullptr};
+  const int* expert_to_slot{nullptr};
+  int physical_slots{0};
   int gate_type{0};
   int up_type{0};
   int down_type{0};
   int64_t gate_row_bytes{0};
   int64_t up_row_bytes{0};
   int64_t down_row_bytes{0};
+  int64_t gate_exp_stride_bytes{0};
+  int64_t up_exp_stride_bytes{0};
   int native_slots{0};
   const MoEPackedSlotWeights* borrowed_weights{nullptr};
 };
@@ -150,6 +161,43 @@ Status LaunchMoEPackedSoftmaxTopKCuda(
     int num_experts,
     int k,
     bool normalize_scales);
+
+Status LaunchMoEPackedRoutingCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* router_probs,
+    const MoEPackedParams& params,
+    float* topk_scales,
+    int* topk_indices);
+
+struct MoEPackedWaveExperts {
+  int32_t ids[32];
+};
+
+Status LaunchMoEPackedBuildResidentTilesCuda(
+    cudaStream_t stream,
+    int tile_cap,
+    const int* d_topk_indices,
+    const int* d_expert_to_slot,
+    int active_physical_slots,
+    int total_routes,
+    int num_experts,
+    int* d_sorted_routes,
+    MoEPackedTile* d_tiles,
+    int* d_num_tiles,
+    int* d_exp_counts = nullptr);
+
+Status LaunchMoEPackedBuildWaveTilesCuda(
+    cudaStream_t stream,
+    int tile_cap,
+    const int* d_topk_indices,
+    const MoEPackedWaveExperts& wave_experts,
+    int w_cnt,
+    int total_routes,
+    int num_experts,
+    int* d_sorted_routes,
+    MoEPackedTile* d_tiles,
+    int* d_num_tiles);
 
 Status LaunchMoEPackedGroupTilesCuda(
     cudaStream_t stream,
@@ -225,6 +273,12 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   }
   Status InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeOffloadSessionPolicy& policy,
                                 const onnxruntime::moe_offload::MoeNodeExecutionPlan& plan) override;
+  bool HasElasticSlab() const noexcept override;
+  Status TryEvictElasticBytes(size_t target_bytes_to_free, size_t& out_freed) noexcept override;
+  Status TryRestoreElasticBytes(size_t& out_restored) noexcept override;
+  size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept override;
+  size_t RestoreElasticBytes() noexcept override;
+  size_t CurrentElasticEvictedBytes() const noexcept override;
 
  private:
   int64_t k_{1};
@@ -232,6 +286,9 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   float routed_scaling_factor_{1.0f};
   float routing_epsilon_{0.0f};
   std::string activation_type_;
+  std::string routing_type_;
+  float situ_beta_{4.0f};
+  float situ_linear_beta_{25.0f};
   int64_t gate_type_{-1};
   int64_t up_type_{-1};
   int64_t down_type_{-1};

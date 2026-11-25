@@ -270,6 +270,11 @@ inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nu
   if (out_l3_domains) *out_l3_domains = static_cast<int>(l3_masks.size());
 
   // Discover physical cores (RelationProcessorCore) and separate primary hardware threads from SMT siblings.
+  struct CoreCandidate {
+    int bit;
+    BYTE efficiency_class;
+  };
+  std::vector<std::vector<CoreCandidate>> domain_primary_raw(l3_masks.size());
   std::vector<std::vector<int>> domain_primary(l3_masks.size());
   std::vector<std::vector<int>> domain_siblings(l3_masks.size());
   DWORD core_bytes = 0;
@@ -293,11 +298,12 @@ inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nu
                 break;
               }
             }
+            const BYTE eff = info->Processor.EfficiencyClass;
             bool first = true;
             for (int bit = 0; bit < static_cast<int>(sizeof(KAFFINITY) * 8); ++bit) {
               if ((mask & (KAFFINITY{1} << bit)) != 0) {
                 if (first) {
-                  domain_primary[dom].push_back(bit);
+                  domain_primary_raw[dom].push_back({bit, eff});
                   first = false;
                 } else {
                   domain_siblings[dom].push_back(bit);
@@ -311,9 +317,22 @@ inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nu
     }
   }
 
-  // Rotate domain 0 so physical core 0 (typically used by the main/UI/WaitCycle thread) is assigned last among primary cores.
-  if (!domain_primary.empty() && domain_primary[0].size() > 1) {
-    std::rotate(domain_primary[0].begin(), domain_primary[0].begin() + 1, domain_primary[0].end());
+  // Reserve physical core 0 of domain 0 (used by the main CUDA/WaitCycle thread) for last among primary cores,
+  // and place higher EfficiencyClass cores (Intel P-cores) ahead of lower EfficiencyClass cores (E-cores).
+  for (size_t d = 0; d < domain_primary_raw.size(); ++d) {
+    auto& raw = domain_primary_raw[d];
+    const bool has_reserved_core0 = (d == 0 && raw.size() > 1);
+    CoreCandidate reserved_core0{};
+    if (has_reserved_core0) {
+      reserved_core0 = raw.front();
+      raw.erase(raw.begin());
+    }
+    std::stable_sort(raw.begin(), raw.end(), [](const CoreCandidate& a, const CoreCandidate& b) {
+      return a.efficiency_class > b.efficiency_class;
+    });
+    domain_primary[d].reserve(raw.size() + (has_reserved_core0 ? 1u : 0u));
+    for (const auto& c : raw) domain_primary[d].push_back(c.bit);
+    if (has_reserved_core0) domain_primary[d].push_back(reserved_core0.bit);
   }
 
   std::vector<int> order;

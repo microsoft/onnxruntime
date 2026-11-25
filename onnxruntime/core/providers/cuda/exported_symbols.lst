@@ -1,3 +1,5 @@
 _GetProvider
 _CreateEpFactories
 _ReleaseEpFactory
+_OrtCudaMoeSetDeviceElasticReclaimBytes
+_OrtCudaMoeTrySetDeviceElasticReclaimBytes

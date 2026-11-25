@@ -659,6 +659,101 @@ __device__ __forceinline__ void DecodeIq4NlPair64AlignedBf16x2(
   out1 = PackIq4NlWordsToBf16x2(q1_0, q1_1, shift, d1);
 }
 
+// Register-only lookup of kvalues_fp4[n & 0xF] * 0.5f via hardware prmt.b32 (__byte_perm).
+__device__ __forceinline__ float Nvfp4ScaleFloatDev(uint8_t scale) {
+  return (scale == 127u)
+             ? 0.0f
+             : __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(scale), __NV_E4M3)));
+}
+
+__device__ __forceinline__ float Nvfp4DoubleMagSignedDev(uint32_t n4) {
+  const uint32_t mag = __byte_perm(0x03020100u, 0x0c080604u, n4 & 7u) & 0xFFu;
+  const int smag = (n4 & 8u) ? -static_cast<int>(mag) : static_cast<int>(mag);
+  return static_cast<float>(smag);
+}
+
+__device__ __forceinline__ void DecodeFp4Word4ToBf16x2Pair(
+    uint32_t q, int shift, __half2 sc_h2, uint32_t& bf_lo, uint32_t& bf_hi) {
+  const uint32_t u = (q >> shift) & 0x0F0F0F0Fu;
+  const uint32_t t01_23 = (u | (u >> 4)) & 0x00FF00FFu;
+  const uint32_t nib4 = t01_23 | (t01_23 >> 8);
+  const uint32_t mag_sel = nib4 & 0x7777u;
+  const uint32_t sgn_sel = (nib4 >> 3) & 0x1111u;
+  const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, mag_sel) | __byte_perm(0x00008000u, 0u, sgn_sel);
+  const uint32_t h01_bits = __byte_perm(hb, 0u, 0x1404u);
+  const uint32_t h23_bits = __byte_perm(hb, 0u, 0x3424u);
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+  const __half2 p01 = __hmul2(*reinterpret_cast<const __half2*>(&h01_bits), sc_h2);
+  const __half2 p23 = __hmul2(*reinterpret_cast<const __half2*>(&h23_bits), sc_h2);
+  const float2 f01 = __half22float2(p01);
+  const float2 f23 = __half22float2(p23);
+  *reinterpret_cast<__nv_bfloat162*>(&bf_lo) = __floats2bfloat162_rn(f01.x, f01.y);
+  *reinterpret_cast<__nv_bfloat162*>(&bf_hi) = __floats2bfloat162_rn(f23.x, f23.y);
+#else
+  const float2 s01 = __half22float2(sc_h2);
+  const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&h01_bits));
+  const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&h23_bits));
+  *reinterpret_cast<__nv_bfloat162*>(&bf_lo) = __floats2bfloat162_rn(v01.x * s01.x, v01.y * s01.y);
+  *reinterpret_cast<__nv_bfloat162*>(&bf_hi) = __floats2bfloat162_rn(v23.x * s01.x, v23.y * s01.y);
+#endif
+}
+
+__device__ __forceinline__ __half2 Nvfp4ScaleHalf2Dev(uint8_t scale) {
+  if (scale == 127u) return __float2half2_rn(0.0f);
+  const __half h = __half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(scale), __NV_E4M3));
+  return __half2half2(h);
+}
+
+// Fast 64-weight (36-byte, 4-byte aligned when row_ptr & 3 == 0) NVFP4 unpack for Tensor-Core MMA.
+__device__ __forceinline__ void DecodeNvfp4Pair64AlignedBf16x2(
+    const uint8_t* blk_ptr, int t, uint4& out0, uint4& out1) {
+  const auto* p32 = reinterpret_cast<const uint32_t*>(blk_ptr);
+  const uint32_t sc4 = __ldg(p32);
+  const int g0 = t >> 1;
+  const int g1 = 2 + g0;
+  const int shift = (t & 1) * 4;
+  const __half2 sc0 = Nvfp4ScaleHalf2Dev(static_cast<uint8_t>((sc4 >> (8 * g0)) & 0xFFu));
+  const __half2 sc1 = Nvfp4ScaleHalf2Dev(static_cast<uint8_t>((sc4 >> (8 * g1)) & 0xFFu));
+  const uint32_t q0_0 = __ldg(p32 + 1 + g0 * 2);
+  const uint32_t q0_1 = __ldg(p32 + 2 + g0 * 2);
+  const uint32_t q1_0 = __ldg(p32 + 1 + g1 * 2);
+  const uint32_t q1_1 = __ldg(p32 + 2 + g1 * 2);
+  DecodeFp4Word4ToBf16x2Pair(q0_0, shift, sc0, out0.x, out0.y);
+  DecodeFp4Word4ToBf16x2Pair(q0_1, shift, sc0, out0.z, out0.w);
+  DecodeFp4Word4ToBf16x2Pair(q1_0, shift, sc1, out1.x, out1.y);
+  DecodeFp4Word4ToBf16x2Pair(q1_1, shift, sc1, out1.z, out1.w);
+}
+
+// Decodes 2 contiguous 34-byte Q8_0 blocks (68 bytes = 17 uint32_t words, 4-byte aligned!) for lane `t` in 0..3
+// into two BF16x8 (`uint4`) MMA fragments (`out0` for block 0, `out1` for block 1) with zero 16-bit split loads.
+__device__ __forceinline__ void DecodeQ8_0Pair64AlignedBf16x2(
+    const uint8_t* pair_ptr, int t, uint4& out0, uint4& out1) {
+  const uint32_t* p32 = reinterpret_cast<const uint32_t*>(pair_ptr);
+  const uint32_t head0 = __ldg(p32);
+  const float d0 = Fp16ToFloatDev(static_cast<uint16_t>(head0 & 0xFFFFu));
+  const uint32_t w0 = (t == 0) ? head0 : __ldg(p32 + 2 * t);
+  const uint32_t w1 = __ldg(p32 + 2 * t + 1);
+  const uint32_t w2 = __ldg(p32 + 2 * t + 2);
+  const uint32_t q0_0 = __funnelshift_r(w0, w1, 16);
+  const uint32_t q0_1 = __funnelshift_r(w1, w2, 16);
+
+  const uint32_t mid8 = (t == 3) ? w2 : __ldg(p32 + 8);
+  const float d1 = Fp16ToFloatDev(static_cast<uint16_t>(mid8 >> 16));
+  const uint32_t q1_0 = __ldg(p32 + 9 + 2 * t);
+  const uint32_t q1_1 = __ldg(p32 + 10 + 2 * t);
+
+  float v0[8], v1[8];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    v0[j] = d0 * static_cast<float>(static_cast<int8_t>((q0_0 >> (8 * j)) & 0xFFu));
+    v0[j + 4] = d0 * static_cast<float>(static_cast<int8_t>((q0_1 >> (8 * j)) & 0xFFu));
+    v1[j] = d1 * static_cast<float>(static_cast<int8_t>((q1_0 >> (8 * j)) & 0xFFu));
+    v1[j + 4] = d1 * static_cast<float>(static_cast<int8_t>((q1_1 >> (8 * j)) & 0xFFu));
+  }
+  out0 = PackFloat8ToBf16x2(v0);
+  out1 = PackFloat8ToBf16x2(v1);
+}
+
 // Decodes 8 contiguous elements [sb32_idx * 32 + l * 8 .. + 7] (where l in 0..3) of a GGUF weight row.
 template <int kCompileType>
 __device__ __forceinline__ void DecodeGgufSubBlock8Impl(
@@ -689,13 +784,15 @@ __device__ __forceinline__ void DecodeGgufSubBlock8Impl(
     const uint8_t* blk = row_ptr + static_cast<int64_t>(sb32_idx >> 1) * 36;
     const int group = 2 * (sb32_idx & 1) + (l >> 1);
     const uint8_t scale = __ldg(blk + group);
-    // The packed-format contract requires bit 7 clear; 0x7f is the zero sentinel.
-    const float d = scale == 127 ? 0.0f : __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(scale), __NV_E4M3)));
+    const float dh = 0.5f * Nvfp4ScaleFloatDev(scale);
     const uint8_t* codes = blk + 4 + group * 8;
+    const uint32_t q0 = ReadU32Dev(codes);
+    const uint32_t q1 = ReadU32Dev(codes + 4);
+    const int shift = (l & 1) * 4;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int code = (__ldg(codes + j) >> (4 * (l & 1))) & 15;
-      out[j] = d * (0.5f * static_cast<float>(kvalues_fp4[code]));
+    for (int j = 0; j < 4; ++j) {
+      out[j] = dh * Nvfp4DoubleMagSignedDev(q0 >> (8 * j + shift));
+      out[j + 4] = dh * Nvfp4DoubleMagSignedDev(q1 >> (8 * j + shift));
     }
   } else if constexpr (kCompileType == kGgmlTypeQ4_0) {
     const uint8_t* blk = row_ptr + static_cast<int64_t>(sb32_idx) * 18;
@@ -764,6 +861,27 @@ __device__ __forceinline__ void DecodeGgufSubBlock8Impl(
     for (int j = 0; j < 4; ++j) {
       out[j] = dl * Iq4NlValueDev(q0 >> (8 * j + shift));
       out[j + 4] = dl * Iq4NlValueDev(q1 >> (8 * j + shift));
+    }
+  } else if constexpr (kCompileType == kGgmlTypeQ4_K) {
+    const int sb256 = sb32_idx >> 3;
+    const int ib = sb32_idx & 7;
+    const int off = l * 8;
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(sb256) * 144;
+    const float dall = Fp16ToFloatDev(ReadU16Dev(blk));
+    const float dmin = Fp16ToFloatDev(ReadU16Dev(blk + 2));
+    uint8_t sc, m;
+    GetScaleMinK4Dev(ib, blk + 4, sc, m);
+    const float d_sub = dall * static_cast<float>(sc);
+    const float m_sub = dmin * static_cast<float>(m);
+    const uint32_t ql0 = ReadU32Dev(blk + 16 + (ib >> 1) * 32 + off);
+    const uint32_t ql1 = ReadU32Dev(blk + 20 + (ib >> 1) * 32 + off);
+    const int shift = (ib & 1) * 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int q0 = static_cast<int>((ql0 >> (8 * j + shift)) & 0xFu);
+      const int q1 = static_cast<int>((ql1 >> (8 * j + shift)) & 0xFu);
+      out[j] = d_sub * static_cast<float>(q0) - m_sub;
+      out[j + 4] = d_sub * static_cast<float>(q1) - m_sub;
     }
   } else if constexpr (kCompileType == kGgmlTypeQ5_K) {
     const int sb256 = sb32_idx >> 3;
@@ -880,6 +998,64 @@ __device__ __forceinline__ void DecodeGgufSubBlock8Impl(
       out[j + 4] = db * U8ByteToFloatDev(g2, j) *
                    ((signs & (1u << (j + 4))) ? -1.0f : 1.0f);
     }
+  } else if constexpr (kCompileType == kGgmlTypeQ3_K) {
+    const int sb256 = sb32_idx >> 3;
+    const int ib = sb32_idx & 7;
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(sb256) * 110;
+    const float d_all = Fp16ToFloatDev(ReadU16Dev(blk + 108));
+    const int is = 2 * ib + (l >> 1);
+    const uint8_t* sc12 = blk + 96;
+    const int us_lo = (is < 8) ? (__ldg(sc12 + is) & 0xF) : (__ldg(sc12 + is - 8) >> 4);
+    const int us_hi = (__ldg(sc12 + 8 + (is & 3)) >> (2 * (is >> 2))) & 3;
+    const float dl = d_all * static_cast<float>((us_lo | (us_hi << 4)) - 32);
+    const int half128 = ib >> 2;
+    const int shift = 2 * (ib & 3);
+    const uint32_t m_bit = 1u << ib;
+    const uint32_t hm0 = ReadU32Unaligned2BDev(blk + 8 * l);
+    const uint32_t hm1 = ReadU32Unaligned2BDev(blk + 8 * l + 4);
+    const uint32_t q0 = ReadU32Unaligned2BDev(blk + 32 + half128 * 32 + 8 * l);
+    const uint32_t q1 = ReadU32Unaligned2BDev(blk + 32 + half128 * 32 + 8 * l + 4);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int v0 = static_cast<int>((q0 >> (8 * j + shift)) & 3u) - (((hm0 >> (8 * j)) & m_bit) ? 0 : 4);
+      const int v1 = static_cast<int>((q1 >> (8 * j + shift)) & 3u) - (((hm1 >> (8 * j)) & m_bit) ? 0 : 4);
+      out[j] = dl * static_cast<float>(v0);
+      out[j + 4] = dl * static_cast<float>(v1);
+    }
+  } else if constexpr (kCompileType == kGgmlTypeIQ3_S) {
+    const int sb256 = sb32_idx >> 3;
+    const int ib = sb32_idx & 7;
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(sb256) * 110;
+    const float d = Fp16ToFloatDev(ReadU16Dev(blk));
+    const int sc_nib = (__ldg(blk + 106 + (ib >> 1)) >> (4 * (ib & 1))) & 0xF;
+    const float db = d * static_cast<float>(1 + 2 * sc_nib);
+    const int qh_b = static_cast<int>(__ldg(blk + 66 + ib));
+    const uint16_t q2 = ReadU16Dev(blk + 2 + 8 * ib + 2 * l);
+    const uint32_t g1 = __ldg(iq3s_grid + (static_cast<int>(q2 & 0xFFu) | ((qh_b << (8 - 2 * l)) & 256)));
+    const uint32_t g2 = __ldg(iq3s_grid + (static_cast<int>(q2 >> 8) | ((qh_b << (7 - 2 * l)) & 256)));
+    const uint8_t signs = __ldg(blk + 74 + 4 * ib + l);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      out[j] = ((signs & (1u << j)) ? -db : db) * static_cast<float>(static_cast<uint8_t>(g1 >> (8 * j)));
+      out[j + 4] = ((signs & (1u << (j + 4))) ? -db : db) * static_cast<float>(static_cast<uint8_t>(g2 >> (8 * j)));
+    }
+  } else if constexpr (kCompileType == kGgmlTypeIQ1_S) {
+    const int sb256 = sb32_idx >> 3;
+    const int ib = sb32_idx & 7;
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(sb256) * 50;
+    const float d = Fp16ToFloatDev(ReadU16Dev(blk));
+    const uint16_t qh_ib = ReadU16Dev(blk + 34 + 2 * ib);
+    const float dl = d * static_cast<float>(2 * ((qh_ib >> 12) & 7) + 1);
+    const float delta = (qh_ib & 0x8000u) ? -1.125f : -0.875f;
+    const int g_idx = static_cast<int>(__ldg(blk + 2 + 4 * ib + l)) | (((qh_ib >> (3 * l)) & 7) << 8);
+    const uint32_t g32 = __ldg(iq1s_grid_gpu + g_idx);
+    const uint32_t lo4 = g32 & 0x0f0f0f0fu;
+    const uint32_t hi4 = (g32 >> 4) & 0x0f0f0f0fu;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      out[j] = dl * (static_cast<float>(static_cast<uint8_t>(lo4 >> (8 * j))) + delta);
+      out[j + 4] = dl * (static_cast<float>(static_cast<uint8_t>(hi4 >> (8 * j))) + delta);
+    }
   } else {
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = 0.0f;
@@ -919,6 +1095,12 @@ __device__ __forceinline__ void DecodeGgufSubBlock8(
     case kGgmlTypeIQ4_XS:
       DecodeGgufSubBlock8Impl<kGgmlTypeIQ4_XS>(row_ptr, sb32_idx, l, out);
       return;
+    case kGgmlTypeQ3_K:
+      DecodeGgufSubBlock8Impl<kGgmlTypeQ3_K>(row_ptr, sb32_idx, l, out);
+      return;
+    case kGgmlTypeQ4_K:
+      DecodeGgufSubBlock8Impl<kGgmlTypeQ4_K>(row_ptr, sb32_idx, l, out);
+      return;
     case kGgmlTypeQ5_K:
       DecodeGgufSubBlock8Impl<kGgmlTypeQ5_K>(row_ptr, sb32_idx, l, out);
       return;
@@ -936,6 +1118,12 @@ __device__ __forceinline__ void DecodeGgufSubBlock8(
       return;
     case kGgmlTypeIQ3_XXS:
       DecodeGgufSubBlock8Impl<kGgmlTypeIQ3_XXS>(row_ptr, sb32_idx, l, out);
+      return;
+    case kGgmlTypeIQ3_S:
+      DecodeGgufSubBlock8Impl<kGgmlTypeIQ3_S>(row_ptr, sb32_idx, l, out);
+      return;
+    case kGgmlTypeIQ1_S:
+      DecodeGgufSubBlock8Impl<kGgmlTypeIQ1_S>(row_ptr, sb32_idx, l, out);
       return;
     default:
 #pragma unroll
@@ -1022,6 +1210,41 @@ __device__ __forceinline__ void DecodeGgufSubBlock8SmemLutTpl(
       out[j] = ((signs & (1u << j)) ? -db : db) * U8ByteToFloatDev(g1, j);
       out[j + 4] = ((signs & (1u << (j + 4))) ? -db : db) *
                    U8ByteToFloatDev(g2, j);
+    }
+  } else if constexpr (kCompileType == kGgmlTypeIQ3_S) {
+    const int sb256 = sb32_idx >> 3;
+    const int ib = sb32_idx & 7;
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(sb256) * 110;
+    const float d = Fp16ToFloatDev(ReadU16Dev(blk));
+    const int sc_nib = (__ldg(blk + 106 + (ib >> 1)) >> (4 * (ib & 1))) & 0xF;
+    const float db = d * static_cast<float>(1 + 2 * sc_nib);
+    const int qh_b = static_cast<int>(__ldg(blk + 66 + ib));
+    const uint16_t q2 = ReadU16Dev(blk + 2 + 8 * ib + 2 * l);
+    const uint32_t* lut32 = static_cast<const uint32_t*>(s_lut);
+    const uint32_t g1 = lut32[static_cast<int>(q2 & 0xFFu) | ((qh_b << (8 - 2 * l)) & 256)];
+    const uint32_t g2 = lut32[static_cast<int>(q2 >> 8) | ((qh_b << (7 - 2 * l)) & 256)];
+    const uint8_t signs = __ldg(blk + 74 + 4 * ib + l);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      out[j] = ((signs & (1u << j)) ? -db : db) * static_cast<float>(static_cast<uint8_t>(g1 >> (8 * j)));
+      out[j + 4] = ((signs & (1u << (j + 4))) ? -db : db) * static_cast<float>(static_cast<uint8_t>(g2 >> (8 * j)));
+    }
+  } else if constexpr (kCompileType == kGgmlTypeIQ1_S) {
+    const int sb256 = sb32_idx >> 3;
+    const int ib = sb32_idx & 7;
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(sb256) * 50;
+    const float d = Fp16ToFloatDev(ReadU16Dev(blk));
+    const uint16_t qh_ib = ReadU16Dev(blk + 34 + 2 * ib);
+    const float dl = d * static_cast<float>(2 * ((qh_ib >> 12) & 7) + 1);
+    const float delta = (qh_ib & 0x8000u) ? -1.125f : -0.875f;
+    const int g_idx = static_cast<int>(__ldg(blk + 2 + 4 * ib + l)) | (((qh_ib >> (3 * l)) & 7) << 8);
+    const uint32_t g32 = static_cast<const uint32_t*>(s_lut)[g_idx];
+    const uint32_t lo4 = g32 & 0x0f0f0f0fu;
+    const uint32_t hi4 = (g32 >> 4) & 0x0f0f0f0fu;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      out[j] = dl * (static_cast<float>(static_cast<uint8_t>(lo4 >> (8 * j))) + delta);
+      out[j + 4] = dl * (static_cast<float>(static_cast<uint8_t>(hi4 >> (8 * j))) + delta);
     }
   } else {
     DecodeGgufSubBlock8Tpl<kCompileType>(row_ptr, runtime_type, sb32_idx, l, out);
@@ -1140,6 +1363,27 @@ __device__ __forceinline__ void DecodeGgufSubBlock16Impl(
 #pragma unroll
       for (int b = 0; b < 4; ++b) {
         out[w * 4 + b] = dl * Iq4NlValueDev(qw >> (8 * b + shift));
+      }
+    }
+  } else if constexpr (kCompileType == kGgmlTypeQ4_K) {
+    const int sb256 = sb32_idx >> 3;
+    const int ib = sb32_idx & 7;
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(sb256) * 144;
+    const float dall = Fp16ToFloatDev(ReadU16Dev(blk));
+    const float dmin = Fp16ToFloatDev(ReadU16Dev(blk + 2));
+    uint8_t sc, m;
+    GetScaleMinK4Dev(ib, blk + 4, sc, m);
+    const float d_sub = dall * static_cast<float>(sc);
+    const float m_sub = dmin * static_cast<float>(m);
+    const uint8_t* ql = blk + 16 + (ib >> 1) * 32 + half16 * 16;
+    const int shift = (ib & 1) * 4;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const uint32_t qlw = ReadU32Dev(ql + w * 4);
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const int q = static_cast<int>((qlw >> (8 * b + shift)) & 0xFu);
+        out[w * 4 + b] = d_sub * static_cast<float>(q) - m_sub;
       }
     }
   } else if constexpr (kCompileType == kGgmlTypeQ5_K) {
@@ -1300,6 +1544,12 @@ __device__ __forceinline__ void DecodeGgufSubBlock32(
     case kGgmlTypeIQ4_XS:
       DecodeGgufSubBlock16Impl<kGgmlTypeIQ4_XS>(row_ptr, sb32_idx, half16, out);
       return;
+    case kGgmlTypeQ4_K:
+      DecodeGgufSubBlock16Impl<kGgmlTypeQ4_K>(row_ptr, sb32_idx, half16, out);
+      return;
+    case kGgmlTypeNVFP4:
+      DecodeGgufSubBlock16Impl<kGgmlTypeNVFP4>(row_ptr, sb32_idx, half16, out);
+      return;
     case kGgmlTypeQ5_K:
       DecodeGgufSubBlock16Impl<kGgmlTypeQ5_K>(row_ptr, sb32_idx, half16, out);
       return;
@@ -1317,6 +1567,15 @@ __device__ __forceinline__ void DecodeGgufSubBlock32(
       return;
     case kGgmlTypeIQ3_XXS:
       DecodeGgufSubBlock16Impl<kGgmlTypeIQ3_XXS>(row_ptr, sb32_idx, half16, out);
+      return;
+    case kGgmlTypeQ3_K:
+      DecodeGgufSubBlock16Impl<kGgmlTypeQ3_K>(row_ptr, sb32_idx, half16, out);
+      return;
+    case kGgmlTypeIQ3_S:
+      DecodeGgufSubBlock16Impl<kGgmlTypeIQ3_S>(row_ptr, sb32_idx, half16, out);
+      return;
+    case kGgmlTypeIQ1_S:
+      DecodeGgufSubBlock16Impl<kGgmlTypeIQ1_S>(row_ptr, sb32_idx, half16, out);
       return;
     default:
 #pragma unroll

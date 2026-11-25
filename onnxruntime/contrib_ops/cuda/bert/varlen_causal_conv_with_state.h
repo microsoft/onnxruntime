@@ -25,6 +25,25 @@ class VarlenCausalConvWithState final : public onnxruntime::cuda::CudaKernel {
   int dilation_;
   int group_size_;
   int delta_offset_;
+  bool delta_group_major_{false};
+  bool skip_connection_{false};
+  float output_scale_{1.0f};
+  int state_slice_offset_{0};
+  int total_state_channels_{0};
+};
+
+struct VarlenCausalConvExtendedParams {
+  const float* weight_f32{nullptr};
+  const void* residual{nullptr};
+  const void* base_final_state{nullptr};
+  const void* base_state_update{nullptr};
+  bool delta_group_major{false};
+  bool skip_connection{false};
+  float output_scale{1.0f};
+  int past_state_channels{0};
+  int state_slice_offset{0};
+  int out_state_channels{0};
+  int out_slice_offset{0};
 };
 
 // Launches the packed varlen causal-conv recurrence.
@@ -38,12 +57,12 @@ template <typename T>
 Status LaunchVarlenCausalConvWithStateKernel(
     cudaStream_t stream,
     const T* input,                // [total_tokens, channels]
-    const T* weight,               // [channels, 1, kernel_size]
+    const T* weight,               // [channels, 1, kernel_size] (or nullptr when ext->weight_f32 is set)
     const T* bias,                 // [channels] or nullptr
-    const T* initial_state,        // [batch_size, channels, (kernel_size - 1) * dilation], required
+    const T* initial_state,        // [batch_size, state_channels, (kernel_size - 1) * dilation], required
     T* output,                     // [total_tokens, channels]
-    T* final_state,                // [batch_size, channels, (kernel_size - 1) * dilation]
-    T* state_update,               // [batch_size, state_update_capacity, channels] or nullptr
+    T* final_state,                // [batch_size, out_state_channels, (kernel_size - 1) * dilation]
+    T* state_update,               // [batch_size, state_update_capacity, out_state_channels] or nullptr
     const int32_t* cu_seqlens,     // [batch_size + 1], device-resident
     const int32_t* capture_count,  // [batch_size] or nullptr
     int batch_size,
@@ -60,7 +79,8 @@ Status LaunchVarlenCausalConvWithStateKernel(
     int projected_taps = 0,
     int groups = 0,
     int group_size = 1,
-    int delta_offset = 0);
+    int delta_offset = 0,
+    const VarlenCausalConvExtendedParams* ext = nullptr);
 
 }  // namespace cuda
 }  // namespace contrib
