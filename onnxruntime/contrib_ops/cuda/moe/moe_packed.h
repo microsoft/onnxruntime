@@ -206,6 +206,8 @@ struct MoEPackedSessionSettings {
   bool host_vmm_prefault{false};                 // ep.cuda.moe_packed_host_vmm_prefault
   int cpu_spin_us{kDefaultCpuSpinUs};            // ep.cuda.moe_packed_cpu_spin_us
   bool l2_prefetch{false};                       // ep.cuda.moe_packed_l2_prefetch
+  // ep.cuda.moe_packed_cpu_thread_priority is "highest" (ORT_QMOE_CPU_THREAD_PRIORITY=highest raises the threads too).
+  bool raise_cpu_thread_priority{false};
 };
 
 template <typename T>
