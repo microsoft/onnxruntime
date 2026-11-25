@@ -5164,7 +5164,8 @@ Status DispatchMoEPackedOffloadDecodeCuda(
       ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoESigmoidTailSubstitution(
           router_probs, logits_dt, params.router_bias, 0, topk_scales, topk_indices, d_expert_to_slot,
           params.num_rows, params.num_experts, params.k, tail_sub_min_rank,
-          tail_sub_threshold, params.normalize_routing_weights, params.routed_scaling_factor, stream, nullptr)));
+          tail_sub_threshold, params.normalize_routing_weights, params.routed_scaling_factor, stream, nullptr,
+          params.routing_epsilon)));
     } else if (params.router_is_float) {
       ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoETailSubstitution(
           static_cast<const float*>(router_probs), topk_scales, topk_indices, d_expert_to_slot,

@@ -112,13 +112,22 @@ inline __m256 FastSigmoidAvx2(__m256 x) {
 }
 
 inline __m256 FastTanhAvx2(__m256 x) {
+  const __m256 is_nan = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
   const __m256 sign_mask = _mm256_set1_ps(-0.0f);
   const __m256 sign = _mm256_and_ps(x, sign_mask);
   const __m256 ax = _mm256_andnot_ps(sign_mask, x);
-  const __m256 e = FastExpAvx2(_mm256_mul_ps(_mm256_set1_ps(-2.0f), ax));
+  // For |x| < 0.0625, x * (1 - x^2 / 3) avoids 1 - exp(-2 * |x|) catastrophic cancellation.
+  const __m256 x2 = _mm256_mul_ps(x, x);
+  const __m256 small_approx =
+      _mm256_fnmadd_ps(_mm256_mul_ps(x, x2), _mm256_set1_ps(1.0f / 3.0f), x);
+  const __m256 clamped_neg2ax =
+      _mm256_max_ps(_mm256_set1_ps(-20.0f), _mm256_mul_ps(_mm256_set1_ps(-2.0f), ax));
+  const __m256 e = FastExpAvx2(clamped_neg2ax);
   const __m256 one = _mm256_set1_ps(1.0f);
-  const __m256 t = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
-  return _mm256_or_ps(t, sign);
+  const __m256 large_t = _mm256_or_ps(_mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e)), sign);
+  const __m256 use_small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.0625f), _CMP_LT_OQ);
+  const __m256 res = _mm256_blendv_ps(large_t, small_approx, use_small);
+  return _mm256_blendv_ps(res, x, is_nan);
 }
 
 inline __m256 RoundBf16Avx2(__m256 x) {

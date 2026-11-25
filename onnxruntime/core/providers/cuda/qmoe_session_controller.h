@@ -1062,17 +1062,9 @@ class QMoESessionController {
       }
       policy_initialized_ = true;
     }
-    auto is_used = [&](int32_t id) {
-      for (auto* existing : moe_nodes_) {
-        if (existing && existing->GetSourceDescriptor().layer_index == id) return true;
-      }
-      return false;
-    };
-    if (inout_layer_index < 0 || is_used(inout_layer_index)) {
-      int32_t next_id = static_cast<int32_t>(moe_nodes_.size());
-      while (is_used(next_id)) ++next_id;
-      inout_layer_index = next_id;
-    }
+    // Preserve parsed non-negative layer IDs at registration time; PlanAndAdmitSession reserves all parsed IDs
+    // across the full graph before assigning synthetic visit IDs so early duplicates never steal later layers' IDs.
+    (void)inout_layer_index;
     for (auto* existing : moe_nodes_) {
       if (existing == node) return;
     }
@@ -1516,7 +1508,25 @@ class QMoESessionController {
     // Validate minimum host/device working budgets, check for duplicate layer indices (F09, F14),
     // and detect weight-shared looped layers (e.g. Inkling-2 core layers visited multiple times per pass)
     // so identical constant CPU expert banks share a single physical GPU ResidentSlab instead of duplicating VRAM.
+    // Reserve every parsed non-negative layer ID first, then allocate synthetic visit IDs for unnumbered or
+    // duplicate-visit nodes from unused IDs so an early duplicate never steals a later layer's parsed ID.
     std::unordered_map<int32_t, size_t> layer_to_idx;
+    std::unordered_map<int32_t, bool> reserved_layer_ids;
+    for (size_t i = 0; i < num_layers; ++i) {
+      const int32_t parsed_id = nodes[i]->GetSourceDescriptor().layer_index;
+      if (parsed_id >= 0) reserved_layer_ids[parsed_id] = true;
+    }
+    std::vector<int32_t> resolved_layer_ids(num_layers, -1);
+    int32_t next_synth_id = 0;
+    auto alloc_synth_id = [&]() -> int32_t {
+      while (reserved_layer_ids.count(next_synth_id) || layer_to_idx.count(next_synth_id)) {
+        ++next_synth_id;
+      }
+      const int32_t chosen = next_synth_id++;
+      reserved_layer_ids[chosen] = true;
+      return chosen;
+    };
+
     std::vector<int32_t> primary_of(num_layers, -1);
     std::vector<bool> has_followers(num_layers, false);
     auto shares_identical_expert_banks = [](const onnxruntime::moe_offload::MoeExpertSourceDescriptor& a,
@@ -1557,13 +1567,20 @@ class QMoESessionController {
       auto* node = nodes[i];
       const auto& desc = node->GetSourceDescriptor();
       const auto& caps = node->GetBackendCapabilities();
-      const auto [it, inserted] = layer_to_idx.emplace(desc.layer_index, i);
-      if (!inserted) {
-        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                               "MoE Offload session admission failed: duplicate layer_index=", desc.layer_index,
-                               " on nodes '", nodes[it->second]->GetSourceDescriptor().stable_node_id, "' and '",
-                               desc.stable_node_id, "'.");
+      for (size_t p = 0; p < i; ++p) {
+        if (primary_of[p] < 0 && shares_identical_expert_banks(nodes[p]->GetSourceDescriptor(), desc)) {
+          primary_of[i] = static_cast<int32_t>(p);
+          has_followers[p] = true;
+          break;
+        }
       }
+      if (desc.layer_index >= 0 && layer_to_idx.find(desc.layer_index) == layer_to_idx.end()) {
+        resolved_layer_ids[i] = desc.layer_index;
+      } else {
+        resolved_layer_ids[i] = alloc_synth_id();
+      }
+      layer_to_idx.emplace(resolved_layer_ids[i], i);
+
       const uint64_t min_node_host_work =
           static_cast<uint64_t>(std::max(1, desc.hidden_size + 2 * desc.inter_size)) * sizeof(float) * 4ULL;
       if (policy.host_working_bytes < min_node_host_work) {
@@ -1571,13 +1588,6 @@ class QMoESessionController {
                                "MoE Offload session admission failed: host_working_bytes (", policy.host_working_bytes,
                                ") is smaller than minimum CPU working buffer (", min_node_host_work,
                                " bytes) for node '", desc.stable_node_id, "'.");
-      }
-      for (size_t p = 0; p < i; ++p) {
-        if (primary_of[p] < 0 && shares_identical_expert_banks(nodes[p]->GetSourceDescriptor(), desc)) {
-          primary_of[i] = static_cast<int32_t>(p);
-          has_followers[p] = true;
-          break;
-        }
       }
       if (primary_of[i] >= 0) {
         continue;
@@ -1606,10 +1616,16 @@ class QMoESessionController {
         if (!ov.op_type.empty() && desc.op_type != ov.op_type) {
           continue;
         }
+        const int32_t eff_id = resolved_layer_ids[i];
+        const bool matches_parsed =
+            (desc.layer_index >= 0) &&
+            (std::to_string(desc.layer_index) == ov.node_name ||
+             ("layer." + std::to_string(desc.layer_index)) == ov.node_name);
         if (ov.node_name == "*" ||
             desc.stable_node_id == ov.node_name ||
-            std::to_string(desc.layer_index) == ov.node_name ||
-            ("layer." + std::to_string(desc.layer_index)) == ov.node_name) {
+            std::to_string(eff_id) == ov.node_name ||
+            ("layer." + std::to_string(eff_id)) == ov.node_name ||
+            matches_parsed) {
           matched = true;
           if (ov.max_resident_slots.has_value()) {
             max_resident_slots_for_node[i] =
@@ -2153,9 +2169,9 @@ class QMoESessionController {
       const bool is_follower = (primary_of[i] >= 0);
 
       onnxruntime::moe_offload::MoeNodeExecutionPlan plan;
-      plan.layer_index = desc.layer_index;
+      plan.layer_index = resolved_layer_ids[i];
       plan.shared_weight_primary_layer =
-          is_follower ? nodes[static_cast<size_t>(primary_of[i])]->GetSourceDescriptor().layer_index : -1;
+          is_follower ? resolved_layer_ids[static_cast<size_t>(primary_of[i])] : -1;
       plan.part_of_shared_weight_group = is_follower || has_followers[i];
       plan.num_experts = desc.num_experts;
       plan.resident_slots = resident_counts[i];

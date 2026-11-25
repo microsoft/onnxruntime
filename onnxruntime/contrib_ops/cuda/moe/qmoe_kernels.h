@@ -160,7 +160,8 @@ cudaError_t LaunchQMoESigmoidTailSubstitution(
     float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
     bool normalize_scales, float routed_scaling_factor,
-    cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr);
+    cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr,
+    float routing_epsilon = 0.0f);
 cudaError_t LaunchQMoERemapExpertIndicesInPlace(
     int* expert_indices, const int* slot_table_dev, int64_t count, cudaStream_t stream);
 cudaError_t LaunchQMoEOffloadMerge(

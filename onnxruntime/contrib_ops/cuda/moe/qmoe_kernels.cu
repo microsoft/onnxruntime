@@ -1629,6 +1629,7 @@ __global__ void QMoESigmoidTailSubstitutionKernel(
     const int* __restrict__ expert_slot,
     int num_experts, int k, int min_rank, float threshold,
     bool normalize_scales, float routed_scaling_factor,
+    float routing_epsilon,
     QMoEOffloadTelemetry* telemetry) {
   const int row = static_cast<int>(blockIdx.x);
   const int lane = static_cast<int>(threadIdx.x);
@@ -1700,9 +1701,10 @@ __global__ void QMoESigmoidTailSubstitutionKernel(
     best_p = __shfl_sync(0xffffffffu, best_p, 0);
     best_expert = __shfl_sync(0xffffffffu, best_expert, 0);
 
-    const float orig_norm_share = orig_p / (raw_p_sum + 1e-20f);
+    const float init_denom = (routing_epsilon > 0.0f) ? (raw_p_sum + routing_epsilon) : (raw_p_sum + 1e-20f);
+    const float orig_norm_share = (init_denom == 0.0f) ? 0.0f : (orig_p / init_denom);
     const float sel_gap = fmaxf(0.0f, orig_sel - best_sel);
-    const float p_gap = fmaxf(0.0f, orig_p - best_p) / (raw_p_sum + 1e-20f);
+    const float p_gap = (init_denom == 0.0f) ? 0.0f : (fmaxf(0.0f, orig_p - best_p) / init_denom);
     const float eff_gap = fminf(sel_gap, p_gap);
     const bool share_ok = !normalize_scales || min_rank == 0 || orig_norm_share <= fmaxf(threshold * 4.0f, 0.16f);
     if (best_expert < num_experts && eff_gap <= threshold && share_ok) {
@@ -1731,7 +1733,15 @@ __global__ void QMoESigmoidTailSubstitutionKernel(
     final_sum += __shfl_xor_sync(0xffffffffu, final_sum, offset);
   }
   if (lane < k) {
-    const float sc = normalize_scales ? (final_p / (final_sum + 1e-20f)) : final_p;
+    float sc = final_p;
+    if (normalize_scales) {
+      if (routing_epsilon > 0.0f) {
+        const float denom = final_sum + routing_epsilon;
+        sc = (denom == 0.0f) ? 0.0f : (final_p / denom);
+      } else {
+        sc = (final_sum == 0.0f) ? 0.0f : (final_p / (final_sum + 1e-20f));
+      }
+    }
     row_scales[lane] = sc * routed_scaling_factor;
   }
   if (lane == 0 && telemetry != nullptr) {
@@ -1746,7 +1756,8 @@ cudaError_t LaunchQMoESigmoidTailSubstitution(
     float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
     bool normalize_scales, float routed_scaling_factor,
-    cudaStream_t stream, QMoEOffloadTelemetry* telemetry) {
+    cudaStream_t stream, QMoEOffloadTelemetry* telemetry,
+    float routing_epsilon) {
   if (num_rows <= 0 || num_rows > kQMoETailSubstitutionMaxRows || k <= 0 || k > 32 ||
       k > num_experts || num_experts > 512 || min_rank < 0 || min_rank >= k ||
       threshold <= 0.0f || logits == nullptr || topk_scales == nullptr ||
@@ -1756,7 +1767,7 @@ cudaError_t LaunchQMoESigmoidTailSubstitution(
   const size_t mask_bytes = static_cast<size_t>(num_experts / 32 + (num_experts % 32 != 0)) * sizeof(uint32_t);
   QMoESigmoidTailSubstitutionKernel<<<static_cast<unsigned int>(num_rows), 32, mask_bytes, stream>>>(
       logits, logits_dtype, router_bias, bias_dtype, topk_scales, topk_indices, expert_slot,
-      num_experts, k, min_rank, threshold, normalize_scales, routed_scaling_factor, telemetry);
+      num_experts, k, min_rank, threshold, normalize_scales, routed_scaling_factor, routing_epsilon, telemetry);
   return cudaGetLastError();
 }
 

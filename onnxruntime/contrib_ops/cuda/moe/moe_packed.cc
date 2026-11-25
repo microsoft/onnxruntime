@@ -1954,7 +1954,6 @@ struct MoEPackedOffloadState {
   std::atomic<bool> has_decode_misses{false};
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> session_controller;
   std::shared_ptr<onnxruntime::cuda::QMoEInvocationRecord> invocation;
-  std::vector<int32_t> ranked_experts;
   std::vector<int32_t> host_expert_to_slot;
   std::vector<int32_t> slot_to_expert;
   // Slots below resident_slots belong to this bank. Higher indices may address a different layer's
@@ -2076,27 +2075,38 @@ struct MoEPackedOffloadState {
            gate_exp_bytes == other.gate_exp_bytes && up_exp_bytes == other.up_exp_bytes &&
            down_exp_bytes == other.down_exp_bytes;
   }
+  const MoEPackedOffloadState* EffectiveOwner() const noexcept {
+    return shared_primary ? shared_primary.get() : this;
+  }
+  MoEPackedOffloadState* EffectiveOwner() noexcept {
+    return shared_primary ? shared_primary.get() : this;
+  }
   void SetResidentParams(MoEPackedParams& p) const noexcept {
-    p.native_slots = resident_slots;
-    p.borrowed_weights = d_borrowed_weights.get();
+    const MoEPackedOffloadState* o = EffectiveOwner();
+    p.native_slots = o->resident_slots;
+    p.borrowed_weights = o->d_borrowed_weights.get();
   }
 
   const uint8_t* ColdGatePtr(int exp) const noexcept {
-    if (const auto slot = GetHostSlot(exp)) return slot.gate;
-    return host_gate_w + static_cast<size_t>(exp) * host_gate_exp_stride;
+    const MoEPackedOffloadState* o = EffectiveOwner();
+    if (const auto slot = o->GetHostSlot(exp)) return slot.gate;
+    return o->host_gate_w + static_cast<size_t>(exp) * o->host_gate_exp_stride;
   }
   const uint8_t* ColdUpPtr(int exp) const noexcept {
-    if (const auto slot = GetHostSlot(exp)) return slot.up;
-    return host_up_w + static_cast<size_t>(exp) * host_up_exp_stride;
+    const MoEPackedOffloadState* o = EffectiveOwner();
+    if (const auto slot = o->GetHostSlot(exp)) return slot.up;
+    return o->host_up_w + static_cast<size_t>(exp) * o->host_up_exp_stride;
   }
   const uint8_t* ColdDownPtr(int exp) const noexcept {
-    if (const auto slot = GetHostSlot(exp)) return slot.down;
-    return host_down_w + static_cast<size_t>(exp) * down_exp_bytes;
+    const MoEPackedOffloadState* o = EffectiveOwner();
+    if (const auto slot = o->GetHostSlot(exp)) return slot.down;
+    return o->host_down_w + static_cast<size_t>(exp) * o->down_exp_bytes;
   }
   bool IsColdPinned(int exp) const noexcept {
-    if (GetHostSlot(exp)) return true;
-    return exp >= 0 && static_cast<size_t>(exp) < is_host_pinned_cold.size() &&
-           is_host_pinned_cold[static_cast<size_t>(exp)] != 0;
+    const MoEPackedOffloadState* o = EffectiveOwner();
+    if (o->GetHostSlot(exp)) return true;
+    return exp >= 0 && static_cast<size_t>(exp) < o->is_host_pinned_cold.size() &&
+           o->is_host_pinned_cold[static_cast<size_t>(exp)] != 0;
   }
   // Queues a cold expert that has no pinned host copy for MappedExpertWarmer.
   void WarmIfMapped(int exp) const {
@@ -2106,13 +2116,6 @@ struct MoEPackedOffloadState {
     }
   }
   bool mapped_experts_warmed{false};
-
-  const MoEPackedOffloadState* EffectiveOwner() const noexcept {
-    return shared_primary ? shared_primary.get() : this;
-  }
-  MoEPackedOffloadState* EffectiveOwner() noexcept {
-    return shared_primary ? shared_primary.get() : this;
-  }
   int32_t ActiveOccupiedSlots() const noexcept {
     const MoEPackedOffloadState* owner = EffectiveOwner();
     std::lock_guard<std::mutex> lk(owner->state_mu);
@@ -2123,6 +2126,9 @@ struct MoEPackedOffloadState {
     }
     return occ;
   }
+  bool HasElasticSlab() const noexcept { return !shared_primary && vmm_resident_buf != nullptr; }
+  Status TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) noexcept;
+  Status TryRestoreElasticBytes(size_t& out_restored) noexcept;
   size_t EvictElasticBytes(size_t min_bytes_to_free) noexcept;
   size_t RestoreElasticBytes() noexcept;
   size_t CurrentElasticEvictedBytes() const noexcept;
@@ -3285,14 +3291,16 @@ class MoEPackedDecodePromoManager {
     }
     const size_t num_cross = cands.size();
     for (MoEPackedOffloadState* st : states) {
-      if (!st || st->session_controller.get() != ctrl || !st->is_adaptive || st->live_resident_slots <= 16) {
+      if (!st || st->session_controller.get() != ctrl || !st->is_adaptive || st->live_resident_slots <= 16 ||
+          st->shared_primary || !st->host_gate_up_scales.empty() || !st->host_down_scales.empty()) {
         continue;
       }
       if (!st->has_decode_misses.exchange(false, std::memory_order_relaxed)) {
         continue;
       }
       const std::lock_guard score_lock(st->decode_scores_mutex);
-      const int32_t min_evict_slot = std::max<int32_t>(16, (st->live_resident_slots * 3) / 8);
+      const int32_t base_floor = std::max<int32_t>(16, (st->live_resident_slots * 3) / 8);
+      const int32_t min_evict_slot = st->vmm_resident_buf ? std::max<int32_t>(st->core_slots, base_floor) : base_floor;
       if (min_evict_slot >= st->live_resident_slots) continue;
       const size_t first_of_layer = cands.size();
       const auto used_slot = [&](const PendingPromo& cand, int slot) {
@@ -3729,6 +3737,11 @@ class MoEPackedDecodePromoManager {
 
   // Unmaps trailing VMM expert slots across layers on `device_id` until at least `min_free_bytes` of physical VRAM
   // is available for elastic KV expansion. Safe across captured CUDA graphs because d_expert_to_slot is updated first.
+  bool Drain() noexcept {
+    std::unique_lock<std::mutex> lk(mu_);
+    return DrainLocked(lk);
+  }
+
   bool EnsureFreeVram(int device_id, uint64_t min_free_bytes) noexcept {
     std::unique_lock<std::mutex> lk(mu_);
     if (!DrainLocked(lk)) return false;
@@ -4166,144 +4179,255 @@ size_t MoEPackedOffloadState::CurrentElasticEvictedBytes() const noexcept {
   return vmm_resident_buf->EvictedBytes();
 }
 
-size_t MoEPackedOffloadState::EvictElasticBytes(size_t min_bytes_to_free) noexcept {
-  if (shared_primary || !vmm_resident_buf || min_bytes_to_free == 0 || !d_expert_to_slot) return 0;
-  {
+Status MoEPackedOffloadState::TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) noexcept {
+  out_freed = 0;
+  try {
+    if (shared_primary || !vmm_resident_buf || min_bytes_to_free == 0 || !d_expert_to_slot) {
+      return Status::OK();
+    }
+    {
+      std::lock_guard<std::mutex> lk(state_mu);
+      if (vmm_resident_buf->ChooseTargetSlotsForFreeBytes(min_bytes_to_free) >= active_physical_slots) {
+        return Status::OK();
+      }
+    }
+    static_cast<void>(MoEPackedDecodePromoManager::Instance().Drain());
+    MoEPackedDoorbellService::Instance().WaitUntilDoorbellIdle();
+
+    int prev_dev = -1;
+    const bool have_prev = (device_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
+    const bool restore_dev = have_prev && prev_dev != device_id;
+    if (device_id >= 0 && (!have_prev || prev_dev != device_id)) {
+      cudaError_t dev_err = cudaSetDevice(device_id);
+      if (dev_err != cudaSuccess) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MoEPacked cudaSetDevice failed: ", cudaGetErrorString(dev_err));
+      }
+    }
+    auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
+      if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
+    });
+    cudaError_t sync_err = cudaDeviceSynchronize();
+    if (sync_err != cudaSuccess) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "MoEPacked device sync failed before elastic eviction: ", cudaGetErrorString(sync_err));
+    }
+
     std::lock_guard<std::mutex> lk(state_mu);
-    if (vmm_resident_buf->ChooseTargetSlotsForFreeBytes(min_bytes_to_free) >= active_physical_slots) {
-      return 0;
+    const int32_t target_phys =
+        std::max<int32_t>(core_slots, vmm_resident_buf->ChooseTargetSlotsForFreeBytes(min_bytes_to_free));
+    if (target_phys >= active_physical_slots) return Status::OK();
+
+    std::vector<int32_t> next_slot_to_expert = slot_to_expert;
+    std::vector<int32_t> next_host_expert_to_slot = host_expert_to_slot;
+    for (int32_t s = target_phys; s < active_physical_slots; ++s) {
+      const int32_t exp = next_slot_to_expert[static_cast<size_t>(s)];
+      if (exp >= 0 && exp < num_experts) {
+        next_host_expert_to_slot[static_cast<size_t>(exp)] = -1;
+      }
+      next_slot_to_expert[static_cast<size_t>(s)] = -1;
     }
-  }
-  MoEPackedDoorbellService::Instance().WaitUntilDoorbellIdle();
 
-  int prev_dev = -1;
-  const bool have_prev = (device_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
-  const bool restore_dev = have_prev && prev_dev != device_id;
-  if (device_id >= 0 && (!have_prev || prev_dev != device_id) && cudaSetDevice(device_id) != cudaSuccess) return 0;
-  auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
-    if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
-  });
-  static_cast<void>(cudaDeviceSynchronize());
-
-  std::lock_guard<std::mutex> lk(state_mu);
-  const int32_t target_phys = std::max<int32_t>(core_slots, vmm_resident_buf->ChooseTargetSlotsForFreeBytes(min_bytes_to_free));
-  if (target_phys >= active_physical_slots) return 0;
-
-  for (int32_t s = target_phys; s < active_physical_slots; ++s) {
-    const int32_t exp = slot_to_expert[static_cast<size_t>(s)];
-    if (exp >= 0 && exp < num_experts) {
-      host_expert_to_slot[static_cast<size_t>(exp)] = -1;
+    cudaError_t copy_err = cudaMemcpy(
+        d_expert_to_slot.get(), next_host_expert_to_slot.data(),
+        static_cast<size_t>(num_experts) * sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (copy_err != cudaSuccess) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "MoEPacked device slot-map upload failed before elastic eviction: ",
+                             cudaGetErrorString(copy_err));
     }
-    slot_to_expert[static_cast<size_t>(s)] = -1;
+
+    slot_to_expert = std::move(next_slot_to_expert);
+    host_expert_to_slot = std::move(next_host_expert_to_slot);
+
+    bool all_unmapped = true;
+    const size_t freed = vmm_resident_buf->ShrinkToSlots(target_phys, &all_unmapped);
+    active_physical_slots = vmm_resident_buf->ActiveSlots();
+    resident_slots = active_physical_slots;
+    live_resident_slots = active_physical_slots;
+    if (session_controller) {
+      session_controller->BumpGraphGeneration();
+    }
+    out_freed = freed;
+    if (!all_unmapped) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "MoEPacked VMM unmap failed on one or more pages; retained mapped handles.");
+    }
+    return Status::OK();
+  } catch (const std::exception& ex) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MoEPacked TryEvictElasticBytes exception: ", ex.what());
+  } catch (...) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MoEPacked TryEvictElasticBytes unknown exception.");
   }
-  static_cast<void>(cudaMemcpy(
-      d_expert_to_slot.get(), host_expert_to_slot.data(),
-      static_cast<size_t>(num_experts) * sizeof(int32_t), cudaMemcpyHostToDevice));
-  const size_t freed = vmm_resident_buf->ShrinkToSlots(target_phys);
-  active_physical_slots = vmm_resident_buf->ActiveSlots();
-  resident_slots = active_physical_slots;
-  if (session_controller) {
-    session_controller->BumpGraphGeneration();
-  }
+}
+
+size_t MoEPackedOffloadState::EvictElasticBytes(size_t min_bytes_to_free) noexcept {
+  size_t freed = 0;
+  static_cast<void>(TryEvictElasticBytes(min_bytes_to_free, freed));
   return freed;
 }
 
-size_t MoEPackedOffloadState::RestoreElasticBytes() noexcept {
-  if (shared_primary || !vmm_resident_buf || !d_expert_to_slot) return 0;
-  {
-    std::lock_guard<std::mutex> lk(state_mu);
-    if (active_physical_slots >= max_physical_slots) return 0;
-  }
-  MoEPackedDoorbellService::Instance().WaitUntilDoorbellIdle();
-
-  int prev_dev = -1;
-  const bool have_prev = (device_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
-  const bool restore_dev = have_prev && prev_dev != device_id;
-  if (device_id >= 0 && (!have_prev || prev_dev != device_id) && cudaSetDevice(device_id) != cudaSuccess) return 0;
-  auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
-    if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
-  });
-  static_cast<void>(cudaDeviceSynchronize());
-
-  std::lock_guard<std::mutex> lk(state_mu);
-  const size_t before_bytes = vmm_resident_buf->MappedBytes();
-  const int32_t old_phys = active_physical_slots;
-  const int32_t grown = vmm_resident_buf->GrowToSlots(max_physical_slots);
-  if (grown <= old_phys) return 0;
-
-  if (static_cast<int32_t>(slot_to_expert.size()) < grown) {
-    slot_to_expert.resize(static_cast<size_t>(grown), -1);
-  }
-  std::vector<float> slot_gu_sc;
-  std::vector<float> slot_dn_sc;
-  if (!host_gate_up_scales.empty()) slot_gu_sc.assign(static_cast<size_t>(grown), 1.0f);
-  if (!host_down_scales.empty()) slot_dn_sc.assign(static_cast<size_t>(grown), 1.0f);
-  for (int32_t s = 0; s < old_phys; ++s) {
-    const int32_t e = slot_to_expert[static_cast<size_t>(s)];
-    if (e >= 0 && e < num_experts) {
-      if (!slot_gu_sc.empty()) slot_gu_sc[static_cast<size_t>(s)] = host_gate_up_scales[static_cast<size_t>(e)];
-      if (!slot_dn_sc.empty()) slot_dn_sc[static_cast<size_t>(s)] = host_down_scales[static_cast<size_t>(e)];
-    }
-  }
-
-  size_t rank_cursor = 0;
-  for (int32_t s = old_phys; s < grown; ++s) {
-    if (slot_to_expert[static_cast<size_t>(s)] >= 0) continue;
-    int32_t chosen = -1;
-    while (rank_cursor < ranked_experts.size()) {
-      const int32_t cand = ranked_experts[rank_cursor++];
-      if (cand >= 0 && cand < num_experts && host_expert_to_slot[static_cast<size_t>(cand)] < 0) {
-        chosen = cand;
-        break;
+Status MoEPackedOffloadState::TryRestoreElasticBytes(size_t& out_restored) noexcept {
+  out_restored = 0;
+  try {
+    if (shared_primary || !vmm_resident_buf || !d_expert_to_slot) return Status::OK();
+    {
+      std::lock_guard<std::mutex> lk(state_mu);
+      if (active_physical_slots >= max_physical_slots && vmm_resident_buf->EvictedBytes() == 0) {
+        return Status::OK();
       }
     }
-    if (chosen < 0) {
-      for (int32_t e = 0; e < num_experts; ++e) {
-        if (host_expert_to_slot[static_cast<size_t>(e)] < 0) {
-          chosen = e;
+    static_cast<void>(MoEPackedDecodePromoManager::Instance().Drain());
+    MoEPackedDoorbellService::Instance().WaitUntilDoorbellIdle();
+
+    int prev_dev = -1;
+    const bool have_prev = (device_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess);
+    const bool restore_dev = have_prev && prev_dev != device_id;
+    if (device_id >= 0 && (!have_prev || prev_dev != device_id)) {
+      cudaError_t dev_err = cudaSetDevice(device_id);
+      if (dev_err != cudaSuccess) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MoEPacked cudaSetDevice failed: ", cudaGetErrorString(dev_err));
+      }
+    }
+    auto restore_guard = gsl::finally([prev_dev, restore_dev]() {
+      if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
+    });
+    cudaError_t sync_err = cudaDeviceSynchronize();
+    if (sync_err != cudaSuccess) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "MoEPacked device sync failed before elastic restore: ", cudaGetErrorString(sync_err));
+    }
+
+    std::lock_guard<std::mutex> lk(state_mu);
+    const size_t before_bytes = vmm_resident_buf->MappedBytes();
+    const int32_t old_phys = active_physical_slots;
+    const int32_t grown = vmm_resident_buf->GrowToSlots(max_physical_slots);
+    if (grown <= old_phys) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "MoEPacked VMM GrowToSlots failed to grow past ", old_phys, " slots.");
+    }
+
+    std::vector<int32_t> next_slot_to_expert = slot_to_expert;
+    if (static_cast<int32_t>(next_slot_to_expert.size()) < grown) {
+      next_slot_to_expert.resize(static_cast<size_t>(grown), -1);
+    }
+    std::vector<int32_t> next_host_expert_to_slot = host_expert_to_slot;
+    std::vector<float> slot_gu_sc;
+    std::vector<float> slot_dn_sc;
+    if (!host_gate_up_scales.empty()) slot_gu_sc.assign(static_cast<size_t>(grown), 1.0f);
+    if (!host_down_scales.empty()) slot_dn_sc.assign(static_cast<size_t>(grown), 1.0f);
+    for (int32_t s = 0; s < old_phys; ++s) {
+      const int32_t e = next_slot_to_expert[static_cast<size_t>(s)];
+      if (e >= 0 && e < num_experts) {
+        if (!slot_gu_sc.empty()) slot_gu_sc[static_cast<size_t>(s)] = host_gate_up_scales[static_cast<size_t>(e)];
+        if (!slot_dn_sc.empty()) slot_dn_sc[static_cast<size_t>(s)] = host_down_scales[static_cast<size_t>(e)];
+      }
+    }
+
+    std::vector<int32_t> restored_evictable_experts;
+    size_t rank_cursor = 0;
+    Status copy_status = Status::OK();
+    for (int32_t s = old_phys; s < grown; ++s) {
+      if (next_slot_to_expert[static_cast<size_t>(s)] >= 0) continue;
+      int32_t chosen = -1;
+      while (rank_cursor < ranked_experts.size()) {
+        const int32_t cand = ranked_experts[rank_cursor++];
+        if (cand >= 0 && cand < num_experts && next_host_expert_to_slot[static_cast<size_t>(cand)] < 0) {
+          chosen = cand;
           break;
         }
       }
+      if (chosen < 0) {
+        for (int32_t e = 0; e < num_experts; ++e) {
+          if (next_host_expert_to_slot[static_cast<size_t>(e)] < 0) {
+            chosen = e;
+            break;
+          }
+        }
+      }
+      if (chosen < 0) break;
+      if (cudaMemcpy(gpu_gate_bank + static_cast<size_t>(s) * gate_exp_bytes,
+                     host_gate_w + static_cast<size_t>(chosen) * host_gate_exp_stride,
+                     gate_exp_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+          cudaMemcpy(gpu_up_bank + static_cast<size_t>(s) * up_exp_bytes,
+                     host_up_w + static_cast<size_t>(chosen) * host_up_exp_stride,
+                     up_exp_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+          cudaMemcpy(gpu_down_bank + static_cast<size_t>(s) * down_exp_bytes,
+                     host_down_w + static_cast<size_t>(chosen) * down_exp_bytes,
+                     down_exp_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaError_t err = cudaGetLastError();
+        copy_status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                      "MoEPacked restore expert upload failed: ", cudaGetErrorString(err));
+        break;
+      }
+      next_slot_to_expert[static_cast<size_t>(s)] = chosen;
+      next_host_expert_to_slot[static_cast<size_t>(chosen)] = s;
+      if (!slot_gu_sc.empty()) slot_gu_sc[static_cast<size_t>(s)] = host_gate_up_scales[static_cast<size_t>(chosen)];
+      if (!slot_dn_sc.empty()) slot_dn_sc[static_cast<size_t>(s)] = host_down_scales[static_cast<size_t>(chosen)];
+      if (!is_evictable_host_expert.empty() &&
+          static_cast<size_t>(chosen) < is_evictable_host_expert.size() &&
+          is_evictable_host_expert[static_cast<size_t>(chosen)] != 0) {
+        restored_evictable_experts.push_back(chosen);
+      }
     }
-    if (chosen < 0) break;
-    if (cudaMemcpy(gpu_gate_bank + static_cast<size_t>(s) * gate_exp_bytes,
-                   host_gate_w + static_cast<size_t>(chosen) * host_gate_exp_stride,
-                   gate_exp_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(gpu_up_bank + static_cast<size_t>(s) * up_exp_bytes,
-                   host_up_w + static_cast<size_t>(chosen) * host_up_exp_stride,
-                   up_exp_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(gpu_down_bank + static_cast<size_t>(s) * down_exp_bytes,
-                   host_down_w + static_cast<size_t>(chosen) * down_exp_bytes,
-                   down_exp_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-      static_cast<void>(cudaGetLastError());
-      break;
-    }
-    slot_to_expert[static_cast<size_t>(s)] = chosen;
-    host_expert_to_slot[static_cast<size_t>(chosen)] = s;
-    if (!slot_gu_sc.empty()) slot_gu_sc[static_cast<size_t>(s)] = host_gate_up_scales[static_cast<size_t>(chosen)];
-    if (!slot_dn_sc.empty()) slot_dn_sc[static_cast<size_t>(s)] = host_down_scales[static_cast<size_t>(chosen)];
-  }
 
-  static_cast<void>(cudaMemcpy(
-      d_expert_to_slot.get(), host_expert_to_slot.data(),
-      static_cast<size_t>(num_experts) * sizeof(int32_t), cudaMemcpyHostToDevice));
-  if (d_res_gate_up_scales && !slot_gu_sc.empty()) {
-    static_cast<void>(cudaMemcpy(
-        d_res_gate_up_scales.get(), slot_gu_sc.data(),
-        static_cast<size_t>(grown) * sizeof(float), cudaMemcpyHostToDevice));
+    if (!restored_evictable_experts.empty()) {
+      onnxruntime::cuda::QMoESessionController::EvictUploadedHostPages(source_desc, restored_evictable_experts);
+    }
+
+    bool uploads_ok = true;
+    if (d_res_gate_up_scales && !slot_gu_sc.empty()) {
+      if (cudaMemcpy(d_res_gate_up_scales.get(), slot_gu_sc.data(),
+                     static_cast<size_t>(grown) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        uploads_ok = false;
+      }
+    }
+    if (uploads_ok && d_res_down_scales && !slot_dn_sc.empty()) {
+      if (cudaMemcpy(d_res_down_scales.get(), slot_dn_sc.data(),
+                     static_cast<size_t>(grown) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        uploads_ok = false;
+      }
+    }
+    if (uploads_ok) {
+      if (cudaMemcpy(d_expert_to_slot.get(), next_host_expert_to_slot.data(),
+                     static_cast<size_t>(num_experts) * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        uploads_ok = false;
+      }
+    }
+    if (!uploads_ok) {
+      cudaError_t err = cudaGetLastError();
+      // Device tables failed to publish; keep prior host mappings and active_physical_slots so restored slots remain cold.
+      const size_t after_bytes = vmm_resident_buf->MappedBytes();
+      out_restored = after_bytes >= before_bytes ? (after_bytes - before_bytes) : 0;
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "MoEPacked restore metadata upload failed: ", cudaGetErrorString(err));
+    }
+
+    slot_to_expert = std::move(next_slot_to_expert);
+    host_expert_to_slot = std::move(next_host_expert_to_slot);
+    active_physical_slots = grown;
+    resident_slots = grown;
+    live_resident_slots = grown;
+    if (session_controller) {
+      session_controller->BumpGraphGeneration();
+    }
+    const size_t after_bytes = vmm_resident_buf->MappedBytes();
+    out_restored = after_bytes >= before_bytes ? (after_bytes - before_bytes) : 0;
+    if (copy_status.IsOK() && grown < max_physical_slots) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "MoEPacked VMM partially restored ", grown, " of ", max_physical_slots, " slots.");
+    }
+    return copy_status;
+  } catch (const std::exception& ex) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MoEPacked TryRestoreElasticBytes exception: ", ex.what());
+  } catch (...) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MoEPacked TryRestoreElasticBytes unknown exception.");
   }
-  if (d_res_down_scales && !slot_dn_sc.empty()) {
-    static_cast<void>(cudaMemcpy(
-        d_res_down_scales.get(), slot_dn_sc.data(),
-        static_cast<size_t>(grown) * sizeof(float), cudaMemcpyHostToDevice));
-  }
-  active_physical_slots = grown;
-  resident_slots = grown;
-  if (session_controller) {
-    session_controller->BumpGraphGeneration();
-  }
-  const size_t after_bytes = vmm_resident_buf->MappedBytes();
-  return after_bytes >= before_bytes ? (after_bytes - before_bytes) : 0;
+}
+
+size_t MoEPackedOffloadState::RestoreElasticBytes() noexcept {
+  size_t restored = 0;
+  static_cast<void>(TryRestoreElasticBytes(restored));
+  return restored;
 }
 
 MoEPackedOffloadState::~MoEPackedOffloadState() {
@@ -4469,24 +4593,27 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
   decode_routes.fetch_add(static_cast<uint64_t>(nrows * k), std::memory_order_relaxed);
   decode_cold_routes.fetch_add(static_cast<uint64_t>(ccount), std::memory_order_relaxed);
 
-  // Continuously update per-expert EMA routing counts, weighting the anchor + first 2 high-confidence draft rows
-  // at 1.0 and speculative tail rows at 0.35 so rejected tail drafts do not pollute the GPU expert cache working set.
-  if (is_adaptive && live_resident_slots > 0 && nrows > 0) {
-    const std::lock_guard score_lock(decode_scores_mutex);
-    ++decode_ema_steps;
+  MoEPackedOffloadState* owner = EffectiveOwner();
+  // Continuously update per-expert EMA routing counts on the physical bank owner, weighting the anchor + first 2
+  // high-confidence draft rows at 1.0 and speculative tail rows at 0.35 so rejected tail drafts do not pollute the
+  // GPU expert cache working set.
+  if (owner->is_adaptive && owner->live_resident_slots > 0 && nrows > 0 &&
+      static_cast<int>(owner->expert_ema.size()) >= num_experts) {
+    const std::lock_guard score_lock(owner->decode_scores_mutex);
+    ++owner->decode_ema_steps;
     for (int e = 0; e < num_experts; ++e) {
-      expert_ema[static_cast<size_t>(e)] *= 0.965f;
+      owner->expert_ema[static_cast<size_t>(e)] *= 0.965f;
     }
     const int total_r = std::min(nrows * k, kMoEPackedMaxDecodeRoutes);
     const int prefix_r = std::min(3 * k, total_r);
     for (int r = 0; r < total_r; ++r) {
       const int e = h_decode_pinned->all_topk_experts[r];
       if (e >= 0 && e < num_experts) {
-        expert_ema[static_cast<size_t>(e)] += (r < prefix_r) ? 1.0f : 0.35f;
+        owner->expert_ema[static_cast<size_t>(e)] += (r < prefix_r) ? 1.0f : 0.35f;
       }
     }
     if (ccount > 0) {
-      has_decode_misses.store(true, std::memory_order_relaxed);
+      owner->has_decode_misses.store(true, std::memory_order_relaxed);
     }
   }
 
@@ -4495,9 +4622,9 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
       for (auto& history : recent_cold) history >>= 1;
       warmed_experts.fill(-1);
     }
-    if (d_borrowed_weights) {
-      const std::lock_guard score_lock(decode_scores_mutex);
-      exposed_misses_ema *= 0.92f;
+    if (owner->d_borrowed_weights) {
+      const std::lock_guard score_lock(owner->decode_scores_mutex);
+      owner->exposed_misses_ema *= 0.92f;
     }
     return;
   }
@@ -4531,8 +4658,8 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
     }
   }
   decode_cold_experts.fetch_add(static_cast<uint64_t>(num_groups), std::memory_order_relaxed);
-  if (d_borrowed_weights) {
-    for (int g = 0; g < num_groups; ++g) decode_mapped_experts += !IsColdPinned(groups[g].expert);
+  if (owner->d_borrowed_weights) {
+    for (int g = 0; g < num_groups; ++g) owner->decode_mapped_experts += !owner->IsColdPinned(groups[g].expert);
   }
   if (!recent_cold.empty()) {
     std::array<bool, 512> routed{};
@@ -4545,16 +4672,16 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
       recent_cold[e] = static_cast<uint8_t>((recent_cold[e] >> 1) | (routed[e] ? 128 : 0));
     }
   }
-  if (d_borrowed_weights) {
-    const std::lock_guard score_lock(decode_scores_mutex);
-    exposed_misses_ema += 0.08f * (std::max(0.0f, static_cast<float>(num_groups) - 1.5f) - exposed_misses_ema);
+  if (owner->d_borrowed_weights) {
+    const std::lock_guard score_lock(owner->decode_scores_mutex);
+    owner->exposed_misses_ema +=
+        0.08f * (std::max(0.0f, static_cast<float>(num_groups) - 1.5f) - owner->exposed_misses_ema);
   }
   if (num_groups <= 0) {
     std::memset(h_decode_pinned->host_cold_output, 0, static_cast<size_t>(nrows * hidden_size) * sizeof(float));
     return;
   }
   decode_touched_evictable_experts.clear();
-  const MoEPackedOffloadState* owner = EffectiveOwner();
   if (!owner->is_evictable_host_expert.empty()) {
     for (int g = 0; g < num_groups; ++g) {
       const int exp = groups[g].expert;
@@ -4564,7 +4691,7 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
       }
     }
     if (!decode_touched_evictable_experts.empty()) {
-      prefill_touched_evictable.store(true, std::memory_order_relaxed);
+      owner->prefill_touched_evictable.store(true, std::memory_order_relaxed);
     }
   }
 
@@ -4833,52 +4960,9 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
 #endif
           }
         }
-      } else {
-        const float* x_ptrs[kMoEPackedMaxDecodeRows];
-        for (int r = 0; r < R; ++r) {
-          x_ptrs[r] = x_f32_buf.data() + static_cast<size_t>(groups[g].token_rows[r]) * kMoEPackedMaxHiddenSize;
-        }
-        int j = ch_start;
-        for (; j + 2 <= ch_end; j += 2) {
-          const uint8_t* g_row0 = exp_gate_base + static_cast<size_t>(j) * gate_row_bytes;
-          const uint8_t* u_row0 = exp_up_base + static_cast<size_t>(j) * up_row_bytes;
-          const uint8_t* g_row1 = g_row0 + gate_row_bytes;
-          const uint8_t* u_row1 = u_row0 + up_row_bytes;
-          float g_dots0[kMoEPackedMaxDecodeRows];
-          float u_dots0[kMoEPackedMaxDecodeRows];
-          float g_dots1[kMoEPackedMaxDecodeRows];
-          float u_dots1[kMoEPackedMaxDecodeRows];
-          GgufDualDot2ChCpu(g_row0, u_row0, g_row1, u_row1, gate_type, up_type, hidden_size, x_ptrs, R,
-                            g_dots0, u_dots0, g_dots1, u_dots1);
-          for (int r = 0; r < R; ++r) {
-            const float gv0 = RoundToActivationType(g_dots0[r], is_bf16);
-            const float uv0 = RoundToActivationType(u_dots0[r], is_bf16);
-            const float sw0 = uv0 * (gv0 / (1.0f + std::exp(-gv0)));
-            group_inter[static_cast<size_t>(r) * inter_size + j + 0] = RoundToActivationType(sw0, is_bf16);
-
-            const float gv1 = RoundToActivationType(g_dots1[r], is_bf16);
-            const float uv1 = RoundToActivationType(u_dots1[r], is_bf16);
-            const float sw1 = uv1 * (gv1 / (1.0f + std::exp(-gv1)));
-            group_inter[static_cast<size_t>(r) * inter_size + j + 1] = RoundToActivationType(sw1, is_bf16);
-          }
-        }
-        for (; j < ch_end; ++j) {
-          const uint8_t* g_row = exp_gate_base + static_cast<size_t>(j) * gate_row_bytes;
-          const uint8_t* u_row = exp_up_base + static_cast<size_t>(j) * up_row_bytes;
-          float g_dots[kMoEPackedMaxDecodeRows];
-          float u_dots[kMoEPackedMaxDecodeRows];
-          GgufDualDotRowCpu(g_row, u_row, gate_type, up_type, hidden_size, x_ptrs, R, g_dots, u_dots);
-          for (int r = 0; r < R; ++r) {
-            const float gv = RoundToActivationType(g_dots[r], is_bf16);
-            const float uv = RoundToActivationType(u_dots[r], is_bf16);
-            const float swiglu = uv * (gv / (1.0f + std::exp(-gv)));
-            group_inter[static_cast<size_t>(r) * inter_size + j] = RoundToActivationType(swiglu, is_bf16);
-          }
-        }
+        return;
       }
-      return;
-    }
-    const float* x_ptrs[kMoEPackedMaxDecodeRows];
+      const float* x_ptrs[kMoEPackedMaxDecodeRows];
     for (int r = 0; r < R; ++r) {
       x_ptrs[r] = x_f32_buf.data() + static_cast<size_t>(groups[g].token_rows[r]) * kMoEPackedMaxHiddenSize;
     }
@@ -6079,12 +6163,15 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
       st->is_evictable_host_expert.assign(static_cast<size_t>(st->num_experts), 0);
       const int32_t max_cold_to_evict = std::max<int32_t>(0, (st->num_experts - st->core_slots) - plan.host_cache_slots);
       int32_t evicted_cnt = 0;
+      auto is_permanent_core_expert = [&](int32_t exp) noexcept {
+        const int32_t slot = st->host_expert_to_slot[static_cast<size_t>(exp)];
+        return slot >= 0 && slot < st->core_slots;
+      };
       for (auto it = plan.ranked_experts.rbegin();
            it != plan.ranked_experts.rend() && evicted_cnt < max_cold_to_evict; ++it) {
         const int32_t exp = *it;
         if (exp < 0 || exp >= st->num_experts) continue;
-        if (st->host_expert_to_slot[static_cast<size_t>(exp)] >= 0 ||
-            st->is_evictable_host_expert[static_cast<size_t>(exp)] != 0) {
+        if (is_permanent_core_expert(exp) || st->is_evictable_host_expert[static_cast<size_t>(exp)] != 0) {
           continue;
         }
         st->is_evictable_host_expert[static_cast<size_t>(exp)] = 1;
@@ -6092,8 +6179,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
         ++evicted_cnt;
       }
       for (int32_t exp = st->num_experts - 1; exp >= 0 && evicted_cnt < max_cold_to_evict; --exp) {
-        if (st->host_expert_to_slot[static_cast<size_t>(exp)] >= 0 ||
-            st->is_evictable_host_expert[static_cast<size_t>(exp)] != 0) {
+        if (is_permanent_core_expert(exp) || st->is_evictable_host_expert[static_cast<size_t>(exp)] != 0) {
           continue;
         }
         st->is_evictable_host_expert[static_cast<size_t>(exp)] = 1;
@@ -6343,6 +6429,23 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
 }
 
 template <typename T>
+bool MoEPacked<T>::HasElasticSlab() const noexcept {
+  return offload_state_ ? offload_state_->HasElasticSlab() : false;
+}
+
+template <typename T>
+Status MoEPacked<T>::TryEvictElasticBytes(size_t target_bytes_to_free, size_t& out_freed) noexcept {
+  out_freed = 0;
+  return offload_state_ ? offload_state_->TryEvictElasticBytes(target_bytes_to_free, out_freed) : Status::OK();
+}
+
+template <typename T>
+Status MoEPacked<T>::TryRestoreElasticBytes(size_t& out_restored) noexcept {
+  out_restored = 0;
+  return offload_state_ ? offload_state_->TryRestoreElasticBytes(out_restored) : Status::OK();
+}
+
+template <typename T>
 size_t MoEPacked<T>::EvictElasticBytes(size_t target_bytes_to_free) noexcept {
   return offload_state_ ? offload_state_->EvictElasticBytes(target_bytes_to_free) : 0;
 }
@@ -6506,24 +6609,37 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
     // Fast pure-GPU path (both decode AND chunked prefill!) whenever all experts of this physical layer are resident.
     const int32_t occ_slots = owner.ActiveOccupiedSlots();
     if (occ_slots >= st.num_experts && min_expert_weight <= 0.0f) {
-      const int64_t full_chunk_cap = std::min<int64_t>(num_rows, kMoEPackedMaxChunkRows);
+      int64_t full_chunk_cap = std::min<int64_t>(num_rows, kMoEPackedMaxChunkRows);
       MoEPackedParams p{};
       fill_common_params(p);
-      p.num_rows = static_cast<int>(full_chunk_cap);
+      owner.SetResidentParams(p);
       p.gate_up_scales = owner.d_res_gate_up_scales.get();
       p.down_scales = owner.d_res_down_scales.get();
       p.expert_to_slot = owner.d_expert_to_slot.get();
       p.physical_slots = owner.active_physical_slots;
 
       size_t ws_bytes = 0;
-      ORT_RETURN_IF_ERROR(GetMoEPackedWorkspaceBytes(p, sizeof(T), ws_bytes));
+      for (;;) {
+        p.num_rows = static_cast<int>(full_chunk_cap);
+        ORT_RETURN_IF_ERROR(GetMoEPackedWorkspaceBytes(p, sizeof(T), ws_bytes));
+        if (offload_policy_.device_working_bytes == 0 ||
+            ws_bytes <= static_cast<size_t>(offload_policy_.device_working_bytes) || full_chunk_cap <= 1) {
+          break;
+        }
+        full_chunk_cap = (full_chunk_cap + 1) / 2;
+      }
+      ORT_RETURN_IF(offload_policy_.device_working_bytes > 0 &&
+                        ws_bytes > static_cast<size_t>(offload_policy_.device_working_bytes),
+                    "MoEPacked full-resident workspace (", ws_bytes,
+                    " bytes for 1 row) exceeds session.moe.offload.device_working_bytes (",
+                    offload_policy_.device_working_bytes, ").");
       auto workspace = GetScratchBuffer<uint8_t>(ws_bytes, GetComputeStream(context));
       const uint8_t* in_bytes_full = static_cast<const uint8_t*>(input->DataRaw());
       const uint8_t* rp_bytes_full = static_cast<const uint8_t*>(router_probs->DataRaw());
       uint8_t* out_bytes_full = static_cast<uint8_t*>(output->MutableDataRaw());
       const size_t rp_elem_bytes = router_probs->DataType()->Size();
-      for (int64_t r0 = 0; r0 < num_rows; r0 += kMoEPackedMaxChunkRows) {
-        const int64_t chunk_rows = std::min<int64_t>(kMoEPackedMaxChunkRows, num_rows - r0);
+      for (int64_t r0 = 0; r0 < num_rows; r0 += full_chunk_cap) {
+        const int64_t chunk_rows = std::min<int64_t>(full_chunk_cap, num_rows - r0);
         MoEPackedParams cp = p;
         cp.num_rows = static_cast<int>(chunk_rows);
         const size_t in_off = SafeInt<size_t>(r0) * hidden_size * sizeof(T);

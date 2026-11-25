@@ -12,7 +12,9 @@
 #include <type_traits>
 #include <vector>
 
+#include "contrib_ops/cpu/moe/qmoe_shared_layout.h"
 #include "contrib_ops/cpu/quantization/gguf_quant_tables.h"
+#include "contrib_ops/cuda/moe/moe_packed_cpu.h"
 #include "gtest/gtest.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -1071,6 +1073,38 @@ TEST(MoEPackedRoutingTest, QuantizedPrefill32And64RouteTilesParity) {
     }
   }
 }
+
+#if ORT_MOE_PACKED_CPU_X86_64
+TEST(MoEPackedRoutingTest, Avx2SituSmallInputAndNanRegression) {
+  if (!onnxruntime::contrib::qmoe_shared::CpuHasAvx2FmaF16c()) {
+    GTEST_SKIP() << "Requires AVX2 + FMA + F16C";
+  }
+  const float nan_v = std::numeric_limits<float>::quiet_NaN();
+  alignas(32) const float gate_in[8] = {1.0f, -1.0f, 1e-4f, -1e-4f, 0.0f, 0.5f, nan_v, 1.0f};
+  alignas(32) const float up_in[8] = {1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1e-3f, 1.0f, nan_v};
+  alignas(32) float out[8] = {};
+  constexpr float kBeta = 4.0f;
+  constexpr float kLinearBeta = 1e8f;
+  onnxruntime::contrib::cuda::moe_packed_cpu::ApplyFc1ActBf16Avx2(
+      gate_in, up_in, out, 8, /*gu_scale=*/1.0f, /*situ=*/true, kBeta, kLinearBeta);
+
+  auto eval_ref = [](float gd, float ud) -> float {
+    const float gv = BFloat16(gd).ToFloat();
+    const float uv = BFloat16(ud).ToFloat();
+    const float sig = 1.0f / (1.0f + std::exp(-gv));
+    const float g_act = (kBeta * std::tanh(gv / kBeta)) * sig;
+    const float u_act = (kLinearBeta * std::tanh(uv / kLinearBeta));
+    return BFloat16(g_act * u_act).ToFloat();
+  };
+
+  EXPECT_FLOAT_EQ(out[0], 0.71484375f);
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_FLOAT_EQ(out[i], eval_ref(gate_in[i], up_in[i])) << "i=" << i;
+  }
+  EXPECT_TRUE(std::isnan(out[6]));
+  EXPECT_TRUE(std::isnan(out[7]));
+}
+#endif
 
 }  // namespace
 }  // namespace onnxruntime::test
