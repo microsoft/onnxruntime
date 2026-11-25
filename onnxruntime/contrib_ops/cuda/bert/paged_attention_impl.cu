@@ -2027,8 +2027,11 @@ __global__ void __launch_bounds__(128, 2) PagedDecodeGroupedTcInt8H128Kernel(
     float m0 = -FLT_MAX, m1 = -FLT_MAX;
     float l0 = 0.0f, l1 = 0.0f;
     float o_acc[16][4] = {};
-    const bool aligned_page_tiles = ((block_size & 31) == 0);
-    const bool use_cp_async_pipe = aligned_page_tiles && ((n_begin & 31) == 0);
+    const bool aligned_page_tiles = (block_size >= 32) && ((block_size & 31) == 0);
+    const bool kv_ptr_aligned16 =
+        ((reinterpret_cast<uintptr_t>(key_cache) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(value_cache) & 15u) == 0);
+    const bool use_cp_async_pipe = aligned_page_tiles && kv_ptr_aligned16 && ((n_begin & 31) == 0);
 
     auto issue_d_i8_async = [&](int tile_n0, int stg) {
       const int page_idx = tile_n0 / block_size;
@@ -2261,6 +2264,9 @@ __global__ void __launch_bounds__(128, 2) PagedDecodeGroupedTcInt8H128Kernel(
         }
       }
     }
+    if (q_base + 16 < seq_q_len) {
+      __syncthreads();
+    }
   }
 #endif
 }
@@ -2365,8 +2371,11 @@ __global__ void __launch_bounds__(256, 1) PagedNonCausalPrefillTcInt8H128Kernel(
   float m0 = -FLT_MAX, m1 = -FLT_MAX;
   float l0 = 0.0f, l1 = 0.0f;
   float o_acc[16][4] = {};
-  const bool aligned_page_tiles = ((block_size & 31) == 0);
-  const bool use_cp_async_pipe = aligned_page_tiles && ((n_begin & 31) == 0);
+  const bool aligned_page_tiles = (block_size >= 32) && ((block_size & 31) == 0);
+  const bool kv_ptr_aligned16 =
+      ((reinterpret_cast<uintptr_t>(key_cache) & 15u) == 0) &&
+      ((reinterpret_cast<uintptr_t>(value_cache) & 15u) == 0);
+  const bool use_cp_async_pipe = aligned_page_tiles && kv_ptr_aligned16 && ((n_begin & 31) == 0);
 
   auto issue_nc_i8_async = [&](int tile_n0, int stg) {
     const int page_idx = tile_n0 / block_size;
@@ -4202,8 +4211,11 @@ __global__ __launch_bounds__(128) void RelVerifyTcSplitKvKernel(
   constexpr float kLog2E = 1.4426950408889634f;
   constexpr float kLn2 = 0.6931471805599453f;
   const float scale_log2 = p.scale * kLog2E;
-  const bool aligned_page_tiles = ((p.block_size & 31) == 0);
-  const bool use_cp_async_pipe = kInt8Kv && aligned_page_tiles && ((n_begin & 31) == 0);
+  const bool aligned_page_tiles = (p.block_size >= 32) && ((p.block_size & 31) == 0);
+  const bool kv_ptr_aligned16 =
+      ((reinterpret_cast<uintptr_t>(key_cache) & 15u) == 0) &&
+      ((reinterpret_cast<uintptr_t>(value_cache) & 15u) == 0);
+  const bool use_cp_async_pipe = kInt8Kv && aligned_page_tiles && kv_ptr_aligned16 && ((n_begin & 31) == 0);
 
   auto issue_v_i8_async = [&](int tile_n0, int stg) {
     if constexpr (kInt8Kv) {
@@ -4703,7 +4715,10 @@ __global__ __launch_bounds__((kBlockM / 16) * 96, (kBlockM == 32) ? 2 : 1) void 
   constexpr float kLog2E = 1.4426950408889634f;
   constexpr float kLn2 = 0.6931471805599453f;
   const float scale_log2 = p.scale * kLog2E;
-  const bool aligned_page_tiles = ((p.block_size & 31) == 0);
+  const bool aligned_page_tiles = (p.block_size >= 32) && ((p.block_size & 31) == 0);
+  const bool kv_ptr_aligned16 =
+      ((reinterpret_cast<uintptr_t>(key_cache) & 15u) == 0) &&
+      ((reinterpret_cast<uintptr_t>(value_cache) & 15u) == 0);
 
   auto issue_i8_tile_async = [&](int tile_n0, int stage) {
     if constexpr (kInt8Kv && kBlockM == 64) {
@@ -4732,7 +4747,8 @@ __global__ __launch_bounds__((kBlockM / 16) * 96, (kBlockM == 32) ? 2 : 1) void 
     }
   };
 
-  const bool use_cp_async_pipe = (kInt8Kv && kBlockM == 64) && aligned_page_tiles && ((kv_begin & 31) == 0);
+  const bool use_cp_async_pipe =
+      (kInt8Kv && kBlockM == 64) && aligned_page_tiles && kv_ptr_aligned16 && ((kv_begin & 31) == 0);
   if constexpr (kInt8Kv && kBlockM == 64) {
     if (use_cp_async_pipe && kv_begin < kv_end) {
       issue_i8_tile_async(kv_begin, 0);
