@@ -160,8 +160,16 @@ std::optional<MoeGemmProfiler::Config> MoeGemmProfiler::runProfiling(int maxM, c
     stream_guard.reset(stream);
   }
 
-  // Reserve() keeps this one-off scratch out of the arena so profiling across many MoE nodes and M buckets
-  // does not permanently grow the BFC arena; synchronize the profiling stream before returning reserved memory.
+  // RAII guards so any throw between allocation and the end of this function still releases
+  // the workspace, the profiling stream, and the timing events. Without these, exceptions
+  // escaping backend_.prepare(), cudaEventRecord(), or cudaEventSynchronize() would leak.
+  // Reserve() keeps this one-off scratch out of the arena. BFCArena keeps every region it grows, and
+  // this stream-less request cannot reuse a chunk the compute stream has since used (FindChunkPtr), so
+  // each profiled node and M bucket could otherwise leave a workspace-sized region behind. Reserved
+  // memory goes straight back to the device on Free, so the stream is drained first; the guard is
+  // declared after stream_guard so a private stream outlives it.
+  // On the built-in CUDA EP a failed Reserve() throws instead of returning nullptr (BFCArena::Reserve() goes straight
+  // to the device allocator). Both mean no config, so the caller falls back to tactics[0].
   void* workspace = nullptr;
   try {
     workspace = allocator_->Reserve(workspace_size);
@@ -177,7 +185,7 @@ std::optional<MoeGemmProfiler::Config> MoeGemmProfiler::runProfiling(int maxM, c
   std::unique_ptr<void, std::function<void(void*)>> workspace_guard(
       workspace, [a = allocator_, stream](void* p) {
         if (cudaStreamSynchronize(stream) != cudaSuccess) {
-          cudaGetLastError();
+          cudaGetLastError();  // Clear error
         }
         a->Free(p);
       });

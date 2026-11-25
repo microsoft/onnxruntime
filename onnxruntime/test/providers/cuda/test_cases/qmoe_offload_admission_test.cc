@@ -24,7 +24,9 @@
 #include "gtest/gtest.h"
 
 #include "core/common/status.h"
+#include "core/framework/config_options.h"
 #include "core/framework/moe_offload_plan.h"
+#include "core/providers/cuda/cuda_vmm_buffer.h"
 #include "core/providers/cuda/qmoe_session_controller.h"
 
 namespace onnxruntime {
@@ -40,7 +42,7 @@ constexpr uint64_t kDeviceSlotBytes = 100;
 constexpr uint64_t kHostSlotBytes = 1000;
 
 // Reports a 64 byte lookup table, 100 bytes per device expert slot and 1000 bytes per host expert.
-class MockOffloadNode final : public moe_offload::IMoeOffloadNode {
+class MockOffloadNode : public moe_offload::IMoeOffloadNode {
  public:
   MockOffloadNode(int32_t layer_index, int32_t num_experts) {
     descriptor_.stable_node_id = "moe_" + std::to_string(layer_index);
@@ -628,6 +630,44 @@ TEST(QMoEOffloadAdmissionTest, LargeBoundedHostCapStaysWithinLimitOnLowRamHost) 
   }
 }
 
+TEST(QMoEOffloadAdmissionTest, AutoWorkingBytesScalesForFullAndPipelineSplitStages) {
+  constexpr uint64_t kDefaultWorking = 256ULL << 20;
+
+  // Full 48-layer model on a 16 GiB GPU -> 560 MiB working pool.
+  EXPECT_EQ(QMoESessionController::AutoDeviceWorkingBytesForStage(
+                /*num_layers=*/48, /*total_vram=*/16ULL << 30, /*total_full_gpu_bytes=*/20ULL << 30,
+                kDefaultWorking, /*explicit_working_bytes=*/false),
+            560ULL << 20);
+
+  // Two-GPU pipeline split Stage 1 (24 layers) on a 16 GiB GPU -> 560 MiB working pool.
+  EXPECT_EQ(QMoESessionController::AutoDeviceWorkingBytesForStage(
+                /*num_layers=*/24, /*total_vram=*/16ULL << 30, /*total_full_gpu_bytes=*/10ULL << 30,
+                kDefaultWorking, /*explicit_working_bytes=*/false),
+            560ULL << 20);
+
+  // Two-GPU pipeline split Stage 0 (24 layers) on a 12 GiB GPU (e.g. RTX 3060) -> 384 MiB working pool.
+  EXPECT_EQ(QMoESessionController::AutoDeviceWorkingBytesForStage(
+                /*num_layers=*/24, /*total_vram=*/12ULL << 30, /*total_full_gpu_bytes=*/10ULL << 30,
+                kDefaultWorking, /*explicit_working_bytes=*/false),
+            384ULL << 20);
+
+  // Explicit working bytes override is always preserved verbatim.
+  EXPECT_EQ(QMoESessionController::AutoDeviceWorkingBytesForStage(
+                /*num_layers=*/24, /*total_vram=*/12ULL << 30, /*total_full_gpu_bytes=*/10ULL << 30,
+                192ULL << 20, /*explicit_working_bytes=*/true),
+            192ULL << 20);
+
+  // Small unit-test / toy graphs (< 4 layers or < 2 GiB full expert weights) keep the default working bytes.
+  EXPECT_EQ(QMoESessionController::AutoDeviceWorkingBytesForStage(
+                /*num_layers=*/2, /*total_vram=*/16ULL << 30, /*total_full_gpu_bytes=*/10ULL << 30,
+                kDefaultWorking, /*explicit_working_bytes=*/false),
+            kDefaultWorking);
+  EXPECT_EQ(QMoESessionController::AutoDeviceWorkingBytesForStage(
+                /*num_layers=*/8, /*total_vram=*/12ULL << 30, /*total_full_gpu_bytes=*/512ULL << 20,
+                kDefaultWorking, /*explicit_working_bytes=*/false),
+            kDefaultWorking);
+}
+
 #if defined(__linux__)
 namespace {
 
@@ -976,6 +1016,227 @@ TEST(QMoEOffloadAdmissionTest, RuntimeElasticReclaimStopsAtTargetContinuesOnPart
   EXPECT_EQ(evicted, 0u);
   EXPECT_EQ(l2.CurrentElasticEvictedBytes(), 0u);
   EXPECT_EQ(l1.CurrentElasticEvictedBytes(), 0u);
+TEST(QMoEOffloadAdmissionTest, CudaVmmMultiBankBufferShrinkAndGrowPreservesCoreAndBasePointers) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+    GTEST_SKIP() << "No CUDA device available.";
+  }
+  constexpr size_t kSlotBytes = 512 * 1024;  // 512 KiB/slot -> 4 slots per 2 MiB page
+  const size_t bank_slot_bytes[3] = {kSlotBytes, kSlotBytes, kSlotBytes};
+  auto vmm = CudaVmmMultiBankBuffer::TryCreate(/*device_id=*/0, bank_slot_bytes, 3, /*max_slots=*/16, /*min_slots=*/4);
+  if (!vmm) {
+    GTEST_SKIP() << "CUDA Driver VMM API not available on this host.";
+  }
+  uint8_t* const b0 = vmm->BankPtr(0);
+  uint8_t* const b1 = vmm->BankPtr(1);
+  uint8_t* const b2 = vmm->BankPtr(2);
+  const size_t full_bytes = vmm->MappedBytes();
+  EXPECT_EQ(vmm->ActiveSlots(), 16);
+  EXPECT_GE(full_bytes, 3 * 16 * kSlotBytes);
+
+  ASSERT_EQ(cudaMemset(b0, 0x5A, 4 * kSlotBytes), cudaSuccess);
+  ASSERT_EQ(cudaMemset(b1, 0x3C, 4 * kSlotBytes), cudaSuccess);
+  ASSERT_EQ(cudaMemset(b2, 0xA5, 4 * kSlotBytes), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  const size_t freed = vmm->ShrinkToSlots(4);
+  EXPECT_GT(freed, 0u);
+  EXPECT_EQ(vmm->ActiveSlots(), 4);
+  EXPECT_EQ(vmm->BankPtr(0), b0);
+  EXPECT_EQ(vmm->BankPtr(1), b1);
+  EXPECT_EQ(vmm->BankPtr(2), b2);
+
+  uint8_t host_check[16]{};
+  ASSERT_EQ(cudaMemcpy(host_check, b0, sizeof(host_check), cudaMemcpyDeviceToHost), cudaSuccess);
+  for (uint8_t v : host_check) EXPECT_EQ(v, 0x5Au);
+
+  EXPECT_EQ(vmm->GrowToSlots(16), 16);
+  EXPECT_EQ(vmm->MappedBytes(), full_bytes);
+  EXPECT_EQ(vmm->EvictedBytes(), 0u);
+}
+
+TEST(QMoEOffloadAdmissionTest, PeerDevicePolicyParsingAndValidation) {
+  {
+    ConfigOptions cfg;
+    ASSERT_TRUE(cfg.AddConfigEntry("session.moe.offload.mode", "required").IsOK());
+    ASSERT_TRUE(cfg.AddConfigEntry("session.moe.offload.peer_device_ids", "auto").IsOK());
+    ASSERT_TRUE(cfg.AddConfigEntry("session.moe.offload.peer_device_expert_bytes", "1048576").IsOK());
+    MoeOffloadSessionPolicy parsed{};
+    ASSERT_TRUE(MoeOffloadSessionPolicy::ParseFromConfigOptions(cfg, {}, parsed).IsOK());
+    EXPECT_TRUE(parsed.peer_devices_auto);
+    EXPECT_TRUE(parsed.peer_device_ids.empty());
+    EXPECT_FALSE(parsed.peer_device_expert_bytes.is_auto);
+    EXPECT_EQ(parsed.peer_device_expert_bytes.bytes, 1048576u);
+  }
+  {
+    // Up to 7 peer GPUs (= 8 GPUs total including primary) is valid.
+    ConfigOptions cfg8;
+    ASSERT_TRUE(cfg8.AddConfigEntry("session.moe.offload.peer_device_ids", "1,2,3,4,5,6,7").IsOK());
+    MoeOffloadSessionPolicy parsed{};
+    ASSERT_TRUE(MoeOffloadSessionPolicy::ParseFromConfigOptions(cfg8, {}, parsed).IsOK());
+    ASSERT_EQ(parsed.peer_device_ids.size(), 7u);
+    EXPECT_EQ(parsed.peer_device_ids[0], 1);
+    EXPECT_EQ(parsed.peer_device_ids[6], 7);
+  }
+  {
+    // >7 peer GPUs (9+ GPUs total) or duplicate ordinals must fail validation.
+    ConfigOptions too_many;
+    ASSERT_TRUE(too_many.AddConfigEntry("session.moe.offload.peer_device_ids", "1,2,3,4,5,6,7,8").IsOK());
+    MoeOffloadSessionPolicy parsed{};
+    EXPECT_FALSE(MoeOffloadSessionPolicy::ParseFromConfigOptions(too_many, {}, parsed).IsOK());
+
+    ConfigOptions dup;
+    ASSERT_TRUE(dup.AddConfigEntry("session.moe.offload.peer_device_ids", "1,2,1").IsOK());
+    EXPECT_FALSE(MoeOffloadSessionPolicy::ParseFromConfigOptions(dup, {}, parsed).IsOK());
+  }
+  {
+    ConfigOptions bad;
+    ASSERT_TRUE(bad.AddConfigEntry("session.moe.offload.peer_device_ids", "gpuX").IsOK());
+    MoeOffloadSessionPolicy parsed{};
+    EXPECT_FALSE(MoeOffloadSessionPolicy::ParseFromConfigOptions(bad, {}, parsed).IsOK());
+
+    // Singular `session.moe.offload.peer_device_id` is not supported and must be rejected as an unknown key.
+    ConfigOptions singular_key;
+    ASSERT_TRUE(singular_key.AddConfigEntry("session.moe.offload.peer_device_id", "1").IsOK());
+    EXPECT_FALSE(MoeOffloadSessionPolicy::ParseFromConfigOptions(singular_key, {}, parsed).IsOK());
+  }
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count >= 1) {
+    MockOffloadNode n0(0, 8);
+    MoeOffloadSessionPolicy policy = StaticPolicy(kFixedTableBytes + 2 * kDeviceSlotBytes);
+    policy.peer_device_ids = {0};  // same as primary device_id=0 -> must fail
+    QMoESessionController controller(0);
+    int32_t l0 = 0;
+    controller.RegisterMoeOffloadNode(&n0, policy, l0);
+    QMoESessionController::SessionPlanReport report;
+    EXPECT_FALSE(controller.PlanAndAdmitSession(report).IsOK());
+  }
+}
+
+TEST(QMoEOffloadAdmissionTest, PeerDeviceAdmitsDisjointTier1ExpertsOnTwoGpus) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 2) {
+    GTEST_SKIP() << "Requires at least 2 visible CUDA devices.";
+  }
+  class PeerMockNode final : public MockOffloadNode {
+   public:
+    using MockOffloadNode::MockOffloadNode;
+    int NumPeerDevices() const noexcept override { return static_cast<int>(Plan().peers.size()); }
+    int PeerDeviceId(int idx = 0) const noexcept override {
+      return (idx >= 0 && static_cast<size_t>(idx) < Plan().peers.size())
+                 ? Plan().peers[static_cast<size_t>(idx)].device_id
+                 : -1;
+    }
+  };
+
+  PeerMockNode n0(0, 16);
+  PeerMockNode n1(1, 16);
+  MoeOffloadSessionPolicy policy = StaticPolicy(2 * kFixedTableBytes + 8 * kDeviceSlotBytes);
+  policy.peer_device_ids = {1};
+  policy.peer_device_expert_bytes.is_auto = false;
+  policy.peer_device_expert_bytes.bytes = 2 * kFixedTableBytes + 12 * kDeviceSlotBytes;
+
+  QMoESessionController controller(0);
+  int32_t l0 = 0, l1 = 1;
+  controller.RegisterMoeOffloadNode(&n0, policy, l0);
+  controller.RegisterMoeOffloadNode(&n1, policy, l1);
+  QMoESessionController::SessionPlanReport report;
+  ASSERT_TRUE(controller.PlanAndAdmitSession(report).IsOK());
+
+  EXPECT_EQ(controller.NumPeerDevices(), 1);
+  EXPECT_EQ(controller.PeerDeviceId(0), 1);
+  EXPECT_NE(controller.PeerDecodeStream(0), nullptr);
+  EXPECT_EQ(n0.Plan().resident_slots, 4);
+  EXPECT_EQ(n1.Plan().resident_slots, 4);
+  ASSERT_EQ(n0.Plan().peers.size(), 1u);
+  ASSERT_EQ(n1.Plan().peers.size(), 1u);
+  EXPECT_EQ(n0.Plan().peers[0].device_id, 1);
+  EXPECT_EQ(n1.Plan().peers[0].device_id, 1);
+  EXPECT_EQ(n0.Plan().TotalPeerResidentSlots(), 6);
+  EXPECT_EQ(n1.Plan().TotalPeerResidentSlots(), 6);
+
+  for (const PeerMockNode* node : {&n0, &n1}) {
+    for (int32_t pe : node->Plan().peers[0].initial_resident_experts) {
+      EXPECT_EQ(std::find(node->Plan().initial_resident_experts.begin(),
+                          node->Plan().initial_resident_experts.end(), pe),
+                node->Plan().initial_resident_experts.end())
+          << "Peer expert " << pe << " duplicated primary GPU resident expert!";
+    }
+  }
+}
+
+TEST(QMoEOffloadAdmissionTest, MultiPeerUpToEightGpusAdmitsGloballyDisjointExperts) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 1) {
+    GTEST_SKIP() << "Requires at least 1 visible CUDA device.";
+  }
+  class MultiPeerMockNode final : public MockOffloadNode {
+   public:
+    using MockOffloadNode::MockOffloadNode;
+    int NumPeerDevices() const noexcept override { return static_cast<int>(Plan().peers.size()); }
+    int PeerDeviceId(int idx = 0) const noexcept override {
+      return (idx >= 0 && static_cast<size_t>(idx) < Plan().peers.size())
+                 ? Plan().peers[static_cast<size_t>(idx)].device_id
+                 : -1;
+    }
+  };
+
+  // 2 layers x 64 experts = 128 experts total. Primary GPU admits 4/layer, each of 7 peer GPUs admits 8/layer ->
+  // 4 + 7 * 8 = 60 experts/layer across 8 GPUs, all pairwise disjoint.
+  MultiPeerMockNode n0(0, 64);
+  MultiPeerMockNode n1(1, 64);
+  MoeOffloadSessionPolicy policy = StaticPolicy(2 * kFixedTableBytes + 8 * kDeviceSlotBytes);
+  policy.peer_devices_auto = true;
+  policy.peer_device_expert_bytes.is_auto = false;
+  policy.peer_device_expert_bytes.bytes = 2 * kFixedTableBytes + 16 * kDeviceSlotBytes;
+
+  QMoESessionController controller(0);
+  std::vector<QMoESessionController::PeerDeviceProbeInfo> mock_peers;
+  for (int d = 1; d <= 7; ++d) {
+    QMoESessionController::PeerDeviceProbeInfo info{};
+    info.device_id = d;
+    info.compute_major = 8;
+    info.usable_free_bytes = (8ULL + static_cast<uint64_t>(8 - d)) << 30;
+    info.total_vram_bytes = 16ULL << 30;
+    info.sm_count = 36;
+    info.clock_khz = 2000000;
+    info.mock_only = true;
+    mock_peers.push_back(info);
+  }
+  controller.SetPeerTopologyForTesting(mock_peers);
+  int32_t l0 = 0, l1 = 1;
+  controller.RegisterMoeOffloadNode(&n0, policy, l0);
+  controller.RegisterMoeOffloadNode(&n1, policy, l1);
+
+  QMoESessionController::SessionPlanReport report;
+  ASSERT_TRUE(controller.PlanAndAdmitSession(report).IsOK());
+  EXPECT_EQ(controller.NumPeerDevices(), 7);
+
+  for (const MultiPeerMockNode* node : {&n0, &n1}) {
+    ASSERT_EQ(node->Plan().peers.size(), 7u);
+    EXPECT_EQ(node->Plan().resident_slots, 4);
+    EXPECT_EQ(node->Plan().TotalPeerResidentSlots(), 56);
+    std::vector<uint8_t> seen(64, 0);
+    for (int32_t e : node->Plan().initial_resident_experts) {
+      ASSERT_GE(e, 0);
+      ASSERT_LT(e, 64);
+      EXPECT_EQ(seen[static_cast<size_t>(e)], 0u);
+      seen[static_cast<size_t>(e)] = 1;
+    }
+    for (size_t p = 0; p < node->Plan().peers.size(); ++p) {
+      EXPECT_EQ(node->Plan().peers[p].device_id, static_cast<int32_t>(p + 1));
+      EXPECT_EQ(node->Plan().peers[p].resident_slots, 8);
+      for (int32_t pe : node->Plan().peers[p].initial_resident_experts) {
+        ASSERT_GE(pe, 0);
+        ASSERT_LT(pe, 64);
+        EXPECT_EQ(seen[static_cast<size_t>(pe)], 0u)
+            << "Duplicate expert " << pe << " admitted on peer index " << p;
+        seen[static_cast<size_t>(pe)] = 1;
+      }
+    }
+  }
+  EXPECT_NE(report.summary.find("peer_devices=1,2,3,4,5,6,7"), std::string::npos);
+  EXPECT_NE(report.summary.find("peer_resident_slots=112"), std::string::npos);
 }
 
 }  // namespace test

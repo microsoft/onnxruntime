@@ -4,6 +4,7 @@
 #include "contrib_ops/cuda/bert/gated_add.h"
 #include "contrib_ops/cuda/bert/gated_add_impl.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
 // Include env_var_utils.h after cuda_common.h (see hyper_connection_low_rank_mix_impl.cu).
 #include "core/platform/env_var_utils.h"
@@ -37,6 +38,16 @@ Status GatedAdd<T>::ComputeInternal(OpKernelContext* context) const {
 
   const Tensor* x = context->Input<Tensor>(0);
   const Tensor* y = context->Input<Tensor>(1);
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    // A MoE node whose routed output feeds only this GatedAdd may have deferred its merge/finalize to here.
+    if (auto controller = GetQMoESessionController();
+        controller != nullptr && controller->SharedExpertBridge().HasPending()) {
+      ORT_RETURN_IF(controller->SharedExpertBridge().Consume(Stream(context),
+                                                             x ? x->DataRaw() : nullptr,
+                                                             y ? y->DataRaw() : nullptr) != 0,
+                    "GatedAdd deferred MoE merge/finalize launch failed.");
+    }
+  }
   const Tensor* gate = context->Input<Tensor>(2);
   const Tensor* gate_weight = context->Input<Tensor>(3);
   const TensorShape& shape = x->Shape();

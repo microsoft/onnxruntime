@@ -937,6 +937,20 @@ __global__ __launch_bounds__(256) void MatMulPackedBf16DequantFastKernel(
       gguf_cuda::DecodeGgufSubBlock8SmemLutTpl<kCompileType>(row_ptr, p.ggml_type, sb32_idx, half16 * 2 + 1, s_lut, hi8);
       dst_u4[0] = gguf_cuda::PackFloat8ToBf16x2(lo8);
       dst_u4[1] = gguf_cuda::PackFloat8ToBf16x2(hi8);
+    } else if constexpr (kCompileType == gguf_quant::kGgmlTypeQ6_K) {
+      if ((p.k & 127) == 0) {
+        break;  // Handled by vectorized 128-element SWAR loop below.
+      }
+      float w_vals[16];
+      gguf_cuda::DecodeGgufSubBlock16Impl<kCompileType>(row_ptr, sb32_idx, half16, w_vals);
+      float lo8[8], hi8[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        lo8[j] = w_vals[j];
+        hi8[j] = w_vals[j + 8];
+      }
+      dst_u4[0] = gguf_cuda::PackFloat8ToBf16x2(lo8);
+      dst_u4[1] = gguf_cuda::PackFloat8ToBf16x2(hi8);
     } else {
       float w_vals[16];
       gguf_cuda::DecodeGgufSubBlock16Impl<kCompileType>(row_ptr, sb32_idx, half16, w_vals);
@@ -948,6 +962,22 @@ __global__ __launch_bounds__(256) void MatMulPackedBf16DequantFastKernel(
       }
       dst_u4[0] = gguf_cuda::PackFloat8ToBf16x2(lo8);
       dst_u4[1] = gguf_cuda::PackFloat8ToBf16x2(hi8);
+    }
+  }
+  if constexpr (kCompileType == gguf_quant::kGgmlTypeQ6_K) {
+    if ((p.k & 127) == 0) {
+      const int total_half128 = p.k >> 7;
+      const int t = lane & 3;
+      for (int h128 = (lane >> 2); h128 < total_half128; h128 += 8) {
+        gguf_cuda::Q6KHalf128Stage<kAligned> st;
+        gguf_cuda::LoadQ6KHalf128Stage<kAligned>(row_ptr, h128, t, st);
+        __nv_bfloat16* base128 = dst_row + h128 * 128;
+#pragma unroll
+        for (int q_grp = 0; q_grp < 4; ++q_grp) {
+          *reinterpret_cast<uint4*>(base128 + q_grp * 32 + t * 8) =
+              gguf_cuda::DecodeQ6KHalf128GroupBf16x2<kAligned>(st, q_grp, t);
+        }
+      }
     }
   }
 }
@@ -979,7 +1009,11 @@ void LaunchMatMulPackedBf16PrefillDequant(
       }
       return;
     case kGgmlTypeQ6_K:
-      MatMulPackedBf16DequantFastKernel<kGgmlTypeQ6_K, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      if ((reinterpret_cast<uintptr_t>(tile_params.b_data) & 3u) == 0 && (tile_params.row_bytes & 3) == 0) {
+        MatMulPackedBf16DequantFastKernel<kGgmlTypeQ6_K, true><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      } else {
+        MatMulPackedBf16DequantFastKernel<kGgmlTypeQ6_K, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      }
       return;
     case kGgmlTypeQ4_K:
       MatMulPackedBf16DequantFastKernel<kGgmlTypeQ4_K, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);

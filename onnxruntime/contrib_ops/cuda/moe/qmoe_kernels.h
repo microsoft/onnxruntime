@@ -141,7 +141,9 @@ cudaError_t LaunchQMoEOffloadClassify(
     bool skip_zero_cold = false, volatile uint64_t* doorbell_done_host = nullptr,
     QMoEOffloadTelemetry* telemetry = nullptr,
     float* topk_scales_for_cold_prune = nullptr, float min_cold_expert_weight = 0.0f,
-    int top_k_for_cold_prune = 0, const float* topk_scales_for_telemetry = nullptr);
+    int top_k_for_cold_prune = 0, const float* topk_scales_for_telemetry = nullptr,
+    const int* peer_expert_slot = nullptr, volatile uint64_t* peer_doorbell_req_host = nullptr,
+    int num_peers = 0);
 
 cudaError_t LaunchQMoETailSubstitution(
     const float* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
@@ -167,18 +169,50 @@ cudaError_t LaunchQMoERemapExpertIndicesInPlace(
 cudaError_t LaunchQMoEOffloadMerge(
     const half* wave_output, const half* cpu_rows, const int* hit_flag, half* contributions,
     int route_count, int hidden_size, int tile_rows, int k, cudaStream_t stream,
-    const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr);
+    const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr,
+    const volatile uint64_t* peer_doorbell_done_host = nullptr, int num_peers = 0);
 cudaError_t LaunchQMoEOffloadMerge(
     const __nv_bfloat16* wave_output, const __nv_bfloat16* cpu_rows, const int* hit_flag, __nv_bfloat16* contributions,
     int route_count, int hidden_size, int tile_rows, int k, cudaStream_t stream,
-    const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr);
+    const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr,
+    const volatile uint64_t* peer_doorbell_done_host = nullptr, int num_peers = 0);
 
 cudaError_t LaunchQMoEOffloadMergeFinalizeCombine(
     const __nv_bfloat16* wave_output, const __nv_bfloat16* cpu_rows, const int* hit_flag,
     const float* scales, __nv_bfloat16* routed_out, __nv_bfloat16* shared_out,
     int hidden_size, int tile_rows, int k, cudaStream_t stream,
     const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr,
-    int trigger = 0);
+    int trigger = 0, const volatile uint64_t* peer_doorbell_done_host = nullptr, int num_peers = 0);
+
+cudaError_t LaunchQMoEPeerWaitAndClassify(
+    const int* host_indices_mapped, const void* host_input_mapped, int input_vec4_count,
+    const volatile uint64_t* peer_req_mapped, uint64_t* d_peer_last_seq,
+    const int* d_peer_expert_slot, int num_experts, int route_count, int k,
+    int* d_peer_orig_indices, int* d_peer_hit_ids, int* d_peer_hit_compact, int* d_peer_is_hit,
+    void* d_peer_input, cudaStream_t peer_stream);
+
+cudaError_t LaunchQMoEPeerScatterAndDone(
+    const half* d_peer_wave_output, half* host_result_mapped,
+    const int* d_peer_is_hit, const uint64_t* d_peer_last_seq,
+    unsigned int* d_peer_arrive, volatile uint64_t* peer_done_mapped,
+    int route_count, int hidden_size, int tile_rows, int k, cudaStream_t peer_stream);
+cudaError_t LaunchQMoEPeerScatterAndDone(
+    const __nv_bfloat16* d_peer_wave_output, __nv_bfloat16* host_result_mapped,
+    const int* d_peer_is_hit, const uint64_t* d_peer_last_seq,
+    unsigned int* d_peer_arrive, volatile uint64_t* peer_done_mapped,
+    int route_count, int hidden_size, int tile_rows, int k, cudaStream_t peer_stream);
+
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
+    const half* contributions, const half* route_bias, const float* scales,
+    half* output, int tile_rows, int hidden_size, int k, cudaStream_t stream);
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
+    const __nv_bfloat16* contributions, const __nv_bfloat16* route_bias, const float* scales,
+    __nv_bfloat16* output, int tile_rows, int hidden_size, int k, cudaStream_t stream);
+
+cudaError_t LaunchQMoEAddInplace(
+    const half* addend, half* inout, int64_t count, cudaStream_t stream);
+cudaError_t LaunchQMoEAddInplace(
+    const __nv_bfloat16* addend, __nv_bfloat16* inout, int64_t count, cudaStream_t stream);
 
 cudaError_t LaunchQMoESharedExpertCombine(
     __nv_bfloat16* shared_out, const __nv_bfloat16* routed_out,
