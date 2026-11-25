@@ -30,6 +30,7 @@
 #include "core/framework/bfc_arena.h"
 #include "core/framework/error_code_helper.h"
 #include "core/framework/device_stream_collection.h"
+#include "core/framework/data_transfer.h"
 #include "core/framework/ep_context_utils.h"
 #include "core/framework/execution_frame.h"
 #include "core/framework/feeds_fetches_manager.h"
@@ -79,6 +80,7 @@
 #include "core/providers/cpu/controlflow/utils.h"
 #include "core/providers/cpu/cpu_execution_provider.h"
 #include "core/session/abi_devices.h"
+#include "core/session/lora_adapters.h"
 #ifdef USE_DML  // TODO: This is necessary for the workaround in TransformGraph
 #include "core/providers/dml/DmlExecutionProvider/src/DmlGraphFusionTransformer.h"
 #include "core/providers/dml/DmlExecutionProvider/src/DmlRuntimeGraphFusionTransformer.h"
@@ -3818,6 +3820,98 @@ Status InferenceSession::SetEpDynamicOptions(gsl::span<const char* const> keys,
   return retval;
 }
 
+Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
+                                                gsl::span<const std::string> feed_names,
+                                                gsl::span<const OrtValue> feeds,
+                                                InlinedVector<OrtValue>& prepared_feeds) {
+  if (!execution_providers_.Get(kWebGpuExecutionProvider)) {
+    return Status::OK();
+  }
+
+  std::unordered_map<std::string_view, size_t> feed_indices;
+  if (!run_options.active_adapters.empty()) {
+    prepared_feeds.reserve(feeds.size());
+    for (const auto& feed : feeds) {
+      prepared_feeds.push_back(feed);
+    }
+
+    feed_indices.reserve(feed_names.size());
+    for (size_t i = 0; i < feed_names.size(); ++i) {
+      // Adapter parameters are appended after caller feeds. Use the last value when
+      // a name appears more than once, matching the execution frame's feed order.
+      feed_indices[feed_names[i]] = i;
+    }
+  }
+
+  std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
+  for (auto it = lora_input_cache_.begin(); it != lora_input_cache_.end();) {
+    if (it->second.token.expired()) {
+      it = lora_input_cache_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  if (run_options.active_adapters.empty()) {
+    return Status::OK();
+  }
+
+  for (const auto* adapter : run_options.active_adapters) {
+    auto& cache = lora_input_cache_[adapter];
+    if (cache.token.lock() != adapter->CacheToken()) {
+      cache.device_values.clear();
+      cache.initialized = false;
+      cache.token = adapter->CacheToken();
+    }
+
+    if (!cache.initialized) {
+      std::unordered_map<std::string, OrtValue> device_values;
+      device_values.reserve(adapter->GetParamNum());
+      std::vector<IDataTransfer::SrcDstPair> copies;
+      copies.reserve(adapter->GetParamNum());
+      const auto [begin, end] = adapter->GetParamIterators();
+      for (auto it = begin; it != end; ++it) {
+        const auto& [name, param] = *it;
+        if (feed_indices.find(name) == feed_indices.end()) {
+          continue;
+        }
+
+        InlinedVector<SessionState::NodeInfo> node_info;
+        ORT_RETURN_IF_ERROR(session_state_->GetInputNodeInfo(name, node_info));
+        if (node_info.empty() || !std::all_of(node_info.begin(), node_info.end(), [](const auto& info) {
+              return info.p_node != nullptr && info.p_node->GetExecutionProviderType() == kWebGpuExecutionProvider;
+            })) {
+          continue;
+        }
+
+        const auto& source = param.GetDeviceOrMapped().Get<Tensor>();
+        const auto& target_device = *node_info.front().device;
+        if (utils::CanSourceSatisfyTarget(source.Location().device, target_device)) {
+          continue;
+        }
+
+        auto allocator = session_state_->GetAllocator(target_device);
+        ORT_RETURN_IF_NOT(allocator, "No allocator for WebGPU LoRA input: ", name);
+        OrtValue device_value;
+        Tensor::InitOrtValue(source.DataType(), source.Shape(), std::move(allocator), device_value);
+        auto [inserted, was_inserted] = device_values.emplace(name, std::move(device_value));
+        ORT_ENFORCE(was_inserted);
+        copies.push_back({source, *inserted->second.GetMutable<Tensor>(), nullptr});
+      }
+
+      ORT_RETURN_IF_ERROR(session_state_->GetDataTransferMgr().CopyTensors(copies));
+      cache.device_values = std::move(device_values);
+      cache.initialized = true;
+    }
+
+    for (const auto& [name, value] : cache.device_values) {
+      prepared_feeds[feed_indices.at(name)] = value;
+    }
+  }
+
+  return Status::OK();
+}
+
 Status InferenceSession::Run(const RunOptions& run_options,
                              gsl::span<const std::string> feed_names, gsl::span<const OrtValue> feeds,
                              gsl::span<const std::string> output_names, std::vector<OrtValue>* p_fetches,
@@ -4081,14 +4175,20 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
 #endif
 
       if (retval.IsOK()) {
-        retval = utils::ExecuteGraph(*session_state_, feeds_fetches_manager, feeds, *p_fetches,
-                                     session_options_.execution_mode,
-                                     run_options,
+        InlinedVector<OrtValue> prepared_feeds;
+        retval = PrepareWebGpuLoraFeeds(run_options, feed_names, feeds, prepared_feeds);
+        if (retval.IsOK()) {
+          const gsl::span<const OrtValue> feeds_to_execute =
+              prepared_feeds.empty() ? feeds : gsl::make_span(prepared_feeds);
+          retval = utils::ExecuteGraph(*session_state_, feeds_fetches_manager, feeds_to_execute, *p_fetches,
+                                       session_options_.execution_mode,
+                                       run_options,
 #ifdef ORT_ENABLE_STREAM
-                                     device_stream_collection_holder,
+                                       device_stream_collection_holder,
 #endif
-                                     run_logger,
-                                     run_profiler ? &*run_profiler : nullptr);
+                                       run_logger,
+                                       run_profiler ? &*run_profiler : nullptr);
+        }
       }
 
       // info all execution providers InferenceSession:Run ended
