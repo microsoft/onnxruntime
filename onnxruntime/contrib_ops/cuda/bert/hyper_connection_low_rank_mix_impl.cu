@@ -2878,9 +2878,11 @@ __global__ void __launch_bounds__(kThreads, 2)
   const int g = lane >> 2;
   const int t = lane & 3;
 
-  const int b_col = g >> 1;
-  const int half_col = g & 1;
-  const int col0 = b_col * kHidden + h0 + ti * 16 + half_col * 8;
+  // Map each warp to 2 branches x 32 contiguous columns (4 lanes x 8B = 32B full memory sector for w_up_q8,
+  // 4 lanes x 16B = 64B = two 32B sectors for w_up_scale) instead of 4 branches x 16B half-sectors.
+  const int b_col = ti * 2 + (g >> 2);
+  const int q_col = g & 3;
+  const int col0 = b_col * kHidden + h0 + q_col * 8;
 
   __shared__ __align__(16) float red[2][4][kRows][64];
   __shared__ __align__(16) uint16_t sf[kRows][328];
@@ -3016,10 +3018,12 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll
     for (int rh = 0; rh < 2; ++rh) {
       const int r_cur = r_ep + rh * 4;
+      const int red_ti = b_ep >> 1;
+      const int red_col = (b_ep & 1) * 32 + ti_it * 16 + hl_ep;
       float v = 0.0f;
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        v += red[ti_it][q][r_cur][b_ep * 16 + hl_ep];
+        v += red[red_ti][q][r_cur][red_col];
       }
       const float my_s = Rnd<__nv_bfloat16>(SigmoidF32(Rnd<__nv_bfloat16>(v)));
       const float xv = ep_x[ti_it][rh];

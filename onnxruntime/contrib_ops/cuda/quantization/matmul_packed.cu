@@ -1059,26 +1059,30 @@ bool LaunchMatMulPackedQ6KNarrowPdl(cudaStream_t stream, const __nv_bfloat16* a,
   return true;
 }
 
-// ORT_MATMUL_PACKED_Q6K_WIDE_PDL (default 1): run the wide <4, 1> Q6_K decode launch (e.g. qkv_gate / qkv following
-// HcUpPreHc8Tc8Kernel) with programmatic dependent launch, preloading each warp's first 128-weight half before waiting
-// on griddepcontrol.wait while preserving bit-identical reduction order.
+// ORT_MATMUL_PACKED_Q6K_WIDE_PDL:
+//   1 (default): bit-identical <4, 2> PDL (32 rows/CTA, 2x weight MLP + 2x activation reuse)
+//   2: bit-identical <4, 1> PDL (16 rows/CTA)
+//   0: off (legacy non-PDL <4, 1>)
 bool LaunchMatMulPackedQ6KWidePdl(cudaStream_t stream, const __nv_bfloat16* a, const MatMulPackedParams& params,
                                   __nv_bfloat16* y, int rows) {
   namespace q6 = matmul_packed_q6k_pdl;
-  static const bool enabled = [] {
+  static const int mode = [] {
     const char* v = std::getenv("ORT_MATMUL_PACKED_Q6K_WIDE_PDL");
-    return v == nullptr || std::atoi(v) != 0;
+    return v != nullptr ? std::atoi(v) : 1;
   }();
   static onnxruntime::cuda::CudaPerDeviceFlag sm90_images;
-  if (!enabled || (params.k % 128) != 0 || !sm90_images.Get([](int device) {
-        return onnxruntime::cuda::DeviceRunsSm90Kernels(device, q6::Q6KWidePdlKernel<true, 4, 1>,
-                                                        q6::Q6KWidePdlKernel<false, 4, 1>);
+  if (mode == 0 || (params.k % 128) != 0 || !sm90_images.Get([](int device) {
+        return onnxruntime::cuda::DeviceRunsSm90Kernels(
+            device, q6::Q6KWidePdlKernel<true, 4, 2>, q6::Q6KWidePdlKernel<false, 4, 2>,
+            q6::Q6KWidePdlKernel<true, 4, 1>, q6::Q6KWidePdlKernel<false, 4, 1>);
       })) {
     return false;
   }
   const q6::Params p{params.b_data, params.global_scale, params.row_bytes, params.k, params.n, params.activation_type};
   const bool aligned = (reinterpret_cast<uintptr_t>(params.b_data) & 3u) == 0 && (params.row_bytes & 3) == 0;
-  if (q6::LaunchWide<4, 1>(stream, a, p, y, rows, aligned) != cudaSuccess) {
+  const cudaError_t err = (mode == 2) ? q6::LaunchWide<4, 1>(stream, a, p, y, rows, aligned)
+                                      : q6::LaunchWide<4, 2>(stream, a, p, y, rows, aligned);
+  if (err != cudaSuccess) {
     static_cast<void>(cudaGetLastError());
     return false;
   }

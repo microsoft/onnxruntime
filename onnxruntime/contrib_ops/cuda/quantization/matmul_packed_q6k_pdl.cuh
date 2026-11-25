@@ -186,44 +186,29 @@ __global__ void __launch_bounds__(kWarpCount * 32, 2)
   }
 
   if (warp < num_halves) {
+    for (int half_idx = warp; half_idx < num_halves; half_idx += kWarpCount) {
+      if (half_idx != warp) {
 #pragma unroll
-    for (int q_grp = 0; q_grp < 4; ++q_grp) {
-      const __nv_bfloat16* a_ptr = a_row + warp * 128 + q_grp * 32 + t * 8;
-      const uint4 b_vec = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(a_ptr))
-                                               : gguf_cuda::LoadU4Dev(a_ptr))
-                                  : make_uint4(0u, 0u, 0u, 0u);
-#pragma unroll
-      for (int m = 0; m < MT; ++m) {
-        const uint4 e_vec = valid_lo[m] ? gguf_cuda::DecodeQ6KHalf128GroupBf16x2<kAlignedRows>(st_lo[m], q_grp, t)
-                                        : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 o_vec = valid_hi[m] ? gguf_cuda::DecodeQ6KHalf128GroupBf16x2<kAlignedRows>(st_hi[m], q_grp, t)
-                                        : make_uint4(0u, 0u, 0u, 0u);
-        gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
-        gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+        for (int m = 0; m < MT; ++m) {
+          if (valid_lo[m]) gguf_cuda::LoadQ6KHalf128Stage<kAlignedRows>(row_lo[m], half_idx, t, st_lo[m]);
+          if (valid_hi[m]) gguf_cuda::LoadQ6KHalf128Stage<kAlignedRows>(row_hi[m], half_idx, t, st_hi[m]);
+        }
       }
-    }
-  }
-
-  for (int half_idx = warp + kWarpCount; half_idx < num_halves; half_idx += kWarpCount) {
 #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-      if (valid_lo[m]) gguf_cuda::LoadQ6KHalf128Stage<kAlignedRows>(row_lo[m], half_idx, t, st_lo[m]);
-      if (valid_hi[m]) gguf_cuda::LoadQ6KHalf128Stage<kAlignedRows>(row_hi[m], half_idx, t, st_hi[m]);
-    }
+      for (int q_grp = 0; q_grp < 4; ++q_grp) {
+        const __nv_bfloat16* a_ptr = a_row + half_idx * 128 + q_grp * 32 + t * 8;
+        const uint4 b_vec = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(a_ptr))
+                                                 : gguf_cuda::LoadU4Dev(a_ptr))
+                                    : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
-    for (int q_grp = 0; q_grp < 4; ++q_grp) {
-      const __nv_bfloat16* a_ptr = a_row + half_idx * 128 + q_grp * 32 + t * 8;
-      const uint4 b_vec = a_valid ? (a_aligned ? __ldg(reinterpret_cast<const uint4*>(a_ptr))
-                                               : gguf_cuda::LoadU4Dev(a_ptr))
-                                  : make_uint4(0u, 0u, 0u, 0u);
-#pragma unroll
-      for (int m = 0; m < MT; ++m) {
-        const uint4 e_vec = valid_lo[m] ? gguf_cuda::DecodeQ6KHalf128GroupBf16x2<kAlignedRows>(st_lo[m], q_grp, t)
-                                        : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 o_vec = valid_hi[m] ? gguf_cuda::DecodeQ6KHalf128GroupBf16x2<kAlignedRows>(st_hi[m], q_grp, t)
-                                        : make_uint4(0u, 0u, 0u, 0u);
-        gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
-        gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+        for (int m = 0; m < MT; ++m) {
+          const uint4 e_vec = valid_lo[m] ? gguf_cuda::DecodeQ6KHalf128GroupBf16x2<kAlignedRows>(st_lo[m], q_grp, t)
+                                          : make_uint4(0u, 0u, 0u, 0u);
+          const uint4 o_vec = valid_hi[m] ? gguf_cuda::DecodeQ6KHalf128GroupBf16x2<kAlignedRows>(st_hi[m], q_grp, t)
+                                          : make_uint4(0u, 0u, 0u, 0u);
+          gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+          gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+        }
       }
     }
   }
