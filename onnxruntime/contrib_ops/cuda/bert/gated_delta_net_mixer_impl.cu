@@ -11,8 +11,9 @@
 // which share the loads of the key and query. The CTAs write the rounded output rows into each other's shared memory,
 // and a warp then normalizes a row of the head with the arithmetic of GatedRMSNormWarp128Kernel.
 //
-// The recurrent state, the convolution weights and history and the gate parameters do not depend on the previous
-// kernel, so they are loaded before griddepcontrol.wait.
+// Any input, including the recurrent state and the convolution history, may be written by the previous kernel, so
+// the kernel waits (griddepcontrol.wait) before its first global load. It then triggers its dependents at once: the
+// output projection loads its weights while this kernel runs.
 
 #include "contrib_ops/cuda/bert/gated_delta_net_mixer_impl.h"
 
@@ -264,8 +265,13 @@ __global__ void __launch_bounds__(kThreads) __cluster_dims__(kGroups, 1, 1)
                                        : -1;
   const bool writes_state = ch >= 0 && (tid >= 2 * kHeadSize || (rank == 0 && first_of_key_head));
 
-  // Independent of the producer kernels: the recurrent state, the convolution weights and history. Read the whole
-  // incoming state before writing any of it, as the state may be updated in place.
+  // The recurrent state and the convolution history and weights may be written by the kernel this one depends on,
+  // like the projections, so every global load comes after the wait.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  // The output projection is launched with programmatic dependent launch and loads its weights before it waits.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  // Read the whole incoming state before writing any of it, as the state may be updated in place.
   float4 st[kColsPerGroup][4];
   if (recurrence) {
 #pragma unroll
@@ -279,10 +285,6 @@ __global__ void __launch_bounds__(kThreads) __cluster_dims__(kGroups, 1, 1)
   }
   ConvChannel conv;
   if (ch >= 0) LoadConvChannel(p, b, conv_channels, ch, conv);
-
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-  // The output projection is launched with programmatic dependent launch and loads its weights before it waits.
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
   // Issue every load of the producers' outputs before any of them is used. The convolution and the gates are
   // computed for the whole window; only the recurrence stops at the active rows.

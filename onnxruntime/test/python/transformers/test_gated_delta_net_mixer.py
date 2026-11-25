@@ -300,6 +300,84 @@ def _make_feeds(geo, batch, seq_len, elem_type, capacity, with_bias, combined, f
     return feeds
 
 
+def _mixer_chain_model(geo, seq_len, count):
+    """`count` fused mixers with float16 inputs and outputs, each reading the present states of the one before."""
+    f16, f32 = TensorProto.FLOAT16, TensorProto.FLOAT
+    graph_inputs = []
+    for i in range(count):
+        graph_inputs += [
+            helper.make_tensor_value_info(f"projected_{i}", f16, [1, seq_len, geo.projected_width]),
+            helper.make_tensor_value_info(f"gates_{i}", f16, [1, seq_len, 2 * geo.hv]),
+        ]
+    graph_inputs += [
+        helper.make_tensor_value_info("conv_weight", f16, [geo.conv_channels, 1, geo.kernel_size]),
+        helper.make_tensor_value_info("past_conv_state", f16, [1, geo.conv_channels, geo.state_length]),
+        helper.make_tensor_value_info("past_recurrent_state", f32, [1, geo.hv, geo.dv, geo.dk]),
+        helper.make_tensor_value_info("a_log", f32, [geo.hv]),
+        helper.make_tensor_value_info("dt_bias", f32, [geo.hv]),
+        helper.make_tensor_value_info("norm_weight", f16, [geo.dv]),
+    ]
+    nodes = []
+    conv, state = "past_conv_state", "past_recurrent_state"
+    for i in range(count):
+        outputs = [f"output_{i}", f"present_conv_state_{i}", f"present_recurrent_state_{i}"]
+        nodes.append(
+            helper.make_node(
+                "GatedDeltaNetMixer",
+                [
+                    f"projected_{i}",
+                    "",
+                    f"gates_{i}",
+                    "",
+                    "conv_weight",
+                    "",
+                    conv,
+                    state,
+                    "a_log",
+                    "dt_bias",
+                    "norm_weight",
+                ],
+                outputs,
+                domain="com.microsoft",
+                state_length=geo.state_length,
+                state_update_capacity=0,
+                epsilon=1e-6,
+                norm_activation="sigmoid",
+                transpose_value_heads=1,
+            )
+        )
+        conv, state = outputs[1], outputs[2]
+    last = count - 1
+    graph_outputs = [
+        helper.make_tensor_value_info(f"output_{last}", f16, [1, seq_len, geo.value_width]),
+        helper.make_tensor_value_info(conv, f16, [1, geo.conv_channels, geo.state_length]),
+        helper.make_tensor_value_info(state, f32, [1, geo.hv, geo.dv, geo.dk]),
+    ]
+    graph = helper.make_graph(nodes, "gated_delta_net_mixer_chain", graph_inputs, graph_outputs)
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+    )
+    model.ir_version = 10
+    return model.SerializeToString()
+
+
+def _mixer_chain_feeds(geo, seq_len, count, rng):
+    def normal(shape, scale):
+        return rng.standard_normal(shape).astype(np.float32) * np.float32(scale)
+
+    feeds = {}
+    for i in range(count):
+        feeds[f"projected_{i}"] = normal((1, seq_len, geo.projected_width), 0.5).astype(np.float16)
+        feeds[f"gates_{i}"] = normal((1, seq_len, 2 * geo.hv), 0.5).astype(np.float16)
+    feeds["conv_weight"] = normal((geo.conv_channels, 1, geo.kernel_size), 0.4).astype(np.float16)
+    feeds["past_conv_state"] = normal((1, geo.conv_channels, geo.state_length), 0.5).astype(np.float16)
+    feeds["past_recurrent_state"] = normal((1, geo.hv, geo.dv, geo.dk), 0.05)
+    feeds["a_log"] = rng.uniform(-1.0, 1.0, geo.hv).astype(np.float32)
+    feeds["dt_bias"] = rng.uniform(-0.5, 0.5, geo.hv).astype(np.float32)
+    feeds["norm_weight"] = rng.uniform(0.5, 1.5, geo.dv).astype(np.float16)
+    return feeds
+
+
 def _cuda_value(array):
     """A CUDA OrtValue holding array, through the CUDA plugin EP's device when it is registered."""
     devices = [d for d in onnxruntime.get_ep_devices() if d.ep_name == _CUDA]
@@ -489,6 +567,18 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
             self._compare(
                 _Geometry(2, 6), 2, 40, TensorProto.FLOAT16, 7, False, "silu", True, combined=False, float_gates=True
             )
+        with self.subTest(case="prefill without capture"):
+            # Every request runs the chunked recurrence.
+            self._compare(_Geometry(2, 6), 2, 40, TensorProto.BFLOAT16, 0, True, "sigmoid", with_bias=False)
+        with self.subTest(case="prefill with zero and nonzero capture counts"):
+            # The requests that capture transitions run the recurrent tail, the other one the chunked recurrence.
+            geo = _Geometry(2, 6)
+            feeds, got = self._compare(
+                geo, 3, 33, TensorProto.FLOAT16, 7, False, "silu", True, capture_counts=[4, 0, 9]
+            )
+            output, state = _numpy_reference(geo, feeds, TensorProto.FLOAT16, False, "silu")
+            np.testing.assert_allclose(got["output_f32"], output, rtol=2e-2, atol=2e-2)
+            np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-3, atol=1e-4)
         with self.subTest(case="head size 64"):
             self._compare(_Geometry(2, 4, head_size=64), 2, 5, TensorProto.FLOAT16, 7, True, "silu", True)
         with self.subTest(case="float"):
@@ -537,6 +627,113 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 output, state = _numpy_reference(geo, feeds, TensorProto.FLOAT16, True, "sigmoid")
                 np.testing.assert_allclose(got["output_f32"], output, rtol=2e-2, atol=2e-2)
                 np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-3, atol=1e-4)
+
+    def test_chained_mixers_read_the_states_of_the_previous_one(self):
+        # In a CUDA graph the second fused kernel depends programmatically on the first one, whose present states it
+        # reads, so it starts while the first one runs and must not load them before the first kernel completes. The
+        # graph holds only the two mixers (float16 inputs and outputs), so nothing runs between their kernels.
+        geo = _Geometry(num_heads_qk=16, num_heads_v=48)
+        seq_len = 8
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        chained = onnxruntime.InferenceSession(
+            _mixer_chain_model(geo, seq_len, 2), options, providers=[(_CUDA, {"enable_cuda_graph": "1"})]
+        )
+        single = onnxruntime.InferenceSession(_mixer_chain_model(geo, seq_len, 1), options, providers=[_CUDA])
+        single_inputs = [i.name for i in single.get_inputs()]
+        rng = np.random.default_rng(11)
+        feeds = _mixer_chain_feeds(geo, seq_len, 2, rng)
+        inputs = {name: _cuda_value(value) for name, value in feeds.items()}
+        binding = chained.io_binding()
+        for name, value in inputs.items():
+            binding.bind_ortvalue_input(name, value)
+        names = ("output", "present_conv_state", "present_recurrent_state")
+        likes = [
+            np.zeros(o.shape, dtype=np.float16 if o.type == "tensor(float16)" else np.float32)
+            for o in chained.get_outputs()
+        ]
+        outputs = [_cuda_value(like) for like in likes]
+        for output, value in zip(chained.get_outputs(), outputs, strict=True):
+            binding.bind_ortvalue_output(output.name, value)
+        # The first Run captures the graph; the others replay it. New states for every run, so a stale read of the
+        # previous run's buffers would not match either.
+        for step in range(4):
+            with self.subTest(step=step):
+                feeds = _mixer_chain_feeds(geo, seq_len, 2, rng)
+                for name, value in feeds.items():
+                    onnxruntime.copy_tensors([onnxruntime.OrtValue.ortvalue_from_numpy(value)], [inputs[name]], None)
+                chained.run_with_iobinding(binding)
+                first = single.run(None, {name: feeds[name] for name in single_inputs})
+                second = {name: feeds[name] for name in single_inputs}
+                second.update(
+                    projected_0=feeds["projected_1"],
+                    gates_0=feeds["gates_1"],
+                    past_conv_state=first[1],
+                    past_recurrent_state=first[2],
+                )
+                want = single.run(None, second)
+                for name, value, like, w in zip(names, outputs, likes, want, strict=True):
+                    np.testing.assert_array_equal(_cuda_value_to_numpy(value, like), w, err_msg=name)
+
+    def test_cuda_graph_replay_reads_active_rows(self):
+        # The Run that captures a verify window passes the device address of its active row count in the run config
+        # entry ep.cuda.decode_active_rows_ptr. Each replay then runs the recurrence and writes the outputs of the
+        # active rows only, while the convolution covers the whole window.
+        geo = _Geometry(num_heads_qk=16, num_heads_v=48)
+        seq_len, elem_type, capacity = 8, TensorProto.FLOAT16, 7
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+
+        def model(tokens):
+            return _build_model(geo, 1, tokens, elem_type, capacity, True, "sigmoid", False, True, False, fused=True)
+
+        feeds = _make_feeds(geo, 1, seq_len, elem_type, capacity, False, True, False, np.random.default_rng(23))
+        references = {}
+        for tokens in range(1, seq_len + 1):
+            session = onnxruntime.InferenceSession(model(tokens), options, providers=[_CUDA])
+            window = {k: v[:, :tokens] if k in ("projected_f32", "gates_f32") else v for k, v in feeds.items()}
+            names = [o.name for o in session.get_outputs()]
+            references[tokens] = dict(zip(names, session.run(names, window), strict=True))
+        full = references[seq_len]
+
+        graph = onnxruntime.InferenceSession(model(seq_len), options, providers=[(_CUDA, {"enable_cuda_graph": "1"})])
+        word = _cuda_value(np.zeros(1, dtype=np.int64))
+        run_options = onnxruntime.RunOptions()
+        run_options.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(word.data_ptr()))
+        binding = graph.io_binding()
+        device_inputs = {name: _cuda_value(value) for name, value in feeds.items()}
+        for name, value in device_inputs.items():
+            binding.bind_ortvalue_input(name, value)
+        device_outputs = {name: _cuda_value(np.zeros_like(value)) for name, value in full.items()}
+        for name, value in device_outputs.items():
+            binding.bind_ortvalue_output(name, value)
+
+        decay_w, key_w, delta_w = geo.hv, geo.key_width, geo.value_width
+        # 0, the window and values outside [1, window) keep every row; the first Run captures the graph.
+        for value in (0, 3, seq_len, 1, 7, -1, 5):
+            active = value if 0 < value < seq_len else seq_len
+            with self.subTest(word=value):
+                onnxruntime.copy_tensors(
+                    [onnxruntime.OrtValue.ortvalue_from_numpy(np.array([value], dtype=np.int64))], [word], None
+                )
+                graph.run_with_iobinding(binding, run_options)
+                got = {name: _cuda_value_to_numpy(v, full[name]) for name, v in device_outputs.items()}
+                reference = references[active]
+                np.testing.assert_array_equal(got["output_f32"][:, :active], reference["output_f32"])
+                np.testing.assert_array_equal(got["output_f32"][:, active:], 0)
+                np.testing.assert_array_equal(got["present_recurrent_state"], reference["present_recurrent_state"])
+                for name in ("present_conv_state_f32", "conv_state_update_f32"):
+                    np.testing.assert_array_equal(got[name], full[name], err_msg=name)
+                captured = min(capacity, active)
+                for offset, width in (
+                    (0, decay_w),
+                    (capacity * decay_w, key_w),
+                    (capacity * (decay_w + key_w), delta_w),
+                ):
+                    np.testing.assert_array_equal(
+                        got["recurrent_state_update"][0, offset : offset + captured * width],
+                        reference["recurrent_state_update"][0, offset : offset + captured * width],
+                    )
 
 
 if __name__ == "__main__":
