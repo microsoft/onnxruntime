@@ -1689,7 +1689,44 @@ int GgufDotRowsBy4Avx2(const uint8_t* row0, size_t row_bytes, int n_rows, int ty
       const uint8_t* dr1 = dr0 + row_bytes;
       const uint8_t* dr2 = dr1 + row_bytes;
       const uint8_t* dr3 = dr2 + row_bytes;
-      for (int r = 0; r < R; ++r) {
+      int r = 0;
+      for (; r + 2 <= R; r += 2) {
+        const float* xr0 = x_rows[r + 0];
+        const float* xr1 = x_rows[r + 1];
+        __m256 a0_0 = _mm256_setzero_ps(), a1_0 = _mm256_setzero_ps(), a2_0 = _mm256_setzero_ps(), a3_0 = _mm256_setzero_ps();
+        __m256 a0_1 = _mm256_setzero_ps(), a1_1 = _mm256_setzero_ps(), a2_1 = _mm256_setzero_ps(), a3_1 = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+          const int k_off = i * 32;
+          const __m256 x0 = _mm256_loadu_ps(xr0 + k_off + 0), x1 = _mm256_loadu_ps(xr0 + k_off + 8);
+          const __m256 x2 = _mm256_loadu_ps(xr0 + k_off + 16), x3 = _mm256_loadu_ps(xr0 + k_off + 24);
+          const __m256 y0 = _mm256_loadu_ps(xr1 + k_off + 0), y1 = _mm256_loadu_ps(xr1 + k_off + 8);
+          const __m256 y2 = _mm256_loadu_ps(xr1 + k_off + 16), y3 = _mm256_loadu_ps(xr1 + k_off + 24);
+          auto step_q8_2 = [&](const uint8_t* blk, __m256& acc0, __m256& acc1) MOE_PACKED_AVX2_LAMBDA_INLINE {
+            const __m256 vd = _mm256_set1_ps(Fp16ToFloatFast(LoadU16Le(blk)));
+            const __m128i q_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+            const __m128i q_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 18));
+            const __m256 w0 = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_lo)));
+            const __m256 w1 = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_lo, 8))));
+            const __m256 w2 = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_hi)));
+            const __m256 w3 = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_hi, 8))));
+            acc0 = _mm256_fmadd_ps(w0, x0, _mm256_fmadd_ps(w1, x1, _mm256_fmadd_ps(w2, x2, _mm256_fmadd_ps(w3, x3, acc0))));
+            acc1 = _mm256_fmadd_ps(w0, y0, _mm256_fmadd_ps(w1, y1, _mm256_fmadd_ps(w2, y2, _mm256_fmadd_ps(w3, y3, acc1))));
+          };
+          step_q8_2(dr0 + i * 34, a0_0, a0_1);
+          step_q8_2(dr1 + i * 34, a1_0, a1_1);
+          step_q8_2(dr2 + i * 34, a2_0, a2_1);
+          step_q8_2(dr3 + i * 34, a3_0, a3_1);
+        }
+        dots[(r + 0) * dots_ld + c + 0] = HorizontalSumAvx2(a0_0);
+        dots[(r + 0) * dots_ld + c + 1] = HorizontalSumAvx2(a1_0);
+        dots[(r + 0) * dots_ld + c + 2] = HorizontalSumAvx2(a2_0);
+        dots[(r + 0) * dots_ld + c + 3] = HorizontalSumAvx2(a3_0);
+        dots[(r + 1) * dots_ld + c + 0] = HorizontalSumAvx2(a0_1);
+        dots[(r + 1) * dots_ld + c + 1] = HorizontalSumAvx2(a1_1);
+        dots[(r + 1) * dots_ld + c + 2] = HorizontalSumAvx2(a2_1);
+        dots[(r + 1) * dots_ld + c + 3] = HorizontalSumAvx2(a3_1);
+      }
+      for (; r < R; ++r) {
         const float* xr = x_rows[r];
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
         for (int i = 0; i < nb; ++i) {
