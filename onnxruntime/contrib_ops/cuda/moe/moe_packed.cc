@@ -5975,8 +5975,10 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
                     "MoEPacked gate_up_scales must be [num_experts]");
   ORT_RETURN_IF_NOT(!down_scales || down_scales->Shape() == TensorShape({num_experts}),
                     "MoEPacked down_scales must be [num_experts]");
-  ORT_RETURN_IF_NOT(!router_bias || (sigmoid_routing && router_bias->Shape() == TensorShape({num_experts})),
-                    "MoEPacked router_bias requires sigmoid routing and shape [num_experts]");
+  ORT_RETURN_IF_NOT(!router_bias ||
+                        (sigmoid_routing && router_weights == nullptr &&
+                         router_bias->Shape() == TensorShape({num_experts})),
+                    "MoEPacked router_bias requires sigmoid routing without router_weights and shape [num_experts]");
   ORT_RETURN_IF_NOT((!up_w || up_w->Shape()[0] == num_experts) && dw_shape[0] == num_experts,
                     "MoEPacked expert count mismatch");
   ORT_RETURN_IF_NOT((!up_w || up_w->Shape()[1] == inter_size) && dw_shape[1] == hidden_size,

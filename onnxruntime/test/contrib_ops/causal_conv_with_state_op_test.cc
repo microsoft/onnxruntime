@@ -1949,7 +1949,7 @@ TEST(CausalConvWithStateTest, EmptyBatchCudaStillValidatesInputs) {
 TEST(ContribOpVarlenCausalConvWithStateTest, SchemaResolution) {
   const auto* schema = ONNX_NAMESPACE::OpSchemaRegistry::Schema("VarlenCausalConvWithState", 1, kMSDomain);
   ASSERT_NE(schema, nullptr);
-  EXPECT_EQ(schema->inputs().size(), 8u);
+  EXPECT_EQ(schema->inputs().size(), 11u);
   EXPECT_EQ(schema->outputs().size(), 3u);
   EXPECT_GT(schema->attributes().count("activation"), 0u);
   EXPECT_EQ(schema->attributes().count("ndim"), 0u);
@@ -1963,6 +1963,9 @@ TEST(ContribOpVarlenCausalConvWithStateTest, SchemaResolution) {
   EXPECT_EQ(schema->inputs()[4].GetTypes().count(bfloat16_type), 1u);
   EXPECT_EQ(schema->inputs()[6].GetTypes().count(bfloat16_type), 1u);
   EXPECT_EQ(schema->inputs()[7].GetTypes().count(bfloat16_type), 1u);
+  EXPECT_EQ(schema->inputs()[8].GetTypes().count(bfloat16_type), 1u);
+  EXPECT_EQ(schema->inputs()[9].GetTypes().count(bfloat16_type), 1u);
+  EXPECT_EQ(schema->inputs()[10].GetTypes().count(bfloat16_type), 1u);
   EXPECT_EQ(schema->outputs()[1].GetTypes().count(bfloat16_type), 1u);
   EXPECT_EQ(schema->outputs()[2].GetTypes().count(bfloat16_type), 1u);
 }
@@ -2012,10 +2015,12 @@ Status ResolveDynamicVarlenShape(const std::vector<int64_t>& delta_dims = {3, 4,
 
 TEST(ContribOpVarlenCausalConvWithStateTest, DynamicShapeInference) {
   EXPECT_TRUE(ResolveDynamicVarlenShape().IsOK());
+  EXPECT_TRUE(ResolveDynamicVarlenShape({3, 4, 2}, {}).IsOK());
 }
 
 TEST(ContribOpVarlenCausalConvWithStateTest, DynamicShapeInferenceRejectsInvalidInputs) {
-  EXPECT_FALSE(ResolveDynamicVarlenShape({3, 4, 2}, {}).IsOK());
+  EXPECT_FALSE(ResolveDynamicVarlenShape({3, 3, 2}, {}).IsOK());
+  EXPECT_FALSE(ResolveDynamicVarlenShape({3, 4, 2}, {}, 2, 2, 1).IsOK());
   EXPECT_FALSE(ResolveDynamicVarlenShape({}, {3, 1}).IsOK());
   EXPECT_FALSE(ResolveDynamicVarlenShape({3, 4, 2}, {3, 1}, 0).IsOK());
   EXPECT_FALSE(ResolveDynamicVarlenShape({3, 4, 2}, {3, 1}, 3).IsOK());

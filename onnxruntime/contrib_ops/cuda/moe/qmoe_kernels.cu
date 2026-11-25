@@ -1503,8 +1503,9 @@ __global__ __launch_bounds__(32) void SigmoidBiasTopKKernel(
       const float lg = LoadRouterVal(logits, logits_dtype, static_cast<int64_t>(row) * num_experts + e);
       const float p = 1.0f / (1.0f + expf(-lg));
       const float b = (router_bias != nullptr) ? LoadRouterVal(router_bias, bias_dtype, e) : 0.0f;
+      const float raw_s = p + b;
       p_val[i] = p;
-      s_val[i] = p + b;
+      s_val[i] = isnan(raw_s) ? -INFINITY : raw_s;
       e_id[i] = e;
     } else {
       p_val[i] = 0.0f;

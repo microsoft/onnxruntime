@@ -928,6 +928,12 @@ template <typename T>
 QMoECPU<T>::QMoECPU(const OpKernelInfo& op_kernel_info)
     : OpKernel(op_kernel_info),
       MoEBaseCPU(op_kernel_info) {
+  const std::string routing_type = op_kernel_info.GetAttrOrDefault<std::string>("routing_type", "softmax");
+  ORT_ENFORCE(routing_type == "softmax",
+              "CPU QMoE only supports routing_type='softmax', got '", routing_type, "'.");
+  const float routed_scaling_factor = op_kernel_info.GetAttrOrDefault<float>("routed_scaling_factor", 1.0f);
+  ORT_ENFORCE(std::isfinite(routed_scaling_factor) && routed_scaling_factor == 1.0f,
+              "CPU QMoE only supports routed_scaling_factor=1.0, got ", routed_scaling_factor, ".");
   const std::string deferred_scale = op_kernel_info.GetConfigOptions().GetConfigOrDefault(
       kOrtSessionOptionsCpuQmoeDeferredScale, "0");
   ORT_ENFORCE(deferred_scale == "0" || deferred_scale == "1",

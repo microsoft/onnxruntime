@@ -1882,7 +1882,7 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
         output_shape.add_dim();
         updateOutputShape(ctx, 0, output_shape);
       }
-    } else if (ctx.hasInput(2) || (ctx.getNumInputs() > 17 && ctx.hasInput(17))) {
+    } else if (ctx.hasInput(1) || ctx.hasInput(2)) {
       ONNX_NAMESPACE::TensorShapeProto output_shape;
       propagateShapeFromInputToOutput(ctx, 0, 0);
     } else {  // packed QKV

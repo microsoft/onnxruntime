@@ -2283,7 +2283,8 @@ static OpSchema QMoESchema() {
                           "Routing function ('softmax' or 'sigmoid').",
                           AttributeProto::STRING, std::string("softmax"))
                     .Attr("routed_scaling_factor",
-                          "Post-normalization multiplier applied to selected routing weights.",
+                          "Post-normalization multiplier applied to selected routing weights when routing_type is "
+                          "'sigmoid' (softmax routing only accepts 1.0).",
                           AttributeProto::FLOAT, 1.0f)
                     .Attr("accuracy_level",
                           "Minimum accuracy level of the expert GEMMs on CPU, with the MatMulNBits meaning. For block-wise 4-bit "

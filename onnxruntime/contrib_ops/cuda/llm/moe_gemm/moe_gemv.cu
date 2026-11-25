@@ -1397,7 +1397,8 @@ bool launch_moe_gemv_int_symmetric_interleaved_swiglu(
     }
   }
   if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<WeightType, cutlass::uint2b_t>) {
-    if (fiv::moe_tc::TryLaunchInt2Bf16(
+    if (!activation_params.is_situ &&
+        fiv::moe_tc::TryLaunchInt2Bf16(
             /*swiglu=*/true, act, reinterpret_cast<const uint8_t*>(weight), scales, bias, out,
             expert_first_token_offset, permuted_row_to_expert, num_experts, expanded_num_rows, inter_size * 2, k,
             group_size, activation_params.swiglu_alpha, activation_params.swiglu_beta,

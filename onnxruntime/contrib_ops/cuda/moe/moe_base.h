@@ -97,6 +97,8 @@ class MoEBase {
                   "MoE situ activation requires finite activation_alpha > 0 and activation_beta >= 0.");
     }
     ORT_ENFORCE(std::isfinite(routed_scaling_factor_), "MoE routed_scaling_factor must be finite.");
+    ORT_ENFORCE(routing_type_ == 1 || routed_scaling_factor_ == 1.0f,
+                "MoE softmax routing only supports routed_scaling_factor=1.0.");
 
     // SwiGLU fusion mode: 0=not fused (fc1+fc3 separate), 1=fused interleaved, 2=fused chunked
     swiglu_fusion_ = static_cast<int>(op_kernel_info.GetAttrOrDefault<int64_t>("swiglu_fusion", 0));

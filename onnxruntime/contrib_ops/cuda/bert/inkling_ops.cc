@@ -386,6 +386,7 @@ Status InklingAttnProj::ComputeInternal(OpKernelContext* context) const {
   Tensor* gate_raw = context->Output(3, TensorShape({num_tokens, n_gate_}));
   Tensor* sink_raw = context->Output(4, TensorShape({num_tokens, n_sink_}));
   Tensor* kvd_3d = p.has_dyn_conv ? context->Output(5, TensorShape({num_tokens, 16, 4})) : nullptr;
+  p.has_dyn_conv = (kvd_3d != nullptr);
   if (num_tokens == 0) return Status::OK();
 
   const bool same_qkv = (in_q->DataRaw() == in_k->DataRaw()) && (in_q->DataRaw() == in_v->DataRaw());
@@ -407,8 +408,8 @@ Status InklingAttnProj::ComputeInternal(OpKernelContext* context) const {
       wr->Data<uint8_t>(),
       wgate->Data<uint8_t>(),
       wsink->Data<uint8_t>(),
-      k_conv_proj ? k_conv_proj->DataRaw() : nullptr,
-      v_conv_proj ? v_conv_proj->DataRaw() : nullptr,
+      p.has_dyn_conv ? k_conv_proj->DataRaw() : nullptr,
+      p.has_dyn_conv ? v_conv_proj->DataRaw() : nullptr,
       p,
       ws.get(),
       q_raw->MutableDataRaw(),

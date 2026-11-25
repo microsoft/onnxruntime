@@ -576,15 +576,17 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvSerialK4Kernel(
     const T* __restrict__ weight_t,
     const float* __restrict__ weight_f32,
     const T* __restrict__ bias,
-    const T* __restrict__ initial_state,
+    const T* initial_state,
     const T* __restrict__ kernel_delta,
     const T* __restrict__ residual,
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ capture_count,
-    const T* __restrict__ copy_base_state,
-    const T* __restrict__ copy_base_upd,
+    bool fill_non_slice_state,
+    const T* copy_base_state,
+    bool fill_non_slice_upd,
+    const T* copy_base_upd,
     T* __restrict__ output,
-    T* __restrict__ final_state,
+    T* final_state,
     T* __restrict__ state_update,
     int batch_size,
     int total_tokens,
@@ -611,16 +613,18 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvSerialK4Kernel(
     const int b = static_cast<int>(rem_idx / non_slice_channels);
     const int rem = static_cast<int>(rem_idx % non_slice_channels);
     const int c_out = (rem < out_slice_offset) ? rem : (rem + channels);
-    if (copy_base_state != nullptr && final_state != nullptr) {
+    if (fill_non_slice_state && final_state != nullptr) {
       const int64_t off = (static_cast<int64_t>(b) * out_state_channels + c_out) * 3;
-      final_state[off + 0] = copy_base_state[off + 0];
-      final_state[off + 1] = copy_base_state[off + 1];
-      final_state[off + 2] = copy_base_state[off + 2];
+      const T zero = from_float<T>(0.0f);
+      final_state[off + 0] = (copy_base_state != nullptr) ? copy_base_state[off + 0] : zero;
+      final_state[off + 1] = (copy_base_state != nullptr) ? copy_base_state[off + 1] : zero;
+      final_state[off + 2] = (copy_base_state != nullptr) ? copy_base_state[off + 2] : zero;
     }
-    if (copy_base_upd != nullptr && state_update != nullptr) {
+    if (fill_non_slice_upd && state_update != nullptr) {
+      const T zero = from_float<T>(0.0f);
       for (int p = 0; p < state_update_capacity; ++p) {
         const int64_t u_off = (static_cast<int64_t>(b) * state_update_capacity + p) * out_state_channels + c_out;
-        state_update[u_off] = copy_base_upd[u_off];
+        state_update[u_off] = (copy_base_upd != nullptr) ? copy_base_upd[u_off] : zero;
       }
     }
     return;
@@ -710,13 +714,13 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvSerialKernel(
     const T* __restrict__ weight_t,
     const float* __restrict__ weight_f32,
     const T* __restrict__ bias,
-    const T* __restrict__ initial_state,
+    const T* initial_state,
     const T* __restrict__ kernel_delta,
     const T* __restrict__ residual,
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ capture_count,
     T* __restrict__ output,
-    T* __restrict__ final_state,
+    T* final_state,
     T* __restrict__ state_update,
     int batch_size,
     int total_tokens,
@@ -950,7 +954,7 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillKernel(
         const int b = FindVarlenSeqIndex(cu_seqlens, batch_size, tok);
         const int32_t start = __ldg(cu_seqlens + b);
         const int32_t end = __ldg(cu_seqlens + b + 1);
-        if (tok < start || tok >= end || end > total_tokens) {
+        if (start < 0 || tok < start || tok >= end || end > total_tokens) {
           ++tok;
           continue;
         }
@@ -1011,7 +1015,7 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillKernel(
     const int b = FindVarlenSeqIndex(cu_seqlens, batch_size, tok);
     const int32_t start = __ldg(cu_seqlens + b);
     const int32_t end = __ldg(cu_seqlens + b + 1);
-    if (tok < start || tok >= end) continue;
+    if (start < 0 || tok < start || tok >= end || end > total_tokens) continue;
     const int pos = tok - start;
     const T* p_ptr =
         initial_state + (static_cast<int64_t>(b) * past_state_channels + state_slice_offset + c) * pad;
@@ -1056,12 +1060,14 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillKernel(
 template <typename T>
 __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillStateKernel(
     const T* __restrict__ input,
-    const T* __restrict__ initial_state,
+    const T* initial_state,
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ capture_count,
-    const T* __restrict__ copy_base_state,
-    const T* __restrict__ copy_base_upd,
-    T* __restrict__ final_state,
+    bool fill_non_slice_state,
+    const T* copy_base_state,
+    bool fill_non_slice_upd,
+    const T* copy_base_upd,
+    T* final_state,
     T* __restrict__ state_update,
     int batch_size,
     int total_tokens,
@@ -1080,16 +1086,18 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillStateKernel(
     const int rem = c - channels;
     if (non_slice_channels <= 0 || rem >= non_slice_channels) return;
     const int c_out = (rem < out_slice_offset) ? rem : (rem + channels);
-    if (copy_base_state != nullptr && final_state != nullptr) {
+    if (fill_non_slice_state && final_state != nullptr) {
       const int64_t off = (static_cast<int64_t>(b) * out_state_channels + c_out) * pad;
+      const T zero = from_float<T>(0.0f);
       for (int k = 0; k < pad; ++k) {
-        final_state[off + k] = copy_base_state[off + k];
+        final_state[off + k] = (copy_base_state != nullptr) ? copy_base_state[off + k] : zero;
       }
     }
-    if (copy_base_upd != nullptr && state_update != nullptr) {
+    if (fill_non_slice_upd && state_update != nullptr) {
+      const T zero = from_float<T>(0.0f);
       for (int pos = 0; pos < state_update_capacity; ++pos) {
         const int64_t u_off = (static_cast<int64_t>(b) * state_update_capacity + pos) * out_state_channels + c_out;
-        state_update[u_off] = copy_base_upd[u_off];
+        state_update[u_off] = (copy_base_upd != nullptr) ? copy_base_upd[u_off] : zero;
       }
     }
     return;
@@ -1118,8 +1126,10 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillStateKernel(
     if (k < pad) ns_ptr[k] = ns[k];
   }
 
-  if (state_update != nullptr && capture_count != nullptr) {
-    const int captured = max(0, min(min(__ldg(capture_count + b), state_update_capacity), seq_len));
+  if (state_update != nullptr) {
+    const int captured = (capture_count != nullptr)
+                             ? max(0, min(min(__ldg(capture_count + b), state_update_capacity), seq_len))
+                             : 0;
     for (int pos = 0; pos < state_update_capacity; ++pos) {
       state_update[(static_cast<int64_t>(b) * state_update_capacity + pos) * out_state_channels +
                    out_slice_offset + c] =
@@ -1131,9 +1141,11 @@ __global__ __launch_bounds__(256) void VarlenExtendedConvPrefillStateKernel(
 
 template <typename T>
 __global__ __launch_bounds__(256) void VarlenCopyStateNonSliceKernel(
-    const T* __restrict__ base_state,
-    const T* __restrict__ base_upd,
-    T* __restrict__ final_state,
+    bool fill_state,
+    const T* base_state,
+    bool fill_upd,
+    const T* base_upd,
+    T* final_state,
     T* __restrict__ state_update,
     int batch_size,
     int slice_offset,
@@ -1144,21 +1156,22 @@ __global__ __launch_bounds__(256) void VarlenCopyStateNonSliceKernel(
   const int non_slice_channels = out_state_channels - slice_channels;
   if (non_slice_channels <= 0) return;
   const int64_t total_items = static_cast<int64_t>(batch_size) * non_slice_channels;
+  const T zero = from_float<T>(0.0f);
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total_items; idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     const int b = static_cast<int>(idx / non_slice_channels);
     const int rem = static_cast<int>(idx % non_slice_channels);
     const int c = (rem < slice_offset) ? rem : (rem + slice_channels);
-    if (base_state != nullptr && final_state != nullptr && base_state != final_state) {
+    if (fill_state && final_state != nullptr && base_state != final_state) {
       const int64_t off = (static_cast<int64_t>(b) * out_state_channels + c) * pad;
       for (int k = 0; k < pad; ++k) {
-        final_state[off + k] = base_state[off + k];
+        final_state[off + k] = (base_state != nullptr) ? base_state[off + k] : zero;
       }
     }
-    if (base_upd != nullptr && state_update != nullptr && base_upd != state_update) {
+    if (fill_upd && state_update != nullptr && base_upd != state_update) {
       for (int p = 0; p < cap; ++p) {
         const int64_t u_off = (static_cast<int64_t>(b) * cap + p) * out_state_channels + c;
-        state_update[u_off] = base_upd[u_off];
+        state_update[u_off] = (base_upd != nullptr) ? base_upd[u_off] : zero;
       }
     }
   }
@@ -1201,11 +1214,15 @@ Status LaunchVarlenCausalConvWithStateKernel(
     const T* residual = static_cast<const T*>(ext->residual);
     const T* base_st = static_cast<const T*>(ext->base_final_state);
     const T* base_up = static_cast<const T*>(ext->base_state_update);
-    const bool need_st_copy = (base_st != nullptr && final_state != nullptr && base_st != final_state);
-    const bool need_up_copy = (base_up != nullptr && state_update != nullptr && base_up != state_update);
     const int non_slice_channels = ext->out_state_channels - channels;
-    const bool want_copy = (need_st_copy || need_up_copy) && non_slice_channels > 0;
-    const bool can_fuse_copy = want_copy && (initial_state != final_state || ext->state_slice_offset == ext->out_slice_offset);
+    const bool need_st_fill =
+        non_slice_channels > 0 && final_state != nullptr && pad > 0 && (base_st == nullptr || base_st != final_state);
+    const bool need_up_fill =
+        non_slice_channels > 0 && state_update != nullptr && state_update_capacity > 0 &&
+        (base_up == nullptr || base_up != state_update);
+    const bool want_copy = (need_st_fill || need_up_fill) && non_slice_channels > 0;
+    const bool can_fuse_copy =
+        want_copy && (!need_st_fill || initial_state != final_state || ext->state_slice_offset == ext->out_slice_offset);
     bool copy_fused = false;
 
     if (total_tokens > batch_size * 16 && batch_size <= 65535) {
@@ -1223,8 +1240,10 @@ Status LaunchVarlenCausalConvWithStateKernel(
                                             : ch_blocks;
       VarlenExtendedConvPrefillStateKernel<T><<<dim3(st_ch_blocks, static_cast<unsigned int>(batch_size)), 256, 0, stream>>>(
           input, initial_state, cu_seqlens, capture_count,
-          can_fuse_copy && need_st_copy ? base_st : nullptr,
-          can_fuse_copy && need_up_copy ? base_up : nullptr,
+          can_fuse_copy && need_st_fill,
+          can_fuse_copy && need_st_fill ? base_st : nullptr,
+          can_fuse_copy && need_up_fill,
+          can_fuse_copy && need_up_fill ? base_up : nullptr,
           final_state, state_update,
           batch_size, total_tokens, channels, pad, ext->past_state_channels, ext->state_slice_offset,
           ext->out_state_channels, ext->out_slice_offset, state_update_capacity);
@@ -1239,8 +1258,10 @@ Status LaunchVarlenCausalConvWithStateKernel(
       VarlenExtendedConvSerialK4Kernel<T><<<grid, 256, 0, stream>>>(
           input, weight, ext->weight_f32, bias, initial_state, kernel_delta, residual,
           cu_seqlens, capture_count,
-          can_fuse_copy && need_st_copy ? base_st : nullptr,
-          can_fuse_copy && need_up_copy ? base_up : nullptr,
+          can_fuse_copy && need_st_fill,
+          can_fuse_copy && need_st_fill ? base_st : nullptr,
+          can_fuse_copy && need_up_fill,
+          can_fuse_copy && need_up_fill ? base_up : nullptr,
           output, final_state, state_update,
           batch_size, total_tokens, channels, apply_silu,
           ext->skip_connection, ext->output_scale, state_update_capacity,
@@ -1268,8 +1289,10 @@ Status LaunchVarlenCausalConvWithStateKernel(
       const int64_t copy_items = static_cast<int64_t>(batch_size) * non_slice_channels;
       const unsigned int copy_grid = static_cast<unsigned int>(std::min<int64_t>(256, (copy_items + 255) / 256));
       VarlenCopyStateNonSliceKernel<T><<<copy_grid, 256, 0, stream>>>(
-          need_st_copy ? base_st : nullptr,
-          need_up_copy ? base_up : nullptr,
+          need_st_fill,
+          need_st_fill ? base_st : nullptr,
+          need_up_fill,
+          need_up_fill ? base_up : nullptr,
           final_state,
           state_update,
           batch_size,

@@ -119,8 +119,10 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
   if (act == "none" || act.empty()) {
     activation_type_ = (softcap_ > 0.0f) ? 3 : 0;
   } else if (act == "relu2" || act == "relu_squared") {
+    ORT_ENFORCE(softcap_ == 0.0f, "MatMulPacked softcap > 0 is not supported with activation_type=", act);
     activation_type_ = 1;
   } else if (act == "silu" || act == "swish") {
+    ORT_ENFORCE(softcap_ == 0.0f, "MatMulPacked softcap > 0 is not supported with activation_type=", act);
     activation_type_ = 2;
   } else if (act == "softcap") {
     ORT_ENFORCE(softcap_ > 0.0f, "MatMulPacked activation_type='softcap' requires softcap > 0");
