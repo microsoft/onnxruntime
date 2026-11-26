@@ -327,7 +327,9 @@ void DQMatMulToMatMulNBitsRules(SelectorActionRegistry& qdq_selector_action_regi
   // should still apply; the action assigns kCpuExecutionProvider to the resulting
   // MatMulNBits node (which has both float and float16 CPU kernels).
   std::vector<const char*> providers = {kCpuExecutionProvider, kCudaExecutionProvider, kDmlExecutionProvider, ""};
-  std::unique_ptr<NodeSelector> selector = std::make_unique<QDQ::DQMatMulToMatMulNBitsSelector>(providers);
+  std::unique_ptr<NodeSelector> selector =
+      std::make_unique<QDQ::DQMatMulToMatMulNBitsSelector>(providers, /*allow_16bit_activation_boundaries*/ false,
+                                                           qdq_matmulnbits_block_size);
   qdq_selector_action_registry.RegisterSelectorAndAction(action_name,
                                                          {{"MatMul", {}},
                                                           {"Gemm", {}}},
@@ -349,7 +351,8 @@ void DQMatMulToMatMulNBitsRules(SelectorActionRegistry& qdq_selector_action_regi
 #if !defined(ORT_MINIMAL_BUILD)
   std::vector<const char*> cpu_ep = {kCpuExecutionProvider};
   std::unique_ptr<NodeSelector> a16_selector =
-      std::make_unique<QDQ::DQMatMulToMatMulNBitsSelector>(cpu_ep, /*allow_16bit_activation_boundaries*/ true);
+      std::make_unique<QDQ::DQMatMulToMatMulNBitsSelector>(cpu_ep, /*allow_16bit_activation_boundaries*/ true,
+                                                           qdq_matmulnbits_block_size);
   qdq_selector_action_registry.RegisterSelectorAndAction(a16_action_name,
                                                          {{"MatMul", {}},
                                                           {"Gemm", {}}},

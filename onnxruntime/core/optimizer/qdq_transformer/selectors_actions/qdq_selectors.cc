@@ -874,6 +874,35 @@ static bool IsGemmTransB(const Node& node) {
   return trans_b != nullptr && trans_b->i() != 0;
 }
 
+static bool IsSignedNBitsIntType(int32_t data_type) {
+  return data_type == ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_INT2 ||
+         data_type == ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_INT4 ||
+         data_type == ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_INT8;
+}
+
+static int64_t ComputeSelectorEffectiveBlockSize(int64_t session_block_size, int64_t K) {
+  if (session_block_size > 0) {
+    return session_block_size;
+  }
+  if (session_block_size == -1) {
+    int64_t best_bs = kMatMulNBitsMinBlockSize;
+    int64_t best_padding = (((K + (kMatMulNBitsMinBlockSize - 1)) / kMatMulNBitsMinBlockSize) *
+                            kMatMulNBitsMinBlockSize) -
+                           K;
+    for (int64_t bs = kMatMulNBitsMinBlockSize * 2;
+         bs <= std::min(K, kMatMulNBitsMaxBlockSize);
+         bs *= 2) {
+      int64_t padding = (((K + bs - 1) / bs) * bs) - K;
+      if (padding <= best_padding) {
+        best_padding = padding;
+        best_bs = bs;
+      }
+    }
+    return best_bs;
+  }
+  return 32;
+}
+
 // Validate that a DQ node has the correct structure for MatMulNBits fusion.
 // Supports three quantization granularities:
 // - Blockwise:
@@ -883,13 +912,15 @@ static bool IsGemmTransB(const Node& node) {
 // - Per-channel:
 //   * trans_b == false: weight [K, N], axis=1 (or absent), scale/zp [N]
 //   * trans_b == true:  weight [N, K], axis=0 (or -2), scale/zp [N]
-// In all cases: weight type is 2/4/8-bit int, scale type is float or float16,
-// weight/scale/zp are constant initializers.
-static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bool allow_cpu_large_block,
-                                     bool trans_b = false) {
+// In all cases: weight type is 2/4/8-bit int, scale type is float or float16 matching DQ output type,
+// and weight/scale/zp are local constant initializers.
+static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, const Node& target_node,
+                                     int64_t block_size_for_non_blockwise, bool trans_b = false) {
   const auto* weight_arg = dq_node.InputDefs()[0];
   const auto* scale_arg = dq_node.InputDefs()[1];
-  const auto* zero_point_arg = dq_node.InputDefs().size() == 3 ? dq_node.InputDefs()[2] : nullptr;
+  const auto* zero_point_arg = dq_node.InputDefs().size() == 3 && dq_node.InputDefs()[2]->Exists()
+                                   ? dq_node.InputDefs()[2]
+                                   : nullptr;
   int32_t dt_weight = weight_arg->TypeAsProto()->tensor_type().elem_type();
   int32_t dt_scales = scale_arg->TypeAsProto()->tensor_type().elem_type();
 
@@ -898,14 +929,26 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bo
     return false;
   }
 
+  // Opset-23 allows DQ output_dtype != scale dtype (e.g. fp16 scale with fp32 output or bfloat16 output),
+  // whereas MatMulNBits binds A, scales, and Y to a single T1 type parameter.
+  const auto* dq_out_type = dq_node.OutputDefs().empty() || !dq_node.OutputDefs()[0]
+                                ? nullptr
+                                : dq_node.OutputDefs()[0]->TypeAsProto();
+  if (!dq_out_type || !dq_out_type->has_tensor_type() ||
+      dq_out_type->tensor_type().elem_type() != dt_scales) {
+    return false;
+  }
+
   if (!IsNBitsIntType(dt_weight)) {
     return false;
   }
 
-  // weight, scale and zero points (if exists) must be constants
-  const auto* weight_tensor_proto = graph.GetConstantInitializer(weight_arg->Name(), true);
-  const auto* scale_tensor_proto = graph.GetConstantInitializer(scale_arg->Name(), true);
-  const auto* zp_tensor_proto = zero_point_arg ? graph.GetConstantInitializer(zero_point_arg->Name(), true) : nullptr;
+  // Weight, scale, and zero-point must be constant initializers in the local graph (the action
+  // looks up initializers in the local graph and does not pull outer-scope subgraph captures).
+  const auto* weight_tensor_proto = graph.GetConstantInitializer(weight_arg->Name(), /*check_outer_scope=*/false);
+  const auto* scale_tensor_proto = graph.GetConstantInitializer(scale_arg->Name(), /*check_outer_scope=*/false);
+  const auto* zp_tensor_proto =
+      zero_point_arg ? graph.GetConstantInitializer(zero_point_arg->Name(), /*check_outer_scope=*/false) : nullptr;
 
   if (!weight_tensor_proto || !scale_tensor_proto) {
     return false;
@@ -915,17 +958,26 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bo
     return false;
   }
 
-  // weight must be rank 2
+  // weight must be rank 2 with positive K and N
   if (weight_tensor_proto->dims_size() != 2) {
     return false;
   }
 
   const int64_t K = trans_b ? weight_tensor_proto->dims()[1] : weight_tensor_proto->dims()[0];
   const int64_t N = trans_b ? weight_tensor_proto->dims()[0] : weight_tensor_proto->dims()[1];
+  if (K <= 0 || N <= 0) {
+    return false;
+  }
+
+  const int64_t bits = Is8BitIntType(dt_weight) ? 8 : (Is4BitIntType(dt_weight) ? 4 : 2);
+  const auto& target_ep = target_node.GetExecutionProviderType();
+  const bool allow_cpu_large_block = target_ep == kCpuExecutionProvider;
+  const bool is_dml = target_ep == kDmlExecutionProvider;
 
   const auto& dq_attrs = dq_node.GetAttributes();
   const auto block_size_iter = dq_attrs.find("block_size");
   const bool has_block_size = block_size_iter != dq_attrs.end() && block_size_iter->second.i() > 0;
+  int64_t effective_block_size = 0;
 
   if (has_block_size) {
     const auto a_iter = dq_attrs.find("axis");
@@ -942,12 +994,11 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bo
 
     const auto block_size = block_size_iter->second.i();
     if (!IsValidMatMulNBitsBlockSize(block_size)) {
-      const int64_t bits = Is8BitIntType(dt_weight) ? 8 : (Is4BitIntType(dt_weight) ? 4 : 2);
-      if (!allow_cpu_large_block || !IsValidCpuLargeMatMulNBitsBlockSize(block_size, bits) ||
-          !MlasQDQBlockwiseShapeIsValid(K, N, block_size, bits, true, true)) {
+      if (!allow_cpu_large_block || !IsValidCpuLargeMatMulNBitsBlockSize(block_size, bits)) {
         return false;
       }
     }
+    effective_block_size = block_size;
 
     if (scale_tensor_proto->dims_size() != 2 ||
         (zp_tensor_proto && zp_tensor_proto->dims_size() != 2)) {
@@ -991,6 +1042,45 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bo
       // Unsupported quantization granularity
       return false;
     }
+
+    effective_block_size = ComputeSelectorEffectiveBlockSize(block_size_for_non_blockwise, K);
+    if (!IsValidMatMulNBitsBlockSize(effective_block_size)) {
+      return false;
+    }
+  }
+
+  // Ensure the weight shape and effective block size satisfy the packer's MLAS shape bounds.
+  if (!MlasQDQBlockwiseShapeIsValid(K, N, effective_block_size, bits, true, true)) {
+    return false;
+  }
+
+  // DirectML MatMulNBits kernel constraints (Level 2 runs after partitioning without re-running DML Query):
+  // - Only 4-bit and 8-bit weights (no 2-bit).
+  // - K must be a multiple of effective_block_size.
+  // - Activation A must have rank >= 2.
+  // - Signed weights without explicit zero_point are rejected because DML_QUANTIZATION_TYPE_SCALE
+  //   assumes zero-point 0 rather than 2^(bits-1).
+  // - 8-bit explicit zero-points with odd quant_num hit DML's even-stride rounding bug.
+  if (is_dml) {
+    if (bits != 4 && bits != 8) {
+      return false;
+    }
+    if (K % effective_block_size != 0) {
+      return false;
+    }
+    const auto* a_shape = target_node.InputDefs()[0] ? target_node.InputDefs()[0]->Shape() : nullptr;
+    if (!a_shape || a_shape->dim_size() < 2) {
+      return false;
+    }
+    const bool is_signed = IsSignedNBitsIntType(dt_weight);
+    if (is_signed && !zp_tensor_proto) {
+      return false;
+    }
+    const int64_t quant_num = K / effective_block_size;
+    const bool will_have_zp = (zp_tensor_proto != nullptr) || !is_signed;
+    if (bits == 8 && will_have_zp && (quant_num % 2 != 0)) {
+      return false;
+    }
   }
 
   return true;
@@ -1012,6 +1102,11 @@ static bool ValidateGemmForDQMatMulNBits(const Graph& graph, const Node& gemm_no
 
   const auto& inputs = gemm_node.InputDefs();
   if (inputs.size() > 2 && inputs[2] && inputs[2]->Exists()) {
+    // DirectML MatMulNBits does not support bias (input 5).
+    if (gemm_node.GetExecutionProviderType() == kDmlExecutionProvider) {
+      return false;
+    }
+
     // Bias exists — beta must be exactly 1.0
     if (const auto* beta_attr = graph_utils::GetNodeAttribute(gemm_node, "beta");
         beta_attr && !(beta_attr->f() == 1.0f))
@@ -1151,8 +1246,8 @@ bool DQMatMulNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Nod
     }
   }
 
-  return ValidateDQForMatMulNBits(graph, *weight_dq,
-                                  node.GetExecutionProviderType() == kCpuExecutionProvider,
+  return ValidateDQForMatMulNBits(graph, *weight_dq, node,
+                                  block_size_for_non_blockwise_,
                                   is_gemm && IsGemmTransB(node));
 }
 

@@ -381,15 +381,71 @@ struct DequantizeLinearApply<T, ScaleT, OutT, false, elements_per_byte> {
         concurrency::ThreadPool::TryParallelFor(
             thread_pool, static_cast<std::ptrdiff_t>(total_rows), unit_cost,
             [&](std::ptrdiff_t begin, std::ptrdiff_t end) {
-              for (std::ptrdiff_t row = begin; row < end; ++row) {
-                const size_t r = static_cast<size_t>(row);
-                const size_t k = r % K;
-                MlasDequantizeLinear<T>(input + r * N, output + r * N, N, static_cast<float>(scale[k]),
-                                        zero_point ? zero_point[k] : static_cast<T>(0));
+              size_t k = static_cast<size_t>(begin) % K;
+              const T* row_in = input + static_cast<size_t>(begin) * N;
+              float* row_out = output + static_cast<size_t>(begin) * N;
+              if (N == 1) {
+                size_t row = static_cast<size_t>(begin);
+                const size_t row_end = static_cast<size_t>(end);
+                while (row < row_end) {
+                  const size_t run = std::min(row_end - row, K - k);
+                  const T* x_ptr = input + row;
+                  float* y_ptr = output + row;
+                  const ScaleT* s_ptr = scale + k;
+                  if (zero_point) {
+                    const T* z_ptr = zero_point + k;
+                    for (size_t i = 0; i < run; ++i) {
+                      y_ptr[i] = static_cast<float>(static_cast<int32_t>(x_ptr[i]) - static_cast<int32_t>(z_ptr[i])) *
+                                 static_cast<float>(s_ptr[i]);
+                    }
+                  } else {
+                    for (size_t i = 0; i < run; ++i) {
+                      y_ptr[i] = static_cast<float>(static_cast<int32_t>(x_ptr[i])) * static_cast<float>(s_ptr[i]);
+                    }
+                  }
+                  row += run;
+                  k = 0;
+                }
+              } else if (N < 16) {
+                for (std::ptrdiff_t row = begin; row < end; ++row) {
+                  const int32_t zp = zero_point ? static_cast<int32_t>(zero_point[k]) : 0;
+                  const float sc = static_cast<float>(scale[k]);
+                  for (size_t n = 0; n < N; ++n) {
+                    row_out[n] = static_cast<float>(static_cast<int32_t>(row_in[n]) - zp) * sc;
+                  }
+                  row_in += N;
+                  row_out += N;
+                  if (++k == K) {
+                    k = 0;
+                  }
+                }
+              } else {
+                for (std::ptrdiff_t row = begin; row < end; ++row) {
+                  MlasDequantizeLinear<T>(row_in, row_out, N, static_cast<float>(scale[k]),
+                                          zero_point ? zero_point[k] : static_cast<T>(0));
+                  row_in += N;
+                  row_out += N;
+                  if (++k == K) {
+                    k = 0;
+                  }
+                }
               }
             });
       }
       return;
+    } else if constexpr ((std::is_same_v<T, uint8_t> || std::is_same_v<T, int8_t>) &&
+                         std::is_same_v<ScaleT, MLFloat16> && std::is_same_v<OutT, MLFloat16>) {
+#if defined(ORT_CLIENT_PACKAGE_BUILD)
+      for (size_t m = 0; m < M; m++) {
+        for (size_t k = 0; k < K; k++) {
+          ParDequantizeLinearStd<T>(input, output, N, scale[k], zero_point ? zero_point[k] : static_cast<T>(0),
+                                    thread_pool);
+          input += N;
+          output += N;
+        }
+      }
+      return;
+#endif
     }
 
     ORT_UNUSED_PARAMETER(thread_pool);
@@ -511,11 +567,35 @@ struct DequantizeLinearApply<T, ScaleT, OutT, true, elements_per_byte> {
         concurrency::ThreadPool::TryParallelFor(
             thread_pool, static_cast<std::ptrdiff_t>(total_rows), unit_cost,
             [&](std::ptrdiff_t begin, std::ptrdiff_t end) {
-              for (std::ptrdiff_t row = begin; row < end; ++row) {
-                const size_t r = static_cast<size_t>(row);
-                const size_t k = r % K;
-                const auto zp = zero_point ? zero_point[k >> 1].GetElem(k & 1) : static_cast<typename T::UnpackedType>(0);
-                dequant_4bit_span(r * N, N, static_cast<float>(scale[k]), zp, output + r * N);
+              size_t k = static_cast<size_t>(begin) % K;
+              size_t elem_offset = static_cast<size_t>(begin) * N;
+              float* row_out = output + elem_offset;
+              if (N < 16) {
+                for (std::ptrdiff_t row = begin; row < end; ++row) {
+                  const int32_t zp = zero_point ? static_cast<int32_t>(zero_point[k >> 1].GetElem(k & 1)) : 0;
+                  const float sc = static_cast<float>(scale[k]);
+                  for (size_t n = 0; n < N; ++n) {
+                    const size_t idx = elem_offset + n;
+                    const int32_t val = static_cast<int32_t>(input[idx >> 1].GetElem(idx & 1));
+                    row_out[n] = static_cast<float>(val - zp) * sc;
+                  }
+                  elem_offset += N;
+                  row_out += N;
+                  if (++k == K) {
+                    k = 0;
+                  }
+                }
+              } else {
+                for (std::ptrdiff_t row = begin; row < end; ++row) {
+                  const auto zp =
+                      zero_point ? zero_point[k >> 1].GetElem(k & 1) : static_cast<typename T::UnpackedType>(0);
+                  dequant_4bit_span(elem_offset, N, static_cast<float>(scale[k]), zp, row_out);
+                  elem_offset += N;
+                  row_out += N;
+                  if (++k == K) {
+                    k = 0;
+                  }
+                }
               }
             });
       }
