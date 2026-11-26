@@ -135,7 +135,9 @@ Status TransposeDQWeightsForMatMulNBits(
     TransposedQuantizedTensors& result) {
   const auto* weight_arg = dq_node.InputDefs()[0];
   const auto* scale_arg = dq_node.InputDefs()[1];
-  const auto* zp_arg = dq_node.InputDefs().size() > 2 ? dq_node.InputDefs()[2] : nullptr;
+  const auto* zp_arg = dq_node.InputDefs().size() > 2 && dq_node.InputDefs()[2]->Exists()
+                           ? dq_node.InputDefs()[2]
+                           : nullptr;
 
   const ONNX_NAMESPACE::TensorProto* weight_tensor_proto = nullptr;
   ORT_RETURN_IF_NOT(graph.GetInitializedTensor(weight_arg->Name(), weight_tensor_proto),
@@ -145,7 +147,8 @@ Status TransposeDQWeightsForMatMulNBits(
                     "Missing required scale: ", scale_arg->Name(), " for node: ", dq_node.Name());
   const ONNX_NAMESPACE::TensorProto* zp_tensor_proto = nullptr;
   if (zp_arg) {
-    graph.GetInitializedTensor(zp_arg->Name(), zp_tensor_proto);
+    ORT_RETURN_IF_NOT(graph.GetInitializedTensor(zp_arg->Name(), zp_tensor_proto),
+                      "Missing required zero_point: ", zp_arg->Name(), " for node: ", dq_node.Name());
   }
 
   ORT_RETURN_IF_NOT(weight_tensor_proto->dims_size() >= 2,
@@ -349,10 +352,13 @@ Status PackTransposedDQWeightsForMatMulNBits(
     const std::string& default_zp_name_prefix,
     concurrency::ThreadPool* intra_op_thread_pool,
     int64_t effective_block_size,
+    bool allow_omit_signed_zero_zp,
     TransposedQuantizedTensors& result) {
   const auto* weight_arg = dq_node.InputDefs()[0];
   const auto* scale_arg = dq_node.InputDefs()[1];
-  const auto* zp_arg = dq_node.InputDefs().size() > 2 ? dq_node.InputDefs()[2] : nullptr;
+  const auto* zp_arg = dq_node.InputDefs().size() > 2 && dq_node.InputDefs()[2]->Exists()
+                           ? dq_node.InputDefs()[2]
+                           : nullptr;
 
   const ONNX_NAMESPACE::TensorProto* weight_tensor_proto = nullptr;
   ORT_RETURN_IF_NOT(graph.GetInitializedTensor(weight_arg->Name(), weight_tensor_proto),
@@ -362,7 +368,8 @@ Status PackTransposedDQWeightsForMatMulNBits(
                     "Missing required scale: ", scale_arg->Name(), " for node: ", dq_node.Name());
   const ONNX_NAMESPACE::TensorProto* zp_tensor_proto = nullptr;
   if (zp_arg) {
-    graph.GetInitializedTensor(zp_arg->Name(), zp_tensor_proto);
+    ORT_RETURN_IF_NOT(graph.GetInitializedTensor(zp_arg->Name(), zp_tensor_proto),
+                      "Missing required zero_point: ", zp_arg->Name(), " for node: ", dq_node.Name());
   }
 
   ORT_RETURN_IF_NOT(weight_tensor_proto->dims_size() == 2,
@@ -487,7 +494,7 @@ Status PackTransposedDQWeightsForMatMulNBits(
     const int64_t zp_elem_count = zp_src.size();
 
     bool omit_signed_zero_zp = false;
-    if (is_signed) {
+    if (is_signed && allow_omit_signed_zero_zp) {
       omit_signed_zero_zp = true;
       for (int64_t i = 0; i < zp_elem_count; ++i) {
         if (get_packed_elem(src_zp, i) != 0) {
@@ -870,8 +877,13 @@ Status DQMatMulToMatMulNBitsAction::ProcessNewNode(Graph& graph,
 
   TransposedQuantizedTensors transposed;
   if (trans_b) {
+    // DirectML MatMulNBits treats an omitted zero_point as 0 rather than 2^(bits-1),
+    // so only omit all-zero signed zero-points for non-DML providers.
+    const bool allow_omit_signed_zero_zp =
+        selected_nodes.Target().GetExecutionProviderType() != kDmlExecutionProvider;
     ORT_RETURN_IF_ERROR(PackTransposedDQWeightsForMatMulNBits(
-        graph, *dq_node, "fused_DQ_MatMul", intra_op_thread_pool_, effective_bs, transposed));
+        graph, *dq_node, "fused_DQ_MatMul", intra_op_thread_pool_, effective_bs,
+        allow_omit_signed_zero_zp, transposed));
   } else {
     ORT_RETURN_IF_ERROR(TransposeDQWeightsForMatMulNBits(
         graph, *dq_node, "fused_DQ_MatMul", intra_op_thread_pool_, effective_bs, transposed));

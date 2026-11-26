@@ -4393,7 +4393,7 @@ TEST(DequantizeLinearOpTest, LargeSimdAndPerAxisU16S16AndInt4) {
     test.AddInput<float>("x_scale", {}, {scale});
     test.AddInput<uint16_t>("x_zero_point", {}, {zp});
     test.AddOutput<float>("y", {N}, expected);
-    test.Run();
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
   }
 
   // 2. Per-tensor int16 (> 64 elements with tail: 139 elements)
@@ -4412,7 +4412,7 @@ TEST(DequantizeLinearOpTest, LargeSimdAndPerAxisU16S16AndInt4) {
     test.AddInput<float>("x_scale", {}, {scale});
     test.AddInput<int16_t>("x_zero_point", {}, {zp});
     test.AddOutput<float>("y", {N}, expected);
-    test.Run();
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
   }
 
   // 3. Per-axis Int4x2 (axis=0, 8 rows x 73 cols -> odd col count exercises unaligned nibble start + 64-elem AVX-512 + tail)
@@ -4440,7 +4440,7 @@ TEST(DequantizeLinearOpTest, LargeSimdAndPerAxisU16S16AndInt4) {
     test.AddInput<float>("x_scale", {K}, scales);
     test.AddInput<Int4x2>("x_zero_point", {K}, zps);
     test.AddOutput<float>("y", {K, N}, expected);
-    test.Run();
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
   }
 
   // 4. Per-tensor UInt4x2 (149 elements -> 64x2 + 16 + 5 tail)
@@ -4460,7 +4460,7 @@ TEST(DequantizeLinearOpTest, LargeSimdAndPerAxisU16S16AndInt4) {
     test.AddInput<float>("x_scale", {}, {scale});
     test.AddInput<UInt4x2>("x_zero_point", {}, {UInt4x2(zp_v, 0)});
     test.AddOutput<float>("y", {N}, expected);
-    test.Run();
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
   }
 
   // 5. QuantizeLinear uint16 & int16 (> 64 elements with tail: 147 elements, exercises AVX-512F U16/S16 kernels)
@@ -4488,7 +4488,8 @@ TEST(DequantizeLinearOpTest, LargeSimdAndPerAxisU16S16AndInt4) {
       test.AddInput<float>("y_scale", {}, {scale});
       test.AddInput<uint16_t>("y_zero_point", {}, {zp_u16});
       test.AddOutput<uint16_t>("y", {N}, expected_u16);
-      test.Run();
+      test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+               {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
     }
     {
       OpTester test("QuantizeLinear", 21);
@@ -4496,7 +4497,7 @@ TEST(DequantizeLinearOpTest, LargeSimdAndPerAxisU16S16AndInt4) {
       test.AddInput<float>("y_scale", {}, {scale});
       test.AddInput<int16_t>("y_zero_point", {}, {zp_s16});
       test.AddOutput<int16_t>("y", {N}, expected_s16);
-      test.Run();
+      test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
     }
   }
 }

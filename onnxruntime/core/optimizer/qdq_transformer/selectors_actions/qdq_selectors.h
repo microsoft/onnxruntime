@@ -265,8 +265,10 @@ class MatMulNodeGroupSelector : public NodeGroupSelector {
 // Q consumers of the output are also accepted. They stay in the graph; only the weight DQ is fused.
 class DQMatMulNodeGroupSelector : public NodeGroupSelector {
  public:
-  explicit DQMatMulNodeGroupSelector(bool allow_16bit_activation_boundaries = false)
-      : allow_16bit_activation_boundaries_(allow_16bit_activation_boundaries) {}
+  explicit DQMatMulNodeGroupSelector(bool allow_16bit_activation_boundaries = false,
+                                     int64_t block_size_for_non_blockwise = 0)
+      : allow_16bit_activation_boundaries_(allow_16bit_activation_boundaries),
+        block_size_for_non_blockwise_(block_size_for_non_blockwise) {}
 
  private:
   bool Check(const GraphViewer& graph_viewer, const Node& node, const Node* redundant_clip_node,
@@ -274,6 +276,7 @@ class DQMatMulNodeGroupSelector : public NodeGroupSelector {
              const std::vector<const Node*>& q_nodes) const override;
 
   bool allow_16bit_activation_boundaries_;
+  int64_t block_size_for_non_blockwise_;
 };
 
 // Input: DQ nodes for A, B and optional C
@@ -477,8 +480,10 @@ class MatMulSelector : public BaseSelector {
 class DQMatMulToMatMulNBitsSelector : public BaseSelector {
  public:
   explicit DQMatMulToMatMulNBitsSelector(gsl::span<const char*> compatible_providers = {},
-                                         bool allow_16bit_activation_boundaries = false)
-      : BaseSelector(std::make_unique<DQMatMulNodeGroupSelector>(allow_16bit_activation_boundaries),
+                                         bool allow_16bit_activation_boundaries = false,
+                                         int64_t block_size_for_non_blockwise = 0)
+      : BaseSelector(std::make_unique<DQMatMulNodeGroupSelector>(allow_16bit_activation_boundaries,
+                                                                 block_size_for_non_blockwise),
                      compatible_providers) {}
 
   // The selection contains only the weight DQ (the one feeding input 1) and the target, with no output nodes.
