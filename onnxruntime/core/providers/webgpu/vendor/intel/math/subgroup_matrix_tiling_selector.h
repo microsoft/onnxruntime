@@ -26,6 +26,11 @@ SubgroupMatrixTilingSelector CreateSubgroupMatrixTilingSelector(
 SubgroupMatrixTilingSelector CreateSubgroupMatrixConvTilingSelector(
     const ComputeContextBase& context);
 
+// Conv staged (shared-memory) tiling: proposes a tile_k > 0 tiling on the
+// architectures it was tuned on, nullopt elsewhere (the direct Conv tiling applies).
+SubgroupMatrixTilingSelector CreateSubgroupMatrixConvStagedTilingSelector(
+    const ComputeContextBase& context);
+
 }  // namespace intel
 }  // namespace webgpu
 }  // namespace onnxruntime

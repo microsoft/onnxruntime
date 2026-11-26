@@ -249,6 +249,35 @@ TEST(SubgroupMatrixConv, GatherVectorWidths) {
   RunConvTest(/*N=*/1, /*Cin=*/3, /*H=*/12, /*W=*/12, /*Cout=*/32, /*kh=*/2, /*kw=*/8);
 }
 
+// Outputs large enough (>= 24 tiles of 128x64) for the Intel Xe3-LPG selector to
+// pick the shared-memory staged tiling; other devices run the direct tiling, which
+// must match the same reference.
+TEST(SubgroupMatrixConv, Staged) {
+  // Full tiles.
+  RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/64, /*W=*/64, /*Cout=*/64, /*kh=*/3, /*kw=*/3,
+              /*stride=*/1, /*pad=*/1);
+  // Partial M and N tiles (zero-filled staging, bounds-checked write-out) with a bias.
+  RunConvTest(/*N=*/1, /*Cin=*/32, /*H=*/61, /*W=*/59, /*Cout=*/70, /*kh=*/3, /*kw=*/3,
+              /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/true);
+  // Cin % 16 != 0: a 32 deep K slice spans several taps. Stride 2.
+  RunConvTest(/*N=*/1, /*Cin=*/20, /*H=*/129, /*W=*/127, /*Cout=*/64, /*kh=*/2, /*kw=*/2,
+              /*stride=*/2, /*pad=*/0);
+  // Dilation and batch > 1, with N smaller than the tile.
+  RunConvTest(/*N=*/2, /*Cin=*/16, /*H=*/48, /*W=*/48, /*Cout=*/32, /*kh=*/3, /*kw=*/3,
+              /*stride=*/1, /*pad=*/2, /*dilation=*/2);
+  // Non-constant weight (transposed to OHWI every run).
+  RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/64, /*W=*/64, /*Cout=*/64, /*kh=*/3, /*kw=*/3,
+              /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/false,
+              /*activation=*/"", /*activation_params=*/{},
+              /*abs_err=*/0.06f, /*rel_err=*/0.02f, /*weight_is_initializer=*/false);
+#if !defined(DISABLE_CONTRIB_OPS)
+  // HWIO weight (see SharedPrepackHWIO), with a partial N tile and a bias.
+  RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/64, /*W=*/64, /*Cout=*/68, /*kh=*/3, /*kw=*/3,
+              /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/true,
+              /*activation=*/"HardSwish");
+#endif
+}
+
 // Padding and strides: the im2col gather must return zero outside the input.
 TEST(SubgroupMatrixConv, PadStride) {
   RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/16, /*W=*/16, /*Cout=*/64, /*kh=*/3, /*kw=*/3,

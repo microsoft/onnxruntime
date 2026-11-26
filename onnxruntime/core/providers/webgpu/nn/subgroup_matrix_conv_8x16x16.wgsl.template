@@ -15,9 +15,9 @@
 //    (never needed for OHWI, whose stride K is already a multiple of 16); padded
 //    columns are read but never written (output always uses real N).
 //
-// Workgroup: split_k subgroups x 32 lanes, tile kTileM x kTileN (host-selected). K
-// blocks round-robin across subgroups when split_k > 1; partials summed at
-// write-out. Staging A forces the K reduction into a per-step
+// Direct mode (tile_k == 0) workgroup: split_k subgroups x 32 lanes, tile kTileM x
+// kTileN (host-selected). K blocks round-robin across subgroups when split_k > 1;
+// partials summed at write-out. Staging A forces the K reduction into a per-step
 // gather/barrier/multiply-accumulate loop in uniform control flow.
 //
 // Bias/activation: write_output(), built by the host from GetActivationSnippet.
@@ -28,6 +28,19 @@
 //
 // Host guarantees: K % sg_mat_k == 0; kTileN <= N_b so a trailing partial N tile
 // can shift back in bounds. M is unconstrained (see load_im2col_vec).
+//
+// Staged mode (tile_k > 0, split_k == 1, vec_size == 4): the workgroup is a
+// sg_grid_m x sg_grid_n grid of subgroups and the tile is kTileM x kTileN, each
+// subgroup owning a kSgMatCountM x kSgMatCountN cell (at most 2x2). Every kTileK
+// deep step the whole workgroup gathers the im2col A slice (vec4 along cin, each
+// vec4 within one tap since cin % 4 == 0) and copies the B slice (vec4, in its
+// stored layout; HWIO needs N % 4 == 0) into shared memory, and the subgroups load
+// their operands from there, so A and B are read from global memory once per
+// workgroup instead of once per subgroup (B) or with a tile_m of 8 (A). Each
+// thread gathers a fixed vec4 column of the A slice, so its output rows are
+// decomposed into input coordinates once, before the K loop. Staging is bounds
+// checked and zero filled, so no tile shift is needed; the output tile goes
+// through shared memory to write_output.
 
 #param sg_mat_k
 #param sg_mat_m
@@ -37,19 +50,47 @@
 #param split_k
 #param vec_size
 #param b_is_hwio
+#param sg_grid_m
+#param sg_grid_n
+#param tile_k
 
 #use .getByOffset .setByOffset
 
 const kSgMatM: u32 = u32(sg_mat_m);              // Subgroup matrix M dimension (rows)
 const kSgMatN: u32 = u32(sg_mat_n);              // Subgroup matrix N dimension (columns)
 const kSgMatK: u32 = u32(sg_mat_k);              // Subgroup matrix K dimension (reduction)
-const kSgMatCountM: u32 = u32(sg_mat_count_m);   // Number of subgroup matrices per tile along M
-const kSgMatCountN: u32 = u32(sg_mat_count_n);   // Number of subgroup matrices per tile along N
-const kTileM: u32 = kSgMatM * kSgMatCountM;      // Tile size along M (output rows per workgroup)
-const kTileN: u32 = kSgMatN * kSgMatCountN;      // Tile size along N (output columns per workgroup)
+const kSgMatCountM: u32 = u32(sg_mat_count_m);   // Number of subgroup matrices per subgroup along M
+const kSgMatCountN: u32 = u32(sg_mat_count_n);   // Number of subgroup matrices per subgroup along N
+const kSgGridM: u32 = u32(sg_grid_m);            // Subgroups splitting the tile along M (staged mode)
+const kSgGridN: u32 = u32(sg_grid_n);            // Subgroups splitting the tile along N (staged mode)
+const kTileM: u32 = kSgMatM * kSgMatCountM * kSgGridM;  // Tile size along M (output rows per workgroup)
+const kTileN: u32 = kSgMatN * kSgMatCountN * kSgGridN;  // Tile size along N (output columns per workgroup)
 const kSplitK: u32 = u32(split_k);               // Number of subgroups cooperating along K
 const kSubgroupSize: u32 = 32;                   // Lanes per subgroup
 const kVecSize: u32 = u32(vec_size);             // im2col gather width along cin (cin % vec_size == 0)
+#if tile_k > 0
+const kTileK: u32 = u32(tile_k);                 // K depth of A and B staged in shared memory per step
+const kWorkgroupSize: u32 = kSgGridM * kSgGridN * kSubgroupSize;
+// Staged slices are padded by 8 elements (16 bytes) per row to spread banks.
+const kStrideA: u32 = kTileK + 8u;               // A slice is [kTileM, kTileK]
+const kElemsA: u32 = kTileM * kStrideA;
+#if b_is_hwio
+const kStrideB: u32 = kTileN + 8u;               // B slice is [kTileK, kTileN] (stored [K, N])
+const kElemsB: u32 = kTileK * kStrideB;
+#else
+const kStrideB: u32 = kTileK + 8u;               // B slice is [kTileN, kTileK] (stored [N, K])
+const kElemsB: u32 = kTileN * kStrideB;
+#endif
+// A gather: each thread owns one vec4 column of the slice and kAIters rows, kARowStep apart.
+const kAVecPerRow: u32 = kTileK / 4u;
+const kARowStep: u32 = kWorkgroupSize / kAVecPerRow;
+const kAIters: u32 = (kTileM + kARowStep - 1u) / kARowStep;
+// Input row of an output row past M: far enough out that no tap brings it in bounds.
+const kRowOutOfRange: i32 = -0x40000000;
+
+// Holds the A and B slices during the K loop and the output tile after it.
+var<workgroup> scratch: array<f16, max(kElemsA + kElemsB, kTileM * kTileN)>;
+#else
 
 // kSplitK partial [kTileM, kTileN] tiles, row-major; one slot per split-K
 // subgroup, summed at write-back.
@@ -79,6 +120,7 @@ fn load_im2col_vec(m: u32, k_vec: u32, input_batch_base_vec: u32) -> input_src_v
                       (u32(ih) * uniforms.input_w + u32(iw)) * cin_vec + k_cin;
     return input_src.getByOffset(input_vec_idx);
 }
+#endif  // tile_k > 0
 
 $MAIN {
     // workgroup_idx (not workgroup_id.x/y/z, which may be normalized/reshaped) is
@@ -94,6 +136,156 @@ $MAIN {
     let tile_idx = workgroup_idx % tiles_per_batch;     // tile index within this batch element
     let n_tile = tile_idx % uniforms.num_n_tile;        // which kTileN-wide column tile
     let n_tile_start = n_tile * kTileN;
+    let m_tile = tile_idx / uniforms.num_n_tile;        // which kTileM-tall row tile
+#if tile_k > 0
+    // ---- Staged mode: see the header comment. ----
+    let m_tile_start = m_tile * kTileM;
+    let sg_index = local_idx / kSubgroupSize;
+    let m_base = (sg_index % kSgGridM) * kSgMatM * kSgMatCountM;  // first tile row of this subgroup's cell
+    let n_base = (sg_index / kSgGridM) * kSgMatN * kSgMatCountN;  // first tile column of this subgroup's cell
+    let cin_vec = uniforms.cin / 4u;
+    let input_batch_base_vec = batch_id * uniforms.input_h * uniforms.input_w * cin_vec;
+
+    // Input coordinates of this thread's A rows at tap (0, 0), fixed for the whole
+    // K loop; rows past M are pushed out of range so they gather zeros.
+    let a_col = local_idx % kAVecPerRow;
+    let a_row0 = local_idx / kAVecPerRow;
+    var a_ih: array<i32, kAIters>;
+    var a_iw: array<i32, kAIters>;
+    for (var j: u32 = 0u; j < kAIters; j = j + 1u) {
+        let m = m_tile_start + a_row0 + j * kARowStep;
+        a_ih[j] = kRowOutOfRange;
+        a_iw[j] = 0;
+        if (m < uniforms.M) {
+            a_ih[j] = i32((m / uniforms.output_w) * uniforms.strides.x) - i32(uniforms.pads.x);
+            a_iw[j] = i32((m % uniforms.output_w) * uniforms.strides.y) - i32(uniforms.pads.y);
+        }
+    }
+
+    var sg_mat_c0_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+#if sg_mat_count_n >= 2
+    var sg_mat_c0_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+#endif
+#if sg_mat_count_m >= 2
+    var sg_mat_c1_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+#if sg_mat_count_n >= 2
+    var sg_mat_c1_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+#endif
+#endif
+    for (var k0: u32 = 0u; k0 < uniforms.K; k0 = k0 + kTileK) {
+        // The barrier keeps the previous slices alive until every subgroup has read them.
+        workgroupBarrier();
+        // A: this thread's vec4 column k lies within one (kh, kw) tap (cin % 4 == 0).
+        let k = k0 + a_col * 4u;
+        let tap = k / uniforms.cin;
+        let cin_vec_off = (k % uniforms.cin) / 4u;
+        let dh = i32((tap / uniforms.kernel_w) * uniforms.dilations.x);
+        let dw = i32((tap % uniforms.kernel_w) * uniforms.dilations.y);
+        let k_valid = k < uniforms.K;
+        for (var j: u32 = 0u; j < kAIters; j = j + 1u) {
+            let row = a_row0 + j * kARowStep;
+            if (row < kTileM) {
+                let ih = a_ih[j] + dh;
+                let iw = a_iw[j] + dw;
+                var v = input_src_value_t();
+                if (k_valid && ih >= 0 && ih < i32(uniforms.input_h) && iw >= 0 && iw < i32(uniforms.input_w)) {
+                    let input_vec_idx = input_batch_base_vec + (u32(ih) * uniforms.input_w + u32(iw)) * cin_vec + cin_vec_off;
+                    v = input_src.getByOffset(input_vec_idx);
+                }
+                let s = row * kStrideA + a_col * 4u;
+                scratch[s] = v.x;
+                scratch[s + 1u] = v.y;
+                scratch[s + 2u] = v.z;
+                scratch[s + 3u] = v.w;
+            }
+        }
+#if b_is_hwio
+        // B stored [K, N_b]: stage the [kTileK, kTileN] slice, vec4 along N (N % 4 == 0).
+        for (var i: u32 = local_idx; i < kTileK * kTileN / 4u; i = i + kWorkgroupSize) {
+            let r = i / (kTileN / 4u);
+            let c = (i % (kTileN / 4u)) * 4u;
+            var v = vec4<f16>();
+            if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {
+                v = input_b[((k0 + r) * uniforms.N_b + n_tile_start + c) / 4u];
+            }
+            let s = kElemsA + r * kStrideB + c;
+            scratch[s] = v.x;
+            scratch[s + 1u] = v.y;
+            scratch[s + 2u] = v.z;
+            scratch[s + 3u] = v.w;
+        }
+#else
+        // B stored [N, K]: stage the [kTileN, kTileK] slice, vec4 along K.
+        for (var i: u32 = local_idx; i < kTileN * kTileK / 4u; i = i + kWorkgroupSize) {
+            let r = i / (kTileK / 4u);
+            let c = (i % (kTileK / 4u)) * 4u;
+            var v = vec4<f16>();
+            if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {
+                v = input_b[((n_tile_start + r) * uniforms.K + k0 + c) / 4u];
+            }
+            let s = kElemsA + r * kStrideB + c;
+            scratch[s] = v.x;
+            scratch[s + 1u] = v.y;
+            scratch[s + 2u] = v.z;
+            scratch[s + 3u] = v.w;
+        }
+#endif
+        workgroupBarrier();
+        for (var kk: u32 = 0u; kk < kTileK; kk = kk + kSgMatK) {
+#if b_is_hwio
+            var sg_mat_b0 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(&scratch, kElemsA + kk * kStrideB + n_base + 0u * kSgMatN, kStrideB);
+#if sg_mat_count_n >= 2
+            var sg_mat_b1 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(&scratch, kElemsA + kk * kStrideB + n_base + 1u * kSgMatN, kStrideB);
+#endif
+#else
+            // B[k, n] lives at (n, k) of the [kTileN, kTileK] slice: column-major load.
+            var sg_mat_b0 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(&scratch, kElemsA + (n_base + 0u * kSgMatN) * kStrideB + kk, kStrideB);
+#if sg_mat_count_n >= 2
+            var sg_mat_b1 = subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(&scratch, kElemsA + (n_base + 1u * kSgMatN) * kStrideB + kk, kStrideB);
+#endif
+#endif
+            var sg_mat_a0 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(&scratch, (m_base + 0u * kSgMatM) * kStrideA + kk, kStrideA);
+#if sg_mat_count_m >= 2
+            var sg_mat_a1 = subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(&scratch, (m_base + 1u * kSgMatM) * kStrideA + kk, kStrideA);
+#endif
+            sg_mat_c0_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b0, sg_mat_c0_0);
+#if sg_mat_count_n >= 2
+            sg_mat_c0_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b1, sg_mat_c0_1);
+#endif
+#if sg_mat_count_m >= 2
+            sg_mat_c1_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b0, sg_mat_c1_0);
+#if sg_mat_count_n >= 2
+            sg_mat_c1_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b1, sg_mat_c1_1);
+#endif
+#endif
+        }
+    }
+    // Every subgroup must finish reading the staged slices before scratch holds the output.
+    workgroupBarrier();
+    let cell = m_base * kTileN + n_base;
+    subgroupMatrixStore<row_major>(&scratch, cell + 0u * kSgMatM * kTileN + 0u * kSgMatN, sg_mat_c0_0, kTileN);
+#if sg_mat_count_n >= 2
+    subgroupMatrixStore<row_major>(&scratch, cell + 0u * kSgMatM * kTileN + 1u * kSgMatN, sg_mat_c0_1, kTileN);
+#endif
+#if sg_mat_count_m >= 2
+    subgroupMatrixStore<row_major>(&scratch, cell + 1u * kSgMatM * kTileN + 0u * kSgMatN, sg_mat_c1_0, kTileN);
+#if sg_mat_count_n >= 2
+    subgroupMatrixStore<row_major>(&scratch, cell + 1u * kSgMatM * kTileN + 1u * kSgMatN, sg_mat_c1_1, kTileN);
+#endif
+#endif
+    // Make every cell visible before all threads write out the tile.
+    workgroupBarrier();
+    let out_batch_base = batch_id * uniforms.M * uniforms.N;
+    for (var i: u32 = local_idx; i < kTileM * kTileN; i = i + kWorkgroupSize) {
+        let global_m = m_tile_start + i / kTileN;
+        let global_n = n_tile_start + i % kTileN;
+        if (global_m < uniforms.M && global_n < uniforms.N) {
+            write_output(out_batch_base + global_m * uniforms.N + global_n, global_n,
+                         output_value_t(scratch[i]));
+        }
+    }
+#else
+    // ---- Direct mode: every subgroup loads its B operands from global memory. ----
     // Shift a trailing partial N tile back so unchecked B loads stay inside the
     // weight buffer (max() just guards the u32 subtraction; host clamps kTileN <= N).
     // Uses N_b (== N unless B was padded for row-major alignment) so the shifted
@@ -101,7 +293,6 @@ $MAIN {
     // stays alignment-safe for the HWIO load below.
     let global_base_n = min(n_tile_start, max(uniforms.N_b, kTileN) - kTileN);
     let n_skip = n_tile_start - global_base_n;  // columns already written by the previous tile
-    let m_tile = tile_idx / uniforms.num_n_tile;        // which kTileM-tall row tile
     let m_base = m_tile * kTileM;
     let input_batch_base_vec = batch_id * uniforms.input_h * uniforms.input_w * (uniforms.cin / kVecSize);
     let out_batch_base = batch_id * uniforms.M * uniforms.N;
@@ -558,4 +749,5 @@ $MAIN {
             }
         }
     }
+#endif  // tile_k > 0
 }  // MAIN
