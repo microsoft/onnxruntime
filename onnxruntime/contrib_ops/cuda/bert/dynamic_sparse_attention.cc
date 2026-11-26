@@ -81,12 +81,15 @@ struct DsaKvHotCacheState {
   int allocated_blocks = 0;
   int allocated_slots = 0;
   size_t allocated_kv_bytes = 0;
-  const void* checked_present_ptr = nullptr;
+  const void* checked_present_key = nullptr;
+  const void* checked_present_value = nullptr;
   bool is_host_backed_kv = false;
   void* hot_key_buf = nullptr;
   void* hot_val_buf = nullptr;
   int32_t* meta_buf = nullptr;
   DsaKvHotCacheMap map{};
+  cudaStream_t last_stream = nullptr;
+  cudaEvent_t ready_event = nullptr;
   bool registered_with_stage_pool = false;
 
   void ReleaseBuffers() noexcept;
@@ -139,8 +142,8 @@ struct DevicePrefillStageEntry {
 class SharedDsaPrefillStagePool {
  public:
   static SharedDsaPrefillStagePool& Instance() {
-    static SharedDsaPrefillStagePool pool;
-    return pool;
+    static SharedDsaPrefillStagePool* pool = new SharedDsaPrefillStagePool();
+    return *pool;
   }
 
   DevicePrefillStageEntry& EntryForDevice(int dev_id) {
@@ -179,6 +182,9 @@ class SharedDsaPrefillStagePool {
       CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(stream, entry.ready_event, 0));
     }
     if (kv_bytes > entry.allocated_kv_bytes) {
+      if (entry.last_stream != nullptr && entry.ready_event != nullptr) {
+        CUDA_RETURN_IF_ERROR(cudaEventSynchronize(entry.ready_event));
+      }
       if (entry.stage_key != nullptr) {
         CUDA_RETURN_IF_ERROR(cudaFree(entry.stage_key));
         entry.stage_key = nullptr;
@@ -197,6 +203,9 @@ class SharedDsaPrefillStagePool {
       entry.allocated_kv_bytes = kv_bytes;
     }
     if (n_blocks > entry.allocated_blocks) {
+      if (entry.last_stream != nullptr && entry.ready_event != nullptr) {
+        CUDA_RETURN_IF_ERROR(cudaEventSynchronize(entry.ready_event));
+      }
       if (entry.block_bitmap != nullptr) {
         CUDA_RETURN_IF_ERROR(cudaFree(entry.block_bitmap));
         entry.block_bitmap = nullptr;
@@ -229,7 +238,9 @@ class SharedDsaPrefillStagePool {
 };
 
 Status EnsureDsaHotCacheState(DsaKvHotCacheState& state, int dev_id, int n_blocks, int n_slots,
-                              size_t kv_elem_bytes, int kv_num_heads, int head_size, cudaStream_t stream) {
+                              size_t kv_elem_bytes, int kv_num_heads, int head_size, cudaStream_t stream,
+                              bool* out_reset = nullptr) {
+  if (out_reset != nullptr) *out_reset = false;
   const int hot_capacity = n_slots * kDsaKvHotPageTokens;
   const size_t hot_kv_bytes =
       SafeInt<size_t>(kv_num_heads) * static_cast<size_t>(hot_capacity) * static_cast<size_t>(head_size) * kv_elem_bytes;
@@ -243,6 +254,9 @@ Status EnsureDsaHotCacheState(DsaKvHotCacheState& state, int dev_id, int n_block
   ORT_RETURN_IF_NOT(cap_status == cudaStreamCaptureStatusNone,
                     "DynamicSparseAttention: cannot allocate or resize KV hot cache during CUDA graph capture.");
 
+  if (state.hot_key_buf != nullptr && state.last_stream != nullptr && state.ready_event != nullptr) {
+    CUDA_RETURN_IF_ERROR(cudaEventSynchronize(state.ready_event));
+  }
   if (!state.registered_with_stage_pool) {
     state.device_id = dev_id;
     SharedDsaPrefillStagePool::Instance().Retain(dev_id);
@@ -288,6 +302,7 @@ Status EnsureDsaHotCacheState(DsaKvHotCacheState& state, int dev_id, int n_block
   state.map.n_slots = n_slots;
   state.map.hot_capacity = hot_capacity;
 
+  if (out_reset != nullptr) *out_reset = true;
   return ResetDsaKvHotCacheMap(stream, state.map);
 }
 
@@ -316,6 +331,15 @@ void DsaKvHotCacheState::ReleaseBuffers() noexcept {
 }
 
 DsaKvHotCacheState::~DsaKvHotCacheState() {
+  if (ready_event != nullptr) {
+    int prev = 0;
+    const bool restore = (device_id >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != device_id);
+    if (restore) static_cast<void>(cudaSetDevice(device_id));
+    if (cudaEventDestroy(ready_event) != cudaSuccess) static_cast<void>(cudaGetLastError());
+    ready_event = nullptr;
+    last_stream = nullptr;
+    if (restore) static_cast<void>(cudaSetDevice(prev));
+  }
   ReleaseBuffers();
   if (registered_with_stage_pool && device_id >= 0) {
     SharedDsaPrefillStagePool::Instance().Release(device_id);
@@ -621,21 +645,18 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
         committed_length_stride, data.active_rows));
   }
 
-  const size_t attention_workspace_elements =
-      GetDynamicSparseAttentionWorkspaceSize(
-          parameters, sizeof(CudaT), GetDeviceProp().sharedMemPerBlock, quantized_cache, fp16_cache);
-  auto attention_workspace =
-      GetScratchBuffer<float>(attention_workspace_elements, GetComputeStream(context));
-  data.attention_workspace = attention_workspace.get();
-
   const bool initialize_key_cache = data.past_key != data.present_key;
   const bool initialize_value_cache = data.past_value != data.present_value;
 
   // Streamed KV hot-cache / prefill-stage path when configured (`ep.cuda.dsa_kv_hot_cache_tokens` > 0) and
   // `cache_capacity` exceeds the hot-cache window for single-batch main-KV attention.
+  // Hold `hc_lock` across the full enqueue sequence and order cross-stream reuse with `ready_event` so concurrent
+  // Runs on separate streams cannot overwrite or resize shared hot-cache state while another Run is in flight.
   DsaKvPrefillStage prefill_stage_desc{};
   DevicePrefillStageEntry* locked_stage_entry = nullptr;
+  std::unique_lock<std::mutex> hc_lock;
   std::unique_lock<std::mutex> stage_lock;
+  cudaStreamCaptureStatus stream_cap_status = cudaStreamCaptureStatusNone;
   if (kv_hot_cache_tokens_ > 0 &&
       parameters.batch_size == 1 &&
       parameters.selected_kv_source == DynamicSparseAttentionKvSource::kMain &&
@@ -651,35 +672,63 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     if (n_slots < n_blocks) {
       int dev_id = 0;
       CUDA_RETURN_IF_ERROR(cudaGetDevice(&dev_id));
-      bool use_streamed_layer = false;
-      {
-        std::lock_guard<std::mutex> hc_lock(hot_cache_mutex_);
-        if (!hot_cache_state_) hot_cache_state_ = std::make_unique<DsaKvHotCacheState>();
-        if (hot_cache_state_->checked_present_ptr != data.present_key) {
-          cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-          CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &cap_status));
-          if (cap_status == cudaStreamCaptureStatusNone) {
-            cudaPointerAttributes attr{};
-            const cudaError_t attr_err = cudaPointerGetAttributes(&attr, data.present_key);
-            if (attr_err != cudaSuccess) {
-              static_cast<void>(cudaGetLastError());
-              hot_cache_state_->is_host_backed_kv = false;
-            } else {
-              hot_cache_state_->is_host_backed_kv = (attr.type != cudaMemoryTypeDevice);
-            }
-            hot_cache_state_->checked_present_ptr = data.present_key;
+      CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &stream_cap_status));
+      hc_lock = std::unique_lock<std::mutex>(hot_cache_mutex_);
+      if (!hot_cache_state_) hot_cache_state_ = std::make_unique<DsaKvHotCacheState>();
+
+      const bool kv_binding_changed = (hot_cache_state_->checked_present_key != data.present_key ||
+                                       hot_cache_state_->checked_present_value != data.present_value);
+      const bool had_prior_binding = (hot_cache_state_->checked_present_key != nullptr ||
+                                      hot_cache_state_->checked_present_value != nullptr);
+      if (kv_binding_changed) {
+        auto is_host_ptr = [](const void* ptr) -> bool {
+          if (ptr == nullptr) return false;
+          cudaPointerAttributes attr{};
+          const cudaError_t attr_err = cudaPointerGetAttributes(&attr, ptr);
+          if (attr_err != cudaSuccess) {
+            static_cast<void>(cudaGetLastError());
+            return false;
           }
-        }
-        if (hot_cache_state_->is_host_backed_kv) {
-          ORT_RETURN_IF_ERROR(EnsureDsaHotCacheState(
-              *hot_cache_state_, dev_id, n_blocks, n_slots, cache_element_bytes,
-              parameters.kv_num_heads, parameters.head_size, stream));
-          data.hot_cache = &hot_cache_state_->map;
-          use_streamed_layer = true;
-        }
+          return attr.type != cudaMemoryTypeDevice;
+        };
+        hot_cache_state_->is_host_backed_kv = is_host_ptr(data.present_key) || is_host_ptr(data.present_value);
+        hot_cache_state_->checked_present_key = data.present_key;
+        hot_cache_state_->checked_present_value = data.present_value;
       }
 
-      if (use_streamed_layer) {
+      if (!hot_cache_state_->is_host_backed_kv) {
+        hc_lock.unlock();
+      } else {
+        if (stream_cap_status == cudaStreamCaptureStatusNone) {
+          if (hot_cache_state_->ready_event == nullptr) {
+            CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&hot_cache_state_->ready_event, cudaEventDisableTiming));
+          }
+          if (hot_cache_state_->last_stream != nullptr && hot_cache_state_->last_stream != stream) {
+            CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(stream, hot_cache_state_->ready_event, 0));
+          }
+        } else if (hot_cache_state_->last_stream != nullptr && hot_cache_state_->last_stream != stream &&
+                   hot_cache_state_->ready_event != nullptr) {
+          const cudaError_t q_err = cudaEventQuery(hot_cache_state_->ready_event);
+          if (q_err == cudaSuccess) {
+            hot_cache_state_->last_stream = nullptr;
+          } else {
+            if (q_err != cudaErrorNotReady) static_cast<void>(cudaGetLastError());
+            return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                   "DynamicSparseAttention: cannot capture hot-cache execution on a different stream "
+                                   "while prior stream work on the shared hot cache is still in flight.");
+          }
+        }
+
+        bool state_was_reset = false;
+        ORT_RETURN_IF_ERROR(EnsureDsaHotCacheState(
+            *hot_cache_state_, dev_id, n_blocks, n_slots, cache_element_bytes,
+            parameters.kv_num_heads, parameters.head_size, stream, &state_was_reset));
+        if (kv_binding_changed && had_prior_binding && !state_was_reset) {
+          // Either present_key or present_value changed; invalidate cached residency ordered after prior GPU work.
+          ORT_RETURN_IF_ERROR(ResetDsaKvHotCacheMap(stream, hot_cache_state_->map));
+        }
+        data.hot_cache = &hot_cache_state_->map;
+
         const int eff_local =
             (parameters.attention_mode == DynamicSparseAttentionMode::kLocalPlusSelected && parameters.local_window_size > 0)
                 ? std::min(parameters.local_window_size, parameters.cache_capacity)
@@ -693,9 +742,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
         if (fits_decode_hot_cache) {
           data.use_hot_cache_decode = true;
         } else {
-          cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-          CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &cap_status));
-          ORT_RETURN_IF_NOT(cap_status == cudaStreamCaptureStatusNone,
+          ORT_RETURN_IF_NOT(stream_cap_status == cudaStreamCaptureStatusNone,
                             "DynamicSparseAttention: prefill KV staging is only supported outside CUDA graph capture.");
           locked_stage_entry = &SharedDsaPrefillStagePool::Instance().EntryForDevice(dev_id);
           stage_lock = std::unique_lock<std::mutex>(locked_stage_entry->mu);
@@ -707,6 +754,14 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     }
   }
 
+  const size_t attention_workspace_elements =
+      GetDynamicSparseAttentionWorkspaceSize(
+          parameters, sizeof(CudaT), GetDeviceProp().sharedMemPerBlock, quantized_cache, fp16_cache,
+          data.use_hot_cache_decode);
+  auto attention_workspace =
+      GetScratchBuffer<float>(attention_workspace_elements, GetComputeStream(context));
+  data.attention_workspace = attention_workspace.get();
+
   Status launch_status = LaunchDynamicSparseAttention<CudaT>(
       stream, parameters, data, initialize_key_cache, initialize_value_cache, GetDeviceProp());
   if (locked_stage_entry != nullptr) {
@@ -714,6 +769,13 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       static_cast<void>(cudaGetLastError());
     }
     locked_stage_entry->last_stream = stream;
+  }
+  if (hc_lock.owns_lock() && hot_cache_state_ && hot_cache_state_->ready_event != nullptr &&
+      stream_cap_status == cudaStreamCaptureStatusNone) {
+    if (cudaEventRecord(hot_cache_state_->ready_event, stream) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+    }
+    hot_cache_state_->last_stream = stream;
   }
   return launch_status;
 }

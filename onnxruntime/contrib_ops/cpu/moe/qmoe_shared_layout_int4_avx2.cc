@@ -845,7 +845,8 @@ inline __m256 Avx2TanhVec8(__m256 x) noexcept {
 }
 
 inline __m256 Avx2EvalSwiGlu8(__m256 gate, __m256 up, float alpha, float beta, float limit,
-                              bool has_limit, bool bf16_out, bool fp16_out) noexcept {
+                              bool has_limit, bool bf16_out, bool fp16_out,
+                              bool zero_inf_silu_limit) noexcept {
   if (has_limit) {
     const __m256 vlim = _mm256_set1_ps(limit);
     const __m256 vnlim = _mm256_set1_ps(-limit);
@@ -857,12 +858,14 @@ inline __m256 Avx2EvalSwiGlu8(__m256 gate, __m256 up, float alpha, float beta, f
   const __m256 neg_ag = _mm256_mul_ps(_mm256_set1_ps(-alpha), gate);
   const __m256 denom = _mm256_add_ps(_mm256_set1_ps(1.0f), Avx2ExpVec8(neg_ag));
   __m256 silu = _mm256_div_ps(gate, denom);
-  const __m256 pos_inf = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000));
-  const __m256 neg_inf = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0xFF800000u)));
-  if (alpha > 0.0f) {
-    silu = _mm256_blendv_ps(silu, _mm256_setzero_ps(), _mm256_cmp_ps(gate, neg_inf, _CMP_EQ_OQ));
-  } else if (alpha < 0.0f) {
-    silu = _mm256_blendv_ps(silu, _mm256_setzero_ps(), _mm256_cmp_ps(gate, pos_inf, _CMP_EQ_OQ));
+  if (zero_inf_silu_limit) {
+    const __m256 pos_inf = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000));
+    const __m256 neg_inf = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0xFF800000u)));
+    if (alpha > 0.0f) {
+      silu = _mm256_blendv_ps(silu, _mm256_setzero_ps(), _mm256_cmp_ps(gate, neg_inf, _CMP_EQ_OQ));
+    } else if (alpha < 0.0f) {
+      silu = _mm256_blendv_ps(silu, _mm256_setzero_ps(), _mm256_cmp_ps(gate, pos_inf, _CMP_EQ_OQ));
+    }
   }
   const __m256 act = _mm256_mul_ps(silu, _mm256_add_ps(up, _mm256_set1_ps(beta)));
   if (bf16_out) return Avx2RoundBf16Vec(act);
@@ -981,7 +984,7 @@ void Avx2SwiGluInterleavedPairs(const float* row_tmp, const uint16_t* bias_u16, 
                                 bool round_proj_before_bias, int64_t pair_count,
                                 float alpha, float beta, float limit,
                                 bool bf16_boundaries, bool fp16_boundaries,
-                                int out_order, float* dst) noexcept {
+                                int out_order, float* dst, bool zero_inf_silu_limit) noexcept {
   const bool has_limit = std::isfinite(limit);
 
   auto eval8 = [&](int64_t p0) -> __m256 {
@@ -1014,7 +1017,8 @@ void Avx2SwiGluInterleavedPairs(const float* row_tmp, const uint16_t* bias_u16, 
     const __m256 hi = _mm256_permute2f128_ps(v0, v1, 0x31);
     const __m256 gate = _mm256_shuffle_ps(lo, hi, _MM_SHUFFLE(2, 0, 2, 0));
     const __m256 up = _mm256_shuffle_ps(lo, hi, _MM_SHUFFLE(3, 1, 3, 1));
-    return Avx2EvalSwiGlu8(gate, up, alpha, beta, limit, has_limit, bf16_boundaries, fp16_boundaries);
+    return Avx2EvalSwiGlu8(gate, up, alpha, beta, limit, has_limit, bf16_boundaries, fp16_boundaries,
+                           zero_inf_silu_limit);
   };
 
   if (out_order == 2) {

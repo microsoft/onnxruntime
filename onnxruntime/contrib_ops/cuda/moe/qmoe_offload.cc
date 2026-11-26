@@ -368,8 +368,8 @@ using MappedPrefetchRanges = InlinedVector<WIN32_MEMORY_RANGE_ENTRY, 64>;
 class MappedPrefetchService final {
  public:
   static MappedPrefetchService& Instance() {
-    static MappedPrefetchService instance;
-    return instance;
+    static MappedPrefetchService* instance = new MappedPrefetchService();  // outlives static destruction
+    return *instance;
   }
 
   ~MappedPrefetchService() {
@@ -411,26 +411,25 @@ class MappedPrefetchService final {
 
   void Shutdown() noexcept {
     std::vector<std::thread> to_join;
+    std::shared_ptr<State> retiring_state;
     {
       std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
       if (workers_.empty()) return;
       to_join.swap(workers_);
-      if (state_) {
+      // Detach this generation's State so a concurrent Post() creates fresh workers with a new State
+      // and can never clear the retiring workers' stop flag before join() completes.
+      retiring_state = std::move(state_);
+      if (retiring_state) {
         {
-          std::lock_guard<std::mutex> lock(state_->mutex);
-          state_->stop = true;
+          std::lock_guard<std::mutex> lock(retiring_state->mutex);
+          retiring_state->stop = true;
+          retiring_state->queue.clear();
         }
-        state_->cv.notify_all();
+        retiring_state->cv.notify_all();
       }
     }
     for (auto& w : to_join) {
       if (w.joinable()) w.join();
-    }
-    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-    if (state_) {
-      std::lock_guard<std::mutex> lock(state_->mutex);
-      state_->queue.clear();
-      state_->stop = false;
     }
   }
 

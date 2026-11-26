@@ -2456,11 +2456,14 @@ struct MoEPackedOffloadState {
   std::atomic<uint64_t> demoted_host_slots{0};
 
   bool HasHostVmm() const noexcept { return !host_slots.empty(); }
-  mutable std::atomic<bool> mapped_prefetched_once{false};
+  mutable std::atomic<uint64_t> residency_evict_gen{1};
+  mutable std::shared_ptr<std::atomic<uint64_t>> mapped_prefetch_completed_gen{
+      std::make_shared<std::atomic<uint64_t>>(0)};
 
   bool IsDirectFileMapped() const noexcept {
-    return !HasHostVmm() && host_gate_w != nullptr && host_up_w != nullptr && host_down_w != nullptr &&
-           resident_slots < num_experts;
+    const MoEPackedOffloadState* o = EffectiveOwner();
+    return !o->HasHostVmm() && o->host_gate_w != nullptr && o->host_up_w != nullptr && o->host_down_w != nullptr &&
+           o->resident_slots < o->num_experts;
   }
 
   void PostMappedNonResidentPrefetch() const;
@@ -2775,8 +2778,10 @@ namespace {
 class MoEPackedMappedPrefetchService final {
  public:
   static MoEPackedMappedPrefetchService& Instance() {
-    static MoEPackedMappedPrefetchService svc;
-    return svc;
+    // Process lifetime so static sessions torn down at exit never call Shutdown() on a destroyed singleton;
+    // explicit Shutdown() still joins the worker whenever the last offload state unregisters.
+    static MoEPackedMappedPrefetchService* svc = new MoEPackedMappedPrefetchService();
+    return *svc;
   }
 
   ~MoEPackedMappedPrefetchService() {
@@ -2793,7 +2798,8 @@ class MoEPackedMappedPrefetchService final {
     }
   }
 
-  void Post(std::vector<WIN32_MEMORY_RANGE_ENTRY>&& ranges, int memory_priority) {
+  void Post(std::vector<WIN32_MEMORY_RANGE_ENTRY>&& ranges, int memory_priority,
+            std::shared_ptr<std::atomic<uint64_t>> completed_gen = nullptr, uint64_t target_gen = 0) {
     if (ranges.empty()) return;
     std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
     if (!state_) {
@@ -2809,25 +2815,30 @@ class MoEPackedMappedPrefetchService final {
     if (state_->queue.size() >= kMaxQueued) {
       state_->queue.pop_front();
     }
-    state_->queue.push_back(Request{std::move(ranges), memory_priority});
+    state_->queue.push_back(Request{std::move(ranges), memory_priority, std::move(completed_gen), target_gen});
     state_->cv.notify_one();
   }
 
   void Shutdown() noexcept {
-    std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
-    if (!worker_.joinable()) return;
-    if (state_) {
-      {
-        std::lock_guard<std::mutex> lk(state_->mu);
-        state_->stop = true;
+    std::thread to_join;
+    std::shared_ptr<State> retiring_state;
+    {
+      std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
+      if (!worker_.joinable()) return;
+      to_join = std::move(worker_);
+      // Detach this generation's State so a concurrent Post() creates a fresh worker/State and cannot clear stop.
+      retiring_state = std::move(state_);
+      if (retiring_state) {
+        {
+          std::lock_guard<std::mutex> lk(retiring_state->mu);
+          retiring_state->stop = true;
+          retiring_state->queue.clear();
+        }
+        retiring_state->cv.notify_all();
       }
-      state_->cv.notify_all();
     }
-    worker_.join();
-    if (state_) {
-      std::lock_guard<std::mutex> lk(state_->mu);
-      state_->queue.clear();
-      state_->stop = false;
+    if (to_join.joinable()) {
+      to_join.join();
     }
   }
 
@@ -2835,6 +2846,8 @@ class MoEPackedMappedPrefetchService final {
   struct Request {
     std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
     int memory_priority{0};
+    std::shared_ptr<std::atomic<uint64_t>> completed_gen;
+    uint64_t target_gen{0};
   };
 
   struct State {
@@ -2865,8 +2878,15 @@ class MoEPackedMappedPrefetchService final {
         static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &info, sizeof(info)));
         cur_prio = target_prio;
       }
-      static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), static_cast<ULONG_PTR>(req.ranges.size()),
-                                              req.ranges.data(), 0));
+      const BOOL ok = PrefetchVirtualMemory(GetCurrentProcess(), static_cast<ULONG_PTR>(req.ranges.size()),
+                                            req.ranges.data(), 0);
+      if (ok && req.completed_gen && req.target_gen > 0) {
+        uint64_t cur = req.completed_gen->load(std::memory_order_relaxed);
+        while (cur < req.target_gen &&
+               !req.completed_gen->compare_exchange_weak(cur, req.target_gen, std::memory_order_release,
+                                                         std::memory_order_relaxed)) {
+        }
+      }
     }
   }
 
@@ -4122,7 +4142,10 @@ class MoEPackedDecodePromoManager {
       }
       if (it.donor && !st->share_host_spares && !empty_slot && !donor.GetHostSlot(old_exp) &&
           !it.eviction_host_slot) continue;
-      if (!empty_slot) donor.host_expert_to_slot[static_cast<size_t>(old_exp)] = -1;
+      if (!empty_slot) {
+        std::lock_guard<std::mutex> slk(donor.state_mu);
+        donor.host_expert_to_slot[static_cast<size_t>(old_exp)] = -1;
+      }
       if (!empty_slot && !it.eviction_host_slot) donor.WarmIfMapped(old_exp);
       const bool lends_native = it.donor && it.victim_slot < donor.resident_slots;
       donor.slot_to_expert[static_cast<size_t>(it.victim_slot)] =
@@ -4277,7 +4300,10 @@ class MoEPackedDecodePromoManager {
         if (it.destination_slot >= st->resident_slots) st->SetBorrowedSlot(it.destination_slot, it.backing);
         ++cross_layer_items_;
       }
-      st->host_expert_to_slot[static_cast<size_t>(it.cold_exp)] = it.destination_slot;
+      {
+        std::lock_guard<std::mutex> slk(st->state_mu);
+        st->host_expert_to_slot[static_cast<size_t>(it.cold_exp)] = it.destination_slot;
+      }
       st->slot_to_expert[static_cast<size_t>(it.destination_slot)] = it.cold_exp;
       st->total_promotions.fetch_add(1, std::memory_order_relaxed);
     }
@@ -4478,7 +4504,11 @@ class MoEPackedDecodePromoManager {
                 }
               }
             }
-            st->host_expert_to_slot[static_cast<size_t>(exp)] = -1;
+            {
+              std::lock_guard<std::mutex> slk(st->state_mu);
+              st->host_expert_to_slot[static_cast<size_t>(exp)] = -1;
+              st->residency_evict_gen.fetch_add(1, std::memory_order_release);
+            }
             st->WarmIfMapped(exp);
           }
           st->slot_to_expert[static_cast<size_t>(s)] = -1;
@@ -4609,7 +4639,10 @@ class MoEPackedDecodePromoManager {
             st->free_host_slots.push_back(std::exchange(st->host_slots[static_cast<size_t>(best_e)], {}));
           }
           st->slot_to_expert[static_cast<size_t>(s)] = best_e;
-          st->host_expert_to_slot[static_cast<size_t>(best_e)] = s;
+          {
+            std::lock_guard<std::mutex> slk(st->state_mu);
+            st->host_expert_to_slot[static_cast<size_t>(best_e)] = s;
+          }
           st->live_resident_slots = s + 1;
           st->active_physical_slots = st->live_resident_slots;
           ++total_restored;
@@ -4877,6 +4910,7 @@ Status MoEPackedOffloadState::TryEvictElasticBytes(size_t min_bytes_to_free, siz
 
     slot_to_expert = std::move(next_slot_to_expert);
     host_expert_to_slot = std::move(next_host_expert_to_slot);
+    residency_evict_gen.fetch_add(1, std::memory_order_release);
 
     bool all_unmapped = true;
     const size_t freed = vmm_resident_buf->ShrinkToSlots(target_phys, &all_unmapped);
@@ -5071,6 +5105,15 @@ size_t MoEPackedOffloadState::RestoreElasticBytes() noexcept {
 }
 
 MoEPackedOffloadState::~MoEPackedOffloadState() {
+#if defined(_WIN32)
+  {
+    std::lock_guard<std::mutex> lk(g_moepacked_mapped_layers_mu);
+    const auto it = g_moepacked_mapped_layers.find({session_controller.get(), layer_index});
+    if (it != g_moepacked_mapped_layers.end() && it->second == this) {
+      g_moepacked_mapped_layers.erase(it);
+    }
+  }
+#endif
   if (!shared_primary && session_controller) {
     SharedMoEPackedPrimaryRegistry::Unregister(session_controller.get(), layer_index);
   }
@@ -5184,15 +5227,6 @@ MoEPackedOffloadState::~MoEPackedOffloadState() {
     d_peer_decode_pinned_primary = nullptr;
   }
   FreeDecodePinned();
-#if defined(_WIN32)
-  {
-    std::lock_guard<std::mutex> lk(g_moepacked_mapped_layers_mu);
-    const auto it = g_moepacked_mapped_layers.find({session_controller.get(), layer_index});
-    if (it != g_moepacked_mapped_layers.end() && it->second == this) {
-      g_moepacked_mapped_layers.erase(it);
-    }
-  }
-#endif
   if (!registered_cold_spans.empty()) {
     static_cast<void>(cudaDeviceSynchronize());
     for (const auto& [p0, p1] : registered_cold_spans) {
@@ -5204,50 +5238,60 @@ MoEPackedOffloadState::~MoEPackedOffloadState() {
 
 void MoEPackedOffloadState::PostMappedNonResidentPrefetch() const {
 #if defined(_WIN32)
-  if (!IsDirectFileMapped()) return;
-  if (mapped_prefetched_once.load(std::memory_order_relaxed)) {
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys >= (48ULL << 30) && ms.ullAvailPhys >= (4ULL << 30)) {
-      return;
-    }
+  const MoEPackedOffloadState* owner = EffectiveOwner();
+  if (!owner->IsDirectFileMapped()) return;
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < (2ULL << 30)) {
+    return;
+  }
+  std::vector<int32_t> host_slot_snap;
+  uint64_t snap_gen = 0;
+  {
+    std::lock_guard<std::mutex> slk(owner->state_mu);
+    host_slot_snap = owner->host_expert_to_slot;
+    snap_gen = owner->residency_evict_gen.load(std::memory_order_acquire);
+  }
+  if (owner->mapped_prefetch_completed_gen->load(std::memory_order_acquire) >= snap_gen &&
+      ms.ullTotalPhys >= (48ULL << 30) && ms.ullAvailPhys >= (4ULL << 30)) {
+    return;
   }
   auto skip_expert = [&](int e) noexcept -> bool {
     const size_t idx = static_cast<size_t>(e);
-    if (idx < host_expert_to_slot.size() && host_expert_to_slot[idx] >= 0) return true;
-    if (idx < peer_expert_to_slot.size() && peer_expert_to_slot[idx] >= 0) return true;
-    if (idx < is_evictable_host_expert.size() && is_evictable_host_expert[idx] != 0) return true;
+    if (idx < host_slot_snap.size() && host_slot_snap[idx] >= 0) return true;
+    if (idx < owner->peer_expert_to_slot.size() && owner->peer_expert_to_slot[idx] >= 0) return true;
+    if (idx < owner->is_evictable_host_expert.size() && owner->is_evictable_host_expert[idx] != 0) return true;
     return false;
   };
-  const bool fused_host = (host_gate_exp_stride == gate_exp_bytes + up_exp_bytes);
+  const bool fused_host = (owner->host_gate_exp_stride == owner->gate_exp_bytes + owner->up_exp_bytes);
   std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
   ranges.reserve(256);
-  for (int e = 0; e < num_experts;) {
+  for (int e = 0; e < owner->num_experts;) {
     if (skip_expert(e)) {
       ++e;
       continue;
     }
     int end_e = e + 1;
-    while (end_e < num_experts && !skip_expert(end_e)) {
+    while (end_e < owner->num_experts && !skip_expert(end_e)) {
       ++end_e;
     }
     const size_t span = static_cast<size_t>(end_e - e);
     if (fused_host) {
-      ranges.push_back({const_cast<uint8_t*>(host_gate_w + static_cast<size_t>(e) * host_gate_exp_stride),
-                        span * host_gate_exp_stride});
+      ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(e) * owner->host_gate_exp_stride),
+                        span * owner->host_gate_exp_stride});
     } else {
-      ranges.push_back({const_cast<uint8_t*>(host_gate_w + static_cast<size_t>(e) * host_gate_exp_stride),
-                        span * gate_exp_bytes});
-      ranges.push_back({const_cast<uint8_t*>(host_up_w + static_cast<size_t>(e) * host_up_exp_stride),
-                        span * up_exp_bytes});
+      ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(e) * owner->host_gate_exp_stride),
+                        span * owner->gate_exp_bytes});
+      ranges.push_back({const_cast<uint8_t*>(owner->host_up_w + static_cast<size_t>(e) * owner->host_up_exp_stride),
+                        span * owner->up_exp_bytes});
     }
-    ranges.push_back({const_cast<uint8_t*>(host_down_w + static_cast<size_t>(e) * down_exp_bytes),
-                      span * down_exp_bytes});
+    ranges.push_back({const_cast<uint8_t*>(owner->host_down_w + static_cast<size_t>(e) * owner->down_exp_bytes),
+                      span * owner->down_exp_bytes});
     e = end_e;
   }
   if (!ranges.empty()) {
-    mapped_prefetched_once.store(true, std::memory_order_relaxed);
-    MoEPackedMappedPrefetchService::Instance().Post(std::move(ranges), MoEPackedPrefillMemPriority());
+    MoEPackedMappedPrefetchService::Instance().Post(
+        std::move(ranges), MoEPackedPrefillMemPriority(), owner->mapped_prefetch_completed_gen, snap_gen);
   }
 #endif
 }
@@ -5492,35 +5536,41 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
     total_active_routes += groups[g].count;
   }
 #if defined(_WIN32)
-  if (IsDirectFileMapped() && num_groups > 0) {
+  if (owner->IsDirectFileMapped() && num_groups > 0) {
     static const int decode_pf_mode =
         ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_WIN_DECODE_PREFETCH", 2);
     static const bool decode_pf_explicit = !GetEnvironmentVar("ORT_QMOE_WIN_DECODE_PREFETCH").empty();
-    bool want_decode_pf = (decode_pf_mode == 1 || decode_pf_mode == 2);
-    if (want_decode_pf && mapped_prefetched_once.load(std::memory_order_relaxed) && !decode_pf_explicit) {
-      MEMORYSTATUSEX ms{};
-      ms.dwLength = sizeof(ms);
-      if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys >= (48ULL << 30) && ms.ullAvailPhys >= (4ULL << 30)) {
-        want_decode_pf = false;
+    if (decode_pf_mode == 1 || decode_pf_mode == 2) {
+      bool skip_covered_non_evictable = false;
+      if (!decode_pf_explicit &&
+          owner->mapped_prefetch_completed_gen->load(std::memory_order_acquire) >=
+              owner->residency_evict_gen.load(std::memory_order_acquire)) {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys >= (48ULL << 30) && ms.ullAvailPhys >= (4ULL << 30)) {
+          skip_covered_non_evictable = true;
+        }
       }
-    }
-    if (want_decode_pf) {
-      const bool fused_host = (host_gate_exp_stride == gate_exp_bytes + up_exp_bytes);
+      const bool fused_host = (owner->host_gate_exp_stride == owner->gate_exp_bytes + owner->up_exp_bytes);
       std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
       ranges.reserve(static_cast<size_t>(num_groups) * (fused_host ? 2 : 3));
       for (int g = 0; g < num_groups; ++g) {
         const int exp = groups[g].expert;
+        const bool is_evictable =
+            (exp >= 0 && static_cast<size_t>(exp) < owner->is_evictable_host_expert.size() &&
+             owner->is_evictable_host_expert[static_cast<size_t>(exp)] != 0);
+        if (skip_covered_non_evictable && !is_evictable) continue;
         if (fused_host) {
-          ranges.push_back({const_cast<uint8_t*>(host_gate_w + static_cast<size_t>(exp) * host_gate_exp_stride),
-                            host_gate_exp_stride});
+          ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(exp) * owner->host_gate_exp_stride),
+                            owner->host_gate_exp_stride});
         } else {
-          ranges.push_back({const_cast<uint8_t*>(host_gate_w + static_cast<size_t>(exp) * host_gate_exp_stride),
-                            gate_exp_bytes});
-          ranges.push_back({const_cast<uint8_t*>(host_up_w + static_cast<size_t>(exp) * host_up_exp_stride),
-                            up_exp_bytes});
+          ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(exp) * owner->host_gate_exp_stride),
+                            owner->gate_exp_bytes});
+          ranges.push_back({const_cast<uint8_t*>(owner->host_up_w + static_cast<size_t>(exp) * owner->host_up_exp_stride),
+                            owner->up_exp_bytes});
         }
-        ranges.push_back({const_cast<uint8_t*>(host_down_w + static_cast<size_t>(exp) * down_exp_bytes),
-                          down_exp_bytes});
+        ranges.push_back({const_cast<uint8_t*>(owner->host_down_w + static_cast<size_t>(exp) * owner->down_exp_bytes),
+                          owner->down_exp_bytes});
       }
       if (!ranges.empty()) {
         if (decode_pf_mode == 2) {
@@ -8083,6 +8133,20 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           cpu_split_runner.EnsureHostBuffers(st.device_id, chunk_rows, static_cast<int>(hidden_size));
       ORT_RETURN_IF_ERROR(LaunchMoEPackedRoutingCuda(
           stream, is_bf16, chunk_rp, chunk_params, d_topk_scales, d_topk_indices));
+#if defined(_WIN32)
+      static const int lookahead_min_rows =
+          ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_WIN_PREFILL_LOOKAHEAD_MIN_ROWS", 1024);
+      if (r0 == 0 && lookahead_min_rows > 0 && chunk_rows >= lookahead_min_rows &&
+          st.IsDirectFileMapped() && !st.InWarmup()) {
+        const void* scope = st.session_controller.get();
+        std::lock_guard<std::mutex> pf_lk(g_moepacked_mapped_layers_mu);
+        g_moepacked_mapped_layers[{scope, st.layer_index}] = &st;
+        const auto next_it = g_moepacked_mapped_layers.find({scope, st.layer_index + 1});
+        if (next_it != g_moepacked_mapped_layers.end()) {
+          next_it->second->PostMappedNonResidentPrefetch();
+        }
+      }
+#endif
 
       const bool use_async_chunk =
           can_async_wave_prefill &&
@@ -8633,36 +8697,22 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           MEMORYSTATUSEX mem_stat{};
           mem_stat.dwLength = sizeof(mem_stat);
           if (GlobalMemoryStatusEx(&mem_stat) && mem_stat.ullAvailPhys >= (2ULL << 30)) {
-            const bool fused_host = (st.host_gate_exp_stride == st.gate_exp_bytes + st.up_exp_bytes);
+            const bool fused_host = (owner.host_gate_exp_stride == owner.gate_exp_bytes + owner.up_exp_bytes);
             std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
             ranges.reserve(cold_experts.size() * (fused_host ? 2 : 3));
             for (int ce : cold_experts) {
               if (fused_host) {
-                ranges.push_back({const_cast<uint8_t*>(st.host_gate_w + static_cast<size_t>(ce) * st.host_gate_exp_stride), st.host_gate_exp_stride});
+                ranges.push_back({const_cast<uint8_t*>(owner.host_gate_w + static_cast<size_t>(ce) * owner.host_gate_exp_stride), owner.host_gate_exp_stride});
               } else {
-                ranges.push_back({const_cast<uint8_t*>(st.host_gate_w + static_cast<size_t>(ce) * st.host_gate_exp_stride), st.gate_exp_bytes});
-                ranges.push_back({const_cast<uint8_t*>(st.host_up_w + static_cast<size_t>(ce) * st.host_up_exp_stride), st.up_exp_bytes});
+                ranges.push_back({const_cast<uint8_t*>(owner.host_gate_w + static_cast<size_t>(ce) * owner.host_gate_exp_stride), owner.gate_exp_bytes});
+                ranges.push_back({const_cast<uint8_t*>(owner.host_up_w + static_cast<size_t>(ce) * owner.host_up_exp_stride), owner.up_exp_bytes});
               }
-              ranges.push_back({const_cast<uint8_t*>(st.host_down_w + static_cast<size_t>(ce) * st.down_exp_bytes), st.down_exp_bytes});
+              ranges.push_back({const_cast<uint8_t*>(owner.host_down_w + static_cast<size_t>(ce) * owner.down_exp_bytes), owner.down_exp_bytes});
             }
-            if (explicit_sync_prefetch) {
-              ScopedMoEPackedPrefillMemPriority low_mem_prio;
-              static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0));
-            } else {
-              MoEPackedMappedPrefetchService::Instance().Post(std::move(ranges), MoEPackedPrefillMemPriority());
-            }
-          }
-        }
-        static const int lookahead_min_rows =
-            ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_WIN_PREFILL_LOOKAHEAD_MIN_ROWS", 1024);
-        if (r0 == 0 && lookahead_min_rows > 0 && chunk_rows >= lookahead_min_rows &&
-            owner.IsDirectFileMapped() && !st.InWarmup()) {
-          const void* scope = owner.session_controller.get();
-          std::lock_guard<std::mutex> pf_lk(g_moepacked_mapped_layers_mu);
-          g_moepacked_mapped_layers[{scope, owner.layer_index}] = &owner;
-          const auto next_it = g_moepacked_mapped_layers.find({scope, owner.layer_index + 1});
-          if (next_it != g_moepacked_mapped_layers.end()) {
-            next_it->second->PostMappedNonResidentPrefetch();
+            // Keep bounded-cache and explicit chunk prefetch synchronous so it always completes before
+            // wave staging can call EvictUploadedHostPages on evictable experts.
+            ScopedMoEPackedPrefillMemPriority low_mem_prio;
+            static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0));
           }
         }
 #endif

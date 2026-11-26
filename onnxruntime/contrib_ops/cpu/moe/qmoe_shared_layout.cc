@@ -123,7 +123,7 @@ void Avx2SwiGluInterleavedPairs(const float* row_tmp, const uint16_t* bias_u16, 
                                 bool round_proj_before_bias, int64_t pair_count,
                                 float alpha, float beta, float limit,
                                 bool bf16_boundaries, bool fp16_boundaries,
-                                int out_order, float* dst) noexcept;
+                                int out_order, float* dst, bool zero_inf_silu_limit = false) noexcept;
 }  // namespace detail
 #endif
 
@@ -163,7 +163,7 @@ void Avx512SwiGluInterleavedPairs(const float* row_tmp, const uint16_t* bias_u16
                                   bool round_proj_before_bias, int64_t pair_count,
                                   float alpha, float beta, float limit,
                                   bool bf16_boundaries, bool fp16_boundaries,
-                                  int out_order, float* dst) noexcept;
+                                  int out_order, float* dst, bool zero_inf_silu_limit = false) noexcept;
 void SetFp4Group8MaskOverride(int mask) noexcept;
 }  // namespace detail
 #endif
@@ -3080,7 +3080,8 @@ bool Int2Fc1SwiGluRange(int64_t hidden, int64_t inter, const Int2ExpertView& vie
         detail::Avx512SwiGluInterleavedPairs(row_tmp, view.fc1_bias ? (view.fc1_bias + nb) : nullptr,
                                              view.bias_is_bf16, true, (ne - nb) / 2,
                                              swiglu.alpha, swiglu.beta, swiglu.limit,
-                                             bf16_boundaries, fp16_boundaries, 2, row_out + (nb / 2));
+                                             bf16_boundaries, fp16_boundaries, 2, row_out + (nb / 2),
+                                             /*zero_inf_silu_limit=*/true);
         continue;
       }
 #endif
@@ -3091,7 +3092,8 @@ bool Int2Fc1SwiGluRange(int64_t hidden, int64_t inter, const Int2ExpertView& vie
         detail::Avx2SwiGluInterleavedPairs(row_tmp, view.fc1_bias ? (view.fc1_bias + nb) : nullptr,
                                            view.bias_is_bf16, true, (ne - nb) / 2,
                                            swiglu.alpha, swiglu.beta, swiglu.limit,
-                                           bf16_boundaries, fp16_boundaries, 2, row_out + (nb / 2));
+                                           bf16_boundaries, fp16_boundaries, 2, row_out + (nb / 2),
+                                           /*zero_inf_silu_limit=*/true);
         continue;
       }
 #endif

@@ -571,7 +571,9 @@ __global__ void FusedDynamicSparseAttentionKernel(const T* query,
                                                   const float* value_scale,
                                                   bool query_fp16 = false,
                                                   const int32_t* page_table = nullptr,
-                                                  int kv_stride_capacity = 0) {
+                                                  int kv_stride_capacity = 0,
+                                                  const T* fallback_key = nullptr,
+                                                  const T* fallback_value = nullptr) {
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
     return;
@@ -619,6 +621,8 @@ __global__ void FusedDynamicSparseAttentionKernel(const T* query,
   for (int candidate = warp; candidate < candidate_count; candidate += warp_count) {
     int index;
     int phys_index = -1;
+    const T* key_src = main_key;
+    int eff_stride = stride_cap;
     const T* key_head = nullptr;
     bool valid = true;
     if (candidate < local_count) {
@@ -626,13 +630,19 @@ __global__ void FusedDynamicSparseAttentionKernel(const T* query,
       phys_index = index;
       if (page_table != nullptr) {
         const int sl = page_table[index >> 2];
-        if (sl < 0) valid = false;
-        else phys_index = (sl << 2) | (index & 3);
+        if (sl >= 0) {
+          phys_index = (sl << 2) | (index & 3);
+        } else if (fallback_key != nullptr) {
+          key_src = fallback_key;
+          eff_stride = main_capacity;
+        } else {
+          valid = false;
+        }
       }
       if (valid) {
         const int64_t offset =
-            ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size;
-        key_head = (quantized_cache || fp16_cache) ? nullptr : main_key + offset;
+            ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size;
+        key_head = (quantized_cache || fp16_cache) ? nullptr : key_src + offset;
       }
     } else {
       index = row_indices[candidate - local_count];
@@ -651,13 +661,19 @@ __global__ void FusedDynamicSparseAttentionKernel(const T* query,
         phys_index = index;
         if (valid && page_table != nullptr) {
           const int sl = page_table[index >> 2];
-          if (sl < 0) valid = false;
-          else phys_index = (sl << 2) | (index & 3);
+          if (sl >= 0) {
+            phys_index = (sl << 2) | (index & 3);
+          } else if (fallback_key != nullptr) {
+            key_src = fallback_key;
+            eff_stride = main_capacity;
+          } else {
+            valid = false;
+          }
         }
         if (valid) {
           const int64_t offset =
-              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size;
-          key_head = (quantized_cache || fp16_cache) ? nullptr : main_key + offset;
+              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size;
+          key_head = (quantized_cache || fp16_cache) ? nullptr : key_src + offset;
         }
       }
     }
@@ -669,11 +685,11 @@ __global__ void FusedDynamicSparseAttentionKernel(const T* query,
         const bool quantized = quantized_cache && from_main;
         const bool fp16 = fp16_cache && from_main;
         const int64_t offset =
-            ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size + d;
+            ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size + d;
         const float key_value = quantized
-                                    ? static_cast<float>(reinterpret_cast<const int8_t*>(main_key)[offset]) *
+                                    ? static_cast<float>(reinterpret_cast<const int8_t*>(key_src)[offset]) *
                                           key_scale[kv_head * head_size + d]
-                                    : (fp16 ? ToFloat(reinterpret_cast<const half*>(main_key)[offset])
+                                    : (fp16 ? ToFloat(reinterpret_cast<const half*>(key_src)[offset])
                                             : ToFloat(key_head[d]));
         const float q_val =
             (fp16_cache || query_fp16)
@@ -736,18 +752,26 @@ __global__ void FusedDynamicSparseAttentionKernel(const T* query,
       const float weight = logits[candidate];
       int index;
       int phys_index = -1;
+      const T* val_src = main_value;
+      int eff_stride = stride_cap;
       const T* value_head;
       if (candidate < local_count) {
         index = local_start + candidate;
         phys_index = index;
         if (page_table != nullptr) {
           const int sl = page_table[index >> 2];
-          if (sl < 0) continue;
-          phys_index = (sl << 2) | (index & 3);
+          if (sl >= 0) {
+            phys_index = (sl << 2) | (index & 3);
+          } else if (fallback_value != nullptr) {
+            val_src = fallback_value;
+            eff_stride = main_capacity;
+          } else {
+            continue;
+          }
         }
         const int64_t offset =
-            ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size;
-        value_head = (quantized_cache || fp16_cache) ? nullptr : main_value + offset;
+            ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size;
+        value_head = (quantized_cache || fp16_cache) ? nullptr : val_src + offset;
       } else {
         index = row_indices[candidate - local_count];
         if (selected_from_auxiliary
@@ -764,23 +788,29 @@ __global__ void FusedDynamicSparseAttentionKernel(const T* query,
           phys_index = index;
           if (page_table != nullptr) {
             const int sl = page_table[index >> 2];
-            if (sl < 0) continue;
-            phys_index = (sl << 2) | (index & 3);
+            if (sl >= 0) {
+              phys_index = (sl << 2) | (index & 3);
+            } else if (fallback_value != nullptr) {
+              val_src = fallback_value;
+              eff_stride = main_capacity;
+            } else {
+              continue;
+            }
           }
           const int64_t offset =
-              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size;
-          value_head = (quantized_cache || fp16_cache) ? nullptr : main_value + offset;
+              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size;
+          value_head = (quantized_cache || fp16_cache) ? nullptr : val_src + offset;
         }
       }
       const bool from_main = (candidate < local_count || !selected_from_auxiliary);
       const bool quantized = quantized_cache && from_main;
       const bool fp16 = fp16_cache && from_main;
       const int64_t offset =
-          ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size + h;
+          ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size + h;
       const float value = quantized
-                              ? static_cast<float>(reinterpret_cast<const int8_t*>(main_value)[offset]) *
+                              ? static_cast<float>(reinterpret_cast<const int8_t*>(val_src)[offset]) *
                                     value_scale[kv_head * head_size + h]
-                              : (fp16 ? ToFloat(reinterpret_cast<const half*>(main_value)[offset])
+                              : (fp16 ? ToFloat(reinterpret_cast<const half*>(val_src)[offset])
                                       : ToFloat(value_head[h]));
       accumulator += weight * value;
     }
@@ -1092,7 +1122,9 @@ __global__ void GroupedDecodeDynamicSparseAttentionKernel(
     const float* value_scale,
     bool query_fp16 = false,
     const int32_t* page_table = nullptr,
-    int kv_stride_capacity = 0) {
+    int kv_stride_capacity = 0,
+    const T* fallback_key = nullptr,
+    const T* fallback_value = nullptr) {
   const int block = static_cast<int>(blockIdx.x);
   if (block >= grouped_block_count) {
     return;
@@ -1259,19 +1291,26 @@ __global__ void GroupedDecodeDynamicSparseAttentionKernel(
       }
 
       const int shared_offset = load_candidate * head_size;
+      const T* eff_main_key = main_key;
+      const T* eff_main_value = main_value;
+      int64_t eff_main_stride = stride_cap;
       if (is_valid && !candidate_is_auxiliary && page_table != nullptr) {
         const int sl = page_table[candidate_index >> 2];
-        if (sl < 0) {
+        if (sl >= 0) {
+          candidate_index = (sl << 2) | (candidate_index & 3);
+        } else if (fallback_key != nullptr && fallback_value != nullptr) {
+          eff_main_key = fallback_key;
+          eff_main_value = fallback_value;
+          eff_main_stride = main_capacity;
+        } else {
           is_valid = 0;
           if (load_lane == 0) candidate_valid[load_candidate] = false;
-        } else {
-          candidate_index = (sl << 2) | (candidate_index & 3);
         }
       }
       if (is_valid) {
         const int64_t source_length = candidate_is_auxiliary
                                           ? auxiliary_sequence_length
-                                          : stride_cap;
+                                          : eff_main_stride;
         const int64_t offset =
             ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * source_length +
              candidate_index) *
@@ -1291,9 +1330,9 @@ __global__ void GroupedDecodeDynamicSparseAttentionKernel(
             staged_value[1] = make_float4(ToFloat(value[4]), ToFloat(value[5]), ToFloat(value[6]), ToFloat(value[7]));
           } else {
             const uint2 packed_key = __ldg(reinterpret_cast<const uint2*>(
-                reinterpret_cast<const int8_t*>(main_key) + offset + d));
+                reinterpret_cast<const int8_t*>(eff_main_key) + offset + d));
             const uint2 packed_value = __ldg(reinterpret_cast<const uint2*>(
-                reinterpret_cast<const int8_t*>(main_value) + offset + d));
+                reinterpret_cast<const int8_t*>(eff_main_value) + offset + d));
             const float4* key_scales = reinterpret_cast<const float4*>(key_scale + kv_head * head_size + d);
             const float4* value_scales = reinterpret_cast<const float4*>(value_scale + kv_head * head_size + d);
             staged_key[0] = DequantizeCacheWord(packed_key.x, __ldg(key_scales));
@@ -1307,12 +1346,12 @@ __global__ void GroupedDecodeDynamicSparseAttentionKernel(
             shared_key[shared_offset + d] =
                 candidate_is_auxiliary
                     ? ToFloat(auxiliary_key[offset + d])
-                    : static_cast<float>(reinterpret_cast<const int8_t*>(main_key)[offset + d]) *
+                    : static_cast<float>(reinterpret_cast<const int8_t*>(eff_main_key)[offset + d]) *
                           key_scale[channel];
             shared_value[shared_offset + d] =
                 candidate_is_auxiliary
                     ? ToFloat(auxiliary_value[offset + d])
-                    : static_cast<float>(reinterpret_cast<const int8_t*>(main_value)[offset + d]) *
+                    : static_cast<float>(reinterpret_cast<const int8_t*>(eff_main_value)[offset + d]) *
                           value_scale[channel];
           }
         } else if constexpr (kFp16Cache) {
@@ -1322,14 +1361,14 @@ __global__ void GroupedDecodeDynamicSparseAttentionKernel(
               shared_value[shared_offset + d] = FromFloat<half>(ToFloat(auxiliary_value[offset + d]));
             }
           } else {
-            const half* key_head = reinterpret_cast<const half*>(main_key) + offset;
-            const half* value_head = reinterpret_cast<const half*>(main_value) + offset;
+            const half* key_head = reinterpret_cast<const half*>(eff_main_key) + offset;
+            const half* value_head = reinterpret_cast<const half*>(eff_main_value) + offset;
             StageHeadRow(shared_key + shared_offset, key_head, load_lane, head_size);
             StageHeadRow(shared_value + shared_offset, value_head, load_lane, head_size);
           }
         } else {
-          const T* key_head = candidate_is_auxiliary ? auxiliary_key + offset : main_key + offset;
-          const T* value_head = candidate_is_auxiliary ? auxiliary_value + offset : main_value + offset;
+          const T* key_head = candidate_is_auxiliary ? auxiliary_key + offset : eff_main_key + offset;
+          const T* value_head = candidate_is_auxiliary ? auxiliary_value + offset : eff_main_value + offset;
           StageHeadRow(shared_key + shared_offset, key_head, load_lane, head_size);
           StageHeadRow(shared_value + shared_offset, value_head, load_lane, head_size);
         }
@@ -1470,7 +1509,9 @@ __global__ void SplitDynamicSparseAttentionKernel(const T* query,
                                                   const float* value_scale,
                                                   bool query_fp16 = false,
                                                   const int32_t* page_table = nullptr,
-                                                  int kv_stride_capacity = 0) {
+                                                  int kv_stride_capacity = 0,
+                                                  const T* fallback_key = nullptr,
+                                                  const T* fallback_value = nullptr) {
   const int partial_block = static_cast<int>(blockIdx.x);
   if (partial_block >= partial_block_count) {
     return;
@@ -1532,6 +1573,8 @@ __global__ void SplitDynamicSparseAttentionKernel(const T* query,
       const int candidate = candidate_start + split_candidate;
       int index;
       int phys_index = -1;
+      const T* key_src = main_key;
+      int eff_stride = stride_cap;
       const T* key_head = nullptr;
       bool valid = true;
       if (candidate < local_count) {
@@ -1539,13 +1582,19 @@ __global__ void SplitDynamicSparseAttentionKernel(const T* query,
         phys_index = index;
         if (page_table != nullptr) {
           const int sl = page_table[index >> 2];
-          if (sl < 0) valid = false;
-          else phys_index = (sl << 2) | (index & 3);
+          if (sl >= 0) {
+            phys_index = (sl << 2) | (index & 3);
+          } else if (fallback_key != nullptr) {
+            key_src = fallback_key;
+            eff_stride = main_capacity;
+          } else {
+            valid = false;
+          }
         }
         if (valid) {
           const int64_t offset =
-              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size;
-          key_head = (quantized_cache || fp16_cache) ? nullptr : main_key + offset;
+              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size;
+          key_head = (quantized_cache || fp16_cache) ? nullptr : key_src + offset;
         }
       } else {
         index = row_indices[candidate - local_count];
@@ -1564,13 +1613,19 @@ __global__ void SplitDynamicSparseAttentionKernel(const T* query,
           phys_index = index;
           if (valid && page_table != nullptr) {
             const int sl = page_table[index >> 2];
-            if (sl < 0) valid = false;
-            else phys_index = (sl << 2) | (index & 3);
+            if (sl >= 0) {
+              phys_index = (sl << 2) | (index & 3);
+            } else if (fallback_key != nullptr) {
+              key_src = fallback_key;
+              eff_stride = main_capacity;
+            } else {
+              valid = false;
+            }
           }
           if (valid) {
             const int64_t offset =
-                ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size;
-            key_head = (quantized_cache || fp16_cache) ? nullptr : main_key + offset;
+                ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size;
+            key_head = (quantized_cache || fp16_cache) ? nullptr : key_src + offset;
           }
         }
       }
@@ -1582,11 +1637,11 @@ __global__ void SplitDynamicSparseAttentionKernel(const T* query,
           const bool quantized = quantized_cache && from_main;
           const bool fp16 = fp16_cache && from_main;
           const int64_t offset =
-              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size + d;
+              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size + d;
           const float key_value = quantized
-                                      ? static_cast<float>(reinterpret_cast<const int8_t*>(main_key)[offset]) *
+                                      ? static_cast<float>(reinterpret_cast<const int8_t*>(key_src)[offset]) *
                                             key_scale[kv_head * head_size + d]
-                                      : (fp16 ? ToFloat(reinterpret_cast<const half*>(main_key)[offset])
+                                      : (fp16 ? ToFloat(reinterpret_cast<const half*>(key_src)[offset])
                                               : ToFloat(key_head[d]));
           const float q_val =
               (fp16_cache || query_fp16)
@@ -1648,18 +1703,26 @@ __global__ void SplitDynamicSparseAttentionKernel(const T* query,
         const int candidate = candidate_start + split_candidate;
         int index;
         int phys_index = -1;
+        const T* val_src = main_value;
+        int eff_stride = stride_cap;
         const T* value_head;
         if (candidate < local_count) {
           index = local_start + candidate;
           phys_index = index;
           if (page_table != nullptr) {
             const int sl = page_table[index >> 2];
-            if (sl < 0) continue;
-            phys_index = (sl << 2) | (index & 3);
+            if (sl >= 0) {
+              phys_index = (sl << 2) | (index & 3);
+            } else if (fallback_value != nullptr) {
+              val_src = fallback_value;
+              eff_stride = main_capacity;
+            } else {
+              continue;
+            }
           }
           const int64_t offset =
-              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size;
-          value_head = (quantized_cache || fp16_cache) ? nullptr : main_value + offset;
+              ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size;
+          value_head = (quantized_cache || fp16_cache) ? nullptr : val_src + offset;
         } else {
           index = row_indices[candidate - local_count];
           if (selected_from_auxiliary
@@ -1676,23 +1739,29 @@ __global__ void SplitDynamicSparseAttentionKernel(const T* query,
             phys_index = index;
             if (page_table != nullptr) {
               const int sl = page_table[index >> 2];
-              if (sl < 0) continue;
-              phys_index = (sl << 2) | (index & 3);
+              if (sl >= 0) {
+                phys_index = (sl << 2) | (index & 3);
+              } else if (fallback_value != nullptr) {
+                val_src = fallback_value;
+                eff_stride = main_capacity;
+              } else {
+                continue;
+              }
             }
             const int64_t offset =
-                ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size;
-            value_head = (quantized_cache || fp16_cache) ? nullptr : main_value + offset;
+                ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size;
+            value_head = (quantized_cache || fp16_cache) ? nullptr : val_src + offset;
           }
         }
         const bool from_main = (candidate < local_count || !selected_from_auxiliary);
         const bool quantized = quantized_cache && from_main;
         const bool fp16 = fp16_cache && from_main;
         const int64_t offset =
-            ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * stride_cap + phys_index) * head_size + h;
+            ((static_cast<int64_t>(b) * kv_num_heads + kv_head) * eff_stride + phys_index) * head_size + h;
         const float value = quantized
-                                ? static_cast<float>(reinterpret_cast<const int8_t*>(main_value)[offset]) *
+                                ? static_cast<float>(reinterpret_cast<const int8_t*>(val_src)[offset]) *
                                       value_scale[kv_head * head_size + h]
-                                : (fp16 ? ToFloat(reinterpret_cast<const half*>(main_value)[offset])
+                                : (fp16 ? ToFloat(reinterpret_cast<const half*>(val_src)[offset])
                                         : ToFloat(value_head[h]));
         tile_accumulator += weight * value;
       }
@@ -2133,7 +2202,8 @@ size_t GetDynamicSparseAttentionWorkspaceSize(
     size_t element_size,
     size_t max_shared_memory_per_block,
     bool quantized_cache,
-    bool fp16_cache) {
+    bool fp16_cache,
+    bool hot_cache_decode) {
   if (quantized_cache) {
     if (GetCandidateCapacity(parameters) <= kSplitCandidateSize) return 0;
     const size_t query_blocks =
@@ -2148,7 +2218,8 @@ size_t GetDynamicSparseAttentionWorkspaceSize(
   const bool grouped_decode =
       UseGroupedDecodeAttention(parameters, element_size, max_shared_memory_per_block, false, fp16_cache);
   if (!grouped_decode) {
-    if (UseGroupedPrefillAttention(parameters, element_size, max_shared_memory_per_block, fp16_cache)) {
+    if (!hot_cache_decode &&
+        UseGroupedPrefillAttention(parameters, element_size, max_shared_memory_per_block, fp16_cache)) {
       return 0;
     }
     if (UseFusedAttention(parameters, element_size, max_shared_memory_per_block)) {
@@ -2335,8 +2406,10 @@ __global__ void DsaKvHotResetKernel(DsaKvHotCacheMap m) {
 }
 
 // Capturable on-GPU CLOCK second-chance resolver for 4-token KV blocks.
-// Ensures both newly appended blocks [dest_start >> 2 .. (total_len - 1) >> 2] and all selected candidate blocks
-// across the `sequence_length` query rows reside in `hot_key` / `hot_value`.
+// Ensures both newly appended blocks [dest_start >> 2 .. (active_end - 1) >> 2] and all selected candidate blocks
+// across the active query rows reside in `hot_key` / `hot_value`. Bounds miss writes to `m.n_slots` so sparse
+// selections that exceed the hot cache cannot corrupt adjacent metadata; any unplaced block stays unmapped (-1) and
+// is read directly from the authoritative mapped K/V fallback in attention.
 __global__ void __launch_bounds__(kDsaResolveThreads) DsaKvHotResolveKernel(
     DsaKvHotCacheMap m,
     const int32_t* __restrict__ selected_indices,
@@ -2346,8 +2419,10 @@ __global__ void __launch_bounds__(kDsaResolveThreads) DsaKvHotResolveKernel(
     int main_capacity,
     int max_selected,
     bool local_plus_selected,
-    int local_window_size) {
+    int local_window_size,
+    const int64_t* __restrict__ active_rows) {
   __shared__ int s_nmiss;
+  __shared__ int s_overflow;
   __shared__ int s_h2d_miss;
   __shared__ int s_lookups;
   __shared__ int s_cut;
@@ -2361,6 +2436,8 @@ __global__ void __launch_bounds__(kDsaResolveThreads) DsaKvHotResolveKernel(
   }
   const int total_len = static_cast<int>(total_len_64);
   const int dest_start = total_len - sequence_length;
+  const int effective_rows = dsa_prefill::ActiveRows(active_rows, sequence_length);
+  const int active_end = dest_start + effective_rows;
   const int end_block = (total_len + kDsaKvHotPageTokens - 1) >> 2;
 
   // Detect start of a new conversation turn (`dest_start == 0` or rollback past the previous committed floor)
@@ -2395,6 +2472,7 @@ __global__ void __launch_bounds__(kDsaResolveThreads) DsaKvHotResolveKernel(
 
   if (tid == 0) {
     s_nmiss = 0;
+    s_overflow = 0;
     s_h2d_miss = 0;
     s_lookups = 0;
   }
@@ -2407,20 +2485,29 @@ __global__ void __launch_bounds__(kDsaResolveThreads) DsaKvHotResolveKernel(
       m.slot_stamp[sl] = epoch;
       m.slot_ref[sl] = 1;
     } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-      m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+      const int pos = atomicAdd(&s_nmiss, 1);
+      if (pos < m.n_slots) {
+        m.miss_block[pos] = b;
+      } else {
+        // Leave page_table[b] == -2 until phase 3 cleanup so other threads do not re-claim it.
+        s_overflow = 1;
+      }
     }
   };
 
-  // 1a. Ensure newly appended blocks get hot slots so AppendKvKernel writes directly to VRAM hot cache.
-  const int first_new_block = dest_start >> 2;
-  const int last_new_block = (total_len - 1) >> 2;
-  for (int b = first_new_block + tid; b <= last_new_block; b += kDsaResolveThreads) {
-    touch_block(b);
+  // 1a. Claim newly appended blocks first so active AppendKv writes always receive hot slots before selected blocks.
+  if (effective_rows > 0) {
+    const int first_new_block = dest_start >> 2;
+    const int last_new_block = (active_end - 1) >> 2;
+    for (int b = first_new_block + tid; b <= last_new_block; b += kDsaResolveThreads) {
+      touch_block(b);
+    }
   }
+  __syncthreads();
 
-  // 1b. Touch/claim every selected block (and optional local window) across the query rows.
+  // 1b. Touch/claim every selected block (and optional local window) across the active query rows only.
   int lookups = 0;
-  for (int q = 0; q < sequence_length; ++q) {
+  for (int q = 0; q < effective_rows; ++q) {
     const int query_pos = dest_start + q;
     if (local_plus_selected) {
       const int local_start = max(0, query_pos - local_window_size + 1);
@@ -2456,7 +2543,7 @@ __global__ void __launch_bounds__(kDsaResolveThreads) DsaKvHotResolveKernel(
   __syncthreads();
 
   // 2. CLOCK second-chance victim sweep across n_slots (sweep_width <= n_slots prevents visiting a slot twice per step).
-  const int need = s_nmiss;
+  const int need = min(s_nmiss, m.n_slots);
   const int n_slots = m.n_slots;
   const int sweep_width = min(kDsaResolveThreads, n_slots);
   int hand = m.ctl[1];
@@ -2505,11 +2592,19 @@ __global__ void __launch_bounds__(kDsaResolveThreads) DsaKvHotResolveKernel(
   if (local_h2d > 0) atomicAdd(&s_h2d_miss, local_h2d);
   __syncthreads();
 
+  if (s_overflow != 0) {
+    // Release any overflowed blocks still tagged -2 so attention reads them via the mapped host fallback.
+    for (int i = tid; i < m.n_blocks; i += kDsaResolveThreads) {
+      if (m.page_table[i] == -2) m.page_table[i] = -1;
+    }
+    __syncthreads();
+  }
+
   if (tid == 0) {
     m.ctl[0] = epoch;
     m.ctl[1] = hand;
     m.ctl[2] = placed;
-    if (placed < need) m.ctl[3] = 1;
+    if (s_overflow != 0 || placed < need) m.ctl[3] = 1;
     m.ctl[4] = dest_start;
     m.ctl[5] = need > 0 || prev_dest_start < 0 || dest_start <= prev_dest_start
                    ? max((dest_start <= prev_dest_start ? 0 : prev_high_blocks), end_block)
@@ -2925,13 +3020,15 @@ Status LaunchDynamicSparseAttention(
   T* attn_value = data.present_value;
   const int32_t* attn_page_table = nullptr;
   int attn_kv_stride = 0;
+  const T* attn_fallback_key = nullptr;
+  const T* attn_fallback_value = nullptr;
 
   if (use_hot_decode) {
     const DsaKvHotCacheMap& hc = *data.hot_cache;
     DsaKvHotResolveKernel<<<1, kDsaResolveThreads, 0, stream>>>(
         hc, data.selected_indices, data.selected_counts, data.seqlens_k,
         parameters.sequence_length, parameters.cache_capacity, parameters.max_selected,
-        local_plus_selected, parameters.local_window_size);
+        local_plus_selected, parameters.local_window_size, data.active_rows);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
     DsaKvHotCopyKernel<<<96, 128, 0, stream>>>(
@@ -2959,6 +3056,8 @@ Status LaunchDynamicSparseAttention(
     attn_value = reinterpret_cast<T*>(hc.hot_value);
     attn_page_table = hc.page_table;
     attn_kv_stride = hc.hot_capacity;
+    attn_fallback_key = data.present_key;
+    attn_fallback_value = data.present_value;
   } else if (use_prefill_stage) {
     const DsaKvPrefillStage& st = *data.prefill_stage;
     const int bitmap_words = (st.n_blocks + 31) >> 5;
@@ -3100,10 +3199,12 @@ Status LaunchDynamicSparseAttention(
           static_cast<size_t>(sm_shared) >= 2 * dsa_prefill::kInt8TwoBufferSharedBytes;
       const size_t req_int8_prefill_shared =
           use_int8_tc_prefill_two_buffer ? dsa_prefill::kInt8TwoBufferSharedBytes : dsa_prefill::kInt8SharedBytes;
+      const bool fallback_aligned_16 =
+          attn_page_table == nullptr || (IsAligned(attn_fallback_key, 16) && IsAligned(attn_fallback_value, 16));
       use_int8_tc_prefill =
           use_prefill_kernel && data.quantized_cache &&
           data.prefill_int8_tc && parameters.scale <= dsa_prefill::kInt8TcMaxScale &&
-          IsAligned(attn_key, 16) && IsAligned(attn_value, 16) && IsAligned(data.output, 8) &&
+          IsAligned(attn_key, 16) && IsAligned(attn_value, 16) && fallback_aligned_16 && IsAligned(data.output, 8) &&
           static_cast<size_t>(optin_shared) >= req_int8_prefill_shared;
       if (use_int8_tc_prefill) {
         cudaFuncAttributes attributes{};
@@ -3113,8 +3214,13 @@ Status LaunchDynamicSparseAttention(
         CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, tc_kernel));
         use_int8_tc_prefill = attributes.ptxVersion >= 80;
       }
-      // The BF16-dequantizing prefill kernel cannot preserve FP16 query precision.
+      // The BF16-dequantizing prefill kernel cannot preserve FP16 query precision, and DynamicSparseAttentionPrefillKernel
+      // does not implement page-table translation for compact hot-cache buffers.
       if (data.quantized_cache && query_for_attn_fp16 && !use_int8_tc_prefill) {
+        use_prefill_kernel = false;
+      }
+      if (attn_page_table != nullptr &&
+          !(use_int8_tc_prefill || (data.fp16_cache && use_fp16_tc_prefill_fast && fallback_aligned_16))) {
         use_prefill_kernel = false;
       }
     }
@@ -3147,6 +3253,7 @@ Status LaunchDynamicSparseAttention(
           !parameters.use_smooth_softmax && parameters.max_selected > 0 && parameters.kv_num_heads <= kMaxGridDimY &&
           parameters.num_heads / parameters.kv_num_heads <= dsa_prefill::kMaxGroup &&
           IsAligned(query_for_attn, 16) && IsAligned(attn_key, 16) && IsAligned(attn_value, 16) &&
+          (attn_page_table == nullptr || (IsAligned(attn_fallback_key, 16) && IsAligned(attn_fallback_value, 16))) &&
           IsAligned(data.key_scale, 16) && IsAligned(data.value_scale, 16) &&
           IsAligned(data.attention_workspace, 16) &&
           static_cast<size_t>(optin_shared) >= req_int8_decode_shared;
@@ -3196,6 +3303,7 @@ Status LaunchDynamicSparseAttention(
           !parameters.use_smooth_softmax && parameters.max_selected > 0 && parameters.kv_num_heads <= kMaxGridDimY &&
           parameters.num_heads / parameters.kv_num_heads <= dsa_prefill::kMaxGroup &&
           IsAligned(query_for_attn, 16) && IsAligned(attn_key, 16) && IsAligned(attn_value, 16) &&
+          (attn_page_table == nullptr || (IsAligned(attn_fallback_key, 16) && IsAligned(attn_fallback_value, 16))) &&
           IsAligned(data.attention_workspace, 16) &&
           static_cast<size_t>(optin_shared) >= req_fp16_decode_shared;
       if (use_fp16_tc_decode) {
@@ -3299,7 +3407,9 @@ Status LaunchDynamicSparseAttention(
                   data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
                   parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
                   parameters.max_selected, parameters.scale, data.key_scale, data.value_scale, query_for_attn_fp16,
-                  attn_page_table, attn_kv_stride);
+                  attn_page_table, attn_kv_stride,
+                  reinterpret_cast<const int8_t*>(attn_fallback_key),
+                  reinterpret_cast<const int8_t*>(attn_fallback_value));
         } else {
           dsa_prefill::DynamicSparseAttentionInt8TcKernel<true, false>
               <<<grid, dsa_prefill::kThreads, dsa_prefill::kInt8SplitKSharedBytes, stream>>>(
@@ -3308,7 +3418,9 @@ Status LaunchDynamicSparseAttention(
                   data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
                   parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
                   parameters.max_selected, parameters.scale, data.key_scale, data.value_scale, query_for_attn_fp16,
-                  attn_page_table, attn_kv_stride);
+                  attn_page_table, attn_kv_stride,
+                  reinterpret_cast<const int8_t*>(attn_fallback_key),
+                  reinterpret_cast<const int8_t*>(attn_fallback_value));
         }
       }
     } else if (use_fp16_tc_decode) {
@@ -3322,7 +3434,9 @@ Status LaunchDynamicSparseAttention(
                   reinterpret_cast<const __half*>(attn_value), data.selected_indices, data.selected_counts,
                   data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
                   parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
-                  parameters.max_selected, parameters.scale, data.active_rows, plan, attn_page_table, attn_kv_stride);
+                  parameters.max_selected, parameters.scale, data.active_rows, plan, attn_page_table, attn_kv_stride,
+                  reinterpret_cast<const __half*>(attn_fallback_key),
+                  reinterpret_cast<const __half*>(attn_fallback_value));
         } else {
           dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 64>
               <<<grid, dsa_prefill::kThreads, dsa_prefill::kFp16TcTile64SplitKSharedBytes, stream>>>(
@@ -3330,7 +3444,9 @@ Status LaunchDynamicSparseAttention(
                   reinterpret_cast<const __half*>(attn_value), data.selected_indices, data.selected_counts,
                   data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
                   parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
-                  parameters.max_selected, parameters.scale, data.active_rows, plan, attn_page_table, attn_kv_stride);
+                  parameters.max_selected, parameters.scale, data.active_rows, plan, attn_page_table, attn_kv_stride,
+                  reinterpret_cast<const __half*>(attn_fallback_key),
+                  reinterpret_cast<const __half*>(attn_fallback_value));
         }
       }
     } else if (data.quantized_cache) {
@@ -3344,7 +3460,8 @@ Status LaunchDynamicSparseAttention(
           vectorized_staging != 0 &&
           IsAligned(data.key_scale, 16) && IsAligned(data.value_scale, 16) &&
           IsAligned(data.auxiliary_key, 16) && IsAligned(data.auxiliary_value, 16) &&
-          IsAligned(attn_key, 8) && IsAligned(attn_value, 8);
+          IsAligned(attn_key, 8) && IsAligned(attn_value, 8) &&
+          (attn_page_table == nullptr || (IsAligned(attn_fallback_key, 8) && IsAligned(attn_fallback_value, 8)));
       const auto launch = [&](auto heads_tag, auto vectorized) {
         constexpr int kHeads = decltype(heads_tag)::value;
         GroupedDecodeDynamicSparseAttentionKernel<T, kHeads, true, true,
@@ -3361,7 +3478,7 @@ Status LaunchDynamicSparseAttention(
                 local_plus_selected,
                 parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
                 parameters.use_smooth_softmax, data.key_scale, data.value_scale, query_for_attn_fp16,
-                attn_page_table, attn_kv_stride);
+                attn_page_table, attn_kv_stride, attn_fallback_key, attn_fallback_value);
       };
       if (grouped_decode_heads_per_block == 12) {
         if (use_vector_staging) {
@@ -3394,7 +3511,7 @@ Status LaunchDynamicSparseAttention(
                 local_plus_selected,
                 parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
                 parameters.use_smooth_softmax, nullptr, nullptr, false,
-                attn_page_table, attn_kv_stride);
+                attn_page_table, attn_kv_stride, attn_fallback_key, attn_fallback_value);
       };
       const auto dispatch_fp16 = [&](auto heads_tag, auto warp_local_tag) {
         if (data.fp16_cache) {
@@ -3456,7 +3573,9 @@ Status LaunchDynamicSparseAttention(
                   data.seqlens_k, data.output, nullptr, nullptr, nullptr, 1, parameters.sequence_length,
                   parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity, parameters.max_selected,
                   parameters.scale, data.key_scale, data.value_scale, query_for_attn_fp16,
-                  attn_page_table, attn_kv_stride);
+                  attn_page_table, attn_kv_stride,
+                  reinterpret_cast<const int8_t*>(attn_fallback_key),
+                  reinterpret_cast<const int8_t*>(attn_fallback_value));
         } else {
           CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
               dsa_prefill::DynamicSparseAttentionInt8TcKernel<false, false>,
@@ -3469,7 +3588,9 @@ Status LaunchDynamicSparseAttention(
                   data.seqlens_k, data.output, nullptr, nullptr, nullptr, 1, parameters.sequence_length,
                   parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity, parameters.max_selected,
                   parameters.scale, data.key_scale, data.value_scale, query_for_attn_fp16,
-                  attn_page_table, attn_kv_stride);
+                  attn_page_table, attn_kv_stride,
+                  reinterpret_cast<const int8_t*>(attn_fallback_key),
+                  reinterpret_cast<const int8_t*>(attn_fallback_value));
         }
       } else if (data.quantized_cache) {
         CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
@@ -3491,7 +3612,9 @@ Status LaunchDynamicSparseAttention(
                   reinterpret_cast<const __half*>(attn_value), data.selected_indices, data.selected_counts,
                   data.seqlens_k, data.output, nullptr, nullptr, nullptr, 1, parameters.sequence_length,
                   parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity, parameters.max_selected,
-                  parameters.scale, nullptr, dsa_prefill::DecodeSplitPlan{}, attn_page_table, attn_kv_stride);
+                  parameters.scale, nullptr, dsa_prefill::DecodeSplitPlan{}, attn_page_table, attn_kv_stride,
+                  reinterpret_cast<const __half*>(attn_fallback_key),
+                  reinterpret_cast<const __half*>(attn_fallback_value));
         } else {
           CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
               dsa_prefill::DynamicSparseAttentionPrefillKernel<false, true>,
@@ -3513,7 +3636,7 @@ Status LaunchDynamicSparseAttention(
                 parameters.cache_capacity, parameters.max_selected, parameters.scale, nullptr, nullptr);
       }
     }
-  } else if (!data.quantized_cache && grouped_prefill_threads_supported &&
+  } else if (!data.quantized_cache && attn_page_table == nullptr && grouped_prefill_threads_supported &&
              UseGroupedPrefillAttention(parameters, sizeof(T), max_shared_memory_per_block, data.fp16_cache)) {
     const int64_t grouped_blocks =
         static_cast<int64_t>(parameters.batch_size) * parameters.sequence_length *
@@ -3562,7 +3685,7 @@ Status LaunchDynamicSparseAttention(
         local_plus_selected,
         parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
         parameters.use_smooth_softmax, data.quantized_cache, data.fp16_cache, data.key_scale, data.value_scale,
-        query_for_attn_fp16, attn_page_table, attn_kv_stride);
+        query_for_attn_fp16, attn_page_table, attn_kv_stride, attn_fallback_key, attn_fallback_value);
   } else {
     const int split_count = GetAttentionSplitCount(parameters);
     const int64_t partial_blocks = query_blocks * split_count;
@@ -3591,7 +3714,7 @@ Status LaunchDynamicSparseAttention(
         local_plus_selected,
         parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
         parameters.use_smooth_softmax, data.quantized_cache, data.fp16_cache, data.key_scale, data.value_scale,
-        query_for_attn_fp16, attn_page_table, attn_kv_stride);
+        query_for_attn_fp16, attn_page_table, attn_kv_stride, attn_fallback_key, attn_fallback_value);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
     if (split_count > 1) {

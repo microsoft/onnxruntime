@@ -478,7 +478,9 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
     const int64_t* __restrict__ active_rows = nullptr,
     DecodeSplitPlan plan = {},
     const int32_t* __restrict__ page_table = nullptr,
-    int kv_stride_capacity = 0) {
+    int kv_stride_capacity = 0,
+    const __half* __restrict__ fallback_key = nullptr,
+    const __half* __restrict__ fallback_value = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(kCandTile == 32 || kCandTile == 64, "kCandTile must be 32 or 64");
   constexpr int kCandPStride = kCandTile + 8;
@@ -528,6 +530,9 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const int64_t kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * stride_cap * kHeadDim;
   const __half* key_base = key + kv_head_offset;
   const __half* value_base = value + kv_head_offset;
+  const int64_t fallback_kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * capacity * kHeadDim;
+  const __half* fallback_key_base = fallback_key != nullptr ? fallback_key + fallback_kv_head_offset : nullptr;
+  const __half* fallback_value_base = fallback_value != nullptr ? fallback_value + fallback_kv_head_offset : nullptr;
 
   int tile_begin = 0;
   int tiles = (count + kCandTile - 1) / kCandTile;
@@ -566,11 +571,13 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   }
   __syncthreads();
 
+  // Encodings in sIdx: >= 0 physical hot-cache row; -1 invalid/masked; <= -2 overflow fallback row (-2 - raw).
   auto resolve_index = [&](int raw) -> int {
     if (raw < 0 || raw >= total || raw > query_position || raw >= capacity) return -1;
     if (page_table == nullptr) return raw;
     const int sl = page_table[raw >> 2];
-    return sl >= 0 ? ((sl << 2) | (raw & 3)) : -1;
+    if (sl >= 0) return (sl << 2) | (raw & 3);
+    return fallback_key_base != nullptr ? (-2 - raw) : -1;
   };
 
   const int first_candidate = tile_begin * kCandTile;
@@ -585,20 +592,23 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const uint32_t k_smem_base = SmemAddr(sK);
   const uint32_t v_smem_base = SmemAddr(sV);
 
-  auto issue_tile_half = [&](uint32_t smem_base, const __half* base, int idx_buf) {
+  auto issue_tile_half = [&](uint32_t smem_base, const __half* base, const __half* fb_base, int idx_buf) {
 #pragma unroll
     for (int it = 0; it < kCandTile / 4; ++it) {
       const int cand = it * 4 + warp;
       const int index = sIdx[idx_buf * kCandTile + cand];
-      const bool valid = index >= 0;
-      const int64_t source = static_cast<int64_t>(valid ? index : 0) * kHeadDim + lane * 8;
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const __half* src_base = is_fb ? fb_base : base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + lane * 8;
       const uint32_t offset = static_cast<uint32_t>(cand * kRowStride + lane * 8) * sizeof(__half);
-      CpAsync16Fp16Zfill(smem_base + offset, base + source, valid);
+      CpAsync16Fp16Zfill(smem_base + offset, src_base + source, valid);
     }
   };
 
   if (tiles > 0) {
-    issue_tile_half(k_smem_base, key_base, 0);
+    issue_tile_half(k_smem_base, key_base, fallback_key_base, 0);
   }
   CpAsyncCommit();
 
@@ -619,7 +629,7 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
     CpAsyncWait<0>();
     __syncthreads();
 
-    issue_tile_half(v_smem_base, value_base, idx_cur);
+    issue_tile_half(v_smem_base, value_base, fallback_value_base, idx_cur);
     CpAsyncCommit();
 
     int raw_next2 = -1;
@@ -640,8 +650,8 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
 
       const int cbase = warp * 8 + 2 * t;
       const int2 ia = *reinterpret_cast<const int2*>(sIdx + idx_cur * kCandTile + cbase);
-      const bool va0 = ia.x >= 0;
-      const bool va1 = ia.y >= 0;
+      const bool va0 = ia.x != -1;
+      const bool va1 = ia.y != -1;
       const float s00 = va0 ? acc_s[0] * scale : -FLT_MAX;
       const float s01 = va1 ? acc_s[1] * scale : -FLT_MAX;
       const float s10 = va0 ? acc_s[2] * scale : -FLT_MAX;
@@ -695,7 +705,7 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       CpAsyncWait<0>();
       __syncthreads();
       if (tile + 1 < tiles) {
-        issue_tile_half(k_smem_base, key_base, idx_next);
+        issue_tile_half(k_smem_base, key_base, fallback_key_base, idx_next);
       }
       CpAsyncCommit();
 
@@ -725,10 +735,10 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       const int cbase = warp * 16 + 2 * t;
       const int2 ia = *reinterpret_cast<const int2*>(sIdx + idx_cur * kCandTile + cbase);
       const int2 ib = *reinterpret_cast<const int2*>(sIdx + idx_cur * kCandTile + cbase + 8);
-      const bool va0 = ia.x >= 0;
-      const bool va1 = ia.y >= 0;
-      const bool vb0 = ib.x >= 0;
-      const bool vb1 = ib.y >= 0;
+      const bool va0 = ia.x != -1;
+      const bool va1 = ia.y != -1;
+      const bool vb0 = ib.x != -1;
+      const bool vb1 = ib.y != -1;
       const float s00 = va0 ? acc_s[0][0] * scale : -FLT_MAX;
       const float s01 = va1 ? acc_s[0][1] * scale : -FLT_MAX;
       const float s02 = vb0 ? acc_s[1][0] * scale : -FLT_MAX;
@@ -802,7 +812,7 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       CpAsyncWait<0>();
       __syncthreads();
       if (tile + 1 < tiles) {
-        issue_tile_half(k_smem_base, key_base, idx_next);
+        issue_tile_half(k_smem_base, key_base, fallback_key_base, idx_next);
       }
       CpAsyncCommit();
 
@@ -927,6 +937,8 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   (void)plan;
   (void)page_table;
   (void)kv_stride_capacity;
+  (void)fallback_key;
+  (void)fallback_value;
 #endif
 }
 

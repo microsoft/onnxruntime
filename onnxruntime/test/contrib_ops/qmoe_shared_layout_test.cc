@@ -3152,5 +3152,89 @@ TEST(QMoESharedLayoutTest, SwiGluClippingPropagatesNaNsMatchingScalar) {
   }
 }
 
+TEST(QMoESharedLayoutTest, SwiGluInfiniteBoundaryGateMatchesScalar) {
+  // With limit=+inf and infinite gate on the side where exp(-alpha * gate) overflows (+inf),
+  // INT4 and INT3 scalar SwiGLU evaluate (+/-inf) / (1 + +inf) = NaN; AVX2 and AVX-512 must match scalar.
+  constexpr int64_t H = 128;
+  constexpr int64_t I = 64;
+  constexpr int64_t cols = 2 * I;
+  constexpr int64_t block = 64;
+  std::vector<uint8_t> fc1_i4(static_cast<size_t>(cols * H / 2), 0);
+  std::vector<uint16_t> fc1_s32(static_cast<size_t>(cols * (H / 32)));
+  std::vector<uint8_t> fc1_i3(static_cast<size_t>((cols * H * 3) / 8), 0);
+  std::vector<uint16_t> fc1_s64(static_cast<size_t>(cols * (H / block)));
+  std::vector<uint16_t> fc1_b_fp16(static_cast<size_t>(cols), shared::FloatToHalf(0.0f));
+  std::fill(fc1_s32.begin(), fc1_s32.end(), shared::FloatToHalf(1.0f));
+  std::fill(fc1_s64.begin(), fc1_s64.end(), shared::FloatToHalf(1.0f));
+
+  // Prepacked INT4 with all-zero nibbles yields -8 per element; raw INT3 with all-zero bits yields -4 per element.
+  shared::Int4ExpertView v4{};
+  v4.fc1_weights = fc1_i4.data();
+  v4.fc1_scales = fc1_s32.data();
+  v4.weights_are_prepacked = true;
+  v4.scale_is_bf16 = false;
+
+  shared::Int3ExpertView v3{};
+  v3.fc1_weights = fc1_i3.data();
+  v3.fc1_scales = fc1_s64.data();
+  v3.fc1_bias = fc1_b_fp16.data();
+  v3.block_size = block;
+  v3.scale_is_bf16 = false;
+  v3.bias_is_bf16 = false;
+
+  for (float alpha : {1.0f, -1.0f}) {
+    const shared::SwiGluParams swiglu{alpha, 1.0f, std::numeric_limits<float>::infinity()};
+
+    // 1) Legacy Fc1SwiGluRange with fp16_boundaries=true: finite projection (+/-160000) overflows FP16 rounding to +/-inf.
+    shared::ExpertBlockLayout layout{};
+    ASSERT_TRUE(shared::MakeExpertBlockLayout(H, I, &layout));
+    std::vector<uint8_t> block_buf(layout.stride, 0);
+    auto* blk_scales = reinterpret_cast<uint16_t*>(block_buf.data() + layout.fc1_scales);
+    std::fill_n(blk_scales, static_cast<size_t>(cols * (H / 32)), shared::FloatToHalf(1.0f));
+    std::vector<float> x_nat(static_cast<size_t>(H), 0.0f);
+    x_nat[0] = (alpha > 0.0f) ? 20000.0f : -20000.0f;
+    std::vector<float> x_i4(static_cast<size_t>(H));
+    shared::ReorderActivationRow(x_nat.data(), x_i4.data(), H);
+
+    std::vector<float> got_blk(static_cast<size_t>(I)), ref_blk(static_cast<size_t>(I));
+    shared::Fc1SwiGluRange(layout, block_buf.data(), x_i4.data(), 1, swiglu, got_blk.data(), 0, cols, false, true);
+    shared::Fc1SwiGluRange(layout, block_buf.data(), x_i4.data(), 1, swiglu, ref_blk.data(), 0, cols, true, true);
+    for (int64_t j = 0; j < I; ++j) {
+      ASSERT_EQ(std::isnan(got_blk[static_cast<size_t>(j)]), std::isnan(ref_blk[static_cast<size_t>(j)]))
+          << "Fc1 alpha=" << alpha << " j=" << j;
+      EXPECT_TRUE(std::isnan(got_blk[static_cast<size_t>(j)])) << "Fc1 alpha=" << alpha << " j=" << j;
+    }
+
+    // 2) Int4Fc1SwiGluRange & Int3Fc1SwiGluRange with +/-inf gate directly via infinite bias on gate channels.
+    std::vector<uint16_t> inf_bias(static_cast<size_t>(cols), shared::FloatToHalf(1.0f));
+    constexpr uint16_t kFp16PosInf = 0x7C00u;
+    constexpr uint16_t kFp16NegInf = 0xFC00u;
+    for (int64_t j = 0; j < I; ++j) {
+      inf_bias[static_cast<size_t>(2 * j)] = (alpha > 0.0f) ? kFp16NegInf : kFp16PosInf;
+    }
+    v4.fc1_bias = inf_bias.data();
+    v4.bias_is_bf16 = false;
+    v3.fc1_bias = inf_bias.data();
+    std::vector<float> x_zero(static_cast<size_t>(H), 0.0f);
+    std::vector<float> got_i4(static_cast<size_t>(I)), ref_i4(static_cast<size_t>(I));
+    shared::Int4Fc1SwiGluRange(H, I, v4, x_zero.data(), 1, swiglu, got_i4.data(), 0, cols, false, false, true);
+    shared::Int4Fc1SwiGluRange(H, I, v4, x_zero.data(), 1, swiglu, ref_i4.data(), 0, cols, true, false, true);
+    for (int64_t j = 0; j < I; ++j) {
+      ASSERT_EQ(std::isnan(got_i4[static_cast<size_t>(j)]), std::isnan(ref_i4[static_cast<size_t>(j)]))
+          << "INT4 alpha=" << alpha << " j=" << j;
+      EXPECT_TRUE(std::isnan(got_i4[static_cast<size_t>(j)])) << "INT4 alpha=" << alpha << " j=" << j;
+    }
+
+    std::vector<float> got_i3(static_cast<size_t>(I)), ref_i3(static_cast<size_t>(I));
+    shared::Int3Fc1SwiGluRange(H, I, v3, x_zero.data(), 1, swiglu, got_i3.data(), 0, cols, false, false, true);
+    shared::Int3Fc1SwiGluRange(H, I, v3, x_zero.data(), 1, swiglu, ref_i3.data(), 0, cols, true, false, true);
+    for (int64_t j = 0; j < I; ++j) {
+      ASSERT_EQ(std::isnan(got_i3[static_cast<size_t>(j)]), std::isnan(ref_i3[static_cast<size_t>(j)]))
+          << "INT3 alpha=" << alpha << " j=" << j;
+      EXPECT_TRUE(std::isnan(got_i3[static_cast<size_t>(j)])) << "INT3 alpha=" << alpha << " j=" << j;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace onnxruntime::test
