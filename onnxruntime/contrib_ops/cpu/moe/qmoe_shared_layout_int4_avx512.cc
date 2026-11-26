@@ -611,24 +611,29 @@ inline __m512 Avx512ExpVec16(__m512 x) noexcept {
 }
 
 inline __m512 Avx512EvalSwiGlu16(__m512 gate, __m512 up, float alpha, float beta, float limit,
-                                 bool has_limit, bool bf16_out, bool fp16_out) noexcept {
+                                 bool has_limit, bool bf16_out, bool fp16_out,
+                                 bool zero_inf_silu_limit) noexcept {
   if (has_limit) {
     const __m512 vlim = _mm512_set1_ps(limit);
     const __m512 vnlim = _mm512_set1_ps(-limit);
-    // minps/maxps return the second operand when either is NaN; keeping the data second preserves NaN like std::clamp.
-    gate = _mm512_min_ps(vlim, gate);
-    up = _mm512_min_ps(vlim, _mm512_max_ps(vnlim, up));
+    // Use ordered comparisons so unordered (NaN) lanes propagate unchanged, matching scalar std::min / std::clamp.
+    gate = _mm512_mask_mov_ps(gate, _mm512_cmp_ps_mask(gate, vlim, _CMP_GT_OQ), vlim);
+    const __mmask16 up_gt = _mm512_cmp_ps_mask(up, vlim, _CMP_GT_OQ);
+    const __mmask16 up_lt = _mm512_cmp_ps_mask(up, vnlim, _CMP_LT_OQ);
+    up = _mm512_mask_mov_ps(_mm512_mask_mov_ps(up, up_gt, vlim), up_lt, vnlim);
   }
   const __m512 neg_ag = _mm512_mul_ps(_mm512_set1_ps(-alpha), gate);
   const __m512 denom = _mm512_add_ps(_mm512_set1_ps(1.0f), Avx512ExpVec16(neg_ag));
   __m512 silu = _mm512_div_ps(gate, denom);
-  // Match scalar limit: when exp(-alpha * gate) overflows to +inf for +/-inf gate, silu is 0.
-  const __m512 pos_inf = _mm512_castsi512_ps(_mm512_set1_epi32(0x7F800000));
-  const __m512 neg_inf = _mm512_castsi512_ps(_mm512_set1_epi32(static_cast<int>(0xFF800000u)));
-  if (alpha > 0.0f) {
-    silu = _mm512_mask_mov_ps(silu, _mm512_cmp_ps_mask(gate, neg_inf, _CMP_EQ_OQ), _mm512_setzero_ps());
-  } else if (alpha < 0.0f) {
-    silu = _mm512_mask_mov_ps(silu, _mm512_cmp_ps_mask(gate, pos_inf, _CMP_EQ_OQ), _mm512_setzero_ps());
+  if (zero_inf_silu_limit) {
+    // Match INT2 scalar limit: when exp(-alpha * gate) overflows to +inf for +/-inf gate, silu is 0.
+    const __m512 pos_inf = _mm512_castsi512_ps(_mm512_set1_epi32(0x7F800000));
+    const __m512 neg_inf = _mm512_castsi512_ps(_mm512_set1_epi32(static_cast<int>(0xFF800000u)));
+    if (alpha > 0.0f) {
+      silu = _mm512_mask_mov_ps(silu, _mm512_cmp_ps_mask(gate, neg_inf, _CMP_EQ_OQ), _mm512_setzero_ps());
+    } else if (alpha < 0.0f) {
+      silu = _mm512_mask_mov_ps(silu, _mm512_cmp_ps_mask(gate, pos_inf, _CMP_EQ_OQ), _mm512_setzero_ps());
+    }
   }
   __m512 act = _mm512_mul_ps(silu, _mm512_add_ps(up, _mm512_set1_ps(beta)));
   if (bf16_out) return Avx512RoundBf16Vec(act);
@@ -669,12 +674,12 @@ void Avx512SwiGluInterleavedPairs(const float* row_tmp, const uint16_t* bias_u16
                                   bool round_proj_before_bias, int64_t pair_count,
                                   float alpha, float beta, float limit,
                                   bool bf16_boundaries, bool fp16_boundaries,
-                                  int out_order, float* dst) noexcept {
+                                  int out_order, float* dst, bool zero_inf_silu_limit) noexcept {
   const __m512i even_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
   const __m512i odd_idx = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
   const __m512i idx_lo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
   const __m512i idx_hi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
-  const bool has_limit = (limit < 3.402823466e38f);
+  const bool has_limit = std::isfinite(limit);
 
   auto eval16 = [&](int64_t p0) QMOE_LAMBDA_INLINE -> __m512 {
     __m512 v0 = _mm512_loadu_ps(row_tmp + 2 * p0);
@@ -704,7 +709,8 @@ void Avx512SwiGluInterleavedPairs(const float* row_tmp, const uint16_t* bias_u16
     }
     const __m512 gate = _mm512_permutex2var_ps(v0, even_idx, v1);
     const __m512 up = _mm512_permutex2var_ps(v0, odd_idx, v1);
-    return Avx512EvalSwiGlu16(gate, up, alpha, beta, limit, has_limit, bf16_boundaries, fp16_boundaries);
+    return Avx512EvalSwiGlu16(gate, up, alpha, beta, limit, has_limit, bf16_boundaries, fp16_boundaries,
+                              zero_inf_silu_limit);
   };
 
   if (out_order == 2) {

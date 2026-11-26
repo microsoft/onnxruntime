@@ -118,7 +118,8 @@ size_t GetDynamicSparseAttentionWorkspaceSize(
     size_t element_size,
     size_t max_shared_memory_per_block,
     bool quantized_cache = false,
-    bool fp16_cache = false);
+    bool fp16_cache = false,
+    bool hot_cache_decode = false);
 
 Status ValidateDynamicSparseAttentionOnDevice(
     cudaStream_t stream,

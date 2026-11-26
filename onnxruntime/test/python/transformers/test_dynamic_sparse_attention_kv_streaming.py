@@ -136,7 +136,15 @@ class MappedHostBuffer:
         self.close()
 
 
-def _build_dsa_model(cache_capacity: int, max_selected: int, cache_elem_type: int, key_scale=None, value_scale=None):
+def _build_dsa_model(
+    cache_capacity: int,
+    max_selected: int,
+    cache_elem_type: int,
+    key_scale=None,
+    value_scale=None,
+    num_heads: int = NUM_HEADS,
+    kv_num_heads: int = KV_HEADS,
+):
     def vi(name, elem_type, shape):
         return helper.make_tensor_value_info(name, elem_type, shape)
 
@@ -163,7 +171,7 @@ def _build_dsa_model(cache_capacity: int, max_selected: int, cache_elem_type: in
             ]
         )
 
-    cache_shape = [1, KV_HEADS, cache_capacity, HEAD_SIZE]
+    cache_shape = [1, kv_num_heads, cache_capacity, HEAD_SIZE]
     graph = helper.make_graph(
         [
             helper.make_node(
@@ -172,16 +180,16 @@ def _build_dsa_model(cache_capacity: int, max_selected: int, cache_elem_type: in
                 ["output", "present_key", "present_value"],
                 name="dsa_node_0",
                 domain="com.microsoft",
-                num_heads=NUM_HEADS,
-                kv_num_heads=KV_HEADS,
+                num_heads=num_heads,
+                kv_num_heads=kv_num_heads,
                 scale=SOFTMAX_SCALE,
             )
         ],
         "dsa_kv_stream_test",
         [
-            vi("query", TensorProto.BFLOAT16, [1, "rows", NUM_HEADS * HEAD_SIZE]),
-            vi("key", TensorProto.BFLOAT16, [1, "rows", KV_HEADS * HEAD_SIZE]),
-            vi("value", TensorProto.BFLOAT16, [1, "rows", KV_HEADS * HEAD_SIZE]),
+            vi("query", TensorProto.BFLOAT16, [1, "rows", num_heads * HEAD_SIZE]),
+            vi("key", TensorProto.BFLOAT16, [1, "rows", kv_num_heads * HEAD_SIZE]),
+            vi("value", TensorProto.BFLOAT16, [1, "rows", kv_num_heads * HEAD_SIZE]),
             vi("past_key", cache_elem_type, cache_shape),
             vi("past_value", cache_elem_type, cache_shape),
             vi("selected_indices", TensorProto.INT32, ["rows", max_selected]),
@@ -189,7 +197,7 @@ def _build_dsa_model(cache_capacity: int, max_selected: int, cache_elem_type: in
             vi("seqlens_k", TensorProto.INT32, [1]),
         ],
         [
-            vi("output", TensorProto.BFLOAT16, [1, "rows", NUM_HEADS * HEAD_SIZE]),
+            vi("output", TensorProto.BFLOAT16, [1, "rows", num_heads * HEAD_SIZE]),
             vi("present_key", cache_elem_type, cache_shape),
             vi("present_value", cache_elem_type, cache_shape),
         ],
@@ -454,6 +462,430 @@ class TestDynamicSparseAttentionKvStreaming(unittest.TestCase):
             sess.run_with_iobinding(b)
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(ref_out.view(torch.uint16), dut_out.view(torch.uint16)))
+
+    def test_sparse_one_token_per_block_overflow_fallback(self):
+        # Disjoint 1-token-per-block selections across S=8, max_selected=512 require 4,098 distinct blocks (> 1,040
+        # hot slots for hot_tokens=4160). Verifies bounded miss writes (no metadata corruption) and bit-exact output
+        # via the mapped-host fallback for both FP16 and INT8 caches.
+        cache_capacity = 32768
+        max_selected = 512
+        hot_tokens = 4160
+        rows = 8
+        dest_start = 20000
+        for cache_mode in ("fp16", "int8"):
+            rng = np.random.default_rng(777 if cache_mode == "fp16" else 888)
+            torch.manual_seed(777 if cache_mode == "fp16" else 888)
+            if cache_mode == "int8":
+                elem_type = TensorProto.INT8
+                np_dtype = np.int8
+                torch_dtype = torch.int8
+                ks = rng.uniform(0.005, 0.05, KV_HEADS * HEAD_SIZE).astype(np.float32)
+                vs = rng.uniform(0.005, 0.03, KV_HEADS * HEAD_SIZE).astype(np.float32)
+            else:
+                elem_type = TensorProto.FLOAT16
+                np_dtype = np.float16
+                torch_dtype = torch.float16
+                ks, vs = None, None
+
+            model_bytes = _build_dsa_model(cache_capacity, max_selected, elem_type, ks, vs)
+            ref_sess = _create_session(model_bytes, {"ep.cuda.dsa_kv_hot_cache_tokens": "0"})
+            dut_sess = _create_session(model_bytes, {"ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens)})
+
+            cache_shape = (1, KV_HEADS, cache_capacity, HEAD_SIZE)
+            cache_nbytes = int(np.prod(cache_shape) * np.dtype(np_dtype).itemsize)
+            dut_k_map = MappedHostBuffer(self.cudart, cache_nbytes)
+            dut_v_map = MappedHostBuffer(self.cudart, cache_nbytes)
+            if cache_mode == "int8":
+                init_k = rng.integers(-60, 61, size=cache_shape, dtype=np.int8)
+                init_v = rng.integers(-60, 61, size=cache_shape, dtype=np.int8)
+            else:
+                init_k = rng.normal(0.0, 0.5, size=cache_shape).astype(np.float16)
+                init_v = rng.normal(0.0, 0.5, size=cache_shape).astype(np.float16)
+            dut_k_map.numpy_view(np_dtype, cache_shape)[:] = init_k
+            dut_v_map.numpy_view(np_dtype, cache_shape)[:] = init_v
+            ref_k = torch.from_numpy(init_k).to("cuda")
+            ref_v = torch.from_numpy(init_v).to("cuda")
+
+            # Row r selects 512 disjoint 4-token blocks: block (r*512 + i), token 0 -> 4,096 distinct historical blocks
+            # plus 2 newly appended blocks at dest_start=20000 -> 4,098 distinct blocks (> 1,040 slots).
+            sel_idx_np = np.empty((rows, max_selected), dtype=np.int32)
+            for r in range(rows):
+                sel_idx_np[r] = (r * max_selected + np.arange(max_selected, dtype=np.int32)) * 4
+            sel_cnt_np = np.full((rows,), max_selected, dtype=np.int32)
+
+            q = torch.randn((1, rows, NUM_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+            k = torch.randn((1, rows, KV_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+            v = torch.randn((1, rows, KV_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+            sel_idx = torch.from_numpy(sel_idx_np).to("cuda")
+            sel_cnt = torch.from_numpy(sel_cnt_np).to("cuda")
+            seqlens = torch.tensor([dest_start + rows - 1], dtype=torch.int32, device="cuda")
+            ref_out = torch.empty_like(q)
+            dut_out = torch.empty_like(q)
+            for sess, pk_ptr, pv_ptr, out_t in (
+                (ref_sess, ref_k.data_ptr(), ref_v.data_ptr(), ref_out),
+                (dut_sess, dut_k_map.dev_ptr.value, dut_v_map.dev_ptr.value, dut_out),
+            ):
+                b = sess.io_binding()
+                b.bind_input("query", "cuda", 0, TensorProto.BFLOAT16, tuple(q.shape), q.data_ptr())
+                b.bind_input("key", "cuda", 0, TensorProto.BFLOAT16, tuple(k.shape), k.data_ptr())
+                b.bind_input("value", "cuda", 0, TensorProto.BFLOAT16, tuple(v.shape), v.data_ptr())
+                b.bind_input("past_key", "cuda", 0, elem_type, cache_shape, pk_ptr)
+                b.bind_input("past_value", "cuda", 0, elem_type, cache_shape, pv_ptr)
+                b.bind_input("selected_indices", "cuda", 0, TensorProto.INT32, tuple(sel_idx.shape), sel_idx.data_ptr())
+                b.bind_input("selected_counts", "cuda", 0, TensorProto.INT32, tuple(sel_cnt.shape), sel_cnt.data_ptr())
+                b.bind_input("seqlens_k", "cuda", 0, TensorProto.INT32, (1,), seqlens.data_ptr())
+                b.bind_output("output", "cuda", 0, TensorProto.BFLOAT16, tuple(out_t.shape), out_t.data_ptr())
+                b.bind_output("present_key", "cuda", 0, elem_type, cache_shape, pk_ptr)
+                b.bind_output("present_value", "cuda", 0, elem_type, cache_shape, pv_ptr)
+                sess.run_with_iobinding(b)
+            torch.cuda.synchronize()
+            self.assertTrue(
+                torch.equal(ref_out.view(torch.uint16), dut_out.view(torch.uint16)),
+                f"Sparse 1-token-per-block overflow mismatch for cache_mode={cache_mode}",
+            )
+            dut_k_map.close()
+            dut_v_map.close()
+
+    def test_rebind_mapped_value_buffer_invalidates_hot_residency(self):
+        # Rebinding only present_value with unchanged geometry and increasing dest_start must invalidate cached
+        # hot-cache blocks so attention reads the newly bound value buffer rather than stale hot slots.
+        rng = np.random.default_rng(1234)
+        torch.manual_seed(1234)
+        cache_capacity = 2048
+        max_selected = 64
+        hot_tokens = 512
+        cache_shape = (1, KV_HEADS, cache_capacity, HEAD_SIZE)
+        cache_nbytes = int(np.prod(cache_shape) * 2)
+
+        model_bytes = _build_dsa_model(cache_capacity, max_selected, TensorProto.FLOAT16)
+        ref_sess = _create_session(model_bytes, {"ep.cuda.dsa_kv_hot_cache_tokens": "0"})
+        dut_sess = _create_session(model_bytes, {"ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens)})
+
+        k_map = MappedHostBuffer(self.cudart, cache_nbytes)
+        v1_map = MappedHostBuffer(self.cudart, cache_nbytes)
+        v2_map = MappedHostBuffer(self.cudart, cache_nbytes)
+        init_k = rng.normal(0.0, 0.5, size=cache_shape).astype(np.float16)
+        init_v1 = rng.normal(1.0, 0.2, size=cache_shape).astype(np.float16)
+        init_v2 = rng.normal(-2.0, 0.2, size=cache_shape).astype(np.float16)
+        k_map.numpy_view(np.float16, cache_shape)[:] = init_k
+        v1_map.numpy_view(np.float16, cache_shape)[:] = init_v1
+        v2_map.numpy_view(np.float16, cache_shape)[:] = init_v2
+
+        ref_k = torch.from_numpy(init_k).to("cuda")
+        ref_v2 = torch.from_numpy(init_v2).to("cuda")
+
+        q = torch.randn((1, 4, NUM_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+        k = torch.randn((1, 4, KV_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+        v = torch.randn((1, 4, KV_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+        sel_idx_np = np.tile(np.arange(max_selected, dtype=np.int32), (4, 1))
+        sel_cnt_np = np.full((4,), max_selected, dtype=np.int32)
+        sel_idx = torch.from_numpy(sel_idx_np).to("cuda")
+        sel_cnt = torch.from_numpy(sel_cnt_np).to("cuda")
+
+        def run_one(sess, pk_ptr, pv_ptr, dest_start):
+            seqlens = torch.tensor([dest_start + 3], dtype=torch.int32, device="cuda")
+            out_t = torch.empty_like(q)
+            b = sess.io_binding()
+            b.bind_input("query", "cuda", 0, TensorProto.BFLOAT16, tuple(q.shape), q.data_ptr())
+            b.bind_input("key", "cuda", 0, TensorProto.BFLOAT16, tuple(k.shape), k.data_ptr())
+            b.bind_input("value", "cuda", 0, TensorProto.BFLOAT16, tuple(v.shape), v.data_ptr())
+            b.bind_input("past_key", "cuda", 0, TensorProto.FLOAT16, cache_shape, pk_ptr)
+            b.bind_input("past_value", "cuda", 0, TensorProto.FLOAT16, cache_shape, pv_ptr)
+            b.bind_input("selected_indices", "cuda", 0, TensorProto.INT32, tuple(sel_idx.shape), sel_idx.data_ptr())
+            b.bind_input("selected_counts", "cuda", 0, TensorProto.INT32, tuple(sel_cnt.shape), sel_cnt.data_ptr())
+            b.bind_input("seqlens_k", "cuda", 0, TensorProto.INT32, (1,), seqlens.data_ptr())
+            b.bind_output("output", "cuda", 0, TensorProto.BFLOAT16, tuple(out_t.shape), out_t.data_ptr())
+            b.bind_output("present_key", "cuda", 0, TensorProto.FLOAT16, cache_shape, pk_ptr)
+            b.bind_output("present_value", "cuda", 0, TensorProto.FLOAT16, cache_shape, pv_ptr)
+            sess.run_with_iobinding(b)
+            torch.cuda.synchronize()
+            return out_t
+
+        # Step 1 populates blocks [0..15] from (k_map, v1_map) at dest_start=128.
+        _ = run_one(dut_sess, k_map.dev_ptr.value, v1_map.dev_ptr.value, 128)
+        # Step 2 rebinds ONLY present_value -> v2_map with increasing dest_start=136 (would NOT trigger dest_start reset).
+        dut_out = run_one(dut_sess, k_map.dev_ptr.value, v2_map.dev_ptr.value, 136)
+        ref_out = run_one(ref_sess, ref_k.data_ptr(), ref_v2.data_ptr(), 136)
+        self.assertTrue(torch.equal(ref_out.view(torch.uint16), dut_out.view(torch.uint16)))
+        k_map.close()
+        v1_map.close()
+        v2_map.close()
+
+    def test_fallback_kernels_use_physical_hot_cache_addressing(self):
+        # Covers two previously non-translated fallback paths when compact hot-cache buffers are bound:
+        # 1) BF16 query + INT8 KV, S=8, max_selected=64, dsa_prefill_int8_tc=0
+        # 2) Short FP16 decode S=2, num_heads=4, kv_num_heads=2 (group=2), max_selected=64 and max_selected=512
+        cases = [
+            ("int8_prefill_tc_off", TensorProto.INT8, 2048, 64, 512, 8, NUM_HEADS, KV_HEADS, {"ep.cuda.dsa_prefill_int8_tc": "0"}),
+            ("fp16_group2_fused", TensorProto.FLOAT16, 2048, 64, 512, 2, 4, 2, {}),
+            ("fp16_group2_split", TensorProto.FLOAT16, 4096, 512, 1024, 2, 4, 2, {}),
+        ]
+        for label, elem_type, cache_capacity, max_selected, hot_tokens, rows, nh, kvh, extra in cases:
+            with self.subTest(case=label):
+                rng = np.random.default_rng(2026)
+                torch.manual_seed(2026)
+                is_int8 = elem_type == TensorProto.INT8
+                np_dtype = np.int8 if is_int8 else np.float16
+                ks = rng.uniform(0.005, 0.05, kvh * HEAD_SIZE).astype(np.float32) if is_int8 else None
+                vs = rng.uniform(0.005, 0.03, kvh * HEAD_SIZE).astype(np.float32) if is_int8 else None
+                model_bytes = _build_dsa_model(
+                    cache_capacity, max_selected, elem_type, ks, vs, num_heads=nh, kv_num_heads=kvh
+                )
+                ref_opts = dict(extra, **{"ep.cuda.dsa_kv_hot_cache_tokens": "0"})
+                dut_opts = dict(extra, **{"ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens)})
+                ref_sess = _create_session(model_bytes, ref_opts)
+                dut_sess = _create_session(model_bytes, dut_opts)
+
+                cache_shape = (1, kvh, cache_capacity, HEAD_SIZE)
+                cache_nbytes = int(np.prod(cache_shape) * np.dtype(np_dtype).itemsize)
+                dut_k_map = MappedHostBuffer(self.cudart, cache_nbytes)
+                dut_v_map = MappedHostBuffer(self.cudart, cache_nbytes)
+                if is_int8:
+                    init_k = rng.integers(-60, 61, size=cache_shape, dtype=np.int8)
+                    init_v = rng.integers(-60, 61, size=cache_shape, dtype=np.int8)
+                else:
+                    init_k = rng.normal(0.0, 0.5, size=cache_shape).astype(np.float16)
+                    init_v = rng.normal(0.0, 0.5, size=cache_shape).astype(np.float16)
+                dut_k_map.numpy_view(np_dtype, cache_shape)[:] = init_k
+                dut_v_map.numpy_view(np_dtype, cache_shape)[:] = init_v
+                ref_k = torch.from_numpy(init_k).to("cuda")
+                ref_v = torch.from_numpy(init_v).to("cuda")
+
+                dest_start = cache_capacity - 64
+                sel_idx_np, sel_cnt_np = _pick_sparse_blocks(rng, rows, dest_start, max_selected)
+                q = torch.randn((1, rows, nh * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+                k = torch.randn((1, rows, kvh * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+                v = torch.randn((1, rows, kvh * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+                sel_idx = torch.from_numpy(sel_idx_np).to("cuda")
+                sel_cnt = torch.from_numpy(sel_cnt_np).to("cuda")
+                seqlens = torch.tensor([dest_start + rows - 1], dtype=torch.int32, device="cuda")
+                ref_out = torch.empty_like(q)
+                dut_out = torch.empty_like(q)
+                for sess, pk_ptr, pv_ptr, out_t in (
+                    (ref_sess, ref_k.data_ptr(), ref_v.data_ptr(), ref_out),
+                    (dut_sess, dut_k_map.dev_ptr.value, dut_v_map.dev_ptr.value, dut_out),
+                ):
+                    b = sess.io_binding()
+                    b.bind_input("query", "cuda", 0, TensorProto.BFLOAT16, tuple(q.shape), q.data_ptr())
+                    b.bind_input("key", "cuda", 0, TensorProto.BFLOAT16, tuple(k.shape), k.data_ptr())
+                    b.bind_input("value", "cuda", 0, TensorProto.BFLOAT16, tuple(v.shape), v.data_ptr())
+                    b.bind_input("past_key", "cuda", 0, elem_type, cache_shape, pk_ptr)
+                    b.bind_input("past_value", "cuda", 0, elem_type, cache_shape, pv_ptr)
+                    b.bind_input("selected_indices", "cuda", 0, TensorProto.INT32, tuple(sel_idx.shape), sel_idx.data_ptr())
+                    b.bind_input("selected_counts", "cuda", 0, TensorProto.INT32, tuple(sel_cnt.shape), sel_cnt.data_ptr())
+                    b.bind_input("seqlens_k", "cuda", 0, TensorProto.INT32, (1,), seqlens.data_ptr())
+                    b.bind_output("output", "cuda", 0, TensorProto.BFLOAT16, tuple(out_t.shape), out_t.data_ptr())
+                    b.bind_output("present_key", "cuda", 0, elem_type, cache_shape, pk_ptr)
+                    b.bind_output("present_value", "cuda", 0, elem_type, cache_shape, pv_ptr)
+                    sess.run_with_iobinding(b)
+                torch.cuda.synchronize()
+                if label == "int8_prefill_tc_off":
+                    # Reference runs BF16-MMA DynamicSparseAttentionPrefillKernel while hot-cache decode routes to
+                    # FP32-accumulating FusedDynamicSparseAttentionKernel (~1 BF16 ULP difference, never OOB garbage).
+                    torch.testing.assert_close(dut_out.float(), ref_out.float(), atol=1e-2, rtol=1e-2)
+                else:
+                    self.assertTrue(
+                        torch.equal(ref_out.view(torch.uint16), dut_out.view(torch.uint16)),
+                        f"Fallback kernel physical-addressing mismatch for {label}",
+                    )
+                dut_k_map.close()
+                dut_v_map.close()
+
+    def test_captured_replay_ignores_poisoned_inactive_selector_rows(self):
+        # On CUDA graph replay with active_rows < S (`ep.cuda.decode_active_rows_ptr`), DsaKvHotResolveKernel must
+        # only scan rows [0, active_rows), ignoring poisoned inactive rows that would otherwise consume hot slots.
+        rng = np.random.default_rng(31415)
+        torch.manual_seed(31415)
+        cache_capacity = 32768
+        max_selected = 512
+        hot_tokens = 4160
+        rows = 8
+        active_count = 2
+        dest_start = 20000
+
+        model_bytes = _build_dsa_model(cache_capacity, max_selected, TensorProto.FLOAT16)
+        ref_sess = _create_session(model_bytes, {"ep.cuda.dsa_kv_hot_cache_tokens": "0"}, enable_cuda_graph=True)
+        dut_sess = _create_session(
+            model_bytes, {"ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens)}, enable_cuda_graph=True
+        )
+
+        cache_shape = (1, KV_HEADS, cache_capacity, HEAD_SIZE)
+        cache_nbytes = int(np.prod(cache_shape) * 2)
+        init_k = rng.normal(0.0, 0.5, size=cache_shape).astype(np.float16)
+        init_v = rng.normal(0.0, 0.5, size=cache_shape).astype(np.float16)
+        dut_k_map = MappedHostBuffer(self.cudart, cache_nbytes)
+        dut_v_map = MappedHostBuffer(self.cudart, cache_nbytes)
+        dut_k_map.numpy_view(np.float16, cache_shape)[:] = init_k
+        dut_v_map.numpy_view(np.float16, cache_shape)[:] = init_v
+        ref_k = torch.from_numpy(init_k).to("cuda")
+        ref_v = torch.from_numpy(init_v).to("cuda")
+
+        q = torch.randn((1, rows, NUM_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+        k = torch.randn((1, rows, KV_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+        v = torch.randn((1, rows, KV_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+        sel_idx = torch.zeros((rows, max_selected), dtype=torch.int32, device="cuda")
+        sel_cnt = torch.full((rows,), max_selected, dtype=torch.int32, device="cuda")
+        seqlens = torch.tensor([dest_start + rows - 1], dtype=torch.int32, device="cuda")
+        ref_out = torch.empty_like(q)
+        dut_out = torch.empty_like(q)
+        active_word = torch.tensor([rows], dtype=torch.int64, device="cuda")
+
+        ro = ort.RunOptions()
+        ro.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(active_word.data_ptr()))
+
+        b_ref = ref_sess.io_binding()
+        b_dut = dut_sess.io_binding()
+        for b, pk_ptr, pv_ptr, out_t in (
+            (b_ref, ref_k.data_ptr(), ref_v.data_ptr(), ref_out),
+            (b_dut, dut_k_map.dev_ptr.value, dut_v_map.dev_ptr.value, dut_out),
+        ):
+            b.bind_input("query", "cuda", 0, TensorProto.BFLOAT16, tuple(q.shape), q.data_ptr())
+            b.bind_input("key", "cuda", 0, TensorProto.BFLOAT16, tuple(k.shape), k.data_ptr())
+            b.bind_input("value", "cuda", 0, TensorProto.BFLOAT16, tuple(v.shape), v.data_ptr())
+            b.bind_input("past_key", "cuda", 0, TensorProto.FLOAT16, cache_shape, pk_ptr)
+            b.bind_input("past_value", "cuda", 0, TensorProto.FLOAT16, cache_shape, pv_ptr)
+            b.bind_input("selected_indices", "cuda", 0, TensorProto.INT32, tuple(sel_idx.shape), sel_idx.data_ptr())
+            b.bind_input("selected_counts", "cuda", 0, TensorProto.INT32, tuple(sel_cnt.shape), sel_cnt.data_ptr())
+            b.bind_input("seqlens_k", "cuda", 0, TensorProto.INT32, (1,), seqlens.data_ptr())
+            b.bind_output("output", "cuda", 0, TensorProto.BFLOAT16, tuple(out_t.shape), out_t.data_ptr())
+            b.bind_output("present_key", "cuda", 0, TensorProto.FLOAT16, cache_shape, pk_ptr)
+            b.bind_output("present_value", "cuda", 0, TensorProto.FLOAT16, cache_shape, pv_ptr)
+
+        # Warmup + capture with valid indices on all rows.
+        clean_idx_np, clean_cnt_np = _pick_sparse_blocks(rng, rows, dest_start, max_selected)
+        sel_idx.copy_(torch.from_numpy(clean_idx_np))
+        sel_cnt.copy_(torch.from_numpy(clean_cnt_np))
+        for _ in range(2):
+            ref_sess.run_with_iobinding(b_ref, ro)
+            dut_sess.run_with_iobinding(b_dut, ro)
+        torch.cuda.synchronize()
+
+        # Replay with active_rows=2 and poisoned inactive rows [2..7] containing 3,072 disjoint blocks (plus garbage).
+        active_word.fill_(active_count)
+        poisoned_idx = clean_idx_np.copy()
+        for r in range(active_count, rows):
+            poisoned_idx[r] = (r * max_selected + np.arange(max_selected, dtype=np.int32)) * 4
+        sel_idx.copy_(torch.from_numpy(poisoned_idx))
+        sel_cnt.fill_(max_selected)
+        seqlens.fill_(dest_start + 8 + rows - 1)
+        q.normal_()
+        k.normal_()
+        v.normal_()
+        ref_sess.run_with_iobinding(b_ref, ro)
+        dut_sess.run_with_iobinding(b_dut, ro)
+        torch.cuda.synchronize()
+        self.assertTrue(
+            torch.equal(
+                ref_out[:, :active_count, :].view(torch.uint16),
+                dut_out[:, :active_count, :].view(torch.uint16),
+            )
+        )
+        dut_k_map.close()
+        dut_v_map.close()
+
+    def test_concurrent_runs_share_hot_cache_safely(self):
+        import concurrent.futures
+
+        rng = np.random.default_rng(9001)
+        torch.manual_seed(9001)
+        cache_capacity = 8192
+        max_selected = 512
+        hot_tokens = 4160
+        cache_shape = (1, KV_HEADS, cache_capacity, HEAD_SIZE)
+        cache_nbytes = int(np.prod(cache_shape) * 2)
+
+        model_bytes = _build_dsa_model(cache_capacity, max_selected, TensorProto.FLOAT16)
+        ref_sess = _create_session(model_bytes, {"ep.cuda.dsa_kv_hot_cache_tokens": "0"})
+        dut_sess = _create_session(model_bytes, {"ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens)})
+
+        workers = []
+        for idx in range(2):
+            k_map = MappedHostBuffer(self.cudart, cache_nbytes)
+            v_map = MappedHostBuffer(self.cudart, cache_nbytes)
+            init_k = rng.normal(0.0, 0.5, size=cache_shape).astype(np.float16)
+            init_v = rng.normal(float(idx * 4 - 2), 0.25, size=cache_shape).astype(np.float16)
+            k_map.numpy_view(np.float16, cache_shape)[:] = init_k
+            v_map.numpy_view(np.float16, cache_shape)[:] = init_v
+            ref_k = torch.from_numpy(init_k).to("cuda")
+            ref_v = torch.from_numpy(init_v).to("cuda")
+            q = torch.randn((1, 4, NUM_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+            k = torch.randn((1, 4, KV_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+            v = torch.randn((1, 4, KV_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+            sel_idx = torch.from_numpy(np.tile(np.arange(max_selected, dtype=np.int32), (4, 1))).to("cuda")
+            sel_cnt = torch.full((4,), max_selected, dtype=torch.int32, device="cuda")
+            workers.append((k_map, v_map, ref_k, ref_v, q, k, v, sel_idx, sel_cnt))
+
+        seqlens_steps = [
+            torch.tensor([1024 + step * 8 + 3], dtype=torch.int32, device="cuda") for step in range(4)
+        ]
+        ref_outs = [[torch.empty_like(w[4]) for w in workers] for _ in range(4)]
+        dut_outs = [[torch.empty_like(w[4]) for w in workers] for _ in range(4)]
+        torch.cuda.synchronize()
+
+        def run_one(sess, pk_ptr, pv_ptr, q, k, v, sel_idx, sel_cnt, seqlens, out_t):
+            b = sess.io_binding()
+            b.bind_input("query", "cuda", 0, TensorProto.BFLOAT16, tuple(q.shape), q.data_ptr())
+            b.bind_input("key", "cuda", 0, TensorProto.BFLOAT16, tuple(k.shape), k.data_ptr())
+            b.bind_input("value", "cuda", 0, TensorProto.BFLOAT16, tuple(v.shape), v.data_ptr())
+            b.bind_input("past_key", "cuda", 0, TensorProto.FLOAT16, cache_shape, pk_ptr)
+            b.bind_input("past_value", "cuda", 0, TensorProto.FLOAT16, cache_shape, pv_ptr)
+            b.bind_input("selected_indices", "cuda", 0, TensorProto.INT32, tuple(sel_idx.shape), sel_idx.data_ptr())
+            b.bind_input("selected_counts", "cuda", 0, TensorProto.INT32, tuple(sel_cnt.shape), sel_cnt.data_ptr())
+            b.bind_input("seqlens_k", "cuda", 0, TensorProto.INT32, (1,), seqlens.data_ptr())
+            b.bind_output("output", "cuda", 0, TensorProto.BFLOAT16, tuple(out_t.shape), out_t.data_ptr())
+            b.bind_output("present_key", "cuda", 0, TensorProto.FLOAT16, cache_shape, pk_ptr)
+            b.bind_output("present_value", "cuda", 0, TensorProto.FLOAT16, cache_shape, pv_ptr)
+            sess.run_with_iobinding(b)
+
+        # Compute deterministic single-threaded references first.
+        for step in range(4):
+            for idx, w in enumerate(workers):
+                _, _, ref_k, ref_v, q, k, v, sel_idx, sel_cnt = w
+                run_one(
+                    ref_sess,
+                    ref_k.data_ptr(),
+                    ref_v.data_ptr(),
+                    q,
+                    k,
+                    v,
+                    sel_idx,
+                    sel_cnt,
+                    seqlens_steps[step],
+                    ref_outs[step][idx],
+                )
+        torch.cuda.synchronize()
+
+        # Run both workers concurrently on the same streaming session for 4 steps.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            for step in range(4):
+                futs = [
+                    pool.submit(
+                        run_one,
+                        dut_sess,
+                        w[0].dev_ptr.value,
+                        w[1].dev_ptr.value,
+                        w[4],
+                        w[5],
+                        w[6],
+                        w[7],
+                        w[8],
+                        seqlens_steps[step],
+                        dut_outs[step][idx],
+                    )
+                    for idx, w in enumerate(workers)
+                ]
+                for f in futs:
+                    f.result()
+                torch.cuda.synchronize()
+                for idx in range(2):
+                    self.assertTrue(
+                        torch.equal(ref_outs[step][idx].view(torch.uint16), dut_outs[step][idx].view(torch.uint16)),
+                        f"Concurrent run mismatch at step={step}, worker={idx}",
+                    )
+
+        for w in workers:
+            w[0].close()
+            w[1].close()
 
 
 if __name__ == "__main__":
