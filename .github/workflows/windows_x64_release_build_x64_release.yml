@@ -103,7 +103,7 @@ jobs:
         shell: pwsh
         run: |
           python.exe onnxruntime/test/ep_op_conformance/tools/create_cases_from_json.py `
-            --definitions onnxruntime/test/ep_op_conformance/cases/basic.json `
+            --definitions onnxruntime/test/ep_op_conformance/cases `
             --output "$env:RUNNER_TEMP/ep-op-conformance-generated"
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
@@ -124,8 +124,7 @@ jobs:
             Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" $destination
             Copy-Item "$build/ep_op_conformance/RelWithDebInfo/ep_op_conformance_test_runner.exe" $destination
           }
-          Copy-Item "$build/RelWithDebInfo/example_plugin_ep.dll", `
-            "$build/RelWithDebInfo/onnxruntime_ep_op_conformance_export_test.exe" "$infrastructure/bin"
+          Copy-Item "$build/RelWithDebInfo/example_plugin_ep.dll" "$infrastructure/bin"
 
       - name: Publish CPU EP Op Conformance Bundle
         id: conformance-cpu

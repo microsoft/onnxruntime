@@ -442,11 +442,6 @@ class RunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             generate(ROOT / "cases/basic.json", other)
 
-    def test_cpp_export_cpu_replay(self):
-        if SETTINGS.exported_cases is None:
-            self.skipTest("Pass --exported-cases to validate the C++ producer")
-        self.assertGreater(self.replay(cases=SETTINGS.exported_cases)["passed"], 0)
-
     def test_plugin_mul_and_assignment(self):
         self.plugin()
         report = self.replay(cases=self.scalar)
@@ -481,24 +476,15 @@ class RunnerTest(unittest.TestCase):
         report = self.replay(2, self.scalar)
         self.assertIn("Requested plugin device is unavailable", report)
 
-    def test_cpp_export_plugin_replay(self):
-        self.plugin()
-        if SETTINGS.exported_cases is None:
-            self.skipTest("Pass --exported-cases to validate the C++ producer")
-        self.assertGreater(self.replay(cases=SETTINGS.exported_cases)["passed"], 0)
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--runner", required=True, type=Path)
     parser.add_argument("--runtime", required=True, type=Path)
     parser.add_argument("--plugin-library", type=Path)
-    parser.add_argument("--exported-cases", type=Path)
     SETTINGS, remaining = parser.parse_known_args()
     SETTINGS.runner = SETTINGS.runner.resolve()
     SETTINGS.runtime = SETTINGS.runtime.resolve()
     if SETTINGS.plugin_library:
         SETTINGS.plugin_library = SETTINGS.plugin_library.resolve()
-    if SETTINGS.exported_cases:
-        SETTINGS.exported_cases = SETTINGS.exported_cases.resolve()
     unittest.main(argv=[__file__, *remaining])

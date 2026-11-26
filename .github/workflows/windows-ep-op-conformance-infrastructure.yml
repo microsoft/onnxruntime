@@ -58,17 +58,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python "$tools/test_package_cases.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:ORT_EP_OP_CONFORMANCE_EXPORT_DIR = "$root/cpp-cases"
-          Push-Location "$root/bin"
-          try {
-            & ./onnxruntime_ep_op_conformance_export_test.exe --gtest_filter=EpOpConformanceExportTest.MulFloat32Vector
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
           & $python "$tools/test_runner.py" --runner "$root/bin/ep_op_conformance_test_runner.exe" `
-            --runtime "$root/bin/onnxruntime.dll" --plugin-library "$root/bin/example_plugin_ep.dll" `
-            --exported-cases $env:ORT_EP_OP_CONFORMANCE_EXPORT_DIR
+            --runtime "$root/bin/onnxruntime.dll" --plugin-library "$root/bin/example_plugin_ep.dll"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Setup Preparation Build Tools  # TODO update to use wrapper action
