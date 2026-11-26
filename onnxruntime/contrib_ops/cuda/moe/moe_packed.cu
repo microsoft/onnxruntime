@@ -235,6 +235,190 @@ __global__ __launch_bounds__(kWarpsPerBlock * 32) void SigmoidBiasRoutingKernel(
   }
 }
 
+// Fused Sigmoid+Bias TopK (128 experts, rows <= 16, k <= 8) + BuildTiles<8> in a single CTA.
+// Uses only 4 slots/lane (vs 16 in generic SigmoidBiasRoutingKernel) and skips SMEM scan entirely at rows == 1.
+template <typename T>
+__global__ __launch_bounds__(512) void MoEPackedSigmoidBias128AndBuildTiles8Kernel(
+    const T* __restrict__ logits,
+    const float* __restrict__ bias,
+    float* __restrict__ topk_scales,
+    int* __restrict__ topk_indices,
+    int num_rows,
+    int k,
+    bool normalize,
+    float routed_scaling_factor,
+    float routing_epsilon,
+    int* __restrict__ sorted_routes,
+    MoEPackedTile* __restrict__ tiles,
+    int* __restrict__ d_num_tiles) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ int s_counts[128];
+  __shared__ int s_cursor[128];
+  __shared__ int s_warp_routes[4];
+  __shared__ int s_warp_tiles[4];
+  __shared__ int s_route_exp[128];
+
+  if (num_rows > 1 && tid < 128) {
+    s_counts[tid] = 0;
+  }
+  if (num_rows > 1) __syncthreads();
+
+  if (warp < num_rows) {
+    const int row = warp;
+    const T* row_logits = logits + static_cast<int64_t>(row) * 128;
+    uint32_t choices[4];
+    float probs[4];
+#pragma unroll
+    for (int slot = 0; slot < 4; ++slot) {
+      const int expert = lane + 32 * slot;
+      const float x = gguf_cuda::CudaTypeToFloat<T>(__ldg(row_logits + expert));
+      const float p = 1.0f / (1.0f + expf(-x));
+      const float sel = p + (bias ? __ldg(bias + expert) : 0.0f);
+      probs[slot] = p;
+      choices[slot] = FullScoreRank(sel);
+    }
+    int selected = 0;
+    float selected_weight = 0.0f;
+    float sum = 0.0f;
+    for (int rank = 0; rank < k; ++rank) {
+      uint32_t best = 0u;
+      int expert = 128;
+#pragma unroll
+      for (int slot = 0; slot < 4; ++slot) {
+        if (choices[slot] > best) {
+          best = choices[slot];
+          expert = lane + 32 * slot;
+        }
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const uint32_t other = __shfl_xor_sync(0xffffffffu, best, offset);
+        const int other_expert = __shfl_xor_sync(0xffffffffu, expert, offset);
+        if (other > best || (other == best && other_expert < expert)) {
+          best = other;
+          expert = other_expert;
+        }
+      }
+      float weight = 0.0f;
+      if ((expert & 31) == lane) {
+        const int slot = expert >> 5;
+        weight = probs[slot];
+        choices[slot] = 0u;
+      }
+      weight = __shfl_sync(0xffffffffu, weight, expert & 31);
+      sum += weight;
+      if (lane == rank) {
+        selected = expert;
+        selected_weight = weight;
+      }
+    }
+    if (lane < k) {
+      float weight;
+      if (routing_epsilon > 0.0f) {
+        const float denom = sum + routing_epsilon;
+        const float normalized = denom == 0.0f ? 0.0f : selected_weight / denom;
+        weight = (normalize ? normalized : selected_weight) * routed_scaling_factor;
+      } else {
+        const float inverse_sum = sum == 0.0f ? 0.0f : 1.0f / sum;
+        weight = (normalize ? (selected_weight * inverse_sum) : selected_weight) * routed_scaling_factor;
+      }
+      const int route = row * k + lane;
+      topk_indices[route] = selected;
+      topk_scales[route] = weight;
+      if (num_rows == 1) {
+        sorted_routes[lane] = lane;
+        MoEPackedTile t_out;
+        t_out.expert = selected;
+        t_out.start_route = lane;
+        t_out.count = 1;
+        t_out.pad = 0;
+        tiles[lane] = t_out;
+        if (lane == 0) *d_num_tiles = k;
+      } else {
+        s_route_exp[route] = selected;
+        atomicAdd(&s_counts[selected], 1);
+      }
+    }
+  }
+  if (num_rows == 1) return;
+  __syncthreads();
+
+  const int total_routes = num_rows * k;
+  const int c = (tid < 128) ? s_counts[tid] : 0;
+  const int n_tiles = (c + 7) >> 3;
+  if (warp < 4) {
+    int r_scan = c;
+    int t_scan = n_tiles;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int r_up = __shfl_up_sync(0xffffffffu, r_scan, offset);
+      const int t_up = __shfl_up_sync(0xffffffffu, t_scan, offset);
+      if (lane >= offset) {
+        r_scan += r_up;
+        t_scan += t_up;
+      }
+    }
+    if (lane == 31) {
+      s_warp_routes[warp] = r_scan;
+      s_warp_tiles[warp] = t_scan;
+    }
+  }
+  __syncthreads();
+
+  if (warp == 0 && lane < 4) {
+    int wr = s_warp_routes[lane];
+    int wt = s_warp_tiles[lane];
+#pragma unroll
+    for (int offset = 1; offset < 4; offset <<= 1) {
+      const int wr_up = __shfl_up_sync(0xFu, wr, offset);
+      const int wt_up = __shfl_up_sync(0xFu, wt, offset);
+      if (lane >= offset) {
+        wr += wr_up;
+        wt += wt_up;
+      }
+    }
+    s_warp_routes[lane] = wr;
+    s_warp_tiles[lane] = wt;
+    if (lane == 3) *d_num_tiles = wt;
+  }
+  __syncthreads();
+
+  if (warp < 4) {
+    int r_scan = c;
+    int t_scan = n_tiles;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int r_up = __shfl_up_sync(0xffffffffu, r_scan, offset);
+      const int t_up = __shfl_up_sync(0xffffffffu, t_scan, offset);
+      if (lane >= offset) {
+        r_scan += r_up;
+        t_scan += t_up;
+      }
+    }
+    const int r_base = ((warp > 0) ? s_warp_routes[warp - 1] : 0) + r_scan - c;
+    const int t_base = ((warp > 0) ? s_warp_tiles[warp - 1] : 0) + t_scan - n_tiles;
+    s_cursor[tid] = r_base;
+    for (int ti = 0; ti < n_tiles; ++ti) {
+      MoEPackedTile t_out;
+      t_out.expert = tid;
+      t_out.start_route = r_base + ti * 8;
+      t_out.count = min(8, c - ti * 8);
+      t_out.pad = 0;
+      tiles[t_base + ti] = t_out;
+    }
+  }
+  __syncthreads();
+
+  if (tid < total_routes) {
+    const int e = s_route_exp[tid];
+    const int dst = atomicAdd(&s_cursor[e], 1);
+    sorted_routes[dst] = tid;
+  }
+}
+
 template <typename T>
 cudaError_t DispatchSigmoidBiasRouting(const T* logits, const float* bias, int* indices, float* weights,
                                        int rows, int experts, int k, bool normalize,
@@ -1141,7 +1325,8 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
       }
     }
   } else if constexpr ((kGateUpType == kGgmlTypeIQ3_XXS || kGateUpType == kGgmlTypeIQ2_S ||
-                        kGateUpType == kGgmlTypeIQ4_XS || kGateUpType == kGgmlTypeQ4_K)) {
+                        kGateUpType == kGgmlTypeIQ4_XS || kGateUpType == kGgmlTypeQ4_K ||
+                        kGateUpType == kGgmlTypeQ5_K)) {
     if ((p.hidden_size & 127) == 0 &&
         (reinterpret_cast<uintptr_t>(exp_gate_base) & 1u) == 0 &&
         (reinterpret_cast<uintptr_t>(exp_up_base) & 1u) == 0 &&
@@ -1255,6 +1440,56 @@ __global__ __launch_bounds__(KW * 32) void MoEPackedFc1DecodeWarpKSplitKernel(
                     g_vals[j + 4] = gd * static_cast<float>((gq1 >> (8 * j + shift)) & 0xFu) - gm;
                     u_vals[j] = ud * static_cast<float>((uq0 >> (8 * j + shift)) & 0xFu) - um;
                     u_vals[j + 4] = ud * static_cast<float>((uq1 >> (8 * j + shift)) & 0xFu) - um;
+                  }
+                  const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(g_vals);
+                  const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(u_vals);
+                  gguf_cuda::MmaBf16(acc[m], e_vec.x, o_vec.x, e_vec.y, o_vec.y,
+                                     b_vecs[qp * 2 + s].x, b_vecs[qp * 2 + s].y);
+                  gguf_cuda::MmaBf16(acc[m], e_vec.z, o_vec.z, e_vec.w, o_vec.w,
+                                     b_vecs[qp * 2 + s].z, b_vecs[qp * 2 + s].w);
+                }
+              }
+            } else if constexpr (kGateUpType == kGgmlTypeQ5_K) {
+              const uint8_t* g_blk = gate_ptrs[m] + static_cast<int64_t>(sb256) * 176;
+              const uint8_t* u_blk = up_ptrs[m] + static_cast<int64_t>(sb256) * 176;
+              const float dg_all = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(g_blk)));
+              const float dg_min = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(g_blk + 2)));
+              const float du_all = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(u_blk)));
+              const float du_min = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(u_blk + 2)));
+              const int off = t * 8;
+              const uint32_t gqh0 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 16 + off);
+              const uint32_t gqh1 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 20 + off);
+              const uint32_t uqh0 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 16 + off);
+              const uint32_t uqh1 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 20 + off);
+#pragma unroll
+              for (int qp = 0; qp < 2; ++qp) {
+                const int ib0 = ip * 4 + qp * 2;
+                const uint32_t gql0 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 48 + (ib0 >> 1) * 32 + off);
+                const uint32_t gql1 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 52 + (ib0 >> 1) * 32 + off);
+                const uint32_t uql0 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 48 + (ib0 >> 1) * 32 + off);
+                const uint32_t uql1 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 52 + (ib0 >> 1) * 32 + off);
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                  const int ib = ib0 + s;
+                  uint8_t g_sc, g_mn, u_sc, u_mn;
+                  gguf_cuda::GetScaleMinK4Dev(ib, g_blk + 4, g_sc, g_mn);
+                  gguf_cuda::GetScaleMinK4Dev(ib, u_blk + 4, u_sc, u_mn);
+                  const float gd = dg_all * static_cast<float>(g_sc);
+                  const float gm = dg_min * static_cast<float>(g_mn);
+                  const float ud = du_all * static_cast<float>(u_sc);
+                  const float um = du_min * static_cast<float>(u_mn);
+                  const int shift = s * 4;
+                  float g_vals[8], u_vals[8];
+#pragma unroll
+                  for (int j = 0; j < 4; ++j) {
+                    const uint32_t gq0 = ((gql0 >> (8 * j + shift)) & 0xFu) | (((gqh0 >> (8 * j + ib)) & 1u) << 4);
+                    const uint32_t gq1 = ((gql1 >> (8 * j + shift)) & 0xFu) | (((gqh1 >> (8 * j + ib)) & 1u) << 4);
+                    const uint32_t uq0 = ((uql0 >> (8 * j + shift)) & 0xFu) | (((uqh0 >> (8 * j + ib)) & 1u) << 4);
+                    const uint32_t uq1 = ((uql1 >> (8 * j + shift)) & 0xFu) | (((uqh1 >> (8 * j + ib)) & 1u) << 4);
+                    g_vals[j] = gd * static_cast<float>(gq0) - gm;
+                    g_vals[j + 4] = gd * static_cast<float>(gq1) - gm;
+                    u_vals[j] = ud * static_cast<float>(uq0) - um;
+                    u_vals[j + 4] = ud * static_cast<float>(uq1) - um;
                   }
                   const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(g_vals);
                   const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(u_vals);
@@ -1725,7 +1960,7 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc1S
           }
         }
       } else if constexpr (kGateUpType == kGgmlTypeIQ3_XXS || kGateUpType == kGgmlTypeIQ4_XS ||
-                           kGateUpType == kGgmlTypeIQ2_S) {
+                           kGateUpType == kGgmlTypeIQ2_S || kGateUpType == kGgmlTypeQ5_K) {
         if (can_fast_128) {
           const int num_halves = actual_chunk_k >> 7;
           const int half_base = k_base >> 7;
@@ -1795,6 +2030,61 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc1S
                     const uint4 b_vec = s_x_u4[(st * 8 + g) * kRowStrideU4 + sb_local * 4 + t];
                     gguf_cuda::MmaBf16(acc[st], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
                     gguf_cuda::MmaBf16(acc[st], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+                  }
+                }
+              }
+            } else if constexpr (kGateUpType == kGgmlTypeQ5_K) {
+              const uint8_t* g_blk = gate_row_ptr + static_cast<int64_t>(sb256) * 176;
+              const uint8_t* u_blk = up_row_ptr + static_cast<int64_t>(sb256) * 176;
+              const float dg_all = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(g_blk)));
+              const float dg_min = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(g_blk + 2)));
+              const float du_all = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(u_blk)));
+              const float du_min = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(u_blk + 2)));
+              const int off = t * 8;
+              const uint32_t gqh0 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 16 + off);
+              const uint32_t gqh1 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 20 + off);
+              const uint32_t uqh0 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 16 + off);
+              const uint32_t uqh1 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 20 + off);
+#pragma unroll
+              for (int qp = 0; qp < 2; ++qp) {
+                const int ib0 = ip * 4 + qp * 2;
+                const uint32_t gql0 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 48 + (ib0 >> 1) * 32 + off);
+                const uint32_t gql1 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 52 + (ib0 >> 1) * 32 + off);
+                const uint32_t uql0 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 48 + (ib0 >> 1) * 32 + off);
+                const uint32_t uql1 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 52 + (ib0 >> 1) * 32 + off);
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                  const int ib = ib0 + s;
+                  uint8_t g_sc, g_mn, u_sc, u_mn;
+                  gguf_cuda::GetScaleMinK4Dev(ib, g_blk + 4, g_sc, g_mn);
+                  gguf_cuda::GetScaleMinK4Dev(ib, u_blk + 4, u_sc, u_mn);
+                  const float gd = dg_all * static_cast<float>(g_sc);
+                  const float gm = dg_min * static_cast<float>(g_mn);
+                  const float ud = du_all * static_cast<float>(u_sc);
+                  const float um = du_min * static_cast<float>(u_mn);
+                  const int shift = s * 4;
+                  float g_vals[8], u_vals[8];
+#pragma unroll
+                  for (int j = 0; j < 4; ++j) {
+                    const uint32_t gq0 = ((gql0 >> (8 * j + shift)) & 0xFu) | (((gqh0 >> (8 * j + ib)) & 1u) << 4);
+                    const uint32_t gq1 = ((gql1 >> (8 * j + shift)) & 0xFu) | (((gqh1 >> (8 * j + ib)) & 1u) << 4);
+                    const uint32_t uq0 = ((uql0 >> (8 * j + shift)) & 0xFu) | (((uqh0 >> (8 * j + ib)) & 1u) << 4);
+                    const uint32_t uq1 = ((uql1 >> (8 * j + shift)) & 0xFu) | (((uqh1 >> (8 * j + ib)) & 1u) << 4);
+                    g_vals[j] = gd * static_cast<float>(gq0) - gm;
+                    g_vals[j + 4] = gd * static_cast<float>(gq1) - gm;
+                    u_vals[j] = ud * static_cast<float>(uq0) - um;
+                    u_vals[j + 4] = ud * static_cast<float>(uq1) - um;
+                  }
+                  const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(g_vals);
+                  const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(u_vals);
+                  const int sb_local = half_local * 4 + qp * 2 + s;
+#pragma unroll
+                  for (int st = 0; st < kMaxSubTiles; ++st) {
+                    if (st < num_subtiles) {
+                      const uint4 b_vec = s_x_u4[(st * 8 + g) * kRowStrideU4 + sb_local * 4 + t];
+                      gguf_cuda::MmaBf16(acc[st], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+                      gguf_cuda::MmaBf16(acc[st], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+                    }
                   }
                 }
               }
@@ -1901,10 +2191,8 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc1S
             if (m < count) {
               const float g_raw = (h == 0) ? acc[st][0] : acc[st][1];
               const float u_raw = (h == 0) ? acc[st][2] : acc[st][3];
-              const float g_val = __bfloat162float(__float2bfloat16_rn(g_raw));
-              const float u_val = __bfloat162float(__float2bfloat16_rn(u_raw));
-              const float activation = u_val * (g_val / (1.0f + expf(-g_val)));
-              s_out[m * 64 + col_local] = __float2bfloat16_rn(activation);
+              s_out[m * 64 + col_local] =
+                  EvalMoEPackedFc1Activation<__nv_bfloat16>(g_raw, u_raw, expert, p);
             }
           }
         }
@@ -2308,6 +2596,7 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc2B
                                ((reinterpret_cast<uintptr_t>(fc2_out) & 15u) == 0);
     if (coalesced_out) {
       __syncthreads();
+      const float down_sc = p.down_scales ? __ldg(p.down_scales + expert) : 1.0f;
       __nv_bfloat162* s_out_bf2 = reinterpret_cast<__nv_bfloat162*>(s_act_u4);
       const int pair_local = warp * 8 + g;
 #pragma unroll
@@ -2317,8 +2606,8 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc2B
           for (int h = 0; h < 2; ++h) {
             const int m = st * 8 + 2 * t + h;
             if (m < count) {
-              const float v_lo = (h == 0) ? acc[st][0] : acc[st][1];
-              const float v_hi = (h == 0) ? acc[st][2] : acc[st][3];
+              const float v_lo = ((h == 0) ? acc[st][0] : acc[st][1]) * down_sc;
+              const float v_hi = ((h == 0) ? acc[st][2] : acc[st][3]) * down_sc;
               s_out_bf2[m * 64 + pair_local] = __floats2bfloat162_rn(v_lo, v_hi);
             }
           }
@@ -3220,7 +3509,8 @@ size_t AlignUpWorkspace(size_t count, size_t element_bytes = 1) {
   return bytes;
 }
 
-void LaunchMoEPackedFc1DecodeBf16TcDispatch(
+template <int KW>
+void LaunchMoEPackedFc1DecodeBf16TcDispatchImpl(
     cudaStream_t stream,
     dim3 grid,
     const __nv_bfloat16* input,
@@ -3234,7 +3524,6 @@ void LaunchMoEPackedFc1DecodeBf16TcDispatch(
     const uint8_t* const* uva_gate_ptrs = nullptr,
     const uint8_t* const* uva_up_ptrs = nullptr) {
   using namespace onnxruntime::contrib::gguf_quant;
-  constexpr int KW = 8;
   constexpr int MT = 1;
   constexpr unsigned int kBlock = KW * 32;
   if (params.gate_type == params.up_type) {
@@ -3309,6 +3598,30 @@ void LaunchMoEPackedFc1DecodeBf16TcDispatch(
   }
   MoEPackedFc1DecodeWarpKSplitKernel<KW, MT, -1><<<grid, kBlock, 0, stream>>>(
       input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out, uva_gate_ptrs, uva_up_ptrs);
+}
+
+void LaunchMoEPackedFc1DecodeBf16TcDispatch(
+    cudaStream_t stream,
+    dim3 grid,
+    const __nv_bfloat16* input,
+    const uint8_t* gate_weights,
+    const uint8_t* up_weights,
+    const int* sorted_routes,
+    const MoEPackedTile* tiles,
+    const int* d_num_tiles,
+    const MoEPackedParams& params,
+    __nv_bfloat16* fc1_out,
+    const uint8_t* const* uva_gate_ptrs = nullptr,
+    const uint8_t* const* uva_up_ptrs = nullptr) {
+  if ((params.hidden_size % 384) == 0 && (params.hidden_size % 512) != 0) {
+    LaunchMoEPackedFc1DecodeBf16TcDispatchImpl<6>(
+        stream, grid, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out,
+        uva_gate_ptrs, uva_up_ptrs);
+  } else {
+    LaunchMoEPackedFc1DecodeBf16TcDispatchImpl<8>(
+        stream, grid, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out,
+        uva_gate_ptrs, uva_up_ptrs);
+  }
 }
 
 template <int KW, int MT, int kDownType>
@@ -4261,6 +4574,8 @@ Status DispatchMoEPackedCuda(
   ws_ptr += AlignUpWorkspace(SafeInt<size_t>(total_routes) * params.inter_size, sizeof(CudaT));
 
   CudaT* fc2_out = reinterpret_cast<CudaT*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(SafeInt<size_t>(total_routes) * params.hidden_size, sizeof(CudaT));
+  void* q_act_ws = ws_ptr;
 
   static const bool use_allgpu_fused_topk =
       ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_ALLGPU_FUSED_TOPK", 1) != 0;
@@ -4275,7 +4590,28 @@ Status DispatchMoEPackedCuda(
       params.num_experts == 512 && !use_prefill_tiles && !use_relu_iq2_prefill_64 &&
       params.num_rows <= 16 && params.k <= kMoEPackedMaxK && total_routes <= kMoEPackedMaxDecodeRoutes;
 
-  if (can_fuse_topk_tiles) {
+  const bool can_fuse_sigmoid128_tiles =
+      use_allgpu_fused_topk && params.expert_to_slot == nullptr && params.physical_slots <= 0 &&
+      params.sigmoid_routing && !params.router_weights &&
+      params.num_experts == 128 && !use_prefill_tiles && !use_relu_iq2_prefill_64 &&
+      params.num_rows <= 16 && params.k <= 8 && total_routes <= 128;
+
+  if (can_fuse_sigmoid128_tiles) {
+    if (params.router_is_float) {
+      MoEPackedSigmoidBias128AndBuildTiles8Kernel<float><<<1, 512, 0, stream>>>(
+          static_cast<const float*>(router_probs), params.router_bias, topk_scales, topk_indices,
+          params.num_rows, params.k, params.normalize_routing_weights,
+          params.routed_scaling_factor, params.routing_epsilon,
+          sorted_routes, tiles, d_num_tiles);
+    } else {
+      MoEPackedSigmoidBias128AndBuildTiles8Kernel<CudaT><<<1, 512, 0, stream>>>(
+          static_cast<const CudaT*>(router_probs), params.router_bias, topk_scales, topk_indices,
+          params.num_rows, params.k, params.normalize_routing_weights,
+          params.routed_scaling_factor, params.routing_epsilon,
+          sorted_routes, tiles, d_num_tiles);
+    }
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+  } else if (can_fuse_topk_tiles) {
     static onnxruntime::cuda::CudaPerDeviceFlag sm90_fused_topk;
     const bool use_pdl = sm90_fused_topk.Get([](int device) {
       return onnxruntime::cuda::DeviceRunsSm90Kernels(
@@ -4440,45 +4776,107 @@ Status DispatchMoEPackedCuda(
           ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
         }
       } else {
-        // 3. Tensor-Core FC1 (64 inter_size channels/CTA in prefill, Pipe or 8-ch Warp-K-Split in decode)
+        // 3. Tensor-Core FC1 (native SM120a mxf4nvf4 or 64-ch BF16 TC in prefill, Pipe or 8-ch Warp-K-Split in decode)
         if (use_general_prefill_64) {
-          const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 63) / 64),
-                              static_cast<unsigned int>(launch_tiles));
-          LaunchMoEPackedFc1Bf16TcDispatch<8>(
-              stream, fc1_grid, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+          bool ran_sm120 = false;
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+          if (params.gate_type == gguf_quant::kGgmlTypeNVFP4 && params.up_type == gguf_quant::kGgmlTypeNVFP4) {
+            ran_sm120 = LaunchMoEPackedFc1Mxf4Sm120(
+                stream, 8, launch_tiles, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params,
+                q_act_ws, fc1_out);
+          }
+#endif
+          if (!ran_sm120) {
+            const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 63) / 64),
+                                static_cast<unsigned int>(launch_tiles));
+            LaunchMoEPackedFc1Bf16TcDispatch<8>(
+                stream, fc1_grid, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+          }
         } else if (use_prefill_tiles) {
-          const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 63) / 64),
-                              static_cast<unsigned int>(launch_tiles));
-          LaunchMoEPackedFc1Bf16TcDispatch<4>(
-              stream, fc1_grid, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
-        } else if (!use_allgpu_pipe ||
-                   !LaunchMoEPackedFc1Pipe(stream, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles,
-                                           params, fc1_out)) {
-          const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8),
-                              static_cast<unsigned int>(launch_tiles));
-          LaunchMoEPackedFc1DecodeBf16TcDispatch(
-              stream, fc1_grid, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+          bool ran_sm120 = false;
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+          if (params.gate_type == gguf_quant::kGgmlTypeNVFP4 && params.up_type == gguf_quant::kGgmlTypeNVFP4) {
+            ran_sm120 = LaunchMoEPackedFc1Mxf4Sm120(
+                stream, 4, launch_tiles, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params,
+                q_act_ws, fc1_out);
+          }
+#endif
+          if (!ran_sm120) {
+            const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 63) / 64),
+                                static_cast<unsigned int>(launch_tiles));
+            LaunchMoEPackedFc1Bf16TcDispatch<4>(
+                stream, fc1_grid, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+          }
+        } else {
+          bool ran_pipe = false;
+          if (use_allgpu_pipe) {
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+            ran_pipe = LaunchMoEPackedFc1PipeNvfp4Sm120(
+                stream, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+#endif
+            if (!ran_pipe) {
+              ran_pipe = LaunchMoEPackedFc1Pipe(
+                  stream, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+            }
+          }
+          if (!ran_pipe) {
+            const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8),
+                                static_cast<unsigned int>(launch_tiles));
+            LaunchMoEPackedFc1DecodeBf16TcDispatch(
+                stream, fc1_grid, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+          }
         }
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-        // 4. Tensor-Core FC2 (128 hidden_size channels/CTA in prefill, Pipe or 16-ch Warp-K-Split in decode)
+        // 4. Tensor-Core FC2 (native SM120a mxf4nvf4 or 128-ch BF16 TC in prefill, Pipe or 16-ch Warp-K-Split in decode)
         if (use_general_prefill_64) {
-          const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 127) / 128),
-                              static_cast<unsigned int>(launch_tiles));
-          LaunchMoEPackedFc2Bf16TcDispatch<8>(
-              stream, fc2_grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          bool ran_sm120 = false;
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+          if (params.down_type == gguf_quant::kGgmlTypeNVFP4) {
+            ran_sm120 = LaunchMoEPackedFc2Mxf4Sm120(
+                stream, 8, launch_tiles, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params,
+                q_act_ws, fc2_out);
+          }
+#endif
+          if (!ran_sm120) {
+            const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 127) / 128),
+                                static_cast<unsigned int>(launch_tiles));
+            LaunchMoEPackedFc2Bf16TcDispatch<8>(
+                stream, fc2_grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          }
         } else if (use_prefill_tiles) {
-          const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 127) / 128),
-                              static_cast<unsigned int>(launch_tiles));
-          LaunchMoEPackedFc2Bf16TcDispatch<4>(
-              stream, fc2_grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
-        } else if (!use_allgpu_pipe ||
-                   !LaunchMoEPackedFc2Pipe(stream, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params,
-                                           fc2_out)) {
-          const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 15) / 16),
-                              static_cast<unsigned int>(launch_tiles));
-          LaunchMoEPackedFc2DecodeBf16TcDispatch(
-              stream, fc2_grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          bool ran_sm120 = false;
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+          if (params.down_type == gguf_quant::kGgmlTypeNVFP4) {
+            ran_sm120 = LaunchMoEPackedFc2Mxf4Sm120(
+                stream, 4, launch_tiles, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params,
+                q_act_ws, fc2_out);
+          }
+#endif
+          if (!ran_sm120) {
+            const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 127) / 128),
+                                static_cast<unsigned int>(launch_tiles));
+            LaunchMoEPackedFc2Bf16TcDispatch<4>(
+                stream, fc2_grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          }
+        } else {
+          bool ran_pipe = false;
+          if (use_allgpu_pipe) {
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+            ran_pipe = LaunchMoEPackedFc2PipeNvfp4Sm120(
+                stream, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+#endif
+            if (!ran_pipe) {
+              ran_pipe = LaunchMoEPackedFc2Pipe(
+                  stream, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+            }
+          }
+          if (!ran_pipe) {
+            const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 15) / 16),
+                                static_cast<unsigned int>(launch_tiles));
+            LaunchMoEPackedFc2DecodeBf16TcDispatch(
+                stream, fc2_grid, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+          }
         }
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
       }
@@ -6144,6 +6542,20 @@ Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_byt
                         add_buffer(SafeInt<size_t>(total_routes) * params.inter_size, elem_bytes) &&
                         add_buffer(SafeInt<size_t>(total_routes) * params.hidden_size, elem_bytes),
                     "MoEPacked workspace byte size exceeds the supported address range");
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+  if (total_routes > 128 &&
+      ((params.gate_type == gguf_quant::kGgmlTypeNVFP4 && params.up_type == gguf_quant::kGgmlTypeNVFP4) ||
+       params.down_type == gguf_quant::kGgmlTypeNVFP4)) {
+    const size_t fc1_q = AlignUpWorkspace(SafeInt<size_t>(params.num_rows) * ((params.hidden_size + 1) / 2), 1) +
+                         AlignUpWorkspace(SafeInt<size_t>(params.num_rows) * ((params.hidden_size + 15) / 16), 1) +
+                         AlignUpWorkspace(params.num_rows, sizeof(float));
+    const size_t fc2_q = AlignUpWorkspace(SafeInt<size_t>(total_routes) * ((params.inter_size + 1) / 2), 1) +
+                         AlignUpWorkspace(SafeInt<size_t>(total_routes) * ((params.inter_size + 15) / 16), 1) +
+                         AlignUpWorkspace(total_routes, sizeof(float));
+    ORT_RETURN_IF_NOT(add_buffer(std::max(fc1_q, fc2_q), 1),
+                      "MoEPacked SM120 NVFP4 workspace byte size exceeds the supported address range");
+  }
+#endif
   workspace_bytes = bytes;
   return Status::OK();
 }

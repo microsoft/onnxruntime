@@ -581,6 +581,79 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcWarpKSplitKernel(
   }
 }
 
+// High-occupancy 1-row-per-CTA BF16 GEMV for few-row projections (e.g., 128-expert router [N<=256, K], M<=8).
+// Reads each weight row ONCE across all M<=8 tokens using vectorized uint4 loads on N CTAs (128 CTAs vs 8 CTAs!).
+template <typename OutT>
+__global__ __launch_bounds__(256) void MatMulPackedBf16FewRowGemvKernel(
+    const __nv_bfloat16* __restrict__ a,
+    MatMulPackedParams p,
+    OutT* __restrict__ y,
+    int m_rt) {
+  const int col = static_cast<int>(blockIdx.x);
+  if (col >= p.n) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const __nv_bfloat16* w_row = reinterpret_cast<const __nv_bfloat16*>(
+      p.b_data + static_cast<int64_t>(col) * p.row_bytes);
+  const int k_u4 = p.k >> 3;
+  const bool w_aligned = ((reinterpret_cast<uintptr_t>(w_row) & 15u) == 0);
+  const bool a_aligned = ((reinterpret_cast<uintptr_t>(a) & 15u) == 0) && ((p.k & 7) == 0);
+
+  float acc[8] = {};
+  for (int i = tid; i < k_u4; i += 256) {
+    const int k_off = i << 3;
+    const uint4 w_u4 = w_aligned ? __ldg(reinterpret_cast<const uint4*>(w_row + k_off))
+                                 : gguf_cuda::LoadU4Dev(w_row + k_off);
+    const __nv_bfloat162 wb0 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.x);
+    const __nv_bfloat162 wb1 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.y);
+    const __nv_bfloat162 wb2 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.z);
+    const __nv_bfloat162 wb3 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.w);
+    const float w0 = __bfloat162float(wb0.x), w1 = __bfloat162float(wb0.y);
+    const float w2 = __bfloat162float(wb1.x), w3 = __bfloat162float(wb1.y);
+    const float w4 = __bfloat162float(wb2.x), w5 = __bfloat162float(wb2.y);
+    const float w6 = __bfloat162float(wb3.x), w7 = __bfloat162float(wb3.y);
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      if (t >= m_rt) break;
+      const __nv_bfloat16* ap = a + static_cast<int64_t>(t) * p.k + k_off;
+      const uint4 a_u4 = a_aligned ? __ldg(reinterpret_cast<const uint4*>(ap))
+                                   : gguf_cuda::LoadU4Dev(ap);
+      const __nv_bfloat162 ab0 = *reinterpret_cast<const __nv_bfloat162*>(&a_u4.x);
+      const __nv_bfloat162 ab1 = *reinterpret_cast<const __nv_bfloat162*>(&a_u4.y);
+      const __nv_bfloat162 ab2 = *reinterpret_cast<const __nv_bfloat162*>(&a_u4.z);
+      const __nv_bfloat162 ab3 = *reinterpret_cast<const __nv_bfloat162*>(&a_u4.w);
+      acc[t] += w0 * __bfloat162float(ab0.x) + w1 * __bfloat162float(ab0.y) +
+                w2 * __bfloat162float(ab1.x) + w3 * __bfloat162float(ab1.y) +
+                w4 * __bfloat162float(ab2.x) + w5 * __bfloat162float(ab2.y) +
+                w6 * __bfloat162float(ab3.x) + w7 * __bfloat162float(ab3.y);
+    }
+  }
+
+  __shared__ float s_sum[8][8];  // [tok][warp]
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    if (t >= m_rt) break;
+    float v = acc[t];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0) s_sum[t][warp] = v;
+  }
+  __syncthreads();
+
+  if (tid < m_rt) {
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += s_sum[tid][w];
+    y[static_cast<int64_t>(tid) * p.n + col] =
+        FinalizeMatMulPackedScalar<__nv_bfloat16, OutT>(
+            tot, p.global_scale, p.activation_type, p.softcap);
+  }
+}
+
 template <typename CudaT, int M_FIXED, int NR, int KW, int kCompileType, typename OutT = CudaT>
 __global__ __launch_bounds__(256) void MatMulPackedGemvKernel(
     const CudaT* __restrict__ a,
@@ -1518,6 +1591,11 @@ Status DispatchMatMulPackedCuda(
             LaunchMatMulPackedBf16ContiguousK<16, 1, 64, OutT>(stream, a, params, y, m_int);
           }
         }
+        return CUDA_CALL(cudaGetLastError());
+      }
+      if (params.ggml_type == kGgmlTypeBF16 && params.n <= 256 && (params.k & 7) == 0 && m_int <= 8) {
+        MatMulPackedBf16FewRowGemvKernel<OutT><<<static_cast<unsigned int>(params.n), 256, 0, stream>>>(
+            a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
       }
       if ((params.n >= kMatMulPackedBf16TcMinN || !params.allow_unrounded_gemv) &&

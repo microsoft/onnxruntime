@@ -548,7 +548,332 @@ __global__ __launch_bounds__(256) void InklingLoopGateNormKernel(
   }
 }
 
-// Decode fast path for InklingLoopControl (num_tokens <= 8, hidden_size == 2304, rank == 64):
+// High-occupancy K-split decode fast path for InklingLoopControl (num_tokens <= 8, hidden_size == 2304, rank == 64).
+// Fuses DualRmsNorm inline and reads w_down [4608, 64] ONCE across all num_tokens <= 8.
+// Grid: (8, 18) = 144 CTAs (8 col-blocks of 8 cols x 18 K-splits of 256 K-elements = 4608), Block: 256 (8 warps).
+// Writes deterministic FP32 partials [num_tokens, 18, 64] into partial_out (inside scratch_gf).
+template <int kMaxToks>
+__global__ __launch_bounds__(256) void InklingLoopDownKsplitDecodeKernel(
+    const __nv_bfloat16* __restrict__ cur,
+    const __nv_bfloat16* __restrict__ msg,
+    const __nv_bfloat16* __restrict__ w_down,
+    float* __restrict__ partial_out,
+    int num_tokens,
+    float eps) {
+  constexpr int D = 2304;
+  constexpr int kSplits = 18;
+  const int c8 = static_cast<int>(blockIdx.x) << 3;  // 0..56
+  const int split = static_cast<int>(blockIdx.y);    // 0..17
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const bool is_msg = (split >= 9);
+  const __nv_bfloat16* src_base = is_msg ? msg : cur;
+  const int k_local = (split - (is_msg ? 9 : 0)) * 256 + tid;  // 0..2303
+  const int k_global = split * 256 + tid;                       // 0..4607
+
+  __shared__ float s_sq[8];
+  __shared__ float s_rstd[kMaxToks];
+  __shared__ float s_sum[8][8];
+
+  // 1. Inline RMSNorm denominator for this CTA's half (cur or msg) from L2.
+  const bool src_aligned = (reinterpret_cast<uintptr_t>(src_base) & 15u) == 0;
+#pragma unroll
+  for (int t = 0; t < kMaxToks; ++t) {
+    if (t >= num_tokens) break;
+    const __nv_bfloat16* row = src_base + static_cast<int64_t>(t) * D;
+    float sq = 0.0f;
+    for (int i = tid; i < D / 8; i += 256) {
+      const __nv_bfloat16* p = row + (i << 3);
+      const uint4 u4 = src_aligned ? __ldg(reinterpret_cast<const uint4*>(p)) : gguf_cuda::LoadU4Dev(p);
+      const uint32_t words[4] = {u4.x, u4.y, u4.z, u4.w};
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&words[w]);
+        const float v0 = __bfloat162float(b2.x);
+        const float v1 = __bfloat162float(b2.y);
+        sq += v0 * v0 + v1 * v1;
+      }
+    }
+    sq = WarpReduceSum(sq);
+    if (lane == 0) s_sq[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+      float tot = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) tot += s_sq[w];
+      s_rstd[t] = rsqrtf(tot * (1.0f / static_cast<float>(D)) + eps);
+    }
+    __syncthreads();
+  }
+
+  // 2. Load this thread's 8 weights from w_down[k_global, c8..c8+7] ONCE and reuse across all tokens.
+  const uint4 w_u4 = gguf_cuda::LoadU4Dev(w_down + static_cast<int64_t>(k_global) * 64 + c8);
+  const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.x);
+  const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.y);
+  const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.z);
+  const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.w);
+  const float wv[8] = {
+      __bfloat162float(b0.x), __bfloat162float(b0.y),
+      __bfloat162float(b1.x), __bfloat162float(b1.y),
+      __bfloat162float(b2.x), __bfloat162float(b2.y),
+      __bfloat162float(b3.x), __bfloat162float(b3.y),
+  };
+
+#pragma unroll
+  for (int t = 0; t < kMaxToks; ++t) {
+    if (t >= num_tokens) break;
+    const float xv = RoundBf16(__bfloat162float(__ldg(src_base + static_cast<int64_t>(t) * D + k_local)) * s_rstd[t]);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float v = WarpReduceSum(xv * wv[j]);
+      if (lane == 0) s_sum[warp][j] = v;
+    }
+    __syncthreads();
+    if (tid < 8) {
+      float tot = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) tot += s_sum[w][tid];
+      partial_out[(t * kSplits + split) * 64 + c8 + tid] = tot;
+    }
+    if constexpr (kMaxToks > 1) {
+      if (t + 1 < num_tokens) __syncthreads();
+    }
+  }
+}
+
+// High-occupancy fused K-split gate reduction + gate @ w_gain_forget [64, 4608] + tanh mix + last-CTA RmsNormInplace!
+// Grid: (72, 1) = 72 CTAs (32 output channels per CTA, 72 * 32 == 2304), Block: 256 (8 warps split r=0..63).
+// Reads w_gf [64, 4608] ONCE across all num_tokens <= 8, and finishes RmsNormInplace in the last CTA (0 extra launch).
+template <int kMaxToks>
+__global__ __launch_bounds__(256) void InklingLoopUpMixFusedNormDecodeKernel(
+    const __nv_bfloat16* __restrict__ cur,
+    const __nv_bfloat16* __restrict__ msg,
+    const float* __restrict__ partial_in,
+    const __nv_bfloat16* __restrict__ w_gf,
+    const float* __restrict__ out_norm_w,
+    float* __restrict__ cta_sq_buf,
+    int32_t* __restrict__ d_done_counter,
+    __nv_bfloat16* __restrict__ out,
+    int num_tokens,
+    float eps) {
+  constexpr int D = 2304;
+  constexpr int kSplits = 18;
+  constexpr int kGridX = 72;
+  const int c32 = static_cast<int>(blockIdx.x) * 32;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;  // 0..7
+  const int lane = tid & 31;  // 0..31
+  const int ch = c32 + lane;
+
+  __shared__ float s_gate[kMaxToks][64];
+  __shared__ float s_red[2][8][32];
+  __shared__ float s_sq[8];
+  __shared__ float s_rstd;
+  __shared__ int s_is_last;
+
+  // 1. Deterministically reduce 18 K-splits into BF16-rounded gate[t][0..63].
+  const int total_gate = num_tokens * 64;
+  for (int idx = tid; idx < total_gate; idx += 256) {
+    const int t = idx >> 6;
+    const int r = idx & 63;
+    float tot = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSplits; ++s) {
+      tot += __ldg(partial_in + (t * kSplits + s) * 64 + r);
+    }
+    s_gate[t][r] = RoundBf16(tot);
+  }
+  __syncthreads();
+
+  // 2. Each warp processes 8 rows of r=0..63, reading w_gf ONCE and reusing across all num_tokens.
+  float acc_g[kMaxToks] = {};
+  float acc_f[kMaxToks] = {};
+  const int r_base = warp * 8;
+#pragma unroll
+  for (int dr = 0; dr < 8; ++dr) {
+    const int r = r_base + dr;
+    const __nv_bfloat16* w_row = w_gf + static_cast<int64_t>(r) * (2 * D) + ch;
+    const float wg = __bfloat162float(__ldg(w_row));
+    const float wf = __bfloat162float(__ldg(w_row + D));
+#pragma unroll
+    for (int t = 0; t < kMaxToks; ++t) {
+      if (t < num_tokens) {
+        const float gv = s_gate[t][r];
+        acc_g[t] += gv * wg;
+        acc_f[t] += gv * wf;
+      }
+    }
+  }
+
+  // 3. Reduce across 8 warps, apply tanh mix, store unnormalized out, and record per-CTA sum-of-squares.
+#pragma unroll
+  for (int t = 0; t < kMaxToks; ++t) {
+    if (t >= num_tokens) break;
+    s_red[0][warp][lane] = acc_g[t];
+    s_red[1][warp][lane] = acc_f[t];
+    __syncthreads();
+    if (warp == 0) {
+      float g_tot = 0.0f;
+      float f_tot = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        g_tot += s_red[0][w][lane];
+        f_tot += s_red[1][w][lane];
+      }
+      const float cv = __bfloat162float(__ldg(cur + static_cast<int64_t>(t) * D + ch));
+      const float mv = __bfloat162float(__ldg(msg + static_cast<int64_t>(t) * D + ch));
+      const float mixed = RoundBf16((1.0f - tanhf(f_tot)) * cv + tanhf(g_tot) * mv);
+      out[static_cast<int64_t>(t) * D + ch] = __float2bfloat16_rn(mixed);
+      const float blk_sq = WarpReduceSum(mixed * mixed);
+      if (lane == 0) {
+        cta_sq_buf[t * kGridX + static_cast<int>(blockIdx.x)] = blk_sq;
+      }
+    }
+    if constexpr (kMaxToks > 1) {
+      if (t + 1 < num_tokens) __syncthreads();
+    }
+  }
+
+  // 4. Last-CTA fused RmsNormInplace (L2-coherent via __threadfence + __ldcg, self-resetting counter).
+  __syncthreads();
+  __threadfence();
+  if (tid == 0) {
+    const int old = atomicAdd(d_done_counter, 1);
+    s_is_last = (old == kGridX - 1) ? 1 : 0;
+    if (s_is_last) {
+      *d_done_counter = 0;
+    }
+  }
+  __syncthreads();
+  if (!s_is_last) return;
+
+  const bool out_aligned = (reinterpret_cast<uintptr_t>(out) & 15u) == 0;
+  const bool nw_aligned = (reinterpret_cast<uintptr_t>(out_norm_w) & 15u) == 0;
+#pragma unroll
+  for (int t = 0; t < kMaxToks; ++t) {
+    if (t >= num_tokens) break;
+    float sq = (tid < kGridX) ? __ldcg(cta_sq_buf + t * kGridX + tid) : 0.0f;
+    sq = WarpReduceSum(sq);
+    if (lane == 0) s_sq[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+      const float tot = s_sq[0] + s_sq[1] + s_sq[2];  // Only warps 0..2 hold tid < 72.
+      s_rstd = rsqrtf(tot * (1.0f / static_cast<float>(D)) + eps);
+    }
+    __syncthreads();
+    const float rstd = s_rstd;
+    __nv_bfloat16* row = out + static_cast<int64_t>(t) * D;
+    for (int i = tid; i < D / 8; i += 256) {
+      const int col8 = i << 3;
+      uint4 u4;
+      if (out_aligned) {
+        u4 = __ldcg(reinterpret_cast<const uint4*>(row + col8));
+      } else {
+        uint16_t tmp[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) tmp[j] = __ldcg(reinterpret_cast<const uint16_t*>(row + col8 + j));
+        u4 = *reinterpret_cast<const uint4*>(tmp);
+      }
+      const uint32_t words[4] = {u4.x, u4.y, u4.z, u4.w};
+      float vals[8];
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&words[w]);
+        vals[2 * w] = __bfloat162float(b2.x);
+        vals[2 * w + 1] = __bfloat162float(b2.y);
+      }
+      if (nw_aligned) {
+        const float4 nw0 = __ldg(reinterpret_cast<const float4*>(out_norm_w + col8));
+        const float4 nw1 = __ldg(reinterpret_cast<const float4*>(out_norm_w + col8 + 4));
+        vals[0] *= rstd * nw0.x;
+        vals[1] *= rstd * nw0.y;
+        vals[2] *= rstd * nw0.z;
+        vals[3] *= rstd * nw0.w;
+        vals[4] *= rstd * nw1.x;
+        vals[5] *= rstd * nw1.y;
+        vals[6] *= rstd * nw1.z;
+        vals[7] *= rstd * nw1.w;
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) vals[j] *= rstd * __ldg(out_norm_w + col8 + j);
+      }
+      const uint4 out_u4 = gguf_cuda::PackFloat8ToBf16x2(vals);
+      if (out_aligned) {
+        *reinterpret_cast<uint4*>(row + col8) = out_u4;
+      } else {
+        const uint32_t ow[4] = {out_u4.x, out_u4.y, out_u4.z, out_u4.w};
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+          *reinterpret_cast<__nv_bfloat162*>(row + col8 + 2 * w) = *reinterpret_cast<const __nv_bfloat162*>(&ow[w]);
+        }
+      }
+    }
+    if constexpr (kMaxToks > 1) {
+      if (t + 1 < num_tokens) __syncthreads();
+    }
+  }
+}
+
+// High-occupancy K-split decode fast path for M=2..8 (hidden_size == 2304, rank == 64):
+// Reads pre-normalized gate_in [M, 4608] (from InklingDualRmsNorm2304Kernel) and loads w_down [4608, 64] ONCE
+// across all M <= 8 tokens with only ONE CTA barrier.
+// Grid: (8, 18) = 144 CTAs, Block: 256 (8 warps).
+__global__ __launch_bounds__(256) void InklingLoopDownKsplitMultiDecodeKernel(
+    const __nv_bfloat16* __restrict__ gate_in,
+    const __nv_bfloat16* __restrict__ w_down,
+    float* __restrict__ partial_out,
+    int num_tokens) {
+  constexpr int kSplits = 18;
+  const int c8 = static_cast<int>(blockIdx.x) << 3;  // 0..56
+  const int split = static_cast<int>(blockIdx.y);    // 0..17
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;  // 0..7 (each warp owns 1 token!)
+  const int lane = tid & 31;  // 0..31
+  const int k0 = split * 256;
+
+  // Stage w_down[k0..k0+255, c8..c8+7] (4 KB) and gate_in[0..M-1, k0..k0+255] (4 KB) into SMEM once.
+  __shared__ uint4 s_w[256];
+  __shared__ __nv_bfloat16 s_x[8][256];
+
+  s_w[tid] = gguf_cuda::LoadU4Dev(w_down + static_cast<int64_t>(k0 + tid) * 64 + c8);
+  for (int t = 0; t < num_tokens; ++t) {
+    s_x[t][tid] = __ldg(gate_in + static_cast<int64_t>(t) * 4608 + k0 + tid);
+  }
+  __syncthreads();
+
+  if (warp >= num_tokens) return;
+  const int t = warp;
+  float acc[8] = {};
+#pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    const int k = step * 32 + lane;
+    const float xv = __bfloat162float(s_x[t][k]);
+    const uint4 w_u4 = s_w[k];
+    const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.x);
+    const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.y);
+    const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.z);
+    const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&w_u4.w);
+    acc[0] += xv * __bfloat162float(b0.x);
+    acc[1] += xv * __bfloat162float(b0.y);
+    acc[2] += xv * __bfloat162float(b1.x);
+    acc[3] += xv * __bfloat162float(b1.y);
+    acc[4] += xv * __bfloat162float(b2.x);
+    acc[5] += xv * __bfloat162float(b2.y);
+    acc[6] += xv * __bfloat162float(b3.x);
+    acc[7] += xv * __bfloat162float(b3.y);
+  }
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const float tot = WarpReduceSum(acc[j]);
+    if (lane == 0) {
+      partial_out[(t * kSplits + split) * 64 + c8 + j] = tot;
+    }
+  }
+}
+
+// Decode fast path for InklingLoopControl (fallback when d_done_counter is unavailable):
 // Grid: (8, num_tokens), Block: 256 (8 warps). Each CTA computes 8 cols (1 uint4) of gate = gate_in @ w_down [4608, 64].
 __global__ __launch_bounds__(256) void InklingLoopDownDecodeKernel(
     const __nv_bfloat16* __restrict__ gate_in,
@@ -625,6 +950,152 @@ __global__ __launch_bounds__(64) void InklingLoopUpMixDecodeKernel(
   const float mv = __bfloat162float(__ldg(msg + static_cast<int64_t>(tok) * 2304 + c));
   const float mixed = (1.0f - tanhf(acc_f)) * cv + tanhf(acc_g) * mv;
   out[static_cast<int64_t>(tok) * 2304 + c] = __float2bfloat16_rn(mixed);
+}
+
+// High-occupancy 144-CTA UpMix for M=2..8 decode (16 channels/CTA, zero inter-CTA fence/atomic):
+// Each CTA reads its 16 columns of w_gf ONCE and reuses across all M<=8 tokens.
+// Paired with InklingRmsNormInplace2304Kernel<<<M, 288>>> so all M tokens normalize in parallel on M SMs.
+__global__ __launch_bounds__(256) void InklingLoopUpMixMultiDecodeKernel(
+    const __nv_bfloat16* __restrict__ cur,
+    const __nv_bfloat16* __restrict__ msg,
+    const float* __restrict__ partial_in,
+    const __nv_bfloat16* __restrict__ w_gf,
+    __nv_bfloat16* __restrict__ out,
+    int num_tokens) {
+  constexpr int D = 2304;
+  constexpr int kSplits = 18;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int half = lane >> 4;     // 0 or 1
+  const int c_loc = lane & 15;    // 0..15
+  const int ch = static_cast<int>(blockIdx.x) * 16 + c_loc;
+
+  __shared__ float s_gate[8][64];
+  __shared__ float s_red[8][2][8][16];  // 8 KB total
+
+  const int total_gate = num_tokens * 64;
+  for (int idx = tid; idx < total_gate; idx += 256) {
+    const int t = idx >> 6;
+    const int r = idx & 63;
+    float tot = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSplits; ++s) {
+      tot += __ldg(partial_in + (t * kSplits + s) * 64 + r);
+    }
+    s_gate[t][r] = RoundBf16(tot);
+  }
+  __syncthreads();
+
+  float acc_g[8] = {};
+  float acc_f[8] = {};
+  const int r_base = (warp * 2 + half) * 4;
+#pragma unroll
+  for (int dr = 0; dr < 4; ++dr) {
+    const int r = r_base + dr;
+    const __nv_bfloat16* w_row = w_gf + static_cast<int64_t>(r) * (2 * D) + ch;
+    const float wg = __bfloat162float(__ldg(w_row));
+    const float wf = __bfloat162float(__ldg(w_row + D));
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      if (t < num_tokens) {
+        const float gv = s_gate[t][r];
+        acc_g[t] += gv * wg;
+        acc_f[t] += gv * wf;
+      }
+    }
+  }
+
+  // Reduce the two 16-lane halves within each warp before writing 8 KB SMEM.
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    if (t < num_tokens) {
+      const float g_pair = acc_g[t] + __shfl_xor_sync(0xffffffffu, acc_g[t], 16);
+      const float f_pair = acc_f[t] + __shfl_xor_sync(0xffffffffu, acc_f[t], 16);
+      if (half == 0) {
+        s_red[t][0][warp][c_loc] = g_pair;
+        s_red[t][1][warp][c_loc] = f_pair;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (warp < num_tokens && half == 0) {
+    const int t = warp;
+    float g_tot = 0.0f;
+    float f_tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      g_tot += s_red[t][0][w][c_loc];
+      f_tot += s_red[t][1][w][c_loc];
+    }
+    const float cv = __bfloat162float(__ldg(cur + static_cast<int64_t>(t) * D + ch));
+    const float mv = __bfloat162float(__ldg(msg + static_cast<int64_t>(t) * D + ch));
+    const float mixed = (1.0f - tanhf(f_tot)) * cv + tanhf(g_tot) * mv;
+    out[static_cast<int64_t>(t) * D + ch] = __float2bfloat16_rn(mixed);
+  }
+}
+
+// Fast vectorized 288-thread (8 elems/thread = 2304) in-place RMSNorm for D=2304 (1 CTA per token).
+__global__ __launch_bounds__(288) void InklingRmsNormInplace2304Kernel(
+    __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ out_norm_w,
+    float eps) {
+  constexpr int D = 2304;
+  const int tok = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  __shared__ float s_sq[9];
+  __shared__ float s_rstd;
+
+  __nv_bfloat16* row = out + static_cast<int64_t>(tok) * D;
+  const int col8 = tid << 3;
+  const uint4 u4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0)
+                       ? *reinterpret_cast<const uint4*>(row + col8)
+                       : gguf_cuda::LoadU4Dev(row + col8);
+  const uint32_t words[4] = {u4.x, u4.y, u4.z, u4.w};
+  float vals[8];
+  float sq = 0.0f;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[w]));
+    vals[2 * w] = f2.x;
+    vals[2 * w + 1] = f2.y;
+    sq += f2.x * f2.x + f2.y * f2.y;
+  }
+  sq = WarpReduceSum(sq);
+  if (lane == 0) s_sq[warp] = sq;
+  __syncthreads();
+  if (tid == 0) {
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 9; ++w) tot += s_sq[w];
+    s_rstd = rsqrtf(tot * (1.0f / static_cast<float>(D)) + eps);
+  }
+  __syncthreads();
+  const float rstd = s_rstd;
+  if ((reinterpret_cast<uintptr_t>(out_norm_w) & 15u) == 0) {
+    const float4 nw0 = __ldg(reinterpret_cast<const float4*>(out_norm_w + col8));
+    const float4 nw1 = __ldg(reinterpret_cast<const float4*>(out_norm_w + col8 + 4));
+    vals[0] *= rstd * nw0.x;
+    vals[1] *= rstd * nw0.y;
+    vals[2] *= rstd * nw0.z;
+    vals[3] *= rstd * nw0.w;
+    vals[4] *= rstd * nw1.x;
+    vals[5] *= rstd * nw1.y;
+    vals[6] *= rstd * nw1.z;
+    vals[7] *= rstd * nw1.w;
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) vals[j] *= rstd * __ldg(out_norm_w + col8 + j);
+  }
+  const uint4 out_u4 = gguf_cuda::PackFloat8ToBf16x2(vals);
+  if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0) {
+    *reinterpret_cast<uint4*>(row + col8) = out_u4;
+  } else {
+    StoreU4Dev(row + col8, out_u4);
+  }
 }
 
 __global__ __launch_bounds__(256) void InklingRmsNormInplaceKernel(
@@ -828,11 +1299,17 @@ __global__ __launch_bounds__(256) void InklingMarkovFoldTopKStage1Kernel(
         q0 = gguf_cuda::ReadU32Unaligned2BDev(blk + 2 + sub * 8);
         q1 = gguf_cuda::ReadU32Unaligned2BDev(blk + 6 + sub * 8);
       }
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        dot += (d * static_cast<float>(static_cast<int8_t>((q0 >> (8 * j)) & 0xFFu))) * lat8[j];
-        dot += (d * static_cast<float>(static_cast<int8_t>((q1 >> (8 * j)) & 0xFFu))) * lat8[j + 4];
-      }
+      const float4 l0 = *reinterpret_cast<const float4*>(lat8);
+      const float4 l1 = *reinterpret_cast<const float4*>(lat8 + 4);
+      float s_acc = static_cast<float>(static_cast<int8_t>(q0 & 0xFFu)) * l0.x +
+                    static_cast<float>(static_cast<int8_t>((q0 >> 8) & 0xFFu)) * l0.y +
+                    static_cast<float>(static_cast<int8_t>((q0 >> 16) & 0xFFu)) * l0.z +
+                    static_cast<float>(static_cast<int8_t>((q0 >> 24) & 0xFFu)) * l0.w +
+                    static_cast<float>(static_cast<int8_t>(q1 & 0xFFu)) * l1.x +
+                    static_cast<float>(static_cast<int8_t>((q1 >> 8) & 0xFFu)) * l1.y +
+                    static_cast<float>(static_cast<int8_t>((q1 >> 16) & 0xFFu)) * l1.z +
+                    static_cast<float>(static_cast<int8_t>((q1 >> 24) & 0xFFu)) * l1.w;
+      dot += d * s_acc;
     } else {
       const __nv_bfloat16* w_bf = reinterpret_cast<const __nv_bfloat16*>(w_row);
 #pragma unroll
@@ -845,8 +1322,8 @@ __global__ __launch_bounds__(256) void InklingMarkovFoldTopKStage1Kernel(
     if (lane == 0) {
       const float bias_l = RoundBf16(dot + __ldg(fold_bias + v));
       const float base_l = __bfloat162float(__ldg(base_row + v));
-      const float x = RoundBf16(base_l + bias_l);
-      s_cand_v[idx] = p.softcap * tanhf(x / p.softcap);
+      // softcap * tanhf(x / softcap) is strictly monotonic in x; defer tanhf to the top_k winners below.
+      s_cand_v[idx] = RoundBf16(base_l + bias_l);
       s_cand_i[idx] = v;
     }
   }
@@ -907,7 +1384,7 @@ __global__ __launch_bounds__(256) void InklingMarkovFoldTopKStage1Kernel(
         }
       }
       if (lane == 0) {
-        out_v[k] = fv;
+        out_v[k] = (fv > -INFINITY) ? (p.softcap * tanhf(fv / p.softcap)) : -INFINITY;
         out_i[k] = fi;
         s_winner_i = fi;
       }
@@ -1049,8 +1526,8 @@ __device__ __forceinline__ void DecodeInklingProjSubBlock8(
 }
 
 // Fused 6/8-projection Tensor-Core MMA kernel for 1 <= num_tokens <= 8!
-// 256 threads (8 warps): 1 16-row tile per CTA x KW=8 K-split warps per tile (grid = 538 SWA / 542 Full).
-__global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
+// 192 threads (6 warps): 1 16-row tile per CTA x KW=6 K-split warps per tile (exact divisor of K=2304: 36 pairs, 72 sb32, 18 h128).
+__global__ __launch_bounds__(192) void InklingAttnProjTcKernel(
     const __nv_bfloat16* __restrict__ in_q,
     const __nv_bfloat16* __restrict__ in_k,
     const __nv_bfloat16* __restrict__ in_v,
@@ -1175,8 +1652,8 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
 
     if (w_type == gguf_quant::kGgmlTypeQ6_K) {
       const int num_h128 = p.k >> 7;
-      const int full_h128 = (num_h128 / 8) * 8;
-      for (int h128 = k_split; h128 < full_h128; h128 += 8) {
+      const int full_h128 = (num_h128 / 6) * 6;
+      for (int h128 = k_split; h128 < full_h128; h128 += 6) {
         gguf_cuda::Q6KHalf128Stage<false> st_lo{}, st_hi{};
         if (valid_lo) gguf_cuda::LoadQ6KHalf128Stage<false>(ptr_lo, h128, t, st_lo);
         if (valid_hi) gguf_cuda::LoadQ6KHalf128Stage<false>(ptr_hi, h128, t, st_hi);
@@ -1191,7 +1668,7 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
           gguf_cuda::MmaBf16(acc, e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
         }
       }
-      for (int sb = (full_h128 << 2) + k_split; sb < (p.k >> 5); sb += 8) {
+      for (int sb = (full_h128 << 2) + k_split; sb < (p.k >> 5); sb += 6) {
         const __nv_bfloat16* xp = x_row + sb * 32 + t * 8;
         const uint4 b_vec = tok_valid ? (x_aligned ? __ldg(reinterpret_cast<const uint4*>(xp)) : gguf_cuda::LoadU4Dev(xp))
                                       : make_uint4(0u, 0u, 0u, 0u);
@@ -1206,7 +1683,7 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
     } else if (w_type == gguf_quant::kGgmlTypeQ8_0 && (p.k & 63) == 0 &&
                ((reinterpret_cast<uintptr_t>(w_base) | static_cast<uintptr_t>(rb)) & 3u) == 0) {
       const int num_pairs = p.k >> 6;
-      for (int pair_idx = k_split; pair_idx < num_pairs; pair_idx += 8) {
+      for (int pair_idx = k_split; pair_idx < num_pairs; pair_idx += 6) {
         const __nv_bfloat16* xp0 = x_row + pair_idx * 64 + t * 8;
         const uint4 b0 = tok_valid ? (x_aligned ? __ldg(reinterpret_cast<const uint4*>(xp0)) : gguf_cuda::LoadU4Dev(xp0))
                                    : make_uint4(0u, 0u, 0u, 0u);
@@ -1221,10 +1698,10 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
         gguf_cuda::MmaBf16(acc, e1.z, o1.z, e1.w, o1.w, b1.z, b1.w);
       }
     } else if (w_type == gguf_quant::kGgmlTypeBF16) {
-      const int num_sb32 = p.k >> 5;  // 72 -> 9 per warp!
+      const int num_sb32 = p.k >> 5;  // 72 -> 12 per warp!
       const __nv_bfloat16* bf_lo = reinterpret_cast<const __nv_bfloat16*>(ptr_lo);
       const __nv_bfloat16* bf_hi = reinterpret_cast<const __nv_bfloat16*>(ptr_hi);
-      for (int sb = k_split; sb < num_sb32; sb += 8) {
+      for (int sb = k_split; sb < num_sb32; sb += 6) {
         const int k_off = sb * 32 + t * 8;
         const __nv_bfloat16* xp = x_row + k_off;
         const uint4 b_vec = tok_valid ? (x_aligned ? __ldg(reinterpret_cast<const uint4*>(xp)) : gguf_cuda::LoadU4Dev(xp))
@@ -1235,8 +1712,8 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
         gguf_cuda::MmaBf16(acc, e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
       }
     } else {
-      const int num_sb32 = p.k >> 5;  // 72 -> 9 per warp!
-      for (int sb = k_split; sb < num_sb32; sb += 8) {
+      const int num_sb32 = p.k >> 5;  // 72 -> 12 per warp!
+      for (int sb = k_split; sb < num_sb32; sb += 6) {
         const __nv_bfloat16* xp = x_row + sb * 32 + t * 8;
         const uint4 b_vec = tok_valid ? (x_aligned ? __ldg(reinterpret_cast<const uint4*>(xp)) : gguf_cuda::LoadU4Dev(xp))
                                       : make_uint4(0u, 0u, 0u, 0u);
@@ -1252,7 +1729,7 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
     }
   }
 
-  __shared__ float s_red[8][16][9];
+  __shared__ float s_red[6][16][9];
   s_red[k_split][g][2 * t + 0] = acc[0];
   s_red[k_split][g][2 * t + 1] = acc[1];
   s_red[k_split][8 + g][2 * t + 0] = acc[2];
@@ -1266,7 +1743,7 @@ __global__ __launch_bounds__(256) void InklingAttnProjTcKernel(
     if (m < p.num_tokens && out_col < sub_n) {
       float sum = 0.0f;
 #pragma unroll
-      for (int w = 0; w < 8; ++w) sum += s_red[w][ch][m];
+      for (int w = 0; w < 6; ++w) sum += s_red[w][ch][m];
       dst_base[static_cast<int64_t>(m) * dst_stride + out_col] = __float2bfloat16_rn(sum);
     }
   }
@@ -1376,11 +1853,76 @@ Status LaunchInklingLoopControlCuda(
     void* scratch_gate_in,
     void* scratch_gate,
     float* scratch_gf,
+    int32_t* d_done_counter,
     void* out,
     int num_tokens,
     int hidden_size,
     int rank,
     float eps) {
+  if (num_tokens <= 8 && hidden_size == 2304 && rank == 64 && d_done_counter != nullptr) {
+    // scratch_gf has num_tokens * 4608 floats: [0 .. num_tokens*1152) holds 18-split partials,
+    // [num_tokens*1152 .. num_tokens*1224) holds per-CTA sum-of-squares for fused RmsNormInplace.
+    float* partial_buf = scratch_gf;
+    float* cta_sq_buf = scratch_gf + num_tokens * 18 * 64;
+    if (num_tokens == 1) {
+      InklingLoopDownKsplitDecodeKernel<1><<<dim3(8u, 18u), 256, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(cur),
+          static_cast<const __nv_bfloat16*>(msg),
+          static_cast<const __nv_bfloat16*>(w_down),
+          partial_buf,
+          1,
+          eps);
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+      InklingLoopUpMixFusedNormDecodeKernel<1><<<dim3(72u, 1u), 256, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(cur),
+          static_cast<const __nv_bfloat16*>(msg),
+          partial_buf,
+          static_cast<const __nv_bfloat16*>(w_gain_forget),
+          out_norm_weight,
+          cta_sq_buf,
+          d_done_counter,
+          static_cast<__nv_bfloat16*>(out),
+          1,
+          eps);
+      return CUDA_CALL(cudaGetLastError());
+    }
+    const dim3 norm_grid(static_cast<unsigned int>(num_tokens), 2u);
+    if ((reinterpret_cast<uintptr_t>(scratch_gate_in) & 15u) == 0) {
+      InklingDualRmsNorm2304Kernel<<<norm_grid, 288, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(cur),
+          static_cast<const __nv_bfloat16*>(msg),
+          static_cast<__nv_bfloat16*>(scratch_gate_in),
+          eps);
+    } else {
+      InklingDualRmsNormKernel<<<norm_grid, 256, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(cur),
+          static_cast<const __nv_bfloat16*>(msg),
+          static_cast<__nv_bfloat16*>(scratch_gate_in),
+          hidden_size,
+          eps);
+    }
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    InklingLoopDownKsplitMultiDecodeKernel<<<dim3(8u, 18u), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(scratch_gate_in),
+        static_cast<const __nv_bfloat16*>(w_down),
+        partial_buf,
+        num_tokens);
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    InklingLoopUpMixMultiDecodeKernel<<<dim3(144u, 1u), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(cur),
+        static_cast<const __nv_bfloat16*>(msg),
+        partial_buf,
+        static_cast<const __nv_bfloat16*>(w_gain_forget),
+        static_cast<__nv_bfloat16*>(out),
+        num_tokens);
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    InklingRmsNormInplace2304Kernel<<<static_cast<unsigned int>(num_tokens), 288, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(out),
+        out_norm_weight,
+        eps);
+    return CUDA_CALL(cudaGetLastError());
+  }
+
   const dim3 norm_grid(static_cast<unsigned int>(num_tokens), 2u);
   if (hidden_size == 2304 && (reinterpret_cast<uintptr_t>(scratch_gate_in) & 15u) == 0) {
     InklingDualRmsNorm2304Kernel<<<norm_grid, 288, 0, stream>>>(
@@ -1635,7 +2177,7 @@ Status LaunchInklingAttnProjCuda(
     const int total_tiles = ((p.n_q + 15) >> 4) + 2 * ((p.n_kv + 15) >> 4) + ((p.n_r + 15) >> 4) +
                             ((p.n_gate + 15) >> 4) + ((p.n_sink + 15) >> 4) + (p.has_dyn_conv ? 4 : 0);
     const unsigned int grid = static_cast<unsigned int>(total_tiles);
-    InklingAttnProjTcKernel<<<grid, 256, 0, stream>>>(
+    InklingAttnProjTcKernel<<<grid, 192, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(in_q),
         static_cast<const __nv_bfloat16*>(in_k),
         static_cast<const __nv_bfloat16*>(in_v),

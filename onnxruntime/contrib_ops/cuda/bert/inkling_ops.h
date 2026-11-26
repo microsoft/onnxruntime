@@ -39,6 +39,7 @@ Status LaunchInklingLoopControlCuda(
     void* scratch_gate_in,
     void* scratch_gate,
     float* scratch_gf,
+    int32_t* d_done_counter,
     void* out,
     int num_tokens,
     int hidden_size,
@@ -139,10 +140,12 @@ class InklingAttnRes final : public CudaKernel {
 class InklingLoopControl final : public CudaKernel {
  public:
   explicit InklingLoopControl(const OpKernelInfo& info);
+  ~InklingLoopControl() override;
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
   float eps_{1e-6f};
+  int32_t* d_done_counter_{nullptr};
 };
 
 class InklingMarkovHead final : public CudaKernel {

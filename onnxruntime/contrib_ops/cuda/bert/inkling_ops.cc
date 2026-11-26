@@ -150,6 +150,21 @@ Status InklingAttnRes::ComputeInternal(OpKernelContext* context) const {
 InklingLoopControl::InklingLoopControl(const OpKernelInfo& info) : CudaKernel(info) {
   eps_ = info.GetAttrOrDefault<float>("eps", 1e-6f);
   ORT_ENFORCE(std::isfinite(eps_) && eps_ > 0.0f, "InklingLoopControl requires eps > 0");
+  if (cudaMalloc(&d_done_counter_, sizeof(int32_t)) == cudaSuccess) {
+    if (cudaMemset(d_done_counter_, 0, sizeof(int32_t)) != cudaSuccess) {
+      cudaFree(d_done_counter_);
+      d_done_counter_ = nullptr;
+    }
+  } else {
+    d_done_counter_ = nullptr;
+  }
+}
+
+InklingLoopControl::~InklingLoopControl() {
+  if (d_done_counter_ != nullptr) {
+    cudaFree(d_done_counter_);
+    d_done_counter_ = nullptr;
+  }
 }
 
 Status InklingLoopControl::ComputeInternal(OpKernelContext* context) const {
@@ -195,6 +210,7 @@ Status InklingLoopControl::ComputeInternal(OpKernelContext* context) const {
       sp,
       sp + b_gate_in,
       reinterpret_cast<float*>(sp + b_gate_in + b_gate),
+      d_done_counter_,
       out->MutableDataRaw(),
       static_cast<int>(num_tokens),
       static_cast<int>(hidden),

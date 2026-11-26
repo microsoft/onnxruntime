@@ -3833,8 +3833,11 @@ __device__ __forceinline__ uint4 RelUnpackInt8x8ScaledToBf16U4(uint2 q8, const f
                     *reinterpret_cast<const uint32_t*>(&p3));
 }
 
+// Parallelized per-(token, kv_head) prologue: grid = (num_tokens, 8), block = 128 (4 warps).
+// Warps 0..2 process the 3 query/rel heads for KV head `hk = blockIdx.y` in parallel;
+// Warp 3 processes K/V clipping, V-RMSNorm, INT8 quantization, and paged KV append concurrently.
 template <bool kInt8Kv>
-__global__ __launch_bounds__(256) void RelAttnPrologueKernel(
+__global__ __launch_bounds__(128) void RelAttnPrologueKernel(
     const __nv_bfloat16* __restrict__ q_raw,
     const __nv_bfloat16* __restrict__ k_in,
     const __nv_bfloat16* __restrict__ v_in,
@@ -3853,29 +3856,22 @@ __global__ __launch_bounds__(256) void RelAttnPrologueKernel(
     const float* __restrict__ v_scale,
     RelPagedAttentionParams p) {
   const int tok = static_cast<int>(blockIdx.x);
-  if (tok >= p.num_tokens) return;
+  const int hk = static_cast<int>(blockIdx.y);  // 0..7
+  if (tok >= p.num_tokens || hk >= 8) return;
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
+  const int warp = tid >> 5;  // 0..3
+  const int lane = tid & 31;  // 0..31
 
-  const int seq = RelFindSeqIndex(cu_seqlens, p.batch_size, tok);
-  const int q_start = __ldg(cu_seqlens + seq);
-  const int q_end = __ldg(cu_seqlens + seq + 1);
-  const int past_seq = __ldg(past_seqlens + seq);
-  const bool cu_valid = (__ldg(cu_seqlens) == 0) && (__ldg(cu_seqlens + p.batch_size) == p.num_tokens) &&
-                        (q_start >= 0) && (q_start <= q_end) && (q_end <= p.num_tokens) && (past_seq >= 0);
-  const bool tok_valid = cu_valid && (tok >= q_start && tok < q_end);
-  const int kv_pos = tok_valid ? (past_seq + (tok - q_start)) : -1;
+  if (warp < 3) {
+    const int h = hk * 3 + warp;
+    const bool apply_tau = (p.log_scale_alpha > 0.0f && position_ids != nullptr && p.local_window_size <= 0);
+    float tau = 1.0f;
+    if (apply_tau) {
+      const float pos_f = static_cast<float>(__ldg(position_ids + tok)) + 1.0f;
+      const float ratio = fmaxf(1.0f, pos_f / p.log_scale_floor);
+      tau = 1.0f + p.log_scale_alpha * logf(ratio);
+    }
 
-  const bool apply_tau = (p.log_scale_alpha > 0.0f && position_ids != nullptr && p.local_window_size <= 0);
-  float tau = 1.0f;
-  if (apply_tau) {
-    const float pos_f = static_cast<float>(__ldg(position_ids + tok)) + 1.0f;
-    const float ratio = fmaxf(1.0f, pos_f / p.log_scale_floor);
-    tau = 1.0f + p.log_scale_alpha * logf(ratio);
-  }
-
-  for (int h = warp; h < 24; h += 8) {
     const __nv_bfloat16* q_src = q_raw + (static_cast<int64_t>(tok) * 24 + h) * 128;
     float qv[4];
     float q_sq = 0.0f;
@@ -3907,7 +3903,18 @@ __global__ __launch_bounds__(256) void RelAttnPrologueKernel(
       if (apply_tau) ry = RelRoundBf16(ry * tau);
       r_prep_f32[(static_cast<int64_t>(tok) * 24 + h) * 16 + lane] = ry;
     }
+    return;
   }
+
+  // Warp 3: K/V clip, V-RMSNorm, optional INT8 quantization, and paged KV cache write for KV head `hk`.
+  const int seq = RelFindSeqIndex(cu_seqlens, p.batch_size, tok);
+  const int q_start = __ldg(cu_seqlens + seq);
+  const int q_end = __ldg(cu_seqlens + seq + 1);
+  const int past_seq = __ldg(past_seqlens + seq);
+  const bool cu_valid = (__ldg(cu_seqlens) == 0) && (__ldg(cu_seqlens + p.batch_size) == p.num_tokens) &&
+                        (q_start >= 0) && (q_start <= q_end) && (q_end <= p.num_tokens) && (past_seq >= 0);
+  const bool tok_valid = cu_valid && (tok >= q_start && tok < q_end);
+  const int kv_pos = tok_valid ? (past_seq + (tok - q_start)) : -1;
 
   if (tok_valid && kv_pos >= 0) {
     const int page_idx = kv_pos / p.block_size;
@@ -3915,7 +3922,6 @@ __global__ __launch_bounds__(256) void RelAttnPrologueKernel(
     if (page_idx < p.max_blocks_per_seq) {
       const int blk = __ldg(block_table + static_cast<int64_t>(seq) * p.max_blocks_per_seq + page_idx);
       if (blk >= 0 && blk < p.num_blocks) {
-        const int hk = warp;
         const __nv_bfloat16* k_src = k_in + static_cast<int64_t>(tok) * p.kv_row_stride + hk * 128;
         const __nv_bfloat16* v_src = v_in + static_cast<int64_t>(tok) * p.kv_row_stride + hk * 128;
         float kv_v[4], vv_v[4];
@@ -4071,60 +4077,66 @@ __global__ __launch_bounds__(128) void RelDecodeSplitKvKernel(
   float acc[3][4] = {};
 
   const int32_t* seq_bt = block_table + static_cast<int64_t>(seq) * p.max_blocks_per_seq;
+  const int page_begin = s_begin / p.block_size;
+  const int page_end = (s_end - 1) / p.block_size;
 
-  for (int k_pos = s_begin + warp; k_pos < s_end; k_pos += 4) {
-    const int page_idx = k_pos / p.block_size;
-    const int slot = k_pos % p.block_size;
-    if (page_idx >= p.max_blocks_per_seq) continue;
+  for (int page_idx = page_begin; page_idx <= page_end; ++page_idx) {
+    if (page_idx >= p.max_blocks_per_seq) break;
     const int blk = __ldg(seq_bt + page_idx);
     if (blk < 0 || blk >= p.num_blocks) continue;
+    const int page_k0 = page_idx * p.block_size;
+    const int slot_lo = max(0, s_begin - page_k0);
+    const int slot_hi = min(p.block_size, s_end - page_k0);
+    const int64_t blk_base = static_cast<int64_t>(blk) * p.block_size;
+    for (int slot = slot_lo + warp; slot < slot_hi; slot += 4) {
+      const int k_pos = page_k0 + slot;
+      const int64_t kv_off = ((blk_base + slot) * 8 + hk) * 128 + lane * 4;
+      float kv0, kv1, kv2, kv3, vv0, vv1, vv2, vv3;
+      if constexpr (kInt8Kv) {
+        const uint32_t k_u32 = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const int8_t*>(key_cache) + kv_off));
+        const uint32_t v_u32 = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const int8_t*>(value_cache) + kv_off));
+        kv0 = static_cast<float>(static_cast<int8_t>(k_u32 & 0xFFu));
+        kv1 = static_cast<float>(static_cast<int8_t>((k_u32 >> 8) & 0xFFu));
+        kv2 = static_cast<float>(static_cast<int8_t>((k_u32 >> 16) & 0xFFu));
+        kv3 = static_cast<float>(static_cast<int8_t>(k_u32 >> 24));
+        vv0 = static_cast<float>(static_cast<int8_t>(v_u32 & 0xFFu)) * vs_reg[0];
+        vv1 = static_cast<float>(static_cast<int8_t>((v_u32 >> 8) & 0xFFu)) * vs_reg[1];
+        vv2 = static_cast<float>(static_cast<int8_t>((v_u32 >> 16) & 0xFFu)) * vs_reg[2];
+        vv3 = static_cast<float>(static_cast<int8_t>(v_u32 >> 24)) * vs_reg[3];
+      } else {
+        const uint2 k_u2 = __ldg(reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(key_cache) + kv_off));
+        const __nv_bfloat162 kb0 = *reinterpret_cast<const __nv_bfloat162*>(&k_u2.x);
+        const __nv_bfloat162 kb1 = *reinterpret_cast<const __nv_bfloat162*>(&k_u2.y);
+        kv0 = __bfloat162float(kb0.x);
+        kv1 = __bfloat162float(kb0.y);
+        kv2 = __bfloat162float(kb1.x);
+        kv3 = __bfloat162float(kb1.y);
 
-    const int64_t kv_off = ((static_cast<int64_t>(blk) * p.block_size + slot) * 8 + hk) * 128 + lane * 4;
-    float kv0, kv1, kv2, kv3, vv0, vv1, vv2, vv3;
-    if constexpr (kInt8Kv) {
-      const uint32_t k_u32 = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const int8_t*>(key_cache) + kv_off));
-      const uint32_t v_u32 = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const int8_t*>(value_cache) + kv_off));
-      kv0 = static_cast<float>(static_cast<int8_t>(k_u32 & 0xFFu));
-      kv1 = static_cast<float>(static_cast<int8_t>((k_u32 >> 8) & 0xFFu));
-      kv2 = static_cast<float>(static_cast<int8_t>((k_u32 >> 16) & 0xFFu));
-      kv3 = static_cast<float>(static_cast<int8_t>(k_u32 >> 24));
-      vv0 = static_cast<float>(static_cast<int8_t>(v_u32 & 0xFFu)) * vs_reg[0];
-      vv1 = static_cast<float>(static_cast<int8_t>((v_u32 >> 8) & 0xFFu)) * vs_reg[1];
-      vv2 = static_cast<float>(static_cast<int8_t>((v_u32 >> 16) & 0xFFu)) * vs_reg[2];
-      vv3 = static_cast<float>(static_cast<int8_t>(v_u32 >> 24)) * vs_reg[3];
-    } else {
-      const uint2 k_u2 = __ldg(reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(key_cache) + kv_off));
-      const __nv_bfloat162 kb0 = *reinterpret_cast<const __nv_bfloat162*>(&k_u2.x);
-      const __nv_bfloat162 kb1 = *reinterpret_cast<const __nv_bfloat162*>(&k_u2.y);
-      kv0 = __bfloat162float(kb0.x);
-      kv1 = __bfloat162float(kb0.y);
-      kv2 = __bfloat162float(kb1.x);
-      kv3 = __bfloat162float(kb1.y);
+        const uint2 v_u2 = __ldg(reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(value_cache) + kv_off));
+        const __nv_bfloat162 vb0 = *reinterpret_cast<const __nv_bfloat162*>(&v_u2.x);
+        const __nv_bfloat162 vb1 = *reinterpret_cast<const __nv_bfloat162*>(&v_u2.y);
+        vv0 = __bfloat162float(vb0.x);
+        vv1 = __bfloat162float(vb0.y);
+        vv2 = __bfloat162float(vb1.x);
+        vv3 = __bfloat162float(vb1.y);
+      }
 
-      const uint2 v_u2 = __ldg(reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(value_cache) + kv_off));
-      const __nv_bfloat162 vb0 = *reinterpret_cast<const __nv_bfloat162*>(&v_u2.x);
-      const __nv_bfloat162 vb1 = *reinterpret_cast<const __nv_bfloat162*>(&v_u2.y);
-      vv0 = __bfloat162float(vb0.x);
-      vv1 = __bfloat162float(vb0.y);
-      vv2 = __bfloat162float(vb1.x);
-      vv3 = __bfloat162float(vb1.y);
-    }
-
-    const int dist = q_pos - k_pos;
-    const float rb = (lane < 16 && dist >= 0 && dist < 1024) ? __ldg(rel_bias + lane * 1024 + dist) : 0.0f;
+      const int dist = q_pos - k_pos;
+      const float rb = (lane < 16 && dist >= 0 && dist < 1024) ? __ldg(rel_bias + lane * 1024 + dist) : 0.0f;
 #pragma unroll
-    for (int g = 0; g < 3; ++g) {
-      float dot = q_reg[g][0] * kv0 + q_reg[g][1] * kv1 + q_reg[g][2] * kv2 + q_reg[g][3] * kv3 + r_reg[g] * rb;
-      dot = RelWarpReduceSum(dot);
-      const float m_new = fmaxf(m_i[g], dot);
-      const float alpha = (m_i[g] == -INFINITY) ? 0.0f : expf(m_i[g] - m_new);
-      const float pw = expf(dot - m_new);
-      l_i[g] = l_i[g] * alpha + pw;
-      acc[g][0] = acc[g][0] * alpha + pw * vv0;
-      acc[g][1] = acc[g][1] * alpha + pw * vv1;
-      acc[g][2] = acc[g][2] * alpha + pw * vv2;
-      acc[g][3] = acc[g][3] * alpha + pw * vv3;
-      m_i[g] = m_new;
+      for (int g = 0; g < 3; ++g) {
+        float dot = q_reg[g][0] * kv0 + q_reg[g][1] * kv1 + q_reg[g][2] * kv2 + q_reg[g][3] * kv3 + r_reg[g] * rb;
+        dot = RelWarpReduceSum(dot);
+        const float m_new = fmaxf(m_i[g], dot);
+        const float alpha = (m_i[g] == -INFINITY) ? 0.0f : __expf(m_i[g] - m_new);
+        const float pw = __expf(dot - m_new);
+        l_i[g] = l_i[g] * alpha + pw;
+        acc[g][0] = acc[g][0] * alpha + pw * vv0;
+        acc[g][1] = acc[g][1] * alpha + pw * vv1;
+        acc[g][2] = acc[g][2] * alpha + pw * vv2;
+        acc[g][3] = acc[g][3] * alpha + pw * vv3;
+        m_i[g] = m_new;
+      }
     }
   }
 
@@ -5202,7 +5214,7 @@ int ChooseRelDecodeSplits(const RelPagedAttentionParams& p) {
   const int splits_per_wave = std::max(1, p.sm_count / base_ctas);
   const int target_splits = std::max(1, (p.sm_count * 3) / base_ctas);
   const int max_by_len = (eff_kv + 63) / 64;
-  int raw = std::clamp(std::min(target_splits, max_by_len), 1, 48);
+  int raw = std::clamp(std::min(target_splits, max_by_len), 1, 64);
   if (raw > splits_per_wave) {
     const int waves = raw / splits_per_wave;
     const int rem = raw - waves * splits_per_wave;
@@ -5275,8 +5287,9 @@ Status LaunchRelPagedAttentionCuda(
   float* r_prep = reinterpret_cast<float*>(ws);
   ws += RelAlign256(static_cast<size_t>(p.num_tokens) * 24 * 16 * sizeof(float));
 
+  const dim3 prologue_grid(static_cast<unsigned int>(p.num_tokens), 8u);
   if (p.int8_kv) {
-    RelAttnPrologueKernel<true><<<static_cast<unsigned int>(p.num_tokens), 256, 0, stream>>>(
+    RelAttnPrologueKernel<true><<<prologue_grid, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q_raw),
         static_cast<const __nv_bfloat16*>(k_in),
         static_cast<const __nv_bfloat16*>(v_in),
@@ -5284,7 +5297,7 @@ Status LaunchRelPagedAttentionCuda(
         q_clip_scale, r_clip_scale, position_ids, cu_seqlens, past_seqlens, block_table,
         q_prep, r_prep, key_cache, value_cache, k_scale, v_scale, p);
   } else {
-    RelAttnPrologueKernel<false><<<static_cast<unsigned int>(p.num_tokens), 256, 0, stream>>>(
+    RelAttnPrologueKernel<false><<<prologue_grid, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q_raw),
         static_cast<const __nv_bfloat16*>(k_in),
         static_cast<const __nv_bfloat16*>(v_in),
