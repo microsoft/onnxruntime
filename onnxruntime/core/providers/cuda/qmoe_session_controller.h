@@ -677,6 +677,10 @@ class QMoESessionController {
     return registered_nodes_.load(std::memory_order_acquire) > 0;
   }
 
+  size_t NumOffloadNodes() const noexcept {
+    return registered_nodes_.load(std::memory_order_acquire);
+  }
+
   bool IsShuttingDown() const noexcept {
     return shutting_down_.load(std::memory_order_acquire);
   }
@@ -1351,6 +1355,18 @@ class QMoESessionController {
   void SetModelPath(std::filesystem::path model_path) {
     std::lock_guard<std::mutex> lock(mutex_);
     model_path_ = std::move(model_path);
+  }
+
+  void SetKvHotCacheStreaming(bool enabled) noexcept {
+    kv_hot_cache_streaming_.store(enabled, std::memory_order_relaxed);
+  }
+
+  void SetStreamedHostKvBytes(uint64_t bytes) noexcept {
+    streamed_host_kv_bytes_.store(bytes, std::memory_order_relaxed);
+  }
+
+  uint64_t StreamedHostKvBytes() const noexcept {
+    return streamed_host_kv_bytes_.load(std::memory_order_relaxed);
   }
 
   std::filesystem::path GetModelPath() const {
@@ -2077,7 +2093,9 @@ class QMoESessionController {
               effective_reserve -= deducted_non_moe;
             }
             extra_wddm_reserve = 0ULL;
-          } else if (total_vram < (28ULL << 30) && (policy.reserve_device_bytes <= (5700ULL << 20) || is_moe_packed)) {
+          } else if (total_vram < (28ULL << 30) &&
+                     (policy.reserve_device_bytes <= (5700ULL << 20) || is_moe_packed ||
+                      kv_hot_cache_streaming_.load(std::memory_order_relaxed))) {
             extra_wddm_reserve = 256ULL << 20;
           }
           const uint64_t post_session_reserve =
@@ -3186,6 +3204,8 @@ class QMoESessionController {
   std::mutex pinned_pool_mutex_;
   std::shared_ptr<BoundedPinnedPool> pinned_pool_;
   std::filesystem::path model_path_;
+  std::atomic<bool> kv_hot_cache_streaming_{false};
+  std::atomic<uint64_t> streamed_host_kv_bytes_{0};
   bool policy_initialized_ = false;
   bool session_plan_finalized_ = false;
   onnxruntime::moe_offload::MoeOffloadSessionPolicy policy_;
