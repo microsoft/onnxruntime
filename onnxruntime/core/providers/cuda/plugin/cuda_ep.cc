@@ -343,6 +343,7 @@ OrtStatus* ORT_API_CALL CudaEp::GetCapabilityImpl(
   // Phase 3: Add final supported nodes (tentative minus CPU-preferred).
   // Resource budget enforcement is handled by the host after GetCapability returns.
 
+  std::unordered_set<const OrtNode*> assigned_nodes;
   for (const OrtNode* ort_node : candidate_nodes) {
     if (cpu_preferred_nodes.count(ort_node) != 0) {
       continue;
@@ -350,6 +351,32 @@ OrtStatus* ORT_API_CALL CudaEp::GetCapabilityImpl(
 
     RETURN_IF_ERROR(ep_api.EpGraphSupportInfo_AddSingleNode(
         graph_support_info, ort_node));
+    assigned_nodes.insert(ort_node);
+  }
+
+  // A MoE node may defer its merge/finalize to the GatedAdd consumer (see moe_shared_expert_bridge.h) only when that
+  // GatedAdd, also on this EP, is the sole reader of the routed output.
+  if (ep->EpImpl() != nullptr) {
+    auto runtime_cfg = onnxruntime::cuda::detail::GetCudaKernelAdapterRuntimeConfigForProvider(
+        static_cast<const void*>(ep->EpImpl()));
+    if (runtime_cfg && runtime_cfg->qmoe_controller) {
+      for (const auto& node : all_nodes) {
+        if (assigned_nodes.count(node) == 0 || node.GetDomain() != kMSDomain) continue;
+        const std::string op_type = node.GetOperatorType();
+        if (op_type != "MoE" && op_type != "QMoE" && op_type != "MoEPacked") continue;
+        const std::vector<Ort::ConstValueInfo> outputs = node.GetOutputs();
+        if (outputs.empty() || static_cast<const OrtValueInfo*>(outputs[0]) == nullptr ||
+            outputs[0].IsGraphOutput()) continue;
+        const auto consumers = outputs[0].GetConsumers();
+        if (consumers.size() != 1) continue;
+        const Ort::ConstNode& consumer = consumers[0].node;
+        if (assigned_nodes.count(consumer) == 0 || consumer.GetDomain() != kMSDomain ||
+            consumer.GetOperatorType() != "GatedAdd" || consumers[0].index < 0 || consumers[0].index > 1) {
+          continue;
+        }
+        runtime_cfg->qmoe_controller->SharedExpertBridge().AddEligibleRoutedOutput(outputs[0].GetName());
+      }
+    }
   }
 
   return nullptr;
@@ -859,7 +886,7 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunEndImpl(
       }
 
       if (qmoe_controller) {
-        auto prep_st = qmoe_controller->OnBeforeGraphReplay(context.graph_stream);
+        auto prep_st = qmoe_controller->OnBeforeGraphReplay(context.graph_stream, id);
         if (!prep_st.IsOK()) {
           return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, prep_st.ErrorMessage().c_str());
         }
@@ -974,7 +1001,7 @@ OrtStatus* ORT_API_CALL CudaEp::ReplayGraphImpl(OrtEp* this_ptr, int graph_annot
     if (!start_st.IsOK()) {
       return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, start_st.ErrorMessage().c_str());
     }
-    auto prep_st = qmoe_controller->OnBeforeGraphReplay(context.graph_stream);
+    auto prep_st = qmoe_controller->OnBeforeGraphReplay(context.graph_stream, graph_annotation_id);
     if (!prep_st.IsOK()) {
       static_cast<void>(qmoe_controller->OnRunEnd(/*sync_stream=*/false, /*run_succeeded=*/false));
       return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, prep_st.ErrorMessage().c_str());

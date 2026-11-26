@@ -70,6 +70,7 @@
 #include "core/framework/moe_offload_plan.h"
 #include "core/providers/cuda/bounded_pinned_pool.h"
 #include "core/providers/cuda/cuda_device_memory_budget.h"
+#include "core/providers/cuda/moe_shared_expert_bridge.h"
 #include "core/providers/cuda/qmoe_run_controls.h"
 
 namespace onnxruntime::cuda {
@@ -236,6 +237,22 @@ struct QMoESessionLandingRing {
 
   common::Status Ensure(int dev_id, size_t landing_needed, size_t pinned_needed, size_t waves) {
     device_id = dev_id;
+    int prev_dev = -1;
+    const bool restore_dev = (dev_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_id);
+    if (restore_dev) {
+      cudaError_t set_err = cudaSetDevice(dev_id);
+      if (set_err != cudaSuccess) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload landing cudaSetDevice failed: ",
+                               cudaGetErrorString(set_err));
+      }
+    }
+    struct RestoreGuard {
+      int prev{-1};
+      bool active{false};
+      ~RestoreGuard() {
+        if (active) static_cast<void>(cudaSetDevice(prev));
+      }
+    } restore_guard{prev_dev, restore_dev};
     if (!copy_stream) {
       cudaError_t err = cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
       if (err != cudaSuccess) {
@@ -321,7 +338,7 @@ struct QMoESessionLandingRing {
         return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload landing pinned budget reservation failed: ", ex.what());
       }
       uint8_t* new_pinned = nullptr;
-      cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&new_pinned), pinned_needed, cudaHostAllocDefault);
+      cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&new_pinned), pinned_needed, cudaHostAllocPortable);
       if (err != cudaSuccess) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload landing cudaHostAlloc failed: ", cudaGetErrorString(err));
       }
@@ -425,8 +442,78 @@ class QMoESessionController {
     return warmup_touched_host_pages_.exchange(false, std::memory_order_acq_rel);
   }
 
-  common::Status OnBeforeGraphReplay(cudaStream_t stream) {
+  struct PeerDeviceProbeInfo {
+    int device_id{-1};
+    int compute_major{8};
+    uint64_t usable_free_bytes{0};
+    uint64_t total_vram_bytes{0};
+    int sm_count{1};
+    int clock_khz{1000000};
+    bool mock_only{false};
+  };
+
+  void SetPeerTopologyForTesting(std::vector<PeerDeviceProbeInfo> peers) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    mock_peer_topology_ = std::move(peers);
+    has_mock_peer_topology_ = true;
+  }
+
+  int NumPeerDevices() const noexcept { return static_cast<int>(peer_runtimes_.size()); }
+  int PeerDeviceId(int peer_idx = 0) const noexcept {
+    return (peer_idx >= 0 && static_cast<size_t>(peer_idx) < peer_runtimes_.size())
+               ? peer_runtimes_[static_cast<size_t>(peer_idx)].device_id
+               : -1;
+  }
+  cudaStream_t PeerDecodeStream(int peer_idx = 0) const noexcept {
+    return (peer_idx >= 0 && static_cast<size_t>(peer_idx) < peer_runtimes_.size())
+               ? peer_runtimes_[static_cast<size_t>(peer_idx)].decode_stream
+               : nullptr;
+  }
+
+  void RecordCapturedPeerDecodeNode(onnxruntime::moe_offload::IMoeOffloadNode* node, int num_rows) {
+    if (!node || num_rows <= 0 || !node->HasPeerDecode()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_captured_peer_nodes_.emplace_back(node, num_rows);
+  }
+
+  common::Status LaunchEagerPeerDecodeNode(onnxruntime::moe_offload::IMoeOffloadNode* node, int num_rows) {
+    if (!node || num_rows <= 0 || !node->HasPeerDecode() || peer_runtimes_.empty()) {
+      return common::Status::OK();
+    }
+    int orig_dev = -1;
+    const bool have_orig = (cudaGetDevice(&orig_dev) == cudaSuccess);
+    struct RestoreGuard {
+      int prev{-1};
+      bool active{false};
+      ~RestoreGuard() {
+        if (active) static_cast<void>(cudaSetDevice(prev));
+      }
+    } guard{orig_dev, have_orig};
+
+    for (const auto& pr : peer_runtimes_) {
+      if (pr.device_id < 0 || pr.decode_stream == nullptr) continue;
+      const int local_peer = NodePeerIndexForDevice(node, pr.device_id);
+      if (local_peer < 0) continue;
+      cudaError_t set_err = cudaSetDevice(pr.device_id);
+      if (set_err != cudaSuccess) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer decode cudaSetDevice(", pr.device_id,
+                               ") failed: ", cudaGetErrorString(set_err));
+      }
+      common::Status st = node->RecordPeerDecodeStep(local_peer, pr.decode_stream, num_rows, peer_cancel_flag_);
+      if (!st.IsOK()) return st;
+      cudaError_t q_err = cudaStreamQuery(pr.decode_stream);
+      if (q_err != cudaSuccess && q_err != cudaErrorNotReady) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer decode eager flush failed: ", cudaGetErrorString(q_err));
+      }
+      peer_decode_active_this_run_.store(true, std::memory_order_release);
+    }
+    return common::Status::OK();
+  }
+
+  common::Status OnBeforeGraphReplay(cudaStream_t stream, int graph_annotation_id = 0) {
     std::vector<GraphReplayNodeHook> hooks;
+    std::vector<std::pair<onnxruntime::moe_offload::IMoeOffloadNode*, int>> captured_seq;
+    bool have_captured_seq = false;
     {
       std::unique_lock<std::mutex> lock(mutex_);
       if (!run_in_flight_) {
@@ -439,18 +526,117 @@ class QMoESessionController {
       }
       ++graph_replays_in_flight_;
       hooks = graph_replay_hooks_;
+      if (!pending_captured_peer_nodes_.empty()) {
+        peer_seq_by_annotation_id_[graph_annotation_id] = pending_captured_peer_nodes_;
+        pending_captured_peer_nodes_.clear();
+      }
+      auto it = peer_seq_by_annotation_id_.find(graph_annotation_id);
+      if (it != peer_seq_by_annotation_id_.end() && !it->second.empty()) {
+        captured_seq = it->second;
+        have_captured_seq = true;
+      }
     }
+    // OnAfterGraphReplay releases the replay count only when this returns OK; every failure path releases it here.
+    bool replay_started = false;
+    auto release_on_failure = [this, &replay_started](bool* active) noexcept {
+      if (*active && !replay_started) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (graph_replays_in_flight_ > 0) --graph_replays_in_flight_;
+        state_cv_.notify_all();
+      }
+    };
+    bool hold_replay = true;
+    std::unique_ptr<bool, decltype(release_on_failure)> replay_guard(&hold_replay, release_on_failure);
     for (auto& h : hooks) {
       if (h.before_replay) {
         common::Status st = h.before_replay(stream);
-        if (!st.IsOK()) {
-          std::lock_guard<std::mutex> lock(mutex_);
-          if (graph_replays_in_flight_ > 0) --graph_replays_in_flight_;
-          state_cv_.notify_all();
-          return st;
-        }
+        if (!st.IsOK()) return st;
       }
     }
+    if (have_captured_seq && !peer_runtimes_.empty()) {
+      int orig_dev = -1;
+      const bool have_orig = (cudaGetDevice(&orig_dev) == cudaSuccess);
+      struct RestoreGuard {
+        int prev{-1};
+        bool active{false};
+        ~RestoreGuard() {
+          if (active) static_cast<void>(cudaSetDevice(prev));
+        }
+      } guard{orig_dev, have_orig};
+
+      const uint64_t cur_gen = GraphGeneration();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (peer_graphs_generation_ != cur_gen) {
+          DestroyPeerDecodeGraphsLocked();
+          peer_graphs_generation_ = cur_gen;
+        }
+      }
+
+      for (size_t p = 0; p < peer_runtimes_.size(); ++p) {
+        auto& pr = peer_runtimes_[p];
+        if (pr.device_id < 0 || pr.decode_stream == nullptr) continue;
+        cudaError_t set_err = cudaSetDevice(pr.device_id);
+        if (set_err != cudaSuccess) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer graph cudaSetDevice(", pr.device_id,
+                                 ") failed: ", cudaGetErrorString(set_err));
+        }
+
+        cudaGraphExec_t exec_to_launch = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          for (const auto& entry : pr.decode_graphs) {
+            if (entry.sequence == captured_seq) {
+              exec_to_launch = entry.exec;
+              break;
+            }
+          }
+        }
+        if (exec_to_launch == nullptr) {
+          cudaError_t cap_err = cudaStreamBeginCapture(pr.decode_stream, cudaStreamCaptureModeThreadLocal);
+          if (cap_err != cudaSuccess) {
+            return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer cudaStreamBeginCapture failed: ",
+                                   cudaGetErrorString(cap_err));
+          }
+          common::Status rec_st = common::Status::OK();
+          for (const auto& [node, nrows] : captured_seq) {
+            const int local_peer = NodePeerIndexForDevice(node, pr.device_id);
+            if (local_peer >= 0) {
+              rec_st = node->RecordPeerDecodeStep(local_peer, pr.decode_stream, nrows, peer_cancel_flag_);
+              if (!rec_st.IsOK()) break;
+            }
+          }
+          cudaGraph_t peer_graph = nullptr;
+          cudaError_t end_err = cudaStreamEndCapture(pr.decode_stream, &peer_graph);
+          if (!rec_st.IsOK()) {
+            if (peer_graph) static_cast<void>(cudaGraphDestroy(peer_graph));
+            return rec_st;
+          }
+          if (end_err != cudaSuccess || peer_graph == nullptr) {
+            return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer cudaStreamEndCapture failed: ",
+                                   cudaGetErrorString(end_err));
+          }
+          cudaError_t inst_err = cudaGraphInstantiate(&exec_to_launch, peer_graph, nullptr, nullptr, 0);
+          static_cast<void>(cudaGraphDestroy(peer_graph));
+          if (inst_err != cudaSuccess || exec_to_launch == nullptr) {
+            return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer cudaGraphInstantiate failed: ",
+                                   cudaGetErrorString(inst_err));
+          }
+          std::lock_guard<std::mutex> lock(mutex_);
+          pr.decode_graphs.push_back(PeerCapturedGraphEntry{captured_seq, exec_to_launch});
+        }
+        cudaError_t launch_err = cudaGraphLaunch(exec_to_launch, pr.decode_stream);
+        if (launch_err != cudaSuccess) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer cudaGraphLaunch failed: ", cudaGetErrorString(launch_err));
+        }
+        cudaError_t q_err = cudaStreamQuery(pr.decode_stream);
+        if (q_err != cudaSuccess && q_err != cudaErrorNotReady) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer cudaGraphLaunch flush failed: ", cudaGetErrorString(q_err));
+        }
+        peer_decode_active_this_run_.store(true, std::memory_order_release);
+      }
+    }
+    replay_started = true;
     return common::Status::OK();
   }
 
@@ -513,6 +699,9 @@ class QMoESessionController {
     run_in_flight_ = true;
     ++current_run_id_;
     active_invocations_.clear();
+    pending_captured_peer_nodes_.clear();
+    peer_decode_active_this_run_.store(false, std::memory_order_release);
+    shared_expert_bridge_.DropAll();
     return common::Status::OK();
   }
 
@@ -550,13 +739,23 @@ class QMoESessionController {
   }
 
   common::Status OnRunEnd(bool sync_stream, bool run_succeeded = true) {
+    // A deferred MoE merge whose GatedAdd consumer never ran must still be enqueued before the drains below wait on
+    // the run; a failed run drops it instead.
+    common::Status bridge_status = common::Status::OK();
+    if (run_succeeded) {
+      if (shared_expert_bridge_.FlushAll() != 0) {
+        bridge_status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Deferred MoE merge/finalize launch failed at run end.");
+      }
+    } else {
+      shared_expert_bridge_.DropAll();
+    }
     std::vector<std::shared_ptr<QMoEInvocationRecord>> invocations;
     bool had_offload_nodes = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       had_offload_nodes = (registered_nodes_ > 0);
       if (!had_offload_nodes && !run_in_flight_) {
-        return common::Status::OK();
+        return bridge_status;
       }
       invocations = std::move(active_invocations_);
       active_invocations_.clear();
@@ -576,7 +775,7 @@ class QMoESessionController {
     bool hold_active = true;
     std::unique_ptr<bool, decltype(release_in_flight)> in_flight_guard(&hold_active, release_in_flight);
 
-    common::Status first_error = common::Status::OK();
+    common::Status first_error = bridge_status;
     if (had_offload_nodes && !sync_stream) {
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -630,6 +829,24 @@ class QMoESessionController {
                                       "' (layer ", inv->layer_index, "): ", inv->error_message);
       }
     }
+    if (peer_decode_active_this_run_.exchange(false, std::memory_order_acq_rel) && !peer_runtimes_.empty()) {
+      // The primary streams are drained, so no further doorbell can be posted this run. Release any peer wait
+      // kernel still parked on a step the primary never reached (failed replay, aborted node) before syncing.
+      SetPeerCancel(true);
+      int prev_dev = -1;
+      const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+      for (const auto& pr : peer_runtimes_) {
+        if (pr.device_id < 0 || pr.decode_stream == nullptr) continue;
+        static_cast<void>(cudaSetDevice(pr.device_id));
+        cudaError_t peer_err = cudaStreamSynchronize(pr.decode_stream);
+        if (peer_err != cudaSuccess && first_error.IsOK()) {
+          first_error = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                        "Peer GPU decode stream sync failed: ", cudaGetErrorString(peer_err));
+        }
+      }
+      if (have_prev) static_cast<void>(cudaSetDevice(prev_dev));
+      SetPeerCancel(false);
+    }
 
     // Whole-run observation atomicity (v3 Section 5.1 & 7.1):
     // Commit staged observations only when the overall run and all invocations succeeded.
@@ -654,6 +871,8 @@ class QMoESessionController {
 
   void Shutdown() noexcept {
     shutting_down_.store(true, std::memory_order_release);
+    shared_expert_bridge_.DropAll();
+    UnregisterActiveController(this);
     std::vector<std::shared_ptr<QMoEInvocationRecord>> invocations;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -672,6 +891,39 @@ class QMoESessionController {
     if (landing_ring_) {
       landing_ring_->Shutdown();
     }
+    if (!peer_runtimes_.empty()) {
+      SetPeerCancel(true);
+      int prev_dev = -1;
+      const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+      for (auto& pr : peer_runtimes_) {
+        if (pr.device_id >= 0) {
+          static_cast<void>(cudaSetDevice(pr.device_id));
+          if (pr.decode_stream) {
+            static_cast<void>(cudaStreamSynchronize(pr.decode_stream));
+          }
+          for (auto& entry : pr.decode_graphs) {
+            if (entry.exec) {
+              static_cast<void>(cudaGraphExecDestroy(entry.exec));
+              entry.exec = nullptr;
+            }
+          }
+          pr.decode_graphs.clear();
+          if (pr.decode_stream) {
+            static_cast<void>(cudaStreamDestroy(pr.decode_stream));
+            pr.decode_stream = nullptr;
+          }
+        }
+      }
+      if (have_prev) static_cast<void>(cudaSetDevice(prev_dev));
+      std::lock_guard<std::mutex> lock(mutex_);
+      peer_runtimes_.clear();
+      peer_seq_by_annotation_id_.clear();
+      pending_captured_peer_nodes_.clear();
+    }
+    if (peer_cancel_flag_ != nullptr) {
+      static_cast<void>(cudaFreeHost(const_cast<int32_t*>(peer_cancel_flag_)));
+      peer_cancel_flag_ = nullptr;
+    }
     {
       std::lock_guard<std::mutex> lock(pinned_pool_mutex_);
       pinned_pool_.reset();
@@ -679,6 +931,7 @@ class QMoESessionController {
   }
 
   std::shared_ptr<QMoESessionLandingRing> LandingRing() const { return landing_ring_; }
+  MoeSharedExpertBridge& SharedExpertBridge() noexcept { return shared_expert_bridge_; }
   const std::shared_ptr<CudaDeviceMemoryBudget>& PinnedBudget() const noexcept { return pinned_budget_; }
   int DeviceId() const noexcept { return device_id_; }
 
@@ -1004,6 +1257,27 @@ class QMoESessionController {
     static_cast<void>(TrySetDeviceElasticReclaimBytes(device_id, target_reclaim_bytes, evicted));
     return evicted;
   }
+
+  // Computes the auto-sized per-device MoE working-buffer pool for full-model (>= 24 layers, >= 15 GiB VRAM) and
+  // pipeline-split stages (>= 4 layers, >= 10 GiB VRAM), honoring explicit `device_working_bytes` when set.
+  static constexpr uint64_t AutoDeviceWorkingBytesForStage(
+      size_t num_layers,
+      uint64_t total_vram,
+      uint64_t total_full_gpu_bytes,
+      uint64_t current_working_bytes,
+      bool explicit_working_bytes) noexcept {
+    if (explicit_working_bytes) {
+      return current_working_bytes;
+    }
+    const bool qualifies =
+        (num_layers >= 24 && total_vram >= (15ULL << 30) && total_full_gpu_bytes >= (8ULL << 30)) ||
+        (num_layers >= 4 && total_vram >= (10ULL << 30) && total_full_gpu_bytes >= (2ULL << 30));
+    if (!qualifies) {
+      return current_working_bytes;
+    }
+    const uint64_t target_working_bytes = (total_vram >= (15ULL << 30)) ? (560ULL << 20) : (384ULL << 20);
+    return current_working_bytes < target_working_bytes ? target_working_bytes : current_working_bytes;
+  }
   uint64_t CurrentRunId() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return current_run_id_;
@@ -1027,7 +1301,7 @@ class QMoESessionController {
               return nullptr;
             }
             void* pointer = nullptr;
-            if (cudaHostAlloc(&pointer, size, cudaHostAllocDefault) != cudaSuccess || !pointer) {
+            if (cudaHostAlloc(&pointer, size, cudaHostAllocPortable) != cudaSuccess || !pointer) {
               static_cast<void>(cudaGetLastError());
               return nullptr;
             }
@@ -1142,6 +1416,8 @@ class QMoESessionController {
     node_visit_count_.erase(node);
     node_whole_layer_drain_.erase(node);
     moe_nodes_.erase(std::remove(moe_nodes_.begin(), moe_nodes_.end(), node), moe_nodes_.end());
+    pending_captured_peer_nodes_.clear();
+    peer_seq_by_annotation_id_.clear();
   }
 
   static void QueryPlatformUsableDeviceMemory(int device_id,
@@ -1730,7 +2006,11 @@ class QMoESessionController {
       }
     }
 
-    if (num_layers >= 24 && total_vram >= (15ULL << 30) && total_full_gpu_bytes >= (8ULL << 30)) {
+    const bool full_model_auto_budget =
+        num_layers >= 24 && total_vram >= (15ULL << 30) && total_full_gpu_bytes >= (8ULL << 30);
+    const bool pipeline_stage_auto_budget =
+        num_layers >= 4 && total_vram >= (10ULL << 30) && total_full_gpu_bytes >= (2ULL << 30);
+    if (full_model_auto_budget || pipeline_stage_auto_budget) {
       uint64_t max_gpu_slot_bytes = 0;
       for (size_t i = 0; i < num_layers; ++i) {
         max_gpu_slot_bytes = std::max<uint64_t>(max_gpu_slot_bytes, nodes[i]->GetBackendCapabilities().gpu_slot_bytes);
@@ -1738,13 +2018,19 @@ class QMoESessionController {
       // Ensure auto working/pinned budgets cover at least a 16-expert double-buffered DMA + BF16 dequant wave
       // even for wider-intermediate MoE models (e.g. 4.27 MiB/expert NVFP4 -> ~380 MiB wave + ~200 MiB runner live).
       const uint64_t min_wave_experts = std::clamp<uint64_t>(policy.prefill_wave_experts, 8ULL, 16ULL);
-      const uint64_t auto_working_target =
-          std::clamp<uint64_t>(6ULL * min_wave_experts * max_gpu_slot_bytes + (224ULL << 20), 560ULL << 20, 768ULL << 20);
-      if (!policy.device_working_bytes_explicit && policy.device_working_bytes < auto_working_target) {
-        policy.device_working_bytes = auto_working_target;
+      policy.device_working_bytes = AutoDeviceWorkingBytesForStage(
+          num_layers, total_vram, total_full_gpu_bytes,
+          policy.device_working_bytes, policy.device_working_bytes_explicit);
+      if (full_model_auto_budget) {
+        const uint64_t auto_working_target = std::clamp<uint64_t>(
+            6ULL * min_wave_experts * max_gpu_slot_bytes + (224ULL << 20), 560ULL << 20, 768ULL << 20);
+        if (!policy.device_working_bytes_explicit && policy.device_working_bytes < auto_working_target) {
+          policy.device_working_bytes = auto_working_target;
+        }
       }
-      uint64_t auto_pinned_target = 192ULL << 20;
-      uint64_t max_auto_pinned = 320ULL << 20;
+      const bool has_peers = policy.HasPeerDevicesConfigured();
+      uint64_t auto_pinned_target = has_peers ? (384ULL << 20) : (192ULL << 20);
+      uint64_t max_auto_pinned = has_peers ? (384ULL << 20) : (320ULL << 20);
       bool has_sufficient_ram = true;
 #if defined(_WIN32)
       MEMORYSTATUSEX mem_stat{};
@@ -1752,8 +2038,8 @@ class QMoESessionController {
       if (GlobalMemoryStatusEx(&mem_stat)) {
         has_sufficient_ram = (mem_stat.ullTotalPhys >= (16ULL << 30));
         if (mem_stat.ullTotalPhys < (48ULL << 30)) {
-          auto_pinned_target = 160ULL << 20;
-          max_auto_pinned = 256ULL << 20;
+          auto_pinned_target = has_peers ? (256ULL << 20) : (160ULL << 20);
+          max_auto_pinned = has_peers ? (320ULL << 20) : (256ULL << 20);
         }
       }
 #endif
@@ -1779,15 +2065,23 @@ class QMoESessionController {
         const bool strict_budget = (strict_len > 0 && strict_buf[0] == '1');
         if (!strict_budget) {
           const bool is_moe_packed = !nodes.empty() && nodes[0]->GetSourceDescriptor().op_type == "MoEPacked";
+          uint64_t effective_reserve = policy.reserve_device_bytes;
           uint64_t extra_wddm_reserve =
               (total_vram >= (28ULL << 30)) ? (is_moe_packed ? (512ULL << 20) : (1792ULL << 20)) : (1536ULL << 20);
           if (total_vram < (20ULL << 30)) {
-            extra_wddm_reserve = is_moe_packed ? (256ULL << 20) : (512ULL << 20);
+            // On 16 GB GPUs (e.g. RTX 5060 Ti), platform_free_vram is queried at OnSessionInitializationEnd after
+            // target non-MoE weights and shared weight pools are already allocated in VRAM, so credit the already-
+            // allocated non-MoE footprint from policy.reserve_device_bytes while leaving >=500 MiB WDDM headroom.
+            const uint64_t deducted_non_moe = is_moe_packed ? (2816ULL << 20) : (1984ULL << 20);
+            if (effective_reserve > deducted_non_moe) {
+              effective_reserve -= deducted_non_moe;
+            }
+            extra_wddm_reserve = 0ULL;
           } else if (total_vram < (28ULL << 30) && (policy.reserve_device_bytes <= (5700ULL << 20) || is_moe_packed)) {
             extra_wddm_reserve = 256ULL << 20;
           }
           const uint64_t post_session_reserve =
-              policy.reserve_device_bytes + policy.device_working_bytes + extra_wddm_reserve;
+              effective_reserve + policy.device_working_bytes + extra_wddm_reserve;
           const uint64_t acct_internal_reserve = policy.device_working_bytes + (640ULL << 20);
           const uint64_t acct_cap =
               (usable_free_vram > acct_internal_reserve)
@@ -2196,6 +2490,260 @@ class QMoESessionController {
       }
     }
 
+    // Optional coordinated multi-peer GPU expert admission (up to 7 peer GPUs = 8 GPUs total, globally disjoint).
+    struct AdmittedPeerStage {
+      int device_id{-1};
+      bool mock_only{false};
+      std::vector<int32_t> resident_counts;
+      std::vector<std::vector<int32_t>> initial_experts;
+    };
+    std::vector<AdmittedPeerStage> admitted_peers;
+    uint64_t total_admitted_peer_gpu_bytes = 0;
+    int64_t total_peer_resident_slots = 0;
+    bool any_primary_partial = false;
+    for (size_t i = 0; i < num_layers; ++i) {
+      if (primary_of[i] < 0 && resident_counts[i] < nodes[i]->GetSourceDescriptor().num_experts) {
+        any_primary_partial = true;
+        break;
+      }
+    }
+    if (policy.HasPeerDevicesConfigured() && any_primary_partial) {
+      std::vector<PeerDeviceProbeInfo> visible_peers;
+      int total_dev_count = 0;
+      if (has_mock_peer_topology_) {
+        visible_peers = mock_peer_topology_;
+        for (const auto& mp : visible_peers) {
+          total_dev_count = std::max(total_dev_count, mp.device_id + 1);
+        }
+        total_dev_count = std::max(total_dev_count, device_id_ + 1);
+      } else {
+        if (cudaGetDeviceCount(&total_dev_count) != cudaSuccess) {
+          static_cast<void>(cudaGetLastError());
+          total_dev_count = 0;
+        }
+        for (int d = 0; d < total_dev_count; ++d) {
+          if (d == device_id_) continue;
+          cudaDeviceProp prop{};
+          if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) {
+            static_cast<void>(cudaGetLastError());
+            continue;
+          }
+          uint64_t d_free = 0, d_total = 0;
+          QueryPlatformUsableDeviceMemory(d, &d_free, &d_total);
+          PeerDeviceProbeInfo info{};
+          info.device_id = d;
+          info.compute_major = prop.major;
+          info.usable_free_bytes = d_free;
+          info.total_vram_bytes = d_total;
+          info.sm_count = prop.multiProcessorCount;
+          info.clock_khz = 1000000;
+          info.mock_only = false;
+          visible_peers.push_back(info);
+        }
+      }
+
+      std::vector<PeerDeviceProbeInfo> candidate_peers;
+      if (policy.peer_devices_auto) {
+        for (const auto& vp : visible_peers) {
+          if (vp.device_id != device_id_ && vp.compute_major >= 8 && vp.usable_free_bytes > (768ULL << 20)) {
+            candidate_peers.push_back(vp);
+          }
+        }
+        std::sort(candidate_peers.begin(), candidate_peers.end(),
+                  [](const PeerDeviceProbeInfo& a, const PeerDeviceProbeInfo& b) {
+                    if (a.usable_free_bytes != b.usable_free_bytes) return a.usable_free_bytes > b.usable_free_bytes;
+                    const double sa = static_cast<double>(a.sm_count) * static_cast<double>(a.clock_khz);
+                    const double sb = static_cast<double>(b.sm_count) * static_cast<double>(b.clock_khz);
+                    if (sa != sb) return sa > sb;
+                    return a.device_id < b.device_id;
+                  });
+        if (candidate_peers.size() > onnxruntime::moe_offload::kMaxPeerMoeDevices) {
+          candidate_peers.resize(onnxruntime::moe_offload::kMaxPeerMoeDevices);
+        }
+      } else {
+        for (int32_t req_id : policy.peer_device_ids) {
+          if (req_id == device_id_) {
+            return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                   "MoE Offload session.moe.offload.peer_device_ids entry ", req_id,
+                                   " must differ from primary session device_id=", device_id_, ".");
+          }
+          if (req_id < 0 || req_id >= total_dev_count) {
+            return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                   "MoE Offload session.moe.offload.peer_device_ids entry ", req_id,
+                                   " is out of range (visible CUDA devices=", total_dev_count, ").");
+          }
+          auto it = std::find_if(visible_peers.begin(), visible_peers.end(),
+                                 [req_id](const PeerDeviceProbeInfo& p) { return p.device_id == req_id; });
+          if (it == visible_peers.end() || it->compute_major < 8) {
+            return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                   "MoE Offload session.moe.offload.peer_device_ids entry ", req_id,
+                                   " requires Compute Capability >= 8.0 (Ampere+).");
+          }
+          candidate_peers.push_back(*it);
+        }
+      }
+
+      if (!candidate_peers.empty()) {
+        std::vector<std::vector<uint8_t>> occupied(num_layers);
+        std::vector<int32_t> occupied_counts(num_layers, 0);
+        for (size_t i = 0; i < num_layers; ++i) {
+          const int32_t ne = nodes[i]->GetSourceDescriptor().num_experts;
+          // Shared-weight followers reuse their primary's expert banks; peers only host unique primary layers.
+          occupied[i].assign(static_cast<size_t>(ne), primary_of[i] >= 0 ? 1 : 0);
+          if (primary_of[i] >= 0) {
+            occupied_counts[i] = ne;
+            continue;
+          }
+          const size_t n0 = std::min<size_t>(static_cast<size_t>(resident_counts[i]), per_layer_ranked[i].size());
+          for (size_t r = 0; r < n0; ++r) {
+            const int32_t e = per_layer_ranked[i][r];
+            if (e >= 0 && e < ne && !occupied[i][static_cast<size_t>(e)]) {
+              occupied[i][static_cast<size_t>(e)] = 1;
+              ++occupied_counts[i];
+            }
+          }
+        }
+
+        for (const auto& peer_info : candidate_peers) {
+          bool still_partial = false;
+          for (size_t i = 0; i < num_layers; ++i) {
+            if (occupied_counts[i] < nodes[i]->GetSourceDescriptor().num_experts) {
+              still_partial = true;
+              break;
+            }
+          }
+          if (!still_partial) break;
+
+          const uint64_t peer_usable_free = peer_info.usable_free_bytes;
+          const uint64_t peer_total_vram = peer_info.total_vram_bytes;
+          const uint64_t peer_working_bytes = (peer_total_vram >= (15ULL << 30)) ? (560ULL << 20) : (384ULL << 20);
+          uint64_t peer_budget = 0;
+          if (policy.peer_device_expert_bytes.is_auto) {
+            const uint64_t after_res =
+                (peer_usable_free > policy.peer_reserve_device_bytes)
+                    ? (peer_usable_free - policy.peer_reserve_device_bytes)
+                    : 0ULL;
+            peer_budget = (after_res > peer_working_bytes) ? (after_res - peer_working_bytes) : 0ULL;
+          } else {
+            peer_budget = policy.peer_device_expert_bytes.bytes;
+#if defined(_WIN32)
+            char strict_buf[8]{};
+            const DWORD strict_len =
+                GetEnvironmentVariableA("ORT_QMOE_STRICT_DEVICE_EXPERT_BYTES", strict_buf, sizeof(strict_buf));
+            const bool strict_budget = (strict_len > 0 && strict_buf[0] == '1');
+            if (!peer_info.mock_only && !strict_budget && peer_usable_free > peer_working_bytes + (128ULL << 20)) {
+              peer_budget = std::min(peer_budget, peer_usable_free - peer_working_bytes - (128ULL << 20));
+            }
+#endif
+          }
+          if (peer_budget < total_base_bytes) continue;
+
+          uint64_t rem_peer = peer_budget - total_base_bytes;
+          AdmittedPeerStage stage;
+          stage.device_id = peer_info.device_id;
+          stage.mock_only = peer_info.mock_only;
+          stage.resident_counts.assign(num_layers, 0);
+          stage.initial_experts.resize(num_layers);
+
+          auto try_admit_peer_expert = [&](size_t idx, int32_t e_id) -> bool {
+            const auto& desc = nodes[idx]->GetSourceDescriptor();
+            const uint64_t slot_cost = nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
+            if (e_id < 0 || e_id >= desc.num_experts || occupied[idx][static_cast<size_t>(e_id)]) return false;
+            if (occupied_counts[idx] >= desc.num_experts) return false;
+            if (rem_peer < slot_cost) return false;
+            rem_peer -= slot_cost;
+            occupied[idx][static_cast<size_t>(e_id)] = 1;
+            ++occupied_counts[idx];
+            ++stage.resident_counts[idx];
+            stage.initial_experts[idx].push_back(e_id);
+            return true;
+          };
+
+          // 1) Floor of up to 4 peer slots on each layer that still has cold experts.
+          constexpr int32_t kMinPeerFloorSlots = 4;
+          std::vector<size_t> peer_cursor(num_layers, 0);
+          for (size_t i = 0; i < num_layers; ++i) {
+            while (stage.resident_counts[i] < kMinPeerFloorSlots && peer_cursor[i] < per_layer_ranked[i].size()) {
+              const int32_t cand = per_layer_ranked[i][peer_cursor[i]++];
+              if (!occupied[i][static_cast<size_t>(cand)]) {
+                if (!try_admit_peer_expert(i, cand)) break;
+              }
+            }
+          }
+
+          // 2) Follow STRP global popularity ranking across all layers when available.
+          if (!global_ranked_pairs.empty() && (!is_8byte_strp || num_layers < 24)) {
+            for (const auto& [l_id, e_id] : global_ranked_pairs) {
+              auto it = layer_to_idx.find(l_id);
+              if (it == layer_to_idx.end()) continue;
+              static_cast<void>(try_admit_peer_expert(it->second, e_id));
+            }
+          }
+
+          // 3) Round-robin remainder water-filling across per-layer rankings.
+          bool peer_progress = true;
+          while (peer_progress) {
+            peer_progress = false;
+            for (size_t i = 0; i < num_layers; ++i) {
+              while (peer_cursor[i] < per_layer_ranked[i].size() &&
+                     occupied[i][static_cast<size_t>(per_layer_ranked[i][peer_cursor[i]])]) {
+                ++peer_cursor[i];
+              }
+              if (peer_cursor[i] >= per_layer_ranked[i].size()) continue;
+              const int32_t cand = per_layer_ranked[i][peer_cursor[i]];
+              if (try_admit_peer_expert(i, cand)) {
+                ++peer_cursor[i];
+                peer_progress = true;
+              }
+            }
+          }
+
+          bool any_stage_admitted = false;
+          for (size_t i = 0; i < num_layers; ++i) {
+            if (stage.resident_counts[i] > 0) {
+              any_stage_admitted = true;
+              break;
+            }
+          }
+          if (!any_stage_admitted) continue;
+
+          cudaStream_t created_peer_stream = nullptr;
+          if (!stage.mock_only) {
+            int prev_dev = -1;
+            const bool restore = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != stage.device_id);
+            if (restore) {
+              cudaError_t set_err = cudaSetDevice(stage.device_id);
+              if (set_err != cudaSuccess) {
+                return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer admission cudaSetDevice(", stage.device_id,
+                                       ") failed: ", cudaGetErrorString(set_err));
+              }
+            }
+            cudaError_t s_err = cudaStreamCreateWithFlags(&created_peer_stream, cudaStreamNonBlocking);
+            if (restore) static_cast<void>(cudaSetDevice(prev_dev));
+            if (s_err != cudaSuccess) {
+              return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer admission cudaStreamCreateWithFlags failed: ",
+                                     cudaGetErrorString(s_err));
+            }
+            if (peer_cancel_flag_ == nullptr) {
+              void* cancel_host = nullptr;
+              cudaError_t c_err = cudaHostAlloc(&cancel_host, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable);
+              if (c_err != cudaSuccess || cancel_host == nullptr) {
+                return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer admission cancel-word cudaHostAlloc failed: ",
+                                       cudaGetErrorString(c_err));
+              }
+              *static_cast<volatile int32_t*>(cancel_host) = 0;
+              peer_cancel_flag_ = static_cast<volatile int32_t*>(cancel_host);
+            }
+          }
+          PeerRuntimeSlot rt_slot{};
+          rt_slot.device_id = stage.device_id;
+          rt_slot.decode_stream = created_peer_stream;
+          peer_runtimes_.push_back(std::move(rt_slot));
+          admitted_peers.push_back(std::move(stage));
+        }
+      }
+    }
+
     // Host expert cache budget distribution across unique primary layers with cold experts (F07, F10).
     uint64_t total_cold_bytes = 0;
     uint64_t total_full_cpu_bytes = 0;
@@ -2255,11 +2803,30 @@ class QMoESessionController {
       }
     }
 
-    const bool use_bounded_file_cache =
+    bool use_bounded_file_cache =
         partial_layers > 0 &&
         !policy.host_expert_bytes.is_auto &&
         policy.host_expert_bytes.bytes < total_cold_bytes &&
         policy.allow_file_backing;
+    bool bounded_cache_replaced_by_mapping = false;
+#if defined(_WIN32)
+    // A private bounded cache that takes more than half of physical RAM can neither be pinned (page-locking it starves
+    // the other pinned allocations of the process) nor kept resident pageable (it is written to the page file). On such a
+    // host the experts are read through the direct file mapping instead, which commits no private memory and whose pages
+    // the memory manager can drop at any time. ORT_QMOE_FORCE_BOUNDED_HOST_CACHE=1 keeps the bounded cache.
+    if (use_bounded_file_cache) {
+      MEMORYSTATUSEX ram_stat{};
+      ram_stat.dwLength = sizeof(ram_stat);
+      char force_buf[8]{};
+      const DWORD force_len = GetEnvironmentVariableA("ORT_QMOE_FORCE_BOUNDED_HOST_CACHE", force_buf, sizeof(force_buf));
+      const bool force_bounded = (force_len > 0 && force_len < sizeof(force_buf) && force_buf[0] == '1');
+      if (!force_bounded && GlobalMemoryStatusEx(&ram_stat) &&
+          policy.host_expert_bytes.bytes > ram_stat.ullTotalPhys / 2) {
+        use_bounded_file_cache = false;
+        bounded_cache_replaced_by_mapping = true;
+      }
+    }
+#endif
 
     std::vector<int32_t> host_cache_counts(num_layers, 0);
     if (use_bounded_file_cache && partial_layers > 0) {
@@ -2396,13 +2963,34 @@ class QMoESessionController {
           plan.ranked_experts.begin() + std::min<size_t>(static_cast<size_t>(plan.resident_slots),
                                                          plan.ranked_experts.size()));
 
+      for (const auto& stage : admitted_peers) {
+        if (stage.resident_counts[i] > 0) {
+          onnxruntime::moe_offload::MoeNodeExecutionPlan::PeerDevicePlan pplan;
+          pplan.device_id = stage.device_id;
+          pplan.resident_slots = stage.resident_counts[i];
+          pplan.spare_slots = 0;
+          pplan.initial_resident_experts = stage.initial_experts[i];
+          pplan.admitted_gpu_expert_bytes =
+              node_caps.gpu_fixed_table_bytes +
+              static_cast<uint64_t>(pplan.resident_slots + plan.dummy_slots) * node_caps.gpu_slot_bytes;
+          plan.peers.push_back(std::move(pplan));
+        }
+      }
+
       ORT_RETURN_IF_ERROR(nodes[i]->InitializeAdmittedPlan(policy, plan));
-      if (!is_follower && (!plan.initial_resident_experts.empty() || use_bounded_file_cache)) {
+      if (!is_follower && (!plan.initial_resident_experts.empty() || !plan.peers.empty() || use_bounded_file_cache)) {
         std::vector<int32_t> permanent_host_evict(
             plan.initial_resident_experts.begin(),
             plan.initial_resident_experts.begin() +
                 std::min<size_t>(static_cast<size_t>(plan.core_resident_slots),
                                  plan.initial_resident_experts.size()));
+        if (nodes[i]->HasPeerDecode()) {
+          for (const auto& pplan : plan.peers) {
+            permanent_host_evict.insert(permanent_host_evict.end(),
+                                        pplan.initial_resident_experts.begin(),
+                                        pplan.initial_resident_experts.end());
+          }
+        }
 #if defined(_WIN32)
         if (!permanent_host_evict.empty()) {
           EvictUploadedHostPages(desc, permanent_host_evict);
@@ -2422,6 +3010,10 @@ class QMoESessionController {
         total_admitted_gpu_bytes += plan.admitted_gpu_expert_bytes;
         total_resident_slots += plan.resident_slots;
         total_spare_slots += plan.spare_slots;
+        if (nodes[i]->HasPeerDecode() || !admitted_peers.empty()) {
+          total_admitted_peer_gpu_bytes += plan.TotalAdmittedPeerBytes();
+          total_peer_resident_slots += plan.TotalPeerResidentSlots();
+        }
       }
     }
 
@@ -2491,18 +3083,88 @@ class QMoESessionController {
     }
 #endif
 
+    std::string peer_summary_part;
+    if (total_peer_resident_slots > 0 && !admitted_peers.empty()) {
+      std::string peer_dev_list;
+      for (size_t p = 0; p < admitted_peers.size(); ++p) {
+        if (p > 0) peer_dev_list += ",";
+        peer_dev_list += std::to_string(admitted_peers[p].device_id);
+      }
+      peer_summary_part = ", peer_devices=" + peer_dev_list +
+                          ", peer_resident_slots=" + std::to_string(total_peer_resident_slots) +
+                          ", admitted_peer_gpu_expert_mib=" + std::to_string(total_admitted_peer_gpu_bytes >> 20);
+    }
+
     report.summary = "QMoE Offload v4 session plan committed across " + std::to_string(num_layers) +
                      " layers: total_resident_slots=" + std::to_string(total_resident_slots) +
                      ", total_spare_slots=" + std::to_string(total_spare_slots) +
                      ", admitted_gpu_expert_mib=" + std::to_string(total_admitted_gpu_bytes >> 20) +
-                     ", bounded_file_cache=" + (use_bounded_file_cache ? "1" : "0");
+                     peer_summary_part +
+                     ", bounded_file_cache=" + (use_bounded_file_cache ? "1" : "0") +
+                     (bounded_cache_replaced_by_mapping
+                          ? " (host_expert_bytes exceeds half of physical RAM: direct file mapping)"
+                          : "");
 
     plan_committed = true;
     return common::Status::OK();
   }
 
  private:
+  MoeSharedExpertBridge shared_expert_bridge_;
+  struct PeerCapturedGraphEntry {
+    std::vector<std::pair<onnxruntime::moe_offload::IMoeOffloadNode*, int>> sequence;
+    cudaGraphExec_t exec = nullptr;
+  };
+
+  struct PeerRuntimeSlot {
+    int device_id = -1;
+    cudaStream_t decode_stream = nullptr;
+    std::vector<PeerCapturedGraphEntry> decode_graphs;
+  };
+
+  // Nodes keep only the peers they hold experts on, so the session peer index is not the node-local index.
+  static int NodePeerIndexForDevice(onnxruntime::moe_offload::IMoeOffloadNode* node, int device_id) noexcept {
+    const int n = node->NumPeerDevices();
+    for (int i = 0; i < n; ++i) {
+      if (node->PeerDeviceId(i) == device_id) return i;
+    }
+    return -1;
+  }
+
+  void SetPeerCancel(bool cancel) noexcept {
+    if (peer_cancel_flag_ == nullptr) return;
+    *peer_cancel_flag_ = cancel ? 1 : 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+  }
+
+  void DestroyPeerDecodeGraphsLocked() noexcept {
+    int prev_dev = -1;
+    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    for (auto& pr : peer_runtimes_) {
+      if (pr.device_id >= 0 && !pr.decode_graphs.empty()) {
+        static_cast<void>(cudaSetDevice(pr.device_id));
+        for (auto& entry : pr.decode_graphs) {
+          if (entry.exec != nullptr) {
+            static_cast<void>(cudaGraphExecDestroy(entry.exec));
+            entry.exec = nullptr;
+          }
+        }
+        pr.decode_graphs.clear();
+      }
+    }
+    if (have_prev) static_cast<void>(cudaSetDevice(prev_dev));
+  }
+
   int device_id_ = 0;
+  std::vector<PeerRuntimeSlot> peer_runtimes_;
+  // Mapped, portable pinned word read by every peer wait kernel (UVA pointer, valid on all devices).
+  volatile int32_t* peer_cancel_flag_ = nullptr;
+  bool has_mock_peer_topology_ = false;
+  std::vector<PeerDeviceProbeInfo> mock_peer_topology_;
+  std::atomic<bool> peer_decode_active_this_run_{false};
+  uint64_t peer_graphs_generation_ = 0;
+  std::vector<std::pair<onnxruntime::moe_offload::IMoeOffloadNode*, int>> pending_captured_peer_nodes_;
+  std::unordered_map<int, std::vector<std::pair<onnxruntime::moe_offload::IMoeOffloadNode*, int>>> peer_seq_by_annotation_id_;
   std::atomic<bool> shutting_down_{false};
   std::atomic<uint64_t> graph_generation_{0};
   std::atomic<bool> warmup_touched_host_pages_{false};

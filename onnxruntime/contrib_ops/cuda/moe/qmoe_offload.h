@@ -33,7 +33,8 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   QMoEOffload(const OpKernelInfo& info,
               const onnxruntime::moe_offload::MoeOffloadSessionPolicy& policy,
               const onnxruntime::moe_offload::MoeExpertSourceDescriptor& desc,
-              const onnxruntime::moe_offload::MoeNodeExecutionPlan& plan);
+              const onnxruntime::moe_offload::MoeNodeExecutionPlan& plan,
+              onnxruntime::moe_offload::IMoeOffloadNode* owner_node = nullptr);
   ~QMoEOffload() override;
   struct FullResidentNvfp4View {
     const uint8_t* fc1_w = nullptr;
@@ -45,6 +46,14 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
     const int* slot_table_dev = nullptr;
   };
   Status ComputeInternal(OpKernelContext* context) const override;
+  int NumPeerDevices() const noexcept { return static_cast<int>(peer_devices_.size()); }
+  bool HasPeerDecode() const noexcept;
+  int PeerDeviceId(int peer_idx = 0) const noexcept {
+    return (peer_idx >= 0 && static_cast<size_t>(peer_idx) < peer_devices_.size())
+               ? peer_devices_[static_cast<size_t>(peer_idx)].device_id
+               : -1;
+  }
+  Status RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows, const volatile int32_t* cancel_flag);
   void SyncPrefillSlotTables(cudaStream_t stream = nullptr) const;
   bool CanRunFullGpuFastPath(int64_t rows) const noexcept;
   bool TryGetFullResidentNvfp4View(FullResidentNvfp4View* out) const noexcept;
@@ -129,11 +138,21 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   size_t ReclaimDecodeExtension() const;
   void RestoreDecodeExtensionConfig() const;
   void ReleasePersistentDecodePinned() const noexcept;
+  void CopyExpertToTargetSlab(uint8_t* slab, const std::array<size_t, 6>& bank_offsets,
+                              uint8_t* fc1_bias_slab, int slot_cap,
+                              int expert, int slot, cudaStream_t stream,
+                              bool evict_host_cache = true) const;
   void CopyExpertToResidentSlot(int expert, int slot, cudaStream_t stream) const;
   void BatchCopyExpertsToResidentSlots(const int* experts, const int* slots, int count, cudaStream_t stream) const;
   void RestoreAndSeedResidentSlab(const int* prompt_hist, int total_prompt_routes,
                                   bool enable_seeding, cudaStream_t stream) const;
   void StageExperts(const int* experts, int count) const;
+  // Windows, direct file-mapped integer banks: queues an asynchronous read of every expert not resident on the GPU, at
+  // the prefill memory priority. The layer before this one calls it while it prefills, so this layer's streamed experts
+  // are read ahead of its own prefill. Returns false when this backend does not stream from a file mapping.
+  bool PostMappedNonResidentPrefetch() const;
+  bool IsDirectMappedIntBank() const noexcept;
+  mutable std::atomic<bool> mapped_prefetched_once_{false};
   void InitializeShared(const OpKernelInfo& info);
   void InitializeNvfp4Offload(const OpKernelInfo& info);
   Status ComputeShared(OpKernelContext* context) const;
@@ -221,6 +240,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   bool shared_mode_ = false;
   bool v3_compact_shared_ = false;
   bool v4_planned_mode_ = false;
+  onnxruntime::moe_offload::IMoeOffloadNode* owner_node_ = nullptr;
   onnxruntime::moe_offload::MoeOffloadSessionPolicy v4_policy_{};
   onnxruntime::moe_offload::MoeNodeExecutionPlan v4_plan_{};
   std::array<std::string, 6> v4_bank_paths_{};
@@ -397,6 +417,28 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   mutable uint64_t resident_promoted_ = 0;
   mutable uint64_t placement_epoch_ = 0;
   bool resident_log_ = false;
+
+  // Parallel Peer GPU (Tier-1..N, up to 7 peer GPUs = 8 GPUs total) resident slabs & decode workspaces
+  struct PeerDeviceRuntime {
+    int device_id = -1;
+    int sm = 80;
+    int resident_slots = 0;
+    std::array<size_t, 6> bank_offsets{};
+    uint8_t* resident_slab = nullptr;
+    uint8_t* resident_fc1_bias_slab = nullptr;
+    uint8_t* fc2_bias_gpu = nullptr;
+    int* d_slot_table_peer = nullptr;
+    uint8_t* d_decode_ws = nullptr;
+    size_t decode_ws_cap_rows = 0;
+    std::vector<int> local_expert_slot;
+    std::vector<int> slot_expert;
+  };
+  std::vector<PeerDeviceRuntime> peer_devices_;
+  int peer_device_id_ = -1;       // First peer GPU device_id for quick checks/logs (-1 when none)
+  int peer_resident_slots_ = 0;   // Sum of resident slots across all `peer_devices_`
+  int* d_peer_slot_table_primary_ = nullptr;  // Packed `(peer_idx << 20) | local_slot` or -1 on Primary GPU
+  InlinedVector<int> peer_expert_slot_;       // Packed `(peer_idx << 20) | local_slot` or -1 on Host
+  mutable uint64_t peer_prefill_hit_routes_ = 0;
 
   // Prefill streaming via session-owned landing ring (v3 Section 7.6 / F5).
   int stream_rows_ = 0;

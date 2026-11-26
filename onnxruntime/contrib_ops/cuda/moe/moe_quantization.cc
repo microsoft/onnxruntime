@@ -1327,7 +1327,7 @@ Status QMoE::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeOffloadSe
     return Status::OK();
   }
 
-  offload_backend_ = std::make_unique<QMoEOffload>(Info(), policy, offload_source_desc_, plan);
+  offload_backend_ = std::make_unique<QMoEOffload>(Info(), policy, offload_source_desc_, plan, this);
   return Status::OK();
 }
 
@@ -1343,6 +1343,24 @@ Status QMoE::TryEvictElasticBytes(size_t target_bytes_to_free, size_t& out_freed
 Status QMoE::TryRestoreElasticBytes(size_t& out_restored) noexcept {
   out_restored = 0;
   return offload_backend_ ? offload_backend_->TryRestoreElasticBytes(out_restored) : Status::OK();
+}
+
+int QMoE::NumPeerDevices() const noexcept {
+  return offload_backend_ ? offload_backend_->NumPeerDevices() : 0;
+}
+
+bool QMoE::HasPeerDecode() const noexcept {
+  return offload_backend_ ? offload_backend_->HasPeerDecode() : false;
+}
+
+int QMoE::PeerDeviceId(int peer_idx) const noexcept {
+  return offload_backend_ ? offload_backend_->PeerDeviceId(peer_idx) : -1;
+}
+
+Status QMoE::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows,
+                                  const volatile int32_t* cancel_flag) {
+  return offload_backend_ ? offload_backend_->RecordPeerDecodeStep(peer_idx, peer_stream, num_rows, cancel_flag)
+                          : Status::OK();
 }
 
 size_t QMoE::EvictElasticBytes(size_t target_bytes_to_free) noexcept {

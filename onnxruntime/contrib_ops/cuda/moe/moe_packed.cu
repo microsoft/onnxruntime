@@ -4555,6 +4555,13 @@ Status DispatchMoEPackedCuda(
 // other rows' CPU partial sums are zero, so the finalize does not read them over PCIe.
 __device__ __forceinline__ int* MoEPackedColdRowsSlot(int* d_cold_count) { return d_cold_count + 48; }
 __device__ __forceinline__ const int* MoEPackedColdRowsSlot(const int* d_cold_count) { return d_cold_count + 48; }
+// Per-peer routed counts live in the same 256-byte cold-count slot (ints 32..38), between the wait-done flag (int 16)
+// and the cold-row mask (int 48).
+static_assert(kMaxMoEPackedPeerDevices <= 16, "MoEPacked peer counts must fit between the wait flag and cold-row mask");
+__host__ __device__ __forceinline__ int* MoEPackedPeerCountSlot(int* d_cold_count) { return d_cold_count + 32; }
+__host__ __device__ __forceinline__ const int* MoEPackedPeerCountSlot(const int* d_cold_count) {
+  return d_cold_count + 32;
+}
 
 // Copies the first `rows` rows of `input` into the pinned host buffer the CPU experts read, with `threads` threads
 // numbered `t0`, then (with `fence`) fences so the copy is visible to the host before any later doorbell write.
@@ -4591,11 +4598,13 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
     float* __restrict__ topk_scales,
     int* __restrict__ topk_indices,
     const int* __restrict__ expert_to_slot,
+    const int* __restrict__ peer_expert_to_slot,
     int num_rows,
     int num_experts,
     int hidden_size,
     int k,
     int resident_slots,
+    int num_peers,
     float min_expert_weight,
     bool skip_tail_cold_only,
     int* __restrict__ sorted_routes,
@@ -4604,6 +4613,7 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
     int* __restrict__ d_seq_counter,
     int* __restrict__ d_cold_count,
     MoEPackedDecodePinned* __restrict__ pinned,
+    MoEPackedPeerDecodePinned* __restrict__ peer_pinned,
     const uint8_t* const* __restrict__ d_uva_gate_ptrs,
     const uint8_t* const* __restrict__ d_uva_up_ptrs,
     const uint8_t* const* __restrict__ d_uva_down_ptrs,
@@ -4628,6 +4638,7 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
   __shared__ int s_cold_count;
   __shared__ int s_cold_rows;
   __shared__ int s_total_uva_cands;
+  __shared__ int s_peer_counts[kMaxMoEPackedPeerDevices];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -4637,6 +4648,9 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
   s_exp_counts[tid] = 0;
   s_counts[tid] = 0;
   s_exp_mode[tid] = 0;
+  if (tid < kMaxMoEPackedPeerDevices) {
+    s_peer_counts[tid] = 0;
+  }
   if (tid == 0) {
     s_cold_count = 0;
     s_cold_rows = 0;
@@ -4705,8 +4719,17 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
     const int rank = r % k;
     int e = cached ? s_route_e[r] : topk_indices[r];
     float sc = cached ? s_route_sc[r] : topk_scales[r];
-    const int slot = (static_cast<unsigned int>(e) < static_cast<unsigned int>(num_experts)) ? s_slot[e] : -1;
-    if (min_expert_weight > 0.0f && rank > 0 && sc < min_expert_weight && (!skip_tail_cold_only || slot < 0)) {
+    const bool valid_e = static_cast<unsigned int>(e) < static_cast<unsigned int>(num_experts);
+    const int slot = valid_e ? s_slot[e] : -1;
+    const bool on_primary = slot >= 0 && slot < resident_slots;
+    // Peer slot entries pack (peer index << 20) | peer slot; only experts without a primary slot go to a peer.
+    const int packed_peer =
+        (valid_e && !on_primary && peer_expert_to_slot != nullptr && num_peers > 0) ? peer_expert_to_slot[e] : -1;
+    const int p_dev = (packed_peer >= 0) ? (packed_peer >> 20) : -1;
+    const int pslot = (packed_peer >= 0) ? (packed_peer & 0xFFFFF) : -1;
+    const bool valid_peer = peer_pinned != nullptr && p_dev >= 0 && p_dev < num_peers;
+    if (min_expert_weight > 0.0f && rank > 0 && sc < min_expert_weight &&
+        (!skip_tail_cold_only || (slot < 0 && !valid_peer))) {
       sc = 0.0f;
       e = -1;
       topk_scales[r] = 0.0f;
@@ -4715,9 +4738,19 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
     if (cached) {
       pinned->all_topk_experts[r] = (sc > 0.0f) ? e : -1;
     }
-    if (e >= 0 && e < num_experts && sc > 0.0f) {
+    if (e >= 0 && e < num_experts && sc > 0.0f && valid_peer) {
+      // Peer-GPU route: the peer computes and reduces it; the primary tiles and the CPU skip it.
+      topk_scales[r] = 0.0f;
+      const int p_idx = atomicAdd(&s_peer_counts[p_dev], 1);
+      if (p_idx < kMoEPackedMaxDecodeRoutes) {
+        peer_pinned[p_dev].peer_routes[p_idx] = r;
+        peer_pinned[p_dev].peer_slots[p_idx] = pslot;
+        peer_pinned[p_dev].peer_scales[p_idx] = sc;
+      }
+      sc = 0.0f;
+    } else if (e >= 0 && e < num_experts && sc > 0.0f) {
       atomicAdd(&s_exp_counts[e], 1);
-      if (!uva_routes && !(slot >= 0 && slot < resident_slots)) {
+      if (!uva_routes && !on_primary) {
         topk_scales[r] = 0.0f;
         const int c_idx = atomicAdd(&s_cold_count, 1);
         if (c_idx < kMoEPackedMaxDecodeRoutes) {
@@ -4797,16 +4830,39 @@ __global__ __launch_bounds__(512) void MoEPackedOffloadClassifyAndBuildTilesKern
     __syncthreads();
   }
   const int cc = s_cold_count;
-  if (cc > 0 && !input_copied) {
+  int pc_total = 0;
+  for (int p = 0; p < num_peers; ++p) {
+    pc_total += s_peer_counts[p];
+  }
+  if ((cc > 0 || pc_total > 0) && !input_copied) {
     MoEPackedCopyInputToHost(input, pinned, eff_rows, hidden_size, tid, 512);
+  }
+  if (pc_total > 0) {
+    // Every writer of the peer mailboxes fences its own system-scope stores before the block barrier, so the
+    // doorbell below cannot become visible to a peer GPU ahead of the routes and input rows it announces.
+    __threadfence_system();
   }
   __syncthreads();
   if (tid == 0) {
     *d_cold_count = cc;
     *MoEPackedColdRowsSlot(d_cold_count) = s_cold_rows;
+    int* d_peer_count = MoEPackedPeerCountSlot(d_cold_count);
+    for (int p = 0; p < kMaxMoEPackedPeerDevices; ++p) {
+      d_peer_count[p] = (p < num_peers) ? s_peer_counts[p] : 0;
+    }
     // Unsigned arithmetic keeps the sequence well defined across the 32-bit wrap.
     const int seq = static_cast<int>(static_cast<unsigned int>(*d_seq_counter) + 1u);
     *d_seq_counter = seq;
+    if (peer_pinned != nullptr && num_peers > 0) {
+      for (int p = 0; p < num_peers; ++p) {
+        peer_pinned[p].num_rows = eff_rows;
+        peer_pinned[p].peer_count = s_peer_counts[p];
+      }
+      __threadfence_system();
+      for (int p = 0; p < num_peers; ++p) {
+        peer_pinned[p].peer_doorbell_seq = seq;
+      }
+    }
     pinned->num_rows = eff_rows;
     pinned->cold_count = cc;
     if (cc <= 0) {
@@ -4970,17 +5026,32 @@ __global__ void MoEPackedDoorbellWaitKernel(
     const int* __restrict__ d_seq_counter,
     const int* __restrict__ d_cold_count,
     MoEPackedDecodePinned* __restrict__ pinned,
-    int* __restrict__ d_wait_done) {
-  if (*d_cold_count <= 0) {
+    int* __restrict__ d_wait_done,
+    int num_peers = 0,
+    const MoEPackedPeerDecodePinned* __restrict__ peer_pinned = nullptr) {
+  const bool wait_peers = peer_pinned != nullptr && num_peers > 0;
+  if (*d_cold_count <= 0 && !wait_peers) {
     return;
   }
   const int target_seq = *d_seq_counter;
-  volatile int32_t* done_ptr = &pinned->doorbell_done;
-  // Wrap-safe: the CPU has not finished target_seq while done - target is negative.
-  while (static_cast<int>(static_cast<unsigned int>(*done_ptr) - static_cast<unsigned int>(target_seq)) < 0) {
+  if (*d_cold_count > 0) {
+    volatile int32_t* done_ptr = &pinned->doorbell_done;
+    // Wrap-safe: the CPU has not finished target_seq while done - target is negative.
+    while (static_cast<int>(static_cast<unsigned int>(*done_ptr) - static_cast<unsigned int>(target_seq)) < 0) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    __nanosleep(64);
+      __nanosleep(64);
 #endif
+    }
+  }
+  if (wait_peers) {
+    for (int p = 0; p < num_peers; ++p) {
+      const volatile int32_t* peer_done_ptr = &peer_pinned[p].peer_doorbell_done;
+      while (static_cast<int>(static_cast<unsigned int>(*peer_done_ptr) - static_cast<unsigned int>(target_seq)) < 0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        __nanosleep(64);
+#endif
+      }
+    }
   }
   __threadfence_system();
   if (d_wait_done != nullptr) {
@@ -5045,6 +5116,8 @@ __global__ void MoEPackedL2PrefetchKernel(MoEPackedL2PrefetchRanges ranges,
 // The vectorized finalize reads 8 FP32 cold partial sums at a time; hidden_size % 8 == 0 keeps rows 32-byte aligned.
 static_assert(offsetof(MoEPackedDecodePinned, host_cold_output) % 16 == 0,
               "MoEPacked cold partial sums must be 16-byte aligned for float4 loads");
+static_assert(offsetof(MoEPackedPeerDecodePinned, host_peer_output) % 16 == 0,
+              "MoEPacked peer partial sums must be 16-byte aligned for float4 loads");
 
 // MoEPackedDoorbellWaitKernel + MoEPackedOffloadFinalizeVec8Kernel in one kernel: every block sums its resident
 // routes first, then its first thread waits for the CPU experts and the block adds their partial sums. The sums
@@ -5143,7 +5216,9 @@ __global__ __launch_bounds__(256) void MoEPackedOffloadFinalizeVec8Kernel(
     int num_rows,
     int hidden_size,
     int k,
-    CudaT* __restrict__ output) {
+    CudaT* __restrict__ output,
+    int num_peers = 0,
+    const MoEPackedPeerDecodePinned* __restrict__ peer_pinned = nullptr) {
   const int row = static_cast<int>(blockIdx.y);
   const int col8 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 8;
   if (row >= num_rows || col8 >= hidden_size) return;
@@ -5159,6 +5234,24 @@ __global__ __launch_bounds__(256) void MoEPackedOffloadFinalizeVec8Kernel(
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         sum[j] += sc * gguf_cuda::CudaTypeToFloat<CudaT>(vals[j]);
+      }
+    }
+  }
+  if (peer_pinned != nullptr && num_peers > 0) {
+    const int* d_peer_count = MoEPackedPeerCountSlot(d_cold_count);
+    for (int p = 0; p < num_peers; ++p) {
+      if (d_peer_count[p] > 0 && row < peer_pinned[p].num_rows) {
+        const float* peer_row = peer_pinned[p].host_peer_output + static_cast<int64_t>(row) * hidden_size + col8;
+        const float4 p_lo = __ldcv(reinterpret_cast<const float4*>(peer_row));
+        const float4 p_hi = __ldcv(reinterpret_cast<const float4*>(peer_row + 4));
+        sum[0] += p_lo.x;
+        sum[1] += p_lo.y;
+        sum[2] += p_lo.z;
+        sum[3] += p_lo.w;
+        sum[4] += p_hi.x;
+        sum[5] += p_hi.y;
+        sum[6] += p_hi.z;
+        sum[7] += p_hi.w;
       }
     }
   }
@@ -5193,7 +5286,9 @@ __global__ __launch_bounds__(256) void MoEPackedOffloadFinalizeKernel(
     int num_rows,
     int hidden_size,
     int k,
-    CudaT* __restrict__ output) {
+    CudaT* __restrict__ output,
+    int num_peers = 0,
+    const MoEPackedPeerDecodePinned* __restrict__ peer_pinned = nullptr) {
   const int row = static_cast<int>(blockIdx.y);
   const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (row >= num_rows || col >= hidden_size) return;
@@ -5207,10 +5302,292 @@ __global__ __launch_bounds__(256) void MoEPackedOffloadFinalizeKernel(
       sum += sc * gguf_cuda::CudaTypeToFloat<CudaT>(row_fc2[static_cast<int64_t>(r) * hidden_size]);
     }
   }
+  if (peer_pinned != nullptr && num_peers > 0) {
+    const int* d_peer_count = MoEPackedPeerCountSlot(d_cold_count);
+    for (int p = 0; p < num_peers; ++p) {
+      if (d_peer_count[p] > 0 && row < peer_pinned[p].num_rows) {
+        sum += __ldcv(peer_pinned[p].host_peer_output + static_cast<int64_t>(row) * hidden_size + col);
+      }
+    }
+  }
   if (*d_cold_count > 0 && row < pinned->num_rows) {
     sum += pinned->host_cold_output[static_cast<int64_t>(row) * hidden_size + col];
   }
   output[static_cast<int64_t>(row) * hidden_size + col] = gguf_cuda::FloatToCudaType<CudaT>(sum);
+}
+
+// Peer GPU (Tier-1) Wait + Input Copy + Tile Build Kernel (1 block of 512 threads, CUDA-graph-capturable).
+template <int kTileRoutes, typename CudaT>
+__global__ __launch_bounds__(512) void MoEPackedPeerWaitAndBuildTilesKernel(
+    const MoEPackedDecodePinned* __restrict__ primary_pinned,
+    MoEPackedPeerDecodePinned* __restrict__ peer_pinned,
+    int peer_resident_slots,
+    int hidden_size,
+    int* __restrict__ d_peer_last_seq,
+    int* __restrict__ d_peer_count,
+    int* __restrict__ d_peer_routes,
+    float* __restrict__ d_peer_scales,
+    int* __restrict__ d_sorted_routes,
+    MoEPackedTile* __restrict__ d_tiles,
+    int* __restrict__ d_num_tiles,
+    CudaT* __restrict__ d_peer_input,
+    const volatile int32_t* __restrict__ cancel_flag) {
+  __shared__ int s_counts[kMoEPackedMaxExperts];
+  __shared__ int s_cursor[kMoEPackedMaxExperts];
+  __shared__ int s_warp_routes[16];
+  __shared__ int s_warp_tiles[16];
+  __shared__ int s_peer_count;
+  __shared__ int s_num_rows;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  s_counts[tid] = 0;
+  if (tid == 0) {
+    const int last_seq = *d_peer_last_seq;
+    const volatile int32_t* req_ptr = &peer_pinned->peer_doorbell_seq;
+    int cur_seq = last_seq;
+    bool cancelled = false;
+    while (static_cast<int>(static_cast<unsigned int>(cur_seq = *req_ptr) - static_cast<unsigned int>(last_seq)) <= 0) {
+      // The primary failed before posting this step: do no work and keep the sequence so the next run stays in step.
+      if (cancel_flag != nullptr && *cancel_flag != 0) {
+        cancelled = true;
+        break;
+      }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+      __nanosleep(64);
+#endif
+    }
+    __threadfence_system();
+    if (!cancelled) *d_peer_last_seq = cur_seq;
+    const int nr = cancelled ? 0 : peer_pinned->num_rows;
+    const int pc = cancelled ? 0 : peer_pinned->peer_count;
+    s_num_rows = (nr > 0 && nr <= kMoEPackedMaxDecodeRows) ? nr : 0;
+    s_peer_count = (pc > 0 && pc <= kMoEPackedMaxDecodeRoutes) ? pc : 0;
+    *d_peer_count = s_peer_count;
+  }
+  __syncthreads();
+
+  const int pc = s_peer_count;
+  const int nr = s_num_rows;
+  if (pc <= 0 || nr <= 0) {
+    if (tid == 0) {
+      *d_num_tiles = 0;
+    }
+    return;
+  }
+
+  // Copy input activations from mapped host memory into peer GPU L2/VRAM.
+  const int total_elems = nr * hidden_size;
+  if ((total_elems & 7) == 0) {
+    const int total_u4 = total_elems >> 3;
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(primary_pinned->host_input);
+    uint4* dst_u4 = reinterpret_cast<uint4*>(d_peer_input);
+    for (int idx = tid; idx < total_u4; idx += 512) {
+      dst_u4[idx] = src_u4[idx];
+    }
+  } else {
+    uint16_t* dst_u16 = reinterpret_cast<uint16_t*>(d_peer_input);
+    for (int idx = tid; idx < total_elems; idx += 512) {
+      dst_u16[idx] = primary_pinned->host_input[idx];
+    }
+  }
+
+  for (int i = tid; i < pc; i += 512) {
+    const int r = peer_pinned->peer_routes[i];
+    const int pslot = peer_pinned->peer_slots[i];
+    const float sc = peer_pinned->peer_scales[i];
+    d_peer_routes[i] = r;
+    d_peer_scales[i] = sc;
+    if (static_cast<unsigned int>(pslot) < static_cast<unsigned int>(peer_resident_slots)) {
+      atomicAdd(&s_counts[pslot], 1);
+    }
+  }
+  __syncthreads();
+
+  const int c = (tid < peer_resident_slots) ? s_counts[tid] : 0;
+  const int n_tiles = (c + kTileRoutes - 1) / kTileRoutes;
+
+  int r_scan = c;
+  int t_scan = n_tiles;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int r_up = __shfl_up_sync(0xFFFFFFFFu, r_scan, offset);
+    const int t_up = __shfl_up_sync(0xFFFFFFFFu, t_scan, offset);
+    if (lane >= offset) {
+      r_scan += r_up;
+      t_scan += t_up;
+    }
+  }
+  if (lane == 31) {
+    s_warp_routes[warp] = r_scan;
+    s_warp_tiles[warp] = t_scan;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    int wr = (lane < 16) ? s_warp_routes[lane] : 0;
+    int wt = (lane < 16) ? s_warp_tiles[lane] : 0;
+#pragma unroll
+    for (int offset = 1; offset < 16; offset <<= 1) {
+      const int wr_up = __shfl_up_sync(0xFFFFFFFFu, wr, offset);
+      const int wt_up = __shfl_up_sync(0xFFFFFFFFu, wt, offset);
+      if (lane >= offset) {
+        wr += wr_up;
+        wt += wt_up;
+      }
+    }
+    if (lane < 16) {
+      s_warp_routes[lane] = wr;
+      s_warp_tiles[lane] = wt;
+    }
+    if (lane == 15) {
+      *d_num_tiles = wt;
+    }
+  }
+  __syncthreads();
+
+  const int warp_r_base = (warp > 0) ? s_warp_routes[warp - 1] : 0;
+  const int warp_t_base = (warp > 0) ? s_warp_tiles[warp - 1] : 0;
+  const int exc_r = warp_r_base + r_scan - c;
+  const int exc_t = warp_t_base + t_scan - n_tiles;
+  if (tid < peer_resident_slots) {
+    s_cursor[tid] = exc_r;
+  }
+  __syncthreads();
+
+  for (int i = tid; i < pc; i += 512) {
+    const int r = d_peer_routes[i];
+    const int pslot = peer_pinned->peer_slots[i];
+    if (static_cast<unsigned int>(pslot) < static_cast<unsigned int>(peer_resident_slots)) {
+      const int pos = atomicAdd(&s_cursor[pslot], 1);
+      d_sorted_routes[pos] = r;
+    }
+  }
+
+  if (tid < peer_resident_slots && n_tiles > 0) {
+    for (int t = 0; t < n_tiles; ++t) {
+      MoEPackedTile tile{};
+      tile.expert = tid;
+      tile.start_route = exc_r + t * kTileRoutes;
+      const int rem = c - t * kTileRoutes;
+      tile.count = rem < kTileRoutes ? rem : kTileRoutes;
+      tile.pad = 0;
+      d_tiles[exc_t + t] = tile;
+    }
+  }
+}
+
+template <typename CudaT>
+__global__ __launch_bounds__(256) void MoEPackedPeerReduceAndDoneKernel(
+    const CudaT* __restrict__ d_fc2_out,
+    const int* __restrict__ d_peer_last_seq,
+    const int* __restrict__ d_peer_count,
+    const int* __restrict__ d_peer_routes,
+    const float* __restrict__ d_peer_scales,
+    unsigned int* __restrict__ d_peer_arrive,
+    MoEPackedPeerDecodePinned* __restrict__ peer_pinned,
+    int hidden_size,
+    int k) {
+  __shared__ int s_routes[kMoEPackedMaxDecodeK];
+  __shared__ float s_scales[kMoEPackedMaxDecodeK];
+  __shared__ int s_cnt;
+
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int pc = *d_peer_count;
+
+  if (pc > 0) {
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+    for (int i = tid; i < pc; i += 256) {
+      const int r = d_peer_routes[i];
+      if ((r / k) == row) {
+        const int idx = atomicAdd(&s_cnt, 1);
+        if (idx < kMoEPackedMaxDecodeK) {
+          s_routes[idx] = r;
+          s_scales[idx] = d_peer_scales[i];
+        }
+      }
+    }
+    __syncthreads();
+
+    const int rc = s_cnt < kMoEPackedMaxDecodeK ? s_cnt : kMoEPackedMaxDecodeK;
+    if ((hidden_size & 7) == 0) {
+      for (int col8 = tid * 8; col8 < hidden_size; col8 += 256 * 8) {
+        float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int m = 0; m < rc; ++m) {
+          const float sc = s_scales[m];
+          const uint4 v_u4 = __ldg(reinterpret_cast<const uint4*>(
+              d_fc2_out + static_cast<int64_t>(s_routes[m]) * hidden_size + col8));
+          const CudaT* vals = reinterpret_cast<const CudaT*>(&v_u4);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            sum[j] += sc * gguf_cuda::CudaTypeToFloat<CudaT>(vals[j]);
+          }
+        }
+        float* dst = peer_pinned->host_peer_output + static_cast<int64_t>(row) * hidden_size + col8;
+        *reinterpret_cast<float4*>(dst) = make_float4(sum[0], sum[1], sum[2], sum[3]);
+        *reinterpret_cast<float4*>(dst + 4) = make_float4(sum[4], sum[5], sum[6], sum[7]);
+      }
+    } else {
+      for (int col = tid; col < hidden_size; col += 256) {
+        float sum = 0.0f;
+        for (int m = 0; m < rc; ++m) {
+          sum += s_scales[m] *
+                 gguf_cuda::CudaTypeToFloat<CudaT>(d_fc2_out[static_cast<int64_t>(s_routes[m]) * hidden_size + col]);
+        }
+        peer_pinned->host_peer_output[static_cast<int64_t>(row) * hidden_size + col] = sum;
+      }
+    }
+    // Each writer publishes its own mapped-host stores before the barrier that precedes the arrival counter.
+    __threadfence_system();
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    __threadfence_system();
+    const unsigned int prev = atomicAdd(d_peer_arrive, 1u);
+    if (prev + 1u == gridDim.x) {
+      *d_peer_arrive = 0u;
+      __threadfence_system();
+      peer_pinned->peer_doorbell_done = *d_peer_last_seq;
+      __threadfence_system();
+    }
+  }
+}
+
+template <typename CudaT>
+__global__ __launch_bounds__(256) void MoEPackedAddInplaceVec8Kernel(
+    const CudaT* __restrict__ addend,
+    int64_t vec8_count,
+    CudaT* __restrict__ inout) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (idx >= vec8_count) return;
+  const uint4 a_u4 = reinterpret_cast<const uint4*>(inout)[idx];
+  const uint4 b_u4 = reinterpret_cast<const uint4*>(addend)[idx];
+  const CudaT* a_v = reinterpret_cast<const CudaT*>(&a_u4);
+  const CudaT* b_v = reinterpret_cast<const CudaT*>(&b_u4);
+  uint4 o_u4;
+  CudaT* o_v = reinterpret_cast<CudaT*>(&o_u4);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    o_v[j] = gguf_cuda::FloatToCudaType<CudaT>(
+        gguf_cuda::CudaTypeToFloat<CudaT>(a_v[j]) + gguf_cuda::CudaTypeToFloat<CudaT>(b_v[j]));
+  }
+  reinterpret_cast<uint4*>(inout)[idx] = o_u4;
+}
+
+template <typename CudaT>
+__global__ __launch_bounds__(256) void MoEPackedAddInplaceScalarKernel(
+    const CudaT* __restrict__ addend,
+    int64_t count,
+    CudaT* __restrict__ inout) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (idx >= count) return;
+  inout[idx] = gguf_cuda::FloatToCudaType<CudaT>(
+      gguf_cuda::CudaTypeToFloat<CudaT>(inout[idx]) + gguf_cuda::CudaTypeToFloat<CudaT>(addend[idx]));
 }
 
 // FC1 + SwiGLU and FC2 over 8-route tiles with SIMT kernels. Activation staging stays within CUDA's default
@@ -5253,6 +5630,87 @@ Status LaunchMoEPackedSimtTiles(
   return CUDA_CALL(cudaGetLastError());
 }
 
+// Decode workspace layout shared by the decode dispatch and the deferred (bridge) wait + finalize.
+template <typename CudaT>
+struct MoEPackedDecodeWorkspace {
+  int* d_seq_counter;
+  int* d_cold_count;
+  float* topk_scales;
+  int* topk_indices;
+  int* sorted_routes;
+  MoEPackedTile* tiles;
+  int* d_num_tiles;
+  int* uva_sorted_routes;
+  MoEPackedTile* uva_tiles;
+  int* d_uva_num_tiles;
+  CudaT* fc1_out;
+  CudaT* fc2_out;
+};
+
+template <typename CudaT>
+MoEPackedDecodeWorkspace<CudaT> CarveMoEPackedDecodeWorkspace(void* d_decode_ws, int inter_size) {
+  MoEPackedDecodeWorkspace<CudaT> ws{};
+  uint8_t* ws_ptr = static_cast<uint8_t*>(d_decode_ws);
+  ws.d_seq_counter = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(sizeof(int));
+  ws.d_cold_count = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(sizeof(int));
+  ws.topk_scales = reinterpret_cast<float*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(float));
+  ws.topk_indices = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(int));
+  ws.sorted_routes = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(int));
+  ws.tiles = reinterpret_cast<MoEPackedTile*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(MoEPackedTile));
+  ws.d_num_tiles = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(sizeof(int));
+  ws.uva_sorted_routes = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(int));
+  ws.uva_tiles = reinterpret_cast<MoEPackedTile*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(MoEPackedTile));
+  ws.d_uva_num_tiles = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(sizeof(int));
+  ws.fc1_out = reinterpret_cast<CudaT*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * inter_size * sizeof(CudaT));
+  ws.fc2_out = reinterpret_cast<CudaT*>(ws_ptr);
+  return ws;
+}
+
+// Waits for the CPU and peer-GPU doorbells of the last decode step and combines all partial sums into `output`.
+template <typename CudaT>
+Status DispatchMoEPackedWaitAndFinalizeCuda(
+    cudaStream_t stream,
+    int num_rows,
+    int hidden_size,
+    int inter_size,
+    int k,
+    void* d_decode_ws,
+    MoEPackedDecodePinned* pinned_dev,
+    int num_peers,
+    MoEPackedPeerDecodePinned* peer_pinned_dev,
+    int* d_wait_done,
+    CudaT* output) {
+  if (num_rows <= 0) return Status::OK();
+  const MoEPackedDecodeWorkspace<CudaT> ws = CarveMoEPackedDecodeWorkspace<CudaT>(d_decode_ws, inter_size);
+  MoEPackedDoorbellWaitKernel<<<1, 1, 0, stream>>>(
+      ws.d_seq_counter, ws.d_cold_count, pinned_dev, d_wait_done, num_peers, peer_pinned_dev);
+  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+  if ((hidden_size & 7) == 0 && (reinterpret_cast<uintptr_t>(output) & 15u) == 0) {
+    const int vec_cols = hidden_size >> 3;
+    const dim3 fin_grid(static_cast<unsigned int>((vec_cols + 255) / 256), static_cast<unsigned int>(num_rows));
+    MoEPackedOffloadFinalizeVec8Kernel<CudaT><<<fin_grid, 256, 0, stream>>>(
+        ws.fc2_out, ws.topk_scales, ws.d_cold_count, pinned_dev, num_rows, hidden_size, k, output,
+        num_peers, peer_pinned_dev);
+  } else {
+    const dim3 fin_grid(static_cast<unsigned int>((hidden_size + 255) / 256), static_cast<unsigned int>(num_rows));
+    MoEPackedOffloadFinalizeKernel<CudaT><<<fin_grid, 256, 0, stream>>>(
+        ws.fc2_out, ws.topk_scales, ws.d_cold_count, pinned_dev, num_rows, hidden_size, k, output,
+        num_peers, peer_pinned_dev);
+  }
+  return CUDA_CALL(cudaGetLastError());
+}
+
 template <typename CudaT>
 Status DispatchMoEPackedOffloadDecodeCuda(
     cudaStream_t stream,
@@ -5277,8 +5735,20 @@ Status DispatchMoEPackedOffloadDecodeCuda(
     int uva_share_256,
     int active_rows,
     const int64_t* d_active_rows,
-    const MoEPackedL2Prefetch* l2_prefetch) {
+    const MoEPackedL2Prefetch* l2_prefetch,
+    const int* d_peer_expert_to_slot,
+    int num_peers,
+    MoEPackedPeerDecodePinned* peer_pinned_dev,
+    bool defer_wait_finalize) {
   if (params.num_rows == 0) return Status::OK();
+  if (d_peer_expert_to_slot == nullptr || peer_pinned_dev == nullptr) {
+    num_peers = 0;
+  }
+  const bool has_peers = num_peers > 0;
+  if (!has_peers) {
+    d_peer_expert_to_slot = nullptr;
+    peer_pinned_dev = nullptr;
+  }
   const int eff_rows = (active_rows > 0 && active_rows < params.num_rows) ? active_rows : params.num_rows;
   const int total_routes = eff_rows * params.k;
   const int max_tiles = total_routes;
@@ -5288,41 +5758,19 @@ Status DispatchMoEPackedOffloadDecodeCuda(
                                 ? uva_share_256
                                 : 0;
 
-  uint8_t* ws_ptr = static_cast<uint8_t*>(d_decode_ws);
-  int* d_seq_counter = reinterpret_cast<int*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(sizeof(int));
-
-  int* d_cold_count = reinterpret_cast<int*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(sizeof(int));
-
-  float* topk_scales = reinterpret_cast<float*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(float));
-
-  int* topk_indices = reinterpret_cast<int*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(int));
-
-  int* sorted_routes = reinterpret_cast<int*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(int));
-
-  MoEPackedTile* tiles = reinterpret_cast<MoEPackedTile*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(MoEPackedTile));
-
-  int* d_num_tiles = reinterpret_cast<int*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(sizeof(int));
-
-  int* uva_sorted_routes = reinterpret_cast<int*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(int));
-
-  MoEPackedTile* uva_tiles = reinterpret_cast<MoEPackedTile*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(MoEPackedTile));
-
-  int* d_uva_num_tiles = reinterpret_cast<int*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(sizeof(int));
-
-  CudaT* fc1_out = reinterpret_cast<CudaT*>(ws_ptr);
-  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * params.inter_size * sizeof(CudaT));
-
-  CudaT* fc2_out = reinterpret_cast<CudaT*>(ws_ptr);
+  const MoEPackedDecodeWorkspace<CudaT> ws = CarveMoEPackedDecodeWorkspace<CudaT>(d_decode_ws, params.inter_size);
+  int* d_seq_counter = ws.d_seq_counter;
+  int* d_cold_count = ws.d_cold_count;
+  float* topk_scales = ws.topk_scales;
+  int* topk_indices = ws.topk_indices;
+  int* sorted_routes = ws.sorted_routes;
+  MoEPackedTile* tiles = ws.tiles;
+  int* d_num_tiles = ws.d_num_tiles;
+  int* uva_sorted_routes = ws.uva_sorted_routes;
+  MoEPackedTile* uva_tiles = ws.uva_tiles;
+  int* d_uva_num_tiles = ws.d_uva_num_tiles;
+  CudaT* fc1_out = ws.fc1_out;
+  CudaT* fc2_out = ws.fc2_out;
 
   // 1. Router (sigmoid+bias or softmax + TopK, fused into classify below when standard 512-expert softmax applies)
   static const bool fuse_route =
@@ -5404,29 +5852,29 @@ Status DispatchMoEPackedOffloadDecodeCuda(
       config.attrs = attr;
       config.numAttrs = 1;
       launched = cudaLaunchKernelEx(
-                     &config, classify, input, topk_scales, topk_indices, d_expert_to_slot, params.num_rows,
-                     params.num_experts, params.hidden_size, params.k, resident_slots, min_expert_weight,
-                     skip_tail_cold_only, sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
-                     d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share, uva_sorted_routes, uva_tiles,
+                     &config, classify, input, topk_scales, topk_indices, d_expert_to_slot, d_peer_expert_to_slot,
+                     params.num_rows, params.num_experts, params.hidden_size, params.k, resident_slots, num_peers,
+                     min_expert_weight, skip_tail_cold_only, sorted_routes, tiles, d_num_tiles, d_seq_counter,
+                     d_cold_count, pinned_dev, peer_pinned_dev, d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share, uva_sorted_routes, uva_tiles,
                      d_uva_num_tiles, eff_rows, d_active_rows, static_cast<const CudaT*>(router_probs),
                      params.normalize_routing_weights) == cudaSuccess;
       if (!launched) static_cast<void>(cudaGetLastError());
     }
     if (!launched) {
       classify<<<1, 512, 0, stream>>>(
-          input, topk_scales, topk_indices, d_expert_to_slot, params.num_rows, params.num_experts,
-          params.hidden_size, params.k, resident_slots, min_expert_weight, skip_tail_cold_only,
-          sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
-          d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share,
+          input, topk_scales, topk_indices, d_expert_to_slot, d_peer_expert_to_slot, params.num_rows,
+          params.num_experts, params.hidden_size, params.k, resident_slots, num_peers, min_expert_weight,
+          skip_tail_cold_only, sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
+          peer_pinned_dev, d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share,
           uva_sorted_routes, uva_tiles, d_uva_num_tiles, eff_rows, d_active_rows,
           static_cast<const CudaT*>(router_probs), params.normalize_routing_weights);
     }
   } else {
     MoEPackedOffloadClassifyAndBuildTilesKernel<8, CudaT><<<1, 512, 0, stream>>>(
-        input, topk_scales, topk_indices, d_expert_to_slot, params.num_rows, params.num_experts,
-        params.hidden_size, params.k, resident_slots, min_expert_weight, skip_tail_cold_only,
-        sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
-        d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share,
+        input, topk_scales, topk_indices, d_expert_to_slot, d_peer_expert_to_slot, params.num_rows,
+        params.num_experts, params.hidden_size, params.k, resident_slots, num_peers, min_expert_weight,
+        skip_tail_cold_only, sorted_routes, tiles, d_num_tiles, d_seq_counter, d_cold_count, pinned_dev,
+        peer_pinned_dev, d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, eff_uva_share,
         uva_sorted_routes, uva_tiles, d_uva_num_tiles, eff_rows, d_active_rows);
   }
   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
@@ -5482,6 +5930,11 @@ Status DispatchMoEPackedOffloadDecodeCuda(
     }
   }
 
+  if (defer_wait_finalize) {
+    // The shared-expert bridge runs the wait + finalize after the overlapped shared-expert work.
+    return Status::OK();
+  }
+
   // 5. Wait for CPU doorbell completion and combine resident + cold outputs. While the CPU experts run, a side
   // stream pulls the next layer's dense weights into L2; the next MoE layer joins it. The wait publishes its end in
   // the padding of the cold-count slot (workspace slots are 256-byte aligned).
@@ -5499,7 +5952,7 @@ Status DispatchMoEPackedOffloadDecodeCuda(
       onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_FUSED_WAIT", 1) != 0;
   // IO-bound output may only be element-aligned.
   const bool vec8 = (params.hidden_size & 7) == 0 && (reinterpret_cast<uintptr_t>(output) & 15u) == 0;
-  if (fuse_wait && vec8) {
+  if (fuse_wait && vec8 && !has_peers) {
     const dim3 fin_grid(static_cast<unsigned int>(((params.hidden_size >> 3) + 255) / 256),
                         static_cast<unsigned int>(params.num_rows));
     MoEPackedOffloadWaitFinalizeVec8Kernel<CudaT><<<fin_grid, 256, 0, stream>>>(
@@ -5508,20 +5961,102 @@ Status DispatchMoEPackedOffloadDecodeCuda(
     RecordMoEPackedWaitNode(stream, output, static_cast<size_t>(params.num_rows) * params.hidden_size * sizeof(CudaT));
     return CUDA_CALL(cudaGetLastError());
   }
-  MoEPackedDoorbellWaitKernel<<<1, 1, 0, stream>>>(d_seq_counter, d_cold_count, pinned_dev, d_wait_done);
+  return DispatchMoEPackedWaitAndFinalizeCuda<CudaT>(
+      stream, params.num_rows, params.hidden_size, params.inter_size, params.k, d_decode_ws, pinned_dev,
+      num_peers, peer_pinned_dev, d_wait_done, output);
+}
+
+template <typename CudaT>
+Status DispatchMoEPackedPeerDecodeStepCuda(
+    cudaStream_t peer_stream,
+    const uint8_t* peer_gate_bank,
+    const uint8_t* peer_up_bank,
+    const uint8_t* peer_down_bank,
+    int peer_resident_slots,
+    const MoEPackedParams& params,
+    void* d_peer_decode_ws,
+    const MoEPackedDecodePinned* primary_pinned_on_peer,
+    MoEPackedPeerDecodePinned* peer_pinned_on_peer,
+    const volatile int32_t* cancel_flag) {
+  if (params.num_rows <= 0) return Status::OK();
+  const int max_tiles = params.num_rows * params.k;
+
+  uint8_t* ws_ptr = static_cast<uint8_t*>(d_peer_decode_ws);
+  int* d_peer_last_seq = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(sizeof(int));
+
+  int* d_peer_count = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(sizeof(int));
+
+  unsigned int* d_peer_arrive = reinterpret_cast<unsigned int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(sizeof(unsigned int));
+
+  int* d_num_tiles = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(sizeof(int));
+
+  int* d_peer_routes = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(int));
+
+  float* d_peer_scales = reinterpret_cast<float*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(float));
+
+  int* d_sorted_routes = reinterpret_cast<int*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(int));
+
+  MoEPackedTile* d_tiles = reinterpret_cast<MoEPackedTile*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * sizeof(MoEPackedTile));
+
+  CudaT* d_peer_input = reinterpret_cast<CudaT*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRows) * kMoEPackedMaxHiddenSize * sizeof(CudaT));
+
+  CudaT* d_fc1_out = reinterpret_cast<CudaT*>(ws_ptr);
+  ws_ptr += AlignUpWorkspace(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * params.inter_size * sizeof(CudaT));
+
+  CudaT* d_fc2_out = reinterpret_cast<CudaT*>(ws_ptr);
+
+  MoEPackedPeerWaitAndBuildTilesKernel<8, CudaT><<<1, 512, 0, peer_stream>>>(
+      primary_pinned_on_peer, peer_pinned_on_peer, peer_resident_slots, params.hidden_size,
+      d_peer_last_seq, d_peer_count, d_peer_routes, d_peer_scales,
+      d_sorted_routes, d_tiles, d_num_tiles, d_peer_input, cancel_flag);
   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
-  if (vec8) {
-    const int vec_cols = params.hidden_size >> 3;
-    const dim3 fin_grid(static_cast<unsigned int>((vec_cols + 255) / 256),
-                        static_cast<unsigned int>(params.num_rows));
-    MoEPackedOffloadFinalizeVec8Kernel<CudaT><<<fin_grid, 256, 0, stream>>>(
-        fc2_out, topk_scales, d_cold_count, pinned_dev, params.num_rows, params.hidden_size, params.k, output);
-  } else {
-    const dim3 fin_grid(static_cast<unsigned int>((params.hidden_size + 255) / 256),
-                        static_cast<unsigned int>(params.num_rows));
-    MoEPackedOffloadFinalizeKernel<CudaT><<<fin_grid, 256, 0, stream>>>(
-        fc2_out, topk_scales, d_cold_count, pinned_dev, params.num_rows, params.hidden_size, params.k, output);
+
+  if (peer_resident_slots > 0 && peer_gate_bank != nullptr && peer_up_bank != nullptr && peer_down_bank != nullptr) {
+    bool launched_tc = false;
+    if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
+      if (params.bf16_tc_supported) {
+        const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8),
+                            static_cast<unsigned int>(max_tiles));
+        if (!LaunchMoEPackedFc1Pipe(peer_stream, d_peer_input, peer_gate_bank, peer_up_bank, d_sorted_routes,
+                                    d_tiles, d_num_tiles, params, d_fc1_out)) {
+          LaunchMoEPackedFc1DecodeBf16TcDispatch(
+              peer_stream, fc1_grid, d_peer_input, peer_gate_bank, peer_up_bank,
+              d_sorted_routes, d_tiles, d_num_tiles, params, d_fc1_out);
+        }
+        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+
+        const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 15) / 16),
+                            static_cast<unsigned int>(max_tiles));
+        if (!LaunchMoEPackedFc2Pipe(peer_stream, d_fc1_out, peer_down_bank, d_sorted_routes, d_tiles, d_num_tiles,
+                                    params, d_fc2_out)) {
+          LaunchMoEPackedFc2DecodeBf16TcDispatch(
+              peer_stream, fc2_grid, d_fc1_out, peer_down_bank,
+              d_sorted_routes, d_tiles, d_num_tiles, params, d_fc2_out);
+        }
+        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+        launched_tc = true;
+      }
+    }
+    if (!launched_tc) {
+      ORT_RETURN_IF_ERROR(LaunchMoEPackedSimtTiles<CudaT>(
+          peer_stream, d_peer_input, peer_gate_bank, peer_up_bank, peer_down_bank,
+          d_sorted_routes, d_tiles, d_num_tiles, max_tiles, params, d_fc1_out, d_fc2_out));
+    }
   }
+
+  const dim3 red_grid(static_cast<unsigned int>(params.num_rows));
+  MoEPackedPeerReduceAndDoneKernel<CudaT><<<red_grid, 256, 0, peer_stream>>>(
+      d_fc2_out, d_peer_last_seq, d_peer_count, d_peer_routes, d_peer_scales,
+      d_peer_arrive, peer_pinned_on_peer, params.hidden_size, params.k);
   return CUDA_CALL(cudaGetLastError());
 }
 
@@ -5677,21 +6212,103 @@ Status LaunchMoEPackedOffloadDecodeCuda(
     int uva_share_256,
     int active_rows,
     const int64_t* d_active_rows,
-    const MoEPackedL2Prefetch* l2_prefetch) {
+    const MoEPackedL2Prefetch* l2_prefetch,
+    const int* d_peer_expert_to_slot,
+    int num_peers,
+    MoEPackedPeerDecodePinned* peer_pinned_dev,
+    bool defer_wait_finalize) {
   if (is_bf16) {
     return DispatchMoEPackedOffloadDecodeCuda<__nv_bfloat16>(
         stream, static_cast<const __nv_bfloat16*>(input), router_probs,
         gpu_gate_bank, gpu_up_bank, gpu_down_bank, d_expert_to_slot, resident_slots, params,
         tail_sub_threshold, tail_sub_min_rank, min_expert_weight, skip_tail_cold_only,
         d_decode_ws, pinned_dev, static_cast<__nv_bfloat16*>(output),
-        d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, uva_share_256, active_rows, d_active_rows, l2_prefetch);
+        d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, uva_share_256, active_rows, d_active_rows, l2_prefetch,
+        d_peer_expert_to_slot, num_peers, peer_pinned_dev, defer_wait_finalize);
   }
   return DispatchMoEPackedOffloadDecodeCuda<half>(
       stream, static_cast<const half*>(input), router_probs,
       gpu_gate_bank, gpu_up_bank, gpu_down_bank, d_expert_to_slot, resident_slots, params,
       tail_sub_threshold, tail_sub_min_rank, min_expert_weight, skip_tail_cold_only,
       d_decode_ws, pinned_dev, static_cast<half*>(output),
-      d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, uva_share_256, active_rows, d_active_rows, l2_prefetch);
+      d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs, uva_share_256, active_rows, d_active_rows, l2_prefetch,
+      d_peer_expert_to_slot, num_peers, peer_pinned_dev, defer_wait_finalize);
+}
+
+Status LaunchMoEPackedDeferredFinalizeCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    int num_rows,
+    int hidden_size,
+    int inter_size,
+    int k,
+    void* d_decode_ws,
+    MoEPackedDecodePinned* pinned_dev,
+    int num_peers,
+    MoEPackedPeerDecodePinned* peer_pinned_dev,
+    void* output) {
+  if (is_bf16) {
+    return DispatchMoEPackedWaitAndFinalizeCuda<__nv_bfloat16>(
+        stream, num_rows, hidden_size, inter_size, k, d_decode_ws, pinned_dev,
+        num_peers, peer_pinned_dev, nullptr, static_cast<__nv_bfloat16*>(output));
+  }
+  return DispatchMoEPackedWaitAndFinalizeCuda<half>(
+      stream, num_rows, hidden_size, inter_size, k, d_decode_ws, pinned_dev,
+      num_peers, peer_pinned_dev, nullptr, static_cast<half*>(output));
+}
+
+Status LaunchMoEPackedPeerDecodeStepCuda(
+    cudaStream_t peer_stream,
+    bool is_bf16,
+    const uint8_t* peer_gate_bank,
+    const uint8_t* peer_up_bank,
+    const uint8_t* peer_down_bank,
+    int peer_resident_slots,
+    const MoEPackedParams& params,
+    void* d_peer_decode_ws,
+    const MoEPackedDecodePinned* primary_pinned_on_peer,
+    MoEPackedPeerDecodePinned* peer_pinned_on_peer,
+    const volatile int32_t* cancel_flag) {
+  if (is_bf16) {
+    return DispatchMoEPackedPeerDecodeStepCuda<__nv_bfloat16>(
+        peer_stream, peer_gate_bank, peer_up_bank, peer_down_bank, peer_resident_slots,
+        params, d_peer_decode_ws, primary_pinned_on_peer, peer_pinned_on_peer, cancel_flag);
+  }
+  return DispatchMoEPackedPeerDecodeStepCuda<half>(
+      peer_stream, peer_gate_bank, peer_up_bank, peer_down_bank, peer_resident_slots,
+      params, d_peer_decode_ws, primary_pinned_on_peer, peer_pinned_on_peer, cancel_flag);
+}
+
+Status LaunchMoEPackedAddInplaceCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* addend,
+    int64_t num_elements,
+    void* inout) {
+  if (num_elements <= 0) return Status::OK();
+  if ((num_elements & 7) == 0 &&
+      (reinterpret_cast<uintptr_t>(addend) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(inout) & 15u) == 0) {
+    const int64_t vec8 = num_elements >> 3;
+    const dim3 grid(static_cast<unsigned int>((vec8 + 255) / 256));
+    if (is_bf16) {
+      MoEPackedAddInplaceVec8Kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(addend), vec8, static_cast<__nv_bfloat16*>(inout));
+    } else {
+      MoEPackedAddInplaceVec8Kernel<half><<<grid, 256, 0, stream>>>(
+          static_cast<const half*>(addend), vec8, static_cast<half*>(inout));
+    }
+  } else {
+    const dim3 grid(static_cast<unsigned int>((num_elements + 255) / 256));
+    if (is_bf16) {
+      MoEPackedAddInplaceScalarKernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(addend), num_elements, static_cast<__nv_bfloat16*>(inout));
+    } else {
+      MoEPackedAddInplaceScalarKernel<half><<<grid, 256, 0, stream>>>(
+          static_cast<const half*>(addend), num_elements, static_cast<half*>(inout));
+    }
+  }
+  return CUDA_CALL(cudaGetLastError());
 }
 
 Status LaunchMoEPackedSoftmaxTopKCuda(
@@ -5998,6 +6615,88 @@ Status LaunchMoEPackedFinalizeOnlyCuda(
     }
   }
   return CUDA_CALL(cudaGetLastError());
+}
+
+namespace {
+template <typename CudaT, typename OutT>
+__global__ __launch_bounds__(256) void MoEPackedFinalizePartialsKernel(
+    const CudaT* __restrict__ fc2_out,
+    const float* __restrict__ topk_scales,
+    int num_rows,
+    int hidden_size,
+    int k,
+    MoEPackedPeerPartials peer_partials,
+    OutT* __restrict__ output) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (row >= num_rows || col >= hidden_size) return;
+  const float* scales = topk_scales + static_cast<int64_t>(row) * k;
+  const CudaT* row_fc2 = fc2_out + static_cast<int64_t>(row) * k * hidden_size + col;
+  float sum = 0.0f;
+  for (int r = 0; r < k; ++r) {
+    const float sc = scales[r];
+    if (sc == 0.0f) continue;
+    sum += sc * gguf_cuda::CudaTypeToFloat<CudaT>(row_fc2[static_cast<int64_t>(r) * hidden_size]);
+  }
+  const int64_t elem = static_cast<int64_t>(row) * hidden_size + col;
+  for (int p = 0; p < peer_partials.count; ++p) {
+    sum += peer_partials.ptr[p][elem];
+  }
+  if constexpr (std::is_same_v<OutT, float>) {
+    output[elem] = sum;
+  } else {
+    output[elem] = gguf_cuda::FloatToCudaType<OutT>(sum);
+  }
+}
+
+template <typename OutT>
+Status LaunchMoEPackedFinalizePartials(
+    cudaStream_t stream, bool is_bf16, const void* d_fc2_out, const float* d_topk_scales, int num_rows,
+    int hidden_size, int k, const MoEPackedPeerPartials& peer_partials, void* output) {
+  if (num_rows <= 0 || hidden_size <= 0) return Status::OK();
+  ORT_RETURN_IF_NOT(peer_partials.count >= 0 && peer_partials.count <= kMaxMoEPackedPeerDevices,
+                    "Invalid MoEPacked peer partial count ", peer_partials.count);
+  const dim3 grid(static_cast<unsigned int>((hidden_size + 255) / 256), static_cast<unsigned int>(num_rows));
+  if (is_bf16) {
+    using Out = std::conditional_t<std::is_same_v<OutT, float>, float, __nv_bfloat16>;
+    MoEPackedFinalizePartialsKernel<__nv_bfloat16, Out><<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(d_fc2_out), d_topk_scales, num_rows, hidden_size, k, peer_partials,
+        static_cast<Out*>(output));
+  } else {
+    using Out = std::conditional_t<std::is_same_v<OutT, float>, float, half>;
+    MoEPackedFinalizePartialsKernel<half, Out><<<grid, 256, 0, stream>>>(
+        static_cast<const half*>(d_fc2_out), d_topk_scales, num_rows, hidden_size, k, peer_partials,
+        static_cast<Out*>(output));
+  }
+  return CUDA_CALL(cudaGetLastError());
+}
+}  // namespace
+
+Status LaunchMoEPackedFinalizeOnlyF32Cuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* d_fc2_out,
+    const float* d_topk_scales,
+    int num_rows,
+    int hidden_size,
+    int k,
+    float* output) {
+  return LaunchMoEPackedFinalizePartials<float>(
+      stream, is_bf16, d_fc2_out, d_topk_scales, num_rows, hidden_size, k, MoEPackedPeerPartials{}, output);
+}
+
+Status LaunchMoEPackedFinalizeWithPeerPartialsCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* d_fc2_out,
+    const float* d_topk_scales,
+    int num_rows,
+    int hidden_size,
+    int k,
+    const MoEPackedPeerPartials& peer_partials,
+    void* output) {
+  return LaunchMoEPackedFinalizePartials<void>(
+      stream, is_bf16, d_fc2_out, d_topk_scales, num_rows, hidden_size, k, peer_partials, output);
 }
 
 }  // namespace cuda

@@ -17,9 +17,11 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -310,6 +312,121 @@ inline void MaybeTrimPostWarmupWorkingSet(const void* session_scope) noexcept {
   }
 #endif
 }
+
+// Windows: pages a thread faults in carry the thread's memory priority, and low-priority standby pages are repurposed
+// first. Prefill streams every cold expert of a long prompt through the file mapping once; faulting those pages at a low
+// priority lets the memory manager keep the cold experts that decode reuses. ORT_QMOE_WIN_PREFILL_MEMPRIO selects the
+// priority (1 = very low, the default .. 5 = normal); 0 leaves the thread priority unchanged.
+inline int PrefillMemoryPriority() noexcept {
+  static const int priority = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_WIN_PREFILL_MEMPRIO", 1);
+  return (priority >= 1 && priority <= 5) ? priority : 0;
+}
+
+class ScopedPrefillMemoryPriority final {
+ public:
+  ScopedPrefillMemoryPriority() noexcept {
+#if defined(_WIN32)
+    const int priority = PrefillMemoryPriority();
+    if (priority == 0) return;
+    if (GetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &orig_, sizeof(orig_)) == FALSE) return;
+    MEMORY_PRIORITY_INFORMATION low{};
+    low.MemoryPriority = static_cast<ULONG>(priority);
+    active_ = SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &low, sizeof(low)) != FALSE;
+#endif
+  }
+  ~ScopedPrefillMemoryPriority() {
+#if defined(_WIN32)
+    if (active_) {
+      static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &orig_, sizeof(orig_)));
+    }
+#endif
+  }
+  ScopedPrefillMemoryPriority(const ScopedPrefillMemoryPriority&) = delete;
+  ScopedPrefillMemoryPriority& operator=(const ScopedPrefillMemoryPriority&) = delete;
+
+ private:
+#if defined(_WIN32)
+  MEMORY_PRIORITY_INFORMATION orig_{};
+  bool active_ = false;
+#endif
+};
+
+#if defined(_WIN32)
+using MappedPrefetchRanges = InlinedVector<WIN32_MEMORY_RANGE_ENTRY, 64>;
+
+// Issues PrefetchVirtualMemory for file-mapped expert ranges on a helper thread, so the caller's work starts at once and
+// only waits for pages whose reads are still in flight. Each request carries the memory priority its pages are read at
+// (0 = normal). Requests are a best-effort hint: when the worker falls behind, the oldest queued request is dropped.
+// Provider teardown joins the worker (Shutdown) before the library unloads, like the doorbell service.
+class MappedPrefetchService final {
+ public:
+  static MappedPrefetchService& Instance() {
+    static MappedPrefetchService instance;
+    return instance;
+  }
+
+  void Post(MappedPrefetchRanges&& ranges, int memory_priority) {
+    if (ranges.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!worker_.joinable()) {
+      stop_ = false;
+      worker_ = std::thread([this] { Loop(); });
+    }
+    constexpr size_t kMaxQueued = 4;
+    if (queue_.size() >= kMaxQueued) queue_.pop_front();
+    queue_.push_back(Request{std::move(ranges), memory_priority});
+    cv_.notify_one();
+  }
+
+  void Shutdown() noexcept {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!worker_.joinable()) return;
+      stop_ = true;
+      cv_.notify_one();
+    }
+    worker_.join();
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_.clear();
+    stop_ = false;
+  }
+
+ private:
+  struct Request {
+    MappedPrefetchRanges ranges;
+    int memory_priority;
+  };
+
+  void Loop() {
+    int current_priority = -1;
+    for (;;) {
+      Request request;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+        if (stop_) return;
+        request = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      const int priority = request.memory_priority > 0 ? request.memory_priority : MEMORY_PRIORITY_NORMAL;
+      if (priority != current_priority) {
+        MEMORY_PRIORITY_INFORMATION info{};
+        info.MemoryPriority = static_cast<ULONG>(priority);
+        static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &info, sizeof(info)));
+        current_priority = priority;
+      }
+      static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), static_cast<ULONG_PTR>(request.ranges.size()),
+                                              request.ranges.data(), 0));
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<Request> queue_;
+  std::thread worker_;
+  bool stop_ = false;
+};
+#endif
 
 inline int QMoEPrefillTotalTokens(const void* session_scope, int default_value) noexcept {
   const auto* controls = RunControlsOf(session_scope);
@@ -1804,7 +1921,7 @@ bool TryPrepareQMoEPrefillDmaLayer(
       }
       for (int b = 0; b < 2; ++b) {
         void* hptr = nullptr;
-        if (cudaHostAlloc(&hptr, host_pass_bytes, cudaHostAllocDefault) == cudaSuccess) {
+        if (cudaHostAlloc(&hptr, host_pass_bytes, cudaHostAllocPortable) == cudaSuccess) {
           state.host_staging[b] = static_cast<uint8_t*>(hptr);
         }
       }
@@ -2248,38 +2365,351 @@ struct QMoEOffload::AsyncTile {
   bool staged_for_run_end = false;
 };
 
-struct QMoESharedExpertBridge {
-  static constexpr int kMaxRegisteredNames = 256;
-  static constexpr int kMaxNameLen = 128;
-  std::atomic<int> lock{0};
-  std::atomic<int> num_registered{0};
-  char registered_routed_names[kMaxRegisteredNames][kMaxNameLen]{};
-  bool pending = false;
-  cudaStream_t stream = nullptr;
-  const void* routed_output_ptr = nullptr;
-  int tile_rows = 0;
-  int hidden_size = 0;
-  int (*launch_deferred)(void* ctx, cudaStream_t stream, void* shared_out_ptr, int trigger) = nullptr;
-  void* ctx = nullptr;
+namespace {
 
-  bool IsRoutedNameRegistered(const char* name) const noexcept {
-    if (!name || !*name) return false;
-    const int n = num_registered.load(std::memory_order_acquire);
-    for (int i = 0; i < n; ++i) {
-      if (std::strncmp(registered_routed_names[i], name, kMaxNameLen - 1) == 0) {
-        return true;
+struct QMoESharedPeerPrefillEngine {
+  std::mutex api_mu;
+  int primary_device_id = -1;
+  int peer_device_id = -1;
+  cudaStream_t peer_stream = nullptr;
+  cudaEvent_t done_event = nullptr;
+  cudaEvent_t primary_consumed_event = nullptr;
+  bool primary_consumed_recorded = false;
+  onnxruntime::cuda::QMoESessionLandingRing landing_ring;
+
+  size_t tile_byte_cap = 0;
+  size_t route_cap = 0;
+  size_t scratch_byte_cap = 0;
+  uint8_t* d_peer_in = nullptr;
+  uint8_t* d_peer_out = nullptr;
+  uint8_t* d_peer_scratch = nullptr;
+
+  uint8_t* h_tile_in = nullptr;
+  // FP32 partial sums [tile_rows, hidden] so the cross-device combine rounds only once.
+  uint8_t* h_tile_out = nullptr;
+  void* d_tile_out_on_primary = nullptr;
+  float* h_primary_scales = nullptr;
+  float* h_peer_scales = nullptr;
+  int* h_peer_hit_ids = nullptr;
+  int* h_peer_hit_compact = nullptr;
+  int* h_peer_stream_ids = nullptr;
+  int* h_peer_stream_compact = nullptr;
+  size_t stream_meta_cap = 0;
+
+  std::mutex job_mu;
+  std::condition_variable job_cv;
+  std::condition_variable done_cv;
+  std::function<Status()> pending_job;
+  Status last_status{Status::OK()};
+  bool job_busy = false;
+  bool stop_worker = false;
+  std::thread worker_thread;
+
+  static constexpr int kStageHelperThreads = 3;
+  std::mutex stage_mu;
+  std::condition_variable stage_cv;
+  std::condition_variable stage_done_cv;
+  std::function<void(ptrdiff_t)> stage_fn;
+  ptrdiff_t stage_total_tasks = 0;
+  std::atomic<ptrdiff_t> stage_next_task{0};
+  int stage_active_workers = 0;
+  uint64_t stage_epoch = 0;
+  bool stop_stage = false;
+  std::vector<std::thread> stage_threads;
+
+  ~QMoESharedPeerPrefillEngine() {
+    Shutdown();
+  }
+
+  void EnsureWorkersStarted() {
+    if (!worker_thread.joinable()) {
+      stop_worker = false;
+      worker_thread = std::thread([this]() {
+        for (;;) {
+          std::function<Status()> job;
+          {
+            std::unique_lock<std::mutex> lk(job_mu);
+            job_cv.wait(lk, [&]() { return stop_worker || static_cast<bool>(pending_job); });
+            if (stop_worker && !pending_job) return;
+            job = std::move(pending_job);
+            pending_job = nullptr;
+            job_busy = true;
+          }
+          Status st = Status::OK();
+          try {
+            st = job();
+          } catch (const std::exception& ex) {
+            st = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload peer prefill worker exception: ", ex.what());
+          }
+          {
+            std::lock_guard<std::mutex> lk(job_mu);
+            last_status = std::move(st);
+            job_busy = false;
+          }
+          done_cv.notify_all();
+        }
+      });
+    }
+    if (stage_threads.empty()) {
+      stop_stage = false;
+      stage_threads.reserve(kStageHelperThreads);
+      for (int w = 0; w < kStageHelperThreads; ++w) {
+        stage_threads.emplace_back([this]() {
+          uint64_t seen_epoch = 0;
+          for (;;) {
+            std::function<void(ptrdiff_t)> fn;
+            ptrdiff_t total = 0;
+            {
+              std::unique_lock<std::mutex> lk(stage_mu);
+              stage_cv.wait(lk, [&]() { return stop_stage || stage_epoch != seen_epoch; });
+              if (stop_stage) return;
+              seen_epoch = stage_epoch;
+              fn = stage_fn;
+              total = stage_total_tasks;
+            }
+            for (;;) {
+              const ptrdiff_t idx = stage_next_task.fetch_add(1, std::memory_order_relaxed);
+              if (idx >= total) break;
+              fn(idx);
+            }
+            {
+              std::lock_guard<std::mutex> lk(stage_mu);
+              if (--stage_active_workers == 0) {
+                stage_done_cv.notify_all();
+              }
+            }
+          }
+        });
       }
     }
-    return false;
+  }
+
+  template <typename Fn>
+  void ParallelStage(ptrdiff_t num_tasks, Fn&& fn) {
+    if (num_tasks <= 0) return;
+    if (num_tasks == 1 || stage_threads.empty()) {
+      for (ptrdiff_t i = 0; i < num_tasks; ++i) fn(i);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(stage_mu);
+      stage_fn = [&](ptrdiff_t idx) { fn(idx); };
+      stage_total_tasks = num_tasks;
+      stage_next_task.store(0, std::memory_order_relaxed);
+      stage_active_workers = static_cast<int>(stage_threads.size());
+      ++stage_epoch;
+    }
+    stage_cv.notify_all();
+    for (;;) {
+      const ptrdiff_t idx = stage_next_task.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= num_tasks) break;
+      fn(idx);
+    }
+    {
+      std::unique_lock<std::mutex> lk(stage_mu);
+      stage_done_cv.wait(lk, [&]() { return stage_active_workers == 0; });
+      stage_fn = nullptr;
+    }
+  }
+
+  // `req_tile_bytes` sizes the 16-bit input activations; the FP32 partial output takes twice that.
+  Status EnsureCapacity(int prim_dev, int p_dev, size_t req_tile_bytes, size_t req_routes,
+                        size_t req_stream_meta_ints, size_t req_scratch_bytes) {
+    EnsureWorkersStarted();
+    primary_device_id = prim_dev;
+    peer_device_id = p_dev;
+
+    int prev_dev = -1;
+    const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    auto restore = gsl::finally([prev_dev, has_prev]() {
+      if (has_prev) static_cast<void>(cudaSetDevice(prev_dev));
+    });
+
+    CUDA_RETURN_IF_ERROR(cudaSetDevice(prim_dev));
+    if (!primary_consumed_event) {
+      CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&primary_consumed_event, cudaEventDisableTiming));
+    }
+
+    CUDA_RETURN_IF_ERROR(cudaSetDevice(p_dev));
+    if (!peer_stream) {
+      CUDA_RETURN_IF_ERROR(cudaStreamCreateWithFlags(&peer_stream, cudaStreamNonBlocking));
+    }
+    if (!done_event) {
+      CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&done_event, cudaEventDisableTiming));
+    }
+
+    if (req_tile_bytes > tile_byte_cap) {
+      if (peer_stream) CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(peer_stream));
+      if (primary_consumed_recorded && primary_consumed_event) {
+        CUDA_RETURN_IF_ERROR(cudaSetDevice(prim_dev));
+        CUDA_RETURN_IF_ERROR(cudaEventSynchronize(primary_consumed_event));
+        CUDA_RETURN_IF_ERROR(cudaSetDevice(p_dev));
+        primary_consumed_recorded = false;
+      }
+      if (d_peer_in) { static_cast<void>(cudaFree(d_peer_in)); d_peer_in = nullptr; }
+      if (d_peer_out) { static_cast<void>(cudaFree(d_peer_out)); d_peer_out = nullptr; }
+      if (h_tile_in) { static_cast<void>(cudaFreeHost(h_tile_in)); h_tile_in = nullptr; }
+      if (h_tile_out) {
+        static_cast<void>(cudaFreeHost(h_tile_out));
+        h_tile_out = nullptr;
+        d_tile_out_on_primary = nullptr;
+      }
+      CUDA_RETURN_IF_ERROR(cudaMalloc(reinterpret_cast<void**>(&d_peer_in), req_tile_bytes));
+      CUDA_RETURN_IF_ERROR(cudaMalloc(reinterpret_cast<void**>(&d_peer_out), req_tile_bytes * 2));
+      CUDA_RETURN_IF_ERROR(cudaHostAlloc(reinterpret_cast<void**>(&h_tile_in), req_tile_bytes, cudaHostAllocPortable));
+      CUDA_RETURN_IF_ERROR(cudaHostAlloc(
+          reinterpret_cast<void**>(&h_tile_out), req_tile_bytes * 2, cudaHostAllocMapped | cudaHostAllocPortable));
+      CUDA_RETURN_IF_ERROR(cudaSetDevice(prim_dev));
+      CUDA_RETURN_IF_ERROR(cudaHostGetDevicePointer(&d_tile_out_on_primary, h_tile_out, 0));
+      CUDA_RETURN_IF_ERROR(cudaSetDevice(p_dev));
+      tile_byte_cap = req_tile_bytes;
+    }
+
+    if (req_scratch_bytes > scratch_byte_cap) {
+      if (peer_stream) CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(peer_stream));
+      if (d_peer_scratch) { static_cast<void>(cudaFree(d_peer_scratch)); d_peer_scratch = nullptr; }
+      CUDA_RETURN_IF_ERROR(cudaMalloc(reinterpret_cast<void**>(&d_peer_scratch), req_scratch_bytes));
+      scratch_byte_cap = req_scratch_bytes;
+    }
+
+    if (req_routes > route_cap) {
+      if (peer_stream) CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(peer_stream));
+      for (void** p : {reinterpret_cast<void**>(&h_primary_scales),
+                       reinterpret_cast<void**>(&h_peer_scales),
+                       reinterpret_cast<void**>(&h_peer_hit_ids),
+                       reinterpret_cast<void**>(&h_peer_hit_compact)}) {
+        if (*p) { static_cast<void>(cudaFreeHost(*p)); *p = nullptr; }
+      }
+      CUDA_RETURN_IF_ERROR(cudaHostAlloc(
+          reinterpret_cast<void**>(&h_primary_scales), req_routes * sizeof(float), cudaHostAllocPortable));
+      CUDA_RETURN_IF_ERROR(cudaHostAlloc(
+          reinterpret_cast<void**>(&h_peer_scales), req_routes * sizeof(float), cudaHostAllocPortable));
+      CUDA_RETURN_IF_ERROR(cudaHostAlloc(
+          reinterpret_cast<void**>(&h_peer_hit_ids), req_routes * sizeof(int), cudaHostAllocPortable));
+      CUDA_RETURN_IF_ERROR(cudaHostAlloc(
+          reinterpret_cast<void**>(&h_peer_hit_compact), req_routes * sizeof(int), cudaHostAllocPortable));
+      route_cap = req_routes;
+    }
+
+    if (req_stream_meta_ints > stream_meta_cap) {
+      if (peer_stream) CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(peer_stream));
+      if (h_peer_stream_ids) { static_cast<void>(cudaFreeHost(h_peer_stream_ids)); h_peer_stream_ids = nullptr; }
+      if (h_peer_stream_compact) { static_cast<void>(cudaFreeHost(h_peer_stream_compact)); h_peer_stream_compact = nullptr; }
+      CUDA_RETURN_IF_ERROR(cudaHostAlloc(
+          reinterpret_cast<void**>(&h_peer_stream_ids), req_stream_meta_ints * sizeof(int), cudaHostAllocPortable));
+      CUDA_RETURN_IF_ERROR(cudaHostAlloc(
+          reinterpret_cast<void**>(&h_peer_stream_compact), req_stream_meta_ints * sizeof(int), cudaHostAllocPortable));
+      stream_meta_cap = req_stream_meta_ints;
+    }
+    return Status::OK();
+  }
+
+  void Post(std::function<Status()> job) {
+    {
+      std::lock_guard<std::mutex> lk(job_mu);
+      pending_job = std::move(job);
+      job_busy = true;
+    }
+    job_cv.notify_one();
+  }
+
+  Status Wait() {
+    std::unique_lock<std::mutex> lk(job_mu);
+    done_cv.wait(lk, [&]() { return !job_busy && !pending_job; });
+    return last_status;
+  }
+
+  void Shutdown() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(job_mu);
+      stop_worker = true;
+    }
+    job_cv.notify_all();
+    if (worker_thread.joinable()) worker_thread.join();
+
+    {
+      std::lock_guard<std::mutex> lk(stage_mu);
+      stop_stage = true;
+    }
+    stage_cv.notify_all();
+    for (auto& t : stage_threads) {
+      if (t.joinable()) t.join();
+    }
+    stage_threads.clear();
+
+    landing_ring.Shutdown();
+
+    int prev_dev = -1;
+    const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (primary_device_id >= 0 && primary_consumed_event) {
+      if (cudaSetDevice(primary_device_id) == cudaSuccess) {
+        static_cast<void>(cudaEventDestroy(primary_consumed_event));
+      }
+      primary_consumed_event = nullptr;
+      primary_consumed_recorded = false;
+    }
+    if (peer_device_id >= 0 && cudaSetDevice(peer_device_id) == cudaSuccess) {
+      if (peer_stream) {
+        static_cast<void>(cudaStreamSynchronize(peer_stream));
+        static_cast<void>(cudaStreamDestroy(peer_stream));
+        peer_stream = nullptr;
+      }
+      if (done_event) {
+        static_cast<void>(cudaEventDestroy(done_event));
+        done_event = nullptr;
+      }
+      if (d_peer_in) { static_cast<void>(cudaFree(d_peer_in)); d_peer_in = nullptr; }
+      if (d_peer_out) { static_cast<void>(cudaFree(d_peer_out)); d_peer_out = nullptr; }
+      if (d_peer_scratch) { static_cast<void>(cudaFree(d_peer_scratch)); d_peer_scratch = nullptr; }
+    }
+    for (void** p : {reinterpret_cast<void**>(&h_tile_in),
+                     reinterpret_cast<void**>(&h_tile_out),
+                     reinterpret_cast<void**>(&h_primary_scales),
+                     reinterpret_cast<void**>(&h_peer_scales),
+                     reinterpret_cast<void**>(&h_peer_hit_ids),
+                     reinterpret_cast<void**>(&h_peer_hit_compact),
+                     reinterpret_cast<void**>(&h_peer_stream_ids),
+                     reinterpret_cast<void**>(&h_peer_stream_compact)}) {
+      if (*p) { static_cast<void>(cudaFreeHost(*p)); *p = nullptr; }
+    }
+    d_tile_out_on_primary = nullptr;
+    tile_byte_cap = 0;
+    route_cap = 0;
+    scratch_byte_cap = 0;
+    stream_meta_cap = 0;
+    if (has_prev) static_cast<void>(cudaSetDevice(prev_dev));
+  }
+
+  static QMoESharedPeerPrefillEngine& ForDevices(int primary_dev, int peer_dev) {
+    std::lock_guard<std::mutex> lk(RegistryMutex());
+    auto& entry = Registry()[{primary_dev, peer_dev}];
+    if (!entry) {
+      entry = std::make_unique<QMoESharedPeerPrefillEngine>();
+      entry->primary_device_id = primary_dev;
+      entry->peer_device_id = peer_dev;
+    }
+    return *entry;
+  }
+
+  static void ReleaseAll() noexcept {
+    std::lock_guard<std::mutex> lk(RegistryMutex());
+    for (auto& [k, v] : Registry()) {
+      if (v) v->Shutdown();
+    }
+  }
+
+ private:
+  static std::mutex& RegistryMutex() {
+    static std::mutex m;
+    return m;
+  }
+  static std::map<std::pair<int, int>, std::unique_ptr<QMoESharedPeerPrefillEngine>>& Registry() {
+    static std::map<std::pair<int, int>, std::unique_ptr<QMoESharedPeerPrefillEngine>> reg;
+    return reg;
   }
 };
 
-// The bridge is process-local state owned by this module and handed out through a typed accessor. A raw address is
-// never read from or published to the process environment, so an inherited or invalid value cannot redirect writes.
-inline QMoESharedExpertBridge* GetQMoESharedExpertBridge() noexcept {
-  static QMoESharedExpertBridge instance;
-  return &instance;
-}
+}  // namespace
 
 struct QMoEOffload::PersistentDecodeState {
   ResidentSlab scratch;
@@ -2292,6 +2722,14 @@ struct QMoEOffload::PersistentDecodeState {
   volatile uint64_t* doorbell_req_host = nullptr;
   volatile uint64_t* doorbell_done_host = nullptr;
   volatile int32_t* doorbell_tile_rows_host = nullptr;
+  volatile uint64_t* peer_doorbell_req_host = nullptr;
+  volatile uint64_t* peer_doorbell_done_host = nullptr;
+  std::array<uint8_t*, onnxruntime::moe_offload::kMaxPeerMoeDevices> d_pinned_on_peer{};
+  std::array<volatile uint64_t*, onnxruntime::moe_offload::kMaxPeerMoeDevices> d_peer_req_on_peer{};
+  std::array<volatile uint64_t*, onnxruntime::moe_offload::kMaxPeerMoeDevices> d_peer_done_on_peer{};
+  size_t last_host_index_offset = 0;
+  size_t last_host_input_offset = 0;
+  size_t last_host_result_offset = 0;
   QMoEOffloadTelemetry* telemetry = nullptr;
   uint64_t cpu_doorbell_wakeups = 0;
   int32_t* pinned_slot_table = nullptr;
@@ -2333,6 +2771,11 @@ struct QMoEOffload::PersistentDecodeState {
     doorbell_req_host = nullptr;
     doorbell_done_host = nullptr;
     doorbell_tile_rows_host = nullptr;
+    peer_doorbell_req_host = nullptr;
+    peer_doorbell_done_host = nullptr;
+    d_pinned_on_peer.fill(nullptr);
+    d_peer_req_on_peer.fill(nullptr);
+    d_peer_done_on_peer.fill(nullptr);
     pinned_slot_table = nullptr;
   }
 
@@ -2692,23 +3135,25 @@ class QMoEOffload::DoorbellService {
   void CheckAndCommitBeforeDoorbellRelease(const QMoEOffload* current_node) noexcept {
     if (!cross_layer_promo_enabled_ || promo_state_.load(std::memory_order_acquire) != kPromoEnqueued) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    const size_t n = nodes_.size();
-    if (n < 2) return;
-    const QMoEOffload* next_node = nodes_[cursor_ % n];
-    if (!next_node || next_node == current_node || promo_req_.node != next_node) return;
+    if (nodes_.size() < 2) return;
+    const QMoEOffload* target_node = promo_req_.node;
+    if (!target_node || target_node == current_node ||
+        std::find(nodes_.begin(), nodes_.end(), target_node) == nodes_.end()) {
+      return;
+    }
     // Publish only for a later layer of the servicing layer's own session that has not classified its routes for
     // this step. Anything else still depends on the old placement, so the request waits for the next boundary.
     if (!qmoe::CanPublishCrossLayerPromotion(current_node->DescribeCrossLayerSite(),
-                                             next_node->DescribeCrossLayerSite())) {
+                                             target_node->DescribeCrossLayerSite())) {
       return;
     }
     // A placement change since the request was planned (a promotion run by the target itself) invalidates its
     // slots; wait for the staged copy before dropping it so it cannot land in a reused slot.
-    if (promo_req_.placement_epoch != next_node->placement_epoch_) {
-      CancelPendingPromo(next_node);
+    if (promo_req_.placement_epoch != target_node->placement_epoch_) {
+      CancelPendingPromo(target_node);
       return;
     }
-    if (next_node->TryCommitCrossLayerPromotion(promo_req_)) {
+    if (target_node->TryCommitCrossLayerPromotion(promo_req_)) {
       promo_req_ = CrossLayerPromoRequest{};
       promo_state_.store(kPromoIdle, std::memory_order_release);
     }
@@ -2723,8 +3168,71 @@ QMoEOffload::LiveBackendCount::~LiveBackendCount() {
   g_live_offload_backends.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+namespace {
+// Direct file-mapped QMoE backends by (session controller, layer index), so a layer can queue the read-ahead of the next
+// layer's streamed experts. Entries are added on a backend's first large prefill and removed by its destructor; lookups
+// hold the mutex while they use the backend, so it cannot be destroyed in between.
+std::mutex g_mapped_layers_mutex;
+std::map<std::pair<const void*, int64_t>, const QMoEOffload*> g_mapped_layers;
+}  // namespace
+
+bool QMoEOffload::IsDirectMappedIntBank() const noexcept {
+  return (int4_bank_mode_ || int2_bank_mode_ || (int3_bank_mode_ && !expert_blocks_)) &&
+         !(host_cache_bytes_ > 0 && file_expert_store_.IsInitialized()) && !host_complement_mode_ &&
+         nvfp4_fc1_w_ && nvfp4_fc2_w_ && nvfp4_fc1_s_ && nvfp4_fc2_s_;
+}
+
+bool QMoEOffload::PostMappedNonResidentPrefetch() const {
+#if defined(_WIN32)
+  if (!IsDirectMappedIntBank()) return false;
+  if (mapped_prefetched_once_.load(std::memory_order_relaxed)) {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys >= (4ULL << 30)) {
+      return false;
+    }
+  }
+  const uint8_t* bank_base[4] = {static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()),
+                                 static_cast<const uint8_t*>(nvfp4_fc2_w_->DataRaw()),
+                                 static_cast<const uint8_t*>(nvfp4_fc1_s_->DataRaw()),
+                                 static_cast<const uint8_t*>(nvfp4_fc2_s_->DataRaw())};
+  MappedPrefetchRanges ranges;
+  ranges.reserve(256);
+  for (int expert = 0; expert < num_experts_;) {
+    const bool resident_any_gpu =
+        (static_cast<size_t>(expert) < expert_slot_.size() && expert_slot_[expert] >= 0) ||
+        (static_cast<size_t>(expert) < peer_expert_slot_.size() && peer_expert_slot_[expert] >= 0);
+    if (resident_any_gpu) {
+      ++expert;
+      continue;
+    }
+    int end_expert = expert + 1;
+    while (end_expert < num_experts_ &&
+           !((static_cast<size_t>(end_expert) < expert_slot_.size() && expert_slot_[end_expert] >= 0) ||
+             (static_cast<size_t>(end_expert) < peer_expert_slot_.size() && peer_expert_slot_[end_expert] >= 0))) {
+      ++end_expert;
+    }
+    const size_t span_cnt = static_cast<size_t>(end_expert - expert);
+    for (int b = 0; b < 4; ++b) {
+      ranges.push_back({const_cast<uint8_t*>(bank_base[b] + static_cast<size_t>(expert) * resident_bank_bytes_[b]),
+                        span_cnt * resident_bank_bytes_[b]});
+    }
+    expert = end_expert;
+  }
+  mapped_prefetched_once_.store(true, std::memory_order_relaxed);
+  MappedPrefetchService::Instance().Post(std::move(ranges), PrefillMemoryPriority());
+  return true;
+#else
+  return false;
+#endif
+}
+
 void QMoEOffload::ShutdownBackgroundServices() noexcept {
   if (g_live_offload_backends.load(std::memory_order_acquire) != 0) return;
+  QMoESharedPeerPrefillEngine::ReleaseAll();
+#if defined(_WIN32)
+  MappedPrefetchService::Instance().Shutdown();
+#endif
   // The doorbell worker can still create a shared pool while it starts, so it stops first.
   if (DoorbellService::Instance().Shutdown()) {
     ShutdownSharedSpinPools();
@@ -2774,10 +3282,12 @@ void QMoEOffload::ReleasePersistentDecodePinned() const noexcept {
 QMoEOffload::QMoEOffload(const OpKernelInfo& info,
                          const onnxruntime::moe_offload::MoeOffloadSessionPolicy& policy,
                          const onnxruntime::moe_offload::MoeExpertSourceDescriptor& desc,
-                         const onnxruntime::moe_offload::MoeNodeExecutionPlan& plan)
+                         const onnxruntime::moe_offload::MoeNodeExecutionPlan& plan,
+                         onnxruntime::moe_offload::IMoeOffloadNode* owner_node)
     : CudaKernel(info),
       MoEBase(info, GetDeviceProp()),
       v4_planned_mode_(true),
+      owner_node_(owner_node),
       v4_policy_(policy),
       v4_plan_(plan) {
   ORT_ENFORCE(!swiglu_limit_after_activation_, "QMoE offload does not support post-activation SwiGLU clipping.");
@@ -2865,7 +3375,6 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info,
     output0_name_ = info.node().OutputDefs()[0]->Name();
   }
 #endif
-  static_cast<void>(GetQMoESharedExpertBridge());
 
   ORT_ENFORCE(nvfp4_mode_, "QMoEOffload v4 planned backend currently requires quant_type in {'nvfp4', 'fp4', 'int'}.");
   InitializeNvfp4Offload(info);
@@ -2989,7 +3498,6 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info)
     output0_name_ = info.node().OutputDefs()[0]->Name();
   }
 #endif
-  static_cast<void>(GetQMoESharedExpertBridge());
 
   ORT_ENFORCE(info.GetAttrOrDefault<int64_t>("expert_weight_bits", 4) == 4,
               "QMoEOffload requires expert_weight_bits=4.");
@@ -3183,6 +3691,12 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info)
 }
 
 QMoEOffload::~QMoEOffload() {
+  {
+    std::lock_guard<std::mutex> lock(g_mapped_layers_mutex);
+    for (auto it = g_mapped_layers.begin(); it != g_mapped_layers.end();) {
+      it = (it->second == this) ? g_mapped_layers.erase(it) : std::next(it);
+    }
+  }
   int prev_dev = -1;
   const bool restore_dev = (device_id_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device_id_);
   if (restore_dev) {
@@ -3376,9 +3890,33 @@ QMoEOffload::~QMoEOffload() {
     SessionPromotionBudget::Instance().Release(session_controller_.get());
     promo_budget_retained_ = false;
   }
+  if (!context_failed && d_peer_slot_table_primary_) {
+    static_cast<void>(cudaFree(d_peer_slot_table_primary_));
+  }
+  d_peer_slot_table_primary_ = nullptr;
   file_expert_store_.Shutdown();
+  if (!context_failed) {
+    for (auto& pdev : peer_devices_) {
+      if (pdev.device_id >= 0 && cudaSetDevice(pdev.device_id) == cudaSuccess) {
+        if (pdev.resident_slab) static_cast<void>(cudaFree(pdev.resident_slab));
+        if (pdev.resident_fc1_bias_slab) static_cast<void>(cudaFree(pdev.resident_fc1_bias_slab));
+        if (pdev.fc2_bias_gpu) static_cast<void>(cudaFree(pdev.fc2_bias_gpu));
+        if (pdev.d_slot_table_peer) static_cast<void>(cudaFree(pdev.d_slot_table_peer));
+        if (pdev.d_decode_ws) static_cast<void>(cudaFree(pdev.d_decode_ws));
+      }
+      pdev.resident_slab = nullptr;
+      pdev.resident_fc1_bias_slab = nullptr;
+      pdev.fc2_bias_gpu = nullptr;
+      pdev.d_slot_table_peer = nullptr;
+      pdev.d_decode_ws = nullptr;
+    }
+  }
+  peer_devices_.clear();
   if (restore_dev) {
     static_cast<void>(cudaSetDevice(prev_dev));
+  }
+  else if (device_id_ >= 0) {
+    static_cast<void>(cudaSetDevice(device_id_));
   }
   if (!ssd_temp_file_.empty()) {
     std::remove(ssd_temp_file_.c_str());
@@ -3387,7 +3925,7 @@ QMoEOffload::~QMoEOffload() {
   if (cpu_timing_) {
     std::fprintf(stderr,
                  "QMoEOffload cpu layer=%lld calls=%llu routes=%llu cold_routes=%llu cold_experts=%llu cpu_us=%llu classify_us=%llu "
-                 "gap_in_us=%llu gap_in_n=%llu gap_out_us=%llu gap_out_n=%llu t1_us=%llu t2_us=%llu t3_us=%llu inter_n=%llu prep_us=%llu fc1_us=%llu fc2_us=%llu write_us=%llu\n",
+                 "gap_in_us=%llu gap_in_n=%llu gap_out_us=%llu gap_out_n=%llu t1_us=%llu t2_us=%llu t3_us=%llu inter_n=%llu prep_us=%llu fc1_us=%llu fc2_us=%llu write_us=%llu threads=%d\n",
                  static_cast<long long>(layer_index_), static_cast<unsigned long long>(timing_calls_),
                  static_cast<unsigned long long>(timing_routes_), static_cast<unsigned long long>(timing_cold_routes_),
                  static_cast<unsigned long long>(timing_cold_experts_), static_cast<unsigned long long>(timing_cpu_ns_ / 1000),
@@ -3397,12 +3935,14 @@ QMoEOffload::~QMoEOffload() {
                  static_cast<unsigned long long>(g_t1_ns.load() / 1000), static_cast<unsigned long long>(g_t2_ns.load() / 1000),
                  static_cast<unsigned long long>(g_t3_ns.load() / 1000), static_cast<unsigned long long>(g_inter_n.load()),
                  static_cast<unsigned long long>(timing_prep_ns_ / 1000), static_cast<unsigned long long>(timing_fc1_ns_ / 1000),
-                 static_cast<unsigned long long>(timing_fc2_ns_ / 1000), static_cast<unsigned long long>(timing_write_ns_ / 1000));
+                 static_cast<unsigned long long>(timing_fc2_ns_ / 1000), static_cast<unsigned long long>(timing_write_ns_ / 1000),
+                 cpu_threads_);
   }
   if (resident_log_) {
     std::fprintf(stderr,
                  "QMoEOffload resident layer=%lld slots=%d hit_routes=%llu routes=%llu promotions=%llu complement_writebacks=%llu ssd_hits=%llu ssd_pf_hits=%llu ssd_misses=%llu ssd_read_ms=%llu ssd_read_mib=%llu victim_swaps=%llu victim_swap_fallbacks=%llu\n",
-                 static_cast<long long>(layer_index_), resident_slots_, static_cast<unsigned long long>(resident_hit_routes_),
+                 static_cast<long long>(layer_index_), resident_slots_ + peer_resident_slots_,
+                 static_cast<unsigned long long>(resident_hit_routes_ + peer_prefill_hit_routes_),
                  static_cast<unsigned long long>(resident_total_routes_), static_cast<unsigned long long>(resident_promoted_),
                  static_cast<unsigned long long>(complement_eviction_writebacks_),
                  static_cast<unsigned long long>(ssd_hits), static_cast<unsigned long long>(ssd_pf_hits),
@@ -3410,6 +3950,12 @@ QMoEOffload::~QMoEOffload() {
                  static_cast<unsigned long long>(ssd_read_ns / 1000000),
                  static_cast<unsigned long long>(ssd_read_bytes >> 20),
                  static_cast<unsigned long long>(victim_swaps_), static_cast<unsigned long long>(victim_swap_fallbacks_));
+    if (peer_resident_slots_ > 0) {
+      std::fprintf(stderr,
+                   "QMoEOffload peer layer=%lld primary_slots=%d peer_dev=%d peer_slots=%d prefill_peer_routes=%llu\n",
+                   static_cast<long long>(layer_index_), resident_slots_, peer_device_id_, peer_resident_slots_,
+                   static_cast<unsigned long long>(peer_prefill_hit_routes_));
+    }
     for (size_t phase = 0; phase < phase_total_routes_.size(); ++phase) {
       std::fprintf(stderr, "QMoEOffload resident_phase layer=%lld phase=%zu hit_routes=%llu routes=%llu\n",
                    static_cast<long long>(layer_index_), phase,
@@ -3967,8 +4513,12 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
                                 : ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_ASYNC", allow_cuda_graph_ ? 1 : 0);
   async_ = (default_async == 1) && (resident_slots_ > 0 || v4_planned_mode_ || info.GetAttrOrDefault<int64_t>("stream_rows", 0) == 0);
   pool_task_batch_ = deterministic_replay_ ? 1 : std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_POOL_TASK_BATCH", 1), 1, 16);
+  const int phys_cores = std::clamp(qmoe::DiscoverPhysicalCoreCount(), 1, 64);
+  const int logical_cpus = std::max(phys_cores, static_cast<int>(std::thread::hardware_concurrency()));
   const int default_cpu_threads =
-      std::clamp(qmoe::DiscoverPhysicalCoreCount(), 1, 64);
+      (phys_cores >= 8 && logical_cpus >= phys_cores * 2)
+          ? std::clamp(std::min(logical_cpus - 4, phys_cores + phys_cores / 2 + 2), phys_cores, 64)
+          : phys_cores;
   cpu_threads_ = (v4_planned_mode_ && v4_policy_.cpu_threads > 0)
                      ? static_cast<int>(v4_policy_.cpu_threads)
                      : std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_CPU_THREADS", default_cpu_threads), 1, 256);
@@ -4240,7 +4790,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   }
 
   const int default_fc1_cols = is_int_bank ? 128 : 64;
-  const int default_fc2_cols = is_int_bank ? 256 : 128;
+  const int default_fc2_cols = 128;
   fc1_cols_ = std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_FC1_COLS", default_fc1_cols), 32, 1024) / 32 * 32;
   fc2_cols_ = std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_FC2_COLS", default_fc2_cols), 32, 1024) / 32 * 32;
   cpu_timing_ = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_CPU_TIMING", 0) == 1;
@@ -4472,6 +5022,8 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
       std::vector<int> init_slot_ids(base_resident_slots_);
       for (int idx = 0; idx < base_resident_slots_; ++idx) {
         const int expert = initial_experts_[idx];
+        // When VMM elastic tail is active (core_resident_slots_ < base_resident_slots_), keep spare_slots_ between
+        // core and elastic tail so unmapping tail pages never touches online promotion spare slots.
         const int phys_slot = (vmm_resident_slab_ && idx >= core_resident_slots_) ? (idx + spare_slots_) : idx;
         ORT_ENFORCE(expert >= 0 && expert < num_experts_ && expert_slot_[expert] < 0 && phys_slot < physical_slots_,
                     "QMoEOffload invalid or duplicate initial_experts entry ", expert, " at slot ", phys_slot, ".");
@@ -4494,13 +5046,125 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
                                  SafeInt<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
       slot_table_dirty_ = false;
     }
+
+    // Populate optional multi-peer GPU (`v4_plan_.peers`, up to 7 peer GPUs = 8 GPUs total) resident slabs & workspaces.
+    peer_expert_slot_.assign(num_experts_, -1);
+    peer_devices_.clear();
+    peer_device_id_ = -1;
+    peer_resident_slots_ = 0;
+    if (v4_planned_mode_) {
+      std::vector<onnxruntime::moe_offload::MoeNodeExecutionPlan::PeerDevicePlan> eff_peers = v4_plan_.peers;
+      if (eff_peers.size() > onnxruntime::moe_offload::kMaxPeerMoeDevices) {
+        eff_peers.resize(onnxruntime::moe_offload::kMaxPeerMoeDevices);
+      }
+
+      int prev_dev = -1;
+      const bool have_prev_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+      auto restore_guard = gsl::finally([prev_dev, have_prev_dev]() {
+        if (have_prev_dev) static_cast<void>(cudaSetDevice(prev_dev));
+      });
+
+      for (const auto& pplan : eff_peers) {
+        if (pplan.device_id < 0 || pplan.resident_slots <= 0 || pplan.initial_resident_experts.empty()) continue;
+        const int p_idx = static_cast<int>(peer_devices_.size());
+        PeerDeviceRuntime prt;
+        prt.device_id = pplan.device_id;
+        prt.local_expert_slot.assign(static_cast<size_t>(num_experts_), -1);
+        prt.slot_expert.reserve(static_cast<size_t>(pplan.resident_slots));
+        for (int32_t exp32 : pplan.initial_resident_experts) {
+          if (static_cast<int>(prt.slot_expert.size()) >= pplan.resident_slots) break;
+          const int exp = static_cast<int>(exp32);
+          if (exp >= 0 && exp < num_experts_ && expert_slot_[exp] < 0 && peer_expert_slot_[exp] < 0) {
+            const int pslot = static_cast<int>(prt.slot_expert.size());
+            prt.local_expert_slot[static_cast<size_t>(exp)] = pslot;
+            peer_expert_slot_[exp] = onnxruntime::moe_offload::PackPeerDeviceSlot(p_idx, pslot);
+            prt.slot_expert.push_back(exp);
+          }
+        }
+        if (prt.slot_expert.empty()) continue;
+        prt.resident_slots = static_cast<int>(prt.slot_expert.size());
+
+        cudaDeviceProp peer_prop{};
+        if (cudaGetDeviceProperties(&peer_prop, prt.device_id) == cudaSuccess) {
+          prt.sm = peer_prop.major * 10 + peer_prop.minor;
+        }
+        CUDA_CALL_THROW(cudaSetDevice(prt.device_id));
+
+        size_t peer_slab_bytes = 0;
+        for (size_t b = 0; b < resident_bank_bytes_.size(); ++b) {
+          prt.bank_offsets[b] = AddSlab(SafeInt<size_t>(resident_bank_bytes_[b]) * prt.resident_slots, peer_slab_bytes);
+        }
+        CUDA_CALL_THROW(cudaMalloc(reinterpret_cast<void**>(&prt.resident_slab), peer_slab_bytes));
+        if (nvfp4_fc1_b_ != nullptr) {
+          const size_t pb1_bytes = SafeInt<size_t>(prt.resident_slots) * 2 * inter_size_ * sizeof(uint16_t);
+          CUDA_CALL_THROW(cudaMalloc(reinterpret_cast<void**>(&prt.resident_fc1_bias_slab), pb1_bytes));
+        }
+        if (nvfp4_fc2_b_ != nullptr && nvfp4_fc2_b_->SizeInBytes() > 0) {
+          CUDA_CALL_THROW(cudaMalloc(reinterpret_cast<void**>(&prt.fc2_bias_gpu), nvfp4_fc2_b_->SizeInBytes()));
+          CUDA_CALL_THROW(cudaMemcpy(prt.fc2_bias_gpu, nvfp4_fc2_b_->DataRaw(), nvfp4_fc2_b_->SizeInBytes(),
+                                     cudaMemcpyHostToDevice));
+        }
+        CUDA_CALL_THROW(cudaMalloc(reinterpret_cast<void**>(&prt.d_slot_table_peer),
+                                   SafeInt<size_t>(num_experts_) * sizeof(int)));
+        CUDA_CALL_THROW(cudaMemcpy(prt.d_slot_table_peer, prt.local_expert_slot.data(),
+                                   SafeInt<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
+
+#if defined(_WIN32)
+        MEMORY_PRIORITY_INFORMATION orig_prio{};
+        const bool had_prio = (GetThreadInformation(GetCurrentThread(), ThreadMemoryPriority,
+                                                    &orig_prio, sizeof(orig_prio)) != FALSE);
+        MEMORY_PRIORITY_INFORMATION low_prio{};
+        low_prio.MemoryPriority = MEMORY_PRIORITY_VERY_LOW;
+        static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &low_prio, sizeof(low_prio)));
+#endif
+        for (int ps = 0; ps < prt.resident_slots; ++ps) {
+          CopyExpertToTargetSlab(prt.resident_slab, prt.bank_offsets, prt.resident_fc1_bias_slab,
+                                 prt.resident_slots, prt.slot_expert[static_cast<size_t>(ps)], ps, nullptr,
+                                 /*evict_host_cache=*/true);
+        }
+#if defined(_WIN32)
+        if (had_prio) {
+          static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority,
+                                                 &orig_prio, sizeof(orig_prio)));
+        }
+#endif
+        if (doorbell_enabled_) {
+          prt.decode_ws_cap_rows = static_cast<size_t>(std::max(16, async_max_tokens_));
+          const size_t cap_routes = SafeInt<size_t>(prt.decode_ws_cap_rows) * static_cast<size_t>(k_);
+          size_t pws_bytes = 0;
+          static_cast<void>(AddSlab(sizeof(uint64_t), pws_bytes));                        // d_peer_last_seq
+          static_cast<void>(AddSlab(sizeof(unsigned int), pws_bytes));                    // d_peer_arrive
+          static_cast<void>(AddSlab(cap_routes * sizeof(int), pws_bytes));                // d_peer_orig_indices
+          static_cast<void>(AddSlab(cap_routes * sizeof(int), pws_bytes));                // d_peer_hit_ids
+          static_cast<void>(AddSlab(cap_routes * sizeof(int), pws_bytes));                // d_peer_hit_compact
+          static_cast<void>(AddSlab(cap_routes * sizeof(int), pws_bytes));                // d_peer_is_hit
+          static_cast<void>(AddSlab(prt.decode_ws_cap_rows * hidden_size_ * sizeof(uint16_t), pws_bytes));
+          static_cast<void>(AddSlab(cap_routes * inter_size_ * sizeof(uint16_t), pws_bytes));
+          static_cast<void>(AddSlab(cap_routes * hidden_size_ * sizeof(uint16_t), pws_bytes));
+          CUDA_CALL_THROW(cudaMalloc(reinterpret_cast<void**>(&prt.d_decode_ws), pws_bytes));
+          CUDA_CALL_THROW(cudaMemset(prt.d_decode_ws, 0, pws_bytes));
+        }
+        peer_resident_slots_ += prt.resident_slots;
+        peer_devices_.push_back(std::move(prt));
+      }
+
+      if (!peer_devices_.empty()) {
+        peer_device_id_ = peer_devices_[0].device_id;
+        if (have_prev_dev) CUDA_CALL_THROW(cudaSetDevice(prev_dev));
+        CUDA_CALL_THROW(cudaMalloc(reinterpret_cast<void**>(&d_peer_slot_table_primary_),
+                                   SafeInt<size_t>(num_experts_) * sizeof(int)));
+        CUDA_CALL_THROW(cudaMemcpy(d_peer_slot_table_primary_, peer_expert_slot_.data(),
+                                   SafeInt<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
+      }
+    }
+
     if (host_cache_bytes_ > 0 && ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_HOST_CACHE_PREWARM", 1) == 1) {
       std::vector<int32_t> cold_to_warm;
       const size_t target_warm = file_expert_store_.CacheSlots();
       cold_to_warm.reserve(target_warm);
       for (int e : ranked_experts_) {
         if (cold_to_warm.size() >= target_warm) break;
-        if (expert_slot_[e] < 0) {
+        if (expert_slot_[e] < 0 && (peer_expert_slot_.empty() || peer_expert_slot_[e] < 0)) {
           cold_to_warm.push_back(static_cast<int32_t>(e));
         }
       }
@@ -4555,6 +5219,12 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
       }
     }
     SharedLayerCache::Register(owned_layer_cache_);
+#if defined(_WIN32)
+    if (IsDirectMappedIntBank()) {
+      std::lock_guard<std::mutex> lock(g_mapped_layers_mutex);
+      g_mapped_layers[{session_controller_.get(), layer_index_}] = this;
+    }
+#endif
     if (nvfp4_mode_ && !mxfp4_mode_ && !int4_bank_mode_ && !int3_bank_mode_ &&
         nvfp4_fc1_w_ && nvfp4_fc1_s_ && nvfp4_fc2_w_ && nvfp4_fc2_s_) {
       const float* fc1_g_base = nvfp4_fc1_g_ ? nvfp4_fc1_g_->Data<float>() : default_global_scales_.data();
@@ -5382,7 +6052,17 @@ Status QMoEOffload::EnsurePersistentDecodeState(OpKernelContext* context, size_t
                                " bytes).");
       }
     }
-    decode_state_->pinned = AllocateBufferOnCPUPinned<uint8_t>(want_host);
+    if (!peer_devices_.empty() && peer_resident_slots_ > 0) {
+      uint8_t* raw_portable = nullptr;
+      CUDA_RETURN_IF_ERROR(
+          cudaHostAlloc(reinterpret_cast<void**>(&raw_portable), want_host,
+                        cudaHostAllocMapped | cudaHostAllocPortable));
+      decode_state_->pinned = PinnedBuffer(raw_portable, [](uint8_t* p) {
+        if (p) static_cast<void>(cudaFreeHost(p));
+      });
+    } else {
+      decode_state_->pinned = AllocateBufferOnCPUPinned<uint8_t>(want_host);
+    }
     ORT_RETURN_IF_NOT(decode_state_->pinned != nullptr, "QMoEOffload failed to allocate persistent decode pinned buffer.");
     if (sess_res.Active()) sess_res.Commit();
     if (host_res.Active()) host_res.Commit();
@@ -5395,7 +6075,30 @@ Status QMoEOffload::EnsurePersistentDecodeState(OpKernelContext* context, size_t
     decode_state_->doorbell_req_host = reinterpret_cast<volatile uint64_t*>(meta_ptr + 0);
     decode_state_->doorbell_done_host = reinterpret_cast<volatile uint64_t*>(meta_ptr + 8);
     decode_state_->doorbell_tile_rows_host = reinterpret_cast<volatile int32_t*>(meta_ptr + 16);
+    decode_state_->peer_doorbell_req_host = reinterpret_cast<volatile uint64_t*>(meta_ptr + 24);
+    decode_state_->peer_doorbell_done_host = reinterpret_cast<volatile uint64_t*>(meta_ptr + 80);
     decode_state_->pinned_slot_table = reinterpret_cast<int32_t*>(meta_ptr + 256);
+    decode_state_->d_pinned_on_peer.fill(nullptr);
+    decode_state_->d_peer_req_on_peer.fill(nullptr);
+    decode_state_->d_peer_done_on_peer.fill(nullptr);
+    if (!peer_devices_.empty() && peer_resident_slots_ > 0) {
+      int prev_dev = -1;
+      const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+      for (size_t p = 0; p < peer_devices_.size(); ++p) {
+        CUDA_RETURN_IF_ERROR(cudaSetDevice(peer_devices_[p].device_id));
+        uint8_t* mapped_peer = nullptr;
+        cudaError_t map_err = cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped_peer),
+                                                       decode_state_->pinned.get(), 0);
+        if (map_err != cudaSuccess) {
+          if (have_prev) static_cast<void>(cudaSetDevice(prev_dev));
+          CUDA_RETURN_IF_ERROR(map_err);
+        }
+        decode_state_->d_pinned_on_peer[p] = mapped_peer;
+        decode_state_->d_peer_req_on_peer[p] = reinterpret_cast<volatile uint64_t*>(mapped_peer + meta_off + 24) + p;
+        decode_state_->d_peer_done_on_peer[p] = reinterpret_cast<volatile uint64_t*>(mapped_peer + meta_off + 80) + p;
+      }
+      if (have_prev) static_cast<void>(cudaSetDevice(prev_dev));
+    }
     decode_state_->last_serviced_seq = 0;
     decode_state_->launched_seq = 0;
     decode_state_->last_promoted_seq = 0;
@@ -5488,8 +6191,8 @@ bool QMoEOffload::TryPrepareCrossLayerPromotion(CrossLayerPromoRequest* out_req)
       IsInQMoEWarmup(session_controller_.get())) {
     return false;
   }
-  constexpr float kMinScore = 2.0f;
-  constexpr float kMargin = 2.0f;
+  constexpr float kMinScore = 1.5f;
+  constexpr float kMargin = 0.75f;
   const auto& scores = resident_phase_scores_ && resident_decode_active_ ? decode_score_ : expert_score_;
   auto effective_score = [&](int e) noexcept -> float {
     float s = scores[e];
@@ -5503,7 +6206,10 @@ bool QMoEOffload::TryPrepareCrossLayerPromotion(CrossLayerPromoRequest* out_req)
   int candidate = -1;
   float best = kMinScore - 1.0f;
   for (int expert = 0; expert < num_experts_; ++expert) {
-    if (cold_routes[expert].empty() || expert_slot_[expert] >= 0) continue;
+    if (cold_routes[expert].empty() || expert_slot_[expert] >= 0 ||
+        (!peer_expert_slot_.empty() && peer_expert_slot_[expert] >= 0)) {
+      continue;
+    }
     const float cand_score = effective_score(expert);
     if (cand_score > best) {
       candidate = expert;
@@ -5730,6 +6436,11 @@ int QMoEOffload::LaunchDeferredMerge(cudaStream_t stream, void* shared_out_ptr, 
   auto* shared_out = reinterpret_cast<__nv_bfloat16*>(shared_out_ptr);
   const int tile_rows = decode_state_->deferred_tile_rows;
   const int routes = decode_state_->deferred_routes;
+  const int n_peers = static_cast<int>(peer_devices_.size());
+  const volatile uint64_t* peer_done_ptr =
+      (HasPeerDecode() && n_peers > 0 && decode_state_->d_pinned_on_peer[0] != nullptr)
+          ? decode_state_->peer_doorbell_done_host
+          : nullptr;
   if (fuse_merge_finalize_ && (hidden_size_ & 7) == 0 && k_ <= 16) {
     const cudaError_t err = LaunchQMoEOffloadMergeFinalizeCombine(
         decode_state_->deferred_wave_output,
@@ -5744,7 +6455,9 @@ int QMoEOffload::LaunchDeferredMerge(cudaStream_t stream, void* shared_out_ptr, 
         stream,
         decode_state_->doorbell_seq_dev,
         decode_state_->doorbell_done_host,
-        trigger);
+        trigger,
+        peer_done_ptr,
+        n_peers);
     return err == cudaSuccess ? 0 : -1;
   }
   cudaError_t err = LaunchQMoEOffloadMerge(
@@ -5758,7 +6471,9 @@ int QMoEOffload::LaunchDeferredMerge(cudaStream_t stream, void* shared_out_ptr, 
       static_cast<int>(k_),
       stream,
       decode_state_->doorbell_seq_dev,
-      decode_state_->doorbell_done_host);
+      decode_state_->doorbell_done_host,
+      peer_done_ptr,
+      n_peers);
   if (err != cudaSuccess) return -1;
   const ck::MOEParallelismConfig parallelism;
   ck::finalizeMoeRoutingKernelLauncher<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16>(
@@ -6070,6 +6785,7 @@ Status QMoEOffload::TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_f
     physical_slots_ = vmm_resident_slab_->ActiveSlots();
     resident_slots_ = std::max(0, physical_slots_ - spare_slots_ - dummy_slots_);
     base_resident_slots_ = resident_slots_;
+    ++placement_epoch_;
     slot_table_dirty_ = false;
     if (owned_layer_cache_) {
       std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
@@ -6170,18 +6886,35 @@ Status QMoEOffload::TryRestoreElasticBytes(size_t& out_restored) const noexcept 
       const int fill_start = std::max(old_phys, core_resident_slots_ + spare_slots_);
       std::vector<int> exps_to_copy;
       std::vector<int> slots_to_copy;
-      size_t rank_cursor = 0;
-      for (int s = fill_start; s < grown && occupied < resident_slots_; ++s) {
-        if (slot_expert_[s] >= 0) continue;
-        while (rank_cursor < ranked_experts_.size()) {
-          const int cand = ranked_experts_[rank_cursor++];
+      if (deterministic_replay_) {
+        // Refill the elastic tail with the admitted initial experts in their original slots so a shrink/grow cycle
+        // restores the same GPU/CPU placement (and therefore bit-identical outputs).
+        for (int idx = core_resident_slots_; idx < resident_slots_ && occupied < resident_slots_; ++idx) {
+          const int s = idx + spare_slots_;
+          if (s < fill_start || s >= grown || slot_expert_[s] >= 0) continue;
+          const int cand = (static_cast<size_t>(idx) < initial_experts_.size()) ? initial_experts_[idx] : idx;
           if (cand >= 0 && cand < num_experts_ && expert_slot_[cand] < 0) {
             exps_to_copy.push_back(cand);
             slots_to_copy.push_back(s);
             slot_expert_[s] = cand;
             expert_slot_[cand] = s;
             ++occupied;
-            break;
+          }
+        }
+      } else {
+        size_t rank_cursor = 0;
+        for (int s = fill_start; s < grown && occupied < resident_slots_; ++s) {
+          if (slot_expert_[s] >= 0) continue;
+          while (rank_cursor < ranked_experts_.size()) {
+            const int cand = ranked_experts_[rank_cursor++];
+            if (cand >= 0 && cand < num_experts_ && expert_slot_[cand] < 0) {
+              exps_to_copy.push_back(cand);
+              slots_to_copy.push_back(s);
+              slot_expert_[s] = cand;
+              expert_slot_[cand] = s;
+              ++occupied;
+              break;
+            }
           }
         }
       }
@@ -6235,6 +6968,7 @@ Status QMoEOffload::TryRestoreElasticBytes(size_t& out_restored) const noexcept 
                                       cudaGetErrorString(copy_err));
       }
     }
+    ++placement_epoch_;
     slot_table_dirty_ = !table_uploaded;
     if (owned_layer_cache_) {
       std::lock_guard<std::mutex> lock(SharedLayerCache::Mutex());
@@ -6637,9 +7371,11 @@ void QMoEOffload::SyncPrefillSlotTables(cudaStream_t stream) const {
   }
 }
 
-void QMoEOffload::CopyExpertToResidentSlot(int expert, int slot, cudaStream_t stream) const {
-  uint8_t* slab = resident_slab_.get();
-  if (!slab || expert < 0 || expert >= num_experts_ || slot < 0 || slot >= physical_slots_) return;
+void QMoEOffload::CopyExpertToTargetSlab(uint8_t* slab, const std::array<size_t, 6>& bank_offsets,
+                                         uint8_t* fc1_bias_slab, int slot_cap,
+                                         int expert, int slot, cudaStream_t stream,
+                                         bool evict_host_cache) const {
+  if (!slab || expert < 0 || expert >= num_experts_ || slot < 0 || slot >= slot_cap) return;
   const uint8_t* src_ptrs[6]{};
   qmoe_shared::ExpertBlockLease lease{};
   qmoe_shared::ScopedExpertLease cache_lease;
@@ -6689,7 +7425,7 @@ void QMoEOffload::CopyExpertToResidentSlot(int expert, int slot, cudaStream_t st
     }
   });
   for (size_t bank = 0; bank < 6; ++bank) {
-    const size_t dst_off = resident_bank_offsets_[bank] + SafeInt<size_t>(slot) * resident_bank_bytes_[bank];
+    const size_t dst_off = bank_offsets[bank] + SafeInt<size_t>(slot) * resident_bank_bytes_[bank];
     const uint8_t* copy_src = src_ptrs[bank];
     if ((int4_bank_mode_ || int2_bank_mode_) && (bank == 2 || bank == 3)) {
       if (stream) {
@@ -6713,13 +7449,12 @@ void QMoEOffload::CopyExpertToResidentSlot(int expert, int slot, cudaStream_t st
                                  cudaMemcpyHostToDevice));
     }
   }
-  if (nvfp4_fc1_b_ && resident_fc1_bias_slab_) {
+  if (nvfp4_fc1_b_ && fc1_bias_slab) {
     const size_t bias_row_bytes = static_cast<size_t>(SafeInt<size_t>(2) * inter_size_ * sizeof(uint16_t));
     const uint8_t* src_b =
         static_cast<const uint8_t*>(nvfp4_fc1_b_->DataRaw()) +
         static_cast<size_t>(SafeInt<size_t>(expert) * bias_row_bytes);
-    uint8_t* dst_b =
-        resident_fc1_bias_slab_.get() + static_cast<size_t>(SafeInt<size_t>(slot) * bias_row_bytes);
+    uint8_t* dst_b = fc1_bias_slab + static_cast<size_t>(SafeInt<size_t>(slot) * bias_row_bytes);
     if (stream) {
       CUDA_CALL_THROW(cudaMemcpyAsync(dst_b, src_b, bias_row_bytes, cudaMemcpyHostToDevice, stream));
     } else {
@@ -6733,10 +7468,260 @@ void QMoEOffload::CopyExpertToResidentSlot(int expert, int slot, cudaStream_t st
     if (acquired_from_cache) {
       cache_lease.MarkDeviceReadsComplete();
       cache_lease.Release();
-      file_expert_store_.Evict(expert);
-      host_slot_table_dirty_ = true;
+      if (evict_host_cache) {
+        file_expert_store_.Evict(expert);
+        host_slot_table_dirty_ = true;
+      }
     }
   }
+}
+
+void QMoEOffload::CopyExpertToResidentSlot(int expert, int slot, cudaStream_t stream) const {
+  CopyExpertToTargetSlab(resident_slab_.get(), resident_bank_offsets_,
+                         resident_fc1_bias_slab_ ? resident_fc1_bias_slab_.get() : nullptr,
+                         physical_slots_, expert, slot, stream, /*evict_host_cache=*/true);
+}
+
+bool QMoEOffload::HasPeerDecode() const noexcept {
+  if (!nvfp4_mode_ || peer_devices_.empty() || peer_resident_slots_ <= 0) return false;
+  for (const auto& prt : peer_devices_) {
+    if (prt.resident_slab == nullptr || prt.d_decode_ws == nullptr || prt.d_slot_table_peer == nullptr) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Status QMoEOffload::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int tile_rows,
+                                         const volatile int32_t* cancel_flag) {
+  if (!HasPeerDecode() || tile_rows <= 0 || peer_idx < 0 ||
+      static_cast<size_t>(peer_idx) >= peer_devices_.size()) {
+    return Status::OK();
+  }
+  const auto& prt = peer_devices_[static_cast<size_t>(peer_idx)];
+  const size_t pidx = static_cast<size_t>(peer_idx);
+  ORT_RETURN_IF_NOT(decode_state_ && decode_state_->d_pinned_on_peer[pidx] != nullptr &&
+                        decode_state_->d_peer_req_on_peer[pidx] != nullptr &&
+                        decode_state_->d_peer_done_on_peer[pidx] != nullptr,
+                    "QMoEOffload peer decode state is not mapped.");
+  ORT_RETURN_IF_NOT(static_cast<size_t>(tile_rows) <= prt.decode_ws_cap_rows,
+                    "QMoEOffload peer decode tile_rows (", tile_rows, ") exceeds allocated capacity (",
+                    prt.decode_ws_cap_rows, ").");
+
+  cudaStream_t ps = static_cast<cudaStream_t>(peer_stream);
+  const int routes = SafeInt<int>(tile_rows) * static_cast<int>(k_);
+  const size_t cap_routes = SafeInt<size_t>(prt.decode_ws_cap_rows) * static_cast<size_t>(k_);
+  size_t ws_off = 0;
+  auto* d_peer_last_seq = reinterpret_cast<uint64_t*>(prt.d_decode_ws + AddSlab(sizeof(uint64_t), ws_off));
+  auto* d_peer_arrive = reinterpret_cast<unsigned int*>(prt.d_decode_ws + AddSlab(sizeof(unsigned int), ws_off));
+  auto* d_peer_orig_indices = reinterpret_cast<int*>(prt.d_decode_ws + AddSlab(cap_routes * sizeof(int), ws_off));
+  auto* d_peer_hit_ids = reinterpret_cast<int*>(prt.d_decode_ws + AddSlab(cap_routes * sizeof(int), ws_off));
+  auto* d_peer_hit_compact = reinterpret_cast<int*>(prt.d_decode_ws + AddSlab(cap_routes * sizeof(int), ws_off));
+  auto* d_peer_is_hit = reinterpret_cast<int*>(prt.d_decode_ws + AddSlab(cap_routes * sizeof(int), ws_off));
+  void* d_peer_input = prt.d_decode_ws + AddSlab(prt.decode_ws_cap_rows * hidden_size_ * sizeof(uint16_t), ws_off);
+  void* d_peer_inter = prt.d_decode_ws + AddSlab(cap_routes * inter_size_ * sizeof(uint16_t), ws_off);
+  void* d_peer_wave_out = prt.d_decode_ws + AddSlab(cap_routes * hidden_size_ * sizeof(uint16_t), ws_off);
+
+  const int* host_indices_mapped =
+      reinterpret_cast<const int*>(decode_state_->d_pinned_on_peer[pidx] + decode_state_->last_host_index_offset);
+  const void* host_input_mapped = decode_state_->d_pinned_on_peer[pidx] + decode_state_->last_host_input_offset;
+  void* host_result_mapped = decode_state_->d_pinned_on_peer[pidx] + decode_state_->last_host_result_offset;
+  const int input_vec4_count =
+      static_cast<int>((SafeInt<size_t>(tile_rows) * hidden_size_ * sizeof(uint16_t)) / sizeof(uint4));
+
+  CUDA_RETURN_IF_ERROR(LaunchQMoEPeerWaitAndClassify(
+      host_indices_mapped, host_input_mapped, input_vec4_count,
+      decode_state_->d_peer_req_on_peer[pidx], d_peer_last_seq,
+      prt.d_slot_table_peer, num_experts_, routes, static_cast<int>(k_),
+      d_peer_orig_indices, d_peer_hit_ids, d_peer_hit_compact, d_peer_is_hit,
+      d_peer_input, ps, cancel_flag));
+
+  ck::ActivationParams runner_activation(activation_type_);
+  runner_activation.alpha = activation_alpha_;
+  runner_activation.beta = activation_beta_;
+  runner_activation.limit = swiglu_limit_;
+  runner_activation.swiglu_fusion = swiglu_fusion_;
+
+  const uint8_t* fc1_w = prt.resident_slab + prt.bank_offsets[0];
+  const uint8_t* fc2_w = prt.resident_slab + prt.bank_offsets[1];
+  const uint8_t* fc1_s = prt.resident_slab + prt.bank_offsets[2];
+  const uint8_t* fc2_s = prt.resident_slab + prt.bank_offsets[3];
+
+  if (int3_bank_mode_) {
+    Int3MoeParams p{};
+    p.tensor_core_min_routes = int3_tc_min_routes_;
+    p.input = d_peer_input;
+    p.output = nullptr;
+    p.activation = d_peer_inter;
+    p.fc2_partial = d_peer_wave_out;
+    p.experts = d_peer_hit_compact;
+    p.num_experts = prt.resident_slots;
+    p.fc1 = {fc1_w, fc1_s, nullptr, prt.resident_fc1_bias_slab, 3};
+    p.fc2 = {fc2_w, fc2_s, nullptr, prt.fc2_bias_gpu, 3};
+    p.rows = tile_rows;
+    p.hidden = hidden_size_;
+    p.intermediate = inter_size_;
+    p.top_k = static_cast<int>(k_);
+    p.block_size = int3_block_size_;
+    p.alpha = activation_alpha_;
+    p.beta = activation_beta_;
+    p.limit = swiglu_limit_;
+    p.is_bfloat16 = is_bf16_;
+    p.source_route_ids = d_peer_hit_ids;
+    p.fc2_bias_route_ids = nullptr;
+    p.fc2_bias_expert_indices = d_peer_orig_indices;
+    p.input_is_gathered = false;
+    p.total_routes_override = routes;
+    CUDA_RETURN_IF_ERROR(LaunchInt3Moe(p, ps, nullptr, nullptr));
+  } else if (int2_bank_mode_) {
+    if (is_bf16_) {
+      gemv::launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, cutlass::uint2b_t>(
+          reinterpret_cast<const __nv_bfloat16*>(d_peer_input),
+          reinterpret_cast<const cutlass::uint2b_t*>(fc1_w),
+          reinterpret_cast<const __nv_bfloat16*>(fc1_s),
+          reinterpret_cast<const __nv_bfloat16*>(prt.resident_fc1_bias_slab),
+          reinterpret_cast<__nv_bfloat16*>(d_peer_inter),
+          nullptr, d_peer_hit_compact, prt.resident_slots, routes, inter_size_, hidden_size_, int2_block_size_,
+          prt.sm, runner_activation, d_peer_hit_ids, tile_rows, nullptr, ps
+#if __has_include("contrib_ops/cuda/cuda_session_options.h")
+          ,
+          moe_tc_min_rows_
+#endif
+      );
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      gemv::launch_moe_gemv_int_symmetric<__nv_bfloat16, cutlass::uint2b_t>(
+          reinterpret_cast<const __nv_bfloat16*>(d_peer_inter),
+          reinterpret_cast<const cutlass::uint2b_t*>(fc2_w),
+          reinterpret_cast<const __nv_bfloat16*>(fc2_s),
+          nullptr,
+          reinterpret_cast<__nv_bfloat16*>(d_peer_wave_out),
+          nullptr, d_peer_hit_compact, prt.resident_slots, routes, hidden_size_, inter_size_, int2_block_size_,
+          prt.sm, ps
+#if __has_include("contrib_ops/cuda/cuda_session_options.h")
+          ,
+          moe_tc_min_rows_
+#endif
+      );
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    } else {
+      gemv::launch_moe_gemv_int_symmetric_interleaved_swiglu<half, cutlass::uint2b_t>(
+          reinterpret_cast<const half*>(d_peer_input),
+          reinterpret_cast<const cutlass::uint2b_t*>(fc1_w),
+          reinterpret_cast<const half*>(fc1_s),
+          reinterpret_cast<const half*>(prt.resident_fc1_bias_slab),
+          reinterpret_cast<half*>(d_peer_inter),
+          nullptr, d_peer_hit_compact, prt.resident_slots, routes, inter_size_, hidden_size_, int2_block_size_,
+          prt.sm, runner_activation, d_peer_hit_ids, tile_rows, nullptr, ps
+#if __has_include("contrib_ops/cuda/cuda_session_options.h")
+          ,
+          moe_tc_min_rows_
+#endif
+      );
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      gemv::launch_moe_gemv_int_symmetric<half, cutlass::uint2b_t>(
+          reinterpret_cast<const half*>(d_peer_inter),
+          reinterpret_cast<const cutlass::uint2b_t*>(fc2_w),
+          reinterpret_cast<const half*>(fc2_s),
+          nullptr,
+          reinterpret_cast<half*>(d_peer_wave_out),
+          nullptr, d_peer_hit_compact, prt.resident_slots, routes, hidden_size_, inter_size_, int2_block_size_,
+          prt.sm, ps
+#if __has_include("contrib_ops/cuda/cuda_session_options.h")
+          ,
+          moe_tc_min_rows_
+#endif
+      );
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    }
+  } else if (int4_bank_mode_) {
+    if (is_bf16_) {
+      gemv::launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, cutlass::uint4b_t>(
+          reinterpret_cast<const __nv_bfloat16*>(d_peer_input),
+          reinterpret_cast<const cutlass::uint4b_t*>(fc1_w),
+          reinterpret_cast<const __nv_bfloat16*>(fc1_s),
+          reinterpret_cast<const __nv_bfloat16*>(prt.resident_fc1_bias_slab),
+          reinterpret_cast<__nv_bfloat16*>(d_peer_inter),
+          nullptr, d_peer_hit_compact, prt.resident_slots, routes, inter_size_, hidden_size_, 32, prt.sm,
+          runner_activation, d_peer_hit_ids, tile_rows, nullptr, ps, moe_tc_min_rows_);
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      gemv::launch_moe_gemv_int_symmetric<__nv_bfloat16, cutlass::uint4b_t>(
+          reinterpret_cast<const __nv_bfloat16*>(d_peer_inter),
+          reinterpret_cast<const cutlass::uint4b_t*>(fc2_w),
+          reinterpret_cast<const __nv_bfloat16*>(fc2_s),
+          nullptr,
+          reinterpret_cast<__nv_bfloat16*>(d_peer_wave_out),
+          nullptr, d_peer_hit_compact, prt.resident_slots, routes, hidden_size_, inter_size_, 32, prt.sm, ps,
+          moe_tc_min_rows_);
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    } else {
+      gemv::launch_moe_gemv_int_symmetric_interleaved_swiglu<half, cutlass::uint4b_t>(
+          reinterpret_cast<const half*>(d_peer_input),
+          reinterpret_cast<const cutlass::uint4b_t*>(fc1_w),
+          reinterpret_cast<const half*>(fc1_s),
+          reinterpret_cast<const half*>(prt.resident_fc1_bias_slab),
+          reinterpret_cast<half*>(d_peer_inter),
+          nullptr, d_peer_hit_compact, prt.resident_slots, routes, inter_size_, hidden_size_, 32, prt.sm,
+          runner_activation, d_peer_hit_ids, tile_rows, nullptr, ps, moe_tc_min_rows_);
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      gemv::launch_moe_gemv_int_symmetric<half, cutlass::uint4b_t>(
+          reinterpret_cast<const half*>(d_peer_inter),
+          reinterpret_cast<const cutlass::uint4b_t*>(fc2_w),
+          reinterpret_cast<const half*>(fc2_s),
+          nullptr,
+          reinterpret_cast<half*>(d_peer_wave_out),
+          nullptr, d_peer_hit_compact, prt.resident_slots, routes, hidden_size_, inter_size_, 32, prt.sm, ps,
+          moe_tc_min_rows_);
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    }
+  } else {
+    const float* fc1_g = reinterpret_cast<const float*>(prt.resident_slab + prt.bank_offsets[4]);
+    const float* fc2_g = reinterpret_cast<const float*>(prt.resident_slab + prt.bank_offsets[5]);
+    const int fp4_group = mxfp4_mode_ ? 32 : 16;
+    if (is_bf16_) {
+      gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<__nv_bfloat16>(
+          reinterpret_cast<const __nv_bfloat16*>(d_peer_input), fc1_w,
+          nullptr, fc1_s, fc1_g, reinterpret_cast<const __nv_bfloat16*>(prt.resident_fc1_bias_slab),
+          reinterpret_cast<__nv_bfloat16*>(d_peer_inter), nullptr, d_peer_hit_compact, prt.resident_slots,
+          routes, inter_size_, hidden_size_, fp4_group, prt.sm, runner_activation, gemv::MoeGemvConfig::kDefault,
+          false, true, d_peer_hit_ids, tile_rows, ps, true, false);
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      gemv::launch_moe_gemv_fp4_symmetric<__nv_bfloat16>(
+          reinterpret_cast<const __nv_bfloat16*>(d_peer_inter), fc2_w, nullptr, fc2_s, fc2_g, nullptr,
+          reinterpret_cast<__nv_bfloat16*>(d_peer_wave_out), nullptr, d_peer_hit_compact, prt.resident_slots,
+          routes, hidden_size_, inter_size_, fp4_group, prt.sm, gemv::MoeGemvConfig::kDefault,
+          false, true, ps, true, false);
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    } else {
+      gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<half>(
+          reinterpret_cast<const half*>(d_peer_input), fc1_w,
+          nullptr, fc1_s, fc1_g, reinterpret_cast<const half*>(prt.resident_fc1_bias_slab),
+          reinterpret_cast<half*>(d_peer_inter), nullptr, d_peer_hit_compact, prt.resident_slots,
+          routes, inter_size_, hidden_size_, fp4_group, prt.sm, runner_activation, gemv::MoeGemvConfig::kDefault,
+          false, true, d_peer_hit_ids, tile_rows, ps, true, false);
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      gemv::launch_moe_gemv_fp4_symmetric<half>(
+          reinterpret_cast<const half*>(d_peer_inter), fc2_w, nullptr, fc2_s, fc2_g, nullptr,
+          reinterpret_cast<half*>(d_peer_wave_out), nullptr, d_peer_hit_compact, prt.resident_slots,
+          routes, hidden_size_, inter_size_, fp4_group, prt.sm, gemv::MoeGemvConfig::kDefault,
+          false, true, ps, true, false);
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    }
+  }
+
+  if (is_bf16_) {
+    CUDA_RETURN_IF_ERROR(LaunchQMoEPeerScatterAndDone(
+        reinterpret_cast<const __nv_bfloat16*>(d_peer_wave_out),
+        reinterpret_cast<__nv_bfloat16*>(host_result_mapped),
+        d_peer_is_hit, d_peer_last_seq, d_peer_arrive, decode_state_->d_peer_done_on_peer[pidx],
+        routes, hidden_size_, tile_rows, static_cast<int>(k_), ps));
+  } else {
+    CUDA_RETURN_IF_ERROR(LaunchQMoEPeerScatterAndDone(
+        reinterpret_cast<const half*>(d_peer_wave_out),
+        reinterpret_cast<half*>(host_result_mapped),
+        d_peer_is_hit, d_peer_last_seq, d_peer_arrive, decode_state_->d_peer_done_on_peer[pidx],
+        routes, hidden_size_, tile_rows, static_cast<int>(k_), ps));
+  }
+  return Status::OK();
 }
 
 void QMoEOffload::BatchCopyExpertsToResidentSlots(
@@ -7119,7 +8104,8 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
         }
         if (!restore_experts.empty()) {
           BatchCopyExpertsToResidentSlots(
-              restore_experts.data(), restore_slots.data(), static_cast<int>(restore_experts.size()), stream);
+              restore_experts.data(), restore_slots.data(), static_cast<int>(restore_experts.size()),
+              stream ? stream : promo_stream_);
         }
         modified = true;
       }
@@ -7135,7 +8121,10 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
         for (int e = 0; e < num_experts_; ++e) {
           const int slot = expert_slot_[e];
           const float floor_score =
-              (slot >= 0 && slot < init_slots) ? (4.0f + static_cast<float>(init_slots - slot) * 0.25f) : 0.0f;
+              (slot >= 0 && slot < physical_slots_)
+                  ? (2.5f + 5.5f * (static_cast<float>(physical_slots_ - slot) /
+                                    static_cast<float>(std::max(1, physical_slots_))))
+                  : 0.0f;
           expert_score_[e] = floor_score;
           if (prompt_hist[e] > 0) {
             expert_score_[e] += bonus_weight * (static_cast<float>(prompt_hist[e]) / avg_routes);
@@ -7335,8 +8324,13 @@ void QMoEOffload::CommitInvocationObservation(const std::array<int, 5>& phase_ro
     total_delta_routes += r;
     if (p != 0) decode_delta_routes += r;
   }
+  const int prefill_delta_routes = total_delta_routes - decode_delta_routes;
   if (total_delta_routes > 0) {
-    const float d = std::exp2(-static_cast<float>(total_delta_routes) / static_cast<float>(resident_decay_routes_));
+    const int prefill_half_life = std::max(resident_decay_routes_, 32768);
+    const float exp_arg =
+        -(static_cast<float>(prefill_delta_routes) / static_cast<float>(prefill_half_life)) -
+        (static_cast<float>(decode_delta_routes) / static_cast<float>(resident_decay_routes_));
+    const float d = std::exp2(exp_arg);
     for (auto& s : expert_score_) s *= d;
   }
   if (resident_phase_scores_ && decode_delta_routes > 0) {
@@ -7372,8 +8366,8 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
   const int promotion_limit =
       max_promotions > 0 ? max_promotions : (max_promotions < 0 ? 0 : resident_promotions_);
   if (pending_promotions_.empty() && promotion_limit <= 0) return Status::OK();
-  constexpr float kMinScore = 2.0f;
-  constexpr float kMargin = 2.0f;
+  constexpr float kMinScore = 1.5f;
+  constexpr float kMargin = 0.75f;
   const auto& scores = resident_phase_scores_ && resident_decode_active_ ? decode_score_ : expert_score_;
   const bool use_bg_promo =
       async_ && spare_slots_ > 0 && max_promotions == 0 && streamed_experts == nullptr && bg_promo_stream_;
@@ -7477,7 +8471,10 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
       int candidate = -1;
       float best = kMinScore - 1.0f;
       for (int expert = 0; expert < num_experts_; ++expert) {
-        if (cold_routes[expert].empty() || expert_slot_[expert] >= 0) continue;
+        if (cold_routes[expert].empty() || expert_slot_[expert] >= 0 ||
+            (!peer_expert_slot_.empty() && peer_expert_slot_[expert] >= 0)) {
+          continue;
+        }
         bool already_pending = false;
         for (const auto& p : pending_promotions_) {
           if (p.candidate == expert) {
@@ -7493,9 +8490,10 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
       }
       if (candidate < 0) break;
 
-      const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_ &&
-                                  resident_slots_ > base_resident_slots_)
-                                     ? base_resident_slots_
+      const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_)
+                                     ? ((resident_slots_ > base_resident_slots_)
+                                            ? base_resident_slots_
+                                            : ((resident_slots_ * 3) / 4))
                                      : 0;
       int target_slot = -1;
       for (int idx = min_evict_slot; idx < resident_slots_ + spare_slots_; ++idx) {
@@ -7536,12 +8534,12 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
           }
         }
         if (victim_slot < 0) break;
-        const float eff_lowest = (min_evict_slot > 0) ? std::max(lowest, 4.0f) : lowest;
+        const float eff_lowest = (min_evict_slot > 0) ? std::max(lowest, 1.5f) : lowest;
         const float threshold = eff_lowest * (static_cast<float>(resident_margin_percent_) / 100.0f) + kMargin;
         if (best < threshold) break;
         evicted = slot_expert_[victim_slot];
       } else if (min_evict_slot > 0) {
-        const float threshold = 4.0f * (static_cast<float>(resident_margin_percent_) / 100.0f) + kMargin;
+        const float threshold = 1.5f * (static_cast<float>(resident_margin_percent_) / 100.0f) + kMargin;
         if (best < threshold) break;
       }
 
@@ -7790,23 +8788,25 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
     int candidate = -1;
     float best = kMinScore - 1.0f;
     for (int expert = 0; expert < num_experts_; ++expert) {
-      if (!cold_routes[expert].empty() && expert_slot_[expert] < 0 && scores[expert] > best) {
+      if (!cold_routes[expert].empty() && expert_slot_[expert] < 0 &&
+          (peer_expert_slot_.empty() || peer_expert_slot_[expert] < 0) && scores[expert] > best) {
         candidate = expert;
         best = scores[expert];
       }
     }
     if (candidate < 0) break;
 
-    const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_ &&
-                                resident_slots_ > base_resident_slots_)
-                                   ? base_resident_slots_
+    const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_)
+                                   ? ((resident_slots_ > base_resident_slots_)
+                                          ? base_resident_slots_
+                                          : ((resident_slots_ * 3) / 4))
                                    : 0;
     int target_slot = -1;
     int evicted = -1;
     int intact_victim_slot = -1;
     if (active_residents < resident_slots_) {
       if (min_evict_slot > 0) {
-        const float threshold = 4.0f * (static_cast<float>(resident_margin_percent_) / 100.0f) + kMargin;
+        const float threshold = 1.5f * (static_cast<float>(resident_margin_percent_) / 100.0f) + kMargin;
         if (best < threshold) break;
       }
       for (int idx = min_evict_slot; idx < resident_slots_ + spare_slots_; ++idx) {
@@ -7827,7 +8827,7 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
         }
       }
       if (victim_slot < 0) break;
-      const float eff_lowest = (min_evict_slot > 0) ? std::max(lowest, 4.0f) : lowest;
+      const float eff_lowest = (min_evict_slot > 0) ? std::max(lowest, 1.5f) : lowest;
       const float threshold = eff_lowest * (static_cast<float>(resident_margin_percent_) / 100.0f) + kMargin;
       if (best < threshold) break;
       evicted = slot_expert_[victim_slot];
@@ -8061,6 +9061,46 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
   if (work.result.size() < need_result) work.result.resize(need_result);
   cpu_expert_invocations_.fetch_add(calls.size(), std::memory_order_relaxed);
   const bool use_ssd = !host_complement_mode_ && eff_store.IsInitialized();
+#if defined(_WIN32)
+  // Direct file-mapped banks: one batched prefetch of every cold expert of this call turns the demand faults of the
+  // compute threads (small synchronous reads) into large queued reads, so experts not in RAM arrive in one round trip.
+  if (!use_ssd && !expert_blocks_ && IsDirectMappedIntBank()) {
+    // 0 = off, 1 = prefetch on the calling thread before compute, 2 (default) = prefetch on a helper thread overlapped
+    // with compute.
+    static const int decode_prefetch_mode =
+        ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_WIN_DECODE_PREFETCH", 2);
+    bool need_decode_prefetch = (decode_prefetch_mode == 1 || decode_prefetch_mode == 2);
+    if (need_decode_prefetch && mapped_prefetched_once_.load(std::memory_order_relaxed) &&
+        std::getenv("ORT_QMOE_WIN_DECODE_PREFETCH") == nullptr) {
+      MEMORYSTATUSEX ms{};
+      ms.dwLength = sizeof(ms);
+      if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys >= (4ULL << 30)) {
+        need_decode_prefetch = false;
+      }
+    }
+    if (need_decode_prefetch) {
+      const uint8_t* bank_base[4] = {static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()),
+                                     static_cast<const uint8_t*>(nvfp4_fc2_w_->DataRaw()),
+                                     static_cast<const uint8_t*>(nvfp4_fc1_s_->DataRaw()),
+                                     static_cast<const uint8_t*>(nvfp4_fc2_s_->DataRaw())};
+      MappedPrefetchRanges ranges;
+      int last_expert = -1;
+      for (const auto& call : calls) {
+        if (call.expert == last_expert) continue;
+        last_expert = call.expert;
+        for (int b = 0; b < 4; ++b) {
+          ranges.push_back({const_cast<uint8_t*>(bank_base[b] + static_cast<size_t>(call.expert) * resident_bank_bytes_[b]),
+                            resident_bank_bytes_[b]});
+        }
+      }
+      if (decode_prefetch_mode == 2) {
+        MappedPrefetchService::Instance().Post(std::move(ranges), 0);
+      } else {
+        static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), static_cast<ULONG_PTR>(ranges.size()), ranges.data(), 0));
+      }
+    }
+  }
+#endif
   static const bool fc_cols_explicit =
       std::getenv("ORT_QMOE_SHARED_FC1_COLS") != nullptr || std::getenv("ORT_QMOE_SHARED_FC2_COLS") != nullptr;
   const bool widen_ram_tiles =
@@ -9380,11 +10420,60 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     const int tile_rows = static_cast<int>(std::min<int64_t>(tile_limit, rows - start));
     const int routes = SafeInt<int>(tile_rows) * k_;
     const size_t activation_start = SafeInt<size_t>(start) * hidden_size_;
+    const size_t tile_act_bytes = SafeInt<size_t>(tile_rows) * hidden_size_ * elem_size;
+
+    const bool use_peer_prefill =
+        nvfp4_mode_ && !peer_devices_.empty() && peer_resident_slots_ > 0 &&
+        streaming && tile_rows >= 32 &&
+        !(host_cache_bytes_ > 0 && file_expert_store_.IsInitialized()) &&
+        !expert_blocks_ && nvfp4_fc1_w_ && nvfp4_fc2_w_ && nvfp4_fc1_s_ && nvfp4_fc2_s_ &&
+        nvfp4_fc1_b_ == nullptr;
+    const size_t n_prefill_peers = use_peer_prefill ? peer_devices_.size() : 0;
+    std::array<QMoESharedPeerPrefillEngine*, onnxruntime::moe_offload::kMaxPeerMoeDevices> peer_engs{};
+    std::array<std::unique_lock<std::mutex>, onnxruntime::moe_offload::kMaxPeerMoeDevices> peer_eng_lks{};
+    if (use_peer_prefill) {
+      const size_t p_route_slots = static_cast<size_t>(std::max(routes, kGroupedMoeMinRows));
+      const size_t p_meta_ints = p_route_slots + static_cast<size_t>(stream_waves_max) * kGroupedMoeMinRows;
+      for (size_t p = 0; p < n_prefill_peers; ++p) {
+        const auto& prt = peer_devices_[p];
+        peer_engs[p] = &QMoESharedPeerPrefillEngine::ForDevices(device_id_, prt.device_id);
+        peer_eng_lks[p] = std::unique_lock<std::mutex>(peer_engs[p]->api_mu);
+        size_t p_scratch_bytes = 0;
+        static_cast<void>(AddSlab(p_route_slots * sizeof(float), p_scratch_bytes));
+        static_cast<void>(AddSlab(p_route_slots * sizeof(int), p_scratch_bytes));
+        static_cast<void>(AddSlab(p_route_slots * sizeof(int), p_scratch_bytes));
+        static_cast<void>(AddSlab(p_route_slots * sizeof(int), p_scratch_bytes));
+        static_cast<void>(AddSlab(p_route_slots * sizeof(int), p_scratch_bytes));
+        static_cast<void>(AddSlab(p_meta_ints * sizeof(int), p_scratch_bytes));
+        static_cast<void>(AddSlab(p_meta_ints * sizeof(int), p_scratch_bytes));
+        static_cast<void>(AddSlab(SafeInt<size_t>(routes) * hidden_size_ * elem_size, p_scratch_bytes));
+        if (!int3_bank_mode_ && prt.fc2_bias_gpu != nullptr) {
+          static_cast<void>(AddSlab(SafeInt<size_t>(routes) * hidden_size_ * elem_size, p_scratch_bytes));
+        }
+        static_cast<void>(AddSlab(p_route_slots * hidden_size_ * elem_size, p_scratch_bytes));
+        static_cast<void>(AddSlab(p_route_slots * hidden_size_ * elem_size, p_scratch_bytes));
+        static_cast<void>(AddSlab(p_route_slots * inter_size_ * elem_size, p_scratch_bytes));
+        if (int3_bank_mode_) {
+          static_cast<void>(AddSlab((p_route_slots * 4 + 16) * sizeof(int), p_scratch_bytes));
+        }
+        ORT_RETURN_IF_ERROR(peer_engs[p]->EnsureCapacity(
+            device_id_, prt.device_id, tile_act_bytes, static_cast<size_t>(routes), p_meta_ints, p_scratch_bytes));
+      }
+    }
 
     LaunchOffloadRouterTopK(router, router_bias_opt, static_cast<size_t>(start), tile_rows, scales, indices,
                             min_expert_weight_, stream);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
     CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(host_indices, indices, SafeInt<size_t>(routes) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    if (use_peer_prefill && peer_engs[0] != nullptr) {
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+          peer_engs[0]->h_primary_scales, scales, SafeInt<size_t>(routes) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+      for (size_t p = 0; p < n_prefill_peers; ++p) {
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+            peer_engs[p]->h_tile_in, static_cast<const uint8_t*>(input->DataRaw()) + activation_start * elem_size,
+            tile_act_bytes, cudaMemcpyDeviceToHost, stream));
+      }
+    }
     if (phase) {
       if (phase->Location().device.Type() == OrtDevice::GPU) {
         CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(host_phases, phase->Data<int8_t>() + start, tile_rows, cudaMemcpyDeviceToHost, stream));
@@ -9395,7 +10484,9 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       const int8_t inferred_phase = (rows > async_max_tokens_) ? 0 : 1;
       std::fill_n(host_phases, tile_rows, inferred_phase);
     }
-    const bool tile_no_cpu_tail = stream_no_cpu_tail || (streaming && (stream_min_rows_ <= 1 || tile_rows >= 2000));
+    const bool tile_no_cpu_tail =
+        stream_no_cpu_tail ||
+        (streaming && (stream_min_rows_ <= 1 || tile_rows >= 2000 || (in_warmup && tile_rows >= 128)));
     if (!tile_no_cpu_tail) {
       CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(host_input, static_cast<const uint8_t*>(input->DataRaw()) + activation_start * elem_size,
                                            SafeInt<size_t>(tile_rows) * hidden_size_ * elem_size, cudaMemcpyDeviceToHost, stream));
@@ -9404,6 +10495,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
 
     for (auto& assignments : expert_routes) assignments.clear();
     hits.clear();
+    std::array<InlinedVector<HitRoute>, onnxruntime::moe_offload::kMaxPeerMoeDevices> peer_hits_by_dev{};
+    uint64_t total_tile_peer_hits = 0;
     uint64_t active_tile_routes = 0;
     for (int token = 0; token < tile_rows; ++token) {
       const int token_phase = host_phases[token];
@@ -9424,8 +10517,20 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
         if (route_rows) ++route_rows[statistic];
         if (route_calls) route_calls[statistic] = 1;
         const int resident_slot = resident ? eff_expert_slot[expert] : -1;
+        const int packed_peer = (resident_slot < 0 && use_peer_prefill && !peer_expert_slot_.empty())
+                                    ? peer_expert_slot_[expert]
+                                    : -1;
         if (resident_slot >= 0) {
           hits.push_back({resident_slot, route});
+        } else if (packed_peer >= 0) {
+          const size_t p_idx = static_cast<size_t>(packed_peer >> onnxruntime::moe_offload::kPeerSlotBits);
+          const int p_slot = packed_peer & onnxruntime::moe_offload::kPeerSlotMask;
+          if (p_idx < n_prefill_peers) {
+            peer_hits_by_dev[p_idx].push_back({p_slot, route});
+            ++total_tile_peer_hits;
+          } else {
+            expert_routes[expert].push_back(route);
+          }
         } else {
           expert_routes[expert].push_back(route);
         }
@@ -9437,6 +10542,9 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
           }
         }
       }
+    }
+    if (!in_warmup && total_tile_peer_hits > 0) {
+      peer_prefill_hit_routes_ += total_tile_peer_hits;
     }
 
     CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadMetadata(unit_scales, identity, std::max(routes, kGroupedMoeMinRows), stream));
@@ -9520,6 +10628,16 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     };
 
     uint64_t tile_stream_routes = 0;
+    bool peer_has_work = false;
+    std::array<bool, onnxruntime::moe_offload::kMaxPeerMoeDevices> peer_job_posted{};
+    auto peer_wait_guard = gsl::finally([&]() {
+      for (size_t p = 0; p < n_prefill_peers; ++p) {
+        if (peer_job_posted[p] && peer_engs[p] != nullptr) {
+          static_cast<void>(peer_engs[p]->Wait());
+        }
+      }
+    });
+    std::array<InlinedVector<int>, onnxruntime::moe_offload::kMaxPeerMoeDevices> peer_stream_by_dev{};
     if (streaming) {
       stream_skip.assign(num_experts_, 0);
       stream_list.clear();
@@ -9537,16 +10655,554 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
           stream_skip[expert] = 1;
         }
       }
+      const size_t cold_exp_bytes = resident_bank_bytes_[0] + resident_bank_bytes_[1];
+      if (use_peer_prefill && !in_warmup && tile_rows >= 128 && stream_list.size() > 8 &&
+          cold_exp_bytes >= (1200ULL << 10)) {
+        // Balance total expert load across Primary GPU and up to 7 Peer GPUs, accounting for each Peer GPU's
+        // resident experts already scheduled and avoiding DDR5 scale-transpose contention on small INT2/INT3 banks.
+        const size_t total_active_exp =
+            static_cast<size_t>(resident_slots_) + static_cast<size_t>(peer_resident_slots_) + stream_list.size();
+        const size_t all_peers_pct = std::min<size_t>(82, 38 * n_prefill_peers / (1 + (n_prefill_peers - 1) / 2));
+        const size_t peer_target = (total_active_exp * all_peers_pct) / 100;
+        size_t rem_peer_n =
+            (peer_target > static_cast<size_t>(peer_resident_slots_))
+                ? std::min(stream_list.size() - 8, peer_target - static_cast<size_t>(peer_resident_slots_))
+                : size_t{0};
+        for (size_t p = 0; p < n_prefill_peers && rem_peer_n > 0 && stream_list.size() > 8; ++p) {
+          const size_t share = (rem_peer_n + (n_prefill_peers - p) - 1) / (n_prefill_peers - p);
+          const size_t take = std::min(share, stream_list.size() - 8);
+          if (take == 0) break;
+          const size_t cut = stream_list.size() - take;
+          peer_stream_by_dev[p].assign(stream_list.begin() + static_cast<ptrdiff_t>(cut), stream_list.end());
+          stream_list.resize(cut);
+          rem_peer_n -= take;
+        }
+      }
+      for (size_t p = 0; p < n_prefill_peers; ++p) {
+        if (!peer_hits_by_dev[p].empty() || !peer_stream_by_dev[p].empty()) {
+          peer_has_work = true;
+          break;
+        }
+      }
+      if (peer_has_work && peer_engs[0] != nullptr) {
+        float* h_prim_scales = peer_engs[0]->h_primary_scales;
+        for (size_t p = 0; p < n_prefill_peers; ++p) {
+          QMoESharedPeerPrefillEngine* peer_eng = peer_engs[p];
+          if (peer_hits_by_dev[p].empty() && peer_stream_by_dev[p].empty()) continue;
+          std::memset(peer_eng->h_peer_scales, 0, SafeInt<size_t>(routes) * sizeof(float));
+          for (const auto& ph : peer_hits_by_dev[p]) {
+            peer_eng->h_peer_scales[ph.route] = h_prim_scales[ph.route];
+            h_prim_scales[ph.route] = 0.0f;
+          }
+          for (int pe : peer_stream_by_dev[p]) {
+            for (int r : expert_routes[pe]) {
+              peer_eng->h_peer_scales[r] = h_prim_scales[r];
+              h_prim_scales[r] = 0.0f;
+            }
+          }
+        }
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+            scales, h_prim_scales, SafeInt<size_t>(routes) * sizeof(float),
+            cudaMemcpyHostToDevice, stream));
+
+        const int peer_wave_cap = std::min(wave_experts, 16);
+        for (size_t p_idx = 0; p_idx < n_prefill_peers; ++p_idx) {
+          auto& peer_hits = peer_hits_by_dev[p_idx];
+          auto& peer_stream_list = peer_stream_by_dev[p_idx];
+          if (peer_hits.empty() && peer_stream_list.empty()) continue;
+          QMoESharedPeerPrefillEngine* peer_eng = peer_engs[p_idx];
+          const PeerDeviceRuntime& prt = peer_devices_[p_idx];
+
+          if (!peer_hits.empty()) {
+            std::sort(peer_hits.begin(), peer_hits.end(), [](const HitRoute& a, const HitRoute& b) {
+              return a.slot != b.slot ? a.slot < b.slot : a.route < b.route;
+            });
+            for (size_t hi = 0; hi < peer_hits.size(); ++hi) {
+              peer_eng->h_peer_hit_ids[hi] = peer_hits[hi].route;
+              peer_eng->h_peer_hit_compact[hi] = peer_hits[hi].slot;
+            }
+          }
+          const int peer_hit_count = static_cast<int>(peer_hits.size());
+
+          peer_eng->Post([&, peer_eng, p_idx, peer_hit_count, peer_wave_cap, tile_rows, routes, tile_act_bytes]() -> Status {
+            const PeerDeviceRuntime& prt_local = peer_devices_[p_idx];
+            const InlinedVector<int>& p_stream_local = peer_stream_by_dev[p_idx];
+            int prev_d = -1;
+            const bool restore_d = (cudaGetDevice(&prev_d) == cudaSuccess && prev_d != prt_local.device_id);
+            if (restore_d) CUDA_RETURN_IF_ERROR(cudaSetDevice(prt_local.device_id));
+            auto rg = gsl::finally([prev_d, restore_d]() {
+              if (restore_d) static_cast<void>(cudaSetDevice(prev_d));
+            });
+
+            cudaStream_t ps = peer_eng->peer_stream;
+            if (peer_eng->primary_consumed_recorded && peer_eng->primary_consumed_event) {
+              CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(ps, peer_eng->primary_consumed_event, 0));
+            }
+
+            const size_t p_route_slots = static_cast<size_t>(std::max(routes, kGroupedMoeMinRows));
+            const size_t p_meta_ints = p_route_slots + static_cast<size_t>(stream_waves_max) * kGroupedMoeMinRows;
+            size_t off = 0;
+            auto* pd_scales = reinterpret_cast<float*>(peer_eng->d_peer_scratch + AddSlab(p_route_slots * sizeof(float), off));
+            auto* pd_indices = reinterpret_cast<int*>(peer_eng->d_peer_scratch + AddSlab(p_route_slots * sizeof(int), off));
+            auto* pd_identity = reinterpret_cast<int*>(peer_eng->d_peer_scratch + AddSlab(p_route_slots * sizeof(int), off));
+            auto* pd_hit_ids = reinterpret_cast<int*>(peer_eng->d_peer_scratch + AddSlab(p_route_slots * sizeof(int), off));
+            auto* pd_hit_compact = reinterpret_cast<int*>(peer_eng->d_peer_scratch + AddSlab(p_route_slots * sizeof(int), off));
+            auto* pd_stream_ids = reinterpret_cast<int*>(peer_eng->d_peer_scratch + AddSlab(p_meta_ints * sizeof(int), off));
+            auto* pd_stream_compact = reinterpret_cast<int*>(peer_eng->d_peer_scratch + AddSlab(p_meta_ints * sizeof(int), off));
+            uint8_t* pd_contributions = peer_eng->d_peer_scratch + AddSlab(SafeInt<size_t>(routes) * hidden_size_ * elem_size, off);
+            uint8_t* pd_route_bias = (!int3_bank_mode_ && prt_local.fc2_bias_gpu != nullptr)
+                                         ? (peer_eng->d_peer_scratch + AddSlab(SafeInt<size_t>(routes) * hidden_size_ * elem_size, off))
+                                         : nullptr;
+            uint8_t* pd_gathered = peer_eng->d_peer_scratch + AddSlab(p_route_slots * hidden_size_ * elem_size, off);
+            uint8_t* pd_wave_out = peer_eng->d_peer_scratch + AddSlab(p_route_slots * hidden_size_ * elem_size, off);
+            uint8_t* pd_inter_buf = peer_eng->d_peer_scratch + AddSlab(p_route_slots * inter_size_ * elem_size, off);
+            int* pd_int3_ws = int3_bank_mode_
+                                  ? reinterpret_cast<int*>(peer_eng->d_peer_scratch + AddSlab((p_route_slots * 4 + 16) * sizeof(int), off))
+                                  : nullptr;
+
+            CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                peer_eng->d_peer_in, peer_eng->h_tile_in, tile_act_bytes, cudaMemcpyHostToDevice, ps));
+            CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                pd_scales, peer_eng->h_peer_scales, SafeInt<size_t>(routes) * sizeof(float), cudaMemcpyHostToDevice, ps));
+            CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                pd_indices, host_indices, SafeInt<size_t>(routes) * sizeof(int), cudaMemcpyHostToDevice, ps));
+            if (pd_route_bias != nullptr) {
+              CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadMetadata(nullptr, pd_identity, std::max(routes, kGroupedMoeMinRows), ps));
+            }
+
+            auto launch_peer_gemv_pair = [&](const void* act_in, const uint8_t* w_base,
+                                             const std::array<size_t, 6>& bank_offs,
+                                             const int* expert_map, const int* route_ids_dev,
+                                             int num_exp, int num_r, void* out_buf) -> Status {
+              const uint8_t* fc1_w = w_base + bank_offs[0];
+              const uint8_t* fc2_w = w_base + bank_offs[1];
+              const uint8_t* fc1_s = w_base + bank_offs[2];
+              const uint8_t* fc2_s = w_base + bank_offs[3];
+              if (int3_bank_mode_) {
+                Int3MoeParams p{};
+                p.tensor_core_min_routes = int3_tc_min_routes_;
+                p.input = act_in;
+                p.output = nullptr;
+                p.activation = pd_inter_buf;
+                p.fc2_partial = out_buf;
+                p.experts = expert_map;
+                p.num_experts = num_exp;
+                p.fc1 = {fc1_w, fc1_s, nullptr, nullptr, 3};
+                p.fc2 = {fc2_w, fc2_s, nullptr, prt_local.fc2_bias_gpu, 3};
+                p.rows = num_r;
+                p.hidden = hidden_size_;
+                p.intermediate = inter_size_;
+                p.top_k = 1;
+                p.block_size = int3_block_size_;
+                p.alpha = activation_alpha_;
+                p.beta = activation_beta_;
+                p.limit = swiglu_limit_;
+                p.is_bfloat16 = is_bf16_;
+                p.source_route_ids = nullptr;
+                p.fc2_bias_route_ids = route_ids_dev;
+                p.fc2_bias_expert_indices = pd_indices;
+                p.input_is_gathered = true;
+                p.total_routes_override = num_r;
+                p.grouped_workspace =
+                    (!disable_int3_tc_prefill_ && num_r >= 32 && num_exp > 0 && num_exp <= 512) ? pd_int3_ws : nullptr;
+                CUDA_RETURN_IF_ERROR(LaunchInt3Moe(p, ps, nullptr, nullptr));
+                return Status::OK();
+              }
+              if (int2_bank_mode_) {
+                if (is_bf16_) {
+                  const int64_t* const sorted_tag = reinterpret_cast<const int64_t*>(static_cast<uintptr_t>(1));
+                  gemv::launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, cutlass::uint2b_t>(
+                      static_cast<const __nv_bfloat16*>(act_in),
+                      reinterpret_cast<const cutlass::uint2b_t*>(fc1_w),
+                      reinterpret_cast<const __nv_bfloat16*>(fc1_s),
+                      nullptr,
+                      reinterpret_cast<__nv_bfloat16*>(pd_inter_buf),
+                      sorted_tag, expert_map, num_exp, num_r, inter_size_, hidden_size_, int2_block_size_, prt_local.sm,
+                      runner_activation, nullptr, num_r, nullptr, ps
+#if __has_include("contrib_ops/cuda/cuda_session_options.h")
+                      ,
+                      moe_tc_min_rows_
+#endif
+                  );
+                  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                  gemv::launch_moe_gemv_int_symmetric<__nv_bfloat16, cutlass::uint2b_t>(
+                      reinterpret_cast<const __nv_bfloat16*>(pd_inter_buf),
+                      reinterpret_cast<const cutlass::uint2b_t*>(fc2_w),
+                      reinterpret_cast<const __nv_bfloat16*>(fc2_s),
+                      nullptr,
+                      static_cast<__nv_bfloat16*>(out_buf),
+                      sorted_tag, expert_map, num_exp, num_r, hidden_size_, inter_size_, int2_block_size_, prt_local.sm, ps
+#if __has_include("contrib_ops/cuda/cuda_session_options.h")
+                      ,
+                      moe_tc_min_rows_
+#endif
+                  );
+                  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                } else {
+                  gemv::launch_moe_gemv_int_symmetric_interleaved_swiglu<half, cutlass::uint2b_t>(
+                      static_cast<const half*>(act_in),
+                      reinterpret_cast<const cutlass::uint2b_t*>(fc1_w),
+                      reinterpret_cast<const half*>(fc1_s),
+                      nullptr,
+                      reinterpret_cast<half*>(pd_inter_buf),
+                      nullptr, expert_map, num_exp, num_r, inter_size_, hidden_size_, int2_block_size_, prt_local.sm,
+                      runner_activation, nullptr, num_r, nullptr, ps
+#if __has_include("contrib_ops/cuda/cuda_session_options.h")
+                      ,
+                      moe_tc_min_rows_
+#endif
+                  );
+                  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                  gemv::launch_moe_gemv_int_symmetric<half, cutlass::uint2b_t>(
+                      reinterpret_cast<const half*>(pd_inter_buf),
+                      reinterpret_cast<const cutlass::uint2b_t*>(fc2_w),
+                      reinterpret_cast<const half*>(fc2_s),
+                      nullptr,
+                      static_cast<half*>(out_buf),
+                      nullptr, expert_map, num_exp, num_r, hidden_size_, inter_size_, int2_block_size_, prt_local.sm, ps
+#if __has_include("contrib_ops/cuda/cuda_session_options.h")
+                      ,
+                      moe_tc_min_rows_
+#endif
+                  );
+                  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                }
+                return Status::OK();
+              }
+              if (int4_bank_mode_) {
+                if (is_bf16_) {
+                  gemv::launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, cutlass::uint4b_t>(
+                      static_cast<const __nv_bfloat16*>(act_in),
+                      reinterpret_cast<const cutlass::uint4b_t*>(fc1_w),
+                      reinterpret_cast<const __nv_bfloat16*>(fc1_s),
+                      nullptr,
+                      reinterpret_cast<__nv_bfloat16*>(pd_inter_buf),
+                      nullptr, expert_map, num_exp, num_r, inter_size_, hidden_size_, 32, prt_local.sm,
+                      runner_activation, nullptr, num_r, nullptr, ps, moe_tc_min_rows_);
+                  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                  gemv::launch_moe_gemv_int_symmetric<__nv_bfloat16, cutlass::uint4b_t>(
+                      reinterpret_cast<const __nv_bfloat16*>(pd_inter_buf),
+                      reinterpret_cast<const cutlass::uint4b_t*>(fc2_w),
+                      reinterpret_cast<const __nv_bfloat16*>(fc2_s),
+                      nullptr,
+                      static_cast<__nv_bfloat16*>(out_buf),
+                      nullptr, expert_map, num_exp, num_r, hidden_size_, inter_size_, 32, prt_local.sm, ps, moe_tc_min_rows_);
+                  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                } else {
+                  gemv::launch_moe_gemv_int_symmetric_interleaved_swiglu<half, cutlass::uint4b_t>(
+                      static_cast<const half*>(act_in),
+                      reinterpret_cast<const cutlass::uint4b_t*>(fc1_w),
+                      reinterpret_cast<const half*>(fc1_s),
+                      nullptr,
+                      reinterpret_cast<half*>(pd_inter_buf),
+                      nullptr, expert_map, num_exp, num_r, inter_size_, hidden_size_, 32, prt_local.sm,
+                      runner_activation, nullptr, num_r, nullptr, ps, moe_tc_min_rows_);
+                  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                  gemv::launch_moe_gemv_int_symmetric<half, cutlass::uint4b_t>(
+                      reinterpret_cast<const half*>(pd_inter_buf),
+                      reinterpret_cast<const cutlass::uint4b_t*>(fc2_w),
+                      reinterpret_cast<const half*>(fc2_s),
+                      nullptr,
+                      static_cast<half*>(out_buf),
+                      nullptr, expert_map, num_exp, num_r, hidden_size_, inter_size_, 32, prt_local.sm, ps, moe_tc_min_rows_);
+                  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                }
+                return Status::OK();
+              }
+              const float* fc1_g = reinterpret_cast<const float*>(w_base + bank_offs[4]);
+              const float* fc2_g = reinterpret_cast<const float*>(w_base + bank_offs[5]);
+              const int fp4_group = mxfp4_mode_ ? 32 : 16;
+              if (is_bf16_) {
+                gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<__nv_bfloat16>(
+                    static_cast<const __nv_bfloat16*>(act_in), fc1_w,
+                    nullptr, fc1_s, fc1_g, nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(pd_inter_buf), nullptr, expert_map, num_exp,
+                    num_r, inter_size_, hidden_size_, fp4_group, prt_local.sm, runner_activation,
+                    gemv::MoeGemvConfig::kDefault, false, true, nullptr, num_r, ps, true, false);
+                CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                gemv::launch_moe_gemv_fp4_symmetric<__nv_bfloat16>(
+                    reinterpret_cast<const __nv_bfloat16*>(pd_inter_buf), fc2_w, nullptr, fc2_s, fc2_g, nullptr,
+                    static_cast<__nv_bfloat16*>(out_buf), nullptr, expert_map, num_exp,
+                    num_r, hidden_size_, inter_size_, fp4_group, prt_local.sm, gemv::MoeGemvConfig::kDefault,
+                    false, true, ps, true, false);
+                CUDA_RETURN_IF_ERROR(cudaGetLastError());
+              } else {
+                gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<half>(
+                    static_cast<const half*>(act_in), fc1_w,
+                    nullptr, fc1_s, fc1_g, nullptr,
+                    reinterpret_cast<half*>(pd_inter_buf), nullptr, expert_map, num_exp,
+                    num_r, inter_size_, hidden_size_, fp4_group, prt_local.sm, runner_activation,
+                    gemv::MoeGemvConfig::kDefault, false, true, nullptr, num_r, ps, true, false);
+                CUDA_RETURN_IF_ERROR(cudaGetLastError());
+                gemv::launch_moe_gemv_fp4_symmetric<half>(
+                    reinterpret_cast<const half*>(pd_inter_buf), fc2_w, nullptr, fc2_s, fc2_g, nullptr,
+                    static_cast<half*>(out_buf), nullptr, expert_map, num_exp,
+                    num_r, hidden_size_, inter_size_, fp4_group, prt_local.sm, gemv::MoeGemvConfig::kDefault,
+                    false, true, ps, true, false);
+                CUDA_RETURN_IF_ERROR(cudaGetLastError());
+              }
+              return Status::OK();
+            };
+
+            if (peer_hit_count > 0) {
+              CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                  pd_hit_ids, peer_eng->h_peer_hit_ids, SafeInt<size_t>(peer_hit_count) * sizeof(int),
+                  cudaMemcpyHostToDevice, ps));
+              CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                  pd_hit_compact, peer_eng->h_peer_hit_compact, SafeInt<size_t>(peer_hit_count) * sizeof(int),
+                  cudaMemcpyHostToDevice, ps));
+              for (int h_off = 0; h_off < peer_hit_count; h_off += static_cast<int>(p_route_slots)) {
+                const int ch = std::min(static_cast<int>(p_route_slots), peer_hit_count - h_off);
+                if (is_bf16_) {
+                  CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadGather(
+                      reinterpret_cast<const __nv_bfloat16*>(peer_eng->d_peer_in),
+                      pd_hit_ids + h_off, reinterpret_cast<__nv_bfloat16*>(pd_gathered), ch, hidden_size_,
+                      static_cast<int>(k_), ps));
+                } else {
+                  CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadGather(
+                      reinterpret_cast<const half*>(peer_eng->d_peer_in),
+                      pd_hit_ids + h_off, reinterpret_cast<half*>(pd_gathered), ch, hidden_size_,
+                      static_cast<int>(k_), ps));
+                }
+                ORT_RETURN_IF_ERROR(launch_peer_gemv_pair(
+                    pd_gathered, prt_local.resident_slab, prt_local.bank_offsets,
+                    pd_hit_compact + h_off, pd_hit_ids + h_off, prt_local.resident_slots, ch, pd_wave_out));
+                if (is_bf16_) {
+                  CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatter(
+                      reinterpret_cast<const __nv_bfloat16*>(pd_wave_out), pd_hit_ids + h_off,
+                      reinterpret_cast<__nv_bfloat16*>(pd_contributions), ch, hidden_size_,
+                      tile_rows, static_cast<int>(k_), ps));
+                } else {
+                  CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatter(
+                      reinterpret_cast<const half*>(pd_wave_out), pd_hit_ids + h_off,
+                      reinterpret_cast<half*>(pd_contributions), ch, hidden_size_,
+                      tile_rows, static_cast<int>(k_), ps));
+                }
+              }
+            }
+
+            if (!p_stream_local.empty()) {
+              std::array<std::array<size_t, 6>, 2> p_wave_offs{};
+              size_t p_landing_bytes = 0;
+              for (auto& offs_b : p_wave_offs) {
+                for (size_t b = 0; b < offs_b.size(); ++b) {
+                  offs_b[b] = AddSlab(SafeInt<size_t>(resident_bank_bytes_[b]) * peer_wave_cap, p_landing_bytes);
+                }
+              }
+              const bool xpose_s = int4_bank_mode_ || int2_bank_mode_;
+              const size_t one_s1 = SafeInt<size_t>(peer_wave_cap) * resident_bank_bytes_[2];
+              const size_t one_s2 = SafeInt<size_t>(peer_wave_cap) * resident_bank_bytes_[3];
+              const size_t one_w1 = SafeInt<size_t>(peer_wave_cap) * resident_bank_bytes_[0];
+              const size_t one_w2 = SafeInt<size_t>(peer_wave_cap) * resident_bank_bytes_[1];
+              const size_t p_stage_pinned = 2 * (one_w1 + one_w2 + one_s1 + one_s2);
+              const size_t p_scnt = p_stream_local.size();
+              const size_t pw0 = (peer_wave_cap > 8 && p_scnt > 8) ? size_t{8} : static_cast<size_t>(peer_wave_cap);
+              const int p_waves = (p_scnt <= pw0)
+                                      ? 1
+                                      : (1 + static_cast<int>((p_scnt - pw0 + peer_wave_cap - 1) / peer_wave_cap));
+              auto& pring = peer_eng->landing_ring;
+              std::lock_guard<std::mutex> pring_lk(pring.mutex);
+              ORT_RETURN_IF_ERROR(pring.Ensure(prt_local.device_id, p_landing_bytes, p_stage_pinned,
+                                               static_cast<size_t>(std::max(p_waves, 2))));
+
+              const uint8_t* fc1_w_b = static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw());
+              const uint8_t* fc2_w_b = static_cast<const uint8_t*>(nvfp4_fc2_w_->DataRaw());
+              const uint8_t* fc1_s_b = static_cast<const uint8_t*>(nvfp4_fc1_s_->DataRaw());
+              const uint8_t* fc2_s_b = static_cast<const uint8_t*>(nvfp4_fc2_s_->DataRaw());
+              const float* fc1_g_b = nvfp4_fc1_g_ ? nvfp4_fc1_g_->Data<float>() : default_global_scales_.data();
+              const float* fc2_g_b = nvfp4_fc2_g_ ? nvfp4_fc2_g_->Data<float>() : default_global_scales_.data();
+              const size_t w1_b = resident_bank_bytes_[0];
+              const size_t w1_h = (w1_b / 2) & ~size_t{63};
+              const size_t w2_b = resident_bank_bytes_[1];
+              const size_t s1_b = resident_bank_bytes_[2];
+              const size_t s2_b = resident_bank_bytes_[3];
+
+              size_t p_meta_off = 0;
+              for (int pw = 0; pw < p_waves; ++pw) {
+                const int pb = pw & 1;
+                const size_t p_first = (pw == 0) ? size_t{0} : (pw0 + static_cast<size_t>(pw - 1) * peer_wave_cap);
+                const size_t p_cap = (pw == 0) ? pw0 : static_cast<size_t>(peer_wave_cap);
+                const int p_cnt = static_cast<int>(std::min<size_t>(p_cap, p_scnt - p_first));
+                const auto& offs = p_wave_offs[pb];
+
+                if (pw >= 2) {
+                  CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(pring.copy_stream, pring.gemm_done[pw - 2], 0));
+                  CUDA_RETURN_IF_ERROR(cudaEventSynchronize(pring.copy_done[pw - 2]));
+                } else if (pring.bank_has_gemm[pb]) {
+                  CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(pring.copy_stream, pring.last_gemm_done[pb], 0));
+                  CUDA_RETURN_IF_ERROR(cudaEventSynchronize(pring.landing_ready[pb]));
+                }
+
+                uint8_t* pw_w1 = pring.pinned + static_cast<size_t>(pb) * (one_w1 + one_w2);
+                uint8_t* pw_w2 = pw_w1 + one_w1;
+                uint8_t* pw_s1 = pring.pinned + 2 * (one_w1 + one_w2) + static_cast<size_t>(pb) * (one_s1 + one_s2);
+                uint8_t* pw_s2 = pw_s1 + one_s1;
+
+                peer_eng->ParallelStage(static_cast<ptrdiff_t>(p_cnt) * 4, [&](ptrdiff_t task_idx) noexcept {
+                  ScopedPrefillMemoryPriority low_mem_prio;
+                  const int r = static_cast<int>(task_idx >> 2);
+                  const int part = static_cast<int>(task_idx & 3);
+                  const int exp_id = p_stream_local[p_first + static_cast<size_t>(r)];
+                  if (part == 0) {
+                    std::memcpy(pw_w1 + static_cast<size_t>(r) * w1_b,
+                                fc1_w_b + static_cast<size_t>(exp_id) * w1_b, w1_h);
+                  } else if (part == 1) {
+                    std::memcpy(pw_w1 + static_cast<size_t>(r) * w1_b + w1_h,
+                                fc1_w_b + static_cast<size_t>(exp_id) * w1_b + w1_h, w1_b - w1_h);
+                  } else if (part == 2) {
+                    std::memcpy(pw_w2 + static_cast<size_t>(r) * w2_b,
+                                fc2_w_b + static_cast<size_t>(exp_id) * w2_b, w2_b);
+                  } else if (xpose_s) {
+                    CopyOrTransposeScaleBankToHost(2, fc1_s_b + static_cast<size_t>(exp_id) * s1_b,
+                                                   pw_s1 + static_cast<size_t>(r) * s1_b);
+                    CopyOrTransposeScaleBankToHost(3, fc2_s_b + static_cast<size_t>(exp_id) * s2_b,
+                                                   pw_s2 + static_cast<size_t>(r) * s2_b);
+                  } else {
+                    std::memcpy(pw_s1 + static_cast<size_t>(r) * s1_b,
+                                fc1_s_b + static_cast<size_t>(exp_id) * s1_b, s1_b);
+                    std::memcpy(pw_s2 + static_cast<size_t>(r) * s2_b,
+                                fc2_s_b + static_cast<size_t>(exp_id) * s2_b, s2_b);
+                  }
+                });
+
+                CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                    pring.landing + offs[0], pw_w1, static_cast<size_t>(p_cnt) * w1_b,
+                    cudaMemcpyHostToDevice, pring.copy_stream));
+                CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                    pring.landing + offs[1], pw_w2, static_cast<size_t>(p_cnt) * w2_b,
+                    cudaMemcpyHostToDevice, pring.copy_stream));
+                CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                    pring.landing + offs[2], pw_s1, static_cast<size_t>(p_cnt) * s1_b,
+                    cudaMemcpyHostToDevice, pring.copy_stream));
+                CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                    pring.landing + offs[3], pw_s2, static_cast<size_t>(p_cnt) * s2_b,
+                    cudaMemcpyHostToDevice, pring.copy_stream));
+                if (!int4_bank_mode_ && !int3_bank_mode_ && !int2_bank_mode_) {
+                  for (int r = 0; r < p_cnt; ++r) {
+                    const int exp_id = p_stream_local[p_first + static_cast<size_t>(r)];
+                    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                        pring.landing + offs[4] + static_cast<size_t>(r) * sizeof(float),
+                        fc1_g_b + exp_id, sizeof(float), cudaMemcpyHostToDevice, pring.copy_stream));
+                    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                        pring.landing + offs[5] + static_cast<size_t>(r) * sizeof(float),
+                        fc2_g_b + exp_id, sizeof(float), cudaMemcpyHostToDevice, pring.copy_stream));
+                  }
+                }
+                static_cast<void>(cudaStreamQuery(pring.copy_stream));
+                CUDA_RETURN_IF_ERROR(cudaEventRecord(pring.copy_done[pw], pring.copy_stream));
+                CUDA_RETURN_IF_ERROR(cudaEventRecord(pring.landing_ready[pb], pring.copy_stream));
+
+                size_t pw_routes = 0;
+                for (int local = 0; local < p_cnt; ++local) {
+                  for (const int route : expert_routes[p_stream_local[p_first + static_cast<size_t>(local)]]) {
+                    peer_eng->h_peer_stream_ids[p_meta_off + pw_routes] = route;
+                    peer_eng->h_peer_stream_compact[p_meta_off + pw_routes] = local;
+                    ++pw_routes;
+                  }
+                }
+                const int pw_rcnt = static_cast<int>(pw_routes);
+                CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(ps, pring.copy_done[pw], 0));
+                if (pw_rcnt > 0) {
+                  CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                      pd_stream_ids + p_meta_off, peer_eng->h_peer_stream_ids + p_meta_off,
+                      static_cast<size_t>(pw_rcnt) * sizeof(int), cudaMemcpyHostToDevice, ps));
+                  CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                      pd_stream_compact + p_meta_off, peer_eng->h_peer_stream_compact + p_meta_off,
+                      static_cast<size_t>(pw_rcnt) * sizeof(int), cudaMemcpyHostToDevice, ps));
+                  for (int w_off = 0; w_off < pw_rcnt; w_off += static_cast<int>(p_route_slots)) {
+                    const int cw = std::min(static_cast<int>(p_route_slots), pw_rcnt - w_off);
+                    if (is_bf16_) {
+                      CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadGather(
+                          reinterpret_cast<const __nv_bfloat16*>(peer_eng->d_peer_in),
+                          pd_stream_ids + p_meta_off + w_off, reinterpret_cast<__nv_bfloat16*>(pd_gathered),
+                          cw, hidden_size_, static_cast<int>(k_), ps));
+                    } else {
+                      CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadGather(
+                          reinterpret_cast<const half*>(peer_eng->d_peer_in),
+                          pd_stream_ids + p_meta_off + w_off, reinterpret_cast<half*>(pd_gathered),
+                          cw, hidden_size_, static_cast<int>(k_), ps));
+                    }
+                    ORT_RETURN_IF_ERROR(launch_peer_gemv_pair(
+                        pd_gathered, pring.landing, offs,
+                        pd_stream_compact + p_meta_off + w_off, pd_stream_ids + p_meta_off + w_off,
+                        p_cnt, cw, pd_wave_out));
+                    if (is_bf16_) {
+                      CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatter(
+                          reinterpret_cast<const __nv_bfloat16*>(pd_wave_out), pd_stream_ids + p_meta_off + w_off,
+                          reinterpret_cast<__nv_bfloat16*>(pd_contributions), cw, hidden_size_,
+                          tile_rows, static_cast<int>(k_), ps));
+                    } else {
+                      CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatter(
+                          reinterpret_cast<const half*>(pd_wave_out), pd_stream_ids + p_meta_off + w_off,
+                          reinterpret_cast<half*>(pd_contributions), cw, hidden_size_,
+                          tile_rows, static_cast<int>(k_), ps));
+                    }
+                  }
+                }
+                CUDA_RETURN_IF_ERROR(cudaEventRecord(pring.gemm_done[pw], ps));
+                CUDA_RETURN_IF_ERROR(cudaEventRecord(pring.last_gemm_done[pb], ps));
+                pring.bank_has_gemm[pb] = true;
+                p_meta_off += pw_routes;
+              }
+            }
+
+            if (pd_route_bias != nullptr) {
+              if (is_bf16_) {
+                CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatterBias(
+                    reinterpret_cast<const __nv_bfloat16*>(prt_local.fc2_bias_gpu), pd_indices, pd_identity,
+                    reinterpret_cast<__nv_bfloat16*>(pd_route_bias), routes, hidden_size_, num_experts_, ps));
+              } else {
+                CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatterBias(
+                    reinterpret_cast<const half*>(prt_local.fc2_bias_gpu), pd_indices, pd_identity,
+                    reinterpret_cast<half*>(pd_route_bias), routes, hidden_size_, num_experts_, ps));
+              }
+            }
+
+            if (is_bf16_) {
+              CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutesF32(
+                  reinterpret_cast<const __nv_bfloat16*>(pd_contributions),
+                  reinterpret_cast<const __nv_bfloat16*>(pd_route_bias),
+                  pd_scales, reinterpret_cast<float*>(peer_eng->d_peer_out),
+                  tile_rows, hidden_size_, static_cast<int>(k_), ps));
+            } else {
+              CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutesF32(
+                  reinterpret_cast<const half*>(pd_contributions),
+                  reinterpret_cast<const half*>(pd_route_bias),
+                  pd_scales, reinterpret_cast<float*>(peer_eng->d_peer_out),
+                  tile_rows, hidden_size_, static_cast<int>(k_), ps));
+            }
+            CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                peer_eng->h_tile_out, peer_eng->d_peer_out,
+                SafeInt<size_t>(tile_rows) * hidden_size_ * sizeof(float), cudaMemcpyDeviceToHost, ps));
+            CUDA_RETURN_IF_ERROR(cudaEventRecord(peer_eng->done_event, ps));
+            cudaError_t pq = cudaStreamQuery(ps);
+            if (pq != cudaSuccess && pq != cudaErrorNotReady) return CUDA_CALL(pq);
+            return Status::OK();
+          });
+          peer_job_posted[p_idx] = true;
+          (void)prt;
+        }
+      }
       skip_experts = stream_skip.data();
       auto& shared = *stream_shared_;
       const size_t stream_count = stream_list.size();
-      const int waves = static_cast<int>((stream_count + wave_experts - 1) / wave_experts);
+      const size_t wave0_experts =
+          (wave_experts > 8 && stream_count > 8 &&
+           (1 + static_cast<int>((stream_count - 8 + wave_experts - 1) / wave_experts)) <=
+               static_cast<int>(shared.copy_done.size()))
+              ? size_t{8}
+              : static_cast<size_t>(wave_experts);
+      const int waves = (stream_count == 0)
+                            ? 0
+                            : (stream_count <= wave0_experts
+                                   ? 1
+                                   : (1 + static_cast<int>((stream_count - wave0_experts + wave_experts - 1) / wave_experts)));
 #if defined(_WIN32)
       if (!in_warmup && start == 0 && (int4_bank_mode_ || int2_bank_mode_ || (int3_bank_mode_ && !expert_blocks_)) &&
           !eff_wave_bounded_cache &&
           nvfp4_fc1_w_ && nvfp4_fc2_w_ && nvfp4_fc1_s_ && nvfp4_fc2_s_) {
         static const bool enable_win_prefetch =
-            ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_WIN_PREFETCH_MMAP", 1) == 1;
+            ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_WIN_PREFETCH_MMAP", 0) == 1;
         MEMORYSTATUSEX pf_mem_stat{};
         pf_mem_stat.dwLength = sizeof(pf_mem_stat);
         const bool has_free_phys =
@@ -9566,8 +11222,22 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
             ranges.push_back({const_cast<uint8_t*>(s2_b + static_cast<size_t>(exp_id) * resident_bank_bytes_[3]), resident_bank_bytes_[3]});
           }
           if (!ranges.empty()) {
+            ScopedPrefillMemoryPriority low_memory_priority;
             static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), static_cast<ULONG_PTR>(ranges.size()), ranges.data(), 0));
           }
+        }
+      }
+      // Read the next layer's streamed experts while this layer prefills. Small prompts route to a fraction of the
+      // experts, so only large tiles, which route to nearly all of them, look ahead.
+      static const int lookahead_min_rows =
+          ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_WIN_PREFILL_LOOKAHEAD_MIN_ROWS", 1024);
+      if (start == 0 && lookahead_min_rows > 0 && tile_rows >= lookahead_min_rows && IsDirectMappedIntBank()) {
+        const void* scope = session_controller_.get();
+        std::lock_guard<std::mutex> lock(g_mapped_layers_mutex);
+        g_mapped_layers[{scope, layer_index_}] = this;
+        const auto next = g_mapped_layers.find({scope, layer_index_ + 1});
+        if (!in_warmup && next != g_mapped_layers.end()) {
+          static_cast<void>(next->second->PostMappedNonResidentPrefetch());
         }
       }
 #endif
@@ -9598,8 +11268,9 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       } bank_lease_guard{shared.copy_stream, &eff_wave_store, &bank_leased_experts};
       for (int wave = 0; wave < waves; ++wave) {
         const int bank_idx = wave & 1;
-        const size_t first = static_cast<size_t>(wave) * wave_experts;
-        const int count = static_cast<int>(std::min<size_t>(wave_experts, stream_count - first));
+        const size_t first = (wave == 0) ? size_t{0} : (wave0_experts + static_cast<size_t>(wave - 1) * wave_experts);
+        const size_t cur_wave_cap = (wave == 0) ? wave0_experts : static_cast<size_t>(wave_experts);
+        const int count = static_cast<int>(std::min<size_t>(cur_wave_cap, stream_count - first));
         const auto& offsets = wave_bank_offsets[bank_idx];
 
         // Event-ordered landing ring reuse across waves and across layers (v3 Section 7.6 / F5).
@@ -9790,6 +11461,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
             const size_t s1_bytes = resident_bank_bytes_[2];
             const size_t s2_bytes = resident_bank_bytes_[3];
             auto stage_wave_fn = [&](ptrdiff_t task_idx) noexcept {
+              ScopedPrefillMemoryPriority low_memory_priority;
               const int r = static_cast<int>(task_idx >> 2);
               const int part = static_cast<int>(task_idx & 3);
               const int exp_id = stream_list[first + r];
@@ -10140,7 +11812,38 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
             reinterpret_cast<half*>(route_bias), routes, hidden_size_, num_experts_, stream));
       }
     }
-    if (is_bf16_) {
+    if (peer_has_work) {
+      // Peer partials stay FP32 and are folded into the primary finalize, so the output is rounded once.
+      QMoEPeerPartials peer_partials{};
+      std::array<size_t, kQMoEMaxPeerPartials> consumed_peers{};
+      for (size_t p = 0; p < n_prefill_peers; ++p) {
+        if (!peer_job_posted[p] || peer_engs[p] == nullptr) continue;
+        peer_job_posted[p] = false;
+        ORT_RETURN_IF_ERROR(peer_engs[p]->Wait());
+        CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(stream, peer_engs[p]->done_event, 0));
+        ORT_RETURN_IF_NOT(peer_partials.count < kQMoEMaxPeerPartials, "Too many QMoE peer partials.");
+        consumed_peers[static_cast<size_t>(peer_partials.count)] = p;
+        peer_partials.ptr[peer_partials.count++] = static_cast<const float*>(peer_engs[p]->d_tile_out_on_primary);
+      }
+      if (is_bf16_) {
+        CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutes(
+            reinterpret_cast<const __nv_bfloat16*>(contributions),
+            finalize_bias_gpu_ptr ? reinterpret_cast<const __nv_bfloat16*>(route_bias) : nullptr,
+            scales, reinterpret_cast<__nv_bfloat16*>(output->MutableDataRaw()) + activation_start,
+            tile_rows, hidden_size_, static_cast<int>(k_), stream, &peer_partials));
+      } else {
+        CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutes(
+            reinterpret_cast<const half*>(contributions),
+            finalize_bias_gpu_ptr ? reinterpret_cast<const half*>(route_bias) : nullptr,
+            scales, reinterpret_cast<half*>(output->MutableDataRaw()) + activation_start,
+            tile_rows, hidden_size_, static_cast<int>(k_), stream, &peer_partials));
+      }
+      for (int i = 0; i < peer_partials.count; ++i) {
+        auto* eng = peer_engs[consumed_peers[static_cast<size_t>(i)]];
+        CUDA_RETURN_IF_ERROR(cudaEventRecord(eng->primary_consumed_event, stream));
+        eng->primary_consumed_recorded = true;
+      }
+    } else if (is_bf16_) {
       ck::finalizeMoeRoutingKernelLauncher<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16>(
           reinterpret_cast<const __nv_bfloat16*>(contributions),
           reinterpret_cast<__nv_bfloat16*>(output->MutableDataRaw()) + activation_start,
@@ -10166,7 +11869,9 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
         sync_routes_pending_ = true;
         if (!resident_phase_scores_ && !continuous_decay_) {
           routes_since_decay_ += routes;
-          if (routes_since_decay_ >= resident_decay_routes_) {
+          const int sync_half_life = (tile_rows > async_max_tokens_) ? std::max(resident_decay_routes_, 32768)
+                                                                     : resident_decay_routes_;
+          if (routes_since_decay_ >= sync_half_life) {
             for (auto& score : expert_score_) score *= 0.5f;
             routes_since_decay_ = 0;
           }
@@ -10324,7 +12029,9 @@ void QMoEOffload::RunAsyncCpu(AsyncTile& tile) const {
       if (tile.route_rows) ++tile.route_rows[statistic];
       if (tile.route_calls) tile.route_calls[statistic] = 1;
       if (has_eff_resident) {
-        const bool is_hit = (eff_expert_slot[expert] >= 0);
+        const bool on_primary_gpu = (eff_expert_slot[expert] >= 0);
+        const bool on_peer_gpu = (!on_primary_gpu && !peer_expert_slot_.empty() && peer_expert_slot_[expert] >= 0);
+        const bool is_hit = on_primary_gpu || on_peer_gpu;
         if (track_resident_scores) {
           const uint8_t prev_rows = work.expert_invocation_rows[expert]++;
           const float weight = (prev_rows == 0) ? 1.0f : score_owner->marginal_row_weight_;
@@ -10673,6 +12380,9 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
   uint8_t* pinned_base = nullptr;
   if (use_persistent_decode) {
     ORT_RETURN_IF_ERROR(EnsurePersistentDecodeState(context, gpu_bytes, host_bytes, stream));
+    decode_state_->last_host_index_offset = host_index_offset;
+    decode_state_->last_host_input_offset = host_input_offset;
+    decode_state_->last_host_result_offset = host_result_offset;
     base = decode_state_->scratch.get();
     pinned_base = decode_state_->pinned.get();
     completed = decode_state_->completed;
@@ -11116,8 +12826,26 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
         ++doorbell_runs_;
         DoorbellService::Instance().NotifyPending(1);
       }
+      const int n_peers = static_cast<int>(peer_devices_.size());
+      const bool use_peer_decode =
+          HasPeerDecode() && n_peers > 0 && d_peer_slot_table_primary_ != nullptr &&
+          decode_state_->d_pinned_on_peer[0] != nullptr && session_controller_ != nullptr && owner_node_ != nullptr;
+      if (use_peer_decode) {
+        if (is_capturing) {
+          session_controller_->RecordCapturedPeerDecodeNode(owner_node_, tile_rows);
+        } else {
+          ORT_RETURN_IF_ERROR(session_controller_->LaunchEagerPeerDecodeNode(owner_node_, tile_rows));
+        }
+      }
+      const volatile uint64_t* peer_done_host_ptr =
+          use_peer_decode ? decode_state_->peer_doorbell_done_host : nullptr;
       const int input_vec4_count =
           static_cast<int>((SafeInt<size_t>(tile_rows) * hidden_size_ * elem_size) / sizeof(uint4));
+      const bool allow_zero_cold_bypass =
+          (v4_policy_.skip_zero_cold_doorbell || use_peer_decode) &&
+          (use_peer_decode ||
+           (EffectiveScoreOwner()->resident_promotions_ == 0 &&
+            !DoorbellService::Instance().CrossLayerPromotionEnabled()));
       CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadClassify(
           indices, eff_slot_table_dev, num_experts_, routes,
           compute_rows, hit_ids, hit_compact, hit_flag, stream, dummy_slot_index_,
@@ -11125,12 +12853,14 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
           host_indices, input->DataRaw(), host_input, input_vec4_count,
           decode_state_->doorbell_seq_dev, decode_state_->doorbell_req_host,
           decode_state_->doorbell_tile_rows_host, tile_rows,
-          v4_policy_.skip_zero_cold_doorbell && EffectiveScoreOwner()->resident_promotions_ == 0 &&
-              !DoorbellService::Instance().CrossLayerPromotionEnabled(),
+          allow_zero_cold_bypass,
           decode_state_->doorbell_done_host, decode_state_->telemetry,
           skip_tail_cold_only_ ? scales : nullptr,
           skip_tail_cold_only_ ? min_expert_weight_ : 0.0f,
-          static_cast<int>(k_), scales));
+          static_cast<int>(k_), scales,
+          use_peer_decode ? d_peer_slot_table_primary_ : nullptr,
+          use_peer_decode ? decode_state_->peer_doorbell_req_host : nullptr,
+          use_peer_decode ? n_peers : 0));
       ORT_RETURN_IF_ERROR(enqueue_hits());
       if (finalize_bias_gpu_ptr) {
         if (is_bf16_) {
@@ -11153,18 +12883,14 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
         decode_state_->deferred_routed_out = reinterpret_cast<__nv_bfloat16*>(output->MutableDataRaw());
         decode_state_->deferred_routes = routes;
         decode_state_->deferred_tile_rows = tile_rows;
-        auto* bridge = GetQMoESharedExpertBridge();
+        auto* bridge = session_controller_ ? &session_controller_->SharedExpertBridge() : nullptr;
         const bool defer_to_shared_expert =
             overlap_shared_expert_ && !finalize_bias_gpu_ptr && (hidden_size_ & 7) == 0 && k_ <= 16 &&
-            bridge != nullptr && bridge->IsRoutedNameRegistered(output0_name_.c_str());
+            bridge != nullptr && bridge->IsEligibleRoutedOutput(output0_name_);
         if (defer_to_shared_expert) {
-          bridge->pending = true;
-          bridge->stream = stream;
-          bridge->routed_output_ptr = output->MutableDataRaw();
-          bridge->tile_rows = tile_rows;
-          bridge->hidden_size = hidden_size_;
-          bridge->ctx = const_cast<QMoEOffload*>(this);
-          bridge->launch_deferred = &QMoEOffload::LaunchDeferredMergeStatic;
+          ORT_RETURN_IF(bridge->Defer(stream, output->MutableDataRaw(), &QMoEOffload::LaunchDeferredMergeStatic,
+                                      const_cast<QMoEOffload*>(this)) != 0,
+                        "QMoEOffload failed to flush prior pending shared-expert bridge.");
         } else if (!finalize_bias_gpu_ptr && fuse_merge_finalize_ && (hidden_size_ & 7) == 0 && k_ <= 16) {
           ORT_RETURN_IF(LaunchDeferredMerge(stream, nullptr, 0) != 0,
                         "QMoEOffload fused merge+finalize launch failed.");
@@ -11174,7 +12900,8 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
               reinterpret_cast<const __nv_bfloat16*>(host_result), hit_flag,
               reinterpret_cast<__nv_bfloat16*>(contributions), routes, hidden_size_,
               tile_rows, static_cast<int>(k_), stream,
-              decode_state_->doorbell_seq_dev, decode_state_->doorbell_done_host));
+              decode_state_->doorbell_seq_dev, decode_state_->doorbell_done_host,
+              peer_done_host_ptr, use_peer_decode ? n_peers : 0));
           ck::finalizeMoeRoutingKernelLauncher<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16>(
               reinterpret_cast<const __nv_bfloat16*>(contributions),
               reinterpret_cast<__nv_bfloat16*>(output->MutableDataRaw()),
@@ -11188,7 +12915,8 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
             reinterpret_cast<const half*>(host_result), hit_flag,
             reinterpret_cast<half*>(contributions), routes, hidden_size_,
             tile_rows, static_cast<int>(k_), stream,
-            decode_state_->doorbell_seq_dev, decode_state_->doorbell_done_host));
+            decode_state_->doorbell_seq_dev, decode_state_->doorbell_done_host,
+            peer_done_host_ptr, use_peer_decode ? n_peers : 0));
         ck::finalizeMoeRoutingKernelLauncher<half, half, half>(
             reinterpret_cast<const half*>(contributions),
             reinterpret_cast<half*>(output->MutableDataRaw()),

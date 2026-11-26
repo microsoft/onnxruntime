@@ -73,7 +73,7 @@ struct CudaDriverVmmApi {
     CudaDriverVmmApi out{};
 #if defined(_WIN32)
     HMODULE mod = GetModuleHandleA("nvcuda.dll");
-    if (!mod) mod = LoadLibraryA("nvcuda.dll");
+    if (!mod) mod = LoadLibraryExA("nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mod) return out;
     auto sym = [mod](const char* name) -> void* {
       return reinterpret_cast<void*>(GetProcAddress(mod, name));
