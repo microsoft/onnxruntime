@@ -53,7 +53,7 @@ filesystem. The runner reads the manifest ID, not an ID inferred from the direct
 ## Runnable Case Artifacts
 
 A case directory contains `case.json`, an ONNX model, and named TensorProto input/expected-output files. The
-generator uses this layout; exporters may use different relative paths recorded in the manifest:
+generator uses this layout; other relative paths recorded in the manifest are also valid:
 
 ```text
 case-ai.onnx.Mul.opset14.float32_scalar/

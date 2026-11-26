@@ -66,10 +66,9 @@ The design separates case authorship, case distribution, and execution:
 
 1. **Canonical source** for new portable cases is readable JSON. An existing C++ variant remains canonical until its
   migration and all-consumer retirement gate are satisfied.
-2. **Producers** are the JSON-to-artifact generator and the ORT-private C++ exporter. Today both produce models,
-  tensors, and manifests using the same artifact contract. The
-  [migration readiness plan](migration_readiness_plan.md#r5-migration-tooling) changes the exporter to emit readable
-  JSON definitions directly for migration, replacing the earlier artifact-to-JSON converter proposal.
+2. **Producers**: the JSON-to-artifact generator is the only producer of runnable models, tensors, and manifests. The
+  ORT-private C++ exporter is offline migration tooling that writes readable authoring JSON from an existing
+  `OpTester` test; its output is reviewed and checked in, then generated like any other definition.
 3. **Shared native consumer** loads those artifacts, configures the target through a public setup adapter, checks
   assignment, executes the session protocol, compares outputs, and writes a report.
 4. **Provider profile** supplies target setup, options, and explicit support expectations, not alternate models,
@@ -100,7 +99,7 @@ ORT owns canonical portable cases, producer tools, shared execution/validation c
 The current pilot lives under `onnxruntime/test/ep_op_conformance/`, with `cases/basic.json`, `tools/create_cases_from_json.py`,
 `runner/`, and `examples/`. The private producer is in `unittest_util/ep_op_conformance_export.cc` and `base_tester`.
 The current draft contracts below describe the bounded pilot; they are not formal JSON Schema implementations.
-Direct JSON export, broader schemas, and release-kit packaging remain future work.
+Broader schemas and release-kit packaging remain future work.
 
 Standard ONNX cases should reuse or derive from ONNX backend test data where practical. ORT owns cases for ORT contrib
 operators and generic ORT EP behavior.
@@ -122,7 +121,7 @@ webgpu-ep/tests/ep_op_conformance/
 The authoring JSON is readable source; the generated manifest is an execution index, not another authored test.
 
 ```text
-existing C++ -> opt-in exporter (proposed JSON mode) -------------------------> readable JSON
+existing C++ -> opt-in offline exporter -> review and check in ----------------> readable JSON
 new portable cases -------------------------------------------------------> readable JSON
 
 readable JSON (canonical at transfer)
@@ -132,14 +131,13 @@ readable JSON (canonical at transfer)
   -> JSON report + exit status
 ```
 
-The exporter currently writes concrete artifacts and can supply the runner directly for transition/differential
-checks. The [exporter-to-JSON plan](cpp_exporter_json_plan.md) changes it to write authoring JSON and removes that
-direct path, after which both paths reach executable artifacts only through the generator.
+Both paths reach executable artifacts only through the generator; CI never runs the exporter. See the
+[exporter-to-JSON plan](cpp_exporter_json_plan.md).
 
 The model owns graph structure, attributes, opsets, graph types/shapes, and initializer roles. Named ONNX
 `TensorProto` files own concrete input/expected-output payloads. The manifest owns identity, paths, comparisons,
 assignment requirements, and source provenance. Do not duplicate values in the generated manifest. The generator
-uses `test_data_set_0/`; the exporter uses flat tensor files. Manifest-relative paths support either layout.
+uses `test_data_set_0/`; manifests record relative paths, so other layouts remain valid.
 
 ### Authoring JSON (revised draft)
 
@@ -226,25 +224,29 @@ closed. There is no execution-count field or implicit repeated-run protocol.
 The pilot tensor encoding is named, inline, dense float32 only: concrete dimensions, checked element/byte counts,
 either `float_data` or correctly sized `raw_data`, no external data or segments. Raw float bytes require a
 little-endian host in this pilot. Sparse tensors, containers, optional values, strings, other dtypes, and mixed-type
-storage are not implemented. Export additionally rejects functions/training graphs, nested/sparse graph attributes,
-and unsupported session/assertion behavior. Operator domains and their opset imports are preserved; the runtime must
+storage are not implemented. Operator domains and their opset imports are preserved; the runtime must
 provide the schemas and execution support. Producer checks and runtime validation must not silently remove unsupported
-semantics; the exporter and JSON-to-artifact generator need not have identical authoring expressivity.
+semantics.
 
 ### Temporary C++ canonical source
 
-The pilot is explicit opt-in through `ConfigEpOpConformanceExport(directory, id)`. `BaseTester::RunWithConfig` captures
+Export is explicit opt-in through `ConfigEpOpConformanceExport(json_path, id)`. `BaseTester::RunWithConfig` captures
 once per configured tester, after model construction and feed preparation but before the provider loop and its
-assignment mutations. It captures authored expected data, then continues original inference and assertions. It is
-capture-and-continue, not export-and-return or C++ source translation. Reusing that tester does not export a second
-invocation; separate variants need explicit identities and capture instances.
+assignment mutations. It writes one authoring JSON definition with `migrated_from` provenance, then continues original
+inference and assertions. It is capture-and-continue, not export-and-return or C++ source translation. Reusing that
+tester does not export a second invocation; separate variants need explicit identities and capture instances.
 
-The exporter rejects `num_run_calls_ != 1`: multiple-run C++ cases are not approximated by a single run. It also
-rejects unsupported custom verifiers, disabled verification, expected failures, custom registries, custom
-session/run/resolve settings, sorted outputs, missing optional values, and unsupported tensor/graph forms.
-It refuses to overwrite an existing case directory. These checks prevent silent weakening of supported exports;
+Export accepts a test only when its model is exactly what the generator rebuilds from the emitted JSON: one node
+without non-default attributes, inputs and outputs matching the authored data in order, initializers only as
+initializers, and float32 tensors with concrete declared shapes. It also rejects `num_run_calls_ != 1`, custom or
+disabled verification, expected failures, custom registries, custom session/run/resolve settings, sorted outputs,
+missing optional values, non-finite values, tensors above 1,024 elements, and differing per-output tolerances.
+Defaulted tolerances are written as the inference defaults, and training builds are rejected. Floats are written as
+the shortest text that round-trips through the generator's double parse, preserving signed zero. It never overwrites
+an existing file. These checks prevent silent weakening of supported exports;
 they do not discover arbitrary assertions after `Run()`/`GetFetches()`, provider-dependent guards, or applicability.
 Those require source audit and equivalence checks before claiming the original test's coverage is preserved.
+Excluded or restricted providers are reported for the migration audit, which records applicability in profiles.
 
 ### C++ migration workflow (proposed)
 
@@ -279,8 +281,8 @@ selected subset of portable cases is not sufficient.
   or placeholder of the original C++ case. Keep unrelated variants intact.
 
 Temporary differential execution is useful; permanently maintaining C++ and JSON definitions of the same case is
-not. Generated ONNX/tensor/manifest files remain immutable derived outputs. This revision documents JSON export
-and migration acceptance criteria; it does not implement JSON export or migrate existing repository cases.
+not. Generated ONNX/tensor/manifest files remain immutable derived outputs. JSON export is implemented; no existing
+repository case has been migrated yet.
 
 ## Execution semantics
 
@@ -459,7 +461,7 @@ that a particular plugin built against newer headers works on ORT 1.24.
 Packaging in PR CI should exercise the eventual release-preparation path, but ephemeral CI artifacts are not published
 release kits. Release/nightly ownership, version policy, publication, and platform coverage remain separate follow-up
 work. `tools/package_cases.py` implements reusable creation and verification of versioned archives from existing
-JSON-generated or C++-exported case directories, preserving case/model/tensor bytes and recording the source commit,
+generated case directories, preserving case/model/tensor bytes and recording the source commit,
 file paths, provenance, and model IR/opset requirements. It validates supported structure and dependency closure, not mathematical
 correctness or EP compatibility. CI reuses its archive mechanics for a separate, explicitly CI-only negative
 fixture archive; public canonical-case commands do not bypass validation. `tools/create_cases_from_json.py` supports
@@ -524,9 +526,8 @@ No report file is guaranteed for exit `2`; callers must check the exit code befo
 A profile skip does not avoid artifact validation. No device, corrupt artifacts, unknown skips, empty selection,
 and invalid profiles cannot turn into a successful skipped run.
 
-Producer provenance is currently `source: {definition}` for JSON generation, with the top-level `id` identifying the
-authored entry, and
-`source: {suite, test, file, line}` for C++ export. Keep source metadata with the artifact. These are not complete
+Producer provenance is `source: {definition}` for JSON generation, with the top-level `id` identifying the authored
+entry; definitions exported from C++ add `migrated_from: {suite, test}`. Keep source metadata with the artifact. These are not complete
 reproducibility records or runtime source-file dependencies. Full reports/kits should additionally record suite and
 schema revisions, source commit, generator version/seeds, runtime and EP/plugin versions, selected device/environment,
 per-dataset/check evidence, and coverage selection. Unknown EP provenance stays unknown, not fabricated.
@@ -538,7 +539,7 @@ remain future work; a selected-case PASS does not prove migration completeness.
 
 | Stage | Dependencies and outputs |
 | --- | --- |
-| Author/build | JSON-to-artifact generation needs Python, NumPy, and ONNX; C++ capture needs the ORT-private test build. Proposed direct JSON export from the exporter is migration tooling. Native build needs C++20, CMake, public ORT headers, nlohmann JSON, and matching ONNX/protobuf headers and libraries. |
+| Author/build | JSON-to-artifact generation needs Python, NumPy, and ONNX. Offline C++ export to authoring JSON needs the ORT-private test build and is migration tooling only. Native build needs C++20, CMake, public ORT headers, nlohmann JSON, and matching ONNX/protobuf headers and libraries. |
 | Preparation | Generate immutable positive cases and separate derived negative fixtures. Package source, cases, profiles, provenance, and compatible native runtime/provider fixtures. Python and checkout access are permitted here. |
 | Consumer build | Build the standalone packaged source outside the checkout using its bundled ORT public headers and public dependencies. CI preparation scripts and Python requirements come from the checkout. Compiler, CMake, Python, and hash-pinned dependency downloads are permitted. |
 | Execution | Run the native executable against generated artifacts, runtime, and optional plugin. No source checkout, Python, generator, or private ORT test libraries are required. Dynamic native dependencies still must be present. |
@@ -630,7 +631,7 @@ exact profile EP name. Callers provide required hardware/drivers/dependencies.
 The profile, not the display label, selects the EP. This does not add provider adapters or non-Windows host support.
 
 The [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) checks out the same
-revision, tests generation/packaging and C++ export/replay using relocated main-build binaries, and publishes exact
+revision, tests generation, packaging, and replay using relocated main-build binaries, and publishes exact
 positives, derived scenarios/profiles, runner source with vendored public headers, and matching runtime/plugin fixtures. Source/case/fixture
 manifests independently record source commits, versions, API, and path inventories. Its preparation job uses scripts
 from a same-commit checkout, verifies agreement, builds packaged sources outside the checkout against the vendored
@@ -690,19 +691,18 @@ WebGPU parity nor repository migration completion.
 ## Validation status
 
 The revised implementation uses C++20, executes once per dataset, rejects authoring/manifest `repeat_count`, accepts
-two profile kinds, and uses only canonical `ep_name`. Local Windows checks pass: 23 exporter tests, 36 integration
-checks without skips using the matching runtime/sample plugin and fresh C++ capture, and 10 comparator checks.
-CPU and the sample plugin replay the same captured/data-defined artifacts; staged native runs work without Python
-or source tools on PATH. Minimum-runtime CPU checks pass on ORT 1.24.4, with optional plugin/C++ tests reported as
+two profile kinds, and uses only canonical `ep_name`. Local Windows checks pass: 35 exporter tests, 29 generator
+tests, 43 runner integration checks without skips using the matching runtime/sample plugin, and 10 comparator checks.
+CPU and the sample plugin replay the same generated artifacts; staged native runs work without Python
+or source tools on PATH. Minimum-runtime CPU checks pass on ORT 1.24.4, with optional plugin tests reported as
 skipped when not supplied. The pinned-dependency CPU CI bundle passes all nine local native scenarios; the workflow
 has not been run on GitHub. Canonical Azure generic append on 1.24.4 reaches expected CPU-fallback rejection, not
 successful non-CPU inference.
 
 DirectML on ORT 1.24.4 failed setup because no usable display adapter was available. No successful existing non-plugin
 non-CPU EP run or real WebGPU run is established. Assignment proves ORT target dispatch, not internal hardware use.
-No existing generic C++ definition has been retired, direct JSON export implemented, full generic migration/WebGPU
-parity established, or release kit published. Broader dtype/error/validator support and deferred hosts remain future
-work.
+No existing generic C++ definition has been retired, full generic migration/WebGPU parity established, or release
+kit published. Broader dtype/error/validator support and deferred hosts remain future work.
 
 See the [pilot README](../../../../onnxruntime/test/ep_op_conformance/README.md) for commands to reproduce or extend
 validation. Pilot completion is infrastructure evidence only, not extraction readiness.

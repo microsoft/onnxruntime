@@ -1,6 +1,7 @@
 # C++ OpTester Exporter to JSON Plan
 
-Status: Proposed. This plan describes work for one pull request: change the exporter to write authoring JSON, then
+Status: In progress. Commits 1 through 4 are implemented; commit 5 (pilot cases) awaits pilot selection. This plan
+describes work for one pull request: change the exporter to write authoring JSON, then
 use it to add one or more pilot cases exported from real C++ tests. Pilot cases are not migrations: their C++ tests
 are retained until the relevant EP lanes run the conformance corpus, after which a follow-up step deletes them. The
 commits below partition the work.

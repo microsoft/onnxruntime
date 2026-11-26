@@ -95,41 +95,65 @@ For a runner-only build, see the [source-kit guide](SOURCE_KIT.md#build).
 
 ## Converting existing C++ tests
 
-The ORT-private exporter is enabled per tester by `ConfigEpOpConformanceExport(directory, id)`. Add this call to a
-supported `OpTester` before running it. The exporter captures the model, inputs, authored expectations, and comparison
-policies before the provider loop; normal inference and follow-up assertions continue. An environment variable alone
-does not enable export for arbitrary tests.
+The ORT-private exporter transfers an existing `OpTester` test's authored intent into authoring JSON once. It is an
+offline developer tool: export locally, review the JSON, and check it in. CI never runs the exporter; it generates
+cases only from checked-in definitions.
 
-The supplied positive Mul fixture honors `ORT_EP_OP_CONFORMANCE_EXPORT_DIR`. From an ORT build with unit tests enabled:
+Enable export for one tester by calling `ConfigEpOpConformanceExport(json_path, id)` before running it. The exporter
+writes one authoring JSON document for the stable case `id` to a new file at `json_path`, recording the Google Test
+suite and test names as `migrated_from`. It captures the model, inputs, authored expected outputs, and comparison
+policy before the provider loop; normal inference and follow-up assertions continue. It never overwrites an existing
+file. If the test excludes or restricts execution providers, the exporter reports them on stderr.
+
+### Supported subset
+
+Export accepts a test only when its model is exactly what the generator rebuilds from the emitted JSON:
+
+- One node in one domain, with no attributes other than schema defaults.
+- Node inputs and outputs matching the authored inputs and outputs in order, with no missing optional inputs.
+- Float32 tensors with concrete declared shapes matching the data; no symbolic or undeclared dimensions.
+- Initializer inputs stored only as initializers; other inputs as graph inputs.
+- Finite values and at most 1,024 elements per tensor.
+- One comparison policy shared by all outputs. Tolerances left to `OpTester` defaults are written as the inference
+  defaults (`atol` 1e-5, `rtol` 1e-4); export from `ENABLE_TRAINING` builds is rejected.
+- One run with the standard verifier and baseline session, run, and resolve options.
+
+Anything else is rejected instead of being dropped or approximated: custom verifiers, expected failures, disabled or
+sorted verification, repeated runs, custom registries or options, and unsupported graph or value forms. Format
+extensions such as attributes or other dtypes are added only together with a case that needs them.
+
+### Migration procedure
+
+1. Select the concrete C++ test variant and a stable case ID. Confirm it is generic operator coverage rather than
+   provider-specific or host-specific behavior.
+2. Add the export call locally, run the test on CPU, and confirm the test passes in that run; the exporter writes its
+   JSON before the test's checks run, so discard output from a failing run. Remove the export call afterwards.
+   Review the JSON: it must reflect authored expected values and comparison policy, not observed EP outputs.
+3. Generate cases from the JSON and run them alongside the original C++ test. Audit assertions outside the exported
+   data, such as custom checks on fetched outputs, guards, error expectations, and provider-dependent behavior. For
+   each provider the C++ test excludes, add a reasoned profile exclusion for the case, or drop a stale exclusion.
+4. Check in the definition under `cases/`, using one file per operator, for example `cases/ai.onnx.Mul.json`. Add a
+   new file for a new operator; otherwise add the case object to the existing file. CI generates every `*.json`
+   file in `cases/` and runs the cases in each enabled EP lane.
+5. Delete the C++ test only when every lane where it runs executes the replacement as a blocking check. Until then,
+   keep the C++ test running; the case is not migrated.
+
+For example, with a test temporarily configured to export to `$Exported`:
 
 ```powershell
-cmake --build "$OrtBuild" --config Release --target onnxruntime_ep_op_conformance_export_test
-$CppCases = Join-Path $RunRoot 'cpp-cases'
-$env:ORT_EP_OP_CONFORMANCE_EXPORT_DIR = $CppCases
-try {
-  & "$OrtBuild/Release/onnxruntime_ep_op_conformance_export_test.exe" '--gtest_filter=EpOpConformanceExportTest.*'
-} finally {
-  Remove-Item Env:ORT_EP_OP_CONFORMANCE_EXPORT_DIR -ErrorAction SilentlyContinue
-}
+cmake --build "$OrtBuild" --config Release --target onnxruntime_provider_test
+Push-Location "$OrtBuild/Release"
+try { & ./onnxruntime_provider_test.exe '--gtest_filter=MathOpTest.Mul' } finally { Pop-Location }
+python "$Conformance/tools/create_cases_from_json.py" --definitions "$Exported" --output "$RunRoot/exported-cases"
 & $Runner --runtime "$Runtime" --profile "$Conformance/examples/cpu.json" `
-  --cases "$CppCases" --report "$Reports/exported-cpu.json"
+  --cases "$RunRoot/exported-cases" --report "$Reports/exported-cpu.json"
 ```
 
-Export rejects unsupported assertions/settings, multiple run calls, and model/value forms rather than dropping
-semantics. Custom verifiers, expected failures, and disabled/sorted verification are not exportable. Exported bytes
-do not capture arbitrary follow-up C++ assertions. The [comparison contract](TEST_CONTRACTS.md#execution-and-comparison)
-also identifies the legacy infinity-comparison behavior that portable replay does not retain.
+Exported data does not capture arbitrary follow-up C++ assertions. The
+[comparison contract](TEST_CONTRACTS.md#execution-and-comparison) also identifies the legacy infinity-comparison
+behavior that portable replay does not retain.
 
-The current exporter writes replay artifacts, not authoring JSON. Direct JSON export from `OpTester` is proposed
-migration tooling, not implemented yet. Before retiring a test:
-
-1. Export and replay it while keeping the original test running.
-2. Preserve each authored variant, expected result, comparison policy, and any additional assertions in an equivalent
-   supported form. The current exporter does not write authoring JSON, and no artifact-to-JSON converter is planned;
-   the proposed migration tooling will export JSON directly from `OpTester`.
-3. Establish equivalent blocking execution in every applicable EP CI lane before removing the original coverage.
-
-A retained C++ case plus an exported copy is not a completed migration. Begin migration in earnest only after the
+A retained C++ case plus a checked-in copy is not a completed migration. Begin migration in earnest only after the
 [readiness gate](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#migration-readiness-gate).
 Broader migration and extraction requirements
 are described in the [design](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/ep_operator_conformance_design.md),
@@ -165,7 +189,7 @@ fall back to CPU. A passing CPU run alone does not establish parity for another 
 
 ## Packaging cases and sources
 
-Case packaging preserves generated or exported model/tensor bytes. It checks structure, path safety, dependency
+Case packaging preserves generated model/tensor bytes. It checks structure, path safety, dependency
 closure, identities, and model/tensor formats, not mathematical correctness or runtime/provider compatibility:
 
 ```powershell
@@ -191,27 +215,32 @@ version policy are not implemented.
 Runner unit tests are registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the default):
 
 ```powershell
-cmake --build "$OrtBuild" --config Release --target ep_op_conformance_unit_tests
+cmake --build "$OrtBuild" --config Release --target ep_op_conformance_unit_tests onnxruntime_ep_op_conformance_export_test
 ctest --test-dir "$OrtBuild/ep_op_conformance" -C Release --output-on-failure -R '^ep_op_conformance_unit_tests$'
+ctest --test-dir "$OrtBuild" -C Release --output-on-failure -R '^onnxruntime_ep_op_conformance_export_test$'
 python -m unittest discover -s "$Conformance/tools" -p 'test_infrastructure.py'
 python -m unittest discover -s "$Conformance/tools" -p 'test_package_cases.py'
 python "$Conformance/tools/test_runner.py" --runner "$Runner" --runtime "$Runtime" -v
 ```
 
-The replay suite optionally accepts `--plugin-library PATH` and `--exported-cases PATH`; omitted inputs cause the
-corresponding tests to be skipped. Build `example_plugin_ep` in the matching ORT build for the plugin fixture.
+The exporter tests and the generator tests share a golden definition,
+`onnxruntime/test/testdata/ep_op_conformance/exporter_golden.json`, which pins the JSON the exporter writes and the
+generator reads; it is a test fixture, not part of the case corpus. The replay suite optionally accepts
+`--plugin-library PATH`; when omitted, the plugin tests are skipped. Build `example_plugin_ep` in the matching ORT
+build for the plugin fixture.
 That sample library must use its matching runtime. It tests the harness, not a production EP. CTest checks the
 comparator, not provider conformance; invoke the runner/replay suite explicitly.
 
 ## CI integration
 
-[Windows source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) generates cases and hands
-off runner/runtime artifacts. The reusable [provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml)
+[Windows source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) generates cases from
+every definition file in `cases/` and hands off runner/runtime artifacts. The reusable [provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml)
 executes a prepared bundle without a checkout or Python. Callers supply an immutable `bundle-id`, the actual
 `ep-name` matching the profile, and `runs-on` labels for a compatible Windows host with the required devices/drivers.
 
 The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)
-tests export/replay and packaging, builds the standalone source kit, and checks native staged execution.
+tests generation, replay, and packaging, builds the standalone source kit, and checks native staged execution. It
+does not run the C++ exporter; exporter unit tests run with the main build's tests.
 Preparation uses scripts and requirements from a repository checkout while building a source kit outside that
 checkout. Native execution requires neither the checkout nor the kit.
 Infrastructure CI uses the main-build runtime/plugin and generated cases directly. Negative scenarios belong in
@@ -220,6 +249,6 @@ Provider execution and infrastructure validation have separate check results.
 
 ## Remaining work
 
-Remaining work includes broader dtypes/model forms, expected-error cases, custom validators, direct JSON export from
-`OpTester`, broader EP CI adoption, and release publication. The existing generic C++ test corpus has not been
-migrated into this suite. Browser/Wasm hosting and EP-specific test migration are separate workstreams.
+Remaining work includes broader dtypes/model forms, attributes, expected-error cases, custom validators, broader EP CI
+adoption, and release publication. The existing generic C++ test corpus has not been migrated into this suite.
+Browser/Wasm hosting and EP-specific test migration are separate workstreams.

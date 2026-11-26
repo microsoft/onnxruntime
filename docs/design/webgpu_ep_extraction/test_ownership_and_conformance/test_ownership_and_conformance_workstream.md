@@ -109,9 +109,8 @@ they migrate. A thin in-tree consumer may reuse artifacts and shared validation;
 
 ## C++ migration workflow
 
-This pilot revision documents the process; it does not implement JSON export or migrate existing cases. The
-[migration readiness plan](migration_readiness_plan.md#r5-migration-tooling) replaces the earlier
-export-artifacts-then-convert route with direct JSON export:
+Direct JSON export from `OpTester` is implemented as offline migration tooling (see the
+[exporter-to-JSON plan](cpp_exporter_json_plan.md)); no existing case has been migrated yet:
 
 The target C++ tests define the migration scope. Migration moves a test from C++ to the canonical conformance form
 and removes the original C++ case. It requires equivalent execution and assertions in blocking CI for every applicable
@@ -173,30 +172,31 @@ The revised bounded contract covers inline dense float32, successful cases in ru
 absolute-plus-relative comparison with explicit NaN/infinity rules, once-per-dataset execution, required named target
 assignment, and no CPU fallback for non-CPU targets. Neither authoring nor manifest has `repeat_count`; the exporter
 rejects `num_run_calls_ != 1`. Profiles use only `builtin`/`plugin` and canonical `ep_name`, with CPU implicit in the
-built-in path and compatibility adapters internal. The opt-in `ConfigEpOpConformanceExport(directory, id)` captures once
-before the provider loop and continues original execution; unsupported custom verifiers/errors/settings are rejected.
+built-in path and compatibility adapters internal. The opt-in `ConfigEpOpConformanceExport(json_path, id)` writes one
+authoring JSON definition before the provider loop and continues original execution; unsupported custom
+verifiers/errors/settings and models the generator cannot rebuild are rejected.
 
-CPU-authored Mul and contrib Gelu export fixtures and independent scalar Mul, initializer Mul, and broadcast Add data
-definitions exist. They use one artifact loader/comparator. No existing shared authored variant has been retired;
+Scalar Mul, initializer Mul, and broadcast Add data definitions exist, and exporter tests cover Mul, Split, and contrib
+Gelu fixtures. They use one artifact loader/comparator. No existing shared authored variant has been retired;
 neither full generic migration/WebGPU parity nor an existing variant's canonical-source transfer is established.
 
 [Windows CPU source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) opts into the main-build
 runner and generation. Its independent [provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml), called for CPU, invokes the
 native runner directly against the canonical cases and source-built CPU runtime, without CTest registration.
 The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) owns
-generation/package tests, C++ export/replay, and source-kit packaging. Its downstream jobs build packaged source
+generation/package and replay tests and source-kit packaging; it does not run the C++ exporter. Its downstream jobs build packaged source
 outside the checkout using repository CI scripts, then execute native bundles without source/build trees or Python
 setup. They check source revisions, safe paths, dependency closure, intended
 phases/diagnostics, assignment/fallback, and skip rules, with a separate ORT 1.24.4 compatibility smoke. CPU conformance
 does not depend on infrastructure test results. This remains local validation, not a remotely passed workflow.
 Windows system libraries, PowerShell, and the MSVC redistributable remain host prerequisites.
 
-Revised local Windows results: 23 exporter tests, 36 integration checks without skips on the matching runtime/sample
-plugin and fresh C++ capture, and 10 comparator checks pass. CPU/sample-plugin replay and staged runs without Python
+Revised local Windows results: 35 exporter tests, 29 generator tests, 43 runner integration checks without skips on
+the matching runtime/sample plugin, and 10 comparator checks pass. CPU/sample-plugin replay and staged runs without Python
 are verified. Minimum-runtime CPU checks pass on ORT 1.24.4; canonical generic Azure append reaches the expected
 CPU-fallback session rejection, not successful Azure inference. DirectML 1.24.4 failed device setup on this host; no
 successful existing non-plugin non-CPU or real WebGPU run is established. The sample plugin validates the harness,
-and assignment proves ORT dispatch rather than internal hardware use. JSON export/migration, broader values/validators,
+and assignment proves ORT dispatch rather than internal hardware use. Migration, broader values/validators,
 and release kits remain future work; static and browser/Wasm hosts remain separate.
 
 ## Coverage continuity rules
@@ -246,7 +246,7 @@ and immutable case bytes with source-commit metadata ready for package 2.
 ### 2. Source-kit and plugin validation CI
 
 **Implemented:** a separate infrastructure workflow consumes the existing ORT build outputs by immutable ID, runs
-generation/package and C++ export/replay tests, and publishes three artifacts with source-commit/API/path
+generation/package and replay tests, and publishes three artifacts with source-commit/API/path
 metadata. Its downstream preparation job uses same-commit checkout scripts to build kit-local public sources outside
 the checkout using bundled public headers, then stages matching-plugin and
 minimum-runtime CPU bundles. A fresh native job has no checkout/source/build tree and restricts PATH. This workflow

@@ -34,7 +34,8 @@ meet the comparison policies. Each dataset represents one execution of the model
 to keep the test focused on the supplied graph, and your plugin cannot pass by falling back to CPU. Assignment
 checks establish ORT provider dispatch, not the plugin's internal hardware execution.
 
-Cases can be generated or exported in a development environment and then tested on a separate machine. Execution
+Cases are generated from checked-in JSON definitions in a development environment and can then be tested on a
+separate machine. Execution
 requires the native runner, the ORT runtime and provider libraries, the case artifacts, and a target profile selecting
 the EP and its options. Python and an ORT source checkout are not required to run prepared cases.
 
