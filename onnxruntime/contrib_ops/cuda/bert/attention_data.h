@@ -248,6 +248,7 @@ struct PagedAttentionData {
   const int* slot_mapping = nullptr;
   const T* cos_cache = nullptr;
   const T* sin_cache = nullptr;
+  int rotary_cache_length = 0;
   // Per-head attention sink (num_heads,). nullptr with use_smooth_softmax means a sink value of 0.
   const T* head_sink = nullptr;
   // QK-Norm weights (head_size,), shared across heads. Both are set or neither is.

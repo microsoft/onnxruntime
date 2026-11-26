@@ -1333,6 +1333,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   if (parameters.do_rotary) {
     data.cos_cache = reinterpret_cast<const CudaT*>(cos_cache->Data<T>());
     data.sin_cache = reinterpret_cast<const CudaT*>(sin_cache->Data<T>());
+    data.rotary_cache_length = static_cast<int>(cos_cache->Shape()[0]);
   }
   data.max_query_len = max_query_len;  // consumed by all backends
   if (needs_dense_kv) {

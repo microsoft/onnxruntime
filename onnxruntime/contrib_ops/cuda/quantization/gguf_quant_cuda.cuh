@@ -672,36 +672,36 @@ __device__ __forceinline__ float Nvfp4DoubleMagSignedDev(uint32_t n4) {
   return static_cast<float>(smag);
 }
 
+__device__ __forceinline__ __nv_bfloat162 Nvfp4ScaleBf162Dev(uint8_t scale) {
+  if (scale == 127u) return __float2bfloat162_rn(0.0f);
+  const float f = __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(scale), __NV_E4M3)));
+  return __float2bfloat162_rn(f);
+}
+
 __device__ __forceinline__ void DecodeFp4Word4ToBf16x2Pair(
-    uint32_t q, int shift, __half2 sc_h2, uint32_t& bf_lo, uint32_t& bf_hi) {
+    uint32_t q, int shift, __nv_bfloat162 sc_bf2, uint32_t& bf_lo, uint32_t& bf_hi) {
   const uint32_t u = (q >> shift) & 0x0F0F0F0Fu;
   const uint32_t t01_23 = (u | (u >> 4)) & 0x00FF00FFu;
   const uint32_t nib4 = t01_23 | (t01_23 >> 8);
   const uint32_t mag_sel = nib4 & 0x7777u;
   const uint32_t sgn_sel = (nib4 >> 3) & 0x1111u;
-  const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, mag_sel) | __byte_perm(0x00008000u, 0u, sgn_sel);
-  const uint32_t h01_bits = __byte_perm(hb, 0u, 0x1404u);
-  const uint32_t h23_bits = __byte_perm(hb, 0u, 0x3424u);
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
-  const __half2 p01 = __hmul2(*reinterpret_cast<const __half2*>(&h01_bits), sc_h2);
-  const __half2 p23 = __hmul2(*reinterpret_cast<const __half2*>(&h23_bits), sc_h2);
-  const float2 f01 = __half22float2(p01);
-  const float2 f23 = __half22float2(p23);
-  *reinterpret_cast<__nv_bfloat162*>(&bf_lo) = __floats2bfloat162_rn(f01.x, f01.y);
-  *reinterpret_cast<__nv_bfloat162*>(&bf_hi) = __floats2bfloat162_rn(f23.x, f23.y);
+  // Direct BF16 representation of E2M1 magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6}:
+  //   hi bytes: {0x00, 0x3F, 0x3F, 0x3F, 0x40, 0x40, 0x40, 0x40} | sign(0x80)
+  //   lo bytes: {0x00, 0x00, 0x80, 0xC0, 0x00, 0x40, 0x80, 0xC0}
+  const uint32_t hi = __byte_perm(0x3F3F3F00u, 0x40404040u, mag_sel) | __byte_perm(0x00008000u, 0u, sgn_sel);
+  const uint32_t lo = __byte_perm(0xC0800000u, 0xC0804000u, mag_sel);
+  const uint32_t bf01_bits = __byte_perm(lo, hi, 0x5140u);
+  const uint32_t bf23_bits = __byte_perm(lo, hi, 0x7362u);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  *reinterpret_cast<__nv_bfloat162*>(&bf_lo) = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&bf01_bits), sc_bf2);
+  *reinterpret_cast<__nv_bfloat162*>(&bf_hi) = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&bf23_bits), sc_bf2);
 #else
-  const float2 s01 = __half22float2(sc_h2);
-  const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&h01_bits));
-  const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&h23_bits));
+  const float2 s01 = __bfloat1622float2(sc_bf2);
+  const float2 v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bf01_bits));
+  const float2 v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bf23_bits));
   *reinterpret_cast<__nv_bfloat162*>(&bf_lo) = __floats2bfloat162_rn(v01.x * s01.x, v01.y * s01.y);
   *reinterpret_cast<__nv_bfloat162*>(&bf_hi) = __floats2bfloat162_rn(v23.x * s01.x, v23.y * s01.y);
 #endif
-}
-
-__device__ __forceinline__ __half2 Nvfp4ScaleHalf2Dev(uint8_t scale) {
-  if (scale == 127u) return __float2half2_rn(0.0f);
-  const __half h = __half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(scale), __NV_E4M3));
-  return __half2half2(h);
 }
 
 // Fast 64-weight (36-byte, 4-byte aligned when row_ptr & 3 == 0) NVFP4 unpack for Tensor-Core MMA.
@@ -712,8 +712,8 @@ __device__ __forceinline__ void DecodeNvfp4Pair64AlignedBf16x2(
   const int g0 = t >> 1;
   const int g1 = 2 + g0;
   const int shift = (t & 1) * 4;
-  const __half2 sc0 = Nvfp4ScaleHalf2Dev(static_cast<uint8_t>((sc4 >> (8 * g0)) & 0xFFu));
-  const __half2 sc1 = Nvfp4ScaleHalf2Dev(static_cast<uint8_t>((sc4 >> (8 * g1)) & 0xFFu));
+  const __nv_bfloat162 sc0 = Nvfp4ScaleBf162Dev(static_cast<uint8_t>((sc4 >> (8 * g0)) & 0xFFu));
+  const __nv_bfloat162 sc1 = Nvfp4ScaleBf162Dev(static_cast<uint8_t>((sc4 >> (8 * g1)) & 0xFFu));
   const uint32_t q0_0 = __ldg(p32 + 1 + g0 * 2);
   const uint32_t q0_1 = __ldg(p32 + 2 + g0 * 2);
   const uint32_t q1_0 = __ldg(p32 + 1 + g1 * 2);
