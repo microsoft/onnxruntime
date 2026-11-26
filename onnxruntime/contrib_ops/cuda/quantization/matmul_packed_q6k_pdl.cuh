@@ -51,17 +51,10 @@ __device__ __forceinline__ __nv_bfloat16 Activate(float sum, int activation_type
   return __float2bfloat16_rn(f / (1.0f + expf(-f)));
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-// griddepcontrol needs sm_90; the host launches this kernel only for an image built for sm_90+.
-template <bool kAlignedRows>
-__global__ void Q6KNarrowKernel(const __nv_bfloat16*, Params, __nv_bfloat16*, int) {}
-
-template <bool kAlignedRows, int kWarpCount, int MT>
-__global__ void Q6KWidePdlKernel(const __nv_bfloat16*, Params, __nv_bfloat16*, int) {}
-#else
 template <bool kAlignedRows>
 __global__ void __launch_bounds__(kThreads, 1)
     Q6KNarrowKernel(const __nv_bfloat16* __restrict__ a, Params p, __nv_bfloat16* __restrict__ y, int m_rt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   using Stage = gguf_cuda::Q6KHalf128Stage<kAlignedRows>;
   __shared__ float s_red[kWarps][16][8];
 
@@ -134,6 +127,12 @@ __global__ void __launch_bounds__(kThreads, 1)
           Activate(p.global_scale ? sum * *p.global_scale : sum, p.activation_type);
     }
   }
+#else
+  (void)a;
+  (void)p;
+  (void)y;
+  (void)m_rt;
+#endif
 }
 
 // Wide Q6_K decode GEMV (e.g., qkv_gate / qkv following HcUpPreHc8Tc8Kernel): requires constant B weights
@@ -143,6 +142,7 @@ __global__ void __launch_bounds__(kThreads, 1)
 template <bool kAlignedRows, int kWarpCount, int MT>
 __global__ void __launch_bounds__(kWarpCount * 32, 2)
     Q6KWidePdlKernel(const __nv_bfloat16* __restrict__ a, Params p, __nv_bfloat16* __restrict__ y, int m_rt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   using Stage = gguf_cuda::Q6KHalf128Stage<kAlignedRows>;
   __shared__ float s_red[kWarpCount][MT][16][8];
 
@@ -239,8 +239,13 @@ __global__ void __launch_bounds__(kWarpCount * 32, 2)
           Activate(p.global_scale ? sum * *p.global_scale : sum, p.activation_type);
     }
   }
-}
+#else
+  (void)a;
+  (void)p;
+  (void)y;
+  (void)m_rt;
 #endif
+}
 
 // Launches the kernel with programmatic dependent launch, or without it when the driver rejects the attribute.
 inline cudaError_t Launch(cudaStream_t stream, const __nv_bfloat16* a, const Params& p, __nv_bfloat16* y, int rows,
