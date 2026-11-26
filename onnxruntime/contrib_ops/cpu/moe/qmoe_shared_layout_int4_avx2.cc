@@ -849,8 +849,10 @@ inline __m256 Avx2EvalSwiGlu8(__m256 gate, __m256 up, float alpha, float beta, f
   if (has_limit) {
     const __m256 vlim = _mm256_set1_ps(limit);
     const __m256 vnlim = _mm256_set1_ps(-limit);
-    gate = _mm256_min_ps(vlim, gate);
-    up = _mm256_min_ps(vlim, _mm256_max_ps(vnlim, up));
+    // Ordered comparisons keep unordered (NaN) lanes unchanged, matching scalar std::min / std::clamp.
+    gate = _mm256_blendv_ps(gate, vlim, _mm256_cmp_ps(gate, vlim, _CMP_GT_OQ));
+    up = _mm256_blendv_ps(up, vlim, _mm256_cmp_ps(up, vlim, _CMP_GT_OQ));
+    up = _mm256_blendv_ps(up, vnlim, _mm256_cmp_ps(up, vnlim, _CMP_LT_OQ));
   }
   const __m256 neg_ag = _mm256_mul_ps(_mm256_set1_ps(-alpha), gate);
   const __m256 denom = _mm256_add_ps(_mm256_set1_ps(1.0f), Avx2ExpVec8(neg_ag));

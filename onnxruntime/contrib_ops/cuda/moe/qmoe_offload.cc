@@ -3215,7 +3215,11 @@ QMoEOffload::LiveBackendCount::LiveBackendCount() noexcept {
 }
 
 QMoEOffload::LiveBackendCount::~LiveBackendCount() {
-  g_live_offload_backends.fetch_sub(1, std::memory_order_acq_rel);
+  if (g_live_offload_backends.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+#if defined(_WIN32)
+    MappedPrefetchService::Instance().Shutdown();
+#endif
+  }
 }
 
 namespace {

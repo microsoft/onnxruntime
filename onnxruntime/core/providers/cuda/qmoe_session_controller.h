@@ -678,7 +678,8 @@ class QMoESessionController {
   }
 
   size_t NumOffloadNodes() const noexcept {
-    return registered_nodes_.load(std::memory_order_acquire);
+    return std::max(registered_nodes_.load(std::memory_order_acquire),
+                    planned_nodes_.load(std::memory_order_acquire));
   }
 
   bool IsShuttingDown() const noexcept {
@@ -2916,6 +2917,7 @@ class QMoESessionController {
     uint64_t total_admitted_gpu_bytes = 0;
     int64_t total_resident_slots = 0;
     int64_t total_spare_slots = 0;
+    planned_nodes_.store(num_layers, std::memory_order_release);
 
 #if defined(__linux__)
     if (!use_bounded_file_cache && partial_layers > 0) {
@@ -3189,8 +3191,9 @@ class QMoESessionController {
   QMoERunControls run_controls_;
   mutable std::mutex mutex_;
   mutable std::condition_variable state_cv_;
-  // Written under mutex_; read without it by HasOffloadNodes().
+  // Written under mutex_; read without it by HasOffloadNodes() / NumOffloadNodes().
   std::atomic<size_t> registered_nodes_{0};
+  std::atomic<size_t> planned_nodes_{0};
   bool run_in_flight_ = false;
   uint32_t graph_replays_in_flight_ = 0;
   bool reclaim_in_progress_ = false;

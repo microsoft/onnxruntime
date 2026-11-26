@@ -18,14 +18,14 @@
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC push_options
-#pragma GCC target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c")
+#pragma GCC target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,bmi2,fma,f16c")
 #define MOE_PACKED_POP_AVX512_GCC_TARGET 1
 #endif
 
 #include <immintrin.h>
 
 #if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c"))), apply_to = function)
+#pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,bmi2,fma,f16c"))), apply_to = function)
 #define MOE_PACKED_POP_AVX512_CLANG_TARGET 1
 #endif
 
@@ -116,21 +116,53 @@ MOE_PACKED_AVX512_INLINE void Hsum4From512Pair(__m512 acc01, __m512 acc23, float
   _mm_storeu_ps(out4, _mm_add_ps(_mm256_castps256_ps128(t2), _mm256_extractf128_ps(t2, 1)));
 }
 
+MOE_PACKED_AVX512_INLINE __m256i Pack4xU64(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) noexcept {
+  const __m128i lo = _mm_unpacklo_epi64(_mm_cvtsi64_si128(static_cast<int64_t>(a0)),
+                                        _mm_cvtsi64_si128(static_cast<int64_t>(a1)));
+  const __m128i hi = _mm_unpacklo_epi64(_mm_cvtsi64_si128(static_cast<int64_t>(a2)),
+                                        _mm_cvtsi64_si128(static_cast<int64_t>(a3)));
+  return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
+// Computes all 4 bytes of ksigns_iq2xs[(aux32 >> (7*l)) & 127] in 7 ALU instructions with zero L1D loads.
+MOE_PACKED_AVX512_INLINE uint32_t Pack7BitSigns32(uint32_t aux32) noexcept {
+  const uint32_t s7 = _pdep_u32(aux32, 0x7F7F7F7Fu);
+  uint32_t p = s7 ^ (s7 >> 4);
+  p ^= (p >> 2);
+  p ^= (p >> 1);
+  return s7 | ((p & 0x01010101u) << 7);
+}
+
+MOE_PACKED_AVX512_INLINE __m256i DecodeIq2SGrid32(const uint8_t* qs, uint32_t qh) noexcept {
+  return Pack4xU64(
+      iq2s_grid[qs[0] | ((qh << 8) & 0x300u)],
+      iq2s_grid[qs[1] | ((qh << 6) & 0x300u)],
+      iq2s_grid[qs[2] | ((qh << 4) & 0x300u)],
+      iq2s_grid[qs[3] | ((qh << 2) & 0x300u)]);
+}
+
+MOE_PACKED_AVX512_INLINE __m256i DecodeIq3XxsGrid32(const uint8_t* qs) noexcept {
+  const uint64_t g01 = static_cast<uint64_t>(iq3xxs_grid[qs[0]]) |
+                       (static_cast<uint64_t>(iq3xxs_grid[qs[1]]) << 32);
+  const uint64_t g23 = static_cast<uint64_t>(iq3xxs_grid[qs[2]]) |
+                       (static_cast<uint64_t>(iq3xxs_grid[qs[3]]) << 32);
+  const uint64_t g45 = static_cast<uint64_t>(iq3xxs_grid[qs[4]]) |
+                       (static_cast<uint64_t>(iq3xxs_grid[qs[5]]) << 32);
+  const uint64_t g67 = static_cast<uint64_t>(iq3xxs_grid[qs[6]]) |
+                       (static_cast<uint64_t>(iq3xxs_grid[qs[7]]) << 32);
+  return Pack4xU64(g01, g23, g45, g67);
+}
+
+MOE_PACKED_AVX512_INLINE __m256i DecodeIq2XxsGrid32(const uint8_t* aux8) noexcept {
+  return Pack4xU64(iq2xxs_grid[aux8[0]], iq2xxs_grid[aux8[1]],
+                   iq2xxs_grid[aux8[2]], iq2xxs_grid[aux8[3]]);
+}
+
 MOE_PACKED_AVX512_INLINE void UnpackIq2SPair64(
     const uint8_t* qsA, const uint8_t* sA, uint32_t qhA,
     const uint8_t* qsB, const uint8_t* sB, uint32_t qhB,
     __m512i& gridAB, __mmask64& sign_maskAB) noexcept {
-  const __m256i gA = _mm256_set_epi64x(
-      static_cast<int64_t>(iq2s_grid[qsA[3] | ((qhA << 2) & 0x300u)]),
-      static_cast<int64_t>(iq2s_grid[qsA[2] | ((qhA << 4) & 0x300u)]),
-      static_cast<int64_t>(iq2s_grid[qsA[1] | ((qhA << 6) & 0x300u)]),
-      static_cast<int64_t>(iq2s_grid[qsA[0] | ((qhA << 8) & 0x300u)]));
-  const __m256i gB = _mm256_set_epi64x(
-      static_cast<int64_t>(iq2s_grid[qsB[3] | ((qhB << 2) & 0x300u)]),
-      static_cast<int64_t>(iq2s_grid[qsB[2] | ((qhB << 4) & 0x300u)]),
-      static_cast<int64_t>(iq2s_grid[qsB[1] | ((qhB << 6) & 0x300u)]),
-      static_cast<int64_t>(iq2s_grid[qsB[0] | ((qhB << 8) & 0x300u)]));
-  gridAB = Combine256(gA, gB);
+  gridAB = Combine256(DecodeIq2SGrid32(qsA, qhA), DecodeIq2SGrid32(qsB, qhB));
   sign_maskAB = static_cast<__mmask64>(static_cast<uint64_t>(LoadU32(sA)) |
                                        (static_cast<uint64_t>(LoadU32(sB)) << 32));
 }
@@ -145,28 +177,11 @@ MOE_PACKED_AVX512_INLINE __m512 Iq2SScaleVec512(float dA_qd, uint8_t scA, float 
                                _mm512_castps128_ps512(scales));
 }
 
-MOE_PACKED_AVX512_INLINE uint32_t Pack7BitSigns32(uint32_t aux32) noexcept {
-  return static_cast<uint32_t>(ksigns_iq2xs[(aux32 >> 0) & 127u]) |
-         (static_cast<uint32_t>(ksigns_iq2xs[(aux32 >> 7) & 127u]) << 8) |
-         (static_cast<uint32_t>(ksigns_iq2xs[(aux32 >> 14) & 127u]) << 16) |
-         (static_cast<uint32_t>(ksigns_iq2xs[(aux32 >> 21) & 127u]) << 24);
-}
-
 MOE_PACKED_AVX512_INLINE void UnpackIq3XxsPair64(
     const uint8_t* qsA, uint32_t auxA,
     const uint8_t* qsB, uint32_t auxB,
     __m512i& gridAB, __mmask64& sign_maskAB) noexcept {
-  const __m256i gA = _mm256_setr_epi32(
-      static_cast<int>(iq3xxs_grid[qsA[0]]), static_cast<int>(iq3xxs_grid[qsA[1]]),
-      static_cast<int>(iq3xxs_grid[qsA[2]]), static_cast<int>(iq3xxs_grid[qsA[3]]),
-      static_cast<int>(iq3xxs_grid[qsA[4]]), static_cast<int>(iq3xxs_grid[qsA[5]]),
-      static_cast<int>(iq3xxs_grid[qsA[6]]), static_cast<int>(iq3xxs_grid[qsA[7]]));
-  const __m256i gB = _mm256_setr_epi32(
-      static_cast<int>(iq3xxs_grid[qsB[0]]), static_cast<int>(iq3xxs_grid[qsB[1]]),
-      static_cast<int>(iq3xxs_grid[qsB[2]]), static_cast<int>(iq3xxs_grid[qsB[3]]),
-      static_cast<int>(iq3xxs_grid[qsB[4]]), static_cast<int>(iq3xxs_grid[qsB[5]]),
-      static_cast<int>(iq3xxs_grid[qsB[6]]), static_cast<int>(iq3xxs_grid[qsB[7]]));
-  gridAB = Combine256(gA, gB);
+  gridAB = Combine256(DecodeIq3XxsGrid32(qsA), DecodeIq3XxsGrid32(qsB));
   sign_maskAB = static_cast<__mmask64>(static_cast<uint64_t>(Pack7BitSigns32(auxA)) |
                                        (static_cast<uint64_t>(Pack7BitSigns32(auxB)) << 32));
 }
@@ -175,13 +190,7 @@ MOE_PACKED_AVX512_INLINE void UnpackIq2XxsPair64(
     const uint8_t* aux8A, uint32_t auxA,
     const uint8_t* aux8B, uint32_t auxB,
     __m512i& gridAB, __mmask64& sign_maskAB) noexcept {
-  const __m256i gA = _mm256_set_epi64x(
-      static_cast<int64_t>(iq2xxs_grid[aux8A[3]]), static_cast<int64_t>(iq2xxs_grid[aux8A[2]]),
-      static_cast<int64_t>(iq2xxs_grid[aux8A[1]]), static_cast<int64_t>(iq2xxs_grid[aux8A[0]]));
-  const __m256i gB = _mm256_set_epi64x(
-      static_cast<int64_t>(iq2xxs_grid[aux8B[3]]), static_cast<int64_t>(iq2xxs_grid[aux8B[2]]),
-      static_cast<int64_t>(iq2xxs_grid[aux8B[1]]), static_cast<int64_t>(iq2xxs_grid[aux8B[0]]));
-  gridAB = Combine256(gA, gB);
+  gridAB = Combine256(DecodeIq2XxsGrid32(aux8A), DecodeIq2XxsGrid32(aux8B));
   sign_maskAB = static_cast<__mmask64>(static_cast<uint64_t>(Pack7BitSigns32(auxA)) |
                                        (static_cast<uint64_t>(Pack7BitSigns32(auxB)) << 32));
 }
@@ -191,12 +200,10 @@ MOE_PACKED_AVX512_INLINE void UnpackIq2XsPair64(
     __m512i& gridAB, __mmask64& sign_maskAB) noexcept {
   const uint16_t qA0 = LoadU16(qsA + 0), qA1 = LoadU16(qsA + 2), qA2 = LoadU16(qsA + 4), qA3 = LoadU16(qsA + 6);
   const uint16_t qB0 = LoadU16(qsB + 0), qB1 = LoadU16(qsB + 2), qB2 = LoadU16(qsB + 4), qB3 = LoadU16(qsB + 6);
-  const __m256i gA = _mm256_set_epi64x(
-      static_cast<int64_t>(iq2xs_grid[qA3 & 511u]), static_cast<int64_t>(iq2xs_grid[qA2 & 511u]),
-      static_cast<int64_t>(iq2xs_grid[qA1 & 511u]), static_cast<int64_t>(iq2xs_grid[qA0 & 511u]));
-  const __m256i gB = _mm256_set_epi64x(
-      static_cast<int64_t>(iq2xs_grid[qB3 & 511u]), static_cast<int64_t>(iq2xs_grid[qB2 & 511u]),
-      static_cast<int64_t>(iq2xs_grid[qB1 & 511u]), static_cast<int64_t>(iq2xs_grid[qB0 & 511u]));
+  const __m256i gA = Pack4xU64(iq2xs_grid[qA0 & 511u], iq2xs_grid[qA1 & 511u],
+                               iq2xs_grid[qA2 & 511u], iq2xs_grid[qA3 & 511u]);
+  const __m256i gB = Pack4xU64(iq2xs_grid[qB0 & 511u], iq2xs_grid[qB1 & 511u],
+                               iq2xs_grid[qB2 & 511u], iq2xs_grid[qB3 & 511u]);
   gridAB = Combine256(gA, gB);
   const uint32_t sA32 = static_cast<uint32_t>(ksigns_iq2xs[qA0 >> 9]) |
                         (static_cast<uint32_t>(ksigns_iq2xs[qA1 >> 9]) << 8) |
