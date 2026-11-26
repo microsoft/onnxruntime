@@ -593,6 +593,10 @@ Return Value:
     this->QuantizeLinearU4Kernel = MlasQuantizeLinearU4Kernel;
     this->DequantizeLinearS8Kernel = MlasDequantizeLinearS8Kernel;
     this->DequantizeLinearU8Kernel = MlasDequantizeLinearU8Kernel;
+    this->DequantizeLinearS16Kernel = MlasDequantizeLinearS16Kernel;
+    this->DequantizeLinearU16Kernel = MlasDequantizeLinearU16Kernel;
+    this->DequantizeLinearS4Kernel = MlasDequantizeLinearS4Kernel;
+    this->DequantizeLinearU4Kernel = MlasDequantizeLinearU4Kernel;
     this->DequantizeBlockwise2BitsKernel = MlasDequantizeBlockwise2BitsKernel;
 #ifndef __APPLE__
 #ifndef FORCE_GENERIC_ALGORITHMS
@@ -777,6 +781,14 @@ Return Value:
                     this->LinearAttentionDispatch = &MlasLinearAttentionDispatchAvx512F;
                     this->QuantizeLinearS8Kernel = MlasQuantizeLinearS8KernelAvx512F;
                     this->QuantizeLinearU8Kernel = MlasQuantizeLinearU8KernelAvx512F;
+                    this->QuantizeLinearS16Kernel = MlasQuantizeLinearS16KernelAvx512F;
+                    this->QuantizeLinearU16Kernel = MlasQuantizeLinearU16KernelAvx512F;
+                    this->DequantizeLinearS8Kernel = MlasDequantizeLinearS8KernelAvx512F;
+                    this->DequantizeLinearU8Kernel = MlasDequantizeLinearU8KernelAvx512F;
+                    this->DequantizeLinearS16Kernel = MlasDequantizeLinearS16KernelAvx512F;
+                    this->DequantizeLinearU16Kernel = MlasDequantizeLinearU16KernelAvx512F;
+                    this->DequantizeLinearS4Kernel = MlasDequantizeLinearS4KernelAvx512F;
+                    this->DequantizeLinearU4Kernel = MlasDequantizeLinearU4KernelAvx512F;
                     this->NchwcBlockSize = 16;
                     this->PreferredBufferAlignment = 64;
 
