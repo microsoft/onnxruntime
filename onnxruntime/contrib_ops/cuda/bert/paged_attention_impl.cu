@@ -314,6 +314,7 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
                                 const T* input,                       // TxNxH
                                 const T* cos_cache,                   // Mx(H/2)
                                 const T* sin_cache,                   // Mx(H/2)
+                                const int rotary_cache_length,        // M (0 = unchecked legacy)
                                 const int32_t* past_seqlens,          // B
                                 const int32_t* cumulative_seqlens_q,  // B+1
                                 const T* norm_weight,                 // H, or nullptr
@@ -401,10 +402,8 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
 
   // Cache is (M, H/2)
   const int half_rotary_embedding_dim = rotary_embedding_dim / 2;
-  const int position_id = past_seqlens[b] + s;
-  const int cache_offset = position_id * half_rotary_embedding_dim;
-  const T* cos_data = cos_cache + cache_offset;
-  const T* sin_data = sin_cache + cache_offset;
+  const int raw_pos = past_seqlens[b] + s;
+  const int position_id = raw_pos < 0 ? 0 : raw_pos;
 
   int cache_idx = 0;
   T sign = 0;
@@ -418,7 +417,36 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
     sign = (hr < half_rotary_embedding_dim) ? -1 : 1;
     j = (hr + half_rotary_embedding_dim) % rotary_embedding_dim;
   }
-  output_data[h] = head_values[h] * cos_data[cache_idx] + sign * head_values[rotary_offset + j] * sin_data[cache_idx];
+
+  T cos_val;
+  T sin_val;
+  if (rotary_cache_length <= 0 || position_id < rotary_cache_length) {
+    const int64_t cache_offset = static_cast<int64_t>(position_id) * half_rotary_embedding_dim;
+    cos_val = cos_cache[cache_offset + cache_idx];
+    sin_val = sin_cache[cache_offset + cache_idx];
+  } else if (rotary_cache_length >= 2) {
+    // Exact trigonometric angle addition beyond the precomputed cache length M:
+    // position_id = q * (M - 1) + rem, keeping every cache load strictly in-bounds.
+    const int step = rotary_cache_length - 1;
+    const int q = position_id / step;
+    const int rem = position_id - q * step;
+    float c = static_cast<float>(cos_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
+    float sv = static_cast<float>(sin_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
+    const float cs = static_cast<float>(cos_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
+    const float ss = static_cast<float>(sin_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
+    for (int iter = 0; iter < q; ++iter) {
+      const float next_c = c * cs - sv * ss;
+      const float next_s = sv * cs + c * ss;
+      c = next_c;
+      sv = next_s;
+    }
+    cos_val = static_cast<T>(c);
+    sin_val = static_cast<T>(sv);
+  } else {
+    cos_val = static_cast<T>(1.0f);
+    sin_val = static_cast<T>(0.0f);
+  }
+  output_data[h] = head_values[h] * cos_val + sign * head_values[rotary_offset + j] * sin_val;
 }
 
 // Launches the fused QK-Norm / rotary prologue. Pass norm_weight == nullptr to disable QK-Norm and
@@ -427,8 +455,8 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
 template <typename T>
 Status LaunchQkNormRotaryKernel(cudaStream_t stream, T* output, const T* input, const int32_t* past_seqlens,
                                 const int32_t* cumulative_seqlens_q, const T* cos_cache, const T* sin_cache,
-                                const T* norm_weight, const float epsilon, const int batch_size,
-                                const int token_count, const int num_heads, const int head_size,
+                                const int rotary_cache_length, const T* norm_weight, const float epsilon,
+                                const int batch_size, const int token_count, const int num_heads, const int head_size,
                                 const int rotary_embedding_dim, const int rotary_offset, const bool interleaved,
                                 const int in_seq_stride, const int max_threads_per_block) {
   if (batch_size == 0 || token_count == 0 || num_heads == 0) {
@@ -449,8 +477,8 @@ Status LaunchQkNormRotaryKernel(cudaStream_t stream, T* output, const T* input, 
   const dim3 grid(token_count, num_heads);
   const dim3 block(tpb);
   QkNormRotaryTNH<<<grid, block, shared_bytes, stream>>>(
-      output, input, cos_cache, sin_cache, past_seqlens, cumulative_seqlens_q, norm_weight, epsilon, batch_size,
-      head_size, rotary_embedding_dim, rotary_offset, interleaved, in_strides, out_strides);
+      output, input, cos_cache, sin_cache, rotary_cache_length, past_seqlens, cumulative_seqlens_q, norm_weight,
+      epsilon, batch_size, head_size, rotary_embedding_dim, rotary_offset, interleaved, in_strides, out_strides);
   return CUDA_CALL(cudaGetLastError());
 }
 
@@ -3026,13 +3054,13 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
     const int rotary_dim = parameters.do_rotary ? parameters.rotary_dim : 0;
     ORT_RETURN_IF_ERROR(LaunchQkNormRotaryKernel<T>(
         stream, q_buffer, query, past_seqlens, cumulative_seqlens_q, data.cos_cache, data.sin_cache,
-        data.q_norm_weight, parameters.qk_norm_epsilon, batch_size, token_count, num_heads, head_size,
-        rotary_dim, parameters.rotary_offset, parameters.rotary_interleaved, packed_seq_stride,
+        data.rotary_cache_length, data.q_norm_weight, parameters.qk_norm_epsilon, batch_size, token_count, num_heads,
+        head_size, rotary_dim, parameters.rotary_offset, parameters.rotary_interleaved, packed_seq_stride,
         max_threads_per_block));
     ORT_RETURN_IF_ERROR(LaunchQkNormRotaryKernel<T>(
         stream, k_buffer, key, past_seqlens, cumulative_seqlens_q, data.cos_cache, data.sin_cache,
-        data.k_norm_weight, parameters.qk_norm_epsilon, batch_size, token_count, kv_num_heads, head_size,
-        rotary_dim, parameters.rotary_offset, parameters.rotary_interleaved, packed_seq_stride,
+        data.rotary_cache_length, data.k_norm_weight, parameters.qk_norm_epsilon, batch_size, token_count, kv_num_heads,
+        head_size, rotary_dim, parameters.rotary_offset, parameters.rotary_interleaved, packed_seq_stride,
         max_threads_per_block));
     query = q_buffer;
     key = k_buffer;
