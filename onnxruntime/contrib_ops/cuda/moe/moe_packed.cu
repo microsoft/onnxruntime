@@ -4576,6 +4576,7 @@ Status DispatchMoEPackedCuda(
   CudaT* fc2_out = reinterpret_cast<CudaT*>(ws_ptr);
   ws_ptr += AlignUpWorkspace(SafeInt<size_t>(total_routes) * params.hidden_size, sizeof(CudaT));
   void* q_act_ws = ws_ptr;
+  (void)q_act_ws;
 
   static const bool use_allgpu_fused_topk =
       ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_ALLGPU_FUSED_TOPK", 1) != 0;

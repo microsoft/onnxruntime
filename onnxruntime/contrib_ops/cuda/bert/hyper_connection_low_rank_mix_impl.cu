@@ -2502,22 +2502,18 @@ Status LaunchFusedTc8(bool use_pdl, cudaStream_t stream,
 // its cluster and writes the up kernel's activated bf16 input (and the post gate), in the up kernel's former order.
 constexpr int kDownThreads = 256;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-// Thread-block clusters need sm_90. Device code for an older target gets an empty body: the host launches this kernel
-// only on an sm_90+ device whose loaded image was built for sm_90+ (LaunchHyperConnectionLowRankMixFused).
 template <bool kPost>
-__global__ void HcDownHc8Tc8Kernel(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
-                                   const __nv_bfloat16*, const int8_t*, const half*, const __nv_bfloat16*,
-                                   __nv_bfloat16*, float*, float*, __nv_bfloat16*, DownParams) {}
-#else
-template <bool kPost>
-__global__ void __launch_bounds__(kDownThreads, 2) __cluster_dims__(1, 8, 1)
+__global__ void __launch_bounds__(kDownThreads, 2)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __cluster_dims__(1, 8, 1)
+#endif
     HcDownHc8Tc8Kernel(const __nv_bfloat16* __restrict__ streams, const __nv_bfloat16* __restrict__ prev_out,
                        const __nv_bfloat16* __restrict__ prev_gate, const __nv_bfloat16* __restrict__ norm_w,
                        const int8_t* __restrict__ w_down_q8, const half* __restrict__ w_down_scale,
                        const __nv_bfloat16* __restrict__ w_inject, __nv_bfloat16* __restrict__ streams_out,
                        float* __restrict__ partial, float* __restrict__ inv_rms_out,
                        __nv_bfloat16* __restrict__ gate_out, DownParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   constexpr int kRows = 8;
   constexpr int kBranches = 4;
   constexpr int kHidden = 2560;
@@ -2853,8 +2849,21 @@ __global__ void __launch_bounds__(kDownThreads, 2) __cluster_dims__(1, 8, 1)
   // A CTA may exit only when no peer can still store into its shared memory: every CTA arrives here after its own
   // receives completed, so once all have arrived every store was delivered. No release fence is needed.
   ClusterBarrierRelaxed();
+#else
+  (void)streams;
+  (void)prev_out;
+  (void)prev_gate;
+  (void)norm_w;
+  (void)w_down_q8;
+  (void)w_down_scale;
+  (void)w_inject;
+  (void)streams_out;
+  (void)partial;
+  (void)inv_rms_out;
+  (void)gate_out;
+  (void)p;
+#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 }
-#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
 
 __global__ void __launch_bounds__(kThreads, 2)
     HcUpPreHc8Tc8Kernel(const __nv_bfloat16* __restrict__ streams, const __nv_bfloat16* __restrict__ norm_w,
