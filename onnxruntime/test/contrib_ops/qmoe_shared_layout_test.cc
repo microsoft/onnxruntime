@@ -481,6 +481,48 @@ TEST(QMoESharedLayoutTest, Avx2Int4Fp16BoundariesMatchScalarForPartialRanges) {
   }
 }
 
+TEST(QMoESharedLayoutTest, Avx512Int4SwiGluLimitPreservesNaNLikeScalar) {
+  if (!shared::CpuHasAvx512()) GTEST_SKIP() << "AVX-512 kernels are not available";
+  constexpr int64_t hidden = 64;
+  constexpr int64_t inter = 64;
+  constexpr int64_t n_total = 2 * inter;
+  constexpr uint16_t kHalfNaN = 0x7E00;
+  // With a zero input, each FC1 column equals its bias, so the bias feeds gate (even) and up (odd) directly.
+  // Pairs cover NaN gate, NaN up, both NaN, and finite values on either side of the limit.
+  const std::array<std::pair<float, float>, 8> pairs{{{0.0f, 0.0f}, {1.5f, -3.0f}, {20.0f, -20.0f}, {-20.0f, 20.0f},
+                                                       {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {6.5f, 7.5f}}};
+  std::vector<uint8_t> weights(static_cast<size_t>(n_total * hidden / 2), 0x88);
+  std::vector<uint16_t> scales(static_cast<size_t>(n_total * hidden / shared::kBlockSize), shared::FloatToHalf(1.0f));
+  std::vector<uint16_t> bias(static_cast<size_t>(n_total));
+  for (int64_t j = 0; j < inter; ++j) {
+    const size_t p = static_cast<size_t>(j) % pairs.size();
+    bias[static_cast<size_t>(2 * j)] = (p == 4 || p == 6) ? kHalfNaN : shared::FloatToHalf(pairs[p].first);
+    bias[static_cast<size_t>(2 * j + 1)] = (p == 5 || p == 6) ? kHalfNaN : shared::FloatToHalf(pairs[p].second);
+  }
+  shared::Int4ExpertView view{};
+  view.fc1_weights = weights.data();
+  view.fc1_scales = scales.data();
+  view.fc1_bias = bias.data();
+  view.weights_are_prepacked = true;
+  const shared::SwiGluParams swiglu{1.702f, 1.0f, 7.0f};
+  std::vector<float> input(static_cast<size_t>(hidden), 0.0f);
+  std::vector<float> scalar(static_cast<size_t>(inter)), simd(static_cast<size_t>(inter));
+  shared::Int4Fc1SwiGluRange(hidden, inter, view, input.data(), 1, swiglu, scalar.data(), 0, n_total,
+                             /*force_scalar=*/true, /*bf16_boundaries=*/false, /*fp16_boundaries=*/false);
+  shared::Int4Fc1SwiGluRange(hidden, inter, view, input.data(), 1, swiglu, simd.data(), 0, n_total,
+                             /*force_scalar=*/false, /*bf16_boundaries=*/false, /*fp16_boundaries=*/false);
+  int nan_count = 0;
+  for (size_t i = 0; i < scalar.size(); ++i) {
+    if (std::isnan(scalar[i])) {
+      ++nan_count;
+      EXPECT_TRUE(std::isnan(simd[i])) << "index " << i << " simd=" << simd[i];
+    } else {
+      EXPECT_NEAR(simd[i], scalar[i], 1e-5f * (std::fabs(scalar[i]) + 1.0f)) << "index " << i;
+    }
+  }
+  EXPECT_EQ(nan_count, 3 * static_cast<int>(inter / pairs.size()));
+}
+
 TEST(QMoESharedLayoutTest, Avx512BFloat16ConversionMatchesScalarIncludingNaNs) {
   if (!shared::CpuHasAvx512()) GTEST_SKIP() << "AVX-512 kernels are not available";
   const std::array<uint32_t, 18> patterns{

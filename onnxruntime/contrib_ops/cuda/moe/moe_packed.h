@@ -192,7 +192,8 @@ Status LaunchMoEPackedPeerDecodeStepCuda(
     const MoEPackedParams& params,
     void* d_peer_decode_ws,
     const MoEPackedDecodePinned* primary_pinned_on_peer,
-    MoEPackedPeerDecodePinned* peer_pinned_on_peer);
+    MoEPackedPeerDecodePinned* peer_pinned_on_peer,
+    const volatile int32_t* cancel_flag);
 
 Status LaunchMoEPackedAddInplaceCuda(
     cudaStream_t stream,
@@ -284,6 +285,35 @@ Status LaunchMoEPackedFinalizeOnlyCuda(
     int k,
     void* output);
 
+// FP32 partial sums [num_rows, hidden_size] produced by peer GPUs during parallel prefill.
+struct MoEPackedPeerPartials {
+  const float* ptr[kMaxMoEPackedPeerDevices];
+  int count;
+};
+
+// Finalize like LaunchMoEPackedFinalizeOnlyCuda, writing FP32 output (a peer's partial sum).
+Status LaunchMoEPackedFinalizeOnlyF32Cuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* d_fc2_out,
+    const float* d_topk_scales,
+    int num_rows,
+    int hidden_size,
+    int k,
+    float* output);
+
+// Finalize the primary routes and add the peers' FP32 partials before the single cast to the output type.
+Status LaunchMoEPackedFinalizeWithPeerPartialsCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* d_fc2_out,
+    const float* d_topk_scales,
+    int num_rows,
+    int hidden_size,
+    int k,
+    const MoEPackedPeerPartials& peer_partials,
+    void* output);
+
 struct MoEPackedOffloadState;
 
 // Offload decode settings of a MoEPacked node. Each comes from its ep.cuda.moe_packed_* session config entry when the
@@ -329,7 +359,8 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   int NumPeerDevices() const noexcept override;
   bool HasPeerDecode() const noexcept override;
   int PeerDeviceId(int peer_idx = 0) const noexcept override;
-  Status RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows) override;
+  Status RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows,
+                              const volatile int32_t* cancel_flag) override;
   size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept override;
   size_t RestoreElasticBytes() noexcept override;
   size_t CurrentElasticEvictedBytes() const noexcept override;

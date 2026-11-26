@@ -490,16 +490,16 @@ class QMoESessionController {
       }
     } guard{orig_dev, have_orig};
 
-    const int n_peers = std::min<int>(static_cast<int>(peer_runtimes_.size()), node->NumPeerDevices());
-    for (int p = 0; p < n_peers; ++p) {
-      const auto& pr = peer_runtimes_[static_cast<size_t>(p)];
+    for (const auto& pr : peer_runtimes_) {
       if (pr.device_id < 0 || pr.decode_stream == nullptr) continue;
+      const int local_peer = NodePeerIndexForDevice(node, pr.device_id);
+      if (local_peer < 0) continue;
       cudaError_t set_err = cudaSetDevice(pr.device_id);
       if (set_err != cudaSuccess) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer decode cudaSetDevice(", pr.device_id,
                                ") failed: ", cudaGetErrorString(set_err));
       }
-      common::Status st = node->RecordPeerDecodeStep(p, pr.decode_stream, num_rows);
+      common::Status st = node->RecordPeerDecodeStep(local_peer, pr.decode_stream, num_rows, peer_cancel_flag_);
       if (!st.IsOK()) return st;
       cudaError_t q_err = cudaStreamQuery(pr.decode_stream);
       if (q_err != cudaSuccess && q_err != cudaErrorNotReady) {
@@ -536,15 +536,21 @@ class QMoESessionController {
         have_captured_seq = true;
       }
     }
+    // OnAfterGraphReplay releases the replay count only when this returns OK; every failure path releases it here.
+    bool replay_started = false;
+    auto release_on_failure = [this, &replay_started](bool* active) noexcept {
+      if (*active && !replay_started) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (graph_replays_in_flight_ > 0) --graph_replays_in_flight_;
+        state_cv_.notify_all();
+      }
+    };
+    bool hold_replay = true;
+    std::unique_ptr<bool, decltype(release_on_failure)> replay_guard(&hold_replay, release_on_failure);
     for (auto& h : hooks) {
       if (h.before_replay) {
         common::Status st = h.before_replay(stream);
-        if (!st.IsOK()) {
-          std::lock_guard<std::mutex> lock(mutex_);
-          if (graph_replays_in_flight_ > 0) --graph_replays_in_flight_;
-          state_cv_.notify_all();
-          return st;
-        }
+        if (!st.IsOK()) return st;
       }
     }
     if (have_captured_seq && !peer_runtimes_.empty()) {
@@ -594,8 +600,9 @@ class QMoESessionController {
           }
           common::Status rec_st = common::Status::OK();
           for (const auto& [node, nrows] : captured_seq) {
-            if (static_cast<int>(p) < node->NumPeerDevices()) {
-              rec_st = node->RecordPeerDecodeStep(static_cast<int>(p), pr.decode_stream, nrows);
+            const int local_peer = NodePeerIndexForDevice(node, pr.device_id);
+            if (local_peer >= 0) {
+              rec_st = node->RecordPeerDecodeStep(local_peer, pr.decode_stream, nrows, peer_cancel_flag_);
               if (!rec_st.IsOK()) break;
             }
           }
@@ -629,6 +636,7 @@ class QMoESessionController {
         peer_decode_active_this_run_.store(true, std::memory_order_release);
       }
     }
+    replay_started = true;
     return common::Status::OK();
   }
 
@@ -822,6 +830,9 @@ class QMoESessionController {
       }
     }
     if (peer_decode_active_this_run_.exchange(false, std::memory_order_acq_rel) && !peer_runtimes_.empty()) {
+      // The primary streams are drained, so no further doorbell can be posted this run. Release any peer wait
+      // kernel still parked on a step the primary never reached (failed replay, aborted node) before syncing.
+      SetPeerCancel(true);
       int prev_dev = -1;
       const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
       for (const auto& pr : peer_runtimes_) {
@@ -834,6 +845,7 @@ class QMoESessionController {
         }
       }
       if (have_prev) static_cast<void>(cudaSetDevice(prev_dev));
+      SetPeerCancel(false);
     }
 
     // Whole-run observation atomicity (v3 Section 5.1 & 7.1):
@@ -880,6 +892,7 @@ class QMoESessionController {
       landing_ring_->Shutdown();
     }
     if (!peer_runtimes_.empty()) {
+      SetPeerCancel(true);
       int prev_dev = -1;
       const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
       for (auto& pr : peer_runtimes_) {
@@ -906,6 +919,10 @@ class QMoESessionController {
       peer_runtimes_.clear();
       peer_seq_by_annotation_id_.clear();
       pending_captured_peer_nodes_.clear();
+    }
+    if (peer_cancel_flag_ != nullptr) {
+      static_cast<void>(cudaFreeHost(const_cast<int32_t*>(peer_cancel_flag_)));
+      peer_cancel_flag_ = nullptr;
     }
     {
       std::lock_guard<std::mutex> lock(pinned_pool_mutex_);
@@ -2707,6 +2724,16 @@ class QMoESessionController {
               return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer admission cudaStreamCreateWithFlags failed: ",
                                      cudaGetErrorString(s_err));
             }
+            if (peer_cancel_flag_ == nullptr) {
+              void* cancel_host = nullptr;
+              cudaError_t c_err = cudaHostAlloc(&cancel_host, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable);
+              if (c_err != cudaSuccess || cancel_host == nullptr) {
+                return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Peer admission cancel-word cudaHostAlloc failed: ",
+                                       cudaGetErrorString(c_err));
+              }
+              *static_cast<volatile int32_t*>(cancel_host) = 0;
+              peer_cancel_flag_ = static_cast<volatile int32_t*>(cancel_host);
+            }
           }
           PeerRuntimeSlot rt_slot{};
           rt_slot.device_id = stage.device_id;
@@ -3095,6 +3122,21 @@ class QMoESessionController {
     std::vector<PeerCapturedGraphEntry> decode_graphs;
   };
 
+  // Nodes keep only the peers they hold experts on, so the session peer index is not the node-local index.
+  static int NodePeerIndexForDevice(onnxruntime::moe_offload::IMoeOffloadNode* node, int device_id) noexcept {
+    const int n = node->NumPeerDevices();
+    for (int i = 0; i < n; ++i) {
+      if (node->PeerDeviceId(i) == device_id) return i;
+    }
+    return -1;
+  }
+
+  void SetPeerCancel(bool cancel) noexcept {
+    if (peer_cancel_flag_ == nullptr) return;
+    *peer_cancel_flag_ = cancel ? 1 : 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+  }
+
   void DestroyPeerDecodeGraphsLocked() noexcept {
     int prev_dev = -1;
     const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
@@ -3115,6 +3157,8 @@ class QMoESessionController {
 
   int device_id_ = 0;
   std::vector<PeerRuntimeSlot> peer_runtimes_;
+  // Mapped, portable pinned word read by every peer wait kernel (UVA pointer, valid on all devices).
+  volatile int32_t* peer_cancel_flag_ = nullptr;
   bool has_mock_peer_topology_ = false;
   std::vector<PeerDeviceProbeInfo> mock_peer_topology_;
   std::atomic<bool> peer_decode_active_this_run_{false};

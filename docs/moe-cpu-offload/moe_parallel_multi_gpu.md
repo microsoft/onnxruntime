@@ -50,7 +50,7 @@ Traditional multi-GPU strategies impose heavy structural costs on consumer and w
 | Policy, Packed Slot Encoding & `IMoeOffloadNode` ABI | [`onnxruntime/core/framework/moe_offload_plan.h`](../../onnxruntime/core/framework/moe_offload_plan.h), [`include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h`](../../include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h) |
 | N-GPU Disjoint Water-Filling Planner & Multi-Peer CUDA Graph Controller | [`onnxruntime/core/providers/cuda/qmoe_session_controller.h`](../../onnxruntime/core/providers/cuda/qmoe_session_controller.h) |
 | CUDA EP Graph Replay Hooks (`graph_annotation_id`) | [`onnxruntime/core/providers/cuda/cuda_execution_provider.cc`](../../onnxruntime/core/providers/cuda/cuda_execution_provider.cc), [`onnxruntime/core/providers/cuda/plugin/cuda_ep.cc`](../../onnxruntime/core/providers/cuda/plugin/cuda_ep.cc) |
-| Shared-Expert Cross-Op Overlap Bridge (`GatedAdd` $\leftrightarrow$ MoE) | [`onnxruntime/contrib_ops/cuda/moe/moe_shared_expert_bridge.h`](../../onnxruntime/contrib_ops/cuda/moe/moe_shared_expert_bridge.h), [`onnxruntime/contrib_ops/cuda/bert/gated_add.cc`](../../onnxruntime/contrib_ops/cuda/bert/gated_add.cc) |
+| Shared-Expert Cross-Op Overlap Bridge (`GatedAdd` $\leftrightarrow$ MoE) | [`onnxruntime/core/providers/cuda/moe_shared_expert_bridge.h`](../../onnxruntime/core/providers/cuda/moe_shared_expert_bridge.h), [`onnxruntime/contrib_ops/cuda/bert/gated_add.cc`](../../onnxruntime/contrib_ops/cuda/bert/gated_add.cc) |
 | `QMoE` / `QMoEOffload` Multi-Peer Decode & Prefill | [`onnxruntime/contrib_ops/cuda/moe/qmoe_kernels.h`](../../onnxruntime/contrib_ops/cuda/moe/qmoe_kernels.h), [`onnxruntime/contrib_ops/cuda/moe/qmoe_kernels.cu`](../../onnxruntime/contrib_ops/cuda/moe/qmoe_kernels.cu), [`onnxruntime/contrib_ops/cuda/moe/qmoe_offload.h`](../../onnxruntime/contrib_ops/cuda/moe/qmoe_offload.h), [`onnxruntime/contrib_ops/cuda/moe/qmoe_offload.cc`](../../onnxruntime/contrib_ops/cuda/moe/qmoe_offload.cc), [`onnxruntime/contrib_ops/cuda/moe/moe_quantization.cc`](../../onnxruntime/contrib_ops/cuda/moe/moe_quantization.cc) |
 | `MoEPacked` (GGUF) Multi-Peer Decode & Prefill | [`onnxruntime/contrib_ops/cuda/moe/moe_packed.h`](../../onnxruntime/contrib_ops/cuda/moe/moe_packed.h), [`onnxruntime/contrib_ops/cuda/moe/moe_packed.cu`](../../onnxruntime/contrib_ops/cuda/moe/moe_packed.cu), [`onnxruntime/contrib_ops/cuda/moe/moe_packed.cc`](../../onnxruntime/contrib_ops/cuda/moe/moe_packed.cc) |
 | `MatMulPacked` Vectorized `Q6_K` Prefill Dequant | [`onnxruntime/contrib_ops/cuda/quantization/matmul_packed.cu`](../../onnxruntime/contrib_ops/cuda/quantization/matmul_packed.cu) |
@@ -120,6 +120,7 @@ Because consumer PCIe switches and Windows WDDM disallow direct BAR1 P2P (`cudaD
   - **Disjoint `host_result` Scatter**: Every route `(token, k_idx)` owns a unique cache-line-aligned row `target_row = k_idx * tile_rows + token` (`5,120` bytes for `hidden_size = 2560` BF16). Peer GPUs `0..P-1` and the CPU write strictly disjoint `target_row` slices into the **same** `host_result` buffer—requiring **zero extra pinned payload memory** as GPU count scales from 2 to 8, and preserving deterministic `k_idx = 0..k-1` accumulation order (**bit-for-bit identical SHA-256 output** to single-GPU execution).
 - **`MoEPacked` Per-Peer Mailbox Array**:
   - Allocates `MoEPackedPeerDecodePinned[P]` (`~82 KiB` per peer per layer). Primary GPU classifies peer routes into `peer_pinned[p_dev]`; each Peer GPU `p` runs Tensor-Core `FC1+SwiGLU` and `FC2` on its resident GGUF banks, reduces token partial sums into FP32 `peer_pinned[p].host_peer_output`, and signals `peer_pinned[p].peer_doorbell_done = seq`. Primary GPU sums `Tier-0 + sum_{p=0..P-1} Tier-(p+1) + Tier-CPU` in FP32 before rounding to BF16/FP16 once.
+  - Peer residency is only planned for `MoEPacked` layers without a shared-weight group or per-expert scales and with at least one cold expert (`resident_slots < num_experts`); other layers keep the single-GPU path.
 
 ### 5.3 Synchronized Multi-GPU Captured CUDA Graphs (`OnBeforeGraphReplay`)
 
@@ -145,6 +146,8 @@ sequenceDiagram
 ```
 
 - **Wrap-Safe Sequence Latching**: Peer wait kernels spin on `static_cast<int64_t>(*req - *d_last_seq) > 0` and latch `*d_last_seq = cur_seq`, allowing eager warmup runs and captured CUDA Graph replays to interleave in any order without sequence counter drift.
+- **Node-Local Peer Indices**: A node keeps only the peers that hold its experts, so the controller resolves each session peer to the node-local index with `PeerDeviceId(i) == device_id` (eager and captured paths) and skips nodes without experts on that peer.
+- **Failure Cancellation**: Every peer wait kernel also polls one session-wide mapped pinned cancel word. `OnRunEnd` drains the primary streams, sets the word, synchronizes the peer streams, then clears it; `Shutdown` sets it before its peer syncs. A cancelled wait does no work and keeps its last sequence, so a peer graph launched before a failed primary replay (or an aborted node) cannot hang the run, and later runs stay in step. `OnBeforeGraphReplay` releases its in-flight replay count on every failure path.
 - **Zero-Cold CPU Doorbell Short-Circuit**: Whenever `cold_count == 0` on layer $L$ (common at `80%+` hit rate on 2 GPUs and universal at `100%` GPU residency on 3–8 GPUs), `Classify` writes `*doorbell_done_host = seq` directly on the GPU, completely eliminating CPU wakeup latency for that layer.
 
 ---
@@ -157,18 +160,19 @@ $$\text{mlp\_out} = \text{GatedAdd}\big(\underbrace{\text{MoE}(x)}_{\text{routed
 
 In topological order, `shared_down/MatMulBf16` immediately follows `QMoE` / `MoEPacked` and has **zero data dependency** on `routed_out`. Without cross-op coordination, stalling Primary GPU inside `QMoE` / `MoEPacked` on `peer_done` + `cpu_done` serializes 48 `shared_down` cuBLAS GEMMs *after* the cross-device wait.
 
-`MoeSharedExpertBridge` (`moe_shared_expert_bridge.h`) eliminates this serialization across both `QMoEOffload` and `MoEPacked`:
-1. At kernel construction, `GatedAdd<BFloat16>` registers its `input(0)` and `input(1)` tensor names in `GetMoeSharedExpertBridge()`.
-2. During decode (`M <= 8`), when `output(0)` matches a registered `GatedAdd` input, `QMoEOffload` and `MoEPacked` launch `Classify` + Primary GPU Tier-0 GEMMs, arm `bridge->pending` with their `Finalize` callback, and **return immediately without stalling Primary GPU's stream**.
+`MoeSharedExpertBridge` (`core/providers/cuda/moe_shared_expert_bridge.h`) eliminates this serialization across both `QMoEOffload` and `MoEPacked`. The bridge is owned by the session's `QMoESessionController`, so concurrent sessions never share pending entries:
+1. During `GetCapability`, the EP marks a MoE routed output eligible only when it has exactly one consumer, a `com.microsoft` `GatedAdd` assigned to the same CUDA EP, and is not a graph output. No other kernel can therefore read the routed output before the deferred launch.
+2. During decode (`M <= 8`), when `output(0)` is eligible, `QMoEOffload` and `MoEPacked` launch `Classify` + Primary GPU Tier-0 GEMMs, `Defer` their `Wait+Finalize` launch, and **return immediately without stalling Primary GPU's stream**. `MoEPacked` does not defer while its L2 prefetch is active.
 3. Primary GPU immediately executes `shared_down/MatMulBf16` **in parallel with Peer GPUs `0..P-1` and CPU**.
-4. `GatedAdd<BFloat16>::ComputeInternal` invokes `bridge->TryConsumeForInputs(stream, x_ptr, y_ptr)`, recording the `MergeFinalize` / `Wait+Finalize` kernel immediately before `LaunchProjectedSigmoidGateMul`—100% compatible with CUDA Graph stream capture.
+4. `GatedAdd<BFloat16>::ComputeInternal` calls `bridge->Consume(stream, x_ptr, y_ptr)`, recording the deferred kernel immediately before `LaunchProjectedSigmoidGateMul`—compatible with CUDA Graph stream capture.
+5. The controller drops pending entries at run start and flushes them at run end (or drops them when the run failed), so no entry outlives the run that recorded it.
 
 ---
 
 ## 7. Multi-GPU / Multi-PCIe Parallel Prefill (`QMoESharedPeerPrefillEngine` & `MoEPackedSharedPeerPrefillEngine`)
 
 For prompt prefill chunks (`tile_rows >= 32` in `QMoEOffload`, `chunk_rows >= 16` in `MoEPacked`):
-1. **Simultaneous Multi-GPU Resident Execution (`0` PCIe Weight Bytes)**: Routes hitting Primary GPU (`Tier-0`) run on `stream`, while routes hitting Peer GPU `p` (`Tier-(p+1)`) are dispatched concurrently to persistent worker `PeerPrefillEngine[device_id, peer_id[p]]` across all $P$ peer GPUs (`5.5M–14.5M` peer routes per `8K`–`64K` prompt).
+1. **Simultaneous Multi-GPU Resident Execution (`0` PCIe Weight Bytes)**: Routes hitting Primary GPU (`Tier-0`) run on `stream`, while routes hitting Peer GPU `p` (`Tier-(p+1)`) are dispatched concurrently to persistent worker `PeerPrefillEngine[device_id, peer_id[p]]` across all $P$ peer GPUs (`5.5M–14.5M` peer routes per `8K`–`64K` prompt). Each peer returns its weighted partial sums in FP32; Primary GPU waits for every peer and runs one fused finalize that adds its own FP32 sum and all peer partials before a single BF16/FP16 rounding, so the split matches single-GPU rounding.
 2. **Capacity-Balanced Multi-PCIe Cold-Expert Streaming**: When cold expert banks are bandwidth-dominated (`>= 1.2 MiB/expert`, such as GGUF `IQ3_XXS` or `INT4`), cold experts are partitioned across Primary GPU and Peers `0..P-1` proportional to each GPU's residual capacity after accounting for its resident expert load—aggregating independent PCIe root-port H2D DMA engines (`12.50 GB/s` measured across 2 PCIe root ports vs. `6.88 GB/s` single-GPU, scaling to $P + 1$ root ports). On compact `INT2`/`INT3` banks (`0.55–0.85 MiB/expert`), cold streaming stays on Primary GPU so DDR5 scale-transposition bandwidth is not contended while Peer GPUs saturate on their resident `Tier-1..P` experts.
 
 ---

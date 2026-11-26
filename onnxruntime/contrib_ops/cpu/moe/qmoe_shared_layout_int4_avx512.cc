@@ -615,8 +615,9 @@ inline __m512 Avx512EvalSwiGlu16(__m512 gate, __m512 up, float alpha, float beta
   if (has_limit) {
     const __m512 vlim = _mm512_set1_ps(limit);
     const __m512 vnlim = _mm512_set1_ps(-limit);
-    gate = _mm512_min_ps(gate, vlim);
-    up = _mm512_min_ps(_mm512_max_ps(up, vnlim), vlim);
+    // minps/maxps return the second operand when either is NaN; keeping the data second preserves NaN like std::clamp.
+    gate = _mm512_min_ps(vlim, gate);
+    up = _mm512_min_ps(vlim, _mm512_max_ps(vnlim, up));
   }
   const __m512 neg_ag = _mm512_mul_ps(_mm512_set1_ps(-alpha), gate);
   const __m512 denom = _mm512_add_ps(_mm512_set1_ps(1.0f), Avx512ExpVec16(neg_ag));

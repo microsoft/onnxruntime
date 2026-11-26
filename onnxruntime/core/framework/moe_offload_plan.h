@@ -954,10 +954,14 @@ class IMoeOffloadNode {
     (void)peer_idx;
     return -1;
   }
-  virtual common::Status RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows) {
+  // peer_idx is node-local (see PeerDeviceId). cancel_flag is a mapped host word; when it becomes non-zero, a peer
+  // wait kernel still waiting for the primary's doorbell exits without doing work or advancing its sequence.
+  virtual common::Status RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows,
+                                              const volatile int32_t* cancel_flag) {
     (void)peer_idx;
     (void)peer_stream;
     (void)num_rows;
+    (void)cancel_flag;
     return common::Status::OK();
   }
   virtual size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept {

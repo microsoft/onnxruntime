@@ -2385,6 +2385,7 @@ struct QMoESharedPeerPrefillEngine {
   uint8_t* d_peer_scratch = nullptr;
 
   uint8_t* h_tile_in = nullptr;
+  // FP32 partial sums [tile_rows, hidden] so the cross-device combine rounds only once.
   uint8_t* h_tile_out = nullptr;
   void* d_tile_out_on_primary = nullptr;
   float* h_primary_scales = nullptr;
@@ -2511,6 +2512,7 @@ struct QMoESharedPeerPrefillEngine {
     }
   }
 
+  // `req_tile_bytes` sizes the 16-bit input activations; the FP32 partial output takes twice that.
   Status EnsureCapacity(int prim_dev, int p_dev, size_t req_tile_bytes, size_t req_routes,
                         size_t req_stream_meta_ints, size_t req_scratch_bytes) {
     EnsureWorkersStarted();
@@ -2553,10 +2555,10 @@ struct QMoESharedPeerPrefillEngine {
         d_tile_out_on_primary = nullptr;
       }
       CUDA_RETURN_IF_ERROR(cudaMalloc(reinterpret_cast<void**>(&d_peer_in), req_tile_bytes));
-      CUDA_RETURN_IF_ERROR(cudaMalloc(reinterpret_cast<void**>(&d_peer_out), req_tile_bytes));
+      CUDA_RETURN_IF_ERROR(cudaMalloc(reinterpret_cast<void**>(&d_peer_out), req_tile_bytes * 2));
       CUDA_RETURN_IF_ERROR(cudaHostAlloc(reinterpret_cast<void**>(&h_tile_in), req_tile_bytes, cudaHostAllocPortable));
       CUDA_RETURN_IF_ERROR(cudaHostAlloc(
-          reinterpret_cast<void**>(&h_tile_out), req_tile_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+          reinterpret_cast<void**>(&h_tile_out), req_tile_bytes * 2, cudaHostAllocMapped | cudaHostAllocPortable));
       CUDA_RETURN_IF_ERROR(cudaSetDevice(prim_dev));
       CUDA_RETURN_IF_ERROR(cudaHostGetDevicePointer(&d_tile_out_on_primary, h_tile_out, 0));
       CUDA_RETURN_IF_ERROR(cudaSetDevice(p_dev));
@@ -7490,7 +7492,8 @@ bool QMoEOffload::HasPeerDecode() const noexcept {
   return true;
 }
 
-Status QMoEOffload::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int tile_rows) {
+Status QMoEOffload::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int tile_rows,
+                                         const volatile int32_t* cancel_flag) {
   if (!HasPeerDecode() || tile_rows <= 0 || peer_idx < 0 ||
       static_cast<size_t>(peer_idx) >= peer_devices_.size()) {
     return Status::OK();
@@ -7531,7 +7534,7 @@ Status QMoEOffload::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int ti
       decode_state_->d_peer_req_on_peer[pidx], d_peer_last_seq,
       prt.d_slot_table_peer, num_experts_, routes, static_cast<int>(k_),
       d_peer_orig_indices, d_peer_hit_ids, d_peer_hit_compact, d_peer_is_hit,
-      d_peer_input, ps));
+      d_peer_input, ps, cancel_flag));
 
   ck::ActivationParams runner_activation(activation_type_);
   runner_activation.alpha = activation_alpha_;
@@ -11156,20 +11159,21 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
             }
 
             if (is_bf16_) {
-              CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutes(
+              CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutesF32(
                   reinterpret_cast<const __nv_bfloat16*>(pd_contributions),
                   reinterpret_cast<const __nv_bfloat16*>(pd_route_bias),
-                  pd_scales, reinterpret_cast<__nv_bfloat16*>(peer_eng->d_peer_out),
+                  pd_scales, reinterpret_cast<float*>(peer_eng->d_peer_out),
                   tile_rows, hidden_size_, static_cast<int>(k_), ps));
             } else {
-              CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutes(
+              CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutesF32(
                   reinterpret_cast<const half*>(pd_contributions),
                   reinterpret_cast<const half*>(pd_route_bias),
-                  pd_scales, reinterpret_cast<half*>(peer_eng->d_peer_out),
+                  pd_scales, reinterpret_cast<float*>(peer_eng->d_peer_out),
                   tile_rows, hidden_size_, static_cast<int>(k_), ps));
             }
             CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
-                peer_eng->h_tile_out, peer_eng->d_peer_out, tile_act_bytes, cudaMemcpyDeviceToHost, ps));
+                peer_eng->h_tile_out, peer_eng->d_peer_out,
+                SafeInt<size_t>(tile_rows) * hidden_size_ * sizeof(float), cudaMemcpyDeviceToHost, ps));
             CUDA_RETURN_IF_ERROR(cudaEventRecord(peer_eng->done_event, ps));
             cudaError_t pq = cudaStreamQuery(ps);
             if (pq != cudaSuccess && pq != cudaErrorNotReady) return CUDA_CALL(pq);
@@ -11809,37 +11813,35 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       }
     }
     if (peer_has_work) {
-      if (is_bf16_) {
-        CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutes(
-            reinterpret_cast<const __nv_bfloat16*>(contributions),
-            finalize_bias_gpu_ptr ? reinterpret_cast<const __nv_bfloat16*>(route_bias) : nullptr,
-            scales, reinterpret_cast<__nv_bfloat16*>(output->MutableDataRaw()) + activation_start,
-            tile_rows, hidden_size_, static_cast<int>(k_), stream));
-      } else {
-        CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutes(
-            reinterpret_cast<const half*>(contributions),
-            finalize_bias_gpu_ptr ? reinterpret_cast<const half*>(route_bias) : nullptr,
-            scales, reinterpret_cast<half*>(output->MutableDataRaw()) + activation_start,
-            tile_rows, hidden_size_, static_cast<int>(k_), stream));
-      }
+      // Peer partials stay FP32 and are folded into the primary finalize, so the output is rounded once.
+      QMoEPeerPartials peer_partials{};
+      std::array<size_t, kQMoEMaxPeerPartials> consumed_peers{};
       for (size_t p = 0; p < n_prefill_peers; ++p) {
         if (!peer_job_posted[p] || peer_engs[p] == nullptr) continue;
         peer_job_posted[p] = false;
         ORT_RETURN_IF_ERROR(peer_engs[p]->Wait());
         CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(stream, peer_engs[p]->done_event, 0));
-        if (is_bf16_) {
-          CUDA_RETURN_IF_ERROR(LaunchQMoEAddInplace(
-              reinterpret_cast<const __nv_bfloat16*>(peer_engs[p]->d_tile_out_on_primary),
-              reinterpret_cast<__nv_bfloat16*>(output->MutableDataRaw()) + activation_start,
-              static_cast<int64_t>(tile_rows) * hidden_size_, stream));
-        } else {
-          CUDA_RETURN_IF_ERROR(LaunchQMoEAddInplace(
-              reinterpret_cast<const half*>(peer_engs[p]->d_tile_out_on_primary),
-              reinterpret_cast<half*>(output->MutableDataRaw()) + activation_start,
-              static_cast<int64_t>(tile_rows) * hidden_size_, stream));
-        }
-        CUDA_RETURN_IF_ERROR(cudaEventRecord(peer_engs[p]->primary_consumed_event, stream));
-        peer_engs[p]->primary_consumed_recorded = true;
+        ORT_RETURN_IF_NOT(peer_partials.count < kQMoEMaxPeerPartials, "Too many QMoE peer partials.");
+        consumed_peers[static_cast<size_t>(peer_partials.count)] = p;
+        peer_partials.ptr[peer_partials.count++] = static_cast<const float*>(peer_engs[p]->d_tile_out_on_primary);
+      }
+      if (is_bf16_) {
+        CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutes(
+            reinterpret_cast<const __nv_bfloat16*>(contributions),
+            finalize_bias_gpu_ptr ? reinterpret_cast<const __nv_bfloat16*>(route_bias) : nullptr,
+            scales, reinterpret_cast<__nv_bfloat16*>(output->MutableDataRaw()) + activation_start,
+            tile_rows, hidden_size_, static_cast<int>(k_), stream, &peer_partials));
+      } else {
+        CUDA_RETURN_IF_ERROR(LaunchQMoEPrefillFinalizeSparseRoutes(
+            reinterpret_cast<const half*>(contributions),
+            finalize_bias_gpu_ptr ? reinterpret_cast<const half*>(route_bias) : nullptr,
+            scales, reinterpret_cast<half*>(output->MutableDataRaw()) + activation_start,
+            tile_rows, hidden_size_, static_cast<int>(k_), stream, &peer_partials));
+      }
+      for (int i = 0; i < peer_partials.count; ++i) {
+        auto* eng = peer_engs[consumed_peers[static_cast<size_t>(i)]];
+        CUDA_RETURN_IF_ERROR(cudaEventRecord(eng->primary_consumed_event, stream));
+        eng->primary_consumed_recorded = true;
       }
     } else if (is_bf16_) {
       ck::finalizeMoeRoutingKernelLauncher<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16>(

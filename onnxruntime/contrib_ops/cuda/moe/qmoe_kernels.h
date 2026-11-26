@@ -189,7 +189,7 @@ cudaError_t LaunchQMoEPeerWaitAndClassify(
     const volatile uint64_t* peer_req_mapped, uint64_t* d_peer_last_seq,
     const int* d_peer_expert_slot, int num_experts, int route_count, int k,
     int* d_peer_orig_indices, int* d_peer_hit_ids, int* d_peer_hit_compact, int* d_peer_is_hit,
-    void* d_peer_input, cudaStream_t peer_stream);
+    void* d_peer_input, cudaStream_t peer_stream, const volatile int32_t* cancel_flag);
 
 cudaError_t LaunchQMoEPeerScatterAndDone(
     const half* d_peer_wave_output, half* host_result_mapped,
@@ -202,17 +202,28 @@ cudaError_t LaunchQMoEPeerScatterAndDone(
     unsigned int* d_peer_arrive, volatile uint64_t* peer_done_mapped,
     int route_count, int hidden_size, int tile_rows, int k, cudaStream_t peer_stream);
 
+// FP32 partial sums from peer GPUs, laid out [tile_rows, hidden_size], added before the final cast.
+constexpr int kQMoEMaxPeerPartials = 8;
+struct QMoEPeerPartials {
+  const float* ptr[kQMoEMaxPeerPartials];
+  int count;
+};
+
 cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
     const half* contributions, const half* route_bias, const float* scales,
-    half* output, int tile_rows, int hidden_size, int k, cudaStream_t stream);
+    half* output, int tile_rows, int hidden_size, int k, cudaStream_t stream,
+    const QMoEPeerPartials* peer_partials = nullptr);
 cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
     const __nv_bfloat16* contributions, const __nv_bfloat16* route_bias, const float* scales,
-    __nv_bfloat16* output, int tile_rows, int hidden_size, int k, cudaStream_t stream);
+    __nv_bfloat16* output, int tile_rows, int hidden_size, int k, cudaStream_t stream,
+    const QMoEPeerPartials* peer_partials = nullptr);
 
-cudaError_t LaunchQMoEAddInplace(
-    const half* addend, half* inout, int64_t count, cudaStream_t stream);
-cudaError_t LaunchQMoEAddInplace(
-    const __nv_bfloat16* addend, __nv_bfloat16* inout, int64_t count, cudaStream_t stream);
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesF32(
+    const half* contributions, const half* route_bias, const float* scales,
+    float* output, int tile_rows, int hidden_size, int k, cudaStream_t stream);
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesF32(
+    const __nv_bfloat16* contributions, const __nv_bfloat16* route_bias, const float* scales,
+    float* output, int tile_rows, int hidden_size, int k, cudaStream_t stream);
 
 cudaError_t LaunchQMoESharedExpertCombine(
     __nv_bfloat16* shared_out, const __nv_bfloat16* routed_out,

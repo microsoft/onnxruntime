@@ -2120,6 +2120,7 @@ class TestGgufPackedOps(unittest.TestCase):
             self.skipTest("OrtCudaMoEPackedEnsureFreeVram is not exported by a loaded CUDA EP library")
         self.assertRegex(cap[0], r"QMoEOffload loans layer=0 .* demoted=[1-9]")
         self.assertRegex(cap[0], r"QMoEOffload stream layer=0 .* staged_experts=[1-9]")
+
     def test_moe_packed_cuda_offload_all_q8_formats_cold_decode(self):
         self._require_moe_offload()
         # Exercises Q8 INT8 cold-expert kernels (AVX-512 / AVX2) across IQ2_XXS, IQ2_XS, IQ4_XS, and Q2_0

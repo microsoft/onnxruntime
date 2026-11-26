@@ -53,7 +53,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
                ? peer_devices_[static_cast<size_t>(peer_idx)].device_id
                : -1;
   }
-  Status RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows);
+  Status RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows, const volatile int32_t* cancel_flag);
   void SyncPrefillSlotTables(cudaStream_t stream = nullptr) const;
   bool CanRunFullGpuFastPath(int64_t rows) const noexcept;
   bool TryGetFullResidentNvfp4View(FullResidentNvfp4View* out) const noexcept;

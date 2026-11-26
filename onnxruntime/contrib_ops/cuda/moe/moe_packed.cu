@@ -5330,7 +5330,8 @@ __global__ __launch_bounds__(512) void MoEPackedPeerWaitAndBuildTilesKernel(
     int* __restrict__ d_sorted_routes,
     MoEPackedTile* __restrict__ d_tiles,
     int* __restrict__ d_num_tiles,
-    CudaT* __restrict__ d_peer_input) {
+    CudaT* __restrict__ d_peer_input,
+    const volatile int32_t* __restrict__ cancel_flag) {
   __shared__ int s_counts[kMoEPackedMaxExperts];
   __shared__ int s_cursor[kMoEPackedMaxExperts];
   __shared__ int s_warp_routes[16];
@@ -5347,15 +5348,21 @@ __global__ __launch_bounds__(512) void MoEPackedPeerWaitAndBuildTilesKernel(
     const int last_seq = *d_peer_last_seq;
     const volatile int32_t* req_ptr = &peer_pinned->peer_doorbell_seq;
     int cur_seq = last_seq;
+    bool cancelled = false;
     while (static_cast<int>(static_cast<unsigned int>(cur_seq = *req_ptr) - static_cast<unsigned int>(last_seq)) <= 0) {
+      // The primary failed before posting this step: do no work and keep the sequence so the next run stays in step.
+      if (cancel_flag != nullptr && *cancel_flag != 0) {
+        cancelled = true;
+        break;
+      }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
       __nanosleep(64);
 #endif
     }
     __threadfence_system();
-    *d_peer_last_seq = cur_seq;
-    const int nr = peer_pinned->num_rows;
-    const int pc = peer_pinned->peer_count;
+    if (!cancelled) *d_peer_last_seq = cur_seq;
+    const int nr = cancelled ? 0 : peer_pinned->num_rows;
+    const int pc = cancelled ? 0 : peer_pinned->peer_count;
     s_num_rows = (nr > 0 && nr <= kMoEPackedMaxDecodeRows) ? nr : 0;
     s_peer_count = (pc > 0 && pc <= kMoEPackedMaxDecodeRoutes) ? pc : 0;
     *d_peer_count = s_peer_count;
@@ -5969,7 +5976,8 @@ Status DispatchMoEPackedPeerDecodeStepCuda(
     const MoEPackedParams& params,
     void* d_peer_decode_ws,
     const MoEPackedDecodePinned* primary_pinned_on_peer,
-    MoEPackedPeerDecodePinned* peer_pinned_on_peer) {
+    MoEPackedPeerDecodePinned* peer_pinned_on_peer,
+    const volatile int32_t* cancel_flag) {
   if (params.num_rows <= 0) return Status::OK();
   const int max_tiles = params.num_rows * params.k;
 
@@ -6009,7 +6017,7 @@ Status DispatchMoEPackedPeerDecodeStepCuda(
   MoEPackedPeerWaitAndBuildTilesKernel<8, CudaT><<<1, 512, 0, peer_stream>>>(
       primary_pinned_on_peer, peer_pinned_on_peer, peer_resident_slots, params.hidden_size,
       d_peer_last_seq, d_peer_count, d_peer_routes, d_peer_scales,
-      d_sorted_routes, d_tiles, d_num_tiles, d_peer_input);
+      d_sorted_routes, d_tiles, d_num_tiles, d_peer_input, cancel_flag);
   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
   if (peer_resident_slots > 0 && peer_gate_bank != nullptr && peer_up_bank != nullptr && peer_down_bank != nullptr) {
@@ -6259,15 +6267,16 @@ Status LaunchMoEPackedPeerDecodeStepCuda(
     const MoEPackedParams& params,
     void* d_peer_decode_ws,
     const MoEPackedDecodePinned* primary_pinned_on_peer,
-    MoEPackedPeerDecodePinned* peer_pinned_on_peer) {
+    MoEPackedPeerDecodePinned* peer_pinned_on_peer,
+    const volatile int32_t* cancel_flag) {
   if (is_bf16) {
     return DispatchMoEPackedPeerDecodeStepCuda<__nv_bfloat16>(
         peer_stream, peer_gate_bank, peer_up_bank, peer_down_bank, peer_resident_slots,
-        params, d_peer_decode_ws, primary_pinned_on_peer, peer_pinned_on_peer);
+        params, d_peer_decode_ws, primary_pinned_on_peer, peer_pinned_on_peer, cancel_flag);
   }
   return DispatchMoEPackedPeerDecodeStepCuda<half>(
       peer_stream, peer_gate_bank, peer_up_bank, peer_down_bank, peer_resident_slots,
-      params, d_peer_decode_ws, primary_pinned_on_peer, peer_pinned_on_peer);
+      params, d_peer_decode_ws, primary_pinned_on_peer, peer_pinned_on_peer, cancel_flag);
 }
 
 Status LaunchMoEPackedAddInplaceCuda(
@@ -6606,6 +6615,88 @@ Status LaunchMoEPackedFinalizeOnlyCuda(
     }
   }
   return CUDA_CALL(cudaGetLastError());
+}
+
+namespace {
+template <typename CudaT, typename OutT>
+__global__ __launch_bounds__(256) void MoEPackedFinalizePartialsKernel(
+    const CudaT* __restrict__ fc2_out,
+    const float* __restrict__ topk_scales,
+    int num_rows,
+    int hidden_size,
+    int k,
+    MoEPackedPeerPartials peer_partials,
+    OutT* __restrict__ output) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (row >= num_rows || col >= hidden_size) return;
+  const float* scales = topk_scales + static_cast<int64_t>(row) * k;
+  const CudaT* row_fc2 = fc2_out + static_cast<int64_t>(row) * k * hidden_size + col;
+  float sum = 0.0f;
+  for (int r = 0; r < k; ++r) {
+    const float sc = scales[r];
+    if (sc == 0.0f) continue;
+    sum += sc * gguf_cuda::CudaTypeToFloat<CudaT>(row_fc2[static_cast<int64_t>(r) * hidden_size]);
+  }
+  const int64_t elem = static_cast<int64_t>(row) * hidden_size + col;
+  for (int p = 0; p < peer_partials.count; ++p) {
+    sum += peer_partials.ptr[p][elem];
+  }
+  if constexpr (std::is_same_v<OutT, float>) {
+    output[elem] = sum;
+  } else {
+    output[elem] = gguf_cuda::FloatToCudaType<OutT>(sum);
+  }
+}
+
+template <typename OutT>
+Status LaunchMoEPackedFinalizePartials(
+    cudaStream_t stream, bool is_bf16, const void* d_fc2_out, const float* d_topk_scales, int num_rows,
+    int hidden_size, int k, const MoEPackedPeerPartials& peer_partials, void* output) {
+  if (num_rows <= 0 || hidden_size <= 0) return Status::OK();
+  ORT_RETURN_IF_NOT(peer_partials.count >= 0 && peer_partials.count <= kMaxMoEPackedPeerDevices,
+                    "Invalid MoEPacked peer partial count ", peer_partials.count);
+  const dim3 grid(static_cast<unsigned int>((hidden_size + 255) / 256), static_cast<unsigned int>(num_rows));
+  if (is_bf16) {
+    using Out = std::conditional_t<std::is_same_v<OutT, float>, float, __nv_bfloat16>;
+    MoEPackedFinalizePartialsKernel<__nv_bfloat16, Out><<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(d_fc2_out), d_topk_scales, num_rows, hidden_size, k, peer_partials,
+        static_cast<Out*>(output));
+  } else {
+    using Out = std::conditional_t<std::is_same_v<OutT, float>, float, half>;
+    MoEPackedFinalizePartialsKernel<half, Out><<<grid, 256, 0, stream>>>(
+        static_cast<const half*>(d_fc2_out), d_topk_scales, num_rows, hidden_size, k, peer_partials,
+        static_cast<Out*>(output));
+  }
+  return CUDA_CALL(cudaGetLastError());
+}
+}  // namespace
+
+Status LaunchMoEPackedFinalizeOnlyF32Cuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* d_fc2_out,
+    const float* d_topk_scales,
+    int num_rows,
+    int hidden_size,
+    int k,
+    float* output) {
+  return LaunchMoEPackedFinalizePartials<float>(
+      stream, is_bf16, d_fc2_out, d_topk_scales, num_rows, hidden_size, k, MoEPackedPeerPartials{}, output);
+}
+
+Status LaunchMoEPackedFinalizeWithPeerPartialsCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* d_fc2_out,
+    const float* d_topk_scales,
+    int num_rows,
+    int hidden_size,
+    int k,
+    const MoEPackedPeerPartials& peer_partials,
+    void* output) {
+  return LaunchMoEPackedFinalizePartials<void>(
+      stream, is_bf16, d_fc2_out, d_topk_scales, num_rows, hidden_size, k, peer_partials, output);
 }
 
 }  // namespace cuda

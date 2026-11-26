@@ -2135,11 +2135,12 @@ struct MoEPackedSharedPeerPrefillEngine {
         d_chunk_out_on_primary = nullptr;
       }
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMalloc(reinterpret_cast<void**>(&d_peer_in), req_chunk_bytes)));
-      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMalloc(reinterpret_cast<void**>(&d_peer_out), req_chunk_bytes)));
+      // The output holds an FP32 partial sum, twice the 16-bit activation size.
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMalloc(reinterpret_cast<void**>(&d_peer_out), req_chunk_bytes * 2)));
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaHostAlloc(
           reinterpret_cast<void**>(&h_chunk_in), req_chunk_bytes, cudaHostAllocPortable)));
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaHostAlloc(
-          reinterpret_cast<void**>(&h_chunk_out), req_chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable)));
+          reinterpret_cast<void**>(&h_chunk_out), req_chunk_bytes * 2, cudaHostAllocMapped | cudaHostAllocPortable)));
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaSetDevice(prim_dev)));
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaHostGetDevicePointer(&d_chunk_out_on_primary, h_chunk_out, 0)));
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaSetDevice(p_dev)));
@@ -7151,7 +7152,8 @@ int MoEPacked<T>::PeerDeviceId(int peer_idx) const noexcept {
 }
 
 template <typename T>
-Status MoEPacked<T>::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows) {
+Status MoEPacked<T>::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows,
+                                          const volatile int32_t* cancel_flag) {
   if (!offload_state_ || !offload_state_->HasPeerDecodeActive() || num_rows <= 0 ||
       peer_idx < 0 || static_cast<size_t>(peer_idx) >= offload_state_->peer_devices.size()) {
     return Status::OK();
@@ -7188,7 +7190,8 @@ Status MoEPacked<T>::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int n
       p,
       pd.d_decode_ws,
       pd.d_primary_pinned_on_peer,
-      pd.d_peer_pinned_on_peer);
+      pd.d_peer_pinned_on_peer,
+      cancel_flag);
 }
 
 template <typename T>
@@ -7507,7 +7510,8 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       onnxruntime::cuda::MoeSharedExpertBridge* bridge =
           st.session_controller ? &st.session_controller->SharedExpertBridge() : nullptr;
       if (bridge != nullptr && bridge->HasPending()) {
-        ORT_RETURN_IF_ERROR(bridge->FlushStream(decode_stream));
+        ORT_RETURN_IF(bridge->FlushStream(decode_stream) != 0,
+                      "MoEPacked failed to flush pending shared-expert bridge entry.");
       }
       const bool defer_to_shared_expert =
           is_bf16 && allow_shared_expert_overlap && !use_l2 && bridge != nullptr &&
@@ -7547,8 +7551,10 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           use_peer_decode ? st.d_peer_decode_pinned_primary : nullptr,
           defer_to_shared_expert));
       if (defer_to_shared_expert) {
-        bridge->Defer(decode_stream, output->MutableDataRaw(), &MoEPacked<T>::LaunchDeferredFinalizeStatic,
-                      const_cast<MoEPacked<T>*>(this));
+        ORT_RETURN_IF(bridge->Defer(decode_stream, output->MutableDataRaw(),
+                                    &MoEPacked<T>::LaunchDeferredFinalizeStatic,
+                                    const_cast<MoEPacked<T>*>(this)) != 0,
+                      "MoEPacked failed to flush prior pending shared-expert bridge entry.");
       }
       if (use_l2) {
         decode_l2_prefetch::Registry::Instance().MarkPending(*lane, decode_stream);
@@ -8596,11 +8602,11 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
               }
             }
 
-            ORT_RETURN_IF_ERROR(LaunchMoEPackedFinalizeOnlyCuda(
+            ORT_RETURN_IF_ERROR(LaunchMoEPackedFinalizeOnlyF32Cuda(
                 ps, is_bf16, pd_fc2_out, pd_scales, chunk_rows,
-                static_cast<int>(hidden_size), static_cast<int>(k_), peer_eng->d_peer_out));
+                static_cast<int>(hidden_size), static_cast<int>(k_), reinterpret_cast<float*>(peer_eng->d_peer_out)));
             ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(
-                peer_eng->h_chunk_out, peer_eng->d_peer_out, chunk_act_bytes, cudaMemcpyDeviceToHost, ps)));
+                peer_eng->h_chunk_out, peer_eng->d_peer_out, chunk_act_bytes * 2, cudaMemcpyDeviceToHost, ps)));
             ORT_RETURN_IF_ERROR(CUDA_CALL(cudaEventRecord(peer_eng->done_event, ps)));
             cudaError_t pq = cudaStreamQuery(ps);
             if (pq != cudaSuccess && pq != cudaErrorNotReady) return CUDA_CALL(pq);
@@ -9017,20 +9023,31 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
             static_cast<int>(hidden_size), d_fc2_out));
       }
 
-      // 2e. Finalize combine across all routes (resident + streamed waves + CPU split), then add the peer partials
-      ORT_RETURN_IF_ERROR(LaunchMoEPackedFinalizeOnlyCuda(
-          stream, is_bf16, d_fc2_out, d_topk_scales, chunk_rows,
-          static_cast<int>(hidden_size), static_cast<int>(k_), chunk_out));
+      // 2e. Finalize combine across all routes (resident + streamed waves + CPU split). Peer partials are FP32 and are
+      // added inside the finalize so the output is rounded once, as on a single GPU.
+      MoEPackedPeerPartials peer_partials{};
+      std::array<size_t, kMaxMoEPackedPeerDevices> consumed_peers{};
       for (size_t p = 0; p < n_prefill_peers; ++p) {
         if (!peer_job_posted[p] || peer_engs[p] == nullptr) continue;
         peer_job_posted[p] = false;
         ORT_RETURN_IF_ERROR(peer_engs[p]->Wait());
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamWaitEvent(stream, peer_engs[p]->done_event, 0)));
-        ORT_RETURN_IF_ERROR(LaunchMoEPackedAddInplaceCuda(
-            stream, is_bf16, peer_engs[p]->d_chunk_out_on_primary,
-            static_cast<int64_t>(chunk_rows) * hidden_size, chunk_out));
-        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaEventRecord(peer_engs[p]->primary_consumed_event, stream)));
-        peer_engs[p]->primary_consumed_recorded = true;
+        consumed_peers[static_cast<size_t>(peer_partials.count)] = p;
+        peer_partials.ptr[peer_partials.count++] = static_cast<const float*>(peer_engs[p]->d_chunk_out_on_primary);
+      }
+      if (peer_partials.count > 0) {
+        ORT_RETURN_IF_ERROR(LaunchMoEPackedFinalizeWithPeerPartialsCuda(
+            stream, is_bf16, d_fc2_out, d_topk_scales, chunk_rows,
+            static_cast<int>(hidden_size), static_cast<int>(k_), peer_partials, chunk_out));
+        for (int i = 0; i < peer_partials.count; ++i) {
+          auto* eng = peer_engs[consumed_peers[static_cast<size_t>(i)]];
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaEventRecord(eng->primary_consumed_event, stream)));
+          eng->primary_consumed_recorded = true;
+        }
+      } else {
+        ORT_RETURN_IF_ERROR(LaunchMoEPackedFinalizeOnlyCuda(
+            stream, is_bf16, d_fc2_out, d_topk_scales, chunk_rows,
+            static_cast<int>(hidden_size), static_cast<int>(k_), chunk_out));
       }
       if (!use_pinned_routes) {
         ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamSynchronize(stream)));

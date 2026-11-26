@@ -225,7 +225,8 @@ __global__ void QMoEOffloadClassifyKernel(
   const int peer_count = has_peer ? __syncthreads_count(is_peer) : 0;
   const int cold_count = has_doorbell ? __syncthreads_count(is_cold) : 0;
   const bool zero_cold_bypass = has_doorbell && skip_zero_cold && cold_count == 0 && doorbell_done_host != nullptr;
-  if (!zero_cold_bypass || peer_count > 0) {
+  // Peers classify routes from `host_indices_out`, so refresh it whenever they are signaled, even on a zero-work step.
+  if (!zero_cold_bypass || has_peer) {
     if (row < route_count && host_indices_out != nullptr) {
       host_indices_out[row] = exp;
     }
@@ -237,7 +238,7 @@ __global__ void QMoEOffloadClassifyKernel(
   }
   if (has_doorbell) {
     if (zero_cold_bypass) {
-      if (peer_count > 0) {
+      if (has_peer) {
         __threadfence_system();
         __syncthreads();
       }
@@ -783,24 +784,33 @@ __global__ void QMoEPeerWaitAndClassifyKernel(
     int* __restrict__ d_peer_hit_ids,
     int* __restrict__ d_peer_hit_compact,
     int* __restrict__ d_peer_is_hit,
-    uint4* __restrict__ d_peer_input) {
+    uint4* __restrict__ d_peer_input,
+    const volatile int32_t* __restrict__ cancel_flag) {
+  __shared__ int s_cancelled;
   if (threadIdx.x == 0) {
     const uint64_t last_seq = *d_peer_last_seq;
     uint64_t cur_req = last_seq;
+    int cancelled = 0;
     while (static_cast<int64_t>((cur_req = *peer_req_mapped) - last_seq) <= 0) {
+      // The primary failed before posting this step: classify no routes and keep the sequence in step.
+      if (cancel_flag != nullptr && *cancel_flag != 0) {
+        cancelled = 1;
+        break;
+      }
 #if __CUDA_ARCH__ >= 700
       __nanosleep(64);
 #endif
     }
     __threadfence_system();
-    *d_peer_last_seq = cur_req;
+    if (!cancelled) *d_peer_last_seq = cur_req;
+    s_cancelled = cancelled;
   }
   __syncthreads();
 
   const int row = static_cast<int>(threadIdx.x);
   int is_hit = 0;
   for (int r = row; r < route_count; r += static_cast<int>(blockDim.x)) {
-    const int exp = host_indices_mapped[r];
+    const int exp = s_cancelled ? -1 : host_indices_mapped[r];
     const bool valid = static_cast<unsigned int>(exp) < static_cast<unsigned int>(num_experts);
     const int pslot = valid ? d_peer_expert_slot[exp] : -1;
     d_peer_orig_indices[r] = exp;
@@ -847,6 +857,8 @@ __global__ void QMoEPeerScatterAndDoneKernel(
       }
     }
   }
+  // A system fence orders only the calling thread's stores, so every writer fences before the block barrier.
+  __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
     __threadfence_system();
@@ -865,15 +877,20 @@ __device__ __forceinline__ float QMoEToFloat(__nv_bfloat16 v) { return __bfloat1
 __device__ __forceinline__ half QMoEFromFloat(float v, half*) { return __float2half_rn(v); }
 __device__ __forceinline__ __nv_bfloat16 QMoEFromFloat(float v, __nv_bfloat16*) { return __float2bfloat16_rn(v); }
 
-template <typename T>
+__device__ __forceinline__ float QMoEFromFloat(float v, float*) { return v; }
+
+// Weighted sum over the k routes of each row, accumulated in FP32. `peer_partials` are FP32 partial sums from peer GPUs
+// that are added before the single cast to OutT, so splitting routes across devices does not add rounding steps.
+template <typename T, typename OutT>
 __global__ void QMoEPrefillFinalizeSparseRoutesKernel(
     const T* __restrict__ contributions,
     const T* __restrict__ route_bias,
     const float* __restrict__ scales,
-    T* __restrict__ output,
+    OutT* __restrict__ output,
     int tile_rows,
     int hidden_size,
-    int k) {
+    int k,
+    QMoEPeerPartials peer_partials) {
   const int row = static_cast<int>(blockIdx.x);
   if (row >= tile_rows) return;
   __shared__ float s_scales[32];
@@ -882,13 +899,16 @@ __global__ void QMoEPrefillFinalizeSparseRoutesKernel(
   }
   __syncthreads();
 
+  bool peers_aligned = true;
+  for (int p = 0; p < peer_partials.count; ++p) {
+    peers_aligned = peers_aligned && (reinterpret_cast<uintptr_t>(peer_partials.ptr[p]) & 15u) == 0;
+  }
   if ((hidden_size & 7) == 0 && (reinterpret_cast<uintptr_t>(output) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(contributions) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(contributions) & 15u) == 0 && peers_aligned &&
       (route_bias == nullptr || (reinterpret_cast<uintptr_t>(route_bias) & 15u) == 0)) {
     const int num_vec4 = hidden_size >> 3;
     const uint4* c_v = reinterpret_cast<const uint4*>(contributions);
     const uint4* b_v = reinterpret_cast<const uint4*>(route_bias);
-    uint4* o_v = reinterpret_cast<uint4*>(output);
     for (int v_idx = static_cast<int>(threadIdx.x); v_idx < num_vec4; v_idx += static_cast<int>(blockDim.x)) {
       float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       for (int ki = 0; ki < k; ++ki) {
@@ -911,13 +931,33 @@ __global__ void QMoEPrefillFinalizeSparseRoutesKernel(
           }
         }
       }
-      uint4 out_u4;
-      T* ovals = reinterpret_cast<T*>(&out_u4);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        ovals[j] = QMoEFromFloat(acc[j], static_cast<T*>(nullptr));
+      const size_t elem = static_cast<size_t>(row) * hidden_size + static_cast<size_t>(v_idx) * 8;
+      for (int p = 0; p < peer_partials.count; ++p) {
+        const float4* pv = reinterpret_cast<const float4*>(peer_partials.ptr[p] + elem);
+        const float4 lo = pv[0];
+        const float4 hi = pv[1];
+        acc[0] += lo.x;
+        acc[1] += lo.y;
+        acc[2] += lo.z;
+        acc[3] += lo.w;
+        acc[4] += hi.x;
+        acc[5] += hi.y;
+        acc[6] += hi.z;
+        acc[7] += hi.w;
       }
-      o_v[static_cast<size_t>(row) * num_vec4 + v_idx] = out_u4;
+      OutT* dst = output + elem;
+      if constexpr (std::is_same_v<OutT, float>) {
+        reinterpret_cast<float4*>(dst)[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        reinterpret_cast<float4*>(dst)[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+      } else {
+        uint4 out_u4;
+        OutT* ovals = reinterpret_cast<OutT*>(&out_u4);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          ovals[j] = QMoEFromFloat(acc[j], static_cast<OutT*>(nullptr));
+        }
+        *reinterpret_cast<uint4*>(dst) = out_u4;
+      }
     }
   } else {
     for (int col = static_cast<int>(threadIdx.x); col < hidden_size; col += static_cast<int>(blockDim.x)) {
@@ -930,33 +970,13 @@ __global__ void QMoEPrefillFinalizeSparseRoutesKernel(
         if (route_bias != nullptr) v += QMoEToFloat(route_bias[t_row * hidden_size + col]);
         acc += sc * v;
       }
-      output[static_cast<size_t>(row) * hidden_size + col] = QMoEFromFloat(acc, static_cast<T*>(nullptr));
+      const size_t elem = static_cast<size_t>(row) * hidden_size + col;
+      for (int p = 0; p < peer_partials.count; ++p) {
+        acc += peer_partials.ptr[p][elem];
+      }
+      output[elem] = QMoEFromFloat(acc, static_cast<OutT*>(nullptr));
     }
   }
-}
-
-template <typename T>
-__global__ void QMoEAddInplaceVec8Kernel(const T* __restrict__ addend, int64_t vec8_cnt, T* __restrict__ inout) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= vec8_cnt) return;
-  const uint4 a4 = reinterpret_cast<const uint4*>(inout)[idx];
-  const uint4 b4 = reinterpret_cast<const uint4*>(addend)[idx];
-  const T* av = reinterpret_cast<const T*>(&a4);
-  const T* bv = reinterpret_cast<const T*>(&b4);
-  uint4 o4;
-  T* ov = reinterpret_cast<T*>(&o4);
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    ov[j] = QMoEFromFloat(QMoEToFloat(av[j]) + QMoEToFloat(bv[j]), static_cast<T*>(nullptr));
-  }
-  reinterpret_cast<uint4*>(inout)[idx] = o4;
-}
-
-template <typename T>
-__global__ void QMoEAddInplaceScalarKernel(const T* __restrict__ addend, int64_t count, T* __restrict__ inout) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= count) return;
-  inout[idx] = QMoEFromFloat(QMoEToFloat(inout[idx]) + QMoEToFloat(addend[idx]), static_cast<T*>(nullptr));
 }
 
 cudaError_t LaunchQMoEPeerWaitAndClassify(
@@ -964,12 +984,12 @@ cudaError_t LaunchQMoEPeerWaitAndClassify(
     const volatile uint64_t* peer_req_mapped, uint64_t* d_peer_last_seq,
     const int* d_peer_expert_slot, int num_experts, int route_count, int k,
     int* d_peer_orig_indices, int* d_peer_hit_ids, int* d_peer_hit_compact, int* d_peer_is_hit,
-    void* d_peer_input, cudaStream_t peer_stream) {
+    void* d_peer_input, cudaStream_t peer_stream, const volatile int32_t* cancel_flag) {
   QMoEPeerWaitAndClassifyKernel<<<1, 256, 0, peer_stream>>>(
       host_indices_mapped, reinterpret_cast<const uint4*>(host_input_mapped), input_vec4_count,
       peer_req_mapped, d_peer_last_seq, d_peer_expert_slot, num_experts, route_count, k,
       d_peer_orig_indices, d_peer_hit_ids, d_peer_hit_compact, d_peer_is_hit,
-      reinterpret_cast<uint4*>(d_peer_input));
+      reinterpret_cast<uint4*>(d_peer_input), cancel_flag);
   return cudaGetLastError();
 }
 
@@ -997,46 +1017,51 @@ cudaError_t LaunchQMoEPeerScatterAndDone(
   return cudaGetLastError();
 }
 
+namespace {
+template <typename T, typename OutT>
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+    const T* contributions, const T* route_bias, const float* scales, OutT* output, int tile_rows, int hidden_size,
+    int k, cudaStream_t stream, const QMoEPeerPartials* peer_partials) {
+  if (tile_rows <= 0 || hidden_size <= 0) return cudaSuccess;
+  QMoEPeerPartials partials{};
+  if (peer_partials != nullptr) {
+    if (peer_partials->count < 0 || peer_partials->count > kQMoEMaxPeerPartials) return cudaErrorInvalidValue;
+    partials = *peer_partials;
+  }
+  QMoEPrefillFinalizeSparseRoutesKernel<T, OutT><<<tile_rows, 256, 0, stream>>>(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, partials);
+  return cudaGetLastError();
+}
+}  // namespace
+
 cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
     const half* contributions, const half* route_bias, const float* scales,
-    half* output, int tile_rows, int hidden_size, int k, cudaStream_t stream) {
-  if (tile_rows <= 0 || hidden_size <= 0) return cudaSuccess;
-  QMoEPrefillFinalizeSparseRoutesKernel<half><<<tile_rows, 256, 0, stream>>>(
-      contributions, route_bias, scales, output, tile_rows, hidden_size, k);
-  return cudaGetLastError();
+    half* output, int tile_rows, int hidden_size, int k, cudaStream_t stream,
+    const QMoEPeerPartials* peer_partials) {
+  return LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, stream, peer_partials);
 }
 
 cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
     const __nv_bfloat16* contributions, const __nv_bfloat16* route_bias, const float* scales,
-    __nv_bfloat16* output, int tile_rows, int hidden_size, int k, cudaStream_t stream) {
-  if (tile_rows <= 0 || hidden_size <= 0) return cudaSuccess;
-  QMoEPrefillFinalizeSparseRoutesKernel<__nv_bfloat16><<<tile_rows, 256, 0, stream>>>(
-      contributions, route_bias, scales, output, tile_rows, hidden_size, k);
-  return cudaGetLastError();
+    __nv_bfloat16* output, int tile_rows, int hidden_size, int k, cudaStream_t stream,
+    const QMoEPeerPartials* peer_partials) {
+  return LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, stream, peer_partials);
 }
 
-cudaError_t LaunchQMoEAddInplace(const half* addend, half* inout, int64_t count, cudaStream_t stream) {
-  if (count <= 0) return cudaSuccess;
-  if ((count & 7) == 0 && (reinterpret_cast<uintptr_t>(addend) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(inout) & 15u) == 0) {
-    const int64_t v8 = count >> 3;
-    QMoEAddInplaceVec8Kernel<half><<<static_cast<unsigned int>((v8 + 255) / 256), 256, 0, stream>>>(addend, v8, inout);
-  } else {
-    QMoEAddInplaceScalarKernel<half><<<static_cast<unsigned int>((count + 255) / 256), 256, 0, stream>>>(addend, count, inout);
-  }
-  return cudaGetLastError();
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesF32(
+    const half* contributions, const half* route_bias, const float* scales,
+    float* output, int tile_rows, int hidden_size, int k, cudaStream_t stream) {
+  return LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, stream, nullptr);
 }
 
-cudaError_t LaunchQMoEAddInplace(const __nv_bfloat16* addend, __nv_bfloat16* inout, int64_t count, cudaStream_t stream) {
-  if (count <= 0) return cudaSuccess;
-  if ((count & 7) == 0 && (reinterpret_cast<uintptr_t>(addend) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(inout) & 15u) == 0) {
-    const int64_t v8 = count >> 3;
-    QMoEAddInplaceVec8Kernel<__nv_bfloat16><<<static_cast<unsigned int>((v8 + 255) / 256), 256, 0, stream>>>(addend, v8, inout);
-  } else {
-    QMoEAddInplaceScalarKernel<__nv_bfloat16><<<static_cast<unsigned int>((count + 255) / 256), 256, 0, stream>>>(addend, count, inout);
-  }
-  return cudaGetLastError();
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesF32(
+    const __nv_bfloat16* contributions, const __nv_bfloat16* route_bias, const float* scales,
+    float* output, int tile_rows, int hidden_size, int k, cudaStream_t stream) {
+  return LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, stream, nullptr);
 }
 
 cudaError_t LaunchQMoESharedExpertCombine(
