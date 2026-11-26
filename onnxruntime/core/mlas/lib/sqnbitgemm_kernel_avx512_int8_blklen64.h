@@ -1075,6 +1075,164 @@ Q4Int8GemmR1xC4BlkLen64Avx512(
     }
 }
 
+// Fused M=1 symmetric 4-bit BlkLen=64 AVX-512 VNNI kernel:
+// For symmetric 4-bit weights (QuantBZeroPoint == nullptr, zp == 8),
+// QuantBBlkSum[n, k] == -8.0f * QuantBScale[n, k]. Fusing the zero-point
+// correction directly using the already-loaded QuantBScale avoids reading
+// QuantBBlkSum from memory and eliminates the second GemmFloatKernel pass.
+MLAS_FORCEINLINE void
+Q4Int8GemmM1SymBlkLen64Avx512Vnni(
+    const std::byte* QuantA,
+    const float* QuantAScale,
+    const float* ABlockSum,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    float* C,
+    size_t CountN,
+    size_t BlockCountK,
+    const float* Bias
+)
+{
+    constexpr size_t BlkBitWidth4 = 4;
+    constexpr size_t NCols4 = 4;
+    constexpr size_t BlkLen64 = 64;
+    constexpr size_t BlkDataSizeInBytes = MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen64);
+    constexpr size_t PerAccuBlk2 = 2;
+
+    const size_t multipleCols = CountN & ~size_t(3);
+    const size_t remainingCols = CountN - multipleCols;
+
+    const std::byte* QuantBDataColPtr = QuantBData;
+    const float* QuantBScaleColPtr = QuantBScale;
+    const float* BiasPtr = Bias;
+    float* SumPtr = C;
+
+    const __m128 neg8 = _mm_set1_ps(-8.0f);
+    const __m512i zero = _mm512_setzero_si512();
+
+    for (size_t n = 0; n < multipleCols; n += NCols4) {
+        const std::byte* QuantAPtr = QuantA;
+        const float* QuantAScalePtr = QuantAScale;
+        const float* ABlockSumPtr = ABlockSum;
+        const std::byte* QuantBDataPtr = QuantBDataColPtr;
+        const float* QuantBScalePtr = QuantBScaleColPtr;
+
+        __m512 acc0 = _mm512_setzero_ps();
+        __m512 acc1 = _mm512_setzero_ps();
+        __m512 acc2 = _mm512_setzero_ps();
+        __m512 acc3 = _mm512_setzero_ps();
+        __m256 zp_acc8 = _mm256_setzero_ps();
+
+        size_t k_blks_remaining = BlockCountK;
+        for (; k_blks_remaining >= PerAccuBlk2; k_blks_remaining -= PerAccuBlk2) {
+            const __m512i av0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(QuantAPtr));
+            const __m512i av1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(QuantAPtr + 64));
+
+            const __m256 scale_a_8 = _mm256_castpd_ps(_mm256_broadcast_sd(reinterpret_cast<const double*>(QuantAScalePtr)));
+            const __m512 scale_a_16 = _mm512_broadcast_f32x8(scale_a_8);
+
+            // Accumulate sum_k(QuantBScale[col, k] * ABlockSum[k]) across all 4 columns in one FMA.
+            const __m256 sb_8 = _mm256_loadu_ps(QuantBScalePtr);
+            const __m256 abs_8 = _mm256_castpd_ps(_mm256_broadcast_sd(reinterpret_cast<const double*>(ABlockSumPtr)));
+            zp_acc8 = _mm256_fmadd_ps(sb_8, abs_8, zp_acc8);
+
+            auto accum_col = [&](const std::byte* b_ptr, const float* sb_ptr, __m512& acc) {
+                __m512i bv0, bv1;
+                load_2blk_4b_packed_blklen64(b_ptr, bv0, bv1);
+                const __m256 sb_p = _mm256_castpd_ps(_mm256_broadcast_sd(reinterpret_cast<const double*>(sb_ptr)));
+                const __m512 sb_16 = _mm512_broadcast_f32x8(sb_p);
+                const __m512i dot0 = _mm512_dpbusd_epi32(zero, bv0, av0);
+                const __m512i dot1 = _mm512_dpbusd_epi32(zero, bv1, av1);
+                const __m512i sum_i32 = _mm512_add_epi32(_mm512_unpacklo_epi32(dot0, dot1),
+                                                         _mm512_unpackhi_epi32(dot0, dot1));
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum_i32), _mm512_mul_ps(scale_a_16, sb_16), acc);
+            };
+
+            accum_col(QuantBDataPtr, QuantBScalePtr, acc0);
+            accum_col(QuantBDataPtr + PerAccuBlk2 * BlkDataSizeInBytes, QuantBScalePtr + PerAccuBlk2, acc1);
+            accum_col(QuantBDataPtr + 2 * PerAccuBlk2 * BlkDataSizeInBytes, QuantBScalePtr + 2 * PerAccuBlk2, acc2);
+            accum_col(QuantBDataPtr + 3 * PerAccuBlk2 * BlkDataSizeInBytes, QuantBScalePtr + 3 * PerAccuBlk2, acc3);
+
+            QuantAPtr += BlkLen64 * PerAccuBlk2;
+            QuantAScalePtr += PerAccuBlk2;
+            ABlockSumPtr += PerAccuBlk2;
+            QuantBDataPtr += PerAccuBlk2 * BlkDataSizeInBytes * NCols4;
+            QuantBScalePtr += PerAccuBlk2 * NCols4;
+        }
+
+        __m128 zp_sum4 = _mm_hadd_ps(_mm256_castps256_ps128(zp_acc8), _mm256_extractf128_ps(zp_acc8, 1));
+
+        while (k_blks_remaining-- > 0) {
+            const __m512i av = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(QuantAPtr));
+            zp_sum4 = _mm_fmadd_ps(_mm_loadu_ps(QuantBScalePtr), _mm_broadcast_ss(ABlockSumPtr), zp_sum4);
+
+            accumulate_blklen64_r1c1blk1_avx512<true>(av, QuantBDataPtr, QuantAScalePtr, QuantBScalePtr, acc0);
+            accumulate_blklen64_r1c1blk1_avx512<true>(av, QuantBDataPtr + BlkDataSizeInBytes, QuantAScalePtr, QuantBScalePtr + 1, acc1);
+            accumulate_blklen64_r1c1blk1_avx512<true>(av, QuantBDataPtr + 2 * BlkDataSizeInBytes, QuantAScalePtr, QuantBScalePtr + 2, acc2);
+            accumulate_blklen64_r1c1blk1_avx512<true>(av, QuantBDataPtr + 3 * BlkDataSizeInBytes, QuantAScalePtr, QuantBScalePtr + 3, acc3);
+
+            QuantAPtr += BlkLen64;
+            QuantAScalePtr++;
+            ABlockSumPtr++;
+            QuantBDataPtr += BlkDataSizeInBytes * NCols4;
+            QuantBScalePtr += NCols4;
+        }
+
+        __m128 acc_r0 = FoldAccumulators(acc0, acc1, acc2, acc3);
+        acc_r0 = _mm_fmadd_ps(zp_sum4, neg8, acc_r0);
+        if (BiasPtr != nullptr) {
+            acc_r0 = _mm_add_ps(acc_r0, _mm_loadu_ps(BiasPtr));
+        }
+        _mm_storeu_ps(SumPtr, acc_r0);
+
+        QuantBDataColPtr += NCols4 * BlockCountK * BlkDataSizeInBytes;
+        QuantBScaleColPtr += NCols4 * BlockCountK;
+        BiasPtr += BiasPtr != nullptr ? NCols4 : 0;
+        SumPtr += NCols4;
+    }
+
+    for (size_t n = 0; n < remainingCols; ++n) {
+        const std::byte* QuantAPtr = QuantA;
+        const float* QuantAScalePtr = QuantAScale;
+        const float* ABlockSumPtr = ABlockSum;
+        const std::byte* QuantBDataPtr = QuantBDataColPtr;
+        const float* QuantBScalePtr = QuantBScaleColPtr;
+
+        __m512 acc0 = _mm512_setzero_ps();
+        float zp_sum = 0.0f;
+        size_t k_blks_remaining = BlockCountK;
+        for (; k_blks_remaining >= PerAccuBlk2; k_blks_remaining -= PerAccuBlk2) {
+            const __m512i av0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(QuantAPtr));
+            const __m512i av1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(QuantAPtr + 64));
+            zp_sum += QuantBScalePtr[0] * ABlockSumPtr[0] + QuantBScalePtr[1] * ABlockSumPtr[1];
+            accumulate_blklen64_r1c1blk2_avx512<true>(av0, av1, QuantBDataPtr, QuantAScalePtr, QuantBScalePtr, acc0);
+
+            QuantAPtr += BlkLen64 * PerAccuBlk2;
+            QuantAScalePtr += PerAccuBlk2;
+            ABlockSumPtr += PerAccuBlk2;
+            QuantBDataPtr += PerAccuBlk2 * BlkDataSizeInBytes;
+            QuantBScalePtr += PerAccuBlk2;
+        }
+        while (k_blks_remaining-- > 0) {
+            const __m512i av = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(QuantAPtr));
+            zp_sum += QuantBScalePtr[0] * ABlockSumPtr[0];
+            accumulate_blklen64_r1c1blk1_avx512<true>(av, QuantBDataPtr, QuantAScalePtr, QuantBScalePtr, acc0);
+            QuantAPtr += BlkLen64;
+            QuantAScalePtr++;
+            ABlockSumPtr++;
+            QuantBDataPtr += BlkDataSizeInBytes;
+            QuantBScalePtr++;
+        }
+        float val = hsum_float_16(acc0) - 8.0f * zp_sum;
+        if (BiasPtr != nullptr) {
+            val += *BiasPtr++;
+        }
+        *SumPtr++ = val;
+        QuantBDataColPtr += BlockCountK * BlkDataSizeInBytes;
+        QuantBScaleColPtr += BlockCountK;
+    }
+}
+
 template <bool vnni>
 MLAS_FORCEINLINE void
 Q8Int8GemmR1xC4BlkLen64Avx512(

@@ -866,15 +866,27 @@ bool MatMulNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node&
   }
 }
 
+static bool IsGemmTransB(const Node& node) {
+  if (node.OpType() != "Gemm") {
+    return false;
+  }
+  const auto* trans_b = graph_utils::GetNodeAttribute(node, "transB");
+  return trans_b != nullptr && trans_b->i() != 0;
+}
+
 // Validate that a DQ node has the correct structure for MatMulNBits fusion.
 // Supports three quantization granularities:
-// - Blockwise: axis=0, block_size is a power-of-two in [16, 256], scale/zp rank 2. When
-//   allow_cpu_large_block is set, larger power-of-two blocks are also accepted for 4/8-bit weights.
+// - Blockwise:
+//   * trans_b == false: weight [K, N], axis=0, scale/zp [ceil(K/bs), N]
+//   * trans_b == true:  weight [N, K], axis=1 (or -1), scale/zp [N, ceil(K/bs)]
 // - Per-tensor: scale is scalar (rank 0), no block_size attribute
-// - Per-channel (axis=1): scale is 1D with shape [N], weight is 2D [K,N], no block_size attribute
+// - Per-channel:
+//   * trans_b == false: weight [K, N], axis=1 (or absent), scale/zp [N]
+//   * trans_b == true:  weight [N, K], axis=0 (or -2), scale/zp [N]
 // In all cases: weight type is 2/4/8-bit int, scale type is float or float16,
 // weight/scale/zp are constant initializers.
-static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bool allow_cpu_large_block) {
+static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bool allow_cpu_large_block,
+                                     bool trans_b = false) {
   const auto* weight_arg = dq_node.InputDefs()[0];
   const auto* scale_arg = dq_node.InputDefs()[1];
   const auto* zero_point_arg = dq_node.InputDefs().size() == 3 ? dq_node.InputDefs()[2] : nullptr;
@@ -908,22 +920,31 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bo
     return false;
   }
 
+  const int64_t K = trans_b ? weight_tensor_proto->dims()[1] : weight_tensor_proto->dims()[0];
+  const int64_t N = trans_b ? weight_tensor_proto->dims()[0] : weight_tensor_proto->dims()[1];
+
   const auto& dq_attrs = dq_node.GetAttributes();
   const auto block_size_iter = dq_attrs.find("block_size");
   const bool has_block_size = block_size_iter != dq_attrs.end() && block_size_iter->second.i() > 0;
 
   if (has_block_size) {
-    // --- Blockwise path (existing logic) ---
-    if (const auto a_iter = dq_attrs.find("axis"); a_iter == dq_attrs.end() || a_iter->second.i() != 0) {
-      return false;
+    const auto a_iter = dq_attrs.find("axis");
+    if (trans_b) {
+      // Blockwise along K (axis 1 or -1; DQ default axis is 1).
+      if (a_iter != dq_attrs.end() && a_iter->second.i() != 1 && a_iter->second.i() != -1) {
+        return false;
+      }
+    } else {
+      if (a_iter == dq_attrs.end() || a_iter->second.i() != 0) {
+        return false;
+      }
     }
 
     const auto block_size = block_size_iter->second.i();
     if (!IsValidMatMulNBitsBlockSize(block_size)) {
       const int64_t bits = Is8BitIntType(dt_weight) ? 8 : (Is4BitIntType(dt_weight) ? 4 : 2);
       if (!allow_cpu_large_block || !IsValidCpuLargeMatMulNBitsBlockSize(block_size, bits) ||
-          !MlasQDQBlockwiseShapeIsValid(weight_tensor_proto->dims()[0], weight_tensor_proto->dims()[1], block_size,
-                                        bits, true, true)) {
+          !MlasQDQBlockwiseShapeIsValid(K, N, block_size, bits, true, true)) {
         return false;
       }
     }
@@ -933,8 +954,10 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bo
       return false;
     }
 
-    if ((weight_tensor_proto->dims()[0] + block_size - 1) / block_size != scale_tensor_proto->dims()[0] ||
-        weight_tensor_proto->dims()[1] != scale_tensor_proto->dims()[1] ||
+    const int64_t expected_scale_dim0 = trans_b ? N : (K + block_size - 1) / block_size;
+    const int64_t expected_scale_dim1 = trans_b ? (K + block_size - 1) / block_size : N;
+    if (scale_tensor_proto->dims()[0] != expected_scale_dim0 ||
+        scale_tensor_proto->dims()[1] != expected_scale_dim1 ||
         (zp_tensor_proto && (zp_tensor_proto->dims()[0] != scale_tensor_proto->dims()[0] ||
                              zp_tensor_proto->dims()[1] != scale_tensor_proto->dims()[1]))) {
       return false;
@@ -942,7 +965,6 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bo
   } else {
     // --- Per-tensor or per-channel path ---
     int scale_rank = scale_tensor_proto->dims_size();
-    auto N = weight_tensor_proto->dims()[1];
 
     if (scale_rank == 0) {
       // Per-tensor: scalar scale, optional scalar zp
@@ -950,11 +972,17 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bo
         return false;
       }
     } else if (scale_rank == 1 && scale_tensor_proto->dims()[0] == N) {
-      // Per-channel (axis=1): scale shape [N], axis must be 1
       const auto a_iter = dq_attrs.find("axis");
-      // DQ default axis is 1, so absent axis is OK
-      if (a_iter != dq_attrs.end() && a_iter->second.i() != 1) {
-        return false;
+      if (trans_b) {
+        // Per-channel along N (axis 0 or -2); DQ default axis is 1 so axis must be explicitly 0 or -2.
+        if (a_iter == dq_attrs.end() || (a_iter->second.i() != 0 && a_iter->second.i() != -2)) {
+          return false;
+        }
+      } else {
+        // Per-channel (axis=1): scale shape [N], axis must be 1 (or absent, since DQ default is 1).
+        if (a_iter != dq_attrs.end() && a_iter->second.i() != 1 && a_iter->second.i() != -1) {
+          return false;
+        }
       }
       if (zp_tensor_proto && (zp_tensor_proto->dims_size() != 1 || zp_tensor_proto->dims()[0] != N)) {
         return false;
@@ -969,7 +997,7 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, bo
 }
 
 // Validate Gemm attributes for DQ->MatMulNBits fusion.
-// Gemm must be equivalent to MatMul: alpha=1, transA=0, transB=0.
+// Gemm must be equivalent to MatMul: alpha=1, transA=0, transB in {0, 1}.
 // If bias exists, beta must be 1 and bias shape must be [N].
 // alpha and beta must be exactly 1: MatMulNBits drops them, so any other value, including NaN or a value
 // within rounding distance of 1, would change the result.
@@ -980,9 +1008,7 @@ static bool ValidateGemmForDQMatMulNBits(const Graph& graph, const Node& gemm_no
   if (const auto* trans_a = graph_utils::GetNodeAttribute(gemm_node, "transA");
       trans_a && trans_a->i() != 0)
     return false;
-  if (const auto* trans_b = graph_utils::GetNodeAttribute(gemm_node, "transB");
-      trans_b && trans_b->i() != 0)
-    return false;
+  const bool trans_b = IsGemmTransB(gemm_node);
 
   const auto& inputs = gemm_node.InputDefs();
   if (inputs.size() > 2 && inputs[2] && inputs[2]->Exists()) {
@@ -991,25 +1017,24 @@ static bool ValidateGemmForDQMatMulNBits(const Graph& graph, const Node& gemm_no
         beta_attr && !(beta_attr->f() == 1.0f))
       return false;
 
-    // Bias shape must be [N] where N = weight dim 1. Prefer reading N and
-    // bias length from constant initializers when available, and fall back to
-    // NodeArg::Shape().
+    // Bias shape must be [N] where N = weight dim 0 (transB=1) or dim 1 (transB=0).
     const auto* weight_arg = weight_dq_node.InputDefs()[0];
     const auto* weight_initializer = graph.GetConstantInitializer(weight_arg->Name(), true);
+    const int n_dim_idx = trans_b ? 0 : 1;
     int64_t N = -1;
 
     if (weight_initializer) {
       if (weight_initializer->dims_size() != 2) {
         return false;
       }
-      N = weight_initializer->dims(1);
+      N = weight_initializer->dims(n_dim_idx);
     } else {
       const auto* weight_shape = weight_arg->Shape();
       if (!weight_shape || weight_shape->dim_size() != 2 ||
-          !utils::HasDimValue(weight_shape->dim(1))) {
+          !utils::HasDimValue(weight_shape->dim(n_dim_idx))) {
         return false;
       }
-      N = weight_shape->dim(1).dim_value();
+      N = weight_shape->dim(n_dim_idx).dim_value();
     }
 
     const auto* bias_arg = inputs[2];
@@ -1120,14 +1145,15 @@ bool DQMatMulNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Nod
   }
 
   if (is_gemm) {
-    // Validate Gemm attributes (alpha=1, transA=0, transB=0, beta=1 if bias)
+    // Validate Gemm attributes (alpha=1, transA=0, transB in {0,1}, beta=1 if bias)
     if (!ValidateGemmForDQMatMulNBits(graph, node, *weight_dq)) {
       return false;
     }
   }
 
   return ValidateDQForMatMulNBits(graph, *weight_dq,
-                                  node.GetExecutionProviderType() == kCpuExecutionProvider);
+                                  node.GetExecutionProviderType() == kCpuExecutionProvider,
+                                  is_gemm && IsGemmTransB(node));
 }
 
 // Check if a QDQ node's scale/zero_point shape is scalar or 1D with a compatible size.

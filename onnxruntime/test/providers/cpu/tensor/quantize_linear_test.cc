@@ -4373,5 +4373,133 @@ TEST(QuantizeLinearOp21BlockedTest, Float8_NoZeroPoint_LastAxis) {
 }
 #endif
 }  // namespace blocked_quantization
+
+// Tests exercising AVX-512F / SIMD + multithreaded DequantizeLinear (uint16, int16, Int4x2, UInt4x2)
+// and QuantizeLinear (uint16, int16) across >64 elements, 16-element loops, scalar tails, and odd-width per-axis rows.
+TEST(DequantizeLinearOpTest, LargeSimdAndPerAxisU16S16AndInt4) {
+  // 1. Per-tensor uint16 (> 64 elements with tail: 147 elements)
+  {
+    constexpr int64_t N = 147;
+    std::vector<uint16_t> x(N);
+    std::vector<float> expected(N);
+    const float scale = 0.0125f;
+    const uint16_t zp = 32768;
+    for (int64_t i = 0; i < N; ++i) {
+      x[i] = static_cast<uint16_t>((i * 457) & 0xFFFF);
+      expected[i] = static_cast<float>(static_cast<int32_t>(x[i]) - static_cast<int32_t>(zp)) * scale;
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddInput<uint16_t>("x", {N}, x);
+    test.AddInput<float>("x_scale", {}, {scale});
+    test.AddInput<uint16_t>("x_zero_point", {}, {zp});
+    test.AddOutput<float>("y", {N}, expected);
+    test.Run();
+  }
+
+  // 2. Per-tensor int16 (> 64 elements with tail: 139 elements)
+  {
+    constexpr int64_t N = 139;
+    std::vector<int16_t> x(N);
+    std::vector<float> expected(N);
+    const float scale = 0.025f;
+    const int16_t zp = -123;
+    for (int64_t i = 0; i < N; ++i) {
+      x[i] = static_cast<int16_t>((i * 521) - 32000);
+      expected[i] = static_cast<float>(static_cast<int32_t>(x[i]) - static_cast<int32_t>(zp)) * scale;
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddInput<int16_t>("x", {N}, x);
+    test.AddInput<float>("x_scale", {}, {scale});
+    test.AddInput<int16_t>("x_zero_point", {}, {zp});
+    test.AddOutput<float>("y", {N}, expected);
+    test.Run();
+  }
+
+  // 3. Per-axis Int4x2 (axis=0, 8 rows x 73 cols -> odd col count exercises unaligned nibble start + 64-elem AVX-512 + tail)
+  {
+    constexpr int64_t K = 8, N = 73;
+    constexpr int64_t total = K * N;
+    std::vector<Int4x2> x(Int4x2::CalcNumInt4Pairs(total), Int4x2(0, 0));
+    std::vector<float> scales(K);
+    std::vector<Int4x2> zps(Int4x2::CalcNumInt4Pairs(K), Int4x2(0, 0));
+    std::vector<float> expected(total);
+    for (int64_t k = 0; k < K; ++k) {
+      scales[k] = 0.1f * static_cast<float>(k + 1);
+      int8_t zp_v = static_cast<int8_t>((k % 5) - 2);
+      zps[k >> 1].SetElem(k & 1, zp_v);
+      for (int64_t n = 0; n < N; ++n) {
+        int64_t idx = k * N + n;
+        int8_t v = static_cast<int8_t>(((idx * 7) % 16) - 8);
+        x[idx >> 1].SetElem(idx & 1, v);
+        expected[idx] = static_cast<float>(static_cast<int32_t>(v) - static_cast<int32_t>(zp_v)) * scales[k];
+      }
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddAttribute<int64_t>("axis", 0);
+    test.AddInput<Int4x2>("x", {K, N}, x);
+    test.AddInput<float>("x_scale", {K}, scales);
+    test.AddInput<Int4x2>("x_zero_point", {K}, zps);
+    test.AddOutput<float>("y", {K, N}, expected);
+    test.Run();
+  }
+
+  // 4. Per-tensor UInt4x2 (149 elements -> 64x2 + 16 + 5 tail)
+  {
+    constexpr int64_t N = 149;
+    std::vector<UInt4x2> x(UInt4x2::CalcNumInt4Pairs(N), UInt4x2(0, 0));
+    std::vector<float> expected(N);
+    const float scale = 0.25f;
+    const uint8_t zp_v = 5;
+    for (int64_t i = 0; i < N; ++i) {
+      uint8_t v = static_cast<uint8_t>((i * 5) & 0x0F);
+      x[i >> 1].SetElem(i & 1, v);
+      expected[i] = static_cast<float>(static_cast<int32_t>(v) - static_cast<int32_t>(zp_v)) * scale;
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddInput<UInt4x2>("x", {N}, x);
+    test.AddInput<float>("x_scale", {}, {scale});
+    test.AddInput<UInt4x2>("x_zero_point", {}, {UInt4x2(zp_v, 0)});
+    test.AddOutput<float>("y", {N}, expected);
+    test.Run();
+  }
+
+  // 5. QuantizeLinear uint16 & int16 (> 64 elements with tail: 147 elements, exercises AVX-512F U16/S16 kernels)
+  {
+    constexpr int64_t N = 147;
+    std::vector<float> x(N);
+    std::vector<uint16_t> expected_u16(N);
+    std::vector<int16_t> expected_s16(N);
+    const float scale = 0.01f;
+    const uint16_t zp_u16 = 32768;
+    const int16_t zp_s16 = -500;
+    for (int64_t i = 0; i < N; ++i) {
+      x[i] = static_cast<float>(i - 73) * 1.37f;
+      float q_u = std::nearbyintf(x[i] / scale);
+      q_u = std::min(static_cast<float>(65535 - zp_u16), std::max(static_cast<float>(0 - zp_u16), q_u));
+      expected_u16[i] = static_cast<uint16_t>(static_cast<int32_t>(q_u) + zp_u16);
+
+      float q_s = std::nearbyintf(x[i] / scale);
+      q_s = std::min(static_cast<float>(32767 - zp_s16), std::max(static_cast<float>(-32768 - zp_s16), q_s));
+      expected_s16[i] = static_cast<int16_t>(static_cast<int32_t>(q_s) + zp_s16);
+    }
+    {
+      OpTester test("QuantizeLinear", 21);
+      test.AddInput<float>("x", {N}, x);
+      test.AddInput<float>("y_scale", {}, {scale});
+      test.AddInput<uint16_t>("y_zero_point", {}, {zp_u16});
+      test.AddOutput<uint16_t>("y", {N}, expected_u16);
+      test.Run();
+    }
+    {
+      OpTester test("QuantizeLinear", 21);
+      test.AddInput<float>("x", {N}, x);
+      test.AddInput<float>("y_scale", {}, {scale});
+      test.AddInput<int16_t>("y_zero_point", {}, {zp_s16});
+      test.AddOutput<int16_t>("y", {N}, expected_s16);
+      test.Run();
+    }
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime

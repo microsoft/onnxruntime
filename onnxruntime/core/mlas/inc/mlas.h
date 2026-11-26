@@ -1518,6 +1518,26 @@ MlasDequantizeLinear(
     InputType ZeroPoint
     );
 
+void
+MLASCALL
+MlasDequantizeLinearU4(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint8_t ZeroPoint
+    );
+
+void
+MLASCALL
+MlasDequantizeLinearS4(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int8_t ZeroPoint
+    );
+
 /**
  * @brief Requantize a block of the intermediate buffer to the output buffer,
  *        optionally adding the supplied bias

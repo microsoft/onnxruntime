@@ -79,8 +79,16 @@ int64_t ComputeEffectiveBlockSize(int64_t session_block_size, int64_t K) {
   return 32;
 }
 
+bool IsGemmTransB(const Node& node) {
+  if (node.OpType() != "Gemm") {
+    return false;
+  }
+  const auto* trans_b = graph_utils::GetNodeAttribute(node, "transB");
+  return trans_b != nullptr && trans_b->i() != 0;
+}
+
 // Get the DQ block_size: from the attribute if blockwise, or computed for per-tensor/per-channel.
-int64_t GetEffectiveBlockSize(const Node& dq_node, int64_t block_size_for_non_blockwise) {
+int64_t GetEffectiveBlockSize(const Node& dq_node, int64_t block_size_for_non_blockwise, bool trans_b = false) {
   const auto& dq_attrs = dq_node.GetAttributes();
   const auto bs_iter = dq_attrs.find("block_size");
   if (bs_iter != dq_attrs.end() && bs_iter->second.i() > 0) {
@@ -94,8 +102,9 @@ int64_t GetEffectiveBlockSize(const Node& dq_node, int64_t block_size_for_non_bl
   const auto* weight_arg = dq_node.InputDefs()[0];
   if (weight_arg != nullptr) {
     const auto* shape = weight_arg->Shape();
-    if (shape != nullptr && shape->dim_size() > 0 && shape->dim(0).has_dim_value()) {
-      K = static_cast<int64_t>(shape->dim(0).dim_value());
+    const int k_dim_idx = trans_b ? 1 : 0;
+    if (shape != nullptr && shape->dim_size() > k_dim_idx && shape->dim(k_dim_idx).has_dim_value()) {
+      K = static_cast<int64_t>(shape->dim(k_dim_idx).dim_value());
     }
   }
 
@@ -321,6 +330,192 @@ Status TransposeDQWeightsForMatMulNBits(
   } else {
     const MLFloat16* s_data = expanded_scale.has_value() ? expanded_scale->Data<MLFloat16>() : scale_src.data<MLFloat16>();
     transpose(s_data, result.scale.MutableData<MLFloat16>());
+  }
+
+  result.weight_proto = utils::TensorToTensorProto(result.weight, weight_dst_name, true);
+  result.scale_proto = utils::TensorToTensorProto(result.scale, scale_dst_name, true);
+  if (result.zero_point) {
+    result.zero_point_proto.emplace(utils::TensorToTensorProto(*result.zero_point, zp_dst_name, true));
+  }
+
+  return Status::OK();
+}
+
+// Pack already-transposed [N, K] DQ weight/scale/zp tensors (from Gemm with transB=1)
+// directly into MatMulNBits layout [N, quant_num, blob_bytes] without transposing.
+Status PackTransposedDQWeightsForMatMulNBits(
+    Graph& graph,
+    const Node& dq_node,
+    const std::string& default_zp_name_prefix,
+    concurrency::ThreadPool* intra_op_thread_pool,
+    int64_t effective_block_size,
+    TransposedQuantizedTensors& result) {
+  const auto* weight_arg = dq_node.InputDefs()[0];
+  const auto* scale_arg = dq_node.InputDefs()[1];
+  const auto* zp_arg = dq_node.InputDefs().size() > 2 ? dq_node.InputDefs()[2] : nullptr;
+
+  const ONNX_NAMESPACE::TensorProto* weight_tensor_proto = nullptr;
+  ORT_RETURN_IF_NOT(graph.GetInitializedTensor(weight_arg->Name(), weight_tensor_proto),
+                    "Missing required weight: ", weight_arg->Name(), " for node: ", dq_node.Name());
+  const ONNX_NAMESPACE::TensorProto* scale_tensor_proto = nullptr;
+  ORT_RETURN_IF_NOT(graph.GetInitializedTensor(scale_arg->Name(), scale_tensor_proto),
+                    "Missing required scale: ", scale_arg->Name(), " for node: ", dq_node.Name());
+  const ONNX_NAMESPACE::TensorProto* zp_tensor_proto = nullptr;
+  if (zp_arg) {
+    graph.GetInitializedTensor(zp_arg->Name(), zp_tensor_proto);
+  }
+
+  ORT_RETURN_IF_NOT(weight_tensor_proto->dims_size() == 2,
+                    "Weight tensor for node ", dq_node.Name(), " must be 2D.");
+  const int64_t N = weight_tensor_proto->dims(0);
+  const int64_t K = weight_tensor_proto->dims(1);
+  const int64_t block_size = effective_block_size;
+  const int32_t dt_weight = weight_arg->TypeAsProto()->tensor_type().elem_type();
+  const int64_t bits = DQWeightBits(dt_weight);
+  const bool is_signed = IsDQWeightSigned(dt_weight);
+  ORT_RETURN_IF_NOT(MlasQDQBlockwiseShapeIsValid(K, N, block_size, bits, true, true),
+                    "QDQ blockwise quantization shape exceeds the MLAS int32 index range.");
+
+  const int64_t quant_num = (K + block_size - 1) / block_size;
+  const int64_t blob_bytes = (block_size * bits + 7) / 8;
+  const int64_t dst_row_bytes = quant_num * blob_bytes;
+
+  Initializer weight_src(graph, *weight_tensor_proto, graph.ModelPath());
+  Initializer scale_src(graph, *scale_tensor_proto, graph.ModelPath());
+  auto uint8_type = DataTypeImpl::TensorTypeFromONNXEnum(ONNX_NAMESPACE::TensorProto_DataType_UINT8)->GetElementType();
+  auto scale_type = DataTypeImpl::TensorTypeFromONNXEnum(scale_src.data_type())->GetElementType();
+  auto cpu_allocator = CPUAllocator::DefaultInstance();
+
+  auto get_packed_elem = [bits](const uint8_t* data, int64_t idx) -> uint8_t {
+    if (bits == 8) return data[idx];
+    if (bits == 4) {
+      const uint8_t byte = data[idx / 2];
+      return (idx % 2 == 0) ? (byte & 0x0Fu) : static_cast<uint8_t>(byte >> 4);
+    }
+    const uint8_t byte = data[idx / 4];
+    const int shift = static_cast<int>((idx % 4) * 2);
+    return static_cast<uint8_t>((byte >> shift) & 0x03u);
+  };
+
+  auto set_packed_elem = [bits](uint8_t* data, int64_t idx, uint8_t val) {
+    if (bits == 8) {
+      data[idx] = val;
+      return;
+    }
+    if (bits == 4) {
+      const int64_t byte_idx = idx / 2;
+      if (idx % 2 == 0) {
+        data[byte_idx] = static_cast<uint8_t>((data[byte_idx] & 0xF0u) | (val & 0x0Fu));
+      } else {
+        data[byte_idx] = static_cast<uint8_t>((data[byte_idx] & 0x0Fu) | ((val & 0x0Fu) << 4));
+      }
+      return;
+    }
+    const int64_t byte_idx = idx / 4;
+    const int shift = static_cast<int>((idx % 4) * 2);
+    data[byte_idx] = static_cast<uint8_t>((data[byte_idx] & ~(0x03u << shift)) | ((val & 0x03u) << shift));
+  };
+
+  // 1. Pack weights [N, K] -> [N, quant_num, blob_bytes] (no transpose needed).
+  const uint8_t xor_byte = is_signed ? (bits == 8 ? 0x80u : (bits == 4 ? 0x88u : 0xAAu)) : 0x00u;
+  const uint8_t elem_xor = is_signed ? static_cast<uint8_t>(1u << (bits - 1)) : 0u;
+  auto weight_dst_name = graph.GenerateNodeArgName(weight_arg->Name() + "_packed");
+  result.weight = Tensor(uint8_type, TensorShape{N, quant_num, blob_bytes}, cpu_allocator);
+  uint8_t* dst_w = result.weight.MutableData<uint8_t>();
+  memset(dst_w, xor_byte, result.weight.SizeInBytes());
+
+  const uint8_t* src_w = weight_src.DataAsByteSpan().data();
+  if ((K * bits) % 8 == 0) {
+    const int64_t src_row_bytes = (K * bits) / 8;
+    concurrency::ThreadPool::TryBatchParallelFor(
+        intra_op_thread_pool, static_cast<std::ptrdiff_t>(N),
+        [&](std::ptrdiff_t row) {
+          const uint8_t* s = src_w + static_cast<int64_t>(row) * src_row_bytes;
+          uint8_t* d = dst_w + static_cast<int64_t>(row) * dst_row_bytes;
+          if (xor_byte == 0) {
+            memcpy(d, s, static_cast<size_t>(src_row_bytes));
+          } else {
+            for (int64_t j = 0; j < src_row_bytes; ++j) {
+              d[j] = static_cast<uint8_t>(s[j] ^ xor_byte);
+            }
+          }
+        },
+        0);
+  } else {
+    concurrency::ThreadPool::TryBatchParallelFor(
+        intra_op_thread_pool, static_cast<std::ptrdiff_t>(N),
+        [&](std::ptrdiff_t row) {
+          const int64_t n = static_cast<int64_t>(row);
+          uint8_t* d = dst_w + n * dst_row_bytes;
+          for (int64_t k = 0; k < K; ++k) {
+            const uint8_t v = static_cast<uint8_t>(get_packed_elem(src_w, n * K + k) ^ elem_xor);
+            set_packed_elem(d, k, v);
+          }
+        },
+        0);
+  }
+
+  // 2. Pack scales -> [N * quant_num].
+  auto scale_dst_name = graph.GenerateNodeArgName(scale_arg->Name() + "_packed");
+  result.scale = Tensor(scale_type, TensorShape{N * quant_num}, cpu_allocator);
+  const int scale_rank = scale_tensor_proto->dims_size();
+
+  auto pack_scales = [&](const auto* s_data, auto* d_data) {
+    if (scale_rank == 2) {
+      memcpy(d_data, s_data, static_cast<size_t>(N * quant_num) * sizeof(*d_data));
+    } else if (scale_rank == 0) {
+      std::fill_n(d_data, N * quant_num, s_data[0]);
+    } else {
+      for (int64_t n = 0; n < N; ++n) {
+        std::fill_n(d_data + n * quant_num, quant_num, s_data[n]);
+      }
+    }
+  };
+  if (scale_src.data_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+    pack_scales(scale_src.data<float>(), result.scale.MutableData<float>());
+  } else {
+    pack_scales(scale_src.data<MLFloat16>(), result.scale.MutableData<MLFloat16>());
+  }
+
+  // 3. Pack zero-points -> [N * zp_bytes_per_row], omitting when signed and all-zero (symmetric default).
+  const int64_t zp_bytes_per_row = (quant_num * bits + 7) / 8;
+  const int64_t zp_size = N * zp_bytes_per_row;
+  std::string zp_dst_name;
+  if (zp_tensor_proto) {
+    Initializer zp_src(graph, *zp_tensor_proto, graph.ModelPath());
+    const uint8_t* src_zp = zp_src.DataAsByteSpan().data();
+    const int64_t zp_elem_count = zp_src.size();
+
+    bool omit_signed_zero_zp = false;
+    if (is_signed) {
+      omit_signed_zero_zp = true;
+      for (int64_t i = 0; i < zp_elem_count; ++i) {
+        if (get_packed_elem(src_zp, i) != 0) {
+          omit_signed_zero_zp = false;
+          break;
+        }
+      }
+    }
+
+    if (!omit_signed_zero_zp) {
+      zp_dst_name = graph.GenerateNodeArgName(zp_arg->Name() + "_packed");
+      result.zero_point = Tensor(uint8_type, TensorShape{zp_size}, cpu_allocator);
+      uint8_t* dst_zp = result.zero_point->MutableData<uint8_t>();
+      memset(dst_zp, xor_byte, result.zero_point->SizeInBytes());
+      const int zp_rank = zp_tensor_proto->dims_size();
+      for (int64_t n = 0; n < N; ++n) {
+        uint8_t* d_row = dst_zp + n * zp_bytes_per_row;
+        for (int64_t b = 0; b < quant_num; ++b) {
+          const int64_t src_idx = (zp_rank == 2) ? (n * quant_num + b) : (zp_rank == 0 ? 0 : n);
+          const uint8_t v = static_cast<uint8_t>(get_packed_elem(src_zp, src_idx) ^ elem_xor);
+          set_packed_elem(d_row, b, v);
+        }
+      }
+    }
+  } else if (!is_signed) {
+    zp_dst_name = graph.GenerateNodeArgName(default_zp_name_prefix + "_zero_point_packed");
+    result.zero_point = Tensor(uint8_type, TensorShape{zp_size}, cpu_allocator);
+    memset(result.zero_point->MutableDataRaw(), 0, result.zero_point->SizeInBytes());
   }
 
   result.weight_proto = utils::TensorToTensorProto(result.weight, weight_dst_name, true);
@@ -625,12 +820,16 @@ DQMatMulToMatMulNBitsAction::ExtraAttributes(const RuntimeState& runtime_state) 
   ORT_ENFORCE(weight_shape != nullptr && weight_shape->dim_size() >= 2,
               "Weight shape unavailable for DQ node ", dq_node->Name());
 
-  utils::SetNodeAttribute(utils::MakeAttribute("K", weight_shape->dim(0).dim_value()), extra_attributes);
-  utils::SetNodeAttribute(utils::MakeAttribute("N", weight_shape->dim(1).dim_value()), extra_attributes);
+  const bool trans_b = IsGemmTransB(runtime_state.selected_nodes.Target());
+  const int64_t K = weight_shape->dim(trans_b ? 1 : 0).dim_value();
+  const int64_t N = weight_shape->dim(trans_b ? 0 : 1).dim_value();
+
+  utils::SetNodeAttribute(utils::MakeAttribute("K", K), extra_attributes);
+  utils::SetNodeAttribute(utils::MakeAttribute("N", N), extra_attributes);
   utils::SetNodeAttribute(utils::MakeAttribute("accuracy_level", accuracy_level_), extra_attributes);
   int32_t dt_weight = dq_node->InputDefs()[0]->TypeAsProto()->tensor_type().elem_type();
   utils::SetNodeAttribute(utils::MakeAttribute("bits", DQWeightBits(dt_weight)), extra_attributes);
-  int64_t effective_bs = GetEffectiveBlockSize(*dq_node, block_size_for_non_blockwise_);
+  int64_t effective_bs = GetEffectiveBlockSize(*dq_node, block_size_for_non_blockwise_, trans_b);
   utils::SetNodeAttribute(utils::MakeAttribute("block_size", effective_bs), extra_attributes);
 
   return extra_attributes;
@@ -640,6 +839,7 @@ Status DQMatMulToMatMulNBitsAction::ProcessNewNode(Graph& graph,
                                                    const NodesToOptimize& selected_nodes,
                                                    Node& replacement_node) const {
   const auto* dq_node = selected_nodes.Input(0);
+  const bool trans_b = IsGemmTransB(selected_nodes.Target());
   const int64_t bits = DQWeightBits(dq_node->InputDefs()[0]->TypeAsProto()->tensor_type().elem_type());
   // Only the CPU MatMulNBits kernel executes authored blocks larger than kMatMulNBitsMaxBlockSize.
   const bool allow_cpu_large_block = selected_nodes.Target().GetExecutionProviderType() == kCpuExecutionProvider;
@@ -662,25 +862,31 @@ Status DQMatMulToMatMulNBitsAction::ProcessNewNode(Graph& graph,
                       block_size);
   }
 
-  const int64_t effective_bs = GetEffectiveBlockSize(*dq_node, block_size_for_non_blockwise_);
+  const int64_t effective_bs = GetEffectiveBlockSize(*dq_node, block_size_for_non_blockwise_, trans_b);
   ORT_RETURN_IF_NOT(is_supported_block_size(effective_bs),
                     "Effective block_size must be a power-of-two in [",
                     kMatMulNBitsMinBlockSize, ", ", kMatMulNBitsMaxBlockSize,
                     "] for MatMulNBits fusion. Got: ", effective_bs);
 
   TransposedQuantizedTensors transposed;
-  ORT_RETURN_IF_ERROR(TransposeDQWeightsForMatMulNBits(
-      graph, *dq_node, "fused_DQ_MatMul", intra_op_thread_pool_, effective_bs, transposed));
+  if (trans_b) {
+    ORT_RETURN_IF_ERROR(PackTransposedDQWeightsForMatMulNBits(
+        graph, *dq_node, "fused_DQ_MatMul", intra_op_thread_pool_, effective_bs, transposed));
+  } else {
+    ORT_RETURN_IF_ERROR(TransposeDQWeightsForMatMulNBits(
+        graph, *dq_node, "fused_DQ_MatMul", intra_op_thread_pool_, effective_bs, transposed));
+  }
 
   // Cross-session sharing identity for the generated B weight; computed before it is moved.
   const auto* weight_arg = dq_node->InputDefs()[0];
   const auto* weight_shape = weight_arg->Shape();
   ORT_RETURN_IF_NOT(weight_shape != nullptr && weight_shape->dim_size() >= 2,
                     "Weight shape unavailable for DQ node ", dq_node->Name());
+  const int64_t K = weight_shape->dim(trans_b ? 1 : 0).dim_value();
+  const int64_t N = weight_shape->dim(trans_b ? 0 : 1).dim_value();
   const std::string share_id = ComputeMatMulNBitsSharingId(
       transposed.weight, transposed.scale, transposed.zero_point,
-      weight_shape->dim(1).dim_value(), weight_shape->dim(0).dim_value(),
-      effective_bs, bits, accuracy_level_);
+      N, K, effective_bs, bits, accuracy_level_);
 
   auto& input_defs = replacement_node.MutableInputDefs();
   NodeArg& b_weight_arg =
