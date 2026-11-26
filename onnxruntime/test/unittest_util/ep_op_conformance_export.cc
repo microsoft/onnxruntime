@@ -189,14 +189,21 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
   ORT_ENFORCE(graph.node_size() == 1 && graph.value_info_size() == 0 && graph.sparse_initializer_size() == 0,
               "EP op conformance export supports only a single-node graph");
   const auto& node = graph.node(0);
-  const std::string domain = node.domain() == "ai.onnx" ? "" : node.domain();
+  const std::string& domain = node.domain();
   int64_t opset = -1;
+  int matching_imports = 0;
   for (const auto& import : proto.opset_import()) {
-    if ((import.domain() == "ai.onnx" ? "" : import.domain()) == domain) {
+    if (import.domain() == domain) {
       opset = import.version();
+      ++matching_imports;
     }
   }
-  ORT_ENFORCE(opset > 0, "EP op conformance export requires an opset import for the node domain");
+  ORT_ENFORCE(matching_imports == 1 && opset > 0,
+              "EP op conformance export requires exactly one opset import for the node domain");
+  const std::string id_prefix = (domain.empty() ? std::string("ai.onnx") : domain) + "." + node.op_type() + ".opset" +
+                                std::to_string(opset) + ".";
+  ORT_ENFORCE(ep_op_conformance_export_id_.rfind(id_prefix, 0) == 0, "EP op conformance export requires the case ID '",
+              ep_op_conformance_export_id_, "' to start with '", id_prefix, "'");
   // Graph resolution fills in schema defaults, which the generated model also receives, so only non-default
   // attributes are unrepresentable.
   const auto* schema = ONNX_NAMESPACE::OpSchemaRegistry::Schema(node.op_type(), static_cast<int>(opset), domain);

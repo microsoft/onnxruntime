@@ -274,7 +274,7 @@ TEST_F(EpOpConformanceExportTest, PreservesFloat32ToleranceBits) {
   OpTester tester("Identity", 14);
   tester.AddInput<float>("X", {1}, {actual});
   tester.AddOutput<float>("Y", {1}, {actual}, false, relative, absolute);
-  Configure(tester);
+  Configure(tester, "ai.onnx.Identity.opset14.tolerance_bits");
   ASSERT_NO_THROW(RunOnCpu(tester));
   const auto exported = ReadCase();
   const auto& comparison = exported.at("comparison");
@@ -323,6 +323,13 @@ TEST_F(EpOpConformanceExportTest, RejectsInvalidCaseId) {
   ExpectRejected([&] { RunOnCpu(tester); }, "case ID");
 }
 
+TEST_F(EpOpConformanceExportTest, RejectsCaseIdNotMatchingOperatorAndOpset) {
+  OpTester tester("Mul", 14);
+  authored_.AddTo(tester);
+  Configure(tester, "ai.onnx.Mul.opset13.float32_vector");
+  ExpectRejected([&] { RunOnCpu(tester); }, "to start with 'ai.onnx.Mul.opset14.'");
+}
+
 TEST_F(EpOpConformanceExportTest, RejectsMultipleRuns) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
@@ -360,7 +367,7 @@ TEST_F(EpOpConformanceExportTest, RejectsNonFloat32Initializer) {
   tester.AddInput<float>("data", BaseTester::DimsVariant(authored_.shape), authored_.left);
   tester.AddInput<int64_t>("shape", {1}, authored_.shape, true);
   tester.AddOutput<float>("reshaped", BaseTester::DimsVariant(authored_.shape), authored_.left);
-  Configure(tester);
+  Configure(tester, "ai.onnx.Reshape.opset14.int64_shape");
   ExpectRejected([&] { RunOnCpu(tester); }, "float32 initializers");
 }
 
@@ -369,7 +376,7 @@ TEST_F(EpOpConformanceExportTest, RejectsNonDefaultAttributes) {
   tester.AddAttribute<float>("alpha", 2.0f);
   tester.AddInput<float>("X", {1}, {1.0f});
   tester.AddOutput<float>("Y", {1}, {1.0f});
-  Configure(tester);
+  Configure(tester, "ai.onnx.Elu.opset6.alpha");
   ExpectRejected([&] { RunOnCpu(tester); }, "attributes");
 }
 
@@ -394,7 +401,7 @@ TEST_F(EpOpConformanceExportTest, RejectsMissingOptionalInput) {
   tester.AddOptionalInputEdge<float>();
   tester.AddInput<float>("max", {}, {10.0f});
   tester.AddOutput<float>("output", BaseTester::DimsVariant(authored_.shape), authored_.left);
-  Configure(tester);
+  Configure(tester, "ai.onnx.Clip.opset13.missing_min");
   ExpectRejected([&] { RunOnCpu(tester); }, "missing optional inputs");
 }
 
@@ -421,7 +428,7 @@ TEST_F(EpOpConformanceExportTest, RejectsDifferentOutputTolerances) {
   tester.AddInput<float>("X", {2}, {1.0f, 2.0f});
   tester.AddOutput<float>("Y0", {1}, {1.0f}, false, 0.0f, 1e-5f);
   tester.AddOutput<float>("Y1", {1}, {2.0f}, false, 0.0f, 1e-3f);
-  Configure(tester);
+  Configure(tester, "ai.onnx.Split.opset13.mixed_tolerances");
   ExpectRejected([&] { RunOnCpu(tester); }, "different tolerances per output");
 }
 
@@ -430,7 +437,7 @@ TEST_F(EpOpConformanceExportTest, RejectsNonFiniteValues) {
   OpTester tester("Identity", 14);
   tester.AddInput<float>("X", {1}, {infinity});
   tester.AddOutput<float>("Y", {1}, {infinity});
-  Configure(tester);
+  Configure(tester, "ai.onnx.Identity.opset14.infinity");
   ExpectRejected([&] { RunOnCpu(tester); }, "NaN or infinity");
 }
 
@@ -439,7 +446,7 @@ TEST_F(EpOpConformanceExportTest, RejectsTensorsAboveInlineLimit) {
   OpTester tester("Identity", 14);
   tester.AddInput<float>("X", {1025}, values);
   tester.AddOutput<float>("Y", {1025}, values);
-  Configure(tester);
+  Configure(tester, "ai.onnx.Identity.opset14.large");
   ExpectRejected([&] { RunOnCpu(tester); }, "at most 1024 elements");
 }
 

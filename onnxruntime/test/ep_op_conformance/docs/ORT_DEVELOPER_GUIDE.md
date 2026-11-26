@@ -117,6 +117,8 @@ Export accepts a test only when its model is exactly what the generator rebuilds
 - One comparison policy shared by all outputs. Tolerances left to `OpTester` defaults are written as the inference
   defaults (`atol` 1e-5, `rtol` 1e-4); export from `ENABLE_TRAINING` builds is rejected.
 - One run with the standard verifier and baseline session, run, and resolve options.
+- A case ID starting with `<domain>.<operator>.opset<version>.` for the exported node and opset. `OpTester` defaults
+  to ONNX opset 7 when a test does not pass one, so check the reported prefix.
 
 Anything else is rejected instead of being dropped or approximated: custom verifiers, expected failures, disabled or
 sorted verification, repeated runs, custom registries or options, and unsupported graph or value forms. Format
