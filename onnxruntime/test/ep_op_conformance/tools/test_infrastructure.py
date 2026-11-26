@@ -15,6 +15,7 @@ from create_cases_from_json import (
     generate,
     validate_fields,
 )
+from onnx import numpy_helper
 from package_cases import verify
 from package_source_kit import create as create_source_kit
 
@@ -342,6 +343,30 @@ class GenerationTest(unittest.TestCase):
         command = [sys.executable, "-B", str(script), "--definitions", str(directory), str(extra)]
         subprocess.run([*command, "--output", str(self.destination)], check=True, capture_output=True)
         self.assertEqual(len(list(self.destination.glob("*/case.json"))), len(cases))
+
+    def test_exporter_golden_definition_generates_exact_float32_values(self):
+        # The C++ exporter test checks that it writes this same file.
+        golden = ROOT.parent / "testdata/ep_op_conformance/exporter_golden.json"
+        generate(golden, self.destination)
+        case = self.destination / "case-ai.onnx.Mul.opset14.exporter_golden"
+        manifest = json.loads((case / "case.json").read_text())
+        self.assertEqual(
+            manifest["source"],
+            {
+                "definition": "exporter_golden.json",
+                "migrated_from": {"suite": "EpOpConformanceExportTest", "test": "MatchesGoldenDefinition"},
+            },
+        )
+        expected = [0x80000000, 0x15AE43FD, 0x3FC00000, 0xC0000000]
+
+        def bits(tensor):
+            return numpy_helper.to_array(tensor).astype("<f4").view("<u4").ravel().tolist()
+
+        for relative in (*manifest["datasets"][0]["inputs"], *manifest["datasets"][0]["outputs"]):
+            self.assertEqual(bits(onnx.load_tensor(str(case / relative))), expected)
+        model = onnx.load(case / "model.onnx")
+        self.assertEqual([initializer.name for initializer in model.graph.initializer], ["B"])
+        self.assertEqual(bits(model.graph.initializer[0]), [0x3F800000, 0x3F800000])
 
 
 class SourceKitTest(unittest.TestCase):

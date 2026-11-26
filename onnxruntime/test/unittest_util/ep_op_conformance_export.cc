@@ -18,67 +18,140 @@ void BaseTester::ExportEpOpConformanceCase(const Model&, const std::unordered_ma
 #else
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <iostream>
+#include <optional>
+#include <regex>
 #include <set>
 
 #include "gtest/gtest.h"
-#include "core/common/safeint.h"
-#include "test/ep_op_conformance/runner/case_io.h"
+#include "nlohmann/json.hpp"
 
 namespace onnxruntime::test {
 namespace {
 
-void ValidateInlineTensor(const ONNX_NAMESPACE::TensorProto& tensor) {
-  ORT_ENFORCE(tensor.data_type() == ONNX_NAMESPACE::TensorProto::FLOAT && !tensor.has_segment() &&
-                  tensor.data_location() != ONNX_NAMESPACE::TensorProto::EXTERNAL && tensor.external_data_size() == 0,
-              "EP op conformance export requires inline dense float32 tensors");
-  SafeInt<size_t> count = 1;
-  for (const auto dimension : tensor.dims()) {
-    ORT_ENFORCE(dimension >= 0, "EP op conformance export requires concrete tensor dimensions");
-    count *= static_cast<size_t>(dimension);
-  }
-  if (tensor.has_raw_data()) {
-    const uint16_t endian_check = 1;
-    ORT_ENFORCE(*reinterpret_cast<const unsigned char*>(&endian_check) == 1,
-                "EP op conformance export requires little-endian raw tensor data");
-    ORT_ENFORCE(tensor.float_data_size() == 0 && tensor.raw_data().size() == count * sizeof(float),
-                "EP op conformance export found invalid raw tensor data");
-  } else {
-    ORT_ENFORCE(static_cast<size_t>(tensor.float_data_size()) == static_cast<size_t>(count),
-                "EP op conformance export found invalid tensor data");
-  }
+// Authoring JSON keeps values inline for review; larger tensors need a reference format first.
+constexpr int64_t kMaxInlineElements = 1024;
+constexpr float kDefaultAbsoluteTolerance = 1e-5f;
+constexpr float kDefaultRelativeTolerance = 1e-4f;
+
+std::string Quote(const std::string& text) { return nlohmann::json(text).dump(); }
+
+uint32_t Bits(float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
 }
 
-ONNX_NAMESPACE::TensorProto ExportTensor(const std::string& name, const OrtValue& value) {
+// The generator parses numbers as doubles before converting to float32, so the shortest float32 text is used only
+// when that double path recovers the same bits; 9 significant digits always do.
+std::string FormatFloat(float value) {
+  ORT_ENFORCE(std::isfinite(value), "EP op conformance export does not support NaN or infinity values");
+  if (value == 0.0f) {
+    return std::signbit(value) ? "-0.0" : "0.0";
+  }
+  std::array<char, 32> buffer{};
+  auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size() - 1, value);
+  ORT_ENFORCE(result.ec == std::errc{}, "EP op conformance export failed to format a float32 value");
+  *result.ptr = '\0';
+  if (Bits(static_cast<float>(std::strtod(buffer.data(), nullptr))) != Bits(value)) {
+    result = std::to_chars(buffer.data(), buffer.data() + buffer.size() - 1, value, std::chars_format::general, 9);
+    ORT_ENFORCE(result.ec == std::errc{}, "EP op conformance export failed to format a float32 value");
+  }
+  return std::string(buffer.data(), result.ptr);
+}
+
+template <typename Container, typename Format>
+std::string JoinArray(const Container& values, Format format) {
+  std::string text = "[";
+  for (size_t index = 0; index < values.size(); ++index) {
+    text += (index == 0 ? "" : ", ") + format(values[index]);
+  }
+  return text + "]";
+}
+
+std::string FormatTensor(const std::string& name, const OrtValue& value, bool initializer) {
   ORT_ENFORCE(!name.empty() && value.IsAllocated() && value.IsTensor(),
-              "EP op conformance export requires named, allocated tensors; missing optional values are unsupported");
+              "EP op conformance export requires named, allocated tensors");
   const auto& tensor = value.Get<Tensor>();
   ORT_ENFORCE(tensor.IsDataType<float>() && tensor.Location().device.Type() == OrtDevice::CPU,
               "EP op conformance export requires CPU-authored float32 tensors");
-  ONNX_NAMESPACE::TensorProto result;
-  result.set_name(name);
-  result.set_data_type(ONNX_NAMESPACE::TensorProto::FLOAT);
-  for (const auto dimension : tensor.Shape().GetDims()) {
-    result.add_dims(dimension);
+  const auto count = tensor.Shape().Size();
+  ORT_ENFORCE(count <= kMaxInlineElements, "EP op conformance export supports at most ", kMaxInlineElements,
+              " elements per tensor; tensor '", name, "' has ", count);
+  const auto dims = tensor.Shape().GetDims();
+  const gsl::span<const float> values(tensor.Data<float>(), static_cast<size_t>(count));
+  std::string text = "{\"name\": " + Quote(name) +
+                     ", \"shape\": " + JoinArray(dims, [](int64_t dim) { return std::to_string(dim); }) +
+                     ", \"values\": " + JoinArray(values, FormatFloat);
+  if (initializer) {
+    text += ", \"initializer\": true";
   }
-  const auto* values = tensor.Data<float>();
-  for (int64_t index = 0; index < tensor.Shape().Size(); ++index) {
-    result.add_float_data(values[index]);
-  }
-  ValidateInlineTensor(result);
-  return result;
+  return text + "}";
 }
 
-std::string Serialize(const google::protobuf::MessageLite& message) {
-  std::string bytes;
-  ORT_ENFORCE(message.SerializeToString(&bytes), "EP op conformance export serialization failed");
-  return bytes;
+void CheckDeclaredTensor(const ONNX_NAMESPACE::ValueInfoProto& declared, const OrtValue& value) {
+  const auto& type = declared.type();
+  ORT_ENFORCE(type.has_tensor_type() && type.tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto::FLOAT &&
+                  type.tensor_type().has_shape(),
+              "EP op conformance export requires declared float32 tensor shapes for '", declared.name(), "'");
+  const auto dims = value.Get<Tensor>().Shape().GetDims();
+  const auto& shape = type.tensor_type().shape();
+  ORT_ENFORCE(static_cast<size_t>(shape.dim_size()) == dims.size(),
+              "EP op conformance export found a declared rank mismatch for '", declared.name(), "'");
+  for (int index = 0; index < shape.dim_size(); ++index) {
+    ORT_ENFORCE(shape.dim(index).has_dim_value() && shape.dim(index).dim_value() == dims[index],
+                "EP op conformance export requires concrete declared dimensions matching the data for '",
+                declared.name(), "'; symbolic or unknown dimensions are not supported");
+  }
+}
+
+void WriteNewFile(const std::filesystem::path& path, const std::string& contents) {
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
+  // "x" fails if the file exists, so an existing definition is never overwritten.
+#ifdef _WIN32
+  FILE* file = nullptr;
+  if (_wfopen_s(&file, path.c_str(), L"wbx") != 0) {
+    file = nullptr;
+  }
+#else
+  FILE* file = std::fopen(path.c_str(), "wbx");
+#endif
+  ORT_ENFORCE(file != nullptr, "EP op conformance export could not create '", path.string(),
+              "'; it may already exist");
+  const bool written = std::fwrite(contents.data(), 1, contents.size(), file) == contents.size();
+  const bool closed = std::fclose(file) == 0;
+  if (!written || !closed) {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    ORT_THROW("EP op conformance export failed to write '", path.string(), "'");
+  }
+}
+
+bool IsTrainingBuild() {
+#if defined(ENABLE_TRAINING)
+  return true;
+#else
+  return false;
+#endif
 }
 
 }  // namespace
 
 void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unordered_map<std::string, OrtValue>& feeds) {
+  ORT_ENFORCE(!IsTrainingBuild(),
+              "EP op conformance export requires a non-training build; training builds use looser default tolerances");
+  static const std::regex kCaseId(R"((?:[A-Za-z0-9_-]+\.)+[A-Za-z0-9_]+\.opset[1-9][0-9]*\.[A-Za-z0-9_]+)");
+  ORT_ENFORCE(std::regex_match(ep_op_conformance_export_id_, kCaseId),
+              "EP op conformance export requires a case ID of the form <domain>.<operator>.opset<version>.<variant>");
   ORT_ENFORCE(num_run_calls_ == 1, "EP op conformance export requires exactly one run per dataset");
   ORT_ENFORCE(verify_output_ && !custom_output_verifier_,
               "EP op conformance export requires the standard output verifier");
@@ -107,147 +180,142 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
                   !options.ep_context_data_read_func && test_allow_released_onnx_opset_only_,
               "EP op conformance export requires baseline session semantics");
 
-  auto proto = model.ToProto();
+  // Allowlist: the model must be exactly what the generator rebuilds from the emitted JSON. Names, doc strings,
+  // the IR version, and opset imports for other domains are normalized by the generator and are not compared.
+  const auto proto = model.ToProto();
   ORT_ENFORCE(proto.has_graph() && proto.functions_size() == 0 && proto.training_info_size() == 0,
               "EP op conformance export does not support functions or training graphs");
-  auto& graph = *proto.mutable_graph();
-  ORT_ENFORCE(graph.sparse_initializer_size() == 0 && graph.node_size() > 0,
-              "EP op conformance export requires a nonempty dense graph");
+  const auto& graph = proto.graph();
+  ORT_ENFORCE(graph.node_size() == 1 && graph.value_info_size() == 0 && graph.sparse_initializer_size() == 0,
+              "EP op conformance export supports only a single-node graph");
+  const auto& node = graph.node(0);
+  const std::string domain = node.domain() == "ai.onnx" ? "" : node.domain();
+  int64_t opset = -1;
+  for (const auto& import : proto.opset_import()) {
+    if ((import.domain() == "ai.onnx" ? "" : import.domain()) == domain) {
+      opset = import.version();
+    }
+  }
+  ORT_ENFORCE(opset > 0, "EP op conformance export requires an opset import for the node domain");
+  // Graph resolution fills in schema defaults, which the generated model also receives, so only non-default
+  // attributes are unrepresentable.
+  const auto* schema = ONNX_NAMESPACE::OpSchemaRegistry::Schema(node.op_type(), static_cast<int>(opset), domain);
+  for (const auto& attribute : node.attribute()) {
+    bool is_default = false;
+    if (schema != nullptr) {
+      const auto entry = schema->attributes().find(attribute.name());
+      is_default = entry != schema->attributes().end() && entry->second.default_value.has_type() &&
+                   entry->second.default_value.SerializeAsString() == attribute.SerializeAsString();
+    }
+    ORT_ENFORCE(is_default, "EP op conformance export does not support node attributes yet; '", attribute.name(),
+                "' differs from the schema default");
+  }
 
+  std::set<size_t> initializer_indexes(initializer_indexes_.begin(), initializer_indexes_.end());
+  ORT_ENFORCE(static_cast<size_t>(node.input_size()) == input_data_.size(),
+              "EP op conformance export requires node inputs to match the authored inputs");
+  std::vector<std::string> feed_names;
   std::set<std::string> initializer_names;
+  for (size_t index = 0; index < input_data_.size(); ++index) {
+    const auto& name = input_data_[index].def.Name();
+    ORT_ENFORCE(input_data_[index].def.Exists() && !name.empty() && node.input(static_cast<int>(index)) == name,
+                "EP op conformance export requires node inputs to match the authored inputs in order; "
+                "missing optional inputs are not supported");
+    if (initializer_indexes.count(index)) {
+      initializer_names.insert(name);
+    } else {
+      feed_names.push_back(name);
+    }
+  }
+  std::set<std::string> graph_initializers;
   for (const auto& initializer : graph.initializer()) {
-    ValidateInlineTensor(initializer);
-    ORT_ENFORCE(!initializer.name().empty() && initializer_names.insert(initializer.name()).second,
-                "EP op conformance export requires unique named initializers");
+    ORT_ENFORCE(initializer.data_type() == ONNX_NAMESPACE::TensorProto::FLOAT,
+                "EP op conformance export requires float32 initializers");
+    graph_initializers.insert(initializer.name());
   }
-
-  std::set<std::string> node_names;
-  for (const auto& node : graph.node()) {
-    if (!node.name().empty()) {
-      ORT_ENFORCE(node_names.insert(node.name()).second, "EP op conformance export requires unique node names");
-    }
+  ORT_ENFORCE(graph_initializers == initializer_names && graph.initializer_size() == static_cast<int>(
+                                                                                         initializer_names.size()),
+              "EP op conformance export requires initializers to be exactly the authored initializer inputs");
+  ORT_ENFORCE(static_cast<size_t>(graph.input_size()) == feed_names.size() && feeds.size() == feed_names.size(),
+              "EP op conformance export requires graph inputs to be exactly the authored non-initializer inputs");
+  for (size_t index = 0; index < feed_names.size(); ++index) {
+    const auto& declared = graph.input(static_cast<int>(index));
+    ORT_ENFORCE(declared.name() == feed_names[index] && feeds.count(feed_names[index]) == 1,
+                "EP op conformance export requires graph inputs in authored order; initializers must not be inputs");
   }
-
-  auto required_nodes = ep_op_conformance::Json::array();
-  size_t node_index = 0;
-  for (auto& node : *graph.mutable_node()) {
-    if (node.name().empty()) {
-      std::string name;
-      do {
-        name = "conformance_node_" + std::to_string(node_index++);
-      } while (!node_names.insert(name).second);
-      node.set_name(name);
-    }
-    required_nodes.push_back(node.name());
-    for (const auto& attribute : node.attribute()) {
-      ORT_ENFORCE(attribute.type() != ONNX_NAMESPACE::AttributeProto::GRAPH &&
-                      attribute.type() != ONNX_NAMESPACE::AttributeProto::GRAPHS &&
-                      !attribute.has_g() && attribute.graphs_size() == 0 &&
-                      !attribute.has_sparse_tensor() && attribute.sparse_tensors_size() == 0,
-                  "EP op conformance export does not support nested graphs or sparse attributes");
-      if (attribute.has_t()) {
-        ValidateInlineTensor(attribute.t());
-      }
-
-      for (const auto& tensor : attribute.tensors()) {
-        ValidateInlineTensor(tensor);
-      }
-    }
-  }
-
-  std::vector<std::pair<std::string, std::string> > files;
-  auto input_files = ep_op_conformance::Json::array();
-  auto output_files = ep_op_conformance::Json::array();
-  auto comparisons = ep_op_conformance::Json::object();
-  std::set<std::string> input_names;
   for (const auto& input : input_data_) {
-    ORT_ENFORCE(input.def.Exists() && input.def.TypeAsProto() && input.def.TypeAsProto()->has_tensor_type(),
-                "EP op conformance export does not support missing or optional inputs");
-    ExportTensor(input.def.Name(), input.data);
-    ORT_ENFORCE(input_names.insert(input.def.Name()).second, "EP op conformance export requires unique input names");
-  }
-  std::set<std::string> graph_inputs;
-  for (const auto& input : graph.input()) {
-    ORT_ENFORCE(input.type().has_tensor_type() &&
-                    input.type().tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto::FLOAT,
-                "EP op conformance export requires float32 graph inputs");
-    if (initializer_names.count(input.name())) {
-      continue;
+    if (!initializer_names.count(input.def.Name())) {
+      for (const auto& declared : graph.input()) {
+        if (declared.name() == input.def.Name()) {
+          CheckDeclaredTensor(declared, input.data);
+        }
+      }
     }
-
-    ORT_ENFORCE(feeds.count(input.name()) == 1, "EP op conformance export is missing a required input");
-    graph_inputs.insert(input.name());
-    const auto path = "input_" + std::to_string(input_files.size()) + ".pb";
-    files.emplace_back(path, Serialize(ExportTensor(input.name(), feeds.at(input.name()))));
-    input_files.push_back(path);
   }
 
-  ORT_ENFORCE(graph_inputs.size() == feeds.size(), "EP op conformance export found unexpected feeds");
-  std::set<std::string> output_names;
-  for (const auto& output : output_data_) {
-    ORT_ENFORCE(output.def.Exists() && output.def.TypeAsProto() && output.def.TypeAsProto()->has_tensor_type() &&
-                    !output.validation_params.sort_output,
-                "EP op conformance export does not support missing, optional, or sorted outputs");
+  ORT_ENFORCE(!output_data_.empty() && static_cast<size_t>(node.output_size()) == output_data_.size() &&
+                  static_cast<size_t>(graph.output_size()) == output_data_.size(),
+              "EP op conformance export requires authored expected data for every node and graph output");
+  std::optional<std::pair<float, float> > tolerance;
+  for (size_t index = 0; index < output_data_.size(); ++index) {
+    const auto& output = output_data_[index];
     const auto& name = output.def.Name();
-    ORT_ENFORCE(output_names.insert(name).second, "EP op conformance export requires unique output names");
-    const auto path = "output_" + std::to_string(output_files.size()) + ".pb";
-    files.emplace_back(path, Serialize(ExportTensor(name, output.data)));
-    output_files.push_back(path);
-#if defined(ENABLE_TRAINING)
-    constexpr float default_absolute = 1e-3f;
-#else
-    constexpr float default_absolute = 1e-5f;
-#endif
-    const ep_op_conformance::Comparison policy{output.validation_params.absolute_error.value_or(default_absolute),
-                                               output.validation_params.relative_error.value_or(1e-4f), true};
-    ep_op_conformance::ValidateComparison(policy);
-    comparisons[name] = {{"atol", policy.absolute}, {"rtol", policy.relative}, {"nan_equal", policy.nan_equal}};
+    ORT_ENFORCE(output.def.Exists() && !name.empty() && node.output(static_cast<int>(index)) == name &&
+                    graph.output(static_cast<int>(index)).name() == name,
+                "EP op conformance export requires node and graph outputs to match the authored outputs in order");
+    ORT_ENFORCE(!output.validation_params.sort_output, "EP op conformance export does not support sorted outputs");
+    CheckDeclaredTensor(graph.output(static_cast<int>(index)), output.data);
+    const std::pair<float, float> policy{output.validation_params.absolute_error.value_or(kDefaultAbsoluteTolerance),
+                                         output.validation_params.relative_error.value_or(kDefaultRelativeTolerance)};
+    ORT_ENFORCE(std::isfinite(policy.first) && std::isfinite(policy.second) && policy.first >= 0 &&
+                    policy.second >= 0,
+                "EP op conformance export requires finite nonnegative tolerances");
+    ORT_ENFORCE(!tolerance || *tolerance == policy,
+                "EP op conformance export does not support different tolerances per output yet");
+    tolerance = policy;
   }
-  ORT_ENFORCE(!output_names.empty() && output_names.size() == static_cast<size_t>(graph.output_size()),
-              "EP op conformance export requires authored expected data for every graph output");
-  for (const auto& output : graph.output()) {
-    ORT_ENFORCE(output_names.count(output.name()) && output.type().has_tensor_type() &&
-                    output.type().tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto::FLOAT,
-                "EP op conformance export is missing a float32 output target");
-  }
-
-  ep_op_conformance::ValidateModel(proto);
 
   const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
   ORT_ENFORCE(test_info != nullptr, "EP op conformance export requires Google Test provenance");
-  std::string source_file = test_info->file();
-  std::replace(source_file.begin(), source_file.end(), '\\', '/');
-  const auto test_root = source_file.find("onnxruntime/test/");
-  source_file = test_root == std::string::npos ? std::filesystem::path(source_file).filename().generic_string()
-                                               : source_file.substr(test_root);
-  ep_op_conformance::Json manifest;
-  manifest["schema_version"] = 1;
-  manifest["id"] = ep_op_conformance_export_id_;
-  manifest["model"] = "model.onnx";
-  manifest["required_nodes"] = required_nodes;
-  manifest["datasets"] = ep_op_conformance::Json::array({{{"inputs", input_files}, {"outputs", output_files}}});
-  manifest["comparison"] = comparisons;
-  manifest["source"] = {{"suite", test_info->test_suite_name()}, {"test", test_info->name()}, {"file", source_file}, {"line", test_info->line()}};
-  files.emplace_back("model.onnx", Serialize(proto));
-  files.emplace_back("case.json", manifest.dump(2));
 
-  const std::filesystem::path directory(ep_op_conformance_export_directory_);
-  ORT_ENFORCE(!std::filesystem::exists(directory), "EP op conformance export directory already exists");
-  if (!directory.parent_path().empty()) {
-    std::filesystem::create_directories(directory.parent_path());
+  std::string inputs;
+  for (size_t index = 0; index < input_data_.size(); ++index) {
+    inputs += std::string(index == 0 ? "" : ",\n") + "        " +
+              FormatTensor(input_data_[index].def.Name(), input_data_[index].data, initializer_indexes.count(index));
+  }
+  std::string outputs;
+  for (size_t index = 0; index < output_data_.size(); ++index) {
+    outputs += std::string(index == 0 ? "" : ",\n") + "        " +
+               FormatTensor(output_data_[index].def.Name(), output_data_[index].data, false);
+  }
+  std::string document = "{\n  \"cases\": [\n    {\n      \"id\": " + Quote(ep_op_conformance_export_id_) + ",\n";
+  if (!domain.empty()) {
+    document += "      \"domain\": " + Quote(domain) + ",\n";
+  }
+  document += "      \"operator\": " + Quote(node.op_type()) + ",\n" +
+              "      \"opset\": " + std::to_string(opset) + ",\n" +
+              "      \"inputs\": [\n" + inputs + "\n      ],\n" +
+              "      \"outputs\": [\n" + outputs + "\n      ],\n" +
+              "      \"comparison\": {\"atol\": " + FormatFloat(tolerance->first) +
+              ", \"rtol\": " + FormatFloat(tolerance->second) + ", \"nan_equal\": true},\n" +
+              "      \"migrated_from\": {\"suite\": " + Quote(test_info->test_suite_name()) +
+              ", \"test\": " + Quote(test_info->name()) + "}\n    }\n  ]\n}\n";
+
+  // Applicability belongs in EP profiles, so provider restrictions are reported for the migration audit.
+  std::vector<std::string> excluded(ctx_.excluded_provider_types.begin(), ctx_.excluded_provider_types.end());
+  std::sort(excluded.begin(), excluded.end());
+  if (!excluded.empty()) {
+    std::cerr << "EP op conformance export: " << ep_op_conformance_export_id_ << " excludes providers:";
+    for (const auto& provider : excluded) std::cerr << ' ' << provider;
+    std::cerr << '\n';
+  }
+  if (ctx_.run_with_specified_eps) {
+    std::cerr << "EP op conformance export: " << ep_op_conformance_export_id_ << " runs only on providers:";
+    for (const auto& provider : ctx_.execution_providers) std::cerr << ' ' << provider->Type();
+    std::cerr << '\n';
   }
 
-  ORT_ENFORCE(std::filesystem::create_directory(directory), "EP op conformance export directory already exists");
-  ORT_TRY {
-    for (const auto& file : files) {
-      ep_op_conformance::WriteFile(directory / file.first, file.second);
-    }
-  }
-  ORT_CATCH(...) {
-    std::error_code ignored;
-    std::filesystem::remove_all(directory, ignored);
-    ORT_RETHROW;
-  }
+  WriteNewFile(ep_op_conformance_export_path_, document);
 }
 
 }  // namespace onnxruntime::test

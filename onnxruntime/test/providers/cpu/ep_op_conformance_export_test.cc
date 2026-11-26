@@ -1,18 +1,25 @@
-#include <algorithm>
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
 #include <atomic>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <random>
+#include <sstream>
 
 #include "gtest/gtest.h"
-#include "core/platform/env.h"
-#include "test/ep_op_conformance/runner/case_io.h"
+#include "nlohmann/json.hpp"
 #include "test/unittest_util/op_tester.h"
 #include "test/util/include/default_providers.h"
 
 namespace onnxruntime::test {
 namespace {
+
+using Json = nlohmann::json;
 
 constexpr const char* kMulId = "ai.onnx.Mul.opset14.float32_vector";
 
@@ -32,10 +39,40 @@ struct MulCase {
   }
 };
 
-void RunOnCpu(OpTester& tester) {
+void RunOnCpu(OpTester& tester, const std::unordered_set<std::string>& excluded = {}) {
   std::vector<std::unique_ptr<IExecutionProvider>> providers;
   providers.push_back(DefaultCpuExecutionProvider());
-  tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", excluded, nullptr, &providers);
+}
+
+uint32_t Bits(float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
+// Mirrors the generator, which parses JSON numbers as doubles and converts them to float32.
+std::vector<uint32_t> Float32Bits(const Json& values) {
+  std::vector<uint32_t> bits;
+  for (const auto& value : values) {
+    bits.push_back(Bits(static_cast<float>(value.get<double>())));
+  }
+  return bits;
+}
+
+std::vector<uint32_t> Float32Bits(const std::vector<float>& values) {
+  std::vector<uint32_t> bits;
+  for (const auto value : values) {
+    bits.push_back(Bits(value));
+  }
+  return bits;
+}
+
+std::string ReadText(const std::filesystem::path& path) {
+  std::ifstream stream(path, std::ios::binary);
+  std::ostringstream text;
+  text << stream.rdbuf();
+  return text.str();
 }
 
 class MissingTargetTester : public OpTester {
@@ -82,11 +119,30 @@ class EpOpConformanceExportTest : public ::testing::Test {
     EXPECT_FALSE(error) << error.message();
   }
 
-  std::filesystem::path CaseDirectory() const { return root_ / (std::string("case-") + kMulId); }
+  std::filesystem::path Output() const { return root_ / "definitions" / "exported.json"; }
 
-  void ExpectNoExport() const {
-    EXPECT_FALSE(std::filesystem::exists(CaseDirectory() / "case.json"));
-    EXPECT_FALSE(std::filesystem::exists(CaseDirectory()));
+  void Configure(OpTester& tester, const char* id = kMulId) const {
+    tester.ConfigEpOpConformanceExport(Output().string(), id);
+  }
+
+  Json ReadCase() const {
+    const auto document = Json::parse(ReadText(Output()));
+    EXPECT_EQ(document.size(), 1U);
+    EXPECT_EQ(document.at("cases").size(), 1U);
+    return document.at("cases").at(0);
+  }
+
+  void ExpectNoExport() const { EXPECT_FALSE(std::filesystem::exists(Output())); }
+
+  template <typename Run>
+  void ExpectRejected(Run run, const std::string& reason) const {
+    try {
+      run();
+      ADD_FAILURE() << "Export was not rejected; expected: " << reason;
+    } catch (const std::exception& error) {
+      EXPECT_NE(std::string(error.what()).find(reason), std::string::npos) << error.what();
+    }
+    ExpectNoExport();
   }
 
   std::filesystem::path root_;
@@ -113,11 +169,9 @@ TEST_F(EpOpConformanceExportTest, ExplicitOptionsWithoutExport) {
 }
 
 TEST_F(EpOpConformanceExportTest, MulFloat32Vector) {
-  const auto configured_root = Env::Default().GetEnvironmentVar("ORT_EP_OP_CONFORMANCE_EXPORT_DIR");
-  const auto directory = configured_root.empty() ? CaseDirectory() : std::filesystem::path(configured_root) / (std::string("case-") + kMulId);
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
-  tester.ConfigEpOpConformanceExport(directory.string(), kMulId);
+  Configure(tester);
   ASSERT_NO_THROW(RunOnCpu(tester));
   const auto fetches = tester.GetFetches();
   ASSERT_EQ(fetches.size(), 1U);
@@ -125,173 +179,171 @@ TEST_F(EpOpConformanceExportTest, MulFloat32Vector) {
   ASSERT_EQ(fetched.Shape().Size(), static_cast<int64_t>(authored_.expected.size()));
   EXPECT_TRUE(std::equal(authored_.expected.begin(), authored_.expected.end(), fetched.Data<float>()));
 
-  const auto exported = ep_op_conformance::ReadCase(directory);
-  EXPECT_EQ(exported.manifest.at("id"), kMulId);
-  EXPECT_EQ(exported.manifest.at("schema_version"), 1);
-  EXPECT_FALSE(exported.manifest.contains("repeat_count"));
-  ASSERT_EQ(exported.datasets.size(), 1U);
-  const auto& dataset = exported.datasets.front();
-  ASSERT_EQ(dataset.inputs.size(), 2U);
-  EXPECT_EQ(dataset.inputs[0].name, "A");
-  EXPECT_EQ(dataset.inputs[0].shape, authored_.shape);
-  EXPECT_EQ(dataset.inputs[0].values, authored_.left);
-  EXPECT_EQ(dataset.inputs[1].name, "B");
-  EXPECT_EQ(dataset.inputs[1].shape, authored_.shape);
-  EXPECT_EQ(dataset.inputs[1].values, authored_.right);
-  ASSERT_EQ(dataset.outputs.size(), 1U);
-  EXPECT_EQ(dataset.outputs.front().name, "Y");
-  EXPECT_EQ(dataset.outputs.front().shape, authored_.shape);
-  EXPECT_EQ(dataset.outputs.front().values, authored_.expected);
-  const auto policy = ep_op_conformance::ReadComparison(exported.manifest.at("comparison").at("Y"));
-  EXPECT_DOUBLE_EQ(policy.absolute, authored_.absolute);
-  EXPECT_DOUBLE_EQ(policy.relative, authored_.relative);
-  EXPECT_TRUE(policy.nan_equal);
-  EXPECT_FALSE(exported.manifest.at("comparison").at("Y").contains("mode"));
-  ONNX_NAMESPACE::ModelProto model;
-  ASSERT_TRUE(model.ParseFromString(exported.model));
-  ASSERT_EQ(model.graph().node_size(), 1);
-  EXPECT_EQ(model.graph().node(0).op_type(), "Mul");
-  EXPECT_EQ(exported.manifest.at("required_nodes"),
-            ep_op_conformance::Json::array({model.graph().node(0).name()}));
-  bool has_opset = false;
-  for (const auto& import : model.opset_import()) {
-    if (import.domain().empty()) {
-      EXPECT_EQ(import.version(), 14);
-      has_opset = true;
-    }
-  }
-  EXPECT_TRUE(has_opset);
-  const auto& source = exported.manifest.at("source");
+  const auto exported = ReadCase();
+  EXPECT_EQ(exported.at("id"), kMulId);
+  EXPECT_FALSE(exported.contains("domain"));
+  EXPECT_EQ(exported.at("operator"), "Mul");
+  EXPECT_EQ(exported.at("opset"), 14);
+  const auto& inputs = exported.at("inputs");
+  ASSERT_EQ(inputs.size(), 2U);
+  EXPECT_EQ(inputs[0].at("name"), "A");
+  EXPECT_EQ(inputs[0].at("shape"), Json(authored_.shape));
+  EXPECT_EQ(Float32Bits(inputs[0].at("values")), Float32Bits(authored_.left));
+  EXPECT_FALSE(inputs[0].contains("initializer"));
+  EXPECT_EQ(inputs[1].at("name"), "B");
+  EXPECT_EQ(Float32Bits(inputs[1].at("values")), Float32Bits(authored_.right));
+  const auto& outputs = exported.at("outputs");
+  ASSERT_EQ(outputs.size(), 1U);
+  EXPECT_EQ(outputs[0].at("name"), "Y");
+  EXPECT_EQ(outputs[0].at("shape"), Json(authored_.shape));
+  EXPECT_EQ(Float32Bits(outputs[0].at("values")), Float32Bits(authored_.expected));
+  const auto& comparison = exported.at("comparison");
+  EXPECT_EQ(Bits(static_cast<float>(comparison.at("atol").get<double>())), Bits(authored_.absolute));
+  EXPECT_EQ(Bits(static_cast<float>(comparison.at("rtol").get<double>())), Bits(authored_.relative));
+  EXPECT_EQ(comparison.at("nan_equal"), true);
   const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
-  EXPECT_EQ(source.at("suite"), test_info->test_suite_name());
-  EXPECT_EQ(source.at("test"), test_info->name());
-  EXPECT_EQ(source.at("line"), test_info->line());
-  const auto source_path = source.at("file").get<std::string>();
-  EXPECT_FALSE(std::filesystem::path(source_path).is_absolute());
-  EXPECT_EQ(source_path, "onnxruntime/test/providers/cpu/ep_op_conformance_export_test.cc");
+  EXPECT_EQ(exported.at("migrated_from"),
+            Json({{"suite", test_info->test_suite_name()}, {"test", test_info->name()}}));
+}
+
+// The golden file is also generated by the Python generator tests, pinning the exporter/generator contract.
+TEST_F(EpOpConformanceExportTest, MatchesGoldenDefinition) {
+  const float tiny = std::bit_cast<float>(uint32_t{0x15ae43fd});
+  const std::vector<float> values{-0.0f, tiny, 1.5f, -2.0f};
+  OpTester tester("Mul", 14);
+  tester.AddInput<float>("A", {2, 2}, values);
+  tester.AddInput<float>("B", {2}, {1.0f, 1.0f}, true);
+  tester.AddOutput<float>("Y", {2, 2}, values);
+  Configure(tester, "ai.onnx.Mul.opset14.exporter_golden");
+  ASSERT_NO_THROW(RunOnCpu(tester));
+
+  const auto exported = Json::parse(ReadText(Output()));
+  const auto golden = Json::parse(ReadText("testdata/ep_op_conformance/exporter_golden.json"));
+  EXPECT_EQ(exported, golden) << exported.dump(2);
+  // JSON number equality ignores the sign of zero, so compare float32 bits explicitly.
+  const auto& exported_case = exported.at("cases").at(0);
+  EXPECT_EQ(Float32Bits(exported_case.at("inputs").at(0).at("values")), Float32Bits(values));
+  EXPECT_EQ(Float32Bits(exported_case.at("outputs").at(0).at("values")), Float32Bits(values));
 }
 
 #ifndef DISABLE_CONTRIB_OPS
 TEST_F(EpOpConformanceExportTest, PreservesContribDomainAndOpset) {
-  constexpr const char* kGeluId = "com.microsoft.Gelu.opset1.float32_vector";
-  const auto directory = root_ / (std::string("case-") + kGeluId);
   OpTester tester("Gelu", 1, kMSDomain);
   tester.AddInput<float>("X", {3}, {-1.0f, 0.0f, 1.0f});
   tester.AddOutput<float>("Y", {3}, {-0.15865525f, 0.0f, 0.84134475f}, false, 0.0f, 1e-6f);
-  tester.ConfigEpOpConformanceExport(directory.string(), kGeluId);
+  Configure(tester, "com.microsoft.Gelu.opset1.float32_vector");
   ASSERT_NO_THROW(RunOnCpu(tester));
-
-  const auto exported = ep_op_conformance::ReadCase(directory);
-  EXPECT_EQ(exported.manifest.at("id"), kGeluId);
-  ONNX_NAMESPACE::ModelProto model;
-  ASSERT_TRUE(model.ParseFromString(exported.model));
-  ASSERT_EQ(model.graph().node_size(), 1);
-  EXPECT_EQ(model.graph().node(0).domain(), kMSDomain);
-  EXPECT_EQ(model.graph().node(0).op_type(), "Gelu");
-  bool has_opset = false;
-  for (const auto& import : model.opset_import()) {
-    if (import.domain() == kMSDomain) {
-      EXPECT_EQ(import.version(), 1);
-      has_opset = true;
-    }
-  }
-  EXPECT_TRUE(has_opset);
+  const auto exported = ReadCase();
+  EXPECT_EQ(exported.at("domain"), kMSDomain);
+  EXPECT_EQ(exported.at("operator"), "Gelu");
+  EXPECT_EQ(exported.at("opset"), 1);
 }
 #endif
 
-TEST_F(EpOpConformanceExportTest, RejectsMultipleRuns) {
+TEST_F(EpOpConformanceExportTest, DefaultTolerancesUseInferenceValues) {
   OpTester tester("Mul", 14);
-  authored_.AddTo(tester);
-  tester.SetNumRunCalls(2);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+  tester.AddInput<float>("A", {2}, authored_.left);
+  tester.AddInput<float>("B", {2}, authored_.right);
+  tester.AddOutput<float>("Y", {2}, authored_.expected);
+  Configure(tester);
+  ASSERT_NO_THROW(RunOnCpu(tester));
+  const auto exported = ReadCase();
+  const auto& comparison = exported.at("comparison");
+  EXPECT_EQ(Bits(static_cast<float>(comparison.at("atol").get<double>())), Bits(1e-5f));
+  EXPECT_EQ(Bits(static_cast<float>(comparison.at("rtol").get<double>())), Bits(1e-4f));
 }
 
-TEST_F(EpOpConformanceExportTest, PreservesFloat32ToleranceBoundary) {
+TEST_F(EpOpConformanceExportTest, AcceptsSchemaDefaultAttributesAndMultipleOutputs) {
+  OpTester tester("Split", 13);
+  tester.AddInput<float>("X", {2}, {1.0f, 2.0f});
+  tester.AddOutput<float>("Y0", {1}, {1.0f});
+  tester.AddOutput<float>("Y1", {1}, {2.0f});
+  Configure(tester, "ai.onnx.Split.opset13.float32_two_outputs");
+  ASSERT_NO_THROW(RunOnCpu(tester));
+  const auto exported = ReadCase();
+  EXPECT_FALSE(exported.contains("attributes"));
+  ASSERT_EQ(exported.at("outputs").size(), 2U);
+  EXPECT_EQ(exported.at("outputs").at(0).at("name"), "Y0");
+  EXPECT_EQ(exported.at("outputs").at(1).at("name"), "Y1");
+}
+
+TEST_F(EpOpConformanceExportTest, PreservesFloat32ToleranceBits) {
   const float actual = std::nextafter(1.0f, 2.0f);
   const float absolute = std::ldexp(1.0f, -24);
   const float relative = std::nextafter(absolute, 0.0f);
   OpTester tester("Identity", 14);
   tester.AddInput<float>("X", {1}, {actual});
-  tester.AddOutput<float>("Y", {1}, {1.0f}, false, relative, absolute);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
+  tester.AddOutput<float>("Y", {1}, {actual}, false, relative, absolute);
+  Configure(tester);
   ASSERT_NO_THROW(RunOnCpu(tester));
-  const auto exported = ep_op_conformance::ReadCase(CaseDirectory());
-  const auto policy = ep_op_conformance::ReadComparison(exported.manifest.at("comparison").at("Y"));
-  ASSERT_NO_THROW(ep_op_conformance::CompareFloats({1.0f}, &actual, 1, policy));
-}
-
-TEST_F(EpOpConformanceExportTest, RejectsMaximumExpectedInfinityActual) {
-  const float actual = -std::numeric_limits<float>::infinity();
-  const float expected = std::numeric_limits<float>::max();
-  OpTester tester("Identity", 14);
-  tester.AddInput<float>("X", {1}, {actual});
-  tester.AddOutput<float>("Y", {1}, {expected});
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  ASSERT_NO_THROW(RunOnCpu(tester));
-  const auto exported = ep_op_conformance::ReadCase(CaseDirectory());
-  const auto policy = ep_op_conformance::ReadComparison(exported.manifest.at("comparison").at("Y"));
-  EXPECT_THROW(ep_op_conformance::CompareFloats({expected}, &actual, 1, policy), std::runtime_error);
-}
-
-TEST_F(EpOpConformanceExportTest, InitializerRemainsInGraph) {
-  OpTester tester("Mul", 14);
-  authored_.AddTo(tester, true);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  ASSERT_NO_THROW(RunOnCpu(tester));
-  const auto exported = ep_op_conformance::ReadCase(CaseDirectory());
-  ASSERT_EQ(exported.datasets.front().inputs.size(), 1U);
-  EXPECT_EQ(exported.datasets.front().inputs.front().name, "A");
-  ONNX_NAMESPACE::ModelProto model;
-  ASSERT_TRUE(model.ParseFromString(exported.model));
-  ASSERT_EQ(model.graph().initializer_size(), 1);
-  const auto& initializer = model.graph().initializer(0);
-  EXPECT_EQ(initializer.name(), "B");
-  const auto path = root_ / "initializer.pb";
-  ep_op_conformance::WriteFile(path, initializer.SerializeAsString());
-  const auto tensor = ep_op_conformance::ReadTensor(path);
-  EXPECT_EQ(tensor.shape, authored_.shape);
-  EXPECT_EQ(tensor.values, authored_.right);
+  const auto exported = ReadCase();
+  const auto& comparison = exported.at("comparison");
+  EXPECT_EQ(Bits(static_cast<float>(comparison.at("atol").get<double>())), Bits(absolute));
+  EXPECT_EQ(Bits(static_cast<float>(comparison.at("rtol").get<double>())), Bits(relative));
+  EXPECT_EQ(Float32Bits(exported.at("inputs").at(0).at("values")), Float32Bits(std::vector<float>{actual}));
 }
 
 TEST_F(EpOpConformanceExportTest, CapturesOnlyOneInvocation) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
+  Configure(tester);
   ASSERT_NO_THROW(RunOnCpu(tester));
-  const auto first_manifest = ep_op_conformance::ReadFile(CaseDirectory() / "case.json");
+  const auto first = ReadText(Output());
   ASSERT_NO_THROW(RunOnCpu(tester));
-  EXPECT_EQ(ep_op_conformance::ReadFile(CaseDirectory() / "case.json"), first_manifest);
+  EXPECT_EQ(ReadText(Output()), first);
 }
 
-TEST_F(EpOpConformanceExportTest, ExistingDirectoryIsNotOverwritten) {
-  ASSERT_TRUE(std::filesystem::create_directory(CaseDirectory()));
-  const std::string sentinel = "existing authored case";
-  ep_op_conformance::WriteFile(CaseDirectory() / "case.json", sentinel);
+TEST_F(EpOpConformanceExportTest, ExistingFileIsNotOverwritten) {
+  std::filesystem::create_directories(Output().parent_path());
+  const std::string sentinel = "existing authored definition";
+  std::ofstream(Output(), std::ios::binary) << sentinel;
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
+  Configure(tester);
   EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  EXPECT_EQ(ep_op_conformance::ReadFile(CaseDirectory() / "case.json"), sentinel);
-  EXPECT_FALSE(std::filesystem::exists(CaseDirectory() / "model.onnx"));
+  EXPECT_EQ(ReadText(Output()), sentinel);
+}
+
+TEST_F(EpOpConformanceExportTest, ReportsExcludedProviders) {
+  OpTester tester("Mul", 14);
+  authored_.AddTo(tester);
+  Configure(tester);
+  ::testing::internal::CaptureStderr();
+  ASSERT_NO_THROW(RunOnCpu(tester, {kCudaExecutionProvider}));
+  const auto messages = ::testing::internal::GetCapturedStderr();
+  EXPECT_NE(messages.find(std::string("excludes providers: ") + kCudaExecutionProvider), std::string::npos)
+      << messages;
+  EXPECT_TRUE(std::filesystem::exists(Output()));
+}
+
+TEST_F(EpOpConformanceExportTest, RejectsInvalidCaseId) {
+  OpTester tester("Mul", 14);
+  authored_.AddTo(tester);
+  Configure(tester, "Mul");
+  ExpectRejected([&] { RunOnCpu(tester); }, "case ID");
+}
+
+TEST_F(EpOpConformanceExportTest, RejectsMultipleRuns) {
+  OpTester tester("Mul", 14);
+  authored_.AddTo(tester);
+  tester.SetNumRunCalls(2);
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "exactly one run");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsCustomVerifier) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
   tester.SetCustomOutputVerifier([](const std::vector<OrtValue>&, const std::string&) {});
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "standard output verifier");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsDisabledVerification) {
   OpTester tester("Mul", 14, kOnnxDomain, false);
   authored_.AddTo(tester);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "standard output verifier");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsNonFloat32FeedAndOutput) {
@@ -299,9 +351,8 @@ TEST_F(EpOpConformanceExportTest, RejectsNonFloat32FeedAndOutput) {
   tester.AddInput<int32_t>("A", {1}, {1});
   tester.AddInput<int32_t>("B", {1}, {1});
   tester.AddOutput<int32_t>("Y", {1}, {1});
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "float32");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsNonFloat32Initializer) {
@@ -309,41 +360,32 @@ TEST_F(EpOpConformanceExportTest, RejectsNonFloat32Initializer) {
   tester.AddInput<float>("data", BaseTester::DimsVariant(authored_.shape), authored_.left);
   tester.AddInput<int64_t>("shape", {1}, authored_.shape, true);
   tester.AddOutput<float>("reshaped", BaseTester::DimsVariant(authored_.shape), authored_.left);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "float32 initializers");
 }
 
-TEST_F(EpOpConformanceExportTest, RejectsNonFloat32Output) {
-  OpTester tester("Cast", 13);
-  tester.AddAttribute<int64_t>("to", ONNX_NAMESPACE::TensorProto::INT64);
-  tester.AddInput<float>("input", BaseTester::DimsVariant(authored_.shape), authored_.left);
-  std::vector<int64_t> expected;
-  expected.reserve(authored_.left.size());
-  for (const auto value : authored_.left) expected.push_back(static_cast<int64_t>(value));
-  tester.AddOutput<int64_t>("output", BaseTester::DimsVariant(authored_.shape), expected);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+TEST_F(EpOpConformanceExportTest, RejectsNonDefaultAttributes) {
+  OpTester tester("Elu", 6);
+  tester.AddAttribute<float>("alpha", 2.0f);
+  tester.AddInput<float>("X", {1}, {1.0f});
+  tester.AddOutput<float>("Y", {1}, {1.0f});
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "attributes");
 }
 
-TEST_F(EpOpConformanceExportTest, RejectsNonFloat32IntermediateBeforePublication) {
+TEST_F(EpOpConformanceExportTest, RejectsMultiNodeGraph) {
   CastRoundTripTester tester;
   tester.AddInput<float>("X", {2}, {2.0f, 3.0f});
   tester.AddOutput<float>("Y", {2}, {2.0f, 3.0f});
-  ASSERT_NO_THROW(RunOnCpu(tester));
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), std::runtime_error);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "single-node");
 }
 
-TEST_F(EpOpConformanceExportTest, RejectsCustomRegistry) {
-  OpTester tester("Mul", 14);
+TEST_F(EpOpConformanceExportTest, RejectsMissingOutputTarget) {
+  MissingTargetTester tester;
   authored_.AddTo(tester);
-  tester.AddCustomOpRegistry(std::make_shared<CustomRegistry>());
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "single-node");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsMissingOptionalInput) {
@@ -352,83 +394,123 @@ TEST_F(EpOpConformanceExportTest, RejectsMissingOptionalInput) {
   tester.AddOptionalInputEdge<float>();
   tester.AddInput<float>("max", {}, {10.0f});
   tester.AddOutput<float>("output", BaseTester::DimsVariant(authored_.shape), authored_.left);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "missing optional inputs");
 }
 
-TEST_F(EpOpConformanceExportTest, RejectsMissingOutputTarget) {
-  MissingTargetTester tester;
+TEST_F(EpOpConformanceExportTest, RejectsSymbolicDimensions) {
+  OpTester tester("Mul", 14);
+  const std::vector<std::string> dim_params{"batch"};
+  tester.AddInput<float>("A", {2}, authored_.left, false, &dim_params);
+  tester.AddInput<float>("B", {2}, authored_.right);
+  tester.AddOutput<float>("Y", {2}, authored_.expected);
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "concrete declared dimensions");
+}
+
+TEST_F(EpOpConformanceExportTest, RejectsMissingDeclaredShapes) {
+  OpTester tester("Mul", 14);
+  tester.AddShapeToTensorData(false);
   authored_.AddTo(tester);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "declared float32 tensor shapes");
+}
+
+TEST_F(EpOpConformanceExportTest, RejectsDifferentOutputTolerances) {
+  OpTester tester("Split", 13);
+  tester.AddInput<float>("X", {2}, {1.0f, 2.0f});
+  tester.AddOutput<float>("Y0", {1}, {1.0f}, false, 0.0f, 1e-5f);
+  tester.AddOutput<float>("Y1", {1}, {2.0f}, false, 0.0f, 1e-3f);
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "different tolerances per output");
+}
+
+TEST_F(EpOpConformanceExportTest, RejectsNonFiniteValues) {
+  const float infinity = std::numeric_limits<float>::infinity();
+  OpTester tester("Identity", 14);
+  tester.AddInput<float>("X", {1}, {infinity});
+  tester.AddOutput<float>("Y", {1}, {infinity});
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "NaN or infinity");
+}
+
+TEST_F(EpOpConformanceExportTest, RejectsTensorsAboveInlineLimit) {
+  const std::vector<float> values(1025, 1.0f);
+  OpTester tester("Identity", 14);
+  tester.AddInput<float>("X", {1025}, values);
+  tester.AddOutput<float>("Y", {1025}, values);
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "at most 1024 elements");
+}
+
+TEST_F(EpOpConformanceExportTest, RejectsCustomRegistry) {
+  OpTester tester("Mul", 14);
+  authored_.AddTo(tester);
+  tester.AddCustomOpRegistry(std::make_shared<CustomRegistry>());
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "custom registries");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsSortedOutputs) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester, false, true);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { RunOnCpu(tester); }, "sorted outputs");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsCustomConfigurationBeforeLegacyRun) {
   for (int configuration = 0; configuration != 3; ++configuration) {
     OpTester tester("Mul", 14);
     authored_.AddTo(tester);
-    tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
+    Configure(tester);
     if (configuration == 0) tester.Config(SessionOptions{});
     if (configuration == 1) tester.Config(static_cast<const RunOptions*>(nullptr));
     if (configuration == 2) tester.Config(Graph::ResolveOptions{});
-    EXPECT_THROW(RunOnCpu(tester), OnnxRuntimeException);
-    ExpectNoExport();
+    ExpectRejected([&] { RunOnCpu(tester); }, "customized");
   }
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsDefaultOptimizedRunWithConfig) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId).ConfigEp(DefaultCpuExecutionProvider());
-  EXPECT_THROW(tester.RunWithConfig(), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  tester.ConfigEp(DefaultCpuExecutionProvider());
+  ExpectRejected([&] { tester.RunWithConfig(); }, "unoptimized");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsExplicitSessionOptionsOverload) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
+  Configure(tester);
   SessionOptions options;
   options.graph_optimization_level = TransformerLevel::Default;
-  EXPECT_THROW(tester.Run(options), OnnxRuntimeException);
-  ExpectNoExport();
+  ExpectRejected([&] { tester.Run(options); }, "customized");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsExpectedFailure) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(tester.Run(BaseTester::ExpectResult::kExpectFailure), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { tester.Run(BaseTester::ExpectResult::kExpectFailure); }, "expected failures");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsLegacyRunOptions) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
   RunOptions options;
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", {}, &options), OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected([&] { tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", {}, &options); }, "customized");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsLegacyParallelExecution) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", {}, nullptr, nullptr,
-                          ExecutionMode::ORT_PARALLEL),
-               OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected(
+      [&] {
+        tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", {}, nullptr, nullptr, ExecutionMode::ORT_PARALLEL);
+      },
+      "baseline session semantics");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsLegacyResolveOptions) {
@@ -436,11 +518,13 @@ TEST_F(EpOpConformanceExportTest, RejectsLegacyResolveOptions) {
   authored_.AddTo(tester);
   Graph::ResolveOptions options;
   options.override_types = true;
-  tester.ConfigEpOpConformanceExport(CaseDirectory().string(), kMulId);
-  EXPECT_THROW(tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", {}, nullptr, nullptr,
-                          ExecutionMode::ORT_SEQUENTIAL, options),
-               OnnxRuntimeException);
-  ExpectNoExport();
+  Configure(tester);
+  ExpectRejected(
+      [&] {
+        tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", {}, nullptr, nullptr, ExecutionMode::ORT_SEQUENTIAL,
+                   options);
+      },
+      "customized resolve options");
 }
 
 }  // namespace

@@ -1671,6 +1671,15 @@ block()
       LIBS ${onnxruntime_provider_test_libs}
       DEPENDS ${onnxruntime_provider_test_deps}
     )
+    # The golden authoring definition is shared with the Python generator tests.
+    add_custom_command(
+      TARGET onnxruntime_ep_op_conformance_export_test POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory
+        $<TARGET_FILE_DIR:onnxruntime_ep_op_conformance_export_test>/testdata/ep_op_conformance
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${TEST_SRC_DIR}/testdata/ep_op_conformance/exporter_golden.json
+        $<TARGET_FILE_DIR:onnxruntime_ep_op_conformance_export_test>/testdata/ep_op_conformance/exporter_golden.json
+    )
   endif()
 
   # Match the non-plugin WebGPU test-source selection above.

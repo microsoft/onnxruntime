@@ -540,10 +540,10 @@ BaseTester& BaseTester::Config(const Graph::ResolveOptions& resolve_options) {
   return *this;
 }
 
-BaseTester& BaseTester::ConfigEpOpConformanceExport(std::string directory, std::string stable_id) {
-  ORT_ENFORCE(!directory.empty() && !stable_id.empty(), "EP op conformance export requires a directory and stable ID");
-  ORT_ENFORCE(ep_op_conformance_export_directory_.empty(), "EP op conformance export is already configured");
-  ep_op_conformance_export_directory_ = std::move(directory);
+BaseTester& BaseTester::ConfigEpOpConformanceExport(std::string json_path, std::string stable_id) {
+  ORT_ENFORCE(!json_path.empty() && !stable_id.empty(), "EP op conformance export requires a path and stable ID");
+  ORT_ENFORCE(ep_op_conformance_export_path_.empty(), "EP op conformance export is already configured");
+  ep_op_conformance_export_path_ = std::move(json_path);
   ep_op_conformance_export_id_ = std::move(stable_id);
   return *this;
 }
@@ -666,7 +666,7 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
     FillFeedsAndOutputNames(feeds, output_names);
     number_of_nodes_ = model.MainGraph().NumberOfNodes();
 
-    if (!ep_op_conformance_export_directory_.empty() && !ep_op_conformance_exported_) {
+    if (!ep_op_conformance_export_path_.empty() && !ep_op_conformance_exported_) {
       ORT_ENFORCE(number_of_pre_packed_weights_counter == nullptr &&
                       number_of_shared_pre_packed_weights_counter == nullptr,
                   "EP op conformance export does not support prepacked weight counters");

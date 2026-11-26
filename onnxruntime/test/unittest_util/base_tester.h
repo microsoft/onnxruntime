@@ -569,8 +569,9 @@ class BaseTester {
   }
   BaseTester& Config(const Graph::ResolveOptions& resolve_options);
 
-  // Exports one unoptimized float32 baseline invocation; custom session semantics are not supported.
-  BaseTester& ConfigEpOpConformanceExport(std::string directory, std::string stable_id);
+  // Writes one authoring JSON definition for the stable case ID to a new file at json_path, capturing a single
+  // unoptimized float32 baseline invocation; custom session semantics are not supported.
+  BaseTester& ConfigEpOpConformanceExport(std::string json_path, std::string stable_id);
 
   void RunWithConfig(size_t* number_of_pre_packed_weights_counter = nullptr,
                      size_t* number_of_shared_pre_packed_weights_counter = nullptr);
@@ -793,7 +794,7 @@ class BaseTester {
                       size_t* number_of_pre_packed_weights_counter = nullptr,
                       size_t* number_of_shared_pre_packed_weights_counter = nullptr);
 
-  std::string ep_op_conformance_export_directory_;
+  std::string ep_op_conformance_export_path_;
   std::string ep_op_conformance_export_id_;
   bool ep_op_conformance_exported_ = false;
   bool custom_session_options_configured_ = false;
