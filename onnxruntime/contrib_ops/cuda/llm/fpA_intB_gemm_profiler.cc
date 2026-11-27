@@ -205,7 +205,7 @@ std::vector<WeightOnlyGroupwiseQuantGemmPluginProfiler::Config> WeightOnlyGroupw
       }
     }
   }
-  if (mPairedGemvMode != 0 && m >= 5 && m <= 8) {
+  if (mPairedGemvMode != 0 && m >= 2 && m <= 8) {
     for (auto const& tactic : tactics) {
       if (tactic.enableCudaKernel) {
         auto paired = tactic;
@@ -248,13 +248,13 @@ bool WeightOnlyGroupwiseQuantGemmPluginProfiler::checkTactic(int m, int n, int k
              fpA_intB_gemv::IsInt4DecodeGeometryLegal(tactic.cudaKernelVariant,
                                                       SafeInt<int>(n) * (FP16_BITS / mQuantBits), k, mDecodeInterleave);
     }
-    const bool paired_bucket = m >= 5 && m <= 8;
+    const bool paired_bucket = m >= 2 && m <= 8;
     if (tactic.cudaKernelVariant == 1) {
       return mPairedGemvMode != 0 && paired_bucket;
     }
     return tactic.cudaKernelVariant == 0 && m < 16 && !(mPairedGemvMode == 2 && paired_bucket);
   }
-  if (mPairedGemvMode == 2 && m >= 5 && m <= 8) {
+  if (mPairedGemvMode == 2 && m >= 2 && m <= 8) {
     return false;
   }
   return true;

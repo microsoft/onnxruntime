@@ -179,7 +179,7 @@ inline int GemvPickSmCount(int device_sm, int device_sm_count) {
 // candidate with the highest wave efficiency, and only leaves `base_cta_n` when the gain is clear.
 // The slot counts and the gain were measured on sm_120 only, so `sm_count` (GemvPickSmCount) is 0 elsewhere.
 inline int PickGemvCtaN(bool wave_aware, int m, int n, int interleave, int base_cta_n, int sm_count) {
-  if (!wave_aware || m != 8 || sm_count <= 0) {
+  if (!wave_aware || (m != 8 && m != 4) || sm_count <= 0) {
     return base_cta_n;
   }
   auto efficiency = [&](int cta_n, int blocks_per_sm) {
@@ -192,7 +192,14 @@ inline int PickGemvCtaN(bool wave_aware, int m, int n, int interleave, int base_
     long long const waves = (blocks + slots - 1) / slots;
     return static_cast<double>(blocks) / static_cast<double>(waves * slots);
   };
-  auto blocks_per_sm = [](int cta_n) { return cta_n <= 2 ? 4 : (cta_n <= 4 ? 3 : 2); };
+  // M = 4..5 uses fewer accumulators than M = 8, so CtaN = 4 fits 4 resident blocks/SM on sm_120
+  // (680 slots on RTX 5090), keeping N = 10240 (640 blocks) at 94% wave efficiency without halving CtaN.
+  auto blocks_per_sm = [m](int cta_n) {
+    if (m <= 5) {
+      return cta_n <= 4 ? 4 : 2;
+    }
+    return cta_n <= 2 ? 4 : (cta_n <= 4 ? 3 : 2);
+  };
   int best = base_cta_n;
   double best_eff = efficiency(base_cta_n, blocks_per_sm(base_cta_n)) * 1.05;
   for (int cta_n : {base_cta_n / 2, base_cta_n * 2}) {
@@ -271,6 +278,11 @@ bool LaunchBf16Int4ShortGemm(const Params& params, cudaStream_t stream);
 // unaligned weight/scale/output pointer, or n * k / 32 >= 2^31.
 bool dequantize_int8_interleaved(KernelType type, const void* weight, const void* scales, void* out, int n, int k,
                                  int group_size, cudaStream_t stream);
+
+// SM89+/SM120 W4A8 INT8-MMA prefill GEMM for FP16 activations x SM80-interleaved symmetric INT4 block-32 weights.
+size_t GetFp16Int4W4A8PrefillWorkspaceBytes(int m, int k);
+bool LaunchFp16Int4W4A8PrefillGemm(const void* a_fp16, const void* weight_sm80, const void* scales_fp16,
+                                   void* out_fp16, void* workspace, int m, int n, int k, cudaStream_t stream);
 
 }  // namespace fpA_intB_gemv
 }  // namespace kernels

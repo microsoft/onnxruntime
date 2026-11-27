@@ -23,6 +23,7 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/details.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_dequant.cuh"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/w4a8_prefill_gemm.cuh"
 
 namespace onnxruntime::llm {
 namespace kernels {
@@ -166,6 +167,53 @@ bool dequantize_int8_interleaved(KernelType type, const void* weight, const void
     dequant::DequantizeInt8InterleavedKernel<half><<<blocks, dequant::kThreads, 0, stream>>>(
         static_cast<const uint8_t*>(weight), static_cast<const half*>(scales), static_cast<half*>(out), n, k,
         chunk_group_shift);
+  }
+  return true;
+}
+
+size_t GetFp16Int4W4A8PrefillWorkspaceBytes(int m, int k) {
+  return w4a8_prefill::GetWorkspaceBytes(m, k);
+}
+
+bool LaunchFp16Int4W4A8PrefillGemm(const void* a_fp16, const void* weight_sm80, const void* scales_fp16,
+                                   void* out_fp16, void* workspace, int m, int n, int k, cudaStream_t stream) {
+  const auto aligned16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15) == 0; };
+  if (m < 64 || n < 128 || (n & 127) != 0 || k < 64 || (k & 63) != 0 || !workspace ||
+      !aligned16(a_fp16) || !aligned16(weight_sm80) || !aligned16(scales_fp16) || !aligned16(out_fp16)) {
+    return false;
+  }
+
+  auto* ws = static_cast<uint8_t*>(workspace);
+  const size_t qa_bytes = w4a8_prefill::Align256(static_cast<size_t>(m) * static_cast<size_t>(k));
+  auto* q_a = reinterpret_cast<int8_t*>(ws);
+  auto* s_a = reinterpret_cast<float*>(ws + qa_bytes);
+
+  if (k > w4a8_prefill::kPerRowMaxK) {
+    const int num_groups = k >> 5;
+    const dim3 q_grid((num_groups + 31) >> 5, m);
+    w4a8_prefill::QuantizeFp16ToInt8Group32Kernel<<<q_grid, 128, 0, stream>>>(
+        static_cast<const half*>(a_fp16), q_a, s_a, m, k);
+    const dim3 g_grid(n >> 7, (m + 63) >> 6);
+    w4a8_prefill::W4A8PrefillGemm64x128x64Group32Kernel<3><<<g_grid, 256, 0, stream>>>(
+        q_a, s_a, static_cast<const uint8_t*>(weight_sm80), static_cast<const half*>(scales_fp16),
+        static_cast<half*>(out_fp16), m, n, k);
+    return true;
+  }
+
+  w4a8_prefill::QuantizeFp16ToInt8PerRowKernel<<<m, 256, 0, stream>>>(
+      static_cast<const half*>(a_fp16), q_a, s_a, m, k);
+
+  const int tiles_128 = (n >> 7) * ((m + 127) >> 7);
+  if (m <= 512 || tiles_128 < 512) {
+    const dim3 g_grid(n >> 7, (m + 63) >> 6);
+    w4a8_prefill::W4A8PrefillGemm64x128x64Kernel<3><<<g_grid, 256, 0, stream>>>(
+        q_a, s_a, static_cast<const uint8_t*>(weight_sm80), static_cast<const half*>(scales_fp16),
+        static_cast<half*>(out_fp16), m, n, k);
+  } else {
+    const dim3 g_grid(n >> 7, (m + 127) >> 7);
+    w4a8_prefill::W4A8PrefillGemm128x128x64Kernel<3><<<g_grid, 256, 0, stream>>>(
+        q_a, s_a, static_cast<const uint8_t*>(weight_sm80), static_cast<const half*>(scales_fp16),
+        static_cast<half*>(out_fp16), m, n, k);
   }
   return true;
 }

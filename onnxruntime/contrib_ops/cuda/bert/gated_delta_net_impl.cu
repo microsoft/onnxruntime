@@ -923,7 +923,9 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
   const int hk = hv * p.num_heads_k / p.num_heads_v;
   const int j = lane % kStagedLanesPerColumn;
   const int col = (blockIdx.z * kWarps + warp) * kStagedColumnsPerWarp + lane / kStagedLanesPerColumn;
-  const int seq_len = static_cast<int>(p.uniform_len);
+  int64_t tok_base, seq_len64;
+  SequenceRange(pack.cu_seqlens, 0, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
+  const int seq_len = static_cast<int>(seq_len64);
   int run_len = seq_len;
   if (pack.active_rows != nullptr) {
     const int64_t active = *pack.active_rows;
@@ -944,16 +946,17 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   }
   // Lane j of a column holds token j's value of the column.
-  const float v_lane = j < run_len ? static_cast<float>(pack.value[j * packed_stride + hv * kDV + col]) : 0.0f;
+  const float v_lane = j < run_len ? static_cast<float>(pack.value[(tok_base + j) * packed_stride + hv * kDV + col]) : 0.0f;
 
   for (int t = warp; t < run_len; t += kWarps) {
-    const int64_t gi = static_cast<int64_t>(t) * p.num_heads_v + hv;
+    const int64_t tok = tok_base + t;
+    const int64_t gi = tok * p.num_heads_v + hv;
     float kv[kRegs], qv[kRegs];
 #pragma unroll
     for (int i = 0; i < kRegs; ++i) {
       const int k = lane + i * 32;
-      kv[i] = static_cast<float>(pack.key[t * packed_stride + hk * DK + k]);
-      qv[i] = static_cast<float>(pack.query[t * packed_stride + hq * DK + k]);
+      kv[i] = static_cast<float>(pack.key[tok * packed_stride + hk * DK + k]);
+      qv[i] = static_cast<float>(pack.query[tok * packed_stride + hq * DK + k]);
     }
     float nq = 0.0f, nk = 0.0f;
 #pragma unroll
@@ -1015,10 +1018,10 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
       st[i].w = fmaf(kk[i].w, delta, st[i].w);
     }
     const float out = ColumnDot8Lanes(st, qq);
-    if (j == 0) pack.output[t * v_stride + hv * kDV + col] = static_cast<T>(p.scale * out);
+    if (j == 0) pack.output[(tok_base + t) * v_stride + hv * kDV + col] = static_cast<T>(p.scale * out);
   }
   if (j == 0) {
-    for (int t = run_len; t < seq_len; ++t) pack.output[t * v_stride + hv * kDV + col] = static_cast<T>(0.0f);
+    for (int t = run_len; t < seq_len; ++t) pack.output[(tok_base + t) * v_stride + hv * kDV + col] = static_cast<T>(0.0f);
   }
 
   if (pack.final_state != nullptr) {
@@ -1209,10 +1212,12 @@ void LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
       if constexpr (PackedQkv) {
         static const int specialize = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_S2_SPECIALIZE", 1);
         ORT_ENFORCE(specialize == 0 || specialize == 1, "ORT_GDN_S2_SPECIALIZE must be 0 or 1.");
-        if (specialize && desc.batch == 1 && p.total_tokens == p.uniform_len &&
-            p.total_tokens >= 1 && p.total_tokens <= 8 &&
+        const bool single_seq_window =
+            desc.batch == 1 && p.total_tokens >= 1 && p.total_tokens <= kStagedMaxTokens &&
+            (pack.cu_seqlens != nullptr || p.total_tokens == p.uniform_len);
+        if (specialize && single_seq_window &&
             p.num_heads_q == 16 && p.num_heads_k == 16 && p.num_heads_v == 48 &&
-            desc.head_size_v == 128 && pack.cu_seqlens == nullptr &&
+            desc.head_size_v == 128 &&
             p.gate_activation == GateActivation::kSoftplusDecay &&
             p.beta_activation == BetaActivation::kSigmoid && p.update_rule == UpdateRule::kGatedDelta &&
             p.qk_l2_norm && p.decay_per_key_dim_flag == 0 &&
@@ -1230,9 +1235,11 @@ void LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
                 <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
             break;
           }
-          GatedDeltaNetDecodeWarpKernel<T, 128, Warps, InputTypeGates, PackedQkv, true>
-              <<<grid, block, 0, stream>>>(pack, p, desc.head_size_v);
-          break;
+          if (pack.cu_seqlens == nullptr) {
+            GatedDeltaNetDecodeWarpKernel<T, 128, Warps, InputTypeGates, PackedQkv, true>
+                <<<grid, block, 0, stream>>>(pack, p, desc.head_size_v);
+            break;
+          }
         }
       }
       GatedDeltaNetDecodeWarpKernel<T, 128, Warps, InputTypeGates, PackedQkv>

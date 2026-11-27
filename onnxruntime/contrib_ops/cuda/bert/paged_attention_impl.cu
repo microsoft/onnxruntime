@@ -3515,7 +3515,8 @@ Status CudnnPagedAttention(
       cudnn_handle,
       ort_stream,
       data.cudnn_allocator,
-      &cache_hit);
+      &cache_hit,
+      data.cudnn_scratch_allocator);
   if (data.cudnn_debug_info) {
     printf("Operator=PagedAttention CudnnPagedGraphCacheHit=%d\n", cache_hit ? 1 : 0);
   }

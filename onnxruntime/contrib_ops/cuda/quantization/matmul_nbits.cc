@@ -1374,6 +1374,30 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // profiled M bucket are then bounded by the chunk instead of the full M.
       const int chunk_m = static_cast<int>(FpAIntBRowsPerLaunch(m));
 
+      // SM120 (and opt-in SM89+) W4A8 INT8-MMA prefill fast path for FP16 x SM80-interleaved symmetric INT4 b32.
+      if constexpr (std::is_same_v<T, MLFloat16>) {
+        static const int w4a8_prefill_env =
+            ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_W4A8_PREFILL", -1);
+        const bool w4a8_enabled = (w4a8_prefill_env > 0) || (w4a8_prefill_env < 0 && sm_ >= 120);
+        if (w4a8_enabled && m >= 64 && nbits_ == 4 && block_size_ == 32 &&
+            !has_zero_points_ && bias_data == nullptr && !stream_is_capturing &&
+            !ctx->GetUseDeterministicCompute() && FpAIntBPackingSmForKernel() == 80 &&
+            (n & 127) == 0 && (k & 63) == 0) {
+          const size_t ws_bytes = onnxruntime::llm::kernels::fpA_intB_gemv::GetFp16Int4W4A8PrefillWorkspaceBytes(m, k);
+          auto ws_buf = this->template GetScratchBuffer<void>(ws_bytes, this->GetComputeStream(ctx));
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchFp16Int4W4A8PrefillGemm(
+                  a_data, fpA_intB_weight, fpA_intB_scale_buffer_.get(), out_data, ws_buf.get(),
+                  m, n, k, stream)) {
+            last_compute_workspace_bytes_.store(ws_bytes, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k
+                        << " kernel=W4A8_INT8_MMA_PREFILL" << std::endl;
+            }
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+      }
+
       // Large M: dequantize the weights once into a scratch matrix and run a single cuBLAS GEMM. The row-chunked
       // CUTLASS path below converts every weight element again for each chunk. Skipped under deterministic compute
       // and CUDA graph capture (scratch allocation), which keep the CUTLASS path.

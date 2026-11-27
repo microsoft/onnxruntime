@@ -122,7 +122,8 @@ bool run_paged(
     cudnnHandle_t /*handle*/,
     Stream* /*stream*/,
     AllocatorPtr /*allocator*/,
-    bool* cache_hit) {
+    bool* cache_hit,
+    const std::function<IAllocatorUniquePtr<void>(size_t)>& /*scratch_allocator*/) {
   *cache_hit = false;
   return false;
 }
@@ -955,7 +956,8 @@ bool run_paged(
     cudnnHandle_t handle,
     Stream* stream,
     AllocatorPtr allocator,
-    bool* cache_hit) {
+    bool* cache_hit,
+    const std::function<IAllocatorUniquePtr<void>(size_t)>& scratch_allocator) {
   PagedGraphParams params;
   FillPagedGraphParams(params, batch_size, num_heads_q, num_heads_kv, head_size_qk, head_size_v,
                        cache_num_blocks, block_size, max_num_blocks_per_seq,
@@ -986,9 +988,10 @@ bool run_paged(
 
   // cuDNN requires a seq_len_q buffer alongside seq_len_kv when padding_mask is on. Decode is
   // always exactly one token per sequence, so fill a stream-ordered [batch_size] int32 buffer with
-  // ones. Kept alive through execute().
-  IAllocatorUniquePtr<int> seq_len_q_buffer =
-      CreateConstantSeqLenBuffer(allocator, stream, batch_size, /*value=*/1);
+  // ones. Kept alive through execute(). Use the arena scratch allocator when supplied so CUDA
+  // graph capture and replay never invoke cudaMalloc/cudaFree.
+  IAllocatorUniquePtr<void> seq_len_q_buffer =
+      CreateConstantSeqLenBuffer(allocator, stream, batch_size, /*value=*/1, scratch_allocator);
 
   std::unordered_map<fe::graph::Tensor_attributes::uid_t, void*> variant_pack = {
       {PAGED_Q_UID, q},
@@ -1006,7 +1009,9 @@ bool run_paged(
 
   auto bytes = mha_graph->get_workspace_size();
   IAllocatorUniquePtr<void> buffer =
-      IAllocator::MakeUniquePtr<void>(allocator, bytes, false, stream);
+      (bytes > 0 && scratch_allocator)
+          ? scratch_allocator(static_cast<size_t>(bytes))
+          : IAllocator::MakeUniquePtr<void>(allocator, bytes, false, stream);
   CUDNN_FE_CALL_THROW(mha_graph->execute(handle, variant_pack, buffer.get()));
   return true;
 }

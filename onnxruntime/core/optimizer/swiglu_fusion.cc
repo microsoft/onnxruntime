@@ -84,6 +84,48 @@ Status SwiGluFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level, co
     const auto* alpha_attr = graph_utils::GetNodeAttribute(quick_gelu_node, "alpha");
     const float alpha = alpha_attr != nullptr ? alpha_attr->f() : kQuickGeluDefaultAlpha;
 
+    // If gate and up are the two equal halves produced by a last-axis Split whose outputs have
+    // no other consumers, fold the Split directly into single-input SwiGLU(gate_up) to eliminate
+    // an extra full-tensor copy pass.
+    Node* fused_split_node = nullptr;
+    const Node* gate_producer = graph_utils::GetInputNode(quick_gelu_node, 0);
+    const Node* up_producer = graph_utils::GetInputNode(mul_node, up_index);
+    if (gate_producer != nullptr && gate_producer == up_producer &&
+        graph_utils::IsSupportedOptypeVersionAndDomain(*gate_producer, "Split", {2, 11, 13, 18}) &&
+        gate_producer->GetExecutionProviderType() == mul_node.GetExecutionProviderType() &&
+        gate_producer->InputDefs().size() == 1 &&
+        gate_producer->OutputDefs().size() == 2 &&
+        gate_producer->OutputDefs()[0] == gate_arg &&
+        gate_producer->OutputDefs()[1] == up_arg &&
+        optimizer_utils::CheckOutputEdges(graph, *gate_producer, 2)) {
+      const auto* in_shape = gate_producer->InputDefs()[0]->Shape();
+      const auto* axis_attr = graph_utils::GetNodeAttribute(*gate_producer, "axis");
+      const int64_t axis = axis_attr != nullptr ? axis_attr->i() : 0;
+      const bool is_last_axis =
+          (axis == -1) || (in_shape != nullptr && in_shape->dim_size() > 0 && axis == in_shape->dim_size() - 1);
+      const bool even_last_dim =
+          in_shape != nullptr && in_shape->dim_size() > 0 &&
+          utils::HasDimValue(in_shape->dim(in_shape->dim_size() - 1)) &&
+          (in_shape->dim(in_shape->dim_size() - 1).dim_value() % 2 == 0);
+      if (is_last_axis && even_last_dim) {
+        fused_split_node = graph.GetNode(gate_producer->Index());
+      }
+    }
+
+    if (fused_split_node != nullptr) {
+      NodeArg* combined_arg = fused_split_node->MutableInputDefs()[0];
+      Node& swiglu_node = graph.AddNode(graph.GenerateNodeName(mul_node.Name() + "/SwiGluFusion/"), "SwiGLU",
+                                        "fused Split, QuickGelu, and Mul", std::array{combined_arg},
+                                        std::array{mul_node.MutableOutputDefs()[0]}, nullptr, kMSDomain);
+      swiglu_node.AddAttribute("activation_alpha", alpha);
+      swiglu_node.AddAttribute("round_activation", static_cast<int64_t>(1));
+      swiglu_node.SetExecutionProviderType(mul_node.GetExecutionProviderType());
+
+      graph_utils::FinalizeNodeFusion(graph, {*fused_split_node, quick_gelu_node, mul_node}, swiglu_node);
+      modified = true;
+      continue;
+    }
+
     // FinalizeNodeFusion only moves input edges of the first fused node, so `up` is re-wired below.
     const Node::EdgeEnd* up_edge = graph_utils::GetInputEdge(mul_node, up_index);
     const NodeIndex up_src_node = up_edge != nullptr ? up_edge->GetNode().Index() : 0;

@@ -20,7 +20,7 @@ constexpr int kMaxN = 1024;
 constexpr int kMinK = 128;
 constexpr int kThreads = 256;
 constexpr int kTx = 32;  // one warp-wide column tile -> fully coalesced B reads
-constexpr int kMaxSplitK = 32;
+constexpr int kMaxSplitK = 64;
 
 template <typename T>
 struct ElementTraits;

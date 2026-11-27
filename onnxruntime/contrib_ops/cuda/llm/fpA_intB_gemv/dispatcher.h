@@ -570,20 +570,44 @@ void dispatcher(Params& params, cudaStream_t s) {
   static constexpr int CtaNDecode = NarrowInt4Decode ? 2 : CtaN;
   static constexpr int DecodeThreads = NarrowInt4Decode ? 256 : 128;
 
-  // Paired-K kernel (fp16, int4, scale-only, SM80-interleaved layout). It is only requested through the
-  // profiler's optional tactic, and covers the M = 5..8 range that one profiled M bucket serves.
+  // Paired-K kernel (fp16, int4, scale-only, SM80-interleaved layout). Covers M = 2..8
+  // (both DFlash2 M=8 and MTP M=2..4 verify/extend shapes) with optional sm_12x wave-aware CtaN.
   if constexpr (Details::kStepK == 32 && Details::kInterleave == 4 && !EnableZero && !EnableBias &&
                 !EnableActScale && !ApplyAlphaInAdvance && CtaNLargeM == 4 &&
                 std::is_same_v<typename Details::TypeDetailsA, FP16DetailsA>) {
-    if (params.paired_k && params.m >= 5 && params.m <= 8) {
+    if (params.paired_k && params.m >= 2 && params.m <= 8) {
+      int const pick = PickGemvCtaN(params.wave_aware, params.m, params.n, Details::kInterleave, CtaNLargeM,
+                                    GemvPickSmCount(params.device_sm, params.device_sm_count));
       if (params.m == 8) {
-        exec_kernel_paired<Details, 8, CtaNLargeM, 128, GroupSize>(params, s);
+        if (pick == CtaNLargeM / 2) {
+          exec_kernel_paired<Details, 8, CtaNLargeM / 2, 128, GroupSize>(params, s);
+        } else {
+          exec_kernel_paired<Details, 8, CtaNLargeM, 128, GroupSize>(params, s);
+        }
       } else if (params.m == 7) {
         exec_kernel_paired<Details, 7, CtaNLargeM, 128, GroupSize>(params, s);
       } else if (params.m == 6) {
         exec_kernel_paired<Details, 6, CtaNLargeM, 128, GroupSize>(params, s);
+      } else if (params.m == 5) {
+        if (pick == CtaNLargeM / 2) {
+          exec_kernel_paired<Details, 5, CtaNLargeM / 2, 128, GroupSize>(params, s);
+        } else if (pick == CtaNLargeM * 2) {
+          exec_kernel_paired<Details, 5, CtaNLargeM * 2, 128, GroupSize>(params, s);
+        } else {
+          exec_kernel_paired<Details, 5, CtaNLargeM, 128, GroupSize>(params, s);
+        }
+      } else if (params.m == 4) {
+        if (pick == CtaNLargeM / 2) {
+          exec_kernel_paired<Details, 4, CtaNLargeM / 2, 128, GroupSize>(params, s);
+        } else if (pick == CtaNLargeM * 2) {
+          exec_kernel_paired<Details, 4, CtaNLargeM * 2, 128, GroupSize>(params, s);
+        } else {
+          exec_kernel_paired<Details, 4, CtaNLargeM, 128, GroupSize>(params, s);
+        }
+      } else if (params.m == 3) {
+        exec_kernel_paired<Details, 3, CtaNLargeM, 128, GroupSize>(params, s);
       } else {
-        exec_kernel_paired<Details, 5, CtaNLargeM, 128, GroupSize>(params, s);
+        exec_kernel_paired<Details, 2, CtaNLargeM, 128, GroupSize>(params, s);
       }
       return;
     }
@@ -660,6 +684,23 @@ void dispatcher(Params& params, cudaStream_t s) {
   DISPATCHER_FOR_M(1, 1, CtaNDecode, DecodeThreads);
   DISPATCHER_FOR_M(2, 2, CtaN, 128);
   DISPATCHER_FOR_M(3, 3, CtaN, 128);
+  if constexpr (Details::kStepK == 32 && Details::kInterleave == 4 && !EnableZero && CtaNLargeM == 4 &&
+                std::is_same_v<typename Details::TypeDetailsA, FP16DetailsA>) {
+    if (params.m == 4) {
+      int const pick = PickGemvCtaN(params.wave_aware, params.m, params.n, Details::kInterleave, CtaNLargeM,
+                                    GemvPickSmCount(params.device_sm, params.device_sm_count));
+      if (pick == CtaNLargeM / 2) {
+        exec_kernel<Details, 4, CtaNLargeM / 2, 128, GroupSize, EnableActScale, EnableZero, EnableBias,
+                    ApplyAlphaInAdvance>(params, s);
+        return;
+      }
+      if (pick == CtaNLargeM * 2) {
+        exec_kernel<Details, 4, CtaNLargeM * 2, 128, GroupSize, EnableActScale, EnableZero, EnableBias,
+                    ApplyAlphaInAdvance>(params, s);
+        return;
+      }
+    }
+  }
   DISPATCHER_FOR_M(4, 4, CtaNLargeM, 128);
   DISPATCHER_FOR_M(5, 5, CtaNLargeM, 128);
   DISPATCHER_FOR_M(6, 6, CtaNLargeM, 128);

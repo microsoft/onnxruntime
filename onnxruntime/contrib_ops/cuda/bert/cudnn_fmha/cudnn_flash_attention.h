@@ -148,6 +148,7 @@ bool run_paged(
     cudnnHandle_t handle,
     Stream* stream,
     AllocatorPtr allocator,
-    bool* cache_hit);
+    bool* cache_hit,
+    const std::function<IAllocatorUniquePtr<void>(size_t)>& scratch_allocator = {});
 
 }  // namespace onnxruntime::cudnn_sdpa

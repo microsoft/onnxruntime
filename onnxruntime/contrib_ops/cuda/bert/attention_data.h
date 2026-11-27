@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <gsl/gsl>
 #include <iostream>
 #include "contrib_ops/cpu/bert/attention_common.h"
@@ -337,6 +338,7 @@ struct PagedAttentionData {
   // cuDNN headers into this file; cast to cudnnHandle_t in the .cu runner), resolved attention
   // scale, and per-batch KV length scratch (int32, [batch_size]) filled on device before dispatch.
   AllocatorPtr cudnn_allocator = nullptr;
+  std::function<IAllocatorUniquePtr<void>(size_t)> cudnn_scratch_allocator;
   void* cudnn_handle = nullptr;
   float cudnn_scale = 0.0f;
   bool cudnn_debug_info = false;

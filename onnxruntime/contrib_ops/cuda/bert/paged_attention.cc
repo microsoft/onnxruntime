@@ -1362,6 +1362,9 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
 
   if (use_cudnn_paged) {
     ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.cudnn_allocator));
+    data.cudnn_scratch_allocator = [this, context](size_t bytes) {
+      return this->GetScratchBuffer<void>(bytes, this->GetComputeStream(context));
+    };
     data.cudnn_handle = static_cast<void*>(GetCudnnHandle(context));
     data.cudnn_scale = cudnn_scale;
     data.cudnn_debug_info = kernel_options_->AllowDebugInfo();
