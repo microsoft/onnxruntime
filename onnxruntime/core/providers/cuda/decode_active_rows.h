@@ -6,9 +6,9 @@
 // A speculative decoder verifies a fixed window of draft rows with one captured CUDA graph, but may decide before each
 // replay that only the first rows can be accepted. The Run that captures the window passes the run config entry
 // ep.cuda.decode_active_rows_ptr: the device address, in decimal, of an int64 word that holds that row count. The
-// GatedDeltaNet, PackedSparseAttentionIndexer, DynamicSparseAttention and MoEPacked offload kernels captured by that
-// Run read the word on every replay and skip the later rows; a value that is not in [1, rows) keeps every row. The rows
-// after the active count are left unspecified, except where an op documents otherwise.
+// GatedDeltaNet, PackedSparseAttentionIndexer, DynamicSparseAttention, MoEPacked and QMoE offload kernels captured by
+// that Run read the word on every replay and skip the later rows; a value that is not in [1, rows) keeps every row. The
+// rows after the active count are left unspecified, except where an op documents otherwise.
 //
 // The entry applies only to the capturing Run on the thread that runs it, so other sessions, other Runs and eager Runs
 // of the same session compute every row. The captured graphs keep reading the word, so the caller keeps it valid for

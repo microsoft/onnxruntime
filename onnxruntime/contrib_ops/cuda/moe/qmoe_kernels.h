@@ -143,27 +143,30 @@ cudaError_t LaunchQMoEOffloadClassify(
     float* topk_scales_for_cold_prune = nullptr, float min_cold_expert_weight = 0.0f,
     int top_k_for_cold_prune = 0, const float* topk_scales_for_telemetry = nullptr,
     const int* peer_expert_slot = nullptr, volatile uint64_t* peer_doorbell_req_host = nullptr,
-    int num_peers = 0);
+    int num_peers = 0, const int64_t* d_active_rows = nullptr);
 
 cudaError_t LaunchQMoETailSubstitution(
     const float* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
-    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr);
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr,
+    const int64_t* d_active_rows = nullptr);
 cudaError_t LaunchQMoETailSubstitution(
     const half* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
-    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr);
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr,
+    const int64_t* d_active_rows = nullptr);
 cudaError_t LaunchQMoETailSubstitution(
     const __nv_bfloat16* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
-    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr);
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr,
+    const int64_t* d_active_rows = nullptr);
 cudaError_t LaunchQMoESigmoidTailSubstitution(
     const void* logits, int logits_dtype, const void* router_bias, int bias_dtype,
     float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
     bool normalize_scales, float routed_scaling_factor,
     cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr,
-    float routing_epsilon = 0.0f);
+    float routing_epsilon = 0.0f, const int64_t* d_active_rows = nullptr);
 cudaError_t LaunchQMoERemapExpertIndicesInPlace(
     int* expert_indices, const int* slot_table_dev, int64_t count, cudaStream_t stream);
 cudaError_t LaunchQMoEOffloadMerge(
