@@ -219,5 +219,135 @@ class TestGatedDeltaNetActiveRows(unittest.TestCase):
                 session.run(None, self.inputs, run_options_with_word(value))
 
 
+def qmoe_offload_model(tokens, hidden=64, inter=128, experts=8, top_k=2, block_size=32):
+    rng = np.random.default_rng(202604)
+    bf16 = TensorProto.BFLOAT16
+    fc1_n = 2 * inter
+    fc1_packed = rng.integers(0, 256, size=(experts, fc1_n, hidden // 2), dtype=np.uint8)
+    fc2_packed = rng.integers(0, 256, size=(experts, hidden, inter // 2), dtype=np.uint8)
+    fc1_s = (np.float32(0.01) + np.float32(0.002) * np.arange(experts, dtype=np.float32)[:, None, None]) * np.ones(
+        (experts, fc1_n, hidden // block_size), dtype=np.float32
+    )
+    fc2_s = (np.float32(0.01) + np.float32(0.002) * np.arange(experts, dtype=np.float32)[:, None, None]) * np.ones(
+        (experts, hidden, inter // block_size), dtype=np.float32
+    )
+    fc1_s_bf16 = torch.from_numpy(fc1_s).to(torch.bfloat16).view(torch.uint16).numpy()
+    fc2_s_bf16 = torch.from_numpy(fc2_s).to(torch.bfloat16).view(torch.uint16).numpy()
+    node = helper.make_node(
+        "QMoE",
+        inputs=["input", "router_probs", "fc1_W", "fc1_S", "", "fc2_W", "fc2_S", ""],
+        outputs=["output"],
+        name="qmoe_active_rows",
+        domain="com.microsoft",
+        k=top_k,
+        normalize_routing_weights=1,
+        activation_type="swiglu",
+        swiglu_fusion=1,
+        expert_weight_bits=4,
+        quant_type="int",
+        block_size=block_size,
+        weights_prepacked=0,
+    )
+    graph = helper.make_graph(
+        [node],
+        "qmoe_offload_active_rows",
+        [
+            helper.make_tensor_value_info("input", bf16, [tokens, hidden]),
+            helper.make_tensor_value_info("router_probs", bf16, [tokens, experts]),
+        ],
+        [helper.make_tensor_value_info("output", bf16, [tokens, hidden])],
+        initializer=[
+            helper.make_tensor("fc1_W", TensorProto.UINT8, list(fc1_packed.shape), fc1_packed.tobytes(), raw=True),
+            helper.make_tensor("fc2_W", TensorProto.UINT8, list(fc2_packed.shape), fc2_packed.tobytes(), raw=True),
+            helper.make_tensor("fc1_S", bf16, list(fc1_s.shape), fc1_s_bf16.tobytes(), raw=True),
+            helper.make_tensor("fc2_S", bf16, list(fc2_s.shape), fc2_s_bf16.tobytes(), raw=True),
+        ],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 20), helper.make_opsetid("com.microsoft", 1)]
+    )
+    model.ir_version = 10
+    return model.SerializeToString()
+
+
+@unittest.skipIf(not has_cuda_graph_device(), reason="requires the CUDA execution provider and torch with CUDA")
+class TestQMoEOffloadActiveRows(unittest.TestCase):
+    HIDDEN = 64
+    EXPERTS = 8
+
+    def _make_offload_options(self):
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        so.add_session_config_entry("session.moe.offload.enable", "1")
+        # Admit half the experts on GPU and keep the rest on the CPU doorbell path.
+        so.add_session_config_entry("session.moe.offload.device_expert_bytes", "65536")
+        so.add_session_config_entry("session.moe.offload.reserve_device_bytes", "0")
+        return so
+
+    def test_qmoe_offload_replay_skips_poisoned_inactive_rows(self):
+        if torch.cuda.get_device_capability(0)[0] < 8:
+            self.skipTest("QMoEOffload BF16 requires SM80+")
+        model_full = qmoe_offload_model(WINDOW, hidden=self.HIDDEN, experts=self.EXPERTS)
+        word = torch.zeros(1, dtype=torch.int64, device="cuda")
+        run_opts = run_options_with_word(word.data_ptr())
+
+        graph_sess = ort.InferenceSession(
+            model_full,
+            self._make_offload_options(),
+            providers=[("CUDAExecutionProvider", {"enable_cuda_graph": "1"})],
+        )
+        x_buf = torch.randn((WINDOW, self.HIDDEN), dtype=torch.bfloat16, device="cuda")
+        r_buf = torch.randn((WINDOW, self.EXPERTS), dtype=torch.bfloat16, device="cuda")
+        y_buf = torch.empty((WINDOW, self.HIDDEN), dtype=torch.bfloat16, device="cuda")
+
+        binding = graph_sess.io_binding()
+        binding.bind_input("input", "cuda", 0, TensorProto.BFLOAT16, list(x_buf.shape), x_buf.data_ptr())
+        binding.bind_input("router_probs", "cuda", 0, TensorProto.BFLOAT16, list(r_buf.shape), r_buf.data_ptr())
+        binding.bind_output("output", "cuda", 0, TensorProto.BFLOAT16, list(y_buf.shape), y_buf.data_ptr())
+
+        # Capture the graph with active_rows = 0 (all rows active on capture).
+        word.fill_(0)
+        torch.cuda.synchronize()
+        graph_sess.run_with_iobinding(binding, run_opts)
+        torch.cuda.synchronize()
+
+        for active in (2, 5, 1, 7):
+            ref_sess = ort.InferenceSession(
+                qmoe_offload_model(active, hidden=self.HIDDEN, experts=self.EXPERTS),
+                self._make_offload_options(),
+                providers=["CUDAExecutionProvider"],
+            )
+            x_act = torch.randn((active, self.HIDDEN), dtype=torch.bfloat16, device="cuda")
+            r_act = torch.randn((active, self.EXPERTS), dtype=torch.bfloat16, device="cuda")
+            ref_y = torch.empty((active, self.HIDDEN), dtype=torch.bfloat16, device="cuda")
+            ref_b = ref_sess.io_binding()
+            ref_b.bind_input("input", "cuda", 0, TensorProto.BFLOAT16, list(x_act.shape), x_act.data_ptr())
+            ref_b.bind_input("router_probs", "cuda", 0, TensorProto.BFLOAT16, list(r_act.shape), r_act.data_ptr())
+            ref_b.bind_output("output", "cuda", 0, TensorProto.BFLOAT16, list(ref_y.shape), ref_y.data_ptr())
+            ref_sess.run_with_iobinding(ref_b)
+            torch.cuda.synchronize()
+
+            # Poison inactive rows [active, WINDOW) with NaN inputs and NaN router logits; if QMoEOffload failed to
+            # honor ep.cuda.decode_active_rows_ptr, SoftmaxTopK would emit -1 and the CPU doorbell would fail.
+            x_buf[:active].copy_(x_act)
+            x_buf[active:].fill_(float("nan"))
+            r_buf[:active].copy_(r_act)
+            r_buf[active:].fill_(float("nan"))
+            y_buf.fill_(float("nan"))
+            word.fill_(active)
+            torch.cuda.synchronize()
+
+            graph_sess.run_with_iobinding(binding, run_opts)
+            torch.cuda.synchronize()
+
+            np.testing.assert_allclose(
+                y_buf[:active].float().cpu().numpy(),
+                ref_y.float().cpu().numpy(),
+                rtol=2e-2,
+                atol=2e-2,
+            )
+            np.testing.assert_array_equal(y_buf[active:].float().cpu().numpy(), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
