@@ -192,7 +192,7 @@ claims the node can still depend on its runtime or device and must be confirmed 
 | DirectML | Kernel | Kernels | [Windows GPU](../../../../.github/workflows/windows_dml.yml) | Establish a passing run on the GPU lane |
 | WebGPU | Kernel | Kernels | [Windows built-in and plugin](../../../../.github/workflows/windows_webgpu.yml), macOS | R1 for macOS; Linux test job is disabled; browser needs R4 |
 | XNNPACK | Kernel, last axis only (all three cases) | Not supported | [Windows x64](../../../../.github/workflows/windows_x64_release_xnnpack.yml), macOS arm64 Debug, iOS simulator | R1 for macOS; iOS needs R4; Softmax only |
-| QNN | Op builder; opset below 13 reshapes to 2D | Op builder | [Windows x64 shared and static](../../../../.github/workflows/windows_qnn_x64.yml); Android QNN on Azure Pipelines | Profile `backend_path`; static builds and Android need R4 |
+| QNN | Op builder; opset below 13 reshapes to 2D | Op builder | None: QNN workflows no longer run in CI | Not in scope |
 | CoreML | Op builder; opset below 13 reshapes to 2D | Op builder | macOS (NeuralNetwork and ML Program formats) | Profiles for both formats; R1 for macOS; iOS lane not required |
 | NNAPI | Op builder; opset below 13 reshapes to 2D | Op builder, rank 1 to 4 | [Android emulator full build](../../../../.github/workflows/android.yml) | Adapter and Android host (R4); minimal-build lane not required |
 | TensorRT | ONNX parser | ONNX parser | [Windows](../../../../.github/workflows/windows_tensorrt.yml), [Linux](../../../../.github/workflows/linux_tensorrt_ci.yml) (TensorRT-only `OpTester` runs) | Open: whether built-in lanes are required |

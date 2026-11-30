@@ -40,17 +40,17 @@ Derived from checked-in workflow files. R0 re-verifies it against recent CI runs
 | TensorRT | Windows; Linux (build/test split) | None | Add a `AppendExecutionProvider_TensorRT_V2` adapter. TensorRT builds restrict `OpTester` to TensorRT only. Whether built-in TensorRT lanes are required is open; see open questions. |
 | OpenVINO | Windows and Linux, CPU device | Generic append | Validate options and device selection on existing lanes. Whether built-in OpenVINO lanes are required is open; see open questions. |
 | DirectML | Windows GPU | `OrtSessionOptionsAppendExecutionProvider_DML` | Local setup failed without a display adapter; establish a passing run on the GPU lane. |
-| QNN | Windows x64 static and shared; Android QNN on Azure Pipelines | Generic append | Profile sets `backend_path` (CPU backend by default, HTP where tests use it). Static builds need a shared-library equivalent or R4. |
 | WebGPU | Windows (built-in and plugin), macOS arm64, browser | Generic append or plugin | Enable Windows and macOS. Linux test job is disabled (build-only); decide whether to re-enable it. Browser needs R4. |
 | XNNPACK | Windows x64, macOS arm64 Debug, iOS simulator | Generic append | Desktop lanes need R1; iOS needs R4. |
 | CoreML | macOS, iOS simulator | Generic append | Profiles select compute units and model format matching existing tests (CPUOnly, plus ML Program). The macOS desktop lanes provide CoreML coverage; the iOS simulator lane is not required. |
 | NNAPI | Android x86_64 emulator (full and minimal builds) | None | Add an adapter for the NNAPI append entry point; needs Android host support (R4) for the full-build lane. The NNAPI minimal-build lane is not required. |
 
-The generic append path is `SessionOptionsAppendExecutionProvider`, which accepts canonical EP names for QNN, OpenVINO,
+The generic append path is `SessionOptionsAppendExecutionProvider`, which accepts canonical EP names for OpenVINO,
 XNNPACK, WebGPU, and CoreML. It is implemented in the runner but untested on real lanes for these EPs.
 
-Not in scope: Vitis AI and Azure (built or smoke-tested only), and DNNL, CANN, MIGraphX, RKNPU, SNPE, and VSINPU (no
-CI lane found). `base_tester.cc` still tries some of these, so R0 confirms no hidden lane exists.
+Not in scope: QNN (its workflow and build definitions no longer run in CI), Vitis AI and Azure (built or smoke-tested
+only), and DNNL, CANN, MIGraphX, RKNPU, SNPE, and VSINPU (no CI lane found). `base_tester.cc` still tries some of
+these, so R0 confirms no hidden lane exists.
 
 ## Phases
 
@@ -61,8 +61,9 @@ with R1 through R3.
 
 - Confirm the inventory against recent CI runs. For each lane, record workflow, OS/arch, device, build variant
   (shared/static, Debug/Release, sanitizer, minimal, no-exceptions), and whether `OpTester` executes there.
-- Decide which build variants count as applicable lanes. For example, decide whether ASan, Debug, minimal, and
-  no-exception CPU lanes must run replacements, or whether dropping them needs explicit approval.
+- Decide which build variants count as applicable lanes. The goal is that migrated tests keep running in every
+  variant that runs them today, including Debug, ASan, x86, no-cuDNN, minimal, and no-exception lanes; dropping a
+  variant needs explicit approval.
 - Choose the host approach for each lane the native runner cannot serve (see R4).
 - Decide where EP-specific comparison tolerances live. The design forbids tolerances in profiles, so tests that vary
   tolerance by EP need a case-level mechanism or another reviewed approach.
@@ -86,7 +87,7 @@ with R1 through R3.
 ### R2: Provider setup and profiles
 
 - Add adapters only where the generic append path does not apply: TensorRT and NNAPI. Verify the generic path for
-  QNN, OpenVINO, XNNPACK, WebGPU, and CoreML on real devices.
+  OpenVINO, XNNPACK, WebGPU, and CoreML on real devices.
 - Add a profile for each EP and lane configuration, with options matching that lane's `OpTester` defaults.
 - Start every profile with no skips. Add a skip only for a case that fails on that EP, with a reason. A skip must not
   hide a runner or harness defect.
@@ -100,7 +101,7 @@ CPU fallback on a machine with the real device.
 Enable blocking execution in the existing EP workflows, in waves so that one EP's failures do not stall others:
 
 1. CPU on Linux and macOS; CUDA on Windows and Linux; DirectML.
-2. TensorRT, OpenVINO, QNN, WebGPU on Windows and macOS, desktop XNNPACK, macOS CoreML, and the CUDA plugin lanes.
+2. TensorRT, OpenVINO, WebGPU on Windows and macOS, desktop XNNPACK, macOS CoreML, and the CUDA plugin lanes.
 3. Any additional build variants chosen in R0, and Linux WebGPU if its test job is re-enabled.
 
 **Exit per lane:** all canonical cases execute blocking with retained reports, verified target assignment, fallback
@@ -113,7 +114,7 @@ or an approved coverage decision:
 
 | Lane | Candidate approaches |
 | --- | --- |
-| Android emulator (CPU, NNAPI, QNN) | Cross-compile the runner and run it through `adb`; or replay cases through a GoogleTest adapter in an existing test binary |
+| Android emulator (CPU, NNAPI) | Cross-compile the runner and run it through `adb`; or replay cases through a GoogleTest adapter in an existing test binary |
 | iOS simulator (CPU, XNNPACK) | GoogleTest adapter in the existing test app; or a simulator-hosted runner. CoreML is covered on macOS desktop. |
 | No-exception and minimal builds | GoogleTest adapter, with ORT-format conversion for minimal builds; or an approved coverage reduction |
 | Wasm and browser (CPU, WebGPU) | Separate Wasm/browser host, coordinated with the Web/Wasm workstream |
@@ -171,7 +172,7 @@ results on every applicable lane. Format or runner extensions needed by a family
 
 ## Open questions
 
-- Which build variants are applicable lanes (R0)?
+- Can every build variant that runs migrated tests today keep running them, or do some need an approved exception?
 - Are the built-in TensorRT and OpenVINO lanes required? Both run `OpTester` tests on every pull request today, so
   excluding them means deleting migrated C++ tests reduces their coverage. Both EPs also exist as plugin EPs, which
   could adopt the corpus instead; if so, record the reduction as an approved R0 decision.
