@@ -279,14 +279,9 @@ The [migration readiness plan](migration_readiness_plan.md) details the EP lane 
 must pass before generic migration begins in earnest.
 
 **Deliverables:** integrate all supported built-in EPs incrementally in their existing applicable runtime lanes.
-Start with these workflow changes, preserving normal dependencies and device setup:
-
-| Workflow | Planned integration |
-| --- | --- |
-| [Windows CUDA](../../../../.github/workflows/windows_cuda.yml) | Build runner/generate cases before cleanup, preserve artifacts, and invoke the runner directly in the existing GPU test job. |
-| [Windows DML](../../../../.github/workflows/windows_dml.yml) | Run in the existing GPU build/test job using its source-built runtime and normal DirectML dependencies. |
-| [Windows WebGPU](../../../../.github/workflows/windows_webgpu.yml) | Preserve runner/cases across the build/test split and execute on existing GPU test nodes; choose applicable variants rather than duplicating the full matrix automatically. |
-| [Reusable Linux build](../../../../.github/workflows/reusable_linux_build.yml) | Pass explicit opt-in/profile inputs and preserve artifacts/permissions/path relocation in existing runtime lanes as needed. |
+Built-in EPs run through the GoogleTest adapter in `onnxruntime_provider_test`, so lanes that already run that binary
+need only the generated cases and reasoned skip lists; plugin lanes run the standalone runner with a plugin profile.
+See the [readiness plan's hosts and phases](migration_readiness_plan.md#conformance-hosts).
 
 **Dependencies:** use package 1's shared build/generation/report contract once stable; adoption need not wait for
 package 2's external-consumer validation. For each provider, establish its owner, runtime lanes/devices, shared-runtime

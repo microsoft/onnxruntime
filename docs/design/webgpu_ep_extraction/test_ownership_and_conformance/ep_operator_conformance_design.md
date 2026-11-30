@@ -69,8 +69,12 @@ The design separates case authorship, case distribution, and execution:
 2. **Producers**: the JSON-to-artifact generator is the only producer of runnable models, tensors, and manifests. The
   ORT-private C++ exporter is offline migration tooling that writes readable authoring JSON from an existing
   `OpTester` test; its output is reviewed and checked in, then generated like any other definition.
-3. **Shared native consumer** loads those artifacts, configures the target through a public setup adapter, checks
-  assignment, executes the session protocol, compares outputs, and writes a report.
+3. **Shared conformance library and hosts**: an exception-free library loads and validates those artifacts, runs the
+  per-case protocol (session policy, assignment checks, execution, comparison), and builds the report. Hosts supply
+  only a target that creates a session for a case on one EP. The standalone runner hosts plugin EPs, plus the CPU EP
+  as a baseline, through the public API. A GoogleTest adapter in `onnxruntime_provider_test` hosts built-in EPs with
+  `OpTester`'s provider factories, in every lane and build variant that runs that test binary. See the
+  [migration readiness plan](migration_readiness_plan.md#conformance-hosts).
 4. **Provider profile** supplies target setup, options, and explicit support expectations, not alternate models,
   inputs, expected values, or validator implementations.
 5. **EP op conformance kit** will supply versioned standalone runner source, immutable generated cases, contracts, and

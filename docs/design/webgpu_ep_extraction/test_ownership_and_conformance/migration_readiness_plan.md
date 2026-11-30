@@ -1,7 +1,7 @@
 # EP Op Conformance Migration Readiness Plan
 
 Status: Proposed. Beyond the existing Windows x64 CPU integration, only R5's exporter-to-JSON tooling and pilot cases
-are implemented.
+are implemented. R1 is next.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
 [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI semantics.
@@ -19,7 +19,7 @@ rather than a per-test infrastructure project.
 In scope:
 
 - EPs whose tests execute at runtime in at least one CI lane, and those lanes.
-- Runner, profile, adapter, and workflow changes needed to execute the shared corpus in those lanes.
+- The shared library, runner, adapter, and workflow changes needed to execute the shared corpus in those lanes.
 - Migration tooling needed before the first real migration.
 
 Out of scope:
@@ -29,24 +29,36 @@ Out of scope:
 - EPs with no runtime test lane, which may adopt conformance later.
 - Release publication of source kits or case archives.
 
+## Conformance hosts
+
+Two hosts execute the shared corpus, both built on one shared conformance library:
+
+- The **shared library** loads and validates generated cases, runs the per-case protocol (skips, session policy,
+  required-node assignment, execution, comparison), and builds the report. It is exception-free so it also works in
+  builds with C++ exceptions disabled. Hosts supply only a target that creates a session for a case on one EP,
+  reports node assignments, and runs a dataset.
+- The **built-in EP adapter** is a parameterized GoogleTest in `onnxruntime_provider_test`. Its targets create
+  sessions with the same `DefaultXxxExecutionProvider()` factories that `OpTester` uses, so EP configuration matches
+  the C++ tests being replaced. It runs wherever `onnxruntime_provider_test` already runs, including Android, iOS, and
+  Wasm, and in every build variant.
+- The **standalone runner** is the public-API consumer for plugin EPs, with the CPU EP as a baseline. It replaces
+  `onnxruntime_provider_test`'s dynamic plugin EP support for conformance. It has no other built-in EP support.
+
 ## EP lane inventory
 
 Derived from checked-in workflow files. R0 re-verifies it against recent CI runs. Build-only lanes do not count.
 
-| EP | Lanes executing tests today | Runner setup path | Readiness work |
+| EP | Lanes executing tests today | Host | Readiness work |
 | --- | --- | --- | --- |
-| CPU | Windows, Linux, macOS, Android emulator, iOS simulator, Wasm | Implicit | Windows x64 is enabled. Other desktop OSes need R1; mobile and Wasm need R4. |
-| CUDA | Windows; Linux (build/test split); Windows and Linux CUDA plugin lanes | `AppendExecutionProvider_CUDA_V2` | Verify on GPU lanes; carry runner and cases across the Linux build/test split. |
-| TensorRT | Windows; Linux (build/test split) | None | Add a `AppendExecutionProvider_TensorRT_V2` adapter. TensorRT builds restrict `OpTester` to TensorRT only. Whether built-in TensorRT lanes are required is open; see open questions. |
-| OpenVINO | Windows and Linux, CPU device | Generic append | Validate options and device selection on existing lanes. Whether built-in OpenVINO lanes are required is open; see open questions. |
-| DirectML | Windows GPU | `OrtSessionOptionsAppendExecutionProvider_DML` | Local setup failed without a display adapter; establish a passing run on the GPU lane. |
-| WebGPU | Windows (built-in and plugin), macOS arm64, browser | Generic append or plugin | Enable Windows and macOS. Linux test job is disabled (build-only); decide whether to re-enable it. Browser needs R4. |
-| XNNPACK | Windows x64, macOS arm64 Debug, iOS simulator | Generic append | Desktop lanes need R1; iOS needs R4. |
-| CoreML | macOS, iOS simulator | Generic append | Profiles select compute units and model format matching existing tests (CPUOnly, plus ML Program). The macOS desktop lanes provide CoreML coverage; the iOS simulator lane is not required. |
-| NNAPI | Android x86_64 emulator (full and minimal builds) | None | Add an adapter for the NNAPI append entry point; needs Android host support (R4) for the full-build lane. The NNAPI minimal-build lane is not required. |
-
-The generic append path is `SessionOptionsAppendExecutionProvider`, which accepts canonical EP names for OpenVINO,
-XNNPACK, WebGPU, and CoreML. It is implemented in the runner but untested on real lanes for these EPs.
+| CPU | Windows, Linux, macOS, Android emulator, iOS simulator, Wasm | Adapter; runner baseline in infrastructure CI | Adapter in every lane and variant |
+| CUDA | Windows; Linux (build/test split); no-cuDNN variants; Windows and Linux CUDA plugin lanes | Adapter for built-in lanes; runner for plugin lanes | Plugin lanes need a runner step with a CUDA plugin profile |
+| TensorRT | Windows; Linux (build/test split) | Adapter | TensorRT builds restrict `OpTester` to TensorRT only. Whether built-in TensorRT lanes are required is open; see open questions. |
+| OpenVINO | Windows and Linux, CPU device | Adapter | Whether built-in OpenVINO lanes are required is open; see open questions. |
+| DirectML | Windows GPU | Adapter | Establish a passing run on the GPU lane. |
+| WebGPU | Windows (built-in and plugin), macOS arm64, browser | Adapter for built-in lanes; runner for the plugin lane | Linux test job is disabled (build-only); decide whether to re-enable it. Browser needs R4. |
+| XNNPACK | Windows x64, macOS arm64 Debug, iOS simulator | Adapter | None beyond the adapter |
+| CoreML | macOS, iOS simulator | Adapter | Both model formats, as `OpTester` runs them. The macOS desktop lanes provide CoreML coverage; the iOS simulator lane is not required. |
+| NNAPI | Android x86_64 emulator (full and minimal builds) | Adapter | The NNAPI minimal-build lane is not required. |
 
 Not in scope: QNN (its workflow and build definitions no longer run in CI), Vitis AI and Azure (built or smoke-tested
 only), and DNNL, CANN, MIGraphX, RKNPU, SNPE, and VSINPU (no CI lane found). `base_tester.cc` still tries some of
@@ -54,75 +66,67 @@ these, so R0 confirms no hidden lane exists.
 
 ## Phases
 
-R0 comes first. R1 through R3 are sequential for each EP but independent across EPs. R4 and R5 may proceed in parallel
-with R1 through R3.
+R0 comes first. R1 precedes R2 and R3. R4 and R5 may proceed in parallel.
 
 ### R0: Inventory and decisions
 
 - Confirm the inventory against recent CI runs. For each lane, record workflow, OS/arch, device, build variant
-  (shared/static, Debug/Release, sanitizer, minimal, no-exceptions), and whether `OpTester` executes there.
-- Decide which build variants count as applicable lanes. The goal is that migrated tests keep running in every
-  variant that runs them today, including Debug, ASan, x86, no-cuDNN, minimal, and no-exception lanes; dropping a
-  variant needs explicit approval.
-- Choose the host approach for each lane the native runner cannot serve (see R4).
+  (shared/static, Debug/Release, sanitizer, no-exceptions), and whether `OpTester` executes there.
+- The goal is that migrated tests keep running in every build variant that runs them today, including Debug, ASan,
+  x86, and no-cuDNN lanes, and no-exception CPU lanes once those run unit tests; dropping a variant needs explicit
+  approval. Minimal builds are out of scope: they disable many operator tests.
 - Decide where EP-specific comparison tolerances live. The design forbids tolerances in profiles, so tests that vary
   tolerance by EP need a case-level mechanism or another reviewed approach.
-- Define the support-exclusion policy: who reviews profile skips, how reasons are recorded, and how stale skips are
-  found.
+- Define the support-exclusion policy: who reviews skips, how reasons are recorded, and how stale skips are found.
 
 **Exit:** inventory and decisions are recorded here and reviewed by the affected EP owners.
 
-### R1: Runner and workflow portability
+### R1: Shared conformance library
 
-- Build the runner as part of the main build on Linux and macOS, including containerized Linux builds.
-- Generalize the [provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml), or add OS-specific
-  siblings, so any EP workflow can pass the runner, runtime, cases, profile, and source commit, and retain reports.
-- Carry the runner and generated cases as artifacts across build/test job splits, such as Linux CUDA and TensorRT.
-- Make sure each enabled lane produces the shared ORT library that the runner loads.
-- Route corpus, generator, runner, profile, and relevant public API changes to all enabled lanes through workflow
-  triggers.
+- Extract case loading and validation, comparison, the per-case protocol, and report generation from the runner into
+  a library compiled by both the standalone runner project and ORT's unit-test build.
+- Make the library exception-free: errors are returned as values, JSON is parsed without throwing, and file system
+  calls use error-code overloads.
+- Define the target interface: create a session for a case under the shared session policy (CPU fallback disabled,
+  graph optimizations disabled), report node-to-EP assignment, and run a dataset.
+- Reduce the runner to plugin EPs and the CPU baseline, removing its other built-in EP paths and profile options.
 
-**Exit:** CPU conformance runs blocking on at least one Windows, Linux, and macOS lane.
+**Exit:** the runner uses the library and its existing tests pass; the library has focused unit tests, including in
+an exception-free configuration.
 
-### R2: Provider setup and profiles
+### R2: Built-in EP adapter
 
-- Add adapters only where the generic append path does not apply: TensorRT and NNAPI. Verify the generic path for
-  OpenVINO, XNNPACK, WebGPU, and CoreML on real devices.
-- Add a profile for each EP and lane configuration, with options matching that lane's `OpTester` defaults.
-- Start every profile with no skips. Add a skip only for a case that fails on that EP, with a reason. A skip must not
-  hide a runner or harness defect.
-- Add focused runner tests for each new adapter's option validation and failure modes.
+- Add a parameterized GoogleTest to `onnxruntime_provider_test` over each built-in EP in the build and each generated
+  case, with targets built on `OpTester`'s `DefaultXxxExecutionProvider()` factories.
+- Make generated cases available in each build's test data, so existing test-data delivery reaches Android, iOS, and
+  Wasm.
+- Keep per-EP skip lists with reasons. An EP that does not claim a case's node needs an explicit skip; it is not
+  silently ignored as in `OpTester`.
 
-**Exit:** each in-scope EP has a reviewed profile and passes the shared corpus with verified target assignment and no
-CPU fallback on a machine with the real device.
+**Exit:** the adapter passes the corpus for the CPU EP on Windows, with the same results as the runner.
 
-### R3: Desktop lane enablement
+### R3: Lane enablement
 
-Enable blocking execution in the existing EP workflows, in waves so that one EP's failures do not stall others:
+Enable blocking execution lane by lane, in waves so that one EP's failures do not stall others. Built-in lanes need
+only the generated cases and skip lists, since they already run `onnxruntime_provider_test`; plugin lanes add a runner
+step with a plugin profile.
 
-1. CPU on Linux and macOS; CUDA on Windows and Linux; DirectML.
-2. TensorRT, OpenVINO, WebGPU on Windows and macOS, desktop XNNPACK, macOS CoreML, and the CUDA plugin lanes.
-3. Any additional build variants chosen in R0, and Linux WebGPU if its test job is re-enabled.
+1. CPU in all lanes and variants, including Android, iOS, and Wasm under Node.
+2. CUDA, DirectML, WebGPU, XNNPACK, CoreML, and NNAPI built-in lanes.
+3. Plugin lanes (CUDA and WebGPU plugins) through the runner; then retire `onnxruntime_provider_test`'s dynamic plugin
+   EP support for conformance.
+4. TensorRT and OpenVINO if required, and Linux WebGPU if its test job is re-enabled.
 
-**Exit per lane:** all canonical cases execute blocking with retained reports, verified target assignment, fallback
+**Exit per lane:** all canonical cases execute blocking with retained results, verified target assignment, fallback
 prohibition, and trigger routing.
 
-### R4: Lanes outside the native runner
+### R4: Remaining hosts
 
-The runner needs C++ exceptions, dynamic library loading, and full ONNX model loading. These lanes need another host
-or an approved coverage decision:
+- Browser WebGPU needs a JS host, coordinated with the Web/Wasm workstream.
+- No-exception CPU lanes need CI that runs unit tests with exceptions disabled; the exception-free library and adapter
+  make the conformance part ready for it.
 
-| Lane | Candidate approaches |
-| --- | --- |
-| Android emulator (CPU, NNAPI) | Cross-compile the runner and run it through `adb`; or replay cases through a GoogleTest adapter in an existing test binary |
-| iOS simulator (CPU, XNNPACK) | GoogleTest adapter in the existing test app; or a simulator-hosted runner. CoreML is covered on macOS desktop. |
-| No-exception and minimal builds | GoogleTest adapter, with ORT-format conversion for minimal builds; or an approved coverage reduction |
-| Wasm and browser (CPU, WebGPU) | Separate Wasm/browser host, coordinated with the Web/Wasm workstream |
-
-A GoogleTest adapter would replay the same generated artifacts through the shared comparator. It must not become a
-second corpus or validator.
-
-**Exit:** each lane either runs the shared corpus blocking or has an approved, recorded coverage decision.
+**Exit:** each remaining lane either runs the shared corpus blocking or has an approved, recorded coverage decision.
 
 ### R5: Migration tooling
 
@@ -149,8 +153,9 @@ migrated by deleting it, ahead of the full readiness gate.
 
 Migration begins in earnest when:
 
-- Every in-scope lane runs the shared corpus blocking (R3) or has an approved R4 decision.
-- Profiles are reviewed, every skip has a reason, and the R0 tolerance and exclusion policies are in place.
+- Every in-scope lane runs the shared corpus blocking (R3) or has an approved coverage decision (R4).
+- Skip lists and profiles are reviewed, every skip has a reason, and the R0 tolerance and exclusion policies are in
+  place.
 - R5 tooling is complete and the pilot family passes.
 
 The pilot cases are the exception: each may be migrated before the gate once every lane where its C++ test runs
@@ -167,7 +172,7 @@ results on every applicable lane. Format or runner extensions needed by a family
 | Corpus cases fail on EPs that `OpTester` silently ran on CPU | Assignment checks surface this; record reasoned skips instead of weakening checks |
 | One EP's enablement stalls the gate | Enable in independent waves; track each lane separately |
 | GPU and device runner capacity | Reuse existing test jobs rather than adding jobs |
-| Mobile, minimal, and Wasm hosts take longest | Start R0 decisions early and run R4 in parallel |
+| Generated cases must reach every lane's test data | Generate cases in the build so existing test-data delivery carries them |
 | JSON format grows ad hoc | Extend only for a concrete family's needs, with focused tests |
 
 ## Open questions
@@ -176,6 +181,5 @@ results on every applicable lane. Format or runner extensions needed by a family
 - Are the built-in TensorRT and OpenVINO lanes required? Both run `OpTester` tests on every pull request today, so
   excluding them means deleting migrated C++ tests reduces their coverage. Both EPs also exist as plugin EPs, which
   could adopt the corpus instead; if so, record the reduction as an approved R0 decision.
-- Which R4 approach is used for each mobile, minimal, and Wasm lane?
 - Where EP-specific tolerances live.
 - Whether `package_cases.py` is needed before release publication.
