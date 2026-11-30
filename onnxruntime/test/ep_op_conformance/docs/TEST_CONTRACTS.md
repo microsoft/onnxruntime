@@ -15,14 +15,20 @@ document contains the following fields. All fields are required unless noted.
 | Object | Fields and rules |
 | --- | --- |
 | Document | Nonempty `cases` array |
-| Case | `id`, nonempty `operator` string, positive integer `opset`, `inputs`, nonempty `outputs`, `comparison` |
+| Case | `id`, nonempty `operator` string, positive integer `opset`, `inputs`, nonempty `outputs` |
 | Case addition | Optional string `domain`, default `""` (ONNX); `"ai.onnx"` is normalized to `""` |
+| Case addition | Optional nonempty `attributes` object mapping each attribute name to `{"type": ..., "value": ...}` |
+| Case addition | Optional nonempty `comparison` object; see below |
 | Case addition | Optional `migrated_from` object with nonempty `suite` and `test` strings naming the Google Test the case was exported from |
 | Tensor | Nonempty `name`, concrete `shape`, flat numeric `values` array |
 | Input addition | Optional boolean `initializer`, default `false`; not allowed on outputs |
-| Comparison | Numeric `atol` and `rtol`, boolean `nan_equal`; applied to every output of this authored case |
+| Attribute | `type` `"int"` with an int64 `value`, or `"ints"` with an array of int64 values; other types are rejected |
+| Comparison | Optional numeric `atol` (default `1e-5`) and `rtol` (default `1e-4`), optional boolean `nan_equal` (default `true`); each omitted field takes its default; applied to every output of this authored case |
 
-The generator creates one node in the selected domain without attributes and one dataset per case. The node's domain
+The generator creates one node in the selected domain with the authored attributes and one dataset per case.
+Attributes carry an explicit type because JSON does not reliably distinguish integer and floating-point numbers;
+attributes that are not listed take the operator schema's defaults. The comparison defaults match `OpTester`'s
+float32 inference defaults, so tests that rely on those defaults can omit `comparison`. The node's domain
 and its opset import use the same domain; `opset` is the version within that domain, not always the ONNX opset.
 For example, `"domain": "com.microsoft"`, `"operator": "Gelu"`, and `"opset": 1` select the ORT contrib Gelu operator.
 Omitting `domain` or spelling the ONNX domain as `""` or `"ai.onnx"` produces identical artifacts. All tensors are

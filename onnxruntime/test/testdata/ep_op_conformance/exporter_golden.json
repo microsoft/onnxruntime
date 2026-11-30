@@ -1,17 +1,18 @@
 {
   "cases": [
     {
-      "id": "ai.onnx.Mul.opset14.exporter_golden",
-      "operator": "Mul",
-      "opset": 14,
+      "id": "ai.onnx.Concat.opset13.exporter_golden",
+      "operator": "Concat",
+      "opset": 13,
+      "attributes": {"axis": {"type": "int", "value": 0}},
       "inputs": [
-        {"name": "A", "shape": [2, 2], "values": [-0.0, 7.03853069e-26, 1.5, -2]},
-        {"name": "B", "shape": [2], "values": [1, 1], "initializer": true}
+        {"name": "A", "shape": [2], "values": [-0.0, 7.03853069e-26]},
+        {"name": "B", "shape": [2], "values": [1.5, -2], "initializer": true}
       ],
       "outputs": [
-        {"name": "Y", "shape": [2, 2], "values": [-0.0, 7.03853069e-26, 1.5, -2]}
+        {"name": "Y", "shape": [4], "values": [-0.0, 7.03853069e-26, 1.5, -2]}
       ],
-      "comparison": {"atol": 1e-05, "rtol": 0.0001, "nan_equal": true},
+      "comparison": {"atol": 0.0},
       "migrated_from": {"suite": "EpOpConformanceExportTest", "test": "MatchesGoldenDefinition"}
     }
   ]

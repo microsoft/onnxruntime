@@ -39,8 +39,6 @@ namespace {
 
 // Authoring JSON keeps values inline for review; larger tensors need a reference format first.
 constexpr int64_t kMaxInlineElements = 1024;
-constexpr float kDefaultAbsoluteTolerance = 1e-5f;
-constexpr float kDefaultRelativeTolerance = 1e-4f;
 
 std::string Quote(const std::string& text) { return nlohmann::json(text).dump(); }
 
@@ -71,8 +69,8 @@ std::string FormatFloat(float value) {
 template <typename Container, typename Format>
 std::string JoinArray(const Container& values, Format format) {
   std::string text = "[";
-  for (size_t index = 0; index < values.size(); ++index) {
-    text += (index == 0 ? "" : ", ") + format(values[index]);
+  for (const auto& value : values) {
+    text += (text.size() == 1 ? "" : ", ") + format(value);
   }
   return text + "]";
 }
@@ -207,14 +205,22 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
               ep_op_conformance_export_id_, "' to start with '", id_prefix, "'");
   // Exported attributes are exactly those the test authored. Graph resolution also fills in schema defaults, which
   // the generated model receives as well; any other attribute is unrepresentable.
-  std::map<std::string, std::string> authored;
+  std::map<std::string, ONNX_NAMESPACE::AttributeProto> authored;
   for (const auto& attribute : AuthoredAttributes()) {
-    authored.emplace(attribute.name(), attribute.SerializeAsString());
+    ORT_ENFORCE(authored.emplace(attribute.name(), attribute).second,
+                "EP op conformance export found attribute '", attribute.name(), "' set more than once");
   }
-  ORT_ENFORCE(authored.empty(), "EP op conformance export does not support authored node attributes yet; '",
-              authored.empty() ? std::string() : authored.begin()->first, "' is set by the test");
   const auto* schema = ONNX_NAMESPACE::OpSchemaRegistry::Schema(node.op_type(), static_cast<int>(opset), domain);
+  size_t authored_in_node = 0;
   for (const auto& attribute : node.attribute()) {
+    const auto authored_entry = authored.find(attribute.name());
+    if (authored_entry != authored.end()) {
+      ORT_ENFORCE(authored_entry->second.SerializeAsString() == attribute.SerializeAsString(),
+                  "EP op conformance export found attribute '", attribute.name(),
+                  "' changed from its authored value");
+      ++authored_in_node;
+      continue;
+    }
     bool is_default = false;
     if (schema != nullptr) {
       const auto entry = schema->attributes().find(attribute.name());
@@ -223,6 +229,22 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
     }
     ORT_ENFORCE(is_default, "EP op conformance export found attribute '", attribute.name(),
                 "' that the test did not author and that differs from the schema default");
+  }
+  ORT_ENFORCE(authored_in_node == authored.size(),
+              "EP op conformance export requires every authored attribute on the exported node");
+  std::string attributes;
+  for (const auto& [name, attribute] : authored) {
+    std::string typed;
+    if (attribute.type() == ONNX_NAMESPACE::AttributeProto::INT) {
+      typed = "{\"type\": \"int\", \"value\": " + std::to_string(attribute.i()) + "}";
+    } else if (attribute.type() == ONNX_NAMESPACE::AttributeProto::INTS) {
+      typed = "{\"type\": \"ints\", \"value\": " +
+              JoinArray(attribute.ints(), [](int64_t value) { return std::to_string(value); }) + "}";
+    } else {
+      ORT_THROW("EP op conformance export supports only int and ints attributes; '", name, "' has type ",
+                ONNX_NAMESPACE::AttributeProto::AttributeType_Name(attribute.type()));
+    }
+    attributes += std::string(attributes.empty() ? "" : ", ") + Quote(name) + ": " + typed;
   }
 
   std::set<size_t> initializer_indexes(initializer_indexes_.begin(), initializer_indexes_.end());
@@ -270,7 +292,9 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
   ORT_ENFORCE(!output_data_.empty() && static_cast<size_t>(node.output_size()) == output_data_.size() &&
                   static_cast<size_t>(graph.output_size()) == output_data_.size(),
               "EP op conformance export requires authored expected data for every node and graph output");
-  std::optional<std::pair<float, float> > tolerance;
+  // Only tolerances the test set explicitly are written; the generator applies the same float32 inference defaults
+  // that OpTester uses for unset ones.
+  std::optional<std::pair<std::optional<float>, std::optional<float> > > tolerance;
   for (size_t index = 0; index < output_data_.size(); ++index) {
     const auto& output = output_data_[index];
     const auto& name = output.def.Name();
@@ -279,14 +303,22 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
                 "EP op conformance export requires node and graph outputs to match the authored outputs in order");
     ORT_ENFORCE(!output.validation_params.sort_output, "EP op conformance export does not support sorted outputs");
     CheckDeclaredTensor(graph.output(static_cast<int>(index)), output.data);
-    const std::pair<float, float> policy{output.validation_params.absolute_error.value_or(kDefaultAbsoluteTolerance),
-                                         output.validation_params.relative_error.value_or(kDefaultRelativeTolerance)};
-    ORT_ENFORCE(std::isfinite(policy.first) && std::isfinite(policy.second) && policy.first >= 0 &&
-                    policy.second >= 0,
-                "EP op conformance export requires finite nonnegative tolerances");
+    const std::pair<std::optional<float>, std::optional<float> > policy{output.validation_params.absolute_error,
+                                                                        output.validation_params.relative_error};
+    for (const auto& value : {policy.first, policy.second}) {
+      ORT_ENFORCE(!value || (std::isfinite(*value) && *value >= 0),
+                  "EP op conformance export requires finite nonnegative tolerances");
+    }
     ORT_ENFORCE(!tolerance || *tolerance == policy,
                 "EP op conformance export does not support different tolerances per output yet");
     tolerance = policy;
+  }
+  std::string comparison;
+  if (tolerance->first) {
+    comparison = "\"atol\": " + FormatFloat(*tolerance->first);
+  }
+  if (tolerance->second) {
+    comparison += std::string(comparison.empty() ? "" : ", ") + "\"rtol\": " + FormatFloat(*tolerance->second);
   }
 
   const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
@@ -307,12 +339,16 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
     document += "      \"domain\": " + Quote(domain) + ",\n";
   }
   document += "      \"operator\": " + Quote(node.op_type()) + ",\n" +
-              "      \"opset\": " + std::to_string(opset) + ",\n" +
-              "      \"inputs\": [\n" + inputs + "\n      ],\n" +
-              "      \"outputs\": [\n" + outputs + "\n      ],\n" +
-              "      \"comparison\": {\"atol\": " + FormatFloat(tolerance->first) +
-              ", \"rtol\": " + FormatFloat(tolerance->second) + ", \"nan_equal\": true},\n" +
-              "      \"migrated_from\": {\"suite\": " + Quote(test_info->test_suite_name()) +
+              "      \"opset\": " + std::to_string(opset) + ",\n";
+  if (!attributes.empty()) {
+    document += "      \"attributes\": {" + attributes + "},\n";
+  }
+  document += "      \"inputs\": [\n" + inputs + "\n      ],\n" +
+              "      \"outputs\": [\n" + outputs + "\n      ],\n";
+  if (!comparison.empty()) {
+    document += "      \"comparison\": {" + comparison + "},\n";
+  }
+  document += "      \"migrated_from\": {\"suite\": " + Quote(test_info->test_suite_name()) +
               ", \"test\": " + Quote(test_info->name()) + "}\n    }\n  ]\n}\n";
 
   // Applicability belongs in EP profiles, so provider restrictions are reported for the migration audit.

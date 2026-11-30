@@ -77,10 +77,58 @@ def migrated_from(case):
     return {"migrated_from": {"suite": origin["suite"], "test": origin["test"]}}
 
 
+# The OpTester float32 inference defaults, used for any comparison field a definition omits.
+DEFAULT_COMPARISON = {"atol": 1e-5, "rtol": 1e-4, "nan_equal": True}
+
+
+def comparison_policy(case):
+    comparison = case.get("comparison", {})
+    validate_fields(comparison, (), ("atol", "rtol", "nan_equal"))
+    if "comparison" in case and not comparison:
+        raise ValueError("Empty comparison object; omit it to use the defaults")
+    if any(
+        type(comparison[key]) not in (int, float) or not math.isfinite(comparison[key]) or comparison[key] < 0
+        for key in ("atol", "rtol")
+        if key in comparison
+    ):
+        raise ValueError("Invalid comparison tolerance")
+    if any(comparison[key] > float.fromhex("0x1.fffffep+127") for key in ("atol", "rtol") if key in comparison):
+        raise ValueError("Comparison tolerances must fit float32")
+    if "nan_equal" in comparison and type(comparison["nan_equal"]) is not bool:
+        raise ValueError("Invalid NaN policy")
+    return {**DEFAULT_COMPARISON, **comparison}
+
+
+def is_int64(value):
+    return type(value) is int and -(2**63) <= value < 2**63
+
+
+def attributes(case):
+    definitions = case.get("attributes", {})
+    if not isinstance(definitions, dict) or ("attributes" in case and not definitions):
+        raise ValueError("Attributes must be a nonempty object; omit it when there are none")
+    result = []
+    for name in sorted(definitions):
+        definition = definitions[name]
+        validate_fields(definition, ("type", "value"))
+        kind, value = definition["type"], definition["value"]
+        if not name:
+            raise ValueError("Attribute names must be nonempty")
+        if kind == "int" and is_int64(value):
+            result.append(onnx.AttributeProto(name=name, type=onnx.AttributeProto.INT, i=value))
+        elif kind == "ints" and isinstance(value, list) and all(is_int64(item) for item in value):
+            result.append(onnx.AttributeProto(name=name, type=onnx.AttributeProto.INTS, ints=value))
+        else:
+            raise ValueError(f"Invalid attribute '{name}': supported types are int and ints with int64 values")
+    return result
+
+
 def write_cases(cases, definitions, destination, identities):
     for case in cases:
         validate_fields(
-            case, ("id", "operator", "opset", "inputs", "outputs", "comparison"), ("domain", "migrated_from")
+            case,
+            ("id", "operator", "opset", "inputs", "outputs"),
+            ("domain", "attributes", "comparison", "migrated_from"),
         )
         identity = case["id"]
         directory = case_directory_name(identity)
@@ -99,17 +147,7 @@ def write_cases(cases, definitions, destination, identities):
             or case["opset"] <= 0
         ):
             raise ValueError("Invalid operator or opset")
-        comparison = case["comparison"]
-        validate_fields(comparison, ("atol", "rtol", "nan_equal"))
-        if any(
-            type(comparison[key]) not in (int, float) or not math.isfinite(comparison[key]) or comparison[key] < 0
-            for key in ("atol", "rtol")
-        ):
-            raise ValueError("Invalid comparison tolerance")
-        if any(comparison[key] > float.fromhex("0x1.fffffep+127") for key in ("atol", "rtol")):
-            raise ValueError("Comparison tolerances must fit float32")
-        if type(comparison["nan_equal"]) is not bool:
-            raise ValueError("Invalid NaN policy")
+        comparison = comparison_policy(case)
         if not isinstance(case["inputs"], list) or not isinstance(case["outputs"], list):
             raise ValueError("Inputs and outputs must be arrays")
         inputs = [tensor(value, allow_initializer=True) for value in case["inputs"]]
@@ -133,6 +171,7 @@ def write_cases(cases, definitions, destination, identities):
             name="node1",
             domain=domain or None,
         )
+        node.attribute.extend(attributes(case))
         graph = helper.make_graph(
             [node],
             identity,

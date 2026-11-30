@@ -1,6 +1,6 @@
 # C++ OpTester Exporter to JSON Plan
 
-Status: In progress. Commits 1 through 4 are implemented; commit 5 (pilot cases) awaits pilot selection. This plan
+Status: In progress. Commits 1 through 4 are implemented; commit 5 (pilot cases) is in progress. This plan
 describes work for one pull request: change the exporter to write authoring JSON, then
 use it to add one or more pilot cases exported from real C++ tests. Pilot cases are not migrations: their C++ tests
 are retained until the relevant EP lanes run the conformance corpus, after which a follow-up step deletes them. The
@@ -36,10 +36,19 @@ Broader graph forms, attributes, dtypes, non-finite values, optional inputs, and
 when a concrete migration requires them. Such extensions need explicit format rules, generator support, and focused
 tests before the exporter emits them, and land together with a pilot or migrated case that exercises them.
 
-Format support for this pull request is minimal and not yet final; it is settled by the pilot cases selected in
-commit 5. Candidate extensions, included only if a selected case needs them, are per-output comparison overrides
-(an optional `comparison` on an output object), attributes (which need explicit types, since JSON does not reliably
-distinguish `1` from `1.0`), and int64 tensors.
+Format support for this pull request stays minimal, driven by the pilot cases in commit 5:
+
+- **Typed attributes.** An optional case-level `attributes` map gives each attribute an explicit `type` and `value`,
+  since JSON does not reliably distinguish `1` from `1.0`. The pilot needs `int` and `ints`; other types are rejected
+  until a case needs them. The exporter writes exactly the attributes the test authored, recovered from `OpTester`'s
+  recorded attribute setters before graph resolution adds schema defaults. Every other attribute in the resolved node
+  must equal the schema default, looked up from the operator schema rather than hardcoded.
+- **Optional comparison.** Case-level `comparison` and each of its fields are optional, defaulting to `atol` 1e-5,
+  `rtol` 1e-4, and `nan_equal` true, the `OpTester` float32 inference defaults. The exporter writes only the
+  tolerances the test set explicitly; `OpTester` treats a `0.0f` tolerance argument to `AddOutput` as unset, while
+  `SetOutputAbsErr`/`SetOutputRelErr` can set an exact 0.
+
+Per-output comparison overrides, other attribute types, and other dtypes remain candidates for later cases.
 
 ## Commit sequence
 
@@ -140,12 +149,21 @@ the only CI case source.
 
 ### 5. Add pilot cases
 
-- Select one or more generic C++ tests as pilot cases. Prefer tests applicable to most EPs whose needs fit the
-  minimal format or require only small, well-defined extensions. The selection is not yet made.
-- Add any format extensions the selected cases require, each with generator support, exporter support, allowlist
-  extension, golden-file coverage, and focused tests.
-- Apply steps 1 through 4 of the offline case migration procedure below to each selected case and check in the
-  resulting JSON under `cases/`.
+- Add the pilot cases, exported from these existing tests:
+
+  | Case ID | Source test | Exercises |
+  | --- | --- | --- |
+  | `ai.onnx.Softmax.opset7.simple` | `SoftmaxOperator.Simple` | No authored attributes |
+  | `ai.onnx.Softmax.opset7.axis2_3d` | `SoftmaxOperator.ThreeAndFourDimsLastAxis` | `int` attribute |
+  | `ai.onnx.Softmax.opset7.axis3_4d` | `SoftmaxOperator.ThreeAndFourDimsLastAxis` | `int` attribute |
+  | `ai.onnx.Transpose.opset7.perm_1_0` | `TransposeOpTest.TwoDim` | `ints` attribute |
+  | `ai.onnx.Transpose.opset21.perm_1_0` | `TransposeOpTest.TwoDim` | `ints` attribute, newer opset |
+
+- Add the format extensions above, each with generator support, exporter support, allowlist extension, golden-file
+  coverage, and focused tests.
+- Apply steps 1 through 4 of the offline case migration procedure below to each case and check in the resulting
+  JSON under `cases/`. These tests create testers in helpers, so export by temporarily editing the helper locally to
+  configure export with an ID derived from its parameters; the edit is not committed.
 - Retain every original C++ test. Pilot cases are not migrated: the lanes that run the C++ tests do not yet run the
   conformance corpus, so deleting them would lose coverage.
 

@@ -141,7 +141,7 @@ uses `test_data_set_0/`; manifests record relative paths, so other layouts remai
 
 ### Authoring JSON (revised draft)
 
-The bounded generator represents one node in an authored domain without attributes, subgraphs, or functions. Its model
+The bounded generator represents one node in an authored domain with typed attributes, without subgraphs or functions. Its model
 uses IR version 10, one opset import for that domain, and node name `node1`. This is not yet a general ONNX graph language.
 Unknown fields and unsupported representations must be rejected, not silently ignored. Authoring JSON has no version
 field because only the generator in the same source tree reads it. The generator accepts one or more definition files
@@ -150,9 +150,10 @@ or directories of `*.json` files and enforces unique case IDs across all of them
 | Object | Fields and constraints |
 | --- | --- |
 | Document | Nonempty `cases` array |
-| Case | Required `id`, `operator`, `opset`, `inputs`, `outputs`, `comparison`; no run-count field |
+| Case | Required `id`, `operator`, `opset`, `inputs`, `outputs`; no run-count field |
 | `id` | Structured case ID following the convention below; unique ignoring ASCII case; stable semantic identity, not an ordinal |
 | `domain` | Optional string, default `""` (ONNX); `"ai.onnx"` is normalized to `""`; other domains are preserved |
+| `attributes` | Optional nonempty map from attribute name to `{type, value}`; `int` (int64) and `ints` (int64 array) only; unlisted attributes take schema defaults |
 | `migrated_from` | Optional `{suite, test}` naming the Google Test the case was exported from; copied into manifest `source` |
 | `operator`, `opset` | Operator name and positive integer opset within the selected domain; generated model must pass ONNX checking; custom-domain schemas are validated by the target runtime |
 | `inputs` | Ordered array of tensor definitions; order is the node input order; unique nonempty names |
@@ -160,7 +161,7 @@ or directories of `*.json` files and enforces unique case IDs across all of them
 | Tensor | Required `name`, `shape`, `values`; optional boolean `initializer` for an input, default false |
 | `shape`, `values` | Concrete nonnegative integer dimensions; `[]` means scalar; float32 values with exactly the shape's element count; zero dimensions imply zero elements |
 | `initializer` | True retains that input in the model's initializers and omits it from runtime feeds; not a comparison option |
-| `comparison` | Required `atol`, `rtol` (finite nonnegative numbers) and `nan_equal` (boolean); expanded to a policy for each output |
+| `comparison` | Optional; optional `atol` (default 1e-5), `rtol` (default 1e-4) as finite nonnegative numbers and `nan_equal` (default true); resolved and expanded to a policy for each output |
 
 New IDs follow the [case ID convention](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#case-ids):
 `<domain>.<operator>.opset<version>.<descriptive_variant>`, with no mandatory dtype slot. IDs are stable and
@@ -171,7 +172,7 @@ without restricting domain prefixes. Manifests, reports, and skip profiles retai
 
 This subset has implicit float32 type, finite JSON values representable as finite float32, one generated dataset, and
 one execution per dataset. No `repeat_count` exists in authoring JSON or manifest v1. JSON definitions cannot express
-missing optional slots, attributes, arbitrary graphs, expected errors, or custom validators.
+missing optional slots, other attribute types, arbitrary graphs, expected errors, or custom validators.
 The generator must reject these rather than coerce them into this subset. Authored values are converted to float32
 once; generation must not obtain expected values by executing the EP under test.
 
@@ -237,11 +238,12 @@ inference and assertions. It is capture-and-continue, not export-and-return or C
 tester does not export a second invocation; separate variants need explicit identities and capture instances.
 
 Export accepts a test only when its model is exactly what the generator rebuilds from the emitted JSON: one node
-without non-default attributes, inputs and outputs matching the authored data in order, initializers only as
+whose attributes are either authored by the test (exported as typed `int`/`ints`) or equal to the schema default,
+inputs and outputs matching the authored data in order, initializers only as
 initializers, and float32 tensors with concrete declared shapes. It also rejects `num_run_calls_ != 1`, custom or
 disabled verification, expected failures, custom registries, custom session/run/resolve settings, sorted outputs,
 missing optional values, non-finite values, tensors above 1,024 elements, and differing per-output tolerances.
-Defaulted tolerances are written as the inference defaults, and training builds are rejected. Floats are written as
+Only explicitly set tolerances are written, and training builds, whose defaults differ, are rejected. Floats are written as
 the shortest text that round-trips through the generator's double parse, preserving signed zero. It never overwrites
 an existing file. These checks prevent silent weakening of supported exports;
 they do not discover arbitrary assertions after `Run()`/`GetFetches()`, provider-dependent guards, or applicability.

@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -327,6 +328,75 @@ class GenerationTest(unittest.TestCase):
             generate([first, second], self.destination)
         self.assertFalse(self.destination.exists())
 
+    def manifest_comparison(self, case):
+        return json.loads((self.destination / case_directory_name(case["id"]) / "case.json").read_text())["comparison"]
+
+    def test_comparison_fields_default_independently(self):
+        cases = self.basic_cases()[:3]
+        del cases[0]["comparison"]
+        cases[1]["comparison"] = {"atol": 0}
+        cases[2]["comparison"] = {"rtol": 0.5, "nan_equal": False}
+        generate(self.write_definitions(self.definitions, cases), self.destination)
+        self.assertEqual(self.manifest_comparison(cases[0]), {"Y": {"atol": 1e-5, "rtol": 1e-4, "nan_equal": True}})
+        self.assertEqual(self.manifest_comparison(cases[1]), {"Y": {"atol": 0, "rtol": 1e-4, "nan_equal": True}})
+        self.assertEqual(self.manifest_comparison(cases[2]), {"Y": {"atol": 1e-5, "rtol": 0.5, "nan_equal": False}})
+
+    def test_empty_comparison_rejected(self):
+        cases = self.basic_cases()
+        cases[0]["comparison"] = {}
+        with self.assertRaisesRegex(ValueError, "Empty comparison"):
+            generate(self.write_definitions(self.definitions, cases), self.destination)
+
+    def test_typed_attributes_generate_attribute_protos(self):
+        cases = self.basic_cases()[:1]
+        cases[0].update(
+            id="ai.onnx.Transpose.opset7.attributes",
+            operator="Transpose",
+            opset=7,
+            inputs=[{"name": "X", "shape": [1, 2], "values": [1, 2]}],
+            outputs=[{"name": "Y", "shape": [2, 1], "values": [1, 2]}],
+            attributes={"perm": {"type": "ints", "value": [1, 0]}},
+        )
+        generate(self.write_definitions(self.definitions, cases), self.destination)
+        model = onnx.load(self.destination / case_directory_name(cases[0]["id"]) / "model.onnx")
+        attribute = model.graph.node[0].attribute[0]
+        self.assertEqual(
+            (attribute.name, attribute.type, list(attribute.ints)), ("perm", onnx.AttributeProto.INTS, [1, 0])
+        )
+
+        shutil.rmtree(self.destination)
+        cases[0].update(
+            id="ai.onnx.Softmax.opset7.attributes",
+            operator="Softmax",
+            inputs=[{"name": "X", "shape": [1, 2], "values": [0, 0]}],
+            outputs=[{"name": "Y", "shape": [1, 2], "values": [0.5, 0.5]}],
+            attributes={"axis": {"type": "int", "value": -1}},
+        )
+        generate(self.write_definitions(self.definitions, cases), self.destination)
+        model = onnx.load(self.destination / case_directory_name(cases[0]["id"]) / "model.onnx")
+        attribute = model.graph.node[0].attribute[0]
+        self.assertEqual((attribute.name, attribute.type, attribute.i), ("axis", onnx.AttributeProto.INT, -1))
+
+    def test_invalid_attributes_rejected(self):
+        for definitions in (
+            {},
+            [],
+            {"axis": {"type": "int", "value": 1.0}},
+            {"axis": {"type": "int", "value": True}},
+            {"axis": {"type": "int", "value": 2**63}},
+            {"axis": {"type": "float", "value": 1.0}},
+            {"axis": {"value": 1}},
+            {"perm": {"type": "ints", "value": [1, "0"]}},
+            {"perm": {"type": "ints", "value": 1}},
+            {"": {"type": "int", "value": 1}},
+        ):
+            with self.subTest(attributes=definitions):
+                cases = self.basic_cases()
+                cases[0]["attributes"] = definitions
+                with self.assertRaises(ValueError):
+                    generate(self.write_definitions(self.definitions, cases), self.destination)
+                self.assertFalse(self.destination.exists())
+
     def test_empty_directory_rejected(self):
         empty = self.root / "empty"
         empty.mkdir()
@@ -348,7 +418,7 @@ class GenerationTest(unittest.TestCase):
         # The C++ exporter test checks that it writes this same file.
         golden = ROOT.parent / "testdata/ep_op_conformance/exporter_golden.json"
         generate(golden, self.destination)
-        case = self.destination / "case-ai.onnx.Mul.opset14.exporter_golden"
+        case = self.destination / "case-ai.onnx.Concat.opset13.exporter_golden"
         manifest = json.loads((case / "case.json").read_text())
         self.assertEqual(
             manifest["source"],
@@ -357,16 +427,24 @@ class GenerationTest(unittest.TestCase):
                 "migrated_from": {"suite": "EpOpConformanceExportTest", "test": "MatchesGoldenDefinition"},
             },
         )
-        expected = [0x80000000, 0x15AE43FD, 0x3FC00000, 0xC0000000]
+        self.assertEqual(manifest["comparison"], {"Y": {"atol": 0.0, "rtol": 1e-4, "nan_equal": True}})
 
         def bits(tensor):
             return numpy_helper.to_array(tensor).astype("<f4").view("<u4").ravel().tolist()
 
-        for relative in (*manifest["datasets"][0]["inputs"], *manifest["datasets"][0]["outputs"]):
-            self.assertEqual(bits(onnx.load_tensor(str(case / relative))), expected)
+        self.assertEqual(len(manifest["datasets"][0]["inputs"]), 1)
+        self.assertEqual(
+            bits(onnx.load_tensor(str(case / manifest["datasets"][0]["inputs"][0]))), [0x80000000, 0x15AE43FD]
+        )
+        self.assertEqual(
+            bits(onnx.load_tensor(str(case / manifest["datasets"][0]["outputs"][0]))),
+            [0x80000000, 0x15AE43FD, 0x3FC00000, 0xC0000000],
+        )
         model = onnx.load(case / "model.onnx")
         self.assertEqual([initializer.name for initializer in model.graph.initializer], ["B"])
-        self.assertEqual(bits(model.graph.initializer[0]), [0x3F800000, 0x3F800000])
+        self.assertEqual(bits(model.graph.initializer[0]), [0x3FC00000, 0xC0000000])
+        attribute = model.graph.node[0].attribute[0]
+        self.assertEqual((attribute.name, attribute.type, attribute.i), ("axis", onnx.AttributeProto.INT, 0))
 
 
 class SourceKitTest(unittest.TestCase):

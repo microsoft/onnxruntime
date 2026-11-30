@@ -60,9 +60,12 @@ python "$Conformance/tools/create_cases_from_json.py" `
   --definitions "$Conformance/cases" --output "$Cases"
 ```
 
-The generator supports a single node without attributes and one float32 dataset. The optional `domain` field
-defaults to the ONNX domain (`ai.onnx`). For an ORT contrib operator, for example, use `"domain": "com.microsoft"`,
-`"operator": "Gelu"`, and `"opset": 1`. The opset version applies to the selected domain.
+The generator supports a single node with typed `int` and `ints` attributes and one float32 dataset. The optional
+`domain` field defaults to the ONNX domain (`ai.onnx`). For an ORT contrib operator, for example, use
+`"domain": "com.microsoft"`, `"operator": "Gelu"`, and `"opset": 1`. The opset version applies to the selected domain.
+Give each attribute an explicit type, for example `"attributes": {"axis": {"type": "int", "value": 1}}`; omitted
+attributes take the schema defaults. `comparison` and each of its fields are optional and default to `atol` 1e-5,
+`rtol` 1e-4, and `nan_equal` true.
 
 Mark a constant input with `"initializer": true` to embed it in the model rather than feed it at runtime. Use stable,
 provider-neutral IDs of the form `<domain>.<operator>.opset<version>.<variant>`, unique without case-only differences.
@@ -109,20 +112,23 @@ file. If the test excludes or restricts execution providers, the exporter report
 
 Export accepts a test only when its model is exactly what the generator rebuilds from the emitted JSON:
 
-- One node in one domain, with no attributes other than schema defaults.
+- One node in one domain. Attributes the test sets with `AddAttribute` are exported, including ones equal to the
+  default; `int` and `ints` are supported. Every other attribute must equal the operator schema's default.
 - Node inputs and outputs matching the authored inputs and outputs in order, with no missing optional inputs.
 - Float32 tensors with concrete declared shapes matching the data; no symbolic or undeclared dimensions.
 - Initializer inputs stored only as initializers; other inputs as graph inputs.
 - Finite values and at most 1,024 elements per tensor.
-- One comparison policy shared by all outputs. Tolerances left to `OpTester` defaults are written as the inference
-  defaults (`atol` 1e-5, `rtol` 1e-4); export from `ENABLE_TRAINING` builds is rejected.
+- One comparison policy shared by all outputs. Only tolerances the test set are written; unset ones are omitted and
+  take the generator's defaults, which match `OpTester`'s inference defaults. `AddOutput` treats a `0.0f` tolerance
+  argument as unset; use `SetOutputAbsErr`/`SetOutputRelErr` for an exact 0. Export from `ENABLE_TRAINING` builds,
+  whose defaults differ, is rejected.
 - One run with the standard verifier and baseline session, run, and resolve options.
 - A case ID starting with `<domain>.<operator>.opset<version>.` for the exported node and opset. `OpTester` defaults
   to ONNX opset 7 when a test does not pass one, so check the reported prefix.
 
 Anything else is rejected instead of being dropped or approximated: custom verifiers, expected failures, disabled or
-sorted verification, repeated runs, custom registries or options, and unsupported graph or value forms. Format
-extensions such as attributes or other dtypes are added only together with a case that needs them.
+sorted verification, repeated runs, custom registries or options, and unsupported graph, attribute, or value forms.
+Format extensions such as other attribute types or dtypes are added only together with a case that needs them.
 
 ### Migration procedure
 
