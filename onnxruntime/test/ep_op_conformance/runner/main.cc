@@ -1,13 +1,19 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "case_io.h"
-
-#include <chrono>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include <onnxruntime_cxx_api.h>
+
+#include "case.h"
+#include "protocol.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -16,11 +22,18 @@
 #endif
 
 namespace ep_op_conformance = onnxruntime::test::ep_op_conformance;
+using ep_op_conformance::Assignment;
+using ep_op_conformance::Case;
 using ep_op_conformance::Json;
+using ep_op_conformance::PreparedCase;
+using ep_op_conformance::Result;
+using ep_op_conformance::Status;
+using ep_op_conformance::Tensor;
 namespace fs = std::filesystem;
 
 namespace {
 
+// Loads the ORT runtime under test by path so the runner works with any compatible ORT build.
 class Runtime {
  public:
   explicit Runtime(const fs::path& path) {
@@ -62,14 +75,6 @@ class Runtime {
   Runtime(const Runtime&) = delete;
   Runtime& operator=(const Runtime&) = delete;
 
-  auto Symbol(const char* name) const {
-#ifdef _WIN32
-    return GetProcAddress(module_, name);
-#else
-    return dlsym(module_, name);
-#endif
-  }
-
   std::string version;
 
  private:
@@ -80,29 +85,100 @@ class Runtime {
 #endif
 };
 
-struct Target {
-  using DmlAppend = OrtStatus*(ORT_API_CALL*)(OrtSessionOptions*, int);
-  Json profile;
-  std::string ep_name;
-  std::vector<Ort::ConstEpDevice> devices;
-  DmlAppend dml_append{};
+void ThrowIfError(const Status& status) {
+  if (!status.ok()) {
+    throw std::runtime_error(status.message());
+  }
+}
 
-  Target(Ort::Env& env, const Runtime& runtime, const fs::path& profile_path)
-      : profile(Json::parse(ep_op_conformance::ReadFile(profile_path))), ep_name(profile.at("ep_name").get<std::string>()) {
-    ep_op_conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "options", "library",
-                                             "registration_name", "device_index", "skips"});
-    if (!profile.at("schema_version").is_number_integer() || profile.at("schema_version") != 1 || ep_name.empty()) {
+class RunnerPreparedCase : public PreparedCase {
+ public:
+  explicit RunnerPreparedCase(Ort::Session session) : session_(std::move(session)) {}
+
+  Result<std::vector<Assignment>> Assignments() const override {
+    try {
+      std::vector<Assignment> assignments;
+      for (const auto& subgraph : session_.GetEpGraphAssignmentInfo()) {
+        const std::string ep_name = subgraph.GetEpName();
+        for (const auto& node : subgraph.GetNodes()) {
+          assignments.push_back({node.GetName(), ep_name, node.GetOperatorType()});
+        }
+      }
+      return assignments;
+    } catch (const std::exception& error) {
+      return Status::Error(error.what());
+    }
+  }
+
+  Result<std::vector<Tensor>> Run(const std::vector<Tensor>& inputs,
+                                  const std::vector<std::string>& output_names) override {
+    try {
+      auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+      std::vector<Ort::Value> values;
+      std::vector<const char*> input_names;
+      for (const auto& input : inputs) {
+        values.push_back(Ort::Value::CreateTensor<float>(memory, const_cast<float*>(input.values.data()),
+                                                         input.values.size(), input.shape.data(), input.shape.size()));
+        input_names.push_back(input.name.c_str());
+      }
+      std::vector<const char*> names;
+      for (const auto& name : output_names) {
+        names.push_back(name.c_str());
+      }
+
+      auto outputs = session_.Run(Ort::RunOptions{nullptr}, input_names.data(), values.data(), values.size(),
+                                  names.data(), names.size());
+      std::vector<Tensor> results;
+      for (size_t index = 0; index < outputs.size(); ++index) {
+        if (!outputs[index].IsTensor()) {
+          return Status::Error("Expected dense tensor output: " + output_names[index]);
+        }
+        const auto info = outputs[index].GetTensorTypeAndShapeInfo();
+        if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+          return Status::Error("Output dtype or shape mismatch: " + output_names[index]);
+        }
+        const auto* data = outputs[index].GetTensorData<float>();
+        results.push_back({output_names[index], info.GetShape(), {data, data + info.GetElementCount()}});
+      }
+      return results;
+    } catch (const std::exception& error) {
+      return Status::Error(error.what());
+    }
+  }
+
+ private:
+  Ort::Session session_;
+};
+
+// A plugin EP, or the built-in CPU EP as a baseline.
+class RunnerTarget : public ep_op_conformance::Target {
+ public:
+  RunnerTarget(Ort::Env& env, const fs::path& profile_path) : env_(env) {
+    auto text = ep_op_conformance::ReadFile(profile_path);
+    ThrowIfError(text.ok() ? Status() : text.status());
+    auto parsed = ep_op_conformance::ParseJson(text.value(), profile_path.string());
+    ThrowIfError(parsed.ok() ? Status() : parsed.status());
+    profile = std::move(parsed.value());
+    ThrowIfError(ep_op_conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "options", "library",
+                                                          "registration_name", "device_index", "skips"}));
+    if (!profile.contains("schema_version") || !profile.at("schema_version").is_number_integer() ||
+        profile.at("schema_version") != 1 || !profile.contains("ep_name") || !profile.at("ep_name").is_string() ||
+        profile.at("ep_name").get<std::string>().empty()) {
       throw std::runtime_error("Invalid target profile");
     }
+    ep_name_ = profile.at("ep_name").get<std::string>();
 
     if (profile.contains("options")) {
-      profile.at("options").get<std::unordered_map<std::string, std::string>>();
+      options_ = profile.at("options").get<std::unordered_map<std::string, std::string>>();
+    }
+    if (profile.contains("skips")) {
+      skips = profile.at("skips").get<ep_op_conformance::Skips>();
     }
 
     const auto kind = profile.at("kind").get<std::string>();
     if (kind == "plugin") {
-      ep_op_conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "options", "skips", "library",
-                                               "registration_name", "device_index"});
+      ThrowIfError(ep_op_conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "options", "skips",
+                                                            "library", "registration_name", "device_index"}));
       if (profile.contains("device_index") &&
           (!profile.at("device_index").is_number_integer() || profile.at("device_index") < 0)) {
         throw std::runtime_error("Invalid plugin device index");
@@ -122,7 +198,7 @@ struct Target {
                                            fs::absolute(library).c_str());
       std::vector<Ort::ConstEpDevice> matching;
       for (const auto& device : env.GetEpDevices()) {
-        if (!existing_devices.count(device) && ep_name == device.EpName()) {
+        if (!existing_devices.count(device) && ep_name_ == device.EpName()) {
           matching.push_back(device);
         }
       }
@@ -131,127 +207,54 @@ struct Target {
       if (index >= matching.size()) {
         throw std::runtime_error("Requested plugin device is unavailable");
       }
-
-      devices.push_back(matching[index]);
+      devices_.push_back(matching[index]);
+      plugin_ = true;
     } else if (kind == "builtin") {
-      ep_op_conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "options", "skips"});
-      const auto available = Ort::GetAvailableProviders();
-      if (std::find(available.begin(), available.end(), ep_name) == available.end()) {
-        throw std::runtime_error("Requested non-plugin provider is unavailable: " + ep_name);
+      ThrowIfError(ep_op_conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "options", "skips"}));
+      if (ep_name_ != "CPUExecutionProvider") {
+        throw std::runtime_error("Built-in target is unavailable: " + ep_name_ +
+                                 "; the runner supports plugin EPs and the built-in CPU EP");
       }
-
-      if (ep_name == "CPUExecutionProvider" && profile.contains("options") && !profile.at("options").empty()) {
+      if (!options_.empty()) {
         throw std::runtime_error("CPU target does not accept provider options");
-      }
-
-      if (ep_name == "DmlExecutionProvider") {
-        dml_append = reinterpret_cast<DmlAppend>(runtime.Symbol("OrtSessionOptionsAppendExecutionProvider_DML"));
-        if (!dml_append) {
-          throw std::runtime_error("Runtime has no public DirectML append entry point");
-        }
       }
     } else {
       throw std::runtime_error("Unknown target kind");
     }
   }
 
-  Ort::SessionOptions Options(Ort::Env& env) const {
-    Ort::SessionOptions options;
-    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-    options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
-    const auto kind = profile.at("kind").get<std::string>();
-    if (kind == "builtin" && ep_name == "CPUExecutionProvider") {
-      return options;
-    }
+  const std::string& EpName() const override { return ep_name_; }
 
-    options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
-    const auto settings = profile.value("options", std::unordered_map<std::string, std::string>{});
-    if (kind == "plugin") {
-      options.AppendExecutionProvider_V2(env, devices, settings);
-    } else if (ep_name == "CUDAExecutionProvider") {
-      Ort::CUDAProviderOptions cuda;
-      cuda.Update(settings);
-      options.AppendExecutionProvider_CUDA_V2(*cuda);
-    } else if (ep_name == "DmlExecutionProvider") {
-      for (const auto& [key, value] : settings) {
-        static_cast<void>(value);
-        if (key != "device_id") {
-          throw std::runtime_error("Unsupported DirectML option: " + key);
-        }
+  Result<std::unique_ptr<PreparedCase>> Prepare(const Case& test_case) override {
+    try {
+      Ort::SessionOptions options;
+      if constexpr (ep_op_conformance::SessionPolicy::kDisableGraphOptimizations) {
+        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
       }
-
-      const auto device_text = settings.count("device_id") ? settings.at("device_id") : "0";
-      size_t consumed{};
-      const int device = std::stoi(device_text, &consumed);
-      if (consumed != device_text.size() || device < 0) {
-        throw std::runtime_error("Invalid DirectML device ID");
+      options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
+      if (ep_op_conformance::SessionPolicy::DisableCpuFallback(ep_name_)) {
+        options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
       }
-
-      options.DisableMemPattern();
-      Ort::ThrowOnError(dml_append(options, device));
-    } else {
-      options.AppendExecutionProvider(ep_name, settings);
+      if (plugin_) {
+        options.AppendExecutionProvider_V2(env_, devices_, options_);
+      }
+      Ort::Session session(env_, test_case.model.data(), test_case.model.size(), options);
+      return std::unique_ptr<PreparedCase>(std::make_unique<RunnerPreparedCase>(std::move(session)));
+    } catch (const std::exception& error) {
+      return Status::Error(error.what());
     }
-    return options;
   }
+
+  Json profile;
+  ep_op_conformance::Skips skips;
+
+ private:
+  Ort::Env& env_;
+  std::string ep_name_;
+  std::unordered_map<std::string, std::string> options_;
+  std::vector<Ort::ConstEpDevice> devices_;
+  bool plugin_{};
 };
-
-Json CheckAssignment(const Ort::Session& session, const Json& manifest, const std::string& target) {
-  std::set<std::string> required;
-  for (const auto& node : manifest.at("required_nodes")) {
-    required.insert(node.get<std::string>());
-  }
-
-  Json assignments = Json::array();
-  for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
-    const std::string provider = subgraph.GetEpName();
-    for (const auto& node : subgraph.GetNodes()) {
-      const std::string name = node.GetName();
-      assignments.push_back({{"node", name}, {"ep_name", provider}, {"operator", node.GetOperatorType()}});
-      if (provider != target) {
-        throw std::runtime_error("Unexpected provider assignment: " + name + " -> " + provider);
-      }
-
-      required.erase(name);
-    }
-  }
-  if (!required.empty()) {
-    throw std::runtime_error("Missing target assignment for required node: " + *required.begin());
-  }
-
-  return assignments;
-}
-
-void ExecuteDataset(Ort::Session& session, const ep_op_conformance::Dataset& data, const Json& manifest) {
-  auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-  std::vector<Ort::Value> inputs;
-  std::vector<const char*> input_names;
-  std::vector<const char*> output_names;
-  for (const auto& input : data.inputs) {
-    inputs.push_back(Ort::Value::CreateTensor<float>(memory, const_cast<float*>(input.values.data()), input.values.size(),
-                                                     input.shape.data(), input.shape.size()));
-    input_names.push_back(input.name.c_str());
-  }
-  for (const auto& output : data.outputs) {
-    output_names.push_back(output.name.c_str());
-  }
-
-  auto outputs = session.Run(Ort::RunOptions{nullptr}, input_names.data(), inputs.data(), inputs.size(),
-                             output_names.data(), output_names.size());
-  for (size_t index = 0; index < outputs.size(); ++index) {
-    const auto& expected = data.outputs[index];
-    if (!outputs[index].IsTensor()) {
-      throw std::runtime_error("Expected dense tensor output");
-    }
-
-    const auto info = outputs[index].GetTensorTypeAndShapeInfo();
-    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || info.GetShape() != expected.shape) {
-      throw std::runtime_error("Output dtype or shape mismatch: " + expected.name);
-    }
-    ep_op_conformance::CompareFloats(expected.values, outputs[index].GetTensorData<float>(), info.GetElementCount(),
-                                     ep_op_conformance::ReadComparison(manifest.at("comparison").at(expected.name)));
-  }
-}
 
 }  // namespace
 
@@ -274,91 +277,19 @@ int main(int argc, char** argv) {
 
     Runtime runtime(args.at("--runtime"));
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
-    Target target(env, runtime, args.at("--profile"));
-    Json report{{"schema_version", 1},
-                {"results", Json::array()},
-                {"runtime_version", runtime.version},
-                {"profile", target.profile}};
+    RunnerTarget target(env, args.at("--profile"));
 
-    std::vector<fs::path> directories;
-    const auto root = args.at("--cases");
-    if (fs::exists(root / "case.json")) {
-      directories.push_back(root);
-    } else {
-      for (const auto& entry : fs::directory_iterator(root)) {
-        if (entry.is_directory() && fs::exists(entry.path() / "case.json")) {
-          directories.push_back(entry.path());
-        }
-      }
-    }
+    auto cases = ep_op_conformance::LoadCases(args.at("--cases"));
+    ThrowIfError(cases.ok() ? Status() : cases.status());
+    ThrowIfError(ep_op_conformance::ValidateSkips(cases.value(), target.skips));
 
-    std::sort(directories.begin(), directories.end());
-    if (directories.empty()) {
-      throw std::runtime_error("No cases selected");
-    }
-
-    std::vector<ep_op_conformance::Case> cases;
-    std::set<std::string> ids;
-    for (const auto& directory : directories) {
-      auto test = ep_op_conformance::ReadCase(directory);
-      if (!ids.insert(test.manifest.at("id").get<std::string>()).second) {
-        throw std::runtime_error("Duplicate case ID");
-      }
-
-      cases.push_back(std::move(test));
-    }
-
-    const auto skips = target.profile.value("skips", std::map<std::string, std::string>{});
-    for (const auto& [id, reason] : skips) {
-      if (!ids.count(id) || reason.empty()) {
-        throw std::runtime_error("Skip must name a selected case and reason");
-      }
-    }
-
-    size_t failures = 0;
-    size_t passes = 0;
-    for (const auto& test : cases) {
-      const auto id = test.manifest.at("id").get<std::string>();
-      Json result{{"id", id}, {"source", test.manifest.at("source")}};
-      const auto start = std::chrono::steady_clock::now();
-      if (const auto skip = skips.find(id); skip != skips.end()) {
-        result["status"] = "SKIP";
-        result["reason"] = skip->second;
-      } else {
-        std::string phase = "session";
-        try {
-          auto options = target.Options(env);
-          Ort::Session session(env, test.model.data(), test.model.size(), options);
-
-          phase = "assignment";
-          result["assignment"] = CheckAssignment(session, test.manifest, target.ep_name);
-
-          phase = "execution_or_comparison";
-          for (const auto& data : test.datasets) {
-            ExecuteDataset(session, data, test.manifest);
-          }
-
-          result["status"] = "PASS";
-          ++passes;
-        } catch (const std::exception& error) {
-          result["status"] = "FAIL";
-          result["phase"] = phase;
-          result["reason"] = error.what();
-          ++failures;
-        }
-      }
-
-      result["duration_ms"] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-      report["results"].push_back(std::move(result));
-    }
-
-    report["status"] = failures || !passes ? "FAIL" : "PASS";
-    report["passed"] = passes;
-    report["failed"] = failures;
-    report["skipped"] = skips.size();
-    ep_op_conformance::WriteFile(args.at("--report"), report.dump(2));
-    std::cout << report.dump(2) << '\n';
-    return failures || !passes ? 1 : 0;
+    const auto report = ep_op_conformance::RunCases(target, cases.value(), target.skips);
+    auto json = ep_op_conformance::ToJson(report);
+    json["runtime_version"] = runtime.version;
+    json["profile"] = target.profile;
+    ThrowIfError(ep_op_conformance::WriteFile(args.at("--report"), json.dump(2)));
+    std::cout << json.dump(2) << '\n';
+    return report.ok() ? 0 : 1;
   } catch (const std::exception& error) {
     std::cout << error.what() << '\n';
     return 2;

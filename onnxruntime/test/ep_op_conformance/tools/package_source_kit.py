@@ -20,6 +20,7 @@ def create(output, revision):
         output.mkdir(parents=True)
         shutil.copy2(ROOT / "docs/SOURCE_KIT.md", output / "README.md")
         shutil.copytree(ROOT / "runner", output / "runner")
+        shutil.copytree(ROOT / "library", output / "library")
         for name in ("LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"):
             shutil.copy2(source / name, output / name)
         seal(

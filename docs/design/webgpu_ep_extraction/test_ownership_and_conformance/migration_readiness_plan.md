@@ -1,7 +1,7 @@
 # EP Op Conformance Migration Readiness Plan
 
 Status: Proposed. Beyond the existing Windows x64 CPU integration, only R5's exporter-to-JSON tooling and pilot cases
-are implemented. R1 is next.
+are implemented, and R1's shared library is in place. R2 is next.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
 [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI semantics.

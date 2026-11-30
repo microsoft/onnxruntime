@@ -170,11 +170,13 @@ and [migration readiness plan](../../../../docs/design/webgpu_ep_extraction/test
 
 ## Built-in EP integration
 
-Built-in EP execution primarily supports test parity inside the ORT repository. The built-in adapters are limited
-to the public append APIs supported by the loaded runtime; they are not the primary integration path for external
-EP developers. Use [plugin profiles](EP_DEVELOPER_GUIDE.md#configure-your-plugin) for plugin EP validation.
+Built-in EPs are tested inside ORT's own test build, not through the standalone runner. A GoogleTest adapter in
+`onnxruntime_provider_test` runs the generated cases with the same provider factories `OpTester` uses, in every lane
+and build variant that runs that test binary; see the
+[migration readiness plan](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#conformance-hosts).
+The adapter is planned and not yet implemented.
 
-CPU needs only this profile:
+The standalone runner supports plugin EPs and, as a baseline, the built-in CPU EP, which needs only this profile:
 
 ```json
 {"schema_version": 1, "kind": "builtin", "ep_name": "CPUExecutionProvider"}
@@ -187,13 +189,13 @@ Run the generated cases with the source-built runtime:
   --cases "$Cases" --report "$Reports/main-build-cpu.json"
 ```
 
-For other built-ins, use the canonical provider name and optional string-valued `options`. CUDA uses
-`CUDAExecutionProvider` and the public CUDA V2 append API; other providers require an applicable adapter or generic
-public append support. The runtime must include the provider and have usable device/driver dependencies.
-The [profile contract](TEST_CONTRACTS.md#target-profiles) describes the available adapters and their options.
+Use [plugin profiles](EP_DEVELOPER_GUIDE.md#configure-your-plugin) for plugin EP validation. A skipped case requires
+an explicit reason, and non-CPU targets cannot fall back to CPU.
 
-Use the same artifacts across providers. A skipped case requires an explicit reason, and non-CPU targets cannot
-fall back to CPU. A passing CPU run alone does not establish parity for another provider or replace its CI coverage.
+The runner and the adapter share one conformance library under `library/`: case loading and validation, the
+per-case protocol (session policy, assignment checks, execution, comparison), and reports. The library does not
+throw exceptions, so it also builds with exceptions disabled; hosts only implement a target that creates a session
+for a case on one EP.
 
 ## Packaging cases and sources
 
@@ -212,7 +214,8 @@ Extracted case archives contain `cases/`, notices, and a manifest identifying th
 Supply applicable notices for the inputs; `--provenance` optionally retains a producer JSON object. Model IR and per-domain opset requirements are
 recorded, not validated against the installed package's schema ceiling.
 
-Source kits contain only runner sources, bundled public headers, build files, build instructions, and notices. Cases,
+Source kits contain only runner and conformance library sources, bundled public headers, build files, build
+instructions, and notices. Cases,
 profiles, Python tools and requirements, repository tests, and CI scripts are not bundled. Case archives are separate
 deliverables identified by the same source commit; the source commit is recorded without per-file content hashes.
 Runtime/plugin fixtures and negative-scenario preparation remain CI-only under `tools/ci/`; release publication and
@@ -220,7 +223,8 @@ version policy are not implemented.
 
 ## Checking the infrastructure
 
-Runner unit tests are registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the default):
+Runner and conformance library unit tests, including a compile-only check that the library builds with exceptions
+disabled, are registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the default):
 
 ```powershell
 cmake --build "$OrtBuild" --config Release --target ep_op_conformance_unit_tests onnxruntime_ep_op_conformance_export_test
@@ -237,7 +241,7 @@ generator reads; it is a test fixture, not part of the case corpus. The replay s
 `--plugin-library PATH`; when omitted, the plugin tests are skipped. Build `example_plugin_ep` in the matching ORT
 build for the plugin fixture.
 That sample library must use its matching runtime. It tests the harness, not a production EP. CTest checks the
-comparator, not provider conformance; invoke the runner/replay suite explicitly.
+library, not provider conformance; invoke the runner/replay suite explicitly.
 
 ## CI integration
 

@@ -1,0 +1,168 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#include "case.h"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <filesystem>
+#include <random>
+#include <string>
+
+#include "onnx_proto.h"
+
+namespace onnxruntime::test::ep_op_conformance {
+namespace {
+
+namespace fs = std::filesystem;
+
+onnx::TensorProto MakeTensor(const std::string& name, std::vector<float> values) {
+  onnx::TensorProto tensor;
+  tensor.set_name(name);
+  tensor.set_data_type(onnx::TensorProto::FLOAT);
+  tensor.add_dims(static_cast<int64_t>(values.size()));
+  for (const auto value : values) {
+    tensor.add_float_data(value);
+  }
+  return tensor;
+}
+
+void SetFloatVector(onnx::ValueInfoProto& value, const std::string& name) {
+  value.set_name(name);
+  auto& tensor = *value.mutable_type()->mutable_tensor_type();
+  tensor.set_elem_type(onnx::TensorProto::FLOAT);
+  tensor.mutable_shape()->add_dim()->set_dim_value(2);
+}
+
+class CaseTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    static std::atomic<unsigned> sequence{0};
+    root_ = fs::temp_directory_path() /
+            ("ep_op_conformance_case_" + std::to_string(std::random_device{}()) + "_" + std::to_string(sequence++));
+    fs::create_directories(root_);
+  }
+
+  void TearDown() override {
+    std::error_code error;
+    fs::remove_all(root_, error);
+  }
+
+  // Writes a valid Identity case and returns its manifest so tests can modify it.
+  Json WriteCase(const std::string& id) {
+    const auto directory = root_ / ("case-" + id);
+    fs::create_directories(directory);
+    onnx::ModelProto model;
+    model.set_ir_version(10);
+    auto* opset = model.add_opset_import();
+    opset->set_domain("");
+    opset->set_version(14);
+    auto& graph = *model.mutable_graph();
+    graph.set_name(id);
+    auto& node = *graph.add_node();
+    node.set_name("node1");
+    node.set_op_type("Identity");
+    node.add_input("X");
+    node.add_output("Y");
+    SetFloatVector(*graph.add_input(), "X");
+    SetFloatVector(*graph.add_output(), "Y");
+    EXPECT_TRUE(WriteFile(directory / "model.onnx", model.SerializeAsString()).ok());
+    EXPECT_TRUE(WriteFile(directory / "input_0.pb", MakeTensor("X", {1, 2}).SerializeAsString()).ok());
+    EXPECT_TRUE(WriteFile(directory / "output_0.pb", MakeTensor("Y", {1, 2}).SerializeAsString()).ok());
+    Json dataset{{"inputs", Json::array({"input_0.pb"})}, {"outputs", Json::array({"output_0.pb"})}};
+    Json manifest{{"schema_version", 1},
+                  {"id", id},
+                  {"model", "model.onnx"},
+                  {"required_nodes", Json::array({"node1"})},
+                  {"datasets", Json::array({dataset})},
+                  {"comparison", {{"Y", {{"atol", 0}, {"rtol", 0}, {"nan_equal", true}}}}},
+                  {"source", {{"definition", "test.json"}}}};
+    SaveManifest(id, manifest);
+    return manifest;
+  }
+
+  void SaveManifest(const std::string& id, const Json& manifest) {
+    EXPECT_TRUE(WriteFile(root_ / ("case-" + id) / "case.json", manifest.dump()).ok());
+  }
+
+  std::string LoadError(const std::string& id) {
+    auto loaded = LoadCase(root_ / ("case-" + id));
+    EXPECT_FALSE(loaded.ok());
+    return loaded.status().message();
+  }
+
+  fs::path root_;
+};
+
+TEST_F(CaseTest, LoadsValidCase) {
+  WriteCase("a");
+  auto loaded = LoadCase(root_ / "case-a");
+  ASSERT_TRUE(loaded.ok()) << loaded.status().message();
+  const auto& test_case = loaded.value();
+  EXPECT_EQ(test_case.id, "a");
+  EXPECT_EQ(test_case.required_nodes, std::vector<std::string>{"node1"});
+  ASSERT_EQ(test_case.datasets.size(), 1U);
+  EXPECT_EQ(test_case.datasets[0].inputs[0].name, "X");
+  EXPECT_EQ(test_case.datasets[0].outputs[0].values, (std::vector<float>{1, 2}));
+  EXPECT_EQ(test_case.comparison.at("Y").absolute, 0);
+  EXPECT_EQ(test_case.source.at("definition"), "test.json");
+}
+
+TEST_F(CaseTest, RejectsInvalidManifests) {
+  auto manifest = WriteCase("a");
+  manifest["extra"] = 1;
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Unsupported field: extra");
+
+  manifest.erase("extra");
+  manifest.erase("source");
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Missing field: source");
+
+  manifest["source"] = Json::object();
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Case must retain source provenance");
+
+  manifest["source"] = {{"definition", "test.json"}};
+  manifest["model"] = "../model.onnx";
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Case paths cannot escape case directory");
+
+  manifest["model"] = 3;
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Case paths must be strings");
+
+  manifest["model"] = "model.onnx";
+  manifest["required_nodes"] = Json::array({"missing"});
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Required node absent from model: missing");
+
+  EXPECT_TRUE(WriteFile(root_ / "case-a" / "case.json", "{not json").ok());
+  EXPECT_EQ(LoadError("a").rfind("Invalid JSON: ", 0), 0U);
+}
+
+TEST_F(CaseTest, LoadsDirectoriesOfCases) {
+  WriteCase("b");
+  WriteCase("a");
+  auto loaded = LoadCases(root_);
+  ASSERT_TRUE(loaded.ok()) << loaded.status().message();
+  ASSERT_EQ(loaded.value().size(), 2U);
+  EXPECT_EQ(loaded.value()[0].id, "a");
+
+  auto single = LoadCases(root_ / "case-b");
+  ASSERT_TRUE(single.ok());
+  EXPECT_EQ(single.value().size(), 1U);
+
+  auto duplicate = WriteCase("c");
+  duplicate["id"] = "a";
+  SaveManifest("c", duplicate);
+  EXPECT_EQ(LoadCases(root_).status().message(), "Duplicate case ID");
+
+  fs::create_directories(root_ / "empty");
+  EXPECT_EQ(LoadCases(root_ / "empty").status().message(), "No cases selected");
+  EXPECT_FALSE(LoadCases(root_ / "missing").ok());
+}
+
+}  // namespace
+}  // namespace onnxruntime::test::ep_op_conformance

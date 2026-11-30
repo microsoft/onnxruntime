@@ -133,15 +133,14 @@ Profiles select the provider without changing case artifacts. Common fields are:
 | Field | Contract |
 | --- | --- |
 | `schema_version` | Required integer `1` |
-| `kind` | Required `builtin` or `plugin` |
+| `kind` | Required `plugin`, or `builtin` for the CPU EP baseline |
 | `ep_name` | Required nonempty canonical provider name, used for selection and assignment checks |
 | `options` | Optional map of string keys to string values; provider-specific |
 | `skips` | Optional map from exact selected case IDs to nonempty reason strings |
 
-For `builtin`, the provider must be available in the loaded runtime. CPU is `builtin` with
-`ep_name: CPUExecutionProvider`; its `options` must be empty or omitted. DirectML accepts only `device_id`, a
-nonnegative decimal integer string, default `"0"`. CUDA uses the public CUDA V2 append API; other built-ins require
-support through the generic public append API. Availability alone does not guarantee that append or execution works.
+The standalone runner supports plugin EPs and, as a baseline, the built-in CPU EP: `builtin` requires
+`ep_name: CPUExecutionProvider`, and its `options` must be empty or omitted. Other built-in EPs are tested inside ORT's
+own test build, through the GoogleTest adapter in `onnxruntime_provider_test`, not through runner profiles.
 
 Plugin profiles require these additional fields; built-in profiles cannot contain them:
 

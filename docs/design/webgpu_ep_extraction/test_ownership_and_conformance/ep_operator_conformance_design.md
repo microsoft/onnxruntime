@@ -314,18 +314,17 @@ hardware execution. The pilot rejects every reported assignment to another EP. F
 partial assignment need explicit node-scoped contracts, separately classified from strict cases; do not implicitly
 allow CPU helpers for an entire provider.
 
-Target setup is the only provider-dependent runner boundary:
+Target setup is the only provider-dependent boundary; the shared library owns the rest of the protocol:
 
-| Target | Public setup | Fallback and assignment |
+| Target | Host and setup | Fallback and assignment |
 | --- | --- | --- |
-| Built-in CPU | Implicit CPU registration on an ordinary session | Do not disable CPU fallback; require `CPUExecutionProvider` |
-| Other built-in EP | Internal provider-specific public adapter, or generic append with canonical `ep_name` where supported | Forbid CPU fallback and require the canonical target EP name |
-| Plugin EP | Register library, `GetEpDevices`, select device, `AppendExecutionProvider_V2` | Forbid CPU fallback and require the reported target EP name |
+| Built-in CPU | Runner baseline: implicit CPU registration on an ordinary session. Adapter: `OpTester`'s CPU factory | Do not disable CPU fallback; require `CPUExecutionProvider` |
+| Other built-in EP | Adapter in `onnxruntime_provider_test`, using `OpTester`'s `DefaultXxxExecutionProvider()` factory | Forbid CPU fallback and require the canonical target EP name |
+| Plugin EP | Runner: register library, `GetEpDevices`, select device, `AppendExecutionProvider_V2` | Forbid CPU fallback and require the reported target EP name |
 
-Do not register legacy provider-bridge DLLs as plugin API libraries or assume all legacy EPs support `GetEpDevices` or
-generic string append. A missing requested adapter/provider/device fails explicitly, never substitutes CPU. Compatible
-runtime/provider dependencies and platform-specific adapter builds remain necessary; one corpus does not imply one
-universal runtime package.
+Do not register legacy provider-bridge DLLs as plugin API libraries. A missing requested provider or device fails
+explicitly, never substitutes CPU. Compatible runtime/provider dependencies remain necessary; one corpus does not imply
+one universal runtime package.
 
 ## Result semantics
 
@@ -391,27 +390,19 @@ values, or validators. It must not become a second `GetCapability()` implementat
 | Field | Meaning and constraints |
 | --- | --- |
 | `schema_version` | Required integer `1` |
-| `kind` | Required `builtin` or `plugin` only; CPU is `builtin`, not a third kind |
-| `ep_name` | Required canonical full EP name for availability, assignment, and generic append; the only provider identity field |
+| `kind` | Required `plugin`, or `builtin` for the CPU EP baseline; CPU is `builtin`, not a third kind |
+| `ep_name` | Required canonical full EP name for selection and assignment; the only provider identity field |
 | `options` | Optional string-to-string EP options map, default empty; CPU accepts no options |
 | `skips` | Optional exact selected-case-ID to nonempty reason map, default empty; unknown IDs fail; include a tracking issue where practical |
 | `library` | Plugin-only required library path; relative to the profile directory unless absolute |
 | `registration_name` | Plugin-only required library registration name, distinct from the EP's canonical identity |
 | `device_index` | Plugin-only nonnegative integer, default zero, indexing devices matching `ep_name` |
 
-`provider_name` is not a supported field. Built-in profiles cannot contain plugin fields. CPU uses implicit
-registration while retaining output and assignment checks. Built-in availability uses the same full `ep_name` used
-in reports and assignment, such as `CUDAExecutionProvider` or `DmlExecutionProvider`.
-
-Dedicated adapters are internal compatibility details: CUDA uses `AppendExecutionProvider_CUDA_V2`; DirectML uses
-the public `OrtSessionOptionsAppendExecutionProvider_DML` export required for the 1.24 path, disables memory patterns,
-and accepts only a nonnegative integer string `device_id` (default `"0"`). Other supported built-ins use generic
-`AppendExecutionProvider(ep_name, options)` with the canonical full name, not an alias from a second profile field.
-Adapter availability and minimum-runtime behavior must be verified against ORT 1.24, not inferred from current-source
-headers. Generic append is not universal; unsupported runtime/provider combinations fail explicitly. Actual
-ORT 1.24.4 checks cover CPU execution and canonical `AzureExecutionProvider` generic append reaching the expected
-CPU-fallback session rejection. DirectML's entry point resolves but device setup fails on this host; CUDA execution
-is unchecked. These are separate from successful non-CPU inference, which remains outstanding.
+`provider_name` is not a supported field. Built-in profiles cannot contain plugin fields. The runner accepts only
+`builtin` with `CPUExecutionProvider`, which uses implicit registration while retaining output and assignment checks.
+Other built-in EPs are tested by the adapter in ORT's own test build, which uses `OpTester`'s provider factories rather
+than runner profiles; it keeps per-EP skip lists with reasons. ORT 1.24.4 checks cover CPU execution through the
+runner; non-CPU built-in execution is not yet established.
 
 Plugins register the library, enumerate `GetEpDevices()`, filter by `ep_name`, select the index, and append via
 `AppendExecutionProvider_V2`. No matching device is an error, never CPU substitution or mass skip. Broader capability
@@ -438,10 +429,13 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
   runner/
     CMakeLists.txt
     main.cc
-    case_io.h
-    comparison.h
-    test/comparison_test.cc
     ort_1_24_4/
+  library/
+    case.h, case.cc
+    comparison.h, comparison.cc
+    protocol.h, protocol.cc
+    status.h, onnx_proto.h
+    test/
   README.md
   artifact.json
   LICENSE
@@ -449,8 +443,9 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
   VERSION_NUMBER
 ```
 
-The source kit includes only runner sources, standalone build files, dependency declarations, applicable notices,
-build documentation, and the vendored ORT 1.24.4 public headers (API 24) under `runner/ort_1_24_4`. Case definitions,
+The source kit includes only runner and conformance library sources, standalone build files, dependency declarations,
+applicable notices, build documentation, and the vendored ORT 1.24.4 public headers (API 24) under
+`runner/ort_1_24_4`. Case definitions,
 profiles, Python tooling/tests/requirements, and CI scripts remain in the repository. Both standalone and
 parent ORT builds use this fixed header baseline independently of the runtime under test. No external ORT SDK
 header input is required. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation

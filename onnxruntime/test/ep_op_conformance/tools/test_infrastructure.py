@@ -469,10 +469,19 @@ class SourceKitTest(unittest.TestCase):
             self.assertEqual(metadata["minimum_runtime_api"], 24)
             self.assertIn("runner/CMakeLists.txt", metadata["files"])
             self.assertIn("runner/main.cc", metadata["files"])
-            self.assertIn("runner/test/comparison_test.cc", metadata["files"])
+            self.assertIn("library/protocol.cc", metadata["files"])
+            self.assertIn("library/test/comparison_test.cc", metadata["files"])
             self.assertEqual(
                 {path.name for path in output.iterdir()},
-                {"runner", "README.md", "LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER", "artifact.json"},
+                {
+                    "runner",
+                    "library",
+                    "README.md",
+                    "LICENSE",
+                    "ThirdPartyNotices.txt",
+                    "VERSION_NUMBER",
+                    "artifact.json",
+                },
             )
             self.assertFalse(list(output.rglob("test_*.py")))
             self.assertEqual((output / "README.md").read_bytes(), (ROOT / "docs/SOURCE_KIT.md").read_bytes())

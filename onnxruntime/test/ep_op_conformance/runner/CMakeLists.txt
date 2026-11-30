@@ -76,24 +76,57 @@ if(NOT TARGET onnx_proto)
   add_library(onnx_proto ALIAS ONNX::onnx_proto)
 endif()
 
-add_executable(ep_op_conformance_test_runner main.cc)
-target_compile_features(ep_op_conformance_test_runner PRIVATE ${cxx_standard_compile_feature})
-target_compile_definitions(ep_op_conformance_test_runner PRIVATE ORT_API_MANUAL_INIT ONNX_ML=1 ONNX_API=)
-target_include_directories(ep_op_conformance_test_runner SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ort_1_24_4")
-target_link_libraries(ep_op_conformance_test_runner PRIVATE onnx_proto nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
+# The shared conformance library is also compiled into ORT's provider tests for built-in EPs.
+set(ep_op_conformance_library_dir "${CMAKE_CURRENT_SOURCE_DIR}/../library")
+set(ep_op_conformance_library_sources
+  "${ep_op_conformance_library_dir}/case.cc"
+  "${ep_op_conformance_library_dir}/case.h"
+  "${ep_op_conformance_library_dir}/comparison.cc"
+  "${ep_op_conformance_library_dir}/comparison.h"
+  "${ep_op_conformance_library_dir}/onnx_proto.h"
+  "${ep_op_conformance_library_dir}/protocol.cc"
+  "${ep_op_conformance_library_dir}/protocol.h"
+  "${ep_op_conformance_library_dir}/status.h")
 
-if(MSVC)
-  target_compile_options(ep_op_conformance_test_runner PRIVATE /W4 /WX)
-endif()
+function(ep_op_conformance_configure target)
+  target_compile_features(${target} PRIVATE ${cxx_standard_compile_feature})
+  target_compile_definitions(${target} PRIVATE ONNX_ML=1 ONNX_API=)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /WX)
+  endif()
+endfunction()
+
+add_library(ep_op_conformance_library STATIC ${ep_op_conformance_library_sources})
+ep_op_conformance_configure(ep_op_conformance_library)
+target_include_directories(ep_op_conformance_library PUBLIC "${ep_op_conformance_library_dir}")
+target_link_libraries(ep_op_conformance_library PUBLIC onnx_proto nlohmann_json::nlohmann_json)
+
+add_executable(ep_op_conformance_test_runner main.cc)
+ep_op_conformance_configure(ep_op_conformance_test_runner)
+target_compile_definitions(ep_op_conformance_test_runner PRIVATE ORT_API_MANUAL_INIT)
+target_include_directories(ep_op_conformance_test_runner SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ort_1_24_4")
+target_link_libraries(ep_op_conformance_test_runner PRIVATE ep_op_conformance_library ${CMAKE_DL_LIBS})
 
 if(EP_OP_CONFORMANCE_BUILD_TESTS)
   enable_testing()
-  add_executable(ep_op_conformance_unit_tests test/comparison_test.cc)
-  target_compile_features(ep_op_conformance_unit_tests PRIVATE ${cxx_standard_compile_feature})
-  target_include_directories(ep_op_conformance_unit_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_link_libraries(ep_op_conformance_unit_tests PRIVATE GTest::gtest_main)
-  if(MSVC)
-    target_compile_options(ep_op_conformance_unit_tests PRIVATE /W4 /WX)
-  endif()
+  add_executable(ep_op_conformance_unit_tests
+    "${ep_op_conformance_library_dir}/test/case_test.cc"
+    "${ep_op_conformance_library_dir}/test/comparison_test.cc"
+    "${ep_op_conformance_library_dir}/test/protocol_test.cc")
+  ep_op_conformance_configure(ep_op_conformance_unit_tests)
+  target_link_libraries(ep_op_conformance_unit_tests PRIVATE ep_op_conformance_library GTest::gtest_main)
   add_test(NAME ep_op_conformance_unit_tests COMMAND ep_op_conformance_unit_tests)
+
+  # Compile-only check that the library builds with C++ exceptions disabled.
+  add_library(ep_op_conformance_library_no_exceptions OBJECT ${ep_op_conformance_library_sources})
+  ep_op_conformance_configure(ep_op_conformance_library_no_exceptions)
+  target_link_libraries(ep_op_conformance_library_no_exceptions PRIVATE onnx_proto nlohmann_json::nlohmann_json)
+  target_compile_definitions(ep_op_conformance_library_no_exceptions PRIVATE JSON_NOEXCEPTION)
+  if(MSVC)
+    target_compile_definitions(ep_op_conformance_library_no_exceptions PRIVATE _HAS_EXCEPTIONS=0)
+    target_compile_options(ep_op_conformance_library_no_exceptions PRIVATE /EHs-c-)
+  else()
+    target_compile_options(ep_op_conformance_library_no_exceptions PRIVATE -fno-exceptions)
+  endif()
+  add_dependencies(ep_op_conformance_unit_tests ep_op_conformance_library_no_exceptions)
 endif()
