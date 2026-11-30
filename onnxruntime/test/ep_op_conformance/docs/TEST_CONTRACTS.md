@@ -158,6 +158,23 @@ All cases are loaded and validated before exclusions are applied. A skip must na
 nonempty reason; unknown IDs are errors. A skipped case has no session or execution, but its artifact validation
 is not bypassed. All-skipped runs are unsuccessful.
 
+### Built-in profiles
+
+The `onnxruntime_provider_test` adapter reads exclusions for a built-in EP from
+`onnxruntime/test/testdata/ep_op_conformance/profiles/<EP label>.json`, delivered with the rest of the test data. A
+missing file means no exclusions. A built-in profile contains only `schema_version` (`1`), `kind` (`builtin`),
+`ep_name` (the EP's canonical name), and `skips`, under the same skip rules; a profile that skips every case is an
+error.
+
+```json
+{
+  "schema_version": 1,
+  "kind": "builtin",
+  "ep_name": "XnnpackExecutionProvider",
+  "skips": {"ai.onnx.Transpose.opset7.perm_1_0": "XNNPACK has no Transpose kernel"}
+}
+```
+
 ## Execution and Comparison
 
 The runner creates one session per unskipped case and makes one `Run` call per dataset, in manifest order, on that

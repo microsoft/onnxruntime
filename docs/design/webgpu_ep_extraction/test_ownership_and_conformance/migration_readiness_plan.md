@@ -1,7 +1,8 @@
 # EP Op Conformance Migration Readiness Plan
 
-Status: Proposed. Beyond the existing Windows x64 CPU integration, only R5's exporter-to-JSON tooling and pilot cases
-are implemented, and R1's shared library is in place. R2 is next.
+Status: Proposed. Beyond the existing Windows x64 CPU integration, R5's exporter-to-JSON tooling and pilot cases, R1's
+shared library, and R2's built-in EP adapter are implemented. No CI lane generates cases for the adapter yet; R3 is
+next.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
 [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI semantics.
@@ -105,11 +106,19 @@ an exception-free configuration.
 
 **Exit:** the adapter passes the corpus for the CPU EP on Windows, with the same results as the runner.
 
+Done. Generation is opt-in through `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` (default `OFF`), which fails
+configuration if Python lacks onnx or numpy and regenerates the cases at build time into the test binary's
+`testdata/ep_op_conformance/cases`. Without generated cases the adapter reports one skipped test; with the option on,
+missing cases fail. Built-in skip profiles live under `onnxruntime/test/testdata/ep_op_conformance/profiles`. On
+Windows x64 Release CPU, the adapter and the runner both pass all eight cases.
+
 ### R3: Lane enablement
 
 Enable blocking execution lane by lane, in waves so that one EP's failures do not stall others. Built-in lanes need
-only the generated cases and skip lists, since they already run `onnxruntime_provider_test`; plugin lanes add a runner
-step with a plugin profile.
+only the generated cases and skip lists, since they already run `onnxruntime_provider_test`: install onnx and numpy
+before configuring, set `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`, and, in lanes that build and test in
+separate jobs, carry `testdata/ep_op_conformance/cases` to the test job. Plugin lanes add a runner step with a plugin
+profile.
 
 1. CPU in all lanes and variants, including Android, iOS, and Wasm under Node.
 2. CUDA, DirectML, WebGPU, XNNPACK, CoreML, and NNAPI built-in lanes.

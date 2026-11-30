@@ -171,10 +171,28 @@ and [migration readiness plan](../../../../docs/design/webgpu_ep_extraction/test
 ## Built-in EP integration
 
 Built-in EPs are tested inside ORT's own test build, not through the standalone runner. A GoogleTest adapter in
-`onnxruntime_provider_test` runs the generated cases with the same provider factories `OpTester` uses, in every lane
-and build variant that runs that test binary; see the
+`onnxruntime_provider_test` (`adapter/ep_op_conformance_test.cc`) runs the generated cases with the same provider
+factories `OpTester` uses, in every lane and build variant that runs that test binary; see the
 [migration readiness plan](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#conformance-hosts).
-The adapter is planned and not yet implemented.
+
+Case generation is opt-in. Configure with `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON` (for example,
+`--cmake_extra_defines onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`) and a Python with the packages in
+`tools/requirements.txt`; configuration fails if they are missing. The build then regenerates `cases/` into
+`testdata/ep_op_conformance/cases` next to the test binary whenever a definition or the generator changes, so the
+existing test-data delivery reaches Android, iOS, and Wasm.
+
+```powershell
+& ./onnxruntime_provider_test.exe '--gtest_filter=Generated/EpOpConformanceTest.*'
+```
+
+There is one test per built-in EP in the build and case, named `<EP label>_<case ID>` with non-alphanumeric
+characters replaced by `_`. The EP label is the EP name, or `CUDANHWCExecutionProvider` and
+`CoreMLExecutionProvider_MLProgram` for those `OpTester` variants. In TensorRT builds, as with `OpTester`, only the
+TensorRT EP runs. A build without generated cases reports a single skipped test; a build that generated them fails
+if they are missing at run time. An EP whose factory returns no provider in the current environment is skipped.
+
+Exclusions for built-in EPs live in
+[built-in profiles](TEST_CONTRACTS.md#built-in-profiles) under `onnxruntime/test/testdata/ep_op_conformance/profiles`.
 
 The standalone runner supports plugin EPs and, as a baseline, the built-in CPU EP, which needs only this profile:
 

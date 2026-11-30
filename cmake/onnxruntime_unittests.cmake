@@ -1638,10 +1638,27 @@ block()
     )
   endif()
 
+  # The EP op conformance adapter runs the generated conformance cases on the built-in EPs.
+  set(ep_op_conformance_dir ${TEST_SRC_DIR}/ep_op_conformance)
+  set(ep_op_conformance_library_srcs
+    ${ep_op_conformance_dir}/library/case.cc
+    ${ep_op_conformance_dir}/library/case.h
+    ${ep_op_conformance_dir}/library/comparison.cc
+    ${ep_op_conformance_dir}/library/comparison.h
+    ${ep_op_conformance_dir}/library/onnx_proto.h
+    ${ep_op_conformance_dir}/library/protocol.cc
+    ${ep_op_conformance_dir}/library/protocol.h
+    ${ep_op_conformance_dir}/library/status.h
+  )
+  # The standalone runner compiles the library without ORT's test precompiled header; keep it independent here too.
+  set_source_files_properties(${ep_op_conformance_library_srcs} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
   list(APPEND onnxruntime_provider_test_srcs
     ${supporting_test_srcs}
     ${onnxruntime_providers_cuda_plugin_ut_impl_objects}
     ${onnxruntime_unittest_main_src}
+    ${ep_op_conformance_library_srcs}
+    ${ep_op_conformance_dir}/adapter/ep_op_conformance_test.cc
   )
 
   set(onnxruntime_provider_test_libs
@@ -1663,6 +1680,68 @@ block()
     LIBS ${onnxruntime_provider_test_libs}
     DEPENDS ${onnxruntime_provider_test_deps}
   )
+  onnxruntime_add_include_to_target(${onnxruntime_provider_test_target} nlohmann_json::nlohmann_json)
+
+  if (onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES)
+    if(NOT Python_VERSION)
+      find_package(Python 3.10 COMPONENTS Interpreter REQUIRED)
+    endif()
+    execute_process(
+      COMMAND ${Python_EXECUTABLE} -c "import numpy, onnx"
+      RESULT_VARIABLE ep_op_conformance_python_result
+      ERROR_VARIABLE ep_op_conformance_python_error)
+    if(NOT ep_op_conformance_python_result EQUAL 0)
+      message(FATAL_ERROR
+        "onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON requires onnx and numpy for ${Python_EXECUTABLE}.\n"
+        "  Fix: ${Python_EXECUTABLE} -m pip install -r ${ep_op_conformance_dir}/tools/requirements.txt\n"
+        "  OR reconfigure with -Donnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF.\n"
+        "  Details: ${ep_op_conformance_python_error}")
+    endif()
+
+    # Generate into the test data directory next to the test binary, which Android pushes and Wasm preloads.
+    get_property(ep_op_conformance_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(ep_op_conformance_multi_config)
+      set(ep_op_conformance_output_dir ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>)
+    else()
+      set(ep_op_conformance_output_dir ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
+    set(ep_op_conformance_cases_dir ${ep_op_conformance_output_dir}/testdata/ep_op_conformance/cases)
+    set(ep_op_conformance_cases_stamp ${ep_op_conformance_output_dir}/ep_op_conformance_cases.stamp)
+    set(ep_op_conformance_generator ${ep_op_conformance_dir}/tools/create_cases_from_json.py)
+    file(GLOB ep_op_conformance_definitions CONFIGURE_DEPENDS ${ep_op_conformance_dir}/cases/*.json)
+    # Rewritten only when the set of definition files changes, so that removing one also regenerates the cases.
+    set(ep_op_conformance_definition_list ${CMAKE_CURRENT_BINARY_DIR}/ep_op_conformance_definitions.txt)
+    file(CONFIGURE OUTPUT ${ep_op_conformance_definition_list} CONTENT "${ep_op_conformance_definitions}\n")
+    add_custom_command(
+      OUTPUT ${ep_op_conformance_cases_stamp}
+      COMMAND ${CMAKE_COMMAND} -E rm -rf ${ep_op_conformance_cases_dir}
+      COMMAND ${Python_EXECUTABLE} ${ep_op_conformance_generator}
+              --definitions ${ep_op_conformance_dir}/cases --output ${ep_op_conformance_cases_dir}
+      COMMAND ${CMAKE_COMMAND} -E touch ${ep_op_conformance_cases_stamp}
+      DEPENDS ${ep_op_conformance_generator} ${ep_op_conformance_definitions} ${ep_op_conformance_definition_list}
+      COMMENT "Generating EP op conformance test cases"
+      VERBATIM)
+    add_custom_target(onnxruntime_ep_op_conformance_test_cases DEPENDS ${ep_op_conformance_cases_stamp})
+    set_target_properties(onnxruntime_ep_op_conformance_test_cases PROPERTIES FOLDER "ONNXRuntimeTest")
+    add_dependencies(${onnxruntime_provider_test_target} onnxruntime_ep_op_conformance_test_cases)
+    # Lets the adapter fail, rather than skip, when cases were expected but are missing at run time. Set on the
+    # adapter source only, so toggling the option does not rebuild the whole test target.
+    set_source_files_properties(${ep_op_conformance_dir}/adapter/ep_op_conformance_test.cc PROPERTIES
+      COMPILE_DEFINITIONS ORT_EP_OP_CONFORMANCE_TEST_CASES_GENERATED)
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+      # Test data is preloaded at link time, so relink when the cases change.
+      set_property(TARGET ${onnxruntime_provider_test_target} APPEND PROPERTY
+        LINK_DEPENDS ${ep_op_conformance_cases_stamp})
+    endif()
+    if (IOS)
+      add_custom_command(
+        TARGET ${onnxruntime_provider_test_target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${ep_op_conformance_cases_dir}
+        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases)
+    endif()
+  endif()
 
   if(NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_REDUCED_OPS_BUILD AND NOT onnxruntime_DISABLE_EXCEPTIONS)
     AddTest(
