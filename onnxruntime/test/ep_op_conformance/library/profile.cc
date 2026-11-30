@@ -67,14 +67,14 @@ Result<Profile> ParseProfile(const Json& json, const fs::path& base_directory) {
   const auto* kind = Field(json, "kind");
   if (kind && *kind == "builtin") {
     EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(json, common));
-    profile.kind = TargetKind::kBuiltin;
+    profile.kind = EpKind::kBuiltin;
     return profile;
   }
   if (!kind || *kind != "plugin") {
     return Status::Error("Unknown target kind");
   }
 
-  profile.kind = TargetKind::kPlugin;
+  profile.kind = EpKind::kPlugin;
   const auto* library = Field(json, "library");
   const auto* registration_name = Field(json, "registration_name");
   if (!library || !library->is_string() || library->get_ref<const std::string&>().empty() || !registration_name ||

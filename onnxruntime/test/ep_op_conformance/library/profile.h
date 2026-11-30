@@ -14,8 +14,8 @@
 
 namespace ort_ep_op_conformance {
 
-enum class TargetKind { kBuiltin,
-                        kPlugin };
+enum class EpKind { kBuiltin,
+                    kPlugin };
 
 struct PluginLibrary {
   std::filesystem::path path;  // Resolved against the profile's directory when relative.
@@ -25,7 +25,7 @@ struct PluginLibrary {
 
 // A target profile: which EP to test and how. Hosts decide which kinds and EPs they support.
 struct Profile {
-  TargetKind kind{TargetKind::kBuiltin};
+  EpKind kind{EpKind::kBuiltin};
   std::string ep_name;
   std::map<std::string, std::string> options;
   Skips skips;

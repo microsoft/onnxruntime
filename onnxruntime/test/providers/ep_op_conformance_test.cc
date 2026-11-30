@@ -231,7 +231,7 @@ conformance::Result<conformance::Skips> LoadSkips(const BuiltinEp& ep, const std
     return conformance::Status::Error(path.string() + ": " + profile.status().message());
   }
   const auto& skips = profile.value().skips;
-  if (profile.value().kind != conformance::TargetKind::kBuiltin || profile.value().ep_name != ep.ep_name) {
+  if (profile.value().kind != conformance::EpKind::kBuiltin || profile.value().ep_name != ep.ep_name) {
     return conformance::Status::Error(path.string() + ": requires kind \"builtin\" and ep_name " + ep.ep_name);
   }
   if (!profile.value().options.empty()) {

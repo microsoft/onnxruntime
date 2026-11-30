@@ -23,7 +23,7 @@ TEST(ProfileTest, PluginProfile) {
   json["skips"] = {{"case.id", "reason"}};
   const auto profile = ParseProfile(json, "profiles");
   ASSERT_TRUE(profile.ok()) << profile.status().message();
-  EXPECT_EQ(profile.value().kind, TargetKind::kPlugin);
+  EXPECT_EQ(profile.value().kind, EpKind::kPlugin);
   EXPECT_EQ(profile.value().ep_name, "ExampleEP");
   EXPECT_EQ(profile.value().plugin->path, std::filesystem::path("profiles") / "plugin.dll");
   EXPECT_EQ(profile.value().plugin->registration_name, "Example");
@@ -36,7 +36,7 @@ TEST(ProfileTest, BuiltinProfile) {
   const Json json{{"schema_version", 1}, {"kind", "builtin"}, {"ep_name", "CPUExecutionProvider"}};
   const auto profile = ParseProfile(json, "");
   ASSERT_TRUE(profile.ok()) << profile.status().message();
-  EXPECT_EQ(profile.value().kind, TargetKind::kBuiltin);
+  EXPECT_EQ(profile.value().kind, EpKind::kBuiltin);
   EXPECT_FALSE(profile.value().plugin.has_value());
 
   auto with_library = json;

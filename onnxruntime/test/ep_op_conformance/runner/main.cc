@@ -152,7 +152,7 @@ class RunnerTarget : public Target {
     ThrowIfError(loaded.ok() ? Status() : loaded.status());
     profile = std::move(loaded.value());
 
-    if (profile.kind == TargetKind::kPlugin) {
+    if (profile.kind == EpKind::kPlugin) {
       std::set<const OrtEpDevice*> existing_devices;
       for (const auto& device : env.GetEpDevices()) {
         existing_devices.insert(device);
@@ -194,7 +194,7 @@ class RunnerTarget : public Target {
       if (SessionPolicy::DisableCpuFallback(profile.ep_name)) {
         options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
       }
-      if (profile.kind == TargetKind::kPlugin) {
+      if (profile.kind == EpKind::kPlugin) {
         std::unordered_map<std::string, std::string> provider_options(profile.options.begin(),
                                                                       profile.options.end());
         options.AppendExecutionProvider_V2(env_, devices_, provider_options);
