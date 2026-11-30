@@ -433,6 +433,7 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
   library/
     case.h, case.cc
     comparison.h, comparison.cc
+    profile.h, profile.cc
     protocol.h, protocol.cc
     status.h, onnx_proto.h
     test/

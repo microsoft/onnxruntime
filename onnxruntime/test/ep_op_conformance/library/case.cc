@@ -14,7 +14,7 @@
 #include "comparison.h"
 #include "onnx_proto.h"
 
-namespace onnxruntime::test::ep_op_conformance {
+namespace ort_ep_op_conformance {
 namespace fs = std::filesystem;
 
 namespace {
@@ -424,4 +424,4 @@ Result<std::vector<Case>> LoadCases(const fs::path& root) {
   return cases;
 }
 
-}  // namespace onnxruntime::test::ep_op_conformance
+}  // namespace ort_ep_op_conformance

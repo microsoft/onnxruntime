@@ -171,8 +171,9 @@ and [migration readiness plan](../../../../docs/design/webgpu_ep_extraction/test
 ## Built-in EP integration
 
 Built-in EPs are tested inside ORT's own test build, not through the standalone runner. A GoogleTest adapter in
-`onnxruntime_provider_test` (`adapter/ep_op_conformance_test.cc`) runs the generated cases with the same provider
-factories `OpTester` uses, in every lane and build variant that runs that test binary; see the
+`onnxruntime_provider_test` ([ep_op_conformance_test.cc](../../providers/ep_op_conformance_test.cc)) runs the
+generated cases with the same provider factories `OpTester` uses, in every lane and build variant that runs that test
+binary; see the
 [migration readiness plan](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#conformance-hosts).
 
 Case generation is opt-in. Configure with `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON` (for example,
@@ -210,8 +211,9 @@ Run the generated cases with the source-built runtime:
 Use [plugin profiles](EP_DEVELOPER_GUIDE.md#configure-your-plugin) for plugin EP validation. A skipped case requires
 an explicit reason, and non-CPU targets cannot fall back to CPU.
 
-The runner and the adapter share one conformance library under `library/`: case loading and validation, the
-per-case protocol (session policy, assignment checks, execution, comparison), and reports. The library does not
+The runner and the adapter share one conformance library under `library/`, in namespace `ort_ep_op_conformance`:
+case loading and validation, target profile parsing, the per-case protocol (session policy, assignment checks,
+execution, comparison), and reports. Each host decides which profile kinds and EPs it accepts. The library does not
 throw exceptions, so it also builds with exceptions disabled; hosts only implement a target that creates a session
 for a case on one EP.
 

@@ -11,7 +11,7 @@
 
 #include "case.h"
 
-namespace onnxruntime::test::ep_op_conformance {
+namespace ort_ep_op_conformance {
 
 // Session settings every target must apply when preparing a case.
 struct SessionPolicy {
@@ -90,4 +90,4 @@ Json ToJson(const CaseResult& result);
 // Includes schema_version, results, status, and counts; hosts may add fields such as the runtime version.
 Json ToJson(const Report& report);
 
-}  // namespace onnxruntime::test::ep_op_conformance
+}  // namespace ort_ep_op_conformance

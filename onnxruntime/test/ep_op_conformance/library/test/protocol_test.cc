@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace onnxruntime::test::ep_op_conformance {
+namespace ort_ep_op_conformance {
 namespace {
 
 struct Behavior {
@@ -125,4 +125,4 @@ TEST(ProtocolTest, SkipsAndReportStatus) {
 }
 
 }  // namespace
-}  // namespace onnxruntime::test::ep_op_conformance
+}  // namespace ort_ep_op_conformance

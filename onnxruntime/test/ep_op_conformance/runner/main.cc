@@ -13,6 +13,7 @@
 #include <onnxruntime_cxx_api.h>
 
 #include "case.h"
+#include "profile.h"
 #include "protocol.h"
 
 #ifdef _WIN32
@@ -21,17 +22,10 @@
 #include <dlfcn.h>
 #endif
 
-namespace ep_op_conformance = onnxruntime::test::ep_op_conformance;
-using ep_op_conformance::Assignment;
-using ep_op_conformance::Case;
-using ep_op_conformance::Json;
-using ep_op_conformance::PreparedCase;
-using ep_op_conformance::Result;
-using ep_op_conformance::Status;
-using ep_op_conformance::Tensor;
-namespace fs = std::filesystem;
-
+namespace ort_ep_op_conformance {
 namespace {
+
+namespace fs = std::filesystem;
 
 // Loads the ORT runtime under test by path so the runner works with any compatible ORT build.
 class Runtime {
@@ -151,92 +145,59 @@ class RunnerPreparedCase : public PreparedCase {
 };
 
 // A plugin EP, or the built-in CPU EP as a baseline.
-class RunnerTarget : public ep_op_conformance::Target {
+class RunnerTarget : public Target {
  public:
   RunnerTarget(Ort::Env& env, const fs::path& profile_path) : env_(env) {
-    auto text = ep_op_conformance::ReadFile(profile_path);
-    ThrowIfError(text.ok() ? Status() : text.status());
-    auto parsed = ep_op_conformance::ParseJson(text.value(), profile_path.string());
-    ThrowIfError(parsed.ok() ? Status() : parsed.status());
-    profile = std::move(parsed.value());
-    ThrowIfError(ep_op_conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "options", "library",
-                                                          "registration_name", "device_index", "skips"}));
-    if (!profile.contains("schema_version") || !profile.at("schema_version").is_number_integer() ||
-        profile.at("schema_version") != 1 || !profile.contains("ep_name") || !profile.at("ep_name").is_string() ||
-        profile.at("ep_name").get<std::string>().empty()) {
-      throw std::runtime_error("Invalid target profile");
-    }
-    ep_name_ = profile.at("ep_name").get<std::string>();
+    auto loaded = LoadProfile(profile_path);
+    ThrowIfError(loaded.ok() ? Status() : loaded.status());
+    profile = std::move(loaded.value());
 
-    if (profile.contains("options")) {
-      options_ = profile.at("options").get<std::unordered_map<std::string, std::string>>();
-    }
-    if (profile.contains("skips")) {
-      skips = profile.at("skips").get<ep_op_conformance::Skips>();
-    }
-
-    const auto kind = profile.at("kind").get<std::string>();
-    if (kind == "plugin") {
-      ThrowIfError(ep_op_conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "options", "skips",
-                                                            "library", "registration_name", "device_index"}));
-      if (profile.contains("device_index") &&
-          (!profile.at("device_index").is_number_integer() || profile.at("device_index") < 0)) {
-        throw std::runtime_error("Invalid plugin device index");
-      }
-
-      auto library = fs::path(profile.at("library").get<std::string>());
-      if (library.is_relative()) {
-        library = profile_path.parent_path() / library;
-      }
-
+    if (profile.kind == TargetKind::kPlugin) {
       std::set<const OrtEpDevice*> existing_devices;
       for (const auto& device : env.GetEpDevices()) {
         existing_devices.insert(device);
       }
 
-      env.RegisterExecutionProviderLibrary(profile.at("registration_name").get<std::string>().c_str(),
-                                           fs::absolute(library).c_str());
+      env.RegisterExecutionProviderLibrary(profile.plugin->registration_name.c_str(),
+                                           fs::absolute(profile.plugin->path).c_str());
       std::vector<Ort::ConstEpDevice> matching;
       for (const auto& device : env.GetEpDevices()) {
-        if (!existing_devices.count(device) && ep_name_ == device.EpName()) {
+        if (!existing_devices.count(device) && profile.ep_name == device.EpName()) {
           matching.push_back(device);
         }
       }
 
-      const auto index = profile.value("device_index", size_t{0});
-      if (index >= matching.size()) {
+      if (profile.plugin->device_index >= matching.size()) {
         throw std::runtime_error("Requested plugin device is unavailable");
       }
-      devices_.push_back(matching[index]);
-      plugin_ = true;
-    } else if (kind == "builtin") {
-      ThrowIfError(ep_op_conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "options", "skips"}));
-      if (ep_name_ != "CPUExecutionProvider") {
-        throw std::runtime_error("Built-in target is unavailable: " + ep_name_ +
+      devices_.push_back(matching[profile.plugin->device_index]);
+    } else {
+      if (profile.ep_name != "CPUExecutionProvider") {
+        throw std::runtime_error("Built-in target is unavailable: " + profile.ep_name +
                                  "; the runner supports plugin EPs and the built-in CPU EP");
       }
-      if (!options_.empty()) {
+      if (!profile.options.empty()) {
         throw std::runtime_error("CPU target does not accept provider options");
       }
-    } else {
-      throw std::runtime_error("Unknown target kind");
     }
   }
 
-  const std::string& EpName() const override { return ep_name_; }
+  const std::string& EpName() const override { return profile.ep_name; }
 
   Result<std::unique_ptr<PreparedCase>> Prepare(const Case& test_case) override {
     try {
       Ort::SessionOptions options;
-      if constexpr (ep_op_conformance::SessionPolicy::kDisableGraphOptimizations) {
+      if constexpr (SessionPolicy::kDisableGraphOptimizations) {
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
       }
       options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
-      if (ep_op_conformance::SessionPolicy::DisableCpuFallback(ep_name_)) {
+      if (SessionPolicy::DisableCpuFallback(profile.ep_name)) {
         options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
       }
-      if (plugin_) {
-        options.AppendExecutionProvider_V2(env_, devices_, options_);
+      if (profile.kind == TargetKind::kPlugin) {
+        std::unordered_map<std::string, std::string> provider_options(profile.options.begin(),
+                                                                      profile.options.end());
+        options.AppendExecutionProvider_V2(env_, devices_, provider_options);
       }
       Ort::Session session(env_, test_case.model.data(), test_case.model.size(), options);
       return std::unique_ptr<PreparedCase>(std::make_unique<RunnerPreparedCase>(std::move(session)));
@@ -245,20 +206,19 @@ class RunnerTarget : public ep_op_conformance::Target {
     }
   }
 
-  Json profile;
-  ep_op_conformance::Skips skips;
+  Profile profile;
 
  private:
   Ort::Env& env_;
-  std::string ep_name_;
-  std::unordered_map<std::string, std::string> options_;
   std::vector<Ort::ConstEpDevice> devices_;
-  bool plugin_{};
 };
 
 }  // namespace
+}  // namespace ort_ep_op_conformance
 
 int main(int argc, char** argv) {
+  namespace conformance = ort_ep_op_conformance;
+  namespace fs = std::filesystem;
   try {
     if (argc != 9) {
       throw std::runtime_error("Usage: runner --runtime PATH --profile PATH --cases DIRECTORY --report PATH");
@@ -275,19 +235,19 @@ int main(int argc, char** argv) {
       }
     }
 
-    Runtime runtime(args.at("--runtime"));
+    conformance::Runtime runtime(args.at("--runtime"));
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
-    RunnerTarget target(env, args.at("--profile"));
+    conformance::RunnerTarget target(env, args.at("--profile"));
 
-    auto cases = ep_op_conformance::LoadCases(args.at("--cases"));
-    ThrowIfError(cases.ok() ? Status() : cases.status());
-    ThrowIfError(ep_op_conformance::ValidateSkips(cases.value(), target.skips));
+    auto cases = conformance::LoadCases(args.at("--cases"));
+    conformance::ThrowIfError(cases.ok() ? conformance::Status() : cases.status());
+    conformance::ThrowIfError(conformance::ValidateSkips(cases.value(), target.profile.skips));
 
-    const auto report = ep_op_conformance::RunCases(target, cases.value(), target.skips);
-    auto json = ep_op_conformance::ToJson(report);
+    const auto report = conformance::RunCases(target, cases.value(), target.profile.skips);
+    auto json = conformance::ToJson(report);
     json["runtime_version"] = runtime.version;
-    json["profile"] = target.profile;
-    ThrowIfError(ep_op_conformance::WriteFile(args.at("--report"), json.dump(2)));
+    json["profile"] = target.profile.json;
+    conformance::ThrowIfError(conformance::WriteFile(args.at("--report"), json.dump(2)));
     std::cout << json.dump(2) << '\n';
     return report.ok() ? 0 : 1;
   } catch (const std::exception& error) {

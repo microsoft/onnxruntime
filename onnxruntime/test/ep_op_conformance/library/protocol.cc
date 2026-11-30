@@ -8,7 +8,7 @@
 
 #include "comparison.h"
 
-namespace onnxruntime::test::ep_op_conformance {
+namespace ort_ep_op_conformance {
 
 namespace {
 
@@ -161,4 +161,4 @@ Json ToJson(const Report& report) {
   return json;
 }
 
-}  // namespace onnxruntime::test::ep_op_conformance
+}  // namespace ort_ep_op_conformance

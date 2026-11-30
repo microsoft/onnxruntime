@@ -1638,7 +1638,8 @@ block()
     )
   endif()
 
-  # The EP op conformance adapter runs the generated conformance cases on the built-in EPs.
+  # The EP op conformance adapter (providers/ep_op_conformance_test.cc) runs the generated conformance cases on the
+  # built-in EPs using the shared conformance library.
   set(ep_op_conformance_dir ${TEST_SRC_DIR}/ep_op_conformance)
   set(ep_op_conformance_library_srcs
     ${ep_op_conformance_dir}/library/case.cc
@@ -1646,6 +1647,8 @@ block()
     ${ep_op_conformance_dir}/library/comparison.cc
     ${ep_op_conformance_dir}/library/comparison.h
     ${ep_op_conformance_dir}/library/onnx_proto.h
+    ${ep_op_conformance_dir}/library/profile.cc
+    ${ep_op_conformance_dir}/library/profile.h
     ${ep_op_conformance_dir}/library/protocol.cc
     ${ep_op_conformance_dir}/library/protocol.h
     ${ep_op_conformance_dir}/library/status.h
@@ -1658,7 +1661,6 @@ block()
     ${onnxruntime_providers_cuda_plugin_ut_impl_objects}
     ${onnxruntime_unittest_main_src}
     ${ep_op_conformance_library_srcs}
-    ${ep_op_conformance_dir}/adapter/ep_op_conformance_test.cc
   )
 
   set(onnxruntime_provider_test_libs
@@ -1726,7 +1728,7 @@ block()
     add_dependencies(${onnxruntime_provider_test_target} onnxruntime_ep_op_conformance_test_cases)
     # Lets the adapter fail, rather than skip, when cases were expected but are missing at run time. Set on the
     # adapter source only, so toggling the option does not rebuild the whole test target.
-    set_source_files_properties(${ep_op_conformance_dir}/adapter/ep_op_conformance_test.cc PROPERTIES
+    set_source_files_properties(${TEST_SRC_DIR}/providers/ep_op_conformance_test.cc PROPERTIES
       COMPILE_DEFINITIONS ORT_EP_OP_CONFORMANCE_TEST_CASES_GENERATED)
 
     if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")

@@ -7,7 +7,7 @@
 #include <string>
 #include <utility>
 
-namespace onnxruntime::test::ep_op_conformance {
+namespace ort_ep_op_conformance {
 
 // Errors are returned as values so the library also works in builds with C++ exceptions disabled.
 class Status {
@@ -55,4 +55,4 @@ class Result {
     }                                                 \
   } while (0)
 
-}  // namespace onnxruntime::test::ep_op_conformance
+}  // namespace ort_ep_op_conformance

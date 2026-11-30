@@ -19,7 +19,7 @@ class ModelProto;
 class TensorProto;
 }  // namespace onnx
 
-namespace onnxruntime::test::ep_op_conformance {
+namespace ort_ep_op_conformance {
 
 using Json = nlohmann::json;
 
@@ -70,4 +70,4 @@ Result<Case> LoadCase(const std::filesystem::path& directory);
 // Loads root as a single case directory, or every case directory directly inside it, sorted by path.
 Result<std::vector<Case>> LoadCases(const std::filesystem::path& root);
 
-}  // namespace onnxruntime::test::ep_op_conformance
+}  // namespace ort_ep_op_conformance

@@ -12,7 +12,7 @@
 
 #include "onnx_proto.h"
 
-namespace onnxruntime::test::ep_op_conformance {
+namespace ort_ep_op_conformance {
 namespace {
 
 namespace fs = std::filesystem;
@@ -165,4 +165,4 @@ TEST_F(CaseTest, LoadsDirectoriesOfCases) {
 }
 
 }  // namespace
-}  // namespace onnxruntime::test::ep_op_conformance
+}  // namespace ort_ep_op_conformance

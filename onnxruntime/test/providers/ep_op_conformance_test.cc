@@ -22,6 +22,7 @@
 #include "core/session/inference_session.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/ep_op_conformance/library/case.h"
+#include "test/ep_op_conformance/library/profile.h"
 #include "test/ep_op_conformance/library/protocol.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -30,7 +31,7 @@
 namespace onnxruntime::test {
 namespace {
 
-namespace conformance = ep_op_conformance;
+namespace conformance = ::ort_ep_op_conformance;
 namespace fs = std::filesystem;
 
 #ifdef ORT_EP_OP_CONFORMANCE_TEST_CASES_GENERATED
@@ -225,33 +226,17 @@ conformance::Result<conformance::Skips> LoadSkips(const BuiltinEp& ep, const std
   if (!fs::exists(path, error)) {
     return conformance::Skips{};
   }
-  auto text = conformance::ReadFile(path);
-  if (!text.ok()) {
-    return text.status();
+  auto profile = conformance::LoadProfile(path);
+  if (!profile.ok()) {
+    return conformance::Status::Error(path.string() + ": " + profile.status().message());
   }
-  auto parsed = conformance::ParseJson(text.value(), path.string());
-  if (!parsed.ok()) {
-    return parsed.status();
+  const auto& skips = profile.value().skips;
+  if (profile.value().kind != conformance::TargetKind::kBuiltin || profile.value().ep_name != ep.ep_name) {
+    return conformance::Status::Error(path.string() + ": requires kind \"builtin\" and ep_name " + ep.ep_name);
   }
-  const auto& profile = parsed.value();
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(conformance::CheckFields(profile, {"schema_version", "kind", "ep_name", "skips"}));
-  if (profile.value("schema_version", conformance::Json()) != 1 ||
-      profile.value("kind", conformance::Json()) != "builtin" ||
-      profile.value("ep_name", conformance::Json()) != ep.ep_name) {
-    return conformance::Status::Error("Invalid built-in profile " + path.string() +
-                                      ": requires schema_version 1, kind \"builtin\", and ep_name " + ep.ep_name);
-  }
-  conformance::Skips skips;
-  if (const auto entries = profile.find("skips"); entries != profile.end()) {
-    if (!entries->is_object()) {
-      return conformance::Status::Error("Profile skips must map case IDs to reasons: " + path.string());
-    }
-    for (const auto& [id, reason] : entries->items()) {
-      if (!reason.is_string()) {
-        return conformance::Status::Error("Profile skips must map case IDs to reasons: " + path.string());
-      }
-      skips.emplace(id, reason.get<std::string>());
-    }
+  if (!profile.value().options.empty()) {
+    return conformance::Status::Error(path.string() +
+                                      ": built-in EPs are created with OpTester's factories and take no options");
   }
   if (auto valid = conformance::ValidateSkips(cases, skips); !valid.ok()) {
     return conformance::Status::Error(path.string() + ": " + valid.message());

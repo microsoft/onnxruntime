@@ -7,7 +7,7 @@
 
 #include "case.h"
 
-namespace onnxruntime::test::ep_op_conformance {
+namespace ort_ep_op_conformance {
 
 Status ValidateComparison(const Comparison& policy);
 
@@ -17,4 +17,4 @@ Status CompareValues(const std::vector<float>& expected, const std::vector<float
 // Compares an actual output with its expected tensor, including shape.
 Status Compare(const Tensor& expected, const Tensor& actual, const Comparison& policy);
 
-}  // namespace onnxruntime::test::ep_op_conformance
+}  // namespace ort_ep_op_conformance

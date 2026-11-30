@@ -9,7 +9,7 @@
 #include <limits>
 #include <vector>
 
-namespace onnxruntime::test::ep_op_conformance {
+namespace ort_ep_op_conformance {
 namespace {
 
 bool Matches(std::vector<float> expected, std::vector<float> actual, Comparison policy = {}) {
@@ -66,4 +66,4 @@ TEST(ComparisonTest, ShapeAndElementDiagnostics) {
 }
 
 }  // namespace
-}  // namespace onnxruntime::test::ep_op_conformance
+}  // namespace ort_ep_op_conformance

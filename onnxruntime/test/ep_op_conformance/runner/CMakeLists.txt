@@ -84,6 +84,8 @@ set(ep_op_conformance_library_sources
   "${ep_op_conformance_library_dir}/comparison.cc"
   "${ep_op_conformance_library_dir}/comparison.h"
   "${ep_op_conformance_library_dir}/onnx_proto.h"
+  "${ep_op_conformance_library_dir}/profile.cc"
+  "${ep_op_conformance_library_dir}/profile.h"
   "${ep_op_conformance_library_dir}/protocol.cc"
   "${ep_op_conformance_library_dir}/protocol.h"
   "${ep_op_conformance_library_dir}/status.h")
@@ -112,6 +114,7 @@ if(EP_OP_CONFORMANCE_BUILD_TESTS)
   add_executable(ep_op_conformance_unit_tests
     "${ep_op_conformance_library_dir}/test/case_test.cc"
     "${ep_op_conformance_library_dir}/test/comparison_test.cc"
+    "${ep_op_conformance_library_dir}/test/profile_test.cc"
     "${ep_op_conformance_library_dir}/test/protocol_test.cc")
   ep_op_conformance_configure(ep_op_conformance_unit_tests)
   target_link_libraries(ep_op_conformance_unit_tests PRIVATE ep_op_conformance_library GTest::gtest_main)
