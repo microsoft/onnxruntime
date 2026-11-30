@@ -179,6 +179,28 @@ are enabled, migrate each pilot case by completing procedure step 5: confirm pas
 and delete the C++ test in the same change. This can be done in the same pull request if lane enablement lands
 there, or in a follow-up pull request.
 
+### Pilot lane inventory
+
+The pilot's C++ tests pass no provider exclusions, so `OpTester` runs them on every EP in the build that claims the
+node. Support was checked against each EP's kernel registrations or op builders; whether a compiling EP actually
+claims the node can still depend on its runtime or device and must be confirmed by the first CI run.
+
+| EP | Softmax-7 (3 cases) | Transpose-7 and -21 | Lanes running the C++ tests | Readiness work |
+| --- | --- | --- | --- | --- |
+| CPU | Kernel | Kernels | Windows x64 Release (corpus enabled), Debug, ASan; Linux; macOS; Android emulator; iOS simulator; Wasm | R0 decides which variants count; Linux and macOS need R1; Android, iOS, and Wasm need R4 |
+| CUDA | Kernel | Kernels | [Windows](../../../../.github/workflows/windows_cuda.yml), [Linux](../../../../.github/workflows/linux_cuda_ci.yml), no-cuDNN variants, and CUDA plugin lanes ([Windows](../../../../.github/workflows/windows_cuda_plugin.yml), [Linux](../../../../.github/workflows/linux_cuda_plugin_ci.yml)) | R1 for the Linux build/test split; profiles for built-in and plugin CUDA |
+| DirectML | Kernel | Kernels | [Windows GPU](../../../../.github/workflows/windows_dml.yml) | Establish a passing run on the GPU lane |
+| WebGPU | Kernel | Kernels | [Windows built-in and plugin](../../../../.github/workflows/windows_webgpu.yml), macOS | R1 for macOS; Linux test job is disabled; browser needs R4 |
+| XNNPACK | Kernel, last axis only (all three cases) | Not supported | [Windows x64](../../../../.github/workflows/windows_x64_release_xnnpack.yml), macOS arm64 Debug, iOS simulator | R1 for macOS; iOS needs R4; Softmax only |
+| QNN | Op builder; opset below 13 reshapes to 2D | Op builder | [Windows x64 shared and static](../../../../.github/workflows/windows_qnn_x64.yml); Android QNN on Azure Pipelines | Profile `backend_path`; static builds and Android need R4 |
+| CoreML | Op builder; opset below 13 reshapes to 2D | Op builder | macOS (NeuralNetwork and ML Program formats) | Profiles for both formats; R1 for macOS; iOS lane not required |
+| NNAPI | Op builder; opset below 13 reshapes to 2D | Op builder, rank 1 to 4 | [Android emulator full build](../../../../.github/workflows/android.yml) | Adapter and Android host (R4); minimal-build lane not required |
+| TensorRT | ONNX parser | ONNX parser | [Windows](../../../../.github/workflows/windows_tensorrt.yml), [Linux](../../../../.github/workflows/linux_tensorrt_ci.yml) (TensorRT-only `OpTester` runs) | Open: whether built-in lanes are required |
+| OpenVINO | Supported op | Supported op | [Windows](../../../../.github/workflows/windows_openvino.yml), [Linux](../../../../.github/workflows/linux_openvino_ci.yml), CPU device | Open: whether built-in lanes are required |
+
+The example plugin EP lane also runs the C++ tests, but the example plugin claims only Mul, so it does not execute
+the pilot's nodes.
+
 ## Offline case migration procedure
 
 For each migration:
