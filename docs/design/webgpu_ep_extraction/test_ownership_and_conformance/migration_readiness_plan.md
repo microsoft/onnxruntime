@@ -1,6 +1,7 @@
 # EP Op Conformance Migration Readiness Plan
 
-Status: Proposed. Beyond the existing Windows x64 CPU integration, only R5's exporter-to-JSON tooling is implemented.
+Status: Proposed. Beyond the existing Windows x64 CPU integration, only R5's exporter-to-JSON tooling and pilot cases
+are implemented.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
 [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI semantics.
@@ -132,7 +133,9 @@ second corpus or validator.
   non-finite value encoding, optional inputs, and large-tensor references as required.
 - Add a case-ID filter and a documented single-case debug workflow to replace `--gtest_filter` usage.
 - Document the per-test migration checklist, including the CI evidence required in a migration pull request.
-- Choose a pilot operator family that runs on most in-scope EPs. Validate by exporting locally, checking in the JSON
+- Choose a pilot operator family that runs on most in-scope EPs. The pilot is Softmax and Transpose: five cases
+  exported from `SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, and `TransposeOpTest.TwoDim`
+  into `cases/ai.onnx.Softmax.json` and `cases/ai.onnx.Transpose.json`. Validate by exporting locally, checking in the JSON
   while retaining the C++ test, and confirming standard JSON generation and EP CI execution; do not add a CI
   export-to-replay path. Pilot cases with retained C++ tests are not migrated. Once their applicable lanes run the
   corpus blocking, the first migration deletes the pilot's C++ tests.
