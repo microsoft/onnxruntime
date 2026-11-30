@@ -104,6 +104,18 @@ class CastRoundTripTester : public OpTester {
   }
 };
 
+// Sets an attribute directly on the node rather than through AddAttribute, so the test does not author it.
+class UnauthoredAttributeTester : public OpTester {
+ public:
+  UnauthoredAttributeTester() : OpTester("Elu", 6) {}
+
+  void AddNodes(Graph& graph, std::vector<NodeArg*>& inputs, std::vector<NodeArg*>& outputs,
+                std::vector<std::function<void(Node&)>>& attributes) override {
+    OpTester::AddNodes(graph, inputs, outputs, attributes);
+    graph.Nodes().begin()->AddAttribute("alpha", 2.0f);
+  }
+};
+
 class EpOpConformanceExportTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -393,6 +405,23 @@ TEST_F(EpOpConformanceExportTest, RejectsMissingOutputTarget) {
   authored_.AddTo(tester);
   Configure(tester);
   ExpectRejected([&] { RunOnCpu(tester); }, "single-node");
+}
+
+TEST_F(EpOpConformanceExportTest, RejectsAuthoredAttributeEqualToDefault) {
+  OpTester tester("Softmax", 13);
+  tester.AddAttribute<int64_t>("axis", -1);
+  tester.AddInput<float>("X", {2}, {0.0f, 0.0f});
+  tester.AddOutput<float>("Y", {2}, {0.5f, 0.5f});
+  Configure(tester, "ai.onnx.Softmax.opset13.default_axis");
+  ExpectRejected([&] { RunOnCpu(tester); }, "'axis' is set by the test");
+}
+
+TEST_F(EpOpConformanceExportTest, RejectsUnauthoredNonDefaultAttribute) {
+  UnauthoredAttributeTester tester;
+  tester.AddInput<float>("X", {1}, {1.0f});
+  tester.AddOutput<float>("Y", {1}, {1.0f});
+  Configure(tester, "ai.onnx.Elu.opset6.unauthored_alpha");
+  ExpectRejected([&] { RunOnCpu(tester); }, "'alpha' that the test did not author");
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsMissingOptionalInput) {

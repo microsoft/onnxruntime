@@ -26,6 +26,7 @@ void BaseTester::ExportEpOpConformanceCase(const Model&, const std::unordered_ma
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <regex>
 #include <set>
@@ -204,8 +205,14 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
                                 std::to_string(opset) + ".";
   ORT_ENFORCE(ep_op_conformance_export_id_.rfind(id_prefix, 0) == 0, "EP op conformance export requires the case ID '",
               ep_op_conformance_export_id_, "' to start with '", id_prefix, "'");
-  // Graph resolution fills in schema defaults, which the generated model also receives, so only non-default
-  // attributes are unrepresentable.
+  // Exported attributes are exactly those the test authored. Graph resolution also fills in schema defaults, which
+  // the generated model receives as well; any other attribute is unrepresentable.
+  std::map<std::string, std::string> authored;
+  for (const auto& attribute : AuthoredAttributes()) {
+    authored.emplace(attribute.name(), attribute.SerializeAsString());
+  }
+  ORT_ENFORCE(authored.empty(), "EP op conformance export does not support authored node attributes yet; '",
+              authored.empty() ? std::string() : authored.begin()->first, "' is set by the test");
   const auto* schema = ONNX_NAMESPACE::OpSchemaRegistry::Schema(node.op_type(), static_cast<int>(opset), domain);
   for (const auto& attribute : node.attribute()) {
     bool is_default = false;
@@ -214,8 +221,8 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
       is_default = entry != schema->attributes().end() && entry->second.default_value.has_type() &&
                    entry->second.default_value.SerializeAsString() == attribute.SerializeAsString();
     }
-    ORT_ENFORCE(is_default, "EP op conformance export does not support node attributes yet; '", attribute.name(),
-                "' differs from the schema default");
+    ORT_ENFORCE(is_default, "EP op conformance export found attribute '", attribute.name(),
+                "' that the test did not author and that differs from the schema default");
   }
 
   std::set<size_t> initializer_indexes(initializer_indexes_.begin(), initializer_indexes_.end());

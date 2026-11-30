@@ -49,6 +49,10 @@ class BaseTester {
   // a pointer to allow testing scenarios where the expected result is ExpectResult::kExpectFailure.
   virtual void CreateModelToTest(const ModelOptions& model_options, Model*& model) = 0;
 
+  // Attributes explicitly set by the test, before graph resolution adds schema defaults. Used by EP op conformance
+  // export to distinguish authored attributes from defaults.
+  virtual std::vector<ONNX_NAMESPACE::AttributeProto> AuthoredAttributes() const { return {}; }
+
  public:
   virtual ~BaseTester();
 

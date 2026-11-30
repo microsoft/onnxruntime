@@ -84,6 +84,8 @@ class OpTester : public BaseTester {
   // create model for testing
   void CreateModelToTest(const ModelOptions& model_options, Model*& model) override;
 
+  std::vector<ONNX_NAMESPACE::AttributeProto> AuthoredAttributes() const override;
+
   std::string op_;
   std::vector<std::function<void(onnxruntime::Node& node)>> add_attribute_funcs_;
   std::unique_ptr<onnxruntime::Model> model_;
