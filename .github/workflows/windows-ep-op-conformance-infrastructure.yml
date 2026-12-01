@@ -46,7 +46,7 @@ jobs:
 
       - name: Install Infrastructure Test Dependencies
         run: |
-          python -m pip install -r onnxruntime/test/ep_op_conformance/tools/ci/requirements.txt
+          python -m pip install -r onnxruntime/test/ep_op_conformance/tools/requirements-ci.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Infrastructure And Replay Native Cases
@@ -54,7 +54,9 @@ jobs:
           $root = "$env:RUNNER_TEMP/ep-op-conformance-inputs"
           $tools = 'onnxruntime/test/ep_op_conformance/tools'
           $python = (Get-Command python.exe).Source
-          & $python "$tools/test_infrastructure.py" -v
+          & $python "$tools/test_create_cases_from_json.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python "$tools/test_package_source_kit.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python "$tools/test_runner.py" --runner "$root/bin/ep_op_conformance_test_runner.exe" `
             --runtime "$root/bin/onnxruntime.dll" --plugin-library "$root/bin/example_plugin_ep.dll"

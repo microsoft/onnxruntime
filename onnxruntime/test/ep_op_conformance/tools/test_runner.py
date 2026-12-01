@@ -2,7 +2,6 @@
 # Licensed under the MIT License.
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -301,28 +300,6 @@ class RunnerTest(unittest.TestCase):
         self.manifest(datasets=document["datasets"] * 2)
         self.assertEqual(self.replay(cases=self.scalar)["passed"], 1)
 
-    def test_unrepresentable_definitions_rejected(self):
-        original = json.loads((ROOT / "cases/basic.json").read_text(encoding="utf-8"))
-        mutations = (
-            ("case", "repeat_count", 2),
-            ("case", "attributes", {}),
-            ("input", "dtype", "int64"),
-            ("input", "initializer", "false"),
-            ("input", "values", ["2"]),
-            ("output", "initializer", True),
-        )
-        for target, field, value in mutations:
-            with self.subTest(target=target, field=field):
-                document = json.loads(json.dumps(original))
-                case = document["cases"][0]
-                definition = case if target == "case" else case[f"{target}s"][0]
-                definition[field] = value
-                path = self.root / "invalid-definition.json"
-                path.write_text(json.dumps(document), encoding="utf-8")
-                with self.assertRaises(ValueError):
-                    generate(path, self.root / "invalid-cases")
-                self.assertFalse((self.root / "invalid-cases").exists())
-
     def test_irrelevant_profile_fields_rejected(self):
         self.profile["library"] = "ignored.dll"
         self.assertIn("Unsupported field", self.replay(2))
@@ -470,21 +447,6 @@ class RunnerTest(unittest.TestCase):
     def test_missing_provider_rejected(self):
         self.profile.update(kind="builtin", ep_name="MissingExecutionProvider")
         self.assertIn("unavailable", self.replay(2))
-
-    def test_generation_is_deterministic_and_immutable(self):
-        other = self.root / "other"
-        generate(ROOT / "cases/basic.json", other)
-
-        def hashes(root):
-            return {
-                path.relative_to(root): hashlib.sha256(path.read_bytes()).hexdigest()
-                for path in root.rglob("*")
-                if path.is_file()
-            }
-
-        self.assertEqual(hashes(self.cases), hashes(other))
-        with self.assertRaisesRegex(ValueError, "already exists"):
-            generate(ROOT / "cases/basic.json", other)
 
     def test_plugin_mul(self):
         self.plugin()

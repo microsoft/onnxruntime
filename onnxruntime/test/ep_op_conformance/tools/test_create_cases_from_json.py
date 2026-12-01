@@ -17,7 +17,6 @@ from create_cases_from_json import (
     validate_fields,
 )
 from onnx import numpy_helper
-from package_source_kit import create as create_source_kit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -263,6 +262,36 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(sentinel.read_text(), "existing output")
         self.assertEqual(list(self.destination.iterdir()), [sentinel])
 
+    def test_generation_is_deterministic(self):
+        def generated_files(destination):
+            generate(self.definitions, destination)
+            return {
+                path.relative_to(destination): path.read_bytes() for path in destination.rglob("*") if path.is_file()
+            }
+
+        self.assertEqual(generated_files(self.root / "first"), generated_files(self.root / "second"))
+
+    def test_unrepresentable_definitions_rejected(self):
+        original = json.loads(self.definitions.read_text())
+        mutations = (
+            ("case", "repeat_count", 2),
+            ("case", "attributes", {}),
+            ("input", "dtype", "int64"),
+            ("input", "initializer", "false"),
+            ("input", "values", ["2"]),
+            ("output", "initializer", True),
+        )
+        for target, field, value in mutations:
+            with self.subTest(target=target, field=field):
+                document = json.loads(json.dumps(original))
+                case = document["cases"][0]
+                definition = case if target == "case" else case[f"{target}s"][0]
+                definition[field] = value
+                self.definitions.write_text(json.dumps(document))
+                with self.assertRaises(ValueError):
+                    generate(self.definitions, self.destination)
+                self.assertFalse(self.destination.exists())
+
     def write_definitions(self, path, cases):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"cases": cases}), encoding="utf-8")
@@ -444,59 +473,6 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(bits(model.graph.initializer[0]), [0x3FC00000, 0xC0000000])
         attribute = model.graph.node[0].attribute[0]
         self.assertEqual((attribute.name, attribute.type, attribute.i), ("axis", onnx.AttributeProto.INT, 0))
-
-
-class SourceKitTest(unittest.TestCase):
-    def test_create_without_runtime_or_plugin(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / "source-kit"
-            subprocess.run(
-                [sys.executable, "-B", str(ROOT / "tools/package_source_kit.py"), "--output", str(output)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            for relative in (
-                "runner/CMakeLists.txt",
-                "runner/main.cc",
-                "library/CMakeLists.txt",
-                "library/ep_case_runner.cc",
-                "library/include/ort_ep_op_conformance/ep_case_runner.h",
-                "library/test/comparison_test.cc",
-            ):
-                self.assertTrue((output / relative).is_file(), relative)
-            self.assertEqual(
-                {path.name for path in output.iterdir()},
-                {
-                    "CMakeLists.txt",
-                    "runner",
-                    "library",
-                    "README.md",
-                    "LICENSE",
-                    "ThirdPartyNotices.txt",
-                    "VERSION_NUMBER",
-                },
-            )
-            self.assertFalse(list(output.rglob("test_*.py")))
-            self.assertEqual((output / "README.md").read_bytes(), (ROOT / "docs/SOURCE_KIT.md").read_bytes())
-            headers = output / "runner/ort_1_24_4"
-            self.assertEqual(len(list(headers.glob("*.h"))), 12)
-            self.assertIn("#define ORT_API_VERSION 24", (headers / "onnxruntime_c_api.h").read_text(encoding="utf-8"))
-            self.assertFalse((output / "CONTRACT.md").exists())
-            self.assertFalse((output / "include").exists())
-            self.assertFalse(list(output.rglob("*.dll")))
-            self.assertFalse(list(output.rglob("*.exe")))
-
-    def test_existing_destination_preserved(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / "source-kit"
-            output.mkdir()
-            sentinel = output / "keep.txt"
-            sentinel.write_text("existing output")
-            with self.assertRaisesRegex(ValueError, "already exists"):
-                create_source_kit(output)
-            self.assertEqual(list(output.iterdir()), [sentinel])
-            self.assertEqual(sentinel.read_text(), "existing output")
 
 
 if __name__ == "__main__":

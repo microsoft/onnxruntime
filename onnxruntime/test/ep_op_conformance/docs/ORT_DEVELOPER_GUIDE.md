@@ -253,9 +253,13 @@ default):
 cmake --build "$OrtBuild" --config Release --target ep_op_conformance_unit_tests onnxruntime_ep_op_conformance_export_test
 ctest --test-dir "$OrtBuild/ep_op_conformance" -C Release --output-on-failure -R '^ep_op_conformance_unit_tests$'
 ctest --test-dir "$OrtBuild" -C Release --output-on-failure -R '^onnxruntime_ep_op_conformance_export_test$'
-python -m unittest discover -s "$Conformance/tools" -p 'test_infrastructure.py'
+python "$Conformance/tools/test_create_cases_from_json.py"
+python "$Conformance/tools/test_package_source_kit.py"
 python "$Conformance/tools/test_runner.py" --runner "$Runner" --runtime "$Runtime" -v
 ```
+
+The Python tests need the packages in `tools/requirements.txt`; CI installs the pinned versions in
+`tools/requirements-ci.txt`.
 
 The exporter tests and the generator tests share a golden definition,
 `onnxruntime/test/testdata/ep_op_conformance/exporter_golden.json`, which pins the JSON the exporter writes and the

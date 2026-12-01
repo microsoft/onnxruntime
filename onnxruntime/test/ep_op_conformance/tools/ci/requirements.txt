@@ -1,5 +1,0 @@
--r ../requirements.txt
-numpy==2.2.6
-onnx==1.17.0
-onnxruntime==1.24.4
-protobuf==3.20.3
