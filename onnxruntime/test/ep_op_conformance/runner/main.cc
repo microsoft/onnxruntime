@@ -93,6 +93,13 @@ void ThrowIfError(const Status& status) {
   }
 }
 
+template <typename T>
+void ThrowIfError(const Result<T>& result) {
+  if (!result.ok()) {
+    ThrowIfError(result.status());
+  }
+}
+
 class OrtCaseSession : public CaseSession {
  public:
   explicit OrtCaseSession(Ort::Session session) : session_(std::move(session)) {}
@@ -263,7 +270,7 @@ int Main(int argc, char** argv) {
   Runtime runtime(args.at("--runtime"));
   Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
   auto profile = LoadProfile(args.at("--profile"));
-  ThrowIfError(profile.ok() ? Status() : profile.status());
+  ThrowIfError(profile);
   std::unique_ptr<EpCaseRunner> runner;
   if (profile.value().plugin) {
     runner = std::make_unique<PluginEpCaseRunner>(env, profile.value());
@@ -272,9 +279,9 @@ int Main(int argc, char** argv) {
   }
 
   auto cases = LoadCases(args.at("--cases"));
-  ThrowIfError(cases.ok() ? Status() : cases.status());
+  ThrowIfError(cases);
   const auto report = runner->RunAll(cases.value());
-  ThrowIfError(report.ok() ? Status() : report.status());
+  ThrowIfError(report);
 
   auto json = ToJson(report.value());
   json["runtime_version"] = runtime.version;
