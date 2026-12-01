@@ -225,7 +225,12 @@ Its public headers are in `library/include/ort_ep_op_conformance/`; everything e
 A host derives from `EpCaseRunner` and implements its private `CreateSession(test_case, settings)`, which creates a
 session for the case on the host's EP, applying the settings it is given. The runner owns everything else: skips,
 session settings, assignment checks, execution, and comparison. Each host decides which profiles and EPs it accepts.
-The library does not throw exceptions, so it also builds with exceptions disabled.
+
+`library/CMakeLists.txt` defines the `ep_op_conformance_library` target for both builds; each including project
+supplies the ONNX and JSON dependency targets and its own compile settings. The library does not throw exceptions, so
+it also works in ORT builds with exceptions disabled, where it is compiled with those builds' settings. The standalone
+runner itself requires exceptions; it can still test a runtime built without them, since it calls ORT only through the
+C API.
 
 ## Packaging cases and sources
 
@@ -253,8 +258,8 @@ version policy are not implemented.
 
 ## Checking the infrastructure
 
-Runner and conformance library unit tests, including a compile-only check that the library builds with exceptions
-disabled, are registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the default):
+Runner and conformance library unit tests are registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the
+default):
 
 ```powershell
 cmake --build "$OrtBuild" --config Release --target ep_op_conformance_unit_tests onnxruntime_ep_op_conformance_export_test

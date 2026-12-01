@@ -93,8 +93,8 @@ R0 comes first. R1 precedes R2 and R3. R4 and R5 may proceed in parallel.
   private `CreateSession` hook hosts implement, and `CaseSession`.
 - Reduce the runner to plugin EPs and the CPU baseline, removing its other built-in EP paths and profile options.
 
-**Exit:** the runner uses the library and its existing tests pass; the library has focused unit tests, including in
-an exception-free configuration.
+**Exit:** the runner uses the library and its existing tests pass; the library has focused unit tests. Building and
+testing it with exceptions disabled is left to the no-exception lanes in R4.
 
 ### R2: Built-in EP adapter
 
@@ -133,8 +133,10 @@ prohibition, and trigger routing.
 ### R4: Remaining hosts
 
 - Browser WebGPU needs a JS host, coordinated with the Web/Wasm workstream.
-- No-exception CPU lanes need CI that runs unit tests with exceptions disabled; the exception-free library and adapter
-  make the conformance part ready for it.
+- No-exception CPU lanes need CI that builds and runs `onnxruntime_provider_test` with exceptions disabled. Those
+  lanes are also what validates that the conformance library and adapter work without exceptions; no other build
+  checks this. The standalone runner requires exceptions, but it can test a runtime built without them through the C
+  API.
 
 **Exit:** each remaining lane either runs the shared corpus blocking or has an approved, recorded coverage decision.
 

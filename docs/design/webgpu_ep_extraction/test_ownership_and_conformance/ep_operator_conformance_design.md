@@ -432,6 +432,7 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
     main.cc
     ort_1_24_4/
   library/
+    CMakeLists.txt
     include/ort_ep_op_conformance/
       case.h, ep_case_runner.h, profile.h, report.h, status.h
     case.cc, ep_case_runner.cc, profile.cc, report.cc
