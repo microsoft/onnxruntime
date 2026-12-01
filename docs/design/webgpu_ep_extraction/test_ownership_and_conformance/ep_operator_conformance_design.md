@@ -432,8 +432,10 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
   CMakeLists.txt
   runner/
     CMakeLists.txt
+    arguments.h, arguments.cc
     main.cc
     ort_1_24_4/
+    test/
   library/
     CMakeLists.txt
     include/ort_ep_op_conformance/

@@ -80,7 +80,7 @@ jobs:
             -G 'Visual Studio 17 2022' -A x64 *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/configure.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/configure.log" -Tail 80; exit 1 }
           & $cmake --build "$build" --config RelWithDebInfo `
-            --target ep_op_conformance_test_runner ep_op_conformance_unit_tests --parallel 4 *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/build.log"
+            --target ep_op_conformance_test_runner ep_op_conformance_unit_tests ep_op_conformance_runner_unit_tests --parallel 4 *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/build.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/build.log" -Tail 80; exit 1 }
           & $ctest --test-dir "$build" -C RelWithDebInfo --output-on-failure *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"; exit 1 }
