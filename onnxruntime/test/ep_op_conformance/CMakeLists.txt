@@ -104,6 +104,13 @@ if(EP_OP_CONFORMANCE_BUILD_TESTS)
   enable_testing()
 endif()
 
+if(NOT PROJECT_IS_TOP_LEVEL)
+  # Don't inherit a parent build's directory-wide include directories. In ONNX Runtime's build they include its own,
+  # newer API headers, which the runner would otherwise use instead of its bundled ones. The library gets its
+  # dependencies' include directories from their targets.
+  set_property(DIRECTORY PROPERTY INCLUDE_DIRECTORIES "")
+endif()
+
 add_subdirectory(library)
 
 if(EP_OP_CONFORMANCE_BUILD_RUNNER)
