@@ -211,11 +211,21 @@ Run the generated cases with the source-built runtime:
 Use [plugin profiles](EP_DEVELOPER_GUIDE.md#configure-your-plugin) for plugin EP validation. A skipped case requires
 an explicit reason, and non-CPU targets cannot fall back to CPU.
 
-The runner and the adapter share one conformance library under `library/`, in namespace `ort_ep_op_conformance`:
-case loading and validation, target profile parsing, the per-case protocol (session policy, assignment checks,
-execution, comparison), and reports. Each host decides which profile kinds and EPs it accepts. The library does not
-throw exceptions, so it also builds with exceptions disabled; hosts only implement a target that creates a session
-for a case on one EP.
+The runner and the adapter share one conformance library under `library/`, in namespace `ort_ep_op_conformance`.
+Its public headers are in `library/include/ort_ep_op_conformance/`; everything else is internal:
+
+| Header | Purpose |
+| --- | --- |
+| `status.h` | `Status` and `Result<T>`: errors returned as values |
+| `case.h` | The case model and `LoadCases` |
+| `profile.h` | `Profile` and `LoadProfile` |
+| `ep_case_runner.h` | `EpCaseRunner`, `CaseSession`, and `SessionSettings`: running cases on one EP |
+| `report.h` | Case results, run reports, and their JSON form |
+
+A host derives from `EpCaseRunner` and implements its private `CreateSession(test_case, settings)`, which creates a
+session for the case on the host's EP, applying the settings it is given. The runner owns everything else: skips,
+session settings, assignment checks, execution, and comparison. Each host decides which profiles and EPs it accepts.
+The library does not throw exceptions, so it also builds with exceptions disabled.
 
 ## Packaging cases and sources
 

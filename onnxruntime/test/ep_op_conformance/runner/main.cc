@@ -1,20 +1,28 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+// Standalone EP op conformance runner: runs generated cases on a plugin EP, or on the CPU EP as a baseline, through
+// the public API of an ORT runtime loaded at run time.
+
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <onnxruntime_cxx_api.h>
 
-#include "case.h"
-#include "profile.h"
-#include "protocol.h"
+#include "ort_ep_op_conformance/case.h"
+#include "ort_ep_op_conformance/ep_case_runner.h"
+#include "ort_ep_op_conformance/profile.h"
+#include "ort_ep_op_conformance/report.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -85,9 +93,9 @@ void ThrowIfError(const Status& status) {
   }
 }
 
-class RunnerPreparedCase : public PreparedCase {
+class OrtCaseSession : public CaseSession {
  public:
-  explicit RunnerPreparedCase(Ort::Session session) : session_(std::move(session)) {}
+  explicit OrtCaseSession(Ort::Session session) : session_(std::move(session)) {}
 
   Result<std::vector<Assignment>> Assignments() const override {
     try {
@@ -104,8 +112,7 @@ class RunnerPreparedCase : public PreparedCase {
     }
   }
 
-  Result<std::vector<Tensor>> Run(const std::vector<Tensor>& inputs,
-                                  const std::vector<std::string>& output_names) override {
+  Result<std::vector<Tensor>> Run(std::span<const Tensor> inputs, std::span<const std::string> output_names) override {
     try {
       auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
       std::vector<Ort::Value> values;
@@ -144,112 +151,145 @@ class RunnerPreparedCase : public PreparedCase {
   Ort::Session session_;
 };
 
-// A plugin EP, or the built-in CPU EP as a baseline.
-class RunnerTarget : public Target {
+// Creates a session through the public API. Without devices, ORT's default CPU EP runs the model.
+Result<std::unique_ptr<CaseSession>> CreateOrtSession(Ort::Env& env, const Case& test_case,
+                                                      const SessionSettings& settings,
+                                                      const std::vector<Ort::ConstEpDevice>& devices,
+                                                      const std::unordered_map<std::string, std::string>& options) {
+  try {
+    Ort::SessionOptions session_options;
+    if (settings.disable_graph_optimizations) {
+      session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+    }
+    session_options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
+    if (settings.disable_cpu_fallback) {
+      session_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+    }
+    if (!devices.empty()) {
+      session_options.AppendExecutionProvider_V2(env, devices, options);
+    }
+    Ort::Session session(env, test_case.model.data(), test_case.model.size(), session_options);
+    return std::unique_ptr<CaseSession>(std::make_unique<OrtCaseSession>(std::move(session)));
+  } catch (const std::exception& error) {
+    return Status::Error(error.what());
+  }
+}
+
+// The built-in CPU EP, as a baseline.
+class CpuEpCaseRunner : public EpCaseRunner {
  public:
-  RunnerTarget(Ort::Env& env, const fs::path& profile_path) : env_(env) {
-    auto loaded = LoadProfile(profile_path);
-    ThrowIfError(loaded.ok() ? Status() : loaded.status());
-    profile = std::move(loaded.value());
-
-    if (profile.kind == EpKind::kPlugin) {
-      std::set<const OrtEpDevice*> existing_devices;
-      for (const auto& device : env.GetEpDevices()) {
-        existing_devices.insert(device);
-      }
-
-      env.RegisterExecutionProviderLibrary(profile.plugin->registration_name.c_str(),
-                                           fs::absolute(profile.plugin->path).c_str());
-      std::vector<Ort::ConstEpDevice> matching;
-      for (const auto& device : env.GetEpDevices()) {
-        if (!existing_devices.count(device) && profile.ep_name == device.EpName()) {
-          matching.push_back(device);
-        }
-      }
-
-      if (profile.plugin->device_index >= matching.size()) {
-        throw std::runtime_error("Requested plugin device is unavailable");
-      }
-      devices_.push_back(matching[profile.plugin->device_index]);
-    } else {
-      if (profile.ep_name != "CPUExecutionProvider") {
-        throw std::runtime_error("Built-in target is unavailable: " + profile.ep_name +
-                                 "; the runner supports plugin EPs and the built-in CPU EP");
-      }
-      if (!profile.options.empty()) {
-        throw std::runtime_error("CPU target does not accept provider options");
-      }
+  CpuEpCaseRunner(Ort::Env& env, const Profile& profile) : EpCaseRunner(profile.ep_name, profile.skips), env_(env) {
+    if (profile.ep_name != "CPUExecutionProvider") {
+      throw std::runtime_error("Built-in target is unavailable: " + profile.ep_name +
+                               "; the runner supports plugin EPs and the built-in CPU EP");
+    }
+    if (!profile.options.empty()) {
+      throw std::runtime_error("CPU target does not accept provider options");
     }
   }
-
-  const std::string& EpName() const override { return profile.ep_name; }
-
-  Result<std::unique_ptr<PreparedCase>> Prepare(const Case& test_case) override {
-    try {
-      Ort::SessionOptions options;
-      if constexpr (SessionPolicy::kDisableGraphOptimizations) {
-        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-      }
-      options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
-      if (SessionPolicy::DisableCpuFallback(profile.ep_name)) {
-        options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
-      }
-      if (profile.kind == EpKind::kPlugin) {
-        std::unordered_map<std::string, std::string> provider_options(profile.options.begin(),
-                                                                      profile.options.end());
-        options.AppendExecutionProvider_V2(env_, devices_, provider_options);
-      }
-      Ort::Session session(env_, test_case.model.data(), test_case.model.size(), options);
-      return std::unique_ptr<PreparedCase>(std::make_unique<RunnerPreparedCase>(std::move(session)));
-    } catch (const std::exception& error) {
-      return Status::Error(error.what());
-    }
-  }
-
-  Profile profile;
 
  private:
+  Result<std::unique_ptr<CaseSession>> CreateSession(const Case& test_case,
+                                                     const SessionSettings& settings) override {
+    return CreateOrtSession(env_, test_case, settings, {}, {});
+  }
+
   Ort::Env& env_;
+};
+
+// A plugin EP, loaded from the profile's library.
+class PluginEpCaseRunner : public EpCaseRunner {
+ public:
+  PluginEpCaseRunner(Ort::Env& env, const Profile& profile)
+      : EpCaseRunner(profile.ep_name, profile.skips),
+        env_(env),
+        options_(profile.options.begin(), profile.options.end()) {
+    const auto& plugin = *profile.plugin;
+    std::set<const OrtEpDevice*> existing_devices;
+    for (const auto& device : env.GetEpDevices()) {
+      existing_devices.insert(device);
+    }
+
+    env.RegisterExecutionProviderLibrary(plugin.registration_name.c_str(), fs::absolute(plugin.path).c_str());
+    std::vector<Ort::ConstEpDevice> matching;
+    for (const auto& device : env.GetEpDevices()) {
+      if (!existing_devices.count(device) && profile.ep_name == device.EpName()) {
+        matching.push_back(device);
+      }
+    }
+
+    if (plugin.device_index >= matching.size()) {
+      throw std::runtime_error("Requested plugin device is unavailable");
+    }
+    devices_.push_back(matching[plugin.device_index]);
+  }
+
+ private:
+  Result<std::unique_ptr<CaseSession>> CreateSession(const Case& test_case,
+                                                     const SessionSettings& settings) override {
+    return CreateOrtSession(env_, test_case, settings, devices_, options_);
+  }
+
+  Ort::Env& env_;
+  std::unordered_map<std::string, std::string> options_;
   std::vector<Ort::ConstEpDevice> devices_;
 };
+
+void WriteReport(const fs::path& path, const std::string& text) {
+  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+  stream << text;
+  stream.close();
+  if (!stream) {
+    throw std::runtime_error("Cannot write " + path.string());
+  }
+}
+
+int Main(int argc, char** argv) {
+  if (argc != 9) {
+    throw std::runtime_error("Usage: runner --runtime PATH --profile PATH --cases DIRECTORY --report PATH");
+  }
+
+  std::map<std::string, fs::path> args;
+  for (int index = 1; index < argc; index += 2) {
+    const std::string key(argv[index]);
+    if (key != "--runtime" && key != "--profile" && key != "--cases" && key != "--report") {
+      throw std::runtime_error("Unknown argument: " + key);
+    }
+    if (!args.emplace(key, fs::path(argv[index + 1])).second) {
+      throw std::runtime_error("Duplicate argument");
+    }
+  }
+
+  Runtime runtime(args.at("--runtime"));
+  Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
+  auto profile = LoadProfile(args.at("--profile"));
+  ThrowIfError(profile.ok() ? Status() : profile.status());
+  std::unique_ptr<EpCaseRunner> runner;
+  if (profile.value().plugin) {
+    runner = std::make_unique<PluginEpCaseRunner>(env, profile.value());
+  } else {
+    runner = std::make_unique<CpuEpCaseRunner>(env, profile.value());
+  }
+
+  auto cases = LoadCases(args.at("--cases"));
+  ThrowIfError(cases.ok() ? Status() : cases.status());
+  const auto report = runner->RunAll(cases.value());
+  ThrowIfError(report.ok() ? Status() : report.status());
+
+  auto json = ToJson(report.value());
+  json["runtime_version"] = runtime.version;
+  json["profile"] = profile.value().json;
+  WriteReport(args.at("--report"), json.dump(2));
+  std::cout << json.dump(2) << '\n';
+  return report.value().ok() ? 0 : 1;
+}
 
 }  // namespace
 }  // namespace ort_ep_op_conformance
 
 int main(int argc, char** argv) {
-  namespace conformance = ort_ep_op_conformance;
-  namespace fs = std::filesystem;
   try {
-    if (argc != 9) {
-      throw std::runtime_error("Usage: runner --runtime PATH --profile PATH --cases DIRECTORY --report PATH");
-    }
-
-    std::map<std::string, fs::path> args;
-    for (int index = 1; index < argc; index += 2) {
-      const std::string key(argv[index]);
-      if (key != "--runtime" && key != "--profile" && key != "--cases" && key != "--report") {
-        throw std::runtime_error("Unknown argument: " + key);
-      }
-      if (!args.emplace(key, fs::path(argv[index + 1])).second) {
-        throw std::runtime_error("Duplicate argument");
-      }
-    }
-
-    conformance::Runtime runtime(args.at("--runtime"));
-    Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
-    conformance::RunnerTarget target(env, args.at("--profile"));
-
-    auto cases = conformance::LoadCases(args.at("--cases"));
-    conformance::ThrowIfError(cases.ok() ? conformance::Status() : cases.status());
-    conformance::ThrowIfError(conformance::ValidateSkips(cases.value(), target.profile.skips));
-
-    const auto report = conformance::RunCases(target, cases.value(), target.profile.skips);
-    auto json = conformance::ToJson(report);
-    json["runtime_version"] = runtime.version;
-    json["profile"] = target.profile.json;
-    conformance::ThrowIfError(conformance::WriteFile(args.at("--report"), json.dump(2)));
-    std::cout << json.dump(2) << '\n';
-    return report.ok() ? 0 : 1;
+    return ort_ep_op_conformance::Main(argc, argv);
   } catch (const std::exception& error) {
     std::cout << error.what() << '\n';
     return 2;

@@ -469,7 +469,8 @@ class SourceKitTest(unittest.TestCase):
             self.assertEqual(metadata["minimum_runtime_api"], 24)
             self.assertIn("runner/CMakeLists.txt", metadata["files"])
             self.assertIn("runner/main.cc", metadata["files"])
-            self.assertIn("library/protocol.cc", metadata["files"])
+            self.assertIn("library/ep_case_runner.cc", metadata["files"])
+            self.assertIn("library/include/ort_ep_op_conformance/ep_case_runner.h", metadata["files"])
             self.assertIn("library/test/comparison_test.cc", metadata["files"])
             self.assertEqual(
                 {path.name for path in output.iterdir()},

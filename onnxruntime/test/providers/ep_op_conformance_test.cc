@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -21,9 +22,10 @@
 #include "core/session/ep_graph_assignment_info.h"
 #include "core/session/inference_session.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
-#include "test/ep_op_conformance/library/case.h"
-#include "test/ep_op_conformance/library/profile.h"
-#include "test/ep_op_conformance/library/protocol.h"
+#include "ort_ep_op_conformance/case.h"
+#include "ort_ep_op_conformance/ep_case_runner.h"
+#include "ort_ep_op_conformance/profile.h"
+#include "ort_ep_op_conformance/report.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/default_providers.h"
 #include "test/util/include/test_environment.h"
@@ -115,9 +117,9 @@ conformance::Status Guard(Function&& function) {
   return result;
 }
 
-class BuiltinPreparedCase : public conformance::PreparedCase {
+class BuiltinCaseSession : public conformance::CaseSession {
  public:
-  explicit BuiltinPreparedCase(std::unique_ptr<InferenceSession> session) : session_(std::move(session)) {}
+  explicit BuiltinCaseSession(std::unique_ptr<InferenceSession> session) : session_(std::move(session)) {}
 
   conformance::Result<std::vector<conformance::Assignment>> Assignments() const override {
     std::vector<conformance::Assignment> assignments;
@@ -129,8 +131,8 @@ class BuiltinPreparedCase : public conformance::PreparedCase {
     return assignments;
   }
 
-  conformance::Result<std::vector<conformance::Tensor>> Run(const std::vector<conformance::Tensor>& inputs,
-                                                            const std::vector<std::string>& output_names) override {
+  conformance::Result<std::vector<conformance::Tensor>> Run(std::span<const conformance::Tensor> inputs,
+                                                            std::span<const std::string> output_names) override {
     std::vector<OrtValue> fetches;
     auto status = Guard([&]() {
       auto allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
@@ -140,7 +142,8 @@ class BuiltinPreparedCase : public conformance::PreparedCase {
         CreateMLValue<float>(allocator, input.shape, input.values, &value);
         feeds.emplace(input.name, std::move(value));
       }
-      return session_->Run(RunOptions{}, feeds, output_names, &fetches);
+      return session_->Run(RunOptions{}, feeds, gsl::span<const std::string>(output_names.data(), output_names.size()),
+                           &fetches);
     });
     if (!status.ok()) {
       return status;
@@ -166,32 +169,33 @@ class BuiltinPreparedCase : public conformance::PreparedCase {
   std::unique_ptr<InferenceSession> session_;
 };
 
-class BuiltinTarget : public conformance::Target {
+class BuiltinEpCaseRunner : public conformance::EpCaseRunner {
  public:
-  explicit BuiltinTarget(const BuiltinEp& ep) : ep_(ep) {}
+  BuiltinEpCaseRunner(const BuiltinEp& ep, conformance::Skips skips)
+      : conformance::EpCaseRunner(ep.ep_name, std::move(skips)), ep_(ep) {}
 
-  const std::string& EpName() const override { return ep_.ep_name; }
-
-  // Whether the EP factory returned no EP, as it does when the EP cannot run in this environment.
+  // Whether the EP factory returned no EP for the last case, as it does when the EP cannot run in this environment.
   bool unavailable() const { return unavailable_; }
 
-  conformance::Result<std::unique_ptr<conformance::PreparedCase>> Prepare(
-      const conformance::Case& test_case) override {
+ private:
+  conformance::Result<std::unique_ptr<conformance::CaseSession>> CreateSession(
+      const conformance::Case& test_case, const conformance::SessionSettings& settings) override {
     auto ep = ep_.create();
+    unavailable_ = ep == nullptr;
     if (!ep) {
-      unavailable_ = true;
       return conformance::Status::Error(ep_.label + " is not available");
     }
-    if (ep->Type() != ep_.ep_name) {
-      return conformance::Status::Error(ep_.label + " created " + ep->Type() + " instead of " + ep_.ep_name);
+    if (ep->Type() != settings.ep_name) {
+      return conformance::Status::Error(ep_.label + " created " + ep->Type() + " instead of " +
+                                        std::string(settings.ep_name));
     }
 
     SessionOptions options;
     options.session_logid = test_case.id;
-    if constexpr (conformance::SessionPolicy::kDisableGraphOptimizations) {
+    if (settings.disable_graph_optimizations) {
       options.graph_optimization_level = TransformerLevel::Default;
     }
-    if (ep_.ep_name == kDmlExecutionProvider) {
+    if (settings.ep_name == kDmlExecutionProvider) {
       // Matches OpTester's DML session settings.
       options.enable_mem_pattern = false;
       options.execution_mode = ExecutionMode::ORT_SEQUENTIAL;
@@ -200,7 +204,7 @@ class BuiltinTarget : public conformance::Target {
     std::unique_ptr<InferenceSession> session;
     auto status = Guard([&]() -> common::Status {
       ORT_RETURN_IF_ERROR(options.config_options.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1"));
-      if (conformance::SessionPolicy::DisableCpuFallback(ep_.ep_name)) {
+      if (settings.disable_cpu_fallback) {
         ORT_RETURN_IF_ERROR(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
       }
       session = std::make_unique<InferenceSession>(options, GetEnvironment());
@@ -211,16 +215,15 @@ class BuiltinTarget : public conformance::Target {
     if (!status.ok()) {
       return status;
     }
-    return std::unique_ptr<conformance::PreparedCase>(std::make_unique<BuiltinPreparedCase>(std::move(session)));
+    return std::unique_ptr<conformance::CaseSession>(std::make_unique<BuiltinCaseSession>(std::move(session)));
   }
 
- private:
   const BuiltinEp& ep_;
   bool unavailable_{};
 };
 
-// Reads the EP's skip profile, if it has one. Every skip must name a case and give a reason.
-conformance::Result<conformance::Skips> LoadSkips(const BuiltinEp& ep, const std::vector<conformance::Case>& cases) {
+// Reads the EP's skips from its built-in profile, if it has one.
+conformance::Result<conformance::Skips> LoadSkips(const BuiltinEp& ep) {
   const auto path = ProfilesDirectory() / (ep.label + ".json");
   std::error_code error;
   if (!fs::exists(path, error)) {
@@ -230,53 +233,59 @@ conformance::Result<conformance::Skips> LoadSkips(const BuiltinEp& ep, const std
   if (!profile.ok()) {
     return conformance::Status::Error(path.string() + ": " + profile.status().message());
   }
-  const auto& skips = profile.value().skips;
-  if (profile.value().kind != conformance::EpKind::kBuiltin || profile.value().ep_name != ep.ep_name) {
+  if (profile.value().plugin || profile.value().ep_name != ep.ep_name) {
     return conformance::Status::Error(path.string() + ": requires kind \"builtin\" and ep_name " + ep.ep_name);
   }
   if (!profile.value().options.empty()) {
     return conformance::Status::Error(path.string() +
                                       ": built-in EPs are created with OpTester's factories and take no options");
   }
-  if (auto valid = conformance::ValidateSkips(cases, skips); !valid.ok()) {
-    return conformance::Status::Error(path.string() + ": " + valid.message());
-  }
-  if (skips.size() == cases.size()) {
-    // Matches the runner, for which a run with every case skipped is unsuccessful.
-    return conformance::Status::Error(path.string() + ": a profile cannot skip every case");
-  }
-  return skips;
+  return std::move(profile.value().skips);
 }
 
 struct Corpus {
   conformance::Status status;  // An error if the cases or a profile cannot be loaded.
   std::vector<conformance::Case> cases;
-  std::vector<conformance::Skips> skips;  // Indexed like BuiltinEps().
+  std::vector<std::unique_ptr<BuiltinEpCaseRunner>> runners;  // Indexed like BuiltinEps().
 };
 
-const Corpus& GetCorpus() {
-  static const Corpus corpus = [] {
-    Corpus result;
-    std::error_code error;
-    if (!kCasesGenerated || !fs::exists(CasesDirectory(), error)) {
-      return result;
-    }
-    auto cases = conformance::LoadCases(CasesDirectory());
-    if (!cases.ok()) {
-      result.status = cases.status();
-      return result;
-    }
-    result.cases = std::move(cases.value());
-    for (const auto& ep : BuiltinEps()) {
-      auto skips = LoadSkips(ep, result.cases);
-      if (!skips.ok()) {
-        result.status = skips.status();
-        return result;
-      }
-      result.skips.push_back(std::move(skips.value()));
-    }
+Corpus LoadCorpus() {
+  Corpus result;
+  std::error_code error;
+  if (!kCasesGenerated || !fs::exists(CasesDirectory(), error)) {
     return result;
-  }();
+  }
+  auto cases = conformance::LoadCases(CasesDirectory());
+  if (!cases.ok()) {
+    result.status = cases.status();
+    return result;
+  }
+  result.cases = std::move(cases.value());
+  for (const auto& ep : BuiltinEps()) {
+    auto skips = LoadSkips(ep);
+    if (!skips.ok()) {
+      result.status = skips.status();
+      return result;
+    }
+    const auto skip_count = skips.value().size();
+    auto runner = std::make_unique<BuiltinEpCaseRunner>(ep, std::move(skips.value()));
+    const auto profile = (ProfilesDirectory() / (ep.label + ".json")).string();
+    if (auto valid = runner->ValidateSkips(result.cases); !valid.ok()) {
+      result.status = conformance::Status::Error(profile + ": " + valid.message());
+      return result;
+    }
+    if (skip_count == result.cases.size()) {
+      // Matches the standalone runner, for which a run with every case skipped is unsuccessful.
+      result.status = conformance::Status::Error(profile + ": a profile cannot skip every case");
+      return result;
+    }
+    result.runners.push_back(std::move(runner));
+  }
+  return result;
+}
+
+Corpus& GetCorpus() {
+  static Corpus corpus = LoadCorpus();
   return corpus;
 }
 
@@ -324,7 +333,7 @@ std::string CaseParamName(const testing::TestParamInfo<CaseParam>& info) {
 class EpOpConformanceTest : public testing::TestWithParam<CaseParam> {};
 
 TEST_P(EpOpConformanceTest, Run) {
-  const auto& corpus = GetCorpus();
+  auto& corpus = GetCorpus();
   ASSERT_TRUE(corpus.status.ok()) << corpus.status.message();
   const auto& param = GetParam();
   if (!param.ep) {
@@ -335,9 +344,9 @@ TEST_P(EpOpConformanceTest, Run) {
     FAIL() << "Generated EP op conformance cases are missing from " << CasesDirectory().string();
   }
 
-  BuiltinTarget target(BuiltinEps()[*param.ep]);
-  const auto result = conformance::RunCase(target, corpus.cases[*param.test_case], corpus.skips[*param.ep]);
-  if (target.unavailable() || result.outcome == conformance::Outcome::kSkip) {
+  auto& runner = *corpus.runners[*param.ep];
+  const auto result = runner.Run(corpus.cases[*param.test_case]);
+  if (runner.unavailable() || result.outcome == conformance::Outcome::kSkip) {
     GTEST_SKIP() << result.reason;
   }
   if (result.outcome == conformance::Outcome::kFail) {

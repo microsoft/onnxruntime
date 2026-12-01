@@ -34,11 +34,11 @@ Out of scope:
 
 Two hosts execute the shared corpus, both built on one shared conformance library:
 
-- The **shared library** loads and validates generated cases, runs the per-case protocol (skips, session policy,
+- The **shared library** loads and validates generated cases and profiles, runs each case (skips, session settings,
   required-node assignment, execution, comparison), and builds the report. It is exception-free so it also works in
-  builds with C++ exceptions disabled. Hosts supply only a target that creates a session for a case on one EP,
-  reports node assignments, and runs a dataset.
-- The **built-in EP adapter** is a parameterized GoogleTest in `onnxruntime_provider_test`. Its targets create
+  builds with C++ exceptions disabled. Hosts derive from its `EpCaseRunner` and supply only session creation for
+  their EP; each session reports node assignments and runs a dataset.
+- The **built-in EP adapter** is a parameterized GoogleTest in `onnxruntime_provider_test`. It creates
   sessions with the same `DefaultXxxExecutionProvider()` factories that `OpTester` uses, so EP configuration matches
   the C++ tests being replaced. It runs wherever `onnxruntime_provider_test` already runs, including Android, iOS, and
   Wasm, and in every build variant.
@@ -88,8 +88,9 @@ R0 comes first. R1 precedes R2 and R3. R4 and R5 may proceed in parallel.
   a library compiled by both the standalone runner project and ORT's unit-test build.
 - Make the library exception-free: errors are returned as values, JSON is parsed without throwing, and file system
   calls use error-code overloads.
-- Define the target interface: create a session for a case under the shared session policy (CPU fallback disabled,
-  graph optimizations disabled), report node-to-EP assignment, and run a dataset.
+- Define the host interface: create a session for a case under the shared session settings (CPU fallback disabled,
+  graph optimizations disabled), report node-to-EP assignment, and run a dataset. This is `EpCaseRunner`, whose
+  private `CreateSession` hook hosts implement, and `CaseSession`.
 - Reduce the runner to plugin EPs and the CPU baseline, removing its other built-in EP paths and profile options.
 
 **Exit:** the runner uses the library and its existing tests pass; the library has focused unit tests, including in

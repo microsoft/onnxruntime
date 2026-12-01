@@ -69,12 +69,12 @@ The design separates case authorship, case distribution, and execution:
 2. **Producers**: the JSON-to-artifact generator is the only producer of runnable models, tensors, and manifests. The
   ORT-private C++ exporter is offline migration tooling that writes readable authoring JSON from an existing
   `OpTester` test; its output is reviewed and checked in, then generated like any other definition.
-3. **Shared conformance library and hosts**: an exception-free library loads and validates those artifacts, runs the
-  per-case protocol (session policy, assignment checks, execution, comparison), and builds the report. Hosts supply
-  only a target that creates a session for a case on one EP. The standalone runner hosts plugin EPs, plus the CPU EP
-  as a baseline, through the public API. A GoogleTest adapter in `onnxruntime_provider_test` hosts built-in EPs with
-  `OpTester`'s provider factories, in every lane and build variant that runs that test binary. See the
-  [migration readiness plan](migration_readiness_plan.md#conformance-hosts).
+3. **Shared conformance library and hosts**: an exception-free library loads and validates those artifacts and
+  profiles, runs each case (skips, session settings, assignment checks, execution, comparison), and builds the report.
+  Hosts derive from the library's `EpCaseRunner` and supply only session creation for their EP. The standalone runner
+  hosts plugin EPs, plus the CPU EP as a baseline, through the public API. A GoogleTest adapter in
+  `onnxruntime_provider_test` hosts built-in EPs with `OpTester`'s provider factories, in every lane and build variant
+  that runs that test binary. See the [migration readiness plan](migration_readiness_plan.md#conformance-hosts).
 4. **Provider profile** supplies target setup, options, and explicit support expectations, not alternate models,
   inputs, expected values, or validator implementations.
 5. **EP op conformance kit** will supply versioned standalone runner source, immutable generated cases, contracts, and
@@ -314,7 +314,8 @@ hardware execution. The pilot rejects every reported assignment to another EP. F
 partial assignment need explicit node-scoped contracts, separately classified from strict cases; do not implicitly
 allow CPU helpers for an entire provider.
 
-Target setup is the only provider-dependent boundary; the shared library owns the rest of the protocol:
+Session creation is the only provider-dependent boundary. The shared library's `EpCaseRunner` owns the rest and
+passes each host the session settings to apply:
 
 | Target | Host and setup | Fallback and assignment |
 | --- | --- | --- |
@@ -431,11 +432,10 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
     main.cc
     ort_1_24_4/
   library/
-    case.h, case.cc
-    comparison.h, comparison.cc
-    profile.h, profile.cc
-    protocol.h, protocol.cc
-    status.h, onnx_proto.h
+    include/ort_ep_op_conformance/
+      case.h, ep_case_runner.h, profile.h, report.h, status.h
+    case.cc, ep_case_runner.cc, profile.cc, report.cc
+    comparison.h, comparison.cc, json_util.h, json_util.cc, tensor_proto.h, tensor_proto.cc, onnx_proto.h
     test/
   README.md
   artifact.json
