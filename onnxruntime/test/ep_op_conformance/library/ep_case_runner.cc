@@ -13,16 +13,26 @@ namespace ort_ep_op_conformance {
 
 namespace {
 
+// Lists every node assigned to another EP, and every required node not assigned at all, so that a failure is fully
+// described by its message.
 Status CheckAssignment(std::span<const Assignment> assignments, const Case& test_case, const std::string& ep_name) {
   std::set<std::string> required(test_case.required_nodes.begin(), test_case.required_nodes.end());
+  std::string unexpected;
   for (const auto& assignment : assignments) {
     if (assignment.ep_name != ep_name) {
-      return Status::Error("Unexpected provider assignment: " + assignment.node + " -> " + assignment.ep_name);
+      unexpected += (unexpected.empty() ? "" : ", ") + assignment.node + " -> " + assignment.ep_name;
     }
     required.erase(assignment.node);
   }
+  if (!unexpected.empty()) {
+    return Status::Error("Unexpected provider assignment: " + unexpected);
+  }
   if (!required.empty()) {
-    return Status::Error("Missing target assignment for required node: " + *required.begin());
+    std::string missing;
+    for (const auto& node : required) {
+      missing += (missing.empty() ? "" : ", ") + node;
+    }
+    return Status::Error("Missing target assignment for required node: " + missing);
   }
   return Status();
 }
@@ -100,7 +110,6 @@ CaseResult EpCaseRunner::Run(const Case& test_case) {
   } else if (auto assigned = CheckAssignment(assignments.value(), test_case, ep_name_); !assigned.ok()) {
     fail("assignment", assigned);
   } else {
-    result.assignment = std::move(assignments.value());
     result.outcome = Outcome::kPass;
     for (const auto& dataset : test_case.datasets) {
       if (auto executed = RunDataset(*session.value(), test_case, dataset); !executed.ok()) {

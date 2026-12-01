@@ -28,6 +28,13 @@ struct SessionSettings {
   bool disable_cpu_fallback{true};         // So that no node silently runs on the CPU EP instead.
 };
 
+// The EP that a node of a session's graph was assigned to.
+struct Assignment {
+  std::string node;
+  std::string ep_name;
+  std::string op_type;
+};
+
 // A session created for one case.
 class CaseSession {
  public:

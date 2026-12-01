@@ -4,15 +4,18 @@
 // Standalone EP op conformance runner: runs generated cases on a plugin EP, or on the CPU EP as a baseline, through
 // the public API of an ORT runtime loaded at run time.
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -35,6 +38,98 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// The ORT API version of the bundled headers, which the runner is built against. The runtime under test must support
+// it.
+constexpr uint32_t kOrtApiVersion = ORT_API_VERSION;
+
+constexpr const char* kUsage =
+    "Usage: ep_op_conformance_test_runner --runtime PATH --profile PATH --cases PATH [--report PATH]";
+
+std::string HelpText() {
+  const auto api_version = std::to_string(kOrtApiVersion);
+  return std::string(kUsage) +
+         "\n"
+         "\n"
+         "Runs EP op conformance cases on one execution provider (EP): a plugin EP, or the built-in CPU EP as a\n"
+         "baseline. Each case runs its model on the EP and compares the outputs with the expected outputs. Every node\n"
+         "must be assigned to the EP; falling back to the CPU EP is not allowed, except when the CPU EP itself is under\n"
+         "test.\n"
+         "\n"
+         "Options:\n"
+         "  --runtime PATH   ONNX Runtime shared library to test with (for example onnxruntime.dll or\n"
+         "                   libonnxruntime.so). It must support ORT API version " +
+         api_version +
+         " or later.\n"
+         "  --profile PATH   EP profile (JSON) naming the EP, how to load it, provider options, and cases to skip.\n"
+         "  --cases PATH     A generated case directory, or a directory containing case directories.\n"
+         "  --report PATH    Write the JSON report to PATH. Without it, the report is written to stdout.\n"
+         "  -h, --help       Show this help and exit.\n"
+         "\n"
+         "Exit codes:\n"
+         "  0  At least one case ran, and no case failed.\n"
+         "  1  A case failed, or every selected case was skipped.\n"
+         "  2  Invalid arguments, profile, or cases, or another setup error. No report is written.\n"
+         "\n"
+         "Examples:\n"
+         "  ep_op_conformance_test_runner --runtime onnxruntime.dll --profile cpu.json --cases cases\n"
+         "  ep_op_conformance_test_runner --runtime onnxruntime.dll --profile my_ep.json --cases cases \\\n"
+         "      --report report.json\n"
+         "\n"
+         "Profile and case formats: onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md in the ONNX Runtime\n"
+         "repository.\n";
+}
+
+// An invalid command line.
+class UsageError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+struct Arguments {
+  bool help{};
+  fs::path runtime;
+  fs::path profile;
+  fs::path cases;
+  std::optional<fs::path> report;
+};
+
+Arguments ParseArguments(int argc, char** argv) {
+  Arguments arguments;
+  for (int index = 1; index < argc; ++index) {
+    const std::string_view argument(argv[index]);
+    if (argument == "-h" || argument == "--help") {
+      arguments.help = true;
+      return arguments;
+    }
+  }
+
+  std::map<std::string, fs::path> values;
+  for (int index = 1; index < argc; ++index) {
+    const std::string option(argv[index]);
+    if (option != "--runtime" && option != "--profile" && option != "--cases" && option != "--report") {
+      throw UsageError("Unknown argument: " + option);
+    }
+    if (index + 1 >= argc) {
+      throw UsageError("Missing value for " + option);
+    }
+    if (!values.emplace(option, fs::path(argv[++index])).second) {
+      throw UsageError("Duplicate argument: " + option);
+    }
+  }
+  for (const char* required : {"--runtime", "--profile", "--cases"}) {
+    if (!values.count(required)) {
+      throw UsageError(std::string("Missing required argument: ") + required);
+    }
+  }
+  arguments.runtime = values.at("--runtime");
+  arguments.profile = values.at("--profile");
+  arguments.cases = values.at("--cases");
+  if (const auto report = values.find("--report"); report != values.end()) {
+    arguments.report = report->second;
+  }
+  return arguments;
+}
+
 // Loads the ORT runtime under test by path so the runner works with any compatible ORT build.
 class Runtime {
  public:
@@ -53,9 +148,9 @@ class Runtime {
     }
 
     const auto* base = get_api_base();
-    const auto* api = base->GetApi(24);
+    const auto* api = base->GetApi(kOrtApiVersion);
     if (!api) {
-      throw std::runtime_error("ORT runtime must support API version 24");
+      throw std::runtime_error("ORT runtime must support API version " + std::to_string(kOrtApiVersion));
     }
 
     Ort::InitApi(api);
@@ -252,24 +347,15 @@ void WriteReport(const fs::path& path, const std::string& text) {
 }
 
 int Main(int argc, char** argv) {
-  if (argc != 9) {
-    throw std::runtime_error("Usage: runner --runtime PATH --profile PATH --cases DIRECTORY --report PATH");
+  const auto arguments = ParseArguments(argc, argv);
+  if (arguments.help) {
+    std::cout << HelpText();
+    return 0;
   }
 
-  std::map<std::string, fs::path> args;
-  for (int index = 1; index < argc; index += 2) {
-    const std::string key(argv[index]);
-    if (key != "--runtime" && key != "--profile" && key != "--cases" && key != "--report") {
-      throw std::runtime_error("Unknown argument: " + key);
-    }
-    if (!args.emplace(key, fs::path(argv[index + 1])).second) {
-      throw std::runtime_error("Duplicate argument");
-    }
-  }
-
-  Runtime runtime(args.at("--runtime"));
+  Runtime runtime(arguments.runtime);
   Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
-  auto profile = LoadProfile(args.at("--profile"));
+  auto profile = LoadProfile(arguments.profile);
   ThrowIfError(profile);
   std::unique_ptr<EpCaseRunner> runner;
   if (profile.value().plugin) {
@@ -278,7 +364,7 @@ int Main(int argc, char** argv) {
     runner = std::make_unique<CpuEpCaseRunner>(env, profile.value());
   }
 
-  auto cases = LoadCases(args.at("--cases"));
+  auto cases = LoadCases(arguments.cases);
   ThrowIfError(cases);
   const auto report = runner->RunAll(cases.value());
 
@@ -288,8 +374,16 @@ int Main(int argc, char** argv) {
   json["status"] = passed ? "PASS" : "FAIL";
   json["runtime_version"] = runtime.version;
   json["profile"] = profile.value().json;
-  WriteReport(args.at("--report"), json.dump(2));
-  std::cout << json.dump(2) << '\n';
+  if (arguments.report) {
+    WriteReport(*arguments.report, json.dump(2));
+  } else {
+    std::cout << json.dump(2) << std::endl;
+    if (!std::cout) {
+      throw std::runtime_error("Cannot write the report to stdout");
+    }
+  }
+  std::cerr << (passed ? "PASS" : "FAIL") << ": " << report.passed << " passed, " << report.failed << " failed, "
+            << report.skipped << " skipped, " << report.unmatched_skips.size() << " unmatched skips" << std::endl;
   return passed ? 0 : 1;
 }
 
@@ -299,8 +393,12 @@ int Main(int argc, char** argv) {
 int main(int argc, char** argv) {
   try {
     return ort_ep_op_conformance::Main(argc, argv);
+  } catch (const ort_ep_op_conformance::UsageError& error) {
+    std::cerr << error.what() << '\n'
+              << ort_ep_op_conformance::kUsage << "\nRun with --help for details.\n";
+    return 2;
   } catch (const std::exception& error) {
-    std::cout << error.what() << '\n';
+    std::cerr << error.what() << '\n';
     return 2;
   }
 }

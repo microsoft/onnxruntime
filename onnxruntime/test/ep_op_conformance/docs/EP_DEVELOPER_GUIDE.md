@@ -114,8 +114,10 @@ $Profile = 'C:/ep/profile.json'
 $Reports = Join-Path $Work 'reports'
 New-Item -ItemType Directory -Force "$Reports" | Out-Null
 & $Runner --runtime "$Runtime" --profile "$Profile" --cases "$Cases" --report "$Reports/plugin.json"
-if ($LASTEXITCODE -ne 0) { throw 'Conformance run failed; inspect stdout and any report produced' }
+if ($LASTEXITCODE -ne 0) { throw 'Conformance run failed; inspect stderr and any report produced' }
 ```
+
+Run the runner with `--help` for a description of its options and exit codes.
 
 The runtime is supplied separately; building the standalone runner does not build or download it. Use a runtime
 compatible with your plugin and the cases' operator schemas and model versions.
@@ -135,9 +137,10 @@ allow fallback. Keep exclusions explicit and review them as your provider's cove
 
 ## Results and automation
 
-The runner writes a JSON report to `--report` and stdout. The report records the runtime version, target profile,
-per-case results, and available node assignments. Failed cases identify whether the problem occurred during session
-creation, assignment checking, or execution/output comparison.
+The runner writes a JSON report to the `--report` file, or to stdout if `--report` is omitted; diagnostics and a
+one-line summary go to stderr. The report records the runtime version, target profile, and per-case results. Failed
+cases identify whether the problem occurred during session creation, assignment checking, or execution/output
+comparison; an assignment failure names every node that was not on your EP.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -145,7 +148,7 @@ creation, assignment checking, or execution/output comparison.
 | `1` | A case failed, or all selected cases were skipped |
 | `2` | CLI, setup, artifact validation, or report-writing error |
 
-Exit `2` prints a plain-text diagnostic, and a valid report is not guaranteed. In CI, check the exit code and retain
+Exit `2` prints a plain-text diagnostic to stderr, and a valid report is not guaranteed. In CI, check the exit code and retain
 the report with the tested plugin build identity, case version, and profile. The same native invocation can be used
 on a test host without Python or an ORT checkout. See the [result contract](TEST_CONTRACTS.md#cli-and-results).
 

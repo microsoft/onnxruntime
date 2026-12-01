@@ -51,7 +51,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, expected_code, result.stdout + result.stderr)
         if expected_code == 2:
             self.assertFalse(report.exists())
-            return result.stdout
+            return result.stderr
         return json.loads(report.read_text(encoding="utf-8"))
 
     def manifest(self, **changes):
@@ -77,18 +77,18 @@ class RunnerTest(unittest.TestCase):
             "library": str(SETTINGS.plugin_library),
         }
 
-    def test_cpu_assignment_and_execution(self):
+    def test_cpu_execution(self):
         report = self.replay()
         self.assertEqual(report["passed"], 3)
         for result in report["results"]:
             self.assertEqual(result["status"], "PASS")
-            self.assertEqual(result["assignment"][0]["ep_name"], "CPUExecutionProvider")
+            self.assertNotIn("assignment", result)
             manifest = json.loads(
                 (self.cases / case_directory_name(result["id"]) / "case.json").read_text(encoding="utf-8")
             )
             self.assertEqual(result["source"], manifest["source"])
 
-    def test_contrib_domain_assignment_and_execution(self):
+    def test_contrib_domain_execution(self):
         definitions = self.root / "gelu.json"
         definitions.write_text(
             json.dumps(
@@ -113,7 +113,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(report["passed"], 1)
         result = report["results"][0]
         self.assertEqual(result["id"], "com.microsoft.Gelu.opset1.float32_vector")
-        self.assertEqual(result["assignment"][0]["ep_name"], "CPUExecutionProvider")
+        self.assertEqual(result["status"], "PASS")
 
     def test_native_execution_without_source_or_python(self):
         staging = self.root / "native"
@@ -154,7 +154,6 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((staging / "report.json").read_text())
             self.assertEqual(report["passed"], 1)
-            self.assertEqual(report["results"][0]["assignment"][0]["ep_name"], "ConformanceExampleEP")
 
     def test_wrong_expected_fails(self):
         self.wrong_expected()
@@ -219,12 +218,43 @@ class RunnerTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("Cannot write", result.stdout)
+        self.assertIn("Cannot write", result.stderr)
 
     def test_invalid_arguments_return_nonzero(self):
-        result = subprocess.run([str(SETTINGS.runner)], capture_output=True, text=True, check=False)
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("Usage:", result.stdout)
+        for arguments in ([], ["--runtime"], ["--unknown", "x"], ["--cases", "a", "--cases", "b"]):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([str(SETTINGS.runner), *arguments], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("Usage:", result.stderr)
+                self.assertIn("--help", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_help(self):
+        for option in ("--help", "-h"):
+            with self.subTest(option=option):
+                result = subprocess.run(
+                    [str(SETTINGS.runner), "--unknown", option], capture_output=True, text=True, check=False
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(result.stdout.startswith("Usage:"))
+                for text in ("--runtime", "--profile", "--cases", "--report", "Exit codes:"):
+                    self.assertIn(text, result.stdout)
+
+    def test_report_on_stdout_without_report_option(self):
+        profile = self.root / "profile.json"
+        profile.write_text(json.dumps(self.profile), encoding="utf-8")
+        command = [str(SETTINGS.runner), "--runtime", str(SETTINGS.runtime), "--profile", str(profile)]
+        command += ["--cases", str(self.cases)]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["passed"], 3)
+        self.assertIn("PASS: 3 passed", result.stderr)
+
+        report = self.root / "report.json"
+        result = subprocess.run([*command, "--report", str(report)], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["passed"], 3)
 
     def test_wrong_shape_fails(self):
         path = self.scalar / "test_data_set_0/output_0.pb"
@@ -456,11 +486,11 @@ class RunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             generate(ROOT / "cases/basic.json", other)
 
-    def test_plugin_mul_and_assignment(self):
+    def test_plugin_mul(self):
         self.plugin()
         report = self.replay(cases=self.scalar)
         self.assertEqual(report["passed"], 1)
-        self.assertEqual(report["results"][0]["assignment"][0]["ep_name"], "ConformanceExampleEP")
+        self.assertEqual(report["profile"]["ep_name"], "ConformanceExampleEP")
 
     def test_plugin_initializer(self):
         self.plugin()

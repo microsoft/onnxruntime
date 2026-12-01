@@ -66,12 +66,11 @@ Case MakeCase(std::string id) {
   return test_case;
 }
 
-TEST(EpCaseRunnerTest, PassRecordsAssignment) {
+TEST(EpCaseRunnerTest, Pass) {
   FakeEpCaseRunner runner;
   const auto result = runner.Run(MakeCase("a"));
   EXPECT_EQ(result.outcome, Outcome::kPass) << result.reason;
-  ASSERT_EQ(result.assignment.size(), 1U);
-  EXPECT_EQ(result.assignment[0].ep_name, "TestEP");
+  EXPECT_TRUE(result.reason.empty());
 }
 
 TEST(EpCaseRunnerTest, SessionSettings) {
@@ -103,6 +102,12 @@ TEST(EpCaseRunnerTest, FailuresReportTheirPhase) {
   result = run({Status(), {{"node1", "CPUExecutionProvider", "Identity"}}});
   EXPECT_EQ(result.phase, "assignment");
   EXPECT_EQ(result.reason, "Unexpected provider assignment: node1 -> CPUExecutionProvider");
+
+  result = run({Status(),
+                {{"node1", "CPUExecutionProvider", "Identity"},
+                 {"node2", "TestEP", "Identity"},
+                 {"node3", "OtherEP", "Identity"}}});
+  EXPECT_EQ(result.reason, "Unexpected provider assignment: node1 -> CPUExecutionProvider, node3 -> OtherEP");
 
   result = run({Status(), {{"other", "TestEP", "Identity"}}});
   EXPECT_EQ(result.reason, "Missing target assignment for required node: node1");
@@ -144,7 +149,8 @@ TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   EXPECT_EQ(ToJson(all_skipped).at("unmatched_skips"), Json::array());
   EXPECT_EQ(json.at("results").at(0).at("status"), "SKIP");
   EXPECT_EQ(json.at("results").at(0).at("reason"), "not implemented");
-  EXPECT_EQ(json.at("results").at(1).at("assignment").at(0).at("operator"), "Identity");
+  EXPECT_EQ(json.at("results").at(1).at("status"), "PASS");
+  EXPECT_FALSE(json.at("results").at(1).contains("assignment"));
   EXPECT_EQ(json.at("results").at(1).at("source").at("definition"), "test.json");
 }
 

@@ -13,13 +13,6 @@
 
 namespace ort_ep_op_conformance {
 
-// The EP that a node of a session's graph was assigned to.
-struct Assignment {
-  std::string node;
-  std::string ep_name;
-  std::string op_type;
-};
-
 enum class Outcome { kPass,
                      kFail,
                      kSkip };
@@ -29,8 +22,7 @@ struct CaseResult {
   Outcome outcome{Outcome::kFail};
   std::string phase;   // For failures: "session", "assignment", or "execution_or_comparison".
   std::string reason;  // Failure message or skip reason.
-  std::vector<Assignment> assignment;
-  Json source;  // The case's provenance.
+  Json source;         // The case's provenance.
   double duration_ms{};
 };
 

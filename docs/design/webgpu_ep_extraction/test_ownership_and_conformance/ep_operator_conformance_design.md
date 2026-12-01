@@ -507,9 +507,10 @@ browser coverage on the strength of a native-only pilot; host-specific continuit
 
 ## Runner inputs and reports
 
-The CLI takes exactly four option/value pairs: `--runtime` (ORT shared library), `--profile` (JSON target profile),
-`--cases` (one case directory or a directory with immediate case children), and `--report` (JSON output path whose
-parent exists). Discovery is not recursive; selection must be nonempty with unique case IDs. Runtime/provider
+The CLI takes `--runtime` (ORT shared library), `--profile` (JSON target profile), `--cases` (one case directory or a
+directory with immediate case children), and optionally `--report` (JSON output path whose parent exists; without it,
+the report goes to stdout). `--help` describes the options and exit codes. Discovery is not recursive; selection must
+be nonempty with unique case IDs. Runtime/provider
 dependencies must be staged or discoverable. There is no dependency on authoring JSON or producer tools at execution.
 
 | Report v1 field | Meaning |
@@ -521,13 +522,14 @@ dependencies must be staged or discoverable. There is no dependency on authoring
 | Result `id`, `status`, `duration_ms` | Stable case ID, `PASS`/`FAIL`/`SKIP`, elapsed milliseconds |
 | Result `source` | Manifest provenance object retained unchanged, including on skips/failures |
 | Result `reason`, `phase` | Skip/failure reason; failures identify `session`, `assignment`, or `execution_or_comparison` |
-| Result `assignment` | Successful assignment evidence entries with `node`, `ep_name`, `operator`; not an internal hardware trace |
 | `passed`, `failed`, `skipped` | Totals for a completed case loop |
 | `unmatched_skips` | Sorted IDs of profile skips that named no selected case; always present, possibly empty |
 
-The runner writes the report file and prints its JSON to stdout; report-write failure is an error, not a pass. Exit `0`
+The runner writes the report to the `--report` file, or to stdout without it, and writes diagnostics and a summary
+line to stderr; report-write failure is an error, not a pass. A PASS result implies every node ran on the target EP,
+so results do not repeat assignments. Exit `0`
 requires at least one pass and no failures; exit `1` means case failure or zero passes (including all skipped);
-exit `2` means setup/input/report error, with a plain-text diagnostic on stdout and no error-report write attempt.
+exit `2` means setup/input/report error, with a plain-text diagnostic on stderr and no error-report write attempt.
 No report file is guaranteed for exit `2`; callers must check the exit code before reading it.
 A profile skip does not avoid artifact validation. No device, corrupt artifacts, empty selection,
 and invalid profiles cannot turn into a successful skipped run.

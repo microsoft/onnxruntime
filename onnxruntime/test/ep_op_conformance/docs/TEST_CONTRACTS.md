@@ -207,30 +207,34 @@ positive `FLT_MAX` versus infinity is not retained; review that difference when 
 
 ## CLI and Results
 
-The native runner takes exactly four option/value pairs, once each, in any order:
-
 ```text
-ep_op_conformance_test_runner --runtime PATH --profile PATH --cases DIRECTORY --report PATH
+ep_op_conformance_test_runner --runtime PATH --profile PATH --cases PATH [--report PATH]
 ```
+
+`--runtime`, `--profile`, and `--cases` are required and `--report` is optional; each may be given once, in any order.
+`--help` (or `-h`) prints usage, the options, and the exit codes. Invalid arguments are reported with the usage line
+and exit code `2`.
 
 `--cases` selects either a directory containing `case.json` or its immediate child directories containing manifests;
 selection is not recursive. Case directories are sorted before loading. Empty selection and duplicate case IDs
-are errors. The report's parent directory must already exist. The supplied runtime must support ORT API 24;
-runtime and provider native dependencies must also be loadable.
+are errors. The report's parent directory must already exist. The supplied runtime must support the ORT API version
+of the runner's bundled headers (24); runtime and provider native dependencies must also be loadable.
 
-For a completed run, the runner writes JSON to `--report` and stdout. The report contains `schema_version: 1`,
+For a completed run, the runner writes the JSON report to the `--report` file, or to stdout if `--report` is not
+given. Diagnostics and a one-line summary go to stderr. Libraries the runner loads, such as plugin EPs, may also write
+to stdout; use `--report` when the report must be parsed. The report contains `schema_version: 1`,
 `runtime_version`, the supplied `profile`, overall `status`, `passed`/`failed`/`skipped` counts, `unmatched_skips` (the
 sorted IDs of skips that named no selected case; always present, possibly empty), and a `results` array.
 Each result retains `id`, `source`, `status`, and `duration_ms`:
 
 | Case status | Meaning and additional fields |
 | --- | --- |
-| `PASS` | Session, assignment, and every dataset's output checks succeeded; includes `assignment` |
+| `PASS` | Session, assignment, and every dataset's output checks succeeded |
 | `FAIL` | Includes `reason` and `phase`: `session`, `assignment`, or `execution_or_comparison` |
 | `SKIP` | Profile exclusion; includes its `reason` |
 
-`assignment`, when available, lists `node`, `operator`, and `ep_name` entries. Overall status is `PASS` only with at
-least one passing case and no failures; skips alone cannot pass.
+An `assignment` failure's reason lists every node assigned to another EP, or every required node that was not
+assigned. Overall status is `PASS` only with at least one passing case and no failures; skips alone cannot pass.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -238,6 +242,6 @@ least one passing case and no failures; skips alone cannot pass.
 | `1` | A case failed, or no case passed, including an all-skipped run |
 | `2` | CLI, setup, artifact validation, or report-writing error |
 
-For exit `2`, the runner prints a plain-text diagnostic to stdout and does not generate a structured error report.
+For exit `2`, the runner prints a plain-text diagnostic to stderr and does not generate a structured error report.
 A valid report file is not guaranteed. Check the exit code before reading a report. A passing run establishes
 conformance only for the selected cases and checks, not complete operator coverage or device certification.

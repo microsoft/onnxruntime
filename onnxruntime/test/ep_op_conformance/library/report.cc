@@ -21,13 +21,6 @@ Json ToJson(const CaseResult& result) {
       json["reason"] = result.reason;
       break;
   }
-  if (!result.assignment.empty()) {
-    json["assignment"] = Json::array();
-    for (const auto& assignment : result.assignment) {
-      json["assignment"].push_back(
-          {{"node", assignment.node}, {"ep_name", assignment.ep_name}, {"operator", assignment.op_type}});
-    }
-  }
   return json;
 }
 
