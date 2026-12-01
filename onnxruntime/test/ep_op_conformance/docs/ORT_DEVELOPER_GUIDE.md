@@ -255,8 +255,7 @@ Source kits contain only runner and EP op conformance library sources, bundled p
 instructions, and notices. Cases,
 profiles, Python tools and requirements, repository tests, and CI scripts are not bundled. Case archives are separate
 deliverables identified by the same source commit; the source commit is recorded without per-file content hashes.
-Runtime/plugin fixtures and negative-scenario preparation remain CI-only under `tools/ci/`; release publication and
-version policy are not implemented.
+Release publication and version policy are not implemented.
 
 ## Checking the infrastructure
 

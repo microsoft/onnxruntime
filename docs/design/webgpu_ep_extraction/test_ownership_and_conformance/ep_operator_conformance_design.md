@@ -472,9 +472,8 @@ file paths, provenance, and model IR/opset requirements. It validates supported 
 correctness or EP compatibility. CI reuses its archive mechanics for a separate, explicitly CI-only negative
 fixture archive; public canonical-case commands do not bypass validation. `tools/create_cases_from_json.py` supports
 fresh output only, with no caching or incremental generation. Publish the complete shared case set for a commit;
-profiles declare reasoned provider exclusions. `tools/package_source_kit.py` creates the runner-only source kit.
-Runtime fixture packaging and bundle checks remain CI-only in `tools/ci/`; a release installation/publication interface
-is not implemented.
+profiles declare reasoned provider exclusions. `tools/package_source_kit.py` creates the runner-only source kit. A
+release installation/publication interface is not implemented.
 
 An external EP should test against at least:
 
