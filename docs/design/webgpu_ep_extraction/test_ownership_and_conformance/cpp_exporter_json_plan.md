@@ -174,7 +174,7 @@ checks equivalent to its C++ test, while the original C++ test continues to run.
 ## Next step: migrate the pilot cases
 
 Migration requires the conformance corpus to run blocking in every EP lane where the pilot's C++ tests run; that
-enablement is phases R0 through R4 of the [migration readiness plan](migration_readiness_plan.md): a shared
+enablement is phases R0 through R4 of the [migration readiness plan](migration_readiness_plan.md): an EP op
 conformance library, a built-in EP adapter in `onnxruntime_provider_test`, and the runner for plugin lanes. Once those lanes
 are enabled, migrate each pilot case by completing procedure step 5: confirm passing results on every applicable lane
 and delete the C++ test in the same change. This can be done in the same pull request if lane enablement lands

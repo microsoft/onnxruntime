@@ -69,7 +69,7 @@ The design separates case authorship, case distribution, and execution:
 2. **Producers**: the JSON-to-artifact generator is the only producer of runnable models, tensors, and manifests. The
   ORT-private C++ exporter is offline migration tooling that writes readable authoring JSON from an existing
   `OpTester` test; its output is reviewed and checked in, then generated like any other definition.
-3. **Shared conformance library and hosts**: an exception-free library loads and validates those artifacts and
+3. **EP op conformance library and hosts**: an exception-free library loads and validates those artifacts and
   profiles, runs each case (skips, session settings, assignment checks, execution, comparison), and builds the report.
   Hosts derive from the library's `EpCaseRunner` and supply only session creation for their EP. The standalone runner
   hosts plugin EPs, plus the CPU EP as a baseline, through the public API. A GoogleTest adapter in
@@ -314,7 +314,7 @@ hardware execution. The pilot rejects every reported assignment to another EP. F
 partial assignment need explicit node-scoped contracts, separately classified from strict cases; do not implicitly
 allow CPU helpers for an entire provider.
 
-Session creation is the only provider-dependent boundary. The shared library's `EpCaseRunner` owns the rest and
+Session creation is the only provider-dependent boundary. The EP op conformance library's `EpCaseRunner` owns the rest and
 passes each host the session settings to apply:
 
 | Target | Host and setup | Fallback and assignment |
@@ -446,7 +446,7 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
   VERSION_NUMBER
 ```
 
-The source kit includes only runner and conformance library sources, standalone build files, dependency declarations,
+The source kit includes only runner and EP op conformance library sources, standalone build files, dependency declarations,
 applicable notices, build documentation, and the vendored ORT 1.24.4 public headers (API 24) under
 `runner/ort_1_24_4`. Case definitions,
 profiles, Python tooling/tests/requirements, and CI scripts remain in the repository. Both standalone and

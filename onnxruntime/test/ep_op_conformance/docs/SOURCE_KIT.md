@@ -1,7 +1,7 @@
 # EP Operator Conformance Source Kit
 
 Use this source kit to build the standalone native EP operator conformance runner. It contains the runner and the
-shared conformance library sources (under `runner/` and `library/`), public ORT headers, build files (a root `CMakeLists.txt` that builds both), build
+EP op conformance library sources (under `runner/` and `library/`), public ORT headers, build files (a root `CMakeLists.txt` that builds both), build
 instructions, and notices. The package manifest identifies the source commit and lists the packaged file paths.
 
 Case archives, target profiles, an ORT runtime compatible with your plugin, and plugin libraries are supplied

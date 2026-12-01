@@ -211,7 +211,7 @@ Run the generated cases with the source-built runtime:
 Use [plugin profiles](EP_DEVELOPER_GUIDE.md#configure-your-plugin) for plugin EP validation. A skipped case requires
 an explicit reason, and non-CPU targets cannot fall back to CPU.
 
-The runner and the adapter share one conformance library under `library/`, in namespace `ort_ep_op_conformance`.
+The runner and the adapter share the EP op conformance library under `library/`, in namespace `ort_ep_op_conformance`.
 Its public headers are in `library/include/ort_ep_op_conformance/`; everything else is internal:
 
 | Header | Purpose |
@@ -251,7 +251,7 @@ Extracted case archives contain `cases/`, notices, and a manifest identifying th
 Supply applicable notices for the inputs; `--provenance` optionally retains a producer JSON object. Model IR and per-domain opset requirements are
 recorded, not validated against the installed package's schema ceiling.
 
-Source kits contain only runner and conformance library sources, bundled public headers, build files, build
+Source kits contain only runner and EP op conformance library sources, bundled public headers, build files, build
 instructions, and notices. Cases,
 profiles, Python tools and requirements, repository tests, and CI scripts are not bundled. Case archives are separate
 deliverables identified by the same source commit; the source commit is recorded without per-file content hashes.
@@ -260,7 +260,7 @@ version policy are not implemented.
 
 ## Checking the infrastructure
 
-Runner and conformance library unit tests are registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the
+Runner and EP op conformance library unit tests are registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the
 default):
 
 ```powershell

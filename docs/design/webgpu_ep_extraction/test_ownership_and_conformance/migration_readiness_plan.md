@@ -1,7 +1,7 @@
 # EP Op Conformance Migration Readiness Plan
 
 Status: Proposed. Beyond the existing Windows x64 CPU integration, R5's exporter-to-JSON tooling and pilot cases, R1's
-shared library, and R2's built-in EP adapter are implemented. No CI lane generates cases for the adapter yet; R3 is
+EP op conformance library, and R2's built-in EP adapter are implemented. No CI lane generates cases for the adapter yet; R3 is
 next.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
@@ -20,7 +20,7 @@ rather than a per-test infrastructure project.
 In scope:
 
 - EPs whose tests execute at runtime in at least one CI lane, and those lanes.
-- The shared library, runner, adapter, and workflow changes needed to execute the shared corpus in those lanes.
+- The EP op conformance library, runner, adapter, and workflow changes needed to execute the shared corpus in those lanes.
 - Migration tooling needed before the first real migration.
 
 Out of scope:
@@ -32,9 +32,9 @@ Out of scope:
 
 ## Conformance hosts
 
-Two hosts execute the shared corpus, both built on one shared conformance library:
+Two hosts execute the shared corpus, both built on one EP op conformance library:
 
-- The **shared library** loads and validates generated cases and profiles, runs each case (skips, session settings,
+- The **EP op conformance library** loads and validates generated cases and profiles, runs each case (skips, session settings,
   required-node assignment, execution, comparison), and builds the report. It is exception-free so it also works in
   builds with C++ exceptions disabled. Hosts derive from its `EpCaseRunner` and supply only session creation for
   their EP; each session reports node assignments and runs a dataset.
@@ -82,7 +82,7 @@ R0 comes first. R1 precedes R2 and R3. R4 and R5 may proceed in parallel.
 
 **Exit:** inventory and decisions are recorded here and reviewed by the affected EP owners.
 
-### R1: Shared conformance library
+### R1: EP op conformance library
 
 - Extract case loading and validation, comparison, the per-case protocol, and report generation from the runner into
   a library compiled by both the standalone runner project and ORT's unit-test build.
@@ -134,7 +134,7 @@ prohibition, and trigger routing.
 
 - Browser WebGPU needs a JS host, coordinated with the Web/Wasm workstream.
 - No-exception CPU lanes need CI that builds and runs `onnxruntime_provider_test` with exceptions disabled. Those
-  lanes are also what validates that the conformance library and adapter work without exceptions; no other build
+  lanes are also what validates that the EP op conformance library and adapter work without exceptions; no other build
   checks this. The standalone runner requires exceptions, but it can test a runtime built without them through the C
   API.
 

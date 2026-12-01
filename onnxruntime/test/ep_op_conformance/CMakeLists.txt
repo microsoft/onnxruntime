@@ -11,7 +11,7 @@ cmake_minimum_required(VERSION 3.28)
 project(ort_ep_op_conformance LANGUAGES CXX)
 
 option(EP_OP_CONFORMANCE_BUILD_RUNNER "Build the standalone EP op conformance runner" ON)
-option(EP_OP_CONFORMANCE_BUILD_TESTS "Build conformance infrastructure self-tests" ON)
+option(EP_OP_CONFORMANCE_BUILD_TESTS "Build EP op conformance infrastructure self-tests" ON)
 
 # The minimum C++ standard this project's code requires.
 set(ep_op_conformance_cxx_standard 20)

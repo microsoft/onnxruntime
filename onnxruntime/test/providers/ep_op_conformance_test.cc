@@ -101,7 +101,7 @@ const std::vector<BuiltinEp>& BuiltinEps() {
   return eps;
 }
 
-// Converts both error statuses and exceptions from ORT internals into a conformance status.
+// Converts both error statuses and exceptions from ORT internals into an EP op conformance library status.
 template <typename Function>
 conformance::Status Guard(Function&& function) {
   conformance::Status result;
