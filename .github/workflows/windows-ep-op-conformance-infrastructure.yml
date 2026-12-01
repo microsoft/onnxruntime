@@ -49,16 +49,16 @@ jobs:
           python -m pip install -r onnxruntime/test/ep_op_conformance/tools/requirements-ci.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Test Infrastructure And Replay Native Cases
+      - name: Test Tools And Runner
         run: |
           $root = "$env:RUNNER_TEMP/ep-op-conformance-inputs"
-          $tools = 'onnxruntime/test/ep_op_conformance/tools'
+          $tests = 'onnxruntime/test/ep_op_conformance'
           $python = (Get-Command python.exe).Source
-          & $python "$tools/test_create_cases_from_json.py" -v
+          & $python "$tests/tools/test_create_cases_from_json.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python "$tools/test_package_source_kit.py" -v
+          & $python "$tests/tools/test_package_source_kit.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python "$tools/test_runner.py" --runner "$root/bin/ep_op_conformance_test_runner.exe" `
+          & $python "$tests/test/test_runner_integration.py" --runner "$root/bin/ep_op_conformance_test_runner.exe" `
             --runtime "$root/bin/onnxruntime.dll" --plugin-library "$root/bin/example_plugin_ep.dll"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -85,14 +85,13 @@ jobs:
           & $ctest --test-dir "$build" -C RelWithDebInfo --output-on-failure *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"; exit 1 }
 
-      - name: Run Minimum-Runtime CPU Replay
+      - name: Test Standalone Runner With Minimum Runtime
         run: |
-          $root = "$env:RUNNER_TEMP/ep-op-conformance-inputs"
           $build = "$env:RUNNER_TEMP/ep-op-conformance-build"
           $runner = "$build/runner/RelWithDebInfo/ep_op_conformance_test_runner.exe"
           $runtime = & python -I -c "import onnxruntime; from pathlib import Path; assert onnxruntime.__version__ == '1.24.4'; print(Path(onnxruntime.__file__).parent / 'capi' / 'onnxruntime.dll')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & python -B onnxruntime/test/ep_op_conformance/tools/test_runner.py `
+          & python -B onnxruntime/test/ep_op_conformance/test/test_runner_integration.py `
             --runner $runner --runtime $runtime
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

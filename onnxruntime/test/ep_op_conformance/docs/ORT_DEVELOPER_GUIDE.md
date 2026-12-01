@@ -255,7 +255,7 @@ ctest --test-dir "$OrtBuild/ep_op_conformance" -C Release --output-on-failure -R
 ctest --test-dir "$OrtBuild" -C Release --output-on-failure -R '^onnxruntime_ep_op_conformance_export_test$'
 python "$Conformance/tools/test_create_cases_from_json.py"
 python "$Conformance/tools/test_package_source_kit.py"
-python "$Conformance/tools/test_runner.py" --runner "$Runner" --runtime "$Runtime" -v
+python "$Conformance/test/test_runner_integration.py" --runner "$Runner" --runtime "$Runtime" -v
 ```
 
 The Python tests need the packages in `tools/requirements.txt`; CI installs the pinned versions in
@@ -263,11 +263,11 @@ The Python tests need the packages in `tools/requirements.txt`; CI installs the 
 
 The exporter tests and the generator tests share a golden definition,
 `onnxruntime/test/testdata/ep_op_conformance/exporter_golden.json`, which pins the JSON the exporter writes and the
-generator reads; it is a test fixture, not part of the case corpus. The replay suite optionally accepts
-`--plugin-library PATH`; when omitted, the plugin tests are skipped. Build `example_plugin_ep` in the matching ORT
-build for the plugin fixture.
+generator reads; it is a test fixture, not part of the case corpus. The runner integration tests run the runner
+executable on generated cases with a real runtime. They optionally accept `--plugin-library PATH`; when omitted, the
+plugin tests are skipped. Build `example_plugin_ep` in the matching ORT build for the plugin fixture.
 That sample library must use its matching runtime. It tests the harness, not a production EP. CTest checks the
-library, not provider conformance; invoke the runner/replay suite explicitly.
+library and the runner's argument handling, not provider conformance; run the integration tests explicitly.
 
 ## CI integration
 
@@ -277,12 +277,10 @@ executes a prepared bundle without a checkout or Python. Callers supply an immut
 `ep-name` matching the profile, and `runs-on` labels for a compatible Windows host with the required devices/drivers.
 
 The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)
-tests generation, replay, and packaging, builds the standalone source kit, and checks native staged execution. It
-does not run the C++ exporter; exporter unit tests run with the main build's tests.
-Preparation uses scripts and requirements from a repository checkout while building a source kit outside that
-checkout. Native execution requires neither the checkout nor the kit.
-Infrastructure CI uses the main-build runtime/plugin and generated cases directly. Negative scenarios belong in
-infrastructure fixtures, not the shared case corpus. Keep native reports and diagnostics as CI artifacts.
+runs the generator and source-kit tests, builds the runner and unit tests as a standalone project, and runs the
+runner integration tests against the main build's runtime and example plugin, and against ORT 1.24.4, the oldest
+supported runtime. It does not run the C++ exporter; exporter unit tests run with the main build's tests.
+Negative scenarios belong in infrastructure fixtures, not the shared case corpus. Keep diagnostics as CI artifacts.
 Provider execution and infrastructure validation have separate check results.
 
 ## Remaining work
