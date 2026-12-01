@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "case.h"
+#include "ort_ep_op_conformance/case.h"
 
 #include <gtest/gtest.h>
 
@@ -10,6 +10,7 @@
 #include <random>
 #include <string>
 
+#include "json_util.h"
 #include "onnx_proto.h"
 
 namespace ort_ep_op_conformance {

@@ -51,7 +51,8 @@ TEST(ComparisonTest, InfinitiesAndNan) {
 
 TEST(ComparisonTest, InvalidInputsAndPolicies) {
   const float nan = std::numeric_limits<float>::quiet_NaN();
-  EXPECT_EQ(CompareValues({1}, {1, 1}, {}).message(), "Output element count mismatch");
+  EXPECT_EQ(CompareValues(std::vector<float>{1}, std::vector<float>{1, 1}, {}).message(),
+            "Output element count mismatch");
   EXPECT_FALSE(Matches({}, {}, {-1, 0, true}));
   EXPECT_FALSE(Matches({}, {}, {nan, 0, true}));
   EXPECT_FALSE(Matches({}, {}, {1e100, 0, true}));

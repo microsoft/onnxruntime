@@ -1,18 +1,17 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "case.h"
+#include "ort_ep_op_conformance/case.h"
 
 #include <algorithm>
-#include <cstring>
-#include <fstream>
-#include <limits>
-#include <sstream>
+#include <set>
 #include <system_error>
 #include <utility>
 
 #include "comparison.h"
+#include "json_util.h"
 #include "onnx_proto.h"
+#include "tensor_proto.h"
 
 namespace ort_ep_op_conformance {
 namespace fs = std::filesystem;
@@ -51,20 +50,6 @@ Result<fs::path> CasePath(const fs::path& root, const Json& value) {
     }
   }
   return resolved;
-}
-
-const Json* Field(const Json& object, const char* name) {
-  const auto field = object.find(name);
-  return field == object.end() ? nullptr : &*field;
-}
-
-Status RequireFields(const Json& object, const std::set<std::string>& required) {
-  for (const auto& name : required) {
-    if (!object.contains(name)) {
-      return Status::Error("Missing field: " + name);
-    }
-  }
-  return Status();
 }
 
 Result<std::vector<std::string>> StringArray(const Json& value, const std::string& description) {
@@ -186,105 +171,6 @@ Status ReadDataset(const fs::path& directory, const Json& dataset, const onnx::M
 }
 
 }  // namespace
-
-Result<std::string> ReadFile(const fs::path& path) {
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream) {
-    return Status::Error("Cannot open " + path.string());
-  }
-  std::ostringstream contents;
-  contents << stream.rdbuf();
-  if (stream.bad()) {
-    return Status::Error("Cannot read " + path.string());
-  }
-  return contents.str();
-}
-
-Status WriteFile(const fs::path& path, const std::string& bytes) {
-  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-  stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-  stream.close();
-  if (!stream) {
-    return Status::Error("Cannot write " + path.string());
-  }
-  return Status();
-}
-
-Status CheckFields(const Json& object, const std::set<std::string>& allowed) {
-  if (!object.is_object()) {
-    return Status::Error("Expected JSON object");
-  }
-  for (const auto& [key, value] : object.items()) {
-    static_cast<void>(value);
-    if (!allowed.count(key)) {
-      return Status::Error("Unsupported field: " + key);
-    }
-  }
-  return Status();
-}
-
-Result<Json> ParseJson(const std::string& text, const std::string& description) {
-  auto json = Json::parse(text, nullptr, /*allow_exceptions*/ false);
-  if (json.is_discarded()) {
-    return Status::Error("Invalid JSON: " + description);
-  }
-  return json;
-}
-
-Result<Tensor> ReadTensor(const onnx::TensorProto& proto, bool require_name) {
-  if (proto.data_type() != onnx::TensorProto::FLOAT || (require_name && proto.name().empty()) ||
-      proto.has_segment() || proto.data_location() == onnx::TensorProto::EXTERNAL || proto.external_data_size() ||
-      proto.int32_data_size() || proto.int64_data_size() || proto.uint64_data_size() || proto.double_data_size() ||
-      proto.string_data_size()) {
-    return Status::Error("EP op conformance requires named, inline, dense float32 TensorProto");
-  }
-
-  Tensor tensor{proto.name(), {proto.dims().begin(), proto.dims().end()}, {}};
-  size_t count = 1;
-  for (const auto dimension : tensor.shape) {
-    if (dimension < 0 || (dimension && count > std::numeric_limits<size_t>::max() / static_cast<size_t>(dimension))) {
-      return Status::Error("Invalid tensor shape");
-    }
-    count *= static_cast<size_t>(dimension);
-  }
-  if (count > std::numeric_limits<size_t>::max() / sizeof(float)) {
-    return Status::Error("Tensor too large");
-  }
-
-  if (proto.has_raw_data()) {
-    if (proto.float_data_size() || proto.raw_data().size() != count * sizeof(float)) {
-      return Status::Error("Invalid raw tensor data size");
-    }
-    const uint16_t endian_check = 1;
-    if (*reinterpret_cast<const unsigned char*>(&endian_check) != 1) {
-      return Status::Error("EP op conformance raw float data requires a little-endian host");
-    }
-    tensor.values.resize(count);
-    if (count) {
-      std::memcpy(tensor.values.data(), proto.raw_data().data(), count * sizeof(float));
-    }
-  } else {
-    if (static_cast<size_t>(proto.float_data_size()) != count) {
-      return Status::Error("Invalid tensor element count");
-    }
-    tensor.values.assign(proto.float_data().begin(), proto.float_data().end());
-  }
-  return tensor;
-}
-
-Result<Comparison> ReadComparison(const Json& policy) {
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(policy, {"atol", "rtol", "nan_equal"}));
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(RequireFields(policy, {"atol", "rtol", "nan_equal"}));
-  const auto& atol = *Field(policy, "atol");
-  const auto& rtol = *Field(policy, "rtol");
-  const auto& nan_equal = *Field(policy, "nan_equal");
-  if (!atol.is_number() || !rtol.is_number() || !nan_equal.is_boolean()) {
-    return Status::Error("Invalid comparison policy");
-  }
-  Comparison result{atol.get<double>(), rtol.get<double>(), nan_equal.get<bool>()};
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateComparison(result));
-  return result;
-}
 
 Result<Case> LoadCase(const fs::path& directory) {
   auto text = ReadFile(directory / "case.json");

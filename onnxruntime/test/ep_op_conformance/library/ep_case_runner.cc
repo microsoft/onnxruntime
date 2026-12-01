@@ -1,10 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "protocol.h"
+#include "ort_ep_op_conformance/ep_case_runner.h"
 
 #include <chrono>
 #include <set>
+#include <utility>
 
 #include "comparison.h"
 
@@ -12,10 +13,10 @@ namespace ort_ep_op_conformance {
 
 namespace {
 
-Status CheckAssignment(const std::vector<Assignment>& assignments, const Case& test_case, const std::string& target) {
+Status CheckAssignment(std::span<const Assignment> assignments, const Case& test_case, const std::string& ep_name) {
   std::set<std::string> required(test_case.required_nodes.begin(), test_case.required_nodes.end());
   for (const auto& assignment : assignments) {
-    if (assignment.ep_name != target) {
+    if (assignment.ep_name != ep_name) {
       return Status::Error("Unexpected provider assignment: " + assignment.node + " -> " + assignment.ep_name);
     }
     required.erase(assignment.node);
@@ -26,23 +27,23 @@ Status CheckAssignment(const std::vector<Assignment>& assignments, const Case& t
   return Status();
 }
 
-Status RunDataset(PreparedCase& prepared, const Case& test_case, const Dataset& dataset) {
+Status RunDataset(CaseSession& session, const Case& test_case, const Dataset& dataset) {
   std::vector<std::string> output_names;
   for (const auto& output : dataset.outputs) {
     output_names.push_back(output.name);
   }
-  auto outputs = prepared.Run(dataset.inputs, output_names);
+  auto outputs = session.Run(dataset.inputs, output_names);
   if (!outputs.ok()) {
     return outputs.status();
   }
   if (outputs.value().size() != dataset.outputs.size()) {
-    return Status::Error("Target returned an unexpected number of outputs");
+    return Status::Error("Session returned an unexpected number of outputs");
   }
   for (size_t index = 0; index < dataset.outputs.size(); ++index) {
     const auto& expected = dataset.outputs[index];
     const auto& actual = outputs.value()[index];
     if (actual.name != expected.name) {
-      return Status::Error("Target returned output " + actual.name + " instead of " + expected.name);
+      return Status::Error("Session returned output " + actual.name + " instead of " + expected.name);
     }
     const auto policy = test_case.comparison.find(expected.name);
     if (policy == test_case.comparison.end()) {
@@ -55,12 +56,14 @@ Status RunDataset(PreparedCase& prepared, const Case& test_case, const Dataset& 
 
 }  // namespace
 
-Status ValidateSkips(const std::vector<Case>& cases, const Skips& skips) {
+EpCaseRunner::EpCaseRunner(std::string ep_name, Skips skips) : ep_name_(std::move(ep_name)), skips_(std::move(skips)) {}
+
+Status EpCaseRunner::ValidateSkips(std::span<const Case> test_cases) const {
   std::set<std::string> ids;
-  for (const auto& test_case : cases) {
+  for (const auto& test_case : test_cases) {
     ids.insert(test_case.id);
   }
-  for (const auto& [id, reason] : skips) {
+  for (const auto& [id, reason] : skips_) {
     if (!ids.count(id) || reason.empty()) {
       return Status::Error("Skip must name a selected case and reason");
     }
@@ -68,7 +71,7 @@ Status ValidateSkips(const std::vector<Case>& cases, const Skips& skips) {
   return Status();
 }
 
-CaseResult RunCase(Target& target, const Case& test_case, const Skips& skips) {
+CaseResult EpCaseRunner::Run(const Case& test_case) {
   CaseResult result;
   result.id = test_case.id;
   result.source = test_case.source;
@@ -79,20 +82,26 @@ CaseResult RunCase(Target& target, const Case& test_case, const Skips& skips) {
     result.reason = status.message();
   };
 
-  if (const auto skip = skips.find(test_case.id); skip != skips.end()) {
+  SessionSettings settings;
+  settings.ep_name = ep_name_;
+  settings.disable_graph_optimizations = true;
+  // The CPU EP is the fallback, so only other EPs disable it.
+  settings.disable_cpu_fallback = ep_name_ != "CPUExecutionProvider";
+
+  if (const auto skip = skips_.find(test_case.id); skip != skips_.end()) {
     result.outcome = Outcome::kSkip;
     result.reason = skip->second;
-  } else if (auto prepared = target.Prepare(test_case); !prepared.ok()) {
-    fail("session", prepared.status());
-  } else if (auto assignments = prepared.value()->Assignments(); !assignments.ok()) {
+  } else if (auto session = CreateSession(test_case, settings); !session.ok()) {
+    fail("session", session.status());
+  } else if (auto assignments = session.value()->Assignments(); !assignments.ok()) {
     fail("assignment", assignments.status());
-  } else if (auto assigned = CheckAssignment(assignments.value(), test_case, target.EpName()); !assigned.ok()) {
+  } else if (auto assigned = CheckAssignment(assignments.value(), test_case, ep_name_); !assigned.ok()) {
     fail("assignment", assigned);
   } else {
     result.assignment = std::move(assignments.value());
     result.outcome = Outcome::kPass;
     for (const auto& dataset : test_case.datasets) {
-      if (auto executed = RunDataset(*prepared.value(), test_case, dataset); !executed.ok()) {
+      if (auto executed = RunDataset(*session.value(), test_case, dataset); !executed.ok()) {
         fail("execution_or_comparison", executed);
         break;
       }
@@ -103,10 +112,11 @@ CaseResult RunCase(Target& target, const Case& test_case, const Skips& skips) {
   return result;
 }
 
-Report RunCases(Target& target, const std::vector<Case>& cases, const Skips& skips) {
+Result<Report> EpCaseRunner::RunAll(std::span<const Case> test_cases) {
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateSkips(test_cases));
   Report report;
-  for (const auto& test_case : cases) {
-    report.results.push_back(RunCase(target, test_case, skips));
+  for (const auto& test_case : test_cases) {
+    report.results.push_back(Run(test_case));
     switch (report.results.back().outcome) {
       case Outcome::kPass:
         ++report.passed;
@@ -120,45 +130,6 @@ Report RunCases(Target& target, const std::vector<Case>& cases, const Skips& ski
     }
   }
   return report;
-}
-
-Json ToJson(const CaseResult& result) {
-  Json json{{"id", result.id}, {"source", result.source}, {"duration_ms", result.duration_ms}};
-  switch (result.outcome) {
-    case Outcome::kPass:
-      json["status"] = "PASS";
-      break;
-    case Outcome::kFail:
-      json["status"] = "FAIL";
-      json["phase"] = result.phase;
-      json["reason"] = result.reason;
-      break;
-    case Outcome::kSkip:
-      json["status"] = "SKIP";
-      json["reason"] = result.reason;
-      break;
-  }
-  if (!result.assignment.empty()) {
-    json["assignment"] = Json::array();
-    for (const auto& assignment : result.assignment) {
-      json["assignment"].push_back(
-          {{"node", assignment.node}, {"ep_name", assignment.ep_name}, {"operator", assignment.op_type}});
-    }
-  }
-  return json;
-}
-
-Json ToJson(const Report& report) {
-  Json json{{"schema_version", 1},
-            {"results", Json::array()},
-            {"status", report.ok() ? "PASS" : "FAIL"},
-            {"passed", report.passed},
-            {"failed", report.failed},
-            {"skipped", report.skipped}};
-  for (const auto& result : report.results) {
-    json["results"].push_back(ToJson(result));
-  }
-  return json;
 }
 
 }  // namespace ort_ep_op_conformance

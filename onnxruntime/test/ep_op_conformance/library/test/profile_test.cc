@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "profile.h"
+#include "ort_ep_op_conformance/profile.h"
 
 #include <gtest/gtest.h>
 
@@ -23,7 +23,7 @@ TEST(ProfileTest, PluginProfile) {
   json["skips"] = {{"case.id", "reason"}};
   const auto profile = ParseProfile(json, "profiles");
   ASSERT_TRUE(profile.ok()) << profile.status().message();
-  EXPECT_EQ(profile.value().kind, EpKind::kPlugin);
+  ASSERT_TRUE(profile.value().plugin.has_value());
   EXPECT_EQ(profile.value().ep_name, "ExampleEP");
   EXPECT_EQ(profile.value().plugin->path, std::filesystem::path("profiles") / "plugin.dll");
   EXPECT_EQ(profile.value().plugin->registration_name, "Example");
@@ -36,12 +36,15 @@ TEST(ProfileTest, BuiltinProfile) {
   const Json json{{"schema_version", 1}, {"kind", "builtin"}, {"ep_name", "CPUExecutionProvider"}};
   const auto profile = ParseProfile(json, "");
   ASSERT_TRUE(profile.ok()) << profile.status().message();
-  EXPECT_EQ(profile.value().kind, EpKind::kBuiltin);
   EXPECT_FALSE(profile.value().plugin.has_value());
 
+  // The kind in the file must agree with the plugin fields.
   auto with_library = json;
   with_library["library"] = "plugin.dll";
   EXPECT_FALSE(ParseProfile(with_library, "").ok());
+  auto plugin_without_library = PluginProfile();
+  plugin_without_library.erase("library");
+  EXPECT_FALSE(ParseProfile(plugin_without_library, "").ok());
 }
 
 TEST(ProfileTest, InvalidFieldsRejected) {

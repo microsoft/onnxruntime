@@ -1641,17 +1641,24 @@ block()
   # The EP op conformance adapter (providers/ep_op_conformance_test.cc) runs the generated conformance cases on the
   # built-in EPs using the shared conformance library.
   set(ep_op_conformance_dir ${TEST_SRC_DIR}/ep_op_conformance)
+  set(ep_op_conformance_library_include_dir ${ep_op_conformance_dir}/library/include)
   set(ep_op_conformance_library_srcs
+    ${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/case.h
+    ${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/ep_case_runner.h
+    ${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/profile.h
+    ${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/report.h
+    ${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/status.h
     ${ep_op_conformance_dir}/library/case.cc
-    ${ep_op_conformance_dir}/library/case.h
     ${ep_op_conformance_dir}/library/comparison.cc
     ${ep_op_conformance_dir}/library/comparison.h
+    ${ep_op_conformance_dir}/library/ep_case_runner.cc
+    ${ep_op_conformance_dir}/library/json_util.cc
+    ${ep_op_conformance_dir}/library/json_util.h
     ${ep_op_conformance_dir}/library/onnx_proto.h
     ${ep_op_conformance_dir}/library/profile.cc
-    ${ep_op_conformance_dir}/library/profile.h
-    ${ep_op_conformance_dir}/library/protocol.cc
-    ${ep_op_conformance_dir}/library/protocol.h
-    ${ep_op_conformance_dir}/library/status.h
+    ${ep_op_conformance_dir}/library/report.cc
+    ${ep_op_conformance_dir}/library/tensor_proto.cc
+    ${ep_op_conformance_dir}/library/tensor_proto.h
   )
   # The standalone runner compiles the library without ORT's test precompiled header; keep it independent here too.
   set_source_files_properties(${ep_op_conformance_library_srcs} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
@@ -1683,6 +1690,9 @@ block()
     DEPENDS ${onnxruntime_provider_test_deps}
   )
   onnxruntime_add_include_to_target(${onnxruntime_provider_test_target} nlohmann_json::nlohmann_json)
+  # The adapter includes the library's public headers; the library's own sources also include its internal headers,
+  # which they find relative to themselves.
+  target_include_directories(${onnxruntime_provider_test_target} PRIVATE ${ep_op_conformance_library_include_dir})
 
   if (onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES)
     if(NOT Python_VERSION)

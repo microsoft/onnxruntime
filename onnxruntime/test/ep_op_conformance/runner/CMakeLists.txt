@@ -76,19 +76,27 @@ if(NOT TARGET onnx_proto)
   add_library(onnx_proto ALIAS ONNX::onnx_proto)
 endif()
 
-# The shared conformance library is also compiled into ORT's provider tests for built-in EPs.
+# The shared conformance library is also compiled into ORT's provider tests for built-in EPs. Its public headers are
+# under include/ort_ep_op_conformance; everything else in the library directory is internal.
 set(ep_op_conformance_library_dir "${CMAKE_CURRENT_SOURCE_DIR}/../library")
+set(ep_op_conformance_library_include_dir "${ep_op_conformance_library_dir}/include")
 set(ep_op_conformance_library_sources
+  "${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/case.h"
+  "${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/ep_case_runner.h"
+  "${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/profile.h"
+  "${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/report.h"
+  "${ep_op_conformance_library_include_dir}/ort_ep_op_conformance/status.h"
   "${ep_op_conformance_library_dir}/case.cc"
-  "${ep_op_conformance_library_dir}/case.h"
   "${ep_op_conformance_library_dir}/comparison.cc"
   "${ep_op_conformance_library_dir}/comparison.h"
+  "${ep_op_conformance_library_dir}/ep_case_runner.cc"
+  "${ep_op_conformance_library_dir}/json_util.cc"
+  "${ep_op_conformance_library_dir}/json_util.h"
   "${ep_op_conformance_library_dir}/onnx_proto.h"
   "${ep_op_conformance_library_dir}/profile.cc"
-  "${ep_op_conformance_library_dir}/profile.h"
-  "${ep_op_conformance_library_dir}/protocol.cc"
-  "${ep_op_conformance_library_dir}/protocol.h"
-  "${ep_op_conformance_library_dir}/status.h")
+  "${ep_op_conformance_library_dir}/report.cc"
+  "${ep_op_conformance_library_dir}/tensor_proto.cc"
+  "${ep_op_conformance_library_dir}/tensor_proto.h")
 
 function(ep_op_conformance_configure target)
   target_compile_features(${target} PRIVATE ${cxx_standard_compile_feature})
@@ -100,7 +108,9 @@ endfunction()
 
 add_library(ep_op_conformance_library STATIC ${ep_op_conformance_library_sources})
 ep_op_conformance_configure(ep_op_conformance_library)
-target_include_directories(ep_op_conformance_library PUBLIC "${ep_op_conformance_library_dir}")
+target_include_directories(ep_op_conformance_library
+  PUBLIC "${ep_op_conformance_library_include_dir}"
+  PRIVATE "${ep_op_conformance_library_dir}")
 target_link_libraries(ep_op_conformance_library PUBLIC onnx_proto nlohmann_json::nlohmann_json)
 
 add_executable(ep_op_conformance_test_runner main.cc)
@@ -114,15 +124,19 @@ if(EP_OP_CONFORMANCE_BUILD_TESTS)
   add_executable(ep_op_conformance_unit_tests
     "${ep_op_conformance_library_dir}/test/case_test.cc"
     "${ep_op_conformance_library_dir}/test/comparison_test.cc"
-    "${ep_op_conformance_library_dir}/test/profile_test.cc"
-    "${ep_op_conformance_library_dir}/test/protocol_test.cc")
+    "${ep_op_conformance_library_dir}/test/ep_case_runner_test.cc"
+    "${ep_op_conformance_library_dir}/test/profile_test.cc")
   ep_op_conformance_configure(ep_op_conformance_unit_tests)
+  # The tests also exercise internal headers.
+  target_include_directories(ep_op_conformance_unit_tests PRIVATE "${ep_op_conformance_library_dir}")
   target_link_libraries(ep_op_conformance_unit_tests PRIVATE ep_op_conformance_library GTest::gtest_main)
   add_test(NAME ep_op_conformance_unit_tests COMMAND ep_op_conformance_unit_tests)
 
   # Compile-only check that the library builds with C++ exceptions disabled.
   add_library(ep_op_conformance_library_no_exceptions OBJECT ${ep_op_conformance_library_sources})
   ep_op_conformance_configure(ep_op_conformance_library_no_exceptions)
+  target_include_directories(ep_op_conformance_library_no_exceptions PRIVATE
+    "${ep_op_conformance_library_include_dir}" "${ep_op_conformance_library_dir}")
   target_link_libraries(ep_op_conformance_library_no_exceptions PRIVATE onnx_proto nlohmann_json::nlohmann_json)
   target_compile_definitions(ep_op_conformance_library_no_exceptions PRIVATE JSON_NOEXCEPTION)
   if(MSVC)

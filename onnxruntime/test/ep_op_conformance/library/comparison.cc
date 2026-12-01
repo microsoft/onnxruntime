@@ -7,7 +7,23 @@
 #include <limits>
 #include <string>
 
+#include "json_util.h"
+
 namespace ort_ep_op_conformance {
+
+Result<Comparison> ReadComparison(const Json& policy) {
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(policy, {"atol", "rtol", "nan_equal"}));
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(RequireFields(policy, {"atol", "rtol", "nan_equal"}));
+  const auto& atol = *Field(policy, "atol");
+  const auto& rtol = *Field(policy, "rtol");
+  const auto& nan_equal = *Field(policy, "nan_equal");
+  if (!atol.is_number() || !rtol.is_number() || !nan_equal.is_boolean()) {
+    return Status::Error("Invalid comparison policy");
+  }
+  Comparison result{atol.get<double>(), rtol.get<double>(), nan_equal.get<bool>()};
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateComparison(result));
+  return result;
+}
 
 Status ValidateComparison(const Comparison& policy) {
   if (!std::isfinite(policy.absolute) || !std::isfinite(policy.relative) || policy.absolute < 0 ||
@@ -20,7 +36,7 @@ Status ValidateComparison(const Comparison& policy) {
   return Status();
 }
 
-Status CompareValues(const std::vector<float>& expected, const std::vector<float>& actual, const Comparison& policy) {
+Status CompareValues(std::span<const float> expected, std::span<const float> actual, const Comparison& policy) {
   EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateComparison(policy));
   if (expected.size() != actual.size()) {
     return Status::Error("Output element count mismatch");

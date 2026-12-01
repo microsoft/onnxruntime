@@ -1,0 +1,74 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// Public header of the EP op conformance library: running cases on one EP.
+//
+// Hosts derive from EpCaseRunner and implement CreateSession, which creates an ORT session for a case on their EP.
+// The library owns everything else about running a case: skips, the session settings, the check that every node is
+// assigned to the EP, execution of each dataset, and output comparison.
+
+#pragma once
+
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "ort_ep_op_conformance/case.h"
+#include "ort_ep_op_conformance/report.h"
+#include "ort_ep_op_conformance/status.h"
+
+namespace ort_ep_op_conformance {
+
+// Settings that a host must apply to the session it creates for a case.
+struct SessionSettings {
+  std::string_view ep_name;                // The EP to use. Every node must be assigned to it.
+  bool disable_graph_optimizations{true};  // So that the authored graph is what executes.
+  bool disable_cpu_fallback{true};         // So that no node silently runs on the CPU EP instead.
+};
+
+// A session created for one case.
+class CaseSession {
+ public:
+  virtual ~CaseSession() = default;
+
+  // Returns the EP assigned to each node of the session's graph.
+  virtual Result<std::vector<Assignment>> Assignments() const = 0;
+
+  // Runs one dataset: feeds the inputs and returns the named outputs, in the requested order.
+  virtual Result<std::vector<Tensor>> Run(std::span<const Tensor> inputs,
+                                          std::span<const std::string> output_names) = 0;
+};
+
+// Runs cases on one EP.
+class EpCaseRunner {
+ public:
+  // skips names cases not to run on this EP, each with a reason.
+  EpCaseRunner(std::string ep_name, Skips skips);
+  virtual ~EpCaseRunner() = default;
+
+  EpCaseRunner(const EpCaseRunner&) = delete;
+  EpCaseRunner& operator=(const EpCaseRunner&) = delete;
+
+  const std::string& ep_name() const { return ep_name_; }
+
+  // Checks that every skip names one of test_cases and gives a reason.
+  Status ValidateSkips(std::span<const Case> test_cases) const;
+
+  // Runs one case, or skips it. A failure is recorded in the result rather than returned as an error.
+  CaseResult Run(const Case& test_case);
+
+  // Validates the skips against test_cases, then runs each case in order.
+  Result<Report> RunAll(std::span<const Case> test_cases);
+
+ private:
+  // Creates a session for test_case.model, applying settings.
+  virtual Result<std::unique_ptr<CaseSession>> CreateSession(const Case& test_case,
+                                                             const SessionSettings& settings) = 0;
+
+  std::string ep_name_;
+  Skips skips_;
+};
+
+}  // namespace ort_ep_op_conformance

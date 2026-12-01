@@ -1,11 +1,13 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "profile.h"
+#include "ort_ep_op_conformance/profile.h"
 
 #include <cstdint>
 #include <set>
 #include <utility>
+
+#include "json_util.h"
 
 namespace ort_ep_op_conformance {
 namespace fs = std::filesystem;
@@ -24,11 +26,6 @@ Result<std::map<std::string, std::string>> StringMap(const Json& value, const st
     result.emplace(key, item.get<std::string>());
   }
   return result;
-}
-
-const Json* Field(const Json& object, const char* name) {
-  const auto field = object.find(name);
-  return field == object.end() ? nullptr : &*field;
 }
 
 }  // namespace
@@ -64,17 +61,17 @@ Result<Profile> ParseProfile(const Json& json, const fs::path& base_directory) {
     profile.skips = std::move(parsed.value());
   }
 
+  // The kind is explicit in the file so that a stray or missing plugin field is an error rather than a silent change
+  // of kind; in Profile, the presence of plugin represents it.
   const auto* kind = Field(json, "kind");
   if (kind && *kind == "builtin") {
     EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(json, common));
-    profile.kind = EpKind::kBuiltin;
     return profile;
   }
   if (!kind || *kind != "plugin") {
     return Status::Error("Unknown target kind");
   }
 
-  profile.kind = EpKind::kPlugin;
   const auto* library = Field(json, "library");
   const auto* registration_name = Field(json, "registration_name");
   if (!library || !library->is_string() || library->get_ref<const std::string&>().empty() || !registration_name ||
