@@ -44,7 +44,7 @@ class CaseSession {
 // Runs cases on one EP.
 class EpCaseRunner {
  public:
-  // skips names cases not to run on this EP, each with a reason.
+  // skips names cases not to run on this EP, each with a nonempty reason. Skips that name no case are ignored.
   EpCaseRunner(std::string ep_name, Skips skips);
   virtual ~EpCaseRunner() = default;
 
@@ -53,14 +53,14 @@ class EpCaseRunner {
 
   const std::string& ep_name() const { return ep_name_; }
 
-  // Checks that every skip names one of test_cases and gives a reason.
-  Status ValidateSkips(std::span<const Case> test_cases) const;
+  // Returns the IDs of skips that name none of test_cases, in sorted order. A host may treat them as an error.
+  std::vector<std::string> UnmatchedSkips(std::span<const Case> test_cases) const;
 
   // Runs one case, or skips it. A failure is recorded in the result rather than returned as an error.
   CaseResult Run(const Case& test_case);
 
-  // Validates the skips against test_cases, then runs each case in order.
-  Result<Report> RunAll(std::span<const Case> test_cases);
+  // Runs each case in order, and records the skips that name none of them.
+  Report RunAll(std::span<const Case> test_cases);
 
  private:
   // Creates a session for test_case.model, applying settings.

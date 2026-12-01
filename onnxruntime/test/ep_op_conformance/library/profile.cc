@@ -58,6 +58,11 @@ Result<Profile> ParseProfile(const Json& json, const fs::path& base_directory) {
     if (!parsed.ok()) {
       return parsed.status();
     }
+    for (const auto& [id, reason] : parsed.value()) {
+      if (id.empty() || reason.empty()) {
+        return Status::Error("Skips must map case IDs to nonempty reasons");
+      }
+    }
     profile.skips = std::move(parsed.value());
   }
 

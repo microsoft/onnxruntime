@@ -64,6 +64,8 @@ TEST(ProfileTest, InvalidFieldsRejected) {
   EXPECT_TRUE(rejected("device_index", -1));
   EXPECT_TRUE(rejected("options", Json::array()));
   EXPECT_TRUE(rejected("skips", Json{{"case.id", 1}}));
+  EXPECT_TRUE(rejected("skips", Json{{"case.id", ""}}));
+  EXPECT_TRUE(rejected("skips", Json{{"", "reason"}}));
   EXPECT_TRUE(rejected("unknown", 1));
 }
 

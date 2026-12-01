@@ -413,9 +413,22 @@ class RunnerTest(unittest.TestCase):
         empty.mkdir()
         self.assertIn("No cases selected", self.replay(2, empty))
 
-    def test_unknown_skip_rejected(self):
+    def test_unmatched_skip_reported(self):
         self.profile["skips"] = {"unknown": "not a waiver"}
-        self.assertIn("Skip must name", self.replay(2))
+        report = self.replay()
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["skipped"], 0)
+        self.assertEqual(report["unmatched_skips"], ["unknown"])
+
+    def test_profile_applies_to_case_subset(self):
+        self.profile["skips"] = {"ai.onnx.Add.opset14.float32_broadcast": "not under test"}
+        report = self.replay(cases=self.scalar)
+        self.assertEqual(report["passed"], 1)
+        self.assertEqual(report["unmatched_skips"], ["ai.onnx.Add.opset14.float32_broadcast"])
+
+    def test_empty_skip_reason_rejected(self):
+        self.profile["skips"] = {self.scalar_id: ""}
+        self.assertIn("nonempty reasons", self.replay(2))
 
     def test_all_skipped_is_not_green(self):
         self.profile["skips"] = {self.scalar_id: "test all-skipped disposition"}

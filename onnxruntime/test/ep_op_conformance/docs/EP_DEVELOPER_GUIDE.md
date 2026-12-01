@@ -127,8 +127,10 @@ directory. Selection is not recursive. Choose the case set for your validation r
 outputs or comparison policies. For shared-suite validation, run the complete case set and declare provider exclusions
 in the profile rather than removing case directories.
 
-The profile can include `skips`, a map from exact selected case IDs to nonempty reasons. Unknown IDs are errors;
-skipped artifacts are still validated, and an all-skipped run cannot pass. Exclusions do not modify comparisons or
+The profile can include `skips`, a map from exact case IDs to nonempty reasons. A skip that names no selected case,
+for example after a case is renamed or when you run a subset, has no effect and is listed in the report's
+`unmatched_skips`, so you can clean it up; skipped artifacts are still validated, and an all-skipped run cannot pass.
+Exclusions do not modify comparisons or
 allow fallback. Keep exclusions explicit and review them as your provider's coverage changes.
 
 ## Results and automation

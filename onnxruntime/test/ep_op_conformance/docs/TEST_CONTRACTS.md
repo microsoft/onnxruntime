@@ -54,7 +54,9 @@ Choose a descriptive variant, preferably `snake_case`; do not encode the provide
 
 The generator rejects case-insensitive ID collisions. It stores a case under `case-<id>`, while manifests,
 reports, and profile exclusions use the unprefixed ID. Keep IDs stable and paths short enough for the target
-filesystem. The runner reads the manifest ID, not an ID inferred from the directory name.
+filesystem: profiles maintained outside this repository, such as plugin EP profiles, refer to cases by ID, so renaming
+or removing a case leaves their skips for it unmatched. The runner reads the manifest ID, not an ID inferred from the
+directory name.
 
 ## Runnable Case Artifacts
 
@@ -136,7 +138,7 @@ Profiles select the provider without changing case artifacts. Common fields are:
 | `kind` | Required `plugin`, or `builtin` for the CPU EP baseline |
 | `ep_name` | Required nonempty canonical provider name, used for selection and assignment checks |
 | `options` | Optional map of string keys to string values; provider-specific |
-| `skips` | Optional map from exact selected case IDs to nonempty reason strings |
+| `skips` | Optional map from exact case IDs to nonempty reason strings |
 
 The standalone runner supports plugin EPs and, as a baseline, the built-in CPU EP: `builtin` requires
 `ep_name: CPUExecutionProvider`, and its `options` must be empty or omitted. Other built-in EPs are tested inside ORT's
@@ -154,8 +156,10 @@ The runner registers the library and selects only newly exposed devices whose re
 `device_index` indexes that matching list. An unavailable library, provider, or requested device fails the run;
 the runner does not substitute a preexisting provider or turn the selection into skips.
 
-All cases are loaded and validated before exclusions are applied. A skip must name a selected case and provide a
-nonempty reason; unknown IDs are errors. A skipped case has no session or execution, but its artifact validation
+All cases are loaded and validated before exclusions are applied. A skip must provide a nonempty reason. A skip that
+names no selected case, such as one for a case outside a selected subset or a stale or mistyped ID, has no effect and
+is listed in the report's `unmatched_skips`; the case a mistyped skip was meant for still runs, so it cannot hide a
+result. A skipped case has no session or execution, but its artifact validation
 is not bypassed. A run in which every selected case is skipped executes nothing and is unsuccessful.
 
 ### Built-in profiles
@@ -163,8 +167,9 @@ is not bypassed. A run in which every selected case is skipped executes nothing 
 The `onnxruntime_provider_test` adapter reads exclusions for a built-in EP from
 `onnxruntime/test/testdata/ep_op_conformance/profiles/<EP label>.json`, delivered with the rest of the test data. A
 missing file means no exclusions. A built-in profile contains only `schema_version` (`1`), `kind` (`builtin`),
-`ep_name` (the EP's canonical name), and `skips`, under the same skip rules. A built-in profile may skip every case;
-the adapter then reports each of them as a skipped test.
+`ep_name` (the EP's canonical name), and `skips`, under the same skip rules, except that a skip naming no case is an
+error: built-in profiles change together with the cases, and the adapter always runs every generated case. A built-in
+profile may skip every case; the adapter then reports each of them as a skipped test.
 
 ```json
 {
@@ -214,7 +219,8 @@ are errors. The report's parent directory must already exist. The supplied runti
 runtime and provider native dependencies must also be loadable.
 
 For a completed run, the runner writes JSON to `--report` and stdout. The report contains `schema_version: 1`,
-`runtime_version`, the supplied `profile`, overall `status`, `passed`/`failed`/`skipped` counts, and a `results` array.
+`runtime_version`, the supplied `profile`, overall `status`, `passed`/`failed`/`skipped` counts, `unmatched_skips` (the
+sorted IDs of skips that named no selected case; always present, possibly empty), and a `results` array.
 Each result retains `id`, `source`, `status`, and `duration_ms`:
 
 | Case status | Meaning and additional fields |

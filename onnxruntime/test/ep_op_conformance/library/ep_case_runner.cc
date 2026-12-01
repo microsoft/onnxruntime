@@ -58,17 +58,19 @@ Status RunDataset(CaseSession& session, const Case& test_case, const Dataset& da
 
 EpCaseRunner::EpCaseRunner(std::string ep_name, Skips skips) : ep_name_(std::move(ep_name)), skips_(std::move(skips)) {}
 
-Status EpCaseRunner::ValidateSkips(std::span<const Case> test_cases) const {
+std::vector<std::string> EpCaseRunner::UnmatchedSkips(std::span<const Case> test_cases) const {
   std::set<std::string> ids;
   for (const auto& test_case : test_cases) {
     ids.insert(test_case.id);
   }
+  std::vector<std::string> unmatched;
   for (const auto& [id, reason] : skips_) {
-    if (!ids.count(id) || reason.empty()) {
-      return Status::Error("Skip must name a selected case and reason");
+    static_cast<void>(reason);
+    if (!ids.count(id)) {
+      unmatched.push_back(id);
     }
   }
-  return Status();
+  return unmatched;
 }
 
 CaseResult EpCaseRunner::Run(const Case& test_case) {
@@ -112,9 +114,9 @@ CaseResult EpCaseRunner::Run(const Case& test_case) {
   return result;
 }
 
-Result<Report> EpCaseRunner::RunAll(std::span<const Case> test_cases) {
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateSkips(test_cases));
+Report EpCaseRunner::RunAll(std::span<const Case> test_cases) {
   Report report;
+  report.unmatched_skips = UnmatchedSkips(test_cases);
   for (const auto& test_case : test_cases) {
     report.results.push_back(Run(test_case));
     switch (report.results.back().outcome) {

@@ -343,7 +343,9 @@ should be discouraged because they obscure coverage loss.
 
 If no compatible device is available, the run fails rather than reporting every case as skipped.
 
-Invalid versions/profiles, corrupt cases, unknown skip IDs, absent datasets, and empty selection must fail closed.
+Invalid versions/profiles, corrupt cases, absent datasets, and empty selection must fail closed. A skip naming no
+selected case is reported in `unmatched_skips` rather than failing the run: the case it may have been meant for still
+runs, so it cannot hide a result.
 The pilot records run-level setup/input errors separately and returns nonzero for them; per-case session, assignment,
 or output errors are failures. An all-skipped run is not a successful run. Migration/parity acceptance must additionally
 verify equivalent execution and assertions for every C++ test in the target set, not trust a selected-case pass count.
@@ -394,7 +396,7 @@ values, or validators. It must not become a second `GetCapability()` implementat
 | `kind` | Required `plugin`, or `builtin` for the CPU EP baseline; CPU is `builtin`, not a third kind |
 | `ep_name` | Required canonical full EP name for selection and assignment; the only provider identity field |
 | `options` | Optional string-to-string EP options map, default empty; CPU accepts no options |
-| `skips` | Optional exact selected-case-ID to nonempty reason map, default empty; unknown IDs fail; include a tracking issue where practical |
+| `skips` | Optional exact case-ID to nonempty reason map, default empty; IDs naming no selected case are reported as `unmatched_skips`; include a tracking issue where practical |
 | `library` | Plugin-only required library path; relative to the profile directory unless absolute |
 | `registration_name` | Plugin-only required library registration name, distinct from the EP's canonical identity |
 | `device_index` | Plugin-only nonnegative integer, default zero, indexing devices matching `ep_name` |
@@ -522,12 +524,13 @@ dependencies must be staged or discoverable. There is no dependency on authoring
 | Result `reason`, `phase` | Skip/failure reason; failures identify `session`, `assignment`, or `execution_or_comparison` |
 | Result `assignment` | Successful assignment evidence entries with `node`, `ep_name`, `operator`; not an internal hardware trace |
 | `passed`, `failed`, `skipped` | Totals for a completed case loop |
+| `unmatched_skips` | Sorted IDs of profile skips that named no selected case; always present, possibly empty |
 
 The runner writes the report file and prints its JSON to stdout; report-write failure is an error, not a pass. Exit `0`
 requires at least one pass and no failures; exit `1` means case failure or zero passes (including all skipped);
 exit `2` means setup/input/report error, with a plain-text diagnostic on stdout and no error-report write attempt.
 No report file is guaranteed for exit `2`; callers must check the exit code before reading it.
-A profile skip does not avoid artifact validation. No device, corrupt artifacts, unknown skips, empty selection,
+A profile skip does not avoid artifact validation. No device, corrupt artifacts, empty selection,
 and invalid profiles cannot turn into a successful skipped run.
 
 Producer provenance is `source: {definition}` for JSON generation, with the top-level `id` identifying the authored
@@ -612,8 +615,9 @@ and scenario checks rather than maintaining a second corpus or validation framew
 Use an explicit bounded selection: the sample plugin supports static equal-shape float32 Mul, including scalar and
 initializer cases, but not Add. Require known-supported IDs to pass with target assignment. Wrong expected Mul must
 fail comparison; unskipped Add must fail session creation because CPU fallback is disabled. A reasoned Add skip must
-coexist with mandatory supported passes. Invalid libraries/devices, malformed artifacts/profiles, unknown skip IDs,
-and all-skipped selections must produce their intended failure or error, not merely any nonzero exit. Missing runtime
+coexist with mandatory supported passes. Invalid libraries/devices, malformed artifacts/profiles,
+and all-skipped selections must produce their intended failure or error, not merely any nonzero exit; unmatched skips
+must appear in `unmatched_skips`. Missing runtime
 dependencies cannot satisfy a negative test. Do not auto-skip failures or require this fixture to support the growing
 entire corpus.
 

@@ -119,32 +119,29 @@ TEST(EpCaseRunnerTest, FailuresReportTheirPhase) {
 
 TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   const std::vector<Case> cases{MakeCase("a"), MakeCase("b")};
-  EXPECT_TRUE(FakeEpCaseRunner({{"a", "reason"}}).ValidateSkips(cases).ok());
-  EXPECT_EQ(FakeEpCaseRunner({{"missing", "reason"}}).ValidateSkips(cases).message(),
-            "Skip must name a selected case and reason");
-  EXPECT_FALSE(FakeEpCaseRunner({{"a", ""}}).ValidateSkips(cases).ok());
-  EXPECT_FALSE(FakeEpCaseRunner({{"missing", "reason"}}).RunAll(cases).ok());
+  EXPECT_TRUE(FakeEpCaseRunner({{"a", "reason"}}).UnmatchedSkips(cases).empty());
+  EXPECT_EQ(FakeEpCaseRunner({{"z", "reason"}, {"a", "reason"}, {"m", "reason"}}).UnmatchedSkips(cases),
+            (std::vector<std::string>{"m", "z"}));
 
-  FakeEpCaseRunner runner({{"a", "not implemented"}});
+  FakeEpCaseRunner runner({{"a", "not implemented"}, {"missing", "stale"}});
   const auto report = runner.RunAll(cases);
-  ASSERT_TRUE(report.ok()) << report.status().message();
-  EXPECT_EQ(report.value().passed, 1U);
-  EXPECT_EQ(report.value().skipped, 1U);
-  EXPECT_TRUE(report.value().ok());
+  EXPECT_EQ(report.passed, 1U);
+  EXPECT_EQ(report.skipped, 1U);
+  EXPECT_TRUE(report.ok()) << "an unmatched skip does not fail the run";
+  EXPECT_EQ(report.unmatched_skips, std::vector<std::string>{"missing"});
   EXPECT_EQ(runner.settings.size(), 1U) << "a skipped case creates no session";
 
   // Skipping every case and selecting no cases are valid; hosts decide what such a run means.
   const auto all_skipped = FakeEpCaseRunner({{"a", "x"}, {"b", "y"}}).RunAll(cases);
-  ASSERT_TRUE(all_skipped.ok()) << all_skipped.status().message();
-  EXPECT_EQ(all_skipped.value().skipped, 2U);
-  EXPECT_EQ(all_skipped.value().passed, 0U);
-  const auto none = FakeEpCaseRunner().RunAll({});
-  ASSERT_TRUE(none.ok()) << none.status().message();
-  EXPECT_TRUE(none.value().results.empty());
+  EXPECT_EQ(all_skipped.skipped, 2U);
+  EXPECT_EQ(all_skipped.passed, 0U);
+  EXPECT_TRUE(FakeEpCaseRunner().RunAll({}).results.empty());
 
-  const auto json = ToJson(report.value());
+  const auto json = ToJson(report);
   EXPECT_EQ(json.at("schema_version"), 1);
   EXPECT_FALSE(json.contains("status"));
+  EXPECT_EQ(json.at("unmatched_skips"), Json::array({"missing"}));
+  EXPECT_EQ(ToJson(all_skipped).at("unmatched_skips"), Json::array());
   EXPECT_EQ(json.at("results").at(0).at("status"), "SKIP");
   EXPECT_EQ(json.at("results").at(0).at("reason"), "not implemented");
   EXPECT_EQ(json.at("results").at(1).at("assignment").at(0).at("operator"), "Identity");

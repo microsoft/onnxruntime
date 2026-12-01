@@ -281,11 +281,10 @@ int Main(int argc, char** argv) {
   auto cases = LoadCases(args.at("--cases"));
   ThrowIfError(cases);
   const auto report = runner->RunAll(cases.value());
-  ThrowIfError(report);
 
   // A run that executed no case, because every selected case was skipped, tested nothing and does not pass.
-  const bool passed = report.value().ok() && report.value().passed > 0;
-  auto json = ToJson(report.value());
+  const bool passed = report.ok() && report.passed > 0;
+  auto json = ToJson(report);
   json["status"] = passed ? "PASS" : "FAIL";
   json["runtime_version"] = runtime.version;
   json["profile"] = profile.value().json;

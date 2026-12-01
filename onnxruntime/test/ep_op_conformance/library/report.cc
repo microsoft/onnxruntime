@@ -36,7 +36,8 @@ Json ToJson(const Report& report) {
             {"results", Json::array()},
             {"passed", report.passed},
             {"failed", report.failed},
-            {"skipped", report.skipped}};
+            {"skipped", report.skipped},
+            {"unmatched_skips", report.unmatched_skips}};
   for (const auto& result : report.results) {
     json["results"].push_back(ToJson(result));
   }

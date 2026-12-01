@@ -270,8 +270,13 @@ Corpus LoadCorpus() {
       return result;
     }
     auto runner = std::make_unique<BuiltinEpCaseRunner>(ep, std::move(skips.value()));
-    if (auto valid = runner->ValidateSkips(result.cases); !valid.ok()) {
-      result.status = conformance::Status::Error(ProfilePath(ep).string() + ": " + valid.message());
+    // Built-in profiles change with the cases they skip, so a skip that names no case is a stale or mistyped entry.
+    if (const auto unmatched = runner->UnmatchedSkips(result.cases); !unmatched.empty()) {
+      std::string ids;
+      for (const auto& id : unmatched) {
+        ids += (ids.empty() ? "" : ", ") + id;
+      }
+      result.status = conformance::Status::Error(ProfilePath(ep).string() + ": unmatched skips: " + ids);
       return result;
     }
     result.runners.push_back(std::move(runner));
