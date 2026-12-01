@@ -59,6 +59,9 @@ Status RunDataset(CaseSession& session, const Case& test_case, const Dataset& da
 EpCaseRunner::EpCaseRunner(std::string ep_name, Skips skips) : ep_name_(std::move(ep_name)), skips_(std::move(skips)) {}
 
 Status EpCaseRunner::ValidateSkips(std::span<const Case> test_cases) const {
+  if (test_cases.empty()) {
+    return Status::Error("No cases selected");
+  }
   std::set<std::string> ids;
   for (const auto& test_case : test_cases) {
     ids.insert(test_case.id);
@@ -67,6 +70,10 @@ Status EpCaseRunner::ValidateSkips(std::span<const Case> test_cases) const {
     if (!ids.count(id) || reason.empty()) {
       return Status::Error("Skip must name a selected case and reason");
     }
+  }
+  // Skips name distinct selected cases, so they skip every case exactly when there are as many skips as cases.
+  if (skips_.size() == ids.size()) {
+    return Status::Error("Skips cover every selected case; at least one case must run");
   }
   return Status();
 }

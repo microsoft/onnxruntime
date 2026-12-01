@@ -103,7 +103,11 @@ Result<Profile> LoadProfile(const fs::path& path) {
   if (!parsed.ok()) {
     return parsed.status();
   }
-  return ParseProfile(parsed.value(), path.parent_path());
+  auto profile = ParseProfile(parsed.value(), path.parent_path());
+  if (!profile.ok()) {
+    return Status::Error(path.string() + ": " + profile.status().message());
+  }
+  return profile;
 }
 
 }  // namespace ort_ep_op_conformance

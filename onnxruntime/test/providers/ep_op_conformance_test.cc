@@ -222,16 +222,18 @@ class BuiltinEpCaseRunner : public conformance::EpCaseRunner {
   bool unavailable_{};
 };
 
+fs::path ProfilePath(const BuiltinEp& ep) { return ProfilesDirectory() / (ep.label + ".json"); }
+
 // Reads the EP's skips from its built-in profile, if it has one.
 conformance::Result<conformance::Skips> LoadSkips(const BuiltinEp& ep) {
-  const auto path = ProfilesDirectory() / (ep.label + ".json");
+  const auto path = ProfilePath(ep);
   std::error_code error;
   if (!fs::exists(path, error)) {
     return conformance::Skips{};
   }
   auto profile = conformance::LoadProfile(path);
   if (!profile.ok()) {
-    return conformance::Status::Error(path.string() + ": " + profile.status().message());
+    return profile.status();
   }
   if (profile.value().plugin || profile.value().ep_name != ep.ep_name) {
     return conformance::Status::Error(path.string() + ": requires kind \"builtin\" and ep_name " + ep.ep_name);
@@ -267,16 +269,9 @@ Corpus LoadCorpus() {
       result.status = skips.status();
       return result;
     }
-    const auto skip_count = skips.value().size();
     auto runner = std::make_unique<BuiltinEpCaseRunner>(ep, std::move(skips.value()));
-    const auto profile = (ProfilesDirectory() / (ep.label + ".json")).string();
     if (auto valid = runner->ValidateSkips(result.cases); !valid.ok()) {
-      result.status = conformance::Status::Error(profile + ": " + valid.message());
-      return result;
-    }
-    if (skip_count == result.cases.size()) {
-      // Matches the standalone runner, for which a run with every case skipped is unsuccessful.
-      result.status = conformance::Status::Error(profile + ": a profile cannot skip every case");
+      result.status = conformance::Status::Error(ProfilePath(ep).string() + ": " + valid.message());
       return result;
     }
     result.runners.push_back(std::move(runner));

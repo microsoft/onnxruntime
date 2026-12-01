@@ -40,8 +40,8 @@ struct Report {
   size_t failed{};
   size_t skipped{};
 
-  // A run with no passing case is not successful, even if nothing failed.
-  bool ok() const { return failed == 0 && passed > 0; }
+  // RunAll runs at least one case, so a run with no failures has a passing case.
+  bool ok() const { return failed == 0; }
 };
 
 Json ToJson(const CaseResult& result);

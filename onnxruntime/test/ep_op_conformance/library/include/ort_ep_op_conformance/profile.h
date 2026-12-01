@@ -39,7 +39,7 @@ struct Profile {
 // Validates a profile. Relative plugin library paths are resolved against base_directory.
 Result<Profile> ParseProfile(const Json& json, const std::filesystem::path& base_directory);
 
-// Reads and validates a profile file.
+// Reads and validates a profile file. Errors identify the file.
 Result<Profile> LoadProfile(const std::filesystem::path& path);
 
 }  // namespace ort_ep_op_conformance
