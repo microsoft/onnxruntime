@@ -40,13 +40,15 @@ struct Report {
   size_t failed{};
   size_t skipped{};
 
-  // RunAll runs at least one case, so a run with no failures has a passing case.
+  // Whether no case failed. Hosts decide whether a run also needs a passing case, for example when every case was
+  // skipped.
   bool ok() const { return failed == 0; }
 };
 
 Json ToJson(const CaseResult& result);
 
-// Includes schema_version, results, status, and counts; hosts may add fields such as the runtime version.
+// Includes schema_version, results, and counts. Hosts add their own fields, such as the overall status and the runtime
+// version.
 Json ToJson(const Report& report);
 
 }  // namespace ort_ep_op_conformance

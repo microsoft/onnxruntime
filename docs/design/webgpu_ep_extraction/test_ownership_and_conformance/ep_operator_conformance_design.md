@@ -345,7 +345,7 @@ If no compatible device is available, the run fails rather than reporting every 
 
 Invalid versions/profiles, corrupt cases, unknown skip IDs, absent datasets, and empty selection must fail closed.
 The pilot records run-level setup/input errors separately and returns nonzero for them; per-case session, assignment,
-or output errors are failures. Skips that cover every selected case are a setup error. Migration/parity acceptance must additionally
+or output errors are failures. An all-skipped run is not a successful run. Migration/parity acceptance must additionally
 verify equivalent execution and assertions for every C++ test in the target set, not trust a selected-case pass count.
 
 ## Comparison semantics
@@ -524,8 +524,8 @@ dependencies must be staged or discoverable. There is no dependency on authoring
 | `passed`, `failed`, `skipped` | Totals for a completed case loop |
 
 The runner writes the report file and prints its JSON to stdout; report-write failure is an error, not a pass. Exit `0`
-means no case failed; exit `1` means a case failed; exit `2` means setup/input/report error, including skips that cover
-every selected case, with a plain-text diagnostic on stdout and no error-report write attempt.
+requires at least one pass and no failures; exit `1` means case failure or zero passes (including all skipped);
+exit `2` means setup/input/report error, with a plain-text diagnostic on stdout and no error-report write attempt.
 No report file is guaranteed for exit `2`; callers must check the exit code before reading it.
 A profile skip does not avoid artifact validation. No device, corrupt artifacts, unknown skips, empty selection,
 and invalid profiles cannot turn into a successful skipped run.

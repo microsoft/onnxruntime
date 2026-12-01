@@ -128,7 +128,7 @@ outputs or comparison policies. For shared-suite validation, run the complete ca
 in the profile rather than removing case directories.
 
 The profile can include `skips`, a map from exact selected case IDs to nonempty reasons. Unknown IDs are errors;
-skipped artifacts are still validated, and skipping every selected case is an error. Exclusions do not modify comparisons or
+skipped artifacts are still validated, and an all-skipped run cannot pass. Exclusions do not modify comparisons or
 allow fallback. Keep exclusions explicit and review them as your provider's coverage changes.
 
 ## Results and automation

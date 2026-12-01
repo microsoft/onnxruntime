@@ -34,7 +34,6 @@ Json ToJson(const CaseResult& result) {
 Json ToJson(const Report& report) {
   Json json{{"schema_version", 1},
             {"results", Json::array()},
-            {"status", report.ok() ? "PASS" : "FAIL"},
             {"passed", report.passed},
             {"failed", report.failed},
             {"skipped", report.skipped}};

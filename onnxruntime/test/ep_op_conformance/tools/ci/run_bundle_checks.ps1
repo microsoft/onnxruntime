@@ -155,7 +155,7 @@ try {
     Invoke-Scenario -Name 'unknown-case-field' -Cases 'unknown-case-field' -ExitCode 2 -Status 'ERROR' -ErrorPattern 'Unsupported field: ignored_assertion'
     Invoke-Scenario -Name 'unknown-profile-field' -Profile 'unknown-profile-field' -ExitCode 2 -Status 'ERROR' -ErrorPattern 'Unsupported field: provider_name'
     Invoke-Scenario -Name 'partial-skip' -Profile 'partial-skip' -Passed ($total - 1) -Skipped 1
-    Invoke-Scenario -Name 'all-skipped' -Profile 'all-skipped' -ExitCode 2 -Status 'ERROR' -ErrorPattern 'Skips cover every selected case'
+    Invoke-Scenario -Name 'all-skipped' -Profile 'all-skipped' -ExitCode 1 -Status 'FAIL' -Skipped $total
     Invoke-Scenario -Name 'unknown-skip' -Profile 'unknown-skip' -ExitCode 2 -Status 'ERROR' -ErrorPattern 'Skip must name'
     if ($metadata.ContainsKey('plugin') -and $metadata.plugin) {
         $pluginArgs = @{ Kind = 'plugin'; EpName = 'ConformanceExampleEP' }
@@ -183,7 +183,7 @@ try {
         Invoke-Scenario -Name 'plugin-unknown-skip' -Profile 'plugin-unknown-skip' `
             -ExitCode 2 -Status 'ERROR' -ErrorPattern 'Skip must name' @pluginArgs
         Invoke-Scenario -Name 'plugin-all-skipped' -Profile 'plugin-all-skipped' `
-            -ExitCode 2 -Status 'ERROR' -ErrorPattern 'Skips cover every selected case' @pluginArgs
+            -ExitCode 1 -Status 'FAIL' -Skipped $total @pluginArgs
     }
 } catch {
     $checks.Add(@{ name = 'bundle-preflight'; status = 'FAIL'; error = $_.Exception.Message })

@@ -53,8 +53,7 @@ class EpCaseRunner {
 
   const std::string& ep_name() const { return ep_name_; }
 
-  // Checks that there are cases, that every skip names one of test_cases and gives a reason, and that at least one case
-  // is not skipped.
+  // Checks that every skip names one of test_cases and gives a reason.
   Status ValidateSkips(std::span<const Case> test_cases) const;
 
   // Runs one case, or skips it. A failure is recorded in the result rather than returned as an error.

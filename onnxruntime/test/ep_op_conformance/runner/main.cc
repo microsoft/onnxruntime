@@ -283,12 +283,15 @@ int Main(int argc, char** argv) {
   const auto report = runner->RunAll(cases.value());
   ThrowIfError(report);
 
+  // A run that executed no case, because every selected case was skipped, tested nothing and does not pass.
+  const bool passed = report.value().ok() && report.value().passed > 0;
   auto json = ToJson(report.value());
+  json["status"] = passed ? "PASS" : "FAIL";
   json["runtime_version"] = runtime.version;
   json["profile"] = profile.value().json;
   WriteReport(args.at("--report"), json.dump(2));
   std::cout << json.dump(2) << '\n';
-  return report.value().ok() ? 0 : 1;
+  return passed ? 0 : 1;
 }
 
 }  // namespace

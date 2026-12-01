@@ -156,14 +156,15 @@ the runner does not substitute a preexisting provider or turn the selection into
 
 All cases are loaded and validated before exclusions are applied. A skip must name a selected case and provide a
 nonempty reason; unknown IDs are errors. A skipped case has no session or execution, but its artifact validation
-is not bypassed. Skips that cover every selected case are an error: at least one case must run.
+is not bypassed. A run in which every selected case is skipped executes nothing and is unsuccessful.
 
 ### Built-in profiles
 
 The `onnxruntime_provider_test` adapter reads exclusions for a built-in EP from
 `onnxruntime/test/testdata/ep_op_conformance/profiles/<EP label>.json`, delivered with the rest of the test data. A
 missing file means no exclusions. A built-in profile contains only `schema_version` (`1`), `kind` (`builtin`),
-`ep_name` (the EP's canonical name), and `skips`, under the same skip rules.
+`ep_name` (the EP's canonical name), and `skips`, under the same skip rules. A built-in profile may skip every case;
+the adapter then reports each of them as a skipped test.
 
 ```json
 {
@@ -222,14 +223,14 @@ Each result retains `id`, `source`, `status`, and `duration_ms`:
 | `FAIL` | Includes `reason` and `phase`: `session`, `assignment`, or `execution_or_comparison` |
 | `SKIP` | Profile exclusion; includes its `reason` |
 
-`assignment`, when available, lists `node`, `operator`, and `ep_name` entries. Overall status is `PASS` when no case
-failed; at least one case always runs, since skipping every selected case is an error.
+`assignment`, when available, lists `node`, `operator`, and `ep_name` entries. Overall status is `PASS` only with at
+least one passing case and no failures; skips alone cannot pass.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | No case failed |
-| `1` | A case failed |
-| `2` | CLI, setup, artifact or profile validation (including skips that cover every selected case), or report-writing error |
+| `0` | At least one case passed and none failed |
+| `1` | A case failed, or no case passed, including an all-skipped run |
+| `2` | CLI, setup, artifact validation, or report-writing error |
 
 For exit `2`, the runner prints a plain-text diagnostic to stdout and does not generate a structured error report.
 A valid report file is not guaranteed. Check the exit code before reading a report. A passing run establishes

@@ -123,11 +123,7 @@ TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   EXPECT_EQ(FakeEpCaseRunner({{"missing", "reason"}}).ValidateSkips(cases).message(),
             "Skip must name a selected case and reason");
   EXPECT_FALSE(FakeEpCaseRunner({{"a", ""}}).ValidateSkips(cases).ok());
-  EXPECT_EQ(FakeEpCaseRunner({{"a", "x"}, {"b", "y"}}).ValidateSkips(cases).message(),
-            "Skips cover every selected case; at least one case must run");
-  EXPECT_EQ(FakeEpCaseRunner().ValidateSkips({}).message(), "No cases selected");
   EXPECT_FALSE(FakeEpCaseRunner({{"missing", "reason"}}).RunAll(cases).ok());
-  EXPECT_FALSE(FakeEpCaseRunner({{"a", "x"}, {"b", "y"}}).RunAll(cases).ok());
 
   FakeEpCaseRunner runner({{"a", "not implemented"}});
   const auto report = runner.RunAll(cases);
@@ -137,9 +133,18 @@ TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   EXPECT_TRUE(report.value().ok());
   EXPECT_EQ(runner.settings.size(), 1U) << "a skipped case creates no session";
 
+  // Skipping every case and selecting no cases are valid; hosts decide what such a run means.
+  const auto all_skipped = FakeEpCaseRunner({{"a", "x"}, {"b", "y"}}).RunAll(cases);
+  ASSERT_TRUE(all_skipped.ok()) << all_skipped.status().message();
+  EXPECT_EQ(all_skipped.value().skipped, 2U);
+  EXPECT_EQ(all_skipped.value().passed, 0U);
+  const auto none = FakeEpCaseRunner().RunAll({});
+  ASSERT_TRUE(none.ok()) << none.status().message();
+  EXPECT_TRUE(none.value().results.empty());
+
   const auto json = ToJson(report.value());
   EXPECT_EQ(json.at("schema_version"), 1);
-  EXPECT_EQ(json.at("status"), "PASS");
+  EXPECT_FALSE(json.contains("status"));
   EXPECT_EQ(json.at("results").at(0).at("status"), "SKIP");
   EXPECT_EQ(json.at("results").at(0).at("reason"), "not implemented");
   EXPECT_EQ(json.at("results").at(1).at("assignment").at(0).at("operator"), "Identity");

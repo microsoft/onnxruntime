@@ -417,9 +417,12 @@ class RunnerTest(unittest.TestCase):
         self.profile["skips"] = {"unknown": "not a waiver"}
         self.assertIn("Skip must name", self.replay(2))
 
-    def test_all_skipped_rejected(self):
+    def test_all_skipped_is_not_green(self):
         self.profile["skips"] = {self.scalar_id: "test all-skipped disposition"}
-        self.assertIn("Skips cover every selected case", self.replay(2, self.scalar))
+        report = self.replay(1, self.scalar)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["passed"], 0)
+        self.assertEqual(report["results"][0]["status"], "SKIP")
 
     def test_missing_provider_rejected(self):
         self.profile.update(kind="builtin", ep_name="MissingExecutionProvider")
