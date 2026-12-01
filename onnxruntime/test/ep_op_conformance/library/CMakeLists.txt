@@ -35,7 +35,8 @@ if(EP_OP_CONFORMANCE_BUILD_TESTS)
     test/case_test.cc
     test/comparison_test.cc
     test/ep_case_runner_test.cc
-    test/profile_test.cc)
+    test/profile_test.cc
+    test/tensor_proto_test.cc)
   ep_op_conformance_configure(ep_op_conformance_unit_tests)
   # The tests also exercise internal headers.
   target_include_directories(ep_op_conformance_unit_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

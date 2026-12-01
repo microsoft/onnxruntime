@@ -122,6 +122,18 @@ TEST(EpCaseRunnerTest, FailuresReportTheirPhase) {
   EXPECT_EQ(result.outcome, Outcome::kFail);
 }
 
+TEST(EpCaseRunnerTest, EveryDatasetRuns) {
+  auto test_case = MakeCase("a");
+  test_case.datasets.push_back(test_case.datasets[0]);
+  FakeEpCaseRunner runner;
+  EXPECT_EQ(runner.Run(test_case).outcome, Outcome::kPass);
+
+  test_case.datasets[1].outputs[0].values = {1, 3};
+  const auto result = runner.Run(test_case);
+  EXPECT_EQ(result.outcome, Outcome::kFail);
+  EXPECT_EQ(result.reason, "Output mismatch at element 1");
+}
+
 TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   const std::vector<Case> cases{MakeCase("a"), MakeCase("b")};
   EXPECT_TRUE(FakeEpCaseRunner({{"a", "reason"}}).UnmatchedSkips(cases).empty());

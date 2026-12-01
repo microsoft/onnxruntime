@@ -139,6 +139,21 @@ TEST_F(CaseTest, RejectsInvalidManifests) {
   SaveManifest("a", manifest);
   EXPECT_EQ(LoadError("a"), "Required node absent from model: missing");
 
+  manifest["required_nodes"] = Json::array({"node1"});
+  manifest["schema_version"] = 2;
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Unsupported case version or empty ID");
+
+  manifest["schema_version"] = 1;
+  manifest["comparison"]["Y"]["atol"] = -1;
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Comparison tolerances must be finite and nonnegative");
+
+  manifest["comparison"]["Y"]["atol"] = 0;
+  manifest["datasets"] = Json::array();
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Case has no datasets");
+
   EXPECT_TRUE(WriteFile(root_ / "case-a" / "case.json", "{not json").ok());
   EXPECT_EQ(LoadError("a").rfind("Invalid JSON: ", 0), 0U);
 }
