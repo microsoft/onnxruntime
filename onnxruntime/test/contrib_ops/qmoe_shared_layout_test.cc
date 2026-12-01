@@ -1125,6 +1125,9 @@ TEST(QMoESharedLayoutTest, PrivateReadOnlyMappingIsReloadableOnlyWhileEveryPageM
 }
 
 TEST(QMoESharedLayoutTest, PromoteCleanPrivateMappingAndParallelChunkedLoadPreservesBankBytes) {
+#if defined(__s390x__)
+  GTEST_SKIP() << "Skipping test on s390x architecture: moe_offload::PromoteFileMappingToSharedReadOnly is not supported";
+#endif
   const long page_raw = sysconf(_SC_PAGESIZE);
   const size_t page_size = (page_raw > 0) ? static_cast<size_t>(page_raw) : 4096u;
   constexpr int64_t num_experts = 3;
@@ -1224,6 +1227,9 @@ TEST(QMoESharedLayoutTest, PromoteCleanPrivateMappingAndParallelChunkedLoadPrese
 }
 
 TEST(QMoESharedLayoutTest, ReadyFirstFusedColdExpertGroupCoversMixedHitsMissesDuplicatesAndFailures) {
+#if defined(__s390x__)
+  GTEST_SKIP() << "Skipping test on s390x architecture: moe_offload::PromoteFileMappingToSharedReadOnly is not supported";
+#endif
   struct TestPaddedAtomicInt {
     alignas(64) std::atomic<int> value{0};
   };
