@@ -1639,11 +1639,8 @@ block()
   endif()
 
   # The EP op conformance adapter (providers/ep_op_conformance_test.cc) runs the generated conformance cases on the
-  # built-in EPs using the shared conformance library.
+  # built-in EPs using the shared conformance library, which cmake/CMakeLists.txt adds.
   set(ep_op_conformance_dir ${TEST_SRC_DIR}/ep_op_conformance)
-  add_subdirectory(${ep_op_conformance_dir}/library ep_op_conformance_library)
-  onnxruntime_configure_target(ep_op_conformance_library)
-  set_target_properties(ep_op_conformance_library PROPERTIES FOLDER "ONNXRuntimeTest")
 
   list(APPEND onnxruntime_provider_test_srcs
     ${supporting_test_srcs}

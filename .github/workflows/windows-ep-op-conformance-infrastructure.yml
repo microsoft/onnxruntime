@@ -76,7 +76,7 @@ jobs:
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/ep-op-conformance-diagnostics" | Out-Null
           $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
           $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'
-          & $cmake -S onnxruntime/test/ep_op_conformance/runner -B "$build" `
+          & $cmake -S onnxruntime/test/ep_op_conformance -B "$build" `
             -G 'Visual Studio 17 2022' -A x64 *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/configure.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/configure.log" -Tail 80; exit 1 }
           & $cmake --build "$build" --config RelWithDebInfo `
@@ -89,7 +89,7 @@ jobs:
         run: |
           $root = "$env:RUNNER_TEMP/ep-op-conformance-inputs"
           $build = "$env:RUNNER_TEMP/ep-op-conformance-build"
-          $runner = "$build/RelWithDebInfo/ep_op_conformance_test_runner.exe"
+          $runner = "$build/runner/RelWithDebInfo/ep_op_conformance_test_runner.exe"
           $runtime = & python -I -c "import onnxruntime; from pathlib import Path; assert onnxruntime.__version__ == '1.24.4'; print(Path(onnxruntime.__file__).parent / 'capi' / 'onnxruntime.dll')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & python -B onnxruntime/test/ep_op_conformance/tools/test_runner.py `

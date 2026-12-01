@@ -87,7 +87,7 @@ Enable the runner in the normal ORT build:
 python tools/ci_build/build.py --config Release --build_dir build/Windows --build_shared_lib --update --build --parallel `
   --cmake_extra_defines onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON
 $OrtBuild = Join-Path $Repo 'build/Windows/Release'
-$Runner = Join-Path $OrtBuild 'ep_op_conformance/Release/ep_op_conformance_test_runner.exe'
+$Runner = Join-Path $OrtBuild 'ep_op_conformance/runner/Release/ep_op_conformance_test_runner.exe'
 $Runtime = Join-Path $OrtBuild 'Release/onnxruntime.dll'
 ```
 
@@ -226,11 +226,13 @@ A host derives from `EpCaseRunner` and implements its private `CreateSession(tes
 session for the case on the host's EP, applying the settings it is given. The runner owns everything else: skips,
 session settings, assignment checks, execution, and comparison. Each host decides which profiles and EPs it accepts.
 
-`library/CMakeLists.txt` defines the `ep_op_conformance_library` target for both builds; each including project
-supplies the ONNX and JSON dependency targets and its own compile settings. The library does not throw exceptions, so
-it also works in ORT builds with exceptions disabled, where it is compiled with those builds' settings. The standalone
-runner itself requires exceptions; it can still test a runtime built without them, since it calls ORT only through the
-C API.
+The conformance directory's `CMakeLists.txt` is one CMake project containing the library (`library/`) and the runner
+(`runner/`). Built on its own, it fetches its dependencies. ORT's build adds it once, whenever it builds
+`onnxruntime_provider_test` or the runner: ORT supplies the dependency targets and C++ standard, and applies its own
+compile settings to `ep_op_conformance_library`, which `onnxruntime_provider_test` links. The library does not throw
+exceptions, so it also works in ORT builds with exceptions disabled, where it is compiled with those builds' settings.
+The standalone runner itself requires exceptions; it can still test a runtime built without them, since it calls ORT
+only through the C API.
 
 ## Packaging cases and sources
 

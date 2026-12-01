@@ -2083,30 +2083,47 @@ if(onnxruntime_BUILD_UNIT_TESTS)
   include("${CMAKE_CURRENT_SOURCE_DIR}/onnxruntime_test_pch.cmake")
 endif()
 
-if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
-  if(EMSCRIPTEN)
-    message(FATAL_ERROR "The EP op conformance runner loads native runtime/provider libraries; "
-                        "Emscripten requires a separate WebAssembly host")
-  endif()
-  if(NOT onnxruntime_BUILD_SHARED_LIB)
-    message(FATAL_ERROR "The EP op conformance runner dynamically loads ORT and requires "
-                        "onnxruntime_BUILD_SHARED_LIB=ON; static runtime linkage is not supported by this runner")
-  endif()
-  if(onnxruntime_MINIMAL_BUILD)
-    message(FATAL_ERROR "The EP op conformance runner loads ONNX models; "
-                        "minimal runtimes without ONNX model loading are not supported")
-  endif()
-  if(onnxruntime_DISABLE_EXCEPTIONS)
-    message(FATAL_ERROR "The EP op conformance runner requires C++ exceptions; "
-                        "set onnxruntime_DISABLE_EXCEPTIONS=OFF")
-  endif()
-  if(CMAKE_CROSSCOMPILING OR ANDROID OR IOS)
-    message(FATAL_ERROR "EP op conformance main-build integration is not yet supported for "
-                        "cross-compilation, Android, or iOS")
+# The EP op conformance project. Its shared library is linked into onnxruntime_provider_test, and its standalone runner
+# is built when onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER is ON.
+if(TARGET onnxruntime_provider_test OR onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
+  if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
+    if(EMSCRIPTEN)
+      message(FATAL_ERROR "The EP op conformance runner loads native runtime/provider libraries; "
+                          "Emscripten requires a separate WebAssembly host")
+    endif()
+    if(NOT onnxruntime_BUILD_SHARED_LIB)
+      message(FATAL_ERROR "The EP op conformance runner dynamically loads ORT and requires "
+                          "onnxruntime_BUILD_SHARED_LIB=ON; static runtime linkage is not supported by this runner")
+    endif()
+    if(onnxruntime_MINIMAL_BUILD)
+      message(FATAL_ERROR "The EP op conformance runner loads ONNX models; "
+                          "minimal runtimes without ONNX model loading are not supported")
+    endif()
+    if(onnxruntime_DISABLE_EXCEPTIONS)
+      message(FATAL_ERROR "The EP op conformance runner requires C++ exceptions; "
+                          "set onnxruntime_DISABLE_EXCEPTIONS=OFF")
+    endif()
+    if(CMAKE_CROSSCOMPILING OR ANDROID OR IOS)
+      message(FATAL_ERROR "EP op conformance main-build integration is not yet supported for "
+                          "cross-compilation, Android, or iOS")
+    endif()
   endif()
 
-  add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance/runner" "ep_op_conformance")
-  add_dependencies(ep_op_conformance_test_runner onnxruntime)
+  set(EP_OP_CONFORMANCE_BUILD_RUNNER ${onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER})
+  # The infrastructure's own tests are built only alongside the runner, and need GoogleTest from the unit test build.
+  if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER AND onnxruntime_BUILD_UNIT_TESTS)
+    set(EP_OP_CONFORMANCE_BUILD_TESTS ON)
+  else()
+    set(EP_OP_CONFORMANCE_BUILD_TESTS OFF)
+  endif()
+  add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance" "ep_op_conformance")
+
+  # The library is compiled into onnxruntime_provider_test, so also hold it to ORT's compile settings.
+  onnxruntime_configure_target(ep_op_conformance_library)
+  set_target_properties(ep_op_conformance_library PROPERTIES FOLDER "ONNXRuntimeTest")
+  if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
+    add_dependencies(ep_op_conformance_test_runner onnxruntime)
+  endif()
 endif()
 
 # Include precompiled header configuration for providers

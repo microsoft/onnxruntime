@@ -19,6 +19,7 @@ def create(output, revision):
     try:
         output.mkdir(parents=True)
         shutil.copy2(ROOT / "docs/SOURCE_KIT.md", output / "README.md")
+        shutil.copy2(ROOT / "CMakeLists.txt", output / "CMakeLists.txt")
         shutil.copytree(ROOT / "runner", output / "runner")
         shutil.copytree(ROOT / "library", output / "library")
         for name in ("LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"):

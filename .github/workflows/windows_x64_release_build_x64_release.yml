@@ -122,7 +122,7 @@ jobs:
           Copy-Item "$generated" "$infrastructure/generated" -Recurse
           foreach ($destination in @("$cpu/bin", "$infrastructure/bin")) {
             Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" $destination
-            Copy-Item "$build/ep_op_conformance/RelWithDebInfo/ep_op_conformance_test_runner.exe" $destination
+            Copy-Item "$build/ep_op_conformance/runner/RelWithDebInfo/ep_op_conformance_test_runner.exe" $destination
           }
           Copy-Item "$build/RelWithDebInfo/example_plugin_ep.dll" "$infrastructure/bin"
 

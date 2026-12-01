@@ -2,9 +2,9 @@
 # Licensed under the MIT License.
 
 # The EP op conformance library, shared by the standalone runner (../runner) and ONNX Runtime's
-# onnxruntime_provider_test. The including project must provide the onnx_proto and nlohmann_json::nlohmann_json
-# targets, and applies its own compile settings to the target. Public headers are under
-# include/ort_ep_op_conformance; everything else in this directory is internal.
+# onnxruntime_provider_test.
+
+# Public headers are under include/ort_ep_op_conformance; everything else in this directory is internal.
 
 add_library(ep_op_conformance_library STATIC
   include/ort_ep_op_conformance/case.h
@@ -23,8 +23,22 @@ add_library(ep_op_conformance_library STATIC
   report.cc
   tensor_proto.cc
   tensor_proto.h)
-target_compile_features(ep_op_conformance_library PUBLIC cxx_std_20)
+ep_op_conformance_configure(ep_op_conformance_library)
+target_compile_features(ep_op_conformance_library PUBLIC cxx_std_${ep_op_conformance_cxx_standard})
 target_include_directories(ep_op_conformance_library
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ep_op_conformance_library PUBLIC onnx_proto nlohmann_json::nlohmann_json)
+
+if(EP_OP_CONFORMANCE_BUILD_TESTS)
+  add_executable(ep_op_conformance_unit_tests
+    test/case_test.cc
+    test/comparison_test.cc
+    test/ep_case_runner_test.cc
+    test/profile_test.cc)
+  ep_op_conformance_configure(ep_op_conformance_unit_tests)
+  # The tests also exercise internal headers.
+  target_include_directories(ep_op_conformance_unit_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(ep_op_conformance_unit_tests PRIVATE ep_op_conformance_library GTest::gtest_main)
+  add_test(NAME ep_op_conformance_unit_tests COMMAND ep_op_conformance_unit_tests)
+endif()

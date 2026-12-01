@@ -59,10 +59,10 @@ Studio 2022 C++ tools, CMake 3.28+, and Python 3.10+ available:
 
 ```powershell
 $Build = Join-Path $Work 'native'
-cmake -S "$Conformance/runner" -B "$Build" -G 'Visual Studio 17 2022' -A x64 `
+cmake -S "$Conformance" -B "$Build" -G 'Visual Studio 17 2022' -A x64 `
   -DEP_OP_CONFORMANCE_BUILD_TESTS=OFF
 cmake --build "$Build" --config Release --target ep_op_conformance_test_runner --parallel 4
-$Runner = Join-Path $Build 'Release/ep_op_conformance_test_runner.exe'
+$Runner = Join-Path $Build 'runner/Release/ep_op_conformance_test_runner.exe'
 ```
 
 Build dependencies, runtime API compatibility, and options for other native platforms are covered in the

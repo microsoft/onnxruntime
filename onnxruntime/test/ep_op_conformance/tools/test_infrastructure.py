@@ -467,14 +467,17 @@ class SourceKitTest(unittest.TestCase):
             )
             metadata = verify(output, "source-kit", "test-revision")
             self.assertEqual(metadata["minimum_runtime_api"], 24)
+            self.assertIn("CMakeLists.txt", metadata["files"])
             self.assertIn("runner/CMakeLists.txt", metadata["files"])
             self.assertIn("runner/main.cc", metadata["files"])
+            self.assertIn("library/CMakeLists.txt", metadata["files"])
             self.assertIn("library/ep_case_runner.cc", metadata["files"])
             self.assertIn("library/include/ort_ep_op_conformance/ep_case_runner.h", metadata["files"])
             self.assertIn("library/test/comparison_test.cc", metadata["files"])
             self.assertEqual(
                 {path.name for path in output.iterdir()},
                 {
+                    "CMakeLists.txt",
                     "runner",
                     "library",
                     "README.md",
@@ -489,7 +492,6 @@ class SourceKitTest(unittest.TestCase):
             headers = output / "runner/ort_1_24_4"
             self.assertEqual(len(list(headers.glob("*.h"))), 12)
             self.assertIn("#define ORT_API_VERSION 24", (headers / "onnxruntime_c_api.h").read_text(encoding="utf-8"))
-            self.assertFalse((output / "CMakeLists.txt").exists())
             self.assertFalse((output / "CONTRACT.md").exists())
             self.assertFalse((output / "include").exists())
             self.assertFalse(list(output.rglob("*.dll")))

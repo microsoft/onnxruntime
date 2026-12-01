@@ -427,6 +427,7 @@ work. The current source-kit layout is:
 
 ```text
 onnxruntime-ep-op-conformance-<ORT_VERSION>/
+  CMakeLists.txt
   runner/
     CMakeLists.txt
     main.cc
