@@ -424,7 +424,7 @@ cases from different commits. Authoring JSON and case manifests therefore need n
 reports cross kit versions, because EP implementers maintain profiles in their own repositories and external tools
 parse reports, so they keep `schema_version` and are the formats that need a compatibility policy.
 
-CI currently packages the runner source kit and the case archive separately; merging them into one kit is follow-up
+The runner source kit is packaged separately from the generated cases; bundling them into one kit is follow-up
 work. The current source-kit layout is:
 
 ```text
@@ -442,7 +442,6 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
     comparison.h, comparison.cc, json_util.h, json_util.cc, tensor_proto.h, tensor_proto.cc, onnx_proto.h
     test/
   README.md
-  artifact.json
   LICENSE
   ThirdPartyNotices.txt
   VERSION_NUMBER
@@ -458,19 +457,14 @@ at build time. A built runner requires only cases, a profile, a compatible nativ
 dependencies at execution. Offline dependency acquisition is not an initial requirement.
 
 Runner binaries are platform-specific; generated cases and contracts should be platform-neutral. Source availability
-does not establish portability on untested platforms. The initial source-kit CI target is Windows x64. Packages
-record their source commit, file-path inventories, and compatible runtime/API/operator requirements; the source
-commit identifies the runner/case pairing. Third-party dependency downloads retain their checksums;
-source/case/native packages do not use custom content hashes. API 24 is the runner minimum, not a promise
+does not establish portability on untested platforms. The initial source-kit CI target is Windows x64. Runner and
+cases are supported only as a same-commit pair; recording that commit in published packages is part of release
+publication work. Third-party dependency downloads retain their checksums. API 24 is the runner minimum, not a promise
 that a particular plugin built against newer headers works on ORT 1.24.
 
 Packaging in PR CI should exercise the eventual release-preparation path, but ephemeral CI artifacts are not published
 release kits. Release/nightly ownership, version policy, publication, and platform coverage remain separate follow-up
-work. `tools/package_cases.py` implements reusable creation and verification of versioned archives from existing
-generated case directories, preserving case/model/tensor bytes and recording the source commit,
-file paths, provenance, and model IR/opset requirements. It validates supported structure and dependency closure, not mathematical
-correctness or EP compatibility. CI reuses its archive mechanics for a separate, explicitly CI-only negative
-fixture archive; public canonical-case commands do not bypass validation. `tools/create_cases_from_json.py` supports
+work. `tools/create_cases_from_json.py` supports
 fresh output only, with no caching or incremental generation. Publish the complete shared case set for a commit;
 profiles declare reasoned provider exclusions. `tools/package_source_kit.py` creates the runner-only source kit. A
 release installation/publication interface is not implemented.

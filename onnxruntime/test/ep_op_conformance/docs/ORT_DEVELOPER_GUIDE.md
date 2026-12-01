@@ -234,28 +234,15 @@ exceptions, so it also works in ORT builds with exceptions disabled, where it is
 The standalone runner itself requires exceptions; it can still test a runtime built without them, since it calls ORT
 only through the C API.
 
-## Packaging cases and sources
-
-Case packaging preserves generated model/tensor bytes. It checks structure, path safety, dependency
-closure, identities, and model/tensor formats, not mathematical correctness or runtime/provider compatibility:
+## Packaging the source kit
 
 ```powershell
-$Revision = git rev-parse HEAD
-python "$Conformance/tools/package_cases.py" create --cases "$Cases" --output "$RunRoot/cases.zip" `
-  --version preview-1 --revision "$Revision" --license "$Repo/LICENSE" --notices "$Repo/ThirdPartyNotices.txt"
-python "$Conformance/tools/package_cases.py" verify --archive "$RunRoot/cases.zip" --revision "$Revision"
-python "$Conformance/tools/package_source_kit.py" --output "$RunRoot/source-kit" --revision "$Revision"
+python "$Conformance/tools/package_source_kit.py" --output "$RunRoot/source-kit"
 ```
 
-Extracted case archives contain `cases/`, notices, and a manifest identifying the source commit and file paths.
-Supply applicable notices for the inputs; `--provenance` optionally retains a producer JSON object. Model IR and per-domain opset requirements are
-recorded, not validated against the installed package's schema ceiling.
-
 Source kits contain only runner and EP op conformance library sources, bundled public headers, build files, build
-instructions, and notices. Cases,
-profiles, Python tools and requirements, repository tests, and CI scripts are not bundled. Case archives are separate
-deliverables identified by the same source commit; the source commit is recorded without per-file content hashes.
-Release publication and version policy are not implemented.
+instructions, and notices. Cases, profiles, Python tools and requirements, repository tests, and CI scripts are not
+bundled; generated cases are distributed separately. Release publication and version policy are not implemented.
 
 ## Checking the infrastructure
 
@@ -267,7 +254,6 @@ cmake --build "$OrtBuild" --config Release --target ep_op_conformance_unit_tests
 ctest --test-dir "$OrtBuild/ep_op_conformance" -C Release --output-on-failure -R '^ep_op_conformance_unit_tests$'
 ctest --test-dir "$OrtBuild" -C Release --output-on-failure -R '^onnxruntime_ep_op_conformance_export_test$'
 python -m unittest discover -s "$Conformance/tools" -p 'test_infrastructure.py'
-python -m unittest discover -s "$Conformance/tools" -p 'test_package_cases.py'
 python "$Conformance/tools/test_runner.py" --runner "$Runner" --runtime "$Runtime" -v
 ```
 

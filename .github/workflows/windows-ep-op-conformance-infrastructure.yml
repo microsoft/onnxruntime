@@ -56,8 +56,6 @@ jobs:
           $python = (Get-Command python.exe).Source
           & $python "$tools/test_infrastructure.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python "$tools/test_package_cases.py" -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python "$tools/test_runner.py" --runner "$root/bin/ep_op_conformance_test_runner.exe" `
             --runtime "$root/bin/onnxruntime.dll" --plugin-library "$root/bin/example_plugin_ep.dll"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

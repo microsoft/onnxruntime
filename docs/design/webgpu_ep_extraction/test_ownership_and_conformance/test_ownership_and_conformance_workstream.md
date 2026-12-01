@@ -35,8 +35,8 @@ See the [pilot README](../../../../onnxruntime/test/ep_op_conformance/README.md)
 | --- | --- |
 | EP op conformance suite | The portable operator cases together with their execution and result semantics |
 | EP op conformance kit | Planned versioned distribution bundling standalone runner source with the cases generated from the same commit, contracts, and provenance; optional prebuilt runners from that commit |
-| Runner source kit | Current CI package of runner source, bundled public ORT headers, build files and dependency declarations, notices, build instructions, and commit/path metadata; to be merged with the case archive into the kit |
-| Case archive | Current CI package of immutable platform-neutral generated cases and associated contract/provenance metadata; to be merged with the runner source kit into the kit |
+| Runner source kit | Package of runner and library source, bundled public ORT headers, build files and dependency declarations, notices, and build instructions; to be merged with the generated cases into the kit |
+| Generated cases | Immutable, platform-neutral case directories generated from the checked-in JSON definitions; to be merged with the runner source kit into the kit |
 | Provider profile | Target setup/options and explicit, reviewable case exclusions; no alternate goldens or pilot comparison overrides |
 | Migration target set | The generic C++ operator tests to migrate, including their variants and assertions and additions/changes during migration |
 | WebGPU generic parity | Migration of all WebGPU-applicable generic tests with equivalent execution/assertions in applicable WebGPU lanes |
@@ -317,7 +317,7 @@ of unrelated EP adoption or generic migration. EP-specific/browser continuity re
 ### 6. Broader migration and distribution
 
 Broader generic migration may proceed alongside WebGPU work and continues after its parity milestone. Merge the
-runner source kit and case archive into one kit per commit; runner and cases are supported only as a same-commit
+runner source kit and generated cases into one kit per commit; runner and cases are supported only as a same-commit
 pair. Use the validated packaging from package 2 as the release-preparation path for immutable kit previews and
 compatible release/nightly kits, with optional prebuilt runners. Kit publication does not depend on completed
 migration; publication and release ownership remain to be established.

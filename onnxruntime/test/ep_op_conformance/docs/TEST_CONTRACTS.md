@@ -103,8 +103,7 @@ case-ai.onnx.Mul.opset14.float32_scalar/
 | `source` | Nonempty provenance object. Generated cases record the definition file name as `definition` and, when present, the authoring `migrated_from` object |
 
 All manifest fields are required. Paths resolve from the case directory, must exist, and must remain inside that
-directory after symlink resolution. Absolute paths and `..` traversal are rejected. Distributable case archives
-also reject symlinks, extra files, and case-insensitive identity collisions.
+directory after symlink resolution. Absolute paths and `..` traversal are rejected.
 
 Tensor identity comes from the TensorProto name, not the filename or array position. Input and output names are
 unique within each dataset's respective array. Every dataset must include expected data for every graph output,

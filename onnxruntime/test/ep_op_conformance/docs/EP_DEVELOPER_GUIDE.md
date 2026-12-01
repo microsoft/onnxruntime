@@ -45,7 +45,7 @@ You need a native runner, prepared case artifacts, and an ORT runtime compatible
 architecture and make the plugin's runtime, driver, and library dependencies available.
 
 The examples below use Windows x64. Start in the source kit root, or in `onnxruntime/test/ep_op_conformance` in an ORT checkout.
-Choose a work directory outside the sources and replace the example runtime, plugin, and archive paths with yours.
+Choose a work directory outside the sources and replace the example runtime, plugin, and case paths with yours.
 
 ```powershell
 $Conformance = (Get-Location).Path
@@ -71,17 +71,16 @@ Python is not needed to execute prepared cases.
 
 ### Obtain case artifacts
 
-Use the complete shared case archive prepared by your test producer for the selected commit. Cases are distributed
-separately from the runner source kit; your provider profile specifies any skips. Extract the archive into a fresh directory:
+Use the complete set of generated cases for the selected commit, prepared by your test producer. Cases are
+distributed separately from the runner source kit; your provider profile specifies any skips. In an ORT checkout with
+Python, you can also generate them from the checked-in definitions:
 
 ```powershell
-$CaseArchive = 'C:/tests/cases.zip'
-$CaseRoot = Join-Path $Work 'suite'
-Expand-Archive -LiteralPath "$CaseArchive" -DestinationPath "$CaseRoot"
-$Cases = Join-Path $CaseRoot 'cases'
+$Cases = Join-Path $Work 'cases'
+python "$Conformance/tools/create_cases_from_json.py" --definitions "$Conformance/cases" --output "$Cases"
 ```
 
-If you already have runnable case directories, set `$Cases` to their parent instead. Keep the model, tensor, and
+Set `$Cases` to a directory containing case directories, or to a single case directory. Keep the model, tensor, and
 manifest files together; do not pass an authoring JSON file to the runner.
 
 ### Configure your plugin

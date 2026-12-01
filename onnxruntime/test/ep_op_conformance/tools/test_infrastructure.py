@@ -17,7 +17,6 @@ from create_cases_from_json import (
     validate_fields,
 )
 from onnx import numpy_helper
-from package_cases import verify
 from package_source_kit import create as create_source_kit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -452,28 +451,20 @@ class SourceKitTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "source-kit"
             subprocess.run(
-                [
-                    sys.executable,
-                    "-B",
-                    str(ROOT / "tools/package_source_kit.py"),
-                    "--output",
-                    str(output),
-                    "--revision",
-                    "test-revision",
-                ],
+                [sys.executable, "-B", str(ROOT / "tools/package_source_kit.py"), "--output", str(output)],
                 capture_output=True,
                 text=True,
                 check=True,
             )
-            metadata = verify(output, "source-kit", "test-revision")
-            self.assertEqual(metadata["minimum_runtime_api"], 24)
-            self.assertIn("CMakeLists.txt", metadata["files"])
-            self.assertIn("runner/CMakeLists.txt", metadata["files"])
-            self.assertIn("runner/main.cc", metadata["files"])
-            self.assertIn("library/CMakeLists.txt", metadata["files"])
-            self.assertIn("library/ep_case_runner.cc", metadata["files"])
-            self.assertIn("library/include/ort_ep_op_conformance/ep_case_runner.h", metadata["files"])
-            self.assertIn("library/test/comparison_test.cc", metadata["files"])
+            for relative in (
+                "runner/CMakeLists.txt",
+                "runner/main.cc",
+                "library/CMakeLists.txt",
+                "library/ep_case_runner.cc",
+                "library/include/ort_ep_op_conformance/ep_case_runner.h",
+                "library/test/comparison_test.cc",
+            ):
+                self.assertTrue((output / relative).is_file(), relative)
             self.assertEqual(
                 {path.name for path in output.iterdir()},
                 {
@@ -484,7 +475,6 @@ class SourceKitTest(unittest.TestCase):
                     "LICENSE",
                     "ThirdPartyNotices.txt",
                     "VERSION_NUMBER",
-                    "artifact.json",
                 },
             )
             self.assertFalse(list(output.rglob("test_*.py")))
@@ -503,8 +493,8 @@ class SourceKitTest(unittest.TestCase):
             output.mkdir()
             sentinel = output / "keep.txt"
             sentinel.write_text("existing output")
-            with self.assertRaisesRegex(ValueError, "immutable"):
-                create_source_kit(output, "test-revision")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                create_source_kit(output)
             self.assertEqual(list(output.iterdir()), [sentinel])
             self.assertEqual(sentinel.read_text(), "existing output")
 

@@ -28,7 +28,7 @@ Out of scope:
 - Migrating tests, other than the pilot cases (see R5). Pilot cases are validated first with their C++ tests
   retained, then migrated once every lane where those C++ tests run executes the corpus blocking.
 - EPs with no runtime test lane, which may adopt conformance later.
-- Release publication of source kits or case archives.
+- Release publication of source kits or generated cases.
 
 ## Conformance hosts
 
@@ -194,4 +194,3 @@ results on every applicable lane. Format or runner extensions needed by a family
   excluding them means deleting migrated C++ tests reduces their coverage. Both EPs also exist as plugin EPs, which
   could adopt the corpus instead; if so, record the reduction as an approved R0 decision.
 - Where EP-specific tolerances live.
-- Whether `package_cases.py` is needed before release publication.
