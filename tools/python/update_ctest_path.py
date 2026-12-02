@@ -17,10 +17,11 @@ from pathlib import Path
 def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path):
     """
     Finds and replaces hardcoded source and build directory paths in a
-    CTestTestfile.cmake file by processing it line-by-line.
+    top-level CTestTestfile.cmake file and in the CTestTestfile.cmake files of
+    its subdirectories, processing each file line-by-line.
 
     Args:
-        file_path: The path to the CTestTestfile.cmake file.
+        file_path: The path to the top-level CTestTestfile.cmake file.
         new_repo_dir: The path to the new repository root directory.
         new_build_dir: The path to the new build directory.
     """
@@ -70,17 +71,31 @@ def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path)
     build_bwd_re = re.compile(re.escape(old_build_dir.replace("/", "\\\\")))
     src_fwd_re = re.compile(re.escape(old_src_dir))
     src_bwd_re = re.compile(re.escape(old_src_dir.replace("/", "\\\\")))
+    replacements = [
+        # It's safer to replace the longer, more specific build path first.
+        (build_fwd_re, new_build_posix),
+        (build_bwd_re, new_build_posix),
+        (src_fwd_re, new_src_posix),
+        (src_bwd_re, new_src_posix),
+    ]
 
+    # Tests added in subdirectories (e.g., by add_subdirectory()) are listed in those subdirectories' files, which also
+    # contain the old paths.
+    _replace_paths(file_path, replacements)
+    for subdirectory_file_path in sorted(file_path.parent.rglob(file_path.name)):
+        if subdirectory_file_path != file_path:
+            _replace_paths(subdirectory_file_path, replacements)
+
+
+def _replace_paths(file_path: Path, replacements: list[tuple[re.Pattern, str]]):
     # --- Step 3: Process file line-by-line and write to a temp file ---
     temp_file_path = file_path.with_suffix(f"{file_path.suffix}.tmp")
     try:
         with file_path.open("r", encoding="utf-8") as infile, temp_file_path.open("w", encoding="utf-8") as outfile:
             for input_line in infile:
-                # It's safer to replace the longer, more specific build path first.
-                line = build_fwd_re.sub(new_build_posix, input_line)
-                line = build_bwd_re.sub(new_build_posix, line)
-                line = src_fwd_re.sub(new_src_posix, line)
-                line = src_bwd_re.sub(new_src_posix, line)
+                line = input_line
+                for pattern, replacement in replacements:
+                    line = pattern.sub(replacement, line)
                 outfile.write(line)
     except OSError as e:
         print(f"Error during file processing: {e}", file=sys.stderr)
