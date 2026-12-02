@@ -1,8 +1,9 @@
 # EP Op Conformance Migration Readiness Plan
 
 Status: Proposed. Beyond the existing Windows x64 CPU integration, R5's exporter-to-JSON tooling and pilot cases, R1's
-EP op conformance library, and R2's built-in EP adapter are implemented. R3 has started with the Windows WebGPU plugin
-lane, which generates the cases, runs them on the plugin through the runner, and runs them on CPU through the adapter.
+EP op conformance library, and R2's built-in EP adapter are implemented. R3 has started: the Windows x64 release lane
+runs the cases on CPU through the adapter, and the Windows WebGPU plugin lane runs them on the plugin through the
+runner and on CPU through the adapter.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
 [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI semantics.
@@ -151,6 +152,12 @@ profile; they also build the shared ORT runtime that the runner loads, and set
 Built-in profiles currently reach the test binary through ORT's general test-data copy, which merges rather than
 replaces. Before adding the first built-in profile, make the profiles directory a replaced copy that the provider test
 depends on, so that an edited or deleted profile cannot leave stale skips in effect.
+
+`onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` is OFF by default, because it makes Python with onnx and numpy a
+configuration requirement, and lanes enable it explicitly. Deleting migrated C++ tests requires the cases in every lane
+that ran them, so make it ON by default once built-in profiles can declare skips: add onnx and numpy to the CI
+requirements that lack them (at least the Android, iOS, and Wasm workflows, and packaging pipelines that configure unit
+tests), and fix the lanes that fail.
 
 1. CPU in all lanes and variants, including Android, iOS, and Wasm under Node.
 2. CUDA, DirectML, WebGPU, XNNPACK, CoreML, and NNAPI built-in lanes.

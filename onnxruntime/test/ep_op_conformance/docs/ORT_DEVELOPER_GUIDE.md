@@ -270,7 +270,8 @@ library and the runner's argument handling, not provider conformance; run the in
 
 ## CI integration
 
-[Windows source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner,
+[Windows source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) generates the cases,
+which its `onnxruntime_provider_test` run executes on CPU through the adapter. It also builds the runner,
 packages a kit from the build, and hands the runner, runtime, example plugin, and kit to the
 [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml). That workflow runs
 the generator and kit packaging tests and the runner integration tests against the main build's runtime and example
