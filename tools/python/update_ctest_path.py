@@ -80,11 +80,22 @@ def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path)
     ]
 
     # Tests added in subdirectories (e.g., by add_subdirectory()) are listed in those subdirectories' files, which also
-    # contain the old paths.
+    # contain the old paths. The top-level file, from which the old paths are read, is rewritten last so that a failed
+    # run can be retried.
+    for subdirectory_file_path in _find_subdirectory_files(file_path):
+        _replace_paths(subdirectory_file_path, replacements)
     _replace_paths(file_path, replacements)
-    for subdirectory_file_path in sorted(file_path.parent.rglob(file_path.name)):
-        if subdirectory_file_path != file_path:
-            _replace_paths(subdirectory_file_path, replacements)
+
+
+def _find_subdirectory_files(file_path: Path) -> list[Path]:
+    def raise_error(error: OSError):
+        raise error
+
+    found = []
+    for directory, _, file_names in os.walk(file_path.parent, onerror=raise_error):
+        if file_path.name in file_names and Path(directory) != file_path.parent:
+            found.append(Path(directory) / file_path.name)
+    return sorted(found)
 
 
 def _replace_paths(file_path: Path, replacements: list[tuple[re.Pattern, str]]):
