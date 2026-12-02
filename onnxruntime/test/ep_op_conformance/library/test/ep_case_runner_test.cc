@@ -14,10 +14,10 @@ namespace ort_ep_op_conformance {
 namespace {
 
 struct Behavior {
-  Status create;
+  Status create{};
   std::vector<Assignment> assignments{{"node1", "TestEP", "Identity"}};
   std::vector<float> output{1, 2};
-  Status run;
+  Status run{};
 };
 
 class FakeCaseSession : public CaseSession {
