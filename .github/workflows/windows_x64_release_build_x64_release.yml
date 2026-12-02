@@ -119,7 +119,6 @@ jobs:
           $generated = "$env:RUNNER_TEMP/ep-op-conformance-generated"
           Copy-Item "$generated" "$cpu/cases" -Recurse
           Copy-Item onnxruntime/test/ep_op_conformance/examples/cpu.json "$cpu/profile.json"
-          Copy-Item "$generated" "$infrastructure/generated" -Recurse
           foreach ($destination in @("$cpu/bin", "$infrastructure/bin")) {
             Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" $destination
             Copy-Item "$build/ep_op_conformance/runner/RelWithDebInfo/ep_op_conformance_test_runner.exe" $destination

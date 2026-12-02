@@ -277,9 +277,10 @@ executes a prepared bundle without a checkout or Python. Callers supply an immut
 `ep-name` matching the profile, and `runs-on` labels for a compatible Windows host with the required devices/drivers.
 
 The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)
-runs the generator and source-kit tests, builds the runner and unit tests as a standalone project, and runs the
-runner integration tests against the main build's runtime and example plugin, and against ORT 1.24.4, the oldest
-supported runtime. It does not run the C++ exporter; exporter unit tests run with the main build's tests.
+runs the generator and source-kit tests, builds the packaged source kit outside the checkout and runs its unit tests,
+and runs the runner integration tests against the main build's runtime and example plugin, and, with the packaged
+runner, against ORT 1.24.4, the oldest supported runtime. It does not run the C++ exporter; exporter unit tests run with
+the main build's tests.
 Negative scenarios belong in infrastructure fixtures, not the shared case corpus. Keep diagnostics as CI artifacts.
 Provider execution and infrastructure validation have separate check results.
 

@@ -624,31 +624,24 @@ weakening compatibility declarations. This integration smoke proves harness beha
 
 ### Current CI implementation
 
-[Windows CPU source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) enables the main-build
-subproject and publishes separate build handoffs for two independent reusable workflows. The
+[Windows CPU source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner in
+its main build, generates the canonical cases, and hands off two bundles to independent reusable workflows. The
 [generic provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml), called with
-`ep-name: CPUExecutionProvider`, receives the main-build runner/runtime,
-the complete canonical case set, CPU profile, and source commit. It runs the native executable directly, without checkout,
-Python setup, the example plugin, or infrastructure tests, and retains its report even on failure.
-Other Windows EP callers reuse the same bundle layout with a target-specific profile and compatible native libraries.
-Inputs supply the expected `ep-name` for job/report naming and runner labels; successful execution must report that
-exact profile EP name. Callers provide required hardware/drivers/dependencies.
-The profile, not the display label, selects the EP. This does not add provider adapters or non-Windows host support.
+`ep-name: CPUExecutionProvider`, receives the main-build runner and runtime, the generated cases, and the CPU profile.
+It runs the native executable directly, without a checkout, Python, the example plugin, or infrastructure tests, and
+retains its report even on failure. Other Windows EP callers can reuse the same bundle layout with a target-specific
+profile and compatible native libraries. Callers supply the expected `ep-name`, which the report's profile EP name must
+match, and runner labels for hosts with the required hardware, drivers, and dependencies. The profile, not the display
+label, selects the EP. This does not add provider adapters or non-Windows host support.
 
 The [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) checks out the same
-revision, tests generation, packaging, and replay using relocated main-build binaries, and publishes exact
-positives, derived scenarios/profiles, runner source with vendored public headers, and matching runtime/plugin fixtures. Source/case/fixture
-manifests independently record source commits, versions, API, and path inventories. Its preparation job uses scripts
-from a same-commit checkout, verifies agreement, builds packaged sources outside the checkout against the vendored
-ORT 1.24.4 headers and hash-pinned public dependencies,
-and validates the native comparator. It stages bundles for a fresh execution job without source/build directories or
-Python setup. PATH is restricted to System32. Matching-runtime plugin scenarios enforce two mandatory
-Mul passes, comparison failure, unskipped Add session failure with fallback prohibited, reasoned skips, and intended
-library/device/profile/artifact/skip errors. A separate bundle runs nine CPU checks on ORT 1.24.4; the current plugin
-never runs against that older runtime. Package provenance is retained with native reports; configure,
-build, and test logs are uploaded even on failure. No remote workflow result is claimed. The Windows host supplies
-PowerShell and the MSVC redistributable. CPU conformance and infrastructure validation depend only on the common ORT
-build, not on each other's test results. Branch-protection owners must review their separate check names.
+revision and receives the main build's runner, runtime, and example plugin. It runs the generator and source-kit tests,
+and the runner integration tests against that runtime and plugin. It then packages the source kit, builds it outside
+the checkout against the vendored ORT 1.24.4 headers and hash-pinned public dependencies, runs the kit's unit tests,
+and runs the integration tests with the packaged runner against ORT 1.24.4, the oldest supported runtime; the example
+plugin is not run against that runtime. Configure, build, and test logs are uploaded even on failure. CPU conformance
+and infrastructure validation depend only on the common ORT build, not on each other's results. Branch-protection
+owners must review their separate check names.
 
 This proves bounded infrastructure, not release publication or WebGPU parity. The
 [workstream](test_ownership_and_conformance_workstream.md#work-packages) owns deliverables, workflow changes,

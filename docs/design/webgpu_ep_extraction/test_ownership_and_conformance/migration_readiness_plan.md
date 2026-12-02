@@ -144,6 +144,10 @@ before configuring, set `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`, 
 separate jobs, carry `testdata/ep_op_conformance/cases` to the test job. Plugin lanes add a runner step with a plugin
 profile.
 
+Built-in profiles currently reach the test binary through ORT's general test-data copy, which merges rather than
+replaces. Before adding the first built-in profile, make the profiles directory a replaced copy that the provider test
+depends on, so that an edited or deleted profile cannot leave stale skips in effect.
+
 1. CPU in all lanes and variants, including Android, iOS, and Wasm under Node.
 2. CUDA, DirectML, WebGPU, XNNPACK, CoreML, and NNAPI built-in lanes.
 3. Plugin lanes (CUDA and WebGPU plugins) through the runner; then retire `onnxruntime_provider_test`'s dynamic plugin
