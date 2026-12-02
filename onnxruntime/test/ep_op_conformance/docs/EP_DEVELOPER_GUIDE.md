@@ -82,22 +82,21 @@ together.
 
 ### Configure your plugin
 
-A target profile such as `C:/ep/profile.json` identifies your library and the EP it exposes:
+A target profile such as `C:/ep/profile.json` identifies the EP your library exposes and how to select it:
 
 ```json
 {
   "schema_version": 1,
   "kind": "plugin",
   "ep_name": "YourExecutionProvider",
-  "library": "./myprovider.dll",
   "registration_name": "ep_op_conformance_plugin",
   "device_index": 0,
   "options": {}
 }
 ```
 
-`library` is relative to the profile file unless absolute. In this example, the library is `C:/ep/myprovider.dll`.
-`registration_name` identifies the library registration; `ep_name` must match the name reported by the devices that
+A profile contains nothing specific to a platform or machine, so one profile can be used everywhere; the library
+itself is given to the runner with `--ep-library`. `registration_name` identifies the library registration; `ep_name` must match the name reported by the devices that
 your library exposes. `device_index` selects within the newly registered matching devices, defaulting to zero.
 `options` contains provider-specific string keys and values. Missing libraries, providers, or devices fail the run
 rather than substituting CPU. See the [profile contract](TEST_CONTRACTS.md#target-profiles) for all fields.
@@ -106,10 +105,12 @@ rather than substituting CPU. See the [profile contract](TEST_CONTRACTS.md#targe
 
 ```powershell
 $Runtime = 'C:/ort/onnxruntime.dll'
+$EpLibrary = 'C:/ep/myprovider.dll'
 $Profile = 'C:/ep/profile.json'
 $Reports = Join-Path $Work 'reports'
 New-Item -ItemType Directory -Force "$Reports" | Out-Null
-& $Runner --runtime "$Runtime" --profile "$Profile" --cases "$Cases" --report "$Reports/plugin.json"
+& $Runner --runtime "$Runtime" --ep-library "$EpLibrary" --profile "$Profile" --cases "$Cases" `
+  --report "$Reports/plugin.json"
 if ($LASTEXITCODE -ne 0) { throw 'Conformance run failed; inspect stderr and any report produced' }
 ```
 

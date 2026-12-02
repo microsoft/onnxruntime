@@ -188,7 +188,7 @@ Result<std::unique_ptr<CaseSession>> CreateOrtSession(Ort::Env& env, const Case&
 // A plugin EP, loaded from the profile's library.
 class PluginEpCaseRunner : public EpCaseRunner {
  public:
-  PluginEpCaseRunner(Ort::Env& env, const Profile& profile)
+  PluginEpCaseRunner(Ort::Env& env, const Profile& profile, const fs::path& library)
       : EpCaseRunner(profile.ep_name, profile.skips),
         env_(env),
         options_(profile.options.begin(), profile.options.end()) {
@@ -198,7 +198,7 @@ class PluginEpCaseRunner : public EpCaseRunner {
       existing_devices.insert(device);
     }
 
-    env.RegisterExecutionProviderLibrary(plugin.registration_name.c_str(), fs::absolute(plugin.path).c_str());
+    env.RegisterExecutionProviderLibrary(plugin.registration_name.c_str(), fs::absolute(library).c_str());
     std::vector<Ort::ConstEpDevice> matching;
     for (const auto& device : env.GetEpDevices()) {
       if (!existing_devices.count(device) && profile.ep_name == device.EpName()) {
@@ -246,7 +246,7 @@ int Main(int argc, char** argv) {
   if (!profile.value().plugin) {
     throw std::runtime_error("The runner tests plugin EPs; built-in EPs are tested by ONNX Runtime's own tests");
   }
-  PluginEpCaseRunner runner(env, profile.value());
+  PluginEpCaseRunner runner(env, profile.value(), arguments.ep_library);
 
   auto cases = LoadCases(arguments.cases);
   ThrowIfError(cases);

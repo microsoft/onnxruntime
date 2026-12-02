@@ -147,11 +147,11 @@ Plugin profiles require these additional fields; built-in profiles cannot contai
 
 | Field | Contract |
 | --- | --- |
-| `library` | Plugin library path; relative to the profile directory unless absolute |
 | `registration_name` | Library registration name passed to ORT; distinct from the provider's reported name |
 | `device_index` | Optional nonnegative integer, default `0` |
 
-The runner registers the library and selects only newly exposed devices whose reported EP name matches `ep_name`.
+Profiles contain nothing specific to a platform or machine. The plugin library's location is given to the runner
+with `--ep-library` instead. The runner registers the library and selects only newly exposed devices whose reported EP name matches `ep_name`.
 `device_index` indexes that matching list. An unavailable library, provider, or requested device fails the run;
 the runner does not substitute a preexisting provider or turn the selection into skips.
 
@@ -207,10 +207,10 @@ positive `FLT_MAX` versus infinity is not retained; review that difference when 
 ## CLI and Results
 
 ```text
-ep_op_conformance_test_runner --runtime PATH --profile PATH --cases PATH [--report PATH]
+ep_op_conformance_test_runner --runtime PATH --ep-library PATH --profile PATH --cases PATH [--report PATH]
 ```
 
-`--runtime`, `--profile`, and `--cases` are required and `--report` is optional; each may be given once, in any order.
+`--runtime`, `--ep-library`, `--profile`, and `--cases` are required and `--report` is optional; each may be given once, in any order.
 `--help` (or `-h`) prints usage, the options, and the exit codes. Invalid arguments are reported with the usage line
 and exit code `2`.
 

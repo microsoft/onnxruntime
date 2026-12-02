@@ -14,7 +14,8 @@
 namespace ort_ep_op_conformance {
 
 inline constexpr const char* kUsage =
-    "Usage: ep_op_conformance_test_runner --runtime PATH --profile PATH --cases PATH [--report PATH]";
+    "Usage: ep_op_conformance_test_runner --runtime PATH --ep-library PATH --profile PATH --cases PATH "
+    "[--report PATH]";
 
 // An invalid command line.
 class UsageError : public std::runtime_error {
@@ -25,6 +26,7 @@ class UsageError : public std::runtime_error {
 struct Arguments {
   bool help{};
   std::filesystem::path runtime;
+  std::filesystem::path ep_library;
   std::filesystem::path profile;
   std::filesystem::path cases;
   std::optional<std::filesystem::path> report;

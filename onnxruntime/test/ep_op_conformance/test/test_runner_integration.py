@@ -73,17 +73,17 @@ class RunnerIntegrationTest(unittest.TestCase):
             "kind": "plugin",
             "ep_name": PLUGIN_EP_NAME,
             "registration_name": PLUGIN_EP_NAME,
-            "library": str(SETTINGS.plugin_library),
             **changes,
         }
 
-    def run_runner(self, cases, profile, expected_code, report=True):
+    def run_runner(self, cases, profile, expected_code, report=True, ep_library=None):
         """Runs the runner and returns its completed process and, if one was written, the report."""
         profile_path = self.root / "profile.json"
         profile_path.write_text(json.dumps(profile), encoding="utf-8")
         report_path = self.root / "report.json"
         report_path.unlink(missing_ok=True)
-        command = [str(SETTINGS.runner), "--runtime", str(SETTINGS.runtime), "--profile", str(profile_path)]
+        command = [str(SETTINGS.runner), "--runtime", str(SETTINGS.runtime)]
+        command += ["--ep-library", str(ep_library or SETTINGS.plugin_library), "--profile", str(profile_path)]
         command += ["--cases", str(cases)]
         if report:
             command += ["--report", str(report_path)]
@@ -119,9 +119,9 @@ class RunnerIntegrationTest(unittest.TestCase):
         self.assertEqual(report["status"], "FAIL")
         self.assertEqual(report["results"][0]["status"], "SKIP")
 
-    def test_library_path_in_profile_is_utf8(self):
+    def test_ep_library_in_non_ascii_directory(self):
         library = Path(shutil.copy2(SETTINGS.plugin_library, self.root))
-        _, report = self.run_runner(self.cases(mul_case()), self.profile(library=str(library)), 0)
+        _, report = self.run_runner(self.cases(mul_case()), self.profile(), 0, ep_library=library)
         self.assertEqual(report["passed"], 1)
 
     def test_setup_errors(self):

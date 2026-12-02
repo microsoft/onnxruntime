@@ -26,8 +26,10 @@ std::string HelpText(uint32_t ort_api_version) {
          "                   libonnxruntime.so). It must support ORT API version " +
          api_version +
          " or later.\n"
-         "  --profile PATH   Plugin EP profile (JSON) naming the EP, its library, provider options, and cases to\n"
-         "                   skip.\n"
+         "  --ep-library PATH\n"
+         "                   The plugin EP library to test (for example my_ep.dll or libmy_ep.so).\n"
+         "  --profile PATH   Plugin EP profile (JSON) naming the EP, how to select it, provider options, and cases\n"
+         "                   to skip.\n"
          "  --cases PATH     A generated case directory, or a directory containing case directories.\n"
          "  --report PATH    Write the JSON report to PATH. Without it, the report is written to stdout.\n"
          "  -h, --help       Show this help and exit.\n"
@@ -38,9 +40,10 @@ std::string HelpText(uint32_t ort_api_version) {
          "  2  Invalid arguments, profile, or cases, or another setup error. No report is written.\n"
          "\n"
          "Examples:\n"
-         "  ep_op_conformance_test_runner --runtime onnxruntime.dll --profile my_ep.json --cases cases\n"
-         "  ep_op_conformance_test_runner --runtime onnxruntime.dll --profile my_ep.json --cases cases \\\n"
-         "      --report report.json\n"
+         "  ep_op_conformance_test_runner --runtime onnxruntime.dll --ep-library my_ep.dll --profile my_ep.json \\\n"
+         "      --cases cases\n"
+         "  ep_op_conformance_test_runner --runtime onnxruntime.dll --ep-library my_ep.dll --profile my_ep.json \\\n"
+         "      --cases cases --report report.json\n"
          "\n"
          "Profile and case formats: onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md in the ONNX Runtime\n"
          "repository.\n";
@@ -59,7 +62,8 @@ Arguments ParseArguments(int argc, char** argv) {
   std::map<std::string, fs::path> values;
   for (int index = 1; index < argc; ++index) {
     const std::string option(argv[index]);
-    if (option != "--runtime" && option != "--profile" && option != "--cases" && option != "--report") {
+    if (option != "--runtime" && option != "--ep-library" && option != "--profile" && option != "--cases" &&
+        option != "--report") {
       throw UsageError("Unknown argument: " + option);
     }
     if (index + 1 >= argc) {
@@ -69,12 +73,13 @@ Arguments ParseArguments(int argc, char** argv) {
       throw UsageError("Duplicate argument: " + option);
     }
   }
-  for (const char* required : {"--runtime", "--profile", "--cases"}) {
+  for (const char* required : {"--runtime", "--ep-library", "--profile", "--cases"}) {
     if (!values.count(required)) {
       throw UsageError(std::string("Missing required argument: ") + required);
     }
   }
   arguments.runtime = values.at("--runtime");
+  arguments.ep_library = values.at("--ep-library");
   arguments.profile = values.at("--profile");
   arguments.cases = values.at("--cases");
   if (const auto report = values.find("--report"); report != values.end()) {

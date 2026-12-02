@@ -397,11 +397,12 @@ values, or validators. It must not become a second `GetCapability()` implementat
 | `ep_name` | Required canonical full EP name for selection and assignment; the only provider identity field |
 | `options` | Optional string-to-string EP options map, default empty; built-in profiles accept no options |
 | `skips` | Optional exact case-ID to nonempty reason map, default empty; IDs naming no selected case are reported as `unmatched_skips`; include a tracking issue where practical |
-| `library` | Plugin-only required library path; relative to the profile directory unless absolute |
 | `registration_name` | Plugin-only required library registration name, distinct from the EP's canonical identity |
 | `device_index` | Plugin-only nonnegative integer, default zero, indexing devices matching `ep_name` |
 
-`provider_name` is not a supported field. Built-in profiles cannot contain plugin fields. The runner accepts only
+`provider_name` is not a supported field. Built-in profiles cannot contain plugin fields. Profiles contain nothing
+specific to a platform or machine, so one profile serves an EP on every platform: the plugin library's location, which
+differs by platform and installation, is a runner argument (`--ep-library`), like the runtime's. The runner accepts only
 plugin profiles. Built-in EPs, including CPU, are tested by the adapter in ORT's own test build, which uses
 `OpTester`'s provider factories and reads built-in profiles only for their per-EP skip lists with reasons. Non-CPU
 built-in execution is not yet established.
@@ -480,20 +481,21 @@ An external EP should test against at least:
 
 ## Dynamic plugin usage
 
-A plugin profile supplies the library, registration name, canonical EP name, device index, options, and skips.
-The pilot CLI is:
+A plugin profile supplies the registration name, canonical EP name, device index, options, and skips; the runner's
+arguments supply the runtime and plugin library. The pilot CLI is:
 
 ```powershell
 ep_op_conformance_test_runner `
   --runtime .\runtime\onnxruntime.dll `
+  --ep-library .\provider\my_ep.dll `
   --profile .\provider-profile.json `
   --cases .\cases `
   --report .\results.json
 ```
 
-The registration name is chosen by the caller; the EP name must match the factory's reported identity. Plugin library
-paths are resolved relative to the profile when not absolute. This illustrates the implemented interface, not a claim
-of successful WebGPU plugin execution. The README includes a plugin-profile template.
+The registration name is chosen by the caller; the EP name must match the factory's reported identity. This
+illustrates the implemented interface, not a claim
+of successful WebGPU plugin execution. The EP developer guide includes a plugin-profile template.
 
 ## Deferred hosts
 

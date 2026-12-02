@@ -31,10 +31,10 @@ Result<std::map<std::string, std::string>> StringMap(const Json& value, const st
 
 }  // namespace
 
-Result<Profile> ParseProfile(const Json& json, const fs::path& base_directory) {
+Result<Profile> ParseProfile(const Json& json) {
   const std::set<std::string> common{"schema_version", "kind", "ep_name", "options", "skips"};
   std::set<std::string> all = common;
-  all.insert({"library", "registration_name", "device_index"});
+  all.insert({"registration_name", "device_index"});
   EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(json, all));
 
   const auto* version = Field(json, "schema_version");
@@ -78,17 +78,12 @@ Result<Profile> ParseProfile(const Json& json, const fs::path& base_directory) {
     return Status::Error("Unknown target kind");
   }
 
-  const auto* library = Field(json, "library");
   const auto* registration_name = Field(json, "registration_name");
-  if (!library || !library->is_string() || library->get_ref<const std::string&>().empty() || !registration_name ||
-      !registration_name->is_string() || registration_name->get_ref<const std::string&>().empty()) {
-    return Status::Error("Plugin profiles require a library and registration_name");
+  if (!registration_name || !registration_name->is_string() ||
+      registration_name->get_ref<const std::string&>().empty()) {
+    return Status::Error("Plugin profiles require a registration_name");
   }
-  PluginLibrary plugin;
-  plugin.path = PathFromUtf8(library->get_ref<const std::string&>());
-  if (plugin.path.is_relative()) {
-    plugin.path = base_directory / plugin.path;
-  }
+  PluginEp plugin;
   plugin.registration_name = registration_name->get<std::string>();
   if (const auto* device_index = Field(json, "device_index")) {
     if (!device_index->is_number_integer() || device_index->get<int64_t>() < 0) {
@@ -109,7 +104,7 @@ Result<Profile> LoadProfile(const fs::path& path) {
   if (!parsed.ok()) {
     return parsed.status();
   }
-  auto profile = ParseProfile(parsed.value(), path.parent_path());
+  auto profile = ParseProfile(parsed.value());
   if (!profile.ok()) {
     return Status::Error(PathToUtf8(path) + ": " + profile.status().message());
   }
