@@ -574,6 +574,14 @@ sources and public API boundary. The parent build supplies public ONNX/protobuf/
 private ORT libraries, a second dependency-fetch stack, or a second runner implementation. C++20 stays target-local.
 Case generation and provider execution remain separate from executable definition.
 
+The in-repository runner build exists for the plugin EPs built in this repository, such as the CUDA and WebGPU
+plugins. Their CI lanes already build ORT and the plugin, so building the runner alongside reuses the build's
+dependencies and takes seconds, while building it from a kit would fetch and build those dependencies again. Plugin
+EPs maintained outside the repository use a kit instead. When the in-repository plugin EPs move out, remove the
+in-repository runner build and its header staging: ORT's build then needs only the EP op conformance library for the
+built-in EP adapter, and kits can be packaged from `cmake --install` output, whose `include` directory holds the same
+flat public header set that release packages contain.
+
 The current runner requires dynamic native-library loading and ONNX model loading. Static-only and minimal runtimes
 do not meet that contract; Emscripten requires a separate WebAssembly host. Cross-compilation and Android/iOS deployment
 are not yet enabled or validated, rather than inherently incompatible with portable operator conformance.
