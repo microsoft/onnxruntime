@@ -5,15 +5,12 @@ description: "Review ONNX Runtime pull requests, branches, commits, patches, and
 
 # Reviewing ONNX Runtime Code Changes
 
-Use this workflow for code review.
+Use this skill for code review. The [Review standards](#review-standards) apply to every review, including reviews
+performed with other review skills. The [Workflow](#workflow) is the single-agent review procedure.
 
-## 1. Establish the review scope
+## Review standards
 
-Determine the review base before analyzing the change. Identify the exact commits or working-tree state being reviewed,
-then enumerate all changed files.
-
-If no changed files are found, respond with: "No changes detected. Please specify a commit range, branch, or patch to
-review."
+### Guidance
 
 Read every `.github/instructions/**/*.instructions.md` file whose `applyTo` scope matches a changed path. Also load each
 domain skill whose description matches the changed subsystem or behavior.
@@ -21,7 +18,7 @@ domain skill whose description matches the changed subsystem or behavior.
 If no instructions file or domain skill matches a changed path, proceed using general ONNX Runtime and
 language-specific conventions.
 
-## 2. Analyze changed behavior
+### Analysis
 
 Review the diff in context, including controlling code, relevant callers, and affected tests. Trace inputs through the
 changed behavior to externally visible results or failure modes.
@@ -40,9 +37,9 @@ Also report actionable clarity and maintainability concerns, even when they are 
 
 Do not report formatting issues already enforced by repository tooling.
 
-## 3. Report findings
+### Findings
 
-Report each actionable finding separately, using an inline comment when supported. Each finding must include:
+Report each actionable finding separately. Each finding must include:
 
 - the file and line where the finding applies;
 - concrete evidence or a triggering scenario;
@@ -50,3 +47,34 @@ Report each actionable finding separately, using an inline comment when supporte
 - an actionable correction.
 
 If no actionable findings are found, say so explicitly.
+
+### Posting comments
+
+- **Interactive sessions:** report findings to the user. Post review comments only after the user confirms.
+- **Non-interactive environments,** such as automated pull request review: post each finding as an inline comment when
+  supported.
+
+## Workflow
+
+### 1. Establish the review scope
+
+Determine the review base before analyzing the change. Identify the exact commits or working-tree state being reviewed,
+then enumerate all changed files.
+
+If no changed files are found, respond with: "No changes detected. Please specify a commit range, branch, or patch to
+review."
+
+Load the [guidance](#guidance) that applies to the changed paths.
+
+If you can launch independent subagents, switch to the `orchestrated-code-review` skill when the change is a large PR,
+an architectural change, a public API plus implementation change, or spans multiple providers, build configurations,
+or platforms, or when the user requests a lead-plus-specialists, deep, or orchestrated review. Unless the user requests
+it, do not switch for a small diff whose correctness follows one continuous call path.
+
+### 2. Analyze changed behavior
+
+Analyze the change as described in [Analysis](#analysis).
+
+### 3. Report findings
+
+Report findings as described in [Findings](#findings) and [Posting comments](#posting-comments).

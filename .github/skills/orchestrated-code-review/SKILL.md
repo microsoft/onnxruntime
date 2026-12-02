@@ -6,7 +6,7 @@ description: |
   environment that can launch independent subagents. Use for large PRs, architectural changes, public API plus
   implementation changes, changes spanning multiple providers, build configurations, or platforms, or when the user
   requests a lead-plus-specialists, deep, or orchestrated review. Do not use for a small diff whose correctness follows
-  one continuous call path.
+  one continuous call path unless the user requests it.
 ---
 
 # Orchestrated ONNX Runtime Code Review
@@ -26,16 +26,17 @@ Load these references only when the corresponding step needs them:
 ## When to use
 
 This workflow requires the ability to launch independent subagents that can read the repository. If subagents are
-unavailable, do not attempt a single-context approximation; use the `code-review` skill instead and tell the user that
-the orchestrated review was not performed.
+unavailable, do not attempt a single-context approximation; follow the `code-review` skill's workflow instead and tell
+the user that the orchestrated review was not performed.
 
-If the diff follows one coherent call path in one subsystem, has no meaningful configuration cross-product, and does
-not introduce public API or architectural changes, use `code-review` directly instead.
+If the user explicitly requests an orchestrated review, proceed unless subagents are unavailable. Otherwise, if the
+diff follows one coherent call path in one subsystem, has no meaningful configuration cross-product, and does not
+introduce public API or architectural changes, follow the `code-review` skill's workflow instead.
 
 ## Core rules
 
-1. Load and follow the `code-review` skill, except where
-   [Relationship to `code-review`](#relationship-to-code-review) says otherwise.
+1. Load the `code-review` skill and apply its Review standards. This skill replaces its Workflow and adds the rules in
+   [Relationship to `code-review`](#relationship-to-code-review).
 2. Keep the current agent as the lead. Launch subagents directly; do not delegate the lead role to a nested agent.
 3. Keep the lead's context small. Subagents write full results to review artifacts and return only compact summaries.
 4. Give each subagent only the context it needs, including the specific guidance files that apply to it. Do not give
@@ -43,12 +44,11 @@ not introduce public API or architectural changes, use `code-review` directly in
 5. Do not expose one specialist's conclusions to another.
 6. Every candidate finding needs a concrete trigger, a reachable path, an impact, and a correction.
 7. A reviewer other than the originator verifies every candidate.
-8. Do not post findings to GitHub or modify reviewed code unless the user explicitly requests it.
+8. Do not modify reviewed code unless the user explicitly requests it.
 
 ## Relationship to `code-review`
 
-- **Posting:** do not post comments unless asked. When asked, post only accepted findings, as inline comments when
-  supported, in the `code-review` format.
+- **Posting:** follow the `code-review` posting rules, but post only accepted findings.
 - **Maintainability:** specialists report localized, actionable maintainability concerns. The adversarial reviewer
   reviews the design of substantial new architecture. All maintainability candidates must meet the acceptance bar in
   [step 6](#6-verify-candidates).
