@@ -217,7 +217,7 @@ and exit code `2`.
 `--cases` selects either a directory containing `case.json` or its immediate child directories containing manifests;
 selection is not recursive. Case directories are sorted before loading. Empty selection and duplicate case IDs
 are errors. The report's parent directory must already exist. The supplied runtime must support the ORT API version
-of the runner's bundled headers (24); runtime and provider native dependencies must also be loadable.
+of the ORT headers the runner is built against; runtime and provider native dependencies must also be loadable.
 
 For a completed run, the runner writes the JSON report to the `--report` file, or to stdout if `--report` is not
 given. Diagnostics and a one-line summary go to stderr. Libraries the runner loads, such as plugin EPs, may also write

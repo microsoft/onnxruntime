@@ -7,11 +7,11 @@ plugin EP, executes the selected cases, and reports results as JSON.
 Use the same models, inputs, authored expected outputs, and comparison policies across providers. Your target profile
 selects the plugin, its device and options, and any reasoned case exclusions.
 
-- [Quick start](#quick-start): build the runner and validate your plugin with prepared cases.
+- [Quick start](#quick-start): build the runner and validate your plugin with the kit's cases.
 - [Case selection](#case-selection-and-exclusions): select cases and declare exclusions.
 - [Results](#results-and-automation): interpret reports and use the runner in CI.
 - [Test contracts](TEST_CONTRACTS.md): formats, execution rules, comparisons, and reports.
-- [Source kit](SOURCE_KIT.md): standalone build requirements and dependency options.
+- [Building the runner](BUILDING.md): build requirements, ORT headers, and dependency options.
 
 ## How it works
 
@@ -34,21 +34,21 @@ meet the comparison policies. Each dataset represents one execution of the model
 to keep the test focused on the supplied graph, and your plugin cannot pass by falling back to CPU. Assignment
 checks establish ORT provider dispatch, not the plugin's internal hardware execution.
 
-Cases are generated from checked-in JSON definitions in a development environment and can then be tested on a
-separate machine. Execution
-requires the native runner, the ORT runtime and provider libraries, the case artifacts, and a target profile selecting
-the EP and its options. Python and an ORT source checkout are not required to run prepared cases.
+The cases are generated from JSON definitions in the ORT repository and distributed, with the runner's sources, in an
+EP op conformance kit for each ORT version. A kit supports its own ORT version and later versions. Running the cases
+requires the native runner, the ORT runtime and provider libraries, the cases, and a target profile selecting the EP and
+its options. Python and an ORT source checkout are not required.
 
 ## Quick start
 
-You need a native runner, prepared case artifacts, and an ORT runtime compatible with your plugin. Match the host
-architecture and make the plugin's runtime, driver, and library dependencies available.
+You need an EP op conformance kit and an ORT runtime of the kit's version or later that is compatible with your
+plugin. Match the host architecture and make the plugin's runtime, driver, and library dependencies available.
 
-The examples below use Windows x64. Start in the source kit root, or in `onnxruntime/test/ep_op_conformance` in an ORT checkout.
-Choose a work directory outside the sources and replace the example runtime, plugin, and case paths with yours.
+The examples below use Windows x64. Start in the kit root. Choose a work directory outside the kit and replace the
+example runtime and plugin paths with yours.
 
 ```powershell
-$Conformance = (Get-Location).Path
+$Kit = (Get-Location).Path
 $Work = 'C:/ep-conformance-work'
 ```
 
@@ -59,29 +59,26 @@ Studio 2022 C++ tools, CMake 3.28+, and Python 3.10+ available:
 
 ```powershell
 $Build = Join-Path $Work 'native'
-cmake -S "$Conformance" -B "$Build" -G 'Visual Studio 17 2022' -A x64 `
+cmake -S "$Kit" -B "$Build" -G 'Visual Studio 17 2022' -A x64 `
   -DEP_OP_CONFORMANCE_BUILD_TESTS=OFF
 cmake --build "$Build" --config Release --target ep_op_conformance_test_runner --parallel 4
 $Runner = Join-Path $Build 'runner/Release/ep_op_conformance_test_runner.exe'
 ```
 
-Build dependencies, runtime API compatibility, and options for other native platforms are covered in the
-[source-kit guide](SOURCE_KIT.md#build).
-Python is not needed to execute prepared cases.
+Build dependencies, the ORT headers, and options for other native platforms are covered in
+[building the runner](BUILDING.md). Python is not needed to run the cases.
 
-### Obtain case artifacts
+### The cases
 
-Use the complete set of generated cases for the selected commit, prepared by your test producer. Cases are
-distributed separately from the runner source kit; your provider profile specifies any skips. In an ORT checkout with
-Python, you can also generate them from the checked-in definitions:
+The kit's `cases/` directory contains the complete set of cases for the kit's ORT version, one directory per case;
+your profile specifies any skips.
 
 ```powershell
-$Cases = Join-Path $Work 'cases'
-python "$Conformance/tools/create_cases_from_json.py" --definitions "$Conformance/definitions" --output "$Cases"
+$Cases = Join-Path $Kit 'cases'
 ```
 
-Set `$Cases` to a directory containing case directories, or to a single case directory. Keep the model, tensor, and
-manifest files together; do not pass an authoring JSON file to the runner.
+To run a subset, set `$Cases` to a single case directory instead. Keep each case's model, tensor, and manifest files
+together.
 
 ### Configure your plugin
 
@@ -118,8 +115,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Conformance run failed; inspect stderr and any
 
 Run the runner with `--help` for a description of its options and exit codes.
 
-The runtime is supplied separately; building the standalone runner does not build or download it. Use a runtime
-compatible with your plugin and the cases' operator schemas and model versions.
+The runtime is supplied separately; building the standalone runner does not build or download it. Use a runtime of
+the kit's ORT version or later that is compatible with your plugin.
 
 ## Case selection and exclusions
 

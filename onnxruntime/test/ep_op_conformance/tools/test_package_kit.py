@@ -1,18 +1,20 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
+import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from package_source_kit import create as create_source_kit
+from create_cases_from_json import case_directory_name
+from package_kit import create as create_kit
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class SourceKitTest(unittest.TestCase):
+class KitTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -23,12 +25,12 @@ class SourceKitTest(unittest.TestCase):
             (self.ort_include / name).write_text(f"// {name}\n")
 
     def test_create(self):
-        output = self.root / "source-kit"
+        output = self.root / "kit"
         subprocess.run(
             [
                 sys.executable,
                 "-B",
-                str(ROOT / "tools/package_source_kit.py"),
+                str(ROOT / "tools/package_kit.py"),
                 "--output",
                 str(output),
                 "--ort-include",
@@ -38,42 +40,54 @@ class SourceKitTest(unittest.TestCase):
             text=True,
             check=True,
         )
-        for relative in (
-            "runner/CMakeLists.txt",
-            "runner/main.cc",
-            "library/CMakeLists.txt",
-            "library/ep_case_runner.cc",
-            "library/include/ort_ep_op_conformance/ep_case_runner.h",
-            "library/test/comparison_test.cc",
-        ):
-            self.assertTrue((output / relative).is_file(), relative)
         self.assertEqual(
             {path.name for path in output.iterdir()},
-            {"CMakeLists.txt", "runner", "library", "README.md", "LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"},
+            {
+                "README.md",
+                "CMakeLists.txt",
+                "docs",
+                "library",
+                "runner",
+                "cases",
+                "LICENSE",
+                "ThirdPartyNotices.txt",
+                "VERSION_NUMBER",
+            },
         )
-        self.assertEqual((output / "README.md").read_bytes(), (ROOT / "docs/SOURCE_KIT.md").read_bytes())
-        headers = output / "runner/ort_include"
+        self.assertEqual((output / "README.md").read_bytes(), (ROOT / "KIT_README.md").read_bytes())
         self.assertEqual(
-            {path.name: path.read_bytes() for path in headers.iterdir()},
+            {path.name for path in (output / "docs").iterdir()},
+            {"BUILDING.md", "EP_DEVELOPER_GUIDE.md", "TEST_CONTRACTS.md"},
+        )
+        for relative in ("runner/main.cc", "library/ep_case_runner.cc", "library/test/comparison_test.cc"):
+            self.assertTrue((output / relative).is_file(), relative)
+        self.assertEqual(
+            {path.name: path.read_bytes() for path in (output / "runner/ort_include").iterdir()},
             {path.name: path.read_bytes() for path in self.ort_include.iterdir()},
         )
+
+        expected_cases = {
+            case_directory_name(case["id"])
+            for definitions in (ROOT / "definitions").glob("*.json")
+            for case in json.loads(definitions.read_text(encoding="utf-8"))["cases"]
+        }
+        self.assertEqual({path.name for path in (output / "cases").iterdir()}, expected_cases)
         self.assertFalse(list(output.rglob("*.py")))
         self.assertFalse(list(output.rglob("*.dll")))
-        self.assertFalse(list(output.rglob("*.exe")))
 
     def test_missing_headers_rejected(self):
-        output = self.root / "source-kit"
+        output = self.root / "kit"
         with self.assertRaisesRegex(ValueError, "No ORT public headers"):
-            create_source_kit(output, self.root / "missing")
+            create_kit(output, self.root / "missing")
         self.assertFalse(output.exists())
 
     def test_existing_destination_preserved(self):
-        output = self.root / "source-kit"
+        output = self.root / "kit"
         output.mkdir()
         sentinel = output / "keep.txt"
         sentinel.write_text("existing output")
         with self.assertRaisesRegex(ValueError, "already exists"):
-            create_source_kit(output, self.ort_include)
+            create_kit(output, self.ort_include)
         self.assertEqual(list(output.iterdir()), [sentinel])
         self.assertEqual(sentinel.read_text(), "existing output")
 

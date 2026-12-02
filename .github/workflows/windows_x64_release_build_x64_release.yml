@@ -98,7 +98,7 @@ jobs:
           ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
           DocUpdateNeeded: 'false'
 
-      - name: Stage EP Op Conformance Build Outputs
+      - name: Stage EP Op Conformance Build Outputs And Kit
         shell: pwsh
         run: |
           $build = "$env:GITHUB_WORKSPACE/build/RelWithDebInfo"
@@ -107,7 +107,11 @@ jobs:
           Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" "$infrastructure/bin"
           Copy-Item "$build/ep_op_conformance/runner/RelWithDebInfo/ep_op_conformance_test_runner.exe" "$infrastructure/bin"
           Copy-Item "$build/RelWithDebInfo/example_plugin_ep.dll" "$infrastructure/bin"
-          Copy-Item "$build/ep_op_conformance/ort_include" "$infrastructure/ort_include" -Recurse
+          python.exe onnxruntime/test/ep_op_conformance/tools/package_kit.py --output "$infrastructure/kit" `
+            --ort-include "$build/ep_op_conformance/ort_include"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
       - name: Publish EP Op Conformance Infrastructure Build Inputs
         id: conformance-build

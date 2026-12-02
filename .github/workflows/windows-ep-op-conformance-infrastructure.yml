@@ -1,5 +1,5 @@
 # Validates the EP op conformance infrastructure on Windows using outputs from an existing ORT build.
-# Tests case generation, source-kit packaging, and the runner, including a build of the packaged source kit.
+# Tests case generation, kit packaging, and the runner, including a build of the kit packaged by the ORT build.
 name: EP Op Conformance Infrastructure
 
 on:
@@ -58,7 +58,7 @@ jobs:
           $python = (Get-Command python.exe).Source
           & $python "$tests/tools/test_create_cases_from_json.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python "$tests/tools/test_package_source_kit.py" -v
+          & $python "$tests/tools/test_package_kit.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python "$tests/test/test_runner_integration.py" --runner "$root/bin/ep_op_conformance_test_runner.exe" `
             --runtime "$root/bin/onnxruntime.dll" --plugin-library "$root/bin/example_plugin_ep.dll"
@@ -72,15 +72,12 @@ jobs:
           add-cmake-to-path: 'true'
           disable-terrapin: 'true'
 
-      - name: Build Packaged Source Kit
+      - name: Build Kit
         run: |
-          # Build the packaged kit, not the checkout, so that CI builds exactly what is delivered.
-          $kit = "$env:RUNNER_TEMP/ep-op-conformance-kit"
+          # Build the kit packaged by the ORT build, not the checkout, so that CI builds exactly what is delivered.
+          $kit = "$env:RUNNER_TEMP/ep-op-conformance-inputs/kit"
           $build = "$env:RUNNER_TEMP/ep-op-conformance-build"
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/ep-op-conformance-diagnostics" | Out-Null
-          & python -B onnxruntime/test/ep_op_conformance/tools/package_source_kit.py --output $kit `
-            --ort-include "$env:RUNNER_TEMP/ep-op-conformance-inputs/ort_include"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
           $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'
           & $cmake -S $kit -B "$build" `
@@ -92,7 +89,7 @@ jobs:
           & $ctest --test-dir "$build" -C RelWithDebInfo --output-on-failure *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"; exit 1 }
 
-      - name: Test Packaged Runner
+      - name: Test Kit Runner
         run: |
           $root = "$env:RUNNER_TEMP/ep-op-conformance-inputs"
           $build = "$env:RUNNER_TEMP/ep-op-conformance-build"

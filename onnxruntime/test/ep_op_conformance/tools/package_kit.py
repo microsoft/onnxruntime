@@ -1,13 +1,17 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Package the EP op conformance runner and library sources as a standalone source kit."""
+"""Package an EP op conformance kit: the runner and library sources, ORT's public headers, and the generated cases."""
 
 import argparse
 import shutil
 from pathlib import Path
 
+from create_cases_from_json import generate
+
 ROOT = Path(__file__).resolve().parents[1]
+
+KIT_DOCS = ("BUILDING.md", "EP_DEVELOPER_GUIDE.md", "TEST_CONTRACTS.md")
 
 
 def create(output, ort_include):
@@ -20,11 +24,15 @@ def create(output, ort_include):
     source = ROOT.parents[2]
     try:
         output.mkdir(parents=True)
-        shutil.copy2(ROOT / "docs/SOURCE_KIT.md", output / "README.md")
+        shutil.copy2(ROOT / "KIT_README.md", output / "README.md")
+        (output / "docs").mkdir()
+        for name in KIT_DOCS:
+            shutil.copy2(ROOT / "docs" / name, output / "docs" / name)
         shutil.copy2(ROOT / "CMakeLists.txt", output / "CMakeLists.txt")
+        shutil.copytree(ROOT / "library", output / "library")
         shutil.copytree(ROOT / "runner", output / "runner")
         shutil.copytree(ort_include, output / "runner/ort_include")
-        shutil.copytree(ROOT / "library", output / "library")
+        generate(ROOT / "definitions", output / "cases")
         for name in ("LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"):
             shutil.copy2(source / name, output / name)
     except Exception:
@@ -33,7 +41,7 @@ def create(output, ort_include):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Package the EP op conformance runner and library sources")
+    parser = argparse.ArgumentParser(description="Package an EP op conformance kit")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument(
         "--ort-include",

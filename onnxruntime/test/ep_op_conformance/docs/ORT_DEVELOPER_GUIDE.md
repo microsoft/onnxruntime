@@ -95,7 +95,7 @@ The runner target also builds the shared runtime; case generation remains separa
 targets and builds against ORT's public headers, which the build copies flat into `ep_op_conformance/ort_include`, as
 in an ORT release package. Parent integration requires a nonminimal shared-library
 build with C++ exceptions enabled. Cross-compilation, Android/iOS, and Emscripten integration are not enabled.
-For a runner-only build, see the [source-kit guide](SOURCE_KIT.md#build).
+For a runner-only build, see [building the runner](BUILDING.md).
 
 ## Converting existing C++ tests
 
@@ -226,16 +226,21 @@ exceptions, so it also works in ORT builds with exceptions disabled, where it is
 The standalone runner itself requires exceptions; it can still test a runtime built without them, since it calls ORT
 only through the C API.
 
-## Packaging the source kit
+## Packaging an EP op conformance kit
+
+Package a kit from an ORT build with the runner enabled, which provides the ORT public headers the kit's runner builds
+against:
 
 ```powershell
-python "$Conformance/tools/package_source_kit.py" --output "$RunRoot/source-kit" `
+python "$Conformance/tools/package_kit.py" --output "$RunRoot/kit" `
   --ort-include (Join-Path $OrtBuild 'ep_op_conformance/ort_include')
 ```
 
-Source kits contain only runner and EP op conformance library sources, bundled public headers, build files, build
-instructions, and notices. Cases, profiles, Python tools and requirements, repository tests, and CI scripts are not
-bundled; generated cases are distributed separately. Release publication and version policy are not implemented.
+A kit contains the cases generated from `definitions/`, the runner and EP op conformance library sources with ORT's
+public headers, build files, the EP developer guide, test contracts, and build instructions, and notices.
+[KIT_README.md](../KIT_README.md) becomes its README. Definitions, Python tools and tests, and CI scripts are not
+included. A kit supports its own ORT version and later versions. Packaging needs the Python packages in
+`tools/requirements.txt`. Release publication is not implemented.
 
 ## Checking the infrastructure
 
@@ -247,7 +252,7 @@ cmake --build "$OrtBuild" --config Release --target ep_op_conformance_unit_tests
 ctest --test-dir "$OrtBuild/ep_op_conformance" -C Release --output-on-failure -R '^ep_op_conformance_(runner_)?unit_tests$'
 ctest --test-dir "$OrtBuild" -C Release --output-on-failure -R '^onnxruntime_ep_op_conformance_export_test$'
 python "$Conformance/tools/test_create_cases_from_json.py"
-python "$Conformance/tools/test_package_source_kit.py"
+python "$Conformance/tools/test_package_kit.py"
 python "$Conformance/test/test_runner_integration.py" --runner "$Runner" --runtime "$Runtime" `
   --plugin-library (Join-Path $OrtBuild 'Release/example_plugin_ep.dll') -v
 ```
@@ -265,12 +270,12 @@ library and the runner's argument handling, not provider conformance; run the in
 
 ## CI integration
 
-[Windows source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner and
-hands the runner, runtime, and example plugin to the
+[Windows source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner,
+packages a kit from the build, and hands the runner, runtime, example plugin, and kit to the
 [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml). That workflow runs
-the generator and source-kit tests and the runner integration tests against the main build's runtime and example
-plugin, then builds the packaged source kit outside the checkout, runs its unit tests, and reruns the integration tests
-with the packaged runner. It does not run the C++ exporter; exporter unit tests run with the main build's tests.
+the generator and kit packaging tests and the runner integration tests against the main build's runtime and example
+plugin, then builds the kit outside the checkout, runs its unit tests, and reruns the integration tests with the kit's
+runner. It does not run the C++ exporter; exporter unit tests run with the main build's tests.
 Negative scenarios belong in infrastructure fixtures, not the shared case corpus. Keep diagnostics as CI artifacts.
 
 ## Remaining work

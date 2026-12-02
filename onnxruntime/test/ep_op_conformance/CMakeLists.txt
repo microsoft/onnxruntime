@@ -3,7 +3,7 @@
 
 # EP op conformance project: the implementation library (library/) and the standalone runner (runner/).
 #
-# Built on its own, as from the source kit, this project fetches its dependencies. Within ONNX Runtime's build, ONNX
+# Built on its own, as from an EP op conformance kit, this project fetches its dependencies. Within ONNX Runtime's build, ONNX
 # Runtime provides the dependency targets (onnx_proto, nlohmann_json::nlohmann_json, and GTest::gtest_main for the
 # tests) and the C++ standard, and adds its own compile settings to the library.
 
