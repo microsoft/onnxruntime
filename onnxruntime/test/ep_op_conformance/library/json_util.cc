@@ -6,17 +6,19 @@
 #include <fstream>
 #include <sstream>
 
+#include "ort_ep_op_conformance/utf8_path.h"
+
 namespace ort_ep_op_conformance {
 
 Result<std::string> ReadFile(const std::filesystem::path& path) {
   std::ifstream stream(path, std::ios::binary);
   if (!stream) {
-    return Status::Error("Cannot open " + path.string());
+    return Status::Error("Cannot open " + PathToUtf8(path));
   }
   std::ostringstream contents;
   contents << stream.rdbuf();
   if (stream.bad()) {
-    return Status::Error("Cannot read " + path.string());
+    return Status::Error("Cannot read " + PathToUtf8(path));
   }
   return contents.str();
 }
@@ -26,7 +28,7 @@ Status WriteFile(const std::filesystem::path& path, const std::string& bytes) {
   stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   stream.close();
   if (!stream) {
-    return Status::Error("Cannot write " + path.string());
+    return Status::Error("Cannot write " + PathToUtf8(path));
   }
   return Status();
 }

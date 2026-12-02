@@ -10,6 +10,7 @@ library.
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -81,7 +82,10 @@ class RunnerIntegrationTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        # A non-ASCII directory, so every test passes non-ASCII paths, including characters outside common Windows
+        # code pages.
+        self.root = Path(temporary.name) / "caf\u00e9_\u4e2d"
+        self.root.mkdir()
         self.generated = 0
 
     def cases(self, *definitions):
@@ -114,7 +118,7 @@ class RunnerIntegrationTest(unittest.TestCase):
         command += ["--cases", str(cases)]
         if report:
             command += ["--report", str(report_path)]
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=False)
         self.assertEqual(result.returncode, expected_code, result.stdout + result.stderr)
         if not report_path.exists():
             return result, None
@@ -154,7 +158,13 @@ class RunnerIntegrationTest(unittest.TestCase):
     def test_invalid_arguments_show_usage(self):
         for arguments in ([], ["--unknown", "x"]):
             with self.subTest(arguments=arguments):
-                result = subprocess.run([str(SETTINGS.runner), *arguments], capture_output=True, text=True, check=False)
+                result = subprocess.run(
+                    [str(SETTINGS.runner), *arguments],
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("Usage:", result.stderr)
                 self.assertEqual(result.stdout, "")
@@ -170,6 +180,12 @@ class RunnerIntegrationTest(unittest.TestCase):
         _, report = self.run_runner(self.cases(mul_case(), mul_case(initializer=True)), profile, 0)
         self.assertEqual(report["passed"], 2)
         self.assertEqual(report["profile"]["ep_name"], PLUGIN_EP_NAME)
+
+    def test_plugin_library_path_in_profile_is_utf8(self):
+        self.plugin_profile()
+        library = Path(shutil.copy2(SETTINGS.plugin_library, self.root))
+        _, report = self.run_runner(self.cases(mul_case()), self.plugin_profile(library=str(library)), 0)
+        self.assertEqual(report["passed"], 1)
 
     def test_plugin_wrong_expected_output_fails(self):
         profile = self.plugin_profile()

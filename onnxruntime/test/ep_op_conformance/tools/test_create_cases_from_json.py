@@ -155,6 +155,17 @@ class GenerationTest(unittest.TestCase):
                     generate(self.definitions, self.destination)
                 self.assertFalse(self.destination.exists())
 
+    def test_case_id_must_match_node(self):
+        original = json.loads(self.definitions.read_text())
+        for field, value in (("operator", "Add"), ("opset", 13), ("domain", "com.microsoft")):
+            with self.subTest(field=field):
+                document = json.loads(json.dumps(original))
+                document["cases"][0][field] = value
+                self.definitions.write_text(json.dumps(document))
+                with self.assertRaisesRegex(ValueError, "must start with"):
+                    generate(self.definitions, self.destination)
+                self.assertFalse(self.destination.exists())
+
     def test_cases_written_before_next_case_is_built(self):
         document = json.loads(self.definitions.read_text())
         original_check = onnx.checker.check_model

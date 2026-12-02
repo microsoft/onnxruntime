@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,6 +42,11 @@ TEST(ArgumentsTest, ParsesOptionsInAnyOrder) {
   arguments = Parse({"--runtime", "r", "--profile", "p", "--cases", "c", "--report", "out.json"});
   ASSERT_TRUE(arguments.report);
   EXPECT_EQ(*arguments.report, "out.json");
+}
+
+TEST(ArgumentsTest, PathsAreUtf8) {
+  const auto arguments = Parse({"--runtime", "r", "--profile", "p", "--cases", "caf\xC3\xA9/\xE4\xB8\xAD"});
+  EXPECT_EQ(arguments.cases, std::filesystem::path(u8"caf\u00e9") / u8"\u4e2d");
 }
 
 TEST(ArgumentsTest, HelpWinsOverOtherArguments) {

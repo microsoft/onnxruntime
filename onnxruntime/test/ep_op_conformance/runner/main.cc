@@ -23,6 +23,7 @@
 #include "ort_ep_op_conformance/ep_case_runner.h"
 #include "ort_ep_op_conformance/profile.h"
 #include "ort_ep_op_conformance/report.h"
+#include "ort_ep_op_conformance/utf8_path.h"
 
 #include "arguments.h"
 
@@ -55,7 +56,7 @@ class Runtime {
     auto get_api_base = module_ ? reinterpret_cast<decltype(&OrtGetApiBase)>(dlsym(module_, "OrtGetApiBase")) : nullptr;
 #endif
     if (!get_api_base) {
-      throw std::runtime_error("Cannot load ORT runtime: " + path.string());
+      throw std::runtime_error("Cannot load ORT runtime: " + PathToUtf8(path));
     }
 
     const auto* base = get_api_base();
@@ -253,7 +254,7 @@ void WriteReport(const fs::path& path, const std::string& text) {
   stream << text;
   stream.close();
   if (!stream) {
-    throw std::runtime_error("Cannot write " + path.string());
+    throw std::runtime_error("Cannot write " + PathToUtf8(path));
   }
 }
 
@@ -301,7 +302,9 @@ int Main(int argc, char** argv) {
 }  // namespace
 }  // namespace ort_ep_op_conformance
 
-int main(int argc, char** argv) {
+namespace {
+
+int Run(int argc, char** argv) {
   try {
     return ort_ep_op_conformance::Main(argc, argv);
   } catch (const ort_ep_op_conformance::UsageError& error) {
@@ -313,3 +316,29 @@ int main(int argc, char** argv) {
     return 2;
   }
 }
+
+}  // namespace
+
+#ifdef _WIN32
+// Windows passes main's arguments in the active code page, which cannot represent every path. Take them as UTF-16
+// instead and convert them to UTF-8, as ParseArguments expects.
+int wmain(int argc, wchar_t** wide_argv) {
+  std::vector<std::string> arguments;
+  try {
+    for (int index = 0; index < argc; ++index) {
+      arguments.push_back(ort_ep_op_conformance::PathToUtf8(wide_argv[index]));
+    }
+  } catch (const std::exception& error) {
+    std::cerr << "Invalid command line: " << error.what() << '\n';
+    return 2;
+  }
+  std::vector<char*> argv;
+  for (auto& argument : arguments) {
+    argv.push_back(argument.data());
+  }
+  argv.push_back(nullptr);
+  return Run(argc, argv.data());
+}
+#else
+int main(int argc, char** argv) { return Run(argc, argv); }
+#endif

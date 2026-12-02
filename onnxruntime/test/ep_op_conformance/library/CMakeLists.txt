@@ -12,6 +12,7 @@ add_library(ep_op_conformance_library STATIC
   include/ort_ep_op_conformance/profile.h
   include/ort_ep_op_conformance/report.h
   include/ort_ep_op_conformance/status.h
+  include/ort_ep_op_conformance/utf8_path.h
   case.cc
   comparison.cc
   comparison.h

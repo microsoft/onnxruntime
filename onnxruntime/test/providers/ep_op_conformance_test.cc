@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <set>
 #include <span>
 #include <string>
 #include <system_error>
@@ -318,16 +319,31 @@ std::vector<CaseParam> CaseParams() {
 }
 
 std::string CaseParamName(const testing::TestParamInfo<CaseParam>& info) {
-  if (!info.param.ep) {
-    return "Cases";
-  }
-  std::string name = BuiltinEps()[*info.param.ep].label + "_" + GetCorpus().cases[*info.param.test_case].id;
-  for (auto& character : name) {
-    if (!std::isalnum(static_cast<unsigned char>(character))) {
-      character = '_';
+  // GoogleTest names allow only alphanumerics and '_', so distinct case IDs can sanitize to the same name; a duplicate
+  // name would abort test registration. Suffix duplicates in parameter order to keep names unique and stable.
+  static const std::vector<std::string> names = [] {
+    std::vector<std::string> result;
+    std::set<std::string> used;
+    for (const auto& param : CaseParams()) {
+      if (!param.ep) {
+        result.push_back("Cases");
+        continue;
+      }
+      std::string name = BuiltinEps()[*param.ep].label + "_" + GetCorpus().cases[*param.test_case].id;
+      for (auto& character : name) {
+        if (!std::isalnum(static_cast<unsigned char>(character))) {
+          character = '_';
+        }
+      }
+      auto unique = name;
+      for (int suffix = 2; !used.insert(unique).second; ++suffix) {
+        unique = name + "_" + std::to_string(suffix);
+      }
+      result.push_back(std::move(unique));
     }
-  }
-  return name;
+    return result;
+  }();
+  return names[info.index];
 }
 
 class EpOpConformanceTest : public testing::TestWithParam<CaseParam> {};

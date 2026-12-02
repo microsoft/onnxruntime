@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include "ort_ep_op_conformance/utf8_path.h"
+
 namespace ort_ep_op_conformance {
 namespace {
 
@@ -30,6 +32,15 @@ TEST(ProfileTest, PluginProfile) {
   EXPECT_EQ(profile.value().plugin->device_index, 2u);
   EXPECT_EQ(profile.value().options.at("key"), "value");
   EXPECT_EQ(profile.value().skips.at("case.id"), "reason");
+}
+
+TEST(ProfileTest, LibraryPathIsUtf8) {
+  auto json = PluginProfile();
+  json["library"] = "\x63\x61\x66\xC3\xA9/\xE4\xB8\xAD.dll";  // UTF-8 for "café/中.dll"
+  const auto profile = ParseProfile(json, "");
+  ASSERT_TRUE(profile.ok()) << profile.status().message();
+  EXPECT_EQ(profile.value().plugin->path, std::filesystem::path(u8"caf\u00e9") / u8"\u4e2d.dll");
+  EXPECT_EQ(PathToUtf8(profile.value().plugin->path.filename()), "\xE4\xB8\xAD.dll");
 }
 
 TEST(ProfileTest, BuiltinProfile) {

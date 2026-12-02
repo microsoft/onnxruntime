@@ -33,7 +33,7 @@ struct Arguments {
 // The --help text. The runtime under test must support ORT API version ort_api_version or later.
 std::string HelpText(uint32_t ort_api_version);
 
-// Parses the command line. Throws UsageError if it is invalid.
+// Parses the command line, whose arguments are UTF-8. Throws UsageError if it is invalid.
 Arguments ParseArguments(int argc, char** argv);
 
 }  // namespace ort_ep_op_conformance

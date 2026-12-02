@@ -147,6 +147,9 @@ def write_cases(cases, definitions, destination, identities):
             or case["opset"] <= 0
         ):
             raise ValueError("Invalid operator or opset")
+        prefix = f"{domain or 'ai.onnx'}.{case['operator']}.opset{case['opset']}."
+        if not identity.startswith(prefix):
+            raise ValueError(f"Case ID {identity} must start with {prefix} to match its node")
         comparison = comparison_policy(case)
         if not isinstance(case["inputs"], list) or not isinstance(case["outputs"], list):
             raise ValueError("Inputs and outputs must be arrays")

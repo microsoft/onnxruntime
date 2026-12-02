@@ -6,6 +6,8 @@
 #include <map>
 #include <string_view>
 
+#include "ort_ep_op_conformance/utf8_path.h"
+
 namespace ort_ep_op_conformance {
 
 namespace fs = std::filesystem;
@@ -63,7 +65,7 @@ Arguments ParseArguments(int argc, char** argv) {
     if (index + 1 >= argc) {
       throw UsageError("Missing value for " + option);
     }
-    if (!values.emplace(option, fs::path(argv[++index])).second) {
+    if (!values.emplace(option, PathFromUtf8(argv[++index])).second) {
       throw UsageError("Duplicate argument: " + option);
     }
   }

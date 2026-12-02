@@ -52,7 +52,8 @@ Choose a descriptive variant, preferably `snake_case`; do not encode the provide
 - The opset is positive decimal without leading zeros.
 - The variant contains ASCII letters, digits, or `_`, without dots.
 
-The generator rejects case-insensitive ID collisions. It stores a case under `case-<id>`, while manifests,
+The generator rejects case-insensitive ID collisions and IDs whose domain, operator, or opset differs from the case's
+node. It stores a case under `case-<id>`, while manifests,
 reports, and profile exclusions use the unprefixed ID. Keep IDs stable and paths short enough for the target
 filesystem: profiles maintained outside this repository, such as plugin EP profiles, refer to cases by ID, so renaming
 or removing a case leaves their skips for it unmatched. The runner reads the manifest ID, not an ID inferred from the

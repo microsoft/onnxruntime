@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "json_util.h"
+#include "ort_ep_op_conformance/utf8_path.h"
 
 namespace ort_ep_op_conformance {
 namespace fs = std::filesystem;
@@ -84,7 +85,7 @@ Result<Profile> ParseProfile(const Json& json, const fs::path& base_directory) {
     return Status::Error("Plugin profiles require a library and registration_name");
   }
   PluginLibrary plugin;
-  plugin.path = fs::path(library->get<std::string>());
+  plugin.path = PathFromUtf8(library->get_ref<const std::string&>());
   if (plugin.path.is_relative()) {
     plugin.path = base_directory / plugin.path;
   }
@@ -104,13 +105,13 @@ Result<Profile> LoadProfile(const fs::path& path) {
   if (!text.ok()) {
     return text.status();
   }
-  auto parsed = ParseJson(text.value(), path.string());
+  auto parsed = ParseJson(text.value(), PathToUtf8(path));
   if (!parsed.ok()) {
     return parsed.status();
   }
   auto profile = ParseProfile(parsed.value(), path.parent_path());
   if (!profile.ok()) {
-    return Status::Error(path.string() + ": " + profile.status().message());
+    return Status::Error(PathToUtf8(path) + ": " + profile.status().message());
   }
   return profile;
 }

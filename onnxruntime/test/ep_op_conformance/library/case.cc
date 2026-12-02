@@ -11,6 +11,7 @@
 #include "comparison.h"
 #include "json_util.h"
 #include "onnx_proto.h"
+#include "ort_ep_op_conformance/utf8_path.h"
 #include "tensor_proto.h"
 
 namespace ort_ep_op_conformance {
@@ -23,7 +24,7 @@ Result<fs::path> CasePath(const fs::path& root, const Json& value) {
     return Status::Error("Case paths must be strings");
   }
   const auto& relative = value.get_ref<const std::string&>();
-  const fs::path path(relative);
+  const auto path = PathFromUtf8(relative);
   if (relative.empty() || path.is_absolute() || path.has_root_name()) {
     return Status::Error("Case paths must be relative");
   }
@@ -36,11 +37,11 @@ Result<fs::path> CasePath(const fs::path& root, const Json& value) {
   std::error_code error;
   const auto base = fs::canonical(root, error);
   if (error) {
-    return Status::Error("Cannot resolve case directory " + root.string());
+    return Status::Error("Cannot resolve case directory " + PathToUtf8(root));
   }
   const auto resolved = fs::canonical(root / path, error);
   if (error) {
-    return Status::Error("Cannot open " + (root / path).string());
+    return Status::Error("Cannot open " + PathToUtf8(root / path));
   }
   auto base_part = base.begin();
   auto resolved_part = resolved.begin();
@@ -73,7 +74,7 @@ Result<Tensor> ReadTensorFile(const fs::path& path) {
   }
   onnx::TensorProto proto;
   if (!proto.ParseFromString(bytes.value())) {
-    return Status::Error("Invalid TensorProto: " + path.string());
+    return Status::Error("Invalid TensorProto: " + PathToUtf8(path));
   }
   return ReadTensor(proto);
 }
@@ -177,7 +178,7 @@ Result<Case> LoadCase(const fs::path& directory) {
   if (!text.ok()) {
     return text.status();
   }
-  auto parsed = ParseJson(text.value(), (directory / "case.json").string());
+  auto parsed = ParseJson(text.value(), PathToUtf8(directory / "case.json"));
   if (!parsed.ok()) {
     return parsed.status();
   }
@@ -272,21 +273,39 @@ Result<Case> LoadCase(const fs::path& directory) {
 }
 
 Result<std::vector<Case>> LoadCases(const fs::path& root) {
+  // Any filesystem error fails discovery, so that an unreadable case is never silently left out of a run.
   std::error_code error;
+  const auto unreadable = [](const fs::path& path) { return Status::Error("Cannot read case directory " + PathToUtf8(path)); };
   std::vector<fs::path> directories;
-  if (fs::exists(root / "case.json", error)) {
+  const bool single_case = fs::exists(root / "case.json", error);
+  if (error) {
+    return unreadable(root);
+  }
+  if (single_case) {
     directories.push_back(root);
   } else {
     fs::directory_iterator entries(root, error);
     if (error) {
-      return Status::Error("Cannot read case directory " + root.string());
+      return unreadable(root);
     }
-    for (; entries != fs::directory_iterator(); entries.increment(error)) {
+    while (entries != fs::directory_iterator()) {
+      const auto path = entries->path();
+      const bool is_directory = entries->is_directory(error);
       if (error) {
-        return Status::Error("Cannot read case directory " + root.string());
+        return unreadable(path);
       }
-      if (entries->is_directory(error) && fs::exists(entries->path() / "case.json", error)) {
-        directories.push_back(entries->path());
+      if (is_directory) {
+        const bool has_manifest = fs::exists(path / "case.json", error);
+        if (error) {
+          return unreadable(path);
+        }
+        if (has_manifest) {
+          directories.push_back(path);
+        }
+      }
+      entries.increment(error);
+      if (error) {
+        return unreadable(root);
       }
     }
   }
