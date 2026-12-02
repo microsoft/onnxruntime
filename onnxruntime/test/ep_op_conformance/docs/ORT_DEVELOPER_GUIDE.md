@@ -258,8 +258,8 @@ python "$Conformance/tools/test_package_source_kit.py"
 python "$Conformance/test/test_runner_integration.py" --runner "$Runner" --runtime "$Runtime" -v
 ```
 
-The Python tests need the packages in `tools/requirements.txt`; CI installs the pinned versions in
-`tools/requirements-ci.txt`.
+The Python tests need the packages in `tools/requirements.txt`. CI installs ORT's Windows CI requirements
+(`tools/ci_build/github/windows/python/requirements.txt`), which include them.
 
 The exporter tests and the generator tests share a golden definition,
 `onnxruntime/test/testdata/ep_op_conformance/exporter_golden.json`, which pins the JSON the exporter writes and the

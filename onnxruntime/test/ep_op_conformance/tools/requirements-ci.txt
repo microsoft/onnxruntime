@@ -1,9 +1,0 @@
-# Pinned dependencies for the EP op conformance infrastructure workflow. Keep the numpy, onnx, and protobuf pins in
-# sync with tools/ci_build/github/windows/python/requirements.txt.
--r requirements.txt
-numpy==2.2.6; python_version < "3.11"
-numpy==2.4.2; python_version >= "3.11"
-onnx==1.23.2
-protobuf==6.33.6
-# Not used by the tools: supplies the oldest supported ORT runtime library for the runner compatibility tests.
-onnxruntime==1.24.4
