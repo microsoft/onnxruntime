@@ -518,6 +518,9 @@ if(NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_REDUCED_OPS_BUILD)
   file(GLOB_RECURSE onnxruntime_test_providers_cpu_src CONFIGURE_DEPENDS
     "${TEST_SRC_DIR}/providers/cpu/*"
     )
+  # Built only into its own target, onnxruntime_ep_op_conformance_export_test, below.
+  list(REMOVE_ITEM onnxruntime_test_providers_cpu_src
+    "${TEST_SRC_DIR}/providers/cpu/ep_op_conformance_export_test.cc")
 endif()
 
 list(APPEND onnxruntime_test_providers_src ${onnxruntime_test_providers_cpu_src})
@@ -1722,15 +1725,20 @@ block()
         LINK_DEPENDS ${ep_op_conformance_cases_stamp})
     endif()
     if (IOS)
+      # Replace rather than merge, so cases removed from the corpus don't remain in the app.
       add_custom_command(
         TARGET ${onnxruntime_provider_test_target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E rm -rf
+        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases
         COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${ep_op_conformance_cases_dir}
         $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases)
     endif()
   endif()
 
-  if(NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_REDUCED_OPS_BUILD AND NOT onnxruntime_DISABLE_EXCEPTIONS)
+  # The exporter is an offline desktop tool for migrating tests. It requires exceptions and rejects training builds.
+  if(NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_REDUCED_OPS_BUILD AND NOT onnxruntime_DISABLE_EXCEPTIONS AND
+     NOT onnxruntime_ENABLE_TRAINING AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND NOT IOS AND NOT ANDROID)
     AddTest(
       TARGET onnxruntime_ep_op_conformance_export_test
       SOURCES ${TEST_SRC_DIR}/providers/cpu/ep_op_conformance_export_test.cc ${onnxruntime_unittest_main_src}
