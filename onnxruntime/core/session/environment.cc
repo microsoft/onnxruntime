@@ -1071,7 +1071,8 @@ Status Environment::EpInfo::Create(std::unique_ptr<EpLibrary> library_in, std::u
         if (library_path != nullptr) {
           // Add library path to EP metadata if available.
           // This is used by GenAI for custom library loading so we want to consistently set it.
-          ep_devices[i]->ep_metadata.Add(kOrtEpDevice_EpMetadataKey_LibraryPath, library_path->string());
+          ep_devices[i]->ep_metadata.Add(kOrtEpDevice_EpMetadataKey_LibraryPath,
+                                         PathToUTF8String(library_path->native()));
         }
 
         instance.execution_devices.emplace_back(ep_devices[i]);  // take ownership

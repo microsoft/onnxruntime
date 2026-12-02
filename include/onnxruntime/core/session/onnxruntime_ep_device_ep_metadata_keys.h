@@ -21,7 +21,7 @@ static const char* const kOrtEpDevice_EpMetadataKey_OSDriverVersion = "os_driver
 // Full key format: "ep_compatibility_info.<EP_TYPE>"
 static const char* const kOrtModelMetadata_EpCompatibilityInfoPrefix = "ep_compatibility_info.";
 
-// Key for the execution provider library path (for dynamically loaded EPs)
+// Key for the execution provider library path (for dynamically loaded EPs), encoded as UTF-8
 static const char* const kOrtEpDevice_EpMetadataKey_LibraryPath = "library_path";
 
 // Optional metadata key for the execution provider's preferred layout of the Value KV-cache tensors

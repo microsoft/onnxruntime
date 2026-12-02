@@ -527,6 +527,37 @@ TEST(OrtEpLibrary, LoadUnloadPluginLibraryCxxApi) {
   ort_env->UnregisterExecutionProviderLibrary(registration_name.c_str());
 }
 
+#if defined(_WIN32)
+// The library path in EP metadata is UTF-8, including characters that the active code page cannot represent.
+TEST(OrtEpLibrary, LibraryPathMetadataIsUtf8) {
+  const auto& info = Utils::example_ep_info;
+  const auto directory = std::filesystem::temp_directory_path() / std::filesystem::path(u8"ort_autoep_test_\u4e2d");
+  std::error_code error;
+  std::filesystem::remove_all(directory, error);
+  ASSERT_TRUE(std::filesystem::create_directories(directory, error)) << error.message();
+  const auto library_path = directory / info.library_path.filename();
+  ASSERT_TRUE(std::filesystem::copy_file(info.library_path, library_path, error)) << error.message();
+
+  // The example EP names itself after its registration name.
+  const std::string& registration_name = info.registration_name;
+  ort_env->RegisterExecutionProviderLibrary(registration_name.c_str(), library_path.c_str());
+  auto cleanup = gsl::finally([&]() {
+    ort_env->UnregisterExecutionProviderLibrary(registration_name.c_str());
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+  });
+
+  const auto ep_devices = ort_env->GetEpDevices();
+  const auto device = std::find_if(ep_devices.begin(), ep_devices.end(),
+                                   [&](const Ort::ConstEpDevice& ep_device) { return ep_device.EpName() == info.ep_name; });
+  ASSERT_NE(device, ep_devices.end());
+  const char* metadata_library_path = device->EpMetadata().GetValue(kOrtEpDevice_EpMetadataKey_LibraryPath);
+  ASSERT_NE(metadata_library_path, nullptr);
+  const auto expected = library_path.u8string();
+  EXPECT_EQ(std::string(metadata_library_path), std::string(expected.begin(), expected.end()));
+}
+#endif
+
 TEST(OrtEpLibrary, UnsupportedMemoryCapacityQueryPreservesOutputs) {
   const std::filesystem::path& library_path = Utils::example_ep_virt_gpu_info.library_path;
   const std::string& registration_name = Utils::example_ep_virt_gpu_info.registration_name;
