@@ -1,6 +1,6 @@
 # Workstream `test-conformance`: Test Ownership and Operator Conformance
 
-Status: Main-build CPU integration and source-kit/plugin validation CI are implemented. The bounded pilot and
+Status: Main-build integration, kit packaging, and kit/plugin validation CI are implemented. The bounded pilot and
 native scenarios pass local checks; the revised workflow DAG has not run on GitHub. Broader EP adoption, generic-case
 migration, and release publication remain future work.
 
@@ -17,9 +17,9 @@ and relevant assertions in applicable WebGPU lanes. Export alone, a JSON generat
 or continued private test-binary execution does not satisfy that milestone. Missing tester functionality cannot be
 turned into a skip and counted as migration. Broader repository migration continues after the WebGPU milestone.
 
-The primary external audience is EP implementers. They may compile a standalone source kit without an ORT checkout,
-ORT source build, or private libraries; build-time tools including Python are allowed. Native execution needs neither
-Python nor the source kit. Readable JSON becomes each migrated case's single canonical source; generated
+The primary external audience is EP implementers. They may build the runner from an EP op conformance kit without an ORT
+checkout, ORT source build, or private libraries; build-time tools including Python are allowed. Native execution needs
+neither Python nor the kit's sources. Readable JSON becomes each migrated case's single canonical source; generated
 ONNX/tensor/manifest binaries remain derived outputs. Prebuilt runners are optional, not required on every platform.
 
 EP-specific unit-test migration is **out of scope** and belongs to provider code migration. Classification may identify
@@ -34,15 +34,14 @@ See the [pilot README](../../../../onnxruntime/test/ep_op_conformance/README.md)
 | Term | Meaning |
 | --- | --- |
 | EP op conformance suite | The portable operator cases together with their execution and result semantics |
-| EP op conformance kit | Planned versioned distribution bundling standalone runner source with the cases generated from the same commit, contracts, and provenance; optional prebuilt runners from that commit |
-| Runner source kit | Package of runner and library source, bundled public ORT headers, build files and dependency declarations, notices, and build instructions; to be merged with the generated cases into the kit |
-| Generated cases | Immutable, platform-neutral case directories generated from the checked-in JSON definitions; to be merged with the runner source kit into the kit |
+| EP op conformance kit | Distribution packaged from an ORT build: the generated cases, runner and library sources with ORT's public headers, build files, contracts, guides, and notices; supports its ORT version and later. Optional prebuilt runners are planned |
+| Generated cases | Immutable, platform-neutral case directories generated from the checked-in JSON definitions; part of the kit |
 | Provider profile | Target setup/options and explicit, reviewable case exclusions; no alternate goldens or pilot comparison overrides |
 | Migration target set | The generic C++ operator tests to migrate, including their variants and assertions and additions/changes during migration |
 | WebGPU generic parity | Migration of all WebGPU-applicable generic tests with equivalent execution/assertions in applicable WebGPU lanes |
 | Preserved coverage | Equivalent execution and assertions to the original C++ test for every applicable existing EP consumer and CI lane |
 
-CI source-kit preparation is implemented; release publication and complete migration remain planned.
+CI kit packaging is implemented; release publication and complete migration remain planned.
 
 ## Desired end state
 
@@ -56,11 +55,11 @@ CI source-kit preparation is implemented; release publication and complete migra
 - Each case has one canonical authored source: existing C++ until migration meets its retirement gate, then readable
   JSON generating the same artifact format. There are no permanently dual-maintained definitions or validators.
 - Native dynamic runtime/plugin execution comes first; browser/Wasm and native static hosts are deferred.
-- Non-CPU targets prohibit CPU fallback and verify named required nodes on the named EP through ORT 1.24+ public APIs.
+- Non-CPU targets prohibit CPU fallback and verify named required nodes on the named EP through ORT public APIs.
 - Existing EP workflows own provider execution; shared infrastructure checks run once rather than duplicating a
   central all-EP matrix. Ordinary EP lanes retain their normal environments; only external smoke execution is isolated.
-- A future source-first versioned kit supports independent external CI. Source availability is not proof of tested
-  portability. CI source-kit packaging is implemented; release publication and complete migration are not claimed.
+- A versioned kit, published per ORT release, supports independent external CI. Source availability is not proof of
+  tested portability. CI kit packaging is implemented; release publication and complete migration are not claimed.
 
 ## Test classification
 
@@ -183,13 +182,13 @@ neither full generic migration/WebGPU parity nor an existing variant's canonical
 
 [Windows CPU source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner in its
 main build. The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)
-runs the generator, source-kit, and runner integration tests with the main build's runtime and example plugin; it does
-not run the C++ exporter. It also builds the packaged source kit outside the checkout and reruns the integration tests
-with that runner. The integration tests check assignment and fallback rejection, failure phases, the all-skipped
+runs the generator, kit packaging, and runner integration tests with the main build's runtime and example plugin; it
+does not run the C++ exporter. It also builds the kit packaged by the main build outside the checkout and reruns the
+integration tests with that runner. The integration tests check assignment and fallback rejection, failure phases, the all-skipped
 verdict, and setup errors. The CPU EP is tested through the adapter, not the runner. This remains local validation,
 not a remotely passed workflow. Windows system libraries and the MSVC redistributable remain host prerequisites.
 
-Local results: the exporter, generator, library, and runner tests pass on Windows, and the source kit also builds and
+Local results: the exporter, generator, library, and runner tests pass on Windows, and the kit also builds and
 passes its tests with GCC on Linux. The runner integration tests pass against the matching runtime and sample plugin;
 canonical generic Azure append reaches the expected
 CPU-fallback session rejection, not successful Azure inference. DirectML 1.24.4 failed device setup on this host; no
@@ -236,24 +235,25 @@ enable it in the existing
 **Completion:** direct-target and normal workflow builds pass, and the infrastructure workflow receives the main
 build's outputs.
 
-### 2. Source-kit and plugin validation CI
+### 2. Kit and plugin validation CI
 
 **Implemented:** the [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)
 consumes the main build's runner, runtime, and example plugin by immutable artifact ID. It runs the generator and
-source-kit tests and the runner integration tests against that runtime and plugin, then packages the source kit,
-builds it outside the checkout, runs its unit tests, and reruns the integration tests with the packaged runner.
+kit packaging tests and the runner integration tests against that runtime and plugin, then builds the kit that the
+main build packaged, outside the checkout, runs its unit tests, and reruns the integration tests with the kit's
+runner.
 Release publication remains separate. Remote execution is pending; local runs pass on Windows, and the kit also builds
 and passes its tests with GCC on Linux.
 
-**Deliverables:** reuse `build_x64_release` outputs to validate the source kit and the runner with the example plugin;
+**Deliverables:** reuse `build_x64_release` outputs to validate the kit and the runner with the example plugin;
 do not add another full ORT build.
 
 **Dependencies:** consumption needs the main build's outputs. Call the consumer in the same workflow DAG with a
 producer `needs` dependency and immutable artifact IDs; `needs` cannot span independent workflow runs.
 
-**Completion:** on Windows x64, build the packaged source kit outside the ORT checkout and pass the
-[plugin validation scenarios](ep_operator_conformance_design.md#source-kit-and-plugin-validation), including supported
-cases and intended negative outcomes, with retained build diagnostics. This proves source-kit consumption and harness
+**Completion:** on Windows x64, build the kit outside the ORT checkout and pass the
+[plugin validation scenarios](ep_operator_conformance_design.md#kit-and-plugin-validation), including supported
+cases and intended negative outcomes, with retained build diagnostics. This proves kit consumption and harness
 behavior, not release publication or WebGPU parity.
 
 ### 3. Existing EP CI adoption
@@ -299,9 +299,8 @@ of unrelated EP adoption or generic migration. EP-specific/browser continuity re
 
 ### 6. Broader migration and distribution
 
-Broader generic migration may proceed alongside WebGPU work and continues after its parity milestone. Merge the
-runner source kit and generated cases into one kit per commit; runner and cases are supported only as a same-commit
-pair. Use the validated packaging from package 2 as the release-preparation path for immutable kit previews and
+Broader generic migration may proceed alongside WebGPU work and continues after its parity milestone. The kit
+already bundles the runner sources and generated cases from one ORT build. Use the validated packaging from package 2 as the release-preparation path for immutable kit previews and
 compatible release/nightly kits, with optional prebuilt runners. Kit publication does not depend on completed
 migration; publication and release ownership remain to be established.
 

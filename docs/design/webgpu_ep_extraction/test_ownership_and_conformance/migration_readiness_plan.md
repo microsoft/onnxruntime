@@ -28,7 +28,7 @@ Out of scope:
 - Migrating tests, other than the pilot cases (see R5). Pilot cases are validated first with their C++ tests
   retained, then migrated once every lane where those C++ tests run executes the corpus blocking.
 - EPs with no runtime test lane, which may adopt conformance later.
-- Release publication of source kits or generated cases.
+- Release publication of EP op conformance kits.
 
 ## Conformance hosts
 

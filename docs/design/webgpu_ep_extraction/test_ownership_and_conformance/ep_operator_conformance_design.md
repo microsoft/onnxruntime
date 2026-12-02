@@ -1,8 +1,8 @@
 # Execution Provider Operator Conformance Suite
 
 Status: Revised design addressing the agreed pilot review and CI organization. The bounded implementation passes local
-checks; isolated CPU CI is implemented and locally rehearsed, but has not run on GitHub. Source-kit packaging,
-main-build integration, and EP workflow rollout remain planned. Supports
+checks; infrastructure CI is implemented and locally rehearsed, but has not run on GitHub. Kit packaging and
+main-build integration are implemented; EP workflow rollout and kit publication remain planned. Supports
 [Test Ownership and Operator Conformance](test_ownership_and_conformance_workstream.md). Local commands are in the
 [pilot README](../../../../onnxruntime/test/ep_op_conformance/README.md).
 
@@ -15,9 +15,9 @@ The short name is **EP op conformance**. The broader term **EP conformance** is 
 contracts, such as registration, device discovery, and lifecycle. This suite checks assignment and fallback only to
 establish which EP executes the operator cases; its infrastructure regression checks do not broaden the suite's scope.
 
-The primary external audience is EP implementers. They should be able to build a standalone runner from a source kit
-and test their plugin without cloning or building the ORT repository or linking private ORT libraries. Native
-execution must not require Python or the source kit. The suite should also preserve the value of ORT's existing
+The primary external audience is EP implementers. They should be able to build a standalone runner from an EP op conformance
+kit and test their plugin without cloning or building the ORT repository or linking private ORT libraries. Native
+execution must not require Python or the kit's sources. The suite should also preserve the value of ORT's existing
 operator tests while separating portable test cases from ORT-private C++ test infrastructure.
 
 This facility is general to all EPs. WebGPU is an initial consumer and a useful migration test case, not a special
@@ -423,11 +423,15 @@ cases from different commits. Authoring JSON and case manifests therefore need n
 reports cross kit versions, because EP implementers maintain profiles in their own repositories and external tools
 parse reports, so they keep `schema_version` and are the formats that need a compatibility policy.
 
-The runner source kit is packaged separately from the generated cases; bundling them into one kit is follow-up
-work. The current source-kit layout is:
+The runner's sources and the generated cases are packaged together, from an ORT build, in one EP op conformance kit.
+The current kit layout is:
 
 ```text
 onnxruntime-ep-op-conformance-<ORT_VERSION>/
+  README.md            (KIT_README.md in the repository)
+  docs/
+    BUILDING.md, EP_DEVELOPER_GUIDE.md, TEST_CONTRACTS.md
+  cases/               (generated from definitions/)
   CMakeLists.txt
   runner/
     CMakeLists.txt
@@ -442,31 +446,30 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
     case.cc, ep_case_runner.cc, profile.cc, report.cc
     comparison.h, comparison.cc, json_util.h, json_util.cc, tensor_proto.h, tensor_proto.cc, onnx_proto.h
     test/
-  README.md
   LICENSE
   ThirdPartyNotices.txt
   VERSION_NUMBER
 ```
 
-The source kit includes only runner and EP op conformance library sources, standalone build files, dependency declarations,
-applicable notices, build documentation, and ORT's public C/C++ API headers under `runner/ort_include`, copied from
-the ORT build the kit is packaged from. ORT's own build stages the same flat header set, as in an ORT release
+The kit includes the generated cases, the runner and EP op conformance library sources, standalone build files,
+dependency declarations, applicable notices, the EP developer guide, test contracts, and build documentation, and ORT's
+public C/C++ API headers under `runner/ort_include`, copied from the ORT build the kit is packaged from. ORT's own build stages the same flat header set, as in an ORT release
 package, so the in-repository and kit builds of the runner use the same headers. Case definitions,
-profiles, Python tooling/tests/requirements, and CI scripts remain in the repository. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
-at build time. A built runner requires only cases, a profile, a compatible native runtime/provider, and their native
-dependencies at execution. Offline dependency acquisition is not an initial requirement.
+Python tooling/tests/requirements, and CI scripts remain in the repository. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
+at build time. A built runner requires only the cases, a profile, a compatible native runtime/provider, and their
+native dependencies at execution. Offline dependency acquisition is not an initial requirement.
 
 Runner binaries are platform-specific; generated cases and contracts should be platform-neutral. Source availability
-does not establish portability on untested platforms. The initial source-kit CI target is Windows x64. Runner and
-cases are supported only as a same-commit pair; recording that commit in published packages is part of release
-publication work. Third-party dependency downloads retain their checksums. The runner requires a runtime that
-supports the ORT API version of the headers it is built against.
+does not establish portability on untested platforms. The initial kit CI target is Windows x64. The kit keeps runner
+and cases as a same-commit pair. A kit supports the ORT version it was packaged from and later versions: its runner
+requires a runtime that supports the ORT API version of its headers, and its cases may use operator versions that
+earlier runtimes don't support. Third-party dependency downloads retain their checksums.
 
 Packaging in PR CI should exercise the eventual release-preparation path, but ephemeral CI artifacts are not published
 release kits. Release/nightly ownership, version policy, publication, and platform coverage remain separate follow-up
 work. `tools/create_cases_from_json.py` supports
 fresh output only, with no caching or incremental generation. Publish the complete shared case set for a commit;
-profiles declare reasoned provider exclusions. `tools/package_source_kit.py` creates the runner-only source kit. A
+profiles declare reasoned provider exclusions. `tools/package_kit.py` packages a kit from an ORT build. A
 release installation/publication interface is not implemented.
 
 An external EP should test against at least:
@@ -555,8 +558,8 @@ profiles use the same case bytes, assignment rules, and comparator. Do not add a
 those workflows. Compilation-only lanes do not establish execution coverage.
 
 Shared infrastructure regression checks run once in the designated source-build/infrastructure path, not in every
-EP lane. These cover generation, validation, comparison, source-kit buildability, plugin setup, assignment/fallback
-rejection, skip/error semantics, and minimum-runtime compatibility. A limited sample plugin is important here: CPU's
+EP lane. These cover generation, validation, comparison, kit buildability, plugin setup, assignment/fallback
+rejection, and skip/error semantics. A limited sample plugin is important here: CPU's
 broad operator support cannot alone demonstrate that unsupported nodes fail rather than fall back.
 Private exporter and shared producer regression checks stay in source CI, not external consumption. Workflow triggers
 must route corpus, producer, runner, profile, and relevant public API changes to the applicable execution lanes.
@@ -592,19 +595,15 @@ cross-workflow artifact service is required. Profiles contain setup and reasoned
 goldens, models, tolerances, or validators. Retain reports/logs even on failure, with exact case selection, revisions,
 runtime/profile identity, and available plugin/device provenance.
 
-### Source-kit and plugin validation
+### Kit and plugin validation
 
-Source-kit validation uses a matching shared runtime and limited sample plugin built from the same revision and
+Kit validation uses a matching shared runtime and limited sample plugin built from the same revision and
 configuration. Reuse an existing source-build producer rather than adding a full ORT build solely for this fixture.
-The external consumer depends on that producer and downloads narrow source-kit, case/scenario, and native-fixture
-artifacts by immutable IDs. This publication and reusable consumer are implemented in the Windows CPU workflow DAG;
-remote workflow execution remains pending.
+The producer packages the kit from its build, and the consumer downloads the kit, runtime, and sample plugin by
+immutable artifact ID. This is implemented in the Windows CPU workflow DAG; remote workflow execution remains pending.
 
-Preparation checks out the same commit for CI scripts and compiles the packaged source outside that checkout, not a
-staged prebuilt runner. Build-time tooling is allowed; isolation is a focused final native-execution check with
-source/build directories unavailable and Python removed from the execution environment.
-Verify source revision agreement, safe paths, supported structure, and native dependency closure;
-retain configure/build/test logs even on failure. Reuse existing canonical cases, fixture helpers, native comparison,
+The consumer checks out the same commit for its scripts and tests, and builds the kit outside that checkout, not a
+staged prebuilt runner. Retain configure/build/test logs even on failure. Reuse existing canonical cases, fixture helpers, native comparison,
 and scenario checks rather than maintaining a second corpus or validation framework.
 
 Use an explicit bounded selection: the sample plugin supports static equal-shape float32 Mul, including scalar and
@@ -622,11 +621,12 @@ behavior, not real WebGPU or GPU use.
 ### Current CI implementation
 
 [Windows CPU source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner in
-its main build and hands the runner, runtime, and example plugin to the
+its main build, packages a kit from the build, and hands the runner, runtime, example plugin, and kit to the
 [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml). That workflow checks
-out the same revision and runs the generator and source-kit tests, and the runner integration tests against that
-runtime and plugin. It then packages the source kit, builds it outside the checkout against hash-pinned public
-dependencies, runs the kit's unit tests, and runs the integration tests again with the packaged runner. Configure,
+out the same revision and runs the generator and kit packaging tests, and the runner integration tests against that
+runtime and plugin. It then builds the kit that the source build packaged, outside the checkout and against
+hash-pinned public dependencies, runs the kit's unit tests, and runs the integration tests again with the kit's
+runner. Configure,
 build, and test logs are uploaded even on failure. The CPU EP is tested through the adapter in
 `onnxruntime_provider_test`, not through the runner. Plugin EP lanes will add runner steps to their own workflows.
 
@@ -666,7 +666,7 @@ generation alone is insufficient. EP-specific and browser/Wasm continuity remain
 
 ### Phase 4: Continue migration and publish kits
 
-Continue broader repository generic-test migration after the WebGPU milestone. Publish immutable source-kit/case
+Continue broader repository generic-test migration after the WebGPU milestone. Publish immutable kit
 previews, then compatible release/nightly kits with optional prebuilt runners for external CI. Migration completes
 when every generic C++ test in the target set has an equivalent portable replacement in its applicable EP lanes,
 including additions and changes during migration. Clean external runs use only the native runner and dependencies,
