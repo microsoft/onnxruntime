@@ -41,8 +41,9 @@ its options. Python and an ORT source checkout are not required.
 
 ## Quick start
 
-You need an EP op conformance kit and an ORT runtime of the kit's version or later that is compatible with your
-plugin. Match the host architecture and make the plugin's runtime, driver, and library dependencies available.
+You need an EP op conformance kit and a full (not minimal) ORT runtime of the kit's version or later that is
+compatible with your plugin. Match the host architecture and make the plugin's runtime, driver, and library
+dependencies available.
 
 The examples below use Windows x64. Start in the kit root. Choose a work directory outside the kit and replace the
 example runtime and plugin paths with yours.

@@ -19,4 +19,5 @@ Start with the [EP developer guide](docs/EP_DEVELOPER_GUIDE.md).
 
 A kit supports the ORT version in `VERSION_NUMBER` and later versions. Its runner requires a runtime that supports the
 ORT API version of the kit's headers, and its cases may use operator versions that earlier runtimes don't support. To
-test with an earlier ORT version, use the kit for that version.
+test with an earlier ORT version, use the kit for that version. The runtime must be a full ORT build: minimal builds
+cannot load ONNX models or report which EP each node was assigned to.
