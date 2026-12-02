@@ -28,6 +28,7 @@
 #include "test/autoep/test_autoep_utils.h"
 #include "test/util/include/api_asserts.h"
 #include "test/util/include/asserts.h"
+#include "test/util/include/temp_dir.h"
 
 extern std::unique_ptr<Ort::Env> ort_env;
 extern "C" void ortenv_setup();
@@ -531,20 +532,19 @@ TEST(OrtEpLibrary, LoadUnloadPluginLibraryCxxApi) {
 // The library path in EP metadata is UTF-8, including characters that the active code page cannot represent.
 TEST(OrtEpLibrary, LibraryPathMetadataIsUtf8) {
   const auto& info = Utils::example_ep_info;
-  const auto directory = std::filesystem::temp_directory_path() / std::filesystem::path(u8"ort_autoep_test_\u4e2d");
+  TemporaryDirectory temp_dir{ORT_TSTR("library_path_metadata_utf8_\u4e2d")};
   std::error_code error;
-  std::filesystem::remove_all(directory, error);
-  ASSERT_TRUE(std::filesystem::create_directories(directory, error)) << error.message();
+  const auto directory = std::filesystem::absolute(temp_dir.Path(), error);
+  ASSERT_FALSE(error) << error.message();
   const auto library_path = directory / info.library_path.filename();
   ASSERT_TRUE(std::filesystem::copy_file(info.library_path, library_path, error)) << error.message();
 
   // The example EP names itself after its registration name.
   const std::string& registration_name = info.registration_name;
   ort_env->RegisterExecutionProviderLibrary(registration_name.c_str(), library_path.c_str());
-  auto cleanup = gsl::finally([&]() {
+  // Declared after temp_dir, so the library is unloaded before the directory is deleted.
+  auto unregister = gsl::finally([&]() {
     ort_env->UnregisterExecutionProviderLibrary(registration_name.c_str());
-    std::error_code ignored;
-    std::filesystem::remove_all(directory, ignored);
   });
 
   const auto ep_devices = ort_env->GetEpDevices();
