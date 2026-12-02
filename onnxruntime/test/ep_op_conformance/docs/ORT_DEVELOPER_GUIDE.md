@@ -92,7 +92,8 @@ $Runtime = Join-Path $OrtBuild 'Release/onnxruntime.dll'
 ```
 
 The runner target also builds the shared runtime; case generation remains separate. It reuses parent dependency
-targets but builds against the bundled API 24 headers. Parent integration requires a nonminimal shared-library
+targets and builds against ORT's public headers, which the build copies flat into `ep_op_conformance/ort_include`, as
+in an ORT release package. Parent integration requires a nonminimal shared-library
 build with C++ exceptions enabled. Cross-compilation, Android/iOS, and Emscripten integration are not enabled.
 For a runner-only build, see the [source-kit guide](SOURCE_KIT.md#build).
 
@@ -227,7 +228,8 @@ only through the C API.
 ## Packaging the source kit
 
 ```powershell
-python "$Conformance/tools/package_source_kit.py" --output "$RunRoot/source-kit"
+python "$Conformance/tools/package_source_kit.py" --output "$RunRoot/source-kit" `
+  --ort-include (Join-Path $OrtBuild 'ep_op_conformance/ort_include')
 ```
 
 Source kits contain only runner and EP op conformance library sources, bundled public headers, build files, build

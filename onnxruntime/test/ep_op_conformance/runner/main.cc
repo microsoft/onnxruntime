@@ -38,8 +38,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// The ORT API version of the bundled headers, which the runner is built against. The runtime under test must support
-// it.
+// The ORT API version of the headers the runner is built against. The runtime under test must support it.
 constexpr uint32_t kOrtApiVersion = ORT_API_VERSION;
 
 // Loads the ORT runtime under test by path so the runner works with any compatible ORT build.

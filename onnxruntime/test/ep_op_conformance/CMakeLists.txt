@@ -105,9 +105,9 @@ if(EP_OP_CONFORMANCE_BUILD_TESTS)
 endif()
 
 if(NOT PROJECT_IS_TOP_LEVEL)
-  # Don't inherit a parent build's directory-wide include directories. In ONNX Runtime's build they include its own,
-  # newer API headers, which the runner would otherwise use instead of its bundled ones. The library gets its
-  # dependencies' include directories from their targets.
+  # Don't inherit a parent build's directory-wide include directories, so that this build sees the same headers as a
+  # standalone build of an EP op conformance kit. In ONNX Runtime's build they include ORT source directories, which
+  # are not ORT's public headers. The library gets its dependencies' include directories from their targets.
   set_property(DIRECTORY PROPERTY INCLUDE_DIRECTORIES "")
 endif()
 

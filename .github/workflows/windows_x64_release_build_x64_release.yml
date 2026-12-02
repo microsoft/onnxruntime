@@ -107,6 +107,7 @@ jobs:
           Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" "$infrastructure/bin"
           Copy-Item "$build/ep_op_conformance/runner/RelWithDebInfo/ep_op_conformance_test_runner.exe" "$infrastructure/bin"
           Copy-Item "$build/RelWithDebInfo/example_plugin_ep.dll" "$infrastructure/bin"
+          Copy-Item "$build/ep_op_conformance/ort_include" "$infrastructure/ort_include" -Recurse
 
       - name: Publish EP Op Conformance Infrastructure Build Inputs
         id: conformance-build

@@ -24,8 +24,10 @@ and run `ctest --test-dir "$Build" -C Release --output-on-failure`. These tests 
 For other native platforms, adapt the generator and executable/shared-library names. `Release` is an example build
 configuration, not a requirement; single-configuration generators select it with `-DCMAKE_BUILD_TYPE=Release`.
 
-The kit bundles ORT 1.24.4 public headers (API 24) under `runner/ort_1_24_4`, with upstream provenance recorded there.
-Both standalone and parent builds use this fixed baseline. No separate ORT SDK input is needed.
+The kit contains ORT's public C/C++ API headers under `runner/ort_include`, copied from the ORT build it was packaged
+from, as in an ORT release package. The runner requires a runtime that supports their ORT API version. To build
+against another ORT release's headers instead, set `EP_OP_CONFORMANCE_ORT_INCLUDE_DIR` to that release package's
+`include` directory.
 CMake downloads the hash-pinned public dependencies declared in the root `CMakeLists.txt`. No ORT checkout, source build,
 private headers, or private libraries are needed.
 Python may be used by dependency generation during the build. The license, third-party notices, and version file

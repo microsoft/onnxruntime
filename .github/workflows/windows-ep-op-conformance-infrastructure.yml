@@ -78,7 +78,8 @@ jobs:
           $kit = "$env:RUNNER_TEMP/ep-op-conformance-kit"
           $build = "$env:RUNNER_TEMP/ep-op-conformance-build"
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/ep-op-conformance-diagnostics" | Out-Null
-          & python -B onnxruntime/test/ep_op_conformance/tools/package_source_kit.py --output $kit
+          & python -B onnxruntime/test/ep_op_conformance/tools/package_source_kit.py --output $kit `
+            --ort-include "$env:RUNNER_TEMP/ep-op-conformance-inputs/ort_include"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
           $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'

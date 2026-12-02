@@ -163,10 +163,10 @@ an explicit owner when an assertion is classified there; do not silently discard
 ## Pilot versus extraction readiness
 
 The bounded pilot proves infrastructure, not continuity. The revised contract uses a native C++20 runner with public
-ORT headers, ONNX protobuf, and nlohmann JSON, dynamically loading an ORT runtime supporting API 24. Python
-generates/tests data only.
-CPU uses an ordinary session; legacy EPs use applicable public append APIs; plugin EPs use registration,
-`GetEpDevices`, and `AppendExecutionProvider_V2`. Legacy provider DLLs are not automatically plugin API libraries.
+ORT headers, ONNX protobuf, and nlohmann JSON, dynamically loading an ORT runtime that supports the API version of
+those headers. Python generates/tests data only.
+The runner hosts plugin EPs through registration, `GetEpDevices`, and `AppendExecutionProvider_V2`; built-in EPs use
+the adapter. Legacy provider DLLs are not automatically plugin API libraries.
 Requested unavailable providers/devices fail explicitly; the pilot is not a universal adapter implementation.
 
 The revised bounded contract covers inline dense float32, successful cases in runtime-supported domains, exact dtype/shape,

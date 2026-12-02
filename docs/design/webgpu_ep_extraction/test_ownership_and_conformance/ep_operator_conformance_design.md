@@ -433,7 +433,7 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
     CMakeLists.txt
     arguments.h, arguments.cc
     main.cc
-    ort_1_24_4/
+    ort_include/
     test/
   library/
     CMakeLists.txt
@@ -449,19 +449,18 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
 ```
 
 The source kit includes only runner and EP op conformance library sources, standalone build files, dependency declarations,
-applicable notices, build documentation, and the vendored ORT 1.24.4 public headers (API 24) under
-`runner/ort_1_24_4`. Case definitions,
-profiles, Python tooling/tests/requirements, and CI scripts remain in the repository. Both standalone and
-parent ORT builds use this fixed header baseline independently of the runtime under test. No external ORT SDK
-header input is required. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
+applicable notices, build documentation, and ORT's public C/C++ API headers under `runner/ort_include`, copied from
+the ORT build the kit is packaged from. ORT's own build stages the same flat header set, as in an ORT release
+package, so the in-repository and kit builds of the runner use the same headers. Case definitions,
+profiles, Python tooling/tests/requirements, and CI scripts remain in the repository. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
 at build time. A built runner requires only cases, a profile, a compatible native runtime/provider, and their native
 dependencies at execution. Offline dependency acquisition is not an initial requirement.
 
 Runner binaries are platform-specific; generated cases and contracts should be platform-neutral. Source availability
 does not establish portability on untested platforms. The initial source-kit CI target is Windows x64. Runner and
 cases are supported only as a same-commit pair; recording that commit in published packages is part of release
-publication work. Third-party dependency downloads retain their checksums. API 24 is the runner minimum, not a promise
-that a particular plugin built against newer headers works on ORT 1.24.
+publication work. Third-party dependency downloads retain their checksums. The runner requires a runtime that
+supports the ORT API version of the headers it is built against.
 
 Packaging in PR CI should exercise the eventual release-preparation path, but ephemeral CI artifacts are not published
 release kits. Release/nightly ownership, version policy, publication, and platform coverage remain separate follow-up

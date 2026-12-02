@@ -2110,6 +2110,15 @@ if(TARGET onnxruntime_provider_test OR onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_
   endif()
 
   set(EP_OP_CONFORMANCE_BUILD_RUNNER ${onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER})
+  if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
+    # The runner builds against ORT's public C/C++ API headers in a flat directory, as in an ORT release package. This
+    # directory is also what an EP op conformance kit packaged from this build contains.
+    set(EP_OP_CONFORMANCE_ORT_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/ep_op_conformance/ort_include")
+    foreach(header ${ONNXRUNTIME_PUBLIC_HEADERS})
+      get_filename_component(header_name "${header}" NAME)
+      configure_file("${header}" "${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}/${header_name}" COPYONLY)
+    endforeach()
+  endif()
   # The infrastructure's own tests are built only alongside the runner, and need GoogleTest from the unit test build.
   if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER AND onnxruntime_BUILD_UNIT_TESTS)
     set(EP_OP_CONFORMANCE_BUILD_TESTS ON)
