@@ -135,8 +135,8 @@ readable JSON (canonical at transfer)
   -> JSON report + exit status
 ```
 
-Both paths reach executable artifacts only through the generator; CI never runs the exporter. See the
-[exporter-to-JSON plan](cpp_exporter_json_plan.md).
+Both paths reach executable artifacts only through the generator; CI never runs the exporter. See
+[Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/docs/ORT_DEVELOPER_GUIDE.md#converting-existing-c-tests).
 
 The model owns graph structure, attributes, opsets, graph types/shapes, and initializer roles. Named ONNX
 `TensorProto` files own concrete input/expected-output payloads. The manifest owns identity, paths, comparisons,
@@ -719,5 +719,5 @@ validation. Pilot completion is infrastructure evidence only, not extraction rea
 - Define the compatibility policy for provider profiles and run reports, and finalize provenance and deterministic
   conversion/generation checks.
 - Merge runner source and generated cases into one kit per commit, and remove `schema_version` from case manifests.
-  Its removal from authoring JSON is part of the [exporter-to-JSON plan](cpp_exporter_json_plan.md).
+  Authoring JSON no longer has it.
 - Define release artifacts, dependency packaging, large-data distribution, and later host integration separately.

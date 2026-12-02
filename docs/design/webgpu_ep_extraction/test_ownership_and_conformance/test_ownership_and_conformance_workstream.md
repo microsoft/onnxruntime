@@ -109,8 +109,9 @@ they migrate. A thin in-tree consumer may reuse artifacts and shared validation;
 
 ## C++ migration workflow
 
-Direct JSON export from `OpTester` is implemented as offline migration tooling (see the
-[exporter-to-JSON plan](cpp_exporter_json_plan.md)); no existing case has been migrated yet:
+Direct JSON export from `OpTester` is implemented as offline migration tooling (see
+[Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/docs/ORT_DEVELOPER_GUIDE.md#converting-existing-c-tests));
+no existing case has been migrated yet:
 
 The target C++ tests define the migration scope. Migration moves a test from C++ to the canonical conformance form
 and removes the original C++ case. It requires equivalent execution and assertions in blocking CI for every applicable
