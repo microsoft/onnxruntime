@@ -15,7 +15,8 @@ Repository skills are available in [`.github/skills`](.github/skills/). Load eac
 requested task, subsystem, or behavior.
 
 For code reviews, follow the `/code-review` skill in addition to relevant domain skills and matching path-scoped
-instructions.
+instructions. For large or cross-cutting changes, use the `/orchestrated-code-review` skill when the agent environment
+can launch subagents.
 
 ## Build, Test, and Lint
 

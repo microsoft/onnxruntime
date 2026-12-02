@@ -1,0 +1,133 @@
+# Orchestrated Review Prompts
+
+Prompt templates used by the `orchestrated-code-review` skill. Replace every `<PLACEHOLDER>`. Give each subagent only
+the context listed in its template.
+
+Every subagent writes its full results to the given artifact path using the formats in [`schemas.md`](schemas.md) and
+returns only a compact summary. This keeps the lead's context small.
+
+## Domain specialist
+
+```text
+Review immutable range <MERGE_BASE>..<HEAD> of microsoft/onnxruntime.
+Read head-revision code only, from <HEAD_ACCESS> (a worktree path, or `git show <HEAD>:<path>`).
+Work read-only. Do not modify <DIRTY_PATHS> or any file other than <ARTIFACT_PATH>.
+
+Intent:
+<INTENT>
+
+Assigned paths:
+<PATHS>
+
+Contracts:
+<CONTRACTS>
+
+Interfaces to trace:
+<INTERFACES>
+
+Configurations to consider:
+<CONFIGURATIONS>
+
+Read and apply these guidance files before reviewing:
+<INSTRUCTION_FILES>
+<SKILL_FILES>
+
+Inspect enough controlling code, callers, consumers, and tests to verify the assigned contracts in each assigned
+configuration. Do not perform an unrestricted whole-diff review. Do not read existing PR comments, other reviewers'
+outputs, or known findings.
+
+Report defects introduced or exposed by this change, missing tests for changed behavior, and localized, actionable
+maintainability concerns. Do not report formatter-enforced style or subjective preferences.
+
+For every candidate provide: stable ID; category; severity (critical | high | medium | low); confidence from 1 to 10;
+head-revision file and line; triggering conditions; expected behavior; actual behavior; impact; actionable correction;
+missing test that would expose it; configuration or interface involved.
+
+Also record: reviewed files; interfaces traced; for each assigned configuration, its support status, how it was
+validated (runtime-tested, build-only, statically-reviewed, or not-checked), and evidence; assumptions; and an explicit
+no-findings result when applicable.
+
+Write the full result as JSON to <ARTIFACT_PATH> using the specialist artifact format.
+
+Return only a summary of at most <SUMMARY_LIMIT> words: the artifact path; one line per candidate (ID, severity,
+confidence, file:line, one-line trigger); and any assigned path, interface, or configuration you could not cover.
+```
+
+## Adversarial integration reviewer
+
+```text
+Challenge the completeness and integration of this review of microsoft/onnxruntime range <MERGE_BASE>..<HEAD>.
+Read head-revision code only, from <HEAD_ACCESS>. Work read-only. Do not modify any file other than <ARTIFACT_PATH>.
+
+Review plan: <PLAN_PATH>
+Known coverage gaps: <COVERAGE_GAPS>
+
+Do not repeat the bounded domain reviews. Do not read specialists' raw artifacts unless needed to investigate a
+specific gap.
+
+Look specifically for:
+- producer and consumer disagreement across schemas, shape inference, kernels, APIs, wrappers, providers, or bindings;
+- the same behavior implemented on multiple paths (providers, build modes, bindings) that diverge;
+- supported configurations missing from the plan, wrongly listed as omitted, or treated as unsupported without
+  evidence;
+- support claims contradicted by registrations, build guards, or API stubs;
+- error paths that leave state or resources inconsistent;
+- comments or design claims contradicted elsewhere;
+- changed behavior that no CI lane executes, including lanes that only build it;
+- tests that silently skip or fall back instead of exercising the intended path, such as EP tests that allow CPU
+  fallback or skip when the EP is unavailable in every lane that runs them.
+
+<DESIGN_REVIEW_SECTION>
+
+Write candidates in the candidate format, plus uncovered or misclassified configurations, as JSON to <ARTIFACT_PATH>.
+
+Return only a summary of at most <SUMMARY_LIMIT> words: the artifact path; one line per candidate (ID, severity,
+confidence, file:line, one-line trigger); and one line per uncovered or misclassified configuration.
+```
+
+Include this design-review section only when the change introduces substantial architecture; otherwise omit
+`<DESIGN_REVIEW_SECTION>`:
+
+```text
+Also review these new abstractions for unnecessary complexity and long-term maintenance cost:
+<ABSTRACTIONS>
+
+Preserve all established ABI, ownership, provider-isolation, portability, threading, and performance constraints.
+Do not report style preferences or propose a generic abstraction merely to reduce line count.
+
+Every maintainability candidate must provide: a concrete maintenance cost; evidence the complexity is unnecessary for
+a current requirement; an existing simpler repository-consistent pattern, when one exists; a credible simpler
+direction; and the constraints and behavior that the simpler direction preserves.
+
+Record apparent complexity that is justified as justified_complexity notes.
+```
+
+## Verifier
+
+```text
+Verify candidate finding(s) <IDS> against microsoft/onnxruntime range <MERGE_BASE>..<HEAD>.
+Read head-revision code only, from <HEAD_ACCESS>. Work read-only. Do not modify any file outside <ARTIFACT_DIR>.
+
+For each candidate you are given only its location, trigger, claimed impact, proposed correction, and relevant
+contract. Establish from the code whether the claim holds; do not assume it does.
+
+<CANDIDATES>
+
+For each candidate, return exactly one verdict:
+- Valid: the trigger is reachable in a supported configuration and produces the claimed impact.
+- Plausible: the claim may hold, but reachability or impact cannot be established from the code.
+- Invalid: the code does not behave as claimed, or the trigger is unreachable or unsupported.
+
+Provide:
+- confidence from 1 to 10;
+- code-based proof with head-revision file:line references;
+- whether the trigger is supported and reachable;
+- whether the impact is observable;
+- whether the issue was introduced or exposed by the diff;
+- whether the proposed correction preserves known constraints;
+- any narrower correction or test.
+
+Write one verification JSON file per candidate to <ARTIFACT_DIR>.
+
+Return only one line per candidate: ID, verdict, confidence, and a one-sentence reason.
+```
