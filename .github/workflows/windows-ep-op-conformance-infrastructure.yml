@@ -50,9 +50,6 @@ jobs:
           # ORT's Windows CI requirements are expected to include them, at the versions ORT's CI generates cases with.
           python -m pip install -r tools/ci_build/github/windows/python/requirements.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Not a tool dependency: provides the oldest supported ORT runtime for the runner integration tests.
-          python -m pip install onnxruntime==1.24.4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Tools And Runner
         run: |
@@ -94,14 +91,13 @@ jobs:
           & $ctest --test-dir "$build" -C RelWithDebInfo --output-on-failure *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"; exit 1 }
 
-      - name: Test Packaged Runner With Minimum Runtime
+      - name: Test Packaged Runner
         run: |
+          $root = "$env:RUNNER_TEMP/ep-op-conformance-inputs"
           $build = "$env:RUNNER_TEMP/ep-op-conformance-build"
           $runner = "$build/runner/RelWithDebInfo/ep_op_conformance_test_runner.exe"
-          $runtime = & python -I -c "import onnxruntime; from pathlib import Path; assert onnxruntime.__version__ == '1.24.4'; print(Path(onnxruntime.__file__).parent / 'capi' / 'onnxruntime.dll')"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & python -B onnxruntime/test/ep_op_conformance/test/test_runner_integration.py `
-            --runner $runner --runtime $runtime
+          & python -B onnxruntime/test/ep_op_conformance/test/test_runner_integration.py --runner $runner `
+            --runtime "$root/bin/onnxruntime.dll" --plugin-library "$root/bin/example_plugin_ep.dll"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Preserve Infrastructure Diagnostics

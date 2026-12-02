@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Standalone EP op conformance runner: runs generated cases on a plugin EP, or on the CPU EP as a baseline, through
-// the public API of an ORT runtime loaded at run time.
+// Standalone EP op conformance runner: runs generated cases on a plugin EP through the public API of an ORT runtime
+// loaded at run time.
 
 #include <cstdint>
 #include <filesystem>
@@ -165,7 +165,6 @@ class OrtCaseSession : public CaseSession {
   Ort::Session session_;
 };
 
-// Creates a session through the public API. Without devices, ORT's default CPU EP runs the model.
 Result<std::unique_ptr<CaseSession>> CreateOrtSession(Ort::Env& env, const Case& test_case,
                                                       const SessionSettings& settings,
                                                       const std::vector<Ort::ConstEpDevice>& devices,
@@ -179,37 +178,13 @@ Result<std::unique_ptr<CaseSession>> CreateOrtSession(Ort::Env& env, const Case&
     if (settings.disable_cpu_fallback) {
       session_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
     }
-    if (!devices.empty()) {
-      session_options.AppendExecutionProvider_V2(env, devices, options);
-    }
+    session_options.AppendExecutionProvider_V2(env, devices, options);
     Ort::Session session(env, test_case.model.data(), test_case.model.size(), session_options);
     return std::unique_ptr<CaseSession>(std::make_unique<OrtCaseSession>(std::move(session)));
   } catch (const std::exception& error) {
     return Status::Error(error.what());
   }
 }
-
-// The built-in CPU EP, as a baseline.
-class CpuEpCaseRunner : public EpCaseRunner {
- public:
-  CpuEpCaseRunner(Ort::Env& env, const Profile& profile) : EpCaseRunner(profile.ep_name, profile.skips), env_(env) {
-    if (profile.ep_name != "CPUExecutionProvider") {
-      throw std::runtime_error("Built-in target is unavailable: " + profile.ep_name +
-                               "; the runner supports plugin EPs and the built-in CPU EP");
-    }
-    if (!profile.options.empty()) {
-      throw std::runtime_error("CPU target does not accept provider options");
-    }
-  }
-
- private:
-  Result<std::unique_ptr<CaseSession>> CreateSession(const Case& test_case,
-                                                     const SessionSettings& settings) override {
-    return CreateOrtSession(env_, test_case, settings, {}, {});
-  }
-
-  Ort::Env& env_;
-};
 
 // A plugin EP, loaded from the profile's library.
 class PluginEpCaseRunner : public EpCaseRunner {
@@ -269,16 +244,14 @@ int Main(int argc, char** argv) {
   Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
   auto profile = LoadProfile(arguments.profile);
   ThrowIfError(profile);
-  std::unique_ptr<EpCaseRunner> runner;
-  if (profile.value().plugin) {
-    runner = std::make_unique<PluginEpCaseRunner>(env, profile.value());
-  } else {
-    runner = std::make_unique<CpuEpCaseRunner>(env, profile.value());
+  if (!profile.value().plugin) {
+    throw std::runtime_error("The runner tests plugin EPs; built-in EPs are tested by ONNX Runtime's own tests");
   }
+  PluginEpCaseRunner runner(env, profile.value());
 
   auto cases = LoadCases(arguments.cases);
   ThrowIfError(cases);
-  const auto report = runner->RunAll(cases.value());
+  const auto report = runner.RunAll(cases.value());
 
   // A run that executed no case, because every selected case was skipped, tested nothing and does not pass.
   const bool passed = report.ok() && report.passed > 0;

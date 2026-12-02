@@ -42,8 +42,8 @@ Two hosts execute the shared corpus, both built on one EP op conformance library
   sessions with the same `DefaultXxxExecutionProvider()` factories that `OpTester` uses, so EP configuration matches
   the C++ tests being replaced. It runs wherever `onnxruntime_provider_test` already runs, including Android, iOS, and
   Wasm, and in every build variant.
-- The **standalone runner** is the public-API consumer for plugin EPs, with the CPU EP as a baseline. It replaces
-  `onnxruntime_provider_test`'s dynamic plugin EP support for conformance. It has no other built-in EP support.
+- The **standalone runner** is the public-API consumer for plugin EPs only. It replaces `onnxruntime_provider_test`'s
+  dynamic plugin EP support for conformance. Built-in EPs, including CPU, use the adapter.
 
 ## EP lane inventory
 
@@ -51,7 +51,7 @@ Derived from checked-in workflow files. R0 re-verifies it against recent CI runs
 
 | EP | Lanes executing tests today | Host | Readiness work |
 | --- | --- | --- | --- |
-| CPU | Windows, Linux, macOS, Android emulator, iOS simulator, Wasm | Adapter; runner baseline in infrastructure CI | Adapter in every lane and variant |
+| CPU | Windows, Linux, macOS, Android emulator, iOS simulator, Wasm | Adapter | Adapter in every lane and variant |
 | CUDA | Windows; Linux (build/test split); no-cuDNN variants; Windows and Linux CUDA plugin lanes | Adapter for built-in lanes; runner for plugin lanes | Plugin lanes need a runner step with a CUDA plugin profile |
 | TensorRT | Windows; Linux (build/test split) | Adapter | TensorRT builds restrict `OpTester` to TensorRT only. Whether built-in TensorRT lanes are required is open; see open questions. |
 | OpenVINO | Windows and Linux, CPU device | Adapter | Whether built-in OpenVINO lanes are required is open; see open questions. |
@@ -114,7 +114,8 @@ R0 comes first. R1 precedes R2 and R3. R4 and R5 may proceed in parallel.
 - Define the host interface: create a session for a case under the shared session settings (CPU fallback disabled,
   graph optimizations disabled), report node-to-EP assignment, and run a dataset. This is `EpCaseRunner`, whose
   private `CreateSession` hook hosts implement, and `CaseSession`.
-- Reduce the runner to plugin EPs and the CPU baseline, removing its other built-in EP paths and profile options.
+- Reduce the runner to plugin EPs, removing its built-in EP paths. Its CPU EP baseline was later removed as well,
+  since the adapter covers the CPU EP.
 
 **Exit:** the runner uses the library and its existing tests pass; the library has focused unit tests. Building and
 testing it with exceptions disabled is left to the no-exception lanes in R4.

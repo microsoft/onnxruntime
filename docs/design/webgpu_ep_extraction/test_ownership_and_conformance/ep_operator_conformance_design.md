@@ -72,7 +72,7 @@ The design separates case authorship, case distribution, and execution:
 3. **EP op conformance library and hosts**: an exception-free library loads and validates those artifacts and
   profiles, runs each case (skips, session settings, assignment checks, execution, comparison), and builds the report.
   Hosts derive from the library's `EpCaseRunner` and supply only session creation for their EP. The standalone runner
-  hosts plugin EPs, plus the CPU EP as a baseline, through the public API. A GoogleTest adapter in
+  hosts plugin EPs through the public API. A GoogleTest adapter in
   `onnxruntime_provider_test` hosts built-in EPs with `OpTester`'s provider factories, in every lane and build variant
   that runs that test binary. See the [migration readiness plan](migration_readiness_plan.md#conformance-hosts).
 4. **Provider profile** supplies target setup, options, and explicit support expectations, not alternate models,
@@ -101,7 +101,7 @@ The EP op conformance suite should be a second layer:
 
 ORT owns canonical portable cases, producer tools, shared execution/validation code, and migration verification.
 The current pilot lives under `onnxruntime/test/ep_op_conformance/`, with `cases/basic.json`, `tools/create_cases_from_json.py`,
-`runner/`, and `examples/`. The private producer is in `unittest_util/ep_op_conformance_export.cc` and `base_tester`.
+`library/`, and `runner/`. The private producer is in `unittest_util/ep_op_conformance_export.cc` and `base_tester`.
 The current draft contracts below describe the bounded pilot; they are not formal JSON Schema implementations.
 Broader schemas and release-kit packaging remain future work.
 
@@ -297,7 +297,7 @@ For an ordinary operator conformance case, the runner should:
 1. Load a compatible ORT runtime and configure the requested target through its public setup adapter.
 2. Apply the requested EP options.
 3. Create a session with CPU fallback disabled through `session.disable_cpu_ep_fallback`, unless the CPU EP is
-   itself the target.
+   itself the target, which only the built-in adapter tests.
 4. Load the generated or packaged model.
 5. Enable `session.record_ep_graph_assignment_info` and use public assignment APIs to require the named nodes on the
   named target EP. Default to `ORT_DISABLE_ALL`; required transforms can still occur, so missing nodes cannot pass.
@@ -306,7 +306,7 @@ For an ordinary operator conformance case, the runner should:
 8. Record diagnostics without changing the defined outcome.
 
 Disabling CPU fallback is essential. A correct result produced by the CPU EP does not demonstrate conformance of the
-target EP. The exception is the CPU reference run, where the CPU EP is the target: there is nothing to fall back
+target EP. The exception is the adapter's CPU EP run, where the CPU EP is the target: there is nothing to fall back
 from, and ORT rejects a session that disables CPU fallback while nodes are assigned to the CPU EP.
 
 Public assignment evidence plus successful execution establishes dispatch under this contract, not the EP's internal
@@ -319,7 +319,7 @@ passes each host the session settings to apply:
 
 | Target | Host and setup | Fallback and assignment |
 | --- | --- | --- |
-| Built-in CPU | Runner baseline: implicit CPU registration on an ordinary session. Adapter: `OpTester`'s CPU factory | Do not disable CPU fallback; require `CPUExecutionProvider` |
+| Built-in CPU | Adapter in `onnxruntime_provider_test`, using `OpTester`'s CPU factory | Do not disable CPU fallback; require `CPUExecutionProvider` |
 | Other built-in EP | Adapter in `onnxruntime_provider_test`, using `OpTester`'s `DefaultXxxExecutionProvider()` factory | Forbid CPU fallback and require the canonical target EP name |
 | Plugin EP | Runner: register library, `GetEpDevices`, select device, `AppendExecutionProvider_V2` | Forbid CPU fallback and require the reported target EP name |
 
@@ -393,19 +393,18 @@ values, or validators. It must not become a second `GetCapability()` implementat
 | Field | Meaning and constraints |
 | --- | --- |
 | `schema_version` | Required integer `1` |
-| `kind` | Required `plugin`, or `builtin` for the CPU EP baseline; CPU is `builtin`, not a third kind |
+| `kind` | Required `plugin`, or `builtin` for a built-in EP profile read by the adapter |
 | `ep_name` | Required canonical full EP name for selection and assignment; the only provider identity field |
-| `options` | Optional string-to-string EP options map, default empty; CPU accepts no options |
+| `options` | Optional string-to-string EP options map, default empty; built-in profiles accept no options |
 | `skips` | Optional exact case-ID to nonempty reason map, default empty; IDs naming no selected case are reported as `unmatched_skips`; include a tracking issue where practical |
 | `library` | Plugin-only required library path; relative to the profile directory unless absolute |
 | `registration_name` | Plugin-only required library registration name, distinct from the EP's canonical identity |
 | `device_index` | Plugin-only nonnegative integer, default zero, indexing devices matching `ep_name` |
 
 `provider_name` is not a supported field. Built-in profiles cannot contain plugin fields. The runner accepts only
-`builtin` with `CPUExecutionProvider`, which uses implicit registration while retaining output and assignment checks.
-Other built-in EPs are tested by the adapter in ORT's own test build, which uses `OpTester`'s provider factories rather
-than runner profiles; it keeps per-EP skip lists with reasons. ORT 1.24.4 checks cover CPU execution through the
-runner; non-CPU built-in execution is not yet established.
+plugin profiles. Built-in EPs, including CPU, are tested by the adapter in ORT's own test build, which uses
+`OpTester`'s provider factories and reads built-in profiles only for their per-EP skip lists with reasons. Non-CPU
+built-in execution is not yet established.
 
 Plugins register the library, enumerate `GetEpDevices()`, filter by `ep_name`, select the index, and append via
 `AppendExecutionProvider_V2`. No matching device is an error, never CPU substitution or mass skip. Broader capability
@@ -585,7 +584,7 @@ between build/test jobs. Generation reuses the ORT build's Python environment an
 an installed ORT wheel as an output oracle.
 There is no generation cache or incremental update. Existing output directories are rejected; never hand-edit
 generated files. Negative fixtures remain separate from canonical positives. CI preparation records installed NumPy,
-ONNX, and protobuf versions. The dedicated CPU job invokes only the native runner against the canonical corpus.
+ONNX, and protobuf versions.
 
 Independent EP workflows may initially regenerate using the same source revision and compatible producer dependencies,
 recording their actual versions. PR changes use their own cases/generator, not a mutable latest-main archive or a cache
@@ -618,30 +617,19 @@ must appear in `unmatched_skips`. Missing runtime
 dependencies cannot satisfy a negative test. Do not auto-skip failures or require this fixture to support the growing
 entire corpus.
 
-Keep a small separate CPU smoke against pinned ORT 1.24.4 to prove the minimum API path. The current-source sample
-plugin requests the current header API and must run only with its matching runtime, not be forced onto 1.24 by
-weakening compatibility declarations. This integration smoke proves harness behavior, not real WebGPU or GPU use.
+The current-source sample plugin must run only with its matching runtime. This integration smoke proves harness
+behavior, not real WebGPU or GPU use.
 
 ### Current CI implementation
 
 [Windows CPU source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner in
-its main build, generates the canonical cases, and hands off two bundles to independent reusable workflows. The
-[generic provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml), called with
-`ep-name: CPUExecutionProvider`, receives the main-build runner and runtime, the generated cases, and the CPU profile.
-It runs the native executable directly, without a checkout, Python, the example plugin, or infrastructure tests, and
-retains its report even on failure. Other Windows EP callers can reuse the same bundle layout with a target-specific
-profile and compatible native libraries. Callers supply the expected `ep-name`, which the report's profile EP name must
-match, and runner labels for hosts with the required hardware, drivers, and dependencies. The profile, not the display
-label, selects the EP. This does not add provider adapters or non-Windows host support.
-
-The [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) checks out the same
-revision and receives the main build's runner, runtime, and example plugin. It runs the generator and source-kit tests,
-and the runner integration tests against that runtime and plugin. It then packages the source kit, builds it outside
-the checkout against the vendored ORT 1.24.4 headers and hash-pinned public dependencies, runs the kit's unit tests,
-and runs the integration tests with the packaged runner against ORT 1.24.4, the oldest supported runtime; the example
-plugin is not run against that runtime. Configure, build, and test logs are uploaded even on failure. CPU conformance
-and infrastructure validation depend only on the common ORT build, not on each other's results. Branch-protection
-owners must review their separate check names.
+its main build and hands the runner, runtime, and example plugin to the
+[infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml). That workflow checks
+out the same revision and runs the generator and source-kit tests, and the runner integration tests against that
+runtime and plugin. It then packages the source kit, builds it outside the checkout against hash-pinned public
+dependencies, runs the kit's unit tests, and runs the integration tests again with the packaged runner. Configure,
+build, and test logs are uploaded even on failure. The CPU EP is tested through the adapter in
+`onnxruntime_provider_test`, not through the runner. Plugin EP lanes will add runner steps to their own workflows.
 
 This proves bounded infrastructure, not release publication or WebGPU parity. The
 [workstream](test_ownership_and_conformance_workstream.md#work-packages) owns deliverables, workflow changes,
@@ -689,13 +677,10 @@ WebGPU parity nor repository migration completion.
 ## Validation status
 
 The revised implementation uses C++20, executes once per dataset, rejects authoring/manifest `repeat_count`, accepts
-two profile kinds, and uses only canonical `ep_name`. Local Windows checks pass: 35 exporter tests, 29 generator
-tests, 43 runner integration checks without skips using the matching runtime/sample plugin, and 10 comparator checks.
-CPU and the sample plugin replay the same generated artifacts; staged native runs work without Python
-or source tools on PATH. Minimum-runtime CPU checks pass on ORT 1.24.4, with optional plugin tests reported as
-skipped when not supplied. The pinned-dependency CPU CI bundle passes all nine local native scenarios; the workflow
-has not been run on GitHub. Canonical Azure generic append on 1.24.4 reaches expected CPU-fallback rejection, not
-successful non-CPU inference.
+two profile kinds, and uses only canonical `ep_name`. Local checks pass: the exporter, generator, library, runner,
+and adapter tests on Windows, and the runner integration tests with the matching runtime and sample plugin; the source
+kit also builds and passes its tests with GCC on Linux. The workflows have not been run on GitHub. Canonical Azure
+generic append on 1.24.4 reaches expected CPU-fallback rejection, not successful non-CPU inference.
 
 DirectML on ORT 1.24.4 failed setup because no usable display adapter was available. No successful existing non-plugin
 non-CPU EP run or real WebGPU run is established. Assignment proves ORT target dispatch, not internal hardware use.

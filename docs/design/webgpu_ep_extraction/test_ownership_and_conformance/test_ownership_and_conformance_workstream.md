@@ -172,8 +172,8 @@ Requested unavailable providers/devices fail explicitly; the pilot is not a univ
 The revised bounded contract covers inline dense float32, successful cases in runtime-supported domains, exact dtype/shape,
 absolute-plus-relative comparison with explicit NaN/infinity rules, once-per-dataset execution, required named target
 assignment, and no CPU fallback for non-CPU targets. Neither authoring nor manifest has `repeat_count`; the exporter
-rejects `num_run_calls_ != 1`. Profiles use only `builtin`/`plugin` and canonical `ep_name`, with CPU implicit in the
-built-in path and compatibility adapters internal. The opt-in `ConfigEpOpConformanceExport(json_path, id)` writes one
+rejects `num_run_calls_ != 1`. Profiles use only the `builtin` (adapter) and `plugin` (runner) kinds and a canonical
+`ep_name`. The opt-in `ConfigEpOpConformanceExport(json_path, id)` writes one
 authoring JSON definition before the provider loop and continues original execution; unsupported custom
 verifiers/errors/settings and models the generator cannot rebuild are rejected.
 
@@ -182,18 +182,16 @@ cover Mul, Split, and contrib Gelu fixtures. They use one artifact loader/compar
 neither full generic migration/WebGPU parity nor an existing variant's canonical-source transfer is established.
 
 [Windows CPU source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner in its
-main build and generates the cases. Its independent [provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml), called for CPU, invokes the
-native runner directly against the generated cases and source-built CPU runtime, without CTest registration.
-The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) runs
-the generator, source-kit, and runner integration tests; it does not run the C++ exporter. It also builds the packaged
-source kit outside the checkout and runs the integration tests with that runner against ORT 1.24.4. The integration
-tests check assignment and fallback rejection, failure phases, the all-skipped verdict, and setup errors. CPU
-conformance does not depend on infrastructure test results. This remains local validation, not a remotely passed
-workflow. Windows system libraries and the MSVC redistributable remain host prerequisites.
+main build. The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)
+runs the generator, source-kit, and runner integration tests with the main build's runtime and example plugin; it does
+not run the C++ exporter. It also builds the packaged source kit outside the checkout and reruns the integration tests
+with that runner. The integration tests check assignment and fallback rejection, failure phases, the all-skipped
+verdict, and setup errors. The CPU EP is tested through the adapter, not the runner. This remains local validation,
+not a remotely passed workflow. Windows system libraries and the MSVC redistributable remain host prerequisites.
 
 Local results: the exporter, generator, library, and runner tests pass on Windows, and the source kit also builds and
-passes its tests with GCC on Linux. The runner integration tests pass against the matching runtime and sample plugin,
-and the CPU checks pass on ORT 1.24.4 on Windows and Linux; canonical generic Azure append reaches the expected
+passes its tests with GCC on Linux. The runner integration tests pass against the matching runtime and sample plugin;
+canonical generic Azure append reaches the expected
 CPU-fallback session rejection, not successful Azure inference. DirectML 1.24.4 failed device setup on this host; no
 successful existing non-plugin non-CPU or real WebGPU run is established. The sample plugin validates the harness,
 and assignment proves ORT dispatch rather than internal hardware use. Migration, broader values/validators,
@@ -221,57 +219,42 @@ The [design](ep_operator_conformance_design.md#dependencies-and-ci) defines CI a
 packages define deliverables and dependencies. Dependencies below determine ordering; package numbers do not imply
 a strict sequence and are distinct from the design's generic-test migration phases.
 
-### 1. Main-build integration and CPU CI
+### 1. Main-build integration
 
-**Implemented:** `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON` exposes the existing project using parent public
-dependency targets. The runner target depends on the shared runtime, but registers no provider execution
-with CTest. The Windows source workflow separately generates the complete shared case set into a fresh directory,
-records the source commit, and hands a CPU-only native bundle to a dedicated job
-that invokes the runner directly. Local direct-target and explicit CPU execution checks pass; the normal GitHub
-workflow remains to be exercised.
+**Implemented:** `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON` builds the runner in the main build, using parent
+public dependency targets; the runner target depends on the shared runtime. The Windows source workflow builds the
+runner and hands it, with the runtime and the example plugin, to the infrastructure workflow. The CPU EP runs the
+cases through the adapter in `onnxruntime_provider_test`, not through the runner.
 
 **Deliverables:** expose the standalone runner through the main [CMake entry](../../../../cmake/CMakeLists.txt) and
 enable it in the existing
-[Windows x64 CPU source workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml). Add
-fresh case generation and explicit execution in a dedicated CPU job against its shared runtime with a builtin
-CPU profile. The build switch and job interface above are implemented.
+[Windows x64 CPU source workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml).
 
 **Dependencies:** reuse the existing standalone project and parent-provided public dependency targets under the
 [shared build and artifact requirements](ep_operator_conformance_design.md#shared-build-and-case-artifacts).
 
-**Completion:** direct-target and normal workflow builds pass; CPU executes all applicable canonical IDs with blocking
-assignment/output checks and retained reports. Verify fresh generation, rejection of unsupported configurations,
-and immutable case bytes with source-commit metadata ready for package 2.
+**Completion:** direct-target and normal workflow builds pass, and the infrastructure workflow receives the main
+build's outputs.
 
 ### 2. Source-kit and plugin validation CI
 
-**Implemented:** a separate infrastructure workflow consumes the existing ORT build outputs by immutable ID, runs
-generation/package and replay tests, and publishes three artifacts with source-commit/API/path
-metadata. Its downstream preparation job uses same-commit checkout scripts to build kit-local public sources outside
-the checkout using bundled public headers, then stages matching-plugin and
-minimum-runtime CPU bundles. A fresh native job has no checkout/source/build tree and restricts PATH. This workflow
-does not gate the sibling CPU conformance job. Branch-protection owners must review the separate CPU and
-infrastructure check names. Release publication remains separate. Remote execution is pending. Local rehearsal built the packaged
-source outside the checkout, then passed 20 matching-runtime CPU/plugin scenarios and nine ORT 1.24.4 CPU checks
-after removing the kit's source/build directories. Twenty-eight generation/package regression tests also pass.
+**Implemented:** the [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)
+consumes the main build's runner, runtime, and example plugin by immutable artifact ID. It runs the generator and
+source-kit tests and the runner integration tests against that runtime and plugin, then packages the source kit,
+builds it outside the checkout, runs its unit tests, and reruns the integration tests with the packaged runner.
+Release publication remains separate. Remote execution is pending; local runs pass on Windows, and the kit also builds
+and passes its tests with GCC on Linux.
 
-**Deliverables:** reuse `build_x64_release` outputs in the
-[infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml) to publish narrow
-source-kit, case/scenario, and matching runtime/`example_plugin_ep` fixture artifacts, then validate isolated
-consumption. Keep the [generic provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml) limited to
-profile-selected provider execution, with caller-supplied EP name and Windows runner labels. Use the existing pilot generation/scenario helpers and the
-[source-kit contents](ep_operator_conformance_design.md#distribution); do not add another full ORT build.
+**Deliverables:** reuse `build_x64_release` outputs to validate the source kit and the runner with the example plugin;
+do not add another full ORT build.
 
-**Dependencies:** packaging may proceed alongside package 1, but consumption needs its exact positive artifacts and a
-verified matching fixture. Call the consumer in the same CPU workflow DAG with a producer `needs` dependency and
-immutable artifact IDs; `needs` cannot span independent workflow runs. The source job publishes neutral build inputs;
-infrastructure-specific packaging happens only in the infrastructure workflow.
+**Dependencies:** consumption needs the main build's outputs. Call the consumer in the same workflow DAG with a
+producer `needs` dependency and immutable artifact IDs; `needs` cannot span independent workflow runs.
 
-**Completion:** on Windows x64, build the packaged source outside the ORT checkout and pass the
-[plugin validation scenarios](ep_operator_conformance_design.md#source-kit-and-plugin-validation), including mandatory
-supported cases, intended negative outcomes, a separate ORT 1.24.4 CPU smoke, and final isolated native execution.
-Verify source revisions, safe paths, dependency closure, and retained build/run diagnostics. This proves source-kit consumption
-and harness behavior, not release publication or WebGPU parity.
+**Completion:** on Windows x64, build the packaged source kit outside the ORT checkout and pass the
+[plugin validation scenarios](ep_operator_conformance_design.md#source-kit-and-plugin-validation), including supported
+cases and intended negative outcomes, with retained build diagnostics. This proves source-kit consumption and harness
+behavior, not release publication or WebGPU parity.
 
 ### 3. Existing EP CI adoption
 

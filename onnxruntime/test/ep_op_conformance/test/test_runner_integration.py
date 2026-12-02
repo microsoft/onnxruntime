@@ -3,9 +3,8 @@
 
 """Integration tests for the standalone EP op conformance runner.
 
-Runs the runner executable on generated cases with a real ORT runtime and, when --plugin-library is given, the example
-plugin EP. Unit tests of the runner's own logic are in runner/test; case and profile validation is tested in the
-library.
+Runs the runner executable on generated cases with a real ORT runtime and the example plugin EP built with it. Unit
+tests of the runner's own logic are in runner/test; case and profile validation is tested in the library.
 """
 
 import argparse
@@ -22,7 +21,6 @@ from create_cases_from_json import generate
 
 SETTINGS = None
 
-CPU_PROFILE = {"schema_version": 1, "kind": "builtin", "ep_name": "CPUExecutionProvider"}
 PLUGIN_EP_NAME = "ConformanceExampleEP"
 
 
@@ -51,33 +49,6 @@ def add_case():
     }
 
 
-def split_case(second=(4, 6)):
-    return {
-        "id": "ai.onnx.Split.opset11.float32_two_outputs",
-        "operator": "Split",
-        "opset": 11,
-        "attributes": {"axis": {"type": "int", "value": 0}, "split": {"type": "ints", "value": [1, 2]}},
-        "inputs": [{"name": "X", "shape": [3], "values": [2, 4, 6]}],
-        "outputs": [
-            {"name": "first", "shape": [1], "values": [2]},
-            {"name": "second", "shape": [2], "values": list(second)},
-        ],
-        "comparison": {"atol": 0, "rtol": 0, "nan_equal": True},
-    }
-
-
-def gelu_case():
-    return {
-        "id": "com.microsoft.Gelu.opset1.float32_vector",
-        "domain": "com.microsoft",
-        "operator": "Gelu",
-        "opset": 1,
-        "inputs": [{"name": "X", "shape": [3], "values": [-1, 0, 1]}],
-        "outputs": [{"name": "Y", "shape": [3], "values": [-0.15865525, 0, 0.84134475]}],
-        "comparison": {"atol": 1e-6, "rtol": 0, "nan_equal": False},
-    }
-
-
 class RunnerIntegrationTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -96,9 +67,7 @@ class RunnerIntegrationTest(unittest.TestCase):
         generate(path, output)
         return output
 
-    def plugin_profile(self, **changes):
-        if SETTINGS.plugin_library is None:
-            self.skipTest("Pass --plugin-library to test a plugin EP")
+    def profile(self, **changes):
         return {
             "schema_version": 1,
             "kind": "plugin",
@@ -124,36 +93,48 @@ class RunnerIntegrationTest(unittest.TestCase):
             return result, None
         return result, json.loads(report_path.read_text(encoding="utf-8"))
 
-    def test_cpu_cases_pass(self):
-        cases = self.cases(mul_case(), mul_case(initializer=True), split_case(), gelu_case())
-        _, report = self.run_runner(cases, CPU_PROFILE, 0)
+    def test_cases_pass(self):
+        _, report = self.run_runner(self.cases(mul_case(), mul_case(initializer=True)), self.profile(), 0)
         self.assertEqual(report["status"], "PASS")
-        self.assertEqual(report["passed"], 4)
-        self.assertEqual(report["profile"]["ep_name"], "CPUExecutionProvider")
+        self.assertEqual(report["passed"], 2)
+        self.assertEqual(report["profile"]["ep_name"], PLUGIN_EP_NAME)
         self.assertTrue(report["runtime_version"])
         for result in report["results"]:
             self.assertEqual(result["status"], "PASS")
             self.assertEqual(result["source"], {"definition": "definitions_1.json"})
 
-    def test_cpu_wrong_expected_output_fails(self):
-        cases = self.cases(mul_case(expected=(2, 8, 19)), split_case(second=(4, 7)))
-        _, report = self.run_runner(cases, CPU_PROFILE, 1)
+    def test_wrong_expected_output_fails(self):
+        _, report = self.run_runner(self.cases(mul_case(expected=(2, 8, 19))), self.profile(), 1)
         self.assertEqual(report["status"], "FAIL")
-        self.assertEqual(report["failed"], 2, "a wrong value in any output fails the case")
-        for result in report["results"]:
-            self.assertEqual(result["phase"], "execution_or_comparison")
+        self.assertEqual(report["results"][0]["phase"], "execution_or_comparison")
+
+    def test_unsupported_op_does_not_fall_back(self):
+        _, report = self.run_runner(self.cases(add_case()), self.profile(), 1)
+        self.assertEqual(report["results"][0]["phase"], "session")
+        self.assertIn("fallback", report["results"][0]["reason"].lower())
 
     def test_all_skipped_run_fails(self):
-        profile = {**CPU_PROFILE, "skips": {mul_case()["id"]: "testing an all-skipped run"}}
+        profile = self.profile(skips={mul_case()["id"]: "testing an all-skipped run"})
         _, report = self.run_runner(self.cases(mul_case()), profile, 1)
         self.assertEqual(report["status"], "FAIL")
         self.assertEqual(report["results"][0]["status"], "SKIP")
 
-    def test_builtin_ep_other_than_cpu_is_setup_error(self):
-        profile = {**CPU_PROFILE, "ep_name": "MissingExecutionProvider"}
-        result, report = self.run_runner(self.cases(mul_case()), profile, 2)
-        self.assertIsNone(report)
-        self.assertIn("unavailable", result.stderr)
+    def test_library_path_in_profile_is_utf8(self):
+        library = Path(shutil.copy2(SETTINGS.plugin_library, self.root))
+        _, report = self.run_runner(self.cases(mul_case()), self.profile(library=str(library)), 0)
+        self.assertEqual(report["passed"], 1)
+
+    def test_setup_errors(self):
+        builtin = {"schema_version": 1, "kind": "builtin", "ep_name": "CPUExecutionProvider"}
+        for profile, message in (
+            (self.profile(device_index=100000), "Requested plugin device is unavailable"),
+            (self.profile(ep_name="CPUExecutionProvider"), "Requested plugin device is unavailable"),
+            (builtin, "built-in EPs are tested by"),
+        ):
+            with self.subTest(message=message, profile=profile):
+                result, report = self.run_runner(self.cases(mul_case()), profile, 2)
+                self.assertIsNone(report)
+                self.assertIn(message, result.stderr)
 
     def test_invalid_arguments_show_usage(self):
         for arguments in ([], ["--unknown", "x"]):
@@ -170,51 +151,21 @@ class RunnerIntegrationTest(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
 
     def test_report_on_stdout_without_report_option(self):
-        result, report = self.run_runner(self.cases(mul_case()), CPU_PROFILE, 0, report=False)
+        result, report = self.run_runner(self.cases(mul_case()), self.profile(), 0, report=False)
         self.assertIsNone(report)
         self.assertEqual(json.loads(result.stdout)["passed"], 1)
         self.assertIn("PASS: 1 passed", result.stderr)
-
-    def test_plugin_cases_pass(self):
-        profile = self.plugin_profile()
-        _, report = self.run_runner(self.cases(mul_case(), mul_case(initializer=True)), profile, 0)
-        self.assertEqual(report["passed"], 2)
-        self.assertEqual(report["profile"]["ep_name"], PLUGIN_EP_NAME)
-
-    def test_plugin_library_path_in_profile_is_utf8(self):
-        self.plugin_profile()
-        library = Path(shutil.copy2(SETTINGS.plugin_library, self.root))
-        _, report = self.run_runner(self.cases(mul_case()), self.plugin_profile(library=str(library)), 0)
-        self.assertEqual(report["passed"], 1)
-
-    def test_plugin_wrong_expected_output_fails(self):
-        profile = self.plugin_profile()
-        _, report = self.run_runner(self.cases(mul_case(expected=(2, 8, 19))), profile, 1)
-        self.assertEqual(report["results"][0]["phase"], "execution_or_comparison")
-
-    def test_plugin_unsupported_op_does_not_fall_back(self):
-        profile = self.plugin_profile()
-        _, report = self.run_runner(self.cases(add_case()), profile, 1)
-        self.assertEqual(report["results"][0]["phase"], "session")
-        self.assertIn("fallback", report["results"][0]["reason"].lower())
-
-    def test_plugin_setup_errors(self):
-        for changes in ({"device_index": 100000}, {"ep_name": "CPUExecutionProvider"}):
-            with self.subTest(changes=changes):
-                profile = self.plugin_profile(**changes)
-                result, report = self.run_runner(self.cases(mul_case()), profile, 2)
-                self.assertIsNone(report)
-                self.assertIn("Requested plugin device is unavailable", result.stderr)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--runner", required=True, type=Path, help="The ep_op_conformance_test_runner executable.")
     parser.add_argument("--runtime", required=True, type=Path, help="The ORT runtime library to test with.")
-    parser.add_argument("--plugin-library", type=Path, help="The example plugin EP library, built with the runtime.")
+    parser.add_argument(
+        "--plugin-library", required=True, type=Path, help="The example plugin EP library, built with the runtime."
+    )
     SETTINGS, remaining = parser.parse_known_args()
     SETTINGS.runner = SETTINGS.runner.resolve()
     SETTINGS.runtime = SETTINGS.runtime.resolve()
-    if SETTINGS.plugin_library:
-        SETTINGS.plugin_library = SETTINGS.plugin_library.resolve()
+    SETTINGS.plugin_library = SETTINGS.plugin_library.resolve()
     unittest.main(argv=[__file__, *remaining])

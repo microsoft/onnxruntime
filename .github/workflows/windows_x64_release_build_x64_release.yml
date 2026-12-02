@@ -16,7 +16,6 @@ jobs:
     runs-on: [ort-github-win-16-amd-scus-ss]
     timeout-minutes: 300
     outputs:
-      conformance-cpu-id: ${{ steps.conformance-cpu.outputs.artifact-id }}
       conformance-build-id: ${{ steps.conformance-build.outputs.artifact-id }}
 
     steps:
@@ -99,40 +98,15 @@ jobs:
           ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
           DocUpdateNeeded: 'false'
 
-      - name: Generate EP Op Conformance Cases
-        shell: pwsh
-        run: |
-          python.exe onnxruntime/test/ep_op_conformance/tools/create_cases_from_json.py `
-            --definitions onnxruntime/test/ep_op_conformance/cases `
-            --output "$env:RUNNER_TEMP/ep-op-conformance-generated"
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-          }
-
       - name: Stage EP Op Conformance Build Outputs
         shell: pwsh
         run: |
           $build = "$env:GITHUB_WORKSPACE/build/RelWithDebInfo"
-          $cpu = "$env:RUNNER_TEMP/ep-op-conformance-handoff/cpu"
           $infrastructure = "$env:RUNNER_TEMP/ep-op-conformance-handoff/infrastructure"
-          New-Item -ItemType Directory "$cpu/bin", "$infrastructure/bin" | Out-Null
-          $generated = "$env:RUNNER_TEMP/ep-op-conformance-generated"
-          Copy-Item "$generated" "$cpu/cases" -Recurse
-          Copy-Item onnxruntime/test/ep_op_conformance/examples/cpu.json "$cpu/profile.json"
-          foreach ($destination in @("$cpu/bin", "$infrastructure/bin")) {
-            Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" $destination
-            Copy-Item "$build/ep_op_conformance/runner/RelWithDebInfo/ep_op_conformance_test_runner.exe" $destination
-          }
+          New-Item -ItemType Directory "$infrastructure/bin" | Out-Null
+          Copy-Item "$build/RelWithDebInfo/onnxruntime.dll" "$infrastructure/bin"
+          Copy-Item "$build/ep_op_conformance/runner/RelWithDebInfo/ep_op_conformance_test_runner.exe" "$infrastructure/bin"
           Copy-Item "$build/RelWithDebInfo/example_plugin_ep.dll" "$infrastructure/bin"
-
-      - name: Publish CPU EP Op Conformance Bundle
-        id: conformance-cpu
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ep-op-conformance-cpu-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ep-op-conformance-handoff/cpu
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Publish EP Op Conformance Infrastructure Build Inputs
         id: conformance-build
@@ -211,19 +185,6 @@ jobs:
       OrtPackageId: Microsoft.ML.OnnxRuntime
       OnnxRuntimeBuildDirectory: ${{ github.workspace }}\build
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
-
-  ep_op_conformance_cpu:
-    needs: build_x64_release
-    uses: ./.github/workflows/windows-ep-op-conformance.yml
-    permissions:
-      contents: read
-    with:
-      bundle-id: ${{ needs.build_x64_release.outputs.conformance-cpu-id }}
-      ep-name: CPUExecutionProvider
-      runs-on: >-
-        ["self-hosted",
-         "1ES.Pool=onnxruntime-github-vs2022-latest",
-         "JobId=ep-op-conformance-cpu-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}"]
 
   ep_op_conformance_infrastructure:
     needs: build_x64_release

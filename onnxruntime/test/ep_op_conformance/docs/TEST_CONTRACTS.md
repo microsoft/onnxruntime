@@ -135,14 +135,13 @@ Profiles select the provider without changing case artifacts. Common fields are:
 | Field | Contract |
 | --- | --- |
 | `schema_version` | Required integer `1` |
-| `kind` | Required `plugin`, or `builtin` for the CPU EP baseline |
+| `kind` | Required `plugin`, or `builtin` for a built-in EP profile |
 | `ep_name` | Required nonempty canonical provider name, used for selection and assignment checks |
 | `options` | Optional map of string keys to string values; provider-specific |
 | `skips` | Optional map from exact case IDs to nonempty reason strings |
 
-The standalone runner supports plugin EPs and, as a baseline, the built-in CPU EP: `builtin` requires
-`ep_name: CPUExecutionProvider`, and its `options` must be empty or omitted. Other built-in EPs are tested inside ORT's
-own test build, through the GoogleTest adapter in `onnxruntime_provider_test`, not through runner profiles.
+The standalone runner tests plugin EPs only. Built-in EPs are tested inside ORT's own test build, through the
+GoogleTest adapter in `onnxruntime_provider_test`, which reads [built-in profiles](#built-in-profiles).
 
 Plugin profiles require these additional fields; built-in profiles cannot contain them:
 

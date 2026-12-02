@@ -137,7 +137,8 @@ Format extensions such as other attribute types or dtypes are added only togethe
 2. Add the export call locally, run the test on CPU, and confirm the test passes in that run; the exporter writes its
    JSON before the test's checks run, so discard output from a failing run. Remove the export call afterwards.
    Review the JSON: it must reflect authored expected values and comparison policy, not observed EP outputs.
-3. Generate cases from the JSON and run them alongside the original C++ test. Audit assertions outside the exported
+3. Add the JSON to the definitions and run the generated case on the built-in EPs with the adapter, alongside the
+   original C++ test. Audit assertions outside the exported
    data, such as custom checks on fetched outputs, guards, error expectations, and provider-dependent behavior. For
    each provider the C++ test excludes, add a reasoned profile exclusion for the case, or drop a stale exclusion.
 4. Check in the definition under `cases/`, using one file per operator, for example `cases/ai.onnx.Mul.json`. Add a
@@ -146,15 +147,17 @@ Format extensions such as other attribute types or dtypes are added only togethe
 5. Delete the C++ test only when every lane where it runs executes the replacement as a blocking check. Until then,
    keep the C++ test running; the case is not migrated.
 
-For example, with a test temporarily configured to export to `$Exported`:
+For example, with a test temporarily configured to export, in a build configured with case generation (see
+[Built-in EP integration](#built-in-ep-integration)):
 
 ```powershell
 cmake --build "$OrtBuild" --config Release --target onnxruntime_provider_test
 Push-Location "$OrtBuild/Release"
 try { & ./onnxruntime_provider_test.exe '--gtest_filter=MathOpTest.Mul' } finally { Pop-Location }
-python "$Conformance/tools/create_cases_from_json.py" --definitions "$Exported" --output "$RunRoot/exported-cases"
-& $Runner --runtime "$Runtime" --profile "$Conformance/examples/cpu.json" `
-  --cases "$RunRoot/exported-cases" --report "$Reports/exported-cpu.json"
+# After adding the exported case to its definition file, rebuild to regenerate the cases, then run it.
+cmake --build "$OrtBuild" --config Release --target onnxruntime_provider_test
+Push-Location "$OrtBuild/Release"
+try { & ./onnxruntime_provider_test.exe '--gtest_filter=Generated/EpOpConformanceTest.*Mul*' } finally { Pop-Location }
 ```
 
 Exported data does not capture arbitrary follow-up C++ assertions. The
@@ -195,21 +198,8 @@ if they are missing at run time. An EP whose factory returns no provider in the 
 Exclusions for built-in EPs live in
 [built-in profiles](TEST_CONTRACTS.md#built-in-profiles) under `onnxruntime/test/testdata/ep_op_conformance/profiles`.
 
-The standalone runner supports plugin EPs and, as a baseline, the built-in CPU EP, which needs only this profile:
-
-```json
-{"schema_version": 1, "kind": "builtin", "ep_name": "CPUExecutionProvider"}
-```
-
-Run the generated cases with the source-built runtime:
-
-```powershell
-& $Runner --runtime "$Runtime" --profile "$Conformance/examples/cpu.json" `
-  --cases "$Cases" --report "$Reports/main-build-cpu.json"
-```
-
-Use [plugin profiles](EP_DEVELOPER_GUIDE.md#configure-your-plugin) for plugin EP validation. A skipped case requires
-an explicit reason, and non-CPU targets cannot fall back to CPU.
+The standalone runner tests plugin EPs only, with [plugin profiles](EP_DEVELOPER_GUIDE.md#configure-your-plugin). A
+skipped case requires an explicit reason, and plugin EPs cannot fall back to CPU.
 
 The runner and the adapter share the EP op conformance library under `library/`, in namespace `ort_ep_op_conformance`.
 Its public headers are in `library/include/ort_ep_op_conformance/`; everything else is internal:
@@ -255,7 +245,8 @@ ctest --test-dir "$OrtBuild/ep_op_conformance" -C Release --output-on-failure -R
 ctest --test-dir "$OrtBuild" -C Release --output-on-failure -R '^onnxruntime_ep_op_conformance_export_test$'
 python "$Conformance/tools/test_create_cases_from_json.py"
 python "$Conformance/tools/test_package_source_kit.py"
-python "$Conformance/test/test_runner_integration.py" --runner "$Runner" --runtime "$Runtime" -v
+python "$Conformance/test/test_runner_integration.py" --runner "$Runner" --runtime "$Runtime" `
+  --plugin-library (Join-Path $OrtBuild 'Release/example_plugin_ep.dll') -v
 ```
 
 The Python tests need the packages in `tools/requirements.txt`. CI installs ORT's Windows CI requirements
@@ -264,25 +255,20 @@ The Python tests need the packages in `tools/requirements.txt`. CI installs ORT'
 The exporter tests and the generator tests share a golden definition,
 `onnxruntime/test/testdata/ep_op_conformance/exporter_golden.json`, which pins the JSON the exporter writes and the
 generator reads; it is a test fixture, not part of the case corpus. The runner integration tests run the runner
-executable on generated cases with a real runtime. They optionally accept `--plugin-library PATH`; when omitted, the
-plugin tests are skipped. Build `example_plugin_ep` in the matching ORT build for the plugin fixture.
+executable on generated cases with a real runtime and require `--plugin-library PATH`, the `example_plugin_ep` built in
+the matching ORT build.
 That sample library must use its matching runtime. It tests the harness, not a production EP. CTest checks the
 library and the runner's argument handling, not provider conformance; run the integration tests explicitly.
 
 ## CI integration
 
-[Windows source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) generates cases from
-every definition file in `cases/` and hands off runner/runtime artifacts. The reusable [provider workflow](../../../../.github/workflows/windows-ep-op-conformance.yml)
-executes a prepared bundle without a checkout or Python. Callers supply an immutable `bundle-id`, the actual
-`ep-name` matching the profile, and `runs-on` labels for a compatible Windows host with the required devices/drivers.
-
-The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)
-runs the generator and source-kit tests, builds the packaged source kit outside the checkout and runs its unit tests,
-and runs the runner integration tests against the main build's runtime and example plugin, and, with the packaged
-runner, against ORT 1.24.4, the oldest supported runtime. It does not run the C++ exporter; exporter unit tests run with
-the main build's tests.
+[Windows source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner and
+hands the runner, runtime, and example plugin to the
+[infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml). That workflow runs
+the generator and source-kit tests and the runner integration tests against the main build's runtime and example
+plugin, then builds the packaged source kit outside the checkout, runs its unit tests, and reruns the integration tests
+with the packaged runner. It does not run the C++ exporter; exporter unit tests run with the main build's tests.
 Negative scenarios belong in infrastructure fixtures, not the shared case corpus. Keep diagnostics as CI artifacts.
-Provider execution and infrastructure validation have separate check results.
 
 ## Remaining work
 
