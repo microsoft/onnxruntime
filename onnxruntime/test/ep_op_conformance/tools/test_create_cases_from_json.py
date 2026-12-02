@@ -87,7 +87,7 @@ class GenerationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             script = ROOT / "tools/create_cases_from_json.py"
-            arguments = [sys.executable, "-B", str(script), "--definitions", str(ROOT / "cases/basic.json")]
+            arguments = [sys.executable, "-B", str(script), "--definitions", str(ROOT / "definitions/basic.json")]
             generated = root / "cases"
             subprocess.run([*arguments, "--output", str(generated)], check=True, capture_output=True)
             self.assertEqual(len(list(generated.glob("*/case.json"))), 3)
@@ -107,7 +107,7 @@ class GenerationTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.definitions = self.root / "basic.json"
-        self.definitions.write_bytes((ROOT / "cases/basic.json").read_bytes())
+        self.definitions.write_bytes((ROOT / "definitions/basic.json").read_bytes())
         self.destination = self.root / "output" / "cases"
 
     def test_operator_domain_and_opset_preserved(self):

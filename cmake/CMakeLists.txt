@@ -121,7 +121,7 @@ cmake_dependent_option(onnxruntime_ENABLE_CUDA_EP_INTERNAL_TESTS "Build with CUD
 cmake_dependent_option(onnxruntime_MATERIALIZE_ONNX_NODE_TESTS
   "Materialize the ONNX node-test corpus into the build tree (opt-in; needs onnx+numpy)." OFF
   "onnxruntime_BUILD_UNIT_TESTS;NOT onnxruntime_REDUCED_OPS_BUILD;NOT onnxruntime_MINIMAL_BUILD" OFF)
-# Generate the EP op conformance cases (onnxruntime/test/ep_op_conformance/cases) into onnxruntime_provider_test's test
+# Generate the EP op conformance cases (from onnxruntime/test/ep_op_conformance/definitions) into onnxruntime_provider_test's test
 # data at build time, so its EP op conformance adapter runs them on the built-in EPs. Requires Python with onnx and numpy;
 # configuration fails if they are missing. When OFF, the adapter reports a single skipped test.
 cmake_dependent_option(onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES

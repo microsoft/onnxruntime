@@ -1698,7 +1698,7 @@ block()
     set(ep_op_conformance_cases_dir ${ep_op_conformance_output_dir}/testdata/ep_op_conformance/cases)
     set(ep_op_conformance_cases_stamp ${ep_op_conformance_output_dir}/ep_op_conformance_cases.stamp)
     set(ep_op_conformance_generator ${ep_op_conformance_dir}/tools/create_cases_from_json.py)
-    file(GLOB ep_op_conformance_definitions CONFIGURE_DEPENDS ${ep_op_conformance_dir}/cases/*.json)
+    file(GLOB ep_op_conformance_definitions CONFIGURE_DEPENDS ${ep_op_conformance_dir}/definitions/*.json)
     # Rewritten only when the set of definition files changes, so that removing one also regenerates the cases.
     set(ep_op_conformance_definition_list ${CMAKE_CURRENT_BINARY_DIR}/ep_op_conformance_definitions.txt)
     file(CONFIGURE OUTPUT ${ep_op_conformance_definition_list} CONTENT "${ep_op_conformance_definitions}\n")
@@ -1706,7 +1706,7 @@ block()
       OUTPUT ${ep_op_conformance_cases_stamp}
       COMMAND ${CMAKE_COMMAND} -E rm -rf ${ep_op_conformance_cases_dir}
       COMMAND ${Python_EXECUTABLE} ${ep_op_conformance_generator}
-              --definitions ${ep_op_conformance_dir}/cases --output ${ep_op_conformance_cases_dir}
+              --definitions ${ep_op_conformance_dir}/definitions --output ${ep_op_conformance_cases_dir}
       COMMAND ${CMAKE_COMMAND} -E touch ${ep_op_conformance_cases_stamp}
       DEPENDS ${ep_op_conformance_generator} ${ep_op_conformance_definitions} ${ep_op_conformance_definition_list}
       COMMENT "Generating EP op conformance test cases"

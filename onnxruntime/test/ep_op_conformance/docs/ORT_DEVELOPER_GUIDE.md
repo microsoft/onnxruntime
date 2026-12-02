@@ -57,7 +57,7 @@ generate the checked-in cases:
 
 ```powershell
 python "$Conformance/tools/create_cases_from_json.py" `
-  --definitions "$Conformance/cases" --output "$Cases"
+  --definitions "$Conformance/definitions" --output "$Cases"
 ```
 
 The generator supports a single node with typed `int` and `ints` attributes and one float32 dataset. The optional
@@ -142,9 +142,10 @@ Format extensions such as other attribute types or dtypes are added only togethe
    original C++ test. Audit assertions outside the exported
    data, such as custom checks on fetched outputs, guards, error expectations, and provider-dependent behavior. For
    each provider the C++ test excludes, add a reasoned profile exclusion for the case, or drop a stale exclusion.
-4. Check in the definition under `cases/`, using one file per operator, for example `cases/ai.onnx.Mul.json`. Add a
+4. Check in the definition under `definitions/`, using one file per operator, for example
+   `definitions/ai.onnx.Mul.json`. Add a
    new file for a new operator; otherwise add the case object to the existing file. CI generates every `*.json`
-   file in `cases/` and runs the cases in each enabled EP lane.
+   file in `definitions/` and runs the cases in each enabled EP lane.
 5. Delete the C++ test only when every lane where it runs executes the replacement as a blocking check. Until then,
    keep the C++ test running; the case is not migrated.
 
@@ -182,7 +183,7 @@ binary; see the
 
 Case generation is opt-in. Configure with `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON` (for example,
 `--cmake_extra_defines onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`) and a Python with the packages in
-`tools/requirements.txt`; configuration fails if they are missing. The build then regenerates `cases/` into
+`tools/requirements.txt`; configuration fails if they are missing. The build then generates the cases from `definitions/` into
 `testdata/ep_op_conformance/cases` next to the test binary whenever a definition or the generator changes, so the
 existing test-data delivery reaches Android, iOS, and Wasm.
 

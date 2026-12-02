@@ -77,7 +77,7 @@ Python, you can also generate them from the checked-in definitions:
 
 ```powershell
 $Cases = Join-Path $Work 'cases'
-python "$Conformance/tools/create_cases_from_json.py" --definitions "$Conformance/cases" --output "$Cases"
+python "$Conformance/tools/create_cases_from_json.py" --definitions "$Conformance/definitions" --output "$Cases"
 ```
 
 Set `$Cases` to a directory containing case directories, or to a single case directory. Keep the model, tensor, and

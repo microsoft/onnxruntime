@@ -181,7 +181,7 @@ prohibition, and trigger routing.
 - Document the per-test migration checklist, including the CI evidence required in a migration pull request.
 - Choose a pilot operator family that runs on most in-scope EPs. The pilot is Softmax and Transpose: five cases
   exported from `SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, and `TransposeOpTest.TwoDim`
-  into `cases/ai.onnx.Softmax.json` and `cases/ai.onnx.Transpose.json`. Validate by exporting locally, checking in the JSON
+  into `definitions/ai.onnx.Softmax.json` and `definitions/ai.onnx.Transpose.json`. Validate by exporting locally, checking in the JSON
   while retaining the C++ test, and confirming standard JSON generation and EP CI execution; do not add a CI
   export-to-replay path. Pilot cases with retained C++ tests are not migrated. Once their applicable lanes run the
   corpus blocking, the first migration deletes the pilot's C++ tests.

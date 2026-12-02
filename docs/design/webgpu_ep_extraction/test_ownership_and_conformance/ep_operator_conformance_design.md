@@ -100,7 +100,7 @@ The EP op conformance suite should be a second layer:
 ## Case ownership and storage
 
 ORT owns canonical portable cases, producer tools, shared execution/validation code, and migration verification.
-The current pilot lives under `onnxruntime/test/ep_op_conformance/`, with `cases/basic.json`, `tools/create_cases_from_json.py`,
+The current pilot lives under `onnxruntime/test/ep_op_conformance/`, with `definitions/basic.json`, `tools/create_cases_from_json.py`,
 `library/`, and `runner/`. The private producer is in `unittest_util/ep_op_conformance_export.cc` and `base_tester`.
 The current draft contracts below describe the bounded pilot; they are not formal JSON Schema implementations.
 Broader schemas and release-kit packaging remain future work.
