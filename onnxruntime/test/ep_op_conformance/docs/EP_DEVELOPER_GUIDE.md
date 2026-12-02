@@ -96,10 +96,11 @@ A target profile such as `C:/ep/profile.json` identifies the EP your library exp
 ```
 
 A profile contains nothing specific to a platform or machine, so one profile can be used everywhere; the library
-itself is given to the runner with `--ep-library`. `registration_name` identifies the library registration; `ep_name` must match the name reported by the devices that
-your library exposes. `device_index` selects within the newly registered matching devices, defaulting to zero.
-`options` contains provider-specific string keys and values. Missing libraries, providers, or devices fail the run
-rather than substituting CPU. See the [profile contract](TEST_CONTRACTS.md#target-profiles) for all fields.
+itself is given to the runner with `--ep-library`. `registration_name` identifies the library registration; `ep_name`
+must match the name reported by the devices that your library exposes. `device_index` selects within the newly
+registered matching devices, defaulting to zero. `options` contains provider-specific string keys and values. Missing
+libraries, providers, or devices fail the run rather than substituting CPU. See the
+[profile contract](TEST_CONTRACTS.md#target-profiles) for all fields.
 
 ### Run the cases
 

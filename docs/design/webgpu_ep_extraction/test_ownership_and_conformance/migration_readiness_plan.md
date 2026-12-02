@@ -1,8 +1,8 @@
 # EP Op Conformance Migration Readiness Plan
 
 Status: Proposed. Beyond the existing Windows x64 CPU integration, R5's exporter-to-JSON tooling and pilot cases, R1's
-EP op conformance library, and R2's built-in EP adapter are implemented. No CI lane generates cases for the adapter yet; R3 is
-next.
+EP op conformance library, and R2's built-in EP adapter are implemented. R3 has started with the Windows WebGPU plugin
+lane, which generates the cases, runs them on the plugin through the runner, and runs them on CPU through the adapter.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
 [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI semantics.
@@ -143,7 +143,10 @@ Enable blocking execution lane by lane, in waves so that one EP's failures do no
 only the generated cases and skip lists, since they already run `onnxruntime_provider_test`: install onnx and numpy
 before configuring, set `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`, and, in lanes that build and test in
 separate jobs, carry `testdata/ep_op_conformance/cases` to the test job. Plugin lanes add a runner step with a plugin
-profile.
+profile; they also build the shared ORT runtime that the runner loads, and set
+`onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
+([windows_webgpu.yml](../../../../.github/workflows/windows_webgpu.yml)) is the first, with the profile
+[`plugin-ep-webgpu/test/ep_op_conformance_profile.json`](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
 
 Built-in profiles currently reach the test binary through ORT's general test-data copy, which merges rather than
 replaces. Before adding the first built-in profile, make the profiles directory a replaced copy that the provider test
@@ -151,8 +154,8 @@ depends on, so that an edited or deleted profile cannot leave stale skips in eff
 
 1. CPU in all lanes and variants, including Android, iOS, and Wasm under Node.
 2. CUDA, DirectML, WebGPU, XNNPACK, CoreML, and NNAPI built-in lanes.
-3. Plugin lanes (CUDA and WebGPU plugins) through the runner; then retire `onnxruntime_provider_test`'s dynamic plugin
-   EP support for conformance.
+3. Plugin lanes (CUDA and WebGPU plugins) through the runner, starting with the Windows WebGPU plugin lane; then retire
+   `onnxruntime_provider_test`'s dynamic plugin EP support for conformance.
 4. TensorRT and OpenVINO if required, and Linux WebGPU if its test job is re-enabled.
 
 **Exit per lane:** all canonical cases execute blocking with retained results, verified target assignment, fallback

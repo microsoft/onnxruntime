@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "kind": "plugin",
+  "ep_name": "WebGpuExecutionProvider",
+  "registration_name": "WebGpuExecutionProvider",
+  "device_index": 0,
+  "options": {}
+}

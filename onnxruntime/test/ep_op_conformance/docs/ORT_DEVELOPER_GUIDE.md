@@ -278,6 +278,11 @@ plugin, then builds the kit outside the checkout, runs its unit tests, and rerun
 runner. It does not run the C++ exporter; exporter unit tests run with the main build's tests.
 Negative scenarios belong in infrastructure fixtures, not the shared case corpus. Keep diagnostics as CI artifacts.
 
+Plugin EP lanes run the cases through the runner. The
+[Windows WebGPU plugin lane](../../../../.github/workflows/windows_webgpu.yml) builds the shared runtime, the runner,
+and the cases with the plugin, then runs the runner on the GPU test machine with
+[its profile](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json) and keeps the report as an artifact.
+
 ## Remaining work
 
 Remaining work includes broader dtypes/model forms, attributes, expected-error cases, custom validators, broader EP CI
