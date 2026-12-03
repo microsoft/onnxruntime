@@ -33,7 +33,6 @@ concurrency:
 permissions:
   contents: read
   packages: write
-  attestations: write
 
 jobs:
   # --- x64 Builds ---

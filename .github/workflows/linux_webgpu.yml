@@ -14,7 +14,6 @@ concurrency:
 permissions:
   contents: read
   packages: write
-  attestations: write
 
 jobs:
   build-linux-webgpu-x64-release:

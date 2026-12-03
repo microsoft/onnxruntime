@@ -14,7 +14,6 @@ concurrency:
 permissions:
   contents: read
   packages: write # Needed if the reusable workflow pushes images
-  attestations: write # Optional: for artifact attestations if enabled
 
 jobs:
   build_test_openvino:
