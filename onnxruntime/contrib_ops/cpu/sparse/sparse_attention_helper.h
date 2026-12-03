@@ -4,6 +4,7 @@
 #pragma once
 
 #include <initializer_list>
+#include <limits>
 
 #include "core/common/common.h"
 #include "core/common/safeint.h"
@@ -63,6 +64,15 @@ Status CheckInputs(void* params,
   const int kv_num_heads = parameters->kv_num_heads;
   const bool do_rotary = parameters->do_rotary;
 
+  ORT_RETURN_IF_NOT(num_heads > 0 && kv_num_heads > 0 && num_heads % kv_num_heads == 0,
+                    "num_heads must be positive and divisible by positive kv_num_heads");
+  ORT_RETURN_IF_NOT(static_cast<int64_t>(num_heads) + 2 * static_cast<int64_t>(kv_num_heads) <=
+                        std::numeric_limits<int>::max(),
+                    "num_heads + 2 * kv_num_heads must fit in int32");
+  ORT_RETURN_IF_NOT(parameters->sparse_block_size == 16 || parameters->sparse_block_size == 32 ||
+                        parameters->sparse_block_size == 64 || parameters->sparse_block_size == 128,
+                    "sparse_block_size must be 16, 32, 64, or 128");
+
   constexpr bool is_past_bsnh = false;
   const bool is_packed_qkv = key == nullptr;
 
@@ -70,6 +80,11 @@ Status CheckInputs(void* params,
   if (query_dims.size() != 3) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Input 'query' is expected to have 3 dimensions, got ",
                            query_dims.size());
+  }
+
+  for (int64_t dim : query_dims) {
+    ORT_RETURN_IF_NOT(dim > 0 && dim <= std::numeric_limits<int>::max(),
+                      "query dimensions must be positive and fit in int32");
   }
 
   int batch_size = static_cast<int>(query_dims[0]);
@@ -80,6 +95,8 @@ Status CheckInputs(void* params,
   int kv_hidden_size = 0;
   if (!is_packed_qkv) {
     // Check key and value when not packed
+    ORT_RETURN_IF_NOT(q_hidden_size % num_heads == 0,
+                      "query hidden size must be divisible by num_heads");
     head_size = static_cast<int>(q_hidden_size) / num_heads;
     if (head_size % 8 != 0) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -106,6 +123,8 @@ Status CheckInputs(void* params,
                              "Input 'query' and 'key' shall have same dim 1 (sequence length)");
     }
 
+    ORT_RETURN_IF_NOT(key_dims[2] == static_cast<int64_t>(kv_num_heads) * head_size,
+                      "key hidden size must equal kv_num_heads * head_size");
     kv_hidden_size = static_cast<int>(key_dims[2]);
 
     if (key->Shape() != value->Shape()) {
@@ -136,17 +155,22 @@ Status CheckInputs(void* params,
     kv_hidden_size = head_size * kv_num_heads;
   }
 
+  ORT_RETURN_IF_NOT(head_size > 0, "head_size must be positive");
+
   if (!onnxruntime::IsScalarOr1ElementVector(total_seq_len)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "total_sequence_length tensor must be of one element.");
   }
   int total_sequence_length = *((*total_seq_len).template Data<int32_t>());
+  ORT_RETURN_IF_NOT(total_sequence_length >= sequence_length,
+                    "total_sequence_length must be no less than sequence_length");
 
   // Check block_row_indices
   const auto& block_row_indices_dim = block_row_indices->Shape().GetDims();
   if (!(block_row_indices_dim.size() == 2 &&
         block_row_indices_dim[0] > 0 &&
         block_row_indices_dim[1] > 1 &&
+        block_row_indices_dim[1] <= std::numeric_limits<int>::max() &&
         (static_cast<int64_t>(num_heads) % block_row_indices_dim[0] == 0L))) {
     return ORT_MAKE_STATUS(
         ONNXRUNTIME, INVALID_ARGUMENT,
@@ -158,14 +182,20 @@ Status CheckInputs(void* params,
   const auto& block_col_indices_dim = block_col_indices->Shape().GetDims();
   if (!(block_col_indices_dim.size() == 2 &&
         block_col_indices_dim[0] == block_row_indices_dim[0] &&
-        block_col_indices_dim[1] <= max_blocks * max_blocks)) {
+        block_col_indices_dim[1] <= std::numeric_limits<int>::max() &&
+        block_col_indices_dim[1] <= static_cast<int64_t>(max_blocks) * max_blocks)) {
     return ORT_MAKE_STATUS(
         ONNXRUNTIME, INVALID_ARGUMENT,
         "block_col_indices must have shape (num_layout, max_nnz), "
         "where max_nnz <= max_blocks * max_blocks.");
   }
 
-  int max_sequence_length = max_blocks * parameters->sparse_block_size;
+  int max_sequence_length;
+  ORT_RETURN_IF_NOT(SafeMultiply(max_blocks, parameters->sparse_block_size, max_sequence_length),
+                    "max_blocks * sparse_block_size must fit in int32");
+  ORT_RETURN_IF(ProductExceedsInt32Max({block_row_indices_dim[0], block_row_indices_dim[1]}) ||
+                    ProductExceedsInt32Max({block_col_indices_dim[0], block_col_indices_dim[1]}),
+                "CSR tensor sizes must fit in int32");
   if (max_sequence_length < total_sequence_length) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "max_sequence_length should be no less than total_sequence_length:",
@@ -197,6 +227,8 @@ Status CheckInputs(void* params,
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Input 'past_key' shall have kv_num_heads");
   }
 
+  ORT_RETURN_IF_NOT(past_key_dims[is_past_bsnh ? 1 : 2] <= std::numeric_limits<int>::max(),
+                    "max_cache_sequence_length must fit in int32");
   int max_cache_sequence_length = static_cast<int>(past_key_dims[is_past_bsnh ? 1 : 2]);
   if (max_cache_sequence_length < total_sequence_length) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -228,6 +260,8 @@ Status CheckInputs(void* params,
 
     const auto& cos_dims = cos_cache->Shape().GetDims();
     const auto& sin_dims = sin_cache->Shape().GetDims();
+    ORT_RETURN_IF_NOT(cos_dims.size() == 2 && sin_dims.size() == 2,
+                      "cos_cache and sin_cache must have 2 dimensions");
 
     if (head_size % 16 != 0) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -239,6 +273,8 @@ Status CheckInputs(void* params,
                              "cos_cache and sin_cache dimension 0 should be same size.");
     }
 
+    ORT_RETURN_IF_NOT(cos_dims[0] <= std::numeric_limits<int>::max(),
+                      "max_rotary_sequence_length must fit in int32");
     max_rotary_sequence_length = static_cast<int>(cos_dims[0]);
     if (max_rotary_sequence_length < total_sequence_length) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -247,13 +283,13 @@ Status CheckInputs(void* params,
                              ", max_rotary_sequence_length:", max_rotary_sequence_length);
     }
 
-    if (cos_dims[1] > (head_size / 16) * 8 || cos_dims[1] % 8 != 0) {
+    if (cos_dims[1] <= 0 || cos_dims[1] > (head_size / 16) * 8 || cos_dims[1] % 8 != 0) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                             "cos_cache dimension 1 must be <= head_size / 2 and a multiple of 8.");
+                             "cos_cache dimension 1 must be positive, <= head_size / 2 and a multiple of 8.");
     }
-    if (sin_dims[1] > (head_size / 16) * 8 || sin_dims[1] % 8 != 0) {
+    if (sin_dims[1] <= 0 || sin_dims[1] > (head_size / 16) * 8 || sin_dims[1] % 8 != 0) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                             "sin_cache dimension 1 must be <= head_size / 2 and a multiple of 8.");
+                             "sin_cache dimension 1 must be positive, <= head_size / 2 and a multiple of 8.");
     }
     if (cos_dims[1] != sin_dims[1]) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,

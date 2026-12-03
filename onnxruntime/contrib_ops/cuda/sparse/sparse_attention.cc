@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <limits>
+
 #include "contrib_ops/cuda/sparse/sparse_attention_impl.h"
 #include "contrib_ops/cuda/sparse/sparse_attention.h"
 #include "contrib_ops/cpu/sparse/sparse_attention_helper.h"
@@ -43,6 +45,9 @@ SparseAttention<T>::SparseAttention(const OpKernelInfo& info)
   int64_t kv_num_heads = 0;
   ORT_ENFORCE(info.GetAttr("num_heads", &num_heads).IsOK() && num_heads > 0);
   ORT_ENFORCE(info.GetAttr("kv_num_heads", &kv_num_heads).IsOK() && kv_num_heads > 0 && num_heads % kv_num_heads == 0);
+  ORT_ENFORCE(num_heads <= std::numeric_limits<int>::max(), "num_heads must fit in int32");
+  ORT_ENFORCE(num_heads + 2 * kv_num_heads <= std::numeric_limits<int>::max(),
+              "num_heads + 2 * kv_num_heads must fit in int32");
   num_heads_ = static_cast<int>(num_heads);
   kv_num_heads_ = static_cast<int>(kv_num_heads);
 

@@ -8730,9 +8730,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>do_rotary</tt> : int</dt>
 <dd>Whether to use rotary position embedding. Default value is 0.</dd>
 <dt><tt>kv_num_heads</tt> : int (required)</dt>
-<dd>Number of attention heads for key and value</dd>
+<dd>Positive number of attention heads for key and value.</dd>
 <dt><tt>num_heads</tt> : int (required)</dt>
-<dd>Number of attention heads for query</dd>
+<dd>Positive number of query heads. Must be divisible by kv_num_heads.</dd>
 <dt><tt>rotary_interleaved</tt> : int</dt>
 <dd>Rotary use interleaved pattern or not. Default value is 0.</dd>
 <dt><tt>scale</tt> : float</dt>
