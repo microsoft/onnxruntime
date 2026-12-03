@@ -179,7 +179,9 @@ Status SparseAttention<T>::Compute(OpKernelContext* context) const {
 
   // Check past and present share buffer.
   if (past_present_share_buffer) {
-    ORT_ENFORCE(past_key->DataRaw() == present_key->DataRaw() && past_value->DataRaw() == present_value->DataRaw());
+    ORT_RETURN_IF_NOT(past_key->DataRaw() == present_key->DataRaw() &&
+                          past_value->DataRaw() == present_value->DataRaw(),
+                      "past_key/past_value and present_key/present_value must share the same buffer");
   }
 
   AllocatorPtr allocator;
@@ -209,7 +211,8 @@ Status SparseAttention<T>::Compute(OpKernelContext* context) const {
   T* q_rotary = Q.GetMutable<Tensor>()->MutableData<T>();
   T* k_rotary = packed_qkv ? nullptr : K.GetMutable<Tensor>()->MutableData<T>();
   if (do_rotary_) {
-    ORT_ENFORCE(cos_cache != nullptr && sin_cache != nullptr, "cos_cache and sin_cache must be provided when do_rotary is true");
+    ORT_RETURN_IF_NOT(cos_cache != nullptr && sin_cache != nullptr,
+                      "cos_cache and sin_cache must be provided when do_rotary is true");
     rotary_embedding_helper::RotaryParameters rotary_params = {};
     rotary_params.batch_size = batch_size;
     rotary_params.sequence_length = sequence_length;

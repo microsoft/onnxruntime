@@ -204,7 +204,7 @@ Status CheckInputs(void* params,
   }
 
   // Check kv cache
-  ORT_ENFORCE(past_key != nullptr && past_value != nullptr);
+  ORT_RETURN_IF_NOT(past_key != nullptr && past_value != nullptr, "past_key and past_value must be provided");
   if (past_key->Shape() != past_value->Shape()) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "Input 'past_key' and 'past_value' shall have same shape");
