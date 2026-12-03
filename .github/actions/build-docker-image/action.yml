@@ -74,7 +74,7 @@ runs:
       id: auth
       shell: bash
       env:
-        CLIENT_ID: ${{ inputs.azure-client-id || 'c13bd353-9bcc-4d13-bb8c-a515a01efb25' }}
+        CLIENT_ID: ${{ inputs.azure-client-id || '8509bbbd-de6b-4802-b5d1-a9948e1393ff' }}
         TENANT_ID: ${{ inputs.azure-tenant-id || '72f988bf-86f1-41af-91ab-2d7cd011db47' }}
       run: |
         set -euo pipefail
@@ -89,7 +89,7 @@ runs:
     - name: Authenticate to Azure using GitHub OIDC
       uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2
       with:
-        client-id: ${{ inputs.azure-client-id || 'c13bd353-9bcc-4d13-bb8c-a515a01efb25' }}
+        client-id: ${{ inputs.azure-client-id || '8509bbbd-de6b-4802-b5d1-a9948e1393ff' }}
         tenant-id: ${{ inputs.azure-tenant-id || '72f988bf-86f1-41af-91ab-2d7cd011db47' }}
         subscription-id: ${{ inputs.azure-subscription-id }}
         audience: api://AzureADTokenExchange
@@ -103,7 +103,7 @@ runs:
       env:
         AZURE_CONFIG_DIR: ${{ steps.auth.outputs.root }}/azure
         DOCKER_CONFIG: ${{ steps.auth.outputs.root }}/docker
-        EXPECTED_CLIENT_ID: ${{ inputs.azure-client-id || 'c13bd353-9bcc-4d13-bb8c-a515a01efb25' }}
+        EXPECTED_CLIENT_ID: ${{ inputs.azure-client-id || '8509bbbd-de6b-4802-b5d1-a9948e1393ff' }}
         ACR_NAME: ${{ inputs.azure-container-registry-name }}
         AZURE_SUBSCRIPTION_ID: ${{ inputs.azure-subscription-id }}
       run: |
