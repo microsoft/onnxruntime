@@ -3,6 +3,8 @@
 
 #include "gtest/gtest.h"
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -31,7 +33,7 @@ void RunSparseAttentionInvalidKeyLengthsTest(const std::vector<int32_t>& total_k
   OpTester test("SparseAttention", 1, onnxruntime::kMSDomain);
   test.AddAttribute<int64_t>("num_heads", 2);
   test.AddAttribute<int64_t>("kv_num_heads", 2);
-  test.AddAttribute<int64_t>("sparse_block_size", 1);
+  test.AddAttribute<int64_t>("sparse_block_size", 16);
   test.AddAttribute<float>("scale", 1.0f);
   test.AddAttribute<int64_t>("do_rotary", 0);
   test.AddAttribute<int64_t>("rotary_interleaved", 0);
@@ -57,10 +59,12 @@ void RunSparseAttentionInvalidKeyLengthsTest(const std::vector<int32_t>& total_k
   test.Run(OpTester::ExpectResult::kExpectFailure, expected_error, {}, nullptr, &execution_providers);
 }
 
-void RunSparseAttentionPromptInputTest(const std::vector<int32_t>& total_key_lengths_data,
-                                       int64_t batch_size,
-                                       int64_t sequence_length,
-                                       int32_t total_sequence_length) {
+void RunSparseAttentionInputTest(const std::vector<int32_t>& total_key_lengths_data,
+                                 int64_t batch_size,
+                                 int64_t sequence_length,
+                                 int32_t total_sequence_length,
+                                 bool do_rotary = false,
+                                 int64_t block_size = 16) {
   std::unordered_map<std::string, int> domain_to_version = {{onnxruntime::kOnnxDomain, 13},
                                                             {onnxruntime::kMSDomain, 1}};
   std::vector<ONNX_NAMESPACE::FunctionProto> model_specific_functions;
@@ -106,9 +110,9 @@ void RunSparseAttentionPromptInputTest(const std::vector<int32_t>& total_key_len
   NodeAttributes attrs{
       {"num_heads", utils::MakeAttribute("num_heads", int64_t{2})},
       {"kv_num_heads", utils::MakeAttribute("kv_num_heads", int64_t{2})},
-      {"sparse_block_size", utils::MakeAttribute("sparse_block_size", int64_t{1})},
+      {"sparse_block_size", utils::MakeAttribute("sparse_block_size", block_size)},
       {"scale", utils::MakeAttribute("scale", 1.0f)},
-      {"do_rotary", utils::MakeAttribute("do_rotary", int64_t{0})},
+      {"do_rotary", utils::MakeAttribute("do_rotary", int64_t{do_rotary ? 1 : 0})},
       {"rotary_interleaved", utils::MakeAttribute("rotary_interleaved", int64_t{0})},
   };
 
@@ -127,7 +131,7 @@ void RunSparseAttentionPromptInputTest(const std::vector<int32_t>& total_key_len
   ASSERT_STATUS_OK(session.Load(model_stream));
   ASSERT_STATUS_OK(session.Initialize());
 
-  const int64_t hidden_size = 16;
+  const int64_t hidden_size = do_rotary ? 32 : 16;
   const int64_t kv_num_heads = 2;
   const int64_t head_size = hidden_size / kv_num_heads;
   const int64_t max_cache_sequence_length = total_sequence_length;
@@ -139,7 +143,7 @@ void RunSparseAttentionPromptInputTest(const std::vector<int32_t>& total_key_len
   const std::vector<int64_t> block_col_dims = {1, 15};
   const std::vector<int64_t> scalar_dims = {1};
   const std::vector<int64_t> total_key_lengths_dims = {batch_size};
-  const std::vector<int64_t> rotary_cache_dims = {1, head_size / 2};
+  const std::vector<int64_t> rotary_cache_dims = {total_sequence_length, head_size / 2};
 
   auto cpu_alloc = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
 
@@ -149,7 +153,32 @@ void RunSparseAttentionPromptInputTest(const std::vector<int32_t>& total_key_len
   std::vector<float> past_key_data(static_cast<size_t>(batch_size * kv_num_heads * max_cache_sequence_length * head_size), 0.0f);
   std::vector<float> past_value_data(static_cast<size_t>(batch_size * kv_num_heads * max_cache_sequence_length * head_size), 0.0f);
   std::vector<float> output_data(static_cast<size_t>(batch_size * sequence_length * hidden_size), 0.0f);
-  std::vector<float> rotary_cache_data(static_cast<size_t>(head_size / 2), 0.0f);
+  std::vector<float> cos_cache_data(static_cast<size_t>(total_sequence_length * head_size / 2), 1.0f);
+  std::vector<float> sin_cache_data(cos_cache_data.size(), 0.0f);
+
+  if (do_rotary) {
+    std::fill(query_data.begin(), query_data.end(), 1.0f);
+    std::fill(key_data.begin(), key_data.end(), 1.0f);
+    for (int32_t s = 0; s < total_sequence_length; ++s) {
+      std::fill_n(cos_cache_data.begin() + s * (head_size / 2), head_size / 2, static_cast<float>(s + 1));
+    }
+  }
+
+  for (int64_t b = 0; b < batch_size; ++b) {
+    for (int64_t h = 0; h < kv_num_heads; ++h) {
+      const float value = static_cast<float>(1 + b * kv_num_heads + h);
+      for (int64_t s = 0; s < sequence_length; ++s) {
+        for (int64_t d = 0; d < head_size; ++d) {
+          value_data[(b * sequence_length + s) * hidden_size + h * head_size + d] = value;
+        }
+      }
+      for (int64_t s = 0; s < max_cache_sequence_length; ++s) {
+        for (int64_t d = 0; d < head_size; ++d) {
+          past_value_data[((b * kv_num_heads + h) * max_cache_sequence_length + s) * head_size + d] = value;
+        }
+      }
+    }
+  }
 
   OrtValue query_value;
   CreateMLValue<float>(cpu_alloc, qkv_dims, query_data, &query_value);
@@ -170,9 +199,9 @@ void RunSparseAttentionPromptInputTest(const std::vector<int32_t>& total_key_len
   OrtValue total_key_lengths_value;
   CreateMLValue<int32_t>(cpu_alloc, total_key_lengths_dims, total_key_lengths_data, &total_key_lengths_value);
   OrtValue cos_cache_value;
-  CreateMLValue<float>(cpu_alloc, rotary_cache_dims, rotary_cache_data, &cos_cache_value);
+  CreateMLValue<float>(cpu_alloc, rotary_cache_dims, cos_cache_data, &cos_cache_value);
   OrtValue sin_cache_value;
-  CreateMLValue<float>(cpu_alloc, rotary_cache_dims, rotary_cache_data, &sin_cache_value);
+  CreateMLValue<float>(cpu_alloc, rotary_cache_dims, sin_cache_data, &sin_cache_value);
   OrtValue output_value;
   CreateMLValue<float>(output_dims, output_data.data(), cpu_alloc->Info(), &output_value);
 
@@ -201,9 +230,83 @@ void RunSparseAttentionPromptInputTest(const std::vector<int32_t>& total_key_len
   EXPECT_EQ(outputs[1].Get<Tensor>().Data<float>(), past_key_data.data());
   EXPECT_EQ(outputs[2].Get<Tensor>().Data<float>(), past_value_data.data());
 
-  for (float value : outputs[0].Get<Tensor>().DataAsSpan<float>()) {
-    EXPECT_FLOAT_EQ(value, 0.0f);
+  const float* result = outputs[0].Get<Tensor>().Data<float>();
+  for (int64_t b = 0; b < batch_size; ++b) {
+    for (int64_t s = 0; s < sequence_length; ++s) {
+      // Outputs for padded query positions are not specified.
+      if (sequence_length == total_sequence_length && s >= total_key_lengths_data[b]) continue;
+      for (int64_t h = 0; h < kv_num_heads; ++h) {
+        for (int64_t d = 0; d < head_size; ++d) {
+          EXPECT_NEAR(result[(b * sequence_length + s) * hidden_size + h * head_size + d],
+                      static_cast<float>(1 + b * kv_num_heads + h), 1e-5f);
+        }
+      }
+    }
   }
+  if (do_rotary) {
+    const bool is_prompt = sequence_length == total_sequence_length;
+    for (int64_t b = 0; b < batch_size; ++b) {
+      const int64_t start = is_prompt ? 0 : total_key_lengths_data[b] - sequence_length;
+      for (int64_t h = 0; h < kv_num_heads; ++h) {
+        for (int64_t s = 0; s < sequence_length; ++s) {
+          for (int64_t d = 0; d < head_size; ++d) {
+            const int64_t token_offset = (b * kv_num_heads + h) * max_cache_sequence_length + start + s;
+            EXPECT_FLOAT_EQ(past_key_data[static_cast<size_t>(token_offset * head_size + d)],
+                            static_cast<float>(start + s + 1));
+          }
+        }
+      }
+    }
+  }
+}
+
+template <typename T>
+void RunSparseAttentionValidationTest(int64_t num_heads,
+                                      int64_t kv_num_heads,
+                                      int64_t block_size,
+                                      int64_t query_width,
+                                      int64_t kv_width,
+                                      const std::string& expected_error,
+                                      bool use_cuda = false,
+                                      bool do_rotary = false,
+                                      const std::vector<int64_t>& rotary_cache_dims = {4, 64}) {
+  OpTester test("SparseAttention", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", num_heads);
+  test.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+  test.AddAttribute<int64_t>("sparse_block_size", block_size);
+  test.AddAttribute<int64_t>("do_rotary", do_rotary ? 1 : 0);
+  test.AddInput<T>("query", {1, 1, query_width}, std::vector<T>(query_width, T(0.0f)));
+  test.AddInput<T>("key", {1, 1, kv_width}, std::vector<T>(kv_width, T(0.0f)));
+  test.AddInput<T>("value", {1, 1, kv_width}, std::vector<T>(kv_width, T(0.0f)));
+  // Keep the tensor sizes fixed so invalid attributes do not affect test allocations.
+  test.AddInput<T>("past_key", {1, 1, 4, 128}, std::vector<T>(512, T(0.0f)));
+  test.AddInput<T>("past_value", {1, 1, 4, 128}, std::vector<T>(512, T(0.0f)));
+  test.AddInput<int32_t>("block_row_indices", {1, 5}, {0, 0, 1, 1, 1});
+  test.AddInput<int32_t>("block_col_indices", {1, 1}, {0});
+  test.AddInput<int32_t>("total_sequence_length", {1}, {4});
+  test.AddInput<int32_t>("key_total_sequence_lengths", {1}, {4});
+  if (do_rotary) {
+    const size_t count = static_cast<size_t>(TensorShape(rotary_cache_dims).Size());
+    test.AddInput<T>("cos_cache", rotary_cache_dims, std::vector<T>(count, T(1.0f)));
+    test.AddInput<T>("sin_cache", rotary_cache_dims, std::vector<T>(count, T(0.0f)));
+  } else {
+    test.AddOptionalInputEdge<T>();
+    test.AddOptionalInputEdge<T>();
+  }
+  test.AddOutput<T>("output", {1, 1, query_width}, std::vector<T>(query_width, T(0.0f)));
+  test.AddOutput<T>("present_key", {1, 1, 4, 128}, std::vector<T>(512, T(0.0f)));
+  test.AddOutput<T>("present_value", {1, 1, 4, 128}, std::vector<T>(512, T(0.0f)));
+
+  // Select an EP explicitly: float is CPU-only, while CUDA cases require its registered half type.
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  if (use_cuda) {
+    auto cuda_ep = DefaultCudaExecutionProvider();
+    if (!cuda_ep) GTEST_SKIP() << "CUDA EP is unavailable";
+    execution_providers.push_back(std::move(cuda_ep));
+  } else {
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+  }
+  test.Run(OpTester::ExpectResult::kExpectFailure, expected_error, {}, nullptr, &execution_providers);
 }
 
 }  // namespace
@@ -223,14 +326,47 @@ TEST(SparseAttentionTest, RejectsPromptKeyTotalSequenceLengthsShorterThanSequenc
 }
 
 TEST(SparseAttentionTest, AcceptsPromptKeyTotalSequenceLengthsForPaddedBatch) {
-  RunSparseAttentionPromptInputTest({5, 2}, 2, 5, 5);
+  RunSparseAttentionInputTest({5, 2}, 2, 5, 5);
+}
+
+TEST(SparseAttentionTest, ComputesAttentionForDifferentKeyLengths) {
+  for (int64_t block_size : {16, 32, 64, 128}) {
+    RunSparseAttentionInputTest({4, 2}, 2, 1, 4, false, block_size);
+  }
+}
+
+TEST(SparseAttentionTest, ComputesRotaryForSingleTokenPromptBatch) {
+  RunSparseAttentionInputTest({1, 1}, 2, 1, 1, true);
+}
+
+TEST(SparseAttentionTest, ComputesRotaryForMultipleNewTokens) {
+  RunSparseAttentionInputTest({4, 3}, 2, 2, 4, true);
+}
+
+TEST(SparseAttentionTest, RejectsInconsistentHiddenSizes) {
+  RunSparseAttentionValidationTest<float>(2, 1, 16, 257, 128,
+                                          "query hidden size must be divisible by num_heads");
+  for (int64_t width : {4, 127, 129}) {
+    RunSparseAttentionValidationTest<float>(1, 1, 16, 128, width,
+                                            "key hidden size must equal kv_num_heads * head_size");
+  }
+}
+
+TEST(SparseAttentionTest, RejectsInvalidRotaryCacheShape) {
+  const std::vector<std::vector<int64_t>> cache_shapes = {{}, {4}, {4, 64, 1}, {4, 0}};
+  for (const auto& dims : cache_shapes) {
+    RunSparseAttentionValidationTest<float>(
+        1, 1, 16, 128, 128,
+        dims.size() == 2 ? "cos_cache dimension 1 must be positive" : "cos_cache and sin_cache must have 2 dimensions",
+        false, true, dims);
+  }
 }
 
 TEST(SparseAttentionTest, RejectsZeroDimBlockRowIndices) {
   OpTester test("SparseAttention", 1, onnxruntime::kMSDomain);
   test.AddAttribute<int64_t>("num_heads", 4);
   test.AddAttribute<int64_t>("kv_num_heads", 4);
-  test.AddAttribute<int64_t>("sparse_block_size", 1);
+  test.AddAttribute<int64_t>("sparse_block_size", 16);
   test.AddAttribute<float>("scale", 1.0f);
   test.AddAttribute<int64_t>("do_rotary", 0);
   test.AddAttribute<int64_t>("rotary_interleaved", 0);
@@ -258,14 +394,33 @@ TEST(SparseAttentionTest, RejectsZeroDimBlockRowIndices) {
            {}, nullptr, &execution_providers);
 }
 
-// This test exercises shape inference which uses fail_shape_inference (throws InferenceError).
-// In no-exception builds, fail_shape_inference calls abort(), so this test must be skipped.
 #ifndef ORT_NO_EXCEPTIONS
+// Invalid attributes are rejected in kernel construction, which aborts without exceptions.
+TEST(SparseAttentionTest, RejectsInvalidBlockSize) {
+  for (int64_t block_size : {int64_t{0}, int64_t{-16}, int64_t{8}, int64_t{1073741825}, int64_t{4294967312}}) {
+    RunSparseAttentionValidationTest<float>(1, 1, block_size, 128, 128,
+                                            "sparse_block_size must be 16, 32, 64, or 128");
+  }
+}
+
+TEST(SparseAttentionTest, RejectsIncompatibleHeadCounts) {
+  RunSparseAttentionValidationTest<float>(3, 2, 16, 384, 256,
+                                          "num_heads must be divisible by kv_num_heads");
+  RunSparseAttentionValidationTest<float>(1, 2, 16, 128, 256,
+                                          "num_heads must be divisible by kv_num_heads");
+  RunSparseAttentionValidationTest<float>(int64_t{1} << 32, 1, 16, 128, 128, "num_heads must fit in int32");
+  RunSparseAttentionValidationTest<float>(1, int64_t{1} << 32, 16, 128, 128,
+                                          "num_heads must be divisible by kv_num_heads");
+  RunSparseAttentionValidationTest<float>(std::numeric_limits<int>::max(), 1, 16, 128, 128,
+                                          "num_heads + 2 * kv_num_heads must fit in int32");
+}
+
+// Shape inference uses fail_shape_inference, which aborts without exceptions.
 TEST(SparseAttentionTest, RejectsEmptyTotalSequenceLengthInitializer) {
   OpTester test("SparseAttention", 1, onnxruntime::kMSDomain);
   test.AddAttribute<int64_t>("num_heads", 2);
   test.AddAttribute<int64_t>("kv_num_heads", 2);
-  test.AddAttribute<int64_t>("sparse_block_size", 1);
+  test.AddAttribute<int64_t>("sparse_block_size", 16);
   test.AddAttribute<float>("scale", 1.0f);
   test.AddAttribute<int64_t>("do_rotary", 0);
   test.AddAttribute<int64_t>("rotary_interleaved", 0);
@@ -337,6 +492,14 @@ static void RunSparseAttentionCSRValidationTest(
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCpuExecutionProvider());
   test.Run(OpTester::ExpectResult::kExpectFailure, expected_error, {}, nullptr, &execution_providers);
+}
+
+TEST(SparseAttentionTest, ValidatesLargeBlockLayout) {
+  // The maximum number of blocks squared exceeds int32, but the actual CSR tensors remain small.
+  constexpr int64_t max_blocks = 65536;
+  std::vector<int32_t> row_indices(max_blocks + 1, 1);
+  RunSparseAttentionCSRValidationTest(row_indices, {1, max_blocks + 1}, {0}, {1, 1},
+                                      "block_row_indices[0][0] must be 0");
 }
 
 // block_row_indices[0][0] must be 0.
@@ -432,6 +595,19 @@ TEST(SparseAttentionTest, RejectsBlockColIndicesInvalidWithinNNZ) {
 }
 
 #if defined(USE_CUDA)
+TEST(SparseAttentionTest, CudaRejectsInconsistentHiddenSizes) {
+  // Use CUDA's supported block/head sizes. Validation must precede device kernels and cache writes.
+  for (bool do_rotary : {false, true}) {
+    for (int64_t width : {4, 127, 129}) {
+      RunSparseAttentionValidationTest<MLFloat16>(1, 1, 64, 128, width,
+                                                  "key hidden size must equal kv_num_heads * head_size",
+                                                  true, do_rotary);
+    }
+  }
+  RunSparseAttentionValidationTest<MLFloat16>(2, 1, 64, 257, 128,
+                                              "query hidden size must be divisible by num_heads", true);
+}
+
 // CUDA-specific CSR validation tests.
 // CUDA SparseAttention requires head_size=128, sparse_block_size=64, and MLFloat16 inputs.
 // These tests verify that the device-side ValidateCSRIndicesOnDevice kernel correctly

@@ -222,11 +222,11 @@ Status SparseAttention<T>::Compute(OpKernelContext* context) const {
     rotary_params.head_stride = sequence_length * rotary_params.seq_stride;
     rotary_params.batch_stride = (packed_qkv ? (num_heads_ + 2 * kv_num_heads_) : num_heads_) *
                                  rotary_params.head_stride;
-    rotary_params.position_ids_format = sequence_length == 1 ? 1 : 0;
+    const bool is_prompt = parameters.total_sequence_length == parameters.sequence_length;
+    rotary_params.position_ids_format = is_prompt ? 0 : 1;
     rotary_params.transposed = true;
     auto* tp = context->GetOperatorThreadPool();
 
-    const bool is_prompt = parameters.total_sequence_length == parameters.sequence_length;
     std::vector<int64_t> pos_ids(is_prompt ? 1 : batch_size * sequence_length);
     if (is_prompt) {
       pos_ids[0] = static_cast<int64_t>(0);
