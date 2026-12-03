@@ -19,6 +19,7 @@ concurrency:
 permissions:
   contents: read
   packages: write
+  id-token: write
 
 jobs:
   AndroidBinarySizeCheckJob_MinimalBaseline:

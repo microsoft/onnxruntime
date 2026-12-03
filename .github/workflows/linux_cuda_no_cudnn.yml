@@ -23,6 +23,7 @@ concurrency:
 permissions:
   contents: read
   packages: write
+  id-token: write
 
 jobs:
   build-linux-cuda-no-cudnn-x64-release:

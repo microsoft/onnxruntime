@@ -13,10 +13,12 @@ The SDK workflows use the action's checked-in identity defaults; no repository
 variables are required. Callers may explicitly override `client-id` and `tenant-id`.
 Omitted or explicitly empty inputs use the upstream Blob reader client ID
 `bcb3be91-097b-4440-8714-45ad5deeeae7` and tenant ID
-`72f988bf-86f1-41af-91ab-2d7cd011db47`, respectively. This also handles fork
-workflows where upstream repository variables are unavailable. These public IDs
-are not credentials: OIDC permissions, federation, and Blob RBAC are still required.
+`72f988bf-86f1-41af-91ab-2d7cd011db47`, respectively. These public IDs are not
+credentials: OIDC permissions, federation, and Blob RBAC are still required.
 Invalid configuration fails before login.
+
+Pull requests from forks are not supported. GitHub does not issue OIDC tokens to
+them, so the action fails immediately with an explanatory error.
 
 The identity must have GitHub federation for the caller's event/ref subjects and
 Blob data read/list access to the existing storage sources (for example, Storage

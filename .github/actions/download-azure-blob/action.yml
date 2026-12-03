@@ -16,6 +16,14 @@ inputs:
 runs:
   using: composite
   steps:
+    # GitHub does not issue OIDC tokens to fork pull requests.
+    - name: Reject fork pull requests
+      if: github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository
+      shell: pwsh
+      run: |
+        Write-Output "::error::Pull requests from forks are not supported: Blob downloads require GitHub OIDC. Push the branch to $env:GITHUB_REPOSITORY."
+        exit 1
+
     - name: Validate configuration and prepare isolated state
       id: state
       shell: pwsh

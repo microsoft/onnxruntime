@@ -14,6 +14,7 @@ concurrency:
 permissions:
   contents: read
   packages: write # Needed if the reusable workflow pushes images
+  id-token: write
 
 jobs:
   build_test_openvino:
