@@ -12,7 +12,7 @@ Callers must grant the downloading job `contents: read` and `id-token: write`.
 The SDK workflows use the action's checked-in identity defaults; no repository
 variables are required. Callers may explicitly override `client-id` and `tenant-id`.
 Omitted or explicitly empty inputs use the upstream Blob reader client ID
-`bcb3be91-097b-4440-8714-45ad5deeeae7` and tenant ID
+`4cea6e20-4395-4bc7-8499-cc6d62f753a6` and tenant ID
 `72f988bf-86f1-41af-91ab-2d7cd011db47`, respectively. These public IDs are not
 credentials: OIDC permissions, federation, and Blob RBAC are still required.
 Invalid configuration fails before login.
