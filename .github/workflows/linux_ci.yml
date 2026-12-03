@@ -34,7 +34,6 @@ permissions:
   contents: read
   packages: write
   attestations: write
-  id-token: write
 
 jobs:
   # --- x64 Builds ---
