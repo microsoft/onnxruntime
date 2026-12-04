@@ -1,5 +1,5 @@
 name: 'Build Docker Image'
-description: 'Builds a Docker image using the directory containing the Dockerfile as context. Supports ACR login for base images and uses a checksum tag for image-level caching (pull/push) to a registry.' # Updated description
+description: 'Builds a Docker image using the directory containing the Dockerfile as context, with optional GHCR login and checksum-tagged image caching.'
 
 inputs:
   dockerfile:
@@ -27,10 +27,6 @@ inputs:
   login-ghcr:
     description: 'Optional. Attempt login to ghcr.io using GITHUB_TOKEN. Defaults to true if image-name starts with `ghcr.io`.'
     required: false
-  azure-container-registry-name:
-    description: 'Optional. If provided, the action will attempt `az login --identity` and `az acr login` with this name *before* the build starts (useful for base image pulls from ACR).'
-    required: false
-    default: ''
   skip-build-on-pull-hit:
     description: 'Optional. If pull succeeds (cache hit), skip the docker build step.'
     required: false

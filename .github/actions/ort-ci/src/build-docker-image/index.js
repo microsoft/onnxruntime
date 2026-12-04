@@ -22,7 +22,6 @@ function getInputsAndConfig() {
   const hashAlgorithm = core.getInput('hash-algorithm') || 'sha256';
   const shouldPullString = core.getInput('pull');
   const skipBuildOnPullHitString = core.getInput('skip-build-on-pull-hit');
-  const acrNameToLogin = core.getInput('azure-container-registry-name').trim();
   const shouldLoginGhcrInput = core.getInput('login-ghcr');
   const contextPath = path.dirname(dockerfilePath) || '.';
   core.info(`Dockerfile path: ${dockerfilePath}`);
@@ -30,7 +29,6 @@ function getInputsAndConfig() {
   const ghcrRegistry = 'ghcr.io';
   const dockerhubRegistry = 'docker.io';
   let targetRegistry = '';
-  let targetAcrName = '';
   // Find the first slash which separates registry/host from the image path
   const firstSlashIndex = imageNameBase.indexOf('/');
 
@@ -50,13 +48,7 @@ function getInputsAndConfig() {
       // Case 2a: The part before the slash looks like a hostname.
       const hostPart = potentialHostPart;
 
-      // *** SECURE CHECK: Only check if the identified host *ends* with .azurecr.io ***
-      if (hostPart.endsWith('.azurecr.io')) {
-        targetRegistry = hostPart; // e.g., myregistry.azurecr.io
-        // Extract ACR name (part before .azurecr.io)
-        targetAcrName = hostPart.substring(0, hostPart.length - '.azurecr.io'.length);
-        core.info(`Detected ACR registry: ${targetRegistry}`);
-      } else if (hostPart === ghcrRegistry) {
+      if (hostPart === ghcrRegistry) {
         targetRegistry = ghcrRegistry;
         core.info(`Detected GHCR registry: ${targetRegistry}`);
       } else {
@@ -77,7 +69,6 @@ function getInputsAndConfig() {
   const skipBuildOnPullHit = skipBuildOnPullHitString === '' ? true : core.getBooleanInput('skip-build-on-pull-hit');
   const defaultLoginGhcr = targetRegistry === ghcrRegistry;
   const shouldLoginGhcr = shouldLoginGhcrInput === '' ? defaultLoginGhcr : core.getBooleanInput('login-ghcr');
-  const attemptAcrLogin = acrNameToLogin !== '';
   return {
     dockerfilePath,
     imageNameBase,
@@ -86,35 +77,18 @@ function getInputsAndConfig() {
     shouldPushInput,
     shouldPull,
     skipBuildOnPullHit,
-    acrNameToLogin,
     contextPath,
     targetRegistry,
-    targetAcrName,
     shouldLoginGhcr,
-    attemptAcrLogin,
     ghcrRegistry,
   };
 }
 
 /**
- * Performs logins to ACR and GHCR based on configuration.
+ * Logs into GHCR when requested.
  */
 async function performLogins(config) {
-  let loggedInAcrName = '';
   let loggedInGhcr = false;
-  if (config.attemptAcrLogin) {
-    core.info(`Attempting Azure login for ACR: ${config.acrNameToLogin}...`);
-    try {
-      await executeCommand('az', ['login', '--identity', '--allow-no-subscriptions', '--output', 'none']);
-      await executeCommand('az', ['acr', 'login', '--name', config.acrNameToLogin]);
-      loggedInAcrName = config.acrNameToLogin;
-      core.info(`Successfully logged into Azure and ACR: ${config.acrNameToLogin}`);
-    } catch (error) {
-      core.warning(`Azure login/ACR login failed for ${config.acrNameToLogin}: ${error.message}.`);
-    }
-  } else {
-    core.info('ACR login skipped: `azure-container-registry-name` was not provided.');
-  }
   if (config.shouldLoginGhcr) {
     core.info(`Attempting login to GHCR: ${config.ghcrRegistry}...`);
     const githubToken = process.env.GITHUB_TOKEN;
@@ -133,7 +107,7 @@ async function performLogins(config) {
   } else {
     core.info('GHCR login skipped: Not required.');
   }
-  return { loggedInAcrName, loggedInGhcr };
+  return { loggedInGhcr };
 }
 
 /**
@@ -334,10 +308,7 @@ async function pushImage(config, loginResult, fullImageNameWithTag, cacheHit) {
   );
   if (isEligibleForPush) {
     core.info(`Pushing newly built image to registry: ${fullImageNameWithTag}`);
-    const isTargetAcr = config.targetRegistry.endsWith('.azurecr.io');
-    const loggedIntoTarget =
-      (config.targetRegistry === config.ghcrRegistry && loginResult.loggedInGhcr) ||
-      (isTargetAcr && loginResult.loggedInAcrName === config.targetAcrName && loginResult.loggedInAcrName !== '');
+    const loggedIntoTarget = config.targetRegistry === config.ghcrRegistry && loginResult.loggedInGhcr;
     if (!loggedIntoTarget && config.targetRegistry !== 'docker.io') {
       core.warning(
         `Push requested but login to target registry ${config.targetRegistry} failed or wasn't attempted. Push might fail.`
@@ -362,20 +333,11 @@ async function performLogouts(loginResult, config) {
       core.warning(`GHCR logout failed: ${e.message}`);
     }
   }
-  if (loginResult.loggedInAcrName) {
-    const registryUrl = `${loginResult.loggedInAcrName}.azurecr.io`;
-    try {
-      core.info(`Logging out from ACR: ${registryUrl}`);
-      await executeCommand('docker', ['logout', registryUrl]);
-    } catch (e) {
-      core.warning(`ACR logout failed: ${e.message}`);
-    }
-  }
 }
 
 // --- Main Orchestration Function ---
 async function run() {
-  let loginResult = { loggedInGhcr: false, loggedInAcrName: '' };
+  let loginResult = { loggedInGhcr: false };
   let fullImageNameWithChecksumTag = '';
   let config = {};
 

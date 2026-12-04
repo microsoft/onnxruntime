@@ -1,8 +1,8 @@
 # ORT CI actions
 
 These Node.js 24 actions are maintained in this repository. Workflows run the
-committed bundles directly; they do not install npm packages or fetch another
-repository at runtime. Check out this repository before invoking a local action.
+committed bundles directly; they do not install npm packages or fetch the action
+implementation from another repository at runtime. Check out this repository before invoking a local action.
 The existing Docker base-image and build-tool composite actions remain the public
 interfaces for those operations.
 
@@ -18,7 +18,7 @@ at the versions previously pinned by ORT:
 | run-build-script-in-docker | v0.0.14 | efa14f1fd8b27f52a47d9f0cacdbf642972c6090 | cb0d2038e3c76527e84d100fd762a1b8d569a62b |
 | setup-build-tools | v0.0.15 | f752b887c8e6e687f7fc0bca48918da42d1146a8 | 8a3554011fa79c6fede054cc4b519ef77e2b2076 |
 
-Action entry points and metadata are copied from these source revisions. The
+Action entry points and metadata were copied from these source revisions. The
 shared helper and existing unit tests come from v0.0.15. Its only helper change
 since v0.0.12/v0.0.14 is the Windows ARM64 identifier in `getArchIdentifier`,
 which is used only by setup-build-tools. The releases have identical npm locks;
@@ -48,7 +48,15 @@ every bundle byte-for-byte, failing for missing or stale output. The
 `Local CI actions` job in the lint workflow runs this check and the unit tests on
 Linux; `.gitattributes` preserves reproducibility on Windows checkouts too.
 
-Existing command execution, Docker cache/push policy, build flags, tool
-downloads and test-summary behavior are retained. The vendored dependencies have
-known advisories inherited from the pinned releases; this migration is not a
-dependency-security update.
+The Docker action's Azure registry input, Azure CLI authentication and ACR logout
+have been removed. Only optional GHCR authentication via `GITHUB_TOKEN` remains;
+there is no OIDC or managed-identity login. Registry access otherwise relies on
+public images or pre-existing Docker credentials. Docker cache/push policy, build
+flags, tool downloads and test-summary behavior are retained.
+
+This migration covers GitHub Actions only. The Azure Pipelines helper
+`tools/ci_build/run_setup_build_tools_gh_action.py` and its v0.0.9 archive download
+are intentionally unchanged and still depend on the original repository.
+
+The vendored dependencies have known advisories inherited from the pinned
+releases; this migration is not a dependency-security update.

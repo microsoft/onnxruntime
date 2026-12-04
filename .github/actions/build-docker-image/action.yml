@@ -14,11 +14,8 @@ inputs:
     description: Additional Docker build arguments
     default: ''
   push:
-    description: Allow the upstream action to publish according to its existing event and branch policy
+    description: Allow the Docker action to publish according to its existing event and branch policy
     default: 'false'
-  azure-container-registry-name:
-    description: Base-image Azure container registry
-    default: onnxruntimebuildcache
 outputs:
   full-image-name:
     description: Derived image reference returned by the Docker action
@@ -50,4 +47,3 @@ runs:
         image-name: ${{ inputs.image-name }}
         build-args: ${{ steps.resolve.outputs.build-args }}
         push: ${{ inputs.push }}
-        azure-container-registry-name: ${{ inputs.azure-container-registry-name }}
