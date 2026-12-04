@@ -45,45 +45,24 @@ You need an EP op conformance kit and a full (not minimal) ORT runtime of the ki
 compatible with your plugin. Match the host architecture and make the plugin's runtime, driver, and library
 dependencies available.
 
-The examples below use Windows x64. Start in the kit root. Choose a work directory outside the kit and replace the
-example runtime and plugin paths with yours.
-
-```powershell
-$Kit = (Get-Location).Path
-$Work = 'C:/ep-conformance-work'
-```
+Run the commands below from the kit root. They work in any shell; replace the placeholders in angle brackets with
+your paths.
 
 ### Build or obtain the runner
 
-If you already have a compatible runner executable, use it as `$Runner` and skip the build. Otherwise, with Visual
-Studio 2022 C++ tools, CMake 3.28+, and Python 3.10+ available:
-
-```powershell
-$Build = Join-Path $Work 'native'
-cmake -S "$Kit" -B "$Build" -G 'Visual Studio 17 2022' -A x64 `
-  -DEP_OP_CONFORMANCE_BUILD_TESTS=OFF
-cmake --build "$Build" --config Release --target ep_op_conformance_test_runner --parallel 4
-$Runner = Join-Path $Build 'runner/Release/ep_op_conformance_test_runner.exe'
-```
-
-Build dependencies, the ORT headers, and options for other native platforms are covered in
-[building the runner](BUILDING.md). Python is not needed to run the cases.
+If you already have a compatible runner executable, use it and skip the build. Otherwise, build it as described in
+[building the runner](BUILDING.md), which also covers the ORT headers and the build's dependencies. Below, `<runner>`
+is the path of the runner executable.
 
 ### The cases
 
 The kit's `cases/` directory contains the complete set of cases for the kit's ORT version, one directory per case;
-your profile specifies any skips.
-
-```powershell
-$Cases = Join-Path $Kit 'cases'
-```
-
-To run a subset, set `$Cases` to a single case directory instead. Keep each case's model, tensor, and manifest files
-together.
+your profile specifies any skips. To run a subset, pass a single case directory to `--cases` instead. Keep each case's
+model, tensor, and manifest files together.
 
 ### Configure your plugin
 
-A target profile such as `C:/ep/profile.json` identifies the EP your library exposes and how to select it:
+A target profile such as `profile.json` identifies the EP your library exposes and how to select it:
 
 ```json
 {
@@ -105,18 +84,20 @@ libraries, providers, or devices fail the run rather than substituting CPU. See 
 
 ### Run the cases
 
-```powershell
-$Runtime = 'C:/ort/onnxruntime.dll'
-$EpLibrary = 'C:/ep/myprovider.dll'
-$Profile = 'C:/ep/profile.json'
-$Reports = Join-Path $Work 'reports'
-New-Item -ItemType Directory -Force "$Reports" | Out-Null
-& $Runner --runtime "$Runtime" --ep-library "$EpLibrary" --profile "$Profile" --cases "$Cases" `
-  --report "$Reports/plugin.json"
-if ($LASTEXITCODE -ne 0) { throw 'Conformance run failed; inspect stderr and any report produced' }
+```shell
+<runner> --runtime <ORT runtime library> --ep-library <plugin EP library> --profile profile.json --cases cases --report report.json
 ```
 
-Run the runner with `--help` for a description of its options and exit codes.
+Pass the paths of the libraries themselves. The ORT runtime library is named:
+
+| Platform | ORT runtime library |
+| --- | --- |
+| Windows | `onnxruntime.dll` |
+| Linux | `libonnxruntime.so` |
+| macOS | `libonnxruntime.dylib` |
+
+The run passed if the runner exits with code 0; otherwise, check stderr and any report it wrote (see
+[results](#results-and-automation)). Run the runner with `--help` for a description of its options and exit codes.
 
 The runtime is supplied separately; building the standalone runner does not build or download it. Use a runtime of
 the kit's ORT version or later that is compatible with your plugin.

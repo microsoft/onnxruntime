@@ -6,20 +6,30 @@ headers, or private libraries: the runner uses only ORT's public C/C++ API and l
 
 ## Build
 
-On Windows x64 with Visual Studio 2022, CMake 3.28+, and Python 3.10+, from the kit root:
+You need CMake, a C++ compiler, and Python, which some dependencies run while they build. From the kit root:
 
-```powershell
-$Build = 'C:/ep-conformance-work/native'
-cmake -S . -B "$Build" -G 'Visual Studio 17 2022' -A x64 -DEP_OP_CONFORMANCE_BUILD_TESTS=OFF
-cmake --build "$Build" --config Release --target ep_op_conformance_test_runner --parallel 4
-$Runner = Join-Path $Build 'runner/Release/ep_op_conformance_test_runner.exe'
+```shell
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEP_OP_CONFORMANCE_BUILD_TESTS=OFF
+cmake --build build --config Release --target ep_op_conformance_test_runner --parallel
 ```
 
-Keep build outputs outside the sources. The example builds only the runner and its dependencies. To include the runner
-and library unit tests, configure with `-DEP_OP_CONFORMANCE_BUILD_TESTS=ON`, build all targets, and run
-`ctest --test-dir "$Build" -C Release --output-on-failure`. These tests check the harness, not your provider.
-For other native platforms, adapt the generator and executable/shared-library names. `Release` is an example build
-configuration, not a requirement; single-configuration generators select it with `-DCMAKE_BUILD_TYPE=Release`.
+These commands work in any shell. CMake uses the platform's default generator, for example the newest Visual Studio on
+Windows; choose another with `-G`, for example `-G Ninja`. `CMAKE_BUILD_TYPE` selects the configuration for
+single-configuration generators such as Ninja and Makefiles, and `--config` for multi-configuration generators such as
+Visual Studio and Xcode, so the commands work with either. `Release` is an example configuration, not a requirement.
+
+The runner is built at:
+
+| Generator | Runner |
+| --- | --- |
+| Multi-configuration, such as Visual Studio or Xcode | `build/runner/Release/ep_op_conformance_test_runner` |
+| Single-configuration, such as Ninja or Makefiles | `build/runner/ep_op_conformance_test_runner` |
+
+On Windows, the file name ends in `.exe`.
+
+The example builds only the runner and its dependencies. To include the runner and library unit tests, configure with
+`-DEP_OP_CONFORMANCE_BUILD_TESTS=ON`, build all targets, and run
+`ctest --test-dir build -C Release --output-on-failure`. These tests check the harness, not your provider.
 
 ## ORT headers
 
@@ -35,8 +45,7 @@ with ORT" in `docs/ORT_DEVELOPER_GUIDE.md` in the ORT repository, which supplies
 
 ## Dependencies
 
-CMake downloads the hash-pinned public dependencies declared in the root `CMakeLists.txt`. Python may be used by
-dependency generation during the build.
+CMake downloads the hash-pinned public dependencies declared in the root `CMakeLists.txt`.
 
 To build from local dependency sources, for example offline, set `FETCHCONTENT_SOURCE_DIR_<NAME>` for each dependency
 declared in the root `CMakeLists.txt` to a source directory of the pinned version, and

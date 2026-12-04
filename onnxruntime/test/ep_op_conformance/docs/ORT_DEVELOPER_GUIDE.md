@@ -7,24 +7,22 @@ start with the [EP developer guide](EP_DEVELOPER_GUIDE.md). File formats and exe
 
 ## Repository setup
 
-Run the examples from the ORT repository root. Create a Python environment once, or activate an existing development
-environment. Install the dependencies used by the tools and Python tests:
+Run the examples from the ORT repository root, in any shell. Create a Python virtual environment once, or activate an
+existing development environment, and install the dependencies used by the tools and Python tests:
 
-```powershell
+```shell
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-$Repo = (Get-Location).Path
-$Conformance = Join-Path $Repo 'onnxruntime/test/ep_op_conformance'
-python -m pip install -r "$Conformance/tools/requirements.txt"
-$RunRoot = Join-Path $Repo ('build/ep_op_conformance/run-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff'))
-$Cases = Join-Path $RunRoot 'cases'
-$Reports = Join-Path $RunRoot 'reports'
-New-Item -ItemType Directory -Force "$Reports" | Out-Null
+source .venv/bin/activate         # Linux and macOS
+# .venv\Scripts\Activate.ps1      # Windows PowerShell
+python -m pip install -r onnxruntime/test/ep_op_conformance/tools/requirements.txt
 ```
 
-The commands below use Windows x64 paths and the normal ORT build environment. Adapt paths and shared-library names
-for other native platforms. Generation and packaging destinations must be fresh.
+The examples use the `Release` configuration; substitute your own throughout. `build.py` builds ORT in
+`<build directory>/<configuration>`, so with `--build_dir build` its CMake build tree is `build/Release`. Visual Studio
+builds put ORT's binaries, including the test executables, in a further `Release` subdirectory, `build/Release/Release`;
+other generators put them in `build/Release`. Other outputs go under `build/ep_op_conformance`. The case generator
+(`tools/create_cases_from_json.py`) and the kit packager (`tools/package_kit.py`) fail if their output directory
+already exists, so remove earlier output first.
 
 ## Authoring operator tests
 
@@ -55,9 +53,8 @@ Pass definition files or directories to `tools/create_cases_from_json.py --defin
 directory contributes every `*.json` file directly inside it, and case IDs must be unique across all inputs. To
 generate the checked-in cases:
 
-```powershell
-python "$Conformance/tools/create_cases_from_json.py" `
-  --definitions "$Conformance/definitions" --output "$Cases"
+```shell
+python onnxruntime/test/ep_op_conformance/tools/create_cases_from_json.py --definitions onnxruntime/test/ep_op_conformance/definitions --output build/ep_op_conformance/cases
 ```
 
 The generator supports a single node with typed `int` and `ints` attributes and one float32 dataset. The optional
@@ -83,13 +80,13 @@ published case set.
 
 Enable the runner in the normal ORT build:
 
-```powershell
-python tools/ci_build/build.py --config Release --build_dir build/Windows --build_shared_lib --update --build --parallel `
-  --cmake_extra_defines onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON
-$OrtBuild = Join-Path $Repo 'build/Windows/Release'
-$Runner = Join-Path $OrtBuild 'ep_op_conformance/runner/Release/ep_op_conformance_test_runner.exe'
-$Runtime = Join-Path $OrtBuild 'Release/onnxruntime.dll'
+```shell
+python tools/ci_build/build.py --config Release --build_dir build --build_shared_lib --update --build --parallel --cmake_extra_defines onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON
 ```
+
+The runner is `build/Release/ep_op_conformance/runner/Release/ep_op_conformance_test_runner.exe` in Visual Studio
+builds and `build/Release/ep_op_conformance/runner/ep_op_conformance_test_runner` otherwise. The ORT runtime library,
+`onnxruntime.dll`, `libonnxruntime.so`, or `libonnxruntime.dylib`, is in the directory with ORT's binaries.
 
 The runner target also builds the shared runtime; case generation remains separate. It reuses parent dependency
 targets and builds against ORT's public headers, which the build copies flat into `ep_op_conformance/ort_include`, as
@@ -152,14 +149,18 @@ Format extensions such as other attribute types or dtypes are added only togethe
 For example, with a test temporarily configured to export, in a build configured with case generation (see
 [Built-in EP integration](#built-in-ep-integration)):
 
-```powershell
-cmake --build "$OrtBuild" --config Release --target onnxruntime_provider_test
-Push-Location "$OrtBuild/Release"
-try { & ./onnxruntime_provider_test.exe '--gtest_filter=MathOpTest.Mul' } finally { Pop-Location }
-# After adding the exported case to its definition file, rebuild to regenerate the cases, then run it.
-cmake --build "$OrtBuild" --config Release --target onnxruntime_provider_test
-Push-Location "$OrtBuild/Release"
-try { & ./onnxruntime_provider_test.exe '--gtest_filter=Generated/EpOpConformanceTest.*Mul*' } finally { Pop-Location }
+```shell
+python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets onnxruntime_provider_test
+# From the directory with ORT's binaries:
+./onnxruntime_provider_test '--gtest_filter=MathOpTest.Mul'
+```
+
+After adding the exported case to its definition file, rebuild to regenerate the cases, then run the case:
+
+```shell
+python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets onnxruntime_provider_test
+# From the directory with ORT's binaries:
+./onnxruntime_provider_test '--gtest_filter=Generated/EpOpConformanceTest.*Mul*'
 ```
 
 Exported data does not capture arbitrary follow-up C++ assertions. The
@@ -187,8 +188,8 @@ Case generation is opt-in. Configure with `onnxruntime_GENERATE_EP_OP_CONFORMANC
 `testdata/ep_op_conformance/cases` next to the test binary whenever a definition or the generator changes, so the
 existing test-data delivery reaches Android, iOS, and Wasm.
 
-```powershell
-& ./onnxruntime_provider_test.exe '--gtest_filter=Generated/EpOpConformanceTest.*'
+```shell
+./onnxruntime_provider_test '--gtest_filter=Generated/EpOpConformanceTest.*'
 ```
 
 There is one test per built-in EP in the build and case, named `<EP label>_<case ID>` with non-alphanumeric
@@ -231,9 +232,8 @@ only through the C API.
 Package a kit from an ORT build with the runner enabled, which provides the ORT public headers the kit's runner builds
 against:
 
-```powershell
-python "$Conformance/tools/package_kit.py" --output "$RunRoot/kit" `
-  --ort-include (Join-Path $OrtBuild 'ep_op_conformance/ort_include')
+```shell
+python onnxruntime/test/ep_op_conformance/tools/package_kit.py --output build/ep_op_conformance/kit --ort-include build/Release/ep_op_conformance/ort_include
 ```
 
 A kit contains the cases generated from `definitions/`, the runner and EP op conformance library sources with ORT's
@@ -247,15 +247,18 @@ included. A kit supports its own ORT version and later versions. Packaging needs
 Runner and EP op conformance library unit tests are registered with CTest when `EP_OP_CONFORMANCE_BUILD_TESTS=ON` (the
 default):
 
-```powershell
-cmake --build "$OrtBuild" --config Release --target ep_op_conformance_unit_tests ep_op_conformance_runner_unit_tests onnxruntime_ep_op_conformance_export_test
-ctest --test-dir "$OrtBuild/ep_op_conformance" -C Release --output-on-failure -R '^ep_op_conformance_(runner_)?unit_tests$'
-ctest --test-dir "$OrtBuild" -C Release --output-on-failure -R '^onnxruntime_ep_op_conformance_export_test$'
-python "$Conformance/tools/test_create_cases_from_json.py"
-python "$Conformance/tools/test_package_kit.py"
-python "$Conformance/test/test_runner_integration.py" --runner "$Runner" --runtime "$Runtime" `
-  --plugin-library (Join-Path $OrtBuild 'Release/example_plugin_ep.dll') -v
+```shell
+python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets ep_op_conformance_unit_tests ep_op_conformance_runner_unit_tests onnxruntime_ep_op_conformance_export_test
+ctest --test-dir build/Release/ep_op_conformance -C Release --output-on-failure -R '^ep_op_conformance_(runner_)?unit_tests$'
+ctest --test-dir build/Release -C Release --output-on-failure -R '^onnxruntime_ep_op_conformance_export_test$'
+python onnxruntime/test/ep_op_conformance/tools/test_create_cases_from_json.py
+python onnxruntime/test/ep_op_conformance/tools/test_package_kit.py
+python onnxruntime/test/ep_op_conformance/test/test_runner_integration.py --runner <runner> --runtime <ORT runtime library> --plugin-library <example plugin EP library> -v
 ```
+
+The runner and the ORT runtime library are described in [building with ORT](#building-with-ort). The example plugin EP
+library, `example_plugin_ep.dll`, `libexample_plugin_ep.so`, or `libexample_plugin_ep.dylib`, is in the directory
+with ORT's binaries.
 
 The Python tests need the packages in `tools/requirements.txt`. CI installs ORT's Windows CI requirements
 (`tools/ci_build/github/windows/python/requirements.txt`), which include them.
