@@ -201,6 +201,33 @@ class TestBuildDockerImage(unittest.TestCase):
                 self.assertEqual((root / "scripts/deps.txt").read_text(encoding="utf-8"), dependency_pin + "\n")
         self.assertNotEqual(*image_refs)
 
+    def test_build_args_keep_explicit_values_and_order(self):
+        image_refs = []
+        for build_args in (
+            '--build-arg LABEL="two words" --build-arg=EMPTY=',
+            "--build-arg LABEL=two --build-arg=EMPTY=",
+        ):
+            with self.subTest(build_args=build_args), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+                result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, BUILD_ARGS=build_args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                output = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
+                image_refs.append(output["full-image-name"])
+                commands = (root / "docker.log").read_text(encoding="utf-8")
+                value = "two words" if '"two words"' in build_args else "two"
+                self.assertIn(f"--build-arg LABEL={value} --build-arg EMPTY= --build-arg BUILD_UID=1001", commands)
+        self.assertNotEqual(*image_refs)
+
+    def test_rejects_build_args_with_ambiguous_values(self):
+        for build_args in ("--build-arg NAME", "--build-arg NAME=1 --build-arg=NAME=2", "--build-arg BUILD_UID=55"):
+            with self.subTest(build_args=build_args), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+                result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, BUILD_ARGS=build_args)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse((root / "docker.log").exists())
+
     def test_force_rebuild_skips_registry_cache(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

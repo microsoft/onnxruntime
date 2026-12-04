@@ -13,7 +13,7 @@ inputs:
     description: Family from base-images.json; otherwise use the Dockerfile's configured default
     default: ''
   build-args:
-    description: Additional Docker build arguments (for example "ARG1=VAL1 ARG2=VAL2"); also part of the checksum.
+    description: Additional Docker build arguments (for example "--build-arg NAME=value"); names must be unique.
     default: ''
   force-rebuild:
     description: Skip the registry cache and rebuild every layer, for example to refresh OS packages.
@@ -83,18 +83,35 @@ runs:
         uid="$(id -u)"
         echo "Building image for runner UID: $uid"
 
-        # Decode the resolver's shell-quoted tokens, including --build-arg=VALUE.
-        mapfile -d '' -t build_args < <(
-          python3 -c '
+        decoded_args="$(python3 - <<'PY'
         import os
+        import re
         import shlex
-        import sys
-        for arg in shlex.split(os.environ["BUILD_ARGS"]):
-            if arg != "--build-arg":
-                sys.stdout.write(arg.removeprefix("--build-arg=") + "\0")
-        '
-        )
-        normalized_args="$(printf '%s\n' "${build_args[@]}" | sed '/^$/d' | LC_ALL=C sort)"
+
+        args = iter(shlex.split(os.environ["BUILD_ARGS"]))
+        seen = {"BUILD_UID"}
+        for token in args:
+            if token == "--build-arg":
+                value = next(args, "")
+            elif token.startswith("--build-arg="):
+                value = token.removeprefix("--build-arg=")
+            else:
+                raise SystemExit(f"Expected --build-arg NAME=value, got {token!r}")
+
+            name, equals, _ = value.partition("=")
+            if not equals or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name) or "\n" in value or "\r" in value:
+                raise SystemExit(f"Expected explicit build argument NAME=value, got {value!r}")
+            if name in seen:
+                raise SystemExit(f"Duplicate or reserved build argument: {name}")
+            seen.add(name)
+            print(value)
+        PY
+        )"
+        build_args=()
+        if [[ -n "$decoded_args" ]]; then
+          mapfile -t build_args <<< "$decoded_args"
+        fi
+        build_args+=("BUILD_UID=$uid")
         deps_dst="$context/scripts/deps.txt"
         deps_src="$GITHUB_WORKSPACE/cmake/deps.txt"
         if [[ ! -e "$deps_dst" && -f "$deps_src" ]]; then
@@ -107,8 +124,7 @@ runs:
         checksum="$(
           {
             if [[ -f "$DOCKERFILE" ]]; then cat -- "$DOCKERFILE"; else echo "::warning::Dockerfile not found for hashing: $DOCKERFILE" >&2; fi
-            printf 'BUILD_UID=%s\0' "$uid"
-            printf '%s' "$normalized_args"
+            printf '%s\0' "${build_args[@]}"
             while IFS= read -r -d '' rel; do
               printf '%s' "$rel"
               cat -- "$context/$rel"
@@ -129,7 +145,6 @@ runs:
           build_cmd=(docker build)
           if [[ "$FORCE_REBUILD" == true ]]; then build_cmd+=(--no-cache); fi
           for arg in "${build_args[@]}"; do build_cmd+=(--build-arg "$arg"); done
-          build_cmd+=(--build-arg "BUILD_UID=$uid")
           build_cmd+=(-t "$full_image_name" -f "$DOCKERFILE" "$context")
           "${build_cmd[@]}"
           docker tag "$full_image_name" "$IMAGE_NAME:latest" || echo "::warning::Failed to apply local tag $IMAGE_NAME:latest"
