@@ -89,7 +89,6 @@ jobs:
     runs-on: [ort-github-linux-16-amd-wcus-ss]
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
-      actions: read
       contents: read
       packages: read
     steps:
@@ -284,7 +283,6 @@ jobs:
     runs-on: [ort-github-linux-16-amd-wcus-ss]
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
-      actions: read
       contents: read
       packages: read
     steps:
@@ -383,7 +381,6 @@ jobs:
     runs-on: [ort-github-linux-16-amd-wcus-ss]
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
-      actions: read
       contents: read
       packages: read
     steps:
@@ -493,7 +490,6 @@ jobs:
     runs-on: [ort-github-linux-16-amd-wcus-ss]
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
-      actions: read
       contents: read
       packages: read
     steps:
@@ -568,7 +564,6 @@ jobs:
     runs-on: [ort-github-linux-16-amd-wcus-ss]
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
-      actions: read
       contents: read
       packages: read
     steps:
@@ -651,7 +646,6 @@ jobs:
     runs-on: [ort-github-linux-16-amd-wcus-ss]
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
-      actions: read
       contents: read
       packages: read
     steps:

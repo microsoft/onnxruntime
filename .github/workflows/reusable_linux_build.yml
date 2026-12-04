@@ -63,10 +63,6 @@ on:
         required: false
         type: boolean
         default: false
-      share_docker_image:
-        description: 'Include the build image reference or local image in the artifact for a downstream test job'
-        type: boolean
-        default: false
       job_identifier:
         description: 'A unique identifier for the job, used for hosted pool tracking'
         required: true
@@ -81,7 +77,6 @@ jobs:
     runs-on: ["${{ inputs.pool_name }}"]
     timeout-minutes: 120
     permissions:
-      actions: read
       contents: read
       packages: read
     steps:
@@ -208,22 +203,6 @@ jobs:
           echo "--- Cleanup and permission saving complete for ${BUILD_DIR} ---"
 
       # ------------- Upload Build Output Step -------------
-      - name: Stage Docker image for downstream tests
-        if: inputs.upload_build_output && inputs.share_docker_image
-        shell: bash
-        env:
-          BUILD_DIR: ${{ runner.temp }}/${{ inputs.build_config }}
-          IMAGE: ${{ steps.build_docker_image_step.outputs.full-image-name }}
-          CACHE_HIT: ${{ steps.build_docker_image_step.outputs.cache-hit }}
-        run: |
-          set -euo pipefail
-          reference="$IMAGE"
-          if [[ "$CACHE_HIT" != true ]]; then
-            reference="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
-            docker image save "$IMAGE" | gzip -1 > "$BUILD_DIR/ci-docker-image.tar.gz"
-          fi
-          printf '%s\n' "$reference" > "$BUILD_DIR/ci-docker-image.txt"
-
       - name: Upload Build Output Artifact
         if: inputs.upload_build_output == true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
