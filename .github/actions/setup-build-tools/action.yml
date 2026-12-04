@@ -12,25 +12,12 @@ inputs:
 runs:
   using: 'composite'
   steps:
-  - name: Get build tool info
-    id: tool-config
-    uses: ./.github/actions/get-build-tool-info
-    with:
-      cmake: 'true'
-      vcpkg: 'true'
-      ccache: ${{ inputs.install-ccache == 'true' }}
-
   # python3 is not guaranteed on Windows runners, so invoke 'python' there.
   - name: Install build tools (Windows)
     if: runner.os == 'Windows'
     shell: pwsh
     env:
-      CCACHE_VERSION: ${{ inputs.install-ccache == 'true' && steps.tool-config.outputs.ccache-version || '' }}
-      CCACHE_SHA512: ${{ inputs.install-ccache == 'true' && steps.tool-config.outputs.ccache-sha512 || '' }}
-      CMAKE_VERSION: ${{ steps.tool-config.outputs.cmake-version }}
-      CMAKE_SHA512: ${{ steps.tool-config.outputs.cmake-sha512 }}
-      VCPKG_VERSION: ${{ steps.tool-config.outputs.vcpkg-version }}
-      VCPKG_SHA512: ${{ steps.tool-config.outputs.vcpkg-sha512 }}
+      INSTALL_CCACHE: ${{ inputs.install-ccache }}
       DISABLE_TERRAPIN: ${{ inputs.disable-terrapin }}
     run: python "$env:GITHUB_ACTION_PATH/install_build_tools.py"
 
@@ -38,11 +25,6 @@ runs:
     if: runner.os != 'Windows'
     shell: bash
     env:
-      CCACHE_VERSION: ${{ inputs.install-ccache == 'true' && steps.tool-config.outputs.ccache-version || '' }}
-      CCACHE_SHA512: ${{ inputs.install-ccache == 'true' && steps.tool-config.outputs.ccache-sha512 || '' }}
-      CMAKE_VERSION: ${{ steps.tool-config.outputs.cmake-version }}
-      CMAKE_SHA512: ${{ steps.tool-config.outputs.cmake-sha512 }}
-      VCPKG_VERSION: ${{ steps.tool-config.outputs.vcpkg-version }}
-      VCPKG_SHA512: ${{ steps.tool-config.outputs.vcpkg-sha512 }}
+      INSTALL_CCACHE: ${{ inputs.install-ccache }}
       DISABLE_TERRAPIN: ${{ inputs.disable-terrapin }}
     run: python3 "$GITHUB_ACTION_PATH/install_build_tools.py"

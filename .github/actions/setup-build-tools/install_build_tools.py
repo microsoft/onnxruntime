@@ -8,6 +8,7 @@
 
 import hashlib
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -19,21 +20,24 @@ import uuid
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools" / "ci_build"))
+from build_tool_info import get_tool_info
+
 sys.stdout.reconfigure(line_buffering=True)
 TERRAPIN_PATH = Path("C:/local/Terrapin/TerrapinRetrievalTool.exe")
 TERRAPIN_BASE_URL = "https://vcpkg.storage.devpackages.microsoft.io/artifacts/"
 
 PLATFORM = {"Linux": "linux", "Windows": "windows", "macOS": "macos"}[os.environ["RUNNER_OS"]]
-RUNNER_ARCH = os.environ["RUNNER_ARCH"]
-# Callers run on Linux x64, macOS (universal CMake), Windows x64 and Windows ARM64.
+# Use the same architecture for the archive and its checksum; the runner agent may be emulated.
+HOST_ARCH = platform.machine().lower()
 if PLATFORM == "macos":
     ARCH = "universal"
-elif RUNNER_ARCH == "X64":
+elif HOST_ARCH in ("amd64", "x86_64", "x64"):
     ARCH = "x86_64"
-elif RUNNER_ARCH == "ARM64" and PLATFORM == "windows":
+elif HOST_ARCH in ("arm64", "aarch64") and PLATFORM == "windows":
     ARCH = "arm64"
 else:
-    raise SystemExit(f"Unsupported architecture: {RUNNER_ARCH} on platform: {PLATFORM}")
+    raise SystemExit(f"Unsupported architecture: {HOST_ARCH} on platform: {PLATFORM}")
 ARCH_KEY = f"{PLATFORM}-{ARCH}"
 TOOL_CACHE = Path(os.environ["RUNNER_TOOL_CACHE"])
 TEMP_DIR = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
@@ -207,13 +211,16 @@ def setup_vcpkg(version, sha512):
 
 DISABLE_TERRAPIN = os.environ.get("DISABLE_TERRAPIN", "").lower() == "true"
 TERRAPIN = use_terrapin()
-if os.environ.get("CCACHE_VERSION"):
+if os.environ["INSTALL_CCACHE"] == "true":
+    ccache = get_tool_info("ccache", host_arch=HOST_ARCH)
     print("::group::Setup ccache", flush=True)
-    setup_ccache(os.environ["CCACHE_VERSION"], os.environ["CCACHE_SHA512"])
+    setup_ccache(ccache.version, ccache.sha512)
     print("::endgroup::", flush=True)
+cmake = get_tool_info("cmake", host_arch=HOST_ARCH)
 print("::group::Setup cmake", flush=True)
-setup_cmake(os.environ["CMAKE_VERSION"], os.environ["CMAKE_SHA512"])
+setup_cmake(cmake.version, cmake.sha512)
 print("::endgroup::", flush=True)
+vcpkg = get_tool_info("vcpkg")
 print("::group::Setup vcpkg", flush=True)
-setup_vcpkg(os.environ["VCPKG_VERSION"], os.environ["VCPKG_SHA512"])
+setup_vcpkg(vcpkg.version, vcpkg.sha512)
 print("::endgroup::", flush=True)
