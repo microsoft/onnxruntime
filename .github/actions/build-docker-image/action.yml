@@ -1,24 +1,23 @@
 name: Build Docker image with shared base pins
-description: Resolve ORT base-image families before the Docker action calculates its cache key.
+description: >-
+  Resolve ORT base-image families, then build a Docker image tagged with a checksum of its build inputs, reusing a
+  previously published image with the same checksum when available.
 inputs:
   dockerfile:
-    description: Path to the Dockerfile
+    description: Path to the Dockerfile. Its directory is the build context.
     required: true
   image-name:
-    description: Derived image repository
+    description: GHCR image repository; the checksum tag is appended (for example ghcr.io/owner/repo/img).
     required: true
   base-image-family:
     description: Family from base-images.json; otherwise use the Dockerfile's configured default
     default: ''
   build-args:
-    description: Additional Docker build arguments
+    description: Additional Docker build arguments (for example "ARG1=VAL1 ARG2=VAL2"); also part of the checksum.
     default: ''
-  push:
-    description: Allow the upstream action to publish according to its existing event and branch policy
-    default: 'false'
 outputs:
   full-image-name:
-    description: Derived image reference returned by the Docker action
+    description: Image reference including the checksum tag
     value: ${{ steps.build.outputs.full-image-name }}
 runs:
   using: composite
@@ -32,18 +31,100 @@ runs:
         BUILD_ARGS: ${{ inputs.build-args }}
       run: |
         # The resolver prints shell-quoted Docker build arguments to stdout.
-        # Publish them as steps.resolve.outputs.build-args so the Docker action
-        # below includes the resolved BASEIMAGE digest in its cache key.
+        # Publish them so the checksum below includes the resolved BASEIMAGE digest.
         build_args="$(python3 "$GITHUB_WORKSPACE/tools/ci_build/resolve_docker_base_image.py" \
           --dockerfile "$DOCKERFILE" \
           --family "$BASE_IMAGE_FAMILY" \
           --build-args="$BUILD_ARGS")"
         printf 'build-args=%s\n' "$build_args" >> "$GITHUB_OUTPUT"
+
+    # Ported from microsoft/onnxruntime-github-actions build-docker-image v0.0.12 (Azure registry support removed).
     - name: Build Docker image
       id: build
-      uses: microsoft/onnxruntime-github-actions/build-docker-image@8bad63a3c05d448311dfa8e5f531171c97471aa1 # v0.0.12
-      with:
-        dockerfile: ${{ inputs.dockerfile }}
-        image-name: ${{ inputs.image-name }}
-        build-args: ${{ steps.resolve.outputs.build-args }}
-        push: ${{ inputs.push }}
+      shell: bash
+      env:
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        IMAGE_NAME: ${{ inputs.image-name }}
+        BUILD_ARGS: ${{ steps.resolve.outputs.build-args }}
+      run: |
+        set -euo pipefail
+
+        if [[ "$IMAGE_NAME" != ghcr.io/* ]]; then
+          echo "::error::image-name must be a ghcr.io image: $IMAGE_NAME"
+          exit 1
+        fi
+        context="$(dirname "$DOCKERFILE")"
+        echo "Dockerfile path: $DOCKERFILE"
+        echo "Derived context path: $context"
+
+        logged_in_ghcr=false
+        logout() {
+          if [[ "$logged_in_ghcr" == true ]]; then
+            docker logout ghcr.io || echo "::warning::GHCR logout failed."
+          fi
+        }
+        trap logout EXIT
+
+        if [[ -z "${GITHUB_TOKEN:-}" ]]; then
+          echo "::warning::GITHUB_TOKEN needed but not found."
+        elif printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
+          logged_in_ghcr=true
+        else
+          echo "::warning::GHCR login failed."
+        fi
+
+        # KEY=VALUE pairs; values may be single- or double-quoted. Matches are passed to docker verbatim.
+        arg_pattern="[A-Za-z0-9_.-]+=(\"[^\"]+\"|'[^']+'|[^'\"[:space:]]+)"
+        mapfile -t build_args < <(grep -oE "$arg_pattern" <<< "$BUILD_ARGS" || true)
+        normalized_args="$(printf '%s\n' "${build_args[@]}" | sed '/^$/d' | LC_ALL=C sort)"
+        uid="$(id -u)"
+        echo "Runner UID: $uid"
+
+        # Checksum over the Dockerfile, sorted build args, runner UID, and every context file (path + content).
+        checksum="$(
+          {
+            if [[ -f "$DOCKERFILE" ]]; then cat -- "$DOCKERFILE"; else echo "::warning::Dockerfile not found for hashing: $DOCKERFILE" >&2; fi
+            printf '%s' "$normalized_args"
+            printf 'BUILD_UID=%s' "$uid"
+            while IFS= read -r -d '' rel; do
+              printf '%s' "$rel"
+              cat -- "$context/$rel"
+            done < <(cd "$context" && find -L . -path ./.git -prune -o -type f -printf '%P\0' | LC_ALL=C sort -z)
+          } | sha256sum | cut -d' ' -f1
+        )"
+        image_tag="sha256-$checksum"
+        full_image_name="$IMAGE_NAME:$image_tag"
+        echo "Full image name: $full_image_name"
+        echo "full-image-name=$full_image_name" >> "$GITHUB_OUTPUT"
+
+        cache_hit=false
+        if docker pull "$full_image_name"; then
+          echo "Cache hit: pulled $full_image_name; skipping build."
+          cache_hit=true
+        else
+          echo "Cache miss: building $full_image_name."
+          deps_dst="$context/scripts/deps.txt"
+          deps_src="$GITHUB_WORKSPACE/cmake/deps.txt"
+          if [[ ! -e "$deps_dst" && -f "$deps_src" ]]; then
+            mkdir -p "$(dirname "$deps_dst")"
+            cp "$deps_src" "$deps_dst"
+            echo "Copied $deps_src to $deps_dst"
+          fi
+
+          build_cmd=(docker build)
+          for arg in "${build_args[@]}"; do build_cmd+=(--build-arg "$arg"); done
+          build_cmd+=(--build-arg "BUILD_UID=$uid" -t "$full_image_name" -f "$DOCKERFILE" "$context")
+          "${build_cmd[@]}"
+          docker tag "$full_image_name" "$IMAGE_NAME:latest" || echo "::warning::Failed to apply local tag $IMAGE_NAME:latest"
+        fi
+
+        # Publish newly built images only from main or release branches, never from pull requests.
+        branch=""
+        [[ "$GITHUB_REF" == refs/heads/* ]] && branch="${GITHUB_REF#refs/heads/}"
+        allowed_branch=false
+        [[ "$branch" == main || "$branch" == rel-* ]] && allowed_branch=true
+        echo "Push conditions: cache-hit=$cache_hit event=$GITHUB_EVENT_NAME branch=$branch allowed=$allowed_branch"
+        if [[ "$cache_hit" == false && "$GITHUB_EVENT_NAME" != pull_request && "$allowed_branch" == true ]]; then
+          [[ "$logged_in_ghcr" == true ]] || echo "::warning::Not logged in to ghcr.io; push might fail."
+          docker push "$full_image_name"
+        fi

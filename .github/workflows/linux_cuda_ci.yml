@@ -68,7 +68,6 @@ jobs:
           dockerfile: ${{ github.workspace }}/tools/ci_build/github/linux/docker/Dockerfile.manylinux2_28_cuda
           image-name: ghcr.io/microsoft/onnxruntime/onnxruntimecuda13manylinuxbuild
           base-image-family: cuda13_x64_almalinux8_gcc14
-          push: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Pass token to action
 
@@ -113,7 +112,7 @@ jobs:
       # So build.py --build_dir build/Release inside the container correctly finds the artifacts.
       - name: Test ONNX Runtime
         id: test_step
-        uses: microsoft/onnxruntime-github-actions/run-build-script-in-docker@efa14f1fd8b27f52a47d9f0cacdbf642972c6090 # v0.0.14
+        uses: ./.github/actions/run-build-script-in-docker
         with:
           docker_image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
           build_config: Release
