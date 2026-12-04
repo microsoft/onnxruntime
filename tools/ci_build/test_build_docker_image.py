@@ -186,6 +186,21 @@ class TestBuildDockerImage(unittest.TestCase):
             commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
             self.assertTrue(any("BUILD_UID=1000" in command for command in commands))
 
+    def test_dependency_manifest_changes_cache_tag(self):
+        image_refs = []
+        for dependency_pin in ("protobuf;v1", "protobuf;v2"):
+            with self.subTest(dependency_pin=dependency_pin), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+                (root / "cmake").mkdir()
+                (root / "cmake/deps.txt").write_text(dependency_pin + "\n", encoding="utf-8")
+                result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, PULL_STATUS="0")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                output = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
+                image_refs.append(output["full-image-name"])
+                self.assertEqual((root / "scripts/deps.txt").read_text(encoding="utf-8"), dependency_pin + "\n")
+        self.assertNotEqual(*image_refs)
+
     def test_force_rebuild_skips_registry_cache(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -87,6 +87,14 @@ runs:
         arg_pattern="[A-Za-z0-9_.-]+=(\"[^\"]+\"|'[^']+'|[^'\"[:space:]]+)"
         mapfile -t build_args < <(grep -oE "$arg_pattern" <<< "$BUILD_ARGS" || true)
         normalized_args="$(printf '%s\n' "${build_args[@]}" | sed '/^$/d' | LC_ALL=C sort)"
+        deps_dst="$context/scripts/deps.txt"
+        deps_src="$GITHUB_WORKSPACE/cmake/deps.txt"
+        if [[ ! -e "$deps_dst" && -f "$deps_src" ]]; then
+          mkdir -p "$(dirname "$deps_dst")"
+          cp "$deps_src" "$deps_dst"
+          echo "Copied $deps_src to $deps_dst"
+        fi
+
         # Include the runner UID so each pool pulls an image whose user owns its bind-mounted files.
         checksum="$(
           {
@@ -110,14 +118,6 @@ runs:
           cache_hit=true
         else
           echo "Building $full_image_name (force-rebuild=$FORCE_REBUILD)."
-          deps_dst="$context/scripts/deps.txt"
-          deps_src="$GITHUB_WORKSPACE/cmake/deps.txt"
-          if [[ ! -e "$deps_dst" && -f "$deps_src" ]]; then
-            mkdir -p "$(dirname "$deps_dst")"
-            cp "$deps_src" "$deps_dst"
-            echo "Copied $deps_src to $deps_dst"
-          fi
-
           build_cmd=(docker build)
           if [[ "$FORCE_REBUILD" == true ]]; then build_cmd+=(--no-cache); fi
           for arg in "${build_args[@]}"; do build_cmd+=(--build-arg "$arg"); done
