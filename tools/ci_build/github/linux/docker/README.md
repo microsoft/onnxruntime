@@ -95,7 +95,9 @@ An administrator must complete these settings before publication is enabled:
    required. Never put this token in repository or organization secrets
    accessible to ordinary CI. Rotate it according to organization policy.
 
-The workflow deliberately has no PR or manual trigger. Do not use
+The workflow has no PR trigger. Its manual `workflow_dispatch` trigger only
+backfills missing images from a protected branch, still through the protected
+environment. Do not use
 `pull_request_target` or a privileged `workflow_run` to publish PR-built
 images. Protect the publishing workflow and local actions with required
 CODEOWNERS review if desired; that complements, but does not replace, the

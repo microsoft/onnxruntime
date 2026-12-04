@@ -9,6 +9,8 @@ on:
       - 'tools/ci_build/resolve_docker_base_image.py'
       - 'tools/ci_build/github/linux/docker/**'
       - 'cmake/deps.txt'
+  # Backfills images missing from GHCR; still limited to protected branches by the job condition and environment.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,7 +22,7 @@ concurrency:
 
 jobs:
   publish:
-    if: github.event_name == 'push' && github.ref_type == 'branch' && github.ref_protected
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_type == 'branch' && github.ref_protected
     environment: ghcr-publish
     timeout-minutes: 180
     strategy:

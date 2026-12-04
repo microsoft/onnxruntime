@@ -25,6 +25,11 @@ docker() {
 """
 
 
+def runner_arch(runs_on):
+    labels = [runs_on] if isinstance(runs_on, str) else runs_on
+    return "arm64" if any("arm64" in label for label in labels) else "x64"
+
+
 class TestPublishingWorkflow(unittest.TestCase):
     def test_publisher_covers_ci_image_variants_with_read_only_tokens(self):
         prefix = "tools/ci_build/github/linux/docker/"
@@ -35,6 +40,7 @@ class TestPublishingWorkflow(unittest.TestCase):
                 row["image"],
                 row.get("family", ""),
                 row.get("build-args", ""),
+                runner_arch(row["runner"]),
             )
             for row in publish["strategy"]["matrix"]["include"]
         }
@@ -51,6 +57,7 @@ class TestPublishingWorkflow(unittest.TestCase):
                             inputs["docker_image_repo"],
                             inputs.get("base_image_family", ""),
                             inputs.get("docker_build_args", ""),
+                            runner_arch(inputs["pool_name"]),
                         )
                     )
                     self.assertEqual(permissions["packages"], "read", path.name)
@@ -67,10 +74,11 @@ class TestPublishingWorkflow(unittest.TestCase):
                             inputs["image-name"].removeprefix("ghcr.io/microsoft/onnxruntime/"),
                             inputs.get("base-image-family", ""),
                             inputs.get("build-args", ""),
+                            runner_arch(job["runs-on"]),
                         )
                     )
         self.assertEqual(variants, consumed)
-        self.assertEqual(set(WORKFLOW.get("on", WORKFLOW.get(True))), {"push"})
+        self.assertEqual(set(WORKFLOW.get("on", WORKFLOW.get(True))), {"push", "workflow_dispatch"})
         self.assertEqual(publish["environment"], "ghcr-publish")
         self.assertIn("github.ref_protected", publish["if"])
         self.assertEqual(publish["steps"][-1]["if"], "steps.image.outputs.cache-hit == 'false'")
