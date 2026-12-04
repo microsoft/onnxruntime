@@ -24,21 +24,19 @@ approval: complete the validation and scan gates before merging consumer changes
 ## Central base-image configuration
 
 [`base-images.json`](base-images.json) is the source of truth for image
-repositories, immutable digests, promotion tags and known producer build IDs.
+registries, immutable digests, promotion tags and known producer build IDs.
 Its `dockerfile_defaults` map selects a family for each managed Dockerfile.
 For routine base refreshes, update only the affected `images` entries in this
-manifest. Tags are provenance metadata; builds always use `repository@digest`.
-Repositories point to the public `ghcr.io/microsoft/onnxruntime/base/<family>`
-mirror of the official ACR bases, so GitHub Actions pulls them anonymously
-without Azure login. Mirror a new digest to GHCR before updating its manifest entry.
+manifest. Tags are provenance metadata; builds always use
+`<registry>/<family>@<digest>`.
 
-Azure Pipelines uses its own manifest,
-[`base-images.azure-pipelines.json`](base-images.azure-pipelines.json), which pins
-the same digests in `onnxruntimebuildcache.azurecr.io`. Update both manifests
-together; `tools/ci_build/test_resolve_docker_base_image.py` fails if they differ
-in anything other than the registry. `get_docker_image.py` always uses the Azure
-Pipelines manifest; `resolve_docker_base_image.py` defaults to the GitHub manifest
-and accepts `--manifest` to select another.
+Its `registries` map holds the endpoints that serve the same digests. GitHub
+Actions uses `ghcr`, the public `ghcr.io/microsoft/onnxruntime/base` mirror of
+the official ACR bases, so it pulls anonymously without Azure login. Azure
+Pipelines uses `acr` (`onnxruntimebuildcache.azurecr.io`). Mirror a new digest
+to GHCR before updating its manifest entry. `get_docker_image.py` always uses
+`acr`; `resolve_docker_base_image.py` defaults to `ghcr` and accepts
+`--registry` to select another.
 
 ADO passes `BaseImageFamily` through `get-docker-image-steps.yml` to
 `get_docker_image.py --base-image-family`. GitHub uses the local
