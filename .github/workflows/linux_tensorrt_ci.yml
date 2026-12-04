@@ -12,6 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
+  actions: read
   contents: read
   packages: read
 
@@ -70,6 +71,7 @@ jobs:
     runs-on: [ort-github-linux-6-a10-scus-ss]
     timeout-minutes: 210
     permissions:
+      actions: read
       contents: read
       packages: read
     steps:
