@@ -120,17 +120,7 @@ runs:
           echo "Copied $deps_src to $deps_dst"
         fi
 
-        # Include the runner UID so each pool pulls an image whose user owns its bind-mounted files.
-        checksum="$(
-          {
-            if [[ -f "$DOCKERFILE" ]]; then cat -- "$DOCKERFILE"; else echo "::warning::Dockerfile not found for hashing: $DOCKERFILE" >&2; fi
-            printf '%s\0' "${build_args[@]}"
-            while IFS= read -r -d '' rel; do
-              printf '%s' "$rel"
-              cat -- "$context/$rel"
-            done < <(cd "$context" && find -L . -path ./.git -prune -o -type f -printf '%P\0' | LC_ALL=C sort -z)
-          } | sha256sum | cut -d' ' -f1
-        )"
+        checksum="$(python3 "$GITHUB_ACTION_PATH/hash_build_context.py" "$DOCKERFILE" "${build_args[@]}")"
         image_tag="sha256-$checksum"
         full_image_name="$IMAGE_NAME:$image_tag"
         echo "Full image name: $full_image_name"

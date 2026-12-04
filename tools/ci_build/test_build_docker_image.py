@@ -4,6 +4,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -103,6 +104,7 @@ class TestBuildDockerImage(unittest.TestCase):
         env = {
             **os.environ,
             "GITHUB_WORKSPACE": root.as_posix(),
+            "GITHUB_ACTION_PATH": (ROOT / ".github/actions/build-docker-image").as_posix(),
             "GITHUB_OUTPUT": (root / "output").as_posix(),
             "RUNNER_TEMP": root.as_posix(),
             "DOCKER_LOG": (root / "docker.log").as_posix(),
@@ -227,6 +229,31 @@ class TestBuildDockerImage(unittest.TestCase):
                 result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, BUILD_ARGS=build_args)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse((root / "docker.log").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires Linux filesystem metadata")
+    def test_build_context_hash_includes_modes_and_links(self):
+        helper = ROOT / ".github/actions/build-docker-image/hash_build_context.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text("FROM scratch\n", encoding="utf-8")
+            script = root / "install.sh"
+            script.write_text("#!/bin/sh\n", encoding="utf-8")
+            script.chmod(0o644)
+            (root / "same-contents.sh").write_bytes(script.read_bytes())
+            link = root / "link.sh"
+            link.symlink_to(script.name)
+
+            def checksum():
+                return subprocess.check_output([sys.executable, helper, dockerfile], text=True)
+
+            before = checksum()
+            script.chmod(0o755)
+            after_chmod = checksum()
+            self.assertNotEqual(before, after_chmod)
+            link.unlink()
+            link.symlink_to("same-contents.sh")
+            self.assertNotEqual(after_chmod, checksum())
 
     def test_force_rebuild_skips_registry_cache(self):
         with tempfile.TemporaryDirectory() as directory:
