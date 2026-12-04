@@ -83,9 +83,17 @@ runs:
         uid="$(id -u)"
         echo "Building image for runner UID: $uid"
 
-        # KEY=VALUE pairs; values may be single- or double-quoted. Matches are passed to docker verbatim.
-        arg_pattern="[A-Za-z0-9_.-]+=(\"[^\"]+\"|'[^']+'|[^'\"[:space:]]+)"
-        mapfile -t build_args < <(grep -oE "$arg_pattern" <<< "$BUILD_ARGS" || true)
+        # Decode the resolver's shell-quoted tokens, including --build-arg=VALUE.
+        mapfile -d '' -t build_args < <(
+          python3 -c '
+        import os
+        import shlex
+        import sys
+        for arg in shlex.split(os.environ["BUILD_ARGS"]):
+            if arg != "--build-arg":
+                sys.stdout.write(arg.removeprefix("--build-arg=") + "\0")
+        '
+        )
         normalized_args="$(printf '%s\n' "${build_args[@]}" | sed '/^$/d' | LC_ALL=C sort)"
         deps_dst="$context/scripts/deps.txt"
         deps_src="$GITHUB_WORKSPACE/cmake/deps.txt"
