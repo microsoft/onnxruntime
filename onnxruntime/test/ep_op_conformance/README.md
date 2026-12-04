@@ -18,4 +18,5 @@ an ORT build. [KIT_README.md](KIT_README.md) is the kit's README.
 ## References
 
 - [Test contracts](docs/TEST_CONTRACTS.md): case formats, target profiles, execution rules, comparisons, and reports.
+- [Case definition format](docs/DEFINITION_FORMAT.md): the JSON format in which cases are authored.
 - [Building the runner](docs/BUILDING.md): build requirements, ORT headers, and dependency options.

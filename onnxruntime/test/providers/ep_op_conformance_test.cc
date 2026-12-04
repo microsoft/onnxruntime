@@ -370,7 +370,7 @@ TEST_P(EpOpConformanceTest, Run) {
   }
 }
 
-INSTANTIATE_TEST_SUITE_P(Generated, EpOpConformanceTest, testing::ValuesIn(CaseParams()), CaseParamName);
+INSTANTIATE_TEST_SUITE_P(, EpOpConformanceTest, testing::ValuesIn(CaseParams()), CaseParamName);
 
 }  // namespace
 }  // namespace onnxruntime::test

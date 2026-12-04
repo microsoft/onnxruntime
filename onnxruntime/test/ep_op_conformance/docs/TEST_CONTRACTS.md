@@ -1,63 +1,24 @@
 # EP Operator Test Contracts
 
-This document defines the formats and execution rules used by the EP operator conformance tools. Unknown fields are
-rejected by each reader. Case manifests, target profiles, and reports use `schema_version: 1`, and unknown versions
-are rejected. Authoring JSON has no version field: only the generator in the same source tree reads it. There is no
-separate JSON Schema file.
+This document defines the formats and execution rules of EP operator conformance runs: case artifacts, target
+profiles, execution and comparison, and results. Unknown fields are rejected by each reader. Case manifests, target
+profiles, and reports use `schema_version: 1`, and unknown versions are rejected.
 
-## Authoring JSON
+## Case IDs
 
-The JSON generator accepts one or more definition files or directories. For a directory, it reads every `*.json`
-file directly inside it, in sorted order; subdirectories are not searched and a directory without definition files
-is rejected. Case IDs must be unique across all inputs, and either every case is generated or none is. Each
-document contains the following fields. All fields are required unless noted.
+A case ID identifies a case in its manifest, in reports, and in profile skips. Generated cases have provider-neutral
+IDs of the form `<domain>.<operator>.opset<version>.<variant>`, for example `ai.onnx.Mul.opset14.float32_scalar`,
+matching the case's node:
 
-| Object | Fields and rules |
-| --- | --- |
-| Document | Nonempty `cases` array |
-| Case | `id`, nonempty `operator` string, positive integer `opset`, `inputs`, nonempty `outputs` |
-| Case addition | Optional string `domain`, default `""` (ONNX); `"ai.onnx"` is normalized to `""` |
-| Case addition | Optional nonempty `attributes` object mapping each attribute name to `{"type": ..., "value": ...}` |
-| Case addition | Optional nonempty `comparison` object; see below |
-| Case addition | Optional `migrated_from` object with nonempty `suite` and `test` strings naming the Google Test the case was exported from |
-| Tensor | Nonempty `name`, concrete `shape`, flat numeric `values` array |
-| Input addition | Optional boolean `initializer`, default `false`; not allowed on outputs |
-| Attribute | `type` `"int"` with an int64 `value`, or `"ints"` with an array of int64 values; other types are rejected |
-| Comparison | Optional numeric `atol` (default `1e-5`) and `rtol` (default `1e-4`), optional boolean `nan_equal` (default `true`); each omitted field takes its default; applied to every output of this authored case |
-
-The generator creates one node in the selected domain with the authored attributes and one dataset per case.
-Attributes carry an explicit type because JSON does not reliably distinguish integer and floating-point numbers;
-attributes that are not listed take the operator schema's defaults. The comparison defaults match `OpTester`'s
-float32 inference defaults, so tests that rely on those defaults can omit `comparison`. The node's domain
-and its opset import use the same domain; `opset` is the version within that domain, not always the ONNX opset.
-For example, `"domain": "com.microsoft"`, `"operator": "Gelu"`, and `"opset": 1` select the ORT contrib Gelu operator.
-Omitting `domain` or spelling the ONNX domain as `""` or `"ai.onnx"` produces identical artifacts. All tensors are
-float32. Dimensions are nonnegative integers; the value count must equal the product of the dimensions. A scalar
-has `shape: []` and one value; a zero-sized tensor has no values. Values must remain finite after conversion to
-float32. Tensor names must be unique across the authored inputs and outputs.
-
-An initializer is stored in the ONNX graph and omitted from dataset feeds. Other inputs become graph inputs and
-dataset tensors. Expected outputs are supplied by the author; generation checks the ONNX model but does not run
-inference to establish correctness. For custom domains, generation does not establish operator-specific validity;
-the target runtime must validate the operator schema. The generator emits ONNX IR version 10.
-
-### Case IDs
-
-Use the provider-neutral form `<domain>.<operator>.opset<version>.<variant>`, for example
-`ai.onnx.Mul.opset14.float32_scalar`. Use `ai.onnx` for the ONNX domain and preserve operator capitalization.
-Choose a descriptive variant, preferably `snake_case`; do not encode the provider, outcome, or content hash.
-
-- Domain components contain ASCII letters, digits, `_`, or `-`, separated by dots.
-- The operator contains ASCII letters, digits, or `_`.
+- Domain components contain ASCII letters, digits, `_`, or `-`, separated by dots. The ONNX domain is `ai.onnx`.
+- The operator contains ASCII letters, digits, or `_`, with its capitalization preserved.
 - The opset is positive decimal without leading zeros.
 - The variant contains ASCII letters, digits, or `_`, without dots.
 
-The generator rejects case-insensitive ID collisions and IDs whose domain, operator, or opset differs from the case's
-node. It stores a case under `case-<id>`, while manifests,
-reports, and profile exclusions use the unprefixed ID. Keep IDs stable and paths short enough for the target
-filesystem: profiles maintained outside this repository, such as plugin EP profiles, refer to cases by ID, so renaming
-or removing a case leaves their skips for it unmatched. The runner reads the manifest ID, not an ID inferred from the
-directory name.
+Generated IDs are unique without case-only differences, and each case is stored in a directory named `case-<id>`.
+The runner reads the manifest ID, not an ID inferred from the directory name. IDs are kept stable: profiles
+maintained outside the ORT repository, such as plugin EP profiles, refer to cases by ID, so renaming or removing a
+case leaves their skips for it unmatched.
 
 ## Runnable Case Artifacts
 
@@ -115,8 +76,8 @@ with no extra outputs. The runner requests and compares outputs by name, indepen
 Runnable models have a nonempty graph of uniquely named nodes. Operator domains and per-domain opset imports are
 preserved; models may use more than one domain. Artifact validation does not require locally registered schemas for
 every domain. The loaded runtime must support the model's IR and domain/opset requirements, provide the necessary
-operator schemas, and support execution on the selected EP. Missing operators fail at session creation rather than
-being rejected solely for their domain. Profiles do not currently configure custom-op library registration.
+operator schemas, and support execution on the selected EP. Missing operators fail at session creation. Profiles do
+not currently configure custom-op library registration.
 
 Declared graph inputs, outputs, and intermediate value information must describe float32 tensors. Initializers and
 tensor-valued attributes must use the supported dense float32 representation. Functions, training graphs, sparse
@@ -150,16 +111,16 @@ Plugin profiles require these additional fields; built-in profiles cannot contai
 | `registration_name` | Library registration name passed to ORT; distinct from the provider's reported name |
 | `device_index` | Optional nonnegative integer, default `0` |
 
-Profiles contain nothing specific to a platform or machine. The plugin library's location is given to the runner
-with `--ep-library` instead. The runner registers the library and selects only newly exposed devices whose reported EP name matches `ep_name`.
-`device_index` indexes that matching list. An unavailable library, provider, or requested device fails the run;
-the runner does not substitute a preexisting provider or turn the selection into skips.
+Profiles contain nothing specific to a platform or machine; the plugin library's location is given to the runner
+with `--ep-library`. The runner registers the library and selects only newly exposed devices whose reported EP name
+matches `ep_name`. `device_index` indexes that matching list. An unavailable library, provider, or requested device
+fails the run; the runner does not substitute a preexisting provider or turn the selection into skips.
 
 All cases are loaded and validated before exclusions are applied. A skip must provide a nonempty reason. A skip that
 names no selected case, such as one for a case outside a selected subset or a stale or mistyped ID, has no effect and
 is listed in the report's `unmatched_skips`; the case a mistyped skip was meant for still runs, so it cannot hide a
-result. A skipped case has no session or execution, but its artifact validation
-is not bypassed. A run in which every selected case is skipped executes nothing and is unsuccessful.
+result. A skipped case has no session or execution, but its artifact validation is not bypassed. A run in which every
+selected case is skipped executes nothing and is unsuccessful.
 
 ### Built-in profiles
 
@@ -182,10 +143,10 @@ profile may skip every case; the adapter then reports each of them as a skipped 
 ## Execution and Comparison
 
 The runner creates one session per unskipped case and makes one `Run` call per dataset, in manifest order, on that
-session. There is no repeat-count field. Graph optimizations are disabled, and
-`session.record_ep_graph_assignment_info=1` is enabled. Every required node must appear in assignment information,
-and every reported node must belong to the profile's `ep_name`. Non-CPU targets also set
-`session.disable_cpu_ep_fallback=1`. Assignment verifies ORT dispatch, not the EP's internal hardware execution.
+session. Graph optimizations are disabled, and `session.record_ep_graph_assignment_info=1` is enabled. Every required
+node must appear in assignment information, and every reported node must belong to the profile's `ep_name`. Non-CPU
+targets also set `session.disable_cpu_ep_fallback=1`. Assignment verifies ORT dispatch, not the EP's internal
+hardware execution.
 
 Each actual output must be a dense float32 tensor with exactly the expected shape and element count. There is no
 comparison-time broadcasting, sorting, or dtype coercion. Each element uses that output's policy:
@@ -210,7 +171,8 @@ positive `FLT_MAX` versus infinity is not retained; review that difference when 
 ep_op_conformance_test_runner --runtime PATH --ep-library PATH --profile PATH --cases PATH [--report PATH]
 ```
 
-`--runtime`, `--ep-library`, `--profile`, and `--cases` are required and `--report` is optional; each may be given once, in any order.
+`--runtime`, `--ep-library`, `--profile`, and `--cases` are required and `--report` is optional; each may be given
+once, in any order.
 `--help` (or `-h`) prints usage, the options, and the exit codes. Invalid arguments are reported with the usage line
 and exit code `2`.
 
@@ -224,7 +186,7 @@ given. Diagnostics and a one-line summary go to stderr. Libraries the runner loa
 to stdout; use `--report` when the report must be parsed. The report contains `schema_version: 1`,
 `runtime_version`, the supplied `profile`, overall `status`, `passed`/`failed`/`skipped` counts, `unmatched_skips` (the
 sorted IDs of skips that named no selected case; always present, possibly empty), and a `results` array.
-Each result retains `id`, `source`, `status`, and `duration_ms`:
+Each result contains `id`, `source`, `status`, and `duration_ms`:
 
 | Case status | Meaning and additional fields |
 | --- | --- |

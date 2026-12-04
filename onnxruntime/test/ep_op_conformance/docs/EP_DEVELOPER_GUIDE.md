@@ -112,8 +112,8 @@ in the profile rather than removing case directories.
 The profile can include `skips`, a map from exact case IDs to nonempty reasons. A skip that names no selected case,
 for example after a case is renamed or when you run a subset, has no effect and is listed in the report's
 `unmatched_skips`, so you can clean it up; skipped artifacts are still validated, and an all-skipped run cannot pass.
-Exclusions do not modify comparisons or
-allow fallback. Keep exclusions explicit and review them as your provider's coverage changes.
+Exclusions do not modify comparisons or allow fallback. Keep exclusions explicit and review them as your provider's
+coverage changes.
 
 ## Results and automation
 
@@ -128,9 +128,9 @@ comparison; an assignment failure names every node that was not on your EP.
 | `1` | A case failed, or all selected cases were skipped |
 | `2` | CLI, setup, artifact validation, or report-writing error |
 
-Exit `2` prints a plain-text diagnostic to stderr, and a valid report is not guaranteed. In CI, check the exit code and retain
-the report with the tested plugin build identity, case version, and profile. The same native invocation can be used
-on a test host without Python or an ORT checkout. See the [result contract](TEST_CONTRACTS.md#cli-and-results).
+Exit `2` prints a plain-text diagnostic to stderr, and a valid report is not guaranteed. In CI, check the exit code
+and retain the report with the tested plugin build identity, case version, and profile. The same native invocation can
+be used on a test host without Python or an ORT checkout. See the [result contract](TEST_CONTRACTS.md#cli-and-results).
 
 ## Supported cases
 

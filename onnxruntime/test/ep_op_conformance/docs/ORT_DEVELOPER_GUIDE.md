@@ -2,8 +2,9 @@
 
 This guide covers authoring shared operator cases, converting existing C++ tests, and maintaining test parity for
 built-in execution providers (EPs) in the ORT repository. Plugin EP developers validating their provider should
-start with the [EP developer guide](EP_DEVELOPER_GUIDE.md). File formats and execution rules are defined in the
-[test contracts](TEST_CONTRACTS.md).
+start with the [EP developer guide](EP_DEVELOPER_GUIDE.md). The [case definition format](DEFINITION_FORMAT.md) defines
+how cases are authored, and the [test contracts](TEST_CONTRACTS.md) define the generated cases, profiles, and
+execution rules.
 
 ## Repository setup
 
@@ -27,9 +28,10 @@ already exists, so remove earlier output first.
 ## Authoring operator tests
 
 Keep models, inputs, authored expected outputs, and comparisons provider-neutral. Put EP-specific options and
-reasoned exclusions in target profiles so the same case artifacts can be used across providers.
+reasoned exclusions in target profiles, so that every provider runs the same cases.
 
-Author definitions as JSON. For example, this defines a scalar multiplication:
+Author cases as JSON definitions in `definitions/`, one file per operator, for example `definitions/ai.onnx.Mul.json`.
+This case defines a scalar multiplication:
 
 ```json
 {
@@ -49,32 +51,19 @@ Author definitions as JSON. For example, this defines a scalar multiplication:
 }
 ```
 
-Pass definition files or directories to `tools/create_cases_from_json.py --definitions PATH... --output PATH`. A
-directory contributes every `*.json` file directly inside it, and case IDs must be unique across all inputs. To
-generate the checked-in cases:
+The [case definition format](DEFINITION_FORMAT.md) specifies the fields, their defaults, and the cases generated from
+them. Expected outputs come from test authors; generation does not establish their mathematical correctness.
+
+ORT's build generates the cases when case generation is enabled; see
+[built-in EP integration](#built-in-ep-integration). To generate them separately:
 
 ```shell
 python onnxruntime/test/ep_op_conformance/tools/create_cases_from_json.py --definitions onnxruntime/test/ep_op_conformance/definitions --output build/ep_op_conformance/cases
 ```
 
-The generator supports a single node with typed `int` and `ints` attributes and one float32 dataset. The optional
-`domain` field defaults to the ONNX domain (`ai.onnx`). For an ORT contrib operator, for example, use
-`"domain": "com.microsoft"`, `"operator": "Gelu"`, and `"opset": 1`. The opset version applies to the selected domain.
-Give each attribute an explicit type, for example `"attributes": {"axis": {"type": "int", "value": 1}}`; omitted
-attributes take the schema defaults. `comparison` and each of its fields are optional and default to `atol` 1e-5,
-`rtol` 1e-4, and `nan_equal` true.
-
-Mark a constant input with `"initializer": true` to embed it in the model rather than feed it at runtime. Use stable,
-provider-neutral IDs of the form `<domain>.<operator>.opset<version>.<variant>`, unique without case-only differences.
-Use `ai.onnx` in IDs for the ONNX domain. Expected outputs come from test authors; generation does not establish
-their mathematical correctness.
-
-Generation produces one `case-<id>` directory containing `case.json`, `model.onnx`, and TensorProto input/expected
-files. JSON definitions are not runner inputs. Treat generated artifacts as immutable and regenerate them when
-definitions change. The [authoring contract](TEST_CONTRACTS.md#authoring-json) specifies supported values and fields.
-
-Generate the complete shared case set for each run. Provider-specific skips belong in target profiles, not in the
-published case set.
+Generation produces one `case-<id>` directory per case, containing `case.json`, `model.onnx`, and TensorProto input and
+expected-output files. Generated cases are derived outputs: regenerate them when definitions change rather than
+editing them.
 
 ## Building with ORT
 
@@ -88,11 +77,11 @@ The runner is `build/Release/ep_op_conformance/runner/Release/ep_op_conformance_
 builds and `build/Release/ep_op_conformance/runner/ep_op_conformance_test_runner` otherwise. The ORT runtime library,
 `onnxruntime.dll`, `libonnxruntime.so`, or `libonnxruntime.dylib`, is in the directory with ORT's binaries.
 
-The runner target also builds the shared runtime; case generation remains separate. It reuses parent dependency
-targets and builds against ORT's public headers, which the build copies flat into `ep_op_conformance/ort_include`, as
-in an ORT release package. Parent integration requires a nonminimal shared-library
-build with C++ exceptions enabled. Cross-compilation, Android/iOS, and Emscripten integration are not enabled.
-For a runner-only build, see [building the runner](BUILDING.md).
+Building the runner also builds the shared runtime. The runner uses ORT's dependency targets and builds against ORT's
+public headers, which the build copies into a flat directory, `build/Release/ep_op_conformance/ort_include`, as in an
+ORT release package. It requires a full (not minimal) shared-library build with C++ exceptions enabled, and is not
+supported when cross-compiling or for Android, iOS, or WebAssembly. To build the runner on its own, see
+[building the runner](BUILDING.md).
 
 ## Converting existing C++ tests
 
@@ -136,13 +125,11 @@ Format extensions such as other attribute types or dtypes are added only togethe
    JSON before the test's checks run, so discard output from a failing run. Remove the export call afterwards.
    Review the JSON: it must reflect authored expected values and comparison policy, not observed EP outputs.
 3. Add the JSON to the definitions and run the generated case on the built-in EPs with the adapter, alongside the
-   original C++ test. Audit assertions outside the exported
-   data, such as custom checks on fetched outputs, guards, error expectations, and provider-dependent behavior. For
-   each provider the C++ test excludes, add a reasoned profile exclusion for the case, or drop a stale exclusion.
-4. Check in the definition under `definitions/`, using one file per operator, for example
-   `definitions/ai.onnx.Mul.json`. Add a
-   new file for a new operator; otherwise add the case object to the existing file. CI generates every `*.json`
-   file in `definitions/` and runs the cases in each enabled EP lane.
+   original C++ test. Audit assertions outside the exported data, such as custom checks on fetched outputs, guards,
+   error expectations, and provider-dependent behavior. For each provider the C++ test excludes, add a reasoned
+   profile exclusion for the case, or drop a stale exclusion.
+4. Check in the definition in its operator's file under `definitions/`, adding a new file for a new operator. CI
+   generates the cases from every file in `definitions/` and runs them in each enabled EP lane.
 5. Delete the C++ test only when every lane where it runs executes the replacement as a blocking check. Until then,
    keep the C++ test running; the case is not migrated.
 
@@ -160,19 +147,16 @@ After adding the exported case to its definition file, rebuild to regenerate the
 ```shell
 python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets onnxruntime_provider_test
 # From the directory with ORT's binaries:
-./onnxruntime_provider_test '--gtest_filter=Generated/EpOpConformanceTest.*Mul*'
+./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*Mul*'
 ```
 
 Exported data does not capture arbitrary follow-up C++ assertions. The
 [comparison contract](TEST_CONTRACTS.md#execution-and-comparison) also identifies the legacy infinity-comparison
 behavior that portable replay does not retain.
 
-A retained C++ case plus a checked-in copy is not a completed migration. Begin migration in earnest only after the
-[readiness gate](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#migration-readiness-gate).
-Broader migration and extraction requirements
-are described in the [design](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/ep_operator_conformance_design.md),
-[workstream](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md),
-and [migration readiness plan](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md).
+Begin migrating tests at scale only after the
+[readiness gate](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#migration-readiness-gate). The [design](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/ep_operator_conformance_design.md) and
+[workstream](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md) describe the broader migration and extraction requirements.
 
 ## Built-in EP integration
 
@@ -184,12 +168,12 @@ binary; see the
 
 Case generation is opt-in. Configure with `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON` (for example,
 `--cmake_extra_defines onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`) and a Python with the packages in
-`tools/requirements.txt`; configuration fails if they are missing. The build then generates the cases from `definitions/` into
-`testdata/ep_op_conformance/cases` next to the test binary whenever a definition or the generator changes, so the
-existing test-data delivery reaches Android, iOS, and Wasm.
+`tools/requirements.txt`; configuration fails if they are missing. The build then generates the cases from
+`definitions/` into `testdata/ep_op_conformance/cases` next to the test binary whenever a definition or the generator
+changes, so the existing test-data delivery reaches Android, iOS, and Wasm.
 
 ```shell
-./onnxruntime_provider_test '--gtest_filter=Generated/EpOpConformanceTest.*'
+./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*'
 ```
 
 There is one test per built-in EP in the build and case, named `<EP label>_<case ID>` with non-alphanumeric
@@ -198,11 +182,9 @@ characters replaced by `_`. The EP label is the EP name, or `CUDANHWCExecutionPr
 TensorRT EP runs. A build without generated cases reports a single skipped test; a build that generated them fails
 if they are missing at run time. An EP whose factory returns no provider in the current environment is skipped.
 
-Exclusions for built-in EPs live in
-[built-in profiles](TEST_CONTRACTS.md#built-in-profiles) under `onnxruntime/test/testdata/ep_op_conformance/profiles`.
-
-The standalone runner tests plugin EPs only, with [plugin profiles](EP_DEVELOPER_GUIDE.md#configure-your-plugin). A
-skipped case requires an explicit reason, and plugin EPs cannot fall back to CPU.
+Exclusions for built-in EPs live in [built-in profiles](TEST_CONTRACTS.md#built-in-profiles) under
+`onnxruntime/test/testdata/ep_op_conformance/profiles`. Plugin EPs are tested with the standalone runner and
+[plugin profiles](EP_DEVELOPER_GUIDE.md#configure-your-plugin).
 
 The runner and the adapter share the EP op conformance library under `library/`, in namespace `ort_ep_op_conformance`.
 Its public headers are in `library/include/ort_ep_op_conformance/`; everything else is internal:
@@ -216,11 +198,12 @@ Its public headers are in `library/include/ort_ep_op_conformance/`; everything e
 | `report.h` | Case results, run reports, and their JSON form |
 
 A host derives from `EpCaseRunner` and implements its private `CreateSession(test_case, settings)`, which creates a
-session for the case on the host's EP, applying the settings it is given. The runner owns everything else: skips,
-session settings, assignment checks, execution, and comparison. Each host decides which profiles and EPs it accepts.
+session for the case on the host's EP, applying the settings it is given. `EpCaseRunner` handles everything else:
+skips, session settings, assignment checks, execution, and comparison. Each host decides which profiles and EPs it
+accepts.
 
-The conformance directory's `CMakeLists.txt` is one CMake project containing the library (`library/`) and the runner
-(`runner/`). Built on its own, it fetches its dependencies. ORT's build adds it once, whenever it builds
+The EP op conformance directory's `CMakeLists.txt` is one CMake project containing the library (`library/`) and the
+runner (`runner/`). Built on its own, it fetches its dependencies. ORT's build adds it once, whenever it builds
 `onnxruntime_provider_test` or the runner: ORT supplies the dependency targets and C++ standard, and applies its own
 compile settings to `ep_op_conformance_library`, which `onnxruntime_provider_test` links. The library does not throw
 exceptions, so it also works in ORT builds with exceptions disabled, where it is compiled with those builds' settings.
@@ -237,10 +220,9 @@ python onnxruntime/test/ep_op_conformance/tools/package_kit.py --output build/ep
 ```
 
 A kit contains the cases generated from `definitions/`, the runner and EP op conformance library sources with ORT's
-public headers, build files, the EP developer guide, test contracts, and build instructions, and notices.
-[KIT_README.md](../KIT_README.md) becomes its README. Definitions, Python tools and tests, and CI scripts are not
-included. A kit supports its own ORT version and later versions. Packaging needs the Python packages in
-`tools/requirements.txt`. Release publication is not implemented.
+public headers, build files, the EP developer guide, test contracts, build instructions, and notices.
+[KIT_README.md](../KIT_README.md) becomes its README. The kit contains no definitions or Python tools: its cases are
+already generated. A kit supports its own ORT version and later versions.
 
 ## Checking the infrastructure
 
@@ -260,35 +242,28 @@ The runner and the ORT runtime library are described in [building with ORT](#bui
 library, `example_plugin_ep.dll`, `libexample_plugin_ep.so`, or `libexample_plugin_ep.dylib`, is in the directory
 with ORT's binaries.
 
-The Python tests need the packages in `tools/requirements.txt`. CI installs ORT's Windows CI requirements
-(`tools/ci_build/github/windows/python/requirements.txt`), which include them.
-
 The exporter tests and the generator tests share a golden definition,
 `onnxruntime/test/testdata/ep_op_conformance/exporter_golden.json`, which pins the JSON the exporter writes and the
-generator reads; it is a test fixture, not part of the case corpus. The runner integration tests run the runner
-executable on generated cases with a real runtime and require `--plugin-library PATH`, the `example_plugin_ep` built in
-the matching ORT build.
-That sample library must use its matching runtime. It tests the harness, not a production EP. CTest checks the
-library and the runner's argument handling, not provider conformance; run the integration tests explicitly.
+generator reads; it is a test fixture, not part of the case corpus. The runner integration tests run the runner on
+generated cases with a real runtime and the `example_plugin_ep` library from the same ORT build; they test the
+harness, not a production EP. CTest checks the library and the runner's argument handling, not provider conformance,
+so run the integration tests explicitly.
 
 ## CI integration
 
-[Windows source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) generates the cases,
-which its `onnxruntime_provider_test` run executes on CPU through the adapter. It also builds the runner,
-packages a kit from the build, and hands the runner, runtime, example plugin, and kit to the
-[infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml). That workflow runs
-the generator and kit packaging tests and the runner integration tests against the main build's runtime and example
-plugin, then builds the kit outside the checkout, runs its unit tests, and reruns the integration tests with the kit's
-runner. It does not run the C++ exporter; exporter unit tests run with the main build's tests.
-Negative scenarios belong in infrastructure fixtures, not the shared case corpus. Keep diagnostics as CI artifacts.
-
-Plugin EP lanes run the cases through the runner. The
-[Windows WebGPU plugin lane](../../../../.github/workflows/windows_webgpu.yml) builds the shared runtime, the runner,
-and the cases with the plugin, then runs the runner on the GPU test machine with
-[its profile](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json) and keeps the report as an artifact.
+- **Built-in EP lanes** set `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`, and `onnxruntime_provider_test`
+  runs the cases through the adapter. The
+  [Windows x64 release lane](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) runs them on
+  CPU. The [Windows WebGPU plugin lane](../../../../.github/workflows/windows_webgpu.yml) also runs them on CPU,
+  because it generates the cases for its runner.
+- **Plugin EP lanes** also build the runner and the shared runtime, run the cases on the plugin with its target
+  profile, and keep the report as an artifact. The Windows WebGPU plugin lane does this with
+  [its profile](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
+- **The infrastructure** is tested by the
+  [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml), with the
+  runner, runtime, example plugin, and kit from the Windows x64 release lane. It runs the Python tool tests and the
+  runner integration tests, and builds and tests the packaged kit.
 
 ## Remaining work
 
-Remaining work includes broader dtypes/model forms, attributes, expected-error cases, custom validators, broader EP CI
-adoption, and release publication. The existing generic C++ test corpus has not been migrated into this suite.
-Browser/Wasm hosting and EP-specific test migration are separate workstreams.
+The [migration readiness plan](../../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md) tracks the remaining work, including which lanes are enabled next.
