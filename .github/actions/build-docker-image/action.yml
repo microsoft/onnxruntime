@@ -7,7 +7,7 @@ inputs:
     description: Path to the Dockerfile. Its directory is the build context.
     required: true
   image-name:
-    description: GHCR image repository; the checksum tag is appended (for example ghcr.io/owner/repo/img).
+    description: Untagged GHCR image repository (for example ghcr.io/owner/repo/img); the action appends the checksum tag.
     required: true
   base-image-family:
     description: Family from base-images.json; otherwise use the Dockerfile's configured default

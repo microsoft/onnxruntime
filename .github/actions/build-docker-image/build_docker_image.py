@@ -70,8 +70,9 @@ def build_image() -> None:
     context = dockerfile.parent
     workspace = Path(os.environ["GITHUB_WORKSPACE"])
     image_name = os.environ["IMAGE_NAME"]
-    if not image_name.startswith("ghcr.io/"):
-        raise ValueError(f"image-name must be a ghcr.io image: {image_name}")
+    registry, _, repository = image_name.partition("/")
+    if registry != "ghcr.io" or not re.fullmatch(r"[a-z0-9]+(?:(?:[._/]|__|-+)[a-z0-9]+)*", repository):
+        raise ValueError(f"image-name must be an untagged ghcr.io repository: {image_name!r}")
 
     raw_build_args = os.environ.get("BUILD_ARGS", "")
     resolved_args = resolver.resolve_build_args(

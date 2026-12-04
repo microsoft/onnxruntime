@@ -200,6 +200,22 @@ class TestBuildDockerImage(unittest.TestCase):
                     build_command = next(command for command in commands if command[1] == "build")
                     self.assertIn("BUILD_UID=1001", build_command)
 
+    def test_build_action_rejects_invalid_image_repositories(self):
+        for image_name in (
+            "ghcr.example/owner/image",
+            "ghcr.io/",
+            "ghcr.io/owner/image:latest",
+            "ghcr.io/owner/\nimage",
+        ):
+            with self.subTest(image_name=image_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+                result, commands = self.run_action(directory, IMAGE_NAME=image_name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("image-name must be an untagged ghcr.io repository", result.stdout)
+                self.assertFalse(commands)
+                self.assertFalse((root / "output").exists())
+
     def test_build_action_rejects_image_uid_mismatch(self):
         for pull_status in ("0", "1"):
             with self.subTest(pull_status=pull_status), tempfile.TemporaryDirectory() as directory:
