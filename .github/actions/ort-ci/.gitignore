@@ -1,4 +1,0 @@
-node_modules/
-coverage/
-!**/dist/
-!**/dist/index.js
