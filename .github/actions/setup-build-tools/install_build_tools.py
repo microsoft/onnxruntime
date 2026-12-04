@@ -199,7 +199,7 @@ def setup_vcpkg(version, sha512):
     def bootstrap(root):
         print(f"Bootstrapping vcpkg in {root}...")
         if PLATFORM == "windows":
-            run("cmd", "/c", root / "bootstrap-vcpkg.bat", "-disableMetrics", cwd=root)
+            run("cmd", "/d", "/c", r".\bootstrap-vcpkg.bat", "-disableMetrics", cwd=root)
         else:
             script = root / "bootstrap-vcpkg.sh"
             script.chmod(script.stat().st_mode | 0o111)
