@@ -19,6 +19,9 @@ outputs:
   full-image-name:
     description: Image reference including the checksum tag
     value: ${{ steps.build.outputs.full-image-name }}
+  cache-hit:
+    description: Whether the checksum-tagged image was pulled instead of built
+    value: ${{ steps.build.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -117,14 +120,4 @@ runs:
           "${build_cmd[@]}"
           docker tag "$full_image_name" "$IMAGE_NAME:latest" || echo "::warning::Failed to apply local tag $IMAGE_NAME:latest"
         fi
-
-        # Publish newly built images only from main or release branches, never from pull requests.
-        branch=""
-        [[ "$GITHUB_REF" == refs/heads/* ]] && branch="${GITHUB_REF#refs/heads/}"
-        allowed_branch=false
-        [[ "$branch" == main || "$branch" == rel-* ]] && allowed_branch=true
-        echo "Push conditions: cache-hit=$cache_hit event=$GITHUB_EVENT_NAME branch=$branch allowed=$allowed_branch"
-        if [[ "$cache_hit" == false && "$GITHUB_EVENT_NAME" != pull_request && "$allowed_branch" == true ]]; then
-          [[ "$logged_in_ghcr" == true ]] || echo "::warning::Not logged in to ghcr.io; push might fail."
-          docker push "$full_image_name"
-        fi
+        echo "cache-hit=$cache_hit" >> "$GITHUB_OUTPUT"

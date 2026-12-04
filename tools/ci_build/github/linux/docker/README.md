@@ -56,10 +56,50 @@ before any step output is written.
 
 The GitHub wrapper resolves the digest before invoking the existing Docker
 action, so the digest enters its build-argument cache key. A manifest update
-therefore invalidates the appropriate derived-image cache without changing the
-existing registry publishing policy. CUDA plugin metadata also records the
+therefore invalidates the appropriate derived-image cache. CUDA plugin metadata also records the
 resolved immutable reference so downstream tests use the packaging run's base,
 not the current manifest's selection.
+
+## Publishing GitHub Actions CI images
+
+CI jobs have `packages: read`. The local `build-docker-image` action only
+pulls or builds images; it never pushes. A cache miss remains usable locally
+without any publishing credential.
+
+`publish_ci_docker_images.yml` maintains the derived-image cache separately.
+It runs only on pushes affecting image inputs on protected `main` or `rel-*`
+branches. Its dedicated `publish` job uses the `ghcr-publish` environment and
+the same build action, image variants and runner pools as CI. It builds on a
+cache miss before logging in with the publishing credential, avoiding transfer
+of large CUDA image archives between jobs. Existing CI can build concurrently;
+it does not wait for cache publication. This workflow does not promote or
+publish the upstream base images.
+
+An administrator must complete these settings before publication is enabled:
+
+1. In **every derived GHCR package's Manage Actions access**, grant the
+   `microsoft/onnxruntime` repository **Read**, not Write or Admin. Check
+   inherited access as well; workflow `permissions` alone are not a security
+   boundary against a modified same-repository PR.
+2. Create the **ghcr-publish** environment with deployment branches set to
+   **Protected branches only**. Configure required reviewers, prevent
+   self-review, and disable administrator bypass where available. Do not allow
+   pull-request merge refs or unprotected tags.
+3. Use repository rulesets to protect `main` and `rel-*`, including restrictions
+   on branch creation, direct pushes and bypass actors. A matching branch name
+   or the mere presence of a branch rule is not sufficient.
+4. Store a dedicated publishing account's classic PAT with `write:packages`
+   as the **environment secret** `GHCR_PUBLISH_TOKEN`, and its username as
+   the **environment variable** `GHCR_PUBLISH_USER`. Give that account write
+   access only to the intended derived-image packages and authorize SSO if
+   required. Never put this token in repository or organization secrets
+   accessible to ordinary CI. Rotate it according to organization policy.
+
+The workflow deliberately has no PR or manual trigger. Do not use
+`pull_request_target` or a privileged `workflow_run` to publish PR-built
+images. Protect the publishing workflow and local actions with required
+CODEOWNERS review if desired; that complements, but does not replace, the
+package permissions and environment protection.
 
 Managed Dockerfiles intentionally declare `ARG BASEIMAGE` without a pinned
 default. From the repository root, use the helper for local builds:

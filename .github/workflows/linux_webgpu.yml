@@ -13,7 +13,7 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
+  packages: read
 
 jobs:
   build-linux-webgpu-x64-release:

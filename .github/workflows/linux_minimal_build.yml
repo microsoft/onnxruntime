@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,7 +90,7 @@ jobs:
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -168,7 +168,7 @@ jobs:
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -207,7 +207,7 @@ jobs:
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -244,7 +244,7 @@ jobs:
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -282,7 +282,7 @@ jobs:
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -380,7 +380,7 @@ jobs:
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -489,7 +489,7 @@ jobs:
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -563,7 +563,7 @@ jobs:
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -645,7 +645,7 @@ jobs:
     timeout-minutes: 120
     permissions: # Permissions needed for build-docker-image
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
