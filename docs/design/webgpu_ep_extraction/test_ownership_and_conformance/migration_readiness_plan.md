@@ -184,7 +184,7 @@ prohibition, and trigger routing.
   the developer reviews and checks in its output, and CI generates cases only from checked-in JSON. No artifact-to-JSON
   converter is planned, and CI does not dynamically export cases. The exporter and the offline migration procedure
   are described in
-  [Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/docs/ORT_DEVELOPER_GUIDE.md#converting-existing-c-tests).
+  [Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#converting-existing-c-tests).
 - Extend the authoring format for the pilot family's needs: attributes, required dtypes, exact float round trips,
   non-finite value encoding, optional inputs, and large-tensor references as required.
 - Add a case-ID filter and a documented single-case debug workflow to replace `--gtest_filter` usage.

@@ -40,8 +40,8 @@ of these headers. To build against another ORT release's headers, set `EP_OP_CON
 release package's `include` directory.
 
 An ORT checkout has no `runner/ort_include`. Build the runner as part of ORT's build, as described under "Building
-with ORT" in `docs/ORT_DEVELOPER_GUIDE.md` in the ORT repository, which supplies ORT's own headers, or set
-`EP_OP_CONFORMANCE_ORT_INCLUDE_DIR` to an ORT release package's `include` directory.
+with ORT" in `onnxruntime/test/ep_op_conformance/README.md` in the ORT repository, which supplies ORT's own headers,
+or set `EP_OP_CONFORMANCE_ORT_INCLUDE_DIR` to an ORT release package's `include` directory.
 
 ## Dependencies
 

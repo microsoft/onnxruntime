@@ -3,7 +3,7 @@
 Shared operator cases are authored as JSON definitions in `definitions/`, from which
 `tools/create_cases_from_json.py` generates the runnable cases. This document defines the definition format. The
 generated cases, target profiles, and execution rules are defined in the [test contracts](TEST_CONTRACTS.md), and
-authoring and migrating cases is described in the [ORT developer guide](ORT_DEVELOPER_GUIDE.md).
+authoring and migrating cases is described in the [README](../README.md).
 
 Unknown fields are rejected. Definitions have no version field: only the generator in the same source tree reads them.
 

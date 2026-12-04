@@ -136,7 +136,7 @@ readable JSON (canonical at transfer)
 ```
 
 Both paths reach executable artifacts only through the generator; CI never runs the exporter. See
-[Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/docs/ORT_DEVELOPER_GUIDE.md#converting-existing-c-tests).
+[Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#converting-existing-c-tests).
 
 The model owns graph structure, attributes, opsets, graph types/shapes, and initializer roles. Named ONNX
 `TensorProto` files own concrete input/expected-output payloads. The manifest owns identity, paths, comparisons,
@@ -429,9 +429,9 @@ The current kit layout is:
 
 ```text
 onnxruntime-ep-op-conformance-<ORT_VERSION>/
-  README.md            (KIT_README.md in the repository)
+  README.md            (KIT_README.md in the repository; the EP developer guide)
   docs/
-    BUILDING.md, EP_DEVELOPER_GUIDE.md, TEST_CONTRACTS.md
+    BUILDING.md, TEST_CONTRACTS.md
   cases/               (generated from definitions/)
   CMakeLists.txt
   runner/
@@ -453,7 +453,7 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
 ```
 
 The kit includes the generated cases, the runner and EP op conformance library sources, standalone build files,
-dependency declarations, applicable notices, the EP developer guide, test contracts, and build documentation, and ORT's
+dependency declarations, applicable notices, the EP developer guide (the kit's README), test contracts, and build documentation, and ORT's
 public C/C++ API headers under `runner/ort_include`, copied from the ORT build the kit is packaged from. ORT's own build stages the same flat header set, as in an ORT release
 package, so the in-repository and kit builds of the runner use the same headers. Case definitions,
 Python tooling/tests/requirements, and CI scripts remain in the repository. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
@@ -495,7 +495,7 @@ ep_op_conformance_test_runner `
 
 The registration name is chosen by the caller; the EP name must match the factory's reported identity. This
 illustrates the implemented interface, not a claim
-of successful WebGPU plugin execution. The EP developer guide includes a plugin-profile template.
+of successful WebGPU plugin execution. The EP developer guide (the kit's README) includes a plugin-profile template.
 
 ## Deferred hosts
 

@@ -58,7 +58,7 @@ class KitTest(unittest.TestCase):
         self.assertEqual((output / "README.md").read_bytes(), (ROOT / "KIT_README.md").read_bytes())
         self.assertEqual(
             {path.name for path in (output / "docs").iterdir()},
-            {"BUILDING.md", "EP_DEVELOPER_GUIDE.md", "TEST_CONTRACTS.md"},
+            {"BUILDING.md", "TEST_CONTRACTS.md"},
         )
         for relative in ("runner/main.cc", "library/ep_case_runner.cc", "library/test/comparison_test.cc"):
             self.assertTrue((output / relative).is_file(), relative)

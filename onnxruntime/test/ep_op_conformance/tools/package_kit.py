@@ -12,7 +12,7 @@ from create_cases_from_json import generate
 
 ROOT = Path(__file__).resolve().parents[1]
 
-KIT_DOCS = ("BUILDING.md", "EP_DEVELOPER_GUIDE.md", "TEST_CONTRACTS.md")
+KIT_DOCS = ("BUILDING.md", "TEST_CONTRACTS.md")
 
 
 def create(output: Path, ort_include: Path) -> None:
