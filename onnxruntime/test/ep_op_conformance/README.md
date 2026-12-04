@@ -1,11 +1,12 @@
 # EP Operator Conformance
 
-Execution provider (EP) operator conformance tests validate EP node assignment and operator outputs using portable test
-cases. A standalone native runner loads an ONNX Runtime (ORT) library, registers a plugin EP, executes the selected
-cases, and reports results as JSON. Built-in EPs run the same cases in ORT's own tests.
+Execution provider (EP) operator conformance tests validate EP operator outputs using portable test cases.
+
+A standalone native runner loads an ONNX Runtime (ORT) library, registers a plugin EP, executes the selected cases, and
+reports results as JSON. Built-in EPs run the same cases in ORT's own tests.
 
 Plugin EP developers get the runner sources and the generated cases together in an EP op conformance kit, packaged from
-an ORT build; [KIT_README.md](KIT_README.md) is the kit's README.
+an ORT build. [KIT_README.md](KIT_README.md) is the kit's README.
 
 ## Developer guides
 
