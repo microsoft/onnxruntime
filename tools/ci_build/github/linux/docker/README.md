@@ -28,6 +28,9 @@ repositories, immutable digests, promotion tags and known producer build IDs.
 Its `dockerfile_defaults` map selects a family for each managed Dockerfile.
 For routine base refreshes, update only the affected `images` entries in this
 manifest. Tags are provenance metadata; builds always use `repository@digest`.
+Repositories point to the public `ghcr.io/microsoft/onnxruntime/base/<family>`
+mirror of the official ACR bases, so CI pulls them anonymously without Azure
+login. Mirror a new digest to GHCR before updating its manifest entry.
 
 ADO passes `BaseImageFamily` through `get-docker-image-steps.yml` to
 `get_docker_image.py --base-image-family`. GitHub uses the local

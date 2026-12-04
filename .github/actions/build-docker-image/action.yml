@@ -17,8 +17,8 @@ inputs:
     description: Allow the upstream action to publish according to its existing event and branch policy
     default: 'false'
   azure-container-registry-name:
-    description: Base-image Azure container registry
-    default: onnxruntimebuildcache
+    description: Optional Azure container registry to log in to before building; base images come from public GHCR
+    default: ''
 outputs:
   full-image-name:
     description: Derived image reference returned by the Docker action
