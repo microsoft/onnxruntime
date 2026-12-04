@@ -1,7 +1,7 @@
 name: Build Docker image with shared base pins
 description: >-
-  Resolve ORT base-image families, then build a Docker image tagged with a checksum of its build inputs, reusing a
-  previously published image with the same checksum when available.
+  Resolve ORT base-image families, then build and tag a Docker image for the runner UID using a checksum of its build
+  inputs. Reuse a previously published image with the same checksum when available.
 inputs:
   dockerfile:
     description: Path to the Dockerfile. Its directory is the build context.
@@ -80,15 +80,18 @@ runs:
           echo "::warning::GHCR login failed."
         fi
 
+        uid="$(id -u)"
+        echo "Building image for runner UID: $uid"
+
         # KEY=VALUE pairs; values may be single- or double-quoted. Matches are passed to docker verbatim.
         arg_pattern="[A-Za-z0-9_.-]+=(\"[^\"]+\"|'[^']+'|[^'\"[:space:]]+)"
         mapfile -t build_args < <(grep -oE "$arg_pattern" <<< "$BUILD_ARGS" || true)
         normalized_args="$(printf '%s\n' "${build_args[@]}" | sed '/^$/d' | LC_ALL=C sort)"
-        # Checksum over the Dockerfile, sorted build args, and every context file (path + content). The image user's
-        # UID comes from the Dockerfile's BUILD_UID default, so it is covered by the Dockerfile hash.
+        # Include the runner UID so each pool pulls an image whose user owns its bind-mounted files.
         checksum="$(
           {
             if [[ -f "$DOCKERFILE" ]]; then cat -- "$DOCKERFILE"; else echo "::warning::Dockerfile not found for hashing: $DOCKERFILE" >&2; fi
+            printf 'BUILD_UID=%s\0' "$uid"
             printf '%s' "$normalized_args"
             while IFS= read -r -d '' rel; do
               printf '%s' "$rel"
@@ -118,15 +121,16 @@ runs:
           build_cmd=(docker build)
           if [[ "$FORCE_REBUILD" == true ]]; then build_cmd+=(--no-cache); fi
           for arg in "${build_args[@]}"; do build_cmd+=(--build-arg "$arg"); done
+          build_cmd+=(--build-arg "BUILD_UID=$uid")
           build_cmd+=(-t "$full_image_name" -f "$DOCKERFILE" "$context")
           "${build_cmd[@]}"
           docker tag "$full_image_name" "$IMAGE_NAME:latest" || echo "::warning::Failed to apply local tag $IMAGE_NAME:latest"
         fi
         echo "cache-hit=$cache_hit" >> "$GITHUB_OUTPUT"
 
-        # Containers write to bind-mounted runner directories as the image user, so its UID must match the runner's.
+        # Confirm the Dockerfile honored BUILD_UID before allowing containers to use bind-mounted directories.
         image_uid="$(docker run --rm --entrypoint id "$full_image_name" -u)"
-        runner_uid="$(id -u)"
+        runner_uid="$uid"
         echo "Image UID: $image_uid; runner UID: $runner_uid"
         if [[ "$image_uid" != "$runner_uid" ]]; then
           echo "::error::Image UID $image_uid does not match runner UID $runner_uid; containers cannot write to the mounted workspace."

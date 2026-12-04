@@ -32,6 +32,11 @@ def runner_arch(runs_on):
     return "arm64" if any("arm64" in label for label in labels) else "x64"
 
 
+def runner_pool(runs_on):
+    labels = [runs_on] if isinstance(runs_on, str) else runs_on
+    return tuple(sorted(labels))
+
+
 class TestPublishingWorkflow(unittest.TestCase):
     def test_publisher_covers_ci_image_variants_with_read_only_tokens(self):
         prefix = "tools/ci_build/github/linux/docker/"
@@ -43,6 +48,7 @@ class TestPublishingWorkflow(unittest.TestCase):
                 row.get("family", ""),
                 row.get("build-args", ""),
                 runner_arch(row["runner"]),
+                runner_pool(row["runner"]),
             )
             for row in publish["strategy"]["matrix"]["include"]
         }
@@ -62,6 +68,7 @@ class TestPublishingWorkflow(unittest.TestCase):
                             inputs.get("base_image_family", ""),
                             inputs.get("docker_build_args", ""),
                             runner_arch(inputs["pool_name"]),
+                            runner_pool(inputs["pool_name"]),
                         )
                     )
                     self.assertEqual(permissions["packages"], "read", path.name)
@@ -79,6 +86,7 @@ class TestPublishingWorkflow(unittest.TestCase):
                             inputs.get("base-image-family", ""),
                             inputs.get("build-args", ""),
                             runner_arch(job["runs-on"]),
+                            runner_pool(job["runs-on"]),
                         )
                     )
         self.assertEqual(variants, consumed)
@@ -138,7 +146,8 @@ class TestBuildDockerImage(unittest.TestCase):
                 self.assertEqual(any(command.startswith("build ") for command in commands), pull_status == "1")
                 outputs = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
                 self.assertEqual(outputs["cache-hit"], "true" if pull_status == "0" else "false")
-                self.assertFalse(any("BUILD_UID" in command for command in commands))
+                if pull_status == "1":
+                    self.assertTrue(any("BUILD_UID=1001" in command for command in commands))
 
     def test_build_action_rejects_image_uid_mismatch(self):
         for pull_status in ("0", "1"):
@@ -150,6 +159,32 @@ class TestBuildDockerImage(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("::error::Image UID 1000 does not match runner UID 1001", result.stdout)
+
+    def test_uid_changes_cache_tag_and_build_user(self):
+        image_refs = []
+        for uid in ("1000", "1001"):
+            with self.subTest(uid=uid), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+                result = self.run_script(
+                    ACTION["runs"]["steps"][-1]["run"],
+                    directory,
+                    PULL_STATUS="0",
+                    RUNNER_UID=uid,
+                    IMAGE_UID=uid,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
+                image_refs.append(commands[0].removeprefix("pull "))
+        self.assertNotEqual(*image_refs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, RUNNER_UID="1000", IMAGE_UID="1000")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any("BUILD_UID=1000" in command for command in commands))
 
     def test_force_rebuild_skips_registry_cache(self):
         with tempfile.TemporaryDirectory() as directory:
