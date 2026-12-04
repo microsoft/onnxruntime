@@ -37,7 +37,8 @@ std::string HelpText(uint32_t ort_api_version) {
          "Exit codes:\n"
          "  0  At least one case ran, and no case failed.\n"
          "  1  A case failed, or every selected case was skipped.\n"
-         "  2  Invalid arguments, profile, or cases, or another setup error. No report is written.\n"
+         "  2  Invalid arguments, profile, or cases, or another setup or report-writing error. A valid report is not\n"
+         "     guaranteed.\n"
          "\n"
          "Examples:\n"
          "  ep_op_conformance_test_runner --runtime onnxruntime.dll --ep-library my_ep.dll --profile my_ep.json \\\n"
@@ -45,8 +46,8 @@ std::string HelpText(uint32_t ort_api_version) {
          "  ep_op_conformance_test_runner --runtime onnxruntime.dll --ep-library my_ep.dll --profile my_ep.json \\\n"
          "      --cases cases --report report.json\n"
          "\n"
-         "Profile and case formats: onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md in the ONNX Runtime\n"
-         "repository.\n";
+         "Profile and case formats: docs/TEST_CONTRACTS.md in the EP op conformance kit, or\n"
+         "onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md in the ONNX Runtime repository.\n";
 }
 
 Arguments ParseArguments(int argc, char** argv) {

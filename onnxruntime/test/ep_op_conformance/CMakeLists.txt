@@ -54,7 +54,6 @@ if(PROJECT_IS_TOP_LEVEL)
     set(ONNX_BUILD_PYTHON OFF)
     set(ONNX_USE_LITE_PROTO ON)
     set(ONNX_ML ON)
-    set(ONNX_GEN_PB_TYPE_STUBS OFF)
     set(ONNX_USE_PROTOBUF_SHARED_LIBS OFF)
     set(ONNX_INSTALL OFF)
     FetchContent_Declare(onnx
