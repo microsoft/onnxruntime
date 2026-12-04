@@ -1,0 +1,2 @@
+* text=auto eol=lf
+**/dist/index.js -text -whitespace

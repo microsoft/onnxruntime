@@ -1,0 +1,32 @@
+{
+  "name": "ort-ci-actions",
+  "version": "0.0.2",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "check-dist": "node build.mjs --check",
+    "test": "jest --runInBand"
+  },
+  "dependencies": {
+    "@actions/artifact": "2.3.2",
+    "@actions/core": "1.11.1",
+    "@actions/exec": "1.1.1",
+    "@actions/github": "6.0.0",
+    "@actions/glob": "0.5.0",
+    "@actions/tool-cache": "2.0.2",
+    "fast-xml-parser": "5.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.1",
+    "jest": "29.7.0"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "testMatch": ["**/test/**/*.test.js"],
+    "clearMocks": true
+  }
+}

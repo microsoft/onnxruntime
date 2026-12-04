@@ -21,7 +21,7 @@ runs:
       ccache: ${{ inputs.install-ccache == 'true' }}
 
   - name: Install build tools
-    uses: microsoft/onnxruntime-github-actions/setup-build-tools@f752b887c8e6e687f7fc0bca48918da42d1146a8 # v0.0.15
+    uses: ./.github/actions/ort-ci/setup-build-tools
     with:
       ccache-version: ${{ inputs.install-ccache == 'true' && steps.tool-config.outputs.ccache-version || '' }}
       ccache-hash: ${{ inputs.install-ccache == 'true' && steps.tool-config.outputs.ccache-sha512 || '' }}
