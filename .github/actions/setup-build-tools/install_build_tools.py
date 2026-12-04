@@ -34,8 +34,8 @@ if PLATFORM == "macos":
     ARCH = "universal"
 elif HOST_ARCH in ("amd64", "x86_64", "x64"):
     ARCH = "x86_64"
-elif HOST_ARCH in ("arm64", "aarch64") and PLATFORM == "windows":
-    ARCH = "arm64"
+elif HOST_ARCH in ("arm64", "aarch64"):
+    ARCH = "arm64" if PLATFORM == "windows" else "aarch64"
 else:
     raise SystemExit(f"Unsupported architecture: {HOST_ARCH} on platform: {PLATFORM}")
 ARCH_KEY = f"{PLATFORM}-{ARCH}"
@@ -163,13 +163,15 @@ def cache_tool(tool, version, url, sha512, root_name, prepare=None):
     return tool_dir
 
 
-def setup_ccache(version, sha512):
+def setup_ccache():
     # build_tool_info.json pins ccache only for Linux x64.
     if PLATFORM != "linux" or ARCH != "x86_64":
         raise SystemExit(f"ccache is only supported on Linux x64, not {ARCH_KEY}.")
+    ccache = get_tool_info("ccache", host_arch=HOST_ARCH)
+    version = ccache.version
     name = f"ccache-{version}-linux-x86_64-musl-static"
     url = f"https://github.com/ccache/ccache/releases/download/v{version}/{name}.tar.xz"
-    ccache_dir = cache_tool("ccache", version, url, sha512, name)
+    ccache_dir = cache_tool("ccache", version, url, ccache.sha512, name)
     print(f"Located extracted CCache root at: {ccache_dir}")
     add_path(ccache_dir)
     run("ccache", "--version")
@@ -212,9 +214,8 @@ def setup_vcpkg(version, sha512):
 DISABLE_TERRAPIN = os.environ.get("DISABLE_TERRAPIN", "").lower() == "true"
 TERRAPIN = use_terrapin()
 if os.environ["INSTALL_CCACHE"] == "true":
-    ccache = get_tool_info("ccache", host_arch=HOST_ARCH)
     print("::group::Setup ccache", flush=True)
-    setup_ccache(ccache.version, ccache.sha512)
+    setup_ccache()
     print("::endgroup::", flush=True)
 cmake = get_tool_info("cmake", host_arch=HOST_ARCH)
 print("::group::Setup cmake", flush=True)

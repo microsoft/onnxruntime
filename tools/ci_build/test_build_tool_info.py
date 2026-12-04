@@ -35,23 +35,29 @@ UNSUPPORTED_CASES = (
 
 class TestBuildToolInfo(unittest.TestCase):
     def test_windows_installer_uses_arm64_cache_with_x64_runner_agent(self):
+        self.check_installer_arm64_cache("Windows", "win32", "ARM64", "windows-arm64")
+
+    def test_linux_installer_uses_arm64_cache_without_ccache(self):
+        self.check_installer_arm64_cache("Linux", "linux", "aarch64", "linux-aarch64")
+
+    def check_installer_arm64_cache(self, runner_os, host_os, host_arch, arch_key):
         installer = (
             Path(__file__).resolve().parents[2] / ".github" / "actions" / "setup-build-tools" / "install_build_tools.py"
         )
-        cmake = build_tool_info.get_tool_info("cmake", host_os="win32", host_arch="ARM64")
+        cmake = build_tool_info.get_tool_info("cmake", host_os=host_os, host_arch=host_arch)
         vcpkg = build_tool_info.get_tool_info("vcpkg")
         vcpkg_version = ".".join(str(int(part)) for part in vcpkg.version.split("."))
 
         with tempfile.TemporaryDirectory() as temp_dir:
             cache = Path(temp_dir)
-            cmake_dir = cache / "cmake" / cmake.version / "windows-arm64"
-            vcpkg_dir = cache / "vcpkg" / vcpkg_version / "windows-arm64"
+            cmake_dir = cache / "cmake" / cmake.version / arch_key
+            vcpkg_dir = cache / "vcpkg" / vcpkg_version / arch_key
             (cmake_dir / "bin").mkdir(parents=True)
             vcpkg_dir.mkdir(parents=True)
             for tool_dir in (cmake_dir, vcpkg_dir):
                 tool_dir.with_suffix(".complete").touch()
             env = {
-                "RUNNER_OS": "Windows",
+                "RUNNER_OS": runner_os,
                 "RUNNER_ARCH": "X64",
                 "RUNNER_TOOL_CACHE": temp_dir,
                 "INSTALL_CCACHE": "false",
@@ -61,14 +67,20 @@ class TestBuildToolInfo(unittest.TestCase):
             }
             with (
                 patch.dict(os.environ, env),
-                patch.object(sys, "platform", "win32"),
+                patch.object(sys, "platform", host_os),
                 patch.object(sys, "path", sys.path.copy()),
                 patch.object(sys.stdout, "reconfigure"),
-                patch("platform.machine", return_value="ARM64"),
+                patch("platform.machine", return_value=host_arch),
                 patch("subprocess.run"),
                 patch("urllib.request.urlopen", side_effect=AssertionError("Expected a cache hit")),
             ):
                 runpy.run_path(str(installer))
+                if runner_os == "Linux":
+                    with (
+                        patch.dict(os.environ, {"INSTALL_CCACHE": "true"}),
+                        self.assertRaisesRegex(SystemExit, "ccache is only supported on Linux x64"),
+                    ):
+                        runpy.run_path(str(installer))
             self.assertEqual((cache / "path").read_text(encoding="utf-8").strip(), str(cmake_dir / "bin"))
             self.assertEqual(
                 (cache / "env").read_text(encoding="utf-8").strip(), f"VCPKG_INSTALLATION_ROOT={vcpkg_dir}"
