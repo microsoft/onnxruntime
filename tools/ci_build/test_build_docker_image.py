@@ -216,7 +216,8 @@ class TestBuildDockerImage(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 output = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
                 image_refs.append(output["full-image-name"])
-                commands = (root / "docker.log").read_text(encoding="utf-8")
+                # Git Bash on Windows can leave a carriage return in the first argument; compare normalized whitespace.
+                commands = " ".join((root / "docker.log").read_text(encoding="utf-8").split())
                 value = "two words" if '"two words"' in build_args else "two"
                 self.assertIn(f"--build-arg LABEL={value} --build-arg EMPTY= --build-arg BUILD_UID=1001", commands)
         self.assertNotEqual(*image_refs)
