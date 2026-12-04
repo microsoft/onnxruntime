@@ -120,7 +120,7 @@ jobs:
         uses: ./.github/actions/setup-linux-ccache
         with:
           key: linux-minimal-${{ github.job }}-${{ hashFiles('.github/workflows/linux_minimal_build.yml', 'cmake/deps.txt', 'tools/ci_build/build_tool_info.json') }}
-          image-cache-key: ${{ steps.build_docker_image_step.outputs.cache-tag }}
+          docker-image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
 
       - name: Run Build 2 (Update)
         uses: ./.github/actions/run-build-script-in-docker
@@ -316,7 +316,7 @@ jobs:
         uses: ./.github/actions/setup-linux-ccache
         with:
           key: linux-minimal-${{ github.job }}-${{ hashFiles('.github/workflows/linux_minimal_build.yml', 'cmake/deps.txt', 'tools/ci_build/build_tool_info.json') }}
-          image-cache-key: ${{ steps.build_docker_image_step.outputs.cache-tag }}
+          docker-image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
 
       - name: Run Build 5 (Update)
         uses: ./.github/actions/run-build-script-in-docker
@@ -412,7 +412,7 @@ jobs:
         uses: ./.github/actions/setup-linux-ccache
         with:
           key: linux-minimal-${{ github.job }}-${{ hashFiles('.github/workflows/linux_minimal_build.yml', 'cmake/deps.txt', 'tools/ci_build/build_tool_info.json') }}
-          image-cache-key: ${{ steps.build_docker_image_step.outputs.cache-tag }}
+          docker-image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
 
       - name: Setup VCPKG Cache
         uses: ./.github/actions/setup-vcpkg-cache

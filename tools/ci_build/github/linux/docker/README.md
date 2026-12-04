@@ -76,11 +76,6 @@ On a cache miss the build artifact carries the locally built image instead,
 which can increase artifact size. Test jobs restore that same image rather than
 resolving the cache again, and verify its user matches the test runner.
 
-Container ccache snapshots are scoped to the build variant and Docker input
-checksum, not the result image ID, so a nightly rebuild does not itself
-invalidate the snapshot. ccache checks compiler contents and the inputs to
-each compilation before reusing a cached object.
-
 `publish_ci_docker_images.yml` maintains the derived-image cache separately,
 using the same build action, image variants and runner pools as CI. It runs
 nightly, on pushes affecting image inputs, and manually, but only for

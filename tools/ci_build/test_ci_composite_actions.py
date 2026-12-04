@@ -18,7 +18,9 @@ BASH = shutil.which("bash")
 
 class TestSummarizeTestResults(unittest.TestCase):
     def test_incomplete_reports_do_not_mask_known_failures(self):
-        action = yaml.safe_load((GITHUB / "actions/summarize-test-results/action.yml").read_text(encoding="utf-8"))
+        action = yaml.safe_load(
+            (GITHUB / "actions/summarize-test-results/action.yml").read_text(encoding="utf-8")
+        )
         script = action["runs"]["steps"][0]["run"]
         for report, overall in (
             ('<testsuite tests="1" failures="0"/>', "Passed"),
@@ -34,9 +36,7 @@ class TestSummarizeTestResults(unittest.TestCase):
                 summary = root / "summary.md"
                 with patch.dict(os.environ, {"RESULTS_DIR": directory, "GITHUB_STEP_SUMMARY": str(summary)}):
                     exec(compile(script, "summarize-test-results", "exec"), {})
-                verdict = next(
-                    line for line in summary.read_text(encoding="utf-8").splitlines() if "**Overall**" in line
-                )
+                verdict = next(line for line in summary.read_text(encoding="utf-8").splitlines() if "**Overall**" in line)
                 self.assertIn(overall, verdict)
 
 

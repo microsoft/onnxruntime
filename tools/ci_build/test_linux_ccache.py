@@ -18,18 +18,17 @@ ACTION = yaml.safe_load((ROOT / ".github/actions/setup-linux-ccache/action.yml")
 CONFIGURE, RESTORE, ACCESS = ACTION["runs"]["steps"]
 WORKFLOWS = ("reusable_linux_build.yml", "linux_minimal_build.yml")
 DOCKER_BUILD_ACTION = "./.github/actions/run-build-script-in-docker"
-IMAGE_KEY = "sha256-" + "a" * 64
 
 
 class TestLinuxCcache(unittest.TestCase):
-    def configure(self, workspace, *, variant="debug", image_key=IMAGE_KEY, toolchain="gcc 14", **overrides):
+    def configure(self, workspace, *, variant="debug", image="image:tag", toolchain="sha256:one", **overrides):
         output = workspace / "output"
         environment = workspace / "env"
         output.write_text("")
         environment.write_text("")
         env = {
             "CACHE_VARIANT": variant,
-            "IMAGE_CACHE_KEY": image_key,
+            "DOCKER_IMAGE": image,
             "RUNNER_ARCH": "X64",
             "GITHUB_RUN_ID": "100",
             "GITHUB_RUN_ATTEMPT": "1",
@@ -55,9 +54,9 @@ class TestLinuxCcache(unittest.TestCase):
                     self.assertTrue(cold["key"].startswith(warm["prefix"]))
             for overrides in (
                 {"variant": "release"},
-                {"image_key": "sha256-" + "b" * 64},
+                {"toolchain": "sha256:two"},
                 {"RUNNER_ARCH": "ARM64"},
-                {"image_key": "", "toolchain": "gcc 15; ccache 4.12"},
+                {"image": "", "toolchain": "gcc 15; ccache 4.12"},
             ):
                 with self.subTest(overrides=overrides):
                     incompatible = self.configure(workspace, **overrides)
@@ -66,20 +65,10 @@ class TestLinuxCcache(unittest.TestCase):
             self.assertLess(len(cold["key"]), 512)
             self.assertEqual(RESTORE["with"]["restore-keys"].strip(), "${{ steps.configure.outputs.prefix }}")
 
-    def test_docker_snapshot_does_not_depend_on_the_rebuilt_image_id(self):
-        with tempfile.TemporaryDirectory() as directory:
-            workspace = Path(directory)
-            cold = self.configure(workspace, toolchain="sha256:image-one")
-            warm = self.configure(workspace, toolchain="sha256:image-two", GITHUB_RUN_ID="101")
-            self.assertEqual(cold["prefix"], warm["prefix"])
-            self.assertNotEqual(cold["key"], warm["key"])
-            with self.assertRaisesRegex(SystemExit, "Invalid Docker build input checksum"):
-                self.configure(workspace, image_key="latest")
-
     def test_missing_toolchain_fails_instead_of_sharing_fallback(self):
         with (
-            patch("subprocess.check_output", side_effect=FileNotFoundError("cc")),
-            patch.dict(os.environ, {"IMAGE_CACHE_KEY": ""}),
+            patch("subprocess.check_output", side_effect=FileNotFoundError("docker")),
+            patch.dict(os.environ, {"DOCKER_IMAGE": "missing-image"}),
             self.assertRaises(FileNotFoundError),
         ):
             exec(compile(CONFIGURE["run"], "configure-ccache", "exec"), {})
@@ -112,10 +101,7 @@ class TestLinuxCcache(unittest.TestCase):
                     condition = condition.replace("success()", str(success)).replace("github.ref", repr(ref))
                     self.assertEqual(eval(condition, {"__builtins__": {}}), expected)
                 setup_index = steps.index(setup)
-                if "image-cache-key" in setup["with"]:
-                    self.assertEqual(
-                        setup["with"]["image-cache-key"], "${{ steps.build_docker_image_step.outputs.cache-tag }}"
-                    )
+                if "docker-image" in setup["with"]:
                     image_index = next(i for i, s in enumerate(steps) if s.get("id") == "build_docker_image_step")
                     self.assertLess(image_index, setup_index)
                 else:
@@ -130,7 +116,7 @@ class TestLinuxCcache(unittest.TestCase):
                     if step.get("name") == "Run Build 7 (Using docker run)":
                         self.assertIn("-e CCACHE_DIR=/onnxruntime_src/.cache/ccache", step["run"])
                         self.assertIn("-e CCACHE_UMASK", step["run"])
-                if "image-cache-key" in setup["with"]:
+                if "docker-image" in setup["with"]:
                     self.assertTrue(any(step.get("uses") == DOCKER_BUILD_ACTION for step in steps), filename)
         self.assertEqual(cache_jobs, 4)
 
@@ -169,8 +155,7 @@ class TestLinuxCcache(unittest.TestCase):
         for python_prefix in ("true", "PATH=/custom/python:$PATH", "export ORT_TEST=1 PATH=/custom/python:$PATH"):
             command = (
                 f"set -e; {prefix} && {python_prefix} && "
-                'test "$CCACHE_DIR" = /onnxruntime_src/.cache/ccache && test "$CCACHE_UMASK" = 000 && '
-                'test "$CCACHE_COMPILERCHECK" = content'
+                'test "$CCACHE_DIR" = /onnxruntime_src/.cache/ccache && test "$CCACHE_UMASK" = 000'
             )
             if "PATH=" in python_prefix:
                 command += ' && test "${PATH%%:*}" = /custom/python'
@@ -195,7 +180,7 @@ class TestLinuxCcache(unittest.TestCase):
             warm = root / "different/runner/work/checkout"
             for workspace in (cold, warm):
                 workspace.mkdir(parents=True)
-                self.configure(workspace, image_key="", toolchain=None)
+                self.configure(workspace, image="", toolchain=None)
                 env_file = workspace / "env"
                 env = {**os.environ, **dict(line.split("=", 1) for line in env_file.read_text().splitlines())}
                 subprocess.run(["bash", "-c", ACCESS["run"]], env=env, check=True)
@@ -244,7 +229,7 @@ class TestLinuxCcache(unittest.TestCase):
                 (workspace / "fixture.c").write_text(
                     "#ifndef ANSWER\n#define ANSWER 42\n#endif\nint answer(void) { return ANSWER; }\n"
                 )
-                self.configure(workspace, toolchain=None)
+                self.configure(workspace, image=os.environ["ORT_CCACHE_DOCKER_IMAGE"], toolchain=None)
                 env = {**os.environ, "CCACHE_DIR": str(workspace / ".cache/ccache")}
                 if workspace == warm:
                     subprocess.run(["tar", "-xf", str(root / "cache.tar")], cwd=workspace, check=True)
