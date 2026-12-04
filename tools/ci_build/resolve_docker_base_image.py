@@ -7,6 +7,7 @@
 With --family alone, stdout is an immutable repository@sha256:digest reference.
 With --dockerfile, stdout is one line of shell-quoted Docker build arguments,
 preserving supplied arguments and adding the configured BASEIMAGE if needed.
+With --build-arg-values, stdout contains one explicit build-argument value per line.
 Resolution errors go to stderr with a nonzero exit code and no result on stdout.
 """
 
@@ -14,6 +15,7 @@ import argparse
 import json
 import re
 import shlex
+import sys
 from pathlib import Path
 
 DOCKER_DIR = Path(__file__).resolve().parent / "github" / "linux" / "docker"
@@ -85,11 +87,31 @@ def resolve_build_args(dockerfile, build_args="", family="", registry=DEFAULT_RE
     return arguments
 
 
+def build_arg_values(arguments):
+    """Extract explicit KEY=VALUE build args in order for the GitHub Actions Docker build."""
+    values = []
+    tokens = iter(arguments)
+    for token in tokens:
+        if token == "--build-arg":
+            value = next(tokens, "")
+        elif token.startswith("--build-arg="):
+            value = token.removeprefix("--build-arg=")
+        else:
+            raise ValueError(f"Unsupported Docker build option: {token!r}; use --build-arg KEY=VALUE")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+=[^\r\n]*", value):
+            raise ValueError("Docker build arguments must be single-line KEY=VALUE pairs")
+        values.append(value)
+    return values
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", default="", help="Image family from base-images.json.")
     parser.add_argument("--dockerfile", help="Dockerfile whose default family should be used.")
     parser.add_argument("--build-args", default="", help="Additional Docker build arguments.")
+    parser.add_argument(
+        "--build-arg-values", action="store_true", help="With --dockerfile, print one build argument value per line."
+    )
     parser.add_argument(
         "--registry",
         default=DEFAULT_REGISTRY,
@@ -98,17 +120,26 @@ def main():
     args = parser.parse_args()
     if not args.dockerfile and not args.family:
         parser.error("Specify --dockerfile or --family")
+    if args.build_arg_values and not args.dockerfile:
+        parser.error("--build-arg-values requires --dockerfile")
     try:
         if args.dockerfile:
-            result = shlex.join(resolve_build_args(args.dockerfile, args.build_args, args.family, args.registry))
+            arguments = resolve_build_args(args.dockerfile, args.build_args, args.family, args.registry)
+            if args.build_arg_values:
+                result = "\n".join(build_arg_values(arguments))
+            else:
+                result = shlex.join(arguments)
+                if "\n" in result or "\r" in result:
+                    raise ValueError("Resolved Docker arguments must be a single line")
         else:
             result = resolve_family(args.family, registry=args.registry)
-        if "\n" in result or "\r" in result:
-            raise ValueError("Resolved Docker arguments must be a single line")
     except (KeyError, ValueError, OSError) as error:
         parser.error(str(error))
     else:
-        print(result)
+        if args.build_arg_values:
+            sys.stdout.buffer.write((result + "\n").encode("utf-8"))
+        else:
+            print(result)
 
 
 if __name__ == "__main__":
