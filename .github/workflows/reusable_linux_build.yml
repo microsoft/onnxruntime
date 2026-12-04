@@ -77,7 +77,6 @@ jobs:
     runs-on: ["${{ inputs.pool_name }}"]
     timeout-minutes: 120
     permissions:
-      actions: read
       contents: read
       packages: read
     steps:

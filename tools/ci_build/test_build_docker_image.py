@@ -15,27 +15,14 @@ ROOT = Path(__file__).resolve().parents[2]
 ACTION = yaml.safe_load((ROOT / ".github/actions/build-docker-image/action.yml").read_text(encoding="utf-8"))
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/publish_ci_docker_images.yml").read_text(encoding="utf-8"))
 BASH = shutil.which("bash")
-IMAGE = "ghcr.io/microsoft/onnxruntime/ci-image"
-DIGEST = "sha256:" + "a" * 64
 DOCKER_STUB = """
 id() { echo "$RUNNER_UID"; }
 docker() {
   printf '%s\\n' "$*" >> "$DOCKER_LOG"
   case "$1" in
     pull) return "$PULL_STATUS" ;;
-    push) printf '%s: digest: %s size: 1\\n' "${2##*:}" "$FIXTURE_DIGEST" ;;
     login) cat > /dev/null ;;
     run) echo "$IMAGE_UID" ;;
-  esac
-}
-gh() {
-  printf '%s\\n' "$*" >> "$GH_LOG"
-  case "$1" in
-    api) printf '42\\n' ;;
-    run)
-      [[ -n "$PUBLISHED_DIGEST" ]] || return 1
-      printf '%s\\n' "$PUBLISHED_DIGEST" > "${@: -1}/ci-image-digest.txt"
-      ;;
   esac
 }
 """
@@ -86,14 +73,11 @@ class TestPublishingWorkflow(unittest.TestCase):
                         )
                     )
                     self.assertEqual(permissions["packages"], "read", path.name)
-                    self.assertEqual(permissions["actions"], "read", path.name)
                 for step in job.get("steps", []):
                     if step.get("uses") != "./.github/actions/build-docker-image":
                         continue
                     self.assertEqual(permissions["packages"], "read", path.name)
                     inputs = step["with"]
-                    if inputs.get("force-rebuild") != "true":
-                        self.assertEqual(permissions["actions"], "read", path.name)
                     if "${{" in inputs["image-name"]:
                         continue
                     consumed.add(
@@ -111,10 +95,6 @@ class TestPublishingWorkflow(unittest.TestCase):
         self.assertIn("github.repository == 'microsoft/onnxruntime'", publish["if"])
         self.assertIn("github.ref_protected", publish["if"])
         self.assertEqual(publish["steps"][1]["with"]["force-rebuild"], "true")
-        self.assertEqual(
-            publish["steps"][-1]["uses"],
-            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-        )
 
 
 @unittest.skipUnless(BASH, "Bash is required to exercise the composite action")
@@ -128,16 +108,10 @@ class TestBuildDockerImage(unittest.TestCase):
             "GITHUB_OUTPUT": (root / "output").as_posix(),
             "RUNNER_TEMP": root.as_posix(),
             "DOCKER_LOG": (root / "docker.log").as_posix(),
-            "GH_LOG": (root / "gh.log").as_posix(),
             "DOCKERFILE": (root / "Dockerfile").as_posix(),
-            "IMAGE_NAME": IMAGE,
+            "IMAGE_NAME": "ghcr.io/example/ci-image",
             "BUILD_ARGS": "",
             "GITHUB_TOKEN": "",
-            "GITHUB_REPOSITORY": "microsoft/onnxruntime",
-            "GITHUB_REF_NAME": "feature",
-            "GITHUB_BASE_REF": "main",
-            "PUBLISHED_DIGEST": DIGEST,
-            "FIXTURE_DIGEST": DIGEST,
             "PULL_STATUS": "1",
             "RUNNER_UID": "1001",
             "IMAGE_UID": "1001",
@@ -171,51 +145,11 @@ class TestBuildDockerImage(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
                 self.assertFalse(any(command.startswith("push ") for command in commands))
-                self.assertTrue(any(command.startswith("build ") for command in commands))
-                self.assertFalse(any(command.startswith("pull ") for command in commands))
+                self.assertEqual(any(command.startswith("build ") for command in commands), pull_status == "1")
                 outputs = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
-                self.assertEqual(outputs["cache-hit"], "false")
-                self.assertIn("BUILD_UID=1001", " ".join(commands))
-
-    def test_build_action_pulls_only_the_digest_from_a_successful_publisher(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-            result = self.run_script(
-                ACTION["runs"]["steps"][-1]["run"],
-                directory,
-                PULL_STATUS="0",
-                GITHUB_TOKEN="test-only-placeholder",
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
-            self.assertIn(f"pull {IMAGE}@{DIGEST}", commands)
-            self.assertFalse(any(command.startswith(f"pull {IMAGE}:") for command in commands))
-            self.assertFalse(any(command.startswith("build ") for command in commands))
-            outputs = dict(line.split("=", 1) for line in (root / "output").read_text(encoding="utf-8").splitlines())
-            self.assertEqual(outputs["full-image-name"], f"{IMAGE}@{DIGEST}")
-            self.assertEqual(outputs["cache-hit"], "true")
-            gh_commands = (root / "gh.log").read_text()
-            self.assertIn("workflows/publish_ci_docker_images.yml/runs", gh_commands)
-            self.assertIn("branch=main", gh_commands)
-
-    def test_missing_or_invalid_publisher_metadata_falls_back_to_local_build(self):
-        for digest in ("", "sha256:invalid", "latest"):
-            with self.subTest(digest=digest), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-                result = self.run_script(
-                    ACTION["runs"]["steps"][-1]["run"],
-                    directory,
-                    PUBLISHED_DIGEST=digest,
-                    GITHUB_TOKEN="test-only-placeholder",
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
-                self.assertFalse(any(command.startswith("pull ") for command in commands))
-                self.assertTrue(any(command.startswith("build ") for command in commands))
-                outputs = dict(line.split("=", 1) for line in (root / "output").read_text(encoding="utf-8").splitlines())
-                self.assertEqual(outputs["cache-hit"], "false")
+                self.assertEqual(outputs["cache-hit"], "true" if pull_status == "0" else "false")
+                if pull_status == "1":
+                    self.assertTrue(any("BUILD_UID=1001" in command for command in commands))
 
     def test_build_action_rejects_image_uid_mismatch(self):
         for pull_status in ("0", "1"):
@@ -242,8 +176,8 @@ class TestBuildDockerImage(unittest.TestCase):
                     IMAGE_UID=uid,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                outputs = dict(line.split("=", 1) for line in (root / "output").read_text(encoding="utf-8").splitlines())
-                image_refs.append(outputs["cache-tag"])
+                commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
+                image_refs.append(commands[0].removeprefix("pull "))
         self.assertNotEqual(*image_refs)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -282,7 +216,7 @@ class TestBuildDockerImage(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 output = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
                 image_refs.append(output["full-image-name"])
-                commands = " ".join((root / "docker.log").read_text(encoding="utf-8").split())
+                commands = (root / "docker.log").read_text(encoding="utf-8")
                 value = "two words" if '"two words"' in build_args else "two"
                 self.assertIn(f"--build-arg LABEL={value} --build-arg EMPTY= --build-arg BUILD_UID=1001", commands)
         self.assertNotEqual(*image_refs)
@@ -334,22 +268,20 @@ class TestBuildDockerImage(unittest.TestCase):
             self.assertTrue(any(command.startswith("build --no-cache ") for command in commands))
 
     def test_publisher_pushes_and_logs_out(self):
-        script = next(step["run"] for step in WORKFLOW["jobs"]["publish"]["steps"] if step["name"] == "Publish image")
+        script = WORKFLOW["jobs"]["publish"]["steps"][-1]["run"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             result = self.run_script(
                 script,
                 directory,
-                IMAGE=f"{IMAGE}:sha256-test",
+                IMAGE="ghcr.io/example/ci-image:sha256-test",
                 GITHUB_ACTOR="example",
                 GITHUB_TOKEN="test-only-placeholder",
-                FIXTURE_DIGEST=DIGEST,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             commands = (root / "docker.log").read_text(encoding="utf-8")
-            self.assertIn(f"push {IMAGE}:sha256-test", commands)
+            self.assertIn("push ghcr.io/example/ci-image:sha256-test", commands)
             self.assertIn("logout ghcr.io", commands)
-            self.assertEqual((root / "ci-image-digest.txt").read_text().strip(), DIGEST)
 
 
 if __name__ == "__main__":

@@ -98,22 +98,4 @@ jobs:
           set -euo pipefail
           trap 'docker logout ghcr.io || echo "::warning::GHCR logout failed."' EXIT
           printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          if ! push_log="$(docker push "$IMAGE")"; then
-            printf '%s\n' "$push_log"
-            exit 1
-          fi
-          printf '%s\n' "$push_log"
-          digest="$(awk -v tag="${IMAGE##*:}:" '$1 == tag && $2 == "digest:" { print $3 }' <<< "$push_log")"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Could not identify the digest reported by docker push."
-            exit 1
-          fi
-          printf '%s\n' "$digest" > "$RUNNER_TEMP/ci-image-digest.txt"
-
-      - name: Record published digest
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-image-${{ matrix.image }}-${{ steps.image.outputs.cache-tag }}-${{ strategy.job-index }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-image-digest.txt
-          retention-days: 7
-          if-no-files-found: error
+          docker push "$IMAGE"
