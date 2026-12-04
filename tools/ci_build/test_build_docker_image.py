@@ -1,6 +1,9 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
+import contextlib
+import importlib.util
+import io
 import os
 import shutil
 import subprocess
@@ -8,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -15,6 +19,10 @@ ROOT = Path(__file__).resolve().parents[2]
 ACTION = yaml.safe_load((ROOT / ".github/actions/build-docker-image/action.yml").read_text(encoding="utf-8"))
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/publish_ci_docker_images.yml").read_text(encoding="utf-8"))
 BASH = shutil.which("bash")
+BUILD_SCRIPT = ROOT / ".github/actions/build-docker-image/build_docker_image.py"
+BUILD_SPEC = importlib.util.spec_from_file_location("build_docker_image", BUILD_SCRIPT)
+BUILD_ACTION = importlib.util.module_from_spec(BUILD_SPEC)
+BUILD_SPEC.loader.exec_module(BUILD_ACTION)
 DOCKER_STUB = """
 id() { echo "$RUNNER_UID"; }
 docker() {
@@ -97,7 +105,6 @@ class TestPublishingWorkflow(unittest.TestCase):
         self.assertEqual(publish["steps"][1]["with"]["force-rebuild"], "true")
 
 
-@unittest.skipUnless(BASH, "Bash is required to exercise the composite action")
 class TestBuildDockerImage(unittest.TestCase):
     def run_script(self, script, directory, **overrides):
         root = Path(directory)
@@ -126,6 +133,49 @@ class TestBuildDockerImage(unittest.TestCase):
             check=False,
         )
 
+    def run_action(self, directory, **overrides):
+        root = Path(directory)
+        env = {
+            **os.environ,
+            "GITHUB_WORKSPACE": root.as_posix(),
+            "GITHUB_OUTPUT": (root / "output").as_posix(),
+            "DOCKER_LOG": (root / "docker.log").as_posix(),
+            "DOCKERFILE": (root / "Dockerfile").as_posix(),
+            "IMAGE_NAME": "ghcr.io/example/ci-image",
+            "BASE_IMAGE_FAMILY": "",
+            "BUILD_ARGS": "",
+            "GITHUB_TOKEN": "",
+            "PULL_STATUS": "1",
+            "RUNNER_UID": "1001",
+            "IMAGE_UID": "1001",
+            "FORCE_REBUILD": "false",
+            **overrides,
+        }
+        commands = []
+
+        def fake_run(command, **kwargs):
+            command = [str(argument) for argument in command]
+            commands.append(command)
+            with (root / "docker.log").open("a", encoding="utf-8") as log:
+                log.write(" ".join(command[1:]) + "\n")
+            if command[1] == "pull":
+                return subprocess.CompletedProcess(command, int(env["PULL_STATUS"]))
+            if command[1] == "run":
+                return subprocess.CompletedProcess(command, 0, stdout=env["IMAGE_UID"] + "\n")
+            return subprocess.CompletedProcess(command, 0)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ, env),
+            patch.object(BUILD_ACTION, "get_runner_uid", return_value=env["RUNNER_UID"]),
+            patch.object(BUILD_ACTION.subprocess, "run", side_effect=fake_run),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            returncode = BUILD_ACTION.main()
+        return subprocess.CompletedProcess([], returncode, stdout.getvalue(), stderr.getvalue()), commands
+
     def test_build_action_never_pushes_on_pr_or_main(self):
         for ref, event, pull_status in (
             ("refs/pull/42/merge", "pull_request", "1"),
@@ -135,30 +185,27 @@ class TestBuildDockerImage(unittest.TestCase):
             with self.subTest(ref=ref, pull_status=pull_status), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-                result = self.run_script(
-                    ACTION["runs"]["steps"][-1]["run"],
+                result, commands = self.run_action(
                     directory,
                     GITHUB_REF=ref,
                     GITHUB_EVENT_NAME=event,
                     PULL_STATUS=pull_status,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
-                self.assertFalse(any(command.startswith("push ") for command in commands))
-                self.assertEqual(any(command.startswith("build ") for command in commands), pull_status == "1")
+                self.assertFalse(any(command[1] == "push" for command in commands))
+                self.assertEqual(any(command[1] == "build" for command in commands), pull_status == "1")
                 outputs = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
                 self.assertEqual(outputs["cache-hit"], "true" if pull_status == "0" else "false")
                 if pull_status == "1":
-                    self.assertTrue(any("BUILD_UID=1001" in command for command in commands))
+                    build_command = next(command for command in commands if command[1] == "build")
+                    self.assertIn("BUILD_UID=1001", build_command)
 
     def test_build_action_rejects_image_uid_mismatch(self):
         for pull_status in ("0", "1"):
             with self.subTest(pull_status=pull_status), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-                result = self.run_script(
-                    ACTION["runs"]["steps"][-1]["run"], directory, PULL_STATUS=pull_status, IMAGE_UID="1000"
-                )
+                result, _ = self.run_action(directory, PULL_STATUS=pull_status, IMAGE_UID="1000")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("::error::Image UID 1000 does not match runner UID 1001", result.stdout)
 
@@ -168,25 +215,24 @@ class TestBuildDockerImage(unittest.TestCase):
             with self.subTest(uid=uid), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-                result = self.run_script(
-                    ACTION["runs"]["steps"][-1]["run"],
+                result, commands = self.run_action(
                     directory,
                     PULL_STATUS="0",
                     RUNNER_UID=uid,
                     IMAGE_UID=uid,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
-                image_refs.append(commands[0].removeprefix("pull "))
+                pull_command = next(command for command in commands if command[1] == "pull")
+                image_refs.append(pull_command[2])
         self.assertNotEqual(*image_refs)
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-            result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, RUNNER_UID="1000", IMAGE_UID="1000")
+            result, commands = self.run_action(directory, RUNNER_UID="1000", IMAGE_UID="1000")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any("BUILD_UID=1000" in command for command in commands))
+            build_command = next(command for command in commands if command[1] == "build")
+            self.assertIn("BUILD_UID=1000", build_command)
 
     def test_dependency_manifest_changes_cache_tag(self):
         image_refs = []
@@ -196,7 +242,7 @@ class TestBuildDockerImage(unittest.TestCase):
                 (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
                 (root / "cmake").mkdir()
                 (root / "cmake/deps.txt").write_text(dependency_pin + "\n", encoding="utf-8")
-                result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, PULL_STATUS="0")
+                result, _ = self.run_action(directory, PULL_STATUS="0")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 output = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
                 image_refs.append(output["full-image-name"])
@@ -212,24 +258,47 @@ class TestBuildDockerImage(unittest.TestCase):
             with self.subTest(build_args=build_args), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-                result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, BUILD_ARGS=build_args)
+                result, commands = self.run_action(directory, BUILD_ARGS=build_args)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 output = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
                 image_refs.append(output["full-image-name"])
-                # Git Bash on Windows can leave a carriage return in the first argument; compare normalized whitespace.
-                commands = " ".join((root / "docker.log").read_text(encoding="utf-8").split())
+                build_command = next(command for command in commands if command[1] == "build")
                 value = "two words" if '"two words"' in build_args else "two"
-                self.assertIn(f"--build-arg LABEL={value} --build-arg EMPTY= --build-arg BUILD_UID=1001", commands)
+                build_args_index = build_command.index("--build-arg")
+                self.assertEqual(
+                    build_command[build_args_index : build_args_index + 6],
+                    ["--build-arg", f"LABEL={value}", "--build-arg", "EMPTY=", "--build-arg", "BUILD_UID=1001"],
+                )
         self.assertNotEqual(*image_refs)
+
+    def test_base_image_family_is_resolved_for_build(self):
+        family = next(iter(BUILD_ACTION.resolver.load_manifest()["images"]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            result, commands = self.run_action(directory, BASE_IMAGE_FAMILY=family)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            build_command = next(command for command in commands if command[1] == "build")
+            self.assertIn("BASEIMAGE=ghcr.io/", build_command[build_command.index("--build-arg") + 1])
+
+    def test_ghcr_login_is_logged_out_after_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            result, commands = self.run_action(directory, GITHUB_ACTOR="example", GITHUB_TOKEN="test-only-placeholder")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            command_names = [command[1] for command in commands]
+            self.assertLess(command_names.index("login"), command_names.index("build"))
+            self.assertGreater(command_names.index("logout"), command_names.index("run"))
 
     def test_rejects_build_args_with_ambiguous_values(self):
         for build_args in ("--build-arg NAME", "--build-arg NAME=1 --build-arg=NAME=2", "--build-arg BUILD_UID=55"):
             with self.subTest(build_args=build_args), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-                result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, BUILD_ARGS=build_args)
+                result, commands = self.run_action(directory, BUILD_ARGS=build_args)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertFalse((root / "docker.log").exists())
+                self.assertFalse(commands)
 
     @unittest.skipUnless(sys.platform == "linux", "Requires Linux filesystem metadata")
     def test_build_context_hash_includes_modes_and_links(self):
@@ -260,14 +329,13 @@ class TestBuildDockerImage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-            result = self.run_script(
-                ACTION["runs"]["steps"][-1]["run"], directory, FORCE_REBUILD="true", PULL_STATUS="0"
-            )
+            result, commands = self.run_action(directory, FORCE_REBUILD="true", PULL_STATUS="0")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
-            self.assertFalse(any(command.startswith("pull ") for command in commands))
-            self.assertTrue(any(command.startswith("build --no-cache ") for command in commands))
+            self.assertFalse(any(command[1] == "pull" for command in commands))
+            build_command = next(command for command in commands if command[1] == "build")
+            self.assertEqual(build_command[2], "--no-cache")
 
+    @unittest.skipUnless(BASH, "Bash is required to exercise the publisher workflow")
     def test_publisher_pushes_and_logs_out(self):
         script = WORKFLOW["jobs"]["publish"]["steps"][-1]["run"]
         with tempfile.TemporaryDirectory() as directory:
