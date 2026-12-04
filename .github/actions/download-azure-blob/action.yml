@@ -28,7 +28,7 @@ runs:
       id: state
       shell: pwsh
       env:
-        BLOB_CLIENT_ID: ${{ inputs.client-id || '4cea6e20-4395-4bc7-8499-cc6d62f753a6' }}
+        BLOB_CLIENT_ID: ${{ inputs.client-id || 'bcb3be91-097b-4440-8714-45ad5deeeae7' }}
         BLOB_TENANT_ID: ${{ inputs.tenant-id || '72f988bf-86f1-41af-91ab-2d7cd011db47' }}
         BLOB_SOURCE: ${{ inputs.source }}
         BLOB_DESTINATION: ${{ inputs.destination }}
@@ -67,7 +67,7 @@ runs:
         # Cleanup below runs immediately, rather than at job end against a different CLI configuration.
         AZURE_LOGIN_POST_CLEANUP: 'false'
       with:
-        client-id: ${{ inputs.client-id || '4cea6e20-4395-4bc7-8499-cc6d62f753a6' }}
+        client-id: ${{ inputs.client-id || 'bcb3be91-097b-4440-8714-45ad5deeeae7' }}
         tenant-id: ${{ inputs.tenant-id || '72f988bf-86f1-41af-91ab-2d7cd011db47' }}
         allow-no-subscriptions: true
         auth-type: SERVICE_PRINCIPAL
