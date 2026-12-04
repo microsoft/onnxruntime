@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from logger import get_logger
-from resolve_docker_base_image import resolve_build_args
+from resolve_docker_base_image import AZURE_PIPELINES_MANIFEST_PATH, resolve_build_args
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 REPO_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", ".."))
@@ -56,7 +56,10 @@ def parse_args():
 
 def main():
     args = parse_args()
-    docker_build_args = resolve_build_args(args.dockerfile, args.docker_build_args, args.base_image_family)
+    # Only Azure Pipelines uses this helper; it pulls base images from ACR.
+    docker_build_args = resolve_build_args(
+        args.dockerfile, args.docker_build_args, args.base_image_family, AZURE_PIPELINES_MANIFEST_PATH
+    )
 
     log.debug(f"Dockerfile: {args.dockerfile}, context: {args.context}, docker build args: '{args.docker_build_args}'")
 

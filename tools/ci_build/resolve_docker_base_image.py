@@ -17,11 +17,13 @@ import shlex
 from pathlib import Path
 
 DOCKER_DIR = Path(__file__).resolve().parent / "github" / "linux" / "docker"
+# GitHub Actions pulls from the public GHCR mirror; Azure Pipelines pulls the same digests from ACR.
 MANIFEST_PATH = DOCKER_DIR / "base-images.json"
+AZURE_PIPELINES_MANIFEST_PATH = DOCKER_DIR / "base-images.azure-pipelines.json"
 
 
-def load_manifest():
-    with MANIFEST_PATH.open(encoding="utf-8") as stream:
+def load_manifest(manifest_path=MANIFEST_PATH):
+    with Path(manifest_path).open(encoding="utf-8") as stream:
         manifest = json.load(stream)
     for family, image in manifest["images"].items():
         repository, digest, tag = (image.get(field) for field in ("repository", "digest", "tag"))
@@ -37,16 +39,16 @@ def load_manifest():
     return manifest
 
 
-def resolve_family(family, manifest=None):
+def resolve_family(family, manifest=None, manifest_path=MANIFEST_PATH):
     if manifest is None:
-        manifest = load_manifest()
+        manifest = load_manifest(manifest_path)
     if family not in manifest["images"]:
         raise ValueError(f"Unknown Docker base-image family: {family!r}")
     image = manifest["images"][family]
     return f"{image['repository']}@{image['digest']}"
 
 
-def resolve_build_args(dockerfile, build_args="", family=""):
+def resolve_build_args(dockerfile, build_args="", family="", manifest_path=MANIFEST_PATH):
     arguments = shlex.split(build_args)
     base_images = []
     for index, argument in enumerate(arguments):
@@ -67,7 +69,7 @@ def resolve_build_args(dockerfile, build_args="", family=""):
             raise ValueError("An explicit BASEIMAGE must have a nonempty value")
         return arguments
 
-    manifest = load_manifest()
+    manifest = load_manifest(manifest_path)
     if not family:
         try:
             relative = Path(dockerfile).resolve().relative_to(DOCKER_DIR).as_posix()
@@ -84,14 +86,20 @@ def main():
     parser.add_argument("--family", default="", help="Image family from base-images.json.")
     parser.add_argument("--dockerfile", help="Dockerfile whose default family should be used.")
     parser.add_argument("--build-args", default="", help="Additional Docker build arguments.")
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=MANIFEST_PATH,
+        help="Base-image manifest. Defaults to the GitHub Actions (GHCR) manifest.",
+    )
     args = parser.parse_args()
     if not args.dockerfile and not args.family:
         parser.error("Specify --dockerfile or --family")
     try:
         if args.dockerfile:
-            result = shlex.join(resolve_build_args(args.dockerfile, args.build_args, args.family))
+            result = shlex.join(resolve_build_args(args.dockerfile, args.build_args, args.family, args.manifest))
         else:
-            result = resolve_family(args.family)
+            result = resolve_family(args.family, manifest_path=args.manifest)
         if "\n" in result or "\r" in result:
             raise ValueError("Resolved Docker arguments must be a single line")
     except (KeyError, ValueError, OSError) as error:

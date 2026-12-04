@@ -29,8 +29,16 @@ Its `dockerfile_defaults` map selects a family for each managed Dockerfile.
 For routine base refreshes, update only the affected `images` entries in this
 manifest. Tags are provenance metadata; builds always use `repository@digest`.
 Repositories point to the public `ghcr.io/microsoft/onnxruntime/base/<family>`
-mirror of the official ACR bases, so CI pulls them anonymously without Azure
-login. Mirror a new digest to GHCR before updating its manifest entry.
+mirror of the official ACR bases, so GitHub Actions pulls them anonymously
+without Azure login. Mirror a new digest to GHCR before updating its manifest entry.
+
+Azure Pipelines uses its own manifest,
+[`base-images.azure-pipelines.json`](base-images.azure-pipelines.json), which pins
+the same digests in `onnxruntimebuildcache.azurecr.io`. Update both manifests
+together; `tools/ci_build/test_resolve_docker_base_image.py` fails if they differ
+in anything other than the registry. `get_docker_image.py` always uses the Azure
+Pipelines manifest; `resolve_docker_base_image.py` defaults to the GitHub manifest
+and accepts `--manifest` to select another.
 
 ADO passes `BaseImageFamily` through `get-docker-image-steps.yml` to
 `get_docker_image.py --base-image-family`. GitHub uses the local
