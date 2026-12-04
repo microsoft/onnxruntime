@@ -23,8 +23,11 @@ concurrency:
 
 jobs:
   publish:
-    # Forks get a token for their own repository and cannot publish to microsoft/onnxruntime packages.
-    if: github.repository == 'microsoft/onnxruntime' && github.ref_type == 'branch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/rel-'))
+    # Forks get a token for their own repository and cannot publish to microsoft/onnxruntime packages. Requiring a
+    # protected ref keeps accidental runs from unprotected rel-* branches from publishing.
+    if: >-
+      github.repository == 'microsoft/onnxruntime' && github.ref_type == 'branch' && github.ref_protected &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/rel-'))
     timeout-minutes: 180
     strategy:
       fail-fast: false

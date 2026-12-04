@@ -64,15 +64,17 @@ not the current manifest's selection.
 
 CI jobs have `packages: read`. The local `build-docker-image` action only
 pulls or builds images; it never pushes. A cache miss remains usable locally
-without any publishing credential. The action always builds with
-`BUILD_UID=1001`, so the checksum tag does not depend on which runner pool
-builds the image. It fails if the runner's UID differs, because containers
-write to the bind-mounted workspace as that user.
+without any publishing credential. The action does not pass `BUILD_UID`; each
+image uses its Dockerfile's `BUILD_UID` default (1001 for CI images), which the
+checksum already covers, so the tag does not depend on which runner pool builds
+the image. After pulling or building, the action fails if the image user's UID
+differs from the runner's, because containers write to the bind-mounted
+workspace as that user.
 
 `publish_ci_docker_images.yml` maintains the derived-image cache separately,
 using the same build action, image variants and runner pools as CI. It runs
-nightly, on pushes affecting image inputs, and manually, but only for `main`
-or `rel-*` in `microsoft/onnxruntime`. It always rebuilds with
+nightly, on pushes affecting image inputs, and manually, but only for
+protected `main` or `rel-*` branches in `microsoft/onnxruntime`. It always rebuilds with
 `--no-cache`, refreshing OS packages, then pushes the checksum tag CI pulls
 using the workflow's `GITHUB_TOKEN` with `packages: write`. Existing CI can
 build concurrently; it does not wait for cache publication. This workflow does

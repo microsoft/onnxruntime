@@ -21,6 +21,7 @@ docker() {
   case "$1" in
     pull) return "$PULL_STATUS" ;;
     login) cat > /dev/null ;;
+    run) echo "$IMAGE_UID" ;;
   esac
 }
 """
@@ -83,6 +84,7 @@ class TestPublishingWorkflow(unittest.TestCase):
         self.assertEqual(variants, consumed)
         self.assertEqual(set(WORKFLOW.get("on", WORKFLOW.get(True))), {"push", "schedule", "workflow_dispatch"})
         self.assertIn("github.repository == 'microsoft/onnxruntime'", publish["if"])
+        self.assertIn("github.ref_protected", publish["if"])
         self.assertEqual(publish["steps"][1]["with"]["force-rebuild"], "true")
 
 
@@ -102,6 +104,7 @@ class TestBuildDockerImage(unittest.TestCase):
             "GITHUB_TOKEN": "",
             "PULL_STATUS": "1",
             "RUNNER_UID": "1001",
+            "IMAGE_UID": "1001",
             "FORCE_REBUILD": "false",
             **overrides,
         }
@@ -135,17 +138,18 @@ class TestBuildDockerImage(unittest.TestCase):
                 self.assertEqual(any(command.startswith("build ") for command in commands), pull_status == "1")
                 outputs = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
                 self.assertEqual(outputs["cache-hit"], "true" if pull_status == "0" else "false")
-                if pull_status == "1":
-                    self.assertTrue(any("BUILD_UID=1001" in command for command in commands))
+                self.assertFalse(any("BUILD_UID" in command for command in commands))
 
-    def test_build_action_rejects_runner_uid_mismatch(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-            result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, RUNNER_UID="1000")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("::error::Runner UID 1000", result.stdout)
-            self.assertFalse((root / "docker.log").exists())
+    def test_build_action_rejects_image_uid_mismatch(self):
+        for pull_status in ("0", "1"):
+            with self.subTest(pull_status=pull_status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+                result = self.run_script(
+                    ACTION["runs"]["steps"][-1]["run"], directory, PULL_STATUS=pull_status, IMAGE_UID="1000"
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::Image UID 1000 does not match runner UID 1001", result.stdout)
 
     def test_force_rebuild_skips_registry_cache(self):
         with tempfile.TemporaryDirectory() as directory:
