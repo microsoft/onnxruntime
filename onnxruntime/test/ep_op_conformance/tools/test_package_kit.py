@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from create_cases_from_json import case_directory_name
 from package_kit import create as create_kit
@@ -80,6 +81,15 @@ class KitTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No ORT public headers"):
             create_kit(output, self.root / "missing")
         self.assertFalse(output.exists())
+
+    def test_failure_leaves_no_output(self):
+        output = self.root / "out" / "kit"
+        with (
+            mock.patch("package_kit.generate", side_effect=ValueError("injected")),
+            self.assertRaisesRegex(ValueError, "injected"),
+        ):
+            create_kit(output, self.ort_include)
+        self.assertEqual(list(output.parent.iterdir()), [])
 
     def test_existing_destination_preserved(self):
         output = self.root / "kit"

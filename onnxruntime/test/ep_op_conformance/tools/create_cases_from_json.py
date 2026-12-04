@@ -8,20 +8,22 @@ import json
 import math
 import re
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper
 
 
-def validate_fields(value, required, optional=()):
+def validate_fields(value: Any, required: Iterable[str], optional: Iterable[str] = ()) -> None:
     if not isinstance(value, dict):
         raise ValueError(f"Expected a definition object, got {type(value).__name__}")
     required_fields = set(required)
     missing = required_fields - value.keys()
     unsupported = value.keys() - required_fields - set(optional)
-    details = []
+    details: list[str] = []
     if missing:
         details.append(f"missing: {', '.join(sorted(missing))}")
     if unsupported:
@@ -30,7 +32,7 @@ def validate_fields(value, required, optional=()):
         raise ValueError(f"Invalid definition fields: {'; '.join(details)}")
 
 
-def case_directory_name(identity):
+def case_directory_name(identity: Any) -> str:
     if not isinstance(identity, str) or not re.fullmatch(
         r"(?:[A-Za-z0-9_-]+\.)+[A-Za-z0-9_]+\.opset[1-9][0-9]*\.[A-Za-z0-9_]+", identity
     ):
@@ -41,7 +43,7 @@ def case_directory_name(identity):
     return f"case-{identity}"
 
 
-def tensor(definition, allow_initializer=False):
+def tensor(definition: Any, allow_initializer: bool = False) -> onnx.TensorProto:
     validate_fields(definition, ("name", "shape", "values"), ("initializer",) if allow_initializer else ())
     shape = definition["shape"]
     if (
@@ -63,11 +65,11 @@ def tensor(definition, allow_initializer=False):
     return numpy_helper.from_array(values.reshape(shape), name=definition["name"])
 
 
-def value_info(value):
+def value_info(value: onnx.TensorProto) -> onnx.ValueInfoProto:
     return helper.make_tensor_value_info(value.name, value.data_type, list(value.dims))
 
 
-def migrated_from(case):
+def migrated_from(case: dict[str, Any]) -> dict[str, dict[str, str]]:
     if "migrated_from" not in case:
         return {}
     origin = case["migrated_from"]
@@ -78,10 +80,10 @@ def migrated_from(case):
 
 
 # The OpTester float32 inference defaults, used for any comparison field a definition omits.
-DEFAULT_COMPARISON = {"atol": 1e-5, "rtol": 1e-4, "nan_equal": True}
+DEFAULT_COMPARISON: dict[str, float | bool] = {"atol": 1e-5, "rtol": 1e-4, "nan_equal": True}
 
 
-def comparison_policy(case):
+def comparison_policy(case: dict[str, Any]) -> dict[str, float | bool]:
     comparison = case.get("comparison", {})
     validate_fields(comparison, (), ("atol", "rtol", "nan_equal"))
     if "comparison" in case and not comparison:
@@ -99,15 +101,15 @@ def comparison_policy(case):
     return {**DEFAULT_COMPARISON, **comparison}
 
 
-def is_int64(value):
+def is_int64(value: Any) -> bool:
     return type(value) is int and -(2**63) <= value < 2**63
 
 
-def attributes(case):
+def attributes(case: dict[str, Any]) -> list[onnx.AttributeProto]:
     definitions = case.get("attributes", {})
     if not isinstance(definitions, dict) or ("attributes" in case and not definitions):
         raise ValueError("Attributes must be a nonempty object; omit it when there are none")
-    result = []
+    result: list[onnx.AttributeProto] = []
     for name in sorted(definitions):
         definition = definitions[name]
         validate_fields(definition, ("type", "value"))
@@ -123,7 +125,7 @@ def attributes(case):
     return result
 
 
-def write_cases(cases, definitions, destination, identities):
+def write_cases(cases: list[Any], definitions: Path, destination: Path, identities: set[str]) -> None:
     for case in cases:
         validate_fields(
             case,
@@ -185,7 +187,7 @@ def write_cases(cases, definitions, destination, identities):
         model = helper.make_model(graph, opset_imports=[helper.make_opsetid(domain, case["opset"])], ir_version=10)
         onnx.checker.check_model(model)
         files = {"model.onnx": model.SerializeToString(deterministic=True)}
-        dataset = {"inputs": [], "outputs": []}
+        dataset: dict[str, list[str]] = {"inputs": [], "outputs": []}
         for kind, values in (("inputs", feeds), ("outputs", outputs)):
             for index, value in enumerate(values):
                 name = f"test_data_set_0/{kind[:-1]}_{index}.pb"
@@ -207,8 +209,8 @@ def write_cases(cases, definitions, destination, identities):
             target.write_bytes(contents)
 
 
-def definition_files(inputs):
-    files = []
+def definition_files(inputs: Iterable[Path]) -> list[Path]:
+    files: list[Path] = []
     for path in inputs:
         if path.is_dir():
             found = sorted(entry for entry in path.glob("*.json") if entry.is_file())
@@ -222,12 +224,12 @@ def definition_files(inputs):
     return files
 
 
-def generate(definitions, destination: Path):
+def generate(definitions: Path | Iterable[Path], destination: Path) -> None:
     """Generate cases from one or more definition files or directories into a fresh destination."""
     if destination.exists():
         raise ValueError("Destination already exists; generated cases are immutable")
     inputs = [definitions] if isinstance(definitions, Path) else list(definitions)
-    documents = []
+    documents: list[tuple[Path, list[Any]]] = []
     for path in definition_files(inputs):
         document = json.loads(path.read_text(encoding="utf-8"))
         validate_fields(document, ("cases",))
@@ -238,7 +240,7 @@ def generate(definitions, destination: Path):
     with tempfile.TemporaryDirectory(prefix=".ep-op-conformance-", dir=destination.parent) as temporary:
         staging = Path(temporary) / "cases"
         staging.mkdir()
-        identities = set()
+        identities: set[str] = set()
         for path, cases in documents:
             write_cases(cases, path, staging, identities)
         staging.rename(destination)

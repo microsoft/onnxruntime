@@ -5,6 +5,7 @@
 
 import argparse
 import shutil
+import tempfile
 from pathlib import Path
 
 from create_cases_from_json import generate
@@ -14,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KIT_DOCS = ("BUILDING.md", "EP_DEVELOPER_GUIDE.md", "TEST_CONTRACTS.md")
 
 
-def create(output, ort_include):
+def create(output: Path, ort_include: Path) -> None:
     """Creates the kit in output, with the ORT public headers from ort_include, a flat header directory as in an ORT
     release package or an ORT build's ep_op_conformance/ort_include."""
     if not (ort_include / "onnxruntime_cxx_api.h").is_file():
@@ -22,22 +23,23 @@ def create(output, ort_include):
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
     source = ROOT.parents[2]
-    try:
-        output.mkdir(parents=True)
-        shutil.copy2(ROOT / "KIT_README.md", output / "README.md")
-        (output / "docs").mkdir()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Staged next to output, so that the final rename stays on the same file system and a failure leaves no output.
+    with tempfile.TemporaryDirectory(prefix=".ep-op-conformance-kit-", dir=output.parent) as temporary:
+        kit = Path(temporary) / "kit"
+        kit.mkdir()
+        shutil.copy2(ROOT / "KIT_README.md", kit / "README.md")
+        (kit / "docs").mkdir()
         for name in KIT_DOCS:
-            shutil.copy2(ROOT / "docs" / name, output / "docs" / name)
-        shutil.copy2(ROOT / "CMakeLists.txt", output / "CMakeLists.txt")
-        shutil.copytree(ROOT / "library", output / "library")
-        shutil.copytree(ROOT / "runner", output / "runner")
-        shutil.copytree(ort_include, output / "runner/ort_include")
-        generate(ROOT / "definitions", output / "cases")
+            shutil.copy2(ROOT / "docs" / name, kit / "docs" / name)
+        shutil.copy2(ROOT / "CMakeLists.txt", kit / "CMakeLists.txt")
+        shutil.copytree(ROOT / "library", kit / "library")
+        shutil.copytree(ROOT / "runner", kit / "runner")
+        shutil.copytree(ort_include, kit / "runner/ort_include")
+        generate(ROOT / "definitions", kit / "cases")
         for name in ("LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"):
-            shutil.copy2(source / name, output / name)
-    except Exception:
-        shutil.rmtree(output, ignore_errors=True)
-        raise
+            shutil.copy2(source / name, kit / name)
+        kit.rename(output)
 
 
 if __name__ == "__main__":

@@ -12,9 +12,10 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 
-def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path):
+def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path) -> None:
     """
     Finds and replaces hardcoded source and build directory paths in a
     top-level CTestTestfile.cmake file and in the CTestTestfile.cmake files of
@@ -88,17 +89,17 @@ def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path)
 
 
 def _find_subdirectory_files(file_path: Path) -> list[Path]:
-    def raise_error(error: OSError):
+    def raise_error(error: OSError) -> NoReturn:
         raise error
 
-    found = []
+    found: list[Path] = []
     for directory, _, file_names in os.walk(file_path.parent, onerror=raise_error):
         if file_path.name in file_names and Path(directory) != file_path.parent:
             found.append(Path(directory) / file_path.name)
     return sorted(found)
 
 
-def _replace_paths(file_path: Path, replacements: list[tuple[re.Pattern, str]]):
+def _replace_paths(file_path: Path, replacements: list[tuple[re.Pattern[str], str]]) -> None:
     # --- Step 3: Process file line-by-line and write to a temp file ---
     temp_file_path = file_path.with_suffix(f"{file_path.suffix}.tmp")
     try:
