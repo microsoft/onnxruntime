@@ -131,3 +131,9 @@ jobs:
             --cmake_extra_defines onnxruntime_ENABLE_CUDA_EP_INTERNAL_TESTS=ON
             --cmake_extra_defines onnxruntime_BUILD_CUDA_QUANT_PREPROCESS=ON
           python_path_prefix: 'export ORT_RUN_CUDA_TACTIC_CACHE_TESTS=1 PATH=/opt/python/cp311-cp311/bin:$PATH'
+
+      - name: Summarize test results
+        if: ${{ !cancelled() && (steps.test_step.outcome == 'success' || steps.test_step.outcome == 'failure') }}
+        uses: ./.github/actions/summarize-test-results
+        with:
+          results_dir: ${{ runner.temp }}/Release

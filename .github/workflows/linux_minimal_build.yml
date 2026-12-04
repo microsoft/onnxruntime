@@ -345,6 +345,7 @@ jobs:
             --minimal_build extended
 
       - name: Run Build 5 (Test)
+        id: test_step
         uses: ./.github/actions/run-build-script-in-docker
         with:
           docker_image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
@@ -358,6 +359,12 @@ jobs:
             --use_binskim_compliant_compile_flags
             --use_cache
             --minimal_build extended
+
+      - name: Summarize test results
+        if: ${{ !cancelled() && (steps.test_step.outcome == 'success' || steps.test_step.outcome == 'failure') }}
+        uses: ./.github/actions/summarize-test-results
+        with:
+          results_dir: ${{ runner.temp }}/Debug
 
       - name: Save CCache
         if: ${{ success() && github.ref == 'refs/heads/main' }}
@@ -444,6 +451,7 @@ jobs:
             --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF
 
       - name: Run Build 6a (Test)
+        id: test_step
         uses: ./.github/actions/run-build-script-in-docker
         with:
           docker_image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
@@ -460,6 +468,12 @@ jobs:
             --disable_types string sparsetensor float4 float8 optional
             --include_ops_by_config /onnxruntime_src/build/.test_data/include_no_operators.config
             --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF
+
+      - name: Summarize test results
+        if: ${{ !cancelled() && (steps.test_step.outcome == 'success' || steps.test_step.outcome == 'failure') }}
+        uses: ./.github/actions/summarize-test-results
+        with:
+          results_dir: ${{ runner.temp }}/MinSizeRel
 
       - name: Save CCache
         if: ${{ success() && github.ref == 'refs/heads/main' }}

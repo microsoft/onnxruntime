@@ -149,6 +149,12 @@ jobs:
           extra_build_flags: ${{ inputs.extra_build_flags }} --use_cache
           python_path_prefix: ${{ steps.ccache.outputs.container-prefix }} && ${{ inputs.python_path_prefix || 'true' }}
 
+      - name: Summarize test results (${{ inputs.architecture }} / ${{ inputs.build_config }})
+        if: ${{ !cancelled() && (steps.test_step.outcome == 'success' || steps.test_step.outcome == 'failure') }}
+        uses: ./.github/actions/summarize-test-results
+        with:
+          results_dir: ${{ runner.temp }}/${{ inputs.build_config }}
+
       - name: Set up Go
         if: inputs.run_go_tests == true
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
