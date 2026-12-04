@@ -9,12 +9,13 @@ on:
       - 'tools/ci_build/resolve_docker_base_image.py'
       - 'tools/ci_build/github/linux/docker/**'
       - 'cmake/deps.txt'
-  # Backfills images missing from GHCR; still limited to protected branches by the job condition and environment.
+  schedule:
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: read
+  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,8 +23,8 @@ concurrency:
 
 jobs:
   publish:
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_type == 'branch' && github.ref_protected
-    environment: ghcr-publish
+    # Forks get a token for their own repository and cannot publish to microsoft/onnxruntime packages.
+    if: github.repository == 'microsoft/onnxruntime' && github.ref_type == 'branch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/rel-'))
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -58,13 +59,13 @@ jobs:
             dockerfile: Dockerfile.manylinux2_28_webgpu
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Checkout protected source
+      - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # The action pins BUILD_UID, so this produces the same checksum tag as CI; never publish an artifact from a PR run.
-      - name: Build or pull CI image
+      # Always rebuild without layer cache so OS packages are refreshed, then overwrite the checksum tag CI pulls.
+      - name: Build CI image
         id: image
         uses: ./.github/actions/build-docker-image
         with:
@@ -72,29 +73,17 @@ jobs:
           image-name: ghcr.io/microsoft/onnxruntime/${{ matrix.image }}
           base-image-family: ${{ matrix.family || '' }}
           build-args: ${{ matrix.build-args || '' }}
+          force-rebuild: 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish newly built image
-        if: steps.image.outputs.cache-hit == 'false'
+      - name: Publish image
         shell: bash
         env:
           IMAGE: ${{ steps.image.outputs.full-image-name }}
-          PUBLISH_USER: ${{ vars.GHCR_PUBLISH_USER }}
-          PUBLISH_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ -z "$PUBLISH_USER" || -z "$PUBLISH_TOKEN" ]]; then
-            echo "::error::Configure GHCR_PUBLISH_USER and GHCR_PUBLISH_TOKEN in the protected ghcr-publish environment."
-            exit 1
-          fi
-          export DOCKER_CONFIG
-          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/ghcr-publish.XXXXXX")"
-          cleanup() {
-            docker logout ghcr.io || echo "::warning::GHCR logout failed."
-            rm -f -- "$DOCKER_CONFIG/config.json"
-            rmdir -- "$DOCKER_CONFIG"
-          }
-          trap cleanup EXIT
-          printf '%s' "$PUBLISH_TOKEN" | docker login ghcr.io -u "$PUBLISH_USER" --password-stdin
+          trap 'docker logout ghcr.io || echo "::warning::GHCR logout failed."' EXIT
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"

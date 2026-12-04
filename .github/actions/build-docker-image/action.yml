@@ -15,6 +15,9 @@ inputs:
   build-args:
     description: Additional Docker build arguments (for example "ARG1=VAL1 ARG2=VAL2"); also part of the checksum.
     default: ''
+  force-rebuild:
+    description: Skip the registry cache and rebuild every layer, for example to refresh OS packages.
+    default: 'false'
 outputs:
   full-image-name:
     description: Image reference including the checksum tag
@@ -49,6 +52,7 @@ runs:
         DOCKERFILE: ${{ inputs.dockerfile }}
         IMAGE_NAME: ${{ inputs.image-name }}
         BUILD_ARGS: ${{ steps.resolve.outputs.build-args }}
+        FORCE_REBUILD: ${{ inputs.force-rebuild }}
       run: |
         set -euo pipefail
 
@@ -108,11 +112,11 @@ runs:
         echo "full-image-name=$full_image_name" >> "$GITHUB_OUTPUT"
 
         cache_hit=false
-        if docker pull "$full_image_name"; then
+        if [[ "$FORCE_REBUILD" != true ]] && docker pull "$full_image_name"; then
           echo "Cache hit: pulled $full_image_name; skipping build."
           cache_hit=true
         else
-          echo "Cache miss: building $full_image_name."
+          echo "Building $full_image_name (force-rebuild=$FORCE_REBUILD)."
           deps_dst="$context/scripts/deps.txt"
           deps_src="$GITHUB_WORKSPACE/cmake/deps.txt"
           if [[ ! -e "$deps_dst" && -f "$deps_src" ]]; then
@@ -122,6 +126,7 @@ runs:
           fi
 
           build_cmd=(docker build)
+          if [[ "$FORCE_REBUILD" == true ]]; then build_cmd+=(--no-cache); fi
           for arg in "${build_args[@]}"; do build_cmd+=(--build-arg "$arg"); done
           build_cmd+=(--build-arg "BUILD_UID=$uid" -t "$full_image_name" -f "$DOCKERFILE" "$context")
           "${build_cmd[@]}"

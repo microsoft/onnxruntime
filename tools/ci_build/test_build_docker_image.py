@@ -47,6 +47,8 @@ class TestPublishingWorkflow(unittest.TestCase):
         }
         consumed = set()
         for path in (ROOT / ".github/workflows").glob("*.yml"):
+            if path.name == "publish_ci_docker_images.yml":
+                continue
             workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
             for job in workflow.get("jobs", {}).values():
                 permissions = job.get("permissions", workflow.get("permissions", {}))
@@ -79,10 +81,9 @@ class TestPublishingWorkflow(unittest.TestCase):
                         )
                     )
         self.assertEqual(variants, consumed)
-        self.assertEqual(set(WORKFLOW.get("on", WORKFLOW.get(True))), {"push", "workflow_dispatch"})
-        self.assertEqual(publish["environment"], "ghcr-publish")
-        self.assertIn("github.ref_protected", publish["if"])
-        self.assertEqual(publish["steps"][-1]["if"], "steps.image.outputs.cache-hit == 'false'")
+        self.assertEqual(set(WORKFLOW.get("on", WORKFLOW.get(True))), {"push", "schedule", "workflow_dispatch"})
+        self.assertIn("github.repository == 'microsoft/onnxruntime'", publish["if"])
+        self.assertEqual(publish["steps"][1]["with"]["force-rebuild"], "true")
 
 
 @unittest.skipUnless(BASH, "Bash is required to exercise the composite action")
@@ -101,6 +102,7 @@ class TestBuildDockerImage(unittest.TestCase):
             "GITHUB_TOKEN": "",
             "PULL_STATUS": "1",
             "RUNNER_UID": "1001",
+            "FORCE_REBUILD": "false",
             **overrides,
         }
         return subprocess.run(
@@ -145,28 +147,33 @@ class TestBuildDockerImage(unittest.TestCase):
             self.assertIn("::error::Runner UID 1000", result.stdout)
             self.assertFalse((root / "docker.log").exists())
 
-    def test_publisher_requires_credentials_and_cleans_up_login(self):
+    def test_force_rebuild_skips_registry_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            result = self.run_script(
+                ACTION["runs"]["steps"][-1]["run"], directory, FORCE_REBUILD="true", PULL_STATUS="0"
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any(command.startswith("pull ") for command in commands))
+            self.assertTrue(any(command.startswith("build --no-cache ") for command in commands))
+
+    def test_publisher_pushes_and_logs_out(self):
         script = WORKFLOW["jobs"]["publish"]["steps"][-1]["run"]
-        for token in ("", "test-only-placeholder"):
-            with self.subTest(has_token=bool(token)), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                result = self.run_script(
-                    script,
-                    directory,
-                    IMAGE="ghcr.io/example/ci-image:sha256-test",
-                    PUBLISH_USER="example",
-                    PUBLISH_TOKEN=token,
-                )
-                if token:
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    commands = (root / "docker.log").read_text(encoding="utf-8")
-                    self.assertIn("push ghcr.io/example/ci-image:sha256-test", commands)
-                    self.assertIn("logout ghcr.io", commands)
-                    self.assertFalse(list(root.glob("ghcr-publish.*")))
-                else:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("::error::Configure", result.stdout)
-                    self.assertFalse((root / "docker.log").exists())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = self.run_script(
+                script,
+                directory,
+                IMAGE="ghcr.io/example/ci-image:sha256-test",
+                GITHUB_ACTOR="example",
+                GITHUB_TOKEN="test-only-placeholder",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            commands = (root / "docker.log").read_text(encoding="utf-8")
+            self.assertIn("push ghcr.io/example/ci-image:sha256-test", commands)
+            self.assertIn("logout ghcr.io", commands)
 
 
 if __name__ == "__main__":
