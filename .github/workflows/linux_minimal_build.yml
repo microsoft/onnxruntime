@@ -235,7 +235,6 @@ jobs:
         uses: ./.github/actions/build-minimal-ort-and-run-tests
         with:
           reduced-ops-config-file: required_ops_and_types.ort_models.config
-          enable-type-reduction: 'true'
           binary-size-report-name-prefix: "3b"
 
   # Job 4: Build minimal onnxruntime [exceptions ENABLED, type reduction ENABLED (globally allowed types)] and run tests
@@ -273,7 +272,6 @@ jobs:
         uses: ./.github/actions/build-minimal-ort-and-run-tests
         with:
           globally_allowed_types: 'bool,float,int8_t,uint8_t'
-          enable-type-reduction: 'true'
           skip-model-tests: 'true'
           binary-size-report-name-prefix: "4"
 

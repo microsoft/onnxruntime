@@ -112,6 +112,7 @@ runs:
             f"| Failures      | {f'**{fmt(failures)}** ❌' if failures > 0 else fmt(failures)} |",
             f"| Errors        | {f'**{fmt(errors)}** ❌' if errors > 0 else fmt(errors)} |",
             f"| Skipped       | {fmt(totals['skipped'])} |",
+            f"| **Overall** | **{'✅ Passed' if failures + errors == 0 else '❌ Failed'}** |",
             "",
         ]
         if test_cases:

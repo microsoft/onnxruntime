@@ -13,7 +13,7 @@ inputs:
     description: Family from base-images.json; otherwise use the Dockerfile's configured default
     default: ''
   build-args:
-    description: Additional --build-arg KEY=VALUE options; also part of the checksum.
+    description: Additional Docker build arguments (for example "ARG1=VAL1 ARG2=VAL2"); also part of the checksum.
     default: ''
   force-rebuild:
     description: Skip the registry cache and rebuild every layer, for example to refresh OS packages.
@@ -28,6 +28,22 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Resolve Docker base image
+      id: resolve
+      shell: bash
+      env:
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        BASE_IMAGE_FAMILY: ${{ inputs.base-image-family }}
+        BUILD_ARGS: ${{ inputs.build-args }}
+      run: |
+        # The resolver prints shell-quoted Docker build arguments to stdout.
+        # Publish them so the checksum below includes the resolved BASEIMAGE digest.
+        build_args="$(python3 "$GITHUB_WORKSPACE/tools/ci_build/resolve_docker_base_image.py" \
+          --dockerfile "$DOCKERFILE" \
+          --family "$BASE_IMAGE_FAMILY" \
+          --build-args="$BUILD_ARGS")"
+        printf 'build-args=%s\n' "$build_args" >> "$GITHUB_OUTPUT"
+
     # Ported from microsoft/onnxruntime-github-actions build-docker-image v0.0.12 (Azure registry support removed).
     - name: Build Docker image
       id: build
@@ -35,8 +51,7 @@ runs:
       env:
         DOCKERFILE: ${{ inputs.dockerfile }}
         IMAGE_NAME: ${{ inputs.image-name }}
-        BASE_IMAGE_FAMILY: ${{ inputs.base-image-family }}
-        BUILD_ARGS: ${{ inputs.build-args }}
+        BUILD_ARGS: ${{ steps.resolve.outputs.build-args }}
         FORCE_REBUILD: ${{ inputs.force-rebuild }}
       run: |
         set -euo pipefail
@@ -48,24 +63,6 @@ runs:
         context="$(dirname "$DOCKERFILE")"
         echo "Dockerfile path: $DOCKERFILE"
         echo "Derived context path: $context"
-
-        resolved_args="$(python3 "$GITHUB_ACTION_PATH/../../../tools/ci_build/resolve_docker_base_image.py" \
-          --dockerfile "$DOCKERFILE" \
-          --family "$BASE_IMAGE_FAMILY" \
-          --build-args="$BUILD_ARGS" \
-          --build-arg-values)"
-        build_args=()
-        if [[ -n "$resolved_args" ]]; then
-          mapfile -t build_args <<< "$resolved_args"
-        fi
-
-        deps_dst="$context/scripts/deps.txt"
-        deps_src="$GITHUB_WORKSPACE/cmake/deps.txt"
-        if [[ ! -e "$deps_dst" && -f "$deps_src" ]]; then
-          mkdir -p "$(dirname "$deps_dst")"
-          cp "$deps_src" "$deps_dst"
-          echo "Copied $deps_src to $deps_dst"
-        fi
 
         logged_in_ghcr=false
         logout() {
@@ -83,13 +80,16 @@ runs:
           echo "::warning::GHCR login failed."
         fi
 
-        # Checksum over the Dockerfile, ordered build args, and every context file (path + content). The image user's
+        # KEY=VALUE pairs; values may be single- or double-quoted. Matches are passed to docker verbatim.
+        arg_pattern="[A-Za-z0-9_.-]+=(\"[^\"]+\"|'[^']+'|[^'\"[:space:]]+)"
+        mapfile -t build_args < <(grep -oE "$arg_pattern" <<< "$BUILD_ARGS" || true)
+        normalized_args="$(printf '%s\n' "${build_args[@]}" | sed '/^$/d' | LC_ALL=C sort)"
+        # Checksum over the Dockerfile, sorted build args, and every context file (path + content). The image user's
         # UID comes from the Dockerfile's BUILD_UID default, so it is covered by the Dockerfile hash.
         checksum="$(
           {
             if [[ -f "$DOCKERFILE" ]]; then cat -- "$DOCKERFILE"; else echo "::warning::Dockerfile not found for hashing: $DOCKERFILE" >&2; fi
-            printf '\0'
-            printf '%s\0' "${build_args[@]}"
+            printf '%s' "$normalized_args"
             while IFS= read -r -d '' rel; do
               printf '%s' "$rel"
               cat -- "$context/$rel"
@@ -107,6 +107,14 @@ runs:
           cache_hit=true
         else
           echo "Building $full_image_name (force-rebuild=$FORCE_REBUILD)."
+          deps_dst="$context/scripts/deps.txt"
+          deps_src="$GITHUB_WORKSPACE/cmake/deps.txt"
+          if [[ ! -e "$deps_dst" && -f "$deps_src" ]]; then
+            mkdir -p "$(dirname "$deps_dst")"
+            cp "$deps_src" "$deps_dst"
+            echo "Copied $deps_src to $deps_dst"
+          fi
+
           build_cmd=(docker build)
           if [[ "$FORCE_REBUILD" == true ]]; then build_cmd+=(--no-cache); fi
           for arg in "${build_args[@]}"; do build_cmd+=(--build-arg "$arg"); done

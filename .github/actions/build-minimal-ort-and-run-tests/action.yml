@@ -16,10 +16,6 @@ inputs:
     description: Pass custom_ops to --minimal_build.
     required: false
     default: 'false'
-  enable-type-reduction:
-    description: Apply type restrictions from the reduced-ops config.
-    required: false
-    default: 'false'
   skip-model-tests:
     description: Skip running E2E model tests with onnx_test_runner.
     required: false
@@ -81,7 +77,6 @@ runs:
       env:
         CONFIG_FILE: ${{ steps.prepare.outputs.config-file }}
         ENABLE_CUSTOM_OPS: ${{ inputs.enable-custom-ops }}
-        ENABLE_TYPE_REDUCTION: ${{ inputs.enable-type-reduction }}
         SKIP_MODEL_TESTS: ${{ inputs.skip-model-tests }}
       run: |
         set -euo pipefail
@@ -100,7 +95,6 @@ runs:
         echo "::group::Build Minimal ORT"
         minimal_build_args=(--minimal_build)
         [[ "$ENABLE_CUSTOM_OPS" == true ]] && minimal_build_args+=(custom_ops)
-        [[ "${ENABLE_TYPE_REDUCTION,,}" == true ]] && minimal_build_args+=(--enable_reduced_operator_type_support)
         ccache --version
         ccache --zero-stats
         python3 tools/ci_build/build.py \

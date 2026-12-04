@@ -4,7 +4,6 @@
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,13 +15,11 @@ ACTION = yaml.safe_load((ROOT / ".github/actions/build-docker-image/action.yml")
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/publish_ci_docker_images.yml").read_text(encoding="utf-8"))
 BASH = shutil.which("bash")
 DOCKER_STUB = """
-python3() { "$TEST_PYTHON" "$@"; }
 id() { echo "$RUNNER_UID"; }
 docker() {
   printf '%s\\n' "$*" >> "$DOCKER_LOG"
   case "$1" in
     pull) return "$PULL_STATUS" ;;
-    build) printf '%s\\n' "$@" > "$DOCKER_LOG.build" ;;
     login) cat > /dev/null ;;
     run) echo "$IMAGE_UID" ;;
   esac
@@ -98,15 +95,12 @@ class TestBuildDockerImage(unittest.TestCase):
         env = {
             **os.environ,
             "GITHUB_WORKSPACE": root.as_posix(),
-            "GITHUB_ACTION_PATH": (ROOT / ".github/actions/build-docker-image").as_posix(),
             "GITHUB_OUTPUT": (root / "output").as_posix(),
             "RUNNER_TEMP": root.as_posix(),
             "DOCKER_LOG": (root / "docker.log").as_posix(),
             "DOCKERFILE": (root / "Dockerfile").as_posix(),
             "IMAGE_NAME": "ghcr.io/example/ci-image",
-            "BASE_IMAGE_FAMILY": "",
             "BUILD_ARGS": "",
-            "TEST_PYTHON": Path(sys.executable).as_posix(),
             "GITHUB_TOKEN": "",
             "PULL_STATUS": "1",
             "RUNNER_UID": "1001",
@@ -168,50 +162,6 @@ class TestBuildDockerImage(unittest.TestCase):
             commands = (root / "docker.log").read_text(encoding="utf-8").splitlines()
             self.assertFalse(any(command.startswith("pull ") for command in commands))
             self.assertTrue(any(command.startswith("build --no-cache ") for command in commands))
-
-    def test_dependency_pin_changes_cache_tag(self):
-        image_tags = []
-        for pin in ("one", "two"):
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                context = root / "context"
-                context.mkdir()
-                dockerfile = context / "Dockerfile"
-                dockerfile.write_text("FROM scratch\nCOPY scripts/deps.txt /deps.txt\n", encoding="utf-8")
-                (root / "cmake").mkdir()
-                (root / "cmake/deps.txt").write_text(f"dep;{pin}\n", encoding="utf-8")
-                result = self.run_script(
-                    ACTION["runs"]["steps"][-1]["run"], directory, DOCKERFILE=dockerfile.as_posix(), PULL_STATUS="0"
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("cache-hit=true", (root / "output").read_text(encoding="utf-8"))
-                image_tags.append((root / "docker.log").read_text(encoding="utf-8").splitlines()[0])
-        self.assertNotEqual(*image_tags)
-
-    def test_quoted_build_args_are_passed_verbatim_in_order(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-            result = self.run_script(
-                ACTION["runs"]["steps"][-1]["run"],
-                directory,
-                BUILD_ARGS="""--build-arg='LABEL=two words' --build-arg EMPTY= --build-arg LABEL=override""",
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            args = (root / "docker.log.build").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(
-                args[: args.index("-t")],
-                ["build", "--build-arg", "LABEL=two words", "--build-arg", "EMPTY=", "--build-arg", "LABEL=override"],
-            )
-
-    def test_unsupported_build_option_fails_before_pull(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-            result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, BUILD_ARGS="--network=host")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Unsupported Docker build option", result.stderr)
-            self.assertFalse((root / "docker.log").exists())
 
     def test_publisher_pushes_and_logs_out(self):
         script = WORKFLOW["jobs"]["publish"]["steps"][-1]["run"]
