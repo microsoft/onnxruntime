@@ -80,10 +80,17 @@ runs:
         arg_pattern="[A-Za-z0-9_.-]+=(\"[^\"]+\"|'[^']+'|[^'\"[:space:]]+)"
         mapfile -t build_args < <(grep -oE "$arg_pattern" <<< "$BUILD_ARGS" || true)
         normalized_args="$(printf '%s\n' "${build_args[@]}" | sed '/^$/d' | LC_ALL=C sort)"
-        uid="$(id -u)"
-        echo "Runner UID: $uid"
+        # Images bake in a fixed build user so one published image serves every runner pool. Containers write to
+        # bind-mounted runner directories as that user, so the runner must use the same UID.
+        uid=1001
+        runner_uid="$(id -u)"
+        echo "Image BUILD_UID: $uid; runner UID: $runner_uid"
+        if [[ "$runner_uid" != "$uid" ]]; then
+          echo "::error::Runner UID $runner_uid does not match the image BUILD_UID $uid; containers cannot write to the mounted workspace."
+          exit 1
+        fi
 
-        # Checksum over the Dockerfile, sorted build args, runner UID, and every context file (path + content).
+        # Checksum over the Dockerfile, sorted build args, build UID, and every context file (path + content).
         checksum="$(
           {
             if [[ -f "$DOCKERFILE" ]]; then cat -- "$DOCKERFILE"; else echo "::warning::Dockerfile not found for hashing: $DOCKERFILE" >&2; fi

@@ -63,7 +63,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # Use the same checksum and runner UID as CI; never publish an artifact from a PR run.
+      # The action pins BUILD_UID, so this produces the same checksum tag as CI; never publish an artifact from a PR run.
       - name: Build or pull CI image
         id: image
         uses: ./.github/actions/build-docker-image

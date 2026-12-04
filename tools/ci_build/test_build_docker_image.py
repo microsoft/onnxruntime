@@ -15,6 +15,7 @@ ACTION = yaml.safe_load((ROOT / ".github/actions/build-docker-image/action.yml")
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/publish_ci_docker_images.yml").read_text(encoding="utf-8"))
 BASH = shutil.which("bash")
 DOCKER_STUB = """
+id() { echo "$RUNNER_UID"; }
 docker() {
   printf '%s\\n' "$*" >> "$DOCKER_LOG"
   case "$1" in
@@ -99,6 +100,7 @@ class TestBuildDockerImage(unittest.TestCase):
             "BUILD_ARGS": "",
             "GITHUB_TOKEN": "",
             "PULL_STATUS": "1",
+            "RUNNER_UID": "1001",
             **overrides,
         }
         return subprocess.run(
@@ -131,6 +133,17 @@ class TestBuildDockerImage(unittest.TestCase):
                 self.assertEqual(any(command.startswith("build ") for command in commands), pull_status == "1")
                 outputs = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
                 self.assertEqual(outputs["cache-hit"], "true" if pull_status == "0" else "false")
+                if pull_status == "1":
+                    self.assertTrue(any("BUILD_UID=1001" in command for command in commands))
+
+    def test_build_action_rejects_runner_uid_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            result = self.run_script(ACTION["runs"]["steps"][-1]["run"], directory, RUNNER_UID="1000")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("::error::Runner UID 1000", result.stdout)
+            self.assertFalse((root / "docker.log").exists())
 
     def test_publisher_requires_credentials_and_cleans_up_login(self):
         script = WORKFLOW["jobs"]["publish"]["steps"][-1]["run"]

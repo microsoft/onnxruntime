@@ -64,7 +64,10 @@ not the current manifest's selection.
 
 CI jobs have `packages: read`. The local `build-docker-image` action only
 pulls or builds images; it never pushes. A cache miss remains usable locally
-without any publishing credential.
+without any publishing credential. The action always builds with
+`BUILD_UID=1001`, so the checksum tag does not depend on which runner pool
+builds the image. It fails if the runner's UID differs, because containers
+write to the bind-mounted workspace as that user.
 
 `publish_ci_docker_images.yml` maintains the derived-image cache separately.
 It runs only on pushes affecting image inputs on protected `main` or `rel-*`
