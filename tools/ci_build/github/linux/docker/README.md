@@ -62,28 +62,34 @@ not the current manifest's selection.
 
 ## Publishing GitHub Actions CI images
 
-CI jobs have `packages: read`. The local `build-docker-image` action only
-pulls or builds images; it never pushes. A cache miss remains usable locally
-without any publishing credential. The action sets `BUILD_UID` to the runner's
-UID and includes it in the checksum, so each runner pool gets a cache tag for
-an image whose user owns its bind-mounted files. The publisher uses the same
-runner pools as CI, so its forced nightly rebuild warms the corresponding
-per-pool UID variants. After pulling or building, the action verifies the image
-user UID matches the runner.
+CI jobs have `packages: read` and use `actions: read` to look up published
+digests. The build action only pulls or builds images; it never pushes. It
+matches its checksum to a digest artifact from the latest successful protected
+publisher run on the target release branch (or `main` for other builds). It
+pulls by that digest, never by the mutable checksum tag. If proof is missing or
+the pull fails, it builds locally. The action sets `BUILD_UID` to the runner's
+UID and includes it in the checksum, so the image user can own bind-mounted
+files.
+
+Split CUDA and TensorRT jobs pass the verified digest in the build artifact.
+On a cache miss the build artifact carries the locally built image instead,
+which can increase artifact size. Test jobs restore that same image rather than
+resolving the cache again, and verify its user matches the test runner.
 
 `publish_ci_docker_images.yml` maintains the derived-image cache separately,
 using the same build action, image variants and runner pools as CI. It runs
 nightly, on pushes affecting image inputs, and manually, but only for
 protected `main` or `rel-*` branches in `microsoft/onnxruntime`. It always rebuilds with
-`--no-cache`, refreshing OS packages, then pushes the checksum tag CI pulls
-using the workflow's `GITHUB_TOKEN` with `packages: write`. Existing CI can
+`--no-cache`, refreshing OS packages, then pushes the checksum tag and records
+the digest reported by Docker using a workflow artifact. It uses its
+`GITHUB_TOKEN` with `packages: write`. Existing CI can
 build concurrently; it does not wait for cache publication. This workflow does
 not promote or publish the upstream base images.
 
 Workflow `permissions` are not a security boundary against a modified
 same-repository branch: a contributor with write access could change a workflow
-to request `packages: write` and push a tampered image. The nightly forced
-rebuild limits how long such an image remains published. Fork pull requests
+to request `packages: write` and move a checksum tag. The checksum tag is not
+proof that the trusted workflow produced the image. Fork pull requests
 receive a read-only `GITHUB_TOKEN` and no secrets, so they cannot publish.
 
 Managed Dockerfiles intentionally declare `ARG BASEIMAGE` without a pinned

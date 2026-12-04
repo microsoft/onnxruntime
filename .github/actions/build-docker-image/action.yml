@@ -20,8 +20,11 @@ inputs:
     default: 'false'
 outputs:
   full-image-name:
-    description: Image reference including the checksum tag
+    description: Verified registry digest reference, or a checksum tag for a locally built image
     value: ${{ steps.build.outputs.full-image-name }}
+  cache-tag:
+    description: Checksum tag identifying the build inputs
+    value: ${{ steps.build.outputs.cache-tag }}
   cache-hit:
     description: Whether the checksum-tagged image was pulled instead of built
     value: ${{ steps.build.outputs.cache-hit }}
@@ -65,12 +68,17 @@ runs:
         echo "Derived context path: $context"
 
         logged_in_ghcr=false
-        logout() {
+        metadata_dir=
+        cleanup() {
+          if [[ -n "$metadata_dir" ]]; then
+            rm -f -- "$metadata_dir"/ci-image-*/ci-image-digest.txt "$metadata_dir"/ci-image-digest.txt
+            rmdir -- "$metadata_dir"/ci-image-*/ "$metadata_dir" 2>/dev/null || true
+          fi
           if [[ "$logged_in_ghcr" == true ]]; then
             docker logout ghcr.io || echo "::warning::GHCR logout failed."
           fi
         }
-        trap logout EXIT
+        trap cleanup EXIT
 
         if [[ -z "${GITHUB_TOKEN:-}" ]]; then
           echo "::warning::GITHUB_TOKEN needed but not found."
@@ -123,14 +131,50 @@ runs:
         checksum="$(python3 "$GITHUB_ACTION_PATH/hash_build_context.py" "$DOCKERFILE" "${build_args[@]}")"
         image_tag="sha256-$checksum"
         full_image_name="$IMAGE_NAME:$image_tag"
-        echo "Full image name: $full_image_name"
-        echo "full-image-name=$full_image_name" >> "$GITHUB_OUTPUT"
+
+        # The protected publisher records the digest in GitHub Actions, outside the mutable GHCR tag namespace.
+        find_published_digest() {
+          local branch="${GITHUB_BASE_REF:-${GITHUB_REF_NAME:-}}" run_id metadata digest
+          if [[ "${GITHUB_REPOSITORY:-}" != microsoft/onnxruntime || \
+                "$IMAGE_NAME" != ghcr.io/microsoft/onnxruntime/* || -z "${GITHUB_TOKEN:-}" ]]; then
+            return 1
+          fi
+          if [[ "$branch" != rel-* ]]; then branch=main; fi
+          if ! run_id="$(GH_TOKEN="$GITHUB_TOKEN" gh api --hostname github.com --method GET \
+              repos/microsoft/onnxruntime/actions/workflows/publish_ci_docker_images.yml/runs \
+              -f branch="$branch" -f status=success -F per_page=1 \
+              --jq '.workflow_runs[] | select(.head_repository.full_name == "microsoft/onnxruntime")
+                | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch") | .id')"; then
+            return 1
+          fi
+          [[ "$run_id" =~ ^[0-9]+$ ]] || return 1
+          if ! GH_TOKEN="$GITHUB_TOKEN" gh run download "$run_id" --repo github.com/microsoft/onnxruntime \
+              --pattern "ci-image-${IMAGE_NAME##*/}-$image_tag-*" --dir "$metadata_dir" >&2; then
+            return 1
+          fi
+          for metadata in "$metadata_dir"/ci-image-*/ci-image-digest.txt "$metadata_dir"/ci-image-digest.txt; do
+            [[ -f "$metadata" ]] || continue
+            digest="$(< "$metadata")"
+            if [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              printf '%s\n' "$digest"
+              return 0
+            fi
+          done
+          return 1
+        }
 
         cache_hit=false
-        if [[ "$FORCE_REBUILD" != true ]] && docker pull "$full_image_name"; then
-          echo "Cache hit: pulled $full_image_name; skipping build."
-          cache_hit=true
-        else
+        if [[ "$FORCE_REBUILD" != true ]]; then
+          metadata_dir="$(mktemp -d)"
+          if digest="$(find_published_digest)" && docker pull "$IMAGE_NAME@$digest"; then
+            full_image_name="$IMAGE_NAME@$digest"
+            echo "Cache hit: pulled $full_image_name from the protected publisher; skipping build."
+            cache_hit=true
+          else
+            echo "::notice::No verified cached image for $full_image_name; building locally."
+          fi
+        fi
+        if [[ "$cache_hit" != true ]]; then
           echo "Building $full_image_name (force-rebuild=$FORCE_REBUILD)."
           build_cmd=(docker build)
           if [[ "$FORCE_REBUILD" == true ]]; then build_cmd+=(--no-cache); fi
@@ -139,8 +183,6 @@ runs:
           "${build_cmd[@]}"
           docker tag "$full_image_name" "$IMAGE_NAME:latest" || echo "::warning::Failed to apply local tag $IMAGE_NAME:latest"
         fi
-        echo "cache-hit=$cache_hit" >> "$GITHUB_OUTPUT"
-
         # Confirm the Dockerfile honored BUILD_UID before allowing containers to use bind-mounted directories.
         image_uid="$(docker run --rm --entrypoint id "$full_image_name" -u)"
         runner_uid="$uid"
@@ -149,3 +191,8 @@ runs:
           echo "::error::Image UID $image_uid does not match runner UID $runner_uid; containers cannot write to the mounted workspace."
           exit 1
         fi
+        {
+          echo "full-image-name=$full_image_name"
+          echo "cache-tag=$image_tag"
+          echo "cache-hit=$cache_hit"
+        } >> "$GITHUB_OUTPUT"

@@ -1,0 +1,44 @@
+name: Restore CI Docker Image
+description: Restore the exact Docker image from the build job's artifact for downstream tests.
+inputs:
+  artifact-dir:
+    description: Downloaded build output directory.
+    required: true
+outputs:
+  full-image-name:
+    description: Registry digest reference or local image ID from the build job.
+    value: ${{ steps.restore.outputs.full-image-name }}
+runs:
+  using: composite
+  steps:
+    - name: Restore build image
+      id: restore
+      shell: bash
+      env:
+        ARTIFACT_DIR: ${{ inputs.artifact-dir }}
+      run: |
+        set -euo pipefail
+        reference="$(< "$ARTIFACT_DIR/ci-docker-image.txt")"
+        if [[ "$reference" =~ ^ghcr\.io/microsoft/onnxruntime/[a-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]; then
+          if [[ -n "${GITHUB_TOKEN:-}" ]] && \
+              printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
+            trap 'docker logout ghcr.io || echo "::warning::GHCR logout failed."' EXIT
+          fi
+          docker pull "$reference"
+        elif [[ "$reference" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          archive="$ARTIFACT_DIR/ci-docker-image.tar.gz"
+          docker image load --input "$archive"
+          docker image inspect "$reference" >/dev/null
+          rm -- "$archive"
+        else
+          echo "::error::The build artifact did not contain an immutable Docker image reference."
+          exit 1
+        fi
+
+        runner_uid="$(id -u)"
+        image_uid="$(docker run --rm --entrypoint id "$reference" -u)"
+        if [[ "$image_uid" != "$runner_uid" ]]; then
+          echo "::error::Build image UID $image_uid does not match test runner UID $runner_uid."
+          exit 1
+        fi
+        echo "full-image-name=$reference" >> "$GITHUB_OUTPUT"
