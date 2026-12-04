@@ -110,7 +110,7 @@ jobs:
         uses: ./.github/actions/setup-linux-ccache
         with:
           key: reusable-linux-${{ toJSON(inputs) }}-${{ hashFiles('cmake/deps.txt') }}
-          docker-image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
+          image-cache-key: ${{ steps.build_docker_image_step.outputs.cache-tag }}
 
       - name: Setup VCPKG Cache
         uses: ./.github/actions/setup-vcpkg-cache

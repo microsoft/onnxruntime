@@ -5,8 +5,8 @@ inputs:
   key:
     description: Workflow/build variant, including build flags and dependency identity.
     required: true
-  docker-image:
-    description: Built image reference; omit for builds using the host compiler.
+  image-cache-key:
+    description: Checksum tag of Docker build inputs; omit for builds using the host compiler.
     default: ''
 
 outputs:
@@ -14,8 +14,8 @@ outputs:
     description: Unique snapshot key to publish after a successful main build.
     value: ${{ steps.configure.outputs.key }}
   container-prefix:
-    description: Environment setup for the pinned run-build-script-in-docker action.
-    value: export CCACHE_DIR=/onnxruntime_src/.cache/ccache CCACHE_UMASK=000
+    description: Environment setup for container builds.
+    value: export CCACHE_DIR=/onnxruntime_src/.cache/ccache CCACHE_UMASK=000 CCACHE_COMPILERCHECK=content
 
 runs:
   using: composite
@@ -25,27 +25,29 @@ runs:
       shell: python3 {0}
       env:
         CACHE_VARIANT: ${{ inputs.key }}
-        DOCKER_IMAGE: ${{ inputs.docker-image }}
+        IMAGE_CACHE_KEY: ${{ inputs.image-cache-key }}
       run: |
         import hashlib
         import json
         import os
+        import re
         import shlex
         import subprocess
         from pathlib import Path
 
-        image = os.environ["DOCKER_IMAGE"]
-        if image:
-            toolchain = subprocess.check_output(
-                ["docker", "image", "inspect", "--format", "{{.Id}}", image], text=True
-            ).strip()
+        image_key = os.environ["IMAGE_CACHE_KEY"]
+        if image_key:
+            if not re.fullmatch(r"sha256-[0-9a-f]{64}", image_key):
+                raise SystemExit(f"Invalid Docker build input checksum: {image_key!r}")
+            toolchain = image_key
         else:
             toolchain = [
                 subprocess.check_output([*shlex.split(tool), "--version"], text=True).strip()
                 for tool in (os.environ.get("CC", "cc"), os.environ.get("CXX", "c++"), "ccache")
             ]
         identity = hashlib.sha256(json.dumps([os.environ["CACHE_VARIANT"], toolchain]).encode()).hexdigest()
-        prefix = f"ccache-linux-v2-{os.environ['RUNNER_ARCH']}-{identity}-"
+        version = "3" if image_key else "2"
+        prefix = f"ccache-linux-v{version}-{os.environ['RUNNER_ARCH']}-{identity}-"
         key = f"{prefix}{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write(f"prefix={prefix}\nkey={key}\n")
