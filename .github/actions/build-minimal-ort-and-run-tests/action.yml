@@ -12,10 +12,6 @@ inputs:
     description: Comma-separated globally allowed types (e.g., bool,float). Mutually exclusive with reduced-ops-config-file.
     required: false
     default: ''
-  enable-type-reduction:
-    description: Informational; type reduction is determined by the reduced-ops config file.
-    required: false
-    default: 'false'
   enable-custom-ops:
     description: Pass custom_ops to --minimal_build.
     required: false
@@ -26,12 +22,7 @@ inputs:
     default: 'false'
   binary-size-report-name-prefix:
     description: Prefix for the binary size report artifact name.
-    required: false
-    default: ''
-  size-threshold:
-    description: Optional binary size threshold passed to check_build_binary_size.py.
-    required: false
-    default: ''
+    required: true
 runs:
   using: composite
   steps:
@@ -44,6 +35,10 @@ runs:
         BINARY_SIZE_REPORT_NAME_PREFIX: ${{ inputs.binary-size-report-name-prefix }}
       run: |
         set -euo pipefail
+        if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+          echo "::error::This action supports only Linux x64 runners."
+          exit 1
+        fi
         if [[ -n "$REDUCED_OPS_CONFIG_FILE" && -n "$GLOBALLY_ALLOWED_TYPES" ]]; then
           echo "::error::Inputs 'reduced-ops-config-file' and 'globally_allowed_types' are mutually exclusive. Provide only one."
           exit 1
@@ -63,19 +58,10 @@ runs:
           config_file="$test_data_dir/$REDUCED_OPS_CONFIG_FILE"
         fi
 
-        case "$(uname -m)" in
-          x86_64 | amd64) arch=x64 ;;
-          aarch64 | arm64) arch=arm64 ;;
-          *) arch="$(uname -m | tr '[:upper:]' '[:lower:]')" ;;
-        esac
-        os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
-        [[ "$os_name" == linux ]] && os_name=Linux
         {
           echo "test-data-dir=$test_data_dir"
           echo "config-file=$config_file"
-          echo "arch=$arch"
-          echo "os-name=$os_name"
-          echo "report-name=${BINARY_SIZE_REPORT_NAME_PREFIX:-minimal_build_}${arch}_${os_name}_binary_size_report"
+          echo "report-name=${BINARY_SIZE_REPORT_NAME_PREFIX}x64_Linux_binary_size_report"
         } >> "$GITHUB_OUTPUT"
 
     - name: Download test data artifact
@@ -90,17 +76,11 @@ runs:
       working-directory: ${{ github.workspace }}
       env:
         CONFIG_FILE: ${{ steps.prepare.outputs.config-file }}
-        ARCH: ${{ steps.prepare.outputs.arch }}
-        OS_NAME: ${{ steps.prepare.outputs.os-name }}
-        USES_GLOBALLY_ALLOWED_TYPES: ${{ inputs.globally_allowed_types != '' }}
-        ENABLE_TYPE_REDUCTION: ${{ inputs.enable-type-reduction }}
         ENABLE_CUSTOM_OPS: ${{ inputs.enable-custom-ops }}
         SKIP_MODEL_TESTS: ${{ inputs.skip-model-tests }}
-        SIZE_THRESHOLD: ${{ inputs.size-threshold }}
       run: |
         set -euo pipefail
         # Accept true/True/TRUE like @actions/core getBooleanInput().
-        ENABLE_TYPE_REDUCTION="${ENABLE_TYPE_REDUCTION,,}"
         ENABLE_CUSTOM_OPS="${ENABLE_CUSTOM_OPS,,}"
         SKIP_MODEL_TESTS="${SKIP_MODEL_TESTS,,}"
         if [[ ! -r "$CONFIG_FILE" ]]; then
@@ -113,11 +93,6 @@ runs:
         echo "::endgroup::"
 
         echo "::group::Build Minimal ORT"
-        if [[ "$ENABLE_TYPE_REDUCTION" == true && "$USES_GLOBALLY_ALLOWED_TYPES" == true ]]; then
-          echo "::warning::Input enable-type-reduction is set to true, but type reduction relies on how the config file was generated. When using globally_allowed_types, type reduction is NOT automatically applied by this action."
-        elif [[ "$ENABLE_TYPE_REDUCTION" == true ]]; then
-          echo "Input enable-type-reduction is true. Assuming the provided reduced-ops-config-file was generated with type reduction enabled."
-        fi
         minimal_build_args=(--minimal_build)
         [[ "$ENABLE_CUSTOM_OPS" == true ]] && minimal_build_args+=(custom_ops)
         ccache --version
@@ -155,11 +130,10 @@ runs:
 
         echo "::group::Check Binary Size"
         library="$debug_dir/libonnxruntime.so"
-        size_check_args=(--arch "$ARCH" --os "$OS_NAME" --build_config minimal-reduced "$library")
-        [[ -n "$SIZE_THRESHOLD" ]] && size_check_args+=(--threshold "$SIZE_THRESHOLD")
         if [[ ! -r "$library" ]]; then
           echo "::warning::Could not access library file $library."
-        elif ! python3 tools/ci_build/github/linux/ort_minimal/check_build_binary_size.py "${size_check_args[@]}"; then
+        elif ! python3 tools/ci_build/github/linux/ort_minimal/check_build_binary_size.py \
+            --arch x64 --os Linux --build_config minimal-reduced "$library"; then
           echo "::warning::Binary size check failed for $library."
         fi
         echo "::endgroup::"

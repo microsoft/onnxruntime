@@ -48,11 +48,6 @@ on:
         required: false
         type: string
         default: ''
-      python_version:
-        description: 'Python version to set up on the runner host'
-        required: false
-        type: string
-        default: '3.x'
       run_tests:
         description: 'Whether to execute the test suite after building'
         required: false
@@ -90,11 +85,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Python ${{ inputs.python_version }}
+      - name: Set up Python
         if: inputs.architecture != 'arm64'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ inputs.python_version }}
+          python-version: '3.x'
 
       - name: Build Docker Image (${{ inputs.architecture }} / ${{ inputs.build_config }})
         uses: ./.github/actions/build-docker-image
@@ -104,7 +99,6 @@ jobs:
           image-name: ghcr.io/microsoft/onnxruntime/${{ inputs.docker_image_repo }}
           build-args: ${{ inputs.docker_build_args }}
           base-image-family: ${{ inputs.base_image_family }}
-          push: true
         env:
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
 

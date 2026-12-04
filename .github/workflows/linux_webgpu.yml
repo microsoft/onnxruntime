@@ -79,7 +79,6 @@ jobs:
   #       with:
   #         dockerfile: ${{ github.workspace }}/tools/ci_build/github/linux/docker/Dockerfile.manylinux2_28_webgpu
   #         image-name: ghcr.io/microsoft/onnxruntime/onnxruntimecpubuildcix64
-  #         push: true
   #       env:
   #         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Pass token to action
 

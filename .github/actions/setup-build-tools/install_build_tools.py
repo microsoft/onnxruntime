@@ -25,12 +25,13 @@ TERRAPIN_BASE_URL = "https://vcpkg.storage.devpackages.microsoft.io/artifacts/"
 
 PLATFORM = {"Linux": "linux", "Windows": "windows", "macOS": "macos"}[os.environ["RUNNER_OS"]]
 RUNNER_ARCH = os.environ["RUNNER_ARCH"]
+# Callers run on Linux x64, macOS (universal CMake), Windows x64 and Windows ARM64.
 if PLATFORM == "macos":
     ARCH = "universal"
 elif RUNNER_ARCH == "X64":
     ARCH = "x86_64"
-elif RUNNER_ARCH == "ARM64":
-    ARCH = "arm64" if PLATFORM == "windows" else "aarch64"
+elif RUNNER_ARCH == "ARM64" and PLATFORM == "windows":
+    ARCH = "arm64"
 else:
     raise SystemExit(f"Unsupported architecture: {RUNNER_ARCH} on platform: {PLATFORM}")
 ARCH_KEY = f"{PLATFORM}-{ARCH}"
@@ -129,17 +130,7 @@ def extract(archive, destination):
         run("tar", "-xf", archive, "-C", destination)
 
 
-def single_directory(directory, tool):
-    dirs = [d for d in directory.iterdir() if d.is_dir()]
-    if len(dirs) != 1:
-        raise SystemExit(
-            f"Could not locate extracted {tool} directory in {directory}. Found: {', '.join(d.name for d in dirs)}"
-        )
-    print(f"::warning::Assuming single directory '{dirs[0].name}' is {tool} root.")
-    return dirs[0]
-
-
-def cache_tool(tool, version, url, sha512, find_root):
+def cache_tool(tool, version, url, sha512, root_name, prepare=None):
     tool_dir = TOOL_CACHE / tool / version / ARCH_KEY
     marker = tool_dir.parent / f"{ARCH_KEY}.complete"
     if tool_dir.is_dir() and marker.exists():
@@ -150,7 +141,11 @@ def cache_tool(tool, version, url, sha512, find_root):
     staging = tool_dir.parent / f".{ARCH_KEY}-{uuid.uuid4().hex[:8]}"
     try:
         extract(archive, staging)
-        root = find_root(staging)
+        root = staging / root_name
+        if not root.is_dir():
+            raise SystemExit(f"Extracted {tool} directory not found: {root}")
+        if prepare:
+            prepare(root)
         if tool_dir.exists():
             shutil.rmtree(long_path(tool_dir))
         marker.unlink(missing_ok=True)
@@ -165,14 +160,12 @@ def cache_tool(tool, version, url, sha512, find_root):
 
 
 def setup_ccache(version, sha512):
-    ccache_arch = "aarch64" if PLATFORM == "windows" and ARCH == "arm64" else ARCH
-    suffix = {
-        "linux": f"linux-{ARCH}-musl-static.tar.xz",
-        "macos": "darwin.tar.gz",
-        "windows": f"windows-{ccache_arch}.zip",
-    }[PLATFORM]
-    url = f"https://github.com/ccache/ccache/releases/download/v{version}/ccache-{version}-{suffix}"
-    ccache_dir = cache_tool("ccache", version, url, sha512, lambda d: single_directory(d, "CCache"))
+    # build_tool_info.json pins ccache only for Linux x64.
+    if PLATFORM != "linux" or ARCH != "x86_64":
+        raise SystemExit(f"ccache is only supported on Linux x64, not {ARCH_KEY}.")
+    name = f"ccache-{version}-linux-x86_64-musl-static"
+    url = f"https://github.com/ccache/ccache/releases/download/v{version}/{name}.tar.xz"
+    ccache_dir = cache_tool("ccache", version, url, sha512, name)
     print(f"Located extracted CCache root at: {ccache_dir}")
     add_path(ccache_dir)
     run("ccache", "--version")
@@ -184,16 +177,9 @@ def setup_cmake(version, sha512):
         f"https://github.com/Kitware/CMake/releases/download/v{version}/"
         f"{name}.{'zip' if PLATFORM == 'windows' else 'tar.gz'}"
     )
-
-    def find_root(directory):
-        root = directory / name
-        return root if root.is_dir() else single_directory(directory, "CMake")
-
-    cmake_dir = cache_tool("cmake", version, url, sha512, find_root)
+    cmake_dir = cache_tool("cmake", version, url, sha512, name)
     print(f"Located extracted CMake root at: {cmake_dir}")
-    bin_dir = cmake_dir / "CMake.app" / "Contents" / "bin"
-    if PLATFORM != "macos" or not bin_dir.exists():
-        bin_dir = cmake_dir / "bin"
+    bin_dir = cmake_dir / "CMake.app" / "Contents" / "bin" if PLATFORM == "macos" else cmake_dir / "bin"
     if not bin_dir.exists():
         raise SystemExit(f"CMake 'bin' directory not found: {bin_dir}")
     add_path(bin_dir)
@@ -204,20 +190,7 @@ def setup_vcpkg(version, sha512):
     parts = version.split(".")
     cache_version = f"{parts[0]}.{int(parts[1])}.{int(parts[2])}" if len(parts) == 3 else version
 
-    def find_root(directory):
-        root = directory / f"vcpkg-{version}"
-        if not root.is_dir():
-            print(f"::warning::Expected vcpkg folder pattern 'vcpkg-{version}' not found directly in {directory}.")
-            dirs = [d for d in directory.iterdir() if d.is_dir()]
-            if len(dirs) == 1:
-                root = dirs[0]
-            elif version.startswith("v") and (directory / f"vcpkg-{version[1:]}").is_dir():
-                root = directory / f"vcpkg-{version[1:]}"
-            else:
-                raise SystemExit(
-                    f"Could not reliably find the extracted vcpkg directory inside {directory}. "
-                    f"Found directories: {', '.join(d.name for d in dirs)}"
-                )
+    def bootstrap(root):
         print(f"Bootstrapping vcpkg in {root}...")
         if PLATFORM == "windows":
             run("cmd", "/c", root / "bootstrap-vcpkg.bat", "-disableMetrics", cwd=root)
@@ -225,22 +198,18 @@ def setup_vcpkg(version, sha512):
             script = root / "bootstrap-vcpkg.sh"
             script.chmod(script.stat().st_mode | 0o111)
             run(script, "-disableMetrics", cwd=root)
-        return root
 
     url = f"https://github.com/microsoft/vcpkg/archive/refs/tags/{version}.zip"
-    vcpkg_dir = cache_tool("vcpkg", cache_version, url, sha512, find_root)
+    vcpkg_dir = cache_tool("vcpkg", cache_version, url, sha512, f"vcpkg-{version}", bootstrap)
     append_env_file("GITHUB_ENV", f"VCPKG_INSTALLATION_ROOT={vcpkg_dir}")
     print(f"VCPKG_INSTALLATION_ROOT={vcpkg_dir}")
 
 
 DISABLE_TERRAPIN = os.environ.get("DISABLE_TERRAPIN", "").lower() == "true"
 TERRAPIN = use_terrapin()
-ccache_version, ccache_sha512 = os.environ.get("CCACHE_VERSION", ""), os.environ.get("CCACHE_SHA512", "")
-if ccache_version or ccache_sha512:
-    if not (ccache_version and ccache_sha512):
-        raise SystemExit("Either both ccache version and hash must be provided, or neither must be provided.")
+if os.environ.get("CCACHE_VERSION"):
     print("::group::Setup ccache", flush=True)
-    setup_ccache(ccache_version, ccache_sha512)
+    setup_ccache(os.environ["CCACHE_VERSION"], os.environ["CCACHE_SHA512"])
     print("::endgroup::", flush=True)
 print("::group::Setup cmake", flush=True)
 setup_cmake(os.environ["CMAKE_VERSION"], os.environ["CMAKE_SHA512"])

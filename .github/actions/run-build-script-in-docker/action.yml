@@ -11,12 +11,8 @@ inputs:
   mode:
     description: 'Execution mode: "update" (CMake), "build" (Compile), or "test" (Run Tests)'
     required: true
-  container_user:
-    description: Username inside the container for home directory mounts (.cache, .onnx). Assumes /home/<username>.
-    required: false
-    default: onnxruntimedev
   execution_providers:
-    description: Space-separated list of execution providers to enable (e.g., "cuda dnnl"). Adds --use_<ep> flags.
+    description: Space-separated list of execution providers to enable (e.g., "cuda tensorrt"). Adds --use_<ep> flags.
     required: false
     default: ''
   extra_build_flags:
@@ -27,14 +23,6 @@ inputs:
     description: Optional shell prefix for the command sequence run in the container (e.g., PATH=...)
     required: false
     default: ''
-  allow_released_opset_only:
-    description: Value for ALLOW_RELEASED_ONNX_OPSET_ONLY env var
-    required: false
-    default: '0'
-  nightly_build:
-    description: Value for NIGHTLY_BUILD env var
-    required: false
-    default: '1'
 runs:
   using: composite
   steps:
@@ -44,18 +32,14 @@ runs:
         DOCKER_IMAGE: ${{ inputs.docker_image }}
         BUILD_CONFIG: ${{ inputs.build_config }}
         MODE: ${{ inputs.mode }}
-        CONTAINER_USER: ${{ inputs.container_user }}
         EXECUTION_PROVIDERS: ${{ inputs.execution_providers }}
         EXTRA_BUILD_FLAGS: ${{ inputs.extra_build_flags }}
         PYTHON_PATH_PREFIX: ${{ inputs.python_path_prefix }}
-        ALLOW_RELEASED_OPSET_ONLY: ${{ inputs.allow_released_opset_only }}
-        NIGHTLY_BUILD_VALUE: ${{ inputs.nightly_build }}
       run: |
         set -euo pipefail
 
         # Trim inputs like @actions/core getInput() so block-scalar newlines cannot split the container command.
-        for name in DOCKER_IMAGE BUILD_CONFIG MODE CONTAINER_USER EXECUTION_PROVIDERS EXTRA_BUILD_FLAGS \
-                    PYTHON_PATH_PREFIX ALLOW_RELEASED_OPSET_ONLY NIGHTLY_BUILD_VALUE; do
+        for name in DOCKER_IMAGE BUILD_CONFIG MODE EXECUTION_PROVIDERS EXTRA_BUILD_FLAGS PYTHON_PATH_PREFIX; do
           value="${!name}"
           value="${value#"${value%%[![:space:]]*}"}"
           printf -v "$name" '%s' "${value%"${value##*[![:space:]]}"}"
@@ -66,21 +50,20 @@ runs:
           update|build|test) build_py_arg="--$mode" ;;
           *) echo "::error::Invalid mode: '$MODE'."; exit 1 ;;
         esac
-        echo "Running mode: $MODE ($build_py_arg), container user: ${CONTAINER_USER:-Default}"
+        echo "Running mode: $MODE ($build_py_arg)"
 
-        known_eps=(acl armnn azure cann coreml cuda dml dnnl migraphx nnapi openvino qnn rknpu rocm snpe tensorrt vitisai vsinpu webgpu webnn xnnpack)
+        # build.py rejects unknown --use_<ep> flags during the update step.
         ep_flags=()
-        IFS=' ' read -r -a requested_eps <<< "${EXECUTION_PROVIDERS,,}"
+        IFS=' ' read -r -a requested_eps <<< "$EXECUTION_PROVIDERS"
         for ep in "${requested_eps[@]}"; do
-          if [[ " ${known_eps[*]} " != *" $ep "* ]]; then
-            allowed="$(IFS=,; echo "${known_eps[*]}")"
-            echo "::error::Unknown EP: '$ep'. Allowed: ${allowed//,/, }"
+          if [[ ! "$ep" =~ ^[a-z0-9_]+$ ]]; then
+            echo "::error::Invalid execution provider name: '$ep'."
             exit 1
           fi
           ep_flags+=("--use_$ep")
         done
 
-        if [[ -n "$CONTAINER_USER" ]]; then container_home="/home/$CONTAINER_USER"; else container_home=/root; fi
+        container_home=/home/onnxruntimedev
         host_cache_dir="$HOME/.cache"
         host_onnx_dir="$HOME/.onnx"
 
@@ -136,8 +119,8 @@ runs:
           fi
         fi
         docker_args+=(-w /onnxruntime_src)
-        docker_args+=(-e "ALLOW_RELEASED_ONNX_OPSET_ONLY=$ALLOW_RELEASED_OPSET_ONLY")
-        docker_args+=(-e "NIGHTLY_BUILD=$NIGHTLY_BUILD_VALUE")
+        docker_args+=(-e ALLOW_RELEASED_ONNX_OPSET_ONLY=0)
+        docker_args+=(-e NIGHTLY_BUILD=1)
         docker_args+=(-e RUNNER_TEMP=/onnxruntime_src/build)
         docker_args+=(-e "CCACHE_DIR=$container_home/.cache/ccache")
         docker_args+=("$DOCKER_IMAGE" /bin/bash -c "$container_command")

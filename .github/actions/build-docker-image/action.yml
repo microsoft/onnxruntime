@@ -7,7 +7,7 @@ inputs:
     description: Path to the Dockerfile. Its directory is the build context.
     required: true
   image-name:
-    description: Image repository; the checksum tag is appended (for example ghcr.io/owner/repo/img).
+    description: GHCR image repository; the checksum tag is appended (for example ghcr.io/owner/repo/img).
     required: true
   base-image-family:
     description: Family from base-images.json; otherwise use the Dockerfile's configured default
@@ -15,19 +15,10 @@ inputs:
   build-args:
     description: Additional Docker build arguments (for example "ARG1=VAL1 ARG2=VAL2"); also part of the checksum.
     default: ''
-  push:
-    description: Push a newly built image from main, rel-* or snnn/ci when the event is not a pull request.
-    default: 'false'
 outputs:
   full-image-name:
     description: Image reference including the checksum tag
     value: ${{ steps.build.outputs.full-image-name }}
-  image-tag:
-    description: Checksum tag (sha256-<digest>)
-    value: ${{ steps.build.outputs.image-tag }}
-  cache-hit:
-    description: '"true" when an existing image with the checksum tag was pulled and the build was skipped'
-    value: ${{ steps.build.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -55,24 +46,16 @@ runs:
         DOCKERFILE: ${{ inputs.dockerfile }}
         IMAGE_NAME: ${{ inputs.image-name }}
         BUILD_ARGS: ${{ steps.resolve.outputs.build-args }}
-        PUSH: ${{ inputs.push }}
       run: |
         set -euo pipefail
 
+        if [[ "$IMAGE_NAME" != ghcr.io/* ]]; then
+          echo "::error::image-name must be a ghcr.io image: $IMAGE_NAME"
+          exit 1
+        fi
         context="$(dirname "$DOCKERFILE")"
         echo "Dockerfile path: $DOCKERFILE"
         echo "Derived context path: $context"
-
-        # Registry: first path component when it looks like a host, otherwise Docker Hub.
-        registry=docker.io
-        if [[ "$IMAGE_NAME" == */* ]]; then
-          host="${IMAGE_NAME%%/*}"
-          if [[ "$host" == *.* || "$host" == *:* ]]; then
-            registry="$host"
-            [[ "$registry" == ghcr.io ]] || echo "::warning::Detected potential push/pull target registry \"$registry\"."
-          fi
-        fi
-        echo "Push/pull target registry: $registry"
 
         logged_in_ghcr=false
         logout() {
@@ -82,14 +65,12 @@ runs:
         }
         trap logout EXIT
 
-        if [[ "$registry" == ghcr.io ]]; then
-          if [[ -z "${GITHUB_TOKEN:-}" ]]; then
-            echo "::warning::GITHUB_TOKEN needed but not found."
-          elif printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
-            logged_in_ghcr=true
-          else
-            echo "::warning::GHCR login failed."
-          fi
+        if [[ -z "${GITHUB_TOKEN:-}" ]]; then
+          echo "::warning::GITHUB_TOKEN needed but not found."
+        elif printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
+          logged_in_ghcr=true
+        else
+          echo "::warning::GHCR login failed."
         fi
 
         # KEY=VALUE pairs; values may be single- or double-quoted. Matches are passed to docker verbatim.
@@ -114,10 +95,7 @@ runs:
         image_tag="sha256-$checksum"
         full_image_name="$IMAGE_NAME:$image_tag"
         echo "Full image name: $full_image_name"
-        {
-          echo "image-tag=$image_tag"
-          echo "full-image-name=$full_image_name"
-        } >> "$GITHUB_OUTPUT"
+        echo "full-image-name=$full_image_name" >> "$GITHUB_OUTPUT"
 
         cache_hit=false
         if docker pull "$full_image_name"; then
@@ -139,16 +117,14 @@ runs:
           "${build_cmd[@]}"
           docker tag "$full_image_name" "$IMAGE_NAME:latest" || echo "::warning::Failed to apply local tag $IMAGE_NAME:latest"
         fi
-        echo "cache-hit=$cache_hit" >> "$GITHUB_OUTPUT"
 
+        # Publish newly built images only from main or release branches, never from pull requests.
         branch=""
         [[ "$GITHUB_REF" == refs/heads/* ]] && branch="${GITHUB_REF#refs/heads/}"
         allowed_branch=false
-        [[ "$branch" == main || "$branch" == rel-* || "$branch" == snnn/ci ]] && allowed_branch=true
-        echo "Push conditions: push=$PUSH cache-hit=$cache_hit event=$GITHUB_EVENT_NAME branch=$branch allowed=$allowed_branch"
-        if [[ "${PUSH,,}" == true && "$cache_hit" == false && "$GITHUB_EVENT_NAME" != pull_request && "$allowed_branch" == true ]]; then
-          if [[ "$registry" != docker.io && ! ( "$registry" == ghcr.io && "$logged_in_ghcr" == true ) ]]; then
-            echo "::warning::Not logged in to $registry; push might fail."
-          fi
+        [[ "$branch" == main || "$branch" == rel-* ]] && allowed_branch=true
+        echo "Push conditions: cache-hit=$cache_hit event=$GITHUB_EVENT_NAME branch=$branch allowed=$allowed_branch"
+        if [[ "$cache_hit" == false && "$GITHUB_EVENT_NAME" != pull_request && "$allowed_branch" == true ]]; then
+          [[ "$logged_in_ghcr" == true ]] || echo "::warning::Not logged in to ghcr.io; push might fail."
           docker push "$full_image_name"
         fi
