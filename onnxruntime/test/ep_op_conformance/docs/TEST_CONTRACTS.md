@@ -50,7 +50,7 @@ case-ai.onnx.Mul.opset14.float32_scalar/
     }
   ],
   "comparison": {"Y": {"atol": 0, "rtol": 0, "nan_equal": true}},
-  "source": {"definition": "mul.json"}
+  "source": {"definition": "ai.onnx.Mul.json"}
 }
 ```
 

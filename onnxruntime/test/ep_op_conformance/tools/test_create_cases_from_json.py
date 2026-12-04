@@ -19,6 +19,8 @@ from create_cases_from_json import (
 from onnx import numpy_helper
 
 ROOT = Path(__file__).resolve().parents[1]
+# The tests vary these checked-in definitions: two Mul cases and one Add case.
+BASIC_DEFINITIONS = (ROOT / "definitions/ai.onnx.Mul.json", ROOT / "definitions/ai.onnx.Add.json")
 
 
 class DefinitionFieldsTest(unittest.TestCase):
@@ -87,7 +89,7 @@ class GenerationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             script = ROOT / "tools/create_cases_from_json.py"
-            arguments = [sys.executable, "-B", str(script), "--definitions", str(ROOT / "definitions/basic.json")]
+            arguments = [sys.executable, "-B", str(script), "--definitions", *map(str, BASIC_DEFINITIONS)]
             generated = root / "cases"
             subprocess.run([*arguments, "--output", str(generated)], check=True, capture_output=True)
             self.assertEqual(len(list(generated.glob("*/case.json"))), 3)
@@ -107,7 +109,8 @@ class GenerationTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.definitions = self.root / "basic.json"
-        self.definitions.write_bytes((ROOT / "definitions/basic.json").read_bytes())
+        cases = [case for path in BASIC_DEFINITIONS for case in json.loads(path.read_text(encoding="utf-8"))["cases"]]
+        self.definitions.write_text(json.dumps({"cases": cases}))
         self.destination = self.root / "output" / "cases"
 
     def test_operator_domain_and_opset_preserved(self):

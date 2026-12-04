@@ -6,7 +6,8 @@ headers, or private libraries: the runner uses only ORT's public C/C++ API and l
 
 ## Build
 
-You need CMake, a C++ compiler, and Python, which some dependencies run while they build. From the kit root:
+You need CMake, a C++ compiler, and a Python interpreter, without extra packages, which ONNX's build runs to generate
+its protobuf schema. From the kit root:
 
 ```shell
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEP_OP_CONFORMANCE_BUILD_TESTS=OFF

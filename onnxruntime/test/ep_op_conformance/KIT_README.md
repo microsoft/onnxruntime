@@ -45,8 +45,9 @@ checks establish ORT provider dispatch, not the plugin's internal hardware execu
 
 The cases are generated from JSON definitions in the ORT repository and distributed, with the runner's sources, in an
 EP op conformance kit for each ORT version. Running the cases requires the native runner, the ORT runtime and provider
-libraries, the cases, and a target profile selecting the EP and its options. Python and an ORT source checkout are not
-required.
+libraries, the cases, and a target profile selecting the EP and its options. Running the cases needs neither Python nor
+an ORT source checkout; building the runner needs a Python interpreter, as described in
+[building the runner](docs/BUILDING.md).
 
 ## Quick start
 
@@ -85,11 +86,11 @@ A target profile such as `profile.json` identifies the EP your library exposes a
 ```
 
 A profile contains nothing specific to a platform or machine, so one profile can be used everywhere; the library
-itself is given to the runner with `--ep-library`. `registration_name` identifies the library registration; `ep_name`
-must match the name reported by the devices that your library exposes. `device_index` selects within the newly
-registered matching devices, defaulting to zero. `options` contains provider-specific string keys and values. Missing
-libraries, providers, or devices fail the run rather than substituting CPU. See the
-[profile contract](docs/TEST_CONTRACTS.md#target-profiles) for all fields.
+itself is given to the runner with `--ep-library`. `registration_name` is a name of your choice under which the runner
+registers the library with ORT; `ep_name` must match the name reported by the devices that your library exposes.
+`device_index` selects within the newly registered matching devices, defaulting to zero. `options` contains
+provider-specific string keys and values. Missing libraries, providers, or devices fail the run rather than
+substituting CPU. See the [profile contract](docs/TEST_CONTRACTS.md#target-profiles) for all fields.
 
 ### Run the cases
 
@@ -143,7 +144,8 @@ be used on a test host without Python or an ORT checkout. See the
 
 ## Supported cases
 
-Cases currently use dense float32 tensors and successful models in domains supported by the loaded runtime.
+Cases currently use dense float32 tensors, and models in domains supported by the loaded runtime that are expected to
+run successfully; there are no expected-failure cases.
 The runtime must provide the required operator schemas and your EP must support execution. Profiles do not currently
 configure custom-op library registration. See [supported models and tensors](docs/TEST_CONTRACTS.md#models-and-tensors)
 for the exact format limits.
