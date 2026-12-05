@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/platform/telemetry.h"
+#include "core/platform/telemetry_entry_point.h"
 #include <Windows.h>
 #include <TraceLoggingProvider.h>
 #include <mutex>
@@ -14,6 +15,13 @@
 static constexpr size_t TelemetrySampleCount = 10;
 
 namespace onnxruntime {
+
+namespace telemetry_internal {
+// Comma-separated Windows services hosted by this process (cached for the process lifetime).
+std::string GetWindowsServiceNamesForCurrentProcess();
+// Entry point of a generic host process such as python.exe (cached for the process lifetime).
+telemetry_detail::HostEntryPoint GetWindowsHostEntryPoint();
+}  // namespace telemetry_internal
 
 /**
  * derives and implments a Telemetry provider on Windows

@@ -166,6 +166,14 @@ std::string OneDsTelemetry::GetProcessName() {
   }
 }
 
+telemetry_detail::HostEntryPoint OneDsTelemetry::GetHostEntryPoint() {
+  return telemetry_internal::GetWindowsHostEntryPoint();
+}
+
+std::string OneDsTelemetry::GetServiceNames() {
+  return telemetry_internal::GetWindowsServiceNamesForCurrentProcess();
+}
+
 std::string OneDsTelemetry::GetArchitecture() {
 #if defined(_M_X64) && !defined(_M_ARM64EC)
   return "x86_64";

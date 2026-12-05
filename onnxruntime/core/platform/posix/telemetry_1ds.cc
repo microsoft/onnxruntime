@@ -8,6 +8,7 @@
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -279,6 +280,74 @@ std::string OneDsTelemetry::GetProcessName() {
     return GetFileName(first_argument);
   }
   return {};
+#else
+  return {};
+#endif
+}
+
+telemetry_detail::HostEntryPoint OneDsTelemetry::GetHostEntryPoint() {
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
+  // Mobile app identifiers already name the application.
+  return {};
+#else
+  const auto family = telemetry_detail::ClassifyHostFamily(GetProcessName());
+  if (family == telemetry_detail::HostFamily::kNone) {
+    return {};
+  }
+  telemetry_detail::HostEntryPointParser parser(family);
+#if defined(__APPLE__)
+  const int argc = *_NSGetArgc();
+  char** argv = *_NSGetArgv();
+  for (int i = 1; argv != nullptr && i < argc && !parser.Done(); ++i) {
+    const std::string_view argument =
+        telemetry_detail::TelemetryCStringView(argv[i], telemetry_detail::kMaxHostCommandLineTokenBytes);
+    const bool oversized = argument.size() > telemetry_detail::kMaxHostCommandLineTokenBytes;
+    parser.Consume(oversized ? std::string_view{} : argument, oversized);
+  }
+#elif defined(__linux__)
+  // Stream the command line: JVM class paths alone can exceed 100 KiB.
+  constexpr size_t kMaxCommandLineBytes = 1024 * 1024;
+  std::ifstream input("/proc/self/cmdline", std::ios::binary);
+  if (!input) {
+    return {};
+  }
+  telemetry_detail::NulSeparatedTokenizer tokenizer;
+  bool program_name = true;
+  const auto consume = [&](std::string_view token, bool oversized) {
+    if (program_name) {
+      program_name = false;
+      return true;
+    }
+    parser.Consume(token, oversized);
+    return !parser.Done();
+  };
+  std::array<char, 4096> buffer{};
+  size_t total_bytes = 0;
+  while (!parser.Done()) {
+    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    const auto count = input.gcount();
+    if (count <= 0) {
+      break;
+    }
+    total_bytes += static_cast<size_t>(count);
+    if (total_bytes > kMaxCommandLineBytes) {
+      return {"unknown", {}};
+    }
+    if (!tokenizer.Feed(std::string_view(buffer.data(), static_cast<size_t>(count)), consume)) {
+      break;
+    }
+  }
+  if (!parser.Done()) {
+    tokenizer.Finish(consume);
+  }
+#endif
+  return parser.Finish();
+#endif
+}
+
+std::string OneDsTelemetry::GetServiceNames() {
+#if defined(__linux__) && !defined(__ANDROID__)
+  return telemetry_detail::ParseSystemdServiceName(ReadBoundedFile("/proc/self/cgroup"));
 #else
   return {};
 #endif

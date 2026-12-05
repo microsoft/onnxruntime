@@ -4,6 +4,7 @@
 #pragma once
 
 #include "core/platform/telemetry.h"
+#include "core/platform/telemetry_entry_point.h"
 #include "core/platform/telemetry_environment.h"
 #include "core/platform/telemetry_no_throw.h"
 #include <atomic>
@@ -166,6 +167,11 @@ class OneDsTelemetry : public Telemetry {
   std::string GetDeviceClass() const;
   static telemetry_detail::HostEnvironmentInfo GetHostEnvironmentInfo();
   static std::string GetProcessName();
+  // Entry point (script/module/jar/class/assembly) when the process is a generic host; see
+  // telemetry_entry_point.h for the privacy rules.
+  static telemetry_detail::HostEntryPoint GetHostEntryPoint();
+  // OS service(s) hosting this process, if any.
+  static std::string GetServiceNames();
   static std::string GetArchitecture();
   static int64_t GetTotalMemoryMB();
 

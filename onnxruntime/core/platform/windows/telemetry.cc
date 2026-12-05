@@ -9,6 +9,7 @@
 #include <shellapi.h>
 #endif
 #include <winsvc.h>
+#include <algorithm>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -249,6 +250,54 @@ std::string GetServiceNamesForCurrentProcess() {
 }
 }  // namespace
 
+namespace telemetry_internal {
+std::string GetWindowsServiceNamesForCurrentProcess() {
+  return GetServiceNamesForCurrentProcess();
+}
+
+telemetry_detail::HostEntryPoint GetWindowsHostEntryPoint() {
+  static std::once_flag once_flag;
+  static telemetry_detail::HostEntryPoint entry_point;
+  std::call_once(once_flag, [] {
+    std::vector<wchar_t> path(MAX_PATH);
+    DWORD length = 0;
+    for (;;) {
+      length = ::GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+      if (length == 0) {
+        return;
+      }
+      if (length < path.size()) {
+        break;
+      }
+      if (path.size() >= 32768) {
+        return;
+      }
+      path.resize(std::min<size_t>(path.size() * 2, 32768));
+    }
+    std::wstring_view image(path.data(), length);
+    if (const size_t separator = image.find_last_of(L"/\\"); separator != std::wstring_view::npos) {
+      image.remove_prefix(separator + 1);
+    }
+    const auto family = telemetry_detail::ClassifyHostFamily(
+        ConvertWideStringToUtf8(telemetry_detail::TelemetryWideStringView(image)));
+    if (family == telemetry_detail::HostFamily::kNone) {
+      return;
+    }
+    LPCWSTR command_line = ::GetCommandLineW();
+    telemetry_detail::HostEntryPointParser parser(family);
+    if (command_line != nullptr) {
+      telemetry_detail::SplitWindowsCommandLine<wchar_t>(
+          std::wstring_view(command_line), [&](std::wstring_view argument, bool oversized) {
+            parser.Consume(oversized ? std::string{} : ConvertWideStringToUtf8(argument), oversized);
+            return !parser.Done();
+          });
+    }
+    entry_point = parser.Finish();
+  });
+  return entry_point;
+}
+}  // namespace telemetry_internal
+
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -381,6 +430,8 @@ void WindowsTelemetry::LogProcessInfo() const {
   isRedist = false;
 #endif
   const std::string service_names = GetServiceNamesForCurrentProcess();
+  const telemetry_detail::HostEntryPoint entry_point = telemetry_internal::GetWindowsHostEntryPoint();
+  const std::string entry_point_name = ScrubStringForTelemetry(entry_point.name);
   const std::string cpu_model = GetCpuModel();
   const uint32_t processor_count = GetProcessorCount();
   const uint64_t total_memory_mb = GetTotalMemoryMB();
@@ -400,7 +451,9 @@ void WindowsTelemetry::LogProcessInfo() const {
                     TraceLoggingBool(IsDebuggerPresent(), "isDebuggerAttached"),
                     TraceLoggingBool(isRedist, "isRedist"),
                     TraceLoggingString(strings.Utf8(ORT_CALLER_FRAMEWORK), "frameworkName"),
-                    TraceLoggingString(strings.Utf8(service_names.c_str()), "serviceNames"));
+                    TraceLoggingString(strings.Utf8(service_names.c_str()), "serviceNames"),
+                    TraceLoggingString(strings.Utf8(entry_point.kind.c_str()), "hostEntryPointKind"),
+                    TraceLoggingString(strings.Utf8(entry_point_name.c_str()), "hostEntryPoint"));
 
   process_info_logged = true;
 }

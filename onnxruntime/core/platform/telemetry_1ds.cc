@@ -487,6 +487,9 @@ void OneDsTelemetry::Initialize() {
     telemetry_internal::SuppressUnneededCommonContext(context);
     telemetry_internal::SetApplicationNameFromProcessName(
         context, ScrubStringForTelemetry(GetProcessName()));
+    const telemetry_detail::HostEntryPoint entry_point = GetHostEntryPoint();
+    telemetry_internal::SetHostIdentityContext(context, entry_point.kind, ScrubStringForTelemetry(entry_point.name),
+                                               ScrubStringForTelemetry(GetServiceNames()));
   });
   bool network_context_suppressed = false;
   if (process_info_logged_.load(std::memory_order_acquire)) {

@@ -40,6 +40,22 @@ void SetApplicationNameFromProcessName(SemanticContext& context, const std::stri
   }
 }
 
+// Identifies what a generic host (python, node, java, dotnet) runs, plus the owning OS service, on
+// every event so that per-app breakdowns of any event do not depend on joining to ProcessInfo.
+template <typename SemanticContext>
+void SetHostIdentityContext(SemanticContext& context, const std::string& entry_point_kind,
+                            const std::string& entry_point_name, const std::string& service_names) {
+  if (!entry_point_kind.empty()) {
+    context.SetCommonField("hostEntryPointKind", telemetry_detail::BoundedTelemetryString(entry_point_kind));
+    if (!entry_point_name.empty()) {
+      context.SetCommonField("hostEntryPoint", telemetry_detail::BoundedTelemetryString(entry_point_name));
+    }
+  }
+  if (!service_names.empty()) {
+    context.SetCommonField("serviceNames", telemetry_detail::BoundedTelemetryString(service_names));
+  }
+}
+
 template <typename SemanticContext>
 void SuppressNetworkContext(SemanticContext& context) {
   for (const char* field : kProcessInfoOnlyNetworkContextFields) {

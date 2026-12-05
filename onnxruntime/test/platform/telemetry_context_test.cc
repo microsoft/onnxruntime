@@ -50,6 +50,22 @@ TEST(TelemetryContextTest, SetsBoundedApplicationNameOrPreservesSdkFallback) {
   }
 }
 
+TEST(TelemetryContextTest, SetsHostIdentityOnlyWhenKnown) {
+  RecordingSemanticContext empty;
+  telemetry_internal::SetHostIdentityContext(empty, "", "ignored", "");
+  EXPECT_TRUE(empty.Fields().empty());
+
+  RecordingSemanticContext unnamed;
+  telemetry_internal::SetHostIdentityContext(unnamed, "inline", "", "");
+  EXPECT_EQ(unnamed.Fields(), (std::map<std::string, std::string>{{"hostEntryPointKind", "inline"}}));
+
+  RecordingSemanticContext named;
+  telemetry_internal::SetHostIdentityContext(named, "module", "uvicorn", "scoring");
+  EXPECT_EQ(named.Fields(), (std::map<std::string, std::string>{{"hostEntryPoint", "uvicorn"},
+                                                                {"hostEntryPointKind", "module"},
+                                                                {"serviceNames", "scoring"}}));
+}
+
 TEST(TelemetryContextTest, SuppressesNetworkContextAfterProcessInfo) {
   RecordingSemanticContext context;
   telemetry_internal::SuppressNetworkContext(context);
