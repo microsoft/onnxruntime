@@ -26,18 +26,40 @@ inline bool ProductExceedsInt32Max(std::initializer_list<int64_t> factors) {
   return false;
 }
 
+inline Status ValidateAttributes(const SparseAttentionParameters& parameters) {
+  const int num_heads = parameters.num_heads;
+  const int kv_num_heads = parameters.kv_num_heads;
+
+  if (!(num_heads > 0 && kv_num_heads > 0 && num_heads % kv_num_heads == 0)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "num_heads must be positive and divisible by positive kv_num_heads");
+  }
+  if (static_cast<int64_t>(num_heads) + 2 * static_cast<int64_t>(kv_num_heads) >
+      std::numeric_limits<int>::max()) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "num_heads + 2 * kv_num_heads must fit in int32");
+  }
+  if (parameters.sparse_block_size != 16 && parameters.sparse_block_size != 32 &&
+      parameters.sparse_block_size != 64 && parameters.sparse_block_size != 128) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "sparse_block_size must be 16, 32, 64, or 128");
+  }
+
+  return Status::OK();
+}
+
 inline Status CheckInputs(void* params,
-                   const Tensor* query,
-                   const Tensor* key,
-                   const Tensor* value,
-                   const Tensor* past_key,
-                   const Tensor* past_value,
-                   const Tensor* cos_cache,
-                   const Tensor* sin_cache,
-                   const Tensor* block_row_indices,
-                   const Tensor* block_col_indices,
-                   const Tensor* total_key_lengths,
-                   const Tensor* total_seq_len) {
+                          const Tensor* query,
+                          const Tensor* key,
+                          const Tensor* value,
+                          const Tensor* past_key,
+                          const Tensor* past_value,
+                          const Tensor* cos_cache,
+                          const Tensor* sin_cache,
+                          const Tensor* block_row_indices,
+                          const Tensor* block_col_indices,
+                          const Tensor* total_key_lengths,
+                          const Tensor* total_seq_len) {
   // No packing for q/k/v:
   //   query                (batch_size, sequence_length, num_heads * head_size)
   //   key                  (batch_size, kv_sequence_length, kv_num_heads * head_size)
@@ -64,20 +86,7 @@ inline Status CheckInputs(void* params,
   const int kv_num_heads = parameters->kv_num_heads;
   const bool do_rotary = parameters->do_rotary;
 
-  if (!(num_heads > 0 && kv_num_heads > 0 && num_heads % kv_num_heads == 0)) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           "num_heads must be positive and divisible by positive kv_num_heads");
-  }
-  if (static_cast<int64_t>(num_heads) + 2 * static_cast<int64_t>(kv_num_heads) >
-      std::numeric_limits<int>::max()) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           "num_heads + 2 * kv_num_heads must fit in int32");
-  }
-  if (parameters->sparse_block_size != 16 && parameters->sparse_block_size != 32 &&
-      parameters->sparse_block_size != 64 && parameters->sparse_block_size != 128) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           "sparse_block_size must be 16, 32, 64, or 128");
-  }
+  ORT_RETURN_IF_ERROR(ValidateAttributes(*parameters));
 
   constexpr bool is_past_bsnh = false;
   const bool is_packed_qkv = key == nullptr;

@@ -516,9 +516,7 @@ TEST(SparseAttentionTest, CheckInputsReturnsInvalidArgumentForInvalidAttributes)
     params.num_heads = num_heads;
     params.kv_num_heads = kv_num_heads;
     params.sparse_block_size = sparse_block_size;
-    const Status status = contrib::sparse_attention_helper::CheckInputs(
-        &params, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, nullptr, nullptr, nullptr);
+    const Status status = contrib::sparse_attention_helper::ValidateAttributes(params);
     EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT) << status.ToString();
     EXPECT_NE(status.ErrorMessage().find(expected_error), std::string::npos) << status.ErrorMessage();
   };
