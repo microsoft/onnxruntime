@@ -3,11 +3,8 @@
 
 // Public header of the EP op conformance library: EP profiles.
 //
-// A profile is a JSON file that names the EP to test and how to select it, along with the cases to skip on it. It
-// contains nothing specific to a platform or machine: hosts supply file locations, such as a plugin EP's library. See
-// onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md in the ONNX Runtime repository for the format. Hosts
-// decide which profiles they support; for example, the standalone runner accepts only plugin EPs, and
-// onnxruntime_provider_test accepts only built-in EPs.
+// An EP profile specifies how to test a given EP. See docs/TEST_CONTRACTS.md in the EP op conformance directory for
+// the format.
 
 #pragma once
 

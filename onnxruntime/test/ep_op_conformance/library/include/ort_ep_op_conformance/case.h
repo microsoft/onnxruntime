@@ -1,11 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Public header of the EP op conformance library: the case model and case loading.
+// Public header of the EP op conformance library: cases.
 //
-// A case is a generated directory containing case.json, an ONNX model, and one or more datasets of input and expected
-// output tensors. See onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md in the ONNX Runtime repository for the
-// on-disk format.
+// A case is a directory containing test case data. See docs/TEST_CONTRACTS.md in the EP op conformance directory for
+// the format.
 
 #pragma once
 
