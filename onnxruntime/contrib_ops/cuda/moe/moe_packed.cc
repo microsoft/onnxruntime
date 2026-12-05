@@ -44,8 +44,8 @@
 #include "contrib_ops/cuda/llm/speculative_fold.h"
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
 #include "contrib_ops/cuda/moe/moe_packed_cpu.h"
-#include "contrib_ops/cuda/moe/moe_packed_exl3.h"
-#include "contrib_ops/cuda/moe/moe_packed_exl3_cpu.h"
+#include "contrib_ops/cuda/moe/moe_packed_trellis.h"
+#include "contrib_ops/cuda/moe/moe_packed_trellis_cpu.h"
 
 #if ORT_MOE_PACKED_CPU_X86_64
 #include <immintrin.h>
@@ -5761,7 +5761,7 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
     return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
   };
 
-  if (gguf_quant::IsExl3Type(gate_type)) {
+  if (gguf_quant::IsTrellisType(gate_type)) {
     const int64_t fc1_us = RunColdDecodeExl3(groups, num_groups, group_route_base, nrows);
     const auto t_end = std::chrono::steady_clock::now();
     const int64_t prep_us = elapsed_us(t0, t_prep);
@@ -6287,7 +6287,7 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
 // Outputs do not depend on the thread count or on which worker runs which item.
 int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* groups, int num_groups,
                                                  const int* group_route_base, int nrows) {
-  namespace exl3 = moe_packed_exl3_cpu;
+  namespace trellis = moe_packed_trellis_cpu;
   constexpr int kRows = kMoEPackedMaxDecodeRows;
   const auto t_start = std::chrono::steady_clock::now();
   if (num_groups <= 0) return 0;
@@ -6358,8 +6358,8 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
       }
       xs[r] = dst;
     }
-    exl3::RotateRows(xs, R, ColdDownPtr(groups[g].expert), down_type, inter_size, hidden_size,
-                     rot_down + static_cast<size_t>(group_route_base[g]) * inter_size);
+    trellis::RotateRows(xs, R, ColdDownPtr(groups[g].expert), down_type, inter_size, hidden_size,
+                        rot_down + static_cast<size_t>(group_route_base[g]) * inter_size);
     const int slot = publish_next.v.fetch_add(1, std::memory_order_relaxed);
     ready_group[slot] = g;
     ready_flag[slot].store(1, std::memory_order_release);
@@ -6379,8 +6379,9 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
       for (int r = 0; r < R; ++r) {
         xs[r] = x_f32_buf.data() + static_cast<size_t>(groups[g].token_rows[r]) * kMoEPackedMaxHiddenSize;
       }
-      exl3::RotateRows(xs, R, is_up ? ColdUpPtr(exp) : ColdGatePtr(exp), is_up ? up_type : gate_type, hidden_size,
-                       inter_size, (is_up ? rot_up : rot_gate) + static_cast<size_t>(group_route_base[g]) * hidden_size);
+      trellis::RotateRows(xs, R, is_up ? ColdUpPtr(exp) : ColdGatePtr(exp), is_up ? up_type : gate_type, hidden_size,
+                          inter_size,
+                          (is_up ? rot_up : rot_gate) + static_cast<size_t>(group_route_base[g]) * hidden_size);
       state[g].rotated[k].store(1, std::memory_order_release);
       return;
     }
@@ -6388,9 +6389,9 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
     const int ob = (k - 2) >> 1;
     while (state[g].rotated[is_up ? 1 : 0].load(std::memory_order_acquire) == 0) spin();
     float y[kRows * 128];
-    exl3::MatBlock(is_up ? ColdUpPtr(exp) : ColdGatePtr(exp), is_up ? up_type : gate_type, hidden_size, inter_size, ob,
-                   (is_up ? rot_up : rot_gate) + static_cast<size_t>(group_route_base[g]) * hidden_size, R, y,
-                   exl3_cpu_int8);
+    trellis::MatBlock(is_up ? ColdUpPtr(exp) : ColdGatePtr(exp), is_up ? up_type : gate_type, hidden_size, inter_size,
+                      ob, (is_up ? rot_up : rot_gate) + static_cast<size_t>(group_route_base[g]) * hidden_size, R, y,
+                      exl3_cpu_int8);
     const float gu_sc = host_gate_up_scales.empty() ? 1.0f : host_gate_up_scales[static_cast<size_t>(exp)];
     float* out = is_up ? up_y : gate_y;
     for (int r = 0; r < R; ++r) {
@@ -6424,8 +6425,8 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
     const int exp = groups[g].expert;
     const int R = groups[g].count;
     float y[kRows * 128];
-    exl3::MatBlock(ColdDownPtr(exp), down_type, inter_size, hidden_size, ob,
-                   rot_down + static_cast<size_t>(group_route_base[g]) * inter_size, R, y, exl3_cpu_int8);
+    trellis::MatBlock(ColdDownPtr(exp), down_type, inter_size, hidden_size, ob,
+                      rot_down + static_cast<size_t>(group_route_base[g]) * inter_size, R, y, exl3_cpu_int8);
     const float dn_sc = host_down_scales.empty() ? 1.0f : host_down_scales[static_cast<size_t>(exp)];
     for (int r = 0; r < R; ++r) {
       float* dst = down_out + static_cast<size_t>(group_route_base[g] + r) * hidden_size + ob * 128;
@@ -6979,7 +6980,7 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
     return (gguf_quant::IsGgmlTypeSupported(gt) && gt != gguf_quant::kGgmlTypePTQ1_0) ||
            gt == gguf_quant::kGgmlTypeNVFP4
 #if defined(USE_TRELLIS)
-           || gguf_quant::IsExl3MoEType(gt)
+           || gguf_quant::IsTrellisMoEType(gt)
 #endif
         ;
   };
@@ -6987,19 +6988,31 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
   ORT_ENFORCE(activation_type_ == "relu2" || is_type_ok(up_type_),
               "MoEPacked: unsupported up_type=", up_type_);
   ORT_ENFORCE(is_type_ok(down_type_), "MoEPacked: unsupported down_type=", down_type_);
-  ORT_ENFORCE(gguf_quant::IsExl3Type(gate_type_) == gguf_quant::IsExl3Type(down_type_) &&
-                  (activation_type_ == "relu2" || !gguf_quant::IsExl3Type(up_type_) ||
-                   gguf_quant::IsExl3Type(gate_type_)) &&
-                  (!gguf_quant::IsExl3Type(gate_type_) || (activation_type_ != "relu2" && up_type_ == gate_type_)),
-              "MoEPacked EXL3 experts require EXL3 gate, up and down weights, the same gate and up type, and swiglu "
-              "or situ");
-  ORT_ENFORCE(!gguf_quant::IsExl3Type(gate_type_) || GetDeviceProp().major >= 8,
-              "MoEPacked EXL3 experts require compute capability 8.0 or higher");
-  if (gguf_quant::IsExl3Type(gate_type_)) {
+  const bool gate_exl3 = gguf_quant::IsExl3Type(gate_type_);
+  const bool gate_cptc = gguf_quant::IsCptcType(gate_type_);
+  const bool gate_trellis = gate_exl3 || gate_cptc;
+  const char* trellis_label = (gate_cptc || gguf_quant::IsCptcType(down_type_) ||
+                               (activation_type_ != "relu2" && gguf_quant::IsCptcType(up_type_)))
+                                  ? "CPTC"
+                                  : "EXL3";
+  ORT_ENFORCE(gate_exl3 == gguf_quant::IsExl3Type(down_type_) &&
+                  gate_cptc == gguf_quant::IsCptcType(down_type_) &&
+                  (activation_type_ == "relu2" || !gguf_quant::IsTrellisType(up_type_) || gate_trellis) &&
+                  (!gate_trellis || (activation_type_ != "relu2" && up_type_ == gate_type_)),
+              "MoEPacked ", trellis_label,
+              " experts require matching gate, up and down weights, the same gate and up type, and swiglu or situ");
+  ORT_ENFORCE(!gate_trellis || GetDeviceProp().major >= 8,
+              "MoEPacked EXL3/CPTC experts require compute capability 8.0 or higher");
+  if (gate_exl3) {
     bool exl3_kernels_supported = false;
     ORT_THROW_IF_ERROR(GetMoEPackedExl3KernelSupport(GetDeviceId(), exl3_kernels_supported));
     ORT_ENFORCE(exl3_kernels_supported,
                 "MoEPacked EXL3 experts require kernels compiled for compute capability 8.0 or higher");
+  } else if (gate_cptc) {
+    bool cptc_kernels_supported = false;
+    ORT_THROW_IF_ERROR(GetMoEPackedCptcKernelSupport(GetDeviceId(), cptc_kernels_supported));
+    ORT_ENFORCE(cptc_kernels_supported,
+                "MoEPacked CPTC experts require kernels compiled for compute capability 8.0 or higher");
   }
   ORT_ENFORCE(activation_type_ != "relu2" ||
                   (gate_type_ == gguf_quant::kGgmlTypeIQ2_XXS && down_type_ == gguf_quant::kGgmlTypeIQ2_XXS),
@@ -8073,20 +8086,20 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
                         (hidden_size % 32) == 0 && (inter_size % 32) == 0,
                     "MoEPacked requires hidden_size and inter_size to be multiples of 32");
 
-  const bool is_exl3 = gguf_quant::IsExl3Type(gate_type_);
+  const bool is_exl3 = gguf_quant::IsTrellisType(gate_type_);
   ORT_RETURN_IF_NOT(!is_exl3 || (up_w != nullptr && (hidden_size % 128) == 0 && (inter_size % 128) == 0 &&
                                  hidden_size <= kMoEPackedMaxHiddenSize && inter_size <= kMoEPackedMaxHiddenSize),
                     "MoEPacked EXL3 experts require separate gate and up weights and hidden_size and inter_size that "
                     "are multiples of 128 up to ",
                     kMoEPackedMaxHiddenSize);
   const int64_t exp_gate_rb =
-      is_exl3 ? moe_packed_exl3_cpu::SlabRowBytes(static_cast<int>(gate_type_), hidden_size, inter_size)
+      is_exl3 ? moe_packed_trellis_cpu::SlabRowBytes(static_cast<int>(gate_type_), hidden_size, inter_size)
               : gguf_quant::GgmlRowBytes(static_cast<int>(gate_type_), hidden_size);
   const int64_t exp_up_rb =
-      is_exl3 ? moe_packed_exl3_cpu::SlabRowBytes(static_cast<int>(up_type_), hidden_size, inter_size)
+      is_exl3 ? moe_packed_trellis_cpu::SlabRowBytes(static_cast<int>(up_type_), hidden_size, inter_size)
               : (relu_squared ? exp_gate_rb : gguf_quant::GgmlRowBytes(static_cast<int>(up_type_), hidden_size));
   const int64_t exp_down_rb =
-      is_exl3 ? moe_packed_exl3_cpu::SlabRowBytes(static_cast<int>(down_type_), inter_size, hidden_size)
+      is_exl3 ? moe_packed_trellis_cpu::SlabRowBytes(static_cast<int>(down_type_), inter_size, hidden_size)
               : gguf_quant::GgmlRowBytes(static_cast<int>(down_type_), inter_size);
   ORT_RETURN_IF_NOT(exp_gate_rb > 0 && exp_up_rb > 0 && exp_down_rb > 0 &&
                         gw_shape[2] == exp_gate_rb && (!up_w || up_w->Shape()[2] == exp_up_rb) &&

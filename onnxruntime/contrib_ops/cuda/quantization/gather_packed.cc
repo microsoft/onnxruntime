@@ -55,7 +55,7 @@ GatherPacked<T2, Tind>::GatherPacked(const OpKernelInfo& info) : CudaKernel(info
   ORT_ENFORCE(k_ <= kGatherPackedMaxK, "GatherPacked requires K <= ", kGatherPackedMaxK);
   ORT_ENFORCE(info.GetAttr<int64_t>("packed_type", &ggml_type_).IsOK(), "GatherPacked requires packed_type");
 #ifdef USE_TRELLIS
-  is_trellis_ = gguf_quant::IsTrellisType(ggml_type_);
+  is_trellis_ = gguf_quant::IsExl3Type(ggml_type_);
   ORT_ENFORCE(gguf_quant::IsGgmlTypeSupported(ggml_type_) || is_trellis_,
               "GatherPacked: unsupported packed_type=", ggml_type_);
 #else

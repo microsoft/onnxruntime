@@ -10,7 +10,7 @@
 #include <limits>
 #include <type_traits>
 
-#include "contrib_ops/cuda/quantization/exl3/exl3_kernels.h"
+#include "contrib_ops/cuda/quantization/trellis/trellis_kernels.h"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime {
@@ -28,12 +28,12 @@ inline char* AlignPtr256(void* p) {
   return reinterpret_cast<char*>((addr + uintptr_t{255}) & ~uintptr_t{255});
 }
 
-exl3::DeviceInfo MakeDeviceInfo(int sm_count, int sm_arch) {
-  return exl3::DeviceInfo{sm_count > 0 ? sm_count : 1, sm_arch >= 80 ? sm_arch : 80};
+trellis::DeviceInfo MakeDeviceInfo(int sm_count, int sm_arch) {
+  return trellis::DeviceInfo{sm_count > 0 ? sm_count : 1, sm_arch >= 80 ? sm_arch : 80};
 }
 
-exl3::MatrixView MakeMatrixView(const MatMulPackedTrellisParams& p) {
-  exl3::MatrixView view{};
+trellis::MatrixView MakeMatrixView(const MatMulPackedTrellisParams& p) {
+  trellis::MatrixView view{};
   view.codes = p.codes;
   view.pre = p.pre;
   view.post = p.post;
@@ -42,11 +42,12 @@ exl3::MatrixView MakeMatrixView(const MatMulPackedTrellisParams& p) {
   view.n = p.n;
   view.had_in = p.had_in;
   view.had_out = p.had_out;
+  view.codebook = p.is_cptc ? trellis::CodebookKind::kCptcInt8 : trellis::CodebookKind::kExl3Mul1;
   return view;
 }
 
-exl3::MatrixView MakeGroupMemberView(const MatMulPackedGroupMember& m, int k) {
-  exl3::MatrixView view{};
+trellis::MatrixView MakeGroupMemberView(const MatMulPackedGroupMember& m, int k) {
+  trellis::MatrixView view{};
   view.codes = m.codes;
   view.pre = m.pre;
   view.post = m.post;
@@ -55,31 +56,39 @@ exl3::MatrixView MakeGroupMemberView(const MatMulPackedGroupMember& m, int k) {
   view.n = m.n;
   view.had_in = m.had_in;
   view.had_out = m.had_out;
+  view.codebook = m.is_cptc ? trellis::CodebookKind::kCptcInt8 : trellis::CodebookKind::kExl3Mul1;
   return view;
 }
 
 size_t ComputeChunkWorkspaceBytes(const MatMulPackedTrellisParams& p, int rows) {
   if (rows <= 0) return 0;
-  const exl3::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
-  const size_t raw = (rows <= exl3::kMaxGemvRows) ? exl3::GetGemvWorkspaceBytes(p.k, p.n, rows)
-                                                  : exl3::GetGemmWorkspaceBytes(dev, p.k, p.n, rows);
+  const trellis::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
+  size_t raw = 0;
+  if (rows <= trellis::kMaxGemvRows) {
+    raw = trellis::GetGemvWorkspaceBytes(p.k, p.n, rows);
+  } else if (p.is_cptc) {
+    raw = trellis::GetCptcGemmWorkspaceBytes(dev, p.k, p.n, rows);
+  } else {
+    raw = trellis::GetGemmWorkspaceBytes(dev, p.k, p.n, rows);
+  }
   return raw > 0 ? (AlignUp256(raw) + size_t{256}) : size_t{0};
 }
 
 size_t ComputeGroupChunkWorkspaceBytes(const MatMulPackedGroupParams& p, int rows) {
   if (rows <= 0 || p.count <= 0) return 0;
-  const exl3::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
-  if (rows <= exl3::kMaxGemvRows) {
-    exl3::MatrixView views[kMaxTrellisGroupMembers]{};
+  const trellis::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
+  if (rows <= trellis::kMaxGemvRows) {
+    trellis::MatrixView views[kMaxTrellisGroupMembers]{};
     for (int i = 0; i < p.count; ++i) {
       views[i] = MakeGroupMemberView(p.members[i], p.k);
     }
-    const size_t raw = exl3::GetGemvGroupWorkspaceBytes(p.count, views, rows);
+    const size_t raw = trellis::GetGemvGroupWorkspaceBytes(p.count, views, rows);
     return raw > 0 ? (AlignUp256(raw) + size_t{256}) : size_t{0};
   }
   size_t max_bytes = 0;
   for (int i = 0; i < p.count; ++i) {
-    const size_t raw = exl3::GetGemmWorkspaceBytes(dev, p.k, p.members[i].n, rows);
+    const size_t raw = p.members[i].is_cptc ? trellis::GetCptcGemmWorkspaceBytes(dev, p.k, p.members[i].n, rows)
+                                            : trellis::GetGemmWorkspaceBytes(dev, p.k, p.members[i].n, rows);
     if (raw == 0) return 0;
     max_bytes = std::max(max_bytes, raw);
   }
@@ -103,27 +112,30 @@ Status DispatchMatMulPackedExl3(
   char* ws_aligned = AlignPtr256(scratch_w);
   const size_t ws_usable = scratch_bytes - static_cast<size_t>(ws_aligned - static_cast<char*>(scratch_w));
 
-  const exl3::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
-  const exl3::MatrixView mat = MakeMatrixView(p);
-  constexpr exl3::ElementType kInType =
-      std::is_same_v<CudaT, __nv_bfloat16> ? exl3::ElementType::kBFloat16 : exl3::ElementType::kFloat16;
-  constexpr exl3::ElementType kOutType =
+  const trellis::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
+  const trellis::MatrixView mat = MakeMatrixView(p);
+  constexpr trellis::ElementType kInType =
+      std::is_same_v<CudaT, __nv_bfloat16> ? trellis::ElementType::kBFloat16 : trellis::ElementType::kFloat16;
+  constexpr trellis::ElementType kOutType =
       std::is_same_v<OutT, float>
-          ? exl3::ElementType::kFloat32
-          : (std::is_same_v<OutT, __nv_bfloat16> ? exl3::ElementType::kBFloat16 : exl3::ElementType::kFloat16);
-  const exl3::EpilogueParams epilogue{p.activation_type, p.softcap, kInType};
+          ? trellis::ElementType::kFloat32
+          : (std::is_same_v<OutT, __nv_bfloat16> ? trellis::ElementType::kBFloat16 : trellis::ElementType::kFloat16);
+  const trellis::EpilogueParams epilogue{p.activation_type, p.softcap, kInType};
 
   constexpr int64_t kMaxChunkRows = 65535;
   for (int64_t m0 = 0; m0 < m; m0 += kMaxChunkRows) {
     const int chunk = static_cast<int>(std::min<int64_t>(kMaxChunkRows, m - m0));
     const CudaT* a_chunk = a + m0 * static_cast<int64_t>(p.k);
     OutT* y_chunk = y + m0 * static_cast<int64_t>(p.n);
-    if (chunk <= exl3::kMaxGemvRows) {
-      ORT_RETURN_IF_ERROR(exl3::LaunchGemv(stream, dev, mat, a_chunk, kInType, p.k, chunk, y_chunk, kOutType, p.n,
-                                           epilogue, ws_aligned, ws_usable));
+    if (chunk <= trellis::kMaxGemvRows) {
+      ORT_RETURN_IF_ERROR(trellis::LaunchGemv(stream, dev, mat, a_chunk, kInType, p.k, chunk, y_chunk, kOutType, p.n,
+                                              epilogue, ws_aligned, ws_usable));
+    } else if (p.is_cptc) {
+      ORT_RETURN_IF_ERROR(trellis::LaunchCptcGemm(stream, dev, mat, a_chunk, kInType, p.k, chunk, y_chunk, kOutType, p.n,
+                                                  epilogue, ws_aligned, ws_usable));
     } else {
-      ORT_RETURN_IF_ERROR(exl3::LaunchGemm(stream, dev, mat, a_chunk, kInType, p.k, chunk, y_chunk, kOutType, p.n,
-                                           epilogue, ws_aligned, ws_usable));
+      ORT_RETURN_IF_ERROR(trellis::LaunchGemm(stream, dev, mat, a_chunk, kInType, p.k, chunk, y_chunk, kOutType, p.n,
+                                              epilogue, ws_aligned, ws_usable));
     }
   }
   return Status::OK();
@@ -146,15 +158,16 @@ Status DispatchMatMulPackedExl3Group(
   char* ws_aligned = AlignPtr256(scratch_w);
   const size_t ws_usable = scratch_bytes - static_cast<size_t>(ws_aligned - static_cast<char*>(scratch_w));
 
-  const exl3::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
-  constexpr exl3::ElementType kType =
-      std::is_same_v<CudaT, __nv_bfloat16> ? exl3::ElementType::kBFloat16 : exl3::ElementType::kFloat16;
-  const exl3::EpilogueParams epilogue{0, 0.0f, kType};
+  const trellis::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
+  constexpr trellis::ElementType kType =
+      std::is_same_v<CudaT, __nv_bfloat16> ? trellis::ElementType::kBFloat16 : trellis::ElementType::kFloat16;
 
-  exl3::MatrixView views[kMaxTrellisGroupMembers]{};
+  trellis::MatrixView views[kMaxTrellisGroupMembers]{};
+  trellis::EpilogueParams epilogues[kMaxTrellisGroupMembers]{};
   int64_t out_strides[kMaxTrellisGroupMembers]{};
   for (int i = 0; i < p.count; ++i) {
     views[i] = MakeGroupMemberView(p.members[i], p.k);
+    epilogues[i] = trellis::EpilogueParams{p.members[i].activation_type, 0.0f, kType};
     out_strides[i] = p.members[i].out_stride;
   }
 
@@ -170,13 +183,18 @@ Status DispatchMatMulPackedExl3Group(
       outs[i] = out_base + m0 * static_cast<int64_t>(gm.out_stride) + gm.col_offset;
     }
 
-    if (chunk <= exl3::kMaxGemvRows) {
-      ORT_RETURN_IF_ERROR(exl3::LaunchGemvGroup(stream, dev, p.count, views, a_chunk, kType, p.k, chunk, outs, kType,
-                                                out_strides, ws_aligned, ws_usable));
+    if (chunk <= trellis::kMaxGemvRows) {
+      ORT_RETURN_IF_ERROR(trellis::LaunchGemvGroup(stream, dev, p.count, views, a_chunk, kType, p.k, chunk, outs, kType,
+                                                   out_strides, ws_aligned, ws_usable, epilogues));
     } else {
       for (int i = 0; i < p.count; ++i) {
-        ORT_RETURN_IF_ERROR(exl3::LaunchGemm(stream, dev, views[i], a_chunk, kType, p.k, chunk, outs[i], kType,
-                                             out_strides[i], epilogue, ws_aligned, ws_usable));
+        if (p.members[i].is_cptc) {
+          ORT_RETURN_IF_ERROR(trellis::LaunchCptcGemm(stream, dev, views[i], a_chunk, kType, p.k, chunk, outs[i], kType,
+                                                      out_strides[i], epilogues[i], ws_aligned, ws_usable));
+        } else {
+          ORT_RETURN_IF_ERROR(trellis::LaunchGemm(stream, dev, views[i], a_chunk, kType, p.k, chunk, outs[i], kType,
+                                                  out_strides[i], epilogues[i], ws_aligned, ws_usable));
+        }
       }
     }
   }
@@ -186,7 +204,7 @@ Status DispatchMatMulPackedExl3Group(
 }  // namespace
 
 Status GetMatMulPackedTrellisKernelSupport(int device_id, bool& supported) {
-  return exl3::CheckKernelPtxSupport(device_id, supported);
+  return trellis::CheckKernelPtxSupport(device_id, supported);
 }
 
 Status GetMatMulPackedTrellisWorkspaceBytes(const MatMulPackedTrellisParams& params, int64_t m,

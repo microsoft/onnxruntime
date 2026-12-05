@@ -27,7 +27,7 @@ class GatherPacked final : public OpKernel {
     ORT_ENFORCE(info.GetAttr<int64_t>("K", &k_).IsOK() && k_ > 0, "GatherPacked requires K > 0");
     ORT_ENFORCE(info.GetAttr<int64_t>("packed_type", &ggml_type_).IsOK(), "GatherPacked requires packed_type");
 #ifdef USE_TRELLIS
-    is_trellis_ = gguf_quant::IsTrellisType(ggml_type_);
+    is_trellis_ = gguf_quant::IsExl3Type(ggml_type_);
     ORT_ENFORCE(gguf_quant::IsGgmlTypeSupported(ggml_type_) || is_trellis_,
                 "GatherPacked: unsupported packed_type=", ggml_type_);
 #else

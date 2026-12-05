@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 //
-// AVX2 + FMA + F16C body of the EXL3 cold-expert MatBlock (see moe_packed_exl3_cpu.cc). Callers dispatch here only
-// after a runtime CPU check; the instruction set is enabled per function (GCC/Clang) or for this file (/arch:AVX2 on
-// MSVC), and the file includes no shared inline code.
+// AVX2 + FMA + F16C body of the shared trellis helpers and EXL3 cold-expert MatBlock (see moe_packed_trellis_cpu.cc).
+// Callers dispatch here only after a runtime CPU check; the instruction set is enabled per function (GCC/Clang) or for
+// this file (/arch:AVX2 on MSVC), and the file includes no shared inline code.
 
-#include "contrib_ops/cuda/moe/moe_packed_exl3_cpu.h"
+#include "contrib_ops/cuda/moe/moe_packed_trellis_cpu.h"
 
 #if (defined(_M_AMD64) && !defined(_M_ARM64EC)) || defined(__x86_64__)
 
@@ -28,7 +28,7 @@
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
-namespace moe_packed_exl3_cpu {
+namespace moe_packed_trellis_cpu {
 
 namespace {
 
@@ -203,7 +203,7 @@ float QuantizeBlock128Avx2(const float* x, int8_t* q, int* isum) {
   return amax;
 }
 
-}  // namespace moe_packed_exl3_cpu
+}  // namespace moe_packed_trellis_cpu
 }  // namespace cuda
 }  // namespace contrib
 }  // namespace onnxruntime
@@ -228,7 +228,7 @@ float QuantizeBlock128Avx2(const float* x, int8_t* q, int* isum) {
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
-namespace moe_packed_exl3_cpu {
+namespace moe_packed_trellis_cpu {
 
 // The states and accumulator lanes are those of TrellisBlockAvx2. vpdpbusd adds the 4 unsigned bytes of each state
 // product times the input, replicated into the 4 signed bytes of its lane. The int32 sums of one 128-input block stay
@@ -305,7 +305,7 @@ MOE_PACKED_EXL3_VNNI_TARGET void TrellisBlockAvxVnni(const uint8_t* codes, const
   }
 }
 
-}  // namespace moe_packed_exl3_cpu
+}  // namespace moe_packed_trellis_cpu
 }  // namespace cuda
 }  // namespace contrib
 }  // namespace onnxruntime

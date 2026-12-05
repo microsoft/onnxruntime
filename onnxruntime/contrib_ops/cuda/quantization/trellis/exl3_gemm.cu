@@ -15,8 +15,8 @@
 //   3. Epilogue (in-CTA for splits == 1, or ReduceGemmSplitsKernel for splits > 1): applies optional
 //      128-point output Hadamard, row scale, post-scale, fused activation, and typed store.
 
-#include "contrib_ops/cuda/quantization/exl3/exl3_codebook.cuh"
-#include "contrib_ops/cuda/quantization/exl3/exl3_kernels.h"
+#include "contrib_ops/cuda/quantization/trellis/exl3_codebook.cuh"
+#include "contrib_ops/cuda/quantization/trellis/trellis_kernels.h"
 
 #include <algorithm>
 #include <atomic>
@@ -29,7 +29,7 @@
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
-namespace exl3 {
+namespace trellis {
 
 namespace {
 
@@ -752,21 +752,21 @@ Status LaunchGemm(cudaStream_t stream,
                   void* workspace,
                   size_t workspace_bytes) {
   ORT_RETURN_IF_NOT(mat.codes != nullptr && (reinterpret_cast<uintptr_t>(mat.codes) & 15u) == 0,
-                    "exl3::LaunchGemm: codes must be non-null and 16-byte aligned");
-  ORT_RETURN_IF_NOT(mat.rate_code >= 1 && mat.rate_code <= 10, "exl3::LaunchGemm: unsupported rate ", mat.rate_code);
+                    "trellis::LaunchGemm: codes must be non-null and 16-byte aligned");
+  ORT_RETURN_IF_NOT(mat.rate_code >= 1 && mat.rate_code <= 10, "trellis::LaunchGemm: unsupported rate ", mat.rate_code);
   ORT_RETURN_IF_NOT(mat.k > 0 && (mat.k % 128) == 0 && mat.n > 0 && (mat.n % 16) == 0,
-                    "exl3::LaunchGemm: invalid K or N");
-  ORT_RETURN_IF_NOT(!mat.had_out || (mat.n % 128) == 0, "exl3::LaunchGemm: output Hadamard requires N % 128 == 0");
+                    "trellis::LaunchGemm: invalid K or N");
+  ORT_RETURN_IF_NOT(!mat.had_out || (mat.n % 128) == 0, "trellis::LaunchGemm: output Hadamard requires N % 128 == 0");
   ORT_RETURN_IF_NOT(rows >= 1 && x != nullptr && out != nullptr && x_stride >= mat.k && out_stride >= mat.n,
-                    "exl3::LaunchGemm: invalid rows, pointers, or strides");
-  ORT_RETURN_IF_NOT(dev.sm_arch >= 80, "exl3::LaunchGemm: requires SM80 or newer");
+                    "trellis::LaunchGemm: invalid rows, pointers, or strides");
+  ORT_RETURN_IF_NOT(dev.sm_arch >= 80, "trellis::LaunchGemm: requires SM80 or newer");
   ORT_RETURN_IF_NOT((mat.n / 16 + kWarpsPerBlock - 1) / kWarpsPerBlock <= 65535,
-                    "exl3::LaunchGemm: N exceeds grid dimension limit");
+                    "trellis::LaunchGemm: N exceeds grid dimension limit");
 
   const GemmWorkspaceLayout layout = ComputeGemmLayout(dev, mat.k, mat.n, rows);
   ORT_RETURN_IF_NOT(workspace != nullptr && workspace_bytes >= layout.total_bytes &&
                         (reinterpret_cast<uintptr_t>(workspace) & 255u) == 0,
-                    "exl3::LaunchGemm: workspace too small or not 256-byte aligned");
+                    "trellis::LaunchGemm: workspace too small or not 256-byte aligned");
 
   char* ws = static_cast<char*>(workspace);
   __half* packed_acts = reinterpret_cast<__half*>(ws + layout.acts_off);
@@ -828,11 +828,11 @@ Status LaunchGemm(cudaStream_t stream,
     case 10:
       return LaunchGemmForRate<10>(args, tiling, use_fp16_acc, stream);
     default:
-      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "exl3::LaunchGemm: unsupported rate ", mat.rate_code);
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "trellis::LaunchGemm: unsupported rate ", mat.rate_code);
   }
 }
 
-}  // namespace exl3
+}  // namespace trellis
 }  // namespace cuda
 }  // namespace contrib
 }  // namespace onnxruntime

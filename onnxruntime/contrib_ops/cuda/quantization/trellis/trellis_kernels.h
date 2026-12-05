@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Clean-room ORT CUDA interface for native EXL3 ("mul1") dense decode GEMV, grouped GEMV, and prefill GEMM.
+// Clean-room ORT CUDA interface for 16x16 tail-biting trellis (EXL3 mul1 & INT8-table CPTC) dense decode GEMV,
+// grouped GEMV, and prefill GEMM.
 
 #pragma once
 
@@ -15,12 +16,17 @@
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
-namespace exl3 {
+namespace trellis {
 
 enum class ElementType : int {
   kFloat32 = 0,
   kBFloat16 = 1,
   kFloat16 = 2,
+};
+
+enum class CodebookKind : int {
+  kExl3Mul1 = 0,
+  kCptcInt8 = 1,
 };
 
 inline constexpr int kMaxGemvRows = 32;
@@ -41,6 +47,7 @@ struct MatrixView {
   int n{0};                       // positive multiple of 16
   bool had_in{false};             // fuse 128-point normalized Sylvester Hadamard on input
   bool had_out{false};            // fuse 128-point normalized Sylvester Hadamard on output (requires N % 128 == 0)
+  CodebookKind codebook{CodebookKind::kExl3Mul1};
 };
 
 struct EpilogueParams {
@@ -81,7 +88,8 @@ Status LaunchGemvGroup(cudaStream_t stream,
                        ElementType out_type,
                        const int64_t* out_strides,
                        void* workspace,
-                       size_t workspace_bytes);
+                       size_t workspace_bytes,
+                       const EpilogueParams* epilogues = nullptr);
 
 size_t GetGemmWorkspaceBytes(const DeviceInfo& dev, int k, int n, int rows);
 
@@ -99,7 +107,23 @@ Status LaunchGemm(cudaStream_t stream,
                   void* workspace,
                   size_t workspace_bytes);
 
-}  // namespace exl3
+size_t GetCptcGemmWorkspaceBytes(const DeviceInfo& dev, int k, int n, int rows);
+
+Status LaunchCptcGemm(cudaStream_t stream,
+                      const DeviceInfo& dev,
+                      const MatrixView& mat,
+                      const void* x,
+                      ElementType x_type,
+                      int64_t x_stride,
+                      int rows,
+                      void* out,
+                      ElementType out_type,
+                      int64_t out_stride,
+                      const EpilogueParams& epilogue,
+                      void* workspace,
+                      size_t workspace_bytes);
+
+}  // namespace trellis
 }  // namespace cuda
 }  // namespace contrib
 }  // namespace onnxruntime

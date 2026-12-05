@@ -27,8 +27,12 @@ bool IsGroupFusionEnabled() {
   return ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_PACKED_TRELLIS_GROUP_FUSION", 1) != 0;
 }
 
+bool IsCptcPackedType(int64_t pt) {
+  return pt >= 131 && pt <= 140;
+}
+
 bool IsTrellisPackedType(int64_t pt) {
-  return (pt >= 111 && pt <= 118) || pt == 122 || pt == 123;
+  return (pt >= 111 && pt <= 118) || pt == 122 || pt == 123 || IsCptcPackedType(pt);
 }
 
 bool HasArg(const Node& node, size_t idx) {
@@ -55,6 +59,7 @@ struct CandidateMember {
   int64_t packed_type{0};
   int64_t had_flags{0};
   int64_t input_mask{0};
+  int64_t activation_type{0};
 };
 
 bool ParseSupportedTrellisHadFlags(const Node& node, int64_t n, int64_t& had_flags) {
@@ -118,8 +123,19 @@ bool TryMatchEligibleMember(Graph& graph, Node& node, CandidateMember& out) {
     return false;
   }
 
+  int64_t activation_type = 0;
   if (const auto* act_attr = graph_utils::GetNodeAttribute(node, "activation_type"); act_attr != nullptr) {
-    if (act_attr->type() != ONNX_NAMESPACE::AttributeProto_AttributeType_STRING || act_attr->s() != "none") {
+    if (act_attr->type() != ONNX_NAMESPACE::AttributeProto_AttributeType_STRING) {
+      return false;
+    }
+    const std::string& act = act_attr->s();
+    if (act.empty() || act == "none") {
+      activation_type = 0;
+    } else if (act == "relu2" || act == "relu_squared") {
+      activation_type = 1;
+    } else if (act == "silu" || act == "swish") {
+      activation_type = 2;
+    } else {
       return false;
     }
   }
@@ -160,6 +176,7 @@ bool TryMatchEligibleMember(Graph& graph, Node& node, CandidateMember& out) {
   out.packed_type = packed_type;
   out.had_flags = had_flags;
   out.input_mask = input_mask;
+  out.activation_type = activation_type;
   return true;
 }
 
@@ -278,11 +295,13 @@ void FuseChunk(Graph& graph, const NodeArg* a_arg, const std::vector<CandidateMe
     }
   }
 
-  std::vector<int64_t> n_list, packed_types, had_flags, input_mask;
+  std::vector<int64_t> n_list, packed_types, had_flags, input_mask, activation_types;
   n_list.reserve(ordered.size());
   packed_types.reserve(ordered.size());
   had_flags.reserve(ordered.size());
   input_mask.reserve(ordered.size());
+  activation_types.reserve(ordered.size());
+  bool has_activation = false;
 
   InlinedVector<NodeArg*> fused_inputs;
   fused_inputs.push_back(const_cast<NodeArg*>(a_arg));
@@ -291,6 +310,8 @@ void FuseChunk(Graph& graph, const NodeArg* a_arg, const std::vector<CandidateMe
     packed_types.push_back(m.packed_type);
     had_flags.push_back(m.had_flags);
     input_mask.push_back(m.input_mask);
+    activation_types.push_back(m.activation_type);
+    has_activation |= (m.activation_type != 0);
     fused_inputs.push_back(m.node->MutableInputDefs()[1]);
     if (m.input_mask & 1) fused_inputs.push_back(m.node->MutableInputDefs()[3]);
     if (m.input_mask & 2) fused_inputs.push_back(m.node->MutableInputDefs()[4]);
@@ -303,6 +324,9 @@ void FuseChunk(Graph& graph, const NodeArg* a_arg, const std::vector<CandidateMe
   utils::SetNodeAttribute(utils::MakeAttribute("had_flags", had_flags), attrs);
   utils::SetNodeAttribute(utils::MakeAttribute("input_mask", input_mask), attrs);
   utils::SetNodeAttribute(utils::MakeAttribute("output_map", output_map), attrs);
+  if (has_activation) {
+    utils::SetNodeAttribute(utils::MakeAttribute("activation_types", activation_types), attrs);
+  }
 
   // Capture any producer edge for shared input A (dst_arg_index == 0) before removing nodes.
   const auto first_member_in_edges = graph_utils::GraphEdge::GetNodeInputEdges(*ordered[0].node);
@@ -354,12 +378,16 @@ Status MatMulPackedTrellisGroupFusion::ApplyImpl(Graph& graph, bool& modified, i
   struct GroupKey {
     const NodeArg* a_arg{nullptr};
     int64_t k{0};
-    bool operator==(const GroupKey& o) const noexcept { return a_arg == o.a_arg && k == o.k; }
+    bool is_cptc{false};
+    bool operator==(const GroupKey& o) const noexcept {
+      return a_arg == o.a_arg && k == o.k && is_cptc == o.is_cptc;
+    }
   };
   struct GroupKeyHash {
     size_t operator()(const GroupKey& g) const noexcept {
       return std::hash<const void*>{}(g.a_arg) ^
-             (std::hash<int64_t>{}(g.k) * static_cast<size_t>(0x9e3779b97f4a7c15ULL));
+             (std::hash<int64_t>{}(g.k) * static_cast<size_t>(0x9e3779b97f4a7c15ULL)) ^
+             (g.is_cptc ? static_cast<size_t>(0x517cc1b727220a95ULL) : size_t{0});
     }
   };
 
@@ -375,7 +403,7 @@ Status MatMulPackedTrellisGroupFusion::ApplyImpl(Graph& graph, bool& modified, i
     CandidateMember cand;
     if (!TryMatchEligibleMember(graph, *node_ptr, cand)) continue;
 
-    const GroupKey key{node_ptr->InputDefs()[0], cand.k};
+    const GroupKey key{node_ptr->InputDefs()[0], cand.k, IsCptcPackedType(cand.packed_type)};
     auto [it, inserted] = groups.try_emplace(key);
     if (inserted) group_order.push_back(key);
     it->second.push_back(cand);

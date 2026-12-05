@@ -281,6 +281,7 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
     tparams.k = static_cast<int>(k_);
     tparams.n = static_cast<int>(n_);
     tparams.rate_code = gguf_quant::TrellisBits(ggml_type_);
+    tparams.is_cptc = gguf_quant::IsCptcType(ggml_type_);
     tparams.had_in = trellis_desc_.had_in;
     tparams.had_out = trellis_desc_.had_out;
     tparams.activation_type = activation_type_;
@@ -388,17 +389,19 @@ MatMulPackedGroup<T>::MatMulPackedGroup(const OpKernelInfo& info) : CudaKernel(i
   ORT_ENFORCE(info.GetAttr<int64_t>("K", &k_).IsOK() && k_ > 0 && k_ <= kMatMulPackedMaxDimension && (k_ % 128) == 0,
               "MatMulPackedGroup requires K > 0, K <= ", kMatMulPackedMaxDimension, ", K % 128 == 0");
 
-  std::vector<int64_t> n_list, packed_types, had_flags, input_mask, output_map;
+  std::vector<int64_t> n_list, packed_types, had_flags, input_mask, output_map, activation_types;
   ORT_ENFORCE(info.GetAttrs<int64_t>("N_list", n_list).IsOK(), "MatMulPackedGroup requires N_list");
   ORT_ENFORCE(info.GetAttrs<int64_t>("packed_types", packed_types).IsOK(),
               "MatMulPackedGroup requires packed_types");
   ORT_ENFORCE(info.GetAttrs<int64_t>("had_flags", had_flags).IsOK(), "MatMulPackedGroup requires had_flags");
   ORT_ENFORCE(info.GetAttrs<int64_t>("input_mask", input_mask).IsOK(), "MatMulPackedGroup requires input_mask");
   ORT_ENFORCE(info.GetAttrs<int64_t>("output_map", output_map).IsOK(), "MatMulPackedGroup requires output_map");
+  const bool has_act_types = info.GetAttrs<int64_t>("activation_types", activation_types).IsOK();
 
   const size_t g = n_list.size();
   ORT_ENFORCE(g >= 1 && g <= static_cast<size_t>(kMaxTrellisGroupMembers) &&
-                  packed_types.size() == g && had_flags.size() == g && input_mask.size() == g && output_map.size() == g,
+                  packed_types.size() == g && had_flags.size() == g && input_mask.size() == g && output_map.size() == g &&
+                  (!has_act_types || activation_types.size() == g),
               "MatMulPackedGroup requires matching 1..", kMaxTrellisGroupMembers, "-entry member attributes");
   count_ = static_cast<int>(g);
 
@@ -415,11 +418,16 @@ MatMulPackedGroup<T>::MatMulPackedGroup(const OpKernelInfo& info) : CudaKernel(i
     const int64_t hf = had_flags[static_cast<size_t>(i)];
     const int64_t im = input_mask[static_cast<size_t>(i)];
     const int64_t om = output_map[static_cast<size_t>(i)];
+    const int64_t act = has_act_types ? activation_types[static_cast<size_t>(i)] : 0;
 
     ORT_ENFORCE(n > 0 && n <= 2097152 && (n % 16) == 0,
                 "MatMulPackedGroup invalid N=", n, " at member ", i);
+    ORT_ENFORCE(act >= 0 && act <= 2,
+                "MatMulPackedGroup invalid activation_type=", act, " at member ", i);
     ORT_ENFORCE(gguf_quant::IsTrellisType(pt),
                 "MatMulPackedGroup unsupported packed_type=", pt, " at member ", i);
+    ORT_ENFORCE(i == 0 || gguf_quant::IsCptcType(pt) == gguf_quant::IsCptcType(packed_types[0]),
+                "MatMulPackedGroup cannot mix EXL3 and CPTC packed_types");
     ORT_ENFORCE((hf & ~int64_t{3}) == 0, "MatMulPackedGroup invalid had_flags=", hf, " at member ", i);
     ORT_ENFORCE((im & ~int64_t{3}) == 0, "MatMulPackedGroup invalid input_mask=", im, " at member ", i);
     ORT_ENFORCE(om >= 0 && om < kMaxTrellisGroupMembers,
@@ -442,6 +450,7 @@ MatMulPackedGroup<T>::MatMulPackedGroup(const OpKernelInfo& info) : CudaKernel(i
 
     m.output_index = static_cast<int>(om);
     m.col_offset = static_cast<int>(output_cols_[static_cast<size_t>(om)]);
+    m.activation_type = static_cast<int>(act);
     output_cols_[static_cast<size_t>(om)] += n;
     max_output_idx = std::max(max_output_idx, m.output_index);
     total_cbs += ((n / 16) + 7) / 8;
@@ -554,11 +563,13 @@ Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
 
     gm.n = meta.n;
     gm.rate_code = meta.rate_code;
+    gm.is_cptc = gguf_quant::IsCptcType(meta.packed_type);
     gm.had_in = meta.had_in;
     gm.had_out = meta.had_out;
     gm.output_index = meta.output_index;
     gm.col_offset = meta.col_offset;
     gm.out_stride = static_cast<int>(output_cols_[static_cast<size_t>(meta.output_index)]);
+    gm.activation_type = meta.activation_type;
   }
 
   size_t workspace_bytes = 0;

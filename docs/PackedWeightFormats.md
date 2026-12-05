@@ -58,6 +58,9 @@ stated width. Arrays are in stored field order, without padding.
 | 111..118 | EXL3_MUL1_1..8 | 16 | 2..16 | Input-tile-major `16x16` native EXL3 `mul1`, 1..8 bits/weight (`117`, `118`: `GatherPacked` and `MatMulPacked` only) |
 | 122 | EXL3_MUL1_2_5 | 16 | 5 | Input-tile-major `16x16` native EXL3 `mul1`, alternating 2/3-bit steps (`40 u16` per tile) |
 | 123 | EXL3_MUL1_3_5 | 16 | 7 | Input-tile-major `16x16` native EXL3 `mul1`, alternating 3/4-bit steps (`56 u16` per tile) |
+| 131..138 | CPTC_INT8_1..8 | 16 | 2..16 | Input-tile-major `16x16` INT8-table CPTC (`Q=6` mirrored 64-byte table, scale 32), 1..8 bits/weight (`MatMulPacked` CUDA; `131..136` also `MoEPacked` CUDA + CPU offload) |
+| 139 | CPTC_INT8_2_5 | 16 | 5 | Input-tile-major `16x16` INT8-table CPTC, alternating 2/3-bit steps (`40 u16` per tile) |
+| 140 | CPTC_INT8_3_5 | 16 | 7 | Input-tile-major `16x16` INT8-table CPTC, alternating 3/4-bit steps (`56 u16` per tile) |
 | 143 | PTQ1_0 | 128 | 28 | `qs: u8[24]`, `qh: u8[2]`, `d: f16`; base-3 trits decoding to `d * (-1, 0, 1)` (see [PTQ1_0](#ptq1_0); `GatherPacked` and `MatMulPacked` only) |
 
 Unlisted IDs in `100..199` (including `101..106`) remain reserved and unsupported.
@@ -137,6 +140,70 @@ activations. This includes EXL3's A/B gate projections. Weights retain their F16
 precision and accumulation stays FP32; fused activation rounding and
 `output_dtype` follow the operator contract. This fast path adds no dense weight
 cache or precision-conversion nodes.
+
+### INT8-table CPTC
+
+IDs `131..140` (`CPTC_INT8_1..8`, `CPTC_INT8_2_5` = `139`, `CPTC_INT8_3_5` = `140`) pair the input-tile-major
+`16x16` tail-biting bit layout of native EXL3 with the CPTC state-to-weight decoder (arXiv:2611.22019, `L=16`
+unified multipliers `a0 = 0x9282`, `a1 = 0xA981`, `Q=6` mirror-symmetric 64-byte signed INT8 table at scale `32`).
+
+For a 16-bit trellis state `s`:
+
+```text
+idx = (((s * 0x9282) & 0xFFFF) >> 10) + (((s * 0xA981) & 0xFFFF) >> 10)   // in [0, 126]
+q   = (idx < 64) ? T_down[idx] : -T_down[126 - idx]                       // signed int8 in [-124, 124]
+w   = q / 32.0
+```
+
+`T_down[0..63]` (64 signed `int8` bytes, conditional-mean Gaussian table at scale 32) is:
+
+```text
+[-124, -110, -100, -94, -89, -85, -81, -78, -75, -73, -70, -68, -66, -64, -62, -60,
+  -58,  -57,  -55, -53, -52, -50, -49, -47, -46, -45, -43, -42, -41, -39, -38, -37,
+  -36,  -35,  -33, -32, -31, -30, -29, -28, -26, -25, -24, -23, -22, -21, -20, -19,
+  -17,  -16,  -15, -14, -13, -12, -11, -10,  -8,  -7,  -6,  -5,  -4,  -2,  -1,   0]
+```
+
+Every decoded weight `w = q / 32.0` is exact in INT8 (at fixed scale `1/32`), FP16, BF16, and FP32.
+
+#### Fractional half-bit rates (`CPTC_INT8_2_5` and `CPTC_INT8_3_5`)
+
+Stock CPTC in arXiv:2611.22019 defines only integer bit widths `K` because its bitstream (and Trainium 4's
+fixed-stride shift-accumulate hardware datapath) advances the 16-bit state window by a constant `K` bits per
+value. However, the CPTC codebook function `s -> w` depends only on the 16-bit state `s` and is independent of
+how many new bits enter at each step.
+
+To avoid the MSE penalty of mixing separate integer-rate tensors (e.g. K=2 and K=3) for 2.5 or 3.5 bpw budgets,
+`CPTC_INT8_2_5` (`139`) and `CPTC_INT8_3_5` (`140`) reuse EXL3's alternating-step tail-biting ring (`0xAAAA`
+step mask) over the 256 ring positions `p` in `0..255` of each `16x16` tile:
+
+- `CPTC_INT8_2_5` (`base = 2`): even `p` advances 2 bits and odd `p` advances 3 bits (`total_bits = 640`,
+  `20` `uint32` words = `80` bytes per tile).
+- `CPTC_INT8_3_5` (`base = 3`): even `p` advances 3 bits and odd `p` advances 4 bits (`total_bits = 896`,
+  `28` `uint32` words = `112` bytes per tile).
+- Position `p` reads the 16-bit state ending at `end_bit(p) = (p + 1) * base + (p + 1) / 2`, starting at
+  `start_bit(p) = (end_bit(p) - 16 + total_bits) % total_bits` (wrapping around the tail-biting ring), and
+  passes that 16-bit `s` to the unchanged CPTC lookup above.
+- Offline Viterbi encoding uses the same alternating step widths `k_i = base + (i & 1)` (4/8 predecessors per
+  step for 2.5 bpw; 8/16 for 3.5 bpw) with the unified `(0x9282, 0xA981)` pair and `T_down` table.
+
+Because GPU and CPU kernels extract 16-bit windows directly from the ring, alternating stepping has no extra
+format overhead on CUDA or x86 (note that it is an ORT extension beyond stock fixed-stride hardware CPTC).
+
+#### Operator support for `CPTC_INT8`
+
+- **CUDA `MatMulPacked` and `MatMulPackedTrellisGroup` (`131..140`, SM80+):** decode (`M <= 32`) and prefill
+  (`M > 32`) run INT8 IMMA `m16n8k32.row.col.s32.s8.s8.s32` with per-128-block symmetric INT8 activation
+  quantization (`amax / 127`). Set `ORT_CPTC_GEMV_IMMA=0` before starting the process to use the FP16
+  `m16n8k16` decode path instead; this does not affect prefill.
+  Fused `MatMulPackedTrellisGroup` keeps EXL3 and CPTC groups separate (no mixed codebooks in one group).
+- **CUDA `MoEPacked` with CPU offload (`131..136`, `139`, `140`, SM80+):** uses the same expert slab layout as
+  EXL3 (`swiglu` or `situ`; gate, up, and down must all be CPTC with `up_type == gate_type`). Both CUDA decode
+  and 32/64-route prefill run INT8 IMMA `m16n8k32.s32.s8.s8.s32` with per-128-block INT8 activation quantization.
+  CPU cold experts decode with 16-bit `vpmullw`, an in-register 64-byte mirrored table lookup, and 32/64-MAC
+  `vpdpbusd` VNNI (AVX-512 VNNI with zero-memcpy 512-bit extraction for `<= 4` bpw, AVX-VNNI, plain AVX2
+  non-saturating `vpmaddubsw`, or portable scalar fallback).
+- **`GatherPacked`:** does not support `CPTC_INT8`.
 
 #### MoEPacked EXL3 expert slab
 

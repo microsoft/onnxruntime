@@ -8,7 +8,7 @@
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
-namespace moe_packed_exl3_cpu {
+namespace moe_packed_trellis_cpu {
 
 #if defined(USE_TRELLIS)
 // Row bytes of an EXL3 MoE expert slab [n, row_bytes] for a [n outputs, k inputs] matrix: the trellis bytes per output
@@ -33,11 +33,24 @@ inline void MatBlock(const uint8_t*, int, int, int, int, const float*, int, floa
 // State extraction for a tile's 32 groups of 8 positions (in trellis order). Broadcast four wrapped code words at
 // base[v] to both 128-bit lanes, shuffle their bytes with byte_idx[v * 32 .. v * 32 + 31], and shift each dword by
 // shift[v * 8 .. v * 8 + 7]. The low 16 bits of each lane are its trellis state.
+// For 512-bit CPTC extraction (16 groups of paired lanes (v_a, v_b) for c = 0..3 x 4 slots), base512_a/b,
+// byte_idx512 and shift512 pack two lanes into one ZMM so vpshufb + vpsrlvd + vpmovdw produces 16 u16 states at once.
 struct TilePositions {
   int nw{0};
   int32_t base[32]{};
   alignas(32) uint8_t byte_idx[1024]{};
   alignas(32) int32_t shift[256]{};
+  int32_t base512_a[16]{};
+  int32_t base512_b[16]{};
+  alignas(64) uint8_t byte_idx512[1024]{};
+  alignas(64) int32_t shift512[256]{};
+  // Zero-memcpy 512-bit direct permutation tables for nw <= 32 (rates 1, 2, 2.5, 3, 3.5, 4):
+  // W0/W1 hold w[0..nw-1], C0/C1 hold (w[i] << 16) | (w[(i+1)%nw] >> 16).
+  alignas(64) int32_t next_idx0[16]{};
+  alignas(64) int32_t next_idx1[16]{};
+  alignas(64) int32_t widx512[256]{};
+  alignas(64) int32_t wshift512[256]{};
+  uint16_t cross_mask512[16]{};
 };
 
 // AVX2 + FMA + F16C body of MatBlock before the output transform: y[r * 128 + o] = (W^T xr[r])[o] for the 128 outputs
@@ -55,6 +68,20 @@ void TrellisBlockAvxVnni(const uint8_t* codes, const TilePositions& pos, int k, 
 // Runtime check for AVX2, FMA, F16C and AVX-VNNI with OS support for the YMM state.
 bool CpuHasAvxVnni();
 
+// Runtime check for AVX-512F, DQ, BW, VL, VNNI, BMI2, FMA and F16C with OS support for the ZMM state.
+bool CpuHasAvx512Vnni();
+
+// INT8-table CPTC CPU kernels (16-bit vpmullw + in-register 64-byte mirrored table + 32/64-MAC INT8 dot product).
+// xisum[r * (k / 128) + kb] holds the integer sum of the 128 quantized int8 inputs of block kb for row r.
+void CptcBlockAvx2(const uint8_t* codes, const TilePositions& pos, int k, int n_tiles, int ob,
+                   const int8_t* xq, const float* xscale, int rows, float* y);
+
+void CptcBlockAvxVnni(const uint8_t* codes, const TilePositions& pos, int k, int n_tiles, int ob,
+                      const int8_t* xq, const float* xscale, const int32_t* xisum, int rows, float* y);
+
+void CptcBlockAvx512Vnni(const uint8_t* codes, const TilePositions& pos, int k, int n_tiles, int ob,
+                         const int8_t* xq, const float* xscale, const int32_t* xisum, int rows, float* y);
+
 // AVX2 + F16C form of one RotateRows block: out[i] = scale * H128(x * suh)[i] for 128 inputs and fp16 signs suh.
 // Callers check qmoe_shared::CpuHasAvx2FmaF16c() first.
 void RotateBlock128Avx2(const float* x, const uint8_t* suh, float scale, float* out);
@@ -67,7 +94,7 @@ void FinishBlock128Avx2(float* y, const uint8_t* svh, float scale);
 // amax is 0), *isum = sum of q. Returns amax. Callers check qmoe_shared::CpuHasAvx2FmaF16c() first.
 float QuantizeBlock128Avx2(const float* x, int8_t* q, int* isum);
 
-}  // namespace moe_packed_exl3_cpu
+}  // namespace moe_packed_trellis_cpu
 }  // namespace cuda
 }  // namespace contrib
 }  // namespace onnxruntime

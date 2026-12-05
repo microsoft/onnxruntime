@@ -19,6 +19,91 @@ namespace trellis_quant {
 
 inline constexpr uint32_t kExl3Mul1Multiplier = 0x83DCD12Du;
 
+// INT8-table CPTC (arXiv:2611.22019, L=16 unified pair, Q=6 mirrored 64-byte INT8 table, scale = 32):
+// For a 16-bit state s, idx = (((s * a0) & 0xFFFF) >> 10) + (((s * a1) & 0xFFFF) >> 10) in [0, 126].
+// Signed integer codepoint is kCptcInt8TableDown[idx] for idx < 64, else -kCptcInt8TableDown[126 - idx].
+// Real weight value is codepoint * (1 / 32), which is exact in INT8 (at scale 1/32), FP16, BF16, and FP32.
+inline constexpr uint16_t kCptcA0 = 0x9282u;
+inline constexpr uint16_t kCptcA1 = 0xA981u;
+inline constexpr float kCptcInvScale = 0.03125f;  // 1 / 32
+
+inline constexpr int8_t kCptcInt8TableDown[64] = {
+    -124,
+    -110,
+    -100,
+    -94,
+    -89,
+    -85,
+    -81,
+    -78,
+    -75,
+    -73,
+    -70,
+    -68,
+    -66,
+    -64,
+    -62,
+    -60,
+    -58,
+    -57,
+    -55,
+    -53,
+    -52,
+    -50,
+    -49,
+    -47,
+    -46,
+    -45,
+    -43,
+    -42,
+    -41,
+    -39,
+    -38,
+    -37,
+    -36,
+    -35,
+    -33,
+    -32,
+    -31,
+    -30,
+    -29,
+    -28,
+    -26,
+    -25,
+    -24,
+    -23,
+    -22,
+    -21,
+    -20,
+    -19,
+    -17,
+    -16,
+    -15,
+    -14,
+    -13,
+    -12,
+    -11,
+    -10,
+    -8,
+    -7,
+    -6,
+    -5,
+    -4,
+    -2,
+    -1,
+    0,
+};
+
+inline constexpr int8_t CptcTableLookup(uint32_t idx) {
+  return idx < 64u ? kCptcInt8TableDown[idx] : static_cast<int8_t>(-kCptcInt8TableDown[126u - idx]);
+}
+
+inline constexpr int8_t DecodeCptcStateInt8(uint32_t state) {
+  const uint32_t x0 = (static_cast<uint32_t>(static_cast<uint16_t>(state * kCptcA0))) >> 10;
+  const uint32_t x1 = (static_cast<uint32_t>(static_cast<uint16_t>(state * kCptcA1))) >> 10;
+  return CptcTableLookup(x0 + x1);
+}
+
 struct TrellisDesc {
   bool had_out{false};  // rows_kind == 1 (normalized 128-point Sylvester Hadamard)
   bool had_in{false};   // cols_kind == 1 (normalized 128-point Sylvester Hadamard)
