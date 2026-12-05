@@ -1,0 +1,38 @@
+name: Verify Mobius Linux A10 Pool
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - gopalakrishnann-verify-a10-pool-image-kernel
+    paths:
+      - .github/workflows/verify_mobius_linux_a10_pool.yml
+
+permissions:
+  contents: read
+
+jobs:
+  verify-pool:
+    runs-on: [onnxruntime-ep-mobius-github-linux-a10]
+    timeout-minutes: 15
+    steps:
+      - name: Verify pool image and kernel
+        shell: bash
+        run: |
+          echo "===== HOST ====="
+          hostname
+
+          echo "===== RUNNING KERNEL ====="
+          uname -r
+
+          echo "===== FULL KERNEL ====="
+          uname -a
+
+          echo "===== OS ====="
+          cat /etc/os-release
+
+          echo "===== INSTALLED AZURE KERNELS ====="
+          dpkg-query -W 'linux-image-*-azure' 2>/dev/null || true
+
+          echo "===== BOOT TIME ====="
+          uptime -s
