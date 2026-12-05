@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ACTION = yaml.safe_load((ROOT / ".github/actions/setup-linux-ccache/action.yml").read_text())
 CONFIGURE, RESTORE, ACCESS = ACTION["runs"]["steps"]
 WORKFLOWS = ("reusable_linux_build.yml", "linux_minimal_build.yml")
+DOCKER_BUILD_ACTION = "./.github/actions/run-build-script-in-docker"
 
 
 class TestLinuxCcache(unittest.TestCase):
@@ -109,12 +110,14 @@ class TestLinuxCcache(unittest.TestCase):
                     )
                     self.assertLess(tools_index, setup_index)
                 for step in steps:
-                    if "run-build-script-in-docker@" in step.get("uses", ""):
+                    if step.get("uses") == DOCKER_BUILD_ACTION:
                         self.assertIn("steps.ccache.outputs.container-prefix", step["with"]["python_path_prefix"])
                         self.assertLess(setup_index, steps.index(step))
                     if step.get("name") == "Run Build 7 (Using docker run)":
                         self.assertIn("-e CCACHE_DIR=/onnxruntime_src/.cache/ccache", step["run"])
                         self.assertIn("-e CCACHE_UMASK", step["run"])
+                if "docker-image" in setup["with"]:
+                    self.assertTrue(any(step.get("uses") == DOCKER_BUILD_ACTION for step in steps), filename)
         self.assertEqual(cache_jobs, 4)
 
     def test_short_minimal_builds_skip_snapshots_without_changing_build_flags(self):
@@ -140,9 +143,11 @@ class TestLinuxCcache(unittest.TestCase):
                 self.assertEqual("Save CCache" in names, job_id in cached_jobs)
                 if job_id in short_jobs:
                     self.assertNotIn("steps.ccache.", str(job))
-                    for step in job["steps"]:
-                        if "run-build-script-in-docker@" in step.get("uses", ""):
-                            self.assertIn("--use_cache", step["with"]["extra_build_flags"])
+                    docker_steps = [step for step in job["steps"] if step.get("uses") == DOCKER_BUILD_ACTION]
+                    if job_id in {"build_minimal_no_optional", "build_extended_minimal_no_optional"}:
+                        self.assertTrue(docker_steps, job_id)
+                    for step in docker_steps:
+                        self.assertIn("--use_cache", step["with"]["extra_build_flags"])
 
     @unittest.skipUnless(sys.platform == "linux", "Requires bash")
     def test_container_prefix_preserves_python_setup_and_stops_on_failure(self):
