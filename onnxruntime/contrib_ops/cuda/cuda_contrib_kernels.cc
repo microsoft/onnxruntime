@@ -175,6 +175,10 @@ class CUDA_MS_OP_TWO_TYPED_CLASS_NAME(1, BFloat16, int32_t, GatherPacked);
 class CUDA_MS_OP_TWO_TYPED_CLASS_NAME(1, BFloat16, int64_t, GatherPacked);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MatMulPacked);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MatMulPacked);
+#ifdef USE_TRELLIS
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MatMulPackedTrellisGroup);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MatMulPackedTrellisGroup);
+#endif
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MoEPacked);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MoEPacked);
 class CUDA_MS_OP_CLASS_NAME(1, AttentionResidual);
@@ -571,6 +575,10 @@ Status RegisterCudaContribKernels(KernelRegistry& kernel_registry) {
       BuildKernelCreateInfo<CUDA_MS_OP_TWO_TYPED_CLASS_NAME(1, BFloat16, int64_t, GatherPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MatMulPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MatMulPacked)>,
+#ifdef USE_TRELLIS
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MatMulPackedTrellisGroup)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MatMulPackedTrellisGroup)>,
+#endif
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MoEPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MoEPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, AttentionResidual)>,

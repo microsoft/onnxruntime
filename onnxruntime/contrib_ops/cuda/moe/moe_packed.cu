@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include "contrib_ops/cuda/moe/moe_packed_handoff.h"
+#include "contrib_ops/cuda/moe/moe_packed_exl3.h"
 #include "contrib_ops/cuda/moe/qmoe_fused_route.cuh"
 #include "contrib_ops/cuda/moe/moe_packed_iq2.cuh"
 #include "contrib_ops/cuda/moe/qmoe_kernels.h"
@@ -5215,7 +5216,8 @@ Status DispatchMoEPackedCuda(
   if (params.num_rows == 0) return Status::OK();
   const int total_routes = params.num_rows * params.k;
   constexpr bool kIsBf16 = std::is_same<CudaT, __nv_bfloat16>::value;
-  const bool use_tensor_cores = kIsBf16 && params.bf16_tc_supported;
+  const bool is_exl3 = gguf_quant::IsExl3Type(params.gate_type);
+  const bool use_tensor_cores = kIsBf16 && params.bf16_tc_supported && !is_exl3;
   static const bool use_allgpu_fused_topk =
       ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_ALLGPU_FUSED_TOPK", 1) != 0;
   static const bool use_allgpu_pipe =
@@ -5229,8 +5231,12 @@ Status DispatchMoEPackedCuda(
       CanLaunchMoEPackedAllGpuPipe(params, input, gate_weights, up_weights, down_weights);
   const int decode_max_routes = allgpu_pipe_eligible ? std::max(128, allgpu_pipe_max_routes) : 128;
   const bool use_prefill_tiles = use_tensor_cores && (total_routes > decode_max_routes);
+  // 32/64-route chunked-K EXL3 prefill kernel pays off once average routes per expert approaches a full 8-route tile.
+  const bool use_exl3_prefill_tiles = is_exl3 && (total_routes >= std::max(256, params.num_experts * 6));
   static const int prefill_tile64_min_routes =
       ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES", 2048);
+  const bool use_exl3_prefill_64 =
+      use_exl3_prefill_tiles && (prefill_tile64_min_routes > 0) && (total_routes >= prefill_tile64_min_routes);
   const bool use_relu_iq2_prefill_64 =
       use_prefill_tiles && params.relu_squared &&
       params.gate_type == gguf_quant::kGgmlTypeIQ2_XXS &&
@@ -5268,7 +5274,9 @@ Status DispatchMoEPackedCuda(
   const int launch_tiles = std::min(
       use_nvfp4_prefill_128
           ? ((total_routes + 127) / 128 + params.num_experts)
-          : (use_general_prefill_64 ? ((total_routes + 63) / 64 + params.num_experts) : max_tiles),
+          : ((use_general_prefill_64 || use_exl3_prefill_64)
+                 ? ((total_routes + 63) / 64 + params.num_experts)
+                 : (use_exl3_prefill_tiles ? ((total_routes + 31) / 32 + params.num_experts) : max_tiles)),
       total_routes);
 
   uint8_t* ws_ptr = static_cast<uint8_t*>(workspace);
@@ -5298,13 +5306,14 @@ Status DispatchMoEPackedCuda(
   const bool can_fuse_topk_tiles =
       use_allgpu_fused_topk && params.expert_to_slot == nullptr && params.physical_slots <= 0 &&
       !params.sigmoid_routing && !params.router_weights && !params.router_is_float &&
-      (params.num_experts == 512 || params.num_experts == 256) && !use_prefill_tiles && !use_relu_iq2_prefill_64 &&
+      (params.num_experts == 512 || params.num_experts == 256) && !use_prefill_tiles && !use_exl3_prefill_tiles &&
+      !use_relu_iq2_prefill_64 &&
       params.num_rows <= 32 && params.k <= kMoEPackedMaxK && total_routes <= 512;
 
   const bool can_fuse_sigmoid128_tiles =
       use_allgpu_fused_topk && params.expert_to_slot == nullptr && params.physical_slots <= 0 &&
       params.sigmoid_routing && !params.router_weights &&
-      params.num_experts == 128 && !use_prefill_tiles && !use_relu_iq2_prefill_64 &&
+      params.num_experts == 128 && !use_prefill_tiles && !use_exl3_prefill_tiles && !use_relu_iq2_prefill_64 &&
       params.num_rows <= 16 && params.k <= 8 && total_routes <= 128;
 
   if (can_fuse_sigmoid128_tiles) {
@@ -5433,10 +5442,10 @@ Status DispatchMoEPackedCuda(
     if (use_nvfp4_prefill_128) {
       BuildMoEPackedTilesKernel<128><<<1, 512, 0, stream>>>(
           topk_indices, total_routes, tile_expert_bound, sorted_routes, tiles, d_num_tiles);
-    } else if (use_relu_iq2_prefill_64 || use_general_prefill_64) {
+    } else if (use_relu_iq2_prefill_64 || use_general_prefill_64 || use_exl3_prefill_64) {
       BuildMoEPackedTilesKernel<64><<<1, 512, 0, stream>>>(
           topk_indices, total_routes, tile_expert_bound, sorted_routes, tiles, d_num_tiles);
-    } else if (use_prefill_tiles) {
+    } else if (use_prefill_tiles || use_exl3_prefill_tiles) {
       BuildMoEPackedTilesKernel<32><<<1, 512, 0, stream>>>(
           topk_indices, total_routes, tile_expert_bound, sorted_routes, tiles, d_num_tiles);
     } else {
@@ -5446,7 +5455,11 @@ Status DispatchMoEPackedCuda(
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
   }
 
-  if (use_tensor_cores) {
+  if (is_exl3) {
+    ORT_RETURN_IF_ERROR(LaunchMoEPackedExl3Tiles<CudaT>(
+        stream, input, gate_weights, up_weights, down_weights, sorted_routes, tiles, d_num_tiles, launch_tiles,
+        params, fc1_out, fc2_out, nullptr, nullptr, nullptr, use_exl3_prefill_tiles, use_exl3_prefill_64));
+  } else if (use_tensor_cores) {
     if constexpr (kIsBf16) {
       if (params.relu_squared && params.gate_type == gguf_quant::kGgmlTypeIQ2_XXS &&
           params.down_type == gguf_quant::kGgmlTypeIQ2_XXS) {
@@ -6759,6 +6772,10 @@ Status LaunchMoEPackedSimtTiles(
     const MoEPackedParams& params,
     CudaT* fc1_out,
     CudaT* fc2_out) {
+  if (gguf_quant::IsExl3Type(params.gate_type)) {
+    return LaunchMoEPackedExl3Tiles<CudaT>(stream, input, gate_bank, up_bank, down_bank, sorted_routes, tiles,
+                                           d_num_tiles, launch_tiles, params, fc1_out, fc2_out);
+  }
   constexpr size_t kMaxStagingBytes = 48 * 1024;
   const size_t fc1_smem = SafeInt<size_t>(8) * params.hidden_size * sizeof(CudaT);
   const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8), static_cast<unsigned int>(launch_tiles));
@@ -6906,7 +6923,8 @@ Status DispatchMoEPackedOffloadDecodeCuda(
   const int total_routes = eff_rows * params.k;
   const int max_tiles = total_routes;
   constexpr bool kIsBf16 = std::is_same<CudaT, __nv_bfloat16>::value;
-  const int eff_uva_share = ((kIsBf16 && params.bf16_tc_supported) &&
+  const bool is_exl3 = gguf_quant::IsExl3Type(params.gate_type);
+  const int eff_uva_share = ((is_exl3 || (kIsBf16 && params.bf16_tc_supported)) &&
                              d_uva_gate_ptrs != nullptr && d_uva_up_ptrs != nullptr && d_uva_down_ptrs != nullptr)
                                 ? uva_share_256
                                 : 0;
@@ -7037,7 +7055,7 @@ Status DispatchMoEPackedOffloadDecodeCuda(
     bool launched_tensor_cores = false;
     if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
       // compute_75 PTX JIT-compiled on SM80+ has an empty MMA body; GetMoEPackedBf16KernelSupport detects it.
-      if (params.bf16_tc_supported) {
+      if (params.bf16_tc_supported && !is_exl3) {
         const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8),
                             static_cast<unsigned int>(max_tiles));
         if (!LaunchMoEPackedFc1Pipe(stream, input, gpu_gate_bank, gpu_up_bank, sorted_routes, tiles, d_num_tiles,
@@ -7064,7 +7082,12 @@ Status DispatchMoEPackedOffloadDecodeCuda(
           params, fc1_out, fc2_out));
     }
   }
-  if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
+  if (is_exl3 && eff_uva_share > 0) {
+    const int max_uva_tiles = std::min(max_tiles, ((total_routes * eff_uva_share + 255) >> 8) + 8);
+    ORT_RETURN_IF_ERROR(LaunchMoEPackedExl3Tiles<CudaT>(
+        stream, input, nullptr, nullptr, nullptr, uva_sorted_routes, uva_tiles, d_uva_num_tiles, max_uva_tiles,
+        params, fc1_out, fc2_out, d_uva_gate_ptrs, d_uva_up_ptrs, d_uva_down_ptrs));
+  } else if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
     if (eff_uva_share > 0) {
       const int max_uva_tiles = std::min(max_tiles, ((total_routes * eff_uva_share + 255) >> 8) + 8);
       const dim3 uva_fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8),
@@ -7176,7 +7199,7 @@ Status DispatchMoEPackedPeerDecodeStepCuda(
   if (peer_resident_slots > 0 && peer_gate_bank != nullptr && peer_up_bank != nullptr && peer_down_bank != nullptr) {
     bool launched_tc = false;
     if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
-      if (params.bf16_tc_supported) {
+      if (params.bf16_tc_supported && !gguf_quant::IsExl3Type(params.gate_type)) {
         const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8),
                             static_cast<unsigned int>(max_tiles));
         if (!LaunchMoEPackedFc1Pipe(peer_stream, d_peer_input, peer_gate_bank, peer_up_bank, d_sorted_routes,
@@ -7642,6 +7665,19 @@ Status LaunchMoEPackedGroupTilesCuda(
     void* d_fc1_out,
     void* d_fc2_out) {
   if (max_tiles <= 0) return Status::OK();
+  if (gguf_quant::IsExl3Type(params.gate_type)) {
+    // The EXL3 kernels take tiles of any route count; prefill tiles dispatch the 32-route chunked-K path.
+    if (is_bf16) {
+      return LaunchMoEPackedExl3Tiles<__nv_bfloat16>(
+          stream, static_cast<const __nv_bfloat16*>(input), gate_bank, up_bank, down_bank, d_sorted_routes, d_tiles,
+          d_num_tiles, max_tiles, params, static_cast<__nv_bfloat16*>(d_fc1_out),
+          static_cast<__nv_bfloat16*>(d_fc2_out), nullptr, nullptr, nullptr, use_prefill_tiles);
+    }
+    return LaunchMoEPackedExl3Tiles<half>(
+        stream, static_cast<const half*>(input), gate_bank, up_bank, down_bank, d_sorted_routes, d_tiles,
+        d_num_tiles, max_tiles, params, static_cast<half*>(d_fc1_out), static_cast<half*>(d_fc2_out),
+        nullptr, nullptr, nullptr, use_prefill_tiles);
+  }
   // 32-route prefill tiles exist only for the BF16 tensor-core kernels; SIMT kernels stage 8 routes per tile.
   ORT_RETURN_IF(use_prefill_tiles && !(is_bf16 && params.bf16_tc_supported),
                 "MoEPacked 32-route prefill tiles require BF16 tensor-core support");

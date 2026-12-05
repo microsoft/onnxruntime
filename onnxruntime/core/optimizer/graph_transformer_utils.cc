@@ -63,6 +63,7 @@
 #include "core/optimizer/matmul_nbits_qkv_fusion.h"
 #include "core/optimizer/matmul_nbits_mlp_fusion.h"
 #include "core/optimizer/matmul_nbits_qlora_fusion.h"
+#include "core/optimizer/matmul_packed_group_fusion.h"
 #include "core/optimizer/matmul_bn_fusion.h"
 #include "core/optimizer/matmul_integer_to_float.h"
 #include "core/optimizer/matmul_scale_fusion.h"
@@ -504,6 +505,28 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
         transformers.emplace_back(std::make_unique<MatMulNBitsQkvFusion>(
             InlinedHashSet<std::string_view>{onnxruntime::kWebGpuExecutionProvider},
             has_matmul_nbits_qlora_qkv_kernel));
+      }
+      bool has_matmul_packed_trellis_group_kernel = false;
+      if (execution_providers != nullptr) {
+        const auto* cuda_ep = execution_providers->Get(onnxruntime::kCudaExecutionProvider);
+        if (cuda_ep != nullptr) {
+          auto cuda_registry = cuda_ep->GetKernelRegistry();
+          if (cuda_registry != nullptr) {
+            has_matmul_packed_trellis_group_kernel =
+                cuda_registry
+                    ->TryFindKernel(onnxruntime::kCudaExecutionProvider,
+                                    "MatMulPackedTrellisGroup",
+                                    kMSDomain,
+                                    1,
+                                    KernelRegistry::TypeConstraintMap{},
+                                    logger,
+                                    nullptr)
+                    .IsOK();
+          }
+        }
+      }
+      if (has_matmul_packed_trellis_group_kernel) {
+        transformers.emplace_back(std::make_unique<MatMulPackedTrellisGroupFusion>(cuda_eps));
       }
 
 #endif  // !defined(DISABLE_CONTRIB_OPS)

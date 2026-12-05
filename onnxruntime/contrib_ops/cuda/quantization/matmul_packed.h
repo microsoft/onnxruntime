@@ -7,6 +7,9 @@
 #include <cstdint>
 #include <limits>
 
+#ifdef USE_TRELLIS
+#include "contrib_ops/cpu/quantization/trellis_quant.h"
+#endif
 #include "core/providers/cuda/cuda_kernel.h"
 
 namespace onnxruntime {
@@ -41,12 +44,35 @@ struct MatMulPackedParams {
   int l2_cache_bytes{0};
 };
 
+#ifdef USE_TRELLIS
+struct MatMulPackedTrellisParams {
+  const uint8_t* codes{nullptr};
+  const float* pre{nullptr};
+  const float* post{nullptr};
+  int k{0};
+  int n{0};
+  int rate_code{0};
+  bool had_in{false};
+  bool had_out{false};
+  int activation_type{0};
+  float softcap{0.0f};
+  bool output_float{false};
+  int sm_count{1};
+  int sm_arch{80};
+};
+#endif
+
 Status StageMatMulPackedHostInput(cudaStream_t stream, const uint32_t* ready,
                                   const void* host_input, void* device_input, size_t bytes);
 
 Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported);
 
 Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m, size_t& workspace_bytes);
+
+#ifdef USE_TRELLIS
+Status GetMatMulPackedTrellisKernelSupport(int device_id, bool& supported);
+Status GetMatMulPackedTrellisWorkspaceBytes(const MatMulPackedTrellisParams& params, int64_t m, size_t& workspace_bytes);
+#endif
 
 Status LaunchMatMulPackedCuda(
     cublasHandle_t cublas,
@@ -57,6 +83,18 @@ Status LaunchMatMulPackedCuda(
     void* scratch_w,
     void* y,
     int64_t m);
+
+#ifdef USE_TRELLIS
+Status LaunchMatMulPackedTrellisCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* a,
+    const MatMulPackedTrellisParams& params,
+    void* scratch_w,
+    size_t scratch_bytes,
+    void* y,
+    int64_t m);
+#endif
 
 template <typename T>
 class MatMulPacked final : public CudaKernel {
@@ -74,7 +112,78 @@ class MatMulPacked final : public CudaKernel {
   bool bf16_tc_supported_{false};
   bool allow_unrounded_gemv_{false};
   bool b_is_constant_{false};
+  bool is_trellis_{false};
+#ifdef USE_TRELLIS
+  trellis_quant::TrellisDesc trellis_desc_{};
+#endif
 };
+
+#ifdef USE_TRELLIS
+inline constexpr int kMaxTrellisGroupMembers = 8;
+
+struct MatMulPackedTrellisGroupMember {
+  const uint8_t* codes{nullptr};
+  const float* pre{nullptr};
+  const float* post{nullptr};
+  int n{0};
+  int rate_code{0};
+  bool had_in{false};
+  bool had_out{false};
+  int output_index{0};
+  int col_offset{0};
+  int out_stride{0};
+};
+
+struct MatMulPackedTrellisGroupParams {
+  int k{0};
+  int count{0};
+  int sm_count{1};
+  int sm_arch{80};
+  MatMulPackedTrellisGroupMember members[kMaxTrellisGroupMembers]{};
+};
+
+Status GetMatMulPackedTrellisGroupWorkspaceBytes(
+    const MatMulPackedTrellisGroupParams& params, int64_t m, size_t& workspace_bytes);
+
+Status LaunchMatMulPackedTrellisGroupCuda(
+    cudaStream_t stream,
+    bool is_bf16,
+    const void* a,
+    const MatMulPackedTrellisGroupParams& params,
+    void* scratch_w,
+    size_t scratch_bytes,
+    void* const* outputs,
+    int64_t m);
+
+template <typename T>
+class MatMulPackedTrellisGroup final : public CudaKernel {
+ public:
+  explicit MatMulPackedTrellisGroup(const OpKernelInfo& info);
+  Status ComputeInternal(OpKernelContext* context) const override;
+
+ private:
+  struct MemberMeta {
+    int n{0};
+    int64_t packed_type{0};
+    int rate_code{0};
+    bool had_in{false};
+    bool had_out{false};
+    int input_b{0};
+    int input_pre{-1};
+    int input_post{-1};
+    bool b_is_constant{false};
+    int64_t expected_rb{0};
+    int output_index{0};
+    int col_offset{0};
+  };
+
+  int64_t k_{0};
+  int count_{0};
+  int num_outputs_{0};
+  std::array<MemberMeta, kMaxTrellisGroupMembers> members_{};
+  std::array<int64_t, kMaxTrellisGroupMembers> output_cols_{};
+};
+#endif
 
 }  // namespace cuda
 }  // namespace contrib

@@ -26,7 +26,7 @@ The reference layouts are the ggml implementation included in
   provides the independent decoder used to verify ORT's fixed known-answer tests.
 
 Only the IDs in this table are supported, subject to the per-operator restriction for NVFP4 below. All other values, including unlisted
-IDs in the range `0..99`, negative IDs, and IDs `>=100`, are unsupported and rejected. A known upstream
+IDs in the range `0..99`, negative IDs, and unlisted IDs `>=100`, are unsupported and rejected. A known upstream
 enum value does not imply ORT support.
 
 In the field descriptions, `f16` is IEEE binary16, `f32` is IEEE binary32, `bf16` is the upper 16 bits
@@ -55,8 +55,71 @@ stated width. Arrays are in stored field order, without padding.
 | 30 | BF16 | 1 | 2 | One `bf16` value |
 | 40 | NVFP4 | 64 | 36 | `d: u8[4]` (UE4M3 scale per 16 elements), `qs: u8[32]` (E2M1 codes; each group's elements 0-7 use low nibbles, 8-15 high nibbles) |
 | 42 | Q2_0 | 64 | 18 | `d: f16`, `qs: u8[16]`; consecutive two-bit codes `0,1,2,3` decode to `d * (-1,0,1,2)` |
+| 111..118 | EXL3_MUL1_1..8 | 16 | 2..16 | Input-tile-major `16x16` native EXL3 `mul1`, 1..8 bits/weight (`117`, `118`: `GatherPacked` and `MatMulPacked` only) |
+| 122 | EXL3_MUL1_2_5 | 16 | 5 | Input-tile-major `16x16` native EXL3 `mul1`, alternating 2/3-bit steps (`40 u16` per tile) |
+| 123 | EXL3_MUL1_3_5 | 16 | 7 | Input-tile-major `16x16` native EXL3 `mul1`, alternating 3/4-bit steps (`56 u16` per tile) |
 
-NVFP4 is supported by CUDA MatMulPacked only; GatherPacked and MoEPacked reject ID 40.
+Unlisted IDs in `100..199` (including `101..106`) remain reserved and unsupported.
+
+### Native EXL3 mul1
+
+IDs `111..118`, `122`, and `123` store `(K/16, N/16, 16*bits)` little-endian `uint16` words **input-tile-major**
+in tensor `[N, row_bytes]` (`N % 16 == 0`, `K % 16 == 0` on `GatherPacked`, `K % 128 == 0` on CUDA `MatMulPacked`).
+Integer rates advance `bits` bits per ring position in tensor-core fragment order;
+fractional rates (`2.5` and `3.5`) alternate `floor(bits)` new bits at even ring positions and
+`ceil(bits)` at odd positions (mask `0xAAAA`); each tile is a tail-biting ring of
+`256*bits` bits. Position `p` reads the 16 bits ending after its new bits, MSB first.
+
+For a 16-bit state `s`, `x = uint32(s * 0x83DCD12D)` and `b` is the sum of all four unsigned bytes of `x`.
+The decoded value is the **FP16 fused multiply-add**
+`half_fma(half(1024+b), half_from_bits(0x1EEE), half_from_bits(0xC931))`.
+
+Native EXL3 is supported by CPU/CUDA `GatherPacked` and SM80+ CUDA `MatMulPacked`
+under `onnxruntime_USE_TRELLIS`. `GatherPacked` requires unrotated output rows (`rows_kind=0`).
+EXL3 `MatMulPacked` and `MoEPacked` have no CPU or pre-SM80 CUDA fallback: when built with
+`onnxruntime_USE_TRELLIS=OFF`, when the CUDA binary lacks SM80+ EXL3 kernels, or on devices with
+compute capability below 8.0, session creation fails explicitly even if `CPUExecutionProvider` is
+also registered.
+Each side in `trellis_desc` (`[rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, 0]`)
+must be either identity (`kind=0`) or a 128-point normalized Sylvester Hadamard (`kind=1, block=128, shards=1`).
+EXL3 linear checkpoints normally use `trellis_desc=[1,128,1,1,128,1,0]`, `trellis_pre=float32(suh)`,
+and `trellis_post=float32(svh)`.
+No decoded dense weight cache is allocated; the CUDA EXL3 tensor-core GEMV/prefill kernels decode
+fragments in registers.
+
+For small dense projections stored as F16 (`packed_type=1`), CUDA `MatMulPacked`
+uses one output row per CTA when `M<=8` and `N<=256`, with either FP16 or BF16
+activations. This includes EXL3's A/B gate projections. Weights retain their F16
+precision and accumulation stays FP32; fused activation rounding and
+`output_dtype` follow the operator contract. This fast path adds no dense weight
+cache or precision-conversion nodes.
+
+#### MoEPacked EXL3 expert slab
+
+SM80+ CUDA `MoEPacked` accepts EXL3 IDs `111..116`, `122`, and `123` for `gate_type`, `up_type`, and `down_type`
+(gate and down must both be EXL3; `up_type` must equal `gate_type`; `swiglu` or
+`situ` activation; `hidden` and `inter` multiples of 128 and at most 4096; `up_w`
+required). Each weight input is `uint8[E, N, row_bytes]`, where every expert is one
+contiguous `N*row_bytes` byte slab:
+
+1. trellis words in the input-tile-major order above (`N*K*bits/8` bytes);
+2. `suh` as `fp16[K]`;
+3. `svh` as `fp16[N]`;
+4. zero padding.
+
+`row_bytes = K*bits/8 + side`, where `side` is the smallest value with
+`N*side >= 2K+2N` and `N*row_bytes` a multiple of 16. Each projection computes
+`y = H(H(x*suh) @ W) * svh`, with `H` the normalized 128-point Sylvester transform.
+The CUDA EP decodes resident experts in registers. With expert offload, cold
+experts run on the CPU with the same codebook: an AVX2/FMA/F16C kernel on x86-64
+CPUs that support it, otherwise a scalar decoder. Both decode the same fp16
+weights as the CUDA path and accumulate in fp32. Setting `ep.cuda.moe_packed_exl3_cpu_int8="1"` (or environment
+`ORT_MOE_PACKED_EXL3_CPU_INT8=1`) opts into an approximate AVX-VNNI kernel that
+quantizes each rotated 128-element input block to int8 with a per-block scale; it
+is faster but not bit-exact, and CPUs without AVX-VNNI keep the fp32 kernel. The
+GGUF Q8 CPU paths and CPU prefill split do not apply to EXL3.
+
+NVFP4 is supported by CUDA MatMulPacked and MoEPacked; GatherPacked rejects ID 40.
 Its `K` must be a positive multiple of 64. Scale bytes must have bit 7 clear (values
 `0x00..0x7f`); bytes with bit 7 set are outside this contract. For scale byte `s`,
 `0x00` and `0x7f` decode to zero. Otherwise, with `e = s >> 3` and `m = s & 7`,
@@ -64,6 +127,12 @@ the scale is `m * 2^-9` when `e == 0`, and `(1 + m/8) * 2^(e-7)` otherwise.
 Thus `0x01` is `2^-9` and `0x7e` is 448. The code nibble indexes the doubled E2M1
 table `[0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12]`; the decoded weight is
 `table[code] * 0.5 * scale`. Blocks concatenate four 16-element groups.
+
+On SM12.0/12.1, the fast MoEPacked NVFP4 prefill path is enabled by default when
+available. It also quantizes activations to NVFP4 for both expert projections,
+so its outputs can differ from the BF16 fallback; validate model-level quality
+for accuracy-sensitive uses. Set `ORT_MOE_PACKED_SM120A_NVFP4=0` before process
+startup to use the BF16-activation prefill path instead.
 
 ## Byte order and tensor layout
 
@@ -94,9 +163,10 @@ requires device-resident packed weights; host-backed external initializers are c
 
 ## CUDA MatMulPacked weight rounding
 
-The packed layout is independent of the activation dtype and dispatch path. By default, every
+For block-packed (non-Trellis) formats, the packed layout is independent of the activation dtype and dispatch path. By default, every
 complete decoded weight is rounded to the activation dtype before multiplication, for both decode
-and prefill. Scale factors are combined in FP32 before that rounding, not rounded separately.
+and prefill, except for the small-N F16 GEMV described below. Scale factors are combined in FP32
+before that rounding, not rounded separately.
 This also applies to FP16 prefill when its scratch buffers store the rounded weights in FP32.
 Activation-dtype overflow and underflow apply to this rounding; for example, weights beyond the
 finite FP16 range can overflow even if an unrounded FP32 dot product would have been finite.
@@ -113,16 +183,24 @@ is created. Here, `M` is the product of the activation tensor's leading dimensio
 Setting `"1"` permits skipping rounding; it does not force a particular kernel or guarantee
 unrounded weights. Tensor-core paths may still use activation-dtype-rounded weights.
 
+For F16 weights (`packed_type=1`) with BF16 activations, `M <= 8` and `N <= 256`,
+the small-N GEMV always multiplies the original F16 weights without BF16 rounding,
+regardless of `ep.cuda.matmul_packed_allow_unrounded_gemv`. At `M > 8`, prefill
+rounds them to BF16, so results can change at the decode/prefill boundary.
+
 For NVFP4 only, the optional scalar FP32 `global_scale` multiplies the FP32
 accumulated result before the final activation-dtype cast, on every dispatch path;
 it is not folded into the per-weight rounding. Omitting it is equivalent to 1.
 
-All paths accumulate and reduce in FP32 and return the activation dtype. Consistent operand rounding
+Block-packed paths accumulate and reduce in FP32 and return the activation dtype. Consistent operand rounding
 does not imply bitwise-identical results across kernels: their accumulation and reduction orders
 can still differ.
 
-For small dense projections stored as F16 (`packed_type=1`), CUDA `MatMulPacked`
-uses one output row per CTA when `M<=8` and `N<=256`, with either FP16 or BF16
-activations. Weights retain their F16 precision and accumulation stays FP32;
-fused activation rounding and `output_dtype` follow the operator contract. This
-fast path adds no dense weight cache or precision-conversion nodes.
+Native EXL3 formats are an exception to this rounding policy, and the session option above does not
+change their computation. Their scales and 128-point Sylvester rotations are factored around the
+matrix multiply rather than materializing the complete effective weights, using the FP16-rounded
+mul1 codebook. Rotated activations are scaled per 128-element block (GEMV) or per row (prefill)
+and rounded to FP16 for tensor-core multiplication. Most paths accumulate in FP32; on SM89 and
+SM120+, prefill with at least 33 rows uses FP16 partial sums over pairs of 16-element tiles before
+accumulating those partials in FP32. These approximations can differ from rounding complete effective
+weights to the input dtype.

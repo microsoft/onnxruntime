@@ -402,6 +402,14 @@ model package):
   Dispatches at runtime to 256-bit EVEX `AVX-512BW/VL/VNNI` (`vpdpbusd`) kernels (`moe_packed_cpu_avx512.cc`,
   `ORT_MOE_PACKED_CPU_AVX512=0` disables) or MSVC/GCC/Clang-compatible `AVX2` `Q8` INT8 kernels
   (`moe_packed_cpu_avx2.cc`) across `IQ3_XXS`, `IQ2_S`, `IQ2_XXS`, `IQ2_XS`, `IQ4_XS`, `IQ4_NL`, and `Q2_0`.
+- **`com.microsoft::MoEPacked` EXL3 Cold Experts**: native EXL3 experts (see
+  [PackedWeightFormats.md](../PackedWeightFormats.md)) run their cold experts as one dataflow pool job per call
+  (`RunColdDecodeExl3`) without phase barriers: input rotations are claimed first, an expert's down blocks become
+  runnable once its gate/up blocks and activation finish, and routes are summed per output block in expert order, so
+  results do not depend on the thread count. The default fp32 AVX2/FMA/F16C kernel (`moe_packed_exl3_cpu_avx2.cc`)
+  extracts eight trellis states with one byte shuffle and decodes the same fp16 weights as the scalar and CUDA paths;
+  `ep.cuda.moe_packed_exl3_cpu_int8="1"` (or `ORT_MOE_PACKED_EXL3_CPU_INT8=1`) opts into an approximate AVX-VNNI
+  int8-activation kernel.
 
 ### 5.5 Cross-Layer Promotion Look-Ahead (Experimental, `ORT_QMOE_CROSS_LAYER_PROMO=1`)
 

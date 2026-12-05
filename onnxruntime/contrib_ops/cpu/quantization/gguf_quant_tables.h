@@ -68,7 +68,40 @@ enum GgmlType : int {
   kGgmlTypeNVFP4 = 40,
   kGgmlTypeQ1_0 = 41,
   kGgmlTypeQ2_0 = 42,
+  // Custom packed-format IDs for native EXL3 ("mul1") 16x16 trellis-coded weights (1..8, 2.5, 3.5 bits/weight).
+  // IDs 101..106 are reserved/unsupported.
+  kPackedTypeExl3Mul1_1 = 111,
+  kPackedTypeExl3Mul1_2 = 112,
+  kPackedTypeExl3Mul1_3 = 113,
+  kPackedTypeExl3Mul1_4 = 114,
+  kPackedTypeExl3Mul1_5 = 115,
+  kPackedTypeExl3Mul1_6 = 116,
+  kPackedTypeExl3Mul1_7 = 117,
+  kPackedTypeExl3Mul1_8 = 118,
+  kPackedTypeExl3Mul1_2_5 = 122,
+  kPackedTypeExl3Mul1_3_5 = 123,
 };
+
+inline bool IsExl3Type(int64_t packed_type) {
+  return (packed_type >= kPackedTypeExl3Mul1_1 && packed_type <= kPackedTypeExl3Mul1_8) ||
+         packed_type == kPackedTypeExl3Mul1_2_5 || packed_type == kPackedTypeExl3Mul1_3_5;
+}
+
+// EXL3 types that MoEPacked experts support (the 7 and 8 bits/weight types are GatherPacked/MatMulPacked only).
+inline bool IsExl3MoEType(int64_t packed_type) {
+  return IsExl3Type(packed_type) && packed_type != kPackedTypeExl3Mul1_7 && packed_type != kPackedTypeExl3Mul1_8;
+}
+
+inline bool IsTrellisType(int64_t packed_type) {
+  return IsExl3Type(packed_type);
+}
+
+// Kernel bit-width code: 1..8 bits/weight, or 9 and 10 for the fractional 2.5 and 3.5 bits/weight EXL3 types.
+inline int TrellisBits(int64_t packed_type) {
+  if (packed_type == kPackedTypeExl3Mul1_2_5) return 9;
+  if (packed_type == kPackedTypeExl3Mul1_3_5) return 10;
+  return static_cast<int>(packed_type - kPackedTypeExl3Mul1_1 + 1);
+}
 
 // Formats implemented by both the CPU row decoder and the CUDA sub-block decoders.
 inline bool IsGgmlTypeSupported(int64_t ggml_type) {
@@ -211,6 +244,20 @@ inline bool GgmlTypeBlockInfo(int ggml_type, int64_t& block_elems, int64_t& bloc
     case kGgmlTypeQ2_0:
       block_elems = 64;
       block_bytes = 18;
+      return true;
+    case kPackedTypeExl3Mul1_1:
+    case kPackedTypeExl3Mul1_2:
+    case kPackedTypeExl3Mul1_3:
+    case kPackedTypeExl3Mul1_4:
+    case kPackedTypeExl3Mul1_5:
+    case kPackedTypeExl3Mul1_6:
+    case kPackedTypeExl3Mul1_7:
+    case kPackedTypeExl3Mul1_8:
+    case kPackedTypeExl3Mul1_2_5:
+    case kPackedTypeExl3Mul1_3_5:
+      block_elems = 16;
+      block_bytes = TrellisBits(ggml_type) >= 9 ? 2 * (TrellisBits(ggml_type) - 7) + 1
+                                                : 2 * static_cast<int64_t>(TrellisBits(ggml_type));
       return true;
     default:
       return false;
@@ -1123,9 +1170,14 @@ GGML_TABLE_BEGIN(uint8_t, kmask_iq2xs, 8)
 #undef GGML_TABLE_BEGIN
 #undef GGML_TABLE_END
 
+        inline uint32_t ReadU32Le(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
 #if !defined(__CUDA_ARCH__)
 
-        inline float Fp16BitsToFloatCpu(uint16_t bits) {
+inline float Fp16BitsToFloatCpu(uint16_t bits) {
   return MLFloat16::FromBits(bits).ToFloat();
 }
 
@@ -1138,11 +1190,6 @@ inline float Bf16BitsToFloatCpu(uint16_t bits) {
 
 inline uint16_t ReadU16Le(const uint8_t* p) {
   return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-
-inline uint32_t ReadU32Le(const uint8_t* p) {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
 struct Fp8E4M3LutCpu {
