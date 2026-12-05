@@ -76,6 +76,8 @@ Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
   const Tensor* bias_tensor = context->Input<Tensor>(3);
   const Tensor* initial_state_tensor = context->Input<Tensor>(4);
   const Tensor* capture_count_tensor = context->Input<Tensor>(5);
+  const Tensor* pending_tensor = context->InputCount() > 11 ? context->Input<Tensor>(11) : nullptr;
+  const Tensor* pending_count_tensor = context->InputCount() > 12 ? context->Input<Tensor>(12) : nullptr;
 
   ORT_RETURN_IF_NOT(input_tensor != nullptr, "input is required");
   ORT_RETURN_IF_NOT(weight_tensor != nullptr, "weight is required");
@@ -119,10 +121,23 @@ Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
   ORT_RETURN_IF_NOT(initial_state_tensor->Shape() == state_shape,
                     "initial_state must have shape ", state_shape.ToString());
 
+  const TensorShape state_update_shape({batch_size, state_update_capacity_, channels});
+  ORT_RETURN_IF_NOT((pending_tensor == nullptr) == (pending_count_tensor == nullptr),
+                    "pending_state_update and pending_count must be provided together");
+  if (pending_tensor != nullptr) {
+    ORT_RETURN_IF_NOT(state_update_capacity_ > 0, "pending state updates require state_update_capacity > 0");
+    ORT_RETURN_IF_NOT(pending_tensor->Shape() == state_update_shape,
+                      "pending_state_update must have shape ", state_update_shape.ToString());
+    ORT_RETURN_IF_NOT(pending_count_tensor->Shape() == TensorShape({batch_size}),
+                      "pending_count must have shape (batch_size)");
+  }
+  const T* pending_data = pending_tensor != nullptr ? pending_tensor->Data<T>() : nullptr;
+  const int32_t* pending_counts = pending_count_tensor != nullptr ? pending_count_tensor->Data<int32_t>() : nullptr;
+
   Tensor* output_tensor = context->Output(0, input_shape);
   Tensor* final_state_tensor = context->Output(1, state_shape);
   Tensor* state_update_tensor =
-      context->Output(2, TensorShape({batch_size, state_update_capacity_, channels}));
+      context->Output(2, state_update_shape);
   if (state_update_tensor != nullptr && state_update_tensor->SizeInBytes() > 0) {
     std::memset(state_update_tensor->MutableDataRaw(), 0, state_update_tensor->SizeInBytes());
   }
@@ -159,10 +174,17 @@ Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
         const int64_t seq_len = end - start;
 
         const int64_t state_base = (b * channels + c) * pad;
+        const int64_t pending_n =
+            pending_counts != nullptr
+                ? std::clamp<int64_t>(pending_counts[b], 0, state_update_capacity_)
+                : 0;
         std::vector<float> window(static_cast<size_t>(pad + seq_len));
         std::vector<T> window_raw(static_cast<size_t>(pad + seq_len));
         for (int64_t i = 0; i < pad; ++i) {
-          const T v = init_state_data[state_base + i];
+          // Shift the stored window left by the pending values.
+          const int64_t j = i + pending_n;
+          const T v = j < pad ? init_state_data[state_base + j]
+                              : pending_data[(b * state_update_capacity_ + (j - pad)) * channels + c];
           window_raw[static_cast<size_t>(i)] = v;
           window[static_cast<size_t>(i)] = static_cast<float>(v);
         }
@@ -195,8 +217,13 @@ Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
           }
         }
 
+        // A deferred row (every token captured) keeps its post-pending window; its captures become the
+        // caller's pending updates for the next call.
+        const bool deferred_row = pending_counts != nullptr && state_update_data != nullptr && seq_len > 0 &&
+                                  std::min<int64_t>(capture_counts[b], state_update_capacity_) == seq_len;
+        const int64_t final_offset = deferred_row ? 0 : seq_len;
         for (int64_t i = 0; i < pad; ++i) {
-          final_state_data[state_base + i] = window_raw[static_cast<size_t>(seq_len + i)];
+          final_state_data[state_base + i] = window_raw[static_cast<size_t>(final_offset + i)];
         }
       },
       0);

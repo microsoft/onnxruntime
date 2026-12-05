@@ -58,8 +58,52 @@ stated width. Arrays are in stored field order, without padding.
 | 111..118 | EXL3_MUL1_1..8 | 16 | 2..16 | Input-tile-major `16x16` native EXL3 `mul1`, 1..8 bits/weight (`117`, `118`: `GatherPacked` and `MatMulPacked` only) |
 | 122 | EXL3_MUL1_2_5 | 16 | 5 | Input-tile-major `16x16` native EXL3 `mul1`, alternating 2/3-bit steps (`40 u16` per tile) |
 | 123 | EXL3_MUL1_3_5 | 16 | 7 | Input-tile-major `16x16` native EXL3 `mul1`, alternating 3/4-bit steps (`56 u16` per tile) |
+| 143 | PTQ1_0 | 128 | 28 | `qs: u8[24]`, `qh: u8[2]`, `d: f16`; base-3 trits decoding to `d * (-1, 0, 1)` (see [PTQ1_0](#ptq1_0); `GatherPacked` and `MatMulPacked` only) |
 
 Unlisted IDs in `100..199` (including `101..106`) remain reserved and unsupported.
+
+### PTQ1_0
+
+ID `143` is PrismML's ternary format (`GGML_TYPE_PTQ1_0` in
+[PrismML-Eng/llama.cpp commit `43f31f400c66dd44ce52a044119db77c271fed06`](https://github.com/PrismML-Eng/llama.cpp/tree/43f31f400c66dd44ce52a044119db77c271fed06));
+it is not part of the upstream ggml revision above. Each 128-element block stores
+`qs: u8[24]`, `qh: u8[2]`, then `d: f16`. A byte `b` holds base-3 digits in fixed-point
+order: digit `n` is `t(b, n) = ((u8(b * 3^n) * 3) >> 8) - 1`, which is in `{-1, 0, 1}`.
+Block element `i` decodes to `d * t`, where:
+
+- `i = 16*n + m` uses `t(qs[m], n)` for `n` in `0..4`, `m` in `0..15`;
+- `i = 80 + 8*n + m` uses `t(qs[16+m], n)` for `n` in `0..4`, `m` in `0..7`;
+- `i = 120 + 2*n + h` uses `t(qh[h], n)` for `n` in `0..3`, `h` in `0..1`.
+
+`MoEPacked` rejects PTQ1_0. On SM80+ CUDA `MatMulPacked` (FP16 or BF16 activations,
+no `global_scale`), activations are quantized per 32 elements to INT8 with step
+`amax / 127` and multiplied against the signed trits with INT32 accumulation
+(`dp4a` for `M <= 8`, INT8 tensor cores for `M > 8`), then scaled by `d` in FP32. This
+mirrors llama.cpp's `Q8_1` path and is approximate relative to floating-point
+multiplication; `d` is not rounded to the activation dtype, and
+`ep.cuda.matmul_packed_allow_unrounded_gemv` does not apply. For `M <= 8`, the
+per-32 activation step is stored as FP16. A sub-block containing NaN or Inf yields NaN
+outputs. Set `ORT_MATMUL_PACKED_PTQ1_FAST=0` before process startup to use the
+generic dequantizing kernels, which follow the default rounding contract.
+
+For `M > 8`, when tiling by output tiles would leave the last wave of CTAs mostly empty,
+the INT8 tensor-core path runs one persistent stream-K wave: a tile's K range can be split
+across CTAs whose FP32 partial sums are added in K order before the epilogue. The result
+is deterministic for a given device but can round differently from a single K pass. Set
+`ORT_MATMUL_PACKED_PTQ1_STREAMK=0` before process startup to always tile by output
+tiles (`2` forces stream-K wherever it applies).
+
+With `input_hadamard_block_size = 1024`, the PTQ1_0 fast path applies the input
+Hadamard inside its INT8 activation quantization and produces exactly the result of a
+separate `FastWalshHadamard` node followed by `MatMulPacked`; other block sizes and other
+paths transform A into a temporary first.
+
+For Q4_0 (`2`) with `M <= 8`, `N >= 256`, and `K >= 256`, SM80+ CUDA `MatMulPacked`
+uses a tensor-core GEMV that rounds weights to the activation dtype (the default
+contract) when `ep.cuda.matmul_packed_allow_unrounded_gemv=0`. When `K % 1024 == 0` and
+the weight rows are 16-byte aligned, it stages weights through shared memory with the same
+arithmetic and summation order (`ORT_MATMUL_PACKED_Q4_STAGED=0` disables staging). Set
+`ORT_MATMUL_PACKED_Q4_TC=0` before process startup to use the scalar GEMV instead.
 
 ### Native EXL3 mul1
 

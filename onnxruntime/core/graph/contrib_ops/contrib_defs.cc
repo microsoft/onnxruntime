@@ -1061,6 +1061,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "including when using float32 scratch buffers. Trellis formats use their own factored scales and "
                 "rotations with FP16-rounded rotated activations and codebook values, independent of this option; "
                 "on SM89 and SM120/SM121, Trellis prefill can use FP16 partial accumulation before FP32 reduction. "
+                "On SM80+ CUDA, PTQ1_0 quantizes activations per 32 elements to INT8 and accumulates in INT32 "
+                "for all M, independent of this option (see the format contract). "
                 "Kernel reduction orders can still differ. "
                 "CUDA execution requires weights in device memory.\n"
                 "Supported format IDs and their stable byte layouts are defined in the "
@@ -1089,6 +1091,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "cols_shards, 0] used for native EXL3 (111..118, 122, 123); each side is 0 (identity) or 1 with "
               "block=128, shards=1.",
               AttributeProto::INTS, OPTIONAL_VALUE)
+        .Attr("input_hadamard_block_size",
+              "Optional block size (power of two in [1, 4096] dividing K; 0 = none, the default) of a normalized "
+              "Sylvester Fast Walsh-Hadamard Transform applied to A first, exactly as "
+              "com.microsoft.FastWalshHadamard(A, input_hadamard_signs) with that block_size, including rounding "
+              "the transformed A to T1. Not supported with trellis packed types.",
+              AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "A", "Input activations [..., K].", "T1")
         .Input(1, "B", "Packed weight blob [N, row_bytes].", "T2")
         .Input(2, "global_scale",
@@ -1101,6 +1109,10 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "Tscale", OpSchema::Optional)
         .Input(4, "trellis_post",
                "Optional FP32 output signs/scales [N] for native EXL3 trellis-coded weights.",
+               "Tscale", OpSchema::Optional)
+        .Input(5, "input_hadamard_signs",
+               "Optional FP32 signs/scales [K] multiplied into A before the input Hadamard "
+               "(the pre_scale of FastWalshHadamard); requires input_hadamard_block_size.",
                "Tscale", OpSchema::Optional)
         .Output(0, "Y", "Output activations [..., N].", "TOut")
         .TypeConstraint("T1", {"tensor(bfloat16)", "tensor(float16)"}, "Activation type.")
@@ -1139,6 +1151,44 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             *y_shape->add_dim() = a_shape.dim(i);
           }
           y_shape->add_dim()->set_dim_value(n);
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    FastWalshHadamard, 1,
+    OpSchema()
+        .SetDoc("Blockwise normalized Sylvester Fast Walsh-Hadamard Transform along the last dimension: "
+                "Y = post_scale * (H_block(X * pre_scale) / sqrt(block_size)), accumulated in float32.")
+        .Attr("block_size",
+              "Hadamard block size (power of two in [1, 4096]) dividing the last dimension K.",
+              AttributeProto::INT)
+        .Input(0, "X", "Input tensor of shape [..., K].", "T")
+        .Input(1, "pre_scale", "Optional FP32 scale/sign vector of shape [K] applied before H_block.",
+               "Tscale", OpSchema::Optional)
+        .Input(2, "post_scale", "Optional FP32 scale/sign vector of shape [K] applied after H_block.",
+               "Tscale", OpSchema::Optional)
+        .Output(0, "Y", "Transformed output tensor of shape [..., K].", "T")
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"}, "Activation type.")
+        .TypeConstraint("Tscale", {"tensor(float)"}, "FP32 rotation sign/scale type.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          const int64_t block_size = getAttribute(ctx, "block_size", 0);
+          if (block_size <= 0 || block_size > 4096 || (block_size & (block_size - 1)) != 0) {
+            fail_shape_inference("FastWalshHadamard block_size must be a power of two in [1, 4096]; got ", block_size);
+          }
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          if (!hasInputShape(ctx, 0)) return;
+          const auto& x_shape = getInputShape(ctx, 0);
+          if (x_shape.dim_size() < 1) {
+            fail_shape_inference("FastWalshHadamard input X must have rank >= 1.");
+          }
+          const auto& last_dim = x_shape.dim(x_shape.dim_size() - 1);
+          if (last_dim.has_dim_value()) {
+            const int64_t k = last_dim.dim_value();
+            if (k <= 0 || (k % block_size) != 0) {
+              fail_shape_inference("FastWalshHadamard last dimension K=", k,
+                                   " must be positive and divisible by block_size=", block_size);
+            }
+          }
+          propagateShapeFromInputToOutput(ctx, 0, 0);
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(

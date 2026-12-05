@@ -125,6 +125,81 @@ __device__ __forceinline__ bool IsRecurrentTailRow(const VariantPack<T>& pack,
          (p.short_row_tail_pass && seq_len < kChunkedMinTokens);
 }
 
+// In deferred mode a row whose capture covers every token keeps final_state at the state before its tokens.
+template <typename T>
+__device__ __forceinline__ bool IsDeferredRow(const VariantPack<T>& pack, const KernelParams& p, int b,
+                                              int seq_len) {
+  if (!pack.defer_state_update || seq_len <= 0 || pack.capture_count == nullptr || p.state_update_capacity <= 0) {
+    return false;
+  }
+  const int capped = max(0, min(pack.capture_count[b], p.state_update_capacity));
+  return capped == seq_len;
+}
+
+template <typename T>
+__device__ __forceinline__ int PendingCount(const VariantPack<T>& pack, const KernelParams& p, int b) {
+  if (pack.pending_count == nullptr || pack.pending_state_update == nullptr) return 0;
+  return max(0, min(pack.pending_count[b], p.state_update_capacity));
+}
+
+// Offsets of transition `t` inside one row of the compact state_update layout (shared by the captured output
+// and the pending input).
+struct CapsuleOffsets {
+  int64_t row_width;
+  int64_t decay;  // decay of (t, hv), first of d_k entries when the decay is per key dim
+  int64_t key;    // key of (t, hk), d_k entries
+  int64_t delta;  // delta of (t, hv), d_v entries
+};
+
+__device__ __forceinline__ CapsuleOffsets CapsuleOffsetsFor(const KernelParams& p, int t, int hv, int hk,
+                                                            int d_k, int d_v) {
+  const int64_t decay_width =
+      p.decay_per_key_dim_flag ? static_cast<int64_t>(p.num_heads_v) * d_k : p.num_heads_v;
+  CapsuleOffsets o;
+  o.row_width = static_cast<int64_t>(p.state_update_capacity) *
+                (decay_width + p.num_heads_k * d_k + p.num_heads_v * d_v);
+  o.decay = p.decay_per_key_dim_flag ? (static_cast<int64_t>(t) * p.num_heads_v + hv) * d_k
+                                     : static_cast<int64_t>(t) * p.num_heads_v + hv;
+  o.key = static_cast<int64_t>(p.state_update_capacity) * decay_width +
+          (static_cast<int64_t>(t) * p.num_heads_k + hk) * d_k;
+  o.delta = static_cast<int64_t>(p.state_update_capacity) * (decay_width + p.num_heads_k * d_k) +
+            (static_cast<int64_t>(t) * p.num_heads_v + hv) * d_v;
+  return o;
+}
+
+// Folds the pending transitions of row b into one state element (value column `col`, key index `k`) with the
+// arithmetic of GenAI's replay: s = s * decay; s = fma(key, delta, s).
+template <typename T>
+__device__ __forceinline__ float ApplyPendingElement(const VariantPack<T>& pack, const KernelParams& p, int b,
+                                                     int pending, int hv, int hk, int col, int k, int d_k,
+                                                     int d_v, float s) {
+  const float* row = pack.pending_state_update +
+                     static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, d_k, d_v).row_width;
+  for (int t = 0; t < pending; ++t) {
+    const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, d_k, d_v);
+    const float decay = row[o.decay + (p.decay_per_key_dim_flag ? k : 0)];
+    s *= decay;
+    s = fmaf(row[o.key + k], row[o.delta + col], s);
+  }
+  return s;
+}
+
+// Deferred mode for the engines that do not fold pending transitions themselves: writes
+// final_state = initial_state + pending transitions, after which the engine runs from final_state.
+template <typename T>
+__global__ void GatedDeltaNetApplyPendingKernel(VariantPack<T> pack, KernelParams p, int d_k, int d_v) {
+  const int b = blockIdx.x, hv = blockIdx.y;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+  const int pending = PendingCount(pack, p, b);
+  const int64_t base = (static_cast<int64_t>(b) * p.num_heads_v + hv) * static_cast<int64_t>(d_v) * d_k;
+  for (int idx = blockIdx.z * blockDim.x + threadIdx.x; idx < d_v * d_k; idx += gridDim.z * blockDim.x) {
+    const int col = idx / d_k, k = idx - col * d_k;
+    float s = pack.initial_state != nullptr ? pack.initial_state[base + idx] : 0.0f;
+    s = ApplyPendingElement(pack, p, b, pending, hv, hk, col, k, d_k, d_v, s);
+    pack.final_state[base + idx] = s;
+  }
+}
+
 // Padded leading dimensions. A row stride of DK halves (256 B) makes every mma fragment
 // load hit the same shared-memory bank across the 8 rows a warp reads, costing an 8-way
 // conflict per load; +8 halves (+4 floats) staggers them.
@@ -765,11 +840,70 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
   // contiguous run: each of the kRegs accesses is then its own fully coalesced warp
   // transaction, and the extra requests in flight beat the single wide float4 a contiguous
   // run would allow (measured 5.86 us against 6.37 us at the Qwen3.8 decode shape).
+  // Pending transitions are loaded before the state so all of these independent loads are in flight together;
+  // folding them one dependent load at a time would serialize several memory round trips per warp.
+  constexpr int kFoldRegs = 4;
+  const int pending = PendingCount(pack, p, b);
+  const float* pending_row =
+      pending > 0 ? pack.pending_state_update +
+                        static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, DK, d_v).row_width
+                  : nullptr;
+  const bool fast_fold = pending > 0 && pending <= kFoldRegs && !decay_per_key_dim;
+  float fold_key[kFoldRegs][kRegs];
+  float fold_decay[kFoldRegs];
+  float fold_delta[kFoldRegs];
+  if (fast_fold) {
+#pragma unroll
+    for (int t = 0; t < kFoldRegs; ++t) {
+      if (t < pending) {
+        const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, d_v);
+        fold_decay[t] = pending_row[o.decay];
+        fold_delta[t] = pending_row[o.delta + col];
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          fold_key[t][i] = pending_row[o.key + lane + i * 32];
+        }
+      }
+    }
+  }
+
   float s[kRegs];
 #pragma unroll
   for (int i = 0; i < kRegs; ++i) {
     const int k = lane + i * 32;
     s[i] = pack.initial_state != nullptr ? pack.initial_state[st_off + k] : 0.0f;
+  }
+
+  if (fast_fold) {
+#pragma unroll
+    for (int t = 0; t < kFoldRegs; ++t) {
+      if (t < pending) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          s[i] *= fold_decay[t];
+          s[i] = fmaf(fold_key[t][i], fold_delta[t], s[i]);
+        }
+      }
+    }
+  } else if (pending > 0) {
+    for (int t = 0; t < pending; ++t) {
+      const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, d_v);
+      const float delta = pending_row[o.delta + col];
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        const int k = lane + i * 32;
+        s[i] *= pending_row[o.decay + (decay_per_key_dim ? k : 0)];
+        s[i] = fmaf(pending_row[o.key + k], delta, s[i]);
+      }
+    }
+  }
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+    // Each lane rewrites only the elements it already read, so aliasing initial_state is safe.
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      pack.final_state[st_off + lane + i * 32] = s[i];
+    }
   }
 
   for (int t = 0; t < seq_len; ++t) {
@@ -873,7 +1007,7 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
     }
   }
 
-  if (pack.final_state != nullptr) {
+  if (pack.final_state != nullptr && !deferred_row) {
 #pragma unroll
     for (int i = 0; i < kRegs; ++i) {
       pack.final_state[st_off + lane + i * 32] = s[i];
@@ -938,12 +1072,75 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
   const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * kDV;
   const int64_t st_off = (static_cast<int64_t>(b) * p.num_heads_v + hv) * kDV * DK + static_cast<int64_t>(col) * DK;
 
+  // Pending transitions (deferred state updates) are loaded together with the state so their latency overlaps.
+  constexpr int kFoldRegs = 4;
+  const int pending = PendingCount(pack, p, b);
+  const float* pending_row =
+      pending > 0 ? pack.pending_state_update +
+                        static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, DK, kDV).row_width
+                  : nullptr;
+  float4 fold_key[kFoldRegs][4];
+  float fold_decay[kFoldRegs];
+  float fold_delta[kFoldRegs];
+#pragma unroll
+  for (int t = 0; t < kFoldRegs; ++t) {
+    if (t < pending) {
+      const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, kDV);
+      fold_decay[t] = pending_row[o.decay];
+      fold_delta[t] = pending_row[o.delta + col];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float* kp = pending_row + o.key + 32 * i + 4 * j;
+        fold_key[t][i] = make_float4(kp[0], kp[1], kp[2], kp[3]);
+      }
+    }
+  }
+
   float4 st[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     st[i] = pack.initial_state != nullptr
                 ? *reinterpret_cast<const float4*>(pack.initial_state + st_off + 32 * i + 4 * j)
                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  if (pending > 0) {
+    for (int t = 0; t < pending; ++t) {
+      float decay, delta;
+      float4 kk[4];
+      if (t < kFoldRegs) {
+        // Indexing the register arrays needs a compile-time index.
+#pragma unroll
+        for (int u = 0; u < kFoldRegs; ++u) {
+          if (u == t) {
+            decay = fold_decay[u];
+            delta = fold_delta[u];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) kk[i] = fold_key[u][i];
+          }
+        }
+      } else {
+        const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, kDV);
+        decay = pending_row[o.decay];
+        delta = pending_row[o.delta + col];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float* kp = pending_row + o.key + 32 * i + 4 * j;
+          kk[i] = make_float4(kp[0], kp[1], kp[2], kp[3]);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        st[i].x = fmaf(kk[i].x, delta, st[i].x * decay);
+        st[i].y = fmaf(kk[i].y, delta, st[i].y * decay);
+        st[i].z = fmaf(kk[i].z, delta, st[i].z * decay);
+        st[i].w = fmaf(kk[i].w, delta, st[i].w * decay);
+      }
+    }
+  }
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = st[i];
   }
   // Lane j of a column holds token j's value of the column.
   const float v_lane =
@@ -1025,7 +1222,7 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
     for (int t = run_len; t < seq_len; ++t) pack.output[(tok_base + t) * v_stride + hv * kDV + col] = static_cast<T>(0.0f);
   }
 
-  if (pack.final_state != nullptr) {
+  if (pack.final_state != nullptr && !deferred_row) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = st[i];
   }
@@ -1076,13 +1273,23 @@ __global__ __launch_bounds__(kThreads) void GatedDeltaNetRecurrentKernel(Variant
 
   // Read the whole incoming state before anything is written back: initial_state and
   // final_state are permitted to be the same allocation.
+  const int pending = PendingCount(pack, p, b);
   for (int idx = tid; idx < d_k * d_v; idx += kThreads) {
     const int r = idx / d_v, c = idx % d_v;
-    S[idx] = pack.initial_state != nullptr
-                 ? pack.initial_state[st_off + static_cast<int64_t>(c) * d_k + r]
-                 : 0.0f;
+    float s0 = pack.initial_state != nullptr
+                   ? pack.initial_state[st_off + static_cast<int64_t>(c) * d_k + r]
+                   : 0.0f;
+    if (pending > 0) s0 = ApplyPendingElement(pack, p, b, pending, hv, hk, c, r, d_k, d_v, s0);
+    S[idx] = s0;
   }
   __syncthreads();
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+    for (int idx = tid; idx < d_k * d_v; idx += kThreads) {
+      const int r = idx / d_v, c = idx % d_v;
+      pack.final_state[st_off + static_cast<int64_t>(c) * d_k + r] = S[idx];
+    }
+  }
 
   for (int t = 0; t < seq_len; ++t) {
     const int64_t tok = tok_base + t;
@@ -1187,7 +1394,7 @@ __global__ __launch_bounds__(kThreads) void GatedDeltaNetRecurrentKernel(Variant
     __syncthreads();
   }
 
-  if (pack.final_state != nullptr) {
+  if (pack.final_state != nullptr && !deferred_row) {
     for (int idx = tid; idx < d_k * d_v; idx += kThreads) {
       const int r = idx / d_v, c = idx % d_v;
       pack.final_state[st_off + static_cast<int64_t>(c) * d_k + r] = S[idx];
@@ -1320,6 +1527,22 @@ static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& 
   p.decay_per_key_dim_flag = desc.decay_per_key_dim ? 1 : 0;
   p.dt_bias_per_key_dim_flag = desc.dt_bias_per_key_dim ? 1 : 0;
   p.bf16_precision = desc.bf16_precision;
+
+  if ((plan.engine == Engine::kChunkedSplit || plan.engine == Engine::kChunked) && pack.pending_count != nullptr) {
+    // The chunked engines read the state once per CTA in their own layout and do not fold pending
+    // transitions, so fold them into final_state first and run the engine in place from there.
+    ORT_RETURN_IF_NOT(pack.final_state != nullptr, "GatedDeltaNet: pending_state_update requires final_state");
+    const int threads = 256;
+    const dim3 grid(desc.batch, desc.num_heads_v, (desc.head_size_v * desc.head_size_qk + threads * 4 - 1) / (threads * 4));
+    GatedDeltaNetApplyPendingKernel<T><<<grid, threads, 0, stream>>>(pack, p, desc.head_size_qk, desc.head_size_v);
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    VariantPack<T> folded = pack;
+    folded.initial_state = pack.final_state;
+    folded.pending_state_update = nullptr;
+    folded.pending_count = nullptr;
+    return LaunchGatedDeltaNetTypedGates<T, InputTypeGates>(desc, plan, folded, scale, max_threads_per_block,
+                                                            max_shared_memory_per_block, stream);
+  }
 
   if (plan.engine == Engine::kChunkedSplit) {
     if (pack.active_rows != nullptr) {

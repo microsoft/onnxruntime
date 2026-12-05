@@ -80,6 +80,8 @@ enum GgmlType : int {
   kPackedTypeExl3Mul1_8 = 118,
   kPackedTypeExl3Mul1_2_5 = 122,
   kPackedTypeExl3Mul1_3_5 = 123,
+  // PrismML dense base-3 ternary format (128 trits + FP16 scale in 28 bytes = 1.75 bits/weight).
+  kGgmlTypePTQ1_0 = 143,
 };
 
 inline bool IsExl3Type(int64_t packed_type) {
@@ -125,6 +127,7 @@ inline bool IsGgmlTypeSupported(int64_t ggml_type) {
     case kGgmlTypeIQ2_S:
     case kGgmlTypeIQ4_XS:
     case kGgmlTypeQ2_0:
+    case kGgmlTypePTQ1_0:
       return true;
     default:
       return false;
@@ -244,6 +247,10 @@ inline bool GgmlTypeBlockInfo(int ggml_type, int64_t& block_elems, int64_t& bloc
     case kGgmlTypeQ2_0:
       block_elems = 64;
       block_bytes = 18;
+      return true;
+    case kGgmlTypePTQ1_0:
+      block_elems = 128;
+      block_bytes = 28;
       return true;
     case kPackedTypeExl3Mul1_1:
     case kPackedTypeExl3Mul1_2:
@@ -1636,6 +1643,42 @@ inline bool DequantizeGgufRowCpu(const uint8_t* src, int ggml_type, int64_t K, f
             y[j + 8] = dh * static_cast<float>(kvalues_fp4[codes[j] >> 4]);
           }
           y += 16;
+        }
+      }
+      return true;
+    }
+    case kGgmlTypePTQ1_0: {
+      static constexpr uint8_t kPow3[5] = {1, 3, 9, 27, 81};
+      const int64_t nb = K / 128;
+      for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t* blk = src + i * 28;
+        const uint8_t* qs = blk;
+        const uint8_t* qh = blk + 24;
+        const float d = Fp16BitsToFloatCpu(ReadU16Le(blk + 26));
+        float* y = dst + i * 128;
+        for (int n = 0; n < 5; ++n) {
+          const uint8_t p3 = kPow3[n];
+          for (int m = 0; m < 16; ++m) {
+            const uint8_t q = static_cast<uint8_t>(qs[m] * p3);
+            const int trit = static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+            y[n * 16 + m] = static_cast<float>(trit) * d;
+          }
+        }
+        for (int n = 0; n < 5; ++n) {
+          const uint8_t p3 = kPow3[n];
+          for (int m = 0; m < 8; ++m) {
+            const uint8_t q = static_cast<uint8_t>(qs[16 + m] * p3);
+            const int trit = static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+            y[80 + n * 8 + m] = static_cast<float>(trit) * d;
+          }
+        }
+        for (int n = 0; n < 4; ++n) {
+          const uint8_t p3 = kPow3[n];
+          for (int h = 0; h < 2; ++h) {
+            const uint8_t q = static_cast<uint8_t>(qh[h] * p3);
+            const int trit = static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+            y[120 + n * 2 + h] = static_cast<float>(trit) * d;
+          }
         }
       }
       return true;

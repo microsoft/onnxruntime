@@ -327,6 +327,17 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
                           state_update_active->Shape()[0] == 1,
                       "state_update_active must be [1]");
   }
+  const Tensor* pending_state_update = context->Input<Tensor>(11);
+  const Tensor* pending_count = context->Input<Tensor>(12);
+  ORT_RETURN_IF_NOT((pending_state_update == nullptr) == (pending_count == nullptr),
+                    "pending_state_update and pending_count must be provided together");
+  if (pending_count != nullptr) {
+    ORT_RETURN_IF_NOT(state_update_capacity_ > 0,
+                      "pending_state_update requires a positive state_update_capacity");
+    ORT_RETURN_IF_NOT(initial_state != nullptr, "pending_state_update requires initial_state");
+    ORT_RETURN_IF_NOT(pending_count->Shape().NumDimensions() == 1 && pending_count->Shape()[0] == batch,
+                      "pending_count must be [batch]");
+  }
 
   const int out_heads = std::max(num_heads_q, num_heads_v);
   TensorShapeVector out_dims(q_shape.GetDims().begin(), q_shape.GetDims().begin() + token_dims);
@@ -343,6 +354,13 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
                                      (decay_capture_width + num_heads_k * head_size_qk +
                                       num_heads_v * head_size_v);
   Tensor* state_update = context->Output(2, TensorShape{batch, state_update_width});
+  if (pending_state_update != nullptr) {
+    ORT_RETURN_IF_NOT(pending_state_update->Shape().NumDimensions() == 2 &&
+                          pending_state_update->Shape()[0] == batch &&
+                          pending_state_update->Shape()[1] == state_update_width,
+                      "pending_state_update must be [batch, ", state_update_width, "]");
+    ORT_RETURN_IF_NOT(final_state != nullptr, "pending_state_update requires the present_state output");
+  }
 
   gdn::Descriptor desc{};
   desc.total_tokens = total_tokens;
@@ -486,6 +504,11 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   pack.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
   pack.final_state = final_state != nullptr ? final_state->MutableData<float>() : nullptr;
   pack.state_update = state_update != nullptr ? state_update->MutableData<float>() : nullptr;
+  if (pending_count != nullptr) {
+    pack.pending_state_update = pending_state_update->Data<float>();
+    pack.pending_count = pending_count->Data<int32_t>();
+    pack.defer_state_update = true;
+  }
   // A batch-1 verify window only needs the rows the MoE offload computes (see VariantPack::active_rows and
   // core/providers/cuda/decode_active_rows.h).
   static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_ACTIVE_ROWS", 1) != 0;

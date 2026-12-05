@@ -1569,7 +1569,10 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   }
 
   if (use_cudnn_paged) {
-    ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.cudnn_allocator));
+    data.cudnn_allocator = Info().GetAllocator(OrtMemType::OrtMemTypeDefault);
+    if (!data.cudnn_allocator) {
+      ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.cudnn_allocator));
+    }
     data.cudnn_handle = static_cast<void*>(GetCudnnHandle(context));
     data.cudnn_scale = cudnn_scale;
     data.cudnn_debug_info = kernel_options_->AllowDebugInfo();

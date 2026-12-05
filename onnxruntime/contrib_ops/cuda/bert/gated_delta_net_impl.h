@@ -34,6 +34,14 @@ struct VariantPack {
   T* output = nullptr;                     // [total_tokens, max(Hq,Hv), V]
   float* final_state = nullptr;            // [B, Hv, V, K]
   float* state_update = nullptr;           // [B, C * (Hv + Hk*K + Hv*V)]
+  // Deferred state update (both null or both set). pending_state_update has the state_update layout and holds
+  // transitions captured by an earlier step that the caller has not folded into initial_state yet; the first
+  // pending_count[b] of them are applied to row b before its tokens. In this mode a row whose capture covers
+  // all its tokens writes the state after the pending transitions (not after its tokens) to final_state, and
+  // the caller passes this step's captures as the next step's pending transitions.
+  const float* pending_state_update = nullptr;  // [B, C * (Hv + Hk*K + Hv*V)]
+  const int32_t* pending_count = nullptr;       // [B]
+  bool defer_state_update = false;              // deferred mode is active (pending inputs bound)
   // Device scalar with the number of leading tokens a batch-1 speculative verify window needs (the row count
   // the MoE offload computes); a value in [1, tokens) lets the staged decode kernel stop there. Null otherwise.
   const int64_t* active_rows = nullptr;
