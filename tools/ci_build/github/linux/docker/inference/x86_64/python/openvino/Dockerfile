@@ -2,7 +2,7 @@
 ARG BASEIMAGE
 FROM ${BASEIMAGE}
 
-ARG BUILD_UID=1000
+ARG BUILD_UID=1001
 ARG BUILD_USER=onnxruntimedev
 
 # Switch to root for system-level installations

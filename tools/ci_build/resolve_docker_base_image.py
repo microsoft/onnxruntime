@@ -18,15 +18,20 @@ from pathlib import Path
 
 DOCKER_DIR = Path(__file__).resolve().parent / "github" / "linux" / "docker"
 MANIFEST_PATH = DOCKER_DIR / "base-images.json"
+# GitHub Actions pulls from the public GHCR mirror; Azure Pipelines pulls the same digests from ACR.
+DEFAULT_REGISTRY = "ghcr"
 
 
 def load_manifest():
     with MANIFEST_PATH.open(encoding="utf-8") as stream:
         manifest = json.load(stream)
+    for name, registry in manifest["registries"].items():
+        if not isinstance(registry, str) or not re.fullmatch(r"[a-z0-9._-]+(/[a-z0-9._-]+)*", registry):
+            raise ValueError(f"Invalid registry {name!r}")
     for family, image in manifest["images"].items():
-        repository, digest, tag = (image.get(field) for field in ("repository", "digest", "tag"))
-        if not isinstance(repository, str) or not re.fullmatch(r"[a-z0-9._/-]+", repository):
-            raise ValueError(f"Invalid repository for image family {family!r}")
+        digest, tag = (image.get(field) for field in ("digest", "tag"))
+        if not re.fullmatch(r"[a-z0-9._-]+", family):
+            raise ValueError(f"Invalid image family {family!r}")
         if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValueError(f"Invalid digest for image family {family!r}")
         if not isinstance(tag, str) or not re.fullmatch(r"[\w][\w.-]{0,127}", tag, flags=re.ASCII):
@@ -37,16 +42,17 @@ def load_manifest():
     return manifest
 
 
-def resolve_family(family, manifest=None):
+def resolve_family(family, manifest=None, registry=DEFAULT_REGISTRY):
     if manifest is None:
         manifest = load_manifest()
     if family not in manifest["images"]:
         raise ValueError(f"Unknown Docker base-image family: {family!r}")
-    image = manifest["images"][family]
-    return f"{image['repository']}@{image['digest']}"
+    if registry not in manifest["registries"]:
+        raise ValueError(f"Unknown Docker base-image registry: {registry!r}")
+    return f"{manifest['registries'][registry]}/{family}@{manifest['images'][family]['digest']}"
 
 
-def resolve_build_args(dockerfile, build_args="", family=""):
+def resolve_build_args(dockerfile, build_args="", family="", registry=DEFAULT_REGISTRY):
     arguments = shlex.split(build_args)
     base_images = []
     for index, argument in enumerate(arguments):
@@ -75,7 +81,7 @@ def resolve_build_args(dockerfile, build_args="", family=""):
             relative = ""
         family = manifest["dockerfile_defaults"].get(relative, "")
     if family:
-        arguments.extend(["--build-arg", f"BASEIMAGE={resolve_family(family, manifest)}"])
+        arguments.extend(["--build-arg", f"BASEIMAGE={resolve_family(family, manifest, registry)}"])
     return arguments
 
 
@@ -84,14 +90,19 @@ def main():
     parser.add_argument("--family", default="", help="Image family from base-images.json.")
     parser.add_argument("--dockerfile", help="Dockerfile whose default family should be used.")
     parser.add_argument("--build-args", default="", help="Additional Docker build arguments.")
+    parser.add_argument(
+        "--registry",
+        default=DEFAULT_REGISTRY,
+        help="Registry name from base-images.json. Defaults to the GitHub Actions (GHCR) mirror.",
+    )
     args = parser.parse_args()
     if not args.dockerfile and not args.family:
         parser.error("Specify --dockerfile or --family")
     try:
         if args.dockerfile:
-            result = shlex.join(resolve_build_args(args.dockerfile, args.build_args, args.family))
+            result = shlex.join(resolve_build_args(args.dockerfile, args.build_args, args.family, args.registry))
         else:
-            result = resolve_family(args.family)
+            result = resolve_family(args.family, registry=args.registry)
         if "\n" in result or "\r" in result:
             raise ValueError("Resolved Docker arguments must be a single line")
     except (KeyError, ValueError, OSError) as error:

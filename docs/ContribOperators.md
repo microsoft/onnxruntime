@@ -86,6 +86,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.MoEPacked">com.microsoft.MoEPacked</a>
   * <a href="#com.microsoft.MulInteger">com.microsoft.MulInteger</a>
   * <a href="#com.microsoft.MultiHeadAttention">com.microsoft.MultiHeadAttention</a>
+  * <a href="#com.microsoft.MultiHeadLatentAttention">com.microsoft.MultiHeadLatentAttention</a>
   * <a href="#com.microsoft.MurmurHash3">com.microsoft.MurmurHash3</a>
   * <a href="#com.microsoft.NGramHashMapping">com.microsoft.NGramHashMapping</a>
   * <a href="#com.microsoft.NGramRepeatBlock">com.microsoft.NGramRepeatBlock</a>
@@ -4072,10 +4073,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 
   Fused causal convolution, selective state-space recurrence and gated grouped RMS normalization.
   This Bolt-specific operator processes one sequence per invocation, not a batch of independent sequences.
-  Currently requires head_dim=64, d_state=128, 1<=R<=16.
+  Currently requires head_dim=64, d_state=128, R>=1.
   projection[R, 2*di+2*n_groups*d_state+heads] packs [gate, xBC, dt], di=heads*head_dim.
   state_row is a device int32[1] selecting the starting snapshot (0<=state_row<slots).
-  conv_state and ssm_state must have the same slots dimension, with slots>=R.
+  conv_state and ssm_state must have the same slots dimension, with slots>=1.
   Convolution has four taps, with BF16 SiLU output. The FP32 recurrence is
   dt=max(softplus(projection_dt+dt_bias),time_step_min),
   S=exp(A_negative*dt)*S+(dt*x)*B, readout=D*x+sum(C*S).
@@ -4083,11 +4084,13 @@ This version of the operator has been available since version 1 of the 'com.micr
   Readout sums four ordered FP32 partitions of d_state, except when R=1 and slots=1,
   which uses two partitions. Single-row replay with slots>1 retains the multi-row readout order.
   Readout is gated by FP32 SiLU(gate), normalized per group, scaled by norm_weight and rounded to BF16.
-  Every processed token writes its post-token convolution and SSM snapshot to the corresponding output row.
+  When R<=slots, every processed token writes its post-token convolution and SSM snapshot to row 0..R-1
+  and slots R..slots-1 are preserved. When R>slots, only the trailing slots tokens (R-slots..R-1) write
+  their post-token snapshots to rows 0..slots-1 so row slots-1 holds the final state.
   The final/accepted state is chosen by the caller through state_row on the next invocation.
-  Input states may alias their corresponding outputs. Slots R..slots-1 are preserved.
+  Input states may alias their corresponding outputs.
   xbc and readout are independently optional debug outputs; omitted intermediates use internal workspace.
-  If state_row is outside [0,slots), rows 0..R-1 of conv_snapshots and ssm_snapshots
+  If state_row is outside [0,slots), rows 0..min(R,slots)-1 of conv_snapshots and ssm_snapshots
   and all of Y, xbc and readout are NaN; no error is raised.
   No accepted-length truncation, hidden mutable state, host reads or synchronization is performed.
 
@@ -5065,7 +5068,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>B</tt> : T2</dt>
 <dd>Packed weight blob [N, row_bytes].</dd>
 <dt><tt>global_scale</tt> (optional) : Tscale</dt>
-<dd>Optional scalar FP32 multiplier for NVFP4, applied to FP32 accumulation before the output cast.</dd>
+<dd>Optional scalar FP32 multiplier for NVFP4, applied to FP32 accumulation before the output cast. BF16 CUDA prefill (M > 8) applies it in the cuBLAS GEMM epilogue, which can round one unit in the last place differently from an FP32 multiply followed by the cast.</dd>
 </dl>
 
 #### Outputs
@@ -5243,9 +5246,11 @@ This version of the operator has been available since version 1 of the 'com.micr
   
   With full-score outputs, optional projection_weight is an ordinary dense, unquantized T tensor
   (num_experts, width). In this case logits is a rank-two activation tensor (total_tokens, width),
-  width is positive and divisible by 256, and the projection accumulates in FP32 before sigmoid.
-  The projected CUDA kernel preserves per-lane accumulation and warp-tree reduction without an
-  intermediate T rounding boundary. Projection requires full-score outputs.
+  width is positive and divisible by 256, and the projection accumulates in FP32 before sigmoid
+  without an intermediate T rounding boundary. The CUDA FP32 reduction order depends on the row count
+  (one warp per row and expert for most small batches, a four-warp K split for exactly 8 rows, and a
+  cuBLAS GEMM for more than 16 rows), so a token's scores can differ in the last bits across row counts.
+  Projection requires full-score outputs.
 
 #### Version
 
@@ -5319,11 +5324,11 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>k</tt> : int</dt>
 <dd>Number of selected experts per token: 1..16 for legacy softmax routing, 1..32 with full router_weights; at most num_experts. Full-score selection compares routing scores in FP32, with lower expert IDs for ties, and the order +infinity > finite > -infinity > NaN.</dd>
 <dt><tt>normalize_routing_weights</tt> : int</dt>
-<dd>Whether to renormalize selected mixing values (or legacy softmax probabilities). Full-score normalization uses selected-rank FP32 summation and multiplication by its reciprocal, or zero coefficients when the sum is zero.</dd>
+<dd>Whether to renormalize selected mixing values (or legacy softmax probabilities). Full-score normalization uses selected-rank FP32 summation and multiplication by its reciprocal (division by the sum plus routing_epsilon when routing_epsilon > 0), or zero coefficients when that denominator is zero.</dd>
 <dt><tt>routed_scaling_factor</tt> : float</dt>
-<dd>Post-normalization multiplier applied to selected FP32 routing weights before expert aggregation. Default is 1.0.</dd>
+<dd>Post-normalization multiplier applied to selected FP32 routing weights before expert aggregation. Requires router_weights; legacy softmax routing only accepts the default 1.0.</dd>
 <dt><tt>routing_epsilon</tt> : float</dt>
-<dd>Epsilon added to the selected-weight sum denominator when normalize_routing_weights=1. Default is 0.0.</dd>
+<dd>Epsilon added to the selected-weight sum denominator when normalize_routing_weights=1. Requires router_weights; legacy softmax routing only accepts the default 0.0.</dd>
 <dt><tt>up_type</tt> : int</dt>
 <dd>Stable packed-format ID of up_experts_weights; required for swiglu. Only contract-listed IDs are supported.</dd>
 </dl>
@@ -5481,6 +5486,77 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain QK output to float32 or float16 tensors, independent of input type or output type.</dd>
 <dt><tt>M</tt> : tensor(int32)</dt>
 <dd>Constrain mask to integer types</dd>
+</dl>
+
+
+### <a name="com.microsoft.MultiHeadLatentAttention"></a><a name="com.microsoft.multiheadlatentattention">**com.microsoft.MultiHeadLatentAttention**</a>
+
+  Multi-head latent attention (MLA) in absorbed form, with a KV cache, as used by DeepSeek-V2 and DeepSeek-V3.
+  
+  All query heads attend over one cache of latent rows. Each cached row (head_size wide) is the key for every head, and
+  channels [v_offset, v_offset + v_head_size) of the same row are the value. The caller folds the key up-projection into
+  the query and the value up-projection into the output projection, so the op never materializes per-head keys or values.
+  In DeepSeek-V2 and DeepSeek-V3 a row is the 512-channel latent followed by the 64 RoPE channels: head_size = 576,
+  v_head_size = 512 and v_offset = 0.
+  
+  The cache contract is GroupQueryAttention's with kv_num_heads = 1 and do_rotary = 0. A first prompt
+  (sequence_length == total_sequence_length) writes its rows from row 0, and an entry may be right-padded
+  (seqlens_k + 1 < sequence_length). Otherwise the new rows in 'key' are written at rows
+  [seqlens_k + 1 - sequence_length, seqlens_k + 1) of each batch entry. present_kv has length
+  max(total_sequence_length, past length); past_kv and present_kv may share one buffer of length max_sequence_length.
+  Only filled rows are read, and new tokens attend causally.
+  
+  With v_offset = 0 the cache has the layout PagedAttention uses with kv_cache_layout = LATENT, restricted to one
+  block per sequence.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>num_heads</tt> : int (required)</dt>
+<dd>Number of attention heads for q</dd>
+<dt><tt>scale</tt> : float (required)</dt>
+<dd>Scale applied to Q*K' before softmax. Required: after absorption it is the original model's 1/sqrt(qk_nope_head_dim + qk_rope_head_dim), times any RoPE scaling factor, not 1/sqrt(head_size).</dd>
+<dt><tt>v_head_size</tt> : int (required)</dt>
+<dd>Width of the value read from each cached row, and of each output head (kv_lora_rank). Must satisfy 0 < v_head_size and v_offset + v_head_size <= head_size.</dd>
+<dt><tt>v_offset</tt> : int</dt>
+<dd>First channel of the value within each cached row. 0 when rows are stored as [latent | rope], rope_dim when stored as [rope | latent]. Default value is 0.</dd>
+</dl>
+
+#### Inputs
+
+<dl>
+<dt><tt>query</tt> : T</dt>
+<dd>Absorbed query with shape (batch_size, sequence_length, num_heads * head_size), RoPE already applied.</dd>
+<dt><tt>key</tt> : T</dt>
+<dd>New latent rows with shape (batch_size, sequence_length, head_size), RoPE already applied.</dd>
+<dt><tt>past_kv</tt> (optional) : T</dt>
+<dd>Latent cache with shape (batch_size, 1, past_sequence_length, head_size), or (batch_size, 1, max_sequence_length, head_size) when it shares its buffer with present_kv.</dd>
+<dt><tt>seqlens_k</tt> : M</dt>
+<dd>1D tensor of shape (batch_size). Equivalent to (total_sequence_lengths - 1).</dd>
+<dt><tt>total_sequence_length</tt> : M</dt>
+<dd>Scalar tensor: the maximum total sequence length (past + new) of the batch. Equal to sequence_length for a first prompt.</dd>
+</dl>
+
+#### Outputs (1 - 2)
+
+<dl>
+<dt><tt>output</tt> : T</dt>
+<dd>3D output tensor with shape (batch_size, sequence_length, num_heads * v_head_size)</dd>
+<dt><tt>present_kv</tt> (optional) : T</dt>
+<dd>Updated latent cache with shape (batch_size, 1, present_sequence_length, head_size), where present_sequence_length = max(total_sequence_length, past_sequence_length). When past_kv shares its buffer with present_kv, it has length max_sequence_length and is updated in place.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float16), tensor(bfloat16), tensor(float)</dt>
+<dd>Constrain input, output and cache to float tensors.</dd>
+<dt><tt>M</tt> : tensor(int32)</dt>
+<dd>Constrain sequence lengths to int32 tensors.</dd>
 </dl>
 
 
@@ -9454,6 +9530,23 @@ This version of the operator has been available since version 1 of the 'com.micr
   Dilation 1 (the default) is the undilated case and keeps the original state length, so models
   exported before the attribute existed are unaffected. input and output are already token-major
   (sequence-major, channels-last), so this op needs no separate layout attribute.
+  
+  CUDA also supports a dynamic grouped two-tap mode when kernel_delta and previous_mask are supplied
+  together. kernel_delta has shape (total_tokens, projected_taps, groups), where
+  groups = channels / group_size. For each output token and channel, add its group's projected delta
+  to the channel's base weight. delta_offset selects the current-token delta and delta_offset + 1
+  selects the previous-token delta; weight retains its (previous, current) tap order.
+  Coefficient addition, each product, multiplication of the previous product by previous_mask, and
+  the final current-plus-previous addition each round independently to the activation type.
+  This order deliberately preserves the eager FP16/BF16 DFlash2 decomposition, including its
+  activation-type intermediate rounding. FP32 internal evaluation with one final rounding is not
+  equivalent and must not silently replace this dynamic-mode contract in another provider.
+  previous_mask has shape (total_tokens, 1) and is numeric, not a conditional reset. Initial state
+  therefore supplies the previous sample at each sequence's first token even when its mask is zero.
+  Dynamic mode requires kernel_size=2, dilation=1, activation='none', and no bias. Omitting the two
+  new inputs retains the original static-weight behavior. An omitted capture_count must occupy
+  input position 5 as an empty name when the new inputs are supplied.
+  The CPU and WebGPU implementations reject dynamic mode rather than ignoring these operands.
 
 #### Version
 
@@ -9464,13 +9557,17 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>activation</tt> : string</dt>
 <dd>Fused activation function. One of: 'silu', 'swish', 'none'. Default is 'none'.</dd>
+<dt><tt>delta_offset</tt> : int</dt>
+<dd>Projected-tap index of the current coefficient; the next index supplies the previous coefficient (CUDA dynamic mode only). Default is 0.</dd>
 <dt><tt>dilation</tt> : int</dt>
 <dd>Spacing between kernel taps along the sequence axis. The receptive field spans (kernel_size - 1) * dilation positions before the current token, and initial_state / final_state hold that many positions per request. Must be >= 1. Default is 1 (undilated).</dd>
+<dt><tt>group_size</tt> : int</dt>
+<dd>Number of contiguous channels sharing each projected delta (CUDA dynamic mode only). Must divide channels. Default is 1.</dd>
 <dt><tt>state_update_capacity</tt> : int</dt>
 <dd>Static number of compact contiguous-prefix transition values to expose per request. Valid range is [0, 8]. capture_count is required exactly when this is positive.</dd>
 </dl>
 
-#### Inputs (5 - 6)
+#### Inputs (5 - 8)
 
 <dl>
 <dt><tt>input</tt> : T</dt>
@@ -9485,6 +9582,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Required committed carry state with shape (batch_size, channels, (kernel_size - 1) * dilation).</dd>
 <dt><tt>capture_count</tt> (optional) : M</dt>
 <dd>Optional device int32 tensor with shape (batch_size). For each request, captures that many local tokens from the contiguous prefix, clamped to the sequence length and state_update_capacity. Required exactly when state_update_capacity is positive.</dd>
+<dt><tt>kernel_delta</tt> (optional) : T</dt>
+<dd>Optional CUDA dynamic grouped deltas with shape (total_tokens, projected_taps, channels / group_size). Required together with previous_mask.</dd>
+<dt><tt>previous_mask</tt> (optional) : T</dt>
+<dd>Optional numeric multiplier for the rounded previous-token product, with shape (total_tokens, 1). Required together with kernel_delta.</dd>
 </dl>
 
 #### Outputs (2 - 3)

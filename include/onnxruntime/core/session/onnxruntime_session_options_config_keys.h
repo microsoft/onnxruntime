@@ -525,8 +525,8 @@ static const char* const kOrtSessionOptionsCudaDsaPrefillInt8Tc = "ep.cuda.dsa_p
 /// "0" routes the BF16 prefill through the generic kernels. Default "1". Overrides ORT_DSA_PREFILL_KERNEL.
 static const char* const kOrtSessionOptionsCudaDsaPrefillKernel = "ep.cuda.dsa_prefill_kernel";
 
-/// "1" makes the INT8-cache BF16 decode (up to 8 query rows) use the split-K tensor-core kernel instead of the
-/// CUDA-core grouped kernel (the tensor-core kernel accumulates in a different order and does not reproduce the
+/// "1" makes the INT8-cache and FP16-cache BF16 decode (up to 8 query rows) use the split-K tensor-core kernel instead of
+/// the CUDA-core grouped kernel (the tensor-core kernel accumulates in a different order and does not reproduce the
 /// CUDA-core results bit for bit; "0" restores the CUDA-core kernel). Default "1". Overrides ORT_DSA_DECODE_INT8_TC.
 static const char* const kOrtSessionOptionsCudaDsaDecodeInt8Tc = "ep.cuda.dsa_decode_int8_tc";
 
@@ -538,13 +538,22 @@ static const char* const kOrtSessionOptionsCudaDsaDecodeInt8Tc = "ep.cuda.dsa_de
 static const char* const kOrtSessionOptionsCudaDsaDecodeInt8TcTilesPerSplit =
     "ep.cuda.dsa_decode_int8_tc_tiles_per_split";
 
-/// Reader-only, hardware-neutral kernel dispatch intent shared across operators and EPs.
+/// Hardware-neutral kernel dispatch intent shared across operators and EPs.
 /// Valid values are "auto", "latency", "memory", and "safe"; matching is case-sensitive.
 /// Unset or empty values map to "auto". Other values cause INVALID_ARGUMENT during
 /// session initialization.
-/// CUDA GroupQueryAttention Level-1 estimation is the first consumer; sizing does not use it.
-/// No value changes runtime dispatch, workspace estimates, or partitioning, and this option
-/// does not enforce a workload envelope or memory budget or provide a no-OOM guarantee.
+/// CUDA GroupQueryAttention is the first enforcing consumer: "latency" preserves its current
+/// route priority per phase, "memory" commits the smallest analytically bounded prefill,
+/// decode, and chunked-prefill route sets with a fallback proven to cover the admitted
+/// geometry and runtime eligibility outcomes, and "safe" permits only analytically bounded
+/// routes applicable to each phase even without a declared shape/envelope workspace bound.
+/// Capacity-aware placement still requires a proven estimate. "memory" requires Level-2
+/// workspace commitment and is rejected during GQA kernel initialization when unavailable, including CUDA plugin and
+/// CUDA-minimal or ORT-minimal builds. A non-auto policy fails closed when no committed route
+/// can serve a run. The option does not by itself enforce a workload envelope or memory
+/// budget or provide a no-OOM guarantee.
+/// ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO=1 reports the policy, phase, permitted backend
+/// mask, cache-buffer sharing, and selected route for each GQA dispatch.
 static const char* const kOrtSessionOptionsKernelDispatchPolicy = "session.kernel_dispatch_policy";
 
 /// Maximum number of rows of input A per CUDA MatMulNBits fpA_intB GEMM launch. Values below 8192 are
@@ -622,6 +631,24 @@ static const char* const kOrtSessionOptionsCudaQmoeInt3TcMinRoutes = "ep.cuda.qm
 /// on SM 9.0 and 0 (disabled) on other architectures. Overrides ORT_FPA_INTB_DEQUANT_GEMM_MIN_M.
 static const char* const kOrtSessionOptionsCudaFpAIntBDequantGemmMinM = "ep.cuda.fpa_intb_dequant_gemm_min_m";
 
+/// CUDA QMoE INT3 grouped-prefill controls. Resolved once when the kernel is created; session entries override the
+/// corresponding environment variables. Switches accept only "0" or "1"; invalid values fail initialization.
+/// Enable grouped INT3 prefill. Default "0". Overrides ORT_ENABLE_QMOE_INT3_GROUPED_PREFILL.
+static const char* const kOrtSessionOptionsCudaQmoeInt3GroupedPrefill = "ep.cuda.qmoe_int3_grouped_prefill";
+
+/// Enable grouped-prefill Tensor Core compatibility rounding. Default "0".
+/// Overrides ORT_ENABLE_QMOE_INT3_TC_COMPATIBILITY.
+static const char* const kOrtSessionOptionsCudaQmoeInt3TcCompatibility = "ep.cuda.qmoe_int3_tc_compatibility";
+
+/// Enable CUDA PagedAttention XQA decode. Default "1". Overrides ORT_ENABLE_XQA for this operator.
+/// Resolved at kernel creation; accepts only "0" or "1", and invalid values fail session initialization.
+static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqa = "ep.cuda.paged_attention_enable_xqa";
+
+/// Enable XQA for native FP16/BF16 PagedAttention caches. Default "0"; requires XQA decode enabled.
+/// Overrides ORT_ENABLE_XQA_NATIVE_KV. Resolved at kernel creation; accepts only "0" or "1".
+static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqaNativeKv =
+    "ep.cuda.paged_attention_enable_xqa_native_kv";
+
 /// <summary>
 /// This is a setting that contains string annotations or annotation prefixes to be matched
 /// against individual nodes metadata entry 'layer_ann' to guide layer assignment during partitioning.
@@ -675,12 +702,13 @@ static const char* const kOrtSessionOptionsNameBasedLayerAssignment = "session.n
 /// </summary>
 static const char* const kOrtSessionOptionsMaxShapeOverride = "session.max_shape_override";
 
-/// Controls whether a Level-2 workspace declaration larger than the workspace reservation selected during
-/// partitioning, or a nonzero reservation is orphaned by a post-partition graph mutation. The default value is
-/// "0", which logs a warning and retains existing runtime allocation behavior. Nodes without a partition-time
-/// reservation and orphaned zero-byte reservations remain diagnostic only. Set to "1" for strict constrained-memory
-/// validation. Strict verification is not supported when loading an ORT format model because partition-time
-/// workspace reservations are not serialized in the model.
+/// Set to "1" to fail initialization when a Level-2 declaration exceeds its partition-time workspace reservation,
+/// a nonzero reservation has no available declaration, or a graph mutation orphans a nonzero reservation.
+/// An empty declaration is unavailable; a nonempty declaration with zero total bytes explicitly declares no workspace.
+/// Replacement kernels must provide their own declaration against the transferred reservation.
+/// The default "0" retains existing runtime allocation behavior and diagnostic reporting.
+/// Nodes without a partition-time reservation and orphaned zero-byte reservations remain diagnostic only.
+/// Strict verification is not supported for ORT format models because partition-time reservations are not serialized.
 static const char* const kOrtSessionOptionsStrictWorkspaceVerification =
     "session.strict_workspace_verification";
 
