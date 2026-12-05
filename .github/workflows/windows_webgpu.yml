@@ -336,7 +336,10 @@ jobs:
             --build_shared_lib `
             --use_webgpu shared_lib `
             --use_vcpkg --use_vcpkg_ms_internal_asset_cache `
-            --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=ON onnxruntime_ENABLE_DAWN_BACKEND_D3D12=1 onnxruntime_ENABLE_DAWN_BACKEND_VULKAN=1 onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON `
+            --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=ON onnxruntime_ENABLE_DAWN_BACKEND_D3D12=1 `
+                                  onnxruntime_ENABLE_DAWN_BACKEND_VULKAN=1 `
+                                  onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON `
+                                  onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON `
             --disable_rtti `
             --enable_lto
 
