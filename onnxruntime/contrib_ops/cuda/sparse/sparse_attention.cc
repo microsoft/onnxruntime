@@ -223,7 +223,10 @@ Status SparseAttention<T>::ComputeInternal(OpKernelContext* context) const {
   // Check past and present share buffer.
   parameters.past_present_share_buffer = (data.past_key != nullptr && data.past_key == data.present_key);
   if (parameters.past_present_share_buffer) {
-    ORT_ENFORCE(data.past_value != nullptr && data.past_value == data.present_value);
+    if (data.past_value == nullptr || data.past_value != data.present_value) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "past_value and present_value must share the same buffer");
+    }
   }
   if (!parameters.past_present_share_buffer) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,

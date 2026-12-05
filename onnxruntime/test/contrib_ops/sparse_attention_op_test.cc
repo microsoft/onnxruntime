@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "contrib_ops/cpu/sparse/sparse_attention_helper.h"
 #include "core/graph/model.h"
 #include "core/graph/node_attr_utils.h"
 #include "core/graph/onnx_protobuf.h"
@@ -270,6 +271,16 @@ void RunSparseAttentionValidationTest(int64_t num_heads,
                                       bool use_cuda = false,
                                       bool do_rotary = false,
                                       const std::vector<int64_t>& rotary_cache_dims = {4, 64}) {
+  // Select an EP explicitly before constructing OpTester so a CUDA skip does not destroy an unexecuted tester.
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  if (use_cuda) {
+    auto cuda_ep = DefaultCudaExecutionProvider();
+    if (!cuda_ep) GTEST_SKIP() << "CUDA EP is unavailable";
+    execution_providers.push_back(std::move(cuda_ep));
+  } else {
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+  }
+
   OpTester test("SparseAttention", 1, onnxruntime::kMSDomain);
   test.AddAttribute<int64_t>("num_heads", num_heads);
   test.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
@@ -297,16 +308,152 @@ void RunSparseAttentionValidationTest(int64_t num_heads,
   test.AddOutput<T>("present_key", {1, 1, 4, 128}, std::vector<T>(512, T(0.0f)));
   test.AddOutput<T>("present_value", {1, 1, 4, 128}, std::vector<T>(512, T(0.0f)));
 
-  // Select an EP explicitly: float is CPU-only, while CUDA cases require its registered half type.
-  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-  if (use_cuda) {
-    auto cuda_ep = DefaultCudaExecutionProvider();
-    if (!cuda_ep) GTEST_SKIP() << "CUDA EP is unavailable";
-    execution_providers.push_back(std::move(cuda_ep));
-  } else {
-    execution_providers.push_back(DefaultCpuExecutionProvider());
-  }
   test.Run(OpTester::ExpectResult::kExpectFailure, expected_error, {}, nullptr, &execution_providers);
+}
+
+void RunSparseAttentionStatusTest(int64_t num_heads,
+                                  int64_t kv_num_heads,
+                                  int64_t sequence_length,
+                                  int32_t total_sequence_length,
+                                  int64_t query_width,
+                                  int64_t kv_width,
+                                  const std::string& expected_error,
+                                  bool do_rotary = false,
+                                  const std::vector<int64_t>& rotary_cache_dims = {4, 64},
+                                  bool share_buffer = true) {
+  std::unordered_map<std::string, int> domain_to_version = {{onnxruntime::kOnnxDomain, 13},
+                                                            {onnxruntime::kMSDomain, 1}};
+  std::vector<ONNX_NAMESPACE::FunctionProto> model_specific_functions;
+  auto model = std::make_unique<Model>("sparse_attention_status_test", true, ModelMetaData(), PathString(),
+                                       IOnnxRuntimeOpSchemaRegistryList(), domain_to_version,
+                                       model_specific_functions, DefaultLoggingManager().DefaultLogger(),
+                                       ModelOptions(true, true));
+  onnxruntime::Graph& graph = model->MainGraph();
+
+  ONNX_NAMESPACE::TypeProto tensor_float;
+  tensor_float.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  ONNX_NAMESPACE::TypeProto tensor_int32;
+  tensor_int32.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+
+  auto& query_arg = graph.GetOrCreateNodeArg("query", &tensor_float);
+  auto& key_arg = graph.GetOrCreateNodeArg("key", &tensor_float);
+  auto& value_arg = graph.GetOrCreateNodeArg("value", &tensor_float);
+  auto& past_key_arg = graph.GetOrCreateNodeArg("past_key", &tensor_float);
+  auto& past_value_arg = graph.GetOrCreateNodeArg("past_value", &tensor_float);
+  auto& block_row_indices_arg = graph.GetOrCreateNodeArg("block_row_indices", &tensor_int32);
+  auto& block_col_indices_arg = graph.GetOrCreateNodeArg("block_col_indices", &tensor_int32);
+  auto& total_sequence_length_arg = graph.GetOrCreateNodeArg("total_sequence_length", &tensor_int32);
+  auto& key_total_sequence_lengths_arg = graph.GetOrCreateNodeArg("key_total_sequence_lengths", &tensor_int32);
+  std::vector<onnxruntime::NodeArg*> input_defs = {&query_arg,
+                                                   &key_arg,
+                                                   &value_arg,
+                                                   &past_key_arg,
+                                                   &past_value_arg,
+                                                   &block_row_indices_arg,
+                                                   &block_col_indices_arg,
+                                                   &total_sequence_length_arg,
+                                                   &key_total_sequence_lengths_arg};
+  if (do_rotary) {
+    input_defs.push_back(&graph.GetOrCreateNodeArg("cos_cache", &tensor_float));
+    input_defs.push_back(&graph.GetOrCreateNodeArg("sin_cache", &tensor_float));
+  }
+
+  auto& output_arg = graph.GetOrCreateNodeArg("output", &tensor_float);
+  auto& present_key_arg = graph.GetOrCreateNodeArg("present_key", &tensor_float);
+  auto& present_value_arg = graph.GetOrCreateNodeArg("present_value", &tensor_float);
+  std::vector<onnxruntime::NodeArg*> output_defs = {&output_arg, &present_key_arg, &present_value_arg};
+
+  NodeAttributes attrs{
+      {"num_heads", utils::MakeAttribute("num_heads", num_heads)},
+      {"kv_num_heads", utils::MakeAttribute("kv_num_heads", kv_num_heads)},
+      {"sparse_block_size", utils::MakeAttribute("sparse_block_size", int64_t{16})},
+      {"scale", utils::MakeAttribute("scale", 1.0f)},
+      {"do_rotary", utils::MakeAttribute("do_rotary", int64_t{do_rotary ? 1 : 0})},
+      {"rotary_interleaved", utils::MakeAttribute("rotary_interleaved", int64_t{0})},
+  };
+
+  auto& node = graph.AddNode("node1", "SparseAttention", "SparseAttention status test",
+                             input_defs, output_defs, &attrs, onnxruntime::kMSDomain);
+  node.SetExecutionProviderType(kCpuExecutionProvider);
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  std::string model_string;
+  model->ToProto().SerializeToString(&model_string);
+  std::stringstream model_stream(model_string);
+
+  SessionOptions session_options;
+  session_options.session_logid = "SparseAttentionStatusTest";
+  InferenceSession session(session_options, GetEnvironment());
+  ASSERT_STATUS_OK(session.Load(model_stream));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  auto cpu_alloc = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+  const int64_t head_size = query_width % num_heads == 0 ? query_width / num_heads : 128;
+  const std::vector<int64_t> cache_dims = {1, kv_num_heads, 4, head_size};
+  const size_t cache_size = static_cast<size_t>(TensorShape(cache_dims).Size());
+  std::vector<float> past_key_data(cache_size, 0.0f);
+  std::vector<float> past_value_data(cache_size, 0.0f);
+  std::vector<float> present_key_data(cache_size, 0.0f);
+  std::vector<float> present_value_data(cache_size, 0.0f);
+  std::vector<float> output_data(static_cast<size_t>(sequence_length * query_width), 0.0f);
+
+  OrtValue query_value;
+  CreateMLValue<float>(cpu_alloc, {1, sequence_length, query_width},
+                       std::vector<float>(static_cast<size_t>(sequence_length * query_width), 0.0f), &query_value);
+  OrtValue key_value;
+  CreateMLValue<float>(cpu_alloc, {1, sequence_length, kv_width},
+                       std::vector<float>(static_cast<size_t>(sequence_length * kv_width), 0.0f), &key_value);
+  OrtValue value_value;
+  CreateMLValue<float>(cpu_alloc, {1, sequence_length, kv_width},
+                       std::vector<float>(static_cast<size_t>(sequence_length * kv_width), 0.0f), &value_value);
+  OrtValue past_key_value;
+  CreateMLValue<float>(cache_dims, past_key_data.data(), cpu_alloc->Info(), &past_key_value);
+  OrtValue past_value_value;
+  CreateMLValue<float>(cache_dims, past_value_data.data(), cpu_alloc->Info(), &past_value_value);
+  OrtValue present_key_value;
+  CreateMLValue<float>(cache_dims, present_key_data.data(), cpu_alloc->Info(), &present_key_value);
+  OrtValue present_value_value;
+  CreateMLValue<float>(cache_dims, present_value_data.data(), cpu_alloc->Info(), &present_value_value);
+  OrtValue block_row_indices_value;
+  CreateMLValue<int32_t>(cpu_alloc, {1, 5}, std::vector<int32_t>{0, 0, 1, 1, 1}, &block_row_indices_value);
+  OrtValue block_col_indices_value;
+  CreateMLValue<int32_t>(cpu_alloc, {1, 1}, std::vector<int32_t>{0}, &block_col_indices_value);
+  OrtValue total_sequence_length_value;
+  CreateMLValue<int32_t>(cpu_alloc, {1}, std::vector<int32_t>{total_sequence_length}, &total_sequence_length_value);
+  OrtValue total_key_lengths_value;
+  CreateMLValue<int32_t>(cpu_alloc, {1}, std::vector<int32_t>{total_sequence_length}, &total_key_lengths_value);
+  const std::vector<int64_t> output_dims = {1, sequence_length, query_width};
+  OrtValue output_value;
+  CreateMLValue<float>(output_dims, output_data.data(), cpu_alloc->Info(), &output_value);
+
+  std::unique_ptr<IOBinding> io_binding;
+  ASSERT_STATUS_OK(session.NewIOBinding(&io_binding));
+  ASSERT_STATUS_OK(io_binding->BindInput("query", query_value));
+  ASSERT_STATUS_OK(io_binding->BindInput("key", key_value));
+  ASSERT_STATUS_OK(io_binding->BindInput("value", value_value));
+  ASSERT_STATUS_OK(io_binding->BindInput("past_key", past_key_value));
+  ASSERT_STATUS_OK(io_binding->BindInput("past_value", past_value_value));
+  ASSERT_STATUS_OK(io_binding->BindInput("block_row_indices", block_row_indices_value));
+  ASSERT_STATUS_OK(io_binding->BindInput("block_col_indices", block_col_indices_value));
+  ASSERT_STATUS_OK(io_binding->BindInput("total_sequence_length", total_sequence_length_value));
+  ASSERT_STATUS_OK(io_binding->BindInput("key_total_sequence_lengths", total_key_lengths_value));
+  if (do_rotary) {
+    const size_t count = static_cast<size_t>(TensorShape(rotary_cache_dims).Size());
+    OrtValue cos_cache_value;
+    CreateMLValue<float>(cpu_alloc, rotary_cache_dims, std::vector<float>(count, 1.0f), &cos_cache_value);
+    OrtValue sin_cache_value;
+    CreateMLValue<float>(cpu_alloc, rotary_cache_dims, std::vector<float>(count, 0.0f), &sin_cache_value);
+    ASSERT_STATUS_OK(io_binding->BindInput("cos_cache", cos_cache_value));
+    ASSERT_STATUS_OK(io_binding->BindInput("sin_cache", sin_cache_value));
+  }
+  ASSERT_STATUS_OK(io_binding->BindOutput("output", output_value));
+  ASSERT_STATUS_OK(io_binding->BindOutput("present_key", share_buffer ? past_key_value : present_key_value));
+  ASSERT_STATUS_OK(io_binding->BindOutput("present_value", share_buffer ? past_value_value : present_value_value));
+
+  RunOptions run_options;
+  const Status status = session.Run(run_options, *io_binding);
+  EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT) << status.ToString();
+  EXPECT_NE(status.ErrorMessage().find(expected_error), std::string::npos) << status.ErrorMessage();
 }
 
 }  // namespace
@@ -360,6 +507,44 @@ TEST(SparseAttentionTest, RejectsInvalidRotaryCacheShape) {
         dims.size() == 2 ? "cos_cache dimension 1 must be positive" : "cos_cache and sin_cache must have 2 dimensions",
         false, true, dims);
   }
+}
+
+TEST(SparseAttentionTest, CheckInputsReturnsInvalidArgumentForInvalidAttributes) {
+  auto expect_invalid_argument = [](int num_heads, int kv_num_heads, int sparse_block_size,
+                                    const std::string& expected_error) {
+    contrib::SparseAttentionParameters params = {};
+    params.num_heads = num_heads;
+    params.kv_num_heads = kv_num_heads;
+    params.sparse_block_size = sparse_block_size;
+    const Status status = contrib::sparse_attention_helper::CheckInputs(
+        &params, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr);
+    EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT) << status.ToString();
+    EXPECT_NE(status.ErrorMessage().find(expected_error), std::string::npos) << status.ErrorMessage();
+  };
+
+  expect_invalid_argument(0, 1, 16, "num_heads must be positive and divisible by positive kv_num_heads");
+  expect_invalid_argument(2, 0, 16, "num_heads must be positive and divisible by positive kv_num_heads");
+  expect_invalid_argument(3, 2, 16, "num_heads must be positive and divisible by positive kv_num_heads");
+  expect_invalid_argument(std::numeric_limits<int>::max(), 1, 16,
+                          "num_heads + 2 * kv_num_heads must fit in int32");
+  expect_invalid_argument(2, 1, 4, "sparse_block_size must be 16, 32, 64, or 128");
+  expect_invalid_argument(2, 1, 1073741825, "sparse_block_size must be 16, 32, 64, or 128");
+}
+
+TEST(SparseAttentionTest, ReturnsInvalidArgumentStatusForInvalidRuntimeInputs) {
+  RunSparseAttentionStatusTest(2, 1, 1, 4, 257, 128,
+                               "query hidden size must be divisible by num_heads");
+  RunSparseAttentionStatusTest(1, 1, 1, 4, 128, 129,
+                               "key hidden size must equal kv_num_heads * head_size");
+  RunSparseAttentionStatusTest(1, 1, 1, 4, 128, 128,
+                               "cos_cache and sin_cache must have 2 dimensions",
+                               /*do_rotary=*/true, /*rotary_cache_dims=*/{4});
+  RunSparseAttentionStatusTest(1, 1, 2, 1, 128, 128,
+                               "total_sequence_length must be no less than sequence_length");
+  RunSparseAttentionStatusTest(1, 1, 1, 4, 128, 128,
+                               "past_key/past_value and present_key/present_value must share the same buffer",
+                               /*do_rotary=*/false, /*rotary_cache_dims=*/{4, 64}, /*share_buffer=*/false);
 }
 
 TEST(SparseAttentionTest, RejectsZeroDimBlockRowIndices) {
