@@ -261,8 +261,9 @@ void kernel_launcher(int kernel_arch, Params& params, cudaStream_t s);
 
 bool is_supported(int device_arch, int kernel_arch, KernelType kernel_type);
 
-// BF16 × symmetric INT4 with group size 32 and SM80-interleaved weights.
-bool LaunchBf16Int4ShortGemm(const Params& params, cudaStream_t stream);
+// FP16/BF16 × symmetric INT4 with group size 32 and SM80-interleaved weights.
+bool LaunchFp16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_m = 16);
+bool LaunchBf16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_m = 16);
 bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
 
 // Dequantizes symmetric INT8 weights in the SM80-interleaved layout that kernel_launcher reads for packing arch 80

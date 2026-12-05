@@ -1,0 +1,53 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#include "contrib_ops/cpu/bert/tree_parent_ids_helper.h"
+#include "core/providers/cuda/cuda_common.h"
+
+namespace onnxruntime {
+namespace contrib {
+namespace cuda {
+
+// Validates device-resident `tree_parent_ids` on the host before writing any KV cache or recurrent/conv state
+// when not capturing a CUDA graph. See tree_verify::ValidateTreeParentIdsHost for the exact contract.
+inline Status ValidateTreeParentIdsCuda(cudaStream_t stream,
+                                        const char* op_name,
+                                        const int32_t* d_tree_parent_ids,
+                                        const int32_t* d_cu_seqlens,
+                                        int64_t batch,
+                                        int64_t total_tokens,
+                                        int64_t uniform_seq_len = 0) {
+  if (d_tree_parent_ids == nullptr || total_tokens <= 0) {
+    return Status::OK();
+  }
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &cap_status));
+  if (cap_status != cudaStreamCaptureStatusNone) {
+    return Status::OK();
+  }
+  std::vector<int32_t> h_parents(static_cast<size_t>(total_tokens));
+  CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+      h_parents.data(), d_tree_parent_ids,
+      static_cast<size_t>(total_tokens) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+  std::vector<int32_t> h_cu;
+  if (d_cu_seqlens != nullptr) {
+    h_cu.resize(static_cast<size_t>(batch + 1));
+    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+        h_cu.data(), d_cu_seqlens,
+        static_cast<size_t>(batch + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+  }
+  CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+  return tree_verify::ValidateTreeParentIdsHost(
+      op_name, h_parents.data(), h_cu.empty() ? nullptr : h_cu.data(), batch, total_tokens, uniform_seq_len);
+}
+
+}  // namespace cuda
+}  // namespace contrib
+}  // namespace onnxruntime

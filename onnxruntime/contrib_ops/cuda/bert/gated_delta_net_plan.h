@@ -75,6 +75,7 @@ struct Descriptor {
   int chunk_size = 64;
   int state_update_capacity = 0;
   bool state_update_active = false;
+  bool tree_verify = false;
   UpdateRule update_rule = UpdateRule::kGatedDelta;
   GateActivation gate_activation = GateActivation::kNone;
   BetaActivation beta_activation = BetaActivation::kNone;
@@ -223,7 +224,7 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
   // Below the crossover the chunked engine still pays for a full chunk, so a handful of
   // tokens costs the same as 64. Measured crossover on H200 at the Qwen3.8 geometry is
   // ~30 tokens (chunked 46.5 us at T=1 against 17.9 us for a sequential recurrence).
-  const bool long_enough = desc.total_tokens >= kChunkedMinTokens * batch;
+  const bool long_enough = !desc.tree_verify && desc.total_tokens >= kChunkedMinTokens * batch;
 
   const bool shape_ok = desc.head_size_qk == 128 && desc.head_size_v == 128 &&
                         desc.num_heads_q == desc.num_heads_k && desc.num_heads_q > 0 &&

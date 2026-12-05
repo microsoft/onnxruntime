@@ -324,8 +324,9 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
                                 const int rotary_embedding_dim,
                                 const int rotary_offset,
                                 const bool interleaved,
-                                const int3 in_strides,     // TxNxH
-                                const int3 out_strides) {  // TxNxH
+                                const int3 in_strides,   // TxNxH
+                                const int3 out_strides,  // TxNxH
+                                const int32_t* tree_parent_ids = nullptr) {
   // Use .x in innermost loop to access global memory efficiently
 
   const int t = blockIdx.x;  // index of the token in the unpadded input/output
@@ -402,7 +403,20 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
 
   // Cache is (M, H/2)
   const int half_rotary_embedding_dim = rotary_embedding_dim / 2;
-  const int raw_pos = past_seqlens[b] + s;
+  int local_pos = s;
+  const int seq_start = cumulative_seqlens_q[b];
+  const int seq_len = cumulative_seqlens_q[b + 1] - seq_start;
+  if (tree_parent_ids != nullptr && seq_len > 0 && tree_parent_ids[seq_start] != -2) {
+    int cur = s;
+    int depth = -1;
+    for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
+      ++depth;
+      const int next_p = tree_parent_ids[seq_start + cur];
+      cur = (next_p >= 0 && next_p < cur) ? next_p : -1;
+    }
+    local_pos = max(0, depth);
+  }
+  const int raw_pos = past_seqlens[b] + local_pos;
   const int position_id = raw_pos < 0 ? 0 : raw_pos;
 
   int cache_idx = 0;
@@ -458,7 +472,8 @@ Status LaunchQkNormRotaryKernel(cudaStream_t stream, T* output, const T* input, 
                                 const int rotary_cache_length, const T* norm_weight, const float epsilon,
                                 const int batch_size, const int token_count, const int num_heads, const int head_size,
                                 const int rotary_embedding_dim, const int rotary_offset, const bool interleaved,
-                                const int in_seq_stride, const int max_threads_per_block) {
+                                const int in_seq_stride, const int max_threads_per_block,
+                                const int32_t* tree_parent_ids = nullptr) {
   if (batch_size == 0 || token_count == 0 || num_heads == 0) {
     return Status::OK();
   }
@@ -478,7 +493,8 @@ Status LaunchQkNormRotaryKernel(cudaStream_t stream, T* output, const T* input, 
   const dim3 block(tpb);
   QkNormRotaryTNH<<<grid, block, shared_bytes, stream>>>(
       output, input, cos_cache, sin_cache, rotary_cache_length, past_seqlens, cumulative_seqlens_q, norm_weight,
-      epsilon, batch_size, head_size, rotary_embedding_dim, rotary_offset, interleaved, in_strides, out_strides);
+      epsilon, batch_size, head_size, rotary_embedding_dim, rotary_offset, interleaved, in_strides, out_strides,
+      tree_parent_ids);
   return CUDA_CALL(cudaGetLastError());
 }
 
@@ -1335,7 +1351,8 @@ __global__ void PagedDecodeSplitKV(const T* __restrict__ query,
                                    const float softcap,
                                    const int local_window_size,
                                    const bool is_causal,
-                                   const bool k_per_channel) {
+                                   const bool k_per_channel,
+                                   const int32_t* __restrict__ tree_parent_ids = nullptr) {
   extern __shared__ float paged_decode_smem[];
   const int channel_groups = PagedDecodeChannelGroups(head_size);
   const int acc_elems = channel_groups * head_size;
@@ -1378,10 +1395,29 @@ __global__ void PagedDecodeSplitKV(const T* __restrict__ query,
 
   // Resolve the query position even for non-causal attention: the left window stays anchored
   // there, while the right bound expands to the full live context.
-  const int q_index = token_id - cumulative_seqlens_q[batch_id];
-  const int q_len = cumulative_seqlens_q[batch_id + 1] - cumulative_seqlens_q[batch_id];
+  const int seq_q_start = cumulative_seqlens_q[batch_id];
+  const int q_index = token_id - seq_q_start;
+  const int q_len = cumulative_seqlens_q[batch_id + 1] - seq_q_start;
   const int seq_kv_len = cumulative_seqlens_kv[batch_id + 1] - cumulative_seqlens_kv[batch_id];
-  const int query_end = seq_kv_len - q_len + q_index + 1;
+  const int past_len = seq_kv_len - q_len;
+  const bool is_tree = tree_parent_ids != nullptr && q_len > 0 && tree_parent_ids[seq_q_start] != -2;
+  uint32_t tree_mask = 0u;
+  int eff_q_pos = q_index;
+  if (is_tree) {
+    int cur = q_index;
+    int depth = -1;
+    for (int step = 0; step < 32 && cur >= 0 && cur < q_len; ++step) {
+      if (local_window_size <= 0 || step < local_window_size) {
+        tree_mask |= (uint32_t{1} << cur);
+      }
+      ++depth;
+      const int next_parent = tree_parent_ids[seq_q_start + cur];
+      cur = (next_parent >= 0 && next_parent < cur) ? next_parent : -1;
+    }
+    eff_q_pos = max(0, depth);
+  }
+  const int query_end = past_len + q_index + 1;
+  const int window_anchor_end = past_len + eff_q_pos + 1;
   const int kv_len = is_causal ? query_end : seq_kv_len;
 
   // Sliding window matches FlashAttention's window_size_left = local_window_size - 1.
@@ -1389,7 +1425,7 @@ __global__ void PagedDecodeSplitKV(const T* __restrict__ query,
   int kv_begin = split_id * tokens_per_split;
   const int kv_end = min(kv_len, kv_begin + tokens_per_split);
   if (local_window_size > 0) {
-    kv_begin = max(kv_begin, query_end - local_window_size);
+    kv_begin = max(kv_begin, window_anchor_end - local_window_size);
   }
 
   if (kv_begin >= kv_end) {
@@ -1455,6 +1491,12 @@ __global__ void PagedDecodeSplitKV(const T* __restrict__ query,
       float l_w = 0.0f;
 
       for (int pos = kv_begin + warp_id; pos < kv_end; pos += kNumWarps) {
+        if (is_tree && pos >= past_len) {
+          const int draft_idx = pos - past_len;
+          if (draft_idx >= 32 || ((tree_mask >> draft_idx) & 1u) == 0u) {
+            continue;
+          }
+        }
         const int block_index = pos / block_size;
         const int block_id = block_index < max_num_blocks_per_seq
                                  ? block_table[batch_id * max_num_blocks_per_seq + block_index]
@@ -1574,8 +1616,11 @@ __global__ void PagedDecodeSplitKV(const T* __restrict__ query,
     // ---- QK: one warp per KV token, 32 lanes cooperating on the head-size dot product ----
     for (int t = warp_id; t < tile_len; t += kNumWarps) {
       const int pos = tile_begin + t;
+      const bool tree_masked =
+          is_tree && pos >= past_len &&
+          ((pos - past_len) >= 32 || ((tree_mask >> (pos - past_len)) & 1u) == 0u);
       const int block_index = pos / block_size;
-      const int block_id = block_index < max_num_blocks_per_seq
+      const int block_id = (!tree_masked && block_index < max_num_blocks_per_seq)
                                ? block_table[batch_id * max_num_blocks_per_seq + block_index]
                                : -1;
       float dot = 0.0f;
@@ -2047,7 +2092,8 @@ __global__ void __launch_bounds__(128, 3) PagedDecodeGroupedTcInt8H128Kernel(
     const float softcap,
     const int local_window_size,
     const bool is_causal,
-    const bool k_per_channel) {
+    const bool k_per_channel,
+    const int32_t* __restrict__ tree_parent_ids = nullptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   constexpr int kBlockN = 32;
   constexpr int kStride = 136;
@@ -2069,6 +2115,8 @@ __global__ void __launch_bounds__(128, 3) PagedDecodeGroupedTcInt8H128Kernel(
     return;
   }
   const int seq_kv_len = __ldg(cumulative_seqlens_kv + seq + 1) - __ldg(cumulative_seqlens_kv + seq);
+  const int past_len = seq_kv_len - seq_q_len;
+  const bool is_tree = tree_parent_ids != nullptr && tree_parent_ids[seq_q_start] != -2;
   const float softcap_scale = softcap > 0.0f ? (scale / softcap) : 0.0f;
 
   __shared__ __align__(16) __nv_bfloat16 s_k[kBlockN * kStride];
@@ -2079,10 +2127,26 @@ __global__ void __launch_bounds__(128, 3) PagedDecodeGroupedTcInt8H128Kernel(
   const int* seq_bt = block_table + static_cast<int64_t>(seq) * max_num_blocks_per_seq;
   const int h = hk * group_size + warp;
 
+  auto build_tree_mask = [&](int qi, int& out_depth) -> uint32_t {
+    uint32_t m_bits = 0u;
+    int d = -1;
+    int cur = qi;
+    for (int step = 0; step < 32 && cur >= 0 && cur < seq_q_len; ++step) {
+      if (local_window_size <= 0 || step < local_window_size) {
+        m_bits |= (uint32_t{1} << cur);
+      }
+      ++d;
+      const int next_p = tree_parent_ids[seq_q_start + cur];
+      cur = (next_p >= 0 && next_p < cur) ? next_p : -1;
+    }
+    out_depth = max(0, d);
+    return m_bits;
+  };
+
   for (int q_base = 0; q_base < seq_q_len; q_base += 16) {
     const int q_sub_len = min(16, seq_q_len - q_base);
-    const int min_q_end = seq_kv_len - seq_q_len + q_base + 1;
-    const int max_q_end = seq_kv_len - seq_q_len + q_base + q_sub_len;
+    const int min_q_end = is_tree ? (past_len + 1) : (past_len + q_base + 1);
+    const int max_q_end = past_len + q_base + q_sub_len;
     const int tile_kv_lo = (local_window_size > 0) ? max(0, min_q_end - local_window_size) : 0;
     const int tile_kv_hi = is_causal ? max_q_end : seq_kv_len;
 
@@ -2114,10 +2178,13 @@ __global__ void __launch_bounds__(128, 3) PagedDecodeGroupedTcInt8H128Kernel(
       continue;
     }
 
-    const int row0_qend = seq_kv_len - seq_q_len + row0_qi + 1;
-    const int row1_qend = seq_kv_len - seq_q_len + row1_qi + 1;
-    const int row0_lo = (local_window_size > 0) ? max(0, row0_qend - local_window_size) : 0;
-    const int row1_lo = (local_window_size > 0) ? max(0, row1_qend - local_window_size) : 0;
+    int row0_depth = row0_qi, row1_depth = row1_qi;
+    const uint32_t row0_tree_mask = (is_tree && row0_valid) ? build_tree_mask(row0_qi, row0_depth) : 0u;
+    const uint32_t row1_tree_mask = (is_tree && row1_valid) ? build_tree_mask(row1_qi, row1_depth) : 0u;
+    const int row0_qend = past_len + row0_qi + 1;
+    const int row1_qend = past_len + row1_qi + 1;
+    const int row0_lo = (local_window_size > 0) ? max(0, past_len + row0_depth + 1 - local_window_size) : 0;
+    const int row1_lo = (local_window_size > 0) ? max(0, past_len + row1_depth + 1 - local_window_size) : 0;
     const int row0_hi = is_causal ? row0_qend : seq_kv_len;
     const int row1_hi = is_causal ? row1_qend : seq_kv_len;
 
@@ -2260,7 +2327,7 @@ __global__ void __launch_bounds__(128, 3) PagedDecodeGroupedTcInt8H128Kernel(
         float row0_tile_max = -INFINITY;
         float row1_tile_max = -INFINITY;
         const bool fast_full_tile =
-            tile_all_mapped && (softcap <= 0.0f) && (n0 + 32 <= n_end) &&
+            tile_all_mapped && (!is_tree || n0 + 32 <= past_len) && (softcap <= 0.0f) && (n0 + 32 <= n_end) &&
             (n0 >= row0_lo) && (n0 >= row1_lo) &&
             (n0 + 32 <= row0_hi) && (n0 + 32 <= row1_hi);
         if (fast_full_tile) {
@@ -2278,8 +2345,14 @@ __global__ void __launch_bounds__(128, 3) PagedDecodeGroupedTcInt8H128Kernel(
             for (int c = 0; c < 2; ++c) {
               const int k_pos = n0 + nt * 8 + 2 * t + c;
               const bool k_mapped = tile_all_mapped || key_page_mapped(k_pos);
-              const bool vis0 = k_mapped && row0_valid && (k_pos < n_end) && (k_pos >= row0_lo) && (k_pos < row0_hi);
-              const bool vis1 = k_mapped && row1_valid && (k_pos < n_end) && (k_pos >= row1_lo) && (k_pos < row1_hi);
+              const bool tree_ok0 = !is_tree || k_pos < past_len ||
+                                    ((k_pos - past_len) < 32 && ((row0_tree_mask >> (k_pos - past_len)) & 1u) != 0u);
+              const bool tree_ok1 = !is_tree || k_pos < past_len ||
+                                    ((k_pos - past_len) < 32 && ((row1_tree_mask >> (k_pos - past_len)) & 1u) != 0u);
+              const bool vis0 =
+                  k_mapped && row0_valid && tree_ok0 && (k_pos < n_end) && (k_pos >= row0_lo) && (k_pos < row0_hi);
+              const bool vis1 =
+                  k_mapped && row1_valid && tree_ok1 && (k_pos < n_end) && (k_pos >= row1_lo) && (k_pos < row1_hi);
               const float v0 = vis0
                                    ? (softcap > 0.0f ? (softcap * tanhf(s_frag[nt][c] * softcap_scale) * kLog2E)
                                                      : (s_frag[nt][c] * scale_log2))
@@ -2835,7 +2908,8 @@ Status LaunchPagedDecodeAttention(const T* query, const TCACHE* key_cache, const
                                   const int token_count, const int num_splits, const float scale,
                                   const float softcap, const int local_window_size, const bool is_causal,
                                   const bool use_smooth_softmax, cudaStream_t stream,
-                                  const bool bf16_tc_supported = false) {
+                                  const bool bf16_tc_supported = false,
+                                  const int32_t* tree_parent_ids = nullptr) {
   if constexpr ((std::is_same_v<T, BFloat16> || std::is_same_v<T, __nv_bfloat16>) && std::is_same_v<TCACHE, int8_t>) {
     const int group_size = num_heads / kv_num_heads;
     if (bf16_tc_supported && head_size == 128 && group_size >= 1 && group_size <= 4 &&
@@ -2846,7 +2920,8 @@ Status LaunchPagedDecodeAttention(const T* query, const TCACHE* key_cache, const
           reinterpret_cast<const __nv_bfloat16*>(query), key_cache, value_cache, k_scale,
           cumulative_seqlens_q, cumulative_seqlens_kv, block_table,
           partial_out, partial_max, partial_sum, num_heads, kv_num_heads, block_size, max_num_blocks_per_seq,
-          num_blocks, token_count, num_splits, scale, softcap, local_window_size, is_causal, k_per_channel);
+          num_blocks, token_count, num_splits, scale, softcap, local_window_size, is_causal, k_per_channel,
+          tree_parent_ids);
       CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
       const dim3 reduce_grid(num_heads, token_count);
@@ -2861,7 +2936,8 @@ Status LaunchPagedDecodeAttention(const T* query, const TCACHE* key_cache, const
   PagedDecodeSplitKV<T, TCACHE><<<grid, kPagedDecodeThreads, smem_bytes, stream>>>(
       query, key_cache, value_cache, k_scale, cumulative_seqlens_q, cumulative_seqlens_kv, block_table,
       partial_out, partial_max, partial_sum, batch_size, num_heads, kv_num_heads, head_size, block_size,
-      max_num_blocks_per_seq, token_count, num_splits, scale, softcap, local_window_size, is_causal, k_per_channel);
+      max_num_blocks_per_seq, token_count, num_splits, scale, softcap, local_window_size, is_causal, k_per_channel,
+      tree_parent_ids);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
   const dim3 reduce_grid(num_heads, token_count);
@@ -3150,12 +3226,12 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
         stream, q_buffer, query, past_seqlens, cumulative_seqlens_q, data.cos_cache, data.sin_cache,
         data.rotary_cache_length, data.q_norm_weight, parameters.qk_norm_epsilon, batch_size, token_count, num_heads,
         head_size, rotary_dim, parameters.rotary_offset, parameters.rotary_interleaved, packed_seq_stride,
-        max_threads_per_block));
+        max_threads_per_block, data.tree_parent_ids));
     ORT_RETURN_IF_ERROR(LaunchQkNormRotaryKernel<T>(
         stream, k_buffer, key, past_seqlens, cumulative_seqlens_q, data.cos_cache, data.sin_cache,
         data.rotary_cache_length, data.k_norm_weight, parameters.qk_norm_epsilon, batch_size, token_count, kv_num_heads,
         head_size, rotary_dim, parameters.rotary_offset, parameters.rotary_interleaved, packed_seq_stride,
-        max_threads_per_block));
+        max_threads_per_block, data.tree_parent_ids));
     query = q_buffer;
     key = k_buffer;
   } else if (parameters.is_packed_qkv) {
@@ -3262,7 +3338,8 @@ Status PagedDecodeAttention(
       parameters.token_count, data.num_splits,
       scale, parameters.softcap, parameters.local_window_size, parameters.is_causal,
       parameters.use_smooth_softmax, stream,
-      device_prop.major >= 8 && data.bf16_tc_supported)));
+      device_prop.major >= 8 && data.bf16_tc_supported,
+      data.tree_parent_ids)));
 
   DUMP_TENSOR_INIT();
   DUMP_TENSOR("paged decode attention output", data.output, parameters.token_count, parameters.num_heads,
@@ -3401,6 +3478,7 @@ __global__ void PagedConvertHeadSinkToFloatKernel(float* __restrict__ dst, const
 // bit p of word w = "may attend to draft token w*32+p".
 __global__ void PagedXqaSpecDecMaskKernel(uint32_t* __restrict__ mask,
                                           const int* __restrict__ cumulative_seqlens_q,
+                                          const int32_t* __restrict__ tree_parent_ids,
                                           const int batch_size,
                                           const int token_count,
                                           const int words_per_row,
@@ -3423,8 +3501,22 @@ __global__ void PagedXqaSpecDecMaskKernel(uint32_t* __restrict__ mask,
     }
   }
 
-  const int local_row = token_id - cumulative_seqlens_q[lo];
-  const int q_len = cumulative_seqlens_q[lo + 1] - cumulative_seqlens_q[lo];
+  const int seq_start = cumulative_seqlens_q[lo];
+  const int local_row = token_id - seq_start;
+  const int q_len = cumulative_seqlens_q[lo + 1] - seq_start;
+  if (tree_parent_ids != nullptr && q_len > 0 && tree_parent_ids[seq_start] != -2) {
+    uint32_t word_mask = 0u;
+    int cur = local_row;
+    for (int step = 0; step < 32 && cur >= 0 && cur < q_len; ++step) {
+      if ((cur >> 5) == word) {
+        word_mask |= (uint32_t{1} << (cur & 31));
+      }
+      const int next_parent = tree_parent_ids[seq_start + cur];
+      cur = (next_parent >= 0 && next_parent < cur) ? next_parent : -1;
+    }
+    mask[i] = word_mask;
+    return;
+  }
   const int allowed_bits = (is_causal ? local_row + 1 : q_len) - word * 32;
   // Do NOT write this as `clamped == 32`. ptxas (CUDA 13.0.48) folds min/max into VIMNMX.RELU and
   // then reuses that instruction's clamp predicate for an equality test against the clamp bound
@@ -3523,7 +3615,7 @@ Status PagedXqaDecodeAttention(
     const int mask_words = parameters.token_count * words_per_row;
     const int blocks = (mask_words + max_threads_per_block - 1) / max_threads_per_block;
     PagedXqaSpecDecMaskKernel<<<blocks, max_threads_per_block, 0, stream>>>(
-        data.xqa_spec_dec_mask, data.cumulative_seqlens_q, batch_size,
+        data.xqa_spec_dec_mask, data.cumulative_seqlens_q, data.tree_parent_ids, batch_size,
         parameters.token_count, words_per_row, parameters.is_causal);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
 

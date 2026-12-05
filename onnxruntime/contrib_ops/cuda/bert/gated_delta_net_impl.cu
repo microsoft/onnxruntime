@@ -1405,6 +1405,511 @@ __global__ __launch_bounds__(kThreads) void GatedDeltaNetRecurrentKernel(Variant
 constexpr int kRecurrentThreads = 256;
 constexpr int kDecodeWarps = kRecurrentThreads / 32;
 
+template <typename T, int DK, bool InputTypeGates, bool PackedQkv>
+__global__ __launch_bounds__(32) void GatedDeltaNetTreeDecodeWarpKernel(
+    VariantPack<T> pack, KernelParams p, int d_v) {
+  constexpr int kMaxTreeNodes = 32;
+  constexpr int kRegs = DK / 32;
+  extern __shared__ float smem_tree[];
+
+  const int lane = threadIdx.x;
+  const int b = blockIdx.x, hv = blockIdx.y;
+  const int col = blockIdx.z;
+  if (col >= d_v) return;
+
+  const int hq = hv * p.num_heads_q / p.num_heads_v;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+
+  int64_t tok_base, seq_len64;
+  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
+  const int seq_len = static_cast<int>(seq_len64);
+  if ((p.state_update_tail_pass || p.short_row_tail_pass) &&
+      !IsRecurrentTailRow(pack, p, b, seq_len)) {
+    return;
+  }
+  const int capture_count = CaptureCount(pack, p, b, seq_len);
+
+  const int64_t packed_stride = (static_cast<int64_t>(p.num_heads_q) + p.num_heads_k) * DK +
+                                static_cast<int64_t>(p.num_heads_v) * d_v;
+  const int64_t q_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * d_v;
+  const int64_t v_input_stride = PackedQkv ? packed_stride : v_stride;
+  const int64_t st_off =
+      (static_cast<int64_t>(b) * p.num_heads_v + hv) * static_cast<int64_t>(d_v) * DK +
+      static_cast<int64_t>(col) * DK;
+
+  const bool needs_decay = pack.decay != nullptr && (p.update_rule == UpdateRule::kGated ||
+                                                     p.update_rule == UpdateRule::kGatedDelta);
+  const bool needs_retrieval =
+      p.update_rule == UpdateRule::kDelta || p.update_rule == UpdateRule::kGatedDelta;
+  const bool decay_per_key_dim = p.decay_per_key_dim_flag != 0;
+
+  const int pending = PendingCount(pack, p, b);
+  const float* pending_row =
+      pending > 0 ? pack.pending_state_update +
+                        static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, DK, d_v).row_width
+                  : nullptr;
+
+  float s0[kRegs];
+#pragma unroll
+  for (int i = 0; i < kRegs; ++i) {
+    const int k = lane + i * 32;
+    s0[i] = pack.initial_state != nullptr ? pack.initial_state[st_off + k] : 0.0f;
+  }
+  if (pending > 0) {
+    for (int t = 0; t < pending; ++t) {
+      const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, d_v);
+      const float delta = pending_row[o.delta + col];
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        const int k = lane + i * 32;
+        s0[i] *= pending_row[o.decay + (decay_per_key_dim ? k : 0)];
+        s0[i] = fmaf(pending_row[o.key + k], delta, s0[i]);
+      }
+    }
+  }
+
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      pack.final_state[st_off + lane + i * 32] = s0[i];
+    }
+  }
+
+  float s[kRegs];
+#pragma unroll
+  for (int i = 0; i < kRegs; ++i) {
+    s[i] = s0[i];
+  }
+  const bool is_tree =
+      pack.tree_parent_ids != nullptr && seq_len > 0 && pack.tree_parent_ids[tok_base] != -2;
+
+  for (int t = 0; t < seq_len; ++t) {
+    const int64_t tok = tok_base + t;
+    if (is_tree) {
+      const int parent = pack.tree_parent_ids[tok];
+      if (parent >= 0 && parent < t && parent < kMaxTreeNodes) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          s[i] = smem_tree[parent * DK + lane + i * 32];
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          s[i] = s0[i];
+        }
+      }
+    }
+
+    const int64_t gi = tok * p.num_heads_v + hv;
+    float kv[kRegs], qv[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      const int k = lane + i * 32;
+      kv[i] = static_cast<float>(pack.key[tok * k_stride + hk * DK + k]);
+      qv[i] = static_cast<float>(pack.query[tok * q_stride + hq * DK + k]);
+    }
+
+    if (p.qk_l2_norm) {
+      float nq = 0.0f, nk = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        nq += qv[i] * qv[i];
+        nk += kv[i] * kv[i];
+      }
+      const float l2_eps = (p.gate_activation == GateActivation::kSigmoidDecay) ? 1e-6f : 1e-12f;
+      const float rq = rsqrtf(WarpReduceK<DK>(nq) + l2_eps);
+      const float rk = rsqrtf(WarpReduceK<DK>(nk) + l2_eps);
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        qv[i] *= rq;
+        kv[i] *= rk;
+      }
+    }
+
+    float decay_scalar = 1.0f;
+    if (needs_decay && !decay_per_key_dim) {
+      decay_scalar = __expf(EffectiveDecay(LoadGate<T>(pack.decay, gi, InputTypeGates), pack.a_log, pack.dt_bias, hv,
+                                           p.gate_activation, p.gate_lower_bound));
+    }
+    float g_regs[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      if (needs_decay && decay_per_key_dim) {
+        const int k = lane + i * 32;
+        const float raw = LoadGate<T>(pack.decay, (tok * p.num_heads_v + hv) * DK + k, InputTypeGates);
+        g_regs[i] = __expf(EffectiveDecay(raw, pack.a_log, pack.dt_bias, hv, k, DK,
+                                          p.dt_bias_per_key_dim_flag != 0, p.gate_lower_bound,
+                                          p.gate_activation));
+        s[i] *= g_regs[i];
+      } else {
+        g_regs[i] = decay_scalar;
+        s[i] *= decay_scalar;
+      }
+    }
+
+    float r = 0.0f;
+    if (needs_retrieval) {
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) r += s[i] * kv[i];
+      r = WarpReduceK<DK>(r);
+    }
+
+    const float beta_t =
+        pack.beta != nullptr ? EffectiveBeta(LoadGate<T>(pack.beta, gi, InputTypeGates), p.beta_activation) : 1.0f;
+    const float vv = static_cast<float>(pack.value[tok * v_input_stride + hv * d_v + col]);
+    const float delta = beta_t * (vv - r);
+
+    if (t < capture_count) {
+      float* update_decay = StateUpdateDecay(pack, p, b, t, hv, DK, d_v);
+      if (decay_per_key_dim) {
+        if (blockIdx.z == 0 && update_decay != nullptr) {
+#pragma unroll
+          for (int i = 0; i < kRegs; ++i) {
+            update_decay[lane + i * 32] = g_regs[i];
+          }
+        }
+      } else if (blockIdx.z == 0 && lane == 0 && update_decay != nullptr) {
+        *update_decay = decay_scalar;
+      }
+      float* update_key = StateUpdateKey(pack, p, b, t, hk, DK, d_v);
+      if (blockIdx.z == 0 && hv == hk * p.num_heads_v / p.num_heads_k && update_key != nullptr) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          update_key[lane + i * 32] = kv[i];
+        }
+      }
+      float* update_delta = StateUpdateDelta(pack, p, b, t, hv, DK, d_v);
+      if (lane == 0 && update_delta != nullptr) {
+        update_delta[col] = delta;
+      }
+    }
+
+    float o = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      s[i] += kv[i] * delta;
+      o += s[i] * qv[i];
+    }
+    o = WarpReduceK<DK>(o);
+    if (lane == 0) {
+      pack.output[tok * v_stride + hv * d_v + col] = static_cast<T>(p.scale * o);
+    }
+    if (is_tree && t < kMaxTreeNodes) {
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        smem_tree[t * DK + lane + i * 32] = s[i];
+      }
+      __syncwarp();
+    }
+  }
+
+  if (pack.final_state != nullptr && !deferred_row) {
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      pack.final_state[st_off + lane + i * 32] = s[i];
+    }
+  }
+}
+
+constexpr int kTreeMaxTokens = 32;
+
+template <typename T, int kWarps, bool InputTypeGates, bool PackedQkv>
+__global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetTreeDecodeQwenStagedKernel(
+    VariantPack<T> pack, KernelParams p) {
+  constexpr int DK = 128;
+  constexpr int kDV = 128;
+  constexpr int kRegs = DK / 32;
+  constexpr int kColsPerCta = kWarps * kStagedColumnsPerWarp;
+
+  __shared__ __align__(16) float s_q[kTreeMaxTokens][DK];
+  __shared__ __align__(16) float s_k[kTreeMaxTokens][DK];
+  __shared__ float s_v[kTreeMaxTokens][kColsPerCta];
+  __shared__ float s_delta[kTreeMaxTokens][kColsPerCta];
+  __shared__ float s_decay[kTreeMaxTokens];
+  __shared__ float s_beta[kTreeMaxTokens];
+  __shared__ int32_t s_parent[kTreeMaxTokens];
+
+  const int lane = threadIdx.x;
+  const int warp = threadIdx.y;
+  const int tid = warp * 32 + lane;
+  const int b = blockIdx.x;
+  const int hv = blockIdx.y;
+  const int hq = hv * p.num_heads_q / p.num_heads_v;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+  const int j = lane % kStagedLanesPerColumn;
+  const int col_local = warp * kStagedColumnsPerWarp + lane / kStagedLanesPerColumn;
+  const int col_base = blockIdx.z * kColsPerCta;
+  const int col = col_base + col_local;
+
+  int64_t tok_base, seq_len64;
+  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
+  const int seq_len = static_cast<int>(seq_len64);
+  if ((p.state_update_tail_pass || p.short_row_tail_pass) &&
+      !IsRecurrentTailRow(pack, p, b, seq_len)) {
+    return;
+  }
+  const int capture_count = CaptureCount(pack, p, b, seq_len);
+
+  const int64_t packed_stride = (static_cast<int64_t>(p.num_heads_q) + p.num_heads_k) * DK +
+                                static_cast<int64_t>(p.num_heads_v) * kDV;
+  const int64_t q_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * kDV;
+  const int64_t v_input_stride = PackedQkv ? packed_stride : v_stride;
+  const int64_t st_off =
+      (static_cast<int64_t>(b) * p.num_heads_v + hv) * kDV * DK + static_cast<int64_t>(col) * DK;
+
+  const int pending = PendingCount(pack, p, b);
+  const float* pending_row =
+      pending > 0 ? pack.pending_state_update +
+                        static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, DK, kDV).row_width
+                  : nullptr;
+
+  float4 s0[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    s0[i] = pack.initial_state != nullptr
+                ? *reinterpret_cast<const float4*>(pack.initial_state + st_off + 32 * i + 4 * j)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  if (pending > 0) {
+    for (int t = 0; t < pending; ++t) {
+      const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, kDV);
+      const float dec = pending_row[o.decay];
+      const float del = pending_row[o.delta + col];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float* kp = pending_row + o.key + 32 * i + 4 * j;
+        s0[i].x = __fmaf_rn(kp[0], del, __fmul_rn(s0[i].x, dec));
+        s0[i].y = __fmaf_rn(kp[1], del, __fmul_rn(s0[i].y, dec));
+        s0[i].z = __fmaf_rn(kp[2], del, __fmul_rn(s0[i].z, dec));
+        s0[i].w = __fmaf_rn(kp[3], del, __fmul_rn(s0[i].w, dec));
+      }
+    }
+  }
+  if (seq_len <= 0) {
+    if (pack.final_state != nullptr) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = s0[i];
+      }
+    }
+    return;
+  }
+  const int run_len = min(seq_len, kTreeMaxTokens);
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = s0[i];
+    }
+  }
+
+  const bool is_tree = pack.tree_parent_ids != nullptr && pack.tree_parent_ids[tok_base] != -2;
+  const float l2_eps = (p.gate_activation == GateActivation::kSigmoidDecay) ? 1e-6f : 1e-12f;
+
+  for (int t = warp; t < run_len; t += kWarps) {
+    const int64_t tok = tok_base + t;
+    float kv[kRegs], qv[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      const int k = lane + i * 32;
+      kv[i] = static_cast<float>(pack.key[tok * k_stride + hk * DK + k]);
+      qv[i] = static_cast<float>(pack.query[tok * q_stride + hq * DK + k]);
+    }
+    float nq = 0.0f, nk = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      nq += qv[i] * qv[i];
+      nk += kv[i] * kv[i];
+    }
+    const float rq = p.qk_l2_norm ? rsqrtf(WarpReduceK<DK>(nq) + l2_eps) : 1.0f;
+    const float rk = p.qk_l2_norm ? rsqrtf(WarpReduceK<DK>(nk) + l2_eps) : 1.0f;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      s_q[t][lane + i * 32] = qv[i] * rq;
+      s_k[t][lane + i * 32] = kv[i] * rk;
+    }
+  }
+  for (int t = tid; t < run_len; t += 32 * kWarps) {
+    const int64_t tok = tok_base + t;
+    const int64_t gi = tok * p.num_heads_v + hv;
+    s_decay[t] = pack.decay != nullptr
+                     ? __expf(EffectiveDecay(LoadGate<T>(pack.decay, gi, InputTypeGates), pack.a_log,
+                                             pack.dt_bias, hv, p.gate_activation, p.gate_lower_bound))
+                     : 1.0f;
+    s_beta[t] = pack.beta != nullptr
+                    ? EffectiveBeta(LoadGate<T>(pack.beta, gi, InputTypeGates), p.beta_activation)
+                    : 1.0f;
+    s_parent[t] = is_tree ? pack.tree_parent_ids[tok] : (t - 1);
+  }
+  for (int idx = tid; idx < run_len * kColsPerCta; idx += 32 * kWarps) {
+    const int t = idx / kColsPerCta;
+    const int c_loc = idx - t * kColsPerCta;
+    s_v[t][c_loc] = static_cast<float>(
+        pack.value[(tok_base + t) * v_input_stride + hv * kDV + col_base + c_loc]);
+  }
+  __syncthreads();
+
+  float4 st[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) st[i] = s0[i];
+  int cur_state_node = -1;
+
+  for (int t = 0; t < run_len; ++t) {
+    const int parent = s_parent[t];
+    const int target_parent = (parent >= 0 && parent < t) ? parent : -1;
+    if (target_parent != cur_state_node) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) st[i] = s0[i];
+      if (target_parent >= 0) {
+        int8_t anc[kTreeMaxTokens];
+        int depth = 0;
+        int u = target_parent;
+        while (u >= 0 && depth < kTreeMaxTokens) {
+          anc[depth++] = static_cast<int8_t>(u);
+          const int next_p = s_parent[u];
+          u = (next_p >= 0 && next_p < u) ? next_p : -1;
+        }
+        for (int d = depth - 1; d >= 0; --d) {
+          const int node = static_cast<int>(anc[d]);
+          const float dec = s_decay[node];
+          const float del = s_delta[node][col_local];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float4 kn = *reinterpret_cast<const float4*>(&s_k[node][32 * i + 4 * j]);
+            st[i].x = __fmaf_rn(kn.x, del, __fmul_rn(st[i].x, dec));
+            st[i].y = __fmaf_rn(kn.y, del, __fmul_rn(st[i].y, dec));
+            st[i].z = __fmaf_rn(kn.z, del, __fmul_rn(st[i].z, dec));
+            st[i].w = __fmaf_rn(kn.w, del, __fmul_rn(st[i].w, dec));
+          }
+        }
+      }
+    }
+
+    float4 kk[4], qq[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      kk[i] = *reinterpret_cast<const float4*>(&s_k[t][32 * i + 4 * j]);
+      qq[i] = *reinterpret_cast<const float4*>(&s_q[t][32 * i + 4 * j]);
+    }
+    const float decay_scalar = s_decay[t];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      st[i].x = __fmul_rn(st[i].x, decay_scalar);
+      st[i].y = __fmul_rn(st[i].y, decay_scalar);
+      st[i].z = __fmul_rn(st[i].z, decay_scalar);
+      st[i].w = __fmul_rn(st[i].w, decay_scalar);
+    }
+    const float retrieved = ColumnDot8Lanes(st, kk);
+    const float delta = s_beta[t] * (s_v[t][col_local] - retrieved);
+    if (j == 0) {
+      s_delta[t][col_local] = delta;
+    }
+    __syncwarp();
+
+    if (t < capture_count) {
+      float* update_decay = StateUpdateDecay(pack, p, b, t, hv, DK, kDV);
+      if (blockIdx.z == 0 && warp == 0 && lane == 0 && update_decay != nullptr) {
+        *update_decay = decay_scalar;
+      }
+      float* update_key = StateUpdateKey(pack, p, b, t, hk, DK, kDV);
+      if (blockIdx.z == 0 && warp == 0 && hv == hk * p.num_heads_v / p.num_heads_k &&
+          update_key != nullptr) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) update_key[lane + i * 32] = s_k[t][lane + i * 32];
+      }
+      float* update_delta = StateUpdateDelta(pack, p, b, t, hv, DK, kDV);
+      if (j == 0 && update_delta != nullptr) update_delta[col] = delta;
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      st[i].x = __fmaf_rn(kk[i].x, delta, st[i].x);
+      st[i].y = __fmaf_rn(kk[i].y, delta, st[i].y);
+      st[i].z = __fmaf_rn(kk[i].z, delta, st[i].z);
+      st[i].w = __fmaf_rn(kk[i].w, delta, st[i].w);
+    }
+    cur_state_node = t;
+    const float out = ColumnDot8Lanes(st, qq);
+    if (j == 0) {
+      pack.output[(tok_base + t) * v_stride + hv * kDV + col] = static_cast<T>(p.scale * out);
+    }
+  }
+
+  if (pack.final_state != nullptr && !deferred_row) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = st[i];
+    }
+  }
+}
+
+template <typename T, bool InputTypeGates, bool PackedQkv>
+Status LaunchTreeDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
+                                 const KernelParams& p, size_t max_shared_memory_per_block,
+                                 cudaStream_t stream) {
+  const bool state_aligned = reinterpret_cast<uintptr_t>(pack.initial_state) % 16 == 0 &&
+                             reinterpret_cast<uintptr_t>(pack.final_state) % 16 == 0;
+  // Only select the fixed-32 staged kernel when every sequence is proven to have <= kTreeMaxTokens tokens;
+  // ragged batches with total_tokens > kTreeMaxTokens fall back to the uncapped warp kernel.
+  const bool within_tree_max =
+      pack.cu_seqlens == nullptr ? (p.uniform_len <= kTreeMaxTokens) : (p.total_tokens <= kTreeMaxTokens);
+  if (desc.head_size_qk == 128 && desc.head_size_v == 128 && within_tree_max &&
+      p.update_rule == UpdateRule::kGatedDelta && p.decay_per_key_dim_flag == 0 &&
+      !p.state_update_tail_pass && !p.short_row_tail_pass && state_aligned) {
+    constexpr int kStagedWarps = 4;
+    const dim3 staged_grid(desc.batch, desc.num_heads_v,
+                           desc.head_size_v / (kStagedWarps * kStagedColumnsPerWarp));
+    GatedDeltaNetTreeDecodeQwenStagedKernel<T, kStagedWarps, InputTypeGates, PackedQkv>
+        <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+    return CUDA_CALL(cudaGetLastError());
+  }
+  constexpr int kMaxTreeNodes = 32;
+  const dim3 grid(desc.batch, desc.num_heads_v, desc.head_size_v);
+  const dim3 block(32, 1, 1);
+  const size_t smem = static_cast<size_t>(kMaxTreeNodes) * desc.head_size_qk * sizeof(float);
+  switch (desc.head_size_qk) {
+    case 64: {
+      static DynamicSmemConfig smem_cfg;
+      if (smem > 48 * 1024) {
+        ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
+            GatedDeltaNetTreeDecodeWarpKernel<T, 64, InputTypeGates, PackedQkv>,
+            max_shared_memory_per_block, smem_cfg));
+      }
+      GatedDeltaNetTreeDecodeWarpKernel<T, 64, InputTypeGates, PackedQkv>
+          <<<grid, block, smem, stream>>>(pack, p, desc.head_size_v);
+      break;
+    }
+    case 128: {
+      static DynamicSmemConfig smem_cfg;
+      if (smem > 48 * 1024) {
+        ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
+            GatedDeltaNetTreeDecodeWarpKernel<T, 128, InputTypeGates, PackedQkv>,
+            max_shared_memory_per_block, smem_cfg));
+      }
+      GatedDeltaNetTreeDecodeWarpKernel<T, 128, InputTypeGates, PackedQkv>
+          <<<grid, block, smem, stream>>>(pack, p, desc.head_size_v);
+      break;
+    }
+    default: {
+      static DynamicSmemConfig smem_cfg;
+      if (smem > 48 * 1024) {
+        ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
+            GatedDeltaNetTreeDecodeWarpKernel<T, 256, InputTypeGates, PackedQkv>,
+            max_shared_memory_per_block, smem_cfg));
+      }
+      GatedDeltaNetTreeDecodeWarpKernel<T, 256, InputTypeGates, PackedQkv>
+          <<<grid, block, smem, stream>>>(pack, p, desc.head_size_v);
+      break;
+    }
+  }
+  return CUDA_CALL(cudaGetLastError());
+}
+
 template <typename T, bool InputTypeGates, bool PackedQkv, int Warps>
 Status LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
                              const KernelParams& p, cudaStream_t stream) {
@@ -1481,12 +1986,30 @@ Status LaunchRecurrent(const Descriptor& desc, bool warp_specialized, const Vari
                        const KernelParams& p, size_t max_shared_memory_per_block,
                        cudaStream_t stream) {
   if (warp_specialized) {
-    if (pack.packed_qkv) {
-      ORT_RETURN_IF_ERROR((LaunchDecodeWarpSized<T, InputTypeGates, true, kDecodeWarps>(desc, pack, p, stream)));
+    if (pack.tree_parent_ids != nullptr) {
+      if (pack.active_rows != nullptr) {
+        return ORT_MAKE_STATUS(
+            ONNXRUNTIME, NOT_IMPLEMENTED,
+            "GatedDeltaNet: ep.cuda.decode_active_rows_ptr capture is unsupported with tree_parent_ids.");
+      }
+      if (desc.total_tokens <= static_cast<int64_t>(desc.batch) * 32) {
+        if (pack.packed_qkv) {
+          return LaunchTreeDecodeWarpSized<T, InputTypeGates, true>(
+              desc, pack, p, max_shared_memory_per_block, stream);
+        }
+        return LaunchTreeDecodeWarpSized<T, InputTypeGates, false>(
+            desc, pack, p, max_shared_memory_per_block, stream);
+      }
+      // Fall through to the general RecurrentKernel when any sequence may exceed 32 tokens (e.g. a long -2 linear
+      // row batched alongside a <= 32-node tree row).
     } else {
-      ORT_RETURN_IF_ERROR((LaunchDecodeWarpSized<T, InputTypeGates, false, kDecodeWarps>(desc, pack, p, stream)));
+      if (pack.packed_qkv) {
+        ORT_RETURN_IF_ERROR((LaunchDecodeWarpSized<T, InputTypeGates, true, kDecodeWarps>(desc, pack, p, stream)));
+      } else {
+        ORT_RETURN_IF_ERROR((LaunchDecodeWarpSized<T, InputTypeGates, false, kDecodeWarps>(desc, pack, p, stream)));
+      }
+      return CUDA_CALL(cudaGetLastError());
     }
-    return CUDA_CALL(cudaGetLastError());
   }
   if (pack.active_rows != nullptr) {
     return ORT_MAKE_STATUS(

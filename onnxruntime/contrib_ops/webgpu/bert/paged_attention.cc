@@ -494,9 +494,9 @@ PagedAttention::PagedAttention(const OpKernelInfo& info) : WebGpuKernel(info) {
 }
 
 Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
-  for (int idx = 17; idx <= 22; ++idx) {
+  for (int idx = 17; idx <= 23; ++idx) {
     ORT_RETURN_IF(context.InputCount() > idx && context.Input<Tensor>(idx) != nullptr,
-                  "WebGPU PagedAttention does not support relative-position attention input ", idx, " (CUDA only).");
+                  "WebGPU PagedAttention does not support extended input ", idx, " (CUDA only).");
   }
   // See docs/design/webgpu_paged_attention.md for the phased plan and reuse strategy.
   const Tensor* query = context.Input<Tensor>(0);

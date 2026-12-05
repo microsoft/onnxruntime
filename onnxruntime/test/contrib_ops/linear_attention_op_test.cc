@@ -1520,19 +1520,19 @@ TEST(ContribOpLinearAttentionTest, GatedDeltaRule_StandardGQA_N4_Dim128) {
   RunStandardGQA("gated_delta", 8, 2, 128, 128);
 }
 
-// The state tensors grow linearly with state_window, so the schema caps it at 8.
+// The state tensors grow linearly with state_window, so the schema caps it at 32.
 TEST(ContribOpLinearAttentionTest, StateWindowAboveMaxIsRejected) {
   OpTester tester("LinearAttention", 1, onnxruntime::kMSDomain);
   tester.AddAttribute<std::string>("update_rule", "linear");
   tester.AddAttribute<int64_t>("q_num_heads", 1);
   tester.AddAttribute<int64_t>("kv_num_heads", 1);
-  tester.AddAttribute<int64_t>("state_window", 9);
+  tester.AddAttribute<int64_t>("state_window", 33);
   tester.AddInput<float>("query", {1, 1, 1}, {1.0f});
   tester.AddInput<float>("key", {1, 1, 1}, {1.0f});
   tester.AddInput<float>("value", {1, 1, 1}, {1.0f});
   tester.AddOutput<float>("output", {1, 1, 1}, {1.0f});
-  tester.AddOutput<float>("present_state", {9, 1, 1, 1, 1}, std::vector<float>(9, 0.0f));
-  tester.Run(OpTester::ExpectResult::kExpectFailure, "state_window must be in [0, 8]");
+  tester.AddOutput<float>("present_state", {33, 1, 1, 1, 1}, std::vector<float>(33, 0.0f));
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "state_window must be in [0, 32]");
 }
 
 // state_window: past_state / present_state hold the last W per-token states, right-aligned, so

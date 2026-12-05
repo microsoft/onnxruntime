@@ -309,6 +309,7 @@ struct PagedAttentionData {
   float* xqa_head_sink = nullptr;
   float* xqa_k_scale_norm = nullptr;
   uint32_t* xqa_spec_dec_mask = nullptr;
+  const int32_t* tree_parent_ids = nullptr;
 
   // Output Tensors
   T* output = nullptr;

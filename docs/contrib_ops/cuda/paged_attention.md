@@ -817,6 +817,16 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   metadata-bounded speculative steps. Non-causal H128 multi-token steps use a portable or gathered
 >   backend. Single-token decode reads and
 >   dequantizes the cache in place through XQA when eligible or `PagedDecodeSplitKV` otherwise.
+> - **Tree speculative verification (`tree_parent_ids`) provider limits:** `tree_parent_ids` is
+>   supported on CUDA only (both `PagedXqaSpecDec` for eligible geometries when XQA is enabled and
+>   `PagedDecodeSplitKV` portable paged decode otherwise) up to 32 tokens per tree sequence; it is
+>   rejected on the relative-bias path (`rel_query != nullptr`), with sliding-window XQA
+>   (`local_window_size > 0` falls back to portable paged decode), and whenever `max_query_len > 32`.
+>   For each non-empty sequence, local index 0 equal to `-2` selects standard linear masking (all
+>   entries in that sequence must be `-2`); otherwise every local index `t` must satisfy
+>   `-1 <= tree_parent_ids[t] < t` (strict topological order) and is validated before writing the KV cache.
+>   Non-tree speculative width limits remain separate: 2–8 for XQA speculative decode and 2–16 for
+>   portable speculative decode.
 > - Because a quantized cache never reaches Flash's *paged* kernel, the `block_size` tiling
 >   constraint of §18.1 does not apply to it; Flash eligibility skips that check when the cache is
 >   quantized. Any power-of-two `block_size >= 16` works with a quantized cache on either backend.
