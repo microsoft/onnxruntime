@@ -6,7 +6,7 @@
 #include <map>
 #include <string_view>
 
-#include "ort_ep_op_conformance/utf8_path.h"
+#include "common/utf8_path.h"
 
 namespace ort_ep_op_conformance {
 

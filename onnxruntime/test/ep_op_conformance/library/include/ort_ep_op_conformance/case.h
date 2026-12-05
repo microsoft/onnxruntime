@@ -53,9 +53,6 @@ struct Case {
   Json source;                                   // Provenance, copied into results.
 };
 
-// Case ID to the reason the case is skipped on an EP.
-using Skips = std::map<std::string, std::string>;
-
 // Loads and validates one case directory.
 Result<Case> LoadCase(const std::filesystem::path& directory);
 

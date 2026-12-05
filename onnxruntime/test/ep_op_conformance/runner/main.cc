@@ -19,11 +19,11 @@
 
 #include <onnxruntime_cxx_api.h>
 
+#include "common/utf8_path.h"
 #include "ort_ep_op_conformance/case.h"
 #include "ort_ep_op_conformance/ep_case_runner.h"
 #include "ort_ep_op_conformance/profile.h"
 #include "ort_ep_op_conformance/report.h"
-#include "ort_ep_op_conformance/utf8_path.h"
 
 #include "arguments.h"
 

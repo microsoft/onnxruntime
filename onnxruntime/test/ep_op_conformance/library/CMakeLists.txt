@@ -12,7 +12,6 @@ add_library(ep_op_conformance_library STATIC
   include/ort_ep_op_conformance/profile.h
   include/ort_ep_op_conformance/report.h
   include/ort_ep_op_conformance/status.h
-  include/ort_ep_op_conformance/utf8_path.h
   case.cc
   comparison.cc
   comparison.h
@@ -29,7 +28,9 @@ target_compile_features(ep_op_conformance_library PUBLIC cxx_std_${ep_op_conform
 target_include_directories(ep_op_conformance_library
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(ep_op_conformance_library PUBLIC onnx_proto nlohmann_json::nlohmann_json)
+target_link_libraries(ep_op_conformance_library
+  PUBLIC onnx_proto nlohmann_json::nlohmann_json
+  PRIVATE ep_op_conformance_common)
 
 if(EP_OP_CONFORMANCE_BUILD_TESTS)
   add_executable(ep_op_conformance_unit_tests

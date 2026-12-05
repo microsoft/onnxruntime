@@ -33,6 +33,7 @@ def create(output: Path, ort_include: Path) -> None:
         for name in KIT_DOCS:
             shutil.copy2(ROOT / "docs" / name, kit / "docs" / name)
         shutil.copy2(ROOT / "CMakeLists.txt", kit / "CMakeLists.txt")
+        shutil.copytree(ROOT / "common", kit / "common")
         shutil.copytree(ROOT / "library", kit / "library")
         shutil.copytree(ROOT / "runner", kit / "runner")
         shutil.copytree(ort_include, kit / "runner/ort_include")

@@ -19,6 +19,9 @@
 
 namespace ort_ep_op_conformance {
 
+// Case ID to the reason the case is skipped on an EP.
+using Skips = std::map<std::string, std::string>;
+
 // How to register a plugin EP library and select its device. The library's location is supplied by the host.
 struct PluginEp {
   std::string registration_name;

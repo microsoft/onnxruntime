@@ -440,6 +440,8 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
     main.cc
     ort_include/
     test/
+  common/
+    utf8_path.h
   library/
     CMakeLists.txt
     include/ort_ep_op_conformance/

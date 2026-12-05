@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// UTF-8 conversions for filesystem paths. JSON strings and this library's messages are UTF-8, but on Windows,
+// UTF-8 conversions for filesystem paths. JSON strings and EP op conformance messages are UTF-8, but on Windows,
 // std::filesystem::path's std::string conversions use the active code page instead.
 
 #pragma once

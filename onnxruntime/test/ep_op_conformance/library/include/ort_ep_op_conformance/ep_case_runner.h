@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "ort_ep_op_conformance/case.h"
+#include "ort_ep_op_conformance/profile.h"
 #include "ort_ep_op_conformance/report.h"
 #include "ort_ep_op_conformance/status.h"
 

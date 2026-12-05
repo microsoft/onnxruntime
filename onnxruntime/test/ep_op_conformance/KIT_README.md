@@ -6,8 +6,8 @@ native runner loads an ORT runtime, registers your plugin EP, runs the cases on 
 The kit contains:
 
 - `cases/`: the generated conformance cases, one directory per case.
-- `runner/` and `library/`: the runner's sources, with ORT's public C/C++ API headers in `runner/ort_include`, and a
-  root `CMakeLists.txt` that builds them.
+- `runner/`, `library/`, and `common/`: the runner's sources, with ORT's public C/C++ API headers in
+  `runner/ort_include`, and a root `CMakeLists.txt` that builds them.
 - `docs/`: how to [build the runner](docs/BUILDING.md), and the [test contracts](docs/TEST_CONTRACTS.md), which define
   the formats and execution rules.
 - `VERSION_NUMBER`: the ORT version the kit was packaged from.

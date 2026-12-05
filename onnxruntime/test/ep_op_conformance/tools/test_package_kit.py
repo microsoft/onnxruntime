@@ -47,6 +47,7 @@ class KitTest(unittest.TestCase):
                 "README.md",
                 "CMakeLists.txt",
                 "docs",
+                "common",
                 "library",
                 "runner",
                 "cases",
@@ -60,7 +61,12 @@ class KitTest(unittest.TestCase):
             {path.name for path in (output / "docs").iterdir()},
             {"BUILDING.md", "TEST_CONTRACTS.md"},
         )
-        for relative in ("runner/main.cc", "library/ep_case_runner.cc", "library/test/comparison_test.cc"):
+        for relative in (
+            "runner/main.cc",
+            "common/utf8_path.h",
+            "library/ep_case_runner.cc",
+            "library/test/comparison_test.cc",
+        ):
             self.assertTrue((output / relative).is_file(), relative)
         self.assertEqual(
             {path.name: path.read_bytes() for path in (output / "runner/ort_include").iterdir()},

@@ -8,10 +8,10 @@
 #include <system_error>
 #include <utility>
 
+#include "common/utf8_path.h"
 #include "comparison.h"
 #include "json_util.h"
 #include "onnx_proto.h"
-#include "ort_ep_op_conformance/utf8_path.h"
 #include "tensor_proto.h"
 
 namespace ort_ep_op_conformance {

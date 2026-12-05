@@ -7,8 +7,8 @@
 #include <set>
 #include <utility>
 
+#include "common/utf8_path.h"
 #include "json_util.h"
-#include "ort_ep_op_conformance/utf8_path.h"
 
 namespace ort_ep_op_conformance {
 namespace fs = std::filesystem;

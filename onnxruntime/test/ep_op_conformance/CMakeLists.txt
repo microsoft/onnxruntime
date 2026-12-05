@@ -110,6 +110,11 @@ if(NOT PROJECT_IS_TOP_LEVEL)
   set_property(DIRECTORY PROPERTY INCLUDE_DIRECTORIES "")
 endif()
 
+# Header-only utilities shared by the library and the runner, included as "common/<header>". Not part of the library's
+# public API.
+add_library(ep_op_conformance_common INTERFACE)
+target_include_directories(ep_op_conformance_common INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+
 add_subdirectory(library)
 
 if(EP_OP_CONFORMANCE_BUILD_RUNNER)

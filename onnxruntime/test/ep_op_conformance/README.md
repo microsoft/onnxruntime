@@ -255,6 +255,9 @@ session for the case on the host's EP, applying the settings it is given. `EpCas
 skips, session settings, assignment checks, execution, and comparison. Each host decides which profiles and EPs it
 accepts.
 
+Header-only utilities that the library and the runner share, but that are not part of the library's API, are in
+`common/`.
+
 The EP op conformance directory's `CMakeLists.txt` is one CMake project containing the library (`library/`) and the
 runner (`runner/`). Built on its own, it fetches its dependencies. ORT's build adds it once, whenever it builds
 `onnxruntime_provider_test` or the runner: ORT supplies the dependency targets and C++ standard, and applies its own
