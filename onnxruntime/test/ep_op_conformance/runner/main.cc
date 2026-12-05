@@ -230,7 +230,7 @@ void WriteReport(const fs::path& path, const std::string& text) {
   }
 }
 
-int Main(int argc, char** argv) {
+int Main(int argc, char** argv) try {
   const auto arguments = ParseArguments(argc, argv);
   if (arguments.help) {
     std::cout << HelpText(kOrtApiVersion);
@@ -267,27 +267,17 @@ int Main(int argc, char** argv) {
   std::cerr << (passed ? "PASS" : "FAIL") << ": " << report.passed << " passed, " << report.failed << " failed, "
             << report.skipped << " skipped, " << report.unmatched_skips.size() << " unmatched skips" << std::endl;
   return passed ? 0 : 1;
+} catch (const ort_ep_op_conformance::UsageError& error) {
+  std::cerr << error.what() << '\n'
+            << ort_ep_op_conformance::kUsage << "\nRun with --help for details.\n";
+  return 2;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 2;
 }
 
 }  // namespace
 }  // namespace ort_ep_op_conformance
-
-namespace {
-
-int Run(int argc, char** argv) {
-  try {
-    return ort_ep_op_conformance::Main(argc, argv);
-  } catch (const ort_ep_op_conformance::UsageError& error) {
-    std::cerr << error.what() << '\n'
-              << ort_ep_op_conformance::kUsage << "\nRun with --help for details.\n";
-    return 2;
-  } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
-    return 2;
-  }
-}
-
-}  // namespace
 
 #ifdef _WIN32
 // Windows passes main's arguments in the active code page, which cannot represent every path. Take them as UTF-16
@@ -307,8 +297,10 @@ int wmain(int argc, wchar_t** wide_argv) {
     argv.push_back(argument.data());
   }
   argv.push_back(nullptr);
-  return Run(argc, argv.data());
+  return ort_ep_op_conformance::Main(argc, argv.data());
 }
 #else
-int main(int argc, char** argv) { return Run(argc, argv); }
+int main(int argc, char** argv) {
+  return ort_ep_op_conformance::Main(argc, argv);
+}
 #endif
