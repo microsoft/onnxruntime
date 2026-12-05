@@ -13,6 +13,7 @@
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
+#include "test/util/include/scoped_env_vars.h"
 
 namespace onnxruntime::test {
 namespace {
@@ -227,6 +228,48 @@ TEST(HyperConnectionLowRankMixTest, FusedDecodeShapeRank320) {
       RunTest<BFloat16>(rows, 4, 2560, 320, prologue, true, kBf16Tol, 37);
       RunTest<MLFloat16>(rows, 4, 2560, 320, prologue, true, kFp16Tol, 53);
     }
+  }
+}
+
+TEST(HyperConnectionLowRankMixTest, FusedBFloat16DecodeShapeRank256) {
+  // rows == 8 BFloat16 with (hidden, rank) = (2048, 256) must dispatch the Tensor-Core TC8 kernels (Qwen4-35B-A3B).
+  // ORT_TEST_ONLY_HC_REQUIRE_TC8=1 is read through ORT's environment utility (Win32 + POSIX) and fails if TC8 is
+  // skipped. Verify first that a non-TC8 shape (rows=7) actually fails with the flag set, then verify rows=8 passes.
+  ScopedEnvironmentVariables env_vars({{"ORT_TEST_ONLY_HC_REQUIRE_TC8", "1"}});
+  if (auto cuda = DefaultCudaExecutionProvider()) {
+    const Attrs a;
+    const Problem p7 = MakeProblem<BFloat16>(7, 4, 2048, 256, false, 57u);
+    const Expected e7 = Reference<BFloat16>(p7, a);
+    OpTester neg("HyperConnectionLowRankMix", 1, kMSDomain);
+    neg.AddAttribute<int64_t>("num_branches", 4);
+    neg.AddAttribute<float>("epsilon", a.epsilon);
+    neg.AddAttribute<float>("reduction_scale", a.reduction_scale);
+    neg.AddAttribute<float>("silu_alpha", a.silu_alpha);
+    neg.AddAttribute<float>("gate_div", a.gate_div);
+    neg.AddAttribute<float>("gate_mul", a.gate_mul);
+    neg.AddInput<BFloat16>("streams", {7, 8192}, ToTensorType<BFloat16>(p7.streams));
+    neg.AddInput<BFloat16>("norm_scale", {8192}, ToTensorType<BFloat16>(p7.norm), true);
+    neg.AddInput<BFloat16>("down_weight", {8192, 256}, ToTensorType<BFloat16>(p7.down), true);
+    neg.AddInput<BFloat16>("up_weight", {256, 8192}, ToTensorType<BFloat16>(p7.up), true);
+    neg.AddInput<BFloat16>("inject_weight", {8192, 4}, ToTensorType<BFloat16>(p7.inject), true);
+    neg.AddOutput<BFloat16>("pre_output", {7, 2048}, ToTensorType<BFloat16>(e7.pre));
+    neg.AddOutput<BFloat16>("post_gate", {7, 4}, ToTensorType<BFloat16>(e7.gate));
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(std::move(cuda));
+    neg.Run(OpTester::ExpectResult::kExpectFailure, "ORT_TEST_ONLY_HC_REQUIRE_TC8=1", {}, nullptr, &eps);
+  }
+  for (bool prologue : {false, true}) {
+    for (bool request_streams_out : {true, false}) {
+      RunTest<BFloat16>(8, 4, 2048, 256, prologue, request_streams_out, kBf16Tol, prologue ? 59 : 61);
+    }
+  }
+}
+
+TEST(HyperConnectionLowRankMixTest, FusedDecodeShapeRank256Fallback) {
+  // Separate fallback coverage for (2048, 256): non-8 row count (BF16) and Float16 do not use the BF16 TC8 kernel.
+  for (bool prologue : {false, true}) {
+    RunTest<BFloat16>(7, 4, 2048, 256, prologue, true, kBf16Tol, prologue ? 67 : 71);
+    RunTest<MLFloat16>(8, 4, 2048, 256, prologue, true, kFp16Tol, prologue ? 73 : 79);
   }
 }
 
