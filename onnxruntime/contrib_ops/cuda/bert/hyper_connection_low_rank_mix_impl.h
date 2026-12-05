@@ -23,6 +23,7 @@ struct HyperConnectionLowRankMixConfig {
   float silu_alpha = 1.0f;
   float gate_div = 1.0f;
   float gate_mul = 1.0f;
+  bool require_tc8 = false;
 };
 
 template <typename T>

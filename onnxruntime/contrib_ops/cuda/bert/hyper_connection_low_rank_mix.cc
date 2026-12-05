@@ -223,6 +223,7 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   config.silu_alpha = silu_alpha_;
   config.gate_div = gate_div_;
   config.gate_mul = gate_mul_;
+  config.require_tc8 = ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_HC_REQUIRE_TC8", 0) != 0;
 
   IAllocatorUniquePtr<T> streams_scratch;
   HyperConnectionLowRankMixTensors<CudaT> tensors;
