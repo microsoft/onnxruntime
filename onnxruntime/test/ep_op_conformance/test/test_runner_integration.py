@@ -76,11 +76,11 @@ class RunnerIntegrationTest(unittest.TestCase):
             **changes,
         }
 
-    def run_runner(self, cases, profile, expected_code, report=True, ep_library=None):
+    def run_runner(self, cases, profile, expected_code, report=True, ep_library=None, report_path=None):
         """Runs the runner and returns its completed process and, if one was written, the report."""
         profile_path = self.root / "profile.json"
         profile_path.write_text(json.dumps(profile), encoding="utf-8")
-        report_path = self.root / "report.json"
+        report_path = report_path or self.root / "report.json"
         report_path.unlink(missing_ok=True)
         command = [str(SETTINGS.runner), "--runtime", str(SETTINGS.runtime)]
         command += ["--ep-library", str(ep_library or SETTINGS.plugin_library), "--profile", str(profile_path)]
@@ -155,6 +155,12 @@ class RunnerIntegrationTest(unittest.TestCase):
         self.assertIsNone(report)
         self.assertEqual(json.loads(result.stdout)["passed"], 1)
         self.assertIn("PASS: 1 passed", result.stderr)
+
+    def test_unwritable_report_is_an_error(self):
+        report_path = self.root / "missing_directory" / "report.json"
+        result, report = self.run_runner(self.cases(mul_case()), self.profile(), 2, report_path=report_path)
+        self.assertIsNone(report)
+        self.assertIn("Cannot write the report to", result.stderr)
 
 
 if __name__ == "__main__":

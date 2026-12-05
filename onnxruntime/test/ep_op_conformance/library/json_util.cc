@@ -23,16 +23,6 @@ Result<std::string> ReadFile(const std::filesystem::path& path) {
   return contents.str();
 }
 
-Status WriteFile(const std::filesystem::path& path, const std::string& bytes) {
-  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-  stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-  stream.close();
-  if (!stream) {
-    return Status::Error("Cannot write " + PathToUtf8(path));
-  }
-  return Status();
-}
-
 Result<Json> ParseJson(const std::string& text, const std::string& description) {
   auto json = Json::parse(text, nullptr, /*allow_exceptions*/ false);
   if (json.is_discarded()) {

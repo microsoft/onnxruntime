@@ -7,16 +7,24 @@
 
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
+#include <string_view>
 
-#include "json_util.h"
 #include "onnx_proto.h"
 
 namespace ort_ep_op_conformance {
 namespace {
 
 namespace fs = std::filesystem;
+
+bool WriteFile(const fs::path& path, std::string_view contents) {
+  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+  stream.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+  stream.close();
+  return static_cast<bool>(stream);
+}
 
 onnx::TensorProto MakeTensor(const std::string& name, std::vector<float> values) {
   onnx::TensorProto tensor;
@@ -68,9 +76,9 @@ class CaseTest : public ::testing::Test {
     node.add_output("Y");
     SetFloatVector(*graph.add_input(), "X");
     SetFloatVector(*graph.add_output(), "Y");
-    EXPECT_TRUE(WriteFile(directory / "model.onnx", model.SerializeAsString()).ok());
-    EXPECT_TRUE(WriteFile(directory / "input_0.pb", MakeTensor("X", {1, 2}).SerializeAsString()).ok());
-    EXPECT_TRUE(WriteFile(directory / "output_0.pb", MakeTensor("Y", {1, 2}).SerializeAsString()).ok());
+    EXPECT_TRUE(WriteFile(directory / "model.onnx", model.SerializeAsString()));
+    EXPECT_TRUE(WriteFile(directory / "input_0.pb", MakeTensor("X", {1, 2}).SerializeAsString()));
+    EXPECT_TRUE(WriteFile(directory / "output_0.pb", MakeTensor("Y", {1, 2}).SerializeAsString()));
     Json dataset{{"inputs", Json::array({"input_0.pb"})}, {"outputs", Json::array({"output_0.pb"})}};
     Json manifest{{"schema_version", 1},
                   {"id", id},
@@ -84,7 +92,7 @@ class CaseTest : public ::testing::Test {
   }
 
   void SaveManifest(const std::string& id, const Json& manifest) {
-    EXPECT_TRUE(WriteFile(root_ / ("case-" + id) / "case.json", manifest.dump()).ok());
+    EXPECT_TRUE(WriteFile(root_ / ("case-" + id) / "case.json", manifest.dump()));
   }
 
   std::string LoadError(const std::string& id) {
@@ -154,7 +162,7 @@ TEST_F(CaseTest, RejectsInvalidManifests) {
   SaveManifest("a", manifest);
   EXPECT_EQ(LoadError("a"), "Case has no datasets");
 
-  EXPECT_TRUE(WriteFile(root_ / "case-a" / "case.json", "{not json").ok());
+  EXPECT_TRUE(WriteFile(root_ / "case-a" / "case.json", "{not json"));
   EXPECT_EQ(LoadError("a").rfind("Invalid JSON: ", 0), 0U);
 }
 

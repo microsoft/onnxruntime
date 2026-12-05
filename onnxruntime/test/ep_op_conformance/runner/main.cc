@@ -13,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -221,12 +222,12 @@ class PluginEpCaseRunner : public EpCaseRunner {
   std::vector<Ort::ConstEpDevice> devices_;
 };
 
-void WriteReport(const fs::path& path, const std::string& text) {
-  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-  stream << text;
-  stream.close();
+// Writes the report and checks that it was written, since the report is the run's result.
+void WriteReport(std::ostream& stream, std::string_view text, std::string_view destination) {
+  stream << text << '\n'
+         << std::flush;
   if (!stream) {
-    throw std::runtime_error("Cannot write " + PathToUtf8(path));
+    throw std::runtime_error("Cannot write the report to " + std::string(destination));
   }
 }
 
@@ -256,13 +257,12 @@ int Main(int argc, char** argv) try {
   json["status"] = passed ? "PASS" : "FAIL";
   json["runtime_version"] = runtime.version;
   json["profile"] = profile.value().json;
+  const auto text = json.dump(2);
   if (arguments.report) {
-    WriteReport(*arguments.report, json.dump(2));
+    std::ofstream file(*arguments.report, std::ios::binary | std::ios::trunc);
+    WriteReport(file, text, PathToUtf8(*arguments.report));
   } else {
-    std::cout << json.dump(2) << std::endl;
-    if (!std::cout) {
-      throw std::runtime_error("Cannot write the report to stdout");
-    }
+    WriteReport(std::cout, text, "stdout");
   }
   std::cerr << (passed ? "PASS" : "FAIL") << ": " << report.passed << " passed, " << report.failed << " failed, "
             << report.skipped << " skipped, " << report.unmatched_skips.size() << " unmatched skips" << std::endl;
@@ -282,15 +282,10 @@ int Main(int argc, char** argv) try {
 #ifdef _WIN32
 // Windows passes main's arguments in the active code page, which cannot represent every path. Take them as UTF-16
 // instead and convert them to UTF-8, as ParseArguments expects.
-int wmain(int argc, wchar_t** wide_argv) {
+int wmain(int argc, wchar_t** wide_argv) try {
   std::vector<std::string> arguments;
-  try {
-    for (int index = 0; index < argc; ++index) {
-      arguments.push_back(ort_ep_op_conformance::PathToUtf8(wide_argv[index]));
-    }
-  } catch (const std::exception& error) {
-    std::cerr << "Invalid command line: " << error.what() << '\n';
-    return 2;
+  for (int index = 0; index < argc; ++index) {
+    arguments.push_back(ort_ep_op_conformance::PathToUtf8(wide_argv[index]));
   }
   std::vector<char*> argv;
   for (auto& argument : arguments) {
@@ -298,6 +293,9 @@ int wmain(int argc, wchar_t** wide_argv) {
   }
   argv.push_back(nullptr);
   return ort_ep_op_conformance::Main(argc, argv.data());
+} catch (const std::exception& error) {
+  std::cerr << "Cannot read the command line: " << error.what() << '\n';
+  return 2;
 }
 #else
 int main(int argc, char** argv) {
