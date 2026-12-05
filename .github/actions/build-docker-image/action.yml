@@ -1,0 +1,40 @@
+name: Build Docker image with shared base pins
+description: >-
+  Resolve ORT base-image families, then build and tag a Docker image for the runner UID using a checksum of its build
+  inputs. Reuse a previously published image with the same checksum when available.
+inputs:
+  dockerfile:
+    description: Path to the Dockerfile. Its directory is the build context.
+    required: true
+  image-name:
+    description: Untagged GHCR image repository (for example ghcr.io/owner/repo/img); the action appends the checksum tag.
+    required: true
+  base-image-family:
+    description: Family from base-images.json; otherwise use the Dockerfile's configured default
+    default: ''
+  build-args:
+    description: Additional Docker build arguments (for example "--build-arg NAME=value"); names must be unique.
+    default: ''
+  force-rebuild:
+    description: Skip the registry cache and rebuild every layer, for example to refresh OS packages.
+    default: 'false'
+outputs:
+  full-image-name:
+    description: Image reference including the checksum tag
+    value: ${{ steps.build.outputs.full-image-name }}
+  cache-hit:
+    description: Whether the checksum-tagged image was pulled instead of built
+    value: ${{ steps.build.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Build Docker image
+      id: build
+      shell: bash
+      env:
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        IMAGE_NAME: ${{ inputs.image-name }}
+        BASE_IMAGE_FAMILY: ${{ inputs.base-image-family }}
+        BUILD_ARGS: ${{ inputs.build-args }}
+        FORCE_REBUILD: ${{ inputs.force-rebuild }}
+      run: python3 "$GITHUB_ACTION_PATH/build_docker_image.py"

@@ -1,0 +1,30 @@
+name: 'Setup Build Tools'
+description: 'Installs the common build tools used by ONNX Runtime.'
+inputs:
+  install-ccache:
+    description: 'Install ccache and add it to PATH.'
+    required: false
+    default: 'false'
+  disable-terrapin:
+    description: 'Bypass Terrapin and download tools directly.'
+    required: false
+    default: 'true'
+runs:
+  using: 'composite'
+  steps:
+  # python3 is not guaranteed on Windows runners, so invoke 'python' there.
+  - name: Install build tools (Windows)
+    if: runner.os == 'Windows'
+    shell: pwsh
+    env:
+      INSTALL_CCACHE: ${{ inputs.install-ccache }}
+      DISABLE_TERRAPIN: ${{ inputs.disable-terrapin }}
+    run: python "$env:GITHUB_ACTION_PATH/install_build_tools.py"
+
+  - name: Install build tools
+    if: runner.os != 'Windows'
+    shell: bash
+    env:
+      INSTALL_CCACHE: ${{ inputs.install-ccache }}
+      DISABLE_TERRAPIN: ${{ inputs.disable-terrapin }}
+    run: python3 "$GITHUB_ACTION_PATH/install_build_tools.py"

@@ -28,6 +28,11 @@ on:
         required: false
         type: string
         default: ''
+      base_image_family:
+        description: 'Base-image family from base-images.json; otherwise use the Dockerfile default'
+        required: false
+        type: string
+        default: ''
       execution_providers:
         description: 'Space-separated list of execution providers to enable (passed to build.py)'
         required: false
@@ -43,11 +48,6 @@ on:
         required: false
         type: string
         default: ''
-      python_version:
-        description: 'Python version to set up on the runner host'
-        required: false
-        type: string
-        default: '3.x'
       run_tests:
         description: 'Whether to execute the test suite after building'
         required: false
@@ -78,36 +78,34 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
-      packages: write
-      attestations: write
-      id-token: write
+      packages: read
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Python ${{ inputs.python_version }}
+      - name: Set up Python
         if: inputs.architecture != 'arm64'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ inputs.python_version }}
+          python-version: '3.x'
 
       - name: Build Docker Image (${{ inputs.architecture }} / ${{ inputs.build_config }})
-        uses: microsoft/onnxruntime-github-actions/build-docker-image@8bad63a3c05d448311dfa8e5f531171c97471aa1 # v0.0.12
+        uses: ./.github/actions/build-docker-image
         id: build_docker_image_step
         with:
           dockerfile: ${{ github.workspace }}/${{ inputs.dockerfile_path }}
           image-name: ghcr.io/microsoft/onnxruntime/${{ inputs.docker_image_repo }}
           build-args: ${{ inputs.docker_build_args }}
-          push: true
-          azure-container-registry-name: onnxruntimebuildcache
+          base-image-family: ${{ inputs.base_image_family }}
         env:
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
 
       - name: Setup CCache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: ccache
+        uses: ./.github/actions/setup-linux-ccache
         with:
-          key: 'ccache | "${{ inputs.job_identifier }}" | "${{ inputs.architecture }}" | "${{ inputs.build_config }}"'
-          path: ~/.cache/cache
+          key: reusable-linux-${{ toJSON(inputs) }}-${{ hashFiles('cmake/deps.txt') }}
+          docker-image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
 
       - name: Setup VCPKG Cache
         uses: ./.github/actions/setup-vcpkg-cache
@@ -117,39 +115,45 @@ jobs:
       # ------------- Update Step (CMake Generation) -------------
       - name: Generate Build Files (CMake) (${{ inputs.architecture }} / ${{ inputs.build_config }})
         id: update_step
-        uses: microsoft/onnxruntime-github-actions/run-build-script-in-docker@8bad63a3c05d448311dfa8e5f531171c97471aa1 # v0.0.12
+        uses: ./.github/actions/run-build-script-in-docker
         with:
           docker_image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
           build_config: ${{ inputs.build_config }}
           mode: 'update'
           execution_providers: ${{ inputs.execution_providers }} # Pass down EP list
           extra_build_flags: ${{ inputs.extra_build_flags }} --use_cache
-          python_path_prefix: ${{ inputs.python_path_prefix }}
+          python_path_prefix: ${{ steps.ccache.outputs.container-prefix }} && ${{ inputs.python_path_prefix || 'true' }}
 
       # ------------- Build Step (Compilation) -------------
       - name: Build ONNX Runtime (${{ inputs.architecture }} / ${{ inputs.build_config }})
         id: build_step
-        uses: microsoft/onnxruntime-github-actions/run-build-script-in-docker@8bad63a3c05d448311dfa8e5f531171c97471aa1 # v0.0.12
+        uses: ./.github/actions/run-build-script-in-docker
         with:
           docker_image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
           build_config: ${{ inputs.build_config }}
           mode: 'build'
           execution_providers: ${{ inputs.execution_providers }} # Pass down EP list
           extra_build_flags: ${{ inputs.extra_build_flags }} --use_cache
-          python_path_prefix: ${{ inputs.python_path_prefix }}
+          python_path_prefix: ${{ steps.ccache.outputs.container-prefix }} && ${{ inputs.python_path_prefix || 'true' }}
 
       # ------------- Test Step -------------
       - name: Test ONNX Runtime (${{ inputs.architecture }} / ${{ inputs.build_config }})
         id: test_step
         if: inputs.run_tests == true
-        uses: microsoft/onnxruntime-github-actions/run-build-script-in-docker@8bad63a3c05d448311dfa8e5f531171c97471aa1 # v0.0.12
+        uses: ./.github/actions/run-build-script-in-docker
         with:
           docker_image: ${{ steps.build_docker_image_step.outputs.full-image-name }}
           build_config: ${{ inputs.build_config }}
           mode: 'test'
           execution_providers: ${{ inputs.execution_providers }} # Pass down EP list
           extra_build_flags: ${{ inputs.extra_build_flags }} --use_cache
-          python_path_prefix: ${{ inputs.python_path_prefix }}
+          python_path_prefix: ${{ steps.ccache.outputs.container-prefix }} && ${{ inputs.python_path_prefix || 'true' }}
+
+      - name: Summarize test results (${{ inputs.architecture }} / ${{ inputs.build_config }})
+        if: ${{ !cancelled() && (steps.test_step.outcome == 'success' || steps.test_step.outcome == 'failure') }}
+        uses: ./.github/actions/summarize-test-results
+        with:
+          results_dir: ${{ runner.temp }}/${{ inputs.build_config }}
 
       - name: Set up Go
         if: inputs.run_go_tests == true
@@ -215,3 +219,10 @@ jobs:
           name: vcpkg-manifest-install-log-${{ inputs.architecture }}-${{ inputs.build_config }}
           path: ${{ runner.temp }}/${{ inputs.build_config }}/${{ inputs.build_config }}/vcpkg-manifest-install.log
           if-no-files-found: ignore
+
+      - name: Save CCache
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+          path: .cache/ccache
