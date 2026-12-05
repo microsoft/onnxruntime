@@ -3,9 +3,9 @@
 
 // Public header of the EP op conformance library: running cases on one EP.
 //
-// Hosts derive from EpCaseRunner and implement CreateSession, which creates an ORT session for a case on their EP.
-// The library owns everything else about running a case: skips, the session settings, the check that every node is
-// assigned to the EP, execution of each dataset, and output comparison.
+// Hosts derive from EpCaseRunner and implement CreateSession, which creates an ORT session for a case on their EP, or
+// skips the case. The library owns everything else about running a case: profile skips, the session settings, the
+// check that every node is assigned to the EP, execution of each dataset, and output comparison.
 
 #pragma once
 
@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "ort_ep_op_conformance/case.h"
@@ -49,6 +50,14 @@ class CaseSession {
                                           std::span<const std::string> output_names) = 0;
 };
 
+// A host's reason for not running a case, when it does not consider that a failure.
+struct SkipCase {
+  std::string reason;
+};
+
+// What a host creates for a case: a session, or a reason to skip the case.
+using SessionOrSkip = std::variant<std::unique_ptr<CaseSession>, SkipCase>;
+
 // Runs cases on one EP.
 class EpCaseRunner {
  public:
@@ -71,9 +80,9 @@ class EpCaseRunner {
   Report RunAll(std::span<const Case> test_cases);
 
  private:
-  // Creates a session for test_case.model, applying settings.
-  virtual Result<std::unique_ptr<CaseSession>> CreateSession(const Case& test_case,
-                                                             const SessionSettings& settings) = 0;
+  // Creates a session for test_case.model, applying settings, or returns SkipCase with a nonempty reason to skip the
+  // case. Returns an error if creating the session fails.
+  virtual Result<SessionOrSkip> CreateSession(const Case& test_case, const SessionSettings& settings) = 0;
 
   std::string ep_name_;
   Skips skips_;

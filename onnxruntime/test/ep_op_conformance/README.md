@@ -251,9 +251,10 @@ Its public headers are in `library/include/ort_ep_op_conformance/`; everything e
 | `report.h` | Case results, run reports, and their JSON form |
 
 A host derives from `EpCaseRunner` and implements its private `CreateSession(test_case, settings)`, which creates a
-session for the case on the host's EP, applying the settings it is given. `EpCaseRunner` handles everything else:
-skips, session settings, assignment checks, execution, and comparison. Each host decides which profiles and EPs it
-accepts.
+session for the case on the host's EP, applying the settings it is given. It can instead return `SkipCase` with a
+reason, to skip a case when that is not a failure for the host; the adapter does this for an EP that is not available
+in the current environment. `EpCaseRunner` handles everything else: skips, session settings, assignment checks,
+execution, and comparison. Each host decides which profiles and EPs it accepts.
 
 Header-only utilities that the library and the runner share, but that are not part of the library's API, are in
 `common/`.

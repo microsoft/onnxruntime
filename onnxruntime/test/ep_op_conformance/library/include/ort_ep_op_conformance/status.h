@@ -8,8 +8,10 @@
 
 #pragma once
 
+#include <concepts>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace ort_ep_op_conformance {
@@ -38,7 +40,12 @@ class Status {
 template <typename T>
 class Result {
  public:
-  Result(T value) : value_(std::move(value)) {}  // NOLINT(google-explicit-constructor)
+  // From anything T can be constructed from, so that, for example, a function returning Result<std::unique_ptr<Base>>
+  // can return a std::unique_ptr<Derived>.
+  template <typename U>
+    requires(std::constructible_from<T, U &&> && !std::same_as<std::remove_cvref_t<U>, Status> &&
+             !std::same_as<std::remove_cvref_t<U>, Result>)
+  Result(U&& value) : value_(std::in_place, std::forward<U>(value)) {}  // NOLINT(google-explicit-constructor)
 
   Result(Status status)  // NOLINT(google-explicit-constructor)
       : status_(status.ok() ? Status::Error("Result created from an OK status without a value") : std::move(status)) {}

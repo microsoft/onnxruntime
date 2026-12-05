@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,6 +19,8 @@ struct Behavior {
   std::vector<Assignment> assignments{{"node1", "TestEP", "Identity"}};
   std::vector<float> output{1, 2};
   Status run{};
+  std::optional<SkipCase> skip{};  // Returned by CreateSession instead of a session.
+  bool null_session{};
 };
 
 class FakeCaseSession : public CaseSession {
@@ -47,12 +50,18 @@ class FakeEpCaseRunner : public EpCaseRunner {
   std::vector<SessionSettings> settings;
 
  private:
-  Result<std::unique_ptr<CaseSession>> CreateSession(const Case&, const SessionSettings& session_settings) override {
+  Result<SessionOrSkip> CreateSession(const Case&, const SessionSettings& session_settings) override {
     settings.push_back(session_settings);
     if (!behavior.create.ok()) {
       return behavior.create;
     }
-    return std::unique_ptr<CaseSession>(std::make_unique<FakeCaseSession>(behavior));
+    if (behavior.skip) {
+      return *behavior.skip;
+    }
+    if (behavior.null_session) {
+      return std::unique_ptr<CaseSession>();
+    }
+    return std::make_unique<FakeCaseSession>(behavior);
   }
 };
 
@@ -120,6 +129,31 @@ TEST(EpCaseRunnerTest, FailuresReportTheirPhase) {
   EXPECT_EQ(result.phase, "execution_or_comparison");
   EXPECT_EQ(result.reason, "run failed");
   EXPECT_EQ(result.outcome, Outcome::kFail);
+
+  Behavior skip_without_reason;
+  skip_without_reason.skip = SkipCase{};
+  result = run(std::move(skip_without_reason));
+  EXPECT_EQ(result.outcome, Outcome::kFail);
+  EXPECT_EQ(result.phase, "session");
+
+  Behavior null_session;
+  null_session.null_session = true;
+  result = run(std::move(null_session));
+  EXPECT_EQ(result.outcome, Outcome::kFail);
+  EXPECT_EQ(result.reason, "No session was created");
+}
+
+TEST(EpCaseRunnerTest, HostSkipsCase) {
+  FakeEpCaseRunner runner;
+  runner.behavior.skip = SkipCase{"EP is not available"};
+  const std::vector<Case> cases{MakeCase("a")};
+  const auto report = runner.RunAll(cases);
+  ASSERT_EQ(report.results.size(), 1U);
+  EXPECT_EQ(report.results[0].outcome, Outcome::kSkip);
+  EXPECT_EQ(report.results[0].reason, "EP is not available");
+  EXPECT_TRUE(report.results[0].phase.empty());
+  EXPECT_EQ(report.skipped, 1U);
+  EXPECT_EQ(report.failed, 0U);
 }
 
 TEST(EpCaseRunnerTest, EveryDatasetRuns) {

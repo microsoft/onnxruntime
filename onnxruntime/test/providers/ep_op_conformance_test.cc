@@ -175,16 +175,13 @@ class BuiltinEpCaseRunner : public conformance::EpCaseRunner {
   BuiltinEpCaseRunner(const BuiltinEp& ep, conformance::Skips skips)
       : conformance::EpCaseRunner(ep.ep_name, std::move(skips)), ep_(ep) {}
 
-  // Whether the EP factory returned no EP for the last case, as it does when the EP cannot run in this environment.
-  bool unavailable() const { return unavailable_; }
-
  private:
-  conformance::Result<std::unique_ptr<conformance::CaseSession>> CreateSession(
-      const conformance::Case& test_case, const conformance::SessionSettings& settings) override {
+  conformance::Result<conformance::SessionOrSkip> CreateSession(const conformance::Case& test_case,
+                                                                const conformance::SessionSettings& settings) override {
     auto ep = ep_.create();
-    unavailable_ = ep == nullptr;
     if (!ep) {
-      return conformance::Status::Error(ep_.label + " is not available");
+      // As with OpTester, an EP whose factory returns no EP cannot run in this environment, and is skipped.
+      return conformance::SkipCase{ep_.label + " is not available in this environment"};
     }
     if (ep->Type() != settings.ep_name) {
       return conformance::Status::Error(ep_.label + " created " + ep->Type() + " instead of " +
@@ -216,11 +213,10 @@ class BuiltinEpCaseRunner : public conformance::EpCaseRunner {
     if (!status.ok()) {
       return status;
     }
-    return std::unique_ptr<conformance::CaseSession>(std::make_unique<BuiltinCaseSession>(std::move(session)));
+    return std::make_unique<BuiltinCaseSession>(std::move(session));
   }
 
   const BuiltinEp& ep_;
-  bool unavailable_{};
 };
 
 fs::path ProfilePath(const BuiltinEp& ep) { return ProfilesDirectory() / (ep.label + ".json"); }
@@ -360,9 +356,8 @@ TEST_P(EpOpConformanceTest, Run) {
     FAIL() << "Generated EP op conformance cases are missing from " << CasesDirectory().string();
   }
 
-  auto& runner = *corpus.runners[*param.ep];
-  const auto result = runner.Run(corpus.cases[*param.test_case]);
-  if (runner.unavailable() || result.outcome == conformance::Outcome::kSkip) {
+  const auto result = corpus.runners[*param.ep]->Run(corpus.cases[*param.test_case]);
+  if (result.outcome == conformance::Outcome::kSkip) {
     GTEST_SKIP() << result.reason;
   }
   if (result.outcome == conformance::Outcome::kFail) {

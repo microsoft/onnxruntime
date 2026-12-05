@@ -164,10 +164,9 @@ class OrtCaseSession : public CaseSession {
   Ort::Session session_;
 };
 
-Result<std::unique_ptr<CaseSession>> CreateOrtSession(Ort::Env& env, const Case& test_case,
-                                                      const SessionSettings& settings,
-                                                      const std::vector<Ort::ConstEpDevice>& devices,
-                                                      const std::unordered_map<std::string, std::string>& options) {
+Result<SessionOrSkip> CreateOrtSession(Ort::Env& env, const Case& test_case, const SessionSettings& settings,
+                                       const std::vector<Ort::ConstEpDevice>& devices,
+                                       const std::unordered_map<std::string, std::string>& options) {
   try {
     Ort::SessionOptions session_options;
     if (settings.disable_graph_optimizations) {
@@ -179,7 +178,7 @@ Result<std::unique_ptr<CaseSession>> CreateOrtSession(Ort::Env& env, const Case&
     }
     session_options.AppendExecutionProvider_V2(env, devices, options);
     Ort::Session session(env, test_case.model.data(), test_case.model.size(), session_options);
-    return std::unique_ptr<CaseSession>(std::make_unique<OrtCaseSession>(std::move(session)));
+    return std::make_unique<OrtCaseSession>(std::move(session));
   } catch (const std::exception& error) {
     return Status::Error(error.what());
   }
@@ -213,8 +212,7 @@ class PluginEpCaseRunner : public EpCaseRunner {
   }
 
  private:
-  Result<std::unique_ptr<CaseSession>> CreateSession(const Case& test_case,
-                                                     const SessionSettings& settings) override {
+  Result<SessionOrSkip> CreateSession(const Case& test_case, const SessionSettings& settings) override {
     return CreateOrtSession(env_, test_case, settings, devices_, options_);
   }
 

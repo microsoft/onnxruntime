@@ -6,6 +6,7 @@
 #include <chrono>
 #include <set>
 #include <utility>
+#include <variant>
 
 #include "comparison.h"
 
@@ -100,19 +101,28 @@ CaseResult EpCaseRunner::Run(const Case& test_case) {
   // The CPU EP is the fallback, so only other EPs disable it.
   settings.disable_cpu_fallback = ep_name_ != "CPUExecutionProvider";
 
-  if (const auto skip = skips_.find(test_case.id); skip != skips_.end()) {
+  if (const auto profile_skip = skips_.find(test_case.id); profile_skip != skips_.end()) {
     result.outcome = Outcome::kSkip;
-    result.reason = skip->second;
-  } else if (auto session = CreateSession(test_case, settings); !session.ok()) {
-    fail("session", session.status());
-  } else if (auto assignments = session.value()->Assignments(); !assignments.ok()) {
+    result.reason = profile_skip->second;
+  } else if (auto created = CreateSession(test_case, settings); !created.ok()) {
+    fail("session", created.status());
+  } else if (const auto* host_skip = std::get_if<SkipCase>(&created.value())) {
+    if (host_skip->reason.empty()) {
+      fail("session", Status::Error("The case was skipped without a reason"));
+    } else {
+      result.outcome = Outcome::kSkip;
+      result.reason = host_skip->reason;
+    }
+  } else if (auto& session = *std::get_if<std::unique_ptr<CaseSession>>(&created.value()); !session) {
+    fail("session", Status::Error("No session was created"));
+  } else if (auto assignments = session->Assignments(); !assignments.ok()) {
     fail("assignment", assignments.status());
   } else if (auto assigned = CheckAssignment(assignments.value(), test_case, ep_name_); !assigned.ok()) {
     fail("assignment", assigned);
   } else {
     result.outcome = Outcome::kPass;
     for (const auto& dataset : test_case.datasets) {
-      if (auto executed = RunDataset(*session.value(), test_case, dataset); !executed.ok()) {
+      if (auto executed = RunDataset(*session, test_case, dataset); !executed.ok()) {
         fail("execution_or_comparison", executed);
         break;
       }
