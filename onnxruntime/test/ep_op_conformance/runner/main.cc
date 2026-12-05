@@ -253,17 +253,21 @@ int Main(int argc, char** argv) try {
 
   // A run that executed no case, because every selected case was skipped, tested nothing and does not pass.
   const bool passed = report.ok() && report.passed > 0;
-  auto json = ToJson(report);
-  json["status"] = passed ? "PASS" : "FAIL";
-  json["runtime_version"] = runtime.version;
-  json["profile"] = profile.value().json;
-  const auto text = json.dump(2);
-  if (arguments.report) {
-    std::ofstream file(*arguments.report, std::ios::binary | std::ios::trunc);
-    WriteReport(file, text, PathToUtf8(*arguments.report));
-  } else {
-    WriteReport(std::cout, text, "stdout");
+
+  {
+    auto json = ToJson(report);
+    json["status"] = passed ? "PASS" : "FAIL";
+    json["runtime_version"] = runtime.version;
+    json["profile"] = profile.value().json;
+    const auto text = json.dump(2);
+    if (arguments.report) {
+      std::ofstream file(*arguments.report, std::ios::binary | std::ios::trunc);
+      WriteReport(file, text, PathToUtf8(*arguments.report));
+    } else {
+      WriteReport(std::cout, text, "stdout");
+    }
   }
+
   std::cerr << (passed ? "PASS" : "FAIL") << ": " << report.passed << " passed, " << report.failed << " failed, "
             << report.skipped << " skipped, " << report.unmatched_skips.size() << " unmatched skips" << std::endl;
   return passed ? 0 : 1;
@@ -280,22 +284,25 @@ int Main(int argc, char** argv) try {
 }  // namespace ort_ep_op_conformance
 
 #ifdef _WIN32
-// Windows passes main's arguments in the active code page, which cannot represent every path. Take them as UTF-16
-// instead and convert them to UTF-8, as ParseArguments expects.
-int wmain(int argc, wchar_t** wide_argv) try {
+int wmain(int argc, wchar_t** wide_argv) {
+  // Windows passes main's arguments in the active code page, which cannot represent every path. Take them as UTF-16
+  // instead and convert them to UTF-8, as ParseArguments expects.
   std::vector<std::string> arguments;
-  for (int index = 0; index < argc; ++index) {
-    arguments.push_back(ort_ep_op_conformance::PathToUtf8(wide_argv[index]));
-  }
   std::vector<char*> argv;
-  for (auto& argument : arguments) {
-    argv.push_back(argument.data());
+  try {
+    for (int index = 0; index < argc; ++index) {
+      arguments.push_back(ort_ep_op_conformance::PathToUtf8(wide_argv[index]));
+    }
+    for (auto& argument : arguments) {
+      argv.push_back(argument.data());
+    }
+    argv.push_back(nullptr);
+  } catch (const std::exception& error) {
+    std::cerr << "Cannot read the command line: " << error.what() << '\n';
+    return 2;
   }
-  argv.push_back(nullptr);
+
   return ort_ep_op_conformance::Main(argc, argv.data());
-} catch (const std::exception& error) {
-  std::cerr << "Cannot read the command line: " << error.what() << '\n';
-  return 2;
 }
 #else
 int main(int argc, char** argv) {
