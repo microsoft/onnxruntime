@@ -24,6 +24,7 @@ ONNX_OPERATOR_KERNEL_EX(
     (*KernelDefBuilder::Create())
         .MayInplace(4, 1)
         .TypeConstraint("T", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TW", WebGpuSupportedFloatTypes())
         .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>()),
     VarlenCausalConvWithState);
 
@@ -34,8 +35,13 @@ VarlenCausalConvWithState::VarlenCausalConvWithState(const OpKernelInfo& info)
   ORT_ENFORCE(activation_ != CausalConvActivation::Invalid, "Invalid activation type");
   ORT_THROW_IF_ERROR(causal_conv_with_state_helper::ParseDilation(info, dilation_));
   ORT_ENFORCE(info.GetAttrOrDefault<int64_t>("group_size", 1) == 1 &&
-                  info.GetAttrOrDefault<int64_t>("delta_offset", 0) == 0,
-              "WebGPU VarlenCausalConvWithState does not support dynamic grouped convolution (CUDA only)");
+                  info.GetAttrOrDefault<int64_t>("delta_offset", 0) == 0 &&
+                  info.GetAttrOrDefault<int64_t>("skip_connection", 0) == 0 &&
+                  info.GetAttrOrDefault<float>("output_scale", 1.0f) == 1.0f &&
+                  info.GetAttrOrDefault<int64_t>("state_slice_offset", 0) == 0 &&
+                  info.GetAttrOrDefault<int64_t>("total_state_channels", 0) == 0 &&
+                  info.GetAttrOrDefault<std::string>("delta_layout", "tap_major") == "tap_major",
+              "WebGPU VarlenCausalConvWithState does not support extended/dynamic conv attributes (CUDA only)");
   const int64_t capacity = info.GetAttrOrDefault<int64_t>("state_update_capacity", 0);
   ORT_ENFORCE(capacity >= 0 && capacity <= 8, "state_update_capacity must be in [0, 8]");
   state_update_capacity_ = static_cast<int>(capacity);
@@ -88,10 +94,15 @@ Status VarlenCausalConvWithStateProgram::GenerateShaderCode(ShaderHelper& shader
 }
 
 Status VarlenCausalConvWithState::ComputeInternal(ComputeContext& context) const {
-  ORT_RETURN_IF(context.Input(6) != nullptr || context.Input(7) != nullptr,
-                "WebGPU VarlenCausalConvWithState does not support dynamic grouped convolution (CUDA only)");
-  const Tensor* input = context.Input(0);          // (total_tokens, channels)
-  const Tensor* weight = context.Input(1);         // (channels, 1, kernel_size)
+  ORT_RETURN_IF(context.Input(6) != nullptr || context.Input(7) != nullptr ||
+                    (context.InputCount() > 8 && context.Input(8) != nullptr) ||
+                    (context.InputCount() > 9 && context.Input(9) != nullptr) ||
+                    (context.InputCount() > 10 && context.Input(10) != nullptr),
+                "WebGPU VarlenCausalConvWithState does not support dynamic/extended conv inputs (CUDA only)");
+  const Tensor* input = context.Input(0);   // (total_tokens, channels)
+  const Tensor* weight = context.Input(1);  // (channels, 1, kernel_size)
+  ORT_RETURN_IF(weight != nullptr && input != nullptr && weight->DataType() != input->DataType(),
+                "WebGPU VarlenCausalConvWithState requires weight and input to share the same element type");
   const Tensor* cu_seqlens = context.Input(2);     // (batch_size + 1) int32
   const Tensor* bias = context.Input(3);           // optional (channels,)
   const Tensor* initial_state = context.Input(4);  // required (batch_size, channels, (K-1)*dilation)

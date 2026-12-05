@@ -4999,6 +4999,10 @@ bool CanLaunchMoEPackedAllGpuPipe(const MoEPackedParams& params, const void* inp
   using namespace onnxruntime::contrib::gguf_quant;
   bool can_fc1 = false;
   bool can_fc2 = false;
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+  can_fc1 = CanLaunchMoEPackedFc1PipeNvfp4Sm120(params, input, gate_weights, up_weights);
+  can_fc2 = CanLaunchMoEPackedFc2PipeNvfp4Sm120(params, down_weights);
+#endif
   if (!can_fc1 && CheckMoEPackedFc1PipeGeometry(params, input, gate_weights, up_weights)) {
     const MoEPackedPipeDevice dev = GetMoEPackedPipeDevice();
     if (dev.available) {
@@ -5075,7 +5079,24 @@ Status DispatchMoEPackedCuda(
   const bool use_general_prefill_64 =
       use_prefill_tiles && !use_relu_iq2_prefill_64 &&
       (prefill_tile64_min_routes > 0) && (total_routes >= prefill_tile64_min_routes);
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+  static const int prefill_tile128_min_routes =
+      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE128_MIN_ROUTES", 8192);
+  const bool use_nvfp4_prefill_128 =
+      use_general_prefill_64 &&
+      params.gate_type == gguf_quant::kGgmlTypeNVFP4 &&
+      params.up_type == gguf_quant::kGgmlTypeNVFP4 &&
+      params.down_type == gguf_quant::kGgmlTypeNVFP4 &&
+      (prefill_tile128_min_routes > 0) && (total_routes >= prefill_tile128_min_routes) &&
+      IsMoEPackedMxf4Sm120Available() &&
+      (params.hidden_size & 63) == 0 && (params.inter_size & 63) == 0 &&
+      (params.gate_row_bytes & 3) == 0 && (params.up_row_bytes & 3) == 0 && (params.down_row_bytes & 3) == 0 &&
+      ((reinterpret_cast<uintptr_t>(gate_weights) | reinterpret_cast<uintptr_t>(up_weights) |
+        reinterpret_cast<uintptr_t>(down_weights)) &
+       3u) == 0;
+#else
   const bool use_nvfp4_prefill_128 = false;
+#endif
   const int max_tiles = use_relu_iq2_prefill_64
                             ? ((total_routes + 63) / 64 + params.num_experts)
                             : (use_prefill_tiles
@@ -5337,6 +5358,13 @@ Status DispatchMoEPackedCuda(
         // 3. Tensor-Core FC1 (native SM120a mxf4nvf4 or 64-ch BF16 TC in prefill, Pipe or 8-ch Warp-K-Split in decode)
         if (use_general_prefill_64) {
           bool ran_sm120 = false;
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+          if (params.gate_type == gguf_quant::kGgmlTypeNVFP4 && params.up_type == gguf_quant::kGgmlTypeNVFP4) {
+            ran_sm120 = LaunchMoEPackedFc1Mxf4Sm120(
+                stream, use_nvfp4_prefill_128 ? 16 : 8, launch_tiles, input, gate_weights, up_weights, sorted_routes,
+                tiles, d_num_tiles, params, q_act_ws, fc1_out);
+          }
+#endif
           // The BF16 fallback stages at most 64 routes per tile.
           ORT_RETURN_IF(use_nvfp4_prefill_128 && !ran_sm120,
                         "MoEPacked 128-route NVFP4 prefill tiles require the native SM120 FC1 kernel");
@@ -5348,6 +5376,13 @@ Status DispatchMoEPackedCuda(
           }
         } else if (use_prefill_tiles) {
           bool ran_sm120 = false;
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+          if (params.gate_type == gguf_quant::kGgmlTypeNVFP4 && params.up_type == gguf_quant::kGgmlTypeNVFP4) {
+            ran_sm120 = LaunchMoEPackedFc1Mxf4Sm120(
+                stream, 4, launch_tiles, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params,
+                q_act_ws, fc1_out);
+          }
+#endif
           if (!ran_sm120) {
             const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 63) / 64),
                                 static_cast<unsigned int>(launch_tiles));
@@ -5357,6 +5392,10 @@ Status DispatchMoEPackedCuda(
         } else {
           bool ran_pipe = false;
           if (use_allgpu_pipe) {
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+            ran_pipe = LaunchMoEPackedFc1PipeNvfp4Sm120(
+                stream, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+#endif
             if (!ran_pipe) {
               ran_pipe = LaunchMoEPackedFc1Pipe(
                   stream, input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
@@ -5374,6 +5413,13 @@ Status DispatchMoEPackedCuda(
         // 4. Tensor-Core FC2 (native SM120a mxf4nvf4 or 128-ch BF16 TC in prefill, Pipe or 16-ch Warp-K-Split in decode)
         if (use_general_prefill_64) {
           bool ran_sm120 = false;
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+          if (params.down_type == gguf_quant::kGgmlTypeNVFP4) {
+            ran_sm120 = LaunchMoEPackedFc2Mxf4Sm120(
+                stream, use_nvfp4_prefill_128 ? 16 : 8, launch_tiles, fc1_out, down_weights, sorted_routes, tiles,
+                d_num_tiles, params, q_act_ws, fc2_out);
+          }
+#endif
           ORT_RETURN_IF(use_nvfp4_prefill_128 && !ran_sm120,
                         "MoEPacked 128-route NVFP4 prefill tiles require the native SM120 FC2 kernel");
           if (!ran_sm120) {
@@ -5384,6 +5430,13 @@ Status DispatchMoEPackedCuda(
           }
         } else if (use_prefill_tiles) {
           bool ran_sm120 = false;
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+          if (params.down_type == gguf_quant::kGgmlTypeNVFP4) {
+            ran_sm120 = LaunchMoEPackedFc2Mxf4Sm120(
+                stream, 4, launch_tiles, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params,
+                q_act_ws, fc2_out);
+          }
+#endif
           if (!ran_sm120) {
             const dim3 fc2_grid(static_cast<unsigned int>((params.hidden_size + 127) / 128),
                                 static_cast<unsigned int>(launch_tiles));
@@ -5393,6 +5446,10 @@ Status DispatchMoEPackedCuda(
         } else {
           bool ran_pipe = false;
           if (use_allgpu_pipe) {
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+            ran_pipe = LaunchMoEPackedFc2PipeNvfp4Sm120(
+                stream, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+#endif
             if (!ran_pipe) {
               ran_pipe = LaunchMoEPackedFc2Pipe(
                   stream, fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
@@ -7072,6 +7129,28 @@ Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_byt
                         add_buffer(SafeInt<size_t>(total_routes) * params.inter_size, elem_bytes) &&
                         add_buffer(SafeInt<size_t>(total_routes) * params.hidden_size, elem_bytes),
                     "MoEPacked workspace byte size exceeds the supported address range");
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+  const bool sm120_fc1_eligible =
+      params.gate_type == gguf_quant::kGgmlTypeNVFP4 && params.up_type == gguf_quant::kGgmlTypeNVFP4 &&
+      (params.hidden_size & 63) == 0 && (params.gate_row_bytes & 3) == 0 && (params.up_row_bytes & 3) == 0;
+  const bool sm120_fc2_eligible =
+      params.down_type == gguf_quant::kGgmlTypeNVFP4 &&
+      (params.inter_size & 63) == 0 && (params.down_row_bytes & 3) == 0;
+  if (total_routes > 128 && IsMoEPackedMxf4Sm120Available() && (sm120_fc1_eligible || sm120_fc2_eligible)) {
+    const size_t fc1_q = sm120_fc1_eligible
+                             ? (AlignUpWorkspace(SafeInt<size_t>(params.num_rows) * ((params.hidden_size + 1) / 2), 1) +
+                                AlignUpWorkspace(SafeInt<size_t>(params.num_rows) * ((params.hidden_size + 15) / 16), 1) +
+                                AlignUpWorkspace(params.num_rows, sizeof(float)))
+                             : 0;
+    const size_t fc2_q = sm120_fc2_eligible
+                             ? (AlignUpWorkspace(SafeInt<size_t>(total_routes) * ((params.inter_size + 1) / 2), 1) +
+                                AlignUpWorkspace(SafeInt<size_t>(total_routes) * ((params.inter_size + 15) / 16), 1) +
+                                AlignUpWorkspace(total_routes, sizeof(float)))
+                             : 0;
+    ORT_RETURN_IF_NOT(add_buffer(std::max(fc1_q, fc2_q), 1),
+                      "MoEPacked SM120 NVFP4 workspace byte size exceeds the supported address range");
+  }
+#endif
   workspace_bytes = bytes;
   return Status::OK();
 }

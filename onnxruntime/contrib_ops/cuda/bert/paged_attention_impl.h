@@ -82,6 +82,66 @@ int ComputePagedDecodeSplits(const int token_count, const int num_heads, const i
 // reject a latent configuration the device cannot hold instead of failing at launch time.
 size_t GetPagedLatentSharedMemoryBytes(const int head_size, const int v_head_size);
 
+enum class RelKvType : int {
+  kBf16 = 0,
+  kInt8 = 1,
+  kFp16 = 2,
+};
+
+struct RelPagedAttentionParams {
+  int batch_size{0};
+  int num_tokens{0};
+  int num_heads{24};
+  int kv_num_heads{8};
+  int head_dim{128};
+  int d_rel{16};
+  int rel_extent{1024};
+  int kv_row_stride{1024};
+  int num_blocks{0};
+  int block_size{256};
+  int max_blocks_per_seq{0};
+  int local_window_size{-1};
+  int max_query_len_bound{0};
+  int max_kv_len_bound{0};
+  float scale{0.08838834764831845f};
+  float qk_clip{0.0f};
+  float rel_clip{0.0f};
+  float rms_eps{1e-6f};
+  float log_scale_floor{0.0f};
+  float log_scale_alpha{0.0f};
+  int sm_count{128};
+  bool v_rms_norm{false};
+  bool sink_per_token{false};
+  RelKvType kv_type{RelKvType::kBf16};
+};
+
+size_t GetRelPagedAttentionWorkspaceBytes(const RelPagedAttentionParams& p);
+
+Status GetPagedAttentionBf16TcSupport(int device_id, bool& supported);
+
+Status LaunchRelPagedAttentionCuda(
+    cudaStream_t stream,
+    const void* q_raw,
+    const void* k_in,
+    const void* v_in,
+    const void* r_raw,
+    const void* gate_raw,
+    const void* sink_raw,
+    const float* q_clip_scale,
+    const float* r_clip_scale,
+    const float* rel_bias,
+    const int64_t* position_ids,
+    void* key_cache,
+    void* value_cache,
+    const float* k_scale,
+    const float* v_scale,
+    const int32_t* cu_seqlens,
+    const int32_t* past_seqlens,
+    const int32_t* block_table,
+    const RelPagedAttentionParams& p,
+    void* workspace,
+    void* attn_out);
+
 }  // namespace cuda
 }  // namespace contrib
 }  // namespace onnxruntime

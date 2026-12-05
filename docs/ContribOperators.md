@@ -61,6 +61,10 @@ Do not modify directly.*
   * <a href="#com.microsoft.HyperConnectionLowRankMix">com.microsoft.HyperConnectionLowRankMix</a>
   * <a href="#com.microsoft.HyperConnectionPostMix">com.microsoft.HyperConnectionPostMix</a>
   * <a href="#com.microsoft.HyperConnectionPreMix">com.microsoft.HyperConnectionPreMix</a>
+  * <a href="#com.microsoft.InklingAttnProj">com.microsoft.InklingAttnProj</a>
+  * <a href="#com.microsoft.InklingAttnRes">com.microsoft.InklingAttnRes</a>
+  * <a href="#com.microsoft.InklingLoopControl">com.microsoft.InklingLoopControl</a>
+  * <a href="#com.microsoft.InklingMarkovHead">com.microsoft.InklingMarkovHead</a>
   * <a href="#com.microsoft.Inverse">com.microsoft.Inverse</a>
   * <a href="#com.microsoft.Irfft">com.microsoft.Irfft</a>
   * <a href="#com.microsoft.LinearAttention">com.microsoft.LinearAttention</a>
@@ -3861,6 +3865,276 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.InklingAttnProj"></a><a name="com.microsoft.inklingattnproj">**com.microsoft.InklingAttnProj**</a>
+
+  Fused Inkling2 Q, K, V, R, Gate, Sink (+ optional dynamic conv tap) packed GGUF projections.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>K</tt> : int</dt>
+<dd>Input hidden size.</dd>
+<dt><tt>N_gate</tt> : int</dt>
+<dd>Gate output width.</dd>
+<dt><tt>N_kv</tt> : int</dt>
+<dd>Single K or V output width.</dd>
+<dt><tt>N_q</tt> : int</dt>
+<dd>Q output width.</dd>
+<dt><tt>N_r</tt> : int</dt>
+<dd>Relative projection width.</dd>
+<dt><tt>N_sink</tt> : int</dt>
+<dd>Sink output width.</dd>
+<dt><tt>wgate_type</tt> : int</dt>
+<dd>GGUF type for wgate.</dd>
+<dt><tt>wk_type</tt> : int</dt>
+<dd>GGUF type for wk.</dd>
+<dt><tt>wq_type</tt> : int</dt>
+<dd>GGUF type for wq.</dd>
+<dt><tt>wr_type</tt> : int</dt>
+<dd>GGUF type for wr.</dd>
+<dt><tt>wsink_type</tt> : int</dt>
+<dd>GGUF type for wsink.</dd>
+<dt><tt>wv_type</tt> : int</dt>
+<dd>GGUF type for wv.</dd>
+</dl>
+
+#### Inputs (9 - 11)
+
+<dl>
+<dt><tt>in_q</tt> : T</dt>
+<dd>Input for Q/R/Gate/Sink [T, K].</dd>
+<dt><tt>in_k</tt> : T</dt>
+<dd>Input for K [T, K].</dd>
+<dt><tt>in_v</tt> : T</dt>
+<dd>Input for V [T, K].</dd>
+<dt><tt>wq</tt> : TU8</dt>
+<dd>Packed Q weights [N_q, rb_q].</dd>
+<dt><tt>wk</tt> : TU8</dt>
+<dd>Packed K weights [N_kv, rb_k].</dd>
+<dt><tt>wv</tt> : TU8</dt>
+<dd>Packed V weights [N_kv, rb_v].</dd>
+<dt><tt>wr</tt> : TU8</dt>
+<dd>Packed R weights [N_r, rb_r].</dd>
+<dt><tt>wgate</tt> : TU8</dt>
+<dd>Packed Gate weights [N_gate, rb_gate].</dd>
+<dt><tt>wsink</tt> : TU8</dt>
+<dd>Packed Sink weights [N_sink, rb_sink].</dd>
+<dt><tt>k_conv_proj</tt> (optional) : T</dt>
+<dd>Optional K dynamic conv weights [32, K] BF16.</dd>
+<dt><tt>v_conv_proj</tt> (optional) : T</dt>
+<dd>Optional V dynamic conv weights [32, K] BF16.</dd>
+</dl>
+
+#### Outputs (5 - 6)
+
+<dl>
+<dt><tt>q_raw</tt> : T</dt>
+<dd>Q output [T, N_q].</dd>
+<dt><tt>kv_cat</tt> : T</dt>
+<dd>Concatenated KV output [T, 2 * N_kv].</dd>
+<dt><tt>r_raw</tt> : T</dt>
+<dd>R output [T, N_r].</dd>
+<dt><tt>gate_raw</tt> : T</dt>
+<dd>Gate output [T, N_gate].</dd>
+<dt><tt>sink_raw</tt> : T</dt>
+<dd>Sink output [T, N_sink].</dd>
+<dt><tt>kvd_3d</tt> (optional) : T</dt>
+<dd>Optional dynamic KV conv taps [T, 16, 4].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>Activation BF16 type.</dd>
+<dt><tt>TU8</tt> : tensor(uint8)</dt>
+<dd>Packed GGUF byte storage.</dd>
+</dl>
+
+
+### <a name="com.microsoft.InklingAttnRes"></a><a name="com.microsoft.inklingattnres">**com.microsoft.InklingAttnRes**</a>
+
+  Inkling2 block attention residual mixer with optional static weights and fused output RMSNorm.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>eps</tt> : float</dt>
+<dd>RMSNorm epsilon.</dd>
+<dt><tt>static_weights</tt> : int</dt>
+<dd>If non-zero, query holds static mixing weights [Q, num_srcs].</dd>
+</dl>
+
+#### Inputs (3 - 7)
+
+<dl>
+<dt><tt>query</tt> : TF</dt>
+<dd>Learned query weights [Q, D] or static alpha [Q, num_srcs].</dd>
+<dt><tt>norm_weight</tt> (optional) : TF</dt>
+<dd>Optional RMSNorm scale [Q, D] or [1, D].</dd>
+<dt><tt>src0</tt> : T</dt>
+<dd>Source block 0 [..., D].</dd>
+<dt><tt>src1</tt> (optional) : T</dt>
+<dd>Optional source block 1 [..., D].</dd>
+<dt><tt>src2</tt> (optional) : T</dt>
+<dd>Optional source block 2 [..., D].</dd>
+<dt><tt>src3</tt> (optional) : T</dt>
+<dd>Optional source block 3 [..., D].</dd>
+<dt><tt>src4</tt> (optional) : T</dt>
+<dd>Optional source block 4 [..., D].</dd>
+</dl>
+
+#### Outputs (1 - 4)
+
+<dl>
+<dt><tt>out0</tt> : T</dt>
+<dd>Mixed output 0 [..., D].</dd>
+<dt><tt>out1</tt> (optional) : T</dt>
+<dd>Optional mixed output 1 [..., D].</dd>
+<dt><tt>out2</tt> (optional) : T</dt>
+<dd>Optional mixed output 2 [..., D].</dd>
+<dt><tt>out3</tt> (optional) : T</dt>
+<dd>Optional mixed output 3 [..., D].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>Activation type.</dd>
+<dt><tt>TF</tt> : tensor(float)</dt>
+<dd>Float parameter type.</dd>
+</dl>
+
+
+### <a name="com.microsoft.InklingLoopControl"></a><a name="com.microsoft.inklingloopcontrol">**com.microsoft.InklingLoopControl**</a>
+
+  Inkling2 cross-pass gated loop controller with fused output RMSNorm.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>eps</tt> : float</dt>
+<dd>RMSNorm epsilon.</dd>
+</dl>
+
+#### Inputs
+
+<dl>
+<dt><tt>cur</tt> : T</dt>
+<dd>Current hidden states [..., D].</dd>
+<dt><tt>msg</tt> : T</dt>
+<dd>Cross-pass message [..., D].</dd>
+<dt><tt>w_down</tt> : T</dt>
+<dd>Down projection [2*D, rank].</dd>
+<dt><tt>w_gain_forget</tt> : T</dt>
+<dd>Merged gain+forget projection [rank, 2*D].</dd>
+<dt><tt>out_norm_weight</tt> : TF</dt>
+<dd>Output RMSNorm weight [D].</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>out</tt> : T</dt>
+<dd>Controlled and normalized output [..., D].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>Activation type.</dd>
+<dt><tt>TF</tt> : tensor(float)</dt>
+<dd>Float norm weight.</dd>
+</dl>
+
+
+### <a name="com.microsoft.InklingMarkovHead"></a><a name="com.microsoft.inklingmarkovhead">**com.microsoft.InklingMarkovHead**</a>
+
+  Inkling2 DSpark recurrent rnn_hidden Markov head with folded projection and Top-K lattice.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>block_size</tt> : int</dt>
+<dd>Query block size.</dd>
+<dt><tt>fold_packed_type</tt> : int</dt>
+<dd>Packed GGUF type of fold_weight (8=Q8_0, 30=BF16).</dd>
+<dt><tt>markov_rank</tt> : int</dt>
+<dd>Recurrent Markov rank.</dd>
+<dt><tt>num_draft_tokens</tt> : int</dt>
+<dd>Draft tokens per block.</dd>
+<dt><tt>softcap</tt> : float</dt>
+<dd>Logit softcap.</dd>
+<dt><tt>top_k</tt> : int</dt>
+<dd>Candidates per step.</dd>
+<dt><tt>unpadded_vocab_size</tt> : int</dt>
+<dd>Unpadded vocabulary size.</dd>
+</dl>
+
+#### Inputs (7 - 8)
+
+<dl>
+<dt><tt>base_logits</tt> : T</dt>
+<dd>Base draft logits [B * num_draft_tokens, padded_vocab].</dd>
+<dt><tt>ctx_proj</tt> : TF</dt>
+<dd>Preprojected context [B, num_draft_tokens, 3 * rank].</dd>
+<dt><tt>input_ids</tt> : TI64</dt>
+<dd>Block input IDs [B * block_size].</dd>
+<dt><tt>markov_w1</tt> : T</dt>
+<dd>Markov token embeddings [padded_vocab, rank].</dd>
+<dt><tt>rnn_w_state_prev</tt> : TF</dt>
+<dd>Recurrent state+prev weights [3 * rank, 2 * rank].</dd>
+<dt><tt>fold_weight</tt> : TU8</dt>
+<dd>Folded LM head @ hidden_out weight [unpadded_vocab, row_bytes].</dd>
+<dt><tt>fold_bias</tt> : TF</dt>
+<dd>Folded LM head @ hidden_out bias [unpadded_vocab].</dd>
+<dt><tt>vocab_map</tt> (optional) : TI32</dt>
+<dd>Optional shortlist index to full vocabulary token ID map [unpadded_vocab].</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>candidate_ids</tt> : TI32</dt>
+<dd>Top-k candidate IDs [B, num_draft_tokens, top_k].</dd>
+<dt><tt>scores</tt> : TF</dt>
+<dd>Candidate lattice scores [B, num_draft_tokens, top_k, top_k].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>BF16 activation type.</dd>
+<dt><tt>TF</tt> : tensor(float)</dt>
+<dd>FP32 parameter/score type.</dd>
+<dt><tt>TU8</tt> : tensor(uint8)</dt>
+<dd>Packed fold weight bytes.</dd>
+<dt><tt>TI64</tt> : tensor(int64)</dt>
+<dd>Input ID type.</dd>
+<dt><tt>TI32</tt> : tensor(int32)</dt>
+<dd>Candidate ID type.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.Inverse"></a><a name="com.microsoft.inverse">**com.microsoft.Inverse**</a>
 
 #### Version
@@ -6520,10 +6794,18 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Number of attention heads for k and v</dd>
 <dt><tt>local_window_size</tt> : int</dt>
 <dd>left_window_size for local attention (like Mistral). Default value is -1 meaning unused.</dd>
+<dt><tt>log_scale_alpha</tt> : float</dt>
+<dd>Alpha (> 0) for attention log-temperature scaling 1 + alpha * log(max(1, (pos + 1) / floor)).</dd>
+<dt><tt>log_scale_floor</tt> : float</dt>
+<dd>Position floor (> 0) for attention log-temperature scaling when log_scale_alpha > 0.</dd>
 <dt><tt>num_heads</tt> : int (required)</dt>
 <dd>Number of attention heads for q</dd>
+<dt><tt>qk_clip</tt> : float</dt>
+<dd>Optional L2 norm clip threshold (> 0) applied per head to Q and K before cache write.</dd>
 <dt><tt>qk_norm_epsilon</tt> : float</dt>
 <dd>Epsilon used by the Q/K RMSNorm when 'q_norm_weight' and 'k_norm_weight' are provided. Default value is 1e-6.</dd>
+<dt><tt>rel_clip</tt> : float</dt>
+<dd>Optional L2 norm clip threshold (> 0) applied per head to rel_query.</dd>
 <dt><tt>rotary_interleaved</tt> : int</dt>
 <dd>Rotate using interleaved pattern. Default value is 0 (False).</dd>
 <dt><tt>rotary_offset</tt> : int</dt>
@@ -6538,9 +6820,11 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Width of the value head, which may be narrower than head_size. Only valid when 'kv_cache_layout' is 'LATENT' (DeepSeek-V3 uses head_size=576 and v_head_size=512). When v_head_size differs from head_size the 'scale' attribute is required, because the 1/sqrt(head_size) default no longer matches the pre-absorption head width. Default value is 0, meaning the same as head_size.</dd>
 <dt><tt>v_quant_type</tt> : string</dt>
 <dd>Quantization granularity of the value cache: 'NONE', 'PER_TENSOR' or 'PER_CHANNEL'. Must be non-'NONE' exactly when 'value_cache' has a quantized element type, and then 'v_scale' is required. Default value is 'NONE'.</dd>
+<dt><tt>v_rms_norm</tt> : int</dt>
+<dd>When non-zero, applies parameterless per-head RMSNorm (using qk_norm_epsilon) to V before cache write.</dd>
 </dl>
 
-#### Inputs (8 - 17)
+#### Inputs (8 - 23)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -6577,6 +6861,18 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Dequantization scale of the value cache. Shape is (1) when 'v_quant_type' is 'PER_TENSOR' and (kv_num_heads, 1, head_size) when it is 'PER_CHANNEL'. Quantization is symmetric (no zero point).</dd>
 <dt><tt>attention_metadata</tt> (optional) : S</dt>
 <dd>1D tensor with shape (2) or (3) holding [max_query_len_bound, max_kv_len_bound, optional max_kv_len_lower_bound] in CPU memory. max_query_len_bound is an upper bound on the number of new tokens any one sequence contributes; max_kv_len_bound is an upper bound on past_seqlens[i] + query_len[i]. Both are replay-wide upper bounds, never exact per-step values: they must hold for every step this node -- or a CUDA Graph capturing it -- will serve, and 0 means 'unknown'. They may only select the backend and size launch dimensions and workspaces; they never enter a mask comparison, so over-estimating only costs empty work. max_kv_len_lower_bound is a replay-wide lower bound on the largest per-sequence KV length in the batch and 0 means 'unknown'. It is a provider-neutral performance hint; omitting it preserves the shape-(2) contract and disables optimizations that require a lower bound unless the op reads exact lengths back from the device. The op can otherwise obtain the upper bounds only by copying 'cumulative_sequence_length' and 'past_seqlens' back from the device and synchronizing the stream on every call, which stalls the pipeline once per node per step and makes the op impossible to capture into a CUDA Graph. Schedulers already track these bounds on the host, so supplying them is normally free. When absent, the op falls back to the device readback. The upper bounds are trusted: an under-sized bound violates the contract and may omit attention work.</dd>
+<dt><tt>rel_query</tt> (optional) : T</dt>
+<dd>Optional per-token relative-position query projection [num_tokens, num_heads * d_rel].</dd>
+<dt><tt>rel_bias</tt> (optional) : T_KV_SCALE</dt>
+<dd>Optional learned relative-distance projection table [d_rel, rel_extent].</dd>
+<dt><tt>output_gate</tt> (optional) : T</dt>
+<dd>Optional per-element output gate [num_tokens, hidden_size] applied via sigmoid.</dd>
+<dt><tt>q_clip_scale</tt> (optional) : T_KV_SCALE</dt>
+<dd>Optional per-head query pre-clip scale [num_heads, head_size].</dd>
+<dt><tt>r_clip_scale</tt> (optional) : T_KV_SCALE</dt>
+<dd>Optional per-head relative-query pre-clip scale [num_heads, d_rel].</dd>
+<dt><tt>position_ids</tt> (optional) : TI64</dt>
+<dd>Optional 1D int64 position IDs [num_tokens] for log-temperature scaling.</dd>
 </dl>
 
 #### Outputs (1 - 3)
@@ -6601,6 +6897,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain KV cache scales to float tensors.</dd>
 <dt><tt>S</tt> : tensor(int32)</dt>
 <dd>Constrain Positional inputs to int tensor.</dd>
+<dt><tt>TI64</tt> : tensor(int64)</dt>
+<dd>Constrain optional position_ids to int64 tensor.</dd>
 </dl>
 
 
@@ -9712,35 +10010,51 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>activation</tt> : string</dt>
 <dd>Fused activation function. One of: 'silu', 'swish', 'none'. Default is 'none'.</dd>
+<dt><tt>delta_layout</tt> : string</dt>
+<dd>Layout of kernel_delta: 'tap_major' (default, [total_tokens, projected_taps, groups]) or 'group_major' ([total_tokens, groups, projected_taps]).</dd>
 <dt><tt>delta_offset</tt> : int</dt>
-<dd>Projected-tap index of the current coefficient; the next index supplies the previous coefficient (CUDA dynamic mode only). Default is 0.</dd>
+<dd>Projected-tap index of the current coefficient; subsequent indices supply older coefficients (CUDA dynamic mode only). Default is 0.</dd>
 <dt><tt>dilation</tt> : int</dt>
 <dd>Spacing between kernel taps along the sequence axis. The receptive field spans (kernel_size - 1) * dilation positions before the current token, and initial_state / final_state hold that many positions per request. Must be >= 1. Default is 1 (undilated).</dd>
 <dt><tt>group_size</tt> : int</dt>
 <dd>Number of contiguous channels sharing each projected delta (CUDA dynamic mode only). Must divide channels. Default is 1.</dd>
+<dt><tt>output_scale</tt> : float</dt>
+<dd>Scalar multiplier applied to the (optional skip +) convolution sum before activation/rounding.</dd>
+<dt><tt>skip_connection</tt> : int</dt>
+<dd>When non-zero, adds input directly to the convolution sum before output_scale/activation.</dd>
+<dt><tt>state_slice_offset</tt> : int</dt>
+<dd>Starting channel offset within initial_state / final_state / state_update when multiple convolutions share a packed per-layer state tensor. Default is 0.</dd>
 <dt><tt>state_update_capacity</tt> : int</dt>
 <dd>Static number of compact contiguous-prefix transition values to expose per request. Valid range is [0, 8]. capture_count is required exactly when this is positive.</dd>
+<dt><tt>total_state_channels</tt> : int</dt>
+<dd>Total channel width of final_state / state_update when packing multiple convolutions (0 = same as input channels).</dd>
 </dl>
 
-#### Inputs (5 - 8)
+#### Inputs (5 - 11)
 
 <dl>
 <dt><tt>input</tt> : T</dt>
 <dd>Token-major packed input with shape (total_tokens, channels).</dd>
-<dt><tt>weight</tt> : T</dt>
+<dt><tt>weight</tt> : TW</dt>
 <dd>Depthwise convolution kernel with shape (channels, 1, kernel_size).</dd>
 <dt><tt>cumulative_sequence_length</tt> : M</dt>
 <dd>Device tensor with shape (batch_size + 1) giving the half-open packed token range of each sequence.</dd>
 <dt><tt>bias</tt> (optional) : T</dt>
 <dd>Optional per-channel bias with shape (channels). Because the following initial_state input is required, an omitted bias must still occupy this position as an empty input name so initial_state stays at input index 4.</dd>
 <dt><tt>initial_state</tt> : T</dt>
-<dd>Required committed carry state with shape (batch_size, channels, (kernel_size - 1) * dilation).</dd>
+<dd>Required committed carry state with shape (batch_size, state_channels, (kernel_size - 1) * dilation).</dd>
 <dt><tt>capture_count</tt> (optional) : M</dt>
 <dd>Optional device int32 tensor with shape (batch_size). For each request, captures that many local tokens from the contiguous prefix, clamped to the sequence length and state_update_capacity. Required exactly when state_update_capacity is positive.</dd>
 <dt><tt>kernel_delta</tt> (optional) : T</dt>
-<dd>Optional CUDA dynamic grouped deltas with shape (total_tokens, projected_taps, channels / group_size). Required together with previous_mask.</dd>
+<dd>Optional CUDA dynamic grouped deltas with shape (total_tokens, projected_taps, channels / group_size) or (total_tokens, channels / group_size, projected_taps).</dd>
 <dt><tt>previous_mask</tt> (optional) : T</dt>
-<dd>Optional numeric multiplier for the rounded previous-token product, with shape (total_tokens, 1). Required together with kernel_delta.</dd>
+<dd>Optional numeric multiplier for the rounded previous-token product in 2-tap mode, with shape (total_tokens, 1).</dd>
+<dt><tt>residual</tt> (optional) : T</dt>
+<dd>Optional residual addend with shape (total_tokens, channels) added after output_scale/activation.</dd>
+<dt><tt>base_final_state</tt> (optional) : T</dt>
+<dd>Optional state carrier [batch_size, total_state_channels, pad] supplying channels [0, state_slice_offset).</dd>
+<dt><tt>base_state_update</tt> (optional) : T</dt>
+<dd>Optional state_update carrier [batch_size, state_update_capacity, total_state_channels] supplying channels [0, state_slice_offset).</dd>
 </dl>
 
 #### Outputs (2 - 3)
@@ -9749,9 +10063,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>output</tt> : T</dt>
 <dd>Token-major convolution output with the same shape as input.</dd>
 <dt><tt>final_state</tt> : T</dt>
-<dd>Fully written state after each sequence's final token, with shape (batch_size, channels, (kernel_size - 1) * dilation).</dd>
+<dd>Fully written state after each sequence's final token, with shape (batch_size, out_state_channels, (kernel_size - 1) * dilation).</dd>
 <dt><tt>state_update</tt> (optional) : T</dt>
-<dd>Optional compact transition values with shape (batch_size, state_update_capacity, channels). Inactive slots are zero.</dd>
+<dd>Optional compact transition values with shape (batch_size, state_update_capacity, out_state_channels). Inactive slots are zero.</dd>
 </dl>
 
 #### Type Constraints
@@ -9759,6 +10073,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain input and output types to float tensors.</dd>
+<dt><tt>TW</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Constrain convolution weight tensor to float, float16, or bfloat16.</dd>
 <dt><tt>M</tt> : tensor(int32)</dt>
 <dd>Constrain cumulative_sequence_length and capture_count to device int32 tensors.</dd>
 </dl>

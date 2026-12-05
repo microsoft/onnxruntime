@@ -1201,6 +1201,177 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           }
         }));
 
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    InklingAttnRes, 1,
+    OpSchema()
+        .SetDoc("Inkling2 block attention residual mixer with optional static weights and fused output RMSNorm.")
+        .Attr("eps", "RMSNorm epsilon.", AttributeProto::FLOAT, 1e-6f)
+        .Attr("static_weights", "If non-zero, query holds static mixing weights [Q, num_srcs].", AttributeProto::INT, static_cast<int64_t>(0))
+        .Input(0, "query", "Learned query weights [Q, D] or static alpha [Q, num_srcs].", "TF")
+        .Input(1, "norm_weight", "Optional RMSNorm scale [Q, D] or [1, D].", "TF", OpSchema::Optional)
+        .Input(2, "src0", "Source block 0 [..., D].", "T")
+        .Input(3, "src1", "Optional source block 1 [..., D].", "T", OpSchema::Optional)
+        .Input(4, "src2", "Optional source block 2 [..., D].", "T", OpSchema::Optional)
+        .Input(5, "src3", "Optional source block 3 [..., D].", "T", OpSchema::Optional)
+        .Input(6, "src4", "Optional source block 4 [..., D].", "T", OpSchema::Optional)
+        .Output(0, "out0", "Mixed output 0 [..., D].", "T")
+        .Output(1, "out1", "Optional mixed output 1 [..., D].", "T", OpSchema::Optional)
+        .Output(2, "out2", "Optional mixed output 2 [..., D].", "T", OpSchema::Optional)
+        .Output(3, "out3", "Optional mixed output 3 [..., D].", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation type.")
+        .TypeConstraint("TF", {"tensor(float)"}, "Float parameter type.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          if (ctx.getNumInputs() <= 2) return;
+          const size_t num_out = ctx.getNumOutputs();
+          for (size_t i = 0; i < num_out; ++i) {
+            if (ctx.getOutputType(i) != nullptr) {
+              propagateElemTypeFromInputToOutput(ctx, 2, i);
+              if (hasInputShape(ctx, 2)) {
+                *ctx.getOutputType(i)->mutable_tensor_type()->mutable_shape() = getInputShape(ctx, 2);
+              }
+            }
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    InklingLoopControl, 1,
+    OpSchema()
+        .SetDoc("Inkling2 cross-pass gated loop controller with fused output RMSNorm.")
+        .Attr("eps", "RMSNorm epsilon.", AttributeProto::FLOAT, 1e-6f)
+        .Input(0, "cur", "Current hidden states [..., D].", "T")
+        .Input(1, "msg", "Cross-pass message [..., D].", "T")
+        .Input(2, "w_down", "Down projection [2*D, rank].", "T")
+        .Input(3, "w_gain_forget", "Merged gain+forget projection [rank, 2*D].", "T")
+        .Input(4, "out_norm_weight", "Output RMSNorm weight [D].", "TF")
+        .Output(0, "out", "Controlled and normalized output [..., D].", "T")
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation type.")
+        .TypeConstraint("TF", {"tensor(float)"}, "Float norm weight.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          if (hasInputShape(ctx, 0)) {
+            *ctx.getOutputType(0)->mutable_tensor_type()->mutable_shape() = getInputShape(ctx, 0);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    InklingMarkovHead, 1,
+    OpSchema()
+        .SetDoc("Inkling2 DSpark recurrent rnn_hidden Markov head with folded projection and Top-K lattice.")
+        .Attr("block_size", "Query block size.", AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("num_draft_tokens", "Draft tokens per block.", AttributeProto::INT, static_cast<int64_t>(7))
+        .Attr("top_k", "Candidates per step.", AttributeProto::INT, static_cast<int64_t>(16))
+        .Attr("markov_rank", "Recurrent Markov rank.", AttributeProto::INT, static_cast<int64_t>(256))
+        .Attr("unpadded_vocab_size", "Unpadded vocabulary size.", AttributeProto::INT, static_cast<int64_t>(200058))
+        .Attr("fold_packed_type", "Packed GGUF type of fold_weight (8=Q8_0, 30=BF16).", AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("softcap", "Logit softcap.", AttributeProto::FLOAT, 30.0f)
+        .Input(0, "base_logits", "Base draft logits [B * num_draft_tokens, padded_vocab].", "T")
+        .Input(1, "ctx_proj", "Preprojected context [B, num_draft_tokens, 3 * rank].", "TF")
+        .Input(2, "input_ids", "Block input IDs [B * block_size].", "TI64")
+        .Input(3, "markov_w1", "Markov token embeddings [padded_vocab, rank].", "T")
+        .Input(4, "rnn_w_state_prev", "Recurrent state+prev weights [3 * rank, 2 * rank].", "TF")
+        .Input(5, "fold_weight", "Folded LM head @ hidden_out weight [unpadded_vocab, row_bytes].", "TU8")
+        .Input(6, "fold_bias", "Folded LM head @ hidden_out bias [unpadded_vocab].", "TF")
+        .Input(7, "vocab_map", "Optional shortlist index to full vocabulary token ID map [unpadded_vocab].", "TI32", OpSchema::Optional)
+        .Output(0, "candidate_ids", "Top-k candidate IDs [B, num_draft_tokens, top_k].", "TI32")
+        .Output(1, "scores", "Candidate lattice scores [B, num_draft_tokens, top_k, top_k].", "TF")
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "BF16 activation type.")
+        .TypeConstraint("TF", {"tensor(float)"}, "FP32 parameter/score type.")
+        .TypeConstraint("TU8", {"tensor(uint8)"}, "Packed fold weight bytes.")
+        .TypeConstraint("TI64", {"tensor(int64)"}, "Input ID type.")
+        .TypeConstraint("TI32", {"tensor(int32)"}, "Candidate ID type.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          updateOutputElemType(ctx, 0, ONNX_NAMESPACE::TensorProto::INT32);
+          updateOutputElemType(ctx, 1, ONNX_NAMESPACE::TensorProto::FLOAT);
+          const int64_t num_draft = getAttribute(ctx, "num_draft_tokens", static_cast<int64_t>(7));
+          const int64_t top_k = getAttribute(ctx, "top_k", static_cast<int64_t>(16));
+          ONNX_NAMESPACE::TensorShapeProto::Dimension batch_dim;
+          if (ctx.getNumInputs() > 1 && hasInputShape(ctx, 1)) {
+            const auto& s = getInputShape(ctx, 1);
+            if (s.dim_size() >= 1) batch_dim = s.dim(0);
+          }
+          if (ctx.getNumOutputs() > 0) {
+            auto* out0 = getOutputShape(ctx, 0);
+            *out0->add_dim() = batch_dim;
+            out0->add_dim()->set_dim_value(num_draft);
+            out0->add_dim()->set_dim_value(top_k);
+          }
+          if (ctx.getNumOutputs() > 1) {
+            auto* out1 = getOutputShape(ctx, 1);
+            *out1->add_dim() = batch_dim;
+            out1->add_dim()->set_dim_value(num_draft);
+            out1->add_dim()->set_dim_value(top_k);
+            out1->add_dim()->set_dim_value(top_k);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    InklingAttnProj, 1,
+    OpSchema()
+        .SetDoc("Fused Inkling2 Q, K, V, R, Gate, Sink (+ optional dynamic conv tap) packed GGUF projections.")
+        .Attr("K", "Input hidden size.", AttributeProto::INT, static_cast<int64_t>(2304))
+        .Attr("N_q", "Q output width.", AttributeProto::INT, static_cast<int64_t>(3072))
+        .Attr("N_kv", "Single K or V output width.", AttributeProto::INT, static_cast<int64_t>(1024))
+        .Attr("N_r", "Relative projection width.", AttributeProto::INT, static_cast<int64_t>(384))
+        .Attr("N_gate", "Gate output width.", AttributeProto::INT, static_cast<int64_t>(3072))
+        .Attr("N_sink", "Sink output width.", AttributeProto::INT, static_cast<int64_t>(24))
+        .Attr("wq_type", "GGUF type for wq.", AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wk_type", "GGUF type for wk.", AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wv_type", "GGUF type for wv.", AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wr_type", "GGUF type for wr.", AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wgate_type", "GGUF type for wgate.", AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wsink_type", "GGUF type for wsink.", AttributeProto::INT, static_cast<int64_t>(30))
+        .Input(0, "in_q", "Input for Q/R/Gate/Sink [T, K].", "T")
+        .Input(1, "in_k", "Input for K [T, K].", "T")
+        .Input(2, "in_v", "Input for V [T, K].", "T")
+        .Input(3, "wq", "Packed Q weights [N_q, rb_q].", "TU8")
+        .Input(4, "wk", "Packed K weights [N_kv, rb_k].", "TU8")
+        .Input(5, "wv", "Packed V weights [N_kv, rb_v].", "TU8")
+        .Input(6, "wr", "Packed R weights [N_r, rb_r].", "TU8")
+        .Input(7, "wgate", "Packed Gate weights [N_gate, rb_gate].", "TU8")
+        .Input(8, "wsink", "Packed Sink weights [N_sink, rb_sink].", "TU8")
+        .Input(9, "k_conv_proj", "Optional K dynamic conv weights [32, K] BF16.", "T", OpSchema::Optional)
+        .Input(10, "v_conv_proj", "Optional V dynamic conv weights [32, K] BF16.", "T", OpSchema::Optional)
+        .Output(0, "q_raw", "Q output [T, N_q].", "T")
+        .Output(1, "kv_cat", "Concatenated KV output [T, 2 * N_kv].", "T")
+        .Output(2, "r_raw", "R output [T, N_r].", "T")
+        .Output(3, "gate_raw", "Gate output [T, N_gate].", "T")
+        .Output(4, "sink_raw", "Sink output [T, N_sink].", "T")
+        .Output(5, "kvd_3d", "Optional dynamic KV conv taps [T, 16, 4].", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation BF16 type.")
+        .TypeConstraint("TU8", {"tensor(uint8)"}, "Packed GGUF byte storage.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          if (ctx.getNumInputs() == 0) return;
+          const int64_t out_cols[5] = {
+              getAttribute(ctx, "N_q", static_cast<int64_t>(3072)),
+              2 * getAttribute(ctx, "N_kv", static_cast<int64_t>(1024)),
+              getAttribute(ctx, "N_r", static_cast<int64_t>(384)),
+              getAttribute(ctx, "N_gate", static_cast<int64_t>(3072)),
+              getAttribute(ctx, "N_sink", static_cast<int64_t>(24)),
+          };
+          ONNX_NAMESPACE::TensorShapeProto::Dimension tok_dim;
+          const bool has_t = hasInputShape(ctx, 0) && getInputShape(ctx, 0).dim_size() >= 1;
+          if (has_t) tok_dim = getInputShape(ctx, 0).dim(0);
+          for (size_t i = 0; i < 5 && i < ctx.getNumOutputs(); ++i) {
+            if (ctx.getOutputType(i) != nullptr) {
+              propagateElemTypeFromInputToOutput(ctx, 0, i);
+              auto* s = getOutputShape(ctx, i);
+              *s->add_dim() = tok_dim;
+              s->add_dim()->set_dim_value(out_cols[i]);
+            }
+          }
+          if (ctx.getNumOutputs() > 5 && ctx.hasOutput(5)) {
+            if (!ctx.hasInput(9) || !ctx.hasInput(10)) {
+              fail_shape_inference(
+                  "InklingAttnProj: output kvd_3d requires both k_conv_proj and v_conv_proj inputs");
+            }
+            propagateElemTypeFromInputToOutput(ctx, 0, 5);
+            auto* s5 = getOutputShape(ctx, 5);
+            *s5->add_dim() = tok_dim;
+            s5->add_dim()->set_dim_value(16);
+            s5->add_dim()->set_dim_value(4);
+          }
+        }));
+
 ONNX_MS_OPERATOR_SET_SCHEMA(BiasDropout, 1,
                             OpSchema()
                                 .SetDoc(
