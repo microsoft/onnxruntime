@@ -168,12 +168,19 @@ Export accepts a test only when its model is exactly what the generator rebuilds
 
 Anything else is rejected instead of being dropped or approximated: custom verifiers, expected failures, disabled or
 sorted verification, repeated runs, custom registries or options, and unsupported graph, attribute, or value forms.
-Format extensions such as other attribute types or dtypes are added only together with a case that needs them.
+The supported subset is expected to grow as migration proceeds. Other attribute types, dtypes, and model forms are
+added to the exporter, the generator, and the [case definition format](docs/DEFINITION_FORMAT.md) together with the
+first case that needs them, each with focused tests; see the [migration readiness plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md). A test that cannot be
+exported is blocked until support is added; it is not excluded from migration.
 
 ### Migration procedure
 
+Migrating a C++ test moves it to a case definition and deletes the C++ test. The case must preserve the test's
+execution and assertions on every EP and in every CI lane where the test runs. Keeping the C++ test, or a copy of it,
+means the test is not migrated.
+
 1. Select the concrete C++ test variant and a stable case ID. Confirm it is generic operator coverage rather than
-   provider-specific or host-specific behavior.
+   provider-specific or host-specific behavior; split a test that mixes the two, and migrate only the generic part.
 2. Add the export call locally, run the test on CPU, and confirm the test passes in that run; the exporter writes its
    JSON before the test's checks run, so discard output from a failing run. Remove the export call afterwards.
    Review the JSON: it must reflect authored expected values and comparison policy, not observed EP outputs.
@@ -262,7 +269,8 @@ Header-only utilities that the library and the runner share, but that are not pa
 
 `src/CMakeLists.txt` is one CMake project containing the library (`src/library/`), the runner (`src/runner/`), and
 `src/common/`. As in ORT, sources include the project's headers by their paths from `src/`, for example
-`"library/json_util.h"`, and the library's public headers as `"ort_ep_op_conformance/<header>"`. Built on its own, it fetches its dependencies. ORT's build adds it once, whenever it builds
+`"library/json_util.h"`, and the library's public headers as `"ort_ep_op_conformance/<header>"`. Built on its own,
+it fetches its dependencies. ORT's build adds it once, whenever it builds
 `onnxruntime_provider_test` or the runner: ORT supplies the dependency targets and C++ standard, and applies its own
 compile settings to `ep_op_conformance_library`, which `onnxruntime_provider_test` links. The library does not throw
 exceptions, so it also works in ORT builds with exceptions disabled, where it is compiled with those builds' settings.

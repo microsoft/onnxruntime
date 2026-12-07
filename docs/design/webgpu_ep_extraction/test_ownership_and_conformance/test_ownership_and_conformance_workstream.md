@@ -108,31 +108,8 @@ they migrate. A thin in-tree consumer may reuse artifacts and shared validation;
 
 ## C++ migration workflow
 
-Direct JSON export from `OpTester` is implemented as offline migration tooling (see
-[Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#converting-existing-c-tests));
-no existing case has been migrated yet:
-
-The target C++ tests define the migration scope. Migration moves a test from C++ to the canonical conformance form
-and removes the original C++ case. It requires equivalent execution and assertions in blocking CI for every applicable
-existing EP consumer and lane. A retained C++ copy, including a placeholder, means the test is not fully migrated.
-
-1. Export readable JSON definitions directly from the generic C++ variant: graph, inputs, authored expected outputs,
-  explicit comparison policies, and `migrated_from` provenance; the generator derives assignment requirements. No
-  artifact-to-JSON converter is used. Continue original checks during validation.
-2. Review and check in the JSON, then generate executable model/tensor/manifest artifacts from it for the same native
-  runner. JSON becomes the single canonical definition at transfer.
-3. Preserve graph semantics, dtypes, initializer roles, assignment, and assertions. Reject anything unrepresentable;
-  add tester functionality only for concrete migration needs, each with focused tests. Do not silently cast or drop.
-4. Validate that artifacts generated from the exported JSON execute with checks equivalent to the original C++ test in
-  applicable lanes. Audit custom verifiers and assertions outside export, such as `GetFetches()` checks and guards,
-  before claiming equivalence.
-5. Transfer canonical ownership to JSON and remove the original C++ case only after verifying equivalent replacement
-  coverage in every applicable existing EP CI lane. Until then, keep C++ canonical and preserve its execution.
-  Generated binaries are always derived, never a second maintained test corpus.
-
-The [design](ep_operator_conformance_design.md#c-migration-workflow-proposed) specifies the acceptance criteria.
-The current float32 single-node authoring subset cannot represent all generic tests; unsupported export is a
-migration blocker, not completed coverage or a reason to weaken existing assertions.
+The [migration procedure](../../../../onnxruntime/test/ep_op_conformance/README.md#migration-procedure) in the EP op conformance README defines how a generic C++
+test is migrated, using the [exporter](../../../../onnxruntime/test/ep_op_conformance/README.md#converting-existing-c-tests).
 
 ## Regression protection before extraction
 

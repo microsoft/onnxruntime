@@ -254,41 +254,11 @@ they do not discover arbitrary assertions after `Run()`/`GetFetches()`, provider
 Those require source audit and equivalence checks before claiming the original test's coverage is preserved.
 Excluded or restricted providers are reported for the migration audit, which records applicability in profiles.
 
-### C++ migration workflow (proposed)
+### C++ migration workflow
 
-The target set of generic C++ tests defines migration scope, including parameter/loop variants and additions or
-changes during migration. Preserved coverage means equivalent execution and assertions to the original C++ test for
-every applicable existing EP consumer and CI lane. Migration moves the test to the canonical conformance form and
-removes the original C++ case. It requires verified equivalent coverage in blocking CI for every applicable existing
-EP consumer and lane. A retained C++ copy, including a placeholder, means the test is not fully migrated; passing a
-selected subset of portable cases is not sufficient.
-
-1. Identify the concrete generic test variant, applicable EP consumers/lanes, and every protected assertion. Export
-  readable JSON directly: the unassigned graph, named inputs, authored expected outputs, explicit comparison
-  policies, and `migrated_from` provenance; the generator derives required nodes. Run original checks; never
-  substitute observed CPU/plugin outputs for authored expectations.
-2. Review and check in the exported JSON. Preserve stable identity, graph semantics, opsets/attributes, graph
-  types/shapes, concrete payloads, initializer-versus-feed roles, assignment requirements, and comparison/assertion
-  meaning. The exporter rejects any form the JSON contract cannot faithfully represent. The current single-node JSON
-  subset cannot represent every C++ test graph.
-3. Add only the missing tester/encoding/validator capability demanded by that case, with focused positive and
-  negative tests. Unsupported export is a migration blocker, not a support exclusion for parity.
-4. Generate artifacts from the exported JSON and validate them against the original test. Compare typed payloads,
-  graph semantics, initializer roles, assignment and comparison policies; verify repeatable generation and exact
-  values, including float32 round trips and, once supported, non-finite encodings. Execute generated artifacts using
-  the same runner and applicable EP lanes alongside the original C++ checks.
-5. Audit C++ assertions outside export, including custom callbacks, `GetFetches()` assertions, inferred shape checks,
-  guards, provider-dependent tolerances/options, errors, and lifecycle behavior. Prove equivalent checks/execution,
-  not merely equivalent output bytes. Classify tests by behavior: portable operator tests belong in conformance;
-  provider-specific and host-specific tests remain in their respective suites. Split mixed tests where useful.
-6. Transfer canonical ownership to JSON and remove the original C++ case **only after every applicable existing EP
-  consumer executes the equivalent replacement in blocking CI in its applicable lanes**. Until then, keep C++
-  canonical and preserve its execution. An artifact consumer may reuse shared validators, but must not retain a copy
-  or placeholder of the original C++ case. Keep unrelated variants intact.
-
-Temporary differential execution is useful; permanently maintaining C++ and JSON definitions of the same case is
-not. Generated ONNX/tensor/manifest files remain immutable derived outputs. JSON export is implemented; no existing
-repository case has been migrated yet.
+The [migration procedure](../../../../onnxruntime/test/ep_op_conformance/README.md#migration-procedure) in the EP op conformance README defines how a generic C++
+test is migrated and when the C++ test may be deleted: only when every EP and CI lane where it runs executes the
+replacement case as a blocking check.
 
 ## Execution semantics
 
