@@ -9102,7 +9102,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 <dl>
 <dt><tt>head_rows</tt> : int</dt>
-<dd>Number of verifier rows, 3 through 8. Non-muted requests must provide exactly this many rows. Default is 8.</dd>
+<dd>Number of verifier rows, 3 through 8. Non-muted requests must provide 2 through this many rows. Default is 8.</dd>
+<dt><tt>use_active_verify_rows</tt> : int</dt>
+<dd>When non-zero, ctl[14] in 1 through rows - 1 caps acceptance to that many verify rows and zeroes inactive prediction slots in the result ring. Default is 0 (preserve legacy ctl[14] behavior).</dd>
 </dl>
 
 #### Inputs
@@ -9115,7 +9117,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>status</tt> : I32</dt>
 <dd>Verifier status words, shared by all batch items.</dd>
 <dt><tt>ctl</tt> : I64</dt>
-<dd>Control state, 16 int64 words per batch item: [0] pending token, [1] length, [3] muted flag, [4] ring sequence number, [5] error flags, [6] accepted count, [7] cache length. Other words are preserved.</dd>
+<dd>Control state, 16 int64 words per batch item: [0] pending token, [1] length, [3] muted flag, [4] ring sequence number, [5] error flags, [6] accepted count, [7] cache length, [14] active verify rows when use_active_verify_rows is non-zero (a value in 1 through rows - 1 accepts only from the first that many rows). Other words are preserved.</dd>
 <dt><tt>ctx_commit</tt> : I64</dt>
 <dd>Committed context, two int64 words per batch item.</dd>
 <dt><tt>prefixes</tt> : I64</dt>

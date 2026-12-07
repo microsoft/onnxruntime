@@ -1292,7 +1292,7 @@ class TestGgufPackedOps(unittest.TestCase):
                     with self.subTest(dtype=dtype, policy=policy, m=m):
                         a = _round_to_dtype(rng.standard_normal((m, k)).astype(np.float32), dtype)
                         got = session.run(None, {"A_f32": a, "B": w.view(np.uint8)})[0]
-                        weight = _round_to_dtype(w.astype(np.float32), dtype) if m == 9 else w
+                        weight = _round_to_dtype(w.astype(np.float32), dtype) if (m == 9 or policy == "0") else w
                         ref = a.astype(np.float64) @ weight.astype(np.float64).T
                         np.testing.assert_allclose(got, ref, rtol=0, atol=1e-3)
 
@@ -2547,7 +2547,7 @@ class TestGgufPackedOps(unittest.TestCase):
             raw = _make_synthetic_gguf_rows(rng, n, k, gtype, bel, bbytes, quant_scale=2**-7)
             weights = _dequantize_weights(raw, k, gtype)
             for dtype in self.activation_dtypes:
-                target = weights if gtype == 1 else _round_to_dtype(weights, dtype)
+                target = _round_to_dtype(weights, dtype)
                 for act in ("none", "relu2", "relu_squared", "silu"):
                     model = _model(
                         [
@@ -2916,10 +2916,25 @@ class TestGgufPackedOps(unittest.TestCase):
                 ),
             )
             self.assertEqual(disabled.keys(), enabled.keys())
+            disabled_launches = int(disabled.pop("_pdl_launches"))
+            enabled_launches = int(enabled.pop("_pdl_launches"))
+            pdl_supported = int(enabled.pop("_pdl_supported"))
+            disabled.pop("_pdl_supported")
+            self.assertEqual(disabled_launches, 0)
+            if pdl_supported:
+                self.assertGreater(enabled_launches, 0)
             for case in disabled:
                 with self.subTest(case=case):
                     np.testing.assert_array_equal(enabled[case], disabled[case])
             return
+
+        get_pdl_launches = self._loaded_cuda_ep_function("OrtCudaMatMulPackedGetPdlLaunchCount")
+        is_pdl_supported = self._loaded_cuda_ep_function("OrtCudaMatMulPackedIsPdlSupported")
+        if get_pdl_launches is not None:
+            get_pdl_launches.restype = ctypes.c_uint64
+        if is_pdl_supported is not None:
+            is_pdl_supported.restype = ctypes.c_int
+        pdl_launches_before = int(get_pdl_launches()) if get_pdl_launches is not None else 0
 
         rng = np.random.default_rng(2041)
         dtype = TensorProto.BFLOAT16
@@ -3044,7 +3059,116 @@ class TestGgufPackedOps(unittest.TestCase):
             got = _session(model, "CUDAExecutionProvider").run(None, {"A_f32": a})[0]
             np.testing.assert_array_equal(got, np.full_like(got, expected))
             results[f"14_cancel_{n}"] = got
+        # Re-probe after session creation so the CUDA EP library is guaranteed to be loaded.
+        get_pdl_launches = self._loaded_cuda_ep_function("OrtCudaMatMulPackedGetPdlLaunchCount")
+        is_pdl_supported = self._loaded_cuda_ep_function("OrtCudaMatMulPackedIsPdlSupported")
+        if get_pdl_launches is not None:
+            get_pdl_launches.restype = ctypes.c_uint64
+        if is_pdl_supported is not None:
+            is_pdl_supported.restype = ctypes.c_int
+        pdl_launches_after = int(get_pdl_launches()) if get_pdl_launches is not None else 0
+        results["_pdl_launches"] = np.array(max(0, pdl_launches_after - pdl_launches_before), dtype=np.int64)
+        results["_pdl_supported"] = np.array(
+            int(is_pdl_supported()) if is_pdl_supported is not None else 0, dtype=np.int64
+        )
         np.savez(output_path, **results)
+
+    def test_matmul_packed_f16_small_n_respects_allow_unrounded_gemv(self):
+        if TensorProto.BFLOAT16 not in self.activation_dtypes:
+            self.skipTest("Requires CUDA SM80+")
+        # F16 weights 1.00390625 (1 + 2^-8, exact in F16) round to 1.0 in BF16 (step 2^-7). With allow_unrounded_gemv=0,
+        # M=8 (few-row GEMV threshold) must match M=9 (GEMM path) by rounding F16 weights to BF16; allow_unrounded_gemv=1
+        # retains the exact F16 weight value at M=8.
+        k, n = 128, 32
+        w_f16 = np.full((n, k), np.float16(1.0 + 2.0**-8), dtype=np.float16)
+        raw = w_f16.view(np.uint8).reshape(n, k * 2)
+        a_f32 = np.ones((9, k), dtype=np.float32)
+
+        def run_case(allow_unrounded):
+            model = _model(
+                [
+                    helper.make_node("Cast", ["A_f32"], ["A_bf16"], to=int(TensorProto.BFLOAT16)),
+                    helper.make_node(
+                        "MatMulPacked",
+                        ["A_bf16", "B_const"],
+                        ["Y"],
+                        domain="com.microsoft",
+                        K=k,
+                        N=n,
+                        packed_type=1,  # F16
+                        output_dtype=int(TensorProto.FLOAT),
+                    ),
+                ],
+                [helper.make_tensor_value_info("A_f32", TensorProto.FLOAT, ["M", k])],
+                [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n])],
+            )
+            model.graph.initializer.append(numpy_helper.from_array(raw, name="B_const"))
+            sess = _session(model, "CUDAExecutionProvider", allow_unrounded_gemv=str(allow_unrounded))
+            y8 = sess.run(None, {"A_f32": a_f32[:8]})[0]
+            y9 = sess.run(None, {"A_f32": a_f32[:9]})[0]
+            return y8, y9
+
+        y8_rounded, y9_rounded = run_case(0)
+        np.testing.assert_array_equal(y8_rounded, y9_rounded[:8])
+        np.testing.assert_allclose(y8_rounded, np.full_like(y8_rounded, float(k)), rtol=0.0, atol=1e-4)
+
+        y8_unrounded, _ = run_case(1)
+        expected_unrounded = float(k) * float(np.float16(1.0 + 2.0**-8))
+        np.testing.assert_allclose(y8_unrounded, np.full_like(y8_unrounded, expected_unrounded), rtol=0.0, atol=1e-4)
+
+    def test_matmul_packed_pdl_fallback_when_disabled(self):
+        if TensorProto.BFLOAT16 not in self.activation_dtypes:
+            self.skipTest("Requires CUDA SM80+")
+        output_path = os.environ.get("_ORT_PACKED_TEST_OUTPUT")
+        if output_path is None:
+            with tempfile.TemporaryDirectory() as work_dir:
+                out = os.path.join(work_dir, "fallback.npz")
+                env = os.environ.copy()
+                for key in (
+                    "ORT_MATMUL_PACKED_PRELOAD_PDL",
+                    "ORT_MATMUL_PACKED_FEW_ROW_PDL",
+                    "ORT_MATMUL_PACKED_Q6K_PDL",
+                    "ORT_MATMUL_PACKED_Q6K_WIDE_PDL",
+                ):
+                    env[key] = "0"
+                env["_ORT_PACKED_TEST_OUTPUT"] = out
+                subprocess.run(
+                    [sys.executable, __file__, f"{type(self).__name__}.{self._testMethodName}"], env=env, check=True
+                )
+                with np.load(out) as data:
+                    self.assertEqual(int(data["pdl_launches"]), 0)
+            return
+
+        rng = np.random.default_rng(2049)
+        k, n = 2304, 128
+        raw = _make_synthetic_gguf_rows(rng, n, k, 30, 1, 2, quant_scale=2**-8)
+        model = _model(
+            [
+                helper.make_node("Cast", ["A_f32"], ["A_bf16"], to=int(TensorProto.BFLOAT16)),
+                helper.make_node(
+                    "MatMulPacked",
+                    ["A_bf16", "B_const"],
+                    ["Y"],
+                    domain="com.microsoft",
+                    K=k,
+                    N=n,
+                    packed_type=30,
+                    output_dtype=int(TensorProto.FLOAT),
+                ),
+            ],
+            [helper.make_tensor_value_info("A_f32", TensorProto.FLOAT, [1, k])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, n])],
+        )
+        model.graph.initializer.append(numpy_helper.from_array(raw, name="B_const"))
+        sess = _session(model, "CUDAExecutionProvider")
+        get_pdl_launches = self._loaded_cuda_ep_function("OrtCudaMatMulPackedGetPdlLaunchCount")
+        if get_pdl_launches is not None:
+            get_pdl_launches.restype = ctypes.c_uint64
+        before = int(get_pdl_launches()) if get_pdl_launches is not None else 0
+        a = _round_to_dtype(rng.standard_normal((1, k), dtype=np.float32) * 0.25, TensorProto.BFLOAT16)
+        _ = sess.run(None, {"A_f32": a})[0]
+        after = int(get_pdl_launches()) if get_pdl_launches is not None else 0
+        np.savez(output_path, pdl_launches=np.array(max(0, after - before), dtype=np.int64))
 
 
 if __name__ == "__main__":

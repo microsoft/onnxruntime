@@ -1367,6 +1367,43 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                                          : KernelType::BF16Int2Groupwise;
       }
 
+      if constexpr (std::is_same_v<T, BFloat16>) {
+        if (short_gemm_ && tensor_core_gemv_ && m <= 16 && !bias_data && !ctx->GetUseDeterministicCompute()) {
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
+              1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
+          params.device_sm = sm_;
+          params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(params, stream)) {
+            last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=short GEMM" << std::endl;
+            }
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+        static const bool int8_short_gemm =
+            ParseEnvironmentVariableWithDefault<int>("ORT_INT8_TC_SHORT_GEMM", 1) != 0;
+        if (int8_short_gemm && tensor_core_gemv_ && nbits_ == 8 && m > 8 && m <= 32 &&
+            !has_zero_points_ && !bias_data && FpAIntBPackingSmForKernel() == 80 &&
+            !ctx->GetUseDeterministicCompute()) {
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
+              1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
+          params.device_sm = sm_;
+          params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int8ShortGemm(params, stream)) {
+            last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=int8 short GEMM" << std::endl;
+            }
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+      }
+
       // Rows of A are independent, so a large M runs as row chunks. The workspace and any lazily
       // profiled M bucket are then bounded by the chunk instead of the full M.
       const int chunk_m = static_cast<int>(FpAIntBRowsPerLaunch(m));

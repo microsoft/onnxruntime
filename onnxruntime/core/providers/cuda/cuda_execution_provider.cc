@@ -29,6 +29,7 @@
 #include "core/providers/cuda/cuda_profiler.h"
 #include "core/providers/cuda/cuda_mempool_arena.h"
 #include "core/providers/cuda/cudnn_loader.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/session/onnxruntime_run_options_config_keys.h"
 
 #ifndef USE_CUDA_MINIMAL
@@ -597,6 +598,14 @@ class QMoEControllerRunRollback {
 }  // namespace
 
 Status CUDAExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_options) {
+  onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
+  const int64_t* decode_active_rows = nullptr;
+  if (auto entry = run_options.GetConfigOptions().GetConfigEntry(onnxruntime::cuda::kDecodeActiveRowsRunConfig)) {
+    std::string error;
+    if (!onnxruntime::cuda::ParseDecodeActiveRowsAddress(*entry, decode_active_rows, error)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, error);
+    }
+  }
   QMoEControllerRunRollback controller_rollback;
   if (qmoe_controller_ && qmoe_controller_->HasOffloadNodes()) {
     const char* strict_env = std::getenv("ORT_QMOE_REJECT_DISABLE_SYNC");
@@ -627,12 +636,14 @@ Status CUDAExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_opti
       GetPerThreadContext().IsGraphCaptureAllowed(cuda_graph_annotation_id)) {
     LOGS(*GetLogger(), INFO) << "Capturing the cuda graph for this model";
     GetPerThreadContext().CaptureBegin(cuda_graph_annotation_id);
+    onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = decode_active_rows;
   }
   controller_rollback.Release();
   return Status::OK();
 }
 
 Status CUDAExecutionProvider::OnRunEnd(bool sync_stream, const onnxruntime::RunOptions& run_options) {
+  onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
   const bool has_offload = qmoe_controller_ && qmoe_controller_->HasOffloadNodes();
   // The session marks a run that did not complete (error, termination, or leaving before the graph executed).
   const bool run_failed =

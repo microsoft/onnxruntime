@@ -2,3 +2,4 @@ EXPORTS
    GetProvider
    CreateEpFactories
    ReleaseEpFactory
+   OrtCudaDecodeActiveRowsRunConfigKey
