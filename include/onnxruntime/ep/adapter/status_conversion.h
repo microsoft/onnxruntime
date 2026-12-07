@@ -11,6 +11,8 @@
 
 namespace onnxruntime::ep::adapter {
 
+// Create and release any OrtStatus that crosses the ORT/plugin EP boundary through the host's OrtApi.
+// A plugin can link its own copy of the internal helpers, which may use a different allocator.
 inline Ort::Status InternalStatusToOrtStatus(const Status& internal_status) {
   return internal_status.IsOK()
              ? Ort::Status{nullptr}
