@@ -2480,15 +2480,15 @@ TEST(PagedAttention, Cuda_FlashMultiTokenLongContextDoesNotUseVarlenSplitKv) {
   }
 
   IoBindingCase c;
-  c.batch_size = 1;
-  c.token_count = 4;
+  c.batch_size = 2;
+  c.token_count = 8;
   c.num_heads = 2;
   c.kv_num_heads = 1;
   c.head_size = 128;
-  c.num_blocks = 8;
+  c.num_blocks = 16;
   c.max_num_blocks_per_seq = 8;
   c.past_seqlen = 1020;
-  c.cumulative_seqlens_q = {0, 4};
+  c.cumulative_seqlens_q = {0, 4, 8};
   c.attention_metadata = {4, 1024, 1024};
 
   testing::internal::CaptureStdout();
