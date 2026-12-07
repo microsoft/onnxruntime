@@ -2127,17 +2127,21 @@ if(TARGET onnxruntime_provider_test OR onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_
       configure_file("${header}" "${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}/${header_name}" COPYONLY)
     endforeach()
   endif()
+
   # The infrastructure's own tests are built only alongside the runner, and need GoogleTest from the unit test build.
   if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER AND onnxruntime_BUILD_UNIT_TESTS)
     set(EP_OP_CONFORMANCE_BUILD_TESTS ON)
   else()
     set(EP_OP_CONFORMANCE_BUILD_TESTS OFF)
   endif()
+
   add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance/src" "ep_op_conformance")
 
   # The library is compiled into onnxruntime_provider_test, so also hold it to ORT's compile settings.
   onnxruntime_configure_target(ep_op_conformance_library)
+
   set_target_properties(ep_op_conformance_library PROPERTIES FOLDER "ONNXRuntimeTest")
+
   if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
     add_dependencies(ep_op_conformance_test_runner onnxruntime)
   endif()
