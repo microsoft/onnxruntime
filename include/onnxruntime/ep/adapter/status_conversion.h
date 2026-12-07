@@ -9,10 +9,13 @@
 
 #include "core/common/status.h"
 
+// Helpers for converting between `OrtStatus` and `onnxruntime::Status` using public ORT APIs.
+//
+// IMPORTANT: Plugin EP code, including code shared with ORT, must use the public ORT API to create and release any
+// `OrtStatus` that crosses the ORT/plugin boundary.
+
 namespace onnxruntime::ep::adapter {
 
-// Create and release any OrtStatus that crosses the ORT/plugin EP boundary through the host's OrtApi.
-// A plugin can link its own copy of the internal helpers, which may use a different allocator.
 inline Ort::Status InternalStatusToOrtStatus(const Status& internal_status) {
   return internal_status.IsOK()
              ? Ort::Status{nullptr}
