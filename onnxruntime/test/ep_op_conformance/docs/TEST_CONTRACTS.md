@@ -11,9 +11,14 @@ IDs of the form `<domain>.<operator>.opset<version>.<variant>`, for example `ai.
 matching the case's node:
 
 - Domain components contain ASCII letters, digits, `_`, or `-`, separated by dots. The ONNX domain is `ai.onnx`.
-- The operator contains ASCII letters, digits, or `_`, with its capitalization preserved.
+- The operator contains ASCII letters, digits, or `_`, with its capitalization preserved, and is not of the form
+  `opset<version>`.
 - The opset is positive decimal without leading zeros.
 - The variant contains ASCII letters, digits, or `_`, without dots.
+
+An ID therefore splits unambiguously at `.` from the right: the last part is the variant, the one
+before it `opset<version>`, and the one before that the operator. The rest is the domain, the only part that may
+contain `.`, for example `ai.onnx.ml` in `ai.onnx.ml.LabelEncoder.opset2.basic`.
 
 Generated IDs are unique without case-only differences, and each case is stored in a directory named `case-<id>`.
 The runner reads the manifest ID, not an ID inferred from the directory name. IDs are kept stable: profiles

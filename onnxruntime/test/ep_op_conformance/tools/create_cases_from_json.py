@@ -33,12 +33,13 @@ def validate_fields(value: Any, required: Iterable[str], optional: Iterable[str]
 
 
 def case_directory_name(identity: Any) -> str:
+    # The operator may not look like opset<version>, so that splitting an ID at its dots from the right is unambiguous.
     if not isinstance(identity, str) or not re.fullmatch(
-        r"(?:[A-Za-z0-9_-]+\.)+[A-Za-z0-9_]+\.opset[1-9][0-9]*\.[A-Za-z0-9_]+", identity
+        r"(?:[A-Za-z0-9_-]+\.)+(?!opset[0-9]+\.)[A-Za-z0-9_]+\.opset[1-9][0-9]*\.[A-Za-z0-9_]+", identity
     ):
         raise ValueError(
             "Invalid case ID: expected <domain>.<operator>.opset<version>.<variant> using portable ASCII "
-            "components and an alphanumeric/underscore variant"
+            "components, an operator not of the form opset<version>, and an alphanumeric/underscore variant"
         )
     return f"case-{identity}"
 

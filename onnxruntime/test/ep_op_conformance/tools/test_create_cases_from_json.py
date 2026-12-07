@@ -79,6 +79,7 @@ class CaseNamingTest(unittest.TestCase):
             "ai.onnx.Mul.opset14.a:b",
             "ai.onnx.Mul.opset14.a b",
             "ai.onnx.Mul.opset14.\u00e9",
+            "ai.onnx.opset13.opset1.basic",
         ):
             with self.subTest(identity=case_id), self.assertRaisesRegex(ValueError, "Invalid case ID"):
                 case_directory_name(case_id)
