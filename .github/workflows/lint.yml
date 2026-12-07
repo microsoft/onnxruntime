@@ -61,7 +61,7 @@ jobs:
           filter_mode: added
           fail_level: any
       - name: shellcheck # Static check shell scripts
-        uses: reviewdog/action-shellcheck@d0b8d5fd7fad6afdb6e1b6ce1778892be4d1f427 # v1.34.1
+        uses: reviewdog/action-shellcheck@950c9d71535c8c49e5c029c33a438ade63b9009c # v1.35.1
         with:
           github_token: ${{ secrets.github_token }}
           reporter: github-pr-check
