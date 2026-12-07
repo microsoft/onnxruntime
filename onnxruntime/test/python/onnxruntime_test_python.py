@@ -3136,6 +3136,12 @@ class TestInferenceSession(unittest.TestCase):
                     self.assertEqual(allocator.initial_growth_chunk_size_bytes, val)
                 elif key == "max_power_of_two_extend_bytes":
                     self.assertEqual(allocator.max_power_of_two_extend_bytes, val)
+                elif key == "use_cuda_mempool":
+                    self.assertEqual(allocator.use_cuda_mempool, val)
+                elif key == "cuda_mempool_release_threshold":
+                    self.assertEqual(allocator.cuda_mempool_release_threshold, val)
+                elif key == "cuda_mempool_bytes_to_keep_on_shrink":
+                    self.assertEqual(allocator.cuda_mempool_bytes_to_keep_on_shrink, val)
                 else:
                     raise ValueError("Invalid OrtArenaCfg option: " + key)
 
@@ -3171,6 +3177,15 @@ class TestInferenceSession(unittest.TestCase):
         }
         ort_arena_cfg_kvp = onnxrt.OrtArenaCfg(expected_kvp_allocator)
         verify_allocator(ort_arena_cfg_kvp, expected_kvp_allocator)
+
+        # Verify CUDA mempool arena options via key-value pair initialization
+        expected_mempool_allocator = {
+            "use_cuda_mempool": 1,
+            "cuda_mempool_release_threshold": 209715200,
+            "cuda_mempool_bytes_to_keep_on_shrink": 1048576,
+        }
+        ort_arena_cfg_mempool = onnxrt.OrtArenaCfg(expected_mempool_allocator)
+        verify_allocator(ort_arena_cfg_mempool, expected_mempool_allocator)
 
     def test_multiple_devices(self):
         if "CUDAExecutionProvider" in onnxrt.get_available_providers():
