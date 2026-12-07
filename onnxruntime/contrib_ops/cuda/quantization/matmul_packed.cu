@@ -8,6 +8,7 @@
 #include <gsl/util>
 #include <type_traits>
 
+#include "contrib_ops/cuda/moe/moe_packed_handoff.h"
 #include "contrib_ops/cuda/quantization/gguf_quant_cuda.cuh"
 #include "contrib_ops/cuda/quantization/matmul_packed_q6k_pdl.cuh"
 #include "core/common/safeint.h"
@@ -1964,7 +1965,7 @@ bool LaunchMatMulPackedQ8ComputeFirst(cudaStream_t stream, const __nv_bfloat16* 
             device, MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, false, false, OutT, true>,
             MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, true, false, OutT, true>);
       }) ||
-      a != nullptr /* MoEPacked wait handoff wired in MoE offload PR */) {
+      !DirectlyFollowsMoEPackedWait(stream, a, static_cast<size_t>(rows) * params.k * sizeof(__nv_bfloat16))) {
     return false;
   }
   cudaLaunchConfig_t config = {};
