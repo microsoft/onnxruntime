@@ -76,7 +76,7 @@ jobs:
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/ep-op-conformance-diagnostics" | Out-Null
           $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
           $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'
-          & $cmake -S $kit -B "$build" `
+          & $cmake -S "$kit/src" -B "$build" `
             -G 'Visual Studio 17 2022' -A x64 *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/configure.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/configure.log" -Tail 80; exit 1 }
           & $cmake --build "$build" --config RelWithDebInfo `

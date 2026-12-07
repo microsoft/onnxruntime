@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "json_util.h"
+#include "library/json_util.h"
 
 #include <fstream>
 #include <sstream>

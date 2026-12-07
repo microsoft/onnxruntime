@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "tensor_proto.h"
+#include "library/tensor_proto.h"
 
 #include <gtest/gtest.h>
 
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "onnx_proto.h"
+#include "library/onnx_proto.h"
 
 namespace ort_ep_op_conformance {
 namespace {

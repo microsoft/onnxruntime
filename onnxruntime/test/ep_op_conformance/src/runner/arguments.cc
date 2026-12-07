@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "arguments.h"
+#include "runner/arguments.h"
 
 #include <map>
 #include <string_view>

@@ -12,7 +12,7 @@
 #include <string>
 #include <string_view>
 
-#include "onnx_proto.h"
+#include "library/onnx_proto.h"
 
 namespace ort_ep_op_conformance {
 namespace {

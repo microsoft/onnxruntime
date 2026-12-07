@@ -25,12 +25,8 @@ add_library(ep_op_conformance_library STATIC
   tensor_proto.h)
 ep_op_conformance_configure(ep_op_conformance_library)
 target_compile_features(ep_op_conformance_library PUBLIC cxx_std_${ep_op_conformance_cxx_standard})
-target_include_directories(ep_op_conformance_library
-  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
-  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(ep_op_conformance_library
-  PUBLIC onnx_proto nlohmann_json::nlohmann_json
-  PRIVATE ep_op_conformance_common)
+target_include_directories(ep_op_conformance_library PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(ep_op_conformance_library PUBLIC onnx_proto nlohmann_json::nlohmann_json)
 
 if(EP_OP_CONFORMANCE_BUILD_TESTS)
   add_executable(ep_op_conformance_unit_tests
@@ -40,8 +36,6 @@ if(EP_OP_CONFORMANCE_BUILD_TESTS)
     test/profile_test.cc
     test/tensor_proto_test.cc)
   ep_op_conformance_configure(ep_op_conformance_unit_tests)
-  # The tests also exercise internal headers.
-  target_include_directories(ep_op_conformance_unit_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(ep_op_conformance_unit_tests PRIVATE ep_op_conformance_library GTest::gtest_main)
   add_test(NAME ep_op_conformance_unit_tests COMMAND ep_op_conformance_unit_tests)
 endif()

@@ -1,11 +1,11 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-# EP op conformance project: the implementation library (library/) and the standalone runner (runner/).
+# EP op conformance: runs ONNX Runtime's portable operator test cases on an execution provider (EP), checking that
+# every node is assigned to the EP and that the outputs match the expected outputs.
 #
-# Built on its own, as from an EP op conformance kit, this project fetches its dependencies. Within ONNX Runtime's build, ONNX
-# Runtime provides the dependency targets (onnx_proto, nlohmann_json::nlohmann_json, and GTest::gtest_main for the
-# tests) and the C++ standard, and adds its own compile settings to the library.
+# Built on its own, as from an EP op conformance kit, this project fetches its dependencies. Within ONNX Runtime's
+# build, ONNX Runtime provides the dependency targets and adds its own compile settings.
 
 cmake_minimum_required(VERSION 3.28)
 project(ort_ep_op_conformance LANGUAGES CXX)
@@ -110,10 +110,10 @@ if(NOT PROJECT_IS_TOP_LEVEL)
   set_property(DIRECTORY PROPERTY INCLUDE_DIRECTORIES "")
 endif()
 
-# Header-only utilities shared by the library and the runner, included as "common/<header>". Not part of the library's
-# public API.
-add_library(ep_op_conformance_common INTERFACE)
-target_include_directories(ep_op_conformance_common INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+# As in ONNX Runtime, sources include this project's headers by their paths from here, for example
+# "library/json_util.h". The library's public headers are included as "ort_ep_op_conformance/<header>" instead,
+# through the library's own include directory, which is all that consumers of the library see.
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_subdirectory(library)
 

@@ -26,7 +26,7 @@
 #include "ort_ep_op_conformance/profile.h"
 #include "ort_ep_op_conformance/report.h"
 
-#include "arguments.h"
+#include "runner/arguments.h"
 
 #ifdef _WIN32
 #include <windows.h>

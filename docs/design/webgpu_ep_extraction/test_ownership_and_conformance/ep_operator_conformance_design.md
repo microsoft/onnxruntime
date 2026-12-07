@@ -101,7 +101,7 @@ The EP op conformance suite should be a second layer:
 
 ORT owns canonical portable cases, producer tools, shared execution/validation code, and migration verification.
 The current pilot lives under `onnxruntime/test/ep_op_conformance/`, with `definitions/`, `tools/create_cases_from_json.py`,
-`library/`, and `runner/`. The private producer is in `unittest_util/ep_op_conformance_export.cc` and `base_tester`.
+and the C++ library and runner under `src/`. The private producer is in `unittest_util/ep_op_conformance_export.cc` and `base_tester`.
 The current draft contracts below describe the bounded pilot; they are not formal JSON Schema implementations.
 Broader schemas and release-kit packaging remain future work.
 
@@ -433,22 +433,23 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
   docs/
     BUILDING.md, TEST_CONTRACTS.md
   cases/               (generated from definitions/)
-  CMakeLists.txt
-  runner/
+  src/
     CMakeLists.txt
-    arguments.h, arguments.cc
-    main.cc
-    ort_include/
-    test/
-  common/
-    utf8_path.h
-  library/
-    CMakeLists.txt
-    include/ort_ep_op_conformance/
-      case.h, ep_case_runner.h, profile.h, report.h, status.h
-    case.cc, ep_case_runner.cc, profile.cc, report.cc
-    comparison.h, comparison.cc, json_util.h, json_util.cc, tensor_proto.h, tensor_proto.cc, onnx_proto.h
-    test/
+    runner/
+      CMakeLists.txt
+      arguments.h, arguments.cc
+      main.cc
+      ort_include/
+      test/
+    common/
+      utf8_path.h
+    library/
+      CMakeLists.txt
+      include/ort_ep_op_conformance/
+        case.h, ep_case_runner.h, profile.h, report.h, status.h
+      case.cc, ep_case_runner.cc, profile.cc, report.cc
+      comparison.h, comparison.cc, json_util.h, json_util.cc, tensor_proto.h, tensor_proto.cc, onnx_proto.h
+      test/
   LICENSE
   ThirdPartyNotices.txt
   VERSION_NUMBER
@@ -456,7 +457,7 @@ onnxruntime-ep-op-conformance-<ORT_VERSION>/
 
 The kit includes the generated cases, the runner and EP op conformance library sources, standalone build files,
 dependency declarations, applicable notices, the EP developer guide (the kit's README), test contracts, and build documentation, and ORT's
-public C/C++ API headers under `runner/ort_include`, copied from the ORT build the kit is packaged from. ORT's own build stages the same flat header set, as in an ORT release
+public C/C++ API headers under `src/runner/ort_include`, copied from the ORT build the kit is packaged from. ORT's own build stages the same flat header set, as in an ORT release
 package, so the in-repository and kit builds of the runner use the same headers. Case definitions,
 Python tooling/tests/requirements, and CI scripts remain in the repository. Building requires C++20, CMake, and public dependencies; Python may be needed for dependency generation
 at build time. A built runner requires only the cases, a profile, a compatible native runtime/provider, and their

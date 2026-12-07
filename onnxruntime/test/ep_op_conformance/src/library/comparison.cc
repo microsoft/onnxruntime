@@ -1,13 +1,13 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "comparison.h"
+#include "library/comparison.h"
 
 #include <cmath>
 #include <limits>
 #include <string>
 
-#include "json_util.h"
+#include "library/json_util.h"
 
 namespace ort_ep_op_conformance {
 

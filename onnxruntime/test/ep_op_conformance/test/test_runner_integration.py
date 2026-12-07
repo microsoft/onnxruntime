@@ -4,7 +4,7 @@
 """Integration tests for the standalone EP op conformance runner.
 
 Runs the runner executable on generated cases with a real ORT runtime and the example plugin EP built with it. Unit
-tests of the runner's own logic are in runner/test; case and profile validation is tested in the library.
+tests of the runner's own logic are in src/runner/test; case and profile validation is tested in the library.
 """
 
 import argparse

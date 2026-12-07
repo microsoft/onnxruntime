@@ -239,8 +239,9 @@ Exclusions for built-in EPs live in [built-in profiles](docs/TEST_CONTRACTS.md#b
 `onnxruntime/test/testdata/ep_op_conformance/profiles`. Plugin EPs are tested with the standalone runner and
 [plugin profiles](KIT_README.md#configure-your-plugin).
 
-The runner and the adapter share the EP op conformance library under `library/`, in namespace `ort_ep_op_conformance`.
-Its public headers are in `library/include/ort_ep_op_conformance/`; everything else is internal:
+The runner and the adapter share the EP op conformance library under `src/library/`, in namespace
+`ort_ep_op_conformance`. Its public headers are in `src/library/include/ort_ep_op_conformance/`; everything else is
+internal:
 
 | Header | Purpose |
 | --- | --- |
@@ -257,10 +258,11 @@ in the current environment. `EpCaseRunner` handles everything else: skips, sessi
 execution, and comparison. Each host decides which profiles and EPs it accepts.
 
 Header-only utilities that the library and the runner share, but that are not part of the library's API, are in
-`common/`.
+`src/common/`.
 
-The EP op conformance directory's `CMakeLists.txt` is one CMake project containing the library (`library/`) and the
-runner (`runner/`). Built on its own, it fetches its dependencies. ORT's build adds it once, whenever it builds
+`src/CMakeLists.txt` is one CMake project containing the library (`src/library/`), the runner (`src/runner/`), and
+`src/common/`. As in ORT, sources include the project's headers by their paths from `src/`, for example
+`"library/json_util.h"`, and the library's public headers as `"ort_ep_op_conformance/<header>"`. Built on its own, it fetches its dependencies. ORT's build adds it once, whenever it builds
 `onnxruntime_provider_test` or the runner: ORT supplies the dependency targets and C++ standard, and applies its own
 compile settings to `ep_op_conformance_library`, which `onnxruntime_provider_test` links. The library does not throw
 exceptions, so it also works in ORT builds with exceptions disabled, where it is compiled with those builds' settings.

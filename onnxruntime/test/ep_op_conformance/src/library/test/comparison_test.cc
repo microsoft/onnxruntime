@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "comparison.h"
+#include "library/comparison.h"
 
 #include <gtest/gtest.h>
 

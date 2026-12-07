@@ -2131,7 +2131,7 @@ if(TARGET onnxruntime_provider_test OR onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_
   else()
     set(EP_OP_CONFORMANCE_BUILD_TESTS OFF)
   endif()
-  add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance" "ep_op_conformance")
+  add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance/src" "ep_op_conformance")
 
   # The library is compiled into onnxruntime_provider_test, so also hold it to ORT's compile settings.
   onnxruntime_configure_target(ep_op_conformance_library)

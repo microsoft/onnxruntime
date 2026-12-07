@@ -32,11 +32,8 @@ def create(output: Path, ort_include: Path) -> None:
         (kit / "docs").mkdir()
         for name in KIT_DOCS:
             shutil.copy2(ROOT / "docs" / name, kit / "docs" / name)
-        shutil.copy2(ROOT / "CMakeLists.txt", kit / "CMakeLists.txt")
-        shutil.copytree(ROOT / "common", kit / "common")
-        shutil.copytree(ROOT / "library", kit / "library")
-        shutil.copytree(ROOT / "runner", kit / "runner")
-        shutil.copytree(ort_include, kit / "runner/ort_include")
+        shutil.copytree(ROOT / "src", kit / "src")
+        shutil.copytree(ort_include, kit / "src/runner/ort_include")
         generate(ROOT / "definitions", kit / "cases")
         for name in ("LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"):
             shutil.copy2(source / name, kit / name)
