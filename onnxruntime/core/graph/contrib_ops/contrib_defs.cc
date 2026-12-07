@@ -1150,38 +1150,50 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "Requires router_weights; legacy softmax routing only accepts the default 0.0.",
               AttributeProto::FLOAT, 0.0f)
         .Attr("activation_type",
-              "Expert activation function: 'swiglu' or 'relu2' (squared ReLU; 'relu_squared' is an alias). "
-              "relu2 requires IQ2_XXS (type 16) gate and down weights and omitted up weights.",
+              "Expert activation function: 'swiglu', 'relu2' ('relu_squared' alias), or 'situ'.",
               AttributeProto::STRING, std::string("swiglu"))
+        .Attr("routing_type",
+              "Expert routing mode: 'softmax' or 'sigmoid'.",
+              AttributeProto::STRING, std::string("softmax"))
+        .Attr("situ_beta",
+              "Gate softcap beta for situ activation.",
+              AttributeProto::FLOAT, 4.0f)
+        .Attr("situ_linear_beta",
+              "Up-branch linear softcap beta for situ activation.",
+              AttributeProto::FLOAT, 25.0f)
         .Attr("gate_type", "Stable packed-format ID of gate_experts_weights. Only contract-listed IDs are supported.",
               AttributeProto::INT)
         .Attr("up_type",
-              "Stable packed-format ID of up_experts_weights; required for swiglu. "
-              "Only contract-listed IDs are supported.",
+              "Stable packed-format ID of up_experts_weights; optional when gate_experts_weights is fused gate_up.",
               AttributeProto::INT, static_cast<int64_t>(-1))
         .Attr("down_type", "Stable packed-format ID of down_experts_weights. Only contract-listed IDs are supported.",
               AttributeProto::INT)
         .Input(0, "input", "Input hidden states [..., hidden_size].", "T")
         .Input(1, "router_probs",
-               "Full selection scores [num_rows, num_experts] when router_weights is supplied. "
-               "Otherwise legacy softmax logits. FP32 routing is independent of the activation dtype.",
+               "Full selection scores [num_rows, num_experts] when router_weights is supplied, "
+               "or router logits for softmax/sigmoid routing.",
                "TR")
-        .Input(2, "gate_experts_weights", "3D packed gate weight blob [num_experts, inter_size, gate_row_bytes].", "T2")
+        .Input(2, "gate_experts_weights",
+               "3D packed gate (or fused [num_experts, 2*inter_size, row_bytes] gate_up) weight blob.", "T2")
         .Input(3, "up_experts_weights",
-               "3D packed up weight blob [num_experts, inter_size, up_row_bytes]; required for swiglu, omit for relu2.",
+               "3D packed up weight blob [num_experts, inter_size, up_row_bytes]; omit for relu2 or fused gate_up.",
                "T2", OpSchema::Optional)
         .Input(4, "down_experts_weights", "3D packed down weight blob [num_experts, hidden_size, down_row_bytes].", "T2")
         .Input(5, "router_weights",
-               "Full unbiased mixing values [num_rows, num_experts], sharing the selection-score dtype. "
-               "Top-k is selected from router_probs, not these values. No softmax is applied in this mode. "
-               "Nonfinite selected mixing values or resulting coefficients poison only their token row; "
-               "unselected mixing values do not contribute.",
+               "Full unbiased mixing values [num_rows, num_experts], sharing the selection-score dtype.",
                "TR", OpSchema::Optional)
+        .Input(6, "gate_up_scales", "Optional per-expert FP32 outer scales [num_experts] for gate/up.",
+               "TS", OpSchema::Optional)
+        .Input(7, "down_scales", "Optional per-expert FP32 outer scales [num_experts] for down.",
+               "TS", OpSchema::Optional)
+        .Input(8, "router_bias", "Optional per-expert FP32 selection bias [num_experts] for sigmoid routing.",
+               "TS", OpSchema::Optional)
         .Output(0, "output", "Output hidden states [..., hidden_size].", "T")
         .TypeConstraint("T", {"tensor(bfloat16)", "tensor(float16)"}, "Activation type.")
         .TypeConstraint("T2", {"tensor(uint8)"}, "Packed byte storage.")
         .TypeConstraint("TR", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Routing type: FP32 or the activation type.")
+        .TypeConstraint("TS", {"tensor(float)"}, "Per-expert FP32 scale/bias type.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           if (hasInputShape(ctx, 0)) {
