@@ -549,8 +549,8 @@ TEST(OrtEpLibrary, LoadUnloadPluginLibraryCxxApi) {
   ort_env->UnregisterExecutionProviderLibrary(registration_name.c_str());
 }
 
-#if defined(_WIN32)
-// The library path in EP metadata is UTF-8, including characters that the active code page cannot represent.
+// The library path in EP metadata is UTF-8 on every platform. On Windows, this includes characters that the active
+// code page cannot represent.
 TEST(OrtEpLibrary, LibraryPathMetadataIsUtf8) {
   const auto& info = Utils::example_ep_info;
   TemporaryDirectory temp_dir{ORT_TSTR("library_path_metadata_utf8_\u4e2d")};
@@ -577,7 +577,6 @@ TEST(OrtEpLibrary, LibraryPathMetadataIsUtf8) {
   const auto expected = library_path.u8string();
   EXPECT_EQ(std::string(metadata_library_path), std::string(expected.begin(), expected.end()));
 }
-#endif
 
 TEST(OrtEpLibrary, UnsupportedMemoryCapacityQueryPreservesOutputs) {
   const std::filesystem::path& library_path = Utils::example_ep_virt_gpu_info.library_path;
