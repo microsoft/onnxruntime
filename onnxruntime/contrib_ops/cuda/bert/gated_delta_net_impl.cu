@@ -511,9 +511,12 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
   // Uniform across the CTA: seq_len depends only on blockIdx.x.
   if (IsRecurrentTailRow(pack, p, b, seq_len)) return;
 
-  const int64_t q_stride = static_cast<int64_t>(p.num_heads_q) * DK;
-  const int64_t k_stride = static_cast<int64_t>(p.num_heads_k) * DK;
-  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * DV;
+  const int64_t out_stride = static_cast<int64_t>(p.num_heads_v) * DV;
+  const int64_t packed_stride =
+      static_cast<int64_t>(p.num_heads_q) * DK + static_cast<int64_t>(p.num_heads_k) * DK + out_stride;
+  const int64_t q_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  const int64_t v_stride = pack.packed_qkv ? packed_stride : out_stride;
   const int64_t st_off = (static_cast<int64_t>(b) * p.num_heads_v + hv) * DV * DK;
 
   const bool needs_decay = pack.decay != nullptr &&
@@ -524,12 +527,13 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
 
   constexpr bool kCheckFp16 =
       std::is_same_v<T, __nv_bfloat16> && kBf16Prec == Bf16Precision::kFp16;
-  // The uint4 global loads need 16-byte aligned base pointers; a valid tensor may start at any
+  // The uint4 global loads need 16-byte aligned base pointers and row strides; a valid tensor may start at any
   // 2-byte offset inside an allocation, so fall back to the scalar loads when it does not.
   constexpr bool kVecIo =
       !kCheckFp16 && sizeof(T) == 2 && (DK % 8) == 0 && (DV % 8) == 0 && (kDVB % 8) == 0;
   const bool vec_in =
-      kVecIo && IsAligned16(pack.key) && IsAligned16(pack.query) && IsAligned16(pack.value);
+      kVecIo && IsAligned16(pack.key) && IsAligned16(pack.query) && IsAligned16(pack.value) &&
+      ((q_stride * sizeof(T)) & 15) == 0;
 
   for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
     const int r = idx / kDVB, c = idx % kDVB;
@@ -650,29 +654,29 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
       if constexpr (kBf16Prec == Bf16Precision::kBf16) {
         __syncthreads();
         RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
-            smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+            smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
             warp_id, lane);
       } else if constexpr (kBf16Prec == Bf16Precision::kFp16) {
         const bool out_of_fp16 = __syncthreads_or(thread_out_of_fp16) != 0;
         if (!out_of_fp16) {
           RunChunkedStep<T, __half, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
-              smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+              smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
               warp_id, lane);
         } else {
           RunChunkedStepExactBf16Fallback<T, DK, DV, BT>(
-              smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+              smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
               warp_id, lane);
         }
       } else {
         __syncthreads();
         RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT>(
-            smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+            smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
             warp_id, lane);
       }
     } else {
       __syncthreads();
       RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
-          smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid,
+          smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
           warp_id, lane);
     }
   }
@@ -878,6 +882,156 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
 }
 
 // ---------------------------------------------------------------------------
+// Staged decode engine for the Qwen3.8 verify window: the QwenS2 geometry of the warp kernel above, at most
+// kStagedMaxTokens tokens of one sequence.
+//
+// One CTA owns a v-head and kWarps * 4 value columns. Its warps first L2-normalize one token's q and k each,
+// with exactly the warp kernel's arithmetic, into shared memory together with the token's decay and beta. The
+// token loop then reads only shared memory and registers. Eight lanes carry a value column (ColumnDot8Lanes), so
+// a warp completes the dot products of its four columns with three shuffle levels instead of five per column.
+// The rows of a column are summed in a different order than in the warp kernel, so the results can differ from it
+// in the last bits. GatedDeltaNetMixer runs this arithmetic.
+//
+// When pack.active_rows holds a count below the window, the later tokens are not run: their outputs are zero,
+// their transitions are not captured and final_state is the state after the active tokens. GenAI commits a
+// window that is shorter than all of its rows by replaying captured transitions, and it never accepts a token
+// past the active rows, so neither the skipped outputs nor final_state is read in that case.
+// ---------------------------------------------------------------------------
+constexpr int kStagedMaxTokens = 8;
+constexpr int kStagedLanesPerColumn = 8;
+constexpr int kStagedColumnsPerWarp = 32 / kStagedLanesPerColumn;
+
+template <typename T, int kWarps, bool InputTypeGates>
+__global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKernel(VariantPack<T> pack,
+                                                                                   KernelParams p) {
+  constexpr int DK = 128;
+  constexpr int kDV = 128;
+  constexpr int kRegs = DK / 32;
+  static_assert(kStagedMaxTokens <= kStagedLanesPerColumn, "the lanes of a column hold the value of every token");
+  p.num_heads_q = p.num_heads_k = 16;
+  p.num_heads_v = 48;
+  p.decay_per_key_dim_flag = 0;
+  __shared__ __align__(16) float s_q[kStagedMaxTokens][DK];
+  __shared__ __align__(16) float s_k[kStagedMaxTokens][DK];
+  __shared__ float s_decay[kStagedMaxTokens];
+  __shared__ float s_beta[kStagedMaxTokens];
+
+  const int lane = threadIdx.x;
+  const int warp = threadIdx.y;
+  const int b = blockIdx.x;
+  const int hv = blockIdx.y;
+  const int hq = hv * p.num_heads_q / p.num_heads_v;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+  const int j = lane % kStagedLanesPerColumn;
+  const int col = (blockIdx.z * kWarps + warp) * kStagedColumnsPerWarp + lane / kStagedLanesPerColumn;
+  const int seq_len = static_cast<int>(p.uniform_len);
+  const int64_t tok_base = static_cast<int64_t>(b) * seq_len;
+  int run_len = seq_len;
+  if (pack.active_rows != nullptr && b == 0) {
+    const int64_t active = *pack.active_rows;
+    if (active > 0 && active < seq_len) run_len = static_cast<int>(active);
+  }
+  const int capture_count = min(CaptureCount(pack, p, b, seq_len), run_len);
+
+  const int64_t packed_stride = (static_cast<int64_t>(p.num_heads_q) + p.num_heads_k) * DK +
+                                static_cast<int64_t>(p.num_heads_v) * kDV;
+  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * kDV;
+  const int64_t st_off = (static_cast<int64_t>(b) * p.num_heads_v + hv) * kDV * DK + static_cast<int64_t>(col) * DK;
+
+  float4 st[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    st[i] = pack.initial_state != nullptr
+                ? *reinterpret_cast<const float4*>(pack.initial_state + st_off + 32 * i + 4 * j)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  // Lane j of a column holds token j's value of the column.
+  const float v_lane =
+      j < run_len ? static_cast<float>(pack.value[(tok_base + j) * packed_stride + hv * kDV + col]) : 0.0f;
+
+  for (int t = warp; t < run_len; t += kWarps) {
+    const int64_t tok = tok_base + t;
+    const int64_t gi = tok * p.num_heads_v + hv;
+    float kv[kRegs], qv[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      const int k = lane + i * 32;
+      kv[i] = static_cast<float>(pack.key[tok * packed_stride + hk * DK + k]);
+      qv[i] = static_cast<float>(pack.query[tok * packed_stride + hq * DK + k]);
+    }
+    float nq = 0.0f, nk = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      nq += qv[i] * qv[i];
+      nk += kv[i] * kv[i];
+    }
+    const float rq = rsqrtf(WarpReduceK<DK>(nq) + 1e-12f);
+    const float rk = rsqrtf(WarpReduceK<DK>(nk) + 1e-12f);
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      s_q[t][lane + i * 32] = qv[i] * rq;
+      s_k[t][lane + i * 32] = kv[i] * rk;
+    }
+    if (lane == 0) {
+      s_decay[t] = __expf(EffectiveDecay(LoadGate<T>(pack.decay, gi, InputTypeGates), pack.a_log, pack.dt_bias, hv,
+                                         GateActivation::kSoftplusDecay, p.gate_lower_bound));
+      s_beta[t] = EffectiveBeta(LoadGate<T>(pack.beta, gi, InputTypeGates), BetaActivation::kSigmoid);
+    }
+  }
+  __syncthreads();
+
+  const int column_lane0 = lane & ~(kStagedLanesPerColumn - 1);
+  for (int t = 0; t < run_len; ++t) {
+    float4 kk[4], qq[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      kk[i] = *reinterpret_cast<const float4*>(&s_k[t][32 * i + 4 * j]);
+      qq[i] = *reinterpret_cast<const float4*>(&s_q[t][32 * i + 4 * j]);
+    }
+    const float decay_scalar = s_decay[t];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      st[i].x *= decay_scalar;
+      st[i].y *= decay_scalar;
+      st[i].z *= decay_scalar;
+      st[i].w *= decay_scalar;
+    }
+    const float retrieved = ColumnDot8Lanes(st, kk);
+    const float delta = s_beta[t] * (__shfl_sync(0xffffffffu, v_lane, column_lane0 + t) - retrieved);
+
+    if (t < capture_count) {
+      float* update_decay = StateUpdateDecay(pack, p, b, t, hv, DK, kDV);
+      if (blockIdx.z == 0 && warp == 0 && lane == 0 && update_decay != nullptr) *update_decay = decay_scalar;
+      float* update_key = StateUpdateKey(pack, p, b, t, hk, DK, kDV);
+      if (blockIdx.z == 0 && warp == 0 && hv == hk * p.num_heads_v / p.num_heads_k && update_key != nullptr) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) update_key[lane + i * 32] = s_k[t][lane + i * 32];
+      }
+      float* update_delta = StateUpdateDelta(pack, p, b, t, hv, DK, kDV);
+      if (j == 0 && update_delta != nullptr) update_delta[col] = delta;
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      st[i].x = fmaf(kk[i].x, delta, st[i].x);
+      st[i].y = fmaf(kk[i].y, delta, st[i].y);
+      st[i].z = fmaf(kk[i].z, delta, st[i].z);
+      st[i].w = fmaf(kk[i].w, delta, st[i].w);
+    }
+    const float out = ColumnDot8Lanes(st, qq);
+    if (j == 0) pack.output[(tok_base + t) * v_stride + hv * kDV + col] = static_cast<T>(p.scale * out);
+  }
+  if (j == 0) {
+    for (int t = run_len; t < seq_len; ++t) pack.output[(tok_base + t) * v_stride + hv * kDV + col] = static_cast<T>(0.0f);
+  }
+
+  if (pack.final_state != nullptr) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = st[i];
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Generic recurrent engine: any head geometry the warp kernel cannot take.
 // One CTA per (sequence, v-head); the [DK x DV] state lives in shared memory.
 // ---------------------------------------------------------------------------
@@ -1059,17 +1213,33 @@ void LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
       if constexpr (PackedQkv) {
         static const int specialize = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_S2_SPECIALIZE", 1);
         ORT_ENFORCE(specialize == 0 || specialize == 1, "ORT_GDN_S2_SPECIALIZE must be 0 or 1.");
-        if (specialize && desc.batch == 1 && p.total_tokens == p.uniform_len &&
-            p.total_tokens >= 1 && p.total_tokens <= 8 &&
+        if (specialize && desc.batch >= 1 && p.uniform_len >= 1 && p.uniform_len <= 8 &&
+            p.total_tokens == static_cast<int64_t>(desc.batch) * p.uniform_len &&
+            (desc.batch == 1 || pack.active_rows == nullptr) &&
             p.num_heads_q == 16 && p.num_heads_k == 16 && p.num_heads_v == 48 &&
             desc.head_size_v == 128 && pack.cu_seqlens == nullptr &&
             p.gate_activation == GateActivation::kSoftplusDecay &&
             p.beta_activation == BetaActivation::kSigmoid && p.update_rule == UpdateRule::kGatedDelta &&
             p.qk_l2_norm && p.decay_per_key_dim_flag == 0 &&
             !p.state_update_tail_pass && !p.short_row_tail_pass) {
-          GatedDeltaNetDecodeWarpKernel<T, 128, Warps, InputTypeGates, PackedQkv, true>
-              <<<grid, block, 0, stream>>>(pack, p, desc.head_size_v);
-          break;
+          static const int staged = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_STAGED", 1);
+          // The staged kernel moves the state with 16-byte accesses.
+          const bool state_aligned = reinterpret_cast<uintptr_t>(pack.initial_state) % 16 == 0 &&
+                                     reinterpret_cast<uintptr_t>(pack.final_state) % 16 == 0;
+          if (staged != 0 && state_aligned) {
+            constexpr int kStagedWarps = 4;
+            static_assert(kStagedMaxTokens >= 8, "the staged kernel must hold every token of the window");
+            const dim3 staged_grid(desc.batch, desc.num_heads_v,
+                                   desc.head_size_v / (kStagedWarps * kStagedColumnsPerWarp));
+            GatedDeltaNetDecodeQwenStagedKernel<T, kStagedWarps, InputTypeGates>
+                <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+            break;
+          }
+          if (desc.batch == 1) {
+            GatedDeltaNetDecodeWarpKernel<T, 128, Warps, InputTypeGates, PackedQkv, true>
+                <<<grid, block, 0, stream>>>(pack, p, desc.head_size_v);
+            break;
+          }
         }
       }
       GatedDeltaNetDecodeWarpKernel<T, 128, Warps, InputTypeGates, PackedQkv>

@@ -94,6 +94,11 @@ __global__ void CausalConvProjectionKernel(
     int kernel_size, int dilation, int input_width, int channel_offset,
     int state_length, CausalConvLayout state_layout, bool apply_silu,
     T* state_update = nullptr, int state_update_capacity = 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // The small-M MatMul after the decode convolution (alpha/beta gates) is launched with programmatic dependent launch
+  // and loads its constant weight before it waits for this kernel, so let it start now.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   if constexpr (S2) {
     kernel_size = state_length = 4;
     dilation = 1;

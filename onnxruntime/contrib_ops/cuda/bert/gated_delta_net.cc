@@ -13,6 +13,7 @@
 #include "contrib_ops/cuda/cuda_session_options.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/platform/env_var_utils.h"
 
 namespace onnxruntime {
@@ -424,7 +425,9 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const size_t value_row_bytes = static_cast<size_t>(num_heads_v) * head_size_v * sizeof(T);
   const bool direct_packed_decode = is_packed_qkv && plan.engine == gdn::Engine::kRecurrent &&
                                     plan.warp_specialized && total_tokens <= 8LL * batch;
-  const size_t unpacked_qkv_bytes = is_packed_qkv && !direct_packed_decode
+  const bool direct_packed_qkv =
+      direct_packed_decode || (is_packed_qkv && plan.engine == gdn::Engine::kChunked);
+  const size_t unpacked_qkv_bytes = is_packed_qkv && !direct_packed_qkv
                                         ? static_cast<size_t>(total_tokens) *
                                               (query_row_bytes + key_row_bytes + value_row_bytes)
                                         : 0;
@@ -438,7 +441,7 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const CudaT* query_data = reinterpret_cast<const CudaT*>(query->Data<T>());
   const CudaT* key_data = key != nullptr ? reinterpret_cast<const CudaT*>(key->Data<T>()) : nullptr;
   const CudaT* value_data = value != nullptr ? reinterpret_cast<const CudaT*>(value->Data<T>()) : nullptr;
-  if (direct_packed_decode) {
+  if (direct_packed_qkv) {
     key_data = query_data + query_row_bytes / sizeof(T);
     value_data = key_data + key_row_bytes / sizeof(T);
   } else if (is_packed_qkv) {
@@ -466,7 +469,7 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   pack.query = query_data;
   pack.key = key_data;
   pack.value = value_data;
-  pack.packed_qkv = direct_packed_decode;
+  pack.packed_qkv = direct_packed_qkv;
   pack.cu_seqlens = cu_seqlens != nullptr ? cu_seqlens->Data<int32_t>() : nullptr;
   pack.capture_count = desc.state_update_active ? capture_count->Data<int32_t>() : nullptr;
   pack.decay = decay != nullptr ? decay->DataRaw() : nullptr;
@@ -479,6 +482,12 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   pack.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
   pack.final_state = final_state != nullptr ? final_state->MutableData<float>() : nullptr;
   pack.state_update = state_update != nullptr ? state_update->MutableData<float>() : nullptr;
+  // A batch-1 verify window only needs the rows the MoE offload computes (see VariantPack::active_rows and
+  // core/providers/cuda/decode_active_rows.h).
+  static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_ACTIVE_ROWS", 1) != 0;
+  if (use_active_rows && direct_packed_decode && batch == 1 && total_tokens >= 2) {
+    pack.active_rows = onnxruntime::cuda::CapturedDecodeActiveRows(Stream(context));
+  }
 
   // Only the inactive case is cleared. While capture is active the kernels write just the
   // captured prefix, and the schema declares the remaining entries unspecified.
