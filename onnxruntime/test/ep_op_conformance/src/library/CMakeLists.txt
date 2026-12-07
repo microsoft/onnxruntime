@@ -34,6 +34,7 @@ if(EP_OP_CONFORMANCE_BUILD_TESTS)
     test/comparison_test.cc
     test/ep_case_runner_test.cc
     test/profile_test.cc
+    test/status_test.cc
     test/tensor_proto_test.cc)
   ep_op_conformance_configure(ep_op_conformance_unit_tests)
   target_link_libraries(ep_op_conformance_unit_tests PRIVATE ep_op_conformance_library GTest::gtest_main)

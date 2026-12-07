@@ -9,12 +9,16 @@
 #pragma once
 
 #include <concepts>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
 
 namespace ort_ep_op_conformance {
+
+// TODO: Consider replacing Status and Result with C++23's std::expected once ORT requires C++23.
 
 // Success, or an error with a message.
 class Status {
@@ -52,10 +56,25 @@ class Result {
 
   bool ok() const { return value_.has_value(); }
   const Status& status() const { return status_; }
-  T& value() { return *value_; }
-  const T& value() const { return *value_; }
+
+  // Aborts if there is no value, which is a programming error.
+  T& value() {
+    CheckHasValue();
+    return *value_;
+  }
+  const T& value() const {
+    CheckHasValue();
+    return *value_;
+  }
 
  private:
+  void CheckHasValue() const {
+    if (!value_) {
+      std::fprintf(stderr, "Result::value() called on an error: %s\n", status_.message().c_str());
+      std::abort();
+    }
+  }
+
   Status status_;
   std::optional<T> value_;
 };
