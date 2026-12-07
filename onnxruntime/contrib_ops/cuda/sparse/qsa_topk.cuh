@@ -35,12 +35,18 @@ __device__ __forceinline__ void SortChunk(const uint64_t* input, uint64_t* outpu
 }
 
 __global__ void QsaCompactTileTopKKernel(const uint64_t* input_keys, uint64_t* output_keys,
-                                         int input_stride, int output_stride) {
+                                         int input_stride, int output_stride,
+                                         const int64_t* active_rows = nullptr) {
   __shared__ union {
     ChunkSort<1>::TempStorage s1;
     ChunkSort<2>::TempStorage s2;
     ChunkSort<4>::TempStorage s4;
   } temp;
+  // Rows past the active count of a batch-1 verify window (one row per token) are not selected.
+  if (active_rows != nullptr) {
+    const int64_t active = *active_rows;
+    if (active > 0 && active < static_cast<int64_t>(gridDim.y) && static_cast<int64_t>(blockIdx.y) >= active) return;
+  }
   const int chunk_start = static_cast<int>(blockIdx.x) * kChunkSize;
   const uint64_t* input = input_keys + static_cast<int64_t>(blockIdx.y) * input_stride + chunk_start;
   uint64_t* output = output_keys + static_cast<int64_t>(blockIdx.y) * output_stride + blockIdx.x * kTopK;
