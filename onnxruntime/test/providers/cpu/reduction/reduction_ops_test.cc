@@ -6717,6 +6717,40 @@ TEST(ReductionOpTest, ReduceLogSumExp_NoopWithEmptyAxes_3D_Identity) {
   test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
 }
 
+template <typename T>
+static void TestReduceLogSumExpNoopSpecialValues(bool explicit_empty_axes) {
+  constexpr T inf = std::numeric_limits<T>::infinity();
+  constexpr T nan = std::numeric_limits<T>::quiet_NaN();
+  constexpr T max = std::numeric_limits<T>::max();
+
+  OpTester test("ReduceLogSumExp", 18);
+  test.AddInput<T>("data", {2, 4}, {-T{0}, T{0}, -inf, inf, nan, max, -max, T{-3}});
+  if (explicit_empty_axes) {
+    test.AddInput<int64_t>("axes", {0}, {}, true);
+  }
+  test.AddAttribute<int64_t>("noop_with_empty_axes", 1);
+  test.AddAttribute<int64_t>("keepdims", explicit_empty_axes ? 1 : 0);
+  test.AddOutput<T>("reduced", {2, 4}, {T{0}, T{0}, -inf, inf, nan, max, -max, T{-3}});
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+
+  const auto fetches = test.GetFetches();
+  ASSERT_EQ(fetches.size(), 1u);
+  const auto output = fetches[0].Get<Tensor>().DataAsSpan<T>();
+  ASSERT_EQ(output.size(), 8u);
+  EXPECT_FALSE(std::signbit(output[0]));
+  EXPECT_FALSE(std::signbit(output[1]));
+  EXPECT_EQ(output[5], max);
+  EXPECT_EQ(output[6], -max);
+}
+
+TEST(ReductionOpTest, ReduceLogSumExp_NoopWithEmptyAxes_SpecialValues) {
+  TestReduceLogSumExpNoopSpecialValues<float>(true);
+}
+
+TEST(ReductionOpTest, ReduceLogSumExp_NoopWithOmittedAxes_SpecialValues_Double) {
+  TestReduceLogSumExpNoopSpecialValues<double>(false);
+}
+
 // Edge case: all -inf input should produce -inf (log(sum(exp(-inf))) = log(0) = -inf)
 TEST(ReductionOpTest, ReduceLogSumExp_AllNegInf) {
   OpTester test("ReduceLogSumExp", 18);
