@@ -242,8 +242,8 @@ characters replaced by `_`. The EP label is the EP name, or `CUDANHWCExecutionPr
 TensorRT EP runs. A build without generated cases reports a single skipped test; a build that generated them fails
 if they are missing at run time. An EP whose factory returns no provider in the current environment is skipped.
 
-Exclusions for built-in EPs live in [built-in profiles](docs/TEST_CONTRACTS.md#built-in-profiles) under
-`onnxruntime/test/testdata/ep_op_conformance/profiles`. Plugin EPs are tested with the standalone runner and
+Exclusions for built-in EPs live in [built-in profiles](docs/TEST_CONTRACTS.md#built-in-profiles) in
+[`profiles/`](profiles/README.md). Plugin EPs are tested with the standalone runner and
 [plugin profiles](KIT_README.md#configure-your-plugin).
 
 The runner and the adapter share the EP op conformance library under `src/library/`, in namespace

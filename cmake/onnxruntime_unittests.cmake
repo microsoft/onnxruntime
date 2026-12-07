@@ -1704,20 +1704,28 @@ block()
       set(ep_op_conformance_output_dir ${CMAKE_CURRENT_BINARY_DIR})
     endif()
     set(ep_op_conformance_cases_dir ${ep_op_conformance_output_dir}/testdata/ep_op_conformance/cases)
+    # Built-in profiles are kept outside testdata/, whose copy merges, so that this copy can replace them: an edited
+    # or deleted profile must not leave stale skips in effect.
+    set(ep_op_conformance_profiles_dir ${ep_op_conformance_output_dir}/testdata/ep_op_conformance/profiles)
     set(ep_op_conformance_cases_stamp ${ep_op_conformance_output_dir}/ep_op_conformance_cases.stamp)
     set(ep_op_conformance_generator ${ep_op_conformance_dir}/tools/create_cases_from_json.py)
     file(GLOB ep_op_conformance_definitions CONFIGURE_DEPENDS ${ep_op_conformance_dir}/definitions/*.json)
-    # Rewritten only when the set of definition files changes, so that removing one also regenerates the cases.
-    set(ep_op_conformance_definition_list ${CMAKE_CURRENT_BINARY_DIR}/ep_op_conformance_definitions.txt)
-    file(CONFIGURE OUTPUT ${ep_op_conformance_definition_list} CONTENT "${ep_op_conformance_definitions}\n")
+    file(GLOB ep_op_conformance_profiles CONFIGURE_DEPENDS ${ep_op_conformance_dir}/profiles/*)
+    # Rewritten only when the set of definition or profile files changes, so that removing one also updates the
+    # output.
+    set(ep_op_conformance_input_list ${CMAKE_CURRENT_BINARY_DIR}/ep_op_conformance_inputs.txt)
+    file(CONFIGURE OUTPUT ${ep_op_conformance_input_list}
+         CONTENT "${ep_op_conformance_definitions}\n${ep_op_conformance_profiles}\n")
     add_custom_command(
       OUTPUT ${ep_op_conformance_cases_stamp}
-      COMMAND ${CMAKE_COMMAND} -E rm -rf ${ep_op_conformance_cases_dir}
+      COMMAND ${CMAKE_COMMAND} -E rm -rf ${ep_op_conformance_cases_dir} ${ep_op_conformance_profiles_dir}
       COMMAND ${Python_EXECUTABLE} ${ep_op_conformance_generator}
               --definitions ${ep_op_conformance_dir}/definitions --output ${ep_op_conformance_cases_dir}
+      COMMAND ${CMAKE_COMMAND} -E copy_directory ${ep_op_conformance_dir}/profiles ${ep_op_conformance_profiles_dir}
       COMMAND ${CMAKE_COMMAND} -E touch ${ep_op_conformance_cases_stamp}
-      DEPENDS ${ep_op_conformance_generator} ${ep_op_conformance_definitions} ${ep_op_conformance_definition_list}
-      COMMENT "Generating EP op conformance test cases"
+      DEPENDS ${ep_op_conformance_generator} ${ep_op_conformance_definitions} ${ep_op_conformance_profiles}
+              ${ep_op_conformance_input_list}
+      COMMENT "Generating EP op conformance test cases and copying built-in profiles"
       VERBATIM)
     add_custom_target(onnxruntime_ep_op_conformance_test_cases DEPENDS ${ep_op_conformance_cases_stamp})
     set_target_properties(onnxruntime_ep_op_conformance_test_cases PROPERTIES FOLDER "ONNXRuntimeTest")
@@ -1733,14 +1741,18 @@ block()
         LINK_DEPENDS ${ep_op_conformance_cases_stamp})
     endif()
     if (IOS)
-      # Replace rather than merge, so cases removed from the corpus don't remain in the app.
+      # Replace rather than merge, so cases and profiles removed from the source don't remain in the app.
       add_custom_command(
         TARGET ${onnxruntime_provider_test_target} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E rm -rf
         $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases
+        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/profiles
         COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${ep_op_conformance_cases_dir}
-        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases)
+        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${ep_op_conformance_profiles_dir}
+        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/profiles)
     endif()
   endif()
 

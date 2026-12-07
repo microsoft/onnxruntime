@@ -125,11 +125,12 @@ selected case is skipped executes nothing and is unsuccessful.
 ### Built-in profiles
 
 The `onnxruntime_provider_test` adapter reads exclusions for a built-in EP from
-`onnxruntime/test/testdata/ep_op_conformance/profiles/<EP label>.json`, delivered with the rest of the test data. A
-missing file means no exclusions. A built-in profile contains only `schema_version` (`1`), `kind` (`builtin`),
-`ep_name` (the EP's canonical name), and `skips`, under the same skip rules, except that a skip naming no case is an
-error: built-in profiles change together with the cases, and the adapter always runs every generated case. A built-in
-profile may skip every case; the adapter then reports each of them as a skipped test.
+`onnxruntime/test/ep_op_conformance/profiles/<EP label>.json` in the ORT repository, which the build copies, together
+with the generated cases, to the test data next to the test binary. A missing file means no exclusions. A built-in
+profile contains only `schema_version` (`1`), `kind` (`builtin`), `ep_name` (the EP's canonical name), and `skips`,
+under the same skip rules, except that a skip naming no case is an error: built-in profiles change together with the
+cases, and the adapter always runs every generated case. A built-in profile may skip every case; the adapter then
+reports each of them as a skipped test.
 
 ```json
 {

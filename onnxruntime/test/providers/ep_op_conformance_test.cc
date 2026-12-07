@@ -43,8 +43,8 @@ constexpr bool kCasesGenerated = true;
 constexpr bool kCasesGenerated = false;
 #endif
 
-// Relative to the working directory, like other test data. Cases are generated at build time; skip profiles are
-// checked in under onnxruntime/test/testdata/ep_op_conformance/profiles.
+// Relative to the working directory, like other test data. The build generates the cases there and copies the
+// built-in profiles from onnxruntime/test/ep_op_conformance/profiles.
 fs::path CasesDirectory() { return fs::path("testdata") / "ep_op_conformance" / "cases"; }
 fs::path ProfilesDirectory() { return fs::path("testdata") / "ep_op_conformance" / "profiles"; }
 

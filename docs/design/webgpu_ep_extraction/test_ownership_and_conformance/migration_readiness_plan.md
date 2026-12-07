@@ -135,7 +135,8 @@ testing it with exceptions disabled is left to the no-exception lanes in R4.
 Done. Generation is opt-in through `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` (default `OFF`), which fails
 configuration if Python lacks onnx or numpy and regenerates the cases at build time into the test binary's
 `testdata/ep_op_conformance/cases`. Without generated cases the adapter reports one skipped test; with the option on,
-missing cases fail. Built-in skip profiles live under `onnxruntime/test/testdata/ep_op_conformance/profiles`. On
+missing cases fail. Built-in skip profiles live under `onnxruntime/test/ep_op_conformance/profiles`, which the build
+copies, replacing any earlier copy, next to the generated cases. On
 Windows x64 Release CPU, the adapter and the runner both pass all eight cases.
 
 ### R3: Lane enablement
@@ -143,15 +144,11 @@ Windows x64 Release CPU, the adapter and the runner both pass all eight cases.
 Enable blocking execution lane by lane, in waves so that one EP's failures do not stall others. Built-in lanes need
 only the generated cases and skip lists, since they already run `onnxruntime_provider_test`: install onnx and numpy
 before configuring, set `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`, and, in lanes that build and test in
-separate jobs, carry `testdata/ep_op_conformance/cases` to the test job. Plugin lanes add a runner step with a plugin
+separate jobs, carry `testdata/ep_op_conformance` (the cases and built-in profiles) to the test job. Plugin lanes add a runner step with a plugin
 profile; they also build the shared ORT runtime that the runner loads, and set
 `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
 ([windows_webgpu.yml](../../../../.github/workflows/windows_webgpu.yml)) is the first, with the profile
 [`plugin-ep-webgpu/test/ep_op_conformance_profile.json`](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
-
-Built-in profiles currently reach the test binary through ORT's general test-data copy, which merges rather than
-replaces. Before adding the first built-in profile, make the profiles directory a replaced copy that the provider test
-depends on, so that an edited or deleted profile cannot leave stale skips in effect.
 
 `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` is OFF by default, because it makes Python with onnx and numpy a
 configuration requirement, and lanes enable it explicitly. Deleting migrated C++ tests requires the cases in every lane
