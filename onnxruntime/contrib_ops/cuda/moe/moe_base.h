@@ -59,11 +59,24 @@ class MoEBase {
       activation_type_ = ActivationType::Swiglu;
     } else if (activation_type_str == "geglu") {
       activation_type_ = ActivationType::Geglu;
+    } else if (activation_type_str == "situ") {
+      activation_type_ = ActivationType::Swiglu;
+      is_situ_ = true;
     } else if (activation_type_str == "identity") {
       activation_type_ = ActivationType::Identity;
     } else {
       ORT_THROW("Unsupported MoE activation type: ", activation_type_str);
     }
+
+    const std::string routing_type_str = op_kernel_info.GetAttrOrDefault<std::string>("routing_type", "softmax");
+    if (routing_type_str == "softmax") {
+      routing_type_ = 0;
+    } else if (routing_type_str == "sigmoid") {
+      routing_type_ = 1;
+    } else {
+      ORT_THROW("Unsupported MoE routing_type: ", routing_type_str);
+    }
+    routed_scaling_factor_ = op_kernel_info.GetAttrOrDefault<float>("routed_scaling_factor", 1.0f);
 
     normalize_routing_weights_ = op_kernel_info.GetAttrOrDefault<int64_t>("normalize_routing_weights", 0) == 1;
 
@@ -78,6 +91,14 @@ class MoEBase {
     // Default beta=0.0f gives standard multiplication without offset
     activation_alpha_ = op_kernel_info.GetAttrOrDefault<float>("activation_alpha", 1.0f);
     activation_beta_ = op_kernel_info.GetAttrOrDefault<float>("activation_beta", 0.0f);
+    if (is_situ_) {
+      ORT_ENFORCE(std::isfinite(activation_alpha_) && activation_alpha_ > 0.0f &&
+                      std::isfinite(activation_beta_) && activation_beta_ >= 0.0f,
+                  "MoE situ activation requires finite activation_alpha > 0 and activation_beta >= 0.");
+    }
+    ORT_ENFORCE(std::isfinite(routed_scaling_factor_), "MoE routed_scaling_factor must be finite.");
+    ORT_ENFORCE(routing_type_ == 1 || routed_scaling_factor_ == 1.0f,
+                "MoE softmax routing only supports routed_scaling_factor=1.0.");
 
     // SwiGLU fusion mode: 0=not fused (fc1+fc3 separate), 1=fused interleaved, 2=fused chunked
     swiglu_fusion_ = static_cast<int>(op_kernel_info.GetAttrOrDefault<int64_t>("swiglu_fusion", 0));
@@ -114,6 +135,9 @@ class MoEBase {
   int swiglu_fusion_;   // 0: not fused, 1: fused interleaved, 2: fused chunked
   float swiglu_limit_;  // Clamp limit for SwiGLU
   bool swiglu_limit_after_activation_;
+  bool is_situ_ = false;
+  int routing_type_ = 0;
+  float routed_scaling_factor_ = 1.0f;
   int64_t block_size_;
   int sm_;
 #if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)

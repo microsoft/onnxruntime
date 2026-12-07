@@ -15,7 +15,14 @@
 #include <cfloat>
 #include <type_traits>
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4310 4459)
+#endif
 #include "contrib_ops/cuda/llm/moe_gemm/moe_kernels.h"
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 #include "core/common/narrow.h"
 #include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cu_inc/cub.cuh"
@@ -170,23 +177,49 @@ __global__ void QMoEOffloadClassifyKernel(
     bool skip_zero_cold, volatile uint64_t* doorbell_done_host,
     QMoEOffloadTelemetry* telemetry,
     float* topk_scales_for_cold_prune, float min_cold_expert_weight,
-    int top_k_for_cold_prune, const float* topk_scales_for_telemetry) {
+    int top_k_for_cold_prune, const float* topk_scales_for_telemetry,
+    const int* peer_expert_slot, volatile uint64_t* peer_doorbell_req_host,
+    int num_peers, const int64_t* d_active_rows) {
   const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  const int eff_k = (top_k_for_cold_prune > 0) ? top_k_for_cold_prune
+                                               : ((k_for_source_rows > 0) ? k_for_source_rows : 10);
+  const int total_tile_rows = (tile_rows > 0) ? tile_rows : ((eff_k > 0) ? (route_count / eff_k) : 0);
+  int eff_tile_rows = total_tile_rows;
+  if (d_active_rows != nullptr && total_tile_rows > 0) {
+    const int64_t raw_cap = *d_active_rows;
+    if (raw_cap > 0 && raw_cap < total_tile_rows) {
+      eff_tile_rows = static_cast<int>(raw_cap);
+    }
+  }
+  const int active_route_count = (total_tile_rows > 0 && eff_tile_rows < total_tile_rows && eff_k > 0)
+                                     ? min(route_count, eff_tile_rows * eff_k)
+                                     : route_count;
   int exp = 0;
   int slot = -1;
+  int peer_slot = -1;
   bool skipped_tail = false;
   if (row < row_count) {
     if (unit_scales != nullptr) unit_scales[row] = 1.0f;
     if (identity_permutation != nullptr) identity_permutation[row] = row;
     const int route = row < route_count ? row : 0;
-    exp = topk_indices[route];
-    skipped_tail = (exp == -2);
+    if (row < route_count && row >= active_route_count) {
+      if (topk_scales_for_cold_prune != nullptr) {
+        topk_scales_for_cold_prune[route] = 0.0f;
+      }
+      topk_indices[route] = -2;
+      exp = -2;
+      skipped_tail = true;
+    } else {
+      exp = topk_indices[route];
+      skipped_tail = (exp == -2);
+    }
     const bool valid_expert = !skipped_tail && static_cast<unsigned int>(exp) < static_cast<unsigned int>(num_experts);
     slot = (row < route_count && valid_expert) ? expert_slot[exp] : -1;
-    const int eff_k = (top_k_for_cold_prune > 0) ? top_k_for_cold_prune
-                                                 : ((k_for_source_rows > 0) ? k_for_source_rows : 10);
+    peer_slot = (row < route_count && slot < 0 && peer_expert_slot != nullptr && valid_expert)
+                    ? peer_expert_slot[exp]
+                    : -1;
     const int rank_in_tok = (eff_k > 1) ? (route % eff_k) : 0;
-    if (!skipped_tail && row < route_count && slot < 0 && min_cold_expert_weight > 0.0f &&
+    if (!skipped_tail && row < route_count && slot < 0 && peer_slot < 0 && min_cold_expert_weight > 0.0f &&
         topk_scales_for_cold_prune != nullptr && rank_in_tok > 0 &&
         topk_scales_for_cold_prune[route] < min_cold_expert_weight) {
       topk_scales_for_cold_prune[route] = 0.0f;
@@ -198,36 +231,54 @@ __global__ void QMoEOffloadClassifyKernel(
     hit_compact[row] = slot < 0 ? dummy_slot : slot;
     if (row < route_count) {
       hit_flag[row] = (slot >= 0) || skipped_tail;
-      if (telemetry != nullptr && row < 256) {
+      if (telemetry != nullptr && row < active_route_count && row < 256) {
         telemetry->last_indices[row] = exp;
         telemetry->last_weights[row] = (topk_scales_for_telemetry != nullptr) ? topk_scales_for_telemetry[row] : 0.0f;
       }
     }
   }
   const bool has_doorbell = (doorbell_seq_dev != nullptr && doorbell_req_host != nullptr && gridDim.x == 1);
-  const int is_cold = (row < route_count) ? (slot < 0 && !skipped_tail) : 0;
+  const int eff_peers = (peer_doorbell_req_host != nullptr) ? ((num_peers > 0) ? num_peers : 1) : 0;
+  const bool has_peer = has_doorbell && (eff_peers > 0);
+  const int is_peer = (row < route_count) ? (slot < 0 && peer_slot >= 0 && !skipped_tail) : 0;
+  const int is_cold = (row < route_count) ? (slot < 0 && peer_slot < 0 && !skipped_tail) : 0;
+  const int peer_count = has_peer ? __syncthreads_count(is_peer) : 0;
   const int cold_count = has_doorbell ? __syncthreads_count(is_cold) : 0;
   const bool zero_cold_bypass = has_doorbell && skip_zero_cold && cold_count == 0 && doorbell_done_host != nullptr;
-  if (!zero_cold_bypass) {
+  // Peers classify routes from `host_indices_out`, so refresh it whenever they are signaled, even on a zero-work step.
+  if (!zero_cold_bypass || has_peer) {
     if (row < route_count && host_indices_out != nullptr) {
       host_indices_out[row] = exp;
     }
-    if (input_dev != nullptr && host_input_out != nullptr && (!has_doorbell || cold_count > 0)) {
-      for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < input_vec4_count; i += gridDim.x * blockDim.x) {
+    if (input_dev != nullptr && host_input_out != nullptr && (!has_doorbell || cold_count > 0 || peer_count > 0)) {
+      const int eff_input_vec4_count =
+          (total_tile_rows > 0 && eff_tile_rows < total_tile_rows)
+              ? ((input_vec4_count / total_tile_rows) * eff_tile_rows)
+              : input_vec4_count;
+      for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < eff_input_vec4_count; i += gridDim.x * blockDim.x) {
         host_input_out[i] = input_dev[i];
       }
     }
   }
   if (has_doorbell) {
     if (zero_cold_bypass) {
+      if (has_peer) {
+        __threadfence_system();
+        __syncthreads();
+      }
       if (threadIdx.x == 0) {
         const uint64_t next_seq = *doorbell_seq_dev + 1;
         *doorbell_seq_dev = next_seq;
         if (telemetry != nullptr) {
           ++telemetry->layer_calls;
-          telemetry->last_route_count = route_count;
+          telemetry->last_route_count = active_route_count;
           telemetry->last_cold_count = 0;
           ++telemetry->zero_cold_short_circuits;
+        }
+        if (has_peer) {
+          for (int p = 0; p < eff_peers; ++p) {
+            peer_doorbell_req_host[p] = next_seq;
+          }
         }
         *doorbell_done_host = next_seq;
         // Single system fence orders done before request with zero preceding 4 KB PCIe payload writes.
@@ -247,8 +298,13 @@ __global__ void QMoEOffloadClassifyKernel(
         if (telemetry != nullptr) {
           ++telemetry->layer_calls;
           telemetry->cold_routes += cold_count;
-          telemetry->last_route_count = route_count;
+          telemetry->last_route_count = active_route_count;
           telemetry->last_cold_count = cold_count;
+        }
+        if (has_peer) {
+          for (int p = 0; p < eff_peers; ++p) {
+            peer_doorbell_req_host[p] = next_seq;
+          }
         }
         *doorbell_req_host = next_seq;
         __threadfence_system();
@@ -261,8 +317,10 @@ template <typename T>
 __global__ void QMoEOffloadMergeKernel(
     const T* wave_output, const T* cpu_rows, const int* hit_flag, T* contributions,
     int hidden_size, int tile_rows, int k,
-    const uint64_t* doorbell_seq_dev, const volatile uint64_t* doorbell_done_host) {
+    const uint64_t* doorbell_seq_dev, const volatile uint64_t* doorbell_done_host,
+    const volatile uint64_t* peer_doorbell_done_host, int num_peers) {
   const int route = blockIdx.x;
+  const int eff_peers = (peer_doorbell_done_host != nullptr) ? ((num_peers > 0) ? num_peers : 1) : 0;
   const size_t target_row = static_cast<size_t>(route % k) * tile_rows + route / k;
   const int is_hit = hit_flag[route];
   T* dst = contributions + target_row * hidden_size;
@@ -280,23 +338,41 @@ __global__ void QMoEOffloadMergeKernel(
         dst[column] = source[column];
       }
     }
-    if (route == 0 && doorbell_seq_dev != nullptr && doorbell_done_host != nullptr && threadIdx.x == 0) {
+    if (route == 0 && doorbell_seq_dev != nullptr && threadIdx.x == 0) {
       const uint64_t expected = *doorbell_seq_dev;
-      while (*doorbell_done_host < expected) {
-#if __CUDA_ARCH__ >= 700
-        __nanosleep(100);
-#endif
-      }
-      __threadfence_system();
-    }
-  } else {
-    if (doorbell_seq_dev != nullptr && doorbell_done_host != nullptr) {
-      if (threadIdx.x == 0) {
-        const uint64_t expected = *doorbell_seq_dev;
+      if (doorbell_done_host != nullptr) {
         while (*doorbell_done_host < expected) {
 #if __CUDA_ARCH__ >= 700
           __nanosleep(100);
 #endif
+        }
+      }
+      for (int p = 0; p < eff_peers; ++p) {
+        while (peer_doorbell_done_host[p] < expected) {
+#if __CUDA_ARCH__ >= 700
+          __nanosleep(100);
+#endif
+        }
+      }
+      __threadfence_system();
+    }
+  } else {
+    if (doorbell_seq_dev != nullptr) {
+      if (threadIdx.x == 0) {
+        const uint64_t expected = *doorbell_seq_dev;
+        if (doorbell_done_host != nullptr) {
+          while (*doorbell_done_host < expected) {
+#if __CUDA_ARCH__ >= 700
+            __nanosleep(100);
+#endif
+          }
+        }
+        for (int p = 0; p < eff_peers; ++p) {
+          while (peer_doorbell_done_host[p] < expected) {
+#if __CUDA_ARCH__ >= 700
+            __nanosleep(100);
+#endif
+          }
         }
         __threadfence_system();
       }
@@ -328,7 +404,9 @@ cudaError_t LaunchQMoEOffloadClassify(
     bool skip_zero_cold, volatile uint64_t* doorbell_done_host,
     QMoEOffloadTelemetry* telemetry,
     float* topk_scales_for_cold_prune, float min_cold_expert_weight,
-    int top_k_for_cold_prune, const float* topk_scales_for_telemetry) {
+    int top_k_for_cold_prune, const float* topk_scales_for_telemetry,
+    const int* peer_expert_slot, volatile uint64_t* peer_doorbell_req_host,
+    int num_peers, const int64_t* d_active_rows) {
   if (row_count <= 0) return cudaSuccess;
   if (doorbell_seq_dev != nullptr && doorbell_req_host != nullptr && row_count <= 256) {
     QMoEOffloadClassifyKernel<<<1, 256, 0, stream>>>(
@@ -338,7 +416,8 @@ cudaError_t LaunchQMoEOffloadClassify(
         reinterpret_cast<uint4*>(host_input_out), input_vec4_count,
         doorbell_seq_dev, doorbell_req_host, doorbell_tile_rows_host, tile_rows,
         skip_zero_cold, doorbell_done_host, telemetry,
-        topk_scales_for_cold_prune, min_cold_expert_weight, top_k_for_cold_prune, topk_scales_for_telemetry);
+        topk_scales_for_cold_prune, min_cold_expert_weight, top_k_for_cold_prune, topk_scales_for_telemetry,
+        peer_expert_slot, peer_doorbell_req_host, num_peers, d_active_rows);
     return cudaGetLastError();
   }
   const int blocks = row_count / 128 + (row_count % 128 != 0);
@@ -348,7 +427,8 @@ cudaError_t LaunchQMoEOffloadClassify(
       host_indices_out, reinterpret_cast<const uint4*>(input_dev),
       reinterpret_cast<uint4*>(host_input_out), input_vec4_count,
       nullptr, nullptr, nullptr, tile_rows, false, nullptr, telemetry,
-      topk_scales_for_cold_prune, min_cold_expert_weight, top_k_for_cold_prune, topk_scales_for_telemetry);
+      topk_scales_for_cold_prune, min_cold_expert_weight, top_k_for_cold_prune, topk_scales_for_telemetry,
+      nullptr, nullptr, 0, d_active_rows);
   return cudaGetLastError();
 }
 
@@ -356,8 +436,12 @@ template <typename T>
 __global__ void QMoETailSubstitutionKernel(
     const T* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_experts, int k, int min_rank, float threshold, bool normalize_scales,
-    QMoEOffloadTelemetry* telemetry) {
+    QMoEOffloadTelemetry* telemetry, const int64_t* d_active_rows) {
   const int row = blockIdx.x;
+  if (d_active_rows != nullptr) {
+    const int64_t cap = *d_active_rows;
+    if (cap > 0 && cap < static_cast<int64_t>(gridDim.x) && row >= static_cast<int>(cap)) return;
+  }
   const int lane = threadIdx.x;
   const T* row_logits = logits + static_cast<size_t>(row) * num_experts;
   int* row_indices = topk_indices + row * k;
@@ -496,52 +580,69 @@ template <typename T>
 cudaError_t LaunchQMoETailSubstitutionImpl(
     const T* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
-    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry) {
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry,
+    const int64_t* d_active_rows) {
   if (num_rows <= 0 || num_rows > kQMoETailSubstitutionMaxRows || k <= 0 || k > 32 || k > num_experts || min_rank < 0 || min_rank >= k ||
       threshold <= 0.0f || logits == nullptr || topk_scales == nullptr ||
       topk_indices == nullptr || expert_slot == nullptr) return cudaErrorInvalidValue;
   const size_t mask_bytes = static_cast<size_t>(num_experts / 32 + (num_experts % 32 != 0)) * sizeof(uint32_t);
   QMoETailSubstitutionKernel<<<num_rows, 32, mask_bytes, stream>>>(
       logits, topk_scales, topk_indices, expert_slot, num_experts, k, min_rank, threshold,
-      normalize_scales, telemetry);
+      normalize_scales, telemetry, d_active_rows);
   return cudaGetLastError();
+}
+
+cudaError_t LaunchQMoETailSubstitution(
+    const float* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry,
+    const int64_t* d_active_rows) {
+  return LaunchQMoETailSubstitutionImpl(logits, topk_scales, topk_indices, expert_slot, num_rows,
+                                        num_experts, k, min_rank, threshold, normalize_scales, stream, telemetry,
+                                        d_active_rows);
 }
 
 cudaError_t LaunchQMoETailSubstitution(
     const half* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
-    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry) {
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry,
+    const int64_t* d_active_rows) {
   return LaunchQMoETailSubstitutionImpl(logits, topk_scales, topk_indices, expert_slot, num_rows,
-                                        num_experts, k, min_rank, threshold, normalize_scales, stream, telemetry);
+                                        num_experts, k, min_rank, threshold, normalize_scales, stream, telemetry,
+                                        d_active_rows);
 }
 
 cudaError_t LaunchQMoETailSubstitution(
     const __nv_bfloat16* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
     int num_rows, int num_experts, int k, int min_rank, float threshold,
-    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry) {
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry,
+    const int64_t* d_active_rows) {
   return LaunchQMoETailSubstitutionImpl(logits, topk_scales, topk_indices, expert_slot, num_rows,
-                                        num_experts, k, min_rank, threshold, normalize_scales, stream, telemetry);
+                                        num_experts, k, min_rank, threshold, normalize_scales, stream, telemetry,
+                                        d_active_rows);
 }
 
 cudaError_t LaunchQMoEOffloadMerge(
     const half* wave_output, const half* cpu_rows, const int* hit_flag, half* contributions,
     int route_count, int hidden_size, int tile_rows, int k, cudaStream_t stream,
-    const uint64_t* doorbell_seq_dev, const volatile uint64_t* doorbell_done_host) {
+    const uint64_t* doorbell_seq_dev, const volatile uint64_t* doorbell_done_host,
+    const volatile uint64_t* peer_doorbell_done_host, int num_peers) {
   if (route_count <= 0) return cudaSuccess;
   QMoEOffloadMergeKernel<<<route_count, 256, 0, stream>>>(
       wave_output, cpu_rows, hit_flag, contributions, hidden_size, tile_rows, k,
-      doorbell_seq_dev, doorbell_done_host);
+      doorbell_seq_dev, doorbell_done_host, peer_doorbell_done_host, num_peers);
   return cudaGetLastError();
 }
 
 cudaError_t LaunchQMoEOffloadMerge(
     const __nv_bfloat16* wave_output, const __nv_bfloat16* cpu_rows, const int* hit_flag, __nv_bfloat16* contributions,
     int route_count, int hidden_size, int tile_rows, int k, cudaStream_t stream,
-    const uint64_t* doorbell_seq_dev, const volatile uint64_t* doorbell_done_host) {
+    const uint64_t* doorbell_seq_dev, const volatile uint64_t* doorbell_done_host,
+    const volatile uint64_t* peer_doorbell_done_host, int num_peers) {
   if (route_count <= 0) return cudaSuccess;
   QMoEOffloadMergeKernel<<<route_count, 256, 0, stream>>>(
       wave_output, cpu_rows, hit_flag, contributions, hidden_size, tile_rows, k,
-      doorbell_seq_dev, doorbell_done_host);
+      doorbell_seq_dev, doorbell_done_host, peer_doorbell_done_host, num_peers);
   return cudaGetLastError();
 }
 
@@ -549,7 +650,8 @@ __global__ void QMoEOffloadMergeFinalizeCombineKernel(
     const __nv_bfloat16* wave_output, const __nv_bfloat16* cpu_rows, const int* hit_flag,
     const float* scales, __nv_bfloat16* routed_out, __nv_bfloat16* shared_out,
     int hidden_size, int tile_rows, int k,
-    const uint64_t* doorbell_seq_dev, const volatile uint64_t* doorbell_done_host, int trigger) {
+    const uint64_t* doorbell_seq_dev, const volatile uint64_t* doorbell_done_host, int trigger,
+    const volatile uint64_t* peer_doorbell_done_host, int num_peers) {
   const int original_row = blockIdx.x;
   if (original_row >= tile_rows) return;
   __shared__ int s_hit[16];
@@ -585,12 +687,24 @@ __global__ void QMoEOffloadMergeFinalizeCombineKernel(
       }
     }
   }
-  if (threadIdx.x == 0 && doorbell_seq_dev != nullptr && doorbell_done_host != nullptr) {
+  if (threadIdx.x == 0 && doorbell_seq_dev != nullptr) {
     const uint64_t expected = *doorbell_seq_dev;
-    while (*doorbell_done_host < expected) {
+    if (doorbell_done_host != nullptr) {
+      while (*doorbell_done_host < expected) {
 #if __CUDA_ARCH__ >= 700
-      __nanosleep(100);
+        __nanosleep(100);
 #endif
+      }
+    }
+    if (peer_doorbell_done_host != nullptr) {
+      const int eff_peers = (num_peers > 0) ? num_peers : 1;
+      for (int p = 0; p < eff_peers; ++p) {
+        while (peer_doorbell_done_host[p] < expected) {
+#if __CUDA_ARCH__ >= 700
+          __nanosleep(100);
+#endif
+        }
+      }
     }
     __threadfence_system();
   }
@@ -681,14 +795,318 @@ cudaError_t LaunchQMoEOffloadMergeFinalizeCombine(
     const float* scales, __nv_bfloat16* routed_out, __nv_bfloat16* shared_out,
     int hidden_size, int tile_rows, int k, cudaStream_t stream,
     const uint64_t* doorbell_seq_dev, const volatile uint64_t* doorbell_done_host,
-    int trigger) {
+    int trigger, const volatile uint64_t* peer_doorbell_done_host, int num_peers) {
   if (tile_rows <= 0 || hidden_size <= 0) return cudaSuccess;
   const int num_vec4 = hidden_size >> 3;
   const int threads = (num_vec4 == 320) ? 320 : 256;
   QMoEOffloadMergeFinalizeCombineKernel<<<tile_rows, threads, 0, stream>>>(
       wave_output, cpu_rows, hit_flag, scales, routed_out, shared_out,
-      hidden_size, tile_rows, k, doorbell_seq_dev, doorbell_done_host, trigger);
+      hidden_size, tile_rows, k, doorbell_seq_dev, doorbell_done_host, trigger, peer_doorbell_done_host, num_peers);
   return cudaGetLastError();
+}
+
+__global__ void QMoEPeerWaitAndClassifyKernel(
+    const int* __restrict__ host_indices_mapped,
+    const uint4* __restrict__ host_input_mapped,
+    int input_vec4_count,
+    const volatile uint64_t* __restrict__ peer_req_mapped,
+    uint64_t* __restrict__ d_peer_last_seq,
+    const int* __restrict__ d_peer_expert_slot,
+    int num_experts,
+    int route_count,
+    int k,
+    int* __restrict__ d_peer_orig_indices,
+    int* __restrict__ d_peer_hit_ids,
+    int* __restrict__ d_peer_hit_compact,
+    int* __restrict__ d_peer_is_hit,
+    uint4* __restrict__ d_peer_input,
+    const volatile int32_t* __restrict__ cancel_flag) {
+  __shared__ int s_cancelled;
+  __shared__ int s_max_hit_tok;
+  if (threadIdx.x == 0) {
+    const uint64_t last_seq = *d_peer_last_seq;
+    uint64_t cur_req = last_seq;
+    int cancelled = 0;
+    while (static_cast<int64_t>((cur_req = *peer_req_mapped) - last_seq) <= 0) {
+      // The primary failed before posting this step: classify no routes and keep the sequence in step.
+      if (cancel_flag != nullptr && *cancel_flag != 0) {
+        cancelled = 1;
+        break;
+      }
+#if __CUDA_ARCH__ >= 700
+      __nanosleep(64);
+#endif
+    }
+    __threadfence_system();
+    if (!cancelled) *d_peer_last_seq = cur_req;
+    s_cancelled = cancelled;
+    s_max_hit_tok = 0;
+  }
+  __syncthreads();
+
+  const int row = static_cast<int>(threadIdx.x);
+  int is_hit = 0;
+  for (int r = row; r < route_count; r += static_cast<int>(blockDim.x)) {
+    const int exp = s_cancelled ? -1 : host_indices_mapped[r];
+    const bool valid = static_cast<unsigned int>(exp) < static_cast<unsigned int>(num_experts);
+    const int pslot = valid ? d_peer_expert_slot[exp] : -1;
+    d_peer_orig_indices[r] = exp;
+    d_peer_hit_ids[r] = (k > 0) ? (r / k) : r;
+    d_peer_hit_compact[r] = pslot;
+    d_peer_is_hit[r] = (pslot >= 0) ? 1 : 0;
+    if (pslot >= 0) {
+      is_hit = 1;
+      if (k > 0) atomicMax(&s_max_hit_tok, (r / k) + 1);
+    }
+  }
+  const int any_hit = __syncthreads_count(is_hit);
+  if (any_hit > 0 && host_input_mapped != nullptr && d_peer_input != nullptr) {
+    const int total_tok = (k > 0) ? (route_count / k) : 0;
+    const int vec4_per_tok = (total_tok > 0) ? (input_vec4_count / total_tok) : 0;
+    const int eff_peer_vec4 = (k > 0 && s_max_hit_tok > 0 && vec4_per_tok > 0)
+                                  ? min(input_vec4_count, s_max_hit_tok * vec4_per_tok)
+                                  : input_vec4_count;
+    for (int i = row; i < eff_peer_vec4; i += static_cast<int>(blockDim.x)) {
+      d_peer_input[i] = host_input_mapped[i];
+    }
+  }
+}
+
+template <typename T>
+__global__ void QMoEPeerScatterAndDoneKernel(
+    const T* __restrict__ d_peer_wave_output,
+    T* __restrict__ host_result_mapped,
+    const int* __restrict__ d_peer_is_hit,
+    const uint64_t* __restrict__ d_peer_last_seq,
+    unsigned int* __restrict__ d_peer_arrive,
+    volatile uint64_t* __restrict__ peer_done_mapped,
+    int route_count,
+    int hidden_size,
+    int tile_rows,
+    int k) {
+  const int route = static_cast<int>(blockIdx.x);
+  if (route < route_count && d_peer_is_hit[route] != 0) {
+    const size_t target_row = static_cast<size_t>(route % k) * tile_rows + static_cast<size_t>(route / k);
+    const T* src = d_peer_wave_output + static_cast<size_t>(route) * hidden_size;
+    T* dst = host_result_mapped + target_row * hidden_size;
+    if ((hidden_size & 7) == 0) {
+      const uint4* s4 = reinterpret_cast<const uint4*>(src);
+      uint4* d4 = reinterpret_cast<uint4*>(dst);
+      const size_t vec_cnt = static_cast<size_t>(hidden_size) >> 3;
+      for (size_t i = threadIdx.x; i < vec_cnt; i += blockDim.x) {
+        d4[i] = s4[i];
+      }
+    } else {
+      for (int c = static_cast<int>(threadIdx.x); c < hidden_size; c += static_cast<int>(blockDim.x)) {
+        dst[c] = src[c];
+      }
+    }
+  }
+  // A system fence orders only the calling thread's stores, so every writer fences before the block barrier.
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    const unsigned int prev = atomicAdd(d_peer_arrive, 1u);
+    if (prev + 1u == gridDim.x) {
+      *d_peer_arrive = 0u;
+      __threadfence_system();
+      *peer_done_mapped = *d_peer_last_seq;
+      __threadfence_system();
+    }
+  }
+}
+
+__device__ __forceinline__ float QMoEToFloat(half v) { return __half2float(v); }
+__device__ __forceinline__ float QMoEToFloat(__nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ half QMoEFromFloat(float v, half*) { return __float2half_rn(v); }
+__device__ __forceinline__ __nv_bfloat16 QMoEFromFloat(float v, __nv_bfloat16*) { return __float2bfloat16_rn(v); }
+
+__device__ __forceinline__ float QMoEFromFloat(float v, float*) { return v; }
+
+// Weighted sum over the k routes of each row, accumulated in FP32. `peer_partials` are FP32 partial sums from peer GPUs
+// that are added before the single cast to OutT, so splitting routes across devices does not add rounding steps.
+template <typename T, typename OutT>
+__global__ void QMoEPrefillFinalizeSparseRoutesKernel(
+    const T* __restrict__ contributions,
+    const T* __restrict__ route_bias,
+    const float* __restrict__ scales,
+    OutT* __restrict__ output,
+    int tile_rows,
+    int hidden_size,
+    int k,
+    QMoEPeerPartials peer_partials) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= tile_rows) return;
+  __shared__ float s_scales[32];
+  if (static_cast<int>(threadIdx.x) < k && threadIdx.x < 32) {
+    s_scales[threadIdx.x] = scales[static_cast<size_t>(row) * k + threadIdx.x];
+  }
+  __syncthreads();
+
+  bool peers_aligned = true;
+  for (int p = 0; p < peer_partials.count; ++p) {
+    peers_aligned = peers_aligned && (reinterpret_cast<uintptr_t>(peer_partials.ptr[p]) & 15u) == 0;
+  }
+  if ((hidden_size & 7) == 0 && (reinterpret_cast<uintptr_t>(output) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(contributions) & 15u) == 0 && peers_aligned &&
+      (route_bias == nullptr || (reinterpret_cast<uintptr_t>(route_bias) & 15u) == 0)) {
+    const int num_vec4 = hidden_size >> 3;
+    const uint4* c_v = reinterpret_cast<const uint4*>(contributions);
+    const uint4* b_v = reinterpret_cast<const uint4*>(route_bias);
+    for (int v_idx = static_cast<int>(threadIdx.x); v_idx < num_vec4; v_idx += static_cast<int>(blockDim.x)) {
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int ki = 0; ki < k; ++ki) {
+        const float sc = (ki < 32) ? s_scales[ki] : scales[static_cast<size_t>(row) * k + ki];
+        if (sc == 0.0f) continue;
+        const size_t t_row = static_cast<size_t>(ki) * tile_rows + row;
+        const uint4 raw = c_v[t_row * num_vec4 + v_idx];
+        const T* vals = reinterpret_cast<const T*>(&raw);
+        if (b_v != nullptr) {
+          const uint4 braw = b_v[t_row * num_vec4 + v_idx];
+          const T* bvals = reinterpret_cast<const T*>(&braw);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            acc[j] += sc * (QMoEToFloat(vals[j]) + QMoEToFloat(bvals[j]));
+          }
+        } else {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            acc[j] += sc * QMoEToFloat(vals[j]);
+          }
+        }
+      }
+      const size_t elem = static_cast<size_t>(row) * hidden_size + static_cast<size_t>(v_idx) * 8;
+      for (int p = 0; p < peer_partials.count; ++p) {
+        const float4* pv = reinterpret_cast<const float4*>(peer_partials.ptr[p] + elem);
+        const float4 lo = pv[0];
+        const float4 hi = pv[1];
+        acc[0] += lo.x;
+        acc[1] += lo.y;
+        acc[2] += lo.z;
+        acc[3] += lo.w;
+        acc[4] += hi.x;
+        acc[5] += hi.y;
+        acc[6] += hi.z;
+        acc[7] += hi.w;
+      }
+      OutT* dst = output + elem;
+      if constexpr (std::is_same_v<OutT, float>) {
+        reinterpret_cast<float4*>(dst)[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        reinterpret_cast<float4*>(dst)[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+      } else {
+        uint4 out_u4;
+        OutT* ovals = reinterpret_cast<OutT*>(&out_u4);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          ovals[j] = QMoEFromFloat(acc[j], static_cast<OutT*>(nullptr));
+        }
+        *reinterpret_cast<uint4*>(dst) = out_u4;
+      }
+    }
+  } else {
+    for (int col = static_cast<int>(threadIdx.x); col < hidden_size; col += static_cast<int>(blockDim.x)) {
+      float acc = 0.0f;
+      for (int ki = 0; ki < k; ++ki) {
+        const float sc = (ki < 32) ? s_scales[ki] : scales[static_cast<size_t>(row) * k + ki];
+        if (sc == 0.0f) continue;
+        const size_t t_row = static_cast<size_t>(ki) * tile_rows + row;
+        float v = QMoEToFloat(contributions[t_row * hidden_size + col]);
+        if (route_bias != nullptr) v += QMoEToFloat(route_bias[t_row * hidden_size + col]);
+        acc += sc * v;
+      }
+      const size_t elem = static_cast<size_t>(row) * hidden_size + col;
+      for (int p = 0; p < peer_partials.count; ++p) {
+        acc += peer_partials.ptr[p][elem];
+      }
+      output[elem] = QMoEFromFloat(acc, static_cast<OutT*>(nullptr));
+    }
+  }
+}
+
+cudaError_t LaunchQMoEPeerWaitAndClassify(
+    const int* host_indices_mapped, const void* host_input_mapped, int input_vec4_count,
+    const volatile uint64_t* peer_req_mapped, uint64_t* d_peer_last_seq,
+    const int* d_peer_expert_slot, int num_experts, int route_count, int k,
+    int* d_peer_orig_indices, int* d_peer_hit_ids, int* d_peer_hit_compact, int* d_peer_is_hit,
+    void* d_peer_input, cudaStream_t peer_stream, const volatile int32_t* cancel_flag) {
+  QMoEPeerWaitAndClassifyKernel<<<1, 256, 0, peer_stream>>>(
+      host_indices_mapped, reinterpret_cast<const uint4*>(host_input_mapped), input_vec4_count,
+      peer_req_mapped, d_peer_last_seq, d_peer_expert_slot, num_experts, route_count, k,
+      d_peer_orig_indices, d_peer_hit_ids, d_peer_hit_compact, d_peer_is_hit,
+      reinterpret_cast<uint4*>(d_peer_input), cancel_flag);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchQMoEPeerScatterAndDone(
+    const half* d_peer_wave_output, half* host_result_mapped,
+    const int* d_peer_is_hit, const uint64_t* d_peer_last_seq,
+    unsigned int* d_peer_arrive, volatile uint64_t* peer_done_mapped,
+    int route_count, int hidden_size, int tile_rows, int k, cudaStream_t peer_stream) {
+  const unsigned int blocks = static_cast<unsigned int>(route_count > 0 ? route_count : 1);
+  QMoEPeerScatterAndDoneKernel<half><<<blocks, 256, 0, peer_stream>>>(
+      d_peer_wave_output, host_result_mapped, d_peer_is_hit, d_peer_last_seq,
+      d_peer_arrive, peer_done_mapped, route_count, hidden_size, tile_rows, k);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchQMoEPeerScatterAndDone(
+    const __nv_bfloat16* d_peer_wave_output, __nv_bfloat16* host_result_mapped,
+    const int* d_peer_is_hit, const uint64_t* d_peer_last_seq,
+    unsigned int* d_peer_arrive, volatile uint64_t* peer_done_mapped,
+    int route_count, int hidden_size, int tile_rows, int k, cudaStream_t peer_stream) {
+  const unsigned int blocks = static_cast<unsigned int>(route_count > 0 ? route_count : 1);
+  QMoEPeerScatterAndDoneKernel<__nv_bfloat16><<<blocks, 256, 0, peer_stream>>>(
+      d_peer_wave_output, host_result_mapped, d_peer_is_hit, d_peer_last_seq,
+      d_peer_arrive, peer_done_mapped, route_count, hidden_size, tile_rows, k);
+  return cudaGetLastError();
+}
+
+namespace {
+template <typename T, typename OutT>
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+    const T* contributions, const T* route_bias, const float* scales, OutT* output, int tile_rows, int hidden_size,
+    int k, cudaStream_t stream, const QMoEPeerPartials* peer_partials) {
+  if (tile_rows <= 0 || hidden_size <= 0) return cudaSuccess;
+  QMoEPeerPartials partials{};
+  if (peer_partials != nullptr) {
+    if (peer_partials->count < 0 || peer_partials->count > kQMoEMaxPeerPartials) return cudaErrorInvalidValue;
+    partials = *peer_partials;
+  }
+  QMoEPrefillFinalizeSparseRoutesKernel<T, OutT><<<tile_rows, 256, 0, stream>>>(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, partials);
+  return cudaGetLastError();
+}
+}  // namespace
+
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
+    const half* contributions, const half* route_bias, const float* scales,
+    half* output, int tile_rows, int hidden_size, int k, cudaStream_t stream,
+    const QMoEPeerPartials* peer_partials) {
+  return LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, stream, peer_partials);
+}
+
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
+    const __nv_bfloat16* contributions, const __nv_bfloat16* route_bias, const float* scales,
+    __nv_bfloat16* output, int tile_rows, int hidden_size, int k, cudaStream_t stream,
+    const QMoEPeerPartials* peer_partials) {
+  return LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, stream, peer_partials);
+}
+
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesF32(
+    const half* contributions, const half* route_bias, const float* scales,
+    float* output, int tile_rows, int hidden_size, int k, cudaStream_t stream) {
+  return LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, stream, nullptr);
+}
+
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesF32(
+    const __nv_bfloat16* contributions, const __nv_bfloat16* route_bias, const float* scales,
+    float* output, int tile_rows, int hidden_size, int k, cudaStream_t stream) {
+  return LaunchQMoEPrefillFinalizeSparseRoutesImpl(
+      contributions, route_bias, scales, output, tile_rows, hidden_size, k, stream, nullptr);
 }
 
 cudaError_t LaunchQMoESharedExpertCombine(
@@ -1467,6 +1885,326 @@ void LaunchSoftmaxTopK(
     PruneTopKTailKernel<<<Compute1DGridSize(num_rows, 256), 256, 0, stream>>>(
         topk_scales, topk_indices, num_rows, k, min_expert_weight, renormalize_after_prune);
   }
+}
+
+namespace {
+__device__ __forceinline__ float LoadRouterVal(const void* ptr, int dtype, int64_t idx) {
+  if (dtype == 0) return __ldg(static_cast<const float*>(ptr) + idx);
+  if (dtype == 1) return __half2float(__ldg(static_cast<const half*>(ptr) + idx));
+  return __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(ptr) + idx));
+}
+
+__global__ __launch_bounds__(32) void SigmoidBiasTopKKernel(
+    const void* __restrict__ logits,
+    int logits_dtype,
+    const void* __restrict__ router_bias,
+    int bias_dtype,
+    float* __restrict__ topk_scales,
+    int* __restrict__ topk_indices,
+    int num_rows,
+    int num_experts,
+    int k,
+    bool normalize_scales,
+    float routed_scaling_factor,
+    float min_expert_weight,
+    bool renormalize_after_prune) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= num_rows) return;
+  const int lane = static_cast<int>(threadIdx.x);
+
+  constexpr int kMaxPerLane = 16;  // up to 512 experts
+  float p_val[kMaxPerLane];
+  float s_val[kMaxPerLane];
+  int e_id[kMaxPerLane];
+  const int iters = (num_experts + 31) >> 5;
+  for (int i = 0; i < iters; ++i) {
+    const int e = lane + (i << 5);
+    if (e < num_experts) {
+      const float lg = LoadRouterVal(logits, logits_dtype, static_cast<int64_t>(row) * num_experts + e);
+      const float p = 1.0f / (1.0f + expf(-lg));
+      const float b = (router_bias != nullptr) ? LoadRouterVal(router_bias, bias_dtype, e) : 0.0f;
+      const float raw_s = p + b;
+      p_val[i] = p;
+      s_val[i] = isnan(raw_s) ? -INFINITY : raw_s;
+      e_id[i] = e;
+    } else {
+      p_val[i] = 0.0f;
+      s_val[i] = -INFINITY;
+      e_id[i] = 0x7fffffff;
+    }
+  }
+
+  float sel_p = 0.0f;
+  int sel_e = -1;
+  for (int step = 0; step < k; ++step) {
+    float best_s = -INFINITY;
+    float best_p = 0.0f;
+    int best_e = 0x7fffffff;
+    int best_slot = -1;
+    for (int i = 0; i < iters; ++i) {
+      if (s_val[i] > best_s || (s_val[i] == best_s && e_id[i] < best_e)) {
+        best_s = s_val[i];
+        best_p = p_val[i];
+        best_e = e_id[i];
+        best_slot = i;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float o_s = __shfl_xor_sync(0xffffffffu, best_s, off);
+      const float o_p = __shfl_xor_sync(0xffffffffu, best_p, off);
+      const int o_e = __shfl_xor_sync(0xffffffffu, best_e, off);
+      if (o_s > best_s || (o_s == best_s && o_e < best_e)) {
+        best_s = o_s;
+        best_p = o_p;
+        best_e = o_e;
+      }
+    }
+    if (lane == step) {
+      sel_p = best_p;
+      sel_e = best_e;
+    }
+    for (int i = 0; i < iters; ++i) {
+      if (e_id[i] == best_e && best_slot == i) {
+        s_val[i] = -INFINITY;
+        e_id[i] = 0x7fffffff;
+      }
+    }
+  }
+
+  float scale = sel_p;
+  if (normalize_scales) {
+    float sum_p = (lane < k) ? sel_p : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sum_p += __shfl_xor_sync(0xffffffffu, sum_p, off);
+    }
+    scale = sel_p / (sum_p + 1e-20f);
+  }
+  scale *= routed_scaling_factor;
+  if (min_expert_weight > 0.0f && k > 1) {
+    const bool pruned = (lane >= 1 && lane < k && scale < min_expert_weight);
+    if (pruned) {
+      scale = 0.0f;
+      sel_e = -2;
+    }
+    if (renormalize_after_prune) {
+      const unsigned any_pruned = __ballot_sync(0xffffffffu, pruned);
+      if (any_pruned != 0u) {
+        float kept_sum = (lane < k && !pruned) ? scale : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          kept_sum += __shfl_xor_sync(0xffffffffu, kept_sum, off);
+        }
+        if (kept_sum > kTopKNormalizeEpsilon && lane < k && !pruned) {
+          scale *= (routed_scaling_factor / kept_sum);
+        }
+      }
+    }
+  }
+  if (lane < k) {
+    topk_indices[static_cast<int64_t>(row) * k + lane] = sel_e;
+    topk_scales[static_cast<int64_t>(row) * k + lane] = scale;
+  }
+}
+}  // namespace
+
+void LaunchSigmoidBiasTopK(
+    const void* logits,
+    int logits_dtype,
+    const void* router_bias,
+    int bias_dtype,
+    float* topk_scales,
+    int* topk_indices,
+    int num_rows,
+    int num_experts,
+    int k,
+    bool normalize_scales,
+    float routed_scaling_factor,
+    cudaStream_t stream,
+    float min_expert_weight,
+    bool renormalize_after_prune) {
+  if (num_rows <= 0 || k <= 0 || k > num_experts || num_experts > 512 || k > 32) return;
+  SigmoidBiasTopKKernel<<<static_cast<unsigned int>(num_rows), 32, 0, stream>>>(
+      logits, logits_dtype, router_bias, bias_dtype, topk_scales, topk_indices,
+      num_rows, num_experts, k, normalize_scales, routed_scaling_factor,
+      min_expert_weight, renormalize_after_prune);
+}
+
+namespace {
+__global__ void QMoESigmoidTailSubstitutionKernel(
+    const void* __restrict__ logits, int logits_dtype,
+    const void* __restrict__ router_bias, int bias_dtype,
+    float* __restrict__ topk_scales, int* __restrict__ topk_indices,
+    const int* __restrict__ expert_slot,
+    int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, float routed_scaling_factor,
+    float routing_epsilon,
+    QMoEOffloadTelemetry* telemetry,
+    const int64_t* __restrict__ d_active_rows) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (d_active_rows != nullptr) {
+    const int64_t cap = *d_active_rows;
+    if (cap > 0 && cap < static_cast<int64_t>(gridDim.x) && row >= static_cast<int>(cap)) return;
+  }
+  const int lane = static_cast<int>(threadIdx.x);
+  const int64_t row_base = static_cast<int64_t>(row) * num_experts;
+  int* row_indices = topk_indices + row * k;
+  float* row_scales = topk_scales + row * k;
+
+  extern __shared__ uint32_t selected[];
+  const int mask_words = num_experts / 32 + (num_experts % 32 != 0);
+  for (int word = lane; word < mask_words; word += 32) selected[word] = 0;
+  __syncwarp();
+
+  int cold_before = 0;
+  float raw_p_sum = 0.0f;
+  for (int rank = lane; rank < k; rank += 32) {
+    const int expert = row_indices[rank];
+    if (expert >= 0 && expert < num_experts) {
+      atomicOr(selected + expert / 32, uint32_t{1} << (expert % 32));
+      cold_before += expert_slot[expert] < 0;
+      const float lg = LoadRouterVal(logits, logits_dtype, row_base + expert);
+      raw_p_sum += 1.0f / (1.0f + expf(-lg));
+    }
+  }
+  __syncwarp();
+  for (int offset = 16; offset > 0; offset /= 2) {
+    cold_before += __shfl_down_sync(0xffffffffu, cold_before, offset);
+    raw_p_sum += __shfl_down_sync(0xffffffffu, raw_p_sum, offset);
+  }
+  cold_before = __shfl_sync(0xffffffffu, cold_before, 0);
+  raw_p_sum = __shfl_sync(0xffffffffu, raw_p_sum, 0);
+  if (cold_before == 0) return;
+
+  int substitutions = 0;
+  for (int rank = min_rank; rank < k; ++rank) {
+    const int expert = row_indices[rank];
+    if (expert < 0 || expert >= num_experts || expert_slot[expert] >= 0) continue;
+    const float orig_lg = LoadRouterVal(logits, logits_dtype, row_base + expert);
+    const float orig_p = 1.0f / (1.0f + expf(-orig_lg));
+    const float orig_b = (router_bias != nullptr) ? LoadRouterVal(router_bias, bias_dtype, expert) : 0.0f;
+    const float orig_sel = orig_p + orig_b;
+
+    float best_sel = -FLT_MAX;
+    float best_p = 0.0f;
+    int best_expert = num_experts;
+    for (int candidate = lane; candidate < num_experts; candidate += 32) {
+      if (expert_slot[candidate] < 0 ||
+          (selected[candidate / 32] & (uint32_t{1} << (candidate % 32))) != 0) continue;
+      const float c_lg = LoadRouterVal(logits, logits_dtype, row_base + candidate);
+      const float c_p = 1.0f / (1.0f + expf(-c_lg));
+      const float c_b = (router_bias != nullptr) ? LoadRouterVal(router_bias, bias_dtype, candidate) : 0.0f;
+      const float c_sel = c_p + c_b;
+      if (c_sel > best_sel || (c_sel == best_sel && candidate < best_expert)) {
+        best_sel = c_sel;
+        best_p = c_p;
+        best_expert = candidate;
+      }
+    }
+    for (int offset = 16; offset > 0; offset /= 2) {
+      const float o_sel = __shfl_down_sync(0xffffffffu, best_sel, offset);
+      const float o_p = __shfl_down_sync(0xffffffffu, best_p, offset);
+      const int o_exp = __shfl_down_sync(0xffffffffu, best_expert, offset);
+      if (lane + offset < 32 && (o_sel > best_sel || (o_sel == best_sel && o_exp < best_expert))) {
+        best_sel = o_sel;
+        best_p = o_p;
+        best_expert = o_exp;
+      }
+    }
+    best_sel = __shfl_sync(0xffffffffu, best_sel, 0);
+    best_p = __shfl_sync(0xffffffffu, best_p, 0);
+    best_expert = __shfl_sync(0xffffffffu, best_expert, 0);
+
+    const float init_denom = (routing_epsilon > 0.0f) ? (raw_p_sum + routing_epsilon) : (raw_p_sum + 1e-20f);
+    const float orig_norm_share = (init_denom == 0.0f) ? 0.0f : (orig_p / init_denom);
+    const float sel_gap = fmaxf(0.0f, orig_sel - best_sel);
+    const float p_gap = (init_denom == 0.0f) ? 0.0f : (fmaxf(0.0f, orig_p - best_p) / init_denom);
+    const float eff_gap = fminf(sel_gap, p_gap);
+    const bool share_ok = !normalize_scales || min_rank == 0 || orig_norm_share <= fmaxf(threshold * 4.0f, 0.16f);
+    if (best_expert < num_experts && eff_gap <= threshold && share_ok) {
+      if (lane == 0) {
+        row_indices[rank] = best_expert;
+        selected[expert / 32] &= ~(uint32_t{1} << (expert % 32));
+        selected[best_expert / 32] |= uint32_t{1} << (best_expert % 32);
+      }
+      raw_p_sum += (best_p - orig_p);
+      ++substitutions;
+      __syncwarp();
+    }
+  }
+  if (substitutions == 0) return;
+
+  float final_p = 0.0f;
+  if (lane < k) {
+    const int e = row_indices[lane];
+    if (e >= 0 && e < num_experts) {
+      const float lg = LoadRouterVal(logits, logits_dtype, row_base + e);
+      final_p = 1.0f / (1.0f + expf(-lg));
+    }
+  }
+  float final_sum = final_p;
+  for (int offset = 16; offset > 0; offset /= 2) {
+    final_sum += __shfl_xor_sync(0xffffffffu, final_sum, offset);
+  }
+  if (lane < k) {
+    float sc = final_p;
+    if (normalize_scales) {
+      if (routing_epsilon > 0.0f) {
+        const float denom = final_sum + routing_epsilon;
+        sc = (denom == 0.0f) ? 0.0f : (final_p / denom);
+      } else {
+        sc = (final_sum == 0.0f) ? 0.0f : (final_p / (final_sum + 1e-20f));
+      }
+    }
+    row_scales[lane] = sc * routed_scaling_factor;
+  }
+  if (lane == 0 && telemetry != nullptr) {
+    telemetry->substituted_routes_count[row] += substitutions;
+    telemetry->zero_cold_conversions_count[row] += cold_before == substitutions;
+  }
+}
+}  // namespace
+
+cudaError_t LaunchQMoESigmoidTailSubstitution(
+    const void* logits, int logits_dtype, const void* router_bias, int bias_dtype,
+    float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, float routed_scaling_factor,
+    cudaStream_t stream, QMoEOffloadTelemetry* telemetry,
+    float routing_epsilon, const int64_t* d_active_rows) {
+  if (num_rows <= 0 || num_rows > kQMoETailSubstitutionMaxRows || k <= 0 || k > 32 ||
+      k > num_experts || num_experts > 512 || min_rank < 0 || min_rank >= k ||
+      threshold <= 0.0f || logits == nullptr || topk_scales == nullptr ||
+      topk_indices == nullptr || expert_slot == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t mask_bytes = static_cast<size_t>(num_experts / 32 + (num_experts % 32 != 0)) * sizeof(uint32_t);
+  QMoESigmoidTailSubstitutionKernel<<<static_cast<unsigned int>(num_rows), 32, mask_bytes, stream>>>(
+      logits, logits_dtype, router_bias, bias_dtype, topk_scales, topk_indices, expert_slot,
+      num_experts, k, min_rank, threshold, normalize_scales, routed_scaling_factor, routing_epsilon, telemetry,
+      d_active_rows);
+  return cudaGetLastError();
+}
+
+__global__ void QMoERemapExpertIndicesInPlaceKernel(
+    int* __restrict__ indices, const int* __restrict__ slot_table, int64_t count) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < count) {
+    const int e = indices[idx];
+    if (e >= 0) {
+      indices[idx] = slot_table[e];
+    }
+  }
+}
+
+cudaError_t LaunchQMoERemapExpertIndicesInPlace(
+    int* expert_indices, const int* slot_table_dev, int64_t count, cudaStream_t stream) {
+  if (count <= 0 || !expert_indices || !slot_table_dev) return cudaSuccess;
+  constexpr int kThreads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
+  QMoERemapExpertIndicesInPlaceKernel<<<blocks, kThreads, 0, stream>>>(expert_indices, slot_table_dev, count);
+  return cudaGetLastError();
 }
 
 template <typename T>

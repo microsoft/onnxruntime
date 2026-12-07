@@ -2114,6 +2114,13 @@ static OpSchema QMoESchema() {
                     .Attr("activation_beta",
                           "Beta parameter used in activation function.",
                           AttributeProto::FLOAT, 0.0f)
+                    .Attr("routing_type",
+                          "Routing function ('softmax' or 'sigmoid').",
+                          AttributeProto::STRING, std::string("softmax"))
+                    .Attr("routed_scaling_factor",
+                          "Post-normalization multiplier applied to selected routing weights when routing_type is "
+                          "'sigmoid' (softmax routing only accepts 1.0).",
+                          AttributeProto::FLOAT, 1.0f)
                     .Attr("accuracy_level",
                           "Minimum accuracy level of the expert GEMMs on CPU, with the MatMulNBits meaning. For block-wise 4-bit "
                           "experts, 0 (default) or 1 keeps fp32 activations and 4 allows int8 activations (int8 dot-product kernels). "
@@ -2154,7 +2161,7 @@ static OpSchema QMoESchema() {
                            "router_probs",
                            "2D tensor with shape (total_tokens, num_experts), where total_tokens must match the flattened "
                            "token count of input",
-                           "T")
+                           "T_ROUTER")
                     .Input(2,
                            "fc1_experts_weights",
                            "3D tensor with shape (num_experts, fusion_size * inter_size, "
@@ -2248,13 +2255,13 @@ static OpSchema QMoESchema() {
                            OpSchema::Optional)
                     .Input(14,
                            "router_weights",
-                           "2D optional tensor with shape (num_tokens, num_experts). "
+                           "2D optional tensor with shape (num_tokens, num_experts) or 1D router_bias [num_experts] for sigmoid routing. "
                            "When provided, router_probs is used only for Top-K expert selection, and router_weights is used "
                            "for aggregating expert outputs (the values at the selected expert indices are gathered and used as "
                            "mixing weights). This enables DeepSeek-style noaux_tc routing where different tensors are used for "
                            "selection and aggregation. When not provided, router_probs is used for both selection and aggregation "
                            "(backward compatible).",
-                           "T",
+                           "T_ROUTER",
                            OpSchema::Optional)
                     .Input(15,
                            "fc1_global_scale",
@@ -2301,6 +2308,8 @@ static OpSchema QMoESchema() {
                                     "Constrain scale types. Float tensors are used for integer quantization and FP8 square-block scales. "
                                     "Float8e8m0 tensors are used for MXFP4 block scales; float8e4m3fn tensors are used for NVFP4 block scales.")
                     .TypeConstraint("T4", {"tensor(float)"}, "Constrain FP4 global scale type to float32 tensors.")
+                    .TypeConstraint("T_ROUTER", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                                    "Constrain router probability/bias types independently of weight scales.")
                     .TypeAndShapeInferenceFunction(QMoETypeAndShapeInference);
   schema.Attr("quant_type", quant_type_doc, AttributeProto::STRING, std::string("int"));
   return schema;
