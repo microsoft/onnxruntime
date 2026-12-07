@@ -6,6 +6,8 @@ VERS_1.0 {
     ReleaseEpFactory;
     OrtCudaMatMulPacked*;
     OrtCudaDecodeActiveRowsRunConfigKey;
+    OrtCudaMoeSetDeviceElasticReclaimBytes;
+    OrtCudaMoeTrySetDeviceElasticReclaimBytes;
     _binary_*;
 
   # Hide everything else.

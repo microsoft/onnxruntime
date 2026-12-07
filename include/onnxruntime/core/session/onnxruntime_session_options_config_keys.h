@@ -1180,6 +1180,9 @@ static const char* const kOrtSessionOptionsMoeOffloadPopularityFile = "session.m
 static const char* const kOrtSessionOptionsMoeOffloadNodeOverrides = "session.moe.offload.node_overrides";
 static const char* const kOrtSessionOptionsMoeOffloadSourceRoot = "session.moe.offload.source_root";
 static const char* const kOrtSessionOptionsMoeOffloadDerivedCacheDir = "session.moe.offload.derived_cache_dir";
+static const char* const kOrtSessionOptionsMoeOffloadPeerDeviceIds = "session.moe.offload.peer_device_ids";
+static const char* const kOrtSessionOptionsMoeOffloadPeerDeviceExpertBytes = "session.moe.offload.peer_device_expert_bytes";
+static const char* const kOrtSessionOptionsMoeOffloadPeerReserveDeviceBytes = "session.moe.offload.peer_reserve_device_bytes";
 
 // ---------------------------------------------------------------------------
 // External Data Loader Session Configuration Keys
