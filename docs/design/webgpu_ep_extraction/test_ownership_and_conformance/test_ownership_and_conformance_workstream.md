@@ -240,8 +240,8 @@ must pass before generic migration begins in earnest.
 
 **Deliverables:** integrate all supported built-in EPs incrementally in their existing applicable runtime lanes.
 Built-in EPs run through the GoogleTest adapter in `onnxruntime_provider_test`, so lanes that already run that binary
-need only the generated cases and reasoned skip lists; plugin lanes run the standalone runner with a plugin profile.
-See the [readiness plan's hosts and phases](migration_readiness_plan.md#conformance-hosts).
+need only the generated cases and skip lists, with a reason for each skip; plugin lanes run the standalone runner with a
+plugin profile. See the [readiness plan's hosts and phases](migration_readiness_plan.md#conformance-hosts).
 
 **Dependencies:** use package 1's shared build/generation/report contract once stable; adoption need not wait for
 package 2's external-consumer validation. For each provider, establish its owner, runtime lanes/devices, shared-runtime

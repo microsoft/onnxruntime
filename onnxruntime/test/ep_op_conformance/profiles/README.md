@@ -9,4 +9,4 @@ without a profile skips no cases. The [built-in profile contract](../docs/TEST_C
 the format.
 
 The build replaces its copy of this directory whenever a profile changes, so removing a skip takes effect in the next
-build. Keep skips specific and reasoned, and remove them when the EP gains support.
+build. Keep skips specific, give each its reason, and remove them when the EP gains support.

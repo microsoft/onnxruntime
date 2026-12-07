@@ -79,7 +79,7 @@ claims the node can still depend on its runtime or device and must be confirmed 
 | CUDA | Kernel | Kernels | [Windows](../../../../.github/workflows/windows_cuda.yml), [Linux](../../../../.github/workflows/linux_cuda_ci.yml), no-cuDNN variants, and CUDA plugin lanes ([Windows](../../../../.github/workflows/windows_cuda_plugin.yml), [Linux](../../../../.github/workflows/linux_cuda_plugin_ci.yml)) | Adapter for built-in lanes; runner with a plugin profile for plugin lanes |
 | DirectML | Kernel | Kernels | [Windows GPU](../../../../.github/workflows/windows_dml.yml) | Adapter; establish a passing run on the GPU lane |
 | WebGPU | Kernel | Kernels | [Windows built-in and plugin](../../../../.github/workflows/windows_webgpu.yml), macOS | Adapter for built-in lanes; runner for the plugin lane; browser needs a JS host |
-| XNNPACK | Kernel, last axis only (all three cases) | Not supported | [Windows x64](../../../../.github/workflows/windows_x64_release_xnnpack.yml), macOS arm64 Debug, iOS simulator | Adapter; Softmax only, with a reasoned Transpose skip |
+| XNNPACK | Kernel, last axis only (all three cases) | Not supported | [Windows x64](../../../../.github/workflows/windows_x64_release_xnnpack.yml), macOS arm64 Debug, iOS simulator | Adapter; Softmax only, with a Transpose skip that states its reason |
 | QNN | Op builder; opset below 13 reshapes to 2D | Op builder | None: QNN workflows no longer run in CI | Not in scope |
 | CoreML | Op builder; opset below 13 reshapes to 2D | Op builder | macOS (NeuralNetwork and ML Program formats) | Adapter, both formats; iOS lane not required |
 | NNAPI | Op builder; opset below 13 reshapes to 2D | Op builder, rank 1 to 4 | [Android emulator full build](../../../../.github/workflows/android.yml) | Adapter; minimal-build lane not required |
@@ -146,8 +146,8 @@ Built-in lanes need only the generated cases and skip lists, since they already 
 migrated C++ test requires the cases in every lane that ran it, so every such lane installs onnx and numpy (the
 packages in `onnxruntime/test/ep_op_conformance/tools/requirements.txt`) before configuring, and lanes that build and
 test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in profiles) to the test job. An EP
-that fails a case gets a reasoned skip in its built-in profile rather than turning generation off. Plugin lanes add a
-runner step with a plugin profile; they also build the shared ORT runtime that the runner loads, and set
+that fails a case gets a skip, with its reason, in its built-in profile rather than turning generation off. Plugin lanes
+add a runner step with a plugin profile; they also build the shared ORT runtime that the runner loads, and set
 `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
 ([windows_webgpu.yml](../../../../.github/workflows/windows_webgpu.yml)) is the first, with the profile
 [`plugin-ep-webgpu/test/ep_op_conformance_profile.json`](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
@@ -213,7 +213,7 @@ results on every applicable lane. Format or runner extensions needed by a family
 
 | Risk | Mitigation |
 | --- | --- |
-| Corpus cases fail on EPs that `OpTester` silently ran on CPU | Assignment checks surface this; record reasoned skips instead of weakening checks |
+| Corpus cases fail on EPs that `OpTester` silently ran on CPU | Assignment checks surface this; record skips with their reasons instead of weakening checks |
 | One EP's enablement stalls the gate | Enable in independent waves; track each lane separately |
 | GPU and device runner capacity | Reuse existing test jobs rather than adding jobs |
 | Generated cases must reach every lane's test data | Generate cases in the build so existing test-data delivery carries them |

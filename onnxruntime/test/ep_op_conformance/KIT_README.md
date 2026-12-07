@@ -22,7 +22,7 @@ test with an earlier ORT version, use the kit for that version. The runtime must
 ## How it works
 
 Use the same models, inputs, authored expected outputs, and comparison policies across providers. Your target profile
-selects the plugin, its device and options, and any reasoned case exclusions.
+selects the plugin, its device and options, and any case exclusions, each with its reason.
 
 ```text
 case artifacts + plugin target profile

@@ -443,7 +443,7 @@ Packaging in PR CI should exercise the eventual release-preparation path, but ep
 release kits. Release/nightly ownership, version policy, publication, and platform coverage remain separate follow-up
 work. `tools/create_cases_from_json.py` supports
 fresh output only, with no caching or incremental generation. Publish the complete shared case set for a commit;
-profiles declare reasoned provider exclusions. `tools/package_kit.py` packages a kit from an ORT build. A
+profiles declare provider exclusions, each with its reason. `tools/package_kit.py` packages a kit from an ORT build. A
 release installation/publication interface is not implemented.
 
 An external EP should test against at least:
@@ -574,9 +574,9 @@ ONNX, and protobuf versions.
 Independent EP workflows may initially regenerate using the same source revision and compatible producer dependencies,
 recording their actual versions. PR changes use their own cases/generator, not a mutable latest-main archive or a cache
 treated as authority. No
-cross-workflow artifact service is required. Profiles contain setup and reasoned support exclusions, never alternate
-goldens, models, tolerances, or validators. Retain reports/logs even on failure, with exact case selection, revisions,
-runtime/profile identity, and available plugin/device provenance.
+cross-workflow artifact service is required. Profiles contain setup and support exclusions with their reasons, never
+alternate goldens, models, tolerances, or validators. Retain reports/logs even on failure, with exact case selection,
+revisions, runtime/profile identity, and available plugin/device provenance.
 
 ### Kit and plugin validation
 
@@ -591,8 +591,8 @@ and scenario checks rather than maintaining a second corpus or validation framew
 
 Use an explicit bounded selection: the sample plugin supports static equal-shape float32 Mul, including scalar and
 initializer cases, but not Add. Require known-supported IDs to pass with target assignment. Wrong expected Mul must
-fail comparison; unskipped Add must fail session creation because CPU fallback is disabled. A reasoned Add skip must
-coexist with mandatory supported passes. Invalid libraries/devices, malformed artifacts/profiles,
+fail comparison; unskipped Add must fail session creation because CPU fallback is disabled. An Add skip with a reason
+must coexist with mandatory supported passes. Invalid libraries/devices, malformed artifacts/profiles,
 and all-skipped selections must produce their intended failure or error, not merely any nonzero exit; unmatched skips
 must appear in `unmatched_skips`. Missing runtime
 dependencies cannot satisfy a negative test. Do not auto-skip failures or require this fixture to support the growing

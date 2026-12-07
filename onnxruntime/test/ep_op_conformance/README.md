@@ -59,7 +59,7 @@ already exists, so remove earlier output first.
 ## Authoring operator tests
 
 Keep models, inputs, authored expected outputs, and comparisons provider-neutral. Put EP-specific options and
-reasoned exclusions in target profiles, so that every provider runs the same cases.
+exclusions in target profiles, each with its reason, so that every provider runs the same cases.
 
 Author cases as JSON definitions in `definitions/`, one file per operator, for example `definitions/ai.onnx.Mul.json`.
 This definition file contains one case, an elementwise multiplication of two vectors:
@@ -187,8 +187,8 @@ means the test is not migrated.
 3. Add the exported case object, from the `cases` array of the exported file, to its operator's definition file. Run
    the generated case on the built-in EPs with the adapter, alongside the original C++ test. Audit assertions outside
    the exported data, such as custom checks on fetched outputs, guards, error expectations, and provider-dependent
-   behavior. For each provider the C++ test excludes, add a reasoned profile exclusion for the case, or drop a stale
-   exclusion.
+   behavior. For each provider the C++ test excludes, add a profile exclusion for the case, with its reason, or drop a
+   stale exclusion.
 4. Check in the definition file. CI generates the cases from every file in `definitions/` and runs them in each
    enabled EP lane.
 5. Delete the C++ test only when every lane where it runs executes the replacement as a blocking check. Until then,
