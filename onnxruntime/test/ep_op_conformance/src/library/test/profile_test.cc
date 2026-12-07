@@ -16,7 +16,7 @@ TEST(ProfileTest, PluginProfile) {
   auto json = PluginProfile();
   json["device_index"] = 2;
   json["options"] = {{"key", "value"}};
-  json["skips"] = {{"case.id", "reason"}};
+  json["skips"] = {{"case.id", "reason"}, {"ai.onnx.Mul.*", "group reason"}};
   const auto profile = ParseProfile(json);
   ASSERT_TRUE(profile.ok()) << profile.status().message();
   ASSERT_TRUE(profile.value().plugin.has_value());
@@ -25,6 +25,7 @@ TEST(ProfileTest, PluginProfile) {
   EXPECT_EQ(profile.value().plugin->device_index, 2u);
   EXPECT_EQ(profile.value().options.at("key"), "value");
   EXPECT_EQ(profile.value().skips.at("case.id"), "reason");
+  EXPECT_EQ(profile.value().skips.at("ai.onnx.Mul.*"), "group reason");
 }
 
 TEST(ProfileTest, BuiltinProfile) {
@@ -61,6 +62,11 @@ TEST(ProfileTest, InvalidFieldsRejected) {
   EXPECT_TRUE(rejected("skips", Json{{"case.id", 1}}));
   EXPECT_TRUE(rejected("skips", Json{{"case.id", ""}}));
   EXPECT_TRUE(rejected("skips", Json{{"", "reason"}}));
+  // A wildcard may only end a key, as ".*".
+  EXPECT_TRUE(rejected("skips", Json{{"*", "reason"}}));
+  EXPECT_TRUE(rejected("skips", Json{{".*", "reason"}}));
+  EXPECT_TRUE(rejected("skips", Json{{"*.Mul.*", "reason"}}));
+  EXPECT_TRUE(rejected("skips", Json{{"ai.onnx.Mul.opset1*", "reason"}}));
   // The library's location is platform-specific, so it is supplied by the host, not the profile.
   EXPECT_TRUE(rejected("library", "plugin.dll"));
   EXPECT_TRUE(rejected("unknown", 1));

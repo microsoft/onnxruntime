@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "kind": "builtin",
+  "ep_name": "CoreMLExecutionProvider",
+  "skips": {
+    "ai.onnx.Transpose.*": "CoreML EP does not take partitions that contain only trivial ops such as Transpose, so a Transpose-only graph runs on CPU"
+  }
+}

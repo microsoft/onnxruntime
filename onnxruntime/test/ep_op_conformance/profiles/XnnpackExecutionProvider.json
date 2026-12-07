@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "kind": "builtin",
+  "ep_name": "XnnpackExecutionProvider",
+  "skips": {
+    "ai.onnx.Add.*": "XNNPACK EP has no Add kernel",
+    "ai.onnx.Mul.*": "XNNPACK EP has no Mul kernel",
+    "ai.onnx.Transpose.*": "XNNPACK EP has no Transpose kernel"
+  }
+}

@@ -168,6 +168,28 @@ TEST(EpCaseRunnerTest, EveryDatasetRuns) {
   EXPECT_EQ(result.reason, "Output mismatch at element 1");
 }
 
+TEST(EpCaseRunnerTest, GroupSkips) {
+  const std::vector<Case> cases{MakeCase("ai.onnx.Mul.opset14.scalar"), MakeCase("ai.onnx.Mul.opset13.scalar"),
+                                MakeCase("ai.onnx.Mul.opset13.vector"), MakeCase("ai.onnx.Add.opset14.scalar"),
+                                MakeCase("custom")};
+  FakeEpCaseRunner runner({{"ai.onnx.Mul.*", "operator"},
+                           {"ai.onnx.Mul.opset13.*", "opset"},
+                           {"ai.onnx.Mul.opset13.scalar", "case"},
+                           {"ai.onnx.*", "not an operator group"},
+                           {"ai.onnx.Mul", "not a case ID"},
+                           {"custom.*", "not a generated case ID"}});
+  const auto report = runner.RunAll(cases);
+  ASSERT_EQ(report.results.size(), 5U);
+  // The most specific matching skip applies.
+  EXPECT_EQ(report.results[0].reason, "operator");
+  EXPECT_EQ(report.results[1].reason, "case");
+  EXPECT_EQ(report.results[2].reason, "opset");
+  EXPECT_EQ(report.results[3].outcome, Outcome::kPass);
+  EXPECT_EQ(report.results[4].outcome, Outcome::kPass);
+  EXPECT_EQ(report.skipped, 3U);
+  EXPECT_EQ(report.unmatched_skips, (std::vector<std::string>{"ai.onnx.*", "ai.onnx.Mul", "custom.*"}));
+}
+
 TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   const std::vector<Case> cases{MakeCase("a"), MakeCase("b")};
   EXPECT_TRUE(FakeEpCaseRunner({{"a", "reason"}}).UnmatchedSkips(cases).empty());

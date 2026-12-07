@@ -3,8 +3,11 @@
 
 #include "ort_ep_op_conformance/ep_case_runner.h"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <set>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -65,20 +68,49 @@ Status RunDataset(CaseSession& session, const Case& test_case, const Dataset& da
   return Status();
 }
 
+// The skip keys that select a case, from most to least specific: its ID and, for an ID of the generated form
+// <domain>.<operator>.opset<version>.<variant>, <domain>.<operator>.opset<version>.* and <domain>.<operator>.*.
+std::vector<std::string> SkipKeys(const std::string& id) {
+  std::vector<std::string> keys{id};
+  const auto variant_dot = id.rfind('.');
+  if (variant_dot == std::string::npos || variant_dot == 0 || variant_dot == id.size() - 1) {
+    return keys;
+  }
+  const auto opset_dot = id.rfind('.', variant_dot - 1);
+  if (opset_dot == std::string::npos || opset_dot == 0) {
+    return keys;
+  }
+  const std::string_view opset(id.data() + opset_dot + 1, variant_dot - opset_dot - 1);
+  constexpr std::string_view kOpset = "opset";
+  if (opset.size() <= kOpset.size() || !opset.starts_with(kOpset) ||
+      !std::all_of(opset.begin() + kOpset.size(), opset.end(),
+                   [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; })) {
+    return keys;
+  }
+  const auto operator_dot = id.rfind('.', opset_dot - 1);
+  if (operator_dot == std::string::npos || operator_dot == 0 || operator_dot == opset_dot - 1) {
+    return keys;
+  }
+  keys.push_back(id.substr(0, variant_dot) + ".*");
+  keys.push_back(id.substr(0, opset_dot) + ".*");
+  return keys;
+}
+
 }  // namespace
 
 EpCaseRunner::EpCaseRunner(std::string ep_name, Skips skips) : ep_name_(std::move(ep_name)), skips_(std::move(skips)) {}
 
 std::vector<std::string> EpCaseRunner::UnmatchedSkips(std::span<const Case> test_cases) const {
-  std::set<std::string> ids;
+  std::set<std::string> keys;
   for (const auto& test_case : test_cases) {
-    ids.insert(test_case.id);
+    const auto case_keys = SkipKeys(test_case.id);
+    keys.insert(case_keys.begin(), case_keys.end());
   }
   std::vector<std::string> unmatched;
-  for (const auto& [id, reason] : skips_) {
+  for (const auto& [key, reason] : skips_) {
     static_cast<void>(reason);
-    if (!ids.count(id)) {
-      unmatched.push_back(id);
+    if (!keys.count(key)) {
+      unmatched.push_back(key);
     }
   }
   return unmatched;
@@ -101,9 +133,17 @@ CaseResult EpCaseRunner::Run(const Case& test_case) {
   // The CPU EP is the fallback, so only other EPs disable it.
   settings.disable_cpu_fallback = ep_name_ != "CPUExecutionProvider";
 
-  if (const auto profile_skip = skips_.find(test_case.id); profile_skip != skips_.end()) {
+  const std::string* profile_skip = nullptr;
+  for (const auto& key : SkipKeys(test_case.id)) {
+    if (const auto skip = skips_.find(key); skip != skips_.end()) {
+      profile_skip = &skip->second;
+      break;
+    }
+  }
+
+  if (profile_skip) {
     result.outcome = Outcome::kSkip;
-    result.reason = profile_skip->second;
+    result.reason = *profile_skip;
   } else if (auto created = CreateSession(test_case, settings); !created.ok()) {
     fail("session", created.status());
   } else if (const auto* host_skip = std::get_if<SkipCase>(&created.value())) {

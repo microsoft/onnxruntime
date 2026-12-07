@@ -19,7 +19,8 @@
 
 namespace ort_ep_op_conformance {
 
-// Case ID to the reason the case is skipped on an EP.
+// Skip key to the reason the matching cases are skipped on an EP. A key is a case ID, or a group of generated cases:
+// <domain>.<operator>.* or <domain>.<operator>.opset<version>.*.
 using Skips = std::map<std::string, std::string>;
 
 // How to register a plugin EP library and select its device. The library's location is supplied by the host.

@@ -59,9 +59,14 @@ Result<Profile> ParseProfile(const Json& json) {
     if (!parsed.ok()) {
       return parsed.status();
     }
-    for (const auto& [id, reason] : parsed.value()) {
-      if (id.empty() || reason.empty()) {
+    for (const auto& [key, reason] : parsed.value()) {
+      if (key.empty() || reason.empty()) {
         return Status::Error("Skips must map case IDs to nonempty reasons");
+      }
+      const auto wildcard = key.find('*');
+      if (wildcard != std::string::npos && (wildcard != key.size() - 1 || key.size() < 3 || key[key.size() - 2] != '.')) {
+        return Status::Error("Invalid skip key '" + key +
+                             "': skip keys are case IDs, <domain>.<operator>.*, or <domain>.<operator>.opset<version>.*");
       }
     }
     profile.skips = std::move(parsed.value());
