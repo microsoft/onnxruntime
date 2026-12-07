@@ -244,7 +244,7 @@ TEST_F(FoldContribTest, InvalidDeviceMetadataMutesBeforeRingAccess) {
     if (kind >= 3) bit = 4;
     if (kind == 3) ctl[7] = -1;
     if (kind == 4) ctl[1] = -1;
-    if (kind == 5) head_rows = 5;
+    if (kind == 5) head_rows = 3;  // more rows than head_rows
     f.ctl.Upload(ctl);
     ASSERT_TRUE(f.Run(4, head_rows).IsOK());
     Check(cudaDeviceSynchronize());
@@ -254,6 +254,27 @@ TEST_F(FoldContribTest, InvalidDeviceMetadataMutesBeforeRingAccess) {
     EXPECT_EQ(f.Context(), (std::vector<int64_t>{-1, -2}));
     EXPECT_EQ(f.ring.Read(), std::vector<int64_t>(kRecords * 8, kUntouched));
   }
+}
+
+// ctl[14] in 1 through rows - 1 is the active verify row count: the rows from it on were not computed, so acceptance
+// stops there. A request may also provide fewer rows than head_rows.
+TEST_F(FoldContribTest, ActiveVerifyRowsCapAcceptance) {
+  Fixture f;
+  for (const int active : {1, 2, 5}) {
+    SCOPED_TRACE(active);
+    f.Reset(8, 7);  // every draft matches
+    auto ctl = f.ctl.Read();
+    ctl[14] = active;
+    f.ctl.Upload(ctl);
+    ASSERT_TRUE(f.Run(8, 8).IsOK());
+    Check(cudaDeviceSynchronize());
+    EXPECT_EQ(f.Ctl()[6], active - 1);
+    EXPECT_EQ(f.Ctl()[14], active);
+  }
+  f.Reset(4, 3);
+  ASSERT_TRUE(f.Run(4, 8).IsOK());
+  Check(cudaDeviceSynchronize());
+  ExpectCommitted(f, 4, 0, 3, 0);
 }
 
 TEST_F(FoldContribTest, ValidationStatusIsPublished) {

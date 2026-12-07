@@ -5,6 +5,7 @@ VERS_1.0 {
     CreateEpFactories;
     ReleaseEpFactory;
     OrtCudaMatMulPacked*;
+    OrtCudaDecodeActiveRowsRunConfigKey;
     _binary_*;
 
   # Hide everything else.

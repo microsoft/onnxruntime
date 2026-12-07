@@ -261,6 +261,10 @@ void kernel_launcher(int kernel_arch, Params& params, cudaStream_t s);
 
 bool is_supported(int device_arch, int kernel_arch, KernelType kernel_type);
 
+// BF16 × symmetric INT4 with group size 32 and SM80-interleaved weights.
+bool LaunchBf16Int4ShortGemm(const Params& params, cudaStream_t stream);
+bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
+
 // Dequantizes symmetric INT8 weights in the SM80-interleaved layout that kernel_launcher reads for packing arch 80
 // into a row-major [n, k] matrix of the activation type of `type` (an FP16/BF16 Int8Groupwise kernel type).
 // `scales` is [k / group_size, n] and the weights are value + 128. Returns false without launching when the shape or

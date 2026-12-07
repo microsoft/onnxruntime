@@ -321,6 +321,13 @@ class MatMulNBits final : public CudaKernel {
                 "Invalid MatMulNBits wave-aware GEMV option '", wave_aware, "': expected 0 or 1.");
     wave_aware_gemv_ = wave_aware == "1" && std::is_same_v<T, MLFloat16> && sm_ / 10 == 12 &&
                        nbits_ == 4 && !has_zero_points_ && FpAIntBPackingSmForKernel() == 80;
+    const std::string short_gemm =
+        ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaFpAIntBShortGemm, "ORT_FPA_INTB_SHORT_GEMM");
+    ORT_ENFORCE(short_gemm.empty() || short_gemm == "0" || short_gemm == "1",
+                "Invalid MatMulNBits short GEMM option '", short_gemm, "': expected 0 or 1.");
+    short_gemm_ = short_gemm == "1" && std::is_same_v<T, BFloat16> && sm_ / 10 == 12 && nbits_ == 4 &&
+                  block_size_ == 32 && !has_zero_points_ && !has_g_idx_ && !has_bias_ &&
+                  FpAIntBPackingSmForKernel() == 80;
     m_chunk_size_ = ParseMatMulNBitsMChunkSize(ResolveFpAIntBConfigOrEnv(
         info, kOrtSessionOptionsCudaMatMulNBitsMChunkSize, kMChunkSizeEnvVar));
     m_chunk_size_ = static_cast<int>(FpAIntBProfileSafeMCap(m_chunk_size_));
@@ -536,6 +543,8 @@ class MatMulNBits final : public CudaKernel {
   int paired_gemv_mode_{0};
   bool has_fpA_intB_gemm_{false};
   bool wave_aware_gemv_{false};
+  // kOrtSessionOptionsCudaFpAIntBShortGemm resolved with the shape and device conditions it needs.
+  bool short_gemm_{false};
   bool tensor_core_gemv_{true};
   int64_t weight_prepacked_{kMatMulNBitsWeightNotPrepacked};
   // Max rows of A per fpA_intB launch; 0 disables M chunking.
