@@ -2,3 +2,5 @@ EXPORTS
    GetProvider
    CreateEpFactories
    ReleaseEpFactory
+   OrtCudaMoeSetDeviceElasticReclaimBytes
+   OrtCudaMoeTrySetDeviceElasticReclaimBytes

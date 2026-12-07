@@ -13,6 +13,8 @@
 #include "onnxruntime_cxx_api.h"
 
 #include "cuda_ep_factory.h"
+#include "core/providers/cuda/cuda_moe_elastic_api.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "ep/api.h"  // onnxruntime::ep::ApiInit(), onnxruntime::ep::Api()
 
 #ifndef _WIN32
@@ -20,6 +22,10 @@
 #else
 #define EXPORT_SYMBOL
 #endif
+
+namespace {
+std::atomic<const OrtApi*> g_plugin_ort_api{nullptr};
+}  // namespace
 
 extern "C" {
 
@@ -72,6 +78,7 @@ EXPORT_SYMBOL OrtStatus* CreateEpFactories(
   }
 
   const OrtApi* ort_api = &onnxruntime::ep::Api().ort;
+  g_plugin_ort_api.store(ort_api, std::memory_order_release);
   const OrtEpApi* ep_api = &onnxruntime::ep::Api().ep;
 
   if (default_logger == nullptr) {
@@ -135,6 +142,31 @@ EXPORT_SYMBOL OrtStatus* CreateEpFactories(
 EXPORT_SYMBOL OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
   delete static_cast<onnxruntime::cuda_plugin::CudaEpFactory*>(factory);
   return nullptr;
+}
+
+EXPORT_SYMBOL OrtStatus* OrtCudaMoeTrySetDeviceElasticReclaimBytes(int device_id,
+                                                                   uint64_t reclaim_bytes,
+                                                                   uint64_t* out_evicted_bytes) noexcept {
+  const OrtApi* ort_api = g_plugin_ort_api.load(std::memory_order_acquire);
+  auto make_status = [ort_api](OrtErrorCode code, const char* msg) noexcept -> OrtStatus* {
+    return ort_api ? ort_api->CreateStatus(code, msg) : reinterpret_cast<OrtStatus*>(uintptr_t{1});
+  };
+  if (out_evicted_bytes == nullptr) {
+    return make_status(ORT_INVALID_ARGUMENT, "OrtCudaMoeTrySetDeviceElasticReclaimBytes: out_evicted_bytes is null.");
+  }
+  uint64_t evicted = 0;
+  onnxruntime::common::Status st =
+      onnxruntime::cuda::QMoESessionController::TrySetDeviceElasticReclaimBytes(device_id, reclaim_bytes, evicted);
+  if (!st.IsOK()) {
+    const OrtErrorCode code = (st.Code() == onnxruntime::common::INVALID_ARGUMENT) ? ORT_INVALID_ARGUMENT : ORT_FAIL;
+    return make_status(code, st.ErrorMessage().c_str());
+  }
+  *out_evicted_bytes = evicted;
+  return nullptr;
+}
+
+EXPORT_SYMBOL uint64_t OrtCudaMoeSetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes) noexcept {
+  return onnxruntime::cuda::QMoESessionController::SetDeviceElasticReclaimBytes(device_id, reclaim_bytes);
 }
 
 }  // extern "C"

@@ -100,12 +100,30 @@ void Avx2Int2GemmRange(const uint8_t* weights, const uint16_t* scales, const uin
                        bool scale_is_bf16, bool bias_is_bf16,
                        int64_t n_total, int64_t k, const float* a_reordered, int64_t m,
                        float* out, int64_t out_stride, int64_t n_begin, int64_t n_end);
+void Avx2Nvfp4GemmRange(const uint8_t* weights, const uint8_t* block_scales, float global_scale,
+                        const uint16_t* bias, bool bias_is_bf16, int64_t n_total, int64_t k,
+                        const float* a_reordered, int64_t m, float* out, int64_t out_stride,
+                        int64_t n_begin, int64_t n_end, bool round_scale_bf16);
+void Avx2Mxfp4GemmRange(const uint8_t* weights, const uint8_t* block_scales, float global_scale,
+                        const uint16_t* bias, bool bias_is_bf16, int64_t n_total, int64_t k,
+                        const float* a_reordered, int64_t m, float* out, int64_t out_stride,
+                        int64_t n_begin, int64_t n_end, bool round_scale_bf16);
+void Avx2ReorderNvfp4Row(const float* src, float* dst, int64_t k) noexcept;
+void Avx2Nvfp4SwiGlu32Pairs(const float* tmp_row, const float* bias_f32, const SwiGluParams& swiglu,
+                            bool bf16_boundaries, bool fp16_boundaries, float* dst32) noexcept;
 void Avx2HalfBitsToFloatRow(const uint16_t* src, float* dst, int64_t count);
 void Avx2FloatToHalfBitsRow(const float* src, uint16_t* dst, int64_t count);
 void Avx2BFloat16BitsToFloatRow(const uint16_t* src, float* dst, int64_t count);
 void Avx2FloatToBFloat16BitsRow(const float* src, uint16_t* dst, int64_t count);
 float Avx2RoundFp16Scalar(float v) noexcept;
 void Avx2RoundFp16InPlace(float* buf, int64_t count) noexcept;
+void Avx2ReorderInt4Row(const float* src, float* dst, int64_t k) noexcept;
+void Avx2ReorderInt2Row(const float* src, float* dst, int64_t k) noexcept;
+void Avx2SwiGluInterleavedPairs(const float* row_tmp, const uint16_t* bias_u16, bool bias_is_bf16,
+                                bool round_proj_before_bias, int64_t pair_count,
+                                float alpha, float beta, float limit,
+                                bool bf16_boundaries, bool fp16_boundaries,
+                                int out_order, float* dst, bool zero_inf_silu_limit = false) noexcept;
 }  // namespace detail
 #endif
 
@@ -139,6 +157,13 @@ void Avx512HalfBitsToFloatRow(const uint16_t* src, float* dst, int64_t count);
 void Avx512FloatToHalfBitsRow(const float* src, uint16_t* dst, int64_t count);
 void Avx512BFloat16BitsToFloatRow(const uint16_t* src, float* dst, int64_t count);
 void Avx512FloatToBFloat16BitsRow(const float* src, uint16_t* dst, int64_t count);
+void Avx512ReorderInt4Row(const float* src, float* dst, int64_t k) noexcept;
+void Avx512ReorderInt2Row(const float* src, float* dst, int64_t k) noexcept;
+void Avx512SwiGluInterleavedPairs(const float* row_tmp, const uint16_t* bias_u16, bool bias_is_bf16,
+                                  bool round_proj_before_bias, int64_t pair_count,
+                                  float alpha, float beta, float limit,
+                                  bool bf16_boundaries, bool fp16_boundaries,
+                                  int out_order, float* dst, bool zero_inf_silu_limit = false) noexcept;
 void SetFp4Group8MaskOverride(int mask) noexcept;
 }  // namespace detail
 #endif
@@ -2262,6 +2287,18 @@ int ReorderedPosition(int k_offset_in_block) {
 }
 
 void ReorderActivationRow(const float* src, float* dst, int64_t k) {
+#if QMOE_COMPILER_SUPPORTS_AVX512
+  if (CpuHasAvx512() && (k % 32) == 0) {
+    detail::Avx512ReorderInt4Row(src, dst, k);
+    return;
+  }
+#endif
+#if QMOE_COMPILER_SUPPORTS_AVX2
+  if (CpuHasAvx2FmaF16c() && (k % 32) == 0) {
+    detail::Avx2ReorderInt4Row(src, dst, k);
+    return;
+  }
+#endif
   for (int64_t kb = 0; kb < k / kBlockSize; ++kb) {
     const float* s = src + kb * kBlockSize;
     float* d = dst + kb * kBlockSize;
@@ -2284,6 +2321,18 @@ void ReorderRawInt4ActivationRow(const float* src, float* dst, int64_t k) {
 }
 
 void ReorderInt2ActivationRow(const float* src, float* dst, int64_t k) {
+#if QMOE_COMPILER_SUPPORTS_AVX512
+  if (CpuHasAvx512() && (k % 64) == 0) {
+    detail::Avx512ReorderInt2Row(src, dst, k);
+    return;
+  }
+#endif
+#if QMOE_COMPILER_SUPPORTS_AVX2
+  if (CpuHasAvx2FmaF16c() && (k % 64) == 0) {
+    detail::Avx2ReorderInt2Row(src, dst, k);
+    return;
+  }
+#endif
   for (int64_t kb64 = 0; kb64 < k / 64; ++kb64) {
     const float* s = src + kb64 * 64;
     float* d = dst + kb64 * 64;
@@ -2391,6 +2440,12 @@ void TransposeInt4Scales(const uint16_t* src, uint16_t* dst, int64_t rows, int64
 }
 
 void ReorderNvfp4ActivationRow(const float* src, float* dst, int64_t k) {
+#if QMOE_COMPILER_SUPPORTS_AVX2
+  if (CpuHasAvx2FmaF16c() && (k % 32) == 0) {
+    detail::Avx2ReorderNvfp4Row(src, dst, k);
+    return;
+  }
+#endif
   const int64_t k_pairs = k / 32;
   for (int64_t kp = 0; kp < k_pairs; ++kp) {
     const float* s = src + kp * 32;
@@ -2550,20 +2605,47 @@ void Fc1SwiGluRange(const ExpertBlockLayout& layout, const uint8_t* block, const
   for (int64_t nb = n_begin; nb < n_end; nb += kChunk) {
     const int64_t ne = std::min(nb + kChunk, n_end);
     GemmRange(w, s, bias, n_total, layout.hidden, x_reordered, m, tmp, kChunk, nb, ne, force_scalar);
-    for (int64_t n = nb; n < ne; n += 2) {
-      const int64_t j = n / 2;
-      const int pos = ReorderedPosition(static_cast<int>(j % 32));
-      for (int64_t r = 0; r < m; ++r) {
-        const float gate_projection = tmp[r * kChunk + (n - nb)];
-        const float up_projection = tmp[r * kChunk + (n - nb) + 1];
+    for (int64_t r = 0; r < m; ++r) {
+      const float* row_tmp = tmp + r * kChunk;
+      float* row_out = inter_reordered + r * layout.inter;
+#if QMOE_COMPILER_SUPPORTS_AVX512
+      if (!force_scalar && !swiglu.is_situ && CpuHasAvx512() && ((nb & 63) == 0) && (((ne - nb) & 63) == 0) &&
+          std::isfinite(swiglu.alpha) && std::isfinite(swiglu.beta)) {
+        detail::Avx512SwiGluInterleavedPairs(row_tmp, nullptr, false, fp16_boundaries, (ne - nb) / 2,
+                                             swiglu.alpha, swiglu.beta, swiglu.limit,
+                                             false, fp16_boundaries, 1, row_out + (nb / 2));
+        continue;
+      }
+#endif
+#if QMOE_COMPILER_SUPPORTS_AVX2
+      if (!force_scalar && !swiglu.is_situ && CpuHasAvx2FmaF16c() && ((nb & 63) == 0) && (((ne - nb) & 63) == 0) &&
+          std::isfinite(swiglu.alpha) && std::isfinite(swiglu.beta)) {
+        detail::Avx2SwiGluInterleavedPairs(row_tmp, nullptr, false, fp16_boundaries, (ne - nb) / 2,
+                                           swiglu.alpha, swiglu.beta, swiglu.limit,
+                                           false, fp16_boundaries, 1, row_out + (nb / 2));
+        continue;
+      }
+#endif
+      for (int64_t n = nb; n < ne; n += 2) {
+        const int64_t j = n / 2;
+        const int pos = ReorderedPosition(static_cast<int>(j % 32));
+        const float gate_projection = row_tmp[n - nb];
+        const float up_projection = row_tmp[(n - nb) + 1];
         float gate = fp16_boundaries ? BoundaryFloat16::Round(gate_projection) : gate_projection;
         float value = fp16_boundaries ? BoundaryFloat16::Round(up_projection) : up_projection;
-        if (std::isfinite(swiglu.limit)) {
-          gate = std::min(gate, swiglu.limit);
-          value = std::clamp(value, -swiglu.limit, swiglu.limit);
+        float act;
+        if (swiglu.is_situ) {
+          const float act_g = (swiglu.alpha * std::tanh(gate / swiglu.alpha)) * (1.0f / (1.0f + std::exp(-gate)));
+          const float act_u = (swiglu.beta > 0.0f) ? (swiglu.beta * std::tanh(value / swiglu.beta)) : value;
+          act = act_g * act_u;
+        } else {
+          if (std::isfinite(swiglu.limit)) {
+            gate = std::min(gate, swiglu.limit);
+            value = std::clamp(value, -swiglu.limit, swiglu.limit);
+          }
+          act = gate / (1.0f + std::exp(-swiglu.alpha * gate)) * (value + swiglu.beta);
         }
-        const float act = gate / (1.0f + std::exp(-swiglu.alpha * gate)) * (value + swiglu.beta);
-        inter_reordered[r * layout.inter + (j / 32) * 32 + pos] = fp16_boundaries ? BoundaryFloat16::Round(act) : act;
+        row_out[(j / 32) * 32 + pos] = fp16_boundaries ? BoundaryFloat16::Round(act) : act;
       }
     }
   }
@@ -2645,17 +2727,42 @@ void Int4Fc1SwiGluRange(int64_t hidden, int64_t inter, const Int4ExpertView& vie
     for (int64_t r = 0; r < m; ++r) {
       const float* row_tmp = tmp + r * kChunk;
       float* row_out = inter_reordered + r * inter;
+#if QMOE_COMPILER_SUPPORTS_AVX512
+      if (!force_scalar && !swiglu.is_situ && CpuHasAvx512() && view.weights_are_prepacked && ((nb & 63) == 0) &&
+          (((ne - nb) & 63) == 0) && std::isfinite(swiglu.alpha) && std::isfinite(swiglu.beta)) {
+        detail::Avx512SwiGluInterleavedPairs(row_tmp, nullptr, false, false, (ne - nb) / 2,
+                                             swiglu.alpha, swiglu.beta, swiglu.limit,
+                                             bf16_boundaries, fp16_boundaries, 1, row_out + (nb / 2));
+        continue;
+      }
+#endif
+#if QMOE_COMPILER_SUPPORTS_AVX2
+      if (!force_scalar && !swiglu.is_situ && CpuHasAvx2FmaF16c() && view.weights_are_prepacked && ((nb & 63) == 0) &&
+          (((ne - nb) & 63) == 0) && std::isfinite(swiglu.alpha) && std::isfinite(swiglu.beta)) {
+        detail::Avx2SwiGluInterleavedPairs(row_tmp, nullptr, false, false, (ne - nb) / 2,
+                                           swiglu.alpha, swiglu.beta, swiglu.limit,
+                                           bf16_boundaries, fp16_boundaries, 1, row_out + (nb / 2));
+        continue;
+      }
+#endif
       for (int64_t n = nb; n < ne; n += 2) {
         const int64_t j = n / 2;
         const int pos = view.weights_are_prepacked ? ReorderedPosition(static_cast<int>(j & 31))
                                                    : RawInt4ReorderedPosition(static_cast<int>(j & 31));
         float gate = row_tmp[n - nb];
         float value = row_tmp[(n - nb) + 1];
-        if (has_limit) {
-          gate = std::min(gate, swiglu.limit);
-          value = std::clamp(value, -swiglu.limit, swiglu.limit);
+        float act;
+        if (swiglu.is_situ) {
+          const float act_g = (swiglu.alpha * std::tanh(gate / swiglu.alpha)) * (1.0f / (1.0f + std::exp(-gate)));
+          const float act_u = (swiglu.beta > 0.0f) ? (swiglu.beta * std::tanh(value / swiglu.beta)) : value;
+          act = act_g * act_u;
+        } else {
+          if (has_limit) {
+            gate = std::min(gate, swiglu.limit);
+            value = std::clamp(value, -swiglu.limit, swiglu.limit);
+          }
+          act = gate / (1.0f + std::exp(-swiglu.alpha * gate)) * (value + swiglu.beta);
         }
-        const float act = gate / (1.0f + std::exp(-swiglu.alpha * gate)) * (value + swiglu.beta);
 #if QMOE_COMPILER_SUPPORTS_AVX2
         const float rounded_act = bf16_boundaries   ? RoundBf16Fast(act)
                                   : use_f16c        ? detail::Avx2RoundFp16Scalar(act)
@@ -2770,17 +2877,42 @@ void Int3Fc1SwiGluRange(int64_t hidden, int64_t inter, const Int3ExpertView& vie
     for (int64_t r = 0; r < m; ++r) {
       const float* row_tmp = tmp + r * kChunk;
       float* row_out = inter_natural + r * inter;
+#if QMOE_COMPILER_SUPPORTS_AVX512
+      if (!force_scalar && !swiglu.is_situ && CpuHasAvx512() && ((nb & 31) == 0) && (((ne - nb) & 31) == 0) &&
+          std::isfinite(swiglu.alpha) && std::isfinite(swiglu.beta)) {
+        detail::Avx512SwiGluInterleavedPairs(row_tmp, nullptr, false, false, (ne - nb) / 2,
+                                             swiglu.alpha, swiglu.beta, swiglu.limit,
+                                             bf16_boundaries, fp16_boundaries, 0, row_out + (nb / 2));
+        continue;
+      }
+#endif
+#if QMOE_COMPILER_SUPPORTS_AVX2
+      if (!force_scalar && !swiglu.is_situ && CpuHasAvx2FmaF16c() && ((nb & 15) == 0) && (((ne - nb) & 15) == 0) &&
+          std::isfinite(swiglu.alpha) && std::isfinite(swiglu.beta)) {
+        detail::Avx2SwiGluInterleavedPairs(row_tmp, nullptr, false, false, (ne - nb) / 2,
+                                           swiglu.alpha, swiglu.beta, swiglu.limit,
+                                           bf16_boundaries, fp16_boundaries, 0, row_out + (nb / 2));
+        continue;
+      }
+#endif
       for (int64_t n = nb; n < ne; n += 2) {
         const int64_t j = n / 2;
         const float gate_projection = row_tmp[n - nb];
         const float up_projection = row_tmp[(n - nb) + 1];
         float gate = gate_projection;
         float value = up_projection;
-        if (std::isfinite(swiglu.limit)) {
-          gate = std::min(gate, swiglu.limit);
-          value = std::clamp(value, -swiglu.limit, swiglu.limit);
+        float act;
+        if (swiglu.is_situ) {
+          const float act_g = (swiglu.alpha * std::tanh(gate / swiglu.alpha)) * (1.0f / (1.0f + std::exp(-gate)));
+          const float act_u = (swiglu.beta > 0.0f) ? (swiglu.beta * std::tanh(value / swiglu.beta)) : value;
+          act = act_g * act_u;
+        } else {
+          if (std::isfinite(swiglu.limit)) {
+            gate = std::min(gate, swiglu.limit);
+            value = std::clamp(value, -swiglu.limit, swiglu.limit);
+          }
+          act = gate / (1.0f + std::exp(-swiglu.alpha * gate)) * (value + swiglu.beta);
         }
-        const float act = gate / (1.0f + std::exp(-swiglu.alpha * gate)) * (value + swiglu.beta);
         row_out[j] = bf16_boundaries   ? RoundBf16Fast(act)
                      : fp16_boundaries ? BoundaryFloat16::Round(act)
                                        : act;
@@ -2941,6 +3073,30 @@ bool Int2Fc1SwiGluRange(int64_t hidden, int64_t inter, const Int2ExpertView& vie
     for (int64_t r = 0; r < m; ++r) {
       float* row_tmp = tmp + r * kChunk;
       float* row_out = inter_reordered + r * inter;
+#if QMOE_COMPILER_SUPPORTS_AVX512
+      if (!force_scalar && !swiglu.is_situ && CpuHasAvx512() && view.weights_are_prepacked && !view.bias_is_fp32 &&
+          ((nb & 127) == 0) && (((ne - nb) & 127) == 0) &&
+          std::isfinite(swiglu.alpha) && std::isfinite(swiglu.beta)) {
+        detail::Avx512SwiGluInterleavedPairs(row_tmp, view.fc1_bias ? (view.fc1_bias + nb) : nullptr,
+                                             view.bias_is_bf16, true, (ne - nb) / 2,
+                                             swiglu.alpha, swiglu.beta, swiglu.limit,
+                                             bf16_boundaries, fp16_boundaries, 2, row_out + (nb / 2),
+                                             /*zero_inf_silu_limit=*/true);
+        continue;
+      }
+#endif
+#if QMOE_COMPILER_SUPPORTS_AVX2
+      if (!force_scalar && !swiglu.is_situ && CpuHasAvx2FmaF16c() && view.weights_are_prepacked && !view.bias_is_fp32 &&
+          ((nb & 127) == 0) && (((ne - nb) & 127) == 0) &&
+          std::isfinite(swiglu.alpha) && std::isfinite(swiglu.beta)) {
+        detail::Avx2SwiGluInterleavedPairs(row_tmp, view.fc1_bias ? (view.fc1_bias + nb) : nullptr,
+                                           view.bias_is_bf16, true, (ne - nb) / 2,
+                                           swiglu.alpha, swiglu.beta, swiglu.limit,
+                                           bf16_boundaries, fp16_boundaries, 2, row_out + (nb / 2),
+                                           /*zero_inf_silu_limit=*/true);
+        continue;
+      }
+#endif
       for (int64_t n = nb; n < ne; n += 2) {
         const int64_t j = n / 2;
         const int pos = view.weights_are_prepacked ? Int2ReorderedPosition(static_cast<int>(j & 63))
@@ -2958,15 +3114,22 @@ bool Int2Fc1SwiGluRange(int64_t hidden, int64_t inter, const Int2ExpertView& vie
         };
         float gate = round_projection(row_tmp[n - nb]) + read_bias(n);
         float value = round_projection(row_tmp[(n - nb) + 1]) + read_bias(n + 1);
-        if (has_limit) {
-          gate = std::min(gate, swiglu.limit);
-          value = std::clamp(value, -swiglu.limit, swiglu.limit);
+        float act;
+        if (swiglu.is_situ) {
+          const float act_g = (swiglu.alpha * std::tanh(gate / swiglu.alpha)) * (1.0f / (1.0f + std::exp(-gate)));
+          const float act_u = (swiglu.beta > 0.0f) ? (swiglu.beta * std::tanh(value / swiglu.beta)) : value;
+          act = act_g * act_u;
+        } else {
+          if (has_limit) {
+            gate = std::min(gate, swiglu.limit);
+            value = std::clamp(value, -swiglu.limit, swiglu.limit);
+          }
+          // SiLU's limit is zero when the gate is infinite on the side where exp(-alpha * gate) overflows.
+          const bool silu_limit_is_zero = (swiglu.alpha > 0.0f && gate == -std::numeric_limits<float>::infinity()) ||
+                                          (swiglu.alpha < 0.0f && gate == std::numeric_limits<float>::infinity());
+          const float silu = silu_limit_is_zero ? 0.0f : gate / (1.0f + std::exp(-swiglu.alpha * gate));
+          act = silu * (value + swiglu.beta);
         }
-        // SiLU's limit is zero when the gate is infinite on the side where exp(-alpha * gate) overflows.
-        const bool silu_limit_is_zero = (swiglu.alpha > 0.0f && gate == -std::numeric_limits<float>::infinity()) ||
-                                        (swiglu.alpha < 0.0f && gate == std::numeric_limits<float>::infinity());
-        const float silu = silu_limit_is_zero ? 0.0f : gate / (1.0f + std::exp(-swiglu.alpha * gate));
-        const float act = silu * (value + swiglu.beta);
 #if QMOE_COMPILER_SUPPORTS_AVX2
         const float rounded_act = bf16_boundaries   ? RoundBf16Fast(act)
                                   : use_f16c        ? detail::Avx2RoundFp16Scalar(act)
@@ -3045,6 +3208,13 @@ void Nvfp4GemmRange(const uint8_t* weights, const uint8_t* block_scales, float g
     return;
   }
 #endif
+#if QMOE_COMPILER_SUPPORTS_AVX2
+  if (!force_scalar && CpuHasAvx2FmaF16c() && (k % 32) == 0 && m >= 1 && m <= kMaxRowsPerCall) {
+    detail::Avx2Nvfp4GemmRange(weights, block_scales, global_scale, bias, bias_is_bf16, n_total, k,
+                               a_reordered, m, out, out_stride, n_begin, n_end, round_scale_bf16);
+    return;
+  }
+#endif
   (void)force_scalar;
   ScalarNvfp4GemmRange(weights, block_scales, global_scale, bias, bias_is_bf16, n_total, k,
                        a_reordered, m, out, out_stride, n_begin, n_end, round_scale_bf16);
@@ -3058,6 +3228,13 @@ void Mxfp4GemmRange(const uint8_t* weights, const uint8_t* block_scales, float g
   if (!force_scalar && CpuHasAvx512()) {
     detail::Avx512Mxfp4GemmRange(weights, block_scales, global_scale, bias, bias_is_bf16, n_total, k,
                                  a_reordered, m, out, out_stride, n_begin, n_end, round_scale_bf16);
+    return;
+  }
+#endif
+#if QMOE_COMPILER_SUPPORTS_AVX2
+  if (!force_scalar && CpuHasAvx2FmaF16c() && (k % 32) == 0 && m >= 1 && m <= kMaxRowsPerCall) {
+    detail::Avx2Mxfp4GemmRange(weights, block_scales, global_scale, bias, bias_is_bf16, n_total, k,
+                               a_reordered, m, out, out_stride, n_begin, n_end, round_scale_bf16);
     return;
   }
 #endif
@@ -3085,20 +3262,37 @@ void Nvfp4Fc1SwiGluRange(int64_t hidden, int64_t inter, const Nvfp4ExpertView& v
                      view.bias_is_fp32 ? nullptr : view.fc1_bias, view.bias_is_bf16, n_total, hidden, x_reordered, m,
                      tmp, kChunk, nb, ne, force_scalar, round_scale_bf16);
     }
+    const float* bias_f32 = view.bias_is_fp32 ? reinterpret_cast<const float*>(view.fc1_bias) : nullptr;
+#if QMOE_COMPILER_SUPPORTS_AVX2
+    if (!force_scalar && CpuHasAvx2FmaF16c() && ((nb & 63) == 0) && (ne - nb == kChunk)) {
+      const int64_t j_base = nb / 2;
+      for (int64_t r = 0; r < m; ++r) {
+        detail::Avx2Nvfp4SwiGlu32Pairs(tmp + r * kChunk, bias_f32 ? (bias_f32 + nb) : nullptr, swiglu,
+                                       bf16_boundaries, fp16_boundaries, inter_reordered + r * inter + j_base);
+      }
+      continue;
+    }
+#endif
     for (int64_t n = nb; n < ne; n += 2) {
       const int64_t j = n / 2;
       const int pos = Nvfp4ReorderedPosition(static_cast<int>(j & 31));
       for (int64_t r = 0; r < m; ++r) {
-        const float* bias = view.bias_is_fp32 ? reinterpret_cast<const float*>(view.fc1_bias) : nullptr;
-        const float gate_projection = tmp[r * kChunk + (n - nb)] + (bias ? bias[n] : 0.0f);
-        const float up_projection = tmp[r * kChunk + (n - nb) + 1] + (bias ? bias[n + 1] : 0.0f);
+        const float gate_projection = tmp[r * kChunk + (n - nb)] + (bias_f32 ? bias_f32[n] : 0.0f);
+        const float up_projection = tmp[r * kChunk + (n - nb) + 1] + (bias_f32 ? bias_f32[n + 1] : 0.0f);
         float gate = gate_projection;
         float value = up_projection;
-        if (std::isfinite(swiglu.limit)) {
-          gate = std::min(gate, swiglu.limit);
-          value = std::clamp(value, -swiglu.limit, swiglu.limit);
+        float act;
+        if (swiglu.is_situ) {
+          const float act_g = (swiglu.alpha * std::tanh(gate / swiglu.alpha)) * (1.0f / (1.0f + std::exp(-gate)));
+          const float act_u = (swiglu.beta > 0.0f) ? (swiglu.beta * std::tanh(value / swiglu.beta)) : value;
+          act = act_g * act_u;
+        } else {
+          if (std::isfinite(swiglu.limit)) {
+            gate = std::min(gate, swiglu.limit);
+            value = std::clamp(value, -swiglu.limit, swiglu.limit);
+          }
+          act = gate / (1.0f + std::exp(-swiglu.alpha * gate)) * (value + swiglu.beta);
         }
-        const float act = gate / (1.0f + std::exp(-swiglu.alpha * gate)) * (value + swiglu.beta);
         const float rounded_act = bf16_boundaries   ? RoundBf16Fast(act)
                                   : fp16_boundaries ? BoundaryFloat16::Round(act)
                                                     : act;
@@ -3166,56 +3360,56 @@ void SetFp4Group8MaskForTesting(int mask) noexcept {
 using namespace onnxruntime::contrib::qmoe_shared;
 
 extern "C" {
-int qmoe_shared_expert_forward(const uint8_t* block, int64_t hidden, int64_t inter, const float* x,
-                               int64_t m, float* out, float alpha, float beta, float limit,
-                               int force_scalar) {
+QMOE_SHARED_EXPORT int qmoe_shared_expert_forward(const uint8_t* block, int64_t hidden, int64_t inter, const float* x,
+                                                  int64_t m, float* out, float alpha, float beta, float limit,
+                                                  int force_scalar) {
   ExpertBlockLayout layout;
   if (!MakeExpertBlockLayout(hidden, inter, &layout)) return 0;
   SwiGluParams p{alpha, beta, limit};
   return ExpertForward(layout, block, x, m, p, out, force_scalar != 0) ? 1 : 0;
 }
 
-int qmoe_shared_expert_contribution(const uint8_t* block, int64_t hidden, int64_t inter, const float* x,
-                                    int64_t m, float* out, float alpha, float beta, float limit,
-                                    int force_scalar) {
+QMOE_SHARED_EXPORT int qmoe_shared_expert_contribution(const uint8_t* block, int64_t hidden, int64_t inter, const float* x,
+                                                       int64_t m, float* out, float alpha, float beta, float limit,
+                                                       int force_scalar) {
   ExpertBlockLayout layout;
   if (!MakeExpertBlockLayout(hidden, inter, &layout)) return 0;
   SwiGluParams params{alpha, beta, limit};
   return ExpertForward(layout, block, x, m, params, out, force_scalar != 0, false) ? 1 : 0;
 }
 
-int qmoe_shared_expert_contribution_fp16(const uint8_t* block, int64_t hidden, int64_t inter, const float* x,
-                                         int64_t m, float* out, float alpha, float beta, float limit,
-                                         int force_scalar) {
+QMOE_SHARED_EXPORT int qmoe_shared_expert_contribution_fp16(const uint8_t* block, int64_t hidden, int64_t inter, const float* x,
+                                                            int64_t m, float* out, float alpha, float beta, float limit,
+                                                            int force_scalar) {
   ExpertBlockLayout layout;
   if (!MakeExpertBlockLayout(hidden, inter, &layout)) return 0;
   SwiGluParams params{alpha, beta, limit};
   return ExpertForward(layout, block, x, m, params, out, force_scalar != 0, false, true) ? 1 : 0;
 }
 
-int64_t qmoe_shared_block_bytes(int64_t hidden, int64_t inter) {
+QMOE_SHARED_EXPORT int64_t qmoe_shared_block_bytes(int64_t hidden, int64_t inter) {
   ExpertBlockLayout layout;
   return MakeExpertBlockLayout(hidden, inter, &layout) ? static_cast<int64_t>(layout.stride) : -1;
 }
 
-int qmoe_shared_cpu_has_avx512(void) { return CpuHasAvx512() ? 1 : 0; }
-int qmoe_shared_cpu_has_avx2(void) { return CpuHasAvx2FmaF16c() ? 1 : 0; }
-void qmoe_shared_set_disable_avx512_for_testing(int disable) { SetDisableAvx512ForTesting(disable != 0); }
+QMOE_SHARED_EXPORT int qmoe_shared_cpu_has_avx512(void) { return CpuHasAvx512() ? 1 : 0; }
+QMOE_SHARED_EXPORT int qmoe_shared_cpu_has_avx2(void) { return CpuHasAvx2FmaF16c() ? 1 : 0; }
+QMOE_SHARED_EXPORT void qmoe_shared_set_disable_avx512_for_testing(int disable) { SetDisableAvx512ForTesting(disable != 0); }
 
-int qmoe_shared_accepts_prepack_contract(int64_t weights_prepacked, int64_t block_size) {
+QMOE_SHARED_EXPORT int qmoe_shared_accepts_prepack_contract(int64_t weights_prepacked, int64_t block_size) {
   return IsAcceptedPrepackContract(weights_prepacked, block_size) ? 1 : 0;
 }
 
-int qmoe_shared_weight_code_at(const uint8_t* weights, int64_t n_total, int64_t k_total, int64_t n,
-                               int64_t k) {
+QMOE_SHARED_EXPORT int qmoe_shared_weight_code_at(const uint8_t* weights, int64_t n_total, int64_t k_total, int64_t n,
+                                                  int64_t k) {
   return WeightCodeAt(weights, n_total, k_total, n, k);
 }
 
-int qmoe_int4_expert_contribution(const uint8_t* fc1_w, const uint16_t* fc1_s, const uint16_t* fc1_b,
-                                  const uint8_t* fc2_w, const uint16_t* fc2_s, const uint16_t* fc2_b,
-                                  int64_t hidden, int64_t inter, const float* x, int64_t m,
-                                  float* out, float alpha, float beta, float limit,
-                                  int weights_prepacked, int is_bf16, int apply_fc2_bias, int force_scalar) {
+QMOE_SHARED_EXPORT int qmoe_int4_expert_contribution(const uint8_t* fc1_w, const uint16_t* fc1_s, const uint16_t* fc1_b,
+                                                     const uint8_t* fc2_w, const uint16_t* fc2_s, const uint16_t* fc2_b,
+                                                     int64_t hidden, int64_t inter, const float* x, int64_t m,
+                                                     float* out, float alpha, float beta, float limit,
+                                                     int weights_prepacked, int is_bf16, int apply_fc2_bias, int force_scalar) {
   Int4ExpertView view{};
   view.fc1_weights = fc1_w;
   view.fc1_scales = fc1_s;
@@ -3235,12 +3429,12 @@ int qmoe_int4_expert_contribution(const uint8_t* fc1_w, const uint16_t* fc1_s, c
              : 0;
 }
 
-int qmoe_int3_expert_contribution(const uint8_t* fc1_w, const uint16_t* fc1_s, const uint16_t* fc1_b,
-                                  const uint8_t* fc2_w, const uint16_t* fc2_s, const uint16_t* fc2_b,
-                                  int64_t hidden, int64_t inter, int64_t block_size,
-                                  const float* x, int64_t m, float* out,
-                                  float alpha, float beta, float limit,
-                                  int is_bf16, int apply_fc2_bias, int force_scalar) {
+QMOE_SHARED_EXPORT int qmoe_int3_expert_contribution(const uint8_t* fc1_w, const uint16_t* fc1_s, const uint16_t* fc1_b,
+                                                     const uint8_t* fc2_w, const uint16_t* fc2_s, const uint16_t* fc2_b,
+                                                     int64_t hidden, int64_t inter, int64_t block_size,
+                                                     const float* x, int64_t m, float* out,
+                                                     float alpha, float beta, float limit,
+                                                     int is_bf16, int apply_fc2_bias, int force_scalar) {
   Int3ExpertView view{};
   view.fc1_weights = fc1_w;
   view.fc1_scales = fc1_s;
@@ -3259,18 +3453,44 @@ int qmoe_int3_expert_contribution(const uint8_t* fc1_w, const uint16_t* fc1_s, c
              : 0;
 }
 
-int64_t qmoe_int3_block_bytes(int64_t hidden, int64_t inter, int64_t block_size) {
+QMOE_SHARED_EXPORT int qmoe_int2_expert_contribution(const uint8_t* fc1_w, const uint16_t* fc1_s, const uint16_t* fc1_b,
+                                                     const uint8_t* fc2_w, const uint16_t* fc2_s, const uint16_t* fc2_b,
+                                                     int64_t hidden, int64_t inter, int64_t block_size,
+                                                     const float* x, int64_t m, float* out,
+                                                     float alpha, float beta, float limit,
+                                                     int weights_prepacked, int is_bf16, int apply_fc2_bias, int force_scalar) {
+  Int2ExpertView view{};
+  view.fc1_weights = fc1_w;
+  view.fc1_scales = fc1_s;
+  view.fc1_bias = fc1_b;
+  view.fc2_weights = fc2_w;
+  view.fc2_scales = fc2_s;
+  view.fc2_bias = fc2_b;
+  view.block_size = block_size;
+  view.scales_are_block_major = false;
+  view.weights_are_prepacked = (weights_prepacked != 0);
+  view.scale_is_bf16 = (is_bf16 != 0);
+  view.bias_is_bf16 = (is_bf16 != 0);
+  SwiGluParams params{alpha, beta, limit};
+  return Int2ExpertForward(hidden, inter, view, x, m, params, out, force_scalar != 0,
+                           apply_fc2_bias != 0, /*bf16_boundaries=*/is_bf16 != 0,
+                           /*fp16_boundaries=*/is_bf16 == 0)
+             ? 1
+             : 0;
+}
+
+QMOE_SHARED_EXPORT int64_t qmoe_int3_block_bytes(int64_t hidden, int64_t inter, int64_t block_size) {
   Nvfp4ExpertBlockLayout layout;
   return MakeInt3ExpertBlockLayout(hidden, inter, block_size, &layout)
              ? static_cast<int64_t>(layout.stride)
              : -1;
 }
 
-int qmoe_nvfp4_expert_contribution_bf16(const uint8_t* fc1_w, const uint8_t* fc1_s, float fc1_g,
-                                        const uint8_t* fc2_w, const uint8_t* fc2_s, float fc2_g,
-                                        int64_t hidden, int64_t inter, const float* x, int64_t m,
-                                        float* out, float alpha, float beta, float limit,
-                                        int force_scalar) {
+QMOE_SHARED_EXPORT int qmoe_nvfp4_expert_contribution_bf16(const uint8_t* fc1_w, const uint8_t* fc1_s, float fc1_g,
+                                                           const uint8_t* fc2_w, const uint8_t* fc2_s, float fc2_g,
+                                                           int64_t hidden, int64_t inter, const float* x, int64_t m,
+                                                           float* out, float alpha, float beta, float limit,
+                                                           int force_scalar) {
   Nvfp4ExpertView view{};
   view.fc1_weights = fc1_w;
   view.fc1_scales = fc1_s;
@@ -3286,16 +3506,16 @@ int qmoe_nvfp4_expert_contribution_bf16(const uint8_t* fc1_w, const uint8_t* fc1
              : 0;
 }
 
-int64_t qmoe_nvfp4_block_bytes(int64_t hidden, int64_t inter) {
+QMOE_SHARED_EXPORT int64_t qmoe_nvfp4_block_bytes(int64_t hidden, int64_t inter) {
   Nvfp4ExpertBlockLayout layout;
   return MakeNvfp4ExpertBlockLayout(hidden, inter, &layout) ? static_cast<int64_t>(layout.stride) : -1;
 }
 
-int qmoe_mxfp4_expert_contribution_bf16(const uint8_t* fc1_w, const uint8_t* fc1_s, float fc1_g,
-                                        const uint8_t* fc2_w, const uint8_t* fc2_s, float fc2_g,
-                                        int64_t hidden, int64_t inter, const float* x, int64_t m,
-                                        float* out, float alpha, float beta, float limit,
-                                        int force_scalar) {
+QMOE_SHARED_EXPORT int qmoe_mxfp4_expert_contribution_bf16(const uint8_t* fc1_w, const uint8_t* fc1_s, float fc1_g,
+                                                           const uint8_t* fc2_w, const uint8_t* fc2_s, float fc2_g,
+                                                           int64_t hidden, int64_t inter, const float* x, int64_t m,
+                                                           float* out, float alpha, float beta, float limit,
+                                                           int force_scalar) {
   Nvfp4ExpertView view{};
   view.fc1_weights = fc1_w;
   view.fc1_scales = fc1_s;
@@ -3312,24 +3532,24 @@ int qmoe_mxfp4_expert_contribution_bf16(const uint8_t* fc1_w, const uint8_t* fc1
              : 0;
 }
 
-int64_t qmoe_mxfp4_block_bytes(int64_t hidden, int64_t inter) {
+QMOE_SHARED_EXPORT int64_t qmoe_mxfp4_block_bytes(int64_t hidden, int64_t inter) {
   Nvfp4ExpertBlockLayout layout;
   return MakeMxfp4ExpertBlockLayout(hidden, inter, &layout) ? static_cast<int64_t>(layout.stride) : -1;
 }
 
-void qmoe_shared_half_bits_to_float_row(const uint16_t* src, float* dst, int64_t count, int force_scalar) {
+QMOE_SHARED_EXPORT void qmoe_shared_half_bits_to_float_row(const uint16_t* src, float* dst, int64_t count, int force_scalar) {
   HalfBitsToFloatRow(src, dst, count, force_scalar != 0);
 }
 
-int qmoe_shared_is_file_backed_mapping(const void* data, size_t bytes) {
+QMOE_SHARED_EXPORT int qmoe_shared_is_file_backed_mapping(const void* data, size_t bytes) {
   return IsFileBackedReadOnlyMapping(data, bytes) ? 1 : 0;
 }
 
-size_t qmoe_shared_evict_file_backed_pages(const void* data, size_t bytes) {
+QMOE_SHARED_EXPORT size_t qmoe_shared_evict_file_backed_pages(const void* data, size_t bytes) {
   return EvictFileBackedHostPages(data, bytes);
 }
 
-int qmoe_file_store_test_heap_eviction_safety(void) {
+QMOE_SHARED_EXPORT int qmoe_file_store_test_heap_eviction_safety(void) {
 #if !defined(_WIN32)
   const long page_raw = sysconf(_SC_PAGESIZE);
   const size_t page_size = (page_raw > 0) ? static_cast<size_t>(page_raw) : 4096u;
