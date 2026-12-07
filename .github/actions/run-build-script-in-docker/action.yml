@@ -93,6 +93,9 @@ runs:
         commands="ccache --version && ccache --max-size=20GiB && ccache --zero-stats"
         if [[ "$EXTRA_BUILD_FLAGS" == *--build_wheel* || "$EXTRA_BUILD_FLAGS" == *--enable_pybind* ]]; then
           commands+=" && python3 -m pip install --user -r tools/ci_build/github/linux/python/requirements.txt"
+        else
+          # Each mode runs in a new container, so install the EP op conformance case generation requirements every time.
+          commands+=" && python3 -m pip install --user -r onnxruntime/test/ep_op_conformance/tools/requirements.txt"
         fi
         commands+=" && $build_py && ccache --show-stats"
 
