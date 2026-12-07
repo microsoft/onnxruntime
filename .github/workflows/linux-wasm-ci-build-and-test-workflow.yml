@@ -84,7 +84,9 @@ jobs:
           architecture: ${{ env.buildArch }}
 
       - name: Install python dependencies
-        run: python -m pip install flatbuffers
+        run: |
+          python -m pip install flatbuffers
+          python -m pip install -r onnxruntime/test/ep_op_conformance/tools/requirements.txt
 
       - name: Setup CCache
         id: ccache

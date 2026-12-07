@@ -111,7 +111,7 @@ python tools/ci_build/build.py --config Release --build_dir build --build --para
 Configure and build ORT with the runner and the generated cases:
 
 ```shell
-python tools/ci_build/build.py --config Release --build_dir build --build_shared_lib --update --build --parallel --cmake_extra_defines onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON
+python tools/ci_build/build.py --config Release --build_dir build --build_shared_lib --update --build --parallel --cmake_extra_defines onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON
 ```
 
 The rest of this README uses this build. Its later commands rebuild individual targets with `--build --targets`, which
@@ -226,11 +226,11 @@ generated cases with the same provider factories `OpTester` uses, in every lane 
 binary; see the
 [migration readiness plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#conformance-hosts).
 
-Case generation is opt-in. Configure with `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON` (for example,
-`--cmake_extra_defines onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`) and a Python with the packages in
-`tools/requirements.txt`; configuration fails if they are missing. The build then generates the cases from
-`definitions/` into `testdata/ep_op_conformance/cases` next to the test binary whenever a definition or the generator
-changes, so the existing test-data delivery reaches Android, iOS, and Wasm.
+Builds with unit tests generate the cases by default, through `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES`,
+which is on unless the build is minimal or reduced-operator. Generation needs a Python with the packages in
+`tools/requirements.txt`; configuration fails if they are missing. Set the option `OFF` to build without the cases.
+The build generates the cases from `definitions/` into `testdata/ep_op_conformance/cases` next to the test binary
+whenever a definition or the generator changes, so the existing test-data delivery reaches Android, iOS, and Wasm.
 
 ```shell
 ./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*'
@@ -332,11 +332,10 @@ so run the integration tests explicitly.
 
 ## CI integration
 
-- **Built-in EP lanes** set `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`, and `onnxruntime_provider_test`
-  runs the cases through the adapter. The
-  [Windows x64 release lane](../../../.github/workflows/windows_x64_release_build_x64_release.yml) runs them on
-  CPU. The [Windows WebGPU plugin lane](../../../.github/workflows/windows_webgpu.yml) also runs them on CPU,
-  because it generates the cases for its runner.
+- **Every lane that runs `onnxruntime_provider_test`** runs the cases on its built-in EPs through the adapter,
+  since builds with unit tests generate them by default. Lanes install the packages in `tools/requirements.txt`
+  before configuring, and lanes that build and test in separate jobs carry `testdata/ep_op_conformance` to the test
+  job with the rest of the test data.
 - **Plugin EP lanes** also build the runner and the shared runtime, run the cases on the plugin with its target
   profile, and keep the report as an artifact. The Windows WebGPU plugin lane does this with
   [its profile](../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).

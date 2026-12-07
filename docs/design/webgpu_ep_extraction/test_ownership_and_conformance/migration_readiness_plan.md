@@ -1,9 +1,9 @@
 # EP Op Conformance Migration Readiness Plan
 
 Status: Proposed. Beyond the existing Windows x64 CPU integration, R5's exporter-to-JSON tooling and pilot cases, R1's
-EP op conformance library, and R2's built-in EP adapter are implemented. R3 has started: the Windows x64 release lane
-runs the cases on CPU through the adapter, and the Windows WebGPU plugin lane runs them on the plugin through the
-runner and on CPU through the adapter.
+EP op conformance library, and R2's built-in EP adapter are implemented. R3 is in progress: builds with unit tests
+generate the cases by default, so every lane that runs `onnxruntime_provider_test` runs them on its built-in EPs, and
+the Windows WebGPU plugin lane also runs them on the plugin through the runner.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
 [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI semantics.
@@ -132,7 +132,7 @@ testing it with exceptions disabled is left to the no-exception lanes in R4.
 
 **Exit:** the adapter passes the corpus for the CPU EP on Windows, with the same results as the runner.
 
-Done. Generation is opt-in through `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` (default `OFF`), which fails
+Done. Generation is controlled by `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES`, which fails
 configuration if Python lacks onnx or numpy and regenerates the cases at build time into the test binary's
 `testdata/ep_op_conformance/cases`. Without generated cases the adapter reports one skipped test; with the option on,
 missing cases fail. Built-in skip profiles live under `onnxruntime/test/ep_op_conformance/profiles`, which the build
@@ -141,20 +141,16 @@ Windows x64 Release CPU, the adapter and the runner both pass all eight cases.
 
 ### R3: Lane enablement
 
-Enable blocking execution lane by lane, in waves so that one EP's failures do not stall others. Built-in lanes need
-only the generated cases and skip lists, since they already run `onnxruntime_provider_test`: install onnx and numpy
-before configuring, set `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON`, and, in lanes that build and test in
-separate jobs, carry `testdata/ep_op_conformance` (the cases and built-in profiles) to the test job. Plugin lanes add a runner step with a plugin
-profile; they also build the shared ORT runtime that the runner loads, and set
+Built-in lanes need only the generated cases and skip lists, since they already run `onnxruntime_provider_test`.
+`onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` is on by default for builds with unit tests, because deleting a
+migrated C++ test requires the cases in every lane that ran it, so every such lane installs onnx and numpy (the
+packages in `onnxruntime/test/ep_op_conformance/tools/requirements.txt`) before configuring, and lanes that build and
+test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in profiles) to the test job. An EP
+that fails a case gets a reasoned skip in its built-in profile rather than turning generation off. Plugin lanes add a
+runner step with a plugin profile; they also build the shared ORT runtime that the runner loads, and set
 `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
 ([windows_webgpu.yml](../../../../.github/workflows/windows_webgpu.yml)) is the first, with the profile
 [`plugin-ep-webgpu/test/ep_op_conformance_profile.json`](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
-
-`onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` is OFF by default, because it makes Python with onnx and numpy a
-configuration requirement, and lanes enable it explicitly. Deleting migrated C++ tests requires the cases in every lane
-that ran them, so make it ON by default once built-in profiles can declare skips: add onnx and numpy to the CI
-requirements that lack them (at least the Android, iOS, and Wasm workflows, and packaging pipelines that configure unit
-tests), and fix the lanes that fail.
 
 1. CPU in all lanes and variants, including Android, iOS, and Wasm under Node.
 2. CUDA, DirectML, WebGPU, XNNPACK, CoreML, and NNAPI built-in lanes.

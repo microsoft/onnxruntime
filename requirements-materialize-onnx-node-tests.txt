@@ -1,7 +1,8 @@
 # Minimal deps for the onnxruntime_MATERIALIZE_ONNX_NODE_TESTS configure-time gate, which
 # regenerates the ONNX node-test corpus into the build tree for onnx_test_runner. Consumed by
 # the QNN/Android CI legs (see tools/ci_build/github/azure-pipelines/*-qnn-*.yml)
-# via `pip install -r`.
+# via `pip install -r`. Also used, through onnxruntime/test/ep_op_conformance/tools/requirements.txt,
+# for onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES, which generates the EP op conformance cases.
 #
 # Deliberately kept to onnx + numpy ONLY so Dependabot can track these two pins (this file lives
 # at the repo root, the sole pip directory Dependabot scans) WITHOUT the QNN/Android legs having

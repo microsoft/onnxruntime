@@ -1,2 +1,2 @@
-numpy
-onnx
+# onnx and numpy, for generating the EP op conformance cases, at the versions pinned for ORT's CI.
+-r ../../../../requirements-materialize-onnx-node-tests.txt
