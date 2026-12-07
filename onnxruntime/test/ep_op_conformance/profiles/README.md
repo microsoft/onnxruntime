@@ -9,6 +9,6 @@ without a profile skips no cases. The [built-in profile contract](../docs/TEST_C
 the format.
 
 The build replaces its copy of this directory whenever a profile changes, so removing a skip takes effect in the next
-build. Skip a whole operator (`ai.onnx.Transpose.*`) or opset only when the reason applies to all of its cases, such
-as an operator the EP does not implement, and individual cases otherwise; see [skips](../docs/TEST_CONTRACTS.md#skips).
-Give each skip its reason, and remove it when the EP gains support.
+build. Skip a whole operator only when the reason applies to all of its cases, such as an operator the EP does not
+implement, and individual cases otherwise; see [skips](../docs/TEST_CONTRACTS.md#skips). Give each skip its reason,
+and remove it when the EP gains support.

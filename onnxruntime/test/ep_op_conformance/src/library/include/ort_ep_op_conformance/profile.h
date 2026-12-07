@@ -13,15 +13,22 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "ort_ep_op_conformance/case.h"
 #include "ort_ep_op_conformance/status.h"
 
 namespace ort_ep_op_conformance {
 
-// Skip key to the reason the matching cases are skipped on an EP. A key is a case ID, or a group of generated cases:
-// <domain>.<operator>.* or <domain>.<operator>.opset<version>.*.
-using Skips = std::map<std::string, std::string>;
+// A reason to skip cases on an EP: one case, selected by its ID, or every case of an operator, selected by the domain
+// and operator parts of generated case IDs.
+struct Skip {
+  std::string case_id;  // Set for a case skip.
+  std::string domain;   // Set, with op_type, for an operator skip.
+  std::string op_type;
+  std::string reason;
+};
+using Skips = std::vector<Skip>;
 
 // How to register a plugin EP library and select its device. The library's location is supplied by the host.
 struct PluginEp {

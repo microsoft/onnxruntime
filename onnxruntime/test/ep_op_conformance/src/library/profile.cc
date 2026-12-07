@@ -29,6 +29,46 @@ Result<std::map<std::string, std::string>> StringMap(const Json& value, const st
   return result;
 }
 
+Result<Skips> ParseSkips(const Json& value) {
+  const auto invalid = [](const std::string& detail) { return Status::Error("Invalid profile skip: " + detail); };
+  if (!value.is_array()) {
+    return invalid("skips must be an array of objects");
+  }
+  Skips skips;
+  std::set<std::string> cases;
+  std::set<std::pair<std::string, std::string>> operators;
+  for (const auto& entry : value) {
+    if (!entry.is_object()) {
+      return invalid("skips must be an array of objects");
+    }
+    EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(entry, {"case", "domain", "operator", "reason"}));
+    std::map<std::string, std::string> fields;
+    for (const auto& [name, field] : entry.items()) {
+      if (!field.is_string() || field.get_ref<const std::string&>().empty()) {
+        return invalid(name + " must be a nonempty string");
+      }
+      fields.emplace(name, field.get<std::string>());
+    }
+    const auto text = [&fields](const char* name) {
+      const auto field = fields.find(name);
+      return field == fields.end() ? std::string() : field->second;
+    };
+    Skip skip{text("case"), text("domain"), text("operator"), text("reason")};
+    if (skip.reason.empty()) {
+      return invalid("each skip needs a reason");
+    }
+    const bool has_case = !skip.case_id.empty();
+    if (has_case ? !skip.domain.empty() || !skip.op_type.empty() : skip.domain.empty() || skip.op_type.empty()) {
+      return invalid("each skip selects either a case, or a domain and an operator");
+    }
+    if (has_case ? !cases.insert(skip.case_id).second : !operators.emplace(skip.domain, skip.op_type).second) {
+      return invalid("duplicate skip for " + (has_case ? skip.case_id : skip.domain + " " + skip.op_type));
+    }
+    skips.push_back(std::move(skip));
+  }
+  return skips;
+}
+
 }  // namespace
 
 Result<Profile> ParseProfile(const Json& json) {
@@ -55,19 +95,9 @@ Result<Profile> ParseProfile(const Json& json) {
     profile.options = std::move(parsed.value());
   }
   if (const auto* skips = Field(json, "skips")) {
-    auto parsed = StringMap(*skips, "Profile skips");
+    auto parsed = ParseSkips(*skips);
     if (!parsed.ok()) {
       return parsed.status();
-    }
-    for (const auto& [key, reason] : parsed.value()) {
-      if (key.empty() || reason.empty()) {
-        return Status::Error("Skips must map case IDs to nonempty reasons");
-      }
-      const auto wildcard = key.find('*');
-      if (wildcard != std::string::npos && (wildcard != key.size() - 1 || key.size() < 3 || key[key.size() - 2] != '.')) {
-        return Status::Error("Invalid skip key '" + key +
-                             "': skip keys are case IDs, <domain>.<operator>.*, or <domain>.<operator>.opset<version>.*");
-      }
     }
     profile.skips = std::move(parsed.value());
   }

@@ -65,6 +65,14 @@ class FakeEpCaseRunner : public EpCaseRunner {
   }
 };
 
+Skip CaseSkip(std::string id, std::string reason) {
+  return Skip{.case_id = std::move(id), .reason = std::move(reason)};
+}
+
+Skip OperatorSkip(std::string domain, std::string op_type, std::string reason) {
+  return Skip{.domain = std::move(domain), .op_type = std::move(op_type), .reason = std::move(reason)};
+}
+
 Case MakeCase(std::string id) {
   Case test_case;
   test_case.id = std::move(id);
@@ -168,35 +176,34 @@ TEST(EpCaseRunnerTest, EveryDatasetRuns) {
   EXPECT_EQ(result.reason, "Output mismatch at element 1");
 }
 
-TEST(EpCaseRunnerTest, GroupSkips) {
+TEST(EpCaseRunnerTest, OperatorSkips) {
   const std::vector<Case> cases{MakeCase("ai.onnx.Mul.opset14.scalar"), MakeCase("ai.onnx.Mul.opset13.scalar"),
-                                MakeCase("ai.onnx.Mul.opset13.vector"), MakeCase("ai.onnx.Add.opset14.scalar"),
-                                MakeCase("custom")};
-  FakeEpCaseRunner runner({{"ai.onnx.Mul.*", "operator"},
-                           {"ai.onnx.Mul.opset13.*", "opset"},
-                           {"ai.onnx.Mul.opset13.scalar", "case"},
-                           {"ai.onnx.*", "not an operator group"},
-                           {"ai.onnx.Mul", "not a case ID"},
-                           {"custom.*", "not a generated case ID"}});
+                                MakeCase("ai.onnx.ml.Mul.opset1.scalar"), MakeCase("ai.onnx.Add.opset14.scalar"),
+                                MakeCase("ai.onnx.Mul")};
+  FakeEpCaseRunner runner({OperatorSkip("ai.onnx", "Mul", "operator"),
+                           CaseSkip("ai.onnx.Mul.opset13.scalar", "case"),
+                           OperatorSkip("ai.onnx", "Max", "no cases yet"),
+                           CaseSkip("missing", "stale")});
   const auto report = runner.RunAll(cases);
   ASSERT_EQ(report.results.size(), 5U);
-  // The most specific matching skip applies.
   EXPECT_EQ(report.results[0].reason, "operator");
-  EXPECT_EQ(report.results[1].reason, "case");
-  EXPECT_EQ(report.results[2].reason, "opset");
+  EXPECT_EQ(report.results[1].reason, "case") << "a case skip takes precedence over an operator skip";
+  EXPECT_EQ(report.results[2].outcome, Outcome::kPass) << "the domain is matched exactly";
   EXPECT_EQ(report.results[3].outcome, Outcome::kPass);
-  EXPECT_EQ(report.results[4].outcome, Outcome::kPass);
-  EXPECT_EQ(report.skipped, 3U);
-  EXPECT_EQ(report.unmatched_skips, (std::vector<std::string>{"ai.onnx.*", "ai.onnx.Mul", "custom.*"}));
+  EXPECT_EQ(report.results[4].outcome, Outcome::kPass) << "an ID of another form has no operator";
+  EXPECT_EQ(report.skipped, 2U);
+  // Only case skips can be unmatched.
+  EXPECT_EQ(report.unmatched_skips, std::vector<std::string>{"missing"});
 }
 
 TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   const std::vector<Case> cases{MakeCase("a"), MakeCase("b")};
-  EXPECT_TRUE(FakeEpCaseRunner({{"a", "reason"}}).UnmatchedSkips(cases).empty());
-  EXPECT_EQ(FakeEpCaseRunner({{"z", "reason"}, {"a", "reason"}, {"m", "reason"}}).UnmatchedSkips(cases),
+  EXPECT_TRUE(FakeEpCaseRunner({CaseSkip("a", "reason")}).UnmatchedSkips(cases).empty());
+  EXPECT_EQ(FakeEpCaseRunner({CaseSkip("z", "reason"), CaseSkip("a", "reason"), CaseSkip("m", "reason")})
+                .UnmatchedSkips(cases),
             (std::vector<std::string>{"m", "z"}));
 
-  FakeEpCaseRunner runner({{"a", "not implemented"}, {"missing", "stale"}});
+  FakeEpCaseRunner runner({CaseSkip("a", "not implemented"), CaseSkip("missing", "stale")});
   const auto report = runner.RunAll(cases);
   EXPECT_EQ(report.passed, 1U);
   EXPECT_EQ(report.skipped, 1U);
@@ -205,7 +212,7 @@ TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   EXPECT_EQ(runner.settings.size(), 1U) << "a skipped case creates no session";
 
   // Skipping every case and selecting no cases are valid; hosts decide what such a run means.
-  const auto all_skipped = FakeEpCaseRunner({{"a", "x"}, {"b", "y"}}).RunAll(cases);
+  const auto all_skipped = FakeEpCaseRunner({CaseSkip("a", "x"), CaseSkip("b", "y")}).RunAll(cases);
   EXPECT_EQ(all_skipped.skipped, 2U);
   EXPECT_EQ(all_skipped.passed, 0U);
   EXPECT_TRUE(FakeEpCaseRunner().RunAll({}).results.empty());

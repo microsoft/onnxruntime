@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <utility>
@@ -68,32 +69,45 @@ Status RunDataset(CaseSession& session, const Case& test_case, const Dataset& da
   return Status();
 }
 
-// The skip keys that select a case, from most to least specific: its ID and, for an ID of the generated form
-// <domain>.<operator>.opset<version>.<variant>, <domain>.<operator>.opset<version>.* and <domain>.<operator>.*.
-std::vector<std::string> SkipKeys(const std::string& id) {
-  std::vector<std::string> keys{id};
+// The domain and operator of a generated case ID, <domain>.<operator>.opset<version>.<variant>, which splits at '.' from
+// the right. Returns nothing for an ID of another form.
+std::optional<std::pair<std::string_view, std::string_view>> DomainAndOperator(std::string_view id) {
   const auto variant_dot = id.rfind('.');
-  if (variant_dot == std::string::npos || variant_dot == 0 || variant_dot == id.size() - 1) {
-    return keys;
+  if (variant_dot == std::string_view::npos || variant_dot == 0 || variant_dot == id.size() - 1) {
+    return std::nullopt;
   }
   const auto opset_dot = id.rfind('.', variant_dot - 1);
-  if (opset_dot == std::string::npos || opset_dot == 0) {
-    return keys;
+  if (opset_dot == std::string_view::npos || opset_dot == 0) {
+    return std::nullopt;
   }
-  const std::string_view opset(id.data() + opset_dot + 1, variant_dot - opset_dot - 1);
+  const auto opset = id.substr(opset_dot + 1, variant_dot - opset_dot - 1);
   constexpr std::string_view kOpset = "opset";
   if (opset.size() <= kOpset.size() || !opset.starts_with(kOpset) ||
       !std::all_of(opset.begin() + kOpset.size(), opset.end(),
                    [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; })) {
-    return keys;
+    return std::nullopt;
   }
   const auto operator_dot = id.rfind('.', opset_dot - 1);
-  if (operator_dot == std::string::npos || operator_dot == 0 || operator_dot == opset_dot - 1) {
-    return keys;
+  if (operator_dot == std::string_view::npos || operator_dot == 0 || operator_dot == opset_dot - 1) {
+    return std::nullopt;
   }
-  keys.push_back(id.substr(0, variant_dot) + ".*");
-  keys.push_back(id.substr(0, opset_dot) + ".*");
-  return keys;
+  return std::pair{id.substr(0, operator_dot), id.substr(operator_dot + 1, opset_dot - operator_dot - 1)};
+}
+
+// The skip that applies to a case: its case skip, or else its operator's skip.
+const Skip* FindSkip(const Skips& skips, const std::string& id) {
+  const auto case_skip = std::find_if(skips.begin(), skips.end(), [&id](const Skip& skip) { return skip.case_id == id; });
+  if (case_skip != skips.end()) {
+    return &*case_skip;
+  }
+  const auto parts = DomainAndOperator(id);
+  if (!parts) {
+    return nullptr;
+  }
+  const auto operator_skip = std::find_if(skips.begin(), skips.end(), [&parts](const Skip& skip) {
+    return skip.case_id.empty() && skip.domain == parts->first && skip.op_type == parts->second;
+  });
+  return operator_skip == skips.end() ? nullptr : &*operator_skip;
 }
 
 }  // namespace
@@ -101,18 +115,17 @@ std::vector<std::string> SkipKeys(const std::string& id) {
 EpCaseRunner::EpCaseRunner(std::string ep_name, Skips skips) : ep_name_(std::move(ep_name)), skips_(std::move(skips)) {}
 
 std::vector<std::string> EpCaseRunner::UnmatchedSkips(std::span<const Case> test_cases) const {
-  std::set<std::string> keys;
+  std::set<std::string> ids;
   for (const auto& test_case : test_cases) {
-    const auto case_keys = SkipKeys(test_case.id);
-    keys.insert(case_keys.begin(), case_keys.end());
+    ids.insert(test_case.id);
   }
   std::vector<std::string> unmatched;
-  for (const auto& [key, reason] : skips_) {
-    static_cast<void>(reason);
-    if (!keys.count(key)) {
-      unmatched.push_back(key);
+  for (const auto& skip : skips_) {
+    if (!skip.case_id.empty() && !ids.count(skip.case_id)) {
+      unmatched.push_back(skip.case_id);
     }
   }
+  std::sort(unmatched.begin(), unmatched.end());
   return unmatched;
 }
 
@@ -133,17 +146,9 @@ CaseResult EpCaseRunner::Run(const Case& test_case) {
   // The CPU EP is the fallback, so only other EPs disable it.
   settings.disable_cpu_fallback = ep_name_ != "CPUExecutionProvider";
 
-  const std::string* profile_skip = nullptr;
-  for (const auto& key : SkipKeys(test_case.id)) {
-    if (const auto skip = skips_.find(key); skip != skips_.end()) {
-      profile_skip = &skip->second;
-      break;
-    }
-  }
-
-  if (profile_skip) {
+  if (const auto* profile_skip = FindSkip(skips_, test_case.id)) {
     result.outcome = Outcome::kSkip;
-    result.reason = *profile_skip;
+    result.reason = profile_skip->reason;
   } else if (auto created = CreateSession(test_case, settings); !created.ok()) {
     fail("session", created.status());
   } else if (const auto* host_skip = std::get_if<SkipCase>(&created.value())) {

@@ -104,7 +104,7 @@ Profiles select the provider without changing case artifacts. Common fields are:
 | `kind` | Required `plugin`, or `builtin` for a built-in EP profile |
 | `ep_name` | Required nonempty canonical provider name, used for selection and assignment checks |
 | `options` | Optional map of string keys to string values; provider-specific |
-| `skips` | Optional map from [skip keys](#skips) to nonempty reason strings |
+| `skips` | Optional array of [skip entries](#skips) |
 
 The standalone runner tests plugin EPs only. Built-in EPs are tested inside ORT's own test build, through the
 GoogleTest adapter in `onnxruntime_provider_test`, which reads [built-in profiles](#built-in-profiles).
@@ -123,26 +123,28 @@ fails the run; the runner does not substitute a preexisting provider or turn the
 
 ### Skips
 
-A profile's `skips` map each skip key to the reason the cases it selects are skipped on the EP. A key is one of:
+A profile's `skips` is an array of skip entries. Each entry selects cases not to run on the EP and gives the reason,
+using one of these forms:
 
-| Key | Selects |
+| Entry | Selects |
 | --- | --- |
-| A case ID | That case |
-| `<domain>.<operator>.opset<version>.*` | Every case of that operator and opset, for example `ai.onnx.Mul.opset14.*` |
-| `<domain>.<operator>.*` | Every case of that operator, for example `ai.onnx.Transpose.*` |
+| `{"case": <case ID>, "reason": ...}` | That case |
+| `{"domain": <domain>, "operator": <operator>, "reason": ...}` | Every case of that operator |
 
-Broader skips are limited to these two groups. They select cases by the parts of [generated case IDs](#case-ids), so a
-case whose ID has another form can be skipped only by its ID. `*` may appear only as a trailing `.*`; keys with `*`
-elsewhere are rejected. A key such as `ai.onnx.*`, which ends in `.*` but is not an operator or opset group, selects
-no case. Use a group key when its reason applies to the whole group, for example an operator the EP does not
-implement, and skip individual cases otherwise. When several keys select a case, the most specific applies: the case
-ID, then the opset group, then the operator group.
+All fields are nonempty strings, and other fields or combinations are rejected, so new forms can be added later
+without changing what existing entries mean. An operator entry compares its `domain` and `operator` exactly with the
+domain and operator parts of [generated case IDs](#case-ids), so it uses `ai.onnx` for the ONNX domain, and a case
+whose ID has another form can be skipped only by a case entry. Use an operator entry when its reason applies to every
+case of the operator, for example an operator the EP does not implement, and case entries otherwise. A case entry
+takes precedence over an operator entry for the same case. Two entries for the same case, or for the same operator,
+are an error.
 
-All cases are loaded and validated before exclusions are applied. A skip must provide a nonempty reason. A skip that
-selects no selected case, such as one for a case outside a selected subset or a stale or mistyped key, has no effect
-and is listed in the report's `unmatched_skips`; the cases a mistyped skip was meant for still run, so it cannot hide
-a result. A skipped case has no session or execution, but its artifact validation is not bypassed. A run in which
-every selected case is skipped executes nothing and is unsuccessful.
+All cases are loaded and validated before exclusions are applied. A case entry that selects no selected case, such as
+one for a case outside a selected subset or a stale or mistyped case ID, has no effect and is listed in the report's
+`unmatched_skips`; the case a mistyped entry was meant for still runs, so it cannot hide a result. An operator entry
+describes the EP rather than particular cases, so it may select no case and is never listed. A skipped case has no
+session or execution, but its artifact validation is not bypassed. A run in which every selected case is skipped
+executes nothing and is unsuccessful.
 
 ### Built-in profiles
 
@@ -150,16 +152,18 @@ The `onnxruntime_provider_test` adapter reads exclusions for a built-in EP from
 `onnxruntime/test/ep_op_conformance/profiles/<EP label>.json` in the ORT repository, which the build copies, together
 with the generated cases, to the test data next to the test binary. A missing file means no exclusions. A built-in
 profile contains only `schema_version` (`1`), `kind` (`builtin`), `ep_name` (the EP's canonical name), and `skips`,
-under the same skip rules, except that a skip selecting no case is an error: built-in profiles change together with the
-cases, and the adapter always runs every generated case. A built-in profile may skip every case; the adapter then
-reports each of them as a skipped test.
+under the same skip rules, except that a case entry selecting no case is an error: built-in profiles change together
+with the cases, and the adapter always runs every generated case. A built-in profile may skip every case; the adapter
+then reports each of them as a skipped test.
 
 ```json
 {
   "schema_version": 1,
   "kind": "builtin",
   "ep_name": "XnnpackExecutionProvider",
-  "skips": {"ai.onnx.Transpose.*": "XNNPACK EP has no Transpose kernel"}
+  "skips": [
+    {"domain": "ai.onnx", "operator": "Transpose", "reason": "XNNPACK EP has no Transpose kernel"}
+  ]
 }
 ```
 
@@ -208,7 +212,7 @@ For a completed run, the runner writes the JSON report to the `--report` file, o
 given. Diagnostics and a one-line summary go to stderr. Libraries the runner loads, such as plugin EPs, may also write
 to stdout; use `--report` when the report must be parsed. The report contains `schema_version: 1`,
 `runtime_version`, the supplied `profile`, overall `status`, `passed`/`failed`/`skipped` counts, `unmatched_skips` (the
-sorted keys of skips that selected no case; always present, possibly empty), and a `results` array.
+sorted IDs of case entries that selected no case; always present, possibly empty), and a `results` array.
 Each result contains `id`, `source`, `status`, and `duration_ms`:
 
 | Case status | Meaning and additional fields |

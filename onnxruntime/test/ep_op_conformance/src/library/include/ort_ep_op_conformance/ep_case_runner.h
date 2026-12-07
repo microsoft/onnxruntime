@@ -61,8 +61,8 @@ using SessionOrSkip = std::variant<std::unique_ptr<CaseSession>, SkipCase>;
 // Runs cases on one EP.
 class EpCaseRunner {
  public:
-  // skips selects cases not to run on this EP, each with a nonempty reason. When several skips match a case, the most
-  // specific applies: its ID, then its opset group, then its operator group. Skips that match no case are ignored.
+  // skips selects cases not to run on this EP, each with a nonempty reason. A case skip takes precedence over an operator
+  // skip. Skips that match no case are ignored.
   EpCaseRunner(std::string ep_name, Skips skips);
   virtual ~EpCaseRunner() = default;
 
@@ -71,7 +71,8 @@ class EpCaseRunner {
 
   const std::string& ep_name() const { return ep_name_; }
 
-  // Returns the keys of skips that match none of test_cases, in sorted order. A host may treat them as an error.
+  // Returns the IDs of case skips that match none of test_cases, in sorted order. A host may treat them as an error.
+  // Operator skips describe the EP rather than particular cases, so they may match no case.
   std::vector<std::string> UnmatchedSkips(std::span<const Case> test_cases) const;
 
   // Runs one case, or skips it. A failure is recorded in the result rather than returned as an error.

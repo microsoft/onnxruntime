@@ -16,7 +16,8 @@ TEST(ProfileTest, PluginProfile) {
   auto json = PluginProfile();
   json["device_index"] = 2;
   json["options"] = {{"key", "value"}};
-  json["skips"] = {{"case.id", "reason"}, {"ai.onnx.Mul.*", "group reason"}};
+  json["skips"] = Json::array({Json{{"case", "case.id"}, {"reason", "reason"}},
+                               Json{{"domain", "ai.onnx"}, {"operator", "Mul"}, {"reason", "operator reason"}}});
   const auto profile = ParseProfile(json);
   ASSERT_TRUE(profile.ok()) << profile.status().message();
   ASSERT_TRUE(profile.value().plugin.has_value());
@@ -24,8 +25,14 @@ TEST(ProfileTest, PluginProfile) {
   EXPECT_EQ(profile.value().plugin->registration_name, "Example");
   EXPECT_EQ(profile.value().plugin->device_index, 2u);
   EXPECT_EQ(profile.value().options.at("key"), "value");
-  EXPECT_EQ(profile.value().skips.at("case.id"), "reason");
-  EXPECT_EQ(profile.value().skips.at("ai.onnx.Mul.*"), "group reason");
+  const auto& skips = profile.value().skips;
+  ASSERT_EQ(skips.size(), 2u);
+  EXPECT_EQ(skips[0].case_id, "case.id");
+  EXPECT_EQ(skips[0].reason, "reason");
+  EXPECT_TRUE(skips[1].case_id.empty());
+  EXPECT_EQ(skips[1].domain, "ai.onnx");
+  EXPECT_EQ(skips[1].op_type, "Mul");
+  EXPECT_EQ(skips[1].reason, "operator reason");
 }
 
 TEST(ProfileTest, BuiltinProfile) {
@@ -59,14 +66,27 @@ TEST(ProfileTest, InvalidFieldsRejected) {
   EXPECT_TRUE(rejected("registration_name", nullptr));
   EXPECT_TRUE(rejected("device_index", -1));
   EXPECT_TRUE(rejected("options", Json::array()));
-  EXPECT_TRUE(rejected("skips", Json{{"case.id", 1}}));
-  EXPECT_TRUE(rejected("skips", Json{{"case.id", ""}}));
-  EXPECT_TRUE(rejected("skips", Json{{"", "reason"}}));
-  // A wildcard may only end a key, as ".*".
-  EXPECT_TRUE(rejected("skips", Json{{"*", "reason"}}));
-  EXPECT_TRUE(rejected("skips", Json{{".*", "reason"}}));
-  EXPECT_TRUE(rejected("skips", Json{{"*.Mul.*", "reason"}}));
-  EXPECT_TRUE(rejected("skips", Json{{"ai.onnx.Mul.opset1*", "reason"}}));
+  const auto skip_rejected = [&rejected](std::initializer_list<Json> entries) {
+    Json skips = Json::array();
+    for (const auto& entry : entries) {
+      skips.push_back(entry);
+    }
+    return rejected("skips", skips);
+  };
+  EXPECT_TRUE(rejected("skips", Json{{"case.id", "reason"}}));
+  EXPECT_TRUE(skip_rejected({"case.id"}));
+  EXPECT_TRUE(skip_rejected({Json{{"case", "case.id"}}}));
+  EXPECT_TRUE(skip_rejected({Json{{"case", "case.id"}, {"reason", ""}}}));
+  EXPECT_TRUE(skip_rejected({Json{{"case", ""}, {"reason", "reason"}}}));
+  EXPECT_TRUE(skip_rejected({Json{{"case", 1}, {"reason", "reason"}}}));
+  // A skip selects either a case, or a domain and an operator.
+  EXPECT_TRUE(skip_rejected({Json{{"case", "case.id"}, {"domain", "ai.onnx"}, {"reason", "reason"}}}));
+  EXPECT_TRUE(skip_rejected({Json{{"domain", "ai.onnx"}, {"reason", "reason"}}}));
+  EXPECT_TRUE(skip_rejected({Json{{"operator", "Mul"}, {"reason", "reason"}}}));
+  EXPECT_TRUE(skip_rejected({Json{{"domain", "ai.onnx"}, {"operator", "Mul"}, {"opset", 7}, {"reason", "reason"}}}));
+  EXPECT_TRUE(skip_rejected({Json{{"case", "case.id"}, {"reason", "a"}}, Json{{"case", "case.id"}, {"reason", "b"}}}));
+  EXPECT_TRUE(skip_rejected({Json{{"domain", "ai.onnx"}, {"operator", "Mul"}, {"reason", "a"}},
+                             Json{{"domain", "ai.onnx"}, {"operator", "Mul"}, {"reason", "b"}}}));
   // The library's location is platform-specific, so it is supplied by the host, not the profile.
   EXPECT_TRUE(rejected("library", "plugin.dll"));
   EXPECT_TRUE(rejected("unknown", 1));

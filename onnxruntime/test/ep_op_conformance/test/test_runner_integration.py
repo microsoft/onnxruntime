@@ -114,7 +114,7 @@ class RunnerIntegrationTest(unittest.TestCase):
         self.assertIn("fallback", report["results"][0]["reason"].lower())
 
     def test_all_skipped_run_fails(self):
-        profile = self.profile(skips={mul_case()["id"]: "testing an all-skipped run"})
+        profile = self.profile(skips=[{"case": mul_case()["id"], "reason": "testing an all-skipped run"}])
         _, report = self.run_runner(self.cases(mul_case()), profile, 1)
         self.assertEqual(report["status"], "FAIL")
         self.assertEqual(report["results"][0]["status"], "SKIP")
