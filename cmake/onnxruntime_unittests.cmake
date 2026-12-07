@@ -1745,14 +1745,14 @@ block()
       add_custom_command(
         TARGET ${onnxruntime_provider_test_target} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E rm -rf
-        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases
-        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/profiles
+                $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases
+                $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/profiles
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${ep_op_conformance_cases_dir}
-        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases
+                ${ep_op_conformance_cases_dir}
+                $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${ep_op_conformance_profiles_dir}
-        $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/profiles)
+                ${ep_op_conformance_profiles_dir}
+                $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/profiles)
     endif()
   endif()
 
