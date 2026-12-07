@@ -19,7 +19,6 @@ void BaseTester::ExportEpOpConformanceCase(const Model&, const std::unordered_ma
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -48,22 +47,37 @@ uint32_t Bits(float value) {
   return bits;
 }
 
-// The generator parses numbers as doubles before converting to float32, so the shortest float32 text is used only
-// when that double path recovers the same bits; 9 significant digits always do.
+template <typename... Args>
+std::string Printf(const char* format, Args... args) {
+  std::array<char, 64> buffer{};
+  const int length = std::snprintf(buffer.data(), buffer.size(), format, args...);
+  ORT_ENFORCE(length > 0 && static_cast<size_t>(length) < buffer.size(),
+              "EP op conformance export failed to format a float32 value");
+  return std::string(buffer.data(), static_cast<size_t>(length));
+}
+
+// Formats like std::to_chars's shortest form (not available for floating point on older Apple platforms): the fewest
+// significant digits that recover the value, in fixed notation unless scientific is shorter. The generator parses
+// numbers as doubles before converting to float32, so digits are checked through that path; 9 always suffice.
 std::string FormatFloat(float value) {
   ORT_ENFORCE(std::isfinite(value), "EP op conformance export does not support NaN or infinity values");
   if (value == 0.0f) {
     return std::signbit(value) ? "-0.0" : "0.0";
   }
-  std::array<char, 32> buffer{};
-  auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size() - 1, value);
-  ORT_ENFORCE(result.ec == std::errc{}, "EP op conformance export failed to format a float32 value");
-  *result.ptr = '\0';
-  if (Bits(static_cast<float>(std::strtod(buffer.data(), nullptr))) != Bits(value)) {
-    result = std::to_chars(buffer.data(), buffer.data() + buffer.size() - 1, value, std::chars_format::general, 9);
-    ORT_ENFORCE(result.ec == std::errc{}, "EP op conformance export failed to format a float32 value");
+  const double number = value;
+  std::string scientific;
+  for (int digits = 1; digits <= 9; ++digits) {
+    scientific = Printf("%.*e", digits - 1, number);
+    if (Bits(static_cast<float>(std::strtod(scientific.c_str(), nullptr))) == Bits(value)) {
+      break;
+    }
   }
-  return std::string(buffer.data(), result.ptr);
+  const auto exponent_position = scientific.find('e');
+  const int digits = static_cast<int>(std::count_if(scientific.begin(), scientific.begin() + exponent_position,
+                                                    [](char c) { return c >= '0' && c <= '9'; }));
+  const int exponent = std::atoi(scientific.c_str() + exponent_position + 1);
+  const std::string fixed = Printf("%.*f", std::max(0, digits - 1 - exponent), number);
+  return fixed.size() <= scientific.size() ? fixed : scientific;
 }
 
 template <typename Container, typename Format>
