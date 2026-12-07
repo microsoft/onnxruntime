@@ -13,7 +13,7 @@
 namespace onnxruntime {
 namespace contrib {
 
-void WordConvEmbedding::CharEmbeddingLookup(
+Status WordConvEmbedding::CharEmbeddingLookup(
     const int* seq_ptr,
     const float* char_embedding_weight_p,
     size_t char_embedding_table_size,
@@ -22,24 +22,32 @@ void WordConvEmbedding::CharEmbeddingLookup(
     size_t char_embedding_size,
     size_t filter_width,
     const int* words_len_ptr,
-    float* dst) const {
+    float* dst,
+    size_t dst_size) const {
+  ORT_RETURN_IF_NOT(filter_width <= word_len,
+                    "WordConvEmbedding: conv kernel width ", filter_width, " exceeds word length ", word_len);
+  ORT_RETURN_IF_NOT(dst_size >= SafeInt<size_t>(seq_len) * word_len * char_embedding_size,
+                    "WordConvEmbedding: char embedding buffer is too small (", dst_size, " < ",
+                    seq_len, " * ", word_len, " * ", char_embedding_size, ")");
   for (size_t word_inx = 0; word_inx < seq_len; word_inx++) {
-    if (words_len_ptr[word_inx] > 0) {
-      const int* cur_seq_ptr = seq_ptr + word_inx * word_len;
-      float* cur_dst_ptr = dst + word_inx * word_len * char_embedding_size;
-      size_t char_length_to_lookup = std::max<size_t>(words_len_ptr[word_inx], filter_width);
-      for (size_t char_inx = 0; char_inx < char_length_to_lookup; char_inx++) {
-        const int char_index = *cur_seq_ptr;
-        if (char_index >= 0 && static_cast<size_t>(char_index) < char_embedding_table_size) {
-          memcpy(cur_dst_ptr,
-                 char_embedding_weight_p + static_cast<size_t>(char_index) * char_embedding_size,
-                 sizeof(float) * char_embedding_size);
-        }
-        cur_dst_ptr += char_embedding_size;
-        cur_seq_ptr++;
+    const int word_length = words_len_ptr[word_inx];
+    if (word_length <= 0) continue;
+    ORT_RETURN_IF_NOT(static_cast<size_t>(word_length) <= word_len,
+                      "WordConvEmbedding: word length ", word_length, " exceeds maximum word length ", word_len);
+    const int* cur_seq_ptr = seq_ptr + word_inx * word_len;
+    float* cur_dst_ptr = dst + word_inx * word_len * char_embedding_size;
+    const size_t char_length_to_lookup = std::max<size_t>(static_cast<size_t>(word_length), filter_width);
+    for (size_t char_inx = 0; char_inx < char_length_to_lookup; char_inx++) {
+      const int char_index = cur_seq_ptr[char_inx];
+      if (char_index >= 0 && static_cast<size_t>(char_index) < char_embedding_table_size) {
+        memcpy(cur_dst_ptr,
+               char_embedding_weight_p + static_cast<size_t>(char_index) * char_embedding_size,
+               sizeof(float) * char_embedding_size);
       }
+      cur_dst_ptr += char_embedding_size;
     }
   }
+  return Status::OK();
 }
 
 // input : [sequence_length, word_length, char_embedding_size]
@@ -141,19 +149,29 @@ void WordConvEmbedding::CalculateLengthOfEachWordInSequence(
 
 Status WordConvEmbedding::ValidateInputShape(const TensorShape& sequence_shape, const TensorShape& w_conv_shape,
                                              const TensorShape& w_char_embedding_shape) const {
-  if (sequence_shape.NumDimensions() <= 1) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Sequence input must have rank greater than 1.",
+  if (sequence_shape.NumDimensions() != 2) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Sequence input must have rank 2.",
                            " Sequence rank: ", sequence_shape.NumDimensions());
   }
 
-  if (w_conv_shape.NumDimensions() <= 3) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Conv weight input must have rank greater than 3.",
+  if (w_conv_shape.NumDimensions() != 4) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Conv weight input must have rank 4.",
                            " Conv weight rank: ", w_conv_shape.NumDimensions());
   }
 
-  if (w_char_embedding_shape.NumDimensions() <= 1) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Char embedding input must have rank greater than 1.",
+  if (w_char_embedding_shape.NumDimensions() != 2) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Char embedding input must have rank 2.",
                            " Char embedding rank: ", w_char_embedding_shape.NumDimensions());
+  }
+
+  if (w_conv_shape[1] != 1) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Conv weight dimension 1 must be 1.",
+                           " Conv weight shape: ", w_conv_shape);
+  }
+
+  if (w_conv_shape[2] < 1) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Conv kernel width must be at least 1.",
+                           " Conv kernel width: ", w_conv_shape[2]);
   }
 
   if (embedding_size_ != -1 && w_conv_shape[0] != embedding_size_) {
@@ -170,13 +188,13 @@ Status WordConvEmbedding::ValidateInputShape(const TensorShape& sequence_shape, 
 
   if (char_embedding_size_ != -1 && w_char_embedding_shape[1] != char_embedding_size_) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Char embedding size does not match char_embedding_size attribute.",
-                           " char_embedding_size attribute: ", conv_window_size_,
-                           " Char embedding size: ", w_conv_shape[1]);
+                           " char_embedding_size attribute: ", char_embedding_size_,
+                           " Char embedding size: ", w_char_embedding_shape[1]);
   }
 
   if (w_char_embedding_shape[1] != w_conv_shape[3]) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Char embedding size does not match conv kernal size 2.",
-                           " Char embedding size: ", conv_window_size_,
+                           " Char embedding size: ", w_char_embedding_shape[1],
                            " Conv kernal size 2 : ", w_conv_shape[3]);
   }
 
@@ -231,15 +249,16 @@ Status WordConvEmbedding::Compute(OpKernelContext* ctx) const {
 
   CalculateLengthOfEachWordInSequence(seq_ptr, words_length_ptr.get(), onnxruntime::narrow<size_t>(seq_len), onnxruntime::narrow<size_t>(word_len));
 
-  CharEmbeddingLookup(seq_ptr,
-                      w_char_embedding.Data<float>(),
-                      onnxruntime::narrow<size_t>(w_char_embedding_shape[0]),
-                      onnxruntime::narrow<size_t>(seq_len),
-                      onnxruntime::narrow<size_t>(word_len),
-                      onnxruntime::narrow<size_t>(char_embedding_size),
-                      onnxruntime::narrow<size_t>(filter_width),
-                      words_length_ptr.get(),
-                      chars_embeddings_ptr.get());
+  ORT_RETURN_IF_ERROR(CharEmbeddingLookup(seq_ptr,
+                                          w_char_embedding.Data<float>(),
+                                          onnxruntime::narrow<size_t>(w_char_embedding_shape[0]),
+                                          onnxruntime::narrow<size_t>(seq_len),
+                                          onnxruntime::narrow<size_t>(word_len),
+                                          onnxruntime::narrow<size_t>(char_embedding_size),
+                                          onnxruntime::narrow<size_t>(filter_width),
+                                          words_length_ptr.get(),
+                                          chars_embeddings_ptr.get(),
+                                          chars_embeddings_size));
 
   ComputeConvMaxPoolWithActivation(
       alloc,
