@@ -145,10 +145,13 @@ Built-in lanes need only the generated cases and skip lists, since they already 
 `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` is on by default for builds with unit tests, because deleting a
 migrated C++ test requires the cases in every lane that ran it, so every such lane installs onnx and numpy (the
 packages in `onnxruntime/test/ep_op_conformance/tools/requirements.txt`) before configuring, and lanes that build and
-test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in profiles) to the test job. An EP
-that fails a case gets a skip, with its reason, in its built-in profile rather than turning generation off. Plugin lanes
-add a runner step with a plugin profile; they also build the shared ORT runtime that the runner loads, and set
-`onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
+test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in profiles) to the test job. Builds
+that do not run the unit tests, such as packaging builds, set `onnxruntime_BUILD_UNIT_TESTS=OFF` instead. Some Azure
+packaging builds still build the unit tests without running them, and need that change (or the packages) once they
+run with this default: the full and training Android AAR builds, and the Linux C API, Node.js, and CUDA plugin
+packaging scripts. An EP that fails a case gets a skip, with its reason, in its built-in profile rather than turning
+generation off. Plugin lanes add a runner step with a plugin profile; they also build the shared ORT runtime that the
+runner loads, and set `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
 ([windows_webgpu.yml](../../../../.github/workflows/windows_webgpu.yml)) is the first, with the profile
 [`plugin-ep-webgpu/test/ep_op_conformance_profile.json`](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
 

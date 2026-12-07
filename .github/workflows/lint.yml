@@ -134,7 +134,7 @@ jobs:
             --cmake_generator "Ninja" \
             --build_dir build \
             --update \
-            --cmake_extra_defines CMAKE_EXPORT_COMPILE_COMMANDS=ON
+            --cmake_extra_defines CMAKE_EXPORT_COMPILE_COMMANDS=ON onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF
       - name: Generate ONNX protobuf files
         run: cmake --build build/Debug --config Debug --target onnx_proto
       - uses: reviewdog/action-cpplint@85949cd74d65e9f24a0410483991e50b7aefeb61 # v1.13.0

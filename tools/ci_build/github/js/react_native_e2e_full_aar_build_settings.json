@@ -11,6 +11,7 @@
         "--build_java",
         "--build_shared_lib",
         "--use_nnapi",
+        "--cmake_extra_defines=onnxruntime_BUILD_UNIT_TESTS=OFF",
         "--skip_tests"
     ]
 }
