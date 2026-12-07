@@ -456,6 +456,35 @@ void RunSparseAttentionStatusTest(int64_t num_heads,
   EXPECT_NE(status.ErrorMessage().find(expected_error), std::string::npos) << status.ErrorMessage();
 }
 
+Status CheckSparseAttentionInputsWithLargeShapes(int num_heads, int kv_num_heads,
+                                                 const std::vector<int64_t>& block_row_indices_dims,
+                                                 const std::vector<int64_t>& block_col_indices_dims,
+                                                 contrib::SparseAttentionParameters& params) {
+  const OrtMemoryInfo cpu_memory_info(CPU, OrtDeviceAllocator);
+  float dummy_float = 0.0f;
+  int32_t dummy_int32 = 1;
+
+  Tensor query(DataTypeImpl::GetType<float>(), TensorShape{1, 1, num_heads * 8}, &dummy_float, cpu_memory_info);
+  Tensor key(DataTypeImpl::GetType<float>(), TensorShape{1, 1, kv_num_heads * 8}, &dummy_float, cpu_memory_info);
+  Tensor value(DataTypeImpl::GetType<float>(), TensorShape{1, 1, kv_num_heads * 8}, &dummy_float, cpu_memory_info);
+  Tensor past_key(DataTypeImpl::GetType<float>(), TensorShape{1, kv_num_heads, 1, 8}, &dummy_float, cpu_memory_info);
+  Tensor past_value(DataTypeImpl::GetType<float>(), TensorShape{1, kv_num_heads, 1, 8}, &dummy_float,
+                    cpu_memory_info);
+  Tensor block_row_indices(DataTypeImpl::GetType<int32_t>(), TensorShape(block_row_indices_dims), &dummy_int32,
+                           cpu_memory_info);
+  Tensor block_col_indices(DataTypeImpl::GetType<int32_t>(), TensorShape(block_col_indices_dims), &dummy_int32,
+                           cpu_memory_info);
+  Tensor total_key_lengths(DataTypeImpl::GetType<int32_t>(), TensorShape{1}, &dummy_int32, cpu_memory_info);
+  Tensor total_seq_len(DataTypeImpl::GetType<int32_t>(), TensorShape{1}, &dummy_int32, cpu_memory_info);
+
+  params.num_heads = num_heads;
+  params.kv_num_heads = kv_num_heads;
+  params.sparse_block_size = 16;
+  return contrib::sparse_attention_helper::CheckInputs(
+      &params, &query, &key, &value, &past_key, &past_value, nullptr, nullptr, &block_row_indices, &block_col_indices,
+      &total_key_lengths, &total_seq_len);
+}
+
 }  // namespace
 
 TEST(SparseAttentionTest, RejectsOutOfRangeKeyTotalSequenceLengths) {
@@ -543,6 +572,50 @@ TEST(SparseAttentionTest, ReturnsInvalidArgumentStatusForInvalidRuntimeInputs) {
   RunSparseAttentionStatusTest(1, 1, 1, 4, 128, 128,
                                "past_key/past_value and present_key/present_value must share the same buffer",
                                /*do_rotary=*/false, /*rotary_cache_dims=*/{4, 64}, /*share_buffer=*/false);
+}
+
+TEST(SparseAttentionTest, RejectsMaxSequenceLengthProductExceedingInt32) {
+  constexpr int64_t max_blocks = std::numeric_limits<int32_t>::max() / 16 + 1;
+  contrib::SparseAttentionParameters params = {};
+  const Status status = CheckSparseAttentionInputsWithLargeShapes(
+      1, 1, {1, max_blocks + 1}, {1, 1}, params);
+
+  EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT) << status.ToString();
+  EXPECT_NE(status.ErrorMessage().find("max_blocks * sparse_block_size must fit in int32"), std::string::npos)
+      << status.ErrorMessage();
+}
+
+TEST(SparseAttentionTest, RejectsBlockRowIndicesSizeExceedingInt32) {
+  constexpr int64_t max_blocks = std::numeric_limits<int32_t>::max() / 16;
+  contrib::SparseAttentionParameters params = {};
+  const Status status = CheckSparseAttentionInputsWithLargeShapes(
+      16, 8, {16, max_blocks + 1}, {16, 1}, params);
+
+  EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT) << status.ToString();
+  EXPECT_NE(status.ErrorMessage().find("CSR tensor sizes must fit in int32"), std::string::npos)
+      << status.ErrorMessage();
+}
+
+TEST(SparseAttentionTest, RejectsBlockColIndicesSizeExceedingInt32) {
+  constexpr int64_t max_blocks = 50000;
+  constexpr int64_t block_col_count = 134217728;
+  contrib::SparseAttentionParameters params = {};
+  const Status status = CheckSparseAttentionInputsWithLargeShapes(
+      16, 8, {16, max_blocks + 1}, {16, block_col_count}, params);
+
+  EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT) << status.ToString();
+  EXPECT_NE(status.ErrorMessage().find("CSR tensor sizes must fit in int32"), std::string::npos)
+      << status.ErrorMessage();
+}
+
+TEST(SparseAttentionTest, AcceptsLargestBlockSequenceLengthWithinInt32) {
+  constexpr int64_t max_blocks = std::numeric_limits<int32_t>::max() / 16;
+  contrib::SparseAttentionParameters params = {};
+  const Status status = CheckSparseAttentionInputsWithLargeShapes(
+      1, 1, {1, max_blocks + 1}, {1, 1}, params);
+
+  ASSERT_STATUS_OK(status);
+  EXPECT_EQ(params.max_sequence_length, max_blocks * 16);
 }
 
 TEST(SparseAttentionTest, RejectsZeroDimBlockRowIndices) {
