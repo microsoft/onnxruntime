@@ -45,6 +45,12 @@ class QMoE final : public MoE {
     ORT_ENFORCE(weights_prepacked != 1,
                 "WebGPU QMoE does not support provider-specific prepacked expert weights. "
                 "Use weights_prepacked=0 or omit the attribute.");
+    const std::string routing_type = info.GetAttrOrDefault<std::string>("routing_type", "softmax");
+    ORT_ENFORCE(routing_type == "softmax",
+                "WebGPU QMoE only supports routing_type='softmax', got '", routing_type, "'.");
+    const float routed_scaling_factor = info.GetAttrOrDefault<float>("routed_scaling_factor", 1.0f);
+    ORT_ENFORCE(std::isfinite(routed_scaling_factor) && routed_scaling_factor == 1.0f,
+                "WebGPU QMoE only supports routed_scaling_factor=1.0, got ", routed_scaling_factor, ".");
   }
 
   Status ComputeInternal(ComputeContext& context) const override;

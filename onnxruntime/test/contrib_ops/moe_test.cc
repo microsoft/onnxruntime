@@ -4326,6 +4326,145 @@ TEST(MoETest, QMoETest_Bf16Int3TensorCoreGemvParity) {
   }
 }
 
+// Exercises the enlarged 512-route prepacked INT3 decode budget and automatic sparse-expert threshold
+// (experts >= 128, block_size = 64): covers 256, 320 (repeated experts spanning route 255/256 with full and
+// partial 8-route groups), 512 (exact decode limit), and 520 routes (first batch above decode budget -> prefill).
+TEST(MoETest, QMoETest_Bf16Int3HighRouteDecodeThresholdParity) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  constexpr int64_t num_experts = 128;
+  constexpr int64_t top_k = 8;
+  constexpr int64_t hidden_size = 512;
+  constexpr int64_t inter_size = 256;
+  constexpr int64_t block_size = 64;
+  constexpr int64_t fc1_rows = 2 * inter_size;
+
+  std::mt19937 rng(20261128u);
+  const auto round_bf16 = [](float v) { return BFloat16(v).ToFloat(); };
+  const auto to_bf16 = [](const std::vector<float>& src) {
+    std::vector<BFloat16> dst(src.size());
+    for (size_t i = 0; i < src.size(); ++i) dst[i] = BFloat16(src[i]);
+    return dst;
+  };
+
+  struct Projection {
+    std::vector<uint8_t> codes;
+    std::vector<float> scales;
+    std::vector<float> dequantized;
+  };
+  const float base_scale = 0.125f / 8.0f;
+  const auto make_projection = [&](int64_t rows, int64_t cols) {
+    Projection p;
+    const int64_t blocks = cols / block_size;
+    p.codes.resize(static_cast<size_t>(rows * cols));
+    for (auto& code : p.codes) code = static_cast<uint8_t>((rng() >> 8) & 0x7u);
+    p.scales.resize(static_cast<size_t>(rows * blocks));
+    for (auto& scale : p.scales) {
+      scale = round_bf16(base_scale * static_cast<float>(1 + (rng() >> 8) % 5));
+    }
+    p.dequantized.resize(p.codes.size());
+    for (int64_t r = 0; r < rows; ++r) {
+      for (int64_t c = 0; c < cols; ++c) {
+        p.dequantized[static_cast<size_t>(r * cols + c)] =
+            round_bf16(static_cast<float>(static_cast<int>(p.codes[static_cast<size_t>(r * cols + c)]) - 4) *
+                       p.scales[static_cast<size_t>(r * blocks + c / block_size)]);
+      }
+    }
+    return p;
+  };
+  const auto fc1 = make_projection(num_experts * fc1_rows, hidden_size);
+  const auto fc2 = make_projection(num_experts * hidden_size, inter_size);
+  const auto fc1_packed = PackLsbBits(fc1.codes, num_experts * fc1_rows, hidden_size, 3);
+  const auto fc2_packed = PackLsbBits(fc2.codes, num_experts * hidden_size, inter_size, 3);
+  const auto fc1_scales_bf16 = to_bf16(fc1.scales);
+  const auto fc2_scales_bf16 = to_bf16(fc2.scales);
+
+  // rows = 32 (256 routes), 40 (320 routes spanning 255/256), 64 (512 routes), 65 (520 routes -> prefill).
+  for (int64_t num_rows : {int64_t{32}, int64_t{40}, int64_t{64}, int64_t{65}}) {
+    std::vector<float> input(static_cast<size_t>(num_rows * hidden_size));
+    for (auto& v : input) {
+      v = round_bf16(static_cast<float>(static_cast<int>((rng() >> 8) % 9) - 4) * 0.25f);
+    }
+    std::vector<float> router_probs(static_cast<size_t>(num_rows * num_experts), round_bf16(-8.0f));
+    std::vector<std::array<int64_t, top_k>> chosen(static_cast<size_t>(num_rows));
+    for (int64_t r = 0; r < num_rows; ++r) {
+      // Repeat experts 0 and 1 across route 255/256 (creating full 8-route + partial groups) and spread other slots.
+      chosen[static_cast<size_t>(r)][0] = 0;
+      chosen[static_cast<size_t>(r)][1] = 1;
+      for (int64_t slot = 2; slot < top_k; ++slot) {
+        chosen[static_cast<size_t>(r)][static_cast<size_t>(slot)] = 2 + ((r * 3 + slot) % (num_experts - 2));
+      }
+      for (int64_t slot = 0; slot < top_k; ++slot) {
+        router_probs[static_cast<size_t>(r * num_experts + chosen[static_cast<size_t>(r)][static_cast<size_t>(slot)])] =
+            round_bf16(4.0f);
+      }
+    }
+
+    const bool expects_prefill = (num_rows * top_k) > 512;
+    std::vector<float> expected(static_cast<size_t>(num_rows * hidden_size));
+    std::vector<float> activation(static_cast<size_t>(inter_size));
+    std::vector<float> accumulated(static_cast<size_t>(hidden_size));
+    for (int64_t r = 0; r < num_rows; ++r) {
+      const float* x = &input[static_cast<size_t>(r * hidden_size)];
+      std::fill(accumulated.begin(), accumulated.end(), 0.0f);
+      for (int64_t slot = 0; slot < top_k; ++slot) {
+        const int64_t e = chosen[static_cast<size_t>(r)][static_cast<size_t>(slot)];
+        for (int64_t j = 0; j < inter_size; ++j) {
+          const float* gate_w = &fc1.dequantized[static_cast<size_t>((e * fc1_rows + 2 * j) * hidden_size)];
+          const float* up_w = gate_w + hidden_size;
+          float gate = 0.0f, up = 0.0f;
+          for (int64_t c = 0; c < hidden_size; ++c) {
+            gate += x[c] * gate_w[c];
+            up += x[c] * up_w[c];
+          }
+          if (expects_prefill) {
+            gate = round_bf16(gate);
+            up = round_bf16(up);
+          }
+          activation[static_cast<size_t>(j)] = round_bf16(gate / (1.0f + std::exp(-gate)) * up);
+        }
+        for (int64_t c = 0; c < hidden_size; ++c) {
+          const float* w = &fc2.dequantized[static_cast<size_t>((e * hidden_size + c) * inter_size)];
+          float value = 0.0f;
+          for (int64_t j = 0; j < inter_size; ++j) value += activation[static_cast<size_t>(j)] * w[j];
+          accumulated[static_cast<size_t>(c)] += round_bf16(value) / static_cast<float>(top_k);
+        }
+      }
+      for (int64_t c = 0; c < hidden_size; ++c) {
+        expected[static_cast<size_t>(r * hidden_size + c)] = round_bf16(accumulated[static_cast<size_t>(c)]);
+      }
+    }
+
+    OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("k", top_k);
+    tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+    tester.AddAttribute<std::string>("activation_type", "swiglu");
+    tester.AddAttribute<int64_t>("swiglu_fusion", 1);
+    tester.AddAttribute<int64_t>("expert_weight_bits", 3);
+    tester.AddAttribute<int64_t>("weights_prepacked", 0);
+    tester.AddAttribute<int64_t>("block_size", block_size);
+    tester.AddInput<BFloat16>("input", {num_rows, hidden_size}, to_bf16(input));
+    tester.AddInput<BFloat16>("router_probs", {num_rows, num_experts}, to_bf16(router_probs));
+    tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, fc1_rows, (hidden_size * 3 + 7) / 8}, fc1_packed,
+                             true);
+    tester.AddInput<BFloat16>("fc1_scales", {num_experts, fc1_rows, hidden_size / block_size}, fc1_scales_bf16, true);
+    tester.AddOptionalInputEdge<BFloat16>();
+    tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, (inter_size * 3 + 7) / 8}, fc2_packed,
+                             true);
+    tester.AddInput<BFloat16>("fc2_scales", {num_experts, hidden_size, inter_size / block_size}, fc2_scales_bf16, true);
+    tester.AddOutput<BFloat16>("output", {num_rows, hidden_size}, to_bf16(expected));
+    tester.SetOutputTolerance(0.05f, 0.01f);
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    SCOPED_TRACE(MakeString("num_rows=", num_rows, " routes=", num_rows * top_k, " prefill=", expects_prefill));
+    tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  }
+}
+
 // The INT3 tensor-core dequantization multiplies by constants derived from each scale, so scales far from the usual
 // ones are checked on both projections: FC1 scales near 2^33 with FC2 scales near 2^-47, and the mirror image.
 TEST(MoETest, QMoETest_Bf16TensorCoreGemvExtremeScales) {
