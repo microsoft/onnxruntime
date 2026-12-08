@@ -80,11 +80,12 @@ class SeedPrng final : public OpKernel {
 template <typename InputState, typename OutputState>
 class GeneratePrng final : public OpKernel {
  public:
-  explicit GeneratePrng(const OpKernelInfo& info) : OpKernel(info) {}
+  GeneratePrng(const OpKernelInfo& info, bool requires_reuse) : OpKernel(info), requires_reuse_(requires_reuse) {}
   Status Compute(OpKernelContext* ctx) const override {
     const TestPrng* input = ctx->Input<InputState>(0);
     const uint64_t input_state = input->State();
     TestPrng* output = ctx->Output<OutputState>(1);
+    ORT_RETURN_IF(requires_reuse_ && input != output, "MustInplace kernel received distinct state objects.");
     if (input != output) {
       output->CopyFrom(*input);
     } else {
@@ -95,6 +96,19 @@ class GeneratePrng final : public OpKernel {
       ORT_RETURN_IF_NOT(ctx->Input<InputState>(1)->State() == input_state,
                         "Updating the output changed the second input before it was read.");
     }
+    return Status::OK();
+  }
+
+ private:
+  const bool requires_reuse_;
+};
+
+class AliasPrng final : public OpKernel {
+ public:
+  explicit AliasPrng(const OpKernelInfo& info) : OpKernel(info) {}
+  Status Compute(OpKernelContext* ctx) const override {
+    ORT_RETURN_IF_NOT(ctx->Input<TestPrng>(0) == ctx->Output<TestPrng>(0),
+                      "Alias kernel received distinct state objects.");
     return Status::OK();
   }
 };
@@ -157,6 +171,12 @@ class OpaqueReuseTest : public testing::Test {
     two_states.Output(2, "value", "Sample from the second state", "tensor(float)");
     two_states.TypeConstraint("T", {"opaque(ort.test.prng,State)"}, "Test-only PRNG state");
     schemas.push_back(two_states);
+    OpSchema alias("Alias", __FILE__, __LINE__);
+    alias.SetDomain(kPrngDomain).SinceVersion(1);
+    alias.Input(0, "state", "PRNG state", "T");
+    alias.Output(0, "next_state", "Unmodified PRNG state", "T");
+    alias.TypeConstraint("T", {"opaque(ort.test.prng,State)"}, "Test-only PRNG state");
+    schemas.push_back(alias);
     OpSchema destruction_count("DestructionCount", __FILE__, __LINE__);
     destruction_count.SetDomain(kPrngDomain).SinceVersion(1);
     destruction_count.Input(0, "dependency", "Sample from the preceding state transition", "tensor(float)");
@@ -165,6 +185,17 @@ class OpaqueReuseTest : public testing::Test {
     RegisterGenerate<TestPrng, TestPrng>(schemas, "Generate");
     RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateCopy", false);
     RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateRepeatedInput", true, true);
+    RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateMust", false, false, {{0, 1}});
+    RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateMustBadInput", false, false, {{-1, 1}});
+    RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateMustBadOutput", false, false, {{0, 2}});
+    RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateMustDuplicate", false, false, {{0, 1}, {0, 1}});
+    RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateMustConflict", true, false, {{0, 1}});
+    RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateMustAlias", false, false, {{0, 1}}, false, true);
+    RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateMustExternal", false, false, {{0, 1}}, false, false, true);
+    RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateMustOptional", false, false, {{0, 1}}, true);
+    RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateMustRepeated", false, true, {{0, 1}});
+    RegisterGenerate<TestPrng, OtherNamePrng>(schemas, "GenerateMustOtherName", false, false, {{0, 1}});
+    RegisterGenerate<TestPrng, OtherDomainPrng>(schemas, "GenerateMustOtherDomain", false, false, {{0, 1}});
     RegisterGenerate<TestPrng, OtherNamePrng>(schemas, "ToOtherName");
     RegisterGenerate<OtherNamePrng, TestPrng>(schemas, "FromOtherName");
     RegisterGenerate<TestPrng, OtherDomainPrng>(schemas, "ToOtherDomain");
@@ -184,6 +215,14 @@ class OpaqueReuseTest : public testing::Test {
     ASSERT_STATUS_OK(registry_->RegisterCustomKernel(
         two_states_def, [](FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& kernel) {
           kernel = std::make_unique<GenerateTwoPrngStates>(info);
+          return Status::OK();
+        }));
+    KernelDefBuilder alias_def;
+    alias_def.SetName("Alias").SetDomain(kPrngDomain).SinceVersion(1).Provider(kCpuExecutionProvider);
+    alias_def.TypeConstraint("T", DataTypeImpl::GetType<TestPrng>()).Alias(0, 0);
+    ASSERT_STATUS_OK(registry_->RegisterCustomKernel(
+        alias_def, [](FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& kernel) {
+          kernel = std::make_unique<AliasPrng>(info);
           return Status::OK();
         }));
     KernelDefBuilder destruction_count_def;
@@ -207,17 +246,21 @@ class OpaqueReuseTest : public testing::Test {
 
   template <typename InputState, typename OutputState>
   void RegisterGenerate(std::vector<OpSchema>& schemas, const char* name, bool may_inplace = true,
-                        bool repeated_input = false) {
+                        bool repeated_input = false,
+                        const std::vector<std::pair<int, int>>& must_inplace = {},
+                        bool optional_state = false, bool alias = false, bool external_outputs = false) {
     const auto* input_type = DataTypeImpl::GetType<InputState>();
     const auto* output_type = DataTypeImpl::GetType<OutputState>();
     OpSchema generate(name, __FILE__, __LINE__);
     generate.SetDomain(kPrngDomain).SinceVersion(1);
-    generate.Input(0, "state", "PRNG state", "TInput");
+    generate.Input(0, "state", "PRNG state", "TInput",
+                   optional_state ? OpSchema::Optional : OpSchema::Single);
     if (repeated_input) {
       generate.Input(1, "other_state", "Another PRNG state", "TInput");
     }
     generate.Output(0, "value", "Scalar sample", "tensor(float)");
-    generate.Output(1, "next_state", "Updated PRNG state", "TOutput");
+    generate.Output(1, "next_state", "Updated PRNG state", "TOutput",
+                    optional_state ? OpSchema::Optional : OpSchema::Single);
     generate.TypeConstraint("TInput", {DataTypeImpl::ToString(input_type)}, "Test-only PRNG state");
     generate.TypeConstraint("TOutput", {DataTypeImpl::ToString(output_type)}, "Test-only PRNG state");
     schemas.push_back(generate);
@@ -225,9 +268,17 @@ class OpaqueReuseTest : public testing::Test {
     def.SetName(name).SetDomain(kPrngDomain).SinceVersion(1).Provider(kCpuExecutionProvider);
     def.TypeConstraint("TInput", input_type).TypeConstraint("TOutput", output_type);
     if (may_inplace) def.MayInplace(0, 1);
+    if (must_inplace.size() == 1) {
+      def.MustInplace(must_inplace.front().first, must_inplace.front().second);
+    } else if (!must_inplace.empty()) {
+      def.MustInplace(must_inplace);
+    }
+    if (alias) def.Alias(0, 1);
+    if (external_outputs) def.ExternalOutputs();
     ASSERT_STATUS_OK(registry_->RegisterCustomKernel(
-        def, [](FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& kernel) {
-          kernel = std::make_unique<GeneratePrng<InputState, OutputState>>(info);
+        def, [requires_reuse = !must_inplace.empty()](
+                 FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& kernel) {
+          kernel = std::make_unique<GeneratePrng<InputState, OutputState>>(info, requires_reuse);
           return Status::OK();
         }));
   }
@@ -294,6 +345,13 @@ class OpaqueReuseTest : public testing::Test {
     OrtValue seed;
     CreateMLValue<int64_t>(CPUAllocator::DefaultInstance(), {}, {42}, &seed);
     return {{"seed", seed}};
+  }
+
+  void ExpectInitializationFailure(const std::vector<std::string>& outputs, const char* message,
+                                   ExecutionMode mode = ExecutionMode::ORT_SEQUENTIAL,
+                                   const char* stream_config = nullptr) {
+    EXPECT_THAT([&] { Initialize(outputs, mode, stream_config); },
+                testing::ThrowsMessage<OnnxRuntimeException>(testing::HasSubstr(message)));
   }
 
   static const AllocPlanPerValue& Plan(const InferenceSession& session, const std::string& name) {
@@ -894,6 +952,237 @@ TEST_F(OpaqueReuseTest, GraphInputOutputAliasRejectsRepeatedInput) {
   EXPECT_EQ(TestPrng::reused.load(), 0);
   EXPECT_EQ(TestPrng::copied.load(), 0);
 }
+
+TEST_F(OpaqueReuseTest, MustInplaceInternalStateReusesForGraphOutput) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  auto session = Initialize({"v1", "s1"});
+  EXPECT_EQ(Plan(*session, "s1").alloc_kind, AllocKind::kReuse);
+
+  auto values = Run(*session, SeedFeed(), {"v1", "s1"});
+
+  EXPECT_EQ(values[1].Get<TestPrng>().State(), 42u + 0x9e3779b97f4a7c15ULL);
+  EXPECT_EQ(TestPrng::reused.load(), 1);
+  EXPECT_EQ(TestPrng::copied.load(), 0);
+  EXPECT_EQ(TestPrng::created.load(), 1);
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceGraphInputMutatesWithoutPreallocatedOutput) {
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  auto session = Initialize({"v1", "s1"});
+  OrtValue state = PrngValue(42);
+  const auto* object = &state.Get<TestPrng>();
+
+  auto values = Run(*session, {{"s0", state}}, {"v1", "s1"});
+
+  EXPECT_EQ(&values[1].Get<TestPrng>(), object);
+  EXPECT_EQ(&state.Get<TestPrng>(), object);
+  EXPECT_EQ(state.Get<TestPrng>().State(), 42u + 0x9e3779b97f4a7c15ULL);
+  EXPECT_EQ(TestPrng::reused.load(), 1);
+  EXPECT_EQ(TestPrng::copied.load(), 0);
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsDistinctPreallocatedOutputBeforeExecution) {
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  auto session = Initialize({"v1", "s1"});
+  OrtValue input = PrngValue(42);
+  OrtValue output = PrngValue(0);
+  std::vector<OrtValue> fetches(2);
+  fetches[1] = output;
+  const NameMLValMap feeds{{"s0", input}};
+  const std::vector<std::string> outputs{"v1", "s1"};
+
+  const auto status = session->Run(RunOptions{}, feeds, outputs, &fetches);
+
+  EXPECT_EQ(status.Code(), common::INVALID_ARGUMENT);
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("kernel declares MustInplace"));
+  EXPECT_EQ(input.Get<TestPrng>().State(), 42u);
+  EXPECT_EQ(output.Get<TestPrng>().State(), 0u);
+  EXPECT_EQ(TestPrng::reused.load(), 0);
+  EXPECT_EQ(TestPrng::copied.load(), 0);
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceAcceptsSameObjectIOBinding) {
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  auto session = Initialize({"v1", "s1"});
+  OrtValue state = PrngValue(42);
+  std::unique_ptr<IOBinding> binding;
+  ASSERT_STATUS_OK(session->NewIOBinding(&binding));
+  ASSERT_STATUS_OK(binding->BindInput("s0", state));
+  ASSERT_STATUS_OK(binding->BindOutput("v1"));
+  ASSERT_STATUS_OK(binding->BindOutput("s1", state));
+
+  ASSERT_STATUS_OK(session->Run(RunOptions{}, *binding));
+
+  EXPECT_TRUE(binding->GetOutputs()[1].SharesDataWith(state));
+  EXPECT_EQ(state.Get<TestPrng>().State(), 42u + 0x9e3779b97f4a7c15ULL);
+  EXPECT_EQ(TestPrng::reused.load(), 1);
+  EXPECT_EQ(TestPrng::copied.load(), 0);
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceChainPreservesOwnershipAcrossRuns) {
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  AddGenerate("s1", "v2", "s2", "GenerateMust");
+  auto session = Initialize({"v1", "v2", "s2"});
+  OrtValue state = PrngValue(42);
+  const auto* object = &state.Get<TestPrng>();
+  uint64_t expected_state = 42;
+  for (int run = 0; run < 3; ++run) {
+    auto values = Run(*session, {{"s0", state}}, {"v1", "v2", "s2"});
+    expected_state += 2 * 0x9e3779b97f4a7c15ULL;
+    EXPECT_EQ(&values[2].Get<TestPrng>(), object);
+    EXPECT_TRUE(values[2].SharesDataWith(state));
+    EXPECT_EQ(state.Get<TestPrng>().State(), expected_state);
+    EXPECT_EQ(TestPrng::reused.load(), 2 * (run + 1));
+    EXPECT_EQ(TestPrng::copied.load(), 0);
+    EXPECT_EQ(TestPrng::created.load(), 1);
+  }
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceChainAcceptsRootPreallocatedOutput) {
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  AddGenerate("s1", "v2", "s2", "GenerateMust");
+  auto session = Initialize({"v1", "v2", "s2"});
+  OrtValue state = PrngValue(42);
+  std::vector<OrtValue> fetches(3);
+  fetches[2] = state;
+  const NameMLValMap feeds{{"s0", state}};
+  const std::vector<std::string> outputs{"v1", "v2", "s2"};
+
+  ASSERT_STATUS_OK(session->Run(RunOptions{}, feeds, outputs, &fetches));
+
+  EXPECT_TRUE(fetches[2].SharesDataWith(state));
+  EXPECT_EQ(state.Get<TestPrng>().State(), 42u + 2 * 0x9e3779b97f4a7c15ULL);
+  EXPECT_EQ(TestPrng::reused.load(), 2);
+  EXPECT_EQ(TestPrng::copied.load(), 0);
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsForkAtSessionInitialization) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  AddGenerate("s0", "v2", "s2");
+
+  ExpectInitializationFailure({"v1", "v2", "s1", "s2"}, "requires exclusive linear use");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsRepeatedInputAtSessionInitialization) {
+  auto& graph = model_->MainGraph();
+  graph.AddNode("repeated_input", "GenerateMustRepeated", "", {&State("s0"), &State("s0")},
+                {&Scalar("v1", ONNX_NAMESPACE::TensorProto_DataType_FLOAT), &State("s1")},
+                nullptr, kPrngDomain);
+
+  ExpectInitializationFailure({"v1", "s1"}, "more than once");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsImplicitUseAtSessionInitialization) {
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  auto& if_node = model_->MainGraph().AddNode(
+      "capture_state", "If", "", {&Scalar("condition", ONNX_NAMESPACE::TensorProto_DataType_BOOL)},
+      {&Scalar("branch_value", ONNX_NAMESPACE::TensorProto_DataType_FLOAT)});
+  for (const char* name : {"then_branch", "else_branch"}) {
+    ONNX_NAMESPACE::GraphProto branch;
+    branch.set_name(name);
+    auto& generate = *branch.add_node();
+    generate.set_op_type("Generate");
+    generate.set_domain(kPrngDomain);
+    generate.add_input("s0");
+    generate.add_output("branch_sample");
+    generate.add_output("branch_state");
+    auto& output = *branch.add_output();
+    output.set_name("branch_sample");
+    output.mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    output.mutable_type()->mutable_tensor_type()->mutable_shape();
+    if_node.AddAttribute(name, branch);
+  }
+
+  ExpectInitializationFailure({"v1", "s1", "branch_value"}, "requires exclusive linear use");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsObservableInputAtSessionInitialization) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+
+  ExpectInitializationFailure({"s0", "v1", "s1"}, "because it is also a graph output");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsObservableAliasedAllocationAtSessionInitialization) {
+  AddSeed();
+  model_->MainGraph().AddNode("alias", "Alias", "", {&State("s0")}, {&State("alias")}, nullptr, kPrngDomain);
+  AddGenerate("alias", "v1", "s1", "GenerateMust");
+
+  ExpectInitializationFailure({"s0", "v1", "s1"}, "requires exclusive ownership of the MustInplace allocation");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsInvalidAndConflictingMappingsAtSessionInitialization) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1", "GenerateMustDuplicate");
+  ExpectInitializationFailure({"v1", "s1"}, "multiple MustInplace mappings for output");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsConflictingAliasAtSessionInitialization) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1", "GenerateMustAlias");
+
+  ExpectInitializationFailure({"v1", "s1"}, "alias declarations conflicting with MustInplace");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsIncompatibleOpaqueTypeAtSessionInitialization) {
+  AddSeed();
+  AddGenerate<TestPrng, OtherNamePrng>("s0", "v1", "s1", "GenerateMustOtherName");
+
+  ExpectInitializationFailure({"v1", "s1"}, "incompatible MustInplace input");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsExternalOutputsAtSessionInitialization) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1", "GenerateMustExternal");
+
+  ExpectInitializationFailure({"v1", "s1"}, "cannot combine MustInplace with external outputs");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsSubgraphAtSessionInitialization) {
+  auto& if_node = model_->MainGraph().AddNode(
+      "must_subgraph", "If", "", {&Scalar("condition", ONNX_NAMESPACE::TensorProto_DataType_BOOL)},
+      {&State("s1")});
+  for (const char* name : {"then_branch", "else_branch"}) {
+    ONNX_NAMESPACE::GraphProto branch;
+    branch.set_name(name);
+    auto& generate = *branch.add_node();
+    generate.set_op_type("GenerateMust");
+    generate.set_domain(kPrngDomain);
+    generate.add_input("s0");
+    generate.add_output("branch_sample");
+    generate.add_output("branch_state");
+    auto& output = *branch.add_output();
+    output.set_name("branch_state");
+    *output.mutable_type() = *DataTypeImpl::GetType<TestPrng>()->GetTypeProto();
+    if_node.AddAttribute(name, branch);
+  }
+
+  ExpectInitializationFailure({"s1"}, "not supported in subgraphs");
+}
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsParallelExecutionAtSessionInitialization) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+
+  ExpectInitializationFailure({"v1", "s1"}, "not supported with parallel or multi-stream execution",
+                              ExecutionMode::ORT_PARALLEL);
+}
+
+#ifdef ORT_ENABLE_STREAM
+TEST_F(OpaqueReuseTest, MustInplaceRejectsMultiStreamExecutionAtSessionInitialization) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  AddSeed("seed2", "t0", "seed2_node");
+  AddGenerate("t0", "v2", "t1");
+
+  ExpectInitializationFailure(
+      {"v1", "s1", "v2", "t1"}, "not supported with parallel or multi-stream execution",
+      ExecutionMode::ORT_SEQUENTIAL,
+      R"({"type":"DeviceBasedPartitioner","streams":[["seed","v1"],["seed2_node","v2"]],"devices":["0","0"]})");
+}
+#endif
 
 TEST_F(OpaqueReuseTest, MatchingTypeWithoutMayInplaceDoesNotReuse) {
   AddSeed();

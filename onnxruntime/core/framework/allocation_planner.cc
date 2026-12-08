@@ -602,6 +602,104 @@ class PlannerImpl {
     return SameSize(*p_shape1, arg1, *p_shape2, arg2);
   }
 
+  Status ValidateMustInplace(const Node& node, size_t output_index, OrtValueIndex& required_input,
+                             bool& must_inplace) {
+    must_inplace = false;
+    const auto& ci = GetKernelCreateInfo(kernel_create_info_map_, node.Index());
+    if (ci.kernel_def == nullptr) {
+      return Status::OK();
+    }
+
+    const auto& mappings = ci.kernel_def->MustInplace();
+    const std::pair<int, int>* mapping = nullptr;
+    for (const auto& candidate : mappings) {
+      if (candidate.second != narrow<int>(output_index)) {
+        continue;
+      }
+
+      ORT_RETURN_IF(mapping != nullptr, "Kernel '", node.Name(), "' (", node.OpType(),
+                    ") has multiple MustInplace mappings for output ", output_index, ".");
+      mapping = &candidate;
+    }
+
+    if (mapping == nullptr) {
+      return Status::OK();
+    }
+
+    must_inplace = true;
+    ORT_RETURN_IF(parent_node_ != nullptr, "Kernel '", node.Name(), "' (", node.OpType(),
+                  ") requires MustInplace, which is not supported in subgraphs.");
+    ORT_RETURN_IF(context_->IsParallelExecutionEnabled(), "Kernel '", node.Name(), "' (", node.OpType(),
+                  ") requires MustInplace, which is not supported with parallel or multi-stream execution.");
+    ORT_RETURN_IF(mapping->first < 0 || static_cast<size_t>(mapping->first) >= node.InputDefs().size(),
+                  "Kernel '", node.Name(), "' (", node.OpType(),
+                  ") has an invalid MustInplace input index ", mapping->first, ".");
+
+    const auto* input = node.InputDefs()[mapping->first];
+    const auto* output = node.OutputDefs()[output_index];
+    ORT_RETURN_IF_NOT(input->Exists() && output->Exists(), "Kernel '", node.Name(), "' (", node.OpType(),
+                      ") requires MustInplace input and output values to be present.");
+    const auto* input_type = input->TypeAsProto();
+    const auto* output_type = output->TypeAsProto();
+    ORT_RETURN_IF_NOT(input_type != nullptr && output_type != nullptr &&
+                          input_type->has_opaque_type() && output_type->has_opaque_type(),
+                      "Kernel '", node.Name(), "' (", node.OpType(),
+                      ") uses MustInplace, which currently supports opaque values only.");
+    ORT_RETURN_IF(graph_viewer_.IsInitializedTensor(input->Name()), "Kernel '", node.Name(), "' (", node.OpType(),
+                  ") cannot apply MustInplace to initializer '", input->Name(), "'.");
+    ORT_RETURN_IF_NOT(SameSize(*input, *output), "Kernel '", node.Name(), "' (", node.OpType(),
+                      ") has incompatible MustInplace input '", input->Name(), "' and output '", output->Name(), "'.");
+
+    const auto consumers = graph_viewer_.GetConsumerNodes(input->Name());
+    ORT_RETURN_IF_NOT(consumers.size() == 1 && consumers.front() == &node, "Kernel '", node.Name(), "' (",
+                      node.OpType(), ") requires exclusive linear use of MustInplace input '", input->Name(), "'.");
+    const auto input_occurrences = std::count(node.InputDefs().begin(), node.InputDefs().end(), input) +
+                                   std::count(node.ImplicitInputDefs().begin(), node.ImplicitInputDefs().end(), input);
+    ORT_RETURN_IF_NOT(input_occurrences == 1, "Kernel '", node.Name(), "' (", node.OpType(),
+                      ") uses MustInplace input '", input->Name(), "' more than once.");
+
+    const auto& graph_outputs = graph_viewer_.GetOutputs();
+    ORT_RETURN_IF(std::find(graph_outputs.begin(), graph_outputs.end(), input) != graph_outputs.end(),
+                  "Kernel '", node.Name(), "' (", node.OpType(), ") cannot mutate MustInplace input '",
+                  input->Name(), "' because it is also a graph output.");
+
+    size_t input_mapping_count = 0;
+    for (const auto& candidate : mappings) {
+      input_mapping_count += candidate.first == mapping->first ? 1u : 0u;
+    }
+    ORT_RETURN_IF_NOT(input_mapping_count == 1, "Kernel '", node.Name(), "' (", node.OpType(),
+                      ") maps MustInplace input ", mapping->first, " to multiple outputs.");
+
+    required_input = Index(input->Name());
+    const auto original = Buffer(required_input);
+    const auto* original_arg = ort_value_info_[original].p_def_site;
+    const auto& graph_inputs = graph_viewer_.GetInputs();
+    const bool destructive_input =
+        std::find(graph_inputs.begin(), graph_inputs.end(), original_arg) != graph_inputs.end();
+    // Count the entire shared allocation, not just this value's consumers: an earlier
+    // Alias may have left another live view or an observable output.
+    ORT_RETURN_IF_NOT(UseCount(original) == (destructive_input ? 2 : 1),
+                      "Kernel '", node.Name(), "' (", node.OpType(),
+                      ") requires exclusive ownership of the MustInplace allocation for '", input->Name(), "'.");
+    ORT_RETURN_IF(HasExternalOutputs(node), "Kernel '", node.Name(), "' (", node.OpType(),
+                  ") cannot combine MustInplace with external outputs.");
+    const auto* producer = graph_viewer_.GetProducerNode(original_arg->Name());
+    ORT_RETURN_IF(producer != nullptr && HasExternalOutputs(*producer), "Kernel '", node.Name(), "' (", node.OpType(),
+                  ") cannot mutate a MustInplace allocation with an external producer.");
+
+    const auto conflicts = [&](const auto& other) {
+      return other.first == mapping->first || other.second == mapping->second;
+    };
+    const auto& aliases = ci.kernel_def->Alias();
+    const auto& may_inplace = ci.kernel_def->MayInplace();
+    ORT_RETURN_IF(std::any_of(aliases.begin(), aliases.end(), conflicts) ||
+                      std::any_of(may_inplace.begin(), may_inplace.end(), conflicts) ||
+                      ci.kernel_def->VariadicAlias().has_value(),
+                  "Kernel '", node.Name(), "' (", node.OpType(),
+                  ") has alias declarations conflicting with MustInplace.");
+    return Status::OK();
+  }
+
 #if !defined(ORT_MINIMAL_BUILD)
   std::optional<size_t> GetReuseKey(const NodeArg& arg, const TensorShapeProto& shape) {
     if (shape.dim_size() == 0) return std::nullopt;
@@ -1675,6 +1773,15 @@ class PlannerImpl {
       const auto* pnode = graph_viewer_.GetNode(node_index);
       // node outputs.
       const auto& output_defs = pnode->OutputDefs();
+      const auto& kernel_create_info = GetKernelCreateInfo(kernel_create_info_map_, pnode->Index());
+      if (kernel_create_info.kernel_def != nullptr) {
+        for (const auto& mapping : kernel_create_info.kernel_def->MustInplace()) {
+          ORT_RETURN_IF(mapping.first < 0 || static_cast<size_t>(mapping.first) >= pnode->InputDefs().size() ||
+                            mapping.second < 0 || static_cast<size_t>(mapping.second) >= output_defs.size(),
+                        "Kernel '", pnode->Name(), "' (", pnode->OpType(),
+                        ") has invalid MustInplace mapping (", mapping.first, ", ", mapping.second, ").");
+        }
+      }
       // External outputs flag.
       bool has_external_outputs = HasExternalOutputs(*pnode);
       // output_arg_def_index is the index of ArgDefs in pnode's output list.
@@ -1683,15 +1790,23 @@ class PlannerImpl {
       // optional-missing outputs (aka values with empty names).
       for (size_t output_arg_def_index = 0, end = output_defs.size(); output_arg_def_index < end; ++output_arg_def_index) {
         const auto& node_output = output_defs[output_arg_def_index];
+        OrtValueIndex reused;
+        bool must_inplace = false;
+        ORT_RETURN_IF_ERROR(ValidateMustInplace(*pnode, output_arg_def_index, reused, must_inplace));
         if (!node_output->Exists()) continue;
         // OrtValue index of the considered output NodeArg.
         const auto current = Index(node_output->Name());
         AllocPlan(current).value_type = utils::GetMLDataType(*node_output);
         // Declare OrtValue index of the reused buffer.
         // The the OrtValue indexed by current may reuse the memory in the OrtValue indexed by reused.
-        OrtValueIndex reused;
         bool is_strided_tensor = false;
-        if (has_external_outputs) {
+        if (must_inplace) {
+          Reuse(reused, current, AllocKind::kReuse);
+          ort_value_info_[current].is_inplace_reuse = true;
+#if !defined(ORT_MINIMAL_BUILD) && defined(ORT_MEMORY_PROFILE)
+          InplaceReuse(reused, current);
+#endif
+        } else if (has_external_outputs) {
           ORT_ENFORCE(!IsNonTensor(*node_output), "Only tensors are supported for external outputs for now.");
           AllocPlan(current).alloc_kind = AllocKind::kAllocatedExternally;
         } else if (std::find(graph_outputs.begin(), graph_outputs.end(), node_output) != graph_outputs.end()) {
