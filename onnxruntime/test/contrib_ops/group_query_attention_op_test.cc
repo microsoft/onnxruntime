@@ -3789,7 +3789,11 @@ static double Fp16AttentionErrorVsFp64(int new_tokens, const Fp16AttentionOption
         error += difference * difference;
         norm += expected * expected;
       }
-      max_error = std::max(max_error, std::sqrt(error / norm));
+      const double relative_error = std::sqrt(error / norm);
+      if (!std::isfinite(relative_error)) {
+        return std::numeric_limits<double>::infinity();
+      }
+      max_error = std::max(max_error, relative_error);
     }
   }
   return max_error;
