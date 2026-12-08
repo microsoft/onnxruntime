@@ -4,6 +4,7 @@
 #include "ort_ep_op_conformance/profile.h"
 
 #include <cstdint>
+#include <limits>
 #include <set>
 #include <utility>
 
@@ -15,14 +16,17 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// Profile strings are passed to the C API, which would see only the part before an embedded NUL.
+bool HasNul(const std::string& text) { return text.find('\0') != std::string::npos; }
+
 Result<std::map<std::string, std::string>> StringMap(const Json& value, const std::string& description) {
   if (!value.is_object()) {
     return Status::Error(description + " must map strings to strings");
   }
   std::map<std::string, std::string> result;
   for (const auto& [key, item] : value.items()) {
-    if (!item.is_string()) {
-      return Status::Error(description + " must map strings to strings");
+    if (!item.is_string() || HasNul(key) || HasNul(item.get_ref<const std::string&>())) {
+      return Status::Error(description + " must map strings without NUL characters to strings");
     }
     result.emplace(key, item.get<std::string>());
   }
@@ -44,8 +48,9 @@ Result<Skips> ParseSkips(const Json& value) {
     EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(entry, {"case", "domain", "operator", "reason"}));
     std::map<std::string, std::string> fields;
     for (const auto& [name, field] : entry.items()) {
-      if (!field.is_string() || field.get_ref<const std::string&>().empty()) {
-        return invalid(name + " must be a nonempty string");
+      if (!field.is_string() || field.get_ref<const std::string&>().empty() ||
+          HasNul(field.get_ref<const std::string&>())) {
+        return invalid(name + " must be a nonempty string without NUL characters");
       }
       fields.emplace(name, field.get<std::string>());
     }
@@ -80,7 +85,7 @@ Result<Profile> ParseProfile(const Json& json) {
   const auto* version = Field(json, "schema_version");
   const auto* ep_name = Field(json, "ep_name");
   if (!version || !version->is_number_integer() || *version != 1 || !ep_name || !ep_name->is_string() ||
-      ep_name->get_ref<const std::string&>().empty()) {
+      ep_name->get_ref<const std::string&>().empty() || HasNul(ep_name->get_ref<const std::string&>())) {
     return Status::Error("Invalid target profile");
   }
 
@@ -115,7 +120,8 @@ Result<Profile> ParseProfile(const Json& json) {
 
   const auto* registration_name = Field(json, "registration_name");
   if (!registration_name || !registration_name->is_string() ||
-      registration_name->get_ref<const std::string&>().empty()) {
+      registration_name->get_ref<const std::string&>().empty() ||
+      HasNul(registration_name->get_ref<const std::string&>())) {
     return Status::Error("Plugin profiles require a registration_name");
   }
   PluginEp plugin;
@@ -124,7 +130,14 @@ Result<Profile> ParseProfile(const Json& json) {
     if (!device_index->is_number_integer() || device_index->get<int64_t>() < 0) {
       return Status::Error("Invalid plugin device index");
     }
-    plugin.device_index = device_index->get<size_t>();
+    // On 32-bit platforms, an index can exceed size_t; narrowing it would select a different device.
+    const auto index = device_index->get<uint64_t>();
+    if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
+      if (index > std::numeric_limits<size_t>::max()) {
+        return Status::Error("Invalid plugin device index");
+      }
+    }
+    plugin.device_index = static_cast<size_t>(index);
   }
   profile.plugin = std::move(plugin);
   return profile;

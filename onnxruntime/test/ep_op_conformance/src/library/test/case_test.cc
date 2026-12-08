@@ -166,6 +166,18 @@ TEST_F(CaseTest, RejectsInvalidManifests) {
   EXPECT_EQ(LoadError("a").rfind("Invalid JSON: ", 0), 0U);
 }
 
+TEST_F(CaseTest, RejectsFeedsThatDoNotMatchModelInputs) {
+  WriteCase("a");
+  EXPECT_TRUE(WriteFile(root_ / "case-a" / "input_0.pb", MakeTensor("Z", {1, 2}).SerializeAsString()));
+  EXPECT_EQ(LoadError("a"), "Missing model input: X");
+
+  auto manifest = WriteCase("b");
+  EXPECT_TRUE(WriteFile(root_ / "case-b" / "input_1.pb", MakeTensor("Z", {1, 2}).SerializeAsString()));
+  manifest["datasets"][0]["inputs"].push_back("input_1.pb");
+  SaveManifest("b", manifest);
+  EXPECT_EQ(LoadError("b"), "Input is not a model input: Z");
+}
+
 TEST_F(CaseTest, LoadsDirectoriesOfCases) {
   WriteCase("b");
   WriteCase("a");
@@ -186,6 +198,13 @@ TEST_F(CaseTest, LoadsDirectoriesOfCases) {
   fs::create_directories(root_ / "empty");
   EXPECT_EQ(LoadCases(root_ / "empty").status().message(), "No cases selected");
   EXPECT_FALSE(LoadCases(root_ / "missing").ok());
+}
+
+TEST_F(CaseTest, RejectsCaseDirectoryWithoutManifest) {
+  WriteCase("a");
+  fs::create_directories(root_ / "case-b");
+  const auto message = LoadCases(root_).status().message();
+  EXPECT_EQ(message.rfind("Case directory has no case.json: ", 0), 0U) << message;
 }
 
 }  // namespace

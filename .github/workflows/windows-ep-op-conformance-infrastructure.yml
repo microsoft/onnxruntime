@@ -87,6 +87,19 @@ jobs:
             --runtime "$root/bin/onnxruntime.dll" --plugin-library "$root/bin/example_plugin_ep.dll"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Run cases shipped in the kit, as delivered, on the example plugin, which implements Mul.
+          $profile = "$env:RUNNER_TEMP/example-plugin-profile.json"
+          '{"schema_version": 1, "kind": "plugin", "ep_name": "ConformanceExampleEP", "registration_name": "ConformanceExampleEP"}' |
+            Set-Content $profile
+          foreach ($id in 'ai.onnx.Mul.opset14.float32_scalar', 'ai.onnx.Mul.opset14.float32_initializer') {
+            $report = "$env:RUNNER_TEMP/kit-case-report.json"
+            & $runner --runtime "$root/bin/onnxruntime.dll" --ep-library "$root/bin/example_plugin_ep.dll" `
+              --profile $profile --cases "$root/kit/cases/case-$id" --report $report
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $result = (Get-Content $report -Raw | ConvertFrom-Json).results | Where-Object id -eq $id
+            if ($result.status -ne 'PASS') { Write-Error "Kit case $id did not pass"; exit 1 }
+          }
+
       - name: Preserve Infrastructure Diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

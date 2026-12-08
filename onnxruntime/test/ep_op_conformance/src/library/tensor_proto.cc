@@ -23,10 +23,20 @@ Result<Tensor> ReadTensor(const onnx::TensorProto& proto, bool require_name) {
   Tensor tensor{proto.name(), {proto.dims().begin(), proto.dims().end()}, {}};
   size_t count = 1;
   for (const auto dimension : tensor.shape) {
-    if (dimension < 0 || (dimension && count > std::numeric_limits<size_t>::max() / static_cast<size_t>(dimension))) {
+    if (dimension < 0) {
       return Status::Error("Invalid tensor shape");
     }
-    count *= static_cast<size_t>(dimension);
+    // On 32-bit platforms, a dimension can exceed size_t.
+    if constexpr (sizeof(size_t) < sizeof(int64_t)) {
+      if (static_cast<uint64_t>(dimension) > std::numeric_limits<size_t>::max()) {
+        return Status::Error("Invalid tensor shape");
+      }
+    }
+    const auto size = static_cast<size_t>(dimension);
+    if (size && count > std::numeric_limits<size_t>::max() / size) {
+      return Status::Error("Invalid tensor shape");
+    }
+    count *= size;
   }
   if (count > std::numeric_limits<size_t>::max() / sizeof(float)) {
     return Status::Error("Tensor too large");

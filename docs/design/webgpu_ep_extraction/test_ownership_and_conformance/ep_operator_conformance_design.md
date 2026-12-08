@@ -358,19 +358,11 @@ initializer roles. Mixed inputs/outputs must not pass through float32 storage. A
 ## Target profile v1 (revised draft)
 
 A profile selects setup and declares reviewable support exclusions; it never supplies alternate models, expected
-values, or validators. It must not become a second `GetCapability()` implementation. Unknown fields fail.
+values, or validators. It must not become a second `GetCapability()` implementation. The profile format is defined in
+the [test contracts](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#target-profiles), which
+are its single source of truth.
 
-| Field | Meaning and constraints |
-| --- | --- |
-| `schema_version` | Required integer `1` |
-| `kind` | Required `plugin`, or `builtin` for a built-in EP profile read by the adapter |
-| `ep_name` | Required canonical full EP name for selection and assignment; the only provider identity field |
-| `options` | Optional string-to-string EP options map, default empty; built-in profiles accept no options |
-| `skips` | Optional exact case-ID to nonempty reason map, default empty; IDs naming no selected case are reported as `unmatched_skips`; include a tracking issue where practical |
-| `registration_name` | Plugin-only required library registration name, distinct from the EP's canonical identity |
-| `device_index` | Plugin-only nonnegative integer, default zero, indexing devices matching `ep_name` |
-
-`provider_name` is not a supported field. Built-in profiles cannot contain plugin fields. Profiles contain nothing
+Built-in profiles cannot contain plugin fields. Profiles contain nothing
 specific to a platform or machine, so one profile serves an EP on every platform: the plugin library's location, which
 differs by platform and installation, is a runner argument (`--ep-library`), like the runtime's. The runner accepts only
 plugin profiles. Built-in EPs, including CPU, are tested by the adapter in ORT's own test build, which uses

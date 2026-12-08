@@ -85,6 +85,13 @@ TEST(ProfileTest, InvalidFieldsRejected) {
   EXPECT_TRUE(skip_rejected({Json{{"operator", "Mul"}, {"reason", "reason"}}}));
   EXPECT_TRUE(skip_rejected({Json{{"domain", "ai.onnx"}, {"operator", "Mul"}, {"opset", 7}, {"reason", "reason"}}}));
   EXPECT_TRUE(skip_rejected({Json{{"case", "case.id"}, {"reason", "a"}}, Json{{"case", "case.id"}, {"reason", "b"}}}));
+  // Profile strings reach the C API, which would see only the part before a NUL.
+  const std::string with_nul("a\0b", 3);
+  EXPECT_TRUE(rejected("ep_name", with_nul));
+  EXPECT_TRUE(rejected("registration_name", with_nul));
+  EXPECT_TRUE(rejected("options", Json{{with_nul, "value"}}));
+  EXPECT_TRUE(rejected("options", Json{{"key", with_nul}}));
+  EXPECT_TRUE(skip_rejected({Json{{"case", with_nul}, {"reason", "reason"}}}));
   EXPECT_TRUE(skip_rejected({Json{{"domain", "ai.onnx"}, {"operator", "Mul"}, {"reason", "a"}},
                              Json{{"domain", "ai.onnx"}, {"operator", "Mul"}, {"reason", "b"}}}));
   // The library's location is platform-specific, so it is supplied by the host, not the profile.

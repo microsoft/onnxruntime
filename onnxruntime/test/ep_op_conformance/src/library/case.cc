@@ -156,6 +156,28 @@ Status ReadDataset(const fs::path& directory, const Json& dataset, const onnx::M
     }
   }
 
+  // Feeds must name graph inputs, and every graph input that is not also an initializer must be fed.
+  std::set<std::string> initializers;
+  for (const auto& initializer : model.graph().initializer()) {
+    initializers.insert(initializer.name());
+  }
+  std::set<std::string> fed;
+  for (const auto& input : data.inputs) {
+    fed.insert(input.name);
+  }
+  std::set<std::string> graph_inputs;
+  for (const auto& input : model.graph().input()) {
+    graph_inputs.insert(input.name());
+    if (!fed.count(input.name()) && !initializers.count(input.name())) {
+      return Status::Error("Missing model input: " + input.name());
+    }
+  }
+  for (const auto& name : fed) {
+    if (!graph_inputs.count(name)) {
+      return Status::Error("Input is not a model input: " + name);
+    }
+  }
+
   if (data.outputs.empty() || data.outputs.size() != static_cast<size_t>(model.graph().output_size())) {
     return Status::Error("Every model output must have expected data");
   }
@@ -299,9 +321,11 @@ Result<std::vector<Case>> LoadCases(const fs::path& root) {
         if (error) {
           return unreadable(path);
         }
-        if (has_manifest) {
-          directories.push_back(path);
+        // A case directory without its manifest is an incomplete copy, not something to skip.
+        if (!has_manifest) {
+          return Status::Error("Case directory has no case.json: " + PathToUtf8(path));
         }
+        directories.push_back(path);
       }
       entries.increment(error);
       if (error) {

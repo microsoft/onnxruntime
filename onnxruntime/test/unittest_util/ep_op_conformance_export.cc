@@ -18,17 +18,19 @@ void BaseTester::ExportEpOpConformanceCase(const Model&, const std::unordered_ma
 #else
 
 #include <algorithm>
-#include <array>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <ios>
 #include <iostream>
+#include <limits>
+#include <locale>
 #include <map>
 #include <optional>
 #include <regex>
 #include <set>
+#include <sstream>
 
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
@@ -47,18 +49,29 @@ uint32_t Bits(float value) {
   return bits;
 }
 
-template <typename... Args>
-std::string Printf(const char* format, Args... args) {
-  std::array<char, 64> buffer{};
-  const int length = std::snprintf(buffer.data(), buffer.size(), format, args...);
-  ORT_ENFORCE(length > 0 && static_cast<size_t>(length) < buffer.size(),
-              "EP op conformance export failed to format a float32 value");
-  return std::string(buffer.data(), static_cast<size_t>(length));
+// Numbers are formatted and parsed in the classic locale, so that a locale with a comma decimal separator cannot
+// corrupt the JSON.
+std::string FormatDouble(double value, std::ios_base::fmtflags notation, int precision) {
+  std::ostringstream stream;
+  stream.imbue(std::locale::classic());
+  stream.setf(notation, std::ios_base::floatfield);
+  stream.precision(precision);
+  stream << value;
+  return stream.str();
+}
+
+double ParseDouble(const std::string& text) {
+  std::istringstream stream(text);
+  stream.imbue(std::locale::classic());
+  double value = 0;
+  stream >> value;
+  return value;
 }
 
 // Formats like std::to_chars's shortest form (not available for floating point on older Apple platforms): the fewest
 // significant digits that recover the value, in fixed notation unless scientific is shorter. The generator parses
-// numbers as doubles before converting to float32, so digits are checked through that path; 9 always suffice.
+// numbers as doubles, rejects values beyond the float32 range, and converts them to float32, so digits are checked
+// through that path. The shortest text for FLT_MAX, for example, exceeds it as a double, so one more digit is used.
 std::string FormatFloat(float value) {
   ORT_ENFORCE(std::isfinite(value), "EP op conformance export does not support NaN or infinity values");
   if (value == 0.0f) {
@@ -66,17 +79,18 @@ std::string FormatFloat(float value) {
   }
   const double number = value;
   std::string scientific;
-  for (int digits = 1; digits <= 9; ++digits) {
-    scientific = Printf("%.*e", digits - 1, number);
-    if (Bits(static_cast<float>(std::strtod(scientific.c_str(), nullptr))) == Bits(value)) {
-      break;
-    }
+  bool recovered = false;
+  for (int digits = 1; digits <= 17 && !recovered; ++digits) {
+    scientific = FormatDouble(number, std::ios_base::scientific, digits - 1);
+    const double parsed = ParseDouble(scientific);
+    recovered = std::abs(parsed) <= std::numeric_limits<float>::max() && Bits(static_cast<float>(parsed)) == Bits(value);
   }
+  ORT_ENFORCE(recovered, "EP op conformance export failed to format a float32 value");
   const auto exponent_position = scientific.find('e');
   const int digits = static_cast<int>(std::count_if(scientific.begin(), scientific.begin() + exponent_position,
                                                     [](char c) { return c >= '0' && c <= '9'; }));
   const int exponent = std::atoi(scientific.c_str() + exponent_position + 1);
-  const std::string fixed = Printf("%.*f", std::max(0, digits - 1 - exponent), number);
+  const std::string fixed = FormatDouble(number, std::ios_base::fixed, std::max(0, digits - 1 - exponent));
   return fixed.size() <= scientific.size() ? fixed : scientific;
 }
 
@@ -162,7 +176,9 @@ bool IsTrainingBuild() {
 void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unordered_map<std::string, OrtValue>& feeds) {
   ORT_ENFORCE(!IsTrainingBuild(),
               "EP op conformance export requires a non-training build; training builds use looser default tolerances");
-  static const std::regex kCaseId(R"((?:[A-Za-z0-9_-]+\.)+[A-Za-z0-9_]+\.opset[1-9][0-9]*\.[A-Za-z0-9_]+)");
+  // Matches the generator's case ID rule, including that the operator is not of the form opset<version>.
+  static const std::regex kCaseId(
+      R"((?:[A-Za-z0-9_-]+\.)+(?!opset[0-9]+\.)[A-Za-z0-9_]+\.opset[1-9][0-9]*\.[A-Za-z0-9_]+)");
   ORT_ENFORCE(std::regex_match(ep_op_conformance_export_id_, kCaseId),
               "EP op conformance export requires a case ID of the form <domain>.<operator>.opset<version>.<variant>");
   ORT_ENFORCE(num_run_calls_ == 1, "EP op conformance export requires exactly one run per dataset");

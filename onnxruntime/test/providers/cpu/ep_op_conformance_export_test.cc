@@ -3,11 +3,13 @@
 
 #include <atomic>
 #include <bit>
+#include <clocale>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <locale>
 #include <random>
 #include <sstream>
 
@@ -318,6 +320,67 @@ TEST_F(EpOpConformanceExportTest, PreservesFloat32ToleranceBits) {
   EXPECT_EQ(Float32Bits(exported.at("inputs").at(0).at("values")), Float32Bits(std::vector<float>{actual}));
 }
 
+// The shortest text for FLT_MAX exceeds it as a double, which the generator would reject.
+TEST_F(EpOpConformanceExportTest, MaxFloatToleranceStaysInFloat32Range) {
+  const float max = std::numeric_limits<float>::max();
+  OpTester tester("Identity", 14);
+  tester.AddInput<float>("X", {1}, {1.0f});
+  tester.AddOutput<float>("Y", {1}, {1.0f}, false, max, max);
+  Configure(tester, "ai.onnx.Identity.opset14.max_tolerance");
+  ASSERT_NO_THROW(RunOnCpu(tester));
+  for (const char* key : {"atol", "rtol"}) {
+    const double tolerance = ReadCase().at("comparison").at(key).get<double>();
+    EXPECT_LE(tolerance, static_cast<double>(max)) << key;
+    EXPECT_EQ(Bits(static_cast<float>(tolerance)), Bits(max)) << key;
+  }
+}
+
+// Sets a global locale with a comma decimal separator, if one is installed, and restores the previous one.
+class CommaDecimalLocale {
+ public:
+  CommaDecimalLocale() : previous_c_(std::setlocale(LC_ALL, nullptr)), previous_cpp_(std::locale()) {
+    for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "German_Germany.1252", "de-DE"}) {
+      if (std::setlocale(LC_ALL, name) != nullptr && std::localeconv()->decimal_point[0] == ',') {
+        try {
+          std::locale::global(std::locale(name));
+          active_ = true;
+          return;
+        } catch (const std::runtime_error&) {
+        }
+      }
+    }
+    std::setlocale(LC_ALL, previous_c_.c_str());
+  }
+
+  ~CommaDecimalLocale() {
+    std::locale::global(previous_cpp_);
+    std::setlocale(LC_ALL, previous_c_.c_str());
+  }
+
+  bool active() const { return active_; }
+
+ private:
+  const std::string previous_c_;
+  const std::locale previous_cpp_;
+  bool active_ = false;
+};
+
+TEST_F(EpOpConformanceExportTest, NumbersIgnoreTheGlobalLocale) {
+  CommaDecimalLocale locale;
+  if (!locale.active()) {
+    GTEST_SKIP() << "No locale with a comma decimal separator is installed";
+  }
+  OpTester tester("Identity", 14);
+  tester.AddInput<float>("X", {2}, {1.5f, -2.25f});
+  tester.AddOutput<float>("Y", {2}, {1.5f, -2.25f}, false, 0.5f, 0.25f);
+  Configure(tester, "ai.onnx.Identity.opset14.comma_locale");
+  ASSERT_NO_THROW(RunOnCpu(tester));
+  const auto exported = ReadCase();
+  EXPECT_EQ(Float32Bits(exported.at("inputs").at(0).at("values")), Float32Bits(std::vector<float>{1.5f, -2.25f}));
+  EXPECT_EQ(exported.at("comparison").at("atol").get<double>(), 0.25);
+  EXPECT_EQ(exported.at("comparison").at("rtol").get<double>(), 0.5);
+}
+
 TEST_F(EpOpConformanceExportTest, CapturesOnlyOneInvocation) {
   OpTester tester("Mul", 14);
   authored_.AddTo(tester);
@@ -352,10 +415,13 @@ TEST_F(EpOpConformanceExportTest, ReportsExcludedProviders) {
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsInvalidCaseId) {
-  OpTester tester("Mul", 14);
-  authored_.AddTo(tester);
-  Configure(tester, "Mul");
-  ExpectRejected([&] { RunOnCpu(tester); }, "case ID");
+  for (const char* id : {"Mul", "ai.onnx.Mul.opset14.", "ai.onnx.Mul.opset14.bad-variant", "ai.onnx.opset14.opset14.x"}) {
+    SCOPED_TRACE(id);
+    OpTester tester("Mul", 14);
+    authored_.AddTo(tester);
+    Configure(tester, id);
+    ExpectRejected([&] { RunOnCpu(tester); }, "a case ID of the form");
+  }
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsCaseIdNotMatchingOperatorAndOpset) {

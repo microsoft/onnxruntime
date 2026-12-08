@@ -73,8 +73,9 @@ All manifest fields are required. Paths resolve from the case directory, must ex
 directory after symlink resolution. Absolute paths and `..` traversal are rejected.
 
 Tensor identity comes from the TensorProto name, not the filename or array position. Input and output names are
-unique within each dataset's respective array. Every dataset must include expected data for every graph output,
-with no extra outputs. The runner requests and compares outputs by name, independently of graph-output order.
+unique within each dataset's respective array. Every dataset must feed every graph input that is not also an
+initializer, and only graph inputs, and must include expected data for every graph output, with no extra outputs. The
+runner requests and compares outputs by name, independently of graph-output order.
 
 ### Models and Tensors
 
@@ -203,10 +204,11 @@ once, in any order.
 `--help` (or `-h`) prints usage, the options, and the exit codes. Invalid arguments are reported with the usage line
 and exit code `2`.
 
-`--cases` selects either a directory containing `case.json` or its immediate child directories containing manifests;
-selection is not recursive. Case directories are sorted before loading. Empty selection and duplicate case IDs
-are errors. The report's parent directory must already exist. The supplied runtime must support the ORT API version
-of the ORT headers the runner is built against; runtime and provider native dependencies must also be loadable.
+`--cases` selects either a directory containing `case.json` or all of its immediate child directories, each of which
+must contain a manifest; selection is not recursive. Case directories are sorted before loading. A child directory
+without a manifest, empty selection, and duplicate case IDs are errors. The report's parent directory must already
+exist. The supplied runtime must support the ORT API version of the ORT headers the runner is built against; runtime
+and provider native dependencies must also be loadable.
 
 For a completed run, the runner writes the JSON report to the `--report` file, or to stdout if `--report` is not
 given. Diagnostics and a one-line summary go to stderr. Libraries the runner loads, such as plugin EPs, may also write

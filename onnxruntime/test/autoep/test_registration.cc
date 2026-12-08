@@ -549,8 +549,8 @@ TEST(OrtEpLibrary, LoadUnloadPluginLibraryCxxApi) {
   ort_env->UnregisterExecutionProviderLibrary(registration_name.c_str());
 }
 
-// The library path in EP metadata is UTF-8 on every platform. On Windows, this includes characters that the active
-// code page cannot represent.
+// The library path in EP metadata is UTF-8 for a UTF-8 path on every platform. On Windows, where the path is converted
+// from UTF-16, this includes characters that the active code page cannot represent.
 TEST(OrtEpLibrary, LibraryPathMetadataIsUtf8) {
   const auto& info = Utils::example_ep_info;
   TemporaryDirectory temp_dir{ORT_TSTR("library_path_metadata_utf8_\u4e2d")};
