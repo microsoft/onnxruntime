@@ -135,13 +135,21 @@ While specialists run, the lead traces only the cross-boundary contracts it owns
 When specialist summaries return:
 
 1. Add contracts and dependencies that specialists discovered outside their assignments to the plan, with owners.
-2. Check that every planned focus area, path, contract, and configuration was covered, using the evidence in each
-   specialist's artifact rather than its summary's claims.
-3. For material gaps, including discovered contracts and assigned scope that specialists reported as not covered,
-   launch follow-up specialists with narrower domains. Bound the number of follow-up rounds according to the change's
-   risk and the remaining gaps. Record gaps remaining after the final round as validation gaps.
-4. Merge candidates with the same root cause, keeping the strongest trigger, impact, and correction. Keep correctness
-   defects, missing tests, and maintainability concerns separate.
+2. Check that every planned focus area, path, contract, and configuration was covered, using each artifact's coverage
+   and configuration entries rather than its summary's claims. Read the rest of an artifact only to investigate a
+   specific gap or candidate.
+3. Decide how to handle each material gap: a gap that could hide a defect affecting merge readiness, including
+   discovered contracts and assigned scope that specialists covered only partially or not at all. For each, either:
+   - launch a follow-up specialist with a narrower domain;
+   - run a targeted check, as described in [step 7](#7-triage-validation); or
+   - accept the residual uncertainty, recording why and the check that would resolve it.
+
+   Bound the number of follow-up rounds according to the change's risk and the remaining gaps. Record every gap left
+   open as a validation gap with its disposition.
+4. Record every candidate in the ledger (format in [`references/schemas.md`](references/schemas.md)) and keep it
+   current through the final report. Merge candidates with the same root cause, keeping the strongest trigger, impact,
+   and correction, and record which IDs were merged. Keep correctness defects, missing tests, and maintainability
+   concerns separate.
 
 ## 5. Run the adversarial integration review
 
@@ -164,6 +172,9 @@ Assign severity to every unique candidate:
 | medium | Incorrect behavior on an uncommon supported path, missing error handling, or missing test for risky changed behavior. |
 | low | Minor correctness or clarity issue with limited impact. |
 
+Record each candidate's reach separately from its severity: whether it affects a common path or only specific
+supported configurations. Narrow reach does not lower severity; it informs priority and how the finding is reported.
+
 Then verify each candidate with a reviewer other than its originator:
 
 - **Low severity:** the lead verifies directly, unless the lead originated it.
@@ -171,7 +182,8 @@ Then verify each candidate with a reviewer other than its originator:
   [`references/prompts.md`](references/prompts.md). Candidates sharing a contract may be batched in one verifier.
 
 Give the verifier the candidate's location, trigger, claimed impact, proposed correction, and relevant contract, but
-not the originator's reasoning or a desired verdict.
+not the originator's reasoning or a desired verdict. Verifiers return a compact result for each candidate, which the
+lead records in the ledger. Request a detailed verification file only for critical and high candidates.
 
 Classify each candidate:
 
@@ -188,12 +200,18 @@ Accept a maintainability recommendation only when its cost is concrete and mater
 proven constraints, it is more than a naming or style preference, and it does not add a larger abstraction merely to
 remove localized duplication.
 
-Where practical, validate accepted findings with the smallest check that exercises the trigger: a targeted existing
-test, a focused reproducer in a temporary or test-only context, or the affected build configuration. Otherwise rely on
-static proof and say so. Do not claim runtime validation from a build-only CI lane. Use the `ort-build`, `ort-test`,
-and `ort-lint` skills for commands.
+## 7. Triage validation
 
-## 7. Report
+Identify the accepted and unresolved candidates and the open material gaps most likely to affect merge readiness. For
+each, where practical, run the smallest check that can confirm or refute it: a targeted existing test, a focused
+reproducer in a temporary or test-only context, or the affected build configuration. Update the candidate's
+classification or the gap's disposition with the result. Prefer these checks over additional static passes on low-risk
+details.
+
+When no check is practical, rely on static proof and say so. Do not claim runtime validation from a build-only CI lane.
+Use the `ort-build`, `ort-test`, and `ort-lint` skills for commands.
+
+## 8. Report
 
 Keep artifacts under `<session-storage>/reviews/<change>-<head>/`, outside the repository unless the user asks
 otherwise, using the layout in [`references/schemas.md`](references/schemas.md). Never include credentials, private
@@ -202,14 +220,15 @@ data, or unrelated source content.
 The final report contains:
 
 1. the commit range and a summary of the plan's domains;
-2. configuration coverage, including omitted combinations and validation gaps;
-3. accepted findings by severity, each with linked file and line, trigger, impact, correction, confidence, and a
-   suggested regression test;
+2. coverage and validation: for each material configuration and gap, its support status, how it was validated
+   (runtime-tested, build-only, statically reviewed, or not checked), and its disposition, plus deliberately omitted
+   combinations;
+3. accepted findings by severity, each with linked file and line, reach, trigger, impact, correction, confidence, how
+   it was validated, and a suggested regression test;
 4. missing-test findings and maintainability recommendations;
 5. unresolved candidates and the evidence needed to resolve them;
 6. rejected candidates with short reasons;
-7. validation performed and its limitations;
-8. the artifact location.
+7. the artifact location.
 
 If no actionable findings remain after verification, state that explicitly.
 

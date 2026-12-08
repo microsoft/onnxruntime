@@ -49,19 +49,20 @@ Report defects introduced or exposed by this change, missing tests for changed b
 maintainability concerns. Do not report formatter-enforced style or subjective preferences.
 
 For every candidate provide: stable ID; category; severity (critical | high | medium | low); confidence from 1 to 10;
-head-revision file and line; triggering conditions; expected behavior; actual behavior; impact; actionable correction;
-missing test that would expose it; configuration or interface involved.
+head-revision file and line; trigger; impact; actionable correction; and evidence as head-revision file:line
+references. Add expected and actual behavior, the configuration or interface involved, or a test that would expose the
+issue only when they add clarity.
 
-Also record: focus areas reviewed; reviewed files; interfaces traced; for each assigned configuration, its support
-status, how it was validated (runtime-tested, build-only, statically-reviewed, or not-checked), and evidence; assigned
-focus areas, paths, contracts, interfaces, or configurations not covered; contracts or dependencies outside your
-assignment that need review; assumptions; and an explicit no-findings result when applicable.
+Also record: for each assigned focus area, contract, and interface, whether you covered it fully, partially, or not at
+all, with key evidence; any assigned paths you did not review; for each assigned configuration, its support status, how
+it was validated (runtime-tested, build-only, statically-reviewed, or not-checked), and evidence; contracts or
+dependencies outside your assignment that need review; assumptions; and an explicit no-findings result when applicable.
 
 Write the full result as JSON to <ARTIFACT_PATH> using the specialist artifact format.
 
 Return only a summary of at most <SUMMARY_LIMIT> words: the artifact path; one line per candidate (ID, severity,
 confidence, file:line, one-line trigger); any assigned focus area, path, contract, interface, or configuration you
-could not cover; and anything discovered outside your assignment.
+covered only partially or not at all; and anything discovered outside your assignment.
 ```
 
 ## Adversarial integration reviewer
@@ -125,20 +126,15 @@ contract. Establish from the code whether the claim holds; do not assume it does
 <CANDIDATES>
 
 For each candidate, return exactly one verdict:
-- Valid: the trigger is reachable in a supported configuration and produces the claimed impact.
-- Plausible: the claim may hold, but reachability or impact cannot be established from the code.
-- Invalid: the code does not behave as claimed, or the trigger is unreachable or unsupported.
+- valid: the trigger is reachable in a supported configuration and produces the claimed impact.
+- plausible: the claim may hold, but reachability or impact cannot be established from the code.
+- invalid: the code does not behave as claimed, or the trigger is unreachable or unsupported.
 
-Provide:
-- confidence from 1 to 10;
-- code-based proof with head-revision file:line references;
-- whether the trigger is supported and reachable;
-- whether the impact is observable;
-- whether the issue was introduced or exposed by the diff;
-- whether the proposed correction preserves known constraints;
-- any narrower correction or test.
+Return only one line per candidate: ID; verdict; confidence from 1 to 10; reach (common path, or the specific supported
+configurations affected); and a one-sentence reason citing the key head-revision file:line.
 
-Write one verification JSON file per candidate to <ARTIFACT_DIR>.
-
-Return only one line per candidate: ID, verdict, confidence, and a one-sentence reason.
+For candidates <DETAILED_IDS>, first write a verification JSON file to <ARTIFACT_DIR> containing: code-based proof with
+head-revision file:line references; whether the trigger is supported and reachable; whether the impact is observable;
+whether the issue was introduced or exposed by the diff; whether the proposed correction preserves known constraints;
+and any narrower correction or test.
 ```

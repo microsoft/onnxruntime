@@ -7,11 +7,12 @@ Formats used by the `orchestrated-code-review` skill.
 ```text
 <session-storage>/reviews/<change>-<head>/
   plan.yaml
+  ledger.md
   raw/
     <domain>.json
     adversarial.json
   verification/
-    <candidate>.json
+    <candidate>.json         # critical and high candidates only
   final-report.md
 ```
 
@@ -38,7 +39,7 @@ domains:
     guidance:                # instruction files and skills the specialist must read
       instructions: []       # e.g. .github/instructions/c-api.instructions.md
       skills: []             # e.g. .github/skills/<name>/SKILL.md
-    contracts: []            # behavioral contracts this domain must uphold (see examples below)
+    contracts: []            # contracts within this domain; list cross-boundary contracts only below
     interfaces: []           # producer -> consumer traces the specialist must follow
     configurations: []       # e.g. "minimal build + CUDA", "fp16 + zero-size input"
 
@@ -55,7 +56,10 @@ omitted_configurations:
   - configuration: <combination>
     reason: <why it was not selected>
 
-coverage_gaps: []            # filled in during the coverage audit
+coverage_gaps:               # filled in during the coverage audit
+  - gap: <uncovered scope or configuration>
+    disposition: <follow-up | targeted check | accepted>
+    result: <outcome, or why the residual uncertainty is acceptable and the check that would resolve it>
 ```
 
 Derive contracts from the change rather than from a fixed list. Examples:
@@ -84,25 +88,42 @@ Derive contracts from the change rather than from a fixed list. Examples:
   "confidence": 9,
   "location": { "file": "path/to/file.cc", "line": 123 },
   "trigger": "Concrete reachable conditions",
-  "expected": "Expected behavior",
-  "actual": "Actual behavior",
   "impact": "Observable consequence",
   "correction": "Actionable correction",
-  "test_gap": "Test that would expose the issue",
-  "configuration": "<configuration, if relevant>",
-  "interface": "<contract-id, if relevant>",
+  "evidence": ["path/to/file.cc:123", "path/to/caller.cc:45"],
   "root_cause_key": "stable-root-cause-name"
 }
 ```
+
+Optional fields, used only when they add clarity: `expected`, `actual`, `configuration`, `interface` (a contract ID),
+and `test_gap` (a test that would expose the issue).
+
+## Ledger (`ledger.md`)
+
+The lead records every candidate from merge through final disposition, including rejected candidates:
+
+| ID | Origin | Severity | Reach | Verifier | Verdict | Confidence | Key evidence | Validation | Disposition | Reason |
+|---|---|---|---|---|---|---|---|---|---|---|
+| DOMAIN-1 | domain-id | high | CUDA plugin EP only | verifier-2 | valid | 8 | file.cc:123 | targeted test | accepted | |
+| DOMAIN-2 | domain-id | medium | common path | | | | | | merged into DOMAIN-1 | same root cause |
+
+Disposition is `accepted`, `validation gap`, `unresolved`, `rejected`, or `merged into <ID>`. Validation is how the
+candidate was checked: `runtime-tested`, `build-only`, `static`, or `not checked`.
 
 ## Specialist artifact (`raw/<domain>.json`)
 
 ```json
 {
   "domain": "<domain-id>",
-  "focus_areas": [],
-  "reviewed_files": [],
-  "interfaces_traced": [],
+  "coverage": [
+    {
+      "item": "<assigned focus area, contract, or interface>",
+      "status": "covered | partial | not-covered",
+      "evidence": [],
+      "note": ""
+    }
+  ],
+  "unreviewed_paths": [],
   "configurations": [
     {
       "configuration": "<combination>",
@@ -111,9 +132,8 @@ Derive contracts from the change rather than from a fixed list. Examples:
       "evidence": []
     }
   ],
-  "assumptions": [],
-  "not_covered": [],
   "discovered_outside_assignment": [],
+  "assumptions": [],
   "candidates": [],
   "no_findings": false
 }
@@ -124,12 +144,15 @@ was requested, `justified_complexity` notes.
 
 ## Verification (`verification/<candidate>.json`)
 
+Written only for critical and high candidates. Other verifications are recorded in the ledger.
+
 ```json
 {
   "candidate": "DOMAIN-1",
   "verifier": "<agent id>",
   "verdict": "valid | plausible | invalid",
   "confidence": 8,
+  "reach": "<common path, or the specific supported configurations affected>",
   "proof": "Code-based reasoning with head-revision file:line references",
   "trigger_reachable": true,
   "impact_observable": true,
