@@ -215,6 +215,16 @@ TEST(ContribOpTest, WordConvEmbedding_rejects_empty_char_embedding_with_extra_di
   test.Run(OpTester::ExpectResult::kExpectFailure, "Char embedding input must have rank 2");
 }
 
+TEST(ContribOpTest, WordConvEmbedding_rejects_empty_conv_weight_with_extra_dim) {
+  OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
+  test.AddInput<int>("Sequence", {1, 2}, {1, 2});
+  test.AddInput<float>("W", {1, 1, 2, 1, 0}, {});
+  test.AddInput<float>("B", {1}, {0.0f});
+  test.AddInput<float>("C", {3, 1}, {0.0f, 1.0f, 2.0f});
+  test.AddOutput<float>("Y", {1, 1}, {0.0f});
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Conv weight input must have rank 4");
+}
+
 TEST(ContribOpTest, WordConvEmbedding_rejects_empty_conv_weight_channel) {
   // W[1] == 0 makes W empty while the GEMM reads M * kW * E floats.
   OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
