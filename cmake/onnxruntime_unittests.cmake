@@ -1836,10 +1836,6 @@ block()
   onnxruntime_set_webgpu_plugin_ep_test_definitions(${onnxruntime_provider_test_target})
   onnxruntime_apply_emscripten_test_link_settings(${onnxruntime_provider_test_target})
 
-  if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    add_dependencies(${onnxruntime_provider_test_target} ${test_data_target})
-  endif()
-
   if (IOS)
     add_custom_command(
       TARGET ${onnxruntime_provider_test_target} POST_BUILD
