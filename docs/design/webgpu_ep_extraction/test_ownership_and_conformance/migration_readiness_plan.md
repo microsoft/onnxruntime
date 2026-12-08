@@ -3,7 +3,8 @@
 Status: Proposed. Beyond the existing Windows x64 CPU integration, R5's exporter-to-JSON tooling and pilot cases, R1's
 EP op conformance library, and R2's built-in EP adapter are implemented. R3 is in progress: builds with unit tests
 generate the cases by default, so every lane that runs `onnxruntime_provider_test` runs them on its built-in EPs, and
-the Windows WebGPU plugin lane also runs them on the plugin through the runner.
+the Windows WebGPU plugin lane also runs them on the plugin through the runner. The pilot cases are migrated: their
+C++ tests are deleted.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
 [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI semantics.
@@ -26,8 +27,7 @@ In scope:
 
 Out of scope:
 
-- Migrating tests, other than the pilot cases (see R5). Pilot cases are validated first with their C++ tests
-  retained, then migrated once every lane where those C++ tests run executes the corpus blocking.
+- Migrating tests, other than the pilot cases (see R5), which are migrated.
 - EPs with no runtime test lane, which may adopt conformance later.
 - Release publication of EP op conformance kits.
 
@@ -57,7 +57,7 @@ Derived from checked-in workflow files. R0 re-verifies it against recent CI runs
 | TensorRT | Windows; Linux (build/test split) | Adapter | TensorRT builds restrict `OpTester` to TensorRT only. Whether built-in TensorRT lanes are required is open; see open questions. |
 | OpenVINO | Windows and Linux, CPU device | Adapter | Whether built-in OpenVINO lanes are required is open; see open questions. |
 | DirectML | Windows GPU | Adapter | Establish a passing run on the GPU lane. |
-| WebGPU | Windows (built-in and plugin), macOS arm64, browser | Adapter for built-in lanes; runner for the plugin lane | Linux test job is disabled (build-only); decide whether to re-enable it. Browser needs R4. |
+| WebGPU | Windows (built-in and plugin), macOS arm64, browser | Adapter for built-in lanes; runner for the plugin lane. The static plugin build does not run the cases on WebGPU: it shares the plugin's kernels, which the plugin lane tests | Linux test job is disabled (build-only); decide whether to re-enable it. Browser needs R4. |
 | XNNPACK | Windows x64, macOS arm64 Debug, iOS simulator | Adapter | None beyond the adapter |
 | CoreML | macOS, iOS simulator | Adapter | Both model formats, as `OpTester` runs them. The macOS desktop lanes provide CoreML coverage; the iOS simulator lane is not required. |
 | NNAPI | Android x86_64 emulator (full and minimal builds) | Adapter | The NNAPI minimal-build lane is not required. |
@@ -68,10 +68,11 @@ these, so R0 confirms no hidden lane exists.
 
 ## Pilot lane inventory
 
-The pilot cases (R5) are migrated once every lane where their C++ tests run executes the corpus blocking.
-The pilot's C++ tests pass no provider exclusions, so `OpTester` runs them on every EP in the build that claims the
-node. Support was checked against each EP's kernel registrations or op builders; whether a compiling EP actually
-claims the node can still depend on its runtime or device and must be confirmed by the first CI run.
+The pilot cases (R5) are migrated: every lane where their C++ tests ran executes the corpus blocking, and the C++
+tests are deleted. Those tests passed no provider exclusions, so `OpTester` ran them on every EP in the build and
+silently fell back to CPU for nodes an EP did not take. Support was first checked against each EP's kernel
+registrations or op builders, then confirmed in CI: XNNPACK and CoreML do not run the Transpose cases, so their
+built-in profiles skip them.
 
 | EP | Softmax-7 (3 cases) | Transpose-7 and -21 | Lanes running the C++ tests | Readiness work |
 | --- | --- | --- | --- | --- |
@@ -86,7 +87,7 @@ claims the node can still depend on its runtime or device and must be confirmed 
 | TensorRT | ONNX parser | ONNX parser | [Windows](../../../../.github/workflows/windows_tensorrt.yml), [Linux](../../../../.github/workflows/linux_tensorrt_ci.yml) (TensorRT-only `OpTester` runs) | Adapter; open whether built-in lanes are required |
 | OpenVINO | Supported op | Supported op | [Windows](../../../../.github/workflows/windows_openvino.yml), [Linux](../../../../.github/workflows/linux_openvino_ci.yml), CPU device | Adapter; open whether built-in lanes are required |
 
-The example plugin EP lane also runs the C++ tests, but the example plugin claims only Mul, so it does not execute
+The example plugin EP lane also ran the C++ tests, but the example plugin claims only Mul, so it did not execute
 the pilot's nodes.
 
 ## Phases
@@ -189,12 +190,11 @@ prohibition, and trigger routing.
   exported from `SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, and `TransposeOpTest.TwoDim`
   into `definitions/ai.onnx.Softmax.json` and `definitions/ai.onnx.Transpose.json`. Validate by exporting locally, checking in the JSON
   while retaining the C++ test, and confirming standard JSON generation and EP CI execution; do not add a CI
-  export-to-replay path. Pilot cases with retained C++ tests are not migrated. Once their applicable lanes run the
-  corpus blocking, the first migration deletes the pilot's C++ tests.
+  export-to-replay path. Done: once their applicable lanes ran the corpus blocking, the pilot's C++ tests were
+  deleted.
 
-**Exit:** the pilot JSON is generated and passes on every enabled lane with checks equivalent to its C++ test. The
-original C++ test remains active until every lane where it runs executes the corpus blocking; the pilot is then
-migrated by deleting it, ahead of the full readiness gate.
+**Exit:** the pilot JSON is generated and passes on every enabled lane with checks equivalent to its C++ test, and
+the pilot is migrated by deleting its C++ tests, ahead of the full readiness gate. Done.
 
 ## Migration readiness gate
 

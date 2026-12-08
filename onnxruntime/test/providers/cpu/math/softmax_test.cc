@@ -37,18 +37,6 @@ static void RunTest(const std::vector<float>& x_vals,
   test.Run(expect_result, error_msg, excluded_providers);
 }
 
-TEST(SoftmaxOperator, Simple) {
-  // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Softmax
-  //    x = np.array([[-1, 0, 1]]).astype(np.float32)
-  //    y = np.exp(x) / np.sum(np.exp(x), axis = 1) #expected output[[0.09003058, 0.24472848, 0.66524094]]
-
-  std::vector<float> x_vals = {-1.0f, 0.0f, 1.0f};
-  std::vector<float> expected_vals = {0.09003058f, 0.24472848f, 0.66524094f};
-  std::vector<int64_t> dimensions = {1, 3};
-
-  RunTest(x_vals, expected_vals, dimensions);
-}
-
 #if defined(USE_CUDA) || defined(USE_XNNPACK)
 TEST(SoftmaxOperator, Simple_fp16) {
 #ifdef USE_CUDA
@@ -230,33 +218,6 @@ TEST(SoftmaxOperator, ThreeAndFourDimsSecondLastAxis_opset13) {
 
   RunTest(input_vals_60, expected_vals, four_dimensions, /*opset*/ 13, /*axis*/ 2,
           {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});  // OpenVINO doesn't support opset-13 yet
-}
-
-TEST(SoftmaxOperator, ThreeAndFourDimsLastAxis) {
-  // x = <see input_vals_60>
-  // node = onnx.helper.make_node('Softmax', inputs = ['x'], outputs = ['y'], axis = 2)
-  // y = softmax_2d(x.reshape(12, 5)).reshape(3, 4, 5)
-  // expect(node, inputs = [x], outputs = [y],
-  //       name = 'test_softmax_axis_2')
-
-  std::vector<float> expected_vals = {
-      0.22277209f, 0.20394778f, 0.09983283f, 0.33927578f, 0.13417149f,
-      0.21729809f, 0.47177994f, 0.06399124f, 0.14778666f, 0.099144064f,
-      0.1797734f, 0.10023525f, 0.40512702f, 0.17272712f, 0.14213723f,
-      0.06506401f, 0.3825848f, 0.37533033f, 0.11501635f, 0.062004484f,
-
-      0.13209775f, 0.28059313f, 0.16109712f, 0.2047936f, 0.22141843f,
-      0.1568978f, 0.20539774f, 0.3460294f, 0.0953841f, 0.19629094f,
-      0.045896534f, 0.5836837f, 0.20899355f, 0.07156797f, 0.08985819f,
-      0.15019783f, 0.1266166f, 0.2512731f, 0.30425128f, 0.16766116f,
-
-      0.17869644f, 0.44943509f, 0.11806339f, 0.1417589f, 0.112046175f,
-      0.03968324f, 0.42900288f, 0.059264507f, 0.10435873f, 0.36769062f,
-      0.23619612f, 0.1829779f, 0.37029108f, 0.14383113f, 0.0667037f,
-      0.15740506f, 0.13165872f, 0.31243387f, 0.24108529f, 0.15741715f};
-
-  RunTest(input_vals_60, expected_vals, three_dimensions, /*opset*/ 7, /*axis*/ 2);
-  RunTest(input_vals_60, expected_vals, four_dimensions, /*opset*/ 7, /*axis*/ 3);
 }
 
 TEST(SoftmaxOperator, ThreeAndFourDimsLastAxis_opset13) {

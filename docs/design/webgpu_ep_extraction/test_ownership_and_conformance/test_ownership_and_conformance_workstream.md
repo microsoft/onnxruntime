@@ -1,8 +1,8 @@
 # Workstream `test-conformance`: Test Ownership and Operator Conformance
 
-Status: Main-build integration, kit packaging, and kit/plugin validation CI are implemented. The bounded pilot and
-native scenarios pass local checks; the revised workflow DAG has not run on GitHub. Broader EP adoption, generic-case
-migration, and release publication remain future work.
+Status: Main-build integration, kit packaging, and kit/plugin validation CI are implemented and run in CI. The pilot
+Softmax and Transpose tests are migrated. Broader EP adoption, generic-case migration, and release publication remain
+future work.
 
 [WebGPU EP extraction overview](../webgpu_ep_extraction.md)
 
@@ -154,8 +154,9 @@ authoring JSON definition before the provider loop and continues original execut
 verifiers/errors/settings and models the generator cannot rebuild are rejected.
 
 Scalar Mul, initializer Mul, broadcast Add, and the pilot Softmax and Transpose definitions exist, and exporter tests
-cover Mul, Split, and contrib Gelu fixtures. They use one artifact loader/comparator. No existing shared authored variant has been retired;
-neither full generic migration/WebGPU parity nor an existing variant's canonical-source transfer is established.
+cover Mul, Split, and contrib Gelu fixtures. They use one artifact loader/comparator. The pilot's C++ tests
+(`SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, and `TransposeOpTest.TwoDim`) are retired in
+favor of their cases; full generic migration and WebGPU parity are not yet established.
 
 [Windows CPU source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner in its
 main build. The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)

@@ -92,6 +92,8 @@ const std::vector<BuiltinEp>& BuiltinEps() {
     result.push_back({kXnnpackExecutionProvider, kXnnpackExecutionProvider,
                       [] { return DefaultXnnpackExecutionProvider(); }});
 #endif
+    // Plugin builds of the WebGPU EP, including the static plugin build, are tested through the runner in the WebGPU
+    // plugin lane, which runs the cases on the plugin library. The static plugin shares that library's kernels.
 #if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
     result.push_back({kWebGpuExecutionProvider, kWebGpuExecutionProvider,
                       [] { return DefaultWebGpuExecutionProvider(); }});
