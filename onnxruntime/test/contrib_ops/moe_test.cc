@@ -5823,6 +5823,49 @@ TEST(MoETest, QMoETest_MixedWidthBlockWiseZeroPoints) {
   RunQMoEMixedWidthZeroPointTest(true, true);
 }
 
+TEST(MoETest, QMoETest_CPU_SwiGLUFusionRequiresMatchingActivation) {
+  auto cpu_ep = DefaultCpuExecutionProvider();
+  if (!cpu_ep) {
+    GTEST_SKIP() << "CPU execution provider not available";
+  }
+
+  struct TestCase {
+    const char* activation;
+    int64_t fusion;
+    const char* error;
+  };
+  const TestCase cases[] = {
+      {"identity", 1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
+      {"relu", 1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
+      {"identity", -1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
+      {"identity", 2, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
+      {"swiglu", 0, "CPU QMoE only supports interleaved SwiGLU format."},
+      {"swiglu", 2, "CPU QMoE only supports interleaved SwiGLU format."},
+  };
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(std::string(test_case.activation) + ", fusion=" + std::to_string(test_case.fusion));
+    const int64_t fc1_rows = std::string(test_case.activation) == "swiglu" ? 16 : 8;
+    OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("k", 1);
+    tester.AddAttribute<std::string>("activation_type", test_case.activation);
+    tester.AddAttribute<int64_t>("swiglu_fusion", test_case.fusion);
+    tester.AddAttribute<int64_t>("expert_weight_bits", 4);
+    tester.AddInput<float>("input", {1, 8}, std::vector<float>(8, 1.0f));
+    tester.AddInput<float>("router_probs", {1, 1}, {1.0f});
+    tester.AddInput<uint8_t>("fc1_experts_weights", {1, fc1_rows, 4},
+                             std::vector<uint8_t>(static_cast<size_t>(fc1_rows * 4), 0x99));
+    tester.AddInput<float>("fc1_scales", {1, fc1_rows}, std::vector<float>(static_cast<size_t>(fc1_rows), 1.0f));
+    tester.AddOptionalInputEdge<float>();
+    tester.AddInput<uint8_t>("fc2_experts_weights", {1, 8, 4}, std::vector<uint8_t>(32, 0x99));
+    tester.AddInput<float>("fc2_scales", {1, 8}, std::vector<float>(8, 1.0f));
+    tester.AddOutput<float>("output", {1, 8}, std::vector<float>(8));
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectFailure, test_case.error, {}, nullptr, &execution_providers);
+  }
+}
+
 TEST(MoETest, QMoETest_MixedWidthFusedSwiGLURequiresMatchingFC1AndFC3) {
   OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
   tester.AddAttribute<std::string>("activation_type", "swiglu");

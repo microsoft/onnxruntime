@@ -935,6 +935,8 @@ QMoECPU<T>::QMoECPU(const OpKernelInfo& op_kernel_info)
   deferred_scale_ = deferred_scale == "1";
   ORT_ENFORCE(activation_type_ != ActivationType::SwiGLU || swiglu_fusion_ == 1,
               "CPU QMoE only supports interleaved SwiGLU format. Please set swiglu_fusion=1.");
+  ORT_ENFORCE(activation_type_ == ActivationType::SwiGLU || swiglu_fusion_ == 0,
+              "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu.");
   ORT_ENFORCE(op_kernel_info.GetAttr<int64_t>("expert_weight_bits", &expert_weight_bits_).IsOK());
   ORT_ENFORCE(expert_weight_bits_ == 2 || expert_weight_bits_ == 3 || expert_weight_bits_ == 4 || expert_weight_bits_ == 8,
               "Attribute 'expert_weight_bits' must be 2, 3, 4, or 8.");
@@ -1297,7 +1299,7 @@ Status QMoECPU<T>::Compute(OpKernelContext* context) const {
         moe_helper::MoEWeightBits{fc1_expert_weight_bits_,
                                   fc2_expert_weight_bits_,
                                   fc3_expert_weight_bits_},
-        activation_type_ == ActivationType::SwiGLU,
+        swiglu_fusion_ > 0,
         block_size_));
 
     if (fc1_expert_weight_bits_ != expert_weight_bits_ ||
@@ -2281,7 +2283,9 @@ Status QMoECPU<T>::ComputeCommon(OpKernelContext* context, const ComputeInputs& 
         }
       } else {
         ApplyActivationVectorized(C1, num_expert_tokens * fc1_out_features);
-        std::copy(C1, C1 + (num_expert_tokens * fc1_out_features), A2);
+        const size_t copy_size = SafeInt<size_t>(num_expert_tokens) * static_cast<size_t>(fc1_out_features);
+        ORT_ENFORCE(copy_size <= A2_size, "QMoE FC1 output exceeds the FC2 input workspace.");
+        std::copy_n(C1, copy_size, A2);
       }
 
       const T* fc2_scales_ptr;
