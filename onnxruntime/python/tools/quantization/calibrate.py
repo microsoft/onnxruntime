@@ -236,11 +236,19 @@ class CalibrationCacheEncoder(json.JSONEncoder):
         return json.JSONEncoder.default(self, obj)
 
 
-def save_tensors_data(tensors_data: "TensorsData", path: "str | Path", *, smooth_quant: bool = False) -> None:
+def save_tensors_data(
+    tensors_data: "TensorsData",
+    path: "str | Path",
+    *,
+    smooth_quant: bool = False,
+    minmax_settings: dict | None = None,
+) -> None:
     """Serialize calibration tensor ranges to a JSON file at *path*.
 
     :param smooth_quant: whether the producing run used SmoothQuant.  Stored in
         the cache so a later load can detect a mismatch and recompute.
+    :param minmax_settings: effective moving-average settings for MinMax ranges,
+        if known. Omit when saving ranges of unknown provenance.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -249,6 +257,8 @@ def save_tensors_data(tensors_data: "TensorsData", path: "str | Path", *, smooth
         with os.fdopen(fd, "w") as f:
             payload = tensors_data.to_dict()
             payload["smooth_quant"] = smooth_quant
+            if minmax_settings is not None:
+                payload["minmax_settings"] = minmax_settings
             json.dump(payload, f, cls=CalibrationCacheEncoder)
             f.flush()
         os.replace(tmp_name, path)
@@ -381,6 +391,8 @@ class CalibraterBase:
 
 
 class MinMaxCalibrater(CalibraterBase):
+    DEFAULT_AVERAGING_CONSTANT = 0.01
+
     def __init__(
         self,
         model_path: str | Path,
@@ -389,7 +401,7 @@ class MinMaxCalibrater(CalibraterBase):
         symmetric=False,
         use_external_data_format=False,
         moving_average=False,
-        averaging_constant=0.01,
+        averaging_constant=DEFAULT_AVERAGING_CONSTANT,
         max_intermediate_outputs=None,
         per_channel=False,
     ):
@@ -1277,7 +1289,7 @@ def create_calibrator(
         # default settings for min-max algorithm
         symmetric = extra_options.get("symmetric", False)
         moving_average = extra_options.get("moving_average", False)
-        averaging_constant = extra_options.get("averaging_constant", 0.01)
+        averaging_constant = extra_options.get("averaging_constant", MinMaxCalibrater.DEFAULT_AVERAGING_CONSTANT)
         max_intermediate_outputs = extra_options.get("max_intermediate_outputs", None)
         per_channel = extra_options.get("per_channel", False)
         calibrator = MinMaxCalibrater(

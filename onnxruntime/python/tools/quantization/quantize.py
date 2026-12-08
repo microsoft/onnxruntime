@@ -18,6 +18,7 @@ import onnx
 from .calibrate import (
     CalibrationDataReader,
     CalibrationMethod,
+    MinMaxCalibrater,
     TensorsData,
     create_calibrator,
     load_tensors_data,
@@ -571,13 +572,13 @@ def quantize_static(
         model_output: file path of quantized model
         calibration_data_reader: a calibration data reader. It
             enumerates calibration data and generates inputs for the
-            original model. May be None if calibration_cache_path points to an
-            existing cache file.
+            original model. May be None if calibration_cache_path points to a
+            compatible cache file.
         calibration_cache_path: optional path to a JSON calibration cache. If
-            the file already exists, calibration inference is skipped and the
-            cached tensor ranges are loaded instead. If the file does not yet
-            exist, calibration runs normally and the result is saved to this
-            path for future reuse.
+            the file is compatible, its tensor ranges are reused. MinMax caches
+            with different or unknown moving-average settings (including legacy
+            caches) require a data reader to regenerate the ranges. Newly
+            calibrated ranges are saved to this path for future reuse.
         quant_format: QuantFormat{QOperator, QDQ}.
             QOperator format quantizes the model with quantized operators directly.
             QDQ format quantize the model by inserting QuantizeLinear/DeQuantizeLinear on the tensor.
@@ -794,6 +795,14 @@ def quantize_static(
         raise ValueError(f"calibration_cache_path is not a file: {_cache_path}")
     _cache_hit = _cache_path is not None and _cache_path.is_file()
     _smooth_quant = bool(extra_options.get("SmoothQuant", False))
+    minmax_settings = None
+    if _cache_path is not None and calibrate_method == CalibrationMethod.MinMax:
+        moving_average = bool(calib_extra_options.get("moving_average", False))
+        minmax_settings = {"moving_average": moving_average}
+        if moving_average:
+            minmax_settings["averaging_constant"] = calib_extra_options.get(
+                "averaging_constant", MinMaxCalibrater.DEFAULT_AVERAGING_CONSTANT
+            )
 
     if _cache_hit:
         with _cache_path.open("r") as _f:
@@ -809,7 +818,10 @@ def quantize_static(
             )
             _cache_hit = False
         else:
-            tensors_range = load_tensors_data(_cache_path)
+            # Validate MinMax settings against the same snapshot as the ranges.
+            tensors_range = (
+                TensorsData.from_dict(_raw) if minmax_settings is not None else load_tensors_data(_cache_path)
+            )
             if tensors_range.calibration_method != calibrate_method:
                 raise ValueError(
                     f"Calibration cache at {_cache_path} was produced with "
@@ -817,6 +829,16 @@ def quantize_static(
                     f"with calibrate_method={calibrate_method}. Delete the cache or "
                     f"pass a matching calibrate_method."
                 )
+            if minmax_settings is not None and _raw.get("minmax_settings") != minmax_settings:
+                cached_settings = _raw.get("minmax_settings", "unknown")
+                message = (
+                    f"Calibration cache at {_cache_path} is incompatible: "
+                    f"cached MinMax moving-average settings are {cached_settings}, requested {minmax_settings}."
+                )
+                if calibration_data_reader is None:
+                    raise ValueError(f"{message} Provide a calibration_data_reader to regenerate the cache.")
+                logging.warning("%s Recomputing ranges and overwriting cache.", message)
+                _cache_hit = False
 
     if not _cache_hit:
         if calibration_data_reader is None:
@@ -865,7 +887,7 @@ def quantize_static(
             del calibrator
 
         if _cache_path is not None:
-            save_tensors_data(tensors_range, _cache_path, smooth_quant=_smooth_quant)
+            save_tensors_data(tensors_range, _cache_path, smooth_quant=_smooth_quant, minmax_settings=minmax_settings)
 
     check_static_quant_arguments(quant_format, activation_type, weight_type)
 
