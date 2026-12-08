@@ -341,6 +341,74 @@ TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank320) {
   }
 }
 
+TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank256) {
+  if (!CudaHasBF16Support()) {
+    GTEST_SKIP() << "BFloat16 requires CUDA compute capability 8.0 or higher";
+  }
+  auto quantize_hc8_along_rows = [](const std::vector<float>& src, int64_t rows, int64_t cols) {
+    std::vector<float> out(src.size(), 0.0f);
+    for (int64_t g_r = 0; g_r < rows / 32; ++g_r) {
+      const int64_t r0 = g_r * 32;
+      for (int64_t col = 0; col < cols; ++col) {
+        float amax = 0.0f;
+        for (int m = 0; m < 32; ++m) {
+          amax = std::max(amax, std::fabs(src[static_cast<size_t>((r0 + m) * cols + col)]));
+        }
+        const float s = MLFloat16(amax / 127.0f).ToFloat();
+        const float inv_s = s > 0.0f ? (1.0f / s) : 0.0f;
+        for (int m = 0; m < 32; ++m) {
+          const float v = src[static_cast<size_t>((r0 + m) * cols + col)];
+          const int q = s > 0.0f ? static_cast<int>(std::nearbyint(std::clamp(v * inv_s, -127.0f, 127.0f))) : 0;
+          out[static_cast<size_t>((r0 + m) * cols + col)] = BFloat16(static_cast<float>(q) * s).ToFloat();
+        }
+      }
+    }
+    return out;
+  };
+
+  constexpr int64_t rows = 8, C = 4, H = 2048, R = 256, K = C * H;
+  const Attrs a;
+  for (bool prologue : {false, true}) {
+    auto cuda = DefaultCudaExecutionProvider();
+    if (!cuda) GTEST_SKIP() << "HyperConnectionLowRankMix is only implemented for CUDA";
+    const Problem p = MakeProblem<BFloat16>(rows, C, H, R, prologue, prologue ? 79u : 73u);
+    Problem p_quant = p;
+    p_quant.down = quantize_hc8_along_rows(p.down, K, R);
+    p_quant.up = quantize_hc8_along_rows(p.up, R, K);
+    const Expected e = Reference<BFloat16>(p_quant, a);
+
+    OpTester test("HyperConnectionLowRankMix", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_branches", C);
+    test.AddAttribute<float>("epsilon", a.epsilon);
+    test.AddAttribute<float>("reduction_scale", a.reduction_scale);
+    test.AddAttribute<float>("silu_alpha", a.silu_alpha);
+    test.AddAttribute<float>("gate_div", a.gate_div);
+    test.AddAttribute<float>("gate_mul", a.gate_mul);
+    test.AddInput<BFloat16>("streams", {rows, K}, ToTensorType<BFloat16>(p.streams));
+    test.AddInput<BFloat16>("norm_scale", {K}, ToTensorType<BFloat16>(p.norm), true);
+    test.AddInput<BFloat16>("down_weight", {K, R}, ToTensorType<BFloat16>(p.down), true);
+    test.AddInput<BFloat16>("up_weight", {R, K}, ToTensorType<BFloat16>(p.up), true);
+    test.AddInput<BFloat16>("inject_weight", {K, C}, ToTensorType<BFloat16>(p.inject), true);
+    if (prologue) {
+      test.AddInput<BFloat16>("prev_block_output", {rows, H}, ToTensorType<BFloat16>(p.prev_out));
+      test.AddInput<BFloat16>("prev_post_gate", {rows, C}, ToTensorType<BFloat16>(p.prev_gate));
+    } else {
+      test.AddOptionalInputEdge<BFloat16>();
+      test.AddOptionalInputEdge<BFloat16>();
+    }
+    test.AddOutput<BFloat16>("pre_output", {rows, H}, ToTensorType<BFloat16>(e.pre));
+    test.AddOutput<BFloat16>("post_gate", {rows, C}, ToTensorType<BFloat16>(e.gate));
+    test.AddOutput<BFloat16>("streams_out", {rows, K}, ToTensorType<BFloat16>(e.streams));
+    test.SetOutputTolerance(kBf16Tol, kBf16Tol);
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.hyper_connection_hc8", "1"));
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(std::move(cuda));
+    test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+}
+
 TEST(HyperConnectionLowRankMixTest, UnfusedManyRows) {
   RunTest<MLFloat16>(9, 4, 16, 8, true, true, kFp16Tol);
   RunTest<MLFloat16>(9, 4, 16, 8, true, false, kFp16Tol);
@@ -348,6 +416,8 @@ TEST(HyperConnectionLowRankMixTest, UnfusedManyRows) {
   RunTest<BFloat16>(17, 4, 64, 16, true, false, kBf16Tol);
   RunTest<BFloat16>(11, 4, 2560, 320, true, true, kBf16Tol, 41);
   RunTest<MLFloat16>(11, 4, 2560, 320, false, false, kFp16Tol, 43);
+  RunTest<BFloat16>(11, 4, 2048, 256, true, true, kBf16Tol, 47);
+  RunTest<MLFloat16>(11, 4, 2048, 256, false, false, kFp16Tol, 51);
 }
 
 TEST(HyperConnectionLowRankMixTest, UnfusedFloat16CancellingDotProducts) {

@@ -72,10 +72,12 @@ Status HyperConnectionLowRankMix<T>::PrePack(const Tensor& tensor, int input_idx
     }
     const int64_t rows = tensor.Shape()[0];
     const int64_t cols = tensor.Shape()[1];
-    const bool valid_down = (input_idx == 2 && rows >= 1024 && (rows % 1280) == 0 &&
-                             ((rows / 4) % 16) == 0 && cols == 320);
-    const bool valid_up = (input_idx == 3 && rows == 320 && cols >= 1024 &&
-                           (cols % 1280) == 0 && ((cols / 4) % 16) == 0);
+    const bool valid_down =
+        (input_idx == 2 && rows >= 1024 && ((rows / 4) % 16) == 0 &&
+         (((rows % 1280) == 0 && cols == 320) || ((rows % 1024) == 0 && cols == 256)));
+    const bool valid_up =
+        (input_idx == 3 && cols >= 1024 && ((cols / 4) % 16) == 0 &&
+         ((rows == 320 && (cols % 1280) == 0) || (rows == 256 && (cols % 1024) == 0)));
     if (!valid_down && !valid_up) {
       return Status::OK();
     }
