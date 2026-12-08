@@ -55,6 +55,17 @@ If no actionable findings are found, say so explicitly.
 Post each finding as an inline comment when supported. In interactive sessions, report findings to the user first and
 post review comments only after the user confirms.
 
+Before posting:
+
+- confirm the pull request head still matches the reviewed commit;
+- confirm each comment anchor is a line in the pull request diff;
+- check existing review comments and drop or adjust findings they already cover;
+- submit all comments as one review with event `COMMENT`, unless the user requests otherwise.
+
+Use the host's pull request review tool when one is available. Otherwise use
+[`scripts/post_review.py`](scripts/post_review.py), which performs these checks with the `gh` CLI. Run it without
+`--post` first to preview the review. After posting, read the review back and confirm the comment count and placement.
+
 ## Workflow
 
 ### 1. Establish the review scope
