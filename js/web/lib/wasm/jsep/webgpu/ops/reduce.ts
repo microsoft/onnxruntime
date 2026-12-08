@@ -7,7 +7,14 @@ import { ShapeUtil } from '../../util';
 import { AttributeWithCacheKey, createAttributeWithCacheKey } from '../attribute-with-cache-key';
 import { ComputeContext, ProgramInfo, ProgramShaderCacheInfo } from '../types';
 
-import { createTensorShapeVariables, IndicesHelper, inputVariable, outputVariable, ShaderHelper } from './common';
+import {
+  createTensorShapeVariables,
+  getElementAt,
+  IndicesHelper,
+  inputVariable,
+  outputVariable,
+  ShaderHelper,
+} from './common';
 import {
   reduceL1Shared,
   reduceL2Shared,
@@ -85,7 +92,7 @@ export const createReduceProgramInfo = (
           l++;
         }
         // loop over the d-th axis
-        reduceOps = `for(var j${k}: u32 = 0; j${k} < ${inputShape[k]}; j${k}++) {
+        reduceOps = `for(var j${k}: u32 = 0; j${k} < ${getElementAt(input.shape, k, inputRank)}; j${k}++) {
                   ${ops[2].includes('last_index') ? `let last_index = j${k};` : ''}
                   ${input.indicesSet('input_indices', k, `j${k}`)}
                   ${reduceOps}

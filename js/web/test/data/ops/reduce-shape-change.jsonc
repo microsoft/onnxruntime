@@ -1,0 +1,54 @@
+[
+  {
+    "name": "ArgMax - same model, reduced axis size changes between runs (cached shader must not keep the old loop bound)",
+    "operator": "ArgMax",
+    "opset": { "domain": "", "version": 13 },
+    "attributes": [
+      { "name": "axis", "data": 1, "type": "int" },
+      { "name": "keepdims", "data": 1, "type": "int" }
+    ],
+    "cases": [
+      {
+        "name": "T[2,3]",
+        "inputs": [{ "data": [1, 5, 2, 7, 0, 3], "dims": [2, 3], "type": "float32" }],
+        "outputs": [{ "data": [1, 0], "dims": [2, 1], "type": "int64" }]
+      },
+      {
+        "name": "T[2,4]",
+        "inputs": [{ "data": [3, 2, 4, 9, 4, 3, 2, 1], "dims": [2, 4], "type": "float32" }],
+        "outputs": [{ "data": [3, 0], "dims": [2, 1], "type": "int64" }]
+      },
+      {
+        "name": "T[2,3] again",
+        "inputs": [{ "data": [1, 5, 2, 7, 0, 3], "dims": [2, 3], "type": "float32" }],
+        "outputs": [{ "data": [1, 0], "dims": [2, 1], "type": "int64" }]
+      }
+    ]
+  },
+  {
+    "name": "ArgMin - same model, reduced axis size changes between runs (cached shader must not keep the old loop bound)",
+    "operator": "ArgMin",
+    "opset": { "domain": "", "version": 13 },
+    "attributes": [
+      { "name": "axis", "data": 1, "type": "int" },
+      { "name": "keepdims", "data": 1, "type": "int" }
+    ],
+    "cases": [
+      {
+        "name": "T[2,3]",
+        "inputs": [{ "data": [1, 5, 2, 7, 0, 3], "dims": [2, 3], "type": "float32" }],
+        "outputs": [{ "data": [0, 1], "dims": [2, 1], "type": "int64" }]
+      },
+      {
+        "name": "T[2,4]",
+        "inputs": [{ "data": [3, 2, 4, 9, 4, 3, 2, 1], "dims": [2, 4], "type": "float32" }],
+        "outputs": [{ "data": [1, 3], "dims": [2, 1], "type": "int64" }]
+      },
+      {
+        "name": "T[2,3] again",
+        "inputs": [{ "data": [1, 5, 2, 7, 0, 3], "dims": [2, 3], "type": "float32" }],
+        "outputs": [{ "data": [0, 1], "dims": [2, 1], "type": "int64" }]
+      }
+    ]
+  }
+]
