@@ -2526,6 +2526,10 @@ struct MlasFlashAttentionThreadedArgs {
     const float* key;
     const float* value;
     float* output;
+    // Q, K and V laid out [batch, sequence, num_heads * head_size] instead of BNSH.
+    bool qkv_packed_bsnh = false;
+    // Optional additive mask [q_sequence_length, kv_sequence_length] shared by every batch and head.
+    const float* mask = nullptr;
 };
 
 /**
