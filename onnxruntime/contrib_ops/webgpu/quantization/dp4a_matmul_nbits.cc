@@ -10,12 +10,71 @@ namespace onnxruntime {
 namespace contrib {
 namespace webgpu {
 
+namespace {
+
+constexpr uint32_t kVec4Components = 4;
+constexpr uint32_t kVec2Components = 2;
+constexpr uint32_t kU32Components = 4;
+
+// Each K-parallel iteration covers 32 lanes * 32 elements = 1024 K values.
+// For narrow N, conservatively require two iterations to amortize reduction
+// overhead; shorter K benefits more from the tiled kernel's reuse across M.
+// Indirect expert weights can differ by row, so they also require the row-wise kernel.
+bool UseDP4AKParallel(uint32_t M, uint32_t N, uint32_t K, uint32_t min_M_for_tile_optimization,
+                      bool has_weight_idx_indirect) {
+  return M < min_M_for_tile_optimization || (N <= 32 && K >= 2048) || has_weight_idx_indirect;
+}
+
+// One quantization block per column, K wide or padded beyond K (block_size < 2 * K also
+// excludes block_size == K * N). The whole K is summed in int32: 127 * 255 * 65536 < 2^31.
+// Qualcomm's subtile layout has no per-channel variant.
+bool UseDP4APerChannel(onnxruntime::webgpu::ComputeContext& context, uint32_t M, uint32_t N, uint32_t K,
+                       uint32_t block_size, uint32_t nbits, uint32_t min_M_for_tile_optimization,
+                       bool has_weight_idx_indirect) {
+  return (nbits == 4 || nbits == 8) && K <= 65536 && block_size >= K && block_size < 2 * K &&
+         context.AdapterInfo().vendor != std::string_view{"qualcomm"} &&
+         !UseDP4AKParallel(M, N, K, min_M_for_tile_optimization, has_weight_idx_indirect);
+}
+
+// Quantizes A to int8 with one scale per 128 K values, or with one scale per row.
+Status QuantizeDP4AInput(const Tensor* a, uint32_t batch_count, uint32_t M, uint32_t K, bool per_row,
+                         onnxruntime::webgpu::ComputeContext& context, DP4AQuantizedInput& input) {
+  constexpr uint32_t kBlockSizeA = 128;
+  TensorShape a_quant_shape{batch_count, M, K / kU32Components};
+  Tensor a_quant = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), a_quant_shape);
+  // Row scales multiply the whole-K integer sum, so they stay in f32.
+  Tensor a_scale = per_row
+                       ? context.CreateGPUTensor(DataTypeImpl::GetType<float>(), TensorShape{batch_count, M})
+                       : context.CreateGPUTensor(a->DataType(), TensorShape{batch_count, 1, M, K / kBlockSizeA});
+  DP4AMatMulQuantizeProgram quantize_program{per_row};
+  if (per_row) {
+    quantize_program.SetWorkgroupSize(256);
+    quantize_program.SetDispatchGroupSize(batch_count * M, 1, 1);
+  } else {
+    quantize_program.SetWorkgroupSize(64);
+    const uint32_t tile_size = 64 * kVec4Components;
+    quantize_program.SetDispatchGroupSize((batch_count * M * K + tile_size - 1) / tile_size, 1, 1);
+  }
+  quantize_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)}})
+      .AddOutputs({{&a_quant, ProgramTensorMetadataDependency::Rank, a_quant.Shape(), 1},
+                   {&a_scale, ProgramTensorMetadataDependency::Rank, 1}})
+      .AddUniformVariables({{batch_count * M * K / kU32Components}, {K / kU32Components}});
+  ORT_RETURN_IF_ERROR(context.RunProgram(quantize_program));
+  input.values.emplace(std::move(a_quant));
+  input.scales.emplace(std::move(a_scale));
+  input.per_row = per_row;
+  return Status::OK();
+}
+
+}  // namespace
+
 Status DP4AMatMulQuantizeProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
                                                  ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
   const auto& scales = shader.AddOutput("scales", ShaderUsage::UseUniform);
-  return WGSL_TEMPLATE_APPLY(shader, "quantization/dp4a_quantize.wgsl.template", WGSL_TEMPLATE_VARIABLE(a, a),
+  return WGSL_TEMPLATE_APPLY(shader, "quantization/dp4a_quantize.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(per_row, per_row_), WGSL_TEMPLATE_VARIABLE(a, a),
                              WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales, scales));
 }
 
@@ -48,7 +107,7 @@ Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
       WGSL_TEMPLATE_PARAMETER(has_weight_idx_indirect, has_weight_idx_indirect_),
       WGSL_TEMPLATE_PARAMETER(has_zero_points, has_zero_points_), WGSL_TEMPLATE_PARAMETER(is_qualcomm, is_qualcomm_),
       WGSL_TEMPLATE_PARAMETER(n_bits, nbits_), WGSL_TEMPLATE_PARAMETER(output_type_i32, true),
-      WGSL_TEMPLATE_PARAMETER(qc_wave128, SubgroupSize() == 128),
+      WGSL_TEMPLATE_PARAMETER(per_channel, per_channel_), WGSL_TEMPLATE_PARAMETER(qc_wave128, SubgroupSize() == 128),
       WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(b, b), WGSL_TEMPLATE_VARIABLE(output, output),
       WGSL_TEMPLATE_VARIABLE(scales_a, scales_a), WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
 }
@@ -123,46 +182,31 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
                                         block_size == 32 && M == 1 && dispatch_M == 1 &&
                                         !weight_index && !weight_index_indirect && !zero_points && !bias && !lora_t),
                     "Unsupported joint DP4A QLoRA decode projection.");
-  constexpr uint32_t kVec4Components = 4;
-  constexpr uint32_t kVec2Components = 2;
-  constexpr uint32_t kU32Components = 4;
-
-  DP4AQuantizedInput local_input;
-  auto& input = quantized_input ? *quantized_input : local_input;
-  if (!input.values) {
-    constexpr uint32_t kBlockSizeA = 128;
-    DP4AMatMulQuantizeProgram quantize_program;
-    quantize_program.SetWorkgroupSize(64);
-    uint32_t tile_size = 64 * kVec4Components;
-    quantize_program.SetDispatchGroupSize((batch_count * M * K + tile_size - 1) / tile_size, 1, 1);
-    TensorShape a_quant_shape{batch_count, M, K / kU32Components};
-    Tensor a_quant = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), a_quant_shape);
-    TensorShapeVector a_scales_dims({batch_count, 1, M, K / kBlockSizeA});
-    Tensor a_scale = context.CreateGPUTensor(a->DataType(), a_scales_dims);
-    quantize_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)}})
-        .AddOutputs({{&a_quant, ProgramTensorMetadataDependency::Rank, a_quant.Shape(), 1},
-                     {&a_scale, ProgramTensorMetadataDependency::Rank, 1}})
-        .AddUniformVariable({batch_count * M * K / kU32Components});
-    ORT_RETURN_IF_ERROR(context.RunProgram(quantize_program));
-    input.values.emplace(std::move(a_quant));
-    input.scales.emplace(std::move(a_scale));
-  }
-  const auto& a_quant = *input.values;
-  const auto& a_scale = *input.scales;
 
   const bool has_qlora_up = lora_t != nullptr;
   const bool has_zero_points = zero_points != nullptr;
   const bool has_bias = bias != nullptr;
   const bool has_weight_idx_indirect = weight_index_indirect != nullptr;
   const bool has_weight_idx = weight_index != 0 || has_weight_idx_indirect;
+  // A single weight matrix has N scales; stacked QMoE experts keep the blockwise kernel.
+  const bool per_channel = !has_weight_idx && scales->Shape().Size() == static_cast<int64_t>(N) &&
+                           UseDP4APerChannel(context, M, N, K, block_size, nbits, min_M_for_tile_optimization,
+                                             has_weight_idx_indirect);
+  ORT_RETURN_IF(block_size == 0 || (K % block_size != 0 && !per_channel),
+                "DP4A MatMulNBits supports blocks that do not divide K only on the per-channel path.");
+
+  DP4AQuantizedInput local_input;
+  auto& input = quantized_input ? *quantized_input : local_input;
+  // Requantize a shared workspace that holds the other granularity.
+  if (!input.values || input.per_row != per_channel) {
+    ORT_RETURN_IF_ERROR(QuantizeDP4AInput(a, batch_count, M, K, per_channel, context, input));
+  }
+  const auto& a_quant = *input.values;
+  const auto& a_scale = *input.scales;
+
   const bool single_scale_weights = (block_size == K * N);
   const bool small_n = N <= 32;
-  // Each K-parallel iteration covers 32 lanes * 32 elements = 1024 K values.
-  // For narrow N, conservatively require two iterations to amortize reduction
-  // overhead; shorter K benefits more from the tiled kernel's reuse across M.
-  const bool use_k_parallel = M < min_M_for_tile_optimization || (small_n && K >= 2048);
-  // Indirect expert weights can differ by row, so they also require the row-wise kernel.
-  if (use_k_parallel || has_weight_idx_indirect) {
+  if (UseDP4AKParallel(M, N, K, min_M_for_tile_optimization, has_weight_idx_indirect)) {
     const uint32_t tile_size_k_vec = 32;
     // Keep more workgroups available when there are only a few input rows.
     const uint32_t tile_size_n = small_n && M >= min_M_for_tile_optimization ? N : 4;
@@ -226,7 +270,7 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
   const bool acc_f32 = context.EnableMatmulFp32Accumulation();
   DP4AMatMulNBitsProgram mul_program{
       block_size, nbits, has_zero_points,
-      has_bias, has_weight_idx, has_weight_idx_indirect, is_qualcomm, acc_f32, has_qlora_up};
+      has_bias, has_weight_idx, has_weight_idx_indirect, is_qualcomm, acc_f32, per_channel, has_qlora_up};
   mul_program.SetWorkgroupSize(256);
   if (qc_wave128) {
     mul_program.SetSubgroupSize(128);
@@ -246,11 +290,12 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
                             {num_M_tile},
                             {num_N_tile},
                             {zero_blocks_per_col},
-                            {weight_index}})
+                            {weight_index},
+                            {(per_channel ? block_size : K) / 16}})
       .AddOutput({y, ProgramTensorMetadataDependency::TypeAndRank, reshaped_y_shape, static_cast<int>(kVec4Components)})
       .CacheHint("Block" + std::to_string(block_size), nbits, has_zero_points, is_qualcomm,
                  has_bias, has_weight_idx, has_weight_idx_indirect, acc_f32,
-                 has_qlora_up);
+                 has_qlora_up, per_channel);
   if (has_zero_points) {
     mul_program.AddInput(
         {zero_points, ProgramTensorMetadataDependency::None, {(zero_points->Shape().Size() + 3) / 4}, 4});
@@ -270,13 +315,18 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
 }
 
 bool CanApplyDP4AMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& context, uint64_t accuracy_level,
-                                   uint32_t block_size, uint32_t N, uint32_t K, uint32_t components_k, uint32_t M,
-                                   bool has_weight_idx_indirect, const Tensor* y) {
+                                   uint32_t block_size, uint32_t N, uint32_t K, uint32_t nbits,
+                                   uint32_t components_k, uint32_t M, bool has_weight_idx_indirect, const Tensor* y,
+                                   bool single_weight_matrix) {
   // macOS - Avoid using dp4a on Metal, as it does not appear to have native dp4a support.
   // https://github.com/gpuweb/gpuweb/issues/2677#issuecomment-1713292226
   // Use 'vendor' to check for metal; 'backend' is always WEBGPU when running under wasm.
-  // DP4A requires quantization blocks to divide K evenly.
-  bool use_dp4a = block_size != 0 && K % block_size == 0 &&
+  // DP4A requires quantization blocks to divide K evenly, except a single block per
+  // column padded beyond K, which only the per-channel path reads.
+  bool use_dp4a = block_size != 0 &&
+                  (K % block_size == 0 ||
+                   (single_weight_matrix && UseDP4APerChannel(context, M, N, K, block_size, nbits,
+                                                              kMinMForTileOptimization, has_weight_idx_indirect))) &&
                   context.HasFeature(wgpu::FeatureName::Subgroups) &&
                   context.AdapterInfo().vendor != std::string_view{"apple"};
   if (!(accuracy_level == 4 && block_size % 32 == 0 && components_k == 4 && K % 128 == 0 && N % 16 == 0 && use_dp4a)) {
