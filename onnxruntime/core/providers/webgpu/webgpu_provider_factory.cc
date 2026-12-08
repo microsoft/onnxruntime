@@ -258,6 +258,8 @@ WebGpuExecutionProviderConfig ParseEpConfig(
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP graph capture enable: " << webgpu_ep_config.enable_graph_capture;
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP weight load acceleration mode: "
                         << WeightLoadAccelerationModeName(webgpu_ep_config.weight_load_acceleration_mode);
+  LOGS_DEFAULT(VERBOSE) << "WebGPU EP weightLoadUma enabled: "
+                        << IsWebGpuFeatureEnabled(webgpu_ep_config.feature_requests, WebGpuFeature::WeightLoadUma);
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP force CPU node count: " << webgpu_ep_config.force_cpu_node_names.size();
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP pix capture enable: " << webgpu_ep_config.enable_pix_capture;
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP enable int64: " << webgpu_ep_config.enable_int64;

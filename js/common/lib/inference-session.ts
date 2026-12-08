@@ -302,16 +302,20 @@ export declare namespace InferenceSession {
 
     /**
      * Permit named ORT features when supported by the device; unsupported features use existing fallbacks.
-     * Supported feature: 'subgroupMatrix' (enabled by default). Options apply independently to each session,
-     * including sessions sharing a device. Omitted features use their defaults.
-     * Unknown names, duplicates, and names present in both lists are rejected.
+     * Supported features:
+     * - 'subgroupMatrix' (enabled by default): use subgroup matrix kernels when supported.
+     * - 'weightLoadUma' (disabled by default): read external weights directly into UMA buffers on supported
+     *   native Windows D3D12 UMA devices when `weightLoadAcceleration` is 'preferred' or 'required'.
+     * Options apply independently to each session, including sessions sharing a device. Omitted features use
+     * their defaults. Unknown names, duplicates, and names present in both lists are rejected.
      */
     enableFeatures?: readonly string[];
 
     /**
      * Prevent ORT from using named features, including with a custom GPU device.
-     * 'subgroupMatrix' uses existing fallback kernels when disabled. Options apply only to this session;
-     * other sessions sharing the device retain their own settings. This does not change the device's features.
+     * When disabled, 'subgroupMatrix' uses existing fallback kernels and 'weightLoadUma' keeps the D3D12 upload
+     * staging/copy path when `weightLoadAcceleration` is enabled. Options apply only to this session; other
+     * sessions sharing the device retain their own settings. This does not change the device's features.
      * See enableFeatures for supported names and validation rules.
      */
     disableFeatures?: readonly string[];
