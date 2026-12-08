@@ -2042,16 +2042,19 @@ TEST(WebGpuContextTest, EnableRobustnessRejectsInvalidValue) {
 
 TEST(WebGpuContextTest, FeatureListsRejectInvalidEntries) {
   for (const auto* key : {kEnableFeatures, kDisableFeatures}) {
-    for (const char* value : {"unknown", "subgroupMatrix,subgroupMatrix", "subgroupMatrix,", ",subgroupMatrix"}) {
+    for (const char* value : {"unknown", "subgroupMatrix,subgroupMatrix", "weightLoadUma,weightLoadUma",
+                              "subgroupMatrix,", ",subgroupMatrix"}) {
       ConfigOptions options;
       ASSERT_STATUS_OK(options.AddConfigEntry(key, value));
       EXPECT_THROW(WebGpuProviderFactoryCreator::Create(options), OnnxRuntimeException);
     }
   }
-  ConfigOptions options;
-  ASSERT_STATUS_OK(options.AddConfigEntry(kEnableFeatures, "subgroupMatrix"));
-  ASSERT_STATUS_OK(options.AddConfigEntry(kDisableFeatures, "subgroupMatrix"));
-  EXPECT_THROW(WebGpuProviderFactoryCreator::Create(options), OnnxRuntimeException);
+  for (const char* feature : {"subgroupMatrix", "weightLoadUma"}) {
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kEnableFeatures, feature));
+    ASSERT_STATUS_OK(options.AddConfigEntry(kDisableFeatures, feature));
+    EXPECT_THROW(WebGpuProviderFactoryCreator::Create(options), OnnxRuntimeException);
+  }
 }
 
 TEST(WebGpuContextTest, EnableFeaturesRespectsHardwareCapabilities) {
@@ -2244,6 +2247,21 @@ TEST(WebGpuContextTest, WeightLoadAccelerationOffDoesNotRequireDeviceSupport) {
                     kWeightLoadAcceleration_Off))
                 ->CreateProvider();
   ASSERT_NE(ep, nullptr);
+}
+
+TEST(WebGpuContextTest, WeightLoadUmaDoesNotEnableAcceleration) {
+  for (const auto* key : {kEnableFeatures, kDisableFeatures}) {
+    auto options = CompileOnlyWeightLoadAccelerationOptions(kWeightLoadAcceleration_Off);
+    ASSERT_STATUS_OK(options.AddConfigEntry(key, "weightLoadUma"));
+    auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+    ASSERT_NE(ep, nullptr);
+#if defined(__wasm__)
+    // WebAssembly retains its ordinary external-data loader.
+    EXPECT_NE(ep->GetExternalDataLoader(), nullptr);
+#else
+    EXPECT_EQ(ep->GetExternalDataLoader(), nullptr);
+#endif
+  }
 }
 
 TEST(WebGpuContextTest, PreferredWeightLoadAccelerationFallsBackWithoutDeviceSupport) {
@@ -2876,6 +2894,76 @@ void RunD3D12AcceleratedExternalInitializerSessionTest(
   const auto* output_data = output.Data<float>();
   for (size_t index = 0; index < weights.size(); ++index) {
     EXPECT_FLOAT_EQ(output_data[index], input[index] + weights[index]);
+  }
+}
+
+TEST(WebGpuContextTest, D3D12UMAWeightLoadingIsPerSession) {
+  auto probe_provider = WebGpuProviderFactoryCreator::Create(
+                            WeightLoadAccelerationOptions(kWeightLoadAcceleration_Required))
+                            ->CreateProvider();
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  const auto support_status = webgpu::CheckD3D12AcceleratedExternalWeightsSupport(context);
+  if (!support_status.IsOK()) {
+    GTEST_SKIP() << support_status.ErrorMessage();
+  }
+  auto* device = context.WeightLoadingD3D12Device();
+  windows::d3d12::D3D12FileBufferLoader::Config probe_config;
+  probe_config.enable_uma = true;
+  std::unique_ptr<windows::d3d12::D3D12FileBufferLoader> probe_loader;
+  ASSERT_STATUS_OK(windows::d3d12::D3D12FileBufferLoader::Create(device, probe_loader, probe_config));
+  const bool supports_uma = probe_loader->UsesUMA();
+  RecordProperty("adapter", std::string{context.AdapterInfo().description});
+  RecordProperty("backend", "D3D12");
+  RecordProperty("luid_low", std::to_string(device->GetAdapterLuid().LowPart));
+  RecordProperty("uma_supported", supports_uma ? "1" : "0");
+
+  TemporaryDirectory temp_dir{ORT_TSTR("webgpu_uma_weight_loading_option_test")};
+  const auto path = std::filesystem::path{temp_dir.Path()} / ORT_TSTR("weights.bin");
+  const std::array<uint32_t, 4> expected{1, 7, 11, 29};
+  constexpr size_t kOffset = 3;
+  {
+    std::ofstream stream{path, std::ios::binary | std::ios::trunc};
+    const std::array<char, kOffset> prefix{};
+    stream.write(prefix.data(), prefix.size());
+    stream.write(reinterpret_cast<const char*>(expected.data()), sizeof(expected));
+    ASSERT_TRUE(stream.good());
+  }
+  struct FeatureCase {
+    const char* label;
+    const char* key;
+    const char* value;
+    bool expected_enabled;
+  };
+  constexpr std::array<FeatureCase, 5> cases{{
+      {"default", nullptr, nullptr, false},
+      {"enabled", kEnableFeatures, "weightLoadUma", true},
+      {"disabled", kDisableFeatures, "weightLoadUma", false},
+      {"enabled_with_other", kEnableFeatures, "subgroupMatrix, weightLoadUma", true},
+      {"default_after_enabled", nullptr, nullptr, false},
+  }};
+  for (const char* mode : {kWeightLoadAcceleration_Preferred, kWeightLoadAcceleration_Required}) {
+    SCOPED_TRACE(mode);
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(test_case.label);
+      auto options = WeightLoadAccelerationOptions(mode);
+      if (test_case.key != nullptr) {
+        ASSERT_STATUS_OK(options.AddConfigEntry(test_case.key, test_case.value));
+      }
+      auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+      auto loader = ep->GetExternalDataLoader();
+      ASSERT_NE(loader, nullptr);
+      ASSERT_STATUS_OK(loader->BeginLoad());
+      ASSERT_STATUS_OK(loader->RegisterLoadCandidate(Env::Default(), path, "weights", kOffset, sizeof(expected)));
+      ASSERT_STATUS_OK(loader->CommitLoadCandidates([]() { return false; }));
+      // Check the actual path, so an ignored option cannot pass on data equality alone.
+      const auto& native_loader = static_cast<const webgpu::D3D12AcceleratedExternalDataLoader&>(*loader);
+      EXPECT_EQ(native_loader.UsesUMA(), supports_uma && test_case.expected_enabled);
+      const auto allocator = ep->CreatePreferredAllocators().front();
+      Tensor weights{DataTypeImpl::GetType<uint32_t>(), TensorShape({4}), nullptr, allocator};
+      ASSERT_STATUS_OK(loader->LoadTensor(Env::Default(), path, "weights", kOffset, sizeof(expected), allocator, weights));
+      EXPECT_EQ(ReadBufferWithExternalCommandEncoder<4>(context, reinterpret_cast<WGPUBuffer>(weights.MutableDataRaw())), expected);
+      EXPECT_EQ(context.WeightLoadingD3D12Device(), device);
+    }
   }
 }
 
