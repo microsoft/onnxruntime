@@ -3733,6 +3733,39 @@ common::Status InferenceSession::ValidateOpaqueInputOutputAliases(
     gsl::span<const OrtValue> feeds,
     gsl::span<const std::string> output_names,
     const std::vector<OrtValue>* p_fetches) const {
+  if (feeds.size() > 1 && std::any_of(feeds.begin(), feeds.end(), IsOpaqueValue)) {
+    const auto& name_idx_map = session_state_->GetOrtValueNameIdxMap();
+    const auto& alloc_plan = session_state_->GetPerValueAllocPlan();
+    for (const auto& node : session_state_->GetGraphViewer().Nodes()) {
+      const auto& kernel_def = session_state_->GetKernelCreateInfoMap().at(node.Index())->kernel_def;
+      if (kernel_def == nullptr) {
+        continue;
+      }
+      for (const auto& mapping : kernel_def->MustInplace()) {
+        int output_index;
+        ORT_RETURN_IF_ERROR(name_idx_map.GetIdx(node.OutputDefs()[mapping.second]->Name(), output_index));
+        const int root_index = alloc_plan[output_index].reused_buffer;
+        for (size_t feed_idx = 0; feed_idx < feeds.size(); ++feed_idx) {
+          if (!IsOpaqueValue(feeds[feed_idx])) {
+            continue;
+          }
+          int input_index;
+          ORT_RETURN_IF_ERROR(name_idx_map.GetIdx(feed_names[feed_idx], input_index));
+          if (input_index != root_index) {
+            continue;
+          }
+          for (size_t other_idx = 0; other_idx < feeds.size(); ++other_idx) {
+            if (other_idx != feed_idx && feeds[feed_idx].HasSameDataAddress(feeds[other_idx])) {
+              return ORT_MAKE_STATUS(
+                  ONNXRUNTIME, INVALID_ARGUMENT, "MustInplace input '", feed_names[feed_idx],
+                  "' shares its object with another model input '", feed_names[other_idx], "'.");
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (p_fetches == nullptr || p_fetches->empty()) {
     return Status::OK();
   }
@@ -3749,6 +3782,54 @@ common::Status InferenceSession::ValidateOpaqueInputOutputAliases(
     // Frame setup replaces pass-through fetches with the feed. No mutable alias is requested.
     if (std::find(feed_names.begin(), feed_names.end(), output_names[output_idx]) != feed_names.end()) {
       continue;
+    }
+
+    InlinedVector<SessionState::NodeInfo> output_node_info;
+    if (session_state_->GetGraphViewer().GetProducerNode(output_names[output_idx]) != nullptr) {
+      ORT_RETURN_IF_ERROR(session_state_->GetOutputNodeInfo(output_names[output_idx], output_node_info));
+    }
+    bool is_required_reuse = false;
+    if (output_node_info.size() == 1 && output_node_info.front().p_node != nullptr &&
+        output_node_info.front().kci != nullptr && output_node_info.front().kci->kernel_def != nullptr) {
+      const auto& output_info = output_node_info.front();
+      for (const auto& mapping : output_info.kci->kernel_def->MustInplace()) {
+        if (mapping.second != narrow<int>(output_info.index)) {
+          continue;
+        }
+        is_required_reuse = true;
+
+        const auto& input_defs = output_info.p_node->InputDefs();
+        ORT_RETURN_IF(mapping.first < 0 || static_cast<size_t>(mapping.first) >= input_defs.size(),
+                      "Kernel '", output_info.p_node->Name(), "' (", output_info.p_node->OpType(),
+                      ") has an invalid MustInplace input index ", mapping.first, ".");
+        const auto& required_input_name = input_defs[mapping.first]->Name();
+        int output_value_index;
+        ORT_RETURN_IF_ERROR(session_state_->GetOrtValueNameIdxMap().GetIdx(
+            output_names[output_idx], output_value_index));
+        const int root_index = session_state_->GetPerValueAllocPlan()[output_value_index].reused_buffer;
+        std::optional<size_t> root_feed_idx;
+        for (size_t feed_idx = 0; feed_idx < feed_names.size(); ++feed_idx) {
+          int feed_value_index;
+          ORT_RETURN_IF_ERROR(session_state_->GetOrtValueNameIdxMap().GetIdx(
+              feed_names[feed_idx], feed_value_index));
+          if (feed_value_index == root_index) {
+            root_feed_idx = feed_idx;
+            break;
+          }
+        }
+        if (!root_feed_idx.has_value()) {
+          return ORT_MAKE_STATUS(
+              ONNXRUNTIME, INVALID_ARGUMENT, "Preallocated opaque output '", output_names[output_idx],
+              "' overrides a MustInplace allocation from internal input '", required_input_name, "'.");
+        }
+
+        if (!fetch.SharesDataWith(feeds[*root_feed_idx])) {
+          return ORT_MAKE_STATUS(
+              ONNXRUNTIME, INVALID_ARGUMENT, "Opaque output '", output_names[output_idx],
+              "' must share the MustInplace allocation rooted at graph input '", feed_names[*root_feed_idx],
+              "' because the kernel declares MustInplace.");
+        }
+      }
     }
 
     std::optional<size_t> matched_feed_idx;
@@ -3792,10 +3873,13 @@ common::Status InferenceSession::ValidateOpaqueInputOutputAliases(
           "' aliases multiple model outputs. A mutable opaque input must alias exactly one output.");
     }
 
+    // The planner already verified the required chain; the root need not be an input of this kernel.
+    if (is_required_reuse) {
+      continue;
+    }
+
     InlinedVector<SessionState::NodeInfo> input_node_info;
-    InlinedVector<SessionState::NodeInfo> output_node_info;
     ORT_RETURN_IF_ERROR(session_state_->GetInputNodeInfo(input_name, input_node_info));
-    ORT_RETURN_IF_ERROR(session_state_->GetOutputNodeInfo(output_name, output_node_info));
 
     // Device mappings omit implicit captures when an explicit use exists. Count actual graph uses instead.
     size_t input_use_count = 0;
