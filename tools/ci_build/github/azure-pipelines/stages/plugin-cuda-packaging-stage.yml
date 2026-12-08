@@ -151,7 +151,7 @@ stages:
 
             New-Item -ItemType Directory -Path $metadataDir -Force | Out-Null
 
-            $dockerBaseImage = & python tools/ci_build/resolve_docker_base_image.py --family $env:BASE_IMAGE_FAMILY
+            $dockerBaseImage = & python tools/ci_build/resolve_docker_base_image.py --family $env:BASE_IMAGE_FAMILY --registry acr
             if ($LASTEXITCODE -ne 0) { throw 'Failed to resolve the CUDA plugin base image' }
 
             $metadata = [ordered]@{

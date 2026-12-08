@@ -1043,6 +1043,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. "
                 "The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible "
                 "decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. "
+                "For F16 weights with BF16 activations, M <= 8 and N <= 256, the small-N CUDA GEMV "
+                "always uses the original F16 weights regardless of this option. "
                 "Prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, "
                 "including when using float32 scratch buffers. Kernel reduction orders can still differ. "
                 "CUDA execution requires weights in device memory.\n"
@@ -1058,8 +1060,15 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               AttributeProto::INT)
         .Attr("activation_type",
               "Optional epilogue activation applied after rounding Y to T1: "
-              "'none' (default), 'relu2' ('relu_squared' alias), or 'silu'.",
+              "'none' (default), 'relu2' ('relu_squared' alias), 'silu' ('swish' alias), or 'softcap'.",
               AttributeProto::STRING, std::string("none"))
+        .Attr("softcap",
+              "Optional logit softcap scale (> 0) applied as softcap * tanh(y / softcap) after rounding to T1.",
+              AttributeProto::FLOAT, 0.0f)
+        .Attr("output_dtype",
+              "Optional TensorProto::DataType override for output Y (0 = same as A, 1 = FLOAT, or A's native type: "
+              "10 = FLOAT16 when A is FLOAT16, 16 = BFLOAT16 when A is BFLOAT16).",
+              AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "A", "Input activations [..., K].", "T1")
         .Input(1, "B", "Packed weight blob [N, row_bytes].", "T2")
         .Input(2, "global_scale",
@@ -1067,12 +1076,33 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "BF16 CUDA prefill (M > 8) applies it in the cuBLAS GEMM epilogue, which can round one unit in the "
                "last place differently from an FP32 multiply followed by the cast.",
                "Tscale", OpSchema::Optional)
-        .Output(0, "Y", "Output activations [..., N].", "T1")
+        .Output(0, "Y", "Output activations [..., N].", "TOut")
         .TypeConstraint("T1", {"tensor(bfloat16)", "tensor(float16)"}, "Activation type.")
         .TypeConstraint("T2", {"tensor(uint8)"}, "Packed byte storage.")
         .TypeConstraint("Tscale", {"tensor(float)"}, "Global scale type.")
+        .TypeConstraint("TOut", {"tensor(bfloat16)", "tensor(float16)", "tensor(float)"}, "Output tensor type.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
-          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          const int64_t out_dt = getAttribute(ctx, "output_dtype", 0);
+          if (out_dt != 0) {
+            if (out_dt != ONNX_NAMESPACE::TensorProto::FLOAT &&
+                out_dt != ONNX_NAMESPACE::TensorProto::FLOAT16 &&
+                out_dt != ONNX_NAMESPACE::TensorProto::BFLOAT16) {
+              fail_type_inference("MatMulPacked output_dtype must be FLOAT, FLOAT16, or BFLOAT16; got ", out_dt);
+            }
+            const auto* a_type = ctx.getInputType(0);
+            if (a_type != nullptr && a_type->has_tensor_type()) {
+              const int32_t a_dt = a_type->tensor_type().elem_type();
+              if (a_dt != ONNX_NAMESPACE::TensorProto::UNDEFINED &&
+                  out_dt != ONNX_NAMESPACE::TensorProto::FLOAT &&
+                  out_dt != static_cast<int64_t>(a_dt)) {
+                fail_type_inference(
+                    "MatMulPacked output_dtype must be 0, FLOAT, or match A's element type; got ", out_dt);
+              }
+            }
+            ctx.getOutputType(0)->mutable_tensor_type()->set_elem_type(static_cast<int32_t>(out_dt));
+          } else {
+            propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          }
           const int64_t n = getAttribute(ctx, "N", 0);
           if (n <= 0) fail_shape_inference("MatMulPacked N must be positive.");
           if (!hasInputShape(ctx, 0)) return;
