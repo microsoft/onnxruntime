@@ -27,29 +27,31 @@
 using namespace onnxruntime::concurrency;
 
 namespace onnxruntime {
-#define ADD_VERSIONED_TYPED_ROIALIGN_OP(data_type)                        \
+#define ADD_VERSIONED_TYPED_ROIALIGN_OP(start_ver, end_ver, data_type)    \
   ONNX_CPU_OPERATOR_VERSIONED_TYPED_KERNEL(                               \
       RoiAlign,                                                           \
-      10,                                                                 \
-      15,                                                                 \
+      start_ver,                                                          \
+      end_ver,                                                            \
       data_type,                                                          \
       KernelDefBuilder()                                                  \
           .TypeConstraint("T1", DataTypeImpl::GetTensorType<data_type>()) \
           .TypeConstraint("T2", DataTypeImpl::GetTensorType<int64_t>()),  \
       RoiAlign<data_type>);
 
-ADD_VERSIONED_TYPED_ROIALIGN_OP(float);
-ADD_VERSIONED_TYPED_ROIALIGN_OP(double);
+ADD_VERSIONED_TYPED_ROIALIGN_OP(10, 15, float);
+ADD_VERSIONED_TYPED_ROIALIGN_OP(10, 15, double);
+ADD_VERSIONED_TYPED_ROIALIGN_OP(16, 21, float);
+ADD_VERSIONED_TYPED_ROIALIGN_OP(16, 21, double);
 
-#define ADD_TYPED_ROIALIGN_OP(data_type)                                                             \
-  ONNX_CPU_OPERATOR_TYPED_KERNEL(RoiAlign, 16, data_type,                                            \
+#define ADD_TYPED_ROIALIGN_OP(since_ver, data_type)                                                  \
+  ONNX_CPU_OPERATOR_TYPED_KERNEL(RoiAlign, since_ver, data_type,                                     \
                                  KernelDefBuilder()                                                  \
                                      .TypeConstraint("T1", DataTypeImpl::GetTensorType<data_type>()) \
                                      .TypeConstraint("T2", DataTypeImpl::GetTensorType<int64_t>()),  \
                                  RoiAlign<data_type>);
 
-ADD_TYPED_ROIALIGN_OP(float);
-ADD_TYPED_ROIALIGN_OP(double);
+ADD_TYPED_ROIALIGN_OP(22, float);
+ADD_TYPED_ROIALIGN_OP(22, double);
 
 namespace {
 template <typename T>
