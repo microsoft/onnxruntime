@@ -51,7 +51,14 @@ class FakeGh:
             if self.responses[f"{PR}/reviews/99/comments"] is None:
                 payload = json.loads(stdin)
                 self.responses[f"{PR}/reviews/99/comments"] = [
-                    {"path": c["path"], "line": c["line"], "side": c["side"]} for c in payload["comments"]
+                    {
+                        "path": c["path"],
+                        "line": c["line"],
+                        "side": c["side"],
+                        "start_line": c.get("start_line"),
+                        "start_side": c.get("start_side"),
+                    }
+                    for c in payload["comments"]
                 ]
             return json.dumps({"id": 99, "html_url": "https://example/review/99"})
         endpoint, _, query = args[1].partition("?")
@@ -85,9 +92,12 @@ class PostReviewTest(unittest.TestCase):
         return {"repo": REPO, "pr": 7, "commit": commit, "body": body, "comments": list(comments)}
 
     def test_parse_patch_maps_lines_to_sides_and_hunks(self):
-        lines = post_review.parse_patch(PATCH).lines
+        parsed = post_review.parse_patch(PATCH)
+        lines = parsed.lines
         self.assertEqual(lines["RIGHT"], {10: 0, 11: 0, 12: 0, 13: 0, 30: 1, 31: 1})
         self.assertEqual(lines["LEFT"], {10: 0, 11: 0, 12: 0, 28: 1, 29: 1})
+        self.assertEqual(parsed.positions["RIGHT"], {10: 1, 11: 3, 12: 4, 13: 5, 30: 6, 31: 7})
+        self.assertEqual(parsed.positions["LEFT"], {10: 1, 11: 2, 12: 5, 28: 6, 29: 7})
 
     def test_post_submits_one_comment_review_and_verifies_it(self):
         gh = FakeGh()
@@ -152,11 +162,36 @@ class PostReviewTest(unittest.TestCase):
         self.assertIn("existing review comment", stderr)
         self.assertIn("literal \\n", stderr)
 
+    def test_warns_on_existing_comment_with_legacy_position(self):
+        gh = FakeGh(existing=[{"path": "src/a.cc", "position": 4}])
+        code, _, stderr = self.run_main(self.review({"path": "src/a.cc", "line": 12, "body": "x"}), gh)
+        self.assertEqual(code, post_review.EXIT_OK)
+        self.assertIn("existing review comment", stderr)
+
     def test_read_back_mismatch_fails(self):
         gh = FakeGh(posted=[{"path": "src/a.cc", "line": 13, "side": "RIGHT"}])
         code, _, stderr = self.run_main(self.review({"path": "src/a.cc", "line": 12, "body": "x"}), gh, "--post")
         self.assertEqual(code, post_review.EXIT_ERROR)
-        self.assertIn("does not match the request", stderr)
+        self.assertIn("different anchor", stderr)
+
+    def test_legacy_read_back_verifies_diff_position_and_warns_for_range(self):
+        gh = FakeGh(
+            posted=[
+                {"path": "src/a.cc", "position": 2},
+                {"path": "src/a.cc", "position": 7},
+            ]
+        )
+        review = self.review(
+            {"path": "src/a.cc", "line": 11, "side": "LEFT", "body": "single line"},
+            {"path": "src/a.cc", "start_line": 30, "line": 31, "body": "range"},
+        )
+
+        code, stdout, stderr = self.run_main(review, gh, "--post")
+
+        self.assertEqual(code, post_review.EXIT_OK)
+        self.assertIn("Posted and read back 2 comments", stdout)
+        self.assertIn("diff position 2 without line/side metadata", stderr)
+        self.assertIn("range endpoints", stderr)
 
     def test_body_file_is_relative_to_input(self):
         (self.dir / "finding.md").write_text("line one\n\n`code`\n", encoding="utf-8")

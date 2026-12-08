@@ -30,7 +30,6 @@ import json
 import re
 import subprocess
 import sys
-from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,15 +99,17 @@ class Review:
 
 @dataclass
 class DiffLines:
-    """Commentable lines of one file's patch on each side, mapped to the index of the containing hunk."""
+    """Commentable lines mapped to the containing hunk and diff position."""
 
     lines: dict[str, dict[int, int]] = field(default_factory=lambda: {side: {} for side in SIDES})
+    positions: dict[str, dict[int, int]] = field(default_factory=lambda: {side: {} for side in SIDES})
 
 
 def parse_patch(patch: str) -> DiffLines:
     diff_lines = DiffLines()
     left = right = 0
     hunk = -1
+    position = 0
     for text in patch.splitlines():
         header = _HUNK_HEADER.match(text)
         if header:
@@ -117,15 +118,20 @@ def parse_patch(patch: str) -> DiffLines:
             continue
         if hunk < 0 or text.startswith("\\"):
             continue
+        position += 1
         if text.startswith("-"):
             diff_lines.lines["LEFT"][left] = hunk
+            diff_lines.positions["LEFT"][left] = position
             left += 1
         elif text.startswith("+"):
             diff_lines.lines["RIGHT"][right] = hunk
+            diff_lines.positions["RIGHT"][right] = position
             right += 1
         else:
             diff_lines.lines["LEFT"][left] = hunk
             diff_lines.lines["RIGHT"][right] = hunk
+            diff_lines.positions["LEFT"][left] = position
+            diff_lines.positions["RIGHT"][right] = position
             left += 1
             right += 1
     return diff_lines
@@ -223,8 +229,8 @@ class GitHub:
         return self._runner(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], None).strip()
 
 
-def validate(review: Review, github: GitHub, repo: str) -> tuple[str, list[str]]:
-    """Return the full head SHA and any warnings. Raise ReviewError if the review cannot be posted as written."""
+def validate(review: Review, github: GitHub, repo: str) -> tuple[str, list[str], dict[str, DiffLines]]:
+    """Return the head SHA, warnings, and parsed diffs; raise if the review cannot be posted as written."""
     pr_endpoint = f"repos/{repo}/pulls/{review.pr}"
     head = github.get(pr_endpoint)["head"]["sha"]
     if not head.lower().startswith(review.commit):
@@ -254,18 +260,21 @@ def validate(review: Review, github: GitHub, repo: str) -> tuple[str, list[str]]
         raise ReviewError("invalid comment anchors:\n  " + "\n  ".join(errors))
 
     warnings = []
-    existing = {
-        (item["path"], item.get("line"), item.get("side"))
-        for item in github.get_all(f"{pr_endpoint}/comments")
-        if item.get("line") is not None
-    }
+    existing = github.get_all(f"{pr_endpoint}/comments")
     for comment in review.comments:
-        if (comment.path, comment.line, comment.side) in existing:
+        position = diffs[comment.path].positions[comment.side][comment.line]
+        if any(
+            item.get("path") == comment.path
+            and (
+                (item.get("line"), item.get("side")) == (comment.line, comment.side) or item.get("position") == position
+            )
+            for item in existing
+        ):
             warnings.append(f"{comment.location()}: an existing review comment is on this line; check for duplicates")
     for name, text in [("review body", review.body)] + [(c.location(), c.body) for c in review.comments]:
         if "\\n" in text and "\n" not in text:
             warnings.append(f"{name}: contains a literal \\n but no line breaks; check the escaping")
-    return head, warnings
+    return head, warnings, diffs
 
 
 def build_payload(review: Review, head: str, event: str) -> dict:
@@ -284,22 +293,50 @@ def preview(review: Review, repo: str, head: str, event: str) -> str:
     return "\n".join(lines)
 
 
-def post(review: Review, github: GitHub, repo: str, head: str, event: str) -> str:
-    """Post the review, verify the posted comment anchors, and return the review URL."""
+def post(
+    review: Review, github: GitHub, repo: str, head: str, event: str, diffs: dict[str, DiffLines]
+) -> tuple[str, list[str]]:
+    """Post the review, verify returned anchors, and return the review URL and verification warnings."""
     pr_endpoint = f"repos/{repo}/pulls/{review.pr}"
     response = github.post(f"{pr_endpoint}/reviews", build_payload(review, head, event))
     review_ref = response.get("html_url") or str(response["id"])
     posted = github.get_all(f"{pr_endpoint}/reviews/{response['id']}/comments")
 
-    expected = Counter((c.path, c.line, c.side) for c in review.comments)
-    actual = Counter((item["path"], item.get("line"), item.get("side")) for item in posted)
-    if expected != actual:
-        missing = sorted(str(key) for key in (expected - actual).elements())
-        unexpected = sorted(str(key) for key in (actual - expected).elements())
+    if len(posted) != len(review.comments):
         raise ReviewError(
-            f"posted review {review_ref} does not match the request; missing: {missing}, unexpected: {unexpected}"
+            f"review {review_ref} was posted, but read-back returned {len(posted)} of {len(review.comments)} comments"
         )
-    return review_ref
+
+    warnings = []
+    for comment, item in zip(review.comments, posted, strict=True):
+        if item.get("path") != comment.path:
+            raise ReviewError(f"review {review_ref} was posted, but a comment has an unexpected path")
+        if item.get("line") is not None and item.get("side") is not None:
+            if (item["line"], item["side"]) != (comment.line, comment.side):
+                raise ReviewError(f"review {review_ref} was posted, but {comment.location()} has a different anchor")
+            if comment.start_line is not None and (item.get("start_line"), item.get("start_side")) != (
+                comment.start_line,
+                comment.side,
+            ):
+                raise ReviewError(f"review {review_ref} was posted, but {comment.location()} has a different range")
+            continue
+
+        position = item.get("position")
+        expected_position = diffs[comment.path].positions[comment.side].get(comment.line)
+        if position is None or position != expected_position:
+            raise ReviewError(
+                f"review {review_ref} was posted, but read-back could not confirm {comment.location()} "
+                f"(expected diff position {expected_position}, got {position})"
+            )
+        warnings.append(
+            f"{comment.location()}: GitHub returned diff position {position} without line/side metadata; "
+            "the position matches, but the side could not be independently verified"
+        )
+        if comment.start_line is not None:
+            warnings.append(
+                f"{comment.location()}: GitHub did not return range endpoints; verify the multi-line placement manually"
+            )
+    return review_ref, warnings
 
 
 def main(argv: Sequence[str] | None = None, runner: GhRunner = run_gh) -> int:
@@ -318,19 +355,21 @@ def main(argv: Sequence[str] | None = None, runner: GhRunner = run_gh) -> int:
     github = GitHub(runner)
     try:
         repo = review.repo or github.current_repo()
-        head, warnings = validate(review, github, repo)
+        head, warnings, diffs = validate(review, github, repo)
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
         print(preview(review, repo, head, args.event))
         if not args.post:
             print("\nDry run only. Rerun with --post to submit this review.")
             return EXIT_OK
-        review_ref = post(review, github, repo, head, args.event)
+        review_ref, verification_warnings = post(review, github, repo, head, args.event, diffs)
     except ReviewError as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_ERROR
 
-    print(f"\nPosted and verified {len(review.comments)} comments: {review_ref}")
+    for warning in verification_warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    print(f"\nPosted and read back {len(review.comments)} comments: {review_ref}")
     return EXIT_OK
 
 
