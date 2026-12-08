@@ -2,11 +2,13 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gsl/util>
@@ -1788,6 +1790,7 @@ void WebGpuContext::ReleaseGraphResources(std::vector<webgpu::CapturedCommand>& 
 std::mutex WebGpuContextFactory::mutex_;
 std::once_flag WebGpuContextFactory::init_default_flag_;
 bool WebGpuContextFactory::uses_bundled_dawn_procs_ = false;
+bool WebGpuContextFactory::cleanup_pending_ = false;
 
 std::unordered_map<int32_t, WebGpuContextFactory::WebGpuContextInfo>* WebGpuContextFactory::contexts_ = nullptr;
 WebGpuInstanceWrapper* WebGpuContextFactory::default_instance_ = nullptr;
@@ -1927,30 +1930,75 @@ void WebGpuContextFactory::RetainContext(int context_id) {
   ++it->second.ref_count;
 }
 
-void WebGpuContextFactory::ReleaseContext(int context_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
+void WebGpuContextFactory::ReleaseContext(int context_id) noexcept {
+  bool any_context_exists = false;
+  bool is_active = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
 
-  ORT_ENFORCE(contexts_ != nullptr, "WebGPU contexts have not been initialized or have been cleaned up.");
-  auto it = contexts_->find(context_id);
-  ORT_ENFORCE(it != contexts_->end(), "WebGPU EP context ID ", context_id, " is not found.");
+    if (contexts_ != nullptr) {
+      any_context_exists = true;
+      if (auto it = contexts_->find(context_id); it != contexts_->end()) {
+        is_active = true;
+        if (--it->second.ref_count == 0) {
+          if (cleanup_pending_) {
+            contexts_->erase(it);
+            if (contexts_->empty()) {
+              DestroyGlobalsLocked();
+            }
+          } else if (!it->second.context->preserve_device_) {
+            contexts_->erase(it);
+          }
+        }
+      }
+    }
+  }
 
-  if (--it->second.ref_count == 0 && !it->second.context->preserve_device_) {
-    contexts_->erase(it);
+  if (!is_active) {
+    // Cleanup() keeps referenced contexts, so this is a release without a matching create or retain. Tolerate it,
+    // because it runs from destructors and other release paths.
+    LogDefaultNoThrow<::onnxruntime::logging::Severity::kERROR>(
+        "Unbalanced release of WebGPU EP context ID ", context_id,
+        any_context_exists ? ", which is not active." : ". No WebGPU EP context exists.");
+    assert(false && "Unbalanced WebGpuContextFactory::ReleaseContext()");
   }
 }
 
-void WebGpuContextFactory::Cleanup() {
+bool WebGpuContextFactory::Cleanup(std::string* referenced_contexts) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   if (contexts_ != nullptr) {
-    delete contexts_;
-    contexts_ = nullptr;
+    std::erase_if(*contexts_, [](const auto& entry) { return entry.second.ref_count == 0; });
+    if (!contexts_->empty()) {
+      cleanup_pending_ = true;
+      if (referenced_contexts != nullptr) {
+        referenced_contexts->clear();
+        for (const auto& [id, info] : *contexts_) {
+          *referenced_contexts += MakeString(referenced_contexts->empty() ? "" : ", ", "context ID ", id, " (",
+                                             info.ref_count, info.ref_count == 1 ? " reference)" : " references)");
+        }
+      }
+      return false;
+    }
   }
 
-  if (default_instance_ != nullptr) {
-    delete default_instance_;
-    default_instance_ = nullptr;
-  }
+  DestroyGlobalsLocked();
+  return true;
+}
+
+bool WebGpuContextFactory::CancelPendingCleanup() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return std::exchange(cleanup_pending_, false);
+}
+
+void WebGpuContextFactory::DestroyGlobalsLocked() {
+  delete contexts_;
+  contexts_ = nullptr;
+
+  delete default_instance_;
+  default_instance_ = nullptr;
+
+  cleanup_pending_ = false;
 }
 
 WebGpuContext& WebGpuContextFactory::DefaultContext() {
@@ -1958,8 +2006,12 @@ WebGpuContext& WebGpuContextFactory::DefaultContext() {
   return CreateContextImpl(config, true);
 }
 
-void CleanupWebGpuContexts() {
-  WebGpuContextFactory::Cleanup();
+bool CleanupWebGpuContexts() {
+  return WebGpuContextFactory::Cleanup();
+}
+
+void CancelPendingWebGpuContextsCleanup() {
+  WebGpuContextFactory::CancelPendingCleanup();
 }
 
 WGPUDevice GetDevice(int context_id) {

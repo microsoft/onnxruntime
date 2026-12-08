@@ -606,7 +606,7 @@ std::shared_ptr<KernelRegistry> GetKernelRegistry(bool enable_graph_capture, boo
   //   use.
   //
   // - When building as a shared library, use global variables. The cleanup will be performed
-  //   when `ReleaseEpFactory` is called.
+  //   when the last EP factory is destroyed.
   //
   // Graph capture mode needs a separate kernel registry because contrib kernel registration
   // differs based on enable_graph_capture, and enable_int64 is always true when
@@ -902,7 +902,39 @@ std::optional<bool> WebGpuExecutionProvider::ShouldConvertDataLayoutForOp(std::s
   return std::nullopt;
 }
 
+namespace {
+using ::onnxruntime::logging::Severity;
+}  // namespace
+
+const WebGpuExecutionProvider::ReleaseLoggerType* WebGpuExecutionProvider::ReleaseLogger() const {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  // The plugin build does not set the IExecutionProvider logger.
+  return ep_logger_.get();
+#else
+  return GetLogger();
+#endif
+}
+
 WebGpuExecutionProvider::~WebGpuExecutionProvider() {
+  // A destructor must not throw, and the context reference taken by the constructor must always be released.
+  ORT_TRY {
+    ReleaseResources();
+  }
+  ORT_CATCH(const std::exception& ex) {
+    ORT_HANDLE_EXCEPTION([&]() {
+      webgpu::LogNoThrow<Severity::kERROR>(ReleaseLogger(), "Failed to release resources of WebGPU EP context ID ",
+                                           context_id_, ": ", ex.what());
+    });
+  }
+  ORT_CATCH(...) {
+    webgpu::LogNoThrow<Severity::kERROR>(ReleaseLogger(), "Failed to release resources of WebGPU EP context ID ",
+                                         context_id_, " with an unknown exception.");
+  }
+
+  WebGpuContextFactory::ReleaseContext(context_id_);
+}
+
+void WebGpuExecutionProvider::ReleaseResources() {
   // Release all captured graphs (both fully captured and partially captured) and their associated resources.
   // Use captured_graphs_ keys to also cover partially captured graphs that have GPU command handles
   // but never completed capture (i.e., CaptureBegin was called but CaptureEnd was not).
@@ -914,7 +946,8 @@ WebGpuExecutionProvider::~WebGpuExecutionProvider() {
   for (int id : graph_ids) {
     auto status = ReleaseCapturedGraph(id);
     if (!status.IsOK()) {
-      LOGS(*GetLogger(), WARNING) << "Failed to release captured graph " << id << ": " << status.ErrorMessage();
+      webgpu::LogNoThrow<Severity::kWARNING>(ReleaseLogger(), "Failed to release captured graph ", id, ": ",
+                                             status.ErrorMessage());
     }
   }
   // Release any per-graph buffer managers for graphs that had buffer managers created
@@ -940,8 +973,6 @@ WebGpuExecutionProvider::~WebGpuExecutionProvider() {
 #if defined(ENABLE_PIX_FOR_WEBGPU_EP)
   pix_frame_generator_.reset();
 #endif
-
-  WebGpuContextFactory::ReleaseContext(context_id_);
 }
 
 std::unique_ptr<profiling::EpProfiler> WebGpuExecutionProvider::GetProfiler() {

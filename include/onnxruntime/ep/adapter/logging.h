@@ -7,6 +7,8 @@
 #error "This header should not be included directly. Include ep/adapters.h instead."
 #endif
 
+#include <atomic>
+
 #include "core/common/logging/logging.h"
 #include "core/common/path_string.h"
 
@@ -15,10 +17,12 @@ namespace ep {
 namespace adapter {
 
 struct Logger {
-  Logger(const OrtLogger* logger) : logger_(logger) {}
+  // A null `logger` creates a logger that discards all messages.
+  Logger(const OrtLogger* logger)
+      : logger_{logger != nullptr ? Ort::Logger{logger} : Ort::Logger{nullptr}}, enabled_{logger != nullptr} {}
 
   bool OutputIsEnabled(logging::Severity severity, logging::DataType /* data_type */) const noexcept {
-    return ((OrtLoggingLevel)severity >= logger_.GetLoggingSeverityLevel());
+    return enabled_ && ((OrtLoggingLevel)severity >= logger_.GetLoggingSeverityLevel());
   }
 
   void Log(logging::Severity severity,
@@ -26,6 +30,10 @@ struct Logger {
            int line_number,
            const char* func_name,
            const char* message) const noexcept {
+    if (!enabled_) {
+      return;
+    }
+
     auto path_string = onnxruntime::ToPathString(file_path);
     logger_.LogMessage((OrtLoggingLevel)severity,
                        path_string.c_str(),
@@ -36,22 +44,31 @@ struct Logger {
 
  private:
   Ort::Logger logger_;
+  bool enabled_;
 };
 
 class LoggingManager final {
  public:
-  static bool HasDefaultLogger() { return nullptr != instance_; }
-  static const Logger& DefaultLogger() { return *instance_; }
+  static bool HasDefaultLogger() { return nullptr != instance_.load(std::memory_order_acquire); }
+  static const Logger& DefaultLogger() { return *instance_.load(std::memory_order_acquire); }
+
+  // Sets the default logger. A previous default logger is not destroyed, because other threads may still be using it.
   static void CreateDefaultLogger(const OrtLogger* logger) {
-    instance_ = new Logger(logger);
+    instance_.store(new Logger(logger), std::memory_order_release);
   }
+
+  // Sets the default logger to `logger`, which the caller owns and must keep alive while other threads may use it.
+  static void SetDefaultLogger(const Logger* logger) noexcept {
+    instance_.store(logger, std::memory_order_release);
+  }
+
+  // Destroys the default logger. The caller must ensure that no other thread is using it.
   static void DestroyDefaultLogger() {
-    delete instance_;
-    instance_ = nullptr;
+    delete instance_.exchange(nullptr, std::memory_order_acq_rel);
   }
 
  private:
-  inline static Logger* instance_ = nullptr;
+  inline static std::atomic<const Logger*> instance_{nullptr};
 };
 
 namespace detail {

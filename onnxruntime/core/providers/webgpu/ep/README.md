@@ -22,6 +22,31 @@ To ensure both static library and dynamic library builds work, we need to make a
 
   - use a bridge to connect EP ABI and the internal classes
 
+### Library lifetime
+
+The library creates an `OrtEpFactory` (`Factory` in `factory.h`) for each registration, e.g. when an application
+registers it under two names, or when ORT 1.32 and earlier load it only to reject a duplicate registration name. All
+factories share process-wide state: the default logger, the cached kernel registries and the WebGPU contexts.
+
+- A factory is reference counted. ORT holds one reference until `ReleaseEpFactory`, and each EP and allocator that the
+  factory created holds one, because ORT releases them through the factory.
+- Each registration creates a logger that forwards to the default logger of the environment that registered the
+  library. The default logger of the library is the logger of the newest registration that ORT has not released. While
+  there is none, it discards messages, because the environments may be destroyed. ORT 1.30 and earlier never release
+  the factory that they create for a duplicate registration name, so it stops counting when ORT releases the
+  registration that it duplicates.
+- The process-wide state is torn down when the last factory is destroyed, which is when every registration was
+  released and every EP and allocator is gone. This also destroys the loggers of the registrations, which other threads
+  may use until then. If a WebGPU context is still referenced, which is a leak, the state is kept, an error is logged,
+  and the context is destroyed when its last reference is released.
+- If ORT releases a factory whose EPs or allocators are still alive, i.e. the host unregistered the library before
+  releasing a session, which the C API does not allow, or destroyed the environment first, the factory pins the library
+  until the process exits, so that ORT's later releases don't call into an unloaded library, and logs an error.
+- Nothing is torn down during process exit. A factory that ORT releases then still pins the library if needed, except
+  on Windows, which does not unload libraries during process exit.
+- Protobuf can't be reinitialized, so it is shut down only when the Windows DLL is unloaded (`DllMain`). On other
+  platforms, like `libonnxruntime.so`, the library never shuts it down.
+
 ### Runtime compatibility
 
 The plugin supports ORT 1.24.4 and later. Both execution modes use Session-owned recordings.
@@ -365,8 +390,6 @@ empty. A valid replay before and after the rejected run verifies recovery.
 ### Missing parts
 
 This section describes what is missing.
-
-- need a way to do WebGPU cleanup (`OrtEnv::~OrtEnv()` currently calls `webgpu::CleanupWebGpuContexts()` in static lib build)
 
 - need a way to setup "default configurations" for WebGPU. (currently missing for both static lib and shared lib)
   - we want something like `SetCurrentGpuDeviceId` in ORT C-API, which set a global state and is directly available to user.

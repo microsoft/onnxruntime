@@ -9,6 +9,16 @@
 #include "core/session/plugin_ep/ep_library_plugin_utils.h"
 
 namespace onnxruntime {
+EpLibraryPlugin::~EpLibraryPlugin() {
+  // Owners normally unload explicitly. Also unload a library that is discarded while loaded, e.g. when its
+  // registration fails, so that its factories are released and its library reference is not leaked.
+  auto status = EpLibraryPlugin::Unload();
+  if (!status.IsOK() && logging::LoggingManager::HasDefaultLogger()) {
+    LOGS_DEFAULT(ERROR) << "Failed to unload execution provider library '" << registration_name_ << "' from "
+                        << library_path_ << " with error: " << status.ErrorMessage();
+  }
+}
+
 Status EpLibraryPlugin::Load() {
   auto status = Status::OK();
 

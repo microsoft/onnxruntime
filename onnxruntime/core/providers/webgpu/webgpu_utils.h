@@ -5,12 +5,14 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "core/common/common.h"
+#include "core/common/logging/logging.h"
 #include "core/framework/tensor.h"
 #include "core/framework/tensor_shape.h"
 #include "core/providers/webgpu/webgpu_external_header.h"
@@ -20,6 +22,42 @@ namespace onnxruntime {
 namespace webgpu {
 
 class ShaderVariableHelper;
+
+// Logs a message from a path that must not throw, such as a destructor. Uses `logger` if it is not null and the default
+// logger otherwise, and drops the message if there is no default logger.
+template <::onnxruntime::logging::Severity kSeverity, typename LoggerT, typename... Args>
+void LogNoThrow(const LoggerT* logger, const Args&... args) noexcept {
+  using ::onnxruntime::logging::Severity;
+  static_assert(kSeverity == Severity::kVERBOSE || kSeverity == Severity::kINFO || kSeverity == Severity::kWARNING ||
+                kSeverity == Severity::kERROR);
+  ORT_TRY {
+    const std::string message = MakeString(args...);
+    const auto log = [&message](const auto& target) {
+      if constexpr (kSeverity == Severity::kERROR) {
+        LOGS(target, ERROR) << message;
+      } else if constexpr (kSeverity == Severity::kWARNING) {
+        LOGS(target, WARNING) << message;
+      } else if constexpr (kSeverity == Severity::kINFO) {
+        LOGS(target, INFO) << message;
+      } else {
+        LOGS(target, VERBOSE) << message;
+      }
+    };
+
+    if (logger != nullptr) {
+      log(*logger);
+    } else if (logging::LoggingManager::HasDefaultLogger()) {
+      log(logging::LoggingManager::DefaultLogger());
+    }
+  }
+  ORT_CATCH(...) {
+  }
+}
+
+template <::onnxruntime::logging::Severity kSeverity, typename... Args>
+void LogDefaultNoThrow(const Args&... args) noexcept {
+  LogNoThrow<kSeverity>(static_cast<const logging::Logger*>(nullptr), args...);
+}
 
 template <typename T>
 inline T CeilDiv(T numerator, T denominator) {

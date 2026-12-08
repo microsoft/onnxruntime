@@ -1,10 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
+
+#if defined(_WIN32) && !defined(ORT_PLUGIN_EP_STATICALLY_LINKED)
+#include <Windows.h>
+#endif
 
 #include "ep/api.h"
 
@@ -32,14 +36,7 @@
 #define EXPORT_SYMBOL
 #endif
 
-namespace onnxruntime {
-namespace webgpu {
-void CleanupWebGpuContexts();
-void CleanupKernelRegistries();
-}  // namespace webgpu
-}  // namespace onnxruntime
-
-#if !defined(ORT_PLUGIN_EP_STATICALLY_LINKED)
+#if defined(_WIN32) && !defined(ORT_PLUGIN_EP_STATICALLY_LINKED)
 namespace google {
 namespace protobuf {
 void ShutdownProtobufLibrary();
@@ -57,7 +54,7 @@ extern "C" {
 // Public symbols
 //
 EXPORT_SYMBOL OrtStatus* ORT_PLUGIN_EP_ENTRY_POINT(CreateEpFactories)(
-    const char* /*registration_name*/, const OrtApiBase* ort_api_base,
+    const char* registration_name, const OrtApiBase* ort_api_base,
     const OrtLogger* default_logger,
     OrtEpFactory** factories, size_t max_factories, size_t* num_factories) noexcept {
   {
@@ -110,55 +107,65 @@ EXPORT_SYMBOL OrtStatus* ORT_PLUGIN_EP_ENTRY_POINT(CreateEpFactories)(
   factory_config.allow_software_adapter =
       onnxruntime::detail::GetEnvironmentVar(kAllowSoftwareAdapterEnvironmentVariable) == "1";
 
-  // Initialize the global default logger
-  ::onnxruntime::ep::adapter::LoggingManager::CreateDefaultLogger(default_logger);
+  const bool use_serialized_execution_mode = onnxruntime::webgpu::ep::UseSerializedExecutionMode();
 
-  if (onnxruntime::webgpu::ep::UseSerializedExecutionMode()) {
-    LOGS_DEFAULT(INFO) << "WebGPU EP uses serialized compatibility mode. Serialize all WebGPU operations on the same device. "
-                          "Upgrade to the latest ONNX Runtime for concurrent Session execution.";
+  // The last step that can fail. Also sets up the process-wide state, including the default logger.
+  auto* factory = onnxruntime::webgpu::ep::Factory::Create(factory_config, registration_name, default_logger);
+
+  // Logging must not fail the call once the factory exists.
+  ORT_TRY {
+    if (use_serialized_execution_mode) {
+      LOGS_DEFAULT(INFO) << "WebGPU EP uses serialized compatibility mode. Serialize all WebGPU operations on the same device. "
+                            "Upgrade to the latest ONNX Runtime for concurrent Session execution.";
+    }
+
+    if (factory_config.allow_software_adapter) {
+      LOGS_DEFAULT(WARNING) << kAllowSoftwareAdapterEnvironmentVariable
+                            << "=1: WebGPU EP may use a CPU hardware device to make the WebGPU EP selectable as an ORT "
+                               "EP device when no GPU hardware device is available.";
+    }
+  }
+  ORT_CATCH(...) {
   }
 
-  if (factory_config.allow_software_adapter) {
-    LOGS_DEFAULT(WARNING) << kAllowSoftwareAdapterEnvironmentVariable
-                          << "=1: WebGPU EP may use a CPU hardware device to make the WebGPU EP selectable as an ORT "
-                             "EP device when no GPU hardware device is available.";
-  }
-
-  // Factory could use registration_name or define its own EP name.
-  std::unique_ptr<OrtEpFactory> factory =
-      std::make_unique<onnxruntime::webgpu::ep::Factory>(factory_config);
-
-  factories[0] = factory.release();
+  factories[0] = factory;
   *num_factories = 1;
-
   return nullptr;
 
   EXCEPTION_TO_RETURNED_STATUS_END
 }
 
 EXPORT_SYMBOL OrtStatus* ORT_PLUGIN_EP_ENTRY_POINT(ReleaseEpFactory)(OrtEpFactory* factory) noexcept {
-  EXCEPTION_TO_RETURNED_STATUS_BEGIN
-  // STEP.1 - Release the factory
-  delete static_cast<onnxruntime::webgpu::ep::Factory*>(factory);
-
-  // STEP.2 - Clean up cached kernel registries
-  onnxruntime::webgpu::CleanupKernelRegistries();
-
-  // STEP.3 - Clean up WebGPU contexts
-  onnxruntime::webgpu::CleanupWebGpuContexts();
-
-  // STEP.4 - Destroy the global default logger wrapper
-  ::onnxruntime::ep::adapter::LoggingManager::DestroyDefaultLogger();
-
-#if !defined(ORT_PLUGIN_EP_STATICALLY_LINKED)
-  // STEP.5 - Shutdown protobuf library.
-  // Only do this when this EP owns the process-global state, i.e. when it is built as a separate library.
-  // When statically linked into the host binary, protobuf is shared with the host, which owns its lifetime.
-  google::protobuf::ShutdownProtobufLibrary();
-#endif
+  if (factory != nullptr) {
+    // The process-wide state is torn down when the last factory is destroyed.
+    onnxruntime::webgpu::ep::Factory::ReleaseOrtReference(static_cast<onnxruntime::webgpu::ep::Factory*>(factory));
+  }
 
   return nullptr;
-  EXCEPTION_TO_RETURNED_STATUS_END
 }
+
+#if defined(_WIN32) && !defined(ORT_PLUGIN_EP_STATICALLY_LINKED)
+// Protobuf can't be reinitialized after it is shut down, so it is shut down when the library is unloaded rather than
+// when its last factory is released: the library stays loaded while another module holds a reference to it, and a
+// later registration would then use protobuf after shutdown. Like onnxruntime.dll, it is not shut down at process
+// termination unless ONNXRUNTIME_ENABLE_MEMLEAK_CHECK is defined, which the build enables by default on Windows.
+//
+// On other platforms the library does not shut protobuf down, like libonnxruntime.so. A library can stay loaded after
+// it is closed there, e.g. macOS does not unload a library that contains Objective-C code.
+BOOL APIENTRY DllMain(HMODULE /*module*/, DWORD reason, LPVOID reserved) {
+  // `reserved` is null when the library is unloaded dynamically and non-null at process termination.
+  const bool process_terminating = reserved != nullptr;
+#if defined(ONNXRUNTIME_ENABLE_MEMLEAK_CHECK)
+  constexpr bool shutdown_at_termination = true;
+#else
+  constexpr bool shutdown_at_termination = false;
+#endif
+  if (reason == DLL_PROCESS_DETACH && (!process_terminating || shutdown_at_termination)) {
+    google::protobuf::ShutdownProtobufLibrary();
+  }
+
+  return TRUE;
+}
+#endif
 
 }  // extern "C"

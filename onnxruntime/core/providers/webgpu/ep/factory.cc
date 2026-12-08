@@ -10,8 +10,24 @@
 #include "core/graph/constants.h"
 
 #include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdio>
 #include <functional>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
 
+#if defined(_WIN32)
+#include <Windows.h>
+#elif !defined(ORT_PLUGIN_EP_STATICALLY_LINKED)
+#include <dlfcn.h>
+#endif
+
+#include "core/common/inlined_containers.h"
 #include "core/framework/execution_provider.h"
 #include "core/framework/config_options.h"
 #include "core/providers/webgpu/webgpu_provider_factory_creator.h"
@@ -24,14 +40,360 @@
 
 namespace onnxruntime {
 namespace webgpu {
+void CleanupKernelRegistries();
+
 namespace ep {
 
 using onnxruntime::ep::Api;
 
+namespace {
+
+using AdapterLogger = ::onnxruntime::ep::adapter::Logger;
+using AdapterLoggingManager = ::onnxruntime::ep::adapter::LoggingManager;
+using ::onnxruntime::logging::Severity;
+
+// A factory that ORT created for a registration of the library.
+struct Registration {
+  // Identifies the factory while ORT holds its reference. Not dereferenced.
+  const Factory* factory;
+  std::string name;
+  const OrtLogger* ort_logger;
+  // Forwards to `ort_logger`. Kept until the process-wide state is torn down, because other threads may still be using
+  // it after it stops being the default logger.
+  std::unique_ptr<AdapterLogger> logger;
+  // ORT has not released the factory.
+  bool held_by_ort;
+  // The default logger may forward to `ort_logger`.
+  bool active;
+};
+
+// The process-wide state that all factories share. See the Factory class comment.
+struct ProcessState {
+  std::mutex mutex;
+  // In the order in which ORT created the factories.
+  InlinedVector<Registration> registrations;
+  // Live factories, including those that ORT released but that EPs or allocators still reference.
+  size_t num_factories = 0;
+  // The default logger while no registration is active.
+  const AdapterLogger discarding_logger{nullptr};
+};
+
+ProcessState& GetProcessState() {
+  // Never destroyed, so it stays usable if a factory is released during process exit after static destruction.
+  alignas(ProcessState) static std::byte storage[sizeof(ProcessState)];
+  static ProcessState* const state = new (storage) ProcessState();
+  return *state;
+}
+
+size_t CountActiveRegistrationsLocked(const ProcessState& state) noexcept {
+  return static_cast<size_t>(std::count_if(state.registrations.begin(), state.registrations.end(),
+                                           [](const Registration& registration) { return registration.active; }));
+}
+
+// Makes the logger of the newest active registration the default logger, or discards messages if there is none.
+void UpdateDefaultLoggerLocked(ProcessState& state) noexcept {
+  const auto newest_active =
+      std::find_if(state.registrations.rbegin(), state.registrations.rend(),
+                   [](const Registration& registration) { return registration.active; });
+  AdapterLoggingManager::SetDefaultLogger(newest_active != state.registrations.rend() ? newest_active->logger.get()
+                                                                                      : &state.discarding_logger);
+}
+
+// Records that ORT released `factory`. Returns false if ORT does not hold it.
+bool ReleaseRegistrationLocked(ProcessState& state, const Factory* factory) noexcept {
+  const auto released = std::find_if(state.registrations.begin(), state.registrations.end(),
+                                     [factory](const Registration& registration) {
+                                       return registration.held_by_ort && registration.factory == factory;
+                                     });
+  if (released == state.registrations.end()) {
+    return false;
+  }
+
+  released->held_by_ort = false;
+  released->active = false;
+
+  // ORT 1.30 and earlier load the library to reject a duplicate registration name, and never release the factory that
+  // they create for it. That factory has the name and logger of the registration that it duplicates and is newer.
+  for (auto newer = std::next(released); newer != state.registrations.end(); ++newer) {
+    if (newer->active && newer->ort_logger == released->ort_logger && newer->name == released->name) {
+      newer->active = false;
+    }
+  }
+
+  return true;
+}
+
+std::atomic<bool> g_process_exiting{false};
+
+// Destroyed with the static objects of this library, i.e. when the library is unloaded or the process exits.
+struct ProcessExitMarker {
+  ~ProcessExitMarker() { g_process_exiting.store(true, std::memory_order_relaxed); }
+};
+
+void EnsureProcessExitMarker() {
+  // Constructed when the first factory is created, so it is destroyed before the static objects that existed by then.
+  // Static objects that are created later, e.g. lazily by Dawn, may be destroyed before it.
+  static ProcessExitMarker marker;
+}
+
+// Returns true once the process has started to exit. The static objects of this library, and on Windows the libraries
+// that the WebGPU contexts depend on, may already be uninitialized by then, so the process-wide state is not torn down.
+bool IsProcessExiting() {
+  if (g_process_exiting.load(std::memory_order_relaxed)) {
+    return true;
+  }
+
+#if defined(_WIN32)
+  using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)();
+  const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  const auto is_dll_shutdown_in_progress =
+      ntdll == nullptr
+          ? nullptr
+          : reinterpret_cast<RtlDllShutdownInProgressFn>(::GetProcAddress(ntdll, "RtlDllShutdownInProgress"));
+  return is_dll_shutdown_in_progress != nullptr && is_dll_shutdown_in_progress();
+#else
+  return false;
+#endif
+}
+
+#if !defined(ORT_PLUGIN_EP_STATICALLY_LINKED)
+#if defined(_WIN32)
+using PinError = DWORD;
+#else
+using PinError = const char*;
+#endif
+
+// Keeps this library loaded until the process exits. Returns false and sets `error` on failure.
+bool PinLibrary(PinError& error) noexcept {
+#if defined(_WIN32)
+  HMODULE module = nullptr;
+  if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&PinLibrary), &module) == FALSE) {
+    error = ::GetLastError();
+    return false;
+  }
+
+  return true;
+#else
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void*>(&PinLibrary), &info) == 0 || info.dli_fname == nullptr) {
+    error = "dladdr failed";
+    return false;
+  }
+
+  // The handle is never closed, which keeps the library loaded. RTLD_NODELETE only has an effect where the loader
+  // applies it to a library that is already loaded, e.g. glibc, but not macOS or Android.
+  if (dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) == nullptr) {
+    const char* const message = dlerror();
+    error = message != nullptr ? message : "dlopen failed";
+    return false;
+  }
+
+  return true;
+#endif
+}
+#endif
+
+// Tears down the process-wide state after the last factory, and with it every EP and allocator, was destroyed.
+// Returns false and the contexts that are still referenced if the state is kept.
+bool TearDownProcessState(ProcessState& state, std::string& referenced_contexts) {
+  if (!WebGpuContextFactory::Cleanup(&referenced_contexts)) {
+    // A remaining reference is a leak, because every EP and allocator is gone. Keep the state the contexts may use.
+    return false;
+  }
+
+  CleanupKernelRegistries();
+  // No other thread uses the loggers of the registrations anymore.
+  AdapterLoggingManager::SetDefaultLogger(&state.discarding_logger);
+  state.registrations.clear();
+  return true;
+}
+
+void OnFactoryDestroyed() noexcept {
+  if (IsProcessExiting()) {
+    return;
+  }
+
+  auto& state = GetProcessState();
+  std::unique_lock<std::mutex> lock{state.mutex};
+  if (state.num_factories == 0) {
+    lock.unlock();
+    LogDefaultNoThrow<Severity::kERROR>("A WebGPU EP factory was destroyed while no WebGPU EP factory is alive.");
+    assert(false && "Unbalanced WebGPU EP factory destruction");
+    return;
+  }
+
+  if (--state.num_factories != 0) {
+    return;
+  }
+
+  std::string referenced_contexts;
+  std::array<char, 256> exception_message{};
+  bool torn_down = false;
+  ORT_TRY {
+    torn_down = TearDownProcessState(state, referenced_contexts);
+  }
+  ORT_CATCH(const std::exception& ex) {
+    ORT_HANDLE_EXCEPTION([&]() { std::snprintf(exception_message.data(), exception_message.size(), "%s", ex.what()); });
+  }
+  ORT_CATCH(...) {
+    std::snprintf(exception_message.data(), exception_message.size(), "%s", "unknown exception");
+  }
+  lock.unlock();
+
+  if (torn_down) {
+    return;
+  }
+
+  if (exception_message[0] != '\0') {
+    LogDefaultNoThrow<Severity::kERROR>(
+        "Failed to tear down the WebGPU EP state after every WebGPU EP and allocator was released: ",
+        exception_message.data());
+  } else {
+    LogDefaultNoThrow<Severity::kERROR>(
+        "Kept the WebGPU EP state after every WebGPU EP and allocator was released, because WebGPU contexts are still "
+        "referenced: ",
+        referenced_contexts);
+  }
+
+  // The kept state may still log, and the environment that the default logger forwards to may be destroyed next.
+  lock.lock();
+  if (state.num_factories == 0) {
+    AdapterLoggingManager::SetDefaultLogger(&state.discarding_logger);
+  }
+}
+
+}  // namespace
+
+Factory* Factory::Create(Config config, const char* registration_name, const OrtLogger* default_logger) {
+  // Everything that can fail is done before the process-wide state is changed.
+  const auto destroy = [](Factory* factory) { delete factory; };
+  std::unique_ptr<Factory, decltype(destroy)> factory{new Factory(config, registration_name), destroy};
+  Registration registration{factory.get(), factory->registration_name_, default_logger,
+                            std::make_unique<AdapterLogger>(default_logger), true, true};
+
+  auto& state = GetProcessState();
+  bool reused_kept_contexts = false;
+  size_t num_active_registrations = 0;
+  size_t num_factories = 0;
+  {
+    std::lock_guard<std::mutex> lock{state.mutex};
+    EnsureProcessExitMarker();
+    state.registrations.reserve(state.registrations.size() + 1);
+    if (state.num_factories == 0) {
+      // The library is in use again, so contexts that a previous teardown kept are no longer pending destruction.
+      reused_kept_contexts = WebGpuContextFactory::CancelPendingCleanup();
+    }
+
+    state.registrations.push_back(std::move(registration));
+    ++state.num_factories;
+    UpdateDefaultLoggerLocked(state);
+    num_active_registrations = CountActiveRegistrationsLocked(state);
+    num_factories = state.num_factories;
+  }
+
+  LogDefaultNoThrow<Severity::kVERBOSE>(
+      "Registered the WebGPU EP library as '", factory->registration_name_,
+      "'. Active registrations: ", num_active_registrations, ", live factories: ", num_factories,
+      reused_kept_contexts ? ". Reusing WebGPU contexts that a previous teardown kept." : ".");
+  return factory.release();
+}
+
+void Factory::ReleaseOrtReference(Factory* factory) noexcept {
+  auto& state = GetProcessState();
+  if (IsProcessExiting()) {
+    // Tearing down the process-wide state is unsafe and unnecessary during process exit, so the factory is leaked.
+#if !defined(_WIN32) && !defined(ORT_PLUGIN_EP_STATICALLY_LINKED)
+    // ORT may unload the library before it releases the EPs and allocators that the factory created. Windows does not
+    // unload libraries during process exit.
+    if (factory->ref_count_.load(std::memory_order_acquire) != 1) {
+      PinError error{};
+      PinLibrary(error);
+    }
+#endif
+
+    // The environment that the registration's logger forwards to may be destroyed next. A thread that the process exit
+    // terminated may hold the mutex.
+    std::unique_lock<std::mutex> lock{state.mutex, std::try_to_lock};
+    if (lock.owns_lock()) {
+      ReleaseRegistrationLocked(state, factory);
+      UpdateDefaultLoggerLocked(state);
+    } else {
+      AdapterLoggingManager::SetDefaultLogger(&state.discarding_logger);
+    }
+
+    return;
+  }
+
+  bool held_by_ort = false;
+  size_t num_active_registrations = 0;
+  size_t num_factories = 0;
+  {
+    std::lock_guard<std::mutex> lock{state.mutex};
+    held_by_ort = ReleaseRegistrationLocked(state, factory);
+    num_active_registrations = CountActiveRegistrationsLocked(state);
+    num_factories = state.num_factories;
+  }
+
+  if (!held_by_ort) {
+    // The factory may be destroyed already, so it is not dereferenced.
+    LogDefaultNoThrow<Severity::kERROR>("ORT released WebGPU EP factory ", static_cast<const void*>(factory),
+                                        ", which it does not hold.");
+    assert(false && "Unbalanced WebGPU EP ReleaseEpFactory");
+    return;
+  }
+
+  // The logging below is done while the reference is held, so the process-wide state that it uses can't be torn down
+  // concurrently.
+  const uint32_t num_dependents = factory->ref_count_.load(std::memory_order_acquire) - 1;
+  if (num_dependents != 0) {
+    // E.g. the host unregistered the library or destroyed the environment before releasing a session. ORT unloads the
+    // library after this returns, but it later releases these EPs and allocators through the factory.
+    const auto log_error = [&](const auto&... details) {
+      LogDefaultNoThrow<Severity::kERROR>(
+          "WebGPU EP library registration '", factory->registration_name_, "' was released while ", num_dependents,
+          " WebGPU EPs or allocators that it created are still alive. ", details...,
+          "Release all sessions, allocators and tensors that use the WebGPU EP before unregistering its library or "
+          "releasing the environment.");
+    };
+#if defined(ORT_PLUGIN_EP_STATICALLY_LINKED)
+    log_error();
+#else
+    PinError pin_error{};
+    if (PinLibrary(pin_error)) {
+      log_error("The library stays loaded until the process exits. ");
+    } else {
+      log_error("Failed to keep the library loaded (error ", pin_error, "), so releasing them may crash. ");
+    }
+#endif
+  }
+
+  const size_t num_remaining_factories = num_dependents != 0 ? num_factories : num_factories - 1;
+  if (num_active_registrations == 0 && num_remaining_factories != 0) {
+    LogDefaultNoThrow<Severity::kWARNING>(
+        "No WebGPU EP library registration is left, but ", num_remaining_factories,
+        " WebGPU EP factories are still alive. WebGPU EP messages are discarded from now on, because the environment "
+        "that they would be logged to may be destroyed.");
+  } else {
+    LogDefaultNoThrow<Severity::kVERBOSE>("Released the WebGPU EP library registration '",
+                                          factory->registration_name_, "'. Active registrations: ",
+                                          num_active_registrations, ", live factories: ", num_remaining_factories,
+                                          ".");
+  }
+
+  // The default logger is updated afterwards, so that an error from tearing down the process-wide state is logged to the
+  // environment that releases the last registration.
+  factory->Release();
+
+  std::lock_guard<std::mutex> lock{state.mutex};
+  UpdateDefaultLoggerLocked(state);
+}
+
 // Constructor
-Factory::Factory(Config config)
+Factory::Factory(Config config, const char* registration_name)
     : OrtEpFactory{},
       config_{config},
+      registration_name_{registration_name != nullptr ? registration_name : ""},
       default_memory_info_{WEBGPU_BUFFER, OrtMemoryInfoDeviceType_GPU,
                            0,  // vendor id
                            0,  // device id
@@ -79,6 +441,19 @@ Factory::~Factory() {
   if (virtual_hw_device_ != nullptr) {
     Api().ep.ReleaseHardwareDevice(virtual_hw_device_);
     virtual_hw_device_ = nullptr;
+  }
+}
+
+void Factory::AddRef() noexcept {
+  ref_count_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Factory::Release() noexcept {
+  const uint32_t previous_ref_count = ref_count_.fetch_sub(1, std::memory_order_acq_rel);
+  assert(previous_ref_count != 0);
+  if (previous_ref_count == 1) {
+    delete this;
+    OnFactoryDestroyed();
   }
 }
 
@@ -240,16 +615,22 @@ OrtStatus* ORT_API_CALL Factory::CreateEpImpl(
           true),  // read-only initializers: separate allocator, same Session recording
   };
   *ep = new Ep(std::move(webgpu_ep), *factory, *logger, webgpu_ep_config);
+  factory->AddRef();
   return nullptr;
   EXCEPTION_TO_RETURNED_STATUS_END
 }
 
-void ORT_API_CALL Factory::ReleaseEpImpl(OrtEpFactory* /*this_ptr*/, OrtEp* ep) noexcept {
+void ORT_API_CALL Factory::ReleaseEpImpl(OrtEpFactory* this_ptr, OrtEp* ep) noexcept {
+  if (ep == nullptr) {
+    return;
+  }
+
   delete static_cast<Ep*>(ep);
+  static_cast<Factory*>(this_ptr)->Release();
 }
 
 OrtStatus* ORT_API_CALL Factory::CreateAllocatorImpl(
-    OrtEpFactory* /*this_ptr*/,
+    OrtEpFactory* this_ptr,
     const OrtMemoryInfo* memory_info,
     const OrtKeyValuePairs* /*allocator_options*/,
     OrtAllocator** allocator) noexcept {
@@ -292,16 +673,21 @@ OrtStatus* ORT_API_CALL Factory::CreateAllocatorImpl(
             std::function<CommandRecordingState&()>{},
             false);
       });
+  static_cast<Factory*>(this_ptr)->AddRef();
   return nullptr;
   EXCEPTION_TO_RETURNED_STATUS_END
 }
 
-void ORT_API_CALL Factory::ReleaseAllocatorImpl(OrtEpFactory* /*this_ptr*/, OrtAllocator* allocator) noexcept {
-  if (TryReleaseWebGpuSessionAllocator(allocator)) {
+void ORT_API_CALL Factory::ReleaseAllocatorImpl(OrtEpFactory* this_ptr, OrtAllocator* allocator) noexcept {
+  if (allocator == nullptr) {
     return;
   }
-  onnxruntime::ep::adapter::Allocator* ptr = static_cast<onnxruntime::ep::adapter::Allocator*>(allocator);
-  delete ptr;
+
+  if (!TryReleaseWebGpuSessionAllocator(allocator)) {
+    delete static_cast<onnxruntime::ep::adapter::Allocator*>(allocator);
+  }
+
+  static_cast<Factory*>(this_ptr)->Release();
 }
 
 OrtStatus* ORT_API_CALL Factory::CreateDataTransferImpl(

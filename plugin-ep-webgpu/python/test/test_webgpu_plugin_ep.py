@@ -10,6 +10,8 @@ Tests:
 2. EP registration with ONNX Runtime
 3. Device discovery
 4. Inference with a simple Mul model (requires WebGPU-capable hardware)
+5. Registering the EP library again after it was unregistered
+6. Using and releasing a session after its EP library was unregistered
 
 The inference test is skipped gracefully if no WebGPU device is available
 (e.g., on CPU-only build agents), unless ORT_WEBGPU_TEST_REQUIRE_EP_DEVICE is enabled.
@@ -119,6 +121,45 @@ def test_import_and_library_path():
     print(f"OK: EP names: {ep_names}")
 
 
+def get_webgpu_ep_device(ep_name: str):
+    """Return the first WebGPU EP device, or None if there is none and a device is not required."""
+    all_ep_devices = ort.get_ep_devices()
+
+    if VERBOSE:
+        print("\n--- ORT EP devices ---")
+        print_ep_devices(all_ep_devices)
+
+    webgpu_ep_devices = [d for d in all_ep_devices if d.ep_name == ep_name]
+    print(f"Found {len(webgpu_ep_devices)} WebGPU EP device(s)")
+
+    if not webgpu_ep_devices:
+        if REQUIRE_EP_DEVICE:
+            raise RuntimeError("No WebGPU EP devices available, but ORT_WEBGPU_TEST_REQUIRE_EP_DEVICE is enabled")
+        return None
+
+    # WebGPU selects the GPU independently, so any non-virtual WebGPU EP device is sufficient here.
+    return webgpu_ep_devices[0]
+
+
+def create_session(ep_device, model_path: Path) -> ort.InferenceSession:
+    """Create a session that runs the model with the WebGPU EP device."""
+    sess_options = ort.SessionOptions()
+    sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    sess_options.add_provider_for_devices([ep_device], {})
+    assert sess_options.has_providers(), "SessionOptions should have providers after add_provider_for_devices"
+    sess = ort.InferenceSession(model_path, sess_options=sess_options)
+    debug_print(f"  Session providers: {sess.get_providers()}")
+    return sess
+
+
+def run_and_check(sess: ort.InferenceSession):
+    """Run the Mul model and check its output."""
+    x = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
+    y = np.array([[2.0, 3.0, 4.0], [5.0, 6.0, 7.0]], dtype=np.float32)
+    outputs = sess.run(None, {"x": x, "y": y})
+    np.testing.assert_allclose(outputs[0], x * y, rtol=1e-5, atol=1e-5)
+
+
 def test_registration_and_inference():
     """Test EP registration, device discovery, and inference."""
     import onnxruntime_ep_webgpu as webgpu_ep  # noqa: PLC0415  # `import` should be at the top-level of a file.
@@ -134,48 +175,18 @@ def test_registration_and_inference():
     print(f"OK: Registered EP library as '{registration_name}'")
 
     try:
-        # Get EP devices
-        all_ep_devices = ort.get_ep_devices()
-
-        if VERBOSE:
-            print("\n--- ORT EP devices ---")
-            print_ep_devices(all_ep_devices)
-
-        webgpu_ep_devices = [d for d in all_ep_devices if d.ep_name == ep_name]
-        print(f"Found {len(webgpu_ep_devices)} WebGPU EP device(s)")
-
-        if not webgpu_ep_devices:
-            if REQUIRE_EP_DEVICE:
-                raise RuntimeError("No WebGPU EP devices available, but ORT_WEBGPU_TEST_REQUIRE_EP_DEVICE is enabled")
+        webgpu_ep_device = get_webgpu_ep_device(ep_name)
+        if webgpu_ep_device is None:
             print("SKIP: No WebGPU EP devices available — skipping inference test")
             return
-
-        # WebGPU selects the GPU independently, so any non-virtual WebGPU EP device is sufficient here.
-        webgpu_ep_device = webgpu_ep_devices[0]
-
-        # Create session with WebGPU EP
-        sess_options = ort.SessionOptions()
-        sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-        sess_options.add_provider_for_devices([webgpu_ep_device], {})
-        assert sess_options.has_providers(), "SessionOptions should have providers after add_provider_for_devices"
-        print("OK: Session options configured with WebGPU EP")
 
         with tempfile.TemporaryDirectory() as model_dir:
             model_path = create_mul_model(Path(model_dir))
             debug_print(f"  Model path: {model_path}")
-            sess = ort.InferenceSession(model_path, sess_options=sess_options)
-            debug_print(f"  Session providers: {sess.get_providers()}")
+            sess = create_session(webgpu_ep_device, model_path)
             print("OK: InferenceSession created")
 
-            # Run inference
-            x = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
-            y = np.array([[2.0, 3.0, 4.0], [5.0, 6.0, 7.0]], dtype=np.float32)
-            expected = x * y
-
-            outputs = sess.run(None, {"x": x, "y": y})
-            result = outputs[0]
-
-            np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-5)
+            run_and_check(sess)
             print("OK: Inference result matches expected output")
 
             del sess
@@ -184,6 +195,75 @@ def test_registration_and_inference():
     finally:
         ort.unregister_execution_provider_library(registration_name)
         print(f"OK: Unregistered EP library '{registration_name}'")
+
+
+def test_reregistration():
+    """Test that the EP library works when it is registered again after it was unregistered.
+
+    The library may stay loaded after it is unregistered, so its process-wide state must be torn down in a way that
+    allows it to be set up again.
+    """
+    import onnxruntime_ep_webgpu as webgpu_ep  # noqa: PLC0415  # `import` should be at the top-level of a file.
+
+    lib_path = webgpu_ep.get_library_path()
+    ep_name = webgpu_ep.get_ep_name()
+
+    with tempfile.TemporaryDirectory() as model_dir:
+        model_path = create_mul_model(Path(model_dir))
+        for cycle in range(2):
+            registration_name = f"webgpu_plugin_reregistration_test_{cycle}"
+            ort.register_execution_provider_library(registration_name, lib_path)
+            try:
+                webgpu_ep_device = get_webgpu_ep_device(ep_name)
+                if webgpu_ep_device is None:
+                    print("SKIP: No WebGPU EP devices available — skipping re-registration test")
+                    return
+
+                sess = create_session(webgpu_ep_device, model_path)
+                run_and_check(sess)
+                del sess
+            finally:
+                ort.unregister_execution_provider_library(registration_name)
+            print(f"OK: Registration {cycle + 1} ran inference and was unregistered")
+
+
+def test_session_outlives_registration():
+    """Test that a session can still be used and released after its EP library is unregistered.
+
+    The C API requires sessions to be released before their EP library is unregistered, but hosts don't always do that,
+    e.g. when they release the environment first. The EP library then keeps itself loaded and logs an error.
+    """
+    import onnxruntime_ep_webgpu as webgpu_ep  # noqa: PLC0415  # `import` should be at the top-level of a file.
+
+    lib_path = webgpu_ep.get_library_path()
+    ep_name = webgpu_ep.get_ep_name()
+    registration_name = "webgpu_plugin_outlived_registration_test"
+
+    with tempfile.TemporaryDirectory() as model_dir:
+        model_path = create_mul_model(Path(model_dir))
+        ort.register_execution_provider_library(registration_name, lib_path)
+        registered = True
+        try:
+            webgpu_ep_device = get_webgpu_ep_device(ep_name)
+            if webgpu_ep_device is None:
+                print("SKIP: No WebGPU EP devices available — skipping session lifetime test")
+                return
+
+            sess = create_session(webgpu_ep_device, model_path)
+            run_and_check(sess)
+
+            ort.unregister_execution_provider_library(registration_name)
+            registered = False
+            print("OK: Unregistered EP library while a session is alive")
+
+            run_and_check(sess)
+            print("OK: Inference result matches expected output after unregistering")
+
+            del sess
+            print("OK: Session released after unregistering")
+        finally:
+            if registered:
+                ort.unregister_execution_provider_library(registration_name)
 
 
 def main():
@@ -201,6 +281,12 @@ def main():
 
     print("\n--- Test 2: Registration and inference ---")
     test_registration_and_inference()
+
+    print("\n--- Test 3: Re-registration ---")
+    test_reregistration()
+
+    print("\n--- Test 4: Session outlives its registration ---")
+    test_session_outlives_registration()
 
     print("\n=== All tests passed ===")
 

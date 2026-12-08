@@ -285,6 +285,11 @@ class Environment {
                                           std::unique_ptr<EpLibrary> ep_library,
                                           const std::vector<EpFactoryInternal*>& internal_factories = {});
 
+  // Add and remove a use of the "allow_virtual_devices" config entry by an EP library registration whose name ends in
+  // ".virtual". See num_allow_virtual_device_uses_.
+  void AddVirtualDeviceUse();
+  void RemoveVirtualDeviceUse();
+
   struct EpInfo {
     // Calls EpLibrary::Load.
     // For each factory, gets the OrtEpDevice instances and adds to `out.execution_devices`.

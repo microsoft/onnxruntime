@@ -41,39 +41,41 @@ extern "C" ORT_TEST_EXPORT int GetInitializationCount() {
 }
 #elif defined(ORT_TEST_OPTIONAL_PROVIDER_plugin) || defined(ORT_TEST_OPTIONAL_PROVIDER_plugin_missing_export)
 namespace {
+constexpr const char* kLifetimeEvents = "ORT_TEST_PLUGIN_LIFETIME_EVENTS";
+constexpr const char* kFactoryEvents = "ORT_TEST_PLUGIN_FACTORY_EVENTS";
+
 // Store events outside the DLL so an unload/reload cannot reset the observed history.
 // The fixture must unload synchronously: do not add GNU-unique symbols, TLS destructors, or RTLD_NODELETE.
-struct PluginLifetimeTracker {
-  PluginLifetimeTracker() { Record('L'); }
-  ~PluginLifetimeTracker() { Record('U'); }
-
-  static void Record(char event) {
-    constexpr const char* name = "ORT_TEST_PLUGIN_LIFETIME_EVENTS";
+void RecordEvent(const char* name, char event) {
 #if defined(_WIN32)
-    const DWORD required_size = GetEnvironmentVariableA(name, nullptr, 0);
-    if (required_size == 0) {
-      return;
-    }
-    std::string events(required_size, '\0');
-    SetLastError(ERROR_SUCCESS);
-    const DWORD length = GetEnvironmentVariableA(name, events.data(), required_size);
-    if (length >= required_size || (length == 0 && GetLastError() != ERROR_SUCCESS)) {
-      std::fputs("Failed to read optional-provider load history.\n", stderr);
-      std::abort();
-    }
-    events.resize(length);
-    events.push_back(event);
-    if (!SetEnvironmentVariableA(name, events.c_str())) {
-      std::fputs("Failed to update optional-provider load history.\n", stderr);
-      std::abort();
-    }
-#else
-    if (const char* events = std::getenv(name)) {
-      const std::string updated = std::string{events} + event;
-      setenv(name, updated.c_str(), 1);
-    }
-#endif
+  const DWORD required_size = GetEnvironmentVariableA(name, nullptr, 0);
+  if (required_size == 0) {
+    return;
   }
+  std::string events(required_size, '\0');
+  SetLastError(ERROR_SUCCESS);
+  const DWORD length = GetEnvironmentVariableA(name, events.data(), required_size);
+  if (length >= required_size || (length == 0 && GetLastError() != ERROR_SUCCESS)) {
+    std::fputs("Failed to read optional-provider load history.\n", stderr);
+    std::abort();
+  }
+  events.resize(length);
+  events.push_back(event);
+  if (!SetEnvironmentVariableA(name, events.c_str())) {
+    std::fputs("Failed to update optional-provider load history.\n", stderr);
+    std::abort();
+  }
+#else
+  if (const char* events = std::getenv(name)) {
+    const std::string updated = std::string{events} + event;
+    setenv(name, updated.c_str(), 1);
+  }
+#endif
+}
+
+struct PluginLifetimeTracker {
+  PluginLifetimeTracker() { RecordEvent(kLifetimeEvents, 'L'); }
+  ~PluginLifetimeTracker() { RecordEvent(kLifetimeEvents, 'U'); }
 } plugin_lifetime_tracker;
 
 const char* ORT_API_CALL GetPluginName(const OrtEpFactory*) noexcept {
@@ -106,11 +108,13 @@ extern "C" ORT_TEST_EXPORT OrtStatus* CreateEpFactories(
   factory->CreateDataTransfer = CreateDataTransfer;
   factories[0] = factory.release();
   *num_factories = 1;
+  RecordEvent(kFactoryEvents, 'C');
   return nullptr;
 }
 
 #if defined(ORT_TEST_OPTIONAL_PROVIDER_plugin)
 extern "C" ORT_TEST_EXPORT OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
+  RecordEvent(kFactoryEvents, 'R');
   delete factory;
   return nullptr;
 }

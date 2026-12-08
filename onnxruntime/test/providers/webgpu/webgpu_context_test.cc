@@ -3137,6 +3137,42 @@ TEST(WebGpuContextTest, CompileOnlyContextDoesNotCreateDevice) {
                              /*compile_only_parent=*/true);
 }
 
+// Cleanup runs when the environment is released, which can happen before a session that uses the EP is released.
+TEST(WebGpuContextTest, CleanupDefersReferencedContextToItsLastRelease) {
+#if !GTEST_HAS_DEATH_TEST
+  GTEST_SKIP() << "Cleanup must run in a fresh process because it destroys process-wide state.";
+#else
+  RunWithFreshDefaultContext([]() {
+    ConfigOptions options;
+    ORT_THROW_IF_ERROR(options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+    auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+    ASSERT_NE(ep, nullptr);
+    const auto* context = &webgpu::WebGpuContextFactory::GetContext(0);
+
+    std::string referenced_contexts;
+    EXPECT_FALSE(webgpu::WebGpuContextFactory::Cleanup(&referenced_contexts));
+    EXPECT_THAT(referenced_contexts, testing::HasSubstr("context ID 0 ("));
+    EXPECT_EQ(&webgpu::WebGpuContextFactory::GetContext(0), context);
+
+    // The last release destroys the deferred context.
+    ep.reset();
+    EXPECT_THROW(webgpu::WebGpuContextFactory::GetContext(0), OnnxRuntimeException);
+    EXPECT_TRUE(webgpu::WebGpuContextFactory::Cleanup());
+
+    // Once the contexts are in use again, a kept context follows its own preserveDevice setting again.
+    ORT_THROW_IF_ERROR(options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
+    ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+    ASSERT_NE(ep, nullptr);
+    EXPECT_FALSE(webgpu::WebGpuContextFactory::Cleanup());
+    EXPECT_TRUE(webgpu::WebGpuContextFactory::CancelPendingCleanup());
+    ep.reset();
+    EXPECT_NO_THROW(webgpu::WebGpuContextFactory::GetContext(0));
+    EXPECT_TRUE(webgpu::WebGpuContextFactory::Cleanup());
+  },
+                             /*compile_only_parent=*/true);
+#endif
+}
+
 TEST(WebGpuContextTest, EnableRobustnessIsIndependentFromValidationMode) {
 #if defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
   GTEST_SKIP() << "Dawn native toggle inspection is unavailable.";

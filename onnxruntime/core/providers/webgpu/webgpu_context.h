@@ -262,10 +262,23 @@ class WebGpuContextFactory {
 
   /// <summary>
   /// Release the WebGPU context. (ref-count based)
+  /// Does not throw: it runs from destructors and other release paths, possibly after Cleanup().
   /// </summary>
-  static void ReleaseContext(int context_id);
+  static void ReleaseContext(int context_id) noexcept;
 
-  static void Cleanup();
+  /// <summary>
+  /// Destroy all unreferenced contexts and, if none remain, the default WebGPU instance.
+  /// Contexts that are still referenced (e.g. by an execution provider that outlives its environment) are destroyed by
+  /// their last ReleaseContext() instead. Returns true if everything was destroyed. Otherwise, returns false and, if
+  /// `referenced_contexts` is not null, sets it to a description of the contexts that are still referenced.
+  /// </summary>
+  [[nodiscard]] static bool Cleanup(std::string* referenced_contexts = nullptr);
+
+  /// <summary>
+  /// Cancel the destruction of the contexts that the last Cleanup() kept, because the process-wide state is in use
+  /// again. Returns true if Cleanup() kept contexts.
+  /// </summary>
+  static bool CancelPendingCleanup();
 
   /// <summary>
   /// Return the default context. Create if not present.
@@ -277,15 +290,21 @@ class WebGpuContextFactory {
 
   static WebGpuContext& CreateContextImpl(const WebGpuContextConfig& config, bool retain_existing);
 
+  // Destroys the contexts map and the default instance. Requires mutex_ and an empty or null contexts_.
+  static void DestroyGlobalsLocked();
+
   static std::mutex mutex_;
   static std::once_flag init_default_flag_;
   static bool uses_bundled_dawn_procs_;
+  // Set when Cleanup() had to keep referenced contexts, until CancelPendingCleanup(). Their last ReleaseContext()
+  // destroys them, ignoring preserve_device, and the last one also destroys the globals.
+  static bool cleanup_pending_;
 
   // Use pointers to heap-allocated objects so that their destructors do NOT run
   // during static destruction at process exit. This avoids crashes when dependent
   // DLLs (e.g. dxcompiler.dll) have already been unloaded by the OS.
   // Cleanup() explicitly deletes them during normal unload. In the shared-library
-  // build this is reached via ReleaseEpFactory, and in the WebGPU static-lib build
+  // build this is reached when the last EP factory is destroyed, and in the WebGPU static-lib build
   // it is reached from OrtEnv::~OrtEnv via CleanupWebGpuContexts().
   // On abnormal/process termination they simply leak, which is safe.
   static std::unordered_map<int32_t, WebGpuContextInfo>* contexts_;

@@ -351,6 +351,8 @@ OrtStatus* ORT_API_CALL Ep::CreateAllocatorImpl(_In_ OrtEp* this_ptr,
   } else {
     *allocator = CreateWebGpuSessionAllocator(ep->config_.device_allocator);
   }
+  // ORT releases the allocator through the factory.
+  ep->factory_.AddRef();
   return nullptr;
   EXCEPTION_TO_RETURNED_STATUS_END
 }

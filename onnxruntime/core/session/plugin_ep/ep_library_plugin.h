@@ -22,6 +22,8 @@ class EpLibraryPlugin : public EpLibrary {
         library_path_{std::move(library_path)} {
   }
 
+  ~EpLibraryPlugin() override;
+
   const char* RegistrationName() const override {
     return registration_name_.c_str();
   }

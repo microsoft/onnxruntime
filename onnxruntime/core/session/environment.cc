@@ -594,6 +594,8 @@ Status Environment::RegisterExecutionProviderLibrary(const std::string& registra
     status = [&]() -> Status {
       bool registration_succeeded = false;
 
+      // The library-path overload relies on this being the first check, to report a duplicate name with a null
+      // `ep_library` without loading the library.
       if (ep_libraries_.contains(registration_name)) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "EP library is already registered under ", registration_name);
       }
@@ -778,23 +780,55 @@ Status Environment::RegisterExecutionProviderLibrary(const std::string& registra
   std::vector<EpFactoryInternal*> internal_factories;
   std::unique_ptr<EpLibrary> ep_library;
 
+  // Reject a duplicate name before loading the library. Loading runs the library's CreateEpFactories, and discarding
+  // the rejected library then runs ReleaseEpFactory, which can tear down process-wide state that the library's
+  // existing registration still uses. Passing no library to the common overload makes it report the duplicate and
+  // emit the same registration telemetry as any other failed registration.
+  if (ep_libraries_.contains(registration_name)) {
+    return RegisterExecutionProviderLibrary(registration_name, nullptr, internal_factories);
+  }
+
   // An application can allow EP libraries to create virtual devices by using an EP library registration name that
   // ends in the suffix ".virtual". If so, ORT automatically sets the config key "allow_virtual_devices" to "1"
   // in the environment. We track the number of libraries that use virtual devices to be able to remove
   // "allow_virtual_devices" from the config entries when the last library is unregistered. In practice,
   // we expect only one such library to be registered for cross-compilation.
-  if (AreVirtualDevicesAllowed(registration_name)) {
-    if (num_allow_virtual_device_uses_ == 0) {
-      InsertOrAssignConfigEntry(kOrtEnvAllowVirtualDevices, "1");
-    }
-
-    num_allow_virtual_device_uses_ += 1;
+  // The config entry must be set before loading the library because its factories read it.
+  const bool allows_virtual_devices = AreVirtualDevicesAllowed(registration_name);
+  if (allows_virtual_devices) {
+    AddVirtualDeviceUse();
   }
+
+  // A failed registration is never unregistered, so undo its virtual device use here.
+  bool registration_succeeded = false;
+  auto rollback_virtual_device_use = gsl::finally([&]() {
+    if (allows_virtual_devices && !registration_succeeded) {
+      RemoveVirtualDeviceUse();
+    }
+  });
 
   // This will create an EpLibraryPlugin or an EpLibraryProviderBridge depending on what the library supports.
   ORT_RETURN_IF_ERROR(LoadPluginOrProviderBridge(registration_name, lib_path, ep_library, internal_factories));
+  ORT_RETURN_IF_ERROR(RegisterExecutionProviderLibrary(registration_name, std::move(ep_library), internal_factories));
 
-  return RegisterExecutionProviderLibrary(registration_name, std::move(ep_library), internal_factories);
+  registration_succeeded = true;
+  return Status::OK();
+}
+
+void Environment::AddVirtualDeviceUse() {
+  if (num_allow_virtual_device_uses_ == 0) {
+    InsertOrAssignConfigEntry(kOrtEnvAllowVirtualDevices, "1");
+  }
+
+  num_allow_virtual_device_uses_ += 1;
+}
+
+void Environment::RemoveVirtualDeviceUse() {
+  num_allow_virtual_device_uses_ -= 1;
+
+  if (num_allow_virtual_device_uses_ == 0) {
+    RemoveConfigEntry(kOrtEnvAllowVirtualDevices);
+  }
 }
 
 Status Environment::UnregisterExecutionProviderLibrary(const std::string& registration_name) {
@@ -812,11 +846,7 @@ Status Environment::UnregisterExecutionProviderLibrary(const std::string& regist
 
     // Clean up environment config entry that may have been added to enable virtual devices.
     if (AreVirtualDevicesAllowed(registration_name)) {
-      num_allow_virtual_device_uses_ -= 1;
-
-      if (num_allow_virtual_device_uses_ == 0) {
-        RemoveConfigEntry(kOrtEnvAllowVirtualDevices);
-      }
+      RemoveVirtualDeviceUse();
     }
 
     // remove from map and global list of OrtEpDevice* before unloading so we don't get a leftover entry if

@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -14,6 +15,8 @@
 #include "core/common/inlined_containers.h"
 #include "core/platform/env.h"
 #include "core/session/onnxruntime_cxx_api.h"
+#include "core/session/onnxruntime_env_config_keys.h"
+#include "core/session/plugin_ep/ep_library_plugin.h"
 #include "core/session/provider_bridge_library.h"
 #include "core/session/provider_bridge_ort.h"
 #include "test/util/include/asserts.h"
@@ -155,6 +158,76 @@ TEST_F(OptionalProviderProbeTest, FailedPluginLoadUnloadsRetainedProbe) {
     std::error_code error;
     ASSERT_TRUE(std::filesystem::remove(plugin_path, error)) << error.message();
   }
+}
+
+TEST_F(OptionalProviderProbeTest, DuplicatePluginRegistrationDoesNotLoadLibrary) {
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_shared_LIBRARY, shared_path_));
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_plugin_LIBRARY, plugin_path_));
+  Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "plugin_duplicate_test"};
+
+  for (const char* registration_name : {"plugin_duplicate_test", "plugin_duplicate_test.virtual"}) {
+    SCOPED_TRACE(registration_name);
+    const bool is_virtual = std::string_view{registration_name}.ends_with(".virtual");
+    const ScopedEnvironmentVariables events{EnvVarMap{{"ORT_TEST_PLUGIN_LIFETIME_EVENTS", "_"},
+                                                      {"ORT_TEST_PLUGIN_FACTORY_EVENTS", "_"}}};
+    const auto allow_virtual_devices = []() {
+      const Ort::KeyValuePairs config_entries = Ort::GetEnvConfigEntries();
+      const char* value = config_entries.GetValue(kOrtEnvAllowVirtualDevices);
+      return std::string{value != nullptr ? value : ""};
+    };
+
+    Ort::Status registered{Ort::GetApi().RegisterExecutionProviderLibrary(env, registration_name,
+                                                                          plugin_path_.c_str())};
+    ASSERT_TRUE(registered.IsOK()) << registered.GetErrorMessage();
+
+    // A rejected registration must not call CreateEpFactories or ReleaseEpFactory: the release can tear down
+    // process-wide EP state that the existing registration still uses.
+    Ort::Status duplicate{Ort::GetApi().RegisterExecutionProviderLibrary(env, registration_name,
+                                                                         plugin_path_.c_str())};
+    EXPECT_FALSE(duplicate.IsOK());
+    EXPECT_NE(duplicate.GetErrorMessage().find("already registered"), std::string::npos)
+        << duplicate.GetErrorMessage();
+    EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_FACTORY_EVENTS"), "_C");
+    EXPECT_EQ(allow_virtual_devices(), is_virtual ? "1" : "");
+
+    Ort::Status unregistered{Ort::GetApi().UnregisterExecutionProviderLibrary(env, registration_name)};
+    ASSERT_TRUE(unregistered.IsOK()) << unregistered.GetErrorMessage();
+
+    // The rejected registration must not leave a library reference or a virtual device use behind.
+    EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_FACTORY_EVENTS"), "_CR");
+    EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_LIFETIME_EVENTS"), "_LU");
+    EXPECT_EQ(allow_virtual_devices(), "");
+  }
+}
+
+TEST_F(OptionalProviderProbeTest, FailedVirtualPluginRegistrationRemovesVirtualDeviceConfig) {
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_shared_LIBRARY, shared_path_));
+  const auto plugin_path = runtime_directory_ / ORT_OPTIONAL_PROBE_plugin_missing_export_LIBRARY;
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_plugin_missing_export_LIBRARY, plugin_path));
+  Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "plugin_virtual_failure_test"};
+
+  Ort::Status status{Ort::GetApi().RegisterExecutionProviderLibrary(env, "missing_release_export.virtual",
+                                                                    plugin_path.c_str())};
+  EXPECT_FALSE(status.IsOK());
+  const Ort::KeyValuePairs config_entries = Ort::GetEnvConfigEntries();
+  EXPECT_EQ(config_entries.GetValue(kOrtEnvAllowVirtualDevices), nullptr);
+}
+
+TEST_F(OptionalProviderProbeTest, DiscardedLoadedPluginLibraryIsUnloaded) {
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_shared_LIBRARY, shared_path_));
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_plugin_LIBRARY, plugin_path_));
+  Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "plugin_discard_test"};  // Loading uses the default logger.
+  const ScopedEnvironmentVariables events{EnvVarMap{{"ORT_TEST_PLUGIN_LIFETIME_EVENTS", "_"},
+                                                    {"ORT_TEST_PLUGIN_FACTORY_EVENTS", "_"}}};
+
+  {
+    EpLibraryPlugin library{"discarded_plugin", plugin_path_};
+    ASSERT_STATUS_OK(library.Load());
+    EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_FACTORY_EVENTS"), "_C");
+  }
+
+  EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_FACTORY_EVENTS"), "_CR");
+  EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_LIFETIME_EVENTS"), "_LU");
 }
 
 TEST_F(OptionalProviderProbeTest, RetainedPluginProbeCanRetryWithoutLeakingReferences) {

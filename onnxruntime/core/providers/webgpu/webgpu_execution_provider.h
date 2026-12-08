@@ -149,6 +149,16 @@ class WebGpuExecutionProvider : public IExecutionProvider {
  private:
   bool IsGraphCaptureAllowed() const;
   void IncrementRegularRunCountBeforeGraphCapture();
+  // Releases the resources that depend on context_. Called by the destructor, which then releases context_.
+  void ReleaseResources();
+
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  using ReleaseLoggerType = onnxruntime::ep::adapter::Logger;
+#else
+  using ReleaseLoggerType = ::onnxruntime::logging::Logger;
+#endif
+  // The logger for failures while releasing resources: the session logger, or null if it is not set.
+  const ReleaseLoggerType* ReleaseLogger() const;
 
   int context_id_;
   webgpu::WebGpuContext& context_;

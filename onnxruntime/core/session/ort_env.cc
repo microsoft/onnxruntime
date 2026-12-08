@@ -25,7 +25,8 @@ using namespace onnxruntime::logging;
 #if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
 namespace onnxruntime {
 namespace webgpu {
-void CleanupWebGpuContexts();
+bool CleanupWebGpuContexts();
+void CancelPendingWebGpuContextsCleanup();
 }  // namespace webgpu
 }  // namespace onnxruntime
 #endif
@@ -52,6 +53,10 @@ std::recursive_mutex& OrtEnv::Mutex() {
 
 OrtEnv::OrtEnv(std::unique_ptr<onnxruntime::Environment> value1)
     : value_(std::move(value1)) {
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  // WebGPU contexts that a previous environment's cleanup kept for live sessions are in use again.
+  webgpu::CancelPendingWebGpuContextsCleanup();
+#endif
 }
 
 OrtEnv::~OrtEnv() {
@@ -66,8 +71,9 @@ OrtEnv::~OrtEnv() {
   value_.reset();
 
   // Now that Environment is destroyed and all data transfers are cleaned up,
-  // we can safely cleanup any remaining WebGPU contexts
-  webgpu::CleanupWebGpuContexts();
+  // we can safely cleanup any remaining WebGPU contexts. Contexts that live sessions still use are destroyed when the
+  // sessions release them.
+  ORT_IGNORE_RETURN_VALUE(webgpu::CleanupWebGpuContexts());
 #endif
 }
 
