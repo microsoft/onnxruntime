@@ -3,10 +3,10 @@
 
 #pragma once
 
+#include <cstdint>
+#include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-
-#include "core/providers/cuda/cu_inc/common.cuh"
 
 namespace onnxruntime {
 namespace contrib {
@@ -14,7 +14,7 @@ namespace cuda {
 
 constexpr int kColsPerThreadBlock = 8;
 constexpr int kElementsPerThreadPerIteration = 8;
-constexpr int kWarpSize = onnxruntime::cuda::GPU_WARP_SIZE;
+constexpr int kWarpSize = 32;
 
 template <typename T>
 __device__ __forceinline__ T WarpUniform(T value) {
@@ -25,7 +25,7 @@ __device__ __forceinline__ T WarpUniform(T value) {
     };
   } p;
   p.value = value;
-  p.asInt = onnxruntime::cuda::WARP_SHFL((unsigned)p.asInt, 0);
+  p.asInt = __shfl_sync(0xffffffff, (unsigned)p.asInt, 0, kWarpSize);
   return p.value;
 }
 

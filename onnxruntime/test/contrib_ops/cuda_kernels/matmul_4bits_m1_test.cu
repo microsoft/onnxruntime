@@ -10,7 +10,11 @@
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 
-#include "contrib_ops/cuda/quantization/matmul_4bits_m1_impl.cuh"
+#include "contrib_ops/cuda/quantization/matmul_4bits_m1_kernel.cuh"
+
+#ifdef SHARED_PROVIDER
+#error "Kernel tests must not include provider bridge definitions."
+#endif
 
 namespace onnxruntime {
 namespace cuda {

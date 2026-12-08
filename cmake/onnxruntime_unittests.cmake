@@ -1681,10 +1681,8 @@ block()
   if (onnxruntime_USE_CUDA AND NOT onnxruntime_DISABLE_CONTRIB_OPS AND onnxruntime_BUILD_CUDA_EP_AS_PLUGIN)
     ort_configure_cuda_cccl(${onnxruntime_provider_test_target})
     if (MSVC)
-      # Abseil headers need the same nvcc host-compiler settings as the provider.
+      # Thrust requires the standard MSVC preprocessor.
       target_compile_options(${onnxruntime_provider_test_target} PRIVATE
-        "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler /permissive>"
-        "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler /Zc:__cplusplus>"
         "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler /Zc:preprocessor>")
     endif()
     if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
