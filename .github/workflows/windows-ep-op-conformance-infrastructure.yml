@@ -42,9 +42,7 @@ jobs:
 
       - name: Install Infrastructure Test Dependencies
         run: |
-          # The EP op conformance tools need the packages in onnxruntime/test/ep_op_conformance/tools/requirements.txt.
-          # ORT's Windows CI requirements are expected to include them, at the versions ORT's CI generates cases with.
-          python -m pip install -r tools/ci_build/github/windows/python/requirements.txt
+          python -m pip install -r onnxruntime/test/ep_op_conformance/tools/requirements.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Tools And Runner
