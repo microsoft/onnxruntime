@@ -832,7 +832,7 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   const bool is_fp16_q =
       query->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   const bool use_direct_paged_prefill =
-      !has_local_window && head_sink == nullptr &&
+      head_sink == nullptr &&
       CanApplyFlashAttentionPagedPrefill(context, is_fp16_q,
                                          static_cast<int>(max_seqlen_q),
                                          parameters.head_size,

@@ -60,6 +60,7 @@ struct EndToEndCase {
   int max_num_blocks_per_seq = 1;
   float scale = 0.0f;  // 0 means kernel default = 1/sqrt(head_size)
   bool is_causal = true;
+  int local_window_size = -1;
   std::vector<int32_t> cumulative_seqlens_q;
   std::vector<int32_t> past_seqlens;
   std::vector<int32_t> block_table;
@@ -106,15 +107,15 @@ struct IoBindingCase {
 
 // Masked positions get zero probability. Uses fp32 throughout to establish a
 // reference the fp16 kernel is compared against with a loose tolerance.
-void MaskedSoftmax(std::vector<float>& scores, int valid_key_end) {
+void MaskedSoftmax(std::vector<float>& scores, int valid_key_end, int valid_key_start = 0) {
   const int len = static_cast<int>(scores.size());
   float max_val = -std::numeric_limits<float>::infinity();
-  for (int i = 0; i < valid_key_end && i < len; ++i) {
+  for (int i = valid_key_start; i < valid_key_end && i < len; ++i) {
     max_val = std::max(max_val, scores[i]);
   }
   float sum = 0.0f;
   for (int i = 0; i < len; ++i) {
-    if (i >= valid_key_end) {
+    if (i < valid_key_start || i >= valid_key_end) {
       scores[i] = 0.0f;
     } else {
       scores[i] = std::exp(scores[i] - max_val);
@@ -223,6 +224,7 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
       const int t = cum_lo + local_tok;
       const int q_pos = past + local_tok;  // Absolute position in the KV window.
       const int valid_key_end = c.is_causal ? q_pos + 1 : total_kv_len;
+      const int valid_key_start = c.local_window_size > 0 ? std::max(0, q_pos + 1 - c.local_window_size) : 0;
       for (int n_q = 0; n_q < c.num_heads; ++n_q) {
         const int h_kv = n_q / gqa_factor;
 
@@ -237,12 +239,12 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
           }
           scores[s] = dot * scale;
         }
-        MaskedSoftmax(scores, valid_key_end);
+        MaskedSoftmax(scores, valid_key_end, valid_key_start);
 
         // out[t, n_q * head_size + d] = sum_s scores[s] * v[s, d]
         for (int d = 0; d < c.head_size; ++d) {
           float acc = 0.0f;
-          for (int s = 0; s < valid_key_end; ++s) {
+          for (int s = valid_key_start; s < valid_key_end; ++s) {
             const float v = v_window[(h_kv * total_kv_len + s) * c.head_size + d];
             acc += scores[s] * v;
           }
@@ -257,6 +259,7 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
   test.AddAttribute<int64_t>("kv_num_heads", c.kv_num_heads);
   test.AddAttribute<float>("scale", c.scale);
   test.AddAttribute<int64_t>("is_causal", c.is_causal ? 1 : 0);
+  test.AddAttribute<int64_t>("local_window_size", c.local_window_size);
   test.AddAttribute<int64_t>("do_rotary", 0);
 
   test.AddInput<MLFloat16>("query", {c.token_count, hidden_size}, FloatsToMLFloat16s(query_f));
@@ -3453,7 +3456,7 @@ TEST(PagedAttention, WebGpu_Prefill_LargeChunk_Ragged) {
   RunEndToEndCase(c, std::move(ep));
 }
 
-TEST(PagedAttention, WebGpu_Prefill_MatrixTile_SmallPages) {
+void TestWebGpuPagedMatrixTileSmallPages(int local_window_size) {
   for (const int block_size : {64, 128}) {
     for (const bool causal : {false, true}) {
       SCOPED_TRACE(block_size);
@@ -3471,6 +3474,7 @@ TEST(PagedAttention, WebGpu_Prefill_MatrixTile_SmallPages) {
       c.cumulative_seqlens_q = {0, 257};
       c.past_seqlens = {126};
       c.is_causal = causal;
+      c.local_window_size = local_window_size;
       // The 128-key matrix tile must respect noncontiguous 64-key pages.
       // The final page has one unused key and the final query tile has one row.
       if (block_size == 64) {
@@ -3485,6 +3489,14 @@ TEST(PagedAttention, WebGpu_Prefill_MatrixTile_SmallPages) {
       RunEndToEndCase(c, std::move(ep));
     }
   }
+}
+
+TEST(PagedAttention, WebGpu_Prefill_MatrixTile_SmallPages) {
+  TestWebGpuPagedMatrixTileSmallPages(-1);
+}
+
+TEST(PagedAttention, WebGpu_Prefill_MatrixTile_LocalWindow) {
+  TestWebGpuPagedMatrixTileSmallPages(65);
 }
 
 TEST(PagedAttention, WebGpu_Prefill_AlignedChunk_Gqa_WithPast) {

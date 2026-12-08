@@ -5,6 +5,7 @@
 #param matrix_m_param
 #param num_heads_param
 #param is_unidirectional
+#param has_local_window
 #param is_paged
 #param q_bnsh
 #param use_seqlen_k
@@ -76,7 +77,14 @@ $MAIN {
 #else
   let loop_bound = total_length;
 #endif
-  for (var k_start = 0u; k_start < loop_bound; k_start += kv_rows) {
+#if has_local_window
+  let window = uniforms.local_window_size;
+  let first_query_end = past_length + q_start + 1u;
+  let first_key = first_query_end - min(first_query_end, window);
+#else
+  let first_key = 0u;
+#endif
+  for (var k_start = first_key / kv_rows * kv_rows; k_start < loop_bound; k_start += kv_rows) {
     workgroupBarrier();
 #if is_paged
     let page = u32(block_table.getByIndices(vec2<u32>(0u, k_start / uniforms.block_size)));
@@ -101,14 +109,22 @@ $MAIN {
     workgroupBarrier();
     let softmax_row = local_idx / 4u;
     let softmax_lane = local_idx % 4u;
+#if is_unidirectional || has_local_window
+    let query_end = past_length + q_start + softmax_row + 1u;
+#endif
+#if has_local_window
+    let first_visible = query_end - min(query_end, window);
+#else
+    let first_visible = 0u;
+#endif
 #if is_unidirectional
-    let visible = min(total_length, past_length + q_start + softmax_row + 1u);
+    let visible = min(total_length, query_end);
 #else
     let visible = total_length;
 #endif
     var maximum = row_max[softmax_row];
     for (var k = softmax_lane; k < kv_rows; k += 4u) {
-      if (k_start + k < visible) {
+      if (k_start + k >= first_visible && k_start + k < visible) {
         maximum = max(maximum, scores[softmax_row * kv_rows + k] * uniforms.alpha);
       }
     }
@@ -118,7 +134,7 @@ $MAIN {
     var denominator = 0.0f;
     for (var k = softmax_lane; k < kv_rows; k += 4u) {
       var probability = 0.0f;
-      if (k_start + k < visible) {
+      if (k_start + k >= first_visible && k_start + k < visible) {
         probability = exp(scores[softmax_row * kv_rows + k] * uniforms.alpha - maximum);
       }
       probabilities[softmax_row * kv_rows + k] = f16(probability);

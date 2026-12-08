@@ -99,71 +99,45 @@ constexpr bool DensePrefillFitsWorkgroupStorage(bool use_shm_path,
          max_workgroup_storage_size;
 }
 
-constexpr uint32_t kTiledPrefillThreads = 256u;
-constexpr size_t kTiledPrefillStorageBytes = 32u * (128u * 6u + 3u * sizeof(float)) + 8u * 64u * sizeof(uint16_t);
+constexpr uint32_t kPrefill8x8WorkgroupSize = 256u;
+constexpr uint32_t kPrefill8x8QueryRows = 32u;
 
-static bool UseTiledPrefill(const onnxruntime::webgpu::ComputeContext& context,
-                            const SubgroupMatrixConfig& config, uint32_t head_size) {
-  const auto& limits = context.DeviceLimits();
-  return head_size == 256u && config.Is(8, 8, 8) &&
-         config.componentType == wgpu::SubgroupMatrixComponentType::F16 &&
-         limits.maxComputeWorkgroupStorageSize >= kTiledPrefillStorageBytes &&
-         limits.maxComputeInvocationsPerWorkgroup >= kTiledPrefillThreads &&
-         limits.maxComputeWorkgroupSizeX >= kTiledPrefillThreads;
+static uint32_t PrefillQueryTile(const SubgroupMatrixConfig& config) {
+  return config.Is(8, 8, 8) ? kPrefill8x8QueryRows : 2u * config.M;
 }
 
-static uint32_t PrefillQueryTile(const SubgroupMatrixConfig& config, bool is_paged, uint32_t query_length, bool tiled) {
-  if (tiled) {
-    return 32u;
-  }
-  if (!config.Is(8, 8, 8)) {
-    return 2u * config.M;
-  }
-  if (config.componentType == wgpu::SubgroupMatrixComponentType::F32) {
-    return 64u;
-  }
-  // Short paged chunks favor more query rows per workgroup; longer queries favor occupancy.
-  return is_paged && query_length <= 256u ? 64u : 16u;
+static uint32_t PrefillWorkgroupSize(const SubgroupMatrixConfig& config) {
+  return config.Is(8, 8, 8) ? kPrefill8x8WorkgroupSize : 4u * config.subgroupSize;
 }
 
-static uint32_t PrefillWorkgroupSize(const SubgroupMatrixConfig& config, uint32_t query_tile, bool tiled) {
-  if (tiled) {
-    return kTiledPrefillThreads;
-  }
-  return config.Is(8, 8, 8) ? query_tile / 8u * config.subgroupSize : 4u * config.subgroupSize;
-}
-
-static size_t PrefillStorageBytes(const SubgroupMatrixConfig& config, uint32_t query_tile, bool tiled) {
-  if (tiled) {
-    return kTiledPrefillStorageBytes;
-  }
+static size_t PrefillStorageBytes(const SubgroupMatrixConfig& config) {
   if (!config.Is(8, 8, 8)) {
     return 14720u;
   }
-  if (config.componentType == wgpu::SubgroupMatrixComponentType::F16) {
-    return query_tile * (64u * 6u + 8u * 2u + 3u * sizeof(float));
-  }
-  return 2u * 64u * 32u * sizeof(float);
+  const size_t element_size = config.componentType == wgpu::SubgroupMatrixComponentType::F16 ? 2u : 4u;
+  const uint32_t kv_rows = config.componentType == wgpu::SubgroupMatrixComponentType::F16 ? 128u : 64u;
+  return kPrefill8x8QueryRows * (kv_rows * (sizeof(float) + element_size) + 3u * sizeof(float)) +
+         8u * 64u * element_size;
 }
 
 static std::optional<SubgroupMatrixConfig> SelectPrefillSubgroupMatrixConfig(
-    const onnxruntime::webgpu::ComputeContext& context, bool is_paged, uint32_t query_length, uint32_t head_size) {
+    const onnxruntime::webgpu::ComputeContext& context, bool is_fp16) {
   constexpr auto f16 = wgpu::SubgroupMatrixComponentType::F16;
   constexpr auto f32 = wgpu::SubgroupMatrixComponentType::F32;
-  for (const SubgroupMatrixConfig preference : {SubgroupMatrixConfig{f16, f32, 16, 16, 16, 32, false},
-                                                {f16, f32, 8, 16, 16, 16, false},
-                                                {f16, f32, 8, 8, 8, 32, false},
-                                                {f32, f32, 8, 8, 8, 32, false}}) {
+  const auto operand_type = is_fp16 ? f16 : f32;
+  for (const SubgroupMatrixConfig preference : {SubgroupMatrixConfig{operand_type, f32, 16, 16, 16, 32, false},
+                                                {operand_type, f32, 8, 16, 16, 16, false},
+                                                {operand_type, f32, 8, 8, 8, 32, false}}) {
+    if (!is_fp16 && !preference.Is(8, 8, 8)) {
+      continue;
+    }
     const auto config = SelectSubgroupMatrixConfig(context, {preference});
     if (!config) {
       continue;
     }
-    const bool tiled = UseTiledPrefill(context, *config, head_size);
-    const uint32_t query_tile = PrefillQueryTile(*config, is_paged, query_length, tiled);
-    const uint32_t workgroup_size = PrefillWorkgroupSize(*config, query_tile, tiled);
-    const size_t storage_bytes = PrefillStorageBytes(*config, query_tile, tiled);
+    const uint32_t workgroup_size = PrefillWorkgroupSize(*config);
     const auto& limits = context.DeviceLimits();
-    if (limits.maxComputeWorkgroupStorageSize >= storage_bytes &&
+    if (limits.maxComputeWorkgroupStorageSize >= PrefillStorageBytes(*config) &&
         limits.maxComputeInvocationsPerWorkgroup >= workgroup_size &&
         limits.maxComputeWorkgroupSizeX >= workgroup_size) {
       return config;
@@ -559,6 +533,7 @@ Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shade
     shader.AddOutput("metadata", ShaderUsage::UseValueTypeAlias);
   }
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_prefill.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
                              WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
                              WGSL_TEMPLATE_PARAMETER(max_k_step_param, max_k_step_),
@@ -581,37 +556,13 @@ Status FlashAttentionPagedPrefillSubgroupMatrixProgram::GenerateShaderCode(Shade
   shader.AddInput("seqlens_k", ShaderUsage::None);
   shader.AddInput("seqlens_q", ShaderUsage::None);
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  if (tiled_) {
-    return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_8x8x8_tiled.wgsl.template",
-                               WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
-                               WGSL_TEMPLATE_PARAMETER(is_paged, true),
-                               WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
-                               WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
-                               WGSL_TEMPLATE_PARAMETER(q_bnsh, false),
-                               WGSL_TEMPLATE_PARAMETER(query_tile_param, query_tile_),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlen_k, true),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlens_q, true),
-                               WGSL_TEMPLATE_VARIABLE(block_table, block_table),
-                               WGSL_TEMPLATE_VARIABLE(output, output));
-  }
-  if (matrix_8x8x8_ && matrix_f16_) {
-    return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_8x8x8_mixed.wgsl.template",
-                               WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
-                               WGSL_TEMPLATE_PARAMETER(is_paged, true),
-                               WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
-                               WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
-                               WGSL_TEMPLATE_PARAMETER(q_bnsh, false),
-                               WGSL_TEMPLATE_PARAMETER(query_tile_param, query_tile_),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlen_k, true),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlens_q, true),
-                               WGSL_TEMPLATE_VARIABLE(block_table, block_table),
-                               WGSL_TEMPLATE_VARIABLE(output, output));
-  }
   if (matrix_8x8x8_) {
     return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_8x8x8.wgsl.template",
+                               WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
                                WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
                                WGSL_TEMPLATE_PARAMETER(is_paged, true),
                                WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
+                               WGSL_TEMPLATE_PARAMETER(matrix_f16, matrix_f16_),
                                WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                                WGSL_TEMPLATE_PARAMETER(q_bnsh, false),
                                WGSL_TEMPLATE_PARAMETER(use_seqlen_k, true),
@@ -620,6 +571,7 @@ Status FlashAttentionPagedPrefillSubgroupMatrixProgram::GenerateShaderCode(Shade
                                WGSL_TEMPLATE_VARIABLE(output, output));
   }
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
                              WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
                              WGSL_TEMPLATE_PARAMETER(is_paged, true),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
@@ -643,37 +595,13 @@ Status FlashAttentionPrefillSubgroupMatrixProgram::GenerateShaderCode(ShaderHelp
     shader.AddInput("seqlens_q", ShaderUsage::None);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  if (tiled_) {
-    return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_8x8x8_tiled.wgsl.template",
-                               WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
-                               WGSL_TEMPLATE_PARAMETER(is_paged, false),
-                               WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
-                               WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
-                               WGSL_TEMPLATE_PARAMETER(q_bnsh, q_bnsh_),
-                               WGSL_TEMPLATE_PARAMETER(query_tile_param, query_tile_),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
-                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(block_table, nullptr),
-                               WGSL_TEMPLATE_VARIABLE(output, output));
-  }
-  if (matrix_8x8x8_ && matrix_f16_) {
-    return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_8x8x8_mixed.wgsl.template",
-                               WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
-                               WGSL_TEMPLATE_PARAMETER(is_paged, false),
-                               WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
-                               WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
-                               WGSL_TEMPLATE_PARAMETER(q_bnsh, q_bnsh_),
-                               WGSL_TEMPLATE_PARAMETER(query_tile_param, query_tile_),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
-                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(block_table, nullptr),
-                               WGSL_TEMPLATE_VARIABLE(output, output));
-  }
   if (matrix_8x8x8_) {
     return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_8x8x8.wgsl.template",
+                               WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
                                WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
                                WGSL_TEMPLATE_PARAMETER(is_paged, false),
                                WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
+                               WGSL_TEMPLATE_PARAMETER(matrix_f16, matrix_f16_),
                                WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                                WGSL_TEMPLATE_PARAMETER(q_bnsh, q_bnsh_),
                                WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
@@ -682,6 +610,7 @@ Status FlashAttentionPrefillSubgroupMatrixProgram::GenerateShaderCode(ShaderHelp
                                WGSL_TEMPLATE_VARIABLE(output, output));
   }
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
                              WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
                              WGSL_TEMPLATE_PARAMETER(is_paged, false),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
@@ -714,7 +643,8 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                        const WebgpuAttentionParameters& parameters,
                                        uint32_t block_size,
                                        uint32_t max_num_blocks_per_seq,
-                                       const Tensor* cumulative_seqlens_q) {
+                                       const Tensor* cumulative_seqlens_q,
+                                       int local_window_size) {
   ORT_RETURN_IF_NOT(q != nullptr && key_cache != nullptr && value_cache != nullptr && block_table != nullptr,
                     "Paged prefill requires Q, K/V cache, and block_table.");
   ORT_RETURN_IF_NOT(seqlen_k != nullptr && seqlens_q != nullptr,
@@ -735,19 +665,18 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
   const bool direct_load = parameters.batch_size_ == 1 && !q_varlen && block_size >= 64 &&
                            q->SizeInBytes() <= max_binding_size && key_cache->SizeInBytes() <= max_binding_size &&
                            value_cache->SizeInBytes() <= max_binding_size;
-  const auto matrix_config = is_fp16 && query_length >= 256 && direct_load &&
+  const auto matrix_config = query_length >= 256 && direct_load &&
                                      (parameters.head_size_ == 128 || parameters.head_size_ == 256)
-                                 ? SelectPrefillSubgroupMatrixConfig(context, true, query_length, parameters.head_size_)
+                                 ? SelectPrefillSubgroupMatrixConfig(context, is_fp16)
                                  : std::nullopt;
   if (matrix_config) {
-    const bool tiled = UseTiledPrefill(context, *matrix_config, parameters.head_size_);
-    const uint32_t query_tile = PrefillQueryTile(*matrix_config, true, query_length, tiled);
+    const uint32_t query_tile = PrefillQueryTile(*matrix_config);
     const uint32_t num_seq_tile = (query_length + query_tile - 1u) / query_tile;
     const float alpha = parameters.scale_ == 0.0f ? 1.f / sqrt(static_cast<float>(parameters.head_size_))
                                                   : parameters.scale_;
     FlashAttentionPagedPrefillSubgroupMatrixProgram matrix_program{
         parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
-        *matrix_config, query_tile, tiled};
+        *matrix_config, local_window_size > 0};
     matrix_program.AddInputs({{q, ProgramTensorMetadataDependency::TypeAndRank, 1},
                               {key_cache, ProgramTensorMetadataDependency::TypeAndRank, 1},
                               {value_cache, ProgramTensorMetadataDependency::TypeAndRank, 1},
@@ -755,12 +684,12 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                               {seqlen_k, ProgramTensorMetadataDependency::None},
                               {seqlens_q, ProgramTensorMetadataDependency::None}});
     matrix_program.AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, 4})
-        .SetWorkgroupSize(PrefillWorkgroupSize(*matrix_config, query_tile, tiled))
+        .SetWorkgroupSize(PrefillWorkgroupSize(*matrix_config))
         .SetDispatchGroupSize(parameters.batch_size_ * parameters.num_heads_ * num_seq_tile)
         .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                    matrix_config->M, matrix_config->K, static_cast<uint32_t>(matrix_config->componentType),
-                   query_tile, tiled)
-        .AddUniformVariables({{query_length}, {static_cast<uint32_t>(parameters.n_reps)}, {alpha}, {num_seq_tile}, {block_size}, {static_cast<uint32_t>(parameters.kv_num_heads_)}});
+                   local_window_size > 0)
+        .AddUniformVariables({{query_length}, {static_cast<uint32_t>(parameters.n_reps)}, {alpha}, {num_seq_tile}, {block_size}, {static_cast<uint32_t>(parameters.kv_num_heads_)}, {static_cast<uint32_t>(std::max(0, local_window_size))}});
     if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
       matrix_program.SetSubgroupSize(matrix_config->subgroupSize);
     }
@@ -770,7 +699,7 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
   const int64_t unsplit_workgroups = static_cast<int64_t>(parameters.batch_size_) * parameters.num_heads_ *
                                      ((query_length + 63) / 64);
   const bool split_k = context.AdapterInfo().vendor == std::string_view{"nvidia"} &&
-                       !q_varlen && is_fp16 && parameters.head_size_ == 256 &&
+                       !q_varlen && is_fp16 && local_window_size <= 0 && parameters.head_size_ == 256 &&
                        query_length <= 128 && unsplit_workgroups <= 64 && total_length >= min_split_length;
   // About eleven partitions balances GPU occupancy and partial-output traffic. Align to
   // 256 tokens so every supported K tile remains inside one paged block.
@@ -805,7 +734,8 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                             parameters.num_heads_,
                                             parameters.is_unidirectional_,
                                             q_varlen,
-                                            split_k};
+                                            split_k,
+                                            local_window_size > 0};
 
   // Split-K uses narrower Q tiles to reduce per-workgroup register pressure.
   const uint32_t prefill_tile_size = split_k ? 32u : (is_apple ? 128u : 64u);
@@ -836,7 +766,7 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
       .SetWorkgroupSize(prefill_tile_size)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                  parameters.kv_num_heads_, block_size, max_num_blocks_per_seq,
-                 program.max_k_step(), prefill_tile_size, is_fp16, q_varlen, split_k)
+                 program.max_k_step(), prefill_tile_size, is_fp16, q_varlen, split_k, local_window_size > 0)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<uint32_t>(parameters.batch_size_)},
@@ -846,7 +776,8 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                             {block_size},
                             {static_cast<uint32_t>(parameters.kv_num_heads_)},
                             {num_kv_splits},
-                            {kv_chunk_size}});
+                            {kv_chunk_size},
+                            {static_cast<uint32_t>(std::max(0, local_window_size))}});
   ORT_RETURN_IF_ERROR(context.RunProgram(program));
   if (split_k) {
     return ComputeFlashAttentionPagedDecodeVxReduce(
@@ -1487,24 +1418,22 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   // Cooperative loads require a full final KV tile inside each storage binding.
   // Unsupported masks, cache formats and small queries retain the existing paths.
   const auto max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
-  const bool matrix_eligible = is_fp16 && parameters.batch_size_ == 1 && parameters.sequence_length_ >= 256 &&
+  const bool matrix_eligible = parameters.batch_size_ == 1 && parameters.sequence_length_ >= 256 &&
                                (parameters.head_size_ == 128 || parameters.head_size_ == 256) &&
                                !kv_cache_quantization_enabled && !has_attention_bias && !has_head_sink &&
-                               !has_local_window && present_sequence_length % 64u == 0 &&
+                               present_sequence_length % 64u == 0 &&
                                Q->SizeInBytes() <= max_binding_size && present_key->SizeInBytes() <= max_binding_size &&
                                present_value->SizeInBytes() <= max_binding_size;
   const auto matrix_config = matrix_eligible
-                                 ? SelectPrefillSubgroupMatrixConfig(
-                                       context, false, static_cast<uint32_t>(parameters.sequence_length_), parameters.head_size_)
+                                 ? SelectPrefillSubgroupMatrixConfig(context, is_fp16)
                                  : std::nullopt;
   if (matrix_config) {
     const uint32_t query_length = static_cast<uint32_t>(parameters.sequence_length_);
-    const bool tiled = UseTiledPrefill(context, *matrix_config, parameters.head_size_);
-    const uint32_t query_tile = PrefillQueryTile(*matrix_config, false, query_length, tiled);
+    const uint32_t query_tile = PrefillQueryTile(*matrix_config);
     const uint32_t num_seq_tile = (query_length + query_tile - 1u) / query_tile;
     FlashAttentionPrefillSubgroupMatrixProgram program{
         parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
-        q_BNSH, use_seqlen_k, use_seqlens_q, *matrix_config, query_tile, tiled};
+        q_BNSH, use_seqlen_k, use_seqlens_q, *matrix_config, has_local_window};
     program.AddInputs({{Q, ProgramTensorMetadataDependency::TypeAndRank, 1},
                        {present_key, ProgramTensorMetadataDependency::TypeAndRank, 1},
                        {present_value, ProgramTensorMetadataDependency::TypeAndRank, 1}});
@@ -1515,12 +1444,12 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
       program.AddInput({seqlens_q, ProgramTensorMetadataDependency::None});
     }
     program.AddOutput({attn_output, ProgramTensorMetadataDependency::TypeAndRank, 4})
-        .SetWorkgroupSize(PrefillWorkgroupSize(*matrix_config, query_tile, tiled))
+        .SetWorkgroupSize(PrefillWorkgroupSize(*matrix_config))
         .SetDispatchGroupSize(parameters.num_heads_ * num_seq_tile)
         .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                    q_BNSH, use_seqlen_k, use_seqlens_q, matrix_config->M, matrix_config->K,
-                   static_cast<uint32_t>(matrix_config->componentType), query_tile, tiled)
-        .AddUniformVariables({{query_length}, {static_cast<uint32_t>(parameters.n_reps)}, {alpha}, {num_seq_tile}, {present_sequence_length}, {static_cast<uint32_t>(parameters.total_sequence_length_)}});
+                   static_cast<uint32_t>(matrix_config->componentType), has_local_window)
+        .AddUniformVariables({{query_length}, {static_cast<uint32_t>(parameters.n_reps)}, {alpha}, {num_seq_tile}, {present_sequence_length}, {static_cast<uint32_t>(parameters.total_sequence_length_)}, {static_cast<uint32_t>(std::max(0, local_window_size))}});
     if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
       program.SetSubgroupSize(matrix_config->subgroupSize);
     }
@@ -1977,7 +1906,7 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
     ORT_RETURN_IF_ERROR(ApplyFlashAttentionPagedPrefill(context, Q, attention_key, attention_value,
                                                         block_table, attn_output, seqlen_k, seqlens_q,
                                                         parameters, block_size, max_num_blocks_per_seq,
-                                                        cumulative_seqlens_q));
+                                                        cumulative_seqlens_q, local_window_size));
   } else if (CanApplyDensePrefill(Q, parameters, context, block_table, kv_cache_quantization_bits)) {
     ORT_RETURN_IF_ERROR(ApplyDensePrefill(Q, attention_key, attention_value, attention_bias,
                                           attn_output, parameters, context, seqlen_k, seqlens_q,

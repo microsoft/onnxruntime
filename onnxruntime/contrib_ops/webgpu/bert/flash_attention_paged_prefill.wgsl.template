@@ -42,6 +42,7 @@
 #param max_k_step_param
 #param q_varlen
 #param split_k
+#param has_local_window
 
 #use .getByIndices .getByOffset .setByOffset
 
@@ -173,15 +174,21 @@ $MAIN {
   // Per-batch total KV length (past + new).
   let total_sequence_length = u32(seqlens_k[batch_idx]) + 1u;
 
-#if is_unidirectional
-  // Causal masking loop bound.
-  // LEFT-aligned per-batch Q length: past_len_b = total_kv_b - q_len_b (>= 0).
+#if is_unidirectional || has_local_window
   let q_len_b = u32(seqlens_q[batch_idx]);
   let past_sequence_length = total_sequence_length - q_len_b;
+  let query_end = past_sequence_length + q_idx_global + 1u;
+#endif
+#if has_local_window
+  let window = uniforms.local_window_size;
+  let first_visible = query_end - min(query_end, window);
+#endif
+#if is_unidirectional
+  // Causal masking loop bound.
   let max_causal_len_for_workgroup = past_sequence_length +
                                      (q_tile_idx + 1) * workgroup_size_x;
   let loop_bound = min(total_sequence_length, max_causal_len_for_workgroup);
-  let seq_causal_length = past_sequence_length + q_idx_global + 1;
+  let seq_causal_length = min(total_sequence_length, query_end);
 #else
   let loop_bound = total_sequence_length;
   let seq_causal_length = total_sequence_length;
@@ -192,7 +199,13 @@ $MAIN {
   let split_start = split_idx * uniforms.kv_chunk_size;
   let split_end = min(loop_bound, split_start + uniforms.kv_chunk_size);
 #else
+#if has_local_window
+  let first_query_end = past_sequence_length + q_tile_idx * workgroup_size_x + 1u;
+  let first_key = first_query_end - min(first_query_end, window);
+  let split_start = first_key / max_k_step * max_k_step;
+#else
   let split_start = 0u;
+#endif
   let split_end = loop_bound;
 #endif
   for (var k_start = split_start; k_start < split_end; k_start += max_k_step) {
@@ -206,7 +219,11 @@ $MAIN {
       for (var i = 0u; i < head_size_vec; i++) {
         score += dot(q_tile[i], k_tile[k][i]);
       }
+#if has_local_window
+      qk_scores[k] = select(min_value, score, k_start + k >= first_visible && k_start + k < seq_causal_length);
+#else
       qk_scores[k] = select(min_value, score, k_start + k < seq_causal_length);
+#endif
     }
 
     var local_max = min_value;
@@ -217,7 +234,13 @@ $MAIN {
 
     var sum = q_element_t(0);
     for (var k = 0u; k < max_k_step; k++) {
+#if has_local_window
+      let key = k_start + k;
+      let exp_val = select(q_element_t(0), q_element_t(exp(f32(qk_scores[k]) - f32(new_max))),
+                           key >= first_visible && key < seq_causal_length);
+#else
       let exp_val = q_element_t(exp(f32(qk_scores[k]) - f32(new_max)));
+#endif
       qk_scores[k] = exp_val;
       sum += exp_val;
     }

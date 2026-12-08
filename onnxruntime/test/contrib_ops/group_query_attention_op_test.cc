@@ -105,11 +105,12 @@ TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_Fp32Accumulation) {
   }
 }
 
-TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_QueryAndKvTailsWithPast) {
+template <typename T>
+void TestWebGpuMatrixPrefill(int local_window_size) {
   for (const int head_size : {128, 256}) {
     constexpr bool causal = true;
     SCOPED_TRACE(head_size);
-    SCOPED_TRACE(causal);
+    SCOPED_TRACE(local_window_size);
     constexpr int sequence = 257, past = 31, capacity = 320, heads = 2;
     constexpr int total = past + sequence;
     auto ep = DefaultWebGpuExecutionProvider();
@@ -119,8 +120,8 @@ TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_QueryAndKvTailsWithPast) {
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> distribution(-0.5f, 0.5f);
     auto random_data = [&](size_t size) {
-      std::vector<MLFloat16> data(size);
-      for (auto& value : data) value = MLFloat16(distribution(rng));
+      std::vector<T> data(size);
+      for (auto& value : data) value = T(distribution(rng));
       return data;
     };
     auto q = random_data(sequence * heads * head_size);
@@ -128,38 +129,39 @@ TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_QueryAndKvTailsWithPast) {
     auto v = random_data(sequence * head_size);
     auto pk = random_data(capacity * head_size);
     auto pv = random_data(capacity * head_size);
-    std::fill(pk.begin() + total * head_size, pk.end(), MLFloat16(0.0f));
-    std::fill(pv.begin() + total * head_size, pv.end(), MLFloat16(0.0f));
+    std::fill(pk.begin() + total * head_size, pk.end(), T(0.0f));
+    std::fill(pv.begin() + total * head_size, pv.end(), T(0.0f));
     auto expected_k = pk, expected_v = pv;
     std::copy(k.begin(), k.end(), expected_k.begin() + past * head_size);
     std::copy(v.begin(), v.end(), expected_v.begin() + past * head_size);
-    std::vector<MLFloat16> expected(q.size());
+    std::vector<T> expected(q.size());
     std::vector<float> scores(total);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
     for (int row = 0; row < sequence; ++row) {
-      const int visible = causal ? past + row + 1 : total;
+      const int visible = past + row + 1;
+      const int first = local_window_size > 0 ? std::max(0, visible - local_window_size) : 0;
       for (int head = 0; head < heads; ++head) {
         const int offset = (row * heads + head) * head_size;
         float maximum = std::numeric_limits<float>::lowest();
-        for (int pos = 0; pos < visible; ++pos) {
+        for (int pos = first; pos < visible; ++pos) {
           float score = 0;
           for (int d = 0; d < head_size; ++d) {
-            score += q[offset + d].ToFloat() * expected_k[pos * head_size + d].ToFloat();
+            score += static_cast<float>(q[offset + d]) * static_cast<float>(expected_k[pos * head_size + d]);
           }
           scores[pos] = score * scale;
           maximum = std::max(maximum, scores[pos]);
         }
         float denominator = 0;
-        for (int pos = 0; pos < visible; ++pos) {
+        for (int pos = first; pos < visible; ++pos) {
           scores[pos] = std::exp(scores[pos] - maximum);
           denominator += scores[pos];
         }
         for (int d = 0; d < head_size; ++d) {
           float value = 0;
-          for (int pos = 0; pos < visible; ++pos) {
-            value += scores[pos] * expected_v[pos * head_size + d].ToFloat();
+          for (int pos = first; pos < visible; ++pos) {
+            value += scores[pos] * static_cast<float>(expected_v[pos * head_size + d]);
           }
-          expected[offset + d] = MLFloat16(value / denominator);
+          expected[offset + d] = T(value / denominator);
         }
       }
     }
@@ -167,22 +169,33 @@ TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_QueryAndKvTailsWithPast) {
     tester.AddAttribute<int64_t>("num_heads", heads);
     tester.AddAttribute<int64_t>("kv_num_heads", 1);
     tester.AddAttribute<int64_t>("causal", causal);
-    tester.AddInput<MLFloat16>("query", {1, sequence, heads * head_size}, q);
-    tester.AddInput<MLFloat16>("key", {1, sequence, head_size}, k);
-    tester.AddInput<MLFloat16>("value", {1, sequence, head_size}, v);
-    tester.AddInput<MLFloat16>("past_key", {1, 1, capacity, head_size}, pk);
-    tester.AddInput<MLFloat16>("past_value", {1, 1, capacity, head_size}, pv);
+    tester.AddAttribute<int64_t>("local_window_size", local_window_size);
+    tester.AddInput<T>("query", {1, sequence, heads * head_size}, q);
+    tester.AddInput<T>("key", {1, sequence, head_size}, k);
+    tester.AddInput<T>("value", {1, sequence, head_size}, v);
+    tester.AddInput<T>("past_key", {1, 1, capacity, head_size}, pk);
+    tester.AddInput<T>("past_value", {1, 1, capacity, head_size}, pv);
     tester.AddInput<int32_t>("seqlens_k", {1}, {total - 1});
     tester.AddInput<int32_t>("total_sequence_length", {1}, {total}, true);
-    tester.AddOutput<MLFloat16>("output", {1, sequence, heads * head_size}, expected);
-    tester.AddOutput<MLFloat16>("present_key", {1, 1, capacity, head_size}, expected_k);
-    tester.AddOutput<MLFloat16>("present_value", {1, 1, capacity, head_size}, expected_v);
+    tester.AddOutput<T>("output", {1, sequence, heads * head_size}, expected);
+    tester.AddOutput<T>("present_key", {1, 1, capacity, head_size}, expected_k);
+    tester.AddOutput<T>("present_value", {1, 1, capacity, head_size}, expected_v);
     tester.SetOutputTolerance(0.001f);
     std::vector<std::unique_ptr<IExecutionProvider>> providers;
     providers.push_back(std::move(ep));
     tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
   }
 }
+
+TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_QueryAndKvTailsWithPast) {
+  TestWebGpuMatrixPrefill<MLFloat16>(-1);
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_LocalWindow) {
+  TestWebGpuMatrixPrefill<MLFloat16>(65);
+  TestWebGpuMatrixPrefill<float>(65);
+}
+
 #endif
 
 #ifdef USE_CUDA
