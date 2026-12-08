@@ -395,7 +395,7 @@ void NormalizeBoolTensorIfNeeded(Tensor& tensor);
 #if !defined(DISABLE_SPARSE_TENSORS)
 /// <summary>
 // The function supports only COO format with 1D or 2D indices. Values shape is expected to be 1D.
-// The function does not support sparse tensors of other formats like CSR/CSC.
+// The function does not support sub-byte values or sparse tensors of other formats like CSR/CSC.
 /// </summary>
 /// <param name="sparse"></param>
 /// <param name="model_path">model path is only used if there are references to external data.</param>
