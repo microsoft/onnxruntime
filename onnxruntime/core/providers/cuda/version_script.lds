@@ -4,6 +4,7 @@ VERS_1.0 {
     GetProvider;
     CreateEpFactories;
     ReleaseEpFactory;
+    OrtCudaMatMulPacked*;
     _binary_*;
 
   # Hide everything else.
