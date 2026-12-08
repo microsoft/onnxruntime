@@ -1465,6 +1465,10 @@ struct ProviderHost {
   // name of its own: MSVC groups overloaded virtuals together, so a Tensor__construct overload would
   // land next to the existing ones instead of at the end.
   virtual std::unique_ptr<Tensor> Tensor__construct_on_stream(MLDataType p_type, const TensorShape& shape, std::shared_ptr<IAllocator> allocator, Stream* stream) = 0;
+
+  // Metadata-only validation; appended to preserve existing virtual slots.
+  virtual Status ValidateCudaRuntimeFusionConfig(
+      const GraphOptimizerRegistry& registry, const std::string& rule_id) = 0;
 };
 
 #if defined(_MSC_VER) && !defined(__clang__)
