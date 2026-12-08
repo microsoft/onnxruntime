@@ -12,7 +12,7 @@
 namespace ort_ep_op_conformance {
 namespace {
 
-bool Matches(std::vector<float> expected, std::vector<float> actual, Comparison policy = {}) {
+bool Matches(const std::vector<float>& expected, const std::vector<float>& actual, Comparison policy = {}) {
   return CompareValues(expected, actual, policy).ok();
 }
 

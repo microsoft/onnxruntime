@@ -3,6 +3,7 @@
 
 #include "library/tensor_proto.h"
 
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -35,8 +36,7 @@ Result<Tensor> ReadTensor(const onnx::TensorProto& proto, bool require_name) {
     if (proto.float_data_size() || proto.raw_data().size() != count * sizeof(float)) {
       return Status::Error("Invalid raw tensor data size");
     }
-    const uint16_t endian_check = 1;
-    if (*reinterpret_cast<const unsigned char*>(&endian_check) != 1) {
+    if constexpr (std::endian::native != std::endian::little) {
       return Status::Error("EP op conformance raw float data requires a little-endian host");
     }
     tensor.values.resize(count);
