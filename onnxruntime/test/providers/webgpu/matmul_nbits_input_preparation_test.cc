@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -101,10 +102,10 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
           !config->needsPrepack) {
         GTEST_SKIP() << "A compatible subgroup-matrix layout is unavailable.";
       }
-    } else if (!quantization::CanApplyDP4AMatrixMatMulNBits(context, 4, 32, 64, K, 4)) {
+    } else if (!quantization::CanApplyDP4AMatrixMatMulNBits(context, 4, 32, 64, K, 4, 4)) {
       GTEST_SKIP() << "DP4A is unavailable.";
     }
-    // Each invocation owns a new workspace; two projections reuse it within that invocation.
+    // Each invocation owns a new workspace; projections reuse it within that invocation.
     for (int invocation = 0; invocation < 2; ++invocation) {
       std::vector<T> input(M * K);
       for (size_t i = 0; i < input.size(); ++i) {
@@ -119,12 +120,15 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
       }
       const void* quantized_values = nullptr;
       const void* quantized_scales = nullptr;
-      for (uint32_t projection = 0; projection < 2; ++projection) {
-        const uint32_t N = subgroup_matrix ? 64 : (projection == 0 ? 16 : 64);
-        const uint32_t bits = projection == 0 ? 8 : 4;
-        auto b = Upload<uint8_t>({N, K / 32, 4 * bits},
+      // DP4A projections 2 and 3 have per-channel weights and per-row activation scales.
+      const uint32_t projections = subgroup_matrix ? 2 : 4;
+      for (uint32_t projection = 0; projection < projections; ++projection) {
+        const uint32_t N = subgroup_matrix ? 64 : (projection % 2 == 0 ? 16 : 64);
+        const uint32_t bits = projection % 2 == 0 ? 8 : 4;
+        const uint32_t block_size = projection < 2 ? 32 : K;
+        auto b = Upload<uint8_t>({N, K / block_size, block_size * bits / 8},
                                  std::vector<uint8_t>(N * K * bits / 8, bits == 8 ? 131 : 0x99));
-        auto scales = Upload<T>({N, K / 32}, std::vector<T>(N * K / 32, T(0.125f)));
+        auto scales = Upload<T>({N, K / block_size}, std::vector<T>(N * K / block_size, T(0.125f)));
         Tensor shared(DataTypeImpl::GetType<T>(), TensorShape{M, N}, allocator_);
         Tensor fresh(DataTypeImpl::GetType<T>(), TensorShape{M, N}, allocator_);
         if (subgroup_matrix) {
@@ -135,11 +139,16 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
               &a, &b, &scales, nullptr, nullptr, M, N, K, bits, K / 32, *config, context, &fresh, 0));
         } else {
           ASSERT_STATUS_OK(quantization::ApplyDP4AMatrixMatMulNBits(
-              &a, &b, &scales, nullptr, nullptr, 1, M, M, N, K, 32, K / 32, 4, bits,
+              &a, &b, &scales, nullptr, nullptr, 1, M, M, N, K, block_size, K / block_size, 4, bits,
               context, &shared, 0, nullptr, &workspace));
           ASSERT_TRUE(workspace.values.has_value());
           ASSERT_TRUE(workspace.scales.has_value());
-          if (projection == 0) {
+          // Qualcomm keeps the blockwise kernel for per-channel weights.
+          const bool per_row = projection >= 2 && context.AdapterInfo().vendor != std::string_view{"qualcomm"};
+          EXPECT_EQ(workspace.per_row, per_row);
+          // The first projection of each activation granularity quantizes; the next one reuses it.
+          if (projection == 0 || (projection == 2 && per_row)) {
+            EXPECT_NE(workspace.values->DataRaw(), quantized_values);
             quantized_values = workspace.values->DataRaw();
             quantized_scales = workspace.scales->DataRaw();
           } else {
@@ -147,7 +156,8 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
             EXPECT_EQ(workspace.scales->DataRaw(), quantized_scales);
           }
           ASSERT_STATUS_OK(quantization::ApplyDP4AMatrixMatMulNBits(
-              &a, &b, &scales, nullptr, nullptr, 1, M, M, N, K, 32, K / 32, 4, bits, context, &fresh, 0));
+              &a, &b, &scales, nullptr, nullptr, 1, M, M, N, K, block_size, K / block_size, 4, bits, context,
+              &fresh, 0));
         }
         EXPECT_EQ(Download<T>(shared), Download<T>(fresh));
       }
