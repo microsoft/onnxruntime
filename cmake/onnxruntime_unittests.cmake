@@ -1573,12 +1573,21 @@ set(TEST_DATA_DES $<TARGET_FILE_DIR:${test_data_target}>/testdata)
 set(TEST_SAMPLES_SRC ${REPO_ROOT}/samples)
 set(TEST_SAMPLES_DES $<TARGET_FILE_DIR:${test_data_target}>/samples)
 
-# Copy test data from source to destination.
-add_custom_command(
-  TARGET ${test_data_target} PRE_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
-  ${TEST_DATA_SRC}
-  ${TEST_DATA_DES})
+# Emscripten preloads test data at link time for both test executables.
+if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+  add_custom_target(onnxruntime_emscripten_test_data
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+    ${TEST_DATA_SRC}
+    ${CMAKE_CURRENT_BINARY_DIR}/testdata
+    VERBATIM)
+  add_dependencies(onnxruntime_test_all onnxruntime_emscripten_test_data)
+else()
+  add_custom_command(
+    TARGET ${test_data_target} PRE_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+    ${TEST_DATA_SRC}
+    ${TEST_DATA_DES})
+endif()
 
 # Copy test samples from source to destination.
 add_custom_command(
@@ -1835,6 +1844,10 @@ block()
   target_compile_definitions(${onnxruntime_provider_test_target} PRIVATE ORT_UNIT_TEST_ENABLE_DYNAMIC_PLUGIN_EP_USAGE)
   onnxruntime_set_webgpu_plugin_ep_test_definitions(${onnxruntime_provider_test_target})
   onnxruntime_apply_emscripten_test_link_settings(${onnxruntime_provider_test_target})
+
+  if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+    add_dependencies(${onnxruntime_provider_test_target} onnxruntime_emscripten_test_data)
+  endif()
 
   if (IOS)
     add_custom_command(
