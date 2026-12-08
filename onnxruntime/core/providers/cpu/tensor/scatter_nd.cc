@@ -3,8 +3,7 @@
 
 #include "core/providers/cpu/tensor/scatter_nd.h"
 
-#include <unordered_set>
-
+#include "core/common/inlined_containers.h"
 #include "core/framework/element_type_lists.h"
 #include "core/framework/op_kernel_type_control_utils.h"
 #include "core/platform/threadpool.h"
@@ -325,8 +324,13 @@ struct ScatterNDDispatchTarget {
     // present: an accumulating reduction, and more than one update landing on the same
     // offset. This keeps the existing parallel fast path for the common duplicate-free case.
     if (tp != nullptr && reduction != ScatterND::Reduction::None && prepare.element_offsets.size() > 1) {
-      std::unordered_set<uint64_t> seen_offsets;
-      seen_offsets.reserve(prepare.element_offsets.size());
+      // Duplicate target offsets can only repeat among this many distinct slices of the data
+      // tensor, so there's no reason to reserve more buckets than that even when there are far
+      // more updates than that (the common case this guards: few targets, many duplicates).
+      const auto max_distinct_targets = onnxruntime::narrow<size_t>(
+          context->Input<Tensor>(0)->Shape().Size() / static_cast<int64_t>(prepare.element_to_copy));
+      InlinedHashSet<uint64_t> seen_offsets;
+      seen_offsets.reserve(std::min(prepare.element_offsets.size(), max_distinct_targets));
       for (const auto offset : prepare.element_offsets) {
         if (!seen_offsets.insert(offset).second) {
           tp = nullptr;

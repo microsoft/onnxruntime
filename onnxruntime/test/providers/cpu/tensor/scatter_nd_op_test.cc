@@ -364,6 +364,11 @@ TEST(ScatterNDOpTest, ScatterND_add_duplicate_indices_multithreaded_determinism)
     test.AddInput<int64_t>("indices", {static_cast<int64_t>(num_updates), 1}, indices);
     test.AddInput<float>("updates", {static_cast<int64_t>(num_updates), row_width}, updates);
     test.AddOutput<float>("output", {num_rows, row_width}, expected);
+    // The reference is accumulated in the exact order the kernel's serial fallback uses, so a
+    // race-free kernel must match it bit-for-bit; zero tolerance (rather than OpTester's default
+    // float tolerance) makes sure this test can't pass on a merely "close enough" result.
+    test.SetOutputAbsErr("output", 0.0f);
+    test.SetOutputRelErr("output", 0.0f);
     test
         .Config(so)
         .ConfigEp(DefaultCpuExecutionProvider())
