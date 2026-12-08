@@ -150,7 +150,7 @@ std::optional<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig> PickPrefi
     }
     return std::nullopt;
   };
-  auto find_ampere = [&](CutlassTileConfig tile) -> std::optional<CutlassGemmConfig> {
+  auto find_ampere = [&](CutlassTileConfig tile, int exact_stages = 0) -> std::optional<CutlassGemmConfig> {
     // QMoE always dispatches with use_fused_moe=false (ENABLE_FUSED_GATED_ACTIVATION is false),
     // which uses DefaultGemmGrouped in moe_gemm_kernels_{fp16,bf16}.cu; under ORT_QUICK_BUILD
     // only stages==4 is instantiated for CtaShape{32,64}x128x64.
@@ -159,6 +159,7 @@ std::optional<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig> PickPrefi
 #if defined(ORT_QUICK_BUILD)
       if (t.stages != 4) continue;
 #endif
+      if (exact_stages > 0 && t.stages != exact_stages) continue;
       if (!t.is_tma_warp_specialized && t.sm_version < 90 && t.tile_config_sm80 == tile &&
           (!best.has_value() || t.stages >= best->stages)) {
         best = t;
@@ -170,16 +171,25 @@ std::optional<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig> PickPrefi
   // dispatcher rejects WarpShape32x64x64), so the lookup finds nothing and the caller keeps its default tactic.
   const CutlassTileConfig mid_tile = weight_only ? CutlassTileConfig::CtaShape64x128x64_WarpShape64x32x64
                                                  : CutlassTileConfig::CtaShape64x128x64_WarpShape32x64x64;
+  // For weight-only 64x128x64 on 99 KB smem GPUs (SM86/89/120), stages=3 achieves 2 CTAs/SM occupancy while keeping
+  // a 3-stage async pipeline, beating both stages=4 (1 CTA/SM) and stages=2.
+  const int preferred_wo_stages = weight_only ? 3 : 0;
   std::optional<CutlassGemmConfig> pick;
   if (rows_per_expert >= 100.0) {
     pick = is_fc2 ? find_tma(CutlassTileConfigSM90::CtaShape128x64x128B, ClusterShape::ClusterShape_2x1x1)
                   : find_tma(CutlassTileConfigSM90::CtaShape128x256x128B, ClusterShape::ClusterShape_2x1x1);
+    if (!pick.has_value() && preferred_wo_stages > 0) {
+      pick = find_ampere(mid_tile, preferred_wo_stages);
+    }
     if (!pick.has_value()) {
       pick = find_ampere(mid_tile);
     }
   } else if (rows_per_expert >= 24.0) {
     if (is_fc2) {
       pick = find_tma(CutlassTileConfigSM90::CtaShape128x64x128B, ClusterShape::ClusterShape_2x1x1);
+    }
+    if (!pick.has_value() && preferred_wo_stages > 0) {
+      pick = find_ampere(mid_tile, preferred_wo_stages);
     }
     if (!pick.has_value()) {
       pick = find_ampere(mid_tile);

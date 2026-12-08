@@ -3144,6 +3144,7 @@ Status LaunchDynamicSparseAttention(
       UseGroupedDecodeAttention(parameters, sizeof(T), max_shared_memory_per_block, data.quantized_cache, data.fp16_cache);
   bool use_prefill_kernel = false;
   bool use_fp16_tc_prefill_fast = false;
+  bool use_fp16_tc_prefill_tile32 = false;
   bool use_int8_tc_prefill = false;
   bool use_int8_tc_prefill_two_buffer = false;
   if constexpr (std::is_same_v<T, __nv_bfloat16>) {
@@ -3162,11 +3163,21 @@ Status LaunchDynamicSparseAttention(
           IsAligned(attn_key, cache_alignment) && IsAligned(attn_value, cache_alignment) &&
           IsAligned(data.output, 4) &&
           (!data.quantized_cache || (IsAligned(data.key_scale, 16) && IsAligned(data.value_scale, 16)));
+      const int tile32_prefill_env =
+          ParseEnvironmentVariableWithDefault<int>("ORT_DSA_PREFILL_FP16_TC_TILE32", -1);
+      use_fp16_tc_prefill_tile32 =
+          tile32_prefill_env > 0 ||
+          (tile32_prefill_env < 0 &&
+           static_cast<size_t>(sm_shared) < 2 * dsa_prefill::kFp16TcTile64PrefillSharedBytes &&
+           static_cast<size_t>(sm_shared) >= 2 * dsa_prefill::kFp16TcTile32PrefillSharedBytes);
+      const size_t fp16_tc_prefill_shared = use_fp16_tc_prefill_tile32
+                                                ? dsa_prefill::kFp16TcTile32PrefillSharedBytes
+                                                : dsa_prefill::kFp16TcTile64PrefillSharedBytes;
       use_fp16_tc_prefill_fast =
           data.fp16_cache && IsAligned(query_for_attn, 16) &&
-          static_cast<size_t>(optin_shared) >= dsa_prefill::kFp16TcTile64PrefillSharedBytes;
+          static_cast<size_t>(optin_shared) >= fp16_tc_prefill_shared;
       const size_t req_prefill_shared =
-          use_fp16_tc_prefill_fast ? dsa_prefill::kFp16TcTile64PrefillSharedBytes : dsa_prefill::kSharedBytes;
+          use_fp16_tc_prefill_fast ? fp16_tc_prefill_shared : dsa_prefill::kSharedBytes;
       use_prefill_kernel =
           enabled && buffers_aligned && cc_major >= 8 && parameters.sequence_length >= 8 &&
           parameters.head_size == dsa_prefill::kHeadDim && !local_plus_selected &&
@@ -3179,8 +3190,10 @@ Status LaunchDynamicSparseAttention(
       if (use_prefill_kernel) {
         cudaFuncAttributes attributes{};
         if (use_fp16_tc_prefill_fast) {
-          CUDA_RETURN_IF_ERROR(
-              cudaFuncGetAttributes(&attributes, dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 64>));
+          const auto fp16_kernel = use_fp16_tc_prefill_tile32
+                                       ? dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 32>
+                                       : dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 64>;
+          CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, fp16_kernel));
         } else {
           const auto kernel = data.quantized_cache
                                   ? dsa_prefill::DynamicSparseAttentionPrefillKernel<true, false>
@@ -3604,18 +3617,33 @@ Status LaunchDynamicSparseAttention(
                 parameters.cache_capacity, parameters.max_selected, parameters.scale, data.key_scale, data.value_scale);
       } else if (data.fp16_cache) {
         if (use_fp16_tc_prefill_fast) {
-          CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
-              dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-              static_cast<int>(dsa_prefill::kFp16TcTile64PrefillSharedBytes)));
-          dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 64>
-              <<<grid, dsa_prefill::kThreads, dsa_prefill::kFp16TcTile64PrefillSharedBytes, stream>>>(
-                  query_for_attn, reinterpret_cast<const __half*>(attn_key),
-                  reinterpret_cast<const __half*>(attn_value), data.selected_indices, data.selected_counts,
-                  data.seqlens_k, data.output, nullptr, nullptr, nullptr, 1, parameters.sequence_length,
-                  parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity, parameters.max_selected,
-                  parameters.scale, nullptr, dsa_prefill::DecodeSplitPlan{}, attn_page_table, attn_kv_stride,
-                  reinterpret_cast<const __half*>(attn_fallback_key),
-                  reinterpret_cast<const __half*>(attn_fallback_value));
+          if (use_fp16_tc_prefill_tile32) {
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(dsa_prefill::kFp16TcTile32PrefillSharedBytes)));
+            dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 32>
+                <<<grid, dsa_prefill::kThreads, dsa_prefill::kFp16TcTile32PrefillSharedBytes, stream>>>(
+                    query_for_attn, reinterpret_cast<const __half*>(attn_key),
+                    reinterpret_cast<const __half*>(attn_value), data.selected_indices, data.selected_counts,
+                    data.seqlens_k, data.output, nullptr, nullptr, nullptr, 1, parameters.sequence_length,
+                    parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity, parameters.max_selected,
+                    parameters.scale, nullptr, dsa_prefill::DecodeSplitPlan{}, attn_page_table, attn_kv_stride,
+                    reinterpret_cast<const __half*>(attn_fallback_key),
+                    reinterpret_cast<const __half*>(attn_fallback_value));
+          } else {
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(dsa_prefill::kFp16TcTile64PrefillSharedBytes)));
+            dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 64>
+                <<<grid, dsa_prefill::kThreads, dsa_prefill::kFp16TcTile64PrefillSharedBytes, stream>>>(
+                    query_for_attn, reinterpret_cast<const __half*>(attn_key),
+                    reinterpret_cast<const __half*>(attn_value), data.selected_indices, data.selected_counts,
+                    data.seqlens_k, data.output, nullptr, nullptr, nullptr, 1, parameters.sequence_length,
+                    parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity, parameters.max_selected,
+                    parameters.scale, nullptr, dsa_prefill::DecodeSplitPlan{}, attn_page_table, attn_kv_stride,
+                    reinterpret_cast<const __half*>(attn_fallback_key),
+                    reinterpret_cast<const __half*>(attn_fallback_value));
+          }
         } else {
           CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
               dsa_prefill::DynamicSparseAttentionPrefillKernel<false, true>,

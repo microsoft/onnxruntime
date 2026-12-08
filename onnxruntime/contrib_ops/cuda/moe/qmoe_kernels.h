@@ -87,11 +87,13 @@ void LaunchSigmoidBiasTopK(
 bool CanUseFusedRouteMaps(int64_t num_rows, int64_t num_experts, int64_t k);
 bool LaunchFusedRouteMaps(const half* logits, float* topk_scales, int* topk_indices, int* permuted_row_to_unpermuted_row,
                           int* unpermuted_row_to_permuted_row, int* permuted_expert, int64_t* expert_first_token_offset,
-                          int num_rows, int num_experts, int k, bool normalize_scales, bool pdl, cudaStream_t stream);
+                          int num_rows, int num_experts, int k, bool normalize_scales, bool pdl, cudaStream_t stream,
+                          const int64_t* d_active_rows = nullptr);
 bool LaunchFusedRouteMaps(const __nv_bfloat16* logits, float* topk_scales, int* topk_indices,
                           int* permuted_row_to_unpermuted_row, int* unpermuted_row_to_permuted_row,
                           int* permuted_expert, int64_t* expert_first_token_offset, int num_rows, int num_experts,
-                          int k, bool normalize_scales, bool pdl, cudaStream_t stream);
+                          int k, bool normalize_scales, bool pdl, cudaStream_t stream,
+                          const int64_t* d_active_rows = nullptr);
 
 bool LaunchFusedInt3RouteGroups(const half* logits, float* topk_scales, int* topk_indices, int2* route_groups,
                                 int num_rows, int num_experts, int k, bool normalize_scales, cudaStream_t stream);

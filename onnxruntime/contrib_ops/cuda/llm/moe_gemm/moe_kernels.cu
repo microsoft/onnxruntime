@@ -43,6 +43,7 @@
 #include "cutlass/numeric_types.h"
 #include "contrib_ops/cuda/llm/cutlass_extensions/detail/collective/mixed_input_utils.hpp"
 #include "contrib_ops/cuda/llm/cutlass_extensions/epilogue/thread/fused_activations.h"
+#include "core/providers/cuda/decode_active_rows.h"
 
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
@@ -709,11 +710,12 @@ bool launchFusedRoutingBuildExpertMaps(const T* router_logits, int* token_select
     }
 
     if constexpr (std::is_same_v<T, half> || std::is_same_v<T, __nv_bfloat16>) {
+      const int64_t* d_active_rows = (num_tokens <= 8) ? onnxruntime::cuda::CapturedDecodeActiveRows(stream) : nullptr;
       if (onnxruntime::contrib::cuda::LaunchFusedRouteMaps(
               router_logits, token_final_scales, token_selected_experts, permuted_row_to_unpermuted_row,
               unpermuted_row_to_permuted_row, permuted_token_selected_experts, expert_first_token_offset,
               num_tokens, num_experts, experts_per_token, normalize_routing_weights,
-              onnxruntime::llm::common::getEnvEnablePDL(), stream)) {
+              onnxruntime::llm::common::getEnvEnablePDL(), stream, d_active_rows)) {
         return true;
       }
     }

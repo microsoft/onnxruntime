@@ -3775,12 +3775,36 @@ TEST(GatedDeltaNetPlanTest, SplitEngineIsTwoCtasPerSmAndBoundedWorkspace) {
   EXPECT_LE(lng.workspace_bytes, 64u << 20);
   EXPECT_LT(lng.workspace_bytes, 16 * short_ws);
 
-  // Where the scan does not fit, the request degrades to the fused engine rather than failing.
+  // On discrete consumer Blackwell (SM120, 99 KB opt-in smem), BT=32 fits both K1 and narrow K2.
   d.total_tokens = 1024;
   d.sm_major = 12;
+  d.sm_minor = 0;
   const gdn::Plan blackwell = gdn::SelectPlan(d, 101376);
   EXPECT_TRUE(blackwell.supported);
-  EXPECT_EQ(blackwell.engine, gdn::Engine::kChunked);
+  EXPECT_EQ(blackwell.engine, gdn::Engine::kChunkedSplit);
+  EXPECT_EQ(blackwell.chunk_size, 32);
+  EXPECT_EQ(blackwell.v_block, 32);
+  EXPECT_LE(blackwell.smem_bytes, 101376u);
+  EXPECT_LE(blackwell.smem_bytes_prepare, 101376u);
+
+  // Under kAuto, discrete SM120 auto-selects kChunkedSplit (BT=32, v_block=32), while integrated
+  // SM121 stays on the fused SMEM kChunked engine (BT=32, v_block=64) to avoid LPDDR5X workspace spill.
+  gdn::Descriptor d_auto = d;
+  d_auto.preferred_engine = gdn::Engine::kAuto;
+  const gdn::Plan sm120_auto = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm120_auto.engine, gdn::Engine::kChunkedSplit);
+  EXPECT_EQ(sm120_auto.chunk_size, 32);
+  EXPECT_EQ(sm120_auto.v_block, 32);
+  d_auto.sm_minor = 1;
+  const gdn::Plan sm121_auto = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm121_auto.engine, gdn::Engine::kChunked);
+  EXPECT_EQ(sm121_auto.chunk_size, 32);
+  EXPECT_EQ(sm121_auto.v_block, 64);
+
+  // Where neither split chunk fits, the request degrades rather than failing.
+  const gdn::Plan tiny = gdn::SelectPlan(d, 48 * 1024);
+  EXPECT_TRUE(tiny.supported);
+  EXPECT_EQ(tiny.engine, gdn::Engine::kRecurrent);
 }
 
 TEST(GatedDeltaNetPlanTest, CompactCaptureUsesDeviceCountRecurrentTail) {
