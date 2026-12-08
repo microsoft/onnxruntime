@@ -3007,8 +3007,7 @@ common::Status SparseTensorProtoToDenseTensorProto(const ONNX_NAMESPACE::SparseT
       type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT6E2M3 ||
       type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT6E3M2) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_GRAPH,
-                           "Sparse tensor: ", name, " values of sub-byte type ",
-                           ONNX_NAMESPACE::TensorProto_DataType_Name(type), " are not supported.");
+                           "Sparse tensor: ", name, " values of sub-byte type are not supported.");
   }
 
   if (type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E8M0) {
