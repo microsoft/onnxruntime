@@ -723,6 +723,7 @@ Return Value:
                 if ((Cpuid1[2] & (1u << 29)) != 0) {
                     this->LayerNormF16Kernel = &MlasLayerNormKernelF16Avx2;
                 }
+                this->LinearAttentionDispatch = &MlasLinearAttentionDispatchAvx2;
 
                 //
                 // Check if the processor supports Hybrid core architecture.
