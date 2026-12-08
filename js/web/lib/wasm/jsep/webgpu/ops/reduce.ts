@@ -242,19 +242,21 @@ const reduceMaxNaive = (context: ComputeContext, attributes: ReduceAttributes): 
 const reduceMeanNaive = (context: ComputeContext, attributes: ReduceAttributes): void => {
   validateInputs(context.inputs);
   const reduceOp: ReduceOp = (input, output, axes) => {
-    let size = 1.0;
+    // The divisor is read from the shape uniform: the program is cached by rank only, so a size written into the
+    // shader would be reused for inputs with other dims.
+    const sizes: string[] = [];
     for (let k = 0; k < input.rank; k++) {
       if (axes.indexOf(k) >= 0 || axes.length === 0) {
-        // TODO: this depends on the input dims. If we want to use uniform, this need to be updated.
-        size *= context.inputs[0].dims[k];
+        sizes.push(`f32(${getElementAt(input.shape, k, input.rank)})`);
       }
     }
+    const size = sizes.length > 0 ? sizes.join(' * ') : 'f32(1)';
 
     return [
       'var sum = f32(0);',
       '',
       `sum += f32(${input.getByIndices('input_indices')});`,
-      `let value = ${output.type.value}(sum / ${size});`,
+      `let value = ${output.type.value}(sum / (${size}));`,
     ];
   };
   runReduceProgram(context, 'ReduceMean', attributes, reduceOp);
