@@ -432,10 +432,9 @@ struct DequantizeLinearApply<T, ScaleT, OutT, false, elements_per_byte> {
               }
             });
       }
-      return;
+#if defined(ORT_CLIENT_PACKAGE_BUILD)
     } else if constexpr ((std::is_same_v<T, uint8_t> || std::is_same_v<T, int8_t>) &&
                          std::is_same_v<ScaleT, MLFloat16> && std::is_same_v<OutT, MLFloat16>) {
-#if defined(ORT_CLIENT_PACKAGE_BUILD)
       for (size_t m = 0; m < M; m++) {
         for (size_t k = 0; k < K; k++) {
           ParDequantizeLinearStd<T>(input, output, N, scale[k], zero_point ? zero_point[k] : static_cast<T>(0),
@@ -444,17 +443,16 @@ struct DequantizeLinearApply<T, ScaleT, OutT, false, elements_per_byte> {
           output += N;
         }
       }
-      return;
 #endif
-    }
-
-    ORT_UNUSED_PARAMETER(thread_pool);
-    for (size_t m = 0; m < M; m++) {
-      for (size_t k = 0; k < K; k++) {
-        auto zp = zero_point ? static_cast<int32_t>(zero_point[k]) : 0;
-        auto sc = static_cast<float>(scale[k]);
-        for (size_t n = 0; n < N; n++) {
-          *output++ = static_cast<OutT>(static_cast<float>(static_cast<int32_t>(*input++) - zp) * sc);
+    } else {
+      ORT_UNUSED_PARAMETER(thread_pool);
+      for (size_t m = 0; m < M; m++) {
+        for (size_t k = 0; k < K; k++) {
+          auto zp = zero_point ? static_cast<int32_t>(zero_point[k]) : 0;
+          auto sc = static_cast<float>(scale[k]);
+          for (size_t n = 0; n < N; n++) {
+            *output++ = static_cast<OutT>(static_cast<float>(static_cast<int32_t>(*input++) - zp) * sc);
+          }
         }
       }
     }
@@ -599,32 +597,31 @@ struct DequantizeLinearApply<T, ScaleT, OutT, true, elements_per_byte> {
               }
             });
       }
-      return;
-    }
+    } else {
+      ORT_UNUSED_PARAMETER(thread_pool);
+      size_t input_index = 0;
+      constexpr size_t shift_bits = (elements_per_byte == 2) ? 1 : 2;  // log2(elements_per_byte)
+      constexpr size_t mask = elements_per_byte - 1;                   // For modulo operation
 
-    ORT_UNUSED_PARAMETER(thread_pool);
-    size_t input_index = 0;
-    constexpr size_t shift_bits = (elements_per_byte == 2) ? 1 : 2;  // log2(elements_per_byte)
-    constexpr size_t mask = elements_per_byte - 1;                   // For modulo operation
+      for (size_t m = 0; m < M; m++) {
+        for (size_t bd = 0; bd < K; bd++) {
+          size_t bd_i = bd >> shift_bits;  // bd / elements_per_byte
+          size_t bd_j = bd & mask;         // bd % elements_per_byte
+          auto zp = zero_point ? static_cast<int32_t>(zero_point[bd_i].GetElem(bd_j)) : 0;
+          auto sc = static_cast<float>(scale[bd]);
 
-    for (size_t m = 0; m < M; m++) {
-      for (size_t bd = 0; bd < K; bd++) {
-        size_t bd_i = bd >> shift_bits;  // bd / elements_per_byte
-        size_t bd_j = bd & mask;         // bd % elements_per_byte
-        auto zp = zero_point ? static_cast<int32_t>(zero_point[bd_i].GetElem(bd_j)) : 0;
-        auto sc = static_cast<float>(scale[bd]);
-
-        for (size_t bs = 0; bs < N; bs++) {
-          size_t input_i = input_index >> shift_bits;
-          size_t input_j = input_index & mask;
-          int32_t val = static_cast<int32_t>(input[input_i].GetElem(input_j));
-          *output++ = static_cast<OutT>(static_cast<float>(val - zp) * sc);
-          input_index += 1;
+          for (size_t bs = 0; bs < N; bs++) {
+            size_t input_i = input_index >> shift_bits;
+            size_t input_j = input_index & mask;
+            int32_t val = static_cast<int32_t>(input[input_i].GetElem(input_j));
+            *output++ = static_cast<OutT>(static_cast<float>(val - zp) * sc);
+            input_index += 1;
+          }
         }
       }
-    }
 
-    assert(input_index == M * K * N);
+      assert(input_index == M * K * N);
+    }
   }
 
   // Blocked quantization
