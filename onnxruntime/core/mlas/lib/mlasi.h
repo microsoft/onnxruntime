@@ -1731,6 +1731,16 @@ extern const MLAS_LINEAR_ATTENTION_DISPATCH MlasLinearAttentionDispatchSve;
 extern const MLAS_LINEAR_ATTENTION_DISPATCH MlasLinearAttentionDispatchRvv;
 
 //
+// Grouped-head FP32 GQA decode (sequence_length == 1) for AVX2; returns false when the
+// arguments are outside what it handles, so the caller can use the baseline kernels.
+//
+bool
+MlasGQADecodeGroupedAvx2(
+    const MlasFlashAttentionGQAArgs* args,
+    MLAS_THREADPOOL* ThreadPool
+);
+
+//
 // Quantized depthwise convolution kernels.
 //
 
