@@ -874,6 +874,40 @@ TEST_F(OpaqueReuseTest, GraphInputOutputAliasRejectsImplicitCapture) {
   }
 }
 
+TEST_F(OpaqueReuseTest, GraphInputOutputAliasRejectsSoleImplicitCapture) {
+  auto& graph = model_->MainGraph();
+  graph.SetInputs({&State("s0"), &Scalar("condition", ONNX_NAMESPACE::TensorProto_DataType_BOOL)});
+  auto& if_node = graph.AddNode("capture_state", "If", "", {&Scalar("condition", ONNX_NAMESPACE::TensorProto_DataType_BOOL)},
+                                {&State("s1")});
+  for (const char* name : {"then_branch", "else_branch"}) {
+    ONNX_NAMESPACE::GraphProto branch;
+    branch.set_name(name);
+    auto& generate = *branch.add_node();
+    generate.set_op_type("Generate");
+    generate.set_domain(kPrngDomain);
+    generate.add_input("s0");
+    generate.add_output("branch_sample");
+    generate.add_output("branch_state");
+    auto& output = *branch.add_output();
+    output.set_name("branch_state");
+    output.mutable_type()->CopyFrom(DataTypeImpl::GetType<TestPrng>()->GetTypeProto());
+    if_node.AddAttribute(name, branch);
+  }
+
+  auto session = Initialize({"s1"});
+  OrtValue state = PrngValue(42);
+  OrtValue condition;
+  CreateMLValue<bool>(CPUAllocator::DefaultInstance(), {}, {true}, &condition);
+  const NameMLValMap feeds{{"s0", state}, {"condition", condition}};
+  std::vector<OrtValue> fetches{state};
+
+  const auto status = session->Run(RunOptions{}, feeds, {"s1"}, &fetches);
+
+  EXPECT_EQ(status.Code(), common::INVALID_ARGUMENT);
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("is an implicit input"));
+  EXPECT_EQ(state.Get<TestPrng>().State(), 42u);
+}
+
 TEST_F(OpaqueReuseTest, GraphInputOutputAliasRejectsRepeatedInput) {
   auto& graph = model_->MainGraph();
   graph.AddNode("repeated_input", "GenerateRepeatedInput", "", {&State("s0"), &State("s0")},

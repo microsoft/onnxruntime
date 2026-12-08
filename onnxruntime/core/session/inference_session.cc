@@ -3689,6 +3689,11 @@ common::Status InferenceSession::ValidateOpaqueInputOutputAliases(
           ONNXRUNTIME, INVALID_ARGUMENT, "Opaque input '", input_name, "' and output '", output_name,
           "' must have the same planned device when sharing an object.");
     }
+    if (input_info.index >= input_info.p_node->InputDefs().size()) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT, "Opaque input '", input_name,
+          "' is an implicit input and cannot alias mutable output '", output_name, "'.");
+    }
     if (!HasMayInplace(*input_info.kci->kernel_def, input_info.index, output_info.index)) {
       return ORT_MAKE_STATUS(
           ONNXRUNTIME, INVALID_ARGUMENT, "Kernel '", input_info.p_node->Name(), "' (", input_info.p_node->OpType(),
