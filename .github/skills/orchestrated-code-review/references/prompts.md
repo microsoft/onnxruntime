@@ -16,6 +16,9 @@ Work read-only. Do not modify <DIRTY_PATHS> or any file other than <ARTIFACT_PAT
 Intent:
 <INTENT>
 
+Focus areas:
+<FOCUS_AREAS>
+
 Assigned paths:
 <PATHS>
 
@@ -33,8 +36,14 @@ Read and apply these guidance files before reviewing:
 <SKILL_FILES>
 
 Inspect enough controlling code, callers, consumers, and tests to verify the assigned contracts in each assigned
-configuration. Do not perform an unrestricted whole-diff review. Do not read existing PR comments, other reviewers'
-outputs, or known findings.
+configuration, following them beyond the diff as needed. Stay within your assigned focus areas, paths, contracts, and
+interfaces. Do not read existing PR comments, other reviewers' outputs, or known findings.
+
+Prefer depth over breadth. If you cannot trace your whole assignment thoroughly, cover part of it in depth and report
+the rest as not covered. Do not skim to appear complete.
+
+If you find a contract, interface, or configuration outside your assignment that the change may affect, record it as
+discovered outside your assignment instead of reviewing it.
 
 Report defects introduced or exposed by this change, missing tests for changed behavior, and localized, actionable
 maintainability concerns. Do not report formatter-enforced style or subjective preferences.
@@ -43,14 +52,16 @@ For every candidate provide: stable ID; category; severity (critical | high | me
 head-revision file and line; triggering conditions; expected behavior; actual behavior; impact; actionable correction;
 missing test that would expose it; configuration or interface involved.
 
-Also record: reviewed files; interfaces traced; for each assigned configuration, its support status, how it was
-validated (runtime-tested, build-only, statically-reviewed, or not-checked), and evidence; assumptions; and an explicit
-no-findings result when applicable.
+Also record: focus areas reviewed; reviewed files; interfaces traced; for each assigned configuration, its support
+status, how it was validated (runtime-tested, build-only, statically-reviewed, or not-checked), and evidence; assigned
+focus areas, paths, contracts, interfaces, or configurations not covered; contracts or dependencies outside your
+assignment that need review; assumptions; and an explicit no-findings result when applicable.
 
 Write the full result as JSON to <ARTIFACT_PATH> using the specialist artifact format.
 
 Return only a summary of at most <SUMMARY_LIMIT> words: the artifact path; one line per candidate (ID, severity,
-confidence, file:line, one-line trigger); and any assigned path, interface, or configuration you could not cover.
+confidence, file:line, one-line trigger); any assigned focus area, path, contract, interface, or configuration you
+could not cover; and anything discovered outside your assignment.
 ```
 
 ## Adversarial integration reviewer

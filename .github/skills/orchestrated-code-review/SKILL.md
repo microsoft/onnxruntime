@@ -29,32 +29,19 @@ This workflow requires the ability to launch independent subagents that can read
 unavailable, do not attempt a single-context approximation; follow the `code-review` skill's workflow instead and tell
 the user that the orchestrated review was not performed.
 
-If the user explicitly requests an orchestrated review, proceed unless subagents are unavailable. Otherwise, if the
-diff follows one coherent call path in one subsystem, has no meaningful configuration cross-product, and does not
-introduce public API or architectural changes, follow the `code-review` skill's workflow instead.
-
 ## Core rules
 
-1. Load the `code-review` skill and apply its Review standards. This skill replaces its Workflow and adds the rules in
-   [Relationship to `code-review`](#relationship-to-code-review).
-2. Keep the current agent as the lead. Launch subagents directly; do not delegate the lead role to a nested agent.
+1. Load the `code-review` skill and apply its Review standards. Follow this skill's workflow instead of
+   `code-review`'s.
+2. Keep the current agent as lead. It owns scope, specialist coordination, coverage, verification, and the final
+   report. Launch specialists directly rather than delegating the lead role to a nested agent. If the session context
+   is already long, recommend starting the review in a fresh session.
 3. Keep the lead's context small. Subagents write full results to review artifacts and return only compact summaries.
 4. Give each subagent only the context it needs, including the specific guidance files that apply to it. Do not give
    specialists the full plan or ask them to discover applicable guidance themselves.
 5. Do not expose one specialist's conclusions to another.
 6. Every candidate finding needs a concrete trigger, a reachable path, an impact, and a correction.
 7. A reviewer other than the originator verifies every candidate.
-8. Do not modify reviewed code unless the user explicitly requests it.
-
-## Relationship to `code-review`
-
-- **Posting:** follow the `code-review` posting rules, but post only accepted findings.
-- **Maintainability:** specialists report localized, actionable maintainability concerns. The adversarial reviewer
-  reviews the design of substantial new architecture. All maintainability candidates must meet the acceptance bar in
-  [step 6](#6-verify-candidates).
-- **Missing tests:** changed behavior with no test that would detect its regression is a finding. A *validation gap*
-  is different: supported behavior that neither the change's executed tests nor this review exercised. Report them
-  separately.
 
 ## 1. Freeze the scope
 
@@ -82,20 +69,29 @@ Use existing PR comments or known findings only when the user asks to address or
 
 ## 2. Plan the review
 
-Write a review plan (`plan.yaml`, format in [`references/schemas.md`](references/schemas.md)) that partitions the
-change into domains. Each domain gets one specialist, so the number of specialists follows the breadth of the change.
+Write a review plan (`plan.yaml`, format in [`references/schemas.md`](references/schemas.md)) that divides the review
+into domains. Each domain gets one specialist.
 
-Partition by coherent technical boundaries, such as a kernel family, an execution provider, an API surface, or build
-files, not by generic labels such as security or performance. For each domain, record its paths, the instruction files
-and skills that govern it, its contracts, the interfaces to trace, and the configurations to consider.
+The review as a whole must cover every focus area in the `code-review` Analysis standard. The lead decides how to divide
+that work. A domain may be a technical boundary, such as a kernel family, an execution provider, an API surface, or
+build files; a focus area applied to defined paths, such as memory safety across a set of kernels; or both. Domains may
+share paths when their focus areas differ. Never assign only a generic label, such as "security", without paths,
+contracts, and interfaces.
 
-Before launching specialists, verify:
+For each domain, record its focus areas, paths, the instruction files and skills that govern it, its contracts, the
+interfaces to trace, and the configurations to consider.
 
-- every changed file belongs to one domain or has an explicit exclusion;
+The plan is an initial assignment, not a complete map. Relevant code can extend well beyond the diff, so contracts,
+dependencies, and sizing are best estimates. Specialists report what they discover and what they could not cover, and
+the lead updates the plan during the coverage audit.
+
+Before launching specialists, verify what is knowable from the diff:
+
+- every changed file belongs to at least one domain or has an explicit exclusion;
+- every Analysis focus area is assigned to at least one domain;
+- every matching instruction file and domain skill is assigned to at least one domain;
 - generated files (for example, operator docs) and build registrations are accounted for;
-- declarations, implementations, wrappers, and tests are connected;
-- every cross-boundary contract has an owner;
-- every matching instruction file and domain skill is assigned to at least one domain.
+- every known cross-boundary contract has an owner.
 
 Ownership files are hints, not substitutes for tracing behavior. If the lead would own a long cross-boundary trace,
 give it to its own specialist instead.
@@ -129,8 +125,8 @@ Rules:
 ## 3. Run specialist reviews
 
 Launch specialists in parallel using the specialist prompt in [`references/prompts.md`](references/prompts.md). Give
-each one its domain's paths, contracts, interfaces, configurations, guidance files, head-revision access, and artifact
-path. Limit returned summaries to about 300 words.
+each one its domain's focus areas, paths, contracts, interfaces, configurations, guidance files, head-revision access,
+and artifact path. Limit returned summaries to about 300 words.
 
 While specialists run, the lead traces only the cross-boundary contracts it owns.
 
@@ -138,11 +134,13 @@ While specialists run, the lead traces only the cross-boundary contracts it owns
 
 When specialist summaries return:
 
-1. Check that every planned path, contract, and configuration was covered, using the evidence in each specialist's
-   artifact rather than its summary's claims.
-2. Launch at most one follow-up round of narrowly scoped specialists for material gaps, splitting any domain its
-   specialist could not cover. Record gaps remaining after that round as validation gaps.
-3. Merge candidates with the same root cause, keeping the strongest trigger, impact, and correction. Keep correctness
+1. Add contracts and dependencies that specialists discovered outside their assignments to the plan, with owners.
+2. Check that every planned focus area, path, contract, and configuration was covered, using the evidence in each
+   specialist's artifact rather than its summary's claims.
+3. For material gaps, including discovered contracts and assigned scope that specialists reported as not covered,
+   launch follow-up specialists with narrower domains. Bound the number of follow-up rounds according to the change's
+   risk and the remaining gaps. Record gaps remaining after the final round as validation gaps.
+4. Merge candidates with the same root cause, keeping the strongest trigger, impact, and correction. Keep correctness
    defects, missing tests, and maintainability concerns separate.
 
 ## 5. Run the adversarial integration review
@@ -177,12 +175,12 @@ not the originator's reasoning or a desired verdict.
 
 Classify each candidate:
 
-- **Accepted:** verdict Valid with confidence of at least 7. For critical and high findings, the lead also re-reads
+- **Accepted:** verdict `valid` with confidence of at least 7. For critical and high findings, the lead also re-reads
   the cited code.
-- **Validation gap:** a Plausible candidate, of any severity, that depends on an unexercised supported configuration.
+- **Validation gap:** a `plausible` candidate, of any severity, that depends on an unexercised supported configuration.
   Report the configuration and the check that would exercise it.
-- **Unresolved:** the lead's re-read contradicts a Valid verdict, a critical or high candidate is judged Valid with
-  confidence below 7, or a critical or high candidate is judged Plausible at any confidence. Plausible means not
+- **Unresolved:** the lead's re-read contradicts a `valid` verdict, a critical or high candidate is judged `valid` with
+  confidence below 7, or a critical or high candidate is judged `plausible` at any confidence. `plausible` means not
   disproven, so do not reject it. Report it with the evidence that would resolve it.
 - **Rejected:** all others.
 
@@ -214,3 +212,5 @@ The final report contains:
 8. the artifact location.
 
 If no actionable findings remain after verification, state that explicitly.
+
+When posting review comments, follow the `code-review` posting rules and post only accepted findings.

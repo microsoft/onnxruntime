@@ -32,7 +32,8 @@ scope:
   deletions: 0
 
 domains:
-  - id: <domain-id>          # a coherent technical boundary, e.g. a kernel family, an EP, an API surface, build files
+  - id: <domain-id>          # a technical boundary, a focus area over defined paths, or both
+    focus_areas: []          # code-review Analysis areas, e.g. memory safety and concurrency
     paths: []
     guidance:                # instruction files and skills the specialist must read
       instructions: []       # e.g. .github/instructions/c-api.instructions.md
@@ -99,6 +100,7 @@ Derive contracts from the change rather than from a fixed list. Examples:
 ```json
 {
   "domain": "<domain-id>",
+  "focus_areas": [],
   "reviewed_files": [],
   "interfaces_traced": [],
   "configurations": [
@@ -110,6 +112,8 @@ Derive contracts from the change rather than from a fixed list. Examples:
     }
   ],
   "assumptions": [],
+  "not_covered": [],
+  "discovered_outside_assignment": [],
   "candidates": [],
   "no_findings": false
 }

@@ -10,7 +10,7 @@ performed with other review skills. The [Workflow](#workflow) is the single-agen
 
 ## Review standards
 
-### Guidance
+### Applicable instructions and skills
 
 Read every `.github/instructions/**/*.instructions.md` file whose `applyTo` scope matches a changed path. Also load each
 domain skill whose description matches the changed subsystem or behavior.
@@ -37,6 +37,8 @@ Also report actionable clarity and maintainability concerns, even when they are 
 
 Do not report formatting issues already enforced by repository tooling.
 
+Do not modify reviewed code unless the user explicitly requests it.
+
 ### Findings
 
 Report each actionable finding separately. Each finding must include:
@@ -50,9 +52,8 @@ If no actionable findings are found, say so explicitly.
 
 ### Posting comments
 
-- **Interactive sessions:** report findings to the user. Post review comments only after the user confirms.
-- **Non-interactive environments,** such as automated pull request review: post each finding as an inline comment when
-  supported.
+Post each finding as an inline comment when supported. In interactive sessions, report findings to the user first and
+post review comments only after the user confirms.
 
 ## Workflow
 
@@ -64,7 +65,7 @@ then enumerate all changed files.
 If no changed files are found, respond with: "No changes detected. Please specify a commit range, branch, or patch to
 review."
 
-Load the [guidance](#guidance) that applies to the changed paths.
+Load the [applicable instructions and skills](#applicable-instructions-and-skills) for the changed paths.
 
 If you can launch independent subagents, switch to the `orchestrated-code-review` skill when the change is a large PR,
 an architectural change, a public API plus implementation change, or spans multiple providers, build configurations,
