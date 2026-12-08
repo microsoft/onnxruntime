@@ -228,7 +228,14 @@ $MAIN {
 
     var local_max = min_value;
     for (var k = 0u; k < max_k_step; k++) {
+#if has_local_window
+      let key = k_start + k;
+      if (key >= first_visible && key < seq_causal_length) {
+        local_max = max(local_max, qk_scores[k]);
+      }
+#else
       local_max = max(local_max, qk_scores[k]);
+#endif
     }
     let new_max = max(previous_max, local_max);
 
@@ -236,8 +243,10 @@ $MAIN {
     for (var k = 0u; k < max_k_step; k++) {
 #if has_local_window
       let key = k_start + k;
-      let exp_val = select(q_element_t(0), q_element_t(exp(f32(qk_scores[k]) - f32(new_max))),
-                           key >= first_visible && key < seq_causal_length);
+      var exp_val = q_element_t(0);
+      if (key >= first_visible && key < seq_causal_length) {
+        exp_val = q_element_t(exp(f32(qk_scores[k]) - f32(new_max)));
+      }
 #else
       let exp_val = q_element_t(exp(f32(qk_scores[k]) - f32(new_max)));
 #endif
@@ -246,15 +255,22 @@ $MAIN {
     }
 
     let dleft = previous_denom * q_element_t(exp(f32(previous_max) - f32(new_max)));
+#if has_local_window
+    // This tile can precede the entire window for later query rows in the workgroup.
+    let d = dleft + sum;
+    let safe_denom = select(d, q_element_t(1), d == 0);
+#else
     var d = dleft + sum;
     d = select(d, q_element_t(0.0000001), d == 0);
+    let safe_denom = d;
+#endif
 
     for (var k = 0u; k < max_k_step; k++) {
-      qk_scores[k] = qk_scores[k] / d;
+      qk_scores[k] = qk_scores[k] / safe_denom;
     }
     previous_max = new_max;
     previous_denom = d;
-    let o_ratio = dleft / d;
+    let o_ratio = dleft / safe_denom;
 
     for (var i : u32 = 0; i < head_size_vec; i++) {
       var acc = q_value_t(0);
