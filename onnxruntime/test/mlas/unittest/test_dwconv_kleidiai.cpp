@@ -461,6 +461,77 @@ TEST(MlasKleidiDepthwiseTest, MlasConvChannelsLastPrepackedWeights) {
       /*channels=*/32, /*in_height=*/8, /*in_width=*/8, /*padding=*/1, /*use_prepacked_weights=*/true);
 }
 
+TEST(MlasKleidiDepthwiseTest, MlasConvReluNegativePreActivation) {
+  if (!MLAS_CPUIDINFO::GetCPUIDInfo().HasArm_SME2()) {
+    GTEST_SKIP() << "DepthwiseConvKleidiAI requires ARM64 SME2. Skipping test.";
+  }
+
+  constexpr size_t channels = 3;
+  constexpr size_t height = 8;
+  constexpr size_t width = 8;
+  constexpr size_t spatial_size = height * width;
+  std::vector<float> input(channels * spatial_size);
+  std::vector<float> expected(input.size());
+  std::vector<float> weights(channels * 3 * 3, 0.0f);
+  const float bias[] = {-0.5f, 0.0f, 0.5f};
+  for (size_t c = 0; c < channels; ++c) {
+    weights[c * 9 + 4] = 1.0f;
+    for (size_t i = 0; i < spatial_size; ++i) {
+      const float value = static_cast<float>(i % 3) - 1.0f;
+      input[c * spatial_size + i] = value;
+      // Center-only filters give negative, zero, and positive pre-activations after bias.
+      expected[c * spatial_size + i] = std::max(0.0f, value + bias[c]);
+    }
+  }
+
+  const int64_t shape[] = {height, width};
+  const int64_t kernel_shape[] = {3, 3};
+  const int64_t unit_shape[] = {1, 1};
+  const int64_t padding[] = {1, 1, 1, 1};
+  MLAS_ACTIVATION activation{};
+  activation.ActivationKind = MlasReluActivation;
+
+  for (bool channels_last : {false, true}) {
+    SCOPED_TRACE(channels_last ? "NHWC" : "NCHW");
+    std::vector<float> layout_input = input;
+    std::vector<float> layout_expected = expected;
+    if (channels_last) {
+      ConvertNchwToNhwc(input.data(), layout_input.data(), 1, channels, height, width);
+      ConvertNchwToNhwc(expected.data(), layout_expected.data(), 1, channels, height, width);
+    }
+
+    for (bool use_prepacked_weights : {false, true}) {
+      SCOPED_TRACE(use_prepacked_weights ? "prepacked weights" : "unpacked weights");
+      MLAS_CONV_PARAMETERS parameters{};
+      size_t working_buffer_size = 0;
+      MlasConvPrepare(&parameters, 2, 1, channels, 1, shape, kernel_shape,
+                      unit_shape, padding, unit_shape, shape, 1, &activation,
+                      &working_buffer_size, channels_last, 0.0f, nullptr);
+      ASSERT_EQ(ArmKleidiAI::SelectConvRoute(&parameters).route, ArmKleidiAI::ConvRoute::Depthwise);
+
+      std::vector<std::byte> packed_weights;
+      if (use_prepacked_weights) {
+        const size_t packed_size = ArmKleidiAI::MlasDepthwiseConvPackWeightsAndBiasSize(channels, 3, 3);
+        ASSERT_NE(packed_size, 0U);
+        packed_weights.resize(packed_size);
+        ArmKleidiAI::MlasDepthwiseConvPackWeightsAndBias(
+            channels, 3, 3, weights.data(), bias, packed_weights.data());
+        parameters.FilterIsPacked = true;
+        parameters.PackedFilter = packed_weights.data();
+      }
+
+      std::vector<float> working_buffer(working_buffer_size);
+      std::vector<float> output(input.size(), std::numeric_limits<float>::quiet_NaN());
+      // Calling the backend directly prevents a generic fallback from hiding missing activation.
+      ASSERT_TRUE(ArmKleidiAI::MlasConv(&parameters, layout_input.data(), weights.data(), bias,
+                                        working_buffer.data(), output.data(), nullptr));
+      for (size_t i = 0; i < output.size(); ++i) {
+        EXPECT_FLOAT_EQ(layout_expected[i], output[i]) << "Mismatch at element " << i;
+      }
+    }
+  }
+}
+
 TEST(MlasKleidiDepthwiseTest, MlasConvPreservesInfiniteBias) {
   RunMlasConvNonFiniteCase(NonFiniteSource::InfiniteBias);
 }
