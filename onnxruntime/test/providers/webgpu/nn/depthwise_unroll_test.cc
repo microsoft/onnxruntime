@@ -20,8 +20,10 @@ void CheckDepthwise(int64_t kernel, int64_t stride, int64_t dilation, int64_t ch
   const int64_t padding = kernel / 2 * dilation;
   const int64_t oh = (height - 1) / stride + 1, ow = (width - 1) / stride + 1;
   const auto value = [](T v) {
-    if constexpr (std::is_same_v<T, float>) return v;
-    else return v.ToFloat();
+    if constexpr (std::is_same_v<T, float>)
+      return v;
+    else
+      return v.ToFloat();
   };
   std::vector<T> input, weights, bias, expected;
   for (int64_t i = 0; i < batch * channels * height * width; ++i) input.emplace_back(static_cast<float>(i % 23 - 11) * .0625f);
