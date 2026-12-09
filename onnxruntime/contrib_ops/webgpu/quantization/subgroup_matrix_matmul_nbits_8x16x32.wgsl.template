@@ -1,0 +1,198 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// SubgroupMatrix matmul_nbits kernel for int8 subgroup matrices with int32 accumulation.
+//
+// Handles weights with one scale and one zero point per output column. The single block of a
+// column may be padded beyond K (uniforms.b_row_k); the padding is never read.
+// With one scale per row of A and one per column of B, the integer products are accumulated over
+// the whole of K and scaled once at write-out:
+//   y[m, n] = scale_a[m] * scale_b[n] * sum_k(a_i8[m, k] * (b[n, k] - zero_point[n]))
+//
+// A: int8, quantized per row and prepacked (QuantizePrepackProgram), four values per u32.
+// B: 4-bit or 8-bit quantized, converted to int8 into workgroup memory (tile_b). 8-bit values minus
+//    their zero point may not fit in int8, so they are offset by 128 instead, and the sum is corrected
+//    at write-out with the row sums of A:
+//      sum_k(a * (b - zero_point)) = sum_k(a * (b - 128)) - (zero_point - 128) * sum_k(a)
+//
+// Each workgroup handles one (M-tile, N-tile) pair. Each subgroup computes kSgMatPerSgM adjacent row blocks of
+// sg_mat_m rows across all kTileN columns, so the number of subgroups per workgroup must equal
+// kTileM / (sg_mat_m * kSgMatPerSgM). Every B subgroup matrix loaded from workgroup memory feeds kSgMatPerSgM
+// multiply-accumulates. A dispatch may cover only a range of M-tiles starting at uniforms.m_tile_offset.
+//
+// int8 subgroup matrices are loaded from u32 arrays. Their offsets and strides count u32 words.
+
+#param has_a_row_sums
+#param n_bits
+#param has_bias
+#param has_zero_points
+#param output_type_i32
+#param sg_mat_k
+#param sg_mat_m
+#param sg_mat_n
+#param subgroup_m_blocks
+#param tile_k
+#param tile_m
+#param tile_n
+
+#use .getByOffset .setByOffset
+
+// mm_read_zero returns the zero point of a column as i32 (output_type_i32).
+#include "quantization/matmul_nbits_zero_pt.wgsl.template"
+
+// A pack is the load unit for eight consecutive K-elements of one B row.
+// It is stored as a u32 for 4-bit weights or a vec2<u32> for 8-bit weights.
+#if n_bits == 4
+alias PackT = u32;
+#elif n_bits == 8
+alias PackT = vec2<u32>;
+#endif
+
+const kElementsPerPack : u32 = 8;                              // K-elements per pack, both n_bits
+const kWordsPerPack : u32 = kElementsPerPack / 4;              // int8 words per converted pack
+
+const kTileM : u32 = u32(tile_m);                              // Tile size along M (output rows per workgroup)
+const kTileN : u32 = u32(tile_n);                              // Tile size along N (output columns per workgroup)
+const kTileK : u32 = u32(tile_k);                              // K-elements staged per barrier pair
+const kSgMatDimM : u32 = u32(sg_mat_m);                        // Subgroup matrix M dimension (rows)
+const kSgMatDimN : u32 = u32(sg_mat_n);                        // Subgroup matrix N dimension (columns)
+const kSgMatDimK : u32 = u32(sg_mat_k);                        // Subgroup matrix K dimension (reduction)
+const kPacksPerTileK : u32 = kTileK / kElementsPerPack;        // Packs of one B row per K step
+const kWordsPerTileK : u32 = kTileK / 4;                       // Words holding kTileK int8 values
+const kWordsPerSgMatK : u32 = kSgMatDimK / 4;                  // Words holding kSgMatDimK int8 values
+const kSgMatLeftWords : u32 = kSgMatDimM * kWordsPerSgMatK;    // Words per left (A) subgroup matrix
+const kSgMatCountM : u32 = kTileM / kSgMatDimM;                // Number of subgroup matrices per tile along M
+const kSgMatCountN : u32 = kTileN / kSgMatDimN;                // Number of subgroup matrices per tile along N
+const kSgMatCountK : u32 = kTileK / kSgMatDimK;                // Subgroup matrix K steps per K step
+const kSgMatPerSgM : u32 = u32(subgroup_m_blocks);             // Row blocks per subgroup
+
+alias SgMatLeft = subgroup_matrix_left<i8, sg_mat_k, sg_mat_m>;
+alias SgMatRight = subgroup_matrix_right<i8, sg_mat_n, sg_mat_k>;
+alias SgMatResult = subgroup_matrix_result<i32, sg_mat_n, sg_mat_m>;
+
+// Shared local memory for one K step of int8 B weights [kTileN, kTileK], column-major.
+var<workgroup> tile_b : array<u32, kTileN * kWordsPerTileK>;
+
+// Integer results of one subgroup-matrix column of the tile [kTileM, kSgMatDimN], row-major.
+// Writing the tile out one column at a time keeps workgroup memory small, which raises occupancy.
+var<workgroup> result_i32 : array<i32, kTileM * kSgMatDimN>;
+
+// B holds one quantization block of uniforms.b_row_k elements per row.
+fn load_b(row : u32, pack_idx : u32) -> PackT {
+  return input_b.getByOffset(row * (uniforms.b_row_k / kElementsPerPack) + pack_idx);
+}
+
+// A column has a single quantization block, so its zero point is that of block 0.
+fn read_zero(col : u32) -> i32 {
+  return mm_read_zero(0u, col, 0u, uniforms.N, uniforms.zero_blocks_per_col);
+}
+
+// Returns the eight int8 values of a pack of column col in K order: 4-bit values minus their zero point,
+// 8-bit values minus 128.
+fn pack_to_i8(packed : PackT, col : u32) -> vec2<u32> {
+#if n_bits == 4
+  let zero_point = vec4<i32>(read_zero(col));
+  let lower = vec4<i32>(unpack4xU8(packed & 0x0F0F0F0Fu)) - zero_point;
+  let upper = vec4<i32>(unpack4xU8((packed >> 4u) & 0x0F0F0F0Fu)) - zero_point;
+  return vec2<u32>(pack4xI8(vec4<i32>(lower[0], upper[0], lower[1], upper[1])),
+                   pack4xI8(vec4<i32>(lower[2], upper[2], lower[3], upper[3])));
+#elif n_bits == 8
+  // Flipping the sign bit of a u8 gives the int8 bit pattern of the value minus 128.
+  return packed ^ vec2<u32>(0x80808080u);
+#endif
+}
+
+$MAIN {
+  // A normalized dispatch may add workgroups beyond the tiles.
+  if (workgroup_idx >= uniforms.num_N_tile * uniforms.num_M_tile) {
+    return;
+  }
+  let m_tile = uniforms.m_tile_offset + workgroup_idx / uniforms.num_N_tile;
+
+  let global_base_m = m_tile * kTileM;
+  let global_base_n = (workgroup_idx % uniforms.num_N_tile) * kTileN;
+
+  // Read K once so the loop condition doesn't re-read the uniform buffer on every iteration.
+  let K = uniforms.K;
+  let sg_idx = subgroup_index;
+  // Row blocks of a subgroup are adjacent. In the prepacked A, consecutive row blocks are K / kSgMatDimK subgroup
+  // matrices apart.
+  let first_row_block = m_tile * kSgMatCountM + sg_idx * kSgMatPerSgM;
+  let a_row_block_words = (K / kSgMatDimK) * kSgMatLeftWords;
+  var sg_mat_offset_a = first_row_block * a_row_block_words;
+
+  // Accumulator of row block i and column block n is sg_mat_acc[i * kSgMatCountN + n].
+  var sg_mat_acc : array<SgMatResult, kSgMatPerSgM * kSgMatCountN>;
+  var sg_mat_a : array<SgMatLeft, kSgMatPerSgM>;
+  for (var k_idx : u32 = 0; k_idx < K; k_idx += kTileK) {
+    let k_pack_idx = k_idx / kElementsPerPack;
+    for (var load_unit = local_idx; load_unit < kTileN * kPacksPerTileK; load_unit += workgroup_size_x) {
+      let n_idx = load_unit / kPacksPerTileK;
+      let pack_idx = load_unit % kPacksPerTileK;
+      let global_n = global_base_n + n_idx;
+
+      // Columns beyond N keep stale values. Their results are dropped at write-out.
+      if (global_n < uniforms.N) {
+        let values = pack_to_i8(load_b(global_n, k_pack_idx + pack_idx), global_n);
+        let tile_b_offset = n_idx * kWordsPerTileK + pack_idx * kWordsPerPack;
+        tile_b[tile_b_offset] = values[0];
+        tile_b[tile_b_offset + 1u] = values[1];
+      }
+    }
+    workgroupBarrier();
+
+    for (var sg_mat_k_idx = 0u; sg_mat_k_idx < kSgMatCountK; sg_mat_k_idx++) {
+      for (var i = 0u; i < kSgMatPerSgM; i++) {
+        sg_mat_a[i] = subgroupMatrixLoad<SgMatLeft, row_major>(&input_a,
+                                                               sg_mat_offset_a + i * a_row_block_words,
+                                                               kWordsPerSgMatK);
+      }
+      sg_mat_offset_a += kSgMatLeftWords;
+
+      for (var sg_mat_n_idx = 0u; sg_mat_n_idx < kSgMatCountN; sg_mat_n_idx++) {
+        var sg_mat_b : SgMatRight = subgroupMatrixLoad<SgMatRight, col_major>(
+            &tile_b, sg_mat_n_idx * kSgMatDimN * kWordsPerTileK + sg_mat_k_idx * kWordsPerSgMatK, kWordsPerTileK);
+        for (var i = 0u; i < kSgMatPerSgM; i++) {
+          let acc_idx = i * kSgMatCountN + sg_mat_n_idx;
+          sg_mat_acc[acc_idx] = subgroupMatrixMultiplyAccumulate(sg_mat_a[i], sg_mat_b, sg_mat_acc[acc_idx]);
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+
+  // Write out one subgroup-matrix column at a time: each subgroup stores its accumulators for the
+  // column, then the workgroup scales and writes the [kTileM, kSgMatDimN] block.
+  let result_store_base = sg_idx * kSgMatPerSgM * kSgMatDimM * kSgMatDimN;
+  for (var sg_mat_n_idx = 0u; sg_mat_n_idx < kSgMatCountN; sg_mat_n_idx++) {
+    if (sg_mat_n_idx > 0u) {
+      workgroupBarrier();  // The previous column has been read out.
+    }
+    for (var i = 0u; i < kSgMatPerSgM; i++) {
+      subgroupMatrixStore<row_major>(&result_i32, result_store_base + i * kSgMatDimM * kSgMatDimN,
+                                     sg_mat_acc[i * kSgMatCountN + sg_mat_n_idx], kSgMatDimN);
+    }
+    workgroupBarrier();
+
+    for (var i = local_idx; i < kTileM * kSgMatDimN; i += workgroup_size_x) {
+      let row = global_base_m + i / kSgMatDimN;
+      let col = global_base_n + sg_mat_n_idx * kSgMatDimN + i % kSgMatDimN;
+      if (row < uniforms.M && col < uniforms.N) {
+        var sum = result_i32[i];
+#if has_a_row_sums
+        sum -= (read_zero(col) - 128) * row_sums_a[row];
+#endif
+        // Applying the smaller scale first keeps the intermediate in range unless a scale is subnormal or the
+        // result overflows.
+        let scale_a = scales_a[row];
+        let scale_b = f32(scales_b.getByOffset(col));
+        let a_first = abs(scale_a) < abs(scale_b);
+        var value = f32(sum) * select(scale_b, scale_a, a_first) * select(scale_a, scale_b, a_first);
+#if has_bias
+        value += f32(bias[col]);
+#endif
+        output.setByOffset(row * uniforms.N + col, output_element_t(value));
+      }
+    }
+  }
+}  // MAIN
