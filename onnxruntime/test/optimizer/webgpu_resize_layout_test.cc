@@ -45,7 +45,8 @@ TEST(WebGpuResizeLayoutTest, OnlyEligibleBilinearScalesRemainNhwc) {
     ASSERT_FALSE(result.error_msg.has_value()) << result.error_msg.value_or("");
     ASSERT_STATUS_OK(graph.Resolve());
     int transposes = 0;
-    for (const auto& node : graph.Nodes()) if (node.OpType() == "Transpose") ++transposes;
+    for (const auto& node : graph.Nodes())
+      if (node.OpType() == "Transpose") ++transposes;
     EXPECT_EQ(transposes, variant == 0 ? 0 : 2);
   }
 }
