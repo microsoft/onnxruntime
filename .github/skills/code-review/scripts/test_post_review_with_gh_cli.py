@@ -36,29 +36,35 @@ PATCH = "\n".join(
 
 
 class FakeGh:
-    def __init__(self, head=HEAD, files=None, existing=None, posted=None):
+    def __init__(self, head=HEAD, files=None, existing=None, posted=None, threads=None):
         self.responses = {
             PR: {"head": {"sha": head}},
             f"{PR}/files": files if files is not None else [{"filename": "src/a.cc", "patch": PATCH}],
             f"{PR}/comments": existing or [],
             f"{PR}/reviews/99/comments": posted,
         }
+        self.threads = threads or []
         self.calls = []
 
     def __call__(self, args, stdin):
         self.calls.append((list(args), stdin))
+        if args[:2] == ["api", "graphql"]:
+            connection = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.threads}
+            return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": connection}}}})
         if args[:3] == ["api", "--method", "POST"]:
             if self.responses[f"{PR}/reviews/99/comments"] is None:
                 payload = json.loads(stdin)
                 self.responses[f"{PR}/reviews/99/comments"] = [
                     {
+                        "id": 1000 + i,
                         "path": c["path"],
                         "line": c["line"],
                         "side": c["side"],
                         "start_line": c.get("start_line"),
                         "start_side": c.get("start_side"),
+                        "body": c["body"],
                     }
-                    for c in payload["comments"]
+                    for i, c in enumerate(payload["comments"])
                 ]
             return json.dumps({"id": 99, "html_url": "https://example/review/99"})
         endpoint, _, query = args[1].partition("?")
@@ -69,6 +75,20 @@ class FakeGh:
 
     def posts(self):
         return [json.loads(stdin) for args, stdin in self.calls if "POST" in args]
+
+    def graphql_calls(self):
+        return [args for args, _ in self.calls if args[:2] == ["api", "graphql"]]
+
+
+def thread(comment_id, line, side, start_line=None, start_side=None, path="src/a.cc"):
+    return {
+        "path": path,
+        "line": line,
+        "diffSide": side,
+        "startLine": start_line,
+        "startDiffSide": start_side,
+        "comments": {"nodes": [{"databaseId": comment_id}]},
+    }
 
 
 class PostReviewTest(unittest.TestCase):
@@ -168,19 +188,26 @@ class PostReviewTest(unittest.TestCase):
         self.assertEqual(code, post_review.EXIT_OK)
         self.assertIn("existing review comment", stderr)
 
-    def test_read_back_mismatch_fails(self):
-        gh = FakeGh(posted=[{"path": "src/a.cc", "line": 13, "side": "RIGHT"}])
+    def test_read_back_placement_mismatch_fails(self):
+        gh = FakeGh(posted=[{"id": 1, "path": "src/a.cc", "line": 13, "side": "RIGHT", "body": "x"}])
         code, _, stderr = self.run_main(self.review({"path": "src/a.cc", "line": 12, "body": "x"}), gh, "--post")
         self.assertEqual(code, post_review.EXIT_ERROR)
-        self.assertIn("different anchor", stderr)
+        self.assertIn("does not match the request", stderr)
+        self.assertIn("src/a.cc:12 (RIGHT)", stderr)
 
-    def test_legacy_read_back_verifies_diff_position_and_warns_for_range(self):
-        gh = FakeGh(
-            posted=[
-                {"path": "src/a.cc", "position": 2},
-                {"path": "src/a.cc", "position": 7},
-            ]
-        )
+    def test_read_back_body_mismatch_fails(self):
+        gh = FakeGh(posted=[{"id": 1, "path": "src/a.cc", "line": 12, "side": "RIGHT", "body": "first\\nsecond"}])
+        review = self.review({"path": "src/a.cc", "line": 12, "body": "first\nsecond"})
+        code, _, stderr = self.run_main(review, gh, "--post")
+        self.assertEqual(code, post_review.EXIT_ERROR)
+        self.assertIn("does not match the request", stderr)
+
+    def test_position_only_read_back_uses_graphql_threads(self):
+        posted = [
+            {"id": 1, "path": "src/a.cc", "position": 2, "body": "single line"},
+            {"id": 2, "path": "src/a.cc", "position": 7, "body": "range\r\n"},
+        ]
+        gh = FakeGh(posted=posted, threads=[thread(1, 11, "LEFT", 11), thread(2, 31, "RIGHT", 30, "RIGHT")])
         review = self.review(
             {"path": "src/a.cc", "line": 11, "side": "LEFT", "body": "single line"},
             {"path": "src/a.cc", "start_line": 30, "line": 31, "body": "range"},
@@ -188,10 +215,19 @@ class PostReviewTest(unittest.TestCase):
 
         code, stdout, stderr = self.run_main(review, gh, "--post")
 
-        self.assertEqual(code, post_review.EXIT_OK)
-        self.assertIn("Posted and read back 2 comments", stdout)
-        self.assertIn("diff position 2 without line/side metadata", stderr)
-        self.assertIn("range endpoints", stderr)
+        self.assertEqual(code, post_review.EXIT_OK, stderr)
+        self.assertIn("Posted and verified 2 comments", stdout)
+        self.assertEqual(len(gh.graphql_calls()), 1)
+
+    def test_position_only_read_back_with_wrong_thread_range_fails(self):
+        posted = [{"id": 2, "path": "src/a.cc", "position": 7, "body": "range"}]
+        gh = FakeGh(posted=posted, threads=[thread(2, 31, "RIGHT", 31)])
+        review = self.review({"path": "src/a.cc", "start_line": 30, "line": 31, "body": "range"})
+
+        code, _, stderr = self.run_main(review, gh, "--post")
+
+        self.assertEqual(code, post_review.EXIT_ERROR)
+        self.assertIn("src/a.cc:30-31 (RIGHT)", stderr)
 
     def test_body_file_is_relative_to_input(self):
         (self.dir / "finding.md").write_text("line one\n\n`code`\n", encoding="utf-8")

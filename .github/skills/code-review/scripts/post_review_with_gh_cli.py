@@ -20,7 +20,8 @@ Input is a JSON file:
 `repo` defaults to the current gh repository. `side` defaults to RIGHT. `body_file` is resolved relative to the input
 file. Writing comment bodies in files or JSON strings avoids shell quoting and newline escaping problems.
 
-The script previews the review by default. Pass --post to submit it.
+The script previews the review by default. Pass --post to submit it, then read it back and verify each comment's
+placement and body.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +45,22 @@ EVENTS = ("COMMENT", "REQUEST_CHANGES", "APPROVE")
 PAGE_SIZE = 100
 
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+_REVIEW_THREADS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          path line diffSide startLine startDiffSide
+          comments(first: 1) { nodes { databaseId } }
+        }
+      }
+    }
+  }
+}
+"""
 
 GhRunner = Callable[[Sequence[str], str | None], str]
 
@@ -137,6 +155,17 @@ def parse_patch(patch: str) -> DiffLines:
     return diff_lines
 
 
+# (path, line, side, (start_line, start_side) for multi-line comments, else None)
+Placement = tuple[str, int, str, tuple[int, str] | None]
+
+
+def _placement(path, line, side, start_line, start_side) -> Placement | None:
+    if line is None or side is None:
+        return None
+    start = None if start_line is None or start_line == line else (start_line, start_side or side)
+    return (path, line, side, start)
+
+
 def _require_int(value, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise UsageError(f"{name} must be a positive integer")
@@ -225,12 +254,36 @@ class GitHub:
     def post(self, endpoint: str, payload: dict):
         return json.loads(self._runner(["api", "--method", "POST", endpoint, "--input", "-"], json.dumps(payload)))
 
+    def review_threads(self, repo: str, pr: int) -> dict[int, Placement]:
+        """Map each review thread's first comment ID to the thread's placement."""
+        owner, name = repo.split("/")
+        threads = {}
+        cursor = None
+        while True:
+            request = {
+                "query": _REVIEW_THREADS_QUERY,
+                "variables": {"owner": owner, "name": name, "number": pr, "cursor": cursor},
+            }
+            response = json.loads(self._runner(["api", "graphql", "--input", "-"], json.dumps(request)))
+            if response.get("errors"):
+                raise ReviewError(f"GraphQL review thread query failed: {response['errors']}")
+            connection = response["data"]["repository"]["pullRequest"]["reviewThreads"]
+            for thread in connection["nodes"]:
+                first_comments = thread["comments"]["nodes"]
+                if first_comments:
+                    threads[first_comments[0]["databaseId"]] = _placement(
+                        thread["path"], thread["line"], thread["diffSide"], thread["startLine"], thread["startDiffSide"]
+                    )
+            if not connection["pageInfo"]["hasNextPage"]:
+                return threads
+            cursor = connection["pageInfo"]["endCursor"]
+
     def current_repo(self) -> str:
         return self._runner(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], None).strip()
 
 
-def validate(review: Review, github: GitHub, repo: str) -> tuple[str, list[str], dict[str, DiffLines]]:
-    """Return the head SHA, warnings, and parsed diffs; raise if the review cannot be posted as written."""
+def validate(review: Review, github: GitHub, repo: str) -> tuple[str, list[str]]:
+    """Return the full head SHA and any warnings. Raise ReviewError if the review cannot be posted as written."""
     pr_endpoint = f"repos/{repo}/pulls/{review.pr}"
     head = github.get(pr_endpoint)["head"]["sha"]
     if not head.lower().startswith(review.commit):
@@ -274,7 +327,7 @@ def validate(review: Review, github: GitHub, repo: str) -> tuple[str, list[str],
     for name, text in [("review body", review.body)] + [(c.location(), c.body) for c in review.comments]:
         if "\\n" in text and "\n" not in text:
             warnings.append(f"{name}: contains a literal \\n but no line breaks; check the escaping")
-    return head, warnings, diffs
+    return head, warnings
 
 
 def build_payload(review: Review, head: str, event: str) -> dict:
@@ -293,10 +346,12 @@ def preview(review: Review, repo: str, head: str, event: str) -> str:
     return "\n".join(lines)
 
 
-def post(
-    review: Review, github: GitHub, repo: str, head: str, event: str, diffs: dict[str, DiffLines]
-) -> tuple[str, list[str]]:
-    """Post the review, verify returned anchors, and return the review URL and verification warnings."""
+def _normalize_body(body: str) -> str:
+    return body.replace("\r\n", "\n").strip()
+
+
+def post(review: Review, github: GitHub, repo: str, head: str, event: str) -> str:
+    """Post the review, verify each comment's placement and body, and return the review URL."""
     pr_endpoint = f"repos/{repo}/pulls/{review.pr}"
     response = github.post(f"{pr_endpoint}/reviews", build_payload(review, head, event))
     review_ref = response.get("html_url") or str(response["id"])
@@ -307,36 +362,41 @@ def post(
             f"review {review_ref} was posted, but read-back returned {len(posted)} of {len(review.comments)} comments"
         )
 
-    warnings = []
-    for comment, item in zip(review.comments, posted, strict=True):
-        if item.get("path") != comment.path:
-            raise ReviewError(f"review {review_ref} was posted, but a comment has an unexpected path")
-        if item.get("line") is not None and item.get("side") is not None:
-            if (item["line"], item["side"]) != (comment.line, comment.side):
-                raise ReviewError(f"review {review_ref} was posted, but {comment.location()} has a different anchor")
-            if comment.start_line is not None and (item.get("start_line"), item.get("start_side")) != (
-                comment.start_line,
-                comment.side,
-            ):
-                raise ReviewError(f"review {review_ref} was posted, but {comment.location()} has a different range")
-            continue
-
-        position = item.get("position")
-        expected_position = diffs[comment.path].positions[comment.side].get(comment.line)
-        if position is None or position != expected_position:
-            raise ReviewError(
-                f"review {review_ref} was posted, but read-back could not confirm {comment.location()} "
-                f"(expected diff position {expected_position}, got {position})"
-            )
-        warnings.append(
-            f"{comment.location()}: GitHub returned diff position {position} without line/side metadata; "
-            "the position matches, but the side could not be independently verified"
+    placements = {
+        item["id"]: _placement(
+            item.get("path"), item.get("line"), item.get("side"), item.get("start_line"), item.get("start_side")
         )
-        if comment.start_line is not None:
-            warnings.append(
-                f"{comment.location()}: GitHub did not return range endpoints; verify the multi-line placement manually"
-            )
-    return review_ref, warnings
+        for item in posted
+    }
+    # The REST API can omit line and side metadata and return only a diff position; GraphQL review threads keep them.
+    if any(placement is None for placement in placements.values()):
+        threads = github.review_threads(repo, review.pr)
+        for comment_id, placement in placements.items():
+            if placement is None and comment_id in threads:
+                placements[comment_id] = threads[comment_id]
+
+    expected = Counter(
+        (_placement(c.path, c.line, c.side, c.start_line, c.side), _normalize_body(c.body)) for c in review.comments
+    )
+    actual = Counter((placements[item["id"]], _normalize_body(item.get("body", ""))) for item in posted)
+    if expected != actual:
+        missing = [_describe(key) for key in (expected - actual).elements()]
+        unexpected = [_describe(key) for key in (actual - expected).elements()]
+        raise ReviewError(
+            f"review {review_ref} was posted, but read-back does not match the request; "
+            f"missing: {missing}, unexpected: {unexpected}"
+        )
+    return review_ref
+
+
+def _describe(key: tuple[Placement | None, str]) -> str:
+    placement, body = key
+    snippet = body.splitlines()[0][:60] if body else ""
+    if placement is None:
+        return f"<unknown placement> {snippet!r}"
+    path, line, side, start = placement
+    lines = f"{start[0]}-{line}" if start else str(line)
+    return f"{path}:{lines} ({side}) {snippet!r}"
 
 
 def main(argv: Sequence[str] | None = None, runner: GhRunner = run_gh) -> int:
@@ -355,21 +415,19 @@ def main(argv: Sequence[str] | None = None, runner: GhRunner = run_gh) -> int:
     github = GitHub(runner)
     try:
         repo = review.repo or github.current_repo()
-        head, warnings, diffs = validate(review, github, repo)
+        head, warnings = validate(review, github, repo)
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
         print(preview(review, repo, head, args.event))
         if not args.post:
             print("\nDry run only. Rerun with --post to submit this review.")
             return EXIT_OK
-        review_ref, verification_warnings = post(review, github, repo, head, args.event, diffs)
+        review_ref = post(review, github, repo, head, args.event)
     except ReviewError as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_ERROR
 
-    for warning in verification_warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-    print(f"\nPosted and read back {len(review.comments)} comments: {review_ref}")
+    print(f"\nPosted and verified {len(review.comments)} comments: {review_ref}")
     return EXIT_OK
 
 

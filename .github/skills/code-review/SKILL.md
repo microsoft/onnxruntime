@@ -64,8 +64,8 @@ Before posting:
 
 Use the host's pull request review tool when one is available. Otherwise use
 [`scripts/post_review_with_gh_cli.py`](scripts/post_review_with_gh_cli.py), which performs these checks with the `gh`
-CLI. Run it without `--post` first to preview the review. After posting, read the review back and confirm the comment
-count and placement.
+CLI. Run it without `--post` first to preview the review. After posting, read the review back and confirm each
+comment's placement and body; the script does this automatically.
 
 ## Workflow
 
