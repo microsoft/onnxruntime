@@ -26,7 +26,9 @@
 #include "core/session/plugin_ep/ep_library_internal.h"
 #include "core/session/plugin_ep/ep_library_plugin.h"
 #include "core/session/plugin_ep/ep_library_provider_bridge.h"
+#if !defined(ORT_MINIMAL_BUILD)
 #include "core/session/plugin_ep/ep_plugin_provider_interfaces.h"
+#endif
 #include "core/session/plugin_ep/ep_static_plugins.h"
 #include "core/session/ort_apis.h"
 #include "core/session/utils.h"
