@@ -501,10 +501,19 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
   const size_t tile = static_cast<size_t>(kKvTile);
   const bool split = plan.kv_splits > 1;
 
+  // KleidiAI's SGEMM clamps its output to +-FLT_MAX, which would make a NaN or infinite score or value finite.
+  MLAS_BACKEND_KERNEL_SELECTOR_CONFIG mlas_config =
+      args.mlas_config != nullptr ? *args.mlas_config : MLAS_BACKEND_KERNEL_SELECTOR_CONFIG{};
+  mlas_config.use_kleidiai = false;
+  GroupedFlashAttentionArgs<T> effective_args = args;
+  effective_args.mlas_config = &mlas_config;
+
   // Each tile is packed once as the B operand of the GEMMs of all row blocks that use it. Packing is skipped (MlasGemm
   // then packs per call) if the backend reports no packed size.
-  const size_t packed_k_bytes = MlasGemmPackBSize(CblasNoTrans, CblasTrans, tile, head_size, args.mlas_config);
-  const size_t packed_v_bytes = MlasGemmPackBSize(CblasNoTrans, CblasNoTrans, v_head_size, tile, args.mlas_config);
+  const size_t packed_k_bytes =
+      MlasGemmPackBSize(CblasNoTrans, CblasTrans, tile, head_size, effective_args.mlas_config);
+  const size_t packed_v_bytes =
+      MlasGemmPackBSize(CblasNoTrans, CblasNoTrans, v_head_size, tile, effective_args.mlas_config);
   // Packing pays off when several query rows share a tile. One-row blocks (decode without grouping) use MLAS's
   // single-row kernels on the unpacked tile instead: P*V's on most platforms, Q*K''s (transposed B) only on x64, not
   // ARM64EC.
@@ -540,7 +549,7 @@ Status RunGroupedFlashAttention(const GroupedFlashAttentionArgs<T>& args, Alloca
     partial = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(state_size) * plan.task_count);
   }
 
-  const GroupedAttention<T> attention(args, plan, pack_k, pack_v, half_cache);
+  const GroupedAttention<T> attention(effective_args, plan, pack_k, pack_v, half_cache);
   auto decode_row_task = [&](std::ptrdiff_t row_task, int& b, int& kv, std::ptrdiff_t& block) {
     // Later token blocks attend to more cached rows, so they come first.
     block = plan.token_blocks - 1 - row_task % plan.token_blocks;

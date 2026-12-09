@@ -75,12 +75,12 @@ ScalarDot(const float* A, const _mlas_fp16_* B, size_t count)
 }
 
 //
-// C[r, n] (=|+=) Alpha * sum_d A[r, d] * B[n, d] for MR rows of fp32 A and NR rows of fp16 B.
+// C[r, n] (=|+=) sum_d A[r, d] * B[n, d], scaling by Alpha once on the final K chunk (ApplyAlpha),
+// for MR rows of fp32 A and NR rows of fp16 B.
 //
 template <size_t MR, size_t NR>
 MLAS_FORCEINLINE void
-QKBlock(const float* A, size_t lda, const _mlas_fp16_* B, size_t ldb, size_t K, float Alpha, bool Accumulate,
-        float* C, size_t ldc)
+QKBlock(const float* A, size_t lda, const _mlas_fp16_* B, size_t ldb, size_t K, float Alpha, bool Accumulate, bool ApplyAlpha, float* C, size_t ldc)
 {
     float32x4_t acc[MR][NR];
     for (size_t r = 0; r < MR; ++r) {
@@ -119,12 +119,23 @@ QKBlock(const float* A, size_t lda, const _mlas_fp16_* B, size_t ldb, size_t K, 
                 }
                 sum = vaddq_f32(sum, vld1q_f32(tail));
             }
-            sum = vmulq_n_f32(sum, Alpha);
-            vst1q_f32(c, Accumulate ? vaddq_f32(vld1q_f32(c), sum) : sum);
+            if (Accumulate) {
+                sum = vaddq_f32(vld1q_f32(c), sum);
+            }
+            if (ApplyAlpha) {
+                sum = vmulq_n_f32(sum, Alpha);
+            }
+            vst1q_f32(c, sum);
         } else {
             for (size_t n = 0; n < NR; ++n) {
-                const float sum = Alpha * (vaddvq_f32(acc[r][n]) + ScalarDot(A + r * lda + k8, B + n * ldb + k8, K - k8));
-                c[n] = Accumulate ? c[n] + sum : sum;
+                float sum = vaddvq_f32(acc[r][n]) + ScalarDot(A + r * lda + k8, B + n * ldb + k8, K - k8);
+                if (Accumulate) {
+                    sum += c[n];
+                }
+                if (ApplyAlpha) {
+                    sum *= Alpha;
+                }
+                c[n] = sum;
             }
         }
     }
@@ -132,15 +143,14 @@ QKBlock(const float* A, size_t lda, const _mlas_fp16_* B, size_t ldb, size_t K, 
 
 template <size_t MR>
 void
-QKRows(size_t N, size_t K, float Alpha, const float* A, size_t lda, const _mlas_fp16_* B, size_t ldb, bool Accumulate,
-       float* C, size_t ldc)
+QKRows(size_t N, size_t K, float Alpha, const float* A, size_t lda, const _mlas_fp16_* B, size_t ldb, bool Accumulate, bool ApplyAlpha, float* C, size_t ldc)
 {
     size_t n = 0;
     for (; n + 4 <= N; n += 4) {
-        QKBlock<MR, 4>(A, lda, B + n * ldb, ldb, K, Alpha, Accumulate, C + n, ldc);
+        QKBlock<MR, 4>(A, lda, B + n * ldb, ldb, K, Alpha, Accumulate, ApplyAlpha, C + n, ldc);
     }
     for (; n < N; ++n) {
-        QKBlock<MR, 1>(A, lda, B + n * ldb, ldb, K, Alpha, Accumulate, C + n, ldc);
+        QKBlock<MR, 1>(A, lda, B + n * ldb, ldb, K, Alpha, Accumulate, ApplyAlpha, C + n, ldc);
     }
 }
 
@@ -252,8 +262,9 @@ QK_Kernel_Widen(size_t M, size_t N, size_t K, float Alpha, const MLAS_FP16* A, s
                 size_t ldb, float* C, size_t ldc)
 {
     if (K == 0) {
+        const float zero = Alpha * 0.0f;
         for (size_t m = 0; m < M; ++m) {
-            std::fill_n(C + m * ldc, N, 0.0f);
+            std::fill_n(C + m * ldc, N, zero);
         }
         return;
     }
@@ -273,19 +284,20 @@ QK_Kernel_Widen(size_t M, size_t N, size_t K, float Alpha, const MLAS_FP16* A, s
                 WidenRow(a + (m + r) * lda + k0, widened + r * count, count);
             }
             const bool accumulate = k0 != 0;
+            const bool apply_alpha = k0 + count == K;
             const _mlas_fp16_* b_chunk = b + k0;
             switch (rows) {
                 case 4:
-                    QKRows<4>(N, count, Alpha, widened, count, b_chunk, ldb, accumulate, c, ldc);
+                    QKRows<4>(N, count, Alpha, widened, count, b_chunk, ldb, accumulate, apply_alpha, c, ldc);
                     break;
                 case 3:
-                    QKRows<3>(N, count, Alpha, widened, count, b_chunk, ldb, accumulate, c, ldc);
+                    QKRows<3>(N, count, Alpha, widened, count, b_chunk, ldb, accumulate, apply_alpha, c, ldc);
                     break;
                 case 2:
-                    QKRows<2>(N, count, Alpha, widened, count, b_chunk, ldb, accumulate, c, ldc);
+                    QKRows<2>(N, count, Alpha, widened, count, b_chunk, ldb, accumulate, apply_alpha, c, ldc);
                     break;
                 default:
-                    QKRows<1>(N, count, Alpha, widened, count, b_chunk, ldb, accumulate, c, ldc);
+                    QKRows<1>(N, count, Alpha, widened, count, b_chunk, ldb, accumulate, apply_alpha, c, ldc);
                     break;
             }
         }
