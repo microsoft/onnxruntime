@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -2338,6 +2339,17 @@ class TestGgufPackedOps(unittest.TestCase):
                     np.testing.assert_array_equal(wide, narrow)
 
     def test_moe_packed_cuda_offload_session_settings(self):
+        if sys.platform == "win32" and os.environ.get("_ORT_QMOE_PRIORITY_TEST_CHILD") != "1":
+            env = os.environ.copy()
+            env["_ORT_QMOE_PRIORITY_TEST_CHILD"] = "1"
+            subprocess.run(
+                [sys.executable, __file__, f"{type(self).__name__}.{self._testMethodName}"],
+                env=env,
+                check=True,
+                timeout=600,
+            )
+            return
+
         self._require_moe_offload()
         num_experts, hidden_size, inter_size, top_k = 4, 256, 256, 2
         formats = ((20, 32, 18), (20, 32, 18), (20, 32, 18))  # IQ4_NL
@@ -2365,8 +2377,16 @@ class TestGgufPackedOps(unittest.TestCase):
         ref = _moe_reference(x, logits, *weights, top_k, dtype, True, round_weights=False)
         self._assert_rounding_parity(got, ref, dtype)
         if sys.platform == "win32":
-            # The CPU expert pool's workers raise themselves before the jobs that follow the request.
-            priorities = self._windows_thread_priorities("qmoe-spin")
+            wake_x = np.tile(x, (16, 1))
+            wake_logits = np.tile(logits, (16, 1))
+            deadline = time.monotonic() + 10
+            priorities = []
+            while time.monotonic() < deadline:
+                self._run_offload_decode_rows(session, wake_x, wake_logits, dtype)
+                priorities = self._windows_thread_priorities("qmoe-spin")
+                if priorities and all(priority == 2 for priority in priorities):
+                    break
+                time.sleep(0.01)
             self.assertTrue(priorities)
             self.assertTrue(all(p == 2 for p in priorities), priorities)  # THREAD_PRIORITY_HIGHEST
         del session
