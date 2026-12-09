@@ -99,7 +99,6 @@ constexpr bool DensePrefillFitsWorkgroupStorage(bool use_shm_path,
          max_workgroup_storage_size;
 }
 
-constexpr uint32_t kPrefill8x8WorkgroupSize = 256u;
 constexpr uint32_t kPrefill8x8QueryRows = 32u;
 
 static uint32_t PrefillQueryTile(const SubgroupMatrixConfig& config) {
@@ -107,17 +106,30 @@ static uint32_t PrefillQueryTile(const SubgroupMatrixConfig& config) {
 }
 
 static uint32_t PrefillWorkgroupSize(const SubgroupMatrixConfig& config) {
-  return config.Is(8, 8, 8) ? kPrefill8x8WorkgroupSize : 4u * config.subgroupSize;
+  return 8u * config.subgroupSize;
 }
 
-static size_t PrefillStorageBytes(const SubgroupMatrixConfig& config) {
-  if (!config.Is(8, 8, 8)) {
-    return 14720u;
-  }
-  const size_t element_size = config.componentType == wgpu::SubgroupMatrixComponentType::F16 ? 2u : 4u;
-  const uint32_t kv_rows = config.componentType == wgpu::SubgroupMatrixComponentType::F16 ? 128u : 64u;
-  return kPrefill8x8QueryRows * (kv_rows * (sizeof(float) + element_size) + 3u * sizeof(float)) +
-         8u * 64u * element_size;
+static size_t PrefillStorageBytes(const SubgroupMatrixConfig& config, uint32_t head_size) {
+  const bool matrix_8x8x8 = config.Is(8, 8, 8);
+  const bool fp16_result = config.resultComponentType == wgpu::SubgroupMatrixComponentType::F16;
+  const size_t operand_bytes = config.componentType == wgpu::SubgroupMatrixComponentType::F16 ? 2u : 4u;
+  const size_t query_rows = PrefillQueryTile(config);
+  const size_t kv_rows = operand_bytes == 2u ? 128u : 64u;
+  const size_t score_bytes = fp16_result ? sizeof(MLFloat16) : sizeof(float);
+  const size_t scratch_elements = matrix_8x8x8 ? 8u * 64u : 8u * 256u;
+  const size_t scaled_query_bytes = fp16_result
+                                        ? query_rows * (head_size * sizeof(MLFloat16) + 2u * sizeof(float))
+                                        : 0;
+  return query_rows * (kv_rows * (score_bytes + operand_bytes) + 3u * sizeof(float)) +
+         scratch_elements * operand_bytes + scaled_query_bytes;
+}
+
+bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, uint32_t head_size,
+                                           const wgpu::Limits& limits) {
+  const uint32_t workgroup_size = PrefillWorkgroupSize(config);
+  return limits.maxComputeWorkgroupStorageSize >= PrefillStorageBytes(config, head_size) &&
+         limits.maxComputeInvocationsPerWorkgroup >= workgroup_size &&
+         limits.maxComputeWorkgroupSizeX >= workgroup_size;
 }
 
 static std::optional<SubgroupMatrixConfig> SelectPrefillSubgroupMatrixConfig(
@@ -129,22 +141,26 @@ static std::optional<SubgroupMatrixConfig> SelectPrefillSubgroupMatrixConfig(
   constexpr auto f16 = wgpu::SubgroupMatrixComponentType::F16;
   constexpr auto f32 = wgpu::SubgroupMatrixComponentType::F32;
   const auto operand_type = is_fp16 ? f16 : f32;
+  const auto& adapter = context.AdapterInfo();
+  // On Lunar Lake Vulkan, a 32-lane subgroup improves dense and paged prefill at head size 256.
+  const bool lunar_lake_vulkan = adapter.vendor == std::string_view{"intel"} &&
+                                 adapter.architecture == std::string_view{"xe-2lpg"} &&
+                                 adapter.backendType == wgpu::BackendType::Vulkan;
+  const bool prefer_wave32 = lunar_lake_vulkan && head_size == 256;
+  const uint32_t first_wave_size = prefer_wave32 ? 32u : 16u;
+  const uint32_t second_wave_size = prefer_wave32 ? 16u : 32u;
   for (const SubgroupMatrixConfig preference : {SubgroupMatrixConfig{operand_type, f32, 16, 16, 16, 32, false},
-                                                {operand_type, f32, 8, 16, 16, 16, false},
+                                                {operand_type, f32, 8, 16, 16, first_wave_size, false},
+                                                {operand_type, f32, 8, 16, 16, second_wave_size, false},
                                                 {operand_type, f32, 8, 8, 8, 32, false},
-                                                {f16, f16, 8, 16, 16, 16, false}}) {
+                                                {f16, f16, 8, 16, 16, 16, false},
+                                                {f16, f16, 8, 16, 16, 32, false}}) {
     if ((!is_fp16 || !full_output_tiles) && !preference.Is(8, 8, 8)) {
       continue;
     }
     const auto config = SelectSubgroupMatrixConfig(context, {preference});
-    if (!config) {
-      continue;
-    }
-    const uint32_t workgroup_size = PrefillWorkgroupSize(*config);
-    const auto& limits = context.DeviceLimits();
-    if (limits.maxComputeWorkgroupStorageSize >= PrefillStorageBytes(*config) &&
-        limits.maxComputeInvocationsPerWorkgroup >= workgroup_size &&
-        limits.maxComputeWorkgroupSizeX >= workgroup_size) {
+    if (config && FlashAttentionPrefillFitsDeviceLimits(*config, static_cast<uint32_t>(head_size),
+                                                        context.DeviceLimits())) {
       return config;
     }
   }
@@ -575,27 +591,16 @@ Status FlashAttentionPagedPrefillSubgroupMatrixProgram::GenerateShaderCode(Shade
   shader.AddInput("seqlens_k", ShaderUsage::None);
   shader.AddInput("seqlens_q", ShaderUsage::None);
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  if (matrix_8x8x8_) {
-    return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_8x8x8.wgsl.template",
-                               WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
-                               WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
-                               WGSL_TEMPLATE_PARAMETER(is_paged, true),
-                               WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
-                               WGSL_TEMPLATE_PARAMETER(matrix_f16, matrix_f16_),
-                               WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
-                               WGSL_TEMPLATE_PARAMETER(q_bnsh, false),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlen_k, true),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlens_q, true),
-                               WGSL_TEMPLATE_VARIABLE(block_table, block_table),
-                               WGSL_TEMPLATE_VARIABLE(output, output));
-  }
-  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix.wgsl.template",
+  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_tiled.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
                              WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
                              WGSL_TEMPLATE_PARAMETER(is_paged, true),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
+                             WGSL_TEMPLATE_PARAMETER(matrix_f16, matrix_f16_),
                              WGSL_TEMPLATE_PARAMETER(matrix_m_param, matrix_m_),
+                             WGSL_TEMPLATE_PARAMETER(matrix_n16, matrix_n16_),
                              WGSL_TEMPLATE_PARAMETER(matrix_result_f16, matrix_result_f16_),
+                             WGSL_TEMPLATE_PARAMETER(matrix_subgroup_size_param, matrix_subgroup_size_),
                              WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                              WGSL_TEMPLATE_PARAMETER(q_bnsh, false),
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, true),
@@ -615,27 +620,16 @@ Status FlashAttentionPrefillSubgroupMatrixProgram::GenerateShaderCode(ShaderHelp
     shader.AddInput("seqlens_q", ShaderUsage::None);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  if (matrix_8x8x8_) {
-    return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_8x8x8.wgsl.template",
-                               WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
-                               WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
-                               WGSL_TEMPLATE_PARAMETER(is_paged, false),
-                               WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
-                               WGSL_TEMPLATE_PARAMETER(matrix_f16, matrix_f16_),
-                               WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
-                               WGSL_TEMPLATE_PARAMETER(q_bnsh, q_bnsh_),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
-                               WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
-                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(block_table, nullptr),
-                               WGSL_TEMPLATE_VARIABLE(output, output));
-  }
-  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix.wgsl.template",
+  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_tiled.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
                              WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
                              WGSL_TEMPLATE_PARAMETER(is_paged, false),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
+                             WGSL_TEMPLATE_PARAMETER(matrix_f16, matrix_f16_),
                              WGSL_TEMPLATE_PARAMETER(matrix_m_param, matrix_m_),
+                             WGSL_TEMPLATE_PARAMETER(matrix_n16, matrix_n16_),
                              WGSL_TEMPLATE_PARAMETER(matrix_result_f16, matrix_result_f16_),
+                             WGSL_TEMPLATE_PARAMETER(matrix_subgroup_size_param, matrix_subgroup_size_),
                              WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                              WGSL_TEMPLATE_PARAMETER(q_bnsh, q_bnsh_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),

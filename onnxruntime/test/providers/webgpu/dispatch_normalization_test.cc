@@ -230,11 +230,12 @@ template <typename T>
 void CheckFlashAttentionMatrixPadding(WebGpuExecutionProvider& ep, const SubgroupMatrixConfig& config,
                                       uint32_t head_size, bool paged, uint32_t window) {
   SCOPED_TRACE(::testing::Message() << config.M << "x" << config.N << "x" << config.K
+                                    << ", subgroup size=" << config.subgroupSize
                                     << ", head_size=" << head_size << ", paged=" << paged << ", window=" << window);
   constexpr uint32_t heads = 7, cache_length = 256, past_length = 129;
   const bool matrix_8x8x8 = config.Is(8, 8, 8);
   const uint32_t query_rows = matrix_8x8x8 ? 32u : 2u * config.M;
-  const uint32_t threads = matrix_8x8x8 ? 256u : 4u * config.subgroupSize;
+  const uint32_t threads = 8u * config.subgroupSize;
   std::array<uint32_t, 3> physical{heads, 1, 1};
   ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical[0], physical[1], physical[2], 5));
   const uint32_t padded_heads = physical[0] * physical[1] * physical[2];
@@ -350,9 +351,11 @@ void TestFlashAttentionMatrixPrefillPreservesPadding(const ConfigOptions& option
   bool tested = false;
   for (const SubgroupMatrixConfig preference : {SubgroupMatrixConfig{f16, f32, 16, 16, 16, 32, false},
                                                 {f16, f32, 8, 16, 16, 16, false},
+                                                {f16, f32, 8, 16, 16, 32, false},
                                                 {f16, f32, 8, 8, 8, 32, false},
                                                 {f32, f32, 8, 8, 8, 32, false},
-                                                {f16, f16, 8, 16, 16, 16, false}}) {
+                                                {f16, f16, 8, 16, 16, 16, false},
+                                                {f16, f16, 8, 16, 16, 32, false}}) {
     const auto config = webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
         {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
         context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl), {preference});
@@ -360,16 +363,12 @@ void TestFlashAttentionMatrixPrefillPreservesPadding(const ConfigOptions& option
       continue;
     }
     const bool matrix_8x8x8 = config->Is(8, 8, 8);
-    const uint32_t threads = matrix_8x8x8 ? 256u : 4u * config->subgroupSize;
-    const uint32_t storage = matrix_8x8x8 ? (config->componentType == f16 ? 25984u : 18816u) : 14720u;
-    if (context.DeviceLimits().maxComputeWorkgroupStorageSize < storage ||
-        context.DeviceLimits().maxComputeInvocationsPerWorkgroup < threads ||
-        context.DeviceLimits().maxComputeWorkgroupSizeX < threads) {
-      continue;
-    }
     const uint32_t min_head_size = matrix_8x8x8 ? 64u : 128u;
     const uint32_t head_size_step = matrix_8x8x8 ? 8u : 128u;
     for (uint32_t head_size = min_head_size; head_size <= 256u; head_size += head_size_step) {
+      if (!contrib::webgpu::FlashAttentionPrefillFitsDeviceLimits(*config, head_size, context.DeviceLimits())) {
+        continue;
+      }
       for (bool paged : {false, true}) {
         for (uint32_t window : {0u, 1u, 17u}) {
           if (config->componentType == f16) {
@@ -379,8 +378,8 @@ void TestFlashAttentionMatrixPrefillPreservesPadding(const ConfigOptions& option
           }
         }
       }
+      tested = true;
     }
-    tested = true;
   }
   if (!tested) {
     GTEST_SKIP() << "No supported prefill matrix configuration.";

@@ -203,6 +203,9 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
   bool has_local_window_;
 };
 
+bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, uint32_t head_size,
+                                           const wgpu::Limits& limits);
+
 std::optional<SubgroupMatrixConfig> SelectPagedPrefillSubgroupMatrixConfig(
     const onnxruntime::webgpu::ComputeContext& context, const Tensor& query, const Tensor& key_cache, const Tensor& value_cache,
     int batch_size, uint32_t query_length, int head_size, uint32_t block_size);
@@ -226,12 +229,14 @@ class FlashAttentionPagedPrefillSubgroupMatrixProgram final
  public:
   FlashAttentionPagedPrefillSubgroupMatrixProgram(int head_size, int num_heads, bool causal,
                                                   const SubgroupMatrixConfig& matrix_config, bool has_local_window)
-      : Program{"FlashAttentionPagedPrefillSubgroupMatrix"},
+      : Program{matrix_config.N == 16 ? "FlashAttentionPagedPrefillSubgroupMatrixTiled"
+                                      : "FlashAttentionPagedPrefillSubgroupMatrix"},
         head_size_(head_size),
         num_heads_(num_heads),
         causal_(causal),
         matrix_m_(matrix_config.M),
-        matrix_8x8x8_(matrix_config.Is(8, 8, 8)),
+        matrix_subgroup_size_(matrix_config.subgroupSize),
+        matrix_n16_(matrix_config.N == 16),
         matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
         matrix_result_f16_(matrix_config.resultComponentType == wgpu::SubgroupMatrixComponentType::F16),
         has_local_window_(has_local_window) {}
@@ -251,7 +256,8 @@ class FlashAttentionPagedPrefillSubgroupMatrixProgram final
   int num_heads_;
   bool causal_;
   uint32_t matrix_m_;
-  bool matrix_8x8x8_;
+  uint32_t matrix_subgroup_size_;
+  bool matrix_n16_;
   bool matrix_f16_;
   bool matrix_result_f16_;
   bool has_local_window_;
@@ -263,7 +269,8 @@ class FlashAttentionPrefillSubgroupMatrixProgram final
   FlashAttentionPrefillSubgroupMatrixProgram(int head_size, int num_heads, bool causal,
                                              bool q_bnsh, bool use_seqlen_k, bool use_seqlens_q,
                                              const SubgroupMatrixConfig& matrix_config, bool has_local_window)
-      : Program{"FlashAttentionPrefillSubgroupMatrix"},
+      : Program{matrix_config.N == 16 ? "FlashAttentionPrefillSubgroupMatrixTiled"
+                                      : "FlashAttentionPrefillSubgroupMatrix"},
         head_size_(head_size),
         num_heads_(num_heads),
         causal_(causal),
@@ -271,7 +278,8 @@ class FlashAttentionPrefillSubgroupMatrixProgram final
         use_seqlen_k_(use_seqlen_k),
         use_seqlens_q_(use_seqlens_q),
         matrix_m_(matrix_config.M),
-        matrix_8x8x8_(matrix_config.Is(8, 8, 8)),
+        matrix_subgroup_size_(matrix_config.subgroupSize),
+        matrix_n16_(matrix_config.N == 16),
         matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
         matrix_result_f16_(matrix_config.resultComponentType == wgpu::SubgroupMatrixComponentType::F16),
         has_local_window_(has_local_window) {}
@@ -294,7 +302,8 @@ class FlashAttentionPrefillSubgroupMatrixProgram final
   bool use_seqlen_k_;
   bool use_seqlens_q_;
   uint32_t matrix_m_;
-  bool matrix_8x8x8_;
+  uint32_t matrix_subgroup_size_;
+  bool matrix_n16_;
   bool matrix_f16_;
   bool matrix_result_f16_;
   bool has_local_window_;

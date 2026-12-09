@@ -62,6 +62,15 @@ TEST(SubgroupMatrixConfigTest, OperationPreferenceSelectsFromAdapterConfigs) {
   ASSERT_TRUE(prefer_intel.has_value());
   EXPECT_TRUE(prefer_intel->Is(8, 16, 16));
 
+  const std::array<wgpu::SubgroupMatrixConfig, 1> matrix_with_subgroup_restriction{{
+      {kF16, kF16, 8, 16, 16, 16, 16},
+  }};
+  const auto restricted_intel = SelectSubgroupMatrixConfigFromAdapterConfigs(
+      matrix_with_subgroup_restriction, 16, 32, true,
+      {{kF16, kF16, 8, 16, 16, 32, false}, {kF16, kF16, 8, 16, 16, 16, false}});
+  ASSERT_TRUE(restricted_intel.has_value());
+  EXPECT_EQ(restricted_intel->subgroupSize, 16u);
+
   const auto select_f32 = SelectSubgroupMatrixConfigFromAdapterConfigs(
       adapter_configs, 32, 32, false, {{kF32, kF32, 8, 8, 8, 32, false}});
   ASSERT_TRUE(select_f32.has_value());
