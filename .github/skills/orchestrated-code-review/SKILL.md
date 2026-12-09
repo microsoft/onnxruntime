@@ -37,6 +37,8 @@ the user that the orchestrated review was not performed.
    report. Launch specialists directly rather than delegating the lead role to a nested agent. If the session context
    is already long, recommend starting the review in a fresh session.
 3. Keep the lead's context small. Subagents write full results to review artifacts and return only compact summaries.
+   Launch artifact-writing subagents as an agent type that can write files. Returning an artifact inline puts all of
+   it in the lead's context, so use that only as a last resort; the lead then saves it at the assigned path.
 4. Give each subagent only the context it needs, including the specific guidance files that apply to it. Do not give
    specialists the full plan or ask them to discover applicable guidance themselves.
 5. Do not expose one specialist's conclusions to another.
@@ -181,20 +183,28 @@ Then verify each candidate with a reviewer other than its originator:
 - **Medium and above, or lead-originated:** send to a verifier subagent using the verifier prompt in
   [`references/prompts.md`](references/prompts.md). Candidates sharing a contract may be batched in one verifier.
 
+Verify every distinct low-severity candidate, even when there are many. Give each a ledger disposition and include
+accepted low-severity findings in the report.
+
 Give the verifier the candidate's location, trigger, claimed impact, proposed correction, and relevant contract, but
 not the originator's reasoning or a desired verdict. Verifiers return a compact result for each candidate, which the
 lead records in the ledger. Request a detailed verification file only for critical and high candidates.
 
-Classify each candidate:
+Before classifying a candidate, the lead investigates material disagreements between reviewers against the pinned
+revision. Record the decisive evidence in the ledger rather than choosing a verdict by majority vote. If code
+inspection cannot settle the disagreement, use a targeted check where practical. If it remains unsettled, treat
+the claim as `unconfirmed` and record the evidence still needed.
 
-- **Accepted:** verdict `valid` with confidence of at least 7. For critical and high findings, the lead also re-reads
-  the cited code.
-- **Validation gap:** a `plausible` candidate, of any severity, that depends on an unexercised supported configuration.
+Classify each candidate using the first matching disposition:
+
+- **Accepted:** verdict `valid`. For critical and high findings, the lead also re-reads the cited code and resolves
+  any material disagreement before accepting the finding.
+- **Validation gap:** an `unconfirmed` candidate that depends on an unexercised supported configuration.
   Report the configuration and the check that would exercise it.
-- **Unresolved:** the lead's re-read contradicts a `valid` verdict, a critical or high candidate is judged `valid` with
-  confidence below 7, or a critical or high candidate is judged `plausible` at any confidence. `plausible` means not
-  disproven, so do not reject it. Report it with the evidence that would resolve it.
-- **Rejected:** all others.
+- **Unresolved:** an `unconfirmed` candidate that is critical or high, or has a material disagreement the lead
+  could not settle. Report it with the evidence that would resolve it.
+- **Rejected:** verdict `invalid`, or an `unconfirmed` candidate that meets neither of the preceding rules.
+  Record the reason; insufficient evidence is not disproof.
 
 Accept a maintainability recommendation only when its cost is concrete and material, the simpler direction preserves
 proven constraints, it is more than a naming or style preference, and it does not add a larger abstraction merely to
@@ -217,13 +227,16 @@ Keep artifacts under `<session-storage>/reviews/<change>-<head>/`, outside the r
 otherwise, using the layout in [`references/schemas.md`](references/schemas.md). Never include credentials, private
 data, or unrelated source content.
 
+Write the complete `final-report.md` to the review artifact directory before presenting results. In chat, summarize
+the outcome and link to the report.
+
 The final report contains:
 
 1. the commit range and a summary of the plan's domains;
 2. coverage and validation: for each material configuration and gap, its support status, how it was validated
    (runtime-tested, build-only, statically reviewed, or not checked), and its disposition, plus deliberately omitted
    combinations;
-3. accepted findings by severity, each with linked file and line, reach, trigger, impact, correction, confidence, how
+3. accepted findings by severity, each with linked file and line, reach, trigger, impact, correction, how
    it was validated, and a suggested regression test;
 4. missing-test findings and maintainability recommendations;
 5. unresolved candidates and the evidence needed to resolve them;

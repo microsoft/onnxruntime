@@ -3,8 +3,9 @@
 Prompt templates used by the `orchestrated-code-review` skill. Replace every `<PLACEHOLDER>`. Give each subagent only
 the context listed in its template.
 
-Every subagent writes its full results to the given artifact path using the formats in [`schemas.md`](schemas.md) and
-returns only a compact summary. This keeps the lead's context small.
+When a template calls for an artifact, write it to the given path using the formats in [`schemas.md`](schemas.md).
+If you cannot write the artifact, return the full structured artifact inline instead of the summary, and identify
+the intended path so the lead can save it.
 
 ## Domain specialist
 
@@ -48,10 +49,10 @@ discovered outside your assignment instead of reviewing it.
 Report defects introduced or exposed by this change, missing tests for changed behavior, and localized, actionable
 maintainability concerns. Do not report formatter-enforced style or subjective preferences.
 
-For every candidate provide: stable ID; category; severity (critical | high | medium | low); confidence from 1 to 10;
-head-revision file and line; trigger; impact; actionable correction; and evidence as head-revision file:line
-references. Add expected and actual behavior, the configuration or interface involved, or a test that would expose the
-issue only when they add clarity.
+For every candidate provide: stable ID; category; severity (critical | high | medium | low); head-revision file and
+line; trigger; impact; actionable correction; and evidence as head-revision file:line references. Add expected and
+actual behavior, the configuration or interface involved, or a test that would expose the issue only when they add
+clarity.
 
 Also record: for each assigned focus area, contract, and interface, whether you covered it fully, partially, or not at
 all, with key evidence; any assigned paths you did not review; for each assigned configuration, its support status, how
@@ -60,9 +61,10 @@ dependencies outside your assignment that need review; assumptions; and an expli
 
 Write the full result as JSON to <ARTIFACT_PATH> using the specialist artifact format.
 
-Return only a summary of at most <SUMMARY_LIMIT> words: the artifact path; one line per candidate (ID, severity,
-confidence, file:line, one-line trigger); any assigned focus area, path, contract, interface, or configuration you
-covered only partially or not at all; and anything discovered outside your assignment.
+Unless returning the artifact inline, return only a summary of at most <SUMMARY_LIMIT> words: the artifact path;
+one line per candidate (ID, severity, file:line, one-line trigger); any assigned focus area, path, contract,
+interface, or configuration you covered only partially or not at all; and anything discovered outside your
+assignment.
 ```
 
 ## Adversarial integration reviewer
@@ -93,8 +95,9 @@ Look specifically for:
 
 Write candidates in the candidate format, plus uncovered or misclassified configurations, as JSON to <ARTIFACT_PATH>.
 
-Return only a summary of at most <SUMMARY_LIMIT> words: the artifact path; one line per candidate (ID, severity,
-confidence, file:line, one-line trigger); and one line per uncovered or misclassified configuration.
+Unless returning the artifact inline, return only a summary of at most <SUMMARY_LIMIT> words: the artifact path;
+one line per candidate (ID, severity, file:line, one-line trigger); and one line per uncovered or misclassified
+configuration.
 ```
 
 Include this design-review section only when the change introduces substantial architecture; otherwise omit
@@ -127,11 +130,13 @@ contract. Establish from the code whether the claim holds; do not assume it does
 
 For each candidate, return exactly one verdict:
 - valid: the trigger is reachable in a supported configuration and produces the claimed impact.
-- plausible: the claim may hold, but reachability or impact cannot be established from the code.
+- unconfirmed: you checked the claim but could not establish or rule out its reachability or impact. State what
+  evidence is missing.
 - invalid: the code does not behave as claimed, or the trigger is unreachable or unsupported.
 
-Return only one line per candidate: ID; verdict; confidence from 1 to 10; reach (common path, or the specific supported
-configurations affected); and a one-sentence reason citing the key head-revision file:line.
+Return one line per candidate: ID; verdict; reach (common path, or the specific supported configurations affected);
+and a one-sentence reason citing the key head-revision file:line. Include no other output unless returning a
+required artifact inline.
 
 For candidates <DETAILED_IDS>, first write a verification JSON file to <ARTIFACT_DIR> containing: code-based proof with
 head-revision file:line references; whether the trigger is supported and reachable; whether the impact is observable;

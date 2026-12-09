@@ -85,7 +85,6 @@ Derive contracts from the change rather than from a fixed list. Examples:
   "origin": "<domain-id | adversarial | lead>",
   "category": "correctness | missing-test | maintainability",
   "severity": "critical | high | medium | low",
-  "confidence": 9,
   "location": { "file": "path/to/file.cc", "line": 123 },
   "trigger": "Concrete reachable conditions",
   "impact": "Observable consequence",
@@ -102,10 +101,10 @@ and `test_gap` (a test that would expose the issue).
 
 The lead records every candidate from merge through final disposition, including rejected candidates:
 
-| ID | Origin | Severity | Reach | Verifier | Verdict | Confidence | Key evidence | Validation | Disposition | Reason |
-|---|---|---|---|---|---|---|---|---|---|---|
-| DOMAIN-1 | domain-id | high | CUDA plugin EP only | verifier-2 | valid | 8 | file.cc:123 | targeted test | accepted | |
-| DOMAIN-2 | domain-id | medium | common path | | | | | | merged into DOMAIN-1 | same root cause |
+| ID | Origin | Severity | Reach | Verifier | Verdict | Key evidence | Validation | Disposition | Reason |
+|---|---|---|---|---|---|---|---|---|---|
+| DOMAIN-1 | domain-id | high | CUDA plugin EP only | verifier-2 | valid | file.cc:123 | runtime-tested | accepted | |
+| DOMAIN-2 | domain-id | medium | common path | | | | | merged into DOMAIN-1 | same root cause |
 
 Disposition is `accepted`, `validation gap`, `unresolved`, `rejected`, or `merged into <ID>`. Validation is how the
 candidate was checked: `runtime-tested`, `build-only`, `static`, or `not checked`.
@@ -150,8 +149,7 @@ Written only for critical and high candidates. Other verifications are recorded 
 {
   "candidate": "DOMAIN-1",
   "verifier": "<agent id>",
-  "verdict": "valid | plausible | invalid",
-  "confidence": 8,
+  "verdict": "valid | unconfirmed | invalid",
   "reach": "<common path, or the specific supported configurations affected>",
   "proof": "Code-based reasoning with head-revision file:line references",
   "trigger_reachable": true,
