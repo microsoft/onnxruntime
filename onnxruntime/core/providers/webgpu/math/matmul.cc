@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 
 #include "core/providers/webgpu/math/matmul.h"
+#include "core/providers/webgpu/math/matmul_small.h"
 
 #include <limits>
+#include "core/platform/env.h"
 
 #include "core/common/inlined_containers.h"
 #include "core/providers/cpu/tensor/utils.h"
@@ -510,6 +512,47 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
   Initialize(context);
   const bool requires_fp32_accumulation =
       context.EnableMatmulFp32Accumulation() && a->IsDataType<MLFloat16>();
+  const auto small_split = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SMALL_MATMUL_SPLIT");
+  const bool small_batch_one = logical_a_shape.SizeToDimension(logical_a_shape.NumDimensions() - 2) == 1 &&
+                               logical_b_shape.SizeToDimension(logical_b_shape.NumDimensions() - 2) == 1;
+  if ((small_split == "2" || small_split == "4" || small_split == "8") && small_batch_one && is_channels_last &&
+      helper.M() >= 64 && helper.K() % 4 == 0 && helper.N() % 4 == 0 &&
+      helper.K() <= 128 && helper.N() <= 128 &&
+      context.HasFeature(wgpu::FeatureName::Subgroups) &&
+      context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId)) {
+    const uint32_t lanes = static_cast<uint32_t>(std::stoi(small_split));
+    const uint32_t m = narrow<uint32_t>(helper.M()), n = narrow<uint32_t>(helper.N()), k = narrow<uint32_t>(helper.K());
+    const auto workgroup_setting = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SMALL_MATMUL_WG_SIZE");
+    const uint32_t workgroup = workgroup_setting == "64" ? 64u : workgroup_setting == "256" ? 256u
+                                                                                            : 128u;
+    MatMulSmallSplitProgram program{activation, has_bias, requires_fp32_accumulation, lanes};
+    const auto rows_setting = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SMALL_MATMUL_ROWS");
+    const auto minimum_m_setting = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SMALL_MATMUL_ROWS_MIN_M");
+    const uint32_t minimum_m = minimum_m_setting.empty() ? 0u : narrow<uint32_t>(std::stoul(minimum_m_setting));
+    const uint32_t rows = m >= minimum_m ? (rows_setting == "2" ? 2u : rows_setting == "4" ? 4u
+                                                                   : rows_setting == "8"   ? 8u
+                                                                                           : 1u)
+                                         : 1u;
+    program.SetRows(rows);
+    const auto subgroup_setting = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SMALL_MATMUL_SG_SIZE");
+    if (!subgroup_setting.empty() && subgroup_setting != "0") {
+      const uint32_t size = narrow<uint32_t>(std::stoul(subgroup_setting));
+      ORT_RETURN_IF_NOT(context.HasFeature(wgpu::FeatureName::SubgroupSizeControl) &&
+                            size >= context.AdapterInfo().subgroupMinSize && size <= context.AdapterInfo().subgroupMaxSize,
+                        "Unsupported requested small MatMul subgroup size: ", size);
+      program.SetSubgroupSize(size);
+    }
+    program.CacheHint(activation.CacheKey(), has_bias, requires_fp32_accumulation, lanes, rows)
+        .AddInputs({{a, ProgramTensorMetadataDependency::Type, 4}, {b, ProgramTensorMetadataDependency::Type, 4}})
+        .AddOutput({output_tensor, ProgramTensorMetadataDependency::Type, 4})
+        .SetUseSubgroupId(true)
+        .SetWorkgroupSize(workgroup)
+        .SetDispatchGroupSize(CeilDiv(CeilDiv(m, rows) * (n / 4u) * lanes, workgroup))
+        .AddUniformVariables({m, n, k});
+    if (has_bias) program.AddInput({inputs[2], ProgramTensorMetadataDependency::Type, 4});
+    AppendActivationUniformsData(activation, program);
+    return context.RunProgram(program);
+  }
   SubgroupMatrixMatMulImpl* subgroup_impl = subgroup_matrix_impl_.get();
   const bool can_use_subgroup_matrix =
       !requires_fp32_accumulation && subgroup_impl != nullptr &&
