@@ -2278,6 +2278,474 @@ TEST(QDQTransformerTests, DQGemmNotConvertedToMatMulNBits_TransB_OuterScopeZeroP
                     1e-5, 1e-5);
 }
 
+template <typename T, bool use_zp>
+typename std::enable_if<std::is_same_v<T, Int2x4> || std::is_same_v<T, UInt2x4>, void>::type
+RunDQGemmTransBConverted_2bit(int64_t M, int64_t K, int64_t N, int64_t block_size) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input_arg = builder.MakeInput<float>({M, K}, -5.0f, 5.0f);
+    auto* output_arg = builder.MakeOutput();
+
+    const int64_t k_blocks = (K + block_size - 1) / block_size;
+    NodeAttributes dq_attrs;
+    utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(1)), dq_attrs);
+    utils::SetNodeAttribute(utils::MakeAttribute("block_size", block_size), dq_attrs);
+
+    auto* weight_arg = builder.MakeInitializer<T>(
+        {N, K},
+        T(T::min_val, T::min_val, T::min_val, T::min_val),
+        T(T::max_val, T::max_val, T::max_val, T::max_val));
+    auto* scales_arg = builder.MakeInitializer<float>({N, k_blocks}, 0.05f, 0.25f);
+    auto* dq_output = builder.MakeIntermediate();
+    if constexpr (use_zp) {
+      auto* zp_arg = builder.MakeInitializer<T>({N, k_blocks}, T(0, 0, 0, 0), T(1, 1, 1, 1));
+      builder.AddNode("DequantizeLinear", {weight_arg, scales_arg, zp_arg}, {dq_output}, "", &dq_attrs);
+    } else {
+      builder.AddNode("DequantizeLinear", {weight_arg, scales_arg}, {dq_output}, "", &dq_attrs);
+    }
+
+    NodeAttributes gemm_attrs;
+    utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+    builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+  };
+
+  auto check_graph = [&](InferenceSessionWrapper& session) {
+    const auto& graph = session.GetGraph();
+    auto op_to_count = CountOpsInGraph(graph);
+    EXPECT_EQ(op_to_count["Gemm"], 0);
+    EXPECT_EQ(op_to_count["com.microsoft.MatMulNBits"], 1);
+    EXPECT_EQ(op_to_count["DequantizeLinear"], 0);
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == "MatMulNBits") {
+        if constexpr (!use_zp && std::is_same_v<T, UInt2x4>) {
+          ASSERT_GE(node.InputDefs().size(), size_t{4});
+          EXPECT_TRUE(node.InputDefs()[3]->Exists());
+        } else if constexpr (!use_zp && std::is_same_v<T, Int2x4>) {
+          EXPECT_TRUE(node.InputDefs().size() < size_t{4} || !node.InputDefs()[3]->Exists());
+        }
+      }
+    }
+  };
+
+  TransformerTester(build_test_case,
+                    check_graph,
+                    TransformerLevel::Level1,
+                    TransformerLevel::Level2,
+                    25 /*opset_version*/,
+                    1e-4 /*per_sample_tolerance*/,
+                    1e-4 /*relative_per_sample_tolerance*/,
+                    nullptr,
+                    [](SessionOptions& sess_opts) {
+                      ASSERT_STATUS_OK(sess_opts.config_options.AddConfigEntry(
+                          kOrtSessionOptionsQDQMatMulNBitsAccuracyLevel, "0"));
+                    });
+}
+
+// Numerical fusion tests for signed/unsigned 2-bit DQ -> Gemm(transB=1),
+// including K divisible and not divisible by 4 and unsigned weights without explicit zero_point.
+TEST(QDQTransformerTests, DQGemmConvertedToMatMulNBits_TransB_2bit) {
+  // K % 4 == 0 fast path
+  RunDQGemmTransBConverted_2bit<Int2x4, true>(4, 32, 16, 16);
+  RunDQGemmTransBConverted_2bit<Int2x4, false>(4, 32, 16, 16);
+  RunDQGemmTransBConverted_2bit<UInt2x4, true>(4, 32, 16, 16);
+  RunDQGemmTransBConverted_2bit<UInt2x4, false>(4, 32, 16, 16);
+  // K % 4 != 0 elementwise packed-row indexing path (remainders 3, 2, 1)
+  RunDQGemmTransBConverted_2bit<Int2x4, true>(3, 35, 12, 16);
+  RunDQGemmTransBConverted_2bit<Int2x4, false>(3, 35, 12, 16);
+  RunDQGemmTransBConverted_2bit<UInt2x4, true>(3, 35, 12, 16);
+  RunDQGemmTransBConverted_2bit<UInt2x4, false>(3, 35, 12, 16);
+  RunDQGemmTransBConverted_2bit<Int2x4, true>(3, 34, 12, 16);
+  RunDQGemmTransBConverted_2bit<UInt2x4, false>(3, 33, 12, 16);
+}
+
+template <typename T, bool use_zp>
+typename std::enable_if<std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t>, void>::type
+RunDQGemmTransBConverted_8bit(int64_t M, int64_t K, int64_t N, int64_t block_size) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input_arg = builder.MakeInput<float>({M, K}, -5.0f, 5.0f);
+    auto* output_arg = builder.MakeOutput();
+
+    const int64_t k_blocks = (K + block_size - 1) / block_size;
+    NodeAttributes dq_attrs;
+    utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(1)), dq_attrs);
+    utils::SetNodeAttribute(utils::MakeAttribute("block_size", block_size), dq_attrs);
+
+    auto* weight_arg = builder.MakeInitializer<T>(
+        {N, K}, std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
+    auto* scales_arg = builder.MakeInitializer<float>({N, k_blocks}, 0.01f, 0.05f);
+    auto* dq_output = builder.MakeIntermediate();
+    if constexpr (use_zp) {
+      auto* zp_arg = builder.MakeInitializer<T>({N, k_blocks}, static_cast<T>(1), static_cast<T>(5));
+      builder.AddNode("DequantizeLinear", {weight_arg, scales_arg, zp_arg}, {dq_output}, "", &dq_attrs);
+    } else {
+      builder.AddNode("DequantizeLinear", {weight_arg, scales_arg}, {dq_output}, "", &dq_attrs);
+    }
+
+    NodeAttributes gemm_attrs;
+    utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+    builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+  };
+
+  auto check_graph = [&](InferenceSessionWrapper& session) {
+    const auto& graph = session.GetGraph();
+    auto op_to_count = CountOpsInGraph(graph);
+    EXPECT_EQ(op_to_count["Gemm"], 0);
+    EXPECT_EQ(op_to_count["com.microsoft.MatMulNBits"], 1);
+    EXPECT_EQ(op_to_count["DequantizeLinear"], 0);
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == "MatMulNBits") {
+        if constexpr (!use_zp && std::is_same_v<T, uint8_t>) {
+          ASSERT_GE(node.InputDefs().size(), size_t{4});
+          EXPECT_TRUE(node.InputDefs()[3]->Exists());
+        } else if constexpr (!use_zp && std::is_same_v<T, int8_t>) {
+          EXPECT_TRUE(node.InputDefs().size() < size_t{4} || !node.InputDefs()[3]->Exists());
+        }
+      }
+    }
+  };
+
+  TransformerTester(build_test_case,
+                    check_graph,
+                    TransformerLevel::Level1,
+                    TransformerLevel::Level2,
+                    21 /*opset_version*/,
+                    1e-4 /*per_sample_tolerance*/,
+                    1e-4 /*relative_per_sample_tolerance*/,
+                    nullptr,
+                    [](SessionOptions& sess_opts) {
+                      ASSERT_STATUS_OK(sess_opts.config_options.AddConfigEntry(
+                          kOrtSessionOptionsQDQMatMulNBitsAccuracyLevel, "0"));
+                    });
+}
+
+// Numerical fusion tests for signed/unsigned 8-bit DQ -> Gemm(transB=1),
+// including unsigned weights without explicit zero_point and non-multiple-of-block_size K.
+TEST(QDQTransformerTests, DQGemmConvertedToMatMulNBits_TransB_8bit) {
+  RunDQGemmTransBConverted_8bit<int8_t, true>(4, 32, 16, 16);
+  RunDQGemmTransBConverted_8bit<int8_t, false>(4, 32, 16, 16);
+  RunDQGemmTransBConverted_8bit<uint8_t, true>(4, 32, 16, 16);
+  RunDQGemmTransBConverted_8bit<uint8_t, false>(4, 32, 16, 16);
+  RunDQGemmTransBConverted_8bit<int8_t, true>(3, 37, 12, 32);
+  RunDQGemmTransBConverted_8bit<int8_t, false>(3, 37, 12, 32);
+  RunDQGemmTransBConverted_8bit<uint8_t, true>(3, 37, 12, 32);
+  RunDQGemmTransBConverted_8bit<uint8_t, false>(3, 37, 12, 32);
+}
+
+// Numerical fusion test for unsigned 4-bit DQ -> Gemm(transB=1) without explicit zero_point
+// (exercises default-zero-point generation for both even and odd K).
+TEST(QDQTransformerTests, DQGemmConvertedToMatMulNBits_TransB_UInt4NoZeroPoint) {
+  for (int64_t K : {64, 37}) {
+    SCOPED_TRACE(::testing::Message() << "K=" << K);
+    auto build_test_case = [K](ModelTestBuilder& builder) {
+      constexpr int64_t M = 3, N = 12;
+      auto* input_arg = builder.MakeInput<float>({M, K}, -5.0f, 5.0f);
+      auto* output_arg = builder.MakeOutput();
+
+      NodeAttributes dq_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(0)), dq_attrs);
+      auto* weight_arg = builder.MakeInitializer<UInt4x2>({N, K}, UInt4x2(0, 0), UInt4x2(15, 0));
+      auto* scales_arg = builder.MakeInitializer<float>({N}, 0.05f, 0.25f);
+      auto* dq_output = builder.MakeIntermediate();
+      builder.AddNode("DequantizeLinear", {weight_arg, scales_arg}, {dq_output}, "", &dq_attrs);
+
+      NodeAttributes gemm_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+      builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+    };
+
+    auto check_graph = [](InferenceSessionWrapper& session) {
+      const auto& graph = session.GetGraph();
+      auto op_to_count = CountOpsInGraph(graph);
+      EXPECT_EQ(op_to_count["Gemm"], 0);
+      EXPECT_EQ(op_to_count["com.microsoft.MatMulNBits"], 1);
+      for (const auto& node : graph.Nodes()) {
+        if (node.OpType() == "MatMulNBits") {
+          ASSERT_GE(node.InputDefs().size(), size_t{4});
+          EXPECT_TRUE(node.InputDefs()[3]->Exists());
+        }
+      }
+    };
+
+    TransformerTester(build_test_case,
+                      check_graph,
+                      TransformerLevel::Level1,
+                      TransformerLevel::Level2,
+                      21 /*opset_version*/,
+                      1e-4, 1e-4, nullptr,
+                      [](SessionOptions& sess_opts) {
+                        ASSERT_STATUS_OK(sess_opts.config_options.AddConfigEntry(
+                            kOrtSessionOptionsQDQMatMulNBitsAccuracyLevel, "1"));
+                      });
+  }
+}
+
+static void RunDmlTransBGraphTest(
+    const std::function<void(ModelTestBuilder&)>& build_fn,
+    int64_t session_block_size,
+    bool expect_fused,
+    int64_t expected_block_size = -1,
+    bool expect_zp_attached = false) {
+  auto pre = [](Graph& graph) {
+    for (auto& node : graph.Nodes()) {
+      node.SetExecutionProviderType(kDmlExecutionProvider);
+    }
+    return Status::OK();
+  };
+  auto post = [&](Graph& graph) {
+    auto op_to_count = CountOpsInGraph(graph);
+    if (expect_fused) {
+      EXPECT_EQ(op_to_count["com.microsoft.MatMulNBits"], 1);
+      EXPECT_EQ(op_to_count["Gemm"], 0);
+      if (expected_block_size > 0) {
+        EXPECT_EQ(MatMulNBitsBlockSize(graph), expected_block_size);
+      }
+      if (expect_zp_attached) {
+        for (const auto& node : graph.Nodes()) {
+          if (node.OpType() == "MatMulNBits") {
+            EXPECT_GE(node.InputDefs().size(), size_t{4});
+            EXPECT_TRUE(node.InputDefs().size() >= size_t{4} && node.InputDefs()[3]->Exists());
+          }
+        }
+      }
+    } else {
+      EXPECT_EQ(op_to_count["com.microsoft.MatMulNBits"], 0);
+      EXPECT_EQ(op_to_count["Gemm"], 1);
+    }
+    return Status::OK();
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build_fn, 21, DefaultLoggingManager().DefaultLogger(),
+      std::make_unique<QDQSelectorActionTransformer>(
+          QDQIsInt8Allowed(), SatApplyContextVariant{}, /*qdq_matmulnbits_accuracy_level=*/4,
+          /*intra_op_thread_pool=*/nullptr, session_block_size),
+      TransformerLevel::Level2, 1, pre, post));
+}
+
+// Graph-only DirectML regression tests for transB=1 bias and signed zero-point restrictions.
+// Verifies that explicit all-zero signed zero-points remain attached on DML (DML treats omitted zp as 0).
+TEST(QDQTransformerTests, DQGemmTransB_Dml_BiasAndSignedZeroPointRestrictions) {
+  auto build_int4 = [](bool with_bias, bool with_zp) {
+    return [with_bias, with_zp](ModelTestBuilder& builder) {
+      constexpr int64_t M = 4, K = 64, N = 16;
+      auto* input_arg = builder.MakeInput<float>({M, K}, -2.0f, 2.0f);
+      auto* output_arg = builder.MakeOutput();
+
+      NodeAttributes dq_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(0)), dq_attrs);
+      auto* weight_arg = builder.MakeInitializer<Int4x2>({N, K}, Int4x2(Int4x2::min_val, 0), Int4x2(Int4x2::max_val, 0));
+      auto* scales_arg = builder.MakeInitializer<float>({N}, 0.05f, 0.25f);
+      auto* dq_output = builder.MakeIntermediate();
+      if (with_zp) {
+        std::vector<Int4x2> zero_zp(static_cast<size_t>((N + 1) / 2), Int4x2(0, 0));
+        auto* zp_arg = builder.MakeInitializer<Int4x2>({N}, zero_zp);
+        builder.AddNode("DequantizeLinear", {weight_arg, scales_arg, zp_arg}, {dq_output}, "", &dq_attrs);
+      } else {
+        builder.AddNode("DequantizeLinear", {weight_arg, scales_arg}, {dq_output}, "", &dq_attrs);
+      }
+
+      NodeAttributes gemm_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+      if (with_bias) {
+        auto* bias_arg = builder.MakeInitializer<float>({N}, -1.0f, 1.0f);
+        builder.AddNode("Gemm", {input_arg, dq_output, bias_arg}, {output_arg}, "", &gemm_attrs);
+      } else {
+        builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+      }
+    };
+  };
+
+  {
+    SCOPED_TRACE("accepted_int4_explicit_zero_zp_no_bias");
+    RunDmlTransBGraphTest(build_int4(/*with_bias=*/false, /*with_zp=*/true),
+                          /*session_block_size=*/0, /*expect_fused=*/true,
+                          /*expected_block_size=*/32, /*expect_zp_attached=*/true);
+  }
+  {
+    SCOPED_TRACE("rejected_int4_with_bias");
+    RunDmlTransBGraphTest(build_int4(/*with_bias=*/true, /*with_zp=*/true),
+                          /*session_block_size=*/0, /*expect_fused=*/false);
+  }
+  {
+    SCOPED_TRACE("rejected_int4_missing_signed_zp");
+    RunDmlTransBGraphTest(build_int4(/*with_bias=*/false, /*with_zp=*/false),
+                          /*session_block_size=*/0, /*expect_fused=*/false);
+  }
+  {
+    SCOPED_TRACE("rejected_int8_missing_signed_zp");
+    RunDmlTransBGraphTest(
+        [](ModelTestBuilder& builder) {
+          constexpr int64_t M = 4, K = 64, N = 16;
+          auto* input_arg = builder.MakeInput<float>({M, K}, -2.0f, 2.0f);
+          auto* output_arg = builder.MakeOutput();
+          NodeAttributes dq_attrs;
+          utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(0)), dq_attrs);
+          auto* weight_arg = builder.MakeInitializer<int8_t>({N, K}, static_cast<int8_t>(-8), static_cast<int8_t>(8));
+          auto* scales_arg = builder.MakeInitializer<float>({N}, 0.05f, 0.25f);
+          auto* dq_output = builder.MakeIntermediate();
+          builder.AddNode("DequantizeLinear", {weight_arg, scales_arg}, {dq_output}, "", &dq_attrs);
+          NodeAttributes gemm_attrs;
+          utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+          builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+        },
+        /*session_block_size=*/0, /*expect_fused=*/false);
+  }
+  {
+    SCOPED_TRACE("accepted_uint4_without_explicit_zp");
+    RunDmlTransBGraphTest(
+        [](ModelTestBuilder& builder) {
+          constexpr int64_t M = 4, K = 64, N = 16;
+          auto* input_arg = builder.MakeInput<float>({M, K}, -2.0f, 2.0f);
+          auto* output_arg = builder.MakeOutput();
+          NodeAttributes dq_attrs;
+          utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(0)), dq_attrs);
+          auto* weight_arg = builder.MakeInitializer<UInt4x2>({N, K}, UInt4x2(0, 0), UInt4x2(15, 0));
+          auto* scales_arg = builder.MakeInitializer<float>({N}, 0.05f, 0.25f);
+          auto* dq_output = builder.MakeIntermediate();
+          builder.AddNode("DequantizeLinear", {weight_arg, scales_arg}, {dq_output}, "", &dq_attrs);
+          NodeAttributes gemm_attrs;
+          utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+          builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+        },
+        /*session_block_size=*/0, /*expect_fused=*/true,
+        /*expected_block_size=*/32, /*expect_zp_attached=*/true);
+  }
+}
+
+// Graph-only DirectML regression tests for 8-bit even vs odd block count restrictions.
+TEST(QDQTransformerTests, DQGemmTransB_Dml_Odd8BitBlockCountRestrictions) {
+  auto build_blockwise_int8 = [](int64_t K) {
+    return [K](ModelTestBuilder& builder) {
+      constexpr int64_t M = 4, N = 16, block_size = 32;
+      const int64_t k_blocks = K / block_size;
+      auto* input_arg = builder.MakeInput<float>({M, K}, -2.0f, 2.0f);
+      auto* output_arg = builder.MakeOutput();
+      NodeAttributes dq_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(1)), dq_attrs);
+      utils::SetNodeAttribute(utils::MakeAttribute("block_size", block_size), dq_attrs);
+      auto* weight_arg = builder.MakeInitializer<int8_t>({N, K}, static_cast<int8_t>(-8), static_cast<int8_t>(8));
+      auto* scales_arg = builder.MakeInitializer<float>({N, k_blocks}, 0.05f, 0.25f);
+      std::vector<int8_t> zero_zp(static_cast<size_t>(N * k_blocks), 0);
+      auto* zp_arg = builder.MakeInitializer<int8_t>({N, k_blocks}, zero_zp);
+      auto* dq_output = builder.MakeIntermediate();
+      builder.AddNode("DequantizeLinear", {weight_arg, scales_arg, zp_arg}, {dq_output}, "", &dq_attrs);
+      NodeAttributes gemm_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+      builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+    };
+  };
+
+  auto build_blockwise_uint8_no_zp = [](int64_t K) {
+    return [K](ModelTestBuilder& builder) {
+      constexpr int64_t M = 4, N = 16, block_size = 32;
+      const int64_t k_blocks = K / block_size;
+      auto* input_arg = builder.MakeInput<float>({M, K}, -2.0f, 2.0f);
+      auto* output_arg = builder.MakeOutput();
+      NodeAttributes dq_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(1)), dq_attrs);
+      utils::SetNodeAttribute(utils::MakeAttribute("block_size", block_size), dq_attrs);
+      auto* weight_arg = builder.MakeInitializer<uint8_t>({N, K}, static_cast<uint8_t>(0), static_cast<uint8_t>(255));
+      auto* scales_arg = builder.MakeInitializer<float>({N, k_blocks}, 0.05f, 0.25f);
+      auto* dq_output = builder.MakeIntermediate();
+      builder.AddNode("DequantizeLinear", {weight_arg, scales_arg}, {dq_output}, "", &dq_attrs);
+      NodeAttributes gemm_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+      builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+    };
+  };
+
+  {
+    SCOPED_TRACE("accepted_int8_even_block_count_keeps_explicit_zero_zp");
+    RunDmlTransBGraphTest(build_blockwise_int8(/*K=*/64), /*session_block_size=*/0,
+                          /*expect_fused=*/true, /*expected_block_size=*/32, /*expect_zp_attached=*/true);
+  }
+  {
+    SCOPED_TRACE("rejected_int8_odd_block_count");
+    RunDmlTransBGraphTest(build_blockwise_int8(/*K=*/96), /*session_block_size=*/0,
+                          /*expect_fused=*/false);
+  }
+  {
+    SCOPED_TRACE("accepted_uint8_even_block_count_without_explicit_zp");
+    RunDmlTransBGraphTest(build_blockwise_uint8_no_zp(/*K=*/64), /*session_block_size=*/0,
+                          /*expect_fused=*/true, /*expected_block_size=*/32, /*expect_zp_attached=*/true);
+  }
+  {
+    SCOPED_TRACE("rejected_uint8_odd_block_count_without_explicit_zp");
+    RunDmlTransBGraphTest(build_blockwise_uint8_no_zp(/*K=*/96), /*session_block_size=*/0,
+                          /*expect_fused=*/false);
+  }
+}
+
+// Graph-only DirectML regression tests for session-selected block sizes on per-channel transB=1 weights.
+TEST(QDQTransformerTests, DQGemmTransB_Dml_SessionSelectedBlockSizeRestrictions) {
+  auto build_per_channel_int4 = [](int64_t K) {
+    return [K](ModelTestBuilder& builder) {
+      constexpr int64_t M = 4, N = 16;
+      auto* input_arg = builder.MakeInput<float>({M, K}, -2.0f, 2.0f);
+      auto* output_arg = builder.MakeOutput();
+      NodeAttributes dq_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(0)), dq_attrs);
+      auto* weight_arg = builder.MakeInitializer<Int4x2>({N, K}, Int4x2(Int4x2::min_val, 0), Int4x2(Int4x2::max_val, 0));
+      auto* scales_arg = builder.MakeInitializer<float>({N}, 0.05f, 0.25f);
+      std::vector<Int4x2> zero_zp(static_cast<size_t>((N + 1) / 2), Int4x2(0, 0));
+      auto* zp_arg = builder.MakeInitializer<Int4x2>({N}, zero_zp);
+      auto* dq_output = builder.MakeIntermediate();
+      builder.AddNode("DequantizeLinear", {weight_arg, scales_arg, zp_arg}, {dq_output}, "", &dq_attrs);
+      NodeAttributes gemm_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+      builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+    };
+  };
+
+  auto build_per_channel_int8 = [](int64_t K) {
+    return [K](ModelTestBuilder& builder) {
+      constexpr int64_t M = 4, N = 16;
+      auto* input_arg = builder.MakeInput<float>({M, K}, -2.0f, 2.0f);
+      auto* output_arg = builder.MakeOutput();
+      NodeAttributes dq_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(0)), dq_attrs);
+      auto* weight_arg = builder.MakeInitializer<int8_t>({N, K}, static_cast<int8_t>(-8), static_cast<int8_t>(8));
+      auto* scales_arg = builder.MakeInitializer<float>({N}, 0.05f, 0.25f);
+      std::vector<int8_t> zero_zp(static_cast<size_t>(N), 0);
+      auto* zp_arg = builder.MakeInitializer<int8_t>({N}, zero_zp);
+      auto* dq_output = builder.MakeIntermediate();
+      builder.AddNode("DequantizeLinear", {weight_arg, scales_arg, zp_arg}, {dq_output}, "", &dq_attrs);
+      NodeAttributes gemm_attrs;
+      utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+      builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+    };
+  };
+
+  {
+    SCOPED_TRACE("accepted_int4_K64_session_block_size_64");
+    RunDmlTransBGraphTest(build_per_channel_int4(/*K=*/64), /*session_block_size=*/64,
+                          /*expect_fused=*/true, /*expected_block_size=*/64, /*expect_zp_attached=*/true);
+  }
+  {
+    SCOPED_TRACE("rejected_int4_K96_session_block_size_64_not_divisible");
+    RunDmlTransBGraphTest(build_per_channel_int4(/*K=*/96), /*session_block_size=*/64,
+                          /*expect_fused=*/false);
+  }
+  {
+    SCOPED_TRACE("accepted_int4_K96_session_block_size_auto_picks_32");
+    RunDmlTransBGraphTest(build_per_channel_int4(/*K=*/96), /*session_block_size=*/-1,
+                          /*expect_fused=*/true, /*expected_block_size=*/32, /*expect_zp_attached=*/true);
+  }
+  {
+    SCOPED_TRACE("accepted_int8_K64_session_block_size_default_32_even_blocks");
+    RunDmlTransBGraphTest(build_per_channel_int8(/*K=*/64), /*session_block_size=*/0,
+                          /*expect_fused=*/true, /*expected_block_size=*/32, /*expect_zp_attached=*/true);
+  }
+  {
+    SCOPED_TRACE("rejected_int8_K64_session_block_size_64_odd_blocks");
+    RunDmlTransBGraphTest(build_per_channel_int8(/*K=*/64), /*session_block_size=*/64,
+                          /*expect_fused=*/false);
+  }
+  {
+    SCOPED_TRACE("rejected_int8_K64_session_block_size_auto_picks_64_odd_blocks");
+    RunDmlTransBGraphTest(build_per_channel_int8(/*K=*/64), /*session_block_size=*/-1,
+                          /*expect_fused=*/false);
+  }
+}
+
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 }  // namespace test

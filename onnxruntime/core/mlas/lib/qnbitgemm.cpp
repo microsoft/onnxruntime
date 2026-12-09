@@ -1349,9 +1349,13 @@ InitializeWorkspace_CompInt8<float>(
     const size_t QuantAStride = BlockCountK * Q8BlkSize(BlkLen);
 
     const size_t total_rows = BatchN * M;
+    if (total_rows == 0) {
+        return;
+    }
     const size_t max_threads = static_cast<size_t>(MlasGetMaximumThreadCount(ThreadPool));
-    // Parallelize across BatchN * M rows when there is enough work to amortize thread dispatch.
-    const size_t num_tasks = (total_rows >= 16 && max_threads > 1) ? std::min(total_rows, max_threads) : 1;
+    // Retain the previous BatchN task count below the row-splitting threshold, and
+    // parallelize across BatchN * M rows above it when there is enough work to amortize dispatch.
+    const size_t num_tasks = (total_rows >= 16 && max_threads > 1) ? std::min(total_rows, max_threads) : BatchN;
 
     // TODO(hasesh): The (BlkBitWidth x A-layout x A-signedness) matrix below is
     // resolved by a hand-rolled cascade because the dispatch exposes both an
