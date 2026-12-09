@@ -320,6 +320,114 @@ accumulate_blklen32_r1c1blk2_avx2(
 #endif
 }
 
+template <bool vnni>
+static MLAS_FORCEINLINE void
+accumulate_blklen32_r4c1blk2_avx2(
+    const std::byte* QuantAPtr,
+    size_t lda,
+    const std::byte* QuantBDataPtr,
+    const float* scale_a0,
+    const float* scale_a1,
+    const float* scale_a2,
+    const float* scale_a3,
+    const float* scale_b,
+    __m256& acc0,
+    __m256& acc1,
+    __m256& acc2,
+    __m256& acc3
+)
+{
+    constexpr size_t BlkLen32 = 32;
+    const __m256i bv_packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(QuantBDataPtr));
+    const __m256i low_mask = _mm256_set1_epi8(0x0F);
+    __m256i bv0_32_epi8 = _mm256_and_si256(bv_packed, low_mask);
+    __m256i bv1_32_epi8 = _mm256_srli_epi16(_mm256_sub_epi8(bv_packed, bv0_32_epi8), 4);
+
+#if defined(__AVXVNNI__) || (defined(_MSC_VER) && !defined(__clang__))
+    if constexpr (vnni) {
+        __m256 scale_b_2_ps = _mm256_castpd_ps(_mm256_broadcast_sd((const double*)scale_b));
+        auto accum_row = [&](const std::byte* a_row, const float* scale_a, __m256& acc) {
+            const __m256i av0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_row));
+            const __m256i av1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_row + BlkLen32));
+            const __m256i dot0_8_epi32 = _mm256_dpbusds_avx_epi32(_mm256_setzero_si256(), bv0_32_epi8, av0);
+            const __m256i dot1_8_epi32 = _mm256_dpbusds_avx_epi32(_mm256_setzero_si256(), bv1_32_epi8, av1);
+            const __m256i sum_8_epi32 = _mm256_hadd_epi32(dot0_8_epi32, dot1_8_epi32);
+            const __m256 sum_ps = _mm256_cvtepi32_ps(sum_8_epi32);
+
+            __m256 scale_a_2_ps = _mm256_castpd_ps(_mm256_broadcast_sd((const double*)scale_a));
+            __m256 scale_8_ps = _mm256_permute_ps(_mm256_mul_ps(scale_a_2_ps, scale_b_2_ps), _MM_SHUFFLE(1, 1, 0, 0));
+            acc = _mm256_fmadd_ps(sum_ps, scale_8_ps, acc);
+        };
+        accum_row(QuantAPtr, scale_a0, acc0);
+        accum_row(QuantAPtr + lda, scale_a1, acc1);
+        accum_row(QuantAPtr + 2 * lda, scale_a2, acc2);
+        accum_row(QuantAPtr + 3 * lda, scale_a3, acc3);
+    } else {
+#endif
+        __m256i one_16_epi16 = _mm256_srli_epi16(_mm256_cmpeq_epi16(bv0_32_epi8, bv0_32_epi8), 15);
+        __m256 scale_b_2_ps = _mm256_castpd_ps(_mm256_broadcast_sd((const double*)scale_b));
+        auto accum_row = [&](const std::byte* a_row, const float* scale_a, __m256& acc) {
+            const __m256i av0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_row));
+            const __m256i av1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_row + BlkLen32));
+            const __m256i dot0_16_epi16 = _mm256_maddubs_epi16(bv0_32_epi8, av0);
+            const __m256i dot1_16_epi16 = _mm256_maddubs_epi16(bv1_32_epi8, av1);
+            const __m256i sum_16_epi16 = _mm256_hadd_epi16(dot0_16_epi16, dot1_16_epi16);
+            const __m256i sum_8_epi32 = _mm256_madd_epi16(one_16_epi16, sum_16_epi16);
+            const __m256 sum_ps = _mm256_cvtepi32_ps(sum_8_epi32);
+
+            __m256 scale_a_2_ps = _mm256_castpd_ps(_mm256_broadcast_sd((const double*)scale_a));
+            __m256 scale_8_ps = _mm256_permute_ps(_mm256_mul_ps(scale_a_2_ps, scale_b_2_ps), _MM_SHUFFLE(1, 1, 0, 0));
+            acc = _mm256_fmadd_ps(sum_ps, scale_8_ps, acc);
+        };
+        accum_row(QuantAPtr, scale_a0, acc0);
+        accum_row(QuantAPtr + lda, scale_a1, acc1);
+        accum_row(QuantAPtr + 2 * lda, scale_a2, acc2);
+        accum_row(QuantAPtr + 3 * lda, scale_a3, acc3);
+#if defined(__AVXVNNI__) || (defined(_MSC_VER) && !defined(__clang__))
+    }
+#endif
+}
+
+template<bool vnni>
+static MLAS_FORCEINLINE void
+accumulate_blklen32_r4c1blk1_avx2(
+    const __m256i& av00_32_epi8,
+    const __m256i& av10_32_epi8,
+    const __m256i& av20_32_epi8,
+    const __m256i& av30_32_epi8,
+    const std::byte* QuantBDataPtr,
+    const float& combined_scale00,
+    const float& combined_scale10,
+    const float& combined_scale20,
+    const float& combined_scale30,
+    __m256& acc0,
+    __m256& acc1,
+    __m256& acc2,
+    __m256& acc3
+)
+{
+    const __m128i bv_packed0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(QuantBDataPtr));
+    __m256i bv_32_epi8 = _mm256_set_m128i(_mm_srli_epi16(bv_packed0, 4), bv_packed0);
+    bv_32_epi8 = _mm256_and_si256(_mm256_set1_epi8(0x0F), bv_32_epi8);
+
+#if defined(__AVXVNNI__) || (defined(_MSC_VER) && !defined(__clang__))
+    if constexpr (vnni) {
+        accumulate_1blk_dot_vnni(av00_32_epi8, bv_32_epi8, combined_scale00, acc0);
+        accumulate_1blk_dot_vnni(av10_32_epi8, bv_32_epi8, combined_scale10, acc1);
+        accumulate_1blk_dot_vnni(av20_32_epi8, bv_32_epi8, combined_scale20, acc2);
+        accumulate_1blk_dot_vnni(av30_32_epi8, bv_32_epi8, combined_scale30, acc3);
+    } else {
+#endif
+        __m256i one_16_epi16 = _mm256_srli_epi16(_mm256_cmpeq_epi16(bv_32_epi8, bv_32_epi8), 15);
+        accumulate_1blk_dot(av00_32_epi8, bv_32_epi8, combined_scale00, one_16_epi16, acc0);
+        accumulate_1blk_dot(av10_32_epi8, bv_32_epi8, combined_scale10, one_16_epi16, acc1);
+        accumulate_1blk_dot(av20_32_epi8, bv_32_epi8, combined_scale20, one_16_epi16, acc2);
+        accumulate_1blk_dot(av30_32_epi8, bv_32_epi8, combined_scale30, one_16_epi16, acc3);
+#if defined(__AVXVNNI__) || (defined(_MSC_VER) && !defined(__clang__))
+    }
+#endif
+}
+
 template<bool vnni>
 static MLAS_FORCEINLINE void
 accumulate_blklen32_r2c1blk1_avx2(
@@ -469,6 +577,146 @@ accumulate_blklen32_r1c1blk1_avx2(
 #if defined(__AVXVNNI__) || (defined(_MSC_VER) && !defined(__clang__))
     }
 #endif
+}
+
+template <bool vnni>
+MLAS_FORCEINLINE void
+Q4Int8Gemm4x4x2BlkLen32Avx2(
+    const std::byte* QuantA,
+    const float* QuantAScale,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    float* C,
+    size_t CountM,
+    size_t CountN,
+    size_t BlockCountK,
+    const float* Bias,
+    size_t ldc
+)
+{
+    constexpr size_t BlkLen32 = 32;
+    constexpr size_t BlkBitWidth4 = 4;
+    constexpr size_t NCols4 = 4;
+    constexpr size_t NRows4 = 4;
+    constexpr size_t BlkDataSizeInBytes16 = MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen32);
+    constexpr size_t PerAccuBlk2 = 2;
+
+    const size_t lda = BlockCountK * BlkLen32;
+    assert(CountM % NRows4 == 0);
+    assert(CountN % NCols4 == 0);
+    const size_t StrideQuantBDataCol = BlockCountK * BlkDataSizeInBytes16;
+    const size_t StrideQuantBData2 = 2 * BlkDataSizeInBytes16;
+    const size_t StrideQuantBData1 = 1 * BlkDataSizeInBytes16;
+    const size_t StrideQuantBScale2 = 2;
+    const size_t StrideQuantBScale1 = 1;
+
+    for (size_t m = 0; m < CountM; m += NRows4) {
+        const std::byte* QuantBDataColPtr = QuantBData;
+        const float* QuantBScaleColPtr = QuantBScale;
+        const float* BiasPtr = Bias;
+        auto* SumPtr = C + m * ldc;
+
+        for (size_t n = 0; n < CountN; n += NCols4) {
+            __m256 acc[NCols4 * NRows4];
+
+            auto run_col_pair = [&](size_t col_offset) {
+                const std::byte* QuantAPtr = QuantA + m * lda;
+                const float* QuantAScalePtr = QuantAScale + m * BlockCountK;
+                const std::byte* QuantBDataPtr = QuantBDataColPtr;
+                const float* QuantBScalePtr = QuantBScaleColPtr;
+
+                __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+                __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps();
+                __m256 acc20 = _mm256_setzero_ps(), acc21 = _mm256_setzero_ps();
+                __m256 acc30 = _mm256_setzero_ps(), acc31 = _mm256_setzero_ps();
+
+                size_t k_blks_remaining = BlockCountK;
+                for (; k_blks_remaining > 1; k_blks_remaining -= PerAccuBlk2) {
+                    const float* scale_a0 = QuantAScalePtr;
+                    const float* scale_a1 = QuantAScalePtr + BlockCountK;
+                    const float* scale_a2 = QuantAScalePtr + 2 * BlockCountK;
+                    const float* scale_a3 = QuantAScalePtr + 3 * BlockCountK;
+
+                    const std::byte* b0 = QuantBDataPtr + col_offset * StrideQuantBData2;
+                    const float* sb0 = QuantBScalePtr + col_offset * StrideQuantBScale2;
+                    accumulate_blklen32_r4c1blk2_avx2<vnni>(
+                        QuantAPtr, lda,
+                        b0, scale_a0, scale_a1, scale_a2, scale_a3, sb0,
+                        acc00, acc10, acc20, acc30);
+                    accumulate_blklen32_r4c1blk2_avx2<vnni>(
+                        QuantAPtr, lda,
+                        b0 + StrideQuantBData2, scale_a0, scale_a1, scale_a2, scale_a3, sb0 + StrideQuantBScale2,
+                        acc01, acc11, acc21, acc31);
+
+                    QuantAPtr += BlkLen32 * PerAccuBlk2;
+                    QuantAScalePtr += PerAccuBlk2;
+                    QuantBDataPtr += BlkDataSizeInBytes16 * PerAccuBlk2 * NCols4;
+                    QuantBScalePtr += PerAccuBlk2 * NCols4;
+                }
+
+                if (k_blks_remaining > 0) {
+                    const __m256i av_00_epi8 = _mm256_loadu_si256((const __m256i*)(QuantAPtr));
+                    const __m256i av_10_epi8 = _mm256_loadu_si256((const __m256i*)(QuantAPtr + lda));
+                    const __m256i av_20_epi8 = _mm256_loadu_si256((const __m256i*)(QuantAPtr + 2 * lda));
+                    const __m256i av_30_epi8 = _mm256_loadu_si256((const __m256i*)(QuantAPtr + 3 * lda));
+
+                    const float& scale_a00 = *QuantAScalePtr;
+                    const float& scale_a10 = *(QuantAScalePtr + BlockCountK);
+                    const float& scale_a20 = *(QuantAScalePtr + 2 * BlockCountK);
+                    const float& scale_a30 = *(QuantAScalePtr + 3 * BlockCountK);
+
+                    const float scale_b0 = (QuantBScalePtr + col_offset * StrideQuantBScale1)[0];
+                    accumulate_blklen32_r4c1blk1_avx2<vnni>(
+                        av_00_epi8, av_10_epi8, av_20_epi8, av_30_epi8,
+                        QuantBDataPtr + col_offset * StrideQuantBData1,
+                        scale_a00 * scale_b0, scale_a10 * scale_b0, scale_a20 * scale_b0, scale_a30 * scale_b0,
+                        acc00, acc10, acc20, acc30);
+
+                    const float scale_b1 = (QuantBScalePtr + (col_offset + 1) * StrideQuantBScale1)[0];
+                    accumulate_blklen32_r4c1blk1_avx2<vnni>(
+                        av_00_epi8, av_10_epi8, av_20_epi8, av_30_epi8,
+                        QuantBDataPtr + (col_offset + 1) * StrideQuantBData1,
+                        scale_a00 * scale_b1, scale_a10 * scale_b1, scale_a20 * scale_b1, scale_a30 * scale_b1,
+                        acc01, acc11, acc21, acc31);
+                }
+
+                acc[col_offset] = acc00;
+                acc[col_offset + 1] = acc01;
+                acc[NCols4 + col_offset] = acc10;
+                acc[NCols4 + col_offset + 1] = acc11;
+                acc[2 * NCols4 + col_offset] = acc20;
+                acc[2 * NCols4 + col_offset + 1] = acc21;
+                acc[3 * NCols4 + col_offset] = acc30;
+                acc[3 * NCols4 + col_offset + 1] = acc31;
+            };
+
+            run_col_pair(0);
+            run_col_pair(2);
+
+            __m128 acc_r0 = FoldAccumulators(acc[0], acc[1], acc[2], acc[3]);
+            __m128 acc_r1 = FoldAccumulators(acc[NCols4 + 0], acc[NCols4 + 1], acc[NCols4 + 2], acc[NCols4 + 3]);
+            __m128 acc_r2 = FoldAccumulators(acc[2 * NCols4 + 0], acc[2 * NCols4 + 1], acc[2 * NCols4 + 2], acc[2 * NCols4 + 3]);
+            __m128 acc_r3 = FoldAccumulators(acc[3 * NCols4 + 0], acc[3 * NCols4 + 1], acc[3 * NCols4 + 2], acc[3 * NCols4 + 3]);
+            if (BiasPtr != nullptr) {
+                const __m128 bias_4_ps = _mm_loadu_ps(BiasPtr);
+                acc_r0 = _mm_add_ps(acc_r0, bias_4_ps);
+                acc_r1 = _mm_add_ps(acc_r1, bias_4_ps);
+                acc_r2 = _mm_add_ps(acc_r2, bias_4_ps);
+                acc_r3 = _mm_add_ps(acc_r3, bias_4_ps);
+            }
+
+            _mm_storeu_ps(SumPtr, acc_r0);
+            _mm_storeu_ps(SumPtr + ldc, acc_r1);
+            _mm_storeu_ps(SumPtr + 2 * ldc, acc_r2);
+            _mm_storeu_ps(SumPtr + 3 * ldc, acc_r3);
+
+            QuantBDataColPtr += NCols4 * StrideQuantBDataCol;
+            QuantBScaleColPtr += NCols4 * BlockCountK;
+
+            BiasPtr += BiasPtr != nullptr ? NCols4 : 0;
+            SumPtr += NCols4;
+        }
+    }
 }
 
 template <bool vnni>
@@ -1309,6 +1557,7 @@ MLAS_FORCEINLINE
     constexpr size_t BlkLen32 = 32;
     constexpr size_t BlkBitWidth4 = 4;
     constexpr size_t NCols4 = 4;
+    constexpr size_t NRows4 = 4;
     constexpr size_t NRows2 = 2;
 
     const size_t lda = BlockCountK * BlkLen32 * sizeof(int8_t);
@@ -1324,18 +1573,36 @@ MLAS_FORCEINLINE
     size_t multipleCols = CountN - remainingCols;
 
     if (multipleRows > 0 && multipleCols > 0) {
-        Q4Int8Gemm2x4x2BlkLen32Avx2<vnni>(
-            QuantA,
-            QuantAScale,
-            QuantBData,
-            QuantBScale,
-            C,
-            multipleRows,
-            multipleCols,
-            BlockCountK,
-            Bias,
-            ldc
-        );
+        const size_t rows4 = CountM - (CountM % NRows4);
+        if (rows4 > 0) {
+            Q4Int8Gemm4x4x2BlkLen32Avx2<vnni>(
+                QuantA,
+                QuantAScale,
+                QuantBData,
+                QuantBScale,
+                C,
+                rows4,
+                multipleCols,
+                BlockCountK,
+                Bias,
+                ldc
+            );
+        }
+        const size_t remRows2 = multipleRows - rows4;
+        if (remRows2 > 0) {
+            Q4Int8Gemm2x4x2BlkLen32Avx2<vnni>(
+                QuantA + rows4 * lda,
+                QuantAScale + rows4 * lda_scale,
+                QuantBData,
+                QuantBScale,
+                C + rows4 * ldc,
+                remRows2,
+                multipleCols,
+                BlockCountK,
+                Bias,
+                ldc
+            );
+        }
     }
     if (remainingCols > 0 && multipleRows > 0) {
         Q4Int8Gemm2xXBlkLen32Avx2<vnni>(

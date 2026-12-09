@@ -1366,13 +1366,22 @@ InitializeWorkspace_CompInt8<float>(
         // QuantizeARow for the W4 path and QuantizeARowComputeBlkSum for
         // W8), force W2 down the W8-compatible branch.
         const bool prefer_compute_blksum = (BlkBitWidth == 2);
+        const size_t RowsPerQuantTask = std::max<size_t>(4, std::min<size_t>(32, 16384 / std::max<size_t>(1, K)));
+        const size_t QuantTasksPerGemm = (M >= 64 || M * K >= 32768) ? MlasDivRoundup(M, RowsPerQuantTask) : 1;
+        const size_t QuantStrideM = (QuantTasksPerGemm > 1) ? RowsPerQuantTask : M;
         if (QuantizeARow && !prefer_compute_blksum) {
-            MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t gemm_idx) {
+            MlasTrySimpleParallel(ThreadPool, BatchN * QuantTasksPerGemm, [&](ptrdiff_t tid) {
+                const size_t gemm_idx = static_cast<size_t>(tid) / QuantTasksPerGemm;
+                const size_t blk_m = static_cast<size_t>(tid) % QuantTasksPerGemm;
+                const size_t m_start = std::min(M, blk_m * QuantStrideM);
+                const size_t m_end = std::min(M, m_start + QuantStrideM);
+
                 const auto& data = DataParams[gemm_idx];
 
-                const float* ARowPtr = data.A;
-                std::byte* QuantARowPtr = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
-                for (size_t m = 0; m < M; ++m) {
+                const float* ARowPtr = data.A + m_start * data.lda;
+                std::byte* QuantARowPtr =
+                    static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride + m_start * QuantAStride;
+                for (size_t m = m_start; m < m_end; ++m) {
                     QuantizeARow(BlkLen, ARowPtr, K, QuantARowPtr);
 
                     ARowPtr += data.lda;
@@ -1388,18 +1397,23 @@ InitializeWorkspace_CompInt8<float>(
                 (BlkBitWidth == 2 && GetMlasPlatform().QNBitGemmDispatch->QuantizeARowComputeBlkSum_CompInt8_W2 != nullptr)
                     ? GetMlasPlatform().QNBitGemmDispatch->QuantizeARowComputeBlkSum_CompInt8_W2
                     : QuantizeARow2;
-            MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t gemm_idx) {
+            MlasTrySimpleParallel(ThreadPool, BatchN * QuantTasksPerGemm, [&](ptrdiff_t tid) {
+                const size_t gemm_idx = static_cast<size_t>(tid) / QuantTasksPerGemm;
+                const size_t blk_m = static_cast<size_t>(tid) % QuantTasksPerGemm;
+                const size_t m_start = std::min(M, blk_m * QuantStrideM);
+                const size_t m_end = std::min(M, m_start + QuantStrideM);
+
                 const auto& data = DataParams[gemm_idx];
-                const float* ARowPtr = data.A;
-                const MLAS_FP16* AFp16RowPtr = data.AFp16;
+                const float* ARowPtr = data.A ? data.A + m_start * data.lda : nullptr;
+                const MLAS_FP16* AFp16RowPtr = data.AFp16 ? data.AFp16 + m_start * data.lda : nullptr;
                 const bool quant_from_fp16 = AFp16RowPtr != nullptr && QuantizeARow2Fp16 != nullptr;
 
                 void* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
                 PerGemmQuantAWorkspace quant_a_data(PerGemmWorkspace, M, BlockCountK, BlkLen);
-                std::byte* QuantARowPtr = quant_a_data.QuantData;
-                float* QuantARowScalePtr = quant_a_data.QuantScale;
-                float* QuantARowBlkSum = quant_a_data.BlockSum;
-                for (size_t m = 0; m < M; ++m) {
+                std::byte* QuantARowPtr = quant_a_data.QuantData + m_start * BlockCountK * BlkLen;
+                float* QuantARowScalePtr = quant_a_data.QuantScale + m_start * BlockCountK;
+                float* QuantARowBlkSum = quant_a_data.BlockSum + m_start * BlockCountK;
+                for (size_t m = m_start; m < m_end; ++m) {
                     if (quant_from_fp16) {
                         QuantizeARow2Fp16(BlkLen, AFp16RowPtr, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
                         AFp16RowPtr += data.lda;
@@ -1640,7 +1654,8 @@ MlasQNBitGemmBatch(
 
     ptrdiff_t TargetThreadCount = ptrdiff_t(Complexity / double(MLAS_QGEMM_THREAD_COMPLEXITY)) + 1;
 
-    ptrdiff_t MaximumThreadCount = MlasGetMaximumThreadCount(ThreadPool) * 8;
+    ptrdiff_t MaxPoolThreads = MlasGetMaximumThreadCount(ThreadPool);
+    ptrdiff_t MaximumThreadCount = MaxPoolThreads * 2;
 
     if (TargetThreadCount >= MaximumThreadCount) {
         TargetThreadCount = MaximumThreadCount;
