@@ -245,12 +245,14 @@ void CheckFlashAttentionMatrixPadding(WebGpuExecutionProvider& ep, const Subgrou
   std::vector<T> q_data(query_rows * padded_heads * head_size, T(0.0f));
   std::vector<T> k_data(cache_length * padded_heads * head_size, T(0.0f));
   std::vector<T> v_data(k_data.size(), T(0.0f));
+  // A full PV tile with these values would overflow an unscaled FP16 accumulator.
+  const float value_scale = config.resultComponentType == wgpu::SubgroupMatrixComponentType::F16 ? 2048.0f : 1.0f;
   for (uint32_t key = 0; key < cache_length; ++key) {
     for (uint32_t head = 0; head < heads; ++head) {
       const size_t offset = (paged ? key * heads + head : head * cache_length + key) * head_size;
       const float key_value = window != 0 ? static_cast<float>(key % 64) / 64.f : 0.5f;
       for (uint32_t d = 0; d < head_size; ++d) {
-        v_data[offset + d] = T(key_value + static_cast<float>(d) / 256.f);
+        v_data[offset + d] = T(value_scale * (key_value + static_cast<float>(d) / 256.f));
       }
     }
   }
@@ -277,7 +279,8 @@ void CheckFlashAttentionMatrixPadding(WebGpuExecutionProvider& ep, const Subgrou
     program.AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank, 4})
         .SetWorkgroupSize(threads)
         .SetDispatchGroupSize(physical[0], physical[1], physical[2])
-        .CacheHint(head_size, window != 0, config.M, config.N, config.K, static_cast<uint32_t>(config.componentType));
+        .CacheHint(head_size, window != 0, config.M, config.N, config.K,
+                   static_cast<uint32_t>(config.componentType), static_cast<uint32_t>(config.resultComponentType));
     if (WebGpuContextFactory::GetContext(ep.GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
       program.SetSubgroupSize(config.subgroupSize);
     }
@@ -314,10 +317,10 @@ void CheckFlashAttentionMatrixPadding(WebGpuExecutionProvider& ep, const Subgrou
       expected = sum / static_cast<float>(window);
     }
     for (uint32_t d = 0; d < head_size; ++d) {
-      const float expected_channel = expected + static_cast<float>(d) / 256.f;
+      const float expected_channel = value_scale * (expected + static_cast<float>(d) / 256.f);
       for (uint32_t head = 0; head < heads; ++head) {
         const auto result = static_cast<float>(output_data[(row * heads + head) * head_size + d]);
-        ASSERT_NEAR(result, expected_channel, 0.001f)
+        ASSERT_NEAR(result, expected_channel, value_scale * 0.001f)
             << "at query row " << row << ", head " << head << ", channel " << d;
       }
     }
@@ -348,7 +351,8 @@ void TestFlashAttentionMatrixPrefillPreservesPadding(const ConfigOptions& option
   for (const SubgroupMatrixConfig preference : {SubgroupMatrixConfig{f16, f32, 16, 16, 16, 32, false},
                                                 {f16, f32, 8, 16, 16, 16, false},
                                                 {f16, f32, 8, 8, 8, 32, false},
-                                                {f32, f32, 8, 8, 8, 32, false}}) {
+                                                {f32, f32, 8, 8, 8, 32, false},
+                                                {f16, f16, 8, 16, 16, 16, false}}) {
     const auto config = webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
         {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
         context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl), {preference});

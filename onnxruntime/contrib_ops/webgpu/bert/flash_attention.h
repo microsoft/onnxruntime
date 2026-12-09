@@ -233,6 +233,7 @@ class FlashAttentionPagedPrefillSubgroupMatrixProgram final
         matrix_m_(matrix_config.M),
         matrix_8x8x8_(matrix_config.Is(8, 8, 8)),
         matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
+        matrix_result_f16_(matrix_config.resultComponentType == wgpu::SubgroupMatrixComponentType::F16),
         has_local_window_(has_local_window) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
@@ -252,6 +253,7 @@ class FlashAttentionPagedPrefillSubgroupMatrixProgram final
   uint32_t matrix_m_;
   bool matrix_8x8x8_;
   bool matrix_f16_;
+  bool matrix_result_f16_;
   bool has_local_window_;
 };
 
@@ -271,6 +273,7 @@ class FlashAttentionPrefillSubgroupMatrixProgram final
         matrix_m_(matrix_config.M),
         matrix_8x8x8_(matrix_config.Is(8, 8, 8)),
         matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
+        matrix_result_f16_(matrix_config.resultComponentType == wgpu::SubgroupMatrixComponentType::F16),
         has_local_window_(has_local_window) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
@@ -293,6 +296,7 @@ class FlashAttentionPrefillSubgroupMatrixProgram final
   uint32_t matrix_m_;
   bool matrix_8x8x8_;
   bool matrix_f16_;
+  bool matrix_result_f16_;
   bool has_local_window_;
 };
 

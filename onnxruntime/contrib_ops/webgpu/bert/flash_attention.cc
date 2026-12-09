@@ -131,7 +131,8 @@ static std::optional<SubgroupMatrixConfig> SelectPrefillSubgroupMatrixConfig(
   const auto operand_type = is_fp16 ? f16 : f32;
   for (const SubgroupMatrixConfig preference : {SubgroupMatrixConfig{operand_type, f32, 16, 16, 16, 32, false},
                                                 {operand_type, f32, 8, 16, 16, 16, false},
-                                                {operand_type, f32, 8, 8, 8, 32, false}}) {
+                                                {operand_type, f32, 8, 8, 8, 32, false},
+                                                {f16, f16, 8, 16, 16, 16, false}}) {
     if ((!is_fp16 || !full_output_tiles) && !preference.Is(8, 8, 8)) {
       continue;
     }
@@ -594,6 +595,7 @@ Status FlashAttentionPagedPrefillSubgroupMatrixProgram::GenerateShaderCode(Shade
                              WGSL_TEMPLATE_PARAMETER(is_paged, true),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
                              WGSL_TEMPLATE_PARAMETER(matrix_m_param, matrix_m_),
+                             WGSL_TEMPLATE_PARAMETER(matrix_result_f16, matrix_result_f16_),
                              WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                              WGSL_TEMPLATE_PARAMETER(q_bnsh, false),
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, true),
@@ -633,6 +635,7 @@ Status FlashAttentionPrefillSubgroupMatrixProgram::GenerateShaderCode(ShaderHelp
                              WGSL_TEMPLATE_PARAMETER(is_paged, false),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, causal_),
                              WGSL_TEMPLATE_PARAMETER(matrix_m_param, matrix_m_),
+                             WGSL_TEMPLATE_PARAMETER(matrix_result_f16, matrix_result_f16_),
                              WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                              WGSL_TEMPLATE_PARAMETER(q_bnsh, q_bnsh_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
@@ -702,6 +705,7 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
         .SetDispatchGroupSize(parameters.batch_size_ * parameters.num_heads_ * num_seq_tile)
         .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                    matrix_config->M, matrix_config->K, static_cast<uint32_t>(matrix_config->componentType),
+                   static_cast<uint32_t>(matrix_config->resultComponentType),
                    local_window_size > 0)
         .AddUniformVariables({{query_length}, {static_cast<uint32_t>(parameters.n_reps)}, {alpha}, {num_seq_tile}, {block_size}, {static_cast<uint32_t>(parameters.kv_num_heads_)}, {static_cast<uint32_t>(std::max(0, local_window_size))}});
     if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
@@ -1461,7 +1465,8 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
         .SetDispatchGroupSize(parameters.num_heads_ * num_seq_tile)
         .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                    q_BNSH, use_seqlen_k, use_seqlens_q, matrix_config->M, matrix_config->K,
-                   static_cast<uint32_t>(matrix_config->componentType), has_local_window)
+                   static_cast<uint32_t>(matrix_config->componentType),
+                   static_cast<uint32_t>(matrix_config->resultComponentType), has_local_window)
         .AddUniformVariables({{query_length}, {static_cast<uint32_t>(parameters.n_reps)}, {alpha}, {num_seq_tile}, {present_sequence_length}, {static_cast<uint32_t>(parameters.total_sequence_length_)}, {static_cast<uint32_t>(std::max(0, local_window_size))}});
     if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
       program.SetSubgroupSize(matrix_config->subgroupSize);
