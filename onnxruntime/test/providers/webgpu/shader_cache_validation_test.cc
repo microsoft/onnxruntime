@@ -5,9 +5,13 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <limits>
+#include <array>
 
 #include "gtest/gtest.h"
 #include "core/providers/webgpu/program_manager.h"
+#include "core/providers/webgpu/program_cache_key.h"
+#include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_context.h"
 #include "test/util/include/asserts.h"
 #include "test/util/include/default_providers.h"
@@ -77,6 +81,105 @@ class DiagnosticProgram final : public webgpu::Program<DiagnosticProgram> {
   size_t& generations_;
 };
 }  // namespace
+
+TEST(WebGpuShaderCacheValidationTest, SpecializedUniformCacheIncludesPayloadShapesAndOffsets) {
+  size_t generations = 0;
+  DiagnosticProgram a{1, 10, 2, generations};
+  DiagnosticProgram b{1, 20, 2, generations};
+  a.SetSpecializeUniforms(true);
+  b.SetSpecializeUniforms(true);
+  EXPECT_NE(webgpu::CalculateProgramCacheKey(a, {}, {}), webgpu::CalculateProgramCacheKey(b, {}, {}));
+  const OrtMemoryInfo info("Cpu", OrtDeviceAllocator);
+  std::array<float, 24> storage{};
+  Tensor first(DataTypeImpl::GetType<float>(), {2, 12}, storage.data(), info);
+  Tensor second(DataTypeImpl::GetType<float>(), {3, 8}, storage.data(), info);
+  std::array<uint32_t, 1> segments{1};
+  DiagnosticProgram x{1, 10, 2, generations};
+  DiagnosticProgram y{1, 10, 2, generations};
+  x.SetSpecializeUniforms(true).AddInput({&first, webgpu::ProgramTensorMetadataDependency::Type});
+  y.SetSpecializeUniforms(true).AddInput({&second, webgpu::ProgramTensorMetadataDependency::Type});
+  EXPECT_NE(webgpu::CalculateProgramCacheKey(x, segments, {}), webgpu::CalculateProgramCacheKey(y, segments, {}));
+  DiagnosticProgram i{1, 10, 2, generations};
+  DiagnosticProgram j{1, 10, 2, generations};
+  i.SetSpecializeUniforms(true).AddIndices(TensorShape{2, 12});
+  j.SetSpecializeUniforms(true).AddIndices(TensorShape{3, 8});
+  EXPECT_NE(webgpu::CalculateProgramCacheKey(i, {}, {}), webgpu::CalculateProgramCacheKey(j, {}, {}));
+  DiagnosticProgram offset_a{1, 10, 2, generations};
+  DiagnosticProgram offset_b{1, 10, 2, generations};
+  offset_a.SetSpecializeUniforms(true).AddInput(webgpu::ProgramInput::BufferView(
+      &first, webgpu::ProgramTensorMetadataDependency::Type, {4}, 0));
+  offset_b.SetSpecializeUniforms(true).AddInput(webgpu::ProgramInput::BufferView(
+      &first, webgpu::ProgramTensorMetadataDependency::Type, {4}, 4));
+  EXPECT_NE(webgpu::CalculateProgramCacheKey(offset_a, segments, {}),
+            webgpu::CalculateProgramCacheKey(offset_b, segments, {}));
+}
+
+namespace {
+class UniformSpecializationTestProgram final : public webgpu::Program<UniformSpecializationTestProgram> {
+ public:
+  explicit UniformSpecializationTestProgram(float value = -0.0f, MLFloat16 half = MLFloat16(0.5f))
+      : Program{"UniformSpecializationTest"} {
+    const std::array<uint32_t, 3> vector{1, 2, 3};
+    const std::array<float, 5> array{1.25f, -2.0f, 3.0f, 4.0f, 5.0f};
+    const std::array<MLFloat16, 9> halves{half, half, half, half, half, half, half, half, half};
+    SetSpecializeUniforms(true).SetWorkgroupSize(1).AddUniformVariables(
+        {uint32_t{123}, int32_t{-17}, value, half, gsl::span<const uint32_t>(vector),
+         gsl::span<const float>(array), gsl::span<const MLFloat16>(halves)});
+  }
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"u", webgpu::ProgramUniformVariableDataType::Uint32},
+                                          {"i", webgpu::ProgramUniformVariableDataType::Int32},
+                                          {"f", webgpu::ProgramUniformVariableDataType::Float32},
+                                          {"h", webgpu::ProgramUniformVariableDataType::Float16},
+                                          {"v", webgpu::ProgramUniformVariableDataType::Uint32},
+                                          {"a", webgpu::ProgramUniformVariableDataType::Float32},
+                                          {"hs", webgpu::ProgramUniformVariableDataType::Float16});
+  Status GenerateShaderCode(webgpu::ShaderHelper& shader) const override {
+    shader.MainFunctionBody() << "let value = uniforms.u + u32(uniforms.i) + uniforms.v.x;\n";
+    return Status::OK();
+  }
+};
+}  // namespace
+
+TEST(WebGpuShaderCacheValidationTest, SpecializationRejectsNonFiniteAndSubnormalUniforms) {
+  UniformSpecializationTestProgram finite;
+  EXPECT_TRUE(webgpu::ShouldSpecializeUniforms(finite));
+  UniformSpecializationTestProgram positive_zero{0.0f};
+  EXPECT_NE(webgpu::CalculateProgramCacheKey(finite, {}, {}), webgpu::CalculateProgramCacheKey(positive_zero, {}, {}));
+  for (float value : {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(),
+                      std::numeric_limits<float>::denorm_min()}) {
+    UniformSpecializationTestProgram f32{value};
+    EXPECT_FALSE(webgpu::ShouldSpecializeUniforms(f32));
+  }
+  for (uint16_t bits : {uint16_t{0x7c00}, uint16_t{0x7e00}, uint16_t{1}}) {
+    UniformSpecializationTestProgram f16{0.0f, MLFloat16::FromBits(bits)};
+    EXPECT_FALSE(webgpu::ShouldSpecializeUniforms(f16));
+  }
+}
+
+TEST(WebGpuShaderCacheValidationTest, SpecializedScalarVectorAndPackedHalfUniformsCompile) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  if (!provider) GTEST_SKIP() << "WebGPU EP is not available";
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  UniformSpecializationTestProgram program;
+  TemporaryDirectory temp_dir{ORT_TSTR("webgpu_static_uniform_test")};
+  const auto dump_path = std::filesystem::path(temp_dir.Path()) / ORT_TSTR("shaders.txt");
+  ScopedEnvironmentVariables dumping{{{"ORT_WEBGPU_EP_SHADER_DUMP_FILE", ToUTF8String(dump_path.native())}}};
+  webgpu::ProgramManager manager{context};
+  webgpu::PendingPipelineBuild build;
+  build.callback_context = std::make_shared<webgpu::PipelineCallbackContext>();
+  ASSERT_STATUS_OK(manager.Build(program, program.Metadata(), {}, {}, webgpu::CalculateProgramCacheKey(program, {}, {}),
+                                 1, 1, 1, build.bind_group_layout, build.shape_uniform_ranks, build.future,
+                                 build.callback_context));
+  ASSERT_STATUS_OK(context.Wait(build.future));
+  ASSERT_STATUS_OK(build.callback_context->status);
+  EXPECT_NE(build.callback_context->pipeline, nullptr);
+  std::ifstream dump_file(dump_path);
+  ASSERT_TRUE(dump_file.good());
+  const std::string source((std::istreambuf_iterator<char>(dump_file)), {});
+  EXPECT_NE(source.find("const uniforms = Uniforms("), std::string::npos);
+  EXPECT_NE(source.find("array<vec4<u32>, 2>"), std::string::npos);
+  EXPECT_NE(source.find("bitcast<f32>(2147483648u)"), std::string::npos);
+}
 
 TEST(WebGpuShaderCacheValidationTest, ChecksPendingAndCompletedDescriptionsWithoutCompilingAgain) {
   auto provider = DefaultWebGpuExecutionProvider();
