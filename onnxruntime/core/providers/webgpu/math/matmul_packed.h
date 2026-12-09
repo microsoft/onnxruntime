@@ -20,8 +20,11 @@ class MatMulProgram final : public Program<MatMulProgram> {
                 bool is_channels_last = false,
                 uint32_t split_dim_inner = 1,
                 uint32_t tile_inner = 32,
-                bool use_f32_accumulation = false)
-      : Program{"MatMul"},
+                bool use_f32_accumulation = false,
+                bool input_scale = false,
+                bool residual = false,
+                bool input_residual = false)
+      : Program{input_scale ? residual ? "MatMulScaledResidual" : "MatMulScaled" : "MatMul"},
         activation_(activation),
         has_bias_{bias},
         is_vec4_{is_vec4},
@@ -29,7 +32,10 @@ class MatMulProgram final : public Program<MatMulProgram> {
         is_channels_last_(is_channels_last),
         split_dim_inner_(split_dim_inner),
         tile_inner_(tile_inner),
-        use_f32_accumulation_(use_f32_accumulation) {}
+        use_f32_accumulation_(use_f32_accumulation),
+        input_scale_(input_scale),
+        residual_(residual),
+        input_residual_(input_residual) {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"dim_a_outer", ProgramUniformVariableDataType::Uint32},
@@ -52,6 +58,9 @@ class MatMulProgram final : public Program<MatMulProgram> {
   uint32_t split_dim_inner_ = 1;
   uint32_t tile_inner_ = 32;
   bool use_f32_accumulation_ = false;
+  bool input_scale_ = false;
+  bool residual_ = false;
+  bool input_residual_ = false;
 };
 
 // The program to initialize the output with 0 or bias before doing MatMul with Split-K. In Split-K,

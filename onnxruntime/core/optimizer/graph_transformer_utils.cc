@@ -10,6 +10,7 @@
 #include "core/framework/execution_providers.h"
 
 #include "core/optimizer/conv_activation_fusion.h"
+#include "core/optimizer/squeeze_excitation_fusion.h"
 #include "core/optimizer/matmul_nbits_fusion.h"
 #include "core/optimizer/nhwc_transformer.h"
 #include "core/optimizer/qdq_transformer/qdq_final_cleanup.h"
@@ -414,6 +415,11 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       transformers.emplace_back(std::make_unique<DynamicQuantizeMatMulFusion>(cpu_ep));
 
       transformers.emplace_back(std::make_unique<ConvActivationFusion>(cpu_js_webgpu_eps));
+      if (session_options.config_options.GetConfigOrDefault("optimization.enable_webgpu_se_fusion", "0") == "1") {
+        transformers.emplace_back(std::make_unique<SqueezeExcitationFusion>(
+            session_options.config_options.GetConfigOrDefault("optimization.enable_webgpu_se_projection_fusion", "0") == "1"));
+      }
+
 
       transformers.emplace_back(std::make_unique<GeluFusion>(cpu_cuda_dml_webgpu_eps, level));
       transformers.emplace_back(std::make_unique<LayerNormFusion>(cpu_cuda_dml_webgpu_eps, level));
