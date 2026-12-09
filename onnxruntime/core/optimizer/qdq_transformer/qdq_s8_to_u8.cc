@@ -69,6 +69,15 @@ static bool QDQ_S8_to_U8(Graph& graph, Node& q_node, Node& dq_node) {
     return false;  // zero points for Q and DQ are expected to be same
   }
 
+  // From opset 21 a Q node can carry an explicit output_dtype (QDQPropagationTransformer adds one).
+  // It has to follow the zero point to uint8, or type inference rejects the node.
+  const ONNX_NAMESPACE::AttributeProto* q_output_dtype = graph_utils::GetNodeAttribute(q_node, "output_dtype");
+  const bool has_q_output_dtype = q_output_dtype != nullptr &&
+                                  q_output_dtype->i() != ONNX_TENSOR_ELEM_TYPE::TensorProto_DataType_UNDEFINED;
+  if (has_q_output_dtype && q_output_dtype->i() != ONNX_TENSOR_ELEM_TYPE::TensorProto_DataType_INT8) {
+    return false;
+  }
+
   const uint8_t zp_value_u8 = static_cast<uint8_t>(static_cast<int16_t>(q_zp_s8) + 128);
 
   ONNX_NAMESPACE::TensorProto zp_tensor_proto_u8;
@@ -85,6 +94,9 @@ static bool QDQ_S8_to_U8(Graph& graph, Node& q_node, Node& dq_node) {
   dq_node.MutableInputDefs()[0] = q_output_arg;
   graph_utils::SetOptionalNodeInput(graph, q_node, zp_idx, *zp_u8_arg);
   graph_utils::SetOptionalNodeInput(graph, dq_node, zp_idx, *zp_u8_arg);
+  if (has_q_output_dtype) {
+    q_node.AddAttribute("output_dtype", static_cast<int64_t>(ONNX_TENSOR_ELEM_TYPE::TensorProto_DataType_UINT8));
+  }
   return true;
 }
 
