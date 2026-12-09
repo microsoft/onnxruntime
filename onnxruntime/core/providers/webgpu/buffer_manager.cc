@@ -707,7 +707,16 @@ void BufferManager::Download(CommandRecordingState& recording, WGPUBuffer src, v
   desc.size = buffer_size;
   desc.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
 
-  auto staging_buffer = context_.Device().CreateBuffer(&desc);
+  wgpu::Buffer staging_buffer;
+  {
+    std::lock_guard<std::mutex> lock{mutex_};
+    if (readback_buffer_ && readback_buffer_.GetSize() >= buffer_size) {
+      staging_buffer = std::move(readback_buffer_);
+    }
+  }
+  if (!staging_buffer) {
+    staging_buffer = context_.Device().CreateBuffer(&desc);
+  }
   auto& command_encoder = context_.GetCommandEncoder(recording);
   context_.EndComputePass(recording);
   command_encoder.CopyBufferToBuffer(src, 0, staging_buffer, 0, buffer_size);
@@ -738,9 +747,18 @@ void BufferManager::Download(CommandRecordingState& recording, WGPUBuffer src, v
               "Failed to download data from buffer. wgpu::MapAsyncStatus value: ",
               static_cast<int>(map_async_result.status), ", message: ", map_async_result.message);
 
-  auto mapped_data = staging_buffer.GetConstMappedRange();
+  // A retained buffer can be larger than this mapping.
+  auto mapped_data = staging_buffer.GetConstMappedRange(0, buffer_size);
   memcpy(dst, mapped_data, size);
   staging_buffer.Unmap();
+  // Bound retained readback memory independently of the size of occasional large outputs.
+  constexpr uint64_t kMaxRetainedReadbackBytes = 1024 * 1024;
+  if (staging_buffer.GetSize() <= kMaxRetainedReadbackBytes) {
+    std::lock_guard<std::mutex> lock{mutex_};
+    if (!readback_buffer_ || readback_buffer_.GetSize() < staging_buffer.GetSize()) {
+      readback_buffer_ = std::move(staging_buffer);
+    }
+  }
 }
 
 void BufferManager::RefreshPendingBuffers(CommandRecordingState& recording, GraphCaptureState graph_capture_state) const {
