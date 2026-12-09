@@ -11,6 +11,8 @@
 #include "core/graph/constants.h"
 #include "core/graph/model.h"
 #include "core/graph/node_attr_utils.h"
+#include "core/graph/schema_registry.h"
+#include "core/optimizer/graph_transformer_mgr.h"
 #include "core/optimizer/qdq_transformer/selectors_actions/qdq_selectors.h"
 #include "core/optimizer/qdq_transformer/selectors_actions/qdq_selector_action_transformer.h"
 #include "core/optimizer/qdq_transformer/selectors_actions/shared/utils.h"
@@ -2743,6 +2745,135 @@ TEST(QDQTransformerTests, DQGemmTransB_Dml_SessionSelectedBlockSizeRestrictions)
     SCOPED_TRACE("rejected_int8_K64_session_block_size_auto_picks_64_odd_blocks");
     RunDmlTransBGraphTest(build_per_channel_int8(/*K=*/64), /*session_block_size=*/-1,
                           /*expect_fused=*/false);
+  }
+}
+
+// Verify that custom-domain DequantizeLinear producers before Gemm(transB=1) are not fused.
+TEST(QDQTransformerTests, DQGemmTransB_CustomDomainDQ_NotFused) {
+  constexpr const char* kCustomDomain = "example.custom";
+  auto custom_registry = std::make_shared<OnnxRuntimeOpSchemaRegistry>();
+  std::vector<ONNX_NAMESPACE::OpSchema> schemas = {
+      ONNX_NAMESPACE::OpSchema()
+          .SetName("DequantizeLinear")
+          .SetDomain(kCustomDomain)
+          .SinceVersion(1)
+          .Attr("axis", "quantization axis", ONNX_NAMESPACE::AttributeProto::INT, static_cast<int64_t>(1))
+          .Input(0, "x", "quantized weight", "T1")
+          .Input(1, "x_scale", "scale", "T2")
+          .Input(2, "x_zero_point", "zero point", "T1", ONNX_NAMESPACE::OpSchema::Optional)
+          .Output(0, "y", "dequantized weight", "T2")
+          .TypeConstraint("T1", ONNX_NAMESPACE::OpSchema::all_tensor_types_ir10(), "quantized type")
+          .TypeConstraint("T2", {"tensor(float)"}, "float type")
+          .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+            ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, 1, 0);
+            ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, 0, 0);
+          })};
+  ASSERT_STATUS_OK(custom_registry->RegisterOpSet(schemas, kCustomDomain, 0, 1));
+
+  std::unordered_map<std::string, int> domain_to_version{
+      {kOnnxDomain, 21},
+      {kMSDomain, 1},
+      {kCustomDomain, 1},
+  };
+  IOnnxRuntimeOpSchemaRegistryList registries{custom_registry};
+  Model model("custom_dq_gemm_transb", false, ModelMetaData(), PathString(), registries,
+              domain_to_version, {}, DefaultLoggingManager().DefaultLogger());
+  Graph& graph = model.MainGraph();
+  ModelTestBuilder builder(graph);
+
+  constexpr int64_t M = 4, K = 64, N = 16;
+  auto* input_arg = builder.MakeInput<float>({M, K}, -2.0f, 2.0f);
+  auto* output_arg = builder.MakeOutput();
+
+  NodeAttributes dq_attrs;
+  utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(0)), dq_attrs);
+  auto* weight_arg = builder.MakeInitializer<Int4x2>({N, K}, Int4x2(Int4x2::min_val, 0), Int4x2(Int4x2::max_val, 0));
+  auto* scales_arg = builder.MakeInitializer<float>({N}, 0.05f, 0.25f);
+  std::vector<Int4x2> zero_zp(static_cast<size_t>((N + 1) / 2), Int4x2(0, 0));
+  auto* zp_arg = builder.MakeInitializer<Int4x2>({N}, zero_zp);
+  auto* dq_output = builder.MakeIntermediate();
+  builder.AddNode("DequantizeLinear", {weight_arg, scales_arg, zp_arg}, {dq_output}, kCustomDomain, &dq_attrs);
+
+  NodeAttributes gemm_attrs;
+  utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+  builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  for (auto& node : graph.Nodes()) {
+    node.SetExecutionProviderType(kCpuExecutionProvider);
+  }
+
+  GraphTransformerManager transformer_mgr(/*steps=*/1);
+  ASSERT_STATUS_OK(transformer_mgr.Register(
+      std::make_unique<QDQSelectorActionTransformer>(
+          QDQIsInt8Allowed(), SatApplyContextVariant{}, /*qdq_matmulnbits_accuracy_level=*/4),
+      TransformerLevel::Level2));
+  ASSERT_STATUS_OK(transformer_mgr.ApplyTransformers(graph, TransformerLevel::Level2,
+                                                     DefaultLoggingManager().DefaultLogger()));
+
+  auto op_to_count = CountOpsInGraph(graph);
+  EXPECT_EQ(op_to_count["com.microsoft.MatMulNBits"], 0);
+  EXPECT_EQ(op_to_count["Gemm"], 1);
+  EXPECT_EQ(op_to_count["example.custom.DequantizeLinear"], 1);
+}
+
+// Verify that an unassigned (provider_type == "") Gemm(transB=1) retains explicit all-zero signed
+// zero-points (safe if later claimed by DML), while CPU EP still omits all-zero signed zero-points.
+TEST(QDQTransformerTests, DQGemmTransB_SignedAllZeroZP_UnassignedRetainsCpuOmits) {
+  auto build_int4_zero_zp = [](ModelTestBuilder& builder) {
+    constexpr int64_t M = 4, K = 64, N = 16;
+    auto* input_arg = builder.MakeInput<float>({M, K}, -2.0f, 2.0f);
+    auto* output_arg = builder.MakeOutput();
+
+    NodeAttributes dq_attrs;
+    utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(0)), dq_attrs);
+    auto* weight_arg = builder.MakeInitializer<Int4x2>({N, K}, Int4x2(Int4x2::min_val, 0), Int4x2(Int4x2::max_val, 0));
+    auto* scales_arg = builder.MakeInitializer<float>({N}, 0.05f, 0.25f);
+    std::vector<Int4x2> zero_zp(static_cast<size_t>((N + 1) / 2), Int4x2(0, 0));
+    auto* zp_arg = builder.MakeInitializer<Int4x2>({N}, zero_zp);
+    auto* dq_output = builder.MakeIntermediate();
+    builder.AddNode("DequantizeLinear", {weight_arg, scales_arg, zp_arg}, {dq_output}, "", &dq_attrs);
+
+    NodeAttributes gemm_attrs;
+    utils::SetNodeAttribute(utils::MakeAttribute("transB", static_cast<int64_t>(1)), gemm_attrs);
+    builder.AddNode("Gemm", {input_arg, dq_output}, {output_arg}, "", &gemm_attrs);
+  };
+
+  auto run_case = [&](const char* ep, bool expect_zp_attached) {
+    auto pre = [ep](Graph& graph) {
+      for (auto& node : graph.Nodes()) {
+        node.SetExecutionProviderType(ep);
+      }
+      return Status::OK();
+    };
+    auto post = [expect_zp_attached](Graph& graph) {
+      auto op_to_count = CountOpsInGraph(graph);
+      EXPECT_EQ(op_to_count["com.microsoft.MatMulNBits"], 1);
+      EXPECT_EQ(op_to_count["Gemm"], 0);
+      for (const auto& node : graph.Nodes()) {
+        if (node.OpType() == "MatMulNBits") {
+          const bool has_zp = node.InputDefs().size() >= size_t{4} && node.InputDefs()[3]->Exists();
+          EXPECT_EQ(has_zp, expect_zp_attached);
+        }
+      }
+      return Status::OK();
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build_int4_zero_zp, 21, DefaultLoggingManager().DefaultLogger(),
+        std::make_unique<QDQSelectorActionTransformer>(
+            QDQIsInt8Allowed(), SatApplyContextVariant{}, /*qdq_matmulnbits_accuracy_level=*/4),
+        TransformerLevel::Level2, 1, pre, post));
+  };
+
+  {
+    SCOPED_TRACE("unassigned_retains_explicit_signed_zero_zp");
+    run_case("", /*expect_zp_attached=*/true);
+  }
+  {
+    SCOPED_TRACE("cpu_ep_omits_all_zero_signed_zp");
+    run_case(kCpuExecutionProvider, /*expect_zp_attached=*/false);
   }
 }
 
