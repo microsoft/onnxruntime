@@ -54,6 +54,22 @@ __device__ __forceinline__ int ActiveRows(const int64_t* active_rows, int rows) 
   return active > 0 && active < rows ? static_cast<int>(active) : rows;
 }
 
+__device__ __forceinline__ float SigmoidGate(float g) {
+  return 1.0f / (1.0f + expf(-g));
+}
+
+struct InlineQPrepParams {
+  const void* q_norm_weight = nullptr;
+  const void* cos_cache = nullptr;
+  const void* sin_cache = nullptr;
+  const int64_t* position_ids = nullptr;
+  int rotary_dim = 0;
+  int rotary_max_position = 0;
+  float qk_norm_epsilon = 1e-6f;
+  bool norm_fp32 = false;
+  bool rotary_fp32 = false;
+};
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t SmemAddr(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -157,7 +173,8 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionPrefillKern
     int max_selected,
     float scale,
     const float* __restrict__ key_scale = nullptr,
-    const float* __restrict__ value_scale = nullptr) {
+    const float* __restrict__ value_scale = nullptr,
+    const __nv_bfloat16* __restrict__ output_gate = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   using MmaT = std::conditional_t<kFp16Cache, __half, __nv_bfloat16>;
   extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -411,15 +428,30 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionPrefillKern
   for (int n = 0; n < 8; ++n) {
     const int dim = warp * 64 + n * 8 + (lane & 3) * 2;
     if (r0 < group) {
-      __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
-      *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc_o[n][0] * inv0, acc_o[n][1] * inv0);
+      const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
+      float v0 = acc_o[n][0] * inv0;
+      float v1 = acc_o[n][1] * inv0;
+      if (output_gate != nullptr) {
+        const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(output_gate + out_off));
+        v0 *= SigmoidGate(g.x);
+        v1 *= SigmoidGate(g.y);
+      }
+      *reinterpret_cast<__nv_bfloat162*>(output + out_off) = __floats2bfloat162_rn(v0, v1);
     }
     if (r0 + 8 < group) {
-      __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
-      *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc_o[n][2] * inv1, acc_o[n][3] * inv1);
+      const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
+      float v0 = acc_o[n][2] * inv1;
+      float v1 = acc_o[n][3] * inv1;
+      if (output_gate != nullptr) {
+        const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(output_gate + out_off));
+        v0 *= SigmoidGate(g.x);
+        v1 *= SigmoidGate(g.y);
+      }
+      *reinterpret_cast<__nv_bfloat162*>(output + out_off) = __floats2bfloat162_rn(v0, v1);
     }
   }
 #else
+  (void)output_gate;
   (void)query;
   (void)key;
   (void)value;
@@ -480,7 +512,8 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
     const int32_t* __restrict__ page_table = nullptr,
     int kv_stride_capacity = 0,
     const __half* __restrict__ fallback_key = nullptr,
-    const __half* __restrict__ fallback_value = nullptr) {
+    const __half* __restrict__ fallback_value = nullptr,
+    const __nv_bfloat16* __restrict__ output_gate = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(kCandTile == 32 || kCandTile == 64, "kCandTile must be 32 or 64");
   constexpr int kCandPStride = kCandTile + 8;
@@ -906,16 +939,31 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
     for (int n = 0; n < 8; ++n) {
       const int dim = warp * 64 + n * 8 + t * 2;
       if (r0 < group) {
-        __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
-        *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc_o[n][0] * inv0, acc_o[n][1] * inv0);
+        const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
+        float v0 = acc_o[n][0] * inv0;
+        float v1 = acc_o[n][1] * inv0;
+        if (output_gate != nullptr) {
+          const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(output_gate + out_off));
+          v0 *= SigmoidGate(g.x);
+          v1 *= SigmoidGate(g.y);
+        }
+        *reinterpret_cast<__nv_bfloat162*>(output + out_off) = __floats2bfloat162_rn(v0, v1);
       }
       if (r0 + 8 < group) {
-        __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
-        *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc_o[n][2] * inv1, acc_o[n][3] * inv1);
+        const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
+        float v0 = acc_o[n][2] * inv1;
+        float v1 = acc_o[n][3] * inv1;
+        if (output_gate != nullptr) {
+          const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(output_gate + out_off));
+          v0 *= SigmoidGate(g.x);
+          v1 *= SigmoidGate(g.y);
+        }
+        *reinterpret_cast<__nv_bfloat162*>(output + out_off) = __floats2bfloat162_rn(v0, v1);
       }
     }
   }
 #else
+  (void)output_gate;
   (void)query;
   (void)key;
   (void)value;

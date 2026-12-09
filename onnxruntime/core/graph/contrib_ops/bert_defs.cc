@@ -737,14 +737,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(9, "seqlens_k", "Total logical main sequence length minus one for each batch entry.", "M")
         .Input(10, "total_sequence_length", "Maximum total main sequence length, as a scalar or one-element tensor.",
                "M")
-        .Input(11, "cos_cache", "Rotary cosine cache [max_sequence_length, rotary_dim / 2].", "T",
+        .Input(11, "cos_cache", "Rotary cosine cache [max_sequence_length, rotary_dim / 2].", "TRotary",
                OpSchema::Optional)
-        .Input(12, "sin_cache", "Rotary sine cache [max_sequence_length, rotary_dim / 2].", "T",
+        .Input(12, "sin_cache", "Rotary sine cache [max_sequence_length, rotary_dim / 2].", "TRotary",
                OpSchema::Optional)
         .Input(13, "position_ids", "Optional rotary positions [batch, sequence].", "tensor(int64)",
                OpSchema::Optional)
-        .Input(14, "q_norm_weight", "Optional Q RMSNorm weight [head_size].", "T", OpSchema::Optional)
-        .Input(15, "k_norm_weight", "Optional K RMSNorm weight [head_size].", "T", OpSchema::Optional)
+        .Input(14, "q_norm_weight", "Optional Q RMSNorm weight [head_size].", "TNorm", OpSchema::Optional)
+        .Input(15, "k_norm_weight", "Optional K RMSNorm weight [head_size].", "TNorm", OpSchema::Optional)
         .Input(16, "head_sink",
                "Optional sink logit [num_heads]. Participates in the shared softmax denominator in both attention modes.",
                "T", OpSchema::Optional)
@@ -757,6 +757,11 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "S", OpSchema::Optional)
         .Input(19, "value_scale", "Positive finite per-channel INT8 value-cache scales [kv_num_heads * head_size].",
                "S", OpSchema::Optional)
+        .Input(20, "output_gate",
+               "Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, "
+               "the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. "
+               "CUDA only.",
+               "T", OpSchema::Optional)
         .Output(0, "output", "Attention output [batch, sequence, num_heads * head_size].", "T")
         .Output(1, "present_key", "Updated main key cache in BNSH layout.", "TCache", OpSchema::Optional)
         .Output(2, "present_value", "Updated main value cache in BNSH layout.", "TCache", OpSchema::Optional)
@@ -766,7 +771,11 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "10: invalid INT8 cache scale).",
                 "M", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
-                        "Constrain auxiliary, rotary, normalization, sink, and output tensors to one element type.")
+                        "Constrain auxiliary, sink, output gate, and output tensors to one element type.")
+        .TypeConstraint("TRotary", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Rotary cache type must match T or be float32.")
+        .TypeConstraint("TNorm", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Q/K RMSNorm weight type must match T or be float32.")
         .TypeConstraint("TQuery", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Query and key type must match T or TCache.")
         .TypeConstraint("TValue", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},

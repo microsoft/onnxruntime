@@ -84,6 +84,7 @@ struct DynamicSparseAttentionData {
   const T* q_norm_weight = nullptr;
   const T* k_norm_weight = nullptr;
   const T* head_sink = nullptr;
+  const T* output_gate = nullptr;
   T* prepared_query = nullptr;
   T* present_key = nullptr;
   T* present_value = nullptr;
@@ -94,6 +95,8 @@ struct DynamicSparseAttentionData {
   bool query_fp16 = false;
   bool key_fp16 = false;
   bool value_fp16 = false;
+  bool rotary_fp32 = false;
+  bool norm_fp32 = false;
   bool prefill_kernel = true;
   bool prefill_int8_tc = false;
   bool decode_int8_tc = false;

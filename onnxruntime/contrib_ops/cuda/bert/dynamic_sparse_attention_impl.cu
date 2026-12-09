@@ -273,7 +273,8 @@ __device__ __forceinline__ float ApplyRotaryFloat(const HeadT* head_values,
                                                   const CosSinT* sin_cache,
                                                   int rotary_dim,
                                                   int rotary_offset,
-                                                  bool interleaved) {
+                                                  bool interleaved,
+                                                  bool rotary_fp32 = false) {
   const int relative_h = h - rotary_offset;
   if (relative_h < 0 || relative_h >= rotary_dim) {
     return ToFloat(head_values[h]);
@@ -294,9 +295,12 @@ __device__ __forceinline__ float ApplyRotaryFloat(const HeadT* head_values,
   }
 
   const int64_t cache_offset = static_cast<int64_t>(position) * half_rotary_dim + cache_index;
-  return ToFloat(head_values[h]) * ToFloat(cos_cache[cache_offset]) +
-         sign * ToFloat(head_values[rotary_offset + partner]) *
-             ToFloat(sin_cache[cache_offset]);
+  const float cos_val = rotary_fp32 ? reinterpret_cast<const float*>(cos_cache)[cache_offset]
+                                    : ToFloat(cos_cache[cache_offset]);
+  const float sin_val = rotary_fp32 ? reinterpret_cast<const float*>(sin_cache)[cache_offset]
+                                    : ToFloat(sin_cache[cache_offset]);
+  return ToFloat(head_values[h]) * cos_val +
+         sign * ToFloat(head_values[rotary_offset + partner]) * sin_val;
 }
 
 template <typename T>
@@ -318,19 +322,26 @@ __global__ void PrepareQueryKernel(const T* query,
                                    bool rotary_interleaved,
                                    float epsilon,
                                    bool output_fp16 = false,
-                                   bool query_fp16 = false) {
+                                   bool query_fp16 = false,
+                                   bool rotary_fp32 = false,
+                                   bool norm_fp32 = false,
+                                   const int64_t* active_rows = nullptr) {
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
     return;
   }
   const int head = block % num_heads;
   const int row = block / num_heads;
+  if (row >= dsa_prefill::ActiveRows(active_rows, block_count / num_heads)) {
+    return;
+  }
   const int b = row / sequence_length;
   const int s = row - b * sequence_length;
   const int h = static_cast<int>(threadIdx.x);
 
   extern __shared__ unsigned char shared_bytes[];
   float* reduction = reinterpret_cast<float*>(shared_bytes);
+  __shared__ float warp_sums[32];
 
   float value = 0.0f;
   if (h < head_size) {
@@ -339,36 +350,44 @@ __global__ void PrepareQueryKernel(const T* query,
     value = query_fp16 ? ToFloat(reinterpret_cast<const half*>(query)[input_offset])
                        : ToFloat(query[input_offset]);
   }
-  reduction[h] = norm_weight == nullptr ? 0.0f : value * value;
-  __syncthreads();
-
   if (norm_weight != nullptr) {
-    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-      if (h < static_cast<int>(stride)) {
-        reduction[h] += reduction[h + stride];
-      }
-      __syncthreads();
+    float sum = value * value;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_xor_sync(0xffffffffu, sum, offset);
     }
+    const int warp = h >> 5;
+    const int lane = h & 31;
+    const int num_warps = static_cast<int>(blockDim.x) >> 5;
+    if (lane == 0) {
+      warp_sums[warp] = sum;
+    }
+    __syncthreads();
     if (h < head_size) {
-      value *= rsqrtf(reduction[0] / static_cast<float>(head_size) + epsilon) *
-               ToFloat(norm_weight[h]);
+      float total = 0.0f;
+      for (int w = 0; w < num_warps; ++w) {
+        total += warp_sums[w];
+      }
+      const float nw = norm_fp32 ? reinterpret_cast<const float*>(norm_weight)[h] : ToFloat(norm_weight[h]);
+      value *= rsqrtf(total / static_cast<float>(head_size) + epsilon) * nw;
     }
   }
   // Normalization and RoPE stay in FP32; the query is rounded once, to the attention query type.
-  __syncthreads();
   if (h < head_size) {
     reduction[h] = value;
   }
-  __syncthreads();
+  if (rotary_dim > 0) {
+    __syncthreads();
+  }
   if (h < head_size) {
-    float result_f32 = reduction[h];
+    float result_f32 = value;
     if (rotary_dim > 0) {
       const int64_t position = position_ids == nullptr
                                    ? static_cast<int64_t>(seqlens_k[b]) + 1 - sequence_length + s
                                    : position_ids[row];
       if (position >= 0 && position < rotary_max_position) {
         result_f32 = ApplyRotaryFloat(reduction, h, static_cast<int>(position), cos_cache, sin_cache,
-                                      rotary_dim, rotary_offset, rotary_interleaved);
+                                      rotary_dim, rotary_offset, rotary_interleaved, rotary_fp32);
       }
     }
     const int64_t output_offset =
@@ -417,7 +436,9 @@ __global__ void AppendKvKernel(const T* query,
                                T* hot_key = nullptr,
                                T* hot_value = nullptr,
                                const int32_t* page_table = nullptr,
-                               int hot_capacity = 0) {
+                               int hot_capacity = 0,
+                               bool rotary_fp32 = false,
+                               bool norm_fp32 = false) {
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
     return;
@@ -441,6 +462,7 @@ __global__ void AppendKvKernel(const T* query,
 
   extern __shared__ unsigned char shared_bytes[];
   float* reduction = reinterpret_cast<float*>(shared_bytes);
+  __shared__ float warp_sums[32];
 
   const int64_t row_start = static_cast<int64_t>(row) *
                             (is_packed ? packed_stride : kv_hidden_size);
@@ -458,36 +480,44 @@ __global__ void AppendKvKernel(const T* query,
                     ? ToFloat(reinterpret_cast<const half*>(is_packed ? query : key)[key_offset])
                     : ToFloat((is_packed ? query : key)[key_offset]);
   }
-  reduction[h] = norm_weight == nullptr ? 0.0f : key_value * key_value;
-  __syncthreads();
-
   if (norm_weight != nullptr) {
-    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-      if (h < static_cast<int>(stride)) {
-        reduction[h] += reduction[h + stride];
-      }
-      __syncthreads();
+    float sum = key_value * key_value;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_xor_sync(0xffffffffu, sum, offset);
     }
+    const int warp = h >> 5;
+    const int lane = h & 31;
+    const int num_warps = static_cast<int>(blockDim.x) >> 5;
+    if (lane == 0) {
+      warp_sums[warp] = sum;
+    }
+    __syncthreads();
     if (h < head_size) {
-      key_value *= rsqrtf(reduction[0] / static_cast<float>(head_size) + epsilon) *
-                   ToFloat(norm_weight[h]);
+      float total = 0.0f;
+      for (int w = 0; w < num_warps; ++w) {
+        total += warp_sums[w];
+      }
+      const float nw = norm_fp32 ? reinterpret_cast<const float*>(norm_weight)[h] : ToFloat(norm_weight[h]);
+      key_value *= rsqrtf(total / static_cast<float>(head_size) + epsilon) * nw;
     }
   }
   // Normalization and RoPE stay in FP32; the key is rounded once, by the conversion to the cache type.
-  __syncthreads();
   if (h < head_size) {
     reduction[h] = key_value;
   }
-  __syncthreads();
+  if (rotary_dim > 0) {
+    __syncthreads();
+  }
   if (h < head_size) {
-    float result_f32 = reduction[h];
+    float result_f32 = key_value;
     if (rotary_dim > 0) {
       const int64_t position = position_ids == nullptr
                                    ? static_cast<int64_t>(destination_sequence)
                                    : position_ids[row];
       if (position >= 0 && position < rotary_max_position) {
         result_f32 = ApplyRotaryFloat(reduction, h, static_cast<int>(position), cos_cache, sin_cache,
-                                      rotary_dim, rotary_offset, rotary_interleaved);
+                                      rotary_dim, rotary_offset, rotary_interleaved, rotary_fp32);
       }
     }
     const int64_t cache_offset =
@@ -573,7 +603,8 @@ __global__ void FusedDynamicSparseAttentionKernel(const T* query,
                                                   const int32_t* page_table = nullptr,
                                                   int kv_stride_capacity = 0,
                                                   const T* fallback_key = nullptr,
-                                                  const T* fallback_value = nullptr) {
+                                                  const T* fallback_value = nullptr,
+                                                  const T* output_gate = nullptr) {
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
     return;
@@ -817,8 +848,11 @@ __global__ void FusedDynamicSparseAttentionKernel(const T* query,
 
     const int64_t output_offset =
         (static_cast<int64_t>(row) * num_heads + head) * head_size + h;
-    output[output_offset] =
-        denominator == 0.0f ? FromFloat<T>(0.0f) : FromFloat<T>(accumulator / denominator);
+    float out_val = denominator == 0.0f ? 0.0f : (accumulator / denominator);
+    if (output_gate != nullptr) {
+      out_val *= dsa_prefill::SigmoidGate(ToFloat(output_gate[output_offset]));
+    }
+    output[output_offset] = FromFloat<T>(out_val);
   }
 }
 
@@ -846,7 +880,8 @@ __global__ void GroupedPrefillDynamicSparseAttentionKernel(
     float scale,
     bool local_plus_selected,
     bool selected_from_auxiliary,
-    bool use_smooth_softmax) {
+    bool use_smooth_softmax,
+    const T* output_gate = nullptr) {
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
     return;
@@ -1071,12 +1106,16 @@ __global__ void GroupedPrefillDynamicSparseAttentionKernel(
   }
 
   if (active_head) {
-    T* output_head = output + (static_cast<int64_t>(row) * num_heads + head) * head_size;
+    const int64_t head_base = (static_cast<int64_t>(row) * num_heads + head) * head_size;
+    T* output_head = output + head_base;
 #pragma unroll
     for (int i = 0; i < kValuesPerLane; ++i) {
-      output_head[lane + i * 32] = running_sum == 0.0f
-                                       ? FromFloat<T>(0.0f)
-                                       : FromFloat<T>(accumulator[i] / running_sum);
+      const int ch = lane + i * 32;
+      float out_val = running_sum == 0.0f ? 0.0f : (accumulator[i] / running_sum);
+      if (output_gate != nullptr) {
+        out_val *= dsa_prefill::SigmoidGate(ToFloat(output_gate[head_base + ch]));
+      }
+      output_head[ch] = FromFloat<T>(out_val);
     }
   }
 }
@@ -1511,7 +1550,8 @@ __global__ void SplitDynamicSparseAttentionKernel(const T* query,
                                                   const int32_t* page_table = nullptr,
                                                   int kv_stride_capacity = 0,
                                                   const T* fallback_key = nullptr,
-                                                  const T* fallback_value = nullptr) {
+                                                  const T* fallback_value = nullptr,
+                                                  const T* output_gate = nullptr) {
   const int partial_block = static_cast<int>(blockIdx.x);
   if (partial_block >= partial_block_count) {
     return;
@@ -1775,10 +1815,12 @@ __global__ void SplitDynamicSparseAttentionKernel(const T* query,
   }
   if (split_count == 1) {
     if (h < head_size) {
-      output[static_cast<int64_t>(query_block) * head_size + h] =
-          running_sum == 0.0f
-              ? FromFloat<T>(0.0f)
-              : FromFloat<T>(running_accumulator / running_sum);
+      const int64_t out_idx = static_cast<int64_t>(query_block) * head_size + h;
+      float out_val = running_sum == 0.0f ? 0.0f : (running_accumulator / running_sum);
+      if (output_gate != nullptr) {
+        out_val *= dsa_prefill::SigmoidGate(ToFloat(output_gate[out_idx]));
+      }
+      output[out_idx] = FromFloat<T>(out_val);
     }
   } else {
     if (h == 0) {
@@ -1799,7 +1841,8 @@ __global__ void MergeDynamicSparseAttentionKernel(const float* partial_max,
                                                   T* output,
                                                   int query_block_count,
                                                   int split_count,
-                                                  int head_size) {
+                                                  int head_size,
+                                                  const T* output_gate = nullptr) {
   const int query_block = static_cast<int>(blockIdx.x);
   if (query_block >= query_block_count) {
     return;
@@ -1852,8 +1895,12 @@ __global__ void MergeDynamicSparseAttentionKernel(const float* partial_max,
         accumulator += partial_output[partial_offset] * merge_scale;
       }
     }
-    output[static_cast<int64_t>(query_block) * head_size + h] =
-        denominator == 0.0f ? FromFloat<T>(0.0f) : FromFloat<T>(accumulator / denominator);
+    const int64_t out_idx = static_cast<int64_t>(query_block) * head_size + h;
+    float out_val = denominator == 0.0f ? 0.0f : (accumulator / denominator);
+    if (output_gate != nullptr) {
+      out_val *= dsa_prefill::SigmoidGate(ToFloat(output_gate[out_idx]));
+    }
+    output[out_idx] = FromFloat<T>(out_val);
   }
 }
 
@@ -1867,7 +1914,8 @@ __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* part
                                                                int head_size,
                                                                const int64_t* active_rows = nullptr,
                                                                dsa_prefill::DecodeSplitPlan plan = {},
-                                                               int num_heads = 1) {
+                                                               int num_heads = 1,
+                                                               const T* output_gate = nullptr) {
   const int query_block = static_cast<int>(blockIdx.x);
   if (query_block >= query_block_count) {
     return;
@@ -1959,8 +2007,12 @@ __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* part
           }
         }
       }
-      output[static_cast<int64_t>(query_block) * head_size + h] =
-          denominator == 0.0f ? FromFloat<T>(0.0f) : FromFloat<T>(accumulator / denominator);
+      const int64_t out_idx = static_cast<int64_t>(query_block) * head_size + h;
+      float out_val = denominator == 0.0f ? 0.0f : (accumulator / denominator);
+      if (output_gate != nullptr) {
+        out_val *= dsa_prefill::SigmoidGate(ToFloat(output_gate[out_idx]));
+      }
+      output[out_idx] = FromFloat<T>(out_val);
     }
     return;
   }
@@ -2001,8 +2053,12 @@ __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* part
         accumulator += partial_output[partial_offset] * expf(split_max - max_logit);
       }
     }
-    output[static_cast<int64_t>(query_block) * head_size + h] =
-        denominator == 0.0f ? FromFloat<T>(0.0f) : FromFloat<T>(accumulator / denominator);
+    const int64_t out_idx = static_cast<int64_t>(query_block) * head_size + h;
+    float out_val = denominator == 0.0f ? 0.0f : (accumulator / denominator);
+    if (output_gate != nullptr) {
+      out_val *= dsa_prefill::SigmoidGate(ToFloat(output_gate[out_idx]));
+    }
+    output[out_idx] = FromFloat<T>(out_val);
   }
 }
 
@@ -2993,24 +3049,6 @@ Status LaunchDynamicSparseAttention(
   const int packed_stride =
       parameters.query_hidden_size + 2 * parameters.kv_hidden_size;
 
-  const bool query_for_attn_fp16 = data.fp16_cache || (data.quantized_cache && data.query_fp16);
-  const bool need_prepare_query =
-      parameters.is_packed_qkv || data.q_norm_weight != nullptr || parameters.rotary_dim > 0 ||
-      (query_for_attn_fp16 != data.query_fp16) || !IsAligned(data.query, 16);
-  const T* query_for_attn = need_prepare_query ? data.prepared_query : data.query;
-  if (need_prepare_query) {
-    PrepareQueryKernel<<<static_cast<int>(query_blocks), threads, prepare_shared_bytes, stream>>>(
-        data.query, data.prepared_query, data.seqlens_k, data.position_ids,
-        data.cos_cache, data.sin_cache, data.q_norm_weight,
-        static_cast<int>(query_blocks), parameters.sequence_length, parameters.num_heads,
-        parameters.head_size,
-        parameters.is_packed_qkv ? packed_stride : parameters.query_hidden_size,
-        parameters.rotary_dim, parameters.rotary_max_position, parameters.rotary_offset,
-        parameters.rotary_interleaved, parameters.qk_norm_epsilon,
-        query_for_attn_fp16, data.query_fp16);
-    CUDA_RETURN_IF_ERROR(cudaGetLastError());
-  }
-
   const bool local_plus_selected =
       parameters.attention_mode == DynamicSparseAttentionMode::kLocalPlusSelected;
   const bool use_hot_decode = (data.hot_cache != nullptr && data.use_hot_cache_decode);
@@ -3050,7 +3088,7 @@ Status LaunchDynamicSparseAttention(
         data.query_fp16, data.key_fp16, data.value_fp16, data.key_scale, data.value_scale,
         data.active_rows,
         reinterpret_cast<T*>(hc.hot_key), reinterpret_cast<T*>(hc.hot_value),
-        hc.page_table, hc.hot_capacity);
+        hc.page_table, hc.hot_capacity, data.rotary_fp32, data.norm_fp32);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
     attn_key = reinterpret_cast<T*>(hc.hot_key);
@@ -3087,7 +3125,7 @@ Status LaunchDynamicSparseAttention(
 
     T* stage_key_t = reinterpret_cast<T*>(st.stage_key);
     T* stage_val_t = reinterpret_cast<T*>(st.stage_value);
-    AppendKvKernel<<<static_cast<int>(kv_blocks), threads, prepare_shared_bytes, stream>>>(
+    AppendKvKernel<T><<<static_cast<int>(kv_blocks), threads, prepare_shared_bytes, stream>>>(
         data.query, data.key, data.value, stage_key_t, stage_val_t,
         data.seqlens_k, data.position_ids, data.cos_cache, data.sin_cache,
         data.k_norm_weight, static_cast<int>(kv_blocks), parameters.sequence_length,
@@ -3096,7 +3134,8 @@ Status LaunchDynamicSparseAttention(
         parameters.rotary_dim, parameters.rotary_max_position, parameters.rotary_offset,
         parameters.rotary_interleaved, parameters.is_packed_qkv,
         parameters.qk_norm_epsilon, data.quantized_cache, data.fp16_cache,
-        data.query_fp16, data.key_fp16, data.value_fp16, data.key_scale, data.value_scale);
+        data.query_fp16, data.key_fp16, data.value_fp16, data.key_scale, data.value_scale,
+        nullptr, nullptr, nullptr, nullptr, 0, data.rotary_fp32, data.norm_fp32);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
     DsaPrefillStageCopyOutKernel<<<64, 256, 0, stream>>>(
@@ -3109,7 +3148,7 @@ Status LaunchDynamicSparseAttention(
     attn_key = stage_key_t;
     attn_value = stage_val_t;
   } else {
-    AppendKvKernel<<<static_cast<int>(kv_blocks), threads, prepare_shared_bytes, stream>>>(
+    AppendKvKernel<T><<<static_cast<int>(kv_blocks), threads, prepare_shared_bytes, stream>>>(
         data.query, data.key, data.value, data.present_key, data.present_value,
         data.seqlens_k, data.position_ids, data.cos_cache, data.sin_cache,
         data.k_norm_weight, static_cast<int>(kv_blocks), parameters.sequence_length,
@@ -3119,7 +3158,7 @@ Status LaunchDynamicSparseAttention(
         parameters.rotary_interleaved, parameters.is_packed_qkv,
         parameters.qk_norm_epsilon, data.quantized_cache, data.fp16_cache,
         data.query_fp16, data.key_fp16, data.value_fp16, data.key_scale, data.value_scale,
-        data.active_rows);
+        data.active_rows, nullptr, nullptr, nullptr, 0, data.rotary_fp32, data.norm_fp32);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
   }
 
@@ -3161,7 +3200,7 @@ Status LaunchDynamicSparseAttention(
       const size_t cache_alignment = data.quantized_cache ? 8 : 16;
       const bool buffers_aligned =
           IsAligned(attn_key, cache_alignment) && IsAligned(attn_value, cache_alignment) &&
-          IsAligned(data.output, 4) &&
+          IsAligned(data.output, 4) && (data.output_gate == nullptr || IsAligned(data.output_gate, 4)) &&
           (!data.quantized_cache || (IsAligned(data.key_scale, 16) && IsAligned(data.value_scale, 16)));
       const int tile32_prefill_env =
           ParseEnvironmentVariableWithDefault<int>("ORT_DSA_PREFILL_FP16_TC_TILE32", -1);
@@ -3174,8 +3213,7 @@ Status LaunchDynamicSparseAttention(
                                                 ? dsa_prefill::kFp16TcTile32PrefillSharedBytes
                                                 : dsa_prefill::kFp16TcTile64PrefillSharedBytes;
       use_fp16_tc_prefill_fast =
-          data.fp16_cache && IsAligned(query_for_attn, 16) &&
-          static_cast<size_t>(optin_shared) >= fp16_tc_prefill_shared;
+          data.fp16_cache && static_cast<size_t>(optin_shared) >= fp16_tc_prefill_shared;
       const size_t req_prefill_shared =
           use_fp16_tc_prefill_fast ? fp16_tc_prefill_shared : dsa_prefill::kSharedBytes;
       use_prefill_kernel =
@@ -3218,7 +3256,8 @@ Status LaunchDynamicSparseAttention(
       use_int8_tc_prefill =
           use_prefill_kernel && data.quantized_cache &&
           data.prefill_int8_tc && parameters.scale <= dsa_prefill::kInt8TcMaxScale &&
-          IsAligned(attn_key, 16) && IsAligned(attn_value, 16) && fallback_aligned_16 && IsAligned(data.output, 8) &&
+          IsAligned(attn_key, 16) && IsAligned(attn_value, 16) && fallback_aligned_16 &&
+          IsAligned(data.output, 8) && (data.output_gate == nullptr || IsAligned(data.output_gate, 8)) &&
           static_cast<size_t>(optin_shared) >= req_int8_prefill_shared;
       if (use_int8_tc_prefill) {
         cudaFuncAttributes attributes{};
@@ -3227,6 +3266,68 @@ Status LaunchDynamicSparseAttention(
                                    : dsa_prefill::DynamicSparseAttentionInt8TcKernel<false, false>;
         CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, tc_kernel));
         use_int8_tc_prefill = attributes.ptxVersion >= 80;
+      }
+    }
+  }
+
+  // When Int8Tc prefill runs with aligned Q/norm/rotary inputs and standard power-of-2 partial RoPE, fuse Q RMSNorm
+  // and RoPE directly into the Int8Tc query-staging pass so PrepareQueryKernel and its DRAM round-trip are skipped.
+  const bool inline_q_rotary_ok =
+      parameters.rotary_dim == 0 ||
+      (parameters.rotary_offset == 0 && !parameters.rotary_interleaved &&
+       (parameters.rotary_dim == 64 || parameters.rotary_dim == 128 || parameters.rotary_dim == 256) &&
+       IsAligned(data.cos_cache, 16) && IsAligned(data.sin_cache, 16));
+  const bool inline_q_norm_ok = data.q_norm_weight == nullptr || IsAligned(data.q_norm_weight, 16);
+  const bool use_inline_q_prep =
+      use_int8_tc_prefill && !parameters.is_packed_qkv &&
+      (data.q_norm_weight != nullptr || parameters.rotary_dim > 0) &&
+      IsAligned(data.query, 16) && inline_q_rotary_ok && inline_q_norm_ok;
+  dsa_prefill::InlineQPrepParams inline_q_prep{};
+  if (use_inline_q_prep) {
+    inline_q_prep.q_norm_weight = data.q_norm_weight;
+    inline_q_prep.cos_cache = data.cos_cache;
+    inline_q_prep.sin_cache = data.sin_cache;
+    inline_q_prep.position_ids = data.position_ids;
+    inline_q_prep.rotary_dim = parameters.rotary_dim;
+    inline_q_prep.rotary_max_position = parameters.rotary_max_position;
+    inline_q_prep.qk_norm_epsilon = parameters.qk_norm_epsilon;
+    inline_q_prep.norm_fp32 = data.norm_fp32;
+    inline_q_prep.rotary_fp32 = data.rotary_fp32;
+  }
+
+  // Keep full 10-bit FP16 mantissa when PrepareQueryKernel runs for quantized-cache BF16 attention (matching
+  // RMSNormRotary(output_fp16=1)) whenever the selected attention kernel supports FP16 queries.
+  const bool query_for_attn_fp16 =
+      use_inline_q_prep
+          ? data.query_fp16
+          : (data.fp16_cache ||
+             (data.quantized_cache &&
+              (data.query_fp16 ||
+               (std::is_same_v<T, __nv_bfloat16> && (!use_prefill_kernel || use_int8_tc_prefill) &&
+                (data.q_norm_weight != nullptr || parameters.rotary_dim > 0)))));
+  const bool need_prepare_query =
+      !use_inline_q_prep &&
+      (parameters.is_packed_qkv || data.q_norm_weight != nullptr || parameters.rotary_dim > 0 ||
+       (query_for_attn_fp16 != data.query_fp16) || !IsAligned(data.query, 16));
+  const T* query_for_attn = need_prepare_query ? data.prepared_query : data.query;
+  if (need_prepare_query) {
+    PrepareQueryKernel<<<static_cast<int>(query_blocks), threads, prepare_shared_bytes, stream>>>(
+        data.query, data.prepared_query, data.seqlens_k, data.position_ids,
+        data.cos_cache, data.sin_cache, data.q_norm_weight,
+        static_cast<int>(query_blocks), parameters.sequence_length, parameters.num_heads,
+        parameters.head_size,
+        parameters.is_packed_qkv ? packed_stride : parameters.query_hidden_size,
+        parameters.rotary_dim, parameters.rotary_max_position, parameters.rotary_offset,
+        parameters.rotary_interleaved, parameters.qk_norm_epsilon,
+        query_for_attn_fp16, data.query_fp16, data.rotary_fp32, data.norm_fp32, data.active_rows);
+    CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  }
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    if (!use_grouped_decode) {
+      const bool fallback_aligned_16 =
+          attn_page_table == nullptr || (IsAligned(attn_fallback_key, 16) && IsAligned(attn_fallback_value, 16));
+      if (use_fp16_tc_prefill_fast && !IsAligned(query_for_attn, 16)) {
+        use_fp16_tc_prefill_fast = false;
       }
       // The BF16-dequantizing prefill kernel cannot preserve FP16 query precision, and DynamicSparseAttentionPrefillKernel
       // does not implement page-table translation for compact hot-cache buffers.
@@ -3548,7 +3649,7 @@ Status LaunchDynamicSparseAttention(
           <<<static_cast<int>(query_blocks), threads, 0, stream>>>(
               partial_max, partial_sum, partial_output, data.output,
               static_cast<int>(query_blocks), split_count, parameters.head_size, data.active_rows, plan,
-              parameters.num_heads);
+              parameters.num_heads, data.output_gate);
     } else if (split_count <= 32) {
       static const int shared_scales =
           ParseEnvironmentVariableWithDefault<int>("ORT_DSA_SHARED_SCALE_MERGE", 1);
@@ -3558,7 +3659,8 @@ Status LaunchDynamicSparseAttention(
         MergeGroupedDecodeDynamicSparseAttentionKernel<T, decltype(specialized)::value>
             <<<static_cast<int>(query_blocks), threads, 0, stream>>>(
                 partial_max, partial_sum, partial_output, data.output,
-                static_cast<int>(query_blocks), split_count, parameters.head_size);
+                static_cast<int>(query_blocks), split_count, parameters.head_size,
+                nullptr, dsa_prefill::DecodeSplitPlan{}, 1, data.output_gate);
       };
       if (shared_scales) {
         merge(std::true_type{});
@@ -3569,7 +3671,7 @@ Status LaunchDynamicSparseAttention(
       const size_t merge_shared_bytes = static_cast<size_t>(threads) * sizeof(float);
       MergeDynamicSparseAttentionKernel<<<static_cast<int>(query_blocks), threads, merge_shared_bytes, stream>>>(
           partial_max, partial_sum, partial_output, data.output,
-          static_cast<int>(query_blocks), split_count, parameters.head_size);
+          static_cast<int>(query_blocks), split_count, parameters.head_size, data.output_gate);
     }
   } else if (use_prefill_kernel) {
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
@@ -3589,7 +3691,8 @@ Status LaunchDynamicSparseAttention(
                   parameters.scale, data.key_scale, data.value_scale, query_for_attn_fp16,
                   attn_page_table, attn_kv_stride,
                   reinterpret_cast<const int8_t*>(attn_fallback_key),
-                  reinterpret_cast<const int8_t*>(attn_fallback_value));
+                  reinterpret_cast<const int8_t*>(attn_fallback_value),
+                  data.output_gate, inline_q_prep);
         } else {
           CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
               dsa_prefill::DynamicSparseAttentionInt8TcKernel<false, false>,
@@ -3604,7 +3707,8 @@ Status LaunchDynamicSparseAttention(
                   parameters.scale, data.key_scale, data.value_scale, query_for_attn_fp16,
                   attn_page_table, attn_kv_stride,
                   reinterpret_cast<const int8_t*>(attn_fallback_key),
-                  reinterpret_cast<const int8_t*>(attn_fallback_value));
+                  reinterpret_cast<const int8_t*>(attn_fallback_value),
+                  data.output_gate, inline_q_prep);
         }
       } else if (data.quantized_cache) {
         CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
@@ -3614,7 +3718,8 @@ Status LaunchDynamicSparseAttention(
             <<<grid, dsa_prefill::kThreads, dsa_prefill::kSharedBytes, stream>>>(
                 query_for_attn, attn_key, attn_value, data.selected_indices, data.selected_counts,
                 data.seqlens_k, data.output, parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
-                parameters.cache_capacity, parameters.max_selected, parameters.scale, data.key_scale, data.value_scale);
+                parameters.cache_capacity, parameters.max_selected, parameters.scale, data.key_scale, data.value_scale,
+                data.output_gate);
       } else if (data.fp16_cache) {
         if (use_fp16_tc_prefill_fast) {
           if (use_fp16_tc_prefill_tile32) {
@@ -3629,7 +3734,7 @@ Status LaunchDynamicSparseAttention(
                     parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity, parameters.max_selected,
                     parameters.scale, nullptr, dsa_prefill::DecodeSplitPlan{}, attn_page_table, attn_kv_stride,
                     reinterpret_cast<const __half*>(attn_fallback_key),
-                    reinterpret_cast<const __half*>(attn_fallback_value));
+                    reinterpret_cast<const __half*>(attn_fallback_value), data.output_gate);
           } else {
             CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
                 dsa_prefill::DynamicSparseAttentionFp16TcKernel<false, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -3642,7 +3747,7 @@ Status LaunchDynamicSparseAttention(
                     parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity, parameters.max_selected,
                     parameters.scale, nullptr, dsa_prefill::DecodeSplitPlan{}, attn_page_table, attn_kv_stride,
                     reinterpret_cast<const __half*>(attn_fallback_key),
-                    reinterpret_cast<const __half*>(attn_fallback_value));
+                    reinterpret_cast<const __half*>(attn_fallback_value), data.output_gate);
           }
         } else {
           CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
@@ -3652,7 +3757,8 @@ Status LaunchDynamicSparseAttention(
               <<<grid, dsa_prefill::kThreads, dsa_prefill::kSharedBytes, stream>>>(
                   query_for_attn, attn_key, attn_value, data.selected_indices, data.selected_counts,
                   data.seqlens_k, data.output, parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
-                  parameters.cache_capacity, parameters.max_selected, parameters.scale, nullptr, nullptr);
+                  parameters.cache_capacity, parameters.max_selected, parameters.scale, nullptr, nullptr,
+                  data.output_gate);
         }
       } else {
         CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
@@ -3662,7 +3768,8 @@ Status LaunchDynamicSparseAttention(
             <<<grid, dsa_prefill::kThreads, dsa_prefill::kSharedBytes, stream>>>(
                 query_for_attn, attn_key, attn_value, data.selected_indices, data.selected_counts,
                 data.seqlens_k, data.output, parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
-                parameters.cache_capacity, parameters.max_selected, parameters.scale, nullptr, nullptr);
+                parameters.cache_capacity, parameters.max_selected, parameters.scale, nullptr, nullptr,
+                data.output_gate);
       }
     }
   } else if (!data.quantized_cache && attn_page_table == nullptr && grouped_prefill_threads_supported &&
@@ -3684,7 +3791,7 @@ Status LaunchDynamicSparseAttention(
               parameters.auxiliary_sequence_length, parameters.max_selected,
               parameters.local_window_size, parameters.scale, local_plus_selected,
               parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
-              parameters.use_smooth_softmax);
+              parameters.use_smooth_softmax, data.output_gate);
     } else {
       GroupedPrefillDynamicSparseAttentionKernel<T, kGroupedPrefillQueryHeadsPerBlock, false>
           <<<static_cast<int>(grouped_blocks), kGroupedPrefillThreads, grouped_shared_bytes, stream>>>(
@@ -3696,7 +3803,7 @@ Status LaunchDynamicSparseAttention(
               parameters.auxiliary_sequence_length, parameters.max_selected,
               parameters.local_window_size, parameters.scale, local_plus_selected,
               parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
-              parameters.use_smooth_softmax);
+              parameters.use_smooth_softmax, data.output_gate);
     }
   } else if (data.quantized_cache
                  ? candidate_capacity <= kSplitCandidateSize
@@ -3714,7 +3821,8 @@ Status LaunchDynamicSparseAttention(
         local_plus_selected,
         parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
         parameters.use_smooth_softmax, data.quantized_cache, data.fp16_cache, data.key_scale, data.value_scale,
-        query_for_attn_fp16, attn_page_table, attn_kv_stride, attn_fallback_key, attn_fallback_value);
+        query_for_attn_fp16, attn_page_table, attn_kv_stride, attn_fallback_key, attn_fallback_value,
+        data.output_gate);
   } else {
     const int split_count = GetAttentionSplitCount(parameters);
     const int64_t partial_blocks = query_blocks * split_count;
@@ -3743,14 +3851,15 @@ Status LaunchDynamicSparseAttention(
         local_plus_selected,
         parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
         parameters.use_smooth_softmax, data.quantized_cache, data.fp16_cache, data.key_scale, data.value_scale,
-        query_for_attn_fp16, attn_page_table, attn_kv_stride, attn_fallback_key, attn_fallback_value);
+        query_for_attn_fp16, attn_page_table, attn_kv_stride, attn_fallback_key, attn_fallback_value,
+        data.output_gate);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
     if (split_count > 1) {
       const size_t merge_shared_bytes = static_cast<size_t>(threads) * sizeof(float);
       MergeDynamicSparseAttentionKernel<<<static_cast<int>(query_blocks), threads, merge_shared_bytes, stream>>>(
           partial_max, partial_sum, partial_output, data.output,
-          static_cast<int>(query_blocks), split_count, parameters.head_size);
+          static_cast<int>(query_blocks), split_count, parameters.head_size, data.output_gate);
     }
   }
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
