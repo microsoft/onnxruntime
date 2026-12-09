@@ -5,6 +5,7 @@
 
 #include "allocator.h"
 #include "factory.h"
+#include "profiler.h"
 #include "sync_stream.h"
 
 #include "core/framework/run_options.h"
@@ -50,9 +51,19 @@ Ep::Ep(std::unique_ptr<IExecutionProvider> impl, Factory& factory, const OrtLogg
   ReplayGraph = ReplayGraphImpl;
   ReleaseCapturedGraph = ReleaseCapturedGraphImpl;
   GetGraphCaptureNodeAssignmentPolicy = GetGraphCaptureNodeAssignmentPolicyImpl;
+  CreateProfiler = CreateProfilerImpl;
 }
 
 // OrtEp interface implementations
+OrtStatus* ORT_API_CALL Ep::CreateProfilerImpl(OrtEp* this_ptr,
+                                               OrtEpProfilerImpl** profiler) noexcept {
+  EXCEPTION_TO_RETURNED_STATUS_BEGIN
+  auto* impl = static_cast<Ep*>(this_ptr)->GetProfilerImpl();
+  *profiler = impl ? std::make_unique<Profiler>(*impl).release() : nullptr;
+  return nullptr;
+  EXCEPTION_TO_RETURNED_STATUS_END
+}
+
 const char* ORT_API_CALL Ep::GetNameImpl(const OrtEp* this_ptr) noexcept {
   const auto* ep = static_cast<const Ep*>(this_ptr);
   return ep->factory_.GetName(&ep->factory_);
