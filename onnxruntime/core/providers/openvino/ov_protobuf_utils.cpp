@@ -71,27 +71,27 @@ void scale_float_initializer_data(const void* initializer, float scale_factor) {
     return;
   }
 
-  if (tp->has_raw_data()) {
-    const SafeInt<std::size_t> required_bytes = elem_count * sizeof(float);
-    ORT_ENFORCE(tp->raw_data().size() >= static_cast<std::size_t>(required_bytes),
-                "FLOAT initializer raw_data size (", tp->raw_data().size(),
-                ") is smaller than required by dims (", static_cast<std::size_t>(required_bytes), " bytes)");
-    std::string* raw = tp->mutable_raw_data();
+  if (tp->float_data_size() > 0) {
+    ORT_ENFORCE(static_cast<std::size_t>(tp->float_data_size()) >= count,
+                "FLOAT initializer float_data size (", tp->float_data_size(),
+                ") is smaller than required by dims (", count, ")");
     for (std::size_t i = 0; i < count; ++i) {
-      float value;
-      std::memcpy(&value, raw->data() + i * sizeof(float), sizeof(float));
-      value /= scale_factor;
-      std::memcpy(raw->data() + i * sizeof(float), &value, sizeof(float));
+      const int idx = static_cast<int>(i);
+      tp->set_float_data(idx, tp->float_data(idx) / scale_factor);
     }
     return;
   }
 
-  ORT_ENFORCE(tp->float_data_size() >= 0 && static_cast<std::size_t>(tp->float_data_size()) >= count,
-              "FLOAT initializer float_data size (", tp->float_data_size(),
-              ") is smaller than required by dims (", count, ")");
+  const SafeInt<std::size_t> required_bytes = elem_count * sizeof(float);
+  ORT_ENFORCE(tp->has_raw_data() && tp->raw_data().size() >= static_cast<std::size_t>(required_bytes),
+              "FLOAT initializer has neither float_data nor sufficient raw_data for dims (",
+              static_cast<std::size_t>(required_bytes), " bytes required)");
+  std::string* raw = tp->mutable_raw_data();
   for (std::size_t i = 0; i < count; ++i) {
-    const int idx = static_cast<int>(i);
-    tp->set_float_data(idx, tp->float_data(idx) / scale_factor);
+    float value;
+    std::memcpy(&value, raw->data() + i * sizeof(float), sizeof(float));
+    value /= scale_factor;
+    std::memcpy(raw->data() + i * sizeof(float), &value, sizeof(float));
   }
 }
 }  // namespace openvino_ep

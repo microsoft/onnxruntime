@@ -156,5 +156,20 @@ TEST(OpenVINO_OvProtobufUtils, ScaleRejectsTruncatedFloatData) {
   EXPECT_THROW(openvino_ep::scale_float_initializer_data(&tp, 2.0f), OnnxRuntimeException);
 }
 
+TEST(OpenVINO_OvProtobufUtils, ScalePrefersFloatDataWhenRawDataEmpty) {
+  TensorProto tp;
+  tp.set_data_type(TensorProto_DataType_FLOAT);
+  tp.add_dims(2);
+  tp.add_float_data(4.0f);
+  tp.add_float_data(8.0f);
+  tp.set_raw_data("");
+  ASSERT_TRUE(tp.has_raw_data());
+
+  openvino_ep::scale_float_initializer_data(&tp, 2.0f);
+
+  EXPECT_FLOAT_EQ(tp.float_data(0), 2.0f);
+  EXPECT_FLOAT_EQ(tp.float_data(1), 4.0f);
+}
+
 }  // namespace test
 }  // namespace onnxruntime
