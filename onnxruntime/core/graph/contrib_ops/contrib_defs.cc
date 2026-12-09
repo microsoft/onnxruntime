@@ -1142,7 +1142,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
-    MatMulPackedTrellisGroup, 1,
+    MatMulPackedGroup, 1,
     OpSchema()
         .SetDoc("Grouped native EXL3 linear projections sharing one activation input A, with optional "
                 "strided last-axis concatenation of sibling projection outputs.")
@@ -1177,35 +1177,35 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           if (n_attr == nullptr || map_attr == nullptr || n_attr->ints_size() != map_attr->ints_size() ||
               n_attr->ints_size() <= 0 || n_attr->ints_size() > 8) {
             fail_shape_inference(
-                "MatMulPackedTrellisGroup requires matching N_list and output_map attributes of length 1..8.");
+                "MatMulPackedGroup requires matching N_list and output_map attributes of length 1..8.");
           }
           std::vector<int64_t> out_widths(num_outputs, 0);
           for (int i = 0; i < n_attr->ints_size(); ++i) {
             const int64_t o_idx = map_attr->ints(i);
             const int64_t n_val = n_attr->ints(i);
             if (o_idx < 0 || static_cast<size_t>(o_idx) >= num_outputs) {
-              fail_shape_inference("MatMulPackedTrellisGroup output_map[", i, "]=", o_idx,
+              fail_shape_inference("MatMulPackedGroup output_map[", i, "]=", o_idx,
                                    " is out of range for num_outputs=", num_outputs);
             }
             if (n_val <= 0 || n_val > kMaxGroupOutputWidth || (n_val % 16) != 0) {
-              fail_shape_inference("MatMulPackedTrellisGroup N_list[", i, "]=", n_val,
+              fail_shape_inference("MatMulPackedGroup N_list[", i, "]=", n_val,
                                    " must be a positive multiple of 16 up to ", kMaxGroupOutputWidth);
             }
             if (out_widths[static_cast<size_t>(o_idx)] > kMaxGroupOutputWidth - n_val) {
-              fail_shape_inference("MatMulPackedTrellisGroup combined width for output ", o_idx,
+              fail_shape_inference("MatMulPackedGroup combined width for output ", o_idx,
                                    " exceeds ", kMaxGroupOutputWidth);
             }
             out_widths[static_cast<size_t>(o_idx)] += n_val;
           }
           for (size_t o = 0; o < num_outputs; ++o) {
             if (out_widths[o] <= 0) {
-              fail_shape_inference("MatMulPackedTrellisGroup output ", o, " has no assigned projections.");
+              fail_shape_inference("MatMulPackedGroup output ", o, " has no assigned projections.");
             }
           }
           if (!hasInputShape(ctx, 0)) return;
           const auto& a_shape = getInputShape(ctx, 0);
           if (a_shape.dim_size() < 1) {
-            fail_shape_inference("MatMulPackedTrellisGroup input A must have rank >= 1.");
+            fail_shape_inference("MatMulPackedGroup input A must have rank >= 1.");
           }
           for (size_t o = 0; o < num_outputs; ++o) {
             ONNX_NAMESPACE::TensorShapeProto out_shape;

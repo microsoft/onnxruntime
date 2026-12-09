@@ -9,7 +9,7 @@ namespace onnxruntime {
 
 // Fuses 2..8 sibling com.microsoft::MatMulPacked Trellis / native EXL3 projections sharing the same
 // activation tensor A (plus any last-axis Concat consumers whose inputs are exclusively produced by
-// a subset of those sibling projections) into a single com.microsoft::MatMulPackedTrellisGroup node.
+// a subset of those sibling projections) into a single com.microsoft::MatMulPackedGroup node.
 class MatMulPackedTrellisGroupFusion : public GraphTransformer {
  public:
   explicit MatMulPackedTrellisGroupFusion(

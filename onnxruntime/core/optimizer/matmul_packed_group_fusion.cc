@@ -309,8 +309,8 @@ void FuseChunk(Graph& graph, const NodeArg* a_arg, const std::vector<CandidateMe
     graph.RemoveNode(m.node->Index());
   }
 
-  Node& fused_node = graph.AddNode(graph.GenerateNodeName("MatMulPackedTrellisGroup"),
-                                   "MatMulPackedTrellisGroup",
+  Node& fused_node = graph.AddNode(graph.GenerateNodeName("MatMulPackedGroup"),
+                                   "MatMulPackedGroup",
                                    "Fused sibling Trellis/EXL3 MatMulPacked group",
                                    fused_inputs,
                                    fused_outputs,

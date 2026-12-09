@@ -45,7 +45,7 @@ exl3::MatrixView MakeMatrixView(const MatMulPackedTrellisParams& p) {
   return view;
 }
 
-exl3::MatrixView MakeGroupMemberView(const MatMulPackedTrellisGroupMember& m, int k) {
+exl3::MatrixView MakeGroupMemberView(const MatMulPackedGroupMember& m, int k) {
   exl3::MatrixView view{};
   view.codes = m.codes;
   view.pre = m.pre;
@@ -66,7 +66,7 @@ size_t ComputeChunkWorkspaceBytes(const MatMulPackedTrellisParams& p, int rows) 
   return raw > 0 ? (AlignUp256(raw) + size_t{256}) : size_t{0};
 }
 
-size_t ComputeGroupChunkWorkspaceBytes(const MatMulPackedTrellisGroupParams& p, int rows) {
+size_t ComputeGroupChunkWorkspaceBytes(const MatMulPackedGroupParams& p, int rows) {
   if (rows <= 0 || p.count <= 0) return 0;
   const exl3::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
   if (rows <= exl3::kMaxGemvRows) {
@@ -133,16 +133,16 @@ template <typename CudaT>
 Status DispatchMatMulPackedExl3Group(
     cudaStream_t stream,
     const CudaT* a,
-    const MatMulPackedTrellisGroupParams& p,
+    const MatMulPackedGroupParams& p,
     void* scratch_w,
     size_t scratch_bytes,
     void* const* outputs,
     int64_t m) {
   if (m == 0) return Status::OK();
   size_t required_bytes = 0;
-  ORT_RETURN_IF_ERROR(GetMatMulPackedTrellisGroupWorkspaceBytes(p, m, required_bytes));
+  ORT_RETURN_IF_ERROR(GetMatMulPackedGroupWorkspaceBytes(p, m, required_bytes));
   ORT_RETURN_IF_NOT(scratch_w != nullptr && scratch_bytes >= required_bytes,
-                    "MatMulPackedTrellisGroup scratch workspace is smaller than required");
+                    "MatMulPackedGroup scratch workspace is smaller than required");
   char* ws_aligned = AlignPtr256(scratch_w);
   const size_t ws_usable = scratch_bytes - static_cast<size_t>(ws_aligned - static_cast<char*>(scratch_w));
 
@@ -234,8 +234,8 @@ Status LaunchMatMulPackedTrellisCuda(
       stream, static_cast<const half*>(a), params, scratch_w, scratch_bytes, static_cast<half*>(y), m);
 }
 
-Status GetMatMulPackedTrellisGroupWorkspaceBytes(
-    const MatMulPackedTrellisGroupParams& params, int64_t m, size_t& workspace_bytes) {
+Status GetMatMulPackedGroupWorkspaceBytes(
+    const MatMulPackedGroupParams& params, int64_t m, size_t& workspace_bytes) {
   if (m == 0) {
     workspace_bytes = 0;
     return Status::OK();
@@ -249,15 +249,15 @@ Status GetMatMulPackedTrellisGroupWorkspaceBytes(
   workspace_bytes = std::max(main_bytes, tail_bytes);
   ORT_RETURN_IF_NOT(main_bytes > 0 && (m <= kMaxChunkRows || remainder == 0 || tail_bytes > 0) &&
                         workspace_bytes <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),
-                    "MatMulPackedTrellisGroup workspace size computation failed");
+                    "MatMulPackedGroup workspace size computation failed");
   return Status::OK();
 }
 
-Status LaunchMatMulPackedTrellisGroupCuda(
+Status LaunchMatMulPackedGroupCuda(
     cudaStream_t stream,
     bool is_bf16,
     const void* a,
-    const MatMulPackedTrellisGroupParams& params,
+    const MatMulPackedGroupParams& params,
     void* scratch_w,
     size_t scratch_bytes,
     void* const* outputs,

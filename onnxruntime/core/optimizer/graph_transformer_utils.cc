@@ -515,7 +515,7 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
             has_matmul_packed_trellis_group_kernel =
                 cuda_registry
                     ->TryFindKernel(onnxruntime::kCudaExecutionProvider,
-                                    "MatMulPackedTrellisGroup",
+                                    "MatMulPackedGroup",
                                     kMSDomain,
                                     1,
                                     KernelRegistry::TypeConstraintMap{},

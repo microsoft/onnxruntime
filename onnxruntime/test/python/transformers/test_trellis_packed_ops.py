@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Test native EXL3 Trellis weights in GatherPacked, MatMulPacked, MatMulPackedTrellisGroup, and MoEPacked."""
+"""Test native EXL3 Trellis weights in GatherPacked, MatMulPacked, MatMulPackedGroup, and MoEPacked."""
 
 import functools
 import itertools
@@ -233,7 +233,7 @@ class TestTrellisPackedOps(unittest.TestCase):
     def test_matmul_packed_trellis_group_rejects_overflowing_n_list(self):
         """Shape inference rejects N_list values whose combined output width exceeds the supported bound."""
         node = helper.make_node(
-            "MatMulPackedTrellisGroup",
+            "MatMulPackedGroup",
             ["A", "B0", "B1"],
             ["Y"],
             domain="com.microsoft",
@@ -257,7 +257,7 @@ class TestTrellisPackedOps(unittest.TestCase):
         model = helper.make_model(
             graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
         )
-        with self.assertRaisesRegex(Exception, "MatMulPackedTrellisGroup"):
+        with self.assertRaisesRegex(Exception, "MatMulPackedGroup"):
             _create_session(model, "CPUExecutionProvider")
 
     def test_trellis_matmul_unaligned_codes_and_precision_policy(self):
@@ -1028,7 +1028,7 @@ class TestExl3MoEPacked(unittest.TestCase):
                 )
                 opt_model = onnx.load(opt_path, load_external_data=False)
                 op_counts = [n.op_type for n in opt_model.graph.node]
-                self.assertEqual(op_counts.count("MatMulPackedTrellisGroup"), 1)
+                self.assertEqual(op_counts.count("MatMulPackedGroup"), 1)
                 self.assertEqual(op_counts.count("MatMulPacked"), 1)  # only wsink_mm remains
                 self.assertEqual(op_counts.count("Concat"), 0)
 

@@ -329,7 +329,7 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
 #ifdef USE_TRELLIS
 #define REGISTER_MATMUL_PACKED_TRELLIS_GROUP_CUDA(T)                     \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                         \
-      MatMulPackedTrellisGroup,                                          \
+      MatMulPackedGroup,                                          \
       kMSDomain, 1,                                                      \
       T,                                                                 \
       kCudaExecutionProvider,                                            \
@@ -337,7 +337,7 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())         \
           .TypeConstraint("Tw", {DataTypeImpl::GetTensorType<uint8_t>(), \
                                  DataTypeImpl::GetTensorType<float>()}), \
-      MatMulPackedTrellisGroup<T>);
+      MatMulPackedGroup<T>);
 
 REGISTER_MATMUL_PACKED_TRELLIS_GROUP_CUDA(MLFloat16)
 REGISTER_MATMUL_PACKED_TRELLIS_GROUP_CUDA(BFloat16)
@@ -345,28 +345,28 @@ REGISTER_MATMUL_PACKED_TRELLIS_GROUP_CUDA(BFloat16)
 #undef REGISTER_MATMUL_PACKED_TRELLIS_GROUP_CUDA
 
 template <typename T>
-MatMulPackedTrellisGroup<T>::MatMulPackedTrellisGroup(const OpKernelInfo& info) : CudaKernel(info) {
-  ORT_ENFORCE(GetDeviceProp().major >= 8, "MatMulPackedTrellisGroup requires compute capability 8.0 or higher");
+MatMulPackedGroup<T>::MatMulPackedGroup(const OpKernelInfo& info) : CudaKernel(info) {
+  ORT_ENFORCE(GetDeviceProp().major >= 8, "MatMulPackedGroup requires compute capability 8.0 or higher");
   bool trellis_kernel_supported = false;
   ORT_THROW_IF_ERROR(GetMatMulPackedTrellisKernelSupport(GetDeviceId(), trellis_kernel_supported));
   ORT_ENFORCE(trellis_kernel_supported,
-              "MatMulPackedTrellisGroup requires kernels compiled for compute capability 8.0 or higher");
+              "MatMulPackedGroup requires kernels compiled for compute capability 8.0 or higher");
 
   ORT_ENFORCE(info.GetAttr<int64_t>("K", &k_).IsOK() && k_ > 0 && k_ <= kMatMulPackedMaxDimension && (k_ % 128) == 0,
-              "MatMulPackedTrellisGroup requires K > 0, K <= ", kMatMulPackedMaxDimension, ", K % 128 == 0");
+              "MatMulPackedGroup requires K > 0, K <= ", kMatMulPackedMaxDimension, ", K % 128 == 0");
 
   std::vector<int64_t> n_list, packed_types, had_flags, input_mask, output_map;
-  ORT_ENFORCE(info.GetAttrs<int64_t>("N_list", n_list).IsOK(), "MatMulPackedTrellisGroup requires N_list");
+  ORT_ENFORCE(info.GetAttrs<int64_t>("N_list", n_list).IsOK(), "MatMulPackedGroup requires N_list");
   ORT_ENFORCE(info.GetAttrs<int64_t>("packed_types", packed_types).IsOK(),
-              "MatMulPackedTrellisGroup requires packed_types");
-  ORT_ENFORCE(info.GetAttrs<int64_t>("had_flags", had_flags).IsOK(), "MatMulPackedTrellisGroup requires had_flags");
-  ORT_ENFORCE(info.GetAttrs<int64_t>("input_mask", input_mask).IsOK(), "MatMulPackedTrellisGroup requires input_mask");
-  ORT_ENFORCE(info.GetAttrs<int64_t>("output_map", output_map).IsOK(), "MatMulPackedTrellisGroup requires output_map");
+              "MatMulPackedGroup requires packed_types");
+  ORT_ENFORCE(info.GetAttrs<int64_t>("had_flags", had_flags).IsOK(), "MatMulPackedGroup requires had_flags");
+  ORT_ENFORCE(info.GetAttrs<int64_t>("input_mask", input_mask).IsOK(), "MatMulPackedGroup requires input_mask");
+  ORT_ENFORCE(info.GetAttrs<int64_t>("output_map", output_map).IsOK(), "MatMulPackedGroup requires output_map");
 
   const size_t g = n_list.size();
   ORT_ENFORCE(g >= 1 && g <= static_cast<size_t>(kMaxTrellisGroupMembers) &&
                   packed_types.size() == g && had_flags.size() == g && input_mask.size() == g && output_map.size() == g,
-              "MatMulPackedTrellisGroup requires matching 1..", kMaxTrellisGroupMembers, "-entry member attributes");
+              "MatMulPackedGroup requires matching 1..", kMaxTrellisGroupMembers, "-entry member attributes");
   count_ = static_cast<int>(g);
 
   output_cols_.fill(0);
@@ -384,13 +384,13 @@ MatMulPackedTrellisGroup<T>::MatMulPackedTrellisGroup(const OpKernelInfo& info) 
     const int64_t om = output_map[static_cast<size_t>(i)];
 
     ORT_ENFORCE(n > 0 && n <= 2097152 && (n % 16) == 0,
-                "MatMulPackedTrellisGroup invalid N=", n, " at member ", i);
+                "MatMulPackedGroup invalid N=", n, " at member ", i);
     ORT_ENFORCE(gguf_quant::IsTrellisType(pt),
-                "MatMulPackedTrellisGroup unsupported packed_type=", pt, " at member ", i);
-    ORT_ENFORCE((hf & ~int64_t{3}) == 0, "MatMulPackedTrellisGroup invalid had_flags=", hf, " at member ", i);
-    ORT_ENFORCE((im & ~int64_t{3}) == 0, "MatMulPackedTrellisGroup invalid input_mask=", im, " at member ", i);
+                "MatMulPackedGroup unsupported packed_type=", pt, " at member ", i);
+    ORT_ENFORCE((hf & ~int64_t{3}) == 0, "MatMulPackedGroup invalid had_flags=", hf, " at member ", i);
+    ORT_ENFORCE((im & ~int64_t{3}) == 0, "MatMulPackedGroup invalid input_mask=", im, " at member ", i);
     ORT_ENFORCE(om >= 0 && om < kMaxTrellisGroupMembers,
-                "MatMulPackedTrellisGroup invalid output_map=", om, " at member ", i);
+                "MatMulPackedGroup invalid output_map=", om, " at member ", i);
 
     m.n = static_cast<int>(n);
     m.packed_type = pt;
@@ -398,9 +398,9 @@ MatMulPackedTrellisGroup<T>::MatMulPackedTrellisGroup(const OpKernelInfo& info) 
     m.had_in = (hf & 1) != 0;
     m.had_out = (hf & 2) != 0;
     ORT_ENFORCE(!m.had_out || (m.n % 128) == 0,
-                "MatMulPackedTrellisGroup HAD128_OUT requires N % 128 == 0 at member ", i);
+                "MatMulPackedGroup HAD128_OUT requires N % 128 == 0 at member ", i);
     m.expected_rb = gguf_quant::GgmlRowBytes(static_cast<int>(pt), k_);
-    ORT_ENFORCE(m.expected_rb > 0, "MatMulPackedTrellisGroup invalid row_bytes at member ", i);
+    ORT_ENFORCE(m.expected_rb > 0, "MatMulPackedGroup invalid row_bytes at member ", i);
 
     m.input_b = next_input_idx++;
     m.b_is_constant = info.TryGetConstantInput(m.input_b, &unused_const);
@@ -417,37 +417,37 @@ MatMulPackedTrellisGroup<T>::MatMulPackedTrellisGroup(const OpKernelInfo& info) 
   num_outputs_ = max_output_idx + 1;
   for (int o = 0; o < num_outputs_; ++o) {
     ORT_ENFORCE(output_cols_[static_cast<size_t>(o)] > 0 && output_cols_[static_cast<size_t>(o)] <= 2097152,
-                "MatMulPackedTrellisGroup output ", o, " has invalid width ", output_cols_[static_cast<size_t>(o)]);
+                "MatMulPackedGroup output ", o, " has invalid width ", output_cols_[static_cast<size_t>(o)]);
   }
   ORT_ENFORCE(total_cbs <= (65536 / static_cast<int64_t>(sizeof(int))),
-              "MatMulPackedTrellisGroup total outputs exceed counter capacity");
+              "MatMulPackedGroup total outputs exceed counter capacity");
   ORT_ENFORCE(static_cast<size_t>(next_input_idx) == static_cast<size_t>(info.GetInputCount()),
-              "MatMulPackedTrellisGroup input count (", info.GetInputCount(), ") != expected (", next_input_idx, ")");
+              "MatMulPackedGroup input count (", info.GetInputCount(), ") != expected (", next_input_idx, ")");
 }
 
 template <typename T>
-Status MatMulPackedTrellisGroup<T>::ComputeInternal(OpKernelContext* context) const {
+Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* a = context->Input<Tensor>(0);
-  ORT_RETURN_IF_NOT(a != nullptr, "MatMulPackedTrellisGroup requires input A");
+  ORT_RETURN_IF_NOT(a != nullptr, "MatMulPackedGroup requires input A");
   const auto& a_shape = a->Shape();
-  ORT_RETURN_IF_NOT(a_shape.NumDimensions() >= 1, "MatMulPackedTrellisGroup input A must have rank >= 1");
+  ORT_RETURN_IF_NOT(a_shape.NumDimensions() >= 1, "MatMulPackedGroup input A must have rank >= 1");
   const size_t last_axis = a_shape.NumDimensions() - 1;
-  ORT_RETURN_IF_NOT(a_shape[last_axis] == k_, "MatMulPackedTrellisGroup A last dimension must equal K");
+  ORT_RETURN_IF_NOT(a_shape[last_axis] == k_, "MatMulPackedGroup A last dimension must equal K");
 
   const int64_t m = a_shape.SizeToDimension(last_axis);
   ORT_RETURN_IF_NOT(m >= 0 && m <= std::numeric_limits<int>::max(),
-                    "MatMulPackedTrellisGroup requires M in 0..", std::numeric_limits<int>::max());
+                    "MatMulPackedGroup requires M in 0..", std::numeric_limits<int>::max());
   ORT_RETURN_IF_NOT(PackedTensorBytesFit(m, k_, sizeof(T)),
-                    "MatMulPackedTrellisGroup activation byte size exceeds supported range");
+                    "MatMulPackedGroup activation byte size exceeds supported range");
 
   ORT_RETURN_IF_NOT(static_cast<int>(context->OutputCount()) == num_outputs_,
-                    "MatMulPackedTrellisGroup output count mismatch");
+                    "MatMulPackedGroup output count mismatch");
   std::array<void*, kMaxTrellisGroupMembers> out_ptrs{};
   TensorShapeVector y_dims = a_shape.AsShapeVector();
   for (int o = 0; o < num_outputs_; ++o) {
     const int64_t cols = output_cols_[static_cast<size_t>(o)];
     ORT_RETURN_IF_NOT(PackedTensorBytesFit(m, cols, sizeof(T)),
-                      "MatMulPackedTrellisGroup output byte size exceeds supported range");
+                      "MatMulPackedGroup output byte size exceeds supported range");
     y_dims[last_axis] = cols;
     Tensor* y = context->Output(o, TensorShape(y_dims));
     out_ptrs[static_cast<size_t>(o)] = y->MutableDataRaw();
@@ -468,7 +468,7 @@ Status MatMulPackedTrellisGroup<T>::ComputeInternal(OpKernelContext* context) co
     if (ready) {
       const size_t bytes = a->SizeInBytes();
       ORT_RETURN_IF_NOT(bytes % 16 == 0 && reinterpret_cast<uintptr_t>(a_data) % 16 == 0,
-                        "MatMulPackedTrellisGroup staged activation must be 16-byte aligned");
+                        "MatMulPackedGroup staged activation must be 16-byte aligned");
       scratch_a = GetScratchBuffer<uint8_t>(bytes, GetComputeStream(context));
       ORT_RETURN_IF_ERROR(StageMatMulPackedHostInput(Stream(context), ready, a_data, scratch_a.get(), bytes));
       a_data = scratch_a.get();
@@ -476,7 +476,7 @@ Status MatMulPackedTrellisGroup<T>::ComputeInternal(OpKernelContext* context) co
   }
 
   const auto& dev_prop = GetDeviceProp();
-  MatMulPackedTrellisGroupParams gparams{};
+  MatMulPackedGroupParams gparams{};
   gparams.k = static_cast<int>(k_);
   gparams.count = count_;
   gparams.sm_count = dev_prop.multiProcessorCount;
@@ -486,18 +486,18 @@ Status MatMulPackedTrellisGroup<T>::ComputeInternal(OpKernelContext* context) co
   for (int i = 0; i < count_; ++i) {
     const MemberMeta& meta = members_[static_cast<size_t>(i)];
     const Tensor* b = context->Input<Tensor>(meta.input_b);
-    ORT_RETURN_IF_NOT(b != nullptr, "MatMulPackedTrellisGroup missing B tensor at member ", i);
+    ORT_RETURN_IF_NOT(b != nullptr, "MatMulPackedGroup missing B tensor at member ", i);
     const auto& b_shape = b->Shape();
     ORT_RETURN_IF_NOT(b_shape.NumDimensions() == 2 && b_shape[0] == meta.n && b_shape[1] == meta.expected_rb,
-                      "MatMulPackedTrellisGroup invalid B shape at member ", i);
+                      "MatMulPackedGroup invalid B shape at member ", i);
     ORT_RETURN_IF_NOT(PackedTensorBytesFit(meta.n, meta.expected_rb, 1),
-                      "MatMulPackedTrellisGroup B byte size exceeds supported range");
+                      "MatMulPackedGroup B byte size exceeds supported range");
 
     if (meta.b_is_constant && b->Location().device.Type() == OrtDevice::GPU) {
       decode_l2_prefetch::NoteWeights(GetSessionKey(), &meta, b->Data<uint8_t>(), b->SizeInBytes());
     }
 
-    MatMulPackedTrellisGroupMember& gm = gparams.members[i];
+    MatMulPackedGroupMember& gm = gparams.members[i];
     gm.codes = b->Data<uint8_t>();
     if ((reinterpret_cast<uintptr_t>(gm.codes) & 15u) != 0) {
       aligned_codes[static_cast<size_t>(i)] = GetScratchBuffer<uint8_t>(b->SizeInBytes(), GetComputeStream(context));
@@ -509,13 +509,13 @@ Status MatMulPackedTrellisGroup<T>::ComputeInternal(OpKernelContext* context) co
     if (meta.input_pre >= 0) {
       const Tensor* pre = context->Input<Tensor>(meta.input_pre);
       ORT_RETURN_IF_NOT(pre != nullptr && pre->Shape().NumDimensions() == 1 && pre->Shape()[0] == k_,
-                        "MatMulPackedTrellisGroup pre must have shape [K] at member ", i);
+                        "MatMulPackedGroup pre must have shape [K] at member ", i);
       gm.pre = pre->Data<float>();
     }
     if (meta.input_post >= 0) {
       const Tensor* post = context->Input<Tensor>(meta.input_post);
       ORT_RETURN_IF_NOT(post != nullptr && post->Shape().NumDimensions() == 1 && post->Shape()[0] == meta.n,
-                        "MatMulPackedTrellisGroup post must have shape [N] at member ", i);
+                        "MatMulPackedGroup post must have shape [N] at member ", i);
       gm.post = post->Data<float>();
     }
 
@@ -529,14 +529,14 @@ Status MatMulPackedTrellisGroup<T>::ComputeInternal(OpKernelContext* context) co
   }
 
   size_t workspace_bytes = 0;
-  ORT_RETURN_IF_ERROR(GetMatMulPackedTrellisGroupWorkspaceBytes(gparams, m, workspace_bytes));
+  ORT_RETURN_IF_ERROR(GetMatMulPackedGroupWorkspaceBytes(gparams, m, workspace_bytes));
   IAllocatorUniquePtr<uint8_t> scratch_w;
   if (workspace_bytes > 0) {
     scratch_w = GetScratchBuffer<uint8_t>(workspace_bytes, GetComputeStream(context));
   }
 
   constexpr bool is_bf16 = std::is_same_v<T, BFloat16>;
-  return LaunchMatMulPackedTrellisGroupCuda(
+  return LaunchMatMulPackedGroupCuda(
       Stream(context),
       is_bf16,
       a_data,

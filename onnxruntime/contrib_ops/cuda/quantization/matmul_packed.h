@@ -121,7 +121,7 @@ class MatMulPacked final : public CudaKernel {
 #ifdef USE_TRELLIS
 inline constexpr int kMaxTrellisGroupMembers = 8;
 
-struct MatMulPackedTrellisGroupMember {
+struct MatMulPackedGroupMember {
   const uint8_t* codes{nullptr};
   const float* pre{nullptr};
   const float* post{nullptr};
@@ -134,31 +134,31 @@ struct MatMulPackedTrellisGroupMember {
   int out_stride{0};
 };
 
-struct MatMulPackedTrellisGroupParams {
+struct MatMulPackedGroupParams {
   int k{0};
   int count{0};
   int sm_count{1};
   int sm_arch{80};
-  MatMulPackedTrellisGroupMember members[kMaxTrellisGroupMembers]{};
+  MatMulPackedGroupMember members[kMaxTrellisGroupMembers]{};
 };
 
-Status GetMatMulPackedTrellisGroupWorkspaceBytes(
-    const MatMulPackedTrellisGroupParams& params, int64_t m, size_t& workspace_bytes);
+Status GetMatMulPackedGroupWorkspaceBytes(
+    const MatMulPackedGroupParams& params, int64_t m, size_t& workspace_bytes);
 
-Status LaunchMatMulPackedTrellisGroupCuda(
+Status LaunchMatMulPackedGroupCuda(
     cudaStream_t stream,
     bool is_bf16,
     const void* a,
-    const MatMulPackedTrellisGroupParams& params,
+    const MatMulPackedGroupParams& params,
     void* scratch_w,
     size_t scratch_bytes,
     void* const* outputs,
     int64_t m);
 
 template <typename T>
-class MatMulPackedTrellisGroup final : public CudaKernel {
+class MatMulPackedGroup final : public CudaKernel {
  public:
-  explicit MatMulPackedTrellisGroup(const OpKernelInfo& info);
+  explicit MatMulPackedGroup(const OpKernelInfo& info);
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:

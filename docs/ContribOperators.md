@@ -83,7 +83,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.MatMulNBitsQLoRAQkv">com.microsoft.MatMulNBitsQLoRAQkv</a>
   * <a href="#com.microsoft.MatMulNBitsQkv">com.microsoft.MatMulNBitsQkv</a>
   * <a href="#com.microsoft.MatMulPacked">com.microsoft.MatMulPacked</a>
-  * <a href="#com.microsoft.MatMulPackedTrellisGroup">com.microsoft.MatMulPackedTrellisGroup</a>
+  * <a href="#com.microsoft.MatMulPackedGroup">com.microsoft.MatMulPackedGroup</a>
   * <a href="#com.microsoft.MaxpoolWithMask">com.microsoft.MaxpoolWithMask</a>
   * <a href="#com.microsoft.MoE">com.microsoft.MoE</a>
   * <a href="#com.microsoft.MoEGroupRouter">com.microsoft.MoEGroupRouter</a>
@@ -5384,7 +5384,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
-### <a name="com.microsoft.MatMulPackedTrellisGroup"></a><a name="com.microsoft.matmulpackedtrellisgroup">**com.microsoft.MatMulPackedTrellisGroup**</a>
+### <a name="com.microsoft.MatMulPackedGroup"></a><a name="com.microsoft.matmulpackedgroup">**com.microsoft.MatMulPackedGroup**</a>
 
   Grouped native EXL3 linear projections sharing one activation input A, with optional strided last-axis concatenation of sibling projection outputs.
 
