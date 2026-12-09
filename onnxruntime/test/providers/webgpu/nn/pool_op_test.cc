@@ -503,6 +503,5 @@ TEST(PoolTest, SqueezeExcitationResidualsAndProjection_WebGpu) {
 }
 #endif
 
-
 }  // namespace test
 }  // namespace onnxruntime

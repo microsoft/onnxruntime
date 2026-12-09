@@ -420,7 +420,6 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
             session_options.config_options.GetConfigOrDefault("optimization.enable_webgpu_se_projection_fusion", "0") == "1"));
       }
 
-
       transformers.emplace_back(std::make_unique<GeluFusion>(cpu_cuda_dml_webgpu_eps, level));
       transformers.emplace_back(std::make_unique<LayerNormFusion>(cpu_cuda_dml_webgpu_eps, level));
       transformers.emplace_back(std::make_unique<SimplifiedLayerNormFusion>(cpu_cuda_eps));
