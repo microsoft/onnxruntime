@@ -454,6 +454,5 @@ TEST(PoolTest, GlobalAveragePool_NhwcReduction_Float16NoOverflow_WebGpu) {
   RunGlobalAveragePoolReductionTest<MLFloat16>({1, 16, 36, 64}, true);
 }
 
-
 }  // namespace test
 }  // namespace onnxruntime

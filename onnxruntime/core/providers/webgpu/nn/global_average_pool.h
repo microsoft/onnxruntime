@@ -9,5 +9,5 @@
 namespace onnxruntime::webgpu {
 class ComputeContext;
 Status ComputeGlobalAveragePoolNhwc(ComputeContext& context, const Tensor& input, Tensor& output,
-                                   const Tensor* residual = nullptr, bool single_pass = false);
+                                    const Tensor* residual = nullptr, bool single_pass = false);
 }  // namespace onnxruntime::webgpu
