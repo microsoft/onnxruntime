@@ -732,14 +732,38 @@ void ExportAddModelAsEpContext(const std::filesystem::path& model_dir,
 
 }  // namespace
 
-TEST(OVEPSharedWeightsPathTests, RejectsSharedWeightsPathTraversal) {
-  const std::filesystem::path base_dir = std::filesystem::path("testdata") / "ovep_shared_weights_traversal";
-  const std::filesystem::path model_dir = base_dir / "model_subdir";
-  std::filesystem::remove_all(base_dir);
-  std::filesystem::create_directories(model_dir);
+class OVEPSharedWeightsPathTests : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!IsIntelCPU()) {
+      GTEST_SKIP() << "OVEP embed_mode=0 CPU round-trip is only validated on Intel CPUs; skipping on non-Intel silicon.";
+    }
+  }
+
+  void TearDown() override {
+    if (!base_dir_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(base_dir_, ec);
+    }
+  }
+
+  std::filesystem::path InitTestDir(const std::string& name) {
+    base_dir_ = std::filesystem::path("testdata") / name;
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir_, ec);
+    const std::filesystem::path model_dir = base_dir_ / "model_subdir";
+    std::filesystem::create_directories(model_dir);
+    return model_dir;
+  }
+
+  std::filesystem::path base_dir_;
+};
+
+TEST_F(OVEPSharedWeightsPathTests, RejectsSharedWeightsPathTraversal) {
+  const std::filesystem::path model_dir = InitTestDir("ovep_shared_weights_traversal");
 
   // Create a file outside model_dir that a traversal path would reach if unvalidated.
-  const std::filesystem::path outside_file = base_dir / "outside_weights.bin";
+  const std::filesystem::path outside_file = base_dir_ / "outside_weights.bin";
   {
     const std::array<float, 4> sentinel = {1.f, 2.f, 3.f, 4.f};
     std::ofstream ofs(outside_file, std::ios::binary);
@@ -766,20 +790,15 @@ TEST(OVEPSharedWeightsPathTests, RejectsSharedWeightsPathTraversal) {
     error_message = ex.what();
   }
 
-  std::filesystem::remove_all(base_dir);
-
   ASSERT_TRUE(threw) << "Expected shared-weights path traversal to be rejected.";
   EXPECT_THAT(error_message, ::testing::HasSubstr("escapes model directory"))
       << "Unexpected error message: " << error_message;
 }
 
-TEST(OVEPSharedWeightsPathTests, RejectsAbsoluteSharedWeightsPath) {
-  const std::filesystem::path base_dir = std::filesystem::path("testdata") / "ovep_shared_weights_abs";
-  const std::filesystem::path model_dir = base_dir / "model_subdir";
-  std::filesystem::remove_all(base_dir);
-  std::filesystem::create_directories(model_dir);
+TEST_F(OVEPSharedWeightsPathTests, RejectsAbsoluteSharedWeightsPath) {
+  const std::filesystem::path model_dir = InitTestDir("ovep_shared_weights_abs");
 
-  const std::filesystem::path outside_file = std::filesystem::absolute(base_dir / "outside_weights.bin");
+  const std::filesystem::path outside_file = std::filesystem::absolute(base_dir_ / "outside_weights.bin");
   {
     const std::array<float, 4> sentinel = {1.f, 2.f, 3.f, 4.f};
     std::ofstream ofs(outside_file, std::ios::binary);
@@ -806,19 +825,18 @@ TEST(OVEPSharedWeightsPathTests, RejectsAbsoluteSharedWeightsPath) {
     error_message = ex.what();
   }
 
-  std::filesystem::remove_all(base_dir);
-
   ASSERT_TRUE(threw) << "Expected absolute shared-weights path to be rejected.";
   EXPECT_THAT(error_message, ::testing::AnyOf(::testing::HasSubstr("relative path"),
                                               ::testing::HasSubstr("Absolute path not allowed")))
       << "Unexpected error message: " << error_message;
 }
 
-TEST(OVEPSharedWeightsPathTests, LoadsValidRelativeSharedWeightsPath) {
-  const std::filesystem::path base_dir = std::filesystem::path("testdata") / "ovep_shared_weights_valid";
-  const std::filesystem::path model_dir = base_dir / "model_subdir";
-  std::filesystem::remove_all(base_dir);
-  std::filesystem::create_directories(model_dir);
+TEST_F(OVEPSharedWeightsPathTests, LoadsValidRelativeSharedWeightsPath) {
+  const std::filesystem::path model_dir = InitTestDir("ovep_shared_weights_valid");
+
+  std::filesystem::path ctx_model;
+  std::filesystem::path bin_path;
+  ASSERT_NO_FATAL_FAILURE(ExportAddModelAsEpContext(model_dir, ctx_model, bin_path));
 
   const std::filesystem::path weights_file = model_dir / "weights.bin";
   {
@@ -828,9 +846,6 @@ TEST(OVEPSharedWeightsPathTests, LoadsValidRelativeSharedWeightsPath) {
     ofs.write(reinterpret_cast<const char*>(weights.data()), sizeof(weights));
   }
 
-  std::filesystem::path ctx_model;
-  std::filesystem::path bin_path;
-  ASSERT_NO_FATAL_FAILURE(ExportAddModelAsEpContext(model_dir, ctx_model, bin_path));
   ASSERT_NO_FATAL_FAILURE(PatchSharedWeightLocationInBin(bin_path, "W", "weights.bin", 0, 4 * sizeof(float)));
 
   Ort::SessionOptions load_opts;
@@ -841,8 +856,6 @@ TEST(OVEPSharedWeightsPathTests, LoadsValidRelativeSharedWeightsPath) {
   EXPECT_NO_THROW({
     Ort::Session session(*ort_env, ctx_model.c_str(), load_opts);
   });
-
-  std::filesystem::remove_all(base_dir);
 }
 
 }  // namespace test
