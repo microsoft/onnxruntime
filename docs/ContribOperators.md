@@ -64,7 +64,6 @@ Do not modify directly.*
   * <a href="#com.microsoft.InklingAttnProj">com.microsoft.InklingAttnProj</a>
   * <a href="#com.microsoft.InklingAttnRes">com.microsoft.InklingAttnRes</a>
   * <a href="#com.microsoft.InklingLoopControl">com.microsoft.InklingLoopControl</a>
-  * <a href="#com.microsoft.InklingMarkovHead">com.microsoft.InklingMarkovHead</a>
   * <a href="#com.microsoft.Inverse">com.microsoft.Inverse</a>
   * <a href="#com.microsoft.Irfft">com.microsoft.Irfft</a>
   * <a href="#com.microsoft.LinearAttention">com.microsoft.LinearAttention</a>
@@ -4059,79 +4058,6 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Activation type.</dd>
 <dt><tt>TF</tt> : tensor(float)</dt>
 <dd>Float norm weight.</dd>
-</dl>
-
-
-### <a name="com.microsoft.InklingMarkovHead"></a><a name="com.microsoft.inklingmarkovhead">**com.microsoft.InklingMarkovHead**</a>
-
-  Inkling2 DSpark recurrent rnn_hidden Markov head with folded projection and Top-K lattice.
-
-#### Version
-
-This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
-
-#### Attributes
-
-<dl>
-<dt><tt>block_size</tt> : int</dt>
-<dd>Query block size.</dd>
-<dt><tt>fold_packed_type</tt> : int</dt>
-<dd>Packed GGUF type of fold_weight (8=Q8_0, 30=BF16).</dd>
-<dt><tt>markov_rank</tt> : int</dt>
-<dd>Recurrent Markov rank.</dd>
-<dt><tt>num_draft_tokens</tt> : int</dt>
-<dd>Draft tokens per block.</dd>
-<dt><tt>softcap</tt> : float</dt>
-<dd>Logit softcap.</dd>
-<dt><tt>top_k</tt> : int</dt>
-<dd>Candidates per step.</dd>
-<dt><tt>unpadded_vocab_size</tt> : int</dt>
-<dd>Unpadded vocabulary size.</dd>
-</dl>
-
-#### Inputs (7 - 8)
-
-<dl>
-<dt><tt>base_logits</tt> : T</dt>
-<dd>Base draft logits [B * num_draft_tokens, padded_vocab].</dd>
-<dt><tt>ctx_proj</tt> : TF</dt>
-<dd>Preprojected context [B, num_draft_tokens, 3 * rank].</dd>
-<dt><tt>input_ids</tt> : TI64</dt>
-<dd>Block input IDs [B * block_size].</dd>
-<dt><tt>markov_w1</tt> : T</dt>
-<dd>Markov token embeddings [padded_vocab, rank].</dd>
-<dt><tt>rnn_w_state_prev</tt> : TF</dt>
-<dd>Recurrent state+prev weights [3 * rank, 2 * rank].</dd>
-<dt><tt>fold_weight</tt> : TU8</dt>
-<dd>Folded LM head @ hidden_out weight [unpadded_vocab, row_bytes].</dd>
-<dt><tt>fold_bias</tt> : TF</dt>
-<dd>Folded LM head @ hidden_out bias [unpadded_vocab].</dd>
-<dt><tt>vocab_map</tt> (optional) : TI32</dt>
-<dd>Optional shortlist index to full vocabulary token ID map [unpadded_vocab].</dd>
-</dl>
-
-#### Outputs
-
-<dl>
-<dt><tt>candidate_ids</tt> : TI32</dt>
-<dd>Top-k candidate IDs [B, num_draft_tokens, top_k].</dd>
-<dt><tt>scores</tt> : TF</dt>
-<dd>Candidate lattice scores [B, num_draft_tokens, top_k, top_k].</dd>
-</dl>
-
-#### Type Constraints
-
-<dl>
-<dt><tt>T</tt> : tensor(bfloat16)</dt>
-<dd>BF16 activation type.</dd>
-<dt><tt>TF</tt> : tensor(float)</dt>
-<dd>FP32 parameter/score type.</dd>
-<dt><tt>TU8</tt> : tensor(uint8)</dt>
-<dd>Packed fold weight bytes.</dd>
-<dt><tt>TI64</tt> : tensor(int64)</dt>
-<dd>Input ID type.</dd>
-<dt><tt>TI32</tt> : tensor(int32)</dt>
-<dd>Candidate ID type.</dd>
 </dl>
 
 

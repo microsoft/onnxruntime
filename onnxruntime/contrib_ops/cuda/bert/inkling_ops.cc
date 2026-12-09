@@ -38,19 +38,6 @@ ONNX_OPERATOR_KERNEL_EX(
     InklingLoopControl);
 
 ONNX_OPERATOR_KERNEL_EX(
-    InklingMarkovHead,
-    kMSDomain,
-    1,
-    kCudaExecutionProvider,
-    (*KernelDefBuilder::Create())
-        .TypeConstraint("T", DataTypeImpl::GetTensorType<BFloat16>())
-        .TypeConstraint("TF", DataTypeImpl::GetTensorType<float>())
-        .TypeConstraint("TU8", DataTypeImpl::GetTensorType<uint8_t>())
-        .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())
-        .TypeConstraint("TI32", DataTypeImpl::GetTensorType<int32_t>()),
-    InklingMarkovHead);
-
-ONNX_OPERATOR_KERNEL_EX(
     InklingAttnProj,
     kMSDomain,
     1,
@@ -211,96 +198,6 @@ Status InklingLoopControl::ComputeInternal(OpKernelContext* context) const {
       eps_,
       weights_are_constant_ && w_down->Location().device.Type() == OrtDevice::GPU &&
           w_gf->Location().device.Type() == OrtDevice::GPU && out_norm->Location().device.Type() == OrtDevice::GPU);
-}
-
-InklingMarkovHead::InklingMarkovHead(const OpKernelInfo& info) : CudaKernel(info) {
-  block_size_ = info.GetAttrOrDefault<int64_t>("block_size", 8);
-  num_draft_tokens_ = info.GetAttrOrDefault<int64_t>("num_draft_tokens", 7);
-  top_k_ = info.GetAttrOrDefault<int64_t>("top_k", 16);
-  markov_rank_ = info.GetAttrOrDefault<int64_t>("markov_rank", 256);
-  unpadded_vocab_size_ = info.GetAttrOrDefault<int64_t>("unpadded_vocab_size", 200058);
-  fold_packed_type_ = info.GetAttrOrDefault<int64_t>("fold_packed_type", 8);
-  softcap_ = info.GetAttrOrDefault<float>("softcap", 30.0f);
-  ORT_ENFORCE(markov_rank_ == 256 && top_k_ >= 1 && top_k_ <= 16 &&
-                  num_draft_tokens_ >= 1 && num_draft_tokens_ < block_size_ && block_size_ <= 1024 &&
-                  unpadded_vocab_size_ >= top_k_ && unpadded_vocab_size_ <= 262144 &&
-                  std::isfinite(softcap_) && softcap_ > 0.0f,
-              "InklingMarkovHead invalid geometry");
-  ORT_ENFORCE(fold_packed_type_ == gguf_quant::kGgmlTypeQ8_0 || fold_packed_type_ == gguf_quant::kGgmlTypeBF16,
-              "InklingMarkovHead fold_packed_type must be Q8_0 (8) or BF16 (30)");
-}
-
-Status InklingMarkovHead::ComputeInternal(OpKernelContext* context) const {
-  const Tensor* base_logits = context->Input<Tensor>(0);
-  const Tensor* ctx_proj = context->Input<Tensor>(1);
-  const Tensor* input_ids = context->Input<Tensor>(2);
-  const Tensor* markov_w1 = context->Input<Tensor>(3);
-  const Tensor* rnn_w_sp = context->Input<Tensor>(4);
-  const Tensor* fold_weight = context->Input<Tensor>(5);
-  const Tensor* fold_bias = context->Input<Tensor>(6);
-  const Tensor* vocab_map = context->InputCount() > 7 ? context->Input<Tensor>(7) : nullptr;
-
-  ORT_RETURN_IF_NOT(base_logits && ctx_proj && input_ids && markov_w1 && rnn_w_sp && fold_weight && fold_bias,
-                    "InklingMarkovHead requires all 7 base inputs");
-  ORT_RETURN_IF_NOT(ctx_proj->Shape().NumDimensions() == 3 &&
-                        ctx_proj->Shape()[1] == num_draft_tokens_ &&
-                        ctx_proj->Shape()[2] == 3 * markov_rank_,
-                    "InklingMarkovHead ctx_proj must be [B, num_draft_tokens, 3*rank]");
-  const int64_t batch_size = ctx_proj->Shape()[0];
-  ORT_RETURN_IF_NOT(batch_size >= 0 && batch_size <= 65535,
-                    "InklingMarkovHead batch_size must be in 0..65535");
-  ORT_RETURN_IF_NOT(base_logits->Shape().NumDimensions() == 2 &&
-                        base_logits->Shape()[0] == batch_size * num_draft_tokens_,
-                    "InklingMarkovHead base_logits must be [B * num_draft_tokens, padded_vocab]");
-  const int64_t padded_vocab = base_logits->Shape()[1];
-  const int64_t expected_rb = gguf_quant::GgmlRowBytes(static_cast<int>(fold_packed_type_), markov_rank_);
-  ORT_RETURN_IF_NOT(padded_vocab >= unpadded_vocab_size_ &&
-                        padded_vocab <= std::numeric_limits<int>::max() &&
-                        input_ids->Shape() == TensorShape({batch_size * block_size_}) &&
-                        markov_w1->Shape().NumDimensions() == 2 &&
-                        markov_w1->Shape()[0] >= unpadded_vocab_size_ &&
-                        markov_w1->Shape()[0] <= std::numeric_limits<int>::max() &&
-                        markov_w1->Shape()[1] == markov_rank_ &&
-                        rnn_w_sp->Shape() == TensorShape({3 * markov_rank_, 2 * markov_rank_}) &&
-                        fold_weight->Shape() == TensorShape({unpadded_vocab_size_, expected_rb}) &&
-                        fold_bias->Shape() == TensorShape({unpadded_vocab_size_}) &&
-                        (vocab_map == nullptr || vocab_map->Shape() == TensorShape({unpadded_vocab_size_})),
-                    "InklingMarkovHead weight shape mismatch");
-
-  Tensor* cand_ids = context->Output(0, TensorShape({batch_size, num_draft_tokens_, top_k_}));
-  Tensor* scores = context->Output(1, TensorShape({batch_size, num_draft_tokens_, top_k_, top_k_}));
-  if (batch_size == 0) return Status::OK();
-
-  InklingMarkovHeadParams p{};
-  p.batch_size = static_cast<int>(batch_size);
-  p.block_size = static_cast<int>(block_size_);
-  p.num_draft_tokens = static_cast<int>(num_draft_tokens_);
-  p.top_k = static_cast<int>(top_k_);
-  p.markov_rank = static_cast<int>(markov_rank_);
-  p.padded_vocab_size = static_cast<int>(padded_vocab);
-  p.unpadded_vocab_size = static_cast<int>(unpadded_vocab_size_);
-  p.markov_w1_rows = static_cast<int>(markov_w1->Shape()[0]);
-  p.fold_packed_type = static_cast<int>(fold_packed_type_);
-  p.fold_row_bytes = expected_rb;
-  p.softcap = softcap_;
-  p.vocab_map = vocab_map ? vocab_map->Data<int32_t>() : nullptr;
-
-  const size_t ws_bytes = GetInklingMarkovHeadWorkspaceBytes(p);
-  auto workspace = GetScratchBuffer<uint8_t>(ws_bytes, GetComputeStream(context));
-
-  return LaunchInklingMarkovHeadCuda(
-      Stream(context),
-      base_logits->DataRaw(),
-      ctx_proj->Data<float>(),
-      input_ids->Data<int64_t>(),
-      markov_w1->DataRaw(),
-      rnn_w_sp->Data<float>(),
-      fold_weight->Data<uint8_t>(),
-      fold_bias->Data<float>(),
-      p,
-      workspace.get(),
-      cand_ids->MutableData<int32_t>(),
-      scores->MutableData<float>());
 }
 
 InklingAttnProj::InklingAttnProj(const OpKernelInfo& info) : CudaKernel(info) {
