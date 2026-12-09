@@ -1202,22 +1202,17 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
-    InklingAttnRes, 1,
+    AttentionResidual, 1,
     OpSchema()
-        .SetDoc("Inkling2 block attention residual mixer with optional static weights and fused output RMSNorm.")
+        .SetDoc("Attention-weighted mixing of source activations, optionally followed by RMS normalization.")
         .Attr("eps", "RMSNorm epsilon.", AttributeProto::FLOAT, 1e-6f)
         .Attr("static_weights", "If non-zero, query holds static mixing weights [Q, num_srcs].", AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "query", "Learned query weights [Q, D] or static alpha [Q, num_srcs].", "TF")
         .Input(1, "norm_weight", "Optional RMSNorm scale [Q, D] or [1, D].", "TF", OpSchema::Optional)
-        .Input(2, "src0", "Source block 0 [..., D].", "T")
-        .Input(3, "src1", "Optional source block 1 [..., D].", "T", OpSchema::Optional)
-        .Input(4, "src2", "Optional source block 2 [..., D].", "T", OpSchema::Optional)
-        .Input(5, "src3", "Optional source block 3 [..., D].", "T", OpSchema::Optional)
-        .Input(6, "src4", "Optional source block 4 [..., D].", "T", OpSchema::Optional)
-        .Output(0, "out0", "Mixed output 0 [..., D].", "T")
-        .Output(1, "out1", "Optional mixed output 1 [..., D].", "T", OpSchema::Optional)
-        .Output(2, "out2", "Optional mixed output 2 [..., D].", "T", OpSchema::Optional)
-        .Output(3, "out3", "Optional mixed output 3 [..., D].", "T", OpSchema::Optional)
+        .Input(2, "sources", "Source activations [..., D].", "T", OpSchema::Variadic,
+               /*is_homogeneous*/ true, /*min_arity*/ 1)
+        .Output(0, "outputs", "Mixed activations [..., D].", "T", OpSchema::Variadic,
+                /*is_homogeneous*/ true, /*min_arity*/ 1)
         .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation type.")
         .TypeConstraint("TF", {"tensor(float)"}, "Float parameter type.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
@@ -1234,9 +1229,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
-    InklingLoopControl, 1,
+    GatedLowRankUpdate, 1,
     OpSchema()
-        .SetDoc("Inkling2 cross-pass gated loop controller with fused output RMSNorm.")
+        .SetDoc("Low-rank gated update of a current activation using a message, followed by RMS normalization.")
         .Attr("eps", "RMSNorm epsilon.", AttributeProto::FLOAT, 1e-6f)
         .Input(0, "cur", "Current hidden states [..., D].", "T")
         .Input(1, "msg", "Cross-pass message [..., D].", "T")
@@ -1254,21 +1249,29 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
-    InklingAttnProj, 1,
+    PackedAttentionProjection, 1,
     OpSchema()
-        .SetDoc("Fused Inkling2 Q, K, V, R, Gate, Sink (+ optional dynamic conv tap) packed GGUF projections.")
+        .SetDoc("Fused packed Q, K, V, relative-position, gate, and sink projections, with optional BF16 "
+                "dynamic-convolution projections. Only ORT packed byte weights are accepted; dense ONNX "
+                "weights and MatMulNBits weights should use their corresponding standard contrib operators.")
         .Attr("K", "Input hidden size.", AttributeProto::INT, static_cast<int64_t>(2304))
         .Attr("N_q", "Q output width.", AttributeProto::INT, static_cast<int64_t>(3072))
         .Attr("N_kv", "Single K or V output width.", AttributeProto::INT, static_cast<int64_t>(1024))
         .Attr("N_r", "Relative projection width.", AttributeProto::INT, static_cast<int64_t>(384))
         .Attr("N_gate", "Gate output width.", AttributeProto::INT, static_cast<int64_t>(3072))
         .Attr("N_sink", "Sink output width.", AttributeProto::INT, static_cast<int64_t>(24))
-        .Attr("wq_type", "GGUF type for wq.", AttributeProto::INT, static_cast<int64_t>(8))
-        .Attr("wk_type", "GGUF type for wk.", AttributeProto::INT, static_cast<int64_t>(8))
-        .Attr("wv_type", "GGUF type for wv.", AttributeProto::INT, static_cast<int64_t>(8))
-        .Attr("wr_type", "GGUF type for wr.", AttributeProto::INT, static_cast<int64_t>(8))
-        .Attr("wgate_type", "GGUF type for wgate.", AttributeProto::INT, static_cast<int64_t>(8))
-        .Attr("wsink_type", "GGUF type for wsink.", AttributeProto::INT, static_cast<int64_t>(30))
+        .Attr("wq_packed_type", "Stable packed-format ID for wq from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wk_packed_type", "Stable packed-format ID for wk from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wv_packed_type", "Stable packed-format ID for wv from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wr_packed_type", "Stable packed-format ID for wr from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wgate_packed_type", "Stable packed-format ID for wgate from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wsink_packed_type", "Stable packed-format ID for wsink from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(30))
         .Input(0, "in_q", "Input for Q/R/Gate/Sink [T, K].", "T")
         .Input(1, "in_k", "Input for K [T, K].", "T")
         .Input(2, "in_v", "Input for V [T, K].", "T")
@@ -1287,7 +1290,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Output(4, "sink_raw", "Sink output [T, N_sink].", "T")
         .Output(5, "kvd_3d", "Optional dynamic KV conv taps [T, 16, 4].", "T", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation BF16 type.")
-        .TypeConstraint("TU8", {"tensor(uint8)"}, "Packed GGUF byte storage.")
+        .TypeConstraint("TU8", {"tensor(uint8)"}, "Packed weight bytes in the ORT packed-weight format.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           if (ctx.getNumInputs() == 0) return;
           const int64_t out_cols[5] = {
@@ -1311,7 +1314,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           if (ctx.getNumOutputs() > 5 && ctx.hasOutput(5)) {
             if (!ctx.hasInput(9) || !ctx.hasInput(10)) {
               fail_shape_inference(
-                  "InklingAttnProj: output kvd_3d requires both k_conv_proj and v_conv_proj inputs");
+                  "PackedAttentionProjection: output kvd_3d requires both k_conv_proj and v_conv_proj inputs");
             }
             propagateElemTypeFromInputToOutput(ctx, 0, 5);
             auto* s5 = getOutputShape(ctx, 5);

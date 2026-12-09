@@ -342,7 +342,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "requires rel_query"):
             sess.run_with_iobinding(io)
 
-    def test_inkling_loop_control_concurrent_decode(self):
+    def test_gated_low_rank_update_concurrent_decode(self):
         """Concurrent M=1, D=2304, rank=64 runs must not share a CTA completion counter across invocations."""
         hidden = 2304
         rank = 64
@@ -356,7 +356,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         ]
         outputs = [helper.make_tensor_value_info("out", TensorProto.BFLOAT16, [1, hidden])]
         node = helper.make_node(
-            "InklingLoopControl",
+            "GatedLowRankUpdate",
             ["cur", "msg", "w_down", "w_gf", "out_norm"],
             ["out"],
             domain="com.microsoft",
@@ -407,7 +407,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                 got = run_once(idx)
                 torch.cuda.synchronize()
                 if not torch.equal(got, refs[idx]):
-                    raise AssertionError(f"Concurrent InklingLoopControl mismatch on worker {idx}")
+                    raise AssertionError(f"Concurrent GatedLowRankUpdate mismatch on worker {idx}")
 
         with ThreadPoolExecutor(max_workers=num_workers) as pool:
             futs = [pool.submit(worker, i) for i in range(num_workers)]
@@ -566,8 +566,8 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         self.assertTrue((vc[0, 0] == 0).all().item())
         self.assertTrue(torch.isfinite(out).all().item())
 
-    def test_inkling_attn_res_parity_and_optional_outputs(self):
-        """Numerical parity for InklingAttnRes (learned/static, D=2304 & generic D=128, norm on/off, omitted out1)."""
+    def test_attention_residual_parity_and_optional_outputs(self):
+        """Numerical parity for AttentionResidual (learned/static, D=2304 & generic D=128, norm on/off, omitted out1)."""
         torch.manual_seed(34371)
         eps = 1e-6
         for hidden in (2304, 128):
@@ -609,7 +609,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                                 for n in node_outs
                             ]
                             node = helper.make_node(
-                                "InklingAttnRes",
+                                "AttentionResidual",
                                 node_ins,
                                 node_outs,
                                 domain="com.microsoft",
@@ -655,8 +655,8 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                                     ot.float(), mixed.to(torch.bfloat16).float(), atol=2e-2, rtol=2e-2
                                 )
 
-    def test_inkling_attn_proj_decode_and_prefill_parity(self):
-        """Numerical parity for InklingAttnProj at M=8 (decode) vs M=9 (prefill), shared vs distinct Q/K/V, conv taps."""
+    def test_packed_attention_projection_decode_and_prefill_parity(self):
+        """Numerical parity for PackedAttentionProjection at M=8 (decode) vs M=9 (prefill), shared vs distinct Q/K/V, conv taps."""
         torch.manual_seed(34372)
         k, n_q, n_kv, n_r, n_gate, n_sink = 128, 64, 32, 32, 64, 16
         # BF16 packed type (30): 2 bytes per element.
@@ -714,7 +714,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                             node_outs.append("kvd_3d")
 
                         node = helper.make_node(
-                            "InklingAttnProj",
+                            "PackedAttentionProjection",
                             node_ins,
                             node_outs,
                             domain="com.microsoft",
@@ -724,12 +724,12 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                             N_r=n_r,
                             N_gate=n_gate,
                             N_sink=n_sink,
-                            wq_type=bf16_type,
-                            wk_type=bf16_type,
-                            wv_type=bf16_type,
-                            wr_type=bf16_type,
-                            wgate_type=bf16_type,
-                            wsink_type=bf16_type,
+                            wq_packed_type=bf16_type,
+                            wk_packed_type=bf16_type,
+                            wv_packed_type=bf16_type,
+                            wr_packed_type=bf16_type,
+                            wgate_packed_type=bf16_type,
+                            wsink_packed_type=bf16_type,
                         )
                         model = helper.make_model(
                             helper.make_graph([node], "attn_proj", inputs, outputs),

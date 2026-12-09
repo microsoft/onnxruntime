@@ -61,9 +61,9 @@ Do not modify directly.*
   * <a href="#com.microsoft.HyperConnectionLowRankMix">com.microsoft.HyperConnectionLowRankMix</a>
   * <a href="#com.microsoft.HyperConnectionPostMix">com.microsoft.HyperConnectionPostMix</a>
   * <a href="#com.microsoft.HyperConnectionPreMix">com.microsoft.HyperConnectionPreMix</a>
-  * <a href="#com.microsoft.InklingAttnProj">com.microsoft.InklingAttnProj</a>
-  * <a href="#com.microsoft.InklingAttnRes">com.microsoft.InklingAttnRes</a>
-  * <a href="#com.microsoft.InklingLoopControl">com.microsoft.InklingLoopControl</a>
+  * <a href="#com.microsoft.PackedAttentionProjection">com.microsoft.PackedAttentionProjection</a>
+  * <a href="#com.microsoft.AttentionResidual">com.microsoft.AttentionResidual</a>
+  * <a href="#com.microsoft.GatedLowRankUpdate">com.microsoft.GatedLowRankUpdate</a>
   * <a href="#com.microsoft.Inverse">com.microsoft.Inverse</a>
   * <a href="#com.microsoft.Irfft">com.microsoft.Irfft</a>
   * <a href="#com.microsoft.LinearAttention">com.microsoft.LinearAttention</a>
@@ -3864,9 +3864,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
-### <a name="com.microsoft.InklingAttnProj"></a><a name="com.microsoft.inklingattnproj">**com.microsoft.InklingAttnProj**</a>
+### <a name="com.microsoft.PackedAttentionProjection"></a><a name="com.microsoft.packedattentionprojection">**com.microsoft.PackedAttentionProjection**</a>
 
-  Fused Inkling2 Q, K, V, R, Gate, Sink (+ optional dynamic conv tap) packed GGUF projections.
+  Fused packed Q, K, V, relative-position, gate, and sink projections, with optional BF16 dynamic-convolution projections. Only ORT packed byte weights are accepted; dense ONNX weights and MatMulNBits weights should use their corresponding standard contrib operators.
 
 #### Version
 
@@ -3887,18 +3887,18 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Relative projection width.</dd>
 <dt><tt>N_sink</tt> : int</dt>
 <dd>Sink output width.</dd>
-<dt><tt>wgate_type</tt> : int</dt>
-<dd>GGUF type for wgate.</dd>
-<dt><tt>wk_type</tt> : int</dt>
-<dd>GGUF type for wk.</dd>
-<dt><tt>wq_type</tt> : int</dt>
-<dd>GGUF type for wq.</dd>
-<dt><tt>wr_type</tt> : int</dt>
-<dd>GGUF type for wr.</dd>
-<dt><tt>wsink_type</tt> : int</dt>
-<dd>GGUF type for wsink.</dd>
-<dt><tt>wv_type</tt> : int</dt>
-<dd>GGUF type for wv.</dd>
+<dt><tt>wgate_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wgate from the ORT packed-weight format contract.</dd>
+<dt><tt>wk_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wk from the ORT packed-weight format contract.</dd>
+<dt><tt>wq_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wq from the ORT packed-weight format contract.</dd>
+<dt><tt>wr_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wr from the ORT packed-weight format contract.</dd>
+<dt><tt>wsink_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wsink from the ORT packed-weight format contract.</dd>
+<dt><tt>wv_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wv from the ORT packed-weight format contract.</dd>
 </dl>
 
 #### Inputs (9 - 11)
@@ -3951,13 +3951,13 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>T</tt> : tensor(bfloat16)</dt>
 <dd>Activation BF16 type.</dd>
 <dt><tt>TU8</tt> : tensor(uint8)</dt>
-<dd>Packed GGUF byte storage.</dd>
+<dd>Packed weight bytes in the ORT packed-weight format.</dd>
 </dl>
 
 
-### <a name="com.microsoft.InklingAttnRes"></a><a name="com.microsoft.inklingattnres">**com.microsoft.InklingAttnRes**</a>
+### <a name="com.microsoft.AttentionResidual"></a><a name="com.microsoft.attentionresidual">**com.microsoft.AttentionResidual**</a>
 
-  Inkling2 block attention residual mixer with optional static weights and fused output RMSNorm.
+  Attention-weighted mixing of source activations, optionally followed by RMS normalization.
 
 #### Version
 
@@ -3979,29 +3979,15 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Learned query weights [Q, D] or static alpha [Q, num_srcs].</dd>
 <dt><tt>norm_weight</tt> (optional) : TF</dt>
 <dd>Optional RMSNorm scale [Q, D] or [1, D].</dd>
-<dt><tt>src0</tt> : T</dt>
-<dd>Source block 0 [..., D].</dd>
-<dt><tt>src1</tt> (optional) : T</dt>
-<dd>Optional source block 1 [..., D].</dd>
-<dt><tt>src2</tt> (optional) : T</dt>
-<dd>Optional source block 2 [..., D].</dd>
-<dt><tt>src3</tt> (optional) : T</dt>
-<dd>Optional source block 3 [..., D].</dd>
-<dt><tt>src4</tt> (optional) : T</dt>
-<dd>Optional source block 4 [..., D].</dd>
+<dt><tt>sources</tt> : T</dt>
+<dd>Variadic source activations [..., D] (1 to 5 tensors).</dd>
 </dl>
 
 #### Outputs (1 - 4)
 
 <dl>
-<dt><tt>out0</tt> : T</dt>
-<dd>Mixed output 0 [..., D].</dd>
-<dt><tt>out1</tt> (optional) : T</dt>
-<dd>Optional mixed output 1 [..., D].</dd>
-<dt><tt>out2</tt> (optional) : T</dt>
-<dd>Optional mixed output 2 [..., D].</dd>
-<dt><tt>out3</tt> (optional) : T</dt>
-<dd>Optional mixed output 3 [..., D].</dd>
+<dt><tt>outputs</tt> : T</dt>
+<dd>Variadic mixed activations [..., D] (1 to min(Q, 4) tensors).</dd>
 </dl>
 
 #### Type Constraints
@@ -4014,9 +4000,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
-### <a name="com.microsoft.InklingLoopControl"></a><a name="com.microsoft.inklingloopcontrol">**com.microsoft.InklingLoopControl**</a>
+### <a name="com.microsoft.GatedLowRankUpdate"></a><a name="com.microsoft.gatedlowrankupdate">**com.microsoft.GatedLowRankUpdate**</a>
 
-  Inkling2 cross-pass gated loop controller with fused output RMSNorm.
+  Low-rank gated update of a current activation using a message, followed by RMS normalization.
 
 #### Version
 

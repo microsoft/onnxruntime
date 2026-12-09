@@ -50,20 +50,20 @@ __device__ __forceinline__ void StoreU4Dev(__nv_bfloat16* ptr, const uint4& v) {
 }
 
 // ============================================================================
-// 1. InklingAttnRes
+// 1. AttentionResidual
 // ============================================================================
 
-struct InklingAttnResPtrs {
+struct AttentionResidualPtrs {
   const __nv_bfloat16* s[5];
   __nv_bfloat16* o[4];
 };
 
-__global__ __launch_bounds__(288) void InklingAttnRes2304Kernel(
+__global__ __launch_bounds__(288) void AttentionResidual2304Kernel(
     const float* __restrict__ query,
     const float* __restrict__ norm_weight,
     bool norm_broadcast,
     bool static_weights,
-    InklingAttnResPtrs ptrs,
+    AttentionResidualPtrs ptrs,
     int num_srcs,
     float eps) {
   constexpr int D = 2304;
@@ -230,12 +230,12 @@ __global__ __launch_bounds__(288) void InklingAttnRes2304Kernel(
   }
 }
 
-__global__ __launch_bounds__(256) void InklingAttnResGenericKernel(
+__global__ __launch_bounds__(256) void AttentionResidualGenericKernel(
     const float* __restrict__ query,
     const float* __restrict__ norm_weight,
     bool norm_broadcast,
     bool static_weights,
-    InklingAttnResPtrs ptrs,
+    AttentionResidualPtrs ptrs,
     int num_srcs,
     int hidden_size,
     float eps) {
@@ -341,7 +341,7 @@ __global__ __launch_bounds__(256) void InklingAttnResGenericKernel(
 }
 
 // ============================================================================
-// 2. InklingLoopControl
+// 2. GatedLowRankUpdate
 // ============================================================================
 
 __global__ __launch_bounds__(288) void InklingDualRmsNorm2304Kernel(
@@ -709,7 +709,7 @@ __global__ __launch_bounds__(256) void InklingLoopGateNormKernel(
   }
 }
 
-// High-occupancy K-split decode fast path for InklingLoopControl (num_tokens <= 8, hidden_size == 2304, rank == 64).
+// High-occupancy K-split decode fast path for GatedLowRankUpdate (num_tokens <= 8, hidden_size == 2304, rank == 64).
 // Fuses DualRmsNorm inline and reads w_down [4608, 64] ONCE across all num_tokens <= 8.
 // Grid: (8, 18) = 144 CTAs (8 col-blocks of 8 cols x 18 K-splits of 256 K-elements = 4608), Block: 256 (8 warps).
 // Writes deterministic FP32 partials [num_tokens, 18, 64] into partial_out (inside scratch_gf).
@@ -1053,7 +1053,7 @@ __global__ __launch_bounds__(256) void InklingLoopDownKsplitMultiDecodeKernel(
 #endif
 }
 
-// Decode fast path for InklingLoopControl (fallback when d_done_counter is unavailable):
+// Decode fast path for GatedLowRankUpdate (fallback when d_done_counter is unavailable):
 // Grid: (8, num_tokens), Block: 256 (8 warps). Each CTA computes 8 cols (1 uint4) of gate = gate_in @ w_down [4608, 64].
 __global__ __launch_bounds__(256) void InklingLoopDownDecodeKernel(
     const __nv_bfloat16* __restrict__ gate_in,
@@ -1366,7 +1366,7 @@ size_t Align256(size_t v) {
 }
 
 // ============================================================================
-// 4. InklingAttnProj
+// 4. PackedAttentionProjection
 // ============================================================================
 
 __device__ __forceinline__ void DecodeInklingProjSubBlock8(
@@ -1401,7 +1401,7 @@ __device__ __forceinline__ void DecodeInklingProjSubBlock8(
 
 // Fused 6/8-projection Tensor-Core MMA kernel for 1 <= num_tokens <= 8!
 // 192 threads (6 warps): 1 16-row tile per CTA x KW=6 K-split warps per tile (exact divisor of K=2304: 36 pairs, 72 sb32, 18 h128).
-__global__ __launch_bounds__(192) void InklingAttnProjTcKernel(
+__global__ __launch_bounds__(192) void PackedAttentionProjectionTcKernel(
     const __nv_bfloat16* __restrict__ in_q,
     const __nv_bfloat16* __restrict__ in_k,
     const __nv_bfloat16* __restrict__ in_v,
@@ -1413,7 +1413,7 @@ __global__ __launch_bounds__(192) void InklingAttnProjTcKernel(
     const uint8_t* __restrict__ wsink,
     const __nv_bfloat16* __restrict__ k_conv_proj,
     const __nv_bfloat16* __restrict__ v_conv_proj,
-    InklingAttnProjParams p,
+    PackedAttentionProjectionParams p,
     __nv_bfloat16* __restrict__ q_raw,
     __nv_bfloat16* __restrict__ kv_cat,
     __nv_bfloat16* __restrict__ r_raw,
@@ -1441,7 +1441,7 @@ __global__ __launch_bounds__(192) void InklingAttnProjTcKernel(
   const __nv_bfloat16* src_act = in_q;
   const uint8_t* w_base = wq;
   int64_t rb = p.rb_q;
-  int w_type = p.wq_type;
+  int w_type = p.wq_packed_type;
   int sub_n = p.n_q;
   int sub_row0 = 0;
   __nv_bfloat16* dst_base = q_raw;
@@ -1453,7 +1453,7 @@ __global__ __launch_bounds__(192) void InklingAttnProjTcKernel(
     src_act = in_k;
     w_base = wk;
     rb = p.rb_k;
-    w_type = p.wk_type;
+    w_type = p.wk_packed_type;
     sub_n = p.n_kv;
     sub_row0 = (tile_id - t_q) * 16;
     dst_base = kv_cat;
@@ -1462,7 +1462,7 @@ __global__ __launch_bounds__(192) void InklingAttnProjTcKernel(
     src_act = in_v;
     w_base = wv;
     rb = p.rb_v;
-    w_type = p.wv_type;
+    w_type = p.wv_packed_type;
     sub_n = p.n_kv;
     sub_row0 = (tile_id - (t_q + t_k)) * 16;
     dst_base = kv_cat + p.n_kv;
@@ -1470,7 +1470,7 @@ __global__ __launch_bounds__(192) void InklingAttnProjTcKernel(
   } else if (tile_id < t_q + t_k + t_v + t_r) {
     w_base = wr;
     rb = p.rb_r;
-    w_type = p.wr_type;
+    w_type = p.wr_packed_type;
     sub_n = p.n_r;
     sub_row0 = (tile_id - (t_q + t_k + t_v)) * 16;
     dst_base = r_raw;
@@ -1478,7 +1478,7 @@ __global__ __launch_bounds__(192) void InklingAttnProjTcKernel(
   } else if (tile_id < t_q + t_k + t_v + t_r + t_gate) {
     w_base = wgate;
     rb = p.rb_gate;
-    w_type = p.wgate_type;
+    w_type = p.wgate_packed_type;
     sub_n = p.n_gate;
     sub_row0 = (tile_id - (t_q + t_k + t_v + t_r)) * 16;
     dst_base = gate_raw;
@@ -1486,7 +1486,7 @@ __global__ __launch_bounds__(192) void InklingAttnProjTcKernel(
   } else if (tile_id < t_q + t_k + t_v + t_r + t_gate + t_sink) {
     w_base = wsink;
     rb = p.rb_sink;
-    w_type = p.wsink_type;
+    w_type = p.wsink_packed_type;
     sub_n = p.n_sink;
     sub_row0 = (tile_id - (t_q + t_k + t_v + t_r + t_gate)) * 16;
     dst_base = sink_raw;
@@ -1751,7 +1751,7 @@ __global__ __launch_bounds__(256) void InklingUnpackAttnProjKernel(
 
 }  // namespace
 
-Status LaunchInklingAttnResCuda(
+Status LaunchAttentionResidualCuda(
     cudaStream_t stream,
     const float* query,
     const float* norm_weight,
@@ -1764,23 +1764,23 @@ Status LaunchInklingAttnResCuda(
     int num_tokens,
     int hidden_size,
     float eps) {
-  InklingAttnResPtrs ptrs{};
+  AttentionResidualPtrs ptrs{};
   for (int i = 0; i < num_srcs; ++i) ptrs.s[i] = static_cast<const __nv_bfloat16*>(srcs[i]);
   for (int q = 0; q < num_queries; ++q) ptrs.o[q] = static_cast<__nv_bfloat16*>(outs[q]);
 
   const dim3 grid(static_cast<unsigned int>(num_tokens), static_cast<unsigned int>(num_queries));
   if (hidden_size == 2304 && (reinterpret_cast<uintptr_t>(query) & 15u) == 0 &&
       (norm_weight == nullptr || (reinterpret_cast<uintptr_t>(norm_weight) & 15u) == 0)) {
-    InklingAttnRes2304Kernel<<<grid, 288, 0, stream>>>(
+    AttentionResidual2304Kernel<<<grid, 288, 0, stream>>>(
         query, norm_weight, norm_broadcast, static_weights, ptrs, num_srcs, eps);
   } else {
-    InklingAttnResGenericKernel<<<grid, 256, 0, stream>>>(
+    AttentionResidualGenericKernel<<<grid, 256, 0, stream>>>(
         query, norm_weight, norm_broadcast, static_weights, ptrs, num_srcs, hidden_size, eps);
   }
   return CUDA_CALL(cudaGetLastError());
 }
 
-Status LaunchInklingLoopControlCuda(
+Status LaunchGatedLowRankUpdateCuda(
     cublasHandle_t cublas,
     cudaStream_t stream,
     const void* cur,
@@ -2047,12 +2047,12 @@ Status GetInklingBf16TcSupport(int device_id, bool& supported) {
     CUDA_RETURN_IF_ERROR(cudaSetDevice(device_id));
   }
   cudaFuncAttributes attributes{};
-  CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, InklingAttnProjTcKernel));
+  CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, PackedAttentionProjectionTcKernel));
   supported = attributes.ptxVersion >= 80;
   return Status::OK();
 }
 
-size_t GetInklingAttnProjWorkspaceBytes(const InklingAttnProjParams& p, bool same_qkv) {
+size_t GetPackedAttentionProjectionWorkspaceBytes(const PackedAttentionProjectionParams& p, bool same_qkv) {
   (void)same_qkv;
   if (p.bf16_tc_supported && p.num_tokens <= 8) return 0;
   // L2-resident tile dequantization writes directly into destination tensors without a packed y_buf.
@@ -2060,7 +2060,7 @@ size_t GetInklingAttnProjWorkspaceBytes(const InklingAttnProjParams& p, bool sam
   return Align256(SafeInt<size_t>(max_w_rows) * p.k * sizeof(__nv_bfloat16));
 }
 
-Status LaunchInklingAttnProjCuda(
+Status LaunchPackedAttentionProjectionCuda(
     cublasHandle_t cublas,
     cudaStream_t stream,
     const void* in_q,
@@ -2074,7 +2074,7 @@ Status LaunchInklingAttnProjCuda(
     const uint8_t* wsink,
     const void* k_conv_proj,
     const void* v_conv_proj,
-    const InklingAttnProjParams& p,
+    const PackedAttentionProjectionParams& p,
     void* workspace,
     void* q_raw,
     void* kv_cat,
@@ -2086,7 +2086,7 @@ Status LaunchInklingAttnProjCuda(
     const int total_tiles = ((p.n_q + 15) >> 4) + 2 * ((p.n_kv + 15) >> 4) + ((p.n_r + 15) >> 4) +
                             ((p.n_gate + 15) >> 4) + ((p.n_sink + 15) >> 4) + (p.has_dyn_conv ? 4 : 0);
     const unsigned int grid = static_cast<unsigned int>(total_tiles);
-    InklingAttnProjTcKernel<<<grid, 192, 0, stream>>>(
+    PackedAttentionProjectionTcKernel<<<grid, 192, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(in_q),
         static_cast<const __nv_bfloat16*>(in_k),
         static_cast<const __nv_bfloat16*>(in_v),
@@ -2189,13 +2189,13 @@ Status LaunchInklingAttnProjCuda(
     return Status::OK();
   };
 
-  ORT_RETURN_IF_ERROR(run_proj(wq, p.rb_q, p.wq_type, p.n_q, in_q, q_raw, p.n_q));
-  ORT_RETURN_IF_ERROR(run_proj(wgate, p.rb_gate, p.wgate_type, p.n_gate, in_q, gate_raw, p.n_gate));
-  ORT_RETURN_IF_ERROR(run_proj(wr, p.rb_r, p.wr_type, p.n_r, in_q, r_raw, p.n_r));
-  ORT_RETURN_IF_ERROR(run_proj(wsink, p.rb_sink, p.wsink_type, p.n_sink, in_q, sink_raw, p.n_sink));
+  ORT_RETURN_IF_ERROR(run_proj(wq, p.rb_q, p.wq_packed_type, p.n_q, in_q, q_raw, p.n_q));
+  ORT_RETURN_IF_ERROR(run_proj(wgate, p.rb_gate, p.wgate_packed_type, p.n_gate, in_q, gate_raw, p.n_gate));
+  ORT_RETURN_IF_ERROR(run_proj(wr, p.rb_r, p.wr_packed_type, p.n_r, in_q, r_raw, p.n_r));
+  ORT_RETURN_IF_ERROR(run_proj(wsink, p.rb_sink, p.wsink_packed_type, p.n_sink, in_q, sink_raw, p.n_sink));
 
-  deq(wk, p.rb_k, p.wk_type, p.n_kv, w_buf);
-  deq(wv, p.rb_v, p.wv_type, p.n_kv, w_buf + static_cast<int64_t>(p.n_kv) * p.k);
+  deq(wk, p.rb_k, p.wk_packed_type, p.n_kv, w_buf);
+  deq(wv, p.rb_v, p.wv_packed_type, p.n_kv, w_buf + static_cast<int64_t>(p.n_kv) * p.k);
   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
   if (in_k == in_v) {
     CUBLAS_RETURN_IF_ERROR(cublasGemmEx(

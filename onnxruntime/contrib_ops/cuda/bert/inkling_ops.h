@@ -14,7 +14,7 @@ namespace cuda {
 
 using namespace onnxruntime::cuda;
 
-Status LaunchInklingAttnResCuda(
+Status LaunchAttentionResidualCuda(
     cudaStream_t stream,
     const float* query,
     const float* norm_weight,
@@ -28,7 +28,7 @@ Status LaunchInklingAttnResCuda(
     int hidden_size,
     float eps);
 
-Status LaunchInklingLoopControlCuda(
+Status LaunchGatedLowRankUpdateCuda(
     cublasHandle_t cublas,
     cudaStream_t stream,
     const void* cur,
@@ -47,7 +47,7 @@ Status LaunchInklingLoopControlCuda(
     float eps,
     bool weights_are_constant = false);
 
-struct InklingAttnProjParams {
+struct PackedAttentionProjectionParams {
   int num_tokens{0};
   int k{2304};
   int n_q{3072};
@@ -55,12 +55,12 @@ struct InklingAttnProjParams {
   int n_r{384};
   int n_gate{3072};
   int n_sink{24};
-  int wq_type{8};
-  int wk_type{8};
-  int wv_type{8};
-  int wr_type{8};
-  int wgate_type{8};
-  int wsink_type{30};
+  int wq_packed_type{8};
+  int wk_packed_type{8};
+  int wv_packed_type{8};
+  int wr_packed_type{8};
+  int wgate_packed_type{8};
+  int wsink_packed_type{30};
   int64_t rb_q{0};
   int64_t rb_k{0};
   int64_t rb_v{0};
@@ -73,9 +73,9 @@ struct InklingAttnProjParams {
 
 Status GetInklingBf16TcSupport(int device_id, bool& supported);
 
-size_t GetInklingAttnProjWorkspaceBytes(const InklingAttnProjParams& p, bool same_qkv);
+size_t GetPackedAttentionProjectionWorkspaceBytes(const PackedAttentionProjectionParams& p, bool same_qkv);
 
-Status LaunchInklingAttnProjCuda(
+Status LaunchPackedAttentionProjectionCuda(
     cublasHandle_t cublas,
     cudaStream_t stream,
     const void* in_q,
@@ -89,7 +89,7 @@ Status LaunchInklingAttnProjCuda(
     const uint8_t* wsink,
     const void* k_conv_proj,
     const void* v_conv_proj,
-    const InklingAttnProjParams& p,
+    const PackedAttentionProjectionParams& p,
     void* workspace,
     void* q_raw,
     void* kv_cat,
@@ -98,9 +98,9 @@ Status LaunchInklingAttnProjCuda(
     void* sink_raw,
     void* kvd_3d);
 
-class InklingAttnRes final : public CudaKernel {
+class AttentionResidual final : public CudaKernel {
  public:
-  explicit InklingAttnRes(const OpKernelInfo& info);
+  explicit AttentionResidual(const OpKernelInfo& info);
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
@@ -108,9 +108,9 @@ class InklingAttnRes final : public CudaKernel {
   bool static_weights_{false};
 };
 
-class InklingLoopControl final : public CudaKernel {
+class GatedLowRankUpdate final : public CudaKernel {
  public:
-  explicit InklingLoopControl(const OpKernelInfo& info);
+  explicit GatedLowRankUpdate(const OpKernelInfo& info);
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
@@ -118,9 +118,9 @@ class InklingLoopControl final : public CudaKernel {
   bool weights_are_constant_{false};
 };
 
-class InklingAttnProj final : public CudaKernel {
+class PackedAttentionProjection final : public CudaKernel {
  public:
-  explicit InklingAttnProj(const OpKernelInfo& info);
+  explicit PackedAttentionProjection(const OpKernelInfo& info);
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
@@ -130,12 +130,12 @@ class InklingAttnProj final : public CudaKernel {
   int64_t n_r_{384};
   int64_t n_gate_{3072};
   int64_t n_sink_{24};
-  int64_t wq_type_{8};
-  int64_t wk_type_{8};
-  int64_t wv_type_{8};
-  int64_t wr_type_{8};
-  int64_t wgate_type_{8};
-  int64_t wsink_type_{30};
+  int64_t wq_packed_type_{8};
+  int64_t wk_packed_type_{8};
+  int64_t wv_packed_type_{8};
+  int64_t wr_packed_type_{8};
+  int64_t wgate_packed_type_{8};
+  int64_t wsink_packed_type_{30};
   bool bf16_tc_supported_{false};
 };
 
