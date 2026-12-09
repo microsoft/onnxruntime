@@ -137,6 +137,7 @@ Status LaunchRelPagedAttentionCuda(
     const float* v_scale,
     const int32_t* cu_seqlens,
     const int32_t* past_seqlens,
+    const int32_t* sequence_validity,
     const int32_t* block_table,
     const RelPagedAttentionParams& p,
     void* workspace,

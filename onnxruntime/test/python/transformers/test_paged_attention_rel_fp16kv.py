@@ -949,6 +949,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         # 2. Invalid device past_seqlens / out-of-range block_table must sanitize and leave cache unchanged.
         good_meta = torch.tensor([1, 64, 0], dtype=torch.int32).numpy()
         bind_and_run(good_meta, torch.tensor([-5], device="cuda", dtype=torch.int32), bt)
+        self.assertTrue(torch.equal(out, torch.zeros_like(out)))
         self.assertTrue(torch.equal(kc, kc_orig))
         self.assertTrue(torch.equal(vc, vc_orig))
         bind_and_run(good_meta, past, torch.tensor([[99, -1]], device="cuda", dtype=torch.int32))

@@ -3994,6 +3994,7 @@ __global__ __launch_bounds__(128) void RelAttnPrologueKernel(
     const int64_t* __restrict__ position_ids,
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ past_seqlens,
+    const int32_t* __restrict__ sequence_validity,
     const int32_t* __restrict__ block_table,
     __nv_bfloat16* __restrict__ q_prep,
     float* __restrict__ r_prep_f32,
@@ -4058,8 +4059,10 @@ __global__ __launch_bounds__(128) void RelAttnPrologueKernel(
   const int q_start = __ldg(cu_seqlens + seq);
   const int q_end = __ldg(cu_seqlens + seq + 1);
   const int past_seq = __ldg(past_seqlens + seq);
-  const bool cu_valid = RelSeqValid(cu_seqlens, p.batch_size, p.num_tokens, q_start, q_end, past_seq,
-                                    p.max_blocks_per_seq, p.block_size);
+  const bool cu_valid =
+      (sequence_validity == nullptr || __ldg(sequence_validity + seq) != 0) &&
+      RelSeqValid(cu_seqlens, p.batch_size, p.num_tokens, q_start, q_end, past_seq,
+                  p.max_blocks_per_seq, p.block_size);
   const bool tok_valid = cu_valid && (tok >= q_start && tok < q_end);
   const int kv_pos = tok_valid ? static_cast<int>(static_cast<int64_t>(past_seq) + (tok - q_start)) : -1;
 
@@ -5790,6 +5793,7 @@ Status LaunchRelPagedAttentionTyped(
     const float* v_scale,
     const int32_t* cu_seqlens,
     const int32_t* past_seqlens,
+    const int32_t* sequence_validity,
     const int32_t* block_table,
     const RelPagedAttentionParams& p,
     void* workspace,
@@ -5814,7 +5818,7 @@ Status LaunchRelPagedAttentionTyped(
       static_cast<const __nv_bfloat16*>(k_in),
       static_cast<const __nv_bfloat16*>(v_in),
       static_cast<const __nv_bfloat16*>(r_raw),
-      q_clip_scale, r_clip_scale, position_ids, cu_seqlens, past_seqlens, block_table,
+      q_clip_scale, r_clip_scale, position_ids, cu_seqlens, past_seqlens, sequence_validity, block_table,
       q_prep, r_prep, key_cache, value_cache, ks, vs, p);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
@@ -5904,6 +5908,11 @@ Status LaunchRelPagedAttentionTyped(
         cu_seqlens, past_seqlens, block_table, p, static_cast<__nv_bfloat16*>(attn_out));
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
   }
+  if (sequence_validity != nullptr) {
+    return LaunchMaskInvalidSequenceOutputs(
+        static_cast<__nv_bfloat16*>(attn_out), sequence_validity, cu_seqlens,
+        p.batch_size, p.num_heads * p.head_dim, stream);
+  }
   return Status::OK();
 }
 
@@ -5925,6 +5934,7 @@ Status LaunchRelPagedAttentionCuda(
     const float* v_scale,
     const int32_t* cu_seqlens,
     const int32_t* past_seqlens,
+    const int32_t* sequence_validity,
     const int32_t* block_table,
     const RelPagedAttentionParams& p,
     void* workspace,
@@ -5933,16 +5943,19 @@ Status LaunchRelPagedAttentionCuda(
     case RelKvType::kInt8:
       return LaunchRelPagedAttentionTyped<RelKvType::kInt8>(
           stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_bias, position_ids,
-          key_cache, value_cache, k_scale, v_scale, cu_seqlens, past_seqlens, block_table, p, workspace, attn_out);
+          key_cache, value_cache, k_scale, v_scale, cu_seqlens, past_seqlens, sequence_validity, block_table, p,
+          workspace, attn_out);
     case RelKvType::kFp16:
       return LaunchRelPagedAttentionTyped<RelKvType::kFp16>(
           stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_bias, position_ids,
-          key_cache, value_cache, k_scale, v_scale, cu_seqlens, past_seqlens, block_table, p, workspace, attn_out);
+          key_cache, value_cache, k_scale, v_scale, cu_seqlens, past_seqlens, sequence_validity, block_table, p,
+          workspace, attn_out);
     case RelKvType::kBf16:
     default:
       return LaunchRelPagedAttentionTyped<RelKvType::kBf16>(
           stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_bias, position_ids,
-          key_cache, value_cache, k_scale, v_scale, cu_seqlens, past_seqlens, block_table, p, workspace, attn_out);
+          key_cache, value_cache, k_scale, v_scale, cu_seqlens, past_seqlens, sequence_validity, block_table, p,
+          workspace, attn_out);
   }
 }
 

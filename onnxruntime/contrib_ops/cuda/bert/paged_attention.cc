@@ -495,6 +495,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
         v_scale ? v_scale->Data<float>() : nullptr,
         active_cumulative_seqlens_q,
         active_past_seqlens,
+        sequence_validity ? sequence_validity.get() : nullptr,
         active_block_table,
         rp,
         rel_ws.get(),
