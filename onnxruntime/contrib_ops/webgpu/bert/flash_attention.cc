@@ -150,6 +150,20 @@ static std::optional<SubgroupMatrixConfig> SelectPrefillSubgroupMatrixConfig(
   return std::nullopt;
 }
 
+std::optional<SubgroupMatrixConfig> SelectPagedPrefillSubgroupMatrixConfig(
+    const onnxruntime::webgpu::ComputeContext& context, const Tensor& query, const Tensor& key_cache, const Tensor& value_cache,
+    int batch_size, uint32_t query_length, int head_size, uint32_t block_size) {
+  // Direct cooperative loads must stay inside a page and a single storage binding.
+  const auto max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
+  if (batch_size != 1 || query_length < 256 || block_size < 64 ||
+      query.SizeInBytes() > max_binding_size || key_cache.SizeInBytes() > max_binding_size ||
+      value_cache.SizeInBytes() > max_binding_size) {
+    return std::nullopt;
+  }
+  const bool is_fp16 = query.GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  return SelectPrefillSubgroupMatrixConfig(context, is_fp16, head_size);
+}
+
 static_assert(!DensePrefillFitsWorkgroupStorage(true, false, 256, 8, false, 64, 16384));
 static_assert(DensePrefillFitsWorkgroupStorage(true, false, 256, 8, false, 64, 32768));
 static_assert(!DensePrefillFitsWorkgroupStorage(true, false, 128, 4, false, 64, 16384));
@@ -664,14 +678,11 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
   const uint32_t total_length = static_cast<uint32_t>(parameters.total_sequence_length_);
   // Matrix prefill keeps online softmax/output state in FP32, with no dense attention
   // matrix or split-K scratch. Each invocation may be a bounded chunk with nonzero past.
-  // Direct cooperative loads must stay in one storage binding.
-  const auto max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
-  const bool direct_load = parameters.batch_size_ == 1 && !q_varlen && block_size >= 64 &&
-                           q->SizeInBytes() <= max_binding_size && key_cache->SizeInBytes() <= max_binding_size &&
-                           value_cache->SizeInBytes() <= max_binding_size;
-  const auto matrix_config = query_length >= 256 && direct_load
-                                 ? SelectPrefillSubgroupMatrixConfig(context, is_fp16, parameters.head_size_)
-                                 : std::nullopt;
+  const auto matrix_config = q_varlen
+                                 ? std::nullopt
+                                 : SelectPagedPrefillSubgroupMatrixConfig(
+                                       context, *q, *key_cache, *value_cache, parameters.batch_size_, query_length,
+                                       parameters.head_size_, block_size);
   if (matrix_config) {
     const uint32_t query_tile = PrefillQueryTile(*matrix_config);
     const uint32_t num_seq_tile = (query_length + query_tile - 1u) / query_tile;

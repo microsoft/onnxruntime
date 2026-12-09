@@ -49,6 +49,10 @@ int CacheIndex(int block_id, int slot_in_block, int kv_head, int dim,
 
 namespace {
 
+enum class EndToEndInputs { Default,
+                            PageAndHeadValues,
+                            LargeScores };
+
 struct EndToEndCase {
   int batch_size = 1;
   int token_count = 1;
@@ -61,6 +65,7 @@ struct EndToEndCase {
   float scale = 0.0f;  // 0 means kernel default = 1/sqrt(head_size)
   bool is_causal = true;
   int local_window_size = -1;
+  EndToEndInputs inputs = EndToEndInputs::Default;
   std::vector<int32_t> cumulative_seqlens_q;
   std::vector<int32_t> past_seqlens;
   std::vector<int32_t> block_table;
@@ -157,6 +162,22 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
   for (int i = 0; i < cache_elems; ++i) {
     key_cache_f[i] = 0.01f * static_cast<float>((i % 9) - 4);
     value_cache_f[i] = 0.02f * static_cast<float>((i % 13) - 6);
+  }
+  if (c.inputs == EndToEndInputs::PageAndHeadValues) {
+    // Keep the output away from zero and make physical pages and KV heads distinguishable.
+    for (int i = 0; i < cache_elems; ++i) {
+      const int block = i / (c.block_size * kv_hidden_size);
+      const int kv_head = i / c.head_size % c.kv_num_heads;
+      value_cache_f[i] += 0.25f * static_cast<float>(block + 1) + 2.0f * static_cast<float>(kv_head);
+    }
+    for (size_t i = 0; i < value_f.size(); ++i) {
+      const auto kv_head = i / c.head_size % c.kv_num_heads;
+      value_f[i] += 1.75f + 2.0f * static_cast<float>(kv_head);
+    }
+  } else if (c.inputs == EndToEndInputs::LargeScores) {
+    std::fill(query_f.begin(), query_f.end(), 128.0f);
+    std::fill(key_f.begin(), key_f.end(), 128.0f);
+    std::fill(value_f.begin(), value_f.end(), 1.0f);
   }
 
   const float scale = c.scale != 0.0f ? c.scale : 1.0f / std::sqrt(static_cast<float>(c.head_size));
@@ -3432,9 +3453,26 @@ TEST(PagedAttention, WebGpu_Prefill_LargeChunk_Gqa_PageAndQueryTails) {
       c.past_seqlens = {510};
       c.block_table = {4, 1, 3};
       c.is_causal = causal;
+      c.inputs = EndToEndInputs::PageAndHeadValues;
       RunEndToEndCase(c, std::move(ep));
     }
   }
+}
+
+TEST(PagedAttention, WebGpu_Prefill_LocalWindow_LargeScores) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU is not available";
+  }
+  EndToEndCase c{};
+  c.token_count = 32;  // Use the paged fallback below the subgroup-matrix threshold.
+  c.head_size = 256;
+  c.local_window_size = 1;
+  c.inputs = EndToEndInputs::LargeScores;
+  c.cumulative_seqlens_q = {0, 32};
+  c.past_seqlens = {0};
+  c.block_table = {1};
+  RunEndToEndCase(c, std::move(ep));
 }
 
 TEST(PagedAttention, WebGpu_Prefill_LargeChunk_Ragged) {

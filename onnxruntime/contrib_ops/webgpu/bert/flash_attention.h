@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "contrib_ops/webgpu/bert/attention_common.h"
 #include "core/providers/webgpu/compute_context.h"
 #include "core/providers/webgpu/math/subgroup_matrix_config.h"
@@ -200,6 +202,10 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
   bool split_k_;
   bool has_local_window_;
 };
+
+std::optional<SubgroupMatrixConfig> SelectPagedPrefillSubgroupMatrixConfig(
+    const onnxruntime::webgpu::ComputeContext& context, const Tensor& query, const Tensor& key_cache, const Tensor& value_cache,
+    int batch_size, uint32_t query_length, int head_size, uint32_t block_size);
 
 Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& context,
                                        const Tensor* q,
