@@ -916,6 +916,11 @@ static int64_t ComputeSelectorEffectiveBlockSize(int64_t session_block_size, int
 // and weight/scale/zp are local constant initializers.
 static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, const Node& target_node,
                                      int64_t block_size_for_non_blockwise, bool trans_b = false) {
+  if ((dq_node.Domain() != kOnnxDomain && dq_node.Domain() != kMSDomain) ||
+      dq_node.InputDefs().size() < 2) {
+    return false;
+  }
+
   const auto* weight_arg = dq_node.InputDefs()[0];
   const auto* scale_arg = dq_node.InputDefs()[1];
   const auto* zero_point_arg = dq_node.InputDefs().size() == 3 && dq_node.InputDefs()[2]->Exists()
@@ -1185,6 +1190,13 @@ bool DQMatMulNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Nod
   }
 
   if (!weight_dq || activation_dq == weight_dq) {
+    return false;
+  }
+
+  // FindQDQNodes matches only by OpType; reject custom-domain DequantizeLinear nodes
+  // before inspecting their inputs or attributes.
+  if ((weight_dq->Domain() != kOnnxDomain && weight_dq->Domain() != kMSDomain) ||
+      weight_dq->InputDefs().size() < 2) {
     return false;
   }
 

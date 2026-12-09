@@ -877,10 +877,11 @@ Status DQMatMulToMatMulNBitsAction::ProcessNewNode(Graph& graph,
 
   TransposedQuantizedTensors transposed;
   if (trans_b) {
-    // DirectML MatMulNBits treats an omitted zero_point as 0 rather than 2^(bits-1),
-    // so only omit all-zero signed zero-points for non-DML providers.
+    // Only omit an explicit all-zero signed zero-point on CPU EP, where omitted zero_point
+    // means symmetric midpoint 2^(bits-1). DirectML treats an omitted zero_point as 0, and
+    // unassigned nodes ("") may later be partitioned to DirectML (e.g., offline optimization).
     const bool allow_omit_signed_zero_zp =
-        selected_nodes.Target().GetExecutionProviderType() != kDmlExecutionProvider;
+        selected_nodes.Target().GetExecutionProviderType() == kCpuExecutionProvider;
     ORT_RETURN_IF_ERROR(PackTransposedDQWeightsForMatMulNBits(
         graph, *dq_node, "fused_DQ_MatMul", intra_op_thread_pool_, effective_bs,
         allow_omit_signed_zero_zp, transposed));
