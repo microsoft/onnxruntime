@@ -158,10 +158,11 @@ bool ConvTransposeOpBuilder::IsOpSupportedImpl(const Node& node, const OpBuilder
   } else if (autopad == AutoPadType::NOTSET) {
     // CoreML output is inconsistent between CPU_ONLY and ALL if the pads aren't all the same value.
     // CPU matches the expected output, but other devices don't seem to (at least on macOS).
-    auto onnx_pads = *helper.GetInt64s("pads");  // 'pads' are required if auto_pad is NOTSET
-    const auto pad_value = onnx_pads[0];
-    if (!std::all_of(onnx_pads.begin() + 1, onnx_pads.end(),
-                     [pad_value](auto value) { return value == pad_value; })) {
+    // 'pads' is optional and defaults to all zeros.
+    const auto onnx_pads = helper.Get("pads", std::vector<int64_t>{});
+    if (!onnx_pads.empty() &&
+        !std::all_of(onnx_pads.begin() + 1, onnx_pads.end(),
+                     [pad_value = onnx_pads[0]](auto value) { return value == pad_value; })) {
       LOGS(logger, VERBOSE) << "ConvTranspose: all pad values must be the same for CoreML to return "
                                "consistent results";
       return false;
