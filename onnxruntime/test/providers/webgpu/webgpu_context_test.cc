@@ -1043,6 +1043,46 @@ TEST(WebGpuContextTest, CheckedCompletionHandlesEmptyAndPendingEncoders) {
   }
 }
 
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+TEST(WebGpuContextTest, ExecutionProviderSyncCompletesPendingWork) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  auto& recording = webgpu_ep.Recording();
+  wgpu::BufferDescriptor desc{};
+  desc.size = 64;
+  desc.usage = wgpu::BufferUsage::CopyDst;
+  auto buffer = context.Device().CreateBuffer(&desc);
+  for (bool submitted : {false, true}) {
+    context.GetCommandEncoder(recording).ClearBuffer(buffer, 0, desc.size);
+    if (submitted) {
+      ASSERT_STATUS_OK(context.Flush(webgpu_ep.BufferManager(), recording));
+    }
+    ASSERT_STATUS_OK(ep->Sync());
+    EXPECT_EQ(recording.command_encoder, nullptr);
+    EXPECT_FALSE(recording.has_unsubmitted_work.load(std::memory_order_relaxed));
+    ExpectQueueCompleted(context);
+  }
+}
+
+TEST(WebGpuContextTest, ExecutionProviderSyncReportsDeferredDispatchFailure) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  webgpu::DispatchCommandInfo invalid_dispatch;
+  invalid_dispatch.program_key = "sync-missing-pipeline";
+  webgpu_ep.Recording().deferred_dispatches.push_back(std::move(invalid_dispatch));
+  webgpu_ep.Recording().has_unsubmitted_work.store(true, std::memory_order_relaxed);
+  const auto status = ep->Sync();
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("No cached or pending pipeline"));
+  ExpectQueueCompleted(context);
+  ASSERT_STATUS_OK(ep->Sync());
+}
+#endif
+
 TEST(WebGpuContextTest, CheckedCompletionSubmitsAndWaitsForCopies) {
   ConfigOptions options;
   auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
