@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import post_review
+import post_review_with_gh_cli as post_review
 
 REPO = "owner/repo"
 HEAD = "abcdef1234567890abcdef1234567890abcdef12"
