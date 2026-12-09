@@ -11,6 +11,7 @@
 #include "core/providers/webgpu/tensor/transpose.h"
 #include "core/providers/webgpu/nn/grouped_conv.h"
 #include "core/providers/webgpu/webgpu_utils.h"
+#include "core/platform/env.h"
 
 namespace onnxruntime {
 namespace webgpu {
@@ -262,7 +263,12 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
                                            ? GetMaxComponents(is_depthwise_vec ? output_channels : output_channels_per_group)
                                            : 1);
     auto output_size = output_shape.Size() / components;
-    GroupedConvProgram program(activation_, has_bias, is_channels_last, is_depthwise_vec);
+    const bool unroll = is_depthwise_vec && kernel_height == kernel_width &&
+                        (kernel_height == 3 || kernel_height == 5) &&
+                        Env::Default().GetEnvironmentVar("ORT_WEBGPU_DEPTHWISE_UNROLL") == "1";
+    const uint32_t unroll_height = unroll ? narrow<uint32_t>(kernel_height) : 0u;
+    const uint32_t unroll_width = unroll ? narrow<uint32_t>(kernel_width) : 0u;
+    GroupedConvProgram program(activation_, has_bias, is_channels_last, is_depthwise_vec, unroll_height, unroll_width);
     auto reduced_kernel_shape = ReduceShapeByComponents(modified_input_output_shapes[1], components);
     auto reduced_output_shape = ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], components);
     // Only the depthwise form reads x in whole channel vectors; the general path still needs scalar
@@ -271,7 +277,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     auto reduced_x_shape = is_depthwise_vec ? ReduceShapeByComponents(modified_input_output_shapes[0], components)
                                             : modified_input_output_shapes[0];
     program.CacheHint(activation_.CacheKey(), std::to_string(components), std::to_string(is_channels_last),
-                      std::to_string(is_depthwise_vec))
+                      std::to_string(is_depthwise_vec), unroll_height, unroll_width)
         .AddInput({inputs[0], ProgramTensorMetadataDependency::TypeAndRank, reduced_x_shape, x_components})
         .AddInput({inputs[1], ProgramTensorMetadataDependency::TypeAndRank, reduced_kernel_shape, components})
         .AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, components})

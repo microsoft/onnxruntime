@@ -20,12 +20,14 @@ class GroupedConvProgram final : public Program<GroupedConvProgram> {
   // indexed with the same vectorized channel index, which the general grouped path cannot do
   // because its input channels do not line up with output vectors.
   GroupedConvProgram(const Activation& activation, bool has_bias, bool is_channels_last,
-                     bool depthwise_vec = false)
+                     bool depthwise_vec = false, uint32_t unroll_kernel_height = 0, uint32_t unroll_kernel_width = 0)
       : Program("GroupedConv"),
         activation_(activation),
         has_bias_(has_bias),
         is_channels_last_(is_channels_last),
-        depthwise_vec_(depthwise_vec) {
+        depthwise_vec_(depthwise_vec),
+        unroll_kernel_height_(unroll_kernel_height),
+        unroll_kernel_width_(unroll_kernel_width) {
   }
   Status GenerateShaderCode(ShaderHelper& shader) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
@@ -42,6 +44,7 @@ class GroupedConvProgram final : public Program<GroupedConvProgram> {
   bool has_bias_;
   bool is_channels_last_;
   bool depthwise_vec_;
+  uint32_t unroll_kernel_height_, unroll_kernel_width_;
 };
 
 }  // namespace webgpu
