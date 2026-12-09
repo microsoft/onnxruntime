@@ -1,8 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cstdint>
 #include <cstring>
 
+#include "core/common/exceptions.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/providers/openvino/ov_protobuf_utils.h"
 
