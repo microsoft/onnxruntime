@@ -2857,7 +2857,8 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
         auto temp_tensor_proto = std::make_unique<ONNX_NAMESPACE::TensorProto>();
         if (ExternalDataInfo::Create(initializer->external_data(), external_data_info).IsOK() &&
             utils::ValidateExternalDataPath(graph_.ModelPath(), external_data_info->GetRelPath()).IsOK() &&
-            utils::TensorProtoWithExternalDataToTensorProto(*initializer, graph_.ModelPath(), *temp_tensor_proto)
+            utils::TensorProtoWithExternalDataToTensorProto(*initializer, graph_.ModelPath().parent_path(),
+                                                            *temp_tensor_proto)
                 .IsOK()) {
           temp_tensor_protos_.push_back(std::move(temp_tensor_proto));
           return temp_tensor_protos_.back().get();

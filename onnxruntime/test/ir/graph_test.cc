@@ -4087,9 +4087,13 @@ TEST_F(GraphTest, ExcessiveSubgraphDepthRejectedFromLvalueProto) {
 // Shape inference reads constant initializers such as Reshape's shape or GQA's total_sequence_length. When such an
 // initializer is saved as external data in a file, loading the model must still infer the shapes that depend on it.
 TEST_F(GraphTest, ShapeInferenceReadsInitializersFromExternalDataFile) {
-  enum class Op { kReshape,
-                  kGroupQueryAttention,
-                  kMultiHeadLatentAttention };
+  enum class Op {
+    kReshape,
+#ifndef DISABLE_CONTRIB_OPS
+    kGroupQueryAttention,
+    kMultiHeadLatentAttention,
+#endif
+  };
   // A lambda, so a failed assertion for one op still runs the others.
   auto check = [&](Op op) {
     TemporaryDirectory tmp_dir(ORT_TSTR("shape_inference_external_data_test"));
@@ -4100,45 +4104,58 @@ TEST_F(GraphTest, ShapeInferenceReadsInitializersFromExternalDataFile) {
     std::string checked_output;
     std::vector<int64_t> expected_shape;
     {
-      const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 20}, {kMSDomain, 1}};
+      const std::unordered_map<std::string, int> domain_to_version{
+          {kOnnxDomain, 20},
+#ifndef DISABLE_CONTRIB_OPS
+          {kMSDomain, 1},
+#endif
+      };
       Model model("external_shape_data", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
                   domain_to_version, {}, *logger_);
       Graph& graph = model.MainGraph();
       ModelTestBuilder builder(graph);
       NodeArg* output = builder.MakeOutput();
-      if (op == Op::kReshape) {
-        NodeArg* data = builder.MakeInput<float>(std::vector<int64_t>{2, 4});
-        NodeArg* shape = builder.MakeInitializer<int64_t>({2}, {4, 2});
-        builder.AddNode("Reshape", {data, shape}, {output});
-        checked_output = output->Name();
-        expected_shape = {4, 2};
-      } else {
-        NodeArg* empty = builder.MakeEmptyInput();
-        NodeArg* query = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 16});
-        NodeArg* key = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 8});
-        NodeArg* seqlens_k = builder.MakeInput<int32_t>(std::vector<int64_t>{1});
-        NodeArg* total_sequence_length = builder.MakeInitializer<int32_t>({1}, {4});
-        NodeArg* present_key = builder.MakeOutput();
-        if (op == Op::kGroupQueryAttention) {
-          NodeArg* value = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 8});
-          NodeArg* present_value = builder.MakeOutput();
-          Node& node = builder.AddNode("GroupQueryAttention",
-                                       {query, key, value, empty, empty, seqlens_k, total_sequence_length},
-                                       {output, present_key, present_value}, kMSDomain);
-          node.AddAttribute("num_heads", int64_t{2});
-          node.AddAttribute("kv_num_heads", int64_t{1});
-          expected_shape = {1, 1, 4, 8};
-        } else {
-          Node& node = builder.AddNode("MultiHeadLatentAttention",
-                                       {query, key, empty, seqlens_k, total_sequence_length},
-                                       {output, present_key}, kMSDomain);
-          node.AddAttribute("num_heads", int64_t{2});
-          node.AddAttribute("v_head_size", int64_t{4});
-          node.AddAttribute("v_offset", int64_t{4});
-          node.AddAttribute("scale", 0.5f);
-          expected_shape = {1, 1, 4, 8};
+      switch (op) {
+        case Op::kReshape: {
+          NodeArg* data = builder.MakeInput<float>(std::vector<int64_t>{2, 4});
+          NodeArg* shape = builder.MakeInitializer<int64_t>({2}, {4, 2});
+          builder.AddNode("Reshape", {data, shape}, {output});
+          checked_output = output->Name();
+          expected_shape = {4, 2};
+          break;
         }
-        checked_output = present_key->Name();
+#ifndef DISABLE_CONTRIB_OPS
+        case Op::kGroupQueryAttention:
+        case Op::kMultiHeadLatentAttention: {
+          NodeArg* empty = builder.MakeEmptyInput();
+          NodeArg* query = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 16});
+          NodeArg* key = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 8});
+          NodeArg* seqlens_k = builder.MakeInput<int32_t>(std::vector<int64_t>{1});
+          NodeArg* total_sequence_length = builder.MakeInitializer<int32_t>({1}, {4});
+          NodeArg* present_key = builder.MakeOutput();
+          if (op == Op::kGroupQueryAttention) {
+            NodeArg* value = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 8});
+            NodeArg* present_value = builder.MakeOutput();
+            Node& node = builder.AddNode("GroupQueryAttention",
+                                         {query, key, value, empty, empty, seqlens_k, total_sequence_length},
+                                         {output, present_key, present_value}, kMSDomain);
+            node.AddAttribute("num_heads", int64_t{2});
+            node.AddAttribute("kv_num_heads", int64_t{1});
+            expected_shape = {1, 1, 4, 8};
+          } else {
+            Node& node = builder.AddNode("MultiHeadLatentAttention",
+                                         {query, key, empty, seqlens_k, total_sequence_length},
+                                         {output, present_key}, kMSDomain);
+            node.AddAttribute("num_heads", int64_t{2});
+            node.AddAttribute("v_head_size", int64_t{4});
+            node.AddAttribute("v_offset", int64_t{4});
+            node.AddAttribute("scale", 0.5f);
+            expected_shape = {1, 1, 4, 8};
+          }
+          checked_output = present_key->Name();
+          break;
+        }
+#endif
       }
       builder.SetGraphOutputs();
       ASSERT_STATUS_OK(graph.Resolve());
@@ -4150,19 +4167,44 @@ TEST_F(GraphTest, ShapeInferenceReadsInitializersFromExternalDataFile) {
     ASSERT_EQ(model_proto.graph().initializer_size(), 1);
     ASSERT_TRUE(utils::HasExternalDataInFile(model_proto.graph().initializer(0)));
 
-    std::shared_ptr<Model> loaded;
-    ASSERT_STATUS_OK(Model::Load(model_path.native(), loaded, nullptr, *logger_));
-    const NodeArg* arg = loaded->MainGraph().GetNodeArg(checked_output);
-    ASSERT_NE(arg, nullptr);
-    const auto* shape = arg->Shape();
-    ASSERT_NE(shape, nullptr);
-    ASSERT_EQ(shape->dim_size(), static_cast<int>(expected_shape.size()));
-    for (int i = 0; i < shape->dim_size(); ++i) {
-      ASSERT_TRUE(shape->dim(i).has_dim_value()) << "dim " << i;
-      EXPECT_EQ(shape->dim(i).dim_value(), expected_shape[i]) << "dim " << i;
+    auto verify_shape = [&](const Model& loaded_model) {
+      const NodeArg* arg = loaded_model.MainGraph().GetNodeArg(checked_output);
+      ASSERT_NE(arg, nullptr);
+      const auto* shape = arg->Shape();
+      ASSERT_NE(shape, nullptr);
+      ASSERT_EQ(shape->dim_size(), static_cast<int>(expected_shape.size()));
+      for (int i = 0; i < shape->dim_size(); ++i) {
+        ASSERT_TRUE(shape->dim(i).has_dim_value()) << "dim " << i;
+        EXPECT_EQ(shape->dim(i).dim_value(), expected_shape[i]) << "dim " << i;
+      }
+    };
+
+    {
+      SCOPED_TRACE("existing model file path");
+      std::shared_ptr<Model> loaded;
+      ASSERT_STATUS_OK(Model::Load(model_path.native(), loaded, nullptr, *logger_));
+      verify_shape(*loaded);
+    }
+
+    {
+      // Matches InferenceSession's synthetic "<folder>/virtual_model.onnx" path when
+      // kOrtSessionOptionsModelExternalInitializersFileFolderPath is set.
+      SCOPED_TRACE("nonexistent virtual model file path");
+      const std::filesystem::path virtual_model_path =
+          std::filesystem::path(tmp_dir.Path()) / ORT_TSTR("virtual_model.onnx");
+      ASSERT_FALSE(std::filesystem::exists(virtual_model_path));
+      std::shared_ptr<Model> loaded;
+      ASSERT_STATUS_OK(Model::Load(model_proto, virtual_model_path.native(), loaded, nullptr, *logger_));
+      verify_shape(*loaded);
     }
   };
-  for (Op op : {Op::kReshape, Op::kGroupQueryAttention, Op::kMultiHeadLatentAttention}) {
+  for (Op op : {
+           Op::kReshape,
+#ifndef DISABLE_CONTRIB_OPS
+           Op::kGroupQueryAttention,
+           Op::kMultiHeadLatentAttention,
+#endif
+       }) {
     SCOPED_TRACE(testing::Message() << "op=" << static_cast<int>(op));
     check(op);
   }
