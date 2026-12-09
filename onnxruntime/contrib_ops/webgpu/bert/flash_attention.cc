@@ -121,14 +121,18 @@ static size_t PrefillStorageBytes(const SubgroupMatrixConfig& config) {
 }
 
 static std::optional<SubgroupMatrixConfig> SelectPrefillSubgroupMatrixConfig(
-    const onnxruntime::webgpu::ComputeContext& context, bool is_fp16) {
+    const onnxruntime::webgpu::ComputeContext& context, bool is_fp16, int head_size) {
+  if (head_size < 64 || head_size > 256 || head_size % 8 != 0) {
+    return std::nullopt;
+  }
+  const bool full_output_tiles = head_size == 128 || head_size == 256;
   constexpr auto f16 = wgpu::SubgroupMatrixComponentType::F16;
   constexpr auto f32 = wgpu::SubgroupMatrixComponentType::F32;
   const auto operand_type = is_fp16 ? f16 : f32;
   for (const SubgroupMatrixConfig preference : {SubgroupMatrixConfig{operand_type, f32, 16, 16, 16, 32, false},
                                                 {operand_type, f32, 8, 16, 16, 16, false},
                                                 {operand_type, f32, 8, 8, 8, 32, false}}) {
-    if (!is_fp16 && !preference.Is(8, 8, 8)) {
+    if ((!is_fp16 || !full_output_tiles) && !preference.Is(8, 8, 8)) {
       continue;
     }
     const auto config = SelectSubgroupMatrixConfig(context, {preference});
@@ -665,9 +669,8 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
   const bool direct_load = parameters.batch_size_ == 1 && !q_varlen && block_size >= 64 &&
                            q->SizeInBytes() <= max_binding_size && key_cache->SizeInBytes() <= max_binding_size &&
                            value_cache->SizeInBytes() <= max_binding_size;
-  const auto matrix_config = query_length >= 256 && direct_load &&
-                                     (parameters.head_size_ == 128 || parameters.head_size_ == 256)
-                                 ? SelectPrefillSubgroupMatrixConfig(context, is_fp16)
+  const auto matrix_config = query_length >= 256 && direct_load
+                                 ? SelectPrefillSubgroupMatrixConfig(context, is_fp16, parameters.head_size_)
                                  : std::nullopt;
   if (matrix_config) {
     const uint32_t query_tile = PrefillQueryTile(*matrix_config);
@@ -1419,13 +1422,12 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   // Unsupported masks, cache formats and small queries retain the existing paths.
   const auto max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
   const bool matrix_eligible = parameters.batch_size_ == 1 && parameters.sequence_length_ >= 256 &&
-                               (parameters.head_size_ == 128 || parameters.head_size_ == 256) &&
                                !kv_cache_quantization_enabled && !has_attention_bias && !has_head_sink &&
                                present_sequence_length % 64u == 0 &&
                                Q->SizeInBytes() <= max_binding_size && present_key->SizeInBytes() <= max_binding_size &&
                                present_value->SizeInBytes() <= max_binding_size;
   const auto matrix_config = matrix_eligible
-                                 ? SelectPrefillSubgroupMatrixConfig(context, is_fp16)
+                                 ? SelectPrefillSubgroupMatrixConfig(context, is_fp16, parameters.head_size_)
                                  : std::nullopt;
   if (matrix_config) {
     const uint32_t query_length = static_cast<uint32_t>(parameters.sequence_length_);

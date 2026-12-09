@@ -244,12 +244,13 @@ void CheckFlashAttentionMatrixPadding(WebGpuExecutionProvider& ep, const Subgrou
   // Keep surplus heads physically in bounds so robustness cannot hide their writes.
   std::vector<T> q_data(query_rows * padded_heads * head_size, T(0.0f));
   std::vector<T> k_data(cache_length * padded_heads * head_size, T(0.0f));
-  std::vector<T> v_data(k_data.size(), T(0.5f));
-  if (window != 0) {
-    for (uint32_t key = 0; key < cache_length; ++key) {
-      for (uint32_t head = 0; head < heads; ++head) {
-        const size_t offset = (paged ? key * heads + head : head * cache_length + key) * head_size;
-        std::fill_n(v_data.begin() + offset, head_size, T(static_cast<float>(key % 64) / 64.f));
+  std::vector<T> v_data(k_data.size(), T(0.0f));
+  for (uint32_t key = 0; key < cache_length; ++key) {
+    for (uint32_t head = 0; head < heads; ++head) {
+      const size_t offset = (paged ? key * heads + head : head * cache_length + key) * head_size;
+      const float key_value = window != 0 ? static_cast<float>(key % 64) / 64.f : 0.5f;
+      for (uint32_t d = 0; d < head_size; ++d) {
+        v_data[offset + d] = T(key_value + static_cast<float>(d) / 256.f);
       }
     }
   }
@@ -312,11 +313,14 @@ void CheckFlashAttentionMatrixPadding(WebGpuExecutionProvider& ep, const Subgrou
       }
       expected = sum / static_cast<float>(window);
     }
-    const auto row_start = output_data.begin() + row * heads * head_size;
-    EXPECT_TRUE(std::all_of(row_start, row_start + heads * head_size, [expected](T value) {
-      return std::abs(static_cast<float>(value) - expected) < 0.001f;
-    })) << "at query row "
-        << row;
+    for (uint32_t d = 0; d < head_size; ++d) {
+      const float expected_channel = expected + static_cast<float>(d) / 256.f;
+      for (uint32_t head = 0; head < heads; ++head) {
+        const auto result = static_cast<float>(output_data[(row * heads + head) * head_size + d]);
+        ASSERT_NEAR(result, expected_channel, 0.001f)
+            << "at query row " << row << ", head " << head << ", channel " << d;
+      }
+    }
   }
   EXPECT_TRUE(std::all_of(output_data.begin() + output_size, output_data.end(),
                           [canary](T value) { return value == canary; }))
@@ -359,7 +363,9 @@ void TestFlashAttentionMatrixPrefillPreservesPadding(const ConfigOptions& option
         context.DeviceLimits().maxComputeWorkgroupSizeX < threads) {
       continue;
     }
-    for (uint32_t head_size : {128u, 256u}) {
+    const uint32_t min_head_size = matrix_8x8x8 ? 64u : 128u;
+    const uint32_t head_size_step = matrix_8x8x8 ? 8u : 128u;
+    for (uint32_t head_size = min_head_size; head_size <= 256u; head_size += head_size_step) {
       for (bool paged : {false, true}) {
         for (uint32_t window : {0u, 1u, 17u}) {
           if (config->componentType == f16) {

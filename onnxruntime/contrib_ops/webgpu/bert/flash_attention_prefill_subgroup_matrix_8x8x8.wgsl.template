@@ -226,6 +226,14 @@ $MAIN {
     }
     workgroupBarrier();
     if (0u < head_size) {
+      // Redirect unused fragments to a complete in-head tile.
+#if head_size_param < 128
+      let v_column_0 = min(0u + sg * 16u, head_size - 8u);
+      let v_column_1 = min(8u + sg * 16u, head_size - 8u);
+#else
+      let v_column_0 = 0u + sg * 16u;
+      let v_column_1 = 8u + sg * 16u;
+#endif
       var pv0_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
       var pv0_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
       var pv1_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
@@ -246,7 +254,7 @@ $MAIN {
               &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
           {
             let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + 0u + sg * 16u, kv_stride);
+                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
             pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
             pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
             pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
@@ -254,7 +262,7 @@ $MAIN {
           }
           {
             let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + 8u + sg * 16u, kv_stride);
+                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
             pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
             pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
             pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
@@ -273,7 +281,7 @@ $MAIN {
               &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
           if (k_start + k + 8u <= total_length) {
             let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + 0u + sg * 16u, kv_stride);
+                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
             pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
             pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
             pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
@@ -283,7 +291,7 @@ $MAIN {
             for (var i = lane; i < 64u; i += 32u) {
               var value = matrix_element_t(0);
               if (k_start + k + i / 8u < total_length) {
-                value = value_cache[cache_base + (k + i / 8u) * kv_stride + 0u + sg * 16u + i % 8u];
+                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_0 + i % 8u];
               }
               tail_values[sg * 64u + i] = value;
             }
@@ -297,7 +305,7 @@ $MAIN {
           }
           if (k_start + k + 8u <= total_length) {
             let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + 8u + sg * 16u, kv_stride);
+                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
             pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
             pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
             pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
@@ -307,7 +315,7 @@ $MAIN {
             for (var i = lane; i < 64u; i += 32u) {
               var value = matrix_element_t(0);
               if (k_start + k + i / 8u < total_length) {
-                value = value_cache[cache_base + (k + i / 8u) * kv_stride + 8u + sg * 16u + i % 8u];
+                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_1 + i % 8u];
               }
               tail_values[sg * 64u + i] = value;
             }
@@ -356,6 +364,14 @@ $MAIN {
       workgroupBarrier();
     }
     if (128u < head_size) {
+      // Redirect unused fragments to a complete in-head tile.
+#if head_size_param < 256
+      let v_column_0 = min(128u + sg * 16u, head_size - 8u);
+      let v_column_1 = min(136u + sg * 16u, head_size - 8u);
+#else
+      let v_column_0 = 128u + sg * 16u;
+      let v_column_1 = 136u + sg * 16u;
+#endif
       var pv0_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
       var pv0_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
       var pv1_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
@@ -376,7 +392,7 @@ $MAIN {
               &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
           {
             let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + 128u + sg * 16u, kv_stride);
+                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
             pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
             pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
             pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
@@ -384,7 +400,7 @@ $MAIN {
           }
           {
             let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + 136u + sg * 16u, kv_stride);
+                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
             pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
             pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
             pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
@@ -403,7 +419,7 @@ $MAIN {
               &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
           if (k_start + k + 8u <= total_length) {
             let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + 128u + sg * 16u, kv_stride);
+                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
             pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
             pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
             pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
@@ -413,7 +429,7 @@ $MAIN {
             for (var i = lane; i < 64u; i += 32u) {
               var value = matrix_element_t(0);
               if (k_start + k + i / 8u < total_length) {
-                value = value_cache[cache_base + (k + i / 8u) * kv_stride + 128u + sg * 16u + i % 8u];
+                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_0 + i % 8u];
               }
               tail_values[sg * 64u + i] = value;
             }
@@ -427,7 +443,7 @@ $MAIN {
           }
           if (k_start + k + 8u <= total_length) {
             let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + 136u + sg * 16u, kv_stride);
+                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
             pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
             pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
             pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
@@ -437,7 +453,7 @@ $MAIN {
             for (var i = lane; i < 64u; i += 32u) {
               var value = matrix_element_t(0);
               if (k_start + k + i / 8u < total_length) {
-                value = value_cache[cache_base + (k + i / 8u) * kv_stride + 136u + sg * 16u + i % 8u];
+                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_1 + i % 8u];
               }
               tail_values[sg * 64u + i] = value;
             }
@@ -488,8 +504,12 @@ $MAIN {
   }
   if (0u < head_size) {
     let row = 0u + lane / 2u;
+    let d = 0u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 128
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
     if (q_start + row >= q_tile_start) {
-      let d = 0u + sg * 16u + (lane % 2u) * 8u;
+#endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
       let value = output_value_t(output_0_0 / row_sum[row]);
       output.setByOffset(offset, value);
@@ -497,8 +517,12 @@ $MAIN {
   }
   if (0u < head_size) {
     let row = 0u + lane / 2u;
+    let d = 4u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 128
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
     if (q_start + row >= q_tile_start) {
-      let d = 4u + sg * 16u + (lane % 2u) * 8u;
+#endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
       let value = output_value_t(output_0_1 / row_sum[row]);
       output.setByOffset(offset, value);
@@ -506,8 +530,12 @@ $MAIN {
   }
   if (0u < head_size) {
     let row = 16u + lane / 2u;
+    let d = 0u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 128
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
     if (q_start + row >= q_tile_start) {
-      let d = 0u + sg * 16u + (lane % 2u) * 8u;
+#endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
       let value = output_value_t(output_1_0 / row_sum[row]);
       output.setByOffset(offset, value);
@@ -515,8 +543,12 @@ $MAIN {
   }
   if (0u < head_size) {
     let row = 16u + lane / 2u;
+    let d = 4u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 128
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
     if (q_start + row >= q_tile_start) {
-      let d = 4u + sg * 16u + (lane % 2u) * 8u;
+#endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
       let value = output_value_t(output_1_1 / row_sum[row]);
       output.setByOffset(offset, value);
@@ -524,8 +556,12 @@ $MAIN {
   }
   if (128u < head_size) {
     let row = 0u + lane / 2u;
+    let d = 128u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 256
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
     if (q_start + row >= q_tile_start) {
-      let d = 128u + sg * 16u + (lane % 2u) * 8u;
+#endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
       let value = output_value_t(output_0_2 / row_sum[row]);
       output.setByOffset(offset, value);
@@ -533,8 +569,12 @@ $MAIN {
   }
   if (128u < head_size) {
     let row = 0u + lane / 2u;
+    let d = 132u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 256
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
     if (q_start + row >= q_tile_start) {
-      let d = 132u + sg * 16u + (lane % 2u) * 8u;
+#endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
       let value = output_value_t(output_0_3 / row_sum[row]);
       output.setByOffset(offset, value);
@@ -542,8 +582,12 @@ $MAIN {
   }
   if (128u < head_size) {
     let row = 16u + lane / 2u;
+    let d = 128u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 256
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
     if (q_start + row >= q_tile_start) {
-      let d = 128u + sg * 16u + (lane % 2u) * 8u;
+#endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
       let value = output_value_t(output_1_2 / row_sum[row]);
       output.setByOffset(offset, value);
@@ -551,8 +595,12 @@ $MAIN {
   }
   if (128u < head_size) {
     let row = 16u + lane / 2u;
+    let d = 132u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 256
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
     if (q_start + row >= q_tile_start) {
-      let d = 132u + sg * 16u + (lane % 2u) * 8u;
+#endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
       let value = output_value_t(output_1_3 / row_sum[row]);
       output.setByOffset(offset, value);
