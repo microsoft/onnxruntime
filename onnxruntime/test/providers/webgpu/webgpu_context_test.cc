@@ -44,6 +44,7 @@
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/asserts.h"
 #include "test/util/include/default_providers.h"
+#include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/temp_dir.h"
 
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
@@ -1194,11 +1195,22 @@ TEST(WebGpuContextTest, SuccessfulPipelineBuildReleasesCallbackOwnership) {
 #endif
 }
 
+#if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN)
+template <typename TestBody>
+void RunWithBlockingWaitFailureContext(TestBody test_body) {
+  // TimedWaitAny rejection requires a blocking wait, even when polling is enabled globally.
+  RunWithFreshDefaultContext([&]() {
+    ScopedEnvironmentVariables blocking_wait{{{"ORT_WEBGPU_BUSY_WAIT", "0"}}};
+    RunWithExternalCompletionContext(test_body, false);
+  });
+}
+#endif
+
 TEST(WebGpuContextTest, FailedPipelineWaitRetainsCallbackUntilDelivery) {
 #if defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
   GTEST_SKIP() << "Dawn native device creation is unavailable.";
 #else
-  RunWithExternalCompletionContext([](auto& context, auto& ep, const auto&, auto&) {
+  RunWithBlockingWaitFailureContext([](auto& context, auto& ep, const auto&, auto&) {
     // Invalid WGSL makes the pipeline event ready synchronously, but WaitAnyOnly defers delivery.
     context.PushErrorScope();
     webgpu::DispatchCommandInfo dispatch;
@@ -1234,8 +1246,7 @@ TEST(WebGpuContextTest, FailedPipelineWaitRetainsCallbackUntilDelivery) {
         });
     ASSERT_EQ(context.Instance().WaitAny(scope_future, 0), wgpu::WaitStatus::Success);
     EXPECT_EQ(*scope_error, wgpu::ErrorType::Validation);
-  },
-                                   false);
+  });
 #endif
 }
 
@@ -1243,37 +1254,40 @@ TEST(WebGpuContextTest, FailedPipelineWaitRetainsCallbackAfterContextDestruction
 #if defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
   GTEST_SKIP() << "Dawn native device creation is unavailable.";
 #else
-  wgpu::Instance callback_instance;
-  wgpu::Future future{};
-  std::weak_ptr<webgpu::PipelineCallbackContext> weak_context;
-  RunWithExternalCompletionContext([&](auto& context, auto& ep, const auto&, auto&) {
-    context.PushErrorScope();
-    webgpu::DispatchCommandInfo dispatch;
-    dispatch.program_key = "post-context-pipeline-callback";
-    auto& build = dispatch.pending_build.emplace();
-    ASSERT_STATUS_OK(StartPipelineCallbackTestBuild(context, build, true));
-    callback_instance = context.Instance();
-    future = build.future;
-    weak_context = build.callback_context;
-    auto& recording = ep.Recording();
-    recording.deferred_dispatches.push_back(std::move(dispatch));
+  RunWithFreshDefaultContext([]() {
+    ScopedEnvironmentVariables blocking_wait{{{"ORT_WEBGPU_BUSY_WAIT", "0"}}};
+    wgpu::Instance callback_instance;
+    wgpu::Future future{};
+    std::weak_ptr<webgpu::PipelineCallbackContext> weak_context;
+    RunWithExternalCompletionContext([&](auto& context, auto& ep, const auto&, auto&) {
+      context.PushErrorScope();
+      webgpu::DispatchCommandInfo dispatch;
+      dispatch.program_key = "post-context-pipeline-callback";
+      auto& build = dispatch.pending_build.emplace();
+      ASSERT_STATUS_OK(StartPipelineCallbackTestBuild(context, build, true));
+      callback_instance = context.Instance();
+      future = build.future;
+      weak_context = build.callback_context;
+      auto& recording = ep.Recording();
+      recording.deferred_dispatches.push_back(std::move(dispatch));
 
-    ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(context.Flush(ep.BufferManager(), recording),
-                                        "Failed to wait for the operation");
-    EXPECT_TRUE(recording.deferred_dispatches.empty());
-    EXPECT_EQ(weak_context.use_count(), 1);
-    // Leave the callback undelivered until after the ORT context and manager are destroyed.
-  },
-                                   false);
-  EXPECT_THROW(webgpu::WebGpuContextFactory::GetContext(1), OnnxRuntimeException);
-  ASSERT_EQ(weak_context.use_count(), 1);
-  auto callback_context = weak_context.lock();
-  ASSERT_NE(callback_context, nullptr);
-  EXPECT_TRUE(callback_context->status.IsOK());
-  ASSERT_EQ(callback_instance.WaitAny(future, 0), wgpu::WaitStatus::Success);
-  EXPECT_EQ(callback_context.use_count(), 1);
-  callback_context.reset();
-  EXPECT_TRUE(weak_context.expired());
+      ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(context.Flush(ep.BufferManager(), recording),
+                                          "Failed to wait for the operation");
+      EXPECT_TRUE(recording.deferred_dispatches.empty());
+      EXPECT_EQ(weak_context.use_count(), 1);
+      // Leave the callback undelivered until after the ORT context and manager are destroyed.
+    },
+                                     false);
+    EXPECT_THROW(webgpu::WebGpuContextFactory::GetContext(1), OnnxRuntimeException);
+    ASSERT_EQ(weak_context.use_count(), 1);
+    auto callback_context = weak_context.lock();
+    ASSERT_NE(callback_context, nullptr);
+    EXPECT_TRUE(callback_context->status.IsOK());
+    ASSERT_EQ(callback_instance.WaitAny(future, 0), wgpu::WaitStatus::Success);
+    EXPECT_EQ(callback_context.use_count(), 1);
+    callback_context.reset();
+    EXPECT_TRUE(weak_context.expired());
+  });
 #endif
 }
 
@@ -1328,7 +1342,7 @@ TEST(WebGpuContextTest, CheckedCompletionCleansScopesAfterWaitFailure) {
 #if defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
   GTEST_SKIP() << "Dawn native device creation is unavailable.";
 #else
-  RunWithExternalCompletionContext([](auto& context, auto& ep, const auto&, auto&) {
+  RunWithBlockingWaitFailureContext([](auto& context, auto& ep, const auto&, auto&) {
     const auto status = context.FlushAndWaitChecked(ep.BufferManager(), ep.Recording());
     EXPECT_FALSE(status.IsOK());
     EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("Failed to wait for the operation"));
@@ -1342,8 +1356,22 @@ TEST(WebGpuContextTest, CheckedCompletionCleansScopesAfterWaitFailure) {
     ASSERT_EQ(context.Instance().WaitAny(future, 0), wgpu::WaitStatus::Success);
     // No helper-owned scopes remain, even though its completion/scope waits failed.
     EXPECT_EQ(*pop_status, wgpu::PopErrorScopeStatus::Error);
-  },
-                                   false);
+  });
+#endif
+}
+
+TEST(WebGpuContextTest, CheckedCompletionPollingWithoutTimedWaitSupport) {
+#if !GTEST_HAS_DEATH_TEST || defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
+  GTEST_SKIP() << "Polling configuration requires an isolated native Dawn context.";
+#else
+  RunWithFreshDefaultContext([]() {
+    ScopedEnvironmentVariables polling{{{"ORT_WEBGPU_BUSY_WAIT", "1"}}};
+    RunWithExternalCompletionContext([](auto& context, auto& ep, const auto&, auto&) {
+      ASSERT_STATUS_OK(context.FlushAndWaitChecked(ep.BufferManager(), ep.Recording()));
+      ExpectQueueCompleted(context);
+    },
+                                     false);
+  });
 #endif
 }
 
