@@ -361,6 +361,51 @@ QuantizeARow_CompInt8_avx512(
     const __m256i one_16_epi16 = _mm256_set1_epi16(1);
     int8_t* blob = reinterpret_cast<int8_t*>(QuantA);
     float* scale_ptr = QuantAScale;
+
+    if (BlkLen == 32) {
+        size_t k = 0;
+        for (; k + 32 <= CountK; k += 32) {
+            const float* a_ptr = A + k;
+            const __m512 v0 = _mm512_loadu_ps(a_ptr);
+            const __m512 v1 = _mm512_loadu_ps(a_ptr + 16);
+
+            const __m512 maxAbs = _mm512_max_ps(
+                _mm512_andnot_ps(signBit, v0),
+                _mm512_andnot_ps(signBit, v1));
+
+            __m256 max8 =
+                _mm256_max_ps(_mm512_extractf32x8_ps(maxAbs, 1), _mm512_extractf32x8_ps(maxAbs, 0));
+            __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(max8, 1), _mm256_castps256_ps128(max8));
+            max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
+            max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
+            const float maxScalar = _mm_cvtss_f32(max4);
+
+            const float scale = maxScalar / 127.f;
+            *scale_ptr++ = scale;
+
+            const float inverse_scale = (maxScalar != 0.0f) ? 127.f / maxScalar : 0.0f;
+            const __m512 mul = _mm512_set1_ps(inverse_scale);
+
+            const __m512i i0 = _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v0, mul), _MM_ROUND_NEAREST));
+            const __m512i i1 = _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v1, mul), _MM_ROUND_NEAREST));
+
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob), _mm512_cvtepi32_epi8(i0));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob + 16), _mm512_cvtepi32_epi8(i1));
+
+            const __m512i sum_16_epi32 = _mm512_add_epi32(i0, i1);
+            const __m256i sum_8_epi32 = _mm256_add_epi32(
+                _mm512_castsi512_si256(sum_16_epi32),
+                _mm512_extracti64x4_epi64(sum_16_epi32, 1));
+            *AScaledBlkSum++ = scale * hsum_8_epi32(sum_8_epi32);
+            blob += 32;
+        }
+        if (k == CountK) {
+            return;
+        }
+        A += k;
+        CountK -= k;
+    }
+
     for (size_t k = 0; k < CountK; k += BlkLen) {
         const size_t step = std::min(BlkLen, CountK - k);
 
