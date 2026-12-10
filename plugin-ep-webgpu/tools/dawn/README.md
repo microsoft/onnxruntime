@@ -35,16 +35,15 @@ so the generated diff is easy to review.
    DEPS against the resolved commit, and detect a tag moving during download.
 2. Update `cmake/deps.txt` and the reviewed manifest's dependency revisions and
    Dawn roots. Parse DEPS and the fetcher's dependency list without executing
-   them. Preserve classifications, unrelated metadata and the independently
-   packaged DXC release registration.
+   them. Preserve classifications and unrelated metadata.
 3. Synchronize the Linux test Dockerfile's SwiftShader revision with Dawn DEPS.
    This is the explicit software Vulkan driver used by Linux package tests.
 4. Apply active patches in CMake order to temporary pristine source. Refresh
    stale locations/context when possible, then verify each refreshed patch
    produces the same source with zero fuzz or offsets before writing it.
 5. Apply the prepared file changes, verify the written contents, and run the
-   existing manifest checks automatically against this checkout: Dawn pin,
-   dependency roots, and the independently packaged DXC release metadata.
+   existing manifest checks automatically against this checkout: Dawn pin and
+   dependency roots.
 
 Unresolved patches, changed repository identities, and new fetched dependencies
 needing classification stop the update. Verified obsolete development-only
@@ -78,8 +77,8 @@ Git diff and use the applicable native, plugin, external-Dawn, browser, and
 package build/test workflows to establish runtime compatibility. Feature-specific
 GPU changes still need tests on the relevant hardware.
 
-It does not change runtime code, package DLL lists, build options, the separately
-redistributed DXC release, or the Agility SDK pin. The completed DXIL removal is
+It does not change runtime code, package DLL lists, build options, or the Agility
+SDK pin. The completed DXIL removal is
 outside this tool. The dormant Dawn vcpkg port is excluded; if its integration
 is re-enabled, the tool stops so its pin and patch stack can be reviewed.
 

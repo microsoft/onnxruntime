@@ -4,7 +4,8 @@
 // Device-side building blocks shared by the fused chunked engine
 // (gated_delta_net_impl.cu) and the split K1/K2 engine (gated_delta_net_split_impl.cu):
 // the m16n8k16 fragment loaders, the shared-memory GEMM they drive, the within-chunk
-// decay scan, and the exact (I + M)^-1 construction.
+// decay scan, and the exact (I + M)^-1 construction; and the eight-lane column dot product
+// of the staged decode engine and GatedDeltaNetMixer.
 
 #pragma once
 
@@ -75,6 +76,25 @@ __device__ __forceinline__ float EffectiveDecay(float raw, const float* a_log, c
 
 __device__ __forceinline__ float EffectiveBeta(float raw, BetaActivation act) {
   return act == BetaActivation::kSigmoid ? Sigmoid(raw) : raw;
+}
+
+// The decode engines that carry a 128-row state column with eight lanes (the staged decode kernel and
+// GatedDeltaNetMixer) share this arithmetic: lane j of the eight holds rows 32 i + 4 j + e (i, e in [0, 4)). Returns
+// the dot product of the column with the same rows of a key or query vector, complete in all eight lanes.
+__device__ __forceinline__ float ColumnDot8Lanes(const float4 (&column)[4], const float4 (&vec)[4]) {
+  float acc[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    acc[i] = column[i].x * vec[i].x;
+    acc[i] = fmaf(column[i].y, vec[i].y, acc[i]);
+    acc[i] = fmaf(column[i].z, vec[i].z, acc[i]);
+    acc[i] = fmaf(column[i].w, vec[i].w, acc[i]);
+  }
+  float sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+  sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+  sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+  sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+  return sum;
 }
 
 // Descriptor fields the kernels read at run time; everything else is a template parameter.

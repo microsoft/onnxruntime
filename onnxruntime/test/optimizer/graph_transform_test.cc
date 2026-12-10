@@ -10736,6 +10736,32 @@ TEST_F(GraphTransformationTests, GeluFusionTestSwitchOrderFormat2) {
   ASSERT_TRUE(op_to_count["com.microsoft.Gelu"] == 1);
 }
 
+// Pattern 3: same ops as pattern 2 (Add -> Mul -> Mul), but the two Muls appear in
+// reversed order — the first Mul after Add multiplies by 0.5, and the second multiplies
+// by root, instead of root-then-0.5. Multiplication commutes so this is the same Gelu
+// value, but GeluFusion's matcher is structural and needs an explicit branch for it.
+TEST_F(GraphTransformationTests, GeluFusionTestFormat3) {
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/gelu_format3_0.onnx";
+  std::shared_ptr<Model> p_model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, p_model, nullptr, *logger_));
+  Graph& graph = p_model->MainGraph();
+
+  onnxruntime::GraphTransformerManager graph_transformation_mgr{5};
+  const InlinedHashSet<std::string_view> no_limit_empty_ep_list = {};
+  ASSERT_STATUS_OK(graph_transformation_mgr.Register(std::make_unique<GeluFusion>(), TransformerLevel::Level1));
+  ASSERT_STATUS_OK(graph_transformation_mgr.Register(
+      std::make_unique<GeluFusion>(no_limit_empty_ep_list, TransformerLevel::Level2), TransformerLevel::Level2));
+  ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+  ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level2, *logger_));
+
+  std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
+  ASSERT_TRUE(op_to_count["Div"] == 0);
+  ASSERT_TRUE(op_to_count["Add"] == 0);
+  ASSERT_TRUE(op_to_count["Erf"] == 0);
+  ASSERT_TRUE(op_to_count["Mul"] == 0);
+  ASSERT_TRUE(op_to_count["com.microsoft.Gelu"] == 1);
+}
+
 TEST_F(GraphTransformationTests, GeluFusionTestFormat2) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/gelu_format2_1.onnx";
   std::shared_ptr<Model> p_model;

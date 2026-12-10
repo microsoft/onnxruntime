@@ -1720,38 +1720,164 @@ TEST(GatedDeltaNetTest, DirectPackedQkvBFloat16ExactParity) {
   TestDirectPackedQkvParity<BFloat16>();
 }
 
+// The staged decode kernel that serves packed QKV in the Qwen3.8 geometry sums the rows of a state column in another
+// order than the warp kernel, so it matches the unpacked path within rounding.
 template <typename T>
-void TestQwenS2PackedParity() {
+void TestDirectPackedQkvChunkedRaggedCaptureParity() {
   if (NeedSkipGatedDeltaNetTest()) return;
-  for (int tokens : {1, 2, 8}) {
-    Geometry geometry{tokens, 1, 16, 48, 128, 128};
+  // Ragged cu_seqlens spanning short (< chunk_size), 1-token, long capturing, and a long uncaptured request
+  // (>= 128 total tokens) so SelectPlan selects kChunked and exercises both packed chunked execution and the
+  // capturing recurrent tail.
+  const std::vector<int32_t> cu_seqlens = {0, 3, 21, 22, 91, 231};
+  const std::vector<int32_t> capture_count = {2, 4, 1, 3, 0};
+  const Geometry geometry{cu_seqlens.back(), static_cast<int>(cu_seqlens.size()) - 1, 2, 4, 128, 128};
+  Inputs inputs = MakeInputs(geometry, 313);
+  inputs.cu_seqlens = cu_seqlens;
+  inputs.capture_count = capture_count;
+  for (bool input_type_gates : {false, true}) {
     Options options;
+    options.chunk_size = 16;
+    options.state_update_capacity = 4;
     options.qk_l2_norm = 1;
     options.gate_activation = "softplus";
     options.beta_activation = "sigmoid";
-    options.gates_in_input_type = true;
-    Inputs inputs = MakeInputs(geometry, 151 + tokens);
+    options.gates_in_input_type = input_type_gates;
     std::vector<OrtValue> reference, packed;
-    RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, true, &reference);
-    RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, true, &packed,
+    RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, false, &reference);
+    RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, false, &packed,
                     false, false, nullptr, 0, true);
+    ASSERT_EQ(reference.size(), 3u);
     ASSERT_EQ(reference.size(), packed.size());
+    const int64_t decay_elems = static_cast<int64_t>(options.state_update_capacity) * geometry.hv;
+    const int64_t key_elems = static_cast<int64_t>(options.state_update_capacity) * geometry.hq * geometry.dk;
+    const int64_t su_width =
+        decay_elems + key_elems + static_cast<int64_t>(options.state_update_capacity) * geometry.hv * geometry.dv;
     for (size_t index = 0; index < reference.size(); ++index) {
       const auto& expected = reference[index].Get<Tensor>();
       const auto& actual = packed[index].Get<Tensor>();
       ASSERT_EQ(expected.Shape(), actual.Shape());
       ASSERT_EQ(expected.SizeInBytes(), actual.SizeInBytes());
-      EXPECT_EQ(std::memcmp(expected.DataRaw(), actual.DataRaw(), expected.SizeInBytes()), 0)
-          << "tokens=" << tokens << " output=" << index;
+      if (index == 2 && options.state_update_capacity > 0) {
+        const float* e = expected.Data<float>();
+        const float* a = actual.Data<float>();
+        for (int b = 0; b < geometry.batch; ++b) {
+          const int seq_len = cu_seqlens[static_cast<size_t>(b) + 1] - cu_seqlens[static_cast<size_t>(b)];
+          const int cnt = std::clamp(capture_count[static_cast<size_t>(b)], 0,
+                                     std::min(options.state_update_capacity, seq_len));
+          if (cnt <= 0) continue;
+          const int64_t row_base = static_cast<int64_t>(b) * su_width;
+          EXPECT_EQ(std::memcmp(e + row_base, a + row_base,
+                                static_cast<size_t>(cnt) * geometry.hv * sizeof(float)),
+                    0)
+              << "decay prefix mismatch batch=" << b << " input_type_gates=" << input_type_gates;
+          EXPECT_EQ(std::memcmp(e + row_base + decay_elems, a + row_base + decay_elems,
+                                static_cast<size_t>(cnt) * geometry.hq * geometry.dk * sizeof(float)),
+                    0)
+              << "key prefix mismatch batch=" << b << " input_type_gates=" << input_type_gates;
+          EXPECT_EQ(std::memcmp(e + row_base + decay_elems + key_elems, a + row_base + decay_elems + key_elems,
+                                static_cast<size_t>(cnt) * geometry.hv * geometry.dv * sizeof(float)),
+                    0)
+              << "delta prefix mismatch batch=" << b << " input_type_gates=" << input_type_gates;
+        }
+      } else {
+        EXPECT_EQ(std::memcmp(expected.DataRaw(), actual.DataRaw(), expected.SizeInBytes()), 0)
+            << "output_index=" << index << " input_type_gates=" << input_type_gates;
+      }
     }
   }
 }
 
-TEST(GatedDeltaNetTest, QwenS2PackedFloat16ExactParity) {
+TEST(GatedDeltaNetTest, DirectPackedQkvChunkedRaggedCaptureFloat16Parity) {
+  TestDirectPackedQkvChunkedRaggedCaptureParity<MLFloat16>();
+}
+
+TEST(GatedDeltaNetTest, DirectPackedQkvChunkedRaggedCaptureBFloat16Parity) {
+  TestDirectPackedQkvChunkedRaggedCaptureParity<BFloat16>();
+}
+
+template <typename T>
+void TestQwenS2PackedParity() {
+  if (NeedSkipGatedDeltaNetTest()) return;
+  constexpr float kOutputTolerance = std::is_same_v<T, BFloat16> ? 2e-2f : 4e-3f;
+  constexpr float kStateTolerance = 1e-5f;
+  for (int batch : {1, 2, 4}) {
+    for (int tokens : {1, 2, 8}) {
+      for (bool with_capture : {false, true}) {
+        Geometry geometry{batch * tokens, batch, 16, 48, 128, 128};
+        Options options;
+        options.qk_l2_norm = 1;
+        options.gate_activation = "softplus";
+        options.beta_activation = "sigmoid";
+        options.gates_in_input_type = true;
+        Inputs inputs = MakeInputs(geometry, 151 + batch * 31 + tokens + (with_capture ? 7 : 0));
+        if (with_capture) {
+          options.state_update_capacity = tokens;
+          inputs.capture_count.resize(static_cast<size_t>(batch));
+          for (int b = 0; b < batch; ++b) {
+            // Mix zero, partial, and full capture counts across batch slots.
+            inputs.capture_count[static_cast<size_t>(b)] = (b == 0) ? 0 : std::min(tokens, b + 1);
+          }
+        }
+        std::vector<OrtValue> reference, packed;
+        RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, true, &reference);
+        RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, true, &packed,
+                        false, false, nullptr, 0, true);
+        ASSERT_EQ(reference.size(), packed.size());
+        const int64_t decay_elems = static_cast<int64_t>(options.state_update_capacity) * geometry.hv;
+        const int64_t key_elems = static_cast<int64_t>(options.state_update_capacity) * geometry.hq * geometry.dk;
+        const int64_t su_width =
+            decay_elems + key_elems + static_cast<int64_t>(options.state_update_capacity) * geometry.hv * geometry.dv;
+        for (size_t index = 0; index < reference.size(); ++index) {
+          const auto& expected = reference[index].Get<Tensor>();
+          const auto& actual = packed[index].Get<Tensor>();
+          ASSERT_EQ(expected.Shape(), actual.Shape());
+          const int64_t count = expected.Shape().Size();
+          if (index == 2 && options.state_update_capacity > 0) {
+            const float* e = expected.Data<float>();
+            const float* a = actual.Data<float>();
+            for (int b = 0; b < batch; ++b) {
+              const int cnt = std::clamp(inputs.capture_count[static_cast<size_t>(b)], 0,
+                                         std::min(options.state_update_capacity, tokens));
+              auto check_range = [&](int64_t offset, int64_t elements) {
+                for (int64_t i = 0; i < elements; ++i) {
+                  const int64_t idx = static_cast<int64_t>(b) * su_width + offset + i;
+                  ASSERT_NEAR(a[idx], e[idx], kStateTolerance * (1.0f + std::abs(e[idx])))
+                      << "batch=" << batch << " tokens=" << tokens << " capture=" << with_capture
+                      << " slot=" << b << " element " << idx;
+                }
+              };
+              check_range(0, static_cast<int64_t>(cnt) * geometry.hv);
+              check_range(decay_elems, static_cast<int64_t>(cnt) * geometry.hq * geometry.dk);
+              check_range(decay_elems + key_elems, static_cast<int64_t>(cnt) * geometry.hv * geometry.dv);
+            }
+          } else if (expected.IsDataType<float>()) {
+            const float* e = expected.Data<float>();
+            const float* a = actual.Data<float>();
+            for (int64_t i = 0; i < count; ++i) {
+              ASSERT_NEAR(a[i], e[i], kStateTolerance * (1.0f + std::abs(e[i])))
+                  << "batch=" << batch << " tokens=" << tokens << " capture=" << with_capture
+                  << " output=" << index << " element " << i;
+            }
+          } else {
+            const T* e = expected.Data<T>();
+            const T* a = actual.Data<T>();
+            for (int64_t i = 0; i < count; ++i) {
+              ASSERT_NEAR(a[i].ToFloat(), e[i].ToFloat(), kOutputTolerance * (1.0f + std::abs(e[i].ToFloat())))
+                  << "batch=" << batch << " tokens=" << tokens << " capture=" << with_capture
+                  << " output=" << index << " element " << i;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(GatedDeltaNetTest, QwenS2PackedFloat16MatchesUnpacked) {
   TestQwenS2PackedParity<MLFloat16>();
 }
 
-TEST(GatedDeltaNetTest, QwenS2PackedBFloat16ExactParity) {
+TEST(GatedDeltaNetTest, QwenS2PackedBFloat16MatchesUnpacked) {
   TestQwenS2PackedParity<BFloat16>();
 }
 

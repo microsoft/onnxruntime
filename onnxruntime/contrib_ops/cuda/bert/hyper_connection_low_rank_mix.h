@@ -11,6 +11,8 @@ template <typename T>
 class HyperConnectionLowRankMix final : public onnxruntime::cuda::CudaKernel {
  public:
   explicit HyperConnectionLowRankMix(const OpKernelInfo& info);
+  Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
+                 bool& is_packed, PrePackedWeights* prepacked_weights) override;
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
@@ -21,6 +23,22 @@ class HyperConnectionLowRankMix final : public onnxruntime::cuda::CudaKernel {
   float gate_div_;
   float gate_mul_;
   bool weights_are_constant_{false};
+  bool down_weight_is_constant_{false};
+  bool up_weight_is_constant_{false};
+  // PrePack the down/up weights as hc8 (INT8 with an FP16 scale per 32 rows). Opt-in: it changes the results slightly.
+  bool enable_hc8_{false};
+
+  IAllocatorUniquePtr<uint8_t> down_hc8_buf_;
+  const int8_t* down_q8_ = nullptr;
+  const void* down_scale_f16_ = nullptr;
+  int64_t down_k_ = 0;
+  int64_t down_rank_ = 0;
+
+  IAllocatorUniquePtr<uint8_t> up_hc8_buf_;
+  const int8_t* up_q8_ = nullptr;
+  const void* up_scale_f16_ = nullptr;
+  int64_t up_rank_ = 0;
+  int64_t up_k_ = 0;
 };
 
 }  // namespace onnxruntime::contrib::cuda
