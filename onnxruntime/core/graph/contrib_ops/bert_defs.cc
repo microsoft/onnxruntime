@@ -778,6 +778,15 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; "
                 "10: invalid INT8 cache scale).",
                 "M", OpSchema::Optional)
+        .Output(4, "present_key_side",
+                "Updated key-cache side plane for dynamic per-token formats (k_cache_format k8v4 / nvfp4_g16), with "
+                "the shape and type of key_scale. May alias key_scale; otherwise key_scale is copied into it before "
+                "the new tokens' scales are written. Requires key_scale.",
+                "SK", OpSchema::Optional)
+        .Output(5, "present_value_side",
+                "Updated value-cache side plane for dynamic per-token formats, with the shape and type of "
+                "value_scale. May alias value_scale. Requires value_scale.",
+                "SV", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Constrain auxiliary, sink, output gate, and output tensors to one element type.")
         .TypeConstraint("TRotary", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
@@ -804,6 +813,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             ONNX_NAMESPACE::TensorShapeProto status_shape;
             status_shape.add_dim()->set_dim_value(1);
             updateOutputShape(ctx, 3, status_shape);
+          }
+          for (const auto& [side_out, side_in] : {std::pair<size_t, size_t>{4, 18}, {5, 19}}) {
+            if (ctx.getNumOutputs() > side_out && ctx.hasOutput(side_out) && ctx.hasInput(side_in)) {
+              ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, side_in, side_out);
+              if (hasInputShape(ctx, side_in)) {
+                ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, side_in, side_out);
+              }
+            }
           }
         }));
 

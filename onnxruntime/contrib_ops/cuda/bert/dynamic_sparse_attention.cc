@@ -60,6 +60,8 @@ using namespace onnxruntime::cuda;
           .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>())                                 \
           .MayInplace(3, 1)                                                                            \
           .MayInplace(4, 2)                                                                            \
+          .MayInplace(18, 4)                                                                           \
+          .MayInplace(19, 5)                                                                           \
           .InputMemoryType(OrtMemTypeCPUInput, 10),                                                    \
       DynamicSparseAttention<T>);
 
@@ -744,6 +746,15 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   Tensor* present_value_output = context->OutputCount() > 2 ? context->Output(2, present_value_shape) : nullptr;
   Tensor* validation_status_output =
       context->OutputCount() > 3 ? context->Output(3, TensorShape({1})) : nullptr;
+  Tensor* key_side_output =
+      context->OutputCount() > 4 ? context->Output(4, key_scale != nullptr ? key_scale->Shape() : TensorShape({0}))
+                                 : nullptr;
+  Tensor* value_side_output =
+      context->OutputCount() > 5 ? context->Output(5, value_scale != nullptr ? value_scale->Shape() : TensorShape({0}))
+                                 : nullptr;
+  ORT_RETURN_IF((key_side_output != nullptr && key_scale == nullptr) ||
+                    (value_side_output != nullptr && value_scale == nullptr),
+                "DynamicSparseAttention: present_key_side / present_value_side require key_scale / value_scale.");
   const size_t query_elements = SafeInt<size_t>(parameters.batch_size) *
                                 parameters.sequence_length * parameters.query_hidden_size;
   auto prepared_query = GetScratchBuffer<T>(query_elements, GetComputeStream(context));
@@ -825,6 +836,22 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   }
 
   cudaStream_t stream = Stream(context);
+  // Side-plane outputs carry the updated per-token scales forward. When ORT did not alias them with the inputs,
+  // start from the past planes; the append kernel then writes the new tokens' scales into the present planes.
+  auto prepare_side_output = [&](const Tensor* side_in, Tensor* side_out) -> Status {
+    if (side_out == nullptr || side_out->MutableDataRaw() == side_in->DataRaw() || side_in->SizeInBytes() == 0) {
+      return Status::OK();
+    }
+    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(side_out->MutableDataRaw(), side_in->DataRaw(), side_in->SizeInBytes(),
+                                         cudaMemcpyDeviceToDevice, stream));
+    return Status::OK();
+  };
+  ORT_RETURN_IF_ERROR(prepare_side_output(key_scale, key_side_output));
+  ORT_RETURN_IF_ERROR(prepare_side_output(value_scale, value_side_output));
+  if (dynamic_kv) {
+    if (key_side_output != nullptr) data.key_side = key_side_output->MutableDataRaw();
+    if (value_side_output != nullptr) data.value_side = value_side_output->MutableDataRaw();
+  }
   if (strict_validation_) {
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &capture_status));

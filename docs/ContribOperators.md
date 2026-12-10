@@ -1997,7 +1997,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. CUDA only.</dd>
 </dl>
 
-#### Outputs (1 - 4)
+#### Outputs (1 - 6)
 
 <dl>
 <dt><tt>output</tt> : T</dt>
@@ -2008,6 +2008,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Updated main value cache in BNSH layout.</dd>
 <dt><tt>validation_status</tt> (optional) : M</dt>
 <dd>Optional CUDA-only int32 status: 0 when valid, otherwise a validation code (1-8: selection, sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; 10: invalid INT8 cache scale).</dd>
+<dt><tt>present_key_side</tt> (optional) : SK</dt>
+<dd>Updated key-cache side plane for dynamic per-token formats (k_cache_format k8v4 / nvfp4_g16), with the shape and type of key_scale. May alias key_scale; otherwise key_scale is copied into it before the new tokens' scales are written. Requires key_scale.</dd>
+<dt><tt>present_value_side</tt> (optional) : SV</dt>
+<dd>Updated value-cache side plane for dynamic per-token formats, with the shape and type of value_scale. May alias value_scale. Requires value_scale.</dd>
 </dl>
 
 #### Type Constraints
