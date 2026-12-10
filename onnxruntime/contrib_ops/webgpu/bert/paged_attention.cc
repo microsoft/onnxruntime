@@ -824,7 +824,16 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                   static_cast<uint64_t>(max_seqlen_q) *
                                   static_cast<uint64_t>(parameters.hidden_size) * sizeof(MLFloat16);
   const bool has_local_window = local_window_size_ > 0;
-  const bool use_direct_paged_decode = max_seqlen_q < 32 && !has_local_window;
+  // A windowed call reads the paged cache directly only on FlashAttentionPagedDecodeMatrix. Every other
+  // windowed call gathers K/V. This must match the gate in ApplySplitReduce.
+  const bool windowed_matrix_decode =
+      has_local_window && max_seqlen_q < 32 && static_cast<int64_t>(max_seqlen_q) == parameters.token_count &&
+      head_sink == nullptr && !context.KvCacheQuantizationEnabled() &&
+      CanApplyPagedDecodeMatrixShape(context, query, key_cache_out, value_cache_out, parameters.batch_size,
+                                     parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
+                                     static_cast<int>(max_seqlen_q), static_cast<uint32_t>(parameters.block_size),
+                                     local_window_size_);
+  const bool use_direct_paged_decode = max_seqlen_q < 32 && (!has_local_window || windowed_matrix_decode);
   // Direct-paged prefill is only safe when the fused paged-prefill shader
   // will actually run for this (adapter, dtype, shape, block_size) tuple.
   // If the helper rejects, dense FA would interpret the paged cache as a
