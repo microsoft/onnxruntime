@@ -360,7 +360,8 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
             ["cur", "msg", "w_down", "w_gf", "out_norm"],
             ["out"],
             domain="com.microsoft",
-            eps=eps,
+            epsilon=eps,
+            output_norm_epsilon=eps,
         )
         model = helper.make_model(
             helper.make_graph([node], "inkling_loop_concurrent", inputs, outputs),
@@ -613,7 +614,8 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                                 node_ins,
                                 node_outs,
                                 domain="com.microsoft",
-                                eps=eps,
+                                epsilon=eps,
+                                output_norm_epsilon=eps,
                                 static_weights=static_w,
                             )
                             model = helper.make_model(
@@ -641,13 +643,15 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                             for qi, ot in enumerate(out_ts):
                                 if static_w:
                                     w = q_t[qi].view(1, num_srcs)
+                                    values = src_f
                                 else:
-                                    logits = []
-                                    for sf in src_f:
-                                        rstd = torch.rsqrt((sf * sf).mean(dim=-1, keepdim=True) + eps)
-                                        logits.append(((sf * rstd) @ q_t[qi]) / math.sqrt(float(hidden)))
+                                    # Dynamic mode attends over and mixes the RMS-normalized sources.
+                                    values = [
+                                        sf * torch.rsqrt((sf * sf).mean(dim=-1, keepdim=True) + eps) for sf in src_f
+                                    ]
+                                    logits = [(v @ q_t[qi]) / math.sqrt(float(hidden)) for v in values]
                                     w = torch.softmax(torch.stack(logits, dim=-1), dim=-1)
-                                mixed = sum(w[:, i : i + 1] * src_f[i] for i in range(num_srcs))
+                                mixed = sum(w[:, i : i + 1] * values[i] for i in range(num_srcs))
                                 if use_norm:
                                     rstd_o = torch.rsqrt((mixed * mixed).mean(dim=-1, keepdim=True) + eps)
                                     mixed = mixed * rstd_o * nw[qi].unsqueeze(0)

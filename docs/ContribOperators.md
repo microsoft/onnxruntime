@@ -254,7 +254,31 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 ### <a name="com.microsoft.AttentionResidual"></a><a name="com.microsoft.attentionresidual">**com.microsoft.AttentionResidual**</a>
 
-  Attention-weighted mixing of source activations, optionally followed by RMS normalization.
+  Mixes N source activations into one output per query row, as in attention residuals or depth-weighted averaging.
+  Every row of the leading dimensions (for example, every token) is mixed independently, and all sources share the
+  shape [..., D].
+  
+  When static_weights is 0, query row i attends over the sources with their RMS-normalized values as keys:
+  
+    x_hat[n] = x[n] / sqrt(mean(x[n]^2) + epsilon)
+    p[i, n] = softmax over n of scale * dot(query[i], x_hat[n])
+    y[i] = sum over n of p[i, n] * v[n]
+  
+  where v[n] is x_hat[n] when normalize_values is non-zero (the default) and x[n] otherwise, and a scale of 0 (the
+  default) means 1 / sqrt(D).
+  
+  When static_weights is non-zero, query holds fixed mixing weights that multiply the raw sources, and epsilon, scale
+  and normalize_values are unused:
+  
+    y[i] = sum over n of query[i, n] * x[n]
+  
+  When output_norm_weight is provided, each mixed activation is RMS-normalized and scaled:
+  
+    outputs[i] = y[i] / sqrt(mean(y[i]^2) + output_norm_epsilon) * w[i]
+  
+  where w[i] is row i of a (Q, D) output_norm_weight, or its only row when it has shape (D) or (1, D). Otherwise
+  outputs[i] = y[i]. Output i is computed from query row i, so there can be at most Q outputs; query rows without an
+  output are unused. The CUDA implementation supports bfloat16 activations, up to 64 sources and up to 16 outputs.
 
 #### Version
 
@@ -263,28 +287,34 @@ This version of the operator has been available since version 1 of the 'com.micr
 #### Attributes
 
 <dl>
-<dt><tt>eps</tt> : float</dt>
-<dd>RMSNorm epsilon.</dd>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Epsilon of the parameterless RMSNorm applied to each source when static_weights is 0. Default value is 1e-6.</dd>
+<dt><tt>normalize_values</tt> : int</dt>
+<dd>When static_weights is 0, whether the attention mixes the RMS-normalized sources (non-zero, the default) or the raw sources (0). The attention keys are always the RMS-normalized sources.</dd>
+<dt><tt>output_norm_epsilon</tt> : float</dt>
+<dd>Epsilon of the output RMSNorm applied when output_norm_weight is provided. Default value is 1e-6.</dd>
+<dt><tt>scale</tt> : float</dt>
+<dd>Scale of the attention logits when static_weights is 0. Default value is 0, which means 1 / sqrt(D).</dd>
 <dt><tt>static_weights</tt> : int</dt>
-<dd>If non-zero, query holds static mixing weights [Q, num_srcs].</dd>
+<dd>When non-zero, query holds fixed mixing weights with shape (Q, N) that multiply the raw sources. When 0 (the default), query holds query vectors with shape (Q, D) that attend over the sources.</dd>
 </dl>
 
 #### Inputs (3 - &#8734;)
 
 <dl>
 <dt><tt>query</tt> : TF</dt>
-<dd>Learned query weights [Q, D] or static alpha [Q, num_srcs].</dd>
-<dt><tt>norm_weight</tt> (optional) : TF</dt>
-<dd>Optional RMSNorm scale [Q, D] or [1, D].</dd>
+<dd>Query vectors with shape (Q, D), or fixed mixing weights with shape (Q, N) when static_weights is non-zero.</dd>
+<dt><tt>output_norm_weight</tt> (optional) : TF</dt>
+<dd>Optional gain of the output RMSNorm with shape (D), (1, D) or (Q, D).</dd>
 <dt><tt>sources</tt> (variadic) : T</dt>
-<dd>Source activations [..., D].</dd>
+<dd>N >= 1 source activations that all have the same shape [..., D].</dd>
 </dl>
 
 #### Outputs (1 - &#8734;)
 
 <dl>
 <dt><tt>outputs</tt> (variadic) : T</dt>
-<dd>Mixed activations [..., D].</dd>
+<dd>Mixed activations with the shape of the sources. Output i uses query row i.</dd>
 </dl>
 
 #### Type Constraints
@@ -2911,7 +2941,20 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 ### <a name="com.microsoft.GatedLowRankUpdate"></a><a name="com.microsoft.gatedlowrankupdate">**com.microsoft.GatedLowRankUpdate**</a>
 
-  Low-rank gated update of a current activation using a message, followed by RMS normalization.
+  Blends a message into the current activation through low-rank gates, as in the cross-pass message gates of looped
+  transformers. Every row of the leading dimensions is processed independently, and cur and msg share the shape
+  [..., D]:
+  
+    g = concat(rms(cur), rms(msg)) @ w_down, where rms(x) = x / sqrt(mean(x^2) + epsilon)
+    [gain, forget] = g @ w_gain_forget, where gain is columns [0, D) and forget is columns [D, 2 * D)
+    y = (1 - tanh(forget)) * cur + tanh(gain) * msg
+  
+  When output_norm_weight is provided, y is RMS-normalized and scaled, which fuses the normalization that commonly
+  follows the update:
+  
+    out = y / sqrt(mean(y^2) + output_norm_epsilon) * output_norm_weight
+  
+  Otherwise out = y. The CUDA implementation supports bfloat16 activations and weights.
 
 #### Version
 
@@ -2920,39 +2963,41 @@ This version of the operator has been available since version 1 of the 'com.micr
 #### Attributes
 
 <dl>
-<dt><tt>eps</tt> : float</dt>
-<dd>RMSNorm epsilon.</dd>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Epsilon of the parameterless RMSNorm applied to cur and msg to form the gate input. Default value is 1e-6.</dd>
+<dt><tt>output_norm_epsilon</tt> : float</dt>
+<dd>Epsilon of the output RMSNorm applied when output_norm_weight is provided. Default value is 1e-6.</dd>
 </dl>
 
-#### Inputs
+#### Inputs (4 - 5)
 
 <dl>
 <dt><tt>cur</tt> : T</dt>
-<dd>Current hidden states [..., D].</dd>
+<dd>Current activation with shape [..., D].</dd>
 <dt><tt>msg</tt> : T</dt>
-<dd>Cross-pass message [..., D].</dd>
+<dd>Message to blend in, with the same shape as cur.</dd>
 <dt><tt>w_down</tt> : T</dt>
-<dd>Down projection [2*D, rank].</dd>
+<dd>Down projection with shape (2 * D, rank). Rows [0, D) multiply rms(cur) and rows [D, 2 * D) multiply rms(msg).</dd>
 <dt><tt>w_gain_forget</tt> : T</dt>
-<dd>Merged gain+forget projection [rank, 2*D].</dd>
-<dt><tt>out_norm_weight</tt> : TF</dt>
-<dd>Output RMSNorm weight [D].</dd>
+<dd>Up projection with shape (rank, 2 * D). Columns [0, D) produce the message gain and columns [D, 2 * D) produce the forget gate.</dd>
+<dt><tt>output_norm_weight</tt> (optional) : TF</dt>
+<dd>Optional gain of the output RMSNorm with shape (D).</dd>
 </dl>
 
 #### Outputs
 
 <dl>
 <dt><tt>out</tt> : T</dt>
-<dd>Controlled and normalized output [..., D].</dd>
+<dd>Updated activation with the shape of cur.</dd>
 </dl>
 
 #### Type Constraints
 
 <dl>
 <dt><tt>T</tt> : tensor(bfloat16)</dt>
-<dd>Activation type.</dd>
+<dd>Activation and weight type.</dd>
 <dt><tt>TF</tt> : tensor(float)</dt>
-<dd>Float norm weight.</dd>
+<dd>Output RMSNorm gain type.</dd>
 </dl>
 
 

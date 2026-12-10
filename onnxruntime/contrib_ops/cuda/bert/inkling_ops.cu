@@ -54,9 +54,12 @@ __device__ __forceinline__ void StoreU4Dev(__nv_bfloat16* ptr, const uint4& v) {
 // ============================================================================
 
 struct AttentionResidualPtrs {
-  const __nv_bfloat16* s[5];
-  __nv_bfloat16* o[4];
+  const __nv_bfloat16* s[kAttentionResidualMaxSources];
+  __nv_bfloat16* o[kAttentionResidualMaxOutputs];
 };
+
+// The D == 2304 kernel keeps every source row in registers, so it handles only a few sources.
+constexpr int kAttentionResidual2304MaxSources = 5;
 
 __global__ __launch_bounds__(288) void AttentionResidual2304Kernel(
     const float* __restrict__ query,
@@ -65,29 +68,32 @@ __global__ __launch_bounds__(288) void AttentionResidual2304Kernel(
     bool static_weights,
     AttentionResidualPtrs ptrs,
     int num_srcs,
-    float eps) {
+    float eps,
+    float out_eps,
+    float scale,
+    bool normalize_values) {
   constexpr int D = 2304;
   constexpr int kWarps = 9;  // 288 * 8 == 2304 (1 uint4 = 8 BF16 elements per thread!)
+  constexpr int kMaxSrcs = kAttentionResidual2304MaxSources;
   const int tok = static_cast<int>(blockIdx.x);
   const int q_idx = static_cast<int>(blockIdx.y);
-  if (ptrs.o[q_idx] == nullptr) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int col8 = tid << 3;
 
-  __shared__ float s_warp_sq[5][kWarps];
-  __shared__ float s_warp_dot[5][kWarps];
-  __shared__ float s_weights[5];
+  __shared__ float s_warp_sq[kMaxSrcs][kWarps];
+  __shared__ float s_warp_dot[kMaxSrcs][kWarps];
+  __shared__ float s_weights[kMaxSrcs];
   __shared__ float s_out_inv_rms;
 
-  uint4 x_u4[5];
+  uint4 x_u4[kMaxSrcs];
   if (static_weights) {
     if (tid < num_srcs) {
       s_weights[tid] = __ldg(query + static_cast<int64_t>(q_idx) * num_srcs + tid);
     }
 #pragma unroll
-    for (int n = 0; n < 5; ++n) {
+    for (int n = 0; n < kMaxSrcs; ++n) {
       if (n < num_srcs) {
         const __nv_bfloat16* src_row = ptrs.s[n] + static_cast<int64_t>(tok) * D + col8;
         x_u4[n] = gguf_cuda::LoadU4Dev(src_row);
@@ -103,7 +109,7 @@ __global__ __launch_bounds__(288) void AttentionResidual2304Kernel(
     const float q_reg[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
 
 #pragma unroll
-    for (int n = 0; n < 5; ++n) {
+    for (int n = 0; n < kMaxSrcs; ++n) {
       if (n < num_srcs) {
         const __nv_bfloat16* src_row = ptrs.s[n] + static_cast<int64_t>(tok) * D + col8;
         const uint4 u4 = gguf_cuda::LoadU4Dev(src_row);
@@ -132,11 +138,12 @@ __global__ __launch_bounds__(288) void AttentionResidual2304Kernel(
     __syncthreads();
 
     if (tid == 0) {
-      float logits[5] = {};
-      float inv_rms_arr[5] = {};
+      const float logit_scale = scale != 0.0f ? scale : rsqrtf(static_cast<float>(D));
+      float logits[kMaxSrcs] = {};
+      float inv_rms_arr[kMaxSrcs] = {};
       float max_l = -INFINITY;
 #pragma unroll
-      for (int n = 0; n < 5; ++n) {
+      for (int n = 0; n < kMaxSrcs; ++n) {
         if (n < num_srcs) {
           float tot_sq = 0.0f;
           float tot_dot = 0.0f;
@@ -147,14 +154,14 @@ __global__ __launch_bounds__(288) void AttentionResidual2304Kernel(
           }
           const float rstd = rsqrtf(tot_sq * (1.0f / static_cast<float>(D)) + eps);
           inv_rms_arr[n] = rstd;
-          logits[n] = (tot_dot * rstd) * rsqrtf(static_cast<float>(D));
+          logits[n] = (tot_dot * rstd) * logit_scale;
           max_l = fmaxf(max_l, logits[n]);
         }
       }
       float sum_p = 0.0f;
-      float probs[5] = {};
+      float probs[kMaxSrcs] = {};
 #pragma unroll
-      for (int n = 0; n < 5; ++n) {
+      for (int n = 0; n < kMaxSrcs; ++n) {
         if (n < num_srcs) {
           probs[n] = expf(logits[n] - max_l);
           sum_p += probs[n];
@@ -162,9 +169,10 @@ __global__ __launch_bounds__(288) void AttentionResidual2304Kernel(
       }
       const float inv_sum = 1.0f / sum_p;
 #pragma unroll
-      for (int n = 0; n < 5; ++n) {
+      for (int n = 0; n < kMaxSrcs; ++n) {
         if (n < num_srcs) {
-          s_weights[n] = (probs[n] * inv_sum) * inv_rms_arr[n];
+          // The weights multiply the raw sources, so folding in rstd mixes the normalized sources.
+          s_weights[n] = normalize_values ? (probs[n] * inv_sum) * inv_rms_arr[n] : probs[n] * inv_sum;
         }
       }
     }
@@ -173,7 +181,7 @@ __global__ __launch_bounds__(288) void AttentionResidual2304Kernel(
 
   float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-  for (int n = 0; n < 5; ++n) {
+  for (int n = 0; n < kMaxSrcs; ++n) {
     if (n < num_srcs) {
       const float wn = s_weights[n];
       const uint32_t words[4] = {x_u4[n].x, x_u4[n].y, x_u4[n].z, x_u4[n].w};
@@ -201,7 +209,7 @@ __global__ __launch_bounds__(288) void AttentionResidual2304Kernel(
       float tot = 0.0f;
 #pragma unroll
       for (int w = 0; w < kWarps; ++w) tot += s_warp_sq[0][w];
-      s_out_inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(D)) + eps);
+      s_out_inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(D)) + out_eps);
     }
     __syncthreads();
     const float out_rstd = s_out_inv_rms;
@@ -238,17 +246,21 @@ __global__ __launch_bounds__(256) void AttentionResidualGenericKernel(
     AttentionResidualPtrs ptrs,
     int num_srcs,
     int hidden_size,
-    float eps) {
+    float eps,
+    float out_eps,
+    float scale,
+    bool normalize_values) {
   const int tok = static_cast<int>(blockIdx.x);
   const int q_idx = static_cast<int>(blockIdx.y);
-  if (ptrs.o[q_idx] == nullptr) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
   __shared__ float s_warp_sq[8];
   __shared__ float s_warp_dot[8];
-  __shared__ float s_weights[5];
+  __shared__ float s_weights[kAttentionResidualMaxSources];
+  __shared__ float s_logits[kAttentionResidualMaxSources];
+  __shared__ float s_inv_rms[kAttentionResidualMaxSources];
   __shared__ float s_out_inv_rms;
 
   if (static_weights) {
@@ -258,8 +270,6 @@ __global__ __launch_bounds__(256) void AttentionResidualGenericKernel(
     __syncthreads();
   } else {
     const float* q_row = query + static_cast<int64_t>(q_idx) * hidden_size;
-    float logits[5];
-    float inv_rms_arr[5];
 
     for (int n = 0; n < num_srcs; ++n) {
       const __nv_bfloat16* src_row = ptrs.s[n] + static_cast<int64_t>(tok) * hidden_size;
@@ -284,24 +294,24 @@ __global__ __launch_bounds__(256) void AttentionResidualGenericKernel(
           tot_dot += s_warp_dot[w];
         }
         const float rstd = rsqrtf(tot_sq / static_cast<float>(hidden_size) + eps);
-        inv_rms_arr[n] = rstd;
-        logits[n] = (tot_dot * rstd) * rsqrtf(static_cast<float>(hidden_size));
+        s_inv_rms[n] = rstd;
+        s_logits[n] = (tot_dot * rstd) * (scale != 0.0f ? scale : rsqrtf(static_cast<float>(hidden_size)));
       }
       __syncthreads();
     }
 
     if (tid == 0) {
-      float max_l = logits[0];
-      for (int n = 1; n < num_srcs; ++n) max_l = fmaxf(max_l, logits[n]);
+      float max_l = s_logits[0];
+      for (int n = 1; n < num_srcs; ++n) max_l = fmaxf(max_l, s_logits[n]);
       float sum_p = 0.0f;
-      float probs[5];
       for (int n = 0; n < num_srcs; ++n) {
-        probs[n] = expf(logits[n] - max_l);
-        sum_p += probs[n];
+        s_weights[n] = expf(s_logits[n] - max_l);
+        sum_p += s_weights[n];
       }
       const float inv_sum = 1.0f / sum_p;
       for (int n = 0; n < num_srcs; ++n) {
-        s_weights[n] = (probs[n] * inv_sum) * inv_rms_arr[n];
+        // The weights multiply the raw sources, so folding in rstd mixes the normalized sources.
+        s_weights[n] = normalize_values ? (s_weights[n] * inv_sum) * s_inv_rms[n] : s_weights[n] * inv_sum;
       }
     }
     __syncthreads();
@@ -328,7 +338,7 @@ __global__ __launch_bounds__(256) void AttentionResidualGenericKernel(
     if (tid == 0) {
       float tot = 0.0f;
       for (int w = 0; w < 8; ++w) tot += s_warp_sq[w];
-      s_out_inv_rms = rsqrtf(tot / static_cast<float>(hidden_size) + eps);
+      s_out_inv_rms = rsqrtf(tot / static_cast<float>(hidden_size) + out_eps);
     }
     __syncthreads();
     const float out_rstd = s_out_inv_rms;
@@ -529,6 +539,13 @@ __global__ __launch_bounds__(288, 2) void InklingLoopUpMixGateNormPrefillTcKerne
   }
   __syncthreads();
 
+  if (out_norm_w == nullptr) {
+    for (int m = 0; m < rem_toks; ++m) {
+      StoreU4Dev(out + static_cast<int64_t>(tok_base + m) * D + col8, *reinterpret_cast<const uint4*>(&s_out[m][col8]));
+    }
+    return;
+  }
+
   float nw[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
@@ -627,6 +644,12 @@ __global__ __launch_bounds__(288) void InklingLoopGateNorm2304Kernel(
     sq += m0 * m0 + m1 * m1;
   }
 
+  __nv_bfloat16* o_ptr = out + static_cast<int64_t>(tok) * D + col8;
+  if (out_norm_w == nullptr) {
+    StoreU4Dev(o_ptr, gguf_cuda::PackFloat8ToBf16x2(mixed));
+    return;
+  }
+
   sq = WarpReduceSum(sq);
   if (lane == 0) s_sq[warp] = sq;
   __syncthreads();
@@ -650,7 +673,6 @@ __global__ __launch_bounds__(288) void InklingLoopGateNorm2304Kernel(
   mixed[6] *= rstd * nw1.z;
   mixed[7] *= rstd * nw1.w;
 
-  __nv_bfloat16* o_ptr = out + static_cast<int64_t>(tok) * D + col8;
   const uint4 out_u4 = gguf_cuda::PackFloat8ToBf16x2(mixed);
   if ((reinterpret_cast<uintptr_t>(o_ptr) & 15u) == 0) {
     *reinterpret_cast<uint4*>(o_ptr) = out_u4;
@@ -694,6 +716,7 @@ __global__ __launch_bounds__(256) void InklingLoopGateNormKernel(
     o_row[c] = __float2bfloat16_rn(mixed);
     sq += mixed * mixed;
   }
+  if (out_norm_w == nullptr) return;
   sq = WarpReduceSum(sq);
   if (lane == 0) s_sq[warp] = sq;
   __syncthreads();
@@ -900,6 +923,8 @@ __global__ __launch_bounds__(256) void InklingLoopUpMixFusedNormDecodeKernel(
       if (t + 1 < num_tokens) __syncthreads();
     }
   }
+
+  if (out_norm_w == nullptr) return;
 
   // 4. Last-CTA fused RmsNormInplace (L2-coherent via __threadfence + __ldcg, self-resetting counter).
   __syncthreads();
@@ -1760,22 +1785,32 @@ Status LaunchAttentionResidualCuda(
     const void* const* srcs,
     int num_srcs,
     void* const* outs,
-    int num_queries,
+    int num_outputs,
     int num_tokens,
     int hidden_size,
-    float eps) {
+    float eps,
+    float output_norm_eps,
+    float scale,
+    bool normalize_values) {
+  if (num_srcs < 1 || num_srcs > kAttentionResidualMaxSources || num_outputs < 1 ||
+      num_outputs > kAttentionResidualMaxOutputs) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "AttentionResidual source or output count out of range");
+  }
   AttentionResidualPtrs ptrs{};
   for (int i = 0; i < num_srcs; ++i) ptrs.s[i] = static_cast<const __nv_bfloat16*>(srcs[i]);
-  for (int q = 0; q < num_queries; ++q) ptrs.o[q] = static_cast<__nv_bfloat16*>(outs[q]);
+  for (int q = 0; q < num_outputs; ++q) ptrs.o[q] = static_cast<__nv_bfloat16*>(outs[q]);
 
-  const dim3 grid(static_cast<unsigned int>(num_tokens), static_cast<unsigned int>(num_queries));
-  if (hidden_size == 2304 && (reinterpret_cast<uintptr_t>(query) & 15u) == 0 &&
+  const dim3 grid(static_cast<unsigned int>(num_tokens), static_cast<unsigned int>(num_outputs));
+  if (hidden_size == 2304 && num_srcs <= kAttentionResidual2304MaxSources &&
+      (reinterpret_cast<uintptr_t>(query) & 15u) == 0 &&
       (norm_weight == nullptr || (reinterpret_cast<uintptr_t>(norm_weight) & 15u) == 0)) {
     AttentionResidual2304Kernel<<<grid, 288, 0, stream>>>(
-        query, norm_weight, norm_broadcast, static_weights, ptrs, num_srcs, eps);
+        query, norm_weight, norm_broadcast, static_weights, ptrs, num_srcs, eps, output_norm_eps, scale,
+        normalize_values);
   } else {
     AttentionResidualGenericKernel<<<grid, 256, 0, stream>>>(
-        query, norm_weight, norm_broadcast, static_weights, ptrs, num_srcs, hidden_size, eps);
+        query, norm_weight, norm_broadcast, static_weights, ptrs, num_srcs, hidden_size, eps, output_norm_eps, scale,
+        normalize_values);
   }
   return CUDA_CALL(cudaGetLastError());
 }
@@ -1797,7 +1832,9 @@ Status LaunchGatedLowRankUpdateCuda(
     int hidden_size,
     int rank,
     float eps,
+    float output_norm_eps,
     bool weights_are_constant) {
+  const bool has_out_norm = out_norm_weight != nullptr;
   if (num_tokens <= 8 && hidden_size == 2304 && rank == 64 && d_done_counter != nullptr) {
     // scratch_gf has num_tokens * 4608 floats: [0 .. num_tokens*1152) holds 18-split partials,
     // [num_tokens*1152 .. num_tokens*1224) holds per-CTA sum-of-squares for fused RmsNormInplace.
@@ -1823,7 +1860,7 @@ Status LaunchGatedLowRankUpdateCuda(
           d_done_counter,
           static_cast<__nv_bfloat16*>(out),
           1,
-          eps);
+          output_norm_eps);
       return CUDA_CALL(cudaGetLastError());
     }
     static onnxruntime::cuda::CudaPerDeviceFlag sm90_pdl;
@@ -1881,10 +1918,12 @@ Status LaunchGatedLowRankUpdateCuda(
                  static_cast<__nv_bfloat16*>(out),
                  num_tokens);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
-      launch_pdl(InklingRmsNormInplace2304Kernel<true>, dim3(static_cast<unsigned int>(num_tokens)), 288u,
-                 static_cast<__nv_bfloat16*>(out),
-                 out_norm_weight,
-                 eps);
+      if (has_out_norm) {
+        launch_pdl(InklingRmsNormInplace2304Kernel<true>, dim3(static_cast<unsigned int>(num_tokens)), 288u,
+                   static_cast<__nv_bfloat16*>(out),
+                   out_norm_weight,
+                   output_norm_eps);
+      }
     } else {
       launch_pdl(InklingLoopDownKsplitMultiDecodeKernel<false>, dim3(8u, 18u), 256u,
                  static_cast<const __nv_bfloat16*>(scratch_gate_in),
@@ -1900,10 +1939,12 @@ Status LaunchGatedLowRankUpdateCuda(
                  static_cast<__nv_bfloat16*>(out),
                  num_tokens);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
-      launch_pdl(InklingRmsNormInplace2304Kernel<false>, dim3(static_cast<unsigned int>(num_tokens)), 288u,
-                 static_cast<__nv_bfloat16*>(out),
-                 out_norm_weight,
-                 eps);
+      if (has_out_norm) {
+        launch_pdl(InklingRmsNormInplace2304Kernel<false>, dim3(static_cast<unsigned int>(num_tokens)), 288u,
+                   static_cast<__nv_bfloat16*>(out),
+                   out_norm_weight,
+                   output_norm_eps);
+      }
     }
     return CUDA_CALL(cudaGetLastError());
   }
@@ -1940,11 +1981,13 @@ Status LaunchGatedLowRankUpdateCuda(
         static_cast<__nv_bfloat16*>(out));
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-    InklingRmsNormInplaceKernel<<<static_cast<unsigned int>(num_tokens), 256, 0, stream>>>(
-        static_cast<__nv_bfloat16*>(out),
-        out_norm_weight,
-        hidden_size,
-        eps);
+    if (has_out_norm) {
+      InklingRmsNormInplaceKernel<<<static_cast<unsigned int>(num_tokens), 256, 0, stream>>>(
+          static_cast<__nv_bfloat16*>(out),
+          out_norm_weight,
+          hidden_size,
+          output_norm_eps);
+    }
     return CUDA_CALL(cudaGetLastError());
   }
 
@@ -1998,7 +2041,7 @@ Status LaunchGatedLowRankUpdateCuda(
         out_norm_weight,
         static_cast<__nv_bfloat16*>(out),
         num_tokens,
-        eps);
+        output_norm_eps);
     return CUDA_CALL(cudaGetLastError());
   }
 
@@ -2021,7 +2064,7 @@ Status LaunchGatedLowRankUpdateCuda(
         scratch_gf,
         out_norm_weight,
         static_cast<__nv_bfloat16*>(out),
-        eps);
+        output_norm_eps);
   } else {
     InklingLoopGateNormKernel<<<static_cast<unsigned int>(num_tokens), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(cur),
@@ -2030,7 +2073,7 @@ Status LaunchGatedLowRankUpdateCuda(
         out_norm_weight,
         static_cast<__nv_bfloat16*>(out),
         hidden_size,
-        eps);
+        output_norm_eps);
   }
   return CUDA_CALL(cudaGetLastError());
 }

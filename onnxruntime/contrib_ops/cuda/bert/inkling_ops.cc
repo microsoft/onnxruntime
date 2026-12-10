@@ -6,6 +6,7 @@
 #include "contrib_ops/cuda/bert/inkling_ops.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -48,41 +49,53 @@ ONNX_OPERATOR_KERNEL_EX(
     PackedAttentionProjection);
 
 AttentionResidual::AttentionResidual(const OpKernelInfo& info) : CudaKernel(info) {
-  eps_ = info.GetAttrOrDefault<float>("eps", 1e-6f);
+  eps_ = info.GetAttrOrDefault<float>("epsilon", 1e-6f);
+  output_norm_eps_ = info.GetAttrOrDefault<float>("output_norm_epsilon", 1e-6f);
+  scale_ = info.GetAttrOrDefault<float>("scale", 0.0f);
+  normalize_values_ = info.GetAttrOrDefault<int64_t>("normalize_values", 1) != 0;
   static_weights_ = info.GetAttrOrDefault<int64_t>("static_weights", 0) != 0;
-  ORT_ENFORCE(std::isfinite(eps_) && eps_ > 0.0f, "AttentionResidual requires eps > 0");
+  ORT_ENFORCE(std::isfinite(eps_) && eps_ > 0.0f, "AttentionResidual requires a finite positive 'epsilon'");
+  ORT_ENFORCE(std::isfinite(output_norm_eps_) && output_norm_eps_ > 0.0f,
+              "AttentionResidual requires a finite positive 'output_norm_epsilon'");
+  ORT_ENFORCE(std::isfinite(scale_), "AttentionResidual requires a finite 'scale'");
 }
 
 Status AttentionResidual::ComputeInternal(OpKernelContext* context) const {
   const Tensor* query = context->Input<Tensor>(0);
   const Tensor* norm_weight = context->Input<Tensor>(1);
-  ORT_RETURN_IF_NOT(context->InputCount() >= 3 && context->InputCount() <= 7,
-                    "AttentionResidual requires 1..5 source inputs");
-  ORT_RETURN_IF_NOT(context->OutputCount() >= 1 && context->OutputCount() <= 4,
-                    "AttentionResidual requires 1..4 outputs");
+  const int num_srcs = context->InputCount() - 2;
+  const int num_outputs = context->OutputCount();
+  ORT_RETURN_IF_NOT(num_srcs >= 1 && num_outputs >= 1, "AttentionResidual requires at least one source and output");
+  if (num_srcs > kAttentionResidualMaxSources || num_outputs > kAttentionResidualMaxOutputs) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "AttentionResidual on CUDA supports up to ",
+                           kAttentionResidualMaxSources, " sources and ", kAttentionResidualMaxOutputs,
+                           " outputs, got ", num_srcs, " and ", num_outputs);
+  }
   ORT_RETURN_IF_NOT(query != nullptr && query->Shape().NumDimensions() == 2,
                     "AttentionResidual query must be 2D");
   const int64_t num_queries = query->Shape()[0];
-  ORT_RETURN_IF_NOT(num_queries >= 1 && num_queries <= 4, "AttentionResidual requires Q in 1..4");
+  if (num_outputs > num_queries) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "AttentionResidual has ", num_outputs,
+                           " outputs but query has only ", num_queries, " rows");
+  }
 
-  const void* srcs[5] = {};
-  int num_srcs = 0;
+  std::array<const void*, kAttentionResidualMaxSources> srcs{};
   TensorShape src_shape;
-  for (int i = 0; i < context->InputCount() - 2; ++i) {
+  for (int i = 0; i < num_srcs; ++i) {
     const Tensor* s = context->Input<Tensor>(2 + i);
     ORT_RETURN_IF_NOT(s != nullptr, "AttentionResidual source inputs must not be empty");
-    if (num_srcs == 0) {
+    if (i == 0) {
       src_shape = s->Shape();
-      ORT_RETURN_IF_NOT(src_shape.NumDimensions() >= 2, "AttentionResidual src0 rank must be >= 2");
+      ORT_RETURN_IF_NOT(src_shape.NumDimensions() >= 1, "AttentionResidual sources must have rank >= 1");
     } else {
       ORT_RETURN_IF_NOT(s->Shape() == src_shape, "AttentionResidual source shapes must match");
     }
-    srcs[num_srcs++] = s->DataRaw();
+    srcs[i] = s->DataRaw();
   }
-  ORT_RETURN_IF_NOT(num_srcs >= 1, "AttentionResidual requires at least src0");
 
   const int64_t hidden_size = src_shape[src_shape.NumDimensions() - 1];
-  ORT_RETURN_IF_NOT(hidden_size > 0 && hidden_size <= 8192, "AttentionResidual hidden_size out of range");
+  ORT_RETURN_IF_NOT(hidden_size > 0 && hidden_size <= std::numeric_limits<int>::max(),
+                    "AttentionResidual hidden_size out of range");
   if (static_weights_) {
     ORT_RETURN_IF_NOT(query->Shape()[1] == num_srcs,
                       "AttentionResidual static_weights requires query [Q, num_srcs]");
@@ -98,7 +111,7 @@ Status AttentionResidual::ComputeInternal(OpKernelContext* context) const {
                           (nw_shape.NumDimensions() == 2 &&
                            (nw_shape[0] == 1 || nw_shape[0] == num_queries) &&
                            nw_shape[1] == hidden_size),
-                      "AttentionResidual norm_weight shape mismatch");
+                      "AttentionResidual output_norm_weight must have shape (D), (1, D) or (Q, D)");
     norm_broadcast = (nw_shape.NumDimensions() == 1) || (nw_shape[0] == 1);
   }
 
@@ -106,12 +119,11 @@ Status AttentionResidual::ComputeInternal(OpKernelContext* context) const {
   ORT_RETURN_IF_NOT(num_tokens >= 0 && num_tokens <= std::numeric_limits<int>::max(),
                     "AttentionResidual token count out of range");
 
-  void* outs[4] = {};
-  for (int q = 0; q < context->OutputCount(); ++q) {
-    ORT_RETURN_IF(q >= num_queries, "AttentionResidual unexpected output at index ", q, " for Q=", num_queries);
+  std::array<void*, kAttentionResidualMaxOutputs> outs{};
+  for (int q = 0; q < num_outputs; ++q) {
     Tensor* out_q = context->Output(q, src_shape);
     ORT_RETURN_IF_NOT(out_q != nullptr, "AttentionResidual missing output at index ", q);
-    outs[q] = out_q != nullptr ? out_q->MutableDataRaw() : nullptr;
+    outs[q] = out_q->MutableDataRaw();
   }
   if (num_tokens == 0) return Status::OK();
 
@@ -121,23 +133,29 @@ Status AttentionResidual::ComputeInternal(OpKernelContext* context) const {
       norm_weight ? norm_weight->Data<float>() : nullptr,
       norm_broadcast,
       static_weights_,
-      srcs,
+      srcs.data(),
       num_srcs,
-      outs,
-      static_cast<int>(num_queries),
+      outs.data(),
+      num_outputs,
       static_cast<int>(num_tokens),
       static_cast<int>(hidden_size),
-      eps_);
+      eps_,
+      output_norm_eps_,
+      scale_,
+      normalize_values_);
 }
 
 GatedLowRankUpdate::GatedLowRankUpdate(const OpKernelInfo& info) : CudaKernel(info) {
-  eps_ = info.GetAttrOrDefault<float>("eps", 1e-6f);
-  ORT_ENFORCE(std::isfinite(eps_) && eps_ > 0.0f, "GatedLowRankUpdate requires eps > 0");
+  eps_ = info.GetAttrOrDefault<float>("epsilon", 1e-6f);
+  output_norm_eps_ = info.GetAttrOrDefault<float>("output_norm_epsilon", 1e-6f);
+  ORT_ENFORCE(std::isfinite(eps_) && eps_ > 0.0f, "GatedLowRankUpdate requires a finite positive 'epsilon'");
+  ORT_ENFORCE(std::isfinite(output_norm_eps_) && output_norm_eps_ > 0.0f,
+              "GatedLowRankUpdate requires a finite positive 'output_norm_epsilon'");
   const Tensor* c2 = nullptr;
   const Tensor* c3 = nullptr;
   const Tensor* c4 = nullptr;
-  weights_are_constant_ =
-      info.TryGetConstantInput(2, &c2) && info.TryGetConstantInput(3, &c3) && info.TryGetConstantInput(4, &c4);
+  weights_are_constant_ = info.TryGetConstantInput(2, &c2) && info.TryGetConstantInput(3, &c3);
+  norm_weight_is_constant_ = info.TryGetConstantInput(4, &c4);
 }
 
 Status GatedLowRankUpdate::ComputeInternal(OpKernelContext* context) const {
@@ -145,11 +163,10 @@ Status GatedLowRankUpdate::ComputeInternal(OpKernelContext* context) const {
   const Tensor* msg = context->Input<Tensor>(1);
   const Tensor* w_down = context->Input<Tensor>(2);
   const Tensor* w_gf = context->Input<Tensor>(3);
-  const Tensor* out_norm = context->Input<Tensor>(4);
-  ORT_RETURN_IF_NOT(cur && msg && w_down && w_gf && out_norm,
-                    "GatedLowRankUpdate requires all 5 inputs");
+  const Tensor* out_norm = context->InputCount() > 4 ? context->Input<Tensor>(4) : nullptr;
+  ORT_RETURN_IF_NOT(cur && msg && w_down && w_gf, "GatedLowRankUpdate requires cur, msg, w_down and w_gain_forget");
   const auto& c_shape = cur->Shape();
-  ORT_RETURN_IF_NOT(c_shape.NumDimensions() >= 2 && msg->Shape() == c_shape,
+  ORT_RETURN_IF_NOT(c_shape.NumDimensions() >= 1 && msg->Shape() == c_shape,
                     "GatedLowRankUpdate cur and msg shapes must match");
   const int64_t hidden = c_shape[c_shape.NumDimensions() - 1];
   const int64_t num_tokens = c_shape.SizeToDimension(c_shape.NumDimensions() - 1);
@@ -159,9 +176,10 @@ Status GatedLowRankUpdate::ComputeInternal(OpKernelContext* context) const {
   ORT_RETURN_IF_NOT(w_down->Shape().NumDimensions() == 2 && w_down->Shape()[0] == 2 * hidden,
                     "GatedLowRankUpdate w_down must be [2*D, rank]");
   const int64_t rank = w_down->Shape()[1];
-  ORT_RETURN_IF_NOT(rank > 0 && rank <= 1024 && w_gf->Shape() == TensorShape({rank, 2 * hidden}) &&
-                        out_norm->Shape() == TensorShape({hidden}),
-                    "GatedLowRankUpdate weight shape mismatch");
+  ORT_RETURN_IF_NOT(rank > 0 && w_gf->Shape() == TensorShape({rank, 2 * hidden}),
+                    "GatedLowRankUpdate w_gain_forget must be [rank, 2*D]");
+  ORT_RETURN_IF_NOT(out_norm == nullptr || out_norm->Shape() == TensorShape({hidden}),
+                    "GatedLowRankUpdate output_norm_weight must be [D]");
 
   Tensor* out = context->Output(0, c_shape);
   if (num_tokens == 0) return Status::OK();
@@ -173,6 +191,10 @@ Status GatedLowRankUpdate::ComputeInternal(OpKernelContext* context) const {
   uint8_t* sp = scratch.get();
   int32_t* d_done_counter = reinterpret_cast<int32_t*>(sp + b_gate_in + b_gate + b_gf);
 
+  const bool weights_are_constant =
+      weights_are_constant_ && w_down->Location().device.Type() == OrtDevice::GPU &&
+      w_gf->Location().device.Type() == OrtDevice::GPU &&
+      (out_norm == nullptr || (norm_weight_is_constant_ && out_norm->Location().device.Type() == OrtDevice::GPU));
   return LaunchGatedLowRankUpdateCuda(
       GetCublasHandle(context),
       Stream(context),
@@ -180,7 +202,7 @@ Status GatedLowRankUpdate::ComputeInternal(OpKernelContext* context) const {
       msg->DataRaw(),
       w_down->DataRaw(),
       w_gf->DataRaw(),
-      out_norm->Data<float>(),
+      out_norm ? out_norm->Data<float>() : nullptr,
       sp,
       sp + b_gate_in,
       reinterpret_cast<float*>(sp + b_gate_in + b_gate),
@@ -190,8 +212,8 @@ Status GatedLowRankUpdate::ComputeInternal(OpKernelContext* context) const {
       static_cast<int>(hidden),
       static_cast<int>(rank),
       eps_,
-      weights_are_constant_ && w_down->Location().device.Type() == OrtDevice::GPU &&
-          w_gf->Location().device.Type() == OrtDevice::GPU && out_norm->Location().device.Type() == OrtDevice::GPU);
+      output_norm_eps_,
+      weights_are_constant);
 }
 
 PackedAttentionProjection::PackedAttentionProjection(const OpKernelInfo& info) : CudaKernel(info) {

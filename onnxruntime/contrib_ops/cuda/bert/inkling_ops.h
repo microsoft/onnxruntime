@@ -14,6 +14,11 @@ namespace cuda {
 
 using namespace onnxruntime::cuda;
 
+// CUDA limits of AttentionResidual.
+constexpr int kAttentionResidualMaxSources = 64;
+constexpr int kAttentionResidualMaxOutputs = 16;
+
+// scale == 0 selects 1 / sqrt(hidden_size) for the attention logits.
 Status LaunchAttentionResidualCuda(
     cudaStream_t stream,
     const float* query,
@@ -23,11 +28,15 @@ Status LaunchAttentionResidualCuda(
     const void* const* srcs,
     int num_srcs,
     void* const* outs,
-    int num_queries,
+    int num_outputs,
     int num_tokens,
     int hidden_size,
-    float eps);
+    float eps,
+    float output_norm_eps,
+    float scale,
+    bool normalize_values);
 
+// out_norm_weight may be null, in which case the output is not normalized.
 Status LaunchGatedLowRankUpdateCuda(
     cublasHandle_t cublas,
     cudaStream_t stream,
@@ -45,6 +54,7 @@ Status LaunchGatedLowRankUpdateCuda(
     int hidden_size,
     int rank,
     float eps,
+    float output_norm_eps,
     bool weights_are_constant = false);
 
 struct PackedAttentionProjectionParams {
@@ -105,6 +115,9 @@ class AttentionResidual final : public CudaKernel {
 
  private:
   float eps_{1e-6f};
+  float output_norm_eps_{1e-6f};
+  float scale_{0.0f};
+  bool normalize_values_{true};
   bool static_weights_{false};
 };
 
@@ -115,7 +128,9 @@ class GatedLowRankUpdate final : public CudaKernel {
 
  private:
   float eps_{1e-6f};
+  float output_norm_eps_{1e-6f};
   bool weights_are_constant_{false};
+  bool norm_weight_is_constant_{false};
 };
 
 class PackedAttentionProjection final : public CudaKernel {
