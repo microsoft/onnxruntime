@@ -1,0 +1,289 @@
+# Reference packaging pipeline for the WebGPU plugin EP packaging tasks in plugin-ep-webgpu/tools/packaging.
+#
+# It shows how a packaging pipeline calls the tasks. It builds the binaries and packages them without signing them.
+# webgpu_plugin_packaging_test_reference.yml tests the packages when a run of this workflow completes. Release packages
+# are produced by a separate packaging pipeline that calls the same tasks and also signs the outputs between them (see
+# plugin-ep-webgpu/tools/packaging/README.md).
+
+name: WebGPU Plugin EP Packaging Reference
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_type:
+        description: Type of package version.
+        type: choice
+        options: [dev, release]
+        default: dev
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  PACKAGING_TASKS: plugin-ep-webgpu/tools/packaging/packaging_tasks.py
+  PLATFORMS: win-x64,win-arm64,linux-x64,macos-arm64
+
+jobs:
+  build_info:
+    name: Create build info
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Create build info
+        run: python "$PACKAGING_TASKS" create-build-info --version-type "${{ inputs.version_type }}" --output-dir "$RUNNER_TEMP/build_info"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu_plugin_build_info
+          path: ${{ runner.temp }}/build_info
+          if-no-files-found: error
+
+  build_windows:
+    name: Build ${{ matrix.platform }}
+    needs: build_info
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: win-x64, arch: x64, runner: ort-github-win-16-amd-scus-ss }
+          - { platform: win-arm64, arch: arm64, runner: ort-github-win-16-arm64-scus-ss }
+    runs-on: ["${{ matrix.runner }}"]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.arch }}
+
+      - name: Locate vcvarsall and Setup Env
+        uses: ./.github/actions/locate-vcvarsall-and-setup-env
+        with:
+          architecture: ${{ matrix.arch }}
+
+      - name: Setup VCPKG Cache
+        uses: ./.github/actions/setup-vcpkg-cache
+        with:
+          key: windows-${{ matrix.arch }}-webgpu-plugin-packaging
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+
+      - name: Use NuGet 6.x
+        uses: nuget/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2.0.2
+        with:
+          nuget-version: "6.x"
+
+      - name: Install Python modules
+        run: python -m pip install -r tools\ci_build\github\windows\python\requirements.txt
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu_plugin_build_info
+          path: ${{ runner.temp }}/build_info
+
+      - name: Build binaries
+        run: >-
+          python $env:PACKAGING_TASKS build-binaries
+          --build-info "${{ runner.temp }}/build_info/build_info.json"
+          --build-dir "${{ runner.temp }}/build"
+          --output-dir "${{ runner.temp }}/binaries"
+          -- --use_vcpkg_ms_internal_asset_cache
+
+      - name: Package wheel
+        run: python $env:PACKAGING_TASKS package-wheel --input-dir "${{ runner.temp }}/binaries" --output-dir "${{ runner.temp }}/wheel"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu_plugin_win_${{ matrix.arch }}
+          path: ${{ runner.temp }}/binaries
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu_plugin_python_win_${{ matrix.arch }}
+          path: ${{ runner.temp }}/wheel
+          if-no-files-found: error
+
+  build_linux:
+    name: Build linux-x64
+    needs: build_info
+    runs-on: [ort-github-linux-16-amd-wcus-ss]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+
+      - name: Build Docker image
+        id: docker_image
+        uses: ./.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ github.workspace }}/tools/ci_build/github/linux/docker/inference/shared/python/webgpu/Dockerfile
+          image-name: ghcr.io/microsoft/onnxruntime/onnxruntimewebgpuplugin
+          base-image-family: cpu_x64_almalinux8_gcc14
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup VCPKG Cache
+        uses: ./.github/actions/setup-vcpkg-cache
+        with:
+          key: linux-x64-webgpu-plugin-packaging
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu_plugin_build_info
+          path: ${{ runner.temp }}/build_info
+
+      - name: Build binaries and package wheel
+        env:
+          DOCKER_IMAGE: ${{ steps.docker_image.outputs.full-image-name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache"
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/onnxruntime_src" \
+            --volume "$RUNNER_TEMP:/work" \
+            --volume "$HOME/.cache:/home/onnxruntimedev/.cache" \
+            --workdir /onnxruntime_src \
+            "$DOCKER_IMAGE" \
+            /bin/bash -c "set -ex
+              python3 $PACKAGING_TASKS build-binaries --build-info /work/build_info/build_info.json \
+                --build-dir /work/build --output-dir /work/binaries -- --use_vcpkg_ms_internal_asset_cache
+              python3 $PACKAGING_TASKS package-wheel --input-dir /work/binaries --output-dir /work/wheel"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu_plugin_linux_x64
+          path: ${{ runner.temp }}/binaries
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu_plugin_python_linux_x64
+          path: ${{ runner.temp }}/wheel
+          if-no-files-found: error
+
+  build_macos:
+    name: Build macos-arm64
+    needs: build_info
+    runs-on: macos-15
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: ./.github/actions/setup-build-tools
+
+      - name: Setup VCPKG Cache
+        uses: ./.github/actions/setup-vcpkg-cache
+        with:
+          key: macos-arm64-webgpu-plugin-packaging
+
+      - name: Install Python modules
+        run: python -m pip install -r tools/ci_build/github/linux/docker/scripts/requirements.txt
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu_plugin_build_info
+          path: ${{ runner.temp }}/build_info
+
+      - name: Build binaries
+        run: >-
+          python "$PACKAGING_TASKS" build-binaries
+          --build-info "$RUNNER_TEMP/build_info/build_info.json"
+          --build-dir "$RUNNER_TEMP/build"
+          --output-dir "$RUNNER_TEMP/binaries"
+          -- --use_vcpkg_ms_internal_asset_cache
+
+      - name: Package wheel
+        run: python "$PACKAGING_TASKS" package-wheel --input-dir "$RUNNER_TEMP/binaries" --output-dir "$RUNNER_TEMP/wheel"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu_plugin_macos_arm64
+          path: ${{ runner.temp }}/binaries
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu_plugin_python_macos_arm64
+          path: ${{ runner.temp }}/wheel
+          if-no-files-found: error
+
+  package_nuget:
+    name: Package NuGet
+    needs: [build_windows, build_linux, build_macos]
+    runs-on: [ort-github-win-16-amd-scus-ss]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: ./.github/actions/setup-dotnet
+
+      # Downloads each platform's binaries to its own subdirectory. The tasks find them by their build_info.json.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: webgpu_plugin_*
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Build NuGet assembly
+        run: >-
+          python $env:PACKAGING_TASKS build-nuget-assembly
+          --input-dir "${{ runner.temp }}/artifacts"
+          --staging-dir "${{ runner.temp }}/nuget_staging"
+          --platforms $env:PLATFORMS
+
+      # A release pipeline signs Microsoft.ML.OnnxRuntime.EP.WebGpu.dll in the staging directory here.
+
+      - name: Package NuGet
+        run: python $env:PACKAGING_TASKS package-nuget --staging-dir "${{ runner.temp }}/nuget_staging" --output-dir "${{ runner.temp }}/nuget"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu_plugin_nuget
+          path: ${{ runner.temp }}/nuget
+          if-no-files-found: error
+
+  package_foundry_local_zips:
+    name: Package Foundry Local zips
+    needs: [build_windows, build_linux, build_macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: webgpu_plugin_*
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Package Foundry Local zips
+        run: >-
+          python "$PACKAGING_TASKS" package-foundry-local-zips
+          --input-dir "$RUNNER_TEMP/artifacts"
+          --output-dir "$RUNNER_TEMP/foundry_local_zips"
+          --platforms "$PLATFORMS"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: foundry-local-webgpu-plugin-ep-zips
+          path: ${{ runner.temp }}/foundry_local_zips
+          if-no-files-found: error

@@ -1,0 +1,201 @@
+# Reference test pipeline for the WebGPU plugin EP packaging tasks in plugin-ep-webgpu/tools/packaging.
+#
+# It tests the packages produced by a run of webgpu_plugin_packaging_reference.yml. It runs when a manually started
+# run of that workflow succeeds, and can be started manually for any of its runs, e.g. to rerun flaky tests without
+# rebuilding. The test scripts come from the commit that the packaging run built.
+
+name: WebGPU Plugin EP Packaging Test Reference
+
+on:
+  workflow_run:
+    workflows: ["WebGPU Plugin EP Packaging Reference"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      packaging_run_id:
+        description: ID of the WebGPU Plugin EP Packaging Reference run to test.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  packages: read
+
+env:
+  PACKAGING_TASKS: plugin-ep-webgpu/tools/packaging/packaging_tasks.py
+
+jobs:
+  resolve:
+    name: Resolve packaging run
+    # Only test successful packaging runs that were started manually, so that code from pull requests from forks
+    # doesn't run here with this workflow's permissions.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.resolve.outputs.run_id }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+    steps:
+      - name: Resolve packaging run
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_RUN_ID: ${{ inputs.packaging_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$WORKFLOW_RUN_ID" ]]; then
+            run_id="$WORKFLOW_RUN_ID"
+            head_sha="$WORKFLOW_RUN_HEAD_SHA"
+          else
+            if [[ ! "$INPUT_RUN_ID" =~ ^[0-9]+$ ]]; then
+              echo "::error::Invalid packaging run ID: '$INPUT_RUN_ID'."
+              exit 1
+            fi
+            run_id="$INPUT_RUN_ID"
+            head_sha="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)"
+          fi
+          echo "Testing packaging run $run_id at $head_sha"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+
+  test_wheel_windows:
+    name: Test wheel ${{ matrix.platform }}
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: win-x64, arch: x64, runner: ort-github-win-6-a10-scus-ss, allow_software_adapter: "0" }
+          # Use the WARP software adapter if this runner has no GPU.
+          - { platform: win-arm64, arch: arm64, runner: ort-github-win-16-arm64-scus-ss, allow_software_adapter: "1" }
+    runs-on: ["${{ matrix.runner }}"]
+    timeout-minutes: 60
+    env:
+      ORT_WEBGPU_TEST_REQUIRE_EP_DEVICE: "1"
+      ORT_WEBGPU_TEST_REQUIRE_AGILITY_SDK: "1"
+      ORT_WEBGPU_EP_ALLOW_SOFTWARE_ADAPTER: ${{ matrix.allow_software_adapter }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.arch }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu_plugin_python_win_${{ matrix.arch }}
+          path: ${{ runner.temp }}/wheel
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Test wheel
+        run: python $env:PACKAGING_TASKS test-wheel --input-dir "${{ runner.temp }}/wheel"
+
+  test_wheel_linux:
+    name: Test wheel linux-x64
+    needs: resolve
+    runs-on: [ort-github-linux-16-amd-wcus-ss]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+
+      - name: Build Docker image
+        id: docker_image
+        uses: ./.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ github.workspace }}/tools/ci_build/github/linux/docker/inference/shared/python/webgpu/Dockerfile
+          image-name: ghcr.io/microsoft/onnxruntime/onnxruntimewebgpuplugin
+          base-image-family: cpu_x64_almalinux8_gcc14
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu_plugin_python_linux_x64
+          path: ${{ runner.temp }}/wheel
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      # The image provides SwiftShader, a software Vulkan driver, so no GPU is needed. The device discovery doesn't
+      # report SwiftShader as GPU hardware, so ORT_WEBGPU_EP_ALLOW_SOFTWARE_ADAPTER allows the CPU device.
+      - name: Test wheel
+        env:
+          DOCKER_IMAGE: ${{ steps.docker_image.outputs.full-image-name }}
+        run: |
+          set -euo pipefail
+          swiftshader_icd=/opt/swiftshader/vk_swiftshader_icd.json
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/onnxruntime_src" \
+            --volume "$RUNNER_TEMP/wheel:/work/wheel" \
+            --workdir /onnxruntime_src \
+            --env "VK_ICD_FILENAMES=$swiftshader_icd" \
+            --env "VK_DRIVER_FILES=$swiftshader_icd" \
+            --env ORT_WEBGPU_EP_ALLOW_SOFTWARE_ADAPTER=1 \
+            --env ORT_WEBGPU_TEST_REQUIRE_EP_DEVICE=1 \
+            "$DOCKER_IMAGE" \
+            python3 "$PACKAGING_TASKS" test-wheel --input-dir /work/wheel
+
+  test_wheel_macos:
+    name: Test wheel macos-arm64
+    needs: resolve
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      ORT_WEBGPU_TEST_REQUIRE_EP_DEVICE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu_plugin_python_macos_arm64
+          path: ${{ runner.temp }}/wheel
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Test wheel
+        run: python "$PACKAGING_TASKS" test-wheel --input-dir "$RUNNER_TEMP/wheel"
+
+  test_nuget:
+    name: Test NuGet
+    needs: resolve
+    runs-on: [ort-github-win-6-a10-scus-ss]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: ./.github/actions/setup-dotnet
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu_plugin_nuget
+          path: ${{ runner.temp }}/nuget
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Test NuGet
+        run: python $env:PACKAGING_TASKS test-nuget --input-dir "${{ runner.temp }}/nuget"
