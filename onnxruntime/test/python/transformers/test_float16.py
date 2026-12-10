@@ -197,6 +197,39 @@ def _make_if_outer_scope_model():
     return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
 
 
+def _make_if_sparse_initializer_model():
+    """Create an If model whose branches read their own sparse initializer `s`, while a later node of the graph also
+    produces a value named `s`."""
+    sparse = helper.make_sparse_tensor(
+        helper.make_tensor("s", TensorProto.FLOAT, [2], [1.0, 2.0]),
+        helper.make_tensor("s_indices", TensorProto.INT64, [2], [0, 2]),
+        [4],
+    )
+
+    def branch(name):
+        graph = helper.make_graph(
+            [helper.make_node("Add", ["input", "s"], [f"{name}_output"])],
+            name,
+            [],
+            [helper.make_tensor_value_info(f"{name}_output", TensorProto.FLOAT, [4])],
+        )
+        graph.sparse_initializer.append(sparse)
+        return graph
+
+    nodes = [
+        helper.make_node("If", ["condition"], ["if_output"], then_branch=branch("then"), else_branch=branch("else")),
+        helper.make_node("Neg", ["if_output"], ["s"]),
+        helper.make_node("Identity", ["s"], ["output"]),
+    ]
+    graph_inputs = [
+        helper.make_tensor_value_info("condition", TensorProto.BOOL, []),
+        helper.make_tensor_value_info("input", TensorProto.FLOAT, [4]),
+    ]
+    graph_output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [4])
+    graph = helper.make_graph(nodes, "if_sparse_initializer_test", graph_inputs, [graph_output])
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
+
+
 class TestFloat16Conversion(unittest.TestCase):
     """Tests for convert_float_to_float16 correctness."""
 
@@ -393,6 +426,13 @@ class TestFloat16Conversion(unittest.TestCase):
         onnx.checker.check_model(converted)
         op_types = [node.op_type for node in converted.graph.node]
         self.assertLess(op_types.index("Cast"), op_types.index("If"))
+
+    def test_subgraph_sparse_initializer_is_local(self):
+        """A sparse initializer of a branch is local to it: a later graph value with the same name is not an input of the If."""
+        model = _make_if_sparse_initializer_model()
+        onnx.checker.check_model(model)
+        converted = convert_float_to_float16(model, keep_io_types=True)
+        onnx.checker.check_model(converted)
 
 
 class TestFloat16ModelPathConversion(unittest.TestCase):

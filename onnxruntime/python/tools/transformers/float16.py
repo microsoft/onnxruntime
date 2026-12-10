@@ -156,7 +156,9 @@ def _outer_scope_inputs(node: NodeProto):
     for attr in node.attribute:
         subgraphs = [attr.g] if attr.type == AttributeProto.GRAPH else list(attr.graphs)
         for g in subgraphs:
-            local = {i.name for i in g.input} | {t.name for t in g.initializer} | {o for n in g.node for o in n.output}
+            local = {i.name for i in g.input} | {t.name for t in g.initializer}
+            local.update(t.values.name for t in g.sparse_initializer)
+            local.update(o for n in g.node for o in n.output)
             for n in g.node:
                 names.update(i for i in itertools.chain(n.input, _outer_scope_inputs(n)) if i and i not in local)
     return names
