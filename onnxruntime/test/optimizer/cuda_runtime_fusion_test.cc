@@ -1278,8 +1278,7 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedDiscoveryIsReadOnlyAndAcceptanceOwnsInde
     const auto original_bias_name = fixture.bias->Name();
     fixture.Branch(true);
     const auto bias_name = fixture.bias->Name();
-    const auto bits_proto = fixture.graph.GetConstantInitializer(fixture.bias->Name(), false);
-    const auto bits = bits_proto->raw_data();
+    const auto bits = fixture.graph.GetConstantInitializer(fixture.bias->Name(), false)->raw_data();
     if (in_memory) fixture.OwnBias();
     ASSERT_STATUS_OK(fixture.graph.Resolve());
     ASSERT_EQ(fixture.graph.NumberOfNodes(), 10);
@@ -1319,7 +1318,7 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedDiscoveryIsReadOnlyAndAcceptanceOwnsInde
       std::vector<char> data_native;
       data_native.resize(flat_owned.Get<Tensor>().SizeInBytes());
 
-      size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(bits_proto->data_type()));
+      size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(fixture.type));
 
       auto src_span = gsl::make_span(reinterpret_cast<const unsigned char*>(flat_owned.Get<Tensor>().DataRaw()), data_native.size());
       auto dst_span = gsl::make_span(reinterpret_cast<unsigned char*>(data_native.data()), data_native.size());
@@ -1455,8 +1454,7 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedSharedBiasCopiesSurviveSourcePruningWith
   MobiusGraph fixture;
   fixture.Branch(true);
   fixture.Branch(true);
-  const auto bits_proto = fixture.graph.GetConstantInitializer(fixture.bias->Name(), false);
-  const auto bits = bits_proto->raw_data();
+  const auto bits = fixture.graph.GetConstantInitializer(fixture.bias->Name(), false)->raw_data();
   const auto bias_name = fixture.bias->Name();
   fixture.OwnBias();
   OrtValue source;
@@ -1508,7 +1506,7 @@ TEST_F(CUDARuntimeFusionHostTest, FoldedSharedBiasCopiesSurviveSourcePruningWith
       std::vector<char> data_native;
       data_native.resize(flat.Get<Tensor>().SizeInBytes());
 
-      size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(bits_proto->data_type()));
+      size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(fixture.type));
 
       auto src_span = gsl::make_span(reinterpret_cast<const unsigned char*>(flat.Get<Tensor>().DataRaw()), data_native.size());
       auto dst_span = gsl::make_span(reinterpret_cast<unsigned char*>(data_native.data()), data_native.size());
