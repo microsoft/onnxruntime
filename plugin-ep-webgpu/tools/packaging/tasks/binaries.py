@@ -1,0 +1,200 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+"""Native binaries task: build-binaries."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import struct
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from build_info import (
+    BUILD_INFO_FILENAME,
+    PLUGIN_EP_ROOT,
+    PackagingError,
+    get_host_platform,
+    platform_system,
+    read_build_info,
+    write_build_info,
+)
+from stage_dawn_agility_sdk import stage_dawn_agility_sdk
+
+from tasks._common import prepare_output_dir, resolve_nuget_config, run_command
+
+sys.path.insert(0, str(PLUGIN_EP_ROOT))
+from _packaging_utils import get_plugin_binaries
+
+MACOSX_DEPLOYMENT_TARGET = "14.0"
+NATIVE_LIBRARY_SUFFIXES = (".dll", ".so", ".dylib")
+AGILITY_SDK_DIR = "D3D12"
+WINDOWS_PLUGIN_PDB = Path("onnxruntime_providers_webgpu.pdb")
+
+
+def build_py_command(
+    platform_id: str,
+    config: str,
+    package_version: str,
+    build_dir: Path,
+    ort_source_dir: Path,
+    cmake_deps_mirror_dir: Path,
+    extra_build_py_args: Sequence[str] = (),
+) -> list[str]:
+    """Return the build.py command that builds the plugin EP binaries for a platform."""
+    command = [
+        sys.executable,
+        str(ort_source_dir / "tools" / "ci_build" / "build.py"),
+        "--build_dir",
+        str(build_dir),
+        "--config",
+        config,
+        "--update",
+        "--build",
+        "--parallel",
+        "--skip_submodule_sync",
+        "--use_vcpkg",
+        "--use_binskim_compliant_compile_flags",
+        "--use_webgpu",
+        "shared_lib",
+        "--wgsl_template",
+        "static",
+        "--disable_rtti",
+        "--enable_lto",
+        "--enable_onnx_tests",
+    ]
+    cmake_defines = [
+        "onnxruntime_BUILD_UNIT_TESTS=OFF",
+        f"onnxruntime_PLUGIN_EP_VERSION={package_version}",
+    ]
+
+    system = platform_system(platform_id)
+    if system == "Windows":
+        command += [
+            "--cmake_generator",
+            "Visual Studio 17 2022",
+            "--use_dawn_agility_sdk",
+            "--cmake_deps_mirror_dir",
+            str(cmake_deps_mirror_dir),
+        ]
+        cmake_defines += ["onnxruntime_ENABLE_DAWN_BACKEND_D3D12=1", "onnxruntime_ENABLE_DAWN_BACKEND_VULKAN=1"]
+    elif system == "Darwin":
+        cmake_defines.append("CMAKE_OSX_ARCHITECTURES=arm64")
+
+    command += ["--cmake_extra_defines", *cmake_defines]
+    command += extra_build_py_args
+    return command
+
+
+def build_output_dir(platform_id: str, build_dir: Path, config: str) -> Path:
+    # The Visual Studio generator adds a per-config subdirectory.
+    if platform_system(platform_id) == "Windows":
+        return build_dir / config / config
+    return build_dir / config
+
+
+def get_binary_arch(path: Path) -> str | None:
+    """Return the architecture ("x64" or "arm64") of a PE, ELF or thin Mach-O binary, or None if not recognized."""
+    with path.open("rb") as f:
+        header = f.read(64)
+        if header[:2] == b"MZ" and len(header) >= 64:
+            (pe_offset,) = struct.unpack_from("<I", header, 0x3C)
+            f.seek(pe_offset)
+            pe_header = f.read(6)
+            if pe_header[:4] != b"PE\0\0":
+                return None
+            (machine,) = struct.unpack_from("<H", pe_header, 4)
+            return {0x8664: "x64", 0xAA64: "arm64"}.get(machine)
+
+    if header[:4] == b"\x7fELF" and len(header) >= 20:
+        (machine,) = struct.unpack_from("<H" if header[5] == 1 else ">H", header, 18)
+        return {62: "x64", 183: "arm64"}.get(machine)
+
+    if header[:4] == b"\xcf\xfa\xed\xfe" and len(header) >= 8:
+        (cpu_type,) = struct.unpack_from("<I", header, 4)
+        return {0x01000007: "x64", 0x0100000C: "arm64"}.get(cpu_type)
+
+    return None
+
+
+def stage_binaries(platform_id: str, source_dir: Path, bin_dir: Path) -> None:
+    """Copy the files that ship from the build output to `bin_dir` and check their architecture."""
+    system = platform_system(platform_id)
+    required = list(get_plugin_binaries(system, include_agility_sdk_files=system == "Windows"))
+    if system == "Windows":
+        required.append(WINDOWS_PLUGIN_PDB)
+
+    missing = [str(path) for path in required if not (source_dir / path).is_file()]
+    if missing:
+        raise PackagingError(f"Expected build outputs not found in {source_dir}: {', '.join(missing)}")
+
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for relative_path in required:
+        destination = bin_dir / relative_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_dir / relative_path, destination)
+    if system == "Windows":
+        # Keep any other Agility SDK runtime files that the build placed next to the required DLLs.
+        shutil.copytree(source_dir / AGILITY_SDK_DIR, bin_dir / AGILITY_SDK_DIR, dirs_exist_ok=True)
+
+    expected_arch = platform_id.split("-", 1)[1]
+    for path in sorted(bin_dir.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in NATIVE_LIBRARY_SUFFIXES:
+            continue
+        arch = get_binary_arch(path)
+        if arch != expected_arch:
+            raise PackagingError(f"{path} has architecture {arch}, expected {expected_arch} for {platform_id}.")
+        print(f"Staged {path.relative_to(bin_dir).as_posix()} ({arch})")
+
+
+def build_binaries(
+    build_info_file: Path,
+    build_dir: Path,
+    output_dir: Path,
+    ort_source_dir: Path,
+    extra_build_py_args: Sequence[str],
+    nuget_config: Path | None = None,
+) -> None:
+    """Build the plugin EP for the host platform and collect the binaries that ship in `output_dir`.
+
+    `output_dir` gets bin/ with the binaries, build_info.json with the platform added, and a version/<version>
+    marker file.
+    """
+    platform_id = get_host_platform()
+    info = read_build_info(build_info_file).with_platform(platform_id)
+    prepare_output_dir(output_dir)
+    build_dir = build_dir.resolve()
+    ort_source_dir = ort_source_dir.resolve()
+
+    cmake_deps_mirror_dir = build_dir / "cmake-deps-mirror"
+    env = dict(os.environ)
+    system = platform_system(platform_id)
+    if system == "Windows":
+        nuget_config = resolve_nuget_config(ort_source_dir, nuget_config)
+        try:
+            stage_dawn_agility_sdk(ort_source_dir, cmake_deps_mirror_dir, nuget_config)
+        except (OSError, ValueError, subprocess.CalledProcessError) as e:
+            raise PackagingError(f"Failed to stage the Dawn Agility SDK: {e}") from e
+    elif system == "Darwin":
+        env["MACOSX_DEPLOYMENT_TARGET"] = MACOSX_DEPLOYMENT_TARGET
+
+    command = build_py_command(
+        platform_id,
+        info.config,
+        info.package_version,
+        build_dir,
+        ort_source_dir,
+        cmake_deps_mirror_dir,
+        extra_build_py_args,
+    )
+    run_command(command, env=env)
+
+    stage_binaries(platform_id, build_output_dir(platform_id, build_dir, info.config), output_dir / "bin")
+    write_build_info(info, output_dir / BUILD_INFO_FILENAME)
+    version_marker_dir = output_dir / "version"
+    version_marker_dir.mkdir()
+    (version_marker_dir / info.package_version).touch()
+    print(f"Built {platform_id} binaries for version {info.package_version} in {output_dir}")

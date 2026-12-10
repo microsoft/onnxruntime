@@ -1,0 +1,88 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import build_info
+from build_info import BuildInfo, PackagingError
+
+from tasks.foundry_local import package_foundry_local_zips
+
+INFO = BuildInfo(
+    package_version="1.2.3-dev.20260102030405+abcdef12",
+    python_package_version="1.2.3.dev20260102030405",
+    version_type="dev",
+    config="Release",
+)
+FILENAME_VERSION = "1.2.3.dev.20260102030405.abcdef12"
+
+PLATFORM_FILES = {
+    "win-x64": [
+        "onnxruntime_providers_webgpu.dll",
+        "onnxruntime_providers_webgpu.pdb",
+        "dxcompiler.dll",
+        "D3D12/D3D12Core.dll",
+        "D3D12/d3d12SDKLayers.dll",
+    ],
+    "linux-x64": ["libonnxruntime_providers_webgpu.so"],
+}
+
+
+class PackageFoundryLocalZipsTest(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+        self.input_dir = self.root / "input"
+        self.output_dir = self.root / "output"
+        for platform_id, files in PLATFORM_FILES.items():
+            artifact_dir = self.input_dir / f"artifact_{platform_id}"
+            for name in files:
+                path = artifact_dir / "bin" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            build_info.write_build_info(INFO.with_platform(platform_id), artifact_dir / build_info.BUILD_INFO_FILENAME)
+
+    def test_creates_zip_per_platform_and_version_marker(self):
+        package_foundry_local_zips(self.input_dir, self.output_dir, list(PLATFORM_FILES))
+
+        self.assertEqual(
+            sorted(p.relative_to(self.output_dir).as_posix() for p in self.output_dir.rglob("*") if p.is_file()),
+            [
+                f"version/{FILENAME_VERSION}",
+                f"webgpu_ep_{FILENAME_VERSION}_linux-x64.zip",
+                f"webgpu_ep_{FILENAME_VERSION}_win-x64.zip",
+            ],
+        )
+        expected_entries = {
+            "win-x64": [
+                "D3D12/D3D12Core.dll",
+                "D3D12/d3d12SDKLayers.dll",
+                "dxcompiler.dll",
+                "onnxruntime_providers_webgpu.dll",
+                "version.json",
+            ],
+            "linux-x64": ["libonnxruntime_providers_webgpu.so", "version.json"],
+        }
+        for platform_id, entries in expected_entries.items():
+            with zipfile.ZipFile(self.output_dir / f"webgpu_ep_{FILENAME_VERSION}_{platform_id}.zip") as archive:
+                self.assertEqual(sorted(archive.namelist()), entries)
+                self.assertEqual(json.loads(archive.read("version.json")), {"version": INFO.package_version})
+                self.assertEqual(archive.read(entries[-2]), entries[-2].encode())
+
+    def test_requires_agility_sdk_for_windows(self):
+        (self.input_dir / "artifact_win-x64" / "bin" / "D3D12" / "D3D12Core.dll").unlink()
+        with self.assertRaisesRegex(PackagingError, "Missing Agility SDK binaries"):
+            package_foundry_local_zips(self.input_dir, self.output_dir, ["win-x64"])
+        self.assertFalse(self.output_dir.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
