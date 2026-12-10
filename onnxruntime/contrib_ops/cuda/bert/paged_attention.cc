@@ -990,10 +990,12 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
       enable_native_xqa_ && has_metadata_bounds && kIsFp16Cache && device_prop.major >= 8 &&
       parameters.softcap == 0.0f && parameters.head_size == 256 && group_size == 6 &&
       (parameters.block_size % kXqaTokensPerPage) == 0;
+  // Tree verification prefers native-cache XQA whenever XQA is enabled, even without the native-cache opt-in.
+  // Disabling XQA selects the portable decode kernel instead.
   const bool native_spec_xqa_eligible =
-      (enable_native_xqa_ || tree_parent_ids != nullptr) && has_metadata_bounds && kIsNativeSpecXqaCache &&
-      device_prop.major >= 8 && parameters.softcap == 0.0f && parameters.head_size == 256 && group_size == 6 &&
-      (parameters.block_size % kXqaTokensPerPage) == 0;
+      (enable_native_xqa_ || (enable_xqa_ && tree_parent_ids != nullptr)) && has_metadata_bounds &&
+      kIsNativeSpecXqaCache && device_prop.major >= 8 && parameters.softcap == 0.0f && parameters.head_size == 256 &&
+      group_size == 6 && (parameters.block_size % kXqaTokensPerPage) == 0;
   const bool is_fp8_cache = IsFp8CacheType<TCACHE>();
   const auto is_supported_quant_type = [](KVQuantizationType t) {
     return t == KVQuantizationType::PER_TENSOR || t == KVQuantizationType::PER_CHANNEL;
