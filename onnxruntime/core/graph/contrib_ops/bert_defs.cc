@@ -2040,6 +2040,48 @@ This packing omits padding tokens.
 The query, key and value tensors contain result of hidden embedding of real tokens after input projections.
 cumulative_sequence_length records cumulated length of each sequence length.
 
+Relative-position attention (inputs 17 - 22):
+
+Providing 'rel_query' selects relative-position attention, which also requires 'rel_pos_table'. With
+d_rel = rel_query.shape[1] / num_heads and rel_extent = rel_pos_table.shape[1], the logit of query token t
+and cached key j in head h is
+
+  L[t, h, j] = scale * dot(q[t, h], k[j, h_kv]) + dot(r[t, h], rel_pos_table[:, p_t - p_j])
+
+where p_t and p_j are logical positions in the KV sequence (past_seqlens plus the offset of the token within
+its sequence), so the distance does not depend on 'position_ids'. The relative term is not multiplied by
+'scale', and it is zero when p_t - p_j is negative or at least rel_extent. Causal and local-window masking
+apply as usual. When 'value' is omitted on this path, 'key' holds packed K and V with shape
+(num_tokens, 2 * kv_hidden_size).
+
+The inputs are preprocessed in this order:
+  1. Q is multiplied by 'q_clip_scale', clipped per head to the L2 norm 'qk_clip', and then scaled by the
+     log temperature.
+  2. 'rel_query' is multiplied by 'r_clip_scale', clipped per head to the L2 norm 'rel_clip', and then scaled
+     by the log temperature.
+  3. K is clipped per KV head to the L2 norm 'qk_clip' before the KV-cache write.
+  4. When 'v_rms_norm' is set, V is normalized per KV head as v / sqrt(mean(v^2) + v_rms_norm_epsilon) before
+     the KV-cache write.
+Clipping computes x * min(1, threshold / (||x||_2 + 1e-6)), and a threshold of 0 disables it. The log
+temperature multiplies Q and 'rel_query' of token t by
+tau = 1 + log_scale_alpha * log(max(1, (position_ids[t] + 1) / log_scale_floor)), so both terms of the logit
+are scaled. Because K and V are preprocessed before the cache write, the cache holds clipped K and
+normalized V.
+
+'head_sink' participates in the softmax denominator. 'output_gate' then multiplies the attention output
+element-wise by sigmoid(output_gate).
+
+Conditional requirements:
+  - 'rel_query' and 'rel_pos_table' must be provided together.
+  - 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and
+    'log_scale_alpha' currently require 'rel_query'. Without it, they must be omitted or keep their defaults.
+  - 'log_scale_alpha' > 0 requires 'position_ids' and 'log_scale_floor' > 0.
+
+The CUDA implementation of relative-position attention is specialized. It requires bfloat16 activations on
+SM80 or newer, a bfloat16, float16 or PER_CHANNEL int8 KV cache, separate 'query' and 'key' inputs,
+is_causal = 1, no rotary embedding, softcap, latent KV cache, 'slot_mapping' or Q/K norm weights, and
+num_heads = 24, kv_num_heads = 8, head_size = 128, d_rel = 16 and rel_extent = 1024. Other configurations
+return NOT_IMPLEMENTED.
 )DOC";
 
 // Shape inference for PagedAttention. Here are the shapes of inputs and output:
@@ -2067,6 +2109,12 @@ cumulative_sequence_length records cumulated length of each sequence length.
 // Input 'attention_metadata':           (2) or (3), CPU memory:
 //                                       [max_query_len_bound, max_kv_len_bound,
 //                                        optional max_kv_len_lower_bound]
+// Input 'rel_query':                    (token_count, num_heads * d_rel)
+// Input 'rel_pos_table':                (d_rel, rel_extent)
+// Input 'output_gate':                  (token_count, num_heads * head_size)
+// Input 'q_clip_scale':                 (num_heads, head_size)
+// Input 'r_clip_scale':                 (num_heads, d_rel)
+// Input 'position_ids':                 (token_count)
 // Output 'output':                      (token_count, num_heads * v_head_size)
 // Output 'key_cache_out':               (num_blocks, block_size, kv_num_heads, head_size)
 // Output 'value_cache_out':             (num_blocks, block_size, kv_num_heads, head_size), absent for LATENT
@@ -2120,7 +2168,7 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
         output_shape.add_dim();
         updateOutputShape(ctx, 0, output_shape);
       }
-    } else if (ctx.hasInput(2)) {
+    } else if (ctx.hasInput(1) || ctx.hasInput(2)) {
       ONNX_NAMESPACE::TensorShapeProto output_shape;
       propagateShapeFromInputToOutput(ctx, 0, 0);
     } else {  // packed QKV
@@ -2262,6 +2310,42 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "positional suffix of the latent row. Default value is 0.",
               AttributeProto::INT,
               OPTIONAL_VALUE)
+        .Attr("qk_clip",
+              "L2 norm clipping threshold applied independently per head to Q before attention and to K before "
+              "the KV-cache write; see the relative-position attention section for the order of operations. Must "
+              "be finite and non-negative. Default value is 0, which disables clipping. Currently requires "
+              "'rel_query'.",
+              AttributeProto::FLOAT,
+              0.0f)
+        .Attr("rel_clip",
+              "L2 norm clipping threshold applied per head to 'rel_query' after 'r_clip_scale' and before the log "
+              "temperature. Must be finite and non-negative. Default value is 0, which disables clipping. "
+              "Currently requires 'rel_query'.",
+              AttributeProto::FLOAT,
+              0.0f)
+        .Attr("v_rms_norm",
+              "When non-zero, applies parameterless per-head RMSNorm with epsilon 'v_rms_norm_epsilon' to V before "
+              "the KV-cache write. Default value is 0. Currently requires 'rel_query'.",
+              AttributeProto::INT,
+              static_cast<int64_t>(0))
+        .Attr("v_rms_norm_epsilon",
+              "Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. "
+              "Default value is 1e-6.",
+              AttributeProto::FLOAT,
+              1e-6f)
+        .Attr("log_scale_floor",
+              "Position floor of the log temperature 1 + log_scale_alpha * log(max(1, (position_ids + 1) / "
+              "log_scale_floor)). Must be finite and non-negative, and positive when 'log_scale_alpha' > 0. "
+              "Default value is 0.",
+              AttributeProto::FLOAT,
+              0.0f)
+        .Attr("log_scale_alpha",
+              "Alpha of the log temperature 1 + log_scale_alpha * log(max(1, (position_ids + 1) / log_scale_floor)) "
+              "that scales Q and 'rel_query' after clipping. Must be finite and non-negative. Default value is 0, "
+              "which disables the scaling. A positive value requires 'position_ids' and currently requires "
+              "'rel_query'.",
+              AttributeProto::FLOAT,
+              0.0f)
         .Input(0,
                "query",
                "Query with shape (num_tokens, hidden_size), or packed QKV with shape (num_tokens, d) "
@@ -2269,12 +2353,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "T")
         .Input(1,
                "key",
-               "Key with shape (num_tokens, kv_hidden_size) ",
+               "Key with shape (num_tokens, kv_hidden_size). With relative-position attention and 'value' omitted, "
+               "packed K and V with shape (num_tokens, 2 * kv_hidden_size).",
                "T",
                OpSchema::Optional)
         .Input(2,
                "value",
-               "Value with shape (num_tokens, kv_hidden_size). Must be absent when 'kv_cache_layout' is 'LATENT'.",
+               "Value with shape (num_tokens, kv_hidden_size). Must be absent when 'kv_cache_layout' is 'LATENT', and "
+               "may be absent with relative-position attention when 'key' holds packed K and V.",
                "T",
                OpSchema::Optional)
         .Input(3,
@@ -2334,7 +2420,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(11,
                "head_sink",
                "1D tensor with shape (num_heads). Each head has a learnable sink logit that participates in the "
-               "softmax denominator but contributes no value, so attention can 'do nothing'.",
+               "softmax denominator but contributes no value, so attention can 'do nothing'. Relative-position "
+               "attention also accepts a per-token sink with shape (num_tokens, num_heads).",
                "T",
                OpSchema::Optional)
         .Input(12,
@@ -2383,6 +2470,44 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "attention work.",
                "S",
                OpSchema::Optional)
+        .Input(17,
+               "rel_query",
+               "Relative-position query with shape (num_tokens, num_heads * d_rel). Providing it selects "
+               "relative-position attention and requires 'rel_pos_table'.",
+               "T",
+               OpSchema::Optional)
+        .Input(18,
+               "rel_pos_table",
+               "Learned relative-position projection table with shape (d_rel, rel_extent). Column d is the projection "
+               "for query-key distance d, and other distances contribute zero. Required when 'rel_query' is "
+               "provided.",
+               "T_PARAM",
+               OpSchema::Optional)
+        .Input(19,
+               "output_gate",
+               "Output gate with shape (num_tokens, num_heads * head_size). The attention output is multiplied "
+               "element-wise by sigmoid(output_gate). Currently requires 'rel_query'.",
+               "T",
+               OpSchema::Optional)
+        .Input(20,
+               "q_clip_scale",
+               "Learned per-channel query scale with shape (num_heads, head_size), applied before 'qk_clip' "
+               "clipping. Currently requires 'rel_query'.",
+               "T_PARAM",
+               OpSchema::Optional)
+        .Input(21,
+               "r_clip_scale",
+               "Learned per-channel relative-query scale with shape (num_heads, d_rel), applied before 'rel_clip' "
+               "clipping. Currently requires 'rel_query'.",
+               "T_PARAM",
+               OpSchema::Optional)
+        .Input(22,
+               "position_ids",
+               "Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus "
+               "the offset of the token within its sequence. Values must be non-negative. Only the log temperature "
+               "reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.",
+               "TI64",
+               OpSchema::Optional)
         .Output(0,
                 "output",
                 "2D output tensor with shape (num_tokens, num_heads * v_head_size), which is "
@@ -2404,7 +2529,10 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                         {"tensor(float16)", "tensor(bfloat16)", "tensor(int8)", "tensor(float8e4m3fn)", "tensor(uint8)"},
                         "Constrain the KV cache to float or quantized tensors.")
         .TypeConstraint("T_KV_SCALE", {"tensor(float)"}, "Constrain KV cache scales to float tensors.")
+        .TypeConstraint("T_PARAM", {"tensor(float)"},
+                        "Constrain learned relative-position and clipping parameters to float tensors.")
         .TypeConstraint("S", {"tensor(int32)"}, "Constrain Positional inputs to int tensor.")
+        .TypeConstraint("TI64", {"tensor(int64)"}, "Constrain optional position_ids to int64 tensor.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           PagedAttentionTypeAndShapeInference(ctx);
         }));
@@ -5441,8 +5569,26 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "Must divide channels. Default is 1.",
               AttributeProto::INT, static_cast<int64_t>(1))
         .Attr("delta_offset",
-              "Projected-tap index of the current coefficient; the next index supplies the previous "
-              "coefficient (CUDA dynamic mode only). Default is 0.",
+              "Projected-tap index of the current coefficient; subsequent indices supply older "
+              "coefficients (CUDA dynamic mode only). Default is 0.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("delta_layout",
+              "Layout of kernel_delta: 'tap_major' (default, [total_tokens, projected_taps, groups]) "
+              "or 'group_major' ([total_tokens, groups, projected_taps]).",
+              AttributeProto::STRING, std::string("tap_major"))
+        .Attr("skip_connection",
+              "When non-zero, adds input directly to the convolution sum before output_scale/activation.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("output_scale",
+              "Scalar multiplier applied to the (optional skip +) convolution sum before activation/rounding.",
+              AttributeProto::FLOAT, 1.0f)
+        .Attr("state_slice_offset",
+              "Starting channel offset within initial_state / final_state / state_update when multiple "
+              "convolutions share a packed per-layer state tensor. Default is 0.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("total_state_channels",
+              "Total channel width of final_state / state_update when packing multiple convolutions "
+              "(0 = same as input channels).",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0,
                "input",
@@ -5451,7 +5597,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(1,
                "weight",
                "Depthwise convolution kernel with shape (channels, 1, kernel_size).",
-               "T")
+               "TW")
         .Input(2,
                "cumulative_sequence_length",
                "Device tensor with shape (batch_size + 1) giving the half-open packed token "
@@ -5467,7 +5613,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(4,
                "initial_state",
                "Required committed carry state with shape "
-               "(batch_size, channels, (kernel_size - 1) * dilation).",
+               "(batch_size, state_channels, (kernel_size - 1) * dilation).",
                "T")
         .Input(5,
                "capture_count",
@@ -5479,12 +5625,24 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(6,
                "kernel_delta",
                "Optional CUDA dynamic grouped deltas with shape (total_tokens, projected_taps, "
-               "channels / group_size). Required together with previous_mask.",
+               "channels / group_size) or (total_tokens, channels / group_size, projected_taps).",
                "T", OpSchema::Optional)
         .Input(7,
                "previous_mask",
-               "Optional numeric multiplier for the rounded previous-token product, with shape "
-               "(total_tokens, 1). Required together with kernel_delta.",
+               "Optional numeric multiplier for the rounded previous-token product in 2-tap mode, "
+               "with shape (total_tokens, 1).",
+               "T", OpSchema::Optional)
+        .Input(8,
+               "residual",
+               "Optional residual addend with shape (total_tokens, channels) added after output_scale/activation.",
+               "T", OpSchema::Optional)
+        .Input(9,
+               "base_final_state",
+               "Optional state carrier [batch_size, total_state_channels, pad] supplying channels [0, state_slice_offset).",
+               "T", OpSchema::Optional)
+        .Input(10,
+               "base_state_update",
+               "Optional state_update carrier [batch_size, state_update_capacity, total_state_channels] supplying channels [0, state_slice_offset).",
                "T", OpSchema::Optional)
         .Output(0,
                 "output",
@@ -5493,17 +5651,20 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Output(1,
                 "final_state",
                 "Fully written state after each sequence's final token, with shape "
-                "(batch_size, channels, (kernel_size - 1) * dilation).",
+                "(batch_size, out_state_channels, (kernel_size - 1) * dilation).",
                 "T")
         .Output(2,
                 "state_update",
                 "Optional compact transition values with shape "
-                "(batch_size, state_update_capacity, channels). Inactive slots are zero.",
+                "(batch_size, state_update_capacity, out_state_channels). Inactive slots are zero.",
                 "T",
                 OpSchema::Optional)
         .TypeConstraint("T",
                         {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Constrain input and output types to float tensors.")
+        .TypeConstraint("TW",
+                        {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Constrain convolution weight tensor to float, float16, or bfloat16.")
         .TypeConstraint("M",
                         {"tensor(int32)"},
                         "Constrain cumulative_sequence_length and capture_count to device int32 tensors.")
@@ -5526,17 +5687,23 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
 
           const int64_t group_size = getAttribute(ctx, "group_size", 1);
           const int64_t delta_offset = getAttribute(ctx, "delta_offset", 0);
+          const std::string delta_layout = getAttribute(ctx, "delta_layout", "tap_major");
+          const int64_t state_slice_offset = getAttribute(ctx, "state_slice_offset", 0);
+          const int64_t total_state_channels = getAttribute(ctx, "total_state_channels", 0);
           if (group_size < 1 || group_size > std::numeric_limits<int>::max() ||
-              delta_offset < 0 || delta_offset > std::numeric_limits<int>::max() - 2) {
-            fail_shape_inference("VarlenCausalConvWithState: invalid group_size or delta_offset");
+              delta_offset < 0 || delta_offset > std::numeric_limits<int>::max() - 2 ||
+              state_slice_offset < 0 || total_state_channels < 0 ||
+              (delta_layout != "tap_major" && delta_layout != "group_major")) {
+            fail_shape_inference("VarlenCausalConvWithState: invalid dynamic or state slice attributes");
           }
+          const bool group_major_delta = (delta_layout == "group_major");
           const bool has_delta = ctx.getNumInputs() > 6 && ctx.getInputType(6) != nullptr;
           const bool has_mask = ctx.getNumInputs() > 7 && ctx.getInputType(7) != nullptr;
-          if (has_delta != has_mask) {
-            fail_shape_inference("VarlenCausalConvWithState: kernel_delta and previous_mask must be supplied together");
+          if (!has_delta && has_mask) {
+            fail_shape_inference("VarlenCausalConvWithState: previous_mask requires kernel_delta");
           }
-          if (!has_delta && (group_size != 1 || delta_offset != 0)) {
-            fail_shape_inference("VarlenCausalConvWithState: group_size and delta_offset require kernel_delta");
+          if (!has_delta && (group_size != 1 || delta_offset != 0 || group_major_delta)) {
+            fail_shape_inference("VarlenCausalConvWithState: group_size, delta_offset, and delta_layout require kernel_delta");
           }
           if (has_delta) {
             const auto* activation = ctx.getAttribute("activation");
@@ -5544,22 +5711,33 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 (ctx.getNumInputs() > 3 && ctx.getInputType(3) != nullptr)) {
               fail_shape_inference("VarlenCausalConvWithState: dynamic mode requires dilation=1, activation=none and no bias");
             }
+            int64_t req_taps = 2;
             if (hasInputShape(ctx, 1)) {
               const auto& weight = getInputShape(ctx, 1);
               if (weight.dim_size() != 3 ||
-                  (weight.dim(1).has_dim_value() && weight.dim(1).dim_value() != 1) ||
-                  (weight.dim(2).has_dim_value() && weight.dim(2).dim_value() != 2)) {
-                fail_shape_inference("VarlenCausalConvWithState: dynamic weight must have shape (channels, 1, 2)");
+                  (weight.dim(1).has_dim_value() && weight.dim(1).dim_value() != 1)) {
+                fail_shape_inference("VarlenCausalConvWithState: weight must have shape (channels, 1, kernel_size)");
+              }
+              if (has_mask) {
+                if (weight.dim(2).has_dim_value() && weight.dim(2).dim_value() != 2) {
+                  fail_shape_inference("VarlenCausalConvWithState: masked dynamic weight must have shape (channels, 1, 2)");
+                }
+              } else if (weight.dim(2).has_dim_value()) {
+                req_taps = weight.dim(2).dim_value();
+                if (req_taps < 2) {
+                  fail_shape_inference("VarlenCausalConvWithState: dynamic weight kernel_size must be >= 2");
+                }
               }
             }
             if (hasInputShape(ctx, 6)) {
               const auto& delta = getInputShape(ctx, 6);
+              const int tap_axis = group_major_delta ? 2 : 1;
               if (delta.dim_size() != 3 ||
-                  (delta.dim(1).has_dim_value() && delta.dim(1).dim_value() < delta_offset + 2)) {
+                  (delta.dim(tap_axis).has_dim_value() && delta.dim(tap_axis).dim_value() < delta_offset + req_taps)) {
                 fail_shape_inference("VarlenCausalConvWithState: invalid kernel_delta shape or delta_offset");
               }
             }
-            if (hasInputShape(ctx, 7)) {
+            if (has_mask && hasInputShape(ctx, 7)) {
               const auto& mask = getInputShape(ctx, 7);
               if (mask.dim_size() != 2 || (mask.dim(1).has_dim_value() && mask.dim(1).dim_value() != 1)) {
                 fail_shape_inference("VarlenCausalConvWithState: previous_mask must have shape (total_tokens, 1)");
@@ -5574,17 +5752,23 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                   (input.dim(1).dim_value() <= 0 || input.dim(1).dim_value() % group_size != 0)) {
                 fail_shape_inference("VarlenCausalConvWithState: group_size must divide channels");
               }
-              for (int index : {6, 7}) {
-                if (hasInputShape(ctx, index)) {
-                  const auto& shape = getInputShape(ctx, index);
-                  if (input.dim(0).has_dim_value() && shape.dim(0).has_dim_value() &&
-                      input.dim(0).dim_value() != shape.dim(0).dim_value()) {
-                    fail_shape_inference("VarlenCausalConvWithState: dynamic inputs must match total_tokens");
-                  }
+              if (hasInputShape(ctx, 6)) {
+                const auto& shape = getInputShape(ctx, 6);
+                if (input.dim(0).has_dim_value() && shape.dim(0).has_dim_value() &&
+                    input.dim(0).dim_value() != shape.dim(0).dim_value()) {
+                  fail_shape_inference("VarlenCausalConvWithState: dynamic inputs must match total_tokens");
+                }
+              }
+              if (has_mask && hasInputShape(ctx, 7)) {
+                const auto& shape = getInputShape(ctx, 7);
+                if (input.dim(0).has_dim_value() && shape.dim(0).has_dim_value() &&
+                    input.dim(0).dim_value() != shape.dim(0).dim_value()) {
+                  fail_shape_inference("VarlenCausalConvWithState: dynamic inputs must match total_tokens");
                 }
               }
               if (hasInputShape(ctx, 6) && input.dim(1).has_dim_value()) {
-                const auto& groups = getInputShape(ctx, 6).dim(2);
+                const int grp_axis = group_major_delta ? 1 : 2;
+                const auto& groups = getInputShape(ctx, 6).dim(grp_axis);
                 if (groups.has_dim_value() && groups.dim_value() != input.dim(1).dim_value() / group_size) {
                   fail_shape_inference("VarlenCausalConvWithState: kernel_delta groups mismatch");
                 }
@@ -5637,13 +5821,31 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             }
 
             TensorShapeProto state_shape;
-            // batch_size = cumulative_sequence_length.dim(0) - 1
+            // batch_size = cumulative_sequence_length.dim(0) - 1; propagate symbolic batch dim from state inputs
+            // when cumulative_sequence_length.dim(0) is symbolic so AllocationPlanner can apply MayInplace(9,1)/(10,2).
             if (cu_dim.has_dim_value()) {
               state_shape.add_dim()->set_dim_value(cu_dim.dim_value() - 1);
+            } else if (hasInputShape(ctx, 4) && getInputShape(ctx, 4).dim_size() == 3 &&
+                       (getInputShape(ctx, 4).dim(0).has_dim_value() || getInputShape(ctx, 4).dim(0).has_dim_param())) {
+              *state_shape.add_dim() = getInputShape(ctx, 4).dim(0);
+            } else if (hasInputShape(ctx, 9) && getInputShape(ctx, 9).dim_size() == 3 &&
+                       (getInputShape(ctx, 9).dim(0).has_dim_value() || getInputShape(ctx, 9).dim(0).has_dim_param())) {
+              *state_shape.add_dim() = getInputShape(ctx, 9).dim(0);
+            } else if (hasInputShape(ctx, 5) && getInputShape(ctx, 5).dim_size() == 1 &&
+                       (getInputShape(ctx, 5).dim(0).has_dim_value() || getInputShape(ctx, 5).dim(0).has_dim_param())) {
+              *state_shape.add_dim() = getInputShape(ctx, 5).dim(0);
             } else {
               state_shape.add_dim();  // unknown batch size
             }
-            *state_shape.add_dim() = input_shape.dim(1);  // channels
+            if (total_state_channels > 0) {
+              if (input_shape.dim(1).has_dim_value() &&
+                  state_slice_offset + input_shape.dim(1).dim_value() > total_state_channels) {
+                fail_shape_inference("VarlenCausalConvWithState: state_slice_offset + channels exceeds total_state_channels");
+              }
+              state_shape.add_dim()->set_dim_value(total_state_channels);
+            } else {
+              *state_shape.add_dim() = input_shape.dim(1);  // channels
+            }
             if (weight_shape.dim(2).has_dim_value()) {
               state_shape.add_dim()->set_dim_value((weight_shape.dim(2).dim_value() - 1) * dilation);
             } else {
@@ -5655,7 +5857,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               TensorShapeProto state_update_shape;
               *state_update_shape.add_dim() = state_shape.dim(0);
               state_update_shape.add_dim()->set_dim_value(state_update_capacity);
-              *state_update_shape.add_dim() = input_shape.dim(1);
+              *state_update_shape.add_dim() = state_shape.dim(1);
               updateOutputShape(ctx, 2, state_update_shape);
             }
           }

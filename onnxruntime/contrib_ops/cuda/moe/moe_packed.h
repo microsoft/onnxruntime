@@ -127,6 +127,68 @@ Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_byt
 
 Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported);
 
+#ifdef ORT_ENABLE_BLOCKQUANT_SM120
+bool IsMoEPackedMxf4Sm120Available();
+
+bool LaunchMoEPackedFc1Mxf4Sm120(
+    cudaStream_t stream,
+    int max_subtiles,
+    int launch_tiles,
+    const void* input,
+    const uint8_t* gate_weights,
+    const uint8_t* up_weights,
+    const int* sorted_routes,
+    const MoEPackedTile* tiles,
+    const int* d_num_tiles,
+    const MoEPackedParams& params,
+    void* quant_ws,
+    void* fc1_out);
+
+bool LaunchMoEPackedFc2Mxf4Sm120(
+    cudaStream_t stream,
+    int max_subtiles,
+    int launch_tiles,
+    const void* fc1_out,
+    const uint8_t* down_weights,
+    const int* sorted_routes,
+    const MoEPackedTile* tiles,
+    const int* d_num_tiles,
+    const MoEPackedParams& params,
+    void* quant_ws,
+    void* fc2_out);
+
+bool CanLaunchMoEPackedFc1PipeNvfp4Sm120(
+    const MoEPackedParams& params,
+    const void* input,
+    const uint8_t* gate_bank,
+    const uint8_t* up_bank);
+
+bool CanLaunchMoEPackedFc2PipeNvfp4Sm120(
+    const MoEPackedParams& params,
+    const uint8_t* down_bank);
+
+bool LaunchMoEPackedFc1PipeNvfp4Sm120(
+    cudaStream_t stream,
+    const void* input,
+    const uint8_t* gate_bank,
+    const uint8_t* up_bank,
+    const int* sorted_routes,
+    const MoEPackedTile* tiles,
+    const int* d_num_tiles,
+    const MoEPackedParams& params,
+    void* fc1_out);
+
+bool LaunchMoEPackedFc2PipeNvfp4Sm120(
+    cudaStream_t stream,
+    const void* fc1_out,
+    const uint8_t* down_bank,
+    const int* sorted_routes,
+    const MoEPackedTile* tiles,
+    const int* d_num_tiles,
+    const MoEPackedParams& params,
+    void* fc2_out);
+#endif
+
 Status LaunchMoEPackedCuda(
     cudaStream_t stream,
     bool is_bf16,

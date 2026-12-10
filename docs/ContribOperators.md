@@ -4,6 +4,7 @@ Do not modify directly.*
 
 * com.microsoft
   * <a href="#com.microsoft.Attention">com.microsoft.Attention</a>
+  * <a href="#com.microsoft.AttentionResidual">com.microsoft.AttentionResidual</a>
   * <a href="#com.microsoft.AttnLSTM">com.microsoft.AttnLSTM</a>
   * <a href="#com.microsoft.BeamSearch">com.microsoft.BeamSearch</a>
   * <a href="#com.microsoft.BiasAdd">com.microsoft.BiasAdd</a>
@@ -45,6 +46,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.GatedDeltaNet">com.microsoft.GatedDeltaNet</a>
   * <a href="#com.microsoft.GatedDeltaNetMixer">com.microsoft.GatedDeltaNetMixer</a>
   * <a href="#com.microsoft.GatedDeltaNetStateReplay">com.microsoft.GatedDeltaNetStateReplay</a>
+  * <a href="#com.microsoft.GatedLowRankUpdate">com.microsoft.GatedLowRankUpdate</a>
   * <a href="#com.microsoft.GatedRMSNorm">com.microsoft.GatedRMSNorm</a>
   * <a href="#com.microsoft.GatedRelativePositionBias">com.microsoft.GatedRelativePositionBias</a>
   * <a href="#com.microsoft.GatherBlockQuantized">com.microsoft.GatherBlockQuantized</a>
@@ -95,6 +97,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.NhwcFusedConv">com.microsoft.NhwcFusedConv</a>
   * <a href="#com.microsoft.NhwcMaxPool">com.microsoft.NhwcMaxPool</a>
   * <a href="#com.microsoft.PackedAttention">com.microsoft.PackedAttention</a>
+  * <a href="#com.microsoft.PackedAttentionProjection">com.microsoft.PackedAttentionProjection</a>
   * <a href="#com.microsoft.PackedMultiHeadAttention">com.microsoft.PackedMultiHeadAttention</a>
   * <a href="#com.microsoft.PackedSparseAttentionIndexer">com.microsoft.PackedSparseAttentionIndexer</a>
   * <a href="#com.microsoft.PackedSparseAttentionIndexerMerge">com.microsoft.PackedSparseAttentionIndexerMerge</a>
@@ -246,6 +249,81 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain input and output types to float tensors.</dd>
 <dt><tt>M</tt> : tensor(int32)</dt>
 <dd>Constrain mask index to integer types</dd>
+</dl>
+
+
+### <a name="com.microsoft.AttentionResidual"></a><a name="com.microsoft.attentionresidual">**com.microsoft.AttentionResidual**</a>
+
+  Mixes N source activations into one output per query row, as in attention residuals or depth-weighted averaging.
+  Every row of the leading dimensions (for example, every token) is mixed independently, and all sources share the
+  shape [..., D].
+  
+  When static_weights is 0, query row i attends over the sources with their RMS-normalized values as keys:
+  
+    x_hat[n] = x[n] / sqrt(mean(x[n]^2) + epsilon)
+    p[i, n] = softmax over n of scale * dot(query[i], x_hat[n])
+    y[i] = sum over n of p[i, n] * v[n]
+  
+  where v[n] is x_hat[n] when normalize_values is non-zero (the default) and x[n] otherwise, and a scale of 0 (the
+  default) means 1 / sqrt(D).
+  
+  When static_weights is non-zero, query holds fixed mixing weights that multiply the raw sources, and epsilon, scale
+  and normalize_values are unused:
+  
+    y[i] = sum over n of query[i, n] * x[n]
+  
+  When output_norm_weight is provided, each mixed activation is RMS-normalized and scaled:
+  
+    outputs[i] = y[i] / sqrt(mean(y[i]^2) + output_norm_epsilon) * w[i]
+  
+  where w[i] is row i of a (Q, D) output_norm_weight, or its only row when it has shape (D) or (1, D). Otherwise
+  outputs[i] = y[i]. Output i is computed from query row i, so there can be at most Q outputs; query rows without an
+  output are unused. The CUDA implementation supports bfloat16 activations, up to 64 sources and up to 16 outputs.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Epsilon of the parameterless RMSNorm applied to each source when static_weights is 0. Default value is 1e-6.</dd>
+<dt><tt>normalize_values</tt> : int</dt>
+<dd>When static_weights is 0, whether the attention mixes the RMS-normalized sources (non-zero, the default) or the raw sources (0). The attention keys are always the RMS-normalized sources.</dd>
+<dt><tt>output_norm_epsilon</tt> : float</dt>
+<dd>Epsilon of the output RMSNorm applied when output_norm_weight is provided. Default value is 1e-6.</dd>
+<dt><tt>scale</tt> : float</dt>
+<dd>Scale of the attention logits when static_weights is 0. Default value is 0, which means 1 / sqrt(D).</dd>
+<dt><tt>static_weights</tt> : int</dt>
+<dd>When non-zero, query holds fixed mixing weights with shape (Q, N) that multiply the raw sources. When 0 (the default), query holds query vectors with shape (Q, D) that attend over the sources.</dd>
+</dl>
+
+#### Inputs (3 - &#8734;)
+
+<dl>
+<dt><tt>query</tt> : TF</dt>
+<dd>Query vectors with shape (Q, D), or fixed mixing weights with shape (Q, N) when static_weights is non-zero.</dd>
+<dt><tt>output_norm_weight</tt> (optional) : TF</dt>
+<dd>Optional gain of the output RMSNorm with shape (D), (1, D) or (Q, D).</dd>
+<dt><tt>sources</tt> (variadic) : T</dt>
+<dd>N >= 1 source activations that all have the same shape [..., D].</dd>
+</dl>
+
+#### Outputs (1 - &#8734;)
+
+<dl>
+<dt><tt>outputs</tt> (variadic) : T</dt>
+<dd>Mixed activations with the shape of the sources. Output i uses query row i.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>Activation type.</dd>
+<dt><tt>TF</tt> : tensor(float)</dt>
+<dd>Float parameter type.</dd>
 </dl>
 
 
@@ -2858,6 +2936,68 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>State and capsule tensors are FP32.</dd>
 <dt><tt>TI</tt> : tensor(int64)</dt>
 <dd>CPU replay metadata is int64.</dd>
+</dl>
+
+
+### <a name="com.microsoft.GatedLowRankUpdate"></a><a name="com.microsoft.gatedlowrankupdate">**com.microsoft.GatedLowRankUpdate**</a>
+
+  Blends a message into the current activation through low-rank gates, as in the cross-pass message gates of looped
+  transformers. Every row of the leading dimensions is processed independently, and cur and msg share the shape
+  [..., D]:
+  
+    g = concat(rms(cur), rms(msg)) @ w_down, where rms(x) = x / sqrt(mean(x^2) + epsilon)
+    [gain, forget] = g @ w_gain_forget, where gain is columns [0, D) and forget is columns [D, 2 * D)
+    y = (1 - tanh(forget)) * cur + tanh(gain) * msg
+  
+  When output_norm_weight is provided, y is RMS-normalized and scaled, which fuses the normalization that commonly
+  follows the update:
+  
+    out = y / sqrt(mean(y^2) + output_norm_epsilon) * output_norm_weight
+  
+  Otherwise out = y. The CUDA implementation supports bfloat16 activations and weights.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Epsilon of the parameterless RMSNorm applied to cur and msg to form the gate input. Default value is 1e-6.</dd>
+<dt><tt>output_norm_epsilon</tt> : float</dt>
+<dd>Epsilon of the output RMSNorm applied when output_norm_weight is provided. Default value is 1e-6.</dd>
+</dl>
+
+#### Inputs (4 - 5)
+
+<dl>
+<dt><tt>cur</tt> : T</dt>
+<dd>Current activation with shape [..., D].</dd>
+<dt><tt>msg</tt> : T</dt>
+<dd>Message to blend in, with the same shape as cur.</dd>
+<dt><tt>w_down</tt> : T</dt>
+<dd>Down projection with shape (2 * D, rank). Rows [0, D) multiply rms(cur) and rows [D, 2 * D) multiply rms(msg).</dd>
+<dt><tt>w_gain_forget</tt> : T</dt>
+<dd>Up projection with shape (rank, 2 * D). Columns [0, D) produce the message gain and columns [D, 2 * D) produce the forget gate.</dd>
+<dt><tt>output_norm_weight</tt> (optional) : TF</dt>
+<dd>Optional gain of the output RMSNorm with shape (D).</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>out</tt> : T</dt>
+<dd>Updated activation with the shape of cur.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>Activation and weight type.</dd>
+<dt><tt>TF</tt> : tensor(float)</dt>
+<dd>Output RMSNorm gain type.</dd>
 </dl>
 
 
@@ -6101,6 +6241,97 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.PackedAttentionProjection"></a><a name="com.microsoft.packedattentionprojection">**com.microsoft.PackedAttentionProjection**</a>
+
+  Fused packed Q, K, V, relative-position, gate, and sink projections, with optional BF16 dynamic-convolution projections. Only ORT packed byte weights are accepted; dense ONNX weights and MatMulNBits weights should use their corresponding standard contrib operators.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>K</tt> : int</dt>
+<dd>Input hidden size.</dd>
+<dt><tt>N_gate</tt> : int</dt>
+<dd>Gate output width.</dd>
+<dt><tt>N_kv</tt> : int</dt>
+<dd>Single K or V output width.</dd>
+<dt><tt>N_q</tt> : int</dt>
+<dd>Q output width.</dd>
+<dt><tt>N_r</tt> : int</dt>
+<dd>Relative projection width.</dd>
+<dt><tt>N_sink</tt> : int</dt>
+<dd>Sink output width.</dd>
+<dt><tt>wgate_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wgate from the ORT packed-weight format contract.</dd>
+<dt><tt>wk_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wk from the ORT packed-weight format contract.</dd>
+<dt><tt>wq_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wq from the ORT packed-weight format contract.</dd>
+<dt><tt>wr_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wr from the ORT packed-weight format contract.</dd>
+<dt><tt>wsink_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wsink from the ORT packed-weight format contract.</dd>
+<dt><tt>wv_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wv from the ORT packed-weight format contract.</dd>
+</dl>
+
+#### Inputs (9 - 11)
+
+<dl>
+<dt><tt>in_q</tt> : T</dt>
+<dd>Input for Q/R/Gate/Sink [T, K].</dd>
+<dt><tt>in_k</tt> : T</dt>
+<dd>Input for K [T, K].</dd>
+<dt><tt>in_v</tt> : T</dt>
+<dd>Input for V [T, K].</dd>
+<dt><tt>wq</tt> : TU8</dt>
+<dd>Packed Q weights [N_q, rb_q].</dd>
+<dt><tt>wk</tt> : TU8</dt>
+<dd>Packed K weights [N_kv, rb_k].</dd>
+<dt><tt>wv</tt> : TU8</dt>
+<dd>Packed V weights [N_kv, rb_v].</dd>
+<dt><tt>wr</tt> : TU8</dt>
+<dd>Packed R weights [N_r, rb_r].</dd>
+<dt><tt>wgate</tt> : TU8</dt>
+<dd>Packed Gate weights [N_gate, rb_gate].</dd>
+<dt><tt>wsink</tt> : TU8</dt>
+<dd>Packed Sink weights [N_sink, rb_sink].</dd>
+<dt><tt>k_conv_proj</tt> (optional) : T</dt>
+<dd>Optional K dynamic conv weights [32, K] BF16.</dd>
+<dt><tt>v_conv_proj</tt> (optional) : T</dt>
+<dd>Optional V dynamic conv weights [32, K] BF16.</dd>
+</dl>
+
+#### Outputs (5 - 6)
+
+<dl>
+<dt><tt>q_raw</tt> : T</dt>
+<dd>Q output [T, N_q].</dd>
+<dt><tt>kv_cat</tt> : T</dt>
+<dd>Concatenated KV output [T, 2 * N_kv].</dd>
+<dt><tt>r_raw</tt> : T</dt>
+<dd>R output [T, N_r].</dd>
+<dt><tt>gate_raw</tt> : T</dt>
+<dd>Gate output [T, N_gate].</dd>
+<dt><tt>sink_raw</tt> : T</dt>
+<dd>Sink output [T, N_sink].</dd>
+<dt><tt>kvd_3d</tt> (optional) : T</dt>
+<dd>Optional dynamic KV conv taps [T, 16, 4].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>Activation BF16 type.</dd>
+<dt><tt>TU8</tt> : tensor(uint8)</dt>
+<dd>Packed weight bytes in the ORT packed-weight format.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.PackedMultiHeadAttention"></a><a name="com.microsoft.packedmultiheadattention">**com.microsoft.PackedMultiHeadAttention**</a>
 
   This is the packed version of MultiHeadAttention.
@@ -6498,6 +6729,48 @@ This version of the operator has been available since version 1 of the 'com.micr
   The query, key and value tensors contain result of hidden embedding of real tokens after input projections.
   cumulative_sequence_length records cumulated length of each sequence length.
   
+  Relative-position attention (inputs 17 - 22):
+  
+  Providing 'rel_query' selects relative-position attention, which also requires 'rel_pos_table'. With
+  d_rel = rel_query.shape[1] / num_heads and rel_extent = rel_pos_table.shape[1], the logit of query token t
+  and cached key j in head h is
+  
+    L[t, h, j] = scale * dot(q[t, h], k[j, h_kv]) + dot(r[t, h], rel_pos_table[:, p_t - p_j])
+  
+  where p_t and p_j are logical positions in the KV sequence (past_seqlens plus the offset of the token within
+  its sequence), so the distance does not depend on 'position_ids'. The relative term is not multiplied by
+  'scale', and it is zero when p_t - p_j is negative or at least rel_extent. Causal and local-window masking
+  apply as usual. When 'value' is omitted on this path, 'key' holds packed K and V with shape
+  (num_tokens, 2 * kv_hidden_size).
+  
+  The inputs are preprocessed in this order:
+    1. Q is multiplied by 'q_clip_scale', clipped per head to the L2 norm 'qk_clip', and then scaled by the
+       log temperature.
+    2. 'rel_query' is multiplied by 'r_clip_scale', clipped per head to the L2 norm 'rel_clip', and then scaled
+       by the log temperature.
+    3. K is clipped per KV head to the L2 norm 'qk_clip' before the KV-cache write.
+    4. When 'v_rms_norm' is set, V is normalized per KV head as v / sqrt(mean(v^2) + v_rms_norm_epsilon) before
+       the KV-cache write.
+  Clipping computes x * min(1, threshold / (||x||_2 + 1e-6)), and a threshold of 0 disables it. The log
+  temperature multiplies Q and 'rel_query' of token t by
+  tau = 1 + log_scale_alpha * log(max(1, (position_ids[t] + 1) / log_scale_floor)), so both terms of the logit
+  are scaled. Because K and V are preprocessed before the cache write, the cache holds clipped K and
+  normalized V.
+  
+  'head_sink' participates in the softmax denominator. 'output_gate' then multiplies the attention output
+  element-wise by sigmoid(output_gate).
+  
+  Conditional requirements:
+    - 'rel_query' and 'rel_pos_table' must be provided together.
+    - 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and
+      'log_scale_alpha' currently require 'rel_query'. Without it, they must be omitted or keep their defaults.
+    - 'log_scale_alpha' > 0 requires 'position_ids' and 'log_scale_floor' > 0.
+  
+  The CUDA implementation of relative-position attention is specialized. It requires bfloat16 activations on
+  SM80 or newer, a bfloat16, float16 or PER_CHANNEL int8 KV cache, separate 'query' and 'key' inputs,
+  is_causal = 1, no rotary embedding, softcap, latent KV cache, 'slot_mapping' or Q/K norm weights, and
+  num_heads = 24, kv_num_heads = 8, head_size = 128, d_rel = 16 and rel_extent = 1024. Other configurations
+  return NOT_IMPLEMENTED.
 
 #### Version
 
@@ -6520,10 +6793,18 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Number of attention heads for k and v</dd>
 <dt><tt>local_window_size</tt> : int</dt>
 <dd>left_window_size for local attention (like Mistral). Default value is -1 meaning unused.</dd>
+<dt><tt>log_scale_alpha</tt> : float</dt>
+<dd>Alpha of the log temperature 1 + log_scale_alpha * log(max(1, (position_ids + 1) / log_scale_floor)) that scales Q and 'rel_query' after clipping. Must be finite and non-negative. Default value is 0, which disables the scaling. A positive value requires 'position_ids' and currently requires 'rel_query'.</dd>
+<dt><tt>log_scale_floor</tt> : float</dt>
+<dd>Position floor of the log temperature 1 + log_scale_alpha * log(max(1, (position_ids + 1) / log_scale_floor)). Must be finite and non-negative, and positive when 'log_scale_alpha' > 0. Default value is 0.</dd>
 <dt><tt>num_heads</tt> : int (required)</dt>
 <dd>Number of attention heads for q</dd>
+<dt><tt>qk_clip</tt> : float</dt>
+<dd>L2 norm clipping threshold applied independently per head to Q before attention and to K before the KV-cache write; see the relative-position attention section for the order of operations. Must be finite and non-negative. Default value is 0, which disables clipping. Currently requires 'rel_query'.</dd>
 <dt><tt>qk_norm_epsilon</tt> : float</dt>
 <dd>Epsilon used by the Q/K RMSNorm when 'q_norm_weight' and 'k_norm_weight' are provided. Default value is 1e-6.</dd>
+<dt><tt>rel_clip</tt> : float</dt>
+<dd>L2 norm clipping threshold applied per head to 'rel_query' after 'r_clip_scale' and before the log temperature. Must be finite and non-negative. Default value is 0, which disables clipping. Currently requires 'rel_query'.</dd>
 <dt><tt>rotary_interleaved</tt> : int</dt>
 <dd>Rotate using interleaved pattern. Default value is 0 (False).</dd>
 <dt><tt>rotary_offset</tt> : int</dt>
@@ -6538,17 +6819,21 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Width of the value head, which may be narrower than head_size. Only valid when 'kv_cache_layout' is 'LATENT' (DeepSeek-V3 uses head_size=576 and v_head_size=512). When v_head_size differs from head_size the 'scale' attribute is required, because the 1/sqrt(head_size) default no longer matches the pre-absorption head width. Default value is 0, meaning the same as head_size.</dd>
 <dt><tt>v_quant_type</tt> : string</dt>
 <dd>Quantization granularity of the value cache: 'NONE', 'PER_TENSOR' or 'PER_CHANNEL'. Must be non-'NONE' exactly when 'value_cache' has a quantized element type, and then 'v_scale' is required. Default value is 'NONE'.</dd>
+<dt><tt>v_rms_norm</tt> : int</dt>
+<dd>When non-zero, applies parameterless per-head RMSNorm with epsilon 'v_rms_norm_epsilon' to V before the KV-cache write. Default value is 0. Currently requires 'rel_query'.</dd>
+<dt><tt>v_rms_norm_epsilon</tt> : float</dt>
+<dd>Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. Default value is 1e-6.</dd>
 </dl>
 
-#### Inputs (8 - 17)
+#### Inputs (8 - 23)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
 <dd>Query with shape (num_tokens, hidden_size), or packed QKV with shape (num_tokens, d) where d is (num_heads * head_size + 2 * kv_num_heads * head_size).</dd>
 <dt><tt>key</tt> (optional) : T</dt>
-<dd>Key with shape (num_tokens, kv_hidden_size) </dd>
+<dd>Key with shape (num_tokens, kv_hidden_size). With relative-position attention and 'value' omitted, packed K and V with shape (num_tokens, 2 * kv_hidden_size).</dd>
 <dt><tt>value</tt> (optional) : T</dt>
-<dd>Value with shape (num_tokens, kv_hidden_size). Must be absent when 'kv_cache_layout' is 'LATENT'.</dd>
+<dd>Value with shape (num_tokens, kv_hidden_size). Must be absent when 'kv_cache_layout' is 'LATENT', and may be absent with relative-position attention when 'key' holds packed K and V.</dd>
 <dt><tt>key_cache</tt> : T_CACHE</dt>
 <dd>Block-based key cache with shape (num_blocks, block_size, kv_num_heads, cache_head_size), where cache_head_size is (head_size + 1) / 2 for packed INT4 and head_size otherwise. This is updated in place within the op. When 'kv_cache_layout' is 'LATENT' this is the only cache, and V is read from its leading v_head_size channels.</dd>
 <dt><tt>value_cache</tt> (optional) : T_CACHE</dt>
@@ -6566,7 +6851,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>slot_mapping</tt> (optional) : S</dt>
 <dd>1D tensor with shape (num_tokens). For each query token, the flat slot index (block_id * block_size + offset_in_block) at which its key/value is written into the KV cache. A value of -1 skips the cache write for that token, which lets a scheduler suppress stores for prefix-cache hits or rejected speculative tokens. When absent, slots are derived from 'past_seqlens', 'cumulative_sequence_length' and 'block_table' as before. 'block_table' is still required, because it defines the read path.</dd>
 <dt><tt>head_sink</tt> (optional) : T</dt>
-<dd>1D tensor with shape (num_heads). Each head has a learnable sink logit that participates in the softmax denominator but contributes no value, so attention can 'do nothing'.</dd>
+<dd>1D tensor with shape (num_heads). Each head has a learnable sink logit that participates in the softmax denominator but contributes no value, so attention can 'do nothing'. Relative-position attention also accepts a per-token sink with shape (num_tokens, num_heads).</dd>
 <dt><tt>q_norm_weight</tt> (optional) : T</dt>
 <dd>1D tensor with shape (head_size). RMSNorm gain applied to each query head before rotary embedding. Must be provided together with 'k_norm_weight'.</dd>
 <dt><tt>k_norm_weight</tt> (optional) : T</dt>
@@ -6577,6 +6862,18 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Dequantization scale of the value cache. Shape is (1) when 'v_quant_type' is 'PER_TENSOR' and (kv_num_heads, 1, head_size) when it is 'PER_CHANNEL'. Quantization is symmetric (no zero point).</dd>
 <dt><tt>attention_metadata</tt> (optional) : S</dt>
 <dd>1D tensor with shape (2) or (3) holding [max_query_len_bound, max_kv_len_bound, optional max_kv_len_lower_bound] in CPU memory. max_query_len_bound is an upper bound on the number of new tokens any one sequence contributes; max_kv_len_bound is an upper bound on past_seqlens[i] + query_len[i]. Both are replay-wide upper bounds, never exact per-step values: they must hold for every step this node -- or a CUDA Graph capturing it -- will serve, and 0 means 'unknown'. They may only select the backend and size launch dimensions and workspaces; they never enter a mask comparison, so over-estimating only costs empty work. max_kv_len_lower_bound is a replay-wide lower bound on the largest per-sequence KV length in the batch and 0 means 'unknown'. It is a provider-neutral performance hint; omitting it preserves the shape-(2) contract and disables optimizations that require a lower bound unless the op reads exact lengths back from the device. The op can otherwise obtain the upper bounds only by copying 'cumulative_sequence_length' and 'past_seqlens' back from the device and synchronizing the stream on every call, which stalls the pipeline once per node per step and makes the op impossible to capture into a CUDA Graph. Schedulers already track these bounds on the host, so supplying them is normally free. When absent, the op falls back to the device readback. The upper bounds are trusted: an under-sized bound violates the contract and may omit attention work.</dd>
+<dt><tt>rel_query</tt> (optional) : T</dt>
+<dd>Relative-position query with shape (num_tokens, num_heads * d_rel). Providing it selects relative-position attention and requires 'rel_pos_table'.</dd>
+<dt><tt>rel_pos_table</tt> (optional) : T_PARAM</dt>
+<dd>Learned relative-position projection table with shape (d_rel, rel_extent). Column d is the projection for query-key distance d, and other distances contribute zero. Required when 'rel_query' is provided.</dd>
+<dt><tt>output_gate</tt> (optional) : T</dt>
+<dd>Output gate with shape (num_tokens, num_heads * head_size). The attention output is multiplied element-wise by sigmoid(output_gate). Currently requires 'rel_query'.</dd>
+<dt><tt>q_clip_scale</tt> (optional) : T_PARAM</dt>
+<dd>Learned per-channel query scale with shape (num_heads, head_size), applied before 'qk_clip' clipping. Currently requires 'rel_query'.</dd>
+<dt><tt>r_clip_scale</tt> (optional) : T_PARAM</dt>
+<dd>Learned per-channel relative-query scale with shape (num_heads, d_rel), applied before 'rel_clip' clipping. Currently requires 'rel_query'.</dd>
+<dt><tt>position_ids</tt> (optional) : TI64</dt>
+<dd>Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus the offset of the token within its sequence. Values must be non-negative. Only the log temperature reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.</dd>
 </dl>
 
 #### Outputs (1 - 3)
@@ -6599,8 +6896,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain the KV cache to float or quantized tensors.</dd>
 <dt><tt>T_KV_SCALE</tt> : tensor(float)</dt>
 <dd>Constrain KV cache scales to float tensors.</dd>
+<dt><tt>T_PARAM</tt> : tensor(float)</dt>
+<dd>Constrain learned relative-position and clipping parameters to float tensors.</dd>
 <dt><tt>S</tt> : tensor(int32)</dt>
 <dd>Constrain Positional inputs to int tensor.</dd>
+<dt><tt>TI64</tt> : tensor(int64)</dt>
+<dd>Constrain optional position_ids to int64 tensor.</dd>
 </dl>
 
 
@@ -9712,35 +10013,51 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>activation</tt> : string</dt>
 <dd>Fused activation function. One of: 'silu', 'swish', 'none'. Default is 'none'.</dd>
+<dt><tt>delta_layout</tt> : string</dt>
+<dd>Layout of kernel_delta: 'tap_major' (default, [total_tokens, projected_taps, groups]) or 'group_major' ([total_tokens, groups, projected_taps]).</dd>
 <dt><tt>delta_offset</tt> : int</dt>
-<dd>Projected-tap index of the current coefficient; the next index supplies the previous coefficient (CUDA dynamic mode only). Default is 0.</dd>
+<dd>Projected-tap index of the current coefficient; subsequent indices supply older coefficients (CUDA dynamic mode only). Default is 0.</dd>
 <dt><tt>dilation</tt> : int</dt>
 <dd>Spacing between kernel taps along the sequence axis. The receptive field spans (kernel_size - 1) * dilation positions before the current token, and initial_state / final_state hold that many positions per request. Must be >= 1. Default is 1 (undilated).</dd>
 <dt><tt>group_size</tt> : int</dt>
 <dd>Number of contiguous channels sharing each projected delta (CUDA dynamic mode only). Must divide channels. Default is 1.</dd>
+<dt><tt>output_scale</tt> : float</dt>
+<dd>Scalar multiplier applied to the (optional skip +) convolution sum before activation/rounding.</dd>
+<dt><tt>skip_connection</tt> : int</dt>
+<dd>When non-zero, adds input directly to the convolution sum before output_scale/activation.</dd>
+<dt><tt>state_slice_offset</tt> : int</dt>
+<dd>Starting channel offset within initial_state / final_state / state_update when multiple convolutions share a packed per-layer state tensor. Default is 0.</dd>
 <dt><tt>state_update_capacity</tt> : int</dt>
 <dd>Static number of compact contiguous-prefix transition values to expose per request. Valid range is [0, 8]. capture_count is required exactly when this is positive.</dd>
+<dt><tt>total_state_channels</tt> : int</dt>
+<dd>Total channel width of final_state / state_update when packing multiple convolutions (0 = same as input channels).</dd>
 </dl>
 
-#### Inputs (5 - 8)
+#### Inputs (5 - 11)
 
 <dl>
 <dt><tt>input</tt> : T</dt>
 <dd>Token-major packed input with shape (total_tokens, channels).</dd>
-<dt><tt>weight</tt> : T</dt>
+<dt><tt>weight</tt> : TW</dt>
 <dd>Depthwise convolution kernel with shape (channels, 1, kernel_size).</dd>
 <dt><tt>cumulative_sequence_length</tt> : M</dt>
 <dd>Device tensor with shape (batch_size + 1) giving the half-open packed token range of each sequence.</dd>
 <dt><tt>bias</tt> (optional) : T</dt>
 <dd>Optional per-channel bias with shape (channels). Because the following initial_state input is required, an omitted bias must still occupy this position as an empty input name so initial_state stays at input index 4.</dd>
 <dt><tt>initial_state</tt> : T</dt>
-<dd>Required committed carry state with shape (batch_size, channels, (kernel_size - 1) * dilation).</dd>
+<dd>Required committed carry state with shape (batch_size, state_channels, (kernel_size - 1) * dilation).</dd>
 <dt><tt>capture_count</tt> (optional) : M</dt>
 <dd>Optional device int32 tensor with shape (batch_size). For each request, captures that many local tokens from the contiguous prefix, clamped to the sequence length and state_update_capacity. Required exactly when state_update_capacity is positive.</dd>
 <dt><tt>kernel_delta</tt> (optional) : T</dt>
-<dd>Optional CUDA dynamic grouped deltas with shape (total_tokens, projected_taps, channels / group_size). Required together with previous_mask.</dd>
+<dd>Optional CUDA dynamic grouped deltas with shape (total_tokens, projected_taps, channels / group_size) or (total_tokens, channels / group_size, projected_taps).</dd>
 <dt><tt>previous_mask</tt> (optional) : T</dt>
-<dd>Optional numeric multiplier for the rounded previous-token product, with shape (total_tokens, 1). Required together with kernel_delta.</dd>
+<dd>Optional numeric multiplier for the rounded previous-token product in 2-tap mode, with shape (total_tokens, 1).</dd>
+<dt><tt>residual</tt> (optional) : T</dt>
+<dd>Optional residual addend with shape (total_tokens, channels) added after output_scale/activation.</dd>
+<dt><tt>base_final_state</tt> (optional) : T</dt>
+<dd>Optional state carrier [batch_size, total_state_channels, pad] supplying channels [0, state_slice_offset).</dd>
+<dt><tt>base_state_update</tt> (optional) : T</dt>
+<dd>Optional state_update carrier [batch_size, state_update_capacity, total_state_channels] supplying channels [0, state_slice_offset).</dd>
 </dl>
 
 #### Outputs (2 - 3)
@@ -9749,9 +10066,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>output</tt> : T</dt>
 <dd>Token-major convolution output with the same shape as input.</dd>
 <dt><tt>final_state</tt> : T</dt>
-<dd>Fully written state after each sequence's final token, with shape (batch_size, channels, (kernel_size - 1) * dilation).</dd>
+<dd>Fully written state after each sequence's final token, with shape (batch_size, out_state_channels, (kernel_size - 1) * dilation).</dd>
 <dt><tt>state_update</tt> (optional) : T</dt>
-<dd>Optional compact transition values with shape (batch_size, state_update_capacity, channels). Inactive slots are zero.</dd>
+<dd>Optional compact transition values with shape (batch_size, state_update_capacity, out_state_channels). Inactive slots are zero.</dd>
 </dl>
 
 #### Type Constraints
@@ -9759,6 +10076,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain input and output types to float tensors.</dd>
+<dt><tt>TW</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Constrain convolution weight tensor to float, float16, or bfloat16.</dd>
 <dt><tt>M</tt> : tensor(int32)</dt>
 <dd>Constrain cumulative_sequence_length and capture_count to device int32 tensors.</dd>
 </dl>

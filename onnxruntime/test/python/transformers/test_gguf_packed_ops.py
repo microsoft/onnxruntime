@@ -3746,6 +3746,230 @@ class TestGgufPackedOps(unittest.TestCase):
         results["_pdl_supported"] = np.array(pdl_supported, dtype=np.int64)
         np.savez(output_path, **results)
 
+    def test_moe_packed_sm12x_nvfp4_and_situ_pipe_parity(self):
+        if TensorProto.BFLOAT16 not in self.activation_dtypes:
+            self.skipTest("Requires CUDA SM80+")
+        output_path = os.environ.get("_ORT_PACKED_TEST_OUTPUT")
+        if output_path is None:
+            disabled, enabled = _run_cuda_mode_subprocesses(
+                f"{type(self).__name__}.{self._testMethodName}",
+                (
+                    "ORT_MOE_PACKED_SM120A_NVFP4",
+                    "ORT_MOE_PACKED_SM120A_DECODE_PIPE",
+                    "ORT_MOE_PACKED_DECODE_PIPE",
+                    "ORT_MOE_PACKED_ALLGPU_FUSED_TOPK",
+                ),
+            )
+            self.assertEqual(disabled.keys(), enabled.keys())
+            for case in disabled:
+                with self.subTest(case=case):
+                    reference = disabled[case]
+                    relative_l2 = np.linalg.norm(enabled[case] - reference) / np.linalg.norm(reference)
+                    if case == "40_40_65":
+                        # The fast prefill path quantizes both activation matrices to NVFP4.
+                        self.assertLess(relative_l2, 0.20)
+                    else:
+                        self.assertLess(relative_l2, 0.005)
+                        np.testing.assert_allclose(
+                            enabled[case], reference, rtol=1e-2, atol=5e-3 + 0.002 * np.max(np.abs(reference))
+                        )
+            return
+
+        rng = np.random.default_rng(2042)
+        dtype = TensorProto.BFLOAT16
+        # 128 experts exercise fused pure-GPU and mapped full-resident routing, situ activation, and FC2 TMA pipes.
+        num_experts, hidden_size, inter_size, top_k = 128, 512, 1536, 8
+        # A reversed profile plus an elastic slot makes the fully resident expert map non-identity.
+        profile_path = output_path + ".profile"
+        with open(profile_path, "wb") as profile:
+            profile.write(struct.pack("<6I", 0x50525453, 1, 1, num_experts, num_experts, num_experts))
+            profile.writelines(struct.pack("<2H", 0, expert) for expert in reversed(range(num_experts)))
+        bias = rng.uniform(-0.1, 0.1, size=(num_experts,)).astype(np.float32)
+        gu_scales = rng.uniform(0.8, 1.2, size=(num_experts,)).astype(np.float32)
+        dn_scales = rng.uniform(0.8, 1.2, size=(num_experts,)).astype(np.float32)
+        results = {}
+
+        def make_nvfp4_rows(rows, cols):
+            raw = rng.integers(0, 256, size=(rows, cols // 64, 36), dtype=np.uint8)
+            raw[..., :4] = rng.integers(0x34, 0x3C, size=(rows, cols // 64, 4), dtype=np.uint8)
+            return raw.reshape(rows, -1)
+
+        for g_fmt, d_fmt in (
+            ((40, 64, 36), (40, 64, 36)),  # NVFP4 FC1 + NVFP4 FC2 (SM120/121 mxf4nvf4 prefill + PipeNvfp4Sm120 decode)
+            ((18, 256, 98), (20, 32, 18)),  # IQ3_XXS FC1 + IQ4_NL FC2 (PipeKernel situ + scales + 6-buf IQ4_NL FC2)
+            ((12, 256, 144), (6, 32, 22)),  # Q4_K FC1 + Q5_0 FC2
+            ((13, 256, 176), (6, 32, 22)),  # Q5_K FC1 + Q5_0 FC2
+        ):
+            if g_fmt[0] == 40:
+                g_raw = make_nvfp4_rows(num_experts * inter_size, hidden_size).reshape(num_experts, inter_size, -1)
+                u_raw = make_nvfp4_rows(num_experts * inter_size, hidden_size).reshape(num_experts, inter_size, -1)
+            else:
+                g_raw = _make_synthetic_gguf_rows(
+                    rng, num_experts * inter_size, hidden_size, *g_fmt, quant_scale=2**-9
+                ).reshape(num_experts, inter_size, -1)
+                u_raw = _make_synthetic_gguf_rows(
+                    rng, num_experts * inter_size, hidden_size, *g_fmt, quant_scale=2**-9
+                ).reshape(num_experts, inter_size, -1)
+            if d_fmt[0] == 40:
+                d_raw = make_nvfp4_rows(num_experts * hidden_size, inter_size).reshape(num_experts, hidden_size, -1)
+            else:
+                d_raw = _make_synthetic_gguf_rows(
+                    rng, num_experts * hidden_size, inter_size, *d_fmt, quant_scale=2**-9
+                ).reshape(num_experts, hidden_size, -1)
+
+            gu_fused = np.concatenate([g_raw, u_raw], axis=1)
+            model = _model(
+                [
+                    helper.make_node("Cast", ["X_f32"], ["X"], to=int(dtype)),
+                    helper.make_node("Add", ["B_f32", "B_offset"], ["B"]),
+                    helper.make_node(
+                        "MoEPacked",
+                        ["X", "R_f32", "GU", "", "D", "", "GU_S", "D_S", "B"],
+                        ["Y"],
+                        domain="com.microsoft",
+                        k=top_k,
+                        normalize_routing_weights=1,
+                        routed_scaling_factor=8.0,
+                        routing_epsilon=1e-20,
+                        activation_type="situ",
+                        routing_type="sigmoid",
+                        situ_beta=4.0,
+                        situ_linear_beta=25.0,
+                        gate_type=g_fmt[0],
+                        up_type=g_fmt[0],
+                        down_type=d_fmt[0],
+                    ),
+                    helper.make_node("Cast", ["Y"], ["Y_f32"], to=int(TensorProto.FLOAT)),
+                ],
+                [
+                    helper.make_tensor_value_info("X_f32", TensorProto.FLOAT, ["M", hidden_size]),
+                    helper.make_tensor_value_info("R_f32", TensorProto.FLOAT, ["M", num_experts]),
+                    helper.make_tensor_value_info("B_f32", TensorProto.FLOAT, [num_experts]),
+                ],
+                [helper.make_tensor_value_info("Y_f32", TensorProto.FLOAT, ["M", hidden_size])],
+            )
+            for name, arr in (
+                ("GU", gu_fused),
+                ("D", d_raw),
+                ("GU_S", gu_scales),
+                ("D_S", dn_scales),
+                ("B_offset", np.array(0.03125, dtype=np.float32)),
+            ):
+                model.graph.initializer.append(numpy_helper.from_array(arr, name=name))
+
+            sess_gpu = _session(model, "CUDAExecutionProvider")
+            slot_bytes = gu_fused[0].nbytes + d_raw[0].nbytes
+            sess_offload_full = self._offload_session(
+                model,
+                num_experts * slot_bytes + (1 << 20),
+                {
+                    "session.moe.offload.placement": "static",
+                    "session.moe.offload.pinned_bytes": "0",
+                    "session.moe.offload.popularity_file": profile_path,
+                    "session.moe.offload.elastic_reclaim_bytes": str(slot_bytes),
+                },
+            )
+
+            for m in (1, 8, 65):
+                with self.subTest(gate_type=g_fmt[0], down_type=d_fmt[0], m=m):
+                    x = _round_to_dtype(rng.standard_normal((m, hidden_size), dtype=np.float32) * 0.25, dtype)
+                    logits = rng.standard_normal((m, num_experts), dtype=np.float32)
+                    current_bias = bias.copy()
+                    current_bias[(m * 3) % num_experts] += 0.35
+                    feeds = {"X_f32": x, "R_f32": logits, "B_f32": current_bias}
+                    got_gpu = sess_gpu.run(None, feeds)[0]
+                    got_off = sess_offload_full.run(None, feeds)[0]
+                    if g_fmt[0] == 40:
+                        self.assertGreater(float(np.max(np.abs(got_gpu))), 1.0)
+                        if m == 65:
+                            for row in (0, 32, 64):
+                                ref = _nvfp4_situ_reference(
+                                    x[row],
+                                    logits[row],
+                                    current_bias + 0.03125,
+                                    g_raw,
+                                    u_raw,
+                                    d_raw,
+                                    gu_scales,
+                                    dn_scales,
+                                    top_k,
+                                    quantized=False,
+                                )
+                                references = [ref]
+                                if os.environ["ORT_MOE_PACKED_SM120A_NVFP4"] != "0":
+                                    references.append(
+                                        _nvfp4_situ_reference(
+                                            x[row],
+                                            logits[row],
+                                            current_bias + 0.03125,
+                                            g_raw,
+                                            u_raw,
+                                            d_raw,
+                                            gu_scales,
+                                            dn_scales,
+                                            top_k,
+                                            quantized=True,
+                                        )
+                                    )
+                                errors = [
+                                    np.linalg.norm(got_gpu[row] - ref) / np.linalg.norm(ref) for ref in references
+                                ]
+                                self.assertLess(min(errors), 0.005, f"row {row}: reference errors {errors}")
+                    np.testing.assert_allclose(got_off, got_gpu, rtol=1e-2, atol=5e-3)
+                    results[f"{g_fmt[0]}_{d_fmt[0]}_{m}"] = got_gpu
+            del sess_gpu, sess_offload_full
+            gc.collect()
+        np.savez(output_path, **results)
+
+    def test_moe_packed_nvfp4_prefill_128_route_tiles_parity(self):
+        if _cuda_compute_capability() not in ((12, 0), (12, 1)):
+            self.skipTest("Requires CUDA SM120/121 native NVFP4 kernels")
+        if os.environ.get("ORT_MOE_PACKED_SM120A_NVFP4", "1") == "0":
+            self.skipTest("Native NVFP4 kernels are disabled")
+        output_path = os.environ.get("_ORT_PACKED_TEST_OUTPUT")
+        if output_path is None:
+            narrow, wide = _run_cuda_mode_subprocesses(
+                f"{type(self).__name__}.{self._testMethodName}",
+                ("ORT_MOE_PACKED_PREFILL_TILE128_MIN_ROUTES",),
+            )
+            self.assertEqual(narrow.keys(), wide.keys())
+            for case in narrow:
+                with self.subTest(case=case):
+                    np.testing.assert_array_equal(wide[case], narrow[case])
+            return
+
+        rng = np.random.default_rng(2049)
+        experts, hidden, inter, top_k = 8, 576, 320, 8
+        model = _moe_model(
+            experts,
+            hidden,
+            inter,
+            top_k,
+            TensorProto.BFLOAT16,
+            (40, 40, 40),
+            (hidden // 64 * 36, hidden // 64 * 36, inter // 64 * 36),
+            True,
+        )
+        weights = {}
+        for name, rows, cols in (("G", inter, hidden), ("U", inter, hidden), ("D", hidden, inter)):
+            raw = rng.integers(0, 256, size=(experts, rows, cols // 64, 36), dtype=np.uint8)
+            raw[..., :4] = rng.integers(0x24, 0x2C, size=raw[..., :4].shape, dtype=np.uint8)
+            weights[name] = raw.reshape(experts, rows, -1)
+        session = _session(model, "CUDAExecutionProvider")
+        results = {}
+        # All rows visit every expert: full 128-route tiles plus one- and nine-route tails.
+        # Non-256-multiple dimensions also exercise partial K chunks in both GEMMs.
+        for rows in (257, 1024, 1033):
+            feeds = {
+                **weights,
+                "X_f32": rng.normal(0, 0.25, size=(rows, hidden)).astype(np.float32),
+                "R_f32": rng.normal(size=(rows, experts)).astype(np.float32),
+            }
+            results[str(rows)] = session.run(None, feeds)[0]
+            self.assertTrue(np.isfinite(results[str(rows)]).all())
+            self.assertGreater(float(np.max(np.abs(results[str(rows)]))), 0.0)
+        np.savez(output_path, **results)
+
 
 if __name__ == "__main__":
     unittest.main()

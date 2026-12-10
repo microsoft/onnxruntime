@@ -1201,6 +1201,207 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           }
         }));
 
+constexpr const char* AttentionResidual_ver1_doc = R"DOC(
+Mixes N source activations into one output per query row, as in attention residuals or depth-weighted averaging.
+Every row of the leading dimensions (for example, every token) is mixed independently, and all sources share the
+shape [..., D].
+
+When static_weights is 0, query row i attends over the sources with their RMS-normalized values as keys:
+
+  x_hat[n] = x[n] / sqrt(mean(x[n]^2) + epsilon)
+  p[i, n] = softmax over n of scale * dot(query[i], x_hat[n])
+  y[i] = sum over n of p[i, n] * v[n]
+
+where v[n] is x_hat[n] when normalize_values is non-zero (the default) and x[n] otherwise, and a scale of 0 (the
+default) means 1 / sqrt(D).
+
+When static_weights is non-zero, query holds fixed mixing weights that multiply the raw sources, and epsilon, scale
+and normalize_values are unused:
+
+  y[i] = sum over n of query[i, n] * x[n]
+
+When output_norm_weight is provided, each mixed activation is RMS-normalized and scaled:
+
+  outputs[i] = y[i] / sqrt(mean(y[i]^2) + output_norm_epsilon) * w[i]
+
+where w[i] is row i of a (Q, D) output_norm_weight, or its only row when it has shape (D) or (1, D). Otherwise
+outputs[i] = y[i]. Output i is computed from query row i, so there can be at most Q outputs; query rows without an
+output are unused. The CUDA implementation supports bfloat16 activations, up to 64 sources and up to 16 outputs.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    AttentionResidual, 1,
+    OpSchema()
+        .SetDoc(AttentionResidual_ver1_doc)
+        .Attr("epsilon",
+              "Epsilon of the parameterless RMSNorm applied to each source when static_weights is 0. Default value is "
+              "1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Attr("output_norm_epsilon",
+              "Epsilon of the output RMSNorm applied when output_norm_weight is provided. Default value is 1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Attr("scale",
+              "Scale of the attention logits when static_weights is 0. Default value is 0, which means 1 / sqrt(D).",
+              AttributeProto::FLOAT, 0.0f)
+        .Attr("normalize_values",
+              "When static_weights is 0, whether the attention mixes the RMS-normalized sources (non-zero, the "
+              "default) or the raw sources (0). The attention keys are always the RMS-normalized sources.",
+              AttributeProto::INT, static_cast<int64_t>(1))
+        .Attr("static_weights",
+              "When non-zero, query holds fixed mixing weights with shape (Q, N) that multiply the raw sources. When 0 "
+              "(the default), query holds query vectors with shape (Q, D) that attend over the sources.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Input(0, "query",
+               "Query vectors with shape (Q, D), or fixed mixing weights with shape (Q, N) when static_weights is "
+               "non-zero.",
+               "TF")
+        .Input(1, "output_norm_weight",
+               "Optional gain of the output RMSNorm with shape (D), (1, D) or (Q, D).", "TF", OpSchema::Optional)
+        .Input(2, "sources", "N >= 1 source activations that all have the same shape [..., D].", "T",
+               OpSchema::Variadic, /*is_homogeneous*/ true, /*min_arity*/ 1)
+        .Output(0, "outputs", "Mixed activations with the shape of the sources. Output i uses query row i.", "T",
+                OpSchema::Variadic, /*is_homogeneous*/ true, /*min_arity*/ 1)
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation type.")
+        .TypeConstraint("TF", {"tensor(float)"}, "Float parameter type.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          if (ctx.getNumInputs() <= 2) return;
+          const size_t num_out = ctx.getNumOutputs();
+          for (size_t i = 0; i < num_out; ++i) {
+            if (ctx.getOutputType(i) != nullptr) {
+              propagateElemTypeFromInputToOutput(ctx, 2, i);
+              if (hasInputShape(ctx, 2)) {
+                *ctx.getOutputType(i)->mutable_tensor_type()->mutable_shape() = getInputShape(ctx, 2);
+              }
+            }
+          }
+        }));
+
+constexpr const char* GatedLowRankUpdate_ver1_doc = R"DOC(
+Blends a message into the current activation through low-rank gates, as in the cross-pass message gates of looped
+transformers. Every row of the leading dimensions is processed independently, and cur and msg share the shape
+[..., D]:
+
+  g = concat(rms(cur), rms(msg)) @ w_down, where rms(x) = x / sqrt(mean(x^2) + epsilon)
+  [gain, forget] = g @ w_gain_forget, where gain is columns [0, D) and forget is columns [D, 2 * D)
+  y = (1 - tanh(forget)) * cur + tanh(gain) * msg
+
+When output_norm_weight is provided, y is RMS-normalized and scaled, which fuses the normalization that commonly
+follows the update:
+
+  out = y / sqrt(mean(y^2) + output_norm_epsilon) * output_norm_weight
+
+Otherwise out = y. The CUDA implementation supports bfloat16 activations and weights.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    GatedLowRankUpdate, 1,
+    OpSchema()
+        .SetDoc(GatedLowRankUpdate_ver1_doc)
+        .Attr("epsilon",
+              "Epsilon of the parameterless RMSNorm applied to cur and msg to form the gate input. Default value is "
+              "1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Attr("output_norm_epsilon",
+              "Epsilon of the output RMSNorm applied when output_norm_weight is provided. Default value is 1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Input(0, "cur", "Current activation with shape [..., D].", "T")
+        .Input(1, "msg", "Message to blend in, with the same shape as cur.", "T")
+        .Input(2, "w_down",
+               "Down projection with shape (2 * D, rank). Rows [0, D) multiply rms(cur) and rows [D, 2 * D) multiply "
+               "rms(msg).",
+               "T")
+        .Input(3, "w_gain_forget",
+               "Up projection with shape (rank, 2 * D). Columns [0, D) produce the message gain and columns [D, 2 * D) "
+               "produce the forget gate.",
+               "T")
+        .Input(4, "output_norm_weight", "Optional gain of the output RMSNorm with shape (D).", "TF",
+               OpSchema::Optional)
+        .Output(0, "out", "Updated activation with the shape of cur.", "T")
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation and weight type.")
+        .TypeConstraint("TF", {"tensor(float)"}, "Output RMSNorm gain type.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          if (hasInputShape(ctx, 0)) {
+            *ctx.getOutputType(0)->mutable_tensor_type()->mutable_shape() = getInputShape(ctx, 0);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    PackedAttentionProjection, 1,
+    OpSchema()
+        .SetDoc("Fused packed Q, K, V, relative-position, gate, and sink projections, with optional BF16 "
+                "dynamic-convolution projections. Only ORT packed byte weights are accepted; dense ONNX "
+                "weights and MatMulNBits weights should use their corresponding standard contrib operators.")
+        .Attr("K", "Input hidden size.", AttributeProto::INT, static_cast<int64_t>(2304))
+        .Attr("N_q", "Q output width.", AttributeProto::INT, static_cast<int64_t>(3072))
+        .Attr("N_kv", "Single K or V output width.", AttributeProto::INT, static_cast<int64_t>(1024))
+        .Attr("N_r", "Relative projection width.", AttributeProto::INT, static_cast<int64_t>(384))
+        .Attr("N_gate", "Gate output width.", AttributeProto::INT, static_cast<int64_t>(3072))
+        .Attr("N_sink", "Sink output width.", AttributeProto::INT, static_cast<int64_t>(24))
+        .Attr("wq_packed_type", "Stable packed-format ID for wq from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wk_packed_type", "Stable packed-format ID for wk from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wv_packed_type", "Stable packed-format ID for wv from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wr_packed_type", "Stable packed-format ID for wr from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wgate_packed_type", "Stable packed-format ID for wgate from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wsink_packed_type", "Stable packed-format ID for wsink from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(30))
+        .Input(0, "in_q", "Input for Q/R/Gate/Sink [T, K].", "T")
+        .Input(1, "in_k", "Input for K [T, K].", "T")
+        .Input(2, "in_v", "Input for V [T, K].", "T")
+        .Input(3, "wq", "Packed Q weights [N_q, rb_q].", "TU8")
+        .Input(4, "wk", "Packed K weights [N_kv, rb_k].", "TU8")
+        .Input(5, "wv", "Packed V weights [N_kv, rb_v].", "TU8")
+        .Input(6, "wr", "Packed R weights [N_r, rb_r].", "TU8")
+        .Input(7, "wgate", "Packed Gate weights [N_gate, rb_gate].", "TU8")
+        .Input(8, "wsink", "Packed Sink weights [N_sink, rb_sink].", "TU8")
+        .Input(9, "k_conv_proj", "Optional K dynamic conv weights [32, K] BF16.", "T", OpSchema::Optional)
+        .Input(10, "v_conv_proj", "Optional V dynamic conv weights [32, K] BF16.", "T", OpSchema::Optional)
+        .Output(0, "q_raw", "Q output [T, N_q].", "T")
+        .Output(1, "kv_cat", "Concatenated KV output [T, 2 * N_kv].", "T")
+        .Output(2, "r_raw", "R output [T, N_r].", "T")
+        .Output(3, "gate_raw", "Gate output [T, N_gate].", "T")
+        .Output(4, "sink_raw", "Sink output [T, N_sink].", "T")
+        .Output(5, "kvd_3d", "Optional dynamic KV conv taps [T, 16, 4].", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation BF16 type.")
+        .TypeConstraint("TU8", {"tensor(uint8)"}, "Packed weight bytes in the ORT packed-weight format.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          if (ctx.getNumInputs() == 0) return;
+          const int64_t out_cols[5] = {
+              getAttribute(ctx, "N_q", static_cast<int64_t>(3072)),
+              2 * getAttribute(ctx, "N_kv", static_cast<int64_t>(1024)),
+              getAttribute(ctx, "N_r", static_cast<int64_t>(384)),
+              getAttribute(ctx, "N_gate", static_cast<int64_t>(3072)),
+              getAttribute(ctx, "N_sink", static_cast<int64_t>(24)),
+          };
+          ONNX_NAMESPACE::TensorShapeProto::Dimension tok_dim;
+          const bool has_t = hasInputShape(ctx, 0) && getInputShape(ctx, 0).dim_size() >= 1;
+          if (has_t) tok_dim = getInputShape(ctx, 0).dim(0);
+          for (size_t i = 0; i < 5 && i < ctx.getNumOutputs(); ++i) {
+            if (ctx.getOutputType(i) != nullptr) {
+              propagateElemTypeFromInputToOutput(ctx, 0, i);
+              auto* s = getOutputShape(ctx, i);
+              *s->add_dim() = tok_dim;
+              s->add_dim()->set_dim_value(out_cols[i]);
+            }
+          }
+          if (ctx.getNumOutputs() > 5 && ctx.hasOutput(5)) {
+            if (!ctx.hasInput(9) || !ctx.hasInput(10)) {
+              fail_shape_inference(
+                  "PackedAttentionProjection: output kvd_3d requires both k_conv_proj and v_conv_proj inputs");
+            }
+            propagateElemTypeFromInputToOutput(ctx, 0, 5);
+            auto* s5 = getOutputShape(ctx, 5);
+            *s5->add_dim() = tok_dim;
+            s5->add_dim()->set_dim_value(16);
+            s5->add_dim()->set_dim_value(4);
+          }
+        }));
+
 ONNX_MS_OPERATOR_SET_SCHEMA(BiasDropout, 1,
                             OpSchema()
                                 .SetDoc(
