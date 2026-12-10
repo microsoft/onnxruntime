@@ -1590,6 +1590,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             k,
             SafeInt<int>(block_size_),
             GetDeviceProp().sharedMemPerBlock,
+            GetDeviceProp().multiProcessorCount,
             stream,
             sm_)) {
       return Status::OK();
@@ -1612,6 +1613,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             k,
             SafeInt<int>(block_size_),
             GetDeviceProp().sharedMemPerBlock,
+            GetDeviceProp().multiProcessorCount,
             stream,
             sm_)) {
       LaunchMatMulNBitsBiasAdd<CudaT>(
