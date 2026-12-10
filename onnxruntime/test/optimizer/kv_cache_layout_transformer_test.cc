@@ -224,6 +224,87 @@ TEST(KvCacheLayoutTransformerTest, RewritesK8V4AsymmetricAndIsIdempotent) {
   EXPECT_EQ(vin->Shape()->dim(3).dim_value(), 128);
 }
 
+// DynamicSparseAttention writes the new tokens' per-token scales into its side planes, so the transformer must expose
+// them as present_key_side / present_value_side outputs (4 / 5) for callers to carry forward or alias in place.
+TEST(KvCacheLayoutTransformerTest, WiresDynamicSparseAttentionSideOutputs) {
+  constexpr int64_t kHeads = 16, kKvHeads = 2, kHeadDim = 256, kCapacity = 64;
+  std::unordered_map<std::string, int> domain_to_version = {{kOnnxDomain, 19}, {kMSDomain, 1}};
+  Model model("dsa_kv_layout_test", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, std::vector<ONNX_NAMESPACE::FunctionProto>(),
+              logging::LoggingManager::DefaultLogger());
+  Graph& g = model.MainGraph();
+  const int32_t bf16 = ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16;
+  const int32_t i32 = ONNX_NAMESPACE::TensorProto_DataType_INT32;
+  auto q_tp = MakeTp(bf16, {1, -1, kHeads * kHeadDim}, {"", "seq", ""});
+  auto kv_tp = MakeTp(bf16, {1, -1, kKvHeads * kHeadDim}, {"", "seq", ""});
+  auto cache_tp = MakeTp(bf16, {1, kKvHeads, kCapacity, kHeadDim});
+  auto sel_tp = MakeTp(i32, {-1, 8}, {"rows", ""});
+  auto cnt_tp = MakeTp(i32, {-1}, {"rows"});
+  auto one_tp = MakeTp(i32, {1});
+
+  auto& q = g.GetOrCreateNodeArg("q", &q_tp);
+  auto& k = g.GetOrCreateNodeArg("k", &kv_tp);
+  auto& v = g.GetOrCreateNodeArg("v", &kv_tp);
+  auto& kc = g.GetOrCreateNodeArg("past_key_values.0.key", &cache_tp);
+  auto& vc = g.GetOrCreateNodeArg("past_key_values.0.value", &cache_tp);
+  auto& sel = g.GetOrCreateNodeArg("selected_indices", &sel_tp);
+  auto& cnt = g.GetOrCreateNodeArg("selected_counts", &cnt_tp);
+  auto& seqlens = g.GetOrCreateNodeArg("seqlens_k", &one_tp);
+  auto& total = g.GetOrCreateNodeArg("total_sequence_length", &one_tp);
+  auto& empty = g.GetOrCreateNodeArg("", nullptr);
+  auto& out = g.GetOrCreateNodeArg("out", &q_tp);
+  auto& kc_out = g.GetOrCreateNodeArg("present.0.key", &cache_tp);
+  auto& vc_out = g.GetOrCreateNodeArg("present.0.value", &cache_tp);
+
+  Node& node = g.AddNode("dsa_0", "DynamicSparseAttention", "",
+                         {&q, &k, &v, &kc, &vc, &empty, &empty, &sel, &cnt, &seqlens, &total},
+                         {&out, &kc_out, &vc_out}, nullptr, kMSDomain);
+  node.AddAttribute("num_heads", kHeads);
+  node.AddAttribute("kv_num_heads", kKvHeads);
+  g.SetInputs({&q, &k, &v, &kc, &vc, &sel, &cnt, &seqlens, &total});
+  g.SetOutputs({&out, &kc_out, &vc_out});
+  ASSERT_STATUS_OK(g.Resolve());
+
+  ConfigOptions opts;
+  ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "k8v4"));
+  KvCacheLayoutConfig cfg;
+  ASSERT_STATUS_OK(ParseKvCacheLayoutConfig(opts, cfg));
+  KvCacheLayoutTransformer xf(cfg, {"CUDAExecutionProvider"}, KvFormatBuildFeatures{true, true});
+  bool modified = false;
+  ASSERT_STATUS_OK(xf.Apply(g, modified, logging::LoggingManager::DefaultLogger()));
+  ASSERT_TRUE(modified);
+  ASSERT_STATUS_OK(g.Resolve());
+
+  const Node* dsa = nullptr;
+  for (const auto& n : g.Nodes()) {
+    if (n.OpType() == "DynamicSparseAttention") dsa = &n;
+  }
+  ASSERT_NE(dsa, nullptr);
+  ASSERT_GE(dsa->InputDefs().size(), 20u);
+  ASSERT_GE(dsa->OutputDefs().size(), 6u);
+  EXPECT_EQ(dsa->InputDefs()[18]->Name(), "past_key_values.0.key_side");
+  EXPECT_EQ(dsa->InputDefs()[19]->Name(), "past_key_values.0.value_side");
+  EXPECT_FALSE(dsa->OutputDefs()[3]->Exists());
+  EXPECT_EQ(dsa->OutputDefs()[4]->Name(), "present.0.key_side");
+  EXPECT_EQ(dsa->OutputDefs()[5]->Name(), "present.0.value_side");
+  for (int i : {4, 5}) {
+    const NodeArg* side_in = dsa->InputDefs()[14 + i];
+    const NodeArg* side_out = dsa->OutputDefs()[i];
+    EXPECT_EQ(side_out->TypeAsProto()->tensor_type().elem_type(), side_in->TypeAsProto()->tensor_type().elem_type());
+    ASSERT_NE(side_out->Shape(), nullptr);
+    EXPECT_EQ(side_out->Shape()->dim(3).dim_value(), side_in->Shape()->dim(3).dim_value());
+  }
+
+  bool has_k_side_output = false;
+  bool has_v_side_output = false;
+  for (const auto* o : g.GetOutputs()) {
+    has_k_side_output |= o->Name() == "present.0.key_side";
+    has_v_side_output |= o->Name() == "present.0.value_side";
+  }
+  EXPECT_TRUE(has_k_side_output);
+  EXPECT_TRUE(has_v_side_output);
+}
+
 TEST(KvCacheLayoutTransformerTest, WiresTieredHostInputsForPagedAndSparsePaged) {
   for (bool sparse : {false, true}) {
     SCOPED_TRACE(sparse ? "SparsePagedAttention" : "PagedAttention");

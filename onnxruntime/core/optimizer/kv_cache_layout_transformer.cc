@@ -71,7 +71,7 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_idx=*/3, /*v_idx=*/4, /*block_table_idx=*/-1,
        /*k_scale_idx=*/18, /*v_scale_idx=*/19,
        /*k_out_idx=*/1, /*v_out_idx=*/2,
-       /*k_side_out_idx=*/-1, /*v_side_out_idx=*/-1,
+       /*k_side_out_idx=*/4, /*v_side_out_idx=*/5,
        /*k_host_idx=*/-1, /*v_host_idx=*/-1,
        /*k_side_host_idx=*/-1, /*v_side_host_idx=*/-1,
        /*host_version_idx=*/-1,
