@@ -4,6 +4,7 @@
 #include "contrib_ops/cuda/quantization/matmul_packed.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cuda/atomic>
 #include <gsl/util>
 #include <type_traits>
@@ -20,6 +21,8 @@ namespace contrib {
 namespace cuda {
 
 namespace {
+
+std::atomic<uint64_t> g_matmul_packed_pdl_launches{0};
 
 __global__ void StageHostInput(const uint32_t* flag, const uint4* src, uint4* dst, size_t vectors) {
   if (threadIdx.x == 0) {
@@ -933,9 +936,23 @@ void LaunchMatMulPackedBf16TcMultiM(
 __device__ __forceinline__ float2 FewRowToFloat2(__nv_bfloat162 v) { return __bfloat1622float2(v); }
 __device__ __forceinline__ float2 FewRowToFloat2(__half2 v) { return __half22float2(v); }
 
+template <bool kRoundWeightToBf16>
+__device__ __forceinline__ float2 FewRowWeightToFloat2(__nv_bfloat162 v) {
+  return __bfloat1622float2(v);
+}
+
+template <bool kRoundWeightToBf16>
+__device__ __forceinline__ float2 FewRowWeightToFloat2(__half2 v) {
+  const float2 f = __half22float2(v);
+  if constexpr (kRoundWeightToBf16) {
+    return __bfloat1622float2(__floats2bfloat162_rn(f.x, f.y));
+  }
+  return f;
+}
+
 // High-occupancy 1-row-per-CTA BF16/F16-weight GEMV for few-row projections (e.g., 128-expert router [N<=256, K], M<=8).
 // Reads each weight row ONCE across all M<=8 tokens using vectorized uint4 loads on N CTAs (128 CTAs vs 8 CTAs!).
-template <typename CudaT, typename OutT, typename WT, bool kPdl = false>
+template <typename CudaT, typename OutT, typename WT, bool kPdl = false, bool kRoundWeightToBf16 = false>
 __global__ __launch_bounds__(256) void MatMulPackedFewRowGemvKernel(
     const CudaT* __restrict__ a,
     MatMulPackedParams p,
@@ -979,10 +996,10 @@ __global__ __launch_bounds__(256) void MatMulPackedFewRowGemvKernel(
       w_u4 = w_aligned ? __ldg(reinterpret_cast<const uint4*>(w_row + k_off))
                        : gguf_cuda::LoadU4Dev(w_row + k_off);
     }
-    const float2 wf0 = FewRowToFloat2(*reinterpret_cast<const WT2*>(&w_u4.x));
-    const float2 wf1 = FewRowToFloat2(*reinterpret_cast<const WT2*>(&w_u4.y));
-    const float2 wf2 = FewRowToFloat2(*reinterpret_cast<const WT2*>(&w_u4.z));
-    const float2 wf3 = FewRowToFloat2(*reinterpret_cast<const WT2*>(&w_u4.w));
+    const float2 wf0 = FewRowWeightToFloat2<kRoundWeightToBf16>(*reinterpret_cast<const WT2*>(&w_u4.x));
+    const float2 wf1 = FewRowWeightToFloat2<kRoundWeightToBf16>(*reinterpret_cast<const WT2*>(&w_u4.y));
+    const float2 wf2 = FewRowWeightToFloat2<kRoundWeightToBf16>(*reinterpret_cast<const WT2*>(&w_u4.z));
+    const float2 wf3 = FewRowWeightToFloat2<kRoundWeightToBf16>(*reinterpret_cast<const WT2*>(&w_u4.w));
     const float w0 = wf0.x, w1 = wf0.y, w2 = wf1.x, w3 = wf1.y;
     const float w4 = wf2.x, w5 = wf2.y, w6 = wf3.x, w7 = wf3.y;
 #pragma unroll
@@ -1028,7 +1045,7 @@ __global__ __launch_bounds__(256) void MatMulPackedFewRowGemvKernel(
   }
 }
 
-template <typename CudaT, typename OutT, typename WT>
+template <typename CudaT, typename OutT, typename WT, bool kRoundWeightToBf16 = false>
 void LaunchMatMulPackedFewRowGemv(
     cudaStream_t stream, const CudaT* a, const MatMulPackedParams& params, OutT* y, int m_rt) {
   static const bool pdl_enabled = [] {
@@ -1039,7 +1056,7 @@ void LaunchMatMulPackedFewRowGemv(
   if (pdl_enabled && params.b_is_constant &&
       sm90_images.Get([](int device) {
         return onnxruntime::cuda::DeviceRunsSm90Kernels(
-            device, MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, true>);
+            device, MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, true, kRoundWeightToBf16>);
       })) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(static_cast<unsigned int>(params.n));
@@ -1050,13 +1067,14 @@ void LaunchMatMulPackedFewRowGemv(
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    if (cudaLaunchKernelEx(&cfg, MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, true>, a, params, y, m_rt) ==
-        cudaSuccess) {
+    if (cudaLaunchKernelEx(&cfg, MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, true, kRoundWeightToBf16>, a, params, y,
+                           m_rt) == cudaSuccess) {
+      g_matmul_packed_pdl_launches.fetch_add(1, std::memory_order_relaxed);
       return;
     }
     static_cast<void>(cudaGetLastError());
   }
-  MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, false>
+  MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, false, kRoundWeightToBf16>
       <<<static_cast<unsigned int>(params.n), 256, 0, stream>>>(a, params, y, m_rt);
 }
 
@@ -1774,6 +1792,7 @@ bool TryLaunchMatMulPackedChunk64PreloadPdl(
     static_cast<void>(cudaGetLastError());
     return false;
   }
+  g_matmul_packed_pdl_launches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -1907,6 +1926,7 @@ bool LaunchMatMulPackedQ6KNarrowPdl(cudaStream_t stream, const __nv_bfloat16* a,
     static_cast<void>(cudaGetLastError());
     return false;
   }
+  g_matmul_packed_pdl_launches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -1942,6 +1962,7 @@ bool LaunchMatMulPackedQ6KWidePdl(cudaStream_t stream, const __nv_bfloat16* a, c
     static_cast<void>(cudaGetLastError());
     return false;
   }
+  g_matmul_packed_pdl_launches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -2015,9 +2036,16 @@ Status DispatchMatMulPackedCuda(
     const int m_int = static_cast<int>(m);
 
     if constexpr (std::is_same_v<CudaT, __nv_bfloat16> || std::is_same_v<CudaT, __half>) {
-      // F16 weights convert exactly to FP32; the generic path underfills the GPU for N <= 256.
+      // Keep the high-occupancy few-row GEMV for N <= 256 even when allow_unrounded_gemv=0 by rounding F16 weights to
+      // BF16 in registers (matching M > 8 cuBLAS BF16 GEMM without falling back to the underfilled generic path).
       if (params.ggml_type == kGgmlTypeF16 && params.n <= 256) {
-        LaunchMatMulPackedFewRowGemv<CudaT, OutT, __half>(stream, a, params, y, m_int);
+        if constexpr (std::is_same_v<CudaT, __nv_bfloat16>) {
+          if (!params.allow_unrounded_gemv) {
+            LaunchMatMulPackedFewRowGemv<CudaT, OutT, __half, /*kRoundWeightToBf16=*/true>(stream, a, params, y, m_int);
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+        LaunchMatMulPackedFewRowGemv<CudaT, OutT, __half, /*kRoundWeightToBf16=*/false>(stream, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
       }
     }
@@ -2377,6 +2405,34 @@ Status LaunchMatMulPackedCuda(
   return DispatchMatMulPackedCuda<half, half>(
       cublas, stream, false, static_cast<const half*>(a), params,
       scratch_w, static_cast<half*>(y), m);
+}
+
+#if defined(_WIN32)
+extern "C" __declspec(dllexport)
+#else
+extern "C" __attribute__((visibility("default")))
+#endif
+uint64_t
+OrtCudaMatMulPackedGetPdlLaunchCount() {
+  return g_matmul_packed_pdl_launches.load(std::memory_order_relaxed);
+}
+
+#if defined(_WIN32)
+extern "C" __declspec(dllexport)
+#else
+extern "C" __attribute__((visibility("default")))
+#endif
+int
+OrtCudaMatMulPackedIsPdlSupported() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return 0;
+  }
+  return onnxruntime::cuda::DeviceRunsSm90Kernels(
+             device, MatMulPackedFewRowGemvKernel<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16, true>)
+             ? 1
+             : 0;
 }
 
 }  // namespace cuda

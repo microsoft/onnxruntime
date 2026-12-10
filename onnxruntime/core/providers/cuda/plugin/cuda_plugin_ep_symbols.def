@@ -2,3 +2,4 @@
 EXPORTS
     CreateEpFactories
     ReleaseEpFactory
+    OrtCudaDecodeActiveRowsRunConfigKey

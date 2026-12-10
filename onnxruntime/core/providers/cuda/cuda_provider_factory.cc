@@ -20,6 +20,7 @@
 #include "core/providers/cuda/cuda_execution_provider_info.h"
 #include "core/providers/cuda/cuda_allocator.h"
 #include "core/providers/cuda/cuda_stream_handle.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/providers/cuda/gpu_data_transfer.h"
 #include "core/providers/cuda/shared_inc/cuda_memory_capacity.h"
 #include "core/providers/cuda/math/unary_elementwise_ops_impl.h"
@@ -448,6 +449,16 @@ CUDA_Provider* GetProvider() {
 }
 
 }  // namespace onnxruntime
+
+#if defined(_WIN32)
+extern "C" __declspec(dllexport)
+#else
+extern "C" __attribute__((visibility("default")))
+#endif
+const char*
+OrtCudaDecodeActiveRowsRunConfigKey() {
+  return onnxruntime::cuda::kDecodeActiveRowsRunConfig;
+}
 
 //
 // Plug-in EP infrastructure

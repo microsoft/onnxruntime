@@ -107,13 +107,15 @@ template <typename TIn, typename TOut>
 Status reduce_matrix_columns(cudaStream_t stream, const TIn* input, TOut* output, int m, int n, void* buffer, size_t buffer_size);
 
 /**
- * Computes ReduceSum for an arbitrary set of axes. This is the general fallback
- * for axis layouts that cannot be flattened into one of the optimized matrix
- * reductions above.
+ * Computes ReduceSum or ReduceMean for an arbitrary set of axes. This is the general
+ * cuDNN-free kernel path for axis layouts that cannot be flattened into one of the
+ * optimized 2D matrix reductions above, plus a vectorized fast path for contiguous
+ * middle-axis reductions [outer, reduce_count, inner].
  */
 template <typename T>
 Status reduce_sum_nd(cudaStream_t stream, const T* input, T* output,
-                     gsl::span<const int64_t> dims, gsl::span<const int64_t> axes);
+                     gsl::span<const int64_t> dims, gsl::span<const int64_t> axes,
+                     bool compute_mean = false);
 
 /** Computes ArgMax/ArgMin indices over the last dimension in a row-major matrix.
  *

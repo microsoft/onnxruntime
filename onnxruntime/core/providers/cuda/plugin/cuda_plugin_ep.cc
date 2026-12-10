@@ -13,6 +13,7 @@
 #include "onnxruntime_cxx_api.h"
 
 #include "cuda_ep_factory.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "ep/api.h"  // onnxruntime::ep::ApiInit(), onnxruntime::ep::Api()
 
 #ifndef _WIN32
@@ -135,6 +136,10 @@ EXPORT_SYMBOL OrtStatus* CreateEpFactories(
 EXPORT_SYMBOL OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
   delete static_cast<onnxruntime::cuda_plugin::CudaEpFactory*>(factory);
   return nullptr;
+}
+
+EXPORT_SYMBOL const char* OrtCudaDecodeActiveRowsRunConfigKey() {
+  return onnxruntime::cuda::kDecodeActiveRowsRunConfig;
 }
 
 }  // extern "C"
