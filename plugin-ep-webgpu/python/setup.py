@@ -24,7 +24,7 @@ def _macos_platform_tag_for_machine(plat: str, machine: str) -> str:
     library is built only for the host architecture. The minimum macOS version in `plat` comes from the packaged
     binaries and is kept.
     """
-    match = re.fullmatch(r"(macosx_\d+_\d+)_\w+", plat)
+    match = re.fullmatch(r"(macosx_\d+_\d+)_[a-z][a-z0-9_]*", plat)
     if match is None:
         raise ValueError(f"Unexpected macOS platform tag: {plat}")
     return f"{match.group(1)}_{machine}"
