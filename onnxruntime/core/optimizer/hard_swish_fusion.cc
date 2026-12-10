@@ -4,6 +4,7 @@
 #include "core/optimizer/hard_swish_fusion.h"
 
 #include <array>
+#include <cmath>
 
 #include "core/graph/graph_utils.h"
 #include "core/optimizer/initializer.h"
@@ -110,7 +111,7 @@ Status HardSwishFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     float min, max;
     if (!clip || !graph_utils::IsSupportedOptypeVersionAndDomain(*clip, "Clip", {11, 12, 13}) ||
         clip->InputDefs()[0] != add->OutputDefs()[0] ||
-        !optimizer_utils::GetClipConstantMinMax(graph, *clip, min, max) || min != 0.0f || max != 6.0f) {
+        !optimizer_utils::GetClipConstantMinMax(graph, *clip, min, max) || min != 0.0f || std::signbit(min) || max != 6.0f) {
       continue;
     }
 

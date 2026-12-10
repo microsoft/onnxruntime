@@ -1,9 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#if !defined(DISABLE_CONTRIB_OPS)
-
+#include <cmath>
+#include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -13,6 +14,7 @@
 #include "core/optimizer/graph_transformer_mgr.h"
 #include "core/optimizer/graph_transformer_utils.h"
 #include "core/optimizer/hard_swish_fusion.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/optimizer/webgpu_fusion_test_util.h"
 #include "test/test_environment.h"
 #include "test/unittest_util/framework_test_utils.h"
@@ -28,6 +30,7 @@ struct PatternOptions {
   bool scale_last = false;
   bool use_div = false;
   float offset = 3.0f;
+  float min = 0.0f;
   float max = 6.0f;
   float scale = 1.0f / 6.0f;
   int exposed_intermediate = -1;
@@ -35,28 +38,38 @@ struct PatternOptions {
   bool different_input = false;
   bool different_provider = false;
   bool with_conv = false;
+  bool conv_nhwc = false;
   bool broadcast_constant = false;
   bool scalar_input = false;
+  bool reciprocal_output = false;
+  std::vector<float> values;
 };
 
 template <typename T>
 void BuildPattern(ModelTestBuilder& builder, const PatternOptions& options = {}) {
+  const auto values = options.values.empty()
+                          ? std::vector<float>{-6.0f, -3.001f, -2.999f, -0.2f, 0.0f, 0.3f, 2.999f, 6.0f}
+                          : options.values;
+  std::vector<T> input_values;
+  input_values.reserve(values.size());
+  for (auto value : values) input_values.emplace_back(value);
   auto* input = options.scalar_input
                     ? builder.MakeInput<T>({}, {T(1.0f)})
-                    : builder.MakeInput<T>({1, 2, 4, 1},
-                                           {T(-6.0f), T(-3.001f), T(-2.999f), T(-0.2f),
-                                            T(0.0f), T(0.3f), T(2.999f), T(6.0f)});
+                    : builder.MakeInput<T>(options.conv_nhwc
+                                               ? std::vector<int64_t>{1, 1, static_cast<int64_t>(input_values.size()), 1}
+                                               : std::vector<int64_t>{1, 1, 1, static_cast<int64_t>(input_values.size())},
+                                           input_values);
   if (options.with_conv) {
     auto* conv_output = builder.MakeIntermediate();
     auto* weights = builder.MakeInitializer<T>({1, 1, 1, 1}, {T(1.0f)});
-    auto& conv = builder.AddNode("Conv", {input, weights}, {conv_output}, kMSInternalNHWCDomain);
+    auto& conv = builder.AddNode("Conv", {input, weights}, {conv_output}, options.conv_nhwc ? kMSInternalNHWCDomain : kOnnxDomain);
     conv.SetExecutionProviderType(kWebGpuExecutionProvider);
     input = conv_output;
   }
   auto* three = options.broadcast_constant
                     ? builder.MakeInitializer<T>({1, 1, 1, 1}, {T(options.offset)})
                     : builder.MakeScalarInitializer<T>(T(options.offset));
-  auto* zero = builder.MakeScalarInitializer<T>(T(0.0f));
+  auto* zero = builder.MakeScalarInitializer<T>(T(options.min));
   auto* six = builder.MakeScalarInitializer<T>(T(options.max));
   auto* scale = builder.MakeScalarInitializer<T>(T(options.use_div ? 6.0f : options.scale));
   NodeArg* intermediate[3];
@@ -88,6 +101,10 @@ void BuildPattern(ModelTestBuilder& builder, const PatternOptions& options = {})
     add_scale(intermediate[1], intermediate[2]);
     add_binary("Mul", intermediate[2], mul_input, output, options.swap_inputs);
   }
+  if (options.reciprocal_output) {
+    auto& reciprocal = builder.AddNode("Reciprocal", {output}, {builder.MakeOutput()});
+    reciprocal.SetExecutionProviderType(kWebGpuExecutionProvider);
+  }
 }
 
 std::unique_ptr<GraphTransformer> RegisteredFusion() {
@@ -114,6 +131,7 @@ void CheckPattern(const PatternOptions& options, bool expect_fusion, int opset =
     ORT_RETURN_IF_NOT(counts["HardSwish"] == (expect_fusion ? 1 : 0), "Unexpected HardSwish count");
     ORT_RETURN_IF_NOT(counts["Clip"] == (expect_fusion ? 0 : 1), "Unexpected Clip count");
     if (expect_fusion && options.with_conv) {
+#if !defined(DISABLE_CONTRIB_OPS)
       GraphTransformerManager manager(2);
       ORT_RETURN_IF_ERROR(manager.Register(std::make_unique<ConvActivationFusion>(), TransformerLevel::Level2));
       ORT_RETURN_IF_ERROR(manager.ApplyTransformers(graph, TransformerLevel::Level2,
@@ -121,6 +139,9 @@ void CheckPattern(const PatternOptions& options, bool expect_fusion, int opset =
       ORT_RETURN_IF_NOT(graph.NumberOfNodes() == 1, "Expected one fused Conv");
       const auto* activation = graph_utils::GetNodeAttribute(*graph.Nodes().begin(), "activation");
       ORT_RETURN_IF_NOT(activation && activation->s() == "HardSwish", "Missing fused Conv activation");
+#else
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Conv activation fusion requires contrib ops");
+#endif
     }
     return Status::OK();
   };
@@ -157,13 +178,16 @@ TEST(HardSwishFusionTest, FloatAndHalfVariants) {
   }
 }
 
+#if !defined(DISABLE_CONTRIB_OPS)
 TEST(HardSwishFusionTest, ConvDiamondFuses) {
   PatternOptions options;
   options.with_conv = true;
+  options.conv_nhwc = true;
   options.broadcast_constant = true;
   CheckPattern<float>(options, true);
   CheckPattern<MLFloat16>(options, true);
 }
+#endif
 
 TEST(HardSwishFusionTest, PreserveBroadcastOutputRank) {
   PatternOptions options;
@@ -183,6 +207,13 @@ TEST(HardSwishFusionTest, RejectIncorrectConstants) {
   options = {};
   options.scale = 0.2f;
   CheckPattern<float>(options, false);
+}
+
+TEST(HardSwishFusionTest, PreserveNegativeZeroClipMinimum) {
+  PatternOptions options;
+  options.min = -0.0f;
+  CheckPattern<float>(options, false);
+  CheckPattern<MLFloat16>(options, false);
 }
 
 TEST(HardSwishFusionTest, PreserveExposedIntermediates) {
@@ -212,19 +243,89 @@ TEST(HardSwishFusionTest, PreserveUnsupportedOpsetAndDtype) {
 
 #ifdef USE_WEBGPU
 template <typename T>
-void CheckWebGpuValues() {
+void CheckWebGpuValues(const PatternOptions& options = {}, double absolute_tolerance = 0.0,
+                       double relative_tolerance = 0.0) {
+  SCOPED_TRACE(::testing::Message() << "Conv=" << options.with_conv << ", Div=" << options.use_div);
   auto factory = [] { return DefaultWebGpuExecutionProvider(); };
   if (!factory()) {
     GTEST_SKIP() << "WebGPU execution provider is not available";
   }
-  auto check = [](InferenceSessionWrapper& session) {
+  auto check = [&options](InferenceSessionWrapper& session) {
     auto counts = CountOpsInGraph(session.GetGraph());
-    EXPECT_EQ(counts["HardSwish"], 1);
+    EXPECT_EQ(counts["HardSwish"], options.with_conv ? 0 : 1);
     EXPECT_EQ(counts["Clip"], 0);
   };
-  RunWebGpuFusionTransformerTest([](ModelTestBuilder& builder) { BuildPattern<T>(builder); }, check,
+  RunWebGpuFusionTransformerTest([&options](ModelTestBuilder& builder) { BuildPattern<T>(builder, options); }, check,
                                  TransformerLevel::Level1, TransformerLevel::Level2, 21,
-                                 0.005, 0.005, nullptr, factory);
+                                 absolute_tolerance, relative_tolerance, nullptr, factory,
+                                 [](SessionOptions& session_options) {
+                                   ORT_THROW_IF_ERROR(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+                                 });
+}
+
+template <typename T>
+void CheckWebGpuBoundaries(bool with_conv, bool use_div, float minimum) {
+  auto factory = [] { return DefaultWebGpuExecutionProvider(); };
+  if (!factory()) GTEST_SKIP() << "WebGPU execution provider is not available";
+  PatternOptions options;
+  options.with_conv = with_conv;
+  options.use_div = use_div;
+  options.min = minimum;
+  options.reciprocal_output = true;
+  options.values = {-65504.0f, -6.0f, -3.001953125f, -3.0f, -2.998046875f, -1.0f,
+                    -0.0f, 0.0f, 1.0f, 2.094f, 2.244140625f, 2.998046875f, 3.0f, 6.0f, 65504.0f};
+  NameMLValMap feeds;
+  std::vector<std::string> output_names;
+  auto build = [&](ModelTestBuilder& builder) {
+    BuildPattern<T>(builder, options);
+    feeds = builder.feeds_;
+    output_names = builder.output_names_;
+  };
+  auto check = [&](InferenceSessionWrapper& session) {
+    const bool expect_fusion = !std::signbit(minimum);
+    auto counts = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(counts["Clip"], expect_fusion ? 0 : 1);
+    EXPECT_EQ(counts["HardSwish"], expect_fusion && !with_conv ? 1 : 0);
+    if (expect_fusion && with_conv) {
+      bool fused_conv = false;
+      for (const auto& node : session.GetGraph().Nodes()) {
+        const auto* activation = graph_utils::GetNodeAttribute(node, "activation");
+        fused_conv |= activation && activation->s() == "HardSwish";
+      }
+      EXPECT_TRUE(fused_conv);
+    }
+    std::vector<OrtValue> actual;
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, feeds, output_names, &actual));
+    ASSERT_EQ(actual.size(), 2u);
+    auto as_float = [](T value) {
+      if constexpr (std::is_same_v<T, float>)
+        return value;
+      else
+        return value.ToFloat();
+    };
+    const auto* values = actual[0].Get<Tensor>().Data<T>();
+    const auto* reciprocals = actual[1].Get<Tensor>().Data<T>();
+    for (size_t i = 0; i < options.values.size(); ++i) {
+      SCOPED_TRACE(i);
+      if (options.values[i] <= -3.0f) {
+        const bool negative = !std::signbit(minimum) || options.values[i] == -3.0f;
+        EXPECT_EQ(as_float(values[i]), 0.0f);
+        EXPECT_EQ(std::signbit(as_float(values[i])), negative);
+        EXPECT_TRUE(std::isinf(as_float(reciprocals[i])));
+        EXPECT_EQ(std::signbit(as_float(reciprocals[i])), negative);
+      }
+    }
+  };
+  // Allow f32's last-bit differences and half rounding in division/Conv epilogues.
+  // Standalone half multiplication is checked exactly, including all finite inputs below.
+  const double relative_tolerance = std::is_same_v<T, float>
+                                        ? 2.0 * std::numeric_limits<float>::epsilon()
+                                        : (use_div || with_conv ? 2.0 / 1024.0 : 0.0);
+  RunWebGpuFusionTransformerTest(build, check, TransformerLevel::Level1, TransformerLevel::Level2,
+                                 21, 0.0, relative_tolerance, nullptr, factory,
+                                 [](SessionOptions& session_options) {
+                                   ORT_THROW_IF_ERROR(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+                                 });
 }
 
 TEST(HardSwishFusionTest, WebGpuFloatValues) {
@@ -234,9 +335,45 @@ TEST(HardSwishFusionTest, WebGpuFloatValues) {
 TEST(HardSwishFusionTest, WebGpuHalfValues) {
   CheckWebGpuValues<MLFloat16>();
 }
+
+TEST(HardSwishFusionTest, WebGpuBoundaryZerosAndReciprocals) {
+  for (bool use_div : {false, true}) {
+    for (float minimum : {0.0f, -0.0f}) {
+      CheckWebGpuBoundaries<float>(false, use_div, minimum);
+      CheckWebGpuBoundaries<MLFloat16>(false, use_div, minimum);
+    }
+  }
+}
+
+#if !defined(DISABLE_CONTRIB_OPS)
+TEST(HardSwishFusionTest, WebGpuConvBoundaryZerosAndReciprocals) {
+  for (bool use_div : {false, true}) {
+    CheckWebGpuBoundaries<float>(true, use_div, 0.0f);
+    CheckWebGpuBoundaries<MLFloat16>(true, use_div, 0.0f);
+  }
+}
+#endif
+
+TEST(HardSwishFusionTest, WebGpuAllFiniteHalfValues) {
+  PatternOptions options;
+  for (uint32_t bits = 0; bits <= 0xffff; ++bits) {
+    const float value = MLFloat16::FromBits(static_cast<uint16_t>(bits)).ToFloat();
+    if (std::isfinite(value)) options.values.push_back(value);
+  }
+  CheckWebGpuValues<MLFloat16>(options);
+  options.use_div = true;
+  CheckWebGpuValues<MLFloat16>(options, 0.0, 2.0 / 1024.0);
+#if !defined(DISABLE_CONTRIB_OPS)
+  // Conv epilogues can also differ by up to two half-subnormal ULPs.
+  constexpr double subnormal_tolerance = 0x1p-23;
+  options.with_conv = true;
+  options.use_div = false;
+  CheckWebGpuValues<MLFloat16>(options, subnormal_tolerance, 2.0 / 1024.0);
+  options.use_div = true;
+  CheckWebGpuValues<MLFloat16>(options, subnormal_tolerance, 2.0 / 1024.0);
+#endif
+}
 #endif
 
 }  // namespace
 }  // namespace onnxruntime::test
-
-#endif  // !defined(DISABLE_CONTRIB_OPS)

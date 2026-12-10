@@ -268,7 +268,21 @@ class HardSigmoid final : public UnaryElementwise {
 
 WEBGPU_ELEMENTWISE_KERNEL(HardSigmoid, 6, WebGpuSupportedFloatTypes())
 
-WEBGPU_ELEMENTWISE_IMPL(HardSwish, "hard_swish_v(a)", HardSwishImpl, ShaderUsage::UseElementTypeAlias)
+class HardSwish final : public UnaryElementwise {
+ public:
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(HardSwish);
+
+  explicit HardSwish(const OpKernelInfo& info)
+      : UnaryElementwise{info, "HardSwish", "hard_swish_v(a)", HardSwishImpl, ShaderUsage::UseElementTypeAlias} {}
+
+ protected:
+  Status ConfigureProgram(const ComputeContext& context, UnaryElementwiseProgram& program) const override {
+    if (context.Input(0)->IsDataType<MLFloat16>()) {
+      program.SetAdditionalImplementation(HardSwishFloat16Impl);
+    }
+    return UnaryElementwise::ConfigureProgram(context, program);
+  }
+};
 WEBGPU_ELEMENTWISE_KERNEL(HardSwish, 14, WebGpuSupportedFloatTypes())
 
 WEBGPU_ELEMENTWISE_IMPL(Sin, "sin(a)")

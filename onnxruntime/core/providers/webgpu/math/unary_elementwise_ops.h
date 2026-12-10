@@ -25,6 +25,8 @@ class UnaryElementwiseProgram final : public Program<UnaryElementwiseProgram> {
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
+  void SetAdditionalImplementation(std::string_view implementation) { additional_impl_ = implementation; }
+
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"vec_size", ProgramUniformVariableDataType::Uint32},  // output size
       {"attr", ProgramUniformVariableDataType::Float32});    // float type attribute(s)
@@ -129,10 +131,37 @@ fn hard_sigmoid_v(v: vec4<x_element_t>) -> vec4<x_element_t> {
 
 constexpr const char HardSwishImpl[] = R"(
 fn hard_swish_v(v: vec4<x_element_t>) -> vec4<x_element_t> {
+  // Keep the clipped form: a half-precision affine expression can be nonzero at -3.
   let alpha = x_element_t(1.0 / 6.0);
-  let beta_v = vec4<x_element_t>(x_element_t(0.5));
-  return v * max(vec4<x_element_t>(0.0),
-                 min(vec4<x_element_t>(1.0), alpha * v + beta_v));
+  let clipped = clamp(v + vec4<x_element_t>(3.0), vec4<x_element_t>(0.0), vec4<x_element_t>(6.0));
+  return select(v * (clipped * alpha), v, v >= vec4<x_element_t>(3.0));
+}
+)";
+
+constexpr const char HardSwishFloat16Impl[] = R"(
+// Float-to-half conversions need not use the rounding mode of native half arithmetic.
+// Finite values here stay below half overflow: the largest shifted input is 65504 + 3.
+fn hard_swish_round_f16(v: vec4<f32>) -> vec4<f32> {
+  let bits = bitcast<vec4<u32>>(v);
+  let sign = bits & vec4<u32>(0x80000000u);
+  let magnitude = bits & vec4<u32>(0x7fffffffu);
+  let normal = (magnitude + vec4<u32>(0xfffu) + ((magnitude >> vec4<u32>(13u)) & vec4<u32>(1u))) & vec4<u32>(0x7fffe000u);
+  let exponent = magnitude >> vec4<u32>(23u);
+  let shift = clamp(vec4<u32>(126u) - min(exponent, vec4<u32>(126u)), vec4<u32>(14u), vec4<u32>(24u));
+  let significand = (magnitude & vec4<u32>(0x7fffffu)) | vec4<u32>(0x800000u);
+  let bias = (vec4<u32>(1u) << (shift - vec4<u32>(1u))) - vec4<u32>(1u);
+  let rounded = (significand + bias + ((significand >> shift) & vec4<u32>(1u))) >> shift;
+  let subnormal = select(vec4<u32>(0u), rounded, exponent >= vec4<u32>(102u));
+  let subnormal_bits = bitcast<vec4<u32>>(vec4<f32>(subnormal) * 0.000000059604644775390625);
+  let result = bitcast<vec4<f32>>(sign | select(normal, subnormal_bits, magnitude < vec4<u32>(0x38800000u)));
+  return select(result, v, magnitude >= vec4<u32>(0x7f800000u));
+}
+fn hard_swish_v(v: vec4<x_element_t>) -> vec4<x_element_t> {
+  // Explicit quantization preserves the rounding of the separate Add and Mul kernels.
+  let shifted = hard_swish_round_f16(vec4<f32>(v) + vec4<f32>(3.0));
+  let clipped = clamp(shifted, vec4<f32>(0.0), vec4<f32>(6.0));
+  let scaled = hard_swish_round_f16(clipped * f32(x_element_t(1.0 / 6.0)));
+  return vec4<x_element_t>(hard_swish_round_f16(vec4<f32>(v) * scaled));
 }
 )";
 
