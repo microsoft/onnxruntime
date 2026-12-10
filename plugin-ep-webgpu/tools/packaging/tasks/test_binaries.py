@@ -72,6 +72,15 @@ class BuildPyCommandTest(unittest.TestCase):
         self.assertEqual(command[-3:], ["--use_vcpkg_ms_internal_asset_cache", "--cmake_extra_defines", "X=1"])
         self.assertNotIn("--use_vcpkg_ms_internal_asset_cache", self.cmake_defines(command))
 
+    def test_sets_macos_deployment_target_only_on_macos(self):
+        base_env = {"PATH": "path"}
+        self.assertEqual(
+            binaries._build_py_env("macos-arm64", base_env), {"PATH": "path", "MACOSX_DEPLOYMENT_TARGET": "14.0"}
+        )
+        for platform_id in ("win-x64", "linux-arm64"):
+            with self.subTest(platform=platform_id):
+                self.assertEqual(binaries._build_py_env(platform_id, base_env), base_env)
+
 
 class StageBinariesTest(unittest.TestCase):
     def setUp(self):

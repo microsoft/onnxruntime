@@ -10,7 +10,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from build_info import (
@@ -87,6 +87,15 @@ def _build_py_command(
     command += ["--cmake_extra_defines", *cmake_defines]
     command += extra_build_py_args
     return command
+
+
+def _build_py_env(platform_id: str, base_env: Mapping[str, str]) -> dict[str, str]:
+    """Return the environment for the build.py command."""
+    env = dict(base_env)
+    if platform_system(platform_id) == "Darwin":
+        # CMake and build.py (for vcpkg) read the minimum macOS version from this variable.
+        env["MACOSX_DEPLOYMENT_TARGET"] = _MACOSX_DEPLOYMENT_TARGET
+    return env
 
 
 def _build_output_dir(platform_id: str, build_dir: Path, config: str) -> Path:
@@ -170,7 +179,6 @@ def build_binaries(
     ort_source_dir = ort_source_dir.resolve()
 
     cmake_deps_mirror_dir = build_dir / "cmake-deps-mirror"
-    env = dict(os.environ)
     system = platform_system(platform_id)
     if system == "Windows":
         nuget_config = resolve_nuget_config(ort_source_dir, nuget_config)
@@ -178,8 +186,6 @@ def build_binaries(
             stage_dawn_agility_sdk(ort_source_dir, cmake_deps_mirror_dir, nuget_config)
         except (OSError, ValueError, subprocess.CalledProcessError) as e:
             raise PackagingError(f"Failed to stage the Dawn Agility SDK: {e}") from e
-    elif system == "Darwin":
-        env["_MACOSX_DEPLOYMENT_TARGET"] = _MACOSX_DEPLOYMENT_TARGET
 
     command = _build_py_command(
         platform_id,
@@ -190,7 +196,7 @@ def build_binaries(
         cmake_deps_mirror_dir,
         extra_build_py_args,
     )
-    run_command(command, env=env)
+    run_command(command, env=_build_py_env(platform_id, os.environ))
 
     _stage_binaries(platform_id, _build_output_dir(platform_id, build_dir, info.config), output_dir / "bin")
     write_build_info(info, output_dir / BUILD_INFO_FILENAME)
