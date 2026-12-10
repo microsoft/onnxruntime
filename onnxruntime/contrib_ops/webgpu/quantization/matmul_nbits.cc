@@ -376,12 +376,11 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
                                           weight_index_indirect, nullptr, lora_t, lora_b, lora_b_scales);
   }
 
-  // On FP32 only GPUs and Qualcomm GPUs, integer math is faster than FP32 therefore always use DP4A independent of
-  // length of M. DP4A Q2 path now supports custom zero points via a 1024-entry LUT (4 zero-point sections × 256 byte
-  // values).
+  // For FP32 outputs, Qualcomm, and AMD, the DP4A selector permits any M when
+  // the shape and device support it. DP4A Q2 supports custom zero points via a
+  // 1024-entry LUT (4 zero-point sections × 256 byte values).
   if (!has_qlora_down &&
-      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, components_a, M,
-                                    has_weight_idx_indirect, y)) {
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, components_a, M, y)) {
     return ApplyDP4AMatrixMatMulNBits(a, b, scales, zero_points, bias, batch_count, M, dispatch_M, N, K, block_size,
                                       zero_blocks_per_col, kMinMForTileOptimization, static_cast<uint32_t>(nbits),
                                       context, y, weight_index, weight_index_indirect, quantized_input, lora_t, lora_b,

@@ -13,6 +13,8 @@ class ShaderVariableHelper;
 
 namespace onnxruntime::contrib::webgpu {
 
+struct DP4AQuantizedInput;
+
 // These C++ generation helpers append reusable WGSL fragments to the caller's
 // shader. They do not create standalone GPU programs or dispatch GPU work.
 //
@@ -51,6 +53,7 @@ Status ValidateQLoRAPackedAdapters(const Tensor* aq, const Tensor* bq, int64_t k
 Status ApplyMatMulNBitsQLoRA(const Tensor* x, const Tensor* w, const Tensor* s,
                              const Tensor* aq, const Tensor* as, const Tensor* bq, const Tensor* bs,
                              int64_t k, int64_t n, int64_t accuracy_level,
-                             onnxruntime::webgpu::ComputeContext& context, Tensor* y);
+                             onnxruntime::webgpu::ComputeContext& context, Tensor* y,
+                             DP4AQuantizedInput* quantized_input = nullptr);
 
 }  // namespace onnxruntime::contrib::webgpu

@@ -6,6 +6,7 @@
 #include "core/optimizer/graph_transformer_mgr.h"
 #include "core/optimizer/matmul_nbits_qkv_fusion.h"
 #include "core/optimizer/utils.h"
+#include "contrib_ops/webgpu/quantization/matmul_nbits_common.h"
 #include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 
@@ -128,59 +129,65 @@ Status CheckMatMulNBitsQkvPatternNotFusedGraph(Graph& graph) {
 void BuildMatMulNBitsQkvWebGpuPatternImpl(ModelTestBuilder& builder, bool with_skip_input, bool with_skip_output,
                                           SkipNormVariant skip_norm_variant = SkipNormVariant::kDefault,
                                           MatMulBiasVariant matmul_bias_variant = MatMulBiasVariant::kNone,
-                                          bool qlora = false, bool empty_adapter = false) {
-  const int64_t k = qlora ? 32 : 16;
-  constexpr int64_t q_n = 8;
-  constexpr int64_t kv_n = 4;
+                                          bool qlora = false, bool empty_adapter = false, int64_t multirow_m = 0) {
+  const int64_t k = multirow_m != 0 ? 128 : (qlora ? 32 : 16);
+  const int64_t q_n = multirow_m != 0 ? 32 : 8;
+  const int64_t kv_n = multirow_m != 0 ? 16 : 4;
   constexpr int64_t block_size = 32;
   constexpr int64_t bits = 4;
   constexpr int64_t accuracy_level = 4;
   constexpr int64_t blob_size = block_size * bits / 8;
 
-  NodeArg* input = qlora ? builder.MakeInput<MLFloat16>({1, k}, MLFloat16(-1.0f), MLFloat16(1.0f))
-                         : builder.MakeInput<MLFloat16>(
-                               std::vector<int64_t>{1, k},
-                               std::vector<MLFloat16>{
-                                   MLFloat16(-1.0f), MLFloat16(-0.875f), MLFloat16(-0.75f), MLFloat16(-0.625f),
-                                   MLFloat16(-0.5f), MLFloat16(-0.375f), MLFloat16(-0.25f), MLFloat16(-0.125f),
-                                   MLFloat16(0.125f), MLFloat16(0.25f), MLFloat16(0.375f), MLFloat16(0.5f),
-                                   MLFloat16(0.625f), MLFloat16(0.75f), MLFloat16(0.875f), MLFloat16(1.0f)});
+  const std::vector<int64_t> input_shape = multirow_m != 0 ? std::vector<int64_t>{2, multirow_m, k}
+                                                           : std::vector<int64_t>{1, k};
+  NodeArg* input = (qlora || multirow_m != 0)
+                       ? builder.MakeInput<MLFloat16>(input_shape, MLFloat16(-1.0f), MLFloat16(1.0f))
+                       : builder.MakeInput<MLFloat16>(
+                             std::vector<int64_t>{1, k},
+                             std::vector<MLFloat16>{
+                                 MLFloat16(-1.0f), MLFloat16(-0.875f), MLFloat16(-0.75f), MLFloat16(-0.625f),
+                                 MLFloat16(-0.5f), MLFloat16(-0.375f), MLFloat16(-0.25f), MLFloat16(-0.125f),
+                                 MLFloat16(0.125f), MLFloat16(0.25f), MLFloat16(0.375f), MLFloat16(0.5f),
+                                 MLFloat16(0.625f), MLFloat16(0.75f), MLFloat16(0.875f), MLFloat16(1.0f)});
   std::vector<MLFloat16> skip_values{
       MLFloat16(1.0f), MLFloat16(0.875f), MLFloat16(0.75f), MLFloat16(0.625f),
       MLFloat16(0.5f), MLFloat16(0.375f), MLFloat16(0.25f), MLFloat16(0.125f),
       MLFloat16(-0.125f), MLFloat16(-0.25f), MLFloat16(-0.375f), MLFloat16(-0.5f),
       MLFloat16(-0.625f), MLFloat16(-0.75f), MLFloat16(-0.875f), MLFloat16(-1.0f)};
   skip_values.resize(static_cast<size_t>(k), MLFloat16(0.125f));
-  NodeArg* skip_input = with_skip_input
-                            ? builder.MakeInput<MLFloat16>(std::vector<int64_t>{1, k}, skip_values)
-                            : nullptr;
+  NodeArg* skip_input = with_skip_input ? builder.MakeInput<MLFloat16>(input_shape, skip_values) : nullptr;
 
   NodeArg* norm_scale = builder.MakeInitializer<MLFloat16>({k}, MLFloat16(1.0f), MLFloat16(1.0f));
-  NodeArg* q_weight = builder.MakeInitializer<uint8_t>({q_n, 1, blob_size}, uint8_t{0}, uint8_t{15});
-  NodeArg* q_scale = builder.MakeInitializer<MLFloat16>({q_n, 1}, MLFloat16(1.0f), MLFloat16(1.0f));
+  const int64_t blocks_per_col = (k + block_size - 1) / block_size;
+  NodeArg* q_weight = builder.MakeInitializer<uint8_t>({q_n, blocks_per_col, blob_size}, uint8_t{0}, uint8_t{15});
+  NodeArg* q_scale = builder.MakeInitializer<MLFloat16>({q_n, blocks_per_col}, MLFloat16(1.0f), MLFloat16(1.0f));
   NodeArg* q_bias = (matmul_bias_variant == MatMulBiasVariant::kQOnly)
                         ? builder.MakeInitializer<MLFloat16>({q_n}, MLFloat16(0.0f), MLFloat16(0.0f))
                         : builder.MakeOptionalTensor();
-  NodeArg* k_weight = builder.MakeInitializer<uint8_t>({kv_n, 1, blob_size}, uint8_t{0}, uint8_t{15});
-  NodeArg* k_scale = builder.MakeInitializer<MLFloat16>({kv_n, 1}, MLFloat16(1.0f), MLFloat16(1.0f));
+  NodeArg* k_weight = builder.MakeInitializer<uint8_t>({kv_n, blocks_per_col, blob_size}, uint8_t{0}, uint8_t{15});
+  NodeArg* k_scale = builder.MakeInitializer<MLFloat16>({kv_n, blocks_per_col}, MLFloat16(1.0f), MLFloat16(1.0f));
   NodeArg* k_bias = (matmul_bias_variant == MatMulBiasVariant::kKOnly)
                         ? builder.MakeInitializer<MLFloat16>({kv_n}, MLFloat16(0.0f), MLFloat16(0.0f))
                         : builder.MakeOptionalTensor();
-  NodeArg* v_weight = builder.MakeInitializer<uint8_t>({kv_n, 1, blob_size}, uint8_t{0}, uint8_t{15});
-  NodeArg* v_scale = builder.MakeInitializer<MLFloat16>({kv_n, 1}, MLFloat16(1.0f), MLFloat16(1.0f));
+  NodeArg* v_weight = builder.MakeInitializer<uint8_t>({kv_n, blocks_per_col, blob_size}, uint8_t{0}, uint8_t{15});
+  NodeArg* v_scale = builder.MakeInitializer<MLFloat16>({kv_n, blocks_per_col}, MLFloat16(1.0f), MLFloat16(1.0f));
   NodeArg* v_bias = (matmul_bias_variant == MatMulBiasVariant::kVOnly)
                         ? builder.MakeInitializer<MLFloat16>({kv_n}, MLFloat16(0.0f), MLFloat16(0.0f))
                         : builder.MakeOptionalTensor();
   NodeArg* optional_tensor = builder.MakeOptionalTensor();
 
-  NodeArg* norm_out = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{1, k});
+  NodeArg* norm_out = builder.MakeIntermediate<MLFloat16>(input_shape);
   NodeArg* optional_norm_output_1 = builder.MakeOptionalTensor();
   NodeArg* optional_norm_output_2 = builder.MakeOptionalTensor();
-  NodeArg* residual_out = (with_skip_input && with_skip_output) ? builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{1, k}) : nullptr;
-  NodeArg* q_output = builder.MakeOutput<MLFloat16>(std::vector<int64_t>{1, q_n});
-  NodeArg* k_output = builder.MakeOutput<MLFloat16>(std::vector<int64_t>{1, kv_n});
-  NodeArg* v_output = builder.MakeOutput<MLFloat16>(std::vector<int64_t>{1, kv_n});
-  NodeArg* residual_passthrough = (with_skip_input && with_skip_output) ? builder.MakeOutput<MLFloat16>(std::vector<int64_t>{1, k}) : nullptr;
+  NodeArg* residual_out = (with_skip_input && with_skip_output) ? builder.MakeIntermediate<MLFloat16>(input_shape) : nullptr;
+  const std::vector<int64_t> q_output_shape = multirow_m != 0 ? std::vector<int64_t>{2, multirow_m, q_n}
+                                                              : std::vector<int64_t>{1, q_n};
+  const std::vector<int64_t> kv_output_shape = multirow_m != 0 ? std::vector<int64_t>{2, multirow_m, kv_n}
+                                                               : std::vector<int64_t>{1, kv_n};
+  NodeArg* q_output = builder.MakeOutput<MLFloat16>(q_output_shape);
+  NodeArg* k_output = builder.MakeOutput<MLFloat16>(kv_output_shape);
+  NodeArg* v_output = builder.MakeOutput<MLFloat16>(kv_output_shape);
+  NodeArg* residual_passthrough = (with_skip_input && with_skip_output) ? builder.MakeOutput<MLFloat16>(input_shape) : nullptr;
 
   NodeAttributes q_attrs = MakeMatMulNBitsAttrs(k, q_n, block_size, bits, accuracy_level);
   NodeAttributes kv_attrs = MakeMatMulNBitsAttrs(k, kv_n, block_size, bits, accuracy_level);
@@ -244,6 +251,16 @@ void BuildMatMulNBitsQkvWebGpuPatternImpl(ModelTestBuilder& builder, bool with_s
 
 void BuildMatMulNBitsQkvWebGpuPattern(ModelTestBuilder& builder) {
   BuildMatMulNBitsQkvWebGpuPatternImpl(builder, false, false);
+}
+
+void BuildMatMulNBitsQkvWebGpuMultirowM2(ModelTestBuilder& builder) {
+  BuildMatMulNBitsQkvWebGpuPatternImpl(builder, false, false, SkipNormVariant::kDefault,
+                                       MatMulBiasVariant::kNone, false, false, 2);
+}
+
+void BuildMatMulNBitsQkvWebGpuMultirowM4(ModelTestBuilder& builder) {
+  BuildMatMulNBitsQkvWebGpuPatternImpl(builder, false, false, SkipNormVariant::kDefault,
+                                       MatMulBiasVariant::kNone, false, false, 4);
 }
 
 void BuildQLoRAQkvActive(ModelTestBuilder& builder) {
@@ -434,6 +451,28 @@ TEST_F(GraphTransformationTests, MatMulNBitsQkvFusionMatchesUnfusedWebGpuResults
       5e-3,
       std::make_unique<MatMulNBitsQkvFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
       []() { return DefaultWebGpuExecutionProvider(); });
+}
+
+TEST_F(GraphTransformationTests, MatMulNBitsQkvFusionMatchesUnfusedMultirowDp4aResults) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep || !contrib::webgpu::HasDP4ADeviceSupport(ep->GetDeviceId())) {
+    GTEST_SKIP() << "WebGPU DP4A unavailable in this build.";
+  }
+
+  auto check_transformed_graph = [](InferenceSessionWrapper& session) {
+    ASSERT_STATUS_OK(CheckMatMulNBitsQkvFusedGraphImpl(session.GetGraph(),
+                                                       /*expect_skip_sln_output=*/false,
+                                                       /*expect_skip_input=*/false));
+  };
+
+  for (const auto& build_test_case : {BuildMatMulNBitsQkvWebGpuMultirowM2,
+                                      BuildMatMulNBitsQkvWebGpuMultirowM4}) {
+    RunWebGpuFusionTransformerTest(
+        build_test_case, check_transformed_graph, TransformerLevel::Level1, TransformerLevel::Level2,
+        21, 3e-2, 1e-2,
+        std::make_unique<MatMulNBitsQkvFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        []() { return DefaultWebGpuExecutionProvider(); });
+  }
 }
 
 TEST_F(GraphTransformationTests, MatMulNBitsQkvFusionFusesSkipWebGpuPattern) {
