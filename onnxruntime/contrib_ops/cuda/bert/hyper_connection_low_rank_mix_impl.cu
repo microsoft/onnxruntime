@@ -1158,8 +1158,8 @@ __global__ void __launch_bounds__(kThreads, ROWS >= 4 ? 3 : 4)
   static_assert(kRank == 320 || kRank == 256, "HcUpPreHc8Kernel supports rank 320 or 256");
   constexpr int branches = 4;
   constexpr int rank = kRank;
-  constexpr int kLoadIters = rank / 64;      // 5 for 320, 4 for 256
-  constexpr int kScaleGroups = rank / 32;    // 10 for 320, 8 for 256
+  constexpr int kLoadIters = rank / 64;                      // 5 for 320, 4 for 256
+  constexpr int kScaleGroups = rank / 32;                    // 10 for 320, 8 for 256
   constexpr int kScaleChunks = kScaleGroups * branches * 2;  // 80 for 320, 64 for 256
   const int hb = blockIdx.x;
   const int64_t row0 = static_cast<int64_t>(blockIdx.z) * ROWS;
