@@ -5040,7 +5040,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 ### <a name="com.microsoft.MatMulPacked"></a><a name="com.microsoft.matmulpacked">**com.microsoft.MatMulPacked**</a>
 
   Matrix multiplication Y = A @ B^T where B is a 2D block-packed weight tensor.
-  Complete dequantized weights are rounded to A's dtype before multiplication by default. CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. Prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, including when using float32 scratch buffers. Kernel reduction orders can still differ. CUDA execution requires weights in device memory.
+  Complete dequantized weights are rounded to A's dtype before multiplication by default. CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. For F16 weights with BF16 activations, M <= 8 and N <= 256, the small-N CUDA GEMV always uses the original F16 weights regardless of this option. Prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, including when using float32 scratch buffers. Kernel reduction orders can still differ. CUDA execution requires weights in device memory.
   Supported format IDs and their stable byte layouts are defined in the [packed-weight format contract](https://github.com/microsoft/onnxruntime/blob/main/docs/PackedWeightFormats.md).
 
 #### Version
@@ -5055,9 +5055,13 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>N</tt> : int (required)</dt>
 <dd>Output dimension.</dd>
 <dt><tt>activation_type</tt> : string</dt>
-<dd>Optional epilogue activation applied after rounding Y to T1: 'none' (default), 'relu2' ('relu_squared' alias), or 'silu'.</dd>
+<dd>Optional epilogue activation applied after rounding Y to T1: 'none' (default), 'relu2' ('relu_squared' alias), 'silu' ('swish' alias), or 'softcap'.</dd>
+<dt><tt>output_dtype</tt> : int</dt>
+<dd>Optional TensorProto::DataType override for output Y (0 = same as A, 1 = FLOAT, or A's native type: 10 = FLOAT16 when A is FLOAT16, 16 = BFLOAT16 when A is BFLOAT16).</dd>
 <dt><tt>packed_type</tt> : int (required)</dt>
 <dd>Stable packed-format ID for B from the packed-weight format contract. Only listed IDs are supported.</dd>
+<dt><tt>softcap</tt> : float</dt>
+<dd>Optional logit softcap scale (> 0) applied as softcap * tanh(y / softcap) after rounding to T1.</dd>
 </dl>
 
 #### Inputs (2 - 3)
@@ -5074,7 +5078,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 #### Outputs
 
 <dl>
-<dt><tt>Y</tt> : T1</dt>
+<dt><tt>Y</tt> : TOut</dt>
 <dd>Output activations [..., N].</dd>
 </dl>
 
@@ -5087,6 +5091,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Packed byte storage.</dd>
 <dt><tt>Tscale</tt> : tensor(float)</dt>
 <dd>Global scale type.</dd>
+<dt><tt>TOut</tt> : tensor(bfloat16), tensor(float16), tensor(float)</dt>
+<dd>Output tensor type.</dd>
 </dl>
 
 
