@@ -63,7 +63,10 @@ test.each(['android', 'ios'])('EPContext navigation taps the unique button on %s
   await initialize();
   await scenarios.get('EPContext data read test should run successfully')();
 
-  expect(element).toHaveBeenNthCalledWith(1, { id: 'ep-context-data-read-test-button' });
+  expect(element).toHaveBeenNthCalledWith(
+    1,
+    platform === 'android' ? { id: 'ep-context-data-read-test-button' } : { text: 'EPContext Data Read Test' },
+  );
   expect(element.mock.results[0].value.tap).toHaveBeenCalledTimes(1);
   expect(waitFor).toHaveBeenCalledWith({ tap: expect.any(Function) });
   expect(waitFor.mock.results[0].value.toHaveText).toHaveBeenCalledWith('14/14 checks passed');

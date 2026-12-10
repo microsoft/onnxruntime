@@ -2736,8 +2736,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
     SparseAttention, 1,
     OpSchema()
         .SetDoc(SparseAttention_ver1_doc)
-        .Attr("num_heads", "Number of attention heads for query", AttributeProto::INT)
-        .Attr("kv_num_heads", "Number of attention heads for key and value", AttributeProto::INT)
+        .Attr("num_heads", "Positive number of query heads. Must be divisible by kv_num_heads.", AttributeProto::INT)
+        .Attr("kv_num_heads", "Positive number of attention heads for key and value.", AttributeProto::INT)
         .Attr("scale", "Scaling factor applied prior to softmax. The default value is 1/sqrt(head_size)", AttributeProto::FLOAT,
               OPTIONAL_VALUE)
         .Attr("sparse_block_size", "Number of tokens per sparse block. Choices: 16, 32, 64, 128", AttributeProto::INT)
