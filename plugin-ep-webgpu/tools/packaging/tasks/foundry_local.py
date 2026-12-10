@@ -13,10 +13,10 @@ from build_info import PackagingError, filename_version, select_platform_artifac
 
 from tasks._common import prepare_output_dir
 
-NATIVE_LIBRARY_SUFFIXES = (".dll", ".so", ".dylib")
+_NATIVE_LIBRARY_SUFFIXES = (".dll", ".so", ".dylib")
 # Windows packages bundle the D3D12 Agility SDK runtime in this subdirectory.
-AGILITY_SDK_DIR = "D3D12"
-AGILITY_SDK_FILES = ("D3D12Core.dll", "d3d12SDKLayers.dll")
+_AGILITY_SDK_DIR = "D3D12"
+_AGILITY_SDK_FILES = ("D3D12Core.dll", "d3d12SDKLayers.dll")
 
 
 def _zip_entries(platform_id: str, bin_dir: Path) -> list[tuple[Path, str]]:
@@ -27,14 +27,14 @@ def _zip_entries(platform_id: str, bin_dir: Path) -> list[tuple[Path, str]]:
     entries = [
         (path, path.name)
         for path in sorted(bin_dir.iterdir())
-        if path.is_file() and path.suffix.lower() in NATIVE_LIBRARY_SUFFIXES
+        if path.is_file() and path.suffix.lower() in _NATIVE_LIBRARY_SUFFIXES
     ]
     if not entries:
         raise PackagingError(f"No native libraries found for {platform_id} in {bin_dir}")
 
     if platform_id.startswith("win-"):
-        agility_sdk_dir = bin_dir / AGILITY_SDK_DIR
-        missing = [name for name in AGILITY_SDK_FILES if not (agility_sdk_dir / name).is_file()]
+        agility_sdk_dir = bin_dir / _AGILITY_SDK_DIR
+        missing = [name for name in _AGILITY_SDK_FILES if not (agility_sdk_dir / name).is_file()]
         if missing:
             raise PackagingError(f"Missing Agility SDK binaries for {platform_id} in {agility_sdk_dir}: {missing}")
         entries += [

@@ -29,13 +29,13 @@ from tasks._common import prepare_output_dir, resolve_nuget_config, run_command
 sys.path.insert(0, str(PLUGIN_EP_ROOT))
 from _packaging_utils import get_plugin_binaries
 
-MACOSX_DEPLOYMENT_TARGET = "14.0"
-NATIVE_LIBRARY_SUFFIXES = (".dll", ".so", ".dylib")
-AGILITY_SDK_DIR = "D3D12"
-WINDOWS_PLUGIN_PDB = Path("onnxruntime_providers_webgpu.pdb")
+_MACOSX_DEPLOYMENT_TARGET = "14.0"
+_NATIVE_LIBRARY_SUFFIXES = (".dll", ".so", ".dylib")
+_AGILITY_SDK_DIR = "D3D12"
+_WINDOWS_PLUGIN_PDB = Path("onnxruntime_providers_webgpu.pdb")
 
 
-def build_py_command(
+def _build_py_command(
     platform_id: str,
     config: str,
     package_version: str,
@@ -89,14 +89,14 @@ def build_py_command(
     return command
 
 
-def build_output_dir(platform_id: str, build_dir: Path, config: str) -> Path:
+def _build_output_dir(platform_id: str, build_dir: Path, config: str) -> Path:
     # The Visual Studio generator adds a per-config subdirectory.
     if platform_system(platform_id) == "Windows":
         return build_dir / config / config
     return build_dir / config
 
 
-def get_binary_arch(path: Path) -> str | None:
+def _get_binary_arch(path: Path) -> str | None:
     """Return the architecture ("x64" or "arm64") of a PE, ELF or thin Mach-O binary, or None if not recognized."""
     with path.open("rb") as f:
         header = f.read(64)
@@ -120,12 +120,12 @@ def get_binary_arch(path: Path) -> str | None:
     return None
 
 
-def stage_binaries(platform_id: str, source_dir: Path, bin_dir: Path) -> None:
+def _stage_binaries(platform_id: str, source_dir: Path, bin_dir: Path) -> None:
     """Copy the files that ship from the build output to `bin_dir` and check their architecture."""
     system = platform_system(platform_id)
     required = list(get_plugin_binaries(system, include_agility_sdk_files=system == "Windows"))
     if system == "Windows":
-        required.append(WINDOWS_PLUGIN_PDB)
+        required.append(_WINDOWS_PLUGIN_PDB)
 
     missing = [str(path) for path in required if not (source_dir / path).is_file()]
     if missing:
@@ -138,13 +138,13 @@ def stage_binaries(platform_id: str, source_dir: Path, bin_dir: Path) -> None:
         shutil.copy2(source_dir / relative_path, destination)
     if system == "Windows":
         # Keep any other Agility SDK runtime files that the build placed next to the required DLLs.
-        shutil.copytree(source_dir / AGILITY_SDK_DIR, bin_dir / AGILITY_SDK_DIR, dirs_exist_ok=True)
+        shutil.copytree(source_dir / _AGILITY_SDK_DIR, bin_dir / _AGILITY_SDK_DIR, dirs_exist_ok=True)
 
     expected_arch = platform_id.split("-", 1)[1]
     for path in sorted(bin_dir.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in NATIVE_LIBRARY_SUFFIXES:
+        if not path.is_file() or path.suffix.lower() not in _NATIVE_LIBRARY_SUFFIXES:
             continue
-        arch = get_binary_arch(path)
+        arch = _get_binary_arch(path)
         if arch != expected_arch:
             raise PackagingError(f"{path} has architecture {arch}, expected {expected_arch} for {platform_id}.")
         print(f"Staged {path.relative_to(bin_dir).as_posix()} ({arch})")
@@ -179,9 +179,9 @@ def build_binaries(
         except (OSError, ValueError, subprocess.CalledProcessError) as e:
             raise PackagingError(f"Failed to stage the Dawn Agility SDK: {e}") from e
     elif system == "Darwin":
-        env["MACOSX_DEPLOYMENT_TARGET"] = MACOSX_DEPLOYMENT_TARGET
+        env["_MACOSX_DEPLOYMENT_TARGET"] = _MACOSX_DEPLOYMENT_TARGET
 
-    command = build_py_command(
+    command = _build_py_command(
         platform_id,
         info.config,
         info.package_version,
@@ -192,7 +192,7 @@ def build_binaries(
     )
     run_command(command, env=env)
 
-    stage_binaries(platform_id, build_output_dir(platform_id, build_dir, info.config), output_dir / "bin")
+    _stage_binaries(platform_id, _build_output_dir(platform_id, build_dir, info.config), output_dir / "bin")
     write_build_info(info, output_dir / BUILD_INFO_FILENAME)
     version_marker_dir = output_dir / "version"
     version_marker_dir.mkdir()

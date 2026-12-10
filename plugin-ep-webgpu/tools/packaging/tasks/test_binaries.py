@@ -36,7 +36,7 @@ def macho_bytes(cpu_type):
 
 class BuildPyCommandTest(unittest.TestCase):
     def command(self, platform_id, extra=()):
-        return binaries.build_py_command(
+        return binaries._build_py_command(
             platform_id, "Release", "1.2.3", Path("build"), Path("ort"), Path("mirror"), list(extra)
         )
 
@@ -100,7 +100,7 @@ class StageBinariesTest(unittest.TestCase):
 
     def test_stages_windows_binaries_and_agility_sdk_directory(self):
         self.write_windows_outputs("arm64")
-        binaries.stage_binaries("win-arm64", self.source_dir, self.bin_dir)
+        binaries._stage_binaries("win-arm64", self.source_dir, self.bin_dir)
         self.assertEqual(
             self.staged_files(),
             [
@@ -116,12 +116,12 @@ class StageBinariesTest(unittest.TestCase):
     def test_rejects_binary_for_another_architecture(self):
         self.write_windows_outputs("arm64", dxcompiler_arch="x64")
         with self.assertRaisesRegex(PackagingError, r"dxcompiler\.dll has architecture x64, expected arm64"):
-            binaries.stage_binaries("win-arm64", self.source_dir, self.bin_dir)
+            binaries._stage_binaries("win-arm64", self.source_dir, self.bin_dir)
 
     def test_rejects_missing_output(self):
         self.write("onnxruntime_providers_webgpu.dll", pe_bytes("x64"))
         with self.assertRaisesRegex(PackagingError, "dxcompiler.dll"):
-            binaries.stage_binaries("win-x64", self.source_dir, self.bin_dir)
+            binaries._stage_binaries("win-x64", self.source_dir, self.bin_dir)
 
     def test_stages_linux_and_macos_binaries(self):
         for platform_id, name, content in (
@@ -130,7 +130,7 @@ class StageBinariesTest(unittest.TestCase):
         ):
             with self.subTest(platform=platform_id):
                 self.write(name, content)
-                binaries.stage_binaries(platform_id, self.source_dir, self.bin_dir)
+                binaries._stage_binaries(platform_id, self.source_dir, self.bin_dir)
                 self.assertIn(name, self.staged_files())
 
     def test_binary_arch(self):
@@ -143,7 +143,7 @@ class StageBinariesTest(unittest.TestCase):
             with self.subTest(expected=expected):
                 path = self.root / "binary"
                 path.write_bytes(content)
-                self.assertEqual(binaries.get_binary_arch(path), expected)
+                self.assertEqual(binaries._get_binary_arch(path), expected)
 
 
 if __name__ == "__main__":

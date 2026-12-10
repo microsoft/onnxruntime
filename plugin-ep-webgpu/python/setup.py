@@ -17,7 +17,7 @@ from setuptools.command.bdist_wheel import bdist_wheel
 from setuptools.dist import Distribution
 
 
-def macos_platform_tag_for_machine(plat: str, machine: str) -> str:
+def _macos_platform_tag_for_machine(plat: str, machine: str) -> str:
     """Return a macOS platform tag with its architecture replaced by `machine`.
 
     setuptools takes the architecture from the Python interpreter, which can be "universal2" even though the packaged
@@ -36,7 +36,7 @@ class PlatformBdistWheel(bdist_wheel):
     def get_tag(self):
         _, _, plat = super().get_tag()
         if sys.platform == "darwin":
-            plat = macos_platform_tag_for_machine(plat, platform.machine())
+            plat = _macos_platform_tag_for_machine(plat, platform.machine())
         return "py3", "none", plat
 
 

@@ -26,7 +26,7 @@ class TestNuGetConfigTest(unittest.TestCase):
                 encoding="utf-8",
             )
             output = root / "nuget.config"
-            nuget.write_test_nuget_config(output, ort_config, root / "feed", root / "packages")
+            nuget._write_test_nuget_config(output, ort_config, root / "feed", root / "packages")
 
             config = ET.parse(output).getroot()
             self.assertEqual(

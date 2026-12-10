@@ -20,14 +20,14 @@ class MacosPlatformTagTest(unittest.TestCase):
         setup_module = load_setup_module()
         for plat in ("macosx_14_0_universal2", "macosx_14_0_x86_64", "macosx_14_0_arm64"):
             with self.subTest(plat=plat):
-                self.assertEqual(setup_module.macos_platform_tag_for_machine(plat, "arm64"), "macosx_14_0_arm64")
+                self.assertEqual(setup_module._macos_platform_tag_for_machine(plat, "arm64"), "macosx_14_0_arm64")
         self.assertEqual(
-            setup_module.macos_platform_tag_for_machine("macosx_11_0_universal2", "x86_64"), "macosx_11_0_x86_64"
+            setup_module._macos_platform_tag_for_machine("macosx_11_0_universal2", "x86_64"), "macosx_11_0_x86_64"
         )
 
     def test_rejects_non_macos_tag(self):
         with self.assertRaises(ValueError):
-            load_setup_module().macos_platform_tag_for_machine("linux_x86_64", "arm64")
+            load_setup_module()._macos_platform_tag_for_machine("linux_x86_64", "arm64")
 
 
 if __name__ == "__main__":

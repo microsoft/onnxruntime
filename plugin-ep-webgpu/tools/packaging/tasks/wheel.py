@@ -20,12 +20,12 @@ from build_info import (
 
 from tasks._common import create_venv, find_single_file, prepare_output_dir, run_command
 
-PYTHON_PACKAGE_DIR = PLUGIN_EP_ROOT / "python"
-BUILD_WHEEL_SCRIPT = PYTHON_PACKAGE_DIR / "build_wheel.py"
-BUILD_WHEEL_REQUIREMENTS = PYTHON_PACKAGE_DIR / "requirements-build-wheel.txt"
-TEST_SCRIPT = PYTHON_PACKAGE_DIR / "test" / "test_webgpu_plugin_ep.py"
-WHEEL_PATTERN = "onnxruntime_ep_webgpu-*.whl"
-TEST_DEPENDENCIES = ("onnx", "numpy")
+_PYTHON_PACKAGE_DIR = PLUGIN_EP_ROOT / "python"
+_BUILD_WHEEL_SCRIPT = _PYTHON_PACKAGE_DIR / "build_wheel.py"
+_BUILD_WHEEL_REQUIREMENTS = _PYTHON_PACKAGE_DIR / "requirements-build-wheel.txt"
+_TEST_SCRIPT = _PYTHON_PACKAGE_DIR / "test" / "test_webgpu_plugin_ep.py"
+_WHEEL_PATTERN = "onnxruntime_ep_webgpu-*.whl"
+_TEST_DEPENDENCIES = ("onnx", "numpy")
 
 
 def package_wheel(input_dir: Path, output_dir: Path) -> None:
@@ -41,11 +41,11 @@ def package_wheel(input_dir: Path, output_dir: Path) -> None:
     prepare_output_dir(output_dir)
     with tempfile.TemporaryDirectory(prefix="ort_webgpu_package_wheel_") as temp_dir:
         python, env = create_venv(Path(temp_dir) / "venv")
-        run_command([python, "-m", "pip", "install", "-r", BUILD_WHEEL_REQUIREMENTS], env=env)
+        run_command([python, "-m", "pip", "install", "-r", _BUILD_WHEEL_REQUIREMENTS], env=env)
 
         command = [
             python,
-            BUILD_WHEEL_SCRIPT,
+            _BUILD_WHEEL_SCRIPT,
             "--binary_dir",
             input_dir / "bin",
             "--version",
@@ -57,21 +57,21 @@ def package_wheel(input_dir: Path, output_dir: Path) -> None:
             command.append("--use-dawn-agility-sdk")
         run_command(command, env=env)
 
-    wheel = find_single_file(output_dir, WHEEL_PATTERN)
+    wheel = find_single_file(output_dir, _WHEEL_PATTERN)
     print(f"Packaged wheel: {wheel}")
 
 
 def test_wheel(input_dir: Path) -> None:
     """Install the wheel in a new virtual environment with the minimum supported ONNX Runtime and run its tests."""
-    wheel = find_single_file(input_dir, WHEEL_PATTERN)
+    wheel = find_single_file(input_dir, _WHEEL_PATTERN)
     min_ort_version = read_version_file(MIN_ONNXRUNTIME_VERSION_FILE)
     print(f"Testing {wheel.name} with onnxruntime {min_ort_version}")
 
     with tempfile.TemporaryDirectory(prefix="ort_webgpu_test_wheel_") as temp_dir:
         python, env = create_venv(Path(temp_dir) / "venv")
         run_command(
-            [python, "-m", "pip", "install", *TEST_DEPENDENCIES, f"onnxruntime=={min_ort_version}"],
+            [python, "-m", "pip", "install", *_TEST_DEPENDENCIES, f"onnxruntime=={min_ort_version}"],
             env=env,
         )
         run_command([python, "-m", "pip", "install", wheel], env=env)
-        run_command([python, "-u", TEST_SCRIPT], cwd=Path(temp_dir), env=env)
+        run_command([python, "-u", _TEST_SCRIPT], cwd=Path(temp_dir), env=env)
