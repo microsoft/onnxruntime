@@ -20,8 +20,8 @@ constexpr int kHead = kGqaSplitDecodeHeadSize;
 constexpr int kGroup = kGqaSplitDecodeGroup;
 constexpr int kWarps = 8;  // warps per CTA, each streaming its own 8-key steps
 constexpr int kThreads = kWarps * 32;
-constexpr int kStep = 8;            // keys per warp step (one mma n-tile)
-constexpr int kRecord = kHead + 2;  // per split and head: partial output, max, sum
+constexpr int kStep = 8;  // keys per warp step (one mma n-tile)
+constexpr int kRecord = kGqaSplitDecodeRecordFloats;
 
 static_assert(kHead == 128 && kGroup == 8, "fragment layout below assumes 8 heads of 128 channels");
 

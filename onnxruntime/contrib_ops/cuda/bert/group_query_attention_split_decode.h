@@ -34,6 +34,8 @@ constexpr int kGqaSplitDecodeMinKeysPerSplit = 128;
 constexpr int kGqaSplitDecodeMaxSplits = 64;
 constexpr int kGqaSplitDecodeGroup = 8;
 constexpr int kGqaSplitDecodeHeadSize = 128;
+// Floats per split and query head in the partials scratch: partial output, max, sum.
+constexpr int kGqaSplitDecodeRecordFloats = kGqaSplitDecodeHeadSize + 2;
 
 // Scratch for one run, sized for `batch_size` x `kv_num_heads` (x `max_splits` for the partials):
 //   partials: per-split softmax partials (contents need no initialization)
