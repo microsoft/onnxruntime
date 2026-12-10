@@ -3087,10 +3087,18 @@ Status LaunchDynamicSparseAttention(
     };
     auto dispatch_append_hd = [&](auto mode_tag) -> Status {
       switch (parameters.head_size) {
-        case 32: launch_append(mode_tag, std::integral_constant<int, 32>{}); break;
-        case 64: launch_append(mode_tag, std::integral_constant<int, 64>{}); break;
-        case 128: launch_append(mode_tag, std::integral_constant<int, 128>{}); break;
-        case 256: launch_append(mode_tag, std::integral_constant<int, 256>{}); break;
+        case 32:
+          launch_append(mode_tag, std::integral_constant<int, 32>{});
+          break;
+        case 64:
+          launch_append(mode_tag, std::integral_constant<int, 64>{});
+          break;
+        case 128:
+          launch_append(mode_tag, std::integral_constant<int, 128>{});
+          break;
+        case 256:
+          launch_append(mode_tag, std::integral_constant<int, 256>{});
+          break;
         default:
           return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                                  "DynamicSparseAttention dynamic KV requires head_size in {32, 64, 128, 256}.");
@@ -3252,10 +3260,18 @@ Status LaunchDynamicSparseAttention(
     };
     auto dispatch_ref_hd = [&](auto mode_tag) -> Status {
       switch (parameters.head_size) {
-        case 32: launch_ref(mode_tag, std::integral_constant<int, 32>{}); break;
-        case 64: launch_ref(mode_tag, std::integral_constant<int, 64>{}); break;
-        case 128: launch_ref(mode_tag, std::integral_constant<int, 128>{}); break;
-        case 256: launch_ref(mode_tag, std::integral_constant<int, 256>{}); break;
+        case 32:
+          launch_ref(mode_tag, std::integral_constant<int, 32>{});
+          break;
+        case 64:
+          launch_ref(mode_tag, std::integral_constant<int, 64>{});
+          break;
+        case 128:
+          launch_ref(mode_tag, std::integral_constant<int, 128>{});
+          break;
+        case 256:
+          launch_ref(mode_tag, std::integral_constant<int, 256>{});
+          break;
         default:
           return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                                  "DynamicSparseAttention dynamic KV requires head_size in {32, 64, 128, 256}.");

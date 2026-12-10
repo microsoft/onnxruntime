@@ -36,7 +36,8 @@ struct KvFormatCapsQuery {
 //   kProduction:   served by the tuned backends (Flash / XQA / cuDNN / decode kernels, or the op's only kernel).
 //   kExperimental: served by the reference KvFormat / tiered kernels. Numerically validated, intended for
 //                  accuracy evaluation; not performance-tuned (no tensor cores, prefill is O(T x L)).
-enum class KvFormatQuality : uint8_t { kProduction = 0, kExperimental = 1 };
+enum class KvFormatQuality : uint8_t { kProduction = 0,
+                                       kExperimental = 1 };
 
 inline const char* KvFormatQualityName(KvFormatQuality q) noexcept {
   return q == KvFormatQuality::kProduction ? "production" : "experimental";

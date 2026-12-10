@@ -123,18 +123,18 @@ struct KvHotCache {
   static constexpr int kCtlInts = 16;
 
   KvHotCacheGeometry geom;
-  void* hot_key = nullptr;        // [n_slots, page_tokens, kv_heads, head_bytes_k]
-  void* hot_value = nullptr;      // [n_slots, page_tokens, kv_heads, head_bytes_v]
-  void* hot_k_side = nullptr;     // [n_slots, page_tokens, kv_heads, side_bytes_k] (optional)
-  void* hot_v_side = nullptr;     // [n_slots, page_tokens, kv_heads, side_bytes_v] (optional)
-  int32_t* page_table = nullptr;  // [n_logical_pages] -> slot in [0, n_slots) or -1
-  int32_t* slot_page = nullptr;   // [n_slots] -> logical page or -1
-  int32_t* slot_stamp = nullptr;  // [n_slots] resolve epoch
-  int32_t* slot_ref = nullptr;    // [n_slots] CLOCK reference bit
-  int32_t* slot_version = nullptr;// [n_slots] host block version at insertion
-  int32_t* miss_page = nullptr;   // [n_slots] scratch for missed pages
-  int32_t* miss_slot = nullptr;   // [n_slots] scratch for target slots
-  int32_t* ctl = nullptr;         // [kCtlInts] device control & 64-bit counters; ctl[15] = cached_generation
+  void* hot_key = nullptr;          // [n_slots, page_tokens, kv_heads, head_bytes_k]
+  void* hot_value = nullptr;        // [n_slots, page_tokens, kv_heads, head_bytes_v]
+  void* hot_k_side = nullptr;       // [n_slots, page_tokens, kv_heads, side_bytes_k] (optional)
+  void* hot_v_side = nullptr;       // [n_slots, page_tokens, kv_heads, side_bytes_v] (optional)
+  int32_t* page_table = nullptr;    // [n_logical_pages] -> slot in [0, n_slots) or -1
+  int32_t* slot_page = nullptr;     // [n_slots] -> logical page or -1
+  int32_t* slot_stamp = nullptr;    // [n_slots] resolve epoch
+  int32_t* slot_ref = nullptr;      // [n_slots] CLOCK reference bit
+  int32_t* slot_version = nullptr;  // [n_slots] host block version at insertion
+  int32_t* miss_page = nullptr;     // [n_slots] scratch for missed pages
+  int32_t* miss_slot = nullptr;     // [n_slots] scratch for target slots
+  int32_t* ctl = nullptr;           // [kCtlInts] device control & 64-bit counters; ctl[15] = cached_generation
   size_t total_device_bytes = 0;
   const void* bound_host_k = nullptr;
   const void* bound_host_v = nullptr;
@@ -183,18 +183,54 @@ struct KvHotCache {
     };
 
     cudaError_t err = cudaSuccess;
-    if ((err = alloc(&hot_key, k_bytes)) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&hot_value, v_bytes)) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&hot_k_side, ks_bytes)) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&hot_v_side, vs_bytes)) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&page_table, static_cast<size_t>(g.n_logical_pages) * sizeof(int32_t))) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&slot_page, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&slot_stamp, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&slot_ref, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&slot_version, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&miss_page, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&miss_slot, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) { Release(); return err; }
-    if ((err = alloc(&ctl, static_cast<size_t>(kCtlInts) * sizeof(int32_t))) != cudaSuccess) { Release(); return err; }
+    if ((err = alloc(&hot_key, k_bytes)) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&hot_value, v_bytes)) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&hot_k_side, ks_bytes)) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&hot_v_side, vs_bytes)) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&page_table, static_cast<size_t>(g.n_logical_pages) * sizeof(int32_t))) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&slot_page, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&slot_stamp, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&slot_ref, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&slot_version, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&miss_page, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&miss_slot, static_cast<size_t>(g.n_slots) * sizeof(int32_t))) != cudaSuccess) {
+      Release();
+      return err;
+    }
+    if ((err = alloc(&ctl, static_cast<size_t>(kCtlInts) * sizeof(int32_t))) != cudaSuccess) {
+      Release();
+      return err;
+    }
 
     // Initialize maps to empty (-1) and control/counters to 0.
     cudaMemsetAsync(page_table, 0xff, static_cast<size_t>(g.n_logical_pages) * sizeof(int32_t), stream);
@@ -221,29 +257,62 @@ struct KvStageBuffer {
   ~KvStageBuffer() { Release(); }
 
   void Release() noexcept {
-    if (data) { cudaFree(data); data = nullptr; capacity_bytes = 0; }
-    if (rewritten_block_table) { cudaFree(rewritten_block_table); rewritten_block_table = nullptr; bt_capacity_elems = 0; }
-    if (host_id_list) { cudaFree(host_id_list); host_id_list = nullptr; host_list_capacity = 0; }
-    if (ctl) { cudaFree(ctl); ctl = nullptr; }
-    if (ready_event) { cudaEventDestroy(ready_event); ready_event = nullptr; }
-    if (consumed_event) { cudaEventDestroy(consumed_event); consumed_event = nullptr; }
+    if (data) {
+      cudaFree(data);
+      data = nullptr;
+      capacity_bytes = 0;
+    }
+    if (rewritten_block_table) {
+      cudaFree(rewritten_block_table);
+      rewritten_block_table = nullptr;
+      bt_capacity_elems = 0;
+    }
+    if (host_id_list) {
+      cudaFree(host_id_list);
+      host_id_list = nullptr;
+      host_list_capacity = 0;
+    }
+    if (ctl) {
+      cudaFree(ctl);
+      ctl = nullptr;
+    }
+    if (ready_event) {
+      cudaEventDestroy(ready_event);
+      ready_event = nullptr;
+    }
+    if (consumed_event) {
+      cudaEventDestroy(consumed_event);
+      consumed_event = nullptr;
+    }
   }
 
   cudaError_t Ensure(size_t data_bytes, size_t bt_elems, size_t max_host_blocks) {
     if (data_bytes > capacity_bytes) {
-      if (data) { cudaFree(data); data = nullptr; capacity_bytes = 0; }
+      if (data) {
+        cudaFree(data);
+        data = nullptr;
+        capacity_bytes = 0;
+      }
       cudaError_t err = cudaMalloc(&data, data_bytes);
       if (err != cudaSuccess) return err;
       capacity_bytes = data_bytes;
     }
     if (bt_elems > bt_capacity_elems) {
-      if (rewritten_block_table) { cudaFree(rewritten_block_table); rewritten_block_table = nullptr; bt_capacity_elems = 0; }
+      if (rewritten_block_table) {
+        cudaFree(rewritten_block_table);
+        rewritten_block_table = nullptr;
+        bt_capacity_elems = 0;
+      }
       cudaError_t err = cudaMalloc(&rewritten_block_table, bt_elems * sizeof(int32_t));
       if (err != cudaSuccess) return err;
       bt_capacity_elems = bt_elems;
     }
     if (max_host_blocks > host_list_capacity) {
-      if (host_id_list) { cudaFree(host_id_list); host_id_list = nullptr; host_list_capacity = 0; }
+      if (host_id_list) {
+        cudaFree(host_id_list);
+        host_id_list = nullptr;
+        host_list_capacity = 0;
+      }
       cudaError_t err = cudaMalloc(&host_id_list, max_host_blocks * sizeof(int32_t));
       if (err != cudaSuccess) return err;
       host_list_capacity = max_host_blocks;

@@ -40,27 +40,27 @@ using namespace onnxruntime::cuda;
 #define DSA_DYNAMIC_SCALE_TYPES
 #endif
 
-#define REGISTER_KERNEL_TYPED(T, ...)                                                              \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                                   \
-      DynamicSparseAttention,                                                                      \
-      kMSDomain,                                                                                   \
-      1,                                                                                           \
-      T,                                                                                           \
-      kCudaExecutionProvider,                                                                      \
-      (*KernelDefBuilder::Create())                                                                \
-          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())                                   \
-          .TypeConstraint("TRotary", BuildKernelDefConstraints<T, float>())                        \
-          .TypeConstraint("TNorm", BuildKernelDefConstraints<T, float>())                          \
-          .TypeConstraint("TQuery", BuildKernelDefConstraints<T, MLFloat16>())                     \
-          .TypeConstraint("TValue", BuildKernelDefConstraints<T, MLFloat16>())                     \
+#define REGISTER_KERNEL_TYPED(T, ...)                                                                  \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                                       \
+      DynamicSparseAttention,                                                                          \
+      kMSDomain,                                                                                       \
+      1,                                                                                               \
+      T,                                                                                               \
+      kCudaExecutionProvider,                                                                          \
+      (*KernelDefBuilder::Create())                                                                    \
+          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())                                       \
+          .TypeConstraint("TRotary", BuildKernelDefConstraints<T, float>())                            \
+          .TypeConstraint("TNorm", BuildKernelDefConstraints<T, float>())                              \
+          .TypeConstraint("TQuery", BuildKernelDefConstraints<T, MLFloat16>())                         \
+          .TypeConstraint("TValue", BuildKernelDefConstraints<T, MLFloat16>())                         \
           .TypeConstraint("TCacheK", BuildKernelDefConstraints<__VA_ARGS__ DSA_DYNAMIC_CACHE_TYPES>()) \
           .TypeConstraint("TCacheV", BuildKernelDefConstraints<__VA_ARGS__ DSA_DYNAMIC_CACHE_TYPES>()) \
-          .TypeConstraint("SK", BuildKernelDefConstraints<float DSA_DYNAMIC_SCALE_TYPES>())        \
-          .TypeConstraint("SV", BuildKernelDefConstraints<float DSA_DYNAMIC_SCALE_TYPES>())        \
-          .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>())                             \
-          .MayInplace(3, 1)                                                                        \
-          .MayInplace(4, 2)                                                                        \
-          .InputMemoryType(OrtMemTypeCPUInput, 10),                                                \
+          .TypeConstraint("SK", BuildKernelDefConstraints<float DSA_DYNAMIC_SCALE_TYPES>())            \
+          .TypeConstraint("SV", BuildKernelDefConstraints<float DSA_DYNAMIC_SCALE_TYPES>())            \
+          .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>())                                 \
+          .MayInplace(3, 1)                                                                            \
+          .MayInplace(4, 2)                                                                            \
+          .InputMemoryType(OrtMemTypeCPUInput, 10),                                                    \
       DynamicSparseAttention<T>);
 
 REGISTER_KERNEL_TYPED(float, float, MLFloat16, int8_t)

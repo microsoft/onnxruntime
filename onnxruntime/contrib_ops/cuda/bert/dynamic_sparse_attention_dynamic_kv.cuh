@@ -258,9 +258,9 @@ constexpr int kDynDecodeCandTile = 32;
 constexpr int kDynPrefillCandTile = 64;
 constexpr int kDynHeadDim = 256;
 constexpr int kDynMaxGroup = 16;
-constexpr int kDynQStride = kDynHeadDim + 8;   // 264 halfs
-constexpr int kDynK8Stride = kDynHeadDim + 16; // 272 bytes (17 * 16)
-constexpr int kDynNv4Stride = 144;             // 128 + 16 bytes (9 * 16)
+constexpr int kDynQStride = kDynHeadDim + 8;       // 264 halfs
+constexpr int kDynK8Stride = kDynHeadDim + 16;     // 272 bytes (17 * 16)
+constexpr int kDynNv4Stride = 144;                 // 128 + 16 bytes (9 * 16)
 constexpr int kDynScaleGroups = kDynHeadDim / 16;  // 16 bytes/row
 constexpr float kDynLog2e = 1.44269504088896340736f;
 

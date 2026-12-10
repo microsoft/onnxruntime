@@ -4617,14 +4617,14 @@ __global__ __launch_bounds__(128) void RelAttnDynamicKvPrologueKernel(
                                 static_cast<__half*>(v_side) + row_index * 2);
   } else if constexpr (kKvType == RelKvType::kInt8PerTokenHead) {
     KvEncodeInt8PerTokenHeadRowWarp<128>(kr, lane, static_cast<int8_t*>(key_cache) + row_index * 128,
-                                       static_cast<float*>(k_side) + row_index);
+                                         static_cast<float*>(k_side) + row_index);
     KvEncodeInt8PerTokenHeadRowWarp<128>(vr, lane, static_cast<int8_t*>(value_cache) + row_index * 128,
-                                       static_cast<float*>(v_side) + row_index);
+                                         static_cast<float*>(v_side) + row_index);
   } else if constexpr (kKvType == RelKvType::kNvfp4G16) {
     KvEncodeNvfp4G16RowWarp<128>(kr, lane, k_row, static_cast<uint8_t*>(key_cache) + row_index * 64,
-                                static_cast<uint8_t*>(k_side) + row_index * 8);
+                                 static_cast<uint8_t*>(k_side) + row_index * 8);
     KvEncodeNvfp4G16RowWarp<128>(vr, lane, v_row, static_cast<uint8_t*>(value_cache) + row_index * 64,
-                                static_cast<uint8_t*>(v_side) + row_index * 8);
+                                 static_cast<uint8_t*>(v_side) + row_index * 8);
   } else {
     KvEncodeFp8RowWarp<128>(kr, lane, static_cast<uint8_t*>(key_cache) + row_index * 128,
                             static_cast<__half*>(k_side) + row_index);
@@ -4762,11 +4762,12 @@ __device__ __forceinline__ uint4 RelLoadDynamicKv8(
     const uint32_t bits = __ldg(reinterpret_cast<const uint32_t*>(
         static_cast<const uint8_t*>(cache) + row * 64 + channel / 2));
     const float scale = RelDecodeFp8Pair(
-        __ldg(static_cast<const uint8_t*>(scales) + row * 8 + channel / 16)).x;
+                            __ldg(static_cast<const uint8_t*>(scales) + row * 8 + channel / 16))
+                            .x;
     a = make_float4(RelDecodeFp4(bits) * scale, RelDecodeFp4(bits >> 4) * scale,
-                   RelDecodeFp4(bits >> 8) * scale, RelDecodeFp4(bits >> 12) * scale);
+                    RelDecodeFp4(bits >> 8) * scale, RelDecodeFp4(bits >> 12) * scale);
     b = make_float4(RelDecodeFp4(bits >> 16) * scale, RelDecodeFp4(bits >> 20) * scale,
-                   RelDecodeFp4(bits >> 24) * scale, RelDecodeFp4(bits >> 28) * scale);
+                    RelDecodeFp4(bits >> 24) * scale, RelDecodeFp4(bits >> 28) * scale);
   } else {
     a = RelLoadDynamicKv4<kKvType, kValue>(cache, scales, row, channel);
     b = RelLoadDynamicKv4<kKvType, kValue>(cache, scales, row, channel + 4);
@@ -6469,9 +6470,9 @@ Status PrepareRelPagedAttentionDynamicKv(
   auto* k_side = const_cast<void*>(p.k_dynamic_scale);
   auto* v_side = const_cast<void*>(p.v_dynamic_scale);
 #define ORT_REL_DYNAMIC_PROLOGUE(TYPE)                                                                         \
-  RelAttnDynamicKvPrologueKernel<TYPE><<<grid, 128, 0, stream>>>(                                            \
-      static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),                            \
-      static_cast<const __nv_bfloat16*>(v), static_cast<const __nv_bfloat16*>(r), q_clip_scale, r_clip_scale, \
+  RelAttnDynamicKvPrologueKernel<TYPE><<<grid, 128, 0, stream>>>(                                              \
+      static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),                              \
+      static_cast<const __nv_bfloat16*>(v), static_cast<const __nv_bfloat16*>(r), q_clip_scale, r_clip_scale,  \
       position_ids, cu_seqlens, past_seqlens, block_table, seq_valid, static_cast<__nv_bfloat16*>(q_prepared), \
       r_prepared, key_cache, value_cache, k_side, v_side, err_flag, rotate_k, rotate_v, p)
   if (p.kv_type == RelKvType::kInt8G64) {
@@ -6660,7 +6661,7 @@ Status LaunchRelPagedAttentionPreparedCuda(
   return LaunchRelPagedAttentionPreparedTyped<RelKvType::kK8V4>(
       stream, static_cast<const __nv_bfloat16*>(q_prepared), r_prepared, nullptr, sink, rel_bias,
       key_cache, value_cache, nullptr, nullptr, cu_seqlens, past_seqlens, nullptr, block_table, p, workspace,
-        attn_out);
+      attn_out);
 }
 
 template <RelKvType kKvType>

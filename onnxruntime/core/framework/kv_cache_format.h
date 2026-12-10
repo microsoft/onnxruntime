@@ -86,9 +86,9 @@ enum class KvLogicalType : int {
 
 struct KvScaleSpec {
   KvQuantGranularity granularity = KvQuantGranularity::kNone;
-  int32_t group_size = 0;            // kPerGroup only (e.g. 64 for int8_g64, 16 for nvfp4_g16)
-  int32_t type = kDataTypeFloat;     // kDataTypeFloat | kDataTypeFloat16 | kDataTypeFloat8E4M3FN
-  bool global_scale = false;         // optional second-level per-tensor fp32 scale
+  int32_t group_size = 0;         // kPerGroup only (e.g. 64 for int8_g64, 16 for nvfp4_g16)
+  int32_t type = kDataTypeFloat;  // kDataTypeFloat | kDataTypeFloat16 | kDataTypeFloat8E4M3FN
+  bool global_scale = false;      // optional second-level per-tensor fp32 scale
 
   bool operator==(const KvScaleSpec& o) const noexcept {
     return granularity == o.granularity && group_size == o.group_size &&
@@ -122,8 +122,8 @@ struct KvFormat {
   KvLogicalType element = KvLogicalType::kDefault;  // kDefault == "auto" (model activation I/O dtype)
   int32_t bits_per_value = 16;                      // 16, 8, 4
   KvRotation rotation = KvRotation::kNone;
-  int32_t rotation_block = 0;                       // kHadamardBlock
-  uint64_t rotation_seed = 0;                       // kRandomizedHadamard
+  int32_t rotation_block = 0;  // kHadamardBlock
+  uint64_t rotation_seed = 0;  // kRandomizedHadamard
   KvScaleSpec scale;
 
   bool IsAuto() const noexcept {

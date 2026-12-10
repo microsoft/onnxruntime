@@ -14,20 +14,20 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
-#define REGISTER_SPARSE_KERNEL_TYPED(T, TCACHE)                               \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                              \
-      SparsePagedAttention, kMSDomain, 1, T##_##TCACHE,                       \
-      kCudaExecutionProvider,                                                 \
-      (*KernelDefBuilder::Create())                                           \
-          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())              \
-          .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<TCACHE>()) \
-          .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<TCACHE>()) \
+#define REGISTER_SPARSE_KERNEL_TYPED(T, TCACHE)                                                \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                               \
+      SparsePagedAttention, kMSDomain, 1, T##_##TCACHE,                                        \
+      kCudaExecutionProvider,                                                                  \
+      (*KernelDefBuilder::Create())                                                            \
+          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())                               \
+          .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<TCACHE>())                  \
+          .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<TCACHE>())                  \
           .TypeConstraint("T_K_SCALE", BuildKernelDefConstraints<float, MLFloat16, uint8_t>()) \
           .TypeConstraint("T_V_SCALE", BuildKernelDefConstraints<float, MLFloat16, uint8_t>()) \
-          .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())        \
-          .InputMemoryType(OrtMemTypeCPUInput, 21)                            \
-          .Alias(3, 1)                                                        \
-          .Alias(4, 2),                                                       \
+          .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())                         \
+          .InputMemoryType(OrtMemTypeCPUInput, 21)                                             \
+          .Alias(3, 1)                                                                         \
+          .Alias(4, 2),                                                                        \
       SparsePagedAttention<T, TCACHE>);
 
 REGISTER_SPARSE_KERNEL_TYPED(MLFloat16, MLFloat16)
@@ -89,8 +89,9 @@ SparsePagedAttention<T, TCACHE>::SparsePagedAttention(const OpKernelInfo& info)
   v_quant_type_ = StringToKVQuantizationType(
       info.GetAttrOrDefault<std::string>("v_quant_type", "NONE"));
   if (!IsStaticScaleKVQuantizationType(k_quant_type_) || !IsStaticScaleKVQuantizationType(v_quant_type_)) {
-    ORT_NOT_IMPLEMENTED("SparsePagedAttention (CUDA): k_quant_type / v_quant_type must be NONE, PER_TENSOR or "
-                        "PER_CHANNEL.");
+    ORT_NOT_IMPLEMENTED(
+        "SparsePagedAttention (CUDA): k_quant_type / v_quant_type must be NONE, PER_TENSOR or "
+        "PER_CHANNEL.");
   }
   {
     // Runtime KV formats: only the native activation type and static-scale int8 are implemented here.
