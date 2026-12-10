@@ -1,6 +1,8 @@
 name: Nightly Checks
 
 on:
+  # TODO: Remove before merging. Temporary trigger to test this workflow in its PR.
+  pull_request:
   schedule:
     - cron: "0 9 * * *" # Daily at 09:00 UTC
   workflow_dispatch:
