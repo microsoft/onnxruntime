@@ -50,6 +50,10 @@ struct MLAS_CONV_WORK_BLOCK {
     ptrdiff_t TargetThreadCount;
 };
 
+// The depthwise multiplier > 1 algorithm is only selected on AMD64 (see MlasConvPrepare). Elsewhere its kernel just
+// throws, and LTCG can inline that throw into the callers below and fail the build with C4702 (unreachable code).
+#if defined(MLAS_TARGET_AMD64)
+
 static
 void
 MlasDepthwiseMultiplierGreaterThan1Threaded(
@@ -96,6 +100,8 @@ MlasDepthwiseMultiplierGreaterThan1Threaded(
         MlasActivation(Parameters->Activation, output, bias, FilterCount, OutputSize, OutputSize);
     }
 }
+
+#endif
 
 void
 MlasConvIm2Col(
@@ -1170,6 +1176,8 @@ Return Value:
         return;
     }
 
+#if defined(MLAS_TARGET_AMD64)
+
     if (Algorithm == MlasConvAlgorithmDepthwiseMultiplierGreaterThan1 && ((BatchCount > 1) || (GroupCount > 1))) {
         const size_t BatchGroupCount = BatchCount * GroupCount;
 
@@ -1193,6 +1201,8 @@ Return Value:
 
         return;
     }
+
+#endif
 
 
 #if defined(MLAS_TARGET_WASM_SCALAR) || defined(MLAS_TARGET_ARM64) || defined(MLAS_TARGET_RISCV64)
@@ -1286,6 +1296,8 @@ Return Value:
                     break;
                 }
 
+#if defined(MLAS_TARGET_AMD64)
+
                 case MlasConvAlgorithmDepthwiseMultiplierGreaterThan1:
                 {
                     const float* Zeros = nullptr;
@@ -1293,6 +1305,8 @@ Return Value:
                     MlasActivation(Parameters->Activation, Output, bias, FilterCount, OutputSize, OutputSize);
                     break;
                 }
+
+#endif
 
 #if defined(MLAS_TARGET_WASM_SCALAR) || defined(MLAS_TARGET_ARM64) || defined(MLAS_TARGET_RISCV64)
 
