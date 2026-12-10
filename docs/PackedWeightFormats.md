@@ -192,11 +192,11 @@ format overhead on CUDA or x86 (note that it is an ORT extension beyond stock fi
 
 #### Operator support for `CPTC_INT8`
 
-- **CUDA `MatMulPacked` and `MatMulPackedTrellisGroup` (`131..140`, SM80+):** decode (`M <= 32`) and prefill
+- **CUDA `MatMulPacked` and `MatMulPackedGroup` (`131..140`, SM80+):** decode (`M <= 32`) and prefill
   (`M > 32`) run INT8 IMMA `m16n8k32.row.col.s32.s8.s8.s32` with per-128-block symmetric INT8 activation
   quantization (`amax / 127`). Set `ORT_CPTC_GEMV_IMMA=0` before starting the process to use the FP16
   `m16n8k16` decode path instead; this does not affect prefill.
-  Fused `MatMulPackedTrellisGroup` keeps EXL3 and CPTC groups separate (no mixed codebooks in one group).
+  Fused `MatMulPackedGroup` keeps EXL3 and CPTC groups separate (no mixed codebooks in one group).
 - **CUDA `MoEPacked` with CPU offload (`131..136`, `139`, `140`, SM80+):** uses the same expert slab layout as
   EXL3 (`swiglu` or `situ`; gate, up, and down must all be CPTC with `up_type == gate_type`). Both CUDA decode
   and 32/64-route prefill run INT8 IMMA `m16n8k32.s32.s8.s8.s32` with per-128-block INT8 activation quantization.
