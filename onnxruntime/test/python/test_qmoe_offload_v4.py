@@ -5959,6 +5959,61 @@ with tempfile.TemporaryDirectory() as directory:
                     self.assertIn("QMoEOffload INT3 prefill layer=0 source=resident routes=40 grouped=1", captured[0])
                     self.assertIn("QMoEOffload INT3 prefill layer=0 source=streamed routes=80 grouped=1", captured[0])
 
+    def test_v4_elastic_reclaim_api_symbols_in_cuda_provider_libraries(self):
+        # Verify OrtCudaMoeTrySetDeviceElasticReclaimBytes (OrtErrorCode return) and
+        # OrtCudaMoeSetDeviceElasticReclaimBytes (uint64_t return) can be loaded and invoked
+        # from every available CUDA provider shared library (built-in and/or plugin).
+        ort_dir = os.path.dirname(os.path.abspath(ort.__file__))
+        search_dirs = [
+            os.path.join(ort_dir, "capi"),
+            ort_dir,
+            os.getcwd(),
+        ]
+        plugin_env = os.environ.get("ORT_CUDA_PLUGIN_PATH", "")
+        if plugin_env:
+            search_dirs.insert(0, os.path.dirname(os.path.abspath(plugin_env)))
+
+        if sys.platform == "win32":
+            lib_names = ("onnxruntime_providers_cuda.dll", "onnxruntime_providers_cuda_plugin.dll")
+        else:
+            lib_names = ("libonnxruntime_providers_cuda.so", "libonnxruntime_providers_cuda_plugin.so")
+
+        found_paths = []
+        seen = set()
+        if plugin_env and os.path.isfile(plugin_env):
+            rp = os.path.realpath(plugin_env)
+            seen.add(rp)
+            found_paths.append(plugin_env)
+        for d in search_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            for name in lib_names:
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    rp = os.path.realpath(p)
+                    if rp not in seen:
+                        seen.add(rp)
+                        found_paths.append(p)
+
+        self.assertGreater(len(found_paths), 0, f"No CUDA provider library found in {search_dirs}")
+        for lib_path in found_paths:
+            with self.subTest(library=os.path.basename(lib_path)):
+                lib = ctypes.CDLL(lib_path)
+                try_fn = lib.OrtCudaMoeTrySetDeviceElasticReclaimBytes
+                try_fn.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+                try_fn.restype = ctypes.c_int
+
+                best_effort_fn = lib.OrtCudaMoeSetDeviceElasticReclaimBytes
+                best_effort_fn.argtypes = [ctypes.c_int, ctypes.c_uint64]
+                best_effort_fn.restype = ctypes.c_uint64
+
+                out_evicted = ctypes.c_uint64(999)
+                # Invalid device_id (-1) must return ORT_INVALID_ARGUMENT (2) and write 0 to out_evicted.
+                err = try_fn(-1, 0, ctypes.byref(out_evicted))
+                self.assertEqual(err, 2)
+                self.assertEqual(out_evicted.value, 0)
+                self.assertEqual(best_effort_fn(-1, 0), 0)
+
     def test_v4_int4_and_int3_overridable_expert_initializers_are_not_relocated_to_cpu(self):
         # An initializer that is also a graph input can be overridden per run, so it is not constant, and the offload
         # backend only takes constant banks. Placement has to check that before it moves any bank to the CPU:

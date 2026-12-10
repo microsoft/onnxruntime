@@ -3,3 +3,5 @@ EXPORTS
    CreateEpFactories
    ReleaseEpFactory
    OrtCudaDecodeActiveRowsRunConfigKey
+   OrtCudaMoeSetDeviceElasticReclaimBytes
+   OrtCudaMoeTrySetDeviceElasticReclaimBytes

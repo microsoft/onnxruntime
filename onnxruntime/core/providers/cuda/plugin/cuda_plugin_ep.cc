@@ -13,7 +13,9 @@
 #include "onnxruntime_cxx_api.h"
 
 #include "cuda_ep_factory.h"
+#include "core/providers/cuda/cuda_moe_elastic_api.h"
 #include "core/providers/cuda/decode_active_rows.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "ep/api.h"  // onnxruntime::ep::ApiInit(), onnxruntime::ep::Api()
 
 #ifndef _WIN32
@@ -140,6 +142,25 @@ EXPORT_SYMBOL OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
 
 EXPORT_SYMBOL const char* OrtCudaDecodeActiveRowsRunConfigKey() {
   return onnxruntime::cuda::kDecodeActiveRowsRunConfig;
+}
+
+EXPORT_SYMBOL OrtErrorCode OrtCudaMoeTrySetDeviceElasticReclaimBytes(int device_id,
+                                                                     uint64_t reclaim_bytes,
+                                                                     uint64_t* out_evicted_bytes) noexcept {
+  uint64_t evicted = 0;
+  onnxruntime::common::Status st =
+      onnxruntime::cuda::QMoESessionController::TrySetDeviceElasticReclaimBytes(device_id, reclaim_bytes, evicted);
+  if (out_evicted_bytes != nullptr) {
+    *out_evicted_bytes = evicted;
+  }
+  if (!st.IsOK()) {
+    return (st.Code() == onnxruntime::common::INVALID_ARGUMENT) ? ORT_INVALID_ARGUMENT : ORT_FAIL;
+  }
+  return ORT_OK;
+}
+
+EXPORT_SYMBOL uint64_t OrtCudaMoeSetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes) noexcept {
+  return onnxruntime::cuda::QMoESessionController::SetDeviceElasticReclaimBytes(device_id, reclaim_bytes);
 }
 
 }  // extern "C"

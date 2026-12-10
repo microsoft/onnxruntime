@@ -564,6 +564,9 @@ Status CUDAExecutionProvider::OnSessionInitializationEnd() {
   if (qmoe_controller_) {
     onnxruntime::cuda::QMoESessionController::SessionPlanReport report;
     ORT_RETURN_IF_ERROR(qmoe_controller_->PlanAndAdmitSession(report));
+    if (!report.host_budget_warning.empty()) {
+      LOGS_DEFAULT(WARNING) << report.host_budget_warning;
+    }
     if (!report.paging_warning.empty()) {
       LOGS_DEFAULT(WARNING) << report.paging_warning;
     }
@@ -664,14 +667,18 @@ Status CUDAExecutionProvider::OnRunEnd(bool sync_stream, const onnxruntime::RunO
       } else {
         GetPerThreadContext().CaptureEnd(cuda_graph_annotation_id);
         capture_status = [&]() -> Status {
+          cuda::QMoESessionController::ScopedGraphReplay replay_guard(
+              has_offload ? qmoe_controller_.get() : nullptr, static_cast<cudaStream_t>(stream_));
           if (has_offload) {
-            ORT_RETURN_IF_ERROR(qmoe_controller_->OnBeforeGraphReplay(static_cast<cudaStream_t>(stream_)));
+            ORT_RETURN_IF_ERROR(qmoe_controller_->OnBeforeGraphReplay(
+                static_cast<cudaStream_t>(stream_), cuda_graph_annotation_id, /*just_captured=*/true));
+            replay_guard.Arm();
           }
           // CUDA work issued to a capturing stream doesn’t actually run on the GPU,
           // so run the captured graph here to actually execute the work.
           ORT_RETURN_IF_ERROR(GetPerThreadContext().ReplayGraph(cuda_graph_annotation_id, sync_stream));
           if (has_offload) {
-            ORT_RETURN_IF_ERROR(qmoe_controller_->OnAfterGraphReplay(static_cast<cudaStream_t>(stream_), sync_stream));
+            ORT_RETURN_IF_ERROR(replay_guard.Finish(sync_stream));
           }
           return Status::OK();
         }();
@@ -729,24 +736,31 @@ bool CUDAExecutionProvider::IsGraphCaptured(int graph_annotation_id) const {
 
 Status CUDAExecutionProvider::ReplayGraph(int graph_annotation_id, bool sync) {
   if (qmoe_controller_ && qmoe_controller_->HasOffloadNodes()) {
+    ORT_RETURN_IF_ERROR(qmoe_controller_->OnRunStart());
+    QMoEControllerRunRollback controller_rollback;
+    controller_rollback.Arm(qmoe_controller_.get());
+    // Reclamation may have completed while OnRunStart waited; validate only after it has excluded further eviction.
     const uint64_t cur_gen = qmoe_controller_->GraphGeneration();
     if (cur_gen != GetPerThreadContext().LastQMoEGraphGen()) {
       GetPerThreadContext().ResetForQMoEGraphGen(cur_gen);
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                              "QMoEOffload captured CUDA graph was invalidated by state reclamation; recapture required.");
     }
-    ORT_RETURN_IF_ERROR(qmoe_controller_->OnRunStart());
-    auto prep_st = qmoe_controller_->OnBeforeGraphReplay(static_cast<cudaStream_t>(stream_));
+    cuda::QMoESessionController::ScopedGraphReplay replay_guard(
+        qmoe_controller_.get(), static_cast<cudaStream_t>(stream_));
+    auto prep_st = qmoe_controller_->OnBeforeGraphReplay(static_cast<cudaStream_t>(stream_), graph_annotation_id);
     if (!prep_st.IsOK()) {
-      static_cast<void>(qmoe_controller_->OnRunEnd(/*sync_stream=*/false, /*run_succeeded=*/false));
       return prep_st;
     }
+    controller_rollback.Release();
+    replay_guard.Arm();
     auto replay_st = GetPerThreadContext().ReplayGraph(graph_annotation_id, /*sync=*/true);
     if (!replay_st.IsOK()) {
+      replay_guard.Cancel();
       static_cast<void>(qmoe_controller_->OnRunEnd(/*sync_stream=*/false, /*run_succeeded=*/false));
       return replay_st;
     }
-    auto after_st = qmoe_controller_->OnAfterGraphReplay(static_cast<cudaStream_t>(stream_), sync);
+    auto after_st = replay_guard.Finish(sync);
     auto end_st = qmoe_controller_->OnRunEnd(sync, after_st.IsOK());
     ORT_RETURN_IF_ERROR(after_st);
     ORT_RETURN_IF_ERROR(end_st);
@@ -3849,6 +3863,50 @@ std::unique_ptr<onnxruntime::IExternalDataLoader> CUDAExecutionProvider::GetExte
 #endif
 }
 
+// A MoE node may defer its merge/finalize to the GatedAdd consumer (see moe_shared_expert_bridge.h) only when that
+// GatedAdd, also on this EP, is the sole reader of the routed output.
+void CUDAExecutionProvider::RegisterSharedExpertBridgeOutputs(
+    const onnxruntime::GraphViewer& graph,
+    const std::vector<std::unique_ptr<ComputeCapability>>& capabilities) const {
+  InlinedHashSet<NodeIndex> assigned;
+  for (const auto& capability : capabilities) {
+    for (NodeIndex index : capability->SubGraph()->Nodes()) assigned.insert(index);
+  }
+  InlinedHashSet<const NodeArg*> graph_outputs;
+  for (const NodeArg* output : graph.GetOutputs()) graph_outputs.insert(output);
+  for (NodeIndex index : assigned) {
+    const Node* node = graph.GetNode(index);
+    if (node == nullptr || node->Domain() != kMSDomain ||
+        (node->OpType() != "MoE" && node->OpType() != "QMoE" && node->OpType() != "MoEPacked")) {
+      continue;
+    }
+    const auto& outputs = node->OutputDefs();
+    if (outputs.empty() || outputs[0] == nullptr || !outputs[0]->Exists() || graph_outputs.count(outputs[0]) != 0) {
+      continue;
+    }
+    const Node* consumer = nullptr;
+    int consumer_edges = 0;
+    for (auto it = node->OutputEdgesBegin(), end = node->OutputEdgesEnd(); it != end; ++it) {
+      if (it->GetSrcArgIndex() != 0) continue;
+      ++consumer_edges;
+      consumer = &it->GetNode();
+      if (it->GetDstArgIndex() > 1) consumer_edges = 2;
+    }
+    if (consumer_edges != 1 || assigned.count(consumer->Index()) == 0 || consumer->Domain() != kMSDomain ||
+        consumer->OpType() != "GatedAdd") {
+      continue;
+    }
+    std::vector<std::string> input_names;
+    input_names.reserve(node->InputDefs().size());
+    for (const NodeArg* inp : node->InputDefs()) {
+      input_names.push_back((inp != nullptr && inp->Exists()) ? inp->Name() : std::string{});
+    }
+    qmoe_controller_->SharedExpertBridge().AddEligibleRoutedOutput(
+        cuda::MoeSharedExpertBridge::MakeRoutedOutputKey(
+            static_cast<const void*>(node), node->OpType(), node->Name(), input_names, outputs[0]->Name()));
+  }
+}
+
 std::vector<std::unique_ptr<ComputeCapability>>
 CUDAExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph,
                                      const IKernelLookup& kernel_lookup,
@@ -4153,6 +4211,10 @@ CUDAExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph,
         break;
       }
     }
+  }
+
+  if (qmoe_controller_) {
+    RegisterSharedExpertBridgeOutputs(graph, result);
   }
 
   /*

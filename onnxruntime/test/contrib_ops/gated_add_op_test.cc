@@ -10,6 +10,7 @@
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
+#include "test/util/include/scoped_env_vars.h"
 
 namespace onnxruntime {
 namespace test {
@@ -242,6 +243,24 @@ TEST(ContribOpGatedAddTest, ProjectedGateBFloat16) {
     tester.AddOutput<BFloat16>("output", {1, kRows, width}, expected);
     tester.SetOutputTolerance(0.0f, 0.0f);
     tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+
+    // Also exercise the constant-initializer PDL path (gate_weight_is_constant_ == true) with PDL enabled and disabled.
+    for (const char* pdl_flag : {"0", "1"}) {
+      SCOPED_TRACE(std::string("constant gate_weight ORT_GATED_ADD_PDL=") + pdl_flag);
+      ScopedEnvironmentVariables env({{"ORT_GATED_ADD_PDL", pdl_flag}});
+      std::vector<std::unique_ptr<IExecutionProvider>> pdl_providers;
+      if (auto cuda_ep = DefaultCudaExecutionProvider()) {
+        pdl_providers.push_back(std::move(cuda_ep));
+      }
+      OpTester pdl_tester("GatedAdd", 1, onnxruntime::kMSDomain);
+      pdl_tester.AddInput<BFloat16>("X", {1, kRows, width}, x);
+      pdl_tester.AddInput<BFloat16>("Y", {1, kRows, width}, y);
+      pdl_tester.AddInput<BFloat16>("gate", {1, kRows, input_width}, act);
+      pdl_tester.AddInput<BFloat16>("gate_weight", {input_width, 1}, weight, /*is_initializer=*/true);
+      pdl_tester.AddOutput<BFloat16>("output", {1, kRows, width}, expected);
+      pdl_tester.SetOutputTolerance(0.0f, 0.0f);
+      pdl_tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &pdl_providers);
+    }
   }
 }
 
