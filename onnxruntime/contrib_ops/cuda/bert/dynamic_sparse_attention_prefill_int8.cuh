@@ -445,8 +445,14 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
             reinterpret_cast<const float*>(q_prep.q_norm_weight) + chunk * 8);
         const float4 w1 = *reinterpret_cast<const float4*>(
             reinterpret_cast<const float*>(q_prep.q_norm_weight) + chunk * 8 + 4);
-        qn[0] = w0.x; qn[1] = w0.y; qn[2] = w0.z; qn[3] = w0.w;
-        qn[4] = w1.x; qn[5] = w1.y; qn[6] = w1.z; qn[7] = w1.w;
+        qn[0] = w0.x;
+        qn[1] = w0.y;
+        qn[2] = w0.z;
+        qn[3] = w0.w;
+        qn[4] = w1.x;
+        qn[5] = w1.y;
+        qn[6] = w1.z;
+        qn[7] = w1.w;
       } else {
         const uint4 w = *reinterpret_cast<const uint4*>(
             reinterpret_cast<const __nv_bfloat16*>(q_prep.q_norm_weight) + chunk * 8);
@@ -454,8 +460,14 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
         const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
         const float2 w45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.z));
         const float2 w67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.w));
-        qn[0] = w01.x; qn[1] = w01.y; qn[2] = w23.x; qn[3] = w23.y;
-        qn[4] = w45.x; qn[5] = w45.y; qn[6] = w67.x; qn[7] = w67.y;
+        qn[0] = w01.x;
+        qn[1] = w01.y;
+        qn[2] = w23.x;
+        qn[3] = w23.y;
+        qn[4] = w45.x;
+        qn[5] = w45.y;
+        qn[6] = w67.x;
+        qn[7] = w67.y;
       }
     }
     if (do_inline_rotary && chunk < 2 * half_lanes) {
@@ -467,10 +479,22 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
         const float4 c1 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.cos_cache) + cache_off + 4);
         const float4 s0 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.sin_cache) + cache_off);
         const float4 s1 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.sin_cache) + cache_off + 4);
-        cs[0] = c0.x; cs[1] = c0.y; cs[2] = c0.z; cs[3] = c0.w;
-        cs[4] = c1.x; cs[5] = c1.y; cs[6] = c1.z; cs[7] = c1.w;
-        sn[0] = s0.x; sn[1] = s0.y; sn[2] = s0.z; sn[3] = s0.w;
-        sn[4] = s1.x; sn[5] = s1.y; sn[6] = s1.z; sn[7] = s1.w;
+        cs[0] = c0.x;
+        cs[1] = c0.y;
+        cs[2] = c0.z;
+        cs[3] = c0.w;
+        cs[4] = c1.x;
+        cs[5] = c1.y;
+        cs[6] = c1.z;
+        cs[7] = c1.w;
+        sn[0] = s0.x;
+        sn[1] = s0.y;
+        sn[2] = s0.z;
+        sn[3] = s0.w;
+        sn[4] = s1.x;
+        sn[5] = s1.y;
+        sn[6] = s1.z;
+        sn[7] = s1.w;
       } else {
         const uint4 cu = *reinterpret_cast<const uint4*>(
             reinterpret_cast<const __nv_bfloat16*>(q_prep.cos_cache) + cache_off);
@@ -484,10 +508,22 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
         const float2 s23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.y));
         const float2 s45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.z));
         const float2 s67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.w));
-        cs[0] = c01.x; cs[1] = c01.y; cs[2] = c23.x; cs[3] = c23.y;
-        cs[4] = c45.x; cs[5] = c45.y; cs[6] = c67.x; cs[7] = c67.y;
-        sn[0] = s01.x; sn[1] = s01.y; sn[2] = s23.x; sn[3] = s23.y;
-        sn[4] = s45.x; sn[5] = s45.y; sn[6] = s67.x; sn[7] = s67.y;
+        cs[0] = c01.x;
+        cs[1] = c01.y;
+        cs[2] = c23.x;
+        cs[3] = c23.y;
+        cs[4] = c45.x;
+        cs[5] = c45.y;
+        cs[6] = c67.x;
+        cs[7] = c67.y;
+        sn[0] = s01.x;
+        sn[1] = s01.y;
+        sn[2] = s23.x;
+        sn[3] = s23.y;
+        sn[4] = s45.x;
+        sn[5] = s45.y;
+        sn[6] = s67.x;
+        sn[7] = s67.y;
       }
     }
     if (tid < kHeadDim / 4) {
