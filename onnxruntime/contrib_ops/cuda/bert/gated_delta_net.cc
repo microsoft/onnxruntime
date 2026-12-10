@@ -388,6 +388,7 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
 
   const cudaDeviceProp& prop = GetDeviceProp();
   desc.sm_major = prop.major;
+  desc.sm_minor = prop.minor;
 
   gdn::Plan plan = gdn::SelectPlan(desc, prop.sharedMemPerBlockOptin);
   if (forced_engine_ == gdn::Engine::kChunked ||
@@ -426,7 +427,10 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const bool direct_packed_decode = is_packed_qkv && plan.engine == gdn::Engine::kRecurrent &&
                                     plan.warp_specialized && total_tokens <= 8LL * batch;
   const bool direct_packed_qkv =
-      direct_packed_decode || (is_packed_qkv && plan.engine == gdn::Engine::kChunked);
+      direct_packed_decode ||
+      (is_packed_qkv &&
+       (plan.engine == gdn::Engine::kChunked ||
+        (plan.engine == gdn::Engine::kChunkedSplit && !desc.decay_per_key_dim)));
   const size_t unpacked_qkv_bytes = is_packed_qkv && !direct_packed_qkv
                                         ? static_cast<size_t>(total_tokens) *
                                               (query_row_bytes + key_row_bytes + value_row_bytes)

@@ -2127,6 +2127,8 @@ Status DispatchMatMulPackedCuda(
         } else if (params.n >= 8192) {
           if (wide)
             LaunchMatMulPackedBf16ContiguousK<8, 1, 128, OutT>(stream, a, params, y, m_int);
+          else if (params.ggml_type == kGgmlTypeQ8_0)
+            LaunchMatMulPackedBf16ContiguousK<8, 2, 64, OutT>(stream, a, params, y, m_int);
           else
             LaunchMatMulPackedBf16ContiguousK<8, 1, 64, OutT>(stream, a, params, y, m_int);
         } else {

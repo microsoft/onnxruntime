@@ -199,7 +199,8 @@ Status LaunchMoEPackedCuda(
     const uint8_t* down_weights,
     const MoEPackedParams& params,
     void* workspace,
-    void* output);
+    void* output,
+    const int64_t* d_active_rows = nullptr);
 
 Status LaunchMoEPackedOffloadDecodeCuda(
     cudaStream_t stream,

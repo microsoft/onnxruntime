@@ -1510,26 +1510,26 @@ bool IsFusedRouteKernelSm90Available(KernelPtr kernel) {
   return available;
 }
 
-bool CanUseFusedRouteMaps(int64_t num_rows, int64_t num_experts, int64_t k) {
-  // k is limited to the values the single-CTA radix-rank map builder supports (1, 2, 4, 6, 8, 10): the fused path then
-  // replaces exactly the launches it is bit-identical to; other k keep the generic route.
-  const bool supported_k = k == 1 || k == 2 || k == 4 || k == 6 || k == 8 || k == 10;
-  return num_rows >= 1 && num_rows <= kFusedRouteMaxRows && num_experts == kFusedRouteExperts && supported_k;
-}
-
-// The 256-expert envelope is only used by LaunchFusedRouteMaps (NVFP4 GEMV decode). It is intentionally not part of
-// CanUseFusedRouteMaps, which the generic runner also uses to decide whether routing can be folded into its prologue.
+// The 256-expert envelope supports 1..8 rows and k in {1, 2, 4, 6, 8} (num_rows * k <= 64).
 static bool CanUseFusedRouteMaps256(int64_t num_rows, int64_t num_experts, int64_t k) {
   const bool supported_k = k == 1 || k == 2 || k == 4 || k == 6 || k == 8;
   return num_experts == kFusedRoute256Experts && num_rows >= 1 && num_rows <= kFusedRoute256MaxRows && supported_k &&
          k <= kFusedRoute256MaxK && num_rows * k <= 64;
 }
 
+bool CanUseFusedRouteMaps(int64_t num_rows, int64_t num_experts, int64_t k) {
+  // k is limited to the values the single-CTA radix-rank map builder supports (1, 2, 4, 6, 8, 10): the fused path then
+  // replaces exactly the launches it is bit-identical to; other k keep the generic route.
+  const bool supported_k = k == 1 || k == 2 || k == 4 || k == 6 || k == 8 || k == 10;
+  return (num_rows >= 1 && num_rows <= kFusedRouteMaxRows && num_experts == kFusedRouteExperts && supported_k) ||
+         CanUseFusedRouteMaps256(num_rows, num_experts, k);
+}
+
 template <typename KernelPtr, typename T>
 bool LaunchFusedRouteKernel(KernelPtr kernel, int threads, const T* logits, float* topk_scales, int* topk_indices,
                             int* permuted_row_to_unpermuted_row, int* unpermuted_row_to_permuted_row,
                             int* permuted_expert, int64_t* expert_first_token_offset, int num_rows, int k,
-                            bool normalize_scales, bool pdl, cudaStream_t stream) {
+                            bool normalize_scales, bool pdl, cudaStream_t stream, const int64_t* d_active_rows) {
   if (!IsFusedRouteKernelSm90Available(kernel)) {
     return false;
   }
@@ -1546,7 +1546,8 @@ bool LaunchFusedRouteKernel(KernelPtr kernel, int threads, const T* logits, floa
     config.numAttrs = 1;
     const cudaError_t status = cudaLaunchKernelEx(
         &config, kernel, logits, topk_scales, topk_indices, permuted_row_to_unpermuted_row,
-        unpermuted_row_to_permuted_row, permuted_expert, expert_first_token_offset, num_rows, k, normalize_scales);
+        unpermuted_row_to_permuted_row, permuted_expert, expert_first_token_offset, num_rows, k, normalize_scales,
+        d_active_rows);
     if (status == cudaSuccess) {
       return true;
     }
@@ -1557,7 +1558,8 @@ bool LaunchFusedRouteKernel(KernelPtr kernel, int threads, const T* logits, floa
   }
   kernel<<<1, threads, 0, stream>>>(
       logits, topk_scales, topk_indices, permuted_row_to_unpermuted_row,
-      unpermuted_row_to_permuted_row, permuted_expert, expert_first_token_offset, num_rows, k, normalize_scales);
+      unpermuted_row_to_permuted_row, permuted_expert, expert_first_token_offset, num_rows, k, normalize_scales,
+      d_active_rows);
   CUDA_CALL_THROW(cudaGetLastError());
   return true;
 }
@@ -1566,7 +1568,8 @@ template <typename T>
 bool LaunchFusedRouteMapsT(const T* logits, float* topk_scales, int* topk_indices,
                            int* permuted_row_to_unpermuted_row, int* unpermuted_row_to_permuted_row,
                            int* permuted_expert, int64_t* expert_first_token_offset, int num_rows,
-                           int num_experts, int k, bool normalize_scales, bool pdl, cudaStream_t stream) {
+                           int num_experts, int k, bool normalize_scales, bool pdl, cudaStream_t stream,
+                           const int64_t* d_active_rows) {
   if (reinterpret_cast<uintptr_t>(logits) % 8 != 0) {
     return false;
   }
@@ -1575,12 +1578,12 @@ bool LaunchFusedRouteMapsT(const T* logits, float* topk_scales, int* topk_indice
       return LaunchFusedRouteKernel(FusedSoftmaxTopKMaps256Kernel<T, 8>, kFusedRoute256Threads, logits, topk_scales,
                                     topk_indices, permuted_row_to_unpermuted_row, unpermuted_row_to_permuted_row,
                                     permuted_expert, expert_first_token_offset, num_rows, k, normalize_scales, pdl,
-                                    stream);
+                                    stream, d_active_rows);
     }
     return LaunchFusedRouteKernel(FusedSoftmaxTopKMaps256Kernel<T, 0>, kFusedRoute256Threads, logits, topk_scales,
                                   topk_indices, permuted_row_to_unpermuted_row, unpermuted_row_to_permuted_row,
                                   permuted_expert, expert_first_token_offset, num_rows, k, normalize_scales, pdl,
-                                  stream);
+                                  stream, d_active_rows);
   }
   if (!CanUseFusedRouteMaps(num_rows, num_experts, k)) {
     return false;
@@ -1589,26 +1592,26 @@ bool LaunchFusedRouteMapsT(const T* logits, float* topk_scales, int* topk_indice
     return LaunchFusedRouteKernel(FusedSoftmaxTopKMapsKernel<T, 10>, kFusedRouteThreads, logits, topk_scales,
                                   topk_indices, permuted_row_to_unpermuted_row, unpermuted_row_to_permuted_row,
                                   permuted_expert, expert_first_token_offset, num_rows, k, normalize_scales, pdl,
-                                  stream);
+                                  stream, d_active_rows);
   }
   return LaunchFusedRouteKernel(FusedSoftmaxTopKMapsKernel<T, 0>, kFusedRouteThreads, logits, topk_scales,
                                 topk_indices, permuted_row_to_unpermuted_row, unpermuted_row_to_permuted_row,
                                 permuted_expert, expert_first_token_offset, num_rows, k, normalize_scales, pdl,
-                                stream);
+                                stream, d_active_rows);
 }
 
 bool LaunchFusedRouteMaps(const half* logits, float* topk_scales, int* topk_indices, int* r2u, int* u2r, int* expert,
                           int64_t* offsets, int num_rows, int num_experts, int k, bool normalize_scales, bool pdl,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, const int64_t* d_active_rows) {
   return LaunchFusedRouteMapsT<half>(logits, topk_scales, topk_indices, r2u, u2r, expert, offsets, num_rows,
-                                     num_experts, k, normalize_scales, pdl, stream);
+                                     num_experts, k, normalize_scales, pdl, stream, d_active_rows);
 }
 
 bool LaunchFusedRouteMaps(const __nv_bfloat16* logits, float* topk_scales, int* topk_indices, int* r2u, int* u2r,
                           int* expert, int64_t* offsets, int num_rows, int num_experts, int k, bool normalize_scales,
-                          bool pdl, cudaStream_t stream) {
+                          bool pdl, cudaStream_t stream, const int64_t* d_active_rows) {
   return LaunchFusedRouteMapsT<__nv_bfloat16>(logits, topk_scales, topk_indices, r2u, u2r, expert, offsets, num_rows,
-                                              num_experts, k, normalize_scales, pdl, stream);
+                                              num_experts, k, normalize_scales, pdl, stream, d_active_rows);
 }
 
 template <typename T>

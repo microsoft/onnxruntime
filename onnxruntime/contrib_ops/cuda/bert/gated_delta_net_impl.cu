@@ -128,15 +128,15 @@ __device__ __forceinline__ bool IsRecurrentTailRow(const VariantPack<T>& pack,
 // Padded leading dimensions. A row stride of DK halves (256 B) makes every mma fragment
 // load hit the same shared-memory bank across the 8 rows a warp reads, costing an 8-way
 // conflict per load; +8 halves (+4 floats) staggers them.
-template <int DK, int BT>
+template <int DK, int BT, int DVB = kDVB>
 struct Ld {
   static constexpr int kKh = DK + 8;
-  static constexpr int kVh = kDVB + 8;
+  static constexpr int kVh = DVB + 8;
   static constexpr int kMh = BT + 8;
-  static constexpr int kVf = (kDVB > BT ? kDVB : BT) + 4;
+  static constexpr int kVf = (DVB > BT ? DVB : BT) + 4;
 };
 
-template <typename T, int DK, int BT>
+template <typename T, int DK, int BT, int DVB = kDVB>
 struct ChunkedSmem {
   T* k_h;       // [BT][LdKh]  k, scaled in place to Kd late in the chunk
   T* q_h;       // [BT][LdKh]  q, scaled in place to Qg late in the chunk
@@ -153,10 +153,10 @@ struct ChunkedSmem {
   float* beta;  // [BT]
 };
 
-template <typename T, int DK, int BT>
-__device__ __forceinline__ ChunkedSmem<T, DK, BT> CarveChunked(char* raw) {
-  using L = Ld<DK, BT>;
-  ChunkedSmem<T, DK, BT> s;
+template <typename T, int DK, int BT, int DVB = kDVB>
+__device__ __forceinline__ ChunkedSmem<T, DK, BT, DVB> CarveChunked(char* raw) {
+  using L = Ld<DK, BT, DVB>;
+  ChunkedSmem<T, DK, BT, DVB> s;
   float* f = reinterpret_cast<float*>(raw);
   s.s_f = f;
   f += DK * L::kVf;
@@ -190,19 +190,19 @@ __device__ __forceinline__ ChunkedSmem<T, DK, BT> CarveChunked(char* raw) {
   return s;
 }
 
-// Writes the scaled [BT x kDVB] fp32 scratch tile to the output tensor. The 16-byte stores need a
+// Writes the scaled [BT x DVB] fp32 scratch tile to the output tensor. The 16-byte stores need a
 // 16-byte aligned output base pointer (the tensor may start mid-allocation), else go element-wise.
-template <typename T, int DK, int DV, int BT>
+template <typename T, int DK, int DV, int BT, int DVB = kDVB>
 __device__ __forceinline__ void StoreChunkOutput(
     const VariantPack<T>& pack, const KernelParams& p, const float* t_f, int64_t tok_base,
     int chunk0, int len, int hv, int v0, int64_t v_stride, int tid) {
-  using L = Ld<DK, BT>;
-  constexpr bool kVecOut = sizeof(T) == 2 && (DV % 8) == 0 && (kDVB % 8) == 0;
+  using L = Ld<DK, BT, DVB>;
+  constexpr bool kVecOut = sizeof(T) == 2 && (DV % 8) == 0 && (DVB % 8) == 0;
   const bool vec_out = kVecOut && IsAligned16(pack.output);
   if constexpr (kVecOut) {
     if (vec_out) {
-      for (int vec = tid; vec < BT * (kDVB / 8); vec += kChunkedThreads) {
-        const int t = vec / (kDVB / 8), c = (vec % (kDVB / 8)) * 8;
+      for (int vec = tid; vec < BT * (DVB / 8); vec += kChunkedThreads) {
+        const int t = vec / (DVB / 8), c = (vec % (DVB / 8)) * 8;
         if (t < len) {
           const int64_t tok = tok_base + chunk0 + t;
           const float* tf_row = t_f + t * L::kVf + c;
@@ -217,8 +217,8 @@ __device__ __forceinline__ void StoreChunkOutput(
     }
   }
   if (!vec_out) {
-    for (int idx = tid; idx < BT * kDVB; idx += kChunkedThreads) {
-      const int t = idx / kDVB, c = idx % kDVB;
+    for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
+      const int t = idx / DVB, c = idx % DVB;
       if (t < len) {
         const int64_t tok = tok_base + chunk0 + t;
         pack.output[tok * v_stride + hv * DV + v0 + c] = FloatToElem<T>(p.scale * t_f[t * L::kVf + c]);
@@ -227,29 +227,29 @@ __device__ __forceinline__ void StoreChunkOutput(
   }
 }
 
-template <typename T, typename MT, bool kExactFp32StateAndU, int DK, int DV, int BT>
+template <typename T, typename MT, bool kExactFp32StateAndU, int DK, int DV, int BT, int DVB = kDVB>
 __device__ __forceinline__ void RunChunkedStep(
     char* smem_raw, const VariantPack<T>& pack, const KernelParams& p, int64_t tok_base,
     int chunk0, int len, int hv, int v0, int64_t v_stride, bool needs_retrieval, int tid,
     int warp_id, int lane) {
-  using L = Ld<DK, BT>;
-  const ChunkedSmem<MT, DK, BT> s = CarveChunked<MT, DK, BT>(smem_raw);
+  using L = Ld<DK, BT, DVB>;
+  const ChunkedSmem<MT, DK, BT, DVB> s = CarveChunked<MT, DK, BT, DVB>(smem_raw);
   T* k_in = reinterpret_cast<T*>(s.k_h);
   T* q_in = reinterpret_cast<T*>(s.q_h);
   T* v_in = reinterpret_cast<T*>(s.v_h);
 
   if constexpr (!kExactFp32StateAndU) {
-    for (int pair_idx = tid; pair_idx < (DK * kDVB) / 2; pair_idx += kChunkedThreads) {
-      const int r = pair_idx / (kDVB / 2);
-      const int c = (pair_idx % (kDVB / 2)) * 2;
+    for (int pair_idx = tid; pair_idx < (DK * DVB) / 2; pair_idx += kChunkedThreads) {
+      const int r = pair_idx / (DVB / 2);
+      const int c = (pair_idx % (DVB / 2)) * 2;
       const float2 sf2 = *reinterpret_cast<const float2*>(s.s_f + r * L::kVf + c);
       *reinterpret_cast<uint32_t*>(s.s_h + r * L::kVh + c) =
           PackHalf2(FloatToElem<MT>(sf2.x), FloatToElem<MT>(sf2.y));
     }
   }
   if constexpr (!std::is_same_v<T, MT>) {
-    for (int idx = tid; idx < BT * kDVB; idx += kChunkedThreads) {
-      const int t = idx / kDVB, d = idx % kDVB;
+    for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
+      const int t = idx / DVB, d = idx % DVB;
       s.v_h[t * L::kVh + d] = FloatToElem<MT>(ElemToFloat(v_in[t * L::kVh + d]));
     }
     if (!p.qk_l2_norm) {
@@ -333,7 +333,7 @@ __device__ __forceinline__ void RunChunkedStep(
       __syncthreads();
 
       float* r_f = reinterpret_cast<float*>(s.v_h);
-      SmemGemmFp32StateDualS0Bf16<BT, kDVB, DK>(
+      SmemGemmFp32StateDualS0Bf16<BT, DVB, DK>(
           r_f, L::kVf, s.t_f, L::kVf, s.k_h, L::kKh, s.q_h, L::kKh,
           s.s_f, L::kVf, s.s_h, L::kVh, s.v_h, L::kVh, s.gc, s.beta,
           needs_retrieval, warp_id, lane, tid);
@@ -348,8 +348,8 @@ __device__ __forceinline__ void RunChunkedStep(
         *reinterpret_cast<uint32_t*>(s.k_h + t * L::kKh + d) =
             PackHalf2(ScaleElem(kh_e[0], sk), ScaleElem(kh_e[1], sk));
       }
-      for (int pair_idx = tid; pair_idx < (DK * kDVB) / 2; pair_idx += kChunkedThreads) {
-        const int r = pair_idx / (kDVB / 2), c = (pair_idx % (kDVB / 2)) * 2;
+      for (int pair_idx = tid; pair_idx < (DK * DVB) / 2; pair_idx += kChunkedThreads) {
+        const int r = pair_idx / (DVB / 2), c = (pair_idx % (DVB / 2)) * 2;
         const float2 sf2 = *reinterpret_cast<const float2*>(s.s_f + r * L::kVf + c);
         *reinterpret_cast<float2*>(s.s_f + r * L::kVf + c) =
             make_float2(sf2.x * decay_all, sf2.y * decay_all);
@@ -357,30 +357,30 @@ __device__ __forceinline__ void RunChunkedStep(
       __syncthreads();
 
       float* u_f = reinterpret_cast<float*>(s.s_h);
-      SmemGemmFp32State<BT, kDVB, BT, false>(u_f, L::kVf, s.ti_h, L::kMh, r_f, L::kVf, s.u_h,
-                                             L::kVh, warp_id, lane, tid);
+      SmemGemmFp32State<BT, DVB, BT, false>(u_f, L::kVf, s.ti_h, L::kMh, r_f, L::kVf, s.u_h,
+                                            L::kVh, warp_id, lane, tid);
       __syncthreads();
 
-      SmemGemmFp32StateDualUBf16<BT, DK, kDVB>(
+      SmemGemmFp32StateDualUBf16<BT, DK, DVB>(
           s.t_f, L::kVf, s.s_f, L::kVf, s.m_h, L::kMh, s.k_h, L::kKh,
           u_f, L::kVf, s.u_h, L::kVh, warp_id, lane, tid);
       __syncthreads();
-      StoreChunkOutput<T, DK, DV, BT>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
+      StoreChunkOutput<T, DK, DV, BT, DVB>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
       __syncthreads();
     } else {
-      SmemGemmFp32State<BT, kDVB, DK, false>(s.t_f, L::kVf, s.k_h, L::kKh, s.s_f, L::kVf, s.s_h,
-                                             L::kVh, warp_id, lane, tid);
+      SmemGemmFp32State<BT, DVB, DK, false>(s.t_f, L::kVf, s.k_h, L::kKh, s.s_f, L::kVf, s.s_h,
+                                            L::kVh, warp_id, lane, tid);
       __syncthreads();
-      for (int idx = tid; idx < BT * kDVB; idx += kChunkedThreads) {
-        const int t = idx / kDVB, c = idx % kDVB;
+      for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
+        const int t = idx / DVB, c = idx % DVB;
         const float vv = ElemToFloat(s.v_h[t * L::kVh + c]);
         const float r = needs_retrieval ? vv - __expf(s.gc[t]) * s.t_f[t * L::kVf + c] : vv;
         s.t_f[t * L::kVf + c] = s.beta[t] * r;
       }
       __syncthreads();
       float* u_f = reinterpret_cast<float*>(s.v_h);
-      SmemGemmFp32State<BT, kDVB, BT, false>(u_f, L::kVf, s.ti_h, L::kMh, s.t_f, L::kVf, s.u_h,
-                                             L::kVh, warp_id, lane, tid);
+      SmemGemmFp32State<BT, DVB, BT, false>(u_f, L::kVf, s.ti_h, L::kMh, s.t_f, L::kVf, s.u_h,
+                                            L::kVh, warp_id, lane, tid);
       __syncthreads();
 
       SmemGemm<BT, BT, DK, false, true, false>(s.t_f, L::kVf, s.q_h, L::kKh, s.k_h, L::kKh, warp_id,
@@ -398,30 +398,30 @@ __device__ __forceinline__ void RunChunkedStep(
       }
       __syncthreads();
 
-      SmemGemmFp32State<BT, kDVB, BT, false>(s.t_f, L::kVf, s.m_h, L::kMh, u_f, L::kVf, s.u_h,
-                                             L::kVh, warp_id, lane, tid);
-      __syncthreads();
-      SmemGemmFp32State<BT, kDVB, DK, true>(s.t_f, L::kVf, s.q_h, L::kKh, s.s_f, L::kVf, s.s_h,
+      SmemGemmFp32State<BT, DVB, BT, false>(s.t_f, L::kVf, s.m_h, L::kMh, u_f, L::kVf, s.u_h,
                                             L::kVh, warp_id, lane, tid);
       __syncthreads();
-      StoreChunkOutput<T, DK, DV, BT>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
+      SmemGemmFp32State<BT, DVB, DK, true>(s.t_f, L::kVf, s.q_h, L::kKh, s.s_f, L::kVf, s.s_h,
+                                           L::kVh, warp_id, lane, tid);
+      __syncthreads();
+      StoreChunkOutput<T, DK, DV, BT, DVB>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
 
       const float decay_all = __expf(g_total);
-      for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
-        s.s_f[(idx / kDVB) * L::kVf + idx % kDVB] *= decay_all;
+      for (int idx = tid; idx < DK * DVB; idx += kChunkedThreads) {
+        s.s_f[(idx / DVB) * L::kVf + idx % DVB] *= decay_all;
       }
       __syncthreads();
-      SmemGemmFp32State<DK, kDVB, BT, true, kChunkedWarps, MT, /*TA=*/true>(
+      SmemGemmFp32State<DK, DVB, BT, true, kChunkedWarps, MT, /*TA=*/true>(
           s.s_f, L::kVf, s.k_h, L::kKh, u_f, L::kVf, s.u_h, L::kVh, warp_id, lane, tid);
       __syncthreads();
     }
   } else {
-    SmemGemm<BT, kDVB, DK, false, false, false>(s.t_f, L::kVf, s.k_h, L::kKh, s.s_h, L::kVh,
-                                                warp_id, lane);
+    SmemGemm<BT, DVB, DK, false, false, false>(s.t_f, L::kVf, s.k_h, L::kKh, s.s_h, L::kVh,
+                                               warp_id, lane);
     __syncthreads();
-    for (int pair_idx = tid; pair_idx < (BT * kDVB) / 2; pair_idx += kChunkedThreads) {
-      const int t = pair_idx / (kDVB / 2);
-      const int c = (pair_idx % (kDVB / 2)) * 2;
+    for (int pair_idx = tid; pair_idx < (BT * DVB) / 2; pair_idx += kChunkedThreads) {
+      const int t = pair_idx / (DVB / 2);
+      const int c = (pair_idx % (DVB / 2)) * 2;
       const uint32_t vv2 = *reinterpret_cast<const uint32_t*>(s.v_h + t * L::kVh + c);
       const MT* vv_elems = reinterpret_cast<const MT*>(&vv2);
       const float vv0 = ElemToFloat(vv_elems[0]);
@@ -435,7 +435,7 @@ __device__ __forceinline__ void RunChunkedStep(
           PackHalf2(FloatToElem<MT>(beta_t * r0), FloatToElem<MT>(beta_t * r1));
     }
     __syncthreads();
-    SmemGemm<BT, kDVB, BT, false, false, false, MT, kChunkedWarps, MT, /*SyncBeforeStore=*/true>(
+    SmemGemm<BT, DVB, BT, false, false, false, MT, kChunkedWarps, MT, /*SyncBeforeStore=*/true>(
         s.u_h, L::kVh, s.ti_h, L::kMh, s.u_h, L::kVh, warp_id, lane);
     __syncthreads();
 
@@ -464,26 +464,26 @@ __device__ __forceinline__ void RunChunkedStep(
     }
     __syncthreads();
 
-    SmemGemm<BT, kDVB, BT, false, false, false>(s.t_f, L::kVf, s.m_h, L::kMh, s.u_h, L::kVh,
-                                                warp_id, lane);
-    __syncthreads();
-    SmemGemm<BT, kDVB, DK, false, false, true>(s.t_f, L::kVf, s.q_h, L::kKh, s.s_h, L::kVh,
+    SmemGemm<BT, DVB, BT, false, false, false>(s.t_f, L::kVf, s.m_h, L::kMh, s.u_h, L::kVh,
                                                warp_id, lane);
     __syncthreads();
-    StoreChunkOutput<T, DK, DV, BT>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
+    SmemGemm<BT, DVB, DK, false, false, true>(s.t_f, L::kVf, s.q_h, L::kKh, s.s_h, L::kVh,
+                                              warp_id, lane);
+    __syncthreads();
+    StoreChunkOutput<T, DK, DV, BT, DVB>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
 
-    SmemGemm<DK, kDVB, BT, true, false, true>(s.s_f, L::kVf, s.k_h, L::kKh, s.u_h, L::kVh,
-                                              warp_id, lane, __expf(g_total));
+    SmemGemm<DK, DVB, BT, true, false, true>(s.s_f, L::kVf, s.k_h, L::kKh, s.u_h, L::kVh,
+                                             warp_id, lane, __expf(g_total));
     __syncthreads();
   }
 }
 
-template <typename T, int DK, int DV, int BT>
+template <typename T, int DK, int DV, int BT, int DVB = kDVB>
 __device__ __noinline__ void RunChunkedStepExactBf16Fallback(
     char* smem_raw, const VariantPack<T>& pack, const KernelParams& p, int64_t tok_base,
     int chunk0, int len, int hv, int v0, int64_t v_stride, bool needs_retrieval, int tid,
     int warp_id, int lane) {
-  RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT>(
+  RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT, DVB>(
       smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid, warp_id,
       lane);
 }
@@ -492,15 +492,15 @@ __device__ __noinline__ void RunChunkedStepExactBf16Fallback(
 // Chunked engine
 // ---------------------------------------------------------------------------
 template <typename T, int DK, int DV, int BT, bool InputTypeGates,
-          Bf16Precision kBf16Prec = Bf16Precision::kFp32>
+          Bf16Precision kBf16Prec = Bf16Precision::kFp32, int DVB = kDVB>
 __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
     VariantPack<T> pack, KernelParams p) {
-  using L = Ld<DK, BT>;
+  using L = Ld<DK, BT, DVB>;
   // ldmatrix and the uint4/float2 shared-memory accesses need a 16-byte aligned base.
   extern __shared__ __align__(16) char smem_raw[];
-  const ChunkedSmem<T, DK, BT> s = CarveChunked<T, DK, BT>(smem_raw);
+  const ChunkedSmem<T, DK, BT, DVB> s = CarveChunked<T, DK, BT, DVB>(smem_raw);
 
-  const int b = blockIdx.x, hv = blockIdx.y, v0 = blockIdx.z * kDVB;
+  const int b = blockIdx.x, hv = blockIdx.y, v0 = blockIdx.z * DVB;
   const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
   const int hq = hv * p.num_heads_q / p.num_heads_v;
   const int hk = hv * p.num_heads_k / p.num_heads_v;
@@ -530,13 +530,13 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
   // The uint4 global loads need 16-byte aligned base pointers and row strides; a valid tensor may start at any
   // 2-byte offset inside an allocation, so fall back to the scalar loads when it does not.
   constexpr bool kVecIo =
-      !kCheckFp16 && sizeof(T) == 2 && (DK % 8) == 0 && (DV % 8) == 0 && (kDVB % 8) == 0;
+      !kCheckFp16 && sizeof(T) == 2 && (DK % 8) == 0 && (DV % 8) == 0 && (DVB % 8) == 0;
   const bool vec_in =
       kVecIo && IsAligned16(pack.key) && IsAligned16(pack.query) && IsAligned16(pack.value) &&
       ((q_stride * sizeof(T)) & 15) == 0;
 
-  for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
-    const int r = idx / kDVB, c = idx % kDVB;
+  for (int idx = tid; idx < DK * DVB; idx += kChunkedThreads) {
+    const int r = idx / DVB, c = idx % DVB;
     s.s_f[r * L::kVf + c] =
         pack.initial_state != nullptr
             ? pack.initial_state[st_off + static_cast<int64_t>(v0 + c) * DK + r]
@@ -551,8 +551,8 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
     bool thread_out_of_fp16 = kCheckFp16 && (fabsf(p.scale) > 16.0f);
     if constexpr (kCheckFp16) {
       int thread_s_max = 0, s_flags = 0;
-      for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
-        const int r = idx / kDVB, c = idx % kDVB;
+      for (int idx = tid; idx < DK * DVB; idx += kChunkedThreads) {
+        const int r = idx / DVB, c = idx % DVB;
         const int abits = __float_as_int(fabsf(s.s_f[r * L::kVf + c]));
         thread_s_max = max(thread_s_max, abits);
         s_flags |= (abits == 0) ? 1 : ((abits < 0x33800000) ? 2 : 0);
@@ -582,8 +582,8 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
           *reinterpret_cast<uint4*>(s.k_h + t * L::kKh + d) = kv4;
           *reinterpret_cast<uint4*>(s.q_h + t * L::kKh + d) = qv4;
         }
-        for (int vec = tid; vec < BT * (kDVB / 8); vec += kChunkedThreads) {
-          const int t = vec / (kDVB / 8), d = (vec % (kDVB / 8)) * 8;
+        for (int vec = tid; vec < BT * (DVB / 8); vec += kChunkedThreads) {
+          const int t = vec / (DVB / 8), d = (vec % (DVB / 8)) * 8;
           const int64_t tok = tok_base + chunk0 + t;
           const uint4 vv4 = (t < len)
                                 ? *reinterpret_cast<const uint4*>(pack.value + tok * v_stride + hv * DV + v0 + d)
@@ -614,8 +614,8 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
           thread_out_of_fp16 = true;
         }
       }
-      for (int idx = tid; idx < BT * kDVB; idx += kChunkedThreads) {
-        const int t = idx / kDVB, d = idx % kDVB;
+      for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
+        const int t = idx / DVB, d = idx % DVB;
         const int64_t tok = tok_base + chunk0 + t;
         const T vv = (t < len) ? pack.value[tok * v_stride + hv * DV + v0 + d] : FloatToElem<T>(0.f);
         s.v_h[t * L::kVh + d] = vv;
@@ -653,37 +653,37 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
       if constexpr (kBf16Prec == Bf16Precision::kBf16) {
         __syncthreads();
-        RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
+        RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT, DVB>(
             smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
             warp_id, lane);
       } else if constexpr (kBf16Prec == Bf16Precision::kFp16) {
         const bool out_of_fp16 = __syncthreads_or(thread_out_of_fp16) != 0;
         if (!out_of_fp16) {
-          RunChunkedStep<T, __half, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
+          RunChunkedStep<T, __half, /*kExactFp32StateAndU=*/false, DK, DV, BT, DVB>(
               smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
               warp_id, lane);
         } else {
-          RunChunkedStepExactBf16Fallback<T, DK, DV, BT>(
+          RunChunkedStepExactBf16Fallback<T, DK, DV, BT, DVB>(
               smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
               warp_id, lane);
         }
       } else {
         __syncthreads();
-        RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT>(
+        RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT, DVB>(
             smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
             warp_id, lane);
       }
     } else {
       __syncthreads();
-      RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
+      RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT, DVB>(
           smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
           warp_id, lane);
     }
   }
 
   if (pack.final_state != nullptr) {
-    for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
-      const int r = idx / kDVB, c = idx % kDVB;
+    for (int idx = tid; idx < DK * DVB; idx += kChunkedThreads) {
+      const int r = idx / DVB, c = idx % DVB;
       pack.final_state[st_off + static_cast<int64_t>(v0 + c) * DK + r] = s.s_f[r * L::kVf + c];
     }
   }
@@ -1225,8 +1225,7 @@ Status LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
         if (specialize && desc.batch >= 1 && p.uniform_len >= 1 && p.uniform_len <= 8 &&
             p.total_tokens == static_cast<int64_t>(desc.batch) * p.uniform_len &&
             (desc.batch == 1 || pack.active_rows == nullptr) &&
-            p.num_heads_q == 16 && p.num_heads_k == 16 &&
-            (p.num_heads_v == 48 || p.num_heads_v == 32) &&
+            p.num_heads_q == 16 && p.num_heads_k == 16 && (p.num_heads_v == 48 || p.num_heads_v == 32) &&
             desc.head_size_v == 128 && pack.cu_seqlens == nullptr &&
             p.gate_activation == GateActivation::kSoftplusDecay &&
             p.beta_activation == BetaActivation::kSigmoid && p.update_rule == UpdateRule::kGatedDelta &&
@@ -1352,32 +1351,37 @@ static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& 
     } else {
       p.state_update_tail_pass = plan.state_update_tail_pass;
       p.short_row_tail_pass = plan.short_row_tail_pass;
-      const dim3 grid(desc.batch, desc.num_heads_v, desc.head_size_v / kDVB);
-      auto launch_chunked = [&]<int BT, Bf16Precision kPrec>() -> Status {
+      const int dvb = plan.v_block == 32 ? 32 : kDVB;
+      const dim3 grid(desc.batch, desc.num_heads_v, desc.head_size_v / dvb);
+      auto launch_chunked = [&]<int BT, Bf16Precision kPrec, int DVB>() -> Status {
         static DynamicSmemConfig smem_config;
         ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
-            GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec>, plan.smem_bytes, smem_config));
-        GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec>
+            GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec, DVB>, plan.smem_bytes, smem_config));
+        GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec, DVB>
             <<<grid, kChunkedThreads, plan.smem_bytes, stream>>>(pack, p);
         return CUDA_CALL(cudaGetLastError());
       };
-      auto dispatch_prec = [&]<int BT>() -> Status {
+      auto dispatch_prec = [&]<int BT, int DVB>() -> Status {
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
           if (desc.bf16_precision == Bf16Precision::kFp16) {
-            return launch_chunked.template operator()<BT, Bf16Precision::kFp16>();
+            return launch_chunked.template operator()<BT, Bf16Precision::kFp16, DVB>();
           }
           if (desc.bf16_precision == Bf16Precision::kBf16) {
-            return launch_chunked.template operator()<BT, Bf16Precision::kBf16>();
+            return launch_chunked.template operator()<BT, Bf16Precision::kBf16, DVB>();
           }
         }
-        return launch_chunked.template operator()<BT, Bf16Precision::kFp32>();
+        return launch_chunked.template operator()<BT, Bf16Precision::kFp32, DVB>();
       };
       // BT=32 halves the [BT x BT] and per-token tiles, which is what lets the chunked
       // engine fit devices with a 99 KB opt-in limit (SM120) instead of SM90's 227 KB.
       if (plan.chunk_size == 32) {
-        ORT_RETURN_IF_ERROR(dispatch_prec.template operator()<32>());
+        if (dvb == 32) {
+          ORT_RETURN_IF_ERROR((dispatch_prec.template operator()<32, 32>()));
+        } else {
+          ORT_RETURN_IF_ERROR((dispatch_prec.template operator()<32, 64>()));
+        }
       } else {
-        ORT_RETURN_IF_ERROR(dispatch_prec.template operator()<64>());
+        ORT_RETURN_IF_ERROR((dispatch_prec.template operator()<64, 64>()));
       }
       if (!plan.state_update_tail_pass && !plan.short_row_tail_pass) {
         return Status::OK();
