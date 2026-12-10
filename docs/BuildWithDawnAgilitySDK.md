@@ -59,6 +59,8 @@ also confirms that the system has the Agility SDK loader update. See Microsoft's
 Shader Model 6.10 and LinAlg availability depend on the GPU and driver.
 At runtime, Dawn loads the SDK DLLs from the `D3D12` directory next to the Dawn module. In a local wheel with the
 built-in WebGPU EP this is `onnxruntime/capi/D3D12`; in the WebGPU plugin wheel it is `onnxruntime_ep_webgpu/D3D12`.
+Keep the `D3D12` directory with the module when copying binaries. If the Windows Agility SDK loader or
+`D3D12/D3D12Core.dll` is missing, Dawn can abort during D3D12 initialization.
 Look for `[AgilitySDK] active` in the Dawn log to confirm successful activation.
 
 For direct CMake configuration, enable `onnxruntime_USE_WEBGPU`, `onnxruntime_ENABLE_DAWN_BACKEND_D3D12`, and

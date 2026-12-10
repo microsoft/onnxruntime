@@ -17,9 +17,9 @@ On Windows, Agility-enabled builds of this package include the pinned retail D3D
 publish. Activation requires a supported Windows version with the Agility SDK loader update and a compatible GPU driver.
 The pinned SDK requires Windows 10 version 1909 or newer. For Windows 10 versions 1909, 2004, and 20H2, version 1909
 requires build 18363.1350 or newer, while versions 2004 and 20H2 require revision 789 or newer. Later Windows versions
-do not require a separate revision check. The
-presence of `%SystemRoot%\System32\D3D12Core.dll` also confirms that the system has the Agility SDK loader update. For
-setup details and current driver guidance, see Microsoft's
+do not require a separate revision check. The presence of `%SystemRoot%\System32\D3D12Core.dll` confirms that the
+system has the Agility SDK loader update. A missing loader or bundled `D3D12/D3D12Core.dll` can cause Dawn to abort
+during D3D12 initialization. For setup details and current driver guidance, see Microsoft's
 [DirectX 12 Agility SDK setup guide](https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/#setup).
 
 ### Supported Platforms
