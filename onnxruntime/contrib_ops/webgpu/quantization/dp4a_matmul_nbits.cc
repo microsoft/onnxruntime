@@ -298,9 +298,8 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
   uint32_t num_N_tile = (N + tile_n - 1) / tile_n;
   bool is_qualcomm = context.AdapterInfo().vendor == std::string_view{"qualcomm"};
   const bool acc_f32 = context.EnableMatmulFp32Accumulation();
-  // Wide subgroups avoid the workgroup cache and keep the smaller per-vec4 up reduction.
-  // The 128-lane Qualcomm path retains its existing 16-column reduction.
-  const bool per_vec4_qlora_up = has_qlora_up && context.AdapterInfo().subgroupMaxSize == 64;
+  // Keep the four-column LoRA reduction for the 128-lane Qualcomm tile and 64-lane devices.
+  const bool per_vec4_qlora_up = has_qlora_up && (qc_wave128 || context.AdapterInfo().subgroupMaxSize == 64);
   const bool shared_a_qlora_up = has_qlora_up && !per_vec4_qlora_up && nbits == 4 && M % 64 == 0 &&
                                  y->IsDataType<MLFloat16>() &&
                                  context.AdapterInfo().backendType == wgpu::BackendType::D3D12 &&
