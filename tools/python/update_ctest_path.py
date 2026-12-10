@@ -83,8 +83,8 @@ def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path)
     replacements = {old_src_dir: new_src_posix, old_build_dir: new_build_posix}
 
     # Tests added in subdirectories (e.g., by add_subdirectory()) are listed in those subdirectories' files, which also
-    # contain the old paths. The top-level file, from which the old paths are read, is rewritten last so that a failed
-    # run can be retried.
+    # contain the old paths. A run that fails partway leaves some files updated. Restore the build tree before running
+    # again: updated files would be rewritten again if a new path contains an old one.
     for subdirectory_file_path in _find_subdirectory_files(file_path):
         _replace_paths(subdirectory_file_path, replacements)
     _replace_paths(file_path, replacements)

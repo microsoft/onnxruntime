@@ -150,12 +150,14 @@ packages in `onnxruntime/test/ep_op_conformance/tools/requirements.txt`) before 
 test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in profiles) to the test job. A build
 that compiles the unit tests without running them also needs the packages, unless it sets
 `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF`. Packaging builds don't need the unit tests, and set
-`onnxruntime_BUILD_UNIT_TESTS=OFF`. Some Azure packaging builds still build the unit tests, and need that change (or
-the packages) once they run with this default: the full and training Android AAR builds, the Linux C API packaging
+`onnxruntime_BUILD_UNIT_TESTS=OFF`. The full and training Android AAR builds, which publish test executables, set
+`onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF` instead. Other Azure packaging builds still build the unit
+tests, and need one of these changes (or the packages) once they run with this default: the Linux C API packaging
 (including `c-api-linux-cpu.yml`), Node.js packaging (including `nodejs-win-packaging-stage.yml`), the npm Wasm build
-(`linux-wasm-ci.yml`), and CUDA plugin packaging. An EP that fails a case gets a skip, with its reason, in its built-in profile rather than turning
-generation off. Plugin lanes add a runner step with a plugin profile; they also build the shared ORT runtime that the
-runner loads, and set `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
+(`linux-wasm-ci.yml`), and CUDA plugin packaging. An EP that fails a case gets a skip, with its reason, in its
+built-in profile rather than turning generation off. Plugin lanes add a runner step with a plugin profile; they also
+build the shared ORT runtime that the runner loads, and set `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The
+Windows WebGPU plugin lane
 ([windows_webgpu.yml](../../../../.github/workflows/windows_webgpu.yml)) is the first, with the profile
 [`plugin-ep-webgpu/test/ep_op_conformance_profile.json`](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
 Its options match those ORT's WebGPU op tests use, for parity with the migrated tests; the WebGPU EP's default options

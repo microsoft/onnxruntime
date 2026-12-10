@@ -14,7 +14,8 @@ from typing import Any
 
 import numpy as np
 import onnx
-from onnx import helper, numpy_helper
+import onnx.helper
+import onnx.numpy_helper
 
 
 def validate_fields(value: Any, required: Iterable[str], optional: Iterable[str] = ()) -> None:
@@ -63,11 +64,11 @@ def tensor(definition: Any, allow_initializer: bool = False) -> onnx.TensorProto
     values = np.asarray(definition["values"], dtype=np.float32)
     if values.size != math.prod(shape) or not np.isfinite(values).all():
         raise ValueError("Invalid float32 tensor values")
-    return numpy_helper.from_array(values.reshape(shape), name=definition["name"])
+    return onnx.numpy_helper.from_array(values.reshape(shape), name=definition["name"])
 
 
 def value_info(value: onnx.TensorProto) -> onnx.ValueInfoProto:
-    return helper.make_tensor_value_info(value.name, value.data_type, list(value.dims))
+    return onnx.helper.make_tensor_value_info(value.name, value.data_type, list(value.dims))
 
 
 def migrated_from(case: dict[str, Any]) -> dict[str, dict[str, str]]:
@@ -177,7 +178,7 @@ def write_cases(cases: list[Any], definitions: Path, destination: Path, identiti
             for value, definition in zip(inputs, case["inputs"], strict=True)
             if not definition.get("initializer", False)
         ]
-        node = helper.make_node(
+        node = onnx.helper.make_node(
             case["operator"],
             [value.name for value in inputs],
             [value.name for value in outputs],
@@ -185,17 +186,17 @@ def write_cases(cases: list[Any], definitions: Path, destination: Path, identiti
             domain=domain or None,
         )
         node.attribute.extend(attributes(case))
-        graph = helper.make_graph(
+        graph = onnx.helper.make_graph(
             [node],
             identity,
             [value_info(value) for value in feeds],
             [value_info(value) for value in outputs],
             initializer=initializers,
         )
-        opset_imports = [helper.make_opsetid(domain, case["opset"])]
+        opset_imports = [onnx.helper.make_opsetid(domain, case["opset"])]
         if domain:
-            opset_imports.append(helper.make_opsetid("", ONNX_OPSET_FOR_OTHER_DOMAINS))
-        model = helper.make_model(graph, opset_imports=opset_imports, ir_version=10)
+            opset_imports.append(onnx.helper.make_opsetid("", ONNX_OPSET_FOR_OTHER_DOMAINS))
+        model = onnx.helper.make_model(graph, opset_imports=opset_imports, ir_version=10)
         onnx.checker.check_model(model)
         files = {"model.onnx": model.SerializeToString(deterministic=True)}
         dataset: dict[str, list[str]] = {"inputs": [], "outputs": []}

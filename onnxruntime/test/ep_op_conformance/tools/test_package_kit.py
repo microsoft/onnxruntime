@@ -7,8 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
-from unittest import mock
 
 from create_cases_from_json import case_directory_name
 from package_kit import create as create_kit
@@ -116,7 +116,7 @@ class KitTest(unittest.TestCase):
     def test_failure_leaves_no_output(self):
         output = self.root / "out" / "kit"
         with (
-            mock.patch("package_kit.generate", side_effect=ValueError("injected")),
+            unittest.mock.patch("package_kit.generate", side_effect=ValueError("injected")),
             self.assertRaisesRegex(ValueError, "injected"),
         ):
             create_kit(output, self.ort_include)

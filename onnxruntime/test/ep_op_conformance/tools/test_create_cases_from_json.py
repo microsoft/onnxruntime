@@ -11,12 +11,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import onnx
+import onnx.numpy_helper
 from create_cases_from_json import (
     case_directory_name,
     generate,
     validate_fields,
 )
-from onnx import numpy_helper
 
 ROOT = Path(__file__).resolve().parents[1]
 # Fixture definitions, by file name, that the tests vary: two Mul cases and one Add case. They are independent of the
@@ -523,7 +523,7 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(manifest["comparison"], {"Y": {"atol": 0.0, "rtol": 1e-4, "nan_equal": True}})
 
         def bits(tensor):
-            return numpy_helper.to_array(tensor).astype("<f4").view("<u4").ravel().tolist()
+            return onnx.numpy_helper.to_array(tensor).astype("<f4").view("<u4").ravel().tolist()
 
         self.assertEqual(len(manifest["datasets"][0]["inputs"]), 1)
         self.assertEqual(
