@@ -768,6 +768,8 @@ bool NeedSkipGatedDeltaNetSplitTest() {
   desc.io_type = gdn::IoType::kFloat16;
   desc.preferred_engine = gdn::Engine::kChunkedSplit;
   desc.sm_major = GetCudaArchitecture() / 100;
+  // SelectPlan treats SM 12.0 and 12.1 differently, so the prediction must see the minor version as well.
+  desc.sm_minor = (GetCudaArchitecture() % 100) / 10;
   return gdn::SelectPlan(desc, static_cast<size_t>(max_shared_memory)).engine !=
          gdn::Engine::kChunkedSplit;
 #else
