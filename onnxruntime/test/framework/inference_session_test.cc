@@ -4727,9 +4727,9 @@ static OrtStatus* ORT_API_CALL HandleCompileApiInitializer(
 
       external_data_le.resize(byte_size);
 
-      onnxruntime::utils::WriteLittleEndian(element_size,
-                                            gsl::make_span(reinterpret_cast<const unsigned char*>(value.GetTensorRawData()), byte_size),
-                                            gsl::make_span(reinterpret_cast<unsigned char*>(external_data_le.data()), byte_size));
+      ORT_THROW_IF_ERROR(onnxruntime::utils::WriteLittleEndian(element_size,
+                                                               gsl::make_span(reinterpret_cast<const unsigned char*>(value.GetTensorRawData()), byte_size),
+                                                               gsl::make_span(reinterpret_cast<unsigned char*>(external_data_le.data()), byte_size)));
 
       handler_state.external_file->write(external_data_le.data(), byte_size);
     }
