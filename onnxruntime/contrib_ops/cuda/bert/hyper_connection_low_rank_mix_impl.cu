@@ -2999,12 +2999,12 @@ __global__ void __launch_bounds__(kDownThreads, 2)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     __cluster_dims__(1, 8, 1)
 #endif
-    HcDownHc8Tc8Kernel(const __nv_bfloat16* __restrict__ streams, const __nv_bfloat16* __restrict__ prev_out,
-                       const __nv_bfloat16* __restrict__ prev_gate, const __nv_bfloat16* __restrict__ norm_w,
-                       const int8_t* __restrict__ w_down_q8, const half* __restrict__ w_down_scale,
-                       const __nv_bfloat16* __restrict__ w_inject, __nv_bfloat16* __restrict__ streams_out,
-                       float* __restrict__ partial, float* __restrict__ inv_rms_out,
-                       __nv_bfloat16* __restrict__ gate_out, DownParams p) {
+        HcDownHc8Tc8Kernel(const __nv_bfloat16* __restrict__ streams, const __nv_bfloat16* __restrict__ prev_out,
+                           const __nv_bfloat16* __restrict__ prev_gate, const __nv_bfloat16* __restrict__ norm_w,
+                           const int8_t* __restrict__ w_down_q8, const half* __restrict__ w_down_scale,
+                           const __nv_bfloat16* __restrict__ w_inject, __nv_bfloat16* __restrict__ streams_out,
+                           float* __restrict__ partial, float* __restrict__ inv_rms_out,
+                           __nv_bfloat16* __restrict__ gate_out, DownParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   static_assert((kHidden == 2560 && kRank == 320) || (kHidden == 2048 && kRank == 256), "unsupported hc8 tc8 shape");
   constexpr int kRows = 8;
@@ -3016,8 +3016,8 @@ __global__ void __launch_bounds__(kDownThreads, 2)
   constexpr int kInjIters = kLen / kThreads;
   constexpr int64_t K = static_cast<int64_t>(kBranches) * kHidden;
 
-  constexpr int kColBlock = 32;                       // rank columns per CTA
-  constexpr int kInjectBlock = kRank / kColBlock;     // blockIdx.x of the inject CTAs
+  constexpr int kColBlock = 32;                    // rank columns per CTA
+  constexpr int kInjectBlock = kRank / kColBlock;  // blockIdx.x of the inject CTAs
   const int j = static_cast<int>(blockIdx.x);
   const int s = static_cast<int>(blockIdx.y);  // 0..7
   const int tid = static_cast<int>(threadIdx.x);
@@ -3240,11 +3240,23 @@ __global__ void __launch_bounds__(kDownThreads, 2)
       uint2 q0, q1, q2, q3;
       uint4 scu;
       if (it == 0) {
-        q0 = qp0[0]; q1 = qp0[1]; q2 = qp0[2]; q3 = qp0[3]; scu = scp0;
+        q0 = qp0[0];
+        q1 = qp0[1];
+        q2 = qp0[2];
+        q3 = qp0[3];
+        scu = scp0;
       } else if (it == 1) {
-        q0 = qp1[0]; q1 = qp1[1]; q2 = qp1[2]; q3 = qp1[3]; scu = scp1;
+        q0 = qp1[0];
+        q1 = qp1[1];
+        q2 = qp1[2];
+        q3 = qp1[3];
+        scu = scp1;
       } else {
-        q0 = qw[it - 2][0]; q1 = qw[it - 2][1]; q2 = qw[it - 2][2]; q3 = qw[it - 2][3]; scu = sw[it - 2];
+        q0 = qw[it - 2][0];
+        q1 = qw[it - 2][1];
+        q2 = qw[it - 2][2];
+        q3 = qw[it - 2][3];
+        scu = sw[it - 2];
       }
       float sc[8];
       UnpackHc8Scales8(scu, sc);
