@@ -804,12 +804,24 @@ class InferenceSession {
   // IsGraphCaptured(). Note that EPs typically need at most two runs to capture a graph (e.g., CUDA EP).
   static constexpr int kMaxGraphCaptureRunAttempts = 8;
 
+  // Binding and asynchronous runs do not insert adapter inputs.
+  [[nodiscard]] common::Status Run(const RunOptions& run_options, gsl::span<const std::string> feed_names,
+                                   gsl::span<const OrtValue> feeds, gsl::span<const std::string> output_names,
+                                   std::vector<OrtValue>* p_fetches,
+                                   const std::vector<OrtDevice>* p_fetches_device_info, bool use_lora_cache);
+
+  [[nodiscard]] common::Status Run(const RunOptions& run_options,
+                                   gsl::span<const char* const> feed_names,
+                                   gsl::span<const OrtValue* const> feeds,
+                                   gsl::span<const char* const> fetch_names,
+                                   gsl::span<OrtValue*> fetches, bool use_lora_cache);
+
   // Internal implementation of Run() with graph capture recursion depth tracking.
   [[nodiscard]] common::Status RunImpl(const RunOptions& run_options, gsl::span<const std::string> feed_names,
                                        gsl::span<const OrtValue> feeds, gsl::span<const std::string> output_names,
                                        std::vector<OrtValue>* p_fetches,
                                        const std::vector<OrtDevice>* p_fetches_device_info,
-                                       int graph_capture_depth);
+                                       int graph_capture_depth, bool use_lora_cache);
 
 #if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
   [[nodiscard]] common::Status PrepareWebGpuLoraFeeds(const RunOptions& run_options,
@@ -960,7 +972,6 @@ class InferenceSession {
   struct CachedAdapterInputs {
     std::weak_ptr<const int> token;
     std::unordered_map<std::string, OrtValue> device_values;
-    bool initialized{false};
   };
   std::mutex lora_input_cache_mutex_;
   // Destroy cached GPU tensors before session_state_ and its execution providers.

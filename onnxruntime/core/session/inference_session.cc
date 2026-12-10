@@ -3829,21 +3829,6 @@ Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
     return Status::OK();
   }
 
-  std::unordered_map<std::string_view, size_t> feed_indices;
-  if (!run_options.active_adapters.empty()) {
-    prepared_feeds.reserve(feeds.size());
-    for (const auto& feed : feeds) {
-      prepared_feeds.push_back(feed);
-    }
-
-    feed_indices.reserve(feed_names.size());
-    for (size_t i = 0; i < feed_names.size(); ++i) {
-      // Adapter parameters are appended after caller feeds. Use the last value when
-      // a name appears more than once, matching the execution frame's feed order.
-      feed_indices[feed_names[i]] = i;
-    }
-  }
-
   std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
   for (auto it = lora_input_cache_.begin(); it != lora_input_cache_.end();) {
     if (it->second.token.expired()) {
@@ -3857,26 +3842,47 @@ Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
     return Status::OK();
   }
 
+  std::unordered_map<std::string_view, size_t> feed_indices;
+  feed_indices.reserve(feed_names.size());
+  for (size_t i = 0; i < feed_names.size(); ++i) {
+    // The execution frame uses the last feed when C API runs supply duplicate names.
+    feed_indices[feed_names[i]] = i;
+  }
+
   for (const auto* adapter : run_options.active_adapters) {
     auto& cache = lora_input_cache_[adapter];
     if (cache.token.lock() != adapter->CacheToken()) {
       cache.device_values.clear();
-      cache.initialized = false;
       cache.token = adapter->CacheToken();
     }
 
-    if (!cache.initialized) {
-      std::unordered_map<std::string, OrtValue> device_values;
-      device_values.reserve(adapter->GetParamNum());
-      std::vector<IDataTransfer::SrcDstPair> copies;
-      copies.reserve(adapter->GetParamNum());
-      const auto [begin, end] = adapter->GetParamIterators();
-      for (auto it = begin; it != end; ++it) {
-        const auto& [name, param] = *it;
-        if (feed_indices.find(name) == feed_indices.end()) {
-          continue;
-        }
+    std::unordered_map<std::string, OrtValue> new_device_values;
+    std::vector<IDataTransfer::SrcDstPair> copies;
+    const auto [begin, end] = adapter->GetParamIterators();
+    for (auto it = begin; it != end; ++it) {
+      const auto& [name, param] = *it;
+      const auto index = feed_indices.find(name);
+      if (index == feed_indices.end()) {
+        continue;
+      }
 
+      const auto& feed = feeds[index->second];
+      if (!feed.IsAllocated() || !feed.IsTensor()) {
+        continue;
+      }
+      const auto& source = feed.Get<Tensor>();
+      // Python and the C API resolve duplicate names differently. Preserve the
+      // exact adapter tensor selected by the caller in either case.
+      if (&source != &param.GetMapped().Get<Tensor>() &&
+          &source != &param.GetDeviceOrMapped().Get<Tensor>()) {
+        continue;
+      }
+
+      const auto cached = cache.device_values.find(name);
+      const OrtValue* device_value;
+      if (cached != cache.device_values.end()) {
+        device_value = &cached->second;
+      } else {
         InlinedVector<SessionState::NodeInfo> node_info;
         ORT_RETURN_IF_ERROR(session_state_->GetInputNodeInfo(name, node_info));
         if (node_info.empty() || !std::all_of(node_info.begin(), node_info.end(), [](const auto& info) {
@@ -3885,7 +3891,6 @@ Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
           continue;
         }
 
-        const auto& source = param.GetDeviceOrMapped().Get<Tensor>();
         const auto& target_device = *node_info.front().device;
         if (utils::CanSourceSatisfyTarget(source.Location().device, target_device)) {
           continue;
@@ -3893,20 +3898,21 @@ Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
 
         auto allocator = session_state_->GetAllocator(target_device);
         ORT_RETURN_IF_NOT(allocator, "No allocator for WebGPU LoRA input: ", name);
-        OrtValue device_value;
-        Tensor::InitOrtValue(source.DataType(), source.Shape(), std::move(allocator), device_value);
-        auto [inserted, was_inserted] = device_values.emplace(name, std::move(device_value));
-        ORT_ENFORCE(was_inserted);
-        copies.push_back({source, *inserted->second.GetMutable<Tensor>(), nullptr});
+        auto& new_value = new_device_values[name];
+        Tensor::InitOrtValue(source.DataType(), source.Shape(), std::move(allocator), new_value);
+        copies.push_back({source, *new_value.GetMutable<Tensor>(), nullptr});
+        device_value = &new_value;
       }
 
-      ORT_RETURN_IF_ERROR(session_state_->GetDataTransferMgr().CopyTensors(copies));
-      cache.device_values = std::move(device_values);
-      cache.initialized = true;
+      if (prepared_feeds.empty()) {
+        prepared_feeds.assign(feeds.begin(), feeds.end());
+      }
+      prepared_feeds[index->second] = *device_value;
     }
 
-    for (const auto& [name, value] : cache.device_values) {
-      prepared_feeds[feed_indices.at(name)] = value;
+    if (!copies.empty()) {
+      ORT_RETURN_IF_ERROR(session_state_->GetDataTransferMgr().CopyTensors(copies));
+      cache.device_values.merge(new_device_values);
     }
   }
 
@@ -3918,6 +3924,14 @@ Status InferenceSession::Run(const RunOptions& run_options,
                              gsl::span<const std::string> feed_names, gsl::span<const OrtValue> feeds,
                              gsl::span<const std::string> output_names, std::vector<OrtValue>* p_fetches,
                              const std::vector<OrtDevice>* p_fetches_device_info) {
+  return Run(run_options, feed_names, feeds, output_names, p_fetches, p_fetches_device_info,
+             /*use_lora_cache=*/true);
+}
+
+Status InferenceSession::Run(const RunOptions& run_options,
+                             gsl::span<const std::string> feed_names, gsl::span<const OrtValue> feeds,
+                             gsl::span<const std::string> output_names, std::vector<OrtValue>* p_fetches,
+                             const std::vector<OrtDevice>* p_fetches_device_info, bool use_lora_cache) {
   // Serialize graph-state checks and replay as well as normal execution. Keep the
   // lock here so RunImpl's internal capture retries do not acquire it recursively.
   std::optional<std::lock_guard<std::mutex>> sequential_run_lock;
@@ -3926,14 +3940,14 @@ Status InferenceSession::Run(const RunOptions& run_options,
   }
 
   return RunImpl(run_options, feed_names, feeds, output_names, p_fetches, p_fetches_device_info,
-                 /*graph_capture_depth=*/0);
+                 /*graph_capture_depth=*/0, use_lora_cache);
 }
 
 Status InferenceSession::RunImpl(const RunOptions& run_options,
                                  gsl::span<const std::string> feed_names, gsl::span<const OrtValue> feeds,
                                  gsl::span<const std::string> output_names, std::vector<OrtValue>* p_fetches,
                                  const std::vector<OrtDevice>* p_fetches_device_info,
-                                 int graph_capture_depth) {
+                                 int graph_capture_depth, bool use_lora_cache) {
   // Ignore run-level profiling request if session-level profiling is already enabled.
   std::optional<profiling::Profiler> run_profiler;
   if (run_options.enable_profiling && session_profiler_.IsEnabled()) {
@@ -4176,27 +4190,23 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
       }
 #endif
 
+      gsl::span<const OrtValue> feeds_to_execute = feeds;
       // Full builds can load WebGPU as a plugin. Minimal builds require a built-in EP.
 #if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
-      if (retval.IsOK()) {
-        InlinedVector<OrtValue> prepared_feeds;
+      InlinedVector<OrtValue> prepared_feeds;
+      // Capture uses graph-owned input copies. The session's LoRA cache can evict
+      // a tensor while a captured graph would still reference its GPU buffer.
+      const bool capture_run = cached_execution_provider_for_graph_replay_.IsGraphCaptureEnabled() &&
+                               cached_execution_provider_for_graph_replay_.AllowGraphCaptureOnRun(graph_annotation_id);
+      if (retval.IsOK() && use_lora_cache && !capture_run) {
         retval = PrepareWebGpuLoraFeeds(run_options, feed_names, feeds, prepared_feeds);
-        if (retval.IsOK()) {
-          const gsl::span<const OrtValue> feeds_to_execute =
-              prepared_feeds.empty() ? feeds : gsl::make_span(prepared_feeds);
-          retval = utils::ExecuteGraph(*session_state_, feeds_fetches_manager, feeds_to_execute, *p_fetches,
-                                       session_options_.execution_mode,
-                                       run_options,
-#ifdef ORT_ENABLE_STREAM
-                                       device_stream_collection_holder,
-#endif
-                                       run_logger,
-                                       run_profiler ? &*run_profiler : nullptr);
+        if (!prepared_feeds.empty()) {
+          feeds_to_execute = gsl::make_span(prepared_feeds);
         }
       }
-#else
+#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
       if (retval.IsOK()) {
-        retval = utils::ExecuteGraph(*session_state_, feeds_fetches_manager, feeds, *p_fetches,
+        retval = utils::ExecuteGraph(*session_state_, feeds_fetches_manager, feeds_to_execute, *p_fetches,
                                      session_options_.execution_mode,
                                      run_options,
 #ifdef ORT_ENABLE_STREAM
@@ -4205,7 +4215,6 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
                                      run_logger,
                                      run_profiler ? &*run_profiler : nullptr);
       }
-#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
 
       // info all execution providers InferenceSession:Run ended
 #if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
@@ -4365,7 +4374,7 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
     RunOptions recursive_run_options{run_options};
     recursive_run_options.enable_profiling = false;
     ORT_RETURN_IF_ERROR(RunImpl(recursive_run_options, feed_names, feeds, output_names, p_fetches,
-                                p_fetches_device_info, graph_capture_depth + 1));
+                                p_fetches_device_info, graph_capture_depth + 1, use_lora_cache));
   }
 
   // Log runtime error telemetry if the return value is not OK
@@ -4378,6 +4387,14 @@ Status InferenceSession::Run(const RunOptions& run_options,
                              gsl::span<const OrtValue* const> feeds,
                              gsl::span<const char* const> fetch_names,
                              gsl::span<OrtValue*> fetches) {
+  return Run(run_options, feed_names, feeds, fetch_names, fetches, /*use_lora_cache=*/true);
+}
+
+Status InferenceSession::Run(const RunOptions& run_options,
+                             gsl::span<const char* const> feed_names,
+                             gsl::span<const OrtValue* const> feeds,
+                             gsl::span<const char* const> fetch_names,
+                             gsl::span<OrtValue*> fetches, bool use_lora_cache) {
   size_t num_feeds = feed_names.size();
   size_t num_fetches = fetch_names.size();
   InlinedVector<std::string> feed_name_vec;
@@ -4419,7 +4436,7 @@ Status InferenceSession::Run(const RunOptions& run_options,
   }
 
   Status status;
-  status = Run(run_options, feed_name_vec, feed_vec, fetch_name_vec, &fetch_vec, nullptr);
+  status = Run(run_options, feed_name_vec, feed_vec, fetch_name_vec, &fetch_vec, nullptr, use_lora_cache);
 
   if (!status.IsOK())
     return status;
@@ -4461,10 +4478,10 @@ common::Status InferenceSession::RunAsync(const RunOptions* run_options,
     Status status = Status::OK();
     ORT_TRY {
       if (run_options) {
-        status = Run(*run_options, feed_names, feeds, fetch_names, fetches);
+        status = Run(*run_options, feed_names, feeds, fetch_names, fetches, /*use_lora_cache=*/false);
       } else {
         RunOptions default_run_options;
-        status = Run(default_run_options, feed_names, feeds, fetch_names, fetches);
+        status = Run(default_run_options, feed_names, feeds, fetch_names, fetches, /*use_lora_cache=*/false);
       }
     }
     ORT_CATCH(const std::exception& ex) {
@@ -4743,7 +4760,7 @@ common::Status InferenceSession::Run(const RunOptions& run_options, IOBinding& i
   // TODO should Run() call io_binding.SynchronizeInputs() or should it let the callers do it?
   // io_binding.SynchronizeInputs();
   return Run(run_options, io_binding.GetInputNames(), io_binding.GetInputs(), io_binding.GetOutputNames(),
-             &io_binding.GetOutputs(), &io_binding.GetOutputsDeviceInfo());
+             &io_binding.GetOutputs(), &io_binding.GetOutputsDeviceInfo(), /*use_lora_cache=*/false);
 }
 
 common::Status InferenceSession::Run(IOBinding& io_binding) {

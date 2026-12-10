@@ -10,6 +10,11 @@
 #include "core/session/lora_adapters.h"
 #include "lora/adapter_format_version.h"
 #include "lora/adapter_format_utils.h"
+#if defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD)
+#include "core/session/inference_session.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
+#include "test/test_environment.h"
+#endif
 #if !defined(ORT_MINIMAL_BUILD) && defined(USE_CUDA) && defined(ORT_UNIT_TEST_HAS_CUDA_PLUGIN_EP) && \
     defined(ORT_UNIT_TEST_ENABLE_DYNAMIC_PLUGIN_EP_USAGE)
 #include "test/unittest_util/test_dynamic_plugin_ep.h"
@@ -18,6 +23,7 @@ extern std::unique_ptr<Ort::Env> ort_env;
 #endif
 
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 
@@ -218,6 +224,60 @@ TEST(LoraAdapterTest, CacheTokenChangesOnReload) {
   EXPECT_NE(unloaded_token, adapter.CacheToken());
 }
 #endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+
+#if defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD)
+TEST(LoraAdapterTest, WebGpuCachePreservesSelectedAdapterFeed) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU execution provider is unavailable";
+  }
+
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  InferenceSession session(session_options, GetEnvironment());
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+  ASSERT_STATUS_OK(session.Load(ORT_TSTR("testdata/lora/two_params_lora_model.onnx")));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  lora::LoraAdapter first;
+  lora::LoraAdapter second;
+  const std::array<int64_t, 2> a_shape{4, 1}, b_shape{1, 4};
+  const std::array<float, 4> b_values{7, 8, 9, 10};
+  auto load_adapter = [&](lora::LoraAdapter& adapter, const std::array<float, 4>& a_values) {
+    adapters::utils::AdapterFormatBuilder builder;
+    builder.AddParameter("lora_param_a", adapters::TensorDataType::FLOAT, a_shape,
+                         ReinterpretAsSpan<const uint8_t>(gsl::make_span(a_values)));
+    builder.AddParameter("lora_param_b", adapters::TensorDataType::FLOAT, b_shape,
+                         ReinterpretAsSpan<const uint8_t>(gsl::make_span(b_values)));
+    adapter.Load(builder.Finish(kAdapterVersion, kModelVersion));
+  };
+  load_adapter(first, {3, 4, 5, 6});
+  load_adapter(second, {6, 8, 10, 12});
+
+  OrtValue input;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
+  std::fill_n(input.GetMutable<Tensor>()->MutableData<float>(), 16, 1.0f);
+  const std::array<std::string, 1> output_names{"output"};
+  RunOptions run_options;
+  run_options.active_adapters = {&first, &second};
+  for (const float expected : {154.0f, 280.0f, 154.0f}) {
+    NameMLValMap feeds{{"input_x", input}};
+    // Match Python's first-insertion-wins behavior for overlapping adapter names.
+    for (const auto* adapter : run_options.active_adapters) {
+      const auto [begin, end] = adapter->GetParamIterators();
+      for (auto it = begin; it != end; ++it) {
+        feeds.try_emplace(it->first, it->second.GetMapped());
+      }
+    }
+
+    std::vector<OrtValue> outputs;
+    ASSERT_STATUS_OK(session.Run(run_options, feeds, output_names, &outputs));
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_FLOAT_EQ(outputs.front().Get<Tensor>().Data<float>()[0], expected);
+    std::swap(run_options.active_adapters[0], run_options.active_adapters[1]);
+  }
+}
+#endif  // defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD)
 
 TEST(LoraAdapterTest, CreateOrtValueOverLoraParameter_ValidParam) {
   // Build a valid adapter with a single float parameter, then call
