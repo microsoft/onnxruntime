@@ -1,7 +1,7 @@
 name: WebGPU Shader Validation
 
 # Builds the WebGPU EP tests on a CPU runner, runs them on a GPU runner with shader dumping enabled, and checks that
-# shader cache keys are consistent. Called by nightly_checks.yml.
+# shader cache keys are consistent.
 on:
   workflow_call:
 
