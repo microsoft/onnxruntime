@@ -463,6 +463,27 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                                                                 local_window_size_,
                                                                 query_seqlens));
 
+  // Validate KV quantization scale element counts once head_size is known so per-channel
+  // kernels cannot read past the scale tensor when a broadcastable shape is supplied.
+  auto validate_kv_scale = [&](const Tensor* scale_tensor, KVQuantizationType quant_type, const char* name) -> Status {
+    if (quant_type == KVQuantizationType::NONE) {
+      return Status::OK();
+    }
+    const int64_t expected_elements =
+        quant_type == KVQuantizationType::PER_CHANNEL
+            ? static_cast<int64_t>(kv_num_heads_) * static_cast<int64_t>(parameters.head_size)
+            : 1;
+    if (scale_tensor->Shape().Size() != expected_elements) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "GroupQueryAttention (CUDA): ", name, " must contain ", expected_elements,
+                             " elements for the configured quantization granularity, got ",
+                             scale_tensor->Shape().Size(), ".");
+    }
+    return Status::OK();
+  };
+  ORT_RETURN_IF_ERROR(validate_kv_scale(k_scale, k_quant_type_, "k_scale"));
+  ORT_RETURN_IF_ERROR(validate_kv_scale(v_scale, v_quant_type_, "v_scale"));
+
   // Explicit lengths also distinguish idle (Q=0) from active (Q=1) single-token entries.
   const int* query_seqlens_data = query_seqlens != nullptr ? query_seqlens->Data<int>() : nullptr;
   data.has_query_seqlens = query_seqlens_data != nullptr;

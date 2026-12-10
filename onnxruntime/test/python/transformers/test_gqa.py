@@ -4364,6 +4364,228 @@ class TestGQARegressions(unittest.TestCase):
                 providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")],
             )
 
+    @unittest.skipIf(not has_flash_attention(), "Flash Attention is not available.")
+    def test_flash_splitkv_head_sink_and_smooth_softmax_parity(self):
+        """Regression test: split-KV FlashAttention must apply head_sink / smooth_softmax once across splits."""
+        if not has_cuda_provider():
+            self.skipTest("CUDA required")
+
+        prev_xqa = os.environ.get("ORT_ENABLE_XQA")
+        os.environ["ORT_ENABLE_XQA"] = "0"
+        try:
+            for use_sink, use_smooth in [(True, True), (False, True)]:
+                config = GQAConfig(
+                    batch_size=1,
+                    num_heads=4,
+                    kv_num_heads=2,
+                    head_size=128,
+                    q_sequence_length=1,
+                    kv_sequence_length=1,
+                    past_kv_sequence_length=2047,
+                    buffer_sequence_length=2048,
+                    use_smooth_softmax=use_smooth,
+                    has_head_sink=use_sink,
+                    share_buffer=True,
+                )
+                parity_check_gqa_past(
+                    config=config,
+                    ep="CUDAExecutionProvider",
+                    device="cuda",
+                    torch_type=torch.float16,
+                    ort_type=TensorProto.FLOAT16,
+                    causal=True,
+                    rtol=1e-2,
+                    atol=1e-2,
+                )
+        finally:
+            if prev_xqa is None:
+                os.environ.pop("ORT_ENABLE_XQA", None)
+            else:
+                os.environ["ORT_ENABLE_XQA"] = prev_xqa
+
+    @unittest.skipIf(not has_flash_attention(), "Flash Attention is not available.")
+    def test_flash_splitkv_non_aligned_head_size_parity(self):
+        """Regression test: split-KV FlashAttention for head_size=160/224 uses dispatched kHeadDim accumulator pitch."""
+        if not has_cuda_provider():
+            self.skipTest("CUDA required")
+
+        prev_xqa = os.environ.get("ORT_ENABLE_XQA")
+        os.environ["ORT_ENABLE_XQA"] = "0"
+        try:
+            for head_size in (160, 224):
+                for use_sink, win in ((False, -1), (True, -1), (False, 512)):
+                    config = GQAConfig(
+                        batch_size=1,
+                        num_heads=16,
+                        kv_num_heads=2,
+                        head_size=head_size,
+                        q_sequence_length=1,
+                        kv_sequence_length=1,
+                        past_kv_sequence_length=1023,
+                        buffer_sequence_length=1024,
+                        local_window_size=win,
+                        has_head_sink=use_sink,
+                        share_buffer=True,
+                    )
+                    parity_check_gqa_past(
+                        config=config,
+                        ep="CUDAExecutionProvider",
+                        device="cuda",
+                        torch_type=torch.float16,
+                        ort_type=TensorProto.FLOAT16,
+                        causal=True,
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+        finally:
+            if prev_xqa is None:
+                os.environ.pop("ORT_ENABLE_XQA", None)
+            else:
+                os.environ["ORT_ENABLE_XQA"] = prev_xqa
+
+    @unittest.skipIf(not has_flash_attention(), "Flash Attention is not available.")
+    def test_mixed_kv_quant_granularity_decode_append(self):
+        """Regression test: UnpackRoPEAppend must index k_scale and v_scale independently when granularities differ."""
+        if not has_cuda_provider():
+            self.skipTest("CUDA required")
+
+        # 1. End-to-end parity across both mixed granularities.
+        for k_qt, v_qt in [("PER_CHANNEL", "PER_TENSOR"), ("PER_TENSOR", "PER_CHANNEL")]:
+            config = GQAConfig(
+                batch_size=1,
+                num_heads=8,
+                kv_num_heads=2,
+                head_size=128,
+                q_sequence_length=1,
+                kv_sequence_length=1,
+                past_kv_sequence_length=63,
+                buffer_sequence_length=64,
+                rotary=True,
+                k_quant_type=k_qt,
+                v_quant_type=v_qt,
+                kv_cache_type="int8",
+                kv_cache_bit_width=8,
+                share_buffer=True,
+                share_kv_scale=False,
+            )
+            parity_check_gqa_past(
+                config=config,
+                ep="CUDAExecutionProvider",
+                device="cuda",
+                torch_type=torch.float16,
+                ort_type=TensorProto.FLOAT16,
+                causal=True,
+                rtol=5e-2,
+                atol=5e-2,
+            )
+
+        # 2. Directly inspect the newly appended quantized present_key and present_value rows
+        # using strongly distinct per-channel scales (head 0 vs head 1, dim-varying) so any
+        # swapped per-channel/per-tensor scale indexing fails immediately.
+        rng = numpy.random.default_rng(2026)
+        batch_size, seq_len, past_len, cap, num_heads, kv_num_heads, head_size = 1, 1, 7, 16, 4, 2, 32
+        q_np = (rng.standard_normal((batch_size, seq_len, num_heads * head_size)) * 0.5).astype(numpy.float16)
+        k_np = (rng.standard_normal((batch_size, seq_len, kv_num_heads * head_size)) * 1.5).astype(numpy.float16)
+        v_np = (rng.standard_normal((batch_size, seq_len, kv_num_heads * head_size)) * 1.5).astype(numpy.float16)
+        per_chan = numpy.linspace(0.02, 0.20, kv_num_heads * head_size, dtype=numpy.float32).reshape(
+            1, kv_num_heads, 1, head_size
+        )
+        per_tens = numpy.array([0.05], dtype=numpy.float32)
+
+        for k_qt, v_qt, ks, vs in [
+            ("PER_TENSOR", "PER_CHANNEL", per_tens, per_chan),
+            ("PER_CHANNEL", "PER_TENSOR", per_chan, per_tens),
+        ]:
+            config = GQAConfig(
+                batch_size=batch_size,
+                num_heads=num_heads,
+                kv_num_heads=kv_num_heads,
+                head_size=head_size,
+                q_sequence_length=seq_len,
+                kv_sequence_length=seq_len,
+                past_kv_sequence_length=past_len,
+                buffer_sequence_length=cap,
+                rotary=False,
+                k_quant_type=k_qt,
+                v_quant_type=v_qt,
+                kv_cache_type="int8",
+                kv_cache_bit_width=8,
+                share_buffer=True,
+                share_kv_scale=False,
+            )
+            model_bytes = create_group_query_attention_graph_past(
+                config,
+                ort_type=TensorProto.FLOAT16,
+                share_buffer=True,
+            )
+            sess = InferenceSession(model_bytes, providers=["CUDAExecutionProvider"])
+            pk = numpy.zeros((batch_size, kv_num_heads, cap, head_size), dtype=numpy.int8)
+            pv = numpy.zeros((batch_size, kv_num_heads, cap, head_size), dtype=numpy.int8)
+            outs = sess.run(
+                None,
+                {
+                    "query": q_np,
+                    "key": k_np,
+                    "value": v_np,
+                    "past_key": pk,
+                    "past_value": pv,
+                    "seqlens_k": numpy.array([past_len], dtype=numpy.int32),
+                    "total_sequence_length": numpy.array([past_len + 1], dtype=numpy.int32),
+                    "k_scale": ks,
+                    "v_scale": vs,
+                },
+            )
+            present_k_row = outs[1][0, :, past_len, :]
+            present_v_row = outs[2][0, :, past_len, :]
+            k_scale_ref = ks.reshape(kv_num_heads, head_size) if k_qt == "PER_CHANNEL" else ks
+            v_scale_ref = vs.reshape(kv_num_heads, head_size) if v_qt == "PER_CHANNEL" else vs
+            k_ref = numpy.clip(
+                numpy.rint(k_np.reshape(kv_num_heads, head_size).astype(numpy.float32) / k_scale_ref), -128, 127
+            ).astype(numpy.int8)
+            v_ref = numpy.clip(
+                numpy.rint(v_np.reshape(kv_num_heads, head_size).astype(numpy.float32) / v_scale_ref), -128, 127
+            ).astype(numpy.int8)
+            self.assertLessEqual(int(numpy.max(numpy.abs(present_k_row.astype(int) - k_ref.astype(int)))), 1)
+            self.assertLessEqual(int(numpy.max(numpy.abs(present_v_row.astype(int) - v_ref.astype(int)))), 1)
+
+        # 3. Undersized per-channel v_scale (e.g. [head_size] instead of [kv_num_heads * head_size]) must be rejected.
+        bad_cfg = GQAConfig(
+            batch_size=batch_size,
+            num_heads=num_heads,
+            kv_num_heads=kv_num_heads,
+            head_size=head_size,
+            q_sequence_length=seq_len,
+            kv_sequence_length=seq_len,
+            past_kv_sequence_length=past_len,
+            buffer_sequence_length=cap,
+            rotary=False,
+            k_quant_type="PER_TENSOR",
+            v_quant_type="PER_CHANNEL",
+            kv_cache_type="int8",
+            kv_cache_bit_width=8,
+            share_buffer=True,
+            share_kv_scale=False,
+        )
+        bad_model_bytes = create_group_query_attention_graph_past(
+            bad_cfg, ort_type=TensorProto.FLOAT16, share_buffer=True
+        )
+        bad_sess = InferenceSession(bad_model_bytes, providers=["CUDAExecutionProvider"])
+        with self.assertRaisesRegex(Exception, "v_scale must contain"):
+            bad_sess.run(
+                None,
+                {
+                    "query": q_np,
+                    "key": k_np,
+                    "value": v_np,
+                    "past_key": numpy.zeros((batch_size, kv_num_heads, cap, head_size), dtype=numpy.int8),
+                    "past_value": numpy.zeros((batch_size, kv_num_heads, cap, head_size), dtype=numpy.int8),
+                    "seqlens_k": numpy.array([past_len], dtype=numpy.int32),
+                    "total_sequence_length": numpy.array([past_len + 1], dtype=numpy.int32),
+                    "k_scale": per_tens,
+                    "v_scale": numpy.ones((head_size,), dtype=numpy.float32),
+                },
+            )
+
     def test_gqa_rope_separate_qkv_bug(self):
         """
         Regression test for separate QKV + RoPE + FlashAttention bug.

@@ -118,7 +118,13 @@ inline __device__ void compute_attn_1rowblock(const Params& params, const int bi
     for (int m = 0; m < size<1>(tOgO); ++m) {
       const int row = get<0>(tOcO(0, m, 0));
       if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) {
-        gLSE(row) = kInfinity;
+        if (params.head_sink_ptr != nullptr) {
+          gLSE(row) = float(reinterpret_cast<const Element*>(params.head_sink_ptr)[bidh]);
+        } else if (params.smooth_softmax) {
+          gLSE(row) = 0.0f;
+        } else {
+          gLSE(row) = kInfinity;
+        }
       }
     }
     return;
@@ -524,11 +530,22 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
     // Clear_OOB_K must be false since we don't want to write zeros to gmem
     FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
         gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM);
+    ElementAccum empty_lse = Split ? -kInfinity : kInfinity;
+    if constexpr (!Split) {
+      if (params.head_sink_ptr != nullptr) {
+        // Grouped decode (seqlenq_ngroups_swapped) is disallowed with head_sink because bidh
+        // indexes KV heads rather than Q heads.
+        assert(!params.seqlenq_ngroups_swapped);
+        empty_lse = static_cast<float>(reinterpret_cast<Element*>(params.head_sink_ptr)[bidh]);
+      } else if (params.smooth_softmax) {
+        empty_lse = 0.0f;
+      }
+    }
 #pragma unroll
     for (int m = 0; m < size<1>(tOgOaccum); ++m) {
       const int row = get<0>(tOcO(0, m, 0));
       if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) {
-        gLSEaccum(row) = Split ? -kInfinity : kInfinity;
+        gLSEaccum(row) = empty_lse;
       }
     }
     return;
@@ -976,9 +993,18 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
   }
 
   // Epilogue
-  float sink = (params.head_sink_ptr != nullptr)
-                   ? reinterpret_cast<Element*>(params.head_sink_ptr)[bidh]
-                   : (params.smooth_softmax ? 0.0f : -kInfinity);
+  // When Split=true, apply the attention sink once during split-KV combine rather than in every split,
+  // otherwise each active split would add exp(sink) to the denominator.
+  // When !Split and head_sink_ptr != nullptr, bidh indexes Q heads (grouped decode is disallowed with head_sink).
+  float sink = -kInfinity;
+  if constexpr (!Split) {
+    if (params.head_sink_ptr != nullptr) {
+      assert(!params.seqlenq_ngroups_swapped);
+      sink = static_cast<float>(reinterpret_cast<Element*>(params.head_sink_ptr)[bidh]);
+    } else if (params.smooth_softmax) {
+      sink = 0.0f;
+    }
+  }
   Tensor lse = softmax.template normalize_softmax_lse<Split>(acc_o, params.scale_softmax, sink);
 
   Tensor sOaccum = make_tensor(make_smem_ptr(reinterpret_cast<ElementO*>(smem_)), typename Kernel_traits::SmemLayoutO{});  // (SMEM_M,SMEM_N)
@@ -1176,6 +1202,20 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
 
   // Compute the logsumexp of the LSE along the split dimension.
+  const int col_idx = tidx / kRowsPerLoadTranspose;
+  const index_t flat_row_idx = row_offset_lse + col_idx;
+  ElementAccum sink = -kInfinity;
+  if (col_idx < kBlockM && valid_row(flat_row_idx)) {
+    if (params.head_sink_ptr != nullptr) {
+      const int q_head_idx = params.seqlenq_ngroups_swapped
+                                 ? static_cast<int>(flat_row_idx % (params.h * params.seqlen_q))
+                                 : static_cast<int>((flat_row_idx / params.seqlen_q) % params.h);
+      sink = static_cast<float>(reinterpret_cast<Element*>(params.head_sink_ptr)[q_head_idx]);
+    } else if (params.smooth_softmax) {
+      sink = 0.0f;
+    }
+  }
+
   ElementAccum lse_max = lse_accum(0);
 #pragma unroll
   for (int l = 1; l < kNLsePerThread; ++l) {
@@ -1183,7 +1223,10 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   MaxOp<float> max_op;
   lse_max = Allreduce<kRowsPerLoadTranspose>::run(lse_max, max_op);
-  lse_max = lse_max == -kInfinity ? 0.0f : lse_max;  // In case all local LSEs are -inf
+  if (sink != -kInfinity) {
+    lse_max = max(lse_max, sink);
+  }
+  lse_max = lse_max == -kInfinity ? 0.0f : lse_max;  // In case all local LSEs and sink are -inf
   float lse_sum = expf(lse_accum(0) - lse_max);
 #pragma unroll
   for (int l = 1; l < kNLsePerThread; ++l) {
@@ -1191,6 +1234,9 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   SumOp<float> sum_op;
   lse_sum = Allreduce<kRowsPerLoadTranspose>::run(lse_sum, sum_op);
+  if (sink != -kInfinity) {
+    lse_sum += expf(sink - lse_max);
+  }
   // For the case where all local lse == -kInfinity, we want to set lse_logsum to kInfinity. Otherwise
   // lse_logsum is log(0.0) = -kInfinity and we get NaN when we do lse_accum(l) - lse_logsum.
   ElementAccum lse_logsum = (lse_sum == 0.f || lse_sum != lse_sum) ? kInfinity : logf(lse_sum) + lse_max;
