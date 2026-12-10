@@ -1912,6 +1912,31 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   ORT_RETURN_IF_NOT(!head_sink || head_sink->Shape() == TensorShape({num_heads_}) ||
                         (rel_query && head_sink->Shape() == TensorShape({token_count, num_heads_})),
                     "PagedAttention head_sink shape mismatch.");
+  // The same slot_mapping / QK-norm / rotary checks as the standard path: the format kernels read slot_mapping per
+  // token, the norm weights per channel, and the rotary caches over [rotary_offset, rotary_offset + rotary_dim).
+  if (slot_mapping != nullptr) {
+    ORT_RETURN_IF_ERROR(paged_attention_helper::CheckSlotMapping(slot_mapping, token_count));
+  }
+  ORT_RETURN_IF_ERROR(paged_attention_helper::CheckQKNormWeights(q_norm_weight, k_norm_weight, head_size));
+  if (q_norm_weight != nullptr && !(qk_norm_epsilon_ > 0.0f)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "qk_norm_epsilon must be positive, got ", qk_norm_epsilon_);
+  }
+  {
+    int checked_rotary_dim = 0;
+    if (cos_cache != nullptr && sin_cache != nullptr) {
+      ORT_RETURN_IF_ERROR(group_query_attention_helper::CheckRotaryCaches(cos_cache, sin_cache, head_size, 0,
+                                                                          checked_rotary_dim));
+    } else if (cos_cache != nullptr || sin_cache != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "Input 'cos_cache' and 'sin_cache' shall be both present or both absent.");
+    }
+    if (rotary_offset_ % 8 != 0 || rotary_offset_ + checked_rotary_dim > head_size) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "'rotary_offset' must be a multiple of 8 and 'rotary_offset' + rotary_dim must not "
+                             "exceed head_size. Got ",
+                             rotary_offset_, " + ", checked_rotary_dim, " > ", head_size);
+    }
+  }
   if (v_head_size_ > 0 && v_head_size_ != head_size) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                            "PagedAttention (CUDA): v_head_size != head_size is not implemented with runtime KV "

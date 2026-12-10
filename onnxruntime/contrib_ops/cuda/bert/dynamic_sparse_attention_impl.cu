@@ -3042,6 +3042,13 @@ Status LaunchDynamicSparseAttention(
                     "DynamicSparseAttention: head_size exceeds the CUDA thread-block limit.");
 
   if (data.dynamic_kv_mode != DsaDynamicKvMode::kNone) {
+    // The dynamic-KV kernels attend over the selected main-cache tokens only.
+    if (parameters.attention_mode != DynamicSparseAttentionMode::kSelectedOnly ||
+        parameters.selected_kv_source != DynamicSparseAttentionKvSource::kMain) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "DynamicSparseAttention dynamic KV formats (k8v4, nvfp4_g16) support only "
+                             "attention_mode='selected_only' with selected_kv_source='main'.");
+    }
     const int64_t total_slots =
         static_cast<int64_t>(parameters.batch_size) * parameters.kv_num_heads * parameters.cache_capacity;
     const size_t key_row_bytes =
@@ -3256,7 +3263,7 @@ Status LaunchDynamicSparseAttention(
           data.seqlens_k, data.head_sink, data.output_gate, data.output,
           total_rows, parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
           parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
-          data.active_rows);
+          parameters.use_smooth_softmax, data.active_rows);
     };
     auto dispatch_ref_hd = [&](auto mode_tag) -> Status {
       switch (parameters.head_size) {

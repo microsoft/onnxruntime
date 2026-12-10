@@ -581,6 +581,15 @@ Status ResolveKvSideRuntime(const KvFormat& fmt,
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "PagedAttention (CUDA): KV cache format '",
                            KvFormatToString(effective), "' is not implemented: ", info.reason);
   }
+  // A node can carry format attributes that never went through the transformer's capability check, so the kernels'
+  // group and rotation geometry is enforced here too (e.g. int8_g64 at head_dim 32 would encode nothing).
+  {
+    std::string geometry_reason;
+    if (!CheckKvSideCodecGeometry(info, head_size, geometry_reason)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "PagedAttention (CUDA): KV cache format '",
+                             KvFormatToString(effective), "': ", geometry_reason);
+    }
+  }
   const auto layout = effective.Layout(head_size, storage_elem_type);
   if (layout.data_type != storage_elem_type) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "PagedAttention (CUDA): KV cache format '",

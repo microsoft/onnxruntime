@@ -177,11 +177,22 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
   }
   ORT_RETURN_IF((key_cache_host == nullptr) != (value_cache_host == nullptr),
                 "SparsePagedAttention: key_cache_host and value_cache_host must be provided together.");
+  // Host blocks are addressed with the device cache's strides, so everything except the block count must match.
+  auto host_matches = [](const Tensor* host, const Tensor* device) {
+    if (host->Shape().NumDimensions() != 4 || device == nullptr || device->Shape().NumDimensions() != 4 ||
+        host->GetElementType() != device->GetElementType()) {
+      return false;
+    }
+    for (size_t d = 1; d < 4; ++d) {
+      if (host->Shape()[d] != device->Shape()[d]) return false;
+    }
+    return true;
+  };
   ORT_RETURN_IF(key_cache_host != nullptr &&
-                    (key_cache_host->Shape().NumDimensions() != 4 ||
-                     value_cache_host->Shape().NumDimensions() != 4 ||
+                    (!host_matches(key_cache_host, key_cache) || !host_matches(value_cache_host, value_cache) ||
                      key_cache_host->Shape()[0] != value_cache_host->Shape()[0]),
-                "SparsePagedAttention: host-tier caches must be rank 4 with the same number of blocks.");
+                "SparsePagedAttention: host-tier caches must match the device cache layout except for block count, "
+                "and key/value host caches must have the same number of blocks.");
 
   auto& device_prop = GetDeviceProp();
   PagedAttentionParameters parameters;
