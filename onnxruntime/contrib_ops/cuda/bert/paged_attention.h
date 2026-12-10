@@ -16,7 +16,7 @@ using namespace onnxruntime::cuda;
 
 // T is the activation type (float16 / bfloat16). TCACHE is the paged KV cache element type:
 // the same as T for an unquantized cache, or int8_t / Float8E4M3FN for a quantized one. BFloat16
-// activations with an MLFloat16 cache are supported only by the relative-bias (rel_query) path.
+// activations with an MLFloat16 cache are supported only by the relative-position (rel_query) path.
 template <typename T, typename TCACHE>
 class PagedAttention final : public CudaKernel {
  public:
@@ -24,7 +24,7 @@ class PagedAttention final : public CudaKernel {
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
-  // Non-relative-bias path. Never instantiated for <BFloat16, MLFloat16>.
+  // Non-relative-position path. Never instantiated for <BFloat16, MLFloat16>.
   Status ComputeStandard(OpKernelContext* context) const;
 
  protected:
@@ -52,6 +52,7 @@ class PagedAttention final : public CudaKernel {
   float qk_clip_{0.0f};
   float rel_clip_{0.0f};
   bool v_rms_norm_{false};
+  float v_rms_norm_epsilon_{1e-6f};
   float log_scale_floor_{0.0f};
   float log_scale_alpha_{0.0f};
   bool has_explicit_scale_;

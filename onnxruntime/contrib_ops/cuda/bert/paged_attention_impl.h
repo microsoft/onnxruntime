@@ -88,6 +88,8 @@ enum class RelKvType : int {
   kFp16 = 2,
 };
 
+// Parameters of relative-position PagedAttention. The kernels are specialized for num_heads = 24,
+// kv_num_heads = 8, head_dim = 128, d_rel = 16 and rel_extent = 1024; the operator validates that before launch.
 struct RelPagedAttentionParams {
   int batch_size{0};
   int num_tokens{0};
@@ -106,7 +108,7 @@ struct RelPagedAttentionParams {
   float scale{0.08838834764831845f};
   float qk_clip{0.0f};
   float rel_clip{0.0f};
-  float rms_eps{1e-6f};
+  float v_rms_norm_eps{1e-6f};
   float log_scale_floor{0.0f};
   float log_scale_alpha{0.0f};
   int sm_count{128};
@@ -129,7 +131,7 @@ Status LaunchRelPagedAttentionCuda(
     const void* sink_raw,
     const float* q_clip_scale,
     const float* r_clip_scale,
-    const float* rel_bias,
+    const float* rel_pos_table,
     const int64_t* position_ids,
     void* key_cache,
     void* value_cache,

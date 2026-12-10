@@ -6684,6 +6684,48 @@ This version of the operator has been available since version 1 of the 'com.micr
   The query, key and value tensors contain result of hidden embedding of real tokens after input projections.
   cumulative_sequence_length records cumulated length of each sequence length.
   
+  Relative-position attention (inputs 17 - 22):
+  
+  Providing 'rel_query' selects relative-position attention, which also requires 'rel_pos_table'. With
+  d_rel = rel_query.shape[1] / num_heads and rel_extent = rel_pos_table.shape[1], the logit of query token t
+  and cached key j in head h is
+  
+    L[t, h, j] = scale * dot(q[t, h], k[j, h_kv]) + dot(r[t, h], rel_pos_table[:, p_t - p_j])
+  
+  where p_t and p_j are logical positions in the KV sequence (past_seqlens plus the offset of the token within
+  its sequence), so the distance does not depend on 'position_ids'. The relative term is not multiplied by
+  'scale', and it is zero when p_t - p_j is negative or at least rel_extent. Causal and local-window masking
+  apply as usual. When 'value' is omitted on this path, 'key' holds packed K and V with shape
+  (num_tokens, 2 * kv_hidden_size).
+  
+  The inputs are preprocessed in this order:
+    1. Q is multiplied by 'q_clip_scale', clipped per head to the L2 norm 'qk_clip', and then scaled by the
+       log temperature.
+    2. 'rel_query' is multiplied by 'r_clip_scale', clipped per head to the L2 norm 'rel_clip', and then scaled
+       by the log temperature.
+    3. K is clipped per KV head to the L2 norm 'qk_clip' before the KV-cache write.
+    4. When 'v_rms_norm' is set, V is normalized per KV head as v / sqrt(mean(v^2) + v_rms_norm_epsilon) before
+       the KV-cache write.
+  Clipping computes x * min(1, threshold / (||x||_2 + 1e-6)), and a threshold of 0 disables it. The log
+  temperature multiplies Q and 'rel_query' of token t by
+  tau = 1 + log_scale_alpha * log(max(1, (position_ids[t] + 1) / log_scale_floor)), so both terms of the logit
+  are scaled. Because K and V are preprocessed before the cache write, the cache holds clipped K and
+  normalized V.
+  
+  'head_sink' participates in the softmax denominator. 'output_gate' then multiplies the attention output
+  element-wise by sigmoid(output_gate).
+  
+  Conditional requirements:
+    - 'rel_query' and 'rel_pos_table' must be provided together.
+    - 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and
+      'log_scale_alpha' currently require 'rel_query'. Without it, they must be omitted or keep their defaults.
+    - 'log_scale_alpha' > 0 requires 'position_ids' and 'log_scale_floor' > 0.
+  
+  The CUDA implementation of relative-position attention is specialized. It requires bfloat16 activations on
+  SM80 or newer, a bfloat16, float16 or PER_CHANNEL int8 KV cache, separate 'query' and 'key' inputs,
+  is_causal = 1, no rotary embedding, softcap, latent KV cache, 'slot_mapping' or Q/K norm weights, and
+  num_heads = 24, kv_num_heads = 8, head_size = 128, d_rel = 16 and rel_extent = 1024. Other configurations
+  return NOT_IMPLEMENTED.
 
 #### Version
 
@@ -6707,17 +6749,17 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>local_window_size</tt> : int</dt>
 <dd>left_window_size for local attention (like Mistral). Default value is -1 meaning unused.</dd>
 <dt><tt>log_scale_alpha</tt> : float</dt>
-<dd>Alpha (> 0) for attention log-temperature scaling 1 + alpha * log(max(1, (pos + 1) / floor)).</dd>
+<dd>Alpha of the log temperature 1 + log_scale_alpha * log(max(1, (position_ids + 1) / log_scale_floor)) that scales Q and 'rel_query' after clipping. Must be finite and non-negative. Default value is 0, which disables the scaling. A positive value requires 'position_ids' and currently requires 'rel_query'.</dd>
 <dt><tt>log_scale_floor</tt> : float</dt>
-<dd>Position floor (> 0) for attention log-temperature scaling when log_scale_alpha > 0.</dd>
+<dd>Position floor of the log temperature 1 + log_scale_alpha * log(max(1, (position_ids + 1) / log_scale_floor)). Must be finite and non-negative, and positive when 'log_scale_alpha' > 0. Default value is 0.</dd>
 <dt><tt>num_heads</tt> : int (required)</dt>
 <dd>Number of attention heads for q</dd>
 <dt><tt>qk_clip</tt> : float</dt>
-<dd>Optional L2 norm clip threshold (> 0) applied per head to Q and K before cache write.</dd>
+<dd>L2 norm clipping threshold applied independently per head to Q before attention and to K before the KV-cache write; see the relative-position attention section for the order of operations. Must be finite and non-negative. Default value is 0, which disables clipping. Currently requires 'rel_query'.</dd>
 <dt><tt>qk_norm_epsilon</tt> : float</dt>
 <dd>Epsilon used by the Q/K RMSNorm when 'q_norm_weight' and 'k_norm_weight' are provided. Default value is 1e-6.</dd>
 <dt><tt>rel_clip</tt> : float</dt>
-<dd>Optional L2 norm clip threshold (> 0) applied per head to rel_query.</dd>
+<dd>L2 norm clipping threshold applied per head to 'rel_query' after 'r_clip_scale' and before the log temperature. Must be finite and non-negative. Default value is 0, which disables clipping. Currently requires 'rel_query'.</dd>
 <dt><tt>rotary_interleaved</tt> : int</dt>
 <dd>Rotate using interleaved pattern. Default value is 0 (False).</dd>
 <dt><tt>rotary_offset</tt> : int</dt>
@@ -6733,7 +6775,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>v_quant_type</tt> : string</dt>
 <dd>Quantization granularity of the value cache: 'NONE', 'PER_TENSOR' or 'PER_CHANNEL'. Must be non-'NONE' exactly when 'value_cache' has a quantized element type, and then 'v_scale' is required. Default value is 'NONE'.</dd>
 <dt><tt>v_rms_norm</tt> : int</dt>
-<dd>When non-zero, applies parameterless per-head RMSNorm (using qk_norm_epsilon) to V before cache write.</dd>
+<dd>When non-zero, applies parameterless per-head RMSNorm with epsilon 'v_rms_norm_epsilon' to V before the KV-cache write. Default value is 0. Currently requires 'rel_query'.</dd>
+<dt><tt>v_rms_norm_epsilon</tt> : float</dt>
+<dd>Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. Default value is 1e-6.</dd>
 </dl>
 
 #### Inputs (8 - 23)
@@ -6742,9 +6786,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>query</tt> : T</dt>
 <dd>Query with shape (num_tokens, hidden_size), or packed QKV with shape (num_tokens, d) where d is (num_heads * head_size + 2 * kv_num_heads * head_size).</dd>
 <dt><tt>key</tt> (optional) : T</dt>
-<dd>Key with shape (num_tokens, kv_hidden_size) </dd>
+<dd>Key with shape (num_tokens, kv_hidden_size). With relative-position attention and 'value' omitted, packed K and V with shape (num_tokens, 2 * kv_hidden_size).</dd>
 <dt><tt>value</tt> (optional) : T</dt>
-<dd>Value with shape (num_tokens, kv_hidden_size). Must be absent when 'kv_cache_layout' is 'LATENT'.</dd>
+<dd>Value with shape (num_tokens, kv_hidden_size). Must be absent when 'kv_cache_layout' is 'LATENT', and may be absent with relative-position attention when 'key' holds packed K and V.</dd>
 <dt><tt>key_cache</tt> : T_CACHE</dt>
 <dd>Block-based key cache with shape (num_blocks, block_size, kv_num_heads, cache_head_size), where cache_head_size is (head_size + 1) / 2 for packed INT4 and head_size otherwise. This is updated in place within the op. When 'kv_cache_layout' is 'LATENT' this is the only cache, and V is read from its leading v_head_size channels.</dd>
 <dt><tt>value_cache</tt> (optional) : T_CACHE</dt>
@@ -6762,7 +6806,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>slot_mapping</tt> (optional) : S</dt>
 <dd>1D tensor with shape (num_tokens). For each query token, the flat slot index (block_id * block_size + offset_in_block) at which its key/value is written into the KV cache. A value of -1 skips the cache write for that token, which lets a scheduler suppress stores for prefix-cache hits or rejected speculative tokens. When absent, slots are derived from 'past_seqlens', 'cumulative_sequence_length' and 'block_table' as before. 'block_table' is still required, because it defines the read path.</dd>
 <dt><tt>head_sink</tt> (optional) : T</dt>
-<dd>1D tensor with shape (num_heads). Each head has a learnable sink logit that participates in the softmax denominator but contributes no value, so attention can 'do nothing'.</dd>
+<dd>1D tensor with shape (num_heads). Each head has a learnable sink logit that participates in the softmax denominator but contributes no value, so attention can 'do nothing'. Relative-position attention also accepts a per-token sink with shape (num_tokens, num_heads).</dd>
 <dt><tt>q_norm_weight</tt> (optional) : T</dt>
 <dd>1D tensor with shape (head_size). RMSNorm gain applied to each query head before rotary embedding. Must be provided together with 'k_norm_weight'.</dd>
 <dt><tt>k_norm_weight</tt> (optional) : T</dt>
@@ -6774,17 +6818,17 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>attention_metadata</tt> (optional) : S</dt>
 <dd>1D tensor with shape (2) or (3) holding [max_query_len_bound, max_kv_len_bound, optional max_kv_len_lower_bound] in CPU memory. max_query_len_bound is an upper bound on the number of new tokens any one sequence contributes; max_kv_len_bound is an upper bound on past_seqlens[i] + query_len[i]. Both are replay-wide upper bounds, never exact per-step values: they must hold for every step this node -- or a CUDA Graph capturing it -- will serve, and 0 means 'unknown'. They may only select the backend and size launch dimensions and workspaces; they never enter a mask comparison, so over-estimating only costs empty work. max_kv_len_lower_bound is a replay-wide lower bound on the largest per-sequence KV length in the batch and 0 means 'unknown'. It is a provider-neutral performance hint; omitting it preserves the shape-(2) contract and disables optimizations that require a lower bound unless the op reads exact lengths back from the device. The op can otherwise obtain the upper bounds only by copying 'cumulative_sequence_length' and 'past_seqlens' back from the device and synchronizing the stream on every call, which stalls the pipeline once per node per step and makes the op impossible to capture into a CUDA Graph. Schedulers already track these bounds on the host, so supplying them is normally free. When absent, the op falls back to the device readback. The upper bounds are trusted: an under-sized bound violates the contract and may omit attention work.</dd>
 <dt><tt>rel_query</tt> (optional) : T</dt>
-<dd>Optional per-token relative-position query projection [num_tokens, num_heads * d_rel].</dd>
-<dt><tt>rel_bias</tt> (optional) : T_KV_SCALE</dt>
-<dd>Optional learned relative-distance projection table [d_rel, rel_extent].</dd>
+<dd>Relative-position query with shape (num_tokens, num_heads * d_rel). Providing it selects relative-position attention and requires 'rel_pos_table'.</dd>
+<dt><tt>rel_pos_table</tt> (optional) : T_PARAM</dt>
+<dd>Learned relative-position projection table with shape (d_rel, rel_extent). Column d is the projection for query-key distance d, and other distances contribute zero. Required when 'rel_query' is provided.</dd>
 <dt><tt>output_gate</tt> (optional) : T</dt>
-<dd>Optional per-element output gate [num_tokens, hidden_size] applied via sigmoid.</dd>
-<dt><tt>q_clip_scale</tt> (optional) : T_KV_SCALE</dt>
-<dd>Optional per-head query pre-clip scale [num_heads, head_size].</dd>
-<dt><tt>r_clip_scale</tt> (optional) : T_KV_SCALE</dt>
-<dd>Optional per-head relative-query pre-clip scale [num_heads, d_rel].</dd>
+<dd>Output gate with shape (num_tokens, num_heads * head_size). The attention output is multiplied element-wise by sigmoid(output_gate). Currently requires 'rel_query'.</dd>
+<dt><tt>q_clip_scale</tt> (optional) : T_PARAM</dt>
+<dd>Learned per-channel query scale with shape (num_heads, head_size), applied before 'qk_clip' clipping. Currently requires 'rel_query'.</dd>
+<dt><tt>r_clip_scale</tt> (optional) : T_PARAM</dt>
+<dd>Learned per-channel relative-query scale with shape (num_heads, d_rel), applied before 'rel_clip' clipping. Currently requires 'rel_query'.</dd>
 <dt><tt>position_ids</tt> (optional) : TI64</dt>
-<dd>Optional 1D int64 position IDs [num_tokens] for log-temperature scaling.</dd>
+<dd>Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus the offset of the token within its sequence. Values must be non-negative. Only the log temperature reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.</dd>
 </dl>
 
 #### Outputs (1 - 3)
@@ -6807,6 +6851,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain the KV cache to float or quantized tensors.</dd>
 <dt><tt>T_KV_SCALE</tt> : tensor(float)</dt>
 <dd>Constrain KV cache scales to float tensors.</dd>
+<dt><tt>T_PARAM</tt> : tensor(float)</dt>
+<dd>Constrain learned relative-position and clipping parameters to float tensors.</dd>
 <dt><tt>S</tt> : tensor(int32)</dt>
 <dd>Constrain Positional inputs to int tensor.</dd>
 <dt><tt>TI64</tt> : tensor(int64)</dt>

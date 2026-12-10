@@ -41,7 +41,7 @@ def _has_sm80_cuda() -> bool:
     reason="Relative-bias FP16-KV PagedAttention requires SM80+ CUDA.",
 )
 class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
-    """Covers BFloat16 activations with Float16 KV cache on the relative-bias PagedAttention CUDA path."""
+    """Covers BFloat16 activations with Float16 KV cache on the relative-position PagedAttention CUDA path."""
 
     @staticmethod
     def _create_session(model_bytes: bytes) -> InferenceSession:
@@ -114,7 +114,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
             local_window_size=local_window,
             is_causal=1,
             do_rotary=0,
-            qk_norm_epsilon=1e-6,
+            v_rms_norm_epsilon=1e-6,
             k_quant_type="NONE",
             v_quant_type="NONE",
             qk_clip=22.6274 if clip_kv else 0.0,

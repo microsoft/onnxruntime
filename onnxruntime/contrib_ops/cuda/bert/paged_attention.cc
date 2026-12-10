@@ -46,6 +46,7 @@ constexpr int kFlashSplitKvMaxQueryLength = 64;
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())              \
           .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<TCACHE>())   \
           .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>()) \
+          .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>())    \
           .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())        \
           .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())     \
           .InputMemoryType(OrtMemTypeCPUInput, 16),                           \
@@ -152,10 +153,24 @@ PagedAttention<T, TCACHE>::PagedAttention(const OpKernelInfo& info)
   rotary_offset_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("rotary_offset", 0));
   ORT_ENFORCE(rotary_offset_ >= 0, "'rotary_offset' must be non-negative, got ", rotary_offset_);
   qk_clip_ = info.GetAttrOrDefault<float>("qk_clip", 0.0f);
+  ORT_ENFORCE(std::isfinite(qk_clip_) && qk_clip_ >= 0.0f,
+              "'qk_clip' must be finite and non-negative (0 disables clipping), got ", qk_clip_);
   rel_clip_ = info.GetAttrOrDefault<float>("rel_clip", 0.0f);
+  ORT_ENFORCE(std::isfinite(rel_clip_) && rel_clip_ >= 0.0f,
+              "'rel_clip' must be finite and non-negative (0 disables clipping), got ", rel_clip_);
   v_rms_norm_ = info.GetAttrOrDefault<int64_t>("v_rms_norm", 0) != 0;
+  v_rms_norm_epsilon_ = info.GetAttrOrDefault<float>("v_rms_norm_epsilon", 1e-6f);
+  ORT_ENFORCE(std::isfinite(v_rms_norm_epsilon_) && v_rms_norm_epsilon_ > 0.0f,
+              "'v_rms_norm_epsilon' must be finite and positive, got ", v_rms_norm_epsilon_);
   log_scale_floor_ = info.GetAttrOrDefault<float>("log_scale_floor", 0.0f);
   log_scale_alpha_ = info.GetAttrOrDefault<float>("log_scale_alpha", 0.0f);
+  ORT_ENFORCE(std::isfinite(log_scale_alpha_) && log_scale_alpha_ >= 0.0f,
+              "'log_scale_alpha' must be finite and non-negative (0 disables log-temperature scaling), got ",
+              log_scale_alpha_);
+  ORT_ENFORCE(std::isfinite(log_scale_floor_) && log_scale_floor_ >= 0.0f &&
+                  (log_scale_alpha_ == 0.0f || log_scale_floor_ > 0.0f),
+              "'log_scale_floor' must be finite and non-negative, and positive when 'log_scale_alpha' > 0, got ",
+              log_scale_floor_);
 
   kernel_options_ = this->GetAttentionKernelOptions();
   disable_flash_attention_ = sizeof(T) != 2 || !kernel_options_->UseFlashAttention();
@@ -202,6 +217,13 @@ PagedAttention<T, TCACHE>::PagedAttention(const OpKernelInfo& info)
 }
 
 namespace {
+
+// The relative-position attention CUDA kernels in paged_attention_impl.cu are specialized for these dimensions.
+constexpr int64_t kRelNumHeads = 24;
+constexpr int64_t kRelKvNumHeads = 8;
+constexpr int64_t kRelHeadSize = 128;
+constexpr int64_t kRelDRel = 16;
+constexpr int64_t kRelExtent = 1024;
 
 // Shared validation and clamping for optional host-side 'attention_metadata'
 // ([max_query_len_bound, max_kv_len_bound] or [max_query_len_bound, max_kv_len_bound, max_kv_len_lower_bound]).
@@ -275,7 +297,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   // Resident in CPU memory (see the kernel def's InputMemoryType above).
   const Tensor* attention_metadata = context->Input<Tensor>(16);
   const Tensor* rel_query = context->InputCount() > 17 ? context->Input<Tensor>(17) : nullptr;
-  const Tensor* rel_bias = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
+  const Tensor* rel_pos_table = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
   const Tensor* output_gate = context->InputCount() > 19 ? context->Input<Tensor>(19) : nullptr;
   const Tensor* q_clip_scale = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
   const Tensor* r_clip_scale = context->InputCount() > 21 ? context->Input<Tensor>(21) : nullptr;
@@ -284,31 +306,104 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   auto& device_prop = GetDeviceProp();
 
   if (rel_query != nullptr) {
-    ORT_RETURN_IF_NOT((std::is_same_v<T, BFloat16> &&
-                       (std::is_same_v<TCACHE, BFloat16> || std::is_same_v<TCACHE, MLFloat16> ||
-                        std::is_same_v<TCACHE, int8_t>)),
-                      "PagedAttention relative-bias path requires BFloat16 activations and BFloat16, MLFloat16, or "
-                      "int8_t KV cache");
-    ORT_RETURN_IF_NOT(device_prop.major >= 8 && bf16_tc_supported_,
-                      "PagedAttention relative-bias CUDA path requires SM80+ BF16 Tensor-Core support");
-    ORT_RETURN_IF(do_rotary_ || softcap_ != 0.0f || !is_causal_ || is_latent_kv_ ||
-                      cos_cache != nullptr || sin_cache != nullptr || slot_mapping != nullptr ||
-                      q_norm_weight != nullptr || k_norm_weight != nullptr,
-                  "PagedAttention relative-bias path does not support rotary, softcap, non-causal, latent KV, "
-                  "slot_mapping, or external q/k_norm_weight");
-    ORT_RETURN_IF_NOT(query && key && key_cache && value_cache && cumulative_seqlens_q &&
-                          past_seqlens && block_table && rel_bias,
-                      "PagedAttention relative-bias path missing required inputs");
-    ORT_RETURN_IF_NOT(query->Shape().NumDimensions() == 2 && query->Shape()[1] % num_heads_ == 0,
-                      "PagedAttention relative-bias query shape mismatch");
-    const int64_t num_tokens = query->Shape()[0];
-    ORT_RETURN_IF_NOT(num_tokens >= 0 && num_tokens <= (std::numeric_limits<int>::max() / 24),
-                      "PagedAttention relative-bias token count out of range");
-    const int64_t q_dim = query->Shape()[1];
+    if (key == nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention does not support packed QKV; provide 'key'.");
+    }
+    // Contract of relative-position attention. d_rel and rel_extent come from the input shapes.
+    if (rel_pos_table == nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "PagedAttention: 'rel_query' requires 'rel_pos_table'.");
+    }
+    const auto& query_shape = query->Shape();
+    if (query_shape.NumDimensions() != 2 || query_shape[1] % num_heads_ != 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'query' must have shape (num_tokens, num_heads * head_size), got ",
+                             query_shape.ToString());
+    }
+    const int64_t num_tokens = query_shape[0];
+    const int64_t q_dim = query_shape[1];
     const int64_t head_dim = q_dim / num_heads_;
+    const auto& rel_query_shape = rel_query->Shape();
+    if (rel_query_shape.NumDimensions() != 2 || rel_query_shape[0] != num_tokens || rel_query_shape[1] <= 0 ||
+        rel_query_shape[1] % num_heads_ != 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'rel_query' must have shape (num_tokens, num_heads * d_rel), got ",
+                             rel_query_shape.ToString());
+    }
+    const int64_t d_rel = rel_query_shape[1] / num_heads_;
+    const auto& rel_pos_table_shape = rel_pos_table->Shape();
+    if (rel_pos_table_shape.NumDimensions() != 2 || rel_pos_table_shape[0] != d_rel || rel_pos_table_shape[1] <= 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'rel_pos_table' must have shape (d_rel, rel_extent) with d_rel = ", d_rel,
+                             " from 'rel_query', got ", rel_pos_table_shape.ToString());
+    }
+    const int64_t rel_extent = rel_pos_table_shape[1];
+    if (output_gate != nullptr && output_gate->Shape() != TensorShape({num_tokens, q_dim})) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'output_gate' must have shape (num_tokens, num_heads * head_size) = ",
+                             TensorShape({num_tokens, q_dim}).ToString(), ", got ", output_gate->Shape().ToString());
+    }
+    if (q_clip_scale != nullptr && q_clip_scale->Shape() != TensorShape({num_heads_, head_dim})) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'q_clip_scale' must have shape (num_heads, head_size) = ",
+                             TensorShape({num_heads_, head_dim}).ToString(), ", got ",
+                             q_clip_scale->Shape().ToString());
+    }
+    if (r_clip_scale != nullptr && r_clip_scale->Shape() != TensorShape({num_heads_, d_rel})) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'r_clip_scale' must have shape (num_heads, d_rel) = ",
+                             TensorShape({num_heads_, d_rel}).ToString(), ", got ", r_clip_scale->Shape().ToString());
+    }
+    if (log_scale_alpha_ > 0.0f && (position_ids == nullptr || position_ids->Shape() != TensorShape({num_tokens}))) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'log_scale_alpha' > 0 requires 'position_ids' with shape (num_tokens).");
+    }
+    bool sink_per_token = false;
+    if (head_sink != nullptr) {
+      const auto& sink_shape = head_sink->Shape();
+      if (sink_shape != TensorShape({num_heads_}) && sink_shape != TensorShape({num_tokens, num_heads_})) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "PagedAttention: 'head_sink' must have shape (num_heads) or (num_tokens, num_heads), got ",
+                               sink_shape.ToString());
+      }
+      sink_per_token = sink_shape.NumDimensions() == 2;
+    }
+
+    // Limits of the specialized CUDA implementation.
+    constexpr bool kRelSupportedTypes =
+        std::is_same_v<T, BFloat16> &&
+        (std::is_same_v<TCACHE, BFloat16> || std::is_same_v<TCACHE, MLFloat16> || std::is_same_v<TCACHE, int8_t>);
+    if constexpr (!kRelSupportedTypes) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention requires BFloat16 activations and a "
+                             "BFloat16, Float16 or int8 KV cache.");
+    }
+    if (device_prop.major < 8 || !bf16_tc_supported_) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention requires SM80+ BF16 Tensor Core support.");
+    }
+    if (do_rotary_ || softcap_ != 0.0f || !is_causal_ || is_latent_kv_ || cos_cache != nullptr ||
+        sin_cache != nullptr || slot_mapping != nullptr || q_norm_weight != nullptr || k_norm_weight != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention does not support rotary embedding, softcap, "
+                             "non-causal attention, latent KV cache, 'slot_mapping', or Q/K norm weights.");
+    }
+    if (num_heads_ != kRelNumHeads || kv_num_heads_ != kRelKvNumHeads || head_dim != kRelHeadSize ||
+        d_rel != kRelDRel || rel_extent != kRelExtent) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention supports only num_heads=", kRelNumHeads,
+                             ", kv_num_heads=", kRelKvNumHeads, ", head_size=", kRelHeadSize, ", d_rel=", kRelDRel,
+                             " and rel_extent=", kRelExtent, ", got num_heads=", num_heads_,
+                             ", kv_num_heads=", kv_num_heads_, ", head_size=", head_dim, ", d_rel=", d_rel,
+                             " and rel_extent=", rel_extent, ".");
+    }
+    if (value_cache == nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'value_cache' is required unless 'kv_cache_layout' is 'LATENT'.");
+    }
+    ORT_RETURN_IF_NOT(num_tokens <= (std::numeric_limits<int>::max() / kRelNumHeads),
+                      "PagedAttention relative-position attention token count out of range");
     const int64_t kv_dim = static_cast<int64_t>(kv_num_heads_) * head_dim;
-    ORT_RETURN_IF_NOT(num_heads_ == 24 && kv_num_heads_ == 8 && head_dim == 128,
-                      "PagedAttention relative-bias CUDA specialization requires H=24, H_kv=8, head_size=128");
     const bool packed_kv = (value == nullptr);
     if (packed_kv) {
       ORT_RETURN_IF_NOT(key->Shape() == TensorShape({num_tokens, 2 * kv_dim}),
@@ -318,48 +413,27 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
                             value->Shape() == TensorShape({num_tokens, kv_dim}),
                         "PagedAttention unpacked KV shape mismatch");
     }
-    ORT_RETURN_IF_NOT(rel_query->Shape().NumDimensions() == 2 && rel_query->Shape()[0] == num_tokens &&
-                          rel_query->Shape()[1] == num_heads_ * 16 &&
-                          rel_bias->Shape() == TensorShape({16, 1024}),
-                      "PagedAttention rel_query [T, H*16] or rel_bias [16, 1024] shape mismatch");
-    ORT_RETURN_IF_NOT(!output_gate || output_gate->Shape() == TensorShape({num_tokens, q_dim}),
-                      "PagedAttention output_gate shape mismatch");
-    ORT_RETURN_IF_NOT(!q_clip_scale || q_clip_scale->Shape().Size() == q_dim,
-                      "PagedAttention q_clip_scale size mismatch");
-    ORT_RETURN_IF_NOT(!r_clip_scale || r_clip_scale->Shape().Size() == num_heads_ * 16,
-                      "PagedAttention r_clip_scale size mismatch");
-    ORT_RETURN_IF_NOT(log_scale_alpha_ <= 0.0f ||
-                          (position_ids != nullptr && position_ids->Shape() == TensorShape({num_tokens}) &&
-                           log_scale_floor_ > 0.0f),
-                      "PagedAttention log_scale_alpha > 0 requires position_ids [T] and log_scale_floor > 0");
-    bool sink_per_token = false;
-    if (head_sink != nullptr) {
-      if (head_sink->Shape().NumDimensions() == 1) {
-        ORT_RETURN_IF_NOT(head_sink->Shape()[0] == num_heads_, "PagedAttention 1D head_sink mismatch");
-      } else {
-        ORT_RETURN_IF_NOT(head_sink->Shape() == TensorShape({num_tokens, num_heads_}),
-                          "PagedAttention 2D head_sink must have shape [T, num_heads]");
-        sink_per_token = true;
-      }
-    }
 
     constexpr KVCacheDataType kStorageType = CacheStorageDataType<TCACHE>();
     ORT_RETURN_IF_NOT(
         (k_cache_dtype_ == KVCacheDataType::DEFAULT || k_cache_dtype_ == kStorageType) &&
             (v_cache_dtype_ == KVCacheDataType::DEFAULT || v_cache_dtype_ == kStorageType),
-        "PagedAttention relative-bias k_cache_dtype/v_cache_dtype must be empty or match the cache storage dtype");
+        "PagedAttention relative-position attention k_cache_dtype/v_cache_dtype must be empty or match the cache "
+        "storage dtype");
     constexpr bool kRelInt8 = std::is_same_v<TCACHE, int8_t>;
     if (kRelInt8) {
       ORT_RETURN_IF_NOT(k_quant_type_ == KVQuantizationType::PER_CHANNEL &&
                             v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
                             k_scale && v_scale &&
                             k_scale->Shape().Size() == kv_dim && v_scale->Shape().Size() == kv_dim,
-                        "PagedAttention relative-bias INT8 cache requires PER_CHANNEL k_scale and v_scale");
+                        "PagedAttention relative-position attention INT8 cache requires PER_CHANNEL k_scale and "
+                        "v_scale");
     } else {
       ORT_RETURN_IF_NOT(k_quant_type_ == KVQuantizationType::NONE &&
                             v_quant_type_ == KVQuantizationType::NONE &&
                             k_scale == nullptr && v_scale == nullptr,
-                        "PagedAttention relative-bias FP16/BF16 cache does not support quantization attributes or scales");
+                        "PagedAttention relative-position attention FP16/BF16 cache does not support quantization "
+                        "attributes or scales");
     }
 
     const auto& kc_shape = key_cache->Shape();
@@ -450,8 +524,8 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
     rp.num_heads = num_heads_;
     rp.kv_num_heads = kv_num_heads_;
     rp.head_dim = static_cast<int>(head_dim);
-    rp.d_rel = 16;
-    rp.rel_extent = 1024;
+    rp.d_rel = static_cast<int>(d_rel);
+    rp.rel_extent = static_cast<int>(rel_extent);
     rp.kv_row_stride = static_cast<int>(packed_kv ? (2 * kv_dim) : kv_dim);
     rp.num_blocks = static_cast<int>(kc_shape[0]);
     rp.block_size = static_cast<int>(kc_shape[1]);
@@ -462,7 +536,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
     rp.scale = has_explicit_scale_ ? scale_ : (1.0f / std::sqrt(static_cast<float>(head_dim)));
     rp.qk_clip = qk_clip_;
     rp.rel_clip = rel_clip_;
-    rp.rms_eps = qk_norm_epsilon_;
+    rp.v_rms_norm_eps = v_rms_norm_epsilon_;
     rp.log_scale_floor = log_scale_floor_;
     rp.log_scale_alpha = log_scale_alpha_;
     rp.sm_count = device_prop.multiProcessorCount;
@@ -487,7 +561,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
         head_sink ? head_sink->DataRaw() : nullptr,
         q_clip_scale ? q_clip_scale->Data<float>() : nullptr,
         r_clip_scale ? r_clip_scale->Data<float>() : nullptr,
-        rel_bias->Data<float>(),
+        rel_pos_table->Data<float>(),
         position_ids ? position_ids->Data<int64_t>() : nullptr,
         const_cast<void*>(key_cache->DataRaw()),
         const_cast<void*>(value_cache->DataRaw()),
@@ -502,7 +576,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
         output->MutableDataRaw());
   }
 
-  // BFloat16 activations with a Float16 cache are only implemented by the relative-bias kernels, so
+  // BFloat16 activations with a Float16 cache are only implemented by the relative-position kernels, so
   // the standard path is not instantiated for that combination.
   if constexpr (std::is_same_v<T, BFloat16> && std::is_same_v<TCACHE, MLFloat16>) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -535,7 +609,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   const Tensor* v_scale = context->Input<Tensor>(15);
   // Resident in CPU memory (see the kernel def's InputMemoryType above).
   const Tensor* attention_metadata = context->Input<Tensor>(16);
-  const Tensor* rel_bias = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
+  const Tensor* rel_pos_table = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
   const Tensor* output_gate = context->InputCount() > 19 ? context->Input<Tensor>(19) : nullptr;
   const Tensor* q_clip_scale = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
   const Tensor* r_clip_scale = context->InputCount() > 21 ? context->Input<Tensor>(21) : nullptr;
@@ -548,10 +622,16 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   constexpr bool kIsQuantizedCache = IsQuantizedCacheType<TCACHE>();
   PagedAttentionData<CudaT, CudaTCache> data;
 
-  ORT_RETURN_IF(rel_bias != nullptr || output_gate != nullptr || q_clip_scale != nullptr ||
-                    r_clip_scale != nullptr || position_ids != nullptr ||
-                    qk_clip_ > 0.0f || rel_clip_ > 0.0f || v_rms_norm_ || log_scale_alpha_ > 0.0f,
-                "PagedAttention relative-bias inputs/attributes require rel_query to be provided");
+  if (rel_pos_table != nullptr) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "PagedAttention: 'rel_pos_table' requires 'rel_query'.");
+  }
+  if (output_gate != nullptr || q_clip_scale != nullptr || r_clip_scale != nullptr || position_ids != nullptr ||
+      qk_clip_ != 0.0f || rel_clip_ != 0.0f || v_rms_norm_ || log_scale_alpha_ != 0.0f) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "PagedAttention: 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', "
+                           "'rel_clip', 'v_rms_norm' and 'log_scale_alpha' are currently supported only with "
+                           "'rel_query'.");
+  }
 
   // Check shapes of inputs to op and set parameters
   ORT_RETURN_IF_ERROR(paged_attention_helper::CheckInputs(query,

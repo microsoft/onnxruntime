@@ -4086,7 +4086,7 @@ __global__ __launch_bounds__(128) void RelAttnPrologueKernel(
         }
         const float k_fac =
             (p.qk_clip > 0.0f) ? fminf(1.0f, p.qk_clip / (sqrtf(RelWarpReduceSum(k_sq)) + 1e-6f)) : 1.0f;
-        const float v_rstd = p.v_rms_norm ? rsqrtf(RelWarpReduceSum(v_sq) * (1.0f / 128.0f) + p.rms_eps) : 1.0f;
+        const float v_rstd = p.v_rms_norm ? rsqrtf(RelWarpReduceSum(v_sq) * (1.0f / 128.0f) + p.v_rms_norm_eps) : 1.0f;
 
         const int64_t cache_base =
             ((static_cast<int64_t>(blk) * p.block_size + slot) * 8 + hk) * 128;
@@ -5926,7 +5926,7 @@ Status LaunchRelPagedAttentionCuda(
     const void* sink_raw,
     const float* q_clip_scale,
     const float* r_clip_scale,
-    const float* rel_bias,
+    const float* rel_pos_table,
     const int64_t* position_ids,
     void* key_cache,
     void* value_cache,
@@ -5942,18 +5942,18 @@ Status LaunchRelPagedAttentionCuda(
   switch (p.kv_type) {
     case RelKvType::kInt8:
       return LaunchRelPagedAttentionTyped<RelKvType::kInt8>(
-          stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_bias, position_ids,
+          stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_pos_table, position_ids,
           key_cache, value_cache, k_scale, v_scale, cu_seqlens, past_seqlens, sequence_validity, block_table, p,
           workspace, attn_out);
     case RelKvType::kFp16:
       return LaunchRelPagedAttentionTyped<RelKvType::kFp16>(
-          stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_bias, position_ids,
+          stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_pos_table, position_ids,
           key_cache, value_cache, k_scale, v_scale, cu_seqlens, past_seqlens, sequence_validity, block_table, p,
           workspace, attn_out);
     case RelKvType::kBf16:
     default:
       return LaunchRelPagedAttentionTyped<RelKvType::kBf16>(
-          stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_bias, position_ids,
+          stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_pos_table, position_ids,
           key_cache, value_cache, k_scale, v_scale, cu_seqlens, past_seqlens, sequence_validity, block_table, p,
           workspace, attn_out);
   }

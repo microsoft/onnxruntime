@@ -3442,7 +3442,29 @@ struct RelPagedAttentionTestCase {
   bool has_head_sink = true;
   bool sink_per_token = false;
   bool has_output_gate = false;
+  // Q/K/R/V preprocessing, disabled by default.
+  float qk_clip = 0.0f;
+  float rel_clip = 0.0f;
+  bool has_clip_scales = false;
+  bool v_rms_norm = false;
+  float v_rms_norm_epsilon = 1e-6f;
+  float log_scale_alpha = 0.0f;
+  float log_scale_floor = 0.0f;
+  // position_ids[i] = past_seqlen + i + position_offset, so log temperature and KV positions can differ.
+  int64_t position_offset = 0;
+  // Compare the K/V written for the new tokens against the preprocessed reference.
+  bool verify_cache = false;
 };
+
+float RoundToBf16(float x) { return BFloat16(x).ToFloat(); }
+
+// x * min(1, threshold / (||x||_2 + 1e-6)) as computed by the relative-position kernels; 0 disables clipping.
+float RelClipFactor(const float* x, int n, float threshold) {
+  if (threshold <= 0.0f) return 1.0f;
+  double sum_sq = 0.0;
+  for (int i = 0; i < n; ++i) sum_sq += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+  return std::min(1.0f, threshold / (static_cast<float>(std::sqrt(sum_sq)) + 1e-6f));
+}
 
 void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
   auto cuda_ep = DefaultCudaExecutionProvider();
@@ -3533,10 +3555,22 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
     vs_arg = &graph.GetOrCreateNodeArg("v_scale", add_type(f32_dt, {kKvHeads, 1, kHeadDim}));
   }
   auto& rq_arg = graph.GetOrCreateNodeArg("rel_query", add_type(bf16_dt, {tc.token_count, kRelDim}));
-  auto& rb_arg = graph.GetOrCreateNodeArg("rel_bias", add_type(f32_dt, {kDRel, kRelExtent}));
+  auto& rpt_arg = graph.GetOrCreateNodeArg("rel_pos_table", add_type(f32_dt, {kDRel, kRelExtent}));
   NodeArg* gate_arg = &empty_arg;
   if (tc.has_output_gate) {
     gate_arg = &graph.GetOrCreateNodeArg("output_gate", add_type(bf16_dt, {tc.token_count, kQDim}));
+  }
+  NodeArg* qcs_arg = &empty_arg;
+  NodeArg* rcs_arg = &empty_arg;
+  if (tc.has_clip_scales) {
+    qcs_arg = &graph.GetOrCreateNodeArg("q_clip_scale", add_type(f32_dt, {kNumHeads, kHeadDim}));
+    rcs_arg = &graph.GetOrCreateNodeArg("r_clip_scale", add_type(f32_dt, {kNumHeads, kDRel}));
+  }
+  const bool use_log_scale = tc.log_scale_alpha > 0.0f;
+  NodeArg* pos_arg = &empty_arg;
+  if (use_log_scale) {
+    pos_arg = &graph.GetOrCreateNodeArg("position_ids",
+                                        add_type(ONNX_NAMESPACE::TensorProto_DataType_INT64, {tc.token_count}));
   }
 
   std::vector<NodeArg*> inputs = {
@@ -3558,8 +3592,11 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
       vs_arg,
       /*attention_metadata=*/&empty_arg,
       &rq_arg,
-      &rb_arg,
+      &rpt_arg,
       gate_arg,
+      qcs_arg,
+      rcs_arg,
+      pos_arg,
   };
 
   auto& out_arg = graph.GetOrCreateNodeArg("output", add_type(bf16_dt, {tc.token_count, kQDim}));
@@ -3584,6 +3621,12 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
     attrs.emplace("k_quant_type", utils::MakeAttribute("k_quant_type", std::string("PER_CHANNEL")));
     attrs.emplace("v_quant_type", utils::MakeAttribute("v_quant_type", std::string("PER_CHANNEL")));
   }
+  attrs.emplace("qk_clip", utils::MakeAttribute("qk_clip", tc.qk_clip));
+  attrs.emplace("rel_clip", utils::MakeAttribute("rel_clip", tc.rel_clip));
+  attrs.emplace("v_rms_norm", utils::MakeAttribute("v_rms_norm", int64_t{tc.v_rms_norm ? 1 : 0}));
+  attrs.emplace("v_rms_norm_epsilon", utils::MakeAttribute("v_rms_norm_epsilon", tc.v_rms_norm_epsilon));
+  attrs.emplace("log_scale_alpha", utils::MakeAttribute("log_scale_alpha", tc.log_scale_alpha));
+  attrs.emplace("log_scale_floor", utils::MakeAttribute("log_scale_floor", tc.log_scale_floor));
   auto& node = graph.AddNode("rel_pa", "PagedAttention", "", inputs, outputs, &attrs, kMSDomain);
   node.SetExecutionProviderType(kCudaExecutionProvider);
   ASSERT_STATUS_OK(graph.Resolve());
@@ -3644,6 +3687,24 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
   for (int i = 0; i < kKvDim; ++i) {
     k_scale[i] = 0.005f + 0.0001f * static_cast<float>(i % 31);
     v_scale[i] = 0.006f + 0.0001f * static_cast<float>((i * 3) % 29);
+    if (tc.v_rms_norm) {
+      v_scale[i] *= 2.5f;  // Normalized V has unit RMS; keep it within the int8 range.
+    }
+  }
+
+  std::vector<float> q_clip_scale_host, r_clip_scale_host;
+  if (tc.has_clip_scales) {
+    q_clip_scale_host.resize(static_cast<size_t>(kQDim));
+    r_clip_scale_host.resize(static_cast<size_t>(kRelDim));
+    for (size_t i = 0; i < q_clip_scale_host.size(); ++i) q_clip_scale_host[i] = 1.0f + det_val(i, 10, 0.5f);
+    for (size_t i = 0; i < r_clip_scale_host.size(); ++i) r_clip_scale_host[i] = 1.0f + det_val(i, 11, 0.5f);
+  }
+  std::vector<int64_t> position_ids_host;
+  if (use_log_scale) {
+    position_ids_host.resize(static_cast<size_t>(tc.token_count));
+    for (int i = 0; i < tc.token_count; ++i) {
+      position_ids_host[i] = static_cast<int64_t>(tc.past_seqlen) + i + tc.position_offset;
+    }
   }
 
   const size_t cache_elems = static_cast<size_t>(num_blocks) * tc.block_size * kKvDim;
@@ -3719,7 +3780,7 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
   auto past_val = make_gpu(past_seqlens, {1});
   auto bt_val = make_gpu(block_table, {1, max_blocks_per_seq});
   auto rq_val = make_gpu(rq_host, {tc.token_count, kRelDim});
-  auto rb_val = make_gpu(rb_host, {kDRel, kRelExtent});
+  auto rpt_val = make_gpu(rb_host, {kDRel, kRelExtent});
   auto out_val = make_gpu(std::vector<BFloat16>(static_cast<size_t>(tc.token_count) * kQDim), {tc.token_count, kQDim});
 
   std::unique_ptr<IOBinding> binding;
@@ -3733,9 +3794,9 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
   ASSERT_STATUS_OK(binding->BindInput("past_seqlens", past_val));
   ASSERT_STATUS_OK(binding->BindInput("block_table", bt_val));
   ASSERT_STATUS_OK(binding->BindInput("rel_query", rq_val));
-  ASSERT_STATUS_OK(binding->BindInput("rel_bias", rb_val));
+  ASSERT_STATUS_OK(binding->BindInput("rel_pos_table", rpt_val));
 
-  OrtValue sink_val, ks_val, vs_val, gate_val;
+  OrtValue sink_val, ks_val, vs_val, gate_val, qcs_val, rcs_val, pos_val;
   if (tc.has_head_sink) {
     sink_val = tc.sink_per_token ? make_gpu(sink_host, {tc.token_count, kNumHeads})
                                  : make_gpu(sink_host, {kNumHeads});
@@ -3751,6 +3812,16 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
     gate_val = make_gpu(gate_host, {tc.token_count, kQDim});
     ASSERT_STATUS_OK(binding->BindInput("output_gate", gate_val));
   }
+  if (tc.has_clip_scales) {
+    qcs_val = make_gpu(q_clip_scale_host, {kNumHeads, kHeadDim});
+    rcs_val = make_gpu(r_clip_scale_host, {kNumHeads, kDRel});
+    ASSERT_STATUS_OK(binding->BindInput("q_clip_scale", qcs_val));
+    ASSERT_STATUS_OK(binding->BindInput("r_clip_scale", rcs_val));
+  }
+  if (use_log_scale) {
+    pos_val = make_gpu(position_ids_host, {tc.token_count});
+    ASSERT_STATUS_OK(binding->BindInput("position_ids", pos_val));
+  }
 
   ASSERT_STATUS_OK(binding->BindOutput("output", out_val));
   ASSERT_STATUS_OK(binding->BindOutput("key_cache_out", kc_val));
@@ -3764,16 +3835,28 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
     ORT_THROW_IF_ERROR(ep_ptr->GetDataTransfer()->CopyTensor(out_val.Get<Tensor>(), cpu_out));
   }
 
-  // Simulate new-token KV cache append on CPU and compute exact FP32 relative-attention reference.
+  // Simulate the new-token KV cache append on CPU in the documented order: K is L2-clipped with qk_clip and V is
+  // RMS-normalized with v_rms_norm_epsilon before the cache write (then quantized for an INT8 cache).
   for (int qi = 0; qi < tc.token_count; ++qi) {
     const int kv_pos = tc.past_seqlen + qi;
     const int blk = block_table[kv_pos / tc.block_size];
     const int slot = kv_pos % tc.block_size;
     for (int hk = 0; hk < kKvHeads; ++hk) {
+      float k_row[kHeadDim];
+      float v_row[kHeadDim];
+      double v_sum_sq = 0.0;
+      for (int d = 0; d < kHeadDim; ++d) {
+        k_row[d] = k_host[static_cast<size_t>(qi) * kKvDim + hk * kHeadDim + d].ToFloat();
+        v_row[d] = v_host[static_cast<size_t>(qi) * kKvDim + hk * kHeadDim + d].ToFloat();
+        v_sum_sq += static_cast<double>(v_row[d]) * static_cast<double>(v_row[d]);
+      }
+      const float k_fac = RelClipFactor(k_row, kHeadDim, tc.qk_clip);
+      const float v_rstd =
+          tc.v_rms_norm ? 1.0f / std::sqrt(static_cast<float>(v_sum_sq / kHeadDim) + tc.v_rms_norm_epsilon) : 1.0f;
       for (int d = 0; d < kHeadDim; ++d) {
         const size_t c_idx = static_cast<size_t>(CacheIndex(blk, slot, hk, d, tc.block_size, kKvHeads, kHeadDim));
-        const float kf = k_host[static_cast<size_t>(qi) * kKvDim + hk * kHeadDim + d].ToFloat();
-        const float vf = v_host[static_cast<size_t>(qi) * kKvDim + hk * kHeadDim + d].ToFloat();
+        const float kf = RoundToBf16(k_row[d] * k_fac);
+        const float vf = RoundToBf16(v_row[d] * v_rstd);
         if (tc.int8_cache) {
           kc_i8[c_idx] = static_cast<int8_t>(std::clamp<int>(
               static_cast<int>(std::nearbyint(kf / k_scale[hk * kHeadDim + d])), -128, 127));
@@ -3790,10 +3873,35 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
   double max_abs_diff = 0.0;
   for (int qi = 0; qi < tc.token_count; ++qi) {
     const int q_pos = tc.past_seqlen + qi;
+    float tau = 1.0f;
+    if (use_log_scale) {
+      const float pos_f = static_cast<float>(position_ids_host[qi]) + 1.0f;
+      tau = 1.0f + tc.log_scale_alpha * std::log(std::max(1.0f, pos_f / tc.log_scale_floor));
+    }
     for (int h = 0; h < kNumHeads; ++h) {
       const int hk = h / 3;
       const BFloat16* q_ptr = q_host.data() + (static_cast<size_t>(qi) * kNumHeads + h) * kHeadDim;
       const BFloat16* rq_ptr = rq_host.data() + (static_cast<size_t>(qi) * kNumHeads + h) * kDRel;
+
+      // Q and rel_query: learned per-channel scale, L2 clip, then the log temperature.
+      float q_prep[kHeadDim];
+      for (int d = 0; d < kHeadDim; ++d) {
+        q_prep[d] = q_ptr[d].ToFloat() * (tc.has_clip_scales ? q_clip_scale_host[h * kHeadDim + d] : 1.0f);
+      }
+      const float q_fac = RelClipFactor(q_prep, kHeadDim, tc.qk_clip);
+      for (int d = 0; d < kHeadDim; ++d) {
+        q_prep[d] = RoundToBf16(q_prep[d] * q_fac);
+        if (use_log_scale) q_prep[d] = RoundToBf16(q_prep[d] * tau);
+      }
+      float r_prep[kDRel];
+      for (int r = 0; r < kDRel; ++r) {
+        r_prep[r] = rq_ptr[r].ToFloat() * (tc.has_clip_scales ? r_clip_scale_host[h * kDRel + r] : 1.0f);
+      }
+      const float r_fac = RelClipFactor(r_prep, kDRel, tc.rel_clip);
+      for (int r = 0; r < kDRel; ++r) {
+        r_prep[r] = RoundToBf16(r_prep[r] * r_fac);
+        if (use_log_scale) r_prep[r] = RoundToBf16(r_prep[r] * tau);
+      }
 
       std::vector<float> logits;
       std::vector<int> vis_positions;
@@ -3812,12 +3920,12 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
           const float kv_f = tc.int8_cache
                                  ? BFloat16(static_cast<float>(kc_i8[c_idx]) * k_scale[hk * kHeadDim + d]).ToFloat()
                                  : kc_bf16[c_idx].ToFloat();
-          qk += static_cast<double>(q_ptr[d].ToFloat()) * static_cast<double>(kv_f);
+          qk += static_cast<double>(q_prep[d]) * static_cast<double>(kv_f);
         }
         double rb = 0.0;
         if (dist < kRelExtent) {
           for (int r = 0; r < kDRel; ++r) {
-            rb += static_cast<double>(rq_ptr[r].ToFloat()) *
+            rb += static_cast<double>(r_prep[r]) *
                   static_cast<double>(rb_host[static_cast<size_t>(r) * kRelExtent + dist]);
           }
         }
@@ -3868,9 +3976,232 @@ void RunRelPagedAttentionReferenceCase(const RelPagedAttentionTestCase& tc) {
     }
   }
   EXPECT_LT(max_abs_diff, 2.5e-2);
+
+  if (tc.verify_cache) {
+    // The cache must hold the preprocessed K/V for the new tokens, not just yield a matching output.
+    const TensorShape cache_shape({num_blocks, tc.block_size, kKvHeads, kHeadDim});
+    std::vector<BFloat16> kc_got_bf16, vc_got_bf16;
+    std::vector<int8_t> kc_got_i8, vc_got_i8;
+    auto read_cache = [&](const OrtValue& val, auto& host) {
+      using Elem = typename std::decay_t<decltype(host)>::value_type;
+      host.resize(cache_elems);
+      Tensor cpu_t(DataTypeImpl::GetType<Elem>(), cache_shape, host.data(), cpu_alloc->Info());
+      ORT_THROW_IF_ERROR(ep_ptr->GetDataTransfer()->CopyTensor(val.Get<Tensor>(), cpu_t));
+    };
+    if (tc.int8_cache) {
+      read_cache(kc_val, kc_got_i8);
+      read_cache(vc_val, vc_got_i8);
+    } else {
+      read_cache(kc_val, kc_got_bf16);
+      read_cache(vc_val, vc_got_bf16);
+    }
+    for (int qi = 0; qi < tc.token_count; ++qi) {
+      const int kv_pos = tc.past_seqlen + qi;
+      const int blk = block_table[kv_pos / tc.block_size];
+      const int slot = kv_pos % tc.block_size;
+      for (int hk = 0; hk < kKvHeads; ++hk) {
+        for (int d = 0; d < kHeadDim; ++d) {
+          const size_t c_idx = static_cast<size_t>(CacheIndex(blk, slot, hk, d, tc.block_size, kKvHeads, kHeadDim));
+          if (tc.int8_cache) {
+            // Allow one quantization step for rounding differences in the clip and RMS factors.
+            ASSERT_LE(std::abs(static_cast<int>(kc_got_i8[c_idx]) - static_cast<int>(kc_i8[c_idx])), 1)
+                << "K tok=" << qi << " kv_head=" << hk << " d=" << d;
+            ASSERT_LE(std::abs(static_cast<int>(vc_got_i8[c_idx]) - static_cast<int>(vc_i8[c_idx])), 1)
+                << "V tok=" << qi << " kv_head=" << hk << " d=" << d;
+          } else {
+            // Allow about two BF16 ulps for rounding differences in the clip and RMS factors.
+            const float k_exp = kc_bf16[c_idx].ToFloat();
+            const float v_exp = vc_bf16[c_idx].ToFloat();
+            ASSERT_NEAR(kc_got_bf16[c_idx].ToFloat(), k_exp, std::abs(k_exp) / 64.0f + 1e-6f)
+                << "K tok=" << qi << " kv_head=" << hk << " d=" << d;
+            ASSERT_NEAR(vc_got_bf16[c_idx].ToFloat(), v_exp, std::abs(v_exp) / 64.0f + 1e-6f)
+                << "V tok=" << qi << " kv_head=" << hk << " d=" << d;
+          }
+        }
+      }
+    }
+  }
+}
+
+// Builds a relative-position PagedAttention node with the shapes of Inkling-2-Mini, then applies `customize`
+// so a test can make one attribute or input invalid, and expects the CUDA session to fail with `expected_error`.
+struct RelValidationCase {
+  int64_t num_heads = 24;
+  int64_t kv_num_heads = 8;
+  int64_t head_size = 128;
+  int64_t d_rel = 16;
+  std::vector<int64_t> rel_pos_table_shape = {16, 1024};
+  std::vector<int64_t> q_clip_scale_shape;  // Empty means the input is omitted.
+  std::vector<int64_t> r_clip_scale_shape;  // Empty means the input is omitted.
+  float qk_clip = 0.0f;
+  float rel_clip = 0.0f;
+  float v_rms_norm_epsilon = 1e-6f;
+  float log_scale_alpha = 0.0f;
+  float log_scale_floor = 0.0f;
+};
+
+void RunRelPagedAttentionExpectFailure(const RelValidationCase& c, const std::string& expected_error) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (cuda_ep == nullptr) {
+    GTEST_SKIP() << "CUDA execution provider is not available.";
+  }
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Relative PagedAttention BF16 requires SM80+.";
+  }
+
+  constexpr int64_t kTokens = 1;
+  constexpr int64_t kBlockSize = 16;
+  const int64_t q_dim = c.num_heads * c.head_size;
+  const int64_t kv_dim = c.kv_num_heads * c.head_size;
+  const auto bf16_zeros = [](int64_t n) { return std::vector<BFloat16>(static_cast<size_t>(n), BFloat16(0.0f)); };
+  const auto f32_ones = [](const std::vector<int64_t>& shape) {
+    return std::vector<float>(static_cast<size_t>(TensorShape(shape).Size()), 1.0f);
+  };
+
+  OpTester test("PagedAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", c.num_heads);
+  test.AddAttribute<int64_t>("kv_num_heads", c.kv_num_heads);
+  test.AddAttribute<float>("qk_clip", c.qk_clip);
+  test.AddAttribute<float>("rel_clip", c.rel_clip);
+  test.AddAttribute<int64_t>("v_rms_norm", 1);
+  test.AddAttribute<float>("v_rms_norm_epsilon", c.v_rms_norm_epsilon);
+  test.AddAttribute<float>("log_scale_alpha", c.log_scale_alpha);
+  test.AddAttribute<float>("log_scale_floor", c.log_scale_floor);
+  test.AddInput<BFloat16>("query", {kTokens, q_dim}, bf16_zeros(kTokens * q_dim));
+  test.AddInput<BFloat16>("key", {kTokens, kv_dim}, bf16_zeros(kTokens * kv_dim));
+  test.AddInput<BFloat16>("value", {kTokens, kv_dim}, bf16_zeros(kTokens * kv_dim));
+  test.AddInput<BFloat16>("key_cache", {1, kBlockSize, c.kv_num_heads, c.head_size}, bf16_zeros(kBlockSize * kv_dim));
+  test.AddInput<BFloat16>("value_cache", {1, kBlockSize, c.kv_num_heads, c.head_size},
+                          bf16_zeros(kBlockSize * kv_dim));
+  test.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, static_cast<int32_t>(kTokens)});
+  test.AddInput<int32_t>("past_seqlens", {1}, {0});
+  test.AddInput<int32_t>("block_table", {1, 1}, {0});
+  test.AddOptionalInputEdge<BFloat16>();  // cos_cache
+  test.AddOptionalInputEdge<BFloat16>();  // sin_cache
+  test.AddOptionalInputEdge<int32_t>();   // slot_mapping
+  test.AddOptionalInputEdge<BFloat16>();  // head_sink
+  test.AddOptionalInputEdge<BFloat16>();  // q_norm_weight
+  test.AddOptionalInputEdge<BFloat16>();  // k_norm_weight
+  test.AddOptionalInputEdge<float>();     // k_scale
+  test.AddOptionalInputEdge<float>();     // v_scale
+  test.AddOptionalInputEdge<int32_t>();   // attention_metadata
+  test.AddInput<BFloat16>("rel_query", {kTokens, c.num_heads * c.d_rel}, bf16_zeros(kTokens * c.num_heads * c.d_rel));
+  test.AddInput<float>("rel_pos_table", c.rel_pos_table_shape, f32_ones(c.rel_pos_table_shape));
+  if (!c.q_clip_scale_shape.empty() || !c.r_clip_scale_shape.empty()) {
+    test.AddOptionalInputEdge<BFloat16>();  // output_gate
+    if (c.q_clip_scale_shape.empty()) {
+      test.AddOptionalInputEdge<float>();
+    } else {
+      test.AddInput<float>("q_clip_scale", c.q_clip_scale_shape, f32_ones(c.q_clip_scale_shape));
+    }
+    if (!c.r_clip_scale_shape.empty()) {
+      test.AddInput<float>("r_clip_scale", c.r_clip_scale_shape, f32_ones(c.r_clip_scale_shape));
+    }
+  }
+  test.AddOutput<BFloat16>("output", {kTokens, q_dim}, bf16_zeros(kTokens * q_dim));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(OpTester::ExpectResult::kExpectFailure, expected_error, {}, nullptr, &execution_providers);
 }
 
 }  // namespace
+
+TEST(PagedAttention, CudaRelAttention_PreprocessingMatchesReferenceAndCacheState) {
+  for (bool int8_cache : {false, true}) {
+    // Decode, speculative verification, and prefill kernels all consume the same preprocessed Q/R and K/V.
+    for (int q_len : {1, 8, 65}) {
+      SCOPED_TRACE(testing::Message() << "int8=" << int8_cache << " q_len=" << q_len);
+      RelPagedAttentionTestCase tc{};
+      tc.token_count = q_len;
+      tc.past_seqlen = 37;
+      tc.block_size = 32;
+      tc.int8_cache = int8_cache;
+      tc.has_head_sink = true;
+      tc.has_output_gate = true;
+      tc.qk_clip = 2.0f;  // Below the typical Q/K head norm, so clipping is active.
+      tc.rel_clip = 0.5f;
+      tc.has_clip_scales = true;
+      tc.v_rms_norm = true;
+      // Far from the default qk_norm_epsilon (1e-6), so V RMSNorm must use v_rms_norm_epsilon to match.
+      tc.v_rms_norm_epsilon = 0.05f;
+      tc.log_scale_alpha = 0.5f;
+      tc.log_scale_floor = 64.0f;
+      // Positions differ from KV positions: the temperature reads position_ids, relative distances do not.
+      tc.position_offset = 1000;
+      tc.verify_cache = true;
+      RunRelPagedAttentionReferenceCase(tc);
+    }
+  }
+}
+
+TEST(PagedAttention, CudaRelAttention_RejectsInvalidScalarAttributes) {
+  {
+    RelValidationCase c{};
+    c.qk_clip = -1.0f;
+    RunRelPagedAttentionExpectFailure(c, "'qk_clip' must be finite and non-negative");
+  }
+  {
+    RelValidationCase c{};
+    c.rel_clip = std::numeric_limits<float>::quiet_NaN();
+    RunRelPagedAttentionExpectFailure(c, "'rel_clip' must be finite and non-negative");
+  }
+  {
+    RelValidationCase c{};
+    c.v_rms_norm_epsilon = 0.0f;
+    RunRelPagedAttentionExpectFailure(c, "'v_rms_norm_epsilon' must be finite and positive");
+  }
+  {
+    RelValidationCase c{};
+    c.log_scale_alpha = -0.1f;
+    RunRelPagedAttentionExpectFailure(c, "'log_scale_alpha' must be finite and non-negative");
+  }
+  {
+    RelValidationCase c{};
+    c.log_scale_alpha = 0.1f;
+    c.log_scale_floor = 0.0f;
+    RunRelPagedAttentionExpectFailure(c, "'log_scale_floor' must be finite and non-negative, and positive");
+  }
+}
+
+TEST(PagedAttention, CudaRelAttention_ValidatesShapesAndReportsUnsupportedDims) {
+  {
+    // Same element count as (num_heads, head_size), but not the documented shape.
+    RelValidationCase c{};
+    c.q_clip_scale_shape = {24 * 128};
+    RunRelPagedAttentionExpectFailure(c, "'q_clip_scale' must have shape (num_heads, head_size)");
+  }
+  {
+    RelValidationCase c{};
+    c.r_clip_scale_shape = {16, 24};
+    RunRelPagedAttentionExpectFailure(c, "'r_clip_scale' must have shape (num_heads, d_rel)");
+  }
+  {
+    // d_rel comes from rel_query, so the table rows must agree with it.
+    RelValidationCase c{};
+    c.rel_pos_table_shape = {8, 1024};
+    RunRelPagedAttentionExpectFailure(c, "'rel_pos_table' must have shape (d_rel, rel_extent) with d_rel = 16");
+  }
+  {
+    // Well-formed inputs outside the specialized CUDA kernel's dimensions.
+    RelValidationCase c{};
+    c.d_rel = 8;
+    c.rel_pos_table_shape = {8, 1024};
+    RunRelPagedAttentionExpectFailure(c, "supports only num_heads=24, kv_num_heads=8, head_size=128, d_rel=16");
+  }
+  {
+    RelValidationCase c{};
+    c.rel_pos_table_shape = {16, 512};
+    RunRelPagedAttentionExpectFailure(c, "d_rel=16 and rel_extent=512");
+  }
+  {
+    RelValidationCase c{};
+    c.num_heads = 16;
+    c.kv_num_heads = 4;
+    c.head_size = 64;
+    RunRelPagedAttentionExpectFailure(c, "got num_heads=16, kv_num_heads=4, head_size=64");
+  }
+}
 
 TEST(PagedAttention, CudaRelAttention_QueryDispatchBoundaries_Bf16AndInt8_CpAsyncAndFallback) {
   for (bool int8_cache : {false, true}) {
