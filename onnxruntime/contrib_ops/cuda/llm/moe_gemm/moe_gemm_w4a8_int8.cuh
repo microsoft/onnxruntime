@@ -346,8 +346,8 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int g = lane >> 2;  // 0..7
-  const int t = lane & 3;   // 0..3
+  const int g = lane >> 2;   // 0..7
+  const int t = lane & 3;    // 0..3
   const int wm = warp >> 2;  // 0..1 (each owns 32 rows = 2 x 16)
   const int wn = warp & 3;   // 0..3 (each owns 32 cols = 4 x 8)
 
@@ -368,15 +368,15 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
   const int num_groups = K >> 5;
 
   // Thread mapping for A_i8 cp.async: 256 threads -> 64 rows x 4 chunks of 16B.
-  const int a_row = tid >> 2;      // 0..63
-  const int a_c16 = tid & 3;       // 0..3 (16B chunk along K=64)
+  const int a_row = tid >> 2;  // 0..63
+  const int a_c16 = tid & 3;   // 0..3 (16B chunk along K=64)
   const int a_c16_phys = a_c16 ^ (a_row & 3);
   const bool a_valid = a_row < row_count;
   const int8_t* a_gmem_base = A_i8 + static_cast<int64_t>(row0 + (a_valid ? a_row : 0)) * K + a_c16 * 16;
 
   // Thread mapping for W_u4 cp.async: 256 threads -> 32 interleaved rows x 8 chunks of 16B (= 4 cols x 2 halves).
-  const int w_irow = tid >> 3;         // 0..31 (interleaved 4-col row inside BN=128)
-  const int w_sub = tid & 7;           // 0..7 (col_in_row = w_sub >> 1, half_k = w_sub & 1)
+  const int w_irow = tid >> 3;  // 0..31 (interleaved 4-col row inside BN=128)
+  const int w_sub = tid & 7;    // 0..7 (col_in_row = w_sub >> 1, half_k = w_sub & 1)
   const int w_col_local = (w_irow << 2) + (w_sub >> 1);
   const int w_hk = w_sub & 1;
   const int w_hk_phys = w_hk ^ (w_irow & 1);
@@ -602,9 +602,9 @@ inline void LaunchW4A8PrefillPipeline(
     const int64_t* expert_first_token_offset,
     const uint8_t* fc1_weights, const __nv_bfloat16* fc1_scales, const __nv_bfloat16* fc1_bias,
     const uint8_t* fc2_weights, const __nv_bfloat16* fc2_scales,
-    void* permuted_data_ws,   // >= expanded_num_rows * hidden_size * 2 bytes
-    void* fc1_result_ws,      // >= expanded_num_rows * inter_size * 2 bytes
-    void* glu_inter_ws,       // unused (aliases fc2_out in CutlassMoeFCRunner)
+    void* permuted_data_ws,  // >= expanded_num_rows * hidden_size * 2 bytes
+    void* fc1_result_ws,     // >= expanded_num_rows * inter_size * 2 bytes
+    void* glu_inter_ws,      // unused (aliases fc2_out in CutlassMoeFCRunner)
     __nv_bfloat16* fc2_out,
     int64_t num_rows, int64_t expanded_num_rows,
     int hidden_size, int inter_size, int num_experts,
