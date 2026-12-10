@@ -22,12 +22,12 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "b4711839eb9a87da7c3436d9b212e0492359fbbd",
+          "commitHash": "b6a4228f970e6900a4caaf54e8ba95bf0d22f939",
           "repositoryUrl": "https://github.com/microsoft/DirectXShaderCompiler.git",
-          "tag": "v1.8.2502"
+          "tag": "v1.10.2611"
         }
       },
-      "comments": "runtime; redistributed by Windows WebGPU plugin packages as dxcompiler.dll. Release zip: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip; SHA256: 70B1913A1BFCE4A3E1A5311D16246F4ECDF3A3E613ABEC8AA529E57668426F85.",
+      "comments": "runtime; redistributed by Windows WebGPU plugin packages as dxcompiler.dll. Release zip: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip; SHA256: C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113.",
       "detectedComponentLocations": [
         "{SourceFileRoot}/tools/ci_build/github/azure-pipelines/stages/plugin-win-webgpu-stage.yml",
         "{SourceFileRoot}/plugin-ep-webgpu/csharp/pack_nuget.py",
