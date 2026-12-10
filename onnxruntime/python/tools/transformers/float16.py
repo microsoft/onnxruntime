@@ -149,6 +149,36 @@ DEFAULT_OP_BLOCK_LIST = [
 ALWAYS_FLOAT_INPUTS = {"Resize": [2], "GroupNorm": [1, 2], "SkipGroupNorm": [1, 2]}
 
 
+def _omit_empty_resize_scales(graph: GraphProto):
+    """Leave out an empty constant `scales` of Resize when `sizes` is given (Resize-13+, where both are optional).
+
+    An empty `scales` only means "not given" while it is a constant. The Cast that keeps `scales` in float32 hides
+    that it is empty, and the converted model then fails to load ("Either `sizes` or `scales` must be provided, but
+    not both of them"). An empty input name is how the ONNX spec leaves an optional input out.
+    """
+    empty = {t.name for t in graph.initializer if 0 in t.dims}
+    for node in graph.node:
+        if node.op_type == "Constant" and node.domain in ("", "ai.onnx"):
+            for attr in node.attribute:
+                if attr.name == "value" and attr.type == AttributeProto.TENSOR and 0 in attr.t.dims:
+                    empty.add(node.output[0])
+    for node in graph.node:
+        if (
+            node.op_type == "Resize"
+            and node.domain in ("", "ai.onnx")
+            and len(node.input) >= 4
+            and node.input[3]
+            and node.input[2] in empty
+        ):
+            node.input[2] = ""
+        for attr in node.attribute:
+            if attr.type == AttributeProto.GRAPH:
+                _omit_empty_resize_scales(attr.g)
+            elif attr.type == AttributeProto.GRAPHS:
+                for subgraph in attr.graphs:
+                    _omit_empty_resize_scales(subgraph)
+
+
 class InitializerTracker:
     """Class for keeping track of initializer."""
 
@@ -248,6 +278,8 @@ def convert_float_to_float16(
     always_float_inputs = dict(ALWAYS_FLOAT_INPUTS)
     if onnx_opset <= 10:
         always_float_inputs["Resize"] = [1]
+    elif onnx_opset >= 13:
+        _omit_empty_resize_scales(model.graph)
 
     logger.debug(
         f"fp16 parameters: min_positive_val={min_positive_val} max_finite_val={max_finite_val} keep_io_types={keep_io_types} disable_shape_infer={disable_shape_infer} op_block_list={op_block_list} node_block_list={node_block_list} force_fp16_initializers={force_fp16_initializers}"
