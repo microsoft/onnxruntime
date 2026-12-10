@@ -158,6 +158,7 @@ def _omit_empty_resize_scales(graph: GraphProto, outer_empty: frozenset[str] = f
     the empty constants of its enclosing graphs (`outer_empty`), unless it defines the same name itself.
     """
     local = {i.name for i in graph.input} | {t.name for t in graph.initializer}
+    local.update(t.values.name for t in graph.sparse_initializer)
     local.update(o for n in graph.node for o in n.output)
     empty = set(outer_empty - local)
     empty.update(t.name for t in graph.initializer if 0 in t.dims)
