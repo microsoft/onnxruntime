@@ -8,7 +8,11 @@
 // (block_table + block_size layout) instead of a dense present_key /
 // present_value tensor. Everything outside loadk() / loadv() — Q load, tiled
 // QK^T, online softmax, PV accumulation, causal masking, and output write —
-// is a direct port of the dense shader's shm_path.
+// follows the dense shader's shm_path, except that:
+//   * Scores, softmax state and output sums are f32, because f16 rounding adds
+//     up over the key tiles.
+//   * threads_per_row lanes share each Q row, so that a lane's slice of the
+//     f32 output row fits in registers.
 //
 // Simplifications vs. the dense template (v1):
 //   * TurboQuant is not supported (the paged cache is never TQ-packed).
@@ -16,8 +20,6 @@
 //     the fused paged prefill path off when either is present).
 //   * Q is always BSNH (dispatch requires Q_K_V_BSNH).
 //   * seqlens_k and seqlens_q are always present (per-batch KV/Q lengths).
-//   * The softmax state (running max, denominator, probabilities and rescale
-//     ratio) is f32. In f16 its rounding adds up over the key tiles.
 //   * This shader implements only the shared-memory algorithm. It uses no
 //     subgroup intrinsics, so it runs correctly on every WebGPU adapter
 //     (subgroup adapters are welcome to take it too rather than falling
@@ -35,27 +37,26 @@
 // Tests: EndToEnd_Prefill_FusedPrefill_BlockBoundaryCrossing exercises the
 // transition between two non-contiguous logical pages.
 
-#param is_fp16
 #param is_unidirectional
 #param qkv_head_size
 #param qkv_num_heads
 #param max_k_step_param
 #param q_varlen
+#param threads_per_row_param
 
 #use .getByIndices .getByOffset .setByOffset
 
 const head_size : u32 = qkv_head_size;
 const num_heads : u32 = qkv_num_heads;
 
-#if is_fp16
-const min_value = q_element_t(-65504.0);
-#else
-const min_value = q_element_t(-3.4028234663852886e+38f);
-#endif
+const min_value = -3.4028234663852886e+38f;
 
 const max_k_step : u32 = max_k_step_param;
 const vec_factor : u32 = 4u;
 const head_size_vec : u32 = head_size / vec_factor;
+const threads_per_row : u32 = threads_per_row_param;
+const rows_per_workgroup : u32 = workgroup_size_x / threads_per_row;
+const slice_vec : u32 = head_size_vec / threads_per_row;
 
 // K and V tiles in shared memory. Budget = 2 * head_size * max_k_step *
 // element_size B (two tiles, k and v). Sized for the 16 KiB shm budget
@@ -66,12 +67,17 @@ const head_size_vec : u32 = head_size / vec_factor;
 var<workgroup> k_tile : array<array<q_value_t, head_size_vec>, max_k_step>;
 var<workgroup> v_tile : array<array<q_value_t, head_size_vec>, max_k_step>;
 
+#if threads_per_row_param > 1
+// Each lane's share of its row's QK scores.
+var<workgroup> slice_scores : array<array<f32, max_k_step>, workgroup_size_x>;
+#endif
+
 // Private per-lane state.
-var<private> q_tile : array<q_value_t, head_size_vec>;
-var<private> o_tile : array<q_value_t, head_size_vec>;
+var<private> q_tile : array<q_value_t, slice_vec>;
+var<private> o_tile : array<vec4<f32>, slice_vec>;
 var<private> qk_scores : array<f32, max_k_step>;
 
-fn loadq(batch_idx : u32, q_idx_global : u32, head_idx : u32, alpha : q_element_t) {
+fn loadq(batch_idx : u32, q_idx_global : u32, head_idx : u32, slice_start : u32, alpha : q_element_t) {
 #if q_varlen
   // Varlen Q: raw packed layout [token_count, num_heads, head_size].
   // Q row index = cumulative_seqlens_q[batch_idx] + q_idx_global.
@@ -85,8 +91,8 @@ fn loadq(batch_idx : u32, q_idx_global : u32, head_idx : u32, alpha : q_element_
                q_idx_global * head_size_vec * num_heads +
                head_idx * head_size_vec;
 #endif
-  for (var idx : u32 = 0; idx < head_size_vec; idx++) {
-    q_tile[idx] = q.getByOffset(idx + offset) * alpha;
+  for (var idx : u32 = 0; idx < slice_vec; idx++) {
+    q_tile[idx] = q.getByOffset(offset + slice_start + idx) * alpha;
   }
 }
 
@@ -125,7 +131,7 @@ fn loadv(v_start : u32, batch_idx : u32, head_idx : u32, local_idx : u32, total_
   }
 }
 
-fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32) {
+fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, slice_start : u32) {
 #if q_varlen
   // Varlen output: raw packed layout [token_count, num_heads, head_size].
   let q_row = u32(cumulative_seqlens_q[batch_idx]) + o_idx_global;
@@ -135,8 +141,8 @@ fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32) {
   let offset = batch_idx * uniforms.new_sequence_length * num_heads * head_size_vec +
                o_idx_global * num_heads * head_size_vec + head_idx * head_size_vec;
 #endif
-  for (var idx : u32 = 0; idx < head_size_vec; idx++) {
-    output.setByOffset(offset + idx, o_tile[idx]);
+  for (var idx : u32 = 0; idx < slice_vec; idx++) {
+    output.setByOffset(offset + slice_start + idx, q_value_t(o_tile[idx]));
   }
 }
 
@@ -149,8 +155,10 @@ $MAIN {
     return;
   }
 
-  // Load Q for this lane's row.
-  let q_idx_global = (workgroup_idx % uniforms.num_seq_tile) * workgroup_size_x + local_idx;
+  // Load this lane's slice of its Q row.
+  let row = local_idx / threads_per_row;
+  let slice_start = (local_idx % threads_per_row) * slice_vec;
+  let q_idx_global = (workgroup_idx % uniforms.num_seq_tile) * rows_per_workgroup + row;
 #if q_varlen
   // Varlen mode: q_idx_global is dispatch-clamped to max_seqlen_q, but the
   // real per-batch Q length may be shorter. Gate on seqlens_q[batch_idx] to
@@ -160,11 +168,11 @@ $MAIN {
   let valid_q = q_idx_global < uniforms.new_sequence_length;
 #endif
   if (valid_q) {
-    loadq(batch_idx, q_idx_global, head_idx, q_element_t(uniforms.alpha));
+    loadq(batch_idx, q_idx_global, head_idx, slice_start, q_element_t(uniforms.alpha));
   }
 
-  var previous_max : f32 = f32(min_value);
-  var previous_denom : f32 = 0;
+  var previous_max = min_value;
+  var previous_denom = 0.0f;
   // Per-batch total KV length (past + new).
   let total_sequence_length = u32(seqlens_k[batch_idx]) + 1u;
 
@@ -174,7 +182,7 @@ $MAIN {
   let q_len_b = u32(seqlens_q[batch_idx]);
   let past_sequence_length = total_sequence_length - q_len_b;
   let max_causal_len_for_workgroup = past_sequence_length +
-                                     (workgroup_idx % uniforms.num_seq_tile + 1) * workgroup_size_x;
+                                     (workgroup_idx % uniforms.num_seq_tile + 1) * rows_per_workgroup;
   let loop_bound = min(total_sequence_length, max_causal_len_for_workgroup);
   let seq_causal_length = past_sequence_length + q_idx_global + 1;
 #else
@@ -188,21 +196,38 @@ $MAIN {
     loadv(k_start, batch_idx, head_idx, local_idx, total_sequence_length);
     workgroupBarrier();
 
+#if threads_per_row_param > 1
     for (var k = 0u; k < max_k_step; k++) {
-      var score = q_element_t(0);
-      for (var i = 0u; i < head_size_vec; i++) {
-        score += dot(q_tile[i], k_tile[k][i]);
+      var score = 0.0f;
+      for (var i = 0u; i < slice_vec; i++) {
+        score += dot(vec4<f32>(q_tile[i]), vec4<f32>(k_tile[k][slice_start + i]));
       }
-      qk_scores[k] = select(f32(min_value), f32(score), k_start + k < seq_causal_length);
+      slice_scores[local_idx][k] = score;
+    }
+    workgroupBarrier();
+#endif
+
+    for (var k = 0u; k < max_k_step; k++) {
+      var score = 0.0f;
+#if threads_per_row_param > 1
+      for (var t = 0u; t < threads_per_row; t++) {
+        score += slice_scores[row * threads_per_row + t][k];
+      }
+#else
+      for (var i = 0u; i < slice_vec; i++) {
+        score += dot(vec4<f32>(q_tile[i]), vec4<f32>(k_tile[k][i]));
+      }
+#endif
+      qk_scores[k] = select(min_value, score, k_start + k < seq_causal_length);
     }
 
-    var local_max = f32(min_value);
+    var local_max = min_value;
     for (var k = 0u; k < max_k_step; k++) {
       local_max = max(local_max, qk_scores[k]);
     }
     let new_max = max(previous_max, local_max);
 
-    var sum = f32(0);
+    var sum = 0.0f;
     for (var k = 0u; k < max_k_step; k++) {
       let exp_val = exp(qk_scores[k] - new_max);
       qk_scores[k] = exp_val;
@@ -211,25 +236,25 @@ $MAIN {
 
     let dleft = previous_denom * exp(previous_max - new_max);
     var d = dleft + sum;
-    d = select(d, f32(0.0000001), d == 0);
+    d = select(d, 0.0000001f, d == 0);
 
     for (var k = 0u; k < max_k_step; k++) {
       qk_scores[k] = qk_scores[k] / d;
     }
     previous_max = new_max;
     previous_denom = d;
-    let o_ratio = q_element_t(dleft / d);
+    let o_ratio = dleft / d;
 
-    for (var i : u32 = 0; i < head_size_vec; i++) {
-      var acc = q_value_t(0);
+    for (var i : u32 = 0; i < slice_vec; i++) {
+      var acc = vec4<f32>(0);
       for (var k = 0u; k < max_k_step; k++) {
-        acc += v_tile[k][i] * q_element_t(qk_scores[k]);
+        acc += vec4<f32>(v_tile[k][slice_start + i]) * qk_scores[k];
       }
       o_tile[i] = o_tile[i] * o_ratio + acc;
     }
   }
 
   if (valid_q) {
-    writeo(batch_idx, q_idx_global, head_idx);
+    writeo(batch_idx, q_idx_global, head_idx, slice_start);
   }
 }  // MAIN

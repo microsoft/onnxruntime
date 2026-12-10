@@ -482,12 +482,12 @@ Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shade
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
 
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_prefill.wgsl.template",
-                             WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
                              WGSL_TEMPLATE_PARAMETER(max_k_step_param, max_k_step_),
                              WGSL_TEMPLATE_PARAMETER(q_varlen, q_varlen_),
                              WGSL_TEMPLATE_PARAMETER(qkv_head_size, qkv_head_size_),
                              WGSL_TEMPLATE_PARAMETER(qkv_num_heads, qkv_num_heads_),
+                             WGSL_TEMPLATE_PARAMETER(threads_per_row_param, threads_per_row_),
                              WGSL_TEMPLATE_VARIABLE(block_table, block_table),
                              WGSL_TEMPLATE_VARIABLE(key_cache, key_cache),
                              WGSL_TEMPLATE_VARIABLE(output, output),
@@ -517,17 +517,28 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
   const bool is_apple = context.AdapterInfo().vendor == std::string_view{"apple"};
   const bool is_fp16 = q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   const bool q_varlen = cumulative_seqlens_q != nullptr;
+
+  // Sharing a row needs up to 16 KiB of workgroup storage for the scores, on top of the 16 KiB K/V tiles.
+  constexpr uint32_t kSharedRowStorageBytes = 32768;
+  const uint32_t head_size = static_cast<uint32_t>(parameters.head_size_);
+  uint32_t threads_per_row = head_size >= 256 ? 4u : (head_size >= 128 ? 2u : 1u);
+  if (head_size % (4 * threads_per_row) != 0 ||
+      context.DeviceLimits().maxComputeWorkgroupStorageSize < kSharedRowStorageBytes) {
+    threads_per_row = 1;
+  }
+
   FlashAttentionPagedPrefillProgram program{is_fp16,
                                             parameters.head_size_,
                                             parameters.num_heads_,
                                             parameters.is_unidirectional_,
-                                            q_varlen};
+                                            q_varlen,
+                                            threads_per_row};
 
   // Dispatch shape mirrors the dense FA shm_path: one workgroup per (batch, head,
-  // Q-tile) triple, where a Q-tile is workgroup_size_x contiguous Q rows.
-  // On Apple GPUs the dense FA uses a 128-lane workgroup to reduce barrier
-  // overhead; other vendors use 64.
-  const uint32_t prefill_tile_size = is_apple ? 128u : 64u;
+  // Q-tile) triple, where a Q-tile is prefill_tile_size contiguous Q rows.
+  // Apple GPUs and shared rows use a 128-lane workgroup, everything else uses 64.
+  const uint32_t workgroup_size = (is_apple || threads_per_row > 1) ? 128u : 64u;
+  const uint32_t prefill_tile_size = workgroup_size / threads_per_row;
   const uint32_t num_seq_tile =
       (static_cast<uint32_t>(parameters.sequence_length_) + prefill_tile_size - 1u) / prefill_tile_size;
   const float alpha =
@@ -548,10 +559,10 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
       .SetDispatchGroupSize(static_cast<uint32_t>(parameters.batch_size_) *
                             static_cast<uint32_t>(parameters.num_heads_) *
                             num_seq_tile)
-      .SetWorkgroupSize(prefill_tile_size)
+      .SetWorkgroupSize(workgroup_size)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                  parameters.kv_num_heads_, block_size, max_num_blocks_per_seq,
-                 program.max_k_step(), prefill_tile_size, is_fp16, q_varlen)
+                 program.max_k_step(), prefill_tile_size, is_fp16, q_varlen, threads_per_row)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<uint32_t>(parameters.batch_size_)},

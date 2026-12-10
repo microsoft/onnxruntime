@@ -179,8 +179,9 @@ split-reduce threshold):
   paged cache. No adapter gating — the split-reduce path already sizes its
   workgroup budget for every WebGPU adapter class.
 - **Fused paged prefill** (`max_seqlen_q >= 32`): dispatch
-  `FlashAttentionPagedPrefillProgram`. Straight port of the dense FA
-  prefill shader's shared-memory algorithm. The shader uses no subgroup
+  `FlashAttentionPagedPrefillProgram`. Port of the dense FA
+  prefill shader's shared-memory algorithm, with f32 accumulation and each Q
+  row shared by several lanes at larger head sizes. The shader uses no subgroup
   intrinsics, so it runs on every WebGPU adapter that satisfies the
   dtype / shm-budget / block-alignment gates — no adapter-class fallback.
   (A paged subgroup-shuffle variant could be added later if benchmarks on
