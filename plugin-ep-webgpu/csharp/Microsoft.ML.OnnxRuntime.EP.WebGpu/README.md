@@ -21,8 +21,7 @@ newer. For Windows 10 versions 1909, 2004, and 20H2, version 1909 requires build
 presence of `%SystemRoot%\System32\D3D12Core.dll` also confirms that the system has the Agility SDK loader update. For
 setup details and current driver guidance, see Microsoft's
 [DirectX 12 Agility SDK setup guide](https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/#setup)
-and the
-[Agility SDK 721 Preview announcement](https://devblogs.microsoft.com/directx/announcing-agilitysdk-721-preview-and-more-shader-model-6-10-features/).
+and [Agility SDK release information](https://devblogs.microsoft.com/directx/directx12agility/).
 
 ### Supported Platforms
 
