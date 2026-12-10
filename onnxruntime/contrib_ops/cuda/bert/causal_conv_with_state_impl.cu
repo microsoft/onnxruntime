@@ -37,7 +37,8 @@ __global__ void CausalConvProjectionTiledK4Kernel(
     const T* __restrict__ past, T* __restrict__ output, T* __restrict__ present,
     int channels, int length, int input_width, int channel_offset,
     CausalConvLayout state_layout, bool apply_silu,
-    T* __restrict__ state_update = nullptr, int state_update_capacity = 0) {
+    T* __restrict__ state_update = nullptr, int state_update_capacity = 0,
+    const int64_t* __restrict__ active_rows = nullptr) {
   const int b = blockIdx.y;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= channels) return;
@@ -78,9 +79,14 @@ __global__ void CausalConvProjectionTiledK4Kernel(
   }
 
   if (blockIdx.z != 0) return;
+  int eff_length = length;
+  if (active_rows != nullptr) {
+    const int64_t active = *active_rows;
+    if (active > 0 && active < length) eff_length = static_cast<int>(active);
+  }
 #pragma unroll
   for (int position = 0; position < 4; ++position) {
-    const int source = length - 4 + position;
+    const int source = eff_length - 4 + position;
     present[state_layout.Offset(b, position, c)] =
         source >= 0 ? input[(static_cast<int64_t>(b) * length + source) * input_width + channel_offset + c]
                     : (past == nullptr ? from_float<T>(0.0f) : past[state_layout.Offset(b, 4 + source, c)]);
@@ -93,7 +99,13 @@ __global__ void CausalConvProjectionKernel(
     T* output, T* present, int channels, int length,
     int kernel_size, int dilation, int input_width, int channel_offset,
     int state_length, CausalConvLayout state_layout, bool apply_silu,
-    T* state_update = nullptr, int state_update_capacity = 0) {
+    T* state_update = nullptr, int state_update_capacity = 0,
+    const int64_t* active_rows = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // The small-M MatMul after the decode convolution (alpha/beta gates) is launched with programmatic dependent launch
+  // and loads its constant weight before it waits for this kernel, so let it start now.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   if constexpr (S2) {
     kernel_size = state_length = 4;
     dilation = 1;
@@ -122,8 +134,13 @@ __global__ void CausalConvProjectionKernel(
     output[(static_cast<int64_t>(b) * length + position) * channels + c] = from_float<T>(sum);
   }
   if (position != 0) return;
+  int eff_length = length;
+  if (active_rows != nullptr) {
+    const int64_t active = *active_rows;
+    if (active > 0 && active < length) eff_length = static_cast<int>(active);
+  }
   for (int position = 0; position < state_length; ++position) {
-    const int source = length - state_length + position;
+    const int source = eff_length - state_length + position;
     present[state_layout.Offset(b, position, c)] =
         source >= 0 ? input[(static_cast<int64_t>(b) * length + source) * input_width + channel_offset + c]
                     : (past == nullptr ? from_float<T>(0.0f) : past[state_layout.Offset(b, state_length + source, c)]);
@@ -537,7 +554,8 @@ Status LaunchCausalConvProjectionKernel(
     T* output, T* present, int batch, int channels, int length,
     int kernel_size, int dilation, int input_width, int channel_offset,
     int state_length, bool state_channels_last, bool apply_silu,
-    T* state_update, int state_update_capacity) {
+    T* state_update, int state_update_capacity,
+    const int64_t* active_rows) {
   const dim3 grid((channels - 1) / 128 + 1, batch, length);
   if (state_update != nullptr && length < state_update_capacity) {
     // The kernels write only the first min(length, capacity) rows per batch; zero the rest so the
@@ -558,28 +576,28 @@ Status LaunchCausalConvProjectionKernel(
           input, weight, bias, past, output, present, channels, length,
           input_width, channel_offset,
           MakeCausalConvLayout(state_channels_last, channels, state_length), apply_silu,
-          state_update, state_update_capacity);
+          state_update, state_update_capacity, active_rows);
       return CUDA_CALL(cudaGetLastError());
     }
     CausalConvProjectionKernel<T, true><<<grid, 128, 0, stream>>>(
         input, weight, bias, past, output, present, channels, length,
         kernel_size, dilation, input_width, channel_offset, state_length,
         MakeCausalConvLayout(state_channels_last, channels, state_length), apply_silu,
-        state_update, state_update_capacity);
+        state_update, state_update_capacity, active_rows);
     return CUDA_CALL(cudaGetLastError());
   }
   CausalConvProjectionKernel<T><<<grid, 128, 0, stream>>>(
       input, weight, bias, past, output, present, channels, length,
       kernel_size, dilation, input_width, channel_offset, state_length,
       MakeCausalConvLayout(state_channels_last, channels, state_length), apply_silu,
-      state_update, state_update_capacity);
+      state_update, state_update_capacity, active_rows);
   return CUDA_CALL(cudaGetLastError());
 }
 
 #define INSTANTIATE_PROJECTION(T)                                   \
   template Status LaunchCausalConvProjectionKernel<T>(              \
       cudaStream_t, const T*, const T*, const T*, const T*, T*, T*, \
-      int, int, int, int, int, int, int, int, bool, bool, T*, int);
+      int, int, int, int, int, int, int, int, bool, bool, T*, int, const int64_t*);
 INSTANTIATE_PROJECTION(float)
 INSTANTIATE_PROJECTION(half)
 INSTANTIATE_PROJECTION(__nv_bfloat16)

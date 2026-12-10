@@ -53,6 +53,17 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   }
   Status InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeOffloadSessionPolicy& policy,
                                 const onnxruntime::moe_offload::MoeNodeExecutionPlan& plan) override;
+  bool HasElasticSlab() const noexcept override;
+  Status TryEvictElasticBytes(size_t target_bytes_to_free, size_t& out_freed) noexcept override;
+  Status TryRestoreElasticBytes(size_t& out_restored) noexcept override;
+  int NumPeerDevices() const noexcept override;
+  bool HasPeerDecode() const noexcept override;
+  int PeerDeviceId(int peer_idx = 0) const noexcept override;
+  Status RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows,
+                              const volatile int32_t* cancel_flag) override;
+  size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept override;
+  size_t RestoreElasticBytes() noexcept override;
+  size_t CurrentElasticEvictedBytes() const noexcept override;
 
  private:
   // PrePack helpers - each handles one category of input tensor.

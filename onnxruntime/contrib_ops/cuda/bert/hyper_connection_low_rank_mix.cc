@@ -2,13 +2,15 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cuda/bert/hyper_connection_low_rank_mix.h"
-
 #include <limits>
+#include <string>
 #include <type_traits>
 
 #include "contrib_ops/cpu/hyper_connection_helper.h"
 #include "contrib_ops/cuda/bert/hyper_connection_low_rank_mix_impl.h"
+#include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/platform/env_var_utils.h"
 
 namespace onnxruntime::contrib::cuda {
 
@@ -37,10 +39,84 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
   ORT_ENFORCE(num_branches_ > 0, "HyperConnectionLowRankMix requires a positive num_branches");
   ORT_ENFORCE(gate_div_ != 0.0f, "gate_div must be non-zero");
   const Tensor* constant_input = nullptr;
-  weights_are_constant_ = info.TryGetConstantInput(1, &constant_input) &&
-                          info.TryGetConstantInput(2, &constant_input) &&
-                          info.TryGetConstantInput(3, &constant_input) &&
-                          info.TryGetConstantInput(4, &constant_input);
+  down_weight_is_constant_ = info.TryGetConstantInput(2, &constant_input);
+  up_weight_is_constant_ = info.TryGetConstantInput(3, &constant_input);
+  weights_are_constant_ = info.TryGetConstantInput(1, &constant_input) && down_weight_is_constant_ &&
+                          up_weight_is_constant_ && info.TryGetConstantInput(4, &constant_input);
+  // hc8 halves the weight traffic of the decode kernels but rounds the weights to INT8 (one FP16 scale per 32 rows),
+  // so it is opt-in: session config ep.cuda.hyper_connection_hc8 ("0" or "1"), else ORT_HYPER_CONNECTION_HC8 (default
+  // off).
+  const std::string hc8_cfg = info.GetConfigOptions().GetConfigOrDefault("ep.cuda.hyper_connection_hc8", "");
+  ORT_ENFORCE(hc8_cfg.empty() || hc8_cfg == "0" || hc8_cfg == "1",
+              "ep.cuda.hyper_connection_hc8 must be \"0\" or \"1\", got \"", hc8_cfg, "\"");
+  enable_hc8_ = hc8_cfg.empty()
+                    ? onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_HYPER_CONNECTION_HC8", false)
+                    : hc8_cfg == "1";
+}
+
+template <typename T>
+Status HyperConnectionLowRankMix<T>::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
+                                             bool& is_packed, PrePackedWeights* /*prepacked_weights*/) {
+  is_packed = false;
+  if constexpr (!std::is_same_v<T, BFloat16> && !std::is_same_v<T, MLFloat16>) {
+    ORT_UNUSED_PARAMETER(tensor);
+    ORT_UNUSED_PARAMETER(input_idx);
+    ORT_UNUSED_PARAMETER(alloc);
+    return Status::OK();
+  } else {
+    if (input_idx != 2 && input_idx != 3) {
+      return Status::OK();
+    }
+    if (!enable_hc8_ || num_branches_ != 4 || tensor.Shape().NumDimensions() != 2) {
+      return Status::OK();
+    }
+    const int64_t rows = tensor.Shape()[0];
+    const int64_t cols = tensor.Shape()[1];
+    const bool valid_down = (input_idx == 2 && rows >= 1024 && (rows % 1280) == 0 &&
+                             ((rows / 4) % 16) == 0 && cols == 320);
+    const bool valid_up = (input_idx == 3 && rows == 320 && cols >= 1024 &&
+                           (cols % 1280) == 0 && ((cols / 4) % 16) == 0);
+    if (!valid_down && !valid_up) {
+      return Status::OK();
+    }
+
+    using CudaT = typename onnxruntime::cuda::OrtToCudaType<T>::type;
+    const size_t q8_bytes = static_cast<size_t>(rows * cols);
+    const size_t q8_aligned = (q8_bytes + 255u) & ~size_t{255u};
+    const size_t scale_bytes = static_cast<size_t>((rows / 32) * cols) * sizeof(uint16_t);
+    auto packed_buf = IAllocator::MakeUniquePtr<uint8_t>(alloc, q8_aligned + scale_bytes, false, nullptr);
+    int8_t* dst_q8 = reinterpret_cast<int8_t*>(packed_buf.get());
+    void* dst_scale = packed_buf.get() + q8_aligned;
+
+    IAllocatorUniquePtr<uint8_t> d_src_tmp;
+    const CudaT* d_src = nullptr;
+    if (tensor.Location().device.Type() == OrtDevice::GPU) {
+      d_src = reinterpret_cast<const CudaT*>(tensor.Data<T>());
+    } else {
+      d_src_tmp = IAllocator::MakeUniquePtr<uint8_t>(alloc, tensor.SizeInBytes(), false, nullptr);
+      CUDA_RETURN_IF_ERROR(cudaMemcpy(d_src_tmp.get(), tensor.DataRaw(), tensor.SizeInBytes(), cudaMemcpyHostToDevice));
+      d_src = reinterpret_cast<const CudaT*>(d_src_tmp.get());
+    }
+    ORT_RETURN_IF_ERROR(QuantizeHyperConnectionHc8AlongRows<CudaT>(
+        cudaStreamLegacy, d_src, rows, cols, dst_q8, dst_scale));
+    CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(cudaStreamLegacy));
+
+    if (input_idx == 2) {
+      down_hc8_buf_ = std::move(packed_buf);
+      down_q8_ = dst_q8;
+      down_scale_f16_ = dst_scale;
+      down_k_ = rows;
+      down_rank_ = cols;
+    } else {
+      up_hc8_buf_ = std::move(packed_buf);
+      up_q8_ = dst_q8;
+      up_scale_f16_ = dst_scale;
+      up_rank_ = rows;
+      up_k_ = cols;
+    }
+    is_packed = true;
+    return Status::OK();
+  }
 }
 
 template <typename T>
@@ -52,13 +128,31 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
                       "HyperConnectionLowRankMix with BFloat16 requires CUDA compute capability 8.0 or higher");
   }
 
+  // A weight that PrePack packed as hc8 is no longer an input of the kernel: its initializer was released.
   const Tensor* streams = context->Input<Tensor>(0);
   const Tensor* norm_scale = context->Input<Tensor>(1);
-  const Tensor* down_weight = context->Input<Tensor>(2);
-  const Tensor* up_weight = context->Input<Tensor>(3);
+  const Tensor* down_weight = down_q8_ != nullptr ? nullptr : context->Input<Tensor>(2);
+  const Tensor* up_weight = up_q8_ != nullptr ? nullptr : context->Input<Tensor>(3);
   const Tensor* inject_weight = context->Input<Tensor>(4);
   const Tensor* prev_block_output = context->Input<Tensor>(5);
   const Tensor* prev_post_gate = context->Input<Tensor>(6);
+
+  if (decode_l2_prefetch::Active()) {
+    // The down then up matrices, in the order the kernels read them; the keys tell the two apart. The prefetch keeps
+    // the addresses for later decode steps: the kernel's packed buffers or constant weights only.
+    auto note = [&](const void* key, const int8_t* q8, int64_t rows, int64_t cols, const Tensor* fallback,
+                    bool fallback_is_constant) {
+      if (q8 != nullptr) {
+        const size_t q8_bytes = (static_cast<size_t>(rows * cols) + 255u) & ~size_t{255u};
+        decode_l2_prefetch::NoteWeights(GetSessionKey(), key, q8,
+                                        q8_bytes + static_cast<size_t>((rows / 32) * cols) * sizeof(uint16_t));
+      } else if (fallback != nullptr && fallback_is_constant && fallback->Location().device.Type() == OrtDevice::GPU) {
+        decode_l2_prefetch::NoteWeights(GetSessionKey(), key, fallback->DataRaw(), fallback->SizeInBytes());
+      }
+    };
+    note(&down_q8_, down_q8_, down_k_, down_rank_, down_weight, down_weight_is_constant_);
+    note(&up_q8_, up_q8_, up_rank_, up_k_, up_weight, up_weight_is_constant_);
+  }
 
   hyper_connection::StreamShape params;
   ORT_RETURN_IF_ERROR(hyper_connection::ResolveStreamShape(streams->Shape(), num_branches_, params));
@@ -71,13 +165,25 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
 
   ORT_RETURN_IF_NOT(norm_scale->Shape().Size() == features && norm_scale->Shape().NumDimensions() == 1,
                     "norm_scale must have shape (num_branches * hidden)");
-  ORT_RETURN_IF_NOT(down_weight->Shape().NumDimensions() == 2 && down_weight->Shape()[0] == features,
-                    "down_weight must have shape (num_branches * hidden, rank)");
-  const int64_t rank = down_weight->Shape()[1];
+  int64_t rank = 0;
+  if (down_q8_ != nullptr) {
+    ORT_RETURN_IF_NOT(down_k_ == features, "prepacked down_weight must have shape (num_branches * hidden, rank)");
+    rank = down_rank_;
+  } else {
+    ORT_RETURN_IF_NOT(down_weight != nullptr && down_weight->Shape().NumDimensions() == 2 &&
+                          down_weight->Shape()[0] == features,
+                      "down_weight must have shape (num_branches * hidden, rank)");
+    rank = down_weight->Shape()[1];
+  }
   ORT_RETURN_IF_NOT(rank > 0 && rank <= std::numeric_limits<int>::max(), "rank must be positive");
-  ORT_RETURN_IF_NOT(up_weight->Shape().NumDimensions() == 2 && up_weight->Shape()[0] == rank &&
-                        up_weight->Shape()[1] == features,
-                    "up_weight must have shape (rank, num_branches * hidden)");
+  if (up_q8_ != nullptr) {
+    ORT_RETURN_IF_NOT(up_rank_ == rank && up_k_ == features,
+                      "prepacked up_weight must have shape (rank, num_branches * hidden)");
+  } else {
+    ORT_RETURN_IF_NOT(up_weight != nullptr && up_weight->Shape().NumDimensions() == 2 &&
+                          up_weight->Shape()[0] == rank && up_weight->Shape()[1] == features,
+                      "up_weight must have shape (rank, num_branches * hidden)");
+  }
   ORT_RETURN_IF_NOT(inject_weight->Shape().NumDimensions() == 2 && inject_weight->Shape()[0] == features &&
                         inject_weight->Shape()[1] == branches,
                     "inject_weight must have shape (num_branches * hidden, num_branches)");
@@ -122,8 +228,12 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   HyperConnectionLowRankMixTensors<CudaT> tensors;
   tensors.streams = reinterpret_cast<const CudaT*>(streams->Data<T>());
   tensors.norm_scale = reinterpret_cast<const CudaT*>(norm_scale->Data<T>());
-  tensors.down_weight = reinterpret_cast<const CudaT*>(down_weight->Data<T>());
-  tensors.up_weight = reinterpret_cast<const CudaT*>(up_weight->Data<T>());
+  tensors.down_weight = down_weight != nullptr ? reinterpret_cast<const CudaT*>(down_weight->Data<T>()) : nullptr;
+  tensors.up_weight = up_weight != nullptr ? reinterpret_cast<const CudaT*>(up_weight->Data<T>()) : nullptr;
+  tensors.down_q8 = down_q8_;
+  tensors.down_scale_f16 = down_scale_f16_;
+  tensors.up_q8 = up_q8_;
+  tensors.up_scale_f16 = up_scale_f16_;
   tensors.inject_weight = reinterpret_cast<const CudaT*>(inject_weight->Data<T>());
   if (has_prologue) {
     tensors.prev_block_output = reinterpret_cast<const CudaT*>(prev_block_output->Data<T>());
@@ -143,11 +253,18 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   auto aligned16 = [](const void* ptr) { return ptr == nullptr || reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
   const bool aligned = aligned16(tensors.streams) && aligned16(tensors.norm_scale) &&
                        aligned16(tensors.down_weight) && aligned16(tensors.up_weight) &&
+                       aligned16(tensors.down_q8) && aligned16(tensors.down_scale_f16) &&
+                       aligned16(tensors.up_q8) && aligned16(tensors.up_scale_f16) &&
                        aligned16(tensors.inject_weight) && aligned16(tensors.prev_block_output) &&
                        aligned16(tensors.streams_out);
 
   const auto& device_prop = GetDeviceProp();
-  if (aligned && CanUseFusedHyperConnectionLowRankMix<CudaT>(device_prop, config)) {
+  // With prepacked hc8 weights the 16-bit weights are gone, so the fused path must run both matrices as hc8.
+  const bool has_hc8 = tensors.down_q8 != nullptr || tensors.up_q8 != nullptr;
+  const bool fused_weights_ok =
+      !has_hc8 || (tensors.down_q8 != nullptr && tensors.up_q8 != nullptr &&
+                   CanUseFusedHyperConnectionLowRankMixHc8(config));
+  if (aligned && fused_weights_ok && CanUseFusedHyperConnectionLowRankMix<CudaT>(device_prop, config)) {
     if (has_prologue && tensors.streams_out == nullptr) {
       // HcUpPreKernel reads the post-mixed streams written by HcDownKernel; allocate scratch only for the fused path.
       streams_scratch = GetScratchBuffer<T>(static_cast<size_t>(params.rows * features), GetComputeStream(context));
@@ -163,6 +280,22 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   auto hn = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));
   auto down = GetScratchBuffer<T>(rows * static_cast<size_t>(rank), GetComputeStream(context));
   auto up = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));
+  IAllocatorUniquePtr<T> dequant_down;
+  IAllocatorUniquePtr<T> dequant_up;
+  if (tensors.down_q8 != nullptr) {
+    dequant_down = GetScratchBuffer<T>(static_cast<size_t>(features * rank), GetComputeStream(context));
+    ORT_RETURN_IF_ERROR(DequantizeHyperConnectionHc8AlongRows<CudaT>(
+        Stream(context), tensors.down_q8, tensors.down_scale_f16, features, rank,
+        reinterpret_cast<CudaT*>(dequant_down.get())));
+    tensors.down_weight = reinterpret_cast<const CudaT*>(dequant_down.get());
+  }
+  if (tensors.up_q8 != nullptr) {
+    dequant_up = GetScratchBuffer<T>(static_cast<size_t>(rank * features), GetComputeStream(context));
+    ORT_RETURN_IF_ERROR(DequantizeHyperConnectionHc8AlongRows<CudaT>(
+        Stream(context), tensors.up_q8, tensors.up_scale_f16, rank, features,
+        reinterpret_cast<CudaT*>(dequant_up.get())));
+    tensors.up_weight = reinterpret_cast<const CudaT*>(dequant_up.get());
+  }
   return LaunchHyperConnectionLowRankMixUnfused<CudaT>(
       GetCublasHandle(context), Stream(context), config, tensors, reinterpret_cast<CudaT*>(hn.get()),
       reinterpret_cast<CudaT*>(down.get()), reinterpret_cast<CudaT*>(up.get()));
