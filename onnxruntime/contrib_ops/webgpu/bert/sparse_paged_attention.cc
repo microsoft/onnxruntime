@@ -14,6 +14,7 @@
 #include "contrib_ops/webgpu/bert/paged_attention.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 #include "core/common/logging/logging.h"
+#include "core/framework/kv_cache_format.h"
 #include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
@@ -108,8 +109,10 @@ ONNX_OPERATOR_KERNEL_EX(
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>())
-        .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<MLFloat16>())
-        .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_K_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_V_SCALE", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())
         .InputMemoryType(OrtMemTypeCPUInput, 21)
         .MayInplace(3, 1)
@@ -522,9 +525,22 @@ SparsePagedAttention::SparsePagedAttention(const OpKernelInfo& info) : WebGpuKer
                   "contiguous",
               "Only auxiliary_cache_layout='contiguous' is supported.");
   auxiliary_kv_shared_ = get_boolean_attribute("auxiliary_kv_shared", 0);
+  for (const char* attr : {"k_cache_format", "v_cache_format"}) {
+    std::string reason;
+    if (!kv_cache::IsNativeKvFormatSpec(info.GetAttrOrDefault<std::string>(attr, ""), reason)) {
+      ORT_NOT_IMPLEMENTED("SparsePagedAttention (WebGPU): runtime KV cache format ", attr,
+                          " is not implemented: ", reason);
+    }
+  }
 }
 
 Status SparsePagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
+  for (int idx = 22; idx <= 26; ++idx) {
+    if (context.InputCount() > idx && context.Input<Tensor>(idx) != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "SparsePagedAttention (WebGPU): host-tiered KV caches are not implemented (CUDA only).");
+    }
+  }
   const Tensor* query = context.Input<Tensor>(0);
   const Tensor* key = context.Input<Tensor>(1);
   const Tensor* value = context.Input<Tensor>(2);
@@ -551,6 +567,11 @@ Status SparsePagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext
   PagedAttentionParameters parameters{};
   const KVQuantizationType k_quant_type = StringToKVQuantizationType(k_quant_type_);
   const KVQuantizationType v_quant_type = StringToKVQuantizationType(v_quant_type_);
+  if (!IsStaticScaleKVQuantizationType(k_quant_type) || !IsStaticScaleKVQuantizationType(v_quant_type)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "SparsePagedAttention (WebGPU): k_quant_type / v_quant_type must be NONE, PER_TENSOR or "
+                           "PER_CHANNEL.");
+  }
 
   // attention_metadata is intentionally not forwarded: the shared helper only
   // understands the PagedAttention 3-entry layout, while SparsePagedAttention

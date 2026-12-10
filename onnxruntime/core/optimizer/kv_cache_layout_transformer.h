@@ -1,0 +1,61 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+//
+// Pre-partition graph contract transformer for runtime KV cache format switching (P0) and
+// host-tiered streaming I/O wiring (P1). Applied explicitly in InferenceSession::TransformGraph
+// (regardless of graph_optimization_level), following GqaValueLayoutTransformer.
+
+#pragma once
+
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "core/framework/config_options.h"
+#include "core/framework/kv_cache_format.h"
+#include "core/optimizer/graph_transformer.h"
+#include "core/optimizer/kv_cache_format_caps.h"
+
+namespace onnxruntime {
+
+struct KvCacheLayoutConfig {
+  kv_cache::KvCacheFormatPair global_pair;
+  std::unordered_map<std::string, kv_cache::KvCacheFormatPair> layer_overrides;  // keyed by key-cache input name
+  std::unordered_set<std::string> streamed_inputs;                               // key-cache input names for P1 tiering
+  std::string scales_file;
+  bool strict = true;
+  bool has_any_setting = false;
+};
+
+// Returns true when any session.kv_cache.* graph-rewriting option is present.
+bool HasKvCacheLayoutConfig(const ConfigOptions& config_options);
+
+// Parses session.kv_cache.* options into KvCacheLayoutConfig.
+Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayoutConfig& out);
+
+class KvCacheLayoutTransformer final : public GraphTransformer {
+ public:
+  using CapsCheckerFn = std::function<kv_cache::KvFormatCapsResult(const kv_cache::KvFormatCapsQuery&)>;
+
+  KvCacheLayoutTransformer(KvCacheLayoutConfig config,
+                           std::vector<std::string> registered_eps,
+                           kv_cache::KvFormatBuildFeatures build_features = kv_cache::DefaultKvFormatBuildFeatures(),
+                           CapsCheckerFn caps_checker = nullptr)
+      : GraphTransformer("KvCacheLayoutTransformer"),
+        config_(std::move(config)),
+        registered_eps_(std::move(registered_eps)),
+        build_features_(build_features),
+        caps_checker_(std::move(caps_checker)) {}
+
+ private:
+  Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
+
+  KvCacheLayoutConfig config_;
+  std::vector<std::string> registered_eps_;
+  kv_cache::KvFormatBuildFeatures build_features_;
+  CapsCheckerFn caps_checker_;
+};
+
+}  // namespace onnxruntime

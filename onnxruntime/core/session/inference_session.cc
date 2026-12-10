@@ -60,6 +60,7 @@
 #if defined(ORT_ENABLE_GQA_VALUE_LAYOUT)
 #include "core/optimizer/gqa_value_layout_transformer.h"
 #endif
+#include "core/optimizer/kv_cache_layout_transformer.h"
 #include "core/optimizer/layout_transformation/layout_transformation.h"
 #include "core/optimizer/insert_cast_transformer.h"
 #include "core/optimizer/qdq_transformer/ensure_unique_dq_for_node_unit.h"
@@ -1809,6 +1810,13 @@ common::Status InferenceSession::TransformGraph(onnxruntime::Graph& graph, bool 
     }
   }
 #endif
+
+  if (HasKvCacheLayoutConfig(session_options_.config_options)) {
+    KvCacheLayoutConfig kv_layout_cfg;
+    ORT_RETURN_IF_ERROR_SESSIONID_(ParseKvCacheLayoutConfig(session_options_.config_options, kv_layout_cfg));
+    KvCacheLayoutTransformer kv_layout_transformer(std::move(kv_layout_cfg), execution_providers_.GetIds());
+    ORT_RETURN_IF_ERROR_SESSIONID_(apply_transformer_once(kv_layout_transformer, *session_logger_, graph));
+  }
 
   // if saving model to ORT format we only assign nodes a custom EP can handle and don't compile them.
   // we do this to preserve the original nodes in the model but prevent optimizers from changing them.

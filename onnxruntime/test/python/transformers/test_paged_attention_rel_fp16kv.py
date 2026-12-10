@@ -44,8 +44,10 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
     """Covers BFloat16 activations with Float16 KV cache on the relative-position PagedAttention CUDA path."""
 
     @staticmethod
-    def _create_session(model_bytes: bytes) -> InferenceSession:
+    def _create_session(model_bytes: bytes, preset: str = "") -> InferenceSession:
         options = SessionOptions()
+        if preset:
+            options.add_session_config_entry("session.kv_cache.preset", preset)
         ep_devices = [d for d in get_ep_devices() if d.ep_name == "CUDAExecutionProvider"]
         if ep_devices:
             options.add_provider_for_devices(ep_devices, {})
@@ -54,7 +56,12 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
 
     @staticmethod
     def _build_rel_model(
-        kv_type: int, local_window: int, log_alpha: float = 0.0, clip_kv: bool = True, block_size: int = 256
+        kv_type: int,
+        local_window: int,
+        log_alpha: float = 0.0,
+        clip_kv: bool = True,
+        log_floor: float = 8192.0,
+        block_size: int = 256,
     ) -> bytes:
         inputs = [
             helper.make_tensor_value_info("q", TensorProto.BFLOAT16, ["T", 3072]),
@@ -120,7 +127,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
             qk_clip=22.6274 if clip_kv else 0.0,
             rel_clip=8.0,
             v_rms_norm=1 if clip_kv else 0,
-            log_scale_floor=8192.0 if log_alpha > 0 else 0.0,
+            log_scale_floor=log_floor if log_alpha > 0 else 0.0,
             log_scale_alpha=log_alpha,
         )
         graph = helper.make_graph([node], "rel_pa_fp16kv", inputs, outputs)
@@ -138,15 +145,18 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         chunks: list[int],
         clip_kv: bool = True,
         kv_magnitude: float = 0.5,
+        preset: str = "",
+        log_floor: float = 8192.0,
         block_size: int = 256,
         pos_offset: int = 0,
+        return_caches: bool = False,
     ):
         sess = self._create_session(
-            self._build_rel_model(kv_type, local_window, log_alpha, clip_kv=clip_kv, block_size=block_size)
+            self._build_rel_model(kv_type, local_window, log_alpha, clip_kv, log_floor, block_size), preset
         )
         torch.manual_seed(42)
         total_tokens = sum(chunks)
-        num_blocks = max(8, (total_tokens + block_size - 1) // block_size + 1)
+        num_blocks = max(8, (total_tokens + block_size - 1) // block_size)
         q = torch.randn(total_tokens, 3072, device="cuda", dtype=torch.bfloat16) * 0.5
         kv = torch.randn(total_tokens, 2048, device="cuda", dtype=torch.bfloat16) * kv_magnitude
         r = torch.randn(total_tokens, 384, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -155,9 +165,20 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         rb = torch.randn(16, 1024, device="cuda", dtype=torch.float32) * 0.1
         qcs = torch.ones(24, 128, device="cuda", dtype=torch.float32)
         rcs = torch.ones(24, 16, device="cuda", dtype=torch.float32)
-        kc = torch.zeros(num_blocks, block_size, 8, 128, device="cuda", dtype=torch_kv_dtype)
-        vc = torch.zeros(num_blocks, block_size, 8, 128, device="cuda", dtype=torch_kv_dtype)
-        bt_arr = numpy.arange(num_blocks, dtype=numpy.int32).reshape(1, num_blocks)
+        types = {
+            "tensor(bfloat16)": (TensorProto.BFLOAT16, torch.bfloat16),
+            "tensor(float16)": (TensorProto.FLOAT16, torch.float16),
+            "tensor(float)": (TensorProto.FLOAT, torch.float32),
+            "tensor(int8)": (TensorProto.INT8, torch.int8),
+            "tensor(uint8)": (TensorProto.UINT8, torch.uint8),
+            "tensor(float8e4m3fn)": (TensorProto.FLOAT8E4M3FN, torch.uint8),
+        }
+        caches = {}
+        for inp in sess.get_inputs():
+            if inp.name in ("kc", "vc") or inp.name.endswith("_side"):
+                elem_type, dtype = types[inp.type]
+                shape = [num_blocks if isinstance(d, str) or d is None else d for d in inp.shape]
+                caches[inp.name] = (elem_type, torch.zeros(shape, device="cuda", dtype=dtype))
 
         outs = []
         past = 0
@@ -170,11 +191,11 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
             gc = gate[past : past + qlen].contiguous()
             io.bind_input("q", "cuda", 0, TensorProto.BFLOAT16, tuple(qc.shape), qc.data_ptr())
             io.bind_input("kv", "cuda", 0, TensorProto.BFLOAT16, tuple(kvc.shape), kvc.data_ptr())
-            io.bind_input("kc", "cuda", 0, kv_type, tuple(kc.shape), kc.data_ptr())
-            io.bind_input("vc", "cuda", 0, kv_type, tuple(vc.shape), vc.data_ptr())
+            for name, (elem_type, cache) in caches.items():
+                io.bind_input(name, "cuda", 0, elem_type, tuple(cache.shape), cache.data_ptr())
             io.bind_cpu_input("cu", numpy.array([0, qlen], dtype=numpy.int32))
             io.bind_cpu_input("past", numpy.array([past], dtype=numpy.int32))
-            io.bind_cpu_input("bt", bt_arr)
+            io.bind_cpu_input("bt", numpy.arange(num_blocks, dtype=numpy.int32).reshape(1, -1))
             io.bind_input("sink", "cuda", 0, TensorProto.BFLOAT16, tuple(sc.shape), sc.data_ptr())
             io.bind_cpu_input("meta", numpy.array([qlen, past + qlen, 1], dtype=numpy.int32))
             io.bind_input("r", "cuda", 0, TensorProto.BFLOAT16, tuple(rc.shape), rc.data_ptr())
@@ -186,14 +207,68 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                 io.bind_cpu_input("pos", numpy.arange(pos_offset + past, pos_offset + past + qlen, dtype=numpy.int64))
             out = torch.empty(qlen, 3072, device="cuda", dtype=torch.bfloat16)
             io.bind_output("out", "cuda", 0, TensorProto.BFLOAT16, tuple(out.shape), out.data_ptr())
-            io.bind_output("kc_out", "cuda", 0, kv_type, tuple(kc.shape), kc.data_ptr())
-            io.bind_output("vc_out", "cuda", 0, kv_type, tuple(vc.shape), vc.data_ptr())
+            for name, (elem_type, cache) in caches.items():
+                out_name = name.replace("_side", "_out_side") if name.endswith("_side") else name + "_out"
+                io.bind_output(out_name, "cuda", 0, elem_type, tuple(cache.shape), cache.data_ptr())
             torch.cuda.synchronize()
             sess.run_with_iobinding(io)
             torch.cuda.synchronize()
             outs.append(out.float())
             past += qlen
-        return torch.cat(outs, dim=0)
+        output = torch.cat(outs, dim=0)
+        if return_caches:
+            return output, {
+                name: cache.reshape(-1, *cache.shape[2:])[:total_tokens].clone() for name, (_, cache) in caches.items()
+            }
+        return output
+
+    def test_relative_runtime_presets_prefill_verify_decode(self):
+        for window, alpha in [(-1, 0.1), (32, 0.0)]:
+            chunks = [1200, 8, 1]
+            reference = self._run_sequence(TensorProto.BFLOAT16, torch.bfloat16, window, alpha, chunks, log_floor=16.0)
+            for preset, tolerance in [
+                ("bf16k_fp16v", 0.01),
+                ("int8_g64", 0.025),
+                ("fp8_token_head", 0.06),
+                ("int8_token_head", 0.025),
+                ("nvfp4_g16", 0.25),
+                ("k8v4", 0.2),
+            ]:
+                with self.subTest(preset=preset, window=window):
+                    actual = self._run_sequence(
+                        TensorProto.BFLOAT16, torch.bfloat16, window, alpha, chunks, preset=preset, log_floor=16.0
+                    )
+                    self.assertTrue(torch.isfinite(actual).all().item())
+                    relative_error = float(((actual - reference).norm() / reference.norm()).item())
+                    self.assertLess(relative_error, tolerance)
+
+    def test_dynamic_kv_optimized_matches_reference(self):
+        for window, alpha in [(-1, 0.1), (1024, 0.0)]:
+            for chunks in ([31, 33, 8, 1], [1200, 8, 1], [16400, 8, 1]):
+                for preset in ("k8v4", "int8_g64", "fp8_token_head", "int8_token_head", "nvfp4_g16"):
+                    with self.subTest(window=window, chunks=chunks, preset=preset):
+                        outputs = [
+                            self._run_sequence(
+                                TensorProto.BFLOAT16,
+                                torch.bfloat16,
+                                window,
+                                alpha,
+                                chunks,
+                                preset=preset,
+                                log_floor=16.0,
+                                block_size=block_size,
+                                return_caches=True,
+                            )
+                            for block_size in (16, 256)
+                        ]
+                        reference, reference_caches = outputs[0]
+                        actual, actual_caches = outputs[1]
+                        self.assertEqual(reference_caches.keys(), actual_caches.keys())
+                        for name in reference_caches:
+                            self.assertTrue(torch.equal(actual_caches[name], reference_caches[name]), name)
+                        self.assertTrue(torch.isfinite(actual).all().item())
+                        relative_error = ((actual - reference).norm() / reference.norm()).item()
+                        self.assertLess(relative_error, 0.01)
 
     def test_rel_bias_fp16_kv_matches_bf16_kv(self):
         cases = [
@@ -283,7 +358,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
     def test_rel_bias_cp_async_block256_matches_sync_block16_exact(self):
         """Verify cp.async double-buffered KV staging (block_size=256) matches synchronous block_size=16 bit-for-bit."""
         for kv_type, td in ((TensorProto.FLOAT16, torch.float16), (TensorProto.BFLOAT16, torch.bfloat16)):
-            for chunks in ([96, 8, 1], [600, 8, 1]):
+            for chunks in ([96, 8, 1], [600, 8, 1], [16400, 8, 1]):
                 with self.subTest(kv_type=kv_type, chunks=chunks):
                     out_async = self._run_sequence(kv_type, td, -1, 0.1, chunks, block_size=256)
                     out_sync = self._run_sequence(kv_type, td, -1, 0.1, chunks, block_size=16)

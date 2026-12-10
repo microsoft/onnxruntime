@@ -12,6 +12,7 @@
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 #include "core/common/narrow.h"
 #include "core/common/safeint.h"
+#include "core/framework/kv_cache_format.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 
@@ -70,7 +71,8 @@ ONNX_OPERATOR_KERNEL_EX(
         .TypeConstraint("TNorm", WebGpuSupportedFloatTypes())
         .TypeConstraint("TQuery", WebGpuSupportedFloatTypes())
         .TypeConstraint("TValue", WebGpuSupportedFloatTypes())
-        .TypeConstraint("TCache", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TCacheK", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TCacheV", WebGpuSupportedFloatTypes())
         .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>())
         .MayInplace(3, 1)
         .MayInplace(4, 2)
@@ -552,6 +554,13 @@ DynamicSparseAttention::DynamicSparseAttention(const OpKernelInfo& info) : WebGp
       ParseAttentionMode(info.GetAttrOrDefault<std::string>("attention_mode", "selected_only"));
   selected_kv_source_ =
       ParseKvSource(info.GetAttrOrDefault<std::string>("selected_kv_source", "main"));
+  for (const char* attr : {"k_cache_format", "v_cache_format"}) {
+    std::string reason;
+    if (!kv_cache::IsNativeKvFormatSpec(info.GetAttrOrDefault<std::string>(attr, ""), reason)) {
+      ORT_NOT_IMPLEMENTED("DynamicSparseAttention (WebGPU): runtime KV cache format ", attr,
+                          " is not implemented: ", reason);
+    }
+  }
 }
 
 Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {

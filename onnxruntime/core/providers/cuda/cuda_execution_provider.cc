@@ -374,6 +374,7 @@ CUDAExecutionProvider::CUDAExecutionProvider(const CUDAExecutionProviderInfo& in
                          OrtDevice(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, OrtDevice::VendorIds::NVIDIA,
                                    info.device_id)},
       qmoe_controller_{std::make_shared<onnxruntime::cuda::QMoESessionController>(info.device_id)},
+      kv_block_store_{std::make_shared<onnxruntime::cuda::KvBlockStore>(info.device_id, qmoe_controller_)},
       session_budget_account_{std::make_shared<SessionBudgetAccount>(
           GetCudaDeviceMemoryBudget(info.device_id),
           info.gpu_device_mem_limit > 0 ? info.gpu_device_mem_limit : std::numeric_limits<size_t>::max())},
@@ -453,6 +454,9 @@ CUDAExecutionProvider::~CUDAExecutionProvider() {
   // No-op in builds without onnxruntime_USE_FPA_INTB_GEMM. The plugin EP flushes from ~CudaEp.
   onnxruntime::contrib::cuda::FlushMatMulNBitsTacticCaches();
 
+  if (kv_block_store_) {
+    kv_block_store_->Shutdown();
+  }
   if (qmoe_controller_) {
     qmoe_controller_->Shutdown();
   }

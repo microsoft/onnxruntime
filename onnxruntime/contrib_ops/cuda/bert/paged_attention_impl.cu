@@ -4,6 +4,9 @@
 #include <cassert>
 #include <cfloat>  // FLT_MAX
 #include <cuda_fp16.h>
+#if defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES)
+#include <cuda_fp8.h>
+#endif
 #include <limits>
 #include <type_traits>
 #include "core/providers/cuda/cu_inc/common.cuh"
@@ -18,6 +21,7 @@
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
 #include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "contrib_ops/cuda/bert/group_query_attention_qdq.cuh"
+#include "contrib_ops/cuda/bert/kv_cache_codecs.cuh"
 #include "contrib_ops/cuda/bert/xqa/xqa_paged_loader.h"
 #include "core/providers/cuda/shared_inc/cuda_call.h"
 #include "contrib_ops/cuda/bert/rotary_embedding_impl.h"
@@ -214,6 +218,13 @@ Status LaunchMaskInvalidTreeRowOutputs(
 template Status LaunchMaskInvalidTreeRowOutputs<half>(half*, const int32_t*, const int32_t*, int, int, cudaStream_t);
 template Status LaunchMaskInvalidTreeRowOutputs<BFloat16>(BFloat16*, const int32_t*, const int32_t*, int, int,
                                                           cudaStream_t);
+
+Status LaunchMaskInvalidBf16SequenceOutputs(
+    BFloat16* output, const int32_t* sequence_validity, const int32_t* cumulative_seqlens_q,
+    int batch_size, int hidden_size, cudaStream_t stream) {
+  return LaunchMaskInvalidSequenceOutputs(
+      output, sequence_validity, cumulative_seqlens_q, batch_size, hidden_size, stream);
+}
 
 ////////// Quantized paged KV cache helpers
 //
@@ -3995,6 +4006,130 @@ Status EfficientAttention(
 
 ////////// API Functions
 
+template <typename T>
+Status PreparePagedAttentionQkvPrologueTyped(
+    const cudaDeviceProp& device_prop,
+    cudaStream_t stream,
+    const contrib::PagedAttentionParameters& parameters,
+    const T* query_in,
+    const T* key_in,
+    const T* value_in,
+    T* workspace_buffer,
+    const int32_t* past_seqlens,
+    const int32_t* cumulative_seqlens_q,
+    const T* cos_cache,
+    const T* sin_cache,
+    int rotary_cache_length,
+    const T* q_norm_weight,
+    const T* k_norm_weight,
+    const T** query_out,
+    const T** key_out,
+    const T** value_out,
+    int* key_stride_out,
+    int* value_stride_out) {
+  const int batch_size = parameters.batch_size;
+  const int token_count = parameters.token_count;
+  const int q_hidden_size = parameters.hidden_size;
+  const int kv_hidden_size = parameters.kv_hidden_size;
+  const int num_heads = parameters.num_heads;
+  const int kv_num_heads = parameters.kv_num_heads;
+  const int head_size = parameters.head_size;
+
+  const T* query = query_in;
+  const T* key = parameters.is_packed_qkv
+                     ? (query_in + static_cast<size_t>(num_heads * head_size))
+                     : key_in;
+  const T* value = parameters.is_packed_qkv
+                       ? (key + static_cast<size_t>(kv_num_heads * head_size))
+                       : value_in;
+
+  if (parameters.do_rotary || parameters.use_qk_norm) {
+    T* q_buffer = workspace_buffer;
+    T* k_buffer = workspace_buffer + static_cast<size_t>(token_count) * num_heads * head_size;
+    const int packed_seq_stride = parameters.is_packed_qkv ? (num_heads + 2 * kv_num_heads) * head_size : -1;
+    const int rotary_dim = parameters.do_rotary ? parameters.rotary_dim : 0;
+    ORT_RETURN_IF_ERROR(LaunchQkNormRotaryKernel<T>(
+        stream, q_buffer, query, const_cast<int*>(past_seqlens), const_cast<int*>(cumulative_seqlens_q),
+        cos_cache, sin_cache, rotary_cache_length, q_norm_weight, parameters.qk_norm_epsilon,
+        batch_size, token_count, num_heads, head_size, rotary_dim, parameters.rotary_offset,
+        parameters.rotary_interleaved, packed_seq_stride, device_prop.maxThreadsPerBlock));
+    ORT_RETURN_IF_ERROR(LaunchQkNormRotaryKernel<T>(
+        stream, k_buffer, key, const_cast<int*>(past_seqlens), const_cast<int*>(cumulative_seqlens_q),
+        cos_cache, sin_cache, rotary_cache_length, k_norm_weight, parameters.qk_norm_epsilon,
+        batch_size, token_count, kv_num_heads, head_size, rotary_dim, parameters.rotary_offset,
+        parameters.rotary_interleaved, packed_seq_stride, device_prop.maxThreadsPerBlock));
+    query = q_buffer;
+    key = k_buffer;
+  } else if (parameters.is_packed_qkv) {
+    T* q_buffer = workspace_buffer;
+    const int packed_seq_stride = q_hidden_size + 2 * kv_hidden_size;
+    ORT_RETURN_IF_ERROR(LaunchUnpackCumulative<T>(
+        query, q_buffer, token_count, q_hidden_size, packed_seq_stride, stream, device_prop.maxThreadsPerBlock));
+    query = q_buffer;
+  }
+
+  const bool k_is_packed = parameters.is_packed_qkv && !(parameters.do_rotary || parameters.use_qk_norm);
+  *query_out = query;
+  *key_out = key;
+  *value_out = value;
+  *key_stride_out = k_is_packed ? (q_hidden_size + 2 * kv_hidden_size) : kv_hidden_size;
+  *value_stride_out = parameters.is_packed_qkv ? (q_hidden_size + 2 * kv_hidden_size) : kv_hidden_size;
+  return Status::OK();
+}
+
+Status PreparePagedAttentionQkvPrologue(
+    bool is_bf16,
+    const cudaDeviceProp& device_prop,
+    cudaStream_t stream,
+    const contrib::PagedAttentionParameters& parameters,
+    const void* query_in,
+    const void* key_in,
+    const void* value_in,
+    void* workspace_buffer,
+    const int32_t* past_seqlens,
+    const int32_t* cumulative_seqlens_q,
+    const void* cos_cache,
+    const void* sin_cache,
+    int rotary_cache_length,
+    const void* q_norm_weight,
+    const void* k_norm_weight,
+    const void** query_out,
+    const void** key_out,
+    const void** value_out,
+    int* key_stride_out,
+    int* value_stride_out) {
+  if (is_bf16) {
+    const BFloat16 *q = nullptr, *k = nullptr, *v = nullptr;
+    ORT_RETURN_IF_ERROR(PreparePagedAttentionQkvPrologueTyped<BFloat16>(
+        device_prop, stream, parameters,
+        static_cast<const BFloat16*>(query_in), static_cast<const BFloat16*>(key_in),
+        static_cast<const BFloat16*>(value_in), static_cast<BFloat16*>(workspace_buffer),
+        past_seqlens, cumulative_seqlens_q,
+        static_cast<const BFloat16*>(cos_cache), static_cast<const BFloat16*>(sin_cache),
+        rotary_cache_length,
+        static_cast<const BFloat16*>(q_norm_weight), static_cast<const BFloat16*>(k_norm_weight),
+        &q, &k, &v, key_stride_out, value_stride_out));
+    *query_out = q;
+    *key_out = k;
+    *value_out = v;
+    return Status::OK();
+  }
+  const half *q = nullptr, *k = nullptr, *v = nullptr;
+  ORT_RETURN_IF_ERROR(PreparePagedAttentionQkvPrologueTyped<half>(
+      device_prop, stream, parameters,
+      static_cast<const half*>(query_in), static_cast<const half*>(key_in),
+      static_cast<const half*>(value_in), static_cast<half*>(workspace_buffer),
+      past_seqlens, cumulative_seqlens_q,
+      static_cast<const half*>(cos_cache), static_cast<const half*>(sin_cache),
+      rotary_cache_length,
+      static_cast<const half*>(q_norm_weight), static_cast<const half*>(k_norm_weight),
+      &q, &k, &v, key_stride_out, value_stride_out));
+  *query_out = q;
+  *key_out = k;
+  *value_out = v;
+  return Status::OK();
+}
+
 template <typename T, typename TCACHE>
 Status PreparePagedAttentionQueryAndCache(
     const cudaDeviceProp& device_prop,
@@ -4163,7 +4298,7 @@ __device__ __forceinline__ bool RelSeqValid(
 }
 
 // Warp 3 processes K/V clipping, V-RMSNorm, optional FP16/INT8 conversion, and paged KV append concurrently.
-template <RelKvType kKvType>
+template <RelKvType kKvType, bool kPrepareOnly = false>
 __global__ __launch_bounds__(128) void RelAttnPrologueKernel(
     const __nv_bfloat16* __restrict__ q_raw,
     const __nv_bfloat16* __restrict__ k_in,
@@ -4268,8 +4403,9 @@ __global__ __launch_bounds__(128) void RelAttnPrologueKernel(
             (p.qk_clip > 0.0f) ? fminf(1.0f, p.qk_clip / (sqrtf(RelWarpReduceSum(k_sq)) + 1e-6f)) : 1.0f;
         const float v_rstd = p.v_rms_norm ? rsqrtf(RelWarpReduceSum(v_sq) * (1.0f / 128.0f) + p.v_rms_norm_eps) : 1.0f;
 
-        const int64_t cache_base =
-            ((static_cast<int64_t>(blk) * p.block_size + slot) * 8 + hk) * 128;
+        const int64_t cache_base = kPrepareOnly
+                                       ? (static_cast<int64_t>(tok) * 8 + hk) * 128
+                                       : ((static_cast<int64_t>(blk) * p.block_size + slot) * 8 + hk) * 128;
         if constexpr (kKvType == RelKvType::kInt8) {
           const float* ks_ptr = k_scale + hk * 128 + lane * 4;
           const float* vs_ptr = v_scale + hk * 128 + lane * 4;
@@ -4317,6 +4453,245 @@ __global__ __launch_bounds__(128) void RelAttnPrologueKernel(
   }
 }
 
+// Fused relative prologue for the dynamic-scale formats. Same grid and Q/R/K/V math as
+// RelAttnPrologueKernel<kBf16, true>; additionally Hadamard-rotates Q (when K is rotated) and quantizes the
+// BF16-rounded K/V rows straight into the paged cache + scale planes. Bit-exact with the unfused sequence
+// prepare -> generic format append -> Q rotation, which each round through BF16 at the same points.
+template <RelKvType kKvType>
+__global__ __launch_bounds__(128) void RelAttnDynamicKvPrologueKernel(
+    const __nv_bfloat16* __restrict__ q_raw,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ r_raw,
+    const float* __restrict__ q_clip_scale,
+    const float* __restrict__ r_clip_scale,
+    const int64_t* __restrict__ position_ids,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ past_seqlens,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ seq_valid,
+    __nv_bfloat16* __restrict__ q_prep,
+    float* __restrict__ r_prep_f32,
+    void* __restrict__ key_cache,
+    void* __restrict__ value_cache,
+    void* __restrict__ k_side,
+    void* __restrict__ v_side,
+    int32_t* __restrict__ err_flag,
+    bool rotate_k,
+    bool rotate_v,
+    RelPagedAttentionParams p) {
+  static_assert(kKvType == RelKvType::kInt8G64 || kKvType == RelKvType::kK8V4 ||
+                kKvType == RelKvType::kFp8PerTokenHead || kKvType == RelKvType::kInt8PerTokenHead ||
+                kKvType == RelKvType::kNvfp4G16);
+  constexpr int kR = 4;  // 128 / 32
+  __shared__ float s_row[5][128];
+  const int tok = static_cast<int>(blockIdx.x);
+  const int hk = static_cast<int>(blockIdx.y);
+  if (tok >= p.num_tokens || hk >= 8) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  if (warp < 3) {
+    const int h = hk * 3 + warp;
+    const bool apply_tau = (p.log_scale_alpha > 0.0f && position_ids != nullptr && p.local_window_size <= 0);
+    float tau = 1.0f;
+    if (apply_tau) {
+      const float pos_f = static_cast<float>(__ldg(position_ids + tok)) + 1.0f;
+      const float ratio = fmaxf(1.0f, pos_f / p.log_scale_floor);
+      tau = 1.0f + p.log_scale_alpha * logf(ratio);
+    }
+
+    const __nv_bfloat16* q_src = q_raw + (static_cast<int64_t>(tok) * 24 + h) * 128;
+    float qv[4];
+    float q_sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int d = lane * 4 + j;
+      const float qs = q_clip_scale ? __ldg(q_clip_scale + h * 128 + d) : 1.0f;
+      qv[j] = __bfloat162float(__ldg(q_src + d)) * qs;
+      q_sq += qv[j] * qv[j];
+    }
+    const float q_fac = (p.qk_clip > 0.0f) ? fminf(1.0f, p.qk_clip / (sqrtf(RelWarpReduceSum(q_sq)) + 1e-6f)) : 1.0f;
+    __nv_bfloat16* q_dst = q_prep + (static_cast<int64_t>(tok) * 24 + h) * 128;
+    if (rotate_k) {
+      float* row = s_row[warp];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float y = RelRoundBf16(qv[j] * q_fac);
+        if (apply_tau) y = RelRoundBf16(y * tau);
+        row[lane * 4 + j] = y;
+      }
+      __syncwarp();
+      float rv4[kR];
+#pragma unroll
+      for (int r = 0; r < kR; ++r) rv4[r] = row[lane + 32 * r];
+      KvNormalizedHadamardWarp<128>(rv4, lane);
+#pragma unroll
+      for (int r = 0; r < kR; ++r) q_dst[lane + 32 * r] = __float2bfloat16_rn(rv4[r]);
+    } else {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float y = RelRoundBf16(qv[j] * q_fac);
+        if (apply_tau) y = RelRoundBf16(y * tau);
+        q_dst[lane * 4 + j] = __float2bfloat16_rn(y);
+      }
+    }
+
+    float rv = 0.0f;
+    if (lane < 16) {
+      const float rs = r_clip_scale ? __ldg(r_clip_scale + h * 16 + lane) : 1.0f;
+      rv = __bfloat162float(__ldg(r_raw + (static_cast<int64_t>(tok) * 24 + h) * 16 + lane)) * rs;
+    }
+    const float r_fac =
+        (p.rel_clip > 0.0f) ? fminf(1.0f, p.rel_clip / (sqrtf(RelWarpReduceSum(rv * rv)) + 1e-6f)) : 1.0f;
+    if (lane < 16) {
+      float ry = RelRoundBf16(rv * r_fac);
+      if (apply_tau) ry = RelRoundBf16(ry * tau);
+      r_prep_f32[(static_cast<int64_t>(tok) * 24 + h) * 16 + lane] = ry;
+    }
+    return;
+  }
+
+  // Warp 3: K/V clip, V-RMSNorm, rotation and quantized append for KV head `hk`.
+  const int seq = RelFindSeqIndex(cu_seqlens, p.batch_size, tok);
+  const int q_start = __ldg(cu_seqlens + seq);
+  const int q_end = __ldg(cu_seqlens + seq + 1);
+  const int past_seq = __ldg(past_seqlens + seq);
+  const bool cu_valid = (__ldg(cu_seqlens) == 0) && (__ldg(cu_seqlens + p.batch_size) == p.num_tokens) &&
+                        (q_start >= 0) && (q_start <= q_end) && (q_end <= p.num_tokens) && (past_seq >= 0);
+  const bool tok_valid = cu_valid && (tok >= q_start && tok < q_end) &&
+                         (seq_valid == nullptr || __ldg(seq_valid + seq) != 0);
+  if (!tok_valid) return;
+  const int kv_pos = past_seq + (tok - q_start);
+  const int page_idx = kv_pos / p.block_size;
+  if (page_idx >= p.max_blocks_per_seq) return;
+  const int blk = __ldg(block_table + static_cast<int64_t>(seq) * p.max_blocks_per_seq + page_idx);
+  if (blk < 0) return;
+  if (blk >= p.num_blocks) {
+    // New tokens must land in device blocks; a host destination is an invariant violation.
+    if (lane == 0 && err_flag != nullptr) *err_flag = 1;
+    return;
+  }
+  const int slot = kv_pos % p.block_size;
+
+  const __nv_bfloat16* k_src = k_in + static_cast<int64_t>(tok) * p.kv_row_stride + hk * 128;
+  const __nv_bfloat16* v_src = v_in + static_cast<int64_t>(tok) * p.kv_row_stride + hk * 128;
+  float kv_v[4], vv_v[4];
+  float k_sq = 0.0f, v_sq = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int d = lane * 4 + j;
+    kv_v[j] = __bfloat162float(__ldg(k_src + d));
+    vv_v[j] = __bfloat162float(__ldg(v_src + d));
+    k_sq += kv_v[j] * kv_v[j];
+    v_sq += vv_v[j] * vv_v[j];
+  }
+  const float k_fac = (p.qk_clip > 0.0f) ? fminf(1.0f, p.qk_clip / (sqrtf(RelWarpReduceSum(k_sq)) + 1e-6f)) : 1.0f;
+  const float v_rstd = p.v_rms_norm ? rsqrtf(RelWarpReduceSum(v_sq) * (1.0f / 128.0f) + p.v_rms_norm_eps) : 1.0f;
+
+  // Re-layout both rows to coordinate (lane + 32 * r), as the generic append reads the prepared BF16 rows.
+  float* k_row = s_row[3];
+  float* v_row = s_row[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    k_row[lane * 4 + j] = RelRoundBf16(kv_v[j] * k_fac);
+    v_row[lane * 4 + j] = RelRoundBf16(vv_v[j] * v_rstd);
+  }
+  __syncwarp();
+  float kr[kR], vr[kR];
+#pragma unroll
+  for (int r = 0; r < kR; ++r) {
+    kr[r] = k_row[lane + 32 * r];
+    vr[r] = v_row[lane + 32 * r];
+  }
+  __syncwarp();
+  if (rotate_k) KvNormalizedHadamardWarp<128>(kr, lane);
+  if (rotate_v) KvNormalizedHadamardWarp<128>(vr, lane);
+
+  const int64_t row_index = (static_cast<int64_t>(blk) * p.block_size + slot) * 8 + hk;
+  if constexpr (kKvType == RelKvType::kInt8G64) {
+    KvEncodeInt8G64RowWarp<128>(kr, lane, static_cast<int8_t*>(key_cache) + row_index * 128,
+                                static_cast<__half*>(k_side) + row_index * 2);
+    KvEncodeInt8G64RowWarp<128>(vr, lane, static_cast<int8_t*>(value_cache) + row_index * 128,
+                                static_cast<__half*>(v_side) + row_index * 2);
+  } else if constexpr (kKvType == RelKvType::kInt8PerTokenHead) {
+    KvEncodeInt8PerTokenHeadRowWarp<128>(kr, lane, static_cast<int8_t*>(key_cache) + row_index * 128,
+                                       static_cast<float*>(k_side) + row_index);
+    KvEncodeInt8PerTokenHeadRowWarp<128>(vr, lane, static_cast<int8_t*>(value_cache) + row_index * 128,
+                                       static_cast<float*>(v_side) + row_index);
+  } else if constexpr (kKvType == RelKvType::kNvfp4G16) {
+    KvEncodeNvfp4G16RowWarp<128>(kr, lane, k_row, static_cast<uint8_t*>(key_cache) + row_index * 64,
+                                static_cast<uint8_t*>(k_side) + row_index * 8);
+    KvEncodeNvfp4G16RowWarp<128>(vr, lane, v_row, static_cast<uint8_t*>(value_cache) + row_index * 64,
+                                static_cast<uint8_t*>(v_side) + row_index * 8);
+  } else {
+    KvEncodeFp8RowWarp<128>(kr, lane, static_cast<uint8_t*>(key_cache) + row_index * 128,
+                            static_cast<__half*>(k_side) + row_index);
+    if constexpr (kKvType == RelKvType::kK8V4) {
+      // k_row is free again after the __syncwarp above; reuse it as the NVFP4 staging row.
+      KvEncodeNvfp4G16RowWarp<128>(vr, lane, k_row, static_cast<uint8_t*>(value_cache) + row_index * 64,
+                                   static_cast<uint8_t*>(v_side) + row_index * 8);
+    } else {
+      KvEncodeFp8RowWarp<128>(vr, lane, static_cast<uint8_t*>(value_cache) + row_index * 128,
+                              static_cast<__half*>(v_side) + row_index);
+    }
+  }
+}
+
+// One warp per (token, head) of the [num_tokens, 24 * 128] BF16 output. Order matches the unfused path:
+// zero invalid tokens -> inverse V rotation -> output gate -> NaN poison on a flagged error.
+__global__ void RelDynamicKvEpilogueKernel(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ gate,
+    const int32_t* __restrict__ cu_seqlens, const int32_t* __restrict__ seq_valid,
+    int batch_size, int num_tokens, bool rotate_v, const int32_t* __restrict__ err_flag,
+    int32_t* __restrict__ host_err_flag) {
+  constexpr int kR = 4;
+  const int64_t unit = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (unit >= static_cast<int64_t>(num_tokens) * 24) return;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  __nv_bfloat16* row = out + unit * 128;
+
+  const int32_t code = err_flag != nullptr ? *err_flag : 0;
+  if (code != 0) {
+    if (unit == 0 && lane == 0 && host_err_flag != nullptr) {
+      *reinterpret_cast<volatile int32_t*>(host_err_flag) = code;
+    }
+    const __nv_bfloat16 nan_v = __float2bfloat16(NAN);
+#pragma unroll
+    for (int r = 0; r < kR; ++r) row[lane + 32 * r] = nan_v;
+    return;
+  }
+
+  const int tok = static_cast<int>(unit / 24);
+  bool valid = tok < __ldg(cu_seqlens + batch_size);
+  if (valid && seq_valid != nullptr) {
+    valid = __ldg(seq_valid + RelFindSeqIndex(cu_seqlens, batch_size, tok)) != 0;
+  }
+  if (!valid) {
+#pragma unroll
+    for (int r = 0; r < kR; ++r) row[lane + 32 * r] = __float2bfloat16(0.0f);
+    return;
+  }
+  if (!rotate_v && gate == nullptr) return;
+
+  float y[kR];
+#pragma unroll
+  for (int r = 0; r < kR; ++r) y[r] = __bfloat162float(row[lane + 32 * r]);
+  if (rotate_v) {
+    KvNormalizedHadamardWarp<128>(y, lane);
+#pragma unroll
+    for (int r = 0; r < kR; ++r) y[r] = RelRoundBf16(y[r]);
+  }
+  if (gate != nullptr) {
+    const __nv_bfloat16* g = gate + unit * 128;
+#pragma unroll
+    for (int r = 0; r < kR; ++r) y[r] = y[r] / (1.0f + expf(-__bfloat162float(__ldg(g + lane + 32 * r))));
+  }
+#pragma unroll
+  for (int r = 0; r < kR; ++r) row[lane + 32 * r] = __float2bfloat16_rn(y[r]);
+}
+
 __device__ __forceinline__ float ReadRelHeadSink(
     const __nv_bfloat16* __restrict__ sink_raw, bool sink_per_token, int tok, int h, float lse) {
   if (sink_raw == nullptr) return (lse == -INFINITY) ? 0.0f : 1.0f;
@@ -4324,6 +4699,84 @@ __device__ __forceinline__ float ReadRelHeadSink(
   const int64_t idx = sink_per_token ? (static_cast<int64_t>(tok) * 24 + h) : static_cast<int64_t>(h);
   const float sink_v = __bfloat162float(__ldg(sink_raw + idx));
   return 1.0f / (1.0f + expf(-(lse - sink_v)));
+}
+
+constexpr bool RelUsesDynamicKvScales(RelKvType type) {
+  return type == RelKvType::kK8V4 || type == RelKvType::kInt8G64 ||
+         type == RelKvType::kFp8PerTokenHead || type == RelKvType::kInt8PerTokenHead ||
+         type == RelKvType::kNvfp4G16;
+}
+
+__device__ __forceinline__ float2 RelDecodeFp8Pair(uint16_t bits) {
+#if defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES)
+  return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3)));
+#else
+  return make_float2(KvDecodeFp8E4M3(static_cast<uint8_t>(bits)),
+                     KvDecodeFp8E4M3(static_cast<uint8_t>(bits >> 8)));
+#endif
+}
+
+__device__ __forceinline__ float RelDecodeFp4(uint32_t nibble) {
+  // Register-only lookup of twice the E2M1 magnitude, avoiding a local array.
+  const uint32_t magnitude = __byte_perm(0x03020100u, 0x0c080604u, nibble & 7u) & 255u;
+  const float value = static_cast<float>(magnitude) * 0.5f;
+  return __uint_as_float(__float_as_uint(value) | ((nibble & 8u) << 28));
+}
+
+template <RelKvType kKvType, bool kValue>
+__device__ __forceinline__ float4 RelLoadDynamicKv4(
+    const void* cache, const void* scales, int64_t row, int channel) {
+  static_assert(RelUsesDynamicKvScales(kKvType));
+  const auto* data = static_cast<const uint8_t*>(cache);
+  if constexpr (kKvType == RelKvType::kInt8G64 || kKvType == RelKvType::kInt8PerTokenHead) {
+    const uint32_t bits = __ldg(reinterpret_cast<const uint32_t*>(data + row * 128 + channel));
+    const float scale = kKvType == RelKvType::kInt8G64
+                            ? __half2float(__ldg(static_cast<const half*>(scales) + row * 2 + channel / 64))
+                            : __ldg(static_cast<const float*>(scales) + row);
+    return make_float4(static_cast<float>(static_cast<int8_t>(bits & 255u)) * scale,
+                       static_cast<float>(static_cast<int8_t>((bits >> 8) & 255u)) * scale,
+                       static_cast<float>(static_cast<int8_t>((bits >> 16) & 255u)) * scale,
+                       static_cast<float>(static_cast<int8_t>(bits >> 24)) * scale);
+  } else if constexpr ((kKvType == RelKvType::kK8V4 && kValue) || kKvType == RelKvType::kNvfp4G16) {
+    const uint16_t bits = __ldg(reinterpret_cast<const uint16_t*>(data + row * 64 + channel / 2));
+    const float scale = RelDecodeFp8Pair(__ldg(static_cast<const uint8_t*>(scales) + row * 8 + channel / 16)).x;
+    return make_float4(RelDecodeFp4(bits) * scale, RelDecodeFp4(bits >> 4) * scale,
+                       RelDecodeFp4(bits >> 8) * scale, RelDecodeFp4(bits >> 12) * scale);
+  } else {
+    const uint32_t bits = __ldg(reinterpret_cast<const uint32_t*>(data + row * 128 + channel));
+    const float scale = __half2float(__ldg(static_cast<const half*>(scales) + row));
+    const float2 a = RelDecodeFp8Pair(static_cast<uint16_t>(bits));
+    const float2 b = RelDecodeFp8Pair(static_cast<uint16_t>(bits >> 16));
+    return make_float4(a.x * scale, a.y * scale, b.x * scale, b.y * scale);
+  }
+}
+
+template <RelKvType kKvType, bool kValue>
+__device__ __forceinline__ uint4 RelLoadDynamicKv8(
+    const void* cache, const void* scales, int64_t element_offset) {
+  const int64_t row = element_offset / 128;
+  const int channel = static_cast<int>(element_offset % 128);
+  float4 a, b;
+  if constexpr (kKvType == RelKvType::kNvfp4G16) {
+    // Eight-channel-aligned tile loads share one group16 scale.
+    const uint32_t bits = __ldg(reinterpret_cast<const uint32_t*>(
+        static_cast<const uint8_t*>(cache) + row * 64 + channel / 2));
+    const float scale = RelDecodeFp8Pair(
+        __ldg(static_cast<const uint8_t*>(scales) + row * 8 + channel / 16)).x;
+    a = make_float4(RelDecodeFp4(bits) * scale, RelDecodeFp4(bits >> 4) * scale,
+                   RelDecodeFp4(bits >> 8) * scale, RelDecodeFp4(bits >> 12) * scale);
+    b = make_float4(RelDecodeFp4(bits >> 16) * scale, RelDecodeFp4(bits >> 20) * scale,
+                   RelDecodeFp4(bits >> 24) * scale, RelDecodeFp4(bits >> 28) * scale);
+  } else {
+    a = RelLoadDynamicKv4<kKvType, kValue>(cache, scales, row, channel);
+    b = RelLoadDynamicKv4<kKvType, kValue>(cache, scales, row, channel + 4);
+  }
+  const __nv_bfloat162 b0 = __floats2bfloat162_rn(a.x, a.y);
+  const __nv_bfloat162 b1 = __floats2bfloat162_rn(a.z, a.w);
+  const __nv_bfloat162 b2 = __floats2bfloat162_rn(b.x, b.y);
+  const __nv_bfloat162 b3 = __floats2bfloat162_rn(b.z, b.w);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1),
+                    *reinterpret_cast<const uint32_t*>(&b2), *reinterpret_cast<const uint32_t*>(&b3));
 }
 
 template <RelKvType kKvType>
@@ -4434,7 +4887,10 @@ __global__ __launch_bounds__(128) void RelDecodeSplitKvKernel(
     const int slot_lo = max(0, s_begin - page_k0);
     const int slot_hi = min(p.block_size, s_end - page_k0);
     const int64_t blk_base = static_cast<int64_t>(blk) * p.block_size;
-    for (int slot = slot_lo + warp; slot < slot_hi; slot += 4) {
+    // Warps own positions by k_pos % 4, so each warp accumulates the same tokens in the same order for any
+    // block_size (a per-page rotation would restart at every page boundary).
+    const int slot_first = slot_lo + ((warp - (page_k0 + slot_lo)) & 3);
+    for (int slot = slot_first; slot < slot_hi; slot += 4) {
       const int k_pos = page_k0 + slot;
       const int64_t kv_off = ((blk_base + slot) * 8 + hk) * 128 + lane * 4;
       float kv0, kv1, kv2, kv3, vv0, vv1, vv2, vv3;
@@ -4449,6 +4905,18 @@ __global__ __launch_bounds__(128) void RelDecodeSplitKvKernel(
         vv1 = static_cast<float>(static_cast<int8_t>((v_u32 >> 8) & 0xFFu)) * vs_reg[1];
         vv2 = static_cast<float>(static_cast<int8_t>((v_u32 >> 16) & 0xFFu)) * vs_reg[2];
         vv3 = static_cast<float>(static_cast<int8_t>(v_u32 >> 24)) * vs_reg[3];
+      } else if constexpr (RelUsesDynamicKvScales(kKvType)) {
+        const int64_t row = kv_off / 128;
+        const float4 k = RelLoadDynamicKv4<kKvType, false>(key_cache, p.k_dynamic_scale, row, lane * 4);
+        const float4 v = RelLoadDynamicKv4<kKvType, true>(value_cache, p.v_dynamic_scale, row, lane * 4);
+        kv0 = k.x;
+        kv1 = k.y;
+        kv2 = k.z;
+        kv3 = k.w;
+        vv0 = v.x;
+        vv1 = v.y;
+        vv2 = v.z;
+        vv3 = v.w;
       } else if constexpr (kKvType == RelKvType::kFp16) {
         const uint2 k_u2 = __ldg(reinterpret_cast<const uint2*>(static_cast<const half*>(key_cache) + kv_off));
         const half2 kh0 = *reinterpret_cast<const half2*>(&k_u2.x);
@@ -4721,7 +5189,10 @@ __global__ __launch_bounds__(128) void RelVerifyTcSplitKvKernel(
   const bool kv_ptr_aligned16 =
       ((reinterpret_cast<uintptr_t>(key_cache) & 15u) == 0) &&
       ((reinterpret_cast<uintptr_t>(value_cache) & 15u) == 0);
-  const bool use_cp_async_pipe = aligned_page_tiles && kv_ptr_aligned16 && ((n_begin & 31) == 0);
+  // Dynamic formats dequantize through RelLoadDynamicKv8, so they stay on the synchronous loader; the cp.async
+  // pipe stages raw int8 / 16-bit rows.
+  const bool use_cp_async_pipe = !RelUsesDynamicKvScales(kKvType) && aligned_page_tiles && kv_ptr_aligned16 &&
+                                 ((n_begin & 31) == 0);
 
   auto issue_v_tile_async = [&](int tile_n0, int stg) {
     const int page_idx = tile_n0 / p.block_size;
@@ -4824,6 +5295,9 @@ __global__ __launch_bounds__(128) void RelVerifyTcSplitKvKernel(
               const uint2 v_q8 = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(value_cache) + base));
               kv_u4 = UnpackPagedInt8x8RawBf16(k_q8);
               vv_u4 = UnpackPagedInt8x8RawBf16(v_q8);
+            } else if constexpr (RelUsesDynamicKvScales(kKvType)) {
+              kv_u4 = RelLoadDynamicKv8<kKvType, false>(key_cache, p.k_dynamic_scale, base);
+              vv_u4 = RelLoadDynamicKv8<kKvType, true>(value_cache, p.v_dynamic_scale, base);
             } else if constexpr (kFp16Kv) {
               kv_u4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const half*>(key_cache) + base));
               vv_u4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const half*>(value_cache) + base));
@@ -4856,6 +5330,9 @@ __global__ __launch_bounds__(128) void RelVerifyTcSplitKvKernel(
                   const uint2 v_q8 = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(value_cache) + base));
                   kv_u4 = UnpackPagedInt8x8RawBf16(k_q8);
                   vv_u4 = UnpackPagedInt8x8RawBf16(v_q8);
+                } else if constexpr (RelUsesDynamicKvScales(kKvType)) {
+                  kv_u4 = RelLoadDynamicKv8<kKvType, false>(key_cache, p.k_dynamic_scale, base);
+                  vv_u4 = RelLoadDynamicKv8<kKvType, true>(value_cache, p.v_dynamic_scale, base);
                 } else if constexpr (kFp16Kv) {
                   kv_u4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const half*>(key_cache) + base));
                   vv_u4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const half*>(value_cache) + base));
@@ -5456,8 +5933,9 @@ __global__ __launch_bounds__((kBlockM / 16) * 96, (kBlockM == 32) ? 2 : 1) void 
     }
   };
 
-  const bool use_cp_async_pipe =
-      (kBlockM == 64) && aligned_page_tiles && kv_ptr_aligned16 && ((kv_begin & 31) == 0);
+  // Dynamic formats dequantize through RelLoadDynamicKv8 on the synchronous loader (see RelVerifyTcSplitKvKernel).
+  const bool use_cp_async_pipe = (kBlockM == 64) && !RelUsesDynamicKvScales(kKvType) && aligned_page_tiles &&
+                                 kv_ptr_aligned16 && ((kv_begin & 31) == 0);
   if constexpr (kBlockM == 64) {
     if (use_cp_async_pipe && kv_begin < kv_end) {
       issue_pf_tile_async(kv_begin, 0);
@@ -5518,6 +5996,9 @@ __global__ __launch_bounds__((kBlockM / 16) * 96, (kBlockM == 32) ? 2 : 1) void 
               const uint2 v_q8 = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(value_cache) + base));
               kv_u4 = UnpackPagedInt8x8RawBf16(k_q8);
               vv_u4 = UnpackPagedInt8x8RawBf16(v_q8);
+            } else if constexpr (RelUsesDynamicKvScales(kKvType)) {
+              kv_u4 = RelLoadDynamicKv8<kKvType, false>(key_cache, p.k_dynamic_scale, base);
+              vv_u4 = RelLoadDynamicKv8<kKvType, true>(value_cache, p.v_dynamic_scale, base);
             } else if constexpr (kFp16Kv) {
               kv_u4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const half*>(key_cache) + base));
               vv_u4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const half*>(value_cache) + base));
@@ -5548,6 +6029,9 @@ __global__ __launch_bounds__((kBlockM / 16) * 96, (kBlockM == 32) ? 2 : 1) void 
                   const uint2 v_q8 = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(value_cache) + base));
                   kv_u4 = UnpackPagedInt8x8RawBf16(k_q8);
                   vv_u4 = UnpackPagedInt8x8RawBf16(v_q8);
+                } else if constexpr (RelUsesDynamicKvScales(kKvType)) {
+                  kv_u4 = RelLoadDynamicKv8<kKvType, false>(key_cache, p.k_dynamic_scale, base);
+                  vv_u4 = RelLoadDynamicKv8<kKvType, true>(value_cache, p.v_dynamic_scale, base);
                 } else if constexpr (kFp16Kv) {
                   kv_u4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const half*>(key_cache) + base));
                   vv_u4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const half*>(value_cache) + base));
@@ -5907,7 +6391,10 @@ int ChooseRelDecodeSplits(const RelPagedAttentionParams& p) {
                             ? std::max(1, p.batch_size * p.kv_num_heads)
                             : std::max(1, p.num_tokens * p.kv_num_heads);
   const int splits_per_wave = std::max(1, p.sm_count / base_ctas);
-  const int target_splits = std::max(1, (p.sm_count * 3) / base_ctas);
+  const bool extra_wave = eff_kv >= 16384 &&
+                          (p.kv_type == RelKvType::kBf16 || p.kv_type == RelKvType::kK8V4 ||
+                           p.kv_type == RelKvType::kNvfp4G16);
+  const int target_splits = std::max(1, (p.sm_count * (extra_wave ? 4 : 3)) / base_ctas);
   const int max_by_len = (eff_kv + 63) / 64;
   int raw = std::clamp(std::min(target_splits, max_by_len), 1, 64);
   if (raw > splits_per_wave) {
@@ -5939,9 +6426,9 @@ Status GetPagedAttentionBf16TcSupport(int device_id, bool& supported) {
   return Status::OK();
 }
 
-size_t GetRelPagedAttentionWorkspaceBytes(const RelPagedAttentionParams& p) {
-  const size_t q_bytes = RelAlign256(static_cast<size_t>(p.num_tokens) * 24 * 128 * sizeof(__nv_bfloat16));
-  const size_t r_bytes = RelAlign256(static_cast<size_t>(p.num_tokens) * 24 * 16 * sizeof(float));
+size_t GetRelPagedAttentionWorkspaceBytes(const RelPagedAttentionParams& p, bool prepared) {
+  const size_t q_bytes = prepared ? 0 : RelAlign256(static_cast<size_t>(p.num_tokens) * 24 * 128 * sizeof(__nv_bfloat16));
+  const size_t r_bytes = prepared ? 0 : RelAlign256(static_cast<size_t>(p.num_tokens) * 24 * 16 * sizeof(float));
   if (p.max_query_len_bound <= 16) {
     size_t split_bytes = 0;
     const int splits = ChooseRelDecodeSplits(p);
@@ -5954,21 +6441,79 @@ size_t GetRelPagedAttentionWorkspaceBytes(const RelPagedAttentionParams& p) {
   return q_bytes + r_bytes;
 }
 
+Status PrepareRelPagedAttentionQkv(
+    cudaStream_t stream, const void* q, const void* k, const void* v, const void* r,
+    const float* q_clip_scale, const float* r_clip_scale, const int64_t* position_ids,
+    const int32_t* cu_seqlens, const int32_t* past_seqlens, const int32_t* block_table,
+    const RelPagedAttentionParams& p, void* q_prepared, void* k_prepared, void* v_prepared,
+    float* r_prepared) {
+  RelAttnPrologueKernel<RelKvType::kBf16, true><<<dim3(p.num_tokens, 8), 128, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),
+      static_cast<const __nv_bfloat16*>(v), static_cast<const __nv_bfloat16*>(r),
+      q_clip_scale, r_clip_scale, position_ids, cu_seqlens, past_seqlens, nullptr, block_table,
+      static_cast<__nv_bfloat16*>(q_prepared), r_prepared, k_prepared, v_prepared,
+      nullptr, nullptr, p);
+  return CUDA_CALL(cudaGetLastError());
+}
+
+Status PrepareRelPagedAttentionDynamicKv(
+    cudaStream_t stream, const void* q, const void* k, const void* v, const void* r,
+    const float* q_clip_scale, const float* r_clip_scale, const int64_t* position_ids,
+    const int32_t* cu_seqlens, const int32_t* past_seqlens, const int32_t* block_table,
+    const int32_t* seq_valid, const RelPagedAttentionParams& p, bool rotate_k, bool rotate_v,
+    void* q_prepared, float* r_prepared, void* key_cache, void* value_cache, int32_t* err_flag) {
+  ORT_RETURN_IF_NOT(p.k_dynamic_scale != nullptr && p.v_dynamic_scale != nullptr,
+                    "Fused dynamic KV prologue requires K and V scale planes.");
+  if (p.num_tokens <= 0) return Status::OK();
+  const dim3 grid(p.num_tokens, 8);
+  auto* k_side = const_cast<void*>(p.k_dynamic_scale);
+  auto* v_side = const_cast<void*>(p.v_dynamic_scale);
+#define ORT_REL_DYNAMIC_PROLOGUE(TYPE)                                                                         \
+  RelAttnDynamicKvPrologueKernel<TYPE><<<grid, 128, 0, stream>>>(                                            \
+      static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),                            \
+      static_cast<const __nv_bfloat16*>(v), static_cast<const __nv_bfloat16*>(r), q_clip_scale, r_clip_scale, \
+      position_ids, cu_seqlens, past_seqlens, block_table, seq_valid, static_cast<__nv_bfloat16*>(q_prepared), \
+      r_prepared, key_cache, value_cache, k_side, v_side, err_flag, rotate_k, rotate_v, p)
+  if (p.kv_type == RelKvType::kInt8G64) {
+    ORT_REL_DYNAMIC_PROLOGUE(RelKvType::kInt8G64);
+  } else if (p.kv_type == RelKvType::kK8V4) {
+    ORT_REL_DYNAMIC_PROLOGUE(RelKvType::kK8V4);
+  } else if (p.kv_type == RelKvType::kFp8PerTokenHead) {
+    ORT_REL_DYNAMIC_PROLOGUE(RelKvType::kFp8PerTokenHead);
+  } else if (p.kv_type == RelKvType::kInt8PerTokenHead) {
+    ORT_REL_DYNAMIC_PROLOGUE(RelKvType::kInt8PerTokenHead);
+  } else if (p.kv_type == RelKvType::kNvfp4G16) {
+    ORT_REL_DYNAMIC_PROLOGUE(RelKvType::kNvfp4G16);
+  } else {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "Unsupported fused dynamic KV prologue format.");
+  }
+#undef ORT_REL_DYNAMIC_PROLOGUE
+  return CUDA_CALL(cudaGetLastError());
+}
+
+Status LaunchRelDynamicKvEpilogue(
+    cudaStream_t stream, void* attn_out, const void* gate, const int32_t* cu_seqlens, const int32_t* seq_valid,
+    int batch_size, int num_tokens, bool rotate_v, const int32_t* err_flag, int32_t* host_err_flag) {
+  if (num_tokens <= 0) return Status::OK();
+  constexpr int kWarpsPerBlock = 8;
+  const int64_t units = static_cast<int64_t>(num_tokens) * 24;
+  const int blocks = static_cast<int>((units + kWarpsPerBlock - 1) / kWarpsPerBlock);
+  RelDynamicKvEpilogueKernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+      static_cast<__nv_bfloat16*>(attn_out), static_cast<const __nv_bfloat16*>(gate), cu_seqlens, seq_valid,
+      batch_size, num_tokens, rotate_v, err_flag, host_err_flag);
+  return CUDA_CALL(cudaGetLastError());
+}
+
 template <RelKvType kKvType>
-Status LaunchRelPagedAttentionTyped(
+Status LaunchRelPagedAttentionPreparedTyped(
     cudaStream_t stream,
-    const void* q_raw,
-    const void* k_in,
-    const void* v_in,
-    const void* r_raw,
+    const __nv_bfloat16* q_prep,
+    const float* r_prep,
     const void* gate_raw,
     const void* sink_raw,
-    const float* q_clip_scale,
-    const float* r_clip_scale,
     const float* rel_bias,
-    const int64_t* position_ids,
-    void* key_cache,
-    void* value_cache,
+    const void* key_cache,
+    const void* value_cache,
     const float* k_scale,
     const float* v_scale,
     const int32_t* cu_seqlens,
@@ -5983,24 +6528,9 @@ Status LaunchRelPagedAttentionTyped(
   const float* vs = kInt8Kv ? v_scale : nullptr;
 
   uint8_t* ws = static_cast<uint8_t*>(workspace);
-  __nv_bfloat16* q_prep = reinterpret_cast<__nv_bfloat16*>(ws);
-  ws += RelAlign256(static_cast<size_t>(p.num_tokens) * 24 * 128 * sizeof(__nv_bfloat16));
-  float* r_prep = reinterpret_cast<float*>(ws);
-  ws += RelAlign256(static_cast<size_t>(p.num_tokens) * 24 * 16 * sizeof(float));
-
   // Zero-initialize output so any malformed sequence metadata yields documented zero output instead of stale data.
   CUDA_RETURN_IF_ERROR(
       cudaMemsetAsync(attn_out, 0, static_cast<size_t>(p.num_tokens) * 24 * 128 * sizeof(__nv_bfloat16), stream));
-
-  const dim3 prologue_grid(static_cast<unsigned int>(p.num_tokens), 8u);
-  RelAttnPrologueKernel<kKvType><<<prologue_grid, 128, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(q_raw),
-      static_cast<const __nv_bfloat16*>(k_in),
-      static_cast<const __nv_bfloat16*>(v_in),
-      static_cast<const __nv_bfloat16*>(r_raw),
-      q_clip_scale, r_clip_scale, position_ids, cu_seqlens, past_seqlens, sequence_validity, block_table,
-      q_prep, r_prep, key_cache, value_cache, ks, vs, p);
-  CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
   if (p.max_query_len_bound <= 16) {
     const int num_splits = ChooseRelDecodeSplits(p);
@@ -6096,6 +6626,67 @@ Status LaunchRelPagedAttentionTyped(
   return Status::OK();
 }
 
+Status LaunchRelPagedAttentionPreparedCuda(
+    cudaStream_t stream, const void* q_prepared, const float* r_prepared, const float* rel_bias,
+    const void* sink, const void* key_cache, const void* value_cache,
+    const int32_t* cu_seqlens, const int32_t* past_seqlens, const int32_t* block_table,
+    const RelPagedAttentionParams& p, void* workspace, void* attn_out) {
+  ORT_RETURN_IF_NOT(RelUsesDynamicKvScales(p.kv_type) && p.k_dynamic_scale && p.v_dynamic_scale,
+                    "Prepared relative attention requires a supported dynamic KV format and its scales.");
+  if (p.kv_type == RelKvType::kInt8G64) {
+    return LaunchRelPagedAttentionPreparedTyped<RelKvType::kInt8G64>(
+        stream, static_cast<const __nv_bfloat16*>(q_prepared), r_prepared, nullptr, sink, rel_bias,
+        key_cache, value_cache, nullptr, nullptr, cu_seqlens, past_seqlens, nullptr, block_table, p, workspace,
+        attn_out);
+  }
+  if (p.kv_type == RelKvType::kFp8PerTokenHead) {
+    return LaunchRelPagedAttentionPreparedTyped<RelKvType::kFp8PerTokenHead>(
+        stream, static_cast<const __nv_bfloat16*>(q_prepared), r_prepared, nullptr, sink, rel_bias,
+        key_cache, value_cache, nullptr, nullptr, cu_seqlens, past_seqlens, nullptr, block_table, p, workspace,
+        attn_out);
+  }
+  if (p.kv_type == RelKvType::kInt8PerTokenHead) {
+    return LaunchRelPagedAttentionPreparedTyped<RelKvType::kInt8PerTokenHead>(
+        stream, static_cast<const __nv_bfloat16*>(q_prepared), r_prepared, nullptr, sink, rel_bias,
+        key_cache, value_cache, nullptr, nullptr, cu_seqlens, past_seqlens, nullptr, block_table, p, workspace,
+        attn_out);
+  }
+  if (p.kv_type == RelKvType::kNvfp4G16) {
+    return LaunchRelPagedAttentionPreparedTyped<RelKvType::kNvfp4G16>(
+        stream, static_cast<const __nv_bfloat16*>(q_prepared), r_prepared, nullptr, sink, rel_bias,
+        key_cache, value_cache, nullptr, nullptr, cu_seqlens, past_seqlens, nullptr, block_table, p, workspace,
+        attn_out);
+  }
+  return LaunchRelPagedAttentionPreparedTyped<RelKvType::kK8V4>(
+      stream, static_cast<const __nv_bfloat16*>(q_prepared), r_prepared, nullptr, sink, rel_bias,
+      key_cache, value_cache, nullptr, nullptr, cu_seqlens, past_seqlens, nullptr, block_table, p, workspace,
+        attn_out);
+}
+
+template <RelKvType kKvType>
+Status LaunchRelPagedAttentionTyped(
+    cudaStream_t stream, const void* q_raw, const void* k_in, const void* v_in, const void* r_raw,
+    const void* gate_raw, const void* sink_raw, const float* q_clip_scale, const float* r_clip_scale,
+    const float* rel_bias, const int64_t* position_ids, void* key_cache, void* value_cache,
+    const float* k_scale, const float* v_scale,
+    const int32_t* cu_seqlens, const int32_t* past_seqlens, const int32_t* sequence_validity,
+    const int32_t* block_table, const RelPagedAttentionParams& p, void* workspace, void* attn_out) {
+  uint8_t* ws = static_cast<uint8_t*>(workspace);
+  auto* q_prep = reinterpret_cast<__nv_bfloat16*>(ws);
+  ws += RelAlign256(static_cast<size_t>(p.num_tokens) * 24 * 128 * sizeof(__nv_bfloat16));
+  auto* r_prep = reinterpret_cast<float*>(ws);
+  ws += RelAlign256(static_cast<size_t>(p.num_tokens) * 24 * 16 * sizeof(float));
+  RelAttnPrologueKernel<kKvType><<<dim3(p.num_tokens, 8), 128, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(q_raw), static_cast<const __nv_bfloat16*>(k_in),
+      static_cast<const __nv_bfloat16*>(v_in), static_cast<const __nv_bfloat16*>(r_raw),
+      q_clip_scale, r_clip_scale, position_ids, cu_seqlens, past_seqlens, sequence_validity, block_table,
+      q_prep, r_prep, key_cache, value_cache, k_scale, v_scale, p);
+  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  return LaunchRelPagedAttentionPreparedTyped<kKvType>(
+      stream, q_prep, r_prep, gate_raw, sink_raw, rel_bias, key_cache, value_cache, k_scale, v_scale,
+      cu_seqlens, past_seqlens, sequence_validity, block_table, p, ws, attn_out);
+}
+
 Status LaunchRelPagedAttentionCuda(
     cudaStream_t stream,
     const void* q_raw,
@@ -6120,6 +6711,13 @@ Status LaunchRelPagedAttentionCuda(
     void* workspace,
     void* attn_out) {
   switch (p.kv_type) {
+    case RelKvType::kK8V4:
+    case RelKvType::kInt8G64:
+    case RelKvType::kFp8PerTokenHead:
+    case RelKvType::kInt8PerTokenHead:
+    case RelKvType::kNvfp4G16:
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "Dynamic KV formats require prepared relative attention inputs.");
     case RelKvType::kInt8:
       return LaunchRelPagedAttentionTyped<RelKvType::kInt8>(
           stream, q_raw, k_in, v_in, r_raw, gate_raw, sink_raw, q_clip_scale, r_clip_scale, rel_pos_table, position_ids,

@@ -48,7 +48,10 @@ Status SparseQkvToContext(
     float* partial_out,
     float* partial_max,
     float* partial_sum,
-    int num_splits);
+    int num_splits,
+    const TCACHE* key_cache_host = nullptr,
+    const TCACHE* value_cache_host = nullptr,
+    int num_host_blocks = 0);
 
 }  // namespace cuda
 }  // namespace contrib

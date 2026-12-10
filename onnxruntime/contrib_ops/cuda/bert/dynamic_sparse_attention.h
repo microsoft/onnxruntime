@@ -10,6 +10,7 @@
 #include "contrib_ops/cuda/cuda_session_options.h"
 #include "contrib_ops/cuda/utils/per_thread_side_lanes.h"
 #include "contrib_ops/cpu/bert/dynamic_sparse_attention_helper.h"
+#include "contrib_ops/cuda/bert/dynamic_sparse_attention_impl.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -43,6 +44,7 @@ class DynamicSparseAttention final : public onnxruntime::cuda::CudaKernel {
   int decode_int8_tc_tiles_per_split_;
   int kv_hot_cache_tokens_;
   bool kv_stream_log_;
+  DsaDynamicKvMode dynamic_kv_mode_{DsaDynamicKvMode::kNone};
   DynamicSparseAttentionMode attention_mode_;
   DynamicSparseAttentionKvSource selected_kv_source_;
   bool validation_side_stream_;

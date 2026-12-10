@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "contrib_ops/cpu/bert/paged_attention_helper.h"
+#include "core/framework/kv_cache_format.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -19,8 +20,10 @@ namespace cuda {
       kCudaExecutionProvider,                                                 \
       (*KernelDefBuilder::Create())                                           \
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())              \
-          .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<TCACHE>())   \
-          .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>()) \
+          .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<TCACHE>()) \
+          .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<TCACHE>()) \
+          .TypeConstraint("T_K_SCALE", BuildKernelDefConstraints<float, MLFloat16, uint8_t>()) \
+          .TypeConstraint("T_V_SCALE", BuildKernelDefConstraints<float, MLFloat16, uint8_t>()) \
           .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())        \
           .InputMemoryType(OrtMemTypeCPUInput, 21)                            \
           .Alias(3, 1)                                                        \
@@ -85,6 +88,33 @@ SparsePagedAttention<T, TCACHE>::SparsePagedAttention(const OpKernelInfo& info)
       info.GetAttrOrDefault<std::string>("k_quant_type", "NONE"));
   v_quant_type_ = StringToKVQuantizationType(
       info.GetAttrOrDefault<std::string>("v_quant_type", "NONE"));
+  if (!IsStaticScaleKVQuantizationType(k_quant_type_) || !IsStaticScaleKVQuantizationType(v_quant_type_)) {
+    ORT_NOT_IMPLEMENTED("SparsePagedAttention (CUDA): k_quant_type / v_quant_type must be NONE, PER_TENSOR or "
+                        "PER_CHANNEL.");
+  }
+  {
+    // Runtime KV formats: only the native activation type and static-scale int8 are implemented here.
+    constexpr int32_t kIoType =
+        std::is_same_v<T, BFloat16> ? kv_cache::kDataTypeBFloat16 : kv_cache::kDataTypeFloat16;
+    for (const char* attr : {"k_cache_format", "v_cache_format"}) {
+      const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
+      if (spec.empty()) continue;
+      kv_cache::KvFormat fmt;
+      std::string err;
+      ORT_ENFORCE(kv_cache::ParseKvFormat(spec, fmt, err), "SparsePagedAttention: invalid ", attr, " '", spec,
+                  "': ", err);
+      if (fmt.IsAuto()) continue;
+      const auto codec = kv_cache::ClassifyKvSideCodec(fmt, kIoType);
+      const bool ok = !codec.rotate_hadamard &&
+                      (codec.kind == kv_cache::KvSideCodecKind::kInt8StaticFp32 ||
+                       kv_cache::KvSideCodecStorageType(codec.kind) == kIoType);
+      if (!ok) {
+        ORT_NOT_IMPLEMENTED("SparsePagedAttention (CUDA): ", attr, " '", spec,
+                            "' is not implemented; supported formats are the native activation type and int8 "
+                            "with fp32 PER_TENSOR / PER_CHANNEL scales.");
+      }
+    }
+  }
 
   const std::string attention_mode =
       info.GetAttrOrDefault<std::string>("attention_mode", "selected_only");
@@ -136,6 +166,21 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
   const Tensor* k_scale = context->Input<Tensor>(19);
   const Tensor* v_scale = context->Input<Tensor>(20);
   const Tensor* attention_metadata = context->Input<Tensor>(21);
+  const Tensor* key_cache_host = context->InputCount() > 22 ? context->Input<Tensor>(22) : nullptr;
+  const Tensor* value_cache_host = context->InputCount() > 23 ? context->Input<Tensor>(23) : nullptr;
+  if ((context->InputCount() > 24 && context->Input<Tensor>(24) != nullptr) ||
+      (context->InputCount() > 25 && context->Input<Tensor>(25) != nullptr)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "SparsePagedAttention (CUDA): host-tier side planes (k_scale_host / v_scale_host) are "
+                           "not implemented.");
+  }
+  ORT_RETURN_IF((key_cache_host == nullptr) != (value_cache_host == nullptr),
+                "SparsePagedAttention: key_cache_host and value_cache_host must be provided together.");
+  ORT_RETURN_IF(key_cache_host != nullptr &&
+                    (key_cache_host->Shape().NumDimensions() != 4 ||
+                     value_cache_host->Shape().NumDimensions() != 4 ||
+                     key_cache_host->Shape()[0] != value_cache_host->Shape()[0]),
+                "SparsePagedAttention: host-tier caches must be rank 4 with the same number of blocks.");
 
   auto& device_prop = GetDeviceProp();
   PagedAttentionParameters parameters;
@@ -344,6 +389,12 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
   data.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
 
   auto ort_stream = GetOrtStream(context);
+  const int num_host_blocks = key_cache_host != nullptr ? static_cast<int>(key_cache_host->Shape().GetDims()[0]) : 0;
+  if (key_cache_host != nullptr) {
+    if (auto store = GetKvBlockStore(); store != nullptr) {
+      store->RecordSelectiveCall();
+    }
+  }
   return SparseQkvToContext<CudaT, CudaTCache>(
       device_prop, ort_stream.get(), parameters, data,
       selected_indices->Data<int32_t>(), selected_counts->Data<int32_t>(),
@@ -358,7 +409,10 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
                                    : auxiliary_lengths->Data<int32_t>(),
       auxiliary_capacity, auxiliary_num_heads, attention_mode_,
       selected_kv_source_, auxiliary_kv_shared_, partial_out.get(),
-      partial_max.get(), partial_sum.get(), num_splits);
+      partial_max.get(), partial_sum.get(), num_splits,
+      key_cache_host == nullptr ? nullptr : reinterpret_cast<const CudaTCache*>(key_cache_host->Data<TCACHE>()),
+      value_cache_host == nullptr ? nullptr : reinterpret_cast<const CudaTCache*>(value_cache_host->Data<TCACHE>()),
+      num_host_blocks);
 }
 
 }  // namespace cuda
