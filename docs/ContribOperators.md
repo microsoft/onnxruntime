@@ -2781,7 +2781,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>pending_count</tt> (optional) : TI</dt>
 <dd>Number of leading pending transitions to fold into initial_state for each request, shape (batch_size). Clamped on device to [0, state_update_capacity].</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : TI</dt>
-<dd>Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear order is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order), with state_update_capacity <= 32. Supported on CPU and CUDA (head_size_qk in {64, 128, 256}); unsupported on WebGPU.</dd>
+<dd>Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear order is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order), with state_update_capacity <= 32. Supported on CPU and CUDA (head_size_qk in {64, 128, 256}); unsupported on WebGPU. The CUDA EP validates the values before each run except while capturing a CUDA graph, so a replayed graph does not validate them; its kernels then treat any parent outside [-1, t) as -1.</dd>
 </dl>
 
 #### Outputs (1 - 3)
@@ -7015,7 +7015,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>position_ids</tt> (optional) : TI64</dt>
 <dd>Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus the offset of the token within its sequence. Values must be non-negative. Only the log temperature reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : S</dt>
-<dd>Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position attention.</dd>
+<dd>Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position attention. The CUDA EP validates the values before each run except while capturing a CUDA graph, so a replayed graph does not validate them; its kernels then treat any parent outside [-1, t) as -1.</dd>
 </dl>
 
 #### Outputs (1 - 3)
@@ -10215,7 +10215,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>pending_count</tt> (optional) : M</dt>
 <dd>Optional device int32 tensor with shape (batch_size): number of leading pending_state_update slots to apply per request. Required exactly when pending_state_update is present.</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : M</dt>
-<dd>Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear order is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order). Supported on CPU and CUDA (basic mode, dilation=1, kernel_size<=8).</dd>
+<dd>Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear order is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order). Supported on CPU and CUDA (basic mode, dilation=1, kernel_size<=8). The CUDA EP validates the values before each run except while capturing a CUDA graph, so a replayed graph does not validate them; its kernels then treat any parent outside [-1, t) as -1.</dd>
 </dl>
 
 #### Outputs (2 - 3)

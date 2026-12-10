@@ -13,11 +13,12 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
-from unittest import mock
 
 import numpy as np
 import onnx
@@ -43,6 +44,39 @@ def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
     shifted = x - np.max(x, axis=axis, keepdims=True)
     ex = np.exp(shifted)
     return ex / np.sum(ex, axis=axis, keepdims=True)
+
+
+def _round_to_bf16(x: np.ndarray) -> np.ndarray:
+    """Rounds to the nearest BF16 value (ties to even) like Cast, keeping float32 storage."""
+    bits = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return rounded.astype(np.uint32).view(np.float32)
+
+
+def _cuda_compute_capability(ort) -> tuple[int, int] | None:
+    """Returns the compute capability of the first CUDA device, or None if it cannot be determined."""
+    for device in ort.get_ep_devices():
+        if device.ep_name == "CUDAExecutionProvider":
+            value = device.ep_metadata.get("cuda_compute_capability")
+            if value:
+                major, minor = value.split(".")
+                return int(major), int(minor)
+    names = (
+        ("cudart64_13.dll", "cudart64_12.dll") if sys.platform == "win32" else ("libcudart.so.13", "libcudart.so.12")
+    )
+    for name in names:
+        try:
+            cudart = ctypes.CDLL(name)
+        except OSError:
+            continue
+        major, minor = ctypes.c_int(), ctypes.c_int()
+        # cudaDevAttrComputeCapabilityMajor = 75 and cudaDevAttrComputeCapabilityMinor = 76.
+        if (
+            cudart.cudaDeviceGetAttribute(ctypes.byref(major), 75, 0) == 0
+            and cudart.cudaDeviceGetAttribute(ctypes.byref(minor), 76, 0) == 0
+        ):
+            return major.value, minor.value
+    return None
 
 
 def _load_ort_with_cuda_plugin():
@@ -109,7 +143,7 @@ def _run_paged_attention_capture_backend(
         with tempfile.TemporaryFile() as captured:
             os.dup2(captured.fileno(), 1)
             try:
-                with mock.patch.dict(os.environ, {"ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO": "1"}):
+                with unittest.mock.patch.dict(os.environ, {"ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO": "1"}):
                     sess = _make_cuda_session(ort, model_proto, config_entries=config_entries)
                     if sess is None:
                         return None, None
@@ -141,6 +175,111 @@ def _ancestors(parents: list[int], u: int) -> list[int]:
         cur = nxt if nxt < cur else -1
     chain.reverse()
     return chain
+
+
+_SHORT_GEMM_ROWS = (9, 16, 24, 32)
+_SHORT_GEMM_RECEIPT = "kernel=int4 tc short GEMM"
+
+
+def _short_gemm_worker():
+    """Runs FP16 and BF16 INT4 MatMulNBits for every row count in _SHORT_GEMM_ROWS, announcing each case."""
+    ort = _load_ort_with_cuda_plugin()
+    ep_devs = [d for d in ort.get_ep_devices() if d.ep_name == "CUDAExecutionProvider"]
+    if not ep_devs:
+        print("SKIP", flush=True)
+        return
+    capability = _cuda_compute_capability(ort)
+    print(f"CAPABILITY {capability[0]}.{capability[1]}" if capability else "CAPABILITY unknown", flush=True)
+
+    rng = np.random.default_rng(43)
+    # N=256 and N=5120 select 8 and 4 K-warps.
+    for n_cols in (256, 5120):
+        k_cols = 512
+        weights = rng.integers(0, 256, (n_cols, k_cols // 32, 16), dtype=np.uint8)
+        q = np.empty((n_cols, k_cols), dtype=np.float64)
+        q[:, 0::2] = (weights & 0x0F).reshape(n_cols, k_cols // 2)
+        q[:, 1::2] = (weights >> 4).reshape(n_cols, k_cols // 2)
+        raw_scales = rng.uniform(0.002, 0.02, (n_cols, k_cols // 32)) * rng.choice((-1.0, 1.0), (n_cols, k_cols // 32))
+        so = ort.SessionOptions()
+        so.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
+        so.add_provider_for_devices([ep_devs[0]], {})
+
+        scales_fp16 = raw_scales.astype(np.float16)
+        deq_fp16 = (q - 8.0) * np.repeat(scales_fp16.astype(np.float64), 32, axis=1)
+        g_fp16 = helper.make_graph(
+            [
+                helper.make_node(
+                    "MatMulNBits",
+                    ["A", "B", "scales"],
+                    ["Y"],
+                    domain="com.microsoft",
+                    N=n_cols,
+                    K=k_cols,
+                    bits=4,
+                    block_size=32,
+                )
+            ],
+            "fp16_short_gemm",
+            [helper.make_tensor_value_info("A", TensorProto.FLOAT16, ["M", k_cols])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT16, ["M", n_cols])],
+            [
+                helper.make_tensor("B", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
+                helper.make_tensor(
+                    "scales", TensorProto.FLOAT16, list(scales_fp16.shape), scales_fp16.tobytes(), raw=True
+                ),
+            ],
+        )
+        m_fp16 = helper.make_model(
+            g_fp16, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+        sess_fp16 = ort.InferenceSession(m_fp16.SerializeToString(), sess_options=so)
+        for m_rows in _SHORT_GEMM_ROWS:
+            a_fp16 = rng.standard_normal((m_rows, k_cols)).astype(np.float16)
+            print(f"CASE fp16 N={n_cols} M={m_rows}", flush=True)
+            (actual,) = sess_fp16.run(None, {"A": a_fp16})
+            expected = (a_fp16.astype(np.float64) @ deq_fp16.T).astype(np.float16)
+            np.testing.assert_allclose(actual, expected, rtol=5e-3, atol=5e-3, err_msg=f"fp16 N={n_cols} M={m_rows}")
+
+        # BF16-representable values make the graph's Cast to BF16 exact, so both paths see identical inputs.
+        scales_bf16_f32 = _round_to_bf16(raw_scales)
+        scales_bf16_u16 = (scales_bf16_f32.view(np.uint32) >> 16).astype(np.uint16)
+        deq_bf16 = (q - 8.0) * np.repeat(scales_bf16_f32.astype(np.float64), 32, axis=1)
+        g_bf16 = helper.make_graph(
+            [
+                helper.make_node("Cast", ["A"], ["A_bf16"], to=TensorProto.BFLOAT16),
+                helper.make_node(
+                    "MatMulNBits",
+                    ["A_bf16", "B", "scales"],
+                    ["Y_bf16"],
+                    domain="com.microsoft",
+                    N=n_cols,
+                    K=k_cols,
+                    bits=4,
+                    block_size=32,
+                ),
+                helper.make_node("Cast", ["Y_bf16"], ["Y"], to=TensorProto.FLOAT),
+            ],
+            "bf16_short_gemm",
+            [helper.make_tensor_value_info("A", TensorProto.FLOAT, ["M", k_cols])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n_cols])],
+            [
+                helper.make_tensor("B", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
+                helper.make_tensor(
+                    "scales", TensorProto.BFLOAT16, list(scales_bf16_u16.shape), scales_bf16_u16.tobytes(), raw=True
+                ),
+            ],
+        )
+        m_bf16 = helper.make_model(
+            g_bf16, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+        sess_bf16 = ort.InferenceSession(m_bf16.SerializeToString(), sess_options=so)
+        for m_rows in _SHORT_GEMM_ROWS:
+            a_bf16 = _round_to_bf16(rng.standard_normal((m_rows, k_cols)))
+            print(f"CASE bf16 N={n_cols} M={m_rows}", flush=True)
+            (actual,) = sess_bf16.run(None, {"A": a_bf16})
+            expected = a_bf16.astype(np.float64) @ deq_bf16.T
+            np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2, err_msg=f"bf16 N={n_cols} M={m_rows}")
+    print("DONE", flush=True)
 
 
 class TestUBTreeCudaOps(unittest.TestCase):
@@ -967,100 +1106,52 @@ class TestUBTreeCudaOps(unittest.TestCase):
             # Identical Q/K/V and identical ancestor chains [0, 1] vs [0, 2] at depth 1 must produce identical outputs!
             np.testing.assert_allclose(out_rot[1], out_rot[2], rtol=1e-3, atol=1e-3)
 
-    def test_matmul_nbits_fp16_and_bf16_short_gemm_m9_to_32(self):
-        # Verify FP16 and BF16 Tensor-Core INT4 ShortGemm across M in {9, 16, 24, 32} (both KWarps=8 and KWarps=4).
-        rng = np.random.default_rng(43)
-        for n_cols in (256, 5120):
-            k_cols = 512
-            weights = rng.integers(0, 256, (n_cols, k_cols // 32, 16), dtype=np.uint8)
-            q = np.empty((n_cols, k_cols), dtype=np.float64)
-            q[:, 0::2] = (weights & 0x0F).reshape(n_cols, k_cols // 2)
-            q[:, 1::2] = (weights >> 4).reshape(n_cols, k_cols // 2)
-            raw_scales = rng.uniform(0.002, 0.02, (n_cols, k_cols // 32)) * rng.choice(
-                (-1.0, 1.0), (n_cols, k_cols // 32)
-            )
-            # FP16 test
-            scales_fp16 = raw_scales.astype(np.float16)
-            deq_fp16 = (q - 8.0) * np.repeat(scales_fp16.astype(np.float64), 32, axis=1)
-            node_fp16 = helper.make_node(
-                "MatMulNBits",
-                ["A", "B", "scales"],
-                ["Y"],
-                domain="com.microsoft",
-                N=n_cols,
-                K=k_cols,
-                bits=4,
-                block_size=32,
-            )
-            g_fp16 = helper.make_graph(
-                [node_fp16],
-                "fp16_short_gemm",
-                [helper.make_tensor_value_info("A", TensorProto.FLOAT16, ["M", k_cols])],
-                [helper.make_tensor_value_info("Y", TensorProto.FLOAT16, ["M", n_cols])],
-                [
-                    helper.make_tensor("B", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
-                    helper.make_tensor(
-                        "scales", TensorProto.FLOAT16, list(scales_fp16.shape), scales_fp16.tobytes(), raw=True
-                    ),
-                ],
-            )
-            m_fp16 = helper.make_model(
-                g_fp16, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
-            )
-            so = self.ort.SessionOptions()
-            so.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
-            ep_devs = [d for d in self.ort.get_ep_devices() if d.ep_name == "CUDAExecutionProvider"]
-            if not ep_devs:
-                self.skipTest("CUDAExecutionProvider device unavailable")
-            so.add_provider_for_devices([ep_devs[0]], {})
-            sess_fp16 = self.ort.InferenceSession(m_fp16.SerializeToString(), sess_options=so)
-            for m_rows in (9, 16, 24, 32):
-                a_fp16 = rng.standard_normal((m_rows, k_cols)).astype(np.float16)
-                (actual,) = sess_fp16.run(None, {"A": a_fp16})
-                expected = (a_fp16.astype(np.float64) @ deq_fp16.T).astype(np.float16)
-                np.testing.assert_allclose(actual, expected, rtol=5e-3, atol=5e-3)
+    def _run_short_gemm_worker(self, short_gemm_env: str | None):
+        # The dispatch receipts of ORT_FPA_INTB_DEBUG go to stdout once the flag is read, so run in a subprocess.
+        env = os.environ.copy()
+        env["ORT_FPA_INTB_DEBUG"] = "1"
+        env.pop("ORT_INT4_TC_SHORT_GEMM", None)
+        if short_gemm_env is not None:
+            env["ORT_INT4_TC_SHORT_GEMM"] = short_gemm_env
+        package_root = str(Path(self.ort.__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--short-gemm-worker"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-4000:])
+        lines = result.stdout.splitlines()
+        if "SKIP" in lines:
+            self.skipTest("CUDAExecutionProvider device unavailable")
+        self.assertIn("DONE", lines)
+        receipts = {}
+        case = None
+        for line in lines:
+            if line.startswith("CASE "):
+                case = line[len("CASE ") :]
+                receipts[case] = False
+            elif case is not None and _SHORT_GEMM_RECEIPT in line:
+                receipts[case] = True
+        capability = next(line[len("CAPABILITY ") :] for line in lines if line.startswith("CAPABILITY "))
+        return receipts, capability
 
-            # BF16 test
-            f32_bits = np.ascontiguousarray(raw_scales, dtype=np.float32).view(np.uint32) & np.uint32(0xFFFF0000)
-            scales_bf16_f32 = f32_bits.view(np.float32)
-            scales_bf16_u16 = (f32_bits >> 16).astype(np.uint16)
-            deq_bf16 = (q - 8.0) * np.repeat(scales_bf16_f32.astype(np.float64), 32, axis=1)
-            node_bf16 = helper.make_node(
-                "MatMulNBits",
-                ["A_bf16", "B", "scales"],
-                ["Y_bf16"],
-                domain="com.microsoft",
-                N=n_cols,
-                K=k_cols,
-                bits=4,
-                block_size=32,
-            )
-            g_bf16 = helper.make_graph(
-                [
-                    helper.make_node("Cast", ["A"], ["A_bf16"], to=TensorProto.BFLOAT16),
-                    node_bf16,
-                    helper.make_node("Cast", ["Y_bf16"], ["Y"], to=TensorProto.FLOAT),
-                ],
-                "bf16_short_gemm",
-                [helper.make_tensor_value_info("A", TensorProto.FLOAT, ["M", k_cols])],
-                [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n_cols])],
-                [
-                    helper.make_tensor("B", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
-                    helper.make_tensor(
-                        "scales", TensorProto.BFLOAT16, list(scales_bf16_u16.shape), scales_bf16_u16.tobytes(), raw=True
-                    ),
-                ],
-            )
-            m_bf16 = helper.make_model(
-                g_bf16, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
-            )
-            sess_bf16 = self.ort.InferenceSession(m_bf16.SerializeToString(), sess_options=so)
-            for m_rows in (9, 16, 24, 32):
-                a_raw = rng.standard_normal((m_rows, k_cols)).astype(np.float32)
-                a_bf16 = (a_raw.view(np.uint32) & np.uint32(0xFFFF0000)).view(np.float32)
-                (actual,) = sess_bf16.run(None, {"A": a_bf16})
-                expected = a_bf16.astype(np.float64) @ deq_bf16.T
-                np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+    def test_matmul_nbits_fp16_and_bf16_short_gemm_m9_to_32(self):
+        # FP16 and BF16 INT4 MatMulNBits with 9 <= M <= 32 (both K-warp counts) must match the reference. The
+        # Tensor-Core short GEMM covers every case on sm_12x and none elsewhere.
+        receipts, capability = self._run_short_gemm_worker(None)
+        self.assertEqual(len(receipts), 2 * 2 * len(_SHORT_GEMM_ROWS))
+        if capability != "unknown":
+            on_sm12x = capability.startswith("12.")
+            self.assertEqual(receipts, dict.fromkeys(receipts, on_sm12x), f"compute capability {capability}")
+
+    def test_matmul_nbits_fp16_and_bf16_short_gemm_disabled_fallback(self):
+        # ORT_INT4_TC_SHORT_GEMM=0 sends the same cases to the default dispatch, which must also match the reference.
+        receipts, _ = self._run_short_gemm_worker("0")
+        self.assertEqual(receipts, dict.fromkeys(receipts, False))
+        self.assertEqual(len(receipts), 2 * 2 * len(_SHORT_GEMM_ROWS))
 
     def test_split_swiglu_single_input_fusion_and_vec128_bit_exact(self):
         # Verify Split(axis=-1) + Sigmoid + Mul + Mul fuses to 1-input SwiGLU (eliminating Split)
@@ -1381,12 +1472,29 @@ class TestUBTreeCudaOps(unittest.TestCase):
         m_plain = build_model(False)
         cpu_plain = _make_cpu_session(self.ort, m_plain)
         out_cpu, sf_cpu, su_cpu = cpu_plain.run(None, feeds)
+
+        def captured_entries(su):
+            # Each row packs decay [cap, hv], key [cap, hk, dk] and delta [cap, hv, dv]; only the first
+            # min(capture_count, cap, seq_len) entries of each section are written.
+            n_cap = min(seq_len, cap)
+            row = su[0]
+            key_start = cap * hv
+            delta_start = key_start + cap * hk * dk
+            return (
+                row[:key_start].reshape(cap, hv)[:n_cap],
+                row[key_start:delta_start].reshape(cap, hk, dk)[:n_cap],
+                row[delta_start:].reshape(cap, hv, dv)[:n_cap],
+            )
+
         cuda_plain = _make_cuda_session(self.ort, m_plain)
         if cuda_plain is not None:
             out_cuda, sf_cuda, su_cuda = cuda_plain.run(None, feeds)
             np.testing.assert_allclose(out_cuda, out_cpu, rtol=2e-3, atol=2e-3)
             np.testing.assert_allclose(sf_cuda, sf_cpu, rtol=1e-3, atol=1e-3)
-            np.testing.assert_allclose(su_cuda, su_cpu, rtol=1e-3, atol=1e-3)
+            for name, got, ref in zip(
+                ("decay", "key", "delta"), captured_entries(su_cuda), captured_entries(su_cpu), strict=True
+            ):
+                np.testing.assert_allclose(got, ref, rtol=1e-3, atol=1e-3, err_msg=name)
 
         # Tree mode with capacity 33 must fail cleanly on both CPU and CUDA.
         m_tree = build_model(True)
@@ -1675,7 +1783,7 @@ class TestUBTreeCudaOps(unittest.TestCase):
                 np.testing.assert_allclose(outs_xqa[0], outs_port[0], rtol=1e-2, atol=1e-2)
 
     def test_paged_attention_relative_bias_rejects_tree_parent_ids(self):
-        # Explicit unsupported-case coverage: relative-bias PagedAttention rejects tree_parent_ids.
+        # Explicit unsupported-case coverage: relative-position PagedAttention rejects tree_parent_ids.
         blk_size = 32
         inputs = [
             helper.make_tensor_value_info("q", TensorProto.BFLOAT16, [2, 3072]),
@@ -1763,9 +1871,12 @@ class TestUBTreeCudaOps(unittest.TestCase):
         io.bind_ortvalue_output("out", out_dev)
         io.bind_ortvalue_output("kc_out", kc_dev)
         io.bind_ortvalue_output("vc_out", vc_dev)
-        with self.assertRaisesRegex(Exception, "relative-bias path does not support tree_parent_ids"):
+        with self.assertRaisesRegex(Exception, "relative-position attention does not support 'tree_parent_ids'"):
             sess.run_with_iobinding(io)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--short-gemm-worker"]:
+        _short_gemm_worker()
+    else:
+        unittest.main()

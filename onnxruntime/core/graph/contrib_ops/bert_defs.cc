@@ -2524,7 +2524,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "otherwise the sequence must have length <= 32 and every local index t must satisfy "
                "-1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). "
                "Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position "
-               "attention.",
+               "attention. The CUDA EP validates the values before each run except while capturing a CUDA graph, so a "
+               "replayed graph does not validate them; its kernels then treat any parent outside [-1, t) as -1.",
                "S",
                OpSchema::Optional)
         .Output(0,
@@ -5689,7 +5690,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and "
                "standard linear order is used; otherwise the sequence must have length <= 32 and every local "
                "index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order). Supported on CPU "
-               "and CUDA (basic mode, dilation=1, kernel_size<=8).",
+               "and CUDA (basic mode, dilation=1, kernel_size<=8). The CUDA EP validates the values before each run "
+               "except while capturing a CUDA graph, so a replayed graph does not validate them; its kernels then "
+               "treat any parent outside [-1, t) as -1.",
                "M", OpSchema::Optional)
         .Output(0,
                 "output",
@@ -6406,7 +6409,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "standard linear order is used; otherwise the sequence must have length <= 32 and every local "
                "index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order), with "
                "state_update_capacity <= 32. Supported on CPU and CUDA (head_size_qk in {64, 128, 256}); "
-               "unsupported on WebGPU.",
+               "unsupported on WebGPU. The CUDA EP validates the values before each run except while capturing a "
+               "CUDA graph, so a replayed graph does not validate them; its kernels then treat any parent outside "
+               "[-1, t) as -1.",
                "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Output, shape (total_tokens, max(num_heads_q, num_heads_v), head_size_v)", "T")
