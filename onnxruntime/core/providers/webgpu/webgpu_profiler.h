@@ -22,6 +22,11 @@ class WebGpuProfiler final : public onnxruntime::profiling::EpProfiler {
   void Stop(uint64_t, const profiling::EventRecord&) override {
   }
   inline bool Enabled() const { return enabled_; }
+  // Cancellation must not allocate or read back GPU data during wrapper release.
+  void AbortProfiling() noexcept {
+    enabled_ = false;
+    gpu_events_.clear();
+  }
   // GPU events collected during session-level profiling.
   profiling::Events& GpuEvents() {
     is_session_level_ = true;

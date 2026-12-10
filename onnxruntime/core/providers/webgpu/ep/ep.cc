@@ -58,7 +58,7 @@ Ep::Ep(std::unique_ptr<IExecutionProvider> impl, Factory& factory, const OrtLogg
 OrtStatus* ORT_API_CALL Ep::CreateProfilerImpl(OrtEp* this_ptr,
                                                OrtEpProfilerImpl** profiler) noexcept {
   EXCEPTION_TO_RETURNED_STATUS_BEGIN
-  auto* impl = static_cast<Ep*>(this_ptr)->GetProfilerImpl();
+  auto* impl = static_cast<WebGpuProfiler*>(static_cast<Ep*>(this_ptr)->GetProfilerImpl());
   *profiler = impl ? std::make_unique<Profiler>(*impl).release() : nullptr;
   return nullptr;
   EXCEPTION_TO_RETURNED_STATUS_END

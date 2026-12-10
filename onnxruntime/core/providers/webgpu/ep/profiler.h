@@ -5,14 +5,17 @@
 
 #include <chrono>
 
+#include <gsl/util>
+
 #include "ep/api.h"
-#include "core/common/profiler_common.h"
+#include "ep/common.h"
+#include "core/providers/webgpu/webgpu_profiler.h"
 
 namespace onnxruntime::webgpu::ep {
 
 class Profiler final : public OrtEpProfilerImpl {
  public:
-  explicit Profiler(profiling::EpProfiler& impl) : OrtEpProfilerImpl{}, impl_{impl} {
+  explicit Profiler(WebGpuProfiler& impl) : OrtEpProfilerImpl{}, impl_{impl} {
     ort_version_supported = ORT_API_VERSION;
     Release = ReleaseImpl;
     StartProfiling = StartProfilingImpl;
@@ -23,7 +26,11 @@ class Profiler final : public OrtEpProfilerImpl {
 
  private:
   static void ORT_API_CALL ReleaseImpl(OrtEpProfilerImpl* this_ptr) noexcept {
-    delete static_cast<Profiler*>(this_ptr);
+    auto* self = static_cast<Profiler*>(this_ptr);
+    if (self->active_) {
+      self->impl_.AbortProfiling();
+    }
+    delete self;
   }
 
   static OrtStatus* ORT_API_CALL StartProfilingImpl(
@@ -33,8 +40,11 @@ class Profiler final : public OrtEpProfilerImpl {
     self.start_time_ = TimePoint::clock::now() -
                        std::chrono::duration_cast<TimePoint::duration>(
                            std::chrono::nanoseconds(ep_profiling_start_offset_ns));
+    self.active_ = true;
     const auto status = self.impl_.StartProfiling(self.start_time_);
     if (!status.IsOK()) {
+      self.impl_.AbortProfiling();
+      self.active_ = false;
       return onnxruntime::ep::Api().ort.CreateStatus(static_cast<OrtErrorCode>(status.Code()),
                                                      status.ErrorMessage().c_str());
     }
@@ -46,6 +56,13 @@ class Profiler final : public OrtEpProfilerImpl {
       OrtEpProfilerImpl* this_ptr, OrtProfilingEventsContainer* events_container) noexcept {
     EXCEPTION_TO_RETURNED_STATUS_BEGIN
     auto& self = *static_cast<Profiler*>(this_ptr);
+    if (!self.active_) {
+      return nullptr;
+    }
+    auto stop = gsl::finally([&]() {
+      self.impl_.AbortProfiling();
+      self.active_ = false;
+    });
     profiling::Events records;
     self.impl_.EndProfiling(self.start_time_, records);
     if (records.empty()) {
@@ -80,7 +97,8 @@ class Profiler final : public OrtEpProfilerImpl {
 
   // Session and run profiling are mutually exclusive. Both wrappers drive the
   // EP-owned profiler so inference and graph replay observe its active state.
-  profiling::EpProfiler& impl_;
+  WebGpuProfiler& impl_;
+  bool active_{false};
   TimePoint start_time_{};
 };
 
