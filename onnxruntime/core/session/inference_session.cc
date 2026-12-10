@@ -3820,6 +3820,7 @@ Status InferenceSession::SetEpDynamicOptions(gsl::span<const char* const> keys,
   return retval;
 }
 
+#if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
 Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
                                                 gsl::span<const std::string> feed_names,
                                                 gsl::span<const OrtValue> feeds,
@@ -3911,6 +3912,7 @@ Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
 
   return Status::OK();
 }
+#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
 
 Status InferenceSession::Run(const RunOptions& run_options,
                              gsl::span<const std::string> feed_names, gsl::span<const OrtValue> feeds,
@@ -4174,6 +4176,8 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
       }
 #endif
 
+      // Full builds can load WebGPU as a plugin. Minimal builds require a built-in EP.
+#if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
       if (retval.IsOK()) {
         InlinedVector<OrtValue> prepared_feeds;
         retval = PrepareWebGpuLoraFeeds(run_options, feed_names, feeds, prepared_feeds);
@@ -4190,6 +4194,18 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
                                        run_profiler ? &*run_profiler : nullptr);
         }
       }
+#else
+      if (retval.IsOK()) {
+        retval = utils::ExecuteGraph(*session_state_, feeds_fetches_manager, feeds, *p_fetches,
+                                     session_options_.execution_mode,
+                                     run_options,
+#ifdef ORT_ENABLE_STREAM
+                                     device_stream_collection_holder,
+#endif
+                                     run_logger,
+                                     run_profiler ? &*run_profiler : nullptr);
+      }
+#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
 
       // info all execution providers InferenceSession:Run ended
 #if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)

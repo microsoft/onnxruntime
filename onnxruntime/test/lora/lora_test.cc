@@ -205,6 +205,7 @@ TEST(LoraAdapterTest, Load) {
   }
 }
 
+#if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
 TEST(LoraAdapterTest, CacheTokenChangesOnReload) {
   lora::LoraAdapter adapter;
   const auto unloaded_token = adapter.CacheToken();
@@ -216,6 +217,7 @@ TEST(LoraAdapterTest, CacheTokenChangesOnReload) {
   EXPECT_TRUE(previous_token.expired());
   EXPECT_NE(unloaded_token, adapter.CacheToken());
 }
+#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
 
 TEST(LoraAdapterTest, CreateOrtValueOverLoraParameter_ValidParam) {
   // Build a valid adapter with a single float parameter, then call
