@@ -329,7 +329,7 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
 #ifdef USE_TRELLIS
 #define REGISTER_MATMUL_PACKED_TRELLIS_GROUP_CUDA(T)                     \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                         \
-      MatMulPackedGroup,                                          \
+      MatMulPackedGroup,                                                 \
       kMSDomain, 1,                                                      \
       T,                                                                 \
       kCudaExecutionProvider,                                            \
