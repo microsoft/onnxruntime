@@ -41,6 +41,7 @@ fn write_qlora_outputs(offset: u32, value0: vec4<output_element_t>, value1: vec4
 #endif
 }
 
+alias dp4a_scale_t = output_element_t;
 #include "quantization/dp4a_matmul_common.wgsl.template"
 
 // This shader implements co-operative matrix multiply. The key idea here is to
@@ -102,7 +103,7 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
     // A 128-value quantization block shares its scale across four 32-value K tiles.
     if (col == 0 && kidx_v % 8u == 0u)
     {
-        scale_A[row] = scales_a.getByOffset(batch*uniforms.M*(uniforms.K/128) + a_global*(uniforms.K/128) + kidx_v/8);
+        scale_A[row] = output_element_t(scales_a.getByOffset(batch*uniforms.M*(uniforms.K/128) + a_global*(uniforms.K/128) + kidx_v/8));
     }
 }
 

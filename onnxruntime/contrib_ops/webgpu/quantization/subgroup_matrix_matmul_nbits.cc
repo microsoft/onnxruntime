@@ -123,11 +123,12 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader,
 
 Status GenerateShaderCode8x8x8(ShaderHelper& shader, const ShaderVariableHelper& a, const ShaderVariableHelper& b,
                                const ShaderVariableHelper& scales_b,
-                               const ShaderVariableHelper& output, uint32_t nbits, bool has_zero_points, bool has_bias,
+                               const ShaderVariableHelper& output, uint32_t nbits, bool fp32_accumulation, bool has_zero_points, bool has_bias,
                                bool has_weight_idx, bool has_weight_idx_indirect, bool has_qlora_up,
                                bool split_k, const ShaderVariableHelper* lora_t) {
   return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_matmul_nbits_8x8x8.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(down_projection_count, 1),
+                             WGSL_TEMPLATE_PARAMETER(fp32_accumulation, fp32_accumulation),
                              WGSL_TEMPLATE_PARAMETER(has_bias, has_bias),
                              WGSL_TEMPLATE_PARAMETER(has_qlora_up, has_qlora_up),
                              WGSL_TEMPLATE_PARAMETER(has_weight_idx, has_weight_idx),
@@ -175,7 +176,10 @@ Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader
   }
 
   if (config_.Is(8, 8, 8)) {
-    return GenerateShaderCode8x8x8(shader, a, b, scales_b, output, nbits_, has_zero_points_, has_bias_,
+    return GenerateShaderCode8x8x8(shader, a, b, scales_b, output, nbits_,
+                                   config_.resultComponentType == wgpu::SubgroupMatrixComponentType::F32 &&
+                                       config_.componentType == wgpu::SubgroupMatrixComponentType::F16,
+                                   has_zero_points_, has_bias_,
                                    has_weight_idx_, has_weight_idx_indirect_, has_qlora_up_, split_k_, lora_t);
   } else if (config_.Is(8, 16, 16)) {
     return GenerateShaderCode8x16x16(shader, b, scales_b, output, nbits_, config_, has_zero_points_, has_bias_,
@@ -262,6 +266,7 @@ class SubgroupMatrixMatMulNBitsBatchedDownProgram final
     const auto& output2 = count_ == 3 ? shader.AddOutput("output2", ShaderUsage::UseUniform) : output1;
     return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_matmul_nbits_8x8x8.wgsl.template",
                                WGSL_TEMPLATE_PARAMETER(down_projection_count, count_),
+                               WGSL_TEMPLATE_PARAMETER(fp32_accumulation, true),
                                WGSL_TEMPLATE_PARAMETER(has_bias, false),
                                WGSL_TEMPLATE_PARAMETER(has_qlora_up, false),
                                WGSL_TEMPLATE_PARAMETER(has_weight_idx, false),
@@ -724,7 +729,8 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
   // The FP16 configurations below accumulate the base projection in FP16. The separately
   // selected FP32-accumulating QLoRA down tile does not support a general base projection.
   // Fall back when FP32 accumulation is requested instead of ignoring the option.
-  if (is_fp16 && context.EnableMatmulFp32Accumulation()) {
+  const bool is_metal = context.AdapterInfo().backendType == wgpu::BackendType::Metal;
+  if (is_fp16 && context.EnableMatmulFp32Accumulation() && !is_metal) {
     return false;
   }
 
@@ -738,6 +744,9 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
   constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
   if (!is_fp16) {
     config = SelectSubgroupMatrixConfig(context, {{kF32, kF32, 8, 8, 8, 32, false}});
+  } else if (is_metal) {
+    // Keep FP16 input tiles and avoid rounding each K step into FP16.
+    config = SelectSubgroupMatrixConfig(context, {{kF16, kF32, 8, 8, 8, 32, false}});
   } else if (context.AdapterInfo().vendor == std::string_view{"amd"} &&
              context.AdapterInfo().backendType == wgpu::BackendType::D3D12) {
     // The AMD D3D12 wave64 kernel is faster for most measured prefill shapes. Tile

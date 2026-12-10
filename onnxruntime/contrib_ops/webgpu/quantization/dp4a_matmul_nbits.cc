@@ -82,7 +82,7 @@ Status EnsureDP4AQuantizedInput(const Tensor* a, uint32_t batch_count, uint32_t 
   TensorShape a_quant_shape{batch_count, M, K / kU32Components};
   Tensor a_quant = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), a_quant_shape);
   TensorShapeVector a_scales_dims({batch_count, 1, M, K / kBlockSizeA});
-  Tensor a_scale = context.CreateGPUTensor(a->DataType(), a_scales_dims);
+  Tensor a_scale = context.CreateGPUTensor(DataTypeImpl::GetType<float>(), a_scales_dims);
   quantize_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)}})
       .AddOutputs({{&a_quant, ProgramTensorMetadataDependency::Rank, a_quant.Shape(), 1},
                    {&a_scale, ProgramTensorMetadataDependency::Rank, 1}})

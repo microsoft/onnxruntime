@@ -158,7 +158,9 @@ Status ApplyWideTileMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* 
   const bool has_weight_idx_indirect = weight_index_indirect != nullptr;
   const bool has_weight_idx = weight_index > 0 || has_weight_idx_indirect;
   const bool has_qlora_up = lora_t != nullptr;
-  const bool acc_f32 = context.EnableMatmulFp32Accumulation();
+  // Keep the long dot-product accumulation in FP32 on Metal.
+  const bool acc_f32 = context.EnableMatmulFp32Accumulation() ||
+                       context.AdapterInfo().backendType == wgpu::BackendType::Metal;
   const uint32_t block_size_per_col = block_size == K * N ? K : block_size;
   const uint32_t n_blocks_per_col = CeilDiv(K, block_size_per_col);
   const uint32_t blob_size = (block_size_per_col / 8) * nbits;

@@ -19,7 +19,7 @@ const projection_count = 3u;
 const projection_count = 2u;
 #endif
 var<workgroup> tile_a: array<array<vec4<u32>, 64>, row_tile>;
-var<workgroup> tile_scale_a: array<array<output_element_t, 8>, row_tile>;
+var<workgroup> tile_scale_a: array<array<f32, 8>, row_tile>;
 var<workgroup> partials: array<array<f32, 32>, 32>;
 
 fn adapter_weight(projection: u32, offset: u32) -> vec4<u32> {
@@ -68,7 +68,7 @@ fn write_down(projection: u32, offset: u32, value: output_element_t) {
 }
 
 fn scaled_dot(a0: vec4<u32>, b0: vec4<u32>, a1: vec4<u32>, b1: vec4<u32>,
-              scale: output_element_t) -> f32 {
+              scale: f32) -> f32 {
   var sum = dot4I8Packed(a0[0], b0[0]);
   sum += dot4I8Packed(a0[1], b0[1]);
   sum += dot4I8Packed(a0[2], b0[2]);
@@ -77,7 +77,7 @@ fn scaled_dot(a0: vec4<u32>, b0: vec4<u32>, a1: vec4<u32>, b1: vec4<u32>,
   sum += dot4I8Packed(a1[1], b1[1]);
   sum += dot4I8Packed(a1[2], b1[2]);
   sum += dot4I8Packed(a1[3], b1[3]);
-  return f32(sum) * f32(scale);
+  return f32(sum) * scale;
 }
 
 $MAIN {
@@ -112,7 +112,7 @@ $MAIN {
           let a0 = tile_a[tile_row][lane * 2u];
           let a1 = tile_a[tile_row][lane * 2u + 1u];
           let scale_a = tile_scale_a[tile_row][lane / 4u];
-          sums[tile_row][rank_group] += scaled_dot(a0, b0, a1, b1, scale_a * scale_b);
+          sums[tile_row][rank_group] += scaled_dot(a0, b0, a1, b1, scale_a * f32(scale_b));
         }
       }
     }
