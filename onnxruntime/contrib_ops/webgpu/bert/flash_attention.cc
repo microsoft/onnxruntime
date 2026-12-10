@@ -514,17 +514,28 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
   ORT_RETURN_IF(parameters.qkv_format_ != Q_K_V_BSNH,
                 "Paged prefill supports BSNH Q layout only.");
 
-  const bool is_apple = context.AdapterInfo().vendor == std::string_view{"apple"};
+  const auto& adapter_info = context.AdapterInfo();
+  const bool is_apple = adapter_info.vendor == std::string_view{"apple"};
+  const bool is_intel = adapter_info.vendor == std::string_view{"intel"};
   const bool is_fp16 = q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   const bool q_varlen = cumulative_seqlens_q != nullptr;
 
-  // Sharing a row needs up to 16 KiB of workgroup storage for the scores, on top of the 16 KiB K/V tiles.
-  constexpr uint32_t kSharedRowStorageBytes = 32768;
-  const uint32_t head_size = static_cast<uint32_t>(parameters.head_size_);
-  uint32_t threads_per_row = head_size >= 256 ? 4u : (head_size >= 128 ? 2u : 1u);
-  if (head_size % (4 * threads_per_row) != 0 ||
-      context.DeviceLimits().maxComputeWorkgroupStorageSize < kSharedRowStorageBytes) {
-    threads_per_row = 1;
+  // Intel's default subgroup size spills the f32 values to scratch, and may not compile when lanes share a row.
+  constexpr uint32_t kIntelSubgroupSize = 16;
+  const bool use_intel_subgroup_size = is_intel && context.HasFeature(wgpu::FeatureName::Subgroups) &&
+                                       context.HasFeature(wgpu::FeatureName::SubgroupSizeControl) &&
+                                       adapter_info.subgroupMinSize <= kIntelSubgroupSize &&
+                                       kIntelSubgroupSize <= adapter_info.subgroupMaxSize;
+
+  // Sharing a row needs up to 32 KiB of workgroup storage.
+  const bool can_share_row = context.DeviceLimits().maxComputeWorkgroupStorageSize >= 32768 &&
+                             (!is_intel || use_intel_subgroup_size);
+  uint32_t threads_per_row = 1;
+  if (can_share_row && parameters.head_size_ >= 128) {
+    threads_per_row = is_intel ? 8u : (parameters.head_size_ >= 256 ? 4u : 2u);
+    if (static_cast<uint32_t>(parameters.head_size_) % (4 * threads_per_row) != 0) {
+      threads_per_row = 1;
+    }
   }
 
   FlashAttentionPagedPrefillProgram program{is_fp16,
@@ -536,13 +547,17 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
 
   // Dispatch shape mirrors the dense FA shm_path: one workgroup per (batch, head,
   // Q-tile) triple, where a Q-tile is prefill_tile_size contiguous Q rows.
-  // Apple GPUs and shared rows use a 128-lane workgroup, everything else uses 64.
-  const uint32_t workgroup_size = (is_apple || threads_per_row > 1) ? 128u : 64u;
+  // Apple GPUs, Intel GPUs and shared rows use a 128-lane workgroup, everything else uses 64.
+  const uint32_t workgroup_size = (is_apple || is_intel || threads_per_row > 1) ? 128u : 64u;
   const uint32_t prefill_tile_size = workgroup_size / threads_per_row;
   const uint32_t num_seq_tile =
       (static_cast<uint32_t>(parameters.sequence_length_) + prefill_tile_size - 1u) / prefill_tile_size;
   const float alpha =
       parameters.scale_ == 0.0f ? 1.f / sqrt(static_cast<float>(parameters.head_size_)) : parameters.scale_;
+
+  if (use_intel_subgroup_size) {
+    program.SetSubgroupSize(kIntelSubgroupSize);
+  }
 
   constexpr int components = 4;
   program.AddInputs({{q, ProgramTensorMetadataDependency::TypeAndRank, components},
