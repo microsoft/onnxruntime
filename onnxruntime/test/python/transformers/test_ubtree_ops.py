@@ -1148,23 +1148,7 @@ class TestUBTreeCudaOps(unittest.TestCase):
             self.assertIn("SwiGLU", op_names)
             self.assertNotIn("Split", op_names)
 
-    def test_paged_attention_kv_append_only_metadata(self):
-        # Non-causal PagedAttention with attention_metadata[2] == -2 appends exact normalized/rotated K/V
-        # while skipping attention compute and zeroing output.
-        nh, nkv, hd = 8, 4, 64
-        past_len, q_len = 12, 16
-        blk_size, num_blks = 256, 2
-        rng = np.random.default_rng(91)
-        qkv = (rng.standard_normal((q_len, (nh + 2 * nkv) * hd)) * 0.25).astype(np.float16)
-        kc0 = np.zeros((num_blks, blk_size, nkv, hd), dtype=np.float16)
-        vc0 = np.zeros((num_blks, blk_size, nkv, hd), dtype=np.float16)
-        kc0[0, :past_len] = (rng.standard_normal((past_len, nkv, hd)) * 0.2).astype(np.float16)
-        vc0[0, :past_len] = (rng.standard_normal((past_len, nkv, hd)) * 0.2).astype(np.float16)
-        cos_c = np.ones((128, hd // 2), dtype=np.float16)
-        sin_c = np.zeros((128, hd // 2), dtype=np.float16)
-        qn = np.ones((hd,), dtype=np.float16)
-        kn = np.ones((hd,), dtype=np.float16)
-
+    def _build_paged_attention_append_graph(self, nh, nkv, hd, q_len, blk_size, num_blks, is_causal, with_tree):
         kc_id = helper.make_node("Add", ["kc", "zero"], ["kc_buf"])
         vc_id = helper.make_node("Add", ["vc", "zero"], ["vc_buf"])
         inputs = [
@@ -1186,6 +1170,23 @@ class TestUBTreeCudaOps(unittest.TestCase):
             "",
             "meta",
         ]
+        graph_inputs = [
+            helper.make_tensor_value_info("qkv", TensorProto.FLOAT16, [q_len, (nh + 2 * nkv) * hd]),
+            helper.make_tensor_value_info("kc", TensorProto.FLOAT16, [num_blks, blk_size, nkv, hd]),
+            helper.make_tensor_value_info("vc", TensorProto.FLOAT16, [num_blks, blk_size, nkv, hd]),
+            helper.make_tensor_value_info("zero", TensorProto.FLOAT16, [1]),
+            helper.make_tensor_value_info("cu", TensorProto.INT32, [2]),
+            helper.make_tensor_value_info("past", TensorProto.INT32, [1]),
+            helper.make_tensor_value_info("bt", TensorProto.INT32, [1, num_blks]),
+            helper.make_tensor_value_info("cos", TensorProto.FLOAT16, [128, hd // 2]),
+            helper.make_tensor_value_info("sin", TensorProto.FLOAT16, [128, hd // 2]),
+            helper.make_tensor_value_info("qn", TensorProto.FLOAT16, [hd]),
+            helper.make_tensor_value_info("kn", TensorProto.FLOAT16, [hd]),
+            helper.make_tensor_value_info("meta", TensorProto.INT32, [3]),
+        ]
+        if with_tree:
+            inputs.extend(["", "", "", "", "", "", "parents"])
+            graph_inputs.append(helper.make_tensor_value_info("parents", TensorProto.INT32, [q_len]))
         node = helper.make_node(
             "PagedAttention",
             inputs,
@@ -1193,7 +1194,7 @@ class TestUBTreeCudaOps(unittest.TestCase):
             domain="com.microsoft",
             num_heads=nh,
             kv_num_heads=nkv,
-            is_causal=0,
+            is_causal=is_causal,
             do_rotary=1,
             rotary_interleaved=0,
             qk_norm_epsilon=1e-6,
@@ -1205,63 +1206,111 @@ class TestUBTreeCudaOps(unittest.TestCase):
         g = helper.make_graph(
             [kc_id, vc_id, node, rsum, dep, pk_node, pv_node],
             "pa_kv_append_only",
-            [
-                helper.make_tensor_value_info("qkv", TensorProto.FLOAT16, [q_len, (nh + 2 * nkv) * hd]),
-                helper.make_tensor_value_info("kc", TensorProto.FLOAT16, [num_blks, blk_size, nkv, hd]),
-                helper.make_tensor_value_info("vc", TensorProto.FLOAT16, [num_blks, blk_size, nkv, hd]),
-                helper.make_tensor_value_info("zero", TensorProto.FLOAT16, [1]),
-                helper.make_tensor_value_info("cu", TensorProto.INT32, [2]),
-                helper.make_tensor_value_info("past", TensorProto.INT32, [1]),
-                helper.make_tensor_value_info("bt", TensorProto.INT32, [1, num_blks]),
-                helper.make_tensor_value_info("cos", TensorProto.FLOAT16, [128, hd // 2]),
-                helper.make_tensor_value_info("sin", TensorProto.FLOAT16, [128, hd // 2]),
-                helper.make_tensor_value_info("qn", TensorProto.FLOAT16, [hd]),
-                helper.make_tensor_value_info("kn", TensorProto.FLOAT16, [hd]),
-                helper.make_tensor_value_info("meta", TensorProto.INT32, [3]),
-            ],
+            graph_inputs,
             [
                 helper.make_tensor_value_info("out", TensorProto.FLOAT16, [q_len, nh * hd]),
                 helper.make_tensor_value_info("pk", TensorProto.FLOAT16, [num_blks, blk_size, nkv, hd]),
                 helper.make_tensor_value_info("pv", TensorProto.FLOAT16, [num_blks, blk_size, nkv, hd]),
             ],
         )
-        m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)])
-        sess = _make_cuda_session(self.ort, m)
-        if sess is None:
-            self.skipTest("CUDAExecutionProvider session unavailable")
+        return helper.make_model(
+            g, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
 
+    def _paged_attention_append_feed(self, nh, nkv, hd, past_len, q_len, blk_size, num_blks, seed):
+        rng = np.random.default_rng(seed)
+        qkv = (rng.standard_normal((q_len, (nh + 2 * nkv) * hd)) * 0.25).astype(np.float16)
+        kc0 = np.zeros((num_blks, blk_size, nkv, hd), dtype=np.float16)
+        vc0 = np.zeros((num_blks, blk_size, nkv, hd), dtype=np.float16)
+        kc0[0, :past_len] = (rng.standard_normal((past_len, nkv, hd)) * 0.2).astype(np.float16)
+        vc0[0, :past_len] = (rng.standard_normal((past_len, nkv, hd)) * 0.2).astype(np.float16)
         base_feed = {
             "qkv": qkv,
             "zero": np.zeros((1,), dtype=np.float16),
             "cu": np.array([0, q_len], dtype=np.int32),
             "past": np.array([past_len], dtype=np.int32),
             "bt": np.arange(num_blks, dtype=np.int32).reshape(1, num_blks),
-            "cos": cos_c,
-            "sin": sin_c,
-            "qn": qn,
-            "kn": kn,
+            "cos": np.ones((128, hd // 2), dtype=np.float16),
+            "sin": np.zeros((128, hd // 2), dtype=np.float16),
+            "qn": np.ones((hd,), dtype=np.float16),
+            "kn": np.ones((hd,), dtype=np.float16),
         }
-        _, pk_ref, pv_ref = sess.run(
+        return base_feed, kc0, vc0
+
+    def test_paged_attention_kv_append_only_metadata(self):
+        # PagedAttention with attention_metadata[2] == -2 appends exact normalized/rotated K/V while skipping
+        # attention compute and zeroing output, for both causal and non-causal nodes.
+        nh, nkv, hd = 8, 4, 64
+        past_len, q_len = 12, 16
+        blk_size, num_blks = 256, 2
+        for is_causal in (0, 1):
+            with self.subTest(is_causal=is_causal):
+                m = self._build_paged_attention_append_graph(
+                    nh, nkv, hd, q_len, blk_size, num_blks, is_causal=is_causal, with_tree=False
+                )
+                sess = _make_cuda_session(self.ort, m)
+                if sess is None:
+                    self.skipTest("CUDAExecutionProvider session unavailable")
+                base_feed, kc0, vc0 = self._paged_attention_append_feed(
+                    nh, nkv, hd, past_len, q_len, blk_size, num_blks, seed=91
+                )
+                _, pk_ref, pv_ref = sess.run(
+                    None,
+                    {
+                        **base_feed,
+                        "kc": kc0.copy(),
+                        "vc": vc0.copy(),
+                        "meta": np.array([q_len, past_len + q_len, 0], dtype=np.int32),
+                    },
+                )
+                out_fast, pk_fast, pv_fast = sess.run(
+                    None,
+                    {
+                        **base_feed,
+                        "kc": kc0.copy(),
+                        "vc": vc0.copy(),
+                        "meta": np.array([q_len, past_len + q_len, -2], dtype=np.int32),
+                    },
+                )
+                np.testing.assert_array_equal(pk_fast.view(np.uint16), pk_ref.view(np.uint16))
+                np.testing.assert_array_equal(pv_fast.view(np.uint16), pv_ref.view(np.uint16))
+                np.testing.assert_array_equal(out_fast, np.zeros_like(out_fast))
+
+    def test_paged_attention_all_linear_tree_parent_ids_long_prefill(self):
+        # A causal prefill longer than the 32-token tree limit through a tree-capable graph binds
+        # tree_parent_ids filled with -2. It must run as ordinary linear attention (FlashAttention stays
+        # eligible) and match the same graph without tree_parent_ids.
+        nh, nkv, hd = 8, 4, 64
+        past_len, q_len = 0, 64
+        blk_size, num_blks = 256, 2
+        m_tree = self._build_paged_attention_append_graph(
+            nh, nkv, hd, q_len, blk_size, num_blks, is_causal=1, with_tree=True
+        )
+        m_ref = self._build_paged_attention_append_graph(
+            nh, nkv, hd, q_len, blk_size, num_blks, is_causal=1, with_tree=False
+        )
+        sess_tree = _make_cuda_session(self.ort, m_tree)
+        sess_ref = _make_cuda_session(self.ort, m_ref)
+        if sess_tree is None or sess_ref is None:
+            self.skipTest("CUDAExecutionProvider session unavailable")
+        base_feed, kc0, vc0 = self._paged_attention_append_feed(
+            nh, nkv, hd, past_len, q_len, blk_size, num_blks, seed=92
+        )
+        meta = np.array([q_len, past_len + q_len, 0], dtype=np.int32)
+        out_ref, pk_ref, pv_ref = sess_ref.run(None, {**base_feed, "kc": kc0.copy(), "vc": vc0.copy(), "meta": meta})
+        out_tree, pk_tree, pv_tree = sess_tree.run(
             None,
             {
                 **base_feed,
                 "kc": kc0.copy(),
                 "vc": vc0.copy(),
-                "meta": np.array([q_len, past_len + q_len, 0], dtype=np.int32),
+                "meta": meta,
+                "parents": np.full((q_len,), -2, dtype=np.int32),
             },
         )
-        out_fast, pk_fast, pv_fast = sess.run(
-            None,
-            {
-                **base_feed,
-                "kc": kc0.copy(),
-                "vc": vc0.copy(),
-                "meta": np.array([q_len, past_len + q_len, -2], dtype=np.int32),
-            },
-        )
-        np.testing.assert_array_equal(pk_fast.view(np.uint16), pk_ref.view(np.uint16))
-        np.testing.assert_array_equal(pv_fast.view(np.uint16), pv_ref.view(np.uint16))
-        np.testing.assert_array_equal(out_fast, np.zeros_like(out_fast))
+        np.testing.assert_array_equal(out_tree.view(np.uint16), out_ref.view(np.uint16))
+        np.testing.assert_array_equal(pk_tree.view(np.uint16), pk_ref.view(np.uint16))
+        np.testing.assert_array_equal(pv_tree.view(np.uint16), pv_ref.view(np.uint16))
 
     def test_gated_delta_net_non_tree_state_update_capacity_33(self):
         # Non-tree GatedDeltaNet models with state_update_capacity > 32 must still load and execute on both

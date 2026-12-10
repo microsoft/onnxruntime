@@ -714,10 +714,17 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   if (tree_parent_ids != nullptr) {
     ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({parameters.token_count}),
                       "PagedAttention: tree_parent_ids must have shape [num_tokens]");
+    bool has_tree_rows = true;
     ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
         cuda_stream, "PagedAttention", tree_parent_ids->Data<int32_t>(),
         reinterpret_cast<const int32_t*>(cumulative_seqlens_q->Data<int>()),
-        parameters.batch_size, parameters.token_count));
+        parameters.batch_size, parameters.token_count, /*uniform_seq_len=*/0, &has_tree_rows));
+    // An all-sentinel (-2) input is plain linear causal attention, e.g. a long prefill through a
+    // tree-capable graph. Treat it as absent so the linear backends (including FlashAttention)
+    // stay eligible instead of being rejected by the tree-only dispatch restrictions.
+    if (!has_tree_rows) {
+      tree_parent_ids = nullptr;
+    }
   }
 
   // Set output tensor shapes. In LATENT mode the output head width is v_head_size, so it is
@@ -958,7 +965,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   ORT_RETURN_IF_ERROR(ParseAttentionMetadataBounds(
       attention_metadata, parameters.token_count, max_kv_len_capacity,
       max_query_len_bound, max_kv_len_bound, max_kv_len_lower_bound,
-      /*allow_kv_append_only_sentinel=*/!parameters.is_causal, &kv_append_only));
+      /*allow_kv_append_only_sentinel=*/true, &kv_append_only));
 
   // Backend selection from static shapes alone.
   //

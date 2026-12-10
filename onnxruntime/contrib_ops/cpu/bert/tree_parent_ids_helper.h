@@ -26,15 +26,22 @@ constexpr int64_t kMaxTreeTokensPerSeq = 32;
 //     * Otherwise sequence b runs in tree verification mode: `seq_len <= 32` and every local index
 //       `t in [0, seq_len)` must have `tree_parent_ids[start + t]` in `[-1, t)` (strict topological
 //       order: `-1` for a tree root, or a strictly earlier ancestor `0 <= parent < t`).
+// When `has_tree_rows` is non-null it receives false only if every validated sequence is in linear
+// (-2) mode, so the caller may treat the input as absent; it is true whenever any sequence may be a tree.
 inline Status ValidateTreeParentIdsHost(const char* op_name,
                                         const int32_t* tree_parent_ids,
                                         const int32_t* cu_seqlens,
                                         int64_t batch,
                                         int64_t total_tokens,
-                                        int64_t uniform_seq_len = 0) {
+                                        int64_t uniform_seq_len = 0,
+                                        bool* has_tree_rows = nullptr) {
+  if (has_tree_rows != nullptr) {
+    *has_tree_rows = tree_parent_ids != nullptr && total_tokens != 0;
+  }
   if (tree_parent_ids == nullptr || total_tokens == 0) {
     return Status::OK();
   }
+  bool any_tree_rows = false;
   for (int64_t b = 0; b < batch; ++b) {
     int64_t start = 0;
     int64_t end = 0;
@@ -43,6 +50,7 @@ inline Status ValidateTreeParentIdsHost(const char* op_name,
       end = static_cast<int64_t>(cu_seqlens[b + 1]);
       if (start < 0 || end < start || end > total_tokens) {
         // Leave out-of-range cu_seqlens to the operator's sequence sanitizer / validation.
+        any_tree_rows = true;
         continue;
       }
     } else {
@@ -64,6 +72,7 @@ inline Status ValidateTreeParentIdsHost(const char* op_name,
       }
       continue;
     }
+    any_tree_rows = true;
     if (seq_len > kMaxTreeTokensPerSeq) {
       return ORT_MAKE_STATUS(
           ONNXRUNTIME, INVALID_ARGUMENT, op_name,
@@ -81,6 +90,9 @@ inline Status ValidateTreeParentIdsHost(const char* op_name,
             " (or -2 for an entire linear sequence).");
       }
     }
+  }
+  if (has_tree_rows != nullptr) {
+    *has_tree_rows = any_tree_rows;
   }
   return Status::OK();
 }

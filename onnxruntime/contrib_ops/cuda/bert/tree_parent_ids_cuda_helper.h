@@ -17,13 +17,18 @@ namespace cuda {
 
 // Validates device-resident `tree_parent_ids` on the host before writing any KV cache or recurrent/conv state
 // when not capturing a CUDA graph. See tree_verify::ValidateTreeParentIdsHost for the exact contract.
+// `has_tree_rows` stays true during graph capture because the values cannot be inspected then.
 inline Status ValidateTreeParentIdsCuda(cudaStream_t stream,
                                         const char* op_name,
                                         const int32_t* d_tree_parent_ids,
                                         const int32_t* d_cu_seqlens,
                                         int64_t batch,
                                         int64_t total_tokens,
-                                        int64_t uniform_seq_len = 0) {
+                                        int64_t uniform_seq_len = 0,
+                                        bool* has_tree_rows = nullptr) {
+  if (has_tree_rows != nullptr) {
+    *has_tree_rows = d_tree_parent_ids != nullptr && total_tokens > 0;
+  }
   if (d_tree_parent_ids == nullptr || total_tokens <= 0) {
     return Status::OK();
   }
@@ -45,7 +50,8 @@ inline Status ValidateTreeParentIdsCuda(cudaStream_t stream,
   }
   CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
   return tree_verify::ValidateTreeParentIdsHost(
-      op_name, h_parents.data(), h_cu.empty() ? nullptr : h_cu.data(), batch, total_tokens, uniform_seq_len);
+      op_name, h_parents.data(), h_cu.empty() ? nullptr : h_cu.data(), batch, total_tokens, uniform_seq_len,
+      has_tree_rows);
 }
 
 }  // namespace cuda
