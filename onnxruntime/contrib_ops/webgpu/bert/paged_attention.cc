@@ -41,7 +41,6 @@ ONNX_OPERATOR_KERNEL_EX(
         .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<MLFloat16>())
         .TypeConstraint("T_K_SCALE", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("T_V_SCALE", DataTypeImpl::GetTensorType<float>())
-        .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())
         .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())

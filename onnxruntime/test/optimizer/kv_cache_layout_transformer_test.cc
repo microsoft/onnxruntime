@@ -305,10 +305,10 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
 
   // Not implemented.
   for (const char* spec : {"fp8e5m2",
-                           "linear;elem=int8;scale=token_head;st=f16",     // int8 token-head scales must be fp32
-                           "linear;elem=fp8e4m3;scale=token_head;st=f32",  // fp8 token-head scales must be fp16
-                           "linear;elem=int8;scale=g32;st=f16",           // only g64
-                           "linear;elem=int8;scale=tensor;st=f32;rot=hd",  // rotation needs dynamic scales
+                           "linear;elem=int8;scale=token_head;st=f16",       // int8 token-head scales must be fp32
+                           "linear;elem=fp8e4m3;scale=token_head;st=f32",    // fp8 token-head scales must be fp16
+                           "linear;elem=int8;scale=g32;st=f16",              // only g64
+                           "linear;elem=int8;scale=tensor;st=f32;rot=hd",    // rotation needs dynamic scales
                            "k=linear;elem=int8;scale=g64;st=f16|v=fp16"}) {  // no int8 K / fp16 V kernel
     SCOPED_TRACE(spec);
     EXPECT_FALSE(QueryCaps("PagedAttention", spec).supported);
@@ -327,10 +327,18 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
     EXPECT_FALSE(QueryCaps("SparsePagedAttention", spec).supported);
   }
 
-  // DynamicSparseAttention: native (activation or fp16) and per-channel int8 only.
+  // DynamicSparseAttention: native (activation or fp16) and per-channel int8 are production; the rotated
+  // k8v4 / nvfp4_g16 presets run on the experimental dynamic-KV kernels; other quantized formats are rejected.
   EXPECT_TRUE(QueryCaps("DynamicSparseAttention", "fp16").supported);
   EXPECT_TRUE(QueryCaps("DynamicSparseAttention", "linear;elem=int8;scale=channel;st=f32").supported);
-  for (const char* spec : {"int8", "linear;elem=int8;scale=tensor;st=f32", "fp8", "int8_g64", "k8v4"}) {
+  for (const char* spec : {"k8v4", "nvfp4_g16"}) {
+    SCOPED_TRACE(spec);
+    const auto r = QueryCaps("DynamicSparseAttention", spec);
+    ASSERT_TRUE(r.supported) << r.reason;
+    EXPECT_EQ(r.quality, KvFormatQuality::kExperimental);
+    EXPECT_FALSE(QueryCaps("DynamicSparseAttention", spec, false, kDataTypeFloat16, 96).supported);
+  }
+  for (const char* spec : {"int8", "linear;elem=int8;scale=tensor;st=f32", "fp8", "int8_g64"}) {
     SCOPED_TRACE(spec);
     EXPECT_FALSE(QueryCaps("DynamicSparseAttention", spec).supported);
   }
@@ -569,20 +577,26 @@ TEST(PagedAttentionKvFormatCudaTest, FivePresetsNoReExportMatchReference) {
       {"nvfp4_g16", 0.18f},
       {"k8v4", 0.16f},
       // Shorthand / non-preset combinations that must agree between caps and kernels.
-      {"int8", 0.04f},                                       // per-(token, head) fp32 (experimental path)
-      {"int4", 0.25f},                                       // per-(token, head) fp32 (experimental path)
-      {"fp8", 0.06f},                                        // PER_TENSOR fp32 scale 1.0 (production path)
+      {"int8", 0.04f},                                               // per-(token, head) fp32 (experimental path)
+      {"int4", 0.25f},                                               // per-(token, head) fp32 (experimental path)
+      {"fp8", 0.06f},                                                // PER_TENSOR fp32 scale 1.0 (production path)
       {"k=linear;elem=int8;scale=g64;st=f16;rot=hd|v=int8", 0.04f},  // asymmetric granularity, same storage
   };
 
   auto ml_dt = [](int32_t dt) -> MLDataType {
     switch (dt) {
-      case kDataTypeBFloat16: return DataTypeImpl::GetType<BFloat16>();
-      case kDataTypeFloat16: return DataTypeImpl::GetType<MLFloat16>();
-      case kDataTypeInt8: return DataTypeImpl::GetType<int8_t>();
-      case kDataTypeUint8: return DataTypeImpl::GetType<uint8_t>();
-      case kDataTypeFloat8E4M3FN: return DataTypeImpl::GetType<Float8E4M3FN>();
-      default: return DataTypeImpl::GetType<float>();
+      case kDataTypeBFloat16:
+        return DataTypeImpl::GetType<BFloat16>();
+      case kDataTypeFloat16:
+        return DataTypeImpl::GetType<MLFloat16>();
+      case kDataTypeInt8:
+        return DataTypeImpl::GetType<int8_t>();
+      case kDataTypeUint8:
+        return DataTypeImpl::GetType<uint8_t>();
+      case kDataTypeFloat8E4M3FN:
+        return DataTypeImpl::GetType<Float8E4M3FN>();
+      default:
+        return DataTypeImpl::GetType<float>();
     }
   };
 
@@ -619,8 +633,14 @@ TEST(PagedAttentionKvFormatCudaTest, FivePresetsNoReExportMatchReference) {
     ASSERT_EQ(cudaMalloc(&v_dev, v_bytes), cudaSuccess);
     ASSERT_EQ(cudaMemset(k_dev, 0, k_bytes), cudaSuccess);
     ASSERT_EQ(cudaMemset(v_dev, 0, v_bytes), cudaSuccess);
-    if (ks_bytes > 0) { ASSERT_EQ(cudaMalloc(&ks_dev, ks_bytes), cudaSuccess); ASSERT_EQ(cudaMemset(ks_dev, 0, ks_bytes), cudaSuccess); }
-    if (vs_bytes > 0) { ASSERT_EQ(cudaMalloc(&vs_dev, vs_bytes), cudaSuccess); ASSERT_EQ(cudaMemset(vs_dev, 0, vs_bytes), cudaSuccess); }
+    if (ks_bytes > 0) {
+      ASSERT_EQ(cudaMalloc(&ks_dev, ks_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMemset(ks_dev, 0, ks_bytes), cudaSuccess);
+    }
+    if (vs_bytes > 0) {
+      ASSERT_EQ(cudaMalloc(&vs_dev, vs_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMemset(vs_dev, 0, vs_bytes), cudaSuccess);
+    }
 
     auto run_step = [&](int start_tok, int num_tok, std::vector<float>& step_out) {
       std::vector<BFloat16> q_bf(static_cast<size_t>(num_tok) * kNumHeads * kHeadDim);
@@ -683,7 +703,13 @@ TEST(PagedAttentionKvFormatCudaTest, FivePresetsNoReExportMatchReference) {
       step_out.resize(out_bf.size());
       for (size_t i = 0; i < out_bf.size(); ++i) step_out[i] = out_bf[i].ToFloat();
 
-      cudaFree(q_d); cudaFree(k_d); cudaFree(v_d); cudaFree(cu_d); cudaFree(past_d); cudaFree(bt_d); cudaFree(out_d);
+      cudaFree(q_d);
+      cudaFree(k_d);
+      cudaFree(v_d);
+      cudaFree(cu_d);
+      cudaFree(past_d);
+      cudaFree(bt_d);
+      cudaFree(out_d);
     };
 
     std::vector<float> prefill_out, decode_out;
@@ -825,9 +851,17 @@ TEST(PagedAttentionKvFormatCudaTest, TieredDenseStreamingStagedAndZeroCopyMatchA
     }
     EXPECT_LE(max_err, 0.02f) << "Tiered dense_mode=" << dense_mode << " max_abs_err=" << max_err;
 
-    cudaFree(q_d); cudaFree(k_d); cudaFree(v_d); cudaFree(cu_d); cudaFree(past_d); cudaFree(bt_d); cudaFree(out_d);
-    cudaFree(k_dev); cudaFree(v_dev);
-    cudaFreeHost(k_host_h); cudaFreeHost(v_host_h);
+    cudaFree(q_d);
+    cudaFree(k_d);
+    cudaFree(v_d);
+    cudaFree(cu_d);
+    cudaFree(past_d);
+    cudaFree(bt_d);
+    cudaFree(out_d);
+    cudaFree(k_dev);
+    cudaFree(v_dev);
+    cudaFreeHost(k_host_h);
+    cudaFreeHost(v_host_h);
   }
 }
 
@@ -861,11 +895,16 @@ TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingAndStageOverflow) {
 
   auto ml_dt = [](int32_t dt) -> MLDataType {
     switch (dt) {
-      case kDataTypeInt8: return DataTypeImpl::GetType<int8_t>();
-      case kDataTypeUint8: return DataTypeImpl::GetType<uint8_t>();
-      case kDataTypeFloat8E4M3FN: return DataTypeImpl::GetType<Float8E4M3FN>();
-      case kDataTypeFloat16: return DataTypeImpl::GetType<MLFloat16>();
-      default: return DataTypeImpl::GetType<BFloat16>();
+      case kDataTypeInt8:
+        return DataTypeImpl::GetType<int8_t>();
+      case kDataTypeUint8:
+        return DataTypeImpl::GetType<uint8_t>();
+      case kDataTypeFloat8E4M3FN:
+        return DataTypeImpl::GetType<Float8E4M3FN>();
+      case kDataTypeFloat16:
+        return DataTypeImpl::GetType<MLFloat16>();
+      default:
+        return DataTypeImpl::GetType<BFloat16>();
     }
   };
   auto upload = [](const std::vector<float>& src, size_t offset, size_t count) {

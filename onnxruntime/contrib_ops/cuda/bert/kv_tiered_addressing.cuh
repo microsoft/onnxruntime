@@ -23,7 +23,7 @@ struct KvTieredPools {
   const uint8_t* dev = nullptr;
   const uint8_t* host = nullptr;  // nullptr => non-tiered fast path
   int32_t dev_blocks = 0;
-  size_t block_stride = 0;        // bytes per physical block of THIS tensor
+  size_t block_stride = 0;  // bytes per physical block of THIS tensor
 };
 
 struct KvTieredSet {

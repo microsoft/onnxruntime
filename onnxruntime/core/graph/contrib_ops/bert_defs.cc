@@ -2633,7 +2633,6 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("T_V_SCALE",
                         {"tensor(float)", "tensor(float16)", "tensor(uint8)", "tensor(float8e4m3fn)"},
                         "Constrain value cache scales / side plane.")
-        .TypeConstraint("T_KV_SCALE", {"tensor(float)"}, "Constrain auxiliary float scales/biases.")
         .TypeConstraint("T_PARAM", {"tensor(float)"},
                         "Constrain learned relative-position and clipping parameters to float tensors.")
         .TypeConstraint("S", {"tensor(int32)"}, "Constrain Positional inputs to int tensor.")

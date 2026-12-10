@@ -109,7 +109,7 @@ Status LaunchKvFormatRotateHeads(bool is_bf16, const void* src, void* dst,
                                  int64_t total_heads, int32_t head_dim, cudaStream_t stream);
 
 Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
-                               int64_t elements, cudaStream_t stream);
+                                int64_t elements, cudaStream_t stream);
 
 // If *err_flag != 0, overwrites output with NaN and copies the code to host_err_flag (mapped, may be null).
 Status LaunchKvPoisonOutputIfFlagged(bool is_bf16, void* output, int64_t elements, const int32_t* err_flag,

@@ -233,12 +233,15 @@ struct LoadedScalesFile {
 
   static Status Load(const std::string& path, LoadedScalesFile& out) {
     if (path.empty()) return Status::OK();
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     ORT_RETURN_IF_NOT(file.is_open(), "Failed to open KV scales safetensors file: '", path, "'");
+    const std::streamoff file_size = file.tellg();
+    file.seekg(0, std::ios::beg);
 
     uint64_t header_len = 0;
     file.read(reinterpret_cast<char*>(&header_len), sizeof(header_len));
-    ORT_RETURN_IF_NOT(file.good() && header_len > 0 && header_len < (64ULL << 20),
+    ORT_RETURN_IF_NOT(file.good() && header_len > 0 && header_len < (64ULL << 20) &&
+                          sizeof(header_len) + header_len <= static_cast<uint64_t>(file_size),
                       "Invalid safetensors header length in '", path, "'");
 
     std::string header_str(static_cast<size_t>(header_len), '\0');
@@ -256,7 +259,8 @@ struct LoadedScalesFile {
       const std::string dtype = it.value().value("dtype", "");
       if (dtype != "F32") continue;
       const auto offsets = it.value().value("data_offsets", std::vector<uint64_t>{});
-      if (offsets.size() != 2 || offsets[1] < offsets[0] || ((offsets[1] - offsets[0]) % sizeof(float)) != 0) {
+      if (offsets.size() != 2 || offsets[1] < offsets[0] || ((offsets[1] - offsets[0]) % sizeof(float)) != 0 ||
+          offsets[1] > static_cast<uint64_t>(file_size) - data_base) {
         continue;
       }
       const size_t byte_len = static_cast<size_t>(offsets[1] - offsets[0]);

@@ -160,7 +160,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
     }
     case KvSideCodec::kInt8PerTokenHeadFp32:
       KvEncodeInt8PerTokenHeadRowWarp<HeadDim>(vals, lane, reinterpret_cast<int8_t*>(cache_dev) + data_base,
-                                             reinterpret_cast<float*>(side_dev) + side_base);
+                                               reinterpret_cast<float*>(side_dev) + side_base);
       break;
     case KvSideCodec::kInt4PerTokenHeadFp32: {
       extern __shared__ float smem_all[];
@@ -564,9 +564,9 @@ Status ResolveKvSideRuntime(const KvFormat& fmt,
       case kDataTypeFloat8E4M3FN:
       case kDataTypeUint8:
         effective.encoding = KvEncoding::kScalarLinear;
-        effective.element = storage_elem_type == kDataTypeInt8          ? KvLogicalType::kInt8
+        effective.element = storage_elem_type == kDataTypeInt8           ? KvLogicalType::kInt8
                             : storage_elem_type == kDataTypeFloat8E4M3FN ? KvLogicalType::kFloat8E4M3FN
-                                                                          : KvLogicalType::kInt4;
+                                                                         : KvLogicalType::kInt4;
         effective.scale.type = kDataTypeFloat;
         effective.scale.granularity = static_cast<KvQuantGranularity>(static_cast<int>(legacy_quant));
         break;
@@ -825,7 +825,7 @@ __global__ void KvFormatOutputGateKernel(T* output, const T* gate, int64_t eleme
 }
 
 Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
-                               int64_t elements, cudaStream_t stream) {
+                                int64_t elements, cudaStream_t stream) {
   if (elements == 0) return Status::OK();
   const int blocks = static_cast<int>((elements + 255) / 256);
   if (is_bf16) {
