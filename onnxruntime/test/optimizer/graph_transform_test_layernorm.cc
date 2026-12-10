@@ -1702,7 +1702,6 @@ TEST_F(GraphTransformationTests, SkipLayerNormFusion_3DGamma_NoFusion) {
                                         TransformerLevel::Level2, 1, nullptr, post_graph_checker));
 }
 
-
 TEST_F(GraphTransformationTests, SkipLayerNormFusion_Axis) {
   struct AxisCase {
     bool has_axis;
@@ -1713,13 +1712,13 @@ TEST_F(GraphTransformationTests, SkipLayerNormFusion_Axis) {
   // Check the ONNX default axis, both representations of the last axis,
   // and axes that must not be fused.
   const AxisCase test_cases[] = {
-      {false, -1, true},   // Default axis (-1)
-      {true, -1, true},    // Explicit last axis
-      {true, 2, true},     // Explicit last axis (rank 3)
-      {true, 0, false},    // Non-last axis
-      {true, 1, false},    // Non-last axis
-      {true, -2, false},   // Non-last axis
-      {true, -3, false},   // Non-last axis
+      {false, -1, true},  // Default axis (-1)
+      {true, -1, true},   // Explicit last axis
+      {true, 2, true},    // Explicit last axis (rank 3)
+      {true, 0, false},   // Non-last axis
+      {true, 1, false},   // Non-last axis
+      {true, -2, false},  // Non-last axis
+      {true, -3, false},  // Non-last axis
   };
 
   for (const auto& test_case : test_cases) {
