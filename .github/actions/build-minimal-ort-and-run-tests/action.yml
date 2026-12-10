@@ -1,0 +1,153 @@
+name: Build Minimal ORT and Run Tests
+description: >-
+  Builds a minimal ONNX Runtime from a reduced-ops config (downloaded from the test_data artifact) or a globally allowed
+  types list, runs E2E tests, checks binary size, and uploads the size report.
+# Ported from microsoft/onnxruntime-github-actions build-minimal-ort-and-run-tests v0.0.14.
+inputs:
+  reduced-ops-config-file:
+    description: Config file name inside the test_data artifact. Mutually exclusive with globally_allowed_types.
+    required: false
+    default: ''
+  globally_allowed_types:
+    description: Comma-separated globally allowed types (e.g., bool,float). Mutually exclusive with reduced-ops-config-file.
+    required: false
+    default: ''
+  enable-custom-ops:
+    description: Pass custom_ops to --minimal_build.
+    required: false
+    default: 'false'
+  enable-type-reduction:
+    description: Apply type restrictions from the reduced-ops config.
+    required: false
+    default: 'false'
+  skip-model-tests:
+    description: Skip running E2E model tests with onnx_test_runner.
+    required: false
+    default: 'false'
+  binary-size-report-name-prefix:
+    description: Prefix for the binary size report artifact name.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Prepare minimal build config
+      id: prepare
+      shell: bash
+      env:
+        REDUCED_OPS_CONFIG_FILE: ${{ inputs.reduced-ops-config-file }}
+        GLOBALLY_ALLOWED_TYPES: ${{ inputs.globally_allowed_types }}
+        BINARY_SIZE_REPORT_NAME_PREFIX: ${{ inputs.binary-size-report-name-prefix }}
+      run: |
+        set -euo pipefail
+        if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+          echo "::error::This action supports only Linux x64 runners."
+          exit 1
+        fi
+        if [[ -n "$REDUCED_OPS_CONFIG_FILE" && -n "$GLOBALLY_ALLOWED_TYPES" ]]; then
+          echo "::error::Inputs 'reduced-ops-config-file' and 'globally_allowed_types' are mutually exclusive. Provide only one."
+          exit 1
+        fi
+        if [[ -z "$REDUCED_OPS_CONFIG_FILE" && -z "$GLOBALLY_ALLOWED_TYPES" ]]; then
+          echo "::error::One of 'reduced-ops-config-file' or 'globally_allowed_types' must be provided."
+          exit 1
+        fi
+
+        test_data_dir="$RUNNER_TEMP/.test_data"
+        mkdir -p "$test_data_dir"
+        if [[ -n "$GLOBALLY_ALLOWED_TYPES" ]]; then
+          config_file="$test_data_dir/globally_allowed_types.config"
+          printf '!globally_allowed_types;%s\n!no_ops_specified_means_all_ops_are_required\n' "$GLOBALLY_ALLOWED_TYPES" > "$config_file"
+          echo "Generated config file at: $config_file"
+        else
+          config_file="$test_data_dir/$REDUCED_OPS_CONFIG_FILE"
+        fi
+
+        {
+          echo "test-data-dir=$test_data_dir"
+          echo "config-file=$config_file"
+          echo "report-name=${BINARY_SIZE_REPORT_NAME_PREFIX}x64_Linux_binary_size_report"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Download test data artifact
+      if: inputs.reduced-ops-config-file != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: test_data
+        path: ${{ steps.prepare.outputs.test-data-dir }}
+
+    - name: Build minimal ORT and run tests
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CONFIG_FILE: ${{ steps.prepare.outputs.config-file }}
+        ENABLE_CUSTOM_OPS: ${{ inputs.enable-custom-ops }}
+        ENABLE_TYPE_REDUCTION: ${{ inputs.enable-type-reduction }}
+        SKIP_MODEL_TESTS: ${{ inputs.skip-model-tests }}
+      run: |
+        set -euo pipefail
+        # Accept true/True/TRUE like @actions/core getBooleanInput().
+        ENABLE_CUSTOM_OPS="${ENABLE_CUSTOM_OPS,,}"
+        SKIP_MODEL_TESTS="${SKIP_MODEL_TESTS,,}"
+        if [[ ! -r "$CONFIG_FILE" ]]; then
+          echo "::error::Required ops config file not found or not readable: $CONFIG_FILE"
+          exit 1
+        fi
+
+        echo "::group::Install Python Requirements"
+        python3 -m pip install --user -r tools/ci_build/github/linux/python/requirements.txt
+        echo "::endgroup::"
+
+        echo "::group::Build Minimal ORT"
+        minimal_build_args=(--minimal_build)
+        [[ "$ENABLE_CUSTOM_OPS" == true ]] && minimal_build_args+=(custom_ops)
+        [[ "${ENABLE_TYPE_REDUCTION,,}" == true ]] && minimal_build_args+=(--enable_reduced_operator_type_support)
+        ccache --version
+        ccache --zero-stats
+        python3 tools/ci_build/build.py \
+          --build_dir "$RUNNER_TEMP" \
+          --cmake_generator Ninja \
+          --config Debug \
+          --skip_submodule_sync \
+          --build_shared_lib \
+          --use_cache \
+          --use_vcpkg \
+          --use_vcpkg_ms_internal_asset_cache \
+          --parallel \
+          --use_binskim_compliant_compile_flags \
+          "${minimal_build_args[@]}" \
+          --disable_ml_ops \
+          --include_ops_by_config "$CONFIG_FILE"
+        ccache --show-stats -vv
+        echo "::endgroup::"
+
+        debug_dir="$RUNNER_TEMP/Debug"
+        if [[ "$SKIP_MODEL_TESTS" != true ]]; then
+          echo "::group::Run E2E Model Tests"
+          "$debug_dir/onnx_test_runner" "$GITHUB_WORKSPACE/onnxruntime/test/testdata/ort_minimal_e2e_test_data"
+          if [[ -e /data/onnx ]]; then
+            "$debug_dir/onnx_test_runner" /data/onnx
+          else
+            echo "::warning::Directory /data/onnx not found or accessible on the runner. Skipping these tests."
+          fi
+          echo "::endgroup::"
+        else
+          echo "Skipping E2E model tests as requested."
+        fi
+
+        echo "::group::Check Binary Size"
+        library="$debug_dir/libonnxruntime.so"
+        if [[ ! -r "$library" ]]; then
+          echo "::warning::Could not access library file $library."
+        elif ! python3 tools/ci_build/github/linux/ort_minimal/check_build_binary_size.py \
+            --arch x64 --os Linux --build_config minimal-reduced "$library"; then
+          echo "::warning::Binary size check failed for $library."
+        fi
+        echo "::endgroup::"
+
+    - name: Upload binary size report
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.prepare.outputs.report-name }}
+        path: ${{ runner.temp }}/Debug/binary_size_data.txt
+        if-no-files-found: warn
