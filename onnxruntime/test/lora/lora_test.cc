@@ -260,7 +260,7 @@ TEST(LoraAdapterTest, WebGpuCachePreservesSelectedAdapterFeed) {
   const std::array<std::string, 1> output_names{"output"};
   RunOptions run_options;
   run_options.active_adapters = {&first, &second};
-  for (const float expected : {154.0f, 280.0f, 154.0f}) {
+  auto check_output = [&](float expected) {
     NameMLValMap feeds{{"input_x", input}};
     // Match Python's first-insertion-wins behavior for overlapping adapter names.
     for (const auto* adapter : run_options.active_adapters) {
@@ -274,8 +274,18 @@ TEST(LoraAdapterTest, WebGpuCachePreservesSelectedAdapterFeed) {
     ASSERT_STATUS_OK(session.Run(run_options, feeds, output_names, &outputs));
     ASSERT_EQ(outputs.size(), 1u);
     EXPECT_FLOAT_EQ(outputs.front().Get<Tensor>().Data<float>()[0], expected);
-    std::swap(run_options.active_adapters[0], run_options.active_adapters[1]);
-  }
+  };
+
+  check_output(154.0f);
+  std::swap(run_options.active_adapters[0], run_options.active_adapters[1]);
+  check_output(280.0f);
+  std::swap(run_options.active_adapters[0], run_options.active_adapters[1]);
+  check_output(154.0f);
+
+  // Reload the same adapter in the same session after populating its device cache.
+  load_adapter(first, {9, 12, 15, 18});
+  check_output(406.0f);
+  check_output(406.0f);
 }
 #endif  // defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD)
 
