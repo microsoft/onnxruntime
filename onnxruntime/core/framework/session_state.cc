@@ -1734,7 +1734,7 @@ bool IsMoeOffloadExpertInputIndex(std::string_view op_type, size_t input_idx) no
     return (input_idx >= 2 && input_idx <= 13) || input_idx == 15 || input_idx == 16;
   }
   if (op_type == "MoEPacked") {
-    return input_idx >= 2 && input_idx <= 4;
+    return (input_idx >= 2 && input_idx <= 4) || input_idx == 6 || input_idx == 7;
   }
   return false;
 }
@@ -1763,8 +1763,14 @@ bool ValidateNodeForMoeOffload(const Node& node,
   if (node.OpType() == "MoEPacked") {
     const std::string act_type =
         moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("activation_type", "swiglu"));
-    if (act_type != "swiglu") {
-      out_reason = "unsupported activation_type='" + act_type + "' for MoEPacked offload (expected 'swiglu')";
+    if (act_type != "swiglu" && act_type != "situ") {
+      out_reason = "unsupported activation_type='" + act_type + "' for MoEPacked offload (expected 'swiglu' or 'situ')";
+      return false;
+    }
+    const std::string routing_type =
+        moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("routing_type", "softmax"));
+    if (routing_type != "softmax" && routing_type != "sigmoid") {
+      out_reason = "unsupported routing_type='" + routing_type + "' for MoEPacked offload (expected 'softmax' or 'sigmoid')";
       return false;
     }
     const int64_t top_k = get_int_attr("k", 0);
@@ -1773,46 +1779,77 @@ bool ValidateNodeForMoeOffload(const Node& node,
       return false;
     }
     const auto& input_defs = node.InputDefs();
-    if (input_defs.size() < 5) {
-      out_reason = "MoEPacked requires 5 inputs";
+    if (input_defs.size() < 5 || input_defs.size() > 9) {
+      out_reason = "MoEPacked offload requires 5..9 inputs";
       return false;
     }
-    for (size_t i = 0; i < 5; ++i) {
-      if (input_defs[i] == nullptr || !input_defs[i]->Exists() || input_defs[i]->Name().empty()) {
-        out_reason = "MoEPacked missing required input " + std::to_string(i);
+    auto mp_input_exists = [&](size_t idx) -> bool {
+      return idx < input_defs.size() && input_defs[idx] != nullptr && input_defs[idx]->Exists() &&
+             !input_defs[idx]->Name().empty();
+    };
+    for (size_t req_i : {size_t{0}, size_t{1}, size_t{2}, size_t{4}}) {
+      if (!mp_input_exists(req_i)) {
+        out_reason = "MoEPacked missing required input " + std::to_string(req_i);
         return false;
       }
     }
+    if (mp_input_exists(5)) {
+      out_reason = "MoEPacked offload does not support input 5 (router_weights)";
+      return false;
+    }
+    if (mp_input_exists(8) && routing_type != "sigmoid") {
+      out_reason = "MoEPacked input 8 (router_bias) requires routing_type='sigmoid'";
+      return false;
+    }
+    const bool has_separate_up = mp_input_exists(3);
     const auto* gw_tp = get_constant_initializer(input_defs[2]->Name());
-    const auto* uw_tp = get_constant_initializer(input_defs[3]->Name());
+    const auto* uw_tp = has_separate_up ? get_constant_initializer(input_defs[3]->Name()) : nullptr;
     const auto* dw_tp = get_constant_initializer(input_defs[4]->Name());
-    if (!gw_tp || !uw_tp || !dw_tp) {
-      out_reason = "MoEPacked expert weight inputs 2..4 must be constant initializers";
+    if (!gw_tp || (has_separate_up && !uw_tp) || !dw_tp) {
+      out_reason = "MoEPacked expert weight inputs must be constant initializers";
       return false;
     }
     for (size_t i : {size_t{2}, size_t{3}, size_t{4}}) {
-      if (graph_output_names.find(input_defs[i]->Name()) != graph_output_names.end()) {
+      if (mp_input_exists(i) && graph_output_names.find(input_defs[i]->Name()) != graph_output_names.end()) {
         out_reason = "MoEPacked expert initializer '" + input_defs[i]->Name() + "' is also a graph output";
         return false;
       }
     }
     if (gw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
-        uw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
+        (uw_tp && uw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8) ||
         dw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
-        gw_tp->dims_size() != 3 || uw_tp->dims_size() != 3 || dw_tp->dims_size() != 3) {
-      out_reason = "MoEPacked expert weight inputs 2..4 must be 3D UINT8 tensors";
+        gw_tp->dims_size() != 3 || (uw_tp && uw_tp->dims_size() != 3) || dw_tp->dims_size() != 3) {
+      out_reason = "MoEPacked expert weight inputs must be 3D UINT8 tensors";
       return false;
     }
     const int64_t experts = gw_tp->dims(0);
-    const int64_t inter = gw_tp->dims(1);
+    if (!has_separate_up && (gw_tp->dims(1) % 2) != 0) {
+      out_reason = "MoEPacked fused gate_up weights must have even dim 1";
+      return false;
+    }
+    const int64_t inter = has_separate_up ? gw_tp->dims(1) : (gw_tp->dims(1) / 2);
     const int64_t hidden = dw_tp->dims(1);
     if (experts <= 0 || experts > 512 || top_k > experts ||
-        uw_tp->dims(0) != experts || dw_tp->dims(0) != experts ||
-        uw_tp->dims(1) != inter || inter <= 0 || hidden <= 0 ||
+        (uw_tp && uw_tp->dims(0) != experts) || dw_tp->dims(0) != experts ||
+        (uw_tp && uw_tp->dims(1) != inter) || inter <= 0 || hidden <= 0 ||
         (inter % 32) != 0 || (hidden % 32) != 0 ||
-        gw_tp->dims(2) <= 0 || uw_tp->dims(2) <= 0 || dw_tp->dims(2) <= 0) {
+        gw_tp->dims(2) <= 0 || (uw_tp && uw_tp->dims(2) <= 0) || dw_tp->dims(2) <= 0) {
       out_reason = "MoEPacked expert weight dimensions are invalid for offload";
       return false;
+    }
+    for (size_t s_slot : {size_t{6}, size_t{7}}) {
+      if (mp_input_exists(s_slot)) {
+        const auto* stp = get_constant_initializer(input_defs[s_slot]->Name());
+        if (!stp || stp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
+            stp->dims_size() != 1 || stp->dims(0) != experts) {
+          out_reason = "MoEPacked scale input " + std::to_string(s_slot) + " must be a constant 1D FLOAT [num_experts] initializer";
+          return false;
+        }
+        if (graph_output_names.find(input_defs[s_slot]->Name()) != graph_output_names.end()) {
+          out_reason = "MoEPacked scale initializer '" + input_defs[s_slot]->Name() + "' is also a graph output";
+          return false;
+        }
+      }
     }
     return true;
   }
@@ -1864,12 +1901,26 @@ bool ValidateNodeForMoeOffload(const Node& node,
     }
   }
   const std::string act_type = moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("activation_type", ""));
-  if (act_type != "swiglu") {
-    out_reason = "unsupported activation_type='" + act_type + "' (expected 'swiglu')";
+  const bool is_int3_node = (quant_type == "int" && weight_bits == 3);
+  if (act_type != "swiglu" && act_type != "situ") {
+    out_reason = "unsupported activation_type='" + act_type + "' (expected 'swiglu' or 'situ')";
+    return false;
+  }
+  if (is_int3_node && act_type != "swiglu") {
+    out_reason = "INT3 QMoE offload requires activation_type='swiglu'";
+    return false;
+  }
+  const std::string routing_type =
+      moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("routing_type", "softmax"));
+  if (routing_type != "softmax" && routing_type != "sigmoid") {
+    out_reason = "unsupported routing_type='" + routing_type + "' (expected 'softmax' or 'sigmoid')";
+    return false;
+  }
+  if (is_int3_node && routing_type != "softmax") {
+    out_reason = "INT3 QMoE offload requires routing_type='softmax'";
     return false;
   }
   const int64_t swiglu_fusion = get_int_attr("swiglu_fusion", 0);
-  const bool is_int3_node = (quant_type == "int" && weight_bits == 3);
   if (is_int3_node ? (swiglu_fusion != 1) : (swiglu_fusion != 0 && swiglu_fusion != 1)) {
     out_reason = "unsupported swiglu_fusion=" + std::to_string(swiglu_fusion) + " (expected interleaved SwiGLU)";
     return false;
@@ -1891,11 +1942,15 @@ bool ValidateNodeForMoeOffload(const Node& node,
            !input_defs[idx]->Name().empty();
   };
   for (size_t bad_slot : {size_t{8}, size_t{9}, size_t{10}, size_t{11}, size_t{12}, size_t{13},
-                          size_t{14}, size_t{17}, size_t{18}, size_t{19}, size_t{20}}) {
+                          size_t{17}, size_t{18}, size_t{19}, size_t{20}}) {
     if (input_exists(bad_slot)) {
       out_reason = "unsupported optional input slot " + std::to_string(bad_slot) + " is present";
       return false;
     }
+  }
+  if (input_exists(14) && routing_type != "sigmoid") {
+    out_reason = "optional input slot 14 (router_bias) requires routing_type='sigmoid'";
+    return false;
   }
   for (size_t req_slot : {size_t{2}, size_t{3}, size_t{5}, size_t{6}}) {
     if (!input_exists(req_slot)) {
@@ -2707,6 +2762,7 @@ Status SessionState::FinalizeSessionStateImpl(const std::basic_string<PATH_CHAR_
     size_t equal = 0;
     size_t missing_reservation = 0;
     size_t missing_declaration = 0;
+    size_t nonzero_reservations_without_declaration = 0;
     size_t orphaned_reservations = 0;
     size_t orphaned_workspace_reservations = 0;
     SafeInt<size_t> level2_excess_bytes = 0;
@@ -2737,22 +2793,25 @@ Status SessionState::FinalizeSessionStateImpl(const std::basic_string<PATH_CHAR_
       }
 
       auto* kernel = GetMutableKernel(node.Index());
-      if (kernel == nullptr) {
-        if (reservation != nullptr) {
-          ++missing_declaration;
-        }
-        continue;
-      }
-
-      auto resolved = ResolveNodeInputShapes(node, &graph_, max_shape_inference_result);
-
       InlinedVector<WorkspaceRequirement> requirements;
-      ORT_RETURN_IF_ERROR(kernel->DeclareWorkspaceRequirements(
-          gsl::make_span(resolved), requirements));
+      if (kernel != nullptr) {
+        auto resolved = ResolveNodeInputShapes(node, &graph_, max_shape_inference_result);
+        ORT_RETURN_IF_ERROR(kernel->DeclareWorkspaceRequirements(
+            gsl::make_span(resolved), requirements));
+      }
 
       if (requirements.empty()) {
         if (reservation != nullptr) {
           ++missing_declaration;
+          if (reservation->bytes > 0) {
+            ++nonzero_reservations_without_declaration;
+            if (strict_workspace_verification) {
+              LOGS(logger_, WARNING) << "Level-2 workspace declaration is unavailable for node '"
+                                     << node.Name() << "' (" << node.OpType()
+                                     << "), with a partitioning reservation of "
+                                     << reservation->bytes << " bytes";
+            }
+          }
         }
         continue;
       }
@@ -2827,6 +2886,8 @@ Status SessionState::FinalizeSessionStateImpl(const std::basic_string<PATH_CHAR_
                           << ", equal=" << equal
                           << ", missing reservation=" << missing_reservation
                           << ", missing declaration=" << missing_declaration
+                          << ", nonzero reservation without declaration="
+                          << nonzero_reservations_without_declaration
                           << ", orphaned reservation=" << orphaned_reservations
                           << ", orphaned nonzero reservation=" << orphaned_workspace_reservations
                           << ", Level-2 excess=" << static_cast<size_t>(level2_excess_bytes) << " bytes"
@@ -2834,6 +2895,11 @@ Status SessionState::FinalizeSessionStateImpl(const std::basic_string<PATH_CHAR_
                           << ", orphaned reservation bytes="
                           << static_cast<size_t>(orphaned_reservation_bytes) << " bytes";
     }
+    ORT_RETURN_IF(
+        strict_workspace_verification && nonzero_reservations_without_declaration > 0,
+        "Level-2 workspace verification failed: ",
+        nonzero_reservations_without_declaration,
+        " nonzero reservation(s) have no available declaration.");
     ORT_RETURN_IF(
         strict_verification_failed || strict_reservation_ownership_failed,
         "Level-2 workspace verification failed: one or more declarations exceed "

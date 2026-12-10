@@ -38,7 +38,9 @@ ONNX_OPERATOR_KERNEL_EX(
         .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>())
         .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<MLFloat16>())
         .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())
+        .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())
         .InputMemoryType(OrtMemTypeCPUInput, 16)
         .MayInplace(3, 1)
         .MayInplace(4, 2),
@@ -482,9 +484,20 @@ PagedAttention::PagedAttention(const OpKernelInfo& info) : WebGpuKernel(info) {
   v_head_size_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("v_head_size", 0));
   rotary_offset_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("rotary_offset", 0));
   use_smooth_softmax_ = info.GetAttrOrDefault<int64_t>("use_smooth_softmax", 0) == 1;
+  // Any non-default value, including an invalid negative or NaN one, requests an unsupported extension.
+  ORT_ENFORCE(info.GetAttrOrDefault<float>("qk_clip", 0.0f) == 0.0f &&
+                  info.GetAttrOrDefault<float>("rel_clip", 0.0f) == 0.0f &&
+                  info.GetAttrOrDefault<int64_t>("v_rms_norm", 0) == 0 &&
+                  info.GetAttrOrDefault<float>("log_scale_alpha", 0.0f) == 0.0f,
+              "WebGPU PagedAttention does not support relative-position attention / QK-clip / V-RMSNorm / "
+              "log-temperature extensions (CUDA only).");
 }
 
 Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
+  for (int idx = 17; idx <= 22; ++idx) {
+    ORT_RETURN_IF(context.InputCount() > idx && context.Input<Tensor>(idx) != nullptr,
+                  "WebGPU PagedAttention does not support relative-position attention input ", idx, " (CUDA only).");
+  }
   // See docs/design/webgpu_paged_attention.md for the phased plan and reuse strategy.
   const Tensor* query = context.Input<Tensor>(0);
   const Tensor* key = context.Input<Tensor>(1);

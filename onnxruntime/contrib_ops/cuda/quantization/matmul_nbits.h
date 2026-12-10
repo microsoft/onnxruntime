@@ -321,6 +321,13 @@ class MatMulNBits final : public CudaKernel {
                 "Invalid MatMulNBits wave-aware GEMV option '", wave_aware, "': expected 0 or 1.");
     wave_aware_gemv_ = wave_aware == "1" && std::is_same_v<T, MLFloat16> && sm_ / 10 == 12 &&
                        nbits_ == 4 && !has_zero_points_ && FpAIntBPackingSmForKernel() == 80;
+    const std::string short_gemm =
+        ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaFpAIntBShortGemm, "ORT_FPA_INTB_SHORT_GEMM");
+    ORT_ENFORCE(short_gemm.empty() || short_gemm == "0" || short_gemm == "1",
+                "Invalid MatMulNBits short GEMM option '", short_gemm, "': expected 0 or 1.");
+    short_gemm_ = short_gemm == "1" && std::is_same_v<T, BFloat16> && sm_ / 10 == 12 && nbits_ == 4 &&
+                  block_size_ == 32 && !has_zero_points_ && !has_g_idx_ && !has_bias_ &&
+                  FpAIntBPackingSmForKernel() == 80;
     m_chunk_size_ = ParseMatMulNBitsMChunkSize(ResolveFpAIntBConfigOrEnv(
         info, kOrtSessionOptionsCudaMatMulNBitsMChunkSize, kMChunkSizeEnvVar));
     m_chunk_size_ = static_cast<int>(FpAIntBProfileSafeMCap(m_chunk_size_));
@@ -468,21 +475,15 @@ class MatMulNBits final : public CudaKernel {
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                  bool& is_packed, PrePackedWeights* prepacked_weights) override;
 
-#if USE_FPA_INTB_GEMM
 #ifndef BUILD_CUDA_EP_AS_PLUGIN
-  // Level 2 (Phase-A memory roadmap, issue microsoft/onnxruntime#29775): instance-level workspace
-  // estimate, callable after CreateKernels(). It is exact when runtime selects the CUTLASS GEMM
-  // branch for the queried input-A shape. If runtime instead selects the CUDA GEMV tactic, which
-  // requests no workspace, the declaration is a safe upper bound. For rows at or above the large-M
-  // INT8 threshold it is the larger of that workspace and the dequantized weight copy: exact when
-  // the dequantize route runs, an upper bound when CUDA graph capture or deterministic compute keeps
-  // the CUTLASS route. Declared only for the in-tree hierarchy; the plugin build inherits the
-  // adapter OpKernel's unbridged default no-op.
+  // Bounds the constructed fpA_intB or legacy route, including resolved chunking and large-M INT8 dequantization.
+  // The plugin hierarchy still inherits the adapter's unbridged default declaration.
   Status DeclareWorkspaceRequirements(
       gsl::span<const WorkspaceInputShape> input_shapes,
       /*out*/ InlinedVector<WorkspaceRequirement>& requirements) const override;
 #endif
 
+#if USE_FPA_INTB_GEMM
   // TEST INSTRUMENTATION ONLY - not a runtime API. Records the workspace size requested by the most
   // recent ComputeInternal() call (zero when it requested none) so a test can verify the Level-2
   // estimate against the real runtime request. This atomic is not correlated to a specific Run() when
@@ -542,6 +543,8 @@ class MatMulNBits final : public CudaKernel {
   int paired_gemv_mode_{0};
   bool has_fpA_intB_gemm_{false};
   bool wave_aware_gemv_{false};
+  // kOrtSessionOptionsCudaFpAIntBShortGemm resolved with the shape and device conditions it needs.
+  bool short_gemm_{false};
   bool tensor_core_gemv_{true};
   int64_t weight_prepacked_{kMatMulNBitsWeightNotPrepacked};
   // Max rows of A per fpA_intB launch; 0 disables M chunking.

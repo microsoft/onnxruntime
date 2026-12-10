@@ -102,12 +102,14 @@ struct Fixture {
     Reset(rows, std::vector<int>(batch, accepted), std::vector<bool>(batch, muted), sequence);
   }
 
-  Status Run(int rows, int head_rows, bool in_place = true, cudaStream_t stream = nullptr) {
+  Status Run(int rows, int head_rows, bool in_place = true, cudaStream_t stream = nullptr,
+             bool use_active_verify_rows = false) {
     in_place_ = in_place;
     return fold::LaunchPrefixCommit(tokens.data, ids.data, status.data, 2, ctl.data,
                                     in_place ? ctl.data : ctl_out.data, context.data,
                                     in_place ? context.data : context_out.data, prefixes.data, ptrs.data,
-                                    head_c.data, rows, head_rows, batch, ids_stride, kCtlWords, 2 * kMaxRows, stream);
+                                    head_c.data, rows, head_rows, batch, ids_stride, kCtlWords, 2 * kMaxRows,
+                                    use_active_verify_rows, stream);
   }
 
   std::vector<int64_t> Ctl() const { return in_place_ ? ctl.Read() : ctl_out.Read(); }
@@ -232,7 +234,7 @@ TEST_F(FoldContribTest, MutedPrefillDoesNotAccessRingOrCommitContext) {
 
 TEST_F(FoldContribTest, InvalidDeviceMetadataMutesBeforeRingAccess) {
   Fixture f;
-  for (int kind = 0; kind < 6; ++kind) {
+  for (int kind = 0; kind < 7; ++kind) {
     SCOPED_TRACE(kind);
     f.Reset(4, 3);
     auto ctl = f.ctl.Read();
@@ -244,7 +246,8 @@ TEST_F(FoldContribTest, InvalidDeviceMetadataMutesBeforeRingAccess) {
     if (kind >= 3) bit = 4;
     if (kind == 3) ctl[7] = -1;
     if (kind == 4) ctl[1] = -1;
-    if (kind == 5) head_rows = 5;
+    if (kind == 5) head_rows = 3;  // more rows than head_rows
+    if (kind == 6) head_rows = 8;  // fewer rows than head_rows when use_active_verify_rows is off
     f.ctl.Upload(ctl);
     ASSERT_TRUE(f.Run(4, head_rows).IsOK());
     Check(cudaDeviceSynchronize());
@@ -254,6 +257,57 @@ TEST_F(FoldContribTest, InvalidDeviceMetadataMutesBeforeRingAccess) {
     EXPECT_EQ(f.Context(), (std::vector<int64_t>{-1, -2}));
     EXPECT_EQ(f.ring.Read(), std::vector<int64_t>(kRecords * 8, kUntouched));
   }
+}
+
+// With use_active_verify_rows enabled, ctl[14] in 1 through rows - 1 caps acceptance to that many rows and zeroes
+// inactive prediction slots in the ring record; legacy callers (use_active_verify_rows = false) ignore ctl[14].
+TEST_F(FoldContribTest, ActiveVerifyRowsCapAcceptance) {
+  Fixture f;
+  // Legacy node (use_active_verify_rows = false) preserves ctl[14] without capping acceptance.
+  f.Reset(8, 7);
+  {
+    auto ctl = f.ctl.Read();
+    ctl[14] = 2;
+    f.ctl.Upload(ctl);
+    ASSERT_TRUE(f.Run(8, 8, true, nullptr, false).IsOK());
+    Check(cudaDeviceSynchronize());
+    EXPECT_EQ(f.Ctl()[6], 7);
+    EXPECT_EQ(f.Ctl()[14], 2);
+  }
+
+  for (const int active : {1, 2, 5}) {
+    SCOPED_TRACE(active);
+    f.Reset(8, 7);  // every draft matches
+    auto ctl = f.ctl.Read();
+    ctl[14] = active;
+    f.ctl.Upload(ctl);
+    ASSERT_TRUE(f.Run(8, 8, true, nullptr, true).IsOK());
+    Check(cudaDeviceSynchronize());
+    EXPECT_EQ(f.Ctl()[6], active - 1);
+    EXPECT_EQ(f.Ctl()[14], active);
+    const auto ring = f.ring.Read();
+    EXPECT_EQ(Low(ring[1]), Prediction(0, 0));
+    EXPECT_EQ(Low(ring[2]), active > 1 ? Prediction(0, 1) : 0);
+    EXPECT_EQ(Low(ring[7]), active > 2 ? Prediction(0, 2) : 0);
+    EXPECT_EQ(High(ring[7]), active > 3 ? Prediction(0, 3) : 0);
+    EXPECT_EQ(High(ring[1]), active > 4 ? Prediction(0, 4) : 0);
+    EXPECT_EQ(High(ring[2]), active > 5 ? Prediction(0, 5) : 0);
+    EXPECT_EQ(High(ring[3]), active > 6 ? Prediction(0, 6) : 0);
+    EXPECT_EQ(High(ring[5]), active > 7 ? Prediction(0, 7) : 0);
+  }
+  // Shorter input rows < head_rows is rejected when use_active_verify_rows is off, and accepted when on.
+  f.Reset(4, 3);
+  ASSERT_TRUE(f.Run(4, 8, true, nullptr, false).IsOK());
+  Check(cudaDeviceSynchronize());
+  EXPECT_EQ(f.head_c.Read()[0], 0);
+  EXPECT_EQ(f.Ctl()[5] & 4, 4);
+  EXPECT_EQ(f.Ctl()[3], 1);
+  EXPECT_EQ(f.ring.Read(), std::vector<int64_t>(kRecords * 8, kUntouched));
+
+  f.Reset(4, 3);
+  ASSERT_TRUE(f.Run(4, 8, true, nullptr, true).IsOK());
+  Check(cudaDeviceSynchronize());
+  ExpectCommitted(f, 4, 0, 3, 0);
 }
 
 TEST_F(FoldContribTest, ValidationStatusIsPublished) {

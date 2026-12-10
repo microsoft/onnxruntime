@@ -1,0 +1,101 @@
+name: Publish CI Docker Images
+
+on:
+  push:
+    branches: [main, 'rel-*']
+    paths:
+      - '.github/workflows/publish_ci_docker_images.yml'
+      - '.github/actions/build-docker-image/**'
+      - 'tools/ci_build/resolve_docker_base_image.py'
+      - 'tools/ci_build/github/linux/docker/**'
+      - 'cmake/deps.txt'
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # Forks get a token for their own repository and cannot publish to microsoft/onnxruntime packages. Requiring a
+    # protected ref keeps accidental runs from unprotected rel-* branches from publishing.
+    if: >-
+      github.repository == 'microsoft/onnxruntime' && github.ref_type == 'branch' && github.ref_protected &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/rel-'))
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: onnxruntimecpubuildcix64
+            runner: ort-github-linux-16-amd-wcus-ss
+            dockerfile: inference/x86_64/default/cpu/Dockerfile
+          - image: onnxruntimecpubuildpythonx64
+            runner: ort-github-linux-16-amd-wcus-ss
+            dockerfile: Dockerfile.manylinux2_28_cpu
+          - image: onnxruntimecpubuildciaarch64
+            runner: ort-github-linux-16-arm64-eus2-ss
+            dockerfile: inference/aarch64/default/cpu/Dockerfile
+          - image: onnxruntimecpubuildpythonaarch64
+            runner: ort-github-linux-16-arm64-eus2-ss
+            dockerfile: inference/aarch64/python/cpu/Dockerfile
+          - image: onnxruntimecuda13manylinuxbuild
+            runner: ort-github-linux-16-amd-wcus-ss
+            dockerfile: Dockerfile.manylinux2_28_cuda
+            family: cuda13_x64_almalinux8_gcc14
+          - image: onnxruntimecuda13manylinuxbuild
+            runner: ort-github-linux-6-a10-scus-ss
+            dockerfile: Dockerfile.manylinux2_28_cuda
+            family: cuda13_x64_almalinux8_gcc14
+          - image: onnxruntimetensorrt86gpubuild
+            runner: ort-github-linux-16-amd-wcus-ss
+            dockerfile: Dockerfile.manylinux2_28_cuda
+            family: cuda12_x64_almalinux8_gcc14
+            build-args: '--build-arg TRT_VERSION=10.14.1.48-1.cuda12.9'
+          - image: onnxruntimetensorrt86gpubuild
+            runner: ort-github-linux-6-a10-scus-ss
+            dockerfile: Dockerfile.manylinux2_28_cuda
+            family: cuda12_x64_almalinux8_gcc14
+            build-args: '--build-arg TRT_VERSION=10.14.1.48-1.cuda12.9'
+          - image: onnxruntimeopenvino
+            runner: ort-github-linux-16-amd-wcus-ss
+            dockerfile: inference/x86_64/python/openvino/Dockerfile
+          - image: onnxruntimecpubuildpythonx64
+            runner: ort-github-linux-16-amd-wcus-ss
+            dockerfile: Dockerfile.manylinux2_28_webgpu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Always rebuild without layer cache so OS packages are refreshed, then overwrite the checksum tag CI pulls.
+      - name: Build CI image
+        id: image
+        uses: ./.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ github.workspace }}/tools/ci_build/github/linux/docker/${{ matrix.dockerfile }}
+          image-name: ghcr.io/microsoft/onnxruntime/${{ matrix.image }}
+          base-image-family: ${{ matrix.family || '' }}
+          build-args: ${{ matrix.build-args || '' }}
+          force-rebuild: 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.full-image-name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout ghcr.io || echo "::warning::GHCR logout failed."' EXIT
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"

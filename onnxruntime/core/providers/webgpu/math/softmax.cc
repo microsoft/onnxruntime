@@ -62,7 +62,7 @@ Status SoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
   // Add input and output variables
   const auto& input = shader.AddInput("x", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
                                                ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
-  shader.AddOutput("result", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias);
+  const auto& output = shader.AddOutput("result", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias);
   int components = input.NumComponents();
 
   const std::string thread_max_scalar_decl = is_fp32_
@@ -76,19 +76,24 @@ Status SoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
       << "var<workgroup> thread_max_scalar_shared : array<x_element_t, " << wg_ << ">;\n"
       << "var<workgroup> thread_sum_scalar_shared : array<x_element_t, " << wg_ << ">;\n";
 
-  // Define helper functions to get and set values
+  // Tensors over maxStorageBufferBindingSize are bound as several segments, which the by-offset
+  // accessors handle, so the buffers must not be indexed directly.
   shader.AdditionalImplementation()
       << "fn getValue(row: i32, col: i32, row_stride: i32) -> x_value_t {\n"
-      << "  let index = row * row_stride + col;\n"
-      << "  return x[index];\n"
+      << "  let index = u32(row) * u32(row_stride) + u32(col);\n"
+      << "  return " << input.GetByOffset("index") << ";\n"
       << "}\n"
       << "fn setValue(row: i32, col: i32, row_stride: i32, value: x_value_t) {\n"
-      << "  let index = row * row_stride + col;\n"
-      << "  result[index] = value;\n"
+      << "  let index = u32(row) * u32(row_stride) + u32(col);\n"
+      << "  " << output.SetByOffset("index", "value") << "\n"
       << "}\n";
 
-  // Main function body
+  // Each workgroup handles one row. Large dispatches are reshaped into several dimensions, which can add
+  // workgroups past the last row, so the whole workgroup leaves before any access or barrier.
   shader.MainFunctionBody()
+      << "  if (workgroup_idx >= uniforms.rows) {\n"
+      << "    return;\n"
+      << "  }\n"
       << "  let gindex = i32(global_idx);\n"
       << "  let lindex = i32(local_idx);\n"
       << "  const wg = " << wg_ << ";\n"
@@ -199,7 +204,7 @@ Status Softmax::ComputeInternal(ComputeContext& context) const {
       .CacheHint(std::to_string(components), std::to_string(workgroup_size))
       .SetWorkgroupSize(workgroup_size)
       .SetDispatchGroupSize(static_cast<uint32_t>(rows))
-      .AddUniformVariables({{static_cast<int32_t>(packed_cols)}});
+      .AddUniformVariables({{static_cast<int32_t>(packed_cols)}, {static_cast<uint32_t>(rows)}});
 
   ORT_RETURN_IF_ERROR(context.RunProgram(program));
 

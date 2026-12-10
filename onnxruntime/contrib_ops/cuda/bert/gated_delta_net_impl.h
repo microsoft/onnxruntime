@@ -34,6 +34,9 @@ struct VariantPack {
   T* output = nullptr;                     // [total_tokens, max(Hq,Hv), V]
   float* final_state = nullptr;            // [B, Hv, V, K]
   float* state_update = nullptr;           // [B, C * (Hv + Hk*K + Hv*V)]
+  // Device scalar with the number of leading tokens a batch-1 speculative verify window needs (the row count
+  // the MoE offload computes); a value in [1, tokens) lets the staged decode kernel stop there. Null otherwise.
+  const int64_t* active_rows = nullptr;
   void* workspace = nullptr;
 };
 

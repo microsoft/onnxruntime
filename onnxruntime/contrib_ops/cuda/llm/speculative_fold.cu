@@ -38,7 +38,7 @@ __global__ void PrefixCommitKernel(const int64_t* tokens, const int64_t* ids, co
                                    const int64_t* ctl, int64_t* ctl_out, const int64_t* ctx, int64_t* ctx_out,
                                    const int64_t* prefixes, const int64_t* ptrs, int32_t* head_c,
                                    int rows, int head_rows, int batch_size, int ids_stride, int ctl_stride,
-                                   int prefix_stride) {
+                                   int prefix_stride, bool use_active_verify_rows) {
   const int b = static_cast<int>(blockIdx.x);
   if (b >= batch_size) return;
   const int64_t* tokens_b = tokens + static_cast<int64_t>(b) * rows;
@@ -61,7 +61,8 @@ __global__ void PrefixCommitKernel(const int64_t* tokens, const int64_t* ids, co
   const int64_t length = muted ? 0 : ctl_b[1];
   const int64_t cache_length = muted ? 0 : ctl_b[7];
   int64_t errors = 0;
-  if (length < 0 || cache_length < 0 || cache_length > INT_MAX || (!muted && rows != head_rows)) {
+  if (length < 0 || cache_length < 0 || cache_length > INT_MAX ||
+      (!muted && (use_active_verify_rows ? (rows < 2 || rows > head_rows) : rows != head_rows))) {
     errors |= kInvalidStateFlag;
   }
   int64_t ring = 0;
@@ -78,7 +79,11 @@ __global__ void PrefixCommitKernel(const int64_t* tokens, const int64_t* ids, co
   if (muted) return;
 
   int accepted = 0;
-  while (accepted + 1 < rows && tokens_b[accepted] == ids_b[accepted + 1]) ++accepted;
+  // When use_active_verify_rows is enabled, ctl[14] in 1..rows-1 is the active verify row count: the rows from it on
+  // were not computed, are not accepted, and are zeroed in the published ring record.
+  const int64_t active_rows = use_active_verify_rows ? ctl_b[14] : 0;
+  const int eff_rows = (active_rows > 0 && active_rows < rows) ? static_cast<int>(active_rows) : rows;
+  while (accepted + 1 < eff_rows && tokens_b[accepted] == ids_b[accepted + 1]) ++accepted;
   int64_t validation = 0;
   for (int i = 0; i < status_count; ++i) validation |= status[i];
   const int64_t pending = tokens_b[accepted];
@@ -95,13 +100,13 @@ __global__ void PrefixCommitKernel(const int64_t* tokens, const int64_t* ids, co
   // [7] pred2|pred3, [4] validation, [6] new length, [0] sequence (published last).
   volatile int64_t* record =
       reinterpret_cast<int64_t*>(ring) + kRecordWords * ((ctl_b[4] - 1) % ptrs[1]);
-  record[1] = Pack(tokens_b[0], rows > 4 ? tokens_b[4] : 0);
-  record[2] = Pack(tokens_b[1], rows > 5 ? tokens_b[5] : 0);
-  record[3] = Pack(accepted, rows > 6 ? tokens_b[6] : 0);
+  record[1] = Pack(tokens_b[0], eff_rows > 4 ? tokens_b[4] : 0);
+  record[2] = Pack(eff_rows > 1 ? tokens_b[1] : 0, eff_rows > 5 ? tokens_b[5] : 0);
+  record[3] = Pack(accepted, eff_rows > 6 ? tokens_b[6] : 0);
   record[4] = validation;
-  record[5] = Pack(pending, rows > 7 ? tokens_b[7] : 0);
+  record[5] = Pack(pending, eff_rows > 7 ? tokens_b[7] : 0);
   record[6] = ctl_b[1];
-  record[7] = Pack(tokens_b[2], rows > 3 ? tokens_b[3] : 0);
+  record[7] = Pack(eff_rows > 2 ? tokens_b[2] : 0, eff_rows > 3 ? tokens_b[3] : 0);
   __threadfence_system();
   record[0] = ctl_b[4];
 }
@@ -116,11 +121,11 @@ Status LaunchPrefixCommit(const int64_t* tokens, const int64_t* ids, const int32
                           const int64_t* ctl, int64_t* ctl_out, const int64_t* ctx, int64_t* ctx_out,
                           const int64_t* prefixes, const int64_t* ptrs, int32_t* head_c,
                           int rows, int head_rows, int batch_size, int ids_stride, int ctl_stride,
-                          int prefix_stride, cudaStream_t stream) {
+                          int prefix_stride, bool use_active_verify_rows, cudaStream_t stream) {
   if (batch_size <= 0) return Status::OK();
   PrefixCommitKernel<<<static_cast<unsigned int>(batch_size), 1, 0, stream>>>(
       tokens, ids, status, status_count, ctl, ctl_out, ctx, ctx_out, prefixes, ptrs, head_c,
-      rows, head_rows, batch_size, ids_stride, ctl_stride, prefix_stride);
+      rows, head_rows, batch_size, ids_stride, ctl_stride, prefix_stride, use_active_verify_rows);
   return LaunchStatus(cudaGetLastError());
 }
 
