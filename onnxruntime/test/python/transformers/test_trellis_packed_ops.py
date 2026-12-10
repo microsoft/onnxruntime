@@ -1047,8 +1047,8 @@ class TestExl3MoEPacked(unittest.TestCase):
                                 err_msg=f"dtype={dtype} rows={rows} out={idx} mismatch between fused and unfused",
                             )
 
-    def test_inkling_loop_control_constant_vs_dynamic_pdl_parity(self):
-        """Verify InklingLoopControl constant-weight PDL fast path (M=2..8) matches non-PDL dynamic weights."""
+    def test_gated_low_rank_update_constant_vs_dynamic_pdl_parity(self):
+        """Verify GatedLowRankUpdate constant-weight PDL fast path (M=2..8) matches non-PDL dynamic weights."""
         if "CUDAExecutionProvider" not in ort.get_available_providers() and not os.environ.get("ORT_CUDA_PLUGIN_PATH"):
             self.skipTest("CUDAExecutionProvider is required")
 
@@ -1066,11 +1066,12 @@ class TestExl3MoEPacked(unittest.TestCase):
             helper.make_node("Cast", ["cur_f32"], ["cur"], to=TensorProto.BFLOAT16),
             helper.make_node("Cast", ["msg_f32"], ["msg"], to=TensorProto.BFLOAT16),
             helper.make_node(
-                "InklingLoopControl",
+                "GatedLowRankUpdate",
                 ["cur", "msg", "w_down", "w_gf", "out_norm"],
                 ["out_bf16"],
                 domain="com.microsoft",
-                eps=1e-6,
+                epsilon=1e-6,
+                output_norm_epsilon=1e-6,
             ),
             helper.make_node("Cast", ["out_bf16"], ["out_f32"], to=TensorProto.FLOAT),
         ]
@@ -1098,11 +1099,12 @@ class TestExl3MoEPacked(unittest.TestCase):
             helper.make_node("Cast", ["w_down_f32"], ["w_down"], to=TensorProto.BFLOAT16),
             helper.make_node("Cast", ["w_gf_f32"], ["w_gf"], to=TensorProto.BFLOAT16),
             helper.make_node(
-                "InklingLoopControl",
+                "GatedLowRankUpdate",
                 ["cur", "msg", "w_down", "w_gf", "out_norm"],
                 ["out_bf16"],
                 domain="com.microsoft",
-                eps=1e-6,
+                epsilon=1e-6,
+                output_norm_epsilon=1e-6,
             ),
             helper.make_node("Cast", ["out_bf16"], ["out_f32"], to=TensorProto.FLOAT),
         ]
@@ -1152,8 +1154,8 @@ class TestExl3MoEPacked(unittest.TestCase):
                     rel_rms = float(np.sqrt(np.mean((got_const - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                     self.assertLess(rel_rms, 1e-2)
 
-    def test_inkling_loop_control_prefill_tc_upmix_parity(self):
-        """Verify InklingLoopControl fused Tensor-Core UpMix+Gate+RMSNorm prefill (M>8, D=2304, rank=64) matches decode."""
+    def test_gated_low_rank_update_prefill_tc_upmix_parity(self):
+        """Verify GatedLowRankUpdate fused Tensor-Core UpMix+Gate+RMSNorm prefill (M>8, D=2304, rank=64) matches decode."""
         rng = np.random.default_rng(202612)
         d, r = 2304, 64
         w_down_u16 = _f32_to_bf16_u16(rng.normal(0.0, 0.08, size=(2 * d, r)).astype(np.float32))
@@ -1167,11 +1169,12 @@ class TestExl3MoEPacked(unittest.TestCase):
             helper.make_node("Cast", ["cur_f32"], ["cur"], to=TensorProto.BFLOAT16),
             helper.make_node("Cast", ["msg_f32"], ["msg"], to=TensorProto.BFLOAT16),
             helper.make_node(
-                "InklingLoopControl",
+                "GatedLowRankUpdate",
                 ["cur", "msg", "w_down", "w_gf", "out_norm"],
                 ["out_bf16"],
                 domain="com.microsoft",
-                eps=1e-6,
+                epsilon=1e-6,
+                output_norm_epsilon=1e-6,
             ),
             helper.make_node("Cast", ["out_bf16"], ["out_f32"], to=TensorProto.FLOAT),
         ]
@@ -1204,8 +1207,8 @@ class TestExl3MoEPacked(unittest.TestCase):
                 ref_dec = np.concatenate(parts, axis=0)
                 np.testing.assert_allclose(got_pf, ref_dec, rtol=1.5e-2, atol=1.5e-2)
 
-    def test_inkling_attn_proj_l2_prefill_parity(self):
-        """Verify InklingAttnProj L2-resident fast-dequant direct-GEMM prefill matches M<=8 Tensor-Core kernel."""
+    def test_packed_attention_projection_l2_prefill_parity(self):
+        """Verify PackedAttentionProjection L2-resident fast-dequant direct-GEMM prefill matches M<=8 Tensor-Core kernel."""
         rng = np.random.default_rng(202613)
         k, n_q, n_kv, n_r, n_gate, n_sink = 2304, 256, 128, 64, 256, 24
 
@@ -1262,7 +1265,7 @@ class TestExl3MoEPacked(unittest.TestCase):
                 raw_outs = ["q_raw", "kv_cat", "r_raw", "gate_raw", "sink_raw", "kvd_3d"]
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnProj",
+                        "PackedAttentionProjection",
                         ["in_q", in_k_name, in_v_name, "wq", "wk", "wv", "wr", "wgate", "wsink", "kc", "vc"],
                         raw_outs,
                         domain="com.microsoft",
@@ -1272,12 +1275,12 @@ class TestExl3MoEPacked(unittest.TestCase):
                         N_r=n_r,
                         N_gate=n_gate,
                         N_sink=n_sink,
-                        wq_type=wtypes[0],
-                        wk_type=wtypes[1],
-                        wv_type=wtypes[2],
-                        wr_type=wtypes[3],
-                        wgate_type=wtypes[4],
-                        wsink_type=wtypes[5],
+                        wq_packed_type=wtypes[0],
+                        wk_packed_type=wtypes[1],
+                        wv_packed_type=wtypes[2],
+                        wr_packed_type=wtypes[3],
+                        wgate_packed_type=wtypes[4],
+                        wsink_packed_type=wtypes[5],
                     )
                 )
                 f32_outs = []
