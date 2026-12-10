@@ -29,6 +29,8 @@ Abstract:
 
 #include "mlasi.h"
 
+#if defined(MLAS_TARGET_AMD64)
+
 #include <cassert>
 
 void
@@ -94,7 +96,6 @@ Return Value:
     assert(Parameters->Padding[2] == 3);
     assert(Parameters->Padding[3] == 3);
 
-#if defined(MLAS_TARGET_AMD64)
     if (GetMlasPlatform().ConvNchwFloatKernel != MlasConvNchwFloatKernelAvx512F) {
         MLAS_THROW_EX(std::runtime_error,
             "MlasConvDepthwiseWithMultiplierFloat_CHW: invalid AVX512F kernel dispatch");
@@ -109,12 +110,6 @@ Return Value:
         Parameters->OutputShape[0],
         Parameters->OutputShape[1],
         Parameters->Beta);
-#else
-    MLAS_UNREFERENCED_PARAMETER(Parameters);
-    MLAS_UNREFERENCED_PARAMETER(Input);
-    MLAS_UNREFERENCED_PARAMETER(Filter);
-    MLAS_UNREFERENCED_PARAMETER(Output);
-    MLAS_THROW_EX(std::runtime_error,
-        "MlasConvDepthwiseWithMultiplierFloat_CHW: not implemented for this platform");
-#endif
 }
+
+#endif  // defined(MLAS_TARGET_AMD64)
