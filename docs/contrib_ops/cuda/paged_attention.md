@@ -4,6 +4,93 @@ Status: **Draft / proposal**
 Scope: `com.microsoft::PagedAttention`, CUDA Execution Provider
 Related: [gqa.md](gqa.md) (`com.microsoft::GroupQueryAttention`)
 
+### Experimental runtime formats with Inkling relative attention
+
+The CUDA runtime-format path accepts `bf16k_fp16v`, `int8_g64`, `fp8_token_head`, `int8_token_head`, `nvfp4_g16`,
+and `k8v4` for Inkling's BF16 `H=24, Hkv=8, D=128` relative-attention geometry.
+It reuses the native relative prologue for Q/K clipping, relative-query clipping,
+V RMS normalization, and position-dependent log scaling. Packed K/V input is supported.
+Relative logits and per-token sinks are applied before softmax normalization; the output
+gate is applied **after** inverse V rotation. DFlash2 keeps its own native cache format.
+
+K8V4, NVFP4 group16, INT8 group64, FP8 token-head, and INT8 token-head use tiled BF16 tensor-core
+prefill and speculative verification, plus grouped split-KV decode, on SM80+ for cache block sizes
+divisible by 32. Packed FP4 keys/values with FP8 group16 scales, FP8 values with FP16 row scales,
+or INT8 values with FP16 group64/FP32 row scales are decoded into registers/shared
+tiles, not a full-size dequantized cache.
+The existing dynamic scales and rotations are preserved. Other geometries and formats
+retain reference split-KV attention. These runtime presets remain experimental pending
+broader quality and performance qualification.
+Tensor-core tiles round dequantized values to BF16, so generated tokens need not match
+the FP32 reference attention bit-for-bit. Optimized-versus-reference tests require
+relative L2 below 1% for full and sliding attention, including unaligned appends.
+At 16K or more effective KV tokens, BF16, K8V4, and NVFP4 target four split-KV
+CTA waves instead of three, subject to the existing length and 64-split limits.
+Sliding windows use their effective window length, not the full context.
+Native FP16 and calibrated per-channel INT8 continue to use their existing tuned kernels.
+For these dynamic-scale formats, when no `slot_mapping` input is used, one fused prologue kernel does Q/K
+clipping, V normalization, optional Hadamard rotation, and K/V encoding plus cache append. One fused
+epilogue kernel does error poisoning, padding masking, inverse V rotation, and output gating. Together
+they replace about eight small launches per layer. The fused path is bit-exact with the unfused one.
+Relative attention with a host-tiered cache remains `NOT_IMPLEMENTED`; rotary, non-causal
+attention, external Q/K normalization, and softcap are not supported in this relative path.
+Speculative tree verification (`tree_parent_ids`, input 23) is `NOT_IMPLEMENTED` on any
+runtime-format or host-tiered path; host-tier caches occupy inputs 24-27.
+`test_paged_attention_rel_fp16kv.py` covers the six presets against native BF16 for both
+full and sliding-window attention across prefill, verification, and decode, including
+multiple cache blocks and distances beyond the 1024-token relative-bias table.
+
+On an RTX 4090, the NVFP4 tiled path reduced the 8192-token full-attention main GPU
+kernel from 695453 to 4057 us for prefill, 1626 to 47 us for eight-token verification,
+and 231 to 27 us for single-token decode. At 90112 tokens, K8V4 verification/decode
+fell from 367/311 to 298/254 us; calibrated INT8 was 277/321 us.
+BF16 verification improved only slightly (459 to 446 us); its larger KV bandwidth
+and whole-model memory residency remain important. These are isolated attention
+kernel measurements, not end-to-end generation speedups.
+
+#### RTX 4090 optimization measurements
+
+On 2026-12-01, three repetitions of `512 -> 2048 -> 8192 -> 2048` prompts
+(actual lengths `512, 2045, 8192, 2045`), with greedy DFlash2 width 7 and 128 generated
+tokens per request, gave these **median 8192-token end-to-end** results:
+
+| Target format | Prefill, prompt tokens / TTFT (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| Calibrated per-channel INT8 | 8161.86 | 183.88 |
+| K8V4 | 2378.46 | 155.72 |
+| INT8 group64 | 2378.46 | 147.05 |
+
+This was a shared, memory-constrained desktop, not a controlled performance qualification.
+The unchanged INT8 baseline itself varied substantially between reference and optimized
+runtime sweeps. Every repeated prompt produced identical output within its format/runtime,
+including recovery after 8K; outputs across reference/optimized kernels were not generally
+identical. The earlier reference-kernel MMLU scores were **not** remeasured.
+
+An additional single-operator benchmark excludes model loading and MoE. At 8192 full-attention
+tokens, median **prefill / verify-8 / decode-1 latency**, including preprocessing, append,
+and ORT dispatch/synchronization, was **4.700 / 0.109 / 0.096 ms** for per-channel INT8,
+**5.014 / 0.131 / 0.124 ms** for K8V4, and **5.018 / 0.117 / 0.109 ms** for INT8 group64.
+It used synthetic BF16 inputs, fixed positive per-channel INT8 scales, three warmups,
+and 20 timed calls per phase. These are operator latencies, not isolated kernel times
+or accuracy measurements.
+
+The full-model prefill gap in the table above was mostly an environment artifact. nsys and
+idle-GPU reruns showed that on this desktop, the Inkling packages run with only about 0.1 GiB
+of VRAM free. A WDDM demotion can then switch a process into a persistent slow mode, with prefill
+around 1,500–4,700 tok/s, regardless of format. On 2026-12-02, with the fused prologue and epilogue
+and a stable GPU, an interleaved run was done (INT8, K8V4, G64, G64, K8V4, INT8; 12 requests each;
+first sweep excluded). Medians of the warm requests were:
+
+| Position (actual tokens) | INT8 prefill / step ms | K8V4 prefill / step ms | INT8 group64 prefill / step ms |
+| --- | ---: | ---: | ---: |
+| 512 | 4484 / 16.96 | 4453 / 17.40 | 4452 / 17.14 |
+| 2045 | 8360 / 17.63 | 8288 / 17.78 | 8311 / 17.57 |
+| 8192 | 8245 / 17.84 | 8154 / 17.94 | 8156 / 18.18 |
+| 2045, after 8192 | 8358 / 17.59 | 8287 / 17.78 | 8305 / 17.65 |
+
+`step ms` is the DFlash2 decode-step latency. Decode tok/s also depends on draft acceptance,
+which differs between formats. Both runtime formats are within about 0–2.6% of calibrated INT8.
+
 > **Compatibility decision.** `PagedAttention` is already serialized as `com.microsoft::PagedAttention`
 > opset 1. [§4](#4-schema-the-compatible-contract) is the single normative contract for that opset and
 > evolves it **additively only**. [§21](#21-deferred-breaking-contract) records the breaking

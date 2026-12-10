@@ -4,8 +4,11 @@
 #pragma once
 
 #include <atomic>
+#include <string>
+#include "core/framework/kv_cache_format.h"
 #include "core/providers/cuda/cuda_kernel.h"
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
+#include "contrib_ops/cuda/bert/paged_attention_kv_format.h"
 #include "contrib_ops/cuda/bert/attention_kernel_options.h"
 
 namespace onnxruntime {
@@ -14,18 +17,19 @@ namespace cuda {
 
 using namespace onnxruntime::cuda;
 
-// T is the activation type (float16 / bfloat16). TCACHE is the paged KV cache element type:
-// the same as T for an unquantized cache, or int8_t / Float8E4M3FN for a quantized one. BFloat16
-// activations with an MLFloat16 cache are supported only by the relative-position (rel_query) path.
-template <typename T, typename TCACHE>
+// T is the activation type (float16 / bfloat16). TK and TV are the paged key/value cache storage
+// types, which may differ (e.g. BF16 K / FP16 V, or FP8 K / NVFP4 uint8 V).
+template <typename T, typename TK, typename TV = TK>
 class PagedAttention final : public CudaKernel {
  public:
   PagedAttention(const OpKernelInfo& info);
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
-  // Non-relative-position path. Never instantiated for <BFloat16, MLFloat16>.
+  // Standard symmetric non-tiered path (only instantiated when TK == TV).
   Status ComputeStandard(OpKernelContext* context) const;
+  // Format-aware (independent K/V codecs, rotation, per-(token, head)/PER_GROUP) and host-tiered path.
+  Status ComputeKvFormatOrTiered(OpKernelContext* context) const;
 
  protected:
   int num_heads_;     // number of attention heads
@@ -44,6 +48,9 @@ class PagedAttention final : public CudaKernel {
   // attribute string is parsed once here so the hot path only compares enums.
   KVCacheDataType k_cache_dtype_;
   KVCacheDataType v_cache_dtype_;
+  kv_cache::KvFormat k_format_;
+  kv_cache::KvFormat v_format_;
+  bool use_kv_format_path_{false};
   // Multi-head Latent Attention (docs/contrib_ops/cuda/paged_attention.md §12). is_latent_kv_ comes
   // from kv_cache_layout == "LATENT"; v_head_size_ == 0 means "same as head_size".
   bool is_latent_kv_;

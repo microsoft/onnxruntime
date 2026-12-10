@@ -46,7 +46,9 @@ Status CheckInputs(const T* query,
                    float scale,
                    bool has_scale,
                    float qk_norm_epsilon,
-                   DynamicSparseAttentionParameters& parameters) {
+                   DynamicSparseAttentionParameters& parameters,
+                   int expected_past_key_width = 0,
+                   int expected_past_value_width = 0) {
   ORT_RETURN_IF_NOT(query != nullptr, "DynamicSparseAttention: query is required.");
   ORT_RETURN_IF_NOT(num_heads > 0 && kv_num_heads > 0 && num_heads % kv_num_heads == 0,
                     "DynamicSparseAttention: num_heads must be a positive multiple of kv_num_heads.");
@@ -108,12 +110,16 @@ Status CheckInputs(const T* query,
   if (past_key != nullptr) {
     const auto& key_shape = past_key->Shape();
     const auto& value_shape = past_value->Shape();
+    const int key_width = expected_past_key_width > 0 ? expected_past_key_width : head_size;
+    const int value_width = expected_past_value_width > 0 ? expected_past_value_width : head_size;
     ORT_RETURN_IF_NOT(key_shape.NumDimensions() == 4 && value_shape.NumDimensions() == 4,
                       "DynamicSparseAttention: past_key and past_value must have BNSH layout.");
-    ORT_RETURN_IF_NOT(key_shape == value_shape,
-                      "DynamicSparseAttention: past_key and past_value must have identical shapes.");
-    ORT_RETURN_IF_NOT(key_shape[0] == batch_size && key_shape[1] == kv_num_heads && key_shape[3] == head_size,
-                      "DynamicSparseAttention: past cache shape must be [B, kv_num_heads, capacity, H].");
+    ORT_RETURN_IF_NOT(key_shape[0] == value_shape[0] && key_shape[1] == value_shape[1] &&
+                          key_shape[2] == value_shape[2],
+                      "DynamicSparseAttention: past_key and past_value must have matching [B, kv_num_heads, capacity].");
+    ORT_RETURN_IF_NOT(key_shape[0] == batch_size && key_shape[1] == kv_num_heads &&
+                          key_shape[3] == key_width && value_shape[3] == value_width,
+                      "DynamicSparseAttention: past cache shape must match [B, kv_num_heads, capacity, cache_width].");
     ORT_RETURN_IF_NOT(key_shape[2] >= 0 && key_shape[2] <= std::numeric_limits<int>::max(),
                       "DynamicSparseAttention: past cache capacity exceeds CUDA kernel limits.");
     past_cache_capacity = static_cast<int>(key_shape[2]);

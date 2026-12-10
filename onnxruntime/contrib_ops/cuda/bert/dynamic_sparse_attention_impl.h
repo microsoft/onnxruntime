@@ -63,6 +63,12 @@ struct DsaKvHotCacheCounters {
   bool overflow = false;
 };
 
+enum class DsaDynamicKvMode : int32_t {
+  kNone = 0,
+  kK8V4 = 1,      // rotated FP8 E4M3 K (per-(token,kv_head) FP16 scale) + rotated NVFP4 G16 V (FP8 scales)
+  kNvfp4G16 = 2,  // rotated NVFP4 G16 K + rotated NVFP4 G16 V (FP8 scales)
+};
+
 Status ResetDsaKvHotCacheMap(cudaStream_t stream, const DsaKvHotCacheMap& map);
 DsaKvHotCacheCounters ReadDsaKvHotCacheCounters(const DsaKvHotCacheMap& map);
 
@@ -103,6 +109,9 @@ struct DynamicSparseAttentionData {
   int decode_int8_tc_tiles_per_split = 0;
   const float* key_scale = nullptr;
   const float* value_scale = nullptr;
+  DsaDynamicKvMode dynamic_kv_mode = DsaDynamicKvMode::kNone;
+  void* key_side = nullptr;
+  void* value_side = nullptr;
   // Device scalar with the number of leading query rows a batch-1 speculative verify window needs (the count the
   // MoE offload computes); a value in [1, rows) lets the decode path skip the later rows, whose outputs are zero.
   // Null otherwise.
@@ -122,7 +131,8 @@ size_t GetDynamicSparseAttentionWorkspaceSize(
     size_t max_shared_memory_per_block,
     bool quantized_cache = false,
     bool fp16_cache = false,
-    bool hot_cache_decode = false);
+    bool hot_cache_decode = false,
+    DsaDynamicKvMode dynamic_kv_mode = DsaDynamicKvMode::kNone);
 
 Status ValidateDynamicSparseAttentionOnDevice(
     cudaStream_t stream,

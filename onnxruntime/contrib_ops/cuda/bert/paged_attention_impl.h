@@ -34,6 +34,30 @@ Status PreparePagedAttentionQueryAndCache(
     int* key_stride,
     int* value_stride);
 
+// Unpack packed QKV + apply QK-RMSNorm + RoPE without writing into the cache (used by the
+// format-aware / tiered PagedAttention path).
+Status PreparePagedAttentionQkvPrologue(
+    bool is_bf16,
+    const cudaDeviceProp& device_prop,
+    cudaStream_t stream,
+    const contrib::PagedAttentionParameters& parameters,
+    const void* query_in,
+    const void* key_in,
+    const void* value_in,
+    void* workspace_buffer,
+    const int32_t* past_seqlens,
+    const int32_t* cumulative_seqlens_q,
+    const void* cos_cache,
+    const void* sin_cache,
+    int rotary_cache_length,
+    const void* q_norm_weight,
+    const void* k_norm_weight,
+    const void** query_out,
+    const void** key_out,
+    const void** value_out,
+    int* key_stride_out,
+    int* value_stride_out);
+
 template <typename T>
 Status LaunchUnpackQKVCumulative(const T* packed_qkv, T* unpacked_q, T* unpacked_k, T* unpacked_v, const int num_heads,
                                  const int kv_num_heads, const int head_size, const int token_count, cudaStream_t stream,
@@ -65,6 +89,9 @@ Status LaunchSanitizeSequenceLengths(int32_t* sanitized_cumulative_seqlens_q,
 
 Status LaunchSanitizeBlockTable(const int32_t* block_table, int32_t* sanitized_block_table,
                                 size_t element_count, int num_blocks, cudaStream_t stream);
+Status LaunchMaskInvalidBf16SequenceOutputs(
+    BFloat16* output, const int32_t* sequence_validity, const int32_t* cumulative_seqlens_q,
+    int batch_size, int hidden_size, cudaStream_t stream);
 Status LaunchPrepareCudnnBlockTable(const int32_t* block_table, int32_t* cudnn_block_table,
                                     const int32_t* cumulative_seqlens_kv,
                                     int32_t* cudnn_seqlens_kv, int32_t* sequence_validity,
@@ -96,6 +123,11 @@ enum class RelKvType : int {
   kBf16 = 0,
   kInt8 = 1,
   kFp16 = 2,
+  kK8V4 = 3,
+  kInt8G64 = 4,
+  kFp8PerTokenHead = 5,
+  kInt8PerTokenHead = 6,
+  kNvfp4G16 = 7,
 };
 
 // Parameters of relative-position PagedAttention. The kernels are specialized for num_heads = 24,
@@ -125,11 +157,43 @@ struct RelPagedAttentionParams {
   bool v_rms_norm{false};
   bool sink_per_token{false};
   RelKvType kv_type{RelKvType::kBf16};
+  const void* k_dynamic_scale{nullptr};
+  const void* v_dynamic_scale{nullptr};
 };
 
-size_t GetRelPagedAttentionWorkspaceBytes(const RelPagedAttentionParams& p);
+size_t GetRelPagedAttentionWorkspaceBytes(const RelPagedAttentionParams& p, bool prepared = false);
 
 Status GetPagedAttentionBf16TcSupport(int device_id, bool& supported);
+
+// Reuses the relative-attention prologue, emitting contiguous BF16 K/V instead of appending a cache.
+Status PrepareRelPagedAttentionQkv(
+    cudaStream_t stream, const void* q, const void* k, const void* v, const void* r,
+    const float* q_clip_scale, const float* r_clip_scale, const int64_t* position_ids,
+    const int32_t* cu_seqlens, const int32_t* past_seqlens, const int32_t* block_table,
+    const RelPagedAttentionParams& p, void* q_prepared, void* k_prepared, void* v_prepared,
+    float* r_prepared);
+
+// Fused prologue for dynamic KV formats: prepares Q (Hadamard-rotated when K is) and R, then quantizes
+// K/V straight into the paged cache and the dynamic scale planes (p.k_dynamic_scale / p.v_dynamic_scale).
+// Numerics match PrepareRelPagedAttentionQkv + the generic format append + the separate Q rotation.
+Status PrepareRelPagedAttentionDynamicKv(
+    cudaStream_t stream, const void* q, const void* k, const void* v, const void* r,
+    const float* q_clip_scale, const float* r_clip_scale, const int64_t* position_ids,
+    const int32_t* cu_seqlens, const int32_t* past_seqlens, const int32_t* block_table,
+    const int32_t* seq_valid, const RelPagedAttentionParams& p, bool rotate_k, bool rotate_v,
+    void* q_prepared, float* r_prepared, void* key_cache, void* value_cache, int32_t* err_flag);
+
+// Fused epilogue for the prepared relative path: inverse V Hadamard, sigmoid output gate, zeroing of
+// tokens outside valid sequences, and NaN poisoning (plus host flag publish) when err_flag is set.
+Status LaunchRelDynamicKvEpilogue(
+    cudaStream_t stream, void* attn_out, const void* gate, const int32_t* cu_seqlens, const int32_t* seq_valid,
+    int batch_size, int num_tokens, bool rotate_v, const int32_t* err_flag, int32_t* host_err_flag);
+
+Status LaunchRelPagedAttentionPreparedCuda(
+    cudaStream_t stream, const void* q_prepared, const float* r_prepared, const float* rel_bias,
+    const void* sink, const void* key_cache, const void* value_cache,
+    const int32_t* cu_seqlens, const int32_t* past_seqlens, const int32_t* block_table,
+    const RelPagedAttentionParams& p, void* workspace, void* attn_out);
 
 Status LaunchRelPagedAttentionCuda(
     cudaStream_t stream,
