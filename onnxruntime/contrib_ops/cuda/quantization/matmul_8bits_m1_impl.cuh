@@ -167,11 +167,12 @@ constexpr int kWide8bStep = kM1WarpSize8Bits * kWide8bLaneBytes;  // elements of
 
 // sum over 16 elements of (q - zp) * a, fp32 accumulation. (q - zp) is exact in fp16.
 __device__ __forceinline__ float Dot16Elements8b(uint4 q, uint8_t zp, const uint4& a0, const uint4& a1) {
-  const uint32_t magic = 0x64646464u;  // fp16 1024.0 + byte, see AccumulateEightElements8b
-  const half2 zp_h2 = __half2half2(__ushort_as_half(static_cast<uint16_t>(0x6400u | zp)));
   const uint32_t w[4] = {q.x, q.y, q.z, q.w};
   const uint32_t a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
   float acc = 0.f;
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530)
+  const uint32_t magic = 0x64646464u;  // fp16 1024.0 + byte, see AccumulateEightElements8b
+  const half2 zp_h2 = __half2half2(__ushort_as_half(static_cast<uint16_t>(0x6400u | zp)));
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const float2 b_lo = __half22float2(__hsub2(bit_cast<half2>(__byte_perm(w[i], magic, 0x4140)), zp_h2));
@@ -183,6 +184,16 @@ __device__ __forceinline__ float Dot16Elements8b(uint4 q, uint8_t zp, const uint
     acc = fmaf(a_hi.x, b_hi.x, acc);
     acc = fmaf(a_hi.y, b_hi.y, acc);
   }
+#else
+  // No fp16 arithmetic below sm_53: same products in the same order, subtracting in fp32.
+  const float zp_f = static_cast<float>(zp);
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const float b = static_cast<float>((w[i / 4] >> (8 * (i % 4))) & 0xffu) - zp_f;
+    const half a_h = bit_cast<half>(static_cast<uint16_t>(a[i / 2] >> (16 * (i % 2))));
+    acc = fmaf(__half2float(a_h), b, acc);
+  }
+#endif
   return acc;
 }
 
