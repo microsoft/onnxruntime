@@ -4,9 +4,17 @@
 // Template for DP4A Matrix Multiply Quantization
 // Quantizes input matrix A for DP4A computation
 // This shader quantizes float values to 8-bit signed integers using pack4x8snorm
+//
+// One scale per 128 values, or with per_row one f32 scale per row of uniforms.K4 vec4
+// values, quantized by one workgroup.
+
+#param per_row
 
 #use .getByOffset .setByOffset
 
+#if per_row
+var<workgroup> row_max_values : array<f32, workgroup_size_x>;
+#else
 var<workgroup> a_values : array<array<input_a_value_t, 32>, 2>;
 var<workgroup> max_values : array<input_a_value_t, 4>;
 
@@ -17,8 +25,39 @@ fn readInput(offset: u32) -> input_a_value_t
   }
   return a.getByOffset(offset);
 }
+#endif
 
 $MAIN {
+#if per_row
+  // Dispatch normalization may add workgroups past the last row; this exit is uniform.
+  if (workgroup_idx >= uniforms.output_size / uniforms.K4) {
+    return;
+  }
+  let row_offset = workgroup_idx * uniforms.K4;
+  var local_max = vec4<f32>(0);
+  for (var i = local_idx; i < uniforms.K4; i += workgroup_size_x) {
+    local_max = max(local_max, abs(vec4<f32>(a.getByOffset(row_offset + i))));
+  }
+  let max_pair = max(local_max.xy, local_max.zw);
+  row_max_values[local_idx] = max(max_pair.x, max_pair.y);
+  workgroupBarrier();
+  for (var stride = workgroup_size_x / 2u; stride > 0u; stride = stride / 2u) {
+    if (local_idx < stride) {
+      row_max_values[local_idx] = max(row_max_values[local_idx], row_max_values[local_idx + stride]);
+    }
+    workgroupBarrier();
+  }
+  let row_max = row_max_values[0];
+  for (var i = local_idx; i < uniforms.K4; i += workgroup_size_x) {
+    // An all-zero row gets scale 0 instead of NaN.
+    let norm_a = select(vec4<f32>(0), vec4<f32>(a.getByOffset(row_offset + i)) / row_max, row_max > 0.0);
+    output.setByOffset(row_offset + i, pack4x8snorm(norm_a));
+  }
+  if (local_idx == 0u) {
+    // 127 is the max value of signed int8 [-127,127] used by pack4x8snorm for 1.0f.
+    scales.setByOffset(workgroup_idx, row_max / 127.0);
+  }
+#else
   if (sg_size == 32) {
     let local_a = readInput(global_idx);
     let max_val = subgroupMax(abs(local_a));
@@ -106,4 +145,5 @@ $MAIN {
       scales.setByOffset(workgroup_idx * 2 + local_row, scale/127);
     }
   }
+#endif
 }

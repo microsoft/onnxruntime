@@ -331,6 +331,54 @@ TEST_F(WebGpuDispatchExecutionTest, QLoRASubgroupDownPreservesPaddingAfterNormal
 TEST_F(WebGpuDispatchExecutionTest, QLoRADP4ADownPreservesPaddingAfterNormalization) {
   CheckQLoRADownPadding(Ep(), true, false);
 }
+
+TEST_F(WebGpuDispatchExecutionTest, DP4APerRowQuantizePreservesPaddingAfterNormalization) {
+  constexpr uint32_t rows = 7, K = 256;
+  constexpr uint32_t kQuantizedCanary = 0xA5A5A5A5u;
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  // Each workgroup quantizes one row; normalization rounds the dispatch up past the last row.
+  for (uint32_t limit : {3u, 5u}) {
+    SCOPED_TRACE(limit);
+    std::array<uint32_t, 3> physical{rows, 1, 1};
+    ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical[0], physical[1], physical[2], limit));
+    const uint32_t physical_count = physical[0] * physical[1] * physical[2];
+    ASSERT_GT(physical_count, rows);
+    // Oversize the backing buffers so an unguarded shader writes the canary
+    // instead of accessing unallocated GPU memory, even with robustness enabled.
+    std::vector<float> a_data(physical_count * K, 0.5f);
+    std::vector<uint32_t> quantized_data(physical_count * K / 4, kQuantizedCanary);
+    std::vector<float> scales_data(physical_count, kOutputPaddingCanary);
+    auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+    auto quantized_buffer = CreateStorageBuffer(Ep(), quantized_data);
+    auto scales_buffer = CreateStorageBuffer(Ep(), scales_data);
+    Tensor a(DataTypeImpl::GetType<float>(), {rows, K}, a_buffer.Get(), memory_info);
+    Tensor quantized(DataTypeImpl::GetType<uint32_t>(), {rows, K / 4}, quantized_buffer.Get(), memory_info);
+    Tensor scales(DataTypeImpl::GetType<float>(), {rows}, scales_buffer.Get(), memory_info);
+    contrib::webgpu::DP4AMatMulQuantizeProgram program{/*per_row=*/true};
+    program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank, 4}})
+        .AddOutputs({{&quantized, ProgramTensorMetadataDependency::Rank, quantized.Shape(), 1},
+                     {&scales, ProgramTensorMetadataDependency::Rank, 1}})
+        .AddUniformVariables({{rows * K / 4}, {K / 4}})
+        .SetWorkgroupSize(256)
+        .SetDispatchGroupSize(physical[0], physical[1], physical[2]);
+    ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, scales_buffer.Get(), scales_data));
+    Ep().BufferManager().Download(Ep().Recording(), quantized_buffer.Get(), quantized_data.data(),
+                                  quantized_data.size() * sizeof(uint32_t));
+    for (uint32_t row = 0; row < physical_count; ++row) {
+      if (row < rows) {
+        EXPECT_NEAR(scales_data[row], 0.5f / 127.0f, 1e-8f) << "row " << row;
+      } else {
+        EXPECT_EQ(scales_data[row], kOutputPaddingCanary) << "Normalization-added workgroup wrote scale " << row;
+      }
+    }
+    // Every value equals its row maximum and quantizes to 127.
+    EXPECT_TRUE(std::all_of(quantized_data.begin(), quantized_data.begin() + rows * K / 4,
+                            [](uint32_t value) { return value == 0x7F7F7F7Fu; }));
+    EXPECT_TRUE(std::all_of(quantized_data.begin() + rows * K / 4, quantized_data.end(),
+                            [](uint32_t value) { return value == kQuantizedCanary; }))
+        << "Normalization-added workgroups modified the quantized padding.";
+  }
+}
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 class LogicalDispatchProbeProgram final : public Program<LogicalDispatchProbeProgram> {
