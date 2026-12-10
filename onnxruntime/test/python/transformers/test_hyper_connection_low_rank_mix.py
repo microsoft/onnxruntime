@@ -9,7 +9,8 @@ The reference is the unfused subgraph the operator replaces,
 
 evaluated with float32 math and rounded to the activation type at the points the standard operators round
 (see the schema documentation), with a correctly rounded sigmoid. The fused path (few rows, 16-bit types) and
-the cuBLAS based path (many rows, float32, shapes the fused kernels do not support) are both covered.
+the cuBLAS based path (many rows, float32, shapes the fused kernels do not support) are both covered, with 16-bit
+weights and with the INT8 weights of the opt-in hc8 packing (compared against the dequantized weights).
 BF16 cases require a confirmed compute capability of 8.0+; FP32/FP16 cases remain enabled on older GPUs.
 """
 
@@ -66,23 +67,17 @@ def make_initializer(name, io_elem, tensor):
     return helper.make_tensor(name, io_elem, list(tensor.shape), raw, raw=True)
 
 
-def build_model(io_elem, C, H, R, prologue, attrs, weights=None):
-    """Graph with float32 inputs/outputs; Casts move the activations to the type under test."""
+def build_model(io_elem, C, H, R, prologue, attrs, weights=None, dynamic=()):
+    """Graph with float32 inputs/outputs; Casts move the activations to the type under test.
+
+    With `weights`, the weights not named in `dynamic` are initializers of the type under test."""
     F = TP.FLOAT
     K = C * H
-    weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
-    node_inputs = ["streams"] + [n if weights is not None else n + "_t" for n in weight_names]
-    graph_inputs = [("streams", ["rows", K])]
-    initializers = []
-    if weights is not None:
-        initializers = [make_initializer(n, io_elem, weights[n]) for n in weight_names]
-    else:
-        graph_inputs += [
-            ("norm_scale", [K]),
-            ("down_weight", [K, R]),
-            ("up_weight", [R, K]),
-            ("inject_weight", [K, C]),
-        ]
+    weight_shapes = {"norm_scale": [K], "down_weight": [K, R], "up_weight": [R, K], "inject_weight": [K, C]}
+    constant = [n for n in weight_shapes if weights is not None and n not in dynamic]
+    node_inputs = ["streams"] + [n if n in constant else n + "_t" for n in weight_shapes]
+    graph_inputs = [("streams", ["rows", K])] + [(n, s) for n, s in weight_shapes.items() if n not in constant]
+    initializers = [make_initializer(n, io_elem, weights[n]) for n in constant]
     if prologue:
         node_inputs += ["prev_block_output_t", "prev_post_gate_t"]
         graph_inputs += [("prev_block_output", ["rows", H]), ("prev_post_gate", ["rows", C])]
@@ -164,6 +159,17 @@ def reference(inputs, dtype, C, H, attrs):
     inject = rd(hn_flat @ inputs["inject_weight"])
     gate = rd(rd(sigmoid(rd(inject / attrs["gate_div"]))) * attrs["gate_mul"])
     return pre, gate, s.reshape(rows, C * H)
+
+
+def hc8_dequantized(weight):
+    """The values of an hc8 packed weight: INT8 per group of 32 rows of a column, with the FP16 scale amax / 127."""
+    rows, cols = weight.shape
+    groups = weight.view(rows // 32, 32, cols)
+    scale = (groups.abs().amax(1, keepdim=True) / 127.0).half().float()
+    inv_scale = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
+    # torch.round rounds half to even, like the kernel's __float2int_rn.
+    q = torch.round((groups * inv_scale).clamp(-127.0, 127.0))
+    return (q * scale).view(rows, cols)
 
 
 class SessionCache:
@@ -472,6 +478,66 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                     for name, exp in zip(shapes, expected, strict=True):
                         actual = outputs[name].cpu().numpy() if use_dlpack else outputs[name].numpy()
                         np.testing.assert_array_equal(actual, exp, err_msg=name)
+
+    def test_hc8_packed_weights(self):
+        """ep.cuda.hyper_connection_hc8 packs the constant down/up weights as INT8 with FP16 group scales.
+
+        Decode rows run the fused hc8 kernels when both weights are packed. More rows, or a single packed weight next
+        to a dynamic one, dequantize the packed weights (whose initializers were released) for the cuBLAS path.
+        """
+        C, H, R = REAL_SHAPE
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        for io_elem in HALF_TYPES:
+            dtype = DTYPES[io_elem]
+            rtol, atol = tolerances(io_elem)
+            weights = make_inputs(dtype, 1, C, H, R, False, seed=13)
+            weights = {k: weights[k] for k in weight_names}
+            for dynamic in ((), ("up_weight",), ("down_weight",)):
+                model = build_model(io_elem, C, H, R, True, ATTRS, weights=weights, dynamic=dynamic)
+                so = ort.SessionOptions()
+                so.log_severity_level = 3
+                so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+                session = ort.InferenceSession(model.SerializeToString(), so, providers=["CUDAExecutionProvider"])
+                unpacked = ort.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+                for rows in (1, 8, 9, 32):
+                    with self.subTest(io_elem=io_elem, dynamic=dynamic, rows=rows):
+                        inputs = {**make_inputs(dtype, rows, C, H, R, True, seed=20 + rows), **weights}
+                        feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names or k in dynamic}
+                        pre, gate, streams_out = session.run(None, feeds)
+                        fused = not dynamic and rows <= 8
+
+                        # The cuBLAS path and BF16 rows=8 hc8 Tensor Core kernels round dequantized weights to dtype;
+                        # scalar fused decode multiplies unrounded FP32 weights. When BF16 rows=8 may take either TC
+                        # or scalar fallback depending on compiled device images, accept parity with either arithmetic.
+                        def _ref_for(round_weights, inputs=inputs, dynamic=dynamic, weights=weights, dtype=dtype):
+                            ref_in = dict(inputs)
+                            for name in ("down_weight", "up_weight"):
+                                if name not in dynamic:
+                                    value = hc8_dequantized(weights[name])
+                                    ref_in[name] = value.to(dtype).float() if round_weights else value
+                            return reference(ref_in, dtype, C, H, ATTRS)
+
+                        if fused and io_elem == TP.BFLOAT16 and rows == 8:
+                            exp_rounded = _ref_for(True)
+                            exp_fp32 = _ref_for(False)
+                            for actual, ref_r, ref_f in zip(
+                                (pre, gate, streams_out), exp_rounded, exp_fp32, strict=True
+                            ):
+                                if not np.allclose(actual, ref_r.numpy(), rtol=rtol, atol=atol):
+                                    np.testing.assert_allclose(actual, ref_f.numpy(), rtol=rtol, atol=atol)
+                        else:
+                            exp_pre, exp_gate, exp_streams = _ref_for(not fused)
+                            np.testing.assert_allclose(pre, exp_pre.numpy(), rtol=rtol, atol=atol)
+                            np.testing.assert_allclose(gate, exp_gate.numpy(), rtol=rtol, atol=atol)
+                            np.testing.assert_allclose(streams_out, exp_streams.numpy(), rtol=rtol, atol=atol)
+                        # The INT8 weights change the result: the session did pack them.
+                        self.assertFalse(np.array_equal(pre, unpacked.run(None, feeds)[0]))
+
+        so = ort.SessionOptions()
+        so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "yes")
+        model = build_model(HALF_TYPES[0], C, H, R, True, ATTRS, weights=weights)
+        with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_hc8"):
+            ort.InferenceSession(model.SerializeToString(), so, providers=["CUDAExecutionProvider"])
 
     def test_zero_rows(self):
         C, H, R = 4, 64, 16

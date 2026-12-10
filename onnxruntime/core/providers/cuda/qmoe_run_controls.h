@@ -29,6 +29,8 @@ inline constexpr const char* kQMoERunPrefillTotalTokensConfig = "ep.cuda.qmoe_pr
 // "1" marks the Run as the last prefill Run of a turn. Once it completes successfully, the hand-off to decode is
 // pending until the next prefill-to-decode finalization consumes it.
 inline constexpr const char* kQMoERunPrefillHandoffDoneConfig = "ep.cuda.qmoe_prefill_handoff_done";
+// Optional target bytes to reclaim from VMM elastic GPU expert tail slabs on this session's device (0 = restore all).
+inline constexpr const char* kQMoERunElasticReclaimBytesConfig = "ep.cuda.qmoe_elastic_reclaim_bytes";
 
 class QMoERunControls {
  public:
@@ -40,6 +42,8 @@ class QMoERunControls {
     bool new_turn = false;
     bool handoff_done = false;
     int total_tokens = -1;
+    bool has_elastic_reclaim = false;
+    uint64_t elastic_reclaim_bytes = 0;
     std::string value;
 
     auto read_flag = [&](const char* key, bool& out) {
@@ -56,12 +60,23 @@ class QMoERunControls {
         !ParseNonNegativeInt(kQMoERunPrefillTotalTokensConfig, value, total_tokens, error)) {
       return false;
     }
+    value.clear();
+    if (lookup(kQMoERunElasticReclaimBytesConfig, value)) {
+      if (!ParseUint64(kQMoERunElasticReclaimBytesConfig, value, elastic_reclaim_bytes, error)) {
+        return false;
+      }
+      has_elastic_reclaim = true;
+    }
 
     in_warmup_.store(in_warmup, std::memory_order_release);
     new_turn_.store(new_turn, std::memory_order_release);
     handoff_requested_.store(handoff_done, std::memory_order_release);
     if (total_tokens >= 0) {
       prefill_total_tokens_.store(total_tokens, std::memory_order_release);
+    }
+    if (has_elastic_reclaim) {
+      elastic_reclaim_target_.store(elastic_reclaim_bytes, std::memory_order_release);
+      elastic_reclaim_pending_.store(true, std::memory_order_release);
     }
     return true;
   }
@@ -99,6 +114,14 @@ class QMoERunControls {
     return handoff_done_.exchange(false, std::memory_order_acq_rel);
   }
 
+  bool ConsumeElasticReclaimTarget(uint64_t& out_bytes) noexcept {
+    if (!elastic_reclaim_pending_.exchange(false, std::memory_order_acq_rel)) {
+      return false;
+    }
+    out_bytes = elastic_reclaim_target_.load(std::memory_order_acquire);
+    return true;
+  }
+
  private:
   static bool ParseFlag(const char* key, const std::string& value, bool& out, std::string& error) {
     if (value == "0" || value == "1") {
@@ -122,11 +145,26 @@ class QMoERunControls {
     return true;
   }
 
+  static bool ParseUint64(const char* key, const std::string& value, uint64_t& out, std::string& error) {
+    const char* const first = value.data();
+    const char* const last = first + value.size();
+    uint64_t parsed = 0;
+    const auto result = std::from_chars(first, last, parsed);
+    if (result.ec != std::errc() || result.ptr != last) {
+      error = std::string("Run config entry '") + key + "' must be a non-negative 64-bit integer, got '" + value + "'.";
+      return false;
+    }
+    out = parsed;
+    return true;
+  }
+
   std::atomic<bool> in_warmup_{false};
   std::atomic<bool> new_turn_{false};
   std::atomic<bool> handoff_requested_{false};
   std::atomic<bool> handoff_done_{false};
   std::atomic<int> prefill_total_tokens_{-1};
+  std::atomic<bool> elastic_reclaim_pending_{false};
+  std::atomic<uint64_t> elastic_reclaim_target_{0};
 };
 
 }  // namespace onnxruntime::cuda

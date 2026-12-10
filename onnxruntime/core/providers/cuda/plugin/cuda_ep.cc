@@ -29,6 +29,7 @@
 
 #include "core/graph/constants.h"
 #include "core/providers/cuda/cuda_nhwc_ops.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_tactic_cache.h"
 
 namespace onnxruntime {
@@ -342,6 +343,7 @@ OrtStatus* ORT_API_CALL CudaEp::GetCapabilityImpl(
   // Phase 3: Add final supported nodes (tentative minus CPU-preferred).
   // Resource budget enforcement is handled by the host after GetCapability returns.
 
+  std::unordered_set<const OrtNode*> assigned_nodes;
   for (const OrtNode* ort_node : candidate_nodes) {
     if (cpu_preferred_nodes.count(ort_node) != 0) {
       continue;
@@ -349,6 +351,51 @@ OrtStatus* ORT_API_CALL CudaEp::GetCapabilityImpl(
 
     RETURN_IF_ERROR(ep_api.EpGraphSupportInfo_AddSingleNode(
         graph_support_info, ort_node));
+    assigned_nodes.insert(ort_node);
+  }
+
+  // A MoE node may defer its merge/finalize to the GatedAdd consumer (see moe_shared_expert_bridge.h) only when that
+  // GatedAdd, also on this EP, is the sole reader of the routed output.
+  if (ep->EpImpl() != nullptr) {
+    auto runtime_cfg = onnxruntime::cuda::detail::GetCudaKernelAdapterRuntimeConfigForProvider(
+        static_cast<const void*>(ep->EpImpl()));
+    if (runtime_cfg && runtime_cfg->qmoe_controller) {
+      for (const auto& node : all_nodes) {
+        if (node.GetDomain() != kMSDomain) continue;
+        const std::string op_type = node.GetOperatorType();
+        if (op_type != "MoE" && op_type != "QMoE" && op_type != "MoEPacked") continue;
+        const std::vector<Ort::ConstValueInfo> outputs = node.GetOutputs();
+        if (outputs.empty() || static_cast<const OrtValueInfo*>(outputs[0]) == nullptr) continue;
+        const std::string output0_name = outputs[0].GetName();
+        if (output0_name.empty()) continue;
+        const std::vector<Ort::ConstValueInfo> inputs = node.GetInputs();
+        std::vector<std::string> input_names;
+        input_names.reserve(inputs.size());
+        for (const auto& inp : inputs) {
+          input_names.push_back(static_cast<const OrtValueInfo*>(inp) != nullptr ? inp.GetName() : std::string{});
+        }
+        const std::string key = onnxruntime::cuda::MoeSharedExpertBridge::MakeRoutedOutputKey(
+            nullptr, op_type, node.GetName(), input_names, output0_name);
+        bool eligible = assigned_nodes.count(node) != 0 && !outputs[0].IsGraphOutput();
+        if (eligible) {
+          const auto consumers = outputs[0].GetConsumers();
+          if (consumers.size() != 1) {
+            eligible = false;
+          } else {
+            const Ort::ConstNode& consumer = consumers[0].node;
+            if (assigned_nodes.count(consumer) == 0 || consumer.GetDomain() != kMSDomain ||
+                consumer.GetOperatorType() != "GatedAdd" || consumers[0].index < 0 || consumers[0].index > 1) {
+              eligible = false;
+            }
+          }
+        }
+        if (eligible) {
+          runtime_cfg->qmoe_controller->SharedExpertBridge().AddEligibleRoutedOutput(key);
+        } else {
+          runtime_cfg->qmoe_controller->SharedExpertBridge().MarkIneligibleRoutedOutput(key);
+        }
+      }
+    }
   }
 
   return nullptr;
@@ -642,6 +689,11 @@ OrtStatus* ORT_API_CALL CudaEp::OnSessionInitializationEndImpl(OrtEp* this_ptr) 
         return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, st.ErrorMessage().c_str());
       }
       const OrtApi& ort_api = ep->factory_.GetOrtApi();
+      if (!report.host_budget_warning.empty()) {
+        Ort::Status log_status(ort_api.Logger_LogMessage(&ep->logger_, ORT_LOGGING_LEVEL_WARNING,
+                                                         report.host_budget_warning.c_str(),
+                                                         ORT_FILE, __LINE__, __FUNCTION__));
+      }
       if (!report.paging_warning.empty()) {
         Ort::Status log_status(ort_api.Logger_LogMessage(&ep->logger_, ORT_LOGGING_LEVEL_WARNING,
                                                          report.paging_warning.c_str(),
@@ -688,6 +740,16 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunStartImpl(
   EXCEPTION_TO_STATUS_BEGIN
 
   auto* ep = static_cast<CudaEp*>(this_ptr);
+  onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
+  const int64_t* decode_active_rows = nullptr;
+  if (run_options != nullptr) {
+    const char* entry =
+        ep->factory_.GetOrtApi().GetRunConfigEntry(run_options, onnxruntime::cuda::kDecodeActiveRowsRunConfig);
+    std::string error;
+    if (entry != nullptr && !onnxruntime::cuda::ParseDecodeActiveRowsAddress(entry, decode_active_rows, error)) {
+      return ep->factory_.GetOrtApi().CreateStatus(ORT_INVALID_ARGUMENT, error.c_str());
+    }
+  }
   QMoEControllerRunRollback controller_rollback;
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> qmoe_controller;
   if (ep->EpImpl() != nullptr) {
@@ -765,6 +827,7 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunStartImpl(
     ep->factory_.MarkSessionGraphCapture(ep->config_.device_id, ep->config_.budget_account.get());
     context.cuda_graph.CaptureBegin(id);
     IsThreadCapturingCudaGraph() = true;
+    onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = decode_active_rows;
   }
 
   controller_rollback.Release();
@@ -778,6 +841,7 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunEndImpl(
     OrtEp* this_ptr, const OrtRunOptions* run_options, bool sync_stream) noexcept {
   EXCEPTION_TO_STATUS_BEGIN
 
+  onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
   auto* ep = static_cast<CudaEp*>(this_ptr);
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> qmoe_controller;
   if (ep->EpImpl() != nullptr) {
@@ -845,22 +909,26 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunEndImpl(
         context.pre_capture_free_mem = 0;
       }
 
+      onnxruntime::cuda::QMoESessionController::ScopedGraphReplay replay_guard(
+          qmoe_controller.get(), context.graph_stream);
       if (qmoe_controller) {
-        auto prep_st = qmoe_controller->OnBeforeGraphReplay(context.graph_stream);
+        auto prep_st = qmoe_controller->OnBeforeGraphReplay(context.graph_stream, id, /*just_captured=*/true);
         if (!prep_st.IsOK()) {
           return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, prep_st.ErrorMessage().c_str());
         }
+        replay_guard.Arm();
       }
 
       // CUDA work issued to a capturing stream doesn't actually run on the GPU,
       // so replay the captured graph to actually execute the work.
       OrtStatus* status = context.cuda_graph.Replay(id, sync_stream);
       if (status != nullptr) {
+        replay_guard.Cancel();
         return status;
       }
       replayed_graph = true;
       if (qmoe_controller) {
-        auto after_st = qmoe_controller->OnAfterGraphReplay(context.graph_stream, sync_stream);
+        auto after_st = replay_guard.Finish(sync_stream);
         if (!after_st.IsOK()) {
           return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, after_st.ErrorMessage().c_str());
         }
@@ -949,7 +1017,16 @@ OrtStatus* ORT_API_CALL CudaEp::ReplayGraphImpl(OrtEp* this_ptr, int graph_annot
       qmoe_controller = runtime_cfg->qmoe_controller;
     }
   }
+  onnxruntime::cuda::QMoESessionController::ScopedGraphReplay replay_guard(
+      qmoe_controller.get(), context.graph_stream);
   if (qmoe_controller) {
+    auto start_st = qmoe_controller->OnRunStart();
+    if (!start_st.IsOK()) {
+      return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, start_st.ErrorMessage().c_str());
+    }
+    QMoEControllerRunRollback controller_rollback;
+    controller_rollback.Arm(qmoe_controller);
+    // Reclamation may have completed while OnRunStart waited; validate only after it has excluded further eviction.
     const uint64_t cur_gen = qmoe_controller->GraphGeneration();
     if (cur_gen != context.last_qmoe_graph_gen) {
       context.cuda_graph.Reset();
@@ -957,28 +1034,26 @@ OrtStatus* ORT_API_CALL CudaEp::ReplayGraphImpl(OrtEp* this_ptr, int graph_annot
       return ep->factory_.GetOrtApi().CreateStatus(
           ORT_FAIL, "QMoEOffload captured CUDA graph was invalidated by state reclamation; recapture required.");
     }
-    auto start_st = qmoe_controller->OnRunStart();
-    if (!start_st.IsOK()) {
-      return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, start_st.ErrorMessage().c_str());
-    }
-    auto prep_st = qmoe_controller->OnBeforeGraphReplay(context.graph_stream);
+    auto prep_st = qmoe_controller->OnBeforeGraphReplay(context.graph_stream, graph_annotation_id);
     if (!prep_st.IsOK()) {
-      static_cast<void>(qmoe_controller->OnRunEnd(/*sync_stream=*/false, /*run_succeeded=*/false));
       return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, prep_st.ErrorMessage().c_str());
     }
+    controller_rollback.Release();
+    replay_guard.Arm();
   }
   // Launch graph without sync. The caller (PluginExecutionProvider::ReplayGraph)
   // handles synchronization based on disable_synchronize_execution_providers.
   // This function is only called from that bridge code path.
   OrtStatus* replay_st = context.cuda_graph.Replay(graph_annotation_id, /*sync=*/false);
   if (replay_st != nullptr) {
+    replay_guard.Cancel();
     if (qmoe_controller) {
       static_cast<void>(qmoe_controller->OnRunEnd(/*sync_stream=*/false, /*run_succeeded=*/false));
     }
     return replay_st;
   }
   if (qmoe_controller) {
-    auto after_st = qmoe_controller->OnAfterGraphReplay(context.graph_stream, /*sync_stream=*/false);
+    auto after_st = replay_guard.Finish(/*sync_stream=*/false);
     auto end_st = qmoe_controller->OnRunEnd(/*sync_stream=*/false, /*run_succeeded=*/after_st.IsOK());
     if (!after_st.IsOK()) {
       return ep->factory_.GetOrtApi().CreateStatus(ORT_FAIL, after_st.ErrorMessage().c_str());

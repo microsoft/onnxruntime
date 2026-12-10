@@ -189,7 +189,11 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
                                            __nv_bfloat16* __restrict__ output, float* __restrict__ partial_max,
                                            float* __restrict__ partial_sum, float* __restrict__ partial_output,
                                            int partial_block, int split_count, int warp, int lane,
-                                           bool query_fp16 = false) {
+                                           bool query_fp16 = false,
+                                           const int32_t* __restrict__ page_table = nullptr,
+                                           int main_capacity = 0,
+                                           const int8_t* __restrict__ fallback_key = nullptr,
+                                           const int8_t* __restrict__ fallback_value = nullptr) {
   float ks[8];
   float vs[8];
 #pragma unroll
@@ -210,14 +214,28 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
     float denominator = 0.0f;
     for (int i = begin; i < end; ++i) {
       const int index = row_indices[i];
-      if (index < 0 || index >= total || index > query_position) {
+      if (index < 0 || index >= total || index > query_position || (main_capacity > 0 && index >= main_capacity)) {
         continue;
       }
-      const int64_t offset = static_cast<int64_t>(index) * kHeadDim + lane;
+      int phys_index = index;
+      const int8_t* k_src = key;
+      const int8_t* v_src = value;
+      if (page_table != nullptr) {
+        const int sl = page_table[index >> 2];
+        if (sl >= 0) {
+          phys_index = (sl << 2) | (index & 3);
+        } else if (fallback_key != nullptr && fallback_value != nullptr) {
+          k_src = fallback_key;
+          v_src = fallback_value;
+        } else {
+          continue;
+        }
+      }
+      const int64_t offset = static_cast<int64_t>(phys_index) * kHeadDim + lane;
       float dot = 0.0f;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        dot += q[j] * (static_cast<float>(key[offset + j * 32]) * ks[j]);
+        dot += q[j] * (static_cast<float>(k_src[offset + j * 32]) * ks[j]);
       }
 #pragma unroll
       for (int delta = 16; delta > 0; delta /= 2) {
@@ -235,7 +253,7 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
       denominator = denominator * correction + (shift_exp ? 0.0f : probability);
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        const float pv = probability * static_cast<float>(value[offset + j * 32]);
+        const float pv = probability * static_cast<float>(v_src[offset + j * 32]);
         numerator[j] = numerator[j] * correction + pv * (vs[j] * prob_unscale);
       }
       maximum = next_max;
@@ -290,7 +308,11 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     float scale,
     const float* __restrict__ key_scale,
     const float* __restrict__ value_scale,
-    bool query_fp16 = false) {
+    bool query_fp16 = false,
+    const int32_t* __restrict__ page_table = nullptr,
+    int kv_stride_capacity = 0,
+    const int8_t* __restrict__ fallback_key = nullptr,
+    const int8_t* __restrict__ fallback_value = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) unsigned char smem_raw[];
   constexpr int kKVStages = kTwoBufferSmem ? 1 : 2;
@@ -320,9 +342,13 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   const int total = valid_length ? static_cast<int>(total_length) : 0;
   const int count = valid_length ? max(0, min(selected_counts[row], max_selected)) : 0;
   const int32_t* row_indices = selected_indices + static_cast<int64_t>(row) * max_selected;
-  const int64_t kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * capacity * kHeadDim;
+  const int stride_cap = kv_stride_capacity > 0 ? kv_stride_capacity : capacity;
+  const int64_t kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * stride_cap * kHeadDim;
   const int8_t* key_base = key + kv_head_offset;
   const int8_t* value_base = value + kv_head_offset;
+  const int64_t fallback_kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * capacity * kHeadDim;
+  const int8_t* fallback_key_base = fallback_key != nullptr ? fallback_key + fallback_kv_head_offset : nullptr;
+  const int8_t* fallback_value_base = fallback_value != nullptr ? fallback_value + fallback_kv_head_offset : nullptr;
 
   // The 64-candidate tiles this CTA consumes: all of the row's for prefill, a contiguous range for a decode split.
   // A split without tiles only publishes an empty partial (maximum -FLT_MAX, sum 0), which the merge skips.
@@ -416,12 +442,13 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
       AttendRowFp32<true>(query_group, key_base, value_base, kv_key_scale, kv_value_scale, row_indices,
                           tile_begin * kTile, min(count, (tile_begin + tiles) * kTile), total, query_position, scale,
                           group, nullptr, partial_max, partial_sum, partial_output, partial_block, split_count, warp,
-                          lane, query_fp16);
+                          lane, query_fp16, page_table, capacity, fallback_key_base, fallback_value_base);
     } else {
       AttendRowFp32<false>(query_group, key_base, value_base, kv_key_scale, kv_value_scale, row_indices, 0, count,
                            total, query_position, scale, group,
                            output + (static_cast<int64_t>(row) * num_heads + kv_head * group) * kHeadDim, nullptr,
-                           nullptr, nullptr, 0, 1, warp, lane, query_fp16);
+                           nullptr, nullptr, 0, 1, warp, lane, query_fp16, page_table, capacity,
+                           fallback_key_base, fallback_value_base);
     }
   };
   if (__syncthreads_or(needs_fp32)) {
@@ -444,8 +471,13 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   // sQ aliases sK8[0]: this barrier also tells the CTA whether the probability depth has to be checked (see below).
   const bool check_tail_depth = __syncthreads_or(large_value_scale);
 
+  // Encodings in sIdx: >= 0 physical hot-cache row; -1 invalid/masked; <= -2 overflow fallback row (-2 - raw).
   auto resolve_index = [&](int raw) -> int {
-    return (raw >= 0 && raw < total && raw <= query_position && raw < capacity) ? raw : -1;
+    if (raw < 0 || raw >= total || raw > query_position || raw >= capacity) return -1;
+    if (page_table == nullptr) return raw;
+    const int sl = page_table[raw >> 2];
+    if (sl >= 0) return (sl << 2) | (raw & 3);
+    return (fallback_key_base != nullptr && fallback_value_base != nullptr) ? (-2 - raw) : -1;
   };
 
   const int first_candidate = tile_begin * kTile;
@@ -468,10 +500,13 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     for (int i = 0; i < kTile / 8; ++i) {
       const int cand = i * 8 + (tid >> 4);
       const int index = sIdx[idx_buf * kTile + cand];
-      const bool valid = index >= 0;
-      const int64_t source = static_cast<int64_t>(valid ? index : 0) * kHeadDim + load_chunk * 16;
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const int8_t* k_src = is_fb ? fallback_key_base : key_base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
       const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
-      CpAsync16Zfill(k_smem_base + offset, key_base + source, valid);
+      CpAsync16Zfill(k_smem_base + offset, k_src + source, valid);
     }
   };
   auto issue_v_tile = [&](int stage, int idx_buf) {
@@ -479,10 +514,13 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     for (int i = 0; i < kTile / 8; ++i) {
       const int cand = i * 8 + (tid >> 4);
       const int index = sIdx[idx_buf * kTile + cand];
-      const bool valid = index >= 0;
-      const int64_t source = static_cast<int64_t>(valid ? index : 0) * kHeadDim + load_chunk * 16;
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const int8_t* v_src = is_fb ? fallback_value_base : value_base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
       const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
-      CpAsync16Zfill(v_smem_base + offset, value_base + source, valid);
+      CpAsync16Zfill(v_smem_base + offset, v_src + source, valid);
     }
   };
   auto issue_tile = [&](int stage, int idx_buf) {
@@ -490,11 +528,15 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     for (int i = 0; i < kTile / 8; ++i) {
       const int cand = i * 8 + (tid >> 4);
       const int index = sIdx[idx_buf * kTile + cand];
-      const bool valid = index >= 0;
-      const int64_t source = static_cast<int64_t>(valid ? index : 0) * kHeadDim + load_chunk * 16;
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const int8_t* k_src = is_fb ? fallback_key_base : key_base;
+      const int8_t* v_src = is_fb ? fallback_value_base : value_base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
       const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
-      CpAsync16Zfill(k_smem_base + offset, key_base + source, valid);
-      CpAsync16Zfill(v_smem_base + offset, value_base + source, valid);
+      CpAsync16Zfill(k_smem_base + offset, k_src + source, valid);
+      CpAsync16Zfill(v_smem_base + offset, v_src + source, valid);
     }
   };
 
@@ -584,10 +626,10 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     const int cbase = warp * 16 + 2 * t;
     const int2 ia = *reinterpret_cast<const int2*>(sIdx + idx_cur * kTile + cbase);
     const int2 ib = *reinterpret_cast<const int2*>(sIdx + idx_cur * kTile + cbase + 8);
-    const bool va0 = ia.x >= 0;
-    const bool va1 = ia.y >= 0;
-    const bool vb0 = ib.x >= 0;
-    const bool vb1 = ib.y >= 0;
+    const bool va0 = ia.x != -1;
+    const bool va1 = ia.y != -1;
+    const bool vb0 = ib.x != -1;
+    const bool vb1 = ib.y != -1;
     const float s00 = va0 ? acc_s[0][0] * scale : -FLT_MAX;
     const float s01 = va1 ? acc_s[0][1] * scale : -FLT_MAX;
     const float s02 = vb0 ? acc_s[1][0] * scale : -FLT_MAX;
@@ -870,6 +912,11 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   (void)scale;
   (void)key_scale;
   (void)value_scale;
+  (void)query_fp16;
+  (void)page_table;
+  (void)kv_stride_capacity;
+  (void)fallback_key;
+  (void)fallback_value;
 #endif
 }
 

@@ -124,6 +124,7 @@ class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_Float8E4M3FN, GroupQueryAttention)
 #endif
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16_MLFloat16, PagedAttention);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_BFloat16, PagedAttention);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_MLFloat16, PagedAttention);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16_int8_t, PagedAttention);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_int8_t, PagedAttention);
 #ifdef USE_INT4_KV_CACHE
@@ -176,6 +177,9 @@ class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MatMulPacked);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MatMulPacked);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MoEPacked);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MoEPacked);
+class CUDA_MS_OP_CLASS_NAME(1, AttentionResidual);
+class CUDA_MS_OP_CLASS_NAME(1, GatedLowRankUpdate);
+class CUDA_MS_OP_CLASS_NAME(1, PackedAttentionProjection);
 class CUDA_MS_OP_CLASS_NAME(1, Mamba2Verify);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, MRotaryEmbedding);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MRotaryEmbedding);
@@ -193,6 +197,9 @@ class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, LinearAttentionGate);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, GatedRMSNorm);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, GatedRMSNorm);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, GatedRMSNorm);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, GatedDeltaNetMixer);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, GatedDeltaNetMixer);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, GatedDeltaNetMixer);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, MoEGroupRouter);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MoEGroupRouter);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MoEGroupRouter);
@@ -513,6 +520,7 @@ Status RegisterCudaContribKernels(KernelRegistry& kernel_registry) {
 #endif
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16_MLFloat16, PagedAttention)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_BFloat16, PagedAttention)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_MLFloat16, PagedAttention)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16_int8_t, PagedAttention)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_int8_t, PagedAttention)>,
 #ifdef USE_INT4_KV_CACHE
@@ -565,6 +573,9 @@ Status RegisterCudaContribKernels(KernelRegistry& kernel_registry) {
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MatMulPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MoEPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MoEPacked)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, AttentionResidual)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, GatedLowRankUpdate)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, PackedAttentionProjection)>,
       BuildKernelCreateInfo<CUDA_MS_OP_CLASS_NAME(1, Mamba2Verify)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, MRotaryEmbedding)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MRotaryEmbedding)>,
@@ -582,6 +593,9 @@ Status RegisterCudaContribKernels(KernelRegistry& kernel_registry) {
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, GatedRMSNorm)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, GatedRMSNorm)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, GatedRMSNorm)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, GatedDeltaNetMixer)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, GatedDeltaNetMixer)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, GatedDeltaNetMixer)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, MoEGroupRouter)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, MoEGroupRouter)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, MoEGroupRouter)>,
