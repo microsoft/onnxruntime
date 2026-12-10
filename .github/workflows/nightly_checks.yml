@@ -1,0 +1,186 @@
+name: Nightly Checks
+
+on:
+  schedule:
+    - cron: "0 9 * * *" # Daily at 09:00 UTC
+  workflow_dispatch:
+    inputs:
+      run_action_pin_validation:
+        description: Run GitHub Actions pin validation
+        type: boolean
+        default: true
+      run_webgpu_shader_validation:
+        description: Run WebGPU shader validation
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  action_pin_validation:
+    name: GitHub Actions pin validation
+    # Inputs are only set for manual runs, so other events run every check.
+    if: github.event_name != 'workflow_dispatch' || inputs.run_action_pin_validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Unlike the Lint workflow's --no-api check, this verifies that version comments match their commits.
+      - name: Verify action SHA pins and version comments
+        uses: suzuki-shunsuke/pinact-action@896d595f299e71d65b9d28349d6956abe144390a # v3.0.0
+        with:
+          fix: "false"
+          verify: "true"
+
+  webgpu_shader_validation_compile:
+    name: WebGPU shader validation (compile)
+    if: github.event_name != 'workflow_dispatch' || inputs.run_webgpu_shader_validation
+    runs-on: [ort-github-win-16-amd-scus-ss]
+    timeout-minutes: 90
+    env:
+      ALLOW_RELEASED_ONNX_OPSET_ONLY: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: none
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Locate vcvarsall and Setup Env
+        uses: ./.github/actions/locate-vcvarsall-and-setup-env
+        with:
+          architecture: x64
+
+      - name: Setup VCPKG Cache
+        uses: ./.github/actions/setup-vcpkg-cache
+        with:
+          key: windows-x64-webgpu-nightly-shader-validation-relwithdebinfo
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+
+      - name: Install python modules
+        run: python -m pip install -r tools\ci_build\github\windows\python\requirements.txt
+        shell: cmd
+        working-directory: ${{ github.workspace }}
+
+      - name: Build
+        shell: pwsh
+        run: |
+          python.exe ${{ github.workspace }}\tools\ci_build\build.py `
+            --config RelWithDebInfo `
+            --build_dir ${{ github.workspace }} `
+            --skip_submodule_sync `
+            --use_binskim_compliant_compile_flags `
+            --cmake_generator "Visual Studio 17 2022" `
+            --build_shared_lib `
+            --use_webgpu `
+            --wgsl_template static `
+            --use_vcpkg --use_vcpkg_ms_internal_asset_cache `
+            --cmake_extra_defines onnxruntime_BUILD_DAWN_SHARED_LIBRARY=ON `
+            --update `
+            --build --parallel `
+            --skip_tests
+          if ($lastExitCode -ne 0) {
+            exit $lastExitCode
+          }
+
+      - name: Upload test artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu-nightly-shader-validation-build
+          path: |
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/onnxruntime_provider_test.exe
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/onnxruntime_provider_test.pdb
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/onnxruntime_test_all.exe
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/onnxruntime_test_all.pdb
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/webgpu_dawn.dll
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/webgpu_dawn.pdb
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/dxcompiler.dll
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/dxcompiler.pdb
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/testdata
+            ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/samples
+          if-no-files-found: error
+
+  webgpu_shader_validation_test:
+    name: WebGPU shader validation (test)
+    needs: webgpu_shader_validation_compile
+    runs-on: [ort-github-win-6-a10-scus-ss]
+    timeout-minutes: 90
+    env:
+      ALLOW_RELEASED_ONNX_OPSET_ONLY: "0"
+      ONNXRUNTIME_TEST_GPU_DEVICE_ID: "0"
+      ORT_WEBGPU_EP_SHADER_DUMP_FILE: ${{ github.workspace }}\RelWithDebInfo\RelWithDebInfo\shader_dump.log
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}\RelWithDebInfo\RelWithDebInfo
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: none
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.x"
+
+      - name: Download test artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu-nightly-shader-validation-build
+          path: ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo
+
+      - name: Verify GPU access
+        shell: pwsh
+        run: nvidia-smi
+
+      - name: Run onnxruntime_provider_test.exe
+        shell: pwsh
+        run: |
+          .\onnxruntime_provider_test.exe
+          exit $lastExitCode
+
+      - name: Run onnxruntime_test_all.exe
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          .\onnxruntime_test_all.exe
+          exit $lastExitCode
+
+      - name: Validate shader keys
+        uses: ./.github/actions/webgpu-validate-shader-key
+        with:
+          log_file_path: ${{ env.ORT_WEBGPU_EP_SHADER_DUMP_FILE }}
+
+      - name: Check for shader dump
+        id: shader_dump
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath $env:ORT_WEBGPU_EP_SHADER_DUMP_FILE -PathType Leaf) {
+            "available=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Output "::warning::No shader dump was produced; skipping shader dump artifact."
+          }
+
+      - name: Upload shader dump
+        if: failure() && steps.shader_dump.outputs.available == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shader-dump-log
+          path: ${{ env.ORT_WEBGPU_EP_SHADER_DUMP_FILE }}

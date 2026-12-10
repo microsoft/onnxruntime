@@ -197,8 +197,9 @@ GitHub API calls. After installing pinact v4.0.0, run the same read-only check l
 pinact run --fix=false --no-api
 ```
 
-To also verify that version comments match their commits, run the following read-only check. This uses the GitHub API;
-optionally set `GITHUB_TOKEN` for a higher API rate limit:
+The Nightly Checks workflow also verifies that version comments match their commits. To run the same read-only check
+locally, use the following command. This uses the GitHub API; optionally set `GITHUB_TOKEN` for a higher API rate
+limit:
 
 ```sh
 pinact run --fix=false --verify
