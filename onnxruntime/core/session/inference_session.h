@@ -824,6 +824,8 @@ class InferenceSession {
                                        int graph_capture_depth, bool use_lora_cache);
 
 #if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+  void PruneExpiredWebGpuLoraInputs();
+
   [[nodiscard]] common::Status PrepareWebGpuLoraFeeds(const RunOptions& run_options,
                                                       gsl::span<const std::string> feed_names,
                                                       gsl::span<const OrtValue> feeds,

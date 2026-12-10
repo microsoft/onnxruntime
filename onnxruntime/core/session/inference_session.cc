@@ -3821,24 +3821,20 @@ Status InferenceSession::SetEpDynamicOptions(gsl::span<const char* const> keys,
 }
 
 #if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+void InferenceSession::PruneExpiredWebGpuLoraInputs() {
+  if (!execution_providers_.Get(kWebGpuExecutionProvider)) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
+  std::erase_if(lora_input_cache_, [](const auto& entry) { return entry.second.token.expired(); });
+}
+
 Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
                                                 gsl::span<const std::string> feed_names,
                                                 gsl::span<const OrtValue> feeds,
                                                 InlinedVector<OrtValue>& prepared_feeds) {
-  if (!execution_providers_.Get(kWebGpuExecutionProvider)) {
-    return Status::OK();
-  }
-
-  std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
-  for (auto it = lora_input_cache_.begin(); it != lora_input_cache_.end();) {
-    if (it->second.token.expired()) {
-      it = lora_input_cache_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-
-  if (run_options.active_adapters.empty()) {
+  if (run_options.active_adapters.empty() || !execution_providers_.Get(kWebGpuExecutionProvider)) {
     return Status::OK();
   }
 
@@ -3849,6 +3845,7 @@ Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
     feed_indices[feed_names[i]] = i;
   }
 
+  std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
   for (const auto* adapter : run_options.active_adapters) {
     auto& cache = lora_input_cache_[adapter];
     if (cache.token.lock() != adapter->CacheToken()) {
@@ -3939,6 +3936,10 @@ Status InferenceSession::Run(const RunOptions& run_options,
     sequential_run_lock.emplace(session_mutex_);
   }
 
+#if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+  // Reclaim expired cache entries even when this run preserves its original feeds.
+  PruneExpiredWebGpuLoraInputs();
+#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
   return RunImpl(run_options, feed_names, feeds, output_names, p_fetches, p_fetches_device_info,
                  /*graph_capture_depth=*/0, use_lora_cache);
 }
