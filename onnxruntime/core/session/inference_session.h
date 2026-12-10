@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -59,6 +60,9 @@ class GraphTransformer;
 class IExecutionProvider;
 class IOBinding;
 struct Notification;
+namespace lora {
+class LoraAdapter;
+}
 
 void reset_saturation_count();
 
@@ -807,6 +811,11 @@ class InferenceSession {
                                        const std::vector<OrtDevice>* p_fetches_device_info,
                                        int graph_capture_depth);
 
+  [[nodiscard]] common::Status PrepareWebGpuLoraFeeds(const RunOptions& run_options,
+                                                      gsl::span<const std::string> feed_names,
+                                                      gsl::span<const OrtValue> feeds,
+                                                      InlinedVector<OrtValue>& prepared_feeds);
+
   void SetLoggingManager(const SessionOptions& session_options,
                          const Environment& session_env);
   void ConstructorCommon(const SessionOptions& session_options,
@@ -944,6 +953,15 @@ class InferenceSession {
   // Immutable state for each op in the model. Shared by all executors.
   // It has a dependency on execution_providers_.
   std::unique_ptr<SessionState> session_state_;
+
+  struct CachedAdapterInputs {
+    std::weak_ptr<const int> token;
+    std::unordered_map<std::string, OrtValue> device_values;
+    bool initialized{false};
+  };
+  std::mutex lora_input_cache_mutex_;
+  // Destroy cached GPU tensors before session_state_ and its execution providers.
+  std::unordered_map<const lora::LoraAdapter*, CachedAdapterInputs> lora_input_cache_;
 
   // Threadpools per session. These are initialized and used for the entire duration of the session
   // when use_per_session_threads is true.

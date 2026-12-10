@@ -205,6 +205,18 @@ TEST(LoraAdapterTest, Load) {
   }
 }
 
+TEST(LoraAdapterTest, CacheTokenChangesOnReload) {
+  lora::LoraAdapter adapter;
+  const auto unloaded_token = adapter.CacheToken();
+  adapter.Load(GenerateTestParameters<float>()());
+  EXPECT_NE(unloaded_token, adapter.CacheToken());
+
+  std::weak_ptr<const int> previous_token = adapter.CacheToken();
+  adapter.Load(GenerateTestParameters<float>()());
+  EXPECT_TRUE(previous_token.expired());
+  EXPECT_NE(unloaded_token, adapter.CacheToken());
+}
+
 TEST(LoraAdapterTest, CreateOrtValueOverLoraParameter_ValidParam) {
   // Build a valid adapter with a single float parameter, then call
   // CreateOrtValueOverLoraParameter on the deserialized Parameter.

@@ -214,6 +214,44 @@ TEST(MoETest, QMoETest_WebGPU_SingleToken) {
   RunWebGpuOnly(webgpu_tester, std::move(webgpu_ep));
 }
 
+TEST(MoETest, QMoETest_WebGPU_SingleTokenIndirectDP4A) {
+  GET_WEBGPU_EP_OR_SKIP(webgpu_ep);
+
+  constexpr int num_experts = 2;
+  constexpr int size = 128;
+  constexpr int block_size = 32;
+  constexpr int blocks_per_row = size / block_size;
+  constexpr float weight_scale = 1.0f / size;
+  std::vector<uint8_t> weights(num_experts * size * size / 2, 0x99);
+  std::fill(weights.begin() + size * size / 2, weights.end(), 0xaa);
+  const std::vector<float> scales(num_experts * size * blocks_per_row, weight_scale);
+  const float expert_weight = std::exp(1.0f);
+  const std::vector<float> expected(size, (1.0f + 4.0f * expert_weight) / (1.0f + expert_weight));
+
+  OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", num_experts);
+  tester.AddAttribute<std::string>("activation_type", "identity");
+  tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+  tester.AddAttribute<int64_t>("expert_weight_bits", 4);
+  tester.AddAttribute<int64_t>("block_size", block_size);
+  tester.AddAttribute<int64_t>("weights_prepacked", 0);
+  tester.AddInput<MLFloat16>("input", {1, size}, ToFloat16(std::vector<float>(size, 1.0f)));
+  tester.AddInput<MLFloat16>("router_probs", {1, num_experts}, ToFloat16({0.0f, 1.0f}));
+  tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, size, size / 2}, weights);
+  tester.AddInput<MLFloat16>("fc1_scales", {num_experts, size, blocks_per_row}, ToFloat16(scales));
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, size, size / 2}, weights);
+  tester.AddInput<MLFloat16>("fc2_scales", {num_experts, size, blocks_per_row}, ToFloat16(scales));
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<uint8_t>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOutput<MLFloat16>("output", {1, size}, ToFloat16(expected));
+  tester.SetOutputTolerance(0.05f);
+
+  RunWebGpuOnly(tester, std::move(webgpu_ep));
+}
+
 // Regression test for issue where large router logits (e.g. one-hot @ 100) caused
 // the WebGPU QMoE gate shader's softmax to overflow (exp(100) = inf, inf/inf = NaN),
 // turning the entire output into NaN. CPU stays finite because it uses the

@@ -1,0 +1,15 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#use .getByOffset .setByOffset
+
+$MAIN {
+  if (global_idx >= uniforms.size) {
+    return;
+  }
+  var sum = 0.0f;
+  for (var split = 0u; split < 8u; split++) {
+    sum += f32(partials.getByOffset(split * uniforms.size + global_idx));
+  }
+  output.setByOffset(global_idx, output_element_t(sum));
+}

@@ -74,16 +74,18 @@ fn loadSHMA(batch: u32, a_global: u32, kidx_v: u32, col: u32)
 }
 
 #if has_qlora_down
-// Eight extra workgroups compute rank 32 from the same quantized activation.
+// Eight extra workgroups per input row compute rank 32 from the same quantized activation.
 // The next dispatch consumes both outputs, so no cross-workgroup barrier is needed.
 fn qlora_down(group: u32, local_idx: u32) {
-    let batch = group / 8u;
+    let row = group / 8u;
+    let batch = row / uniforms.M;
+    let a_global = row % uniforms.M;
     let rank_base = (group % 8u) * 4u;
     let lane = local_idx % 32u;
     let rank = local_idx / 32u;
     var partial = f32(0);
     for (var start = 0u; start < uniforms.K32; start += 32u) {
-        if (local_idx < 64u) { loadSHMA(batch, 0u, start * 2u, local_idx); }
+        if (local_idx < 64u) { loadSHMA(batch, a_global, start * 2u, local_idx); }
         workgroupBarrier();
         let block = start + lane;
         if (block < uniforms.K32) {
@@ -101,7 +103,7 @@ fn qlora_down(group: u32, local_idx: u32) {
     if (local_idx < 4u) {
         var sum = f32(0);
         for (var i = 0u; i < 32u; i++) { sum += inter_results[local_idx][i]; }
-        lora_down.setByOffset(batch * 32u + rank_base + local_idx, sum);
+        lora_down.setByOffset(row * 32u + rank_base + local_idx, output_element_t(sum));
     }
 }
 #endif
@@ -110,7 +112,7 @@ $MAIN {
 #if has_qlora_down
     let base_groups = uniforms.batch_count * uniforms.dispatch_M * uniforms.num_N_tile;
     // Normalization may pad the dispatch beyond the eight adapter groups per batch.
-    if (workgroup_idx >= base_groups + uniforms.batch_count * 8u) {
+    if (workgroup_idx >= base_groups + uniforms.batch_count * uniforms.M * 8u) {
         return;
     }
     if (workgroup_idx >= base_groups) {

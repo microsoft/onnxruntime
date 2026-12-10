@@ -1,0 +1,23 @@
+diff --git a/third_party/CMakeLists.txt b/third_party/CMakeLists.txt
+--- a/third_party/CMakeLists.txt
++++ b/third_party/CMakeLists.txt
+@@ -37,9 +37,18 @@
+     if (DAWN_USE_AGILITY_SDK)
+         list(APPEND _fetch_dependency_args --fetch-agility-sdk)
+     endif()
++    if (WIN32)
++        set(_fetch_dependency_command ${CMAKE_COMMAND} -E env
++            GIT_CONFIG_COUNT=1
++            GIT_CONFIG_KEY_0=core.longpaths
++            GIT_CONFIG_VALUE_0=true
++            ${Python3_EXECUTABLE})
++    else()
++        set(_fetch_dependency_command ${Python3_EXECUTABLE})
++    endif()
+     execute_process(
+         COMMAND
+-            ${Python3_EXECUTABLE}
++            ${_fetch_dependency_command}
+             "${PROJECT_SOURCE_DIR}/tools/fetch_dawn_dependencies.py"
+             ${_fetch_dependency_args}
+         COMMAND_ERROR_IS_FATAL ANY

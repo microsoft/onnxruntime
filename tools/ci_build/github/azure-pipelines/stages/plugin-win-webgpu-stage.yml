@@ -119,11 +119,11 @@ stages:
           workingDirectory: '$(Build.BinariesDirectory)'
 
       - powershell: |
-          $dxcZipUrl = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip"
+          $dxcZipUrl = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip"
           $dxcZipPath = "$(Build.BinariesDirectory)\dxc.zip"
           $dxcExtractPath = "$(Build.BinariesDirectory)\dxc_extracted"
           $targetArch = "${{ parameters.arch }}"
-          $expectedHash = "70B1913A1BFCE4A3E1A5311D16246F4ECDF3A3E613ABEC8AA529E57668426F85"
+          $expectedHash = "C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113"
 
           # Download the DXC package
           Write-Host "Downloading DXC release from $dxcZipUrl"
