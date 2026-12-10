@@ -66,11 +66,18 @@ class FakeEpCaseRunner : public EpCaseRunner {
 };
 
 Skip CaseSkip(std::string id, std::string reason) {
-  return Skip{.case_id = std::move(id), .reason = std::move(reason)};
+  Skip skip;
+  skip.case_id = std::move(id);
+  skip.reason = std::move(reason);
+  return skip;
 }
 
 Skip OperatorSkip(std::string domain, std::string op_type, std::string reason) {
-  return Skip{.domain = std::move(domain), .op_type = std::move(op_type), .reason = std::move(reason)};
+  Skip skip;
+  skip.domain = std::move(domain);
+  skip.op_type = std::move(op_type);
+  skip.reason = std::move(reason);
+  return skip;
 }
 
 Case MakeCase(std::string id) {
