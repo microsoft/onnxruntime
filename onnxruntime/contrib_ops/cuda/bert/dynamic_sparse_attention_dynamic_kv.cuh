@@ -864,6 +864,7 @@ __global__ void DsaDynamicKvReferenceKernel(
     int max_selected,
     float scale,
     bool query_fp16,
+    bool smooth_softmax,
     const int64_t* __restrict__ active_rows) {
   const int64_t q_block = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
   const int row = static_cast<int>(q_block / num_heads);
@@ -887,6 +888,10 @@ __global__ void DsaDynamicKvReferenceKernel(
 
   const int total_length = seqlens_k[batch] + 1;
   if (total_length < sequence_length || total_length > capacity) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      output[out_base + lane + 32 * r] = StoreFromFloat<T>(0.0f);
+    }
     return;
   }
   const int query_position = total_length - sequence_length + s;
@@ -902,8 +907,10 @@ __global__ void DsaDynamicKvReferenceKernel(
   }
   KvNormalizedHadamardWarp<kHeadDim>(qv, lane);
 
-  float max_logit = head_sink != nullptr ? LoadAsFloat(head_sink, head, false) : -FLT_MAX;
-  float denom = head_sink != nullptr ? 1.0f : 0.0f;
+  // A head_sink logit, or the zero-valued logit smooth softmax adds without one, joins the denominator only.
+  const bool has_sink = head_sink != nullptr || smooth_softmax;
+  float max_logit = head_sink != nullptr ? LoadAsFloat(head_sink, head, false) : (smooth_softmax ? 0.0f : -FLT_MAX);
+  float denom = has_sink ? 1.0f : 0.0f;
   float acc[R];
 #pragma unroll
   for (int r = 0; r < R; ++r) acc[r] = 0.0f;
