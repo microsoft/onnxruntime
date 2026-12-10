@@ -15,6 +15,12 @@ on:
         type: choice
         options: [dev, release]
         default: dev
+  # TEMPORARY: workflow_dispatch only works once this workflow is on the default branch. Remove before merging.
+  pull_request:
+    paths:
+      - plugin-ep-webgpu/tools/packaging/**
+      - .github/workflows/webgpu_plugin_packaging_reference.yml
+      - .github/workflows/webgpu_plugin_packaging_test_reference.yml
 
 permissions:
   contents: read
@@ -36,7 +42,7 @@ jobs:
           python-version: "3.12"
 
       - name: Create build info
-        run: python "$PACKAGING_TASKS" create-build-info --version-type "${{ inputs.version_type }}" --output-dir "$RUNNER_TEMP/build_info"
+        run: python "$PACKAGING_TASKS" create-build-info --version-type "${{ inputs.version_type || 'dev' }}" --output-dir "$RUNNER_TEMP/build_info"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -287,3 +293,16 @@ jobs:
           name: foundry-local-webgpu-plugin-ep-zips
           path: ${{ runner.temp }}/foundry_local_zips
           if-no-files-found: error
+
+  # TEMPORARY: the test workflow's workflow_run trigger only works once it is on the default branch. Remove before
+  # merging.
+  test:
+    name: Test
+    needs: [build_windows, build_linux, build_macos, package_nuget]
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    uses: ./.github/workflows/webgpu_plugin_packaging_test_reference.yml
+    with:
+      packaging_run_id: ${{ github.run_id }}

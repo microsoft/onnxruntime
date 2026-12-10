@@ -16,6 +16,13 @@ on:
         description: ID of the WebGPU Plugin EP Packaging Reference run to test.
         required: true
         type: string
+  # TEMPORARY: lets webgpu_plugin_packaging_reference.yml run the tests in pull requests. Remove before merging.
+  workflow_call:
+    inputs:
+      packaging_run_id:
+        description: ID of the WebGPU Plugin EP Packaging Reference run to test.
+        required: true
+        type: string
 
 permissions:
   contents: read
