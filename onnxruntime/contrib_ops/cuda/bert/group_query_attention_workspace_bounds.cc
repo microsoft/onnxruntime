@@ -7,6 +7,8 @@
 #include <array>
 #include <limits>
 
+#include "contrib_ops/cuda/bert/group_query_attention_split_decode.h"
+
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
@@ -96,6 +98,32 @@ GQAWorkspaceProblem MakeProblem(const GQAWorkspaceBounds& bounds,
   problem.use_qk_norm = bounds.use_qk_norm;
   problem.has_query_seqlens = bounds.has_query_seqlens;
   return problem;
+}
+
+// Upper bound of the scratch group_query_attention.cc requests for the split decode kernel.
+GQAWorkspaceStatus SplitDecodeEnvelope(const GQAWorkspaceProblem& problem, size_t& bytes) noexcept {
+  // GqaSplitDecodeMaxSplits never selects more than this on any GPU.
+  constexpr size_t min_keys = kGqaSplitDecodeMinKeysPerSplit;
+  size_t numerator = 0;
+  auto status = Add(static_cast<size_t>(problem.present_kv_cache_capacity), min_keys - 1, numerator);
+  if (!status.IsOK()) return status;
+  const size_t max_splits =
+      std::max<size_t>(1, std::min<size_t>(kGqaSplitDecodeMaxSplits, numerator / min_keys));
+
+  size_t pairs = 0;
+  status = Mul(static_cast<size_t>(problem.batch_size), static_cast<size_t>(problem.kv_num_heads), pairs);
+  if (!status.IsOK()) return status;
+  size_t partials = 0;
+  status = Mul4(pairs, max_splits, size_t{kGqaSplitDecodeGroup} * kGqaSplitDecodeRecordFloats, sizeof(float),
+                partials);
+  if (!status.IsOK()) return status;
+  size_t counters = 0;
+  status = Mul(pairs, sizeof(unsigned int), counters);
+  if (!status.IsOK()) return status;
+  bytes = 0;
+  status = Append(partials, bytes);
+  if (!status.IsOK()) return status;
+  return Append(counters, bytes);
 }
 
 int64_t LargestMultipleOfEight(int64_t bound, int64_t limit) noexcept {
@@ -339,6 +367,11 @@ GQAWorkspaceAggregate GetGQAWorkspaceAggregateForPermittedPhase(
     if (!prep.status.IsOK()) return std::pair<GQAWorkspaceStatus, size_t>{prep.status, 0};
     size_t backend = 0;
     status = FlashBackendEnvelope(problem, bounds, effective_kv_length, fast, backend);
+    if (status.IsOK() && bounds.split_decode_reachable && !fast && phase == GQAExecutionPhase::Decode) {
+      size_t split_decode = 0;
+      status = SplitDecodeEnvelope(problem, split_decode);
+      backend = std::max(backend, split_decode);
+    }
     size_t total = 0;
     if (status.IsOK()) status = Compose(prep.recipe.total_preparation_bytes, backend, total);
     return std::pair<GQAWorkspaceStatus, size_t>{status, total};

@@ -199,6 +199,10 @@ struct GQAWorkspaceBounds {
   GQAXqaHeadSinkStorage xqa_head_sink_storage = GQAXqaHeadSinkStorage::None;
   bool head_sink_may_be_prepacked = false;
   int64_t local_window_size = -1;
+  // The split decode kernel may run in place of the Flash kernels for a decode step. It then
+  // allocates its own scratch instead of the Flash backend buffers, so the Flash decode route is
+  // sized for the larger of the two.
+  bool split_decode_reachable = false;
 };
 
 constexpr bool IsGQAPhaseAdmitted(

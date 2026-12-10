@@ -298,6 +298,7 @@ Status GroupQueryAttention<T, U>::DeclareWorkspaceRequirements(
   config.cache_is_fp8 = std::is_same_v<U, Float8E4M3FN>;
   config.enable_xqa = enable_xqa_;
   config.disable_flash_decode = disable_flash_decode_;
+  config.enable_split_decode = enable_split_decode_;
   config.head_sink_is_prepacked = xqa_head_sink_count_ == num_heads_;
   config.dispatch_policy = dispatch_policy_;
 
