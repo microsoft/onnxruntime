@@ -3121,28 +3121,23 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, ScaleBiasType, Ena
             align256(static_cast<size_t>(expanded_num_rows) * sc2_mult * sizeof(float));
         const size_t avail_ws1 = static_cast<size_t>(expanded_num_rows) * hidden_size * sizeof(T);
         if (needed_ws1 <= avail_ws1 && needed_fc2_prefix <= tiles_off) {
-          auto launch_w4a8 = [&]<bool kFc1Pg, bool kFc2Pg>() {
-            fpA_intB_gemv::moe_w4a8::LaunchW4A8PrefillPipeline<kFc1Pg, kFc2Pg>(
-                reinterpret_cast<const __nv_bfloat16*>(input_activations),
-                permuted_row_to_unpermuted_row_, expert_first_token_offset_,
-                reinterpret_cast<const uint8_t*>(fc1_expert_weights),
-                reinterpret_cast<const __nv_bfloat16*>(quant_params.groupwise.fc1.weight_scales),
-                reinterpret_cast<const __nv_bfloat16*>(fc1_expert_biases),
-                reinterpret_cast<const uint8_t*>(fc2_expert_weights),
-                reinterpret_cast<const __nv_bfloat16*>(quant_params.groupwise.fc2.weight_scales),
-                permuted_data_, fc1_result_, glu_inter_result_,
-                reinterpret_cast<__nv_bfloat16*>(fc2_result_),
-                num_rows, expanded_num_rows, static_cast<int>(hidden_size), static_cast<int>(inter_size),
-                num_experts_per_node, activation_params.alpha, activation_params.beta, activation_params.limit,
-                activation_params.swiglu_limit_after_activation, activation_params.is_situ, stream);
-          };
-          if (fc1_pg) {
-            launch_w4a8.template operator()<true, true>();
-          } else if (fc2_pg) {
-            launch_w4a8.template operator()<false, true>();
-          } else {
-            launch_w4a8.template operator()<false, false>();
-          }
+          // Pick the instantiation through a function pointer: GCC rejects a templated lambda in a member of a class
+          // template that has a default template argument.
+          const auto launch_w4a8 = fc1_pg   ? &fpA_intB_gemv::moe_w4a8::LaunchW4A8PrefillPipeline<true, true>
+                                   : fc2_pg ? &fpA_intB_gemv::moe_w4a8::LaunchW4A8PrefillPipeline<false, true>
+                                            : &fpA_intB_gemv::moe_w4a8::LaunchW4A8PrefillPipeline<false, false>;
+          launch_w4a8(reinterpret_cast<const __nv_bfloat16*>(input_activations),
+                      permuted_row_to_unpermuted_row_, expert_first_token_offset_,
+                      reinterpret_cast<const uint8_t*>(fc1_expert_weights),
+                      reinterpret_cast<const __nv_bfloat16*>(quant_params.groupwise.fc1.weight_scales),
+                      reinterpret_cast<const __nv_bfloat16*>(fc1_expert_biases),
+                      reinterpret_cast<const uint8_t*>(fc2_expert_weights),
+                      reinterpret_cast<const __nv_bfloat16*>(quant_params.groupwise.fc2.weight_scales),
+                      permuted_data_, fc1_result_, glu_inter_result_,
+                      reinterpret_cast<__nv_bfloat16*>(fc2_result_),
+                      num_rows, expanded_num_rows, static_cast<int>(hidden_size), static_cast<int>(inter_size),
+                      num_experts_per_node, activation_params.alpha, activation_params.beta, activation_params.limit,
+                      activation_params.swiglu_limit_after_activation, activation_params.is_situ, stream);
           sync_check_cuda_error(stream);
           finalizeMoeRoutingKernelLauncher<OutputType, T, ScaleBiasType>(
               static_cast<const T*>(fc2_result_), final_output, fc2_expert_biases,

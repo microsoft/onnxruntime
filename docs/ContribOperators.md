@@ -1940,7 +1940,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Add a zero-valued sink logit when no explicit head_sink is supplied.</dd>
 </dl>
 
-#### Inputs (11 - 20)
+#### Inputs (11 - 21)
 
 <dl>
 <dt><tt>query</tt> : TQuery</dt>
@@ -1965,15 +1965,15 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Total logical main sequence length minus one for each batch entry.</dd>
 <dt><tt>total_sequence_length</tt> : M</dt>
 <dd>Maximum total main sequence length, as a scalar or one-element tensor.</dd>
-<dt><tt>cos_cache</tt> (optional) : T</dt>
+<dt><tt>cos_cache</tt> (optional) : TRotary</dt>
 <dd>Rotary cosine cache [max_sequence_length, rotary_dim / 2].</dd>
-<dt><tt>sin_cache</tt> (optional) : T</dt>
+<dt><tt>sin_cache</tt> (optional) : TRotary</dt>
 <dd>Rotary sine cache [max_sequence_length, rotary_dim / 2].</dd>
 <dt><tt>position_ids</tt> (optional) : tensor(int64)</dt>
 <dd>Optional rotary positions [batch, sequence].</dd>
-<dt><tt>q_norm_weight</tt> (optional) : T</dt>
+<dt><tt>q_norm_weight</tt> (optional) : TNorm</dt>
 <dd>Optional Q RMSNorm weight [head_size].</dd>
-<dt><tt>k_norm_weight</tt> (optional) : T</dt>
+<dt><tt>k_norm_weight</tt> (optional) : TNorm</dt>
 <dd>Optional K RMSNorm weight [head_size].</dd>
 <dt><tt>head_sink</tt> (optional) : T</dt>
 <dd>Optional sink logit [num_heads]. Participates in the shared softmax denominator in both attention modes.</dd>
@@ -1983,6 +1983,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Positive finite per-channel INT8 key-cache scales [kv_num_heads * head_size].</dd>
 <dt><tt>value_scale</tt> (optional) : S</dt>
 <dd>Positive finite per-channel INT8 value-cache scales [kv_num_heads * head_size].</dd>
+<dt><tt>output_gate</tt> (optional) : T</dt>
+<dd>Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. CUDA only.</dd>
 </dl>
 
 #### Outputs (1 - 4)
@@ -2002,7 +2004,11 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 <dl>
 <dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
-<dd>Constrain auxiliary, rotary, normalization, sink, and output tensors to one element type.</dd>
+<dd>Constrain auxiliary, sink, output gate, and output tensors to one element type.</dd>
+<dt><tt>TRotary</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Rotary cache type must match T or be float32.</dd>
+<dt><tt>TNorm</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Q/K RMSNorm weight type must match T or be float32.</dd>
 <dt><tt>TQuery</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Query and key type must match T or TCache.</dd>
 <dt><tt>TValue</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
