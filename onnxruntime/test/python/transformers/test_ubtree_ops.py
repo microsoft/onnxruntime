@@ -116,7 +116,12 @@ def _make_cpu_session(ort, model_proto: onnx.ModelProto):
     return ort.InferenceSession(model_proto.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
 
 
-def _make_cuda_session(ort, model_proto: onnx.ModelProto, config_entries: dict[str, str] | None = None):
+def _make_cuda_session(
+    ort,
+    model_proto: onnx.ModelProto,
+    config_entries: dict[str, str] | None = None,
+    provider_options: dict[str, str] | None = None,
+):
     so = ort.SessionOptions()
     so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     if config_entries:
@@ -124,12 +129,11 @@ def _make_cuda_session(ort, model_proto: onnx.ModelProto, config_entries: dict[s
             so.add_session_config_entry(k, v)
     ep_devs = [d for d in ort.get_ep_devices() if d.ep_name == "CUDAExecutionProvider"]
     if ep_devs:
-        so.add_provider_for_devices([ep_devs[0]], {})
+        so.add_provider_for_devices([ep_devs[0]], provider_options or {})
         return ort.InferenceSession(model_proto.SerializeToString(), sess_options=so)
     if "CUDAExecutionProvider" in ort.get_available_providers():
-        return ort.InferenceSession(
-            model_proto.SerializeToString(), sess_options=so, providers=["CUDAExecutionProvider"]
-        )
+        providers = [("CUDAExecutionProvider", provider_options)] if provider_options else ["CUDAExecutionProvider"]
+        return ort.InferenceSession(model_proto.SerializeToString(), sess_options=so, providers=providers)
     return None
 
 
@@ -175,6 +179,45 @@ def _ancestors(parents: list[int], u: int) -> list[int]:
         cur = nxt if nxt < cur else -1
     chain.reverse()
     return chain
+
+
+class _CudaGraphBinding:
+    """Binds every input and output of a CUDA graph session to a fixed device buffer, updated in place per run."""
+
+    def __init__(self, ort, sess, feeds: dict, outputs: dict):
+        self.sess = sess
+        self.io = sess.io_binding()
+        self.inputs = {}
+        for name, value in feeds.items():
+            self.inputs[name] = ort.OrtValue.ortvalue_from_numpy(np.ascontiguousarray(value), "cuda", 0)
+            self.io.bind_ortvalue_input(name, self.inputs[name])
+        self.outputs = {}
+        for name, (shape, dtype) in outputs.items():
+            self.outputs[name] = ort.OrtValue.ortvalue_from_numpy(np.zeros(shape, dtype=dtype), "cuda", 0)
+            self.io.bind_ortvalue_output(name, self.outputs[name])
+
+    def run(self, inputs: dict, prefill_outputs: dict | None = None) -> dict:
+        for name, value in inputs.items():
+            self.inputs[name].update_inplace(np.ascontiguousarray(value))
+        for name, value in (prefill_outputs or {}).items():
+            self.outputs[name].update_inplace(np.ascontiguousarray(value))
+        self.io.synchronize_inputs()
+        self.sess.run_with_iobinding(self.io)
+        self.io.synchronize_outputs()
+        return {name: value.numpy() for name, value in self.outputs.items()}
+
+
+def _captured_state_update(su_row: np.ndarray, count: int, cap: int, hv: int, hk: int, dk: int, dv: int):
+    """The first `count` captured transitions (decay, key, delta) of one GatedDeltaNet state_update row."""
+    key_off = cap * hv
+    del_off = key_off + cap * hk * dk
+    return np.concatenate(
+        [
+            su_row[: count * hv],
+            su_row[key_off : key_off + count * hk * dk],
+            su_row[del_off : del_off + count * hv * dv],
+        ]
+    )
 
 
 _SHORT_GEMM_ROWS = (9, 16, 24, 32)
@@ -651,6 +694,8 @@ class TestUBTreeCudaOps(unittest.TestCase):
             for cu_arr, par_list in (
                 (np.array([0, 0, 12], dtype=np.int32), tree12),
                 (np.array([0, 12, 52], dtype=np.int32), tree12 + [-2] * 40),
+                # total_tokens > 32 * batch: the tree row must still use the tree-aware kernel.
+                (np.array([0, 12, 72], dtype=np.int32), tree12 + [-2] * 60),
             ):
                 tot = int(cu_arr[-1])
                 feeds_rag = {
@@ -770,6 +815,19 @@ class TestUBTreeCudaOps(unittest.TestCase):
         )
         self.assertEqual(xqa_kernel, "XQA")
         np.testing.assert_allclose(xqa_outs[0], ref_out, rtol=3e-3, atol=3e-3)
+
+        # 3. XQA enabled without the native-KV opt-in: tree verification alone selects XQA for an FP16 cache.
+        tree_xqa_outs, tree_xqa_kernel = _run_paged_attention_capture_backend(
+            self.ort,
+            m,
+            {**feeds, "kc": k_cache.copy(), "vc": v_cache.copy()},
+            {
+                "ep.cuda.paged_attention_enable_xqa": "1",
+                "ep.cuda.paged_attention_enable_xqa_native_kv": "0",
+            },
+        )
+        self.assertEqual(tree_xqa_kernel, "XQA")
+        np.testing.assert_allclose(tree_xqa_outs[0], ref_out, rtol=3e-3, atol=3e-3)
 
     def test_varlen_causal_conv_wide_tree_zero_capacity(self):
         # W=28 (> pad + kConvBodyTokensPerTile = 19) with state_update_capacity=0 must stay on the tree path.
@@ -1873,6 +1931,247 @@ class TestUBTreeCudaOps(unittest.TestCase):
         io.bind_ortvalue_output("vc_out", vc_dev)
         with self.assertRaisesRegex(Exception, "relative-position attention does not support 'tree_parent_ids'"):
             sess.run_with_iobinding(io)
+
+    def test_gated_delta_net_cuda_graph_replay_validates_tree_parent_ids(self):
+        # Speculative decoding replays one captured graph with a new draft tree on every step, so a replay cannot rely
+        # on the host check of eager runs. On replay a malformed sequence returns NaN and leaves its state as an eager
+        # rejection would (initial_state with no pending transition folded, nothing captured), while the other
+        # sequence and the next valid replay match the reference.
+        B, W, cap = 2, 6, 8
+        T = B * W
+        tree_a = [-1, 0, 1, 0, 3, 1]
+        tree_b = [-1, 0, 0, 2, 2, 4]
+        bad = [-1, 0, 5, 1, -1, 4]  # forward parent at t=2
+        capture = [3, 3]
+        sentinel = 7.0
+        # head_size 64 runs the warp tree kernel and 128 the staged tree kernel.
+        for hq, hk, hv, dk, dv in ((2, 2, 4, 64, 64), (2, 2, 4, 128, 128)):
+            with self.subTest(dk=dk):
+                su_width = cap * (hv + hk * dk + hv * dv)
+                key_off = cap * hv
+                del_off = key_off + cap * hk * dk
+                node = helper.make_node(
+                    "GatedDeltaNet",
+                    [
+                        "q",
+                        "k",
+                        "v",
+                        "cu",
+                        "decay",
+                        "beta",
+                        "s0",
+                        "a_log",
+                        "dt_bias",
+                        "cap_cnt",
+                        "",
+                        "pending",
+                        "pending_cnt",
+                        "parents",
+                    ],
+                    ["out", "s_final", "su"],
+                    domain="com.microsoft",
+                    gate_activation="softplus",
+                    beta_activation="sigmoid",
+                    update_rule="gated_delta",
+                    qk_l2_norm=1,
+                    scale=1.0 / math.sqrt(dk),
+                    state_update_capacity=cap,
+                )
+                g = helper.make_graph(
+                    [node],
+                    "gdn_tree_graph_replay",
+                    [
+                        helper.make_tensor_value_info("q", TensorProto.FLOAT16, [T, hq, dk]),
+                        helper.make_tensor_value_info("k", TensorProto.FLOAT16, [T, hk, dk]),
+                        helper.make_tensor_value_info("v", TensorProto.FLOAT16, [T, hv, dv]),
+                        helper.make_tensor_value_info("cu", TensorProto.INT32, [B + 1]),
+                        helper.make_tensor_value_info("decay", TensorProto.FLOAT16, [T, hv]),
+                        helper.make_tensor_value_info("beta", TensorProto.FLOAT16, [T, hv]),
+                        helper.make_tensor_value_info("s0", TensorProto.FLOAT, [B, hv, dv, dk]),
+                        helper.make_tensor_value_info("a_log", TensorProto.FLOAT, [hv]),
+                        helper.make_tensor_value_info("dt_bias", TensorProto.FLOAT, [hv]),
+                        helper.make_tensor_value_info("cap_cnt", TensorProto.INT32, [B]),
+                        helper.make_tensor_value_info("pending", TensorProto.FLOAT, [B, su_width]),
+                        helper.make_tensor_value_info("pending_cnt", TensorProto.INT32, [B]),
+                        helper.make_tensor_value_info("parents", TensorProto.INT32, [T]),
+                    ],
+                    [
+                        helper.make_tensor_value_info("out", TensorProto.FLOAT16, [T, hv, dv]),
+                        helper.make_tensor_value_info("s_final", TensorProto.FLOAT, [B, hv, dv, dk]),
+                        helper.make_tensor_value_info("su", TensorProto.FLOAT, [B, su_width]),
+                    ],
+                )
+                m = helper.make_model(
+                    g, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+                )
+                graph_sess = _make_cuda_session(self.ort, m, provider_options={"enable_cuda_graph": "1"})
+                if graph_sess is None:
+                    self.skipTest("CUDAExecutionProvider session unavailable")
+                cpu_sess = _make_cpu_session(self.ort, m)
+
+                rng = np.random.default_rng(29)
+                pending = np.zeros((B, su_width), dtype=np.float32)
+                pending[:, : 2 * hv] = rng.uniform(0.7, 0.95, (B, 2 * hv))
+                pending[:, key_off : key_off + 2 * hk * dk] = rng.standard_normal((B, 2 * hk * dk)) * 0.1
+                pending[:, del_off : del_off + 2 * hv * dv] = rng.standard_normal((B, 2 * hv * dv)) * 0.1
+                feeds = {
+                    "q": rng.standard_normal((T, hq, dk)).astype(np.float16),
+                    "k": rng.standard_normal((T, hk, dk)).astype(np.float16),
+                    "v": rng.standard_normal((T, hv, dv)).astype(np.float16),
+                    "cu": np.array([0, W, T], dtype=np.int32),
+                    "decay": rng.standard_normal((T, hv)).astype(np.float16),
+                    "beta": rng.standard_normal((T, hv)).astype(np.float16),
+                    "s0": (rng.standard_normal((B, hv, dv, dk)) * 0.1).astype(np.float32),
+                    "a_log": np.zeros((hv,), dtype=np.float32),
+                    "dt_bias": np.zeros((hv,), dtype=np.float32),
+                    "cap_cnt": np.array(capture, dtype=np.int32),
+                    "pending": pending,
+                    "pending_cnt": np.array([2, 2], dtype=np.int32),
+                    "parents": np.array(tree_a + tree_b, dtype=np.int32),
+                }
+                for ep, sess in (("CPU", cpu_sess), ("CUDA", _make_cuda_session(self.ort, m))):
+                    with self.assertRaisesRegex(Exception, "topological order", msg=ep):
+                        sess.run(None, {**feeds, "parents": np.array(bad + tree_b, dtype=np.int32)})
+
+                binding = _CudaGraphBinding(
+                    self.ort,
+                    graph_sess,
+                    feeds,
+                    {
+                        "out": ((T, hv, dv), np.float16),
+                        "s_final": ((B, hv, dv, dk), np.float32),
+                        "su": ((B, su_width), np.float32),
+                    },
+                )
+                # The leading valid runs cover the eager warm-up runs and the capture; the rest are replays.
+                replays = [tree_a + tree_b] * 4 + [bad + tree_b, tree_b + tree_a]
+                for run_index, parents in enumerate(replays):
+                    msg = f"dk={dk} run={run_index}"
+                    malformed = parents[:W] == bad
+                    got = binding.run(
+                        {"parents": np.array(parents, dtype=np.int32)},
+                        {"su": np.full((B, su_width), sentinel, dtype=np.float32)},
+                    )
+                    # Sequences are independent, so the reference swaps the malformed sequence for a valid tree.
+                    ref_parents = tree_a + parents[W:] if malformed else parents
+                    ref_out, ref_state, ref_su = cpu_sess.run(
+                        None, {**feeds, "parents": np.array(ref_parents, dtype=np.int32)}
+                    )
+                    if malformed:
+                        self.assertTrue(np.isnan(got["out"][:W]).all(), msg)
+                        np.testing.assert_array_equal(got["s_final"][0], feeds["s0"][0], err_msg=msg)
+                        np.testing.assert_array_equal(
+                            got["su"][0], np.full(su_width, sentinel, np.float32), err_msg=msg
+                        )
+                    for b in range(1 if malformed else 0, B):
+                        rows = slice(b * W, (b + 1) * W)
+                        np.testing.assert_allclose(got["out"][rows], ref_out[rows], rtol=2e-3, atol=2e-3, err_msg=msg)
+                        np.testing.assert_allclose(got["s_final"][b], ref_state[b], rtol=1e-3, atol=1e-3, err_msg=msg)
+                        np.testing.assert_allclose(
+                            _captured_state_update(got["su"][b], capture[b], cap, hv, hk, dk, dv),
+                            _captured_state_update(ref_su[b], capture[b], cap, hv, hk, dk, dv),
+                            rtol=1e-3,
+                            atol=1e-3,
+                            err_msg=msg,
+                        )
+
+    def test_varlen_causal_conv_cuda_graph_replay_validates_tree_parent_ids(self):
+        # See test_gated_delta_net_cuda_graph_replay_validates_tree_parent_ids. A malformed sequence returns NaN, keeps
+        # final_state equal to its initial_state (no pending update shifted in) and captures nothing.
+        C, K = 64, 4
+        sentinel = 7.0
+        # Six tokens with capture and pending updates run the general kernel; one token per sequence without them runs
+        # the decode kernel.
+        cases = (
+            (6, 8, [-1, 0, 1, 0, 3, 1], [-1, 0, 0, 2, 2, 4], [-1, 0, 5, 1, -1, 4]),
+            (1, 0, [-1], [-2], [0]),
+        )
+        for W, cap, tree_a, tree_b, bad in cases:
+            with self.subTest(W=W):
+                B = 2
+                T = B * W
+                inputs = ["x", "w", "cu", "b", "init", "cap_cnt" if cap else "", "", "", "", "", ""]
+                inputs += ["pending", "pending_cnt"] if cap else ["", ""]
+                inputs.append("parents")
+                node = helper.make_node(
+                    "VarlenCausalConvWithState",
+                    inputs,
+                    ["y", "final_state"] + (["su"] if cap else []),
+                    domain="com.microsoft",
+                    activation="silu",
+                    state_update_capacity=cap,
+                )
+                graph_inputs = [
+                    helper.make_tensor_value_info("x", TensorProto.FLOAT16, [T, C]),
+                    helper.make_tensor_value_info("w", TensorProto.FLOAT16, [C, 1, K]),
+                    helper.make_tensor_value_info("cu", TensorProto.INT32, [B + 1]),
+                    helper.make_tensor_value_info("b", TensorProto.FLOAT16, [C]),
+                    helper.make_tensor_value_info("init", TensorProto.FLOAT16, [B, C, K - 1]),
+                ]
+                graph_outputs = [
+                    helper.make_tensor_value_info("y", TensorProto.FLOAT16, [T, C]),
+                    helper.make_tensor_value_info("final_state", TensorProto.FLOAT16, [B, C, K - 1]),
+                ]
+                rng = np.random.default_rng(31)
+                feeds = {
+                    "x": rng.standard_normal((T, C)).astype(np.float16),
+                    "w": (rng.standard_normal((C, 1, K)) * 0.25).astype(np.float16),
+                    "cu": np.array([0, W, T], dtype=np.int32),
+                    "b": (rng.standard_normal((C,)) * 0.1).astype(np.float16),
+                    "init": rng.standard_normal((B, C, K - 1)).astype(np.float16),
+                }
+                output_shapes = {"y": ((T, C), np.float16), "final_state": ((B, C, K - 1), np.float16)}
+                if cap:
+                    graph_inputs += [
+                        helper.make_tensor_value_info("cap_cnt", TensorProto.INT32, [B]),
+                        helper.make_tensor_value_info("pending", TensorProto.FLOAT16, [B, cap, C]),
+                        helper.make_tensor_value_info("pending_cnt", TensorProto.INT32, [B]),
+                    ]
+                    graph_outputs.append(helper.make_tensor_value_info("su", TensorProto.FLOAT16, [B, cap, C]))
+                    feeds["cap_cnt"] = np.array([3, 3], dtype=np.int32)
+                    feeds["pending"] = rng.standard_normal((B, cap, C)).astype(np.float16)
+                    feeds["pending_cnt"] = np.array([2, 2], dtype=np.int32)
+                    output_shapes["su"] = ((B, cap, C), np.float16)
+                graph_inputs.append(helper.make_tensor_value_info("parents", TensorProto.INT32, [T]))
+                feeds["parents"] = np.array(tree_a + tree_b, dtype=np.int32)
+                g = helper.make_graph([node], "conv_tree_graph_replay", graph_inputs, graph_outputs)
+                m = helper.make_model(
+                    g, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+                )
+                graph_sess = _make_cuda_session(self.ort, m, provider_options={"enable_cuda_graph": "1"})
+                if graph_sess is None:
+                    self.skipTest("CUDAExecutionProvider session unavailable")
+                cpu_sess = _make_cpu_session(self.ort, m)
+                for ep, sess in (("CPU", cpu_sess), ("CUDA", _make_cuda_session(self.ort, m))):
+                    with self.assertRaisesRegex(Exception, "topological order", msg=ep):
+                        sess.run(None, {**feeds, "parents": np.array(bad + tree_b, dtype=np.int32)})
+
+                binding = _CudaGraphBinding(self.ort, graph_sess, feeds, output_shapes)
+                prefill = {"su": np.full((B, cap, C), sentinel, dtype=np.float16)} if cap else None
+                # The leading valid runs cover the eager warm-up runs and the capture; the rest are replays.
+                replays = [tree_a + tree_b] * 4 + [bad + tree_b, tree_b + tree_a]
+                for run_index, parents in enumerate(replays):
+                    msg = f"W={W} run={run_index}"
+                    malformed = parents[:W] == bad
+                    got = binding.run({"parents": np.array(parents, dtype=np.int32)}, prefill)
+                    ref_parents = tree_a + parents[W:] if malformed else parents
+                    ref = cpu_sess.run(None, {**feeds, "parents": np.array(ref_parents, dtype=np.int32)})
+                    ref_y, ref_state = ref[0], ref[1]
+                    if malformed:
+                        self.assertTrue(np.isnan(got["y"][:W]).all(), msg)
+                        np.testing.assert_array_equal(got["final_state"][0], feeds["init"][0], err_msg=msg)
+                        if cap:
+                            # The operator clears state_update before the kernel writes the captured prefix.
+                            np.testing.assert_array_equal(got["su"][0], np.zeros((cap, C), np.float16), err_msg=msg)
+                    for b in range(1 if malformed else 0, B):
+                        rows = slice(b * W, (b + 1) * W)
+                        np.testing.assert_allclose(got["y"][rows], ref_y[rows], rtol=2e-3, atol=2e-3, err_msg=msg)
+                        np.testing.assert_allclose(
+                            got["final_state"][b], ref_state[b], rtol=2e-3, atol=2e-3, err_msg=msg
+                        )
+                        if cap:
+                            count = int(feeds["cap_cnt"][b])
+                            np.testing.assert_array_equal(got["su"][b, :count], ref[2][b, :count], err_msg=msg)
 
 
 if __name__ == "__main__":

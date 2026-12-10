@@ -294,6 +294,25 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
   test.ConfigEp(std::move(execution_provider)).RunWithConfig();
 }
 
+// Mirrors tree_verify::ValidateTreeParentIdsHost for one sequence. An eager run rejects such a sequence; CUDA graph
+// replay instead writes NaN to its output rows and leaves its KV cache unchanged.
+bool IsMalformedTreeRow(const std::vector<int32_t>& tree_parent_ids, int start, int seq_len) {
+  if (seq_len <= 0) {
+    return false;
+  }
+  const bool linear = tree_parent_ids[start] == -2;
+  if (!linear && seq_len > 32) {
+    return true;
+  }
+  for (int t = 0; t < seq_len; ++t) {
+    const int32_t parent = tree_parent_ids[start + t];
+    if (linear ? parent != -2 : (parent < -1 || parent >= t)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                       const char* provider_type,
                       bool alias_cache_outputs,
@@ -850,6 +869,17 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(
           cpu_tree_parent_ids, *tree_parent_ids_value.GetMutable<Tensor>()));
     }
+    // Only a replayed CUDA graph runs a malformed tree; an eager run fails with expected_error above.
+    std::vector<char> malformed_tree_row(batch_size, 0);
+    bool any_malformed_tree_row = false;
+    if (has_tree) {
+      for (int b = 0; b < batch_size; ++b) {
+        malformed_tree_row[b] = IsMalformedTreeRow(
+            tree_parent_ids_data, cumulative_sequence_length_data[b],
+            cumulative_sequence_length_data[b + 1] - cumulative_sequence_length_data[b]);
+        any_malformed_tree_row = any_malformed_tree_row || malformed_tree_row[b] != 0;
+      }
+    }
 
     const Status run_status = session.Run(run_options, *io_binding);
     if (!c.expected_error.empty()) {
@@ -914,6 +944,9 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       c.captured_output->assign(output_span.begin(), output_span.end());
     }
     for (int b = 0; b < batch_size; ++b) {
+      if (malformed_tree_row[b]) {
+        continue;
+      }
       for (int token = cumulative_sequence_length_data[b];
            token < cumulative_sequence_length_data[b + 1]; ++token) {
         const int local_token = token - cumulative_sequence_length_data[b];
@@ -937,10 +970,43 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       }
     }
 
+    if (any_malformed_tree_row) {
+      // A malformed tree must not store its K/V, so the device cache still equals the reference cache.
+      ASSERT_FALSE(c.bf16_query);
+      ASSERT_FALSE(quantized_cache);
+      const TensorShape cache_shape({num_blocks, block_size, kv_num_heads, head_size});
+      Tensor cpu_key_cache(DataTypeImpl::GetType<MLFloat16>(), cache_shape, cpu_alloc);
+      Tensor cpu_value_cache(DataTypeImpl::GetType<MLFloat16>(), cache_shape, cpu_alloc);
+      ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(
+          key_cache_value.Get<Tensor>(), cpu_key_cache));
+      ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(
+          value_cache_value.Get<Tensor>(), cpu_value_cache));
+      const auto actual_key_cache = cpu_key_cache.DataAsSpan<MLFloat16>();
+      const auto actual_value_cache = cpu_value_cache.DataAsSpan<MLFloat16>();
+      ASSERT_EQ(actual_key_cache.size(), key_cache_data.size());
+      ASSERT_EQ(actual_value_cache.size(), value_cache_data.size());
+      size_t changed_elements = 0;
+      for (size_t i = 0; i < key_cache_data.size(); ++i) {
+        if (actual_key_cache[i].val != key_cache_data[i].val) ++changed_elements;
+        if (actual_value_cache[i].val != value_cache_data[i].val) ++changed_elements;
+      }
+      EXPECT_EQ(changed_elements, 0u) << "run=" << run_index;
+    }
+
     for (int b = 0; b < batch_size; ++b) {
       const int gqa_factor = num_heads / kv_num_heads;
       const int seq_start = cumulative_sequence_length_data[b];
       const int seq_len = cumulative_sequence_length_data[b + 1] - seq_start;
+      if (malformed_tree_row[b]) {
+        const int64_t first = static_cast<int64_t>(seq_start) * hidden_size;
+        const int64_t last = static_cast<int64_t>(seq_start + seq_len) * hidden_size;
+        for (int64_t i = first; i < last; ++i) {
+          const float actual_output = c.bf16_query ? cpu_output.Data<BFloat16>()[i].ToFloat()
+                                                   : cpu_output.Data<MLFloat16>()[i].ToFloat();
+          EXPECT_TRUE(std::isnan(actual_output)) << "run=" << run_index << ", batch=" << b << ", element=" << i;
+        }
+        continue;
+      }
       const bool is_tree_row = has_tree && seq_len > 0 && tree_parent_ids_data[seq_start] != -2;
       for (int token = cumulative_sequence_length_data[b];
            token < cumulative_sequence_length_data[b + 1]; ++token) {
@@ -2269,8 +2335,8 @@ TEST(PagedAttention, CudaGraphWithoutAttentionMetadata) {
 }
 
 // A decoder step captured once is replayed with a new draft tree on every step, so replays must follow the
-// tree_parent_ids of each run. Replays skip the host-side validation of eager runs; the kernels then treat a
-// parent outside [0, t) as a root (-1) rather than reading outside the sequence.
+// tree_parent_ids of each run. Replays skip the host-side validation of eager runs, so the kernels validate each
+// sequence on device: a malformed tree yields NaN output rows and stores no K/V, and the next valid replay is exact.
 TEST(PagedAttention, CudaGraphReplayFollowsTreeParentIdsOfEachRun) {
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";
@@ -2290,8 +2356,9 @@ TEST(PagedAttention, CudaGraphReplayFollowsTreeParentIdsOfEachRun) {
   c.irregular_layout = true;
   c.discriminating_attention = true;
   c.enable_cuda_graph = true;
-  c.replay_past_seqlens = {{40}, {40}, {40}, {40}, {40}};
-  c.attention_metadata = {12, 52, 40};
+  // The malformed run appends at a different offset, so any K/V it stored would change the cache.
+  c.replay_past_seqlens = {{40}, {40}, {40}, {44}, {40}};
+  c.attention_metadata = {12, 56, 40};
   c.replay_tree_parent_ids = {
       {-1, 0, 0, 2, 3, 4, 1, 6, 7, 2, 9, 10},
       {-1, 0, 1, 2, 0, 4, 5, 1, 7, 8, 4, 10},

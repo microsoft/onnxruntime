@@ -939,6 +939,16 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
         parameters.batch_size,
         cuda_stream));
   }
+  // The host check above rejects a malformed tree in eager runs, but a replayed CUDA graph skips it and replays
+  // every speculative step with a new draft tree. Classify each sequence on device so that a malformed one stores
+  // no K/V and returns NaN output rows instead of corrupting the cache.
+  IAllocatorUniquePtr<int> tree_row_invalid;
+  if (tree_parent_ids != nullptr) {
+    tree_row_invalid = GetScratchBuffer<int>(parameters.batch_size, GetComputeStream(context));
+    ORT_RETURN_IF_ERROR(LaunchClassifyTreeRows(
+        tree_parent_ids->Data<int32_t>(), active_cumulative_seqlens_q, tree_row_invalid.get(),
+        parameters.batch_size, parameters.token_count, cuda_stream));
+  }
   int total_kv_tokens = 0;
   int max_query_len = 0;
   int max_kv_len = 0;
@@ -1629,6 +1639,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
     data.xqa_spec_dec_mask = reinterpret_cast<uint32_t*>(xqa_spec_dec_mask_buffer.get());
   }
   data.tree_parent_ids = tree_parent_ids == nullptr ? nullptr : tree_parent_ids->Data<int32_t>();
+  data.tree_row_invalid = tree_row_invalid.get();
   if (use_memory_efficient_attention && fmha_buffer != nullptr) {
     data.fmha_buffer = reinterpret_cast<CudaT*>(fmha_buffer.get());
   }
@@ -1651,6 +1662,11 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
         &unused_q, nullptr, nullptr, nullptr, nullptr)));
     if (output->SizeInBytes() > 0) {
       CUDA_RETURN_IF_ERROR(cudaMemsetAsync(output->MutableDataRaw(), 0, output->SizeInBytes(), cuda_stream));
+      if (data.tree_row_invalid != nullptr) {
+        ORT_RETURN_IF_ERROR(LaunchMaskInvalidTreeRowOutputs<CudaT>(
+            data.output, data.tree_row_invalid, data.cumulative_seqlens_q,
+            parameters.batch_size, parameters.v_hidden_size, cuda_stream));
+      }
     }
     return Status::OK();
   }

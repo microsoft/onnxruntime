@@ -827,7 +827,11 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   (`local_window_size > 0` falls back to portable paged decode), and whenever `max_query_len > 32`.
 >   For each non-empty sequence, local index 0 equal to `-2` selects standard linear masking (all
 >   entries in that sequence must be `-2`); otherwise every local index `t` must satisfy
->   `-1 <= tree_parent_ids[t] < t` (strict topological order) and is validated before writing the KV cache.
+>   `-1 <= tree_parent_ids[t] < t` (strict topological order). An eager run validates this on the host
+>   and returns an error before writing the KV cache. CUDA graph replay skips that check because each
+>   speculative step replays the captured graph with a new draft tree, so the kernels validate each
+>   sequence on device instead: a malformed sequence gets NaN in its output rows and its K/V is not
+>   written to the cache.
 >   Outside CUDA graph capture, an input whose every sequence is `-2` is treated as if
 >   `tree_parent_ids` were omitted, so a long linear prefill through a tree-capable graph keeps the
 >   regular backends (including FlashAttention) and is not subject to the 32-token tree limit.

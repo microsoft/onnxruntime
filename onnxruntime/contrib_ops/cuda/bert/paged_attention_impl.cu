@@ -16,6 +16,7 @@
 #include "contrib_ops/cuda/bert/cutlass_fmha/memory_efficient_attention.h"
 #include "contrib_ops/cuda/bert/cudnn_fmha/cudnn_flash_attention.h"
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
+#include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "contrib_ops/cuda/bert/group_query_attention_qdq.cuh"
 #include "contrib_ops/cuda/bert/xqa/xqa_paged_loader.h"
 #include "core/providers/cuda/shared_inc/cuda_call.h"
@@ -142,6 +143,77 @@ Status LaunchMaskInvalidSequenceOutputs(
   }
   return CUDA_CALL(cudaGetLastError());
 }
+
+// Flags each sequence whose tree_parent_ids row violates the contract of tree_verify::ValidateTreeParentIdsHost.
+// Eager runs reject such input on the host, but a replayed CUDA graph skips that check (each speculative step
+// replays with a new draft tree). The slot resolvers then store no K/V for a flagged sequence and
+// MaskInvalidTreeRowOutputs makes its output rows NaN. One warp per sequence.
+__global__ void ClassifyTreeRowsKernel(const int32_t* tree_parent_ids, const int32_t* cumulative_seqlens_q,
+                                       int32_t* tree_row_invalid, int batch_size, int token_count) {
+  const int lane = threadIdx.x;
+  for (int batch = blockIdx.x; batch < batch_size; batch += gridDim.x) {
+    const int start = cumulative_seqlens_q[batch];
+    const int end = cumulative_seqlens_q[batch + 1];
+    bool invalid = false;
+    // Like the host validator, leave out-of-range offsets to the sequence sanitizer.
+    if (start >= 0 && end >= start && end <= token_count) {
+      invalid = tree_verify_device::TreeRowKindWarp(tree_parent_ids, start, end - start, lane) ==
+                tree_verify_device::TreeRowKind::kInvalid;
+    }
+    if (lane == 0) {
+      tree_row_invalid[batch] = invalid ? 1 : 0;
+    }
+  }
+}
+
+Status LaunchClassifyTreeRows(const int32_t* tree_parent_ids, const int32_t* cumulative_seqlens_q,
+                              int32_t* tree_row_invalid, int batch_size, int token_count, cudaStream_t stream) {
+  if (batch_size <= 0) {
+    return Status::OK();
+  }
+  constexpr int kMaxBlocks = 65535;
+  ClassifyTreeRowsKernel<<<std::min(batch_size, kMaxBlocks), 32, 0, stream>>>(
+      tree_parent_ids, cumulative_seqlens_q, tree_row_invalid, batch_size, token_count);
+  return CUDA_CALL(cudaGetLastError());
+}
+
+template <typename T>
+__global__ void MaskInvalidTreeRowOutputs(
+    T* output, const int32_t* tree_row_invalid,
+    const int32_t* cumulative_seqlens_q, int batch_size, int v_hidden_size) {
+  const T nan_output = static_cast<T>(tree_verify_device::InvalidTreeRowOutput());
+  for (int batch = blockIdx.x; batch < batch_size; batch += gridDim.x) {
+    if (tree_row_invalid[batch] == 0) {
+      continue;
+    }
+
+    const int64_t query_start = cumulative_seqlens_q[batch];
+    const int64_t query_length = cumulative_seqlens_q[batch + 1] - query_start;
+    const int64_t element_count = query_length * v_hidden_size;
+    for (int64_t offset = threadIdx.x; offset < element_count; offset += blockDim.x) {
+      output[query_start * v_hidden_size + offset] = nan_output;
+    }
+  }
+}
+
+template <typename T>
+Status LaunchMaskInvalidTreeRowOutputs(
+    T* output, const int32_t* tree_row_invalid,
+    const int32_t* cumulative_seqlens_q, int batch_size,
+    int v_hidden_size, cudaStream_t stream) {
+  constexpr int kBlockThreads = 256;
+  constexpr int kMaxBlocks = 65535;
+  if (batch_size > 0 && v_hidden_size > 0) {
+    const int blocks = std::min(batch_size, kMaxBlocks);
+    MaskInvalidTreeRowOutputs<<<blocks, kBlockThreads, 0, stream>>>(
+        output, tree_row_invalid, cumulative_seqlens_q, batch_size, v_hidden_size);
+  }
+  return CUDA_CALL(cudaGetLastError());
+}
+
+template Status LaunchMaskInvalidTreeRowOutputs<half>(half*, const int32_t*, const int32_t*, int, int, cudaStream_t);
+template Status LaunchMaskInvalidTreeRowOutputs<BFloat16>(BFloat16*, const int32_t*, const int32_t*, int, int,
+                                                          cudaStream_t);
 
 ////////// Quantized paged KV cache helpers
 //
@@ -793,10 +865,13 @@ struct DerivedSlotResolver {
   int batch_size;
   int max_num_blocks_per_seq;
   int block_size;
+  // Nonzero for a sequence with a malformed tree_parent_ids row (see LaunchClassifyTreeRows); its K/V is not stored.
+  const int* __restrict__ tree_row_invalid = nullptr;
 
   __device__ __forceinline__ int operator()(int token_id) const {
     const int batch_id = FindTokenBatch(token_id, cumulative_seqlens_q, batch_size);
-    if (batch_id < 0 || (sequence_validity != nullptr && sequence_validity[batch_id] == 0)) {
+    if (batch_id < 0 || (sequence_validity != nullptr && sequence_validity[batch_id] == 0) ||
+        (tree_row_invalid != nullptr && tree_row_invalid[batch_id] != 0)) {
       return -1;
     }
     const int position = past_seqlens[batch_id] + (token_id - cumulative_seqlens_q[batch_id]);
@@ -820,11 +895,18 @@ struct ExplicitSlotResolver {
   const int* __restrict__ cumulative_seqlens_q = nullptr;
   const int* __restrict__ sequence_validity = nullptr;
   int batch_size = 0;
+  const int* __restrict__ tree_row_invalid = nullptr;
 
   __device__ __forceinline__ int operator()(int token_id) const {
     if (sequence_validity != nullptr) {
       const int batch_id = FindTokenBatch(token_id, cumulative_seqlens_q, batch_size);
       if (batch_id < 0 || sequence_validity[batch_id] == 0) {
+        return -1;
+      }
+    }
+    if (tree_row_invalid != nullptr) {
+      const int batch_id = FindTokenBatch(token_id, cumulative_seqlens_q, batch_size);
+      if (batch_id >= 0 && tree_row_invalid[batch_id] != 0) {
         return -1;
       }
     }
@@ -948,18 +1030,18 @@ Status LaunchReshapeAndCache(const T* key, const T* value, TCACHE* key_cache, TC
                              const int batch_size, const int max_num_blocks_per_seq, const int token_count,
                              const int kv_hidden_size, const int block_size, const int num_blocks,
                              const int key_stride, const int value_stride, cudaStream_t stream,
-                             const int max_threads_per_block) {
+                             const int max_threads_per_block, const int* tree_row_invalid = nullptr) {
   const int64_t num_slots = static_cast<int64_t>(num_blocks) * block_size;
   if (slot_mapping != nullptr) {
     ExplicitSlotResolver resolver{
-        slot_mapping, cumulative_seqlens_q, sequence_validity, batch_size};
+        slot_mapping, cumulative_seqlens_q, sequence_validity, batch_size, tree_row_invalid};
     return LaunchReshapeAndCacheImpl<T, TCACHE, ExplicitSlotResolver>(
         key, value, key_cache, value_cache, k_scale, v_scale, k_per_channel, v_per_channel, resolver,
         token_count, kv_hidden_size, key_stride, value_stride, num_slots, stream, max_threads_per_block);
   }
   DerivedSlotResolver resolver{
       block_table, past_seqlens, cumulative_seqlens_q, sequence_validity,
-      batch_size, max_num_blocks_per_seq, block_size};
+      batch_size, max_num_blocks_per_seq, block_size, tree_row_invalid};
   return LaunchReshapeAndCacheImpl<T, TCACHE, DerivedSlotResolver>(
       key, value, key_cache, value_cache, k_scale, v_scale, k_per_channel, v_per_channel, resolver,
       token_count, kv_hidden_size, key_stride, value_stride, num_slots, stream, max_threads_per_block);
@@ -3256,13 +3338,13 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
           key, value, data, parameters,
           ExplicitSlotResolver{
               data.slot_mapping, cumulative_seqlens_q,
-              data.sequence_validity, batch_size},
+              data.sequence_validity, batch_size, data.tree_row_invalid},
           key_stride, value_stride, stream));
     } else {
       DerivedSlotResolver resolver{
           data.block_table, past_seqlens, cumulative_seqlens_q,
           data.sequence_validity, batch_size,
-          parameters.max_num_blocks_per_seq, parameters.block_size};
+          parameters.max_num_blocks_per_seq, parameters.block_size, data.tree_row_invalid};
       ORT_RETURN_IF_ERROR(LaunchCacheHeads(key, value, data, parameters, resolver, key_stride, value_stride, stream));
     }
   } else {
@@ -3271,7 +3353,8 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
         const_cast<int*>(data.block_table), past_seqlens, cumulative_seqlens_q,
         data.sequence_validity, data.slot_mapping, batch_size,
         parameters.max_num_blocks_per_seq, token_count, kv_hidden_size, parameters.block_size,
-        parameters.num_blocks, key_stride, value_stride, stream, max_threads_per_block)));
+        parameters.num_blocks, key_stride, value_stride, stream, max_threads_per_block,
+        data.tree_row_invalid)));
   }
 
   *query_out = query;
@@ -3964,9 +4047,14 @@ Status QkvToContext(
 
   ORT_RETURN_IF_ERROR(attention_status);
   if (data.sequence_validity != nullptr) {
-    return LaunchMaskInvalidSequenceOutputs(
+    ORT_RETURN_IF_ERROR(LaunchMaskInvalidSequenceOutputs(
         data.output, data.sequence_validity, data.cumulative_seqlens_q,
-        parameters.batch_size, parameters.v_hidden_size, stream);
+        parameters.batch_size, parameters.v_hidden_size, stream));
+  }
+  if (data.tree_row_invalid != nullptr) {
+    ORT_RETURN_IF_ERROR(LaunchMaskInvalidTreeRowOutputs(
+        data.output, data.tree_row_invalid, data.cumulative_seqlens_q,
+        parameters.batch_size, parameters.v_hidden_size, stream));
   }
   return Status::OK();
 }

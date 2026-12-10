@@ -15,6 +15,7 @@
 #include <math.h>
 
 #include "contrib_ops/cuda/bert/varlen_causal_conv_with_state.h"
+#include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "core/providers/cuda/cu_inc/cuda_type_helper.cuh"
 
 namespace onnxruntime {
@@ -163,7 +164,8 @@ __global__ void VarlenCausalConvDecodeKernel(
     int kernel_size,
     int dilation,
     bool apply_silu,
-    int state_update_capacity) {
+    int state_update_capacity,
+    const int32_t* __restrict__ tree_parent_ids) {
   const int bc = blockIdx.x * blockDim.x + threadIdx.x;
   if (bc >= batch_channels) {
     return;
@@ -182,6 +184,17 @@ __global__ void VarlenCausalConvDecodeKernel(
   const int pad = (kernel_size - 1) * dilation;
   const int64_t state_offset = static_cast<int64_t>(bc) * pad;
   const int64_t weight_offset = static_cast<int64_t>(c) * kernel_size;
+  if (tree_verify_device::TreeRowKindSerial(tree_parent_ids, start, 1) ==
+      tree_verify_device::TreeRowKind::kInvalid) {
+    // See VarlenCausalConvKernel: NaN output, final_state equal to initial_state, nothing captured.
+    output[static_cast<int64_t>(b) * channels + c] = from_float<T>(tree_verify_device::InvalidTreeRowOutput());
+    if (final_state != initial_state) {
+      for (int k = 0; k < pad; ++k) {
+        final_state[state_offset + k] = initial_state[state_offset + k];
+      }
+    }
+    return;
+  }
   const T input_value = input[static_cast<int64_t>(b) * channels + c];
   if (state_update != nullptr && capture_count[b] > 0) {
     state_update[static_cast<int64_t>(b) * state_update_capacity * channels + c] = input_value;
@@ -320,6 +333,28 @@ __global__ void VarlenCausalConvKernel(
                            ? 0
                            : max(0, min(min(capture_count[b], state_update_capacity), local_length));
 
+  // Reached by every thread of the block: the interval check above is block-uniform. A malformed tree can only
+  // reach the kernel on CUDA graph replay. Like an eager rejection it consumes nothing: NaN output, final_state
+  // equal to initial_state (pending inputs not shifted in), no state_update capture.
+  const tree_verify_device::TreeRowKind row_kind =
+      tree_verify_device::TreeRowKindBlock(tree_parent_ids, start, local_length);
+  if (row_kind == tree_verify_device::TreeRowKind::kInvalid) {
+    if (!channel_active) {
+      return;
+    }
+    const T nan_output = from_float<T>(tree_verify_device::InvalidTreeRowOutput());
+    for (int t = 0; t < local_length; ++t) {
+      output[(static_cast<int64_t>(start) + t) * channels + c] = nan_output;
+    }
+    if (final_state != initial_state) {
+      const int64_t channel_state_offset = (static_cast<int64_t>(b) * channels + c) * pad;
+      for (int k = 0; k < pad; ++k) {
+        final_state[channel_state_offset + k] = initial_state[channel_state_offset + k];
+      }
+    }
+    return;
+  }
+
   extern __shared__ __align__(16) unsigned char shared_bytes[];
   T* staged_state = reinterpret_cast<T*>(shared_bytes);
   T* channel_state = staged_state + static_cast<int64_t>(tid) * pad;
@@ -353,8 +388,7 @@ __global__ void VarlenCausalConvKernel(
   const int64_t weight_offset = static_cast<int64_t>(c) * kernel_size;
   const float bias_value = bias != nullptr ? to_float(bias[c]) : 0.0f;
   const int token_limit = local_length;
-  const bool is_tree =
-      tree_parent_ids != nullptr && local_length > 0 && tree_parent_ids[start] != -2 && dilation == 1;
+  const bool is_tree = row_kind == tree_verify_device::TreeRowKind::kTree && dilation == 1;
   if (is_tree) {
     for (int t = 0; t < token_limit; ++t) {
       T taps[8];
@@ -1470,7 +1504,7 @@ Status LaunchVarlenCausalConvWithStateKernel(
     VarlenCausalConvDecodeKernel<T><<<blocks, threads, 0, stream>>>(
         input, weight, bias, initial_state, output, final_state, state_update,
         cu_seqlens, capture_count, static_cast<int>(batch_channels), batch_size, total_tokens,
-        channels, kernel_size, dilation, apply_silu, state_update_capacity);
+        channels, kernel_size, dilation, apply_silu, state_update_capacity, tree_parent_ids);
     return CUDA_CALL(cudaGetLastError());
   }
 

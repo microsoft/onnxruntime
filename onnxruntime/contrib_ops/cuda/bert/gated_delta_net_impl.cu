@@ -48,6 +48,7 @@
 
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
+#include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "core/providers/cuda/cu_inc/common.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
@@ -1439,6 +1440,25 @@ __global__ __launch_bounds__(32) void GatedDeltaNetTreeDecodeWarpKernel(
       (static_cast<int64_t>(b) * p.num_heads_v + hv) * static_cast<int64_t>(d_v) * DK +
       static_cast<int64_t>(col) * DK;
 
+  // A malformed tree can only reach the kernel on CUDA graph replay. Like an eager rejection it consumes nothing:
+  // NaN output, final_state equal to initial_state (pending transitions not folded), no state_update capture.
+  const tree_verify_device::TreeRowKind row_kind =
+      tree_verify_device::TreeRowKindWarp(pack.tree_parent_ids, tok_base, seq_len, lane);
+  if (row_kind == tree_verify_device::TreeRowKind::kInvalid) {
+    const T nan_output = static_cast<T>(tree_verify_device::InvalidTreeRowOutput());
+    for (int t = lane; t < seq_len; t += 32) {
+      pack.output[(tok_base + t) * v_stride + hv * d_v + col] = nan_output;
+    }
+    if (pack.final_state != nullptr && pack.final_state != pack.initial_state) {
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        const int k = lane + i * 32;
+        pack.final_state[st_off + k] = pack.initial_state != nullptr ? pack.initial_state[st_off + k] : 0.0f;
+      }
+    }
+    return;
+  }
+
   const bool needs_decay = pack.decay != nullptr && (p.update_rule == UpdateRule::kGated ||
                                                      p.update_rule == UpdateRule::kGatedDelta);
   const bool needs_retrieval =
@@ -1483,8 +1503,7 @@ __global__ __launch_bounds__(32) void GatedDeltaNetTreeDecodeWarpKernel(
   for (int i = 0; i < kRegs; ++i) {
     s[i] = s0[i];
   }
-  const bool is_tree =
-      pack.tree_parent_ids != nullptr && seq_len > 0 && pack.tree_parent_ids[tok_base] != -2;
+  const bool is_tree = row_kind == tree_verify_device::TreeRowKind::kTree;
 
   for (int t = 0; t < seq_len; ++t) {
     const int64_t tok = tok_base + t;
@@ -1662,6 +1681,29 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetTreeDecodeQwenStaged
   const int64_t st_off =
       (static_cast<int64_t>(b) * p.num_heads_v + hv) * kDV * DK + static_cast<int64_t>(col) * DK;
 
+  // Every warp classifies the same sequence, so the early return below is uniform across the CTA. See
+  // GatedDeltaNetTreeDecodeWarpKernel for what a malformed tree writes.
+  const tree_verify_device::TreeRowKind row_kind =
+      tree_verify_device::TreeRowKindWarp(pack.tree_parent_ids, tok_base, seq_len, lane);
+  if (row_kind == tree_verify_device::TreeRowKind::kInvalid) {
+    const T nan_output = static_cast<T>(tree_verify_device::InvalidTreeRowOutput());
+    for (int idx = tid; idx < seq_len * kColsPerCta; idx += 32 * kWarps) {
+      const int t = idx / kColsPerCta;
+      const int c_loc = idx - t * kColsPerCta;
+      pack.output[(tok_base + t) * v_stride + hv * kDV + col_base + c_loc] = nan_output;
+    }
+    if (pack.final_state != nullptr && pack.final_state != pack.initial_state) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) =
+            pack.initial_state != nullptr
+                ? *reinterpret_cast<const float4*>(pack.initial_state + st_off + 32 * i + 4 * j)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
+    }
+    return;
+  }
+
   const int pending = PendingCount(pack, p, b);
   const float* pending_row =
       pending > 0 ? pack.pending_state_update +
@@ -1708,7 +1750,7 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetTreeDecodeQwenStaged
     }
   }
 
-  const bool is_tree = pack.tree_parent_ids != nullptr && pack.tree_parent_ids[tok_base] != -2;
+  const bool is_tree = row_kind == tree_verify_device::TreeRowKind::kTree;
   const float l2_eps = (p.gate_activation == GateActivation::kSigmoidDecay) ? 1e-6f : 1e-12f;
 
   for (int t = warp; t < run_len; t += kWarps) {
@@ -1992,16 +2034,15 @@ Status LaunchRecurrent(const Descriptor& desc, bool warp_specialized, const Vari
             ONNXRUNTIME, NOT_IMPLEMENTED,
             "GatedDeltaNet: ep.cuda.decode_active_rows_ptr capture is unsupported with tree_parent_ids.");
       }
-      if (desc.total_tokens <= static_cast<int64_t>(desc.batch) * 32) {
-        if (pack.packed_qkv) {
-          return LaunchTreeDecodeWarpSized<T, InputTypeGates, true>(
-              desc, pack, p, max_shared_memory_per_block, stream);
-        }
-        return LaunchTreeDecodeWarpSized<T, InputTypeGates, false>(
+      // The warp kernel runs linear (-2) rows of any length as a plain recurrence and keeps only tree-row node
+      // states (<= 32, validated) in shared memory, so it also serves a long linear row batched with a tree row.
+      // The general RecurrentKernel ignores tree_parent_ids and the packed-QKV strides, so never fall through.
+      if (pack.packed_qkv) {
+        return LaunchTreeDecodeWarpSized<T, InputTypeGates, true>(
             desc, pack, p, max_shared_memory_per_block, stream);
       }
-      // Fall through to the general RecurrentKernel when any sequence may exceed 32 tokens (e.g. a long -2 linear
-      // row batched alongside a <= 32-node tree row).
+      return LaunchTreeDecodeWarpSized<T, InputTypeGates, false>(
+          desc, pack, p, max_shared_memory_per_block, stream);
     } else {
       if (pack.packed_qkv) {
         ORT_RETURN_IF_ERROR((LaunchDecodeWarpSized<T, InputTypeGates, true, kDecodeWarps>(desc, pack, p, stream)));

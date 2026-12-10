@@ -16,12 +16,15 @@ namespace contrib {
 namespace cuda {
 
 // Validates device-resident `tree_parent_ids` on the host before writing any KV cache or recurrent/conv state
-// when not capturing a CUDA graph. See tree_verify::ValidateTreeParentIdsHost for the exact contract.
+// when not capturing a CUDA graph, so an eager run with a malformed tree returns an error.
+// See tree_verify::ValidateTreeParentIdsHost for the exact contract.
 // `has_tree_rows` stays true during graph capture because the values cannot be inspected then.
 // A captured graph replays without this check, since a captured decoder step is replayed with a new draft tree on
-// every step. The consuming kernels therefore never trust the values: they treat any parent outside [-1, t) as -1
-// and bound every ancestor walk, so a malformed tree changes results but never reads or writes outside the
-// sequence's tokens, cache, or state.
+// every step. The consuming kernels therefore validate each sequence on device with the same contract
+// (tree_parent_ids_device.cuh): a malformed sequence gets NaN in every output element, and the kernels write nothing
+// to its KV cache, recurrent/conv state or state_update capture entries (a separate present/final state output
+// receives a copy of the past/initial state; pending transitions are not applied). Every ancestor walk is also
+// bounded, so even a malformed tree never reads or writes outside the sequence's tokens, cache, or state.
 inline Status ValidateTreeParentIdsCuda(cudaStream_t stream,
                                         const char* op_name,
                                         const int32_t* d_tree_parent_ids,
