@@ -4,6 +4,7 @@ Do not modify directly.*
 
 * com.microsoft
   * <a href="#com.microsoft.Attention">com.microsoft.Attention</a>
+  * <a href="#com.microsoft.AttentionResidual">com.microsoft.AttentionResidual</a>
   * <a href="#com.microsoft.AttnLSTM">com.microsoft.AttnLSTM</a>
   * <a href="#com.microsoft.BeamSearch">com.microsoft.BeamSearch</a>
   * <a href="#com.microsoft.BiasAdd">com.microsoft.BiasAdd</a>
@@ -45,6 +46,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.GatedDeltaNet">com.microsoft.GatedDeltaNet</a>
   * <a href="#com.microsoft.GatedDeltaNetMixer">com.microsoft.GatedDeltaNetMixer</a>
   * <a href="#com.microsoft.GatedDeltaNetStateReplay">com.microsoft.GatedDeltaNetStateReplay</a>
+  * <a href="#com.microsoft.GatedLowRankUpdate">com.microsoft.GatedLowRankUpdate</a>
   * <a href="#com.microsoft.GatedRMSNorm">com.microsoft.GatedRMSNorm</a>
   * <a href="#com.microsoft.GatedRelativePositionBias">com.microsoft.GatedRelativePositionBias</a>
   * <a href="#com.microsoft.GatherBlockQuantized">com.microsoft.GatherBlockQuantized</a>
@@ -61,9 +63,6 @@ Do not modify directly.*
   * <a href="#com.microsoft.HyperConnectionLowRankMix">com.microsoft.HyperConnectionLowRankMix</a>
   * <a href="#com.microsoft.HyperConnectionPostMix">com.microsoft.HyperConnectionPostMix</a>
   * <a href="#com.microsoft.HyperConnectionPreMix">com.microsoft.HyperConnectionPreMix</a>
-  * <a href="#com.microsoft.PackedAttentionProjection">com.microsoft.PackedAttentionProjection</a>
-  * <a href="#com.microsoft.AttentionResidual">com.microsoft.AttentionResidual</a>
-  * <a href="#com.microsoft.GatedLowRankUpdate">com.microsoft.GatedLowRankUpdate</a>
   * <a href="#com.microsoft.Inverse">com.microsoft.Inverse</a>
   * <a href="#com.microsoft.Irfft">com.microsoft.Irfft</a>
   * <a href="#com.microsoft.LinearAttention">com.microsoft.LinearAttention</a>
@@ -98,6 +97,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.NhwcFusedConv">com.microsoft.NhwcFusedConv</a>
   * <a href="#com.microsoft.NhwcMaxPool">com.microsoft.NhwcMaxPool</a>
   * <a href="#com.microsoft.PackedAttention">com.microsoft.PackedAttention</a>
+  * <a href="#com.microsoft.PackedAttentionProjection">com.microsoft.PackedAttentionProjection</a>
   * <a href="#com.microsoft.PackedMultiHeadAttention">com.microsoft.PackedMultiHeadAttention</a>
   * <a href="#com.microsoft.PackedSparseAttentionIndexer">com.microsoft.PackedSparseAttentionIndexer</a>
   * <a href="#com.microsoft.PackedSparseAttentionIndexerMerge">com.microsoft.PackedSparseAttentionIndexerMerge</a>
@@ -249,6 +249,51 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain input and output types to float tensors.</dd>
 <dt><tt>M</tt> : tensor(int32)</dt>
 <dd>Constrain mask index to integer types</dd>
+</dl>
+
+
+### <a name="com.microsoft.AttentionResidual"></a><a name="com.microsoft.attentionresidual">**com.microsoft.AttentionResidual**</a>
+
+  Attention-weighted mixing of source activations, optionally followed by RMS normalization.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>eps</tt> : float</dt>
+<dd>RMSNorm epsilon.</dd>
+<dt><tt>static_weights</tt> : int</dt>
+<dd>If non-zero, query holds static mixing weights [Q, num_srcs].</dd>
+</dl>
+
+#### Inputs (3 - &#8734;)
+
+<dl>
+<dt><tt>query</tt> : TF</dt>
+<dd>Learned query weights [Q, D] or static alpha [Q, num_srcs].</dd>
+<dt><tt>norm_weight</tt> (optional) : TF</dt>
+<dd>Optional RMSNorm scale [Q, D] or [1, D].</dd>
+<dt><tt>sources</tt> (variadic) : T</dt>
+<dd>Source activations [..., D].</dd>
+</dl>
+
+#### Outputs (1 - &#8734;)
+
+<dl>
+<dt><tt>outputs</tt> (variadic) : T</dt>
+<dd>Mixed activations [..., D].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>Activation type.</dd>
+<dt><tt>TF</tt> : tensor(float)</dt>
+<dd>Float parameter type.</dd>
 </dl>
 
 
@@ -2864,6 +2909,53 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.GatedLowRankUpdate"></a><a name="com.microsoft.gatedlowrankupdate">**com.microsoft.GatedLowRankUpdate**</a>
+
+  Low-rank gated update of a current activation using a message, followed by RMS normalization.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>eps</tt> : float</dt>
+<dd>RMSNorm epsilon.</dd>
+</dl>
+
+#### Inputs
+
+<dl>
+<dt><tt>cur</tt> : T</dt>
+<dd>Current hidden states [..., D].</dd>
+<dt><tt>msg</tt> : T</dt>
+<dd>Cross-pass message [..., D].</dd>
+<dt><tt>w_down</tt> : T</dt>
+<dd>Down projection [2*D, rank].</dd>
+<dt><tt>w_gain_forget</tt> : T</dt>
+<dd>Merged gain+forget projection [rank, 2*D].</dd>
+<dt><tt>out_norm_weight</tt> : TF</dt>
+<dd>Output RMSNorm weight [D].</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>out</tt> : T</dt>
+<dd>Controlled and normalized output [..., D].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>Activation type.</dd>
+<dt><tt>TF</tt> : tensor(float)</dt>
+<dd>Float norm weight.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.GatedRMSNorm"></a><a name="com.microsoft.gatedrmsnorm">**com.microsoft.GatedRMSNorm**</a>
 
   Gated RMS normalization as used by Mamba2 / gated DeltaNet attention outputs:
@@ -3861,189 +3953,6 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain streams and output to floating-point tensors.</dd>
 <dt><tt>M</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain mixing weights to floating-point tensors.</dd>
-</dl>
-
-
-### <a name="com.microsoft.PackedAttentionProjection"></a><a name="com.microsoft.packedattentionprojection">**com.microsoft.PackedAttentionProjection**</a>
-
-  Fused packed Q, K, V, relative-position, gate, and sink projections, with optional BF16 dynamic-convolution projections. Only ORT packed byte weights are accepted; dense ONNX weights and MatMulNBits weights should use their corresponding standard contrib operators.
-
-#### Version
-
-This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
-
-#### Attributes
-
-<dl>
-<dt><tt>K</tt> : int</dt>
-<dd>Input hidden size.</dd>
-<dt><tt>N_gate</tt> : int</dt>
-<dd>Gate output width.</dd>
-<dt><tt>N_kv</tt> : int</dt>
-<dd>Single K or V output width.</dd>
-<dt><tt>N_q</tt> : int</dt>
-<dd>Q output width.</dd>
-<dt><tt>N_r</tt> : int</dt>
-<dd>Relative projection width.</dd>
-<dt><tt>N_sink</tt> : int</dt>
-<dd>Sink output width.</dd>
-<dt><tt>wgate_packed_type</tt> : int</dt>
-<dd>Stable packed-format ID for wgate from the ORT packed-weight format contract.</dd>
-<dt><tt>wk_packed_type</tt> : int</dt>
-<dd>Stable packed-format ID for wk from the ORT packed-weight format contract.</dd>
-<dt><tt>wq_packed_type</tt> : int</dt>
-<dd>Stable packed-format ID for wq from the ORT packed-weight format contract.</dd>
-<dt><tt>wr_packed_type</tt> : int</dt>
-<dd>Stable packed-format ID for wr from the ORT packed-weight format contract.</dd>
-<dt><tt>wsink_packed_type</tt> : int</dt>
-<dd>Stable packed-format ID for wsink from the ORT packed-weight format contract.</dd>
-<dt><tt>wv_packed_type</tt> : int</dt>
-<dd>Stable packed-format ID for wv from the ORT packed-weight format contract.</dd>
-</dl>
-
-#### Inputs (9 - 11)
-
-<dl>
-<dt><tt>in_q</tt> : T</dt>
-<dd>Input for Q/R/Gate/Sink [T, K].</dd>
-<dt><tt>in_k</tt> : T</dt>
-<dd>Input for K [T, K].</dd>
-<dt><tt>in_v</tt> : T</dt>
-<dd>Input for V [T, K].</dd>
-<dt><tt>wq</tt> : TU8</dt>
-<dd>Packed Q weights [N_q, rb_q].</dd>
-<dt><tt>wk</tt> : TU8</dt>
-<dd>Packed K weights [N_kv, rb_k].</dd>
-<dt><tt>wv</tt> : TU8</dt>
-<dd>Packed V weights [N_kv, rb_v].</dd>
-<dt><tt>wr</tt> : TU8</dt>
-<dd>Packed R weights [N_r, rb_r].</dd>
-<dt><tt>wgate</tt> : TU8</dt>
-<dd>Packed Gate weights [N_gate, rb_gate].</dd>
-<dt><tt>wsink</tt> : TU8</dt>
-<dd>Packed Sink weights [N_sink, rb_sink].</dd>
-<dt><tt>k_conv_proj</tt> (optional) : T</dt>
-<dd>Optional K dynamic conv weights [32, K] BF16.</dd>
-<dt><tt>v_conv_proj</tt> (optional) : T</dt>
-<dd>Optional V dynamic conv weights [32, K] BF16.</dd>
-</dl>
-
-#### Outputs (5 - 6)
-
-<dl>
-<dt><tt>q_raw</tt> : T</dt>
-<dd>Q output [T, N_q].</dd>
-<dt><tt>kv_cat</tt> : T</dt>
-<dd>Concatenated KV output [T, 2 * N_kv].</dd>
-<dt><tt>r_raw</tt> : T</dt>
-<dd>R output [T, N_r].</dd>
-<dt><tt>gate_raw</tt> : T</dt>
-<dd>Gate output [T, N_gate].</dd>
-<dt><tt>sink_raw</tt> : T</dt>
-<dd>Sink output [T, N_sink].</dd>
-<dt><tt>kvd_3d</tt> (optional) : T</dt>
-<dd>Optional dynamic KV conv taps [T, 16, 4].</dd>
-</dl>
-
-#### Type Constraints
-
-<dl>
-<dt><tt>T</tt> : tensor(bfloat16)</dt>
-<dd>Activation BF16 type.</dd>
-<dt><tt>TU8</tt> : tensor(uint8)</dt>
-<dd>Packed weight bytes in the ORT packed-weight format.</dd>
-</dl>
-
-
-### <a name="com.microsoft.AttentionResidual"></a><a name="com.microsoft.attentionresidual">**com.microsoft.AttentionResidual**</a>
-
-  Attention-weighted mixing of source activations, optionally followed by RMS normalization.
-
-#### Version
-
-This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
-
-#### Attributes
-
-<dl>
-<dt><tt>eps</tt> : float</dt>
-<dd>RMSNorm epsilon.</dd>
-<dt><tt>static_weights</tt> : int</dt>
-<dd>If non-zero, query holds static mixing weights [Q, num_srcs].</dd>
-</dl>
-
-#### Inputs (3 - 7)
-
-<dl>
-<dt><tt>query</tt> : TF</dt>
-<dd>Learned query weights [Q, D] or static alpha [Q, num_srcs].</dd>
-<dt><tt>norm_weight</tt> (optional) : TF</dt>
-<dd>Optional RMSNorm scale [Q, D] or [1, D].</dd>
-<dt><tt>sources</tt> : T</dt>
-<dd>Variadic source activations [..., D] (1 to 5 tensors).</dd>
-</dl>
-
-#### Outputs (1 - 4)
-
-<dl>
-<dt><tt>outputs</tt> : T</dt>
-<dd>Variadic mixed activations [..., D] (1 to min(Q, 4) tensors).</dd>
-</dl>
-
-#### Type Constraints
-
-<dl>
-<dt><tt>T</tt> : tensor(bfloat16)</dt>
-<dd>Activation type.</dd>
-<dt><tt>TF</tt> : tensor(float)</dt>
-<dd>Float parameter type.</dd>
-</dl>
-
-
-### <a name="com.microsoft.GatedLowRankUpdate"></a><a name="com.microsoft.gatedlowrankupdate">**com.microsoft.GatedLowRankUpdate**</a>
-
-  Low-rank gated update of a current activation using a message, followed by RMS normalization.
-
-#### Version
-
-This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
-
-#### Attributes
-
-<dl>
-<dt><tt>eps</tt> : float</dt>
-<dd>RMSNorm epsilon.</dd>
-</dl>
-
-#### Inputs
-
-<dl>
-<dt><tt>cur</tt> : T</dt>
-<dd>Current hidden states [..., D].</dd>
-<dt><tt>msg</tt> : T</dt>
-<dd>Cross-pass message [..., D].</dd>
-<dt><tt>w_down</tt> : T</dt>
-<dd>Down projection [2*D, rank].</dd>
-<dt><tt>w_gain_forget</tt> : T</dt>
-<dd>Merged gain+forget projection [rank, 2*D].</dd>
-<dt><tt>out_norm_weight</tt> : TF</dt>
-<dd>Output RMSNorm weight [D].</dd>
-</dl>
-
-#### Outputs
-
-<dl>
-<dt><tt>out</tt> : T</dt>
-<dd>Controlled and normalized output [..., D].</dd>
-</dl>
-
-#### Type Constraints
-
-<dl>
-<dt><tt>T</tt> : tensor(bfloat16)</dt>
-<dd>Activation type.</dd>
-<dt><tt>TF</tt> : tensor(float)</dt>
-<dd>Float norm weight.</dd>
 </dl>
 
 
@@ -6284,6 +6193,97 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain input and output types to float tensors.</dd>
 <dt><tt>M</tt> : tensor(int32)</dt>
 <dd>Constrain mask index to integer types</dd>
+</dl>
+
+
+### <a name="com.microsoft.PackedAttentionProjection"></a><a name="com.microsoft.packedattentionprojection">**com.microsoft.PackedAttentionProjection**</a>
+
+  Fused packed Q, K, V, relative-position, gate, and sink projections, with optional BF16 dynamic-convolution projections. Only ORT packed byte weights are accepted; dense ONNX weights and MatMulNBits weights should use their corresponding standard contrib operators.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>K</tt> : int</dt>
+<dd>Input hidden size.</dd>
+<dt><tt>N_gate</tt> : int</dt>
+<dd>Gate output width.</dd>
+<dt><tt>N_kv</tt> : int</dt>
+<dd>Single K or V output width.</dd>
+<dt><tt>N_q</tt> : int</dt>
+<dd>Q output width.</dd>
+<dt><tt>N_r</tt> : int</dt>
+<dd>Relative projection width.</dd>
+<dt><tt>N_sink</tt> : int</dt>
+<dd>Sink output width.</dd>
+<dt><tt>wgate_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wgate from the ORT packed-weight format contract.</dd>
+<dt><tt>wk_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wk from the ORT packed-weight format contract.</dd>
+<dt><tt>wq_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wq from the ORT packed-weight format contract.</dd>
+<dt><tt>wr_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wr from the ORT packed-weight format contract.</dd>
+<dt><tt>wsink_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wsink from the ORT packed-weight format contract.</dd>
+<dt><tt>wv_packed_type</tt> : int</dt>
+<dd>Stable packed-format ID for wv from the ORT packed-weight format contract.</dd>
+</dl>
+
+#### Inputs (9 - 11)
+
+<dl>
+<dt><tt>in_q</tt> : T</dt>
+<dd>Input for Q/R/Gate/Sink [T, K].</dd>
+<dt><tt>in_k</tt> : T</dt>
+<dd>Input for K [T, K].</dd>
+<dt><tt>in_v</tt> : T</dt>
+<dd>Input for V [T, K].</dd>
+<dt><tt>wq</tt> : TU8</dt>
+<dd>Packed Q weights [N_q, rb_q].</dd>
+<dt><tt>wk</tt> : TU8</dt>
+<dd>Packed K weights [N_kv, rb_k].</dd>
+<dt><tt>wv</tt> : TU8</dt>
+<dd>Packed V weights [N_kv, rb_v].</dd>
+<dt><tt>wr</tt> : TU8</dt>
+<dd>Packed R weights [N_r, rb_r].</dd>
+<dt><tt>wgate</tt> : TU8</dt>
+<dd>Packed Gate weights [N_gate, rb_gate].</dd>
+<dt><tt>wsink</tt> : TU8</dt>
+<dd>Packed Sink weights [N_sink, rb_sink].</dd>
+<dt><tt>k_conv_proj</tt> (optional) : T</dt>
+<dd>Optional K dynamic conv weights [32, K] BF16.</dd>
+<dt><tt>v_conv_proj</tt> (optional) : T</dt>
+<dd>Optional V dynamic conv weights [32, K] BF16.</dd>
+</dl>
+
+#### Outputs (5 - 6)
+
+<dl>
+<dt><tt>q_raw</tt> : T</dt>
+<dd>Q output [T, N_q].</dd>
+<dt><tt>kv_cat</tt> : T</dt>
+<dd>Concatenated KV output [T, 2 * N_kv].</dd>
+<dt><tt>r_raw</tt> : T</dt>
+<dd>R output [T, N_r].</dd>
+<dt><tt>gate_raw</tt> : T</dt>
+<dd>Gate output [T, N_gate].</dd>
+<dt><tt>sink_raw</tt> : T</dt>
+<dd>Sink output [T, N_sink].</dd>
+<dt><tt>kvd_3d</tt> (optional) : T</dt>
+<dd>Optional dynamic KV conv taps [T, 16, 4].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16)</dt>
+<dd>Activation BF16 type.</dd>
+<dt><tt>TU8</tt> : tensor(uint8)</dt>
+<dd>Packed weight bytes in the ORT packed-weight format.</dd>
 </dl>
 
 
