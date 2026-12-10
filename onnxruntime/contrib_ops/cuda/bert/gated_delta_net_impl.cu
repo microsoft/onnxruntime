@@ -901,7 +901,7 @@ constexpr int kStagedMaxTokens = 8;
 constexpr int kStagedLanesPerColumn = 8;
 constexpr int kStagedColumnsPerWarp = 32 / kStagedLanesPerColumn;
 
-template <typename T, int kWarps, bool InputTypeGates>
+template <typename T, int kWarps, bool InputTypeGates, int kNumHeadsV = 48>
 __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKernel(VariantPack<T> pack,
                                                                                    KernelParams p) {
   constexpr int DK = 128;
@@ -909,7 +909,7 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
   constexpr int kRegs = DK / 32;
   static_assert(kStagedMaxTokens <= kStagedLanesPerColumn, "the lanes of a column hold the value of every token");
   p.num_heads_q = p.num_heads_k = 16;
-  p.num_heads_v = 48;
+  p.num_heads_v = kNumHeadsV;
   p.decay_per_key_dim_flag = 0;
   __shared__ __align__(16) float s_q[kStagedMaxTokens][DK];
   __shared__ __align__(16) float s_k[kStagedMaxTokens][DK];
@@ -1225,7 +1225,8 @@ Status LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
         if (specialize && desc.batch >= 1 && p.uniform_len >= 1 && p.uniform_len <= 8 &&
             p.total_tokens == static_cast<int64_t>(desc.batch) * p.uniform_len &&
             (desc.batch == 1 || pack.active_rows == nullptr) &&
-            p.num_heads_q == 16 && p.num_heads_k == 16 && p.num_heads_v == 48 &&
+            p.num_heads_q == 16 && p.num_heads_k == 16 &&
+            (p.num_heads_v == 48 || p.num_heads_v == 32) &&
             desc.head_size_v == 128 && pack.cu_seqlens == nullptr &&
             p.gate_activation == GateActivation::kSoftplusDecay &&
             p.beta_activation == BetaActivation::kSigmoid && p.update_rule == UpdateRule::kGatedDelta &&
@@ -1240,12 +1241,17 @@ Status LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
             static_assert(kStagedMaxTokens >= 8, "the staged kernel must hold every token of the window");
             const dim3 staged_grid(desc.batch, desc.num_heads_v,
                                    desc.head_size_v / (kStagedWarps * kStagedColumnsPerWarp));
-            GatedDeltaNetDecodeQwenStagedKernel<T, kStagedWarps, InputTypeGates>
-                <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+            if (p.num_heads_v == 32) {
+              GatedDeltaNetDecodeQwenStagedKernel<T, kStagedWarps, InputTypeGates, 32>
+                  <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+            } else {
+              GatedDeltaNetDecodeQwenStagedKernel<T, kStagedWarps, InputTypeGates, 48>
+                  <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+            }
             return Status::OK();
           }
           ORT_RETURN_IF_ERROR(reject_active_rows());
-          if (desc.batch == 1) {
+          if (desc.batch == 1 && p.num_heads_v == 48) {
             GatedDeltaNetDecodeWarpKernel<T, 128, Warps, InputTypeGates, PackedQkv, true>
                 <<<grid, block, 0, stream>>>(pack, p, desc.head_size_v);
             return Status::OK();

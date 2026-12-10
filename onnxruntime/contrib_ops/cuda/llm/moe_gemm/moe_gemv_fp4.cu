@@ -791,10 +791,23 @@ __device__ __forceinline__ uint2 LoadWeightU2Streaming(const void* ptr) {
 }
 
 __device__ __forceinline__ uint32_t DecodeNvfp4ByteBf16x2(uint32_t b, uint32_t scale_splat_bf16x2) {
+  uint32_t bits;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL))
+  // Native Blackwell SM120a/SM120f E2M1x2 -> BF16x2 hardware conversion (1 instruction vs 7 ALU/PRMT).
+  asm("{\n"
+      ".reg .b8 b8;\n"
+      "cvt.u8.u32 b8, %1;\n"
+      "cvt.rn.bf16x2.e2m1x2 %0, b8;\n"
+      "}\n"
+      : "=r"(bits)
+      : "r"(b));
+#else
   const uint32_t mag_sel = b & 0x77u;
   const uint32_t hi2 = __byte_perm(0x3F3F3F00u, 0x40404040u, mag_sel);
   const uint32_t lo2 = __byte_perm(0xC0800000u, 0xC0804000u, mag_sel);
-  const uint32_t bits = __byte_perm(lo2, hi2, 0x5140u) | ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+  bits = __byte_perm(lo2, hi2, 0x5140u) | ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+#endif
   const __nv_bfloat162 prod = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&bits),
                                       *reinterpret_cast<const __nv_bfloat162*>(&scale_splat_bf16x2));
   return *reinterpret_cast<const uint32_t*>(&prod);
@@ -1546,22 +1559,47 @@ void LaunchMoeGemvFp4RawNPacked(
           cached_tc_sm = sm;
         }
         if (tc_available) {
+          static const int tc_mt_env =
+              onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_NVFP4_TC_MT", 0);
+          // Default to MT=2 on small-K (K <= 512, e.g. Qwen4 FC2 N=2048 K=512) to halve CTA count and leader
+          // discovery overhead; ORT_NVFP4_TC_MT=1 or 2 overrides for A/B benchmarking.
+          const bool use_mt2 = (n % 32 == 0) &&
+                               (tc_mt_env == 2 || (tc_mt_env == 0 && k <= 512 && n >= 1024));
           const unsigned max_chunks = static_cast<unsigned>(expanded_num_rows < 64 ? expanded_num_rows : 64);
-          const dim3 tc_grid(static_cast<unsigned>(n / 16), max_chunks);
-          if (bias != nullptr) {
-            MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, true, 1><<<tc_grid, 128, 0, stream>>>(
-                act, weight, block_scales, global_scales, bias, out,
-                expert_first_token_offset, permuted_row_to_expert, num_experts,
-                weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
-                activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
-                static_cast<int>(expanded_num_rows));
+          if (use_mt2) {
+            const dim3 tc_grid(static_cast<unsigned>(n / 32), max_chunks);
+            if (bias != nullptr) {
+              MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, true, 2><<<tc_grid, 128, 0, stream>>>(
+                  act, weight, block_scales, global_scales, bias, out,
+                  expert_first_token_offset, permuted_row_to_expert, num_experts,
+                  weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                  activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                  static_cast<int>(expanded_num_rows));
+            } else {
+              MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 2><<<tc_grid, 128, 0, stream>>>(
+                  act, weight, block_scales, global_scales, bias, out,
+                  expert_first_token_offset, permuted_row_to_expert, num_experts,
+                  weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                  activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                  static_cast<int>(expanded_num_rows));
+            }
           } else {
-            MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 1><<<tc_grid, 128, 0, stream>>>(
-                act, weight, block_scales, global_scales, bias, out,
-                expert_first_token_offset, permuted_row_to_expert, num_experts,
-                weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
-                activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
-                static_cast<int>(expanded_num_rows));
+            const dim3 tc_grid(static_cast<unsigned>(n / 16), max_chunks);
+            if (bias != nullptr) {
+              MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, true, 1><<<tc_grid, 128, 0, stream>>>(
+                  act, weight, block_scales, global_scales, bias, out,
+                  expert_first_token_offset, permuted_row_to_expert, num_experts,
+                  weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                  activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                  static_cast<int>(expanded_num_rows));
+            } else {
+              MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 1><<<tc_grid, 128, 0, stream>>>(
+                  act, weight, block_scales, global_scales, bias, out,
+                  expert_first_token_offset, permuted_row_to_expert, num_experts,
+                  weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                  activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                  static_cast<int>(expanded_num_rows));
+            }
           }
           CUDA_CALL_THROW(cudaGetLastError());
           if (decode_kernel_launched != nullptr) {
