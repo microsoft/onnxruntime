@@ -46,11 +46,11 @@ __forceinline__ __device__ auto get_lse_tile(const Params& params, const int bid
   auto gmem_ptr_lse = make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.softmax_lse_ptr) + lse_offset);
 
   auto lse_shape = varlen_q ? make_shape(1, params.h, params.total_q) : make_shape(params.b, params.h, params.seqlen_q);
-  auto lse_stride = params.seqlenq_ngroups_swapped
-                        ? make_stride(1, params.seqlen_q * params.b, params.b)
-                        : (params.unpadded_lse
-                               ? make_stride(params.h * params.total_q, params.total_q, 1)
-                               : make_stride(params.h * params.seqlen_q, params.seqlen_q, 1));
+  auto lse_stride = !params.unpadded_lse
+                        ? make_stride(params.h * params.seqlen_q, params.seqlen_q, 1)
+                        : (params.seqlenq_ngroups_swapped
+                               ? make_stride(1, params.seqlen_q * params.b, params.b)
+                               : make_stride(params.h * params.total_q, params.total_q, 1));
 
   auto lse_layout = make_layout(lse_shape, lse_stride);
   Tensor mLSE = make_tensor(gmem_ptr_lse, lse_layout);

@@ -65,8 +65,6 @@ struct WebgpuAttentionParameters {
                                                                                                        rotary_interleaved_(parameters.rotary_interleaved),
                                                                                                        use_smooth_softmax_(parameters.use_smooth_softmax),
                                                                                                        softcap_(parameters.softcap),
-                                                                                                       zeros_count_(parameters.zeros_count),
-                                                                                                       zero_ptr_(parameters.zero_ptr),
                                                                                                        n_reps(parameters.num_heads / parameters.kv_num_heads),
                                                                                                        qkv_format_(parameters.qkv_format) {
   }
@@ -109,9 +107,6 @@ struct WebgpuAttentionParameters {
   bool rotary_interleaved_ = false;
   bool use_smooth_softmax_ = false;
   float softcap_ = 0.0;
-  int zeros_count_ = 0;
-  ;
-  int* zero_ptr_ = nullptr;
   // Computed values
   int n_reps = 1;
   AttentionMaskType mask_type_ = MASK_NONE;

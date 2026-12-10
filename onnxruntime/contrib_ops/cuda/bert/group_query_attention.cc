@@ -198,11 +198,6 @@ GroupQueryAttention<T, U>::GroupQueryAttention(const OpKernelInfo& info)
   enable_cudnn_flash_attention_ = kIsFp16OrBf16 && kernel_options_->UseCudnnFlashAttention();
   auto_enable_cudnn_flash_attention_ = kIsFp16OrBf16 && kernel_options_->AllowCudnnFlashAttentionAuto();
 
-  if (!disable_flash_attention_) {
-    zeros_ = this->GetScratchBuffer<int>(kZerosCount, nullptr);
-    CUDA_CALL_THROW(cudaMemset(zeros_.get(), 0, kZerosCount * sizeof(int)));
-  }
-
   disable_flash_decode_ = ParseEnvironmentVariableWithDefault<bool>(kDisableFlashDecode, false);
 }
 
@@ -571,8 +566,6 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   parameters.local_window_size = local_window_size_;
   parameters.is_unidirectional = is_unidirectional_;
   parameters.use_smooth_softmax = use_smooth_softmax_ || head_sink != nullptr;
-  parameters.zeros_count = kZerosCount;
-  parameters.zero_ptr = zeros_.get();
   parameters.k_quant_type = k_quant_type_;
   parameters.v_quant_type = v_quant_type_;
   parameters.kv_cache_bit_width = kv_cache_bit_width_;
@@ -1012,6 +1005,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     flash_config.local_window_size = parameters.local_window_size;
     flash_config.multi_processor_count = device_prop.multiProcessorCount;
     flash_config.fast_decode = data.use_flash_attention_fast_decode;
+    flash_config.has_head_sink = head_sink != nullptr;
 
     const auto flash_result = GetGQAFlashWorkspaceRecipe(workspace_problem, flash_config);
     ORT_RETURN_IF_NOT(flash_result.status.IsOK(),
@@ -1029,16 +1023,8 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     softmax_lse_accum_buffer = GetScratchBuffer<void>(softmax_lse_accum_bytes, GetComputeStream(context));
     out_accum_buffer = GetScratchBuffer<void>(out_accum_bytes, GetComputeStream(context));
 
-    auto cuda_stream = Stream(context);
-    if (softmax_lse_accum_bytes > 0) {
-      // Initialize to 0 is fine because Flash kernel will write -inf to it if needed.
-      // However, the standard Flash kernel often doesn't zero it globally.
-      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(softmax_lse_accum_buffer.get(), 0, softmax_lse_accum_bytes, cuda_stream));
-    }
-    if (out_accum_bytes > 0) {
-      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(out_accum_buffer.get(), 0, out_accum_bytes, cuda_stream));
-    }
-
+    // compute_attn_1rowblock_splitkv writes every active and empty-split valid row, and
+    // combine_attn_seqk_parallel guards all loads with valid_row, so zeroing is unnecessary.
     data.softmax_lse = reinterpret_cast<CudaT*>(softmax_lse_buffer.get());
     data.softmax_lse_accum = reinterpret_cast<CudaT*>(softmax_lse_accum_buffer.get());
     data.out_accum = reinterpret_cast<CudaT*>(out_accum_buffer.get());

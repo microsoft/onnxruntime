@@ -98,8 +98,6 @@ struct GroupQueryAttentionParameters : AttentionParameters {
   float k_norm_epsilon = 1e-6f;
   float softcap;
   AttentionQkvFormat past_kv_format;
-  int zeros_count;
-  int* zero_ptr;
 
   // Quantization parameters for KV cache
   KVQuantizationType k_quant_type = KVQuantizationType::NONE;

@@ -434,6 +434,64 @@ TEST(GroupQueryAttentionFlashWorkspaceTest, HandCalculatedOneAndMultipleSplitRec
   EXPECT_EQ(result.recipe.output_accumulator_bytes, 8192U);
   EXPECT_EQ(result.recipe.total_backend_bytes, 8704U);
   EXPECT_TRUE(ValidateGQAFlashWorkspaceRecipe(result.recipe).IsOK());
+  // Non-fast_decode grouped decode (e.g. non-packed/non-shared-buffer single-token decode) uses
+  // kv_num_heads in the split heuristic whenever CanUseGQAGroupedFlashDecode is true; fast_decode
+  // preserves kv_num_heads even with head_sink/local_window so long-window split occupancy stays high.
+  {
+    auto p = FlashProblem();
+    p.sequence_length = 1;
+    p.num_heads = 16;
+    p.kv_num_heads = 4;
+    GQAFlashConfig c;
+    c.total_sequence_length = 4096;
+    c.multi_processor_count = 108;
+    c.fast_decode = false;
+
+    auto expect_agreement = [&](const GQAWorkspaceProblem& prob, const GQAFlashConfig& cfg, bool expected_grouped) {
+      const bool helper_grouped =
+          !(prob.is_first_prompt &&
+            (prob.k_quantization != GQAKvQuantizationType::None ||
+             prob.v_quantization != GQAKvQuantizationType::None)) &&
+          onnxruntime::contrib::cuda::CanUseGQAGroupedFlashDecode(
+              prob.sequence_length, prob.num_heads, prob.kv_num_heads,
+              cfg.local_window_size, prob.has_query_seqlens, cfg.has_head_sink);
+      EXPECT_EQ(helper_grouped, expected_grouped);
+      auto res = GetGQAFlashWorkspaceRecipe(prob, cfg);
+      ASSERT_TRUE(res.status.IsOK()) << res.status.message;
+      const bool expect_kv_heads = cfg.fast_decode || expected_grouped;
+      EXPECT_EQ(res.recipe.split_heuristic_head_count,
+                static_cast<size_t>(expect_kv_heads ? prob.kv_num_heads : prob.num_heads));
+    };
+
+    expect_agreement(p, c, true);
+
+    c.has_head_sink = true;
+    expect_agreement(p, c, false);
+    c.has_head_sink = false;
+
+    c.local_window_size = 512;
+    expect_agreement(p, c, false);
+    c.local_window_size = -1;
+
+    p.has_query_seqlens = true;
+    expect_agreement(p, c, false);
+    p.has_query_seqlens = false;
+
+    p.num_heads = 4;
+    expect_agreement(p, c, false);
+    p.num_heads = 16;
+
+    p.kv_num_heads = 1;
+    p.num_heads = 128;  // G = 128 > 64
+    expect_agreement(p, c, false);
+    p.num_heads = 16;
+    p.kv_num_heads = 4;
+
+    p.is_first_prompt = true;
+    p.k_quantization = GQAKvQuantizationType::PerTensor;
+    p.v_quantization = GQAKvQuantizationType::PerTensor;
+    expect_agreement(p, c, false);
+  }
 }
 
 TEST(GroupQueryAttentionFlashWorkspaceTest, FastDecodeUsesKvHeadsAndWindowForSplitButQueryHeadsForBuffers) {
@@ -526,6 +584,37 @@ TEST(GroupQueryAttentionFlashWorkspaceTest, RoundedHeadSizeControlsOutputAccumul
     EXPECT_EQ(result.recipe.output_accumulator_bytes,
               4U * result.recipe.selected_split_count * 2U * expected_rounded);
   }
+}
+
+TEST(GroupQueryAttentionFlashWorkspaceTest, GroupedDecodeSplitHeuristicMatchesHeadGroupingEligibility) {
+  auto problem = FlashProblem();
+  problem.num_heads = 16;
+  problem.kv_num_heads = 2;
+  problem.sequence_length = 1;
+
+  GQAFlashConfig config;
+  config.total_sequence_length = 4096;
+  config.multi_processor_count = 108;
+  config.fast_decode = false;
+  config.has_head_sink = false;
+
+  // Global single-token GQA decode without head_sink uses grouped KV-head CTAs even on regular Flash.
+  auto grouped = GetGQAFlashWorkspaceRecipe(problem, config);
+  ASSERT_TRUE(grouped.status.IsOK()) << grouped.status.message;
+  EXPECT_EQ(grouped.recipe.split_heuristic_head_count, 2U);
+
+  // Explicit head_sink disables head grouping, so the split heuristic uses query heads.
+  config.has_head_sink = true;
+  auto ungrouped_sink = GetGQAFlashWorkspaceRecipe(problem, config);
+  ASSERT_TRUE(ungrouped_sink.status.IsOK()) << ungrouped_sink.status.message;
+  EXPECT_EQ(ungrouped_sink.recipe.split_heuristic_head_count, 16U);
+
+  // Local window also disables head grouping.
+  config.has_head_sink = false;
+  config.local_window_size = 512;
+  auto ungrouped_window = GetGQAFlashWorkspaceRecipe(problem, config);
+  ASSERT_TRUE(ungrouped_window.status.IsOK()) << ungrouped_window.status.message;
+  EXPECT_EQ(ungrouped_window.recipe.split_heuristic_head_count, 16U);
 }
 
 TEST(GroupQueryAttentionFlashWorkspaceTest, MatchesLegacySplitAndBufferHelpers) {

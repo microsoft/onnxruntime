@@ -115,8 +115,6 @@ class GroupQueryAttention final : public CudaKernel {
     return HasGQAReachableBackend(GetGQAPermittedBackends(phase), backend);
   }
 
-  static constexpr int kZerosCount = 256;  // In prompt case we create a zero buffer of size 256 for seqlen (assume batch_size <= 256)
-  IAllocatorUniquePtr<int> zeros_;
   // FP32 head_sink cached in PrePack for the XQA path (empty when head_sink is not a constant initializer).
   IAllocatorUniquePtr<float> xqa_head_sink_;
   int xqa_head_sink_count_ = 0;  // Number of elements in xqa_head_sink_ (0 when not prepacked).
