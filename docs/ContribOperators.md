@@ -43,6 +43,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.FusedMatMulActivation">com.microsoft.FusedMatMulActivation</a>
   * <a href="#com.microsoft.GatedAdd">com.microsoft.GatedAdd</a>
   * <a href="#com.microsoft.GatedDeltaNet">com.microsoft.GatedDeltaNet</a>
+  * <a href="#com.microsoft.GatedDeltaNetMixer">com.microsoft.GatedDeltaNetMixer</a>
   * <a href="#com.microsoft.GatedDeltaNetStateReplay">com.microsoft.GatedDeltaNetStateReplay</a>
   * <a href="#com.microsoft.GatedRMSNorm">com.microsoft.GatedRMSNorm</a>
   * <a href="#com.microsoft.GatedRelativePositionBias">com.microsoft.GatedRelativePositionBias</a>
@@ -2658,6 +2659,132 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Decay and beta are float or match the query element type. Gate arithmetic is float.</dd>
 <dt><tt>TI</tt> : tensor(int32)</dt>
 <dd>Constrain index and count tensors to int32.</dd>
+</dl>
+
+
+### <a name="com.microsoft.GatedDeltaNetMixer"></a><a name="com.microsoft.gateddeltanetmixer">**com.microsoft.GatedDeltaNetMixer**</a>
+
+  Token mixer of a Gated DeltaNet layer (Qwen3-Next, Qwen3.5) after its input projections: the causal convolution of
+  the projected query, key and value, the gated delta rule recurrence, and the gated RMS normalization of the
+  recurrence output. The op computes this composition of contrib ops:
+  
+    conv_out, present_conv_state, conv_state_update = CausalConvWithState(
+        projected[..., :conv_channels], conv_weight, conv_bias, past_conv_state,
+        activation='silu', channels_last=1, state_channels_last=0, state_length=state_length,
+        state_update_capacity=state_update_capacity)
+    core, present_recurrent_state, recurrent_state_update = GatedDeltaNet(
+        conv_out as packed QKV, decay, beta, initial_state=past_recurrent_state, a_log=a_log, dt_bias=dt_bias,
+        capture_count=capture_count, update_rule='gated_delta', gate_activation='softplus', beta_activation='sigmoid',
+        qk_l2_norm=1, scale=scale, state_update_capacity=state_update_capacity)
+    output = GatedRMSNorm(Heads(core), norm_weight, z, epsilon=epsilon, activation=norm_activation)
+  
+  Layout, with conv_channels = 2 * num_heads_qk * head_size_qk + num_heads_v * head_size_v and
+  G = num_heads_v / num_heads_qk:
+  
+    projected   (batch_size, sequence_length, conv_channels), the query, key and value projections, or
+                (batch_size, sequence_length, conv_channels + num_heads_v * head_size_v) with the output gate z after
+                them. z is the separate input z otherwise.
+    decay       (batch_size, sequence_length, num_heads_v), the raw decay projection, or
+                (batch_size, sequence_length, 2 * num_heads_v) with the beta logits after it. beta is the separate input
+                beta otherwise.
+    conv state  (batch_size, conv_channels, state_length).
+    recurrent state (batch_size, num_heads_v, head_size_v, head_size_qk), float, V-major.
+    output      (batch_size, sequence_length, num_heads_v * head_size_v).
+  
+  Head counts and sizes come from the shapes: num_heads_v from a_log, head_size_v from norm_weight, head_size_qk
+  from the recurrent state, and num_heads_qk from the width of conv_weight. Value head h reads query and key head
+  floor(h / G). Heads() keeps the value-head order when transpose_value_heads is 0. When it is 1, the output of value
+  head h = kh * G + r, and the gate z it is multiplied with, sit at head position r * num_heads_qk + kh: the
+  (num_heads_qk, G) grid of value heads is transposed, as a Reshape-Transpose-Reshape of the recurrence output would.
+  
+  Values are rounded to T wherever the composition rounds them (the convolution output and the recurrence output),
+  and the compact state updates follow CausalConvWithState and GatedDeltaNet: conv_state_update holds the first
+  min(sequence_length, state_update_capacity) input rows of the convolution (later rows are zero), and
+  recurrent_state_update holds the first min(capture_count, state_update_capacity, sequence_length) transitions.
+  recurrent_state_update is (batch_size, state_update_capacity * (num_heads_v + num_heads_qk * head_size_qk +
+  num_heads_v * head_size_v)). An implementation may sum the recurrence in another order than GatedDeltaNet, so its
+  float results, and through them the rounded outputs, can differ from the composition by rounding errors.
+  
+  The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
+  in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
+  runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Epsilon of the gated RMS normalization. Default is 1e-6.</dd>
+<dt><tt>norm_activation</tt> : string</dt>
+<dd>Activation of the output gate z. One of: 'silu' (default), 'swish' (alias of 'silu'), 'sigmoid'.</dd>
+<dt><tt>scale</tt> : float</dt>
+<dd>Scale of the recurrence output. When 0.0 (default) uses 1/sqrt(head_size_qk).</dd>
+<dt><tt>state_length</tt> : int</dt>
+<dd>Convolution history length held by the conv states; 0 (default) uses kernel_size - 1. An explicit length must be at least kernel_size - 1.</dd>
+<dt><tt>state_update_capacity</tt> : int</dt>
+<dd>Capacity C of the compact speculative state updates, in [0, 8]. 0 (default) disables them.</dd>
+<dt><tt>transpose_value_heads</tt> : int</dt>
+<dd>When 1, transpose the (num_heads_qk, num_heads_v / num_heads_qk) grid of value heads in the output and gate positions, as described above. Default is 0.</dd>
+</dl>
+
+#### Inputs (11 - 12)
+
+<dl>
+<dt><tt>projected</tt> : T</dt>
+<dd>Query, key and value projections, optionally followed by the output gate z: shape (batch_size, sequence_length, conv_channels) or (batch_size, sequence_length, conv_channels + num_heads_v * head_size_v).</dd>
+<dt><tt>z</tt> (optional) : T</dt>
+<dd>Output gate, shape (batch_size, sequence_length, num_heads_v * head_size_v). Required exactly when projected has no gate part.</dd>
+<dt><tt>decay</tt> : TG</dt>
+<dd>Raw decay projection, optionally followed by the beta logits: shape (batch_size, sequence_length, num_heads_v) or (batch_size, sequence_length, 2 * num_heads_v). Float or T.</dd>
+<dt><tt>beta</tt> (optional) : TG</dt>
+<dd>Beta logits, shape (batch_size, sequence_length, num_heads_v), of the element type of decay. Required exactly when decay has no beta part.</dd>
+<dt><tt>conv_weight</tt> : T</dt>
+<dd>Depthwise convolution kernel, shape (conv_channels, 1, kernel_size).</dd>
+<dt><tt>conv_bias</tt> (optional) : T</dt>
+<dd>Optional convolution bias, shape (conv_channels).</dd>
+<dt><tt>past_conv_state</tt> : T</dt>
+<dd>Convolution history, shape (batch_size, conv_channels, state_length). May share its buffer with present_conv_state.</dd>
+<dt><tt>past_recurrent_state</tt> : TS</dt>
+<dd>Recurrent state, shape (batch_size, num_heads_v, head_size_v, head_size_qk), V-major. May alias present_recurrent_state.</dd>
+<dt><tt>a_log</tt> : TS</dt>
+<dd>Per-head A_log, shape (num_heads_v).</dd>
+<dt><tt>dt_bias</tt> : TS</dt>
+<dd>Per-head decay bias, shape (num_heads_v).</dd>
+<dt><tt>norm_weight</tt> : T</dt>
+<dd>Gated RMS normalization weight, shape (head_size_v).</dd>
+<dt><tt>capture_count</tt> (optional) : TI</dt>
+<dd>Number of leading token transitions to capture for each request, shape (batch_size). Clamped on device to [0, min(state_update_capacity, sequence_length)]. Required exactly when state_update_capacity is positive.</dd>
+</dl>
+
+#### Outputs (3 - 5)
+
+<dl>
+<dt><tt>output</tt> : T</dt>
+<dd>Normalized and gated recurrence output, shape (batch_size, sequence_length, num_heads_v * head_size_v).</dd>
+<dt><tt>present_conv_state</tt> : T</dt>
+<dd>Convolution history after the last token, shape as past_conv_state.</dd>
+<dt><tt>present_recurrent_state</tt> : TS</dt>
+<dd>Recurrent state after the last token, shape as past_recurrent_state.</dd>
+<dt><tt>conv_state_update</tt> (optional) : T</dt>
+<dd>Compact convolution state update, shape (batch_size, state_update_capacity, conv_channels). Requires state_update_capacity > 0.</dd>
+<dt><tt>recurrent_state_update</tt> (optional) : TS</dt>
+<dd>Compact recurrence transitions, shape (batch_size, state_update_capacity * (num_heads_v + num_heads_qk * head_size_qk + num_heads_v * head_size_v)), laid out as GatedDeltaNet's state_update. Requires state_update_capacity > 0.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Constrain projections, convolution tensors and output to float tensors.</dd>
+<dt><tt>TS</tt> : tensor(float)</dt>
+<dd>The recurrent state, its updates and the gate parameters are float.</dd>
+<dt><tt>TG</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Decay and beta are float or the element type of projected. Gate arithmetic is float.</dd>
+<dt><tt>TI</tt> : tensor(int32)</dt>
+<dd>Constrain capture_count to int32.</dd>
 </dl>
 
 

@@ -6470,6 +6470,222 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           propagateShapeFromInputToOutput(ctx, 0, 0);
         }));
 
+constexpr const char* GatedDeltaNetMixer_ver1_doc = R"DOC(
+Token mixer of a Gated DeltaNet layer (Qwen3-Next, Qwen3.5) after its input projections: the causal convolution of
+the projected query, key and value, the gated delta rule recurrence, and the gated RMS normalization of the
+recurrence output. The op computes this composition of contrib ops:
+
+  conv_out, present_conv_state, conv_state_update = CausalConvWithState(
+      projected[..., :conv_channels], conv_weight, conv_bias, past_conv_state,
+      activation='silu', channels_last=1, state_channels_last=0, state_length=state_length,
+      state_update_capacity=state_update_capacity)
+  core, present_recurrent_state, recurrent_state_update = GatedDeltaNet(
+      conv_out as packed QKV, decay, beta, initial_state=past_recurrent_state, a_log=a_log, dt_bias=dt_bias,
+      capture_count=capture_count, update_rule='gated_delta', gate_activation='softplus', beta_activation='sigmoid',
+      qk_l2_norm=1, scale=scale, state_update_capacity=state_update_capacity)
+  output = GatedRMSNorm(Heads(core), norm_weight, z, epsilon=epsilon, activation=norm_activation)
+
+Layout, with conv_channels = 2 * num_heads_qk * head_size_qk + num_heads_v * head_size_v and
+G = num_heads_v / num_heads_qk:
+
+  projected   (batch_size, sequence_length, conv_channels), the query, key and value projections, or
+              (batch_size, sequence_length, conv_channels + num_heads_v * head_size_v) with the output gate z after
+              them. z is the separate input z otherwise.
+  decay       (batch_size, sequence_length, num_heads_v), the raw decay projection, or
+              (batch_size, sequence_length, 2 * num_heads_v) with the beta logits after it. beta is the separate input
+              beta otherwise.
+  conv state  (batch_size, conv_channels, state_length).
+  recurrent state (batch_size, num_heads_v, head_size_v, head_size_qk), float, V-major.
+  output      (batch_size, sequence_length, num_heads_v * head_size_v).
+
+Head counts and sizes come from the shapes: num_heads_v from a_log, head_size_v from norm_weight, head_size_qk
+from the recurrent state, and num_heads_qk from the width of conv_weight. Value head h reads query and key head
+floor(h / G). Heads() keeps the value-head order when transpose_value_heads is 0. When it is 1, the output of value
+head h = kh * G + r, and the gate z it is multiplied with, sit at head position r * num_heads_qk + kh: the
+(num_heads_qk, G) grid of value heads is transposed, as a Reshape-Transpose-Reshape of the recurrence output would.
+
+Values are rounded to T wherever the composition rounds them (the convolution output and the recurrence output),
+and the compact state updates follow CausalConvWithState and GatedDeltaNet: conv_state_update holds the first
+min(sequence_length, state_update_capacity) input rows of the convolution (later rows are zero), and
+recurrent_state_update holds the first min(capture_count, state_update_capacity, sequence_length) transitions.
+recurrent_state_update is (batch_size, state_update_capacity * (num_heads_v + num_heads_qk * head_size_qk +
+num_heads_v * head_size_v)). An implementation may sum the recurrence in another order than GatedDeltaNet, so its
+float results, and through them the rounded outputs, can differ from the composition by rounding errors.
+
+The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
+in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
+runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    GatedDeltaNetMixer, 1,
+    OpSchema()
+        .SetDoc(GatedDeltaNetMixer_ver1_doc)
+        .Attr("state_length",
+              "Convolution history length held by the conv states; 0 (default) uses kernel_size - 1. "
+              "An explicit length must be at least kernel_size - 1.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("state_update_capacity",
+              "Capacity C of the compact speculative state updates, in [0, 8]. 0 (default) disables them.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("scale",
+              "Scale of the recurrence output. When 0.0 (default) uses 1/sqrt(head_size_qk).",
+              AttributeProto::FLOAT, 0.0f)
+        .Attr("epsilon",
+              "Epsilon of the gated RMS normalization. Default is 1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Attr("norm_activation",
+              "Activation of the output gate z. One of: 'silu' (default), 'swish' (alias of 'silu'), 'sigmoid'.",
+              AttributeProto::STRING, std::string("silu"))
+        .Attr("transpose_value_heads",
+              "When 1, transpose the (num_heads_qk, num_heads_v / num_heads_qk) grid of value heads in the output "
+              "and gate positions, as described above. Default is 0.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Input(0, "projected",
+               "Query, key and value projections, optionally followed by the output gate z: shape "
+               "(batch_size, sequence_length, conv_channels) or "
+               "(batch_size, sequence_length, conv_channels + num_heads_v * head_size_v).",
+               "T")
+        .Input(1, "z",
+               "Output gate, shape (batch_size, sequence_length, num_heads_v * head_size_v). Required exactly when "
+               "projected has no gate part.",
+               "T", OpSchema::Optional)
+        .Input(2, "decay",
+               "Raw decay projection, optionally followed by the beta logits: shape "
+               "(batch_size, sequence_length, num_heads_v) or (batch_size, sequence_length, 2 * num_heads_v). "
+               "Float or T.",
+               "TG")
+        .Input(3, "beta",
+               "Beta logits, shape (batch_size, sequence_length, num_heads_v), of the element type of decay. Required "
+               "exactly when decay has no beta part.",
+               "TG", OpSchema::Optional)
+        .Input(4, "conv_weight", "Depthwise convolution kernel, shape (conv_channels, 1, kernel_size).", "T")
+        .Input(5, "conv_bias", "Optional convolution bias, shape (conv_channels).", "T", OpSchema::Optional)
+        .Input(6, "past_conv_state",
+               "Convolution history, shape (batch_size, conv_channels, state_length). May share its buffer with "
+               "present_conv_state.",
+               "T")
+        .Input(7, "past_recurrent_state",
+               "Recurrent state, shape (batch_size, num_heads_v, head_size_v, head_size_qk), V-major. "
+               "May alias present_recurrent_state.",
+               "TS")
+        .Input(8, "a_log", "Per-head A_log, shape (num_heads_v).", "TS")
+        .Input(9, "dt_bias", "Per-head decay bias, shape (num_heads_v).", "TS")
+        .Input(10, "norm_weight", "Gated RMS normalization weight, shape (head_size_v).", "T")
+        .Input(11, "capture_count",
+               "Number of leading token transitions to capture for each request, shape (batch_size). Clamped on "
+               "device to [0, min(state_update_capacity, sequence_length)]. Required exactly when "
+               "state_update_capacity is positive.",
+               "TI", OpSchema::Optional)
+        .Output(0, "output",
+                "Normalized and gated recurrence output, shape (batch_size, sequence_length, num_heads_v * head_size_v).",
+                "T")
+        .Output(1, "present_conv_state", "Convolution history after the last token, shape as past_conv_state.", "T")
+        .Output(2, "present_recurrent_state", "Recurrent state after the last token, shape as past_recurrent_state.",
+                "TS")
+        .Output(3, "conv_state_update",
+                "Compact convolution state update, shape (batch_size, state_update_capacity, conv_channels). "
+                "Requires state_update_capacity > 0.",
+                "T", OpSchema::Optional)
+        .Output(4, "recurrent_state_update",
+                "Compact recurrence transitions, shape (batch_size, state_update_capacity * (num_heads_v + "
+                "num_heads_qk * head_size_qk + num_heads_v * head_size_v)), laid out as GatedDeltaNet's "
+                "state_update. Requires state_update_capacity > 0.",
+                "TS", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Constrain projections, convolution tensors and output to float tensors.")
+        .TypeConstraint("TS", {"tensor(float)"}, "The recurrent state, its updates and the gate parameters are float.")
+        .TypeConstraint("TG", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Decay and beta are float or the element type of projected. Gate arithmetic is float.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain capture_count to int32.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          propagateElemTypeFromInputToOutput(ctx, 0, 1);
+          updateOutputElemType(ctx, 2, ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+          if (ctx.getNumOutputs() > 3 && ctx.hasOutput(3)) {
+            propagateElemTypeFromInputToOutput(ctx, 0, 3);
+          }
+          if (ctx.getNumOutputs() > 4 && ctx.hasOutput(4)) {
+            updateOutputElemType(ctx, 4, ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+          }
+
+          const int64_t capacity = getAttribute(ctx, "state_update_capacity", static_cast<int64_t>(0));
+          if (capacity < 0 || capacity > 8) {
+            fail_shape_inference("GatedDeltaNetMixer: state_update_capacity must be in [0, 8], got ", capacity);
+          }
+          if (capacity == 0 &&
+              ((ctx.getNumOutputs() > 3 && ctx.hasOutput(3)) || (ctx.getNumOutputs() > 4 && ctx.hasOutput(4)))) {
+            fail_shape_inference(
+                "GatedDeltaNetMixer: conv_state_update and recurrent_state_update outputs require "
+                "state_update_capacity > 0");
+          }
+          const std::string norm_activation = getAttribute(ctx, "norm_activation", std::string("silu"));
+          if (norm_activation != "silu" && norm_activation != "swish" && norm_activation != "sigmoid") {
+            fail_shape_inference("GatedDeltaNetMixer: norm_activation must be 'silu', 'swish' or 'sigmoid'");
+          }
+
+          if (hasInputShape(ctx, 6)) {
+            propagateShapeFromInputToOutput(ctx, 6, 1);
+          }
+          if (!hasInputShape(ctx, 7)) {
+            return;
+          }
+          const auto& state_shape = getInputShape(ctx, 7);
+          if (state_shape.dim_size() != 4) {
+            fail_shape_inference("GatedDeltaNetMixer: past_recurrent_state must have rank 4");
+          }
+          propagateShapeFromInputToOutput(ctx, 7, 2);
+
+          if (hasInputShape(ctx, 0)) {
+            const auto& projected_shape = getInputShape(ctx, 0);
+            if (projected_shape.dim_size() != 3) {
+              fail_shape_inference("GatedDeltaNetMixer: projected must have rank 3");
+            }
+            ONNX_NAMESPACE::TensorShapeProto out_shape;
+            *out_shape.add_dim() = projected_shape.dim(0);
+            *out_shape.add_dim() = projected_shape.dim(1);
+            auto* width = out_shape.add_dim();
+            if (state_shape.dim(1).has_dim_value() && state_shape.dim(2).has_dim_value()) {
+              width->set_dim_value(state_shape.dim(1).dim_value() * state_shape.dim(2).dim_value());
+            }
+            updateOutputShape(ctx, 0, out_shape);
+          }
+
+          if (capacity == 0 || !hasInputShape(ctx, 4)) {
+            return;
+          }
+          const auto& weight_shape = getInputShape(ctx, 4);
+          if (weight_shape.dim_size() != 3) {
+            fail_shape_inference("GatedDeltaNetMixer: conv_weight must have rank 3");
+          }
+          if (ctx.getNumOutputs() > 3 && ctx.hasOutput(3)) {
+            ONNX_NAMESPACE::TensorShapeProto update_shape;
+            *update_shape.add_dim() = state_shape.dim(0);
+            update_shape.add_dim()->set_dim_value(capacity);
+            *update_shape.add_dim() = weight_shape.dim(0);
+            updateOutputShape(ctx, 3, update_shape);
+          }
+          if (ctx.getNumOutputs() > 4 && ctx.hasOutput(4)) {
+            ONNX_NAMESPACE::TensorShapeProto capsule_shape;
+            *capsule_shape.add_dim() = state_shape.dim(0);
+            auto* width = capsule_shape.add_dim();
+            if (weight_shape.dim(0).has_dim_value() && state_shape.dim(1).has_dim_value() &&
+                state_shape.dim(2).has_dim_value()) {
+              const int64_t conv_channels = weight_shape.dim(0).dim_value();
+              const int64_t num_heads_v = state_shape.dim(1).dim_value();
+              const int64_t value_width = num_heads_v * state_shape.dim(2).dim_value();
+              if (conv_channels <= value_width || (conv_channels - value_width) % 2 != 0) {
+                fail_shape_inference(
+                    "GatedDeltaNetMixer: conv_channels must be 2 * num_heads_qk * head_size_qk + "
+                    "num_heads_v * head_size_v");
+              }
+              const int64_t key_width = (conv_channels - value_width) / 2;
+              width->set_dim_value(capacity * (num_heads_v + key_width + value_width));
+            }
+            updateOutputShape(ctx, 4, capsule_shape);
+          }
+        }));
+
 constexpr const char* MoEGroupRouter_ver1_doc = R"DOC(
 Fused group-limited sigmoid MoE router (noaux_tc) as used by BailingMoeV3 / DeepSeek-V3.
 Computes s = sigmoid(logits), selects topk_group groups by the sum of top group_topk values of
