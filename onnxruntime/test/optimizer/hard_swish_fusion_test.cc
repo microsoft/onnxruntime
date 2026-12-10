@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#if !defined(DISABLE_CONTRIB_OPS)
+
 #include <string>
 #include <vector>
 
@@ -236,3 +238,5 @@ TEST(HardSwishFusionTest, WebGpuHalfValues) {
 
 }  // namespace
 }  // namespace onnxruntime::test
+
+#endif  // !defined(DISABLE_CONTRIB_OPS)
