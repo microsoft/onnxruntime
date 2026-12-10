@@ -5449,7 +5449,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 <dl>
 <dt><tt>activation_type</tt> : string</dt>
-<dd>Expert activation function: 'swiglu' or 'relu2' (squared ReLU; 'relu_squared' is an alias). relu2 requires IQ2_XXS (type 16) gate and down weights and omitted up weights.</dd>
+<dd>Expert activation function: 'swiglu', 'relu2' ('relu_squared' alias), or 'situ'.</dd>
 <dt><tt>down_type</tt> : int (required)</dt>
 <dd>Stable packed-format ID of down_experts_weights. Only contract-listed IDs are supported.</dd>
 <dt><tt>gate_type</tt> : int (required)</dt>
@@ -5462,25 +5462,37 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Post-normalization multiplier applied to selected FP32 routing weights before expert aggregation. Requires router_weights; legacy softmax routing only accepts the default 1.0.</dd>
 <dt><tt>routing_epsilon</tt> : float</dt>
 <dd>Epsilon added to the selected-weight sum denominator when normalize_routing_weights=1. Requires router_weights; legacy softmax routing only accepts the default 0.0.</dd>
+<dt><tt>routing_type</tt> : string</dt>
+<dd>Expert routing mode: 'softmax' or 'sigmoid'.</dd>
+<dt><tt>situ_beta</tt> : float</dt>
+<dd>Gate softcap beta for situ activation.</dd>
+<dt><tt>situ_linear_beta</tt> : float</dt>
+<dd>Up-branch linear softcap beta for situ activation.</dd>
 <dt><tt>up_type</tt> : int</dt>
-<dd>Stable packed-format ID of up_experts_weights; required for swiglu. Only contract-listed IDs are supported.</dd>
+<dd>Stable packed-format ID of up_experts_weights; optional when gate_experts_weights is fused gate_up.</dd>
 </dl>
 
-#### Inputs (5 - 6)
+#### Inputs (5 - 9)
 
 <dl>
 <dt><tt>input</tt> : T</dt>
 <dd>Input hidden states [..., hidden_size].</dd>
 <dt><tt>router_probs</tt> : TR</dt>
-<dd>Full selection scores [num_rows, num_experts] when router_weights is supplied. Otherwise legacy softmax logits. FP32 routing is independent of the activation dtype.</dd>
+<dd>Full selection scores [num_rows, num_experts] when router_weights is supplied, or router logits for softmax/sigmoid routing.</dd>
 <dt><tt>gate_experts_weights</tt> : T2</dt>
-<dd>3D packed gate weight blob [num_experts, inter_size, gate_row_bytes].</dd>
+<dd>3D packed gate (or fused [num_experts, 2*inter_size, row_bytes] gate_up) weight blob.</dd>
 <dt><tt>up_experts_weights</tt> (optional) : T2</dt>
-<dd>3D packed up weight blob [num_experts, inter_size, up_row_bytes]; required for swiglu, omit for relu2.</dd>
+<dd>3D packed up weight blob [num_experts, inter_size, up_row_bytes]; omit for relu2 or fused gate_up.</dd>
 <dt><tt>down_experts_weights</tt> : T2</dt>
 <dd>3D packed down weight blob [num_experts, hidden_size, down_row_bytes].</dd>
 <dt><tt>router_weights</tt> (optional) : TR</dt>
-<dd>Full unbiased mixing values [num_rows, num_experts], sharing the selection-score dtype. Top-k is selected from router_probs, not these values. No softmax is applied in this mode. Nonfinite selected mixing values or resulting coefficients poison only their token row; unselected mixing values do not contribute.</dd>
+<dd>Full unbiased mixing values [num_rows, num_experts], sharing the selection-score dtype.</dd>
+<dt><tt>gate_up_scales</tt> (optional) : TS</dt>
+<dd>Optional per-expert FP32 outer scales [num_experts] for gate/up.</dd>
+<dt><tt>down_scales</tt> (optional) : TS</dt>
+<dd>Optional per-expert FP32 outer scales [num_experts] for down.</dd>
+<dt><tt>router_bias</tt> (optional) : TS</dt>
+<dd>Optional per-expert FP32 selection bias [num_experts] for sigmoid routing.</dd>
 </dl>
 
 #### Outputs
@@ -5499,6 +5511,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Packed byte storage.</dd>
 <dt><tt>TR</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Routing type: FP32 or the activation type.</dd>
+<dt><tt>TS</tt> : tensor(float)</dt>
+<dd>Per-expert FP32 scale/bias type.</dd>
 </dl>
 
 
