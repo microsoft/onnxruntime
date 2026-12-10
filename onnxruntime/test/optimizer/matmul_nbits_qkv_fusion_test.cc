@@ -253,6 +253,7 @@ void BuildMatMulNBitsQkvWebGpuPattern(ModelTestBuilder& builder) {
   BuildMatMulNBitsQkvWebGpuPatternImpl(builder, false, false);
 }
 
+#if defined(USE_WEBGPU)
 void BuildMatMulNBitsQkvWebGpuMultirowM2(ModelTestBuilder& builder) {
   BuildMatMulNBitsQkvWebGpuPatternImpl(builder, false, false, SkipNormVariant::kDefault,
                                        MatMulBiasVariant::kNone, false, false, 2);
@@ -262,6 +263,7 @@ void BuildMatMulNBitsQkvWebGpuMultirowM4(ModelTestBuilder& builder) {
   BuildMatMulNBitsQkvWebGpuPatternImpl(builder, false, false, SkipNormVariant::kDefault,
                                        MatMulBiasVariant::kNone, false, false, 4);
 }
+#endif  // defined(USE_WEBGPU)
 
 void BuildQLoRAQkvActive(ModelTestBuilder& builder) {
   BuildMatMulNBitsQkvWebGpuPatternImpl(builder, false, false, SkipNormVariant::kDefault,
@@ -453,6 +455,7 @@ TEST_F(GraphTransformationTests, MatMulNBitsQkvFusionMatchesUnfusedWebGpuResults
       []() { return DefaultWebGpuExecutionProvider(); });
 }
 
+#if defined(USE_WEBGPU)
 TEST_F(GraphTransformationTests, MatMulNBitsQkvFusionMatchesUnfusedMultirowDp4aResults) {
   auto ep = DefaultWebGpuExecutionProvider();
   if (!ep || !contrib::webgpu::HasDP4ADeviceSupport(ep->GetDeviceId())) {
@@ -474,6 +477,7 @@ TEST_F(GraphTransformationTests, MatMulNBitsQkvFusionMatchesUnfusedMultirowDp4aR
         []() { return DefaultWebGpuExecutionProvider(); });
   }
 }
+#endif  // defined(USE_WEBGPU)
 
 TEST_F(GraphTransformationTests, MatMulNBitsQkvFusionFusesSkipWebGpuPattern) {
   ASSERT_STATUS_OK(TestGraphTransformer(
