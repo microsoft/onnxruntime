@@ -181,8 +181,8 @@ jobs:
       - name: Test wheel
         run: python "$PACKAGING_TASKS" test-wheel --input-dir "$RUNNER_TEMP/wheel"
 
-  test_nuget:
-    name: Test NuGet
+  test_nuget_windows:
+    name: Test NuGet win-x64
     needs: resolve
     runs-on: [ort-github-win-6-a10-scus-ss]
     timeout-minutes: 60
@@ -206,3 +206,94 @@ jobs:
 
       - name: Test NuGet
         run: python $env:PACKAGING_TASKS test-nuget --input-dir "${{ runner.temp }}/nuget"
+
+  test_nuget_linux:
+    name: Test NuGet linux-x64
+    needs: resolve
+    runs-on: [ort-github-linux-16-amd-wcus-ss]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+
+      - name: Build Docker image
+        id: docker_image
+        uses: ./.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ github.workspace }}/tools/ci_build/github/linux/docker/inference/shared/python/webgpu/Dockerfile
+          image-name: ghcr.io/microsoft/onnxruntime/onnxruntimewebgpuplugin
+          base-image-family: cpu_x64_almalinux8_gcc14
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # The test image has no .NET SDK, so install one on the host and mount it into the container.
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: "8.x"
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu_plugin_nuget
+          path: ${{ runner.temp }}/nuget
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      # Uses SwiftShader as in the Linux wheel test.
+      - name: Test NuGet
+        env:
+          DOCKER_IMAGE: ${{ steps.docker_image.outputs.full-image-name }}
+        run: |
+          set -euo pipefail
+          swiftshader_icd=/opt/swiftshader/vk_swiftshader_icd.json
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/onnxruntime_src" \
+            --volume "$RUNNER_TEMP/nuget:/work/nuget" \
+            --volume "$RUNNER_TEMP/dotnet:/opt/dotnet:ro" \
+            --workdir /onnxruntime_src \
+            --env "VK_ICD_FILENAMES=$swiftshader_icd" \
+            --env "VK_DRIVER_FILES=$swiftshader_icd" \
+            --env ORT_WEBGPU_EP_ALLOW_SOFTWARE_ADAPTER=1 \
+            --env DOTNET_ROOT=/opt/dotnet \
+            --env DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
+            --env DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+            --env DOTNET_NOLOGO=1 \
+            --env PACKAGING_TASKS \
+            "$DOCKER_IMAGE" \
+            /bin/bash -c 'export PATH="/opt/dotnet:$PATH"; python3 "$PACKAGING_TASKS" test-nuget --input-dir /work/nuget'
+
+  test_nuget_macos:
+    name: Test NuGet macos-arm64
+    needs: resolve
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: "8.x"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webgpu_plugin_nuget
+          path: ${{ runner.temp }}/nuget
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Test NuGet
+        run: python "$PACKAGING_TASKS" test-nuget --input-dir "$RUNNER_TEMP/nuget"

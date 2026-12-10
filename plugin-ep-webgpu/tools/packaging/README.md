@@ -37,7 +37,7 @@ a native Python.
 | `test-wheel` | Per platform | `--input-dir` (wheel directory) | |
 | `build-nuget-assembly` | Once | `--input-dir` (directory of platform binaries directories), `--staging-dir`, `--platforms` | NuGet staging directory |
 | `package-nuget` | Once | `--staging-dir`, `--output-dir` | `Microsoft.ML.OnnxRuntime.EP.WebGpu.*.nupkg` and `.snupkg` |
-| `test-nuget` | Once | `--input-dir` (`.nupkg` directory) | |
+| `test-nuget` | Per platform | `--input-dir` (`.nupkg` directory) | |
 | `package-foundry-local-zips` | Once | `--input-dir` (directory of platform binaries directories), `--output-dir`, `--platforms` | `webgpu_ep_<version>_<platform>.zip`, `version/<version>` |
 
 - `create-build-info` computes the package version once, so all packages from a run share it. A `dev` version is
@@ -52,7 +52,8 @@ a native Python.
 - The test tasks install the package in a new environment with the minimum supported ONNX Runtime version from
   [`MIN_ONNXRUNTIME_VERSION`](../../MIN_ONNXRUNTIME_VERSION). Variables such as `ORT_WEBGPU_TEST_REQUIRE_EP_DEVICE`,
   `ORT_WEBGPU_TEST_REQUIRE_AGILITY_SDK` and `ORT_WEBGPU_EP_ALLOW_SOFTWARE_ADAPTER` describe the test machine and are
-  set by the pipeline.
+  set by the pipeline. The NuGet package contains every platform's binaries; `test-nuget` tests those of the host
+  platform and needs the .NET 8 SDK.
 - `--ort-source-dir` (default: the parent of `plugin-ep-webgpu`) locates `build.py`, `cmake/deps.txt` and
   `NuGet.config` for the tasks that need them.
 - `--nuget-config` (default: `<ort-source-dir>/NuGet.config`) selects the NuGet package sources for `build-binaries`,
