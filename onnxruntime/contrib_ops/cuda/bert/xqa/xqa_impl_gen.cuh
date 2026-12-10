@@ -92,8 +92,10 @@ inline Status Launch(
     semaphores = reinterpret_cast<uint32_t*>(workspace);
     scratch = reinterpret_cast<char*>(workspace) + padded_sem_size;
 
-    // Initialize semaphores to 0
-    cudaMemsetAsync(semaphores, 0, semaphore_size, stream);
+    if (nbSubSeqPerSeq > 1) {
+      // Initialize semaphores to 0 only for multi-block reductions.
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(semaphores, 0, semaphore_size, stream));
+    }
   }
 
 #if SLIDING_WINDOW

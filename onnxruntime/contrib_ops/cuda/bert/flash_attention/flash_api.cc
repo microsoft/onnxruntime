@@ -18,6 +18,7 @@ namespace flash {
 void run_mha_fwd_hdim128_tile64_bf16(Flash_fwd_params& params, cudaStream_t stream);
 void run_mha_fwd_hdim128_tile64_fp16(Flash_fwd_params& params, cudaStream_t stream);
 
+using onnxruntime::contrib::cuda::CanUseGQAGroupedFlashDecode;
 using onnxruntime::contrib::cuda::GetFlashDispatchedHeadSize;
 
 void set_params_fprop(Flash_fwd_params& params,
@@ -493,14 +494,29 @@ Status mha_fwd_kvcache(const cudaDeviceProp& dprops,
                        bool is_packed_qkv,
                        int max_num_blocks_per_seq,
                        int page_block_size,
-                       const int* seqused_q) {
+                       const int* seqused_q,
+                       bool enable_seqlenq_ngroups_swapped) {
   auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
   const int head_size_rounded = static_cast<int>(GetFlashDispatchedHeadSize(static_cast<size_t>(head_size)));
   const int seqlen_q_rounded = round_multiple(seqlen_q, 128);
   const int seqlen_k_rounded = round_multiple(seqlen_k, 128);
   const bool paged_KV = block_table != nullptr;
 
-  // In kv-cache case, seqlen_k_max as kv sequence length
+  // For single-token GQA decode (seqlen_q == 1), Q[b, 0, hk*G + g, d] and O[b, 0, hk*G + g, d]
+  // are already contiguous across the G heads in each KV group. Viewing them as (b, G, hk, d)
+  // lets one CTA share each K/V tile load across all G query heads with zero transpose.
+  // All G rows share the same query token position, so causal/local masking must be disabled.
+  const int ngroups = (num_heads_k > 0) ? (num_heads / num_heads_k) : 1;
+  const bool use_grouped_decode =
+      enable_seqlenq_ngroups_swapped &&
+      CanUseGQAGroupedFlashDecode(seqlen_q, num_heads, num_heads_k,
+                                  local_window_size < 0 ? -1 : local_window_size + 1,
+                                  seqused_q != nullptr, head_sink != nullptr) &&
+      cache_batch_idx == nullptr &&
+      !paged_KV;
+
+  // In kv-cache case, seqlen_k_max as kv sequence length.
+  // Build physical strides first; if use_grouped_decode, override Q/O view dimensions below.
   Flash_fwd_params params;
   set_params_fprop(params,
                    batch_size,
@@ -516,12 +532,12 @@ Status mha_fwd_kvcache(const cudaDeviceProp& dprops,
                    softmax_lse,
                    softmax_scale,
                    softcap,
-                   is_causal,
+                   use_grouped_decode ? false : is_causal,
                    is_bf16,
                    use_smooth_softmax,
                    past_bsnh,
-                   local_window_size,
-                   is_causal ? 0 : -1,
+                   use_grouped_decode ? -1 : local_window_size,
+                   use_grouped_decode ? -1 : (is_causal ? 0 : -1),
                    /*unpadded_lse=*/false,
                    cache_batch_idx,
                    leftpad_k);
@@ -605,11 +621,24 @@ Status mha_fwd_kvcache(const cudaDeviceProp& dprops,
     params.page_block_size = 1;
   }
 
+  if (use_grouped_decode) {
+    params.seqlenq_ngroups_swapped = true;
+    params.h = num_heads_k;
+    params.h_h_k_ratio = 1;
+    params.seqlen_q = ngroups;
+    params.seqlen_q_rounded = round_multiple(ngroups, 128);
+    params.q_row_stride = head_size;
+    params.q_head_stride = ngroups * head_size;
+    params.o_row_stride = head_size;
+    params.o_head_stride = ngroups * head_size;
+  }
+
   // Only split kernel supports appending to KV cache
   // or if using packed QKV (to ensure correct handling of strided inputs which might be better supported or isolated in split kernel logic).
   // Note: if the fused kernel handles packing/rotary/appending, it should pass is_packed_qkv=false to this API (via use_packed_for_fa=false),
   // effectively bypassing this check and allowing standard kernels if otherwise eligible.
-  bool force_split = (k_new != nullptr) || is_packed_qkv || cache_batch_idx != nullptr;
+  // Also route grouped decode through the splitkv kernel so kBlockM=64 is used instead of 128.
+  bool force_split = (k_new != nullptr) || is_packed_qkv || cache_batch_idx != nullptr || use_grouped_decode;
 
   run_mha_fwd(params, stream, force_split);
 

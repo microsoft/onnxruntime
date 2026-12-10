@@ -490,8 +490,19 @@ GQAFlashWorkspaceResult GetGQAFlashWorkspaceRecipe(
 
   GQAFlashWorkspaceRecipe recipe;
   recipe.fast_decode = config.fast_decode;
+  const bool is_quantized =
+      problem.k_quantization != GQAKvQuantizationType::None ||
+      problem.v_quantization != GQAKvQuantizationType::None;
+  const bool uses_grouped_decode =
+      !(problem.is_first_prompt && is_quantized) &&
+      CanUseGQAGroupedFlashDecode(problem.sequence_length,
+                                  problem.num_heads,
+                                  problem.kv_num_heads,
+                                  config.local_window_size,
+                                  problem.has_query_seqlens,
+                                  config.has_head_sink);
   recipe.split_heuristic_head_count = static_cast<size_t>(
-      config.fast_decode ? problem.kv_num_heads : problem.num_heads);
+      (config.fast_decode || uses_grouped_decode) ? problem.kv_num_heads : problem.num_heads);
   recipe.split_heuristic_kv_length = static_cast<size_t>(config.total_sequence_length);
   if (config.fast_decode && config.local_window_size > 0) {
     recipe.split_heuristic_kv_length = std::min(
