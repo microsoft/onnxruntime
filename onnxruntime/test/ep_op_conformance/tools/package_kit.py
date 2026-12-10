@@ -15,6 +15,16 @@ ROOT = Path(__file__).resolve().parents[1]
 KIT_DOCS = ("BUILDING.md", "TEST_CONTRACTS.md")
 
 
+def ignore_build_artifacts(directory: str, names: list[str]) -> set[str]:
+    """Excludes local build artifacts from the copied sources: CMake build trees, Python caches, and ORT headers copied
+    in for a local build, which the kit gets from --ort-include instead."""
+    return {
+        name
+        for name in names
+        if name in ("__pycache__", "ort_include", "CMakeFiles") or (Path(directory) / name / "CMakeCache.txt").is_file()
+    }
+
+
 def create(output: Path, ort_include: Path) -> None:
     """Creates the kit in output, with the ORT public headers from ort_include, a flat header directory as in an ORT
     release package or an ORT build's ep_op_conformance/ort_include."""
@@ -32,7 +42,7 @@ def create(output: Path, ort_include: Path) -> None:
         (kit / "docs").mkdir()
         for name in KIT_DOCS:
             shutil.copy2(ROOT / "docs" / name, kit / "docs" / name)
-        shutil.copytree(ROOT / "src", kit / "src")
+        shutil.copytree(ROOT / "src", kit / "src", ignore=ignore_build_artifacts)
         shutil.copytree(ort_include, kit / "src/runner/ort_include")
         generate(ROOT / "definitions", kit / "cases")
         for name in ("LICENSE", "ThirdPartyNotices.txt", "VERSION_NUMBER"):

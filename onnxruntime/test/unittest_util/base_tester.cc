@@ -4,6 +4,8 @@
 #include "test/unittest_util/base_tester.h"
 
 #include <csignal>
+#include <optional>
+#include <string>
 #include "gmock/gmock.h"
 
 #include "core/common/logging/logging.h"
@@ -666,11 +668,14 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
     FillFeedsAndOutputNames(feeds, output_names);
     number_of_nodes_ = model.MainGraph().NumberOfNodes();
 
+    // The definition is created before the run, which rejects unsupported tests, but written only after the run's
+    // checks pass, so that a test with wrong expected outputs leaves no definition behind.
+    std::optional<std::string> ep_op_conformance_definition;
     if (!ep_op_conformance_export_path_.empty() && !ep_op_conformance_exported_) {
       ORT_ENFORCE(number_of_pre_packed_weights_counter == nullptr &&
                       number_of_shared_pre_packed_weights_counter == nullptr,
                   "EP op conformance export does not support prepacked weight counters");
-      ExportEpOpConformanceCase(model, feeds);
+      ep_op_conformance_definition = CreateEpOpConformanceDefinition(model, feeds);
       ep_op_conformance_exported_ = true;
     }
 
@@ -816,6 +821,10 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
 #else
       EXPECT_TRUE(has_run) << "No registered execution providers were able to run the model.";
 #endif
+    }
+
+    if (ep_op_conformance_definition && !::testing::Test::HasFailure()) {
+      WriteEpOpConformanceDefinition(*ep_op_conformance_definition);
     }
   }
   ORT_CATCH(const std::exception& ex) {

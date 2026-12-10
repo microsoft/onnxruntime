@@ -793,7 +793,9 @@ class BaseTester {
  private:
   void FillFeeds(std::unordered_map<std::string, OrtValue>& feeds);
 
-  void ExportEpOpConformanceCase(const Model& model, const std::unordered_map<std::string, OrtValue>& feeds);
+  // Validates the test for export and returns the authoring definition to write once the test passes.
+  std::string CreateEpOpConformanceDefinition(const Model& model, const std::unordered_map<std::string, OrtValue>& feeds);
+  void WriteEpOpConformanceDefinition(const std::string& definition) const;
 
   void RunWithOptions(SessionOptions session_options, ExpectResult expect_result,
                       const std::string& expected_failure_string,

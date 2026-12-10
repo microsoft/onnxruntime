@@ -19,8 +19,54 @@ from create_cases_from_json import (
 from onnx import numpy_helper
 
 ROOT = Path(__file__).resolve().parents[1]
-# The tests vary these checked-in definitions: two Mul cases and one Add case.
-BASIC_DEFINITIONS = (ROOT / "definitions/ai.onnx.Mul.json", ROOT / "definitions/ai.onnx.Add.json")
+# Fixture definitions, by file name, that the tests vary: two Mul cases and one Add case. They are independent of the
+# checked-in definitions, which change as tests migrate.
+BASIC_DEFINITIONS = {
+    "ai.onnx.Mul.json": [
+        {
+            "id": "ai.onnx.Mul.opset14.float32_scalar",
+            "operator": "Mul",
+            "opset": 14,
+            "inputs": [{"name": "A", "shape": [], "values": [2]}, {"name": "B", "shape": [], "values": [3]}],
+            "outputs": [{"name": "Y", "shape": [], "values": [6]}],
+            "comparison": {"atol": 0.00001, "rtol": 0.0001, "nan_equal": True},
+        },
+        {
+            "id": "ai.onnx.Mul.opset14.float32_initializer",
+            "operator": "Mul",
+            "opset": 14,
+            "inputs": [
+                {"name": "A", "shape": [3], "values": [1, 2, 3]},
+                {"name": "B", "shape": [3], "values": [2, 4, 6], "initializer": True},
+            ],
+            "outputs": [{"name": "Y", "shape": [3], "values": [2, 8, 18]}],
+            "comparison": {"atol": 0, "rtol": 0, "nan_equal": True},
+        },
+    ],
+    "ai.onnx.Add.json": [
+        {
+            "id": "ai.onnx.Add.opset14.float32_broadcast",
+            "operator": "Add",
+            "opset": 14,
+            "inputs": [
+                {"name": "A", "shape": [2, 2], "values": [1, 2, 3, 4]},
+                {"name": "B", "shape": [2], "values": [10, 20]},
+            ],
+            "outputs": [{"name": "Y", "shape": [2, 2], "values": [11, 22, 13, 24]}],
+            "comparison": {"atol": 0.00001, "rtol": 0.0001, "nan_equal": True},
+        }
+    ],
+}
+
+
+def write_basic_definitions(directory: Path) -> list[Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name, cases in BASIC_DEFINITIONS.items():
+        path = directory / name
+        path.write_text(json.dumps({"cases": cases}), encoding="utf-8")
+        paths.append(path)
+    return paths
 
 
 class DefinitionFieldsTest(unittest.TestCase):
@@ -90,13 +136,14 @@ class GenerationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             script = ROOT / "tools/create_cases_from_json.py"
-            arguments = [sys.executable, "-B", str(script), "--definitions", *map(str, BASIC_DEFINITIONS)]
+            definitions = write_basic_definitions(root / "definitions")
+            arguments = [sys.executable, "-B", str(script), "--definitions", *map(str, definitions)]
             generated = root / "cases"
             subprocess.run([*arguments, "--output", str(generated)], check=True, capture_output=True)
             self.assertEqual(len(list(generated.glob("*/case.json"))), 3)
             self.assertEqual(
                 {path.name for path in root.iterdir()},
-                {"cases"},
+                {"cases", "definitions"},
             )
             for invalid in (
                 ("--output", str(root / "new"), "--verify"),
@@ -110,7 +157,7 @@ class GenerationTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.definitions = self.root / "basic.json"
-        cases = [case for path in BASIC_DEFINITIONS for case in json.loads(path.read_text(encoding="utf-8"))["cases"]]
+        cases = [case for definitions in BASIC_DEFINITIONS.values() for case in definitions]
         self.definitions.write_text(json.dumps({"cases": cases}))
         self.destination = self.root / "output" / "cases"
 
@@ -123,7 +170,10 @@ class GenerationTest(unittest.TestCase):
         generate(self.definitions, self.destination)
         model = onnx.load(self.destination / case_directory_name(case["id"]) / "model.onnx")
         self.assertEqual(model.graph.node[0].domain, "com.example")
-        self.assertEqual([(entry.domain, entry.version) for entry in model.opset_import], [("com.example", 3)])
+        # A model with no ai.onnx node still imports ai.onnx, so that EPs that prefer NHWC are offered it.
+        self.assertEqual(
+            [(entry.domain, entry.version) for entry in model.opset_import], [("com.example", 3), ("", 21)]
+        )
 
     def test_explicit_onnx_domains_preserve_existing_artifacts(self):
         document = json.loads(self.definitions.read_text())

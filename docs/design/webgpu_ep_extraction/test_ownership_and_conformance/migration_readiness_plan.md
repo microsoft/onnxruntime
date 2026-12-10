@@ -4,7 +4,8 @@ Status: Proposed. Beyond the existing Windows x64 CPU integration, R5's exporter
 EP op conformance library, and R2's built-in EP adapter are implemented. R3 is in progress: builds with unit tests
 generate the cases by default, so every lane that runs `onnxruntime_provider_test` runs them on its built-in EPs, and
 the Windows WebGPU plugin lane also runs them on the plugin through the runner. The pilot cases are migrated: their
-C++ tests are deleted.
+C++ tests are deleted. The float32 variants of `MathOpTest.Mul_float` and `MathOpTest.Add_Broadcast_Axis` are also
+migrated; their float16 and bfloat16 checks, which the exporter doesn't support, remain in C++.
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md). See the
 [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI semantics.
@@ -80,7 +81,7 @@ built-in profiles skip them.
 | CUDA | Kernel | Kernels | [Windows](../../../../.github/workflows/windows_cuda.yml), [Linux](../../../../.github/workflows/linux_cuda_ci.yml), no-cuDNN variants, and CUDA plugin lanes ([Windows](../../../../.github/workflows/windows_cuda_plugin.yml), [Linux](../../../../.github/workflows/linux_cuda_plugin_ci.yml)) | Adapter for built-in lanes; runner with a plugin profile for plugin lanes |
 | DirectML | Kernel | Kernels | [Windows GPU](../../../../.github/workflows/windows_dml.yml) | Adapter; establish a passing run on the GPU lane |
 | WebGPU | Kernel | Kernels | [Windows built-in and plugin](../../../../.github/workflows/windows_webgpu.yml), macOS | Adapter for built-in lanes; runner for the plugin lane; browser needs a JS host |
-| XNNPACK | Kernel, last axis only (all three cases) | Not supported | [Windows x64](../../../../.github/workflows/windows_x64_release_xnnpack.yml), macOS arm64 Debug, iOS simulator | Adapter; operator skips for Transpose and for the non-pilot Add and Mul cases, which it does not implement |
+| XNNPACK | Kernel, last axis only (all three cases) | Not supported | [Windows x64](../../../../.github/workflows/windows_x64_release_xnnpack.yml), macOS arm64 Debug, iOS simulator | Adapter; operator skips for Transpose, Add, and Mul, which it does not implement |
 | QNN | Op builder; opset below 13 reshapes to 2D | Op builder | None: QNN workflows no longer run in CI | Not in scope |
 | CoreML | Op builder; opset below 13 reshapes to 2D | Op builder, but partitions of only trivial ops such as Transpose are left to CPU | macOS (NeuralNetwork and ML Program formats) | Adapter, both formats, with a Transpose skip; iOS lane not required |
 | NNAPI | Op builder; opset below 13 reshapes to 2D | Op builder, rank 1 to 4 | [Android emulator full build](../../../../.github/workflows/android.yml) | Adapter; minimal-build lane not required |
@@ -138,7 +139,7 @@ configuration if Python lacks onnx or numpy and regenerates the cases at build t
 `testdata/ep_op_conformance/cases`. Without generated cases the adapter reports one skipped test; with the option on,
 missing cases fail. Built-in skip profiles live under `onnxruntime/test/ep_op_conformance/profiles`, which the build
 copies, replacing any earlier copy, next to the generated cases. On
-Windows x64 Release CPU, the adapter and the runner both pass all eight cases.
+Windows x64 Release CPU, the adapter and the runner both pass all cases.
 
 ### R3: Lane enablement
 
@@ -146,15 +147,20 @@ Built-in lanes need only the generated cases and skip lists, since they already 
 `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` is on by default for builds with unit tests, because deleting a
 migrated C++ test requires the cases in every lane that ran it, so every such lane installs onnx and numpy (the
 packages in `onnxruntime/test/ep_op_conformance/tools/requirements.txt`) before configuring, and lanes that build and
-test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in profiles) to the test job. Builds
-that do not run the unit tests, such as packaging builds, set `onnxruntime_BUILD_UNIT_TESTS=OFF` instead. Some Azure
-packaging builds still build the unit tests without running them, and need that change (or the packages) once they
-run with this default: the full and training Android AAR builds, and the Linux C API, Node.js, and CUDA plugin
-packaging scripts. An EP that fails a case gets a skip, with its reason, in its built-in profile rather than turning
+test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in profiles) to the test job. A build
+that compiles the unit tests without running them also needs the packages, unless it sets
+`onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF`. Packaging builds don't need the unit tests, and set
+`onnxruntime_BUILD_UNIT_TESTS=OFF`. Some Azure packaging builds still build the unit tests, and need that change (or
+the packages) once they run with this default: the full and training Android AAR builds, the Linux C API packaging
+(including `c-api-linux-cpu.yml`), Node.js packaging (including `nodejs-win-packaging-stage.yml`), the npm Wasm build
+(`linux-wasm-ci.yml`), and CUDA plugin packaging. An EP that fails a case gets a skip, with its reason, in its built-in profile rather than turning
 generation off. Plugin lanes add a runner step with a plugin profile; they also build the shared ORT runtime that the
 runner loads, and set `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
 ([windows_webgpu.yml](../../../../.github/workflows/windows_webgpu.yml)) is the first, with the profile
 [`plugin-ep-webgpu/test/ep_op_conformance_profile.json`](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
+Its options match those ORT's WebGPU op tests use, for parity with the migrated tests; the WebGPU EP's default options
+are not tested through the runner. Linux CI's x64 Release job and the macOS CPU Release job also build the runner and
+run its unit tests; the runner integration tests and the standalone kit build run only on Windows so far.
 
 1. CPU in all lanes and variants, including Android, iOS, and Wasm under Node.
 2. CUDA, DirectML, WebGPU, XNNPACK, CoreML, and NNAPI built-in lanes.
@@ -229,3 +235,9 @@ results on every applicable lane. Format or runner extensions needed by a family
   excluding them means deleting migrated C++ tests reduces their coverage. Both EPs also exist as plugin EPs, which
   could adopt the corpus instead; if so, record the reduction as an approved R0 decision.
 - Where EP-specific tolerances live.
+- How to check target assignment for layout-sensitive operators (Conv, pooling, and others) on EPs that prefer the
+  NHWC layout, such as XNNPACK, NNAPI, QNN, and CUDA's NHWC variant. Settle this before the first such operator
+  migrates. ORT's layout transformer replaces the case's node with one under a generated name (`node1` becomes
+  `node1_token_0`), so the required-node check fails, and it inserts Transposes, which an EP without a Transpose kernel
+  leaves to the CPU. Candidates are accepting the generated names, or requiring that every node is assigned to the
+  target EP instead of naming required nodes; the inserted Transposes need a separate decision.

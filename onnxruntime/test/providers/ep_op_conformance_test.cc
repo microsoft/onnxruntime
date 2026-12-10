@@ -152,6 +152,9 @@ class BuiltinCaseSession : public conformance::CaseSession {
       return status;
     }
 
+    if (fetches.size() != output_names.size()) {
+      return conformance::Status::Error("Session returned an unexpected number of outputs");
+    }
     std::vector<conformance::Tensor> outputs;
     for (size_t index = 0; index < fetches.size(); ++index) {
       if (!fetches[index].IsTensor()) {
@@ -227,7 +230,11 @@ fs::path ProfilePath(const BuiltinEp& ep) { return ProfilesDirectory() / (ep.lab
 conformance::Result<conformance::Skips> LoadSkips(const BuiltinEp& ep) {
   const auto path = ProfilePath(ep);
   std::error_code error;
-  if (!fs::exists(path, error)) {
+  const bool exists = fs::exists(path, error);
+  if (error) {
+    return conformance::Status::Error("Cannot read " + path.string() + ": " + error.message());
+  }
+  if (!exists) {
     return conformance::Skips{};
   }
   auto profile = conformance::LoadProfile(path);
@@ -252,8 +259,16 @@ struct Corpus {
 
 Corpus LoadCorpus() {
   Corpus result;
+  if (!kCasesGenerated) {
+    return result;
+  }
   std::error_code error;
-  if (!kCasesGenerated || !fs::exists(CasesDirectory(), error)) {
+  const bool exists = fs::exists(CasesDirectory(), error);
+  if (error) {
+    result.status = conformance::Status::Error("Cannot read " + CasesDirectory().string() + ": " + error.message());
+    return result;
+  }
+  if (!exists) {
     return result;
   }
   auto cases = conformance::LoadCases(CasesDirectory());

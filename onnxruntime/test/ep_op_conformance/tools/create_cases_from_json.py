@@ -80,6 +80,13 @@ def migrated_from(case: dict[str, Any]) -> dict[str, dict[str, str]]:
     return {"migrated_from": {"suite": origin["suite"], "test": origin["test"]}}
 
 
+# ORT runs the layout transformer only when the model imports ai.onnx at a version the transformer supports, and
+# without it, EPs that prefer the NHWC layout (such as WebGPU) are not offered the graph at all. A model whose only node
+# is in another domain gets this import so that such EPs can still take the node. The version doesn't affect a model
+# with no ai.onnx nodes; it only has to stay in the transformer's supported range, whose minimum is 7 and whose maximum
+# grows with ONNX upgrades. 21 is well inside that range for every runtime the cases target, so it needs no updates.
+ONNX_OPSET_FOR_OTHER_DOMAINS = 21
+
 # The OpTester float32 inference defaults, used for any comparison field a definition omits.
 DEFAULT_COMPARISON: dict[str, float | bool] = {"atol": 1e-5, "rtol": 1e-4, "nan_equal": True}
 
@@ -185,7 +192,10 @@ def write_cases(cases: list[Any], definitions: Path, destination: Path, identiti
             [value_info(value) for value in outputs],
             initializer=initializers,
         )
-        model = helper.make_model(graph, opset_imports=[helper.make_opsetid(domain, case["opset"])], ir_version=10)
+        opset_imports = [helper.make_opsetid(domain, case["opset"])]
+        if domain:
+            opset_imports.append(helper.make_opsetid("", ONNX_OPSET_FOR_OTHER_DOMAINS))
+        model = helper.make_model(graph, opset_imports=opset_imports, ir_version=10)
         onnx.checker.check_model(model)
         files = {"model.onnx": model.SerializeToString(deterministic=True)}
         dataset: dict[str, list[str]] = {"inputs": [], "outputs": []}

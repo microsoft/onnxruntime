@@ -1388,16 +1388,22 @@ function(onnxruntime_set_source_file_properties target_name)
   set_property(SOURCE ${objective_c_cc_srcs} APPEND PROPERTY COMPILE_OPTIONS "-fobjc-arc")
 endfunction()
 
+# onnxruntime_configure_target(<target> [NO_ORT_INCLUDE_DIRS])
+#   NO_ORT_INCLUDE_DIRS: don't add ORT's source and build directories to the include path, for code that must build
+#   against ORT's public headers only.
 function(onnxruntime_configure_target target_name)
+  cmake_parse_arguments(PARSE_ARGV 1 _CONFIGURE "NO_ORT_INCLUDE_DIRS" "" "")
   target_link_directories(${target_name} PRIVATE ${onnxruntime_LINK_DIRS})
   onnxruntime_set_compile_flags(${target_name})
   onnxruntime_set_source_file_properties(${target_name})
   if(WIN32 AND onnxruntime_ENABLE_STATIC_ANALYSIS AND onnxruntime_USE_CUSTOM_STATIC_ANALYSIS_RULES)
     set_target_properties(${target_name} PROPERTIES VS_USER_PROPS ${PROJECT_SOURCE_DIR}/EnableVisualStudioCodeAnalysis.props)
   endif()
-  target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${ONNXRUNTIME_ROOT})
-  if (onnxruntime_ENABLE_TRAINING_OPS)
-    target_include_directories(${target_name} PRIVATE ${ORTTRAINING_ROOT})
+  if(NOT _CONFIGURE_NO_ORT_INCLUDE_DIRS)
+    target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${ONNXRUNTIME_ROOT})
+    if (onnxruntime_ENABLE_TRAINING_OPS)
+      target_include_directories(${target_name} PRIVATE ${ORTTRAINING_ROOT})
+    endif()
   endif()
   if (onnxruntime_ENABLE_LTO)
     set_target_properties(${target_name} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
@@ -2137,8 +2143,14 @@ if(TARGET onnxruntime_provider_test OR onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_
 
   add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance/src" "ep_op_conformance")
 
-  # The library is compiled into onnxruntime_provider_test, so also hold it to ORT's compile settings.
-  onnxruntime_configure_target(ep_op_conformance_library)
+  # The library is linked into onnxruntime_provider_test, so it and the targets that link it are held to ORT's compile
+  # settings, consistently. The code builds against ORT's public headers only, as it does in the kit.
+  foreach(target ep_op_conformance_library ep_op_conformance_test_runner ep_op_conformance_unit_tests
+                 ep_op_conformance_runner_unit_tests)
+    if(TARGET ${target})
+      onnxruntime_configure_target(${target} NO_ORT_INCLUDE_DIRS)
+    endif()
+  endforeach()
 
   set_target_properties(ep_op_conformance_library PROPERTIES FOLDER "ONNXRuntimeTest")
 

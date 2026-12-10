@@ -9,7 +9,11 @@
 
 namespace onnxruntime::test {
 
-void BaseTester::ExportEpOpConformanceCase(const Model&, const std::unordered_map<std::string, OrtValue>&) {
+std::string BaseTester::CreateEpOpConformanceDefinition(const Model&, const std::unordered_map<std::string, OrtValue>&) {
+  ORT_THROW("EP op conformance export requires C++ exceptions");
+}
+
+void BaseTester::WriteEpOpConformanceDefinition(const std::string&) const {
   ORT_THROW("EP op conformance export requires C++ exceptions");
 }
 
@@ -173,7 +177,8 @@ bool IsTrainingBuild() {
 
 }  // namespace
 
-void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unordered_map<std::string, OrtValue>& feeds) {
+std::string BaseTester::CreateEpOpConformanceDefinition(const Model& model,
+                                                        const std::unordered_map<std::string, OrtValue>& feeds) {
   ORT_ENFORCE(!IsTrainingBuild(),
               "EP op conformance export requires a non-training build; training builds use looser default tolerances");
   // Matches the generator's case ID rule, including that the operator is not of the form opset<version>.
@@ -395,7 +400,11 @@ void BaseTester::ExportEpOpConformanceCase(const Model& model, const std::unorde
     std::cerr << '\n';
   }
 
-  WriteNewFile(ep_op_conformance_export_path_, document);
+  return document;
+}
+
+void BaseTester::WriteEpOpConformanceDefinition(const std::string& definition) const {
+  WriteNewFile(ep_op_conformance_export_path_, definition);
 }
 
 }  // namespace onnxruntime::test

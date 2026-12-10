@@ -48,6 +48,33 @@ class CTestPathReplacementTest(unittest.TestCase):
             )
             self.assertFalse(ctest_file.with_suffix(".cmake.tmp").exists())
 
+    def test_subdirectory_files_are_relocated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctest_file = Path(directory) / "CTestTestfile.cmake"
+            ctest_file.write_text(
+                '# Source directory: C:/producer/cmake\n# Build directory: C:/producer/build\nsubdirs("library")\n',
+                encoding="utf-8",
+            )
+            nested = Path(directory) / "library" / "CTestTestfile.cmake"
+            nested.parent.mkdir()
+            nested.write_text(
+                "# Source directory: C:/producer/library\n"
+                "# Build directory: C:/producer/build/library\n"
+                'add_test(unit "C:/producer/build/library/unit.exe" "C:/producer/library/data")\n',
+                encoding="utf-8",
+            )
+            update_ctest_paths(ctest_file, Path("new-source"), Path("new-build"))
+            self.assertEqual(
+                nested.read_text(encoding="utf-8"),
+                "# Source directory: new-source/library\n"
+                "# Build directory: new-build/library\n"
+                'add_test(unit "new-build/library/unit.exe" "new-source/library/data")\n',
+            )
+            self.assertEqual(
+                ctest_file.read_text(encoding="utf-8"),
+                '# Source directory: new-source/cmake\n# Build directory: new-build\nsubdirs("library")\n',
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

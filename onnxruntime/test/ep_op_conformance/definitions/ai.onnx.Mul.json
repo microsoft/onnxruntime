@@ -1,26 +1,17 @@
 {
   "cases": [
     {
-      "id": "ai.onnx.Mul.opset14.float32_scalar",
+      "id": "ai.onnx.Mul.opset7.float32_3x3",
       "operator": "Mul",
-      "opset": 14,
+      "opset": 7,
       "inputs": [
-        {"name": "A", "shape": [], "values": [2]},
-        {"name": "B", "shape": [], "values": [3]}
+        {"name": "A", "shape": [3, 3], "values": [1, 2, -1, 0.0, 1.5, -100, -5, 9.3, -10000]},
+        {"name": "B", "shape": [3, 3], "values": [-1, 4.4, 432.3, 0.0, 3.5, 64, -5.4, 9, 10000]}
       ],
-      "outputs": [{"name": "Y", "shape": [], "values": [6]}],
-      "comparison": {"atol": 0.00001, "rtol": 0.0001, "nan_equal": true}
-    },
-    {
-      "id": "ai.onnx.Mul.opset14.float32_initializer",
-      "operator": "Mul",
-      "opset": 14,
-      "inputs": [
-        {"name": "A", "shape": [3], "values": [1, 2, 3]},
-        {"name": "B", "shape": [3], "values": [2, 4, 6], "initializer": true}
+      "outputs": [
+        {"name": "C", "shape": [3, 3], "values": [-1, 8.8, -432.3, 0.0, 5.25, -6400, 27, 83.7, -1e+08]}
       ],
-      "outputs": [{"name": "Y", "shape": [3], "values": [2, 8, 18]}],
-      "comparison": {"atol": 0, "rtol": 0, "nan_equal": true}
+      "migrated_from": {"suite": "MathOpTest", "test": "Mul_float"}
     }
   ]
 }

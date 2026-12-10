@@ -435,6 +435,8 @@ jobs:
 
       - name: Run EP op conformance tests
         shell: pwsh
+        # The profile's options match those ORT's WebGPU op tests use (DefaultWebGpuExecutionProvider()), so that the
+        # cases cover the plugin as the migrated tests did.
         run: |
           $buildDir = "${{ github.workspace }}\RelWithDebInfo"
           $binDir = "$buildDir\RelWithDebInfo"

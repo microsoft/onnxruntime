@@ -1,8 +1,9 @@
 # Execution Provider Operator Conformance Suite
 
-Status: Revised design addressing the agreed pilot review and CI organization. The bounded implementation passes local
-checks; infrastructure CI is implemented and locally rehearsed, but has not run on GitHub. Kit packaging and
-main-build integration are implemented; EP workflow rollout and kit publication remain planned. Supports
+Status: Revised design addressing the agreed pilot review and CI organization. The implementation runs in ORT's CI:
+built-in EPs run the cases through the adapter in every lane that runs `onnxruntime_provider_test`, the Windows WebGPU
+plugin lane runs them through the runner, and an infrastructure workflow tests the tools, the runner, and the kit.
+Plugin lane rollout beyond WebGPU and kit publication remain planned. Supports
 [Test Ownership and Operator Conformance](test_ownership_and_conformance_workstream.md). Local commands are in the
 [pilot README](../../../../onnxruntime/test/ep_op_conformance/README.md).
 
@@ -49,8 +50,8 @@ consume it as a stable release interface.
 - Before WebGPU extraction, migrate **all WebGPU-applicable generic operator tests**, preserving equivalent execution
   and relevant assertions in applicable WebGPU lanes. Export alone or a skip for missing tester functionality is not
   migration. Broader repository migration continues after that milestone.
-- Use public ORT APIs at the consumer boundary and ORT 1.24 as the minimum for graph-assignment APIs. Check actual
-  runtime/adapter compatibility; this minimum does not guarantee operator, opset, device, or provider support.
+- Use public ORT APIs at the consumer boundary. A kit supports the ORT version it is packaged from and later versions;
+  a plugin that supports earlier ORT versions tests each of them with that version's kit.
 - Deliver native dynamic runtime/plugin execution first. Browser/Wasm coverage and EP-specific test continuity have
   separate owners and gates; a native pass does not replace them. A native static host/SDK is deferred.
 - Maintain one canonical authored definition per case and shared validators. Generated binaries are derived outputs,
@@ -237,8 +238,8 @@ semantics.
 
 Export is explicit opt-in through `ConfigEpOpConformanceExport(json_path, id)`. `BaseTester::RunWithConfig` captures
 once per configured tester, after model construction and feed preparation but before the provider loop and its
-assignment mutations. It writes one authoring JSON definition with `migrated_from` provenance, then continues original
-inference and assertions. It is capture-and-continue, not export-and-return or C++ source translation. Reusing that
+assignment mutations, and rejects unsupported tests then. After the provider loop, if the test has not failed, it writes
+one authoring JSON definition with `migrated_from` provenance; the test's later assertions continue as before. It is capture-and-continue, not export-and-return or C++ source translation. Reusing that
 tester does not export a second invocation; separate variants need explicit identities and capture instances.
 
 Export accepts a test only when its model is exactly what the generator rebuilds from the emitted JSON: one node
@@ -366,8 +367,7 @@ Built-in profiles cannot contain plugin fields. Profiles contain nothing
 specific to a platform or machine, so one profile serves an EP on every platform: the plugin library's location, which
 differs by platform and installation, is a runner argument (`--ep-library`), like the runtime's. The runner accepts only
 plugin profiles. Built-in EPs, including CPU, are tested by the adapter in ORT's own test build, which uses
-`OpTester`'s provider factories and reads built-in profiles only for their per-EP skip lists with reasons. Non-CPU
-built-in execution is not yet established.
+`OpTester`'s provider factories and reads built-in profiles only for their per-EP skip lists with reasons.
 
 Plugins register the library, enumerate `GetEpDevices()`, filter by `ep_name`, select the index, and append via
 `AppendExecutionProvider_V2`. No matching device is an error, never CPU substitution or mass skip. Broader capability

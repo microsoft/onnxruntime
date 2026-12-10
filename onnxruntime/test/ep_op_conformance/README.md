@@ -62,21 +62,23 @@ Keep models, inputs, authored expected outputs, and comparisons provider-neutral
 exclusions in target profiles, each with its reason, so that every provider runs the same cases.
 
 Author cases as JSON definitions in `definitions/`, one file per operator, for example `definitions/ai.onnx.Mul.json`.
-This definition file contains one case, an elementwise multiplication of two vectors:
+It contains one case, an elementwise multiplication of two 3x3 tensors migrated from `MathOpTest.Mul_float`:
 
 ```json
 {
   "cases": [
     {
-      "id": "ai.onnx.Mul.opset14.float32_vector",
+      "id": "ai.onnx.Mul.opset7.float32_3x3",
       "operator": "Mul",
-      "opset": 14,
+      "opset": 7,
       "inputs": [
-        {"name": "A", "shape": [3], "values": [1, 2, 3]},
-        {"name": "B", "shape": [3], "values": [4, 5, 6]}
+        {"name": "A", "shape": [3, 3], "values": [1, 2, -1, 0.0, 1.5, -100, -5, 9.3, -10000]},
+        {"name": "B", "shape": [3, 3], "values": [-1, 4.4, 432.3, 0.0, 3.5, 64, -5.4, 9, 10000]}
       ],
-      "outputs": [{"name": "Y", "shape": [3], "values": [4, 10, 18]}],
-      "comparison": {"atol": 0, "rtol": 0, "nan_equal": true}
+      "outputs": [
+        {"name": "C", "shape": [3, 3], "values": [-1, 8.8, -432.3, 0.0, 5.25, -6400, 27, 83.7, -1e+08]}
+      ],
+      "migrated_from": {"suite": "MathOpTest", "test": "Mul_float"}
     }
   ]
 }
@@ -98,12 +100,12 @@ editing them.
 
 To add a case, add its object to the `cases` array of its operator's definition file, creating the file for a new
 operator. Then rebuild `onnxruntime_provider_test` in the build from [building with ORT](#building-with-ort), which
-regenerates the cases, and run the case on the built-in EPs:
+regenerates the cases, and run the case on the built-in EPs, for example the Mul case above:
 
 ```shell
 python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets onnxruntime_provider_test
 # From the directory with ORT's binaries:
-./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*ai_onnx_Mul_opset14_float32_vector'
+./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*ai_onnx_Mul_opset7_float32_3x3'
 ```
 
 ## Building with ORT
@@ -135,18 +137,18 @@ offline developer tool: export locally, review the JSON, and check it in. CI nev
 cases only from checked-in definitions.
 
 Enable export for one tester by calling `ConfigEpOpConformanceExport(json_path, id)` before running it, for example in
-`MathOpTest.Mul_float`:
+`MathOpTest.Sub_float`:
 
 ```c++
-OpTester test("Mul");  // ONNX opset 7, OpTester's default
-test.ConfigEpOpConformanceExport("mul_float.json", "ai.onnx.Mul.opset7.float32_3x3");
+OpTester test("Sub");  // ONNX opset 7, OpTester's default
+test.ConfigEpOpConformanceExport("sub_float.json", "ai.onnx.Sub.opset7.float32_3x3");
 ```
 
 The exporter writes a definition file with one case, with the stable case `id`, to a new file at `json_path`, recording
 the Google Test suite and test names as `migrated_from`. A relative `json_path` is resolved against the test's working
-directory. It captures the model, inputs, authored expected outputs, and comparison
-policy before the provider loop; normal inference and follow-up assertions continue. It never overwrites an existing
-file. If the test excludes or restricts execution providers, the exporter reports them on stderr.
+directory. It captures the model, inputs, authored expected outputs, and comparison policy, and writes the file only
+if the test has not failed after its run; normal inference and follow-up assertions continue. It never overwrites an
+existing file. If the test excludes or restricts execution providers, the exporter reports them on stderr.
 
 ### Supported subset
 
@@ -181,8 +183,10 @@ means the test is not migrated.
 
 1. Select the concrete C++ test variant and a stable case ID. Confirm it is generic operator coverage rather than
    provider-specific or host-specific behavior; split a test that mixes the two, and migrate only the generic part.
-2. Add the export call locally, run the test on CPU, and confirm the test passes in that run; the exporter writes its
-   JSON before the test's checks run, so discard output from a failing run. Remove the export call afterwards.
+   Likewise, a test that also checks data types the exporter does not support keeps those checks, as
+   `MathOpTest.Mul_float16_bfloat16` does for the float32 case migrated from `MathOpTest.Mul_float`.
+2. Add the export call locally and run the test on CPU; the exporter writes the JSON only if the test passes. Remove
+   the export call afterwards.
    Review the JSON: it must reflect authored expected values and comparison policy, not observed EP outputs.
 3. Add the exported case object, from the `cases` array of the exported file, to its operator's definition file. Run
    the generated case on the built-in EPs with the adapter, alongside the original C++ test. Audit assertions outside
@@ -194,12 +198,12 @@ means the test is not migrated.
 5. Delete the C++ test only when every lane where it runs executes the replacement as a blocking check. Until then,
    keep the C++ test running; the case is not migrated.
 
-For example, with the export call above added to `MathOpTest.Mul_float`, rebuild and run the test to export it:
+For example, with the export call above added to `MathOpTest.Sub_float`, rebuild and run the test to export it:
 
 ```shell
 python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets onnxruntime_provider_test
 # From the directory with ORT's binaries:
-./onnxruntime_provider_test '--gtest_filter=MathOpTest.Mul_float'
+./onnxruntime_provider_test '--gtest_filter=MathOpTest.Sub_float'
 ```
 
 After adding the exported case to its definition file, rebuild to regenerate the cases, then run the case:
@@ -207,7 +211,7 @@ After adding the exported case to its definition file, rebuild to regenerate the
 ```shell
 python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets onnxruntime_provider_test
 # From the directory with ORT's binaries:
-./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*ai_onnx_Mul_opset7_float32_3x3'
+./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*ai_onnx_Sub_opset7_float32_3x3'
 ```
 
 Exported data does not capture arbitrary follow-up C++ assertions. The
@@ -270,21 +274,21 @@ Header-only utilities that the library and the runner share, but that are not pa
 `src/CMakeLists.txt` is one CMake project containing the library (`src/library/`), the runner (`src/runner/`), and
 `src/common/`. As in ORT, sources include the project's headers by their paths from `src/`, for example
 `"library/json_util.h"`, and the library's public headers as `"ort_ep_op_conformance/<header>"`. Built on its own,
-it fetches its dependencies. ORT's build adds it once, whenever it builds
-`onnxruntime_provider_test` or the runner: ORT supplies the dependency targets and C++ standard, and applies its own
-compile settings to `ep_op_conformance_library`, which `onnxruntime_provider_test` links. The library does not throw
-exceptions, so it also works in ORT builds with exceptions disabled, where it is compiled with those builds' settings.
-The standalone runner itself requires exceptions; it can still test a runtime built without them, since it calls ORT
-only through the C API.
+it fetches its dependencies. ORT's build adds it once, whenever it builds `onnxruntime_provider_test` or the runner:
+ORT supplies the dependency targets and C++ standard, and applies its own compile settings to the project's targets,
+since `onnxruntime_provider_test` links the library. It does not add ORT's internal include directories, so the code
+builds against ORT's public headers only, as in the kit. The library does not throw exceptions, so it also works in ORT
+builds with exceptions disabled, where it is compiled with those builds' settings. The standalone runner itself
+requires exceptions; it can still test a runtime built without them, since it calls ORT only through the C API.
 
 ## Debugging a failing case
 
 - **On a built-in EP**, run its test alone, for example
-  `'--gtest_filter=EpOpConformanceTest.*CPUExecutionProvider_ai_onnx_Mul_opset14_float32_vector'`. A failing test
+  `'--gtest_filter=EpOpConformanceTest.*CPUExecutionProvider_ai_onnx_Mul_opset7_float32_3x3'`. A failing test
   prints the case's result, whose `phase` says whether session creation, assignment, or execution and comparison
   failed, and whose `reason` gives the details.
 - **On a plugin EP**, run the runner as the plugin's CI lane does, with that plugin's profile and the single case's
-  directory as `--cases`, for example `testdata/ep_op_conformance/cases/case-ai.onnx.Mul.opset14.float32_vector` in
+  directory as `--cases`, for example `testdata/ep_op_conformance/cases/case-ai.onnx.Mul.opset7.float32_3x3` in
   the directory with ORT's binaries. The case's result in the report has the same `phase` and `reason`. For the
   WebGPU plugin, see the run step in [windows_webgpu.yml](../../../.github/workflows/windows_webgpu.yml).
 

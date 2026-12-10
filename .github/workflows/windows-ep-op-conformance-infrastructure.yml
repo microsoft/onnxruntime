@@ -91,7 +91,7 @@ jobs:
           $profile = "$env:RUNNER_TEMP/example-plugin-profile.json"
           '{"schema_version": 1, "kind": "plugin", "ep_name": "ConformanceExampleEP", "registration_name": "ConformanceExampleEP"}' |
             Set-Content $profile
-          foreach ($id in 'ai.onnx.Mul.opset14.float32_scalar', 'ai.onnx.Mul.opset14.float32_initializer') {
+          foreach ($id in @('ai.onnx.Mul.opset7.float32_3x3')) {
             $report = "$env:RUNNER_TEMP/kit-case-report.json"
             & $runner --runtime "$root/bin/onnxruntime.dll" --ep-library "$root/bin/example_plugin_ep.dll" `
               --profile $profile --cases "$root/kit/cases/case-$id" --report $report

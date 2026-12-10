@@ -4,5 +4,5 @@
   "ep_name": "WebGpuExecutionProvider",
   "registration_name": "WebGpuExecutionProvider",
   "device_index": 0,
-  "options": {}
+  "options": {"enableInt64": "1", "preferredLayout": "NCHW", "storageBufferCacheMode": "disabled"}
 }

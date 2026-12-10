@@ -150,13 +150,14 @@ absolute-plus-relative comparison with explicit NaN/infinity rules, once-per-dat
 assignment, and no CPU fallback for non-CPU targets. Neither authoring nor manifest has `repeat_count`; the exporter
 rejects `num_run_calls_ != 1`. Profiles use only the `builtin` (adapter) and `plugin` (runner) kinds and a canonical
 `ep_name`. The opt-in `ConfigEpOpConformanceExport(json_path, id)` writes one
-authoring JSON definition before the provider loop and continues original execution; unsupported custom
+authoring JSON definition if the test passes, and continues original execution; unsupported custom
 verifiers/errors/settings and models the generator cannot rebuild are rejected.
 
-Scalar Mul, initializer Mul, broadcast Add, and the pilot Softmax and Transpose definitions exist, and exporter tests
-cover Mul, Split, and contrib Gelu fixtures. They use one artifact loader/comparator. The pilot's C++ tests
-(`SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, and `TransposeOpTest.TwoDim`) are retired in
-favor of their cases; full generic migration and WebGPU parity are not yet established.
+Add, Mul, Softmax, and Transpose definitions exist, each migrated from an existing C++ test, and exporter tests cover
+Mul, Split, and contrib Gelu fixtures. They use one artifact loader/comparator. The migrated C++ tests
+(`SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, `TransposeOpTest.TwoDim`, and the float32
+variants of `MathOpTest.Mul_float` and `MathOpTest.Add_Broadcast_Axis`) are retired in favor of their cases; full
+generic migration and WebGPU parity are not yet established.
 
 [Windows CPU source CI](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the runner in its
 main build. The separate [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml)

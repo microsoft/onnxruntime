@@ -60,7 +60,9 @@ jobs:
       architecture: x64
       dockerfile_path: tools/ci_build/github/linux/docker/Dockerfile.manylinux2_28_cpu
       docker_image_repo: onnxruntimecpubuildpythonx64
-      extra_build_flags: '--use_binskim_compliant_compile_flags --build_wheel --build_nuget --enable_transformers_tool_test --cmake_extra_defines onnxruntime_BUILD_BENCHMARKS=ON onnxruntime_RUN_MLAS_TESTS=ON'
+      # Builds the EP op conformance runner and runs its unit tests, to cover the runner on Linux; no EP runs the
+      # cases through it here.
+      extra_build_flags: '--use_binskim_compliant_compile_flags --build_wheel --build_nuget --enable_transformers_tool_test --cmake_extra_defines onnxruntime_BUILD_BENCHMARKS=ON onnxruntime_RUN_MLAS_TESTS=ON onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON'
       python_path_prefix: 'PATH=/opt/python/cp311-cp311/bin:$PATH' # $ needs escaping in single quotes
       run_go_tests: true
       job_identifier: build-linux-x64-release

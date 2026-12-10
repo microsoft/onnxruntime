@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from unittest import mock
 
 from create_cases_from_json import case_directory_name
 from package_kit import create as create_kit
+from package_kit import ignore_build_artifacts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -79,6 +81,31 @@ class KitTest(unittest.TestCase):
         self.assertEqual({path.name for path in (output / "cases").iterdir()}, expected_cases)
         self.assertFalse(list(output.rglob("*.py")))
         self.assertFalse(list(output.rglob("*.dll")))
+
+    def test_build_artifacts_are_not_copied(self):
+        source = self.root / "src"
+        for directory in ("runner/ort_include", "library/__pycache__", "build/CMakeFiles", "library"):
+            (source / directory).mkdir(parents=True, exist_ok=True)
+        (source / "build/CMakeCache.txt").write_text("")
+        self.assertEqual(ignore_build_artifacts(str(source / "runner"), ["main.cc", "ort_include"]), {"ort_include"})
+        self.assertEqual(ignore_build_artifacts(str(source / "library"), ["case.cc", "__pycache__"]), {"__pycache__"})
+        self.assertEqual(ignore_build_artifacts(str(source), ["build", "library", "CMakeLists.txt"]), {"build"})
+
+    def test_dependencies_match_ort(self):
+        # The kit builds its dependencies from source, so they must be the versions ORT is built and tested with.
+        # ORT pins SHA-1 archive hashes and the kit SHA-256, so the archive URLs are compared.
+        deps = {}
+        for line in (ROOT.parents[2] / "cmake/deps.txt").read_text(encoding="utf-8").splitlines():
+            if line and not line.startswith("#"):
+                name, url, _ = line.split(";")
+                deps[name] = url
+        kit = (ROOT / "src/CMakeLists.txt").read_text(encoding="utf-8")
+        declared = dict(re.findall(r"FetchContent_Declare\((\w+)\s+URL\s+(\S+)", kit))
+        self.assertTrue(declared)
+        deps_names = {"nlohmann_json": "json"}
+        for name, url in declared.items():
+            with self.subTest(dependency=name):
+                self.assertEqual(url, deps[deps_names.get(name, name)])
 
     def test_missing_headers_rejected(self):
         output = self.root / "kit"

@@ -39,7 +39,9 @@ float32 inference defaults, so tests that rely on those defaults can omit `compa
 
 The node's domain and its opset import use the same domain; `opset` is the version within that domain, not always the
 ONNX opset. For example, `"domain": "com.microsoft"`, `"operator": "Gelu"`, and `"opset": 1` select the ORT contrib
-Gelu operator. Omitting `domain` or spelling the ONNX domain as `""` or `"ai.onnx"` produces identical cases.
+Gelu operator. Omitting `domain` or spelling the ONNX domain as `""` or `"ai.onnx"` produces identical cases. A case in
+another domain also imports the ONNX domain at opset 21: ORT offers a model to EPs that prefer the NHWC layout, such as
+WebGPU, only if it imports a version of the ONNX domain that ORT's layout transformer supports.
 
 All tensors are float32. Dimensions are nonnegative integers; the value count must equal the product of the
 dimensions. A scalar has `shape: []` and one value; a zero-sized tensor has no values. Values must remain finite after

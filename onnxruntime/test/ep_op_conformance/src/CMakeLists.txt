@@ -94,8 +94,12 @@ endif()
 # Configuration for this project's targets.
 function(ep_op_conformance_configure target)
   target_compile_features(${target} PRIVATE cxx_std_${ep_op_conformance_cxx_standard})
+  # Warnings are errors; a newer compiler's new warnings can be ignored with cmake --compile-no-warning-as-error.
+  set_target_properties(${target} PROPERTIES COMPILE_WARNING_AS_ERROR ON)
   if(MSVC)
-    target_compile_options(${target} PRIVATE /W4 /WX)
+    target_compile_options(${target} PRIVATE /W4)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra)
   endif()
 endfunction()
 

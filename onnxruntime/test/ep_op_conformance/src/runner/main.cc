@@ -143,6 +143,9 @@ class OrtCaseSession : public CaseSession {
 
       auto outputs = session_.Run(Ort::RunOptions{nullptr}, input_names.data(), values.data(), values.size(),
                                   names.data(), names.size());
+      if (outputs.size() != output_names.size()) {
+        return Status::Error("Session returned an unexpected number of outputs");
+      }
       std::vector<Tensor> results;
       for (size_t index = 0; index < outputs.size(); ++index) {
         if (!outputs[index].IsTensor()) {
@@ -191,6 +194,7 @@ class PluginEpCaseRunner : public EpCaseRunner {
   PluginEpCaseRunner(Ort::Env& env, const Profile& profile, const fs::path& library)
       : EpCaseRunner(profile.ep_name, profile.skips),
         env_(env),
+        registration_name_(profile.plugin->registration_name),
         options_(profile.options.begin(), profile.options.end()) {
     const auto& plugin = *profile.plugin;
     std::set<const OrtEpDevice*> existing_devices;
@@ -212,12 +216,20 @@ class PluginEpCaseRunner : public EpCaseRunner {
     devices_.push_back(matching[plugin.device_index]);
   }
 
+  // Unregisters the plugin library, so that an error from releasing its EP factories is reported. When the environment
+  // is destroyed instead, such errors are ignored.
+  void Unregister() {
+    devices_.clear();
+    env_.UnregisterExecutionProviderLibrary(registration_name_.c_str());
+  }
+
  private:
   Result<SessionOrSkip> CreateSession(const Case& test_case, const SessionSettings& settings) override {
     return CreateOrtSession(env_, test_case, settings, devices_, options_);
   }
 
   Ort::Env& env_;
+  std::string registration_name_;
   std::unordered_map<std::string, std::string> options_;
   std::vector<Ort::ConstEpDevice> devices_;
 };
@@ -270,6 +282,7 @@ int Main(int argc, char** argv) try {
 
   std::cerr << (passed ? "PASS" : "FAIL") << ": " << report.passed << " passed, " << report.failed << " failed, "
             << report.skipped << " skipped, " << report.unmatched_skips.size() << " unmatched skips" << std::endl;
+  runner.Unregister();
   return passed ? 0 : 1;
 } catch (const ort_ep_op_conformance::UsageError& error) {
   std::cerr << error.what() << '\n'
