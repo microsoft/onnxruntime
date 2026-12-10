@@ -149,19 +149,24 @@ DEFAULT_OP_BLOCK_LIST = [
 ALWAYS_FLOAT_INPUTS = {"Resize": [2], "GroupNorm": [1, 2], "SkipGroupNorm": [1, 2]}
 
 
-def _omit_empty_resize_scales(graph: GraphProto):
+def _omit_empty_resize_scales(graph: GraphProto, outer_empty: frozenset[str] = frozenset()):
     """Leave out an empty constant `scales` of Resize when `sizes` is given (Resize-13+, where both are optional).
 
     An empty `scales` only means "not given" while it is a constant. The Cast that keeps `scales` in float32 hides
     that it is empty, and the converted model then fails to load ("Either `sizes` or `scales` must be provided, but
-    not both of them"). An empty input name is how the ONNX spec leaves an optional input out.
+    not both of them"). An empty input name is how the ONNX spec leaves an optional input out. A subgraph also sees
+    the empty constants of its enclosing graphs (`outer_empty`), unless it defines the same name itself.
     """
-    empty = {t.name for t in graph.initializer if 0 in t.dims}
+    local = {i.name for i in graph.input} | {t.name for t in graph.initializer}
+    local.update(o for n in graph.node for o in n.output)
+    empty = set(outer_empty - local)
+    empty.update(t.name for t in graph.initializer if 0 in t.dims)
     for node in graph.node:
         if node.op_type == "Constant" and node.domain in ("", "ai.onnx"):
             for attr in node.attribute:
                 if attr.name == "value" and attr.type == AttributeProto.TENSOR and 0 in attr.t.dims:
                     empty.add(node.output[0])
+    visible = frozenset(empty)
     for node in graph.node:
         if (
             node.op_type == "Resize"
@@ -173,10 +178,10 @@ def _omit_empty_resize_scales(graph: GraphProto):
             node.input[2] = ""
         for attr in node.attribute:
             if attr.type == AttributeProto.GRAPH:
-                _omit_empty_resize_scales(attr.g)
+                _omit_empty_resize_scales(attr.g, visible)
             elif attr.type == AttributeProto.GRAPHS:
                 for subgraph in attr.graphs:
-                    _omit_empty_resize_scales(subgraph)
+                    _omit_empty_resize_scales(subgraph, visible)
 
 
 class InitializerTracker:
