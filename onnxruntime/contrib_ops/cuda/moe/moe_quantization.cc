@@ -422,6 +422,36 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
                             "ORT_DISABLE_MOE_GEMV_TC", 0, 0, 1) != 0) {
     moe_tc_min_rows_ = 0;
   }
+  if (const auto w4a8_cfg = op_kernel_info.GetConfigOptions().GetConfigEntry(kQMoEW4A8PrefillConfig);
+      w4a8_cfg.has_value() && !w4a8_cfg->empty()) {
+    std::string val = *w4a8_cfg;
+    std::transform(val.begin(), val.end(), val.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (val == "auto") {
+      w4a8_prefill_min_rows_ = -1;
+      w4a8_prefill_act_mode_ = 2;
+    } else if (val == "0" || val == "off" || val == "false" || val == "disabled") {
+      w4a8_prefill_min_rows_ = 0;
+    } else if (val == "1" || val == "on" || val == "true" || val == "hybrid") {
+      w4a8_prefill_min_rows_ = 128;
+      w4a8_prefill_act_mode_ = 2;
+    } else if (val == "row" || val == "per_row") {
+      w4a8_prefill_min_rows_ = 128;
+      w4a8_prefill_act_mode_ = 0;
+    } else if (val == "group" || val == "per_group") {
+      w4a8_prefill_min_rows_ = 128;
+      w4a8_prefill_act_mode_ = 1;
+    } else {
+      char* end = nullptr;
+      const long parsed = std::strtol(val.c_str(), &end, 10);
+      ORT_ENFORCE(end != val.c_str() && *end == '\0' && parsed >= 0 && parsed <= std::numeric_limits<int>::max(),
+                  kQMoEW4A8PrefillConfig,
+                  " must be 'auto', '0'/'off', '1'/'on'/'hybrid', 'row', 'group', or a non-negative integer, got '",
+                  *w4a8_cfg, "'.");
+      w4a8_prefill_min_rows_ = static_cast<int>(parsed);
+      w4a8_prefill_act_mode_ = 2;
+    }
+  }
   const auto configured_disable_int3_tc_prefill =
       op_kernel_info.GetConfigOptions().GetConfigEntry(kQMoEDisableInt3TensorCorePrefillConfig);
   if (configured_disable_int3_tc_prefill.has_value()) {
@@ -3054,6 +3084,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   }
 
   quant_params.tensor_core_min_rows = moe_tc_min_rows_;
+  quant_params.w4a8_prefill_min_rows = w4a8_prefill_min_rows_;
+  quant_params.w4a8_prefill_act_mode = w4a8_prefill_act_mode_;
   Tensor* output = context->Output(0, input->Shape());
 
   // ---------------------------------------------------------------------------
