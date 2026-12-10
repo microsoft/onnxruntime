@@ -69,6 +69,10 @@ jobs:
           - image: onnxruntimecpubuildpythonx64
             runner: ort-github-linux-16-amd-wcus-ss
             dockerfile: Dockerfile.manylinux2_28_webgpu
+          - image: onnxruntimewebgpuplugin
+            runner: ort-github-linux-16-amd-wcus-ss
+            dockerfile: inference/shared/python/webgpu/Dockerfile
+            family: cpu_x64_almalinux8_gcc14
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout source
