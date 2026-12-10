@@ -138,9 +138,15 @@ Status GenerateShaderCode8x8x8(ShaderHelper& shader, const ShaderVariableHelper&
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k),
                              WGSL_TEMPLATE_VARIABLE(a, a),
                              WGSL_TEMPLATE_VARIABLE(b, b),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(b1, nullptr),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(b2, nullptr),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_t, lora_t),
                              WGSL_TEMPLATE_VARIABLE(output, output),
-                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(output1, nullptr),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(output2, nullptr),
+                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(scales_b1, nullptr),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(scales_b2, nullptr));
 }
 
 Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
@@ -268,6 +274,7 @@ class SubgroupMatrixMatMulNBitsBatchedDownProgram final
                                WGSL_TEMPLATE_VARIABLE(b, b),
                                WGSL_TEMPLATE_VARIABLE(b1, b1),
                                WGSL_TEMPLATE_VARIABLE(b2, b2),
+                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_t, nullptr),
                                WGSL_TEMPLATE_VARIABLE(output, output),
                                WGSL_TEMPLATE_VARIABLE(output1, output1),
                                WGSL_TEMPLATE_VARIABLE(output2, output2),
