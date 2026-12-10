@@ -792,7 +792,9 @@ __device__ __forceinline__ uint2 LoadWeightU2Streaming(const void* ptr) {
 
 __device__ __forceinline__ uint32_t DecodeNvfp4ByteBf16x2(uint32_t b, uint32_t scale_splat_bf16x2) {
   uint32_t bits;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) && \
+    defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
     (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL))
   // Native Blackwell SM120a/SM120f E2M1x2 -> BF16x2 hardware conversion (1 instruction vs 7 ALU/PRMT).
   asm("{\n"
