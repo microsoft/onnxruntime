@@ -40,6 +40,7 @@ fn write_qlora_output(offset: u32, value: output_element_t) {
 
 
 #include "quantization/dp4a_matmul_common.wgsl.template"
+alias dp4a_scale_t = mul_precision;
 
 const double_tile_size_k_vec = 2 * tile_size_k_vec;
 
@@ -56,7 +57,7 @@ var<workgroup> inter_results: array<array<acc_element_t, tile_size_k_vec>, tile_
 var<workgroup> tile_A : array<vec4<u32>, double_tile_size_k_vec>;
 // double_tile_size_k_vec * 16 / 128
 const scale_a_size_in_tile_a = double_tile_size_k_vec / 8;
-var<workgroup> scale_A : array<output_element_t, scale_a_size_in_tile_a>;
+var<workgroup> scale_A : array<f32, scale_a_size_in_tile_a>;
 
 fn loadSHMA(batch: u32, a_global: u32, kidx_v: u32, col: u32)
 {
@@ -74,16 +75,18 @@ fn loadSHMA(batch: u32, a_global: u32, kidx_v: u32, col: u32)
 }
 
 #if has_qlora_down
-// Eight extra workgroups compute rank 32 from the same quantized activation.
+// Eight extra workgroups per input row compute rank 32 from the same quantized activation.
 // The next dispatch consumes both outputs, so no cross-workgroup barrier is needed.
 fn qlora_down(group: u32, local_idx: u32) {
-    let batch = group / 8u;
+    let row = group / 8u;
+    let batch = row / uniforms.M;
+    let a_global = row % uniforms.M;
     let rank_base = (group % 8u) * 4u;
     let lane = local_idx % 32u;
     let rank = local_idx / 32u;
     var partial = f32(0);
     for (var start = 0u; start < uniforms.K32; start += 32u) {
-        if (local_idx < 64u) { loadSHMA(batch, 0u, start * 2u, local_idx); }
+        if (local_idx < 64u) { loadSHMA(batch, a_global, start * 2u, local_idx); }
         workgroupBarrier();
         let block = start + lane;
         if (block < uniforms.K32) {
@@ -92,7 +95,7 @@ fn qlora_down(group: u32, local_idx: u32) {
             let w0 = lora_a.getByOffset(offset * 2u) ^ vec4<u32>(0x80808080u);
             let w1 = lora_a.getByOffset(offset * 2u + 1u) ^ vec4<u32>(0x80808080u);
             partial += SDP8AI(tile_A[lane * 2u], w0, tile_A[lane * 2u + 1u], w1,
-                             scale_A[lane / 4u] * lora_a_scales.getByOffset(offset));
+                             dp4a_scale_t(scale_A[lane / 4u]) * dp4a_scale_t(lora_a_scales.getByOffset(offset)));
         }
         workgroupBarrier();
     }
@@ -101,7 +104,7 @@ fn qlora_down(group: u32, local_idx: u32) {
     if (local_idx < 4u) {
         var sum = f32(0);
         for (var i = 0u; i < 32u; i++) { sum += inter_results[local_idx][i]; }
-        lora_down.setByOffset(batch * 32u + rank_base + local_idx, sum);
+        lora_down.setByOffset(row * 32u + rank_base + local_idx, output_element_t(sum));
     }
 }
 #endif
@@ -110,7 +113,7 @@ $MAIN {
 #if has_qlora_down
     let base_groups = uniforms.batch_count * uniforms.dispatch_M * uniforms.num_N_tile;
     // Normalization may pad the dispatch beyond the eight adapter groups per batch.
-    if (workgroup_idx >= base_groups + uniforms.batch_count * 8u) {
+    if (workgroup_idx >= base_groups + uniforms.batch_count * uniforms.M * 8u) {
         return;
     }
     if (workgroup_idx >= base_groups) {
@@ -228,14 +231,14 @@ $MAIN {
                 let b_value = b.getByOffset(b_offset);
                 let own_b = DequantizedFrom4BitsTo8Bits(b_value.xy, zero);
                 let own_b1 = DequantizedFrom4BitsTo8Bits(b_value.zw, zero);
-                inter_results[row_offset + local_row][local_col] += SDP8AI(own_a, own_b, own_a1, own_b1, own_scale_a * own_scale_b);
+                inter_results[row_offset + local_row][local_col] += SDP8AI(own_a, own_b, own_a1, own_b1, dp4a_scale_t(own_scale_a) * dp4a_scale_t(own_scale_b));
 #elif n_bits == 8
                 let own_b = AlignWithZeroPoint(b.getByOffset(b_offset * 2));
                 let own_b1 = AlignWithZeroPoint(b.getByOffset(b_offset * 2 + 1));
 #if has_zero_points
-                inter_results[row_offset + local_row][local_col] += SDP8AI(own_a, own_b, own_a1, own_b1, own_scale_a * own_scale_b, zero);
+                inter_results[row_offset + local_row][local_col] += SDP8AI(own_a, own_b, own_a1, own_b1, dp4a_scale_t(own_scale_a) * dp4a_scale_t(own_scale_b), zero);
 #else
-                inter_results[row_offset + local_row][local_col] += SDP8AI(own_a, own_b, own_a1, own_b1, own_scale_a * own_scale_b);
+                inter_results[row_offset + local_row][local_col] += SDP8AI(own_a, own_b, own_a1, own_b1, dp4a_scale_t(own_scale_a) * dp4a_scale_t(own_scale_b));
 #endif
 
 #elif n_bits == 2
@@ -247,7 +250,7 @@ $MAIN {
                 let own_b = DequantizedFrom2BitsTo8Bits(b_value.x);
                 let own_b1 = DequantizedFrom2BitsTo8Bits(b_value.y);
 #endif
-                inter_results[row_offset + local_row][local_col] += SDP8AI(own_a, own_b, own_a1, own_b1, own_scale_a * own_scale_b);
+                inter_results[row_offset + local_row][local_col] += SDP8AI(own_a, own_b, own_a1, own_b1, dp4a_scale_t(own_scale_a) * dp4a_scale_t(own_scale_b));
 #endif
             }
         }

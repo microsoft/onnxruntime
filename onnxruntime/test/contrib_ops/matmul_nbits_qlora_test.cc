@@ -1,7 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
+#include <cmath>
 #include <string_view>
+#include <tuple>
+#include <utility>
 
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
@@ -25,7 +29,7 @@ namespace onnxruntime::test {
 template <typename T>
 void RunEmptyAndActiveAdapters() {
   // Scalar output, a two-column tail, and a partial wide tile.
-  for (const auto& [m, n] : {std::pair<int64_t, int64_t>{1, 1}, {2, 2}, {37, 129}}) {
+  for (const auto& [m, n] : {std::pair<int64_t, int64_t>{1, 1}, {2, 2}, {4, 2}, {5, 2}, {37, 129}}) {
     SCOPED_TRACE(MakeString("M=", m, ", N=", n));
     for (auto ranks : {std::pair{0, 0}, {0, 1}, {32, 0}, {32, 1}}) {
       auto ep = DefaultWebGpuExecutionProvider();
@@ -51,6 +55,274 @@ void RunEmptyAndActiveAdapters() {
 
 TEST(MatMulNBitsQLoRA, EmptyAndActiveAdapters) { RunEmptyAndActiveAdapters<MLFloat16>(); }
 TEST(MatMulNBitsQLoRA, EmptyAndActiveAdaptersFp32) { RunEmptyAndActiveAdapters<float>(); }
+
+TEST(MatMulNBitsQLoRA, SmallMJointDownFp16) {
+  constexpr int64_t k = 2048, n = 16;
+  for (const int64_t batch : {1, 2}) {
+    for (const int64_t m : {1, 2, 4}) {
+      SCOPED_TRACE(MakeString("batch=", batch, ", M=", m));
+      OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
+      test.AddAttribute<int64_t>("K", k);
+      test.AddAttribute<int64_t>("N", n);
+      test.AddAttribute<int64_t>("accuracy_level", 4);
+      std::vector<MLFloat16> x(batch * m * k);
+      std::vector<MLFloat16> expected(batch * m * n);
+      for (int64_t row = 0; row < batch * m; ++row) {
+        std::fill_n(x.begin() + row * k, k, MLFloat16(static_cast<float>(row + 1)));
+        std::fill_n(expected.begin() + row * n, n, MLFloat16(static_cast<float>(32 * (row + 1))));
+      }
+      test.AddInput<MLFloat16>("X", {batch, m, k}, x);
+      test.AddInput<uint8_t>("W", {n, k / 32, 16}, std::vector<uint8_t>(n * k / 2, 0x99), true);
+      test.AddInput<MLFloat16>("S", {n, k / 32}, std::vector<MLFloat16>(n * k / 32, MLFloat16(1.0f / 128)), true);
+      test.AddInput<uint8_t>("AQ", {32, k / 32, 32}, std::vector<uint8_t>(32 * k, 129));
+      test.AddInput<MLFloat16>("AS", {32, k / 32}, std::vector<MLFloat16>(k, MLFloat16(1.0f / 128)));
+      test.AddInput<uint8_t>("BQ", {n, 1, 32}, std::vector<uint8_t>(n * 32, 129));
+      test.AddInput<MLFloat16>("BS", {n, 1}, std::vector<MLFloat16>(n, MLFloat16(1.0f / 32)));
+      test.AddOutput<MLFloat16>("Y", {batch, m, n}, expected);
+      test.SetOutputAbsErr("Y", 0.1f);
+      std::vector<std::unique_ptr<IExecutionProvider>> eps;
+      eps.push_back(DefaultWebGpuExecutionProvider());
+      test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    }
+  }
+}
+
+TEST(MatMulNBitsQLoRA, Fp16SmallMDp4a) {
+  constexpr int64_t k = 2048;
+  for (const int64_t batch : {1, 2}) {
+    for (const int64_t m : {1, 2, 3}) {
+      for (const int64_t n : {16, 17, 128}) {
+        for (const bool active : {false, true}) {
+          SCOPED_TRACE(MakeString("batch=", batch, ", M=", m, ", N=", n, ", active=", active));
+          OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
+          test.AddAttribute<int64_t>("K", k);
+          test.AddAttribute<int64_t>("N", n);
+          test.AddAttribute<int64_t>("accuracy_level", 4);
+          std::vector<MLFloat16> x(batch * m * k);
+          std::vector<MLFloat16> expected(batch * m * n);
+          for (int64_t row = 0; row < batch * m; ++row) {
+            const float row_scale = static_cast<float>(row + 1) / 8.0f;
+            std::fill_n(x.begin() + row * k, k, MLFloat16(row_scale));
+            std::fill_n(expected.begin() + row * n, n,
+                        MLFloat16((active ? 32.0f : 16.0f) * row_scale));
+          }
+          test.AddInput<MLFloat16>("X", {batch, m, k}, x);
+          test.AddInput<uint8_t>("W", {n, k / 32, 16}, std::vector<uint8_t>(n * k / 2, 0x99), true);
+          test.AddInput<MLFloat16>("S", {n, k / 32}, std::vector<MLFloat16>(n * k / 32, MLFloat16(1.0f / 128)), true);
+          test.AddInput<uint8_t>("AQ", {active ? 32 : 0, k / 32, 32},
+                                 std::vector<uint8_t>(active ? 32 * k : 0, 129));
+          test.AddInput<MLFloat16>("AS", {32, k / 32}, std::vector<MLFloat16>(k, MLFloat16(1.0f / 128)));
+          test.AddInput<uint8_t>("BQ", {n, active ? 1 : 0, 32},
+                                 std::vector<uint8_t>(active ? n * 32 : 0, 129));
+          test.AddInput<MLFloat16>("BS", {n, 1}, std::vector<MLFloat16>(n, MLFloat16(1.0f / 32)));
+          test.AddOutput<MLFloat16>("Y", {batch, m, n}, expected);
+          test.SetOutputAbsErr("Y", 0.5f);
+          std::vector<std::unique_ptr<IExecutionProvider>> eps;
+          eps.push_back(DefaultWebGpuExecutionProvider());
+          test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+        }
+      }
+    }
+  }
+}
+
+TEST(MatMulNBitsQLoRA, BatchedSubgroupMatrixDownRowTails) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Requires direct adapter capability inspection.";
+#else
+  auto probe = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(probe, nullptr);
+  const auto& gpu = webgpu::WebGpuContextFactory::GetContext(probe->GetDeviceId());
+  const auto& adapter = gpu.AdapterInfo();
+  const auto& configs = gpu.SubgroupMatrixConfigs();
+  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
+  const auto config = webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+      {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+      gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
+      {{kF16, kF32, 8, 8, 8, 32, false}});
+  if (!gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) || !config.has_value() ||
+      gpu.DeviceLimits().maxStorageBuffersPerShaderStage < 7) {
+    GTEST_SKIP() << "Requires the FP16 batched subgroup-matrix down configuration.";
+  }
+
+  constexpr int64_t n = 16;
+  for (const auto& [batch, m, k] : {std::tuple<int64_t, int64_t, int64_t>{1, 1, 32},
+                                    {1, 4, 32},
+                                    {1, 5, 32},
+                                    {1, 33, 64},
+                                    {1, 127, 96},
+                                    {1, 255, 32},
+                                    {2, 33, 64},
+                                    {1, 33, 2048},
+                                    {1, 128, 2048}}) {
+    SCOPED_TRACE(MakeString("batch=", batch, ", M=", m, ", K=", k));
+    OpTester test("MatMulNBitsQLoRAMlp", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", k);
+    test.AddAttribute<int64_t>("N", n);
+    test.AddAttribute<int64_t>("bits", 4);
+    test.AddAttribute<int64_t>("block_size", 32);
+    test.AddAttribute<int64_t>("lora_bits", 8);
+    test.AddAttribute<int64_t>("lora_block_size", 32);
+    test.AddAttribute<int64_t>("accuracy_level", 4);
+    test.AddAttribute("activation", "silu");
+    test.AddInput<MLFloat16>("A", {batch, m, k}, std::vector<MLFloat16>(batch * m * k, MLFloat16(1.0f)));
+    test.AddOptionalInputEdge<MLFloat16>();  // skip
+    test.AddOptionalInputEdge<MLFloat16>();  // norm_scale
+    for (int projection = 0; projection < 2; ++projection) {
+      test.AddInput<uint8_t>(MakeString("weight_", projection).c_str(), {n, k / 32, 16},
+                             std::vector<uint8_t>(n * k / 2, 0x88), true);
+      test.AddInput<MLFloat16>(MakeString("scales_", projection).c_str(), {n, k / 32},
+                               std::vector<MLFloat16>(n * k / 32, MLFloat16(1.0f)), true);
+      test.AddOptionalInputEdge<MLFloat16>();  // bias
+    }
+    for (int projection = 0; projection < 2; ++projection) {
+      test.AddInput<uint8_t>(MakeString("lora_A_", projection).c_str(), {32, k / 32, 32},
+                             std::vector<uint8_t>(32 * k, 129));
+      test.AddInput<MLFloat16>(MakeString("lora_A_scales_", projection).c_str(), {32, k / 32},
+                               std::vector<MLFloat16>(k, MLFloat16(1.0f / 32.0f)));
+      test.AddInput<uint8_t>(MakeString("lora_B_", projection).c_str(), {n, 1, 32},
+                             std::vector<uint8_t>(n * 32, 129));
+      test.AddInput<MLFloat16>(MakeString("lora_B_scales_", projection).c_str(), {n, 1},
+                               std::vector<MLFloat16>(n, MLFloat16(1.0f / 32.0f)));
+    }
+    const float up = static_cast<float>(k / 32);
+    const float expected = up * up / (1.0f + std::exp(-up));
+    test.AddOutput<MLFloat16>("Y", {batch, m, n}, std::vector<MLFloat16>(batch * m * n, MLFloat16(expected)));
+    test.SetOutputAbsErr("Y", 0.1f);
+
+    SessionOptions options;
+    options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+    auto ep = DefaultWebGpuExecutionProvider();
+    ASSERT_NE(ep, nullptr);
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(std::move(ep));
+    testing::internal::CaptureStderr();
+    test.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    const auto logs = testing::internal::GetCapturedStderr();
+    if (m <= contrib::webgpu::kMinMForTileOptimization) {
+      EXPECT_EQ(logs.find("SubgroupMatrixMatMulNBitsBatchedDown"), std::string::npos) << logs;
+    } else {
+      EXPECT_NE(logs.find("SubgroupMatrixMatMulNBitsBatchedDown"), std::string::npos) << logs;
+    }
+  }
+#endif
+}
+
+TEST(MatMulNBitsQLoRA, BatchedDP4ADownSmallPrefill) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Requires direct adapter capability inspection.";
+#else
+  auto probe = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(probe, nullptr);
+  if (!contrib::webgpu::HasDP4ADeviceSupport(probe->GetDeviceId())) {
+    GTEST_SKIP() << "Requires DP4A device support.";
+  }
+  constexpr int64_t k = 2048, n = 16;
+  for (const auto& [batch, m] : {std::pair<int64_t, int64_t>{1, 5}, {2, 33}, {1, 128}, {1, 255}, {1, 256}}) {
+    SCOPED_TRACE(MakeString("batch=", batch, ", M=", m));
+    OpTester test("MatMulNBitsQLoRAMlp", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", k);
+    test.AddAttribute<int64_t>("N", n);
+    test.AddAttribute<int64_t>("bits", 4);
+    test.AddAttribute<int64_t>("block_size", 32);
+    test.AddAttribute<int64_t>("lora_bits", 8);
+    test.AddAttribute<int64_t>("lora_block_size", 32);
+    test.AddAttribute<int64_t>("accuracy_level", 4);
+    test.AddAttribute("activation", "silu");
+    std::vector<MLFloat16> x(batch * m * k), expected(batch * m * n);
+    for (int64_t row = 0; row < batch * m; ++row) {
+      const float value = 1.0f + static_cast<float>(row % 3) * 0.25f;
+      std::fill_n(x.begin() + row * k, k, MLFloat16(value));
+      std::fill_n(expected.begin() + row * n, n, MLFloat16(4096.0f * value * value));
+    }
+    test.AddInput<MLFloat16>("A", {batch, m, k}, x);
+    test.AddOptionalInputEdge<MLFloat16>();  // skip
+    test.AddOptionalInputEdge<MLFloat16>();  // norm_scale
+    for (int projection = 0; projection < 2; ++projection) {
+      test.AddInput<uint8_t>(MakeString("weight_", projection).c_str(), {n, k / 32, 16},
+                             std::vector<uint8_t>(n * k / 2, 0x88), true);
+      test.AddInput<MLFloat16>(MakeString("scales_", projection).c_str(), {n, k / 32},
+                               std::vector<MLFloat16>(n * k / 32, MLFloat16(1.0f)), true);
+      test.AddOptionalInputEdge<MLFloat16>();  // bias
+    }
+    for (int projection = 0; projection < 2; ++projection) {
+      test.AddInput<uint8_t>(MakeString("lora_A_", projection).c_str(), {32, k / 32, 32},
+                             std::vector<uint8_t>(32 * k, 129));
+      test.AddInput<MLFloat16>(MakeString("lora_A_scales_", projection).c_str(), {32, k / 32},
+                               std::vector<MLFloat16>(k, MLFloat16(1.0f / 32.0f)));
+      test.AddInput<uint8_t>(MakeString("lora_B_", projection).c_str(), {n, 1, 32},
+                             std::vector<uint8_t>(n * 32, 129));
+      test.AddInput<MLFloat16>(MakeString("lora_B_scales_", projection).c_str(), {n, 1},
+                               std::vector<MLFloat16>(n, MLFloat16(1.0f / 32.0f)));
+    }
+    test.AddOutput<MLFloat16>("Y", {batch, m, n}, expected);
+    test.SetOutputAbsErr("Y", 0.1f);
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultWebGpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  }
+#endif
+}
+
+TEST(MatMulNBitsQLoRA, BatchedDP4AQkvDownSmallPrefill) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Requires direct adapter capability inspection.";
+#else
+  auto probe = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(probe, nullptr);
+  if (!contrib::webgpu::HasDP4ADeviceSupport(probe->GetDeviceId())) {
+    GTEST_SKIP() << "Requires DP4A device support.";
+  }
+  constexpr int64_t k = 2048, n = 16;
+  std::vector<uint8_t> aq(32 * k);
+  for (int64_t col = 0; col < 32 * k; ++col) aq[col] = col % 2 == 0 ? 129 : 127;
+  for (const auto& [batch, m] : {std::pair<int64_t, int64_t>{1, 5}, {2, 33}, {1, 128}, {1, 255}, {1, 256}}) {
+    SCOPED_TRACE(MakeString("batch=", batch, ", M=", m));
+    OpTester test("MatMulNBitsQLoRAQkv", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", k);
+    test.AddAttribute<int64_t>("Nq", n);
+    test.AddAttribute<int64_t>("Nkv", n);
+    test.AddAttribute<int64_t>("bits", 4);
+    test.AddAttribute<int64_t>("block_size", 32);
+    test.AddAttribute<int64_t>("lora_bits", 8);
+    test.AddAttribute<int64_t>("lora_block_size", 32);
+    test.AddAttribute<int64_t>("accuracy_level", 4);
+    std::vector<MLFloat16> x(batch * m * k), expected(batch * m * n);
+    for (int64_t row = 0; row < batch * m; ++row) {
+      const float sign = row % 2 == 0 ? 1.0f : -1.0f;
+      for (int64_t col = 0; col < k; ++col) x[row * k + col] = MLFloat16(col % 2 == 0 ? sign : -sign);
+      std::fill_n(expected.begin() + row * n, n, MLFloat16(64.0f * sign));
+    }
+    test.AddInput<MLFloat16>("A", {batch, m, k}, x);
+    test.AddOptionalInputEdge<MLFloat16>();  // skip
+    test.AddInput<MLFloat16>("norm_scale", {k}, std::vector<MLFloat16>(k, MLFloat16(1.0f)));
+    for (int projection = 0; projection < 3; ++projection) {
+      test.AddInput<uint8_t>(MakeString("weight_", projection).c_str(), {n, k / 32, 16},
+                             std::vector<uint8_t>(n * k / 2, 0x88), true);
+      test.AddInput<MLFloat16>(MakeString("scales_", projection).c_str(), {n, k / 32},
+                               std::vector<MLFloat16>(n * k / 32, MLFloat16(1.0f)), true);
+      test.AddOptionalInputEdge<MLFloat16>();  // bias
+    }
+    for (int projection = 0; projection < 3; ++projection) {
+      test.AddInput<uint8_t>(MakeString("lora_A_", projection).c_str(), {32, k / 32, 32}, aq);
+      test.AddInput<MLFloat16>(MakeString("lora_A_scales_", projection).c_str(), {32, k / 32},
+                               std::vector<MLFloat16>(k, MLFloat16(1.0f / 32.0f)));
+      test.AddInput<uint8_t>(MakeString("lora_B_", projection).c_str(), {n, 1, 32},
+                             std::vector<uint8_t>(n * 32, 129));
+      test.AddInput<MLFloat16>(MakeString("lora_B_scales_", projection).c_str(), {n, 1},
+                               std::vector<MLFloat16>(n, MLFloat16(1.0f / 32.0f)));
+    }
+    for (const char* output : {"Q", "K", "V"}) {
+      test.AddOutput<MLFloat16>(output, {batch, m, n}, expected);
+      test.SetOutputAbsErr(output, 0.1f);
+    }
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultWebGpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  }
+#endif
+}
 
 TEST(MatMulNBitsQLoRA, FusedEmptyAdaptersRejectMalformedBaseWeights) {
   for (bool qkv : {false, true}) {
@@ -183,43 +455,46 @@ TEST(MatMulNBitsQLoRA, PrefillSubgroupMatrixCancellation) {
   if (!gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) || !config.has_value()) {
     GTEST_SKIP() << "Requires a compatible FP16 subgroup-matrix configuration.";
   }
-  // Include a partial row tile; the dispatch assertion below prevents a fallback
-  // from hiding numerical failures in the subgroup-matrix kernel.
-  constexpr int64_t m = 65, k = 64, n = 128;
-  OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
-  test.AddAttribute<int64_t>("K", k);
-  test.AddAttribute<int64_t>("N", n);
-  test.AddAttribute<int64_t>("accuracy_level", 4);
-  test.AddInput<MLFloat16>("X", {1, m, k}, std::vector<MLFloat16>(m * k, MLFloat16(1.0f)));
-  test.AddInput<uint8_t>("W", {n, k / 32, 16}, std::vector<uint8_t>(n * k / 2, 0x99), true);
-  test.AddInput<MLFloat16>("S", {n, k / 32},
-                           std::vector<MLFloat16>(n * k / 32, MLFloat16(16.0f)), true);
-  // Base=1024, T[0]=1/16 and T[16]=1. The two matrix K steps contribute
-  // +0.5 and -1024. Accumulating directly into the FP16 base loses the 0.5.
-  std::vector<uint8_t> aq(32 * k, 128), bq(n * 32, 128);
-  std::vector<MLFloat16> as(k, MLFloat16(1.0f));
-  for (const int64_t rank : {0, 16}) {
-    std::fill_n(aq.begin() + rank * k, k, uint8_t{129});
-    std::fill_n(as.begin() + rank * (k / 32), k / 32, MLFloat16(rank == 0 ? 1.0f / 1024 : 1.0f / 64));
-  }
-  for (int64_t col = 0; col < n; ++col) {
-    bq[col * 32] = 129;
-    bq[col * 32 + 16] = 0;
-  }
-  test.AddInput<uint8_t>("AQ", {32, k / 32, 32}, aq);
-  test.AddInput<MLFloat16>("AS", {32, k / 32}, as);
-  test.AddInput<uint8_t>("BQ", {n, 1, 32}, bq);
-  test.AddInput<MLFloat16>("BS", {n, 1}, std::vector<MLFloat16>(n, MLFloat16(8.0f)));
-  test.AddOutput<MLFloat16>("Y", {1, m, n}, std::vector<MLFloat16>(m * n, MLFloat16(0.5f)));
+  // Exercise the partial row tile and the larger D3D12 wave32 prefill tile.
+  // The dispatch assertion prevents a fallback from hiding numerical failures.
+  constexpr int64_t n = 128;
+  for (const auto& [m, k] : {std::pair<int64_t, int64_t>{65, 64}, {128, 2048}, {1024, 2048}}) {
+    SCOPED_TRACE(MakeString("M=", m, ", K=", k));
+    OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", k);
+    test.AddAttribute<int64_t>("N", n);
+    test.AddAttribute<int64_t>("accuracy_level", 4);
+    test.AddInput<MLFloat16>("X", {1, m, k}, std::vector<MLFloat16>(m * k, MLFloat16(1.0f)));
+    test.AddInput<uint8_t>("W", {n, k / 32, 16}, std::vector<uint8_t>(n * k / 2, 0x99), true);
+    test.AddInput<MLFloat16>("S", {n, k / 32},
+                             std::vector<MLFloat16>(n * k / 32, MLFloat16(1024.0f / static_cast<float>(k))), true);
+    // Base=1024, T[0]=1/16 and T[16]=1. The two matrix K steps contribute
+    // +0.5 and -1024. Accumulating directly into the FP16 base loses the 0.5.
+    std::vector<uint8_t> aq(32 * k, 128), bq(n * 32, 128);
+    std::vector<MLFloat16> as(k, MLFloat16(1.0f));
+    for (const int64_t rank : {0, 16}) {
+      std::fill_n(aq.begin() + rank * k, 64, uint8_t{129});
+      std::fill_n(as.begin() + rank * (k / 32), 2, MLFloat16(rank == 0 ? 1.0f / 1024 : 1.0f / 64));
+    }
+    for (int64_t col = 0; col < n; ++col) {
+      bq[col * 32] = 129;
+      bq[col * 32 + 16] = 0;
+    }
+    test.AddInput<uint8_t>("AQ", {32, k / 32, 32}, aq);
+    test.AddInput<MLFloat16>("AS", {32, k / 32}, as);
+    test.AddInput<uint8_t>("BQ", {n, 1, 32}, bq);
+    test.AddInput<MLFloat16>("BS", {n, 1}, std::vector<MLFloat16>(n, MLFloat16(8.0f)));
+    test.AddOutput<MLFloat16>("Y", {1, m, n}, std::vector<MLFloat16>(m * n, MLFloat16(0.5f)));
 
-  SessionOptions session_options;
-  session_options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
-  std::vector<std::unique_ptr<IExecutionProvider>> eps;
-  eps.push_back(std::move(ep));
-  testing::internal::CaptureStderr();
-  test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
-  const auto logs = testing::internal::GetCapturedStderr();
-  EXPECT_NE(logs.find("SubgroupMatrixMatMulNBitsQLoRAUp"), std::string::npos) << logs;
+    SessionOptions session_options;
+    session_options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultWebGpuExecutionProvider());
+    testing::internal::CaptureStderr();
+    test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    const auto logs = testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("SubgroupMatrixMatMulNBitsQLoRAUp"), std::string::npos) << logs;
+  }
 #endif
 }
 
@@ -473,7 +748,9 @@ void RunFp32DP4AQuantization(int64_t m) {
   test.AddInput<uint8_t>("BQ", {n, 1, 32}, bq);
   test.AddInput<float>("BS", {n, 1}, std::vector<float>(n, 1.0f));
   test.AddOutput<float>("Y", {batch, m, n}, expected);
-  test.SetOutputAbsErr("Y", 0.00001f);
+  // DP4A accumulates FP32 block products in a different order than the dense
+  // FP64 reference. The pre-change kernel differs by up to 0.0032 here.
+  test.SetOutputAbsErr("Y", 0.005f);
   test.SetOutputRelErr("Y", 0.00001f);
   std::vector<std::unique_ptr<IExecutionProvider>> eps;
   eps.push_back(DefaultWebGpuExecutionProvider());
@@ -484,6 +761,7 @@ TEST(MatMulNBitsQLoRA, DecodeJointDP4AQuantization) { RunFp32DP4AQuantization(1)
 
 TEST(MatMulNBitsQLoRA, SmallMPrefillDP4AQuantization) {
   RunFp32DP4AQuantization(2);
+  RunFp32DP4AQuantization(4);
 }
 
 TEST(MatMulNBitsQLoRA, NarrowKParallelReduction) {

@@ -24,9 +24,10 @@ class SubgroupMatrixMatMulNBitsProgram final : public Program<SubgroupMatrixMatM
                                    uint32_t tile_n, uint32_t tile_k,
                                    bool has_zero_points, bool has_bias,
                                    bool has_weight_idx, bool has_weight_idx_indirect, bool has_qlora_up,
-                                   bool has_tail_buffer)
-      : Program{has_qlora_up ? "SubgroupMatrixMatMulNBitsQLoRAUp"
-                             : (config.subgroupSize == 64 ? "SubgroupMatrixMatMulNBitsWave64" : "SubgroupMatrixMatMulNBits")},
+                                   bool has_tail_buffer, bool split_k)
+      : Program{split_k        ? "SubgroupMatrixMatMulNBitsSplitK"
+                : has_qlora_up ? "SubgroupMatrixMatMulNBitsQLoRAUp"
+                               : (config.subgroupSize == 64 ? "SubgroupMatrixMatMulNBitsWave64" : "SubgroupMatrixMatMulNBits")},
         nbits_(nbits),
         config_(config),
         tile_m_(tile_m),
@@ -37,7 +38,8 @@ class SubgroupMatrixMatMulNBitsProgram final : public Program<SubgroupMatrixMatM
         has_weight_idx_{has_weight_idx},
         has_weight_idx_indirect_{has_weight_idx_indirect},
         has_qlora_up_{has_qlora_up},
-        has_tail_buffer_{has_tail_buffer} {};
+        has_tail_buffer_{has_tail_buffer},
+        split_k_{split_k} {};
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"M", ProgramUniformVariableDataType::Uint32},
@@ -60,6 +62,7 @@ class SubgroupMatrixMatMulNBitsProgram final : public Program<SubgroupMatrixMatM
   bool has_weight_idx_indirect_;
   bool has_qlora_up_;
   bool has_tail_buffer_;
+  bool split_k_;
 };
 
 // Prepack one invocation's input. padded_M must cover every consumer's row tile.
@@ -84,7 +87,17 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
                                       const Tensor* lora_t = nullptr,
                                       const Tensor* lora_b = nullptr,
                                       const Tensor* lora_b_scales = nullptr,
-                                      uint32_t narrow_tile_m = 0);
+                                      uint32_t narrow_tile_m = 0,
+                                      bool split_k = false);
+
+// Pass null for the third projection to dispatch a pair.
+Status ApplyBatchedSubgroupMatrixQLoRADown(
+    const Tensor* a,
+    const Tensor* weights0, const Tensor* scales0, Tensor* output0,
+    const Tensor* weights1, const Tensor* scales1, Tensor* output1,
+    const Tensor* weights2, const Tensor* scales2, Tensor* output2,
+    uint32_t M, uint32_t N, uint32_t K, const SubgroupMatrixConfig& config,
+    onnxruntime::webgpu::ComputeContext& context);
 
 Status ApplySubgroupMatrixMatMulNBitsQLoRA(
     const Tensor* x, const Tensor* w, const Tensor* scales,

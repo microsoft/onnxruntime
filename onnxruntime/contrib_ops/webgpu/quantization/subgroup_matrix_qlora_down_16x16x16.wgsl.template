@@ -1,0 +1,45 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#use .getByOffset
+
+const kTileM = 32u;
+const kTileN = 32u;
+const kBlockK = 64u;
+const kWeightStride = kBlockK + 8u;
+var<workgroup> dequantized: array<f16, kTileN * kWeightStride>;
+
+$MAIN {
+    let m = workgroup_id.y * kTileM + (local_idx / 32u % 2u) * 16u;
+    let n = (local_idx / 64u) * 16u;
+    let split_start = workgroup_id.z * uniforms.split_size;
+    var accum: subgroup_matrix_result<f32, 16, 16>;
+
+    for (var k = split_start; k < split_start + uniforms.split_size; k += kBlockK) {
+        for (var packed = local_idx; packed < kTileN * kBlockK / 4u; packed += workgroup_size_x) {
+            let col = packed / (kBlockK / 4u);
+            let inner = packed % (kBlockK / 4u) * 4u;
+            let offset = col * uniforms.K + k + inner;
+            let bits = weights.getByOffset(offset / 4u);
+            let scale = f16(scales.getByOffset(offset / 32u));
+            let values = vec4<f16>(unpack4xU8(bits)) - vec4<f16>(128.0h);
+            let dst = col * kWeightStride + inner;
+            for (var i = 0u; i < 4u; i++) {
+                dequantized[dst + i] = values[i] * scale;
+            }
+        }
+        workgroupBarrier();
+
+        for (var inner = 0u; inner < kBlockK; inner += 16u) {
+            let lhs = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, 16>, row_major>(
+                &input_a, m * uniforms.K + k + inner, uniforms.K);
+            let rhs = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, col_major>(
+                &dequantized, n * kWeightStride + inner, kWeightStride);
+            accum = subgroupMatrixMultiplyAccumulate(lhs, rhs, accum);
+        }
+        workgroupBarrier();
+    }
+
+    subgroupMatrixStore<row_major>(&partials, (workgroup_id.z * uniforms.M + m) * kTileN + n,
+                                   accum, kTileN);
+}

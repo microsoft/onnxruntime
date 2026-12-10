@@ -77,6 +77,8 @@ Status GenerateShaderCode16x16x16(ShaderHelper& shader,
                              WGSL_TEMPLATE_PARAMETER(has_zero_points, has_zero_points),
                              WGSL_TEMPLATE_PARAMETER(n_bits, nbits),
                              WGSL_TEMPLATE_PARAMETER(output_type_i32, false),
+                             WGSL_TEMPLATE_PARAMETER(reuse_qlora_weights,
+                                                     config.subgroupSize == 32 && tile_size_m == 256 && tile_size_n == 64),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_k, config.K),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_m, config.M),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_n, config.N),
@@ -95,7 +97,7 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader,
                                  const ShaderVariableHelper& output,
                                  uint32_t nbits, const SubgroupMatrixConfig& config, bool has_zero_points, bool has_bias,
                                  bool has_weight_idx, bool has_weight_idx_indirect, bool has_qlora_up,
-                                 uint32_t tile_m, uint32_t tile_n, bool has_tail_buffer,
+                                 uint32_t tile_m, uint32_t tile_n, uint32_t tile_k, bool has_tail_buffer,
                                  const ShaderVariableHelper* lora_t) {
   return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_matmul_nbits_8x16x16.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(acc_f32, config.resultComponentType == wgpu::SubgroupMatrixComponentType::F32),
@@ -110,6 +112,7 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader,
                              WGSL_TEMPLATE_PARAMETER(sg_mat_k, config.K),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_m, config.M),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_n, config.N),
+                             WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
                              WGSL_TEMPLATE_PARAMETER(tile_m, tile_m),
                              WGSL_TEMPLATE_PARAMETER(tile_n, tile_n),
                              WGSL_TEMPLATE_VARIABLE(input_b, b),
@@ -120,10 +123,12 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader,
 
 Status GenerateShaderCode8x8x8(ShaderHelper& shader, const ShaderVariableHelper& a, const ShaderVariableHelper& b,
                                const ShaderVariableHelper& scales_b,
-                               const ShaderVariableHelper& output, uint32_t nbits, bool has_zero_points, bool has_bias,
+                               const ShaderVariableHelper& output, uint32_t nbits, bool fp32_accumulation, bool has_zero_points, bool has_bias,
                                bool has_weight_idx, bool has_weight_idx_indirect, bool has_qlora_up,
-                               const ShaderVariableHelper* lora_t) {
+                               bool split_k, const ShaderVariableHelper* lora_t) {
   return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_matmul_nbits_8x8x8.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(down_projection_count, 1),
+                             WGSL_TEMPLATE_PARAMETER(fp32_accumulation, fp32_accumulation),
                              WGSL_TEMPLATE_PARAMETER(has_bias, has_bias),
                              WGSL_TEMPLATE_PARAMETER(has_qlora_up, has_qlora_up),
                              WGSL_TEMPLATE_PARAMETER(has_weight_idx, has_weight_idx),
@@ -131,11 +136,18 @@ Status GenerateShaderCode8x8x8(ShaderHelper& shader, const ShaderVariableHelper&
                              WGSL_TEMPLATE_PARAMETER(has_zero_points, has_zero_points),
                              WGSL_TEMPLATE_PARAMETER(n_bits, nbits),
                              WGSL_TEMPLATE_PARAMETER(output_type_i32, false),
+                             WGSL_TEMPLATE_PARAMETER(split_k, split_k),
                              WGSL_TEMPLATE_VARIABLE(a, a),
                              WGSL_TEMPLATE_VARIABLE(b, b),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(b1, nullptr),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(b2, nullptr),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_t, lora_t),
                              WGSL_TEMPLATE_VARIABLE(output, output),
-                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(output1, nullptr),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(output2, nullptr),
+                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(scales_b1, nullptr),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(scales_b2, nullptr));
 }
 
 Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
@@ -164,12 +176,15 @@ Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader
   }
 
   if (config_.Is(8, 8, 8)) {
-    return GenerateShaderCode8x8x8(shader, a, b, scales_b, output, nbits_, has_zero_points_, has_bias_,
-                                   has_weight_idx_, has_weight_idx_indirect_, has_qlora_up_, lora_t);
+    return GenerateShaderCode8x8x8(shader, a, b, scales_b, output, nbits_,
+                                   config_.resultComponentType == wgpu::SubgroupMatrixComponentType::F32 &&
+                                       config_.componentType == wgpu::SubgroupMatrixComponentType::F16,
+                                   has_zero_points_, has_bias_,
+                                   has_weight_idx_, has_weight_idx_indirect_, has_qlora_up_, split_k_, lora_t);
   } else if (config_.Is(8, 16, 16)) {
     return GenerateShaderCode8x16x16(shader, b, scales_b, output, nbits_, config_, has_zero_points_, has_bias_,
                                      has_weight_idx_, has_weight_idx_indirect_, has_qlora_up_, tile_m_, tile_n_,
-                                     has_tail_buffer_, lora_t);
+                                     tile_k_, has_tail_buffer_, lora_t);
   } else if (config_.Is(16, 16, 16)) {
     return GenerateShaderCode16x16x16(shader, b, scales_b, output, nbits_, config_, tile_m_,
                                       tile_n_, tile_k_,
@@ -198,6 +213,91 @@ class SubgroupMatrixMatMulNBitsTailCopyProgram final : public Program<SubgroupMa
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"output_size", ProgramUniformVariableDataType::Uint32},
       {"output_offset", ProgramUniformVariableDataType::Uint32});
+};
+
+class SubgroupMatrixMatMulNBitsSplitKReduceProgram final
+    : public Program<SubgroupMatrixMatMulNBitsSplitKReduceProgram> {
+ public:
+  SubgroupMatrixMatMulNBitsSplitKReduceProgram() : Program{"SubgroupMatrixMatMulNBitsSplitKReduce"} {}
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    const auto& partials = shader.AddInput("partials", ShaderUsage::UseUniform);
+    const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
+    return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_matmul_nbits_split_k_reduce.wgsl.template",
+                               WGSL_TEMPLATE_VARIABLE(output, output),
+                               WGSL_TEMPLATE_VARIABLE(partials, partials));
+  }
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"size", ProgramUniformVariableDataType::Uint32});
+};
+
+class SubgroupMatrixQLoRADown16x16Program final : public Program<SubgroupMatrixQLoRADown16x16Program> {
+ public:
+  SubgroupMatrixQLoRADown16x16Program() : Program{"SubgroupMatrixQLoRADown16x16"} {}
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    shader.AddInput("input_a", ShaderUsage::None);
+    const auto& weights = shader.AddInput("weights", ShaderUsage::None);
+    const auto& scales = shader.AddInput("scales", ShaderUsage::None);
+    shader.AddOutput("partials", ShaderUsage::None);
+    return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_qlora_down_16x16x16.wgsl.template",
+                               WGSL_TEMPLATE_VARIABLE(scales, scales),
+                               WGSL_TEMPLATE_VARIABLE(weights, weights));
+  }
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
+      {"M", ProgramUniformVariableDataType::Uint32},
+      {"K", ProgramUniformVariableDataType::Uint32},
+      {"split_size", ProgramUniformVariableDataType::Uint32});
+};
+
+class SubgroupMatrixMatMulNBitsBatchedDownProgram final
+    : public Program<SubgroupMatrixMatMulNBitsBatchedDownProgram> {
+ public:
+  explicit SubgroupMatrixMatMulNBitsBatchedDownProgram(uint32_t count)
+      : Program{"SubgroupMatrixMatMulNBitsBatchedDown"}, count_{count} {}
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
+                                                   ShaderUsage::UseValueTypeAlias);
+    const auto& b = shader.AddInput("input_b", ShaderUsage::UseUniform);
+    const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::UseUniform);
+    const auto& b1 = shader.AddInput("input_b1", ShaderUsage::UseUniform);
+    const auto& scales_b1 = shader.AddInput("scales_b1", ShaderUsage::UseUniform);
+    const auto& b2 = count_ == 3 ? shader.AddInput("input_b2", ShaderUsage::UseUniform) : b1;
+    const auto& scales_b2 = count_ == 3 ? shader.AddInput("scales_b2", ShaderUsage::UseUniform) : scales_b1;
+    const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
+    const auto& output1 = shader.AddOutput("output1", ShaderUsage::UseUniform);
+    const auto& output2 = count_ == 3 ? shader.AddOutput("output2", ShaderUsage::UseUniform) : output1;
+    return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_matmul_nbits_8x8x8.wgsl.template",
+                               WGSL_TEMPLATE_PARAMETER(down_projection_count, count_),
+                               WGSL_TEMPLATE_PARAMETER(fp32_accumulation, true),
+                               WGSL_TEMPLATE_PARAMETER(has_bias, false),
+                               WGSL_TEMPLATE_PARAMETER(has_qlora_up, false),
+                               WGSL_TEMPLATE_PARAMETER(has_weight_idx, false),
+                               WGSL_TEMPLATE_PARAMETER(has_weight_idx_indirect, false),
+                               WGSL_TEMPLATE_PARAMETER(has_zero_points, false),
+                               WGSL_TEMPLATE_PARAMETER(n_bits, 8),
+                               WGSL_TEMPLATE_PARAMETER(output_type_i32, false),
+                               WGSL_TEMPLATE_PARAMETER(split_k, false),
+                               WGSL_TEMPLATE_VARIABLE(a, a),
+                               WGSL_TEMPLATE_VARIABLE(b, b),
+                               WGSL_TEMPLATE_VARIABLE(b1, b1),
+                               WGSL_TEMPLATE_VARIABLE(b2, b2),
+                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_t, nullptr),
+                               WGSL_TEMPLATE_VARIABLE(output, output),
+                               WGSL_TEMPLATE_VARIABLE(output1, output1),
+                               WGSL_TEMPLATE_VARIABLE(output2, output2),
+                               WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+                               WGSL_TEMPLATE_VARIABLE(scales_b1, scales_b1),
+                               WGSL_TEMPLATE_VARIABLE(scales_b2, scales_b2));
+  }
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
+      {"M", ProgramUniformVariableDataType::Uint32},
+      {"N", ProgramUniformVariableDataType::Uint32},
+      {"K", ProgramUniformVariableDataType::Uint32},
+      {"zero_blocks_per_col", ProgramUniformVariableDataType::Uint32},
+      {"num_N_tile", ProgramUniformVariableDataType::Uint32},
+      {"num_M_tile", ProgramUniformVariableDataType::Uint32},
+      {"weight_idx", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  uint32_t count_;
 };
 
 namespace {
@@ -295,7 +395,8 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
                                       const Tensor* lora_t,
                                       const Tensor* lora_b,
                                       const Tensor* lora_b_scales,
-                                      uint32_t narrow_tile_m) {
+                                      uint32_t narrow_tile_m,
+                                      bool split_k) {
   const bool has_zero_points = zero_points != nullptr;
   const bool has_bias = bias != nullptr;
   const bool has_weight_idx_indirect = weight_index_indirect != nullptr;
@@ -305,17 +406,44 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
                     "QLoRA up inputs must be provided together.");
 
   auto [tile_m, tile_n, tile_size_k, workgroup_size] = SelectMatMulNBitsTiling(config, M, N, K, has_bias);
+  constexpr uint32_t kQLoRA64x64SharedBytes = (64u * 64u + 2u * 64u * 32u) * sizeof(MLFloat16);
+  if (has_qlora_up && !has_bias && config.Is(8, 16, 16) && tile_m == 64 && tile_n == 64 &&
+      M >= 128 && K % 64 == 0 &&
+      context.AdapterInfo().backendType == wgpu::BackendType::D3D12 &&
+      context.AdapterInfo().architecture == std::string_view{"xe-2lpg"} &&
+      context.DeviceLimits().maxComputeWorkgroupStorageSize >= kQLoRA64x64SharedBytes) {
+    // Dequantize two adjacent blocks per barrier on the 64x64 adapter-up tile.
+    tile_size_k = 64;
+  }
+  constexpr uint32_t kQLoRA256x64SharedBytes =
+      (4096u + 256u * 32u + 4u * 16u * 16u + 64u * (32u + 8u)) * sizeof(MLFloat16);
+  if (has_qlora_up && config.Is(16, 16, 16) && config.subgroupSize == 32 &&
+      context.AdapterInfo().backendType == wgpu::BackendType::D3D12 &&
+      M >= 128 && M % 128 == 0 &&
+      context.DeviceLimits().maxComputeWorkgroupStorageSize >= kQLoRA256x64SharedBytes) {
+    // Four row waves share the dequantized base weights instead of splitting across columns.
+    tile_m = 256;
+    tile_n = 64;
+  }
   if (has_qlora_up && config.Is(16, 16, 16) && tile_m == 256) {
     // The fused rank-32 tile needs another 16 KiB of shared memory. Cap BK so the
     // wave64 base and up projections together stay within 32 KiB.
     tile_size_k = std::min(tile_size_k, 64u);
   }
   if (narrow_tile_m != 0) {
-    ORT_ENFORCE(config.Is(8, 16, 16) && nbits == 8 && N == 32 &&
+    ORT_ENFORCE((config.Is(8, 16, 16) || config.Is(8, 8, 8)) && nbits == 8 && N == 32 &&
                 narrow_tile_m % config.M == 0 && !has_bias && !has_qlora_up);
+    ORT_ENFORCE(!config.Is(8, 8, 8) || narrow_tile_m == 32);
     tile_m = narrow_tile_m;
-    tile_n = 32;
+    tile_n = config.Is(8, 8, 8) ? 64 : 32;
     workgroup_size = tile_m / config.M * config.subgroupSize;
+  }
+  // The narrow Apple down projection otherwise launches too few workgroups for the long K dimension.
+  constexpr uint32_t kSplitK = 8;
+  if (split_k) {
+    ORT_ENFORCE(config.Is(8, 8, 8) && narrow_tile_m == 32 && nbits == 8 && N == 32 &&
+                K % (kSplitK * 32) == 0 && a->IsDataType<MLFloat16>() && y->IsDataType<MLFloat16>() &&
+                !has_zero_points && !has_bias && !has_weight_idx && !has_qlora_up && !config.needsPrepack);
   }
   if (config.Is(8, 16, 16) && config.resultComponentType == wgpu::SubgroupMatrixComponentType::F32) {
     ORT_ENFORCE(narrow_tile_m != 0, "FP32 subgroup accumulation is implemented for the narrow QLoRA down tile.");
@@ -339,6 +467,14 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
 
   constexpr uint32_t kU32Components = 4;
   TensorShape y_shape{1, M, N};
+  Tensor partials;
+  Tensor* matmul_output = y;
+  TensorShape matmul_output_shape = y_shape;
+  if (split_k) {
+    matmul_output_shape = TensorShape{kSplitK, M, N};
+    partials = context.CreateGPUTensor(y->DataType(), matmul_output_shape);
+    matmul_output = &partials;
+  }
   // For the no-bias 8x16x16 path, a trailing partial M-tile is written via the same
   // branch-free fast path as an in-bounds tile, but into a small [tile_m, N]
   // padded buffer instead of `y` (which is too short by this point); the crop-copy
@@ -349,7 +485,7 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
                                (M % tile_m != 0);
   SubgroupMatrixMatMulNBitsProgram matmul_program{nbits, config, tile_m, tile_n, tile_size_k,
                                                   has_zero_points, has_bias, has_weight_idx,
-                                                  has_weight_idx_indirect, has_qlora_up, has_tail_buffer};
+                                                  has_weight_idx_indirect, has_qlora_up, has_tail_buffer, split_k};
   matmul_program.SetWorkgroupSize(workgroup_size);
 
   // Pin kernels running on variable-size adapters to the subgroup size they were written for.
@@ -359,20 +495,20 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
 
   uint32_t num_N_tile = CeilDiv(N, tile_n);
   uint32_t num_M_tile = CeilDiv(M, tile_m);
-  matmul_program.SetDispatchGroupSize(num_N_tile, num_M_tile, 1);
+  matmul_program.SetDispatchGroupSize(num_N_tile, num_M_tile, split_k ? kSplitK : 1);
 
   const int input_b_components = static_cast<int>(nbits == 4 ? kU32Components : 2 * kU32Components);
   matmul_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, 1},
                             {b, ProgramTensorMetadataDependency::TypeAndRank, input_b_components},
                             {scales, ProgramTensorMetadataDependency::TypeAndRank, 1}})
       .AddUniformVariables({{M}, {N}, {K}, {zero_blocks_per_col}, {num_N_tile}, {num_M_tile}, {weight_index}})
-      .AddOutput({y, ProgramTensorMetadataDependency::TypeAndRank, y_shape, 1})
+      .AddOutput({matmul_output, ProgramTensorMetadataDependency::TypeAndRank, matmul_output_shape, 1})
       .CacheHint(nbits,
                  static_cast<uint32_t>(config.componentType),
                  static_cast<uint32_t>(config.resultComponentType),
                  config.M, config.N, config.K, config.subgroupSize,
                  tile_m, tile_n, tile_size_k, has_zero_points, has_bias, has_weight_idx,
-                 has_weight_idx_indirect, has_qlora_up, has_tail_buffer);
+                 has_weight_idx_indirect, has_qlora_up, has_tail_buffer, split_k);
   if (has_zero_points) {
     matmul_program.AddInput({zero_points, ProgramTensorMetadataDependency::None, {(zero_points->Shape().Size() + 3) / 4}, 4});
   }
@@ -394,6 +530,18 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
     matmul_program.AddOutput({&tail_buffer, ProgramTensorMetadataDependency::None});
   }
   ORT_RETURN_IF_ERROR(context.RunProgram(matmul_program));
+
+  if (split_k) {
+    const uint32_t size = M * N;
+    constexpr uint32_t kWorkgroupSize = 128;
+    SubgroupMatrixMatMulNBitsSplitKReduceProgram reduce_program;
+    reduce_program.SetWorkgroupSize(kWorkgroupSize);
+    reduce_program.SetDispatchGroupSize(CeilDiv(size, kWorkgroupSize));
+    reduce_program.AddInput({&partials, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten})
+        .AddOutput({y, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten})
+        .AddUniformVariables({{size}});
+    ORT_RETURN_IF_ERROR(context.RunProgram(reduce_program));
+  }
 
   if (has_tail_buffer) {
     // Only the rows below `tail_rows` in `tail_buffer` were ever written by the
@@ -420,6 +568,67 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
   return Status::OK();
 }
 
+Status ApplyBatchedSubgroupMatrixQLoRADown(
+    const Tensor* a,
+    const Tensor* weights0, const Tensor* scales0, Tensor* output0,
+    const Tensor* weights1, const Tensor* scales1, Tensor* output1,
+    const Tensor* weights2, const Tensor* scales2, Tensor* output2,
+    uint32_t M, uint32_t N, uint32_t K, const SubgroupMatrixConfig& config,
+    onnxruntime::webgpu::ComputeContext& context) {
+  const uint32_t count = weights2 == nullptr ? 2 : 3;
+  ORT_RETURN_IF_NOT(N != 0 && N % 32 == 0 && K != 0 && K % 32 == 0 &&
+                        config.Is(8, 8, 8) && !config.needsPrepack &&
+                        (a->IsDataType<MLFloat16>() || a->IsDataType<float>()) &&
+                        config.componentType == (a->IsDataType<MLFloat16>()
+                                                     ? wgpu::SubgroupMatrixComponentType::F16
+                                                     : wgpu::SubgroupMatrixComponentType::F32) &&
+                        a->Shape().Size() == static_cast<int64_t>(M) * K &&
+                        context.DeviceLimits().maxStorageBuffersPerShaderStage >= (count == 3 ? 10u : 7u),
+                    "Invalid batched subgroup matrix QLoRA down configuration.");
+  const TensorShape weight_shape{N, K / 32, 32};
+  const TensorShape scale_shape{N, K / 32};
+  const Tensor* weights[] = {weights0, weights1, weights2};
+  const Tensor* scales[] = {scales0, scales1, scales2};
+  const Tensor* outputs[] = {output0, output1, output2};
+  for (uint32_t i = 0; i < count; ++i) {
+    ORT_RETURN_IF_NOT(weights[i]->Shape() == weight_shape && scales[i]->Shape() == scale_shape &&
+                          outputs[i]->DataType() == a->DataType() &&
+                          outputs[i]->Shape().Size() == static_cast<int64_t>(M) * N,
+                      "Invalid batched subgroup matrix QLoRA down tensors.");
+  }
+
+  if (M == 0) {
+    return Status::OK();
+  }
+
+  constexpr uint32_t kWorkgroupSize = 128;
+  constexpr uint32_t kTileM = 32;
+  constexpr uint32_t kTileN = 64;
+  SubgroupMatrixMatMulNBitsBatchedDownProgram program{count};
+  program.SetWorkgroupSize(kWorkgroupSize);
+  if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
+    program.SetSubgroupSize(config.subgroupSize);
+  }
+  program.SetDispatchGroupSize(CeilDiv(N, kTileN), CeilDiv(M, kTileM), count);
+  program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                     {weights0, ProgramTensorMetadataDependency::TypeAndRank, 8},
+                     {scales0, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                     {weights1, ProgramTensorMetadataDependency::TypeAndRank, 8},
+                     {scales1, ProgramTensorMetadataDependency::TypeAndRank, 1}});
+  if (count == 3) {
+    program.AddInputs({{weights2, ProgramTensorMetadataDependency::TypeAndRank, 8},
+                       {scales2, ProgramTensorMetadataDependency::TypeAndRank, 1}});
+  }
+  program.AddOutputs({{output0, ProgramTensorMetadataDependency::TypeAndRank, output0->Shape(), 1},
+                      {output1, ProgramTensorMetadataDependency::TypeAndRank, output1->Shape(), 1}});
+  if (count == 3) {
+    program.AddOutput({output2, ProgramTensorMetadataDependency::TypeAndRank, output2->Shape(), 1});
+  }
+  program.AddUniformVariables({{M}, {N}, {K}, {K / 32}, {1u}, {CeilDiv(M, kTileM)}, {0u}})
+      .CacheHint(config.subgroupSize, count);
+  return context.RunProgram(program);
+}
+
 Status ApplySubgroupMatrixMatMulNBitsQLoRA(
     const Tensor* x, const Tensor* w, const Tensor* scales,
     const Tensor* lora_a, const Tensor* lora_a_scales,
@@ -427,6 +636,39 @@ Status ApplySubgroupMatrixMatMulNBitsQLoRA(
     uint32_t M, uint32_t N, uint32_t K, const SubgroupMatrixConfig& config,
     const SubgroupMatrixConfig& down_config,
     onnxruntime::webgpu::ComputeContext& context, Tensor* t, Tensor* y) {
+  if (config.Is(16, 16, 16)) {
+    constexpr uint32_t kWorkgroupSize = 128;
+    constexpr uint32_t kRank = 32;
+    constexpr uint32_t kSplits = 8;
+    ORT_ENFORCE(config.subgroupSize == 32 && down_config.Is(16, 16, 16) &&
+                down_config.subgroupSize == 32 && M % 32 == 0 && K % (64 * kSplits) == 0 &&
+                down_config.componentType == wgpu::SubgroupMatrixComponentType::F16 &&
+                down_config.resultComponentType == wgpu::SubgroupMatrixComponentType::F32);
+    auto partials = context.CreateGPUTensor(DataTypeImpl::GetType<float>(), TensorShape{kSplits, M, kRank});
+    SubgroupMatrixQLoRADown16x16Program down;
+    down.SetWorkgroupSize(kWorkgroupSize).SetDispatchGroupSize(1, M / 32, kSplits);
+    if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
+      down.SetSubgroupSize(down_config.subgroupSize);
+    }
+    down.AddInputs({{x, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten},
+                    {lora_a, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4},
+                    {lora_a_scales, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten}})
+        .AddOutput({&partials, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten})
+        .AddUniformVariables({M, K, K / kSplits});
+    ORT_RETURN_IF_ERROR(context.RunProgram(down));
+
+    SubgroupMatrixMatMulNBitsSplitKReduceProgram reduce;
+    const uint32_t size = M * kRank;
+    reduce.SetWorkgroupSize(kWorkgroupSize).SetDispatchGroupSize(CeilDiv(size, kWorkgroupSize));
+    reduce.AddInput({&partials, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten})
+        .AddOutput({t, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten})
+        .AddUniformVariables({size});
+    ORT_RETURN_IF_ERROR(context.RunProgram(reduce));
+
+    return ApplySubgroupMatrixMatMulNBits(
+        x, w, scales, nullptr, nullptr, M, N, K, 4, CeilDiv(K / 32, 2u) * 2u, config, context, y,
+        0, nullptr, nullptr, t, lora_b, lora_b_scales);
+  }
   ORT_ENFORCE(config.Is(8, 16, 16) && config.needsPrepack);
   ORT_ENFORCE(down_config.Is(8, 16, 16) && down_config.needsPrepack &&
               down_config.componentType == config.componentType &&
@@ -487,7 +729,8 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
   // The FP16 configurations below accumulate the base projection in FP16. The separately
   // selected FP32-accumulating QLoRA down tile does not support a general base projection.
   // Fall back when FP32 accumulation is requested instead of ignoring the option.
-  if (is_fp16 && context.EnableMatmulFp32Accumulation()) {
+  const bool is_metal = context.AdapterInfo().backendType == wgpu::BackendType::Metal;
+  if (is_fp16 && context.EnableMatmulFp32Accumulation() && !is_metal) {
     return false;
   }
 
@@ -501,6 +744,9 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
   constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
   if (!is_fp16) {
     config = SelectSubgroupMatrixConfig(context, {{kF32, kF32, 8, 8, 8, 32, false}});
+  } else if (is_metal) {
+    // Keep FP16 input tiles and avoid rounding each K step into FP16.
+    config = SelectSubgroupMatrixConfig(context, {{kF16, kF32, 8, 8, 8, 32, false}});
   } else if (context.AdapterInfo().vendor == std::string_view{"amd"} &&
              context.AdapterInfo().backendType == wgpu::BackendType::D3D12) {
     // The AMD D3D12 wave64 kernel is faster for most measured prefill shapes. Tile

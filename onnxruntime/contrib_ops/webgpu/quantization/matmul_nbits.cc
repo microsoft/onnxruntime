@@ -57,7 +57,8 @@ Status MatMulNBitsWideTileProgram::GenerateShaderCode(ShaderHelper& shader) cons
 
   return WGSL_TEMPLATE_APPLY(
       shader, "quantization/matmul_nbits_wide_tile.wgsl.template", WGSL_TEMPLATE_PARAMETER(acc_f32, acc_f32_),
-      WGSL_TEMPLATE_PARAMETER(has_bias, has_bias_), WGSL_TEMPLATE_PARAMETER(has_qlora_up, has_qlora_up_),
+      WGSL_TEMPLATE_PARAMETER(has_bias, has_bias_),
+      WGSL_TEMPLATE_PARAMETER(has_qlora_up, has_qlora_up_),
       WGSL_TEMPLATE_PARAMETER(has_weight_idx, has_weight_idx_),
       WGSL_TEMPLATE_PARAMETER(has_weight_idx_indirect, has_weight_idx_indirect_),
       WGSL_TEMPLATE_PARAMETER(has_zero_points, has_zero_points_), WGSL_TEMPLATE_PARAMETER(nbits, nbits_),
@@ -92,7 +93,7 @@ Status MatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
     const auto& lora_a_scales = shader.AddInput("lora_a_scales");
     const auto& lora_down = shader.AddOutput("lora_down", ShaderUsage::UseElementTypeAlias);
     ORT_RETURN_IF_ERROR(GenerateQLoRADown(shader, a, lora_at, lora_a_scales, lora_down,
-                                          acc_f32_, qlora_down_subgroups_));
+                                          qlora_down_subgroups_));
   }
 
   const uint32_t components_a = a.NumComponents();
@@ -157,7 +158,9 @@ Status ApplyWideTileMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* 
   const bool has_weight_idx_indirect = weight_index_indirect != nullptr;
   const bool has_weight_idx = weight_index > 0 || has_weight_idx_indirect;
   const bool has_qlora_up = lora_t != nullptr;
-  const bool acc_f32 = context.EnableMatmulFp32Accumulation();
+  // Keep the long dot-product accumulation in FP32 on Metal.
+  const bool acc_f32 = context.EnableMatmulFp32Accumulation() ||
+                       context.AdapterInfo().backendType == wgpu::BackendType::Metal;
   const uint32_t block_size_per_col = block_size == K * N ? K : block_size;
   const uint32_t n_blocks_per_col = CeilDiv(K, block_size_per_col);
   const uint32_t blob_size = (block_size_per_col / 8) * nbits;
@@ -327,9 +330,6 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
 
   const bool has_qlora_up = lora_t != nullptr;
   const bool has_qlora_down = lora_a_transposed != nullptr;
-  ORT_RETURN_IF_NOT(!has_qlora_down || (lora_a_output != nullptr && lora_a_scales != nullptr && !has_qlora_up &&
-                                        a->Shape().Size() == K_op && nbits == 4 && block_size_op == 32),
-                    "Unsupported joint QLoRA projection.");
   const bool has_bias = bias != nullptr;
   const bool has_weight_idx_indirect = weight_index_indirect != nullptr;
   const bool has_weight_idx = weight_index > 0 || has_weight_idx_indirect;
@@ -346,6 +346,13 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
   const uint32_t N = onnxruntime::narrow<uint32_t>(helper.N());
   const uint32_t K = onnxruntime::narrow<uint32_t>(helper.K());
   const uint32_t block_size = onnxruntime::narrow<uint32_t>(block_size_op);
+  ORT_RETURN_IF_NOT(!has_qlora_down ||
+                        (lora_a_output != nullptr && lora_a_scales != nullptr && !has_qlora_up &&
+                         M > 0 && dispatch_M == M &&
+                         a->Shape().Size() == static_cast<int64_t>(batch_count) * M * K &&
+                         lora_a_output->Shape().Size() == static_cast<int64_t>(batch_count) * M * 32 &&
+                         nbits == 4 && block_size == 32),
+                    "Unsupported joint QLoRA projection.");
 
   // Special case matrix used by bitnets where there is a single scale for the entire
   const bool single_scale_weights = (block_size == K * N);
@@ -376,12 +383,11 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
                                           weight_index_indirect, nullptr, lora_t, lora_b, lora_b_scales);
   }
 
-  // On FP32 only GPUs and Qualcomm GPUs, integer math is faster than FP32 therefore always use DP4A independent of
-  // length of M. DP4A Q2 path now supports custom zero points via a 1024-entry LUT (4 zero-point sections × 256 byte
-  // values).
+  // For FP32 outputs, Qualcomm, and AMD, the DP4A selector permits any M when
+  // the shape and device support it. DP4A Q2 supports custom zero points via a
+  // 1024-entry LUT (4 zero-point sections × 256 byte values).
   if (!has_qlora_down &&
-      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, components_a, M,
-                                    has_weight_idx_indirect, y)) {
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, components_a, M, y)) {
     return ApplyDP4AMatrixMatMulNBits(a, b, scales, zero_points, bias, batch_count, M, dispatch_M, N, K, block_size,
                                       zero_blocks_per_col, kMinMForTileOptimization, static_cast<uint32_t>(nbits),
                                       context, y, weight_index, weight_index_indirect, quantized_input, lora_t, lora_b,
@@ -436,7 +442,12 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
     program.SetSubgroupSize(32);
   }
   uint32_t num_N_tile = (N + tile_size - 1) / tile_size;
-  program.SetDispatchGroupSize(num_N_tile + (has_qlora_down ? 4 : 0), dispatch_M, batch_count);
+  if (has_qlora_down) {
+    // Keep base groups contiguous, followed by four down groups per input row.
+    program.SetDispatchGroupSize(batch_count * M * (num_N_tile + 4));
+  } else {
+    program.SetDispatchGroupSize(num_N_tile, dispatch_M, batch_count);
+  }
   program
       .AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(components_a)},
                   {b, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(components_b_with_u32)},

@@ -1,0 +1,59 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#param is_mlp
+#param n_bits
+#param single_scale_weights
+
+      let a0 = vec4<u32>(staged_a[a_offset], staged_a[a_offset + 1u],
+                         staged_a[a_offset + 2u], staged_a[a_offset + 3u]);
+      let a1 = vec4<u32>(staged_a[a_offset + 4u], staged_a[a_offset + 5u],
+                         staged_a[a_offset + 6u], staged_a[a_offset + 7u]);
+      let a_scale = bitcast<f32>(packed_a.getByOffset(scale_row + block / 4u));
+#if is_mlp
+#if single_scale_weights
+      let scale_offset = 0u;
+      let packed_k = uniforms.K;
+#else
+      let scale_offset = column * uniforms.blocks_per_col + block * 32u / uniforms.block_size;
+      let packed_k = uniforms.blocks_per_col * uniforms.block_size;
+#endif
+#if n_bits == 8
+      let weight_offset = column * (packed_k / 16u) + block * 2u;
+#else
+      let weight_offset = column * (packed_k / 32u) + block;
+#endif
+      if (column < uniforms.N0) {
+#if n_bits == 2
+        let weights0 = b0.getByOffset(weight_offset);
+        let dot0 = dot_block_2(a0, a1, weights0.x, weights0.y);
+#elif n_bits == 4
+        let dot0 = dot_block(a0, a1, b0.getByOffset(weight_offset));
+#else
+        let dot0 = dot_block_8(a0, a1, b0.getByOffset(weight_offset), b0.getByOffset(weight_offset + 1u));
+#endif
+        sum0 += f32(dot0) * a_scale * f32(scales0.getByOffset(scale_offset));
+        var dot1 = 0;
+#if n_bits == 2
+        let weights1 = b1.getByOffset(weight_offset);
+        dot1 = dot_block_2(a0, a1, weights1.x, weights1.y);
+#elif n_bits == 4
+        dot1 = dot_block(a0, a1, b1.getByOffset(weight_offset));
+#else
+        dot1 = dot_block_8(a0, a1, b1.getByOffset(weight_offset), b1.getByOffset(weight_offset + 1u));
+#endif
+        sum1 += f32(dot1) * a_scale * f32(scales1.getByOffset(scale_offset));
+      }
+#else
+      if (column < uniforms.N0) {
+        let offset = column * k_blocks + block;
+        sum0 += f32(dot_block(a0, a1, b0.getByOffset(offset))) * a_scale * f32(scales0.getByOffset(offset));
+      }
+      if (column < uniforms.N1) {
+        let offset = column * k_blocks + block;
+        sum1 += f32(dot_block(a0, a1, b1.getByOffset(offset))) * a_scale * f32(scales1.getByOffset(offset));
+#if !is_mlp
+        sum2 += f32(dot_block(a0, a1, b2.getByOffset(offset))) * a_scale * f32(scales2.getByOffset(offset));
+#endif
+      }
+#endif

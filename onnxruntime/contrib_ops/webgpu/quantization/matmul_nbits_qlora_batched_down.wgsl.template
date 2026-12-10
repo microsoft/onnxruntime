@@ -1,0 +1,135 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#use .getByOffset .setByOffset
+
+#param tiled_rows
+#param triple
+
+// Independent rank-32 down projections share one dispatch and the same
+// quantized activation. A workgroup reuses adapter weights across input rows.
+#if tiled_rows
+const row_tile = 4u;
+#else
+const row_tile = 1u;
+#endif
+#if triple
+const projection_count = 3u;
+#else
+const projection_count = 2u;
+#endif
+var<workgroup> tile_a: array<array<vec4<u32>, 64>, row_tile>;
+var<workgroup> tile_scale_a: array<array<f32, 8>, row_tile>;
+var<workgroup> partials: array<array<f32, 32>, 32>;
+
+fn adapter_weight(projection: u32, offset: u32) -> vec4<u32> {
+  if (projection == 0u) {
+    return weights0.getByOffset(offset);
+  }
+#if triple
+  if (projection == 1u) {
+    return weights1.getByOffset(offset);
+  }
+  return weights2.getByOffset(offset);
+#else
+  return weights1.getByOffset(offset);
+#endif
+}
+
+fn adapter_scale(projection: u32, offset: u32) -> output_element_t {
+  if (projection == 0u) {
+    return scales0.getByOffset(offset);
+  }
+#if triple
+  if (projection == 1u) {
+    return scales1.getByOffset(offset);
+  }
+  return scales2.getByOffset(offset);
+#else
+  return scales1.getByOffset(offset);
+#endif
+}
+
+fn write_down(projection: u32, offset: u32, value: output_element_t) {
+  if (projection == 0u) {
+    output.setByOffset(offset, value);
+  }
+#if triple
+  else if (projection == 1u) {
+    output1.setByOffset(offset, value);
+  } else {
+    output2.setByOffset(offset, value);
+  }
+#else
+  else {
+    output1.setByOffset(offset, value);
+  }
+#endif
+}
+
+fn scaled_dot(a0: vec4<u32>, b0: vec4<u32>, a1: vec4<u32>, b1: vec4<u32>,
+              scale: f32) -> f32 {
+  var sum = dot4I8Packed(a0[0], b0[0]);
+  sum += dot4I8Packed(a0[1], b0[1]);
+  sum += dot4I8Packed(a0[2], b0[2]);
+  sum += dot4I8Packed(a0[3], b0[3]);
+  sum += dot4I8Packed(a1[0], b1[0]);
+  sum += dot4I8Packed(a1[1], b1[1]);
+  sum += dot4I8Packed(a1[2], b1[2]);
+  sum += dot4I8Packed(a1[3], b1[3]);
+  return f32(sum) * scale;
+}
+
+$MAIN {
+  let row_base = (workgroup_idx / projection_count) * row_tile;
+  let projection = workgroup_idx % projection_count;
+  if (row_base >= uniforms.rows) {
+    return;
+  }
+  let rank_local = local_idx / 32u;
+  let lane = local_idx % 32u;
+  var sums: array<array<f32, 8>, row_tile>;
+  for (var start = 0u; start < uniforms.K32; start += 32u) {
+    for (var tile_row = 0u; tile_row < row_tile; tile_row++) {
+      let row = row_base + tile_row;
+      if (local_idx < 64u && start * 2u + local_idx < uniforms.K16) {
+        tile_a[tile_row][local_idx] = a.getByOffset(row * uniforms.K16 + start * 2u + local_idx);
+      }
+      if (local_idx < 8u && start / 4u + local_idx < uniforms.K128) {
+        tile_scale_a[tile_row][local_idx] = scales_a.getByOffset(row * uniforms.K128 + start / 4u + local_idx);
+      }
+    }
+    workgroupBarrier();
+    let block = start + lane;
+    if (block < uniforms.K32) {
+      for (var rank_group = 0u; rank_group < 8u; rank_group++) {
+        let rank = rank_group * 4u + rank_local;
+        let offset = rank * uniforms.K32 + block;
+        let b0 = adapter_weight(projection, offset * 2u) ^ vec4<u32>(0x80808080u);
+        let b1 = adapter_weight(projection, offset * 2u + 1u) ^ vec4<u32>(0x80808080u);
+        let scale_b = adapter_scale(projection, offset);
+        for (var tile_row = 0u; tile_row < row_tile; tile_row++) {
+          let a0 = tile_a[tile_row][lane * 2u];
+          let a1 = tile_a[tile_row][lane * 2u + 1u];
+          let scale_a = tile_scale_a[tile_row][lane / 4u];
+          sums[tile_row][rank_group] += scaled_dot(a0, b0, a1, b1, scale_a * f32(scale_b));
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+  for (var tile_row = 0u; tile_row < row_tile; tile_row++) {
+    for (var rank_group = 0u; rank_group < 8u; rank_group++) {
+      partials[rank_group * 4u + rank_local][lane] = sums[tile_row][rank_group];
+    }
+    workgroupBarrier();
+    if (local_idx < 32u) {
+      var sum = f32(0);
+      for (var reduce_lane = 0u; reduce_lane < 32u; reduce_lane++) {
+        sum += partials[local_idx][reduce_lane];
+      }
+      write_down(projection, (row_base + tile_row) * 32u + local_idx, output_element_t(sum));
+    }
+    workgroupBarrier();
+  }
+}

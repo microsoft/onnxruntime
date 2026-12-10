@@ -3,6 +3,9 @@
 
 #param acc_f32
 #param vector_output
+#param shared_a_up
+#param shared_b_up
+#param per_vec4_output
 
 #use .getByOffset
 
@@ -51,8 +54,8 @@ fn qlora_delta(row: u32, col: u32) -> output_element_t {
 }
 
 #if vector_output
-// Tiled DP4A writes four adjacent output columns at once. Reuse each T vector
-// across those columns while keeping the scalar wide-tile dot grouping.
+#if per_vec4_output
+// Process four columns at a time without the workgroup up-weight cache.
 fn qlora_delta4(row: u32, col: u32) -> vec4<output_element_t> {
   var delta = vec4<qlora_acc_t>(0);
   for (var r4 = 0u; r4 < 8u; r4 += 2u) {
@@ -70,5 +73,94 @@ fn qlora_delta4(row: u32, col: u32) -> vec4<output_element_t> {
         dot(a1, vec4<qlora_acc_t>(qlora_weight(col + 3u, r4 + 1u))));
   }
   return vec4<output_element_t>(delta);
+}
+#endif
+
+#if shared_b_up
+// The tiled DP4A workgroup uses each up weight for every activation row in its
+// 64x64 output tile. Dequantize it once per workgroup instead of once per row.
+var<workgroup> qlora_b_tile: array<vec4<output_element_t>, 512>;
+#endif
+
+
+fn qlora_weight_scaled(col: u32, r4: u32, scale: output_element_t) -> vec4<output_element_t> {
+#if shared_b_up
+  return qlora_b_tile[(col % 64u) * 8u + r4];
+#else
+  let packed = lora_b.getByOffset(col * 2u + r4 / 4u)[r4 % 4u];
+  return (vec4<output_element_t>(unpack4xU8(packed)) - vec4<output_element_t>(128)) * scale;
+#endif
+}
+
+fn qlora_dot4(a0: vec4<qlora_acc_t>, a1: vec4<qlora_acc_t>, col: u32,
+              r4: u32, scales: vec4<output_element_t>) -> vec4<qlora_acc_t> {
+  return vec4<qlora_acc_t>(
+      dot(a0, vec4<qlora_acc_t>(qlora_weight_scaled(col, r4, scales[0]))),
+      dot(a0, vec4<qlora_acc_t>(qlora_weight_scaled(col + 1u, r4, scales[1]))),
+      dot(a0, vec4<qlora_acc_t>(qlora_weight_scaled(col + 2u, r4, scales[2]))),
+      dot(a0, vec4<qlora_acc_t>(qlora_weight_scaled(col + 3u, r4, scales[3])))) +
+      vec4<qlora_acc_t>(
+      dot(a1, vec4<qlora_acc_t>(qlora_weight_scaled(col, r4 + 1u, scales[0]))),
+      dot(a1, vec4<qlora_acc_t>(qlora_weight_scaled(col + 1u, r4 + 1u, scales[1]))),
+      dot(a1, vec4<qlora_acc_t>(qlora_weight_scaled(col + 2u, r4 + 1u, scales[2]))),
+      dot(a1, vec4<qlora_acc_t>(qlora_weight_scaled(col + 3u, r4 + 1u, scales[3]))));
+}
+
+// Each DP4A lane writes 16 columns of one row. Share the rank-32 input across
+// all 16 outputs and read each output column's scale once.
+#if shared_a_up
+// Use rank-major storage so a wave reads neighboring activation rows together.
+var<workgroup> qlora_a_tile: array<vec4<output_element_t>, 512>;
+fn stage_qlora_a(global_row: u32, tile_row: u32, rank4: u32) {
+  qlora_a_tile[rank4 * 64u + tile_row] = lora_t.getByOffset(global_row * 8u + rank4);
+  qlora_a_tile[(rank4 + 1u) * 64u + tile_row] = lora_t.getByOffset(global_row * 8u + rank4 + 1u);
+}
+#endif
+
+fn qlora_delta16(row: u32, col: u32) -> array<vec4<output_element_t>, 4> {
+#if shared_b_up
+  let s0 = vec4<output_element_t>(0);
+  let s1 = vec4<output_element_t>(0);
+  let s2 = vec4<output_element_t>(0);
+  let s3 = vec4<output_element_t>(0);
+#else
+  let s0 = vec4<output_element_t>(lora_b_scales.getByOffset(col),
+                                   lora_b_scales.getByOffset(col + 1u),
+                                   lora_b_scales.getByOffset(col + 2u),
+                                   lora_b_scales.getByOffset(col + 3u));
+  let s1 = vec4<output_element_t>(lora_b_scales.getByOffset(col + 4u),
+                                   lora_b_scales.getByOffset(col + 5u),
+                                   lora_b_scales.getByOffset(col + 6u),
+                                   lora_b_scales.getByOffset(col + 7u));
+  let s2 = vec4<output_element_t>(lora_b_scales.getByOffset(col + 8u),
+                                   lora_b_scales.getByOffset(col + 9u),
+                                   lora_b_scales.getByOffset(col + 10u),
+                                   lora_b_scales.getByOffset(col + 11u));
+  let s3 = vec4<output_element_t>(lora_b_scales.getByOffset(col + 12u),
+                                   lora_b_scales.getByOffset(col + 13u),
+                                   lora_b_scales.getByOffset(col + 14u),
+                                   lora_b_scales.getByOffset(col + 15u));
+#endif
+  var d0 = vec4<qlora_acc_t>(0);
+  var d1 = vec4<qlora_acc_t>(0);
+  var d2 = vec4<qlora_acc_t>(0);
+  var d3 = vec4<qlora_acc_t>(0);
+  for (var r4 = 0u; r4 < 8u; r4 += 2u) {
+#if shared_a_up
+    let a0 = vec4<qlora_acc_t>(qlora_a_tile[r4 * 64u + row % 64u]);
+    let a1 = vec4<qlora_acc_t>(qlora_a_tile[(r4 + 1u) * 64u + row % 64u]);
+#else
+    let a0 = vec4<qlora_acc_t>(lora_t.getByOffset(row * 8u + r4));
+    let a1 = vec4<qlora_acc_t>(lora_t.getByOffset(row * 8u + r4 + 1u));
+#endif
+    d0 += qlora_dot4(a0, a1, col, r4, s0);
+    d1 += qlora_dot4(a0, a1, col + 4u, r4, s1);
+    d2 += qlora_dot4(a0, a1, col + 8u, r4, s2);
+    d3 += qlora_dot4(a0, a1, col + 12u, r4, s3);
+  }
+  return array<vec4<output_element_t>, 4>(vec4<output_element_t>(d0),
+                                           vec4<output_element_t>(d1),
+                                           vec4<output_element_t>(d2),
+                                           vec4<output_element_t>(d3));
 }
 #endif

@@ -6,6 +6,15 @@
 // This shader quantizes float values to 8-bit signed integers using pack4x8snorm
 
 #use .getByOffset .setByOffset
+#param combined_output
+
+fn store_scale(index: u32, scale: input_a_element_t) {
+#if combined_output
+  output.setByOffset(uniforms.output_size + index, bitcast<u32>(f32(scale) / 127.0));
+#else
+  scales.setByOffset(index, f32(scale) / 127.0);
+#endif
+}
 
 var<workgroup> a_values : array<array<input_a_value_t, 32>, 2>;
 var<workgroup> max_values : array<input_a_value_t, 4>;
@@ -27,12 +36,12 @@ $MAIN {
     }
     let max_temp = max(max_val.xy, max_val.zw);
     let scale = max(max_temp[0], max_temp[1]);
-    let norm_a = local_a/scale;
-    output.setByOffset(global_idx, pack4x8snorm(vec4<f32>(norm_a)));
+    let norm_a = vec4<f32>(local_a) / f32(scale);
+    output.setByOffset(global_idx, pack4x8snorm(norm_a));
     if (local_idx % 32 == 0)
     {
       // 127 is the max value of signed int8 [-127,127] used by pack4x8snorm for 1.0f.
-      scales.setByOffset(workgroup_idx * 2 + local_idx / 32, scale/127);
+      store_scale(workgroup_idx * 2 + local_idx / 32, scale);
     }
   } else if (sg_size > 32) {
     let local_a = readInput(global_idx);
@@ -48,10 +57,10 @@ $MAIN {
       return;
     }
     let scale = max_val;
-    let norm_a = local_a / scale;
-    output.setByOffset(global_idx, pack4x8snorm(vec4<f32>(norm_a)));
+    let norm_a = vec4<f32>(local_a) / f32(scale);
+    output.setByOffset(global_idx, pack4x8snorm(norm_a));
     if (local_idx % 32 == 0) {
-      scales.setByOffset(workgroup_idx * 2 + local_idx / 32, scale / 127);
+      store_scale(workgroup_idx * 2 + local_idx / 32, scale);
     }
   } else if (sg_size == 16) {
     let local_a = readInput(global_idx);
@@ -73,12 +82,12 @@ $MAIN {
     }
     let max_temp = max(max_val.xy, max_val.zw);
     let scale = max(max_temp[0], max_temp[1]);
-    let norm_a = local_a/scale;
-    output.setByOffset(global_idx, pack4x8snorm(vec4<f32>(norm_a)));
+    let norm_a = vec4<f32>(local_a) / f32(scale);
+    output.setByOffset(global_idx, pack4x8snorm(norm_a));
     if (local_idx % 32 == 0)
     {
       // 127 is the max value of signed int8 [-127,127] used by pack4x8snorm for 1.0f.
-      scales.setByOffset(workgroup_idx * 2 + local_idx / 32, scale/127);
+      store_scale(workgroup_idx * 2 + local_idx / 32, scale);
     }
   } else {
     let local_row = local_idx / 32u;
@@ -98,12 +107,12 @@ $MAIN {
     }
     let max_temp = max(max_val.xy, max_val.zw);
     let scale = max(max_temp[0], max_temp[1]);
-    let norm_a = a_values[local_row][local_col]/scale;
-    output.setByOffset(global_idx, pack4x8snorm(vec4<f32>(norm_a)));
+    let norm_a = vec4<f32>(a_values[local_row][local_col]) / f32(scale);
+    output.setByOffset(global_idx, pack4x8snorm(norm_a));
     if (local_col == 0u)
     {
       // 127 is the max value of signed int8 [-127,127] used by pack4x8snorm for 1.0f.
-      scales.setByOffset(workgroup_idx * 2 + local_row, scale/127);
+      store_scale(workgroup_idx * 2 + local_row, scale);
     }
   }
 }
