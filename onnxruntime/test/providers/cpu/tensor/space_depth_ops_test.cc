@@ -1065,5 +1065,45 @@ TEST(TensorOpTest, DepthToSpaceMatchesReference_Large) {
   }
 }
 
+// The parallel split is sized from the dimensions rather than the element
+// count, so the last case has to cost nothing despite its large extent.
+TEST(TensorOpTest, DepthToSpaceEmptyInput) {
+  struct Case {
+    int64_t n, c, h, w, bs;
+  };
+  const std::vector<Case> cases = {
+      {0, 4, 2, 2, 2},
+      {1, 0, 1, 1, 2},
+      {1, 4, 0, 2, 2},
+      {1, 4, 2, 0, 2},
+      {1, 4, 1000000000, 0, 2},
+  };
+
+  for (const auto& c : cases) {
+    for (const std::string mode : {"DCR", "CRD"}) {
+      SCOPED_TRACE(mode + " n=" + std::to_string(c.n) + " c=" + std::to_string(c.c) +
+                   " h=" + std::to_string(c.h) + " w=" + std::to_string(c.w) +
+                   " bs=" + std::to_string(c.bs));
+      OpTester test("DepthToSpace", 13);
+      test.AddAttribute("blocksize", c.bs);
+      test.AddAttribute("mode", mode);
+      test.AddInput<float>("input", {c.n, c.c, c.h, c.w}, {});
+      test.AddOutput<float>("output", {c.n, c.c / c.bs / c.bs, c.h * c.bs, c.w * c.bs}, {});
+      test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    }
+  }
+}
+
+// The last work item must not form a source pointer past the end of the input.
+// Caught by UBSan rather than by a wrong result, so the shapes are chosen to put
+// the final advance beyond the allocation: DCR reaches element 38 of 32 here.
+TEST(TensorOpTest, DepthToSpaceStaysInsideInput) {
+  std::mt19937 rng(91011);
+  for (const std::string mode : {"DCR", "CRD"}) {
+    SCOPED_TRACE(mode);
+    RunDepthToSpaceAgainstReference<float>(1, 2, 2, 2, 2, mode, rng);
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime

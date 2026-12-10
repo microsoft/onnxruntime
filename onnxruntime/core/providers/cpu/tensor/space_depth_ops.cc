@@ -137,6 +137,13 @@ template <typename T>
 void DepthToSpaceImpl(const T* input, T* output, bool is_dcr, std::ptrdiff_t batch,
                       std::ptrdiff_t input_depth, std::ptrdiff_t height, std::ptrdiff_t width,
                       std::ptrdiff_t blocksize, concurrency::ThreadPool* thread_pool) {
+  // The work item count below is derived from the dimensions, not from the
+  // element count, so an empty tensor would otherwise schedule work for data
+  // that does not exist.
+  if (batch == 0 || input_depth == 0 || height == 0 || width == 0) {
+    return;
+  }
+
   const std::ptrdiff_t bs = blocksize;
   const std::ptrdiff_t output_depth = input_depth / (bs * bs);
   const std::ptrdiff_t plane = height * width;
@@ -172,7 +179,11 @@ void DepthToSpaceImpl(const T* input, T* output, bool is_dcr, std::ptrdiff_t bat
                 InterleaveRow<T>(src, j_stride, dst, width, bs);
                 break;
             }
-            src += i_stride;
+            // Guarded because on the last work item a further advance would
+            // form a pointer past the end of the input.
+            if (i + 1 < bs) {
+              src += i_stride;
+            }
             dst += output_row;
           }
         }
