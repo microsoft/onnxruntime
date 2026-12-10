@@ -45,6 +45,9 @@ REGISTER_KERNEL_TYPED(BFloat16)
 
 template <typename T>
 MoE<T>::MoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoEBase(op_kernel_info, GetDeviceProp()) {
+  ORT_ENFORCE(!is_situ_, "CUDA MoE does not support activation_type='situ'; use QMoE or MoEPacked.");
+  ORT_ENFORCE(routing_type_ == 0 && routed_scaling_factor_ == 1.0f,
+              "CUDA MoE only supports routing_type='softmax' with routed_scaling_factor=1.0.");
 }
 
 template <typename T>

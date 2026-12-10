@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "contrib_ops/cuda/utils/per_thread_side_lanes.h"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime {
@@ -39,6 +40,10 @@ struct PackedSparseAttentionIndexerParams {
   // policy_mode = "qsa"
   int block_topk = 0;  // token_budget / compress_ratio
   int state_update_capacity = 0;
+  // Device scalar with the number of leading tokens a batch-1 speculative verify window needs (the row count the MoE
+  // offload computes); a value in [1, total_tokens) makes the decode selection skip the later tokens, whose
+  // selected_indices / selected_counts are then left unwritten. Null otherwise.
+  const int64_t* active_rows = nullptr;
 
   // policy_mode = "csa"
   int index_topk = 0;
@@ -48,6 +53,10 @@ struct PackedSparseAttentionIndexerParams {
 // Scratch requirements, in float elements.
 size_t GetQsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params);
 size_t GetCsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params);
+
+// A second stream (with fork and join events, all owned by the caller) on which the QSA query rotation runs next to
+// the key-state update; the selection kernels wait for it.
+using QsaSideLane = CudaSideLane;
 Status LaunchValidatePackedIndexerReuse(cudaStream_t stream, const int32_t* cumulative_lengths,
                                         const int32_t* past_sequence_lengths, const int32_t* past_state_lengths,
                                         int32_t* indices, int32_t* counts, int32_t* status,
@@ -86,7 +95,8 @@ Status LaunchQsaPackedSparseAttentionIndexer(
     int32_t* present_state_lengths,
     T* state_update,
     float* float_workspace,
-    int32_t* overflow_flags);
+    int32_t* overflow_flags,
+    const QsaSideLane* side_lane = nullptr);
 
 template <typename T>
 Status LaunchCsaPackedSparseAttentionIndexer(

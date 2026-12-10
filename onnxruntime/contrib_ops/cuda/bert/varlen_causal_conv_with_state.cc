@@ -15,6 +15,17 @@ namespace cuda {
 
 using namespace onnxruntime::cuda;  // CudaKernel, Stream, GetDeviceProp, ToCudaType
 
+namespace {
+template <typename T>
+std::vector<MLDataType> GetVarlenConvWeightTypes() {
+  if constexpr (std::is_same_v<T, float>) {
+    return {DataTypeImpl::GetTensorType<float>()};
+  } else {
+    return {DataTypeImpl::GetTensorType<T>(), DataTypeImpl::GetTensorType<float>()};
+  }
+}
+}  // namespace
+
 #define REGISTER_KERNEL_TYPED(T)                                        \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                        \
       VarlenCausalConvWithState,                                        \
@@ -23,8 +34,11 @@ using namespace onnxruntime::cuda;  // CudaKernel, Stream, GetDeviceProp, ToCuda
       T,                                                                \
       kCudaExecutionProvider,                                           \
       (*KernelDefBuilder::Create())                                     \
+          .MayInplace(9, 1)                                             \
           .MayInplace(4, 1)                                             \
+          .MayInplace(10, 2)                                            \
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())        \
+          .TypeConstraint("TW", GetVarlenConvWeightTypes<T>())          \
           .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>()), \
       VarlenCausalConvWithState<T>);
 
@@ -46,11 +60,26 @@ VarlenCausalConvWithState<T>::VarlenCausalConvWithState(const OpKernelInfo& info
   ORT_THROW_IF_ERROR(causal_conv_with_state_helper::ParseDilation(info, dilation_));
   const int64_t group_size = info.GetAttrOrDefault<int64_t>("group_size", 1);
   const int64_t delta_offset = info.GetAttrOrDefault<int64_t>("delta_offset", 0);
+  const std::string delta_layout = info.GetAttrOrDefault<std::string>("delta_layout", "tap_major");
+  ORT_ENFORCE(delta_layout == "tap_major" || delta_layout == "group_major",
+              "delta_layout must be 'tap_major' or 'group_major'");
+  delta_group_major_ = (delta_layout == "group_major");
   ORT_ENFORCE(group_size >= 1 && group_size <= std::numeric_limits<int>::max() &&
                   delta_offset >= 0 && delta_offset <= std::numeric_limits<int>::max() - 2,
               "invalid group_size or delta_offset");
   group_size_ = static_cast<int>(group_size);
   delta_offset_ = static_cast<int>(delta_offset);
+
+  skip_connection_ = info.GetAttrOrDefault<int64_t>("skip_connection", 0) != 0;
+  output_scale_ = info.GetAttrOrDefault<float>("output_scale", 1.0f);
+  ORT_ENFORCE(std::isfinite(output_scale_), "output_scale must be finite");
+  const int64_t state_slice_offset = info.GetAttrOrDefault<int64_t>("state_slice_offset", 0);
+  const int64_t total_state_channels = info.GetAttrOrDefault<int64_t>("total_state_channels", 0);
+  ORT_ENFORCE(state_slice_offset >= 0 && state_slice_offset <= std::numeric_limits<int>::max() &&
+                  total_state_channels >= 0 && total_state_channels <= std::numeric_limits<int>::max(),
+              "invalid state_slice_offset or total_state_channels");
+  state_slice_offset_ = static_cast<int>(state_slice_offset);
+  total_state_channels_ = static_cast<int>(total_state_channels);
 }
 
 template <typename T>
@@ -63,6 +92,9 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   const Tensor* capture_count_tensor = context->Input<Tensor>(5);  // optional
   const Tensor* kernel_delta_tensor = context->Input<Tensor>(6);
   const Tensor* previous_mask_tensor = context->Input<Tensor>(7);
+  const Tensor* residual_tensor = context->InputCount() > 8 ? context->Input<Tensor>(8) : nullptr;
+  const Tensor* base_final_state_tensor = context->InputCount() > 9 ? context->Input<Tensor>(9) : nullptr;
+  const Tensor* base_state_update_tensor = context->InputCount() > 10 ? context->Input<Tensor>(10) : nullptr;
 
   ORT_RETURN_IF_NOT(input_tensor != nullptr, "input is required");
   ORT_RETURN_IF_NOT(weight_tensor != nullptr, "weight is required");
@@ -70,10 +102,11 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   ORT_RETURN_IF_NOT(initial_state_tensor != nullptr, "initial_state input is required");
   ORT_RETURN_IF_NOT((state_update_capacity_ > 0) == (capture_count_tensor != nullptr),
                     "capture_count must be present exactly when state_update_capacity is positive");
-  ORT_RETURN_IF_NOT((kernel_delta_tensor != nullptr) == (previous_mask_tensor != nullptr),
-                    "kernel_delta and previous_mask must be supplied together");
-  ORT_RETURN_IF_NOT(kernel_delta_tensor != nullptr || (group_size_ == 1 && delta_offset_ == 0),
-                    "group_size and delta_offset require kernel_delta");
+  ORT_RETURN_IF_NOT(kernel_delta_tensor != nullptr || previous_mask_tensor == nullptr,
+                    "previous_mask requires kernel_delta");
+  ORT_RETURN_IF_NOT(kernel_delta_tensor != nullptr ||
+                        (group_size_ == 1 && delta_offset_ == 0 && !delta_group_major_),
+                    "group_size, delta_offset, and delta_layout require kernel_delta");
 
   const auto& input_shape = input_tensor->Shape();
   const auto& weight_shape = weight_tensor->Shape();
@@ -130,18 +163,33 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   int projected_taps = 0;
   int groups = 0;
   if (kernel_delta_tensor != nullptr) {
-    ORT_RETURN_IF_NOT(kernel_size == 2 && dilation_ == 1 && activation_ == "none" && bias_tensor == nullptr,
-                      "dynamic VarlenCausalConvWithState requires kernel_size=2, dilation=1, activation=none and no bias");
+    ORT_RETURN_IF_NOT(dilation_ == 1 && activation_ == "none" && bias_tensor == nullptr,
+                      "dynamic VarlenCausalConvWithState requires dilation=1, activation=none and no bias");
     ORT_RETURN_IF_NOT(channels % group_size_ == 0, "group_size must divide channels");
     groups = channels / group_size_;
     const auto& delta_shape = kernel_delta_tensor->Shape();
-    ORT_RETURN_IF_NOT(delta_shape.NumDimensions() == 3 && delta_shape[0] == total_tokens_64 &&
-                          delta_shape[1] >= static_cast<int64_t>(delta_offset_) + 2 &&
-                          delta_shape[1] <= std::numeric_limits<int>::max() && delta_shape[2] == groups,
-                      "kernel_delta must have shape (total_tokens, projected_taps, channels/group_size), with delta_offset+2 <= projected_taps");
-    projected_taps = static_cast<int>(delta_shape[1]);
-    ORT_RETURN_IF_NOT(previous_mask_tensor->Shape() == TensorShape({total_tokens_64, 1}),
-                      "previous_mask must have shape (total_tokens, 1)");
+    if (previous_mask_tensor != nullptr) {
+      ORT_RETURN_IF_NOT(kernel_size == 2 && !delta_group_major_,
+                        "masked dynamic VarlenCausalConvWithState requires kernel_size=2 and tap_major layout");
+      ORT_RETURN_IF_NOT(delta_shape.NumDimensions() == 3 && delta_shape[0] == total_tokens_64 &&
+                            delta_shape[1] >= static_cast<int64_t>(delta_offset_) + 2 &&
+                            delta_shape[1] <= std::numeric_limits<int>::max() && delta_shape[2] == groups,
+                        "kernel_delta must have shape (total_tokens, projected_taps, channels/group_size)");
+      projected_taps = static_cast<int>(delta_shape[1]);
+      ORT_RETURN_IF_NOT(previous_mask_tensor->Shape() == TensorShape({total_tokens_64, 1}),
+                        "previous_mask must have shape (total_tokens, 1)");
+    } else {
+      ORT_RETURN_IF_NOT(kernel_size >= 2 && kernel_size <= 8,
+                        "unmasked dynamic VarlenCausalConvWithState requires kernel_size in 2..8");
+      const int tap_axis = delta_group_major_ ? 2 : 1;
+      const int grp_axis = delta_group_major_ ? 1 : 2;
+      ORT_RETURN_IF_NOT(delta_shape.NumDimensions() == 3 && delta_shape[0] == total_tokens_64 &&
+                            delta_shape[tap_axis] >= static_cast<int64_t>(delta_offset_) + kernel_size &&
+                            delta_shape[tap_axis] <= std::numeric_limits<int>::max() &&
+                            delta_shape[grp_axis] == groups,
+                        "kernel_delta shape mismatch for unmasked dynamic VarlenCausalConvWithState");
+      projected_taps = static_cast<int>(delta_shape[tap_axis]);
+    }
   }
 
   if (bias_tensor != nullptr) {
@@ -149,18 +197,56 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
     ORT_RETURN_IF_NOT(bias_shape.NumDimensions() == 1 && bias_shape[0] == channels_64,
                       "bias must have shape (", channels_64, "), got ", bias_shape.ToString());
   }
+  if (residual_tensor != nullptr) {
+    ORT_RETURN_IF_NOT(residual_tensor->Shape() == input_shape,
+                      "residual must match input shape ", input_shape.ToString());
+  }
 
-  const TensorShape state_shape({batch_size_64, channels_64, pad});
-  ORT_RETURN_IF_NOT(initial_state_tensor->Shape() == state_shape,
-                    "initial_state must have shape ", state_shape.ToString(), ", got ",
-                    initial_state_tensor->Shape().ToString());
+  const auto& init_shape = initial_state_tensor->Shape();
+  ORT_RETURN_IF_NOT(init_shape.NumDimensions() == 3 && init_shape[0] == batch_size_64 && init_shape[2] == pad &&
+                        static_cast<int64_t>(state_slice_offset_) + channels_64 <= init_shape[1] &&
+                        init_shape[1] <= std::numeric_limits<int>::max(),
+                    "initial_state must have shape compatible with batch_size=", batch_size_64,
+                    ", state_slice_offset=", state_slice_offset_, ", channels=", channels_64, ", pad=", pad,
+                    ", got ", init_shape.ToString());
+  const int past_state_channels = static_cast<int>(init_shape[1]);
+  const int out_state_channels = (total_state_channels_ > 0) ? total_state_channels_ : channels;
+  const int out_slice_offset = (total_state_channels_ > 0) ? state_slice_offset_ : 0;
+  ORT_RETURN_IF_NOT(static_cast<int64_t>(out_slice_offset) + channels_64 <= out_state_channels,
+                    "out_slice_offset + channels exceeds out_state_channels");
+
+  const TensorShape final_state_shape({batch_size_64, out_state_channels, pad});
+  const TensorShape state_update_shape({batch_size_64, state_update_capacity_, out_state_channels});
+  if (base_final_state_tensor != nullptr) {
+    ORT_RETURN_IF_NOT(base_final_state_tensor->Shape() == final_state_shape && out_state_channels > channels,
+                      "base_final_state shape mismatch");
+  }
+  if (base_state_update_tensor != nullptr) {
+    ORT_RETURN_IF_NOT(state_update_capacity_ > 0 && base_state_update_tensor->Shape() == state_update_shape &&
+                          out_state_channels > channels,
+                      "base_state_update shape mismatch");
+  }
+
+  const bool weight_is_f32_mismatch = !std::is_same_v<T, float> && weight_tensor->IsDataType<float>();
+  const bool use_extended =
+      weight_is_f32_mismatch ||
+      (kernel_delta_tensor != nullptr && previous_mask_tensor == nullptr) ||
+      skip_connection_ ||
+      output_scale_ != 1.0f ||
+      residual_tensor != nullptr ||
+      past_state_channels != channels ||
+      out_state_channels != channels ||
+      state_slice_offset_ != 0 ||
+      base_final_state_tensor != nullptr ||
+      base_state_update_tensor != nullptr;
+  ORT_RETURN_IF(use_extended && previous_mask_tensor != nullptr,
+                "VarlenCausalConvWithState previous_mask is not supported with extended conv features");
 
   Tensor* output_tensor = context->Output(0, input_shape);
-  Tensor* final_state_tensor = context->Output(1, state_shape);
-  const TensorShape state_update_shape({batch_size_64, state_update_capacity_, channels_64});
+  Tensor* final_state_tensor = context->Output(1, final_state_shape);
   Tensor* state_update_tensor = context->Output(2, state_update_shape);
-  if (state_update_capacity_ > 0 && state_update_tensor != nullptr) {
-    const size_t count = SafeInt<size_t>(batch_size) * state_update_capacity_ * channels;
+  if (!use_extended && state_update_capacity_ > 0 && state_update_tensor != nullptr) {
+    const size_t count = SafeInt<size_t>(batch_size) * state_update_capacity_ * out_state_channels;
     // Cleared with a kernel: inside a CUDA graph a memset node adds several microseconds of
     // dependency latency, while a kernel node adds well under one. Fill indexes with 32-bit ints.
     constexpr size_t kMaxFillWords = size_t{1} << 30;
@@ -182,10 +268,27 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
 
   typedef typename OrtToCudaType<T>::type CudaT;
 
+  VarlenCausalConvExtendedParams ext_params{};
+  const VarlenCausalConvExtendedParams* ext_ptr = nullptr;
+  if (use_extended) {
+    ext_params.weight_f32 = weight_tensor->IsDataType<float>() ? weight_tensor->Data<float>() : nullptr;
+    ext_params.residual = residual_tensor ? residual_tensor->DataRaw() : nullptr;
+    ext_params.base_final_state = base_final_state_tensor ? base_final_state_tensor->DataRaw() : nullptr;
+    ext_params.base_state_update = base_state_update_tensor ? base_state_update_tensor->DataRaw() : nullptr;
+    ext_params.delta_group_major = delta_group_major_;
+    ext_params.skip_connection = skip_connection_;
+    ext_params.output_scale = output_scale_;
+    ext_params.past_state_channels = past_state_channels;
+    ext_params.state_slice_offset = state_slice_offset_;
+    ext_params.out_state_channels = out_state_channels;
+    ext_params.out_slice_offset = out_slice_offset;
+    ext_ptr = &ext_params;
+  }
+
   return LaunchVarlenCausalConvWithStateKernel<CudaT>(
       Stream(context),
       reinterpret_cast<const CudaT*>(input_tensor->Data<T>()),
-      reinterpret_cast<const CudaT*>(weight_tensor->Data<T>()),
+      weight_is_f32_mismatch ? nullptr : reinterpret_cast<const CudaT*>(weight_tensor->Data<T>()),
       bias_tensor ? reinterpret_cast<const CudaT*>(bias_tensor->Data<T>()) : nullptr,
       reinterpret_cast<const CudaT*>(initial_state_tensor->Data<T>()),
       reinterpret_cast<CudaT*>(output_tensor->MutableData<T>()),
@@ -206,7 +309,7 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
       state_update_capacity_,
       kernel_delta_tensor ? reinterpret_cast<const CudaT*>(kernel_delta_tensor->Data<T>()) : nullptr,
       previous_mask_tensor ? reinterpret_cast<const CudaT*>(previous_mask_tensor->Data<T>()) : nullptr,
-      projected_taps, groups, group_size_, delta_offset_);
+      projected_taps, groups, group_size_, delta_offset_, ext_ptr);
 }
 
 }  // namespace cuda
