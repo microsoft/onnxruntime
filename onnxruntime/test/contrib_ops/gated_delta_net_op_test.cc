@@ -1652,6 +1652,19 @@ TEST(GatedDeltaNetTest, ChunkedSplit_AllUpdateRulesMatchReference) {
   }
 }
 
+// The 190-token middle row is longer than the average (70) rounded up to whole chunks, so the split engine
+// must size its chunk walk by the longest ragged row rather than the average.
+TEST(GatedDeltaNetTest, ChunkedSplit_RaggedRowLongerThanAverage) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}}};
+
+  Geometry g{210, 3, 1, 2, kDim, kDim};
+  Inputs in = MakeInputs(g, 137);
+  in.cu_seqlens = {0, 10, 200, 210};
+  RunCase(g, Options{}, in, 3e-2f, 3e-2f);
+}
+
 TEST(GatedDeltaNetTest, ChunkedSplit_FusedActivationsMatchReference) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
   ScopedEnvironmentVariables scoped_env_vars{

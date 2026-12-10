@@ -226,7 +226,7 @@ bool dequantize_int32_gemm_output(KernelType type, const int32_t* c_i32, const f
   if (!is_bf16 && type != KernelType::FP16Int8Groupwise) {
     return false;
   }
-  if (m <= 0 || n <= 0 || n % 4 != 0) {
+  if (m <= 0 || n <= 0 || n % 4 != 0 || reinterpret_cast<uintptr_t>(out) % 8 != 0) {
     return false;
   }
   const int64_t total = static_cast<int64_t>(m) * (n / 4);
