@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
+#include <vector>
 
 #include "core/common/float16.h"
 #include "core/common/safeint.h"
 #include "core/framework/tensor.h"
+#include "core/mlas/inc/mlas.h"
 #include "core/platform/threadpool.h"
 #include "core/providers/cpu/nn/group_norm_helper.h"
 #include "core/util/force_inline.h"
@@ -152,6 +154,16 @@ void RunGroupNorm(concurrency::ThreadPool* thread_pool, const T* x, const T* sca
   // Per (n, group): read X twice, write Y once; a few flops per element.
   const TensorOpCost cost{2.0 * group_bytes, group_bytes, 12.0 * static_cast<double>(p.group_size)};
   const C eps = static_cast<C>(epsilon);
+  std::vector<float> scale_float, bias_float;
+  if constexpr (is_narrow_float_v<T>) {
+    const size_t channels = SafeInt<size_t>(p.num_channels);
+    scale_float.resize(channels);
+    bias_float.resize(channels);
+    for (size_t c = 0; c < channels; ++c) {
+      scale_float[c] = scale[c].ToFloat();
+      bias_float[c] = bias[c].ToFloat();
+    }
+  }
 
   concurrency::ThreadPool::TryParallelFor(
       thread_pool, num_tasks, cost,
@@ -161,8 +173,41 @@ void RunGroupNorm(concurrency::ThreadPool* thread_pool, const T* x, const T* sca
           const int64_t g = task % p.num_groups;
           const int64_t first_channel = g * p.channels_per_group;
           const int64_t offset = (n * p.num_channels + first_channel) * p.spatial_size;
-          NormalizeGroup<T, C>(x + offset, y + offset, scale + first_channel, bias + first_channel,
-                               p.channels_per_group, p.spatial_size, eps);
+          if constexpr (is_narrow_float_v<T>) {
+            // Convert the group to float once (vectorized for fp16), so both stats passes and y read float.
+            const size_t count = SafeInt<size_t>(p.group_size);
+            std::vector<float> scratch(count);
+            if constexpr (std::is_same_v<T, MLFloat16>) {
+              MlasConvertHalfToFloatBuffer(x + offset, scratch.data(), count);
+            } else {
+              for (size_t i = 0; i < count; ++i) {
+                scratch[i] = x[offset + i].ToFloat();
+              }
+            }
+
+            const RunningStats stats = ComputeStats<C>(scratch.data(), p.group_size);
+            const C mean = static_cast<C>(stats.mean);
+            const C inv_std = C(1) / std::sqrt(static_cast<C>(stats.m2 / stats.count) + eps);
+            for (int64_t c = 0; c < p.channels_per_group; ++c) {
+              const C s = static_cast<C>(scale_float[first_channel + c]);
+              const C b = static_cast<C>(bias_float[first_channel + c]);
+              float* data = scratch.data() + c * p.spatial_size;
+              for (int64_t i = 0; i < p.spatial_size; ++i) {
+                data[i] = static_cast<float>((static_cast<C>(data[i]) - mean) * inv_std * s + b);
+              }
+            }
+
+            if constexpr (std::is_same_v<T, MLFloat16>) {
+              MlasConvertFloatToHalfBuffer(scratch.data(), y + offset, count);
+            } else {
+              for (size_t i = 0; i < count; ++i) {
+                y[offset + i] = T(scratch[i]);
+              }
+            }
+          } else {
+            NormalizeGroup<T, C>(x + offset, y + offset, scale + first_channel, bias + first_channel,
+                                 p.channels_per_group, p.spatial_size, eps);
+          }
         }
       });
 }

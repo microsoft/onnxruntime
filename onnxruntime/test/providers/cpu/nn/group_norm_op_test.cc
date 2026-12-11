@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -264,6 +265,32 @@ TEST(GroupNormalizationNativeOpTest, HandChecked) {
   test.AddOutput<float>("Y", {1, 2, 2}, {-2.683271f, -0.894424f, 10.447212f, 11.341635f});
   test.SetOutputTolerance(1e-4f);
   RunOnCpuAndCuda(test);
+}
+
+TEST(GroupNormalizationNativeOpTest, NaNAndInfPropagateWithinGroup) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const std::vector<int64_t> dims{1, 4, 3};
+  for (int bad_group = 0; bad_group < 2; ++bad_group) {
+    SCOPED_TRACE(bad_group);
+    std::vector<float> x{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+    x[bad_group * 6 + 1] = bad_group == 0 ? nan : inf;
+    std::vector<float> y(12, nan);
+    // The finite group is [1, 2, 3, 4, 5, 6]: mean = 3.5, variance = 35/12.
+    for (int i = 0; i < 6; ++i) {
+      y[(1 - bad_group) * 6 + i] = static_cast<float>((i + 1.0 - 3.5) / std::sqrt(35.0 / 12.0 + 1.0));
+    }
+
+    OpTester test("GroupNormalization", 21);
+    test.AddAttribute<float>("epsilon", 1.f);
+    test.AddAttribute<int64_t>("num_groups", 2);
+    test.AddInput<float>("X", dims, x);
+    test.AddInput<float>("scale", {4}, {1.f, 1.f, 1.f, 1.f});
+    test.AddInput<float>("bias", {4}, {0.f, 0.f, 0.f, 0.f});
+    test.AddOutput<float>("Y", dims, y);
+    test.SetOutputTolerance(1e-4f);
+    RunOnCpuAndCuda(test);
+  }
 }
 
 TEST(GroupNormalizationNativeOpTest, ChannelsNotDivisibleByNumGroups) {
