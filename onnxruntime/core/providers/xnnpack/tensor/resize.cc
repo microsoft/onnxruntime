@@ -4,6 +4,7 @@
 #include "core/providers/xnnpack/tensor/resize.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "core/common/common.h"
@@ -86,6 +87,23 @@ bool Resize::IsOnnxNodeSupported(const NodeUnit& node_unit,
             !utils::ReciprocalIsAFactorOfN(w_in, scale_w)) {
           break;
         }
+      }
+
+      // XNNPACK samples with output_size / input_size, while ONNX samples with the given scale. When upsampling they
+      // match only if input_size * scale is a whole number: 3 * 3.3333333 gives 9 rows, sampled as if the scale were 3.
+      auto upsampled_size_is_exact = [](int64_t input_size, float scale) {
+        if (scale < 1.0f) {
+          return true;
+        }
+        if (input_size <= 0) {
+          return scale == std::floor(scale);
+        }
+        const double output_size = static_cast<double>(input_size) * static_cast<double>(scale);
+        return output_size == std::floor(output_size);
+      };
+      if (!upsampled_size_is_exact(x_shape->dim(2).dim_value(), scales[2]) ||
+          !upsampled_size_is_exact(x_shape->dim(3).dim_value(), scales[3])) {
+        break;
       }
     }
 
