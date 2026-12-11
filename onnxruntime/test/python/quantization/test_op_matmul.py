@@ -212,6 +212,56 @@ class TestOpMatMul(unittest.TestCase):
                 )[0]
                 np.testing.assert_allclose(result, expected, rtol=0.05, atol=0.05)
 
+    def test_quantize_matmul_constant_left_operand_per_channel_axis(self):
+        # A constant left-hand operand (input A) must keep the previous per-channel
+        # default of axis 1. Its last axis is the reduction axis: with W =
+        # [[[1000, -1000], [1, 1]]], per-channel scales along the last axis are
+        # dominated by the large row and erase the small row, turning the float
+        # output [0, 2] into [0, 0].
+        with tempfile.TemporaryDirectory() as directory:
+            weights = np.array([[[1000.0, -1000.0], [1.0, 1.0]]], dtype=np.float32)
+            inputs = {"input": np.ones((1, 2, 1), dtype=np.float32)}
+            model = helper.make_model(
+                helper.make_graph(
+                    [helper.make_node("MatMul", ["weight", "input"], ["output"])],
+                    "matmul_constant_left_operand",
+                    [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 2, 1])],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 2, 1])],
+                    [onnx.numpy_helper.from_array(weights, "weight")],
+                ),
+                opset_imports=[helper.make_opsetid("", 21)],
+                ir_version=10,
+            )
+            output_path = Path(directory) / "quantized.onnx"
+            quantize_static(
+                model,
+                output_path,
+                TestDataFeeds([inputs]),
+                quant_format=QuantFormat.QDQ,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                per_channel=True,
+            )
+            quantized = onnx.load(output_path)
+            onnx.checker.check_model(quantized)
+            weight_dq = next(
+                node
+                for node in quantized.graph.node
+                if node.op_type == "DequantizeLinear" and "weight" in node.input[0]
+            )
+            axis = next((attr.i for attr in weight_dq.attribute if attr.name == "axis"), None)
+            self.assertEqual(axis, 1)
+
+            options = SessionOptions()
+            options.graph_optimization_level = GraphOptimizationLevel.ORT_DISABLE_ALL
+            result = InferenceSession(str(output_path), options, providers=["CPUExecutionProvider"]).run(None, inputs)[
+                0
+            ]
+            expected = InferenceSession(model.SerializeToString(), options, providers=["CPUExecutionProvider"]).run(
+                None, inputs
+            )[0]
+            np.testing.assert_allclose(result, expected, rtol=0.05, atol=0.05)
+
     def test_entropy(self):
         try:
             from scipy.stats import entropy as scipy_entropy  # noqa: PLC0415

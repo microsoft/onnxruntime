@@ -216,14 +216,18 @@ class QDQMatMul(QDQOperatorBase):
 
         for tensor_name in nodes_to_iterate:
             if find_by_name(tensor_name, self.quantizer.model.initializer()):
-                # Default to the last axis: for a 2D weight this is axis 1 (the output
-                # channel axis), and for ND weights it avoids quantizing along a
-                # reduction axis (e.g. axis 1 is K in a [B, K, N] MatMul weight).
+                # Default to the last axis for the right-hand operand (input B): for a
+                # 2D weight this is axis 1 (the output channel axis), and for ND weights
+                # it avoids quantizing along a reduction axis (e.g. axis 1 is K in a
+                # [B, K, N] MatMul weight). A constant left-hand operand (input A) keeps
+                # the previous default of axis 1 instead: its last axis is the reduction
+                # axis, and per-channel scales along it can erase small rows of A.
+                default_axis = 1 if tensor_name == node.input[0] else -1
                 is_per_channel, channel_axis = self.quantizer.is_tensor_per_channel(
-                    tensor_name, default_axis=-1, op_type=node.op_type
+                    tensor_name, default_axis=default_axis, op_type=node.op_type
                 )
                 if is_per_channel:
-                    self.quantizer.quantize_weight_tensor_per_channel(tensor_name, channel_axis)
+                    self.quantizer.quantize_weight_tensor_per_channel(tensor_name, channel_axis, node.name)
                 else:
                     self.quantizer.quantize_weight_tensor(tensor_name)
             else:

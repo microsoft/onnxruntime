@@ -345,10 +345,30 @@ class QDQQuantizer(BaseQuantizer):
         """
         return self.__quantize_tensor(tensor_name, None, QDQQuantTensorType.WEIGHT)
 
-    def quantize_weight_tensor_per_channel(self, tensor_name, axis):
+    def quantize_weight_tensor_per_channel(self, tensor_name, axis, node_name=None):
         weight = find_by_name(tensor_name, self.model.initializer())
         if weight:
             if weight.data_type in (onnx_proto.TensorProto.FLOAT, onnx_proto.TensorProto.FLOAT16):
+                existing_info = self.tensors_to_quantize.get(tensor_name)
+                if (
+                    node_name is not None
+                    and existing_info is not None
+                    and existing_info.axis is not None
+                    and existing_info.axis != axis
+                ):
+                    # This weight is shared with another node that already registered it
+                    # with a different per-channel axis. One quantized weight cannot serve
+                    # both axes, so duplicate the initializer for this node and quantize
+                    # the copy along this node's axis. This mirrors how
+                    # quantize_bias_tensor handles biases shared by multiple nodes.
+                    new_weight = self._dup_initializer(weight)
+                    self.model.replace_input_of_nodes(tensor_name, new_weight.name, {node_name})
+                    logging.info(
+                        f"Duplicated shared weight '{tensor_name}' as '{new_weight.name}' for node "
+                        f"'{node_name}': per-channel axis {axis} conflicts with the previously "
+                        f"registered axis {existing_info.axis}."
+                    )
+                    tensor_name = new_weight.name
                 self.tensors_to_quantize[tensor_name] = QDQTensorQuantInfo(
                     tensor_type=QDQQuantTensorType.WEIGHT, axis=axis, data_type=weight.data_type
                 )

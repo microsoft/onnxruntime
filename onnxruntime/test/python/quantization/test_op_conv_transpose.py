@@ -239,6 +239,86 @@ class TestOpConvTranspose(unittest.TestCase):
             )[0]
             np.testing.assert_allclose(result, expected, rtol=0.05, atol=0.05)
 
+    def test_quantize_shared_weight_conflicting_axes(self):
+        # One [4, 1, 1, 1] weight shared by a group=1 ConvTranspose (per-channel
+        # axis 1, one output channel, bias of length 1) and a depthwise group=4
+        # ConvTranspose (per-channel axis 0, bias of length 4). A single quantized
+        # weight cannot serve both axes: registering the second consumer's axis
+        # over the first one's made the int32 bias scale adjustment index the
+        # 1-element bias with 4 weight scales and quantize_static raised
+        # IndexError. The weight must be duplicated so each consumer keeps its
+        # own axis.
+        with tempfile.TemporaryDirectory() as directory:
+            weights = np.array([[[[0.5]]], [[[-1.0]]], [[[2.0]]], [[[0.25]]]], dtype=np.float32)
+            bias_group1 = np.array([0.1], dtype=np.float32)
+            bias_depthwise = np.array([0.1, -0.2, 0.3, -0.4], dtype=np.float32)
+            inputs = {
+                "input1": (np.arange(16, dtype=np.float32).reshape(1, 4, 2, 2) - 8) / 16,
+                "input2": (np.arange(16, dtype=np.float32).reshape(1, 4, 2, 2)[::-1] - 8) / 16,
+            }
+            model = helper.make_model(
+                helper.make_graph(
+                    [
+                        helper.make_node(
+                            "ConvTranspose",
+                            ["input1", "weight", "bias_group1"],
+                            ["output1"],
+                            group=1,
+                            kernel_shape=[1, 1],
+                            name="ct_group1",
+                        ),
+                        helper.make_node(
+                            "ConvTranspose",
+                            ["input2", "weight", "bias_depthwise"],
+                            ["output2"],
+                            group=4,
+                            kernel_shape=[1, 1],
+                            name="ct_depthwise",
+                        ),
+                    ],
+                    "shared_weight_conv_transpose",
+                    [
+                        helper.make_tensor_value_info("input1", TensorProto.FLOAT, [1, 4, 2, 2]),
+                        helper.make_tensor_value_info("input2", TensorProto.FLOAT, [1, 4, 2, 2]),
+                    ],
+                    [
+                        helper.make_tensor_value_info("output1", TensorProto.FLOAT, [1, 1, 2, 2]),
+                        helper.make_tensor_value_info("output2", TensorProto.FLOAT, [1, 4, 2, 2]),
+                    ],
+                    [
+                        onnx.numpy_helper.from_array(weights, "weight"),
+                        onnx.numpy_helper.from_array(bias_group1, "bias_group1"),
+                        onnx.numpy_helper.from_array(bias_depthwise, "bias_depthwise"),
+                    ],
+                ),
+                opset_imports=[helper.make_opsetid("", 19)],
+                ir_version=9,
+            )
+            output_path = Path(directory) / "quantized.onnx"
+            quantize_static(
+                model,
+                output_path,
+                TestDataFeeds([inputs]),
+                quant_format=QuantFormat.QDQ,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                per_channel=True,
+            )
+            quantized = onnx.load(output_path)
+            onnx.checker.check_model(quantized)
+
+            weight_dq_axes = {
+                next((attr.i for attr in node.attribute if attr.name == "axis"), None)
+                for node in quantized.graph.node
+                if node.op_type == "DequantizeLinear" and "weight" in node.input[0] and "bias" not in node.input[0]
+            }
+            self.assertEqual(weight_dq_axes, {0, 1})
+
+            results = InferenceSession(str(output_path), providers=["CPUExecutionProvider"]).run(None, inputs)
+            expected = InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, inputs)
+            for result, expect in zip(results, expected, strict=True):
+                np.testing.assert_allclose(result, expect, rtol=0.05, atol=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
