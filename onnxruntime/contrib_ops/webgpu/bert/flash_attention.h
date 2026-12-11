@@ -18,6 +18,9 @@ namespace webgpu {
 
 using namespace onnxruntime::webgpu;
 
+// Token tile shared by the split decode shaders and the cache writers that size their indirect grid.
+inline constexpr uint32_t kAttentionDecodeTile = 64;
+
 class SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram final : public Program<SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram> {
  public:
   SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram(bool interleaved, bool prepare_indirect_dispatch, uint32_t multi_rotary_cache_concat_offset)
@@ -609,6 +612,12 @@ class FlashAttentionPagedDecodeMatrixReduceProgram final
   int head_size_;
   int num_heads_;
 };
+
+Status ApplyGroupQueryAttentionDecode(onnxruntime::webgpu::ComputeContext& context,
+                                      const WebgpuAttentionParameters& p,
+                                      const Tensor* q, const Tensor* key, const Tensor* value, const Tensor* bias,
+                                      const Tensor* seqlens, const Tensor* sink, const Tensor* total,
+                                      const Tensor* indirect_buffer, Tensor* output, int local_window_size);
 
 // seqlens_q (optional): int32[batch_size] of per-batch new-Q lengths. Enables
 // LEFT-aligned variable-q_len callers (e.g. PagedAttention). Uniform-q_len

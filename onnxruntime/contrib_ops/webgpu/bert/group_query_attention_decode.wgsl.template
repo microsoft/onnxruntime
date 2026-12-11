@@ -1,0 +1,217 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#param bit_width
+#param bounded_fp16
+#param device_length
+#param direct_output
+#param has_bias
+#param has_sink
+#param has_softcap
+#param head_vec
+#param swizzle_heads
+#param tile_size
+#use .getByOffset .setByOffset
+
+const D: u32 = head_vec;
+const T: u32 = tile_size;
+const LANES: u32 = 8u;
+const LOW: f32 = -3.4028234663852886e38f;
+#if bit_width != 0
+#if bit_width == 4
+#include "bert/turbo_quant_common.wgsl.template"
+#include "bert/group_query_attention_decode_hadamard.wgsl.template"
+var<workgroup> tq_lut: array<f32, 16>;
+#endif
+#include "bert/kv_cache_quantization_dequant.wgsl.template"
+const WORDS: u32 = 1u + D / KV_CACHE_QUANT_VEC4S_PER_WORD;
+var<workgroup> scales: array<vec2<f32>, T>;
+#endif
+
+var<workgroup> query_vec: array<vec4<f32>, D>;
+var<workgroup> dots: array<array<f32, LANES>, T>;
+var<workgroup> weights: array<f32, T>;
+var<workgroup> maxima: array<f32, 8>;
+var<workgroup> pv: array<vec4<f32>, 64>;
+var<workgroup> denom: f32;
+
+$MAIN {
+#if device_length
+  let limit = min(u32(max(total.getByOffset(0u), 0)), uniforms.length_limit);
+#else
+  let limit = uniforms.length_limit;
+#endif
+#if direct_output
+  let tiles = 1u;
+#elif device_length
+  let tiles = (limit + T - 1u) / T;
+#else
+  let tiles = uniforms.tile_stride;
+#endif
+  if (tiles == 0u || workgroup_idx >= uniforms.batch_heads * tiles) { return; }
+#if swizzle_heads
+  // Adjacent workgroups read the same KV tile for sibling query heads.
+  let kv_tile = workgroup_idx / uniforms.n_reps;
+  let kv_bh = kv_tile / tiles;
+  let tile = kv_tile % tiles;
+  let bh = kv_bh * uniforms.n_reps + workgroup_idx % uniforms.n_reps;
+#else
+  let bh = workgroup_idx / tiles;
+  let tile = workgroup_idx % tiles;
+  let kv_bh = bh / uniforms.n_reps;
+#endif
+  let head = bh % uniforms.num_heads;
+  let batch = bh / uniforms.num_heads;
+  let length = min(u32(max(seqlens.getByOffset(batch), 0)) + 1u, limit);
+  let start = select(0u, length - min(length, uniforms.window), uniforms.window != 0u);
+#if direct_output
+  let tile_start = start;
+#else
+  let tile_start = tile * T;
+  // The merge ignores empty tiles; their value vectors need not be initialized.
+  let partial_base = (bh * uniforms.tile_stride + tile) * (D + 1u);
+  if (tile_start >= length || tile_start + T <= start) {
+    if (local_idx == 0u) { output.setByOffset(partial_base, vec4<f32>(LOW, 0, 0, 0)); }
+    return;
+  }
+#endif
+  let kv_base = kv_bh * uniforms.capacity + tile_start;
+  var q_vec = vec4<f32>(0);
+  if (local_idx < D) { q_vec = vec4<f32>(q.getByOffset(bh * D + local_idx)) * uniforms.alpha; }
+#if bit_width == 4
+  q_vec = transform_head(q_vec, local_idx);
+#endif
+  if (local_idx < D) { query_vec[local_idx] = q_vec; }
+#if bit_width != 0
+  if (tile_start + local_idx < length) {
+    let base = (kv_base + local_idx) * WORDS;
+    scales[local_idx] = vec2<f32>(bitcast<f32>(key.getByOffset(base)), bitcast<f32>(value.getByOffset(base)));
+  }
+#if bit_width == 4
+  if (local_idx < 16u) { tq_lut[local_idx] = TQ_CENTROIDS[local_idx]; }
+#endif
+#endif
+  workgroupBarrier();
+
+  // Use eight adjacent invocations per key, independent of physical subgroup layout.
+  let col = local_idx % LANES;
+  for (var r = local_idx / LANES; r < T; r += workgroup_size_x / LANES) {
+    var dot_sum = 0.0f;
+    if (tile_start + r >= start && tile_start + r < length) {
+#if bit_width != 0
+      let k_scale = scales[r].x;
+      for (var w = col; w < WORDS - 1u; w += LANES) {
+        let packed = key.getByOffset((kv_base + r) * WORDS + 1u + w);
+        for (var j = 0u; j < KV_CACHE_QUANT_VEC4S_PER_WORD; j++) {
+          let k = kv_cache_quant_unpack_vec4(packed >> (4u * KV_CACHE_QUANT_BITS * j));
+#if bounded_fp16
+          dot_sum += dot(query_vec[w * KV_CACHE_QUANT_VEC4S_PER_WORD + j], vec4<f32>(k));
+#else
+          dot_sum += dot(query_vec[w * KV_CACHE_QUANT_VEC4S_PER_WORD + j], vec4<f32>(k) * k_scale);
+#endif
+        }
+      }
+#if bounded_fp16
+      dot_sum *= k_scale;
+#endif
+#else
+      for (var d = col; d < D; d += LANES) {
+        dot_sum += dot(query_vec[d], vec4<f32>(key.getByOffset((kv_base + r) * D + d)));
+      }
+#endif
+    }
+    dots[r][col] = dot_sum;
+  }
+  workgroupBarrier();
+  let token = tile_start + local_idx;
+  let visible = token >= start && token < length;
+  var score = LOW;
+  if (visible) {
+    score = 0.0;
+    for (var c = 0u; c < LANES; c++) { score += dots[local_idx][c]; }
+#if has_softcap
+    score = uniforms.softcap * tanh(clamp(score / uniforms.softcap, -20.0f, 20.0f));
+#endif
+#if has_bias
+    let b = select(batch, 0u, uniforms.bias_batches == 1u);
+    let h = select(head, 0u, uniforms.bias_heads == 1u);
+    score += f32(bias.getByOffset((b * uniforms.bias_heads + h) * uniforms.bias_stride + token));
+#endif
+  }
+  weights[local_idx] = score;
+  workgroupBarrier();
+  if (local_idx < 8u) {
+    var m = LOW;
+    for (var i = 0u; i < 8u; i++) { m = max(m, weights[8u * local_idx + i]); }
+    maxima[local_idx] = m;
+  }
+  workgroupBarrier();
+#if has_sink
+  let sink_score = f32(sink.getByOffset(head));
+  var m = sink_score;
+#else
+  var m = LOW;
+#endif
+  for (var i = 0u; i < 8u; i++) { m = max(m, maxima[i]); }
+  let weight = select(0.0f, exp(score - m), visible);
+  weights[local_idx] = weight;
+  workgroupBarrier();
+  if (local_idx == 0u) {
+#if has_sink
+    var sum = exp(sink_score - m);
+#else
+    var sum = 0.0f;
+#endif
+    for (var i = 0u; i < T; i++) { sum += weights[i]; }
+    denom = sum;
+#if !direct_output
+    output.setByOffset(partial_base, vec4<f32>(m, sum, 0, 0));
+#endif
+  }
+  workgroupBarrier();
+
+  let rows = workgroup_size_x / D;
+  let d = local_idx % D;
+  let inv_denom = 1.0f / select(1.0f, denom, denom > 0.0f);
+#if bit_width != 0 || !bounded_fp16
+  // FP32 V (including packed-cache scales) can overflow an unnormalized tile sum.
+  // Form its coefficient once per token rather than once per output dimension.
+#if bit_width != 0
+  weights[local_idx] = scales[local_idx].y * (weight * inv_denom);
+#else
+  weights[local_idx] = weight * inv_denom;
+#endif
+  workgroupBarrier();
+#endif
+  var acc = vec4<f32>(0);
+  if (local_idx < rows * D) {
+    for (var r = local_idx / D; r < T && tile_start + r < length; r += rows) {
+      if (tile_start + r < start) { continue; }
+#if bit_width != 0
+      let word = value.getByOffset((kv_base + r) * WORDS + 1u + d / KV_CACHE_QUANT_VEC4S_PER_WORD);
+      let shift = (d % KV_CACHE_QUANT_VEC4S_PER_WORD) * 4u * KV_CACHE_QUANT_BITS;
+      acc += vec4<f32>(kv_cache_quant_unpack_vec4(word >> shift)) * weights[r];
+#else
+      acc += vec4<f32>(value.getByOffset((kv_base + r) * D + d)) * weights[r];
+#endif
+    }
+  }
+  pv[local_idx] = acc;
+  workgroupBarrier();
+  if (local_idx < D) {
+    for (var i = 1u; i < rows; i++) { acc += pv[i * D + local_idx]; }
+#if bit_width == 0 && bounded_fp16
+    acc *= inv_denom;
+#endif
+  }
+#if direct_output && bit_width == 4
+  acc = transform_head(acc, local_idx);
+#endif
+  if (local_idx < D) {
+#if direct_output
+    output.setByOffset(bh * D + local_idx, output_value_t(acc));
+#else
+    output.setByOffset(partial_base + 1u + local_idx, acc);
+#endif
+  }
+}
