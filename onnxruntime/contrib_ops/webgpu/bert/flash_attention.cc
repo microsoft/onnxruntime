@@ -486,7 +486,7 @@ Status FlashAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
     }
     impl << "  return sum;\n}\n";
 
-    impl << "fn flash_pv_update_unrolled(o_ratio : q_element_t, score_scale : qk_precision) {\n";
+    impl << "fn flash_pv_update_unrolled(o_ratio : qk_precision, score_scale : qk_precision) {\n";
     for (int k = 0; k < max_k_step_; ++k) {
       if (defer_shm_norm) {
         impl << "  let p" << k << " = q_value_t(q_element_t(qk_scores[" << k << "u]));\n";
@@ -501,7 +501,14 @@ Status FlashAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
       for (int k = 0; k < max_k_step_; ++k) {
         impl << "    acc = fma(v_tile[" << k << "u][" << i << "u], p" << k << ", acc);\n";
       }
-      impl << "    o_tile[" << i << "u] = fma(o_tile[" << i << "u], q_value_t(o_ratio), acc);\n  }\n";
+      if (defer_shm_norm) {
+        impl << "    o_tile[" << i << "u] = fma(o_tile[" << i << "u], q_value_t(o_ratio), acc);\n  }\n";
+      } else {
+        // Combine the tile sum with the running output in f32 so o_ratio keeps full precision and
+        // backend fast-math cannot reassociate o_tile * o_ratio back into the fp16 K-loop.
+        impl << "    o_tile[" << i << "u] = q_value_t(fma(vec4<qk_precision>(o_tile[" << i
+             << "u]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(acc)));\n  }\n";
+      }
     }
     impl << "}\n";
   }
