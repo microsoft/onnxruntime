@@ -7,7 +7,14 @@ import { ShapeUtil } from '../../util';
 import { AttributeWithCacheKey, createAttributeWithCacheKey } from '../attribute-with-cache-key';
 import { ComputeContext, ProgramInfo, ProgramShaderCacheInfo } from '../types';
 
-import { createTensorShapeVariables, IndicesHelper, inputVariable, outputVariable, ShaderHelper } from './common';
+import {
+  createTensorShapeVariables,
+  getElementAt,
+  IndicesHelper,
+  inputVariable,
+  outputVariable,
+  ShaderHelper,
+} from './common';
 import {
   reduceL1Shared,
   reduceL2Shared,
@@ -85,7 +92,7 @@ export const createReduceProgramInfo = (
           l++;
         }
         // loop over the d-th axis
-        reduceOps = `for(var j${k}: u32 = 0; j${k} < ${inputShape[k]}; j${k}++) {
+        reduceOps = `for(var j${k}: u32 = 0; j${k} < ${getElementAt(input.shape, k, inputRank)}; j${k}++) {
                   ${ops[2].includes('last_index') ? `let last_index = j${k};` : ''}
                   ${input.indicesSet('input_indices', k, `j${k}`)}
                   ${reduceOps}
@@ -235,19 +242,21 @@ const reduceMaxNaive = (context: ComputeContext, attributes: ReduceAttributes): 
 const reduceMeanNaive = (context: ComputeContext, attributes: ReduceAttributes): void => {
   validateInputs(context.inputs);
   const reduceOp: ReduceOp = (input, output, axes) => {
-    let size = 1.0;
+    // The divisor is read from the shape uniform: the program is cached by rank only, so a size written into the
+    // shader would be reused for inputs with other dims.
+    const sizes: string[] = [];
     for (let k = 0; k < input.rank; k++) {
       if (axes.indexOf(k) >= 0 || axes.length === 0) {
-        // TODO: this depends on the input dims. If we want to use uniform, this need to be updated.
-        size *= context.inputs[0].dims[k];
+        sizes.push(`f32(${getElementAt(input.shape, k, input.rank)})`);
       }
     }
+    const size = sizes.length > 0 ? sizes.join(' * ') : 'f32(1)';
 
     return [
       'var sum = f32(0);',
       '',
       `sum += f32(${input.getByIndices('input_indices')});`,
-      `let value = ${output.type.value}(sum / ${size});`,
+      `let value = ${output.type.value}(sum / (${size}));`,
     ];
   };
   runReduceProgram(context, 'ReduceMean', attributes, reduceOp);
