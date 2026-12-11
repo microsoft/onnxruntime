@@ -318,6 +318,7 @@ jobs:
         shell: cmd
         working-directory: ${{ github.workspace }}
 
+      # --build_shared_lib provides onnxruntime.dll, which the EP op conformance runner loads.
       - name: Build
         shell: pwsh
         run: |
@@ -332,9 +333,12 @@ jobs:
             --use_binskim_compliant_compile_flags `
             --cmake_generator "Visual Studio 17 2022" `
             --enable_onnx_tests `
+            --build_shared_lib `
             --use_webgpu shared_lib `
             --use_vcpkg --use_vcpkg_ms_internal_asset_cache `
-            --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=ON onnxruntime_ENABLE_DAWN_BACKEND_D3D12=1 onnxruntime_ENABLE_DAWN_BACKEND_VULKAN=1 `
+            --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=ON onnxruntime_ENABLE_DAWN_BACKEND_D3D12=1 `
+                                  onnxruntime_ENABLE_DAWN_BACKEND_VULKAN=1 `
+                                  onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON `
             --disable_rtti `
             --enable_lto
 
@@ -428,6 +432,29 @@ jobs:
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
+
+      - name: Run EP op conformance tests
+        shell: pwsh
+        # The profile's options match those ORT's WebGPU op tests use (DefaultWebGpuExecutionProvider()), so that the
+        # cases cover the plugin as the migrated tests did.
+        run: |
+          $buildDir = "${{ github.workspace }}\RelWithDebInfo"
+          $binDir = "$buildDir\RelWithDebInfo"
+          & "$buildDir\ep_op_conformance\runner\RelWithDebInfo\ep_op_conformance_test_runner.exe" `
+            --runtime "$binDir\onnxruntime.dll" `
+            --ep-library "$binDir\onnxruntime_providers_webgpu.dll" `
+            --profile "${{ github.workspace }}\plugin-ep-webgpu\test\ep_op_conformance_profile.json" `
+            --cases "$binDir\testdata\ep_op_conformance\cases" `
+            --report "${{ runner.temp }}\webgpu_plugin_ep_op_conformance_report.json"
+          exit $lastExitCode
+
+      - name: Upload EP op conformance report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu-plugin-ep-op-conformance-report
+          path: ${{ runner.temp }}/webgpu_plugin_ep_op_conformance_report.json
+          if-no-files-found: ignore
 
   # Same plugin EP sources as webgpu_plugin_build_x64_RelWithDebInfo, but linked into the ORT binary
   # instead of built as a separate shared library.

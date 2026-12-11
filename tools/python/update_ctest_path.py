@@ -13,6 +13,7 @@ import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NoReturn
 
 
 def replace_ctest_paths(text: str, replacements: Mapping[str, str]) -> str:
@@ -29,13 +30,14 @@ def replace_ctest_paths(text: str, replacements: Mapping[str, str]) -> str:
     return pattern.sub(lambda match: variants[match[0]], text)
 
 
-def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path):
+def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path) -> None:
     """
     Finds and replaces hardcoded source and build directory paths in a
-    CTestTestfile.cmake file using its source/build directory headers.
+    top-level CTestTestfile.cmake file and in the CTestTestfile.cmake files of
+    its subdirectories, using the top-level file's source/build directory headers.
 
     Args:
-        file_path: The path to the CTestTestfile.cmake file.
+        file_path: The path to the top-level CTestTestfile.cmake file.
         new_repo_dir: The path to the new repository root directory.
         new_build_dir: The path to the new build directory.
     """
@@ -80,6 +82,26 @@ def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path)
 
     replacements = {old_src_dir: new_src_posix, old_build_dir: new_build_posix}
 
+    # Tests added in subdirectories (e.g., by add_subdirectory()) are listed in those subdirectories' files, which also
+    # contain the old paths. The top-level file, from which the old paths are read, is rewritten last so that a failed
+    # run can be retried.
+    for subdirectory_file_path in _find_subdirectory_files(file_path):
+        _replace_paths(subdirectory_file_path, replacements)
+    _replace_paths(file_path, replacements)
+
+
+def _find_subdirectory_files(file_path: Path) -> list[Path]:
+    def raise_error(error: OSError) -> NoReturn:
+        raise error
+
+    found: list[Path] = []
+    for directory, _, file_names in os.walk(file_path.parent, onerror=raise_error):
+        if file_path.name in file_names and Path(directory) != file_path.parent:
+            found.append(Path(directory) / file_path.name)
+    return sorted(found)
+
+
+def _replace_paths(file_path: Path, replacements: Mapping[str, str]) -> None:
     # --- Step 3: Replace paths and write to a temp file ---
     temp_file_path = file_path.with_suffix(f"{file_path.suffix}.tmp")
     try:

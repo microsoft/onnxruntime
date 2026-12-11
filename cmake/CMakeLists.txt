@@ -96,6 +96,7 @@ option(onnxruntime_USE_ARM_NEON_NCHWC "Build with ARM Neon NCHWc kernels in MLAS
 option(onnxruntime_USE_KLEIDIAI "Build with KleidiAI integration in MLAS" OFF)
 option(onnxruntime_USE_QMX_KLEIDIAI_COEXIST "Build with QMX and Arm KLEIDIAI libraries" OFF)
 option(onnxruntime_BUILD_UNIT_TESTS "Build ONNXRuntime unit tests" ON)
+option(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER "Build native public-API EP operator conformance test runner" OFF)
 option(onnxruntime_RUN_MLAS_TESTS "Run a targeted subset of MLAS unit tests with CTest" OFF)
 # Declare both prerequisites before evaluating this dependent option on a fresh configure.
 # Enable ONNX Runtime CUDA EP's internal unit tests that directly access the EP's internal functions instead of through
@@ -119,6 +120,14 @@ cmake_dependent_option(onnxruntime_ENABLE_CUDA_EP_INTERNAL_TESTS "Build with CUD
 # requested. On reduced/minimal builds the dependent condition forces it OFF regardless.
 cmake_dependent_option(onnxruntime_MATERIALIZE_ONNX_NODE_TESTS
   "Materialize the ONNX node-test corpus into the build tree (opt-in; needs onnx+numpy)." OFF
+  "onnxruntime_BUILD_UNIT_TESTS;NOT onnxruntime_REDUCED_OPS_BUILD;NOT onnxruntime_MINIMAL_BUILD" OFF)
+# Generate the EP op conformance cases (from onnxruntime/test/ep_op_conformance/definitions) into
+# onnxruntime_provider_test's test data at build time, so its EP op conformance adapter runs them on the built-in EPs.
+# ON by default because these cases replace C++ tests, which must keep running wherever the tests are built. Requires
+# Python with onnx and numpy; configuration fails if they are missing. When OFF, the adapter reports a single skipped
+# test.
+cmake_dependent_option(onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES
+  "Generate EP op conformance test cases for onnxruntime_provider_test (needs Python with onnx and numpy)" ON
   "onnxruntime_BUILD_UNIT_TESTS;NOT onnxruntime_REDUCED_OPS_BUILD;NOT onnxruntime_MINIMAL_BUILD" OFF)
 option(onnxruntime_BUILD_CSHARP "Build C# library" OFF)
 option(onnxruntime_BUILD_OBJC "Build Objective-C library" OFF)
@@ -1406,16 +1415,22 @@ function(onnxruntime_set_source_file_properties target_name)
   set_property(SOURCE ${objective_c_cc_srcs} APPEND PROPERTY COMPILE_OPTIONS "-fobjc-arc")
 endfunction()
 
+# onnxruntime_configure_target(<target> [NO_ORT_INCLUDE_DIRS])
+#   NO_ORT_INCLUDE_DIRS: don't add ORT's source and build directories to the include path, for code that must build
+#   against ORT's public headers only.
 function(onnxruntime_configure_target target_name)
+  cmake_parse_arguments(PARSE_ARGV 1 _CONFIGURE "NO_ORT_INCLUDE_DIRS" "" "")
   target_link_directories(${target_name} PRIVATE ${onnxruntime_LINK_DIRS})
   onnxruntime_set_compile_flags(${target_name})
   onnxruntime_set_source_file_properties(${target_name})
   if(WIN32 AND onnxruntime_ENABLE_STATIC_ANALYSIS AND onnxruntime_USE_CUSTOM_STATIC_ANALYSIS_RULES)
     set_target_properties(${target_name} PROPERTIES VS_USER_PROPS ${PROJECT_SOURCE_DIR}/EnableVisualStudioCodeAnalysis.props)
   endif()
-  target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${ONNXRUNTIME_ROOT})
-  if (onnxruntime_ENABLE_TRAINING_OPS)
-    target_include_directories(${target_name} PRIVATE ${ORTTRAINING_ROOT})
+  if(NOT _CONFIGURE_NO_ORT_INCLUDE_DIRS)
+    target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${ONNXRUNTIME_ROOT})
+    if (onnxruntime_ENABLE_TRAINING_OPS)
+      target_include_directories(${target_name} PRIVATE ${ORTTRAINING_ROOT})
+    endif()
   endif()
   if (onnxruntime_ENABLE_LTO)
     set_target_properties(${target_name} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
@@ -2107,6 +2122,68 @@ endif()
 
 if(onnxruntime_BUILD_UNIT_TESTS)
   include("${CMAKE_CURRENT_SOURCE_DIR}/onnxruntime_test_pch.cmake")
+endif()
+
+# The EP op conformance project. Its library is linked into onnxruntime_provider_test, and its standalone runner
+# is built when onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER is ON.
+if(TARGET onnxruntime_provider_test OR onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
+  if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
+    if(EMSCRIPTEN)
+      message(FATAL_ERROR "The EP op conformance runner loads native runtime/provider libraries; "
+                          "Emscripten requires a separate WebAssembly host")
+    endif()
+    if(NOT onnxruntime_BUILD_SHARED_LIB)
+      message(FATAL_ERROR "The EP op conformance runner dynamically loads ORT and requires "
+                          "onnxruntime_BUILD_SHARED_LIB=ON; static runtime linkage is not supported by this runner")
+    endif()
+    if(onnxruntime_MINIMAL_BUILD)
+      message(FATAL_ERROR "The EP op conformance runner loads ONNX models; "
+                          "minimal runtimes without ONNX model loading are not supported")
+    endif()
+    if(onnxruntime_DISABLE_EXCEPTIONS)
+      message(FATAL_ERROR "The EP op conformance runner requires C++ exceptions; "
+                          "set onnxruntime_DISABLE_EXCEPTIONS=OFF")
+    endif()
+    if(CMAKE_CROSSCOMPILING OR ANDROID OR IOS)
+      message(FATAL_ERROR "EP op conformance main-build integration is not yet supported for "
+                          "cross-compilation, Android, or iOS")
+    endif()
+  endif()
+
+  set(EP_OP_CONFORMANCE_BUILD_RUNNER ${onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER})
+  if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
+    # The runner builds against ORT's public C/C++ API headers in a flat directory, as in an ORT release package. This
+    # directory is also what an EP op conformance kit packaged from this build contains.
+    set(EP_OP_CONFORMANCE_ORT_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/ep_op_conformance/ort_include")
+    foreach(header ${ONNXRUNTIME_PUBLIC_HEADERS})
+      get_filename_component(header_name "${header}" NAME)
+      configure_file("${header}" "${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}/${header_name}" COPYONLY)
+    endforeach()
+  endif()
+
+  # The infrastructure's own tests are built only alongside the runner, and need GoogleTest from the unit test build.
+  if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER AND onnxruntime_BUILD_UNIT_TESTS)
+    set(EP_OP_CONFORMANCE_BUILD_TESTS ON)
+  else()
+    set(EP_OP_CONFORMANCE_BUILD_TESTS OFF)
+  endif()
+
+  add_subdirectory("${ONNXRUNTIME_ROOT}/test/ep_op_conformance/src" "ep_op_conformance")
+
+  # The library is linked into onnxruntime_provider_test, so it and the targets that link it are held to ORT's compile
+  # settings, consistently. The code builds against ORT's public headers only, as it does in the kit.
+  foreach(target ep_op_conformance_library ep_op_conformance_test_runner ep_op_conformance_unit_tests
+                 ep_op_conformance_runner_unit_tests)
+    if(TARGET ${target})
+      onnxruntime_configure_target(${target} NO_ORT_INCLUDE_DIRS)
+    endif()
+  endforeach()
+
+  set_target_properties(ep_op_conformance_library PROPERTIES FOLDER "ONNXRuntimeTest")
+
+  if(onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER)
+    add_dependencies(ep_op_conformance_test_runner onnxruntime)
+  endif()
 endif()
 
 # Include precompiled header configuration for providers

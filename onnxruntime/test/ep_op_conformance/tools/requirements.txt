@@ -1,0 +1,3 @@
+# Packages that the EP op conformance Python tools need.
+onnx>=1.16
+numpy>=1.20

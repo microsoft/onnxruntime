@@ -530,6 +530,13 @@ if(NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_REDUCED_OPS_BUILD)
   file(GLOB_RECURSE onnxruntime_test_providers_cpu_src CONFIGURE_DEPENDS
     "${TEST_SRC_DIR}/providers/cpu/*"
     )
+  # The EP op conformance exporter is an offline desktop tool for migrating tests. It requires exceptions and rejects
+  # training builds.
+  if(onnxruntime_DISABLE_EXCEPTIONS OR onnxruntime_ENABLE_TRAINING OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten" OR IOS OR
+     ANDROID)
+    list(REMOVE_ITEM onnxruntime_test_providers_cpu_src
+      "${TEST_SRC_DIR}/providers/cpu/ep_op_conformance_export_test.cc")
+  endif()
 endif()
 
 list(APPEND onnxruntime_test_providers_src ${onnxruntime_test_providers_cpu_src})
@@ -918,6 +925,7 @@ if(onnxruntime_MINIMAL_BUILD OR onnxruntime_REDUCED_OPS_BUILD)
   list(REMOVE_ITEM onnxruntime_unittest_utils_src
     "${TEST_SRC_DIR}/unittest_util/base_tester.cc"
     "${TEST_SRC_DIR}/unittest_util/base_tester.h"
+    "${TEST_SRC_DIR}/unittest_util/ep_op_conformance_export.cc"
     "${TEST_SRC_DIR}/unittest_util/function_test_util.cc"
     "${TEST_SRC_DIR}/unittest_util/function_test_util.h"
     "${TEST_SRC_DIR}/unittest_util/graph_transform_test_builder.cc"
@@ -1330,14 +1338,15 @@ endfunction()
 
 function(onnxruntime_apply_emscripten_test_link_settings target)
   if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    set_target_properties(${target} PROPERTIES LINK_DEPENDS ${TEST_SRC_DIR}/wasm/onnxruntime_test_adapter.js)
-    set_target_properties(${target} PROPERTIES LINK_DEPENDS ${ONNXRUNTIME_ROOT}/wasm/pre.js)
+    # Append, so that link dependencies added elsewhere, such as the generated EP op conformance cases, are kept.
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS
+                 ${TEST_SRC_DIR}/wasm/onnxruntime_test_adapter.js ${ONNXRUNTIME_ROOT}/wasm/pre.js)
     set_target_properties(${target} PROPERTIES LINK_FLAGS "-s STACK_SIZE=5242880 -s INITIAL_MEMORY=536870912 -s ALLOW_MEMORY_GROWTH=1 -s MAXIMUM_MEMORY=4294967296 -s INCOMING_MODULE_JS_API=[preRun,locateFile,arguments,onExit,wasmMemory,buffer,instantiateWasm] --pre-js \"${TEST_SRC_DIR}/wasm/onnxruntime_test_adapter.js\" --pre-js \"${ONNXRUNTIME_ROOT}/wasm/pre.js\" -s \"EXPORTED_RUNTIME_METHODS=['FS']\" --preload-file ${CMAKE_CURRENT_BINARY_DIR}/testdata@/testdata -s EXIT_RUNTIME=1")
     if (onnxruntime_ENABLE_WEBASSEMBLY_THREADS)
       set_property(TARGET ${target} APPEND_STRING PROPERTY LINK_FLAGS " -s DEFAULT_PTHREAD_STACK_SIZE=131072 -s PROXY_TO_PTHREAD=1")
     endif()
     if (onnxruntime_USE_JSEP)
-      set_target_properties(${target} PROPERTIES LINK_DEPENDS ${ONNXRUNTIME_ROOT}/wasm/pre-jsep.js)
+      set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${ONNXRUNTIME_ROOT}/wasm/pre-jsep.js)
       set_property(TARGET ${target} APPEND_STRING PROPERTY LINK_FLAGS " --pre-js \"${ONNXRUNTIME_ROOT}/wasm/pre-jsep.js\"")
     endif()
 
@@ -1645,6 +1654,10 @@ block()
     )
   endif()
 
+  # The EP op conformance adapter (providers/ep_op_conformance_test.cc) runs the generated cases on the
+  # built-in EPs using the EP op conformance library, which cmake/CMakeLists.txt adds.
+  set(ep_op_conformance_dir ${TEST_SRC_DIR}/ep_op_conformance)
+
   list(APPEND onnxruntime_provider_test_srcs
     ${supporting_test_srcs}
     ${onnxruntime_providers_cuda_plugin_ut_impl_objects}
@@ -1656,6 +1669,7 @@ block()
     ${onnxruntime_test_providers_libs}
     ${onnxruntime_test_common_libs}
     onnx_test_data_proto
+    ep_op_conformance_library
   )
 
   set(onnxruntime_provider_test_deps ${onnxruntime_test_providers_dependencies})
@@ -1670,6 +1684,83 @@ block()
     LIBS ${onnxruntime_provider_test_libs}
     DEPENDS ${onnxruntime_provider_test_deps}
   )
+
+  if (onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES)
+    if(NOT Python_VERSION)
+      find_package(Python 3.10 COMPONENTS Interpreter REQUIRED)
+    endif()
+    execute_process(
+      COMMAND ${Python_EXECUTABLE} -c "import numpy, onnx"
+      RESULT_VARIABLE ep_op_conformance_python_result
+      ERROR_VARIABLE ep_op_conformance_python_error)
+    if(NOT ep_op_conformance_python_result EQUAL 0)
+      message(FATAL_ERROR
+        "onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=ON requires onnx and numpy for ${Python_EXECUTABLE}.\n"
+        "  Fix: ${Python_EXECUTABLE} -m pip install -r ${ep_op_conformance_dir}/tools/requirements.txt\n"
+        "  OR reconfigure with -Donnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF.\n"
+        "  Details: ${ep_op_conformance_python_error}")
+    endif()
+
+    # Generate into the test data directory next to the test binary, which Android pushes and Wasm preloads.
+    get_property(ep_op_conformance_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(ep_op_conformance_multi_config)
+      set(ep_op_conformance_output_dir ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>)
+    else()
+      set(ep_op_conformance_output_dir ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
+    set(ep_op_conformance_cases_dir ${ep_op_conformance_output_dir}/testdata/ep_op_conformance/cases)
+    # The built-in profiles live in onnxruntime/test/ep_op_conformance/profiles rather than in onnxruntime/test/testdata,
+    # because the general test data copy only adds and overwrites files and never deletes them. Copying the profiles
+    # here instead lets this step delete the previous copy first, so that a deleted profile stops taking effect.
+    set(ep_op_conformance_profiles_dir ${ep_op_conformance_output_dir}/testdata/ep_op_conformance/profiles)
+    set(ep_op_conformance_cases_stamp ${ep_op_conformance_output_dir}/ep_op_conformance_cases.stamp)
+    set(ep_op_conformance_generator ${ep_op_conformance_dir}/tools/create_cases_from_json.py)
+    file(GLOB ep_op_conformance_definitions CONFIGURE_DEPENDS ${ep_op_conformance_dir}/definitions/*.json)
+    file(GLOB ep_op_conformance_profiles CONFIGURE_DEPENDS ${ep_op_conformance_dir}/profiles/*)
+    # Lists the definition and profile files. file(CONFIGURE) rewrites it only when the list changes, so depending on it
+    # reruns this step when a file is added or removed; depending on the files themselves only detects edits.
+    set(ep_op_conformance_input_list ${CMAKE_CURRENT_BINARY_DIR}/ep_op_conformance_inputs.txt)
+    file(CONFIGURE OUTPUT ${ep_op_conformance_input_list}
+         CONTENT "${ep_op_conformance_definitions}\n${ep_op_conformance_profiles}\n")
+    add_custom_command(
+      OUTPUT ${ep_op_conformance_cases_stamp}
+      COMMAND ${CMAKE_COMMAND} -E rm -rf ${ep_op_conformance_cases_dir} ${ep_op_conformance_profiles_dir}
+      COMMAND ${Python_EXECUTABLE} ${ep_op_conformance_generator}
+              --definitions ${ep_op_conformance_dir}/definitions --output ${ep_op_conformance_cases_dir}
+      COMMAND ${CMAKE_COMMAND} -E copy_directory ${ep_op_conformance_dir}/profiles ${ep_op_conformance_profiles_dir}
+      COMMAND ${CMAKE_COMMAND} -E touch ${ep_op_conformance_cases_stamp}
+      DEPENDS ${ep_op_conformance_generator} ${ep_op_conformance_definitions} ${ep_op_conformance_profiles}
+              ${ep_op_conformance_input_list}
+      COMMENT "Generating EP op conformance test cases and copying built-in profiles"
+      VERBATIM)
+    add_custom_target(onnxruntime_ep_op_conformance_test_cases DEPENDS ${ep_op_conformance_cases_stamp})
+    set_target_properties(onnxruntime_ep_op_conformance_test_cases PROPERTIES FOLDER "ONNXRuntimeTest")
+    add_dependencies(${onnxruntime_provider_test_target} onnxruntime_ep_op_conformance_test_cases)
+    # Lets the adapter fail, rather than skip, when cases were expected but are missing at run time. Set on the
+    # adapter source only, so toggling the option does not rebuild the whole test target.
+    set_source_files_properties(${TEST_SRC_DIR}/providers/ep_op_conformance_test.cc PROPERTIES
+      COMPILE_DEFINITIONS ORT_EP_OP_CONFORMANCE_TEST_CASES_GENERATED)
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+      # Test data is preloaded at link time, so relink when the cases change.
+      set_property(TARGET ${onnxruntime_provider_test_target} APPEND PROPERTY
+        LINK_DEPENDS ${ep_op_conformance_cases_stamp})
+    endif()
+    if (IOS)
+      # Replace rather than merge, so cases and profiles removed from the source don't remain in the app.
+      add_custom_command(
+        TARGET ${onnxruntime_provider_test_target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E rm -rf
+                $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases
+                $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/profiles
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+                ${ep_op_conformance_cases_dir}
+                $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/cases
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+                ${ep_op_conformance_profiles_dir}
+                $<TARGET_FILE_DIR:${onnxruntime_provider_test_target}>/testdata/ep_op_conformance/profiles)
+    endif()
+  endif()
 
   # Match the non-plugin WebGPU test-source selection above.
   if (onnxruntime_USE_WEBGPU AND NOT onnxruntime_USE_EP_API_ADAPTERS)
@@ -3154,7 +3245,8 @@ if (onnxruntime_USE_WEBGPU AND NOT onnxruntime_BUILD_DAWN_SHARED_LIBRARY AND TAR
            COMMAND onnxruntime_webgpu_external_dawn_test --ort_owned_cache ${webgpu_dawn_test_args})
 endif()
 
-if (onnxruntime_USE_WEBGPU AND WIN32 AND onnxruntime_BUILD_SHARED_LIB AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND NOT onnxruntime_MINIMAL_BUILD)
+# Appends the WebGPU EP by name through onnxruntime.dll, which only the built-in (non-plugin) WebGPU EP supports.
+if (onnxruntime_USE_WEBGPU AND NOT onnxruntime_USE_EP_API_ADAPTERS AND WIN32 AND onnxruntime_BUILD_SHARED_LIB AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND NOT onnxruntime_MINIMAL_BUILD)
   AddTest(DYN
           TARGET onnxruntime_webgpu_delay_load_test
           SOURCES ${onnxruntime_webgpu_delay_load_test_SRC}

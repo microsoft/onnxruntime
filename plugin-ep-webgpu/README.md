@@ -17,6 +17,9 @@ For more information about plugin EPs, see the
   time, and the native plugin EP code validates compatibility at registration time.
 - [`paths.txt`](paths.txt) — Specifies directories and paths that are related to the WebGPU EP. These paths are used to
   filter the commits considered when identifying changes between releases, e.g., for generating release notes.
+- [`test/ep_op_conformance_profile.json`](test/ep_op_conformance_profile.json) — EP op conformance profile with which
+  CI runs the shared operator test cases on the plugin EP. See
+  [`onnxruntime/test/ep_op_conformance`](../onnxruntime/test/ep_op_conformance/README.md).
 - [`python/`](python/) — Sources and build script for the `onnxruntime-ep-webgpu` Python wheel. See
   [`python/README.md`](python/README.md) for build and test instructions.
 - [`csharp/`](csharp/) — Sources and packaging script for the `Microsoft.ML.OnnxRuntime.EP.WebGpu` NuGet package. See
