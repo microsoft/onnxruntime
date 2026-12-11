@@ -57,8 +57,8 @@ fn populate_indirect_dispatch_buffer(x: u32, y: u32, z: u32) {
 }
 )";
 
-constexpr int SelectDensePrefillMaxKStep(bool use_shm_path, bool is_fp16, int head_size) {
-  if (!use_shm_path) {
+constexpr int SelectDensePrefillMaxKStep(bool use_shm_path, bool is_fp16, int head_size, bool is_nvidia = false) {
+  if (!use_shm_path || is_nvidia) {
     return 16;
   }
 
@@ -75,9 +75,10 @@ constexpr size_t DensePrefillWorkgroupStorageBytes(bool use_shm_path,
                                                    int head_size,
                                                    uint32_t kv_cache_quantization_bits,
                                                    bool is_qualcomm,
-                                                   uint32_t workgroup_size) {
+                                                   uint32_t workgroup_size,
+                                                   bool is_nvidia = false) {
   const size_t element_size = is_fp16 ? 2 : 4;
-  const size_t max_k_step = SelectDensePrefillMaxKStep(use_shm_path, is_fp16, head_size);
+  const size_t max_k_step = SelectDensePrefillMaxKStep(use_shm_path, is_fp16, head_size, is_nvidia);
   const size_t head_size_bytes = static_cast<size_t>(head_size) * element_size;
   const size_t kv_tiles = 2 * head_size_bytes * max_k_step;
   const size_t q4_lut = kv_cache_quantization_bits == 4 ? 16 * sizeof(float) : 0;
@@ -91,10 +92,11 @@ constexpr bool DensePrefillFitsWorkgroupStorage(bool use_shm_path,
                                                 uint32_t kv_cache_quantization_bits,
                                                 bool is_qualcomm,
                                                 uint32_t workgroup_size,
-                                                uint64_t max_workgroup_storage_size) {
+                                                uint64_t max_workgroup_storage_size,
+                                                bool is_nvidia = false) {
   return DensePrefillWorkgroupStorageBytes(use_shm_path, is_fp16, head_size,
                                            kv_cache_quantization_bits, is_qualcomm,
-                                           workgroup_size) <=
+                                           workgroup_size, is_nvidia) <=
          max_workgroup_storage_size;
 }
 
@@ -178,6 +180,7 @@ FlashAttentionProgram::FlashAttentionProgram(const std::string& kernel_name,
     : Program{kernel_name},
       has_attention_bias_(has_attention_bias),
       is_qualcomm_(is_qualcomm),
+      is_fp16_(is_fp16),
       qkv_head_size_(qkv_head_size),
       qkv_num_heads_(qkv_num_heads),
       is_unidirectional_(is_unidirectional),
@@ -187,7 +190,7 @@ FlashAttentionProgram::FlashAttentionProgram(const std::string& kernel_name,
       use_seqlen_k_(use_seqlen_k),
       has_head_sink_(has_head_sink),
       has_local_window_(has_local_window),
-      max_k_step_(SelectDensePrefillMaxKStep(use_shm_path_, is_fp16, qkv_head_size)),
+      max_k_step_(SelectDensePrefillMaxKStep(use_shm_path_, is_fp16, qkv_head_size, is_nvidia)),
       kv_cache_quantization_(kv_cache_quantization_bits != 0),
       kv_cache_quantization_bits_(kv_cache_quantization_bits),
       compressed_head_size_u32_(compressed_head_size_u32),
@@ -421,30 +424,90 @@ Status FlashAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
   }
   shader.AddOutput("output", ShaderUsage::UseUniform);
 
-  // Constant private-array indices improve NVIDIA's shared-memory path, but
-  // expanding larger heads can regress performance. The selection inputs
-  // already participate in the dense-prefill program cache hint.
+  // Constant private-array indices keep q_tile, o_tile and qk_scores in hardware registers
+  // on NVIDIA (avoiding DXC local-memory spills), and FP32 defers denominator normalization
+  // until write-out (FlashAttention-2) so the K-loop contains zero divisions.
   const bool unroll_shm_inner = is_nvidia_ && use_shm_path_ && qkv_head_size_ / 4 <= 32;
+  const bool defer_shm_norm = unroll_shm_inner && !is_fp16_;
   if (unroll_shm_inner) {
+    const int head_vec = qkv_head_size_ / 4;
     auto& impl = shader.AdditionalImplementation();
-    impl << "fn flash_qk_unrolled(k : u32) -> qk_precision {\n"
-         << "  var score = qk_precision(0);\n";
-    for (int i = 0; i < qkv_head_size_ / 4; ++i) {
-      impl << "  score += dot(vec4<qk_precision>(q_tile[" << i
-           << "u]), vec4<qk_precision>(k_tile[k][" << i << "u]));\n";
+
+    impl << "fn flash_loadq_unrolled(offset : u32, alpha : q_element_t) {\n";
+    for (int i = 0; i < head_vec; ++i) {
+      impl << "  q_tile[" << i << "u] = q[offset + " << i << "u] * alpha;\n";
     }
-    impl << "  return score;\n}\n"
-         << "fn flash_pv_unrolled(i : u32) -> q_value_t {\n"
-         << "  var acc = q_value_t(0);\n";
+    impl << "}\n";
+
+    impl << "fn flash_writeo_unrolled(offset : u32, inv_denom : q_element_t) {\n";
+    for (int i = 0; i < head_vec; ++i) {
+      if (defer_shm_norm) {
+        impl << "  output[offset + " << i << "u] = o_tile[" << i << "u] * inv_denom;\n";
+      } else {
+        impl << "  output[offset + " << i << "u] = o_tile[" << i << "u];\n";
+      }
+    }
+    impl << "}\n";
+
+    impl << "fn flash_qk_unrolled(k_start : u32, batch_idx : u32, q_idx_global : u32, "
+         << "head_idx : u32, total_seq : u32, local_window_start : u32, seq_causal_length : u32) -> qk_precision {\n";
     for (int k = 0; k < max_k_step_; ++k) {
-      impl << "  acc += v_tile[" << k << "u][i] * q_element_t(qk_scores[" << k << "u]);\n";
+      impl << "  var s" << k << " = qk_precision(0);\n";
     }
-    impl << "  return acc;\n}\n";
+    for (int i = 0; i < head_vec; ++i) {
+      impl << "  {\n    let qi = vec4<qk_precision>(q_tile[" << i << "u]);\n";
+      for (int k = 0; k < max_k_step_; ++k) {
+        impl << "    s" << k << " += dot(qi, vec4<qk_precision>(k_tile[" << k << "u][" << i << "u]));\n";
+      }
+      impl << "  }\n";
+    }
+    impl << "  var local_max = qk_min_value;\n";
+    for (int k = 0; k < max_k_step_; ++k) {
+      if (has_attention_bias_) {
+        impl << "  s" << k << " += loadAttentionBias(batch_idx, q_idx_global, k_start + " << k
+             << "u, head_idx, total_seq);\n";
+      }
+      impl << "  let m" << k << " = select(qk_min_value, s" << k << ", is_key_visible(k_start + " << k
+           << "u, local_window_start, seq_causal_length));\n"
+           << "  qk_scores[" << k << "u] = m" << k << ";\n"
+           << "  local_max = max(local_max, m" << k << ");\n";
+    }
+    impl << "  return local_max;\n}\n";
+
+    impl << "fn flash_softmax_tile_unrolled(k_start : u32, local_window_start : u32, "
+         << "seq_causal_length : u32, new_max : qk_precision) -> qk_precision {\n"
+         << "  var sum = qk_precision(0);\n";
+    for (int k = 0; k < max_k_step_; ++k) {
+      impl << "  {\n    let e = select(qk_precision(0), exp(qk_scores[" << k
+           << "u] - new_max), is_key_visible(k_start + " << k
+           << "u, local_window_start, seq_causal_length));\n"
+           << "    qk_scores[" << k << "u] = e;\n"
+           << "    sum += e;\n  }\n";
+    }
+    impl << "  return sum;\n}\n";
+
+    impl << "fn flash_pv_update_unrolled(o_ratio : q_element_t, score_scale : qk_precision) {\n";
+    for (int k = 0; k < max_k_step_; ++k) {
+      if (defer_shm_norm) {
+        impl << "  let p" << k << " = q_value_t(q_element_t(qk_scores[" << k << "u]));\n";
+      } else {
+        impl << "  let p" << k << " = q_value_t(q_element_t(qk_scores[" << k << "u] * score_scale));\n";
+      }
+    }
+    for (int i = 0; i < head_vec; ++i) {
+      impl << "  {\n    var acc = o_tile[" << i << "u] * o_ratio;\n";
+      for (int k = 0; k < max_k_step_; ++k) {
+        impl << "    acc = fma(v_tile[" << k << "u][" << i << "u], p" << k << ", acc);\n";
+      }
+      impl << "    o_tile[" << i << "u] = acc;\n  }\n";
+    }
+    impl << "}\n";
   }
 
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(bit_width, kv_cache_quantization_bits_),
                              WGSL_TEMPLATE_PARAMETER(compressed_head_size_u32, compressed_head_size_u32_),
+                             WGSL_TEMPLATE_PARAMETER(defer_shm_norm, defer_shm_norm),
                              WGSL_TEMPLATE_PARAMETER(has_attention_bias, has_attention_bias_),
                              WGSL_TEMPLATE_PARAMETER(has_head_sink, has_head_sink_),
                              WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
@@ -1134,11 +1197,13 @@ bool CanApplyDensePrefill(const Tensor* Q, const WebgpuAttentionParameters& para
   }
   const auto vendor = context.AdapterInfo().vendor;
   const bool is_apple = vendor == std::string_view{"apple"};
+  const bool is_nvidia = vendor == std::string_view{"nvidia"};
   return DensePrefillFitsWorkgroupStorage(
-      is_apple || vendor == std::string_view{"nvidia"} || !context.HasFeature(wgpu::FeatureName::Subgroups),
+      is_apple || is_nvidia || !context.HasFeature(wgpu::FeatureName::Subgroups),
       Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
       parameters.head_size_, kv_cache_quantization_bits, vendor == std::string_view{"qualcomm"},
-      is_apple ? 128u : 64u, context.DeviceLimits().maxComputeWorkgroupStorageSize);
+      (is_apple || is_nvidia) ? 128u : 64u, context.DeviceLimits().maxComputeWorkgroupStorageSize,
+      is_nvidia);
 }
 
 bool CanApplyFusedPagedPrefill(const Tensor* Q, const WebgpuAttentionParameters& parameters,
@@ -1248,8 +1313,11 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   }
   program.AddOutputs({{attn_output, ProgramTensorMetadataDependency::TypeAndRank, 4}});
 
-  // On Apple GPUs, use a larger workgroup size to reduce barrier overhead.
-  const uint32_t prefill_tile_size = is_apple ? 128 : tile_size;
+  // On Apple and NVIDIA GPUs, use a larger workgroup size (128) when there are enough query
+  // rows to fill it, so twice as many query rows share each K/V tile load without idling
+  // half the workgroup on short sequences (e.g. seq_len <= 64).
+  const uint32_t prefill_tile_size =
+      (is_apple || (is_nvidia && parameters.sequence_length_ > static_cast<int>(tile_size))) ? 128 : tile_size;
   const uint32_t num_seq_tile = (parameters.sequence_length_ + prefill_tile_size - 1) / prefill_tile_size;
 
   program.SetDispatchGroupSize(parameters.batch_size_ * parameters.num_heads_ * num_seq_tile)
@@ -1398,11 +1466,30 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
                                      Q->DataType()->Size())
           : parameters.head_size_;
   // Create present_key and present_value tensors if they are nullptr.
-  // Skip allocation for kv_empty — present will be aliased to past below.
+  // Skip allocation for kv_empty (present aliased to past) and when K/V are already in dense
+  // BNSH layout with no past/present KV cache, rotary, quantization, or indirect dispatch.
   Tensor internal_present_key;
   Tensor internal_present_value;
   const int present_kv_heads = parameters.is_gqa_ ? parameters.kv_num_heads_ : parameters.num_heads_;
   const bool kv_empty = (parameters.kv_sequence_length_ == 0);
+  const bool do_rotary = (cos_cache != nullptr && sin_cache != nullptr);
+  const bool use_indirect_dispatch = seqlen_k != nullptr &&
+                                     total_seqlen != nullptr &&
+                                     context.IsGraphCaptureEnabled();
+  const bool alias_bnsh_kv =
+      !kv_empty && !use_paged_kv_cache && !kv_cache_quantization_enabled && !do_rotary &&
+      !use_indirect_dispatch && past_key == nullptr && past_value == nullptr &&
+      present_key == nullptr && present_value == nullptr && K != nullptr && V != nullptr &&
+      (parameters.qkv_format_ == Q_K_V_BSNH_BNSH_BNSH || parameters.qkv_format_ == Q_K_V_BNSH) &&
+      K->DataType() == Q->DataType() && V->DataType() == Q->DataType() &&
+      K->Shape().NumDimensions() == 4 && V->Shape() == K->Shape() &&
+      K->Shape()[0] == parameters.batch_size_ && K->Shape()[1] == present_kv_heads &&
+      K->Shape()[2] == parameters.total_sequence_length_ && K->Shape()[3] == present_last_dim;
+  if (alias_bnsh_kv) {
+    // FlashAttention only reads present_key/present_value when CopyKVCache is skipped.
+    present_key = const_cast<Tensor*>(K);
+    present_value = const_cast<Tensor*>(V);
+  }
   if (!kv_empty && present_key == nullptr) {
     TensorShapeVector present_kv_shape({parameters.batch_size_, present_kv_heads,
                                         parameters.total_sequence_length_, present_last_dim});
@@ -1450,16 +1537,11 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
   // seqlen_k), so the indirect buffer computes dispatch sizes on GPU.
   // Static KV cache (past_present_share_buffer_) is guaranteed by GQA's
   // ORT_ENFORCE when graph capture is enabled.
-  const bool use_indirect_dispatch = seqlen_k != nullptr &&
-                                     total_seqlen != nullptr &&
-                                     context.IsGraphCaptureEnabled();
   if (use_indirect_dispatch) {
     const TensorShape indirect_buffer_shape{3};  // 3 uint32 values for dispatch dimensions
     indirect_buffer = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), indirect_buffer_shape);
     indirect_buffer_ptr = &indirect_buffer;
   }
-
-  const bool do_rotary = (cos_cache != nullptr && sin_cache != nullptr);
 
   // kv_empty (kv_sequence_length_ == 0) occurs in KV-shared / cross-layer KV reuse layers: the
   // layer computes its own Q but borrows another layer's already-populated KV cache instead of
@@ -1558,8 +1640,8 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
     }
   }
 
-  // K/V copy is skipped for kv_empty (see the aliasing block above for why).
-  if (!kv_empty) {
+  // K/V copy is skipped for kv_empty and when K/V are already dense BNSH inputs (aliased above).
+  if (!kv_empty && !alias_bnsh_kv) {
     if (do_rotary) {
       ORT_ENFORCE(parameters.is_packed_qkv_, "Fused SplitPackedQKVWithRotaryEmbeddingAndCopyKV requires packed QKV input.");
       ORT_ENFORCE(parameters.past_present_share_buffer_, "Fused SplitPackedQKVWithRotaryEmbeddingAndCopyKV requires static KV cache.");
