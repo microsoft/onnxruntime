@@ -168,8 +168,9 @@ def _sort_nodes_topologically(graph: GraphProto):
     """Order the nodes so that every node comes after the nodes producing its inputs, as the ONNX spec requires.
 
     The Cast nodes added by the conversion are appended at the end of the graph, after the nodes that consume them.
-    Nodes keep their original relative order wherever it is already valid. A graph that cannot be ordered (a cycle)
-    is left unchanged.
+    Each one moves to just before its first consumer, and the other nodes keep their original order: moving a node past
+    a later one would make that node's outputs visible inside its subgraphs, where a name a branch defines itself would
+    then be assigned twice. A graph that cannot be ordered (a cycle) is left unchanged.
     """
     nodes = list(graph.node)
     producer = {}
@@ -178,24 +179,39 @@ def _sort_nodes_topologically(graph: GraphProto):
             if output:
                 producer[output] = index
     users = [[] for _ in nodes]
-    pending = [0] * len(nodes)
+    dep_counts = [0] * len(nodes)
     for index, node in enumerate(nodes):
         deps = {producer[name] for name in itertools.chain(node.input, _outer_scope_inputs(node)) if name in producer}
         deps.discard(index)
-        pending[index] = len(deps)
+        dep_counts[index] = len(deps)
         for dep in deps:
             users[dep].append(index)
-    ready = [index for index, count in enumerate(pending) if count == 0]
-    heapq.heapify(ready)
-    order = []
-    while ready:
-        index = heapq.heappop(ready)
-        order.append(index)
+
+    def kahn(rank):
+        pending = list(dep_counts)
+        ready = [(rank[index], index) for index, count in enumerate(pending) if count == 0]
+        heapq.heapify(ready)
+        order = []
+        while ready:
+            _, index = heapq.heappop(ready)
+            order.append(index)
+            for user in users[index]:
+                pending[user] -= 1
+                if pending[user] == 0:
+                    heapq.heappush(ready, (rank[user], user))
+        return order
+
+    order = kahn(range(len(nodes)))
+    if len(order) != len(nodes):
+        return
+    # A node ranks with the earliest of itself and the nodes reading its outputs: an appended Cast takes the rank of its
+    # first consumer, and every node of the original graph keeps its own position as its rank.
+    rank = list(range(len(nodes)))
+    for index in reversed(order):
         for user in users[index]:
-            pending[user] -= 1
-            if pending[user] == 0:
-                heapq.heappush(ready, user)
-    if len(order) != len(nodes) or order == list(range(len(nodes))):
+            rank[index] = min(rank[index], rank[user])
+    order = kahn(rank)
+    if order == list(range(len(nodes))):
         return
     del graph.node[:]
     graph.node.extend(nodes[index] for index in order)

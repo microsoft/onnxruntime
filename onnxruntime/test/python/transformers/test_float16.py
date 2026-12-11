@@ -230,6 +230,37 @@ def _make_if_sparse_initializer_model():
     return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
 
 
+def _make_if_branch_local_name_model():
+    """Create an If model whose branches define their own `s` and read the graph input from the outer scope, followed by
+    an independent Constant that produces a graph value also named `s`."""
+
+    def branch(name):
+        nodes = [
+            helper.make_node(
+                "Constant", [], ["s"], value=helper.make_tensor("s_value", TensorProto.FLOAT, [2], [1.0, 2.0])
+            ),
+            helper.make_node("Add", ["input", "s"], [f"{name}_output"]),
+        ]
+        return helper.make_graph(
+            nodes, name, [], [helper.make_tensor_value_info(f"{name}_output", TensorProto.FLOAT, [2])]
+        )
+
+    nodes = [
+        helper.make_node("If", ["condition"], ["output"], then_branch=branch("then"), else_branch=branch("else")),
+        helper.make_node("Constant", [], ["s"], value=helper.make_tensor("s_parent", TensorProto.INT64, [1], [7])),
+    ]
+    graph_inputs = [
+        helper.make_tensor_value_info("condition", TensorProto.BOOL, []),
+        helper.make_tensor_value_info("input", TensorProto.FLOAT, [2]),
+    ]
+    graph_outputs = [
+        helper.make_tensor_value_info("output", TensorProto.FLOAT, [2]),
+        helper.make_tensor_value_info("s", TensorProto.INT64, [1]),
+    ]
+    graph = helper.make_graph(nodes, "if_branch_local_name_test", graph_inputs, graph_outputs)
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
+
+
 class TestFloat16Conversion(unittest.TestCase):
     """Tests for convert_float_to_float16 correctness."""
 
@@ -433,6 +464,17 @@ class TestFloat16Conversion(unittest.TestCase):
         onnx.checker.check_model(model)
         converted = convert_float_to_float16(model, keep_io_types=True)
         onnx.checker.check_model(converted)
+
+    def test_original_nodes_keep_their_order_when_casts_move(self):
+        """The input Cast moves before the If that reads it, and the later Constant stays after the If: moved first, the
+        Constant's `s` would be visible inside the branches, which define their own `s`."""
+        model = _make_if_branch_local_name_model()
+        onnx.checker.check_model(model)
+        converted = convert_float_to_float16(model, keep_io_types=True)
+        onnx.checker.check_model(converted)
+        op_types = [node.op_type for node in converted.graph.node]
+        self.assertLess(op_types.index("Cast"), op_types.index("If"))
+        self.assertLess(op_types.index("If"), op_types.index("Constant"))
 
 
 class TestFloat16ModelPathConversion(unittest.TestCase):
