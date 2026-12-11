@@ -667,8 +667,10 @@ def quantize_static(
                     during calibration.
                 CalibNumQuantizedBins = int :
                     Default is 128. Number of quantized bins used when the calibration method selected is
-                    Entropy. It must be smaller than CalibNumBins. If CalibNumBins is less than or equal to
-                    CalibNumQuantizedBins, Entropy calibration degenerates and returns the MinMax range.
+                    Entropy. It must be smaller than CalibNumBins. If CalibNumBins // 2 equals
+                    CalibNumQuantizedBins // 2, the Entropy threshold search degenerates to a single
+                    candidate and returns the MinMax range; if CalibNumBins // 2 is smaller than
+                    CalibNumQuantizedBins // 2, Entropy calibration fails instead.
                 SmoothQuant = True/False :
                     Default is False. If enabled, SmoothQuant algorithm will be applied before quantization to do
                     fake input channel quantization.

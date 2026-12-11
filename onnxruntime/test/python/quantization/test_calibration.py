@@ -643,6 +643,37 @@ class TestEntropyCalibrationBins(unittest.TestCase):
         self.assertGreater(entropy_ranges["X"][0], minmax_ranges["X"][0])
         self.assertLess(entropy_ranges["X"][1], minmax_ranges["X"][1])
 
+    def test_entropy_odd_bin_count_warns_about_degenerate_bins(self):
+        test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
+        self._construct_tiny_model(test_model_path.as_posix())
+
+        # num_bins=129 > num_quantized_bins=128, but both half counts are 64, so the
+        # threshold search still has a single candidate and returns the MinMax range.
+        with self.assertLogs(level="WARNING") as logs:
+            entropy_ranges = self._calibrate_ranges(
+                test_model_path.as_posix(),
+                CalibrationMethod.Entropy,
+                {"num_bins": 129, "num_quantized_bins": 128},
+            )
+        self.assertTrue(any("single candidate" in message for message in logs.output))
+
+        minmax_ranges = self._calibrate_ranges(test_model_path.as_posix(), CalibrationMethod.MinMax)
+        self.assertEqual(entropy_ranges, minmax_ranges)
+
+    def test_entropy_too_few_bins_warns_and_fails(self):
+        test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
+        self._construct_tiny_model(test_model_path.as_posix())
+
+        # num_bins // 2 (32) < num_quantized_bins // 2 (64): the threshold search has
+        # no candidates, so calibration fails instead of returning the MinMax range.
+        with self.assertLogs(level="WARNING") as logs, self.assertRaises(ValueError):
+            self._calibrate_ranges(
+                test_model_path.as_posix(),
+                CalibrationMethod.Entropy,
+                {"num_bins": 64, "num_quantized_bins": 128},
+            )
+        self.assertTrue(any("will fail" in message for message in logs.output))
+
     def test_quantize_static_entropy_calib_num_bins(self):
         test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
         self._construct_tiny_model(test_model_path.as_posix())
