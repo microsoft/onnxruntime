@@ -210,9 +210,10 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
       }
       return ApplyQLoRAOutput(context, &base, &t, bq, bs, y);
     }
-    // Let MatMulNBits select the prefill down kernel and share quantized input
-    // with the base projection when both select DP4A.
-    const auto down_accuracy = fuse_up ? accuracy_level : 0;
+    // Small-M prefill only quantizes the down input when the base can reuse it.
+    const auto down_accuracy = fuse_up && (m >= kMinMForTileOptimization || base_dp4a)
+                                   ? accuracy_level
+                                   : 0;
     // Empty down weights fill T with zeros. The active up projection must still
     // run: its dequantized weights may overflow, and 0 * Inf must not be skipped.
     ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, aq, as, nullptr, nullptr, k, 32, 32, down_accuracy, 8, context, &t, 0,
