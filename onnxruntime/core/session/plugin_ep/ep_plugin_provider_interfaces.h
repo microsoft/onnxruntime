@@ -133,6 +133,8 @@ class PluginExecutionProvider : public IExecutionProvider {
 
   Status GetEpContextDataCallbackSupport(uint32_t& supported_flags) const override;
 
+  bool SupportsLoraInputCaching() const override;
+
   std::unique_ptr<IDataTransfer> GetDataTransfer() const override;
 
   std::unique_ptr<onnxruntime::IExternalDataLoader> GetExternalDataLoader() const override;

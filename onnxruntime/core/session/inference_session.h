@@ -823,14 +823,14 @@ class InferenceSession {
                                        const std::vector<OrtDevice>* p_fetches_device_info,
                                        int graph_capture_depth, bool use_lora_cache);
 
-#if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
-  void PruneExpiredWebGpuLoraInputs();
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  void PruneExpiredLoraInputs();
 
-  [[nodiscard]] common::Status PrepareWebGpuLoraFeeds(const RunOptions& run_options,
-                                                      gsl::span<const std::string> feed_names,
-                                                      gsl::span<const OrtValue> feeds,
-                                                      InlinedVector<OrtValue>& prepared_feeds);
-#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+  [[nodiscard]] common::Status PrepareLoraFeeds(const RunOptions& run_options,
+                                                gsl::span<const std::string> feed_names,
+                                                gsl::span<const OrtValue> feeds,
+                                                InlinedVector<OrtValue>& prepared_feeds);
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
   void SetLoggingManager(const SessionOptions& session_options,
                          const Environment& session_env);
@@ -970,15 +970,17 @@ class InferenceSession {
   // It has a dependency on execution_providers_.
   std::unique_ptr<SessionState> session_state_;
 
-#if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  InlinedHashSet<std::string> lora_input_cache_ep_types_;
+
   struct CachedAdapterInputs {
     std::weak_ptr<const int> token;
     std::unordered_map<std::string, OrtValue> device_values;
   };
   std::mutex lora_input_cache_mutex_;
-  // Destroy cached GPU tensors before session_state_ and its execution providers.
+  // Destroy cached device tensors before session_state_ and its execution providers.
   std::unordered_map<const lora::LoraAdapter*, CachedAdapterInputs> lora_input_cache_;
-#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
   // Threadpools per session. These are initialized and used for the entire duration of the session
   // when use_per_session_threads is true.

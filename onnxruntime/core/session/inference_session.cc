@@ -1078,7 +1078,13 @@ common::Status InferenceSession::RegisterExecutionProvider(const std::shared_ptr
 
   p_exec_provider->SetLogger(session_logger_);
   session_profiler_.AddEpProfilers(p_exec_provider->GetProfiler());
-  return execution_providers_.Add(provider_type, p_exec_provider);
+  auto status = execution_providers_.Add(provider_type, p_exec_provider);
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  if (status.IsOK() && p_exec_provider->SupportsLoraInputCaching()) {
+    lora_input_cache_ep_types_.insert(provider_type);
+  }
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  return status;
 }
 
 // Custom Op support
@@ -3820,9 +3826,9 @@ Status InferenceSession::SetEpDynamicOptions(gsl::span<const char* const> keys,
   return retval;
 }
 
-#if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
-void InferenceSession::PruneExpiredWebGpuLoraInputs() {
-  if (!execution_providers_.Get(kWebGpuExecutionProvider)) {
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+void InferenceSession::PruneExpiredLoraInputs() {
+  if (lora_input_cache_ep_types_.empty()) {
     return;
   }
 
@@ -3830,11 +3836,11 @@ void InferenceSession::PruneExpiredWebGpuLoraInputs() {
   std::erase_if(lora_input_cache_, [](const auto& entry) { return entry.second.token.expired(); });
 }
 
-Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
-                                                gsl::span<const std::string> feed_names,
-                                                gsl::span<const OrtValue> feeds,
-                                                InlinedVector<OrtValue>& prepared_feeds) {
-  if (run_options.active_adapters.empty() || !execution_providers_.Get(kWebGpuExecutionProvider)) {
+Status InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
+                                          gsl::span<const std::string> feed_names,
+                                          gsl::span<const OrtValue> feeds,
+                                          InlinedVector<OrtValue>& prepared_feeds) {
+  if (run_options.active_adapters.empty() || lora_input_cache_ep_types_.empty()) {
     return Status::OK();
   }
 
@@ -3882,19 +3888,20 @@ Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
       } else {
         InlinedVector<SessionState::NodeInfo> node_info;
         ORT_RETURN_IF_ERROR(session_state_->GetInputNodeInfo(name, node_info));
-        if (node_info.empty() || !std::all_of(node_info.begin(), node_info.end(), [](const auto& info) {
-              return info.p_node != nullptr && info.p_node->GetExecutionProviderType() == kWebGpuExecutionProvider;
+        if (node_info.empty() || !std::all_of(node_info.begin(), node_info.end(), [this](const auto& info) {
+              return info.p_node != nullptr &&
+                     lora_input_cache_ep_types_.contains(info.p_node->GetExecutionProviderType());
             })) {
           continue;
         }
 
         const auto& target_device = *node_info.front().device;
-        if (utils::CanSourceSatisfyTarget(source.Location().device, target_device)) {
+        if (target_device.UsesCpuMemory() || utils::CanSourceSatisfyTarget(source.Location().device, target_device)) {
           continue;
         }
 
         auto allocator = session_state_->GetAllocator(target_device);
-        ORT_RETURN_IF_NOT(allocator, "No allocator for WebGPU LoRA input: ", name);
+        ORT_RETURN_IF_NOT(allocator, "No device allocator for LoRA input: ", name);
         auto& new_value = new_device_values[name];
         Tensor::InitOrtValue(source.DataType(), source.Shape(), std::move(allocator), new_value);
         copies.push_back({source, *new_value.GetMutable<Tensor>(), nullptr});
@@ -3915,7 +3922,7 @@ Status InferenceSession::PrepareWebGpuLoraFeeds(const RunOptions& run_options,
 
   return Status::OK();
 }
-#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
 Status InferenceSession::Run(const RunOptions& run_options,
                              gsl::span<const std::string> feed_names, gsl::span<const OrtValue> feeds,
@@ -3936,10 +3943,10 @@ Status InferenceSession::Run(const RunOptions& run_options,
     sequential_run_lock.emplace(session_mutex_);
   }
 
-#if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
   // Reclaim expired cache entries even when this run preserves its original feeds.
-  PruneExpiredWebGpuLoraInputs();
-#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+  PruneExpiredLoraInputs();
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
   return RunImpl(run_options, feed_names, feeds, output_names, p_fetches, p_fetches_device_info,
                  /*graph_capture_depth=*/0, use_lora_cache);
 }
@@ -4192,20 +4199,19 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
 #endif
 
       gsl::span<const OrtValue> feeds_to_execute = feeds;
-      // Full builds can load WebGPU as a plugin. Minimal builds require a built-in EP.
-#if !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
       InlinedVector<OrtValue> prepared_feeds;
       // Capture uses graph-owned input copies. The session's LoRA cache can evict
       // a tensor while a captured graph would still reference its GPU buffer.
       const bool capture_run = cached_execution_provider_for_graph_replay_.IsGraphCaptureEnabled() &&
                                cached_execution_provider_for_graph_replay_.AllowGraphCaptureOnRun(graph_annotation_id);
       if (retval.IsOK() && use_lora_cache && !capture_run) {
-        retval = PrepareWebGpuLoraFeeds(run_options, feed_names, feeds, prepared_feeds);
+        retval = PrepareLoraFeeds(run_options, feed_names, feeds, prepared_feeds);
         if (!prepared_feeds.empty()) {
           feeds_to_execute = gsl::make_span(prepared_feeds);
         }
       }
-#endif  // !defined(ORT_MINIMAL_BUILD) || defined(USE_WEBGPU)
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
       if (retval.IsOK()) {
         retval = utils::ExecuteGraph(*session_state_, feeds_fetches_manager, feeds_to_execute, *p_fetches,
                                      session_options_.execution_mode,

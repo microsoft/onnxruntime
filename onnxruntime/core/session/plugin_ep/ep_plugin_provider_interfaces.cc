@@ -1405,6 +1405,15 @@ Status PluginExecutionProvider::SetEpDynamicOptions(gsl::span<const char* const>
 
   return ToStatusAndRelease(ort_ep_->SetDynamicOptions(ort_ep_.get(), keys.data(), values.data(), keys.size()));
 }
+
+bool PluginExecutionProvider::SupportsLoraInputCaching() const {
+  return !ep_devices_.empty() && std::all_of(ep_devices_.begin(), ep_devices_.end(), [](const OrtEpDevice* device) {
+    const auto& metadata = device->ep_metadata.Entries();
+    const auto entry = metadata.find(kOrtEpDevice_EpMetadataKey_CacheLoraInputs);
+    return entry != metadata.end() && entry->second == "1";
+  });
+}
+
 std::unique_ptr<onnxruntime::IDataTransfer> PluginExecutionProvider::GetDataTransfer() const {
   OrtDataTransferImpl* data_transfer_impl = nullptr;
 

@@ -112,14 +112,15 @@ OrtStatus* ORT_API_CALL Factory::GetSupportedDevicesImpl(
 
   size_t& num_ep_devices = *p_num_ep_devices;
   num_ep_devices = 0;
+  Ort::KeyValuePairs ep_metadata;
+  ep_metadata.Add(kOrtEpDevice_EpMetadataKey_CacheLoraInputs, "1");
 
   for (size_t i = 0; i < num_devices && num_ep_devices < max_ep_devices; ++i) {
     const OrtHardwareDevice& device = *devices[i];
     if (Api().ort.HardwareDevice_Type(&device) == OrtHardwareDeviceType::OrtHardwareDeviceType_GPU) {
-      // TODO: any metadata or options to add?
       OrtEpDevice* ep_device = nullptr;
       ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr,
-                                                      &device, nullptr, nullptr,
+                                                      &device, ep_metadata, nullptr,
                                                       &ep_device));
       ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->default_memory_info_));
       ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->readonly_memory_info_));
@@ -136,7 +137,7 @@ OrtStatus* ORT_API_CALL Factory::GetSupportedDevicesImpl(
     });
     if (cpu_device_it != devices_end) {
       OrtEpDevice* ep_device = nullptr;
-      ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr, *cpu_device_it, nullptr, nullptr, &ep_device));
+      ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr, *cpu_device_it, ep_metadata, nullptr, &ep_device));
       ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->default_memory_info_));
       ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->readonly_memory_info_));
       ep_devices[num_ep_devices++] = ep_device;
