@@ -1366,6 +1366,32 @@ TEST(QDQTransformerTests, MatMulIntegerToFloat_WeightAxis) {
   RunPerChannelWeightAxisTestCase("MatMul", {1, 2, 4}, {1, 4, 4}, 2, false, "com.microsoft.MatMulIntegerToFloat", false);
 }
 
+TEST(QDQTransformerTests, MatMulIntegerToFloat_PerRowAIsNotFused) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<uint8_t>({2, 4}, uint8_t{120}, uint8_t{136});
+    auto* dq_a = builder.MakeIntermediate();
+    builder.AddDequantizeLinearNode<uint8_t>(input_a, std::vector<float>{0.5f, 2.0f}, std::vector<uint8_t>{128, 127},
+                                             dq_a)
+        .AddAttribute("axis", int64_t{0});
+
+    auto* input_b = builder.MakeInitializer<int8_t>({4, 4}, int8_t{-2}, int8_t{2});
+    auto* dq_b = builder.MakeIntermediate();
+    builder.AddDequantizeLinearNode<int8_t>(input_b, 0.25f, int8_t{0}, dq_b);
+
+    builder.AddNode("MatMul", {dq_a, dq_b}, {builder.MakeOutput()});
+  };
+
+  auto check_graph = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MatMulIntegerToFloat"], 0);
+    EXPECT_EQ(op_to_count["MatMul"], 1);
+  };
+
+  TransformerTester(build_test_case, check_graph, TransformerLevel::Level1, TransformerLevel::Level2,
+                    19 /*opset_version*/, 1e-5 /*per_sample_tolerance*/, 1e-5 /*relative_per_sample_tolerance*/,
+                    std::make_unique<QDQSelectorActionTransformer>(QDQIsInt8Allowed()));
+}
+
 // The QGemm bias accumulator is per column, so a 2D bias with per-row parameters must not be fused.
 TEST(QDQTransformerTests, Gemm_BiasAxis) {
   for (int64_t bias_axis : {0, 1}) {
