@@ -7356,6 +7356,32 @@ TEST(ReductionOpTest, ReduceProd_LargeInput_NoPartialOverflow) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
 }
 
+#if defined(USE_WEBGPU)
+TEST(ReductionOpTest, ReduceShared_TwoStage_Float32_SignedCancellation) {
+  // 1024 copies of +2^120 followed by 1024 copies of -2^120: naive contiguous partial sums overflow
+  // to +inf and -inf (producing NaN in Stage 2). Split-magnitude vec2<f32> accumulation cancels
+  // cleanly to 0.0 for both ReduceSum and ReduceMean.
+  constexpr int64_t kHalf = 1024;
+  const float large = std::ldexp(1.0f, 120);
+  std::vector<float> data(static_cast<size_t>(2 * kHalf));
+  std::fill(data.begin(), data.begin() + kHalf, large);
+  std::fill(data.begin() + kHalf, data.end(), -large);
+
+  for (const auto& [op_name, opset] : std::vector<std::pair<const char*, int>>{{"ReduceSum", 13}, {"ReduceMean", 18}}) {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    OpTester test(op_name, opset);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {1, 2 * kHalf}, data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {1, 1}, {0.0f});
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+}
+#endif
+
 TEST(ReductionOpTest, ReduceShared_TwoStage_Float16_NoIntermediateOverflow) {
   // 16384 elements of 100.0f: each of the 16 partitions sums 1024 * 100 = 102400 (> f16 max 65504),
   // while the final mean (100.0) fits cleanly in f16. Verifies the Stage 1 -> Stage 2 partial buffer
