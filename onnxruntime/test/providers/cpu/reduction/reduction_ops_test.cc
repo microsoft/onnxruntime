@@ -7315,5 +7315,221 @@ TEST(ReductionOpTest, ReduceProd_EmptySet_DefaultAxes_KeepDims) {
             kTensorrtExecutionProvider, kWebGpuExecutionProvider});
 }
 
+TEST(ReductionOpTest, ReduceShared_TwoStage_LargePrimeSize) {
+  // Prime reduction size > 2048 exercises 2-stage parallel reduction with balanced remainder partitioning.
+  constexpr int64_t kRows = 2;
+  constexpr int64_t kCols = 10007;
+  std::vector<float> data(static_cast<size_t>(kRows * kCols));
+  std::vector<float> expected_sum(kRows, 0.0f);
+  std::vector<float> expected_mean(kRows, 0.0f);
+  std::vector<float> expected_max(kRows, -1e30f);
+  std::vector<float> expected_min(kRows, 1e30f);
+  std::vector<float> expected_sum_sq(kRows, 0.0f);
+  std::vector<float> expected_l1(kRows, 0.0f);
+  std::vector<float> expected_l2(kRows, 0.0f);
+  std::vector<float> expected_log_sum(kRows, 0.0f);
+
+  for (int64_t r = 0; r < kRows; ++r) {
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    double l1 = 0.0;
+    float mx = -1e30f;
+    float mn = 1e30f;
+    for (int64_t c = 0; c < kCols; ++c) {
+      const float v = std::sin(static_cast<float>((r + 1) * 0.7 + c * 0.013)) * 1.5f + 2.0f;
+      data[static_cast<size_t>(r * kCols + c)] = v;
+      sum += static_cast<double>(v);
+      sum_sq += static_cast<double>(v) * static_cast<double>(v);
+      l1 += std::abs(static_cast<double>(v));
+      mx = std::max(mx, v);
+      mn = std::min(mn, v);
+    }
+    expected_sum[static_cast<size_t>(r)] = static_cast<float>(sum);
+    expected_mean[static_cast<size_t>(r)] = static_cast<float>(sum / static_cast<double>(kCols));
+    expected_max[static_cast<size_t>(r)] = mx;
+    expected_min[static_cast<size_t>(r)] = mn;
+    expected_sum_sq[static_cast<size_t>(r)] = static_cast<float>(sum_sq);
+    expected_l1[static_cast<size_t>(r)] = static_cast<float>(l1);
+    expected_l2[static_cast<size_t>(r)] = static_cast<float>(std::sqrt(sum_sq));
+    expected_log_sum[static_cast<size_t>(r)] = static_cast<float>(std::log(sum));
+  }
+
+  auto run_op = [&](const char* op_name, int opset, const std::vector<float>& expected) {
+    OpTester test(op_name, opset);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {kRows, kCols}, data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {kRows, 1}, expected);
+    test.SetOutputAbsErr("reduced", 1e-3f);
+    test.SetOutputRelErr("reduced", 1e-4f);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  };
+
+  run_op("ReduceSum", 13, expected_sum);
+  run_op("ReduceMean", 18, expected_mean);
+  run_op("ReduceMax", 18, expected_max);
+  run_op("ReduceMin", 18, expected_min);
+  run_op("ReduceSumSquare", 18, expected_sum_sq);
+  run_op("ReduceL1", 18, expected_l1);
+  run_op("ReduceL2", 18, expected_l2);
+  run_op("ReduceLogSum", 18, expected_log_sum);
+}
+
+TEST(ReductionOpTest, ReduceProd_LargeInput_NoPartialOverflow) {
+  // 4096 elements whose overall product is 1.0 (2^-64 * 2^128 * 2^-64), but contiguous 1024-element
+  // partitions would overflow float32 to +inf on [1024, 1152). Verifies ReduceProd stays on the
+  // single-stage path and produces the exact finite product.
+  constexpr int64_t kCount = 4096;
+  std::vector<float> data(kCount, 1.0f);
+  for (int64_t i = 0; i < 64; ++i) {
+    data[static_cast<size_t>(i)] = 0.5f;
+    data[static_cast<size_t>(3072 + i)] = 0.5f;
+  }
+  for (int64_t i = 1024; i < 1152; ++i) {
+    data[static_cast<size_t>(i)] = 2.0f;
+  }
+  OpTester test("ReduceProd", 18);
+  test.AddAttribute("keepdims", static_cast<int64_t>(1));
+  test.AddInput<float>("data", {1, kCount}, data);
+  test.AddInput<int64_t>("axes", {1}, {1}, true);
+  test.AddOutput<float>("reduced", {1, 1}, {1.0f});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+}
+
+#if defined(USE_WEBGPU)
+TEST(ReductionOpTest, ReduceShared_Float32_SignedCancellation_StaysSingleStage) {
+  // Signed f32 reductions (Sum, Mean, LogSum) stay on the strided single-stage path so
+  // contiguous partitioning cannot introduce spurious partial overflow or cross-lane cancellation loss.
+  constexpr int64_t kHalf = 1024;
+  constexpr int64_t kTotal = 2 * kHalf;
+  const float large = std::ldexp(1.0f, 120);
+  std::vector<float> data(static_cast<size_t>(kTotal));
+  std::fill(data.begin(), data.begin() + kHalf, large);
+  std::fill(data.begin() + kHalf, data.end(), -large);
+
+  for (const auto& [op_name, opset] : std::vector<std::pair<const char*, int>>{{"ReduceSum", 13}, {"ReduceMean", 18}}) {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    OpTester test(op_name, opset);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {1, kTotal}, data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {1, 1}, {0.0f});
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+
+  // Multi-scale signed cancellation (2^100, -2^100, 2^-80, -2^-80, 2^-110) must preserve 2^-110.
+  const float p100 = std::ldexp(1.0f, 100);
+  const float pm80 = std::ldexp(1.0f, -80);
+  const float pm110 = std::ldexp(1.0f, -110);
+  std::vector<float> multi_data(kTotal, 0.0f);
+  multi_data[0] = p100;
+  multi_data[1024] = -p100;
+  multi_data[1] = pm80;
+  multi_data[1025] = -pm80;
+  multi_data[2] = pm110;
+  const std::vector<std::tuple<const char*, int, float, float, float>> op_cases = {
+      {"ReduceSum", 13, pm110, 0.0f, 1e-5f},
+      {"ReduceMean", 18, pm110 / static_cast<float>(kTotal), 0.0f, 1e-5f},
+      {"ReduceLogSum", 18, std::log(pm110), 1e-4f, 1e-4f},
+  };
+  for (const auto& [op_name, opset, expected, abs_err, rel_err] : op_cases) {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    OpTester test(op_name, opset);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {1, kTotal}, multi_data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {1, 1}, {expected});
+    test.SetOutputAbsErr("reduced", abs_err);
+    test.SetOutputRelErr("reduced", rel_err);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+}
+#endif
+
+TEST(ReductionOpTest, ReduceShared_TwoStage_Float16_NoIntermediateOverflow) {
+  // 16384 elements of 10.0f: each of the 16 ReduceL2 partitions sums 1024 * 100 = 102400 (> f16 max 65504),
+  // while the final L2 norm sqrt(1638400) = 1280.0 is exact in f16. Verifies the Stage 1 -> Stage 2
+  // partial buffer stays in f32 for f16 inputs.
+  constexpr int64_t kCount = 16384;
+  std::vector<MLFloat16> data(kCount, MLFloat16(10.0f));
+  OpTester test("ReduceL2", 18);
+  test.AddAttribute("keepdims", static_cast<int64_t>(1));
+  test.AddInput<MLFloat16>("data", {1, kCount}, data);
+  test.AddInput<int64_t>("axes", {2}, {0, 1}, true);
+  test.AddOutput<MLFloat16>("reduced", {1, 1}, {MLFloat16(1280.0f)});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+}
+
+#if defined(USE_WEBGPU)
+TEST(ReductionOpTest, ReduceSharedWebGpu_SegmentedAndSpareWorkgroups) {
+  // 2-stage path (ReduceL1) over segmented storage buffers (32764 B / 8192 B = 4 segments;
+  // 5 buffers <= WebGPU min 8) with 7 partial workgroups reshaped to 3x3 (2 spare workgroups),
+  // exercising the Partial-stage guard.
+  {
+    WebGpuExecutionProviderTestOptions options{};
+    options.max_storage_buffer_binding_size = 8192;
+    options.max_compute_workgroups_per_dimension = 4;
+    auto provider = WebGpuExecutionProviderWithTestOptions(options);
+    if (!provider) {
+      GTEST_SKIP() << "Artificial device limits require the native test factory.";
+    }
+    constexpr int64_t kCols = 8191;
+    std::vector<float> data(kCols);
+    double sum = 0.0;
+    for (int64_t c = 0; c < kCols; ++c) {
+      const float v = std::sin(static_cast<float>(c * 0.017)) * 2.0f + 1.0f;
+      data[static_cast<size_t>(c)] = v;
+      sum += std::abs(static_cast<double>(v));
+    }
+    OpTester test("ReduceL1", 18);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {1, kCols}, data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {1, 1}, {static_cast<float>(sum)});
+    test.SetOutputAbsErr("reduced", 1e-2f);
+    test.SetOutputRelErr("reduced", 1e-4f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+
+  // 1-stage path with 85 rows reshaped to 10x10 (15 spare workgroups) over segmented buffers
+  // (21760 B / 8192 B = 3 segments; 4 buffers <= WebGPU min 8).
+  {
+    WebGpuExecutionProviderTestOptions options{};
+    options.max_storage_buffer_binding_size = 8192;
+    options.max_compute_workgroups_per_dimension = 16;
+    auto provider = WebGpuExecutionProviderWithTestOptions(options);
+    if (!provider) {
+      GTEST_SKIP() << "Artificial device limits require the native test factory.";
+    }
+    constexpr int64_t kRows = 85;
+    constexpr int64_t kCols = 64;
+    std::vector<float> data(static_cast<size_t>(kRows * kCols));
+    std::vector<float> expected(kRows);
+    for (int64_t r = 0; r < kRows; ++r) {
+      double sum = 0.0;
+      for (int64_t c = 0; c < kCols; ++c) {
+        const float v = static_cast<float>((r * 7 + c * 3) % 19) * 0.25f - 2.0f;
+        data[static_cast<size_t>(r * kCols + c)] = v;
+        sum += static_cast<double>(v);
+      }
+      expected[static_cast<size_t>(r)] = static_cast<float>(sum / static_cast<double>(kCols));
+    }
+    OpTester test("ReduceMean", 18);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {kRows, kCols}, data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {kRows, 1}, expected);
+    test.SetOutputAbsErr("reduced", 1e-4f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+}
+#endif
+
 }  // namespace test
 }  // namespace onnxruntime

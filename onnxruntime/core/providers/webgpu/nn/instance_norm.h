@@ -11,12 +11,48 @@ namespace webgpu {
 
 class ComputeChannelScaleShiftProgram final : public Program<ComputeChannelScaleShiftProgram> {
  public:
-  ComputeChannelScaleShiftProgram(int components, float epsilon, int workgroup_size) : Program{"ComputeChannelScaleShift"}, components_(components), epsilon_(epsilon), workgroup_size_(workgroup_size) {}
+  ComputeChannelScaleShiftProgram(int components, int workgroup_size)
+      : Program{"ComputeChannelScaleShift"}, components_(components), workgroup_size_(workgroup_size) {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"channels", ProgramUniformVariableDataType::Uint32},
+                                          {"spatial_vec", ProgramUniformVariableDataType::Uint32},
+                                          {"total_workgroups", ProgramUniformVariableDataType::Uint32},
+                                          {"epsilon", ProgramUniformVariableDataType::Float32});
+
   int components_;
-  float epsilon_;
+  int workgroup_size_;
+};
+
+class ComputeChannelPartialSumProgram final : public Program<ComputeChannelPartialSumProgram> {
+ public:
+  ComputeChannelPartialSumProgram(int components, int workgroup_size)
+      : Program{"ComputeChannelPartialSum"}, components_(components), workgroup_size_(workgroup_size) {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"spatial_vec", ProgramUniformVariableDataType::Uint32},
+                                          {"parts_per_unit", ProgramUniformVariableDataType::Uint32},
+                                          {"total_workgroups", ProgramUniformVariableDataType::Uint32});
+
+  int components_;
+  int workgroup_size_;
+};
+
+class ComputeChannelScaleShiftFromPartialProgram final : public Program<ComputeChannelScaleShiftFromPartialProgram> {
+ public:
+  explicit ComputeChannelScaleShiftFromPartialProgram(int workgroup_size)
+      : Program{"ComputeChannelScaleShiftFromPartial"}, workgroup_size_(workgroup_size) {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"channels", ProgramUniformVariableDataType::Uint32},
+                                          {"parts_per_unit", ProgramUniformVariableDataType::Uint32},
+                                          {"spatial_size", ProgramUniformVariableDataType::Uint32},
+                                          {"total_workgroups", ProgramUniformVariableDataType::Uint32},
+                                          {"epsilon", ProgramUniformVariableDataType::Float32});
+
   int workgroup_size_;
 };
 
