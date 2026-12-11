@@ -40,12 +40,16 @@ stated width. Arrays are in stored field order, without padding.
 | 2 | Q4_0 | 32 | 18 | `d: f16`, `qs: u8[16]` |
 | 6 | Q5_0 | 32 | 22 | `d: f16`, `qh: u8[4]`, `qs: u8[16]` |
 | 8 | Q8_0 | 32 | 34 | `d: f16`, `qs: i8[32]` |
+| 11 | Q3_K | 256 | 110 | `hmask: u8[32]`, `qs: u8[64]`, `scales: u8[12]`, `d: f16` |
+| 12 | Q4_K | 256 | 144 | `d: f16`, `dmin: f16`, `scales: u8[12]`, `qs: u8[128]` |
 | 13 | Q5_K | 256 | 176 | `d: f16`, `dmin: f16`, `scales: u8[12]`, `qh: u8[32]`, `qs: u8[128]` |
 | 14 | Q6_K | 256 | 210 | `ql: u8[128]`, `qh: u8[64]`, `scales: i8[16]`, `d: f16` |
 | 16 | IQ2_XXS | 256 | 66 | `d: f16`, `qs: u16[32]` (codebook indices, signs, and scales) |
 | 17 | IQ2_XS | 256 | 74 | `d: f16`, `qs: u16[32]` (codebook indices and signs), `scales: u8[8]` |
 | 18 | IQ3_XXS | 256 | 98 | `d: f16`, `qs: u8[96]` (64 index bytes followed by 32 sign/scale bytes) |
+| 19 | IQ1_S | 256 | 50 | `d: f16`, `qs: u8[32]`, `qh: u16[8]` (3-bit high grid bits, 3-bit sub-block scale, and 1-bit center offset) |
 | 20 | IQ4_NL | 32 | 18 | `d: f16`, `qs: u8[16]` |
+| 21 | IQ3_S | 256 | 110 | `d: f16`, `qs: u8[64]`, `qh: u8[8]`, `signs: u8[32]`, `scales: u8[4]` |
 | 22 | IQ2_S | 256 | 82 | `d: f16`, `qs: u8[64]` (32 index bytes followed by 32 sign bytes), `qh: u8[8]`, `scales: u8[8]` |
 | 23 | IQ4_XS | 256 | 136 | `d: f16`, `scales_h: u16`, `scales_l: u8[4]`, `qs: u8[128]` |
 | 30 | BF16 | 1 | 2 | One `bf16` value |
@@ -116,3 +120,9 @@ it is not folded into the per-weight rounding. Omitting it is equivalent to 1.
 All paths accumulate and reduce in FP32 and return the activation dtype. Consistent operand rounding
 does not imply bitwise-identical results across kernels: their accumulation and reduction orders
 can still differ.
+
+For small dense projections stored as F16 (`packed_type=1`), CUDA `MatMulPacked`
+uses one output row per CTA when `M<=8` and `N<=256`, with either FP16 or BF16
+activations. Weights retain their F16 precision and accumulation stays FP32;
+fused activation rounding and `output_dtype` follow the operator contract. This
+fast path adds no dense weight cache or precision-conversion nodes.

@@ -198,6 +198,12 @@ __device__ __forceinline__ void StoreMoeGemvFp4Pair(
     const float* limit = activation_params.swiglu_limit;
     const float activation_alpha = alpha ? alpha[expert] : activation_params.alpha;
     const float activation_beta = beta ? beta[expert] : activation_params.beta;
+    if (activation_params.is_situ) {
+      const float act_g = (activation_alpha * tanhf(acc0 / activation_alpha)) * (1.0f / (1.0f + expf(-acc0)));
+      const float act_u = (activation_beta > 0.0f) ? (activation_beta * tanhf(acc1 / activation_beta)) : acc1;
+      out[static_cast<int64_t>(row) * (output_columns / 2) + column / 2] = static_cast<T>(act_g * act_u);
+      return;
+    }
     const float activation_limit = limit ? limit[expert] : activation_params.limit;
     if (isfinite(activation_limit)) {
       acc0 = fminf(acc0, activation_limit);
@@ -762,6 +768,503 @@ __device__ __forceinline__ void AccumulateWeightVector(
   }
 }
 
+// Expert-grouped Tensor-Core MMA (m16n8k16, BF16 inputs, FP32 accum) NVFP4 decode & prefill kernels for row-major [E, N, K/2].
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+__device__ __forceinline__ uint4 LoadWeightU4Streaming(const void* ptr) {
+  uint4 value;
+  asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+      : "l"(ptr));
+  return value;
+}
+
+__device__ __forceinline__ uint32_t LoadWeightU32Streaming(const void* ptr) {
+  uint32_t value;
+  asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(value) : "l"(ptr));
+  return value;
+}
+
+__device__ __forceinline__ uint2 LoadWeightU2Streaming(const void* ptr) {
+  uint2 value;
+  asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(value.x), "=r"(value.y) : "l"(ptr));
+  return value;
+}
+
+__device__ __forceinline__ uint32_t DecodeNvfp4ByteBf16x2(uint32_t b, uint32_t scale_splat_bf16x2) {
+  const uint32_t mag_sel = b & 0x77u;
+  const uint32_t hi2 = __byte_perm(0x3F3F3F00u, 0x40404040u, mag_sel);
+  const uint32_t lo2 = __byte_perm(0xC0800000u, 0xC0804000u, mag_sel);
+  const uint32_t bits = __byte_perm(lo2, hi2, 0x5140u) | ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+  const __nv_bfloat162 prod = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&bits),
+                                      *reinterpret_cast<const __nv_bfloat162*>(&scale_splat_bf16x2));
+  return *reinterpret_cast<const uint32_t*>(&prod);
+}
+
+__device__ __forceinline__ void MmaNvfp4Bf16(
+    float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+      "{%0, %1, %2, %3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void AccumNvfp4WordPair(
+    float (&acc)[4], uint32_t we_word, uint32_t wo_word, uint32_t se_splat, uint32_t so_splat, const uint4& b_vec) {
+  const uint32_t e0 = DecodeNvfp4ByteBf16x2(we_word & 0xFFu, se_splat);
+  const uint32_t o0 = DecodeNvfp4ByteBf16x2(wo_word & 0xFFu, so_splat);
+  const uint32_t e1 = DecodeNvfp4ByteBf16x2((we_word >> 8) & 0xFFu, se_splat);
+  const uint32_t o1 = DecodeNvfp4ByteBf16x2((wo_word >> 8) & 0xFFu, so_splat);
+  MmaNvfp4Bf16(acc, e0, o0, e1, o1, b_vec.x, b_vec.y);
+
+  const uint32_t e2 = DecodeNvfp4ByteBf16x2((we_word >> 16) & 0xFFu, se_splat);
+  const uint32_t o2 = DecodeNvfp4ByteBf16x2((wo_word >> 16) & 0xFFu, so_splat);
+  const uint32_t e3 = DecodeNvfp4ByteBf16x2((we_word >> 24) & 0xFFu, se_splat);
+  const uint32_t o3 = DecodeNvfp4ByteBf16x2((wo_word >> 24) & 0xFFu, so_splat);
+  MmaNvfp4Bf16(acc, e2, o2, e3, o3, b_vec.z, b_vec.w);
+}
+#endif
+
+// Zero-barrier Software-Pipelined Warp-K-Split (KW=4 warps, MT*16 cols/CTA, kStepK=128 via LDG.128
+// + exact zero-idle warp tail split for K % 512 == 256 or 128) Tensor-Core NVFP4 decode kernel.
+template <bool FusedSwiGlu, bool EnableBias, int MT = 2>
+__global__ void __launch_bounds__(128, (MT == 1) ? 5 : 3) MoeGemvTcNvfp4RowMajorKernel(
+    const __nv_bfloat16* act, const uint8_t* weight, const uint8_t* block_scales, const float* global_scales,
+    const __nv_bfloat16* bias, __nv_bfloat16* out,
+    const int64_t* expert_first_token_offset, const int* permuted_row_to_expert, int num_experts,
+    int64_t weight_expert_stride, int64_t scale_expert_stride, int n, int k,
+    cutlass_kernels::ActivationParams activation_params,
+    const int* permuted_row_to_source_row, int num_rows, int expanded_num_rows) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  // Compact discovery of 8-route expert chunk leaders across expanded_num_rows <= 64
+  const int e0 = (lane < expanded_num_rows) ? __ldg(&permuted_row_to_expert[lane]) : -1;
+  const int e1 = (32 + lane < expanded_num_rows) ? __ldg(&permuted_row_to_expert[32 + lane]) : -1;
+  const int p0 = __shfl_up_sync(0xffffffffu, e0, 1);
+  const int e0_last = __shfl_sync(0xffffffffu, e0, 31);
+  const int p1 = __shfl_up_sync(0xffffffffu, e1, 1);
+  const uint32_t s0 = __ballot_sync(0xffffffffu, e0 >= 0 && (lane == 0 || e0 != p0));
+  const uint32_t s1 = __ballot_sync(0xffffffffu, e1 >= 0 && e1 != (lane == 0 ? e0_last : p1));
+  const int last_s0 = s0 ? (31 - __clz(s0)) : 0;
+  const uint32_t low_mask = (2u << lane) - 1u;
+  const int f0 = (s0 & low_mask) ? (31 - __clz(s0 & low_mask)) : 0;
+  const int f1 = (s1 & low_mask) ? (31 - __clz(s1 & low_mask)) : last_s0;
+  const uint32_t m0 = __ballot_sync(0xffffffffu, e0 >= 0 && (((lane - f0) & 7) == 0));
+  const uint32_t m1 = __ballot_sync(0xffffffffu, e1 >= 0 && (((lane - f1) & 7) == 0));
+  const int c0 = __popc(m0);
+  const int c1 = __popc(m1);
+  const int cid = static_cast<int>(blockIdx.y);
+  if (cid >= c0 + c1) {
+    return;
+  }
+  uint32_t pos = 0;
+  if (cid < c0) {
+    asm("fns.b32 %0, %1, 0, %2;\n" : "=r"(pos) : "r"(m0), "r"(cid + 1));
+  } else {
+    asm("fns.b32 %0, %1, 0, %2;\n" : "=r"(pos) : "r"(m1), "r"(cid - c0 + 1));
+    pos += 32;
+  }
+  const int row0 = static_cast<int>(pos);
+  const int expert = __ldg(&permuted_row_to_expert[row0]);
+  if (expert < 0 || expert >= num_experts) {
+    return;
+  }
+  const int64_t last = expert_first_token_offset[expert + 1];
+  const int routes = (last - row0) < 8 ? static_cast<int>(last - row0) : 8;
+
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int cta_col_base = static_cast<int>(blockIdx.x) * (MT * 16);
+  const int64_t w_row_bytes = k >> 1;
+  const int64_t s_row_bytes = k >> 4;
+  const uint8_t* exp_w = weight + static_cast<int64_t>(expert) * weight_expert_stride;
+  const uint8_t* exp_s = block_scales + static_cast<int64_t>(expert) * scale_expert_stride;
+  const float global_scale = global_scales[expert];
+
+  const uint8_t* we_base[MT];
+  const uint8_t* wo_base[MT];
+  const uint8_t* se_base[MT];
+  const uint8_t* so_base[MT];
+#pragma unroll
+  for (int m = 0; m < MT; ++m) {
+    const int col_e = cta_col_base + m * 16 + 2 * g;
+    const int col_o = col_e + 1;
+    we_base[m] = exp_w + col_e * w_row_bytes;
+    wo_base[m] = exp_w + col_o * w_row_bytes;
+    se_base[m] = exp_s + col_e * s_row_bytes;
+    so_base[m] = exp_s + col_o * s_row_bytes;
+  }
+
+  const int g_act = g < routes ? g : (routes - 1);
+  const int route_idx = row0 + g_act;
+  const int src_row = permuted_row_to_source_row ? (permuted_row_to_source_row[route_idx] % num_rows) : route_idx;
+  const __nv_bfloat16* act_row = act + static_cast<int64_t>(src_row) * k;
+
+  float acc[MT][4];
+#pragma unroll
+  for (int m = 0; m < MT; ++m) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[m][i] = 0.f;
+  }
+
+  const int num_k128 = k >> 7;
+  const int full_k128 = num_k128 & ~3;  // Multiple of 4 so all 4 warps run identical k128 iterations
+  const int rem_k128 = num_k128 & 3;
+
+  if (full_k128 > 0) {
+    int k128 = warp_id;
+    uint4 cur_we[MT], cur_wo[MT];
+    uint16_t cur_se[MT], cur_so[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      cur_we[m] = LoadWeightU4Streaming(we_base[m] + k128 * 64 + t * 16);
+      cur_wo[m] = LoadWeightU4Streaming(wo_base[m] + k128 * 64 + t * 16);
+      cur_se[m] = __ldg(reinterpret_cast<const uint16_t*>(se_base[m] + k128 * 8 + t * 2));
+      cur_so[m] = __ldg(reinterpret_cast<const uint16_t*>(so_base[m] + k128 * 8 + t * 2));
+    }
+
+#pragma unroll 1
+    for (; k128 < full_k128; k128 += 4) {
+      const int nxt = k128 + 4;
+      uint4 nxt_we[MT], nxt_wo[MT];
+      uint16_t nxt_se[MT], nxt_so[MT];
+      if (nxt < full_k128) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          nxt_we[m] = LoadWeightU4Streaming(we_base[m] + nxt * 64 + t * 16);
+          nxt_wo[m] = LoadWeightU4Streaming(wo_base[m] + nxt * 64 + t * 16);
+          nxt_se[m] = __ldg(reinterpret_cast<const uint16_t*>(se_base[m] + nxt * 8 + t * 2));
+          nxt_so[m] = __ldg(reinterpret_cast<const uint16_t*>(so_base[m] + nxt * 8 + t * 2));
+        }
+      } else {
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          nxt_we[m] = make_uint4(0u, 0u, 0u, 0u);
+          nxt_wo[m] = make_uint4(0u, 0u, 0u, 0u);
+          nxt_se[m] = 0u;
+          nxt_so[m] = 0u;
+        }
+      }
+
+      const uint4* act_u4 = reinterpret_cast<const uint4*>(act_row + k128 * 128 + t * 32);
+      const uint4 b0 = act_u4[0];
+      const uint4 b1 = act_u4[1];
+      const uint4 b2 = act_u4[2];
+      const uint4 b3 = act_u4[3];
+
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        const uint32_t se_pair = RoundedScalePair<__nv_bfloat16>(cur_se[m], global_scale);
+        const uint32_t so_pair = RoundedScalePair<__nv_bfloat16>(cur_so[m], global_scale);
+        AccumNvfp4WordPair(acc[m], cur_we[m].x, cur_wo[m].x, __byte_perm(se_pair, se_pair, 0x1010u), __byte_perm(so_pair, so_pair, 0x1010u), b0);
+        AccumNvfp4WordPair(acc[m], cur_we[m].y, cur_wo[m].y, __byte_perm(se_pair, se_pair, 0x1010u), __byte_perm(so_pair, so_pair, 0x1010u), b1);
+        AccumNvfp4WordPair(acc[m], cur_we[m].z, cur_wo[m].z, __byte_perm(se_pair, se_pair, 0x3232u), __byte_perm(so_pair, so_pair, 0x3232u), b2);
+        AccumNvfp4WordPair(acc[m], cur_we[m].w, cur_wo[m].w, __byte_perm(se_pair, se_pair, 0x3232u), __byte_perm(so_pair, so_pair, 0x3232u), b3);
+        cur_we[m] = nxt_we[m];
+        cur_wo[m] = nxt_wo[m];
+        cur_se[m] = nxt_se[m];
+        cur_so[m] = nxt_so[m];
+      }
+    }
+  }
+
+  // Zero-idle warp tail split for remaining 1..3 k128 blocks (e.g. K=2304 -> rem_k128=2 -> 1 k64/warp;
+  // K=1152 -> rem_k128=1 -> 1 k32/warp)!
+  if (rem_k128 == 2) {
+    const int k64 = (full_k128 << 1) + warp_id;
+    const uint4* act_u4 = reinterpret_cast<const uint4*>(act_row + k64 * 64 + t * 16);
+    const uint4 b0 = act_u4[0];
+    const uint4 b1 = act_u4[1];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      const uint2 we = LoadWeightU2Streaming(we_base[m] + k64 * 32 + t * 8);
+      const uint2 wo = LoadWeightU2Streaming(wo_base[m] + k64 * 32 + t * 8);
+      const uint32_t se_code = __ldg(se_base[m] + k64 * 4 + t);
+      const uint32_t so_code = __ldg(so_base[m] + k64 * 4 + t);
+      const uint32_t sc_pair = RoundedScalePair<__nv_bfloat16>(se_code | (so_code << 8), global_scale);
+      const uint32_t se_splat = __byte_perm(sc_pair, sc_pair, 0x1010u);
+      const uint32_t so_splat = __byte_perm(sc_pair, sc_pair, 0x3232u);
+      AccumNvfp4WordPair(acc[m], we.x, wo.x, se_splat, so_splat, b0);
+      AccumNvfp4WordPair(acc[m], we.y, wo.y, se_splat, so_splat, b1);
+    }
+  } else if (rem_k128 == 1) {
+    const int k32 = (full_k128 << 2) + warp_id;
+    const uint4 b0 = *reinterpret_cast<const uint4*>(act_row + k32 * 32 + t * 8);
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      const uint32_t we = LoadWeightU32Streaming(we_base[m] + k32 * 16 + t * 4);
+      const uint32_t wo = LoadWeightU32Streaming(wo_base[m] + k32 * 16 + t * 4);
+      const uint32_t se_code = __ldg(se_base[m] + k32 * 2 + (t >> 1));
+      const uint32_t so_code = __ldg(so_base[m] + k32 * 2 + (t >> 1));
+      const uint32_t sc_pair = RoundedScalePair<__nv_bfloat16>(se_code | (so_code << 8), global_scale);
+      const uint32_t se_splat = __byte_perm(sc_pair, sc_pair, 0x1010u);
+      const uint32_t so_splat = __byte_perm(sc_pair, sc_pair, 0x3232u);
+      AccumNvfp4WordPair(acc[m], we, wo, se_splat, so_splat, b0);
+    }
+  } else if (rem_k128 == 3) {
+    const int k128 = full_k128 + warp_id;
+    if (k128 < num_k128) {
+      const uint4* act_u4 = reinterpret_cast<const uint4*>(act_row + k128 * 128 + t * 32);
+      const uint4 b0 = act_u4[0], b1 = act_u4[1], b2 = act_u4[2], b3 = act_u4[3];
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        const uint4 we = LoadWeightU4Streaming(we_base[m] + k128 * 64 + t * 16);
+        const uint4 wo = LoadWeightU4Streaming(wo_base[m] + k128 * 64 + t * 16);
+        const uint16_t se = __ldg(reinterpret_cast<const uint16_t*>(se_base[m] + k128 * 8 + t * 2));
+        const uint16_t so = __ldg(reinterpret_cast<const uint16_t*>(so_base[m] + k128 * 8 + t * 2));
+        const uint32_t se_pair = RoundedScalePair<__nv_bfloat16>(se, global_scale);
+        const uint32_t so_pair = RoundedScalePair<__nv_bfloat16>(so, global_scale);
+        AccumNvfp4WordPair(acc[m], we.x, wo.x, __byte_perm(se_pair, se_pair, 0x1010u), __byte_perm(so_pair, so_pair, 0x1010u), b0);
+        AccumNvfp4WordPair(acc[m], we.y, wo.y, __byte_perm(se_pair, se_pair, 0x1010u), __byte_perm(so_pair, so_pair, 0x1010u), b1);
+        AccumNvfp4WordPair(acc[m], we.z, wo.z, __byte_perm(se_pair, se_pair, 0x3232u), __byte_perm(so_pair, so_pair, 0x3232u), b2);
+        AccumNvfp4WordPair(acc[m], we.w, wo.w, __byte_perm(se_pair, se_pair, 0x3232u), __byte_perm(so_pair, so_pair, 0x3232u), b3);
+      }
+    }
+  }
+
+  __shared__ float s_red[4][MT * 16][9];
+#pragma unroll
+  for (int m = 0; m < MT; ++m) {
+    s_red[warp_id][m * 16 + 2 * g + 0][2 * t + 0] = acc[m][0];
+    s_red[warp_id][m * 16 + 2 * g + 0][2 * t + 1] = acc[m][1];
+    s_red[warp_id][m * 16 + 2 * g + 1][2 * t + 0] = acc[m][2];
+    s_red[warp_id][m * 16 + 2 * g + 1][2 * t + 1] = acc[m][3];
+  }
+  __syncthreads();
+
+  const __nv_bfloat16* expert_bias = EnableBias ? (bias + static_cast<int64_t>(expert) * n) : nullptr;
+  for (int idx = tid; idx < (MT * 8 * 8); idx += 128) {
+    const int r_loc = idx / (MT * 8);
+    const int pair_idx = idx - r_loc * (MT * 8);
+    if (r_loc < routes) {
+      const int c_even = cta_col_base + 2 * pair_idx;
+      const float g_sum = s_red[0][2 * pair_idx][r_loc] + s_red[1][2 * pair_idx][r_loc] +
+                          s_red[2][2 * pair_idx][r_loc] + s_red[3][2 * pair_idx][r_loc];
+      const float u_sum = s_red[0][2 * pair_idx + 1][r_loc] + s_red[1][2 * pair_idx + 1][r_loc] +
+                          s_red[2][2 * pair_idx + 1][r_loc] + s_red[3][2 * pair_idx + 1][r_loc];
+      StoreMoeGemvFp4Pair<__nv_bfloat16, FusedSwiGlu, EnableBias>(
+          g_sum, u_sum, expert_bias, out, row0 + r_loc, c_even, n, expert, activation_params);
+    }
+  }
+#endif
+}
+
+// Direct Tensor-Core NVFP4 prefill kernel (256 threads = 8 warps, 128 cols x up to 64 routes per CTA).
+// Streams row-major NVFP4 weights straight from HBM into registers and reuses each decoded weight across 8 MMA
+// route-subtiles (64 routes), completely eliminating the 2.04 GiB HBM BF16 dequantization pass and scratch buffer!
+template <bool FusedSwiGlu, bool EnableBias>
+__global__ void __launch_bounds__(256, 2) MoePrefillTcNvfp4RowMajorKernel(
+    const __nv_bfloat16* act, const uint8_t* weight, const uint8_t* block_scales, const float* global_scales,
+    const __nv_bfloat16* bias, __nv_bfloat16* out,
+    const int64_t* expert_first_token_offset, int num_experts,
+    int64_t weight_expert_stride, int64_t scale_expert_stride, int n, int k,
+    cutlass_kernels::ActivationParams activation_params,
+    const int* permuted_row_to_source_row, int num_rows) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  __shared__ uint4 s_x[64][36];
+  __shared__ int s_tile_off[1025];
+  __shared__ int s_src_rows[64];
+  __shared__ int s_warp_sum[8];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  if (num_experts <= 256) {
+    int my_tiles = 0;
+    if (tid < num_experts) {
+      const int64_t c = expert_first_token_offset[tid + 1] - expert_first_token_offset[tid];
+      my_tiles = static_cast<int>((c + 63) >> 6);
+    }
+    int scan = my_tiles;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int up = __shfl_up_sync(0xffffffffu, scan, off);
+      if (lane >= off) scan += up;
+    }
+    if (lane == 31) s_warp_sum[warp_id] = scan;
+    __syncthreads();
+    if (warp_id == 0) {
+      int ws = (lane < 8) ? s_warp_sum[lane] : 0;
+#pragma unroll
+      for (int off = 1; off < 8; off <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, ws, off);
+        if (lane >= off) ws += up;
+      }
+      if (lane < 8) s_warp_sum[lane] = ws;
+    }
+    __syncthreads();
+    const int base = (warp_id > 0) ? s_warp_sum[warp_id - 1] : 0;
+    if (tid == 0) s_tile_off[0] = 0;
+    if (tid < num_experts) s_tile_off[tid + 1] = base + scan;
+  } else if (tid == 0) {
+    int acc_t = 0;
+    s_tile_off[0] = 0;
+    int64_t prev = expert_first_token_offset[0];
+    for (int e = 0; e < num_experts; ++e) {
+      const int64_t nxt = expert_first_token_offset[e + 1];
+      acc_t += static_cast<int>((nxt - prev + 63) >> 6);
+      s_tile_off[e + 1] = acc_t;
+      prev = nxt;
+    }
+  }
+  __syncthreads();
+
+  const int tile_id = static_cast<int>(blockIdx.y);
+  if (tile_id >= s_tile_off[num_experts]) {
+    return;
+  }
+
+  // Binary search expert owning `tile_id`
+  int lo = 0;
+  int hi = num_experts - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) >> 1;
+    if (s_tile_off[mid] <= tile_id) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const int expert = lo;
+  const int local_tile = tile_id - s_tile_off[expert];
+  const int row0 = static_cast<int>(expert_first_token_offset[expert]) + local_tile * 64;
+  const int rem_routes = static_cast<int>(expert_first_token_offset[expert + 1]) - row0;
+  const int routes = rem_routes < 64 ? rem_routes : 64;
+  const int num_subtiles = (routes + 7) >> 3;
+  const int padded_routes = num_subtiles * 8;
+
+  if (tid < 64) {
+    const int rc = tid < routes ? tid : (routes - 1);
+    const int r_idx = row0 + rc;
+    s_src_rows[tid] = permuted_row_to_source_row ? (permuted_row_to_source_row[r_idx] % num_rows) : r_idx;
+  }
+  __syncthreads();
+
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int col_e = static_cast<int>(blockIdx.x) * 128 + warp_id * 16 + 2 * g;
+  const int col_o = col_e + 1;
+  const int64_t w_row_bytes = k >> 1;
+  const int64_t s_row_bytes = k >> 4;
+  const uint8_t* we_base = weight + static_cast<int64_t>(expert) * weight_expert_stride + col_e * w_row_bytes;
+  const uint8_t* wo_base = weight + static_cast<int64_t>(expert) * weight_expert_stride + col_o * w_row_bytes;
+  const uint8_t* se_base = block_scales + static_cast<int64_t>(expert) * scale_expert_stride + col_e * s_row_bytes;
+  const uint8_t* so_base = block_scales + static_cast<int64_t>(expert) * scale_expert_stride + col_o * s_row_bytes;
+  const float global_scale = global_scales[expert];
+
+  float acc[8][4];
+#pragma unroll
+  for (int st = 0; st < 8; ++st) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      acc[st][i] = 0.0f;
+    }
+  }
+
+  for (int k_base = 0; k_base < k; k_base += 256) {
+    const int chunk_k = (k - k_base) < 256 ? (k - k_base) : 256;
+    const int chunk_u4 = chunk_k >> 3;
+    const int total_u4 = padded_routes * chunk_u4;
+    if (chunk_u4 == 32) {
+      for (int idx = tid; idx < total_u4; idx += 256) {
+        const int r = idx >> 5;
+        const int u = idx & 31;
+        s_x[r][u] = (r < routes)
+                        ? *reinterpret_cast<const uint4*>(act + static_cast<int64_t>(s_src_rows[r]) * k + k_base + (u << 3))
+                        : make_uint4(0u, 0u, 0u, 0u);
+      }
+    } else {
+      for (int idx = tid; idx < total_u4; idx += 256) {
+        const int r = idx / chunk_u4;
+        const int u = idx - r * chunk_u4;
+        s_x[r][u] = (r < routes)
+                        ? *reinterpret_cast<const uint4*>(act + static_cast<int64_t>(s_src_rows[r]) * k + k_base + (u << 3))
+                        : make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    const int k64_start = k_base >> 6;
+    const int k64_cnt = chunk_k >> 6;
+    uint2 cur_we = LoadWeightU2Streaming(we_base + k64_start * 32 + t * 8);
+    uint2 cur_wo = LoadWeightU2Streaming(wo_base + k64_start * 32 + t * 8);
+    uint32_t cur_se = __ldg(se_base + k64_start * 4 + t);
+    uint32_t cur_so = __ldg(so_base + k64_start * 4 + t);
+#pragma unroll 1
+    for (int lk = 0; lk < k64_cnt; ++lk) {
+      uint2 nxt_we = make_uint2(0u, 0u);
+      uint2 nxt_wo = make_uint2(0u, 0u);
+      uint32_t nxt_se = 0u;
+      uint32_t nxt_so = 0u;
+      if (lk + 1 < k64_cnt) {
+        const int nk64 = k64_start + lk + 1;
+        nxt_we = LoadWeightU2Streaming(we_base + nk64 * 32 + t * 8);
+        nxt_wo = LoadWeightU2Streaming(wo_base + nk64 * 32 + t * 8);
+        nxt_se = __ldg(se_base + nk64 * 4 + t);
+        nxt_so = __ldg(so_base + nk64 * 4 + t);
+      }
+      const uint32_t sc_pair = RoundedScalePair<__nv_bfloat16>(cur_se | (cur_so << 8), global_scale);
+      const uint32_t se_splat = __byte_perm(sc_pair, sc_pair, 0x1010u);
+      const uint32_t so_splat = __byte_perm(sc_pair, sc_pair, 0x3232u);
+
+      const uint32_t e0_bf = DecodeNvfp4ByteBf16x2(cur_we.x & 0xFFu, se_splat);
+      const uint32_t o0_bf = DecodeNvfp4ByteBf16x2(cur_wo.x & 0xFFu, so_splat);
+      const uint32_t e1_bf = DecodeNvfp4ByteBf16x2((cur_we.x >> 8) & 0xFFu, se_splat);
+      const uint32_t o1_bf = DecodeNvfp4ByteBf16x2((cur_wo.x >> 8) & 0xFFu, so_splat);
+      const uint32_t e2_bf = DecodeNvfp4ByteBf16x2((cur_we.x >> 16) & 0xFFu, se_splat);
+      const uint32_t o2_bf = DecodeNvfp4ByteBf16x2((cur_wo.x >> 16) & 0xFFu, so_splat);
+      const uint32_t e3_bf = DecodeNvfp4ByteBf16x2((cur_we.x >> 24) & 0xFFu, se_splat);
+      const uint32_t o3_bf = DecodeNvfp4ByteBf16x2((cur_wo.x >> 24) & 0xFFu, so_splat);
+
+      const uint32_t e4_bf = DecodeNvfp4ByteBf16x2(cur_we.y & 0xFFu, se_splat);
+      const uint32_t o4_bf = DecodeNvfp4ByteBf16x2(cur_wo.y & 0xFFu, so_splat);
+      const uint32_t e5_bf = DecodeNvfp4ByteBf16x2((cur_we.y >> 8) & 0xFFu, se_splat);
+      const uint32_t o5_bf = DecodeNvfp4ByteBf16x2((cur_wo.y >> 8) & 0xFFu, so_splat);
+      const uint32_t e6_bf = DecodeNvfp4ByteBf16x2((cur_we.y >> 16) & 0xFFu, se_splat);
+      const uint32_t o6_bf = DecodeNvfp4ByteBf16x2((cur_wo.y >> 16) & 0xFFu, so_splat);
+      const uint32_t e7_bf = DecodeNvfp4ByteBf16x2((cur_we.y >> 24) & 0xFFu, se_splat);
+      const uint32_t o7_bf = DecodeNvfp4ByteBf16x2((cur_wo.y >> 24) & 0xFFu, so_splat);
+
+#pragma unroll
+      for (int st = 0; st < 8; ++st) {
+        if (st < num_subtiles) {
+          const uint4 b_vec0 = s_x[st * 8 + g][lk * 8 + 2 * t];
+          const uint4 b_vec1 = s_x[st * 8 + g][lk * 8 + 2 * t + 1];
+          MmaNvfp4Bf16(acc[st], e0_bf, o0_bf, e1_bf, o1_bf, b_vec0.x, b_vec0.y);
+          MmaNvfp4Bf16(acc[st], e2_bf, o2_bf, e3_bf, o3_bf, b_vec0.z, b_vec0.w);
+          MmaNvfp4Bf16(acc[st], e4_bf, o4_bf, e5_bf, o5_bf, b_vec1.x, b_vec1.y);
+          MmaNvfp4Bf16(acc[st], e6_bf, o6_bf, e7_bf, o7_bf, b_vec1.z, b_vec1.w);
+        }
+      }
+      cur_we = nxt_we;
+      cur_wo = nxt_wo;
+      cur_se = nxt_se;
+      cur_so = nxt_so;
+    }
+    __syncthreads();
+  }
+
+  const __nv_bfloat16* expert_bias = EnableBias ? (bias + static_cast<int64_t>(expert) * n) : nullptr;
+#pragma unroll
+  for (int st = 0; st < 8; ++st) {
+    if (st < num_subtiles) {
+      const int r_base = st * 8;
+      if (r_base + 2 * t < routes) {
+        StoreMoeGemvFp4Pair<__nv_bfloat16, FusedSwiGlu, EnableBias>(
+            acc[st][0], acc[st][2], expert_bias, out, row0 + r_base + 2 * t, col_e, n, expert, activation_params);
+      }
+      if (r_base + 2 * t + 1 < routes) {
+        StoreMoeGemvFp4Pair<__nv_bfloat16, FusedSwiGlu, EnableBias>(
+            acc[st][1], acc[st][3], expert_bias, out, row0 + r_base + 2 * t + 1, col_e, n, expert, activation_params);
+      }
+    }
+  }
+#endif
+}
+
 // A CTA covers Warps * 32 / (KLanes / 2) * 2 adjacent columns of one expanded row. Each thread loads
 // `Batch` K tiles (KLanes blocks of 16 elements per column) at a time and prefetches the next batch while
 // it accumulates the current one.
@@ -773,7 +1276,7 @@ __global__ void __launch_bounds__(Warps * 32, MinBlocks) MoeGemvFp4DecodeKernel(
     int64_t weight_expert_stride, int64_t scale_expert_stride, int n, int k,
     cutlass_kernels::ActivationParams activation_params,
     const int* permuted_row_to_source_row, int num_rows) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   constexpr int kThreadsPerColumn = KLanes / 2;
   constexpr int kThreads = Warps * 32;
   constexpr int kColsPerCta = kThreads / kThreadsPerColumn * kDecodeColsPerThread;
@@ -936,8 +1439,14 @@ static bool QuerySm90DecodeKernelCaps(KernelPtr kernel, bool* pdl_supported = nu
     return false;
   }
   int sm_major = 0;
-  if (cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || sm_major < 9) {
+  int sm_minor = 0;
+  if (cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sm_minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
     (void)cudaGetLastError();
+    return false;
+  }
+  const int dev_sm = sm_major * 10 + sm_minor;
+  if (dev_sm < 89) {
     return false;
   }
   cudaFuncAttributes attributes{};
@@ -945,13 +1454,13 @@ static bool QuerySm90DecodeKernelCaps(KernelPtr kernel, bool* pdl_supported = nu
     (void)cudaGetLastError();
     return false;
   }
-  const bool image_available = attributes.ptxVersion >= 90 && attributes.binaryVersion >= 90;
+  const bool image_available = attributes.ptxVersion >= 89 && attributes.binaryVersion >= 89;
   if (!image_available) {
     return false;
   }
   if (pdl_supported != nullptr) {
     int driver_version = 0;
-    if (cudaDriverGetVersion(&driver_version) == cudaSuccess) {
+    if (dev_sm >= 90 && cudaDriverGetVersion(&driver_version) == cudaSuccess) {
       *pdl_supported = driver_version >= 12000;
     } else {
       (void)cudaGetLastError();
@@ -978,12 +1487,97 @@ void LaunchMoeGemvFp4RawNPacked(
   const int64_t scale_expert_stride = n * (k / group_size);
   const dim3 grid(static_cast<unsigned>(expanded_num_rows), static_cast<unsigned>((n + kColsPerBlock - 1) / kColsPerBlock));
   if (weights_row_major) {
+    static const int enable_nvfp4_tc =
+        onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_NVFP4_TC_GEMV", 1);
+    static const int nvfp4_tc_min_rows =
+        onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_NVFP4_TC_MIN_ROWS", 16);
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      const int64_t max_tiles_64 = (expanded_num_rows / 64) + num_experts;
+      if (enable_nvfp4_tc != 0 && group_size == 16 && sm >= 89 && expanded_num_rows > 64 &&
+          expanded_num_rows <= std::numeric_limits<int>::max() &&
+          num_rows > 0 && num_rows <= std::numeric_limits<int>::max() &&
+          max_tiles_64 > 0 && max_tiles_64 <= 65535 &&
+          k > 0 && k <= std::numeric_limits<int>::max() && k % 128 == 0 &&
+          n > 0 && n <= std::numeric_limits<int>::max() && n % 128 == 0 &&
+          num_experts > 0 && num_experts <= 1024 && expert_first_token_offset != nullptr &&
+          reinterpret_cast<uintptr_t>(weight) % 8 == 0 && reinterpret_cast<uintptr_t>(act) % 16 == 0) {
+        static thread_local int cached_pf_sm = -1;
+        static thread_local bool pf_available = false;
+        if (cached_pf_sm != sm) {
+          pf_available = QuerySm90DecodeKernelCaps(MoePrefillTcNvfp4RowMajorKernel<FusedSwiGlu, false>) &&
+                         QuerySm90DecodeKernelCaps(MoePrefillTcNvfp4RowMajorKernel<FusedSwiGlu, true>);
+          cached_pf_sm = sm;
+        }
+        if (pf_available) {
+          const dim3 pf_grid(static_cast<unsigned>(n / 128), static_cast<unsigned>(max_tiles_64));
+          if (bias != nullptr) {
+            MoePrefillTcNvfp4RowMajorKernel<FusedSwiGlu, true><<<pf_grid, 256, 0, stream>>>(
+                act, weight, block_scales, global_scales, bias, out,
+                expert_first_token_offset, num_experts,
+                weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                activation_params, permuted_row_to_source_row, static_cast<int>(num_rows));
+          } else {
+            MoePrefillTcNvfp4RowMajorKernel<FusedSwiGlu, false><<<pf_grid, 256, 0, stream>>>(
+                act, weight, block_scales, global_scales, bias, out,
+                expert_first_token_offset, num_experts,
+                weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                activation_params, permuted_row_to_source_row, static_cast<int>(num_rows));
+          }
+          CUDA_CALL_THROW(cudaGetLastError());
+          if (decode_kernel_launched != nullptr) {
+            *decode_kernel_launched = true;
+          }
+          return;
+        }
+      }
+
+      if (enable_nvfp4_tc != 0 && group_size == 16 && sm >= 89 && expanded_num_rows >= nvfp4_tc_min_rows &&
+          expanded_num_rows <= 64 && num_rows > 0 && num_rows <= std::numeric_limits<int>::max() &&
+          k > 0 && k % 128 == 0 && k <= kDecodeMaxK &&
+          n > 0 && n <= std::numeric_limits<int>::max() && n % 16 == 0 &&
+          expert_first_token_offset != nullptr && permuted_row_to_expert != nullptr &&
+          reinterpret_cast<uintptr_t>(weight) % 16 == 0 && reinterpret_cast<uintptr_t>(block_scales) % 2 == 0 &&
+          reinterpret_cast<uintptr_t>(act) % 16 == 0) {
+        static thread_local int cached_tc_sm = -1;
+        static thread_local bool tc_available = false;
+        if (cached_tc_sm != sm) {
+          tc_available = QuerySm90DecodeKernelCaps(MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 1>) &&
+                         QuerySm90DecodeKernelCaps(MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, true, 1>);
+          cached_tc_sm = sm;
+        }
+        if (tc_available) {
+          const unsigned max_chunks = static_cast<unsigned>(expanded_num_rows < 64 ? expanded_num_rows : 64);
+          const dim3 tc_grid(static_cast<unsigned>(n / 16), max_chunks);
+          if (bias != nullptr) {
+            MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, true, 1><<<tc_grid, 128, 0, stream>>>(
+                act, weight, block_scales, global_scales, bias, out,
+                expert_first_token_offset, permuted_row_to_expert, num_experts,
+                weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                static_cast<int>(expanded_num_rows));
+          } else {
+            MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 1><<<tc_grid, 128, 0, stream>>>(
+                act, weight, block_scales, global_scales, bias, out,
+                expert_first_token_offset, permuted_row_to_expert, num_experts,
+                weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                static_cast<int>(expanded_num_rows));
+          }
+          CUDA_CALL_THROW(cudaGetLastError());
+          if (decode_kernel_launched != nullptr) {
+            *decode_kernel_launched = true;
+          }
+          return;
+        }
+      }
+    }
+
     static const bool enable_expert_reuse =
         onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_NVFP4_FC1_EXPERT_REUSE", 0) == 1;
     // Decode kernel mode (env ORT_FP4_GEMV_DECODE_KERNEL):
     //   0: disabled (always use MoeGemvFp4RawKPackedKernel)
-    //   1: default (measured SM90 envelope with verified table-free scale eligibility)
-    //   2: opt-in full kernel envelope (SM90+, up to 80 expanded rows, K <= 8192, including generic scale fallback)
+    //   1: default (measured SM89/SM90 envelope with verified table-free scale eligibility)
+    //   2: opt-in full kernel envelope (SM89+, up to 80 expanded rows, K <= 8192, including generic scale fallback)
     static const int decode_mode =
         onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_FP4_GEMV_DECODE_KERNEL", 1);
     const bool reuse_experts = enable_expert_reuse && FusedSwiGlu && n == 1280 && k == 2560 &&
@@ -993,17 +1587,13 @@ void LaunchMoeGemvFp4RawNPacked(
         onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_NVFP4_GEMV_NATIVE_SCALE", false);
     static const bool native_scale_supported = native_scale && Fp4MoeGemvSupportsNativeScale();
     const bool allow_extended_decode_envelope = decode_mode >= 2;
-    // When ORT_NVFP4_GEMV_NATIVE_SCALE=1 is enabled on SM90, the 4-lane native-scale KPacked kernel
-    // (MoeGemvFp4RawKPackedKernel<half, ..., 4, false, true>) is slightly faster than MoeGemvFp4DecodeKernel
-    // for FP16 at K <= 1024 (e.g. Qwen3.8 FC2 K=640: 8.03 vs 8.41 us at top-10, 14.17 vs 14.23 us at top-20)
-    // while producing bit-identical results.
     const bool prefer_native_kpacked_fp16 =
         std::is_same_v<T, half> && native_scale_supported && k <= 1024;
     const bool decode_envelope_ok =
         group_size == 16 &&
         (allow_extended_decode_envelope
-             ? (sm >= 90)
-             : (sm == 90 && decode_scale_eligible && !prefer_native_kpacked_fp16 &&
+             ? (sm >= 89)
+             : ((sm == 89 || sm == 90) && decode_scale_eligible && !prefer_native_kpacked_fp16 &&
                 expanded_num_rows <= kDecodeDefaultMaxExpandedRows &&
                 n <= kDecodeDefaultMaxN && k <= kDecodeDefaultMaxK));
     // Decode kernel: same summation order and KLanes dispatch as the KPacked kernel below (bit-identical).
@@ -1168,7 +1758,10 @@ bool is_moe_gemv_fp4_supported(int sm, int64_t expanded_num_rows, int64_t n, int
     return false;
   }
   const int64_t max_expanded_rows =
-      raw_n_packed && weights_row_major ? kMaxProfiledExpandedRowsNvfp4KPacked : kMaxProfiledExpandedRowsFp4;
+      raw_n_packed && weights_row_major
+          ? ((sm >= 89 && group_size == 16 && n % 128 == 0 && k % 128 == 0) ? int64_t{65536}
+                                                                            : kMaxProfiledExpandedRowsNvfp4KPacked)
+          : kMaxProfiledExpandedRowsFp4;
   if (expanded_num_rows <= 0 || expanded_num_rows > max_expanded_rows) {
     return false;
   }
@@ -1232,7 +1825,7 @@ bool is_moe_gemv_fp4_supported(int sm, int64_t expanded_num_rows, int64_t n, int
 }
 
 bool is_moe_gemv_fp4_decode_image_available(int sm, bool is_fp16) {
-  if (sm < 90) {
+  if (sm < 89) {
     return false;
   }
   const auto check_type = [&](auto type_tag) {

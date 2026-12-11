@@ -16,10 +16,13 @@
 #include <gsl/gsl>
 
 #include "core/common/status.h"
+#include "core/providers/cuda/cuda_moe_elastic_api.h"
 #include "core/providers/cuda/cuda_execution_provider.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "core/providers/cuda/cuda_execution_provider_info.h"
 #include "core/providers/cuda/cuda_allocator.h"
 #include "core/providers/cuda/cuda_stream_handle.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/providers/cuda/gpu_data_transfer.h"
 #include "core/providers/cuda/shared_inc/cuda_memory_capacity.h"
 #include "core/providers/cuda/math/unary_elementwise_ops_impl.h"
@@ -448,6 +451,16 @@ CUDA_Provider* GetProvider() {
 }
 
 }  // namespace onnxruntime
+
+#if defined(_WIN32)
+extern "C" __declspec(dllexport)
+#else
+extern "C" __attribute__((visibility("default")))
+#endif
+const char*
+OrtCudaDecodeActiveRowsRunConfigKey() {
+  return onnxruntime::cuda::kDecodeActiveRowsRunConfig;
+}
 
 //
 // Plug-in EP infrastructure
@@ -1138,5 +1151,32 @@ OrtStatus* CreateEpFactories(const char* /*registration_name*/, const OrtApiBase
 OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
   delete static_cast<CudaEpFactory*>(factory);
   return nullptr;
+}
+
+#if !defined(_WIN32)
+__attribute__((visibility("default")))
+#endif
+OrtErrorCode
+OrtCudaMoeTrySetDeviceElasticReclaimBytes(int device_id,
+                                          uint64_t reclaim_bytes,
+                                          uint64_t* out_evicted_bytes) noexcept {
+  uint64_t evicted = 0;
+  onnxruntime::common::Status st =
+      onnxruntime::cuda::QMoESessionController::TrySetDeviceElasticReclaimBytes(device_id, reclaim_bytes, evicted);
+  if (out_evicted_bytes != nullptr) {
+    *out_evicted_bytes = evicted;
+  }
+  if (!st.IsOK()) {
+    return (st.Code() == onnxruntime::common::INVALID_ARGUMENT) ? ORT_INVALID_ARGUMENT : ORT_FAIL;
+  }
+  return ORT_OK;
+}
+
+#if !defined(_WIN32)
+__attribute__((visibility("default")))
+#endif
+uint64_t
+OrtCudaMoeSetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes) noexcept {
+  return onnxruntime::cuda::QMoESessionController::SetDeviceElasticReclaimBytes(device_id, reclaim_bytes);
 }
 }

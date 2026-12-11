@@ -33,7 +33,6 @@ MANIFEST = "cgmanifests/webgpu/cgmanifest.webgpu.json"
 EXTERNAL_CMAKE = "cmake/external/onnxruntime_external_deps.cmake"
 SWIFTSHADER_DOCKERFILE = "tools/ci_build/github/linux/docker/inference/shared/python/webgpu/Dockerfile"
 FETCHER = "tools/fetch_dawn_dependencies.py"
-DXC_PIPELINE = "tools/ci_build/github/azure-pipelines/stages/plugin-win-webgpu-stage.yml"
 
 
 def latest_dawn_tag() -> str:
@@ -338,7 +337,6 @@ class Plan:
 
 def make_plan(root: Path, revision: str | None, cache: Path, patch_executable: str) -> Plan:
     plan = Plan(root)
-    plan.read(DXC_PIPELINE)  # Track the independent release metadata used in final validation.
     old_field, old_pin = validator._dawn_pin_from_deps_txt(root / DEPS_FILE)
     old_commit = cg._resolve_dawn_commit(old_field, old_pin)
     requested_revision = revision or old_pin
@@ -395,7 +393,7 @@ def make_plan(root: Path, revision: str | None, cache: Path, patch_executable: s
     plan.report["notes"].extend(
         [
             "The dormant Dawn vcpkg overlay is not upgraded; its pin and patches need a separate review before re-enabling.",
-            "DXC release and Agility SDK pins are independent; they were not upgraded.",
+            "The Agility SDK pin is independent; it was not upgraded.",
             "Run native, plugin, external-Dawn, browser, and final-package tests; this tool does not compile or run GPU tests.",
             "Review dependency condition changes and package classification; DEPS is not the shipped dependency set.",
         ]
@@ -415,7 +413,6 @@ def validate_updated_files(root: Path) -> None:
     validator.validate_manifest(
         json.loads((root / MANIFEST).read_text(encoding="utf-8")),
         deps_file=root / DEPS_FILE,
-        pipeline_file=root / DXC_PIPELINE,
     )
 
 
