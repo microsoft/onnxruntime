@@ -158,15 +158,14 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                     int qkv_num_heads,
                                     bool is_unidirectional,
                                     bool q_varlen,
-                                    bool split_k, bool has_local_window)
+                                    bool split_k)
       : Program{"FlashAttentionPagedPrefill"},
         is_fp16_(is_fp16),
         qkv_head_size_(qkv_head_size),
         qkv_num_heads_(qkv_num_heads),
         is_unidirectional_(is_unidirectional),
         q_varlen_(q_varlen),
-        split_k_(split_k),
-        has_local_window_(has_local_window) {
+        split_k_(split_k) {
     // The shader is shared-memory only (no subgroup intrinsics). max_k_step
     // falls out of the workgroup shm budget: k_tile + v_tile = 2 *
     // element_size * head_size * max_k_step bytes.
@@ -189,8 +188,7 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                           {"block_size", ProgramUniformVariableDataType::Uint32},
                                           {"kv_num_heads", ProgramUniformVariableDataType::Uint32},
                                           {"num_kv_splits", ProgramUniformVariableDataType::Uint32},
-                                          {"kv_chunk_size", ProgramUniformVariableDataType::Uint32},
-                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+                                          {"kv_chunk_size", ProgramUniformVariableDataType::Uint32});
 
  private:
   bool is_fp16_;
@@ -200,7 +198,6 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
   int max_k_step_;
   bool q_varlen_;
   bool split_k_;
-  bool has_local_window_;
 };
 
 bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, const wgpu::Limits& limits);

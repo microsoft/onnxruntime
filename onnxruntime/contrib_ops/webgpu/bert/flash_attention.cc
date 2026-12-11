@@ -559,7 +559,6 @@ Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shade
     shader.AddOutput("metadata", ShaderUsage::UseValueTypeAlias);
   }
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_prefill.wgsl.template",
-                             WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
                              WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
                              WGSL_TEMPLATE_PARAMETER(max_k_step_param, max_k_step_),
@@ -695,11 +694,12 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
     }
     return context.RunProgram(matrix_program);
   }
+  ORT_RETURN_IF_NOT(local_window_size <= 0, "Direct paged prefill with a local window requires subgroup matrices.");
   const uint32_t min_split_length = query_length <= 64 ? 1024u : 32768u;
   const int64_t unsplit_workgroups = static_cast<int64_t>(parameters.batch_size_) * parameters.num_heads_ *
                                      ((query_length + 63) / 64);
   const bool split_k = context.AdapterInfo().vendor == std::string_view{"nvidia"} &&
-                       !q_varlen && is_fp16 && local_window_size <= 0 && parameters.head_size_ == 256 &&
+                       !q_varlen && is_fp16 && parameters.head_size_ == 256 &&
                        query_length <= 128 && unsplit_workgroups <= 64 && total_length >= min_split_length;
   // About eleven partitions balances GPU occupancy and partial-output traffic. Align to
   // 256 tokens so every supported K tile remains inside one paged block.
@@ -734,8 +734,7 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                             parameters.num_heads_,
                                             parameters.is_unidirectional_,
                                             q_varlen,
-                                            split_k,
-                                            local_window_size > 0};
+                                            split_k};
 
   // Split-K uses narrower Q tiles to reduce per-workgroup register pressure.
   const uint32_t prefill_tile_size = split_k ? 32u : (is_apple ? 128u : 64u);
@@ -766,7 +765,7 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
       .SetWorkgroupSize(prefill_tile_size)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                  parameters.kv_num_heads_, block_size, max_num_blocks_per_seq,
-                 program.max_k_step(), prefill_tile_size, is_fp16, q_varlen, split_k, local_window_size > 0)
+                 program.max_k_step(), prefill_tile_size, is_fp16, q_varlen, split_k)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<uint32_t>(parameters.batch_size_)},
@@ -776,8 +775,7 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                             {block_size},
                             {static_cast<uint32_t>(parameters.kv_num_heads_)},
                             {num_kv_splits},
-                            {kv_chunk_size},
-                            {static_cast<uint32_t>(std::max(0, local_window_size))}});
+                            {kv_chunk_size}});
   ORT_RETURN_IF_ERROR(context.RunProgram(program));
   if (split_k) {
     return ComputeFlashAttentionPagedDecodeVxReduce(
