@@ -7414,6 +7414,73 @@ TEST(ReductionOpTest, ReduceShared_TwoStage_Float32_MixedMagnitudeCancellation) 
     test.SetOutputAbsErr("reduced", 1e-4f);
     test.ConfigEp(std::move(provider)).RunWithConfig();
   }
+
+  // Large cancellation leaving a tiny residual (2^-120) must restore unscaled representation so
+  // 2^-120 * 2^-34 does not flush to zero (both when residual follows and precedes large values).
+  const float p100 = std::ldexp(1.0f, 100);
+  const float pm120 = std::ldexp(1.0f, -120);
+  const std::vector<std::tuple<size_t, size_t, size_t>> tiny_orders = {
+      {0, 256, 512},   // large cancel then tiny in next partition
+      {512, 0, 256},   // tiny before large values
+      {0, 1024, 512},  // large + tiny meet before cancellation arrives
+  };
+  for (const auto& [pos_hi, neg_hi, pos_tiny] : tiny_orders) {
+    std::vector<float> tiny_data(kTotal, 0.0f);
+    tiny_data[pos_hi] = p100;
+    tiny_data[neg_hi] = -p100;
+    tiny_data[pos_tiny] = pm120;
+
+    {
+      auto provider = DefaultWebGpuExecutionProvider();
+      if (!provider) {
+        GTEST_SKIP() << "WebGPU execution provider is not available.";
+      }
+      OpTester test("ReduceSum", 13);
+      test.AddAttribute("keepdims", static_cast<int64_t>(1));
+      test.AddInput<float>("data", {1, kTotal}, tiny_data);
+      test.AddInput<int64_t>("axes", {1}, {1}, true);
+      test.AddOutput<float>("reduced", {1, 1}, {pm120});
+      test.SetOutputAbsErr("reduced", 0.0f);
+      test.SetOutputRelErr("reduced", 1e-5f);
+      test.ConfigEp(std::move(provider)).RunWithConfig();
+    }
+    {
+      auto provider = DefaultWebGpuExecutionProvider();
+      if (!provider) {
+        GTEST_SKIP() << "WebGPU execution provider is not available.";
+      }
+      OpTester test("ReduceLogSum", 18);
+      test.AddAttribute("keepdims", static_cast<int64_t>(1));
+      test.AddInput<float>("data", {1, kTotal}, tiny_data);
+      test.AddInput<int64_t>("axes", {1}, {1}, true);
+      test.AddOutput<float>("reduced", {1, 1}, {std::log(pm120)});
+      test.SetOutputAbsErr("reduced", 1e-4f);
+      test.ConfigEp(std::move(provider)).RunWithConfig();
+    }
+  }
+
+  // ReduceMean after large cancellation leaving 2^-110 must yield 2^-121 without dividing a
+  // scaled intermediate into underflow.
+  {
+    const float pm110 = std::ldexp(1.0f, -110);
+    const float expected_mean = std::ldexp(1.0f, -121);
+    std::vector<float> mean_data(kTotal, 0.0f);
+    mean_data[0] = p100;
+    mean_data[256] = -p100;
+    mean_data[512] = pm110;
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    OpTester test("ReduceMean", 18);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {1, kTotal}, mean_data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {1, 1}, {expected_mean});
+    test.SetOutputAbsErr("reduced", 0.0f);
+    test.SetOutputRelErr("reduced", 1e-5f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
 }
 #endif
 

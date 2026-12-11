@@ -300,10 +300,11 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const bool is_log_sum_exp = reduce_op_type_ == ReduceOpType::LogSumExp;
   // f16 is accumulated in f32 so sums, sums of squares and products don't overflow f16's range.
-  // Two-stage f32 signed sums (Sum, Mean, LogSum) use Knuth TwoSum double-float accumulation
-  // with dynamic 2^-34 scaling whenever any element has |x| >= 2^94, stored in vec4<f32>(hi, lo, scaled_flag, 0).
-  // This preserves mixed-magnitude cancellation (~48-bit mantissa) and prevents partial-sum overflow
-  // for up to 2^32 finite f32 elements without splitting values across separate magnitude lanes.
+  // Two-stage f32 signed sums (Sum, Mean, LogSum) use compiler-resistant compensated double-float
+  // accumulation (integer mantissa error extraction, matching nn/layer_norm.cc) with dynamic 2^-34
+  // scaling whenever |x| >= 2^94, stored in vec4<f32>(hi, lo, small_unscaled, scaled_flag).
+  // Tiny terms (|x| < 2^-88) stay unscaled in .z so they cannot underflow while scaled, and the
+  // accumulator unscales whenever cancellation brings |hi| below 2^56.
   const bool accumulate_in_f32 = is_log_sum_exp || Outputs()[0].var_type == ProgramVariableDataType::Float16;
   const char* acc_type = use_compensated_f32_ ? "vec4<f32>" : (accumulate_in_f32 ? "f32" : "output_value_t");
   shader.AdditionalImplementation()
@@ -315,19 +316,91 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
   if (use_compensated_f32_) {
     shader.AdditionalImplementation()
         << "fn two_sum(a : f32, b : f32) -> vec2<f32> {\n"
-        << "  let s = a + b;\n"
-        << "  let sIsInf = (bitcast<u32>(s) & 0x7fffffffu) == 0x7f800000u;\n"
-        << "  let v = s - a;\n"
-        << "  let e = select((a - (s - v)) + (b - v), 0.0, sIsInf);\n"
-        << "  return vec2<f32>(s, e);\n"
+        << "  let sum = a + b;\n"
+        << "  let larger = select(b, a, abs(a) >= abs(b));\n"
+        << "  let smaller = select(a, b, abs(a) >= abs(b));\n"
+        << "  let sumBits = bitcast<u32>(sum) & 0x7fffffffu;\n"
+        << "  if (sumBits >= 0x7f800000u || sum == 0.0 || smaller == 0.0) {\n"
+        << "    return vec2<f32>(sum, 0.0);\n"
+        << "  }\n"
+        << "  if (sum == larger) {\n"
+        << "    return vec2<f32>(sum, smaller);\n"
+        << "  }\n"
+        << "  var err = 0.0;\n"
+        << "  // Opposite-sign operands within a factor of two subtract exactly (Sterbenz's lemma).\n"
+        << "  // Integer mantissa subtraction prevents fast-math reassociation from dropping the error.\n"
+        << "  if (abs(larger) >= 0x1p-120f && ((larger < 0.0) == (smaller < 0.0) || abs(smaller) < 0.5 * abs(larger))) {\n"
+        << "    let fa = frexp(larger);\n"
+        << "    let fb = frexp(sum);\n"
+        << "    let exponent = min(fa.exp, fb.exp);\n"
+        << "    let a_mantissa = i32(ldexp(fa.fract, fa.exp - exponent + 24));\n"
+        << "    let b_mantissa = i32(ldexp(fb.fract, fb.exp - exponent + 24));\n"
+        << "    err = ldexp(f32(a_mantissa - b_mantissa) * 0x1p-24f, exponent) + smaller;\n"
+        << "  }\n"
+        << "  return vec2<f32>(sum, err);\n"
         << "}\n"
-        << "fn df_add(a : vec4<f32>, b : vec4<f32>) -> vec4<f32> {\n"
-        << "  let outScaled = (a.z != 0.0) || (b.z != 0.0);\n"
-        << "  let aScale = select(1.0, 0x1p-34f, outScaled && a.z == 0.0);\n"
-        << "  let bScale = select(1.0, 0x1p-34f, outScaled && b.z == 0.0);\n"
-        << "  let s = two_sum(a.x * aScale, b.x * bScale);\n"
-        << "  let t = two_sum(s.x, s.y + a.y * aScale + b.y * bScale);\n"
-        << "  return vec4<f32>(t.x, t.y, select(0.0, 1.0, outScaled), 0.0);\n"
+        << "fn df_to_scaled(v : vec4<f32>) -> vec4<f32> {\n"
+        << "  if (v.w != 0.0) {\n"
+        << "    return v;\n"
+        << "  }\n"
+        << "  var small = v.z;\n"
+        << "  var hi = 0.0;\n"
+        << "  if (abs(v.x) < 0x1p-88f) {\n"
+        << "    small += v.x;\n"
+        << "  } else {\n"
+        << "    hi = v.x * 0x1p-34f;\n"
+        << "  }\n"
+        << "  var lo = 0.0;\n"
+        << "  if (abs(v.y) < 0x1p-88f) {\n"
+        << "    small += v.y;\n"
+        << "  } else {\n"
+        << "    lo = v.y * 0x1p-34f;\n"
+        << "  }\n"
+        << "  return vec4<f32>(hi, lo, small, 1.0);\n"
+        << "}\n"
+        << "fn df_normalize(v : vec4<f32>) -> vec4<f32> {\n"
+        << "  let hiBits = bitcast<u32>(v.x) & 0x7fffffffu;\n"
+        << "  if (hiBits >= 0x7f800000u) {\n"
+        << "    return vec4<f32>(v.x, 0.0, 0.0, v.w);\n"
+        << "  }\n"
+        << "  if (v.w == 0.0) {\n"
+        << "    if (abs(v.x) >= 0x1p94f) {\n"
+        << "      return df_to_scaled(v);\n"
+        << "    }\n"
+        << "    return v;\n"
+        << "  }\n"
+        << "  if (abs(v.x) < 0x1p56f) {\n"
+        << "    let hi = v.x * 0x1p34f;\n"
+        << "    let lo = v.y * 0x1p34f;\n"
+        << "    let s = two_sum(hi, v.z);\n"
+        << "    let t = two_sum(s.x, s.y + lo);\n"
+        << "    return vec4<f32>(t.x, t.y, 0.0, 0.0);\n"
+        << "  }\n"
+        << "  return v;\n"
+        << "}\n"
+        << "fn df_add_scalar(acc : vec4<f32>, c : f32) -> vec4<f32> {\n"
+        << "  let cBits = bitcast<u32>(c) & 0x7fffffffu;\n"
+        << "  var a = acc;\n"
+        << "  if (a.w == 0.0 && cBits < 0x7f800000u && abs(c) >= 0x1p94f) {\n"
+        << "    a = df_to_scaled(a);\n"
+        << "  }\n"
+        << "  if (a.w != 0.0 && abs(c) < 0x1p-88f) {\n"
+        << "    return vec4<f32>(a.x, a.y, a.z + c, 1.0);\n"
+        << "  }\n"
+        << "  let cs = select(c, c * 0x1p-34f, a.w != 0.0);\n"
+        << "  let s = two_sum(a.x, cs);\n"
+        << "  let t = two_sum(s.x, s.y + a.y);\n"
+        << "  return df_normalize(vec4<f32>(t.x, t.y, a.z, a.w));\n"
+        << "}\n"
+        << "fn df_add(a_in : vec4<f32>, b_in : vec4<f32>) -> vec4<f32> {\n"
+        << "  let outScaled = (a_in.w != 0.0) || (b_in.w != 0.0);\n"
+        << "  let a = select(a_in, df_to_scaled(a_in), outScaled);\n"
+        << "  let b = select(b_in, df_to_scaled(b_in), outScaled);\n"
+        << "  let s = two_sum(a.x, b.x);\n"
+        << "  let lo_sum = two_sum(a.y, b.y);\n"
+        << "  let r = two_sum(s.x, s.y + lo_sum.x);\n"
+        << "  let t = two_sum(r.x, r.y + lo_sum.y);\n"
+        << "  return df_normalize(vec4<f32>(t.x, t.y, a.z + b.z, select(0.0, 1.0, outScaled)));\n"
         << "}\n";
   }
 
@@ -406,17 +479,7 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
     shader.MainFunctionBody() << "var bestValue = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n";
     if (stage_ == ReduceSharedStage::Partial) {
       shader.MainFunctionBody() << "for (var k = local_idx; k < length; k += " << workgroup_size_ << ") {\n"
-                                << "  let c = f32(" << input.GetByOffset("offset + k") << ");\n"
-                                << "  if (abs(c) >= 0x1p94f && bestValue.z == 0.0) {\n"
-                                << "    bestValue.x *= 0x1p-34f;\n"
-                                << "    bestValue.y *= 0x1p-34f;\n"
-                                << "    bestValue.z = 1.0;\n"
-                                << "  }\n"
-                                << "  let cs = select(c, c * 0x1p-34f, bestValue.z != 0.0);\n"
-                                << "  let s = two_sum(bestValue.x, cs);\n"
-                                << "  let t = two_sum(s.x, s.y + bestValue.y);\n"
-                                << "  bestValue.x = t.x;\n"
-                                << "  bestValue.y = t.y;\n"
+                                << "  bestValue = df_add_scalar(bestValue, f32(" << input.GetByOffset("offset + k") << "));\n"
                                 << "}\n";
     } else {
       shader.MainFunctionBody() << "for (var k = local_idx; k < length; k += " << workgroup_size_ << ") {\n"
@@ -428,17 +491,19 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
     if (stage_ == ReduceSharedStage::Partial) {
       shader.MainFunctionBody() << "  " << output.SetByOffset("outputIndex", "output_value_t(bestValue)") << ";\n";
     } else if (reduce_op_type_ == ReduceOpType::Mean) {
-      shader.MainFunctionBody() << "  let avgVal = (bestValue.x + bestValue.y) / f32(uniforms.reduceSize);\n"
-                                << "  let outputValue = output_value_t(select(avgVal, avgVal * 0x1p34f, bestValue.z != 0.0));\n"
+      shader.MainFunctionBody() << "  let sumVal = bestValue.x + bestValue.y;\n"
+                                << "  let count = f32(uniforms.reduceSize);\n"
+                                << "  let scaledMean = sumVal * (0x1p34f / count) + bestValue.z / count;\n"
+                                << "  let outputValue = output_value_t(select(sumVal / count, scaledMean, bestValue.w != 0.0));\n"
                                 << "  " << output.SetByOffset("outputIndex", "outputValue") << ";\n";
     } else if (reduce_op_type_ == ReduceOpType::LogSum) {
       // 34 * ln(2) = 23.56699663903814
       shader.MainFunctionBody() << "  let sumVal = bestValue.x + bestValue.y;\n"
-                                << "  let logVal = log(sumVal) + select(0.0, 23.56699663903814f, bestValue.z != 0.0);\n"
+                                << "  let logVal = log(sumVal) + select(0.0, 23.56699663903814f, bestValue.w != 0.0);\n"
                                 << "  " << output.SetByOffset("outputIndex", "output_value_t(logVal)") << ";\n";
     } else {
       shader.MainFunctionBody() << "  let sumVal = bestValue.x + bestValue.y;\n"
-                                << "  let outputValue = output_value_t(select(sumVal, sumVal * 0x1p34f, bestValue.z != 0.0));\n"
+                                << "  let outputValue = output_value_t(select(sumVal, sumVal * 0x1p34f + bestValue.z, bestValue.w != 0.0));\n"
                                 << "  " << output.SetByOffset("outputIndex", "outputValue") << ";\n";
     }
     shader.MainFunctionBody() << "}\n";
