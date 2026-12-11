@@ -4084,11 +4084,13 @@ TEST_F(GraphTest, ExcessiveSubgraphDepthRejectedFromLvalueProto) {
   EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("exceeds the maximum supported depth"));
 }
 
-// Shape inference reads constant initializers such as Reshape's shape or GQA's total_sequence_length. When such an
-// initializer is saved as external data in a file, loading the model must still infer the shapes that depend on it.
+// Shape inference reads constant initializers such as Reshape's shape, Slice's bounds, or GQA's
+// total_sequence_length. When such an initializer is saved as external data in a file, loading the model must still
+// infer the shapes that depend on it.
 TEST_F(GraphTest, ShapeInferenceReadsInitializersFromExternalDataFile) {
   enum class Op {
     kReshape,
+    kSlice,
 #ifndef DISABLE_CONTRIB_OPS
     kGroupQueryAttention,
     kMultiHeadLatentAttention,
@@ -4122,6 +4124,16 @@ TEST_F(GraphTest, ShapeInferenceReadsInitializersFromExternalDataFile) {
           builder.AddNode("Reshape", {data, shape}, {output});
           checked_output = output->Name();
           expected_shape = {4, 2};
+          break;
+        }
+        case Op::kSlice: {
+          NodeArg* data = builder.MakeInput<float>(std::vector<int64_t>{2, 8});
+          NodeArg* starts = builder.MakeInitializer<int64_t>({1}, {1});
+          NodeArg* ends = builder.MakeInitializer<int64_t>({1}, {5});
+          NodeArg* axes = builder.MakeInitializer<int64_t>({1}, {1});
+          builder.AddNode("Slice", {data, starts, ends, axes}, {output});
+          checked_output = output->Name();
+          expected_shape = {2, 4};
           break;
         }
 #ifndef DISABLE_CONTRIB_OPS
@@ -4164,8 +4176,10 @@ TEST_F(GraphTest, ShapeInferenceReadsInitializersFromExternalDataFile) {
 
     ONNX_NAMESPACE::ModelProto model_proto;
     ASSERT_STATUS_OK(Model::Load(model_path.native(), model_proto));
-    ASSERT_EQ(model_proto.graph().initializer_size(), 1);
-    ASSERT_TRUE(utils::HasExternalDataInFile(model_proto.graph().initializer(0)));
+    ASSERT_GE(model_proto.graph().initializer_size(), 1);
+    for (const auto& initializer : model_proto.graph().initializer()) {
+      ASSERT_TRUE(utils::HasExternalDataInFile(initializer));
+    }
 
     auto verify_shape = [&](const Model& loaded_model) {
       const NodeArg* arg = loaded_model.MainGraph().GetNodeArg(checked_output);
@@ -4200,6 +4214,7 @@ TEST_F(GraphTest, ShapeInferenceReadsInitializersFromExternalDataFile) {
   };
   for (Op op : {
            Op::kReshape,
+           Op::kSlice,
 #ifndef DISABLE_CONTRIB_OPS
            Op::kGroupQueryAttention,
            Op::kMultiHeadLatentAttention,
@@ -4208,6 +4223,187 @@ TEST_F(GraphTest, ShapeInferenceReadsInitializersFromExternalDataFile) {
     SCOPED_TRACE(testing::Message() << "op=" << static_cast<int>(op));
     check(op);
   }
+}
+
+// External-file initializers above the shape-inference byte cap (1 MiB) must not be read from disk;
+// getInputData should fall back to returning the original external TensorProto, both when external_data
+// specifies an explicit length and when length is omitted.
+TEST_F(GraphTest, ShapeInferenceSkipsLargeExternalDataInitializer) {
+  constexpr size_t kLargeByteSize = 1024 * 1024 + sizeof(int32_t);
+  constexpr int64_t kLargeElemCount = static_cast<int64_t>(kLargeByteSize / sizeof(int32_t));
+  constexpr size_t kSmallByteSize = 2 * sizeof(int32_t);
+  constexpr int64_t kSmallElemCount = 2;
+
+  TemporaryDirectory tmp_dir(ORT_TSTR("shape_inference_large_external_data_test"));
+  const std::filesystem::path model_path = std::filesystem::path(tmp_dir.Path()) / ORT_TSTR("model.onnx");
+  const std::filesystem::path data_file_name = ORT_TSTR("weights.bin");
+  const std::filesystem::path full_data_path = std::filesystem::path(tmp_dir.Path()) / data_file_name;
+
+  // Write an actual backing file larger than the cap so that only the size cap prevents materialization.
+  {
+    std::ofstream ofs(full_data_path, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    std::vector<char> zeros(kLargeByteSize, 0);
+    ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    ASSERT_TRUE(ofs.good());
+  }
+
+  auto run_case = [&](int64_t elem_count, size_t byte_size, bool include_length, bool expect_materialized) {
+    bool inference_called = false;
+    bool got_external_data = false;
+    bool got_raw_data = false;
+
+    auto registry = std::make_shared<onnxruntime::OnnxRuntimeOpSchemaRegistry>();
+    std::vector<ONNX_NAMESPACE::OpSchema> schemas = {
+        ONNX_NAMESPACE::OpSchema()
+            .SetName("InspectInputDataCap")
+            .SetDomain("ExternalDataCapTestDomain")
+            .SinceVersion(1)
+            .Input(0, "X", "input", "T")
+            .Output(0, "Y", "output", "T")
+            .TypeConstraint("T", {"tensor(int32)"}, "int32")
+            .TypeAndShapeInferenceFunction([&](ONNX_NAMESPACE::InferenceContext& ctx) {
+              inference_called = true;
+              const auto* data = ctx.getInputData(0);
+              ASSERT_NE(data, nullptr);
+              got_external_data = utils::HasExternalData(*data);
+              got_raw_data = data->has_raw_data();
+              ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput(ctx);
+            })};
+    ASSERT_STATUS_OK(registry->RegisterOpSet(schemas, "ExternalDataCapTestDomain", 0, 1));
+    IOnnxRuntimeOpSchemaRegistryList registries{registry};
+
+    ONNX_NAMESPACE::ModelProto model_proto;
+    model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    ImportOpset(model_proto, "ExternalDataCapTestDomain", 1);
+
+    ONNX_NAMESPACE::GraphProto* graph = model_proto.mutable_graph();
+    graph->set_name("large_external_data_cap_graph");
+
+    ONNX_NAMESPACE::TensorProto* init = graph->add_initializer();
+    init->set_name("w");
+    init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+    init->add_dims(elem_count);
+    ExternalDataInfo::SetExternalLocationToProto(data_file_name, /*offset=*/0, byte_size, *init);
+    if (!include_length) {
+      auto* entries = init->mutable_external_data();
+      for (int i = 0; i < entries->size(); ++i) {
+        if (entries->Get(i).key() == "length") {
+          entries->DeleteSubrange(i, 1);
+          break;
+        }
+      }
+    }
+
+    ONNX_NAMESPACE::ValueInfoProto* output = graph->add_output();
+    output->set_name("y");
+    output->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+
+    ONNX_NAMESPACE::NodeProto* node = graph->add_node();
+    node->set_op_type("InspectInputDataCap");
+    node->set_domain("ExternalDataCapTestDomain");
+    node->add_input("w");
+    node->add_output("y");
+
+    std::shared_ptr<Model> loaded;
+    ASSERT_STATUS_OK(Model::Load(model_proto, model_path.native(), loaded, &registries, *logger_));
+    ASSERT_TRUE(inference_called);
+    EXPECT_EQ(got_external_data, !expect_materialized);
+    EXPECT_EQ(got_raw_data, expect_materialized);
+  };
+
+  {
+    SCOPED_TRACE("oversized external tensor with explicit length");
+    run_case(kLargeElemCount, kLargeByteSize, /*include_length=*/true, /*expect_materialized=*/false);
+  }
+  {
+    SCOPED_TRACE("oversized external tensor with omitted length");
+    run_case(kLargeElemCount, kLargeByteSize, /*include_length=*/false, /*expect_materialized=*/false);
+  }
+  {
+    SCOPED_TRACE("small external tensor within cap");
+    run_case(kSmallElemCount, kSmallByteSize, /*include_length=*/true, /*expect_materialized=*/true);
+  }
+}
+
+// Repeated getInputData calls for the same input during a node's shape inference should hit the per-input cache
+// instead of re-reading the external data file from disk.
+TEST_F(GraphTest, ShapeInferenceCachesExternalDataInputLookup) {
+  TemporaryDirectory tmp_dir(ORT_TSTR("shape_inference_cache_external_data_test"));
+  const std::filesystem::path model_path = std::filesystem::path(tmp_dir.Path()) / ORT_TSTR("model.onnx");
+  const std::filesystem::path data_file_name = ORT_TSTR("shape.bin");
+  const std::filesystem::path full_data_path = std::filesystem::path(tmp_dir.Path()) / data_file_name;
+
+  const std::array<int64_t, 2> expected_values = {4, 2};
+  {
+    // External tensor data on disk is always little-endian.
+    const std::array<uint8_t, 16> raw_le_bytes = {4, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0};
+    std::ofstream ofs(full_data_path, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ofs.write(reinterpret_cast<const char*>(raw_le_bytes.data()),
+              static_cast<std::streamsize>(raw_le_bytes.size()));
+    ASSERT_TRUE(ofs.good());
+  }
+
+  bool inference_called = false;
+  auto registry = std::make_shared<onnxruntime::OnnxRuntimeOpSchemaRegistry>();
+  std::vector<ONNX_NAMESPACE::OpSchema> schemas = {
+      ONNX_NAMESPACE::OpSchema()
+          .SetName("InspectInputDataCache")
+          .SetDomain("ExternalDataCacheTestDomain")
+          .SinceVersion(1)
+          .Input(0, "X", "input", "T")
+          .Output(0, "Y", "output", "T")
+          .TypeConstraint("T", {"tensor(int64)"}, "int64")
+          .TypeAndShapeInferenceFunction([&](ONNX_NAMESPACE::InferenceContext& ctx) {
+            inference_called = true;
+            const ONNX_NAMESPACE::TensorProto* first = ctx.getInputData(0);
+            ASSERT_NE(first, nullptr);
+            ASSERT_FALSE(utils::HasExternalData(*first));
+            std::array<int64_t, 2> actual_values{};
+            ASSERT_STATUS_OK(utils::UnpackTensor<int64_t>(*first, std::filesystem::path{},
+                                                          actual_values.data(), actual_values.size()));
+            EXPECT_EQ(actual_values, expected_values);
+
+            // Remove the backing file before calling getInputData(0) again; a cache hit returns the
+            // same materialized TensorProto without touching disk.
+            std::error_code ec;
+            ASSERT_TRUE(std::filesystem::remove(full_data_path, ec)) << ec.message();
+
+            const ONNX_NAMESPACE::TensorProto* second = ctx.getInputData(0);
+            EXPECT_EQ(second, first);
+            ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput(ctx);
+          })};
+  ASSERT_STATUS_OK(registry->RegisterOpSet(schemas, "ExternalDataCacheTestDomain", 0, 1));
+  IOnnxRuntimeOpSchemaRegistryList registries{registry};
+
+  ONNX_NAMESPACE::ModelProto model_proto;
+  model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+  ImportOpset(model_proto, "ExternalDataCacheTestDomain", 1);
+
+  ONNX_NAMESPACE::GraphProto* graph = model_proto.mutable_graph();
+  graph->set_name("cache_external_data_graph");
+
+  ONNX_NAMESPACE::TensorProto* init = graph->add_initializer();
+  init->set_name("shape");
+  init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  init->add_dims(static_cast<int64_t>(expected_values.size()));
+  ExternalDataInfo::SetExternalLocationToProto(data_file_name, /*offset=*/0,
+                                               expected_values.size() * sizeof(int64_t), *init);
+
+  ONNX_NAMESPACE::ValueInfoProto* output = graph->add_output();
+  output->set_name("y");
+  output->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+
+  ONNX_NAMESPACE::NodeProto* node = graph->add_node();
+  node->set_op_type("InspectInputDataCache");
+  node->set_domain("ExternalDataCacheTestDomain");
+  node->add_input("shape");
+  node->add_output("y");
+
+  std::shared_ptr<Model> loaded;
+  ASSERT_STATUS_OK(Model::Load(model_proto, model_path.native(), loaded, &registries, *logger_));
+  ASSERT_TRUE(inference_called);
 }
 
 }  // namespace test

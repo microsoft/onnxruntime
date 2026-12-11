@@ -2816,6 +2816,45 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
       return nullptr;
     }
 
+    if (const auto it = cached_input_data_.find(index); it != cached_input_data_.end()) {
+      return it->second;
+    }
+
+    const TensorProto* result = GetInputDataImpl(index);
+    cached_input_data_.emplace(index, result);
+    return result;
+  }
+
+  // ORT does not implement partial data propagation yet so just return nullptr.
+  const TensorShapeProto* getSymbolicInput(size_t) const override {
+    return nullptr;
+  }
+
+  GraphInferencer* getGraphAttributeInferencer(const std::string& attribute_name) override {
+    GraphInferencer* graph_inferencer = nullptr;
+
+    auto* subgraph = node_.GetMutableGraphAttribute(attribute_name);
+
+    if (subgraph) {
+      auto inferencer = std::make_unique<GraphInferencerImpl>(node_, *subgraph, subgraph_inferencing_func_, options_);
+      graph_inferencer = inferencer.get();
+      graph_inferencers_.push_back(std::move(inferencer));
+    } else {
+      fail_type_inference("No Graph instance was found for attribute ",
+                          attribute_name, " in node ", node_.Name());
+    }
+
+    return graph_inferencer;
+  }
+
+  // XXX: When we changed and kept sparse constant initializers in sparse form,
+  // we would adjust this method
+  const SparseTensorProto* getInputSparseData(size_t) const override {
+    return nullptr;
+  }
+
+ private:
+  const TensorProto* GetInputDataImpl(size_t index) const {
     auto def = node_.InputDefs()[index];
     if (!def)
       return nullptr;
@@ -2849,19 +2888,26 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
       }
 
       // ONNX shape inference can't read data from an external file either, so a constant shape or length input
-      // saved as external data (e.g. Reshape's shape) would fail the load. Read it into a temporary TensorProto,
-      // with the same location rules as loading the initializer itself. If that fails, hand over the initializer
-      // as before.
-      if (utils::HasExternalDataInFile(*initializer)) {
+      // saved as external data (e.g. Reshape's shape) would fail the load. Read small initializers into a
+      // temporary TensorProto, with the same location rules as loading the initializer itself. Skip tensors
+      // above the size cap (e.g. weights inspected by ops such as Loop or OneHot) and fall back to returning
+      // the initializer as before if reading is skipped or fails.
+      if (utils::HasExternalDataInFile(*initializer) && !utils::HasString(*initializer)) {
+        constexpr size_t kMaxExternalDataBytesForShapeInference = 1024 * 1024;  // 1 MiB
         std::unique_ptr<ExternalDataInfo> external_data_info;
-        auto temp_tensor_proto = std::make_unique<ONNX_NAMESPACE::TensorProto>();
+        size_t tensor_byte_size = 0;
         if (ExternalDataInfo::Create(initializer->external_data(), external_data_info).IsOK() &&
-            utils::ValidateExternalDataPath(graph_.ModelPath(), external_data_info->GetRelPath()).IsOK() &&
-            utils::TensorProtoWithExternalDataToTensorProto(*initializer, graph_.ModelPath().parent_path(),
-                                                            *temp_tensor_proto)
-                .IsOK()) {
-          temp_tensor_protos_.push_back(std::move(temp_tensor_proto));
-          return temp_tensor_protos_.back().get();
+            external_data_info->GetLength() <= kMaxExternalDataBytesForShapeInference &&
+            utils::GetSizeInBytesFromTensorProto<0>(*initializer, &tensor_byte_size).IsOK() &&
+            tensor_byte_size <= kMaxExternalDataBytesForShapeInference &&
+            utils::ValidateExternalDataPath(graph_.ModelPath(), external_data_info->GetRelPath()).IsOK()) {
+          auto temp_tensor_proto = std::make_unique<ONNX_NAMESPACE::TensorProto>();
+          if (utils::TensorProtoWithExternalDataToTensorProto(*initializer, graph_.ModelPath().parent_path(),
+                                                              *temp_tensor_proto)
+                  .IsOK()) {
+            temp_tensor_protos_.push_back(std::move(temp_tensor_proto));
+            return temp_tensor_protos_.back().get();
+          }
         }
       }
 
@@ -2920,35 +2966,6 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
     return nullptr;
   }
 
-  // ORT does not implement partial data propagation yet so just return nullptr.
-  const TensorShapeProto* getSymbolicInput(size_t) const override {
-    return nullptr;
-  }
-
-  GraphInferencer* getGraphAttributeInferencer(const std::string& attribute_name) override {
-    GraphInferencer* graph_inferencer = nullptr;
-
-    auto* subgraph = node_.GetMutableGraphAttribute(attribute_name);
-
-    if (subgraph) {
-      auto inferencer = std::make_unique<GraphInferencerImpl>(node_, *subgraph, subgraph_inferencing_func_, options_);
-      graph_inferencer = inferencer.get();
-      graph_inferencers_.push_back(std::move(inferencer));
-    } else {
-      fail_type_inference("No Graph instance was found for attribute ",
-                          attribute_name, " in node ", node_.Name());
-    }
-
-    return graph_inferencer;
-  }
-
-  // XXX: When we changed and kept sparse constant initializers in sparse form,
-  // we would adjust this method
-  const SparseTensorProto* getInputSparseData(size_t) const override {
-    return nullptr;
-  }
-
- private:
   Node& node_;
   // node_output_types_ will be populated by the operator-specific shape inference.
   std::vector<TypeProto> node_output_types_;
@@ -2956,12 +2973,16 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
   std::vector<std::unique_ptr<GraphInferencerImpl>> graph_inferencers_;
   const Graph& graph_;
   const Graph::ResolveOptions& options_;
-  // Temporary TensorProtos created for in-memory external data during shape inference
-  // These need to outlive the shape inference call, so we store them here
+  // Temporary TensorProtos created for external data during shape inference.
+  // These need to outlive the shape inference call, so we store them here.
   // Inference is per node and the instance of this context is on the stack,
   // so this is safe.
   // It can also be used to temporarily save the inferred shape values as a TensorProto.
   mutable InlinedVector<std::unique_ptr<ONNX_NAMESPACE::TensorProto>> temp_tensor_protos_;
+  // Per-input cache for getInputData(index) within this node's shape inference call.
+  // Avoids repeated disk reads or copies when a shape inference function inspects the same input multiple times
+  // (e.g. Slice), and caches fallback results as well.
+  mutable InlinedHashMap<size_t, const ONNX_NAMESPACE::TensorProto*> cached_input_data_;
 };
 
 // An implementation of the DataPropagationContext interface optional by operator-specific
