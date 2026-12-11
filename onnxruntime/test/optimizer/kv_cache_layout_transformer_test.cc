@@ -567,6 +567,53 @@ TEST(KvCacheLayoutTransformerTest, FormatPlusStreamingWiresHostSidePlanes) {
   EXPECT_TRUE(found);
 }
 
+TEST(KvCacheLayoutTransformerTest, RewritingQuantizedToNativeClearsStaleScales) {
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+  Graph& g = model->MainGraph();
+
+  // First rewrite to k8v4 (attaches dynamic scale inputs 14/15 and side outputs 3/4).
+  {
+    ConfigOptions opts;
+    ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "k8v4"));
+    KvCacheLayoutConfig cfg;
+    ASSERT_STATUS_OK(ParseKvCacheLayoutConfig(opts, cfg));
+    KvCacheLayoutTransformer xf(cfg, {"CUDAExecutionProvider"}, KvFormatBuildFeatures{true, true});
+    bool modified = false;
+    ASSERT_STATUS_OK(xf.Apply(g, modified, logging::LoggingManager::DefaultLogger()));
+    ASSERT_TRUE(modified);
+  }
+  const Node* pa = FindOp(g, "PagedAttention");
+  ASSERT_NE(pa, nullptr);
+  ASSERT_GT(pa->InputDefs().size(), 15U);
+  ASSERT_TRUE(pa->InputDefs()[14]->Exists());
+  ASSERT_TRUE(pa->InputDefs()[15]->Exists());
+  ASSERT_GT(pa->OutputDefs().size(), 4U);
+  ASSERT_TRUE(pa->OutputDefs()[3]->Exists());
+  ASSERT_TRUE(pa->OutputDefs()[4]->Exists());
+
+  // Rewriting back to native fp16 must clear stale scale inputs and side outputs.
+  {
+    ConfigOptions opts;
+    ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "fp16"));
+    KvCacheLayoutConfig cfg;
+    ASSERT_STATUS_OK(ParseKvCacheLayoutConfig(opts, cfg));
+    KvCacheLayoutTransformer xf(cfg, {"CUDAExecutionProvider"}, KvFormatBuildFeatures{true, true});
+    bool modified = false;
+    ASSERT_STATUS_OK(xf.Apply(g, modified, logging::LoggingManager::DefaultLogger()));
+    ASSERT_TRUE(modified);
+  }
+  pa = FindOp(g, "PagedAttention");
+  ASSERT_NE(pa, nullptr);
+  EXPECT_FALSE(pa->InputDefs()[14]->Exists());
+  EXPECT_FALSE(pa->InputDefs()[15]->Exists());
+  EXPECT_FALSE(pa->OutputDefs()[3]->Exists());
+  EXPECT_FALSE(pa->OutputDefs()[4]->Exists());
+  EXPECT_EQ(pa->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(),
+            ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+  EXPECT_EQ(pa->InputDefs()[4]->TypeAsProto()->tensor_type().elem_type(),
+            ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+}
+
 #if defined(USE_CUDA)
 
 namespace {

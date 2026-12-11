@@ -45,6 +45,8 @@ class DynamicSparseAttention final : public onnxruntime::cuda::CudaKernel {
   int kv_hot_cache_tokens_;
   bool kv_stream_log_;
   DsaDynamicKvMode dynamic_kv_mode_{DsaDynamicKvMode::kNone};
+  int32_t expected_k_storage_type_{0};
+  int32_t expected_v_storage_type_{0};
   DynamicSparseAttentionMode attention_mode_;
   DynamicSparseAttentionKvSource selected_kv_source_;
   bool validation_side_stream_;

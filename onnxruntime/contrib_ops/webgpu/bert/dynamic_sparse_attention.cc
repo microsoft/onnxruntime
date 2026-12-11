@@ -569,6 +569,10 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   Tensor* validation_status = context.OutputCount() > 3 ? context.Output(3, TensorShape({0})) : nullptr;
   ORT_RETURN_IF(validation_status != nullptr,
                 "DynamicSparseAttention: validation_status is only supported by CUDA.");
+  Tensor* present_key_side = context.OutputCount() > 4 ? context.Output(4, TensorShape({0})) : nullptr;
+  Tensor* present_value_side = context.OutputCount() > 5 ? context.Output(5, TensorShape({0})) : nullptr;
+  ORT_RETURN_IF(present_key_side != nullptr || present_value_side != nullptr,
+                "DynamicSparseAttention: dynamic KV side-plane outputs are only supported by CUDA.");
   const Tensor* query = context.Input<Tensor>(0);
   const Tensor* key = context.Input<Tensor>(1);
   const Tensor* value = context.Input<Tensor>(2);

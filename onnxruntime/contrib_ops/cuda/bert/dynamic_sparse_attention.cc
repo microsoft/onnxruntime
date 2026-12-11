@@ -549,6 +549,8 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
                               "' is not implemented; supported formats are native (activation type or fp16), "
                               "int8 with fp32 PER_CHANNEL scales, k8v4, and nvfp4_g16.");
         }
+        if (!k_fmt.IsAuto()) expected_k_storage_type_ = kv_cache::KvSideCodecStorageType(k_codec.kind);
+        if (!v_fmt.IsAuto()) expected_v_storage_type_ = kv_cache::KvSideCodecStorageType(v_codec.kind);
       }
     }
   }
@@ -672,6 +674,12 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
                           (key == nullptr || key->IsDataType<T>() || ((fp16_cache || quantized_cache) && key_fp16)) &&
                           (value == nullptr || value->IsDataType<T>() || ((fp16_cache || quantized_cache) && value_fp16)),
                       "DynamicSparseAttention: query, key, and value types must match T or FP16/INT8 cache.");
+    const int32_t actual_k_type = past_key != nullptr ? past_key->GetElementType() : query->GetElementType();
+    const int32_t actual_v_type = past_value != nullptr ? past_value->GetElementType() : query->GetElementType();
+    ORT_RETURN_IF(expected_k_storage_type_ != 0 && actual_k_type != expected_k_storage_type_,
+                  "DynamicSparseAttention: k_cache_format does not match the key-cache element type.");
+    ORT_RETURN_IF(expected_v_storage_type_ != 0 && actual_v_type != expected_v_storage_type_,
+                  "DynamicSparseAttention: v_cache_format does not match the value-cache element type.");
   }
 
   int expected_past_key_width = 0;
