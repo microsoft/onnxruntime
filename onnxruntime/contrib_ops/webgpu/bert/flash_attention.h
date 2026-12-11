@@ -203,8 +203,7 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
   bool has_local_window_;
 };
 
-bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, uint32_t head_size,
-                                           const wgpu::Limits& limits);
+bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, const wgpu::Limits& limits);
 
 std::optional<SubgroupMatrixConfig> SelectPagedPrefillSubgroupMatrixConfig(
     const onnxruntime::webgpu::ComputeContext& context, const Tensor& query, const Tensor& key_cache, const Tensor& value_cache,
@@ -238,7 +237,6 @@ class FlashAttentionPagedPrefillSubgroupMatrixProgram final
         matrix_subgroup_size_(matrix_config.subgroupSize),
         matrix_n16_(matrix_config.N == 16),
         matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
-        matrix_result_f16_(matrix_config.resultComponentType == wgpu::SubgroupMatrixComponentType::F16),
         has_local_window_(has_local_window) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
@@ -259,7 +257,6 @@ class FlashAttentionPagedPrefillSubgroupMatrixProgram final
   uint32_t matrix_subgroup_size_;
   bool matrix_n16_;
   bool matrix_f16_;
-  bool matrix_result_f16_;
   bool has_local_window_;
 };
 
@@ -281,7 +278,6 @@ class FlashAttentionPrefillSubgroupMatrixProgram final
         matrix_subgroup_size_(matrix_config.subgroupSize),
         matrix_n16_(matrix_config.N == 16),
         matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
-        matrix_result_f16_(matrix_config.resultComponentType == wgpu::SubgroupMatrixComponentType::F16),
         has_local_window_(has_local_window) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
@@ -305,7 +301,6 @@ class FlashAttentionPrefillSubgroupMatrixProgram final
   uint32_t matrix_subgroup_size_;
   bool matrix_n16_;
   bool matrix_f16_;
-  bool matrix_result_f16_;
   bool has_local_window_;
 };
 

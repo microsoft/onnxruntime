@@ -109,25 +109,19 @@ static uint32_t PrefillWorkgroupSize(const SubgroupMatrixConfig& config) {
   return 8u * config.subgroupSize;
 }
 
-static size_t PrefillStorageBytes(const SubgroupMatrixConfig& config, uint32_t head_size) {
+static size_t PrefillStorageBytes(const SubgroupMatrixConfig& config) {
   const bool matrix_8x8x8 = config.Is(8, 8, 8);
-  const bool fp16_result = config.resultComponentType == wgpu::SubgroupMatrixComponentType::F16;
   const size_t operand_bytes = config.componentType == wgpu::SubgroupMatrixComponentType::F16 ? 2u : 4u;
   const size_t query_rows = PrefillQueryTile(config);
   const size_t kv_rows = operand_bytes == 2u ? 128u : 64u;
-  const size_t score_bytes = fp16_result ? sizeof(MLFloat16) : sizeof(float);
   const size_t scratch_elements = matrix_8x8x8 ? 8u * 64u : 8u * 256u;
-  const size_t scaled_query_bytes = fp16_result
-                                        ? query_rows * (head_size * sizeof(MLFloat16) + 2u * sizeof(float))
-                                        : 0;
-  return query_rows * (kv_rows * (score_bytes + operand_bytes) + 3u * sizeof(float)) +
-         scratch_elements * operand_bytes + scaled_query_bytes;
+  return query_rows * (kv_rows * (sizeof(float) + operand_bytes) + 3u * sizeof(float)) +
+         scratch_elements * operand_bytes;
 }
 
-bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, uint32_t head_size,
-                                           const wgpu::Limits& limits) {
+bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, const wgpu::Limits& limits) {
   const uint32_t workgroup_size = PrefillWorkgroupSize(config);
-  return limits.maxComputeWorkgroupStorageSize >= PrefillStorageBytes(config, head_size) &&
+  return limits.maxComputeWorkgroupStorageSize >= PrefillStorageBytes(config) &&
          limits.maxComputeInvocationsPerWorkgroup >= workgroup_size &&
          limits.maxComputeWorkgroupSizeX >= workgroup_size;
 }
@@ -152,15 +146,12 @@ static std::optional<SubgroupMatrixConfig> SelectPrefillSubgroupMatrixConfig(
   for (const SubgroupMatrixConfig preference : {SubgroupMatrixConfig{operand_type, f32, 16, 16, 16, 32, false},
                                                 {operand_type, f32, 8, 16, 16, first_wave_size, false},
                                                 {operand_type, f32, 8, 16, 16, second_wave_size, false},
-                                                {operand_type, f32, 8, 8, 8, 32, false},
-                                                {f16, f16, 8, 16, 16, 16, false},
-                                                {f16, f16, 8, 16, 16, 32, false}}) {
+                                                {operand_type, f32, 8, 8, 8, 32, false}}) {
     if ((!is_fp16 || !full_output_tiles) && !preference.Is(8, 8, 8)) {
       continue;
     }
     const auto config = SelectSubgroupMatrixConfig(context, {preference});
-    if (config && FlashAttentionPrefillFitsDeviceLimits(*config, static_cast<uint32_t>(head_size),
-                                                        context.DeviceLimits())) {
+    if (config && FlashAttentionPrefillFitsDeviceLimits(*config, context.DeviceLimits())) {
       return config;
     }
   }
@@ -599,7 +590,6 @@ Status FlashAttentionPagedPrefillSubgroupMatrixProgram::GenerateShaderCode(Shade
                              WGSL_TEMPLATE_PARAMETER(matrix_f16, matrix_f16_),
                              WGSL_TEMPLATE_PARAMETER(matrix_m_param, matrix_m_),
                              WGSL_TEMPLATE_PARAMETER(matrix_n16, matrix_n16_),
-                             WGSL_TEMPLATE_PARAMETER(matrix_result_f16, matrix_result_f16_),
                              WGSL_TEMPLATE_PARAMETER(matrix_subgroup_size_param, matrix_subgroup_size_),
                              WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                              WGSL_TEMPLATE_PARAMETER(q_bnsh, false),
@@ -628,7 +618,6 @@ Status FlashAttentionPrefillSubgroupMatrixProgram::GenerateShaderCode(ShaderHelp
                              WGSL_TEMPLATE_PARAMETER(matrix_f16, matrix_f16_),
                              WGSL_TEMPLATE_PARAMETER(matrix_m_param, matrix_m_),
                              WGSL_TEMPLATE_PARAMETER(matrix_n16, matrix_n16_),
-                             WGSL_TEMPLATE_PARAMETER(matrix_result_f16, matrix_result_f16_),
                              WGSL_TEMPLATE_PARAMETER(matrix_subgroup_size_param, matrix_subgroup_size_),
                              WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                              WGSL_TEMPLATE_PARAMETER(q_bnsh, q_bnsh_),
@@ -699,7 +688,6 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
         .SetDispatchGroupSize(parameters.batch_size_ * parameters.num_heads_ * num_seq_tile)
         .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                    matrix_config->M, matrix_config->K, static_cast<uint32_t>(matrix_config->componentType),
-                   static_cast<uint32_t>(matrix_config->resultComponentType),
                    local_window_size > 0)
         .AddUniformVariables({{query_length}, {static_cast<uint32_t>(parameters.n_reps)}, {alpha}, {num_seq_tile}, {block_size}, {static_cast<uint32_t>(parameters.kv_num_heads_)}, {static_cast<uint32_t>(std::max(0, local_window_size))}});
     if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
@@ -1460,7 +1448,7 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
         .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                    q_BNSH, use_seqlen_k, use_seqlens_q, matrix_config->M, matrix_config->K,
                    static_cast<uint32_t>(matrix_config->componentType),
-                   static_cast<uint32_t>(matrix_config->resultComponentType), has_local_window)
+                   has_local_window)
         .AddUniformVariables({{query_length}, {static_cast<uint32_t>(parameters.n_reps)}, {alpha}, {num_seq_tile}, {present_sequence_length}, {static_cast<uint32_t>(parameters.total_sequence_length_)}, {static_cast<uint32_t>(std::max(0, local_window_size))}});
     if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
       program.SetSubgroupSize(matrix_config->subgroupSize);

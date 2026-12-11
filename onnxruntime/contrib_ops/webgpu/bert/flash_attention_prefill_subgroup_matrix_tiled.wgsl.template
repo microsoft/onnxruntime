@@ -5,7 +5,6 @@
 #param matrix_m_param
 #param matrix_subgroup_size_param
 #param matrix_n16
-#param matrix_result_f16
 #param head_size_param
 #param num_heads_param
 #param is_unidirectional
@@ -34,15 +33,7 @@ alias matrix_element_t = f32;
 const kv_rows: u32 = 64u;
 #endif
 // QK splits keys across subgroups. PV splits output columns and reuses V tiles across query blocks.
-#if matrix_result_f16
-alias matrix_result_t = f16;
-var<workgroup> scaled_q: array<f16, q_rows * head_size>;
-var<workgroup> row_alpha: array<f32, q_rows>;
-var<workgroup> row_pv_scale: array<f32, q_rows>;
-#else
-alias matrix_result_t = f32;
-#endif
-var<workgroup> scores: array<matrix_result_t, q_rows * kv_rows>;
+var<workgroup> scores: array<f32, q_rows * kv_rows>;
 var<workgroup> probabilities: array<vec4<matrix_element_t>, q_rows * kv_rows / 4u>;
 #if matrix_n16
 var<workgroup> tail_values: array<f16, nsg * 256u>;
@@ -60,8 +51,8 @@ const pv_matrix_elements: u32 = matrix_m * 16u;
 const pv_subgroup_elements: u32 = 2u * pv_matrix_elements;
 
 fn accumulate_pv(sg: u32, lane: u32, cache_base: u32, kv_stride: u32, kv_count: u32, v_column: u32) {
-  var pv0 = subgroup_matrix_result<matrix_result_t, 16, matrix_m>(matrix_result_t(0));
-  var pv1 = subgroup_matrix_result<matrix_result_t, 16, matrix_m>(matrix_result_t(0));
+  var pv0 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
+  var pv1 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
   for (var k = 0u; k < kv_count; k += 16u) {
     let p0 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
         &probabilities, k / 4u, kv_rows / 4u);
@@ -92,8 +83,7 @@ fn accumulate_pv(sg: u32, lane: u32, cache_base: u32, kv_stride: u32, kv_count: 
 }
 
 fn read_scratch(offset: u32) -> vec4<f32> {
-  return vec4<f32>(f32(scores[offset]), f32(scores[offset + 1u]),
-                   f32(scores[offset + 2u]), f32(scores[offset + 3u]));
+  return vec4<f32>(scores[offset], scores[offset + 1u], scores[offset + 2u], scores[offset + 3u]);
 }
 
 fn write_pv(head: u32, row: u32, d: u32, denominator: f32, lo: vec4<f32>, hi: vec4<f32>) {
@@ -132,40 +122,13 @@ $MAIN {
   let sg = local_idx / matrix_subgroup_size;
   let lane = local_idx % matrix_subgroup_size;
   if (local_idx < q_rows) { row_max[local_idx] = -3.402823466e+38f; }
-#if !matrix_result_f16
   workgroupBarrier();
-#endif
 #if q_bnsh
   let q_offset = (head * uniforms.new_sequence_length + q_start) * head_size;
   let q_stride = head_size;
 #else
   let q_offset = (q_start * num_heads + head) * head_size;
   let q_stride = num_heads * head_size;
-#endif
-#if matrix_result_f16
-  // Scaling bounds QK for any finite FP16 key.
-  let q_lanes = workgroup_size_x / q_rows;
-  let q_row = local_idx / q_lanes;
-  let q_lane = local_idx % q_lanes;
-  let q_row_offset = q_offset + q_row * q_stride;
-  var max_q = 0.0f;
-  for (var d = q_lane; d < head_size; d += q_lanes) {
-    max_q = max(max_q, abs(f32(q[q_row_offset + d])));
-  }
-  max_q = max(max_q, subgroupShuffleXor(max_q, 1u));
-  max_q = max(max_q, subgroupShuffleXor(max_q, 2u));
-  max_q = max(max_q, subgroupShuffleXor(max_q, 4u));
-#if matrix_subgroup_size_param == 32 && matrix_m_param == 8
-  max_q = max(max_q, subgroupShuffleXor(max_q, 8u));
-#endif
-  let q_scale = exp2(ceil(log2(max(1.0f, 2.0f * f32(head_size) * max_q))));
-  for (var d = q_lane; d < head_size; d += q_lanes) {
-    scaled_q[q_row * head_size + d] = f16(f32(q[q_row_offset + d]) / q_scale);
-  }
-  if (q_lane == 0u) {
-    row_alpha[q_row] = uniforms.alpha * 1.4426950408889634f * q_scale;
-  }
-  workgroupBarrier();
 #endif
   // Constant-indexed vectors retain the running FP32 output without a private array.
   var output_0_0 = vec4<f32>(0.0f);
@@ -212,20 +175,13 @@ $MAIN {
 #endif
     // Redirect fragments beyond the allocation to a complete fragment. Softmax masks their scores.
     let key_fragment = min(sg * 16u, kv_load_rows - 16u);
-    var qk0 = subgroup_matrix_result<matrix_result_t, 16, matrix_m>(matrix_result_t(0));
-    var qk1 = subgroup_matrix_result<matrix_result_t, 16, matrix_m>(matrix_result_t(0));
+    var qk0 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
+    var qk1 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
     for (var d = 0u; d < head_size; d += 16u) {
-#if matrix_result_f16
-      let q0 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
-          &scaled_q, d, head_size);
-      let q1 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
-          &scaled_q, matrix_m * head_size + d, head_size);
-#else
       let q0 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
           &q, q_offset + d, q_stride);
       let q1 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
           &q, q_offset + matrix_m * q_stride + d, q_stride);
-#endif
       let k = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, col_major>(
           &key_cache, cache_base + key_fragment * kv_stride + d, kv_stride);
       qk0 = subgroupMatrixMultiplyAccumulate(q0, k, qk0);
@@ -348,11 +304,7 @@ $MAIN {
 #else
       let hi_visible = hi_keys < vec4<u32>(end_visible);
 #endif
-#if matrix_result_f16
-      let alpha = row_alpha[r];
-#else
       let alpha = uniforms.alpha * 1.4426950408889634f;
-#endif
       let offset = r * kv_rows + first_column;
       let masked = select(vec4<f32>(-3.402823466e+38f), read_scratch(offset) * alpha, visible);
       let hi_masked = select(vec4<f32>(-3.402823466e+38f), read_scratch(offset + 64u) * alpha, hi_visible);
@@ -363,49 +315,27 @@ $MAIN {
       let hi_probability = select(vec4<f32>(0.0f), exp2(hi_masked - vec4<f32>(maximum)), hi_visible);
       let sum = probability + hi_probability;
       let denominator = subgroupAdd(sum.x + sum.y + sum.z + sum.w);
-#if matrix_result_f16
-      // Bound the PV weights to a sum of at most 0.5 before the FP16 matrix accumulation.
-      let pv_scale = 2.0f * max(denominator, 1.0f);
-#else
-      let pv_scale = 1.0f;
-#endif
-      probabilities[offset / 4u] = vec4<f16>(probability / pv_scale);
-      probabilities[offset / 4u + 16u] = vec4<f16>(hi_probability / pv_scale);
+      probabilities[offset / 4u] = vec4<f16>(probability);
+      probabilities[offset / 4u + 16u] = vec4<f16>(hi_probability);
 #else
       // Keep maxima in base-2 units so four adjacent probabilities use one exp2 vector.
-#if matrix_result_f16
-      let alpha = row_alpha[r];
-#else
       let alpha = uniforms.alpha * 1.4426950408889634f;
-#endif
       let offset = r * kv_rows + first_column % kv_rows;
-#if matrix_result_f16
-      let values = read_scratch(offset);
-#else
       let values = vec4<f32>(scores[offset], scores[offset + 1u], scores[offset + 2u], scores[offset + 3u]);
-#endif
       let masked = select(vec4<f32>(-3.402823466e+38f), values * alpha, visible);
       let maximum = subgroupMax(max(row_max[r], max(max(masked.x, masked.y), max(masked.z, masked.w))));
       let rescale = exp2(row_max[r] - maximum);
       let probability = select(vec4<f32>(0.0f), exp2(masked - vec4<f32>(maximum)), visible);
       let local_sum = probability.x + probability.y + probability.z + probability.w;
       let denominator = subgroupAdd(local_sum);
-#if matrix_result_f16
-      let pv_scale = 2.0f * max(denominator, 1.0f);
-#else
-      let pv_scale = 1.0f;
-#endif
       if (first_column < kv_rows) {
-        probabilities[r * kv_rows / 4u + lane] = vec4<matrix_element_t>(probability / pv_scale);
+        probabilities[r * kv_rows / 4u + lane] = vec4<matrix_element_t>(probability);
       }
 #endif
       if (lane == 0u) {
         row_max[r] = maximum;
         row_sum[r] = row_sum[r] * rescale + denominator;
         row_scale[r] = rescale;
-#if matrix_result_f16
-        row_pv_scale[r] = pv_scale;
-#endif
       }
     }
     workgroupBarrier();
@@ -414,38 +344,31 @@ $MAIN {
     let kv_count = min(kv_step, total_length - k_start);
     let row = lane / pv_lanes_per_row;
     let scratch_offset = sg * pv_subgroup_elements + row * 16u + (lane % pv_lanes_per_row) * pv_values_per_lane;
-#if matrix_result_f16
-    let pv_scale0 = row_pv_scale[row];
-    let pv_scale1 = row_pv_scale[matrix_m + row];
-#else
-    let pv_scale0 = 1.0f;
-    let pv_scale1 = 1.0f;
-#endif
     accumulate_pv(sg, lane, cache_base, kv_stride, kv_count, sg * 16u);
     workgroupBarrier();
-    output_0_0 = output_0_0 * row_scale[row] + read_scratch(scratch_offset) * pv_scale0;
+    output_0_0 = output_0_0 * row_scale[row] + read_scratch(scratch_offset);
 #if matrix_subgroup_size_param != 32 || matrix_m_param != 8
-    output_0_1 = output_0_1 * row_scale[row] + read_scratch(scratch_offset + 4u) * pv_scale0;
+    output_0_1 = output_0_1 * row_scale[row] + read_scratch(scratch_offset + 4u);
 #endif
     output_1_0 = output_1_0 * row_scale[matrix_m + row] +
-                 read_scratch(scratch_offset + pv_matrix_elements) * pv_scale1;
+                 read_scratch(scratch_offset + pv_matrix_elements);
 #if matrix_subgroup_size_param != 32 || matrix_m_param != 8
     output_1_1 = output_1_1 * row_scale[matrix_m + row] +
-                 read_scratch(scratch_offset + pv_matrix_elements + 4u) * pv_scale1;
+                 read_scratch(scratch_offset + pv_matrix_elements + 4u);
 #endif
     workgroupBarrier();
 #if head_size_param > 128
     accumulate_pv(sg, lane, cache_base, kv_stride, kv_count, 128u + sg * 16u);
     workgroupBarrier();
-    output_0_2 = output_0_2 * row_scale[row] + read_scratch(scratch_offset) * pv_scale0;
+    output_0_2 = output_0_2 * row_scale[row] + read_scratch(scratch_offset);
 #if matrix_subgroup_size_param != 32 || matrix_m_param != 8
-    output_0_3 = output_0_3 * row_scale[row] + read_scratch(scratch_offset + 4u) * pv_scale0;
+    output_0_3 = output_0_3 * row_scale[row] + read_scratch(scratch_offset + 4u);
 #endif
     output_1_2 = output_1_2 * row_scale[matrix_m + row] +
-                 read_scratch(scratch_offset + pv_matrix_elements) * pv_scale1;
+                 read_scratch(scratch_offset + pv_matrix_elements);
 #if matrix_subgroup_size_param != 32 || matrix_m_param != 8
     output_1_3 = output_1_3 * row_scale[matrix_m + row] +
-                 read_scratch(scratch_offset + pv_matrix_elements + 4u) * pv_scale1;
+                 read_scratch(scratch_offset + pv_matrix_elements + 4u);
 #endif
     workgroupBarrier();
 #endif
