@@ -10,8 +10,10 @@
 #include <type_traits>
 
 #include "contrib_ops/cuda/sparse/packed_sparse_attention_indexer_impl.h"
+#include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/providers/cuda/decode_active_rows.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -172,6 +174,7 @@ PackedSparseAttentionIndexer<T, TState>::PackedSparseAttentionIndexer(const OpKe
                   (output_capacity_ >= psai::SelectedCapacity(policy_, token_budget_, index_topk_, compress_ratio_) &&
                    output_capacity_ <= std::numeric_limits<int>::max()),
               "PackedSparseAttentionIndexer: max_output_entries must cover the original selection capacity");
+  rotate_side_stream_ = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_ROTATE_SIDE_STREAM", 1) != 0;
 }
 
 template <typename T, typename TState>
@@ -369,10 +372,8 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
                     present_kv_buffer == nullptr || present_state_lengths == nullptr,
                 "PackedSparseAttentionIndexer: policy_mode 'qsa' requires selected_indices, selected_counts, "
                 "present_key_state, present_kv_buffer and present_state_lengths outputs");
-  if (state_update != nullptr && state_update->SizeInBytes() > 0) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(state_update->MutableDataRaw(), 0, state_update->SizeInBytes(),
-                                         Stream(context)));
-  }
+  // QsaUpdateStateKernel writes every captured row and zeroes the rest, so the capture buffer needs no memset
+  // node (one costs several microseconds of graph dependency latency on each decode step).
 
   PackedSparseAttentionIndexerParams params;
   params.batch_size = static_cast<int>(batch_size);
@@ -394,6 +395,12 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
   params.scale = has_scale_ ? scale_ : 1.0f / std::sqrt(static_cast<float>(head_size));
   params.block_topk = static_cast<int>(token_budget_ / compress_ratio_);
   params.state_update_capacity = static_cast<int>(state_update_capacity_);
+  // A batch-1 verify window only needs the selections of the rows the MoE offload computes; DynamicSparseAttention
+  // skips the same rows under the same switch (see PackedSparseAttentionIndexerParams::active_rows).
+  static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_ACTIVE_ROWS", 1) != 0;
+  if (use_active_rows && batch_size == 1 && total_tokens >= 2 && total_tokens <= 8) {
+    params.active_rows = CapturedDecodeActiveRows(Stream(context));
+  }
 
   auto float_workspace = GetScratchBuffer<float>(GetQsaPackedWorkspaceFloatCount(params), GetComputeStream(context));
   Tensor* state_status = GetStateStatusOutput(context, batch_size);
@@ -405,8 +412,19 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
   const CudaT* key_data = has_separate_key
                               ? reinterpret_cast<const CudaT*>(key->Data<T>())
                               : query_data + query_width;
+  // In captured graphs, which replay every decode step, the query rotation runs on a side lane next to the key-state
+  // update; the selection joins it before reading the rotated query, so the op's stream sees no change. A thread whose
+  // first run captures has no lane yet and keeps the rotation in line.
+  cudaStream_t stream = Stream(context);
+  const QsaSideLane* side_lane = nullptr;
+  if (rotate_side_stream_) {
+    const QsaSideLane* lane = rotate_lanes_.Get(stream);
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &capture_status));
+    if (lane != nullptr && capture_status == cudaStreamCaptureStatusActive) side_lane = lane;
+  }
   return LaunchQsaPackedSparseAttentionIndexer<CudaT, CudaStateT>(
-      Stream(context), params,
+      stream, params,
       query_data,
       key_data,
       reinterpret_cast<const CudaT*>(query_norm_weight->Data<T>()),
@@ -428,7 +446,8 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
       present_state_lengths->MutableData<int32_t>(),
       state_update != nullptr ? reinterpret_cast<CudaT*>(state_update->MutableData<T>()) : nullptr,
       float_workspace.get(),
-      overflow_flags);
+      overflow_flags,
+      side_lane);
 }
 
 template <typename T, typename TState>

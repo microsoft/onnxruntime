@@ -280,16 +280,16 @@ Status GatedDeltaNetParamsProgram::GenerateShaderCode(ShaderHelper& shader) cons
 }
 
 Status GatedDeltaNetCopyProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& src = shader.AddInput("src");
-  const auto& dst = shader.AddOutput("dst");
+  const auto& src = shader.AddInput("src", ShaderUsage::None);
+  const auto& dst = shader.AddOutput("dst", ShaderUsage::None);
   shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.element_count")
                             << "  " << dst.SetByOffset("global_idx", src.GetByOffset("global_idx")) << "\n";
   return Status::OK();
 }
 
 Status GatedDeltaNetUnpackQkvProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& packed_qkv = shader.AddInput("packed_qkv");
-  const auto& unpacked_qkv = shader.AddOutput("unpacked_qkv");
+  const auto& packed_qkv = shader.AddInput("packed_qkv", ShaderUsage::None);
+  const auto& unpacked_qkv = shader.AddOutput("unpacked_qkv", ShaderUsage::None);
   shader.MainFunctionBody()
       << shader.GuardAgainstOutOfBoundsWorkgroupSizes(
              "uniforms.total_tokens * (2u * uniforms.query_size + uniforms.value_size)")

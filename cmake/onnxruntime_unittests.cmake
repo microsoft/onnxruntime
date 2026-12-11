@@ -6,6 +6,15 @@ endif()
 
 set(TEST_SRC_DIR ${ONNXRUNTIME_ROOT}/test)
 set(TEST_INC_DIR ${ONNXRUNTIME_ROOT})
+
+set(TEST_DATA_SRC ${TEST_SRC_DIR}/testdata)
+set(TEST_DATA_DES $<TARGET_FILE_DIR:onnxruntime_test_all>/testdata)
+
+# onnxruntime_test_data stages test data for test targets.
+add_custom_target(onnxruntime_test_data
+  COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${TEST_DATA_SRC} ${TEST_DATA_DES})
+set_target_properties(onnxruntime_test_data PROPERTIES FOLDER "ONNXRuntimeTest")
+
 if(NOT CMAKE_CROSSCOMPILING)
   add_test(NAME onnxruntime_public_exports_test
     COMMAND "${Python_EXECUTABLE}" "${REPO_ROOT}/tools/ci_build/test_gen_def.py")
@@ -120,6 +129,7 @@ function(AddTest)
   if (_UT_DEPENDS)
     add_dependencies(${_UT_TARGET} ${_UT_DEPENDS})
   endif(_UT_DEPENDS)
+  add_dependencies(${_UT_TARGET} onnxruntime_test_data)
 
   if(_UT_DYN)
     target_link_libraries(${_UT_TARGET} PRIVATE ${_UT_LIBS} GTest::gtest GTest::gmock onnxruntime ${CMAKE_DL_LIBS}
@@ -1252,8 +1262,8 @@ if (onnxruntime_USE_OPENVINO)
   # ov_protobuf_utils.cpp lives under core/providers (not test/), so partition_provider_test_srcs
   # would route it to onnxruntime_test_all. Append it here after the partition so it is compiled into
   # onnxruntime_provider_test alongside openvino_ov_protobuf_utils_test.cc, because the OpenVINO EP
-  # is a dynamically-loaded module and is not statically linked into the test binary. Same for 
-  # ov_factory.cc, which is used by openvino_ep_supported_devices_test.cc to exercise 
+  # is a dynamically-loaded module and is not statically linked into the test binary. Same for
+  # ov_factory.cc, which is used by openvino_ep_supported_devices_test.cc to exercise
   # GetSupportedDevices directly.
   list(APPEND onnxruntime_provider_test_srcs
        ${ONNXRUNTIME_ROOT}/core/providers/openvino/ov_protobuf_utils.cpp
@@ -1567,18 +1577,8 @@ onnxruntime_protobuf_generate(APPEND_PATH IMPORT_DIRS ${onnx_SOURCE_DIR} TARGET 
 #
 # onnxruntime_ir_graph test data
 #
-set(TEST_DATA_SRC ${TEST_SRC_DIR}/testdata)
-set(TEST_DATA_DES $<TARGET_FILE_DIR:${test_data_target}>/testdata)
-
 set(TEST_SAMPLES_SRC ${REPO_ROOT}/samples)
 set(TEST_SAMPLES_DES $<TARGET_FILE_DIR:${test_data_target}>/samples)
-
-# Copy test data from source to destination.
-add_custom_command(
-  TARGET ${test_data_target} PRE_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
-  ${TEST_DATA_SRC}
-  ${TEST_DATA_DES})
 
 # Copy test samples from source to destination.
 add_custom_command(
@@ -1680,7 +1680,7 @@ block()
     target_compile_definitions(${onnxruntime_provider_test_target} PRIVATE ONNXRUNTIME_OPENVINO_TEST)
     target_link_libraries(${onnxruntime_provider_test_target} PRIVATE openvino::runtime)
   endif()
-  
+
   if (NOT onnxruntime_provider_test_target STREQUAL "onnxruntime_provider_test")
     # Keep the public build target responsible for both runtime artifacts without
     # making the executable depend on the module that imports its symbols.
@@ -2365,7 +2365,7 @@ endif()
   if (onnxruntime_BUILD_SHARED_LIB)
     if(WIN32)
       onnxruntime_add_executable(onnxruntime_shared_lib_dlopen_test ${ONNXRUNTIME_SHARED_LIB_TEST_SRC_DIR}/dlopen_main.cc)
-      add_dependencies(onnxruntime_shared_lib_dlopen_test ${all_dependencies} onnxruntime)
+      add_dependencies(onnxruntime_shared_lib_dlopen_test ${all_dependencies} onnxruntime onnxruntime_test_data)
       add_test(NAME onnxruntime_shared_lib_dlopen_test COMMAND onnxruntime_shared_lib_dlopen_test WORKING_DIRECTORY $<TARGET_FILE_DIR:onnxruntime_shared_lib_dlopen_test>)
       set_target_properties(onnxruntime_shared_lib_dlopen_test PROPERTIES FOLDER "ONNXRuntimeTest")
 

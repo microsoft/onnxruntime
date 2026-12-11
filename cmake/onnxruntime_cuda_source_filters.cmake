@@ -67,12 +67,12 @@ function(onnxruntime_extract_sm_specific_cuda_sources CU_SRC_LIST)
 
   set(_list "${${CU_SRC_LIST}}")
 
-  # MatMulBlockQuantizedFp4Weight native SM120 path must never be compiled in the default
-  # CUDA source list (e.g., SM86-only builds). Keep it only in SM120-specific
+  # MatMulBlockQuantizedFp4Weight and MoEPacked native SM120a paths must never be compiled in
+  # the default CUDA source list (e.g., SM86-only builds). Keep them only in SM120-specific
   # object libraries when SM120 is requested.
   set(_matmul_block_scaled_fp4_sm120_srcs)
   foreach(_src IN LISTS _list)
-    if(_src MATCHES "matmul_block_scaled_fp4_sm120\\.cu$")
+    if(_src MATCHES "(matmul_block_scaled_fp4_sm120|moe_packed_sm120)\\.cu$")
       list(APPEND _matmul_block_scaled_fp4_sm120_srcs "${_src}")
     endif()
   endforeach()

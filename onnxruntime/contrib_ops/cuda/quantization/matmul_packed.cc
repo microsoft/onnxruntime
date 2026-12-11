@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "contrib_ops/cpu/quantization/gguf_quant_tables.h"
+#include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
 #include "core/providers/cuda/cuda_common.h"
@@ -178,6 +179,10 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   MatMulPackedParams params{};
   params.b_data = b->Data<uint8_t>();
   params.b_is_constant = b_is_constant_;
+  // The prefetch keeps the address for later decode steps, which only a constant B keeps valid.
+  if (b_is_constant_ && b->Location().device.Type() == OrtDevice::GPU) {
+    decode_l2_prefetch::NoteWeights(GetSessionKey(), this, params.b_data, b->SizeInBytes());
+  }
   params.global_scale = global_scale ? global_scale->Data<float>() : nullptr;
   params.allow_unrounded_gemv = allow_unrounded_gemv_;
   params.k = static_cast<int>(k_);

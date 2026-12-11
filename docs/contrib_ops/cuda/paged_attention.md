@@ -917,7 +917,12 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   `token_count * num_heads` would leave the device under-occupied. `max_kv_len` may be an upper
 >   bound. FlashAttention keeps the replay-wide split count and workspaces fixed while partitioning
 >   each varlen sequence from its live device length, so loose upper bounds do not concentrate useful
->   tiles in the first split. Empty splits publish `(max = -FLT_MAX, denom = 0)` and the reduce kernel
+>   tiles in the first split. It splits one-token-per-sequence decode steps and single-sequence steps
+>   of up to 64 query tokens (one split-kernel row block, e.g. a speculative drafter block). With a
+>   local window, the split heuristic and lower-bound check use at most `local_window_size +
+>   max_query_len` keys, and the kernel partitions only the tiles from the window's left edge on.
+>   For a single sequence the combine kernel writes only its live query rows (`cumulative_seqlens_q[1]`).
+>   Empty splits publish `(max = -FLT_MAX, denom = 0)` and the reduce kernel
 >   skips them, so their accumulator slice is never read.
 > - The `FlashAttention` / `EfficientAttention` prologue (packed-QKV unpack, fused QK-Norm + rotary,
 >   `ReshapeAndCache`) was factored into a shared `PrepareQueryAndCache`, which the decode backend

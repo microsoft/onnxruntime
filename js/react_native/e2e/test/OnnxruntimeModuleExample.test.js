@@ -60,7 +60,11 @@ describe('OnnxruntimeModuleExample', () => {
 
   it('EPContext data read test should run successfully', async () => {
     // Tap EPContext data read test button
-    await element(by.id('ep-context-data-read-test-button')).tap();
+    if (platform === 'android') {
+      await element(by.id('ep-context-data-read-test-button')).tap();
+    } else {
+      await element(by.text('EPContext Data Read Test')).tap();
+    }
 
     await delay(500);
 

@@ -27,6 +27,7 @@ namespace contrib {
       (*KernelDefBuilder::Create())                                     \
           .MayInplace(4, 1)                                             \
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())        \
+          .TypeConstraint("TW", DataTypeImpl::GetTensorType<T>())       \
           .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>()), \
       VarlenCausalConvWithState<T>);
 
@@ -43,8 +44,13 @@ VarlenCausalConvWithState<T>::VarlenCausalConvWithState(const OpKernelInfo& info
               "activation must be one of: none, silu, swish");
 
   ORT_ENFORCE(info.GetAttrOrDefault<int64_t>("group_size", 1) == 1 &&
-                  info.GetAttrOrDefault<int64_t>("delta_offset", 0) == 0,
-              "CPU VarlenCausalConvWithState does not support dynamic grouped convolution (CUDA only)");
+                  info.GetAttrOrDefault<int64_t>("delta_offset", 0) == 0 &&
+                  info.GetAttrOrDefault<int64_t>("skip_connection", 0) == 0 &&
+                  info.GetAttrOrDefault<float>("output_scale", 1.0f) == 1.0f &&
+                  info.GetAttrOrDefault<int64_t>("state_slice_offset", 0) == 0 &&
+                  info.GetAttrOrDefault<int64_t>("total_state_channels", 0) == 0 &&
+                  info.GetAttrOrDefault<std::string>("delta_layout", "tap_major") == "tap_major",
+              "CPU VarlenCausalConvWithState does not support dynamic grouped convolution or extended conv attributes (CUDA only)");
 
   const int64_t state_update_capacity = info.GetAttrOrDefault<int64_t>("state_update_capacity", 0);
   ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= kMaxStateWindow,
@@ -56,10 +62,16 @@ VarlenCausalConvWithState<T>::VarlenCausalConvWithState(const OpKernelInfo& info
 
 template <typename T>
 Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
-  ORT_RETURN_IF(context->Input<Tensor>(6) != nullptr || context->Input<Tensor>(7) != nullptr,
-                "CPU VarlenCausalConvWithState does not support dynamic grouped convolution (CUDA only)");
+  ORT_RETURN_IF(context->Input<Tensor>(6) != nullptr || context->Input<Tensor>(7) != nullptr ||
+                    (context->InputCount() > 8 && context->Input<Tensor>(8) != nullptr) ||
+                    (context->InputCount() > 9 && context->Input<Tensor>(9) != nullptr) ||
+                    (context->InputCount() > 10 && context->Input<Tensor>(10) != nullptr),
+                "CPU VarlenCausalConvWithState does not support dynamic grouped convolution or extended conv inputs (CUDA only)");
   const Tensor* input_tensor = context->Input<Tensor>(0);
   const Tensor* weight_tensor = context->Input<Tensor>(1);
+  ORT_RETURN_IF(weight_tensor != nullptr && input_tensor != nullptr &&
+                    weight_tensor->DataType() != input_tensor->DataType(),
+                "CPU VarlenCausalConvWithState requires weight and input to share the same element type");
   const Tensor* cu_seqlens_tensor = context->Input<Tensor>(2);
   const Tensor* bias_tensor = context->Input<Tensor>(3);
   const Tensor* initial_state_tensor = context->Input<Tensor>(4);

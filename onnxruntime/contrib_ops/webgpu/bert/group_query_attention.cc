@@ -404,7 +404,8 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
 
   const int flash_local_window_size = kv_empty ? -1 : local_window_size_;
   bool will_use_flash_attention = false;
-  if (!use_smooth_softmax_) {
+  // An explicit sink replaces the implicit zero logit from smooth softmax.
+  if (!use_smooth_softmax_ || head_sink != nullptr) {
     // Create a temporary parameters copy with is_packed_qkv_ set to false to check if flash attention can be applied after unpacking
     WebgpuAttentionParameters temp_params = parameters;
     temp_params.is_packed_qkv_ = false;
@@ -412,10 +413,20 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
   }
 
   if (kv_empty) {
-    // KV inputs are empty - shared KV layer. Only need to optionally apply RoPE to Q.
     ORT_ENFORCE(!parameters.is_packed_qkv_, "Packed QKV is not supported with kv_sequence_length==0 (shared KV layers).");
     if (do_rotary_) {
-      // Apply RoPE to Q only — K doesn't need rotation since we reuse another layer's already-rotated KV cache.
+      // The shared cache already contains processed K; this layer still owns the Q prologue.
+      Tensor normalized_query;
+      const Tensor* rotary_input = query;
+      if (has_qk_norm) {
+        normalized_query = context.CreateGPUTensor(query->DataType(), query->Shape());
+        ORT_RETURN_IF_ERROR(onnxruntime::webgpu::RunLayerNormProgram(
+            context, query, q_norm_weight, /*bias=*/nullptr, q_norm_epsilon_,
+            narrow<uint32_t>(query->Shape().Size() / parameters.head_size_), parameters.head_size_,
+            /*simplified=*/true, &normalized_query, /*mean=*/nullptr, /*inv_std_dev=*/nullptr,
+            /*fp32_normalization=*/true));
+        rotary_input = &normalized_query;
+      }
       qRotary = context.CreateGPUTensor(query->DataType(), query->Shape());
       // Query is BSD (3 dims): [batch, sequence, hidden]. Strides for bsnh layout:
       // {batch_stride, hidden_size, head_size, 1}.
@@ -426,7 +437,7 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
           static_cast<uint32_t>(parameters.head_size_),
           1u};
       ORT_RETURN_IF_ERROR(RunRotaryEmbedding(context,
-                                             query, seqlen_k, cos_cache, sin_cache, &qRotary,
+                                             rotary_input, seqlen_k, cos_cache, sin_cache, &qRotary,
                                              parameters.batch_size_, parameters.sequence_length_,
                                              parameters.hidden_size_, parameters.head_size_,
                                              parameters.scale_, parameters.rotary_interleaved_,

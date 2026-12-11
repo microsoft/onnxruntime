@@ -146,6 +146,8 @@ if (onnxruntime_BUILD_WEBASSEMBLY_STATIC_LIB)
         "-s ALLOW_MEMORY_GROWTH=1 -s \"EXPORTED_RUNTIME_METHODS=['FS']\" --preload-file ${CMAKE_CURRENT_BINARY_DIR}/testdata@/testdata -s EXIT_RUNTIME=1"
       )
 
+      add_dependencies(onnxruntime_webassembly_test onnxruntime_test_data)
+
       target_link_libraries(onnxruntime_webassembly_test PUBLIC
         onnxruntime_webassembly
         GTest::gtest

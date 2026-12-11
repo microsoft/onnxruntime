@@ -179,7 +179,11 @@ Status SparseAttention<T>::Compute(OpKernelContext* context) const {
 
   // Check past and present share buffer.
   if (past_present_share_buffer) {
-    ORT_ENFORCE(past_key->DataRaw() == present_key->DataRaw() && past_value->DataRaw() == present_value->DataRaw());
+    if (past_key->DataRaw() != present_key->DataRaw() ||
+        past_value->DataRaw() != present_value->DataRaw()) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "past_key/past_value and present_key/present_value must share the same buffer");
+    }
   }
 
   AllocatorPtr allocator;
@@ -209,7 +213,10 @@ Status SparseAttention<T>::Compute(OpKernelContext* context) const {
   T* q_rotary = Q.GetMutable<Tensor>()->MutableData<T>();
   T* k_rotary = packed_qkv ? nullptr : K.GetMutable<Tensor>()->MutableData<T>();
   if (do_rotary_) {
-    ORT_ENFORCE(cos_cache != nullptr && sin_cache != nullptr, "cos_cache and sin_cache must be provided when do_rotary is true");
+    if (cos_cache == nullptr || sin_cache == nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "cos_cache and sin_cache must be provided when do_rotary is true");
+    }
     rotary_embedding_helper::RotaryParameters rotary_params = {};
     rotary_params.batch_size = batch_size;
     rotary_params.sequence_length = sequence_length;
@@ -222,11 +229,11 @@ Status SparseAttention<T>::Compute(OpKernelContext* context) const {
     rotary_params.head_stride = sequence_length * rotary_params.seq_stride;
     rotary_params.batch_stride = (packed_qkv ? (num_heads_ + 2 * kv_num_heads_) : num_heads_) *
                                  rotary_params.head_stride;
-    rotary_params.position_ids_format = sequence_length == 1 ? 1 : 0;
+    const bool is_prompt = parameters.total_sequence_length == parameters.sequence_length;
+    rotary_params.position_ids_format = is_prompt ? 0 : 1;
     rotary_params.transposed = true;
     auto* tp = context->GetOperatorThreadPool();
 
-    const bool is_prompt = parameters.total_sequence_length == parameters.sequence_length;
     std::vector<int64_t> pos_ids(is_prompt ? 1 : batch_size * sequence_length);
     if (is_prompt) {
       pos_ids[0] = static_cast<int64_t>(0);

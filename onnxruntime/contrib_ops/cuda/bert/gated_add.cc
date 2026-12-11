@@ -4,7 +4,10 @@
 #include "contrib_ops/cuda/bert/gated_add.h"
 #include "contrib_ops/cuda/bert/gated_add_impl.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+// Include env_var_utils.h after cuda_common.h (see hyper_connection_low_rank_mix_impl.cu).
+#include "core/platform/env_var_utils.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -35,6 +38,16 @@ Status GatedAdd<T>::ComputeInternal(OpKernelContext* context) const {
 
   const Tensor* x = context->Input<Tensor>(0);
   const Tensor* y = context->Input<Tensor>(1);
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    // A MoE node whose routed output feeds only this GatedAdd may have deferred its merge/finalize to here.
+    if (auto controller = GetQMoESessionController();
+        controller != nullptr && controller->SharedExpertBridge().HasPending()) {
+      ORT_RETURN_IF(controller->SharedExpertBridge().Consume(Stream(context),
+                                                             x ? x->DataRaw() : nullptr,
+                                                             y ? y->DataRaw() : nullptr) != 0,
+                    "GatedAdd deferred MoE merge/finalize launch failed.");
+    }
+  }
   const Tensor* gate = context->Input<Tensor>(2);
   const Tensor* gate_weight = context->Input<Tensor>(3);
   const TensorShape& shape = x->Shape();
@@ -61,6 +74,10 @@ Status GatedAdd<T>::ComputeInternal(OpKernelContext* context) const {
       ORT_RETURN_IF_NOT(input_width > 0 && gate_weight->Shape().NumDimensions() == 2 &&
                             gate_weight->Shape()[0] == input_width && gate_weight->Shape()[1] == 1,
                         "GatedAdd gate_weight must have shape [K, 1]");
+      // ORT_GATED_ADD_PDL=0 disables the programmatic dependent launch, which reads only the constant gate weight
+      // before the producers of the other inputs finish.
+      static const bool pdl_enabled =
+          onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_GATED_ADD_PDL", 1) != 0;
       return LaunchProjectedSigmoidGateMul(
           Stream(context),
           reinterpret_cast<const uint16_t*>(y->Data<BFloat16>()),
@@ -68,7 +85,7 @@ Status GatedAdd<T>::ComputeInternal(OpKernelContext* context) const {
           reinterpret_cast<const uint16_t*>(gate_weight->Data<BFloat16>()),
           reinterpret_cast<const uint16_t*>(x->Data<BFloat16>()),
           reinterpret_cast<uint16_t*>(output->MutableData<BFloat16>()),
-          shape.Size() / hidden_size, input_width, hidden_size);
+          shape.Size() / hidden_size, input_width, hidden_size, gate_weight_is_constant_ && pdl_enabled);
     }
   }
 
