@@ -6044,6 +6044,58 @@ static void RunOnWebGpu(OpTester& tester, std::unique_ptr<IExecutionProvider> we
   tester.Config(session_options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
 }
 
+TEST(GroupQueryAttentionTest, WebGPU_SharedKV_EmptyKV_WithQNorm) {
+  constexpr int heads = 2, dim = 16, length = 2;
+  for (const bool with_sink : {false, true}) {
+    SCOPED_TRACE(with_sink);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU EP not available";
+    }
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", heads);
+    test.AddAttribute<int64_t>("kv_num_heads", 1);
+    test.AddAttribute<int64_t>("do_rotary", 1);
+    test.AddAttribute<int64_t>("smooth_softmax", with_sink);
+    test.AddAttribute<float>("scale", 1.0f);
+    test.AddAttribute<float>("q_norm_epsilon", 0.1875f);
+    std::vector<float> q(heads * dim), pk(length * dim), pv(length * dim), qw(dim, 1.0f);
+    q[0] = 1.0f;
+    q[dim] = -1.0f;
+    qw[0] = 1.5f;
+    pk[dim + dim / 2] = 1.0f;
+    std::fill(pv.begin() + dim, pv.end(), 1.0f);
+    test.AddInput<float>("query", {1, 1, heads * dim}, q);
+    test.AddInput<float>("key", {1, 0, dim}, {});
+    test.AddInput<float>("value", {1, 0, dim}, {});
+    test.AddInput<float>("past_key", {1, 1, length, dim}, pk);
+    test.AddInput<float>("past_value", {1, 1, length, dim}, pv);
+    test.AddInput<int32_t>("seqlens_k", {1}, {length - 1});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {length}, true);
+    test.AddInput<float>("cos_cache", {length, dim / 2}, std::vector<float>(length * dim / 2, 0.0f));
+    test.AddInput<float>("sin_cache", {length, dim / 2}, std::vector<float>(length * dim / 2, 1.0f));
+    test.AddOptionalInputEdge<int64_t>();  // position_ids
+    test.AddOptionalInputEdge<float>();    // attention_bias
+    if (with_sink) {
+      test.AddInput<float>("head_sink", {heads}, {2.0f, 2.0f});
+    } else {
+      test.AddOptionalInputEdge<float>();
+    }
+    test.AddOptionalInputEdge<float>();  // k_scale
+    test.AddOptionalInputEdge<float>();  // v_scale
+    test.AddInput<float>("q_norm_weight", {dim}, qw);
+    test.AddInput<float>("k_norm_weight", {dim}, std::vector<float>(dim, 0.0f));
+    // Q normalization maps +/-1 to +/-3; RoPE moves it to the cached key's nonzero channel.
+    std::vector<float> expected(heads * dim);
+    for (int h = 0; h < heads; ++h) {
+      const float weight = std::exp(h == 0 ? 3.0f : -3.0f);
+      std::fill_n(expected.begin() + h * dim, dim, weight / (1.0f + weight + (with_sink ? std::exp(2.0f) : 0.0f)));
+    }
+    test.AddOutput<float>("output", {1, 1, heads * dim}, expected);
+    RunOnWebGpu(test, std::move(ep));
+  }
+}
+
 struct WebGpuEpForGqaOptions {
   bool enable_graph_capture = false;
   uint32_t kv_cache_quant_bits = 0;
