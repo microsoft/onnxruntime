@@ -126,6 +126,7 @@ class FlashAttentionProgram final : public Program<FlashAttentionProgram> {
  private:
   bool has_attention_bias_;
   bool is_qualcomm_;
+  bool is_fp16_;
   int qkv_head_size_;
   int qkv_num_heads_;
   bool is_unidirectional_;
