@@ -1288,6 +1288,150 @@ TEST(QDQTransformerTests, Gemm_NoQGemmFusionWithHighRankScaleZp) {
                     std::make_unique<QDQSelectorActionTransformer>(QDQIsInt8Allowed()));
 }
 
+// Conv, Gemm or MatMul with a uint8 input and a per-channel int8 weight whose DQ node has the given axis. The scales
+// differ, so using them along another axis changes the result, which TransformerTester compares with the unfused one.
+static void RunPerChannelWeightAxisTestCase(const std::string& op_type,
+                                            const std::vector<int64_t>& input_shape,
+                                            const std::vector<int64_t>& weight_shape,
+                                            int64_t weight_axis,
+                                            bool add_output_q,
+                                            const std::string& fused_op,
+                                            bool should_fuse,
+                                            const std::function<void(Node&)>& set_attributes = {}) {
+  SCOPED_TRACE(op_type + ", weight axis=" + std::to_string(weight_axis) + ", output Q=" + std::to_string(add_output_q));
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<uint8_t>(input_shape, uint8_t{120}, uint8_t{136});
+    auto* dq_input = builder.MakeIntermediate();
+    builder.AddDequantizeLinearNode<uint8_t>(input, 0.5f, uint8_t{128}, dq_input);
+
+    auto* weight = builder.MakeInitializer<int8_t>(weight_shape, int8_t{-2}, int8_t{2});
+    auto* dq_weight = builder.MakeIntermediate();
+    builder.AddDequantizeLinearNode<int8_t>(weight, std::vector<float>{0.25f, 0.5f, 1.0f, 2.0f},
+                                            std::vector<int8_t>(4, 0), dq_weight)
+        .AddAttribute("axis", weight_axis);
+
+    auto* op_output = add_output_q ? builder.MakeIntermediate() : builder.MakeOutput();
+    auto& node = builder.AddNode(op_type, {dq_input, dq_weight}, {op_output});
+    if (set_attributes) {
+      set_attributes(node);
+    }
+    if (add_output_q) {
+      builder.AddQuantizeLinearNode<uint8_t>(op_output, 0.25f, uint8_t{128}, builder.MakeOutput());
+    }
+  };
+
+  auto check_graph = [&](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count[fused_op], should_fuse ? 1 : 0);
+    EXPECT_EQ(op_to_count[op_type], should_fuse ? 0 : 1);
+  };
+
+  TransformerTester(build_test_case, check_graph, TransformerLevel::Level1, TransformerLevel::Level2,
+                    19 /*opset_version*/, 1e-5 /*per_sample_tolerance*/, 1e-5 /*relative_per_sample_tolerance*/,
+                    std::make_unique<QDQSelectorActionTransformer>(QDQIsInt8Allowed()));
+}
+
+TEST(QDQTransformerTests, Conv_WeightAxis) {
+  // group=2 with 8 input channels: the weight has as many input channels per group as output channels.
+  const auto set_group = [](Node& node) { node.AddAttribute("group", int64_t{2}); };
+  for (int64_t axis : {0, -4}) {
+    RunPerChannelWeightAxisTestCase("Conv", {1, 8, 2, 2}, {4, 4, 1, 1}, axis, true, "QLinearConv", true, set_group);
+  }
+  for (int64_t axis : {1, -3}) {
+    RunPerChannelWeightAxisTestCase("Conv", {1, 8, 2, 2}, {4, 4, 1, 1}, axis, true, "QLinearConv", false, set_group);
+  }
+}
+
+TEST(QDQTransformerTests, Gemm_WeightAxis) {
+  for (int64_t trans_b : {0, 1}) {
+    const auto set_trans_b = [trans_b](Node& node) { node.AddAttribute("transB", trans_b); };
+    for (bool add_output_q : {true, false}) {
+      for (int64_t axis : {0, 1, -1, -2}) {
+        const bool is_column_axis = (axis < 0 ? axis + 2 : axis) == (trans_b ? 0 : 1);
+        RunPerChannelWeightAxisTestCase("Gemm", {2, 4}, {4, 4}, axis, add_output_q, "com.microsoft.QGemm",
+                                        is_column_axis, set_trans_b);
+      }
+    }
+  }
+}
+
+TEST(QDQTransformerTests, MatMulIntegerToFloat_WeightAxis) {
+  for (int64_t axis : {1, -1}) {
+    RunPerChannelWeightAxisTestCase("MatMul", {2, 4}, {4, 4}, axis, false, "com.microsoft.MatMulIntegerToFloat", true);
+  }
+  for (int64_t axis : {0, -2}) {
+    RunPerChannelWeightAxisTestCase("MatMul", {2, 4}, {4, 4}, axis, false, "com.microsoft.MatMulIntegerToFloat", false);
+  }
+  // MatMulIntegerToFloat only supports per-column parameters for a 2D weight.
+  RunPerChannelWeightAxisTestCase("MatMul", {1, 2, 4}, {1, 4, 4}, 2, false, "com.microsoft.MatMulIntegerToFloat", false);
+}
+
+TEST(QDQTransformerTests, MatMulIntegerToFloat_PerRowAIsNotFused) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<uint8_t>({2, 4}, uint8_t{120}, uint8_t{136});
+    auto* dq_a = builder.MakeIntermediate();
+    builder.AddDequantizeLinearNode<uint8_t>(input_a, std::vector<float>{0.5f, 2.0f}, std::vector<uint8_t>{128, 127},
+                                             dq_a)
+        .AddAttribute("axis", int64_t{0});
+
+    auto* input_b = builder.MakeInitializer<int8_t>({4, 4}, int8_t{-2}, int8_t{2});
+    auto* dq_b = builder.MakeIntermediate();
+    builder.AddDequantizeLinearNode<int8_t>(input_b, 0.25f, int8_t{0}, dq_b);
+
+    builder.AddNode("MatMul", {dq_a, dq_b}, {builder.MakeOutput()});
+  };
+
+  auto check_graph = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MatMulIntegerToFloat"], 0);
+    EXPECT_EQ(op_to_count["MatMul"], 1);
+  };
+
+  TransformerTester(build_test_case, check_graph, TransformerLevel::Level1, TransformerLevel::Level2,
+                    19 /*opset_version*/, 1e-5 /*per_sample_tolerance*/, 1e-5 /*relative_per_sample_tolerance*/,
+                    std::make_unique<QDQSelectorActionTransformer>(QDQIsInt8Allowed()));
+}
+
+// The QGemm bias accumulator is per column, so a 2D bias with per-row parameters must not be fused.
+TEST(QDQTransformerTests, Gemm_BiasAxis) {
+  for (int64_t bias_axis : {0, 1}) {
+    auto build_test_case = [bias_axis](ModelTestBuilder& builder) {
+      auto* input = builder.MakeInput<uint8_t>({4, 4}, uint8_t{120}, uint8_t{136});
+      auto* dq_input = builder.MakeIntermediate();
+      builder.AddDequantizeLinearNode<uint8_t>(input, 0.5f, uint8_t{128}, dq_input);
+
+      const std::vector<float> weight_scales{0.25f, 0.5f, 1.0f, 2.0f};
+      auto* weight = builder.MakeInitializer<int8_t>({4, 4}, int8_t{-2}, int8_t{2});
+      auto* dq_weight = builder.MakeIntermediate();
+      builder.AddDequantizeLinearNode<int8_t>(weight, weight_scales, std::vector<int8_t>(4, 0), dq_weight)
+          .AddAttribute("axis", int64_t{1});
+
+      std::vector<float> bias_scales;
+      for (float weight_scale : weight_scales) {
+        bias_scales.push_back(0.5f * weight_scale);
+      }
+      auto* bias = builder.MakeInitializer<int32_t>({4, 4}, int32_t{-8}, int32_t{8});
+      auto* dq_bias = builder.MakeIntermediate();
+      builder.AddDequantizeLinearNode<int32_t>(bias, bias_scales, std::vector<int32_t>(4, 0), dq_bias)
+          .AddAttribute("axis", bias_axis);
+
+      auto* gemm_output = builder.MakeIntermediate();
+      builder.AddNode("Gemm", {dq_input, dq_weight, dq_bias}, {gemm_output});
+      builder.AddQuantizeLinearNode<uint8_t>(gemm_output, 0.25f, uint8_t{128}, builder.MakeOutput());
+    };
+
+    auto check_graph = [bias_axis](InferenceSessionWrapper& session) {
+      auto op_to_count = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(op_to_count["com.microsoft.QGemm"], bias_axis == 1 ? 1 : 0);
+      EXPECT_EQ(op_to_count["Gemm"], bias_axis == 1 ? 0 : 1);
+    };
+
+    TransformerTester(build_test_case, check_graph, TransformerLevel::Level1, TransformerLevel::Level2,
+                      19 /*opset_version*/, 0.0 /*per_sample_tolerance*/, 0.0 /*relative_per_sample_tolerance*/,
+                      std::make_unique<QDQSelectorActionTransformer>(QDQIsInt8Allowed()));
+  }
+}
+
 // Runs a test case that checks if Q/DQ nodes are dropped from DQ -> Gather -> Q.
 template <typename QuantType>
 static void RunGatherDropQDQTestCase(const std::vector<int64_t>& input1_shape,
