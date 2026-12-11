@@ -7481,6 +7481,39 @@ TEST(ReductionOpTest, ReduceShared_TwoStage_Float32_MixedMagnitudeCancellation) 
     test.SetOutputRelErr("reduced", 1e-5f);
     test.ConfigEp(std::move(provider)).RunWithConfig();
   }
+
+  // Low-component cancellation across partitions at both 2^-88 and the 2^-64 unscaled threshold
+  // must preserve normal-valued residuals (2^-111 and 2^-87) even on FTZ backends.
+  const std::vector<std::tuple<float, float>> lo_cancel_cases = {
+      {std::ldexp(1.0f, -88), std::ldexp(1.0f, -111)},
+      {std::ldexp(1.0f, -64), std::ldexp(1.0f, -87)},
+  };
+  for (const auto& [base_val, residual] : lo_cancel_cases) {
+    std::vector<float> lo_data(kTotal, 0.0f);
+    lo_data[0] = p100;
+    lo_data[1024] = -p100;
+    lo_data[1] = base_val + residual;
+    lo_data[1025] = -base_val;
+    const std::vector<std::tuple<const char*, int, float, float, float>> op_cases = {
+        {"ReduceSum", 13, residual, 0.0f, 1e-5f},
+        {"ReduceMean", 18, residual / static_cast<float>(kTotal), 0.0f, 1e-5f},
+        {"ReduceLogSum", 18, std::log(residual), 1e-4f, 1e-4f},
+    };
+    for (const auto& [op_name, opset, expected, abs_err, rel_err] : op_cases) {
+      auto provider = DefaultWebGpuExecutionProvider();
+      if (!provider) {
+        GTEST_SKIP() << "WebGPU execution provider is not available.";
+      }
+      OpTester test(op_name, opset);
+      test.AddAttribute("keepdims", static_cast<int64_t>(1));
+      test.AddInput<float>("data", {1, kTotal}, lo_data);
+      test.AddInput<int64_t>("axes", {1}, {1}, true);
+      test.AddOutput<float>("reduced", {1, 1}, {expected});
+      test.SetOutputAbsErr("reduced", abs_err);
+      test.SetOutputRelErr("reduced", rel_err);
+      test.ConfigEp(std::move(provider)).RunWithConfig();
+    }
+  }
 }
 #endif
 

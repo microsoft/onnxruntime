@@ -303,8 +303,9 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
   // Two-stage f32 signed sums (Sum, Mean, LogSum) use compiler-resistant compensated double-float
   // accumulation (integer mantissa error extraction, matching nn/layer_norm.cc) with dynamic 2^-34
   // scaling whenever |x| >= 2^94, stored in vec4<f32>(hi, lo, small_unscaled, scaled_flag).
-  // Tiny terms (|x| < 2^-88) stay unscaled in .z so they cannot underflow while scaled, and the
-  // accumulator unscales whenever cancellation brings |hi| below 2^56.
+  // Terms with |x| < 2^-64 stay unscaled in .z so scaled arithmetic never approaches f32 subnormals
+  // (scaled terms >= 2^-98 remain normal even after full 23-bit cancellation), and the accumulator
+  // unscales before combining low components whenever cancellation brings |hi| below 2^56.
   const bool accumulate_in_f32 = is_log_sum_exp || Outputs()[0].var_type == ProgramVariableDataType::Float16;
   const char* acc_type = use_compensated_f32_ ? "vec4<f32>" : (accumulate_in_f32 ? "f32" : "output_value_t");
   shader.AdditionalImplementation()
@@ -345,13 +346,13 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
         << "  }\n"
         << "  var small = v.z;\n"
         << "  var hi = 0.0;\n"
-        << "  if (abs(v.x) < 0x1p-88f) {\n"
+        << "  if (abs(v.x) < 0x1p-64f) {\n"
         << "    small += v.x;\n"
         << "  } else {\n"
         << "    hi = v.x * 0x1p-34f;\n"
         << "  }\n"
         << "  var lo = 0.0;\n"
-        << "  if (abs(v.y) < 0x1p-88f) {\n"
+        << "  if (abs(v.y) < 0x1p-64f) {\n"
         << "    small += v.y;\n"
         << "  } else {\n"
         << "    lo = v.y * 0x1p-34f;\n"
@@ -369,7 +370,7 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
         << "    }\n"
         << "    return v;\n"
         << "  }\n"
-        << "  if (abs(v.x) < 0x1p56f) {\n"
+        << "  if (abs(v.x) < 0x1p56f && abs(v.y) < 0x1p56f) {\n"
         << "    let hi = v.x * 0x1p34f;\n"
         << "    let lo = v.y * 0x1p34f;\n"
         << "    let s = two_sum(hi, v.z);\n"
@@ -384,11 +385,16 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
         << "  if (a.w == 0.0 && cBits < 0x7f800000u && abs(c) >= 0x1p94f) {\n"
         << "    a = df_to_scaled(a);\n"
         << "  }\n"
-        << "  if (a.w != 0.0 && abs(c) < 0x1p-88f) {\n"
+        << "  if (a.w != 0.0 && abs(c) < 0x1p-64f) {\n"
         << "    return vec4<f32>(a.x, a.y, a.z + c, 1.0);\n"
         << "  }\n"
         << "  let cs = select(c, c * 0x1p-34f, a.w != 0.0);\n"
         << "  let s = two_sum(a.x, cs);\n"
+        << "  if (a.w != 0.0 && (bitcast<u32>(s.x) & 0x7fffffffu) < 0x7f800000u && abs(s.x) < 0x1p56f && abs(a.y) < 0x1p56f) {\n"
+        << "    let r1 = two_sum(s.x * 0x1p34f, s.y * 0x1p34f + a.y * 0x1p34f);\n"
+        << "    let t = two_sum(r1.x, r1.y + a.z);\n"
+        << "    return df_normalize(vec4<f32>(t.x, t.y, 0.0, 0.0));\n"
+        << "  }\n"
         << "  let t = two_sum(s.x, s.y + a.y);\n"
         << "  return df_normalize(vec4<f32>(t.x, t.y, a.z, a.w));\n"
         << "}\n"
@@ -397,6 +403,15 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
         << "  let a = select(a_in, df_to_scaled(a_in), outScaled);\n"
         << "  let b = select(b_in, df_to_scaled(b_in), outScaled);\n"
         << "  let s = two_sum(a.x, b.x);\n"
+        << "  if (outScaled && (bitcast<u32>(s.x) & 0x7fffffffu) < 0x7f800000u && abs(s.x) < 0x1p56f && abs(a.y) < 0x1p56f && abs(b.y) < 0x1p56f) {\n"
+        << "    let u_lo = two_sum(a.y * 0x1p34f, b.y * 0x1p34f);\n"
+        << "    let u_small = two_sum(a.z, b.z);\n"
+        << "    let r1 = two_sum(s.x * 0x1p34f, s.y * 0x1p34f + u_lo.x);\n"
+        << "    let r2 = two_sum(r1.x, r1.y + u_lo.y);\n"
+        << "    let r3 = two_sum(r2.x, r2.y + u_small.x);\n"
+        << "    let t = two_sum(r3.x, r3.y + u_small.y);\n"
+        << "    return df_normalize(vec4<f32>(t.x, t.y, 0.0, 0.0));\n"
+        << "  }\n"
         << "  let lo_sum = two_sum(a.y, b.y);\n"
         << "  let r = two_sum(s.x, s.y + lo_sum.x);\n"
         << "  let t = two_sum(r.x, r.y + lo_sum.y);\n"
