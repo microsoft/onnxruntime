@@ -7275,5 +7275,139 @@ TEST(ReductionOpTest, ReduceProd_EmptySet_DefaultAxes_KeepDims) {
             kTensorrtExecutionProvider, kWebGpuExecutionProvider});
 }
 
+TEST(ReductionOpTest, ReduceShared_TwoStage_LargePrimeSize) {
+  // Prime reduction size > 2048 exercises 2-stage parallel reduction with balanced remainder partitioning.
+  constexpr int64_t kRows = 2;
+  constexpr int64_t kCols = 10007;
+  std::vector<float> data(static_cast<size_t>(kRows * kCols));
+  std::vector<float> expected_sum(kRows, 0.0f);
+  std::vector<float> expected_mean(kRows, 0.0f);
+  std::vector<float> expected_max(kRows, -1e30f);
+  std::vector<float> expected_min(kRows, 1e30f);
+  std::vector<float> expected_sum_sq(kRows, 0.0f);
+  std::vector<float> expected_l1(kRows, 0.0f);
+  std::vector<float> expected_l2(kRows, 0.0f);
+  std::vector<float> expected_log_sum(kRows, 0.0f);
+
+  for (int64_t r = 0; r < kRows; ++r) {
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    double l1 = 0.0;
+    float mx = -1e30f;
+    float mn = 1e30f;
+    for (int64_t c = 0; c < kCols; ++c) {
+      const float v = std::sin(static_cast<float>((r + 1) * 0.7 + c * 0.013)) * 1.5f + 2.0f;
+      data[static_cast<size_t>(r * kCols + c)] = v;
+      sum += static_cast<double>(v);
+      sum_sq += static_cast<double>(v) * static_cast<double>(v);
+      l1 += std::abs(static_cast<double>(v));
+      mx = std::max(mx, v);
+      mn = std::min(mn, v);
+    }
+    expected_sum[static_cast<size_t>(r)] = static_cast<float>(sum);
+    expected_mean[static_cast<size_t>(r)] = static_cast<float>(sum / static_cast<double>(kCols));
+    expected_max[static_cast<size_t>(r)] = mx;
+    expected_min[static_cast<size_t>(r)] = mn;
+    expected_sum_sq[static_cast<size_t>(r)] = static_cast<float>(sum_sq);
+    expected_l1[static_cast<size_t>(r)] = static_cast<float>(l1);
+    expected_l2[static_cast<size_t>(r)] = static_cast<float>(std::sqrt(sum_sq));
+    expected_log_sum[static_cast<size_t>(r)] = static_cast<float>(std::log(sum));
+  }
+
+  auto run_op = [&](const char* op_name, int opset, const std::vector<float>& expected) {
+    OpTester test(op_name, opset);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {kRows, kCols}, data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {kRows, 1}, expected);
+    test.SetOutputAbsErr("reduced", 1e-3f);
+    test.SetOutputRelErr("reduced", 1e-4f);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  };
+
+  run_op("ReduceSum", 13, expected_sum);
+  run_op("ReduceMean", 18, expected_mean);
+  run_op("ReduceMax", 18, expected_max);
+  run_op("ReduceMin", 18, expected_min);
+  run_op("ReduceSumSquare", 18, expected_sum_sq);
+  run_op("ReduceL1", 18, expected_l1);
+  run_op("ReduceL2", 18, expected_l2);
+  run_op("ReduceLogSum", 18, expected_log_sum);
+}
+
+TEST(ReductionOpTest, ReduceShared_TwoStage_Float16_NoIntermediateOverflow) {
+  // 16384 elements of 10.0f: sum = 163840 (> f16 max 65504), mean = 10.0 (fits in f16).
+  // Verifies Stage 1 -> Stage 2 partial buffer stays in f32 for f16 inputs.
+  constexpr int64_t kCount = 16384;
+  std::vector<MLFloat16> data(kCount, MLFloat16(10.0f));
+  OpTester test("ReduceMean", 18);
+  test.AddAttribute("keepdims", static_cast<int64_t>(1));
+  test.AddInput<MLFloat16>("data", {1, kCount}, data);
+  test.AddInput<int64_t>("axes", {2}, {0, 1}, true);
+  test.AddOutput<MLFloat16>("reduced", {1, 1}, {MLFloat16(10.0f)});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+}
+
+#if defined(USE_WEBGPU)
+TEST(ReductionOpTest, ReduceSharedWebGpu_SegmentedAndSpareWorkgroups) {
+  // 2-stage path over segmented storage buffers (40028 B / 8192 B = 5 segments) with 2D dispatch reshaping.
+  {
+    WebGpuExecutionProviderTestOptions options{};
+    options.max_storage_buffer_binding_size = 8192;
+    options.max_compute_workgroups_per_dimension = 16;
+    auto provider = WebGpuExecutionProviderWithTestOptions(options);
+    if (!provider) {
+      GTEST_SKIP() << "Artificial device limits require the native test factory.";
+    }
+    constexpr int64_t kCols = 10007;
+    std::vector<float> data(kCols);
+    double sum = 0.0;
+    for (int64_t c = 0; c < kCols; ++c) {
+      data[static_cast<size_t>(c)] = std::sin(static_cast<float>(c * 0.017)) * 2.0f + 1.0f;
+      sum += static_cast<double>(data[static_cast<size_t>(c)]);
+    }
+    OpTester test("ReduceMean", 18);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {1, kCols}, data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {1, 1}, {static_cast<float>(sum / static_cast<double>(kCols))});
+    test.SetOutputAbsErr("reduced", 1e-4f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+
+  // 1-stage path with 85 rows reshaped to 10x10 (15 spare workgroups) over segmented buffers
+  // (21760 B / 8192 B = 3 segments; 4 buffers <= WebGPU min 8).
+  {
+    WebGpuExecutionProviderTestOptions options{};
+    options.max_storage_buffer_binding_size = 8192;
+    options.max_compute_workgroups_per_dimension = 16;
+    auto provider = WebGpuExecutionProviderWithTestOptions(options);
+    if (!provider) {
+      GTEST_SKIP() << "Artificial device limits require the native test factory.";
+    }
+    constexpr int64_t kRows = 85;
+    constexpr int64_t kCols = 64;
+    std::vector<float> data(static_cast<size_t>(kRows * kCols));
+    std::vector<float> expected(kRows);
+    for (int64_t r = 0; r < kRows; ++r) {
+      double sum = 0.0;
+      for (int64_t c = 0; c < kCols; ++c) {
+        const float v = static_cast<float>((r * 7 + c * 3) % 19) * 0.25f - 2.0f;
+        data[static_cast<size_t>(r * kCols + c)] = v;
+        sum += static_cast<double>(v);
+      }
+      expected[static_cast<size_t>(r)] = static_cast<float>(sum / static_cast<double>(kCols));
+    }
+    OpTester test("ReduceMean", 18);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {kRows, kCols}, data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {kRows, 1}, expected);
+    test.SetOutputAbsErr("reduced", 1e-4f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+}
+#endif
+
 }  // namespace test
 }  // namespace onnxruntime

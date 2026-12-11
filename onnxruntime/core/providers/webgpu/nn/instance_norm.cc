@@ -13,45 +13,129 @@ namespace onnxruntime {
 namespace webgpu {
 
 Status ComputeChannelScaleShiftProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& input = shader.AddInput("x", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias);
-  const auto& scale = shader.AddInput("scale", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias);
-  const auto& bias = shader.AddInput("bias", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias);
-  const ShaderVariableHelper& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const auto& input = shader.AddInput("x", ShaderUsage::None);
+  const auto& scale = shader.AddInput("scale", ShaderUsage::None);
+  const auto& bias = shader.AddInput("bias", ShaderUsage::None);
+  const ShaderVariableHelper& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
 
   shader.AdditionalImplementation() << "alias f32_val_t = " << (components_ == 4 ? "vec4<f32>" : (components_ == 2 ? "vec2<f32>" : "f32")) << ";\n"
                                     << "var<workgroup> workgroup_shared_sum : array<f32_val_t, " << workgroup_size_ << ">;\n"
                                     << "var<workgroup> workgroup_shared_squared_sum : array<f32_val_t, " << workgroup_size_ << ">;\n"
-                                    << "const workgroup_size = " << workgroup_size_ << ";\n";
+                                    << "const workgroup_size = " << workgroup_size_ << "u;\n";
 
-  shader.MainFunctionBody() << "  let batch = workgroup_idx / uniforms.x_shape[1];\n"
-                            << "  let channel = workgroup_idx % uniforms.x_shape[1];\n"
-                            << "  let height = uniforms.x_shape[2];\n"
-                            << "   // initialize workgroup memory\n"
+  shader.MainFunctionBody() << "  if (workgroup_idx >= uniforms.total_workgroups) {\n"
+                            << "    return;\n"
+                            << "  }\n"
+                            << "  let channel = workgroup_idx % uniforms.channels;\n"
+                            << "  let height = uniforms.spatial_vec;\n"
+                            << "  let row_offset = workgroup_idx * height;\n"
                             << "  var sum = f32_val_t(0);\n"
                             << "  var squared_sum = f32_val_t(0);\n"
                             << "  for (var h = local_idx; h < height; h += workgroup_size) {\n"
-                            << "    let indices = x_indices_t(batch, channel, h);\n"
-                            << "    let value = f32_val_t(" << input.GetByIndices("indices") << ");\n"
+                            << "    let value = f32_val_t(" << input.GetByOffset("row_offset + h") << ");\n"
                             << "    sum += value;\n"
                             << "    squared_sum += value * value;\n"
                             << "  }\n"
                             << "  workgroup_shared_sum[local_idx] = sum;\n"
                             << "  workgroup_shared_squared_sum[local_idx] = squared_sum;\n"
                             << "  workgroupBarrier();\n"
-                            << "  for (var currSize = workgroup_size >> 1; currSize > 0; currSize = currSize >> 1) {\n"
-                            << "    if (local_idx < u32(currSize)) {\n"
-                            << "      workgroup_shared_sum[local_idx] = workgroup_shared_sum[local_idx] + workgroup_shared_sum[local_idx + u32(currSize)];\n"
-                            << "      workgroup_shared_squared_sum[local_idx] = workgroup_shared_squared_sum[local_idx] + workgroup_shared_squared_sum[local_idx + u32(currSize)];\n"
+                            << "  for (var currSize = workgroup_size >> 1u; currSize > 0u; currSize = currSize >> 1u) {\n"
+                            << "    if (local_idx < currSize) {\n"
+                            << "      workgroup_shared_sum[local_idx] = workgroup_shared_sum[local_idx] + workgroup_shared_sum[local_idx + currSize];\n"
+                            << "      workgroup_shared_squared_sum[local_idx] = workgroup_shared_squared_sum[local_idx] + workgroup_shared_squared_sum[local_idx + currSize];\n"
                             << "    }\n"
                             << "    workgroupBarrier();\n"
                             << "  }\n"
-                            << "  if (local_idx == 0) {\n"
-                            << "    let sum_final = " << SumVector("workgroup_shared_sum[0]", components_) << " / f32(height * " << components_ << ");\n"
-                            << "    let squared_sum_final = " << SumVector("workgroup_shared_squared_sum[0]", components_) << " / f32(height * " << components_ << ");\n"
-                            << "    let inv_std_dev = inverseSqrt(squared_sum_final - sum_final * sum_final + f32(" << std::to_string(epsilon_) << "));\n"
+                            << "  if (local_idx == 0u) {\n"
+                            << "    let sum_final = " << SumVector("workgroup_shared_sum[0]", components_) << " / f32(height * " << components_ << "u);\n"
+                            << "    let squared_sum_final = " << SumVector("workgroup_shared_squared_sum[0]", components_) << " / f32(height * " << components_ << "u);\n"
+                            << "    let inv_std_dev = inverseSqrt(max(squared_sum_final - sum_final * sum_final, 0.0) + uniforms.epsilon);\n"
                             << "    let channel_scale = inv_std_dev * f32(" << scale.GetByOffset("channel") << ");\n"
                             << "    let channel_shift = f32(" << bias.GetByOffset("channel") << ") - sum_final * channel_scale;\n"
                             << "    " << output.SetByOffset("workgroup_idx", "output_value_t(output_element_t(channel_scale), output_element_t(channel_shift))") << ";\n"
+                            << "  }\n";
+  return Status::OK();
+}
+
+Status ComputeChannelPartialSumProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& input = shader.AddInput("x", ShaderUsage::UseUniform);
+  const auto& partial = shader.AddOutput("partial", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+
+  shader.AdditionalImplementation() << "alias f32_val_t = " << (components_ == 4 ? "vec4<f32>" : (components_ == 2 ? "vec2<f32>" : "f32")) << ";\n"
+                                    << "var<workgroup> workgroup_shared_sum : array<f32_val_t, " << workgroup_size_ << ">;\n"
+                                    << "var<workgroup> workgroup_shared_squared_sum : array<f32_val_t, " << workgroup_size_ << ">;\n"
+                                    << "const workgroup_size = " << workgroup_size_ << "u;\n";
+
+  shader.MainFunctionBody() << "  if (workgroup_idx >= uniforms.total_workgroups) {\n"
+                            << "    return;\n"
+                            << "  }\n"
+                            << "  let unit_idx = workgroup_idx / uniforms.parts_per_unit;\n"
+                            << "  let part_idx = workgroup_idx % uniforms.parts_per_unit;\n"
+                            << "  let base_chunk = uniforms.spatial_vec / uniforms.parts_per_unit;\n"
+                            << "  let remainder = uniforms.spatial_vec % uniforms.parts_per_unit;\n"
+                            << "  let start = part_idx * base_chunk + min(part_idx, remainder);\n"
+                            << "  let chunk_len = base_chunk + select(0u, 1u, part_idx < remainder);\n"
+                            << "  let row_offset = unit_idx * uniforms.spatial_vec + start;\n"
+                            << "  var sum = f32_val_t(0);\n"
+                            << "  var squared_sum = f32_val_t(0);\n"
+                            << "  for (var h = local_idx; h < chunk_len; h += workgroup_size) {\n"
+                            << "    let value = f32_val_t(" << input.GetByOffset("row_offset + h") << ");\n"
+                            << "    sum += value;\n"
+                            << "    squared_sum += value * value;\n"
+                            << "  }\n"
+                            << "  workgroup_shared_sum[local_idx] = sum;\n"
+                            << "  workgroup_shared_squared_sum[local_idx] = squared_sum;\n"
+                            << "  workgroupBarrier();\n"
+                            << "  for (var currSize = workgroup_size >> 1u; currSize > 0u; currSize = currSize >> 1u) {\n"
+                            << "    if (local_idx < currSize) {\n"
+                            << "      workgroup_shared_sum[local_idx] = workgroup_shared_sum[local_idx] + workgroup_shared_sum[local_idx + currSize];\n"
+                            << "      workgroup_shared_squared_sum[local_idx] = workgroup_shared_squared_sum[local_idx] + workgroup_shared_squared_sum[local_idx + currSize];\n"
+                            << "    }\n"
+                            << "    workgroupBarrier();\n"
+                            << "  }\n"
+                            << "  if (local_idx == 0u) {\n"
+                            << "    let sum_part = " << SumVector("workgroup_shared_sum[0]", components_) << ";\n"
+                            << "    let squared_sum_part = " << SumVector("workgroup_shared_squared_sum[0]", components_) << ";\n"
+                            << "    " << partial.SetByOffset("workgroup_idx", "partial_value_t(sum_part, squared_sum_part)") << ";\n"
+                            << "  }\n";
+  return Status::OK();
+}
+
+Status ComputeChannelScaleShiftFromPartialProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& partial = shader.AddInput("partial", ShaderUsage::UseUniform);
+  const auto& scale = shader.AddInput("scale", ShaderUsage::UseUniform);
+  const auto& bias = shader.AddInput("bias", ShaderUsage::UseUniform);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+
+  shader.AdditionalImplementation() << "var<workgroup> workgroup_shared : array<vec2<f32>, " << workgroup_size_ << ">;\n"
+                                    << "const workgroup_size = " << workgroup_size_ << "u;\n";
+
+  shader.MainFunctionBody() << "  if (workgroup_idx >= uniforms.total_workgroups) {\n"
+                            << "    return;\n"
+                            << "  }\n"
+                            << "  let unit_idx = workgroup_idx;\n"
+                            << "  let channel = unit_idx % uniforms.channels;\n"
+                            << "  let base = unit_idx * uniforms.parts_per_unit;\n"
+                            << "  var acc = vec2<f32>(0.0, 0.0);\n"
+                            << "  for (var p = local_idx; p < uniforms.parts_per_unit; p += workgroup_size) {\n"
+                            << "    acc += " << partial.GetByOffset("base + p") << ";\n"
+                            << "  }\n"
+                            << "  workgroup_shared[local_idx] = acc;\n"
+                            << "  workgroupBarrier();\n"
+                            << "  for (var currSize = workgroup_size >> 1u; currSize > 0u; currSize = currSize >> 1u) {\n"
+                            << "    if (local_idx < currSize) {\n"
+                            << "      workgroup_shared[local_idx] += workgroup_shared[local_idx + currSize];\n"
+                            << "    }\n"
+                            << "    workgroupBarrier();\n"
+                            << "  }\n"
+                            << "  if (local_idx == 0u) {\n"
+                            << "    let total = workgroup_shared[0];\n"
+                            << "    let sum_final = total.x / f32(uniforms.spatial_size);\n"
+                            << "    let squared_sum_final = total.y / f32(uniforms.spatial_size);\n"
+                            << "    let inv_std_dev = inverseSqrt(max(squared_sum_final - sum_final * sum_final, 0.0) + uniforms.epsilon);\n"
+                            << "    let channel_scale = inv_std_dev * f32(" << scale.GetByOffset("channel") << ");\n"
+                            << "    let channel_shift = f32(" << bias.GetByOffset("channel") << ") - sum_final * channel_scale;\n"
+                            << "    " << output.SetByOffset("unit_idx", "output_value_t(output_element_t(channel_scale), output_element_t(channel_shift))") << ";\n"
                             << "  }\n";
   return Status::OK();
 }
@@ -63,9 +147,9 @@ Status ComputeChannelScaleAndShift(ComputeContext& context, const Tensor* input,
   const auto channels = input_shape[1];
   const auto spatial_size = input->Shape().SizeFromDimension(2);
   const auto components = GetMaxComponents(spatial_size);
-  auto units_of_work = batch_size * channels;
-  auto workgroup_size = units_of_work == 1 ? static_cast<int>(WORKGROUP_SIZE) : static_cast<int>(256);
-  TensorShapeVector reduce_input_shape_vector = {batch_size, channels, spatial_size / components};
+  const auto spatial_vec = spatial_size / components;
+  const auto units_of_work = batch_size * channels;
+  TensorShapeVector reduce_input_shape_vector = {batch_size, channels, spatial_vec};
   TensorShapeVector output_shape_vector = {batch_size, channels, 2};
   TensorShapeVector reduced_output_shape_vector = {batch_size, channels, 1};
   TensorShape reduced_input_shape(reduce_input_shape_vector);
@@ -74,15 +158,70 @@ Status ComputeChannelScaleAndShift(ComputeContext& context, const Tensor* input,
   // The per-channel scale and shift are kept in f32: with small variance (e.g. float16 subnormal
   // inputs and epsilon = 0) the scale can exceed the float16 range.
   *output = context.CreateGPUTensor(DataTypeImpl::GetType<float>(), output_shape);
-  ComputeChannelScaleShiftProgram program = ComputeChannelScaleShiftProgram(components, epsilon, workgroup_size);
-  // Match the epsilon literal embedded in GenerateShaderCode.
-  program.CacheHint(components, units_of_work, std::to_string(epsilon))
+
+  // Split large spatial reductions across multiple workgroups when batch * channels alone cannot
+  // saturate the GPU (e.g. single-channel audio/waveform or GroupNorm-style flattened tensors).
+  constexpr int64_t kTargetWorkgroups = 256;
+  constexpr int64_t kMinElemsPerPart = 1024;
+  constexpr int64_t kMaxPartsPerUnit = 256;
+  int64_t parts_per_unit = 1;
+  if (units_of_work > 0 && units_of_work < kTargetWorkgroups && spatial_vec >= 2 * kMinElemsPerPart) {
+    const int64_t desired_parts = (kTargetWorkgroups + units_of_work - 1) / units_of_work;
+    const int64_t max_parts_by_work = spatial_vec / kMinElemsPerPart;
+    parts_per_unit = std::min({desired_parts, max_parts_by_work, kMaxPartsPerUnit});
+  }
+
+  if (parts_per_unit > 1) {
+    constexpr int kStage1WorkgroupSize = 256;
+    const int stage2_workgroup_size = parts_per_unit <= 64 ? static_cast<int>(WORKGROUP_SIZE) : 256;
+
+    TensorShape partial_shape({units_of_work, parts_per_unit, 2});
+    TensorShape reduced_partial_shape({units_of_work, parts_per_unit, 1});
+    Tensor partial = context.CreateGPUTensor(DataTypeImpl::GetType<float>(), partial_shape);
+
+    const uint32_t stage1_workgroups = static_cast<uint32_t>(units_of_work * parts_per_unit);
+    ComputeChannelPartialSumProgram stage1(components, kStage1WorkgroupSize);
+    stage1.CacheHint(components, kStage1WorkgroupSize)
+        .AddInput({input, ProgramTensorMetadataDependency::TypeAndRank, reduced_input_shape, components})
+        .AddOutput({&partial, ProgramTensorMetadataDependency::TypeAndRank, reduced_partial_shape, 2})
+        .SetDispatchGroupSize(stage1_workgroups)
+        .SetWorkgroupSize(kStage1WorkgroupSize)
+        .AddUniformVariables({{static_cast<uint32_t>(spatial_vec)},
+                              {static_cast<uint32_t>(parts_per_unit)},
+                              {stage1_workgroups}});
+    ORT_RETURN_IF_ERROR(context.RunProgram(stage1));
+
+    const uint32_t stage2_workgroups = static_cast<uint32_t>(units_of_work);
+    ComputeChannelScaleShiftFromPartialProgram stage2(stage2_workgroup_size);
+    stage2.CacheHint(stage2_workgroup_size)
+        .AddInputs({{&partial, ProgramTensorMetadataDependency::TypeAndRank, reduced_partial_shape, 2},
+                    {scale, ProgramTensorMetadataDependency::TypeAndRank},
+                    {bias, ProgramTensorMetadataDependency::TypeAndRank}})
+        .AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, 2})
+        .SetDispatchGroupSize(stage2_workgroups)
+        .SetWorkgroupSize(stage2_workgroup_size)
+        .AddUniformVariables({{static_cast<uint32_t>(channels)},
+                              {static_cast<uint32_t>(parts_per_unit)},
+                              {static_cast<uint32_t>(spatial_size)},
+                              {stage2_workgroups},
+                              {epsilon}});
+    return context.RunProgram(stage2);
+  }
+
+  const int workgroup_size = spatial_vec >= 128 ? 256 : static_cast<int>(WORKGROUP_SIZE);
+  const uint32_t total_workgroups = static_cast<uint32_t>(units_of_work);
+  ComputeChannelScaleShiftProgram program = ComputeChannelScaleShiftProgram(components, workgroup_size);
+  program.CacheHint(components, workgroup_size)
       .AddInputs({{input, ProgramTensorMetadataDependency::TypeAndRank, reduced_input_shape, components},
                   {scale, ProgramTensorMetadataDependency::TypeAndRank},
                   {bias, ProgramTensorMetadataDependency::TypeAndRank}})
       .AddOutputs({{output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, 2}})
-      .SetDispatchGroupSize(static_cast<uint32_t>(units_of_work))
-      .SetWorkgroupSize(workgroup_size);
+      .SetDispatchGroupSize(total_workgroups)
+      .SetWorkgroupSize(workgroup_size)
+      .AddUniformVariables({{static_cast<uint32_t>(channels)},
+                            {static_cast<uint32_t>(spatial_vec)},
+                            {total_workgroups},
+                            {epsilon}});
   return context.RunProgram(program);
 }
 
@@ -139,6 +278,10 @@ Status InstanceNorm<true>::ComputeInternal(ComputeContext& context) const {
   const auto* bias = context.Input<Tensor>(2);
   ORT_RETURN_IF_ERROR(InstanceNormHelper::ValidateInputs(input, scale, bias, true));
   TensorShape input_shape = input->Shape();
+  if (input_shape.Size() == 0) {
+    ORT_IGNORE_RETURN_VALUE(context.Output(0, input_shape));
+    return Status::OK();
+  }
   TensorShapeVector input_shape_vector = input->Shape().AsShapeVector();
   const auto rank = input_shape_vector.size();
   const auto batch_size = input_shape_vector[0];
@@ -193,6 +336,10 @@ Status InstanceNorm<false>::ComputeInternal(ComputeContext& context) const {
   const auto* bias = context.Input<Tensor>(2);
   ORT_RETURN_IF_ERROR(InstanceNormHelper::ValidateInputs(input, scale, bias, false));
   TensorShape input_shape = input->Shape();
+  if (input_shape.Size() == 0) {
+    ORT_IGNORE_RETURN_VALUE(context.Output(0, input_shape));
+    return Status::OK();
+  }
   TensorShapeVector input_shape_vector = input->Shape().AsShapeVector();
   const auto batch_size = input_shape_vector[0];
   const auto channels = input_shape_vector[1];

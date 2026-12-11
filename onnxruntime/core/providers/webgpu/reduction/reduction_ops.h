@@ -59,19 +59,30 @@ class ReduceNaiveProgram final : public Program<ReduceNaiveProgram> {
   const ReduceOpType reduce_op_type_;
 };
 
+enum class ReduceSharedStage {
+  Single = 0,
+  Partial = 1,
+  Final = 2,
+};
+
 class ReduceSharedProgram final : public Program<ReduceSharedProgram> {
  public:
-  ReduceSharedProgram(std::string name, ReduceOpType reduce_op_type, uint32_t worgroup_size) : Program(name), reduce_op_type_(reduce_op_type), workgroup_size_(worgroup_size) {
+  ReduceSharedProgram(std::string name, ReduceOpType reduce_op_type, uint32_t workgroup_size,
+                      ReduceSharedStage stage = ReduceSharedStage::Single)
+      : Program(name), reduce_op_type_(reduce_op_type), workgroup_size_(workgroup_size), stage_(stage) {
     if (reduce_op_type_ == ReduceOpType::ArgMax || reduce_op_type_ == ReduceOpType::ArgMin || reduce_op_type_ == ReduceOpType::ArgMax_select_last_index || reduce_op_type_ == ReduceOpType::ArgMin_select_last_index) {
       ORT_THROW("ReduceSharedProgram: ArgMax/ArgMin is not supported in WebGPU yet.");
     }
   }
   Status GenerateShaderCode(ShaderHelper& wgpuShaderModuleAddRef) const override;
-  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"reduceSize", ProgramUniformVariableDataType::Uint32});
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"reduceSize", ProgramUniformVariableDataType::Uint32},
+                                          {"partsPerUnit", ProgramUniformVariableDataType::Uint32},
+                                          {"totalWorkgroups", ProgramUniformVariableDataType::Uint32});
 
  private:
   const ReduceOpType reduce_op_type_;
   uint32_t workgroup_size_;
+  ReduceSharedStage stage_;
 };
 
 template <bool allow_multi_axes = true>
