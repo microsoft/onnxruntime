@@ -10254,6 +10254,192 @@ TEST_F(GraphTransformationTests, MultiHeadAttentionFusionWebGpuKvCacheQuantizati
   ASSERT_NO_FATAL_FAILURE(RunVitAttentionOnWebGpu(config, "", 1, *logger_));
   ASSERT_NO_FATAL_FAILURE(RunVitAttentionOnWebGpu(config, webgpu::options::kKvCacheQuantizationBits_OFF, 1, *logger_));
 }
+
+// 4D BNSH SDPA (e.g., post-RoPE BS-RoFormer): Q/K/V are [B, N, S, H], K is transposed via (0,1,3,2),
+// Q is pre-scaled before MatMul, and the 4D BNSH output is consumed directly by an elementwise op (gating Mul).
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DBnshSdpaWebGpuNumerics) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+
+  const int64_t batch = 2;
+  const int64_t num_heads = 8;
+  const int64_t seq_len = 97;
+  const int64_t head_size = 64;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
+
+  const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}, {kMSDomain, 1}};
+  Model model("BnshSdpaAttention", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+  auto* q = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, -1.0f, 1.0f);
+  auto* k = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, -1.0f, 1.0f);
+  auto* v = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, -1.0f, 1.0f);
+  auto* gate = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, 0.0f, 1.0f);
+  auto* scale_init = builder.MakeScalarInitializer<float>(scale);
+
+  auto* q_scaled = builder.MakeIntermediate();
+  auto* k_t = builder.MakeIntermediate();
+  auto* qk = builder.MakeIntermediate();
+  auto* probs = builder.MakeIntermediate();
+  auto* ctx = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  builder.AddNode("Mul", {q, scale_init}, {q_scaled});
+  builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+  builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+  builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+  builder.AddNode("MatMul", {probs, v}, {ctx});
+  builder.AddNode("Mul", {ctx, gate}, {output});
+
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+
+  auto run = [&](bool fuse, std::vector<OrtValue>& fetches) {
+    InferenceSessionWrapper session{SessionOptions{}, GetEnvironment()};
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+    std::istringstream model_istream(model_data);
+    ASSERT_STATUS_OK(session.Load(model_istream));
+    if (!fuse) {
+      ASSERT_STATUS_OK(session.FilterEnabledOptimizers({"MultiHeadAttentionFusion"}));
+    }
+    ASSERT_STATUS_OK(session.Initialize());
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MultiHeadAttention"], fuse ? 1 : 0);
+    if (fuse) {
+      EXPECT_EQ(op_to_count["Softmax"], 0);
+    }
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+  };
+
+  std::vector<OrtValue> unfused, fused;
+  ASSERT_NO_FATAL_FAILURE(run(false, unfused));
+  ASSERT_NO_FATAL_FAILURE(run(true, fused));
+  ASSERT_EQ(fused.size(), 1u);
+  auto [result, message] = CompareOrtValue(fused[0], unfused[0], 1e-4, 1e-4, false);
+  EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;
+}
+
+// B=1 SBNH cross-attention with split Q/K pre-MatMul scaling (e.g., PyTorch nn.MultiheadAttention / HTDemucs6):
+// Q is [Sq, 1, N, H] -> Transpose(1,2,0,3) -> Mul(s), K is [Skv, 1, N, H] -> Transpose(1,2,3,0) -> Mul(s),
+// V is [Skv, 1, N, H] -> Transpose(1,2,0,3), output -> Transpose(2,0,1,3) -> Reshape([Sq, 1, N*H]).
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionBatch1SbnhSplitScaleWebGpuNumerics) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+
+  const int64_t num_heads = 8;
+  const int64_t q_seq = 97;
+  const int64_t kv_seq = 113;
+  const int64_t head_size = 48;
+  const float half_scale = std::pow(static_cast<float>(head_size), -0.25f);
+
+  const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}, {kMSDomain, 1}};
+  Model model("SbnhSdpaAttention", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+  auto* q_sbnh = builder.MakeInput<float>({q_seq, 1, num_heads, head_size}, -1.0f, 1.0f);
+  auto* k_sbnh = builder.MakeInput<float>({kv_seq, 1, num_heads, head_size}, -1.0f, 1.0f);
+  auto* v_sbnh = builder.MakeInput<float>({kv_seq, 1, num_heads, head_size}, -1.0f, 1.0f);
+  auto* q_scale_init = builder.MakeScalarInitializer<float>(half_scale);
+  auto* k_scale_init = builder.MakeScalarInitializer<float>(half_scale);
+  auto* out_shape_init = builder.Make1DInitializer<int64_t>({q_seq, 1, num_heads * head_size});
+
+  auto* q_bnsh = builder.MakeIntermediate();
+  auto* q_scaled = builder.MakeIntermediate();
+  auto* k_bnhs = builder.MakeIntermediate();
+  auto* k_scaled = builder.MakeIntermediate();
+  auto* v_bnsh = builder.MakeIntermediate();
+  auto* qk = builder.MakeIntermediate();
+  auto* probs = builder.MakeIntermediate();
+  auto* ctx = builder.MakeIntermediate();
+  auto* ctx_sbnh = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  builder.AddNode("Transpose", {q_sbnh}, {q_bnsh}).AddAttribute("perm", std::vector<int64_t>{1, 2, 0, 3});
+  builder.AddNode("Mul", {q_bnsh, q_scale_init}, {q_scaled});
+  builder.AddNode("Transpose", {k_sbnh}, {k_bnhs}).AddAttribute("perm", std::vector<int64_t>{1, 2, 3, 0});
+  builder.AddNode("Mul", {k_bnhs, k_scale_init}, {k_scaled});
+  builder.AddNode("Transpose", {v_sbnh}, {v_bnsh}).AddAttribute("perm", std::vector<int64_t>{1, 2, 0, 3});
+  builder.AddNode("MatMul", {q_scaled, k_scaled}, {qk});
+  builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+  builder.AddNode("MatMul", {probs, v_bnsh}, {ctx});
+  builder.AddNode("Transpose", {ctx}, {ctx_sbnh}).AddAttribute("perm", std::vector<int64_t>{2, 0, 1, 3});
+  builder.AddNode("Reshape", {ctx_sbnh, out_shape_init}, {output});
+
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+
+  auto run = [&](bool fuse, std::vector<OrtValue>& fetches) {
+    InferenceSessionWrapper session{SessionOptions{}, GetEnvironment()};
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+    std::istringstream model_istream(model_data);
+    ASSERT_STATUS_OK(session.Load(model_istream));
+    if (!fuse) {
+      ASSERT_STATUS_OK(session.FilterEnabledOptimizers({"MultiHeadAttentionFusion"}));
+    }
+    ASSERT_STATUS_OK(session.Initialize());
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MultiHeadAttention"], fuse ? 1 : 0);
+    if (fuse) {
+      EXPECT_EQ(op_to_count["Softmax"], 0);
+      EXPECT_EQ(op_to_count["Transpose"], 0);
+      EXPECT_EQ(op_to_count["Mul"], 0);
+    }
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+  };
+
+  std::vector<OrtValue> unfused, fused;
+  ASSERT_NO_FATAL_FAILURE(run(false, unfused));
+  ASSERT_NO_FATAL_FAILURE(run(true, fused));
+  ASSERT_EQ(fused.size(), 1u);
+  auto [result, message] = CompareOrtValue(fused[0], unfused[0], 1e-4, 1e-4, false);
+  EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaGuardsNotFused) {
+  auto run_bnsh_case = [&](int64_t q_batch, int64_t kv_batch, int64_t q_heads, int64_t kv_heads, int64_t q_seq,
+                           int64_t kv_seq, int64_t head_size, float scale_val) {
+    auto build = [&](ModelTestBuilder& builder) {
+      auto* q = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{q_batch, q_heads, q_seq, head_size}});
+      auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{kv_batch, kv_heads, kv_seq, head_size}});
+      auto* v = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{kv_batch, kv_heads, kv_seq, head_size}});
+      auto* scale_init = builder.MakeScalarInitializer<float>(scale_val);
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Mul", {q, scale_init}, {q_scaled});
+      builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v}, {output});
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, CheckVitAttentionUnfused));
+  };
+
+  // Mismatched batch dims (broadcast).
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(2, 1, 8, 8, 64, 64, 64, 0.125f));
+  // Mismatched head counts (MQA broadcast).
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 1, 64, 64, 64, 0.125f));
+  // Scale magnitude > 1.0 (not peeled, and final scale > 1.0 if post-scaled; here pre-scale > 1.0 stays unpeeled so
+  // check via post-scale or leave pre-scale unpeeled — verify batch==0 and kv_seq==0 guards).
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(0, 0, 8, 8, 64, 64, 64, 0.125f));
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 64, 0, 64, 0.125f));
+  // Short query (< 32).
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 16, 64, 64, 0.125f));
+  // Head size not multiple of 8.
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 64, 64, 12, 0.125f));
+}
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 // Current-opset regression tests for fusion optimizers.
