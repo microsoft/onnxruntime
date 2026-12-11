@@ -21,6 +21,7 @@
 #include "core/framework/cuda_gqa_workspace_config.h"
 #include "contrib_ops/cuda/bert/group_query_attention_workspace_estimate.h"
 #endif
+#include "contrib_ops/cuda/bert/group_query_attention_split_decode.h"
 #include "contrib_ops/cpu/bert/group_query_attention_helper.h"
 #include "contrib_ops/cuda/bert/cudnn_fmha/cudnn_flash_attention.h"
 #include "contrib_ops/cuda/bert/cutlass_fmha/memory_efficient_attention.h"
@@ -186,6 +187,9 @@ GroupQueryAttention<T, U>::GroupQueryAttention(const OpKernelInfo& info)
   constexpr bool kIsFp16OrBf16 = std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>;
   // XQA defaults on for fp16/bf16; ORT_ENABLE_XQA=0 disables it explicitly.
   enable_xqa_ = kIsFp16OrBf16 && (ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_XQA", 1) != 0);
+  // ORT_GQA_SPLIT_DECODE=1 opts in to the single-token split decode kernel (off by default).
+  enable_split_decode_ = std::is_same_v<T, MLFloat16> && std::is_same_v<U, MLFloat16> &&
+                         (ParseEnvironmentVariableWithDefault<int>("ORT_GQA_SPLIT_DECODE", 0) != 0);
 
   kernel_options_ = this->GetAttentionKernelOptions();
 
@@ -294,6 +298,7 @@ Status GroupQueryAttention<T, U>::DeclareWorkspaceRequirements(
   config.cache_is_fp8 = std::is_same_v<U, Float8E4M3FN>;
   config.enable_xqa = enable_xqa_;
   config.disable_flash_decode = disable_flash_decode_;
+  config.enable_split_decode = enable_split_decode_;
   config.head_sink_is_prepacked = xqa_head_sink_count_ == num_heads_;
   config.dispatch_policy = dispatch_policy_;
 
@@ -568,6 +573,8 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   IAllocatorUniquePtr<void> softmax_lse_buffer;
   IAllocatorUniquePtr<void> softmax_lse_accum_buffer;
   IAllocatorUniquePtr<void> out_accum_buffer;
+  IAllocatorUniquePtr<void> split_decode_partials_buffer;
+  IAllocatorUniquePtr<void> split_decode_counters_buffer;
 
   data.position_ids = (position_ids != nullptr) ? position_ids->Data<int64_t>() : nullptr;
 
@@ -786,12 +793,42 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   xqa_inputs.k_quant_type = k_quant_type_;
   xqa_inputs.v_quant_type = v_quant_type_;
 
+#if USE_FLASH_ATTENTION
+  // Single-token decode shapes the split decode kernel handles (group_query_attention_split_decode.h).
+  // It runs on the Flash path, replacing PrepareQKV and the Flash split-KV kernels.
+  const bool split_decode_shape_ok =
+      enable_split_decode_ && !parameters.is_first_prompt && parameters.sequence_length == 1 &&
+      query_seqlens_data == nullptr &&
+      parameters.past_present_share_buffer && !is_inputs_quantized &&
+      parameters.past_kv_format == AttentionQkvFormat::Q_K_V_BNSH &&
+      parameters.num_heads == kGqaSplitDecodeGroup * parameters.kv_num_heads &&
+      parameters.head_size == kGqaSplitDecodeHeadSize && parameters.softcap == 0.0f &&
+      !parameters.use_smooth_softmax && head_sink == nullptr && parameters.local_window_size <= 0 &&
+      !parameters.is_windowed_kv_cache && parameters.kv_sequence_length == 1 &&
+      // q_out is the qkv scratch, which the Flash path only allocates for these:
+      (parameters.do_rotary || parameters.is_packed_qkv) &&
+      (!parameters.do_rotary ||
+       (!parameters.rotary_interleaved && parameters.rotary_dim == parameters.head_size));
+  // When opted in, these shapes take the split decode kernel in place of XQA, cuDNN SDPA and the Flash
+  // fast-decode kernel, provided Flash can run and the dispatch policy permits it in this phase.
+  const bool prefer_split_decode = split_decode_shape_ok &&
+                                   IsGQABackendPermitted(execution_phase, GQAReachableBackend::Flash) &&
+                                   IsGQAFlashEligibleSeqFree<T>(device_prop,
+                                                                has_attention_bias,
+                                                                disable_flash_attention_,
+                                                                parameters.head_size,
+                                                                parameters.num_heads,
+                                                                parameters.kv_num_heads);
+#else
+  constexpr bool prefer_split_decode = false;
+#endif
+
   // Phase and actual past/present buffer aliasing are per-Run facts, not partition-time inputs.
   // XQA assumes one new token per entry and cannot represent an idle query.
   const bool xqa_phase_ok = query_seqlens_data == nullptr && !parameters.is_first_prompt &&
                             parameters.sequence_length == 1 &&
                             parameters.kv_sequence_length > 0;  // Shared KV (kv_seq=0) has no new K/V to append
-  if (IsGQABackendPermitted(execution_phase, GQAReachableBackend::Xqa) &&
+  if (!prefer_split_decode && IsGQABackendPermitted(execution_phase, GQAReachableBackend::Xqa) &&
       xqa_phase_ok && parameters.past_present_share_buffer &&
       IsGQAXqaEligibleSeqFree<U>(xqa_inputs)) {
     data.use_xqa = true;
@@ -878,7 +915,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   // attention bias cannot be composed with cuDNN's fused bottom-right causal mask.
   // cuDNN only receives valid Q lengths for the first prompt, not for right-padded chunks (query_seqlens).
   // In auto mode, short shared-buffer steps (decode and speculative verify, R <= 16) prefer FlashAttention.
-  bool use_cudnn_sdpa = !data.use_xqa && query_seqlens_data == nullptr &&
+  bool use_cudnn_sdpa = !data.use_xqa && !prefer_split_decode && query_seqlens_data == nullptr &&
                         IsGQABackendPermitted(execution_phase, GQAReachableBackend::Cudnn) &&
                         (enable_cudnn_flash_attention_ ||
                          !parameters.past_present_share_buffer ||
@@ -938,7 +975,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   // Explicit RoPE positions may differ from cache offsets and require position-aware PrepareQKV.
   // Explicit query lengths need PrepareQKV as well, since an idle entry must not append a token.
   data.use_flash_attention_fast_decode =
-      flash_attention_eligible &&
+      flash_attention_eligible && !prefer_split_decode &&
       IsGQABackendPermitted(execution_phase, GQAReachableBackend::FlashFastDecode) &&
       !disable_flash_decode_ && !parameters.is_first_prompt &&
       query_seqlens_data == nullptr &&
@@ -952,7 +989,27 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
        IsGQABackendPermitted(execution_phase, GQAReachableBackend::Flash));
   data.use_flash_attention = use_flash_attention;
 
-  if (use_flash_attention) {
+  // Single-token decode on the regular Flash path (PrepareQKV appends the token, then attention):
+  // run the split decode kernel instead of the flash split-KV + combine kernels.
+  data.use_split_decode = split_decode_shape_ok && use_flash_attention && !data.use_flash_attention_fast_decode;
+  if (data.use_split_decode) {
+    // The launched split count does not depend on the sequence lengths, so it is the same in every graph replay.
+    data.split_decode_max_splits = GqaSplitDecodeMaxSplits(parameters.batch_size, parameters.kv_num_heads,
+                                                           parameters.seqlen_present_kv_cache,
+                                                           GetDeviceProp().multiProcessorCount);
+    const size_t partials_bytes =
+        GqaSplitDecodePartialsBytes(parameters.batch_size, parameters.kv_num_heads, data.split_decode_max_splits);
+    const size_t counters_bytes = GqaSplitDecodeCountersBytes(parameters.batch_size, parameters.kv_num_heads);
+    // Per run, on this run's stream (concurrent runs of the session share this kernel object); the prep
+    // kernel zeroes the counters.
+    split_decode_partials_buffer = GetScratchBuffer<void>(partials_bytes, GetComputeStream(context));
+    split_decode_counters_buffer = GetScratchBuffer<void>(counters_bytes, GetComputeStream(context));
+    data.split_decode_partials = reinterpret_cast<float*>(split_decode_partials_buffer.get());
+    data.split_decode_counters = reinterpret_cast<unsigned int*>(split_decode_counters_buffer.get());
+  }
+
+  // Split decode returns before the regular Flash kernels run, so it needs none of their workspace.
+  if (use_flash_attention && !data.use_split_decode) {
     // Flash-specific buffer sizes (softmax LSE and the optional split accumulators) come from the
     // shared Flash workspace recipe. The recipe reproduces get_num_splits_and_buffer_sizes,
     // including the fast-decode correction that sizes the accumulators with num_heads rather than
@@ -1182,7 +1239,10 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     debug_info.use_flash_attention = data.use_flash_attention;
     debug_info.use_efficient_attention = data.use_memory_efficient_attention;
     debug_info.use_cudnn_flash_attention = data.use_cudnn_sdpa;
-    if (data.use_flash_attention) {
+    if (data.use_split_decode) {
+      debug_info.use_split_decode = true;
+      debug_info.num_splits = data.split_decode_max_splits;
+    } else if (data.use_flash_attention) {
       debug_info.num_splits = parameters.num_splits;
     }
     debug_info.effective_kv_length_bound = effective_workspace_kv_length;

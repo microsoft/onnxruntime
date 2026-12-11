@@ -1602,6 +1602,44 @@ TEST(GroupQueryAttentionWorkspaceBoundsTest,
             memory.committed_backends.Union());
 }
 
+TEST(GroupQueryAttentionWorkspaceBoundsTest, SplitDecodeScratchIsChargedToFlashDecode) {
+  auto bounds = Bounds();
+  bounds.batch_size_bound = 1;
+  bounds.num_heads = 32;
+  bounds.kv_num_heads = 4;
+  bounds.head_size_bound = 128;
+  // One split: the Flash kernels then need only softmax_lse, far less than the split decode scratch.
+  bounds.present_kv_cache_capacity_bound = 128;
+  bounds.prefill_reachable = false;
+  bounds.chunked_prefill_reachable = false;
+  bounds.reachable_backends = GQAReachableBackend::Flash;
+  bounds.covering_backends = {GQAReachableBackend::Flash, GQAReachableBackend::Flash, GQAReachableBackend::Flash};
+
+  const auto flash = GetGQAWorkspaceAggregateForBounds(bounds, KernelDispatchPolicy::Memory);
+  ASSERT_TRUE(flash.status.IsOK()) << flash.status.message;
+  bounds.split_decode_reachable = true;
+  const auto split = GetGQAWorkspaceAggregateForBounds(bounds, KernelDispatchPolicy::Memory);
+  ASSERT_TRUE(split.status.IsOK()) << split.status.message;
+  EXPECT_EQ(split.committed_backends.decode, GQAReachableBackend::Flash);
+
+  // 1 batch x 4 KV heads x 1 split x 8 query heads x (128 + 2) floats, plus one counter per KV head.
+  const size_t partials_bytes = size_t{1} * 4 * 1 * 8 * 130 * sizeof(float);
+  const size_t counters_bytes = size_t{1} * 4 * sizeof(unsigned int);
+  const size_t softmax_lse_bytes = size_t{1} * 32 * sizeof(float);
+  EXPECT_EQ(split.total_workspace_bytes - flash.total_workspace_bytes,
+            partials_bytes + counters_bytes - softmax_lse_bytes);
+
+  // Only the decode phase can run the split decode kernel.
+  bounds.prefill_reachable = true;
+  bounds.decode_reachable = false;
+  const auto prefill_split = GetGQAWorkspaceAggregateForBounds(bounds, KernelDispatchPolicy::Memory);
+  bounds.split_decode_reachable = false;
+  const auto prefill_flash = GetGQAWorkspaceAggregateForBounds(bounds, KernelDispatchPolicy::Memory);
+  ASSERT_TRUE(prefill_split.status.IsOK()) << prefill_split.status.message;
+  ASSERT_TRUE(prefill_flash.status.IsOK()) << prefill_flash.status.message;
+  EXPECT_EQ(prefill_split.total_workspace_bytes, prefill_flash.total_workspace_bytes);
+}
+
 TEST(GroupQueryAttentionWorkspaceBoundsTest, MemoryDecodeDoesNotInheritPrefillSelection) {
   auto bounds = Bounds();
   bounds.batch_size_bound = 1;

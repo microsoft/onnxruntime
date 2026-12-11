@@ -17,6 +17,7 @@
 #include "core/common/float16.h"
 #include "core/platform/env_var_utils.h"
 #include "contrib_ops/cuda/bert/group_query_attention_eligibility.h"
+#include "contrib_ops/cuda/bert/group_query_attention_split_decode.h"
 #include "contrib_ops/cuda/bert/cutlass_fmha/memory_efficient_attention.h"
 #include "contrib_ops/cuda/bert/flash_attention/flash_api.h"
 
@@ -392,6 +393,13 @@ std::optional<GQAWorkspaceBounds> BuildBounds(
       bounds.reachable_backends =
           bounds.reachable_backends | GQAReachableBackend::FlashFastDecode;
     }
+    // A superset of the shape gate in group_query_attention.cc (split_decode_shape_ok).
+    bounds.split_decode_reachable =
+        config.enable_split_decode && !config.is_bf16 && config.qkv_element_size == 2 &&
+        config.cache_element_size == 2 && !k_quantized &&
+        config.num_heads == kGqaSplitDecodeGroup * config.kv_num_heads &&
+        head_bound >= kGqaSplitDecodeHeadSize &&
+        (config.static_head_size == 0 || config.static_head_size == kGqaSplitDecodeHeadSize);
   }
 
   bool mea_reachable = false;
@@ -563,6 +571,8 @@ std::optional<GQAWorkspaceEstimateConfig> GetGroupQueryAttentionWorkspaceEstimat
       ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_XQA", 1) != 0;
   config.disable_flash_decode =
       ParseEnvironmentVariableWithDefault<bool>("ORT_DISABLE_FLASH_DECODE", false);
+  config.enable_split_decode =
+      ParseEnvironmentVariableWithDefault<int>("ORT_GQA_SPLIT_DECODE", 0) != 0;
   config.head_sink_may_be_prepacked = head_sink_is_constant_initializer;
   config.max_total_sequence_length = max_total_sequence_length;
   config.dispatch_policy = dispatch_policy;
