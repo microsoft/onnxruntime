@@ -268,6 +268,35 @@ TEST(SparsePagedAttention, Cuda_SuppressedCurrentWriteReadsMappedCache) {
   RunCuda(tester);
 }
 
+// A suppressed write (slot_mapping == -1) whose block is on the host tier is still a prefix-cache hit: the read page
+// is resolved independently of the (suppressed) append target.
+TEST(SparsePagedAttention, Cuda_SuppressedCurrentWriteReadsHostTierPrefix) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+
+  OpTester tester("SparsePagedAttention", 1, kMSDomain);
+  // block_table entry 1 = host block 0 (one device block); the device block holds a different value.
+  AddSingleTokenPrefix(tester, HalfVector(0.0f), HalfVector(0.0f), HalfVector(1.0f),
+                       {0}, 1, /*past_seqlen=*/0, /*block_id=*/1, /*slot=*/-1, HalfVector(0.0f, kCacheElementCount),
+                       HalfVector(3.0f, kCacheElementCount));
+  tester.AddOptionalInputEdge<MLFloat16>();  // auxiliary_key
+  tester.AddOptionalInputEdge<MLFloat16>();  // auxiliary_value
+  tester.AddOptionalInputEdge<int32_t>();    // auxiliary_lengths
+  tester.AddOptionalInputEdge<MLFloat16>();  // cos_cache
+  tester.AddOptionalInputEdge<MLFloat16>();  // sin_cache
+  tester.AddOptionalInputEdge<MLFloat16>();  // head_sink
+  tester.AddOptionalInputEdge<MLFloat16>();  // q_norm_weight
+  tester.AddOptionalInputEdge<MLFloat16>();  // k_norm_weight
+  tester.AddOptionalInputEdge<float>();      // k_scale
+  tester.AddOptionalInputEdge<float>();      // v_scale
+  tester.AddOptionalInputEdge<int32_t>();    // attention_metadata
+  tester.AddInput<MLFloat16>("key_cache_host", {1, kBlockSize, 1, kHeadSize}, HalfVector(0.0f, kCacheElementCount));
+  tester.AddInput<MLFloat16>("value_cache_host", {1, kBlockSize, 1, kHeadSize}, HalfVector(7.0f, kCacheElementCount));
+  tester.AddOutput<MLFloat16>("output", {1, kHeadSize}, HalfVector(7.0f));
+  RunCuda(tester);
+}
+
 TEST(SparsePagedAttention, Cuda_Int8CurrentTokenUsesQuantizedCacheValue) {
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";

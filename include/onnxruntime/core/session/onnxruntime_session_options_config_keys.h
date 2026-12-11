@@ -970,6 +970,10 @@ static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_l
 //   "k8v4", "fp8_tensor", "int8_token_head", "int4_token_head". Unsupported combinations fail session creation
 //   with NOT_IMPLEMENTED (strict) or leave the node unchanged with a warning (strict=0).
 //
+// The format, granularity, layer_format, and streamed_inputs options rewrite the graph when an ONNX model is loaded.
+// They are rejected for ORT format models, which skip that rewrite; save the ORT format model with the options set
+// instead, and load it without them.
+//
 // Global K/V pair: a preset, a symmetric shorthand/spec, or "k=<spec>|v=<spec>".
 static const char* const kOrtSessionOptionsKvCachePreset = "session.kv_cache.preset";
 // Per-side format (overrides the corresponding side of the preset).
@@ -997,12 +1001,12 @@ static const char* const kOrtSessionOptionsKvCacheHotCacheTokens = "session.kv_c
 static const char* const kOrtSessionOptionsKvCacheDenseMode = "session.kv_cache.dense_mode";
 // Max query tokens eligible for zero-copy dense decode (default "8").
 static const char* const kOrtSessionOptionsKvCacheZeroCopyMaxQueryTokens = "session.kv_cache.zero_copy_max_query_tokens";
-// Device staging buffer budget in bytes for dense staged streaming.
+// Per-call device staging budget in bytes for dense staged streaming (default 256 MiB). Each call stages its distinct
+// live host pages up to this budget and reads any remaining host pages directly from host memory.
 static const char* const kOrtSessionOptionsKvCacheStageBytes = "session.kv_cache.stage_bytes";
 // "1" logs KvBlockStore telemetry on session teardown.
 static const char* const kOrtSessionOptionsKvCacheLog = "session.kv_cache.log";
-// Concurrency: streamed (host-tiered) layers share per-EP staging buffers, so Run() calls on a session with
-// streamed inputs must be serialized.
+// Concurrency: dense staging buffers are per call, so concurrent Run() calls may use streamed (host-tiered) layers.
 
 // Enable weightless mode for all initializers (internal and external).
 //

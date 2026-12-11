@@ -34,8 +34,15 @@ epilogue kernel does error poisoning, padding masking, inverse V rotation, and o
 they replace about eight small launches per layer. The fused path is bit-exact with the unfused one.
 Relative attention with a host-tiered cache remains `NOT_IMPLEMENTED`; rotary, non-causal
 attention, external Q/K normalization, and softcap are not supported in this relative path.
-Speculative tree verification (`tree_parent_ids`, input 23) is `NOT_IMPLEMENTED` on any
-runtime-format or host-tiered path; host-tier caches occupy inputs 24-27.
+Speculative tree verification (`tree_parent_ids`, input 23) with real tree rows is `NOT_IMPLEMENTED`
+on any runtime-format or host-tiered path; an all-linear (`-2`) `tree_parent_ids` input is treated as
+absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected). The
+`session.kv_cache.*` graph rewrite rejects nodes with `tree_parent_ids`, relative attention plus host
+tiering, or other inputs the selected kernel cannot run, before changing them. Host-tier caches occupy
+inputs 24-27. `attention_metadata[2] == -2` (append only) appends the new tokens and returns zeros on
+these paths too. Dense host-tiered attention stages the distinct live host pages of each call into
+per-call device scratch capped by `session.kv_cache.stage_bytes` (default 256 MiB) and reads any pages
+beyond the cap directly from host memory.
 `test_paged_attention_rel_fp16kv.py` covers the six presets against native BF16 for both
 full and sliding-window attention across prefill, verification, and decode, including
 multiple cache blocks and distances beyond the 1024-token relative-bias table.

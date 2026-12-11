@@ -164,18 +164,19 @@ __global__ void SparsePagedAttentionSplitKernel(
                                                   logical_position % block_size
                                             : -1;
             const int64_t slot = slot_mapping == nullptr ? mapped_slot : slot_mapping[current_token];
-            if (physical_block >= 0 && physical_block < num_blocks) {
-              if (slot >= 0 && static_cast<int64_t>(slot) < cache_capacity) {
+            if (slot >= 0) {
+              if (physical_block >= 0 && physical_block < num_blocks && static_cast<int64_t>(slot) < cache_capacity) {
                 if constexpr (std::is_same<TCACHE, int8_t>::value) {
                   // Read back the quantized row so current and past tokens have identical semantics.
                   candidate_ref = slot;
                 } else {
                   candidate_ref = kSparsePagedAttentionDirectCandidate + current_token;
                 }
-              } else if (slot < 0 && mapped_slot >= 0 && mapped_slot < cache_capacity) {
-                // A suppressed write can denote a prefix-cache hit; read its logical cache row.
-                candidate_ref = mapped_slot;
               }
+            } else if (physical_block >= 0 && physical_block < total_blocks) {
+              // A suppressed write can denote a prefix-cache hit; read its logical cache row from whichever tier
+              // holds the mapped block (the write target and the read page are resolved independently).
+              candidate_ref = mapped_slot;
             }
           } else {
             const int logical_block = logical_position / block_size;

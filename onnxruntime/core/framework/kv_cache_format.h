@@ -791,9 +791,19 @@ inline KvSideCodecInfo ClassifyKvSideCodec(const KvFormat& f, int32_t io_type) {
   }
 }
 
-// Geometry predicates for a classified codec (head_dim <= 0 means unknown/symbolic and passes).
+// Geometry predicates for a classified codec. Layouts that depend on the logical head width (grouped scales, packed
+// 4-bit data, Hadamard rotation) require a known head_dim; head_dim <= 0 (unknown/symbolic) passes otherwise.
 inline bool CheckKvSideCodecGeometry(const KvSideCodecInfo& c, int64_t head_dim, std::string& reason) {
-  if (head_dim <= 0) return true;
+  if (head_dim <= 0) {
+    if (c.rotate_hadamard || c.kind == KvSideCodecKind::kInt8G64Fp16 || c.kind == KvSideCodecKind::kNvfp4G16Fp8 ||
+        KvSideCodecStorageType(c.kind) == kDataTypeUint8) {
+      reason =
+          "this format's cache or scale layout depends on the head width, which could not be derived from the "
+          "node's attributes and query/key shapes";
+      return false;
+    }
+    return true;
+  }
   if (c.rotate_hadamard && (head_dim < 32 || head_dim > 256 || (head_dim & (head_dim - 1)) != 0)) {
     reason = "Hadamard rotation requires a power-of-2 head_dim in [32, 256], got " + std::to_string(head_dim);
     return false;

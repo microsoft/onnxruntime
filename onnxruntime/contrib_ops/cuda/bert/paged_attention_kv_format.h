@@ -69,22 +69,34 @@ Status LaunchSanitizeTieredBlockTable(const int32_t* block_table,
                                       int32_t total_blocks,
                                       cudaStream_t stream);
 
+// Device bytes needed to stage `stage_blocks` pages of every host-tiered tensor in `pools` (16-byte aligned slabs).
+inline size_t KvStageBytes(const KvTieredSet& pools, int32_t stage_blocks) {
+  auto slab = [stage_blocks](const KvTieredPools& t) -> size_t {
+    if (t.host == nullptr || t.block_stride == 0 || stage_blocks <= 0) return 0;
+    return (static_cast<size_t>(stage_blocks) * t.block_stride + 15U) & ~size_t{15U};
+  };
+  return slab(pools.k) + slab(pools.v) + slab(pools.k_side) + slab(pools.v_side);
+}
+
+// Copies the distinct live host pages of `block_table` (up to stage_blocks of them) into `stage_base`, which must hold
+// KvStageBytes(host_pools, stage_blocks) bytes, and writes the matching tier-aware table into rewritten_block_table.
+// Pages that do not fit are read directly from the host pools, so the result never depends on the stage size.
+// host_id_list needs stage_blocks ints, host_slot_map host_blocks ints, and ctl 2 ints.
 Status LaunchKvStageGather(const int32_t* block_table,
                            const int32_t* cumulative_seqlens_kv,
                            int32_t* rewritten_block_table,
                            int32_t* host_id_list,
+                           int32_t* host_slot_map,
                            int32_t* ctl,
                            const KvTieredSet& host_pools,
                            uint8_t* stage_base,
-                           size_t stage_capacity_bytes,
+                           int32_t stage_blocks,
                            int32_t batch_size,
                            int32_t max_num_blocks_per_seq,
                            int32_t block_size,
                            int32_t dev_blocks,
                            int32_t host_blocks,
                            KvTieredSet& out_staged_pools,
-                           int32_t& out_max_stage_blocks,
-                           int32_t* err_flag,
                            cudaStream_t stream);
 
 Status LaunchKvFormatAppend(bool is_bf16,

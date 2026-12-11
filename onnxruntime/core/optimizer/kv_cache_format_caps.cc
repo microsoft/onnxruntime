@@ -21,6 +21,11 @@ bool IsFp16OrBf16(int32_t dt) noexcept {
   return dt == kDataTypeFloat16 || dt == kDataTypeBFloat16;
 }
 
+bool IsNativeKvSide(const KvFormat& f) noexcept {
+  return f.IsAuto() || (f.encoding == KvEncoding::kNative && f.rotation == KvRotation::kNone &&
+                        f.scale.granularity == KvQuantGranularity::kNone);
+}
+
 bool IsFp8Codec(KvSideCodecKind k) noexcept {
   return k == KvSideCodecKind::kFp8StaticFp32 || k == KvSideCodecKind::kFp8PerTokenHeadFp16;
 }
@@ -248,6 +253,21 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
     return Unsupported("no registered execution provider implements runtime KV cache formats or host tiering for '" +
                            std::string(query.op_type) + "' (only the CUDA EP does; WebGPU and CPU support native caches only)",
                        "CUDAExecutionProvider / CudaPluginExecutionProvider");
+  }
+  // Partitioning gives the node to the first registered EP that has a matching kernel, so CUDA being registered is
+  // not enough. WebGPU also implements these operators for native caches; ahead of CUDA it would take a native node,
+  // which then fails on host-tier inputs, or silently ignore a format it does not implement.
+  for (const auto& ep : query.registered_eps) {
+    if (ep == "CUDAExecutionProvider" || ep == "CudaPluginExecutionProvider") break;
+    if (ep == "WebGpuExecutionProvider" &&
+        (query.tiered || !IsNativeKvSide(query.pair.k) || !IsNativeKvSide(query.pair.v))) {
+      return Unsupported("WebGpuExecutionProvider is registered ahead of the CUDA EP and would be assigned '" +
+                             std::string(query.op_type) +
+                             "'; it implements only native KV caches without host tiering. Register the CUDA EP "
+                             "first to use runtime KV formats or host tiering",
+                         "CUDAExecutionProvider / CudaPluginExecutionProvider registered ahead of other EPs that "
+                         "implement the operator");
+    }
   }
   if (query.op_type == "PagedAttention") return CheckCudaPagedAttention(query);
   if (query.op_type == "SparsePagedAttention") return CheckCudaSparsePagedAttention(query);

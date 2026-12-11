@@ -5,7 +5,6 @@
 // Owned per CUDA EP / session instance (built-in and plugin EPs share this exact header)
 // to hold transient kernel-facing resources for host-tiered streaming:
 //   - per-layer fixed-address device hot caches for selective streaming (DSA / SPA),
-//   - fixed-address device staging buffers + copy stream for dense staged streaming (PA),
 //   - QMoESessionController pinned-host byte accounting,
 //   - per-layer and session-level telemetry.
 
@@ -36,7 +35,7 @@ struct KvBlockStoreConfig {
   uint64_t host_pinned_bytes = 0;          // session.kv_cache.host_pinned_bytes -> QMoESessionController
   std::string dense_mode = "staged";       // "staged" (default) or "zero_copy"
   int32_t zero_copy_max_query_tokens = 8;  // zero_copy mode decode threshold
-  uint64_t stage_bytes = 0;                // fixed device stage budget
+  uint64_t stage_bytes = 0;                // per-call device stage budget (0 = default cap)
   bool log = false;                        // session.kv_cache.log | ORT_DSA_KV_STREAM_LOG | ORT_KV_STORE_LOG
 };
 
@@ -99,7 +98,6 @@ inline bool ParseKvBlockStoreConfig(const std::function<std::string(const char*)
 enum KvStoreErrorCode : int32_t {
   kKvStoreErrorNone = 0,
   kKvStoreErrorHostAppendDestination = 1,  // an appended token resolved to a host-tier block
-  kKvStoreErrorStageOverflow = 2,          // the dense staging buffer could not hold every host block
 };
 
 enum class KvHotLayoutKind : uint8_t {
@@ -243,97 +241,6 @@ struct KvHotCache {
   }
 };
 
-struct KvStageBuffer {
-  uint8_t* data = nullptr;
-  size_t capacity_bytes = 0;
-  int32_t* rewritten_block_table = nullptr;
-  size_t bt_capacity_elems = 0;
-  int32_t* host_id_list = nullptr;
-  size_t host_list_capacity = 0;
-  int32_t* ctl = nullptr;  // [4]: [0]=staged_count, [1]=overflow_flag
-  cudaEvent_t ready_event = nullptr;
-  cudaEvent_t consumed_event = nullptr;
-
-  ~KvStageBuffer() { Release(); }
-
-  void Release() noexcept {
-    if (data) {
-      cudaFree(data);
-      data = nullptr;
-      capacity_bytes = 0;
-    }
-    if (rewritten_block_table) {
-      cudaFree(rewritten_block_table);
-      rewritten_block_table = nullptr;
-      bt_capacity_elems = 0;
-    }
-    if (host_id_list) {
-      cudaFree(host_id_list);
-      host_id_list = nullptr;
-      host_list_capacity = 0;
-    }
-    if (ctl) {
-      cudaFree(ctl);
-      ctl = nullptr;
-    }
-    if (ready_event) {
-      cudaEventDestroy(ready_event);
-      ready_event = nullptr;
-    }
-    if (consumed_event) {
-      cudaEventDestroy(consumed_event);
-      consumed_event = nullptr;
-    }
-  }
-
-  cudaError_t Ensure(size_t data_bytes, size_t bt_elems, size_t max_host_blocks) {
-    if (data_bytes > capacity_bytes) {
-      if (data) {
-        cudaFree(data);
-        data = nullptr;
-        capacity_bytes = 0;
-      }
-      cudaError_t err = cudaMalloc(&data, data_bytes);
-      if (err != cudaSuccess) return err;
-      capacity_bytes = data_bytes;
-    }
-    if (bt_elems > bt_capacity_elems) {
-      if (rewritten_block_table) {
-        cudaFree(rewritten_block_table);
-        rewritten_block_table = nullptr;
-        bt_capacity_elems = 0;
-      }
-      cudaError_t err = cudaMalloc(&rewritten_block_table, bt_elems * sizeof(int32_t));
-      if (err != cudaSuccess) return err;
-      bt_capacity_elems = bt_elems;
-    }
-    if (max_host_blocks > host_list_capacity) {
-      if (host_id_list) {
-        cudaFree(host_id_list);
-        host_id_list = nullptr;
-        host_list_capacity = 0;
-      }
-      cudaError_t err = cudaMalloc(&host_id_list, max_host_blocks * sizeof(int32_t));
-      if (err != cudaSuccess) return err;
-      host_list_capacity = max_host_blocks;
-    }
-    if (ctl == nullptr) {
-      cudaError_t err = cudaMalloc(&ctl, 4 * sizeof(int32_t));
-      if (err != cudaSuccess) return err;
-      cudaMemset(ctl, 0, 4 * sizeof(int32_t));
-    }
-    if (ready_event == nullptr) {
-      cudaError_t err = cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming);
-      if (err != cudaSuccess) return err;
-    }
-    if (consumed_event == nullptr) {
-      cudaError_t err = cudaEventCreateWithFlags(&consumed_event, cudaEventDisableTiming);
-      if (err != cudaSuccess) return err;
-    }
-    return cudaSuccess;
-  }
-};
-
 struct KvStoreStats {
   uint64_t dense_staged_calls = 0;
   uint64_t dense_zero_copy_calls = 0;
@@ -342,7 +249,6 @@ struct KvStoreStats {
   uint64_t selective_overflows = 0;
   uint64_t host_pinned_bytes = 0;
   uint64_t hot_cache_device_bytes = 0;
-  uint64_t stage_device_bytes = 0;
 };
 
 class KvBlockStore {
@@ -422,34 +328,6 @@ class KvBlockStore {
     return cudaSuccess;
   }
 
-  // Returns a stage buffer of at least the requested sizes. Growing it allocates, which is not allowed while
-  // `stream` is being captured; in that case cudaErrorStreamCaptureUnsupported is returned so the caller can
-  // fail instead of corrupting the capture. Run a warm-up step with the largest shapes before capturing.
-  cudaError_t EnsureStage(int buf_idx, size_t data_bytes, size_t bt_elems, size_t max_host_blocks,
-                          cudaStream_t stream, KvStageBuffer** out) {
-    std::lock_guard<std::mutex> lock(mu_);
-    const int idx = buf_idx & 1;
-    KvStageBuffer& sb = stage_[idx];
-    const bool needs_alloc = data_bytes > sb.capacity_bytes || bt_elems > sb.bt_capacity_elems ||
-                             max_host_blocks > sb.host_list_capacity || sb.ctl == nullptr;
-    if (needs_alloc) {
-      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-      if (stream != nullptr && cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
-          cap != cudaStreamCaptureStatusNone) {
-        return cudaErrorStreamCaptureUnsupported;
-      }
-      // Outstanding work may still read the old buffers.
-      if (stream != nullptr) {
-        cudaError_t serr = cudaStreamSynchronize(stream);
-        if (serr != cudaSuccess) return serr;
-      }
-    }
-    cudaError_t err = sb.Ensure(data_bytes, bt_elems, max_host_blocks);
-    if (err != cudaSuccess) return err;
-    *out = &sb;
-    return cudaSuccess;
-  }
-
   cudaStream_t CopyStream() {
     std::lock_guard<std::mutex> lock(mu_);
     if (copy_stream_ == nullptr) {
@@ -484,7 +362,6 @@ class KvBlockStore {
     for (const auto& [k, v] : hot_caches_) {
       if (v) s.hot_cache_device_bytes += v->total_device_bytes;
     }
-    s.stage_device_bytes = stage_[0].capacity_bytes + stage_[1].capacity_bytes;
     return s;
   }
 
@@ -498,19 +375,16 @@ class KvBlockStore {
       }
       std::fprintf(stderr,
                    "[KvBlockStore dev=%d] dense_staged=%llu dense_zc=%llu host_bytes_moved=%llu "
-                   "selective_calls=%llu hot_bytes=%zu stage_bytes=%zu host_pinned_bytes=%llu\n",
+                   "selective_calls=%llu hot_bytes=%zu host_pinned_bytes=%llu\n",
                    device_id_,
                    static_cast<unsigned long long>(dense_staged_calls_.load()),
                    static_cast<unsigned long long>(dense_zero_copy_calls_.load()),
                    static_cast<unsigned long long>(dense_host_bytes_moved_.load()),
                    static_cast<unsigned long long>(selective_calls_.load()),
                    hot_bytes,
-                   stage_[0].capacity_bytes + stage_[1].capacity_bytes,
                    static_cast<unsigned long long>(cfg_.host_pinned_bytes));
     }
     hot_caches_.clear();
-    stage_[0].Release();
-    stage_[1].Release();
     if (copy_stream_ != nullptr) {
       cudaStreamDestroy(copy_stream_);
       copy_stream_ = nullptr;
@@ -531,7 +405,6 @@ class KvBlockStore {
   int32_t* error_flag_dev_ = nullptr;
   std::shared_ptr<QMoESessionController> qmoe_;
   std::unordered_map<const void*, std::unique_ptr<KvHotCache>> hot_caches_;
-  KvStageBuffer stage_[2];
   cudaStream_t copy_stream_ = nullptr;
   std::atomic<uint64_t> dense_staged_calls_{0};
   std::atomic<uint64_t> dense_zero_copy_calls_{0};

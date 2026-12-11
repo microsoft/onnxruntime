@@ -32,6 +32,8 @@ namespace contrib {
 namespace cuda {
 
 constexpr int kFlashSplitKvMinSequenceLength = 512;
+// Default per-call device staging budget for dense host-tiered PagedAttention (session.kv_cache.stage_bytes unset).
+constexpr uint64_t kDefaultKvStageBudgetBytes = uint64_t{256} << 20;
 // The split-KV kernel's row block: a single-sequence step with more query tokens than this would
 // already launch several row blocks per head.
 constexpr int kFlashSplitKvMaxQueryLength = 64;
@@ -1849,9 +1851,22 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
                         cumulative_seqlens_q != nullptr && past_seqlens != nullptr && block_table != nullptr,
                     "PagedAttention: missing required inputs.");
   if (tree_parent_ids != nullptr) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                           "PagedAttention (CUDA): tree_parent_ids is not implemented with runtime KV formats or "
-                           "host-tiered caches.");
+    // An all-linear (-2) tree is plain causal attention, as on the standard path; real tree rows are not implemented.
+    ORT_RETURN_IF_NOT(query->Shape().NumDimensions() == 2 && cumulative_seqlens_q->Shape().NumDimensions() == 1 &&
+                          cumulative_seqlens_q->Shape()[0] >= 2 &&
+                          tree_parent_ids->Shape() == TensorShape({query->Shape()[0]}),
+                      "PagedAttention: tree_parent_ids must have shape [num_tokens]");
+    bool has_tree_rows = true;
+    ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
+        cuda_stream, "PagedAttention", tree_parent_ids->Data<int32_t>(), cumulative_seqlens_q->Data<int32_t>(),
+        cumulative_seqlens_q->Shape()[0] - 1, query->Shape()[0], /*uniform_seq_len=*/0, &has_tree_rows));
+    if (has_tree_rows) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention (CUDA): tree_parent_ids with tree rows is not implemented with runtime KV "
+                             "formats or host-tiered caches (all-linear -2 rows are accepted outside CUDA graph "
+                             "capture).");
+    }
+    tree_parent_ids = nullptr;
   }
   if (is_latent_kv_) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
@@ -1869,12 +1884,10 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   if (auto store = GetKvBlockStore(); store != nullptr) {
     const int32_t code = store->ConsumeError();
     if (code != onnxruntime::cuda::kKvStoreErrorNone) {
-      return ORT_MAKE_STATUS(
-          ONNXRUNTIME, FAIL, "PagedAttention (CUDA): a previous step's output was invalidated (NaN) because ",
-          code == onnxruntime::cuda::kKvStoreErrorStageOverflow
-              ? "the host-tier staging buffer overflowed (increase session.kv_cache.stage_bytes)"
-              : "an appended token resolved to a host-tier block (the block table must keep new tokens on device)",
-          ".");
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "PagedAttention (CUDA): a previous step's output was invalidated (NaN) because an "
+                             "appended token resolved to a host-tier block (the block table must keep new tokens on "
+                             "device).");
     }
   }
   ORT_RETURN_IF(key_cache_host == nullptr && (value_cache_host != nullptr || k_scale_host != nullptr ||
@@ -1987,6 +2000,16 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                            "PagedAttention (CUDA): v_head_size != head_size is not implemented with runtime KV "
                            "formats or host-tiered caches.");
+  }
+  // attention_metadata[2] == -2 selects append-only mode: append the new K/V and return a zero output.
+  bool kv_append_only = false;
+  int max_query_len_bound = token_count;
+  int max_kv_len_bound = max_num_blocks_per_seq * block_size;
+  {
+    int max_kv_len_lower_bound = 0;
+    ORT_RETURN_IF_ERROR(ParseAttentionMetadataBounds(
+        attention_metadata, token_count, max_kv_len_bound, max_query_len_bound, max_kv_len_bound,
+        max_kv_len_lower_bound, /*allow_kv_append_only_sentinel=*/true, &kv_append_only));
   }
 
   Tensor* output = context->Output(0, TensorShapeVector{token_count, hidden_size});
@@ -2183,8 +2206,8 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
                                   block_size % 32 == 0 && (k8v4 || int8_g64 || fp8_token_head || int8_token_head || nvfp4_g16) &&
                                   (key_cache_host == nullptr || num_host_blocks == 0);
   // Fused prologue/epilogue: one kernel quantizes K/V into the cache and rotates Q; one finishes the output.
-  const bool fused_dynamic = optimized_relative && slot_mapping == nullptr && k_side_dev != nullptr &&
-                             v_side_dev != nullptr;
+  const bool fused_dynamic = optimized_relative && !kv_append_only && slot_mapping == nullptr &&
+                             k_side_dev != nullptr && v_side_dev != nullptr;
 
   IAllocatorUniquePtr<float> relative_query_buf;
   if (rel_query != nullptr) {
@@ -2259,6 +2282,14 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         p, err_flag_buf.get(), cuda_stream));
   }
 
+  auto store_for_err = GetKvBlockStore();
+  if (kv_append_only) {
+    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(output->MutableDataRaw(), 0, output->SizeInBytes(), cuda_stream));
+    return LaunchKvPoisonOutputIfFlagged(
+        kIsBf16, output->MutableDataRaw(), static_cast<int64_t>(token_count) * hidden_size, err_flag_buf.get(),
+        store_for_err ? store_for_err->ErrorFlagDevice() : nullptr, cuda_stream);
+  }
+
   // Rotate Q if K is Hadamard-rotated (exact because R is orthogonal); the fused prologue already did.
   IAllocatorUniquePtr<void> q_rot_buf;
   if (p.k_rt.rotate_hadamard && !fused_dynamic) {
@@ -2289,49 +2320,51 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
                     num_device_blocks, block_slots_heads * p.v_rt.side_extent * p.v_rt.side_elem_bytes};
   }
 
-  // Dense tiered streaming: staged (default, always for prefill) vs opt-in zero-copy decode.
+  // Dense tiered streaming: staged (default, always for prefill) vs opt-in zero-copy decode. The stage is per-call
+  // scratch, so concurrent runs never share it, and it is sized by the live pages this call can address, capped by
+  // session.kv_cache.stage_bytes (default kDefaultKvStageBudgetBytes) rather than by the host pool. Distinct live host
+  // pages beyond that budget are read directly from the host pool.
   const int32_t* attn_bt = active_bt;
   KvTieredSet attn_pools = pools;
+  IAllocatorUniquePtr<uint8_t> stage_data;
+  IAllocatorUniquePtr<int32_t> stage_index;
   if (key_cache_host != nullptr && num_host_blocks > 0) {
     auto store = GetKvBlockStore();
     const auto scfg = store ? store->Config() : onnxruntime::cuda::KvBlockStoreConfig{};
     const bool use_staged = (scfg.dense_mode != "zero_copy") || (token_count > scfg.zero_copy_max_query_tokens);
-    const size_t block_total_bytes =
-        pools.k.block_stride + pools.v.block_stride + pools.k_side.block_stride + pools.v_side.block_stride;
-    if (use_staged && store != nullptr) {
-      const size_t req_stage_bytes =
-          scfg.stage_bytes > 0
-              ? scfg.stage_bytes
-              : (static_cast<size_t>(num_host_blocks) * block_total_bytes + 64U);
-      onnxruntime::cuda::KvStageBuffer* stage_buf = nullptr;
-      const cudaError_t stage_err =
-          store->EnsureStage(0, req_stage_bytes, bt_elems, num_host_blocks, cuda_stream, &stage_buf);
-      if (stage_err == cudaErrorStreamCaptureUnsupported) {
-        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
-                               "PagedAttention: the host-tier staging buffer must grow, which is not allowed during "
-                               "CUDA graph capture. Run an eager warm-up step with the largest batch first, or set "
-                               "session.kv_cache.stage_bytes.");
-      }
-      CUDA_RETURN_IF_ERROR(stage_err);
-      int32_t max_stage_blocks = 0;
+    const size_t block_total_bytes = KvStageBytes(pools, 1);
+    const int64_t max_live_blocks_per_seq =
+        std::min<int64_t>(max_num_blocks_per_seq, (static_cast<int64_t>(max_kv_len_bound) + block_size - 1) / block_size);
+    const int64_t live_page_bound =
+        std::min<int64_t>(num_host_blocks, static_cast<int64_t>(batch_size) * max_live_blocks_per_seq);
+    const uint64_t stage_budget = scfg.stage_bytes > 0 ? scfg.stage_bytes : kDefaultKvStageBudgetBytes;
+    int32_t stage_blocks = static_cast<int32_t>(std::min<uint64_t>(
+        static_cast<uint64_t>(live_page_bound), stage_budget / std::max<uint64_t>(block_total_bytes, 1)));
+    while (stage_blocks > 0 && KvStageBytes(pools, stage_blocks) > stage_budget) {
+      --stage_blocks;
+    }
+    if (use_staged && stage_blocks > 0) {
+      stage_data = GetScratchBuffer<uint8_t>(KvStageBytes(pools, stage_blocks), GetComputeStream(context));
+      // [rewritten block table | host id per stage slot | stage slot per host page | ctl[2]]
+      stage_index = GetScratchBuffer<int32_t>(
+          bt_elems + static_cast<size_t>(stage_blocks) + static_cast<size_t>(num_host_blocks) + 2,
+          GetComputeStream(context));
+      int32_t* rewritten_bt = stage_index.get();
+      int32_t* host_id_list = rewritten_bt + bt_elems;
+      int32_t* host_slot_map = host_id_list + stage_blocks;
+      int32_t* stage_ctl = host_slot_map + num_host_blocks;
       ORT_RETURN_IF_ERROR(LaunchKvStageGather(
-          active_bt, cu_kv_buf.get(), stage_buf->rewritten_block_table, stage_buf->host_id_list, stage_buf->ctl,
-          pools, stage_buf->data, stage_buf->capacity_bytes,
-          batch_size, max_num_blocks_per_seq, block_size, num_device_blocks, num_host_blocks,
-          attn_pools, max_stage_blocks, err_flag_buf.get(), cuda_stream));
-      attn_bt = stage_buf->rewritten_block_table;
-      store->RecordDenseStaged(static_cast<uint64_t>(num_host_blocks) * block_total_bytes);
+          active_bt, cu_kv_buf.get(), rewritten_bt, host_id_list, host_slot_map, stage_ctl, pools, stage_data.get(),
+          stage_blocks, batch_size, max_num_blocks_per_seq, block_size, num_device_blocks, num_host_blocks,
+          attn_pools, cuda_stream));
+      attn_bt = rewritten_bt;
+      if (store != nullptr) store->RecordDenseStaged(static_cast<uint64_t>(stage_blocks) * block_total_bytes);
     } else if (store != nullptr) {
-      store->RecordDenseZeroCopy(static_cast<uint64_t>(num_host_blocks) * block_total_bytes);
+      store->RecordDenseZeroCopy(static_cast<uint64_t>(live_page_bound) * block_total_bytes);
     }
   }
 
   // Compute split count and launch split-KV decode/attention + LSE merge.
-  int max_kv_len_bound = max_num_blocks_per_seq * block_size;
-  if (attention_metadata != nullptr && attention_metadata->Shape().Size() >= 2) {
-    const int md_kv = attention_metadata->Data<int32_t>()[1];
-    if (md_kv > 0 && md_kv < max_kv_len_bound) max_kv_len_bound = md_kv;
-  }
   p.max_kv_len = max_kv_len_bound;
   if (optimized_relative) {
     RelPagedAttentionParams rp{};
@@ -2341,11 +2374,7 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
     rp.block_size = block_size;
     rp.max_blocks_per_seq = max_num_blocks_per_seq;
     rp.local_window_size = local_window_size_;
-    rp.max_query_len_bound = token_count;
-    if (attention_metadata && attention_metadata->Shape().Size() >= 1) {
-      const int md_q = attention_metadata->Data<int32_t>()[0];
-      if (md_q > 0) rp.max_query_len_bound = std::min(token_count, md_q);
-    }
+    rp.max_query_len_bound = max_query_len_bound;
     rp.max_kv_len_bound = max_kv_len_bound;
     rp.scale = p.scale;
     rp.sm_count = p.sm_count;
@@ -2362,7 +2391,6 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         key_cache->DataRaw(), value_cache->DataRaw(), active_cu_q, active_past, active_bt,
         rp, workspace.get(), output->MutableDataRaw()));
     if (fused_dynamic) {
-      auto store_for_err = GetKvBlockStore();
       return LaunchRelDynamicKvEpilogue(
           cuda_stream, output->MutableDataRaw(), output_gate ? output_gate->DataRaw() : nullptr, active_cu_q,
           active_valid, batch_size, token_count, p.v_rt.rotate_hadamard, err_flag_buf.get(),
@@ -2399,7 +2427,6 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   }
 
   // Never return a silently truncated result: poison the output and report the error on the next call.
-  auto store_for_err = GetKvBlockStore();
   ORT_RETURN_IF_ERROR(LaunchKvPoisonOutputIfFlagged(
       kIsBf16, output->MutableDataRaw(), static_cast<int64_t>(token_count) * hidden_size, err_flag_buf.get(),
       store_for_err ? store_for_err->ErrorFlagDevice() : nullptr, cuda_stream));

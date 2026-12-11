@@ -3,11 +3,15 @@
 
 #include "core/framework/kernel_type_str_resolver.h"
 
+#include <algorithm>
+#include <array>
 #include <mutex>  // for std::lock_guard
+#include <string_view>
 
 #include "core/common/narrow.h"
 #include "core/flatbuffers/schema/ort.fbs.h"
 #include "core/flatbuffers/flatbuffers_utils.h"
+#include "core/graph/constants.h"
 #include "core/graph/op_identifier_utils.h"
 
 namespace fb = flatbuffers;
@@ -196,6 +200,50 @@ Status KernelTypeStrResolver::SaveToOrtFormat(
 }
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
+// Kernel type strings that were renamed after ORT format models recorded them. Each legacy string is split into
+// a "first" string (for the listed args) and a "second" string (for its remaining args), matching the current
+// schema, so kernel lookup keeps working for ORT format models saved by an earlier runtime.
+struct RenamedKernelTypeStr {
+  std::string_view op_type;
+  std::string_view legacy_str;
+  std::string_view first_str;
+  std::string_view second_str;
+  std::array<ArgTypeAndIndex, 2> first_args;
+};
+
+static void UpgradeRenamedKernelTypeStrs(OpKernelTypeStrMap& op_kernel_type_str_map) {
+  // com.microsoft opset 1 KV cache attention ops: one cache / scale type became separate key and value types.
+  static const RenamedKernelTypeStr kRenamed[] = {
+      {"PagedAttention", "T_CACHE", "T_CACHE_K", "T_CACHE_V", {{{ArgType::kInput, 3}, {ArgType::kOutput, 1}}}},
+      {"PagedAttention", "T_KV_SCALE", "T_K_SCALE", "T_V_SCALE", {{{ArgType::kInput, 14}, {ArgType::kInput, 14}}}},
+      {"SparsePagedAttention", "T_CACHE", "T_CACHE_K", "T_CACHE_V", {{{ArgType::kInput, 3}, {ArgType::kOutput, 1}}}},
+      {"SparsePagedAttention", "T_KV_SCALE", "T_K_SCALE", "T_V_SCALE", {{{ArgType::kInput, 19}, {ArgType::kInput, 19}}}},
+      {"DynamicSparseAttention", "TCache", "TCacheK", "TCacheV", {{{ArgType::kInput, 3}, {ArgType::kOutput, 1}}}},
+      {"DynamicSparseAttention", "S", "SK", "SV", {{{ArgType::kInput, 18}, {ArgType::kInput, 18}}}},
+  };
+  for (const auto& rename : kRenamed) {
+    const OpIdentifier op_id{std::string{kMSDomain}, std::string{rename.op_type}, 1};
+    auto op_it = op_kernel_type_str_map.find(op_id);
+    if (op_it == op_kernel_type_str_map.end()) continue;
+    auto& type_str_map = op_it->second;
+    auto legacy_it = type_str_map.find(std::string{rename.legacy_str});
+    if (legacy_it == type_str_map.end() || Contains(type_str_map, std::string{rename.first_str}) ||
+        Contains(type_str_map, std::string{rename.second_str})) {
+      continue;
+    }
+    InlinedVector<ArgTypeAndIndex> first_args;
+    InlinedVector<ArgTypeAndIndex> second_args;
+    for (const auto& arg : legacy_it->second) {
+      const bool is_first = std::find(rename.first_args.begin(), rename.first_args.end(), arg) !=
+                            rename.first_args.end();
+      (is_first ? first_args : second_args).push_back(arg);
+    }
+    type_str_map.erase(legacy_it);
+    type_str_map.emplace(std::string{rename.first_str}, std::move(first_args));
+    type_str_map.emplace(std::string{rename.second_str}, std::move(second_args));
+  }
+}
+
 // returns an error message string which is empty if successful
 static std::string LoadFromOrtFormatImpl(const fbs::KernelTypeStrResolver& fbs_kernel_type_str_resolver,
                                          OpKernelTypeStrMap& op_kernel_type_str_map_out) {
@@ -268,6 +316,7 @@ static std::string LoadFromOrtFormatImpl(const fbs::KernelTypeStrResolver& fbs_k
     }
   }
 
+  UpgradeRenamedKernelTypeStrs(op_kernel_type_str_map);
   op_kernel_type_str_map_out = std::move(op_kernel_type_str_map);
   return "";
 }
