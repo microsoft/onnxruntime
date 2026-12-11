@@ -83,6 +83,7 @@ _BASELINE: frozenset[tuple[str, str]] = frozenset(
         ("onnxruntime/core/framework/error_code.cc", "core/session/ort_apis.h"),
         ("onnxruntime/core/framework/graph_partitioner.h", "core/optimizer/graph_optimizer_registry.h"),
         ("onnxruntime/core/framework/layering_annotations.cc", "core/session/abi_devices.h"),
+        ("onnxruntime/core/framework/moe_offload_plan.h", "core/providers/shared_library/provider_api.h"),
         ("onnxruntime/core/framework/onnxruntime_map_type_info.cc", "core/session/ort_apis.h"),
         ("onnxruntime/core/framework/onnxruntime_optional_type_info.cc", "core/session/ort_apis.h"),
         ("onnxruntime/core/framework/onnxruntime_sequence_type_info.cc", "core/session/ort_apis.h"),
