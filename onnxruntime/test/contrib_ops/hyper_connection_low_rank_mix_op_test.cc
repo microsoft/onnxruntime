@@ -1,11 +1,13 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <random>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -235,6 +237,9 @@ TEST(HyperConnectionLowRankMixTest, FusedBFloat16DecodeShapeRank256) {
   // rows == 8 BFloat16 with (hidden, rank) = (2048, 256) must dispatch the Tensor-Core TC8 kernels (Qwen4-35B-A3B).
   // ORT_TEST_ONLY_HC_REQUIRE_TC8=1 is read through ORT's environment utility (Win32 + POSIX) and fails if TC8 is
   // skipped. Verify first that a non-TC8 shape (rows=7) actually fails with the flag set, then verify rows=8 passes.
+  if (!CudaHasBF16Support()) {
+    GTEST_SKIP() << "The BFloat16 TC8 kernels require CUDA compute capability 8.0 or higher";
+  }
   ScopedEnvironmentVariables env_vars({{"ORT_TEST_ONLY_HC_REQUIRE_TC8", "1"}});
   if (auto cuda = DefaultCudaExecutionProvider()) {
     const Attrs a;
@@ -273,71 +278,83 @@ TEST(HyperConnectionLowRankMixTest, FusedDecodeShapeRank256Fallback) {
   }
 }
 
-TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank320) {
-  if (!HasCudaEnvironment(900)) {
-    GTEST_SKIP() << "HcUpPreHc8Tc8Kernel requires CUDA SM90+";
-  }
-  auto quantize_hc8_along_rows = [](const std::vector<float>& src, int64_t rows, int64_t cols) {
-    std::vector<float> out(src.size(), 0.0f);
-    for (int64_t g_r = 0; g_r < rows / 32; ++g_r) {
-      const int64_t r0 = g_r * 32;
-      for (int64_t col = 0; col < cols; ++col) {
-        float amax = 0.0f;
-        for (int m = 0; m < 32; ++m) {
-          amax = std::max(amax, std::fabs(src[static_cast<size_t>((r0 + m) * cols + col)]));
-        }
-        const float s = MLFloat16(amax / 127.0f).ToFloat();
-        const float inv_s = s > 0.0f ? (1.0f / s) : 0.0f;
-        for (int m = 0; m < 32; ++m) {
-          const float v = src[static_cast<size_t>((r0 + m) * cols + col)];
-          const int q = s > 0.0f ? static_cast<int>(std::nearbyint(std::clamp(v * inv_s, -127.0f, 127.0f))) : 0;
-          out[static_cast<size_t>((r0 + m) * cols + col)] = BFloat16(static_cast<float>(q) * s).ToFloat();
-        }
+namespace {
+
+// hc8 rounds each 32-row group of a weight column to INT8 with one FP16 scale; the reference uses the rounded weights.
+std::vector<float> QuantizeHc8AlongRows(const std::vector<float>& src, int64_t rows, int64_t cols) {
+  std::vector<float> out(src.size(), 0.0f);
+  for (int64_t g_r = 0; g_r < rows / 32; ++g_r) {
+    const int64_t r0 = g_r * 32;
+    for (int64_t col = 0; col < cols; ++col) {
+      float amax = 0.0f;
+      for (int m = 0; m < 32; ++m) {
+        amax = std::max(amax, std::fabs(src[static_cast<size_t>((r0 + m) * cols + col)]));
+      }
+      const float s = MLFloat16(amax / 127.0f).ToFloat();
+      const float inv_s = s > 0.0f ? (1.0f / s) : 0.0f;
+      for (int m = 0; m < 32; ++m) {
+        const float v = src[static_cast<size_t>((r0 + m) * cols + col)];
+        const int q = s > 0.0f ? static_cast<int>(std::nearbyint(std::clamp(v * inv_s, -127.0f, 127.0f))) : 0;
+        out[static_cast<size_t>((r0 + m) * cols + col)] = BFloat16(static_cast<float>(q) * s).ToFloat();
       }
     }
-    return out;
-  };
+  }
+  return out;
+}
 
-  constexpr int64_t rows = 8, C = 4, H = 2560, R = 320, K = C * H;
+// Runs a BFloat16 problem with 4 branches and hc8 weights (ep.cuda.hyper_connection_hc8=1) against the reference
+// computed with the hc8-rounded weights.
+void RunHc8Problem(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed) {
+  constexpr int64_t C = 4;
+  const int64_t K = C * H;
+  auto cuda = DefaultCudaExecutionProvider();
+  if (!cuda) GTEST_SKIP() << "HyperConnectionLowRankMix is only implemented for CUDA";
   const Attrs a;
+  const Problem p = MakeProblem<BFloat16>(rows, C, H, R, prologue, seed);
+  Problem p_quant = p;
+  p_quant.down = QuantizeHc8AlongRows(p.down, K, R);
+  p_quant.up = QuantizeHc8AlongRows(p.up, R, K);
+  const Expected e = Reference<BFloat16>(p_quant, a);
+
+  OpTester test("HyperConnectionLowRankMix", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_branches", C);
+  test.AddAttribute<float>("epsilon", a.epsilon);
+  test.AddAttribute<float>("reduction_scale", a.reduction_scale);
+  test.AddAttribute<float>("silu_alpha", a.silu_alpha);
+  test.AddAttribute<float>("gate_div", a.gate_div);
+  test.AddAttribute<float>("gate_mul", a.gate_mul);
+  test.AddInput<BFloat16>("streams", {rows, K}, ToTensorType<BFloat16>(p.streams));
+  test.AddInput<BFloat16>("norm_scale", {K}, ToTensorType<BFloat16>(p.norm), true);
+  test.AddInput<BFloat16>("down_weight", {K, R}, ToTensorType<BFloat16>(p.down), true);
+  test.AddInput<BFloat16>("up_weight", {R, K}, ToTensorType<BFloat16>(p.up), true);
+  test.AddInput<BFloat16>("inject_weight", {K, C}, ToTensorType<BFloat16>(p.inject), true);
+  if (prologue) {
+    test.AddInput<BFloat16>("prev_block_output", {rows, H}, ToTensorType<BFloat16>(p.prev_out));
+    test.AddInput<BFloat16>("prev_post_gate", {rows, C}, ToTensorType<BFloat16>(p.prev_gate));
+  } else {
+    test.AddOptionalInputEdge<BFloat16>();
+    test.AddOptionalInputEdge<BFloat16>();
+  }
+  test.AddOutput<BFloat16>("pre_output", {rows, H}, ToTensorType<BFloat16>(e.pre));
+  test.AddOutput<BFloat16>("post_gate", {rows, C}, ToTensorType<BFloat16>(e.gate));
+  test.AddOutput<BFloat16>("streams_out", {rows, K}, ToTensorType<BFloat16>(e.streams));
+  test.SetOutputTolerance(kBf16Tol, kBf16Tol);
+
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.hyper_connection_hc8", "1"));
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(std::move(cuda));
+  test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+}
+
+}  // namespace
+
+TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank320) {
+  if (!CudaHasBF16Support()) {
+    GTEST_SKIP() << "BFloat16 requires CUDA compute capability 8.0 or higher";
+  }
   for (bool prologue : {false, true}) {
-    auto cuda = DefaultCudaExecutionProvider();
-    if (!cuda) GTEST_SKIP() << "HyperConnectionLowRankMix is only implemented for CUDA";
-    const Problem p = MakeProblem<BFloat16>(rows, C, H, R, prologue, prologue ? 71u : 67u);
-    Problem p_quant = p;
-    p_quant.down = quantize_hc8_along_rows(p.down, K, R);
-    p_quant.up = quantize_hc8_along_rows(p.up, R, K);
-    const Expected e = Reference<BFloat16>(p_quant, a);
-
-    OpTester test("HyperConnectionLowRankMix", 1, kMSDomain);
-    test.AddAttribute<int64_t>("num_branches", C);
-    test.AddAttribute<float>("epsilon", a.epsilon);
-    test.AddAttribute<float>("reduction_scale", a.reduction_scale);
-    test.AddAttribute<float>("silu_alpha", a.silu_alpha);
-    test.AddAttribute<float>("gate_div", a.gate_div);
-    test.AddAttribute<float>("gate_mul", a.gate_mul);
-    test.AddInput<BFloat16>("streams", {rows, K}, ToTensorType<BFloat16>(p.streams));
-    test.AddInput<BFloat16>("norm_scale", {K}, ToTensorType<BFloat16>(p.norm), true);
-    test.AddInput<BFloat16>("down_weight", {K, R}, ToTensorType<BFloat16>(p.down), true);
-    test.AddInput<BFloat16>("up_weight", {R, K}, ToTensorType<BFloat16>(p.up), true);
-    test.AddInput<BFloat16>("inject_weight", {K, C}, ToTensorType<BFloat16>(p.inject), true);
-    if (prologue) {
-      test.AddInput<BFloat16>("prev_block_output", {rows, H}, ToTensorType<BFloat16>(p.prev_out));
-      test.AddInput<BFloat16>("prev_post_gate", {rows, C}, ToTensorType<BFloat16>(p.prev_gate));
-    } else {
-      test.AddOptionalInputEdge<BFloat16>();
-      test.AddOptionalInputEdge<BFloat16>();
-    }
-    test.AddOutput<BFloat16>("pre_output", {rows, H}, ToTensorType<BFloat16>(e.pre));
-    test.AddOutput<BFloat16>("post_gate", {rows, C}, ToTensorType<BFloat16>(e.gate));
-    test.AddOutput<BFloat16>("streams_out", {rows, K}, ToTensorType<BFloat16>(e.streams));
-    test.SetOutputTolerance(kBf16Tol, kBf16Tol);
-
-    SessionOptions so;
-    ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.hyper_connection_hc8", "1"));
-    std::vector<std::unique_ptr<IExecutionProvider>> providers;
-    providers.push_back(std::move(cuda));
-    test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+    RunHc8Problem(8, 2560, 320, prologue, prologue ? 71u : 67u);
   }
 }
 
@@ -345,70 +362,38 @@ TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank256) {
   if (!CudaHasBF16Support()) {
     GTEST_SKIP() << "BFloat16 requires CUDA compute capability 8.0 or higher";
   }
-  auto quantize_hc8_along_rows = [](const std::vector<float>& src, int64_t rows, int64_t cols) {
-    std::vector<float> out(src.size(), 0.0f);
-    for (int64_t g_r = 0; g_r < rows / 32; ++g_r) {
-      const int64_t r0 = g_r * 32;
-      for (int64_t col = 0; col < cols; ++col) {
-        float amax = 0.0f;
-        for (int m = 0; m < 32; ++m) {
-          amax = std::max(amax, std::fabs(src[static_cast<size_t>((r0 + m) * cols + col)]));
-        }
-        const float s = MLFloat16(amax / 127.0f).ToFloat();
-        const float inv_s = s > 0.0f ? (1.0f / s) : 0.0f;
-        for (int m = 0; m < 32; ++m) {
-          const float v = src[static_cast<size_t>((r0 + m) * cols + col)];
-          const int q = s > 0.0f ? static_cast<int>(std::nearbyint(std::clamp(v * inv_s, -127.0f, 127.0f))) : 0;
-          out[static_cast<size_t>((r0 + m) * cols + col)] = BFloat16(static_cast<float>(q) * s).ToFloat();
-        }
-      }
-    }
-    return out;
-  };
-
-  constexpr int64_t rows = 8, C = 4, H = 2048, R = 256, K = C * H;
-  const Attrs a;
   for (bool prologue : {false, true}) {
-    auto cuda = DefaultCudaExecutionProvider();
-    if (!cuda) GTEST_SKIP() << "HyperConnectionLowRankMix is only implemented for CUDA";
-    const Problem p = MakeProblem<BFloat16>(rows, C, H, R, prologue, prologue ? 79u : 73u);
-    Problem p_quant = p;
-    p_quant.down = quantize_hc8_along_rows(p.down, K, R);
-    p_quant.up = quantize_hc8_along_rows(p.up, R, K);
-    const Expected e = Reference<BFloat16>(p_quant, a);
-
-    OpTester test("HyperConnectionLowRankMix", 1, kMSDomain);
-    test.AddAttribute<int64_t>("num_branches", C);
-    test.AddAttribute<float>("epsilon", a.epsilon);
-    test.AddAttribute<float>("reduction_scale", a.reduction_scale);
-    test.AddAttribute<float>("silu_alpha", a.silu_alpha);
-    test.AddAttribute<float>("gate_div", a.gate_div);
-    test.AddAttribute<float>("gate_mul", a.gate_mul);
-    test.AddInput<BFloat16>("streams", {rows, K}, ToTensorType<BFloat16>(p.streams));
-    test.AddInput<BFloat16>("norm_scale", {K}, ToTensorType<BFloat16>(p.norm), true);
-    test.AddInput<BFloat16>("down_weight", {K, R}, ToTensorType<BFloat16>(p.down), true);
-    test.AddInput<BFloat16>("up_weight", {R, K}, ToTensorType<BFloat16>(p.up), true);
-    test.AddInput<BFloat16>("inject_weight", {K, C}, ToTensorType<BFloat16>(p.inject), true);
-    if (prologue) {
-      test.AddInput<BFloat16>("prev_block_output", {rows, H}, ToTensorType<BFloat16>(p.prev_out));
-      test.AddInput<BFloat16>("prev_post_gate", {rows, C}, ToTensorType<BFloat16>(p.prev_gate));
-    } else {
-      test.AddOptionalInputEdge<BFloat16>();
-      test.AddOptionalInputEdge<BFloat16>();
-    }
-    test.AddOutput<BFloat16>("pre_output", {rows, H}, ToTensorType<BFloat16>(e.pre));
-    test.AddOutput<BFloat16>("post_gate", {rows, C}, ToTensorType<BFloat16>(e.gate));
-    test.AddOutput<BFloat16>("streams_out", {rows, K}, ToTensorType<BFloat16>(e.streams));
-    test.SetOutputTolerance(kBf16Tol, kBf16Tol);
-
-    SessionOptions so;
-    ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.hyper_connection_hc8", "1"));
-    std::vector<std::unique_ptr<IExecutionProvider>> providers;
-    providers.push_back(std::move(cuda));
-    test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+    RunHc8Problem(8, 2048, 256, prologue, prologue ? 79u : 73u);
   }
 }
 
+// Forces each hc8 decode launch path instead of the one the GPU selects by default: the non-cluster Tc8Hc8 kernels
+// (SM80+) and the cluster Hc8Tc8 kernels (SM90+ except SM121). ORT_TEST_ONLY_HC_REQUIRE_TC8 fails a run that falls
+// back to the generic kernels. Prefill rows above the fused limit run the cuBLAS fallback on the dequantized hc8
+// weights; every path is checked against the same hc8 reference.
+TEST(HyperConnectionLowRankMixTest, Hc8DecodeLaunchPathsAndCublasPrefill) {
+  if (!CudaHasBF16Support()) {
+    GTEST_SKIP() << "BFloat16 requires CUDA compute capability 8.0 or higher";
+  }
+  const int arch = GetCudaArchitecture();
+  const bool cluster_capable = arch >= 900 && !(arch / 100 == 12 && arch % 100 >= 10);
+  const std::pair<int64_t, int64_t> shapes[] = {{2560, 320}, {2048, 256}};
+  for (const auto& [hidden, rank] : shapes) {
+    for (bool prologue : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "hidden=" << hidden << " rank=" << rank << " prologue=" << prologue);
+      const unsigned seed = static_cast<unsigned>(hidden + rank + (prologue ? 1 : 0));
+      {
+        ScopedEnvironmentVariables env_vars({{"ORT_HC8_NONCLUSTER", "1"}, {"ORT_TEST_ONLY_HC_REQUIRE_TC8", "1"}});
+        RunHc8Problem(8, hidden, rank, prologue, seed);
+      }
+      if (cluster_capable) {
+        ScopedEnvironmentVariables env_vars({{"ORT_HC8_NONCLUSTER", "0"}, {"ORT_TEST_ONLY_HC_REQUIRE_TC8", "1"}});
+        RunHc8Problem(8, hidden, rank, prologue, seed);
+      }
+      RunHc8Problem(11, hidden, rank, prologue, seed);
+    }
+  }
+}
 TEST(HyperConnectionLowRankMixTest, UnfusedManyRows) {
   RunTest<MLFloat16>(9, 4, 16, 8, true, true, kFp16Tol);
   RunTest<MLFloat16>(9, 4, 16, 8, true, false, kFp16Tol);

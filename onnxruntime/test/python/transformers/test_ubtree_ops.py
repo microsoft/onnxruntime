@@ -79,6 +79,23 @@ def _cuda_compute_capability(ort) -> tuple[int, int] | None:
     return None
 
 
+def _cuda_sm_count() -> int | None:
+    """Returns the multiprocessor count of the first CUDA device, or None if it cannot be determined."""
+    names = (
+        ("cudart64_13.dll", "cudart64_12.dll") if sys.platform == "win32" else ("libcudart.so.13", "libcudart.so.12")
+    )
+    for name in names:
+        try:
+            cudart = ctypes.CDLL(name)
+        except OSError:
+            continue
+        count = ctypes.c_int()
+        # cudaDevAttrMultiProcessorCount = 16.
+        if cudart.cudaDeviceGetAttribute(ctypes.byref(count), 16, 0) == 0:
+            return count.value
+    return None
+
+
 def _load_ort_with_cuda_plugin():
     """Import onnxruntime (preferring ORT_BUILD_DIR when set) and ensure CUDA EP is available."""
     ort_bld = os.environ.get("ORT_BUILD_DIR", "")
@@ -233,11 +250,18 @@ def _short_gemm_worker():
         return
     capability = _cuda_compute_capability(ort)
     print(f"CAPABILITY {capability[0]}.{capability[1]}" if capability else "CAPABILITY unknown", flush=True)
+    run_bf16 = capability is None or capability[0] >= 8
+    if not run_bf16:
+        print("BF16 SKIP", flush=True)
 
     rng = np.random.default_rng(43)
-    # N=256 and N=5120 select 8 and 4 K-warps.
-    for n_cols in (256, 5120):
-        k_cols = 512
+    # The short GEMM uses 8 K-warps when N / 16 <= 3 * sm_count and 4 otherwise, so take one N on each side of that
+    # bound for this device (assume a large SM count when it is unknown). K = 17 * 128 gives every K-warp at least
+    # two iterations of its 128-wide K step loop.
+    sm_count = _cuda_sm_count() or 256
+    k_cols = 17 * 128
+    for n_cols in (256, 16 * (3 * sm_count + 16)):
+        print(f"SHAPE N={n_cols} K={k_cols} KWARPS={8 if n_cols // 16 <= 3 * sm_count else 4}", flush=True)
         weights = rng.integers(0, 256, (n_cols, k_cols // 32, 16), dtype=np.uint8)
         q = np.empty((n_cols, k_cols), dtype=np.float64)
         q[:, 0::2] = (weights & 0x0F).reshape(n_cols, k_cols // 2)
@@ -283,6 +307,8 @@ def _short_gemm_worker():
             expected = (a_fp16.astype(np.float64) @ deq_fp16.T).astype(np.float16)
             np.testing.assert_allclose(actual, expected, rtol=5e-3, atol=5e-3, err_msg=f"fp16 N={n_cols} M={m_rows}")
 
+        if not run_bf16:
+            continue
         # BF16-representable values make the graph's Cast to BF16 exact, so both paths see identical inputs.
         scales_bf16_f32 = _round_to_bf16(raw_scales)
         scales_bf16_u16 = (scales_bf16_f32.view(np.uint32) >> 16).astype(np.uint16)
@@ -321,7 +347,8 @@ def _short_gemm_worker():
             print(f"CASE bf16 N={n_cols} M={m_rows}", flush=True)
             (actual,) = sess_bf16.run(None, {"A": a_bf16})
             expected = a_bf16.astype(np.float64) @ deq_bf16.T
-            np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2, err_msg=f"bf16 N={n_cols} M={m_rows}")
+            # K = 2176 accumulates more BF16 rounding than K = 512 did; outputs reach ~4, where one BF16 step is 0.016.
+            np.testing.assert_allclose(actual, expected, rtol=3e-2, atol=3e-2, err_msg=f"bf16 N={n_cols} M={m_rows}")
     print("DONE", flush=True)
 
 
@@ -1200,16 +1227,22 @@ class TestUBTreeCudaOps(unittest.TestCase):
         # FP16 and BF16 INT4 MatMulNBits with 9 <= M <= 32 (both K-warp counts) must match the reference. The
         # Tensor-Core short GEMM covers every case on sm_12x and none elsewhere.
         receipts, capability = self._run_short_gemm_worker(None)
-        self.assertEqual(len(receipts), 2 * 2 * len(_SHORT_GEMM_ROWS))
+        self.assertEqual(len(receipts), self._short_gemm_case_count(capability))
         if capability != "unknown":
             on_sm12x = capability.startswith("12.")
             self.assertEqual(receipts, dict.fromkeys(receipts, on_sm12x), f"compute capability {capability}")
 
     def test_matmul_nbits_fp16_and_bf16_short_gemm_disabled_fallback(self):
         # ORT_INT4_TC_SHORT_GEMM=0 sends the same cases to the default dispatch, which must also match the reference.
-        receipts, _ = self._run_short_gemm_worker("0")
+        receipts, capability = self._run_short_gemm_worker("0")
         self.assertEqual(receipts, dict.fromkeys(receipts, False))
-        self.assertEqual(len(receipts), 2 * 2 * len(_SHORT_GEMM_ROWS))
+        self.assertEqual(len(receipts), self._short_gemm_case_count(capability))
+
+    @staticmethod
+    def _short_gemm_case_count(capability: str) -> int:
+        # Two N per dtype; the BF16 cases are skipped only on GPUs without BF16 support.
+        dtypes = 1 if capability != "unknown" and int(capability.split(".")[0]) < 8 else 2
+        return dtypes * 2 * len(_SHORT_GEMM_ROWS)
 
     def test_split_swiglu_single_input_fusion_and_vec128_bit_exact(self):
         # Verify Split(axis=-1) + Sigmoid + Mul + Mul fuses to 1-input SwiGLU (eliminating Split)
@@ -1460,6 +1493,41 @@ class TestUBTreeCudaOps(unittest.TestCase):
         np.testing.assert_array_equal(out_tree.view(np.uint16), out_ref.view(np.uint16))
         np.testing.assert_array_equal(pk_tree.view(np.uint16), pk_ref.view(np.uint16))
         np.testing.assert_array_equal(pv_tree.view(np.uint16), pv_ref.view(np.uint16))
+
+    def test_paged_attention_rejects_short_tree_row_beside_long_linear_row(self):
+        # The tree-capable backends size their launches by the batch's longest row, so a 4-token tree row next to a
+        # 40-token linear row exceeds the 32-token tree limit. The step must fail with an explicit error instead of
+        # applying the tree limit silently or running the linear row on a tree kernel.
+        nh, nkv, hd = 8, 4, 64
+        tree_len, linear_len = 4, 40
+        q_len = tree_len + linear_len
+        blk_size, num_blks = 256, 4
+        m = self._build_paged_attention_append_graph(
+            nh, nkv, hd, q_len, blk_size, num_blks, is_causal=1, with_tree=True
+        )
+        for vi in m.graph.input:
+            dims = vi.type.tensor_type.shape.dim
+            if vi.name == "cu":
+                dims[0].dim_param = "batch_plus_one"
+            elif vi.name in ("past", "bt"):
+                dims[0].dim_param = "batch"
+        sess = _make_cuda_session(self.ort, m)
+        if sess is None:
+            self.skipTest("CUDAExecutionProvider session unavailable")
+        base_feed, kc0, vc0 = self._paged_attention_append_feed(nh, nkv, hd, 0, q_len, blk_size, num_blks, seed=93)
+        feed = {
+            **base_feed,
+            "kc": kc0,
+            "vc": vc0,
+            "cu": np.array([0, tree_len, q_len], dtype=np.int32),
+            "past": np.zeros((2,), dtype=np.int32),
+            # Each sequence owns two blocks; the unused table entries are never read.
+            "bt": np.array([[0, 1, 0, 0], [2, 3, 0, 0]], dtype=np.int32),
+            "parents": np.array([-1, 0, 0, 1] + [-2] * linear_len, dtype=np.int32),
+        }
+        for meta in ([linear_len, linear_len, 0], [0, 0, 0]):
+            with self.subTest(meta=meta), self.assertRaisesRegex(Exception, "including linear rows"):
+                sess.run(None, {**feed, "meta": np.array(meta, dtype=np.int32)})
 
     def test_gated_delta_net_non_tree_state_update_capacity_33(self):
         # Non-tree GatedDeltaNet models with state_update_capacity > 32 must still load and execute on both

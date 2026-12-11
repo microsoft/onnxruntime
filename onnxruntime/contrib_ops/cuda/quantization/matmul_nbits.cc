@@ -1439,14 +1439,16 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // Unpack SM80 groupwise INT8 weights once into per-row INT8 + scales, quantize activation rows to INT8,
       // run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I), and apply the row/col scale epilogue.
       {
-        static const int w8a8_min_m_env =
-            ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_W8A8_MIN_M", -1);
-        const int w8a8_min_m = w8a8_min_m_env >= 0 ? w8a8_min_m_env : (sm_ == 120 ? 512 : 0);
+        const int w8a8_min_m = w8a8_min_m_env_ >= 0 ? w8a8_min_m_env_ : (sm_ == 120 ? 512 : 0);
         // quantize_rows_to_int8 needs 16-byte aligned A rows and the epilogue writes 8-byte vectors to Y;
         // tensors bound at an element offset fall back to the paths below.
         const bool w8a8_aligned = reinterpret_cast<uintptr_t>(a_data) % 16 == 0 &&
                                   reinterpret_cast<uintptr_t>(out_data) % 8 == 0;
-        if (w8a8_min_m > 0 && m >= w8a8_min_m && nbits_ == 8 && !has_zero_points_ && bias_data == nullptr &&
+        // Rounding activations to INT8 is only allowed when the node asks for INT8 compute (accuracy_level 4).
+        // With |a|, |w| <= 127 the INT32 accumulator cannot overflow while K <= (2^31 - 1) / 127^2.
+        constexpr int kW8A8MaxK = static_cast<int>(std::numeric_limits<int32_t>::max() / (127 * 127));
+        if (w8a8_min_m > 0 && m >= w8a8_min_m && nbits_ == 8 && accuracy_level_ == 4 && k <= kW8A8MaxK &&
+            !has_zero_points_ && bias_data == nullptr &&
             w8a8_aligned && !stream_is_capturing && !ctx->GetUseDeterministicCompute() &&
             FpAIntBPackingSmForKernel() == 80 &&
             n % 16 == 0 && k % 64 == 0 && static_cast<int64_t>(n) * k <= 128LL * 1024 * 1024) {
@@ -1530,6 +1532,24 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         }
       }
 
+      // The fpA_intB CUTLASS GEMM needs 16-byte aligned A and Y rows. A tensor bound at an element offset is staged
+      // through an aligned scratch copy instead of failing CUTLASS's alignment check.
+      const T* gemm_a_data = a_data;
+      CudaT* gemm_out_data = out_data;
+      IAllocatorUniquePtr<void> aligned_a;
+      IAllocatorUniquePtr<void> aligned_y;
+      const size_t a_bytes = static_cast<size_t>(m) * static_cast<size_t>(k) * sizeof(T);
+      const size_t y_bytes = static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(T);
+      if (reinterpret_cast<uintptr_t>(a_data) % 16 != 0) {
+        aligned_a = this->template GetScratchBuffer<void>(a_bytes, this->GetComputeStream(ctx));
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(aligned_a.get(), a_data, a_bytes, cudaMemcpyDeviceToDevice, stream));
+        gemm_a_data = static_cast<const T*>(aligned_a.get());
+      }
+      if (reinterpret_cast<uintptr_t>(out_data) % 16 != 0) {
+        aligned_y = this->template GetScratchBuffer<void>(y_bytes, this->GetComputeStream(ctx));
+        gemm_out_data = static_cast<CudaT*>(aligned_y.get());
+      }
+
       decltype(gemmProfiler_->getBestConfig(m, gemmId_)) bestTactic;
       int tactic_m = 0;
       IAllocatorUniquePtr<void> workspace_buffer;
@@ -1577,8 +1597,8 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
 #endif
         }
 
-        const T* chunk_a_data = a_data + static_cast<size_t>(row_start) * static_cast<size_t>(k);
-        CudaT* chunk_out_data = out_data + static_cast<size_t>(row_start) * static_cast<size_t>(n);
+        const T* chunk_a_data = gemm_a_data + static_cast<size_t>(row_start) * static_cast<size_t>(k);
+        CudaT* chunk_out_data = gemm_out_data + static_cast<size_t>(row_start) * static_cast<size_t>(n);
 
         if (bestTactic->enableCudaKernel) {
           void const* pre_quant_scale_ptr = nullptr;
@@ -1635,6 +1655,9 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         }
       }
 
+      if (gemm_out_data != out_data) {
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(out_data, gemm_out_data, y_bytes, cudaMemcpyDeviceToDevice, stream));
+      }
       return Status::OK();
     }
   }

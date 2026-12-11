@@ -740,6 +740,7 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunStartImpl(
   EXCEPTION_TO_STATUS_BEGIN
 
   auto* ep = static_cast<CudaEp*>(this_ptr);
+  ++onnxruntime::cuda::ThreadRunGeneration();
   onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
   const int64_t* decode_active_rows = nullptr;
   if (run_options != nullptr) {

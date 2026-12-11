@@ -1109,12 +1109,18 @@ class TestDynamicSparseAttentionKvStreaming(unittest.TestCase):
         b_ref = make_binding(ref_sess, ref_k.data_ptr(), ref_v.data_ptr(), ref_out)
         b_dut = make_binding(dut_sess, k_map.dev_ptr.value, v_map.dev_ptr.value, dut_out)
 
-        # 1. Warmup + capture on this thread.
+        def assert_outputs_match():
+            # The device-KV reference and the hot-cache decode path can dispatch different attention kernels that
+            # differ by ~1 BF16 ULP on some GPUs; stale hot-cache blocks would produce much larger errors.
+            torch.testing.assert_close(dut_out.float(), ref_out.float(), atol=1e-2, rtol=1e-2)
+
+        # 1. Warmup + capture on this thread, after the PyTorch-created inputs are ready.
+        torch.cuda.synchronize()
         for _ in range(2):
             ref_sess.run_with_iobinding(b_ref)
             dut_sess.run_with_iobinding(b_dut)
         torch.cuda.synchronize()
-        self.assertTrue(torch.equal(ref_out.view(torch.uint16), dut_out.view(torch.uint16)))
+        assert_outputs_match()
 
         # 2. Eager step from another thread that overwrites tokens [32, 36) inside a resident block.
         eager_ro = ort.RunOptions()
@@ -1140,17 +1146,19 @@ class TestDynamicSparseAttentionKvStreaming(unittest.TestCase):
         if not rejected:
             ref_sess.run_with_iobinding(make_binding(ref_sess, ref_k.data_ptr(), ref_v.data_ptr(), ref_out), eager_ro)
             torch.cuda.synchronize()
-            self.assertTrue(torch.equal(ref_out.view(torch.uint16), dut_out.view(torch.uint16)))
+            assert_outputs_match()
 
-        # 3. Replay on this thread; the selection still covers the overwritten block.
+        # 3. Replay on this thread; the selection still covers the overwritten block. The graph sessions run on their
+        # own streams and run_with_iobinding does not wait for these PyTorch updates, so finish them first.
         seqlens.fill_(136 + rows - 1)
         q.normal_()
         k.normal_()
         v.normal_()
+        torch.cuda.synchronize()
         ref_sess.run_with_iobinding(b_ref)
         dut_sess.run_with_iobinding(b_dut)
         torch.cuda.synchronize()
-        self.assertTrue(torch.equal(ref_out.view(torch.uint16), dut_out.view(torch.uint16)))
+        assert_outputs_match()
 
         k_map.close()
         v_map.close()

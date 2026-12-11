@@ -276,6 +276,7 @@ class MatMulNBits final : public CudaKernel {
     ORT_ENFORCE(Status::OK() == info.GetAttr<int64_t>("N", &N_));
     ORT_ENFORCE(Status::OK() == info.GetAttr<int64_t>("block_size", &block_size_));
     ORT_ENFORCE(Status::OK() == info.GetAttr<int64_t>("bits", &nbits_));
+    accuracy_level_ = info.GetAttrOrDefault<int64_t>("accuracy_level", 0);
     ORT_ENFORCE(block_size_ > 0, "block_size must be greater than zero");
     // The op schema and matmul_nbits_helper::CheckInputs accept bits in {2, 4, 8}. Keep this in
     // lockstep with the widths the CUDA kernels actually implement: without it a node with an
@@ -524,6 +525,10 @@ class MatMulNBits final : public CudaKernel {
   int64_t N_;
   int64_t block_size_;
   int64_t nbits_;
+  // MatMulNBits accuracy_level: 4 is the only level that permits INT8 activations.
+  int64_t accuracy_level_{0};
+  // ORT_FPA_INTB_W8A8_MIN_M: minimum M for the W8A8 INT8 prefill path; -1 keeps the per-architecture default.
+  int w8a8_min_m_env_{ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_W8A8_MIN_M", -1)};
   int sm_{0};
   bool column_wise_quant_blk_{true};
 
