@@ -4,11 +4,19 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
+#include "core/providers/webgpu/nn/subgroup_matrix_conv.h"
+#include "core/providers/webgpu/vendor/intel/intel_device_info.h"
+#include "core/providers/webgpu/vendor/intel/math/gemm_subgroup_utils.h"
+#include "core/providers/webgpu/vendor/intel/math/subgroup_matrix_tiling_selector.h"
+#include "core/providers/webgpu/webgpu_context.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "default_providers.h"
@@ -249,33 +257,248 @@ TEST(SubgroupMatrixConv, GatherVectorWidths) {
   RunConvTest(/*N=*/1, /*Cin=*/3, /*H=*/12, /*W=*/12, /*Cout=*/32, /*kh=*/2, /*kw=*/8);
 }
 
-// Outputs large enough (>= 24 tiles of 128x64) for the Intel Xe3-LPG selector to
-// pick the shared-memory staged tiling; other devices run the direct tiling, which
-// must match the same reference.
-TEST(SubgroupMatrixConv, Staged) {
-  // Full tiles.
-  RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/64, /*W=*/64, /*Cout=*/64, /*kh=*/3, /*kw=*/3,
-              /*stride=*/1, /*pad=*/1);
-  // Partial M and N tiles (zero-filled staging, bounds-checked write-out) with a bias.
-  RunConvTest(/*N=*/1, /*Cin=*/32, /*H=*/61, /*W=*/59, /*Cout=*/70, /*kh=*/3, /*kw=*/3,
-              /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/true);
-  // Cin % 16 != 0: a 32 deep K slice spans several taps. Stride 2.
-  RunConvTest(/*N=*/1, /*Cin=*/20, /*H=*/129, /*W=*/127, /*Cout=*/64, /*kh=*/2, /*kw=*/2,
-              /*stride=*/2, /*pad=*/0);
-  // Dilation and batch > 1, with N smaller than the tile.
-  RunConvTest(/*N=*/2, /*Cin=*/16, /*H=*/48, /*W=*/48, /*Cout=*/32, /*kh=*/3, /*kw=*/3,
-              /*stride=*/1, /*pad=*/2, /*dilation=*/2);
-  // Non-constant weight (transposed to OHWI every run).
-  RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/64, /*W=*/64, /*Cout=*/64, /*kh=*/3, /*kw=*/3,
-              /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/false,
-              /*activation=*/"", /*activation_params=*/{},
-              /*abs_err=*/0.06f, /*rel_err=*/0.02f, /*weight_is_initializer=*/false);
+namespace {
+
+// One Conv of the large-output suites below.
+struct LargeConvCase {
+  const char* what;
+  int64_t N, Cin, H, W, Cout, kh, kw, stride, pad, dilation;
+  bool has_bias;
+  const char* activation;  // "" for a plain Conv; any other value runs FusedConv (contrib ops)
+  bool weight_is_initializer;
+  bool hwio;  // the weight reaches the kernel prepacked as HWIO (FusedConv, see SharedPrepackHWIO)
+};
+
+// The implicit GEMM the kernel sees: M = out_h * out_w, N = Cout, K = kh * kw * Cin.
+struct GemmShape {
+  uint32_t M, N, K, batch;
+};
+
+GemmShape GemmShapeOf(const LargeConvCase& c) {
+  const int64_t out_h = (c.H + 2 * c.pad - c.dilation * (c.kh - 1) - 1) / c.stride + 1;
+  const int64_t out_w = (c.W + 2 * c.pad - c.dilation * (c.kw - 1) - 1) / c.stride + 1;
+  return {static_cast<uint32_t>(out_h * out_w), static_cast<uint32_t>(c.Cout),
+          static_cast<uint32_t>(c.kh * c.kw * c.Cin), static_cast<uint32_t>(c.N)};
+}
+
+// Mirrors the operand alignment SubgroupMatrixConvImpl::Compute requires for the staged
+// mode: Cin for the vec4 im2col gather, and Cout for an HWIO weight's vec4 copy.
+bool StagedOperandsAligned(const LargeConvCase& c) {
+  return c.Cin % 4 == 0 && (!c.hwio || c.Cout % 4 == 0);
+}
+
+void RunLargeConvCase(const LargeConvCase& c) {
+  SCOPED_TRACE(c.what);
+  RunConvTest(c.N, c.Cin, c.H, c.W, c.Cout, c.kh, c.kw, c.stride, c.pad, c.dilation, c.has_bias,
+              c.activation, /*activation_params=*/{}, /*abs_err=*/0.06f, /*rel_err=*/0.02f,
+              c.weight_is_initializer);
+}
+
+// Shapes the Xe3-LPG selector gives the shared-memory staged tiling: outputs of at least
+// 24 tiles of 128x64 (384 hardware subgroups / 16 per workgroup), K a multiple of 16 and
+// at least 64, Cin % 4 == 0 and, for HWIO, Cout % 4 == 0.
+std::vector<LargeConvCase> StagedConvCases() {
+  std::vector<LargeConvCase> cases = {
+      {"full tiles", 1, 16, 64, 64, 64, 3, 3, 1, 1, 1, false, "", true, false},
+      // Partial M and N tiles (zero-filled staging, bounds-checked write-out) with a bias.
+      {"partial M and N tiles, bias", 1, 32, 61, 59, 70, 3, 3, 1, 1, 1, true, "", true, false},
+      // Cin % 16 != 0: a 32 deep K slice spans several taps. Stride 2.
+      {"K slice spans taps, stride 2", 1, 20, 129, 127, 64, 2, 2, 2, 0, 1, false, "", true, false},
+      // Dilation and batch > 1, with N smaller than the tile.
+      {"dilation, batch 2, N < tile", 2, 16, 48, 48, 32, 3, 3, 1, 2, 2, false, "", true, false},
+      // Non-constant weight (transposed to OHWI every run).
+      {"non-constant weight", 1, 16, 64, 64, 64, 3, 3, 1, 1, 1, false, "", false, false},
+  };
 #if !defined(DISABLE_CONTRIB_OPS)
-  // HWIO weight (see SharedPrepackHWIO), with a partial N tile and a bias.
-  RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/64, /*W=*/64, /*Cout=*/68, /*kh=*/3, /*kw=*/3,
-              /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/true,
-              /*activation=*/"HardSwish");
+  // HWIO weight, with a partial N tile and a bias.
+  cases.push_back({"HWIO weight, partial N tile, bias", 1, 16, 64, 64, 68, 3, 3, 1, 1, 1, true, "HardSwish", true, true});
 #endif
+  return cases;
+}
+
+// Large outputs that must stay on the direct tiling, each missing one staged requirement.
+std::vector<LargeConvCase> DirectOnlyConvCases() {
+  std::vector<LargeConvCase> cases = {
+      // Cin % 4 != 0 (vec2 gather): the staged gather needs vec4 along cin. K = 80.
+      {"Cin % 4 != 0", 1, 10, 130, 130, 64, 2, 4, 1, 0, 1, false, "", true, false},
+      // K = 48 < 64: most of each 32 deep slice would be zero fill.
+      {"K < 64", 1, 12, 130, 130, 64, 2, 2, 1, 0, 1, false, "", true, false},
+  };
+#if !defined(DISABLE_CONTRIB_OPS)
+  // HWIO with Cout % 4 != 0: the staged weight copy is vec4 along N.
+  cases.push_back({"HWIO, Cout % 4 != 0", 1, 16, 64, 64, 66, 3, 3, 1, 1, 1, true, "HardSwish", true, true});
+#endif
+  return cases;
+}
+
+}  // namespace
+
+// Device independent: the staged shapes and the shapes that must stay on the direct tiling
+// both have to match the reference. Where the staged tiling is unavailable (any device but
+// Xe3-LPG) this only exercises the fallback; StagedPath below is what requires the staged
+// shader to run.
+TEST(SubgroupMatrixConv, LargeOutputsMatchReference) {
+  for (const auto& c : StagedConvCases()) {
+    RunLargeConvCase(c);
+  }
+  for (const auto& c : DirectOnlyConvCases()) {
+    RunLargeConvCase(c);
+  }
+}
+
+// Device independent: which problems get the staged tiling, and what it needs from the device.
+TEST(SubgroupMatrixConvStagedTiling, SelectedForStagedShapesOnXe3Lpg) {
+  for (const auto& c : StagedConvCases()) {
+    SCOPED_TRACE(c.what);
+    ASSERT_TRUE(StagedOperandsAligned(c));
+    const GemmShape g = GemmShapeOf(c);
+    const auto tiling =
+        webgpu::intel::SelectConvStagedTiling(webgpu::intel::gpu_arch::kXe3Lpg, g.M, g.N, g.K, g.batch);
+    ASSERT_TRUE(tiling.has_value());
+    EXPECT_EQ(tiling->tile_m, 128u);
+    EXPECT_EQ(tiling->tile_n, 64u);
+    EXPECT_EQ(tiling->split_k, 1u);
+    EXPECT_EQ(tiling->sg_grid_m, 8u);
+    EXPECT_EQ(tiling->sg_grid_n, 2u);
+    EXPECT_EQ(tiling->tile_k, 32u);
+    // A device at the WebGPU limits the kernel needs (512 invocations, 16 KB) takes it.
+    wgpu::Limits limits{};
+    limits.maxComputeInvocationsPerWorkgroup = 512;
+    limits.maxComputeWorkgroupSizeX = 512;
+    limits.maxComputeWorkgroupStorageSize = 16384;
+    EXPECT_TRUE(webgpu::IsConvStagedTilingSupported(limits, *tiling, c.hwio));
+  }
+}
+
+TEST(SubgroupMatrixConvStagedTiling, LeftToDirectTilingOtherwise) {
+  using namespace webgpu::intel;
+  for (const auto& c : DirectOnlyConvCases()) {
+    SCOPED_TRACE(c.what);
+    const GemmShape g = GemmShapeOf(c);
+    // Either the selector declines, or Compute() does for the operand alignment.
+    const bool selected = SelectConvStagedTiling(gpu_arch::kXe3Lpg, g.M, g.N, g.K, g.batch).has_value();
+    EXPECT_FALSE(selected && StagedOperandsAligned(c));
+  }
+
+  constexpr auto kXe3Lpg = gpu_arch::kXe3Lpg;
+  // Other architectures keep the direct tiling.
+  EXPECT_FALSE(SelectConvStagedTiling(gpu_arch::kXeLpg, 4096, 64, 144, 1).has_value());
+  EXPECT_FALSE(SelectConvStagedTiling("xe-2lpg", 4096, 64, 144, 1).has_value());
+  EXPECT_FALSE(SelectConvStagedTiling("", 4096, 64, 144, 1).has_value());
+  // K < 64, and K not a multiple of the 16 deep subgroup-matrix block.
+  EXPECT_FALSE(SelectConvStagedTiling(kXe3Lpg, 16384, 64, 48, 1).has_value());
+  EXPECT_FALSE(SelectConvStagedTiling(kXe3Lpg, 16384, 64, 72, 1).has_value());
+  EXPECT_TRUE(SelectConvStagedTiling(kXe3Lpg, 16384, 64, 64, 1).has_value());
+  // The 128x64 tile grid has to fill the hardware's subgroups; batch counts toward it.
+  constexpr uint32_t kSubgroupsPerTile = 16;
+  const uint32_t min_tiles = (HwSubgroups(kXe3Lpg) + kSubgroupsPerTile - 1) / kSubgroupsPerTile;
+  EXPECT_TRUE(SelectConvStagedTiling(kXe3Lpg, min_tiles * 128, 64, 144, 1).has_value());
+  EXPECT_FALSE(SelectConvStagedTiling(kXe3Lpg, (min_tiles - 1) * 128, 64, 144, 1).has_value());
+  EXPECT_TRUE(SelectConvStagedTiling(kXe3Lpg, (min_tiles / 2) * 128, 64, 144, 2).has_value());
+}
+
+TEST(SubgroupMatrixConvStagedTiling, DeviceLimitGate) {
+  const webgpu::SubgroupMatrixTiling staged{128, 64, /*split_k=*/1, /*sg_grid_m=*/8, /*sg_grid_n=*/2, /*tile_k=*/32};
+  auto limits = [](uint32_t invocations, uint32_t size_x, uint32_t storage_bytes) {
+    wgpu::Limits l{};
+    l.maxComputeInvocationsPerWorkgroup = invocations;
+    l.maxComputeWorkgroupSizeX = size_x;
+    l.maxComputeWorkgroupStorageSize = storage_bytes;
+    return l;
+  };
+  for (const bool hwio : {false, true}) {
+    SCOPED_TRACE(hwio ? "HWIO" : "OHWI");
+    // 512 invocations; the f16 output tile (128 x 64 x 2 bytes = 16 KB) outsizes the A and B slices.
+    EXPECT_TRUE(webgpu::IsConvStagedTilingSupported(limits(512, 512, 16384), staged, hwio));
+    EXPECT_TRUE(webgpu::IsConvStagedTilingSupported(limits(1024, 1024, 65536), staged, hwio));
+    // The WebGPU default workgroup size limit (256) and one byte too little shared memory.
+    EXPECT_FALSE(webgpu::IsConvStagedTilingSupported(limits(256, 256, 65536), staged, hwio));
+    EXPECT_FALSE(webgpu::IsConvStagedTilingSupported(limits(512, 256, 65536), staged, hwio));
+    EXPECT_FALSE(webgpu::IsConvStagedTilingSupported(limits(1024, 1024, 16383), staged, hwio));
+  }
+
+  // Tilings the shader cannot express are declined whatever the device offers.
+  const wgpu::Limits roomy = limits(1024, 1024, 65536);
+  auto supported = [&](auto&& mutate) {
+    webgpu::SubgroupMatrixTiling t = staged;
+    mutate(t);
+    return webgpu::IsConvStagedTilingSupported(roomy, t, /*b_is_hwio=*/false);
+  };
+  EXPECT_TRUE(supported([](auto&) {}));
+  EXPECT_FALSE(supported([](auto& t) { t.split_k = 2; }));
+  EXPECT_FALSE(supported([](auto& t) { t.tile_k = 0; }));
+  EXPECT_FALSE(supported([](auto& t) { t.tile_k = 24; }));   // not a multiple of the 16 deep block
+  EXPECT_FALSE(supported([](auto& t) { t.tile_k = 48; }));   // 512 threads cannot split 12 vec4 columns evenly
+  EXPECT_FALSE(supported([](auto& t) { t.tile_m = 256; }));  // 4 subgroup matrices per subgroup along M
+  EXPECT_FALSE(supported([](auto& t) { t.tile_n = 128; }));  // 4 along N
+  EXPECT_FALSE(supported([](auto& t) { t.sg_grid_m = 0; }));
+}
+
+namespace {
+
+// The adapter facts the staged tiling keys on.
+struct StagedConvDevice {
+  std::string architecture;
+  wgpu::Limits limits;
+};
+
+// The device StagedPath runs on, or why the staged shader cannot run here.
+std::optional<StagedConvDevice> GetStagedConvDevice(std::string& skip_reason) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) {
+    skip_reason = "WebGPU execution provider is not available.";
+    return std::nullopt;
+  }
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId());
+  const auto& adapter = context.AdapterInfo();
+  if (std::string_view{adapter.vendor} != std::string_view{"intel"} ||
+      std::string_view{adapter.architecture} != webgpu::intel::gpu_arch::kXe3Lpg) {
+    skip_reason = "the staged Conv tiling targets Intel Xe3-LPG.";
+    return std::nullopt;
+  }
+  const bool size_control = context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl);
+  const auto& device_configs = context.SubgroupMatrixConfigs();
+  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) || !size_control ||
+      !webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+          {device_configs.configs, device_configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+          size_control, {{kF16, kF16, 8, 16, 16, 32, false}})) {
+    skip_reason = "the staged Conv tiling needs the 8x16x16 F16 subgroup-matrix config with subgroup size control.";
+    return std::nullopt;
+  }
+  return StagedConvDevice{std::string{std::string_view{adapter.architecture}}, context.DeviceLimits()};
+}
+
+}  // namespace
+
+// Requires the staged shader to run: on an Xe3-LPG device with the subgroup-matrix config
+// and enough workgroup size / shared memory, every case below must get the staged tiling
+// (a selector or limit-gate regression fails here instead of silently running the direct
+// tiling) and match the reference. Skips on any other device.
+TEST(SubgroupMatrixConv, StagedPath) {
+  std::string skip_reason;
+  const auto device = GetStagedConvDevice(skip_reason);
+  if (!device) {
+    GTEST_SKIP() << skip_reason;
+  }
+
+  const auto cases = StagedConvCases();
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.what);
+    ASSERT_TRUE(StagedOperandsAligned(c));
+    const GemmShape g = GemmShapeOf(c);
+    const auto tiling = webgpu::intel::SelectConvStagedTiling(device->architecture, g.M, g.N, g.K, g.batch);
+    ASSERT_TRUE(tiling.has_value()) << "the Xe3-LPG selector no longer picks the staged tiling";
+    ASSERT_GT(tiling->tile_k, 0u);
+    if (!webgpu::IsConvStagedTilingSupported(device->limits, *tiling, c.hwio)) {
+      GTEST_SKIP() << "device limits (workgroup size " << device->limits.maxComputeInvocationsPerWorkgroup
+                   << ", shared memory " << device->limits.maxComputeWorkgroupStorageSize
+                   << " bytes) are too low for the staged tiling.";
+    }
+  }
+  for (const auto& c : cases) {
+    RunLargeConvCase(c);
+  }
 }
 
 // Padding and strides: the im2col gather must return zero outside the input.

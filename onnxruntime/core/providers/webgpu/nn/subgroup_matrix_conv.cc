@@ -31,7 +31,7 @@ constexpr uint32_t kSubgroupMatrixSubgroupSize = 32;
 
 // Max sg_mat_c<mi>_<ni> per subgroup the WGSL template unrolls in direct mode
 // (mi < 8, ni < 4); a larger tiling would be accepted by the selector but silently
-// mis-computed. Staged mode unrolls at most 2x2, enforced by IsStagedTilingSupported.
+// mis-computed. Staged mode unrolls at most 2x2, enforced by IsConvStagedTilingSupported.
 constexpr uint32_t kMaxSgMatCountM = 8;
 constexpr uint32_t kMaxSgMatCountN = 4;
 
@@ -56,11 +56,13 @@ std::optional<SubgroupMatrixConfig> GetSupportedConfig(const ComputeContextBase&
   return config;
 }
 
+}  // namespace
+
 // Kernel limits of the staged mode (8x16x16 config, 32-lane subgroups): split_k 1,
 // at most 2x2 subgroup matrices per subgroup, tile_k a multiple of sg_mat_k that
 // spreads its vec4 columns evenly over the workgroup, and the workgroup size and
 // shared memory (the template's scratch) within the device limits.
-bool IsStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatrixTiling& t, bool b_is_hwio) {
+bool IsConvStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatrixTiling& t, bool b_is_hwio) {
   constexpr uint32_t kM = 8, kN = 16, kK = 16;
   const uint32_t cell_m = kM * t.sg_grid_m;
   const uint32_t cell_n = kN * t.sg_grid_n;
@@ -79,6 +81,8 @@ bool IsStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatrixTil
   return threads <= limits.maxComputeInvocationsPerWorkgroup && threads <= limits.maxComputeWorkgroupSizeX &&
          scratch_bytes <= limits.maxComputeWorkgroupStorageSize;
 }
+
+namespace {
 
 Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelper& input_src,
                                  uint32_t sg_mat_count_m, uint32_t sg_mat_count_n,
@@ -191,7 +195,7 @@ class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::Co
     std::optional<SubgroupMatrixTiling> tiling;
     if (staged_tiling_selector_ && cin % 4 == 0 && (!b_hwio_layout || N % 4 == 0)) {
       tiling = staged_tiling_selector_(context, M, N, K, batch);
-      if (tiling && !IsStagedTilingSupported(context.DeviceLimits(), *tiling, b_hwio_layout)) {
+      if (tiling && !IsConvStagedTilingSupported(context.DeviceLimits(), *tiling, b_hwio_layout)) {
         LOGS_DEFAULT(VERBOSE) << "SubgroupMatrixConv staged tiling dropped, using the direct tiling: tile="
                               << tiling->tile_m << "x" << tiling->tile_n << " tile_k=" << tiling->tile_k
                               << " sg_grid=" << tiling->sg_grid_m << "x" << tiling->sg_grid_n

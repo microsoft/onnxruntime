@@ -224,6 +224,8 @@ SubgroupMatrixTiling SelectConvTiling(uint32_t N, uint32_t K) {
   return tiling;
 }
 
+}  // namespace
+
 // Conv staged tiling: 128x64 output tiles on an 8x2 grid of subgroups (512
 // invocations, 2x2 subgroup matrices each) sharing each 32 deep im2col A slice
 // and weight slice through workgroup memory. Tuned on Xe3-LPG against 64x64,
@@ -244,8 +246,6 @@ std::optional<SubgroupMatrixTiling> SelectConvStagedTiling(std::string_view arch
   }
   return SubgroupMatrixTiling{kTileM, kTileN, /*split_k=*/1, kGridM, kGridN, /*tile_k=*/32};
 }
-
-}  // namespace
 
 SubgroupMatrixTilingSelector CreateSubgroupMatrixTilingSelector(
     const ComputeContextBase& context) {

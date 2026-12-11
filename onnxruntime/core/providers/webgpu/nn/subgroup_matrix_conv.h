@@ -10,6 +10,7 @@
 #include "core/framework/tensor_shape.h"
 #include "core/providers/webgpu/compute_context.h"
 #include "core/providers/webgpu/math/subgroup_matrix_config.h"
+#include "core/providers/webgpu/math/subgroup_matrix_tiling.h"
 #include "core/providers/webgpu/nn/conv.h"
 #include "core/providers/webgpu/nn/fuse_utils.h"
 #include "core/providers/webgpu/program.h"
@@ -77,6 +78,12 @@ class SubgroupMatrixConvProgram final : public Program<SubgroupMatrixConvProgram
   const uint32_t tile_k_;
   const Activation activation_;
 };
+
+// Whether the staged shader (tile_k > 0) can run `tiling` within `limits`: the
+// template's fixed 8x16x16 / 32-lane shape, and its workgroup size and shared
+// memory (scratch sized for an HWIO or OHWI weight slice) within the device limits.
+// Compute() falls back to the direct tiling when this is false. Exposed for tests.
+bool IsConvStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatrixTiling& tiling, bool b_is_hwio);
 
 // Eligibility: fp16, channels-last, group == 1, a 4D non-1x1 kernel, a device
 // reporting the 8x16x16 F16 subgroup-matrix config, and K = kernel_h * kernel_w *
