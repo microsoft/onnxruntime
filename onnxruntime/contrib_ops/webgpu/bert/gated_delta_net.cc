@@ -326,6 +326,8 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
   const auto* dt_bias = context.Input(8);
   const auto* capture_count = context.Input(9);
   const auto* state_update_active = context.Input(10);
+  ORT_RETURN_IF(context.InputCount() > 11 && (context.Input(11) != nullptr || context.Input(12) != nullptr),
+                "GatedDeltaNet: pending_state_update is not implemented on WebGPU");
 
   const bool needs_decay = update_rule_ == GatedDeltaNetUpdateRule::Gated ||
                            update_rule_ == GatedDeltaNetUpdateRule::GatedDelta;

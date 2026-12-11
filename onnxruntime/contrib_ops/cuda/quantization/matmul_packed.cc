@@ -13,6 +13,8 @@
 
 #include "contrib_ops/cpu/quantization/gguf_quant_tables.h"
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
+#include "contrib_ops/cuda/quantization/fast_walsh_hadamard.h"
+#include "contrib_ops/cuda/quantization/matmul_packed_ptq1.h"
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
 #include "core/providers/cuda/cuda_common.h"
@@ -124,6 +126,9 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
   if constexpr (std::is_same_v<T, BFloat16>) {
     ORT_ENFORCE(GetDeviceProp().major >= 8, "MatMulPacked BF16 requires compute capability 8.0 or higher");
     ORT_THROW_IF_ERROR(GetMatMulPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_));
+  } else if (GetDeviceProp().major >= 8) {
+    // FP16 never takes the BF16-only paths; the flag also gates the SM80+ PTQ1_0 / Q4_0 fast paths.
+    ORT_THROW_IF_ERROR(GetMatMulPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_));
   }
   const std::string policy = info.GetConfigOptions().GetConfigOrDefault(
       kOrtSessionOptionsCudaMatMulPackedAllowUnroundedGemv, "0");
@@ -158,6 +163,16 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
   } else {
     ORT_THROW("MatMulPacked: unsupported activation_type=", act);
   }
+  input_hadamard_block_size_ = info.GetAttrOrDefault<int64_t>("input_hadamard_block_size", 0);
+  if (input_hadamard_block_size_ != 0) {
+    ORT_ENFORCE(!is_trellis_, "MatMulPacked input_hadamard_block_size is not supported with trellis packed types");
+    ORT_ENFORCE(input_hadamard_block_size_ > 0 && input_hadamard_block_size_ <= 4096 &&
+                    (input_hadamard_block_size_ & (input_hadamard_block_size_ - 1)) == 0 &&
+                    k_ % input_hadamard_block_size_ == 0,
+                "MatMulPacked input_hadamard_block_size must be a power of two in [1, 4096] dividing K, got ",
+                input_hadamard_block_size_);
+    input_hadamard_inv_sqrt_ = static_cast<float>(std::pow(static_cast<double>(input_hadamard_block_size_), -0.5));
+  }
 }
 
 template <typename T>
@@ -167,7 +182,11 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* global_scale = context->InputCount() > 2 ? context->Input<Tensor>(2) : nullptr;
   const Tensor* trellis_pre = context->InputCount() > 3 ? context->Input<Tensor>(3) : nullptr;
   const Tensor* trellis_post = context->InputCount() > 4 ? context->Input<Tensor>(4) : nullptr;
+  const Tensor* hadamard_signs = context->InputCount() > 5 ? context->Input<Tensor>(5) : nullptr;
   ORT_RETURN_IF_NOT(a != nullptr && b != nullptr, "MatMulPacked requires inputs A and B");
+  ORT_RETURN_IF_NOT(hadamard_signs == nullptr ||
+                        (input_hadamard_block_size_ > 0 && hadamard_signs->Shape() == TensorShape({k_})),
+                    "MatMulPacked input_hadamard_signs requires input_hadamard_block_size and shape [K]");
   if (!is_trellis_) {
     ORT_RETURN_IF_NOT(trellis_pre == nullptr && trellis_post == nullptr,
                       "MatMulPacked trellis side inputs require a supported native EXL3 packed_type");
@@ -307,6 +326,20 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   params.fp32_prefill = !is_bf16 && ggml_type_ != gguf_quant::kGgmlTypeF16;
   params.is_bf16 = is_bf16;
 
+  IAllocatorUniquePtr<uint8_t> scratch_h;
+  if (input_hadamard_block_size_ > 0) {
+    const float* signs = hadamard_signs != nullptr ? hadamard_signs->Data<float>() : nullptr;
+    if (matmul_packed_ptq1::CanFuseInputHadamard(params, input_hadamard_block_size_, m)) {
+      params.input_hadamard_block = static_cast<int>(input_hadamard_block_size_);
+      params.input_hadamard_signs = signs;
+    } else {
+      scratch_h = GetScratchBuffer<uint8_t>(a->SizeInBytes(), GetComputeStream(context));
+      ORT_RETURN_IF_ERROR(LaunchFastWalshHadamardCuda(
+          Stream(context), a_data, signs, nullptr, scratch_h.get(), is_bf16 ? 16 : 10, m, k_,
+          static_cast<int>(input_hadamard_block_size_), input_hadamard_inv_sqrt_));
+      a_data = scratch_h.get();
+    }
+  }
   size_t workspace_bytes = 0;
   ORT_RETURN_IF_ERROR(GetMatMulPackedWorkspaceBytes(params, m, workspace_bytes));
 

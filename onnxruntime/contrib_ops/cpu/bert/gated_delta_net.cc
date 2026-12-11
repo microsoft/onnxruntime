@@ -331,6 +331,17 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
                           state_update_active->Shape()[0] == 1,
                       "state_update_active must be [1]");
   }
+  const Tensor* pending_state_update = context->Input<Tensor>(11);
+  const Tensor* pending_count = context->Input<Tensor>(12);
+  ORT_RETURN_IF_NOT((pending_state_update == nullptr) == (pending_count == nullptr),
+                    "pending_state_update and pending_count must be provided together");
+  if (pending_count != nullptr) {
+    ORT_RETURN_IF_NOT(state_update_capacity_ > 0,
+                      "pending_state_update requires a positive state_update_capacity");
+    ORT_RETURN_IF_NOT(initial_state != nullptr, "pending_state_update requires initial_state");
+    ORT_RETURN_IF_NOT(pending_count->Shape().NumDimensions() == 1 && pending_count->Shape()[0] == batch,
+                      "pending_count must be [batch]");
+  }
 
   const int out_heads = std::max(num_heads_q, num_heads_v);
   TensorShapeVector out_dims(q_shape.GetDims().begin(), q_shape.GetDims().begin() + token_dims);
@@ -348,6 +359,15 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
                                       static_cast<int64_t>(num_heads_k) * head_size_qk +
                                       static_cast<int64_t>(num_heads_v) * head_size_v);
   Tensor* state_update = context->Output(2, TensorShape{batch, state_update_width});
+  if (pending_state_update != nullptr) {
+    ORT_RETURN_IF_NOT(pending_state_update->Shape().NumDimensions() == 2 &&
+                          pending_state_update->Shape()[0] == batch &&
+                          pending_state_update->Shape()[1] == state_update_width,
+                      "pending_state_update must be [batch, ", state_update_width, "]");
+    ORT_RETURN_IF_NOT(final_state != nullptr, "pending_state_update requires the present_state output");
+  }
+  const float* pending_data = pending_state_update != nullptr ? pending_state_update->Data<float>() : nullptr;
+  const int32_t* pending_count_data = pending_count != nullptr ? pending_count->Data<int32_t>() : nullptr;
 
   const bool capture_active =
       state_update_capacity_ > 0 &&
@@ -416,6 +436,26 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
         } else {
           std::fill(S.begin(), S.end(), 0.0f);
         }
+        if (pending_count_data != nullptr) {
+          const int pending = std::max(0, std::min(pending_count_data[b], state_update_capacity_));
+          const float* row_base = pending_data + static_cast<int64_t>(b) * state_update_width;
+          const int64_t key_offset = static_cast<int64_t>(state_update_capacity_) * decay_capture_width;
+          const int64_t delta_offset =
+              key_offset + static_cast<int64_t>(state_update_capacity_) * num_heads_k * head_size_qk;
+          for (int t = 0; t < pending; ++t) {
+            const float* p_key = row_base + key_offset + (static_cast<int64_t>(t) * num_heads_k + hk) * head_size_qk;
+            const float* p_delta = row_base + delta_offset + (static_cast<int64_t>(t) * num_heads_v + hv) * head_size_v;
+            for (int v_idx = 0; v_idx < head_size_v; ++v_idx) {
+              float* s_row = S.data() + static_cast<size_t>(v_idx) * head_size_qk;
+              for (int k_idx = 0; k_idx < head_size_qk; ++k_idx) {
+                const float p_decay = decay_per_key_dim
+                                          ? row_base[(static_cast<int64_t>(t) * num_heads_v + hv) * head_size_qk + k_idx]
+                                          : row_base[static_cast<int64_t>(t) * num_heads_v + hv];
+                s_row[k_idx] = std::fma(p_key[k_idx], p_delta[v_idx], s_row[k_idx] * p_decay);
+              }
+            }
+          }
+        }
 
         std::vector<float> q_vec(static_cast<size_t>(head_size_qk));
         std::vector<float> k_vec(static_cast<size_t>(head_size_qk));
@@ -423,9 +463,15 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
         std::vector<float> delta_vec(static_cast<size_t>(head_size_v));
 
         int captured = 0;
+        int raw_capped = 0;
         if (capture_count_data != nullptr && state_update_capacity_ > 0) {
-          captured = std::max(0, std::min({capture_count_data[b], state_update_capacity_,
-                                           static_cast<int>(seq_len)}));
+          raw_capped = std::max(0, std::min(capture_count_data[b], state_update_capacity_));
+          captured = std::min(raw_capped, static_cast<int>(seq_len));
+        }
+        const bool deferred_row =
+            pending_count_data != nullptr && seq_len > 0 && raw_capped == static_cast<int>(seq_len);
+        if (deferred_row && final_state_data != nullptr) {
+          std::memcpy(final_state_data + state_offset, S.data(), S.size() * sizeof(float));
         }
 
         for (int64_t t = 0; t < seq_len; ++t) {
@@ -551,7 +597,7 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
           }
         }
 
-        if (final_state_data != nullptr) {
+        if (final_state_data != nullptr && !deferred_row) {
           std::memcpy(final_state_data + state_offset, S.data(), S.size() * sizeof(float));
         }
       },

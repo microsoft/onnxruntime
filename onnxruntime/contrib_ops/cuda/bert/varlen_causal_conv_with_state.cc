@@ -95,6 +95,8 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   const Tensor* residual_tensor = context->InputCount() > 8 ? context->Input<Tensor>(8) : nullptr;
   const Tensor* base_final_state_tensor = context->InputCount() > 9 ? context->Input<Tensor>(9) : nullptr;
   const Tensor* base_state_update_tensor = context->InputCount() > 10 ? context->Input<Tensor>(10) : nullptr;
+  const Tensor* pending_state_update_tensor = context->InputCount() > 11 ? context->Input<Tensor>(11) : nullptr;
+  const Tensor* pending_count_tensor = context->InputCount() > 12 ? context->Input<Tensor>(12) : nullptr;
 
   ORT_RETURN_IF_NOT(input_tensor != nullptr, "input is required");
   ORT_RETURN_IF_NOT(weight_tensor != nullptr, "weight is required");
@@ -239,6 +241,17 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
       state_slice_offset_ != 0 ||
       base_final_state_tensor != nullptr ||
       base_state_update_tensor != nullptr;
+  ORT_RETURN_IF_NOT((pending_state_update_tensor == nullptr) == (pending_count_tensor == nullptr),
+                    "pending_state_update and pending_count must be provided together");
+  if (pending_count_tensor != nullptr) {
+    ORT_RETURN_IF(use_extended || kernel_delta_tensor != nullptr,
+                  "pending state updates are not supported with dynamic or extended conv features");
+    ORT_RETURN_IF_NOT(state_update_capacity_ > 0, "pending state updates require state_update_capacity > 0");
+    ORT_RETURN_IF_NOT(pending_state_update_tensor->Shape() == state_update_shape,
+                      "pending_state_update must have shape ", state_update_shape.ToString());
+    ORT_RETURN_IF_NOT(pending_count_tensor->Shape() == TensorShape({batch_size_64}),
+                      "pending_count must have shape (", batch_size_64, ")");
+  }
   ORT_RETURN_IF(use_extended && previous_mask_tensor != nullptr,
                 "VarlenCausalConvWithState previous_mask is not supported with extended conv features");
 
@@ -309,7 +322,9 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
       state_update_capacity_,
       kernel_delta_tensor ? reinterpret_cast<const CudaT*>(kernel_delta_tensor->Data<T>()) : nullptr,
       previous_mask_tensor ? reinterpret_cast<const CudaT*>(previous_mask_tensor->Data<T>()) : nullptr,
-      projected_taps, groups, group_size_, delta_offset_, ext_ptr);
+      projected_taps, groups, group_size_, delta_offset_, ext_ptr,
+      pending_state_update_tensor ? reinterpret_cast<const CudaT*>(pending_state_update_tensor->Data<T>()) : nullptr,
+      pending_count_tensor ? pending_count_tensor->Data<int32_t>() : nullptr);
 }
 
 }  // namespace cuda

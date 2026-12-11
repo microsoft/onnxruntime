@@ -38,6 +38,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.EngramGate">com.microsoft.EngramGate</a>
   * <a href="#com.microsoft.ExpandDims">com.microsoft.ExpandDims</a>
   * <a href="#com.microsoft.FastGelu">com.microsoft.FastGelu</a>
+  * <a href="#com.microsoft.FastWalshHadamard">com.microsoft.FastWalshHadamard</a>
   * <a href="#com.microsoft.FusedConv">com.microsoft.FusedConv</a>
   * <a href="#com.microsoft.FusedGemm">com.microsoft.FusedGemm</a>
   * <a href="#com.microsoft.FusedMatMul">com.microsoft.FusedMatMul</a>
@@ -2305,6 +2306,50 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.FastWalshHadamard"></a><a name="com.microsoft.fastwalshhadamard">**com.microsoft.FastWalshHadamard**</a>
+
+  Applies a blockwise normalized Sylvester Fast Walsh-Hadamard Transform (FWHT) along the last dimension of X. The last dimension K must be divisible by block_size N. The input is partitioned into K/N consecutive, non-overlapping blocks of size N, and an independent Sylvester Hadamard transform is applied to each block. For each block j:
+  Y_j = post_scale_j * H_N(X_j * pre_scale_j) / sqrt(N), where H_N is the recursively constructed Sylvester Hadamard matrix and * denotes elementwise multiplication. pre_scale and post_scale, when provided, are FP32 vectors of shape [K] broadcast across all leading dimensions. All scaling, butterfly operations, and normalization are computed in float32. The result is cast to the input element type.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>block_size</tt> : int (required)</dt>
+<dd>Hadamard block size (power of two in [1, 4096]) dividing the last dimension K.</dd>
+</dl>
+
+#### Inputs (1 - 3)
+
+<dl>
+<dt><tt>X</tt> : T</dt>
+<dd>Input tensor of shape [..., K].</dd>
+<dt><tt>pre_scale</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 scale/sign vector of shape [K] applied before H_block.</dd>
+<dt><tt>post_scale</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 scale/sign vector of shape [K] applied after H_block.</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>Y</tt> : T</dt>
+<dd>Transformed output tensor of shape [..., K].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Activation type.</dd>
+<dt><tt>Tscale</tt> : tensor(float)</dt>
+<dd>FP32 rotation sign/scale type.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.FusedConv"></a><a name="com.microsoft.fusedconv">**com.microsoft.FusedConv**</a>
 
   The fused convolution operator schema is the same as Conv besides it includes an attribute
@@ -2639,6 +2684,17 @@ This version of the operator has been available since version 1 of the 'com.micr
   engine that cannot emit compact updates. Omitting it preserves the conservative behavior of
   treating capture as active.
   
+  Deferred state updates. The optional inputs `pending_state_update` (same layout and width as
+  `state_update`) and `pending_count` (`[batch_size]` int32) must be given together and require
+  `initial_state`, `final_state` and a positive C. Request b first folds its first
+  `min(pending_count[b], C)` pending transitions into `initial_state` with the replay rule above, then
+  runs its tokens from that state. When capture is active and covers every token of request b
+  (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
+  transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
+  the captured `state_update` as the next call's `pending_state_update`. Other requests write the state
+  after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
+  without a separate state replay pass.
+  
   Recurrence, per value head, with S the [head_size_qk x head_size_v] state:
   
     S_t = exp(g_t) S_{t-1} + k_t (beta_t (v_t - exp(g_t) S_{t-1}^T k_t))^T
@@ -2695,7 +2751,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>One of: 'linear', 'gated', 'delta', 'gated_delta'. Default is 'gated_delta'.</dd>
 </dl>
 
-#### Inputs (1 - 11)
+#### Inputs (1 - 13)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -2720,6 +2776,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Number of leading local token transitions to capture for each request, shape (batch_size). Clamped on device to [0, min(state_update_capacity, sequence_length)]. Required exactly when state_update_capacity is positive.</dd>
 <dt><tt>state_update_active</tt> (optional) : TI</dt>
 <dd>CPU int32 control with shape (1). Zero disables transition capture, ignores capture_count, and produces a zero-filled state_update. Omission is conservative.</dd>
+<dt><tt>pending_state_update</tt> (optional) : TS</dt>
+<dd>Deferred transitions in the state_update layout, shape (batch_size, state_update width). Provided together with pending_count; enables the deferred state-update mode.</dd>
+<dt><tt>pending_count</tt> (optional) : TI</dt>
+<dd>Number of leading pending transitions to fold into initial_state for each request, shape (batch_size). Clamped on device to [0, state_update_capacity].</dd>
 </dl>
 
 #### Outputs (1 - 3)
@@ -5322,7 +5382,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 ### <a name="com.microsoft.MatMulPacked"></a><a name="com.microsoft.matmulpacked">**com.microsoft.MatMulPacked**</a>
 
   Matrix multiplication Y = A @ B^T where B is a 2D block-packed weight tensor.
-  For block-packed formats, complete dequantized weights are rounded to A's dtype before multiplication by default. For those formats, CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. For F16 weights with BF16 activations, M <= 8 and N <= 256, the small-N CUDA GEMV always uses the original F16 weights regardless of this option. Block-packed prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, including when using float32 scratch buffers. Trellis formats use their own factored scales and rotations with FP16-rounded rotated activations and codebook values, independent of this option; on SM89 and SM120/SM121, Trellis prefill can use FP16 partial accumulation before FP32 reduction. Kernel reduction orders can still differ. CUDA execution requires weights in device memory.
+  For block-packed formats, complete dequantized weights are rounded to A's dtype before multiplication by default. For those formats, CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. For F16 weights with BF16 activations, M <= 8 and N <= 256, the small-N CUDA GEMV always uses the original F16 weights regardless of this option. Block-packed prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, including when using float32 scratch buffers. Trellis formats use their own factored scales and rotations with FP16-rounded rotated activations and codebook values, independent of this option; on SM89 and SM120/SM121, Trellis prefill can use FP16 partial accumulation before FP32 reduction. On SM80+ CUDA, PTQ1_0 quantizes activations per 32 elements to INT8 and accumulates in INT32 for all M, independent of this option (see the format contract). Kernel reduction orders can still differ. CUDA execution requires weights in device memory.
   Supported format IDs and their stable byte layouts are defined in the [packed-weight format contract](https://github.com/microsoft/onnxruntime/blob/main/docs/PackedWeightFormats.md).
 
 #### Version
@@ -5338,6 +5398,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Output dimension.</dd>
 <dt><tt>activation_type</tt> : string</dt>
 <dd>Optional epilogue activation applied after rounding Y to T1: 'none' (default), 'relu2' ('relu_squared' alias), 'silu' ('swish' alias), or 'softcap'.</dd>
+<dt><tt>input_hadamard_block_size</tt> : int</dt>
+<dd>Optional block size (power of two in [1, 4096] dividing K; 0 = none, the default) of a normalized Sylvester Fast Walsh-Hadamard Transform applied to A first, exactly as com.microsoft.FastWalshHadamard(A, input_hadamard_signs) with that block_size, including rounding the transformed A to T1. Not supported with trellis packed types.</dd>
 <dt><tt>output_dtype</tt> : int</dt>
 <dd>Optional TensorProto::DataType override for output Y (0 = same as A, 1 = FLOAT, or A's native type: 10 = FLOAT16 when A is FLOAT16, 16 = BFLOAT16 when A is BFLOAT16).</dd>
 <dt><tt>packed_type</tt> : int (required)</dt>
@@ -5348,7 +5410,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, 0] used for native EXL3 (111..118, 122, 123); each side is 0 (identity) or 1 with block=128, shards=1.</dd>
 </dl>
 
-#### Inputs (2 - 5)
+#### Inputs (2 - 6)
 
 <dl>
 <dt><tt>A</tt> : T1</dt>
@@ -5361,6 +5423,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional FP32 input signs/scales [K] for native EXL3 trellis-coded weights.</dd>
 <dt><tt>trellis_post</tt> (optional) : Tscale</dt>
 <dd>Optional FP32 output signs/scales [N] for native EXL3 trellis-coded weights.</dd>
+<dt><tt>input_hadamard_signs</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 signs/scales [K] multiplied into A before the input Hadamard (the pre_scale of FastWalshHadamard); requires input_hadamard_block_size.</dd>
 </dl>
 
 #### Outputs
@@ -10075,6 +10139,16 @@ This version of the operator has been available since version 1 of the 'com.micr
   new inputs retains the original static-weight behavior. An omitted capture_count must occupy
   input position 5 as an empty name when the new inputs are supplied.
   The CPU and WebGPU implementations reject dynamic mode rather than ignoring these operands.
+  
+  Deferred state updates: when pending_state_update (same shape as state_update) and pending_count
+  (int32, shape (batch_size)) are supplied, each request first shifts min(pending_count[b],
+  state_update_capacity) pending input values (slots [0, n) of pending_state_update[b]) into its
+  initial_state window. When state_update is produced and clamp(capture_count[b], 0,
+  state_update_capacity) equals the request's sequence length, final_state for that request holds
+  this post-pending window, before the request's own tokens; the caller is expected to supply the
+  captured values as the next call's pending updates. Otherwise final_state is the state after the
+  request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
+  implementation rejects them.
 
 #### Version
 
@@ -10105,7 +10179,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Total channel width of final_state / state_update when packing multiple convolutions (0 = same as input channels).</dd>
 </dl>
 
-#### Inputs (5 - 11)
+#### Inputs (5 - 13)
 
 <dl>
 <dt><tt>input</tt> : T</dt>
@@ -10130,6 +10204,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional state carrier [batch_size, total_state_channels, pad] supplying channels [0, state_slice_offset).</dd>
 <dt><tt>base_state_update</tt> (optional) : T</dt>
 <dd>Optional state_update carrier [batch_size, state_update_capacity, total_state_channels] supplying channels [0, state_slice_offset).</dd>
+<dt><tt>pending_state_update</tt> (optional) : T</dt>
+<dd>Optional pending transition values with the same shape as state_update that are applied to initial_state before this call's tokens.</dd>
+<dt><tt>pending_count</tt> (optional) : M</dt>
+<dd>Optional device int32 tensor with shape (batch_size): number of leading pending_state_update slots to apply per request. Required exactly when pending_state_update is present.</dd>
 </dl>
 
 #### Outputs (2 - 3)

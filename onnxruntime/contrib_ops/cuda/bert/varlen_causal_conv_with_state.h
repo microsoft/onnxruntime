@@ -80,7 +80,9 @@ Status LaunchVarlenCausalConvWithStateKernel(
     int groups = 0,
     int group_size = 1,
     int delta_offset = 0,
-    const VarlenCausalConvExtendedParams* ext = nullptr);
+    const VarlenCausalConvExtendedParams* ext = nullptr,
+    const T* pending_state_update = nullptr,  // [batch_size, state_update_capacity, channels] or nullptr
+    const int32_t* pending_count = nullptr);  // [batch_size], device-resident, or nullptr
 
 }  // namespace cuda
 }  // namespace contrib

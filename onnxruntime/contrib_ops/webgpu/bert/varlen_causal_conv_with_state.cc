@@ -97,7 +97,9 @@ Status VarlenCausalConvWithState::ComputeInternal(ComputeContext& context) const
   ORT_RETURN_IF(context.Input(6) != nullptr || context.Input(7) != nullptr ||
                     (context.InputCount() > 8 && context.Input(8) != nullptr) ||
                     (context.InputCount() > 9 && context.Input(9) != nullptr) ||
-                    (context.InputCount() > 10 && context.Input(10) != nullptr),
+                    (context.InputCount() > 10 && context.Input(10) != nullptr) ||
+                    (context.InputCount() > 11 && context.Input(11) != nullptr) ||
+                    (context.InputCount() > 12 && context.Input(12) != nullptr),
                 "WebGPU VarlenCausalConvWithState does not support dynamic/extended conv inputs (CUDA only)");
   const Tensor* input = context.Input(0);   // (total_tokens, channels)
   const Tensor* weight = context.Input(1);  // (channels, 1, kernel_size)

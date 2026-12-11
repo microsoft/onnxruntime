@@ -5550,6 +5550,16 @@ Dynamic mode requires kernel_size=2, dilation=1, activation='none', and no bias.
 new inputs retains the original static-weight behavior. An omitted capture_count must occupy
 input position 5 as an empty name when the new inputs are supplied.
 The CPU and WebGPU implementations reject dynamic mode rather than ignoring these operands.
+
+Deferred state updates: when pending_state_update (same shape as state_update) and pending_count
+(int32, shape (batch_size)) are supplied, each request first shifts min(pending_count[b],
+state_update_capacity) pending input values (slots [0, n) of pending_state_update[b]) into its
+initial_state window. When state_update is produced and clamp(capture_count[b], 0,
+state_update_capacity) equals the request's sequence length, final_state for that request holds
+this post-pending window, before the request's own tokens; the caller is expected to supply the
+captured values as the next call's pending updates. Otherwise final_state is the state after the
+request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
+implementation rejects them.
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
@@ -5653,6 +5663,16 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "base_state_update",
                "Optional state_update carrier [batch_size, state_update_capacity, total_state_channels] supplying channels [0, state_slice_offset).",
                "T", OpSchema::Optional)
+        .Input(11,
+               "pending_state_update",
+               "Optional pending transition values with the same shape as state_update that are applied to "
+               "initial_state before this call's tokens.",
+               "T", OpSchema::Optional)
+        .Input(12,
+               "pending_count",
+               "Optional device int32 tensor with shape (batch_size): number of leading pending_state_update "
+               "slots to apply per request. Required exactly when pending_state_update is present.",
+               "M", OpSchema::Optional)
         .Output(0,
                 "output",
                 "Token-major convolution output with the same shape as input.",
@@ -6238,6 +6258,17 @@ disabled, `capture_count` is ignored, `state_update` is zero-filled, and the pla
 engine that cannot emit compact updates. Omitting it preserves the conservative behavior of
 treating capture as active.
 
+Deferred state updates. The optional inputs `pending_state_update` (same layout and width as
+`state_update`) and `pending_count` (`[batch_size]` int32) must be given together and require
+`initial_state`, `final_state` and a positive C. Request b first folds its first
+`min(pending_count[b], C)` pending transitions into `initial_state` with the replay rule above, then
+runs its tokens from that state. When capture is active and covers every token of request b
+(`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
+transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
+the captured `state_update` as the next call's `pending_state_update`. Other requests write the state
+after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
+without a separate state replay pass.
+
 Recurrence, per value head, with S the [head_size_qk x head_size_v] state:
 
   S_t = exp(g_t) S_{t-1} + k_t (beta_t (v_t - exp(g_t) S_{t-1}^T k_t))^T
@@ -6342,6 +6373,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(10, "state_update_active",
                "CPU int32 control with shape (1). Zero disables transition capture, ignores "
                "capture_count, and produces a zero-filled state_update. Omission is conservative.",
+               "TI", OpSchema::Optional)
+        .Input(11, "pending_state_update",
+               "Deferred transitions in the state_update layout, shape (batch_size, state_update width). "
+               "Provided together with pending_count; enables the deferred state-update mode.",
+               "TS", OpSchema::Optional)
+        .Input(12, "pending_count",
+               "Number of leading pending transitions to fold into initial_state for each request, shape "
+               "(batch_size). Clamped on device to [0, state_update_capacity].",
                "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Output, shape (total_tokens, max(num_heads_q, num_heads_v), head_size_v)", "T")

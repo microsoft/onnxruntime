@@ -218,6 +218,37 @@ __global__ void VarlenCausalConvDecodeKernel(
   output[static_cast<int64_t>(b) * channels + c] = from_float<T>(sum);
 }
 
+// Deferred state updates: a request starts from its stored window shifted by the first
+// pending_count[b] pending input values (pending layout [batch, state_update_capacity, channels]).
+template <typename T>
+struct ConvPending {
+  const T* values = nullptr;
+  const int32_t* count = nullptr;
+};
+
+template <typename T>
+__device__ __forceinline__ int ConvPendingCount(const ConvPending<T>& pending, int b, int state_update_capacity) {
+  return pending.count == nullptr ? 0 : max(0, min(pending.count[b], state_update_capacity));
+}
+
+// Element i of a channel-major ([channel][pad]) state tile that starts at tile_first_channel of request b.
+template <typename T>
+__device__ __forceinline__ T StageWindowElement(const T* initial_state, const ConvPending<T>& pending, int n,
+                                                int b, int64_t tile_first_channel, int channels, int pad,
+                                                int state_update_capacity, int64_t i) {
+  const int64_t state_tile_offset = (static_cast<int64_t>(b) * channels + tile_first_channel) * pad;
+  if (n == 0) {
+    return initial_state[state_tile_offset + i];
+  }
+  const int64_t ct = i / pad;
+  const int j = static_cast<int>(i - ct * pad) + n;
+  if (j < pad) {
+    return initial_state[state_tile_offset + ct * pad + j];
+  }
+  return pending.values[(static_cast<int64_t>(b) * state_update_capacity + (j - pad)) * channels +
+                        tile_first_channel + ct];
+}
+
 template <typename T>
 __device__ __forceinline__ T ReadStateOrInput(
     const T* __restrict__ input,
@@ -259,7 +290,8 @@ __global__ void VarlenCausalConvKernel(
     int kernel_size,
     int dilation,
     bool apply_silu,
-    int state_update_capacity) {
+    int state_update_capacity,
+    ConvPending<T> pending) {
   const int tid = threadIdx.x;
   const int channel_tiles = static_cast<int>(
       (static_cast<int64_t>(channels) + blockDim.x - 1) / blockDim.x);
@@ -303,8 +335,12 @@ __global__ void VarlenCausalConvKernel(
     // Keep this read in the same block that writes final_state below. CUDA
     // provides no cross-block ordering, so splitting token work across blocks
     // would race when initial_state and final_state alias.
+    const int pending_n = ConvPendingCount(pending, b, state_update_capacity);
     for (int64_t i = tid; i < staged_elements; i += blockDim.x) {
-      staged_state[i] = initial_state[state_tile_offset + i];
+      staged_state[i] = pending_n == 0
+                            ? initial_state[state_tile_offset + i]
+                            : StageWindowElement(initial_state, pending, pending_n, b, tile_first_channel, channels,
+                                                 pad, state_update_capacity, i);
     }
     __syncthreads();
   }
@@ -340,9 +376,14 @@ __global__ void VarlenCausalConvKernel(
   // final_state is always fully written, including when local_length < pad.
   // This block staged the corresponding initial_state tile before any write,
   // which is required by the documented same-allocation contract.
+  // A deferred row (every token captured) keeps the window it started from; the caller applies its
+  // captured inputs as pending updates on the next step.
+  const bool deferred_row = pending.count != nullptr && state_update != nullptr &&
+                            min(capture_count[b], state_update_capacity) == local_length;
   for (int k = 0; k < pad; ++k) {
     final_state[state_offset + k] =
-        ReadStateOrInput(input, channel_state, start, channels, c, pad, local_length - pad + k);
+        deferred_row ? channel_state[k]
+                     : ReadStateOrInput(input, channel_state, start, channels, c, pad, local_length - pad + k);
   }
 }
 
@@ -370,7 +411,8 @@ __global__ void VarlenCausalConvPrefixAndStateKernel(
     int kernel_size,
     int dilation,
     bool apply_silu,
-    int state_update_capacity) {
+    int state_update_capacity,
+    ConvPending<T> pending) {
   const int tid = threadIdx.x;
   const int channel_tiles = static_cast<int>(
       (static_cast<int64_t>(channels) + blockDim.x - 1) / blockDim.x);
@@ -408,8 +450,12 @@ __global__ void VarlenCausalConvPrefixAndStateKernel(
     const int64_t staged_elements = static_cast<int64_t>(active_channels) * pad;
     const int64_t state_tile_offset =
         (static_cast<int64_t>(b) * channels + tile_first_channel) * pad;
+    const int pending_n = ConvPendingCount(pending, b, state_update_capacity);
     for (int64_t i = tid; i < staged_elements; i += blockDim.x) {
-      staged_state[i] = initial_state[state_tile_offset + i];
+      staged_state[i] = pending_n == 0
+                            ? initial_state[state_tile_offset + i]
+                            : StageWindowElement(initial_state, pending, pending_n, b, tile_first_channel, channels,
+                                                 pad, state_update_capacity, i);
     }
     __syncthreads();
   }
@@ -441,9 +487,14 @@ __global__ void VarlenCausalConvPrefixAndStateKernel(
     return;
   }
 
+  // A deferred row (every token captured) keeps the window it started from; the caller applies its
+  // captured inputs as pending updates on the next step.
+  const bool deferred_row = pending.count != nullptr && state_update != nullptr &&
+                            min(capture_count[b], state_update_capacity) == local_length;
   for (int k = 0; k < pad; ++k) {
     final_state[state_offset + k] =
-        ReadStateOrInput(input, channel_state, start, channels, c, pad, local_length - pad + k);
+        deferred_row ? channel_state[k]
+                     : ReadStateOrInput(input, channel_state, start, channels, c, pad, local_length - pad + k);
   }
 }
 
@@ -1206,7 +1257,16 @@ Status LaunchVarlenCausalConvWithStateKernel(
     int groups,
     int group_size,
     int delta_offset,
-    const VarlenCausalConvExtendedParams* ext) {
+    const VarlenCausalConvExtendedParams* ext,
+    const T* pending_state_update,
+    const int32_t* pending_count) {
+  ConvPending<T> pending;
+  pending.values = pending_state_update;
+  pending.count = pending_count;
+  ORT_RETURN_IF_NOT((pending_state_update == nullptr) == (pending_count == nullptr),
+                    "VarlenCausalConvWithState pending_state_update and pending_count must be set together");
+  ORT_RETURN_IF(pending_count != nullptr && (ext != nullptr || kernel_delta != nullptr || state_update_capacity <= 0),
+                "VarlenCausalConvWithState pending state updates require the basic conv path and a positive capacity");
   if (ext != nullptr) {
     ORT_RETURN_IF_NOT(kernel_size >= 1 && kernel_size <= 8 && dilation == 1,
                       "VarlenCausalConvWithState extended mode requires kernel_size in 1..8 and dilation=1");
@@ -1339,7 +1399,8 @@ Status LaunchVarlenCausalConvWithStateKernel(
     return CUDA_CALL(cudaGetLastError());
   }
 
-  if (all_ones) {
+  // The single-token kernel reads the stored window directly; pending updates use the staged kernel.
+  if (all_ones && pending_count == nullptr) {
     const int64_t batch_channels = static_cast<int64_t>(batch_size) * channels;
     ORT_RETURN_IF_NOT(batch_channels <= std::numeric_limits<int>::max(),
                       "VarlenCausalConvWithState: batch_size * channels exceeds INT_MAX");
@@ -1397,7 +1458,7 @@ Status LaunchVarlenCausalConvWithStateKernel(
                                                 shared_memory_bytes, stream>>>(
           input, weight, bias, initial_state, output, final_state, state_update,
           cu_seqlens, capture_count, batch_size, total_tokens, channels, kernel_size, dilation,
-          apply_silu, state_update_capacity);
+          apply_silu, state_update_capacity, pending);
       CUDA_RETURN_IF_ERROR(cudaGetLastError());
       const dim3 body_grid(static_cast<unsigned int>(channel_tiles),
                            static_cast<unsigned int>(token_tiles));
@@ -1412,7 +1473,7 @@ Status LaunchVarlenCausalConvWithStateKernel(
                               shared_memory_bytes, stream>>>(
       input, weight, bias, initial_state, output, final_state, state_update,
       cu_seqlens, capture_count, batch_size, total_tokens, channels, kernel_size, dilation,
-      apply_silu, state_update_capacity);
+      apply_silu, state_update_capacity, pending);
   return CUDA_CALL(cudaGetLastError());
 }
 
@@ -1420,20 +1481,20 @@ template Status LaunchVarlenCausalConvWithStateKernel<float>(
     cudaStream_t, const float*, const float*, const float*, const float*,
     float*, float*, float*, const int32_t*, const int32_t*,
     int, int, bool, int, int, int, bool, int, int, const float*, const float*, int, int, int, int,
-    const VarlenCausalConvExtendedParams*);
+    const VarlenCausalConvExtendedParams*, const float*, const int32_t*);
 
 template Status LaunchVarlenCausalConvWithStateKernel<half>(
     cudaStream_t, const half*, const half*, const half*, const half*,
     half*, half*, half*, const int32_t*, const int32_t*,
     int, int, bool, int, int, int, bool, int, int, const half*, const half*, int, int, int, int,
-    const VarlenCausalConvExtendedParams*);
+    const VarlenCausalConvExtendedParams*, const half*, const int32_t*);
 
 template Status LaunchVarlenCausalConvWithStateKernel<__nv_bfloat16>(
     cudaStream_t, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*,
     const int32_t*, const int32_t*, int, int, bool, int, int, int, bool, int, int,
     const __nv_bfloat16*, const __nv_bfloat16*, int, int, int, int,
-    const VarlenCausalConvExtendedParams*);
+    const VarlenCausalConvExtendedParams*, const __nv_bfloat16*, const int32_t*);
 
 }  // namespace cuda
 }  // namespace contrib

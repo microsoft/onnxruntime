@@ -129,6 +129,13 @@ bool TryMatchEligibleMember(Graph& graph, Node& node, CandidateMember& out) {
     }
   }
 
+  // The fused group op has no input Hadamard; leave such nodes to MatMulPacked (which rejects them for trellis types).
+  int64_t input_hadamard_block_size = 0;
+  if (!GetIntAttrOrDefault(node, "input_hadamard_block_size", 0, input_hadamard_block_size) ||
+      input_hadamard_block_size != 0) {
+    return false;
+  }
+
   int64_t had_flags = 0;
   if (!ParseSupportedTrellisHadFlags(node, n, had_flags)) return false;
 

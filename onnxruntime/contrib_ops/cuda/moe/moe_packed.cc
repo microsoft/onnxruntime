@@ -6976,7 +6976,8 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
   }
   ORT_ENFORCE(info.GetAttr<int64_t>("down_type", &down_type_).IsOK(), "MoEPacked requires down_type");
   const auto is_type_ok = [](int64_t gt) {
-    return gguf_quant::IsGgmlTypeSupported(gt) || gt == gguf_quant::kGgmlTypeNVFP4
+    return (gguf_quant::IsGgmlTypeSupported(gt) && gt != gguf_quant::kGgmlTypePTQ1_0) ||
+           gt == gguf_quant::kGgmlTypeNVFP4
 #if defined(USE_TRELLIS)
            || gguf_quant::IsExl3MoEType(gt)
 #endif
