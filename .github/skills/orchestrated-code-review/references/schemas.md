@@ -8,11 +8,6 @@ Formats used by the `orchestrated-code-review` skill.
 <session-storage>/reviews/<change>-<head>/
   plan.yaml
   ledger.md
-  raw/
-    <domain>.json
-    adversarial.json
-  verification/
-    <candidate>.json         # critical and high candidates only
   final-report.md
 ```
 
@@ -77,26 +72,6 @@ Derive contracts from the change rather than from a fixed list. Examples:
 - **Tests and CI:** mapping from changed behavior to tests; which lanes execute versus only build the tests; tests that
   skip or fall back silently.
 
-## Candidate
-
-```json
-{
-  "id": "DOMAIN-1",
-  "origin": "<domain-id | adversarial | lead>",
-  "category": "correctness | missing-test | maintainability",
-  "severity": "critical | high | medium | low",
-  "location": { "file": "path/to/file.cc", "line": 123 },
-  "trigger": "Concrete reachable conditions",
-  "impact": "Observable consequence",
-  "correction": "Actionable correction",
-  "evidence": ["path/to/file.cc:123", "path/to/caller.cc:45"],
-  "root_cause_key": "stable-root-cause-name"
-}
-```
-
-Optional fields, used only when they add clarity: `expected`, `actual`, `configuration`, `interface` (a contract ID),
-and `test_gap` (a test that would expose the issue).
-
 ## Ledger (`ledger.md`)
 
 The lead records every candidate from merge through final disposition, including rejected candidates:
@@ -108,54 +83,3 @@ The lead records every candidate from merge through final disposition, including
 
 Disposition is `accepted`, `validation gap`, `unresolved`, `rejected`, or `merged into <ID>`. Validation is how the
 candidate was checked: `runtime-tested`, `build-only`, `static`, or `not checked`.
-
-## Specialist artifact (`raw/<domain>.json`)
-
-```json
-{
-  "domain": "<domain-id>",
-  "coverage": [
-    {
-      "item": "<assigned focus area, contract, or interface>",
-      "status": "covered | partial | not-covered",
-      "evidence": [],
-      "note": ""
-    }
-  ],
-  "unreviewed_paths": [],
-  "configurations": [
-    {
-      "configuration": "<combination>",
-      "support": "supported | unsupported | unknown",
-      "validation": "runtime-tested | build-only | statically-reviewed | not-checked",
-      "evidence": []
-    }
-  ],
-  "discovered_outside_assignment": [],
-  "assumptions": [],
-  "candidates": [],
-  "no_findings": false
-}
-```
-
-The adversarial artifact (`raw/adversarial.json`) has `candidates`, `uncovered_configurations`, and, when design review
-was requested, `justified_complexity` notes.
-
-## Verification (`verification/<candidate>.json`)
-
-Written only for critical and high candidates. Other verifications are recorded in the ledger.
-
-```json
-{
-  "candidate": "DOMAIN-1",
-  "verifier": "<agent id>",
-  "verdict": "valid | unconfirmed | invalid",
-  "reach": "<common path, or the specific supported configurations affected>",
-  "proof": "Code-based reasoning with head-revision file:line references",
-  "trigger_reachable": true,
-  "impact_observable": true,
-  "introduced_or_exposed": true,
-  "correction_preserves_constraints": true,
-  "narrower_correction_or_test": ""
-}
-```

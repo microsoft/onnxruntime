@@ -20,8 +20,9 @@ and independent verification controls false positives.
 
 Load these references only when the corresponding step needs them:
 
-- [`references/schemas.md`](references/schemas.md) - review plan, candidate, and verification formats.
-- [`references/prompts.md`](references/prompts.md) - specialist, adversarial, and verifier prompts.
+- [`references/schemas.md`](references/schemas.md) - review plan and ledger formats.
+- [`references/prompts.md`](references/prompts.md) - specialist, adversarial, and verifier prompts, including what
+  each report must contain.
 
 ## When to use
 
@@ -36,9 +37,7 @@ the user that the orchestrated review was not performed.
 2. Keep the current agent as lead. It owns scope, specialist coordination, coverage, verification, and the final
    report. Launch specialists directly rather than delegating the lead role to a nested agent. If the session context
    is already long, recommend starting the review in a fresh session.
-3. Keep the lead's context small. Subagents write full results to review artifacts and return only compact summaries.
-   Launch artifact-writing subagents as an agent type that can write files. Returning an artifact inline puts all of
-   it in the lead's context, so use that only as a last resort; the lead then saves it at the assigned path.
+3. Keep reports concise and return them directly to the lead.
 4. Give each subagent only the context it needs, including the specific guidance files that apply to it. Do not give
    specialists the full plan or ask them to discover applicable guidance themselves.
 5. Do not expose one specialist's conclusions to another.
@@ -127,19 +126,19 @@ Rules:
 ## 3. Run specialist reviews
 
 Launch specialists in parallel using the specialist prompt in [`references/prompts.md`](references/prompts.md). Give
-each one its domain's focus areas, paths, contracts, interfaces, configurations, guidance files, head-revision access,
-and artifact path. Limit returned summaries to about 300 words.
+each one its domain's focus areas, paths, contracts, interfaces, configurations, guidance files, and head-revision
+access. Ask for one concise report directly to the lead.
 
 While specialists run, the lead traces only the cross-boundary contracts it owns.
 
 ## 4. Audit coverage
 
-When specialist summaries return:
+When specialist reports return:
 
 1. Add contracts and dependencies that specialists discovered outside their assignments to the plan, with owners.
-2. Check that every planned focus area, path, contract, and configuration was covered, using each artifact's coverage
-   and configuration entries rather than its summary's claims. Read the rest of an artifact only to investigate a
-   specific gap or candidate.
+2. Compare each report's coverage and configuration status against its assignment in the plan. Check every assigned
+   focus area, path, contract, interface, and configuration; treat an omitted item as a coverage gap, not as covered.
+   Do not infer coverage from a candidate list or a general claim that the domain was reviewed.
 3. Decide how to handle each material gap: a gap that could hide a defect affecting merge readiness, including
    discovered contracts and assigned scope that specialists covered only partially or not at all. For each, either:
    - launch a follow-up specialist with a narrower domain;
@@ -153,11 +152,14 @@ When specialist summaries return:
    and correction, and record which IDs were merged. Keep correctness defects, missing tests, and maintainability
    concerns separate.
 
+Complete this coverage audit and record dispositions for material gaps before launching the adversarial reviewer.
+
 ## 5. Run the adversarial integration review
 
 After the audit, launch a distinct reviewer using the adversarial prompt in
 [`references/prompts.md`](references/prompts.md). Give it the plan and the list of coverage gaps, but not the
-specialists' conclusions. It owns omissions and cross-domain interactions, not a directory.
+specialists' conclusions. It owns omissions and cross-domain interactions, not a directory. It returns one concise
+report directly to the lead. Add its candidates to the ledger and include any new coverage gaps in the plan.
 
 When the change introduces substantial architecture, such as a framework, registry, factory system, extension point,
 significant indirection, competing mechanisms for the same operation, or cross-provider duplication, include the
@@ -188,7 +190,8 @@ accepted low-severity findings in the report.
 
 Give the verifier the candidate's location, trigger, claimed impact, proposed correction, and relevant contract, but
 not the originator's reasoning or a desired verdict. Verifiers return a compact result for each candidate, which the
-lead records in the ledger. Request a detailed verification file only for critical and high candidates.
+lead records in the ledger. For critical and high candidates, also request concise code-based proof and the other
+details listed in the verifier prompt; the lead records the decisive evidence in the ledger and final report.
 
 Before classifying a candidate, the lead investigates material disagreements between reviewers against the pinned
 revision. Record the decisive evidence in the ledger rather than choosing a verdict by majority vote. If code
@@ -223,9 +226,9 @@ Use the `ort-build`, `ort-test`, and `ort-lint` skills for commands.
 
 ## 8. Report
 
-Keep artifacts under `<session-storage>/reviews/<change>-<head>/`, outside the repository unless the user asks
-otherwise, using the layout in [`references/schemas.md`](references/schemas.md). Never include credentials, private
-data, or unrelated source content.
+Keep the plan, ledger, and final report under `<session-storage>/reviews/<change>-<head>/`, outside the repository
+unless the user asks otherwise, using the layout in [`references/schemas.md`](references/schemas.md). Never include
+credentials, private data, or unrelated source content.
 
 Write the complete `final-report.md` to the review artifact directory before presenting results. In chat, summarize
 the outcome and link to the report.
