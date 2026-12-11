@@ -151,6 +151,67 @@ class TestOpMatMul(unittest.TestCase):
                     )[0]
                     np.testing.assert_allclose(result.astype(np.float32), weights.astype(np.float32), rtol=0.02)
 
+    def test_quantize_matmul_nd_weight_per_channel_axis(self):
+        # Per-channel MatMul weights must be quantized along the last axis (the output
+        # channel axis). For a 2D weight this is axis 1, as before; for an ND weight
+        # such as [B, K, N], axis 1 would be the reduction axis K instead of N.
+        cases = (
+            ("2d", np.array([[0.25, -0.5], [2.0, -1.0], [0.0, 1.0], [-2.0, 4.0]], dtype=np.float32), [2, 4], 1),
+            (
+                "3d",
+                np.array(
+                    [[[0.25, -0.5, 0.25, 0.0], [0.0, 0.5, 1.0, -0.5], [2.0, -1.0, 0.0, 1.0], [-2.0, 0.0, 2.0, 4.0]]],
+                    dtype=np.float32,
+                ),
+                [1, 2, 4],
+                2,
+            ),
+        )
+        for name, weights, input_shape, expected_axis in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                output_shape = [*input_shape[:-1], weights.shape[-1]]
+                inputs = {"input": np.ones(input_shape, dtype=np.float32)}
+                model = helper.make_model(
+                    helper.make_graph(
+                        [helper.make_node("MatMul", ["input", "weight"], ["output"])],
+                        f"matmul_{name}_weight",
+                        [helper.make_tensor_value_info("input", TensorProto.FLOAT, input_shape)],
+                        [helper.make_tensor_value_info("output", TensorProto.FLOAT, output_shape)],
+                        [onnx.numpy_helper.from_array(weights, "weight")],
+                    ),
+                    opset_imports=[helper.make_opsetid("", 21)],
+                    ir_version=10,
+                )
+                output_path = Path(directory) / "quantized.onnx"
+                quantize_static(
+                    model,
+                    output_path,
+                    TestDataFeeds([inputs]),
+                    quant_format=QuantFormat.QDQ,
+                    activation_type=QuantType.QUInt8,
+                    weight_type=QuantType.QInt8,
+                    per_channel=True,
+                )
+                quantized = onnx.load(output_path)
+                onnx.checker.check_model(quantized)
+                weight_dq = next(
+                    node
+                    for node in quantized.graph.node
+                    if node.op_type == "DequantizeLinear" and "weight" in node.input[0]
+                )
+                axis = next((attr.i for attr in weight_dq.attribute if attr.name == "axis"), None)
+                self.assertEqual(axis, expected_axis)
+
+                options = SessionOptions()
+                options.graph_optimization_level = GraphOptimizationLevel.ORT_DISABLE_ALL
+                result = InferenceSession(str(output_path), options, providers=["CPUExecutionProvider"]).run(
+                    None, inputs
+                )[0]
+                expected = InferenceSession(model.SerializeToString(), options, providers=["CPUExecutionProvider"]).run(
+                    None, inputs
+                )[0]
+                np.testing.assert_allclose(result, expected, rtol=0.05, atol=0.05)
+
     def test_entropy(self):
         try:
             from scipy.stats import entropy as scipy_entropy  # noqa: PLC0415

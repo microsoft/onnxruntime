@@ -9,13 +9,16 @@
 Tests quantization of ConvTranspose operator.
 """
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import onnx
 from onnx import TensorProto, helper
 from op_test_utils import TestDataFeeds, check_model_correctness, check_op_type_count, check_qtype_by_node_type
 
+from onnxruntime import InferenceSession
 from onnxruntime.quantization import QuantFormat, QuantType, quantize_static
 
 
@@ -176,6 +179,65 @@ class TestOpConvTranspose(unittest.TestCase):
 
     def test_quantize_conv_transpose_s8s8_fp16(self):
         self.quantize_conv_transpose_s8s8(TensorProto.FLOAT16, 19, 9)
+
+    def test_quantize_depthwise_conv_transpose_per_channel(self):
+        # A depthwise ConvTranspose weight is [C, 1, kH, kW] with group == C. Quantizing
+        # per channel along axis 1 would collapse the weight scales to a single value
+        # and leave bias channels 1..C-1 out of the int32 bias scale adjustment, which
+        # let large bias values saturate to INT32_MAX. The weight must instead be
+        # quantized along axis 0, which holds one filter per output channel here.
+        with tempfile.TemporaryDirectory() as directory:
+            weights = np.full((4, 1, 1, 1), 1e-4, dtype=np.float32)
+            bias = np.array([0.0, 10.0, 20.0, 30.0], dtype=np.float32)
+            inputs = {"input": np.full((1, 4, 2, 2), 1e-4, dtype=np.float32)}
+            model = helper.make_model(
+                helper.make_graph(
+                    [
+                        helper.make_node(
+                            "ConvTranspose", ["input", "weight", "bias"], ["output"], group=4, kernel_shape=[1, 1]
+                        )
+                    ],
+                    "depthwise_conv_transpose",
+                    [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 4, 2, 2])],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, 2, 2])],
+                    [
+                        onnx.numpy_helper.from_array(weights, "weight"),
+                        onnx.numpy_helper.from_array(bias, "bias"),
+                    ],
+                ),
+                opset_imports=[helper.make_opsetid("", 19)],
+                ir_version=9,
+            )
+            output_path = Path(directory) / "quantized.onnx"
+            quantize_static(
+                model,
+                output_path,
+                TestDataFeeds([inputs]),
+                quant_format=QuantFormat.QDQ,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                per_channel=True,
+            )
+            quantized = onnx.load(output_path)
+            onnx.checker.check_model(quantized)
+
+            weight_dq = next(
+                node
+                for node in quantized.graph.node
+                if node.op_type == "DequantizeLinear" and "weight" in node.input[0]
+            )
+            axis = next((attr.i for attr in weight_dq.attribute if attr.name == "axis"), None)
+            self.assertEqual(axis, 0)
+
+            initializers = {t.name: onnx.numpy_helper.to_array(t) for t in quantized.graph.initializer}
+            self.assertEqual(len(initializers["weight_scale"]), 4)
+            self.assertTrue((np.abs(initializers["bias_quantized"]) < np.iinfo(np.int32).max).all())
+
+            result = InferenceSession(str(output_path), providers=["CPUExecutionProvider"]).run(None, inputs)[0]
+            expected = InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+                None, inputs
+            )[0]
+            np.testing.assert_allclose(result, expected, rtol=0.05, atol=0.05)
 
 
 if __name__ == "__main__":

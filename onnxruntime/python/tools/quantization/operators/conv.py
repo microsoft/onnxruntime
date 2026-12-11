@@ -248,8 +248,19 @@ class QDQConv(QDQOperatorBase):
         if not self.disable_qdq_for_node_output:
             self.quantizer.quantize_activation_tensor(node.output[0])
 
+        default_axis = 0 if node.op_type == "Conv" else 1
+        if node.op_type == "ConvTranspose":
+            weight = find_by_name(node.input[1], self.quantizer.model.initializer())
+            group = next((attr.i for attr in node.attribute if attr.name == "group"), 1)
+            if weight is not None and len(weight.dims) > 1 and weight.dims[1] == 1 and group == weight.dims[0]:
+                # Depthwise ConvTranspose: the weight is [C_in, 1, kH, kW] with group == C_in == C_out,
+                # so axis 1 holds a single channel and per-channel scales along it would collapse to
+                # one value (and leave most bias channels out of the int32 bias scale adjustment).
+                # Axis 0 holds exactly one filter per output channel in this case.
+                default_axis = 0
+
         is_weight_per_channel, weight_axis = self.quantizer.is_tensor_per_channel(
-            node.input[1], default_axis=0 if node.op_type == "Conv" else 1
+            node.input[1], default_axis=default_axis
         )
         if is_weight_per_channel:
             self.quantizer.quantize_weight_tensor_per_channel(node.input[1], weight_axis)
