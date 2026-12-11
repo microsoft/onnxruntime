@@ -684,14 +684,26 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
               ORT_RETURN_IF(loaded == nullptr,
                             "PER_CHANNEL quantization for '", cache_in->Name(),
                             "' requires scales in session.kv_cache.scales_file.");
-              const int64_t expected = geom.kv_heads * side_head_dim;
+              int64_t effective_head_dim = side_head_dim;
+              if (!desc->flat_per_channel_scales) {
+                ORT_RETURN_IF(geom.kv_heads <= 0,
+                              "PER_CHANNEL quantization for '", cache_in->Name(),
+                              "' requires a known kv_num_heads.");
+                if (effective_head_dim <= 0) {
+                  ORT_RETURN_IF(loaded->empty() || (static_cast<int64_t>(loaded->size()) % geom.kv_heads) != 0,
+                                "PER_CHANNEL quantization for '", cache_in->Name(),
+                                "' requires a known head_size or a scale count divisible by kv_num_heads.");
+                  effective_head_dim = static_cast<int64_t>(loaded->size()) / geom.kv_heads;
+                }
+              }
+              const int64_t expected = geom.kv_heads * effective_head_dim;
               ORT_RETURN_IF(expected > 0 && static_cast<int64_t>(loaded->size()) != expected,
                             "PER_CHANNEL scale count mismatch for '", cache_in->Name(),
                             "': expected ", expected, ", got ", loaded->size());
               if (desc->flat_per_channel_scales) {
                 scale_dims = {static_cast<int64_t>(loaded->size())};
               } else {
-                scale_dims = {geom.kv_heads, 1, side_head_dim};
+                scale_dims = {geom.kv_heads, 1, effective_head_dim};
               }
               scale_vals = *loaded;
             }
@@ -703,6 +715,18 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
             NodeArg& init_arg = graph.GetOrCreateNodeArg(init_name, &tp);
             EnsureNodeInputSize(graph, node, static_cast<size_t>(scale_in_idx) + 1);
             node.MutableInputDefs()[scale_in_idx] = &init_arg;
+            if (side_out_idx >= 0 && HasOutput(node, side_out_idx)) {
+              node.MutableOutputDefs()[side_out_idx] = &graph.GetOrCreateNodeArg("", nullptr);
+            }
+          } else {
+            // Native format uses neither a dynamic side plane nor a static scale initializer.
+            // Clear any stale scale input or side output left over from a pre-quantized model.
+            if (scale_in_idx >= 0 && HasInput(node, scale_in_idx)) {
+              node.MutableInputDefs()[scale_in_idx] = &graph.GetOrCreateNodeArg("", nullptr);
+            }
+            if (side_out_idx >= 0 && HasOutput(node, side_out_idx)) {
+              node.MutableOutputDefs()[side_out_idx] = &graph.GetOrCreateNodeArg("", nullptr);
+            }
           }
           modified = true;
           return Status::OK();

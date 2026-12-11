@@ -4494,7 +4494,7 @@ __global__ __launch_bounds__(128) void RelAttnDynamicKvPrologueKernel(
 
   if (warp < 3) {
     const int h = hk * 3 + warp;
-    const bool apply_tau = (p.log_scale_alpha > 0.0f && position_ids != nullptr && p.local_window_size <= 0);
+    const bool apply_tau = (p.log_scale_alpha > 0.0f && position_ids != nullptr);
     float tau = 1.0f;
     if (apply_tau) {
       const float pos_f = static_cast<float>(__ldg(position_ids + tok)) + 1.0f;

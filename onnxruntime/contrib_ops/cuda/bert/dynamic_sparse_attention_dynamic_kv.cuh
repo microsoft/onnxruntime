@@ -67,15 +67,17 @@ __device__ __forceinline__ uint32_t Half2ToBits(__half2 h) {
 
 template <typename T>
 __device__ __forceinline__ float LoadAsFloat(const T* ptr, int64_t idx, bool is_fp16) {
-  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+  if constexpr (std::is_same_v<T, __half>) {
+    return __half2float(ptr[idx]);
+  } else {
     if (is_fp16) {
       return __half2float(reinterpret_cast<const __half*>(ptr)[idx]);
     }
-    return __bfloat162float(ptr[idx]);
-  } else if constexpr (std::is_same_v<T, __half>) {
-    return __half2float(ptr[idx]);
-  } else {
-    return static_cast<float>(ptr[idx]);
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      return __bfloat162float(ptr[idx]);
+    } else {
+      return static_cast<float>(ptr[idx]);
+    }
   }
 }
 
@@ -120,6 +122,7 @@ __global__ void DsaAppendDynamicKvKernel(
     bool rotary_interleaved,
     bool is_packed_qkv,
     float qk_norm_epsilon,
+    bool query_fp16,
     bool key_fp16,
     bool value_fp16,
     bool rotary_fp32,
@@ -155,14 +158,14 @@ __global__ void DsaAppendDynamicKvKernel(
     src_base = is_packed_qkv
                    ? (static_cast<int64_t>(row) * packed_stride + query_hidden_size + kv_head * kHeadDim)
                    : (static_cast<int64_t>(row) * kv_hidden_size + kv_head * kHeadDim);
-    src_fp16 = key_fp16;
+    src_fp16 = is_packed_qkv ? query_fp16 : key_fp16;
   } else {
     src_ptr = is_packed_qkv ? query : value;
     src_base = is_packed_qkv
                    ? (static_cast<int64_t>(row) * packed_stride + query_hidden_size + kv_hidden_size +
                       kv_head * kHeadDim)
                    : (static_cast<int64_t>(row) * kv_hidden_size + kv_head * kHeadDim);
-    src_fp16 = value_fp16;
+    src_fp16 = is_packed_qkv ? query_fp16 : value_fp16;
   }
 
   float vals[R];

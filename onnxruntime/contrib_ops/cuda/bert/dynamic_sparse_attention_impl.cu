@@ -3089,7 +3089,7 @@ Status LaunchDynamicSparseAttention(
           parameters.query_hidden_size, parameters.kv_hidden_size, packed_stride,
           parameters.cache_capacity, parameters.rotary_dim, parameters.rotary_max_position,
           parameters.rotary_offset, parameters.rotary_interleaved, parameters.is_packed_qkv,
-          parameters.qk_norm_epsilon, data.key_fp16, data.value_fp16, data.rotary_fp32, data.norm_fp32,
+          parameters.qk_norm_epsilon, data.query_fp16, data.key_fp16, data.value_fp16, data.rotary_fp32, data.norm_fp32,
           data.active_rows);
     };
     auto dispatch_append_hd = [&](auto mode_tag) -> Status {

@@ -178,19 +178,55 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
                 "PagedAttention: invalid v_cache_format '", v_fmt_str, "': ", err);
   }
   constexpr int32_t kIoType = std::is_same_v<T, BFloat16> ? kv_cache::kDataTypeBFloat16 : kv_cache::kDataTypeFloat16;
+  auto cache_type_code = [](auto* tag) constexpr -> int32_t {
+    using TC = std::remove_pointer_t<decltype(tag)>;
+    if constexpr (std::is_same_v<TC, MLFloat16>) {
+      return kv_cache::kDataTypeFloat16;
+    } else if constexpr (std::is_same_v<TC, BFloat16>) {
+      return kv_cache::kDataTypeBFloat16;
+    } else if constexpr (std::is_same_v<TC, int8_t>) {
+      return kv_cache::kDataTypeInt8;
+    } else if constexpr (std::is_same_v<TC, uint8_t>) {
+      return kv_cache::kDataTypeUint8;
+    }
+#if !defined(DISABLE_FLOAT8_TYPES)
+    else if constexpr (std::is_same_v<TC, Float8E4M3FN>) {
+      return kv_cache::kDataTypeFloat8E4M3FN;
+    }
+#endif
+    else {
+      return kv_cache::kDataTypeUndefined;
+    }
+  };
   // Formats the tuned backends already serve (native, static-scale int8/fp8/int4) stay on the production
   // path; everything else runs on the experimental KvFormat kernels; unimplemented formats are rejected.
-  auto side_needs_format_path = [&](const kv_cache::KvFormat& f, const char* side) {
+  auto side_needs_format_path = [&](const kv_cache::KvFormat& f, int32_t bound_storage_type,
+                                    KVQuantizationType quant, const char* side) {
     if (f.IsAuto()) return false;
     const auto info = kv_cache::ClassifyKvSideCodec(f, kIoType);
     if (info.kind == kv_cache::KvSideCodecKind::kUnsupported) {
       ORT_NOT_IMPLEMENTED("PagedAttention (CUDA): ", side, " cache format '", kv_cache::KvFormatToString(f),
                           "' is not implemented: ", info.reason);
     }
-    return !kv_cache::IsStandardPagedKvSideCodec(info);
+    if (!kv_cache::IsStandardPagedKvSideCodec(info)) {
+      return true;
+    }
+    ORT_ENFORCE(kv_cache::KvSideCodecStorageType(info.kind) == bound_storage_type,
+                "PagedAttention (CUDA): ", side, " cache format '", kv_cache::KvFormatToString(f),
+                "' does not match the bound cache tensor element type.");
+    const KVQuantizationType expected_quant =
+        (info.kind == kv_cache::KvSideCodecKind::kFp16 || info.kind == kv_cache::KvSideCodecKind::kBf16)
+            ? KVQuantizationType::NONE
+            : (info.static_per_channel ? KVQuantizationType::PER_CHANNEL : KVQuantizationType::PER_TENSOR);
+    ORT_ENFORCE(quant == expected_quant,
+                "PagedAttention (CUDA): ", side, " cache format '", kv_cache::KvFormatToString(f),
+                "' does not match its quantization granularity attribute.");
+    return false;
   };
-  const bool k_needs_new = side_needs_format_path(k_format_, "key");
-  const bool v_needs_new = side_needs_format_path(v_format_, "value");
+  const bool k_needs_new =
+      side_needs_format_path(k_format_, cache_type_code(static_cast<TK*>(nullptr)), k_quant_type_, "key");
+  const bool v_needs_new =
+      side_needs_format_path(v_format_, cache_type_code(static_cast<TV*>(nullptr)), v_quant_type_, "value");
   // Without a format spec, the legacy attributes cannot describe a group size, so the derived format would be
   // wrong; PER_GROUP must come with an explicit *_cache_format. (A float4e2m1 cache without a format stays on the
   // standard path, whose input validation rejects it.)
@@ -202,10 +238,8 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   check_legacy_side(k_format_, k_quant_type_, "k_cache_format");
   check_legacy_side(v_format_, v_quant_type_, "v_cache_format");
   // BFloat16 activations with an FP16 cache are served by the standard backends only through the
-  // relative-bias kernel, so other uses go through the KvFormat path as well.
+  // relative-bias kernel (dispatched in ComputeInternal when rel_query != nullptr).
   use_kv_format_path_ = !std::is_same_v<TK, TV> || k_needs_new || v_needs_new ||
-                        (std::is_same_v<T, BFloat16> && std::is_same_v<TK, MLFloat16> &&
-                         (!k_format_.IsAuto() || !v_format_.IsAuto())) ||
                         k_quant_type_ == KVQuantizationType::PER_TOKEN_HEAD ||
                         v_quant_type_ == KVQuantizationType::PER_TOKEN_HEAD;
 
@@ -363,7 +397,13 @@ Status ParseAttentionMetadataBounds(const Tensor* attention_metadata,
 template <typename T, typename TK, typename TV>
 Status PagedAttention<T, TK, TV>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* key_cache_host = context->InputCount() > 24 ? context->Input<Tensor>(24) : nullptr;
-  if (use_kv_format_path_ || key_cache_host != nullptr) {
+  const Tensor* rel_query_probe = context->InputCount() > 17 ? context->Input<Tensor>(17) : nullptr;
+  // BFloat16 activations with an FP16 cache stay on the tuned relative-bias kernel when rel_query is present,
+  // and use the KvFormat path for standard (non-relative) paged attention when a cache format is specified.
+  const bool bf16_fp16_non_rel = std::is_same_v<T, BFloat16> && std::is_same_v<TK, MLFloat16> &&
+                                 std::is_same_v<TV, MLFloat16> && rel_query_probe == nullptr &&
+                                 (!k_format_.IsAuto() || !v_format_.IsAuto());
+  if (use_kv_format_path_ || key_cache_host != nullptr || bf16_fp16_non_rel) {
     return ComputeKvFormatOrTiered(context);
   }
   if constexpr (!std::is_same_v<TK, TV>) {
@@ -1847,7 +1887,9 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   const auto& kc_dims = key_cache->Shape().GetDims();
   const auto& vc_dims = value_cache->Shape().GetDims();
   const auto& bt_dims = block_table->Shape().GetDims();
-  ORT_RETURN_IF_NOT(q_dims.size() == 2 && kc_dims.size() == 4 && vc_dims.size() == 4 && bt_dims.size() == 2,
+  ORT_RETURN_IF_NOT(q_dims.size() == 2 && kc_dims.size() == 4 && vc_dims.size() == 4 && bt_dims.size() == 2 &&
+                        cumulative_seqlens_q->Shape().NumDimensions() == 1 &&
+                        (key_cache_host == nullptr || key_cache_host->Shape().NumDimensions() == 4),
                     "PagedAttention: invalid tensor ranks.");
 
   const bool is_packed_qkv = (key == nullptr && value == nullptr);
@@ -1923,6 +1965,10 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   }
   {
     int checked_rotary_dim = 0;
+    if (do_rotary_ && (cos_cache == nullptr || sin_cache == nullptr)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "Input 'cos_cache' and 'sin_cache' must be provided when 'do_rotary' is enabled.");
+    }
     if (cos_cache != nullptr && sin_cache != nullptr) {
       ORT_RETURN_IF_ERROR(group_query_attention_helper::CheckRotaryCaches(cos_cache, sin_cache, head_size, 0,
                                                                           checked_rotary_dim));
