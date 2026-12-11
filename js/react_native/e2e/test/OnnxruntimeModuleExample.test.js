@@ -82,7 +82,8 @@ describe('OnnxruntimeModuleExample', () => {
   });
 
   // Kept in this suite: a separate test file makes Detox reboot and reinstall the simulator again.
-  const itEncryptedWorkflow = process.env.ORT_RN_ENCRYPTION_E2E === '1' ? it : it.skip;
+  const encryptedWorkflowEnabled = typeof process !== 'undefined' && process.env.ORT_RN_ENCRYPTION_E2E === '1';
+  const itEncryptedWorkflow = encryptedWorkflowEnabled ? it : it.skip || (() => {});
   itEncryptedWorkflow(
     'Encrypted compiled EPContext inference (real mobile binding): compiles, persists ciphertext, decrypts, ' +
       'runs inference, and rejects invalid context',
