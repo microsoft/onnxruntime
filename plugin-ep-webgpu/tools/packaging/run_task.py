@@ -2,11 +2,11 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Packaging tasks for the WebGPU plugin EP.
+"""Runs a WebGPU plugin EP packaging task.
 
-Packaging pipelines call this script for each packaging step. The task names, their arguments and the layout of their
+Packaging pipelines run this script for each packaging step. The task names, their arguments and the layout of their
 inputs and outputs form the interface between the pipelines and this repository; see README.md. Keep changes to that
-interface backward compatible, and increment INTERFACE_VERSION when adding to it.
+interface backward compatible.
 """
 
 from __future__ import annotations
@@ -25,12 +25,11 @@ from build_info import (
     parse_platforms,
     write_build_info,
 )
+from tasks._common import prepare_output_dir
 from tasks.binaries import build_binaries
 from tasks.foundry_local import package_foundry_local_zips
 from tasks.nuget import build_nuget_assembly, package_nuget, test_nuget
 from tasks.wheel import package_wheel, test_wheel
-
-INTERFACE_VERSION = 1
 
 
 def _path(value: str) -> Path:
@@ -66,8 +65,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     subparsers = parser.add_subparsers(dest="task", required=True, metavar="TASK")
 
-    subparsers.add_parser("interface-version", help="Print the interface version of this script.")
-
     p = subparsers.add_parser("create-build-info", help="Compute the package versions once for a packaging run.")
     p.add_argument("--version-type", required=True, choices=VERSION_TYPES, help="Type of package version.")
     p.add_argument("--config", default="Release", choices=CMAKE_BUILD_TYPES, help="Build config. (default: Release)")
@@ -76,7 +73,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = subparsers.add_parser(
         "build-binaries",
         help="Build the plugin EP for the host platform and collect the native binaries.",
-        description="Arguments after -- are passed to build.py, e.g. CI environment options.",
+        description=(
+            "Arguments after -- are passed to build.py, e.g. CI environment options. Options set by this task take "
+            "precedence over them."
+        ),
     )
     p.add_argument(
         "--build-info", required=True, type=_path, help=f"{BUILD_INFO_FILENAME} written by create-build-info."
@@ -104,13 +104,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=_path,
         help="Directory containing build-binaries output directories, one per platform.",
     )
-    p.add_argument("--staging-dir", required=True, type=_path, help="Directory to stage the NuGet package in.")
+    p.add_argument("--output-dir", required=True, type=_path, help="Directory to stage the NuGet package in.")
     _add_platforms_arg(p)
     _add_ort_source_dir_arg(p)
     _add_nuget_config_arg(p)
 
     p = subparsers.add_parser("package-nuget", help="Pack a build-nuget-assembly staging directory into a .nupkg.")
-    p.add_argument("--staging-dir", required=True, type=_path, help="build-nuget-assembly staging directory.")
+    p.add_argument("--input-dir", required=True, type=_path, help="build-nuget-assembly output directory.")
     p.add_argument("--output-dir", required=True, type=_path, help="Directory to write the .nupkg to.")
     _add_ort_source_dir_arg(p)
     _add_nuget_config_arg(p)
@@ -134,10 +134,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _run_task(args: argparse.Namespace) -> None:
-    if args.task == "interface-version":
-        print(INTERFACE_VERSION)
-    elif args.task == "create-build-info":
+    if args.task == "create-build-info":
         info = create_build_info(args.version_type, args.config)
+        prepare_output_dir(args.output_dir)
         output_file = args.output_dir / BUILD_INFO_FILENAME
         write_build_info(info, output_file)
         print(f"Package version: {info.package_version}")
@@ -159,13 +158,13 @@ def _run_task(args: argparse.Namespace) -> None:
     elif args.task == "build-nuget-assembly":
         build_nuget_assembly(
             args.input_dir,
-            args.staging_dir,
+            args.output_dir,
             parse_platforms(args.platforms),
             args.ort_source_dir,
             args.nuget_config,
         )
     elif args.task == "package-nuget":
-        package_nuget(args.staging_dir, args.output_dir, args.ort_source_dir, args.nuget_config)
+        package_nuget(args.input_dir, args.output_dir, args.ort_source_dir, args.nuget_config)
     elif args.task == "test-nuget":
         test_nuget(args.input_dir, args.ort_source_dir, args.nuget_config)
     elif args.task == "package-foundry-local-zips":

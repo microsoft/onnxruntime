@@ -3,5 +3,5 @@
 
 """WebGPU plugin EP packaging task implementations.
 
-Each module implements the tasks for one kind of output. packaging_tasks.py defines the command line interface.
+Each module implements the tasks for one kind of output. run_task.py defines the command line interface.
 """

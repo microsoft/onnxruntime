@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import struct
-import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -22,7 +24,6 @@ from build_info import (
     read_build_info,
     write_build_info,
 )
-from stage_dawn_agility_sdk import stage_dawn_agility_sdk
 
 from tasks._common import prepare_output_dir, resolve_nuget_config, run_command
 
@@ -35,6 +36,80 @@ _AGILITY_SDK_DIR = "D3D12"
 _WINDOWS_PLUGIN_PDB = Path("onnxruntime_providers_webgpu.pdb")
 
 
+def _mirror_dawn_agility_sdk(ort_source_dir: Path, mirror_dir: Path, nuget_config: Path) -> Path:
+    """Acquire the Agility SDK package pinned as dawn_agility_sdk in cmake/deps.txt and put it in a CMake deps mirror.
+
+    The package is acquired with nuget.exe and the sources in `nuget_config`, so the build does not need to download it
+    from nuget.org. Returns the path of the mirrored archive.
+    """
+    entries = [
+        line
+        for line in (ort_source_dir / "cmake" / "deps.txt").read_text(encoding="utf-8-sig").splitlines()
+        if line.startswith("dawn_agility_sdk;")
+    ]
+    if len(entries) != 1:
+        raise PackagingError("Expected exactly one dawn_agility_sdk entry in cmake/deps.txt.")
+
+    fields = entries[0].split(";")
+    if len(fields) != 3 or not re.fullmatch(r"[0-9a-fA-F]{40}", fields[2]):
+        raise PackagingError("The dawn_agility_sdk entry must contain a URL and SHA1 hash.")
+    _, url, expected_hash = fields
+    package = re.fullmatch(
+        r"https://www\.nuget\.org/api/v2/package/([A-Za-z0-9][A-Za-z0-9_.-]*)/([0-9][A-Za-z0-9.+-]*)",
+        url,
+    )
+    if package is None:
+        raise PackagingError("Expected a NuGet v2 package URL for dawn_agility_sdk.")
+    package_id, version = package.groups()
+
+    nuget = shutil.which("nuget.exe")
+    if nuget is None:
+        raise PackagingError("nuget.exe must be on PATH.")
+
+    with tempfile.TemporaryDirectory(prefix="ort-dawn-agility-sdk-") as package_dir:
+        print(f"Acquiring {package_id} {version} using {nuget_config}", flush=True)
+        run_command(
+            [
+                nuget,
+                "install",
+                package_id,
+                "-Version",
+                version,
+                "-ConfigFile",
+                str(nuget_config),
+                "-OutputDirectory",
+                package_dir,
+                "-PackageSaveMode",
+                "nupkg",
+                "-ExcludeVersion",
+                "-DependencyVersion",
+                "Ignore",
+                "-NonInteractive",
+            ]
+        )
+        archives = [path for path in (Path(package_dir) / package_id).glob("*.nupkg") if path.is_file()]
+        if len(archives) != 1:
+            raise PackagingError(f"Expected exactly one retained .nupkg archive for {package_id} {version}.")
+        archive = archives[0]
+        with archive.open("rb") as package_file:
+            actual_hash = hashlib.file_digest(package_file, "sha1").hexdigest()
+        if actual_hash != expected_hash.lower():
+            raise PackagingError(f"Agility SDK SHA1 mismatch. Expected {expected_hash}, got {actual_hash}.")
+
+        # Match the HTTPS URL-to-local-path mapping in cmake/external/onnxruntime_external_deps.cmake.
+        mirror_path = mirror_dir.joinpath(*url.removeprefix("https://").split("/"))
+
+        # CMake 3.31 rejects extensionless local archives before its content-aware extractor runs.
+        # TODO Remove this .zip suffix addition and its handling in cmake/external/onnxruntime_external_deps.cmake once
+        # the minimum supported CMake accepts extensionless local archives, as CMake 4.4.2 does.
+        mirror_path = mirror_path.with_name(mirror_path.name + ".zip")
+
+        mirror_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(archive, mirror_path)
+        print(f"Staged Dawn Agility SDK at {mirror_path} (SHA1 {actual_hash})")
+        return mirror_path
+
+
 def _build_py_command(
     platform_id: str,
     config: str,
@@ -44,10 +119,15 @@ def _build_py_command(
     cmake_deps_mirror_dir: Path,
     extra_build_py_args: Sequence[str] = (),
 ) -> list[str]:
-    """Return the build.py command that builds the plugin EP binaries for a platform."""
+    """Return the build.py command that builds the plugin EP binaries for a platform.
+
+    The task's own options follow `extra_build_py_args`, so they take precedence: build.py uses the last value of a
+    repeated option, and CMake uses the last definition of a repeated --cmake_extra_defines variable.
+    """
     command = [
         sys.executable,
         str(ort_source_dir / "tools" / "ci_build" / "build.py"),
+        *extra_build_py_args,
         "--build_dir",
         str(build_dir),
         "--config",
@@ -85,7 +165,6 @@ def _build_py_command(
         cmake_defines.append("CMAKE_OSX_ARCHITECTURES=arm64")
 
     command += ["--cmake_extra_defines", *cmake_defines]
-    command += extra_build_py_args
     return command
 
 
@@ -113,7 +192,7 @@ def _get_binary_arch(path: Path) -> str | None:
             (pe_offset,) = struct.unpack_from("<I", header, 0x3C)
             f.seek(pe_offset)
             pe_header = f.read(6)
-            if pe_header[:4] != b"PE\0\0":
+            if len(pe_header) < 6 or pe_header[:4] != b"PE\0\0":
                 return None
             (machine,) = struct.unpack_from("<H", pe_header, 4)
             return {0x8664: "x64", 0xAA64: "arm64"}.get(machine)
@@ -179,13 +258,10 @@ def build_binaries(
     ort_source_dir = ort_source_dir.resolve()
 
     cmake_deps_mirror_dir = build_dir / "cmake-deps-mirror"
-    system = platform_system(platform_id)
-    if system == "Windows":
-        nuget_config = resolve_nuget_config(ort_source_dir, nuget_config)
-        try:
-            stage_dawn_agility_sdk(ort_source_dir, cmake_deps_mirror_dir, nuget_config)
-        except (OSError, ValueError, subprocess.CalledProcessError) as e:
-            raise PackagingError(f"Failed to stage the Dawn Agility SDK: {e}") from e
+    if platform_system(platform_id) == "Windows":
+        _mirror_dawn_agility_sdk(
+            ort_source_dir, cmake_deps_mirror_dir, resolve_nuget_config(ort_source_dir, nuget_config)
+        )
 
     command = _build_py_command(
         platform_id,

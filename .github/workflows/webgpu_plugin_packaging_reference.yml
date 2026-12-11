@@ -27,7 +27,7 @@ permissions:
   packages: read
 
 env:
-  PACKAGING_TASKS: plugin-ep-webgpu/tools/packaging/packaging_tasks.py
+  RUN_TASK: plugin-ep-webgpu/tools/packaging/run_task.py
   PLATFORMS: win-x64,win-arm64,linux-x64,macos-arm64
 
 jobs:
@@ -42,7 +42,7 @@ jobs:
           python-version: "3.12"
 
       - name: Create build info
-        run: python "$PACKAGING_TASKS" create-build-info --version-type "${{ inputs.version_type || 'dev' }}" --output-dir "$RUNNER_TEMP/build_info"
+        run: python "$RUN_TASK" create-build-info --version-type "${{ inputs.version_type || 'dev' }}" --output-dir "$RUNNER_TEMP/build_info"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -95,14 +95,14 @@ jobs:
 
       - name: Build binaries
         run: >-
-          python $env:PACKAGING_TASKS build-binaries
+          python $env:RUN_TASK build-binaries
           --build-info "${{ runner.temp }}/build_info/build_info.json"
           --build-dir "${{ runner.temp }}/build"
           --output-dir "${{ runner.temp }}/binaries"
           -- --use_vcpkg_ms_internal_asset_cache
 
       - name: Package wheel
-        run: python $env:PACKAGING_TASKS package-wheel --input-dir "${{ runner.temp }}/binaries" --output-dir "${{ runner.temp }}/wheel"
+        run: python $env:RUN_TASK package-wheel --input-dir "${{ runner.temp }}/binaries" --output-dir "${{ runner.temp }}/wheel"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -161,9 +161,9 @@ jobs:
             --workdir /onnxruntime_src \
             "$DOCKER_IMAGE" \
             /bin/bash -c "set -ex
-              python3 $PACKAGING_TASKS build-binaries --build-info /work/build_info/build_info.json \
+              python3 $RUN_TASK build-binaries --build-info /work/build_info/build_info.json \
                 --build-dir /work/build --output-dir /work/binaries -- --use_vcpkg_ms_internal_asset_cache
-              python3 $PACKAGING_TASKS package-wheel --input-dir /work/binaries --output-dir /work/wheel"
+              python3 $RUN_TASK package-wheel --input-dir /work/binaries --output-dir /work/wheel"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -206,14 +206,14 @@ jobs:
 
       - name: Build binaries
         run: >-
-          python "$PACKAGING_TASKS" build-binaries
+          python "$RUN_TASK" build-binaries
           --build-info "$RUNNER_TEMP/build_info/build_info.json"
           --build-dir "$RUNNER_TEMP/build"
           --output-dir "$RUNNER_TEMP/binaries"
           -- --use_vcpkg_ms_internal_asset_cache
 
       - name: Package wheel
-        run: python "$PACKAGING_TASKS" package-wheel --input-dir "$RUNNER_TEMP/binaries" --output-dir "$RUNNER_TEMP/wheel"
+        run: python "$RUN_TASK" package-wheel --input-dir "$RUNNER_TEMP/binaries" --output-dir "$RUNNER_TEMP/wheel"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -249,15 +249,15 @@ jobs:
 
       - name: Build NuGet assembly
         run: >-
-          python $env:PACKAGING_TASKS build-nuget-assembly
+          python $env:RUN_TASK build-nuget-assembly
           --input-dir "${{ runner.temp }}/artifacts"
-          --staging-dir "${{ runner.temp }}/nuget_staging"
+          --output-dir "${{ runner.temp }}/nuget_staging"
           --platforms $env:PLATFORMS
 
       # A release pipeline signs Microsoft.ML.OnnxRuntime.EP.WebGpu.dll in the staging directory here.
 
       - name: Package NuGet
-        run: python $env:PACKAGING_TASKS package-nuget --staging-dir "${{ runner.temp }}/nuget_staging" --output-dir "${{ runner.temp }}/nuget"
+        run: python $env:RUN_TASK package-nuget --input-dir "${{ runner.temp }}/nuget_staging" --output-dir "${{ runner.temp }}/nuget"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -283,7 +283,7 @@ jobs:
 
       - name: Package Foundry Local zips
         run: >-
-          python "$PACKAGING_TASKS" package-foundry-local-zips
+          python "$RUN_TASK" package-foundry-local-zips
           --input-dir "$RUNNER_TEMP/artifacts"
           --output-dir "$RUNNER_TEMP/foundry_local_zips"
           --platforms "$PLATFORMS"

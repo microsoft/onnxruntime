@@ -6,17 +6,20 @@
 from __future__ import annotations
 
 import json
+import sys
 import zipfile
 from pathlib import Path
 
-from build_info import PackagingError, filename_version, select_platform_artifacts
+from build_info import PLUGIN_EP_ROOT, PackagingError, filename_version, platform_system, select_platform_artifacts
 
 from tasks._common import prepare_output_dir
+
+sys.path.insert(0, str(PLUGIN_EP_ROOT))
+from _packaging_utils import get_plugin_binaries
 
 _NATIVE_LIBRARY_SUFFIXES = (".dll", ".so", ".dylib")
 # Windows packages bundle the D3D12 Agility SDK runtime in this subdirectory.
 _AGILITY_SDK_DIR = "D3D12"
-_AGILITY_SDK_FILES = ("D3D12Core.dll", "d3d12SDKLayers.dll")
 
 
 def _zip_entries(platform_id: str, bin_dir: Path) -> list[tuple[Path, str]]:
@@ -24,22 +27,21 @@ def _zip_entries(platform_id: str, bin_dir: Path) -> list[tuple[Path, str]]:
     if not bin_dir.is_dir():
         raise PackagingError(f"Binary directory not found for {platform_id}: {bin_dir}")
 
+    is_windows = platform_system(platform_id) == "Windows"
+    required = get_plugin_binaries(platform_system(platform_id), include_agility_sdk_files=is_windows)
+    missing = [path.as_posix() for path in required if not (bin_dir / path).is_file()]
+    if missing:
+        raise PackagingError(f"Missing binaries for {platform_id} in {bin_dir}: {', '.join(missing)}")
+
     entries = [
         (path, path.name)
         for path in sorted(bin_dir.iterdir())
         if path.is_file() and path.suffix.lower() in _NATIVE_LIBRARY_SUFFIXES
     ]
-    if not entries:
-        raise PackagingError(f"No native libraries found for {platform_id} in {bin_dir}")
-
-    if platform_id.startswith("win-"):
-        agility_sdk_dir = bin_dir / _AGILITY_SDK_DIR
-        missing = [name for name in _AGILITY_SDK_FILES if not (agility_sdk_dir / name).is_file()]
-        if missing:
-            raise PackagingError(f"Missing Agility SDK binaries for {platform_id} in {agility_sdk_dir}: {missing}")
+    if is_windows:
         entries += [
             (path, path.relative_to(bin_dir).as_posix())
-            for path in sorted(agility_sdk_dir.rglob("*"))
+            for path in sorted((bin_dir / _AGILITY_SDK_DIR).rglob("*"))
             if path.is_file()
         ]
     return entries

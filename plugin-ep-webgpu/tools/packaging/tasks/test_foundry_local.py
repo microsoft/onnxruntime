@@ -10,8 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import build_info
-from build_info import BuildInfo, PackagingError
+from build_info import BUILD_INFO_FILENAME, BuildInfo, PackagingError, write_build_info
 
 from tasks.foundry_local import package_foundry_local_zips
 
@@ -20,6 +19,8 @@ INFO = BuildInfo(
     python_package_version="1.2.3.dev20260102030405",
     version_type="dev",
     config="Release",
+    source_commit="abcdef12" * 5,
+    build_id="build-1",
 )
 FILENAME_VERSION = "1.2.3.dev.20260102030405.abcdef12"
 
@@ -48,7 +49,7 @@ class PackageFoundryLocalZipsTest(unittest.TestCase):
                 path = artifact_dir / "bin" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(name.encode())
-            build_info.write_build_info(INFO.with_platform(platform_id), artifact_dir / build_info.BUILD_INFO_FILENAME)
+            write_build_info(INFO.with_platform(platform_id), artifact_dir / BUILD_INFO_FILENAME)
 
     def test_creates_zip_per_platform_and_version_marker(self):
         package_foundry_local_zips(self.input_dir, self.output_dir, list(PLATFORM_FILES))
@@ -77,11 +78,16 @@ class PackageFoundryLocalZipsTest(unittest.TestCase):
                 self.assertEqual(json.loads(archive.read("version.json")), {"version": INFO.package_version})
                 self.assertEqual(archive.read(entries[-2]), entries[-2].encode())
 
-    def test_requires_agility_sdk_for_windows(self):
-        (self.input_dir / "artifact_win-x64" / "bin" / "D3D12" / "D3D12Core.dll").unlink()
-        with self.assertRaisesRegex(PackagingError, "Missing Agility SDK binaries"):
-            package_foundry_local_zips(self.input_dir, self.output_dir, ["win-x64"])
-        self.assertFalse(self.output_dir.exists())
+    def test_requires_platform_binaries(self):
+        for missing in ("onnxruntime_providers_webgpu.dll", "D3D12/D3D12Core.dll"):
+            with self.subTest(missing=missing):
+                path = self.input_dir / "artifact_win-x64" / "bin" / missing
+                content = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(PackagingError, f"Missing binaries for win-x64 .*{missing}"):
+                    package_foundry_local_zips(self.input_dir, self.output_dir, ["win-x64"])
+                self.assertFalse(self.output_dir.exists())
+                path.write_bytes(content)
 
 
 if __name__ == "__main__":
