@@ -134,7 +134,6 @@ constexpr std::string_view kNotYetVettedEps[] = {
     kDnnlExecutionProvider,
     kMIGraphXExecutionProvider,
     kNnapiExecutionProvider,
-    kNvTensorRTRTXExecutionProvider,
     kOpenVINOExecutionProvider,
     kQnnExecutionProvider,
     kRknpuExecutionProvider,
