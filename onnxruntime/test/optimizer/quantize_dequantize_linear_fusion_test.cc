@@ -324,6 +324,68 @@ TEST(QuantizeDequantizeLinearFusionTests, NotFused_8Bit) {
   });
 }
 
+// X -> Q16 -> {Gather or Slice} -> DQ -> Relu -> Y where the selection keeps one row of X. Fusing would write all of
+// X as float to dequantize one row, so it is left unfused.
+TEST(QuantizeDequantizeLinearFusionTests, NotFused_ShrinkingSelection) {
+  for (const char* op : {"Gather", "Slice"}) {
+    SCOPED_TRACE(op);
+    ExpectNotFused([op = std::string(op)](ModelTestBuilder& builder) {
+      NodeArg* q = builder.MakeIntermediate();
+      builder.AddQuantizeLinearNode<uint16_t>(builder.MakeInput<float>({64, 32}, -1.0f, 1.0f), 0.001f,
+                                              static_cast<uint16_t>(32768), q);
+      NodeArg* selected = builder.MakeIntermediate();
+      if (op == "Gather") {
+        builder.AddNode("Gather", {q, builder.Make1DInitializer<int64_t>({63})}, {selected});
+      } else {
+        builder.AddNode("Slice", {q, builder.Make1DInitializer<int64_t>({0}), builder.Make1DInitializer<int64_t>({1})},
+                        {selected});
+      }
+      NodeArg* dq = builder.MakeIntermediate();
+      builder.AddDequantizeLinearNode<uint16_t>(selected, 0.001f, static_cast<uint16_t>(32768), dq);
+      builder.AddNode("Relu", {dq}, {builder.MakeOutput()});
+    });
+  }
+}
+
+// With a symbolic sequence length: selecting one token is not fused, splitting the hidden dimension (which keeps
+// every element) is.
+TEST(QuantizeDequantizeLinearFusionTests, SelectionWithSymbolicShape) {
+  for (bool split : {false, true}) {
+    SCOPED_TRACE(split ? "Split" : "Gather");
+    auto build = [split](ModelTestBuilder& builder) {
+      NodeArg* q = builder.MakeIntermediate();
+      builder.AddQuantizeLinearNode<uint16_t>(builder.MakeSymbolicInput<float>({std::string("seq"), int64_t{32}}),
+                                              0.001f, static_cast<uint16_t>(32768), q);
+      std::vector<NodeArg*> parts;
+      if (split) {
+        NodeAttributes attrs;
+        utils::SetNodeAttribute(utils::MakeAttribute("axis", static_cast<int64_t>(1)), attrs);
+        utils::SetNodeAttribute(utils::MakeAttribute("num_outputs", static_cast<int64_t>(2)), attrs);
+        parts = {builder.MakeIntermediate(), builder.MakeIntermediate()};
+        builder.AddNode("Split", {q}, parts, "", &attrs);
+      } else {
+        parts = {builder.MakeIntermediate()};
+        builder.AddNode("Gather", {q, builder.Make1DInitializer<int64_t>({-1})}, parts);
+      }
+      for (NodeArg* part : parts) {
+        NodeArg* dq = builder.MakeIntermediate();
+        builder.AddDequantizeLinearNode<uint16_t>(part, 0.001f, static_cast<uint16_t>(32768), dq);
+        builder.AddNode("Relu", {dq}, {builder.MakeOutput()});
+      }
+    };
+    auto post = [split](Graph& graph) {
+      const auto op_count = CountOpsInGraph(graph);
+      EXPECT_EQ(OpCount(op_count, kFusedOp), split ? 1 : 0);
+      EXPECT_EQ(OpCount(op_count, "QuantizeLinear"), split ? 0 : 1);
+      return Status::OK();
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 21, DefaultLoggingManager().DefaultLogger(),
+        std::make_unique<QuantizeDequantizeLinearFusion>(InlinedHashSet<std::string_view>{kCpuExecutionProvider}),
+        TransformerLevel::Level3, 1, AssignAllNodesToCpu, post));
+  }
+}
+
 TEST(QuantizeDequantizeLinearFusionTests, NotFused_DifferentDQParameters) {
   for (bool different_scale : {true, false}) {
     SCOPED_TRACE(different_scale ? "scale" : "zero point");

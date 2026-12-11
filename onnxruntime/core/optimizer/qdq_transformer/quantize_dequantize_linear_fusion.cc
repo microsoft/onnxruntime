@@ -137,6 +137,62 @@ std::optional<QuantizedTree> CollectQuantizedTree(Graph& graph, const Node& q_no
   return tree;
 }
 
+// Number of elements of a tensor: the product of its known dimensions times its symbolic dimensions, by name.
+struct ElementCount {
+  int64_t known = 1;
+  InlinedVector<std::string_view> symbols;
+};
+
+std::optional<ElementCount> GetElementCount(const NodeArg& arg) {
+  const auto* shape = arg.Shape();
+  if (shape == nullptr) {
+    return std::nullopt;
+  }
+  ElementCount count;
+  for (const auto& dim : shape->dim()) {
+    if (dim.has_dim_value() && dim.dim_value() >= 0) {
+      count.known *= dim.dim_value();
+    } else if (dim.has_dim_param() && !dim.dim_param().empty()) {
+      count.symbols.push_back(dim.dim_param());
+    } else {
+      return std::nullopt;
+    }
+  }
+  std::sort(count.symbols.begin(), count.symbols.end());
+  return count;
+}
+
+bool IsSelectionOp(const Node& node) {
+  return node.OpType() == "Gather" || node.OpType() == "Slice" || node.OpType() == "Split";
+}
+
+// The fused node writes the whole tensor as float, twice the bytes of the 16-bit Q output. That pays off when the
+// DQs dequantize at least as many elements as Q quantizes. A Gather, Slice or Split can select a small part of
+// the tensor (for example the last token), so a tree containing one is fused only if the DQ outputs provably hold
+// at least as many elements as the Q input.
+bool IsProfitable(const Node& q_node, const QuantizedTree& tree) {
+  if (std::none_of(tree.data_movement_nodes.begin(), tree.data_movement_nodes.end(),
+                   [](const Node* node) { return IsSelectionOp(*node); })) {
+    return true;
+  }
+  const std::optional<ElementCount> quantized = GetElementCount(*q_node.InputDefs()[QDQ::InputIndex::INPUT_ID]);
+  if (!quantized.has_value()) {
+    return false;
+  }
+  int64_t dequantized = 0;
+  for (const DQLeaf& leaf : tree.dq_leaves) {
+    const std::optional<ElementCount> count = GetElementCount(*leaf.dq_node->OutputDefs()[0]);
+    if (!count.has_value() || count->symbols != quantized->symbols) {
+      return false;
+    }
+    dequantized += count->known;
+    if (dequantized >= quantized->known) {
+      return true;
+    }
+  }
+  return false;
+}
+
 NodeArg& MakeFloatNodeArg(Graph& graph, const NodeArg& like) {
   ONNX_NAMESPACE::TypeProto type = *like.TypeAsProto();
   type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
@@ -165,7 +221,7 @@ Status QuantizeDequantizeLinearFusion::ApplyImpl(Graph& graph, bool& modified, i
     }
 
     std::optional<QuantizedTree> tree = CollectQuantizedTree(graph, *q_node, get_constant_initializer);
-    if (!tree.has_value() || tree->dq_leaves.empty()) {
+    if (!tree.has_value() || tree->dq_leaves.empty() || !IsProfitable(*q_node, *tree)) {
       continue;
     }
 
