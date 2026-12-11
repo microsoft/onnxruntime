@@ -1367,22 +1367,48 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                                          : KernelType::BF16Int2Groupwise;
       }
 
-      if constexpr (std::is_same_v<T, BFloat16>) {
-        if (short_gemm_ && tensor_core_gemv_ && m <= 16 && !bias_data && !ctx->GetUseDeterministicCompute()) {
+      if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
+        static const int int4_tc_short_gemm_env =
+            ParseEnvironmentVariableWithDefault<int>("ORT_INT4_TC_SHORT_GEMM", -1);
+        const bool want_explicit_short = short_gemm_ && m <= 16;
+        // When ORT_INT4_TC_SHORT_GEMM is unset (-1), use the Tensor Core short-M kernel on SM 12.x
+        // whenever wave_aware_gemv_ does not cover the shape: BFloat16 (8 < M <= 32, e.g. UBTree
+        // drafter) and MLFloat16 above wave_aware_gemv_'s M=16 ceiling (16 < M <= 32), or 8 < M <= 32
+        // when wave_aware_gemv_ is off. Explicit 0/1 overrides disable or enable 8 < M <= 32.
+        const int auto_min_m =
+            int4_tc_short_gemm_env > 0
+                ? 8
+                : (int4_tc_short_gemm_env == 0
+                       ? 33
+                       : ((std::is_same_v<T, MLFloat16> && wave_aware_gemv_) ? 16 : 8));
+        const bool want_auto_short = short_gemm_auto_ && m > auto_min_m && m <= 32;
+        if ((want_explicit_short || want_auto_short) && tensor_core_gemv_ && !bias_data &&
+            !ctx->GetUseDeterministicCompute()) {
           onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
               a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
               1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
-          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(params, stream)) {
+          const int max_short_m = want_explicit_short ? 16 : 32;
+          const bool launched = std::is_same_v<T, BFloat16>
+                                    ? onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(
+                                          params, stream, max_short_m)
+                                    : onnxruntime::llm::kernels::fpA_intB_gemv::LaunchFp16Int4ShortGemm(
+                                          params, stream, max_short_m);
+          if (launched) {
             last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
-                        << " block_size=" << block_size_ << " kernel=short GEMM" << std::endl;
+                        << " block_size=" << block_size_
+                        << (want_explicit_short ? " kernel=short GEMM" : " kernel=int4 tc short GEMM")
+                        << std::endl;
             }
             return CUDA_CALL(cudaGetLastError());
           }
         }
+      }
+
+      if constexpr (std::is_same_v<T, BFloat16>) {
         static const bool int8_short_gemm =
             ParseEnvironmentVariableWithDefault<int>("ORT_INT8_TC_SHORT_GEMM", 1) != 0;
         if (int8_short_gemm && tensor_core_gemv_ && nbits_ == 8 && m > 8 && m <= 32 &&

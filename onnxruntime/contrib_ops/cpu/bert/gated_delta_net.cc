@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cpu/bert/gated_delta_net.h"
+#include "contrib_ops/cpu/bert/tree_parent_ids_helper.h"
 
 #include <algorithm>
 #include <cmath>
@@ -127,8 +128,8 @@ GatedDeltaNet<T>::GatedDeltaNet(const OpKernelInfo& info) : OpKernel(info) {
   chunk_size_ = static_cast<int>(chunk_size);
   const int64_t state_update_capacity =
       info.GetAttrOrDefault<int64_t>("state_update_capacity", 0);
-  ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= 8,
-              "state_update_capacity must be in [0, 8], got ", state_update_capacity);
+  ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= std::numeric_limits<int>::max(),
+              "state_update_capacity must be non-negative and fit in int32, got ", state_update_capacity);
   state_update_capacity_ = static_cast<int>(state_update_capacity);
   qk_l2_norm_ = info.GetAttrOrDefault<int64_t>("qk_l2_norm", 0) != 0;
 }
@@ -333,8 +334,21 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
   }
   const Tensor* pending_state_update = context->Input<Tensor>(11);
   const Tensor* pending_count = context->Input<Tensor>(12);
+  const Tensor* tree_parent_ids = context->InputCount() > 13 ? context->Input<Tensor>(13) : nullptr;
   ORT_RETURN_IF_NOT((pending_state_update == nullptr) == (pending_count == nullptr),
                     "pending_state_update and pending_count must be provided together");
+  const int32_t* tree_parent_ids_data = nullptr;
+  if (tree_parent_ids != nullptr) {
+    ORT_RETURN_IF(state_update_capacity_ > 32,
+                  "GatedDeltaNet: tree_parent_ids requires state_update_capacity <= 32, got ", state_update_capacity_);
+    ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({total_tokens}),
+                      "tree_parent_ids must have shape [total_tokens]");
+    tree_parent_ids_data = tree_parent_ids->Data<int32_t>();
+    ORT_RETURN_IF_ERROR(tree_verify::ValidateTreeParentIdsHost(
+        "GatedDeltaNet", tree_parent_ids_data,
+        cu_seqlens != nullptr ? cu_seqlens->Data<int32_t>() : nullptr,
+        batch, total_tokens, cu_seqlens == nullptr ? (total_tokens / batch) : 0));
+  }
   if (pending_count != nullptr) {
     ORT_RETURN_IF_NOT(state_update_capacity_ > 0,
                       "pending_state_update requires a positive state_update_capacity");
@@ -412,6 +426,17 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
   float* state_update_data = state_update != nullptr ? state_update->MutableData<float>() : nullptr;
 
   const int64_t uniform_len = batch > 0 ? total_tokens / batch : 0;
+  if (tree_parent_ids_data != nullptr) {
+    for (int b = 0; b < batch; ++b) {
+      const int64_t tok_base = cu_seqlens_data != nullptr ? cu_seqlens_data[b] : static_cast<int64_t>(b) * uniform_len;
+      const int64_t seq_len = cu_seqlens_data != nullptr ? (cu_seqlens_data[b + 1] - tok_base) : uniform_len;
+      if (seq_len > 32 && tree_parent_ids_data[tok_base] != -2) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "GatedDeltaNet: tree_parent_ids supports at most 32 tokens per tree row, got ",
+                               seq_len);
+      }
+    }
+  }
   const bool needs_retrieval =
       update_rule_ == UpdateRule::kDelta || update_rule_ == UpdateRule::kGatedDelta;
 
@@ -474,8 +499,24 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
           std::memcpy(final_state_data + state_offset, S.data(), S.size() * sizeof(float));
         }
 
+        const bool is_tree =
+            tree_parent_ids_data != nullptr && seq_len > 0 && tree_parent_ids_data[tok_base] != -2;
+        const std::vector<float> s0_tree = is_tree ? S : std::vector<float>{};
+        std::vector<std::vector<float>> tree_states;
+        if (is_tree) {
+          tree_states.resize(static_cast<size_t>(std::min<int64_t>(seq_len, 32)));
+        }
+
         for (int64_t t = 0; t < seq_len; ++t) {
           const int64_t tok = tok_base + t;
+          if (is_tree) {
+            const int32_t parent = tree_parent_ids_data[tok];
+            if (parent >= 0 && parent < t && static_cast<size_t>(parent) < tree_states.size()) {
+              S = tree_states[static_cast<size_t>(parent)];
+            } else {
+              S = s0_tree;
+            }
+          }
           const T* q_ptr = q_base + tok * q_stride + static_cast<int64_t>(hq) * head_size_qk;
           const T* k_ptr = k_base + tok * k_stride + static_cast<int64_t>(hk) * head_size_qk;
           const T* v_ptr = v_base + tok * v_in_stride + static_cast<int64_t>(hv) * head_size_v;
@@ -594,6 +635,9 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
             float* dst_delta =
                 row_base + delta_offset + (t * num_heads_v + hv) * head_size_v;
             std::memcpy(dst_delta, delta_vec.data(), static_cast<size_t>(head_size_v) * sizeof(float));
+          }
+          if (is_tree && static_cast<size_t>(t) < tree_states.size()) {
+            tree_states[static_cast<size_t>(t)] = S;
           }
         }
 

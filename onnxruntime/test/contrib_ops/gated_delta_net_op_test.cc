@@ -3602,9 +3602,10 @@ TEST(GatedDeltaNetTest, StateUpdateCapacityIsBounded) {
   if (NeedSkipGatedDeltaNetTest()) return;
   Geometry g{1, 1, 1, 1, 64, 32};
   Inputs in = MakeInputs(g, 81);
+  // Tree verification (input 13 = tree_parent_ids) caps state_update_capacity at 32.
   OpTester test("GatedDeltaNet", 1, onnxruntime::kMSDomain);
   Options options;
-  options.state_update_capacity = 9;
+  options.state_update_capacity = 33;
   AddCommonAttrs(test, options);
   test.AddInput<MLFloat16>("query", {g.total_tokens, g.hq, g.dk}, ToFloat16(in.q));
   test.AddInput<MLFloat16>("key", {g.total_tokens, g.hq, g.dk}, ToFloat16(in.k));
@@ -3616,15 +3617,19 @@ TEST(GatedDeltaNetTest, StateUpdateCapacityIsBounded) {
   test.AddOptionalInputEdge<float>();
   test.AddOptionalInputEdge<float>();
   test.AddInput<int32_t>("capture_count", {g.batch}, {1});
+  test.AddOptionalInputEdge<int32_t>();  // 10: state_update_active
+  test.AddOptionalInputEdge<float>();    // 11: pending_state_update
+  test.AddOptionalInputEdge<int32_t>();  // 12: pending_count
+  test.AddInput<int32_t>("tree_parent_ids", {g.total_tokens}, std::vector<int32_t>(static_cast<size_t>(g.total_tokens), -1));
   test.AddOutput<MLFloat16>("output", {g.total_tokens, g.hv, g.dv},
                             std::vector<MLFloat16>(static_cast<size_t>(g.total_tokens) * g.hv * g.dv));
   test.AddOutput<float>("final_state", {g.batch, g.hv, g.dv, g.dk},
                         std::vector<float>(in.state0.size()));
-  const int64_t width = 9 * (g.hv + g.hq * g.dk + g.hv * g.dv);
+  const int64_t width = 33 * (g.hv + g.hq * g.dk + g.hv * g.dv);
   test.AddOutput<float>("state_update", {g.batch, width},
                         std::vector<float>(static_cast<size_t>(g.batch) * width));
   test.Run(OpTester::ExpectResult::kExpectFailure,
-           "state_update_capacity must be in [0, 8]");
+           "state_update_capacity must be in [0, 32]");
 }
 
 // The plan decision is pure host code, so the consumer-Blackwell shared-memory budget can

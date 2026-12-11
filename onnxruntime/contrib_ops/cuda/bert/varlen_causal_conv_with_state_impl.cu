@@ -15,6 +15,7 @@
 #include <math.h>
 
 #include "contrib_ops/cuda/bert/varlen_causal_conv_with_state.h"
+#include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "core/providers/cuda/cu_inc/cuda_type_helper.cuh"
 
 namespace onnxruntime {
@@ -163,7 +164,8 @@ __global__ void VarlenCausalConvDecodeKernel(
     int kernel_size,
     int dilation,
     bool apply_silu,
-    int state_update_capacity) {
+    int state_update_capacity,
+    const int32_t* __restrict__ tree_parent_ids) {
   const int bc = blockIdx.x * blockDim.x + threadIdx.x;
   if (bc >= batch_channels) {
     return;
@@ -182,6 +184,17 @@ __global__ void VarlenCausalConvDecodeKernel(
   const int pad = (kernel_size - 1) * dilation;
   const int64_t state_offset = static_cast<int64_t>(bc) * pad;
   const int64_t weight_offset = static_cast<int64_t>(c) * kernel_size;
+  if (tree_verify_device::TreeRowKindSerial(tree_parent_ids, start, 1) ==
+      tree_verify_device::TreeRowKind::kInvalid) {
+    // See VarlenCausalConvKernel: NaN output, final_state equal to initial_state, nothing captured.
+    output[static_cast<int64_t>(b) * channels + c] = from_float<T>(tree_verify_device::InvalidTreeRowOutput());
+    if (final_state != initial_state) {
+      for (int k = 0; k < pad; ++k) {
+        final_state[state_offset + k] = initial_state[state_offset + k];
+      }
+    }
+    return;
+  }
   const T input_value = input[static_cast<int64_t>(b) * channels + c];
   if (state_update != nullptr && capture_count[b] > 0) {
     state_update[static_cast<int64_t>(b) * state_update_capacity * channels + c] = input_value;
@@ -291,7 +304,8 @@ __global__ void VarlenCausalConvKernel(
     int dilation,
     bool apply_silu,
     int state_update_capacity,
-    ConvPending<T> pending) {
+    ConvPending<T> pending,
+    const int32_t* __restrict__ tree_parent_ids) {
   const int tid = threadIdx.x;
   const int channel_tiles = static_cast<int>(
       (static_cast<int64_t>(channels) + blockDim.x - 1) / blockDim.x);
@@ -318,6 +332,28 @@ __global__ void VarlenCausalConvKernel(
   const int captured = state_update == nullptr
                            ? 0
                            : max(0, min(min(capture_count[b], state_update_capacity), local_length));
+
+  // Reached by every thread of the block: the interval check above is block-uniform. A malformed tree can only
+  // reach the kernel on CUDA graph replay. Like an eager rejection it consumes nothing: NaN output, final_state
+  // equal to initial_state (pending inputs not shifted in), no state_update capture.
+  const tree_verify_device::TreeRowKind row_kind =
+      tree_verify_device::TreeRowKindBlock(tree_parent_ids, start, local_length);
+  if (row_kind == tree_verify_device::TreeRowKind::kInvalid) {
+    if (!channel_active) {
+      return;
+    }
+    const T nan_output = from_float<T>(tree_verify_device::InvalidTreeRowOutput());
+    for (int t = 0; t < local_length; ++t) {
+      output[(static_cast<int64_t>(start) + t) * channels + c] = nan_output;
+    }
+    if (final_state != initial_state) {
+      const int64_t channel_state_offset = (static_cast<int64_t>(b) * channels + c) * pad;
+      for (int k = 0; k < pad; ++k) {
+        final_state[channel_state_offset + k] = initial_state[channel_state_offset + k];
+      }
+    }
+    return;
+  }
 
   extern __shared__ __align__(16) unsigned char shared_bytes[];
   T* staged_state = reinterpret_cast<T*>(shared_bytes);
@@ -352,6 +388,64 @@ __global__ void VarlenCausalConvKernel(
   const int64_t weight_offset = static_cast<int64_t>(c) * kernel_size;
   const float bias_value = bias != nullptr ? to_float(bias[c]) : 0.0f;
   const int token_limit = local_length;
+  const bool is_tree = row_kind == tree_verify_device::TreeRowKind::kTree && dilation == 1;
+  if (is_tree) {
+    for (int t = 0; t < token_limit; ++t) {
+      T taps[8];
+      int cur = t;
+      int state_slot = pad - 1;
+      for (int k = kernel_size - 1; k >= 0; --k) {
+        if (cur >= 0 && cur < local_length) {
+          taps[k] = input[(static_cast<int64_t>(start) + cur) * channels + c];
+          const int next_parent = tree_parent_ids[start + cur];
+          cur = (next_parent >= 0 && next_parent < cur) ? next_parent : -1;
+        } else {
+          taps[k] = (state_slot >= 0) ? channel_state[state_slot] : from_float<T>(0.0f);
+          --state_slot;
+        }
+      }
+      float sum = bias_value;
+      for (int k = 0; k < kernel_size; ++k) {
+        sum += to_float(weight[weight_offset + k]) * to_float(taps[k]);
+      }
+      if (apply_silu) {
+        sum = VarlenSilu(sum);
+      }
+      output[(static_cast<int64_t>(start) + t) * channels + c] = from_float<T>(sum);
+      if (t < captured) {
+        state_update[(static_cast<int64_t>(b) * state_update_capacity + t) * channels + c] =
+            input[(static_cast<int64_t>(start) + t) * channels + c];
+      }
+    }
+    if (pad == 0) {
+      return;
+    }
+    const bool deferred_row = pending.count != nullptr && state_update != nullptr &&
+                              min(capture_count[b], state_update_capacity) == local_length;
+    if (deferred_row) {
+      for (int k = 0; k < pad; ++k) {
+        final_state[state_offset + k] = channel_state[k];
+      }
+    } else {
+      T final_taps[8];
+      int cur = local_length - 1;
+      int state_slot = pad - 1;
+      for (int k = pad - 1; k >= 0; --k) {
+        if (cur >= 0 && cur < local_length) {
+          final_taps[k] = input[(static_cast<int64_t>(start) + cur) * channels + c];
+          const int next_parent = tree_parent_ids[start + cur];
+          cur = (next_parent >= 0 && next_parent < cur) ? next_parent : -1;
+        } else {
+          final_taps[k] = (state_slot >= 0) ? channel_state[state_slot] : from_float<T>(0.0f);
+          --state_slot;
+        }
+      }
+      for (int k = 0; k < pad; ++k) {
+        final_state[state_offset + k] = final_taps[k];
+      }
+    }
+    return;
+  }
   for (int t = 0; t < token_limit; ++t) {
     float sum = bias_value;
     for (int k = 0; k < kernel_size; ++k) {
@@ -1259,7 +1353,8 @@ Status LaunchVarlenCausalConvWithStateKernel(
     int delta_offset,
     const VarlenCausalConvExtendedParams* ext,
     const T* pending_state_update,
-    const int32_t* pending_count) {
+    const int32_t* pending_count,
+    const int32_t* tree_parent_ids) {
   ConvPending<T> pending;
   pending.values = pending_state_update;
   pending.count = pending_count;
@@ -1409,7 +1504,7 @@ Status LaunchVarlenCausalConvWithStateKernel(
     VarlenCausalConvDecodeKernel<T><<<blocks, threads, 0, stream>>>(
         input, weight, bias, initial_state, output, final_state, state_update,
         cu_seqlens, capture_count, static_cast<int>(batch_channels), batch_size, total_tokens,
-        channels, kernel_size, dilation, apply_silu, state_update_capacity);
+        channels, kernel_size, dilation, apply_silu, state_update_capacity, tree_parent_ids);
     return CUDA_CALL(cudaGetLastError());
   }
 
@@ -1448,8 +1543,10 @@ Status LaunchVarlenCausalConvWithStateKernel(
 
   const int pad = (kernel_size - 1) * dilation;
   const int prefix_limit = std::max(pad, state_update_capacity);
-  // Short batched requests do not amortize a separate prefix/state launch.
-  if (total_tokens > static_cast<int64_t>(batch_size) *
+  // Short batched requests do not amortize a separate prefix/state launch; tree_parent_ids always uses the
+  // unified kernel so branching rows are never convolved linearly by the body kernel.
+  if (tree_parent_ids == nullptr &&
+      total_tokens > static_cast<int64_t>(batch_size) *
                          (static_cast<int64_t>(prefix_limit) + kConvBodyTokensPerTile)) {
     const int64_t token_tiles =
         (static_cast<int64_t>(total_tokens) + kConvBodyTokensPerTile - 1) / kConvBodyTokensPerTile;
@@ -1473,7 +1570,7 @@ Status LaunchVarlenCausalConvWithStateKernel(
                               shared_memory_bytes, stream>>>(
       input, weight, bias, initial_state, output, final_state, state_update,
       cu_seqlens, capture_count, batch_size, total_tokens, channels, kernel_size, dilation,
-      apply_silu, state_update_capacity, pending);
+      apply_silu, state_update_capacity, pending, tree_parent_ids);
   return CUDA_CALL(cudaGetLastError());
 }
 
@@ -1481,20 +1578,20 @@ template Status LaunchVarlenCausalConvWithStateKernel<float>(
     cudaStream_t, const float*, const float*, const float*, const float*,
     float*, float*, float*, const int32_t*, const int32_t*,
     int, int, bool, int, int, int, bool, int, int, const float*, const float*, int, int, int, int,
-    const VarlenCausalConvExtendedParams*, const float*, const int32_t*);
+    const VarlenCausalConvExtendedParams*, const float*, const int32_t*, const int32_t*);
 
 template Status LaunchVarlenCausalConvWithStateKernel<half>(
     cudaStream_t, const half*, const half*, const half*, const half*,
     half*, half*, half*, const int32_t*, const int32_t*,
     int, int, bool, int, int, int, bool, int, int, const half*, const half*, int, int, int, int,
-    const VarlenCausalConvExtendedParams*, const half*, const int32_t*);
+    const VarlenCausalConvExtendedParams*, const half*, const int32_t*, const int32_t*);
 
 template Status LaunchVarlenCausalConvWithStateKernel<__nv_bfloat16>(
     cudaStream_t, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*,
     const int32_t*, const int32_t*, int, int, bool, int, int, int, bool, int, int,
     const __nv_bfloat16*, const __nv_bfloat16*, int, int, int, int,
-    const VarlenCausalConvExtendedParams*, const __nv_bfloat16*, const int32_t*);
+    const VarlenCausalConvExtendedParams*, const __nv_bfloat16*, const int32_t*, const int32_t*);
 
 }  // namespace cuda
 }  // namespace contrib

@@ -45,6 +45,7 @@ struct VariantPack {
   // Device scalar with the number of leading tokens a batch-1 speculative verify window needs (the row count
   // the MoE offload computes); a value in [1, tokens) lets the staged decode kernel stop there. Null otherwise.
   const int64_t* active_rows = nullptr;
+  const int32_t* tree_parent_ids = nullptr;
   void* workspace = nullptr;
 };
 

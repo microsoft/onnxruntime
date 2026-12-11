@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cuda/bert/gated_delta_net.h"
+#include "contrib_ops/cuda/bert/tree_parent_ids_cuda_helper.h"
 
 #include <algorithm>
 #include <cmath>
@@ -91,8 +92,8 @@ GatedDeltaNet<T>::GatedDeltaNet(const OpKernelInfo& info) : CudaKernel(info) {
   chunk_size_ = static_cast<int>(chunk_size);
   const int64_t state_update_capacity =
       info.GetAttrOrDefault<int64_t>("state_update_capacity", 0);
-  ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= 8,
-              "state_update_capacity must be in [0, 8], got ", state_update_capacity);
+  ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= std::numeric_limits<int>::max(),
+              "state_update_capacity must be non-negative and fit in int32, got ", state_update_capacity);
   state_update_capacity_ = static_cast<int>(state_update_capacity);
   qk_l2_norm_ = info.GetAttrOrDefault<int64_t>("qk_l2_norm", 0) != 0;
 
@@ -329,8 +330,19 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   }
   const Tensor* pending_state_update = context->Input<Tensor>(11);
   const Tensor* pending_count = context->Input<Tensor>(12);
+  const Tensor* tree_parent_ids = context->InputCount() > 13 ? context->Input<Tensor>(13) : nullptr;
   ORT_RETURN_IF_NOT((pending_state_update == nullptr) == (pending_count == nullptr),
                     "pending_state_update and pending_count must be provided together");
+  if (tree_parent_ids != nullptr) {
+    ORT_RETURN_IF(state_update_capacity_ > 32,
+                  "GatedDeltaNet: tree_parent_ids requires state_update_capacity <= 32, got ", state_update_capacity_);
+    ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({total_tokens}),
+                      "tree_parent_ids must have shape [total_tokens]");
+    ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
+        Stream(context), "GatedDeltaNet", tree_parent_ids->Data<int32_t>(),
+        cu_seqlens != nullptr ? cu_seqlens->Data<int32_t>() : nullptr,
+        batch, total_tokens, cu_seqlens == nullptr ? (total_tokens / batch) : 0));
+  }
   if (pending_count != nullptr) {
     ORT_RETURN_IF_NOT(state_update_capacity_ > 0,
                       "pending_state_update requires a positive state_update_capacity");
@@ -375,6 +387,9 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   desc.state_update_active =
       state_update_capacity_ > 0 &&
       (state_update_active == nullptr || state_update_active->Data<int32_t>()[0] != 0);
+  // Select tree-aware execution whenever tree_parent_ids is provided, regardless of capture activation or aggregate
+  // batch length; each row's leading sentinel (-2) selects standard linear recurrence for long linear rows.
+  desc.tree_verify = (tree_parent_ids != nullptr);
   desc.update_rule = update_rule_;
   desc.gate_activation = gate_activation_;
   desc.beta_activation = beta_activation_;
@@ -430,6 +445,8 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
                     plan.reject_reason ? plan.reject_reason : "unknown", ")");
   ORT_RETURN_IF_NOT(plan.engine != gdn::Engine::kCudnn,
                     "GatedDeltaNet: the cuDNN engine is reserved and not implemented");
+  ORT_RETURN_IF(desc.tree_verify && !plan.warp_specialized,
+                "GatedDeltaNet: tree_parent_ids requires head_size_qk in {64, 128, 256}");
 
   if (plan.engine == gdn::Engine::kRecurrent && !plan.warp_specialized) {
     const size_t smem = gdn::RecurrentSmemBytes(head_size_qk, head_size_v);
@@ -443,7 +460,7 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const size_t key_row_bytes = static_cast<size_t>(num_heads_k) * head_size_qk * sizeof(T);
   const size_t value_row_bytes = static_cast<size_t>(num_heads_v) * head_size_v * sizeof(T);
   const bool direct_packed_decode = is_packed_qkv && plan.engine == gdn::Engine::kRecurrent &&
-                                    plan.warp_specialized && total_tokens <= 8LL * batch;
+                                    plan.warp_specialized && (total_tokens <= 8LL * batch || desc.tree_verify);
   const bool direct_packed_qkv =
       direct_packed_decode ||
       (is_packed_qkv &&
@@ -512,9 +529,10 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   // A batch-1 verify window only needs the rows the MoE offload computes (see VariantPack::active_rows and
   // core/providers/cuda/decode_active_rows.h).
   static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_ACTIVE_ROWS", 1) != 0;
-  if (use_active_rows && batch == 1 && total_tokens >= 2 && total_tokens <= 8) {
+  if (use_active_rows && !desc.tree_verify && batch == 1 && total_tokens >= 2 && total_tokens <= 8) {
     pack.active_rows = onnxruntime::cuda::CapturedDecodeActiveRows(Stream(context));
   }
+  pack.tree_parent_ids = (desc.tree_verify && tree_parent_ids != nullptr) ? tree_parent_ids->Data<int32_t>() : nullptr;
 
   // Only the inactive case is cleared. While capture is active the kernels write just the
   // captured prefix, and the schema declares the remaining entries unspecified.

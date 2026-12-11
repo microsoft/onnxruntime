@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cpu/bert/varlen_causal_conv_with_state.h"
+#include "contrib_ops/cpu/bert/tree_parent_ids_helper.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,6 +79,7 @@ Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
   const Tensor* capture_count_tensor = context->Input<Tensor>(5);
   const Tensor* pending_tensor = context->InputCount() > 11 ? context->Input<Tensor>(11) : nullptr;
   const Tensor* pending_count_tensor = context->InputCount() > 12 ? context->Input<Tensor>(12) : nullptr;
+  const Tensor* tree_parent_ids_tensor = context->InputCount() > 13 ? context->Input<Tensor>(13) : nullptr;
 
   ORT_RETURN_IF_NOT(input_tensor != nullptr, "input is required");
   ORT_RETURN_IF_NOT(weight_tensor != nullptr, "weight is required");
@@ -133,6 +135,17 @@ Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
   }
   const T* pending_data = pending_tensor != nullptr ? pending_tensor->Data<T>() : nullptr;
   const int32_t* pending_counts = pending_count_tensor != nullptr ? pending_count_tensor->Data<int32_t>() : nullptr;
+  const int32_t* tree_parent_ids = nullptr;
+  if (tree_parent_ids_tensor != nullptr) {
+    ORT_RETURN_IF(dilation_ != 1 || kernel_size > 8,
+                  "VarlenCausalConvWithState tree_parent_ids requires dilation=1 and kernel_size<=8");
+    ORT_RETURN_IF_NOT(tree_parent_ids_tensor->Shape() == TensorShape({total_tokens}),
+                      "tree_parent_ids must have shape (total_tokens)");
+    tree_parent_ids = tree_parent_ids_tensor->Data<int32_t>();
+    ORT_RETURN_IF_ERROR(tree_verify::ValidateTreeParentIdsHost(
+        "VarlenCausalConvWithState", tree_parent_ids, cu_seqlens_tensor->Data<int32_t>(),
+        batch_size, total_tokens));
+  }
 
   Tensor* output_tensor = context->Output(0, input_shape);
   Tensor* final_state_tensor = context->Output(1, state_shape);
@@ -196,6 +209,68 @@ Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
 
         const T* w = weight_data + c * kernel_size;
         const float bias_val = bias_data != nullptr ? static_cast<float>(bias_data[c]) : 0.0f;
+        const bool is_tree = tree_parent_ids != nullptr && seq_len > 0 && tree_parent_ids[start] != -2;
+
+        if (is_tree) {
+          for (int64_t t = 0; t < seq_len; ++t) {
+            T taps[8];
+            int64_t cur = t;
+            int64_t state_slot = pad - 1;
+            for (int64_t k = kernel_size - 1; k >= 0; --k) {
+              if (cur >= 0 && cur < seq_len) {
+                taps[k] = window_raw[static_cast<size_t>(pad + cur)];
+                const int32_t next_parent = tree_parent_ids[start + cur];
+                cur = (next_parent >= 0 && next_parent < cur) ? next_parent : -1;
+              } else {
+                taps[k] = (state_slot >= 0) ? window_raw[static_cast<size_t>(state_slot)] : static_cast<T>(0.0f);
+                --state_slot;
+              }
+            }
+            float sum = bias_val;
+            for (int64_t k = 0; k < kernel_size; ++k) {
+              sum += static_cast<float>(w[k]) * static_cast<float>(taps[k]);
+            }
+            if (apply_silu) {
+              sum = sum / (1.0f + std::exp(-sum));
+            }
+            output_data[(start + t) * channels + c] = static_cast<T>(sum);
+          }
+
+          if (capture_counts != nullptr && state_update_data != nullptr && state_update_capacity_ > 0) {
+            const int64_t captured = std::max<int64_t>(
+                0, std::min<int64_t>({capture_counts[b], state_update_capacity_, seq_len}));
+            for (int64_t t = 0; t < captured; ++t) {
+              state_update_data[(b * state_update_capacity_ + t) * channels + c] =
+                  window_raw[static_cast<size_t>(pad + t)];
+            }
+          }
+
+          const bool deferred_row = pending_counts != nullptr && state_update_data != nullptr && seq_len > 0 &&
+                                    std::min<int64_t>(capture_counts[b], state_update_capacity_) == seq_len;
+          if (deferred_row) {
+            for (int64_t i = 0; i < pad; ++i) {
+              final_state_data[state_base + i] = window_raw[static_cast<size_t>(i)];
+            }
+          } else {
+            T final_taps[8];
+            int64_t cur = seq_len - 1;
+            int64_t state_slot = pad - 1;
+            for (int64_t k = pad - 1; k >= 0; --k) {
+              if (cur >= 0 && cur < seq_len) {
+                final_taps[k] = window_raw[static_cast<size_t>(pad + cur)];
+                const int32_t next_parent = tree_parent_ids[start + cur];
+                cur = (next_parent >= 0 && next_parent < cur) ? next_parent : -1;
+              } else {
+                final_taps[k] = (state_slot >= 0) ? window_raw[static_cast<size_t>(state_slot)] : static_cast<T>(0.0f);
+                --state_slot;
+              }
+            }
+            for (int64_t i = 0; i < pad; ++i) {
+              final_state_data[state_base + i] = final_taps[i];
+            }
+          }
+          return;
+        }
 
         for (int64_t t = 0; t < seq_len; ++t) {
           float sum = bias_val;
