@@ -266,6 +266,9 @@ constexpr int kDynK8Stride = kDynHeadDim + 16;     // 272 bytes (17 * 16)
 constexpr int kDynNv4Stride = 144;                 // 128 + 16 bytes (9 * 16)
 constexpr int kDynScaleGroups = kDynHeadDim / 16;  // 16 bytes/row
 constexpr float kDynLog2e = 1.44269504088896340736f;
+// Rotated Q is staged in FP16 for the tensor cores. BF16 activations can be finite but outside FP16 range, so a
+// head whose rotated |Q| exceeds this bound is scaled by a power of two, and its scores are scaled back in FP32.
+constexpr float kDynQFp16Bound = 16384.0f;
 
 __device__ __forceinline__ float DynFastExp2(float x) {
   float y;
@@ -398,6 +401,7 @@ __global__ void __launch_bounds__(kDynThreads, 2) DynamicSparseAttentionDynamicK
   }
 
   // Stage Q into sQ (aliased at smem_raw) with normalized Hadamard rotation applied once per head.
+  __shared__ float sQInvScale[kDynMaxGroup];
   __half* sQ = reinterpret_cast<__half*>(smem_raw);
   const int64_t q_group_base = (static_cast<int64_t>(row) * num_heads + kv_head * group) * kDynHeadDim;
   for (int h = warp; h < kDynMaxGroup; h += 4) {
@@ -408,18 +412,36 @@ __global__ void __launch_bounds__(kDynThreads, 2) DynamicSparseAttentionDynamicK
         qv[r] = LoadAsFloat(query, q_group_base + static_cast<int64_t>(h) * kDynHeadDim + lane + 32 * r, query_fp16);
       }
       KvNormalizedHadamardWarp<kDynHeadDim>(qv, lane);
+      float amax = 0.0f;
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
-        sQ[h * kDynQStride + lane + 32 * r] = __float2half_rn(qv[r]);
+        amax = fmaxf(amax, fabsf(qv[r]));
       }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+      }
+      int exponent = 0;
+      if (amax > kDynQFp16Bound && amax <= FLT_MAX) {
+        frexpf(amax / kDynQFp16Bound, &exponent);  // amax * 2^-exponent < kDynQFp16Bound
+      }
+      const float q_scale = ldexpf(1.0f, -exponent);
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        sQ[h * kDynQStride + lane + 32 * r] = __float2half_rn(qv[r] * q_scale);
+      }
+      if (lane == 0) sQInvScale[h] = ldexpf(1.0f, exponent);
     } else {
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
         sQ[h * kDynQStride + lane + 32 * r] = __float2half_rn(0.0f);
       }
+      if (lane == 0) sQInvScale[h] = 1.0f;
     }
   }
   __syncthreads();
+  const float q_inv_scale0 = sQInvScale[r0];
+  const float q_inv_scale1 = sQInvScale[r0 + 8];
 
   uint32_t qf[16][4];
 #pragma unroll
@@ -601,10 +623,10 @@ __global__ void __launch_bounds__(kDynThreads, 2) DynamicSparseAttentionDynamicK
         sc0 *= ks_f[cb];
         sc1 *= ks_f[cb + 1];
       }
-      s0[st * 2] = va[st * 2] ? acc_s[st][0] * sc0 : -FLT_MAX;
-      s0[st * 2 + 1] = va[st * 2 + 1] ? acc_s[st][1] * sc1 : -FLT_MAX;
-      s1[st * 2] = va[st * 2] ? acc_s[st][2] * sc0 : -FLT_MAX;
-      s1[st * 2 + 1] = va[st * 2 + 1] ? acc_s[st][3] * sc1 : -FLT_MAX;
+      s0[st * 2] = va[st * 2] ? acc_s[st][0] * q_inv_scale0 * sc0 : -FLT_MAX;
+      s0[st * 2 + 1] = va[st * 2 + 1] ? acc_s[st][1] * q_inv_scale0 * sc1 : -FLT_MAX;
+      s1[st * 2] = va[st * 2] ? acc_s[st][2] * q_inv_scale1 * sc0 : -FLT_MAX;
+      s1[st * 2 + 1] = va[st * 2 + 1] ? acc_s[st][3] * q_inv_scale1 * sc1 : -FLT_MAX;
       m0 = fmaxf(m0, fmaxf(s0[st * 2], s0[st * 2 + 1]));
       m1 = fmaxf(m1, fmaxf(s1[st * 2], s1[st * 2 + 1]));
     }

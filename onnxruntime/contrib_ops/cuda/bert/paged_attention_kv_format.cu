@@ -624,83 +624,40 @@ Status LaunchKvStageGather(const int32_t* block_table,
                            const int32_t* cumulative_seqlens_kv,
                            int32_t* rewritten_block_table,
                            int32_t* host_id_list,
+                           int32_t* host_slot_map,
                            int32_t* ctl,
                            const KvTieredSet& host_pools,
                            uint8_t* stage_base,
-                           size_t stage_capacity_bytes,
+                           int32_t stage_blocks,
                            int32_t batch_size,
                            int32_t max_num_blocks_per_seq,
                            int32_t block_size,
                            int32_t dev_blocks,
                            int32_t host_blocks,
                            KvTieredSet& out_staged_pools,
-                           int32_t& out_max_stage_blocks,
-                           int32_t* err_flag,
                            cudaStream_t stream) {
-  // Partition stage_base into up to 4 contiguous per-tensor slabs (each 16-byte aligned).
-  auto align16 = [](size_t v) { return (v + 15U) & ~size_t(15U); };
-  const bool has_v = (host_pools.v.host != nullptr && host_pools.v.block_stride > 0);
-  const bool has_ks = (host_pools.k_side.host != nullptr && host_pools.k_side.block_stride > 0);
-  const bool has_vs = (host_pools.v_side.host != nullptr && host_pools.v_side.block_stride > 0);
-  auto staged_bytes_for = [&](size_t blocks) -> size_t {
-    size_t total = align16(blocks * host_pools.k.block_stride);
-    if (has_v) total += align16(blocks * host_pools.v.block_stride);
-    if (has_ks) total += align16(blocks * host_pools.k_side.block_stride);
-    if (has_vs) total += blocks * host_pools.v_side.block_stride;
-    return total;
-  };
-  const size_t bytes_per_block =
-      host_pools.k.block_stride + (has_v ? host_pools.v.block_stride : 0) +
-      (has_ks ? host_pools.k_side.block_stride : 0) + (has_vs ? host_pools.v_side.block_stride : 0);
-  ORT_RETURN_IF(bytes_per_block == 0, "Invalid zero block stride in LaunchKvStageGather");
-  size_t max_stage_blocks_sz =
-      std::min<size_t>(static_cast<size_t>(host_blocks), stage_capacity_bytes / bytes_per_block);
-  while (max_stage_blocks_sz > 0 && staged_bytes_for(max_stage_blocks_sz) > stage_capacity_bytes) {
-    --max_stage_blocks_sz;
-  }
-  const int32_t max_stage_blocks = static_cast<int32_t>(max_stage_blocks_sz);
-  ORT_RETURN_IF(max_stage_blocks <= 0, "KV stage buffer too small to hold a single block");
-  out_max_stage_blocks = max_stage_blocks;
-
-  size_t off = 0;
-  uint8_t* k_stage = stage_base + off;
-  off += align16(static_cast<size_t>(max_stage_blocks) * host_pools.k.block_stride);
-  uint8_t* v_stage = has_v ? (stage_base + off) : nullptr;
-  if (has_v) off += align16(static_cast<size_t>(max_stage_blocks) * host_pools.v.block_stride);
-  uint8_t* ks_stage = has_ks ? (stage_base + off) : nullptr;
-  if (has_ks) off += align16(static_cast<size_t>(max_stage_blocks) * host_pools.k_side.block_stride);
-  uint8_t* vs_stage = has_vs ? (stage_base + off) : nullptr;
-  ORT_RETURN_IF(off + (has_vs ? static_cast<size_t>(max_stage_blocks) * host_pools.v_side.block_stride : 0) >
-                    stage_capacity_bytes,
-                "KV stage buffer layout exceeded stage capacity");
-
+  ORT_RETURN_IF(stage_blocks <= 0 || host_blocks <= 0 || stage_base == nullptr,
+                "LaunchKvStageGather requires a non-empty stage and host pool.");
   KvStageBuildPlanKernel<<<1, kKvStagePlanThreads, 0, stream>>>(
-      block_table, cumulative_seqlens_kv, rewritten_block_table, host_id_list, ctl, err_flag,
-      batch_size, max_num_blocks_per_seq, block_size, dev_blocks, host_blocks, max_stage_blocks);
+      block_table, cumulative_seqlens_kv, rewritten_block_table, host_id_list, host_slot_map, ctl,
+      batch_size, max_num_blocks_per_seq, block_size, dev_blocks, host_blocks, stage_blocks);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
-  const int copy_grid = std::min(max_stage_blocks, 256);
-  constexpr int kCopyThreads = 256;
-  KvStageCopyBlocksKernel<<<copy_grid, kCopyThreads, 0, stream>>>(
-      host_id_list, ctl, host_pools.k.host, k_stage, host_pools.k.block_stride, max_stage_blocks);
-  if (v_stage != nullptr) {
-    KvStageCopyBlocksKernel<<<copy_grid, kCopyThreads, 0, stream>>>(
-        host_id_list, ctl, host_pools.v.host, v_stage, host_pools.v.block_stride, max_stage_blocks);
-  }
-  if (ks_stage != nullptr) {
-    KvStageCopyBlocksKernel<<<copy_grid, kCopyThreads, 0, stream>>>(
-        host_id_list, ctl, host_pools.k_side.host, ks_stage, host_pools.k_side.block_stride, max_stage_blocks);
-  }
-  if (vs_stage != nullptr) {
-    KvStageCopyBlocksKernel<<<copy_grid, kCopyThreads, 0, stream>>>(
-        host_id_list, ctl, host_pools.v_side.host, vs_stage, host_pools.v_side.block_stride, max_stage_blocks);
-  }
-
+  // Partition stage_base into per-tensor slabs laid out exactly as KvStageBytes() sizes them.
   out_staged_pools = host_pools;
-  out_staged_pools.k.host = k_stage;
-  out_staged_pools.v.host = v_stage;
-  out_staged_pools.k_side.host = ks_stage;
-  out_staged_pools.v_side.host = vs_stage;
+  const int copy_grid = std::min(stage_blocks, 256);
+  constexpr int kCopyThreads = 256;
+  size_t off = 0;
+  for (KvTieredPools* t : {&out_staged_pools.k, &out_staged_pools.v, &out_staged_pools.k_side,
+                           &out_staged_pools.v_side}) {
+    if (t->host == nullptr || t->block_stride == 0) continue;
+    uint8_t* slab = stage_base + off;
+    off += (static_cast<size_t>(stage_blocks) * t->block_stride + 15U) & ~size_t{15U};
+    KvStageCopyBlocksKernel<<<copy_grid, kCopyThreads, 0, stream>>>(
+        host_id_list, ctl, t->host, slab, t->block_stride, stage_blocks);
+    t->stage = slab;
+    t->stage_blocks = stage_blocks;
+  }
   return CUDA_CALL(cudaGetLastError());
 }
 

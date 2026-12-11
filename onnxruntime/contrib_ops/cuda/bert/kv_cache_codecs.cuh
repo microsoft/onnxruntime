@@ -13,9 +13,9 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
-#include "core/common/float8.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -91,13 +91,15 @@ __device__ __forceinline__ float KvWarpMax(float val) {
 }
 
 // ---- FP8 E4M3FN <-> float (architecture-independent, exact IEEE/OCP E4M3FN) --
+// Uses the cuda_fp8.h conversions directly (bit-identical to onnxruntime::Float8E4M3FN on CUDA >= 11.8), so the
+// codecs also build with DISABLE_FLOAT8_TYPES; formats with FP8 tensors are then reported unavailable instead.
 
 __device__ __forceinline__ float KvDecodeFp8E4M3(uint8_t bits) {
-  return Float8E4M3FN(bits, Float8E4M3FN::FromBits()).ToFloat();
+  return __half2float(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(bits), __NV_E4M3));
 }
 
 __device__ __forceinline__ uint8_t KvEncodeFp8E4M3(float x) {
-  return Float8E4M3FN(fmaxf(-448.0f, fminf(448.0f, x))).val;
+  return static_cast<uint8_t>(__nv_cvt_float_to_fp8(fmaxf(-448.0f, fminf(448.0f, x)), __NV_SATFINITE, __NV_E4M3));
 }
 
 // ---- FP4 E2M1 <-> float (exact OCP E2M1: {0, 0.5, 1, 1.5, 2, 3, 4, 6}) -------

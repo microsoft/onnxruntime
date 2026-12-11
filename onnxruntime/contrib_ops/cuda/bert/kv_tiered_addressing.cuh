@@ -24,6 +24,10 @@ struct KvTieredPools {
   const uint8_t* host = nullptr;  // nullptr => non-tiered fast path
   int32_t dev_blocks = 0;
   size_t block_stride = 0;  // bytes per physical block of THIS tensor
+  // Optional device staging tier between the device and host pools: ids in [dev_blocks, dev_blocks + stage_blocks)
+  // address staged copies, and higher ids address host block (id - dev_blocks - stage_blocks) directly.
+  const uint8_t* stage = nullptr;
+  int32_t stage_blocks = 0;
 };
 
 struct KvTieredSet {
@@ -36,9 +40,13 @@ struct KvTieredSet {
 #ifdef __CUDACC__
 
 __device__ __forceinline__ const uint8_t* ResolveBlock(const KvTieredPools& p, int32_t entry) {
-  return (p.host == nullptr || entry < p.dev_blocks)
-             ? (p.dev + static_cast<size_t>(entry) * p.block_stride)
-             : (p.host + static_cast<size_t>(entry - p.dev_blocks) * p.block_stride);
+  if (p.host == nullptr || entry < p.dev_blocks) {
+    return p.dev + static_cast<size_t>(entry) * p.block_stride;
+  }
+  const int32_t tier_entry = entry - p.dev_blocks;
+  return tier_entry < p.stage_blocks
+             ? (p.stage + static_cast<size_t>(tier_entry) * p.block_stride)
+             : (p.host + static_cast<size_t>(tier_entry - p.stage_blocks) * p.block_stride);
 }
 
 // Tier-aware block-table sanitizer: accepts [-1, dev_blocks + host_blocks) for read paths.
@@ -53,19 +61,20 @@ __global__ void SanitizeTieredBlockTableKernel(const int32_t* __restrict__ block
   }
 }
 
-// Phase 1 of device-side capturable staging gather (single CTA, block-wide scan over the table):
-// preserves device ids (< dev_blocks) and -1, and maps every live host id (>= dev_blocks) to a compact
-// stage slot [0..max_stage_blocks), recording host_id_list[slot] = host_id - dev_blocks and writing
-// (dev_blocks + slot) into rewritten_block_table. Slots are assigned in table order.
-// ctl[0] = staged blocks; ctl[1] = 1 on overflow (also sets *err_flag = 2 so the op poisons its output).
+// Phase 1 of device-side capturable staging gather (single CTA). Preserves device ids (< dev_blocks) and -1, and
+// gives every DISTINCT live host page one stage slot, so sequences sharing a prefix share its slot. Slots are assigned
+// in host-id order; pages beyond max_stage_blocks are not staged and are rewritten to
+// dev_blocks + max_stage_blocks + host_id, which ResolveBlock reads directly from the host pool.
+// host_slot_map is scratch of host_blocks ints. host_id_list[slot] = host id of the page staged in `slot`.
+// ctl[0] = staged pages; ctl[1] = distinct live host pages.
 constexpr int kKvStagePlanThreads = 256;
 
 __global__ void KvStageBuildPlanKernel(const int32_t* __restrict__ block_table,
                                        const int32_t* __restrict__ cumulative_seqlens_kv,
                                        int32_t* __restrict__ rewritten_block_table,
                                        int32_t* __restrict__ host_id_list,
+                                       int32_t* __restrict__ host_slot_map,
                                        int32_t* __restrict__ ctl,
-                                       int32_t* __restrict__ err_flag,
                                        int32_t batch_size,
                                        int32_t max_num_blocks_per_seq,
                                        int32_t block_size,
@@ -74,51 +83,66 @@ __global__ void KvStageBuildPlanKernel(const int32_t* __restrict__ block_table,
                                        int32_t max_stage_blocks) {
   using BlockScan = cub::BlockScan<int32_t, kKvStagePlanThreads>;
   __shared__ typename BlockScan::TempStorage scan_storage;
-  __shared__ int32_t overflow;
-  if (threadIdx.x == 0) overflow = 0;
+
+  for (int32_t h = threadIdx.x; h < host_blocks; h += kKvStagePlanThreads) {
+    host_slot_map[h] = 0;
+  }
   __syncthreads();
 
+  // Mark live host pages; device ids, -1, and out-of-range host ids are final already.
   const int64_t total = static_cast<int64_t>(batch_size) * max_num_blocks_per_seq;
-  int32_t running = 0;
-  for (int64_t base = 0; base < total; base += kKvStagePlanThreads) {
-    const int64_t idx = base + threadIdx.x;
-    int32_t is_host = 0;
-    int32_t host_id = 0;
-    if (idx < total) {
-      const int32_t b = static_cast<int32_t>(idx / max_num_blocks_per_seq);
-      const int32_t j = static_cast<int32_t>(idx % max_num_blocks_per_seq);
-      const int32_t kv_len = cumulative_seqlens_kv[b + 1] - cumulative_seqlens_kv[b];
-      const int32_t live_blocks = min(max_num_blocks_per_seq, (kv_len + block_size - 1) / block_size);
-      const int32_t id = block_table[idx];
-      if (j >= live_blocks || id < dev_blocks) {
-        rewritten_block_table[idx] = id;
-      } else if (id - dev_blocks >= host_blocks) {
-        rewritten_block_table[idx] = -1;
-      } else {
-        is_host = 1;
-        host_id = id - dev_blocks;
-      }
+  for (int64_t idx = threadIdx.x; idx < total; idx += kKvStagePlanThreads) {
+    const int32_t b = static_cast<int32_t>(idx / max_num_blocks_per_seq);
+    const int32_t j = static_cast<int32_t>(idx % max_num_blocks_per_seq);
+    const int32_t kv_len = cumulative_seqlens_kv[b + 1] - cumulative_seqlens_kv[b];
+    const int32_t live_blocks = min(max_num_blocks_per_seq, (kv_len + block_size - 1) / block_size);
+    const int32_t id = block_table[idx];
+    if (j >= live_blocks || id < dev_blocks) {
+      rewritten_block_table[idx] = id;
+    } else if (id - dev_blocks >= host_blocks) {
+      rewritten_block_table[idx] = -1;
+    } else {
+      host_slot_map[id - dev_blocks] = 1;
     }
+  }
+  __syncthreads();
+
+  // Compact the marked pages into stage slots (or -1 = read from the host pool).
+  int32_t running = 0;
+  for (int32_t base = 0; base < host_blocks; base += kKvStagePlanThreads) {
+    const int32_t h = base + static_cast<int32_t>(threadIdx.x);
+    const int32_t used = h < host_blocks ? host_slot_map[h] : 0;
     int32_t offset = 0;
     int32_t tile_total = 0;
-    BlockScan(scan_storage).ExclusiveSum(is_host, offset, tile_total);
-    if (is_host) {
+    BlockScan(scan_storage).ExclusiveSum(used, offset, tile_total);
+    if (used) {
       const int32_t slot = running + offset;
       if (slot < max_stage_blocks) {
-        host_id_list[slot] = host_id;
-        rewritten_block_table[idx] = dev_blocks + slot;
+        host_id_list[slot] = h;
+        host_slot_map[h] = slot;
       } else {
-        rewritten_block_table[idx] = -1;
-        overflow = 1;
+        host_slot_map[h] = -1;
       }
     }
     running += tile_total;
     __syncthreads();  // scan_storage reuse
   }
+
+  for (int64_t idx = threadIdx.x; idx < total; idx += kKvStagePlanThreads) {
+    const int32_t b = static_cast<int32_t>(idx / max_num_blocks_per_seq);
+    const int32_t j = static_cast<int32_t>(idx % max_num_blocks_per_seq);
+    const int32_t kv_len = cumulative_seqlens_kv[b + 1] - cumulative_seqlens_kv[b];
+    const int32_t live_blocks = min(max_num_blocks_per_seq, (kv_len + block_size - 1) / block_size);
+    const int32_t id = block_table[idx];
+    if (j < live_blocks && id >= dev_blocks && id - dev_blocks < host_blocks) {
+      const int32_t host_id = id - dev_blocks;
+      const int32_t slot = host_slot_map[host_id];
+      rewritten_block_table[idx] = slot >= 0 ? dev_blocks + slot : dev_blocks + max_stage_blocks + host_id;
+    }
+  }
   if (threadIdx.x == 0) {
     ctl[0] = min(running, max_stage_blocks);
-    ctl[1] = overflow;
-    if (overflow && err_flag != nullptr) *err_flag = 2;
+    ctl[1] = running;
   }
 }
 

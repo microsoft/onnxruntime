@@ -533,6 +533,20 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
                            v_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && v_codec.rotate_hadamard;
       const bool is_nvfp4 = k_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && k_codec.rotate_hadamard &&
                             v_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && v_codec.rotate_hadamard;
+#if !(defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES) && defined(USE_INT4_KV_CACHE))
+      if (is_k8v4) {
+        ORT_NOT_IMPLEMENTED(
+            "DynamicSparseAttention (CUDA): k8v4 needs FP8 and packed 4-bit KV caches, which are not "
+            "enabled in this build.");
+      }
+#endif
+#if !defined(USE_INT4_KV_CACHE)
+      if (is_nvfp4) {
+        ORT_NOT_IMPLEMENTED(
+            "DynamicSparseAttention (CUDA): nvfp4_g16 needs packed 4-bit KV caches, which are not "
+            "enabled in this build.");
+      }
+#endif
       if (is_k8v4) {
         dynamic_kv_mode_ = DsaDynamicKvMode::kK8V4;
       } else if (is_nvfp4) {
@@ -650,7 +664,8 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     ORT_RETURN_IF_NOT(past_key != nullptr && past_value != nullptr && key_scale != nullptr && value_scale != nullptr,
                       "DynamicSparseAttention: dynamic KV formats require past_key, past_value, key_side, and value_side.");
     if (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) {
-      ORT_RETURN_IF_NOT(past_key->IsDataType<Float8E4M3FN>() && past_value->IsDataType<uint8_t>() &&
+      ORT_RETURN_IF_NOT(past_key->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN &&
+                            past_value->IsDataType<uint8_t>() &&
                             key_scale->IsDataType<MLFloat16>() && value_scale->IsDataType<uint8_t>(),
                         "DynamicSparseAttention: k8v4 requires FP8 past_key, uint8 past_value, FP16 key_side, uint8 value_side.");
     } else {
@@ -856,9 +871,32 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   };
   ORT_RETURN_IF_ERROR(prepare_side_output(key_scale, key_side_output));
   ORT_RETURN_IF_ERROR(prepare_side_output(value_scale, value_side_output));
+  IAllocatorUniquePtr<uint8_t> key_side_scratch;
+  IAllocatorUniquePtr<uint8_t> value_side_scratch;
   if (dynamic_kv) {
-    if (key_side_output != nullptr) data.key_side = key_side_output->MutableDataRaw();
-    if (value_side_output != nullptr) data.value_side = value_side_output->MutableDataRaw();
+    // The new tokens' payload and their scales must land in the same place: both in the present outputs, or both in
+    // scratch when the present outputs are omitted. Never update the caller's key_scale / value_scale inputs unless
+    // the runtime aliased them with the side outputs.
+    ORT_RETURN_IF((present_key_output != nullptr) != (key_side_output != nullptr) ||
+                      (present_value_output != nullptr) != (value_side_output != nullptr),
+                  "DynamicSparseAttention: dynamic KV formats require present_key_side / present_value_side exactly "
+                  "when present_key / present_value are produced.");
+    auto side_target = [&](const Tensor* side_in, Tensor* side_out, IAllocatorUniquePtr<uint8_t>& scratch,
+                           void*& target) -> Status {
+      if (side_out != nullptr) {
+        target = side_out->MutableDataRaw();
+        return Status::OK();
+      }
+      scratch = GetScratchBuffer<uint8_t>(side_in->SizeInBytes(), GetComputeStream(context));
+      if (side_in->SizeInBytes() > 0) {
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(scratch.get(), side_in->DataRaw(), side_in->SizeInBytes(),
+                                             cudaMemcpyDeviceToDevice, stream));
+      }
+      target = scratch.get();
+      return Status::OK();
+    };
+    ORT_RETURN_IF_ERROR(side_target(key_scale, key_side_output, key_side_scratch, data.key_side));
+    ORT_RETURN_IF_ERROR(side_target(value_scale, value_side_output, value_side_scratch, data.value_side));
   }
   if (strict_validation_) {
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
