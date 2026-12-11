@@ -10403,7 +10403,8 @@ TEST_F(GraphTransformationTests, MultiHeadAttentionFusionBatch1SbnhSplitScaleWeb
 
 TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaGuardsNotFused) {
   auto run_bnsh_case = [&](int64_t q_batch, int64_t kv_batch, int64_t q_heads, int64_t kv_heads, int64_t q_seq,
-                           int64_t kv_seq, int64_t head_size, float scale_val) {
+                           int64_t kv_seq, int64_t head_size, float scale_val,
+                           const std::function<Status(Graph&)>& check) {
     auto build = [&](ModelTestBuilder& builder) {
       auto* q = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{q_batch, q_heads, q_seq, head_size}});
       auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{kv_batch, kv_heads, kv_seq, head_size}});
@@ -10413,32 +10414,75 @@ TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaGuardsNotFused) {
       auto* k_t = builder.MakeIntermediate();
       auto* qk = builder.MakeIntermediate();
       auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
       auto* output = builder.MakeOutput();
 
       builder.AddNode("Mul", {q, scale_init}, {q_scaled});
       builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
       builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
       builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
-      builder.AddNode("MatMul", {probs, v}, {output});
+      builder.AddNode("MatMul", {probs, v}, {ctx});
+      // Route pv_matmul through a downstream consumer so NodeProducesGraphOutput(pv_matmul) does not short-circuit.
+      builder.AddNode("Identity", {ctx}, {output});
     };
     ASSERT_STATUS_OK(TestGraphTransformer(
         build, 17, *logger_,
         std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
-        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, CheckVitAttentionUnfused));
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, check));
   };
 
+  auto check_fused = [](Graph& graph) -> Status {
+    auto op_to_count = CountOpsInGraph(graph);
+    ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 1, "expected one MultiHeadAttention");
+    ORT_RETURN_IF_NOT(op_to_count["Softmax"] == 0, "Softmax was not fused");
+    return Status::OK();
+  };
+
+  // Sanity check: the baseline valid shape fuses with this exact graph structure.
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 64, 64, 64, 0.125f, check_fused));
   // Mismatched batch dims (broadcast).
-  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(2, 1, 8, 8, 64, 64, 64, 0.125f));
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(2, 1, 8, 8, 64, 64, 64, 0.125f, CheckVitAttentionUnfused));
   // Mismatched head counts (MQA broadcast).
-  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 1, 64, 64, 64, 0.125f));
-  // Scale magnitude > 1.0 (not peeled, and final scale > 1.0 if post-scaled; here pre-scale > 1.0 stays unpeeled so
-  // check via post-scale or leave pre-scale unpeeled — verify batch==0 and kv_seq==0 guards).
-  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(0, 0, 8, 8, 64, 64, 64, 0.125f));
-  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 64, 0, 64, 0.125f));
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 1, 64, 64, 64, 0.125f, CheckVitAttentionUnfused));
+  // Statically empty batch or KV sequence dims.
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(0, 0, 8, 8, 64, 64, 64, 0.125f, CheckVitAttentionUnfused));
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 64, 0, 64, 0.125f, CheckVitAttentionUnfused));
   // Short query (< 32).
-  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 16, 64, 64, 0.125f));
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 16, 64, 64, 0.125f, CheckVitAttentionUnfused));
   // Head size not multiple of 8.
-  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 64, 64, 12, 0.125f));
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 64, 64, 12, 0.125f, CheckVitAttentionUnfused));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaFloat16ScaleUnderflowNotFused) {
+  // Two FLOAT16 pre-scales of 2^-13 are individually representable, but their folded product (2^-26)
+  // rounds to zero in FLOAT16, which would zero all logits in FlashAttention. Must not fuse.
+  auto build = [](ModelTestBuilder& builder) {
+    auto* q = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 64, 8}});
+    auto* k = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 64, 8}});
+    auto* v = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 64, 8}});
+    const MLFloat16 tiny_scale(1.0f / 8192.0f);  // 2^-13
+    auto* q_scale = builder.MakeScalarInitializer<MLFloat16>(tiny_scale);
+    auto* k_scale = builder.MakeScalarInitializer<MLFloat16>(tiny_scale);
+    auto* q_scaled = builder.MakeIntermediate();
+    auto* k_t = builder.MakeIntermediate();
+    auto* k_scaled = builder.MakeIntermediate();
+    auto* qk = builder.MakeIntermediate();
+    auto* probs = builder.MakeIntermediate();
+    auto* ctx = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+
+    builder.AddNode("Mul", {q, q_scale}, {q_scaled});
+    builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+    builder.AddNode("Mul", {k_t, k_scale}, {k_scaled});
+    builder.AddNode("MatMul", {q_scaled, k_scaled}, {qk});
+    builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+    builder.AddNode("MatMul", {probs, v}, {ctx});
+    builder.AddNode("Identity", {ctx}, {output});
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build, 17, *logger_,
+      std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, CheckVitAttentionUnfused));
 }
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 

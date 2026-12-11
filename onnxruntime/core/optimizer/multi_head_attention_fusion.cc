@@ -8,6 +8,7 @@
 #include <cmath>
 #include <optional>
 
+#include "core/common/float16.h"
 #include "core/framework/tensorprotoutils.h"
 #include "core/graph/graph_utils.h"
 #include "core/optimizer/initializer.h"
@@ -186,6 +187,14 @@ bool TryFuse4DSdpa(Graph& graph, Node& softmax, const Node& qk_matmul, const Nod
        elem_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) ||
       k_t_type->tensor_type().elem_type() != elem_type ||
       v_type->tensor_type().elem_type() != elem_type) {
+    return false;
+  }
+  // FlashAttention converts uniforms.alpha to the input element type before scaling Q.
+  // Reject folded scales that underflow to zero (or subnormal, which GPUs may flush to zero) in FLOAT16,
+  // e.g. two 2^-13 pre-scales combining to 2^-26, which would zero all logits and make attention uniform.
+  constexpr float kMinNormalFloat16 = 6.103515625e-5f;  // 2^-14
+  if (elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 &&
+      (MLFloat16(scale).ToFloat() == 0.0f || std::abs(scale) < kMinNormalFloat16)) {
     return false;
   }
 
