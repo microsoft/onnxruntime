@@ -129,7 +129,6 @@ constexpr std::string_view kStructurallyExemptEps[] = {
 //     An EP should be moved out of this list in the same change that validates it and
 //     fixes whatever the invariants surface for it.
 constexpr std::string_view kNotYetVettedEps[] = {
-    kAclExecutionProvider,
     kCannExecutionProvider,
     kCoreMLExecutionProvider,
     kDnnlExecutionProvider,
