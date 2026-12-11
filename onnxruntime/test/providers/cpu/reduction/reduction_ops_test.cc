@@ -7335,31 +7335,54 @@ TEST(ReductionOpTest, ReduceShared_TwoStage_LargePrimeSize) {
   run_op("ReduceLogSum", 18, expected_log_sum);
 }
 
+TEST(ReductionOpTest, ReduceProd_LargeInput_NoPartialOverflow) {
+  // 4096 elements whose overall product is 1.0 (2^-64 * 2^128 * 2^-64), but contiguous 1024-element
+  // partitions would overflow float32 to +inf on [1024, 1152). Verifies ReduceProd stays on the
+  // single-stage path and produces the exact finite product.
+  constexpr int64_t kCount = 4096;
+  std::vector<float> data(kCount, 1.0f);
+  for (int64_t i = 0; i < 64; ++i) {
+    data[static_cast<size_t>(i)] = 0.5f;
+    data[static_cast<size_t>(3072 + i)] = 0.5f;
+  }
+  for (int64_t i = 1024; i < 1152; ++i) {
+    data[static_cast<size_t>(i)] = 2.0f;
+  }
+  OpTester test("ReduceProd", 18);
+  test.AddAttribute("keepdims", static_cast<int64_t>(1));
+  test.AddInput<float>("data", {1, kCount}, data);
+  test.AddInput<int64_t>("axes", {1}, {1}, true);
+  test.AddOutput<float>("reduced", {1, 1}, {1.0f});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+}
+
 TEST(ReductionOpTest, ReduceShared_TwoStage_Float16_NoIntermediateOverflow) {
-  // 16384 elements of 10.0f: sum = 163840 (> f16 max 65504), mean = 10.0 (fits in f16).
-  // Verifies Stage 1 -> Stage 2 partial buffer stays in f32 for f16 inputs.
+  // 16384 elements of 100.0f: each of the 16 partitions sums 1024 * 100 = 102400 (> f16 max 65504),
+  // while the final mean (100.0) fits cleanly in f16. Verifies the Stage 1 -> Stage 2 partial buffer
+  // stays in f32 for f16 inputs.
   constexpr int64_t kCount = 16384;
-  std::vector<MLFloat16> data(kCount, MLFloat16(10.0f));
+  std::vector<MLFloat16> data(kCount, MLFloat16(100.0f));
   OpTester test("ReduceMean", 18);
   test.AddAttribute("keepdims", static_cast<int64_t>(1));
   test.AddInput<MLFloat16>("data", {1, kCount}, data);
   test.AddInput<int64_t>("axes", {2}, {0, 1}, true);
-  test.AddOutput<MLFloat16>("reduced", {1, 1}, {MLFloat16(10.0f)});
+  test.AddOutput<MLFloat16>("reduced", {1, 1}, {MLFloat16(100.0f)});
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
 }
 
 #if defined(USE_WEBGPU)
 TEST(ReductionOpTest, ReduceSharedWebGpu_SegmentedAndSpareWorkgroups) {
-  // 2-stage path over segmented storage buffers (40028 B / 8192 B = 5 segments) with 2D dispatch reshaping.
+  // 2-stage path over segmented storage buffers (32764 B / 8192 B = 4 segments; 5 buffers <= WebGPU min 8)
+  // with 7 partial workgroups reshaped to 3x3 (2 spare workgroups), exercising the Partial-stage guard.
   {
     WebGpuExecutionProviderTestOptions options{};
     options.max_storage_buffer_binding_size = 8192;
-    options.max_compute_workgroups_per_dimension = 16;
+    options.max_compute_workgroups_per_dimension = 4;
     auto provider = WebGpuExecutionProviderWithTestOptions(options);
     if (!provider) {
       GTEST_SKIP() << "Artificial device limits require the native test factory.";
     }
-    constexpr int64_t kCols = 10007;
+    constexpr int64_t kCols = 8191;
     std::vector<float> data(kCols);
     double sum = 0.0;
     for (int64_t c = 0; c < kCols; ++c) {

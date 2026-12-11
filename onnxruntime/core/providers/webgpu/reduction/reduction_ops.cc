@@ -566,7 +566,10 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
     constexpr size_t kMinElemsPerPart = 1024;
     constexpr size_t kMaxPartsPerUnit = 256;
     size_t parts_per_unit = 1;
+    // Keep LogSumExp (two-pass max+sum) and Prod (partial products can overflow even when
+    // interleaved factors cancel to a finite product) on the single-stage path.
     if (reduce_op_type != ReduceOpType::LogSumExp &&
+        reduce_op_type != ReduceOpType::Prod &&
         output_size > 0 && output_size < kTargetWorkgroups &&
         reduce_size >= 2 * kMinElemsPerPart) {
       const size_t desired_parts = (kTargetWorkgroups + output_size - 1) / output_size;

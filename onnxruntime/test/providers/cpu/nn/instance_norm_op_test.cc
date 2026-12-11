@@ -487,9 +487,10 @@ TEST(InstanceNormalizationOpTest, InstanceNormWebGpu_SegmentedAndSpareWorkgroups
     test.ConfigEp(std::move(provider)).RunWithConfig();
   };
 
-  // 2-stage path over segmented storage buffers (65536 B / 32768 B = 2 segments; 5 buffers <= WebGPU min 8)
-  // and 2D dispatch reshaping.
-  run_limited({1, 1, 16384}, 32768, 16);
+  // 2-stage path over segmented storage buffers (557056 B / 262144 B = 3 segments; 7 buffers <= WebGPU min 8)
+  // with 34 partial workgroups (reshaped to 6x6, 2 spare) and 17 final workgroups (reshaped to 5x5, 8 spare),
+  // exercising spare-workgroup guards in both statistics shaders.
+  run_limited({17, 1, 8192}, 262144, 16);
   // 1-stage path with 85 workgroups reshaped to 10x10 (15 spare workgroups) over segmented buffers
   // (5440 B / 2048 B = 3 segments; 7 buffers <= WebGPU min 8).
   run_limited({85, 1, 16}, 2048, 16);
