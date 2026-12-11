@@ -495,11 +495,13 @@ Status FlashAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
       }
     }
     for (int i = 0; i < head_vec; ++i) {
-      impl << "  {\n    var acc = o_tile[" << i << "u] * o_ratio;\n";
+      // Accumulate each K-tile from zero before combining with the scaled running output so small
+      // per-key FP16 contributions do not round away against the running accumulator on long contexts.
+      impl << "  {\n    var acc = q_value_t(0);\n";
       for (int k = 0; k < max_k_step_; ++k) {
         impl << "    acc = fma(v_tile[" << k << "u][" << i << "u], p" << k << ", acc);\n";
       }
-      impl << "    o_tile[" << i << "u] = acc;\n  }\n";
+      impl << "    o_tile[" << i << "u] = fma(o_tile[" << i << "u], q_value_t(o_ratio), acc);\n  }\n";
     }
     impl << "}\n";
   }

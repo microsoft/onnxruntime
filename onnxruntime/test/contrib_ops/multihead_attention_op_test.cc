@@ -9,6 +9,7 @@
 #include "test/common/tensor_op_test_utils.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 #include "test/util/include/scoped_env_vars.h"
 #include "test/contrib_ops/attention_op_test_helper.h"
 
@@ -1209,6 +1210,38 @@ TEST(MultiHeadAttentionTest, CrossAttention_DiffSequenceLengths_UsingDMMHAInside
   GetCrossAttention_DiffSequenceLengths_UsingDMMHAInsideMHA(data);
   RunMultiHeadAttentionTests(data, DISABLE_CPU | DISABLE_WEBGPU | DISABLE_DML);
 }
+
+#if defined(USE_WEBGPU)
+TEST(MultiHeadAttentionTest, WebGpuFlashAttention_LongContextFp16_TileAccumulation) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+
+  // Long-context FP16 regression with dense 4D BNSH K/V (also exercises zero-copy BNSH K/V aliasing):
+  // Q=K=0, V=1 across 8192 keys must yield ~1.0 (tile-local accumulation from zero gives ~0.997,
+  // whereas seeding acc with the running output rounds away per-key contributions to ~0.506).
+  constexpr int64_t kBatch = 1;
+  constexpr int64_t kNumHeads = 1;
+  constexpr int64_t kQSeq = 64;
+  constexpr int64_t kKvSeq = 8192;
+  constexpr int64_t kHeadSize = 64;
+
+  std::vector<MLFloat16> q(static_cast<size_t>(kBatch * kQSeq * kNumHeads * kHeadSize), MLFloat16(0.0f));
+  std::vector<MLFloat16> k(static_cast<size_t>(kBatch * kNumHeads * kKvSeq * kHeadSize), MLFloat16(0.0f));
+  std::vector<MLFloat16> v(static_cast<size_t>(kBatch * kNumHeads * kKvSeq * kHeadSize), MLFloat16(1.0f));
+  std::vector<MLFloat16> expected(static_cast<size_t>(kBatch * kQSeq * kNumHeads * kHeadSize), MLFloat16(1.0f));
+
+  OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", kNumHeads);
+  tester.AddInput<MLFloat16>("query", {kBatch, kQSeq, kNumHeads * kHeadSize}, q);
+  tester.AddInput<MLFloat16>("key", {kBatch, kNumHeads, kKvSeq, kHeadSize}, k);
+  tester.AddInput<MLFloat16>("value", {kBatch, kNumHeads, kKvSeq, kHeadSize}, v);
+  tester.AddOutput<MLFloat16>("output", {kBatch, kQSeq, kNumHeads * kHeadSize}, expected);
+  tester.SetOutputAbsErr("output", 1e-2f);
+  tester.ConfigEp(std::move(provider)).RunWithConfig();
+}
+#endif
 
 }  // namespace test
 }  // namespace onnxruntime
