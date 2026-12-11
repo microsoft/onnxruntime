@@ -9670,6 +9670,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   const uint8_t* up_base = up_w ? up_w->Data<uint8_t>()
                                 : (gate_w->Data<uint8_t>() + static_cast<size_t>(fused_gate_up ? (inter_size * exp_gate_rb) : 0));
 
+  const int64_t* d_active_rows = (num_rows <= 32) ? onnxruntime::cuda::CapturedDecodeActiveRows(Stream(context)) : nullptr;
   for (int64_t r0 = 0; r0 < num_rows;) {
     const int64_t chunk_rows = std::min<int64_t>(kMoEPackedMaxChunkRows, num_rows - r0);
     MoEPackedParams chunk_params = max_params;
@@ -9688,7 +9689,8 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         down_w->Data<uint8_t>(),
         chunk_params,
         workspace.get(),
-        out_bytes + input_offset));
+        out_bytes + input_offset,
+        d_active_rows));
     r0 += chunk_rows;
   }
 

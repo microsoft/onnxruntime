@@ -627,6 +627,141 @@ __device__ __forceinline__ void MoEPackedSoftmaxTopK512Warp(
   }
 }
 
+template <typename CudaT>
+__device__ __forceinline__ void MoEPackedSoftmaxTopK256Warp(
+    const CudaT* __restrict__ logits,
+    float* __restrict__ topk_scales,
+    int* __restrict__ topk_indices,
+    int row,
+    int lane,
+    int k,
+    bool normalize_scales,
+    float* s_scales = nullptr,
+    int* s_indices = nullptr,
+    int max_s_routes = kMoEPackedMaxDecodeRoutes) {
+  constexpr int num_experts = 256;
+  const CudaT* row_logits = logits + static_cast<size_t>(row) * num_experts;
+  float scores[8];
+  uint32_t keys[8];
+  float local_max = onnxruntime::cuda::topk::kNegativeInfinity;
+#pragma unroll
+  for (int w = 0; w < 2; ++w) {
+    const int base = (lane + 32 * w) * 4;
+    float v[4];
+    if ((reinterpret_cast<uintptr_t>(row_logits + base) & 7u) == 0) {
+      FusedRouteLoad4(row_logits + base, v);
+    } else {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        v[j] = gguf_cuda::CudaTypeToFloat<CudaT>(row_logits[base + j]);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      scores[w * 4 + j] = v[j] == 0.0f ? 0.0f : v[j];
+      keys[w * 4 + j] = FusedRouteKey(v[j], base + j, true);
+      local_max = fmaxf(local_max, v[j]);
+    }
+  }
+
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const float other = __shfl_xor_sync(0xFFFFFFFFu, local_max, offset);
+    local_max = (local_max < other) ? other : local_max;
+  }
+  const float max_val = local_max;
+
+#pragma unroll
+  for (int kk = 2; kk <= 8; kk <<= 1) {
+#pragma unroll
+    for (int jj = kk >> 1; jj > 0; jj >>= 1) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int l = i ^ jj;
+        if (l > i) {
+          const uint32_t a = keys[i];
+          const uint32_t b = keys[l];
+          const bool desc = (i & kk) == 0;
+          keys[i] = desc ? max(a, b) : min(a, b);
+          keys[l] = desc ? min(a, b) : max(a, b);
+        }
+      }
+    }
+  }
+  uint32_t winners[kMoEPackedMaxK];
+#pragma unroll
+  for (int r = 0; r < kMoEPackedMaxK; ++r) {
+    if (r < k) {
+      const uint32_t head = keys[0];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+      winners[r] = __reduce_max_sync(0xFFFFFFFFu, head);
+#else
+      uint32_t best = head;
+#pragma unroll
+      for (int offset = 16; offset >= 1; offset >>= 1) {
+        best = max(best, __shfl_xor_sync(0xFFFFFFFFu, best, offset));
+      }
+      winners[r] = best;
+#endif
+      const bool take = head == winners[r];
+#pragma unroll
+      for (int j = 0; j < 7; ++j) {
+        keys[j] = take ? keys[j + 1] : keys[j];
+      }
+      keys[7] = take ? 0u : keys[7];
+    } else {
+      winners[r] = 0u;
+    }
+  }
+
+  float part[2];
+#pragma unroll
+  for (int w = 0; w < 2; ++w) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      sum += expf(scores[w * 4 + j] - max_val);
+    }
+    part[w] = sum;
+  }
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+      part[w] += __shfl_xor_sync(0xFFFFFFFFu, part[w], offset);
+    }
+  }
+  const float block_sum = __shfl_sync(0xFFFFFFFFu, part[0], 0) + __shfl_sync(0xFFFFFFFFu, part[1], 0);
+  const float inv_sum = onnxruntime::cuda::topk::SafeInvSum(block_sum);
+
+  uint32_t selected = 0;
+  float prob = 0.0f;
+  float scale_sum = 0.0f;
+#pragma unroll
+  for (int r = 0; r < kMoEPackedMaxK; ++r) {
+    if (r < k) {
+      const float p = onnxruntime::cuda::topk::SoftmaxScale(FusedRouteScore(winners[r]), max_val, inv_sum);
+      scale_sum += p;
+      if (lane == r) {
+        selected = winners[r];
+        prob = p;
+      }
+    }
+  }
+  const float denom = onnxruntime::cuda::topk::TopKNormalizeDenom(normalize_scales, scale_sum);
+  if (lane < k) {
+    const int expert = 0x1FFF - static_cast<int>(selected & 0x1FFFu);
+    const float scale = normalize_scales ? (prob / denom) : prob;
+    topk_scales[static_cast<size_t>(row) * k + lane] = scale;
+    topk_indices[static_cast<size_t>(row) * k + lane] = expert;
+    const int route = row * k + lane;
+    if (s_scales != nullptr && route < max_s_routes) {
+      s_scales[route] = scale;
+      s_indices[route] = expert;
+    }
+  }
+}
+
 // Softmax + top-k over 512 experts for arbitrary num_rows (8 warps per CTA, 1 warp per row).
 template <typename CudaT>
 __global__ __launch_bounds__(256) void MoEPackedSoftmaxTopK512Kernel(
@@ -839,11 +974,11 @@ __global__ __launch_bounds__(512) void BuildMoEPackedTilesKernel(
   }
 }
 
-// Fused single-CTA Softmax+TopK (512 experts, up to 16 rows) + 8-route tile builder for all-GPU decode.
+// Fused single-CTA Softmax+TopK (256 or 512 experts, up to 32 rows) + 8-route tile builder for all-GPU decode.
 // Launched with programmatic dependent launch behind RouterGateUpProjKernel so histogram initialization overlaps
 // the router tail and topk_indices stays in shared memory instead of round-tripping through global memory.
-template <typename CudaT>
-__global__ __launch_bounds__(512) void MoEPackedSoftmaxTopK512AndBuildTiles8Kernel(
+template <typename CudaT, int kExperts = 512>
+__global__ __launch_bounds__(kExperts) void MoEPackedSoftmaxTopKAndBuildTiles8Kernel(
     const CudaT* __restrict__ logits,
     float* __restrict__ topk_scales,
     int* __restrict__ topk_indices,
@@ -852,15 +987,17 @@ __global__ __launch_bounds__(512) void MoEPackedSoftmaxTopK512AndBuildTiles8Kern
     bool normalize_scales,
     int* __restrict__ sorted_routes,
     MoEPackedTile* __restrict__ tiles,
-    int* __restrict__ d_num_tiles) {
+    int* __restrict__ d_num_tiles,
+    const int64_t* __restrict__ d_active_rows) {
   constexpr int kTileRoutes = 8;
   constexpr int kFusedMaxRoutes = 512;
-  __shared__ int s_counts[kMoEPackedMaxExperts];
-  __shared__ int s_cursor[kMoEPackedMaxExperts];
+  constexpr int kWarps = kExperts >> 5;
+  __shared__ int s_counts[kExperts];
+  __shared__ int s_cursor[kExperts];
   __shared__ int s_route_e[kFusedMaxRoutes];
   __shared__ float s_route_sc[kFusedMaxRoutes];
-  __shared__ int s_warp_routes[16];
-  __shared__ int s_warp_tiles[16];
+  __shared__ int s_warp_routes[kWarps];
+  __shared__ int s_warp_tiles[kWarps];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -871,16 +1008,29 @@ __global__ __launch_bounds__(512) void MoEPackedSoftmaxTopK512AndBuildTiles8Kern
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
-  for (int row = warp; row < num_rows; row += 16) {
-    MoEPackedSoftmaxTopK512Warp(logits, topk_scales, topk_indices, row, lane, k, normalize_scales,
-                                s_route_sc, s_route_e, kFusedMaxRoutes);
+  int eff_rows = num_rows;
+  if (d_active_rows != nullptr) {
+    const int64_t ar = *d_active_rows;
+    if (ar > 0 && ar < static_cast<int64_t>(num_rows)) {
+      eff_rows = static_cast<int>(ar);
+    }
+  }
+
+  for (int row = warp; row < eff_rows; row += kWarps) {
+    if constexpr (kExperts == 512) {
+      MoEPackedSoftmaxTopK512Warp(logits, topk_scales, topk_indices, row, lane, k, normalize_scales,
+                                  s_route_sc, s_route_e, kFusedMaxRoutes);
+    } else {
+      MoEPackedSoftmaxTopK256Warp(logits, topk_scales, topk_indices, row, lane, k, normalize_scales,
+                                  s_route_sc, s_route_e, kFusedMaxRoutes);
+    }
   }
   __syncthreads();
 
-  const int total_routes = num_rows * k;
-  for (int r = tid; r < total_routes; r += 512) {
+  const int total_routes = eff_rows * k;
+  for (int r = tid; r < total_routes; r += kExperts) {
     const int e = s_route_e[r];
-    if (static_cast<unsigned int>(e) < static_cast<unsigned int>(kMoEPackedMaxExperts)) {
+    if (static_cast<unsigned int>(e) < static_cast<unsigned int>(kExperts)) {
       atomicAdd(&s_counts[e], 1);
     }
   }
@@ -907,10 +1057,10 @@ __global__ __launch_bounds__(512) void MoEPackedSoftmaxTopK512AndBuildTiles8Kern
   __syncthreads();
 
   if (warp == 0) {
-    int wr = (lane < 16) ? s_warp_routes[lane] : 0;
-    int wt = (lane < 16) ? s_warp_tiles[lane] : 0;
+    int wr = (lane < kWarps) ? s_warp_routes[lane] : 0;
+    int wt = (lane < kWarps) ? s_warp_tiles[lane] : 0;
 #pragma unroll
-    for (int offset = 1; offset < 16; offset <<= 1) {
+    for (int offset = 1; offset < kWarps; offset <<= 1) {
       const int wr_up = __shfl_up_sync(0xFFFFFFFFu, wr, offset);
       const int wt_up = __shfl_up_sync(0xFFFFFFFFu, wt, offset);
       if (lane >= offset) {
@@ -918,11 +1068,11 @@ __global__ __launch_bounds__(512) void MoEPackedSoftmaxTopK512AndBuildTiles8Kern
         wt += wt_up;
       }
     }
-    if (lane < 16) {
+    if (lane < kWarps) {
       s_warp_routes[lane] = wr;
       s_warp_tiles[lane] = wt;
     }
-    if (lane == 15) {
+    if (lane == kWarps - 1) {
       *d_num_tiles = wt;
     }
   }
@@ -935,9 +1085,9 @@ __global__ __launch_bounds__(512) void MoEPackedSoftmaxTopK512AndBuildTiles8Kern
   s_cursor[tid] = exc_r;
   __syncthreads();
 
-  for (int r = tid; r < total_routes; r += 512) {
+  for (int r = tid; r < total_routes; r += kExperts) {
     const int e = s_route_e[r];
-    if (static_cast<unsigned int>(e) < static_cast<unsigned int>(kMoEPackedMaxExperts)) {
+    if (static_cast<unsigned int>(e) < static_cast<unsigned int>(kExperts)) {
       const int pos = atomicAdd(&s_cursor[e], 1);
       sorted_routes[pos] = r;
     }
@@ -3832,12 +3982,20 @@ __global__ __launch_bounds__(256) void MoEPackedFinalizeVec8Kernel(
     int num_rows,
     int hidden_size,
     int k,
-    CudaT* __restrict__ output) {
+    CudaT* __restrict__ output,
+    const int64_t* __restrict__ d_active_rows = nullptr) {
   const int row = static_cast<int>(blockIdx.y);
   const int col8 = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 8;
+  int eff_rows = num_rows;
+  if (d_active_rows != nullptr) {
+    const int64_t ar = *d_active_rows;
+    if (ar > 0 && ar < static_cast<int64_t>(num_rows)) {
+      eff_rows = static_cast<int>(ar);
+    }
+  }
   if constexpr (kPdl) {
     float sc_reg[kMoEPackedMaxK];
-    if (row < num_rows && col8 < hidden_size) {
+    if (row < eff_rows && col8 < hidden_size) {
       const float* scales = topk_scales + static_cast<int64_t>(row) * k;
 #pragma unroll
       for (int r = 0; r < kMoEPackedMaxK; ++r) {
@@ -3847,7 +4005,7 @@ __global__ __launch_bounds__(256) void MoEPackedFinalizeVec8Kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
-    if (row >= num_rows || col8 >= hidden_size) return;
+    if (row >= eff_rows || col8 >= hidden_size) return;
     const CudaT* row_fc2 = fc2_out + static_cast<int64_t>(row) * k * hidden_size + col8;
     float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -3873,7 +4031,7 @@ __global__ __launch_bounds__(256) void MoEPackedFinalizeVec8Kernel(
     *reinterpret_cast<uint4*>(output + static_cast<int64_t>(row) * hidden_size + col8) = out_u4;
     return;
   }
-  if (row >= num_rows || col8 >= hidden_size) return;
+  if (row >= eff_rows || col8 >= hidden_size) return;
 
   const float* scales = topk_scales + static_cast<int64_t>(row) * k;
   const CudaT* row_fc2 = fc2_out + static_cast<int64_t>(row) * k * hidden_size + col8;
@@ -5044,7 +5202,8 @@ Status DispatchMoEPackedCuda(
     const uint8_t* down_weights,
     const MoEPackedParams& params,
     void* workspace,
-    CudaT* output) {
+    CudaT* output,
+    const int64_t* d_active_rows = nullptr) {
   ORT_RETURN_IF_NOT(params.num_rows >= 0 && params.num_rows <= kMoEPackedMaxChunkRows &&
                         params.hidden_size > 0 && params.hidden_size <= kMoEPackedMaxDimension &&
                         params.inter_size > 0 && params.inter_size <= kMoEPackedMaxDimension &&
@@ -5139,7 +5298,7 @@ Status DispatchMoEPackedCuda(
   const bool can_fuse_topk_tiles =
       use_allgpu_fused_topk && params.expert_to_slot == nullptr && params.physical_slots <= 0 &&
       !params.sigmoid_routing && !params.router_weights && !params.router_is_float &&
-      params.num_experts == 512 && !use_prefill_tiles && !use_relu_iq2_prefill_64 &&
+      (params.num_experts == 512 || params.num_experts == 256) && !use_prefill_tiles && !use_relu_iq2_prefill_64 &&
       params.num_rows <= 32 && params.k <= kMoEPackedMaxK && total_routes <= 512;
 
   const bool can_fuse_sigmoid128_tiles =
@@ -5188,36 +5347,43 @@ Status DispatchMoEPackedCuda(
     }
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
   } else if (can_fuse_topk_tiles) {
-    static onnxruntime::cuda::CudaPerDeviceFlag sm90_fused_topk;
-    const bool use_pdl = sm90_fused_topk.Get([](int device) {
-      return onnxruntime::cuda::DeviceRunsSm90Kernels(
-          device, MoEPackedSoftmaxTopK512AndBuildTiles8Kernel<CudaT>);
-    });
-    bool launched = false;
-    if (use_pdl) {
-      cudaLaunchConfig_t cfg = {};
-      cfg.gridDim = dim3(1);
-      cfg.blockDim = dim3(512);
-      cfg.stream = stream;
-      cudaLaunchAttribute attr[1];
-      attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-      attr[0].val.programmaticStreamSerializationAllowed = 1;
-      cfg.attrs = attr;
-      cfg.numAttrs = 1;
-      if (cudaLaunchKernelEx(&cfg, MoEPackedSoftmaxTopK512AndBuildTiles8Kernel<CudaT>,
-                             static_cast<const CudaT*>(router_probs), topk_scales, topk_indices,
-                             params.num_rows, params.k, params.normalize_routing_weights,
-                             sorted_routes, tiles, d_num_tiles) == cudaSuccess) {
-        launched = true;
-      } else {
-        static_cast<void>(cudaGetLastError());
+    auto launch_fused_topk = [&]<int kExperts>() {
+      static onnxruntime::cuda::CudaPerDeviceFlag sm90_fused_topk;
+      const bool use_pdl = sm90_fused_topk.Get([](int device) {
+        return onnxruntime::cuda::DeviceRunsSm90Kernels(
+            device, MoEPackedSoftmaxTopKAndBuildTiles8Kernel<CudaT, kExperts>);
+      });
+      bool launched = false;
+      if (use_pdl) {
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3(1);
+        cfg.blockDim = dim3(kExperts);
+        cfg.stream = stream;
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        if (cudaLaunchKernelEx(&cfg, MoEPackedSoftmaxTopKAndBuildTiles8Kernel<CudaT, kExperts>,
+                               static_cast<const CudaT*>(router_probs), topk_scales, topk_indices,
+                               params.num_rows, params.k, params.normalize_routing_weights,
+                               sorted_routes, tiles, d_num_tiles, d_active_rows) == cudaSuccess) {
+          launched = true;
+        } else {
+          static_cast<void>(cudaGetLastError());
+        }
       }
-    }
-    if (!launched) {
-      MoEPackedSoftmaxTopK512AndBuildTiles8Kernel<CudaT><<<1, 512, 0, stream>>>(
-          static_cast<const CudaT*>(router_probs), topk_scales, topk_indices,
-          params.num_rows, params.k, params.normalize_routing_weights,
-          sorted_routes, tiles, d_num_tiles);
+      if (!launched) {
+        MoEPackedSoftmaxTopKAndBuildTiles8Kernel<CudaT, kExperts><<<1, kExperts, 0, stream>>>(
+            static_cast<const CudaT*>(router_probs), topk_scales, topk_indices,
+            params.num_rows, params.k, params.normalize_routing_weights,
+            sorted_routes, tiles, d_num_tiles, d_active_rows);
+      }
+    };
+    if (params.num_experts == 256) {
+      launch_fused_topk.template operator()<256>();
+    } else {
+      launch_fused_topk.template operator()<512>();
     }
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
   } else {
@@ -5513,7 +5679,8 @@ Status DispatchMoEPackedCuda(
         cfg.attrs = attr;
         cfg.numAttrs = 1;
         if (cudaLaunchKernelEx(&cfg, MoEPackedFinalizeVec8Kernel<CudaT, false, true>,
-                               fc2_out, topk_scales, params.num_rows, params.hidden_size, params.k, output) ==
+                               fc2_out, topk_scales, params.num_rows, params.hidden_size, params.k, output,
+                               can_fuse_topk_tiles ? d_active_rows : nullptr) ==
             cudaSuccess) {
           fin_launched = true;
         } else {
@@ -5523,7 +5690,8 @@ Status DispatchMoEPackedCuda(
     }
     if (!fin_launched) {
       MoEPackedFinalizeVec8Kernel<CudaT><<<fin_grid, 256, 0, stream>>>(
-          fc2_out, topk_scales, params.num_rows, params.hidden_size, params.k, output);
+          fc2_out, topk_scales, params.num_rows, params.hidden_size, params.k, output,
+          can_fuse_topk_tiles ? d_active_rows : nullptr);
     }
   } else {
     const dim3 fin_grid(static_cast<unsigned int>((params.hidden_size + 255) / 256),
@@ -7184,15 +7352,18 @@ Status LaunchMoEPackedCuda(
     const uint8_t* down_weights,
     const MoEPackedParams& params,
     void* workspace,
-    void* output) {
+    void* output,
+    const int64_t* d_active_rows) {
   if (is_bf16) {
     return DispatchMoEPackedCuda<__nv_bfloat16>(
         stream, static_cast<const __nv_bfloat16*>(input), router_probs,
-        gate_weights, up_weights, down_weights, params, workspace, static_cast<__nv_bfloat16*>(output));
+        gate_weights, up_weights, down_weights, params, workspace, static_cast<__nv_bfloat16*>(output),
+        d_active_rows);
   }
   return DispatchMoEPackedCuda<half>(
       stream, static_cast<const half*>(input), router_probs,
-      gate_weights, up_weights, down_weights, params, workspace, static_cast<half*>(output));
+      gate_weights, up_weights, down_weights, params, workspace, static_cast<half*>(output),
+      d_active_rows);
 }
 
 Status LaunchMoEPackedOffloadDecodeCuda(
