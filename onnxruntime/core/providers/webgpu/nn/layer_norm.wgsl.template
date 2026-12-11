@@ -1,0 +1,263 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// LayerNormalization and SimplifiedLayerNormalization (RMSNorm). Three shaders:
+// - LayerNormalization: one row per workgroup, with a compensated mean. With split_norm_dim, the single row is
+//   reduced by every workgroup and each thread writes one vector.
+// - SimplifiedLayerNormalization with split_norm_dim: the same split of a single row, without the mean.
+// - SimplifiedLayerNormalization otherwise: threads_per_row threads normalize one row, so a workgroup covers
+//   workgroup_size_x / threads_per_row rows.
+
+#param components
+#param fp32_normalization
+#param has_bias
+#param has_inv_std_dev_output
+#param has_mean_output
+#param norm_in_f32
+#param simplified
+#param split_norm_dim
+#param threads_per_row
+
+#use .getByOffset .setByOffset
+
+#if norm_in_f32
+alias norm_element_t = f32;
+#else
+alias norm_element_t = x_element_t;
+#endif
+#if components == 4
+alias norm_value_t = vec4<norm_element_t>;
+alias f32_val_t = vec4<f32>;
+#elif components == 2
+alias norm_value_t = vec2<norm_element_t>;
+alias f32_val_t = vec2<f32>;
+#else
+alias norm_value_t = norm_element_t;
+alias f32_val_t = f32;
+#endif
+
+fn sum_components(v : f32_val_t) -> f32 {
+#if components == 4
+  return v.x + v.y + v.z + v.w;
+#elif components == 2
+  return v.x + v.y;
+#else
+  return v;
+#endif
+}
+
+fn get_component(v : f32_val_t, c : u32) -> f32 {
+#if components == 1
+  return v;
+#else
+  return v[c];
+#endif
+}
+
+// Normalizes `value`, the vector at offset `i` of its row, and applies scale and bias.
+// `shift` and `mean` are unused by the simplified shaders.
+fn normalize_output(value : x_value_t, i : u32, shift : f32, mean : f32, inv_std_dev : f32) -> y_value_t {
+#if simplified
+  let normalized = norm_value_t(value) * norm_element_t(inv_std_dev);
+#else
+  let normalized = (norm_value_t(value) - norm_element_t(shift) - norm_element_t(mean)) * norm_element_t(inv_std_dev);
+#endif
+#if fp32_normalization
+#if has_bias
+  return y_value_t(normalized * norm_value_t(scale.getByOffset(i)) + norm_value_t(bias.getByOffset(i)));
+#else
+  return y_value_t(normalized * norm_value_t(scale.getByOffset(i)));
+#endif
+#else
+#if has_bias
+  return y_value_t(normalized) * scale.getByOffset(i) + bias.getByOffset(i);
+#else
+  return y_value_t(normalized) * scale.getByOffset(i);
+#endif
+#endif
+}
+
+#if !simplified
+// Use shifted sums only when every subtraction is exact; otherwise retain an unshifted compensated mean.
+// Integer mantissa subtraction keeps shader fast-math from reassociating away the rounding correction.
+fn compensated_add(acc : vec2<f32>, value : f32) -> vec2<f32> {
+  let sum = acc.x + value;
+  let larger = select(value, acc.x, abs(acc.x) >= abs(value));
+  let smaller = select(acc.x, value, abs(acc.x) >= abs(value));
+  if (sum == larger) { return vec2<f32>(sum, acc.y + smaller); }
+  var error = 0.0;
+  // Opposite-sign operands within a factor of two subtract exactly (Sterbenz's lemma).
+  // Otherwise larger and sum differ by at most one exponent bit; 25 mantissa magnitude bits fit in i32.
+  if ((larger < 0.0) == (smaller < 0.0) || abs(smaller) < 0.5 * abs(larger)) {
+    let a = frexp(larger);
+    let b = frexp(sum);
+    let exponent = min(a.exp, b.exp);
+    let a_mantissa = i32(ldexp(a.fract, a.exp - exponent + 24));
+    let b_mantissa = i32(ldexp(b.fract, b.exp - exponent + 24));
+    error = ldexp(f32(a_mantissa - b_mantissa) * 0x1p-24, exponent) + smaller;
+  }
+  return vec2<f32>(sum, acc.y + error);
+}
+
+var<workgroup> sum_shared : array<vec2<f32>, workgroup_size_x>;
+var<workgroup> shifted_sum_shared : array<vec2<f32>, workgroup_size_x>;
+var<workgroup> shiftable_shared : array<u32, workgroup_size_x>;
+var<workgroup> variance_shared : array<f32, workgroup_size_x>;
+#else
+var<workgroup> sum_squared_shared : array<f32, workgroup_size_x>;
+const kThreadsPerRow : u32 = threads_per_row;
+#endif
+
+$MAIN {
+#if !simplified
+#if split_norm_dim
+  let row = 0u;
+#else
+  let row = workgroup_idx;
+#endif
+  // Dispatch normalization can add workgroups past the last row. The row is uniform, so returning is safe.
+  if (row >= uniforms.norm_count) { return; }
+  let row_offset = row * uniforms.norm_size_vectorized;
+  let first = get_component(f32_val_t(x.getByOffset(row_offset)), 0u);
+  var acc = vec2<f32>(0);
+  var shifted_acc = vec2<f32>(0);
+  var can_shift = true;
+  for (var i = local_idx; i < uniforms.norm_size_vectorized; i += workgroup_size_x) {
+    let values = f32_val_t(x.getByOffset(row_offset + i));
+    for (var c = 0u; c < components; c++) {
+      let value = get_component(values, c);
+      acc = compensated_add(acc, value);
+      // Sterbenz's lemma: same-sign values within a factor of two subtract exactly.
+      // Compare halves rather than doubling to avoid overflowing large finite inputs.
+      can_shift = can_shift && ((value < 0.0) == (first < 0.0)) &&
+                  abs(value) >= 0.5 * abs(first) && 0.5 * abs(value) <= abs(first);
+      if (can_shift) { shifted_acc = compensated_add(shifted_acc, value - first); }
+    }
+  }
+  sum_shared[local_idx] = acc;
+  shifted_sum_shared[local_idx] = shifted_acc;
+  shiftable_shared[local_idx] = u32(can_shift);
+  workgroupBarrier();
+  var reduce_size = workgroup_size_x;
+  for (var curr_size = reduce_size >> 1; curr_size > 0; curr_size = reduce_size >> 1) {
+    reduce_size = curr_size + (reduce_size & 1);
+    if (local_idx < curr_size) {
+      let other = sum_shared[local_idx + reduce_size];
+      sum_shared[local_idx] = compensated_add(compensated_add(sum_shared[local_idx], other.x), other.y);
+      let shifted_other = shifted_sum_shared[local_idx + reduce_size];
+      shifted_sum_shared[local_idx] = compensated_add(compensated_add(shifted_sum_shared[local_idx],
+                                                                      shifted_other.x), shifted_other.y);
+      shiftable_shared[local_idx] &= shiftable_shared[local_idx + reduce_size];
+    }
+    workgroupBarrier();
+  }
+  let use_shift = shiftable_shared[0] != 0;
+  let shift = select(0.0, first, use_shift);
+  let total = select(sum_shared[0], shifted_sum_shared[0], use_shift);
+  // Keep the correction through division instead of rounding the sum back to one float first.
+  let mean_parts = compensated_add(vec2<f32>(total.x / f32(uniforms.norm_size), 0),
+                                   total.y / f32(uniforms.norm_size));
+  let mean = mean_parts.x + mean_parts.y;
+  var squares = f32_val_t(0);
+  for (var i = local_idx; i < uniforms.norm_size_vectorized; i += workgroup_size_x) {
+    let deviation = f32_val_t(x.getByOffset(row_offset + i)) - shift - mean;
+    squares += deviation * deviation;
+  }
+  variance_shared[local_idx] = sum_components(squares);
+  workgroupBarrier();
+  reduce_size = workgroup_size_x;
+  for (var curr_size = reduce_size >> 1; curr_size > 0; curr_size = reduce_size >> 1) {
+    reduce_size = curr_size + (reduce_size & 1);
+    if (local_idx < curr_size) {
+      variance_shared[local_idx] += variance_shared[local_idx + reduce_size];
+    }
+    workgroupBarrier();
+  }
+  let inv_std_dev = inverseSqrt(variance_shared[0] / f32(uniforms.norm_size) + uniforms.epsilon);
+#if split_norm_dim
+  let i = global_idx;
+  y.setByOffset(i, normalize_output(x.getByOffset(i), i, shift, mean, inv_std_dev));
+  let writes_stats = local_idx == 0 && workgroup_idx == 0;
+#else
+  for (var i = local_idx; i < uniforms.norm_size_vectorized; i += workgroup_size_x) {
+    y.setByOffset(row_offset + i, normalize_output(x.getByOffset(row_offset + i), i, shift, mean, inv_std_dev));
+  }
+  let writes_stats = local_idx == 0;
+#endif
+#if has_mean_output || has_inv_std_dev_output
+  if (writes_stats) {
+#if has_mean_output
+    mean_output.setByOffset(row, mean + shift);
+#endif
+#if has_inv_std_dev_output
+    inv_std_dev_output.setByOffset(row, inv_std_dev);
+#endif
+  }
+#endif
+#elif split_norm_dim
+  // Every workgroup reduces the whole row, and each thread then normalizes one vector. Requires 4 components.
+  var sum_squared_vec4 = vec4<f32>(0);
+  var cur_input = x_value_t(0);
+  for (var i : u32 = 0; i < uniforms.norm_size / (workgroup_size_x * 4); i++) {
+    let input_offset = i * workgroup_size_x + local_idx;
+    let input_value = x.getByOffset(input_offset);
+    if (i == workgroup_idx) {
+      cur_input = input_value;
+    }
+    let f32_value = vec4<f32>(input_value);
+    sum_squared_vec4 += f32_value * f32_value;
+  }
+  sum_squared_shared[local_idx] = sum_squared_vec4.x + sum_squared_vec4.y + sum_squared_vec4.z + sum_squared_vec4.w;
+  workgroupBarrier();
+  var reduce_size : u32 = workgroup_size_x;
+  for (var curr_size = reduce_size >> 1; curr_size > 0; curr_size = reduce_size >> 1) {
+    reduce_size = curr_size + (reduce_size & 1);
+    if (local_idx < curr_size) {
+      sum_squared_shared[local_idx] += sum_squared_shared[local_idx + reduce_size];
+    }
+    workgroupBarrier();
+  }
+  let inv_std_dev = inverseSqrt(sum_squared_shared[0] / f32(uniforms.norm_size) + uniforms.epsilon);
+  let offset = workgroup_idx * workgroup_size_x + local_idx;
+  y.setByOffset(offset, normalize_output(cur_input, offset, 0.0, 0.0, inv_std_dev));
+#if has_inv_std_dev_output
+  if (local_idx == 0 && workgroup_idx == 0) {
+    inv_std_dev_output.setByOffset(global_idx / uniforms.norm_size, inv_std_dev);
+  }
+#endif
+#else
+  // Each thread strides through its row so that neighboring threads read neighboring vectors. Rows past
+  // norm_count, from the last workgroup or dispatch normalization, skip memory accesses but not barriers.
+  let thread_in_row = local_idx % kThreadsPerRow;
+  let row = workgroup_idx * (workgroup_size_x / kThreadsPerRow) + local_idx / kThreadsPerRow;
+  let row_valid = row < uniforms.norm_count;
+  let row_offset = row * uniforms.norm_size_vectorized;
+  var sum_squared = f32_val_t(0);
+  if (row_valid) {
+    for (var i = thread_in_row; i < uniforms.norm_size_vectorized; i += kThreadsPerRow) {
+      let f32_value = f32_val_t(x.getByOffset(row_offset + i));
+      sum_squared += f32_value * f32_value;
+    }
+  }
+  sum_squared_shared[local_idx] = sum_components(sum_squared);
+  workgroupBarrier();
+  for (var reduce_size = kThreadsPerRow >> 1; reduce_size > 0; reduce_size >>= 1) {
+    if (thread_in_row < reduce_size) {
+      sum_squared_shared[local_idx] += sum_squared_shared[local_idx + reduce_size];
+    }
+    workgroupBarrier();
+  }
+  let row_first_thread = local_idx - thread_in_row;
+  let inv_std_dev = inverseSqrt(sum_squared_shared[row_first_thread] / f32(uniforms.norm_size) + uniforms.epsilon);
+  if (row_valid) {
+    for (var i = thread_in_row; i < uniforms.norm_size_vectorized; i += kThreadsPerRow) {
+      y.setByOffset(row_offset + i, normalize_output(x.getByOffset(row_offset + i), i, 0.0, 0.0, inv_std_dev));
+    }
+#if has_inv_std_dev_output
+    if (thread_in_row == 0) {
+      inv_std_dev_output.setByOffset(row, inv_std_dev);
+    }
+#endif
+  }
+#endif
+}
