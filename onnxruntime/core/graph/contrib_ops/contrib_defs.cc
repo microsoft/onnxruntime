@@ -1156,8 +1156,20 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
 ONNX_MS_OPERATOR_SET_SCHEMA(
     FastWalshHadamard, 1,
     OpSchema()
-        .SetDoc("Blockwise normalized Sylvester Fast Walsh-Hadamard Transform along the last dimension: "
-                "Y = post_scale * (H_block(X * pre_scale) / sqrt(block_size)), accumulated in float32.")
+        .SetDoc(
+            "Applies a blockwise normalized Sylvester Fast Walsh-Hadamard "
+            "Transform (FWHT) along the last dimension of X. "
+            "The last dimension K must be divisible by block_size N. "
+            "The input is partitioned into K/N consecutive, non-overlapping "
+            "blocks of size N, and an independent Sylvester Hadamard transform "
+            "is applied to each block. For each block j:\n"
+            "Y_j = post_scale_j * H_N(X_j * pre_scale_j) / sqrt(N), "
+            "where H_N is the recursively constructed Sylvester Hadamard matrix "
+            "and * denotes elementwise multiplication. "
+            "pre_scale and post_scale, when provided, are FP32 vectors of shape "
+            "[K] broadcast across all leading dimensions. "
+            "All scaling, butterfly operations, and normalization are computed "
+            "in float32. The result is cast to the input element type.")
         .Attr("block_size",
               "Hadamard block size (power of two in [1, 4096]) dividing the last dimension K.",
               AttributeProto::INT)
