@@ -284,7 +284,7 @@ class PlannerTest : public ::testing::Test {
 
   void CreatePlan(const std::vector<const NodeArg*>& outer_scope_node_args = {},
                   bool invoke_createPlan_explicityly = true,
-                  const ISequentialPlannerContext* planner_context = nullptr) {
+                  const SequentialPlannerTestContext* planner_context = nullptr) {
     state_.reset(new SessionState(graph_, execution_providers_, tp_.get(), nullptr, dtm_, edlm_,
                                   DefaultLoggingManager().DefaultLogger(), profiler_, *sess_options_));
     EXPECT_EQ(graph_.Resolve(), Status::OK());
@@ -330,7 +330,7 @@ class PlannerTest : public ::testing::Test {
 
     if (invoke_createPlan_explicityly) {
       SequentialPlannerTestContext default_test_context(&shape_map_);
-      const ISequentialPlannerContext& test_context = planner_context != nullptr ? *planner_context : default_test_context;
+      const SequentialPlannerTestContext& test_context = planner_context != nullptr ? *planner_context : default_test_context;
       onnxruntime::GraphViewer graph_viewer{graph_};
       status = SequentialPlanner::CreatePlan(
           nullptr,
