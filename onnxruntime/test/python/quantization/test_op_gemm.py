@@ -33,6 +33,48 @@ from onnxruntime.quantization.onnx_model import ONNXModel
 
 
 class TestOpGemm(unittest.TestCase):
+    def test_quantize_gemm_2d_bias_per_channel_axis(self):
+        weight = np.array([[0.5, -1.0], [1.5, 0.25], [-0.75, 2.0], [1.0, -0.5]], dtype=np.float32)
+        bias = np.arange(12, dtype=np.float32).reshape(3, 4) / 10
+        inputs = {"input": np.arange(6, dtype=np.float32).reshape(3, 2) / 3}
+        model = helper.make_model(
+            helper.make_graph(
+                [helper.make_node("Gemm", ["input", "weight", "bias"], ["output"], transB=1)],
+                "gemm_2d_bias",
+                [helper.make_tensor_value_info("input", TensorProto.FLOAT, [3, 2])],
+                [helper.make_tensor_value_info("output", TensorProto.FLOAT, [3, 4])],
+                [
+                    onnx.numpy_helper.from_array(weight, "weight"),
+                    onnx.numpy_helper.from_array(bias, "bias"),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 21)],
+            ir_version=10,
+        )
+        expected = InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, inputs)[0]
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_path = Path(directory) / "quantized.onnx"
+            quantize_static(
+                model,
+                output_path,
+                TestDataFeeds([inputs]),
+                quant_format=QuantFormat.QDQ,
+                per_channel=True,
+            )
+            quantized = onnx.load(output_path)
+            bias_dq_node = next(
+                node
+                for node in quantized.graph.node
+                if node.op_type == "DequantizeLinear" and node.input[0] == "bias_quantized"
+            )
+            axis = helper.get_attribute_value(next(attr for attr in bias_dq_node.attribute if attr.name == "axis"))
+            self.assertEqual(axis, 1)
+
+            actual = InferenceSession(str(output_path), providers=["CPUExecutionProvider"]).run(None, inputs)[0]
+
+        assert_allclose(actual, expected, atol=0.05)
+
     def test_quantize_gemm_float16_bias_scale_underflow(self):
         self._check_gemm_bias_quantization(
             1.0,
