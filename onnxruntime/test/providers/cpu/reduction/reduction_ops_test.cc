@@ -7357,13 +7357,13 @@ TEST(ReductionOpTest, ReduceProd_LargeInput_NoPartialOverflow) {
 }
 
 #if defined(USE_WEBGPU)
-TEST(ReductionOpTest, ReduceShared_TwoStage_Float32_SignedCancellation) {
-  // 1024 copies of +2^120 followed by 1024 copies of -2^120: naive contiguous partial sums overflow
-  // to +inf and -inf (producing NaN in Stage 2). Split-magnitude vec2<f32> accumulation cancels
-  // cleanly to 0.0 for both ReduceSum and ReduceMean.
+TEST(ReductionOpTest, ReduceShared_Float32_SignedCancellation_StaysSingleStage) {
+  // Signed f32 reductions (Sum, Mean, LogSum) stay on the strided single-stage path so
+  // contiguous partitioning cannot introduce spurious partial overflow or cross-lane cancellation loss.
   constexpr int64_t kHalf = 1024;
+  constexpr int64_t kTotal = 2 * kHalf;
   const float large = std::ldexp(1.0f, 120);
-  std::vector<float> data(static_cast<size_t>(2 * kHalf));
+  std::vector<float> data(static_cast<size_t>(kTotal));
   std::fill(data.begin(), data.begin() + kHalf, large);
   std::fill(data.begin() + kHalf, data.end(), -large);
 
@@ -7374,167 +7374,63 @@ TEST(ReductionOpTest, ReduceShared_TwoStage_Float32_SignedCancellation) {
     }
     OpTester test(op_name, opset);
     test.AddAttribute("keepdims", static_cast<int64_t>(1));
-    test.AddInput<float>("data", {1, 2 * kHalf}, data);
+    test.AddInput<float>("data", {1, kTotal}, data);
     test.AddInput<int64_t>("axes", {1}, {1}, true);
     test.AddOutput<float>("reduced", {1, 1}, {0.0f});
     test.ConfigEp(std::move(provider)).RunWithConfig();
   }
-}
 
-TEST(ReductionOpTest, ReduceShared_TwoStage_Float32_MixedMagnitudeCancellation) {
-  // Consecutive 256-element blocks of 2^64, -(2^64 - 2^40), -2^40, and 1, followed by 1024 zeros:
-  // exact sum is 256.0, exact mean is 256/2048 = 0.125, exact log-sum is log(256).
-  // Verifies compensated double-float accumulation preserves mixed-magnitude cancellation across
-  // ReduceSum, ReduceMean, and ReduceLogSum.
-  constexpr int64_t kBlock = 256;
-  constexpr int64_t kTotal = 2048;
-  const float p64 = std::ldexp(1.0f, 64);
-  const float p40 = std::ldexp(1.0f, 40);
-  std::vector<float> data(kTotal, 0.0f);
-  std::fill(data.begin(), data.begin() + kBlock, p64);
-  std::fill(data.begin() + kBlock, data.begin() + 2 * kBlock, -(p64 - p40));
-  std::fill(data.begin() + 2 * kBlock, data.begin() + 3 * kBlock, -p40);
-  std::fill(data.begin() + 3 * kBlock, data.begin() + 4 * kBlock, 1.0f);
-
-  const std::vector<std::tuple<const char*, int, float>> cases = {
-      {"ReduceSum", 13, 256.0f},
-      {"ReduceMean", 18, 256.0f / static_cast<float>(kTotal)},
-      {"ReduceLogSum", 18, std::log(256.0f)},
+  // Multi-scale signed cancellation (2^100, -2^100, 2^-80, -2^-80, 2^-110) must preserve 2^-110.
+  const float p100 = std::ldexp(1.0f, 100);
+  const float pm80 = std::ldexp(1.0f, -80);
+  const float pm110 = std::ldexp(1.0f, -110);
+  std::vector<float> multi_data(kTotal, 0.0f);
+  multi_data[0] = p100;
+  multi_data[1024] = -p100;
+  multi_data[1] = pm80;
+  multi_data[1025] = -pm80;
+  multi_data[2] = pm110;
+  const std::vector<std::tuple<const char*, int, float, float, float>> op_cases = {
+      {"ReduceSum", 13, pm110, 0.0f, 1e-5f},
+      {"ReduceMean", 18, pm110 / static_cast<float>(kTotal), 0.0f, 1e-5f},
+      {"ReduceLogSum", 18, std::log(pm110), 1e-4f, 1e-4f},
   };
-  for (const auto& [op_name, opset, expected] : cases) {
+  for (const auto& [op_name, opset, expected, abs_err, rel_err] : op_cases) {
     auto provider = DefaultWebGpuExecutionProvider();
     if (!provider) {
       GTEST_SKIP() << "WebGPU execution provider is not available.";
     }
     OpTester test(op_name, opset);
     test.AddAttribute("keepdims", static_cast<int64_t>(1));
-    test.AddInput<float>("data", {1, kTotal}, data);
+    test.AddInput<float>("data", {1, kTotal}, multi_data);
     test.AddInput<int64_t>("axes", {1}, {1}, true);
     test.AddOutput<float>("reduced", {1, 1}, {expected});
-    test.SetOutputAbsErr("reduced", 1e-4f);
+    test.SetOutputAbsErr("reduced", abs_err);
+    test.SetOutputRelErr("reduced", rel_err);
     test.ConfigEp(std::move(provider)).RunWithConfig();
-  }
-
-  // Large cancellation leaving a tiny residual (2^-120) must restore unscaled representation so
-  // 2^-120 * 2^-34 does not flush to zero (both when residual follows and precedes large values).
-  const float p100 = std::ldexp(1.0f, 100);
-  const float pm120 = std::ldexp(1.0f, -120);
-  const std::vector<std::tuple<size_t, size_t, size_t>> tiny_orders = {
-      {0, 256, 512},   // large cancel then tiny in next partition
-      {512, 0, 256},   // tiny before large values
-      {0, 1024, 512},  // large + tiny meet before cancellation arrives
-  };
-  for (const auto& [pos_hi, neg_hi, pos_tiny] : tiny_orders) {
-    std::vector<float> tiny_data(kTotal, 0.0f);
-    tiny_data[pos_hi] = p100;
-    tiny_data[neg_hi] = -p100;
-    tiny_data[pos_tiny] = pm120;
-
-    {
-      auto provider = DefaultWebGpuExecutionProvider();
-      if (!provider) {
-        GTEST_SKIP() << "WebGPU execution provider is not available.";
-      }
-      OpTester test("ReduceSum", 13);
-      test.AddAttribute("keepdims", static_cast<int64_t>(1));
-      test.AddInput<float>("data", {1, kTotal}, tiny_data);
-      test.AddInput<int64_t>("axes", {1}, {1}, true);
-      test.AddOutput<float>("reduced", {1, 1}, {pm120});
-      test.SetOutputAbsErr("reduced", 0.0f);
-      test.SetOutputRelErr("reduced", 1e-5f);
-      test.ConfigEp(std::move(provider)).RunWithConfig();
-    }
-    {
-      auto provider = DefaultWebGpuExecutionProvider();
-      if (!provider) {
-        GTEST_SKIP() << "WebGPU execution provider is not available.";
-      }
-      OpTester test("ReduceLogSum", 18);
-      test.AddAttribute("keepdims", static_cast<int64_t>(1));
-      test.AddInput<float>("data", {1, kTotal}, tiny_data);
-      test.AddInput<int64_t>("axes", {1}, {1}, true);
-      test.AddOutput<float>("reduced", {1, 1}, {std::log(pm120)});
-      test.SetOutputAbsErr("reduced", 1e-4f);
-      test.ConfigEp(std::move(provider)).RunWithConfig();
-    }
-  }
-
-  // ReduceMean after large cancellation leaving 2^-110 must yield 2^-121 without dividing a
-  // scaled intermediate into underflow.
-  {
-    const float pm110 = std::ldexp(1.0f, -110);
-    const float expected_mean = std::ldexp(1.0f, -121);
-    std::vector<float> mean_data(kTotal, 0.0f);
-    mean_data[0] = p100;
-    mean_data[256] = -p100;
-    mean_data[512] = pm110;
-    auto provider = DefaultWebGpuExecutionProvider();
-    if (!provider) {
-      GTEST_SKIP() << "WebGPU execution provider is not available.";
-    }
-    OpTester test("ReduceMean", 18);
-    test.AddAttribute("keepdims", static_cast<int64_t>(1));
-    test.AddInput<float>("data", {1, kTotal}, mean_data);
-    test.AddInput<int64_t>("axes", {1}, {1}, true);
-    test.AddOutput<float>("reduced", {1, 1}, {expected_mean});
-    test.SetOutputAbsErr("reduced", 0.0f);
-    test.SetOutputRelErr("reduced", 1e-5f);
-    test.ConfigEp(std::move(provider)).RunWithConfig();
-  }
-
-  // Low-component cancellation across partitions at both 2^-88 and the 2^-64 unscaled threshold
-  // must preserve normal-valued residuals (2^-111 and 2^-87) even on FTZ backends.
-  const std::vector<std::tuple<float, float>> lo_cancel_cases = {
-      {std::ldexp(1.0f, -88), std::ldexp(1.0f, -111)},
-      {std::ldexp(1.0f, -64), std::ldexp(1.0f, -87)},
-  };
-  for (const auto& [base_val, residual] : lo_cancel_cases) {
-    std::vector<float> lo_data(kTotal, 0.0f);
-    lo_data[0] = p100;
-    lo_data[1024] = -p100;
-    lo_data[1] = base_val + residual;
-    lo_data[1025] = -base_val;
-    const std::vector<std::tuple<const char*, int, float, float, float>> op_cases = {
-        {"ReduceSum", 13, residual, 0.0f, 1e-5f},
-        {"ReduceMean", 18, residual / static_cast<float>(kTotal), 0.0f, 1e-5f},
-        {"ReduceLogSum", 18, std::log(residual), 1e-4f, 1e-4f},
-    };
-    for (const auto& [op_name, opset, expected, abs_err, rel_err] : op_cases) {
-      auto provider = DefaultWebGpuExecutionProvider();
-      if (!provider) {
-        GTEST_SKIP() << "WebGPU execution provider is not available.";
-      }
-      OpTester test(op_name, opset);
-      test.AddAttribute("keepdims", static_cast<int64_t>(1));
-      test.AddInput<float>("data", {1, kTotal}, lo_data);
-      test.AddInput<int64_t>("axes", {1}, {1}, true);
-      test.AddOutput<float>("reduced", {1, 1}, {expected});
-      test.SetOutputAbsErr("reduced", abs_err);
-      test.SetOutputRelErr("reduced", rel_err);
-      test.ConfigEp(std::move(provider)).RunWithConfig();
-    }
   }
 }
 #endif
 
 TEST(ReductionOpTest, ReduceShared_TwoStage_Float16_NoIntermediateOverflow) {
-  // 16384 elements of 100.0f: each of the 16 partitions sums 1024 * 100 = 102400 (> f16 max 65504),
-  // while the final mean (100.0) fits cleanly in f16. Verifies the Stage 1 -> Stage 2 partial buffer
-  // stays in f32 for f16 inputs.
+  // 16384 elements of 10.0f: each of the 16 ReduceL2 partitions sums 1024 * 100 = 102400 (> f16 max 65504),
+  // while the final L2 norm sqrt(1638400) = 1280.0 is exact in f16. Verifies the Stage 1 -> Stage 2
+  // partial buffer stays in f32 for f16 inputs.
   constexpr int64_t kCount = 16384;
-  std::vector<MLFloat16> data(kCount, MLFloat16(100.0f));
-  OpTester test("ReduceMean", 18);
+  std::vector<MLFloat16> data(kCount, MLFloat16(10.0f));
+  OpTester test("ReduceL2", 18);
   test.AddAttribute("keepdims", static_cast<int64_t>(1));
   test.AddInput<MLFloat16>("data", {1, kCount}, data);
   test.AddInput<int64_t>("axes", {2}, {0, 1}, true);
-  test.AddOutput<MLFloat16>("reduced", {1, 1}, {MLFloat16(100.0f)});
+  test.AddOutput<MLFloat16>("reduced", {1, 1}, {MLFloat16(1280.0f)});
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
 }
 
 #if defined(USE_WEBGPU)
 TEST(ReductionOpTest, ReduceSharedWebGpu_SegmentedAndSpareWorkgroups) {
-  // 2-stage path over segmented storage buffers (32764 B / 8192 B = 4 segments; 5 buffers <= WebGPU min 8)
-  // with 7 partial workgroups reshaped to 3x3 (2 spare workgroups), exercising the Partial-stage guard.
+  // 2-stage path (ReduceL1) over segmented storage buffers (32764 B / 8192 B = 4 segments;
+  // 5 buffers <= WebGPU min 8) with 7 partial workgroups reshaped to 3x3 (2 spare workgroups),
+  // exercising the Partial-stage guard.
   {
     WebGpuExecutionProviderTestOptions options{};
     options.max_storage_buffer_binding_size = 8192;
@@ -7547,15 +7443,17 @@ TEST(ReductionOpTest, ReduceSharedWebGpu_SegmentedAndSpareWorkgroups) {
     std::vector<float> data(kCols);
     double sum = 0.0;
     for (int64_t c = 0; c < kCols; ++c) {
-      data[static_cast<size_t>(c)] = std::sin(static_cast<float>(c * 0.017)) * 2.0f + 1.0f;
-      sum += static_cast<double>(data[static_cast<size_t>(c)]);
+      const float v = std::sin(static_cast<float>(c * 0.017)) * 2.0f + 1.0f;
+      data[static_cast<size_t>(c)] = v;
+      sum += std::abs(static_cast<double>(v));
     }
-    OpTester test("ReduceMean", 18);
+    OpTester test("ReduceL1", 18);
     test.AddAttribute("keepdims", static_cast<int64_t>(1));
     test.AddInput<float>("data", {1, kCols}, data);
     test.AddInput<int64_t>("axes", {1}, {1}, true);
-    test.AddOutput<float>("reduced", {1, 1}, {static_cast<float>(sum / static_cast<double>(kCols))});
-    test.SetOutputAbsErr("reduced", 1e-4f);
+    test.AddOutput<float>("reduced", {1, 1}, {static_cast<float>(sum)});
+    test.SetOutputAbsErr("reduced", 1e-2f);
+    test.SetOutputRelErr("reduced", 1e-4f);
     test.ConfigEp(std::move(provider)).RunWithConfig();
   }
 

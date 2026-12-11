@@ -68,13 +68,11 @@ enum class ReduceSharedStage {
 class ReduceSharedProgram final : public Program<ReduceSharedProgram> {
  public:
   ReduceSharedProgram(std::string name, ReduceOpType reduce_op_type, uint32_t workgroup_size,
-                      ReduceSharedStage stage = ReduceSharedStage::Single,
-                      bool use_compensated_f32 = false)
+                      ReduceSharedStage stage = ReduceSharedStage::Single)
       : Program(name),
         reduce_op_type_(reduce_op_type),
         workgroup_size_(workgroup_size),
-        stage_(stage),
-        use_compensated_f32_(use_compensated_f32) {
+        stage_(stage) {
     if (reduce_op_type_ == ReduceOpType::ArgMax || reduce_op_type_ == ReduceOpType::ArgMin || reduce_op_type_ == ReduceOpType::ArgMax_select_last_index || reduce_op_type_ == ReduceOpType::ArgMin_select_last_index) {
       ORT_THROW("ReduceSharedProgram: ArgMax/ArgMin is not supported in WebGPU yet.");
     }
@@ -88,7 +86,6 @@ class ReduceSharedProgram final : public Program<ReduceSharedProgram> {
   const ReduceOpType reduce_op_type_;
   uint32_t workgroup_size_;
   ReduceSharedStage stage_;
-  bool use_compensated_f32_;
 };
 
 template <bool allow_multi_axes = true>
