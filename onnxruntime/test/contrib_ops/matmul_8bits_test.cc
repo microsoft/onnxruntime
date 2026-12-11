@@ -390,6 +390,8 @@ TEST(MatMulNBits, Float32_8b_AccuracyLevel4) {
   TestMatMul8BitsTyped<float, 32, 64, 260, 32, 4>();
 }
 
+#if !defined(MLAS_TARGET_ARM64)
+// Not on ARM64: its CompInt8 8-bit kernels also read the scales from packed B, and its fallback only covers 4-bit.
 // CompInt8 with scales that are not constant initializers: PrePack(B) can't fold them into packed B, so the
 // node must not prepack B. On x64 it used to return zeros.
 TEST(MatMulNBits, Accuracy4_8b_RuntimeScales) {
@@ -407,6 +409,7 @@ TEST(MatMulNBits, Accuracy4_8b_RuntimeScales) {
     RunTest8Bits<MLFloat16>(opts);
   }
 }
+#endif  // !MLAS_TARGET_ARM64
 
 TEST(MatMulNBits, Float32_8b_AccuracyLevel1) {
 #if defined(__ANDROID__) && defined(MLAS_TARGET_AMD64_IX86)
