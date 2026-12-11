@@ -1131,6 +1131,80 @@ TEST(ResizeOpTest, ResizeOpNearestDownSampleTest) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", ExcludeTrtOnA100());
 }
 
+// The output size is floor(input_dim * scale) computed in double, as in ONNX shape inference. 3.3333333f * 3 is
+// just below 10 and must produce 9 rows, while a float product would round to 10.
+// https://github.com/microsoft/onnxruntime/issues/33182
+TEST(ResizeOpTest, ResizeOpNearestUpSample_OutputSizeIsNotRoundedUp) {
+  OpTester test("Resize", 19);
+  std::vector<float> scales{1.0f, 1.0f, 3.3333333f, 2.5f};
+  std::vector<float> roi{};
+
+  test.AddAttribute("mode", "nearest");
+
+  constexpr int64_t N = 1, C = 1, H = 3, W = 4;
+  std::vector<float> X = {
+      0.0f, 1.0f, 2.0f, 3.0f,
+      4.0f, 5.0f, 6.0f, 7.0f,
+      8.0f, 9.0f, 10.0f, 11.0f};
+
+  test.AddInput<float>("X", {N, C, H, W}, X);
+  test.AddInput<float>("roi", {0}, roi);
+  test.AddInput<float>("scales", {4}, scales, true);
+
+  // Matches onnx.reference.ReferenceEvaluator.
+  std::vector<float> Y = {
+      0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f,
+      0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f,
+      0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f,
+      4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
+      4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
+      4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
+      4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
+      8.0f, 8.0f, 8.0f, 9.0f, 9.0f, 10.0f, 10.0f, 10.0f, 11.0f, 11.0f,
+      8.0f, 8.0f, 8.0f, 9.0f, 9.0f, 10.0f, 10.0f, 10.0f, 11.0f, 11.0f};
+
+  test.AddOutput<float>("Y", {N, C, 9, 10}, Y);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.emplace_back(DefaultCpuExecutionProvider());
+  test.ConfigEps(std::move(execution_providers))
+      .RunWithConfig();
+}
+
+// A non-unit scale whose output dim equals the input dim must still resample instead of copying the input.
+// 3 * 3.3333333 is just below 10, so there are 9 output rows, but ONNX still samples with the given scale. An EP that
+// derives the sampling from the output size alone (9 / 3) gives different rows. Expected values match
+// onnx.reference.ReferenceEvaluator.
+TEST(ResizeOpTest, ResizeOpLinear_UpsampleWithScaleNotEqualToSizeRatio) {
+  OpTester test("Resize", 19);
+  test.AddAttribute("mode", "linear");
+  test.AddInput<float>("X", {1, 1, 3, 2}, {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f});
+  test.AddInput<float>("roi", {0}, {});
+  test.AddInput<float>("scales", {4}, {1.0f, 1.0f, 3.3333333f, 1.0f}, true);
+  test.AddOutput<float>("Y", {1, 1, 9, 2},
+                        {0.0f, 1.0f, 0.0f, 1.0f, 0.5f, 1.5f, 1.1f, 2.1f, 1.7f, 2.7f,
+                         2.3f, 3.3f, 2.9f, 3.9f, 3.5f, 4.5f, 4.0f, 5.0f});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.emplace_back(DefaultCpuExecutionProvider());
+  test.ConfigEps(std::move(execution_providers))
+      .RunWithConfig();
+}
+
+TEST(ResizeOpTest, ResizeOpNearest_NonUnitScaleWithUnchangedOutputDimIsNotIdentity) {
+  OpTester test("Resize", 19);
+  test.AddAttribute("mode", "nearest");
+  test.AddInput<float>("X", {1, 1, 1, 6}, {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f});
+  test.AddInput<float>("roi", {0}, {});
+  test.AddInput<float>("scales", {4}, {1.0f, 1.0f, 1.0f, 1.15f}, true);
+  // floor(6 * 1.15) is 6. Expected values match onnx.reference.ReferenceEvaluator.
+  test.AddOutput<float>("Y", {1, 1, 1, 6}, {0.0f, 1.0f, 2.0f, 3.0f, 3.0f, 4.0f});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.emplace_back(DefaultCpuExecutionProvider());
+  test.ConfigEps(std::move(execution_providers))
+      .RunWithConfig();
+}
+
 TEST(ResizeOpTest, ResizeOpNearestDownSampleTest_Opset12) {
   OpTester test("Resize", 12);
   std::vector<float> scales{1.0f, 1.0f, 0.6f, 0.6f};
@@ -2614,6 +2688,18 @@ TEST(ResizeOpTest, Antialias_Bilinear_Scale_Is_All_1) {
   std::iota(X.begin(), X.end(), 1.f);
   std::vector<float> Y = X;
   TestAntialiasing({{"mode", "linear"}, {"exclude_outside", "1"}}, {3, 4, 5, 6}, X, {3, 4, 5, 6}, Y);
+}
+
+// floor(6 * 1.1666666) is 6, so the size along the resized axis is unchanged, but the samples still move and the
+// output must not be a copy of the input. Expected values match onnx.reference.ReferenceEvaluator.
+TEST(ResizeOpTest, Antialias_Bilinear_NonUnitScaleWithUnchangedSize) {
+  std::vector<float> X(6);
+  std::iota(X.begin(), X.end(), 0.f);
+  std::vector<float> Y = {0.0f, 0.7857143f, 1.6428572f, 2.5f, 3.357143f, 4.214286f};
+  TestAntialiasing({{"mode", "linear"}, {"output_shape", "{1,1,1,6}"}}, {1, 1, 1, 6}, X,
+                   std::vector<float>{1.0f, 1.0f, 1.0f, 1.1666666f}, Y);
+  TestAntialiasing({{"mode", "linear"}, {"output_shape", "{1,1,6,1}"}}, {1, 1, 6, 1}, X,
+                   std::vector<float>{1.0f, 1.0f, 1.1666666f, 1.0f}, Y);
 }
 
 TEST(ResizeOpTest, Antialias_Bilinear_dtype) {
