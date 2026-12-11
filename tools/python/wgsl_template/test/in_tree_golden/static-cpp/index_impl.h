@@ -31,7 +31,7 @@ std::string_view pass_as_string(std::string_view sv) {
 }
 }  // namespace wgsl_detail
 
-#include "wgsl_template_gen/string_table.h"  // 0f57eb1ead8fbf153a0b8204d3b69f5c9ef8521dc9ea098ecc92b9f6b1616b52
+#include "wgsl_template_gen/string_table.h"  // 1cc49c46ce5427ba45f7caa1abae350cf9be44fed76978c11d7ec07f309f6db3
 
 // Include template implementations
 
@@ -40,9 +40,10 @@ std::string_view pass_as_string(std::string_view sv) {
 #include "wgsl_template_gen/generated/math/subgroup_matrix_matmul.h"  // 5dcff381d5a7d9f19cad40b104960a96aeaee33f2495ea855156f0e5038d3f71
 #include "wgsl_template_gen/generated/nn/conv_transpose3d.h"  // 5c0d5a5048e20c6042d8df2a969b7c52e4a50ea469f84db8b50dc0fa7a191abd
 #include "wgsl_template_gen/generated/nn/im2col_matmul.h"  // 38e5b457fc323dcb7d5d2d0583d765ac72e2fad58d847b567c0e9a1f4f5aebe8
-#include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_8x16x16.h"  // 73151020174e1ef70d5d0a0d6e54e7b2ab29f505a01fce60f87ef191338294ff
-#include "wgsl_template_gen/generated/tensor/oihw_to_ohwi.h"  // 7667ce49abd737a2b0516eb25dd1778c5ab170cd72302e52bcfdd9dee1e1cb1b
-#include "wgsl_template_gen/generated/tensor/pad.h"  // cda1f8d23131eaf02172bb8864a9ffa8fb95d8bd1c342edc82ec503586bbe580
+#include "wgsl_template_gen/generated/nn/layer_norm.h"  // 4085b6fd855afb1253ccdf9f71c3a8c5bce85c90966212f9bf4d172b9ee02b62
+#include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_8x16x16.h"  // 37ae238ddad9e9a5fd965c83be49a0fc22788d8e196cf8e01eb1b2c2527a4a08
+#include "wgsl_template_gen/generated/tensor/oihw_to_ohwi.h"  // 5ff3db5c8bdba2eafe2924ed55d7d3c1a67d75fced4ed7275991369dcd5c5287
+#include "wgsl_template_gen/generated/tensor/pad.h"  // 0c352913bcc991b32779141dd5c853b3a3e51dd69ca8f76c5022fe53738cf287
 
 #pragma pop_macro("MainFunctionStart")
 #pragma pop_macro("MainFunctionEnd")
