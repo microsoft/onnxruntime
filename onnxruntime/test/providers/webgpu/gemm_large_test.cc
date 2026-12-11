@@ -192,9 +192,11 @@ TEST(Gemm_Large, DISABLED_SubgroupMatrixStaged) {
   RunBothTypes({1040, 388}, 1, {1040, 404}, 0, {388, 1});
   RunBothTypes({388, 1040}, 0, {404, 1040}, 1, {1, 404});
   // Staging needs vec4 rows: trans_a with M % 4 != 0 and !trans_b with N % 4 != 0
-  // take the direct-load path instead.
-  RunBothTypes({1024, 70}, 1, {1024, 192}, 0, {192});
-  RunBothTypes({96, 1024}, 0, {1024, 194}, 0, {194});
+  // take the direct-load path instead. K = 80 with 8 tiles passes the Xe3-LPG occupancy
+  // check, so only the alignment check sends these shapes to the direct path (with
+  // K = 1024, 6 or 8 tiles would be rejected by the occupancy check first).
+  RunBothTypes({80, 70}, 1, {80, 256}, 0, {256});
+  RunBothTypes({96, 80}, 0, {80, 194}, 0, {194});
   // A 64x64 grid too small to fill the GPU (8 tiles, K > 256) keeps the direct
   // tiling and its split-K.
   RunBothTypes({256, 1024}, 0, {1024, 128}, 0, {128});
