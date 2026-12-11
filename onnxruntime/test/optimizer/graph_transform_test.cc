@@ -6268,6 +6268,51 @@ TEST_F(GraphTransformationTests, GemmTransposeFusionKeepsEdgeFromRetainedTranspo
                                         TransformerLevel::Level1, 2, nullptr, check_graph));
 }
 
+// Gemm1 -> Transpose1 is fused first, so the fused Gemm1 takes over Transpose1's output while the by-name producer
+// lookup still names Transpose1. Fusing Transpose2 into Gemm2 must still connect the fused Gemm1 to the new Gemm2;
+// otherwise EliminateIdentity sees the Identity as the only consumer and renames the output Gemm2 reads.
+TEST_F(GraphTransformationTests, GemmTransposeFusionKeepsEdgeFromEarlierFusedGemm) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_p = builder.MakeInput<float>(std::vector<int64_t>{4, 2}, "P");
+    auto* input_q = builder.MakeInput<float>(std::vector<int64_t>{2, 3}, "Q");
+    auto* input_b = builder.MakeInput<float>(std::vector<int64_t>{5, 4}, "B");
+    auto* gemm1_output = builder.MakeIntermediate<float>(std::vector<int64_t>{4, 3});
+    auto* transpose1_output = builder.MakeIntermediate<float>(std::vector<int64_t>{3, 4});
+    auto* transpose2_output = builder.MakeIntermediate<float>(std::vector<int64_t>{4, 5});
+    auto* gemm2_output = builder.MakeOutput<float>(std::vector<int64_t>{3, 5});
+    auto* identity_output = builder.MakeOutput<float>(std::vector<int64_t>{3, 4});
+
+    // Added in reverse so the pass visits Gemm1, then Gemm2, then Identity. Identity must be visited after Gemm2 has
+    // been fused against the Gemm that replaced Gemm1 and Transpose1.
+    builder.AddNode("Identity", {transpose1_output}, {identity_output});
+    builder.AddNode("Gemm", {transpose1_output, transpose2_output}, {gemm2_output});
+    builder.AddNode("Transpose", {input_b}, {transpose2_output});
+    builder.AddNode("Transpose", {gemm1_output}, {transpose1_output});
+    builder.AddNode("Gemm", {input_p, input_q}, {gemm1_output});
+  };
+
+  auto check_graph = [](Graph& graph) {
+    auto op_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_count["Transpose"] == 0);
+    TEST_RETURN_IF_NOT(op_count["Gemm"] == 2);
+    TEST_RETURN_IF_NOT(op_count["Identity"] == 1);
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == "Gemm" && node.InputDefs()[1]->Name() == "B") {
+        const Node* input_node = graph_utils::GetInputNode(node, 0);
+        TEST_RETURN_IF_NOT(input_node != nullptr && input_node->OpType() == "Gemm");
+        TEST_RETURN_IF_NOT(input_node->OutputDefs()[0] == node.InputDefs()[0]);
+      }
+    }
+    return Status::OK();
+  };
+
+  auto rule_transformer = std::make_unique<RuleBasedGraphTransformer>("RuleTransformer");
+  ASSERT_STATUS_OK(rule_transformer->Register(std::make_unique<EliminateIdentity>()));
+  ASSERT_STATUS_OK(rule_transformer->Register(std::make_unique<GemmTransposeFusion>()));
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 13, *logger_, std::move(rule_transformer),
+                                        TransformerLevel::Level1, 2, nullptr, check_graph));
+}
+
 TEST_F(GraphTransformationTests, GemmTransposeFusionPreservesPublicInputTransposeWhenFusingOtherInput) {
   for (bool public_input_a : {false, true}) {
     for (bool initial_trans_a : {false, true}) {
