@@ -3582,6 +3582,131 @@ TEST(PagedAttention, WebGpu_NonCausal_RaggedSequences) {
 
 namespace {
 
+// 64 new tokens after 32,256 past tokens, checked against an fp32 reference built from the same fp16 inputs.
+void RunLongContextPrefillAccuracyCase(int head_size, float query_std) {
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (!webgpu_ep) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+
+  constexpr int kPast = 32256;
+  constexpr int kTokens = 64;
+  constexpr int kBlockSize = 256;
+  constexpr int kTotal = kPast + kTokens;
+  constexpr int kNumBlocks = (kTotal + kBlockSize - 1) / kBlockSize;
+  const int cache_elems = kNumBlocks * kBlockSize * head_size;
+
+  // Fixed LCG, so the inputs are the same on every platform.
+  uint32_t state = 12345u;
+  auto uniform = [&state](float std_dev) {
+    state = state * 1664525u + 1013904223u;
+    const float u = static_cast<float>(state >> 8) / static_cast<float>(1u << 24);
+    return (2.0f * u - 1.0f) * std_dev * std::sqrt(3.0f);
+  };
+  auto round_fp16 = [](std::vector<float>& v) {
+    for (float& x : v) x = MLFloat16(x).ToFloat();
+  };
+
+  std::vector<float> query(kTokens * head_size), key(kTokens * head_size), value(kTokens * head_size);
+  std::vector<float> key_cache(cache_elems, 0.0f), value_cache(cache_elems, 0.0f);
+  for (float& x : query) x = uniform(query_std);
+  for (int i = 0; i < kPast * head_size; ++i) {
+    key_cache[i] = uniform(1.0f);
+    value_cache[i] = uniform(1.0f);
+  }
+  for (int i = 0; i < kTokens * head_size; ++i) {
+    key[i] = uniform(1.0f);
+    value[i] = uniform(1.0f);
+  }
+  round_fp16(query);
+  round_fp16(key);
+  round_fp16(value);
+  round_fp16(key_cache);
+  round_fp16(value_cache);
+
+  std::vector<int32_t> block_table(kNumBlocks);
+  std::iota(block_table.begin(), block_table.end(), 0);
+  std::vector<float> all_k(key_cache.begin(), key_cache.begin() + kPast * head_size);
+  std::vector<float> all_v(value_cache.begin(), value_cache.begin() + kPast * head_size);
+  all_k.insert(all_k.end(), key.begin(), key.end());
+  all_v.insert(all_v.end(), value.begin(), value.end());
+
+  const double scale = 1.0 / std::sqrt(static_cast<double>(head_size));
+  std::vector<float> expected(kTokens * head_size);
+  std::vector<double> scores(kTotal);
+  for (int t = 0; t < kTokens; ++t) {
+    const int visible = kPast + t + 1;
+    double max_score = -std::numeric_limits<double>::infinity();
+    for (int s = 0; s < visible; ++s) {
+      double dot = 0.0;
+      for (int d = 0; d < head_size; ++d) {
+        dot += static_cast<double>(query[t * head_size + d]) * all_k[s * head_size + d];
+      }
+      scores[s] = dot * scale;
+      max_score = std::max(max_score, scores[s]);
+    }
+    double sum = 0.0;
+    for (int s = 0; s < visible; ++s) {
+      scores[s] = std::exp(scores[s] - max_score);
+      sum += scores[s];
+    }
+    for (int d = 0; d < head_size; ++d) {
+      double acc = 0.0;
+      for (int s = 0; s < visible; ++s) acc += scores[s] * all_v[s * head_size + d];
+      expected[t * head_size + d] = static_cast<float>(acc / sum);
+    }
+  }
+
+  OpTester test("PagedAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", 1);
+  test.AddAttribute<int64_t>("kv_num_heads", 1);
+  test.AddAttribute<float>("scale", 0.0f);
+  test.AddAttribute<int64_t>("is_causal", 1);
+  test.AddAttribute<int64_t>("do_rotary", 0);
+  test.AddInput<MLFloat16>("query", {kTokens, head_size}, FloatsToMLFloat16s(query));
+  test.AddInput<MLFloat16>("key", {kTokens, head_size}, FloatsToMLFloat16s(key));
+  test.AddInput<MLFloat16>("value", {kTokens, head_size}, FloatsToMLFloat16s(value));
+  test.AddInput<MLFloat16>("key_cache", {kNumBlocks, kBlockSize, 1, head_size}, FloatsToMLFloat16s(key_cache));
+  test.AddInput<MLFloat16>("value_cache", {kNumBlocks, kBlockSize, 1, head_size}, FloatsToMLFloat16s(value_cache));
+  test.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, kTokens});
+  test.AddInput<int32_t>("past_seqlens", {1}, {kPast});
+  test.AddInput<int32_t>("block_table", {1, kNumBlocks}, block_table);
+  test.AddOptionalInputEdge<MLFloat16>();  // cos_cache
+  test.AddOptionalInputEdge<MLFloat16>();  // sin_cache
+  test.AddOutput<MLFloat16>("output", {kTokens, head_size}, FloatsToMLFloat16s(expected));
+  test.AddOutput<MLFloat16>("key_cache_out", {kNumBlocks, kBlockSize, 1, head_size}, FloatsToMLFloat16s(key_cache));
+  test.AddOutput<MLFloat16>("value_cache_out", {kNumBlocks, kBlockSize, 1, head_size},
+                            FloatsToMLFloat16s(value_cache));
+
+  // RMS error relative to the RMS of the reference. The max error is dominated by outputs near zero.
+  test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& /*provider*/) {
+    const auto* out = fetches[0].Get<Tensor>().Data<MLFloat16>();
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const double got = out[i].ToFloat();
+      ASSERT_TRUE(std::isfinite(got)) << "non-finite output at " << i;
+      err2 += (got - expected[i]) * (got - expected[i]);
+      ref2 += static_cast<double>(expected[i]) * expected[i];
+    }
+    const double rms_error = std::sqrt(err2 / ref2);
+    EXPECT_LT(rms_error, 0.002) << "head size " << head_size << ", query std " << query_std << ": RMS error "
+                                << 100.0 * rms_error << "%";
+  });
+  test.ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+
+}  // namespace
+
+// The error must not grow with the context length, for attention concentrated on a few keys and spread over many.
+TEST(PagedAttention, WebGpu_Prefill_LongContextAccuracy) {
+  for (int head_size : {64, 128, 256}) {
+    RunLongContextPrefillAccuracyCase(head_size, 4.0f);
+    RunLongContextPrefillAccuracyCase(head_size, 0.5f);
+  }
+}
+
+namespace {
+
 struct RelPagedAttentionTestCase {
   int token_count = 64;
   int past_seqlen = 37;

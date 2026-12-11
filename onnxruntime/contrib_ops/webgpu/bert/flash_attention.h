@@ -154,13 +154,14 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                     int qkv_head_size,
                                     int qkv_num_heads,
                                     bool is_unidirectional,
-                                    bool q_varlen)
+                                    bool q_varlen,
+                                    uint32_t threads_per_row)
       : Program{"FlashAttentionPagedPrefill"},
-        is_fp16_(is_fp16),
         qkv_head_size_(qkv_head_size),
         qkv_num_heads_(qkv_num_heads),
         is_unidirectional_(is_unidirectional),
-        q_varlen_(q_varlen) {
+        q_varlen_(q_varlen),
+        threads_per_row_(threads_per_row) {
     // The shader is shared-memory only (no subgroup intrinsics). max_k_step
     // falls out of the workgroup shm budget: k_tile + v_tile = 2 *
     // element_size * head_size * max_k_step bytes.
@@ -184,12 +185,12 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                           {"kv_num_heads", ProgramUniformVariableDataType::Uint32});
 
  private:
-  bool is_fp16_;
   int qkv_head_size_;
   int qkv_num_heads_;
   bool is_unidirectional_;
   int max_k_step_;
   bool q_varlen_;
+  uint32_t threads_per_row_;
 };
 
 Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& context,
