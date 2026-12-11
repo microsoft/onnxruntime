@@ -44,6 +44,8 @@
 #include "contrib_ops/cuda/llm/speculative_fold.h"
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
 #include "contrib_ops/cuda/moe/moe_packed_cpu.h"
+#include "contrib_ops/cuda/moe/moe_packed_exl3.h"
+#include "contrib_ops/cuda/moe/moe_packed_exl3_cpu.h"
 
 #if ORT_MOE_PACKED_CPU_X86_64
 #include <immintrin.h>
@@ -234,6 +236,10 @@ constexpr const char* kL2PrefetchConfig = "ep.cuda.moe_packed_l2_prefetch";
 // so only a process that dedicates them to inference should ask for it. The threads serve every session of the process,
 // so they stay raised once any session asked (or with ORT_QMOE_CPU_THREAD_PRIORITY=highest).
 constexpr const char* kCpuThreadPriorityConfig = "ep.cuda.moe_packed_cpu_thread_priority";
+// "1": the CPU experts of an EXL3 node quantize their inputs to int8 per 128 values and decode the trellis with
+// AVX-VNNI when the CPU has it, about 1.7 times as fast as the fp32 kernel. The int8 inputs add about 0.6% relative
+// RMS error to each projection, so CPU and GPU experts no longer agree to fp32 rounding. Default "0".
+constexpr const char* kExl3CpuInt8Config = "ep.cuda.moe_packed_exl3_cpu_int8";
 
 bool ResolveOnOff(const OpKernelInfo& info, const char* key, bool env_value) {
   const std::optional<std::string> value = info.GetConfigOptions().GetConfigEntry(key);
@@ -282,6 +288,8 @@ MoEPackedSessionSettings ResolveMoEPackedSessionSettings(const OpKernelInfo& inf
   s.cpu_spin_us = ResolveInt(info, kCpuSpinUsConfig, std::clamp(env_spin_us, 0, 1000000), 0, 1000000);
   s.l2_prefetch = ResolveOnOff(info, kL2PrefetchConfig,
                                ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_L2_PREFETCH", 0) != 0);
+  s.exl3_cpu_int8 =
+      ResolveOnOff(info, kExl3CpuInt8Config, GetEnvironmentVar("ORT_MOE_PACKED_EXL3_CPU_INT8") == "1");
   if (const std::optional<std::string> priority = info.GetConfigOptions().GetConfigEntry(kCpuThreadPriorityConfig)) {
     ORT_ENFORCE(*priority == "normal" || *priority == "highest", kCpuThreadPriorityConfig,
                 " must be \"normal\" or \"highest\", got \"", *priority, "\"");
@@ -2440,6 +2448,7 @@ struct MoEPackedOffloadState {
   // From the node's MoEPackedSessionSettings.
   bool cpu_wide_rows{false};
   bool host_vmm_prefault{false};
+  bool exl3_cpu_int8{false};
   int promos_per_step{MoEPackedSessionSettings::kDefaultPromosPerStep};
   int promos_per_layer{MoEPackedSessionSettings::kDefaultPromosPerLayer};
   int promo_pace_gbps{MoEPackedSessionSettings::kDefaultPromoPaceGbps};
@@ -2477,6 +2486,7 @@ struct MoEPackedOffloadState {
   std::vector<int32_t> profile_rank;
   std::vector<float> x_f32_buf;
   std::vector<float> inter_buf;
+  std::vector<float> exl3_rot_buf;  // EXL3 cold decode: the routes' rotated gate, up and down inputs
   std::vector<gguf_quant::GgufQ8Block> x_q8_buf;
   std::vector<gguf_quant::GgufQ8Block> inter_q8_buf;
   std::unique_ptr<onnxruntime::cuda::CudaVmmMultiBankBuffer> vmm_resident_buf;
@@ -2849,6 +2859,9 @@ struct MoEPackedOffloadState {
   // until every gate/up item was done.
   int64_t RunColdDecodeFusedQ8(const MoEPackedColdGroup* groups, int num_groups, const int* group_route_base,
                                int nrows);
+  // RunColdDecodeStep for EXL3 experts as one dataflow pool job: see its definition. Returns the microseconds until
+  // every gate/up block was done.
+  int64_t RunColdDecodeExl3(const MoEPackedColdGroup* groups, int num_groups, const int* group_route_base, int nrows);
 };
 
 namespace {
@@ -5748,6 +5761,19 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
     return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
   };
 
+  if (gguf_quant::IsExl3Type(gate_type)) {
+    const int64_t fc1_us = RunColdDecodeExl3(groups, num_groups, group_route_base, nrows);
+    const auto t_end = std::chrono::steady_clock::now();
+    const int64_t prep_us = elapsed_us(t0, t_prep);
+    const int64_t total_us = elapsed_us(t0, t_end);
+    decode_prep_us.fetch_add(static_cast<uint64_t>(prep_us), std::memory_order_relaxed);
+    decode_fc1_us.fetch_add(static_cast<uint64_t>(fc1_us), std::memory_order_relaxed);
+    decode_fc2_us.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, total_us - prep_us - fc1_us)),
+                            std::memory_order_relaxed);
+    decode_cpu_us.fetch_add(static_cast<uint64_t>(total_us), std::memory_order_relaxed);
+    return;
+  }
+
   // The fused job (RunColdDecodeFusedQ8) gives bitwise the same outputs as the two passes below. Set
   // ORT_MOE_PACKED_CPU_FUSED=0 to run the passes instead, or ORT_MOE_PACKED_CPU_VERIFY=1 to run both and count the
   // output words that differ.
@@ -6251,6 +6277,208 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
       std::memory_order_relaxed);
 }
 
+// The EXL3 cold experts of one decode call as one pool job of dependent work items, without a barrier between the
+// projections: a stalled item (a page fault on the mapped weights, a preempted worker) delays only its own expert
+// instead of every worker at each of the former phase barriers. Items are claimed in this order:
+//   * per expert g: rotate the gate and up inputs, then its 2 x inter_size/128 gate/up output blocks; the worker that
+//     finishes the last block applies the activation, rotates the result for the down projection and publishes g;
+//   * per published expert: its hidden_size/128 down output blocks, each written per route;
+//   * per down output block: once every expert has written it, the last writer sums the routes in expert order.
+// Outputs do not depend on the thread count or on which worker runs which item.
+int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* groups, int num_groups,
+                                                 const int* group_route_base, int nrows) {
+  namespace exl3 = moe_packed_exl3_cpu;
+  constexpr int kRows = kMoEPackedMaxDecodeRows;
+  const auto t_start = std::chrono::steady_clock::now();
+  if (num_groups <= 0) return 0;
+  const int fc1_blocks = inter_size / 128;
+  const int fc2_blocks = hidden_size / 128;
+  const int fc1_items_per_group = 2 + 2 * fc1_blocks;
+  const int total_fc1_items = num_groups * fc1_items_per_group;
+  const int total_fc2_items = num_groups * fc2_blocks;
+  const int total_routes = group_route_base[num_groups - 1] + groups[num_groups - 1].count;
+  const size_t gu_region = static_cast<size_t>(total_routes) * hidden_size;
+  const size_t act_region = static_cast<size_t>(total_routes) * inter_size;
+  const size_t needed = 3 * gu_region + 3 * act_region;
+  if (exl3_rot_buf.size() < needed) exl3_rot_buf.resize(needed);
+  float* rot_gate = exl3_rot_buf.data();
+  float* rot_up = rot_gate + gu_region;
+  float* down_out = rot_up + gu_region;
+  float* gate_y = down_out + gu_region;
+  float* up_y = gate_y + act_region;
+  float* rot_down = up_y + act_region;
+
+  struct alignas(64) GroupState {
+    std::atomic<int> rotated[2];
+    std::atomic<int> fc1_left;
+  };
+  struct alignas(64) Counter {
+    std::atomic<int> v{0};
+  };
+  std::vector<GroupState> state(static_cast<size_t>(num_groups));
+  for (GroupState& s : state) {
+    s.rotated[0].store(0, std::memory_order_relaxed);
+    s.rotated[1].store(0, std::memory_order_relaxed);
+    s.fc1_left.store(2 * fc1_blocks, std::memory_order_relaxed);
+  }
+  std::vector<int> ready_group(static_cast<size_t>(num_groups));
+  std::unique_ptr<std::atomic<int>[]> ready_flag(new std::atomic<int>[num_groups]);
+  std::unique_ptr<std::atomic<int>[]> col_left(new std::atomic<int>[fc2_blocks]);
+  for (int g = 0; g < num_groups; ++g) ready_flag[g].store(0, std::memory_order_relaxed);
+  for (int ob = 0; ob < fc2_blocks; ++ob) col_left[ob].store(num_groups, std::memory_order_relaxed);
+  Counter fc1_next, fc2_next, publish_next, cols_done;
+  std::atomic<int64_t> fc1_end_us{0};
+  const auto spin = [] {
+#if ORT_MOE_PACKED_CPU_X86_64
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+  };
+
+  const auto activate_and_publish = [&](int g) {
+    const int R = groups[g].count;
+    const float* xs[kRows];
+    for (int r = 0; r < R; ++r) {
+      const size_t row = static_cast<size_t>(group_route_base[g] + r) * inter_size;
+      float* dst = inter_buf.data() + row;
+      for (int o = 0; o < inter_size; ++o) {
+        const float gv = gate_y[row + o];
+        const float uv = up_y[row + o];
+        float act;
+        if (situ_activation) {
+          const float sig = 1.0f / (1.0f + std::exp(-gv));
+          const float g_act = (situ_beta * std::tanh(gv / situ_beta)) * sig;
+          const float u_act = (situ_linear_beta > 0.0f) ? (situ_linear_beta * std::tanh(uv / situ_linear_beta)) : uv;
+          act = g_act * u_act;
+        } else {
+          act = uv * (gv / (1.0f + std::exp(-gv)));
+        }
+        dst[o] = RoundToActivationType(act, is_bf16);
+      }
+      xs[r] = dst;
+    }
+    exl3::RotateRows(xs, R, ColdDownPtr(groups[g].expert), down_type, inter_size, hidden_size,
+                     rot_down + static_cast<size_t>(group_route_base[g]) * inter_size);
+    const int slot = publish_next.v.fetch_add(1, std::memory_order_relaxed);
+    ready_group[slot] = g;
+    ready_flag[slot].store(1, std::memory_order_release);
+  };
+
+  const auto run_fc1_item = [&](int item) {
+    // Items [0, 2 * num_groups) rotate the gate and up inputs of each expert; the gate/up blocks follow, so a block
+    // claimed after them rarely waits for its rotation.
+    const int n_rot = 2 * num_groups;
+    const int g = item < n_rot ? item >> 1 : (item - n_rot) / (2 * fc1_blocks);
+    const int k = item < n_rot ? item & 1 : 2 + (item - n_rot) % (2 * fc1_blocks);
+    const int exp = groups[g].expert;
+    const int R = groups[g].count;
+    if (k < 2) {
+      const bool is_up = k == 1;
+      const float* xs[kRows];
+      for (int r = 0; r < R; ++r) {
+        xs[r] = x_f32_buf.data() + static_cast<size_t>(groups[g].token_rows[r]) * kMoEPackedMaxHiddenSize;
+      }
+      exl3::RotateRows(xs, R, is_up ? ColdUpPtr(exp) : ColdGatePtr(exp), is_up ? up_type : gate_type, hidden_size,
+                       inter_size, (is_up ? rot_up : rot_gate) + static_cast<size_t>(group_route_base[g]) * hidden_size);
+      state[g].rotated[k].store(1, std::memory_order_release);
+      return;
+    }
+    const bool is_up = ((k - 2) & 1) != 0;
+    const int ob = (k - 2) >> 1;
+    while (state[g].rotated[is_up ? 1 : 0].load(std::memory_order_acquire) == 0) spin();
+    float y[kRows * 128];
+    exl3::MatBlock(is_up ? ColdUpPtr(exp) : ColdGatePtr(exp), is_up ? up_type : gate_type, hidden_size, inter_size, ob,
+                   (is_up ? rot_up : rot_gate) + static_cast<size_t>(group_route_base[g]) * hidden_size, R, y,
+                   exl3_cpu_int8);
+    const float gu_sc = host_gate_up_scales.empty() ? 1.0f : host_gate_up_scales[static_cast<size_t>(exp)];
+    float* out = is_up ? up_y : gate_y;
+    for (int r = 0; r < R; ++r) {
+      float* dst = out + static_cast<size_t>(group_route_base[g] + r) * inter_size + ob * 128;
+      for (int o = 0; o < 128; ++o) dst[o] = RoundToActivationType(y[r * 128 + o] * gu_sc, is_bf16);
+    }
+    if (state[g].fc1_left.fetch_sub(1, std::memory_order_acq_rel) == 1) activate_and_publish(g);
+  };
+
+  // Sums block ob of every row over its routes in expert order once all experts have written it.
+  const auto reduce_col = [&](int ob) {
+    for (int r = 0; r < nrows; ++r) {
+      float acc[128] = {};
+      for (int g = 0; g < num_groups; ++g) {
+        for (int i = 0; i < groups[g].count; ++i) {
+          if (groups[g].token_rows[i] != r) continue;
+          const float* src = down_out + static_cast<size_t>(group_route_base[g] + i) * hidden_size + ob * 128;
+          for (int o = 0; o < 128; ++o) acc[o] += src[o];
+        }
+      }
+      std::memcpy(h_decode_pinned->host_cold_output + static_cast<size_t>(r) * hidden_size + ob * 128, acc,
+                  sizeof(acc));
+    }
+    cols_done.v.fetch_add(1, std::memory_order_acq_rel);
+  };
+
+  const auto run_fc2_item = [&](int item) {
+    const int slot = item / fc2_blocks;
+    const int ob = item - slot * fc2_blocks;
+    const int g = ready_group[slot];
+    const int exp = groups[g].expert;
+    const int R = groups[g].count;
+    float y[kRows * 128];
+    exl3::MatBlock(ColdDownPtr(exp), down_type, inter_size, hidden_size, ob,
+                   rot_down + static_cast<size_t>(group_route_base[g]) * inter_size, R, y, exl3_cpu_int8);
+    const float dn_sc = host_down_scales.empty() ? 1.0f : host_down_scales[static_cast<size_t>(exp)];
+    for (int r = 0; r < R; ++r) {
+      float* dst = down_out + static_cast<size_t>(group_route_base[g] + r) * hidden_size + ob * 128;
+      const float sc = groups[g].scales[r];
+      for (int o = 0; o < 128; ++o) dst[o] = sc * RoundToActivationType(y[r * 128 + o] * dn_sc, is_bf16);
+    }
+    if (col_left[ob].fetch_sub(1, std::memory_order_acq_rel) == 1) reduce_col(ob);
+  };
+
+  // Claims a down item only when its expert is published, so a claimed item never waits.
+  const auto try_claim_fc2 = [&](int* item) {
+    int i = fc2_next.v.load(std::memory_order_relaxed);
+    while (i < total_fc2_items) {
+      if (ready_flag[i / fc2_blocks].load(std::memory_order_acquire) == 0) return false;
+      if (fc2_next.v.compare_exchange_weak(i, i + 1, std::memory_order_acq_rel)) {
+        *item = i;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::atomic<int> fc1_done{0};
+  const auto worker = [&](int) {
+    for (;;) {
+      int item;
+      if (try_claim_fc2(&item)) {
+        run_fc2_item(item);
+        continue;
+      }
+      if (fc1_next.v.load(std::memory_order_relaxed) < total_fc1_items) {
+        item = fc1_next.v.fetch_add(1, std::memory_order_relaxed);
+        if (item < total_fc1_items) {
+          run_fc1_item(item);
+          if (fc1_done.fetch_add(1, std::memory_order_acq_rel) + 1 == total_fc1_items) {
+            fc1_end_us.store(static_cast<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                      std::chrono::steady_clock::now() - t_start)
+                                                      .count()),
+                             std::memory_order_relaxed);
+          }
+          continue;
+        }
+      }
+      if (fc2_next.v.load(std::memory_order_relaxed) >= total_fc2_items) return;
+      spin();
+    }
+  };
+  MoEPackedParallelPool::Instance().ParallelFor(cpu_threads, std::max(1, cpu_threads), worker);
+  // Workers leave once every down item is claimed; the job (and the output) is complete once every column is summed.
+  while (cols_done.v.load(std::memory_order_acquire) < fc2_blocks) spin();
+  return fc1_end_us.load(std::memory_order_relaxed);
+}
+
 #if ORT_MOE_PACKED_CPU_X86_64
 // RunColdDecodeStep's Q8 computation as one pool job with a lane per participant, bitwise identical to its two passes:
 // the same kernel for each expert and routed-row count, the same order over the experts for every output column, and
@@ -6748,12 +6976,30 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
   }
   ORT_ENFORCE(info.GetAttr<int64_t>("down_type", &down_type_).IsOK(), "MoEPacked requires down_type");
   const auto is_type_ok = [](int64_t gt) {
-    return gguf_quant::IsGgmlTypeSupported(gt) || gt == gguf_quant::kGgmlTypeNVFP4;
+    return gguf_quant::IsGgmlTypeSupported(gt) || gt == gguf_quant::kGgmlTypeNVFP4
+#if defined(USE_TRELLIS)
+           || gguf_quant::IsExl3MoEType(gt)
+#endif
+        ;
   };
   ORT_ENFORCE(is_type_ok(gate_type_), "MoEPacked: unsupported gate_type=", gate_type_);
   ORT_ENFORCE(activation_type_ == "relu2" || is_type_ok(up_type_),
               "MoEPacked: unsupported up_type=", up_type_);
   ORT_ENFORCE(is_type_ok(down_type_), "MoEPacked: unsupported down_type=", down_type_);
+  ORT_ENFORCE(gguf_quant::IsExl3Type(gate_type_) == gguf_quant::IsExl3Type(down_type_) &&
+                  (activation_type_ == "relu2" || !gguf_quant::IsExl3Type(up_type_) ||
+                   gguf_quant::IsExl3Type(gate_type_)) &&
+                  (!gguf_quant::IsExl3Type(gate_type_) || (activation_type_ != "relu2" && up_type_ == gate_type_)),
+              "MoEPacked EXL3 experts require EXL3 gate, up and down weights, the same gate and up type, and swiglu "
+              "or situ");
+  ORT_ENFORCE(!gguf_quant::IsExl3Type(gate_type_) || GetDeviceProp().major >= 8,
+              "MoEPacked EXL3 experts require compute capability 8.0 or higher");
+  if (gguf_quant::IsExl3Type(gate_type_)) {
+    bool exl3_kernels_supported = false;
+    ORT_THROW_IF_ERROR(GetMoEPackedExl3KernelSupport(GetDeviceId(), exl3_kernels_supported));
+    ORT_ENFORCE(exl3_kernels_supported,
+                "MoEPacked EXL3 experts require kernels compiled for compute capability 8.0 or higher");
+  }
   ORT_ENFORCE(activation_type_ != "relu2" ||
                   (gate_type_ == gguf_quant::kGgmlTypeIQ2_XXS && down_type_ == gguf_quant::kGgmlTypeIQ2_XXS),
               "MoEPacked relu2 currently requires IQ2_XXS gate and down weights");
@@ -7042,6 +7288,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   st->cpu_threads = MoEPackedParallelPool::ResolveThreads(policy.cpu_threads);
   st->cpu_wide_rows = settings_.cpu_wide_rows;
   st->host_vmm_prefault = settings_.host_vmm_prefault;
+  st->exl3_cpu_int8 = settings_.exl3_cpu_int8;
   st->promos_per_step = settings_.promos_per_step;
   st->promos_per_layer = settings_.promos_per_layer;
   st->promo_pace_gbps = settings_.promo_pace_gbps;
@@ -7825,9 +8072,21 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
                         (hidden_size % 32) == 0 && (inter_size % 32) == 0,
                     "MoEPacked requires hidden_size and inter_size to be multiples of 32");
 
-  const int64_t exp_gate_rb = gguf_quant::GgmlRowBytes(static_cast<int>(gate_type_), hidden_size);
-  const int64_t exp_up_rb = relu_squared ? exp_gate_rb : gguf_quant::GgmlRowBytes(static_cast<int>(up_type_), hidden_size);
-  const int64_t exp_down_rb = gguf_quant::GgmlRowBytes(static_cast<int>(down_type_), inter_size);
+  const bool is_exl3 = gguf_quant::IsExl3Type(gate_type_);
+  ORT_RETURN_IF_NOT(!is_exl3 || (up_w != nullptr && (hidden_size % 128) == 0 && (inter_size % 128) == 0 &&
+                                 hidden_size <= kMoEPackedMaxHiddenSize && inter_size <= kMoEPackedMaxHiddenSize),
+                    "MoEPacked EXL3 experts require separate gate and up weights and hidden_size and inter_size that "
+                    "are multiples of 128 up to ",
+                    kMoEPackedMaxHiddenSize);
+  const int64_t exp_gate_rb =
+      is_exl3 ? moe_packed_exl3_cpu::SlabRowBytes(static_cast<int>(gate_type_), hidden_size, inter_size)
+              : gguf_quant::GgmlRowBytes(static_cast<int>(gate_type_), hidden_size);
+  const int64_t exp_up_rb =
+      is_exl3 ? moe_packed_exl3_cpu::SlabRowBytes(static_cast<int>(up_type_), hidden_size, inter_size)
+              : (relu_squared ? exp_gate_rb : gguf_quant::GgmlRowBytes(static_cast<int>(up_type_), hidden_size));
+  const int64_t exp_down_rb =
+      is_exl3 ? moe_packed_exl3_cpu::SlabRowBytes(static_cast<int>(down_type_), inter_size, hidden_size)
+              : gguf_quant::GgmlRowBytes(static_cast<int>(down_type_), inter_size);
   ORT_RETURN_IF_NOT(exp_gate_rb > 0 && exp_up_rb > 0 && exp_down_rb > 0 &&
                         gw_shape[2] == exp_gate_rb && (!up_w || up_w->Shape()[2] == exp_up_rb) &&
                         dw_shape[2] == exp_down_rb,
@@ -8299,7 +8558,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
     for (int64_t r0 = 0; r0 < num_rows; r0 += max_chunk) {
       const int chunk_rows = static_cast<int>(std::min<int64_t>(max_chunk, num_rows - r0));
       const int total_routes = chunk_rows * static_cast<int>(k_);
-      const bool use_prefill_tiles = is_bf16 && bf16_tc_supported_ && (total_routes >= 2048);
+      const bool use_prefill_tiles = ((is_bf16 && bf16_tc_supported_) || is_exl3) && (total_routes >= 2048);
       const int tile_cap = use_prefill_tiles ? 64 : 8;
       // Same bound as GetMoEPackedWorkspaceBytes; every tile holds at least one route.
       const int max_tiles_alloc =
@@ -8975,7 +9234,8 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           move_scales_to_peer(peer_cold_by_dev[p]);
           any_pruned = true;
 
-          const bool p_use_prefill_tiles = is_bf16 && owner.peer_devices[p].bf16_tc_supported && (total_routes >= 2048);
+          const bool p_use_prefill_tiles =
+              ((is_bf16 && owner.peer_devices[p].bf16_tc_supported) || is_exl3) && (total_routes >= 2048);
           const int p_tile_cap = p_use_prefill_tiles ? 64 : 8;
           const int p_res_rc = peer_res_route_cnt[p];
           const int p_res_tc = peer_res_tile_cnt[p];

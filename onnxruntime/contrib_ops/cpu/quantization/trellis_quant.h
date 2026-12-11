@@ -1,0 +1,133 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// Host helpers for native EXL3 ("mul1") 16x16 trellis-coded quantized weights (packed_type 111..118, 122, 123).
+
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+#include "contrib_ops/cpu/quantization/gguf_quant_tables.h"
+#include "core/common/float16.h"
+
+namespace onnxruntime {
+namespace contrib {
+namespace trellis_quant {
+
+inline constexpr uint32_t kExl3Mul1Multiplier = 0x83DCD12Du;
+
+struct TrellisDesc {
+  bool had_out{false};  // rows_kind == 1 (normalized 128-point Sylvester Hadamard)
+  bool had_in{false};   // cols_kind == 1 (normalized 128-point Sylvester Hadamard)
+};
+
+inline bool ParseTrellisDesc(const std::vector<int64_t>& raw, int64_t k, int64_t n, TrellisDesc& out) {
+  out = TrellisDesc{};
+  if (k <= 0 || n <= 0 || (k % 16) != 0 || (n % 16) != 0) {
+    return false;
+  }
+  if (raw.empty()) {
+    return true;
+  }
+  if (raw.size() != 7 || raw[6] != 0) {
+    return false;
+  }
+  auto parse_side = [](int64_t dim, int64_t kind, int64_t block, int64_t shards, bool& had128) -> bool {
+    if (kind == 0) {
+      had128 = false;
+      return true;
+    }
+    if (kind == 1 && block == 128 && shards == 1 && (dim % 128) == 0) {
+      had128 = true;
+      return true;
+    }
+    return false;
+  };
+  return parse_side(n, raw[0], raw[1], raw[2], out.had_out) &&
+         parse_side(k, raw[3], raw[4], raw[5], out.had_in);
+}
+
+inline void Hadamard128Cpu(float* v, int64_t n) {
+  constexpr float kInvSqrt128 = 0.08838834764831845f;
+  for (int64_t base = 0; base < n; base += 128) {
+    float* u = v + base;
+    for (int64_t h = 1; h < 128; h *= 2) {
+      for (int64_t i = 0; i < 128; i += 2 * h) {
+        for (int64_t j = i; j < i + h; ++j) {
+          const float a = u[j];
+          const float b = u[j + h];
+          u[j] = a + b;
+          u[j + h] = a - b;
+        }
+      }
+    }
+    for (int64_t i = 0; i < 128; ++i) {
+      u[i] *= kInvSqrt128;
+    }
+  }
+}
+
+#if !defined(__CUDA_ARCH__)
+inline float DecodeExl3Value(const uint8_t* tile, int rate_code, int ring_pos) {
+  const bool is_half = rate_code >= 9;
+  const int base = is_half ? (rate_code - 7) : rate_code;
+  const int total_bits = 256 * base + (is_half ? 128 : 0);
+  const int tile_words = total_bits / 32;
+  const int end_bit = (ring_pos + 1) * base + (is_half ? ((ring_pos + 1) / 2) : 0);
+  const int start_bit = (end_bit - 16 + total_bits) % total_bits;
+  const int w = start_bit >> 5;
+  const int o = start_bit & 31;
+  const uint64_t pair = (static_cast<uint64_t>(gguf_quant::ReadU32Le(tile + 4 * w)) << 32) |
+                        gguf_quant::ReadU32Le(tile + 4 * ((w + 1) % tile_words));
+  const uint32_t state = static_cast<uint32_t>(pair >> (48 - o)) & 0xFFFFu;
+  const uint32_t x = state * kExl3Mul1Multiplier;
+  const uint32_t sum = (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+  const float value = std::fma(MLFloat16::FromBits(static_cast<uint16_t>(0x6400u + sum)).ToFloat(),
+                               MLFloat16::FromBits(0x1EEEu).ToFloat(),
+                               MLFloat16::FromBits(0xC931u).ToFloat());
+  return MLFloat16(value).ToFloat();
+}
+
+// Decode an embedding row from input-tile-major native EXL3 codes. Requires !desc.had_out.
+inline bool GatherRowCpu(const uint8_t* codes, int rate_code, int64_t k, int64_t vocab_size, int64_t row_idx,
+                         const float* pre, const float* post, const TrellisDesc& desc, float* out) {
+  if (desc.had_out || row_idx < 0 || row_idx >= vocab_size || (k % 16) != 0 || (vocab_size % 16) != 0) {
+    return false;
+  }
+  const int64_t kt = k / 16;
+  const int64_t nt = vocab_size / 16;
+  const int nw = rate_code >= 9 ? 8 * (rate_code - 7) + 4 : 8 * rate_code;
+  const int64_t tile_row = row_idx / 16;
+  const int r = static_cast<int>(row_idx % 16);
+  for (int64_t i = 0; i < kt; ++i) {
+    const int64_t tile_idx = i * nt + tile_row;
+    const uint8_t* tile = codes + static_cast<size_t>(tile_idx) * nw * sizeof(uint32_t);
+    for (int c = 0; c < 16; ++c) {
+      const int p = 8 * (4 * (r % 8) + (c % 8) / 2) + 4 * (r / 8) + 2 * (c / 8) + (c % 2);
+      out[16 * i + c] = DecodeExl3Value(tile, rate_code, p);
+    }
+  }
+  if (desc.had_in) {
+    Hadamard128Cpu(out, k);
+  }
+  if (pre != nullptr) {
+    for (int64_t j = 0; j < k; ++j) {
+      out[j] *= pre[j];
+    }
+  }
+  if (post != nullptr) {
+    const float post_val = post[row_idx];
+    for (int64_t j = 0; j < k; ++j) {
+      out[j] *= post_val;
+    }
+  }
+  return true;
+}
+#endif  // !defined(__CUDA_ARCH__)
+
+}  // namespace trellis_quant
+}  // namespace contrib
+}  // namespace onnxruntime

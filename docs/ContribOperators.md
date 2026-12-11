@@ -83,6 +83,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.MatMulNBitsQLoRAQkv">com.microsoft.MatMulNBitsQLoRAQkv</a>
   * <a href="#com.microsoft.MatMulNBitsQkv">com.microsoft.MatMulNBitsQkv</a>
   * <a href="#com.microsoft.MatMulPacked">com.microsoft.MatMulPacked</a>
+  * <a href="#com.microsoft.MatMulPackedGroup">com.microsoft.MatMulPackedGroup</a>
   * <a href="#com.microsoft.MaxpoolWithMask">com.microsoft.MaxpoolWithMask</a>
   * <a href="#com.microsoft.MoE">com.microsoft.MoE</a>
   * <a href="#com.microsoft.MoEGroupRouter">com.microsoft.MoEGroupRouter</a>
@@ -3261,15 +3262,21 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>ONNX TensorProto DataType for output (default 16 = BFLOAT16).</dd>
 <dt><tt>packed_type</tt> : int (required)</dt>
 <dd>Stable packed-format ID from the packed-weight format contract. Only listed IDs are supported.</dd>
+<dt><tt>trellis_desc</tt> : list of ints</dt>
+<dd>Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, 0] used for native EXL3 (111..118, 122, 123); each side is 0 (identity) or 1 with block=128, shards=1.</dd>
 </dl>
 
-#### Inputs
+#### Inputs (2 - 4)
 
 <dl>
 <dt><tt>data</tt> : T1</dt>
 <dd>2D little-endian packed weight blob [vocab_size, row_bytes].</dd>
 <dt><tt>indices</tt> : Tind</dt>
 <dd>Token indices of arbitrary rank. Negative indices and indices >= vocab_size select row 0.</dd>
+<dt><tt>trellis_pre</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 column signs/scales [K] for native EXL3 trellis-coded weights.</dd>
+<dt><tt>trellis_post</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 row signs/scales [vocab_size] for native EXL3 trellis-coded weights.</dd>
 </dl>
 
 #### Outputs
@@ -3288,6 +3295,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Output floating-point type.</dd>
 <dt><tt>Tind</tt> : tensor(int32), tensor(int64)</dt>
 <dd>Index type.</dd>
+<dt><tt>Tscale</tt> : tensor(float)</dt>
+<dd>Trellis FP32 scale type.</dd>
 </dl>
 
 
@@ -5313,7 +5322,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 ### <a name="com.microsoft.MatMulPacked"></a><a name="com.microsoft.matmulpacked">**com.microsoft.MatMulPacked**</a>
 
   Matrix multiplication Y = A @ B^T where B is a 2D block-packed weight tensor.
-  Complete dequantized weights are rounded to A's dtype before multiplication by default. CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. For F16 weights with BF16 activations, M <= 8 and N <= 256, the small-N CUDA GEMV always uses the original F16 weights regardless of this option. Prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, including when using float32 scratch buffers. Kernel reduction orders can still differ. CUDA execution requires weights in device memory.
+  For block-packed formats, complete dequantized weights are rounded to A's dtype before multiplication by default. For those formats, CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. For F16 weights with BF16 activations, M <= 8 and N <= 256, the small-N CUDA GEMV always uses the original F16 weights regardless of this option. Block-packed prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, including when using float32 scratch buffers. Trellis formats use their own factored scales and rotations with FP16-rounded rotated activations and codebook values, independent of this option; on SM89 and SM120/SM121, Trellis prefill can use FP16 partial accumulation before FP32 reduction. Kernel reduction orders can still differ. CUDA execution requires weights in device memory.
   Supported format IDs and their stable byte layouts are defined in the [packed-weight format contract](https://github.com/microsoft/onnxruntime/blob/main/docs/PackedWeightFormats.md).
 
 #### Version
@@ -5335,9 +5344,11 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Stable packed-format ID for B from the packed-weight format contract. Only listed IDs are supported.</dd>
 <dt><tt>softcap</tt> : float</dt>
 <dd>Optional logit softcap scale (> 0) applied as softcap * tanh(y / softcap) after rounding to T1.</dd>
+<dt><tt>trellis_desc</tt> : list of ints</dt>
+<dd>Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, 0] used for native EXL3 (111..118, 122, 123); each side is 0 (identity) or 1 with block=128, shards=1.</dd>
 </dl>
 
-#### Inputs (2 - 3)
+#### Inputs (2 - 5)
 
 <dl>
 <dt><tt>A</tt> : T1</dt>
@@ -5346,6 +5357,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Packed weight blob [N, row_bytes].</dd>
 <dt><tt>global_scale</tt> (optional) : Tscale</dt>
 <dd>Optional scalar FP32 multiplier for NVFP4, applied to FP32 accumulation before the output cast. BF16 CUDA prefill (M > 8) applies it in the cuBLAS GEMM epilogue, which can round one unit in the last place differently from an FP32 multiply followed by the cast.</dd>
+<dt><tt>trellis_pre</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 input signs/scales [K] for native EXL3 trellis-coded weights.</dd>
+<dt><tt>trellis_post</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 output signs/scales [N] for native EXL3 trellis-coded weights.</dd>
 </dl>
 
 #### Outputs
@@ -5363,9 +5378,60 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>T2</tt> : tensor(uint8)</dt>
 <dd>Packed byte storage.</dd>
 <dt><tt>Tscale</tt> : tensor(float)</dt>
-<dd>Global scale type.</dd>
+<dd>Global/trellis FP32 scale type.</dd>
 <dt><tt>TOut</tt> : tensor(bfloat16), tensor(float16), tensor(float)</dt>
 <dd>Output tensor type.</dd>
+</dl>
+
+
+### <a name="com.microsoft.MatMulPackedGroup"></a><a name="com.microsoft.matmulpackedgroup">**com.microsoft.MatMulPackedGroup**</a>
+
+  Grouped native EXL3 linear projections sharing one activation input A, with optional strided last-axis concatenation of sibling projection outputs.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>K</tt> : int (required)</dt>
+<dd>Shared reduction dimension (divisible by 128).</dd>
+<dt><tt>N_list</tt> : list of ints (required)</dt>
+<dd>Output column widths for each of the G projections (1..8 entries).</dd>
+<dt><tt>had_flags</tt> : list of ints (required)</dt>
+<dd>Per-projection Hadamard flags (bit 0 = HAD128_IN, bit 1 = HAD128_OUT).</dd>
+<dt><tt>input_mask</tt> : list of ints (required)</dt>
+<dd>Per-projection bitmask of optional side tensors following B_i in weights (bit 0 = trellis_pre, bit 1 = trellis_post).</dd>
+<dt><tt>output_map</tt> : list of ints (required)</dt>
+<dd>Output tensor index (0..num_outputs-1) written by each of the G projections.</dd>
+<dt><tt>packed_types</tt> : list of ints (required)</dt>
+<dd>Packed native EXL3 format IDs (111..118, 122, 123) for each of the G projections.</dd>
+</dl>
+
+#### Inputs (2 - &#8734;)
+
+<dl>
+<dt><tt>A</tt> : T</dt>
+<dd>Shared activation tensor of shape [..., K].</dd>
+<dt><tt>weights</tt> (variadic, heterogeneous) : Tw</dt>
+<dd>Concatenated per-projection tuples (B_i, [pre_i], [post_i]) matching input_mask.</dd>
+</dl>
+
+#### Outputs (1 - &#8734;)
+
+<dl>
+<dt><tt>outputs</tt> (variadic) : T</dt>
+<dd>Grouped projection output tensors.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float16), tensor(bfloat16)</dt>
+<dd>Activation and output type.</dd>
+<dt><tt>Tw</tt> : tensor(uint8), tensor(float)</dt>
+<dd>Packed weight and scale types.</dd>
 </dl>
 
 
