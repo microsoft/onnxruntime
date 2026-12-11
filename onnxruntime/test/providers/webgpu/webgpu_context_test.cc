@@ -32,6 +32,7 @@
 #include "core/graph/onnx_protobuf.h"
 #include "core/providers/webgpu/allocator.h"
 #include "core/providers/webgpu/buffer_manager.h"
+#include "core/providers/webgpu/data_transfer.h"
 #include "core/providers/webgpu/program_cache_key.h"
 #include "core/providers/webgpu/webgpu_context.h"
 #include "core/providers/webgpu/webgpu_execution_provider.h"
@@ -290,7 +291,8 @@ void TestCopyAfterDeferredDispatch(bool upload, bool checked_completion = false)
   EXPECT_TRUE(recording.deferred_dispatches.empty());
 
   std::array<uint32_t, 16> result{};
-  buffer_manager.Download(recording, upload ? output.Get() : copy.Get(), result.data(), sizeof(result));
+  ASSERT_STATUS_OK(
+      buffer_manager.Download(recording, upload ? output.Get() : copy.Get(), result.data(), sizeof(result)));
   std::array<uint32_t, 16> expected;
   expected.fill(8);
   EXPECT_EQ(result, expected);
@@ -839,7 +841,7 @@ TEST(WebGpuQueueUploadTest, SizesSourceOffsetsAndPartialWrites) {
       manager.Upload(recording, source.data() + source_offset, buffer.Get(), size);
       std::fill(source.begin(), source.end(), 0xcc);
       InlinedVector<uint8_t> result(capacity);
-      manager.Download(recording, buffer.Get(), result.data(), capacity);
+      ASSERT_STATUS_OK(manager.Download(recording, buffer.Get(), result.data(), capacity));
       for (size_t i = 0; i < size; ++i) {
         ASSERT_EQ(result[i], static_cast<uint8_t>(i * 31 + 7)) << i;
       }
@@ -869,7 +871,7 @@ TEST(WebGpuQueueUploadTest, MappedAtCreation) {
     ASSERT_EQ(buffer.GetMapState(), wgpu::BufferMapState::Unmapped);
     EXPECT_FALSE(recording.command_encoder);
     std::array<uint32_t, 16> result{};
-    context.BufferManager().Download(recording, buffer.Get(), result.data(), sizeof(result));
+    ASSERT_STATUS_OK(context.BufferManager().Download(recording, buffer.Get(), result.data(), sizeof(result)));
     auto expected = data;
     if (size == 0) expected.fill(0);
     EXPECT_EQ(result, expected);
@@ -902,9 +904,9 @@ TEST(WebGpuQueueUploadTest, RepeatedUploadsFollowRecordedCopies) {
       source->fill(99);
     }
     std::array<uint32_t, 16> result{};
-    manager.Download(recording, snapshot.Get(), result.data(), sizeof(result));
+    ASSERT_STATUS_OK(manager.Download(recording, snapshot.Get(), result.data(), sizeof(result)));
     for (auto actual : result) EXPECT_EQ(actual, value - 1);
-    manager.Download(recording, buffer.Get(), result.data(), sizeof(result));
+    ASSERT_STATUS_OK(manager.Download(recording, buffer.Get(), result.data(), sizeof(result)));
     for (auto actual : result) EXPECT_EQ(actual, value);
   }
   ASSERT_STATUS_OK(context.PopErrorScope());
@@ -928,7 +930,7 @@ TEST(WebGpuQueueUploadTest, CaptureAndReplayRetainStagingPath) {
     context.BufferManager().Upload(recording, data.data(), buffer.Get(), sizeof(data));
     recording.graph_capture_state = webgpu::GraphCaptureState::Default;
     std::array<uint32_t, 16> result{};
-    context.BufferManager().Download(recording, buffer.Get(), result.data(), sizeof(result));
+    ASSERT_STATUS_OK(context.BufferManager().Download(recording, buffer.Get(), result.data(), sizeof(result)));
     EXPECT_EQ(result, data);
   }
   ASSERT_STATUS_OK(context.PopErrorScope());
@@ -960,7 +962,7 @@ TYPED_TEST(WebGpuQueueUploadTypeTest, PreservesTensorBytesAndHostLifetime) {
     context.BufferManager().Upload(recording, data.data(), buffer.Get(), bytes);
     data.fill(TypeParam{});
     std::array<uint8_t, capacity> result{};
-    context.BufferManager().Download(recording, buffer.Get(), result.data(), result.size());
+    ASSERT_STATUS_OK(context.BufferManager().Download(recording, buffer.Get(), result.data(), result.size()));
     EXPECT_EQ(std::memcmp(result.data(), expected.data(), bytes), 0);
   }
   ASSERT_STATUS_OK(context.PopErrorScope());
@@ -1430,6 +1432,86 @@ TEST(WebGpuContextTest, CheckedCompletionDetectsLostExternalDevice) {
     });
   }
 #endif
+}
+
+TEST(WebGpuContextTest, DownloadReturnsStatusOnDeviceLoss) {
+#if defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
+  GTEST_SKIP() << "Dawn native device loss injection is unavailable.";
+#else
+  RunWithExternalCompletionContext([](auto& context, auto& ep, const auto& lost, auto&) {
+    auto& recording = ep.Recording();
+    std::array<uint32_t, 16> data{};
+    wgpu::BufferDescriptor desc{};
+    desc.size = sizeof(data);
+    desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+    auto buffer = context.Device().CreateBuffer(&desc);
+    ASSERT_NE(buffer, nullptr);
+
+    context.Device().ForceLoss(wgpu::DeviceLostReason::Unknown, "download-device-loss");
+    ASSERT_EQ(context.Instance().WaitAny(context.Device().GetLostFuture(), 0), wgpu::WaitStatus::Success);
+    EXPECT_TRUE(*lost);
+
+    const auto download_status = ep.BufferManager().Download(recording, buffer.Get(), data.data(), sizeof(data));
+    EXPECT_FALSE(download_status.IsOK());
+    EXPECT_THAT(download_status.ErrorMessage(), testing::HasSubstr("Failed to download data from buffer"));
+
+    CPUAllocator cpu_allocator;
+    const OrtMemoryInfo gpu_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(1), OrtMemTypeDefault);
+    Tensor src(DataTypeImpl::GetType<uint32_t>(), TensorShape{16}, buffer.Get(), gpu_info);
+    Tensor dst(DataTypeImpl::GetType<uint32_t>(), TensorShape{16}, data.data(), cpu_allocator.Info());
+    webgpu::DataTransfer transfer(ep.BufferManager(), recording, 1);
+    const auto copy_status = transfer.CopyTensor(src, dst);
+    EXPECT_FALSE(copy_status.IsOK());
+    EXPECT_THAT(copy_status.ErrorMessage(), testing::HasSubstr("Failed to download data from buffer"));
+  });
+#endif
+}
+
+TEST(WebGpuContextTest, DownloadReturnsStatusOnWaitFailure) {
+#if defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
+  GTEST_SKIP() << "Dawn native device creation is unavailable.";
+#else
+  RunWithExternalCompletionContext([](auto& context, auto& ep, const auto&, auto&) {
+    auto& recording = ep.Recording();
+    std::array<uint32_t, 16> data{};
+    wgpu::BufferDescriptor desc{};
+    desc.size = sizeof(data);
+    desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+    auto buffer = context.Device().CreateBuffer(&desc);
+    ASSERT_NE(buffer, nullptr);
+
+    const auto status = ep.BufferManager().Download(recording, buffer.Get(), data.data(), sizeof(data));
+    EXPECT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("Failed to wait for the operation"));
+  },
+                                   false);
+#endif
+}
+
+TEST(WebGpuContextTest, DownloadReturnsStatusOnDeferredDispatchFailure) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  auto& recording = webgpu_ep.Recording();
+
+  std::array<uint32_t, 16> data{};
+  wgpu::BufferDescriptor desc{};
+  desc.size = sizeof(data);
+  desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+  auto buffer = context.Device().CreateBuffer(&desc);
+  ASSERT_NE(buffer, nullptr);
+
+  webgpu::DispatchCommandInfo invalid_dispatch;
+  invalid_dispatch.program_key = "download-missing-pipeline";
+  recording.deferred_dispatches.push_back(std::move(invalid_dispatch));
+  recording.has_unsubmitted_work.store(true, std::memory_order_relaxed);
+
+  const auto status = webgpu_ep.BufferManager().Download(recording, buffer.Get(), data.data(), sizeof(data));
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("No cached or pending pipeline"));
+  EXPECT_TRUE(recording.deferred_dispatches.empty());
+  ASSERT_STATUS_OK(webgpu_ep.BufferManager().Download(recording, buffer.Get(), data.data(), sizeof(data)));
 }
 
 TEST(WebGpuContextTest, BufferReuseFollowsCachePolicyAndRecordingSubmission) {
