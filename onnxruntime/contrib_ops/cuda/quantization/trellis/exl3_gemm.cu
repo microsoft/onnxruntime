@@ -201,11 +201,18 @@ __device__ __forceinline__ void FinishGemmRow(const GemmKernelArgs& args, float 
     Hadamard128Warp(v, lane);
   }
   const float r_scale = __ldg(args.row_scales + row);
+  // r_scale is a power of two that undoes the activation prologue's exponent shift. Fold it into the exponent of the
+  // column scale and apply both with one ldexpf, so the product only overflows when the final value does; multiplying
+  // by the column (post) scale first could overflow a value that the row scale brings back into range.
+  int r_exp = 0;
+  frexpf(r_scale, &r_exp);  // r_scale == 0.5 * 2^r_exp
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
     const int o = lane + 32 * m;
     if (o < valid_cols) {
-      const float raw = v[m] * col_scale[m] * r_scale;
+      int c_exp = 0;
+      const float c_man = frexpf(col_scale[m], &c_exp);
+      const float raw = ldexpf(v[m] * c_man, c_exp + r_exp - 1);
       const float val = ApplyActivation(raw, args.epilogue.activation_type, args.epilogue.softcap,
                                         args.epilogue.act_round_type);
       StoreElement(args.out, args.out_type, static_cast<int64_t>(row) * args.out_stride + out_col0 + o, val);

@@ -65,7 +65,8 @@ class GatherPacked final : public CudaKernel {
   int64_t ggml_type_{-1};
   int64_t row_bytes_{0};
   bool is_trellis_{false};
-  std::vector<int64_t> raw_trellis_desc_;
+  // Input-side (column) Hadamard of a native EXL3 table; validated from trellis_desc at kernel creation.
+  bool trellis_had_in_{false};
 };
 
 }  // namespace cuda

@@ -1010,8 +1010,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               AttributeProto::INT, static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16))
         .Attr("trellis_desc",
               "Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, "
-              "cols_shards, 0] used for native EXL3 (111..118, 122, 123); each side is 0 (identity) or 1 with "
-              "block=128, shards=1.",
+              "cols_shards, 0] used for native EXL3 (111..118, 122, 123). GatherPacked does not rotate gathered rows, "
+              "so rows_kind must be 0; cols_kind is 0 (identity) or 1 with cols_block=128 and cols_shards=1.",
               AttributeProto::INTS, OPTIONAL_VALUE)
         .Input(0, "data", "2D little-endian packed weight blob [vocab_size, row_bytes].", "T1")
         .Input(1, "indices",
@@ -1038,6 +1038,10 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             fail_type_inference("GatherPacked output_dtype must be FLOAT, FLOAT16, or BFLOAT16; got ", out_dt);
           }
           ctx.getOutputType(0)->mutable_tensor_type()->set_elem_type(static_cast<int32_t>(out_dt));
+          if (const auto* desc = ctx.getAttribute("trellis_desc"); desc != nullptr && desc->ints_size() > 0 &&
+                                                                   desc->ints(0) != 0) {
+            fail_shape_inference("GatherPacked requires trellis_desc rows_kind == 0; gathered rows are not rotated.");
+          }
           if (!hasInputShape(ctx, 1)) return;
           const auto& indices_shape = getInputShape(ctx, 1);
           auto* out_shape = ctx.getOutputType(0)->mutable_tensor_type()->mutable_shape();

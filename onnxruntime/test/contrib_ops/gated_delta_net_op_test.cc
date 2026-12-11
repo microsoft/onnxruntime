@@ -1665,6 +1665,47 @@ TEST(GatedDeltaNetTest, ChunkedSplit_RaggedRowLongerThanAverage) {
   RunCase(g, Options{}, in, 3e-2f, 3e-2f);
 }
 
+// Uneven rows whose longest row spans several workspace passes: the walk must be sized from the
+// longest row, not the average, in both the planner and the launcher.
+TEST(GatedDeltaNetTest, ChunkedSplit_RaggedUnevenRowsMultiPass) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}}};
+
+  Geometry g{1200, 3, 4, 32, kDim, kDim};
+  const std::vector<int32_t> cu_seqlens = {0, 16, 1116, 1200};
+#ifdef USE_CUDA
+  {
+    namespace gdn = onnxruntime::contrib::cuda::gated_delta_net;
+    int device = 0;
+    int max_shared_memory = 0;
+    ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+    ASSERT_EQ(cudaDeviceGetAttribute(&max_shared_memory, cudaDevAttrMaxSharedMemoryPerBlockOptin, device),
+              cudaSuccess);
+    gdn::Descriptor d{};
+    d.total_tokens = g.total_tokens;
+    d.batch = g.batch;
+    d.num_heads_q = g.hq;
+    d.num_heads_k = g.hq;
+    d.num_heads_v = g.hv;
+    d.head_size_qk = g.dk;
+    d.head_size_v = g.dv;
+    d.io_type = gdn::IoType::kFloat16;
+    d.ragged = true;
+    d.preferred_engine = gdn::Engine::kChunkedSplit;
+    d.sm_major = GetCudaArchitecture() / 100;
+    d.sm_minor = (GetCudaArchitecture() % 100) / 10;
+    const gdn::Plan plan = gdn::SelectPlan(d, static_cast<size_t>(max_shared_memory));
+    ASSERT_EQ(plan.engine, gdn::Engine::kChunkedSplit);
+    const int longest_row_chunks = (cu_seqlens[2] - cu_seqlens[1] + plan.chunk_size - 1) / plan.chunk_size;
+    ASSERT_LT(plan.chunks_per_pass, longest_row_chunks) << "the longest row must span multiple passes";
+  }
+#endif
+  Inputs in = MakeInputs(g, 139);
+  in.cu_seqlens = cu_seqlens;
+  RunCase(g, Options{}, in, 3e-2f, 3e-2f);
+}
+
 TEST(GatedDeltaNetTest, ChunkedSplit_FusedActivationsMatchReference) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
   ScopedEnvironmentVariables scoped_env_vars{

@@ -226,6 +226,19 @@ constexpr int64_t kRelHeadSize = 128;
 constexpr int64_t kRelDRel = 16;
 constexpr int64_t kRelExtent = 1024;
 
+// The tree-capable backends size their launches by the batch's largest query length, so the 32-token tree limit
+// applies to every sequence of a batch that carries tree_parent_ids, including linear (-2) rows beside tree rows.
+// Under CUDA graph capture the tree rows cannot be inspected, so even an all-linear batch counts.
+Status MixedTreeBatchTooLongError(int max_query_len) {
+  return ORT_MAKE_STATUS(
+      ONNXRUNTIME, INVALID_ARGUMENT,
+      "PagedAttention: tree_parent_ids supports at most 32 query tokens per sequence, and the limit applies to every "
+      "sequence of the batch, including linear rows (tree_parent_ids == -2) beside tree rows; got max_query_len ",
+      max_query_len,
+      ". Run longer linear sequences in a separate call without tree_parent_ids. An all-linear tree_parent_ids input "
+      "is treated as absent in eager runs, but not while capturing a CUDA graph.");
+}
+
 // Shared validation and clamping for optional host-side 'attention_metadata'
 // ([max_query_len_bound, max_kv_len_bound] or [max_query_len_bound, max_kv_len_bound, max_kv_len_lower_bound]).
 Status ParseAttentionMetadataBounds(const Tensor* attention_metadata,
@@ -972,6 +985,8 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   int max_query_len_bound = parameters.token_count;
   int max_kv_len_bound = max_kv_len_capacity;
   int max_kv_len_lower_bound = 0;
+  // max_kv_len_lower_bound == -2 selects append-only. It is read on the host like the other bounds, so a captured CUDA
+  // graph keeps the choice made at capture: switching to or from append-only needs a separate graph or a new capture.
   ORT_RETURN_IF_ERROR(ParseAttentionMetadataBounds(
       attention_metadata, parameters.token_count, max_kv_len_capacity,
       max_query_len_bound, max_kv_len_bound, max_kv_len_lower_bound,
@@ -1234,9 +1249,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
                              ") for non-empty input.");
     }
     if (tree_parent_ids != nullptr && max_query_len > 32) {
-      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                             "PagedAttention: tree_parent_ids without attention_metadata requires max_query_len <= 32, got ",
-                             max_query_len);
+      return MixedTreeBatchTooLongError(max_query_len);
     }
   }
 
@@ -1308,6 +1321,9 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   }
   if (tree_parent_ids != nullptr && !kv_append_only && max_query_len > 1 &&
       !use_paged_decode && !use_xqa_decode && !use_xqa_spec_dec) {
+    if (max_query_len > 32) {
+      return MixedTreeBatchTooLongError(max_query_len);
+    }
     return ORT_MAKE_STATUS(
         ONNXRUNTIME, INVALID_ARGUMENT,
         "PagedAttention: tree_parent_ids with max_query_len > 1 requires PagedXqaSpecDec or the paged decode backend "

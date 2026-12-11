@@ -3,6 +3,7 @@
 
 """Test native EXL3 Trellis weights in GatherPacked, MatMulPacked, MatMulPackedGroup, and MoEPacked."""
 
+import base64
 import functools
 import itertools
 import os
@@ -262,6 +263,52 @@ class TestTrellisPackedOps(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "MatMulPackedGroup"):
             _create_session(model, "CPUExecutionProvider")
 
+    def test_matmul_packed_trellis_group_empty_batch_validates_members(self):
+        """An empty batch must still reject a member whose weight or scale shape does not match its attributes."""
+        if not os.environ.get("ORT_CUDA_PLUGIN_PATH") and "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("CUDAExecutionProvider is required")
+        k, n, rate = 128, 16, 4
+        row_bytes = k * rate // 8
+        node = helper.make_node(
+            "MatMulPackedGroup",
+            ["A", "B0", "B1", "POST1"],
+            ["Y"],
+            domain="com.microsoft",
+            K=k,
+            N_list=[n, n],
+            packed_types=[_exl3_type(rate), _exl3_type(rate)],
+            had_flags=[0, 0],
+            input_mask=[0, 2],
+            output_map=[0, 0],
+        )
+        graph = helper.make_graph(
+            [node],
+            "empty_group",
+            [
+                helper.make_tensor_value_info("A", TensorProto.FLOAT16, ["M", k]),
+                helper.make_tensor_value_info("B0", TensorProto.UINT8, ["N0", "R0"]),
+                helper.make_tensor_value_info("B1", TensorProto.UINT8, ["N1", "R1"]),
+                helper.make_tensor_value_info("POST1", TensorProto.FLOAT, ["P1"]),
+            ],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT16, ["M", 2 * n])],
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+        sess = _create_session(model, "CUDAExecutionProvider")
+        a = np.zeros((0, k), dtype=np.float16)
+        good = {
+            "A": a,
+            "B0": np.zeros((n, row_bytes), dtype=np.uint8),
+            "B1": np.zeros((n, row_bytes), dtype=np.uint8),
+            "POST1": np.ones(n, dtype=np.float32),
+        }
+        self.assertEqual(sess.run(None, good)[0].shape, (0, 2 * n))
+        with self.assertRaisesRegex(Exception, "invalid B shape at member 1"):
+            sess.run(None, {**good, "B1": np.zeros((n, row_bytes // 2), dtype=np.uint8)})
+        with self.assertRaisesRegex(Exception, r"post must have shape \[N\] at member 1"):
+            sess.run(None, {**good, "POST1": np.ones(2 * n, dtype=np.float32)})
+
     def test_trellis_matmul_unaligned_codes_and_precision_policy(self):
         if not os.environ.get("ORT_CUDA_PLUGIN_PATH") and "CUDAExecutionProvider" not in ort.get_available_providers():
             self.skipTest("CUDAExecutionProvider is required")
@@ -390,6 +437,46 @@ class TestTrellisPackedOps(unittest.TestCase):
                 relative_max = float(np.max(np.abs(got - ref))) / (float(np.max(np.abs(ref))) + 1e-6)
                 self.assertLess(relative_max, 3e-3)
 
+    def test_exl3_matmul_large_post_scale_with_tiny_activations(self):
+        """The GEMM epilogue must not overflow while combining the post scale with the activation row scale.
+
+        Tiny activations get a large power-of-two prologue shift, so the raw accumulator times a post scale near
+        FLT_MAX overflows even though undoing the shift brings the result back to ~1e21. Small batches run the GEMV
+        kernels, larger ones the GEMM kernels; both must match an independent float64 reference.
+        """
+        if not os.environ.get("ORT_CUDA_PLUGIN_PATH") and "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("CUDAExecutionProvider is required")
+        rng = np.random.default_rng(16180)
+        k, n = 384, 256
+        for rate in (2, 4):
+            codes = rng.integers(0, 256, size=(n, int(k * rate / 8)), dtype=np.uint8)
+            w = _decode_exl3_reference(codes, rate, k, n).astype(np.float64)
+            pre = rng.choice([-1.0, 1.0], k).astype(np.float32)
+            post = np.full(n, 3.0e38, dtype=np.float32)
+            model = _build_trellis_matmul_model(
+                k,
+                n,
+                rate,
+                [1, 128, 1, 1, 128, 1, 0],
+                in_dtype=TensorProto.BFLOAT16,
+                out_dtype=TensorProto.FLOAT,
+                packed_type=_exl3_type(rate),
+            )
+            model.graph.input[0].type.tensor_type.elem_type = TensorProto.FLOAT
+            model.graph.node[0].input[0] = "A_typed"
+            model.graph.node.insert(0, helper.make_node("Cast", ["A"], ["A_typed"], to=TensorProto.BFLOAT16))
+            sess = _create_session(model, "CUDAExecutionProvider")
+            for rows in (1, 8, 33, 64):
+                with self.subTest(rate=rate, rows=rows):
+                    a = (rng.normal(0, 0.2, (rows, k)) * 2.0**-60).astype(np.float32)
+                    typed = _bf16_u16_to_f32(_f32_to_bf16_u16(a)).astype(np.float64)
+                    ref = _fwht_blocks(_fwht_blocks(typed * pre, 128) @ w, 128) * post.astype(np.float64)
+                    self.assertTrue(np.all(np.isfinite(ref)) and np.max(np.abs(ref)) < 1e30)
+                    got = sess.run(None, {"A": a, "B": codes, "PRE": pre, "POST": post})[0]
+                    self.assertTrue(np.all(np.isfinite(got)), "EXL3 MatMulPacked output overflowed")
+                    relative_max = float(np.max(np.abs(got - ref))) / float(np.max(np.abs(ref)))
+                    self.assertLess(relative_max, 3e-3)
+
     def test_gather_packed_exl3_bf16_and_unrotated(self):
         rng = np.random.default_rng(314)
         providers = ["CPUExecutionProvider"]
@@ -479,19 +566,11 @@ class TestTrellisPackedOps(unittest.TestCase):
                     self.assertLess(float(np.max(np.abs(got - ref))) / scale, 5e-3)
 
     def test_trellis_validation_errors(self):
-        # GatherPacked rejects non-zero rows_kind (use vocab_size=128 so ParseTrellisDesc accepts rows_block=128)
+        # GatherPacked rejects non-zero rows_kind when the model is loaded (use vocab_size=128 so the descriptor is
+        # otherwise valid).
         bad_gather = _build_trellis_gather_model(128, 128, 2, [1, 128, 1, 1, 128, 1, 0], output_dtype=TensorProto.FLOAT)
-        sess = _create_session(bad_gather, "CPUExecutionProvider")
         with self.assertRaisesRegex(Exception, "rows_kind == 0"):
-            sess.run(
-                None,
-                {
-                    "W": np.zeros((128, 32), dtype=np.uint8),
-                    "I": np.array([0], dtype=np.int64),
-                    "PRE": np.ones(128, dtype=np.float32),
-                    "POST": np.ones(128, dtype=np.float32),
-                },
-            )
+            _create_session(bad_gather, "CPUExecutionProvider")
         # Reject removed NariQ types 101..106 and reserved 107
         for bad_pt in (101, 103, 106, 107):
             bad_type_model = _build_trellis_gather_model(32, 128, 2, [], include_sides=False, packed_type=bad_pt)
@@ -510,6 +589,40 @@ class TestTrellisPackedOps(unittest.TestCase):
             )
             with self.assertRaisesRegex(Exception, "unsupported packed_type"):
                 _create_session(bad_mm_pt, "CUDAExecutionProvider")
+
+    def test_exl3_gather_empty_request_validates_format(self):
+        """An empty index tensor must not let a malformed EXL3 table pass and fail on the first nonempty request."""
+        providers = ["CPUExecutionProvider"]
+        if "CUDAExecutionProvider" in ort.get_available_providers() or os.environ.get("ORT_CUDA_PLUGIN_PATH"):
+            providers.append("CUDAExecutionProvider")
+        k = 128
+        empty = np.zeros((0,), dtype=np.int64)
+        for provider in providers:
+            # trellis_post must have shape [vocab_size].
+            model = _build_trellis_gather_model(128, k, 2, [0, 128, 1, 1, 128, 1, 0])
+            model.graph.input[3].type.tensor_type.shape.dim[0].dim_param = "P"
+            sess = _create_session(model, provider)
+            feeds = {"W": np.zeros((128, 32), dtype=np.uint8), "I": empty, "PRE": np.ones(k, dtype=np.float32)}
+            with self.subTest(provider=provider, case="post shape"):
+                with self.assertRaisesRegex(Exception, r"trellis_post must have shape \[vocab_size\]"):
+                    sess.run(None, {**feeds, "POST": np.ones(64, dtype=np.float32)})
+                got = sess.run(None, {**feeds, "POST": np.ones(128, dtype=np.float32)})[0]
+                self.assertEqual(got.shape, (0, k))
+            # vocab_size must be a multiple of 16.
+            model = _build_trellis_gather_model(40, k, 2, [0, 128, 1, 1, 128, 1, 0])
+            with (
+                self.subTest(provider=provider, case="vocab size"),
+                self.assertRaisesRegex(Exception, "multiple of 16"),
+            ):
+                _create_session(model, provider).run(
+                    None,
+                    {
+                        "W": np.zeros((40, 32), dtype=np.uint8),
+                        "I": empty,
+                        "PRE": np.ones(k, dtype=np.float32),
+                        "POST": np.ones(40, dtype=np.float32),
+                    },
+                )
 
     def test_exl3_matmul_provider_limitations_and_no_cpu_fallback(self):
         # EXL3 MatMulPacked has no CPU fallback and requires USE_TRELLIS + SM80+ CUDA kernels;
@@ -1747,9 +1860,68 @@ def _cptc_moe_reference(x, logits, gate, up, down, top_k, dtype, activation_type
     return _round_activation(out, dtype)
 
 
+def _cptc_cpu_cold_outputs(seed: int, all_resident: bool):
+    """Outputs of a small CPTC MoEPacked offload session for two fixed inputs. With all_resident the experts run on the
+    GPU, otherwise every expert runs on the CPU. The second input has a NaN in row 0 and an inf in row 2."""
+    _ensure_cuda_plugin()
+    rng = np.random.default_rng(seed)
+    num_experts, hidden, inter, top_k = (
+        TestCptcPackedOps.num_experts,
+        TestCptcPackedOps.hidden,
+        TestCptcPackedOps.inter,
+        TestCptcPackedOps.top_k,
+    )
+    raw = (
+        _make_cptc_moe_bank(rng, num_experts, 4, hidden, inter)[0],
+        _make_cptc_moe_bank(rng, num_experts, 4, hidden, inter)[0],
+        _make_cptc_moe_bank(rng, num_experts, 4, inter, hidden)[0],
+    )
+    model = _cptc_moe_model(
+        num_experts,
+        hidden,
+        inter,
+        top_k,
+        TensorProto.FLOAT16,
+        (_cptc_type(4), _cptc_type(4)),
+        (raw[0].shape[2], raw[2].shape[2]),
+        initializers=raw,
+    )
+    slot_bytes = sum(r[0].nbytes for r in raw)
+    so = ort.SessionOptions()
+    so.add_session_config_entry("session.moe.offload.mode", "required")
+    so.add_session_config_entry("session.moe.offload.placement", "adaptive")
+    so.add_session_config_entry("session.moe.offload.cpu_execution", "auto")
+    so.add_session_config_entry("session.moe.offload.async_max_tokens", "16")
+    resident = num_experts if all_resident else 0
+    so.add_session_config_entry("session.moe.offload.device_expert_bytes", str(resident * slot_bytes + 4096))
+    sess = ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=["CUDAExecutionProvider"])
+    x = rng.normal(0, 0.4, (3, hidden)).astype(np.float32)
+    logits = rng.normal(0, 1, (3, num_experts)).astype(np.float32)
+    x_bad = x.copy()
+    x_bad[0, 5] = np.nan
+    x_bad[2, 200] = np.inf
+    return [sess.run(None, {"X_f32": v, "R_f32": logits})[0] for v in (x, x_bad)]
+
+
 class TestCptcPackedOps(unittest.TestCase):
     num_experts, hidden, inter, top_k = 8, 256, 384, 2
     rates = ((4, 4), (2.5, 3.5))
+
+    # Runs the CPTC MoE with every expert on the CPU (offload, nothing resident) in a fresh process, so the CPU kernel's
+    # ISA override (read once per process) takes effect. Prints the output of each input as base64 float32.
+    _CPU_COLD_RUNNER = """
+import base64, sys
+import numpy as np
+try:
+    import torch  # noqa: F401  # as in the pytest parent (conftest.py), puts the CUDA runtime DLLs on the search path
+except ImportError:
+    pass
+import test_trellis_packed_ops as t
+
+outputs = t._cptc_cpu_cold_outputs(int(sys.argv[1]), sys.argv[2] == "1")
+for out in outputs:
+    print("CPTC_COLD", base64.b64encode(np.ascontiguousarray(out, dtype=np.float32).tobytes()).decode(), flush=True)
+"""
 
     def setUp(self):
         if not os.environ.get("ORT_CUDA_PLUGIN_PATH") and "CUDAExecutionProvider" not in ort.get_available_providers():
@@ -2389,6 +2561,45 @@ class TestCptcPackedOps(unittest.TestCase):
                     self.assertFalse(np.any(np.isfinite(got[0])))
                     if m > 1:
                         self.assertTrue(np.all(np.isfinite(got[1:])))
+
+    def _run_cpu_cold(self, isa, all_resident=False):
+        env = dict(os.environ)
+        env["ORT_MOE_PACKED_CPTC_CPU_ISA"] = isa
+        proc = subprocess.run(
+            [sys.executable, "-c", self._CPU_COLD_RUNNER, "5157", "1" if all_resident else "0"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        outs = [
+            np.frombuffer(base64.b64decode(line.split()[1]), dtype=np.float32).reshape(3, self.hidden)
+            for line in proc.stdout.splitlines()
+            if line.startswith("CPTC_COLD ")
+        ]
+        self.assertEqual(len(outs), 2, proc.stdout)
+        return outs
+
+    def test_cptc_moe_cpu_isa_paths_share_int8_arithmetic(self):
+        """Every CPU kernel (forced scalar, AVX2, AVX-VNNI, AVX-512; unavailable ISAs fall back to AVX2) reads the same
+        INT8 activations as CUDA, so the CPU paths agree up to float summation order and the host CPU does not change
+        the result. A non-finite input makes its row non-finite on every CPU path and on CUDA."""
+        results = {isa: self._run_cpu_cold(isa) for isa in ("scalar", "avx2", "avxvnni", "avx512")}
+        results["cuda"] = self._run_cpu_cold("", all_resident=True)
+        base = results["scalar"][0]
+
+        def rel_rms(a, b):
+            return float(np.sqrt(np.mean((a - b) ** 2) / (np.mean(b**2) + 1e-12)))
+
+        for name, (out, bad) in results.items():
+            with self.subTest(path=name):
+                # Without shared INT8 activations the scalar FP32 path differed from the SIMD paths by ~6e-3.
+                self.assertLess(rel_rms(out, base), 1e-2 if name == "cuda" else 1e-3)
+                self.assertFalse(np.all(np.isfinite(bad[0])), "NaN input row must stay non-finite")
+                self.assertFalse(np.all(np.isfinite(bad[2])), "inf input row must stay non-finite")
+                np.testing.assert_array_equal(bad[1], out[1])
 
 
 if __name__ == "__main__":

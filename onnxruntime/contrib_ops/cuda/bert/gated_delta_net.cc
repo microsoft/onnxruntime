@@ -366,6 +366,15 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
                                      (decay_capture_width + num_heads_k * head_size_qk +
                                       num_heads_v * head_size_v);
   Tensor* state_update = context->Output(2, TensorShape{batch, state_update_width});
+  if (pending_state_update != nullptr && state_update != nullptr) {
+    // The kernels write captured transitions while other rows still read pending ones, and an inactive capture is
+    // cleared first, so the two must not share memory.
+    const auto* pending_begin = static_cast<const char*>(pending_state_update->DataRaw());
+    const auto* update_begin = static_cast<const char*>(state_update->DataRaw());
+    ORT_RETURN_IF(pending_begin < update_begin + state_update->SizeInBytes() &&
+                      update_begin < pending_begin + pending_state_update->SizeInBytes(),
+                  "GatedDeltaNet: pending_state_update must not share memory with state_update");
+  }
   if (pending_state_update != nullptr) {
     ORT_RETURN_IF_NOT(pending_state_update->Shape().NumDimensions() == 2 &&
                           pending_state_update->Shape()[0] == batch &&
@@ -524,7 +533,9 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   if (pending_count != nullptr) {
     pack.pending_state_update = pending_state_update->Data<float>();
     pack.pending_count = pending_count->Data<int32_t>();
-    pack.defer_state_update = true;
+    // A row is only deferred when its transitions are returned in state_update; without that output the caller
+    // could not advance the state later, so every row commits normally.
+    pack.defer_state_update = state_update != nullptr;
   }
   // A batch-1 verify window only needs the rows the MoE offload computes (see VariantPack::active_rows and
   // core/providers/cuda/decode_active_rows.h).

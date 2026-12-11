@@ -1138,7 +1138,10 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
       }
     }
   }
-  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  // Padded replays run only the active prefix, so deferral compares the capture against run_len, the same length
+  // capture_count is clamped to. Comparing against the padded window would commit the captured transitions and also
+  // return them for replay.
+  const bool deferred_row = IsDeferredRow(pack, p, b, run_len);
   if (deferred_row && pack.final_state != nullptr) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = st[i];
