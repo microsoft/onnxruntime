@@ -39,7 +39,7 @@
   },
   "overrides": {
     "diff": "^8.0.3",
-    "serialize-javascript": "^7.0.5"
+    "serialize-javascript": "^7.1.5"
   },
   "license": "MIT"
 }
