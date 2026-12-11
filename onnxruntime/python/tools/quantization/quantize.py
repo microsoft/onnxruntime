@@ -380,6 +380,8 @@ def get_qdq_config(
             ("averaging_constant", "CalibMovingAverageConstant"),
             ("max_intermediate_outputs", "CalibMaxIntermediateOutputs"),
             ("percentile", "CalibPercentile"),
+            ("num_bins", "CalibNumBins"),
+            ("num_quantized_bins", "CalibNumQuantizedBins"),
         ]
         calib_extra_options = {
             key: calibrate_args.get(name) for (name, key) in calib_extra_options_keys if name in calibrate_args
@@ -659,6 +661,14 @@ def quantize_static(
                     Default is None. If set to an integer, during calculation of the min-max range of the tensors
                     it will load at max value number of outputs before computing and merging the range. This will
                     produce the same result as all computing with None, but is more memory efficient.
+                CalibNumBins = int :
+                    Default is 128 when the calibration method selected is Entropy, and 2048 when it is
+                    Percentile or Distribution. Number of bins used to build the histogram of tensor values
+                    during calibration.
+                CalibNumQuantizedBins = int :
+                    Default is 128. Number of quantized bins used when the calibration method selected is
+                    Entropy. It must be smaller than CalibNumBins. If CalibNumBins is less than or equal to
+                    CalibNumQuantizedBins, Entropy calibration degenerates and returns the MinMax range.
                 SmoothQuant = True/False :
                     Default is False. If enabled, SmoothQuant algorithm will be applied before quantization to do
                     fake input channel quantization.
@@ -741,6 +751,8 @@ def quantize_static(
         ("CalibMovingAverageConstant", "averaging_constant"),
         ("CalibMaxIntermediateOutputs", "max_intermediate_outputs"),
         ("CalibPercentile", "percentile"),
+        ("CalibNumBins", "num_bins"),
+        ("CalibNumQuantizedBins", "num_quantized_bins"),
     ]
     calib_extra_options = {
         key: extra_options.get(name) for (name, key) in calib_extra_options_keys if name in extra_options
