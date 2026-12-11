@@ -1,0 +1,198 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// Paged decode attention on f16 x f16 -> f32 8x8x8 subgroup matrices. One workgroup (8 subgroups of 32) serves
+// every query token and query head of one KV head over one key split. A key tile is 64 keys inside one page.
+// Subgroup s must hold invocations 32s to 32s + 31. Without a local window, every row runs the same operations
+// in the same order whatever the call's row count, so its result does not depend on the row count.
+
+#param has_local_window
+#param head_size_param
+#param is_causal
+#param n_reps_param
+#param num_heads_param
+#param q_tokens_param
+#param use_seqlen_k
+#param use_seqlens_q
+
+const head_size: u32 = head_size_param;
+const num_heads: u32 = num_heads_param;
+const n_reps: u32 = n_reps_param;
+const kv_num_heads: u32 = num_heads / n_reps;
+const q_tokens: u32 = q_tokens_param;
+const kt: u32 = 64u;
+// Token t uses one 8-row block of query heads that covers the n_reps heads of this KV head. The extra row at
+// score_rows is a spare for idle subgroups.
+const score_rows: u32 = q_tokens * 8u;
+const valid_rows: u32 = q_tokens * n_reps;
+// PV: thread (rg, col) owns vec4 column col of rows rg, rg + row_groups, ...
+const cols: u32 = head_size / 4u;
+const row_groups: u32 = 256u / cols;
+const rows_per_thread: u32 = (valid_rows + row_groups - 1u) / row_groups;
+const neg_max: f32 = -3.402823466e+38f;
+
+var<workgroup> scores: array<f32, (score_rows + 1u) * kt>;
+var<workgroup> row_max: array<f32, score_rows + 1u>;
+var<workgroup> row_sum: array<f32, score_rows + 1u>;
+var<workgroup> row_scale: array<f32, score_rows + 1u>;
+
+$MAIN {
+  // Neighbouring workgroups take the KV heads of the same keys, so they read contiguous cache rows.
+  let kv = workgroup_idx % kv_num_heads;
+  let split_idx = workgroup_idx / kv_num_heads;
+  if (split_idx >= uniforms.num_splits) {
+    return;
+  }
+#if use_seqlen_k
+  let total_length = u32(seqlens_k[0]) + 1u;
+#else
+  let total_length = uniforms.total_sequence_length;
+#endif
+#if use_seqlens_q
+  let q_length = u32(seqlens_q[0]);
+#else
+  let q_length = uniforms.new_sequence_length;
+#endif
+  let past_length = total_length - min(total_length, q_length);
+#if has_local_window
+  // Splits start at the tile holding row 0's first key, the earliest in the call.
+  let first_end = min(total_length, past_length + 1u);
+  let first_key = first_end - min(first_end, uniforms.local_window_size);
+  let k_begin = (first_key / uniforms.chunk + split_idx) * uniforms.chunk;
+#else
+  let k_begin = split_idx * uniforms.chunk;
+#endif
+  let k_end = min(k_begin + uniforms.chunk, total_length);
+  let sg = local_idx / 32u;
+  let lane = local_idx % 32u;
+  let head_base = min(kv * n_reps, num_heads - 8u);
+  let row_off = kv * n_reps - head_base;
+  if (local_idx <= score_rows) {
+    row_max[local_idx] = neg_max;
+    row_sum[local_idx] = 0.0f;
+    row_scale[local_idx] = 1.0f;
+  }
+  workgroupBarrier();
+
+  let col = local_idx % cols;
+  let rg = local_idx / cols;
+  // Rows past valid_rows repeat the last row. They are computed and never written.
+  var rj: array<u32, rows_per_thread>;
+  var rr: array<u32, rows_per_thread>;
+  var o: array<vec4<f32>, rows_per_thread>;
+  for (var i = 0u; i < rows_per_thread; i++) {
+    rj[i] = min(rg + i * row_groups, valid_rows - 1u);
+    rr[i] = (rj[i] / n_reps) * 8u + row_off + rj[i] % n_reps;
+    o[i] = vec4<f32>(0.0f);
+  }
+  // log2(e) for the base-2 softmax.
+  let alpha2 = uniforms.alpha * 1.4426950408889634f;
+  let kv_stride = kv_num_heads * head_size;
+  for (var k_start = k_begin; k_start < k_end; k_start += kt) {
+    let n_valid = min(kt, k_end - k_start);
+    let page = u32(block_table[k_start / uniforms.block_size]);
+    let cache_base = ((page * uniforms.block_size + k_start % uniforms.block_size) * kv_num_heads + kv) * head_size;
+
+    // QK: subgroup sg owns keys sg * 8 to sg * 8 + 7. Keys past n_valid are in the page and masked below.
+    let k_base = cache_base + sg * 8u * kv_stride;
+    var qk: array<subgroup_matrix_result<f32, 8, 8>, q_tokens>;
+    for (var t = 0u; t < q_tokens; t++) {
+      qk[t] = subgroup_matrix_result<f32, 8, 8>(0.0f);
+    }
+    for (var d = 0u; d < head_size; d += 16u) {
+      let kd = k_base + d;
+      let km0 = subgroupMatrixLoad<subgroup_matrix_right<f16, 8, 8>, col_major>(&key_cache, kd, kv_stride);
+      let km1 = subgroupMatrixLoad<subgroup_matrix_right<f16, 8, 8>, col_major>(&key_cache, kd + 8u, kv_stride);
+      for (var t = 0u; t < q_tokens; t++) {
+        let q_base = (t * num_heads + head_base) * head_size + d;
+        let q0 = subgroupMatrixLoad<subgroup_matrix_left<f16, 8, 8>, row_major>(&q, q_base, head_size);
+        let q1 = subgroupMatrixLoad<subgroup_matrix_left<f16, 8, 8>, row_major>(&q, q_base + 8u, head_size);
+        qk[t] = subgroupMatrixMultiplyAccumulate(q0, km0, qk[t]);
+        qk[t] = subgroupMatrixMultiplyAccumulate(q1, km1, qk[t]);
+      }
+    }
+    for (var t = 0u; t < q_tokens; t++) {
+      subgroupMatrixStore<row_major>(&scores, t * 8u * kt + sg * 8u, qk[t], kt);
+    }
+    workgroupBarrier();
+
+    // Online softmax in base 2, one subgroup per row. The loop count is constant so the subgroup reductions stay
+    // in uniform control flow. A subgroup without a row uses the spare row and writes nothing.
+    for (var ji = 0u; ji < (valid_rows + 7u) / 8u; ji++) {
+      let j = ji * 8u + sg;
+      let t = min(j / n_reps, q_tokens - 1u);
+      let r = select(score_rows, t * 8u + row_off + j % n_reps, j < valid_rows);
+#if is_causal
+      let query_end = past_length + t + 1u;
+      let end_visible = min(n_valid, query_end - min(query_end, k_start));
+#else
+      let end_visible = n_valid;
+#endif
+      let c0 = lane * 2u;
+      let s = vec2<f32>(scores[r * kt + c0], scores[r * kt + c0 + 1u]) * alpha2;
+#if has_local_window
+      let row_end = min(total_length, past_length + t + 1u);
+      let row_first = row_end - min(row_end, uniforms.local_window_size);
+      let begin_visible = row_first - min(row_first, k_start);
+      let visible = (vec2<u32>(c0, c0 + 1u) < vec2<u32>(end_visible)) &
+                    (vec2<u32>(c0, c0 + 1u) >= vec2<u32>(begin_visible));
+#else
+      let visible = vec2<u32>(c0, c0 + 1u) < vec2<u32>(end_visible);
+#endif
+      let masked = select(vec2<f32>(neg_max), s, visible);
+      let old_max = row_max[r];
+      let m = subgroupMax(max(old_max, max(masked.x, masked.y)));
+      let p = select(vec2<f32>(0.0f), exp2(masked - vec2<f32>(m)), visible);
+      let p_sum = subgroupAdd(p.x + p.y);
+      if (j < valid_rows) {
+        scores[r * kt + c0] = p.x;
+        scores[r * kt + c0 + 1u] = p.y;
+        if (lane == 0u) {
+          let scale = exp2(old_max - m);
+          row_scale[r] = scale;
+          row_max[r] = m;
+          row_sum[r] = row_sum[r] * scale + p_sum;
+        }
+      }
+    }
+    workgroupBarrier();
+
+    // PV in f32. Full and partial tiles use the same expression so a row's sum does not depend on the key count.
+    for (var i = 0u; i < rows_per_thread; i++) {
+      o[i] = o[i] * row_scale[rr[i]];
+    }
+    let v_base = cache_base / 4u + col;
+    let v_stride = kv_stride / 4u;
+    for (var kk = 0u; kk < n_valid; kk += 8u) {
+      let v0 = select(vec4<f32>(0.0f), vec4<f32>(value_cache[v_base + kk * v_stride]), kk < n_valid);
+      let v1 = select(vec4<f32>(0.0f), vec4<f32>(value_cache[v_base + (kk + 1u) * v_stride]), kk + 1u < n_valid);
+      let v2 = select(vec4<f32>(0.0f), vec4<f32>(value_cache[v_base + (kk + 2u) * v_stride]), kk + 2u < n_valid);
+      let v3 = select(vec4<f32>(0.0f), vec4<f32>(value_cache[v_base + (kk + 3u) * v_stride]), kk + 3u < n_valid);
+      let v4 = select(vec4<f32>(0.0f), vec4<f32>(value_cache[v_base + (kk + 4u) * v_stride]), kk + 4u < n_valid);
+      let v5 = select(vec4<f32>(0.0f), vec4<f32>(value_cache[v_base + (kk + 5u) * v_stride]), kk + 5u < n_valid);
+      let v6 = select(vec4<f32>(0.0f), vec4<f32>(value_cache[v_base + (kk + 6u) * v_stride]), kk + 6u < n_valid);
+      let v7 = select(vec4<f32>(0.0f), vec4<f32>(value_cache[v_base + (kk + 7u) * v_stride]), kk + 7u < n_valid);
+      for (var i = 0u; i < rows_per_thread; i++) {
+        let s_base = rr[i] * kt + kk;
+        o[i] += scores[s_base] * v0 + scores[s_base + 1u] * v1 + scores[s_base + 2u] * v2 +
+                scores[s_base + 3u] * v3 + scores[s_base + 4u] * v4 + scores[s_base + 5u] * v5 +
+                scores[s_base + 6u] * v6 + scores[s_base + 7u] * v7;
+      }
+    }
+    workgroupBarrier();
+  }
+
+  // Output divided by this split's sum, and (max, sum) in natural-log units. A row with no key writes zeros.
+  for (var i = 0u; i < rows_per_thread; i++) {
+    if (rg + i * row_groups < valid_rows) {
+      let head = kv * n_reps + rj[i] % n_reps;
+      let slot = (head * uniforms.new_sequence_length + rj[i] / n_reps) * uniforms.num_splits + split_idx;
+      let sum = row_sum[rr[i]];
+      out_split_vx[slot * cols + col] = select(vec4<f16>(0.0h), vec4<f16>(o[i] / sum), sum > 0.0f);
+      if (col == 0u) {
+        metadata[slot] = select(vec2<f32>(neg_max, 0.0f), vec2<f32>(row_max[rr[i]] * 0.6931471805599453f, sum),
+                                sum > 0.0f);
+      }
+    }
+  }
+}
