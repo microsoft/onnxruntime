@@ -43,6 +43,7 @@
 #include "core/framework/session_options.h"
 #include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
+#include "test/providers/webgpu/flash_attention_test_utils.h"
 #endif
 
 namespace onnxruntime {
@@ -99,9 +100,14 @@ TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_Fp32Accumulation) {
     tester.AddOutput<MLFloat16>("present_key", {1, 1, capacity, head_size}, pk.data(), pk.size());
     tester.AddOutput<MLFloat16>("present_value", {1, 1, capacity, head_size}, pv.data(), pv.size());
     tester.SetOutputTolerance(0.001f);
-    std::vector<std::unique_ptr<IExecutionProvider>> providers;
-    providers.push_back(std::move(ep));
-    tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+    const bool expect_matrix = SupportsMixedPrecisionPrefill(*ep);
+    const FlashAttentionProgramTrace trace{*ep, head_size == 128};
+    tester.ConfigEp(std::move(ep)).Config(trace.Options()).RunWithConfig();
+    if (expect_matrix) {
+      trace.Check({"FlashAttentionPrefillSubgroupMatrix"});
+    } else {
+      trace.Check({"FlashAttention"}, "FlashAttentionPrefillSubgroupMatrix");
+    }
   }
 }
 
