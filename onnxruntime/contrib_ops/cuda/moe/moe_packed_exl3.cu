@@ -6,7 +6,7 @@
 // warps each decode one 16-output tile column and two k-splits share the inputs; the epilogue applies the output
 // Hadamard and svh. Routes go eight at a time, so tiles of any route count work.
 
-#include "contrib_ops/cuda/moe/moe_packed_exl3.h"
+#include "contrib_ops/cuda/moe/moe_packed_trellis.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -16,7 +16,7 @@
 #include <type_traits>
 
 #include "contrib_ops/cpu/quantization/gguf_quant_tables.h"
-#include "contrib_ops/cuda/quantization/exl3/exl3_codebook.cuh"
+#include "contrib_ops/cuda/quantization/trellis/exl3_codebook.cuh"
 #include "contrib_ops/cuda/quantization/gguf_quant_cuda.cuh"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
@@ -31,7 +31,7 @@ namespace {
 constexpr int kExl3Warps = 16;  // 8 output tiles x 2 k-splits
 constexpr int kExl3Threads = kExl3Warps * 32;
 constexpr int kExl3Routes = 8;  // routes per pass: the n8 of m16n8k16
-constexpr float kInvSqrt128 = exl3::kInvSqrt128;
+constexpr float kInvSqrt128 = trellis::kInvSqrt128;
 
 __device__ __forceinline__ void Exl3Mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
@@ -63,7 +63,7 @@ template <>
 __device__ __forceinline__ __nv_bfloat16 Exl3FromF32<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
 
 template <typename T>
-__device__ __forceinline__ float Exl3ToF32(T v) { return exl3::ToFloat32<T>(v); }
+__device__ __forceinline__ float Exl3ToF32(T v) { return trellis::ToFloat32<T>(v); }
 
 template <typename CudaT>
 __device__ __forceinline__ float Exl3RoundTrip(float v) { return Exl3ToF32<CudaT>(Exl3FromF32<CudaT>(v)); }
@@ -80,7 +80,7 @@ __device__ __forceinline__ const uint8_t* Exl3Slab(const MoEPackedParams& p, con
 
 template <int B>
 __host__ __device__ __forceinline__ int64_t Exl3TileBytes(int k, int n) {
-  return static_cast<int64_t>(k / 16) * (n / 16) * exl3::RateTraits<B>::kTileWords * 4;
+  return static_cast<int64_t>(k / 16) * (n / 16) * trellis::RateTraits<B>::kTileWords * 4;
 }
 
 // The rows' activations times suh, rotated per 128-block and scaled by a power of two per (row, block) into fp16
@@ -103,14 +103,14 @@ __device__ __forceinline__ void Exl3Stage(const T* __restrict__ src, const int* 
       v[j] = Exl3ToF32<T>(x[i]) *
              gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(suh + 2 * (b * 128 + i)));
     }
-    exl3::Hadamard128Warp(v, lane);
+    trellis::Hadamard128Warp(v, lane);
     float mx = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       v[j] *= kInvSqrt128;
       mx = fmaxf(mx, fabsf(v[j]));
     }
-    mx = exl3::WarpMax(mx);
+    mx = trellis::WarpMax(mx);
     int e = 0;
     if (mx > 0.f && isfinite(mx)) {
       int ex = 0;
@@ -123,7 +123,7 @@ __device__ __forceinline__ void Exl3Stage(const T* __restrict__ src, const int* 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int kk = b * 128 + lane + 32 * j;
-      s_b[((kk >> 4) * kExl3Routes + m) * 16 + exl3::BFragmentHalfIndex(kk & 15)] = __float2half_rn(v[j] * scale);
+      s_b[((kk >> 4) * kExl3Routes + m) * 16 + trellis::BFragmentHalfIndex(kk & 15)] = __float2half_rn(v[j] * scale);
     }
   }
   const half hz = __ushort_as_half(0);
@@ -134,7 +134,7 @@ __device__ __forceinline__ void Exl3Stage(const T* __restrict__ src, const int* 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int kk = b * 128 + lane + 32 * j;
-      s_b[((kk >> 4) * kExl3Routes + m) * 16 + exl3::BFragmentHalfIndex(kk & 15)] = hz;
+      s_b[((kk >> 4) * kExl3Routes + m) * 16 + trellis::BFragmentHalfIndex(kk & 15)] = hz;
     }
   }
 }
@@ -146,8 +146,8 @@ __device__ __forceinline__ void Exl3Stage(const T* __restrict__ src, const int* 
 template <int B, bool kPrefetch>
 __device__ __forceinline__ void Exl3Accumulate(const uint8_t* __restrict__ codes, int k, int n, int ntg,
                                                const half* s_b, const float* s_inv, float (&acc)[4]) {
-  constexpr int kNw = exl3::RateTraits<B>::kTileWords;
-  constexpr int kLoadWords = exl3::RateTraits<B>::kLoadWords;
+  constexpr int kNw = trellis::RateTraits<B>::kTileWords;
+  constexpr int kLoadWords = trellis::RateTraits<B>::kLoadWords;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int q = lane & 3;
@@ -156,14 +156,14 @@ __device__ __forceinline__ void Exl3Accumulate(const uint8_t* __restrict__ codes
   const int b_begin = (ks * nblk) >> 1;
   const int b_end = ((ks + 1) * nblk) >> 1;
   const int n_tiles = n >> 4;
-  const exl3::LaneBitMeta<B> meta(lane);
+  const trellis::LaneBitMeta<B> meta(lane);
   const uint2* xb = reinterpret_cast<const uint2*>(s_b);
   uint32_t w[8][kLoadWords];
   const auto load_block = [&](int b) {
 #pragma unroll
     for (int d = 0; d < 8; ++d) {
       const uint8_t* tw = codes + (static_cast<int64_t>(b * 8 + d) * n_tiles + ntg) * kNw * sizeof(uint32_t);
-      exl3::LoadLaneWordsUnaligned<B>(tw, meta, w[d]);
+      trellis::LoadLaneWordsUnaligned<B>(tw, meta, w[d]);
     }
   };
 #pragma unroll
@@ -185,7 +185,7 @@ __device__ __forceinline__ void Exl3Accumulate(const uint8_t* __restrict__ codes
 #pragma unroll
     for (int d = 0; d < 8; ++d) {
       uint32_t af[4];
-      exl3::DecodeMul1FromWords<B>(cur[d], meta, af);
+      trellis::DecodeMul1FromWords<B>(cur[d], meta, af);
       const uint2 bb = xb[(b * 8 + d) * 32 + lane];
       Exl3Mma(g, af, bb.x, bb.y);
     }
@@ -218,7 +218,7 @@ __device__ __forceinline__ void Exl3Finish(const float* red, int m, const uint8_
     const int o = lane + 32 * j;
     v[j] = red[m * 128 + o] + red[(kExl3Routes + m) * 128 + o];
   }
-  exl3::Hadamard128Warp(v, lane);
+  trellis::Hadamard128Warp(v, lane);
 #pragma unroll
   for (int j = 0; j < 4; ++j)
     v[j] *= 0.25f * kInvSqrt128 * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(svh + 2 * (lane + 32 * j)));
@@ -431,14 +431,14 @@ template <int kGroups = kExl3PrefillGroups>
 __device__ __forceinline__ void Exl3RotateAndPackBlock128(
     float (&v)[4], int m, half* s_b, float* s_inv) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  exl3::Hadamard128Warp(v, lane);
+  trellis::Hadamard128Warp(v, lane);
   float mx = 0.f;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     v[j] *= kInvSqrt128;
     mx = fmaxf(mx, fabsf(v[j]));
   }
-  mx = exl3::WarpMax(mx);
+  mx = trellis::WarpMax(mx);
   int e = 0;
   if (mx > 0.f && isfinite(mx)) {
     int ex = 0;
@@ -454,7 +454,7 @@ __device__ __forceinline__ void Exl3RotateAndPackBlock128(
   for (int j = 0; j < 4; ++j) {
     const int kk = lane + 32 * j;
     const int d = kk >> 4;
-    s_b[((d * kGroups + r) * 8 + rm) * 16 + exl3::BFragmentHalfIndex(kk & 15)] = __float2half_rn(v[j] * scale);
+    s_b[((d * kGroups + r) * 8 + rm) * 16 + trellis::BFragmentHalfIndex(kk & 15)] = __float2half_rn(v[j] * scale);
   }
 }
 
@@ -469,24 +469,24 @@ __device__ __forceinline__ void Exl3ZeroBlock128(int m, half* s_b, float* s_inv)
   for (int j = 0; j < 4; ++j) {
     const int kk = lane + 32 * j;
     const int d = kk >> 4;
-    s_b[((d * kGroups + r) * 8 + rm) * 16 + exl3::BFragmentHalfIndex(kk & 15)] = hz;
+    s_b[((d * kGroups + r) * 8 + rm) * 16 + trellis::BFragmentHalfIndex(kk & 15)] = hz;
   }
 }
 
 template <int B>
 __device__ __forceinline__ void Exl3DecodeTile16(
-    const uint8_t* __restrict__ codes, int64_t tile_idx, const exl3::LaneBitMeta<B>& meta, uint32_t (&af)[4]) {
-  constexpr int kNw = exl3::RateTraits<B>::kTileWords;
+    const uint8_t* __restrict__ codes, int64_t tile_idx, const trellis::LaneBitMeta<B>& meta, uint32_t (&af)[4]) {
+  constexpr int kNw = trellis::RateTraits<B>::kTileWords;
   const uint8_t* tw = codes + tile_idx * kNw * sizeof(uint32_t);
-  uint32_t w[exl3::RateTraits<B>::kLoadWords];
-  exl3::LoadLaneWordsUnaligned<B>(tw, meta, w);
-  exl3::DecodeMul1FromWords<B>(w, meta, af);
+  uint32_t w[trellis::RateTraits<B>::kLoadWords];
+  trellis::LoadLaneWordsUnaligned<B>(tw, meta, w);
+  trellis::DecodeMul1FromWords<B>(w, meta, af);
 }
 
 template <int B, int kGroups = kExl3PrefillGroups>
 __device__ __forceinline__ void Exl3AccumBlock32(
     const uint8_t* __restrict__ codes, int b, int n_tiles, int ntg,
-    const exl3::LaneBitMeta<B>& plan, const half* s_b, const float* s_inv, int active_groups,
+    const trellis::LaneBitMeta<B>& plan, const half* s_b, const float* s_inv, int active_groups,
     float (&acc)[kGroups][4]) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int q = lane & 3;
@@ -632,7 +632,7 @@ __global__ __launch_bounds__(kExl3PrefillThreads, 2) void MoEPackedExl3Fc1Prefil
   const int g_lane = lane >> 2;
   const int q = lane & 3;
   const int ntg = ch_blk * 8 + warp;
-  const exl3::LaneBitMeta<B> plan(lane);
+  const trellis::LaneBitMeta<B> plan(lane);
 
   float g_post[4], u_post[4];
 #pragma unroll
@@ -708,7 +708,7 @@ __global__ __launch_bounds__(kExl3PrefillThreads, 2) void MoEPackedExl3Fc1Prefil
             float v[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) v[j] = sm.red[lm * kExl3PrefillRedStride + lane + 32 * j];
-            exl3::Hadamard128Warp(v, lane);
+            trellis::Hadamard128Warp(v, lane);
             CudaT* dst = fc1_out + static_cast<int64_t>(s_route[m]) * n + o0;
             if (proj == 0) {
 #pragma unroll
@@ -785,7 +785,7 @@ __global__ __launch_bounds__(kExl3PrefillThreads, 2) void MoEPackedExl3Fc1Prefil
   const int g_lane = lane >> 2;
   const int q = lane & 3;
   const int ntg = static_cast<int>(blockIdx.x) * 8 + warp;
-  const exl3::LaneBitMeta<B> plan(lane);
+  const trellis::LaneBitMeta<B> plan(lane);
 
   for (int c0 = 0; c0 < tile.count; c0 += kExl3PrefillRoutes) {
     const int cnt = min(kExl3PrefillRoutes, tile.count - c0);
@@ -876,8 +876,8 @@ __global__ __launch_bounds__(kExl3PrefillThreads, 2) void MoEPackedExl3Fc1Prefil
             gv[j] = sm.red.g[lm * kExl3PrefillRedStride + lane + 32 * j];
             uv[j] = sm.red.u[lm * kExl3PrefillRedStride + lane + 32 * j];
           }
-          exl3::Hadamard128Warp(gv, lane);
-          exl3::Hadamard128Warp(uv, lane);
+          trellis::Hadamard128Warp(gv, lane);
+          trellis::Hadamard128Warp(uv, lane);
           CudaT* dst = fc1_out + static_cast<int64_t>(s_route[m]) * n + o0;
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
@@ -940,7 +940,7 @@ __global__ __launch_bounds__(kExl3PrefillThreads, 2) void MoEPackedExl3Fc2Prefil
   const int g_lane = lane >> 2;
   const int q = lane & 3;
   const int ntg = ch_blk * 8 + warp;
-  const exl3::LaneBitMeta<B> plan(lane);
+  const trellis::LaneBitMeta<B> plan(lane);
 
   float d_post[4];
 #pragma unroll
@@ -1009,7 +1009,7 @@ __global__ __launch_bounds__(kExl3PrefillThreads, 2) void MoEPackedExl3Fc2Prefil
           float v[4];
 #pragma unroll
           for (int j = 0; j < 4; ++j) v[j] = sm.red[lm * kExl3PrefillRedStride + lane + 32 * j];
-          exl3::Hadamard128Warp(v, lane);
+          trellis::Hadamard128Warp(v, lane);
           CudaT* dst = fc2_out + static_cast<int64_t>(s_route[m]) * n + o0;
 #pragma unroll
           for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = Exl3FromF32<CudaT>(v[j] * d_post[j]);
@@ -1217,6 +1217,11 @@ Status LaunchMoEPackedExl3Tiles(
     const uint8_t* const* down_ptrs,
     bool use_prefill_tiles,
     bool use_prefill_64) {
+  if (gguf_quant::IsCptcType(params.gate_type)) {
+    return LaunchMoEPackedCptcTiles<CudaT>(
+        stream, input, gate_bank, up_bank, down_bank, sorted_routes, tiles, d_num_tiles, launch_tiles, params,
+        fc1_out, fc2_out, gate_ptrs, up_ptrs, down_ptrs, use_prefill_tiles, use_prefill_64);
+  }
   ORT_RETURN_IF_NOT(MoEPackedExl3Supported(params), "MoEPacked: unsupported EXL3 expert configuration");
   if (launch_tiles <= 0) return Status::OK();
   ORT_RETURN_IF_ERROR(Exl3DispatchBits(params.gate_type, [&](auto bits) {

@@ -1,9 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Shared CUDA device primitives for native EXL3 ("mul1") 16x16 trellis-coded weights.
+// Shared CUDA SM80+ device primitives for 16x16 tail-biting trellis-coded weights (EXL3 mul1 & INT8-table CPTC).
 // Rate code kRateCode encodes 1..8 integer bits/weight, 9 = 2.5 bpw, 10 = 3.5 bpw.
-// Tile bit packing and mul1 FP16 codebook follow the EXL3 specification (ExLlamaV3, MIT).
 
 #pragma once
 
@@ -13,25 +12,20 @@
 
 #include <cstdint>
 
-#include "contrib_ops/cuda/quantization/exl3/exl3_kernels.h"
 #include "contrib_ops/cuda/quantization/gguf_quant_cuda.cuh"
+#include "contrib_ops/cuda/quantization/trellis/trellis_kernels.h"
 
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
-namespace exl3 {
+namespace trellis {
 
-inline constexpr uint32_t kMul1Multiplier = 0x83DCD12Du;
-inline constexpr uint16_t kMul1ScaleHalfBits = 0x1EEEu;    // 0.0067672729 (1 / 147.77)
-inline constexpr uint16_t kMul1BiasHalfBits = 0xC931u;     // -10.3828125
-inline constexpr uint16_t kMul1Scale4xHalfBits = 0x26EEu;  // exact 4 * 0x1EEE (no subnormals for all 65536 states)
-inline constexpr uint16_t kMul1Bias4xHalfBits = 0xD131u;   // exact 4 * 0xC931
 inline constexpr float kInvSqrt128 = 0.08838834764831845f;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#define ORT_EXL3_SM80_ONLY(stmt) __trap()
+#define ORT_TRELLIS_SM80_ONLY(stmt) __trap()
 #else
-#define ORT_EXL3_SM80_ONLY(stmt) stmt
+#define ORT_TRELLIS_SM80_ONLY(stmt) stmt
 #endif
 
 // ---- Type conversion & epilogue helpers --------------------------------------------------------
@@ -91,35 +85,42 @@ __device__ __forceinline__ void StoreElement(void* dst, ElementType dst_type, in
 // ---- SM80+ async copy & tensor-core MMA helpers ------------------------------------------------
 
 __device__ __forceinline__ void CpAsync16(uint32_t smem_addr, const void* gmem_ptr) {
-  ORT_EXL3_SM80_ONLY(asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_addr), "l"(gmem_ptr)));
+  ORT_TRELLIS_SM80_ONLY(asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_addr), "l"(gmem_ptr)));
 }
 
 __device__ __forceinline__ void CpAsync16PrefetchL2(uint32_t smem_addr, const void* gmem_ptr) {
-  ORT_EXL3_SM80_ONLY(
+  ORT_TRELLIS_SM80_ONLY(
       asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;" ::"r"(smem_addr), "l"(gmem_ptr)));
 }
 
 __device__ __forceinline__ void CpAsyncCommit() {
-  ORT_EXL3_SM80_ONLY(asm volatile("cp.async.commit_group;"));
+  ORT_TRELLIS_SM80_ONLY(asm volatile("cp.async.commit_group;"));
 }
 
 template <int kPendingGroups>
 __device__ __forceinline__ void CpAsyncWait() {
-  ORT_EXL3_SM80_ONLY(asm volatile("cp.async.wait_group %0;" ::"n"(kPendingGroups)));
+  ORT_TRELLIS_SM80_ONLY(asm volatile("cp.async.wait_group %0;" ::"n"(kPendingGroups)));
 }
 
 __device__ __forceinline__ void MmaM16N8K16F32(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-  ORT_EXL3_SM80_ONLY(asm volatile(
+  ORT_TRELLIS_SM80_ONLY(asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" : "+f"(d[0]),
       "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)));
 }
 
 __device__ __forceinline__ void MmaM16N8K16F16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-  ORT_EXL3_SM80_ONLY(asm volatile(
+  ORT_TRELLIS_SM80_ONLY(asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
       "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};" : "+r"(d[0]),
       "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)));
+}
+
+__device__ __forceinline__ void MmaM16N8K32S8(int32_t (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  ORT_TRELLIS_SM80_ONLY(asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" : "+r"(d[0]),
+      "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)));
 }
 
 __device__ __forceinline__ void LaunchDependentGrids() {
@@ -164,11 +165,12 @@ __device__ __forceinline__ int BFragmentHalfIndex(int k_in_tile) {
   return 4 * ((k_in_tile & 7) >> 1) + 2 * (k_in_tile >> 3) + (k_in_tile & 1);
 }
 
-// ---- EXL3 mul1 codebook & compact per-lane bit-window extraction -------------------------------
+// ---- Compact per-lane 16-bit state window extraction for 16x16 tail-biting tiles ---------------
 
 template <int kRateCode>
 struct RateTraits {
-  static_assert((kRateCode >= 1 && kRateCode <= 10), "EXL3 rate code must be 1..8 (integer) or 9/10 (2.5/3.5 bpw)");
+  static_assert((kRateCode >= 1 && kRateCode <= 10),
+                "Trellis rate code must be 1..8 (integer) or 9/10 (2.5/3.5 bpw)");
   static constexpr bool kIsHalfRate = (kRateCode >= 9);
   static constexpr int kBaseBits = kIsHalfRate ? (kRateCode - 7) : kRateCode;
   static constexpr int kTotalBits = 256 * kBaseBits + (kIsHalfRate ? 128 : 0);
@@ -202,55 +204,8 @@ __device__ __forceinline__ int WrapWordIndex(int idx) {
   return idx >= kWords ? (idx - kWords) : idx;
 }
 
-// Decodes two 16-bit trellis states into a packed half2 of 4x-scaled native EXL3 mul1 FP16 values
-// (exact exponent +2 shift over 1x for all 65,536 states; epilogues fold 0.25f to preserve exact
-// FP16-accumulate activation scaling and bit-for-bit parity across existing EXL3 models).
-__device__ __forceinline__ uint32_t DecodeMul1Pair(uint32_t state_lo, uint32_t state_hi) {
-  const uint32_t prod_lo = state_lo * kMul1Multiplier;
-  const uint32_t prod_hi = state_hi * kMul1Multiplier;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
-  const uint32_t sum_lo = __dp4a(prod_lo, 0x01010101u, 0x6400u);
-  const uint32_t sum_hi = __dp4a(prod_hi, 0x01010101u, 0x6400u);
-#else
-  const uint32_t sum_lo =
-      0x6400u + (prod_lo & 255u) + ((prod_lo >> 8) & 255u) + ((prod_lo >> 16) & 255u) + (prod_lo >> 24);
-  const uint32_t sum_hi =
-      0x6400u + (prod_hi & 255u) + ((prod_hi >> 8) & 255u) + ((prod_hi >> 16) & 255u) + (prod_hi >> 24);
-#endif
-  const uint32_t packed = __byte_perm(sum_lo, sum_hi, 0x5410u);
-  const __half2 val = __hfma2(*reinterpret_cast<const __half2*>(&packed),
-                              __half2half2(__ushort_as_half(kMul1Scale4xHalfBits)),
-                              __half2half2(__ushort_as_half(kMul1Bias4xHalfBits)));
-  return *reinterpret_cast<const uint32_t*>(&val);
-}
-
-// Scalar decode of one ring position p (0..255) from a raw EXL3 tile (used by GatherPacked).
-__device__ __forceinline__ float DecodeMul1Scalar(const uint8_t* tile, int rate_code, int ring_pos) {
-  const bool is_half = rate_code >= 9;
-  const int base = is_half ? (rate_code - 7) : rate_code;
-  const int total_bits = 256 * base + (is_half ? 128 : 0);
-  const int tile_words = total_bits >> 5;
-  const int end_bit = (ring_pos + 1) * base + (is_half ? ((ring_pos + 1) >> 1) : 0);
-  const int start_bit = (end_bit - 16 + total_bits) % total_bits;
-  const int word_idx = start_bit >> 5;
-  const int bit_off = start_bit & 31;
-  const uint32_t w0 = gguf_cuda::ReadU32Dev(tile + 4 * word_idx);
-  const uint32_t w1 = gguf_cuda::ReadU32Dev(tile + 4 * ((word_idx + 1) % tile_words));
-  const uint64_t pair = (static_cast<uint64_t>(w0) << 32) | static_cast<uint64_t>(w1);
-  const uint32_t state = static_cast<uint32_t>(pair >> (48 - bit_off)) & 0xFFFFu;
-  const uint32_t prod = state * kMul1Multiplier;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
-  const uint32_t sum = __dp4a(prod, 0x01010101u, 0x6400u);
-#else
-  const uint32_t sum = 0x6400u + (prod & 255u) + ((prod >> 8) & 255u) + ((prod >> 16) & 255u) + (prod >> 24);
-#endif
-  return __half2float(__hfma(__ushort_as_half(static_cast<unsigned short>(sum)),
-                             __ushort_as_half(kMul1ScaleHalfBits),
-                             __ushort_as_half(kMul1BiasHalfBits)));
-}
-
 // Compact packed per-lane extraction metadata (1-2 registers) for decoding the 8 ring positions
-// 8*lane..8*lane+7 of a 16x16 EXL3 tile directly into an m16n8k16 A fragment.
+// 8*lane..8*lane+7 of a 16x16 tail-biting tile directly into a tensor-core A fragment.
 template <int kRateCode>
 struct LaneBitMeta {
   using Traits = RateTraits<kRateCode>;
@@ -364,15 +319,12 @@ __device__ __forceinline__ void LoadLaneWordsUnaligned(const uint8_t* tile_bytes
       meta, [tile_bytes](uint32_t idx) { return gguf_cuda::ReadU32Dev(tile_bytes + 4u * idx); }, words);
 }
 
-// Decodes pre-loaded tile words into an m16n8k16 A fragment holding 1x native EXL3 mul1 FP16 values:
-//   frag_a[0] = (p0, p1) -> row g,     cols 2q, 2q+1
-//   frag_a[1] = (p4, p5) -> row g + 8, cols 2q, 2q+1
-//   frag_a[2] = (p2, p3) -> row g,     cols 2q+8, 2q+9
-//   frag_a[3] = (p6, p7) -> row g + 8, cols 2q+8, 2q+9
+// Extracts the 8 16-bit trellis states for this lane (ring positions 8*lane..8*lane+7) from pre-loaded tile words.
 template <int kRateCode>
-__device__ __forceinline__ void DecodeMul1FromWords(const uint32_t (&words)[LaneBitMeta<kRateCode>::kLoadWords],
-                                                    const LaneBitMeta<kRateCode>& meta, uint32_t (&frag_a)[4]) {
-  uint32_t s0, s1, s2, s3, s4, s5, s6, s7;
+__device__ __forceinline__ void ExtractTileStates(const uint32_t (&words)[LaneBitMeta<kRateCode>::kLoadWords],
+                                                  const LaneBitMeta<kRateCode>& meta,
+                                                  uint32_t& s0, uint32_t& s1, uint32_t& s2, uint32_t& s3,
+                                                  uint32_t& s4, uint32_t& s5, uint32_t& s6, uint32_t& s7) {
   if constexpr (kRateCode >= 9) {
     constexpr int kBase = LaneBitMeta<kRateCode>::kBaseBits;
     const uint32_t s7_sh = (meta.p0 >> 10) & 31u;
@@ -470,22 +422,9 @@ __device__ __forceinline__ void DecodeMul1FromWords(const uint32_t (&words)[Lane
     s1 = ExtractU16Const<16>(u1);
     s0 = __funnelshift_r(u1, u0, 24u) & 0xFFFFu;
   }
-
-  frag_a[0] = DecodeMul1Pair(s0, s1);
-  frag_a[1] = DecodeMul1Pair(s4, s5);
-  frag_a[2] = DecodeMul1Pair(s2, s3);
-  frag_a[3] = DecodeMul1Pair(s6, s7);
 }
 
-template <int kRateCode>
-__device__ __forceinline__ void DecodeMul1Aligned(const uint32_t* tile_words, const LaneBitMeta<kRateCode>& meta,
-                                                  uint32_t (&frag_a)[4]) {
-  uint32_t words[LaneBitMeta<kRateCode>::kLoadWords];
-  LoadLaneWordsAligned<kRateCode>(tile_words, meta, words);
-  DecodeMul1FromWords<kRateCode>(words, meta, frag_a);
-}
-
-}  // namespace exl3
+}  // namespace trellis
 }  // namespace cuda
 }  // namespace contrib
 }  // namespace onnxruntime

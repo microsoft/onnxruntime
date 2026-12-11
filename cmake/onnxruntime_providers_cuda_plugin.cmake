@@ -32,11 +32,13 @@ endif()
 if(MSVC AND onnxruntime_target_platform STREQUAL "x64")
   set_source_files_properties(
     "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cpu_avx2.cc"
-    "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_exl3_cpu_avx2.cc"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_trellis_cpu_avx2.cc"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_avx2.cc"
     PROPERTIES COMPILE_FLAGS "/arch:AVX2"
   )
   set_source_files_properties(
     "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cpu_avx512.cc"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_avx512.cc"
     PROPERTIES COMPILE_FLAGS "/arch:AVX512"
   )
 endif()
@@ -131,10 +133,10 @@ include(onnxruntime_cuda_source_filters.cmake)
 include(onnxruntime_cuda_cccl.cmake)
 onnxruntime_filter_cuda_cu_sources(CUDA_PLUGIN_EP_CU_SRCS)
 if (NOT onnxruntime_USE_TRELLIS)
-  list(FILTER CUDA_PLUGIN_EP_CC_SRCS EXCLUDE REGEX ".*/contrib_ops/cuda/moe/moe_packed_exl3_cpu.*\\.cc$")
-  list(FILTER CUDA_PLUGIN_EP_CU_SRCS EXCLUDE REGEX ".*/contrib_ops/cuda/quantization/exl3/.*")
+  list(FILTER CUDA_PLUGIN_EP_CC_SRCS EXCLUDE REGEX ".*/contrib_ops/cuda/moe/moe_packed_(trellis|cptc)_cpu.*\\.cc$")
+  list(FILTER CUDA_PLUGIN_EP_CU_SRCS EXCLUDE REGEX ".*/contrib_ops/cuda/quantization/trellis/.*")
   list(FILTER CUDA_PLUGIN_EP_CU_SRCS EXCLUDE REGEX ".*/contrib_ops/cuda/quantization/matmul_packed_trellis\\.cu$")
-  list(FILTER CUDA_PLUGIN_EP_CU_SRCS EXCLUDE REGEX ".*/contrib_ops/cuda/moe/moe_packed_exl3\\.cu$")
+  list(FILTER CUDA_PLUGIN_EP_CU_SRCS EXCLUDE REGEX ".*/contrib_ops/cuda/moe/moe_packed_(exl3|cptc)\\.cu$")
 endif()
 onnxruntime_extract_sm_specific_cuda_sources(CUDA_PLUGIN_EP_CU_SRCS
   SM90_SOURCES _cuda_plugin_sm90_tma_srcs

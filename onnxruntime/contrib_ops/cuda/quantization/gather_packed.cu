@@ -9,7 +9,7 @@
 
 #include "contrib_ops/cuda/quantization/gguf_quant_cuda.cuh"
 #ifdef USE_TRELLIS
-#include "contrib_ops/cuda/quantization/exl3/exl3_codebook.cuh"
+#include "contrib_ops/cuda/quantization/trellis/exl3_codebook.cuh"
 #endif
 #include "core/framework/allocator.h"
 #include "core/providers/cuda/cuda_common.h"
@@ -59,13 +59,13 @@ __global__ __launch_bounds__(256) void GatherPackedExl3Kernel(
         const int c = col & 15;
         const int p = 8 * (4 * (in_row & 7) + ((c & 7) >> 1)) + 4 * (in_row >> 3) + 2 * (c >> 3) + (c & 1);
         const int64_t tile_idx = static_cast<int64_t>(tile_i) * nt + tile_row;
-        v[m] = exl3::DecodeMul1Scalar(codes + tile_idx * nw * sizeof(uint32_t), rate_code, p);
+        v[m] = trellis::DecodeMul1Scalar(codes + tile_idx * nw * sizeof(uint32_t), rate_code, p);
       }
-      exl3::Hadamard128Warp(v, lane);
+      trellis::Hadamard128Warp(v, lane);
 #pragma unroll
       for (int m = 0; m < 4; ++m) {
         const int col = k0 + lane + 32 * m;
-        float val = v[m] * exl3::kInvSqrt128;
+        float val = v[m] * trellis::kInvSqrt128;
         if (pre != nullptr) val *= __ldg(pre + col);
         val *= post_val;
         dst_row[col] = gguf_cuda::FloatToCudaType<CudaT>(val);
@@ -77,7 +77,7 @@ __global__ __launch_bounds__(256) void GatherPackedExl3Kernel(
       const int c = col & 15;
       const int p = 8 * (4 * (in_row & 7) + ((c & 7) >> 1)) + 4 * (in_row >> 3) + 2 * (c >> 3) + (c & 1);
       const int64_t tile_idx = static_cast<int64_t>(tile_i) * nt + tile_row;
-      float val = exl3::DecodeMul1Scalar(codes + tile_idx * nw * sizeof(uint32_t), rate_code, p);
+      float val = trellis::DecodeMul1Scalar(codes + tile_idx * nw * sizeof(uint32_t), rate_code, p);
       if (pre != nullptr) val *= __ldg(pre + col);
       val *= post_val;
       dst_row[col] = gguf_cuda::FloatToCudaType<CudaT>(val);

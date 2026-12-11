@@ -80,6 +80,18 @@ enum GgmlType : int {
   kPackedTypeExl3Mul1_8 = 118,
   kPackedTypeExl3Mul1_2_5 = 122,
   kPackedTypeExl3Mul1_3_5 = 123,
+  // Custom packed-format IDs for INT8-table CPTC (arXiv:2611.22019, Q=6 mirrored 64-byte INT8 table, scale 32)
+  // with 16x16 tail-biting tiles (1..8 integer bpw and 2.5/3.5 alternating half-bit bpw).
+  kPackedTypeCptcInt8_1 = 131,
+  kPackedTypeCptcInt8_2 = 132,
+  kPackedTypeCptcInt8_3 = 133,
+  kPackedTypeCptcInt8_4 = 134,
+  kPackedTypeCptcInt8_5 = 135,
+  kPackedTypeCptcInt8_6 = 136,
+  kPackedTypeCptcInt8_7 = 137,
+  kPackedTypeCptcInt8_8 = 138,
+  kPackedTypeCptcInt8_2_5 = 139,
+  kPackedTypeCptcInt8_3_5 = 140,
   // PrismML dense base-3 ternary format (128 trits + FP16 scale in 28 bytes = 1.75 bits/weight).
   kGgmlTypePTQ1_0 = 143,
 };
@@ -89,19 +101,35 @@ inline bool IsExl3Type(int64_t packed_type) {
          packed_type == kPackedTypeExl3Mul1_2_5 || packed_type == kPackedTypeExl3Mul1_3_5;
 }
 
+inline bool IsCptcType(int64_t packed_type) {
+  return packed_type >= kPackedTypeCptcInt8_1 && packed_type <= kPackedTypeCptcInt8_3_5;
+}
+
 // EXL3 types that MoEPacked experts support (the 7 and 8 bits/weight types are GatherPacked/MatMulPacked only).
 inline bool IsExl3MoEType(int64_t packed_type) {
   return IsExl3Type(packed_type) && packed_type != kPackedTypeExl3Mul1_7 && packed_type != kPackedTypeExl3Mul1_8;
 }
 
-inline bool IsTrellisType(int64_t packed_type) {
-  return IsExl3Type(packed_type);
+// CPTC types that MoEPacked experts support (1..6, 2.5, 3.5 bpw; 7 and 8 bpw are MatMulPacked only).
+inline bool IsCptcMoEType(int64_t packed_type) {
+  return IsCptcType(packed_type) && packed_type != kPackedTypeCptcInt8_7 && packed_type != kPackedTypeCptcInt8_8;
 }
 
-// Kernel bit-width code: 1..8 bits/weight, or 9 and 10 for the fractional 2.5 and 3.5 bits/weight EXL3 types.
+inline bool IsTrellisType(int64_t packed_type) {
+  return IsExl3Type(packed_type) || IsCptcType(packed_type);
+}
+
+inline bool IsTrellisMoEType(int64_t packed_type) {
+  return IsExl3MoEType(packed_type) || IsCptcMoEType(packed_type);
+}
+
+// Kernel bit-width code: 1..8 bits/weight, or 9 and 10 for the fractional 2.5 and 3.5 bits/weight trellis types.
 inline int TrellisBits(int64_t packed_type) {
-  if (packed_type == kPackedTypeExl3Mul1_2_5) return 9;
-  if (packed_type == kPackedTypeExl3Mul1_3_5) return 10;
+  if (packed_type == kPackedTypeExl3Mul1_2_5 || packed_type == kPackedTypeCptcInt8_2_5) return 9;
+  if (packed_type == kPackedTypeExl3Mul1_3_5 || packed_type == kPackedTypeCptcInt8_3_5) return 10;
+  if (IsCptcType(packed_type)) {
+    return static_cast<int>(packed_type - kPackedTypeCptcInt8_1 + 1);
+  }
   return static_cast<int>(packed_type - kPackedTypeExl3Mul1_1 + 1);
 }
 
@@ -262,6 +290,16 @@ inline bool GgmlTypeBlockInfo(int ggml_type, int64_t& block_elems, int64_t& bloc
     case kPackedTypeExl3Mul1_8:
     case kPackedTypeExl3Mul1_2_5:
     case kPackedTypeExl3Mul1_3_5:
+    case kPackedTypeCptcInt8_1:
+    case kPackedTypeCptcInt8_2:
+    case kPackedTypeCptcInt8_3:
+    case kPackedTypeCptcInt8_4:
+    case kPackedTypeCptcInt8_5:
+    case kPackedTypeCptcInt8_6:
+    case kPackedTypeCptcInt8_7:
+    case kPackedTypeCptcInt8_8:
+    case kPackedTypeCptcInt8_2_5:
+    case kPackedTypeCptcInt8_3_5:
       block_elems = 16;
       block_bytes = TrellisBits(ggml_type) >= 9 ? 2 * (TrellisBits(ggml_type) - 7) + 1
                                                 : 2 * static_cast<int64_t>(TrellisBits(ggml_type));

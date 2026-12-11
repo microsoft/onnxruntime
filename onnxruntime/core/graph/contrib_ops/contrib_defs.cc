@@ -1220,6 +1220,10 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               AttributeProto::INTS)
         .Attr("output_map", "Output tensor index (0..num_outputs-1) written by each of the G projections.",
               AttributeProto::INTS)
+        .Attr("activation_types",
+              "Optional G-entry list of epilogue activation codes (0=none, 1=relu2, 2=silu), applied after rounding "
+              "each projection to T; defaults to all 0.",
+              AttributeProto::INTS, OPTIONAL_VALUE)
         .Input(0, "A", "Shared activation tensor of shape [..., K].", "T")
         .Input(1, "weights",
                "Concatenated per-projection tuples (B_i, [pre_i], [post_i]) matching input_mask.",

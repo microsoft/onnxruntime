@@ -6,6 +6,8 @@
 import functools
 import itertools
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -1521,6 +1523,872 @@ class TestExl3MoEPacked(unittest.TestCase):
                 scalar_chunks = [32] * (chunks[0] // 32) + chunks[1:]
                 out_scalar_bias = run_seq(kv_proto, kv_np_dtype, 256, scalar_chunks)
                 np.testing.assert_allclose(out_async, out_scalar_bias, rtol=1e-2, atol=5e-3)
+
+
+CPTC_A0 = 0x9282
+CPTC_A1 = 0xA981
+CPTC_TABLE_DOWN = np.array(
+    [
+        -124,
+        -110,
+        -100,
+        -94,
+        -89,
+        -85,
+        -81,
+        -78,
+        -75,
+        -73,
+        -70,
+        -68,
+        -66,
+        -64,
+        -62,
+        -60,
+        -58,
+        -57,
+        -55,
+        -53,
+        -52,
+        -50,
+        -49,
+        -47,
+        -46,
+        -45,
+        -43,
+        -42,
+        -41,
+        -39,
+        -38,
+        -37,
+        -36,
+        -35,
+        -33,
+        -32,
+        -31,
+        -30,
+        -29,
+        -28,
+        -26,
+        -25,
+        -24,
+        -23,
+        -22,
+        -21,
+        -20,
+        -19,
+        -17,
+        -16,
+        -15,
+        -14,
+        -13,
+        -12,
+        -11,
+        -10,
+        -8,
+        -7,
+        -6,
+        -5,
+        -4,
+        -2,
+        -1,
+        0,
+    ],
+    dtype=np.int8,
+)
+CPTC_TABLE_FULL = np.concatenate([CPTC_TABLE_DOWN, -CPTC_TABLE_DOWN[:-1][::-1]])
+
+
+def _cptc_type(rate: float) -> int:
+    if rate == 2.5:
+        return 139
+    if rate == 3.5:
+        return 140
+    return 130 + int(rate)
+
+
+def _decode_cptc_reference(codes: np.ndarray, rate: float, k: int, n: int) -> np.ndarray:
+    """Bit-by-bit ring reference for INT8-table CPTC (a0=0x9282, a1=0xA981, Q=6 mirrored table, scale=32)."""
+    words = np.ascontiguousarray(codes).ravel().view(np.uint32).reshape(-1, int(8 * rate))
+    ring = np.unpackbits(words.astype(">u4").view(np.uint8).reshape(len(words), -1), axis=1)
+    steps = np.full(256, int(rate), dtype=np.int64)
+    if rate % 1:
+        steps[1::2] += 1
+    ends = np.cumsum(steps)
+    positions = (ends[:, None] - 16 + np.arange(16)) % int(256 * rate)
+    state = (ring[:, positions].astype(np.uint64) * (1 << np.arange(15, -1, -1)).astype(np.uint64)).sum(axis=-1)
+    idx = (((state * np.uint64(CPTC_A0)) & np.uint64(0xFFFF)) >> np.uint64(10)) + (
+        ((state * np.uint64(CPTC_A1)) & np.uint64(0xFFFF)) >> np.uint64(10)
+    )
+    values = CPTC_TABLE_FULL[idx].astype(np.float32) * np.float32(1.0 / 32.0)
+    p = np.arange(256)
+    lane, j = p // 8, p % 8
+    col = (lane % 4) * 2 + (j & 1) + 8 * ((j >> 1) & 1)
+    row = lane // 4 + 8 * ((j >> 2) & 1)
+    tiles = np.empty_like(values)
+    tiles[:, col * 16 + row] = values
+    return tiles.reshape(k // 16, n // 16, 16, 16).transpose(0, 2, 1, 3).reshape(k, n)
+
+
+def _decode_cptc_reference_chunked(codes: np.ndarray, rate: float, k: int, n: int, k_chunk: int = 256) -> np.ndarray:
+    """Decode large (k, n) CPTC weights in contiguous k-tile chunks to keep reference memory bounded."""
+    tile_bytes = int(256 * rate / 8)
+    packed_k = np.ascontiguousarray(codes).ravel().reshape(k // 16, (n // 16) * tile_bytes)
+    out = np.empty((k, n), dtype=np.float32)
+    for k0 in range(0, k, k_chunk):
+        kc = min(k_chunk, k - k0)
+        sub = packed_k[k0 // 16 : (k0 + kc) // 16]
+        out[k0 : k0 + kc] = _decode_cptc_reference(sub, rate, kc, n)
+    return out
+
+
+@functools.cache
+def _cuda_sm_count() -> int:
+    """Query multiprocessor count of CUDA device 0 (fallback 48 if cudart is unavailable)."""
+    import ctypes  # noqa: PLC0415
+    import glob  # noqa: PLC0415
+
+    candidates = ["cudart64_13.dll", "cudart64_12.dll", "libcudart.so"]
+    cuda_path = os.environ.get("CUDA_PATH")
+    if cuda_path:
+        candidates = sorted(glob.glob(os.path.join(cuda_path, "bin", "cudart64_*.dll")), reverse=True) + candidates
+    for lib_name in candidates:
+        try:
+            lib = ctypes.CDLL(lib_name)
+            val = ctypes.c_int(0)
+            if lib.cudaDeviceGetAttribute(ctypes.byref(val), ctypes.c_int(16), ctypes.c_int(0)) == 0 and val.value > 0:
+                return int(val.value)
+        except OSError:
+            continue
+    return 48
+
+
+def _make_cptc_moe_bank(rng, num_experts: int, rate: float, k: int, n: int):
+    row_bytes = _exl3_moe_slab_row_bytes(rate, k, n)
+    trellis_bytes = n * int(k * rate / 8)
+    slabs = np.zeros((num_experts, n * row_bytes), dtype=np.uint8)
+    dense = np.empty((num_experts, n, k), dtype=np.float32)
+    for e in range(num_experts):
+        codes = rng.integers(0, 256, size=trellis_bytes, dtype=np.uint8)
+        suh = rng.choice([-1.0, 1.0], k).astype(np.float16)
+        svh = rng.uniform(0.02, 0.05, n).astype(np.float16)
+        slabs[e, :trellis_bytes] = codes
+        slabs[e, trellis_bytes : trellis_bytes + 2 * k] = suh.view(np.uint8)
+        slabs[e, trellis_bytes + 2 * k : trellis_bytes + 2 * k + 2 * n] = svh.view(np.uint8)
+        w = _decode_cptc_reference(codes, rate, k, n)
+        eye = np.eye(k, dtype=np.float32)
+        dense[e] = (_fwht_blocks(_fwht_blocks(eye * suh.astype(np.float32), 128) @ w, 128) * svh.astype(np.float32)).T
+    return slabs.reshape(num_experts, n, row_bytes), dense
+
+
+def _cptc_moe_model(
+    num_experts, hidden, inter, top_k, dtype, types, row_bytes, initializers=None, activation_type="swiglu"
+):
+    attrs = {
+        "k": top_k,
+        "normalize_routing_weights": 1,
+        "activation_type": activation_type,
+        "gate_type": types[0],
+        "up_type": types[0],
+        "down_type": types[1],
+    }
+    if activation_type == "situ":
+        attrs["situ_beta"] = 4.0
+        attrs["situ_linear_beta"] = 25.0
+    nodes = [
+        helper.make_node("Cast", ["X_f32"], ["X"], to=dtype),
+        helper.make_node("Cast", ["R_f32"], ["R"], to=dtype),
+        helper.make_node("MoEPacked", ["X", "R", "G", "U", "D"], ["Y"], domain="com.microsoft", **attrs),
+        helper.make_node("Cast", ["Y"], ["Y_f32"], to=TensorProto.FLOAT),
+    ]
+    inputs = [
+        helper.make_tensor_value_info("X_f32", TensorProto.FLOAT, ["M", hidden]),
+        helper.make_tensor_value_info("R_f32", TensorProto.FLOAT, ["M", num_experts]),
+    ]
+    if initializers is None:
+        inputs += [
+            helper.make_tensor_value_info("G", TensorProto.UINT8, [num_experts, inter, row_bytes[0]]),
+            helper.make_tensor_value_info("U", TensorProto.UINT8, [num_experts, inter, row_bytes[0]]),
+            helper.make_tensor_value_info("D", TensorProto.UINT8, [num_experts, hidden, row_bytes[1]]),
+        ]
+    graph = helper.make_graph(
+        nodes, "cptc_moe_test", inputs, [helper.make_tensor_value_info("Y_f32", TensorProto.FLOAT, ["M", hidden])]
+    )
+    if initializers is not None:
+        from onnx import numpy_helper  # noqa: PLC0415
+
+        graph.initializer.extend(numpy_helper.from_array(a, name=nm) for nm, a in zip("GUD", initializers, strict=True))
+    return helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+    )
+
+
+def _cptc_moe_reference(x, logits, gate, up, down, top_k, dtype, activation_type="swiglu"):
+    x = _round_activation(x, dtype)
+    logits = _round_activation(logits, dtype)
+    probs = np.exp(logits - logits.max(axis=1, keepdims=True))
+    probs /= probs.sum(axis=1, keepdims=True)
+    experts = np.argsort(-logits, axis=1, kind="stable")[:, :top_k]
+    scales = np.take_along_axis(probs, experts, axis=1)
+    scales /= scales.sum(axis=1, keepdims=True)
+    out = np.zeros_like(x)
+    for r in range(x.shape[0]):
+        for rank, e in enumerate(experts[r]):
+            g = _round_activation(x[r] @ gate[e].T, dtype)
+            u = _round_activation(x[r] @ up[e].T, dtype)
+            if activation_type == "situ":
+                sig = 1.0 / (1.0 + np.exp(-g))
+                g_act = (4.0 * np.tanh(g / 4.0)) * sig
+                u_act = 25.0 * np.tanh(u / 25.0)
+                act = _round_activation(g_act * u_act, dtype)
+            else:
+                act = _round_activation(u * (g / (1.0 + np.exp(-g))), dtype)
+            out[r] += scales[r, rank] * _round_activation(act @ down[e].T, dtype)
+    return _round_activation(out, dtype)
+
+
+class TestCptcPackedOps(unittest.TestCase):
+    num_experts, hidden, inter, top_k = 8, 256, 384, 2
+    rates = ((4, 4), (2.5, 3.5))
+
+    def setUp(self):
+        if not os.environ.get("ORT_CUDA_PLUGIN_PATH") and "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("CUDAExecutionProvider is required")
+        _ensure_cuda_plugin()
+
+    def _banks(self, rng, rates):
+        gate, gate_w = _make_cptc_moe_bank(rng, self.num_experts, rates[0], self.hidden, self.inter)
+        up, up_w = _make_cptc_moe_bank(rng, self.num_experts, rates[0], self.hidden, self.inter)
+        down, down_w = _make_cptc_moe_bank(rng, self.num_experts, rates[1], self.inter, self.hidden)
+        return (gate, up, down), (gate_w, up_w, down_w)
+
+    def test_cptc_gather_rejected(self):
+        for pt in (131, 134, 139, 140):
+            model = _build_trellis_gather_model(32, 128, 4, [], include_sides=False, packed_type=pt)
+            with self.subTest(pt=pt), self.assertRaisesRegex(Exception, "unsupported packed_type"):
+                _create_session(model, "CPUExecutionProvider")
+            with self.subTest(pt=pt, ep="CUDA"), self.assertRaisesRegex(Exception, "unsupported packed_type"):
+                _create_session(model, "CUDAExecutionProvider")
+
+    def test_cptc_matmul_decode_prefill_bf16_and_f16(self):
+        rng = np.random.default_rng(5150)
+        k, n = 384, 256
+        for rate in (1, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8):
+            codes = rng.integers(0, 256, size=(n, int(k * rate / 8)), dtype=np.uint8)
+            w = _decode_cptc_reference(codes, rate, k, n)
+            pre = rng.choice([-1.0, 1.0], k).astype(np.float32)
+            post = rng.uniform(0.01, 0.05, n).astype(np.float32)
+            for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                model = _build_trellis_matmul_model(
+                    k,
+                    n,
+                    rate,
+                    [1, 128, 1, 1, 128, 1, 0],
+                    in_dtype=dtype,
+                    out_dtype=TensorProto.FLOAT,
+                    packed_type=_cptc_type(rate),
+                )
+                model.graph.input[0].type.tensor_type.elem_type = TensorProto.FLOAT
+                model.graph.node[0].input[0] = "A_typed"
+                model.graph.node.insert(0, helper.make_node("Cast", ["A"], ["A_typed"], to=dtype))
+                sess = _create_session(model, "CUDAExecutionProvider")
+                for rows in (1, 3, 8, 17, 32, 33, 48, 64, 160):
+                    with self.subTest(rate=rate, dtype=dtype, rows=rows):
+                        a = rng.normal(0, 0.2, (rows, k)).astype(np.float32)
+                        typed = (
+                            a.astype(np.float16).astype(np.float32)
+                            if dtype == TensorProto.FLOAT16
+                            else _bf16_u16_to_f32(_f32_to_bf16_u16(a))
+                        )
+                        ref = _fwht_blocks(_fwht_blocks(typed * pre, 128) @ w, 128) * post
+                        got = sess.run(None, {"A": a, "B": codes, "PRE": pre, "POST": post})[0]
+                        # Default decode (CptcImmaGemv) and prefill (CptcGemm) both use per-128-block INT8
+                        # activation quantization + m16n8k32 IMMA.
+                        rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                        self.assertLess(rel_rms, 1.5e-2)
+
+    def test_cptc_matmul_imma_on_and_off_backends_match_reference(self):
+        # Run CPTC decode with ORT_CPTC_GEMV_IMMA=1 and =0 in separate processes, assert the dispatched backend
+        # directly via CPTC_GEMV_DISPATCH, and validate both against the same reference with appropriate tolerances.
+        mode = os.environ.get("_ORT_TEST_CPTC_IMMA_CHILD_MODE")
+        if mode is None:
+            for req_mode in ("1", "0"):
+                env = os.environ.copy()
+                env["_ORT_TEST_CPTC_IMMA_CHILD_MODE"] = req_mode
+                env["ORT_CPTC_GEMV_IMMA"] = req_mode
+                env["ORT_CPTC_GEMV_IMMA_LOG"] = "1"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        __file__,
+                        "TestCptcPackedOps.test_cptc_matmul_imma_on_and_off_backends_match_reference",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                expected_tag = f"CPTC_GEMV_DISPATCH imma={req_mode}"
+                unexpected_tag = f"CPTC_GEMV_DISPATCH imma={'0' if req_mode == '1' else '1'}"
+                self.assertIn(expected_tag, proc.stderr)
+                self.assertNotIn(unexpected_tag, proc.stderr)
+            return
+
+        rng = np.random.default_rng(5151)
+        k, n = 384, 256
+        for rate in (2, 3, 3.5, 4):
+            codes = rng.integers(0, 256, size=(n, int(k * rate / 8)), dtype=np.uint8)
+            w = _decode_cptc_reference(codes, rate, k, n)
+            pre = rng.choice([-1.0, 1.0], k).astype(np.float32)
+            post = rng.uniform(0.01, 0.05, n).astype(np.float32)
+            for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                model = _build_trellis_matmul_model(
+                    k,
+                    n,
+                    rate,
+                    [1, 128, 1, 1, 128, 1, 0],
+                    in_dtype=dtype,
+                    out_dtype=TensorProto.FLOAT,
+                    packed_type=_cptc_type(rate),
+                )
+                model.graph.input[0].type.tensor_type.elem_type = TensorProto.FLOAT
+                model.graph.node[0].input[0] = "A_typed"
+                model.graph.node.insert(0, helper.make_node("Cast", ["A"], ["A_typed"], to=dtype))
+                sess = _create_session(model, "CUDAExecutionProvider")
+                for rows in (1, 8, 32):
+                    with self.subTest(mode=mode, rate=rate, dtype=dtype, rows=rows):
+                        a = rng.normal(0, 0.2, (rows, k)).astype(np.float32)
+                        typed = (
+                            a.astype(np.float16).astype(np.float32)
+                            if dtype == TensorProto.FLOAT16
+                            else _bf16_u16_to_f32(_f32_to_bf16_u16(a))
+                        )
+                        ref = _fwht_blocks(_fwht_blocks(typed * pre, 128) @ w, 128) * post
+                        got = sess.run(None, {"A": a, "B": codes, "PRE": pre, "POST": post})[0]
+                        if mode == "0":
+                            rel_max = float(np.max(np.abs(got - ref))) / (float(np.max(np.abs(ref))) + 1e-6)
+                            self.assertLess(rel_max, 3e-3)
+                        else:
+                            rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                            self.assertLess(rel_rms, 1.5e-2)
+
+    def test_cptc_matmul_tiny_bf16_activations(self):
+        rng = np.random.default_rng(5155)
+        k, n, rate = 128, 16, 3
+        codes = rng.integers(0, 256, size=(n, k * rate // 8), dtype=np.uint8)
+        weights = _decode_cptc_reference(codes, rate, k, n)
+        model = _build_trellis_matmul_model(
+            k,
+            n,
+            rate,
+            [0, 128, 1, 0, 128, 1, 0],
+            out_dtype=TensorProto.FLOAT,
+            packed_type=_cptc_type(rate),
+        )
+        model.graph.input[0].type.tensor_type.elem_type = TensorProto.FLOAT
+        model.graph.node[0].input[0] = "A_typed"
+        model.graph.node.insert(0, helper.make_node("Cast", ["A"], ["A_typed"], to=TensorProto.BFLOAT16))
+        sess = _create_session(model, "CUDAExecutionProvider")
+        pre = np.ones(k, dtype=np.float32)
+        post = np.full(n, 1e37, dtype=np.float32)
+
+        for rows in (1, 3, 33):
+            with self.subTest(rows=rows):
+                a = np.zeros((rows, k), dtype=np.float32)
+                # All values are exact on the INT8 grid, but 127 / amax does not fit in float.
+                a[:, :3] = np.array([127, 31, -15], dtype=np.float32) * np.float32(2.0**-129)
+                ref = (a * post[0]) @ weights
+                got = sess.run(None, {"A": a, "B": codes, "PRE": pre, "POST": post})[0]
+                np.testing.assert_allclose(got, ref, rtol=2e-5, atol=1e-6)
+
+    def test_cptc_matmul_wide_prefill(self):
+        rng = np.random.default_rng(5151)
+        k, n, rows = 256, 4096, 1024
+        for rate in (2.5, 3.5, 4, 6, 8):
+            codes = rng.integers(0, 256, size=(n, int(k * rate / 8)), dtype=np.uint8)
+            w = _decode_cptc_reference(codes, rate, k, n)
+            pre = rng.choice([-1.0, 1.0], k).astype(np.float32)
+            post = rng.uniform(0.01, 0.05, n).astype(np.float32)
+            model = _build_trellis_matmul_model(
+                k,
+                n,
+                rate,
+                [1, 128, 1, 1, 128, 1, 0],
+                in_dtype=TensorProto.FLOAT16,
+                out_dtype=TensorProto.FLOAT,
+                packed_type=_cptc_type(rate),
+            )
+            model.graph.input[0].type.tensor_type.elem_type = TensorProto.FLOAT
+            model.graph.node[0].input[0] = "A_typed"
+            model.graph.node.insert(0, helper.make_node("Cast", ["A"], ["A_typed"], to=TensorProto.FLOAT16))
+            sess = _create_session(model, "CUDAExecutionProvider")
+            with self.subTest(rate=rate):
+                a = rng.normal(0, 0.2, (rows, k)).astype(np.float32)
+                typed = a.astype(np.float16).astype(np.float32)
+                ref = _fwht_blocks(_fwht_blocks(typed * pre, 128) @ w, 128) * post
+                got = sess.run(None, {"A": a, "B": codes, "PRE": pre, "POST": post})[0]
+                rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                self.assertLess(rel_rms, 1.5e-2)
+
+    def test_cptc_matmul_activations_and_softcap(self):
+        rng = np.random.default_rng(5152)
+        k, n, rate = 256, 128, 4
+        desc = [1, 128, 1, 1, 128, 1, 0]
+        codes = rng.integers(0, 256, size=(n, k * rate // 8), dtype=np.uint8)
+        w = _decode_cptc_reference(codes, rate, k, n)
+        pre = rng.choice([-1.0, 1.0], size=(k,)).astype(np.float32)
+        post = rng.uniform(0.05, 0.2, size=(n,)).astype(np.float32)
+
+        for act, softcap in (("none", 0.0), ("silu", 0.0), ("relu2", 0.0), ("none", 30.0)):
+            model = _build_trellis_matmul_model(
+                k,
+                n,
+                rate,
+                desc,
+                in_dtype=TensorProto.FLOAT16,
+                out_dtype=TensorProto.FLOAT,
+                activation_type=act,
+                softcap=softcap,
+                packed_type=_cptc_type(rate),
+            )
+            sess = _create_session(model, "CUDAExecutionProvider")
+            for rows in (4, 64):
+                with self.subTest(act=act, softcap=softcap, rows=rows):
+                    a_f16 = rng.normal(0.0, 0.3, size=(rows, k)).astype(np.float16)
+                    ref = _fwht_blocks(_fwht_blocks(a_f16.astype(np.float32) * pre, 128) @ w, 128) * post
+                    if act == "silu":
+                        ref = ref / (1.0 + np.exp(-ref))
+                    elif act == "relu2":
+                        ref = np.maximum(ref, 0.0) ** 2
+                    elif softcap > 0.0:
+                        ref = softcap * np.tanh(ref / softcap)
+                    got = sess.run(None, {"A": a_f16, "B": codes, "PRE": pre, "POST": post})[0]
+                    rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                    self.assertLess(rel_rms, 1.5e-2)
+
+    def test_cptc_matmul_group_fusion(self):
+        rng = np.random.default_rng(5153)
+        k = 256
+        specs = [("wq", 256, 4), ("wk", 128, 2.5), ("wv", 128, 3.5), ("wr", 128, 8)]
+        desc = [1, 128, 1, 1, 128, 1, 0]
+        inits = []
+        nodes = [helper.make_node("Cast", ["A_f32"], ["A"], to=TensorProto.BFLOAT16)]
+        for name, n, rate in specs:
+            codes = rng.integers(0, 256, size=(n, int(k * rate / 8)), dtype=np.uint8)
+            pre = rng.choice([-1.0, 1.0], size=(k,)).astype(np.float32)
+            post = rng.uniform(0.01, 0.05, size=(n,)).astype(np.float32)
+            inits.extend(
+                [
+                    onnx.numpy_helper.from_array(codes, name=f"{name}_b"),
+                    onnx.numpy_helper.from_array(pre, name=f"{name}_pre"),
+                    onnx.numpy_helper.from_array(post, name=f"{name}_post"),
+                ]
+            )
+            nodes.append(
+                helper.make_node(
+                    "MatMulPacked",
+                    ["A", f"{name}_b", "", f"{name}_pre", f"{name}_post"],
+                    [f"{name}_raw"],
+                    name=f"{name}_mm",
+                    domain="com.microsoft",
+                    K=k,
+                    N=n,
+                    packed_type=_cptc_type(rate),
+                    trellis_desc=desc,
+                )
+            )
+        nodes.append(helper.make_node("Concat", ["wk_raw", "wv_raw"], ["kv_cat"], name="kv_cat_node", axis=-1))
+        out_names = []
+        for raw_name in ("wq_raw", "kv_cat", "wr_raw"):
+            out_f32 = f"{raw_name}_f32"
+            out_names.append(out_f32)
+            nodes.append(helper.make_node("Cast", [raw_name], [out_f32], to=TensorProto.FLOAT))
+        graph = helper.make_graph(
+            nodes,
+            "cptc_group_fusion_test",
+            [helper.make_tensor_value_info("A_f32", TensorProto.FLOAT, [None, k])],
+            [helper.make_tensor_value_info(o, TensorProto.FLOAT, [None, None]) for o in out_names],
+            initializer=inits,
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            opt_path = os.path.join(tmpdir, "opt.onnx")
+            so_fused = ort.SessionOptions()
+            so_fused.optimized_model_filepath = opt_path
+            sess_fused = ort.InferenceSession(
+                model.SerializeToString(), sess_options=so_fused, providers=["CUDAExecutionProvider"]
+            )
+            opt_model = onnx.load(opt_path, load_external_data=False)
+            op_counts = [n.op_type for n in opt_model.graph.node]
+            self.assertEqual(op_counts.count("MatMulPackedGroup"), 1)
+            self.assertEqual(op_counts.count("Concat"), 0)
+
+            with mock.patch.dict(os.environ, {"ORT_MATMUL_PACKED_TRELLIS_GROUP_FUSION": "0"}):
+                sess_unfused = _create_session(model, "CUDAExecutionProvider")
+
+            for rows in (1, 8, 32, 64):
+                with self.subTest(rows=rows):
+                    a = rng.normal(0.0, 0.25, size=(rows, k)).astype(np.float32)
+                    for gf, gu in zip(
+                        sess_fused.run(None, {"A_f32": a}), sess_unfused.run(None, {"A_f32": a}), strict=True
+                    ):
+                        np.testing.assert_array_equal(gf, gu)
+
+    def test_cptc_matmul_large_k_split_and_stage_reuse(self):
+        """Exercise async cp.async stage reuse, wide-N single-split epilogue, and group-level split selection."""
+        rng = np.random.default_rng(5156)
+        sm_count = _cuda_sm_count()
+        # k = 2048 -> 16 chunks of 128 K-elements; even at splits=3, each split runs 5..6 chunks > kStages (<= 4).
+        k = 2048
+        desc = [1, 128, 1, 1, 128, 1, 0]
+        imma_off = os.environ.get("ORT_CPTC_GEMV_IMMA", "1") == "0"
+        rows_list = (1, 9, 17, 32)
+
+        # Widths straddling device-dependent split thresholds in SelectGemvSplitTiles:
+        #   - n_narrow:   num_cbs = sm_count       -> multi-split for M=1,9,17,32
+        #   - n_wide_gt8: num_cbs = 3*sm_count//2  -> single-split for M=9,17,32; multi-split for M=1
+        #   - n_wide_all: num_cbs = 2*sm_count     -> single-split for M=1,9,17,32
+        n_narrow = max(2, sm_count) * 128
+        n_wide_gt8 = max(3, (3 * sm_count) // 2) * 128
+        n_wide_all = max(4, 2 * sm_count) * 128
+
+        # Standalone cases covering both kStages=2 (rate=3) and kStages=3 (rate=2 at M=9..16)
+        for rate, n in ((3, n_narrow), (3, n_wide_gt8), (2, n_wide_all)):
+            codes = rng.integers(0, 256, size=(n, int(k * rate / 8)), dtype=np.uint8)
+            w = _decode_cptc_reference_chunked(codes, rate, k, n)
+            pre = rng.choice([-1.0, 1.0], k).astype(np.float32)
+            post = rng.uniform(0.01, 0.05, n).astype(np.float32)
+            model = _build_trellis_matmul_model(
+                k,
+                n,
+                rate,
+                desc,
+                in_dtype=TensorProto.FLOAT16,
+                out_dtype=TensorProto.FLOAT,
+                packed_type=_cptc_type(rate),
+            )
+            sess = _create_session(model, "CUDAExecutionProvider")
+            for rows in rows_list:
+                with self.subTest(mode="standalone", rate=rate, n=n, rows=rows):
+                    a_f16 = rng.normal(0.0, 0.2, size=(rows, k)).astype(np.float16)
+                    ref = _fwht_blocks(_fwht_blocks(a_f16.astype(np.float32) * pre, 128) @ w, 128) * post
+                    got = sess.run(None, {"A": a_f16, "B": codes, "PRE": pre, "POST": post})[0]
+                    if imma_off:
+                        rel_max = float(np.max(np.abs(got - ref))) / (float(np.max(np.abs(ref))) + 1e-6)
+                        self.assertLess(rel_max, 3e-3)
+                    else:
+                        rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                        self.assertLess(rel_rms, 1.5e-2)
+
+        # Same-rate 2-member group where each member (num_cbs=sm_count) selects multi-split individually,
+        # while their combined group width (total_cbs=2*sm_count) selects single-split for all M=1,9,17,32.
+        rate = 3
+        n_member = n_narrow
+        specs = [("m0", n_member), ("m1", n_member)]
+        inits = []
+        nodes = []
+        refs_w = []
+        out_names = []
+        for name, n_m in specs:
+            codes = rng.integers(0, 256, size=(n_m, int(k * rate / 8)), dtype=np.uint8)
+            pre = rng.choice([-1.0, 1.0], size=(k,)).astype(np.float32)
+            post = rng.uniform(0.01, 0.05, size=(n_m,)).astype(np.float32)
+            refs_w.append((_decode_cptc_reference_chunked(codes, rate, k, n_m), pre, post))
+            inits.extend(
+                [
+                    onnx.numpy_helper.from_array(codes, name=f"{name}_b"),
+                    onnx.numpy_helper.from_array(pre, name=f"{name}_pre"),
+                    onnx.numpy_helper.from_array(post, name=f"{name}_post"),
+                ]
+            )
+            nodes.append(
+                helper.make_node(
+                    "MatMulPacked",
+                    ["A", f"{name}_b", "", f"{name}_pre", f"{name}_post"],
+                    [f"{name}_out"],
+                    name=f"{name}_mm",
+                    domain="com.microsoft",
+                    K=k,
+                    N=n_m,
+                    packed_type=_cptc_type(rate),
+                    trellis_desc=desc,
+                )
+            )
+            nodes.append(helper.make_node("Cast", [f"{name}_out"], [f"{name}_f32"], to=TensorProto.FLOAT))
+            out_names.append(f"{name}_f32")
+
+        graph = helper.make_graph(
+            nodes,
+            "cptc_large_k_group_split_test",
+            [helper.make_tensor_value_info("A", TensorProto.FLOAT16, [None, k])],
+            [helper.make_tensor_value_info(o, TensorProto.FLOAT, [None, n_member]) for o in out_names],
+            initializer=inits,
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            opt_path = os.path.join(tmpdir, "opt.onnx")
+            so_fused = ort.SessionOptions()
+            so_fused.optimized_model_filepath = opt_path
+            sess_fused = ort.InferenceSession(
+                model.SerializeToString(), sess_options=so_fused, providers=["CUDAExecutionProvider"]
+            )
+            opt_model = onnx.load(opt_path, load_external_data=False)
+            op_counts = [nd.op_type for nd in opt_model.graph.node]
+            self.assertEqual(op_counts.count("MatMulPackedGroup"), 1)
+            self.assertEqual(op_counts.count("MatMulPacked"), 0)
+
+            with mock.patch.dict(os.environ, {"ORT_MATMUL_PACKED_TRELLIS_GROUP_FUSION": "0"}):
+                sess_unfused = _create_session(model, "CUDAExecutionProvider")
+
+            for rows in rows_list:
+                with self.subTest(mode="grouped", rows=rows, n_member=n_member):
+                    a_f16 = rng.normal(0.0, 0.2, size=(rows, k)).astype(np.float16)
+                    fused_outs = sess_fused.run(None, {"A": a_f16})
+                    unfused_outs = sess_unfused.run(None, {"A": a_f16})
+                    for idx, (gf, gu, (w, pre, post)) in enumerate(zip(fused_outs, unfused_outs, refs_w, strict=True)):
+                        ref = _fwht_blocks(_fwht_blocks(a_f16.astype(np.float32) * pre, 128) @ w, 128) * post
+                        if imma_off:
+                            rel_max = float(np.max(np.abs(gf - ref))) / (float(np.max(np.abs(ref))) + 1e-6)
+                            self.assertLess(rel_max, 3e-3, msg=f"member {idx} fused vs ref")
+                        else:
+                            rel_rms = float(np.sqrt(np.mean((gf - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                            self.assertLess(rel_rms, 1.5e-2, msg=f"member {idx} fused vs ref")
+                        # Fused (single-split) vs unfused (multi-split) should agree up to FP16 rounding / split sum order.
+                        fu_rms = float(np.sqrt(np.mean((gf - gu) ** 2) / (np.mean(gu**2) + 1e-12)))
+                        self.assertLess(fu_rms, 2e-3, msg=f"member {idx} fused vs unfused")
+
+    def test_cptc_matmul_group_fusion_with_activations(self):
+        """Verify sibling projections with silu/relu2 fuse into MatMulPackedGroup across CPTC/EXL3 and FP16/BF16."""
+        rng = np.random.default_rng(5154)
+        k, n, rate = 256, 256, 3
+        desc = [1, 128, 1, 1, 128, 1, 0]
+        imma_off = os.environ.get("ORT_CPTC_GEMV_IMMA", "1") == "0"
+
+        for codebook in ("cptc", "exl3"):
+            packed_type = _cptc_type(rate) if codebook == "cptc" else _exl3_type(rate)
+            decode_fn = _decode_cptc_reference if codebook == "cptc" else _decode_exl3_reference
+            codes_g = rng.integers(0, 256, size=(n, int(k * rate / 8)), dtype=np.uint8)
+            codes_u = rng.integers(0, 256, size=(n, int(k * rate / 8)), dtype=np.uint8)
+            pre_g = rng.choice([-1.0, 1.0], size=(k,)).astype(np.float32)
+            pre_u = rng.choice([-1.0, 1.0], size=(k,)).astype(np.float32)
+            post_g = rng.uniform(0.01, 0.05, size=(n,)).astype(np.float32)
+            post_u = rng.uniform(0.01, 0.05, size=(n,)).astype(np.float32)
+            w_g = decode_fn(codes_g, rate, k, n)
+            w_u = decode_fn(codes_u, rate, k, n)
+
+            for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                for act, expected_act_code in (("silu", 2), ("relu2", 1)):
+                    specs = [
+                        ("w_gate", codes_g, pre_g, post_g, act),
+                        ("w_up", codes_u, pre_u, post_u, "none"),
+                    ]
+                    inits = []
+                    nodes = [helper.make_node("Cast", ["A_f32"], ["A"], to=dtype)]
+                    for name, codes, pre, post, act_str in specs:
+                        inits.extend(
+                            [
+                                onnx.numpy_helper.from_array(codes, name=f"{name}_b"),
+                                onnx.numpy_helper.from_array(pre, name=f"{name}_pre"),
+                                onnx.numpy_helper.from_array(post, name=f"{name}_post"),
+                            ]
+                        )
+                        nodes.append(
+                            helper.make_node(
+                                "MatMulPacked",
+                                ["A", f"{name}_b", "", f"{name}_pre", f"{name}_post"],
+                                [f"{name}_out"],
+                                name=f"{name}_mm",
+                                domain="com.microsoft",
+                                K=k,
+                                N=n,
+                                packed_type=packed_type,
+                                trellis_desc=desc,
+                                activation_type=act_str,
+                            )
+                        )
+                    nodes.append(helper.make_node("Mul", ["w_gate_out", "w_up_out"], ["mlp_act"]))
+                    nodes.append(helper.make_node("Cast", ["mlp_act"], ["out_f32"], to=TensorProto.FLOAT))
+                    graph = helper.make_graph(
+                        nodes,
+                        f"{codebook}_{dtype}_{act}_group_fusion_test",
+                        [helper.make_tensor_value_info("A_f32", TensorProto.FLOAT, [None, k])],
+                        [helper.make_tensor_value_info("out_f32", TensorProto.FLOAT, [None, n])],
+                        initializer=inits,
+                    )
+                    model = helper.make_model(
+                        graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+                    )
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        opt_path = os.path.join(tmpdir, "opt.onnx")
+                        so_fused = ort.SessionOptions()
+                        so_fused.optimized_model_filepath = opt_path
+                        sess_fused = ort.InferenceSession(
+                            model.SerializeToString(), sess_options=so_fused, providers=["CUDAExecutionProvider"]
+                        )
+                        opt_model = onnx.load(opt_path, load_external_data=False)
+                        group_nodes = [nd for nd in opt_model.graph.node if nd.op_type == "MatMulPackedGroup"]
+                        self.assertEqual(len(group_nodes), 1, msg=f"{codebook} dtype={dtype} act={act} did not fuse")
+                        self.assertEqual(
+                            sum(1 for nd in opt_model.graph.node if nd.op_type == "MatMulPacked"),
+                            0,
+                            msg=f"{codebook} dtype={dtype} act={act} left unfused MatMulPacked",
+                        )
+                        act_attrs = {
+                            a.name: list(a.ints) for a in group_nodes[0].attribute if a.name == "activation_types"
+                        }
+                        self.assertIn(
+                            "activation_types", act_attrs, msg=f"{codebook} dtype={dtype} act={act} missing attr"
+                        )
+                        out_to_act = dict(zip(group_nodes[0].output, act_attrs["activation_types"], strict=True))
+                        self.assertEqual(
+                            out_to_act,
+                            {"w_gate_out": expected_act_code, "w_up_out": 0},
+                            msg=f"{codebook} dtype={dtype} act={act} activation_types mismatch",
+                        )
+
+                        with mock.patch.dict(os.environ, {"ORT_MATMUL_PACKED_TRELLIS_GROUP_FUSION": "0"}):
+                            sess_unfused = _create_session(model, "CUDAExecutionProvider")
+
+                        for rows in (1, 3, 8, 9, 17, 32, 64):
+                            with self.subTest(codebook=codebook, dtype=dtype, act=act, rows=rows):
+                                a = rng.normal(0.0, 0.25, size=(rows, k)).astype(np.float32)
+                                gf = sess_fused.run(None, {"A_f32": a})[0]
+                                gu = sess_unfused.run(None, {"A_f32": a})[0]
+                                np.testing.assert_allclose(gf, gu, rtol=1e-3, atol=1e-4)
+
+                                # Also check against decoded-weight reference with dtype-exact pre-activation rounding.
+                                round_fn = (
+                                    (lambda x: x.astype(np.float16).astype(np.float32))
+                                    if dtype == TensorProto.FLOAT16
+                                    else (lambda x: _bf16_u16_to_f32(_f32_to_bf16_u16(x)))
+                                )
+                                a_t = round_fn(a)
+                                raw_g = round_fn(_fwht_blocks(_fwht_blocks(a_t * pre_g, 128) @ w_g, 128) * post_g)
+                                act_g = raw_g / (1.0 + np.exp(-raw_g)) if act == "silu" else np.maximum(raw_g, 0.0) ** 2
+                                raw_u = round_fn(_fwht_blocks(_fwht_blocks(a_t * pre_u, 128) @ w_u, 128) * post_u)
+                                ref = round_fn(round_fn(act_g) * raw_u)
+                                rel_rms = float(np.sqrt(np.mean((gf - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                                # Product act(gate) * up compounds gate (squared for relu2) and up errors.
+                                tol = 3e-2 if (codebook == "cptc" and not (rows <= 32 and imma_off)) else 1.5e-2
+                                self.assertLess(rel_rms, tol)
+
+    def test_cptc_moe_validation_errors(self):
+        for types in ((137, 134), (134, 138)):
+            model = _cptc_moe_model(
+                self.num_experts, self.hidden, self.inter, self.top_k, TensorProto.FLOAT16, types, (16, 16)
+            )
+            with self.subTest(types=types), self.assertRaisesRegex(Exception, "unsupported"):
+                _create_session(model, "CUDAExecutionProvider")
+        # Reject mixing EXL3 and CPTC in MoEPacked
+        mix_model = _cptc_moe_model(
+            self.num_experts, self.hidden, self.inter, self.top_k, TensorProto.FLOAT16, (134, 114), (16, 16)
+        )
+        with self.assertRaisesRegex(Exception, "CPTC experts require"):
+            _create_session(mix_model, "CUDAExecutionProvider")
+
+    def test_cptc_moe_decode_and_prefill_swiglu_and_situ(self):
+        rng = np.random.default_rng(5154)
+        for rates in self.rates:
+            raw, dense = self._banks(rng, rates)
+            types = (_cptc_type(rates[0]), _cptc_type(rates[1]))
+            for act in ("swiglu", "situ"):
+                for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                    model = _cptc_moe_model(
+                        self.num_experts,
+                        self.hidden,
+                        self.inter,
+                        8 if act == "situ" else self.top_k,
+                        dtype,
+                        types,
+                        (raw[0].shape[2], raw[2].shape[2]),
+                        activation_type=act,
+                    )
+                    sess = _create_session(model, "CUDAExecutionProvider")
+                    top_k = 8 if act == "situ" else self.top_k
+                    # rows=1,5: decode; rows=160,300: 32-route & 64-route INT8 IMMA prefill
+                    for rows in (1, 5, 160, 300):
+                        with self.subTest(rates=rates, act=act, dtype=dtype, rows=rows):
+                            x = rng.normal(0, 0.3, (rows, self.hidden)).astype(np.float32)
+                            logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                            got = sess.run(None, {"X_f32": x, "R_f32": logits, "G": raw[0], "U": raw[1], "D": raw[2]})[
+                                0
+                            ]
+                            ref = _cptc_moe_reference(x, logits, *dense, top_k, dtype, activation_type=act)
+                            rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                            self.assertLess(rel_rms, 2e-2)
+
+    def test_cptc_moe_offload_cpu_cold_experts(self):
+        rng = np.random.default_rng(5155)
+        for rates in ((4, 4), (2.5, 3.5), (3, 2.5), (6, 1)):
+            raw, dense = self._banks(rng, rates)
+            slot_bytes = sum(r[0].nbytes for r in raw)
+            types = (_cptc_type(rates[0]), _cptc_type(rates[1]))
+            for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                model = _cptc_moe_model(
+                    self.num_experts,
+                    self.hidden,
+                    self.inter,
+                    self.top_k,
+                    dtype,
+                    types,
+                    (raw[0].shape[2], raw[2].shape[2]),
+                    initializers=raw,
+                )
+                for resident in (0, 3):
+                    so = ort.SessionOptions()
+                    so.add_session_config_entry("session.moe.offload.mode", "required")
+                    so.add_session_config_entry("session.moe.offload.placement", "adaptive")
+                    so.add_session_config_entry("session.moe.offload.cpu_execution", "auto")
+                    so.add_session_config_entry("session.moe.offload.async_max_tokens", "16")
+                    so.add_session_config_entry(
+                        "session.moe.offload.device_expert_bytes", str(resident * slot_bytes + 4096)
+                    )
+                    sess = ort.InferenceSession(
+                        model.SerializeToString(), sess_options=so, providers=["CUDAExecutionProvider"]
+                    )
+                    for rows in (1, 3, 16, 96, 1100):
+                        with self.subTest(rates=rates, dtype=dtype, resident=resident, rows=rows):
+                            x = rng.normal(0, 0.4, (rows, self.hidden)).astype(np.float32)
+                            logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                            got = sess.run(None, {"X_f32": x, "R_f32": logits})[0]
+                            ref = _cptc_moe_reference(x, logits, *dense, self.top_k, dtype)
+                            rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                            self.assertLess(rel_rms, 2e-2)
+                    if dtype == TensorProto.BFLOAT16 and resident == 0:
+                        x_tiny = np.zeros((2, self.hidden), dtype=np.float32)
+                        x_tiny[0, 0] = np.ldexp(1.0, -122)
+                        x_tiny[1, 128] = -np.ldexp(1.0, -122)
+                        logits_tiny = rng.normal(0, 1, (2, self.num_experts)).astype(np.float32)
+                        got_tiny = sess.run(None, {"X_f32": x_tiny, "R_f32": logits_tiny})[0]
+                        ref_tiny = _cptc_moe_reference(x_tiny, logits_tiny, *dense, self.top_k, dtype)
+                        self.assertTrue(np.all(np.isfinite(got_tiny)))
+                        np.testing.assert_allclose(got_tiny, ref_tiny, rtol=0.0, atol=1e-30)
+
+    def test_cptc_matmul_packed_propagates_non_finite_activations(self):
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("Requires CUDAExecutionProvider")
+        rng = np.random.default_rng(5156)
+        k, n = 256, 32
+        codes = rng.integers(0, 256, size=(n, int(k * 4 / 8)), dtype=np.uint8)
+        pre = np.ones((k,), dtype=np.float32)
+        post = np.ones((n,), dtype=np.float32)
+        model = _build_trellis_matmul_model(
+            k, n, 4, [0, 0, 1, 1, 128, 1, 0], in_dtype=TensorProto.FLOAT16, packed_type=_cptc_type(4)
+        )
+        sess = _create_session(model, "CUDAExecutionProvider")
+        for m in (1, 4, 48):
+            for bad in (np.float16(np.inf), np.float16(np.nan)):
+                with self.subTest(m=m, bad=float(bad)):
+                    a = (rng.normal(0, 0.2, size=(m, k))).astype(np.float16)
+                    a[0, 17] = bad
+                    got = sess.run(None, {"A": a, "B": codes, "PRE": pre, "POST": post})[0]
+                    self.assertFalse(np.any(np.isfinite(got[0])))
+                    if m > 1:
+                        self.assertTrue(np.all(np.isfinite(got[1:])))
 
 
 if __name__ == "__main__":

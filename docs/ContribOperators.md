@@ -5463,6 +5463,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Shared reduction dimension (divisible by 128).</dd>
 <dt><tt>N_list</tt> : list of ints (required)</dt>
 <dd>Output column widths for each of the G projections (1..8 entries).</dd>
+<dt><tt>activation_types</tt> : list of ints</dt>
+<dd>Optional G-entry list of epilogue activation codes (0=none, 1=relu2, 2=silu), applied after rounding each projection to T; defaults to all 0.</dd>
 <dt><tt>had_flags</tt> : list of ints (required)</dt>
 <dd>Per-projection Hadamard flags (bit 0 = HAD128_IN, bit 1 = HAD128_OUT).</dd>
 <dt><tt>input_mask</tt> : list of ints (required)</dt>

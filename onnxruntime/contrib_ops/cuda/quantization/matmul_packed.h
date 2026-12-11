@@ -56,6 +56,7 @@ struct MatMulPackedTrellisParams {
   int k{0};
   int n{0};
   int rate_code{0};
+  bool is_cptc{false};
   bool had_in{false};
   bool had_out{false};
   int activation_type{0};
@@ -133,11 +134,13 @@ struct MatMulPackedGroupMember {
   const float* post{nullptr};
   int n{0};
   int rate_code{0};
+  bool is_cptc{false};
   bool had_in{false};
   bool had_out{false};
   int output_index{0};
   int col_offset{0};
   int out_stride{0};
+  int activation_type{0};
 };
 
 struct MatMulPackedGroupParams {
@@ -181,6 +184,7 @@ class MatMulPackedGroup final : public CudaKernel {
     int64_t expected_rb{0};
     int output_index{0};
     int col_offset{0};
+    int activation_type{0};
   };
 
   int64_t k_{0};
