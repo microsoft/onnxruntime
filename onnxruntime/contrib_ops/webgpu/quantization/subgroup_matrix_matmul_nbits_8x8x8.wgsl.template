@@ -5,6 +5,7 @@
 // https://github.com/ggml-org/llama.cpp/blob/d04e7163c85a847bc61d58c22f2c503596db7aa8/ggml/src/ggml-metal/ggml-metal.metal#L6066
 
 #param n_bits
+#param fp16_inputs
 #param has_zero_points
 #param has_bias
 #param has_qlora_up
@@ -25,7 +26,7 @@ alias compute_precision = output_element_t;
 
 var<workgroup> tile_A: array<compute_precision, tile_rows * tile_k>;       // 32 x 32 - RxC
 var<workgroup> tile_B: array<compute_precision, tile_cols * tile_k>;       // 64 x 32 - RxC
-var<workgroup> scratch: array<array<array<compute_precision, 64>, 4>, 4>;  // 64 * 4 * 4
+var<workgroup> scratch: array<array<array<f32, 64>, 4>, 4>;  // 64 * 4 * 4
 
 fn loadSHMA(tile_base: u32, k_idx: u32, row: u32, c_idx:u32) {
     let a_global = tile_base + row;
@@ -159,14 +160,18 @@ fn storeOutput(offset:u32, row: u32, col:u32, src_slot:u32, row_limit:i32) {
 }
 
 #if has_qlora_up
+const kQLoRAAddCount = 4u;
+#if fp16_inputs
+alias QLoRAMatGroup = array<subgroup_matrix_result<f32, 8, 8>, kQLoRAAddCount>;
+#else
 alias QLoRAElement = compute_precision;
 const kQLoRAMatM = 8u;
 const kQLoRAMatN = 8u;
-const kQLoRAAddCount = 4u;
 const kQLoRABaseCapacity = tile_cols * tile_k;
 const kQLoRADeltaCapacity = tile_rows * tile_k;
 const kQLoRASubgroups = 4u;
 #include "quantization/subgroup_matrix_qlora_add.wgsl.template"
+#endif
 
 fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
             a_global_base: u32, b_global_base: u32, local_idx: u32,
@@ -194,17 +199,28 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
   workgroupBarrier();
 
 
-  var delta: QLoRAMatGroup;
+#if fp16_inputs
+  // Accumulate the up projection into the FP32 base before narrowing the output.
+  var accum = base;
+#else
+  var accum: QLoRAMatGroup;
+#endif
   for (var k = 0u; k < tile_k; k += 8u) {
     let a = subgroupMatrixLoad<subgroup_matrix_left<compute_precision, 8, 8>, row_major>(
         &tile_A, a_offset + k, tile_k);
     for (var n = 0u; n < kQLoRAAddCount; n++) {
       let b = subgroupMatrixLoad<subgroup_matrix_right<compute_precision, 8, 8>, col_major>(
           &tile_B, b_offset + n * 8u * tile_k + k, tile_k);
-      delta[n] = subgroupMatrixMultiplyAccumulate(a, b, delta[n]);
+      accum[n] = subgroupMatrixMultiplyAccumulate(a, b, accum[n]);
     }
   }
-  return qlora_add(base, delta, &tile_B, &tile_A, subgroup, lane, lanes);
+#if fp16_inputs
+  // All waves must finish loading the shared adapter inputs before reuse.
+  workgroupBarrier();
+  return accum;
+#else
+  return qlora_add(base, accum, &tile_B, &tile_A, subgroup, lane, lanes);
+#endif
 }
 #endif
 
@@ -218,14 +234,14 @@ $MAIN {
   let base_A = subtile_idy * subtile_rows;
   let base_B = subtile_idx * subtile_cols;
 
-  var matC00: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC01: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC02: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC03: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC10: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC11: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC12: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC13: subgroup_matrix_result<compute_precision, 8, 8>;
+  var matC00: subgroup_matrix_result<f32, 8, 8>;
+  var matC01: subgroup_matrix_result<f32, 8, 8>;
+  var matC02: subgroup_matrix_result<f32, 8, 8>;
+  var matC03: subgroup_matrix_result<f32, 8, 8>;
+  var matC10: subgroup_matrix_result<f32, 8, 8>;
+  var matC11: subgroup_matrix_result<f32, 8, 8>;
+  var matC12: subgroup_matrix_result<f32, 8, 8>;
+  var matC13: subgroup_matrix_result<f32, 8, 8>;
   for (var kidx: u32 = 0; kidx < uniforms.K; kidx += tile_k) {
       // Load Phase
       loadSHMA(a_global_base, kidx, local_idx/4, local_idx%4);

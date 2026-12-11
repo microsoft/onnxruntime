@@ -95,7 +95,6 @@ Status ApplySubgroupMatrixMatMulNBitsQLoRA(
     onnxruntime::webgpu::ComputeContext& context, Tensor* t, Tensor* y);
 
 bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& context,
-                                       uint64_t accuracy_level,
                                        uint32_t block_size,
                                        uint32_t batch_count,
                                        uint32_t N,

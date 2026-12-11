@@ -13,7 +13,9 @@
 
 #include "core/common/inlined_containers.h"
 #include "core/common/span_utils.h"
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/webgpu_context.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -213,6 +215,65 @@ TEST(WebGpuMatMulNBitsTest, Float16_2Bits_Generic_Block128) {
       RunMatMulNBitsTileTest(2, 3, 17, 640, has_zero_points, has_bias, 1, 128, 0);
     }
   }
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32Accumulation) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Hardware-specific dispatch checks require direct adapter capability inspection.";
+#else
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
+                                          webgpu::options::kEnableMatmulFp32Accumulation_ON));
+  auto initial_ep = WebGpuExecutionProviderWithOptions(options);
+  ASSERT_NE(initial_ep, nullptr);
+  const auto& gpu = webgpu::WebGpuContextFactory::GetContext(initial_ep->GetDeviceId());
+  const auto& adapter = gpu.AdapterInfo();
+  const auto& configs = gpu.SubgroupMatrixConfigs();
+  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
+  if (!gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) ||
+      !webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+          {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+          gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl), {{kF16, kF32, 8, 8, 8, 32, false}})) {
+    GTEST_SKIP() << "Requires an 8x8x8 FP16-input, FP32-result subgroup matrix.";
+  }
+
+  constexpr int64_t m = 33, n = 64, k = 96, block_size = 32;
+  std::vector<MLFloat16> a(m * k);
+  for (int64_t row = 0; row < m; ++row) {
+    // The tiles contribute 1024, 0.5, and -1024. FP16 accumulation
+    // loses each 0.125 increment in the middle tile.
+    auto row_start = a.begin() + row * k;
+    std::fill_n(row_start, block_size, MLFloat16(32.0f));
+    std::fill_n(row_start + block_size, block_size, MLFloat16(1.0f / 64));
+    std::fill_n(row_start + 2 * block_size, block_size, MLFloat16(-32.0f));
+  }
+
+  for (int64_t accuracy_level = 0; accuracy_level <= 4; ++accuracy_level) {
+    SCOPED_TRACE(accuracy_level);
+    OpTester test("MatMulNBits", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", k);
+    test.AddAttribute<int64_t>("N", n);
+    test.AddAttribute<int64_t>("bits", 4);
+    test.AddAttribute<int64_t>("block_size", block_size);
+    test.AddAttribute<int64_t>("accuracy_level", accuracy_level);
+    test.AddInput<MLFloat16>("A", {m, k}, a);
+    test.AddInput<uint8_t>("B", {n, k / block_size, block_size / 2}, std::vector<uint8_t>(n * k / 2, 0x99), true);
+    test.AddInput<MLFloat16>("scales", {n, k / block_size},
+                             std::vector<MLFloat16>(n * k / block_size, MLFloat16(1.0f)), true);
+    test.AddOutput<MLFloat16>("Y", {m, n}, std::vector<MLFloat16>(m * n, MLFloat16(0.5f)));
+
+    SessionOptions session_options;
+    session_options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    std::vector<std::unique_ptr<IExecutionProvider> > eps;
+    eps.push_back(WebGpuExecutionProviderWithOptions(options));
+    testing::internal::CaptureStderr();
+    test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    const auto logs = testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("SubgroupMatrixMatMulNBits"), std::string::npos) << logs;
+  }
+#endif
 }
 
 TEST(WebGpuMatMulNBitsTest, Float16_4Bits_SubgroupMatrixTiles) {

@@ -96,7 +96,7 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
     constexpr uint32_t M = 65, K = 256;
     std::optional<SubgroupMatrixConfig> config;
     if (subgroup_matrix) {
-      if (!quantization::CanApplySubgroupMatrixMatMulNBits(context, 4, 32, 1, 64, K, 4,
+      if (!quantization::CanApplySubgroupMatrixMatMulNBits(context, 32, 1, 64, K, 4,
                                                            std::is_same_v<T, MLFloat16>, config, M, false) ||
           !config->needsPrepack) {
         GTEST_SKIP() << "A compatible subgroup-matrix layout is unavailable.";
