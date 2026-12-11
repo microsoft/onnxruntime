@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -21,6 +22,7 @@
 #include "core/providers/webgpu/math/matmul_packed.h"
 #include "core/providers/webgpu/math/matmul_utils.h"
 #include "core/providers/webgpu/nn/conv2d_mm.h"
+#include "core/providers/webgpu/nn/layer_norm.h"
 #include "core/providers/webgpu/program_manager.h"
 #include "core/providers/webgpu/webgpu_provider_factory_creator.h"
 #include "test/test_environment.h"
@@ -519,6 +521,100 @@ TEST_F(WebGpuDispatchExecutionTest, MatMulGemvPreservesPaddingAfterNormalization
     }
     for (size_t i = M * N; i < output_data.size(); ++i) {
       EXPECT_EQ(output_data[i].ToFloat(), canary.ToFloat()) << "at padding index " << i;
+    }
+  }
+}
+
+TEST_F(WebGpuDispatchExecutionTest, LayerNormPreservesPaddingAfterNormalization) {
+  constexpr uint32_t norm_size = 128;
+  constexpr uint32_t components = 4;
+  constexpr float epsilon = 1e-5f;
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  for (bool simplified : {false, true}) {
+    SCOPED_TRACE(simplified);
+    // Simplified rows of 32 vectors get 8 threads, so 69 rows leave the third workgroup partly empty.
+    const uint32_t workgroup_size = simplified ? LayerNormProgram::kMultiRowWorkgroupSize : uint32_t{WORKGROUP_SIZE};
+    const uint32_t threads_per_row = simplified ? 8 : uint32_t{WORKGROUP_SIZE};
+    const uint32_t rows_per_workgroup = workgroup_size / threads_per_row;
+    const uint32_t norm_count = simplified ? 69 : 5;
+    const uint32_t logical_groups = CeilDiv(norm_count, rows_per_workgroup);
+    std::array<uint32_t, 3> physical{logical_groups, 1, 1};
+    ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical[0], physical[1], physical[2], 2));
+    const uint32_t physical_groups = physical[0] * physical[1] * physical[2];
+    ASSERT_GT(physical_groups, logical_groups);
+    const uint32_t padded_rows = physical_groups * rows_per_workgroup;
+
+    // Bind padded buffers so a missing row guard visibly overwrites the canary.
+    std::vector<float> x_data(padded_rows * norm_size);
+    for (uint32_t r = 0; r < padded_rows; ++r) {
+      for (uint32_t j = 0; j < norm_size; ++j) {
+        x_data[r * norm_size + j] = 0.25f * static_cast<float>(static_cast<int>(j % 17) - 8) + 0.5f * static_cast<float>(r);
+      }
+    }
+    std::vector<float> scale_data(norm_size, 1.0f);
+    std::vector<float> y_data(padded_rows * norm_size, kOutputPaddingCanary);
+    std::vector<float> mean_data(padded_rows, kOutputPaddingCanary);
+    std::vector<float> inv_std_dev_data(padded_rows, kOutputPaddingCanary);
+    auto x_buffer = CreateStorageBuffer(Ep(), x_data);
+    auto scale_buffer = CreateStorageBuffer(Ep(), scale_data);
+    auto y_buffer = CreateStorageBuffer(Ep(), y_data);
+    auto mean_buffer = CreateStorageBuffer(Ep(), mean_data);
+    auto inv_std_dev_buffer = CreateStorageBuffer(Ep(), inv_std_dev_data);
+    Tensor x(DataTypeImpl::GetType<float>(), {norm_count, norm_size}, x_buffer.Get(), memory_info);
+    Tensor scale(DataTypeImpl::GetType<float>(), {norm_size}, scale_buffer.Get(), memory_info);
+    Tensor y(DataTypeImpl::GetType<float>(), {norm_count, norm_size}, y_buffer.Get(), memory_info);
+    Tensor mean(DataTypeImpl::GetType<float>(), {norm_count, 1}, mean_buffer.Get(), memory_info);
+    Tensor inv_std_dev(DataTypeImpl::GetType<float>(), {norm_count, 1}, inv_std_dev_buffer.Get(), memory_info);
+
+    LayerNormProgram program{/*has_bias=*/false, simplified, /*has_mean_output=*/!simplified,
+                             /*has_inv_std_dev_output=*/true, /*split_norm_dim=*/false,
+                             /*fp32_normalization=*/false, threads_per_row};
+    const TensorShape x_shape{norm_count * norm_size / components};
+    program.CacheHint(components, simplified, threads_per_row)
+        .AddInputs({{&x, ProgramTensorMetadataDependency::Type, x_shape, components},
+                    {&scale, ProgramTensorMetadataDependency::Type, TensorShape{norm_size / components}, components}})
+        .AddOutput({&y, ProgramTensorMetadataDependency::Type, x_shape, components})
+        .AddUniformVariables({{components}, {norm_count}, {norm_size}, {norm_size / components}, {epsilon}})
+        .SetWorkgroupSize(workgroup_size)
+        .SetDispatchGroupSize(physical[0], physical[1], physical[2]);
+    if (!simplified) {
+      program.AddOutput({&mean, ProgramTensorMetadataDependency::None});
+    }
+    program.AddOutput({&inv_std_dev, ProgramTensorMetadataDependency::None});
+    ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, y_buffer.Get(), y_data));
+    Ep().BufferManager().Download(Ep().Recording(), mean_buffer.Get(), mean_data.data(),
+                                  mean_data.size() * sizeof(float));
+    Ep().BufferManager().Download(Ep().Recording(), inv_std_dev_buffer.Get(), inv_std_dev_data.data(),
+                                  inv_std_dev_data.size() * sizeof(float));
+
+    for (uint32_t r = 0; r < norm_count; ++r) {
+      double sum = 0.0;
+      for (uint32_t j = 0; j < norm_size; ++j) {
+        sum += x_data[r * norm_size + j];
+      }
+      const double row_mean = simplified ? 0.0 : sum / norm_size;
+      double squares = 0.0;
+      for (uint32_t j = 0; j < norm_size; ++j) {
+        squares += (x_data[r * norm_size + j] - row_mean) * (x_data[r * norm_size + j] - row_mean);
+      }
+      const double row_inv_std_dev = 1.0 / std::sqrt(squares / norm_size + epsilon);
+      if (!simplified) {
+        EXPECT_NEAR(mean_data[r], row_mean, 1e-5) << "at row " << r;
+      }
+      EXPECT_NEAR(inv_std_dev_data[r], row_inv_std_dev, 1e-5) << "at row " << r;
+      for (uint32_t j = 0; j < norm_size; ++j) {
+        EXPECT_NEAR(y_data[r * norm_size + j], (x_data[r * norm_size + j] - row_mean) * row_inv_std_dev, 1e-4)
+            << "at row " << r << ", column " << j;
+      }
+    }
+    EXPECT_TRUE(std::all_of(y_data.begin() + norm_count * norm_size, y_data.end(),
+                            [](float value) { return value == kOutputPaddingCanary; }))
+        << "Rows past norm_count modified the output padding.";
+    EXPECT_TRUE(std::all_of(inv_std_dev_data.begin() + norm_count, inv_std_dev_data.end(),
+                            [](float value) { return value == kOutputPaddingCanary; }));
+    if (!simplified) {
+      EXPECT_TRUE(std::all_of(mean_data.begin() + norm_count, mean_data.end(),
+                              [](float value) { return value == kOutputPaddingCanary; }));
     }
   }
 }

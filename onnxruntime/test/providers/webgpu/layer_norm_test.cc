@@ -23,11 +23,15 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
+// `with_stats` adds Mean and InvStdDev, or only InvStdDev for SimplifiedLayerNormalization.
 template <typename T, typename V>
-void RunLayerNormTest(bool simplified, bool has_bias) {
-  // Cover scalar, vec2, vec4, multiple elements per thread, and split normalization.
-  for (const auto& dims : {TensorShapeVector{2, 3}, {2, 6}, {2, 128}, {2, 260}, {2, 1024}, {1, 1024}}) {
-    SCOPED_TRACE(MakeString("shape=", TensorShape(dims), ", simplified=", simplified, ", bias=", has_bias));
+void RunLayerNormTest(bool simplified, bool has_bias, bool with_stats) {
+  // Cover scalar, vec2, vec4, multiple elements per thread, and split normalization. The simplified shader gives each
+  // row 1 to 256 threads, and these shapes hit every count; the last eight span several workgroups, most leaving the
+  // last one partly empty.
+  for (const auto& dims : {TensorShapeVector{2, 3}, {2, 6}, {2, 128}, {2, 260}, {2, 1024}, {1, 1024}, {300, 6}, {300, 7}, {150, 18}, {70, 128}, {37, 37}, {21, 260}, {3, 1028}, {3, 2052}}) {
+    SCOPED_TRACE(MakeString("shape=", TensorShape(dims), ", simplified=", simplified, ", bias=", has_bias,
+                            ", stats=", with_stats));
     auto webgpu_ep = DefaultWebGpuExecutionProvider();
     if (!webgpu_ep) {
       GTEST_SKIP() << "WebGPU execution provider is not available.";
@@ -57,7 +61,8 @@ void RunLayerNormTest(bool simplified, bool has_bias) {
     for (int64_t n = 0; n < norm_count; ++n) {
       double sum = 0.0;
       for (int64_t j = 0; j < norm_size; ++j) {
-        input.emplace_back(0.25f * static_cast<float>(j % 17 - 8) + 0.5f * static_cast<float>(n));
+        // A prime period longer than the rows in one workgroup keeps nearby rows distinct.
+        input.emplace_back(0.25f * static_cast<float>(j % 17 - 8) + 0.5f * static_cast<float>(n % 257));
         sum += static_cast<float>(input.back());
       }
       const double row_mean = simplified ? 0.0 : sum / norm_size;
@@ -87,22 +92,25 @@ void RunLayerNormTest(bool simplified, bool has_bias) {
     constexpr float tolerance = std::is_same_v<V, MLFloat16> ? 0.002f : 1e-5f;
     test.SetOutputAbsErr("Y", tolerance);
     test.SetOutputRelErr("Y", tolerance);
-    if (!simplified) {
-      test.AddOutput<float>("Mean", {norm_count, 1}, mean.data(), mean.size());
+    if (with_stats) {
+      if (!simplified) {
+        test.AddOutput<float>("Mean", {norm_count, 1}, mean.data(), mean.size());
+      }
       test.AddOutput<float>("InvStdDev", {norm_count, 1}, inv_std_dev.data(), inv_std_dev.size());
     }
     SessionOptions session_options;
     ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
     test.Config(session_options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
-    ASSERT_EQ(test.GetFetches().size(), simplified ? 1u : 3u);
+    ASSERT_EQ(test.GetFetches().size(), with_stats ? (simplified ? 2u : 3u) : 1u);
   }
 }
 
 template <typename T, typename V>
 void RunLayerNormTests() {
-  RunLayerNormTest<T, V>(false, false);
-  RunLayerNormTest<T, V>(false, true);
-  RunLayerNormTest<T, V>(true, false);
+  RunLayerNormTest<T, V>(false, false, true);
+  RunLayerNormTest<T, V>(false, true, true);
+  RunLayerNormTest<T, V>(true, false, false);
+  RunLayerNormTest<T, V>(true, false, true);
 }
 
 template <typename T>
