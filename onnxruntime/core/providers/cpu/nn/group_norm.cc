@@ -189,8 +189,8 @@ void RunGroupNorm(concurrency::ThreadPool* thread_pool, const T* x, const T* sca
             const C mean = static_cast<C>(stats.mean);
             const C inv_std = C(1) / std::sqrt(static_cast<C>(stats.m2 / stats.count) + eps);
             for (int64_t c = 0; c < p.channels_per_group; ++c) {
-              const C s = static_cast<C>(scale_float[first_channel + c]);
-              const C b = static_cast<C>(bias_float[first_channel + c]);
+              const C s = static_cast<C>(scale_float[static_cast<size_t>(first_channel + c)]);
+              const C b = static_cast<C>(bias_float[static_cast<size_t>(first_channel + c)]);
               float* data = scratch.data() + c * p.spatial_size;
               for (int64_t i = 0; i < p.spatial_size; ++i) {
                 data[i] = static_cast<float>((static_cast<C>(data[i]) - mean) * inv_std * s + b);
