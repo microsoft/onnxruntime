@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <cmath>
 #include <type_traits>
 
@@ -128,6 +129,8 @@ __device__ __forceinline__ void CptcDecodeStageInt8(const T* __restrict__ src, c
     const bool valid = (!any_nonfinite && mx > 0.f && isfinite(mx));
     const float inv = any_nonfinite ? __int_as_float(0x7fc00000) : (valid ? (mx * (1.f / 127.f)) : 0.f);
     const float qscale = valid ? (127.f / mx) : 0.f;
+    // For tiny BF16 rows 127 / mx overflows to inf; divide first so the normalized value stays finite.
+    const bool qscale_overflows = valid && !isfinite(qscale);
     if (lane == 0) s_inv[m * nblk + b] = inv;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -138,7 +141,8 @@ __device__ __forceinline__ void CptcDecodeStageInt8(const T* __restrict__ src, c
       const int bf = trellis::BFragmentHalfIndex(col & 15);
       const int q_bf = bf >> 2;
       const int b_in = bf & 3;
-      const int qi = valid ? __float2int_rn(v[j] * qscale) : 0;
+      const int qi =
+          valid ? __float2int_rn(qscale_overflows ? __fdiv_rn(v[j], mx) * 127.f : v[j] * qscale) : 0;
       s_b[((b * 4 + p) * 32 + m * 4 + q_bf) * 8 + half_idx * 4 + b_in] =
           static_cast<int8_t>(min(127, max(-127, qi)));
     }
@@ -430,6 +434,8 @@ __device__ __forceinline__ void CptcRotateAndPackBlock128Int8(float (&v)[4], int
   const bool valid = (!any_nonfinite && mx > 0.f && isfinite(mx));
   const float inv = any_nonfinite ? __int_as_float(0x7fc00000) : (valid ? (mx * (1.f / 127.f)) : 0.f);
   const float qscale = valid ? (127.f / mx) : 0.f;
+  // For tiny BF16 rows 127 / mx overflows to inf; divide first so the normalized value stays finite.
+  const bool qscale_overflows = valid && !isfinite(qscale);
   if (lane == 0) s_inv[m] = inv;
 
   const int r = m >> 3;
@@ -443,7 +449,8 @@ __device__ __forceinline__ void CptcRotateAndPackBlock128Int8(float (&v)[4], int
     const int bf = trellis::BFragmentHalfIndex(col & 15);
     const int q_bf = bf >> 2;
     const int b_in = bf & 3;
-    const int qi = valid ? __float2int_rn(v[j] * qscale) : 0;
+    const int qi =
+        valid ? __float2int_rn(qscale_overflows ? __fdiv_rn(v[j], mx) * 127.f : v[j] * qscale) : 0;
     s_b[((p * kGroups + r) * 32 + rm * 4 + q_bf) * 8 + half_idx * 4 + b_in] =
         static_cast<int8_t>(min(127, max(-127, qi)));
   }
@@ -984,15 +991,17 @@ Status CptcPrepareKernel(size_t smem) {
   int dev = 0;
   const int req = static_cast<int>(smem);
   if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-    const int prev = configured_smem[dev].load(std::memory_order_acquire);
-    if (prev > req) return Status::OK();
+    if (configured_smem[dev].load(std::memory_order_acquire) > req) return Status::OK();
+    // Serialize the attribute update with the cache update: otherwise a concurrent smaller request can
+    // lower the driver limit after a larger one has been recorded, and later large launches would fail.
+    static std::mutex configure_mutex;
+    std::lock_guard<std::mutex> lock(configure_mutex);
+    if (configured_smem[dev].load(std::memory_order_acquire) > req) return Status::OK();
     if (req > 0) {
       CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, req));
     }
     CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    int cur = prev;
-    while (cur <= req && !configured_smem[dev].compare_exchange_weak(cur, req + 1, std::memory_order_acq_rel)) {
-    }
+    configured_smem[dev].store(req + 1, std::memory_order_release);
     return Status::OK();
   }
   static_cast<void>(cudaGetLastError());
