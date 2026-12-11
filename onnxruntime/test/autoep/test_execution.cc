@@ -1738,19 +1738,15 @@ void MoveInitializerDataToFile(ONNX_NAMESPACE::TensorProto& initializer, const O
   if (data.empty()) {
     data.assign(reinterpret_cast<const char*>(initializer.float_data().data()),
                 initializer.float_data_size() * sizeof(float));
-  }
-  initializer.clear_raw_data();
-  initializer.clear_float_data();
 
-  if constexpr (onnxruntime::endian::native != onnxruntime::endian::little) {
-    size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(initializer.data_type()));
-
-    if (element_size > 1) {
+    if constexpr (onnxruntime::endian::native != onnxruntime::endian::little) {
       onnxruntime::utils::SwapByteOrderInplace(
-          element_size,
+          sizeof(float),
           gsl::make_span(reinterpret_cast<std::byte*>(data.data()), data.size()));
     }
   }
+  initializer.clear_raw_data();
+  initializer.clear_float_data();
 
   {
     std::ofstream data_stream{std::basic_string<ORTCHAR_T>{data_file}, std::ios::binary};
