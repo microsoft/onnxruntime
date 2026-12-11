@@ -210,9 +210,13 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
 
   shader.MainFunctionBody() << "  }\n"
                             << "  workgroupBarrier();\n"
-                            << "  for (var k: u32 = 0u; k < TILE_SIZE && w+k < uniforms.K; k++) {\n"
-                            << "    value += f32_val_t(tileQ[TILE_SIZE * local_id.y + k] * tileK[TILE_SIZE * local_id.x + k]);\n"
-                            << "  }\n"
+                            << "  for (var k: u32 = 0u; k < TILE_SIZE && w+k < uniforms.K; k++) {\n";
+  if (has_softcap_) {
+    shader.MainFunctionBody() << "    value += f32_val_t(tileQ[TILE_SIZE * local_id.y + k]) * f32_val_t(tileK[TILE_SIZE * local_id.x + k]);\n";
+  } else {
+    shader.MainFunctionBody() << "    value += f32_val_t(tileQ[TILE_SIZE * local_id.y + k] * tileK[TILE_SIZE * local_id.x + k]);\n";
+  }
+  shader.MainFunctionBody() << "  }\n"
                             << "  workgroupBarrier();\n"
                             << "}\n";
 
@@ -222,22 +226,40 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "  let head_idx = batch_head_idx % uniforms.num_heads;\n"
                             << "  var sum: f32 = " << (components_ == 4 ? "value.x + value.y + value.z + value.w" : (components_ == 2 ? "value.x + value.y" : "value")) << ";\n";
 
-  // Add causal masking for unidirectional attention
-  if (is_unidirectional_) {
-    shader.MainFunctionBody() << "  // Apply causal masking for unidirectional attention\n"
-                              << "  let query_pos = m + local_id.y + past_sequence_length;\n"
-                              << "  let key_pos = n + local_id.x;\n"
-                              << "  if (key_pos > query_pos) {\n"
-                              << "    sum = -3.4028234663852886e+38; // Set to very negative value for masking\n"
-                              << "  }\n";
-  }
+  if (has_softcap_) {
+    shader.MainFunctionBody() << "  var score: f32 = sum * uniforms.alpha;\n"
+                              << "  score = tanh(clamp(score / uniforms.softcap, -20.0f, 20.0f)) * uniforms.softcap;\n";
+    if (has_attention_bias_) {
+      shader.MainFunctionBody() << "  score += f32(loadAttentionBias(batch_idx, head_idx, m + local_id.y, n + local_id.x));\n";
+    }
+    if (is_unidirectional_) {
+      shader.MainFunctionBody() << "  // Apply causal masking for unidirectional attention\n"
+                                << "  let query_pos = m + local_id.y + past_sequence_length;\n"
+                                << "  let key_pos = n + local_id.x;\n"
+                                << "  if (key_pos > query_pos) {\n"
+                                << "    score = -3.4028234663852886e+38f;\n"
+                                << "  }\n";
+    }
+    shader.MainFunctionBody() << "  output[outputIdx] = output_value_t(score);\n"
+                              << "}\n";
+  } else {
+    // Add causal masking for unidirectional attention
+    if (is_unidirectional_) {
+      shader.MainFunctionBody() << "  // Apply causal masking for unidirectional attention\n"
+                                << "  let query_pos = m + local_id.y + past_sequence_length;\n"
+                                << "  let key_pos = n + local_id.x;\n"
+                                << "  if (key_pos > query_pos) {\n"
+                                << "    sum = -3.4028234663852886e+38; // Set to very negative value for masking\n"
+                                << "  }\n";
+    }
 
-  shader.MainFunctionBody() << "  output[outputIdx] = output_value_t(sum * uniforms.alpha)";
-  if (has_attention_bias_) {
-    shader.MainFunctionBody() << " + loadAttentionBias(batch_idx, head_idx, m + local_id.y, n + local_id.x)";
+    shader.MainFunctionBody() << "  output[outputIdx] = output_value_t(sum * uniforms.alpha)";
+    if (has_attention_bias_) {
+      shader.MainFunctionBody() << " + loadAttentionBias(batch_idx, head_idx, m + local_id.y, n + local_id.x)";
+    }
+    shader.MainFunctionBody() << ";\n"
+                              << "}\n";
   }
-  shader.MainFunctionBody() << ";\n"
-                            << "}\n";
 
   return Status::OK();
 }
@@ -252,11 +274,12 @@ Status ComputeAttentionProbs(onnxruntime::webgpu::ComputeContext& context, int o
   const bool feed_past_key = present_key != nullptr && past_key != nullptr && past_key->SizeInBytes() > 0 && !parameters.past_present_share_buffer_;
   const bool has_present_key = output_count > 1 && past_key;
   const bool has_attention_bias = attention_bias != nullptr;
+  const bool has_softcap = parameters.is_gqa_ && parameters.softcap_ > 0.0f;
   constexpr int tile_size = 12;
   const int components = parameters.head_size_ % 4 == 0 ? 4 : (parameters.head_size_ % 2 == 0 ? 2 : 1);
 
   AttentionProbsProgram program{"AttentionProbs", feed_past_key, has_present_key, has_attention_bias, tile_size,
-                                components, parameters.is_first_prompt_, seqlen_k != nullptr, parameters.past_present_share_buffer_, parameters.is_unidirectional_};
+                                components, parameters.is_first_prompt_, seqlen_k != nullptr, parameters.past_present_share_buffer_, parameters.is_unidirectional_, has_softcap};
   program.AddInputs({{Q, ProgramTensorMetadataDependency::TypeAndRank, components},
                      {K, ProgramTensorMetadataDependency::TypeAndRank, components}});
   if (feed_past_key) {
@@ -288,7 +311,7 @@ Status ComputeAttentionProbs(onnxruntime::webgpu::ComputeContext& context, int o
 
   program.SetDispatchGroupSize(parameters.batch_size_ * parameters.num_heads_ * num_seq_length_tile * num_total_seq_length_tile)
       .SetWorkgroupSize(tile_size, tile_size)
-      .CacheHint(std::to_string(tile_size), parameters.past_present_share_buffer_, feed_past_key, has_present_key, has_attention_bias, seqlen_k != nullptr, components, parameters.is_first_prompt_, parameters.is_unidirectional_)
+      .CacheHint(std::to_string(tile_size), parameters.past_present_share_buffer_, feed_past_key, has_present_key, has_attention_bias, seqlen_k != nullptr, components, parameters.is_first_prompt_, parameters.is_unidirectional_, has_softcap)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(vectorized_head_size)},
                             {static_cast<uint32_t>(total_sequence_length)},
@@ -303,7 +326,8 @@ Status ComputeAttentionProbs(onnxruntime::webgpu::ComputeContext& context, int o
                             {num_total_seq_length_tile},
                             {num_seq_length_tile},
                             {attn_bias_dim0},
-                            {attn_bias_dim1}})
+                            {attn_bias_dim1},
+                            {has_softcap ? parameters.softcap_ : 0.0f}})
       .SetOverridableConstants({{static_cast<uint32_t>(tile_size)}});
 
   return context.RunProgram(program);
