@@ -1595,7 +1595,7 @@ Status ApplySplitReduce(const Tensor* Q, Tensor* present_key, Tensor* present_va
                         uint32_t block_size, uint32_t max_num_blocks_per_seq,
                         Tensor* indirect_buffer_ptr, uint32_t m_tile,
                         const Tensor* total_seqlen) {
-  constexpr uint32_t tile_size = 64;
+  constexpr uint32_t tile_size = kAttentionDecodeTile;
   const bool use_seqlen_k = seqlen_k != nullptr;
   const bool use_seqlens_q = seqlens_q != nullptr;
   const bool use_paged_kv_cache = block_table != nullptr;
@@ -1665,7 +1665,7 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
                            const Tensor* total_seqlen, const Tensor* seqlens_q,
                            const Tensor* block_table, uint32_t block_size, uint32_t max_num_blocks_per_seq,
                            const Tensor* cumulative_seqlens_q, int local_window_size) {
-  constexpr uint32_t tile_size = 64;
+  constexpr uint32_t tile_size = kAttentionDecodeTile;
   const bool use_paged_kv_cache = block_table != nullptr;
 
   const uint32_t kv_cache_quantization_bits = context.KvCacheQuantizationBits();
@@ -1929,8 +1929,12 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
                                                ? static_cast<uint32_t>(parameters.total_sequence_length_)
                                                : static_cast<uint32_t>(present_key->Shape()[2]);
 
+  const bool use_gqa_decode = !use_paged_kv_cache && parameters.is_gqa_ &&
+                              parameters.sequence_length_ == 1 && parameters.head_size_ <= 256 &&
+                              seqlen_k != nullptr && seqlens_q == nullptr;
+
   // Q4 stores Hadamard-rotated K/V, so rotate Q into the same basis. Q8 is vanilla INT8.
-  if (use_q4_turbo_quant) {
+  if (use_q4_turbo_quant && !use_gqa_decode) {
     rotated_q = context.CreateGPUTensor(Q->DataType(), Q->Shape());
     ORT_RETURN_IF_ERROR(ApplyHadamardTransform(context, Q, &rotated_q, parameters.head_size_));
     Q = &rotated_q;
@@ -1939,7 +1943,7 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
   // Q4 attention produces values in the Hadamard basis and needs an inverse transform.
   Tensor attn_output_temp;
   Tensor* attn_output = output;
-  if (use_q4_turbo_quant) {
+  if (use_q4_turbo_quant && !use_gqa_decode) {
     attn_output_temp = context.CreateGPUTensor(output->DataType(), output->Shape());
     attn_output = &attn_output_temp;
   }
@@ -1947,8 +1951,12 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
   Tensor* attention_key = kv_cache_quantization_enabled ? quantized_present_key : present_key;
   Tensor* attention_value = kv_cache_quantization_enabled ? quantized_present_value : present_value;
 
-  if (CanApplyFusedPagedPrefill(Q, parameters, context, block_table, block_size,
-                                kv_cache_quantization_bits, attention_bias, head_sink, seqlen_k, seqlens_q)) {
+  if (use_gqa_decode) {
+    ORT_RETURN_IF_ERROR(ApplyGroupQueryAttentionDecode(
+        context, parameters, Q, attention_key, attention_value, attention_bias,
+        seqlen_k, head_sink, total_seqlen, indirect_buffer_ptr, attn_output, local_window_size));
+  } else if (CanApplyFusedPagedPrefill(Q, parameters, context, block_table, block_size,
+                                       kv_cache_quantization_bits, attention_bias, head_sink, seqlen_k, seqlens_q)) {
     ORT_RETURN_IF_ERROR(ApplyFlashAttentionPagedPrefill(context, Q, attention_key, attention_value,
                                                         block_table, attn_output, seqlen_k, seqlens_q,
                                                         parameters, block_size, max_num_blocks_per_seq,
@@ -1974,7 +1982,7 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
   }
 
   // Apply the Q4 inverse Hadamard transform: attn_output_temp -> output.
-  if (use_q4_turbo_quant) {
+  if (use_q4_turbo_quant && !use_gqa_decode) {
     ORT_RETURN_IF_ERROR(ApplyHadamardTransform(context, attn_output, output, parameters.head_size_));
   }
 
