@@ -67,9 +67,9 @@ __device__ __forceinline__ U BlockReduceSum(U v, U* partial_sums) {
 // One block per (n, group). X is (N, C, S) with S = spatial_size, so a group is the contiguous range of
 // group_size = channels_per_group * S elements starting at (n * C + group * channels_per_group) * S.
 //
-// The statistics use two passes over the group (mean, then the sum of squared deviations from the mean) instead of
-// E[x^2] - E[x]^2, which is numerically stable. Everything is evaluated in the compute type U (float, or double when
-// T is double or stash_type is DOUBLE): y = (x - mean) * inv_std * scale + bias, rounded once to T.
+// The statistics use two passes over the group (mean, then squared deviations). The mean sums values shifted by the
+// first element to reduce precision loss for large offsets. Everything is evaluated in the compute type U (float,
+// or double when T is double or stash_type is DOUBLE): y = (x - mean) * inv_std * scale + bias, rounded once to T.
 template <typename T, typename U, int kBlockSize>
 __global__ void GroupNormKernel(
     const T* __restrict__ x,
@@ -93,11 +93,12 @@ __global__ void GroupNormKernel(
   const T* x_group = x + offset;
   T* y_group = y + offset;
 
+  const U shift = LoadAs<U>(x_group[0]);
   U sum = U(0);
   for (int i = threadIdx.x; i < group_size; i += kBlockSize) {
-    sum += LoadAs<U>(x_group[i]);
+    sum += LoadAs<U>(x_group[i]) - shift;
   }
-  const U mean = BlockReduceSum<U, kBlockSize>(sum, partial_sums) / static_cast<U>(group_size);
+  const U mean = shift + BlockReduceSum<U, kBlockSize>(sum, partial_sums) / static_cast<U>(group_size);
 
   U sum_sq = U(0);
   for (int i = threadIdx.x; i < group_size; i += kBlockSize) {

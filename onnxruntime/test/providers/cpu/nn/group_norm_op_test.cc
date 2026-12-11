@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "gtest/gtest.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -84,12 +85,12 @@ std::vector<double> ReferenceGroupNorm(const std::vector<double>& x, const std::
 // result does not depend on which other providers are built in.
 void RunOnCpuAndCuda(OpTester& test, OpTester::ExpectResult expect_result = OpTester::ExpectResult::kExpectSuccess,
                      const std::string& expected_failure_string = "") {
-  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Config(expect_result, expected_failure_string).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
   if (auto cuda_ep = DefaultCudaExecutionProvider()) {
-    execution_providers.push_back(std::move(cuda_ep));
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(options).ConfigEp(std::move(cuda_ep)).RunWithConfig();
   }
-  test.Run(expect_result, expected_failure_string, {}, nullptr, &execution_providers);
 }
 
 template <typename T>
@@ -250,6 +251,20 @@ TEST(GroupNormalizationNativeOpTest, EmptyBatch) {
   test.AddInput<float>("scale", {4}, {1.f, 1.f, 1.f, 1.f});
   test.AddInput<float>("bias", {4}, {0.f, 0.f, 0.f, 0.f});
   test.AddOutput<float>("Y", {0, 4, 3}, std::vector<float>());
+  RunOnCpuAndCuda(test);
+}
+
+TEST(GroupNormalizationNativeOpTest, LargeConstantGroup) {
+  const std::vector<int64_t> dims{1, 8, 256, 256};
+  const size_t count = 8 * 256 * 256;
+  OpTester test("GroupNormalization", 21);
+  test.AddAttribute<float>("epsilon", 1e-5f);
+  test.AddAttribute<int64_t>("num_groups", 1);
+  test.AddInput<float>("X", dims, std::vector<float>(count, 1000.1f));
+  test.AddInput<float>("scale", {8}, std::vector<float>(8, 1.f));
+  test.AddInput<float>("bias", {8}, std::vector<float>(8, 0.f));
+  test.AddOutput<float>("Y", dims, std::vector<float>(count, 0.f));
+  test.SetOutputTolerance(1e-5f, 1e-5f);
   RunOnCpuAndCuda(test);
 }
 
