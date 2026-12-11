@@ -80,4 +80,24 @@ describe('OnnxruntimeModuleExample', () => {
       .toHaveText('14/14 checks passed')
       .withTimeout(120000);
   });
+
+  // Kept in this suite: a separate test file makes Detox reboot and reinstall the simulator again.
+  const itEncryptedWorkflow = process.env.ORT_RN_ENCRYPTION_E2E === '1' ? it : it.skip;
+  itEncryptedWorkflow(
+    'Encrypted compiled EPContext inference (real mobile binding): compiles, persists ciphertext, decrypts, ' +
+      'runs inference, and rejects invalid context',
+    async () => {
+      await device.launchApp({ newInstance: true });
+      if (platform === 'ios') {
+        await element(by.text('EPContext Data Read Test')).tap();
+        await element(by.text('Run Encrypted EPContext Workflow')).tap();
+      } else {
+        await element(by.label('ep-context-data-read-test-button')).tap();
+        await element(by.label('run-encrypted-ep-context')).tap();
+      }
+      await waitFor(element(by.label('encrypted-ep-context-result')))
+        .toHaveText('Encrypted compiled model/context: two inference cases and all negative controls passed')
+        .withTimeout(120000);
+    },
+  );
 });

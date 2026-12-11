@@ -108,7 +108,7 @@ Provision `ort-encryption-config.json` in `RNFS.DocumentDirectoryPath`:
 
 Run the action manually, or set `ORT_RN_ENCRYPTION_E2E=1` in the Detox runner
 environment and run
-`npx detox test --configuration <device configuration> test/EncryptedEpContext.test.js`
+`npx detox test --configuration <device configuration> -t "Encrypted compiled EPContext"`
 from `js/react_native/e2e`. The Detox test asserts
 the exact success result after two numerical cases and all negative controls.
 Without this opt-in, it is explicitly skipped. Host Jest crypto/configuration
