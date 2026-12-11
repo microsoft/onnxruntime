@@ -25,3 +25,40 @@ impractical to refactor code into a single large loop.
 **Please do not write #ifdef pragma omp in operator code**.
 
 For intra op parallelism ORT users can use either OpenMP or ORT threadpool. The choice of using OpenMP is indicated by building ORT with ```--use_openmp``` switch. For inter op parallelism, however, we always use the ORT threadpool.
+
+## Session options for tiny models
+
+For models whose single-inference time is O(100 µs – 1 ms) — e.g. MLP-scale
+robot-control policies — the default `intra_op_num_threads` is a first-order
+performance knob. Measured on a Ryzen AI Max+ 395 (Zen 5, CPU EP), median of
+400 runs after a 20-run warm-up, `inter_op_num_threads=1`, no batching:
+
+| intra_op threads | policy latency | world-model latency |
+|---:|---:|---:|
+| 1 | 1.086 ms | 1.225 ms |
+| 2 | 0.784 ms | 0.702 ms |
+| 4 | 0.464 ms | 0.416 ms |
+| 8 | 0.287 ms | 0.218 ms |
+
+3.8× and 5.6× respectively; the gain kept growing up to 8 threads for these
+shapes, so the intuition "threads do not help below ~1 ms" does not hold here.
+
+Guidance:
+
+- Benchmark `intra_op_num_threads` before assuming the default is best for
+  tiny models.
+- `intra_op_num_threads=1` is the right **baseline for fair comparisons**
+  (quantisation, model A/B), not necessarily the fastest setting.
+- The pairing matters: keep `inter_op_num_threads=1` for single-session,
+  single-request workloads.
+- On multi-tenant services, bound the thread count by request concurrency, not
+  `nproc`; oversubscription can regress (measure, do not assume).
+
+Reproduce with:
+
+```python
+so = ort.SessionOptions()
+so.intra_op_num_threads = 8   # sweep this
+so.inter_op_num_threads = 1
+sess = ort.InferenceSession(path, so, providers=["CPUExecutionProvider"])
+```
