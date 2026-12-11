@@ -28,8 +28,7 @@ parameters:
   default: true
 
 extends:
-  # This pipeline runs validation only and does not produce release artifacts.
-  template: v1/1ES.Unofficial.PipelineTemplate.yml@1esPipelines
+  template: v1/1ES.Official.PipelineTemplate.yml@1esPipelines
   parameters:
     sdl:
       codeql:
