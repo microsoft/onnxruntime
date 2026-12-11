@@ -268,6 +268,39 @@ TEST(GroupNormalizationNativeOpTest, LargeConstantGroup) {
   RunOnCpuAndCuda(test);
 }
 
+namespace {
+template <typename T>
+void RunLeadingOutlierGroup(float abs_error, float rel_error) {
+  const std::vector<int64_t> dims{1, 8, 256, 256};
+  const size_t count = 8 * 256 * 256;
+  constexpr float epsilon = 1e-5f;
+  std::vector<T> x(count, GnFromDouble<T>(1.0));
+  x[0] = GnFromDouble<T>(65504.0);
+  std::vector<double> x_ref(count);
+  for (size_t i = 0; i < count; ++i) x_ref[i] = GnToDouble(x[i]);
+  const auto y_ref = ReferenceGroupNorm(x_ref, dims, std::vector<double>(8, 1.0),
+                                        std::vector<double>(8, 0.0), 1, static_cast<double>(epsilon));
+  std::vector<T> y(count);
+  for (size_t i = 0; i < count; ++i) y[i] = GnFromDouble<T>(y_ref[i]);
+
+  OpTester test("GroupNormalization", 21);
+  test.AddAttribute<float>("epsilon", epsilon);
+  test.AddAttribute<int64_t>("num_groups", 1);
+  test.AddInput<T>("X", dims, x);
+  test.AddInput<T>("scale", {8}, std::vector<T>(8, GnFromDouble<T>(1.0)));
+  test.AddInput<T>("bias", {8}, std::vector<T>(8, GnFromDouble<T>(0.0)));
+  test.AddOutput<T>("Y", dims, y);
+  test.SetOutputAbsErr("Y", abs_error);
+  test.SetOutputRelErr("Y", rel_error);
+  RunOnCpuAndCuda(test);
+}
+}  // namespace
+
+TEST(GroupNormalizationNativeOpTest, LeadingOutlierGroup) {
+  RunLeadingOutlierGroup<float>(1e-5f, 1e-4f);
+  RunLeadingOutlierGroup<MLFloat16>(1e-3f, 1e-4f);
+}
+
 // Small hand-checked example: X = [1, 2, 3, 4] in one group of two channels with two elements each.
 // mean = 2.5, var = 1.25, (x - mean) / sqrt(var + 1e-5) = [-1.341635, -0.447212, 0.447212, 1.341635].
 // scale = [2, 1] and bias = [0, 10] are applied per channel.

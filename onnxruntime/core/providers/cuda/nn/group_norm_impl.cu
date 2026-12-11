@@ -67,9 +67,9 @@ __device__ __forceinline__ U BlockReduceSum(U v, U* partial_sums) {
 // One block per (n, group). X is (N, C, S) with S = spatial_size, so a group is the contiguous range of
 // group_size = channels_per_group * S elements starting at (n * C + group * channels_per_group) * S.
 //
-// The statistics use two passes over the group (mean, then squared deviations). The mean sums values shifted by the
-// first element to reduce precision loss for large offsets. Everything is evaluated in the compute type U (float,
-// or double when T is double or stash_type is DOUBLE): y = (x - mean) * inv_std * scale + bias, rounded once to T.
+// Pass 1 uses a compensated (Kahan) per-thread sum and combines the per-thread sums in double. A plain float sum
+// over a large group loses precision for large offsets and leading outliers, while double accumulation per element
+// is slow on GPUs with low FP64 throughput. Pass 2 sums squared deviations from that mean in U (float or double).
 template <typename T, typename U, int kBlockSize>
 __global__ void GroupNormKernel(
     const T* __restrict__ x,
@@ -82,6 +82,7 @@ __global__ void GroupNormKernel(
     const int spatial_size,
     const fast_divmod fdm_spatial,
     const U epsilon) {
+  __shared__ double double_partial_sums[kBlockSize / 32];
   __shared__ U partial_sums[kBlockSize / 32];
 
   const int n = blockIdx.x / num_groups;
@@ -93,12 +94,17 @@ __global__ void GroupNormKernel(
   const T* x_group = x + offset;
   T* y_group = y + offset;
 
-  const U shift = LoadAs<U>(x_group[0]);
   U sum = U(0);
+  U comp = U(0);  // Kahan compensation
   for (int i = threadIdx.x; i < group_size; i += kBlockSize) {
-    sum += LoadAs<U>(x_group[i]) - shift;
+    const U v = LoadAs<U>(x_group[i]) - comp;
+    const U t = sum + v;
+    comp = (t - sum) - v;
+    sum = t;
   }
-  const U mean = shift + BlockReduceSum<U, kBlockSize>(sum, partial_sums) / static_cast<U>(group_size);
+  const U mean = static_cast<U>(BlockReduceSum<double, kBlockSize>(static_cast<double>(sum) - static_cast<double>(comp),
+                                                                   double_partial_sums) /
+                                static_cast<double>(group_size));
 
   U sum_sq = U(0);
   for (int i = threadIdx.x; i < group_size; i += kBlockSize) {
