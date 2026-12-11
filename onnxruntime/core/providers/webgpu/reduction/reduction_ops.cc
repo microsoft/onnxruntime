@@ -300,17 +300,36 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const bool is_log_sum_exp = reduce_op_type_ == ReduceOpType::LogSumExp;
   // f16 is accumulated in f32 so sums, sums of squares and products don't overflow f16's range.
-  // Two-stage f32 signed sums (Sum, Mean, LogSum) split elements into low (|x| < 2^64) and
-  // scaled high (x * 2^-64 for |x| >= 2^64) lanes in vec2<f32>, preventing intermediate overflow
-  // when large opposite-sign partitions cancel to a finite result.
+  // Two-stage f32 signed sums (Sum, Mean, LogSum) use Knuth TwoSum double-float accumulation
+  // with dynamic 2^-34 scaling whenever any element has |x| >= 2^94, stored in vec4<f32>(hi, lo, scaled_flag, 0).
+  // This preserves mixed-magnitude cancellation (~48-bit mantissa) and prevents partial-sum overflow
+  // for up to 2^32 finite f32 elements without splitting values across separate magnitude lanes.
   const bool accumulate_in_f32 = is_log_sum_exp || Outputs()[0].var_type == ProgramVariableDataType::Float16;
-  const char* acc_type = use_split_magnitude_ ? "vec2<f32>" : (accumulate_in_f32 ? "f32" : "output_value_t");
+  const char* acc_type = use_compensated_f32_ ? "vec4<f32>" : (accumulate_in_f32 ? "f32" : "output_value_t");
   shader.AdditionalImplementation()
       << "alias acc_t = " << acc_type << ";\n"
       << "var<workgroup> aBestValues : array<acc_t, " << workgroup_size_ << ">;\n\n"
       << "fn DIV_CEIL(a : u32, b : u32) -> u32 {\n"
       << "  return ((a - 1u) / b + 1u);\n"
       << "}\n";
+  if (use_compensated_f32_) {
+    shader.AdditionalImplementation()
+        << "fn two_sum(a : f32, b : f32) -> vec2<f32> {\n"
+        << "  let s = a + b;\n"
+        << "  let sIsInf = (bitcast<u32>(s) & 0x7fffffffu) == 0x7f800000u;\n"
+        << "  let v = s - a;\n"
+        << "  let e = select((a - (s - v)) + (b - v), 0.0, sIsInf);\n"
+        << "  return vec2<f32>(s, e);\n"
+        << "}\n"
+        << "fn df_add(a : vec4<f32>, b : vec4<f32>) -> vec4<f32> {\n"
+        << "  let outScaled = (a.z != 0.0) || (b.z != 0.0);\n"
+        << "  let aScale = select(1.0, 0x1p-34f, outScaled && a.z == 0.0);\n"
+        << "  let bScale = select(1.0, 0x1p-34f, outScaled && b.z == 0.0);\n"
+        << "  let s = two_sum(a.x * aScale, b.x * bScale);\n"
+        << "  let t = two_sum(s.x, s.y + a.y * aScale + b.y * bScale);\n"
+        << "  return vec4<f32>(t.x, t.y, select(0.0, 1.0, outScaled), 0.0);\n"
+        << "}\n";
+  }
 
   // Tree-reduces each invocation's bestValue across the workgroup. Afterwards aBestValues[0] holds
   // the result and is visible to every invocation.
@@ -383,35 +402,43 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
     return Status::OK();
   }
 
-  if (use_split_magnitude_) {
-    shader.MainFunctionBody() << "var bestValue = vec2<f32>(0.0, 0.0);\n";
+  if (use_compensated_f32_) {
+    shader.MainFunctionBody() << "var bestValue = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n";
     if (stage_ == ReduceSharedStage::Partial) {
       shader.MainFunctionBody() << "for (var k = local_idx; k < length; k += " << workgroup_size_ << ") {\n"
-                                << "  let candidate = f32(" << input.GetByOffset("offset + k") << ");\n"
-                                << "  let isLarge = abs(candidate) >= 0x1p64f;\n"
-                                << "  bestValue.x += select(candidate, 0.0, isLarge);\n"
-                                << "  bestValue.y += select(0.0, candidate * 0x1p-64f, isLarge);\n"
+                                << "  let c = f32(" << input.GetByOffset("offset + k") << ");\n"
+                                << "  if (abs(c) >= 0x1p94f && bestValue.z == 0.0) {\n"
+                                << "    bestValue.x *= 0x1p-34f;\n"
+                                << "    bestValue.y *= 0x1p-34f;\n"
+                                << "    bestValue.z = 1.0;\n"
+                                << "  }\n"
+                                << "  let cs = select(c, c * 0x1p-34f, bestValue.z != 0.0);\n"
+                                << "  let s = two_sum(bestValue.x, cs);\n"
+                                << "  let t = two_sum(s.x, s.y + bestValue.y);\n"
+                                << "  bestValue.x = t.x;\n"
+                                << "  bestValue.y = t.y;\n"
                                 << "}\n";
     } else {
       shader.MainFunctionBody() << "for (var k = local_idx; k < length; k += " << workgroup_size_ << ") {\n"
-                                << "  bestValue += " << input.GetByOffset("offset + k") << ";\n"
+                                << "  bestValue = df_add(bestValue, " << input.GetByOffset("offset + k") << ");\n"
                                 << "}\n";
     }
-    reduce_across_workgroup("bestValue + candidate");
+    reduce_across_workgroup("df_add(bestValue, candidate)");
     shader.MainFunctionBody() << "if (local_idx == 0) {\n";
     if (stage_ == ReduceSharedStage::Partial) {
       shader.MainFunctionBody() << "  " << output.SetByOffset("outputIndex", "output_value_t(bestValue)") << ";\n";
     } else if (reduce_op_type_ == ReduceOpType::Mean) {
-      shader.MainFunctionBody() << "  let denom = f32(uniforms.reduceSize);\n"
-                                << "  let outputValue = output_value_t((bestValue.y / denom) * 0x1p64f + bestValue.x / denom);\n"
+      shader.MainFunctionBody() << "  let avgVal = (bestValue.x + bestValue.y) / f32(uniforms.reduceSize);\n"
+                                << "  let outputValue = output_value_t(select(avgVal, avgVal * 0x1p34f, bestValue.z != 0.0));\n"
                                 << "  " << output.SetByOffset("outputIndex", "outputValue") << ";\n";
     } else if (reduce_op_type_ == ReduceOpType::LogSum) {
-      shader.MainFunctionBody() << "  let combined = bestValue.x + bestValue.y * 0x1p64f;\n"
-                                << "  let scaledLog = log(bestValue.y + bestValue.x * 0x1p-64f) + 44.3614195558365f;\n"
-                                << "  let outputValue = output_value_t(select(log(combined), scaledLog, bestValue.y >= 0x1p64f));\n"
-                                << "  " << output.SetByOffset("outputIndex", "outputValue") << ";\n";
+      // 34 * ln(2) = 23.56699663903814
+      shader.MainFunctionBody() << "  let sumVal = bestValue.x + bestValue.y;\n"
+                                << "  let logVal = log(sumVal) + select(0.0, 23.56699663903814f, bestValue.z != 0.0);\n"
+                                << "  " << output.SetByOffset("outputIndex", "output_value_t(logVal)") << ";\n";
     } else {
-      shader.MainFunctionBody() << "  let outputValue = output_value_t(bestValue.x + bestValue.y * 0x1p64f);\n"
+      shader.MainFunctionBody() << "  let sumVal = bestValue.x + bestValue.y;\n"
+                                << "  let outputValue = output_value_t(select(sumVal, sumVal * 0x1p34f, bestValue.z != 0.0));\n"
                                 << "  " << output.SetByOffset("outputIndex", "outputValue") << ";\n";
     }
     shader.MainFunctionBody() << "}\n";
@@ -619,9 +646,10 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
     if (parts_per_unit > 1) {
       constexpr uint32_t kStage1WorkgroupSize = 256;
       const uint32_t stage2_workgroup_size = parts_per_unit <= 64 ? static_cast<uint32_t>(WORKGROUP_SIZE) : 256u;
-      // For f32 signed sums (Sum, Mean, LogSum), store (low, high * 2^-64) vec2<f32> partials so
-      // contiguous partitions cannot overflow to +/-inf and cancel to NaN on finite f32 inputs.
-      const bool use_split_magnitude =
+      // For f32 signed sums (Sum, Mean, LogSum), store compensated double-float + dynamic-scale
+      // vec4<f32>(hi, lo, scaled_flag, 0) partials so contiguous partitions neither overflow to
+      // +/-inf nor lose mixed-magnitude cancellation.
+      const bool use_compensated_f32 =
           input_tensor->IsDataType<float>() &&
           (reduce_op_type == ReduceOpType::Sum ||
            reduce_op_type == ReduceOpType::Mean ||
@@ -629,21 +657,21 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
       // Keep intermediate partials in f32 when reducing f16 inputs so partial sums cannot overflow f16.
       const MLDataType partial_dtype =
           input_tensor->IsDataType<MLFloat16>() ? DataTypeImpl::GetType<float>() : input_tensor->DataType();
-      const int partial_components = use_split_magnitude ? 2 : 1;
+      const int partial_components = use_compensated_f32 ? 4 : 1;
       TensorShape partial_shape =
-          use_split_magnitude
-              ? TensorShape({static_cast<int64_t>(output_size), static_cast<int64_t>(parts_per_unit), 2})
+          use_compensated_f32
+              ? TensorShape({static_cast<int64_t>(output_size), static_cast<int64_t>(parts_per_unit), 4})
               : TensorShape({static_cast<int64_t>(output_size), static_cast<int64_t>(parts_per_unit)});
       TensorShape reduced_partial_shape =
-          use_split_magnitude
+          use_compensated_f32
               ? TensorShape({static_cast<int64_t>(output_size), static_cast<int64_t>(parts_per_unit), 1})
               : partial_shape;
       Tensor partial_tensor = context.CreateGPUTensor(partial_dtype, partial_shape);
 
       const uint32_t stage1_workgroups = static_cast<uint32_t>(output_size * parts_per_unit);
       ReduceSharedProgram stage1(name_ + "Partial", reduce_op_type, kStage1WorkgroupSize,
-                                 ReduceSharedStage::Partial, use_split_magnitude);
-      stage1.CacheHint(kStage1WorkgroupSize, static_cast<int>(ReduceSharedStage::Partial), use_split_magnitude)
+                                 ReduceSharedStage::Partial, use_compensated_f32);
+      stage1.CacheHint(kStage1WorkgroupSize, static_cast<int>(ReduceSharedStage::Partial), use_compensated_f32)
           .AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank})
           .AddOutput({&partial_tensor, ProgramTensorMetadataDependency::TypeAndRank, reduced_partial_shape, partial_components})
           .SetDispatchGroupSize(stage1_workgroups)
@@ -655,8 +683,8 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
 
       const uint32_t stage2_workgroups = static_cast<uint32_t>(output_size);
       ReduceSharedProgram stage2(name_ + "Final", reduce_op_type, stage2_workgroup_size,
-                                 ReduceSharedStage::Final, use_split_magnitude);
-      stage2.CacheHint(stage2_workgroup_size, static_cast<int>(ReduceSharedStage::Final), use_split_magnitude)
+                                 ReduceSharedStage::Final, use_compensated_f32);
+      stage2.CacheHint(stage2_workgroup_size, static_cast<int>(ReduceSharedStage::Final), use_compensated_f32)
           .AddInput({&partial_tensor, ProgramTensorMetadataDependency::TypeAndRank, reduced_partial_shape, partial_components})
           .AddOutput({context.Output(0, output_shape), ProgramTensorMetadataDependency::TypeAndRank})
           .SetDispatchGroupSize(stage2_workgroups)

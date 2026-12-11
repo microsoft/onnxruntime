@@ -7380,6 +7380,41 @@ TEST(ReductionOpTest, ReduceShared_TwoStage_Float32_SignedCancellation) {
     test.ConfigEp(std::move(provider)).RunWithConfig();
   }
 }
+
+TEST(ReductionOpTest, ReduceShared_TwoStage_Float32_MixedMagnitudeCancellation) {
+  // Consecutive 256-element blocks of 2^64, -(2^64 - 2^40), -2^40, and 1, followed by 1024 zeros:
+  // exact sum is 256.0, exact mean is 256/2048 = 0.125, exact log-sum is log(256).
+  // Verifies compensated double-float accumulation preserves mixed-magnitude cancellation across
+  // ReduceSum, ReduceMean, and ReduceLogSum.
+  constexpr int64_t kBlock = 256;
+  constexpr int64_t kTotal = 2048;
+  const float p64 = std::ldexp(1.0f, 64);
+  const float p40 = std::ldexp(1.0f, 40);
+  std::vector<float> data(kTotal, 0.0f);
+  std::fill(data.begin(), data.begin() + kBlock, p64);
+  std::fill(data.begin() + kBlock, data.begin() + 2 * kBlock, -(p64 - p40));
+  std::fill(data.begin() + 2 * kBlock, data.begin() + 3 * kBlock, -p40);
+  std::fill(data.begin() + 3 * kBlock, data.begin() + 4 * kBlock, 1.0f);
+
+  const std::vector<std::tuple<const char*, int, float>> cases = {
+      {"ReduceSum", 13, 256.0f},
+      {"ReduceMean", 18, 256.0f / static_cast<float>(kTotal)},
+      {"ReduceLogSum", 18, std::log(256.0f)},
+  };
+  for (const auto& [op_name, opset, expected] : cases) {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    OpTester test(op_name, opset);
+    test.AddAttribute("keepdims", static_cast<int64_t>(1));
+    test.AddInput<float>("data", {1, kTotal}, data);
+    test.AddInput<int64_t>("axes", {1}, {1}, true);
+    test.AddOutput<float>("reduced", {1, 1}, {expected});
+    test.SetOutputAbsErr("reduced", 1e-4f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+}
 #endif
 
 TEST(ReductionOpTest, ReduceShared_TwoStage_Float16_NoIntermediateOverflow) {
