@@ -156,7 +156,7 @@ class QDQGemm(QDQOperatorBase):
             node.input[1], default_axis=0 if is_B_transposed(node) else 1
         )
         if is_weight_per_channel:
-            self.quantizer.quantize_weight_tensor_per_channel(node.input[1], weight_axis)
+            self.quantizer.quantize_weight_tensor_per_channel(node.input[1], weight_axis, node.name)
         else:
             self.quantizer.quantize_weight_tensor(node.input[1])
 
