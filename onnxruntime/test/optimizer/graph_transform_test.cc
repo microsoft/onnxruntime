@@ -10484,6 +10484,38 @@ TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaFloat16ScaleUnder
       std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
       TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, CheckVitAttentionUnfused));
 }
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaFloat32ScaleUnderflowNotFused) {
+  // Two normal FLOAT32 pre-scales of 2^-65 combine to 2^-130, which is subnormal in FLOAT32 and
+  // can be flushed to zero on the GPU, zeroing all logits. Must not fuse.
+  auto build = [](ModelTestBuilder& builder) {
+    auto* q = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 4, 64, 8}});
+    auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 4, 64, 8}});
+    auto* v = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 4, 64, 8}});
+    const float tiny_scale = std::ldexp(1.0f, -65);
+    auto* q_scale = builder.MakeScalarInitializer<float>(tiny_scale);
+    auto* k_scale = builder.MakeScalarInitializer<float>(tiny_scale);
+    auto* q_scaled = builder.MakeIntermediate();
+    auto* k_t = builder.MakeIntermediate();
+    auto* k_scaled = builder.MakeIntermediate();
+    auto* qk = builder.MakeIntermediate();
+    auto* probs = builder.MakeIntermediate();
+    auto* ctx = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+
+    builder.AddNode("Mul", {q, q_scale}, {q_scaled});
+    builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+    builder.AddNode("Mul", {k_t, k_scale}, {k_scaled});
+    builder.AddNode("MatMul", {q_scaled, k_scaled}, {qk});
+    builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+    builder.AddNode("MatMul", {probs, v}, {ctx});
+    builder.AddNode("Identity", {ctx}, {output});
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build, 17, *logger_,
+      std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, CheckVitAttentionUnfused));
+}
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 // Current-opset regression tests for fusion optimizers.

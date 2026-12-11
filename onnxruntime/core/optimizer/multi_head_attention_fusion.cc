@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <optional>
 
 #include "core/common/float16.h"
@@ -190,11 +191,15 @@ bool TryFuse4DSdpa(Graph& graph, Node& softmax, const Node& qk_matmul, const Nod
     return false;
   }
   // FlashAttention converts uniforms.alpha to the input element type before scaling Q.
-  // Reject folded scales that underflow to zero (or subnormal, which GPUs may flush to zero) in FLOAT16,
-  // e.g. two 2^-13 pre-scales combining to 2^-26, which would zero all logits and make attention uniform.
+  // Reject folded scales that underflow to zero or subnormal (which GPUs may flush to zero) in the
+  // input type (e.g. two 2^-13 FLOAT16 pre-scales -> 2^-26, or two 2^-65 FLOAT32 pre-scales -> 2^-130),
+  // which would zero all logits and make attention uniform.
   constexpr float kMinNormalFloat16 = 6.103515625e-5f;  // 2^-14
-  if (elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 &&
-      (MLFloat16(scale).ToFloat() == 0.0f || std::abs(scale) < kMinNormalFloat16)) {
+  if (elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) {
+    if (MLFloat16(scale).ToFloat() == 0.0f || std::abs(scale) < kMinNormalFloat16) {
+      return false;
+    }
+  } else if (std::abs(scale) < std::numeric_limits<float>::min()) {
     return false;
   }
 
