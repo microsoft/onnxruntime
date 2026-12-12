@@ -1,0 +1,48 @@
+name: Nightly Checks
+
+on:
+  # TODO: Remove before merging. Temporary trigger to test this workflow in its PR.
+  pull_request:
+  schedule:
+    - cron: "0 9 * * *" # Daily at 09:00 UTC
+  workflow_dispatch:
+    inputs:
+      run_action_pin_validation:
+        description: Run GitHub Actions pin validation
+        type: boolean
+        default: true
+      run_webgpu_shader_validation:
+        description: Run WebGPU shader validation
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  action_pin_validation:
+    name: GitHub Actions pin validation
+    # Inputs are only set for manual runs, so other events run every check.
+    if: github.event_name != 'workflow_dispatch' || inputs.run_action_pin_validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Unlike the Lint workflow's --no-api check, this verifies that version comments match their commits.
+      - name: Verify action SHA pins and version comments
+        uses: suzuki-shunsuke/pinact-action@896d595f299e71d65b9d28349d6956abe144390a # v3.0.0
+        with:
+          fix: "false"
+          verify: "true"
+
+  webgpu_shader_validation:
+    name: WebGPU shader validation
+    if: github.event_name != 'workflow_dispatch' || inputs.run_webgpu_shader_validation
+    uses: ./.github/workflows/webgpu_shader_validation.yml
