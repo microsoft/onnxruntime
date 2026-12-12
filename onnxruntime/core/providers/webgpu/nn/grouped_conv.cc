@@ -15,8 +15,27 @@ namespace webgpu {
 // output and the input-channel loop collapses. Everything is indexed in whole channel vectors,
 // which is what makes this form worth separating - the general path below must index x one scalar
 // channel at a time.
-static std::string CalculateResultDepthwiseVec(const ShaderVariableHelper& x, const ShaderVariableHelper& w) {
+static std::string CalculateResultDepthwiseVec(const ShaderVariableHelper& x, const ShaderVariableHelper& w,
+                                               uint32_t kernel_height, uint32_t kernel_width) {
   std::stringstream ss;
+  if (kernel_height) {
+    ss << "let x_row_base = batch * uniforms.x_shape[1];\n"
+       << "let w_plane = uniforms.w_shape[2] * uniforms.w_shape[3];\n";
+    for (uint32_t row = 0; row < kernel_height; ++row) {
+      ss << "{ let xHeight = xRCCorner.x + " << row << " * i32(uniforms.dilations[0]);\n"
+         << "if (xHeight >= 0 && xHeight < i32(uniforms.x_shape[1])) {\n"
+         << "let x_base = ((x_row_base + u32(xHeight)) * uniforms.x_shape[2]) * uniforms.x_shape[3] + output_channel;\n";
+      for (uint32_t col = 0; col < kernel_width; ++col) {
+        ss << "{ let xWidth = xRCCorner.y + " << col << " * i32(uniforms.dilations[1]);\n"
+           << "if (xWidth >= 0 && xWidth < i32(uniforms.x_shape[2])) {\n"
+           << "value += " << x.GetByOffset("x_base + u32(xWidth) * uniforms.x_shape[3]")
+           << " * " << w.GetByOffset(std::to_string(row * kernel_width + col) + "u * w_plane + output_channel")
+           << ";\n}}\n";
+      }
+      ss << "}}\n";
+    }
+    return ss.str();
+  }
   // Offsets are stepped rather than rebuilt: only the width index changes inside the inner loop,
   // and it moves by one channel vector, so a tap costs one multiply-add instead of the full
   // four-dimensional index construction. This kernel does nine of them per output for a 3x3 and is
@@ -117,7 +136,7 @@ Status GroupedConvProgram::GenerateShaderCode(ShaderHelper& shader) const {
                                "vec2<i32>(i32(uniforms.pads[0]), i32(uniforms.pads[1]));\n"
                             << "var value: output_value_t = output_value_t(0);\n";
   if (depthwise_vec_) {
-    shader.MainFunctionBody() << CalculateResultDepthwiseVec(x, w);
+    shader.MainFunctionBody() << CalculateResultDepthwiseVec(x, w, unroll_kernel_height_, unroll_kernel_width_);
   } else {
     shader.MainFunctionBody()
         << "let group_id = output_channel * uniforms.components / uniforms.output_channels_per_group;\n"
