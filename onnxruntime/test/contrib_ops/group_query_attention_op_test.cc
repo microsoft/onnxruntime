@@ -8876,6 +8876,7 @@ TEST(GroupQueryAttentionTest, WebGPU_Softcap_PathsAndOrdering) {
       // Non-flash (smooth_softmax=1): softcap-before-bias + window + fp16 cancelling multiply.
       {"NonFlash_Smooth_F32", 1, 8, 6, 4, 2, 16, 1.5f, 0.5f, 3.0f, 5, true, true, false, false, false},
       {"NonFlash_CancelF16", 1, 6, 4, 2, 1, 16, 1.5f, 0.5f, 1.0f, -1, true, true, false, true, true},
+      {"NonFlash_CancelF16_NoSoftcap", 1, 6, 4, 2, 1, 16, 0.0f, 0.5f, 1.0f, -1, true, true, false, true, true},
       // Default / negative softcap disabled across prefill, split-reduce, and non-flash.
       {"Disabled_Prefill_Zero", 1, 32, 0, 2, 1, 32, 0.0f, 0.5f, 2.0f, -1, false, true, false, false, false},
       {"Disabled_SplitReduce_Neg", 1, 4, 4, 2, 1, 32, -5.0f, 0.5f, 2.0f, -1, false, true, false, false, false},
@@ -8886,6 +8887,54 @@ TEST(GroupQueryAttentionTest, WebGPU_Softcap_PathsAndOrdering) {
     SCOPED_TRACE(c.name);
     RunWebGpuSoftcapCase(c, seed++);
   }
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_NonFlash_FP16_SoftcapLargeBiasPrecision) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) GTEST_SKIP() << "WebGPU EP not available";
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+  if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId())
+           .DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+    GTEST_SKIP() << "Requires shader-f16";
+  }
+#else
+  GTEST_SKIP() << "Requires direct WebGPU context feature check";
+#endif
+  // At bias = 4096 (FP16 ULP = 4), FP16 probs would round 4096 + tanh(10) (~4097) back to 4096
+  // and collapse softmax output from ~0.731 to 0.5.
+  constexpr int seq = 2, heads = 1, kv_heads = 1, dim = 16;
+  std::vector<float> q(seq * heads * dim, 0.0f);
+  std::vector<float> k(seq * kv_heads * dim, 0.0f);
+  std::vector<float> v(seq * kv_heads * dim, 0.0f);
+  q[0] = 1.0f;
+  q[dim] = 1.0f;
+  k[dim] = 10.0f;
+  std::fill_n(v.begin() + dim, dim, 1.0f);
+  std::vector<float> bias(seq * seq, 4096.0f);
+  std::vector<float> expected(seq * heads * dim, 0.0f);
+  const float p1 = 1.0f / (1.0f + std::exp(-std::tanh(10.0f)));
+  std::fill_n(expected.begin() + dim, dim, p1);
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", kv_heads);
+  tester.AddAttribute<float>("scale", 1.0f);
+  tester.AddAttribute<float>("softcap", 1.0f);
+  tester.AddAttribute<int64_t>("smooth_softmax", 1);
+  tester.AddInput<MLFloat16>("query", {1, seq, heads * dim}, ToFloat16(q));
+  tester.AddInput<MLFloat16>("key", {1, seq, kv_heads * dim}, ToFloat16(k));
+  tester.AddInput<MLFloat16>("value", {1, seq, kv_heads * dim}, ToFloat16(v));
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddInput<int32_t>("seqlens_k", {1}, {seq - 1});
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {seq}, /*is_initializer=*/true);
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<int64_t>();
+  tester.AddInput<MLFloat16>("attention_bias", {1, heads, seq, seq}, ToFloat16(bias));
+  tester.AddOutput<MLFloat16>("output", {1, seq, heads * dim}, ToFloat16(expected));
+  tester.SetOutputAbsErr("output", 0.01f);
+  RunOnWebGpu(tester, std::move(ep));
 }
 
 #endif  // USE_WEBGPU
