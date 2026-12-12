@@ -93,7 +93,16 @@ void ComputeJob(
       }
     }
 
-    if (MlasLayerNormF32(
+#if defined(MLAS_TARGET_RISCV64)
+    // MlasLayerNormKernelRvv uses E[x^2] - mean^2 for full normalization, which can suffer
+    // catastrophic cancellation on large-offset inputs; keep full normalization on the scalar
+    // Welford fallback on RVV.
+    const bool use_mlas = simplified;
+#else
+    const bool use_mlas = true;
+#endif
+    if (use_mlas &&
+        MlasLayerNormF32(
             p_output,
             gamma_data,
             simplified ? nullptr : beta_data,
