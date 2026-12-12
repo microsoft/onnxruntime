@@ -155,54 +155,53 @@ void ComputeJob(
         p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h] + beta_data[h];
       }
     }
-    return;
-  }
+  } else {
+    T mean(0.0f);
+    T M2(0.0f);
+    T sum_sq(0.0f);
 
-  T mean(0.0f);
-  T M2(0.0f);
-  T sum_sq(0.0f);
+    for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+      T val = p_input[h] + p_skip[h];
 
-  for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
-    T val = p_input[h] + p_skip[h];
+      if (nullptr != bias_data) {
+        val += bias_data[h];
+      }
 
-    if (nullptr != bias_data) {
-      val += bias_data[h];
+      if (nullptr != p_skip_input_bias_add_output) {
+        p_skip_input_bias_add_output[h] = val;
+      }
+
+      p_output[h] = val;
+      if (simplified) {
+        sum_sq += val * val;
+      } else {
+        T delta = val - mean;
+        mean += delta / static_cast<T>(h + 1);
+        T delta2 = val - mean;
+        M2 += delta * delta2;
+      }
     }
 
-    if (nullptr != p_skip_input_bias_add_output) {
-      p_skip_input_bias_add_output[h] = val;
+    const T std_dev = simplified
+                          ? sqrt(sum_sq / hidden_size + epsilon)
+                          : sqrt(M2 / hidden_size + epsilon);
+
+    if (mean_data != nullptr) {
+      // Simplified normalization has no centering term.
+      mean_data[task_idx] = simplified ? 0.0f : static_cast<float>(mean);
+    }
+    if (inv_std_var_data != nullptr) {
+      inv_std_var_data[task_idx] = static_cast<float>(1 / std_dev);
     }
 
-    p_output[h] = val;
-    if (simplified) {
-      sum_sq += val * val;
-    } else {
-      T delta = val - mean;
-      mean += delta / static_cast<T>(h + 1);
-      T delta2 = val - mean;
-      M2 += delta * delta2;
-    }
-  }
-
-  const T std_dev = simplified
-                        ? sqrt(sum_sq / hidden_size + epsilon)
-                        : sqrt(M2 / hidden_size + epsilon);
-
-  if (mean_data != nullptr) {
-    // Simplified normalization has no centering term.
-    mean_data[task_idx] = simplified ? 0.0f : static_cast<float>(mean);
-  }
-  if (inv_std_var_data != nullptr) {
-    inv_std_var_data[task_idx] = static_cast<float>(1 / std_dev);
-  }
-
-  for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
-    if (simplified) {
-      p_output[h] = p_output[h] / std_dev * gamma_data[h];
-    } else if (nullptr == beta_data) {
-      p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h];
-    } else {
-      p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h] + beta_data[h];
+    for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+      if (simplified) {
+        p_output[h] = p_output[h] / std_dev * gamma_data[h];
+      } else if (nullptr == beta_data) {
+        p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h];
+      } else {
+        p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h] + beta_data[h];
+      }
     }
   }
 }
