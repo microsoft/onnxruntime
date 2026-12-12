@@ -4229,6 +4229,41 @@ TEST(MathOpTest, Tan) {
   TrigFloatTest<::tanf>(test, {-100.0f, -50.0f, 0.0f, 50.0f, 100.0f});
 }
 
+TEST(MathOpTest, TanDouble) {
+  OpTester test("Tan");
+  TrigDoubleTest<::tan>(test, {1.1, -1.1, 2.2, -2.2});
+}
+
+TEST(MathOpTest, TanFloat16) {
+  if (DefaultCudaExecutionProvider().get() != nullptr) {  // MLFloat16 type not supported on CPU
+    OpTester test("Tan");
+    TrigFloat16Test<::tanf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+  }
+}
+
+TEST(MathOpTest, Tan_Opset22) {
+  OpTester test("Tan", 22);
+  TrigFloatTest<::tanf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+}
+
+#ifdef USE_CUDA
+TEST(MathOpTest, Tan_BFloat16_Opset22_CUDA) {
+  if (!HasCudaEnvironment(530)) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+
+  OpTester test("Tan", 22);
+  std::vector<int64_t> dims{4};
+  test.AddInput<BFloat16>("input", dims, MakeBFloat16({1.1f, -1.1f, 2.2f, -2.2f}));
+  test.AddOutput<BFloat16>("output", dims, MakeBFloat16({std::tan(1.1f), std::tan(-1.1f), std::tan(2.2f), std::tan(-2.2f)}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
+
 TEST(MathOpTest, Asin) {
   OpTester test("Asin");
   float abs_error =
@@ -4252,20 +4287,160 @@ TEST(MathOpTest, Atan) {
   TrigFloatTest<::atanf>(test, {-10.0f, -5.0f, 0.0f, 5.0f, 10.0f});
 }
 
+TEST(MathOpTest, AtanDouble) {
+  OpTester test("Atan", 9);
+  TrigDoubleTest<::atan>(test, {1.1, -1.1, 2.2, -2.2});
+}
+
+TEST(MathOpTest, AtanFloat16) {
+  if (DefaultCudaExecutionProvider().get() != nullptr) {  // MLFloat16 type not supported on CPU
+    OpTester test("Atan", 9);
+    TrigFloat16Test<::atanf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+  }
+}
+
+TEST(MathOpTest, Atan_Opset22) {
+  OpTester test("Atan", 22);
+  TrigFloatTest<::atanf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+}
+
+#ifdef USE_CUDA
+TEST(MathOpTest, Atan_BFloat16_Opset22_CUDA) {
+  if (!HasCudaEnvironment(530)) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+
+  OpTester test("Atan", 22);
+  std::vector<int64_t> dims{4};
+  test.AddInput<BFloat16>("input", dims, MakeBFloat16({1.1f, -1.1f, 2.2f, -2.2f}));
+  test.AddOutput<BFloat16>("output", dims, MakeBFloat16({std::atan(1.1f), std::atan(-1.1f), std::atan(2.2f), std::atan(-2.2f)}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
+
 TEST(MathOpTest, Sinh) {
   OpTester test("Sinh", 9);
   TrigFloatTest<::sinhf>(test, {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f});
 }
+
+TEST(MathOpTest, SinhDouble) {
+  OpTester test("Sinh", 9);
+  TrigDoubleTest<::sinh>(test, {1.1, -1.1, 2.2, -2.2});
+}
+
+TEST(MathOpTest, SinhFloat16) {
+  if (DefaultCudaExecutionProvider().get() != nullptr) {  // MLFloat16 type not supported on CPU
+    OpTester test("Sinh", 9);
+    TrigFloat16Test<::sinhf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+  }
+}
+
+TEST(MathOpTest, Sinh_Opset22) {
+  OpTester test("Sinh", 22);
+  TrigFloatTest<::sinhf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+}
+
+#ifdef USE_CUDA
+TEST(MathOpTest, Sinh_BFloat16_Opset22_CUDA) {
+  if (!HasCudaEnvironment(530)) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+
+  OpTester test("Sinh", 22);
+  std::vector<int64_t> dims{4};
+  test.AddInput<BFloat16>("input", dims, MakeBFloat16({1.1f, -1.1f, 2.2f, -2.2f}));
+  test.AddOutput<BFloat16>("output", dims, MakeBFloat16({std::sinh(1.1f), std::sinh(-1.1f), std::sinh(2.2f), std::sinh(-2.2f)}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
 
 TEST(MathOpTest, Cosh) {
   OpTester test("Cosh", 9);
   TrigFloatTest<::coshf>(test, {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f});
 }
 
+TEST(MathOpTest, CoshDouble) {
+  OpTester test("Cosh", 9);
+  TrigDoubleTest<::cosh>(test, {1.1, -1.1, 2.2, -2.2});
+}
+
+TEST(MathOpTest, CoshFloat16) {
+  if (DefaultCudaExecutionProvider().get() != nullptr) {  // MLFloat16 type not supported on CPU
+    OpTester test("Cosh", 9);
+    TrigFloat16Test<::coshf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+  }
+}
+
+TEST(MathOpTest, Cosh_Opset22) {
+  OpTester test("Cosh", 22);
+  TrigFloatTest<::coshf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+}
+
+#ifdef USE_CUDA
+TEST(MathOpTest, Cosh_BFloat16_Opset22_CUDA) {
+  if (!HasCudaEnvironment(530)) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+
+  OpTester test("Cosh", 22);
+  std::vector<int64_t> dims{4};
+  test.AddInput<BFloat16>("input", dims, MakeBFloat16({1.1f, -1.1f, 2.2f, -2.2f}));
+  test.AddOutput<BFloat16>("output", dims, MakeBFloat16({std::cosh(1.1f), std::cosh(-1.1f), std::cosh(2.2f), std::cosh(-2.2f)}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
+
 TEST(MathOpTest, Asinh) {
   OpTester test("Asinh", 9);
   TrigFloatTest<::asinhf>(test, {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f});
 }
+
+TEST(MathOpTest, AsinhDouble) {
+  OpTester test("Asinh", 9);
+  TrigDoubleTest<::asinh>(test, {1.1, -1.1, 2.2, -2.2});
+}
+
+TEST(MathOpTest, AsinhFloat16) {
+  if (DefaultCudaExecutionProvider().get() != nullptr) {  // MLFloat16 type not supported on CPU
+    OpTester test("Asinh", 9);
+    TrigFloat16Test<::asinhf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+  }
+}
+
+TEST(MathOpTest, Asinh_Opset22) {
+  OpTester test("Asinh", 22);
+  TrigFloatTest<::asinhf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+}
+
+#ifdef USE_CUDA
+TEST(MathOpTest, Asinh_BFloat16_Opset22_CUDA) {
+  if (!HasCudaEnvironment(530)) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+
+  OpTester test("Asinh", 22);
+  std::vector<int64_t> dims{4};
+  test.AddInput<BFloat16>("input", dims, MakeBFloat16({1.1f, -1.1f, 2.2f, -2.2f}));
+  test.AddOutput<BFloat16>("output", dims, MakeBFloat16({std::asinh(1.1f), std::asinh(-1.1f), std::asinh(2.2f), std::asinh(-2.2f)}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
 
 TEST(MathOpTest, Acosh) {
   OpTester test("Acosh", 9);
