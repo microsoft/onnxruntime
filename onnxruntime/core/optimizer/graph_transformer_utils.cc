@@ -365,6 +365,9 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
 
       const InlinedHashSet<std::string_view> cpu_cuda_eps = {onnxruntime::kCpuExecutionProvider,
                                                              onnxruntime::kCudaExecutionProvider};
+      const InlinedHashSet<std::string_view> cpu_cuda_webgpu_eps = {onnxruntime::kCpuExecutionProvider,
+                                                                    onnxruntime::kCudaExecutionProvider,
+                                                                    onnxruntime::kWebGpuExecutionProvider};
       const InlinedHashSet<std::string_view> cpu_cuda_dml_eps = {onnxruntime::kCpuExecutionProvider,
                                                                  onnxruntime::kCudaExecutionProvider,
                                                                  onnxruntime::kDmlExecutionProvider};
@@ -418,7 +421,7 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
 
       transformers.emplace_back(std::make_unique<GeluFusion>(cpu_cuda_dml_webgpu_eps, level));
       transformers.emplace_back(std::make_unique<LayerNormFusion>(cpu_cuda_dml_webgpu_eps, level));
-      transformers.emplace_back(std::make_unique<SimplifiedLayerNormFusion>(cpu_cuda_eps));
+      transformers.emplace_back(std::make_unique<SimplifiedLayerNormFusion>(cpu_cuda_webgpu_eps));
       transformers.emplace_back(std::make_unique<AttentionFusion>(cpu_cuda_dml_eps));
       // With KV-cache quantization configured, WebGPU MultiHeadAttention quantizes K/V even without a cache and
       // rejects some head sizes, so a fused attention would lose precision or fail where the unfused graph runs.
