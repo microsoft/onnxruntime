@@ -10,6 +10,8 @@
 
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/program.h"
+#include "core/providers/webgpu/program_cache_key.h"
+#include <cstring>
 #include "core/providers/webgpu/string_utils.h"
 #include "core/providers/webgpu/string_macros.h"
 #include "core/providers/webgpu/webgpu_context.h"
@@ -621,11 +623,44 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
       std::any_of(program_.UniformVariables().cbegin(),
                   program_.UniformVariables().cend(),
                   [](const ProgramUniformVariableValue& x) { return x.length > 0; })) {
+    const bool specialize_uniforms = ShouldSpecializeUniforms(program_);
+    InlinedHashMap<std::string, ProgramUniformVariableValue> static_values;
+    if (specialize_uniforms) {
+      const auto capture_shape = [&](const auto& variable) {
+        if (variable->rank_ == 0 || !(variable->usage_ & ShaderUsage::UseUniform) ||
+            !(variable->usage_ & ShaderUsage::UseShapeAndStride)) return;
+        InlinedVector<uint32_t> dimensions, strides;
+        for (auto d : variable->dims_.GetDims()) dimensions.push_back(narrow<uint32_t>(d));
+        for (int i = 1; i < variable->rank_; ++i) strides.push_back(narrow<uint32_t>(variable->dims_.SizeFromDimension(i)));
+        static_values.emplace(variable->name_ + "_shape", ProgramUniformVariableValue{gsl::span<const uint32_t>(dimensions)});
+        if (!strides.empty()) {
+          static_values.emplace(variable->name_ + "_stride", ProgramUniformVariableValue{gsl::span<const uint32_t>(strides)});
+        }
+      };
+      for (const auto& variable : input_vars_) capture_shape(variable);
+      for (const auto& variable : output_vars_) capture_shape(variable);
+      for (const auto& variable : indices_vars_) capture_shape(variable);
+      for (size_t i = 0; i < program_.Inputs().size(); ++i) {
+        if (program_.Inputs()[i].is_buffer_view) {
+          static_values.emplace(input_vars_[i]->name_ + "_offset", program_.Inputs()[i].buffer_offset_in_elements);
+        }
+      }
+      for (size_t i = 0; i < program_.Outputs().size(); ++i) {
+        if (program_.Outputs()[i].is_buffer_view) {
+          static_values.emplace(output_vars_[i]->name_ + "_offset", program_.Outputs()[i].buffer_offset_in_elements);
+        }
+      }
+      for (size_t i = 0; i < program_.UniformVariables().size(); ++i) {
+        static_values.emplace(program_metadata_.uniform_variables[i].name, program_.UniformVariables()[i]);
+      }
+    }
+    OStringStream constant_initializer(256);
+    bool first_constant = true;
     bool first = true;
     ss << "struct Uniforms {";
 
     // lambda append_uniform is used to append one uniform variable to the uniform struct
-    auto append_uniform = [&ss, &first](std::string_view name, ProgramUniformVariableDataType data_type, size_t length) {
+    auto append_uniform = [&](std::string_view name, ProgramUniformVariableDataType data_type, size_t length) {
       if (length == 0) {
         return;
       }
@@ -663,6 +698,40 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
         ss << "vec" << length << "<" << data_type << ">";
       } else {
         ss << data_type;
+      }
+      if (specialize_uniforms) {
+        if (!first_constant) constant_initializer << ", ";
+        first_constant = false;
+        const auto& data = static_values.at(std::string(name)).data;
+        const auto scalar = [&](size_t index) {
+          uint32_t bits = 0;
+          const size_t offset = index * sizeof(bits);
+          if (offset < data.size()) std::memcpy(&bits, data.data() + offset, std::min(sizeof(bits), data.size() - offset));
+          if (data_type == ProgramUniformVariableDataType::Float32 || data_type == ProgramUniformVariableDataType::Int32) {
+            constant_initializer << "bitcast<" << data_type << ">(" << bits << "u)";
+          } else {
+            constant_initializer << bits << "u";
+          }
+        };
+        const auto vector = [&](size_t start, size_t count) {
+          if (count > 1) constant_initializer << "vec" << count << '<' << data_type << ">(";
+          for (size_t i = 0; i < count; ++i) {
+            if (i) constant_initializer << ", ";
+            scalar(start + i);
+          }
+          if (count > 1) constant_initializer << ')';
+        };
+        if (length > 4) {
+          const size_t count = (length + 3) / 4;
+          constant_initializer << "array<vec4<" << data_type << ">, " << count << ">(";
+          for (size_t i = 0; i < count; ++i) {
+            if (i) constant_initializer << ", ";
+            vector(i * 4, 4);
+          }
+          constant_initializer << ')';
+        } else {
+          vector(0, length);
+        }
       }
     };
 
@@ -717,7 +786,8 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
 
     ss << "\n};\n"
           "@group(0) @binding("
-       << binding_index << ") var<uniform> uniforms: Uniforms;\n";
+       << binding_index << ") var<uniform> " << (specialize_uniforms ? "uniforms_buffer" : "uniforms") << ": Uniforms;\n";
+    if (specialize_uniforms) ss << "const uniforms = Uniforms(" << std::move(constant_initializer).str() << ");\n";
   }
 
   //
