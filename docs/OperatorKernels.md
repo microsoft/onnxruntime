@@ -1177,6 +1177,8 @@ The **OpSet Version** column uses the following notation:
 |NGramHashMapping|*in* input_ids:**M**<br> *in* multipliers:**M**<br> *in* vocab_sizes:**M**<br> *in* past_ids:**M**<br> *in* head_offsets:**M**<br> *in* eos_token_id:**M**<br> *in* segment_ids:**tensor(int32)**<br> *out* hash_ids:**M**<br> *out* present_ids:**M**|1+|**M** = tensor(int32), tensor(int64)|
 |NGramRepeatBlock|*in* input_ids:**Tid**<br> *in* scores:**T**<br> *out* scores_out:**T**|1+|**T** = tensor(float)<br/> **Tid** = tensor(int64)|
 |NhwcConv|*in* X:**T**<br> *in* W:**T**<br> *in* B:**T**<br> *out* Y:**T**|1+|**T** = tensor(float), tensor(float16)|
+|OrderedMatrixReduce128|*in* X:**T**<br> *out* Y:**T**|1+|**T** = tensor(float)|
+|OrderedRowReduce|*in* X:**T**<br> *out* Y:**T**|1+|**T** = tensor(float)|
 |PackedAttention|*in* input:**T**<br> *in* weights:**T**<br> *in* bias:**T**<br> *in* token_offset:**M**<br> *in* cumulative_sequence_length:**M**<br> *in* attention_bias:**T**<br> *out* output:**T**|1+|**T** = tensor(float), tensor(float16)|
 |PackedAttentionProjection|*in* in_q:**T**<br> *in* in_k:**T**<br> *in* in_v:**T**<br> *in* wq:**TU8**<br> *in* wk:**TU8**<br> *in* wv:**TU8**<br> *in* wr:**TU8**<br> *in* wgate:**TU8**<br> *in* wsink:**TU8**<br> *in* k_conv_proj:**T**<br> *in* v_conv_proj:**T**<br> *out* q_raw:**T**<br> *out* kv_cat:**T**<br> *out* r_raw:**T**<br> *out* gate_raw:**T**<br> *out* sink_raw:**T**<br> *out* kvd_3d:**T**|1+|**T** = tensor(bfloat16)<br/> **TU8** = tensor(uint8)|
 |PackedMultiHeadAttention|*in* query:**T**<br> *in* key:**T**<br> *in* value:**T**<br> *in* bias:**T**<br> *in* token_offset:**M**<br> *in* cumulative_sequence_length:**M**<br> *in* attention_bias:**T**<br> *out* output:**T**|1+|**T** = tensor(float), tensor(float16)|
