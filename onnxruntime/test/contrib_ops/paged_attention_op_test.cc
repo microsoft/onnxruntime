@@ -34,6 +34,10 @@
 #include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/test_environment.h"
 
+#ifdef USE_WEBGPU
+#include "test/providers/webgpu/flash_attention_test_utils.h"
+#endif
+
 namespace onnxruntime {
 namespace test {
 
@@ -49,6 +53,10 @@ int CacheIndex(int block_id, int slot_in_block, int kv_head, int dim,
 
 namespace {
 
+enum class EndToEndInputs { Default,
+                            PageAndHeadValues,
+                            LargeScores };
+
 struct EndToEndCase {
   int batch_size = 1;
   int token_count = 1;
@@ -60,6 +68,8 @@ struct EndToEndCase {
   int max_num_blocks_per_seq = 1;
   float scale = 0.0f;  // 0 means kernel default = 1/sqrt(head_size)
   bool is_causal = true;
+  int local_window_size = -1;
+  EndToEndInputs inputs = EndToEndInputs::Default;
   std::vector<int32_t> cumulative_seqlens_q;
   std::vector<int32_t> past_seqlens;
   std::vector<int32_t> block_table;
@@ -108,15 +118,15 @@ struct IoBindingCase {
 
 // Masked positions get zero probability. Uses fp32 throughout to establish a
 // reference the fp16 kernel is compared against with a loose tolerance.
-void MaskedSoftmax(std::vector<float>& scores, int valid_key_end) {
+void MaskedSoftmax(std::vector<float>& scores, int valid_key_end, int valid_key_start = 0) {
   const int len = static_cast<int>(scores.size());
   float max_val = -std::numeric_limits<float>::infinity();
-  for (int i = 0; i < valid_key_end && i < len; ++i) {
+  for (int i = valid_key_start; i < valid_key_end && i < len; ++i) {
     max_val = std::max(max_val, scores[i]);
   }
   float sum = 0.0f;
   for (int i = 0; i < len; ++i) {
-    if (i >= valid_key_end) {
+    if (i < valid_key_start || i >= valid_key_end) {
       scores[i] = 0.0f;
     } else {
       scores[i] = std::exp(scores[i] - max_val);
@@ -129,7 +139,8 @@ void MaskedSoftmax(std::vector<float>& scores, int valid_key_end) {
   }
 }
 
-void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> execution_provider) {
+void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> execution_provider,
+                     const RunOptions* run_options = nullptr) {
   ASSERT_EQ(c.cumulative_seqlens_q.size(), static_cast<size_t>(c.batch_size + 1));
   ASSERT_EQ(c.past_seqlens.size(), static_cast<size_t>(c.batch_size));
   ASSERT_EQ(c.block_table.size(), static_cast<size_t>(c.batch_size * c.max_num_blocks_per_seq));
@@ -158,6 +169,22 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
   for (int i = 0; i < cache_elems; ++i) {
     key_cache_f[i] = 0.01f * static_cast<float>((i % 9) - 4);
     value_cache_f[i] = 0.02f * static_cast<float>((i % 13) - 6);
+  }
+  if (c.inputs == EndToEndInputs::PageAndHeadValues) {
+    // Keep the output away from zero and make physical pages and KV heads distinguishable.
+    for (int i = 0; i < cache_elems; ++i) {
+      const int block = i / (c.block_size * kv_hidden_size);
+      const int kv_head = i / c.head_size % c.kv_num_heads;
+      value_cache_f[i] += 0.25f * static_cast<float>(block + 1) + 2.0f * static_cast<float>(kv_head);
+    }
+    for (size_t i = 0; i < value_f.size(); ++i) {
+      const auto kv_head = i / c.head_size % c.kv_num_heads;
+      value_f[i] += 1.75f + 2.0f * static_cast<float>(kv_head);
+    }
+  } else if (c.inputs == EndToEndInputs::LargeScores) {
+    std::fill(query_f.begin(), query_f.end(), 128.0f);
+    std::fill(key_f.begin(), key_f.end(), 128.0f);
+    std::fill(value_f.begin(), value_f.end(), 1.0f);
   }
 
   const float scale = c.scale != 0.0f ? c.scale : 1.0f / std::sqrt(static_cast<float>(c.head_size));
@@ -225,6 +252,7 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
       const int t = cum_lo + local_tok;
       const int q_pos = past + local_tok;  // Absolute position in the KV window.
       const int valid_key_end = c.is_causal ? q_pos + 1 : total_kv_len;
+      const int valid_key_start = c.local_window_size > 0 ? std::max(0, q_pos + 1 - c.local_window_size) : 0;
       for (int n_q = 0; n_q < c.num_heads; ++n_q) {
         const int h_kv = n_q / gqa_factor;
 
@@ -239,12 +267,12 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
           }
           scores[s] = dot * scale;
         }
-        MaskedSoftmax(scores, valid_key_end);
+        MaskedSoftmax(scores, valid_key_end, valid_key_start);
 
         // out[t, n_q * head_size + d] = sum_s scores[s] * v[s, d]
         for (int d = 0; d < c.head_size; ++d) {
           float acc = 0.0f;
-          for (int s = 0; s < valid_key_end; ++s) {
+          for (int s = valid_key_start; s < valid_key_end; ++s) {
             const float v = v_window[(h_kv * total_kv_len + s) * c.head_size + d];
             acc += scores[s] * v;
           }
@@ -259,6 +287,7 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
   test.AddAttribute<int64_t>("kv_num_heads", c.kv_num_heads);
   test.AddAttribute<float>("scale", c.scale);
   test.AddAttribute<int64_t>("is_causal", c.is_causal ? 1 : 0);
+  test.AddAttribute<int64_t>("local_window_size", c.local_window_size);
   test.AddAttribute<int64_t>("do_rotary", 0);
 
   test.AddInput<MLFloat16>("query", {c.token_count, hidden_size}, FloatsToMLFloat16s(query_f));
@@ -291,7 +320,7 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
   test.SetOutputAbsErr("key_cache_out", 1e-3f);
   test.SetOutputAbsErr("value_cache_out", 1e-3f);
 
-  test.ConfigEp(std::move(execution_provider)).RunWithConfig();
+  test.ConfigEp(std::move(execution_provider)).Config(run_options).RunWithConfig();
 }
 
 // Mirrors tree_verify::ValidateTreeParentIdsHost for one sequence. An eager run rejects such a sequence; CUDA graph
@@ -317,7 +346,8 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                       const char* provider_type,
                       bool alias_cache_outputs,
                       bool omit_cache_outputs = false,
-                      const IoBindingCase& c = IoBindingCase{}) {
+                      const IoBindingCase& c = IoBindingCase{},
+                      const RunOptions* test_run_options = nullptr) {
   const int batch_size = c.batch_size;
   const int token_count = c.token_count > 0 ? c.token_count : batch_size;
   const int num_heads = c.num_heads;
@@ -840,7 +870,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
 
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
   const size_t run_count = c.replay_past_seqlens.empty() ? 1 : c.replay_past_seqlens.size();
-  RunOptions run_options;
+  RunOptions run_options = test_run_options ? *test_run_options : RunOptions{};
   if (c.enable_cuda_graph) {
     ASSERT_STATUS_OK(run_options.config_options.AddConfigEntry("gpu_graph_id", "1"));
   }
@@ -3526,6 +3556,151 @@ TEST(PagedAttention, EndToEnd_Prefill_FusedPrefill_GQA_WithPast) {
   c.block_table = {5, 2, 0};  // non-contiguous physical pages
   RunEndToEndCaseOnAvailableProviders(c);
 }
+
+#ifdef USE_WEBGPU
+TEST(PagedAttention, WebGpu_Prefill_SplitKv_UnequalPast) {
+  for (const int query_length : {32, 33}) {
+    SCOPED_TRACE(query_length);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep || !IsNvidiaWebGpuProvider(*ep)) {
+      GTEST_SKIP() << "Paged prefill split-K requires an NVIDIA WebGPU adapter.";
+    }
+    EndToEndCase c{};
+    c.batch_size = 2;
+    c.token_count = 2 * query_length;
+    c.num_heads = 6;
+    c.kv_num_heads = 1;
+    c.head_size = 256;
+    c.block_size = 256;
+    c.num_blocks = 19;
+    c.max_num_blocks_per_seq = 17;
+    c.cumulative_seqlens_q = {0, query_length, 2 * query_length};
+    c.past_seqlens = {4096, 0};
+    c.is_causal = query_length == 33;
+    c.inputs = EndToEndInputs::PageAndHeadValues;
+    c.block_table.assign(34, 0);
+    // Reverse the long sequence's pages; the short sequence uses its own page.
+    std::iota(c.block_table.rbegin() + 17, c.block_table.rend(), 0);
+    c.block_table[17] = 18;
+    const FlashAttentionProgramTrace trace{*ep, query_length == 33};
+    RunEndToEndCase(c, std::move(ep), trace.Options());
+    trace.Check({"FlashAttentionPagedPrefill", "FlashAttentionPagedDecodeVxReduce"});
+  }
+}
+
+TEST(PagedAttention, WebGpu_Prefill_LargeChunk_Gqa_PageAndQueryTails) {
+  for (const int head_size : {128, 256}) {
+    SCOPED_TRACE(head_size);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU is not available";
+    }
+    EndToEndCase c{};
+    c.token_count = 257;
+    c.num_heads = 4;
+    c.kv_num_heads = 2;
+    c.head_size = head_size;
+    c.block_size = 256;
+    c.num_blocks = 5;
+    c.max_num_blocks_per_seq = 3;
+    c.cumulative_seqlens_q = {0, 257};
+    c.past_seqlens = {510};
+    c.block_table = {4, 1, 3};
+    c.is_causal = head_size == 128;
+    c.inputs = EndToEndInputs::PageAndHeadValues;
+    RunEndToEndCase(c, std::move(ep));
+  }
+}
+
+TEST(PagedAttention, WebGpu_Prefill_LocalWindow_LargeScores) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU is not available";
+  }
+  EndToEndCase c{};
+  c.token_count = 32;  // Windowed prefill gathers KV for dense attention below the matrix threshold.
+  c.head_size = 256;
+  c.local_window_size = 1;
+  c.inputs = EndToEndInputs::LargeScores;
+  c.cumulative_seqlens_q = {0, 32};
+  c.past_seqlens = {0};
+  c.block_table = {1};
+  RunEndToEndCase(c, std::move(ep));
+}
+
+void TestWebGpuPagedMatrixTileSmallPages(int local_window_size) {
+  for (const int block_size : {64, 128}) {
+    SCOPED_TRACE(block_size);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU is not available";
+    }
+    EndToEndCase c{};
+    c.token_count = 257;
+    c.num_heads = 4;
+    c.kv_num_heads = 2;
+    c.head_size = 256;
+    c.block_size = block_size;
+    c.cumulative_seqlens_q = {0, 257};
+    c.past_seqlens = {126};
+    c.is_causal = block_size == 64;
+    c.local_window_size = local_window_size;
+    c.inputs = EndToEndInputs::PageAndHeadValues;
+    // The 128-key matrix tile must respect noncontiguous 64-key pages.
+    // The final page has one unused key and the final query tile has one row.
+    if (block_size == 64) {
+      c.num_blocks = 8;
+      c.max_num_blocks_per_seq = 6;
+      c.block_table = {7, 1, 6, 0, 4, 2};
+    } else {
+      c.num_blocks = 5;
+      c.max_num_blocks_per_seq = 3;
+      c.block_table = {4, 1, 3};
+    }
+    const bool expect_matrix = SupportsMixedPrecisionPrefill(*ep);
+    const FlashAttentionProgramTrace trace{*ep, block_size == 64 && local_window_size > 0};
+    RunEndToEndCase(c, std::move(ep), trace.Options());
+    if (expect_matrix) {
+      trace.Check({"FlashAttentionPagedPrefillSubgroupMatrix"});
+    } else {
+      trace.Check({"PagedAttentionGatherKV", "FlashAttention"}, "FlashAttentionPagedPrefillSubgroupMatrix");
+    }
+  }
+}
+
+TEST(PagedAttention, WebGpu_Prefill_MatrixTile_SmallPages) {
+  TestWebGpuPagedMatrixTileSmallPages(-1);
+}
+
+TEST(PagedAttention, WebGpu_Prefill_MatrixTile_LocalWindow) {
+  TestWebGpuPagedMatrixTileSmallPages(65);
+}
+
+TEST(PagedAttention, WebGpu_Prefill_AlignedChunk_Gqa_WithPast) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU is not available";
+  }
+  IoBindingCase c{};
+  c.token_count = 256;
+  c.num_heads = 4;
+  c.kv_num_heads = 2;
+  c.head_size = 256;
+  c.num_blocks = 4;
+  c.max_num_blocks_per_seq = 2;
+  c.past_seqlen = 256;
+  c.block_table = {3, 1};
+  c.attention_metadata = {256, 512, 512};
+  const bool expect_matrix = SupportsMixedPrecisionPrefill(*ep);
+  const FlashAttentionProgramTrace trace{*ep};
+  RunIoBindingCase(std::move(ep), kWebGpuExecutionProvider, true, false, c, trace.Options());
+  if (expect_matrix) {
+    trace.Check({"FlashAttentionPagedPrefillSubgroupMatrix"});
+  } else {
+    trace.Check({"FlashAttentionPagedPrefill"}, "FlashAttentionPagedPrefillSubgroupMatrix");
+  }
+}
+#endif
 
 TEST(PagedAttention, WebGpu_NonCausal_DirectPagedDecode) {
   EndToEndCase c{};

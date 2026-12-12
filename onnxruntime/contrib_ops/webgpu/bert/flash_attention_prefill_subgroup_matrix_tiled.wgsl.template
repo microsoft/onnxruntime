@@ -1,0 +1,775 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#param matrix_f16
+#param matrix_m_param
+#param matrix_subgroup_size_param
+#param matrix_n16
+#param head_size_param
+#param num_heads_param
+#param is_unidirectional
+#param has_local_window
+#param is_paged
+#param q_bnsh
+#param use_seqlen_k
+#param use_seqlens_q
+#use .getByIndices .setByOffset
+const head_size: u32 = head_size_param;
+const num_heads: u32 = num_heads_param;
+#if matrix_n16
+const matrix_m: u32 = matrix_m_param;
+const q_rows: u32 = 2u * matrix_m;
+const matrix_subgroup_size: u32 = matrix_subgroup_size_param;
+#else
+const q_rows: u32 = 32u;
+const matrix_subgroup_size: u32 = 32u;
+#endif
+const nsg: u32 = 8u;
+#if matrix_f16
+alias matrix_element_t = f16;
+const kv_rows: u32 = 128u;
+#else
+alias matrix_element_t = f32;
+const kv_rows: u32 = 64u;
+#endif
+// QK splits keys across subgroups. PV splits output columns and reuses V tiles across query blocks.
+var<workgroup> scores: array<f32, q_rows * kv_rows>;
+var<workgroup> probabilities: array<vec4<matrix_element_t>, q_rows * kv_rows / 4u>;
+#if matrix_n16
+var<workgroup> tail_values: array<f16, nsg * 256u>;
+#else
+var<workgroup> tail_values: array<matrix_element_t, nsg * 64u>;
+#endif
+var<workgroup> row_max: array<f32, q_rows>;
+var<workgroup> row_sum: array<f32, q_rows>;
+var<workgroup> row_scale: array<f32, q_rows>;
+
+#if matrix_n16
+const pv_lanes_per_row: u32 = matrix_subgroup_size / matrix_m;
+const pv_values_per_lane: u32 = 16u / pv_lanes_per_row;
+const pv_matrix_elements: u32 = matrix_m * 16u;
+const pv_subgroup_elements: u32 = 2u * pv_matrix_elements;
+
+fn accumulate_pv(sg: u32, lane: u32, cache_base: u32, kv_stride: u32, kv_count: u32, v_column: u32) {
+  var pv0 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
+  var pv1 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
+  for (var k = 0u; k < kv_count; k += 16u) {
+    let p0 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
+        &probabilities, k / 4u, kv_rows / 4u);
+    let p1 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
+        &probabilities, (matrix_m * kv_rows + k) / 4u, kv_rows / 4u);
+    if (k + 16u <= kv_count) {
+      let v = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, row_major>(
+          &value_cache, cache_base + k * kv_stride + v_column, kv_stride);
+      pv0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0);
+      pv1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1);
+    } else {
+      for (var i = lane; i < 256u; i += matrix_subgroup_size) {
+        var value = f16(0);
+        if (k + i / 16u < kv_count) {
+          value = value_cache[cache_base + (k + i / 16u) * kv_stride + v_column + i % 16u];
+        }
+        tail_values[sg * 256u + i] = value;
+      }
+      workgroupBarrier();
+      let v = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, row_major>(
+          &tail_values, sg * 256u, 16u);
+      pv0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0);
+      pv1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1);
+    }
+  }
+  subgroupMatrixStore<row_major>(&scores, sg * pv_subgroup_elements, pv0, 16u);
+  subgroupMatrixStore<row_major>(&scores, sg * pv_subgroup_elements + pv_matrix_elements, pv1, 16u);
+}
+
+fn read_scratch(offset: u32) -> vec4<f32> {
+  return vec4<f32>(scores[offset], scores[offset + 1u], scores[offset + 2u], scores[offset + 3u]);
+}
+
+fn write_pv(head: u32, row: u32, d: u32, denominator: f32, lo: vec4<f32>, hi: vec4<f32>) {
+  let offset = ((row * num_heads + head) * head_size + d) / 4u;
+  output.setByOffset(offset, output_value_t(lo / denominator));
+#if matrix_subgroup_size_param != 32 || matrix_m_param != 8
+  output.setByOffset(offset + 1u, output_value_t(hi / denominator));
+#endif
+}
+#endif
+
+$MAIN {
+  let head = workgroup_idx / uniforms.num_seq_tile;
+  // Dispatch normalization can add workgroups beyond the last head.
+  if (head >= num_heads) {
+    return;
+  }
+  let q_tile_start = (workgroup_idx % uniforms.num_seq_tile) * q_rows;
+  // Shift the final query tile backward so every matrix load stays in bounds.
+  let q_start = min(q_tile_start, uniforms.new_sequence_length - q_rows);
+#if use_seqlens_q
+  let q_length = u32(seqlens_q[0]);
+#else
+  let q_length = uniforms.new_sequence_length;
+#endif
+#if use_seqlen_k
+#if is_paged
+  let total_length = u32(seqlens_k[0]) + 1u;
+#else
+  let total_length = min(u32(max(seqlens_k[0], 0)) + 1u, uniforms.present_sequence_length);
+#endif
+#else
+  let total_length = uniforms.total_sequence_length;
+#endif
+  let past_length = total_length - min(total_length, q_length);
+  let sg = local_idx / matrix_subgroup_size;
+  let lane = local_idx % matrix_subgroup_size;
+  if (local_idx < q_rows) { row_max[local_idx] = -3.402823466e+38f; }
+  workgroupBarrier();
+#if q_bnsh
+  let q_offset = (head * uniforms.new_sequence_length + q_start) * head_size;
+  let q_stride = head_size;
+#else
+  let q_offset = (q_start * num_heads + head) * head_size;
+  let q_stride = num_heads * head_size;
+#endif
+  // Constant-indexed vectors retain the running FP32 output without a private array.
+  var output_0_0 = vec4<f32>(0.0f);
+  var output_0_1 = vec4<f32>(0.0f);
+  var output_1_0 = vec4<f32>(0.0f);
+  var output_1_1 = vec4<f32>(0.0f);
+  var output_0_2 = vec4<f32>(0.0f);
+  var output_0_3 = vec4<f32>(0.0f);
+  var output_1_2 = vec4<f32>(0.0f);
+  var output_1_3 = vec4<f32>(0.0f);
+#if is_unidirectional
+  let loop_bound = min(total_length, past_length + q_start + q_rows);
+#else
+  let loop_bound = total_length;
+#endif
+#if is_paged
+  let kv_step = min(kv_rows, uniforms.block_size);
+#else
+  let kv_step = kv_rows;
+#endif
+#if has_local_window
+  let window = uniforms.local_window_size;
+  let first_query_end = past_length + q_start + 1u;
+  let first_key = first_query_end - min(first_query_end, window);
+#else
+  let first_key = 0u;
+#endif
+  // Align the initial tile to preserve paged-cache block boundaries.
+  for (var k_start = first_key / kv_step * kv_step; k_start < loop_bound; k_start += kv_step) {
+#if is_paged
+    let page = u32(block_table.getByIndices(vec2<u32>(0u, k_start / uniforms.block_size)));
+    let cache_base = ((page * uniforms.block_size + k_start % uniforms.block_size)
+        * uniforms.kv_num_heads + head / uniforms.n_reps) * head_size;
+    let kv_stride = uniforms.kv_num_heads * head_size;
+#else
+    let cache_base = ((head / uniforms.n_reps) * uniforms.present_sequence_length + k_start) * head_size;
+    let kv_stride = head_size;
+#endif
+#if matrix_n16
+#if is_paged
+    let kv_load_rows = kv_step;
+#else
+    let kv_load_rows = min(kv_step, uniforms.present_sequence_length - k_start);
+#endif
+    // Redirect fragments beyond the allocation to a complete fragment. Softmax masks their scores.
+    let key_fragment = min(sg * 16u, kv_load_rows - 16u);
+    var qk0 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
+    var qk1 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
+    for (var d = 0u; d < head_size; d += 16u) {
+      let q0 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
+          &q, q_offset + d, q_stride);
+      let q1 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
+          &q, q_offset + matrix_m * q_stride + d, q_stride);
+      let k = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, col_major>(
+          &key_cache, cache_base + key_fragment * kv_stride + d, kv_stride);
+      qk0 = subgroupMatrixMultiplyAccumulate(q0, k, qk0);
+      qk1 = subgroupMatrixMultiplyAccumulate(q1, k, qk1);
+    }
+    subgroupMatrixStore<row_major>(&scores, sg * 16u, qk0, kv_rows);
+    subgroupMatrixStore<row_major>(&scores, matrix_m * kv_rows + sg * 16u, qk1, kv_rows);
+#else
+    var qk0_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+    var qk1_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+    var qk2_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+    var qk3_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+#if matrix_f16
+    var qk0_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+    var qk1_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+    var qk2_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+    var qk3_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+#endif
+    // The full-tile loop keeps masking and workgroup barriers out of matrix loads.
+    if (kv_step == kv_rows && k_start + kv_rows <= total_length) {
+      for (var d = 0u; d < head_size; d += 8u) {
+        let q0 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+            &q, q_offset + 0u * q_stride + d, q_stride);
+        let q1 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+            &q, q_offset + 8u * q_stride + d, q_stride);
+        let q2 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+            &q, q_offset + 16u * q_stride + d, q_stride);
+        let q3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+            &q, q_offset + 24u * q_stride + d, q_stride);
+        let k0 = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, col_major>(&key_cache,
+            cache_base + (sg * 8u + 0u) * kv_stride + d, kv_stride);
+        qk0_0 = subgroupMatrixMultiplyAccumulate(q0, k0, qk0_0);
+        qk1_0 = subgroupMatrixMultiplyAccumulate(q1, k0, qk1_0);
+        qk2_0 = subgroupMatrixMultiplyAccumulate(q2, k0, qk2_0);
+        qk3_0 = subgroupMatrixMultiplyAccumulate(q3, k0, qk3_0);
+#if matrix_f16
+        let k1 = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, col_major>(&key_cache,
+            cache_base + (sg * 8u + 64u) * kv_stride + d, kv_stride);
+        qk0_1 = subgroupMatrixMultiplyAccumulate(q0, k1, qk0_1);
+        qk1_1 = subgroupMatrixMultiplyAccumulate(q1, k1, qk1_1);
+        qk2_1 = subgroupMatrixMultiplyAccumulate(q2, k1, qk2_1);
+        qk3_1 = subgroupMatrixMultiplyAccumulate(q3, k1, qk3_1);
+#endif
+      }
+    } else {
+      for (var d = 0u; d < head_size; d += 8u) {
+        let q0 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+            &q, q_offset + 0u * q_stride + d, q_stride);
+        let q1 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+            &q, q_offset + 8u * q_stride + d, q_stride);
+        let q2 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+            &q, q_offset + 16u * q_stride + d, q_stride);
+        let q3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+            &q, q_offset + 24u * q_stride + d, q_stride);
+        if (sg * 8u + 0u < kv_step && k_start + sg * 8u + 0u < total_length) {
+          let k0 = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, col_major>(&key_cache,
+              cache_base + (sg * 8u + 0u) * kv_stride + d, kv_stride);
+          qk0_0 = subgroupMatrixMultiplyAccumulate(q0, k0, qk0_0);
+          qk1_0 = subgroupMatrixMultiplyAccumulate(q1, k0, qk1_0);
+          qk2_0 = subgroupMatrixMultiplyAccumulate(q2, k0, qk2_0);
+          qk3_0 = subgroupMatrixMultiplyAccumulate(q3, k0, qk3_0);
+        }
+#if matrix_f16
+        if (sg * 8u + 64u < kv_step && k_start + sg * 8u + 64u < total_length) {
+          let k1 = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, col_major>(&key_cache,
+              cache_base + (sg * 8u + 64u) * kv_stride + d, kv_stride);
+          qk0_1 = subgroupMatrixMultiplyAccumulate(q0, k1, qk0_1);
+          qk1_1 = subgroupMatrixMultiplyAccumulate(q1, k1, qk1_1);
+          qk2_1 = subgroupMatrixMultiplyAccumulate(q2, k1, qk2_1);
+          qk3_1 = subgroupMatrixMultiplyAccumulate(q3, k1, qk3_1);
+        }
+#endif
+      }
+    }
+    subgroupMatrixStore<row_major>(&scores, 0u * kv_rows + sg * 8u + 0u, qk0_0, kv_rows);
+#if matrix_f16
+    subgroupMatrixStore<row_major>(&scores, 0u * kv_rows + sg * 8u + 64u, qk0_1, kv_rows);
+#endif
+    subgroupMatrixStore<row_major>(&scores, 8u * kv_rows + sg * 8u + 0u, qk1_0, kv_rows);
+#if matrix_f16
+    subgroupMatrixStore<row_major>(&scores, 8u * kv_rows + sg * 8u + 64u, qk1_1, kv_rows);
+#endif
+    subgroupMatrixStore<row_major>(&scores, 16u * kv_rows + sg * 8u + 0u, qk2_0, kv_rows);
+#if matrix_f16
+    subgroupMatrixStore<row_major>(&scores, 16u * kv_rows + sg * 8u + 64u, qk2_1, kv_rows);
+#endif
+    subgroupMatrixStore<row_major>(&scores, 24u * kv_rows + sg * 8u + 0u, qk3_0, kv_rows);
+#if matrix_f16
+    subgroupMatrixStore<row_major>(&scores, 24u * kv_rows + sg * 8u + 64u, qk3_1, kv_rows);
+#endif
+#endif
+    workgroupBarrier();
+    for (var ri = 0u; ri < q_rows / nsg; ri++) {
+      let r = ri * nsg + sg;
+#if is_unidirectional || has_local_window
+      let query_end = past_length + q_start + r + 1u;
+#endif
+#if has_local_window
+      let first_visible = query_end - min(query_end, window);
+#endif
+#if is_unidirectional
+      let end_visible = min(min(total_length, query_end), k_start + kv_step);
+#else
+      let end_visible = min(total_length, k_start + kv_step);
+#endif
+      let first_column = lane * 4u;
+      let keys = vec4<u32>(k_start + first_column) + vec4<u32>(0u, 1u, 2u, 3u);
+#if has_local_window
+      let within_end = keys < vec4<u32>(end_visible);
+      let visible = select(vec4<bool>(false), within_end, keys >= vec4<u32>(first_visible));
+#else
+      let visible = keys < vec4<u32>(end_visible);
+#endif
+#if matrix_n16 && matrix_subgroup_size_param == 16
+      // A 16-lane subgroup covers the 128-key row in two groups of four scores per lane.
+      let hi_keys = keys + vec4<u32>(64u);
+#if has_local_window
+      let hi_within_end = hi_keys < vec4<u32>(end_visible);
+      let hi_visible = select(vec4<bool>(false), hi_within_end, hi_keys >= vec4<u32>(first_visible));
+#else
+      let hi_visible = hi_keys < vec4<u32>(end_visible);
+#endif
+      let alpha = uniforms.alpha * 1.4426950408889634f;
+      let offset = r * kv_rows + first_column;
+      let masked = select(vec4<f32>(-3.402823466e+38f), read_scratch(offset) * alpha, visible);
+      let hi_masked = select(vec4<f32>(-3.402823466e+38f), read_scratch(offset + 64u) * alpha, hi_visible);
+      let lane_max = max(masked, hi_masked);
+      let maximum = subgroupMax(max(row_max[r], max(max(lane_max.x, lane_max.y), max(lane_max.z, lane_max.w))));
+      let rescale = exp2(row_max[r] - maximum);
+      let probability = select(vec4<f32>(0.0f), exp2(masked - vec4<f32>(maximum)), visible);
+      let hi_probability = select(vec4<f32>(0.0f), exp2(hi_masked - vec4<f32>(maximum)), hi_visible);
+      let sum = probability + hi_probability;
+      let denominator = subgroupAdd(sum.x + sum.y + sum.z + sum.w);
+      probabilities[offset / 4u] = vec4<f16>(probability);
+      probabilities[offset / 4u + 16u] = vec4<f16>(hi_probability);
+#else
+      // Keep maxima in base-2 units so four adjacent probabilities use one exp2 vector.
+      let alpha = uniforms.alpha * 1.4426950408889634f;
+      let offset = r * kv_rows + first_column % kv_rows;
+      let values = vec4<f32>(scores[offset], scores[offset + 1u], scores[offset + 2u], scores[offset + 3u]);
+      let masked = select(vec4<f32>(-3.402823466e+38f), values * alpha, visible);
+      let maximum = subgroupMax(max(row_max[r], max(max(masked.x, masked.y), max(masked.z, masked.w))));
+      let rescale = exp2(row_max[r] - maximum);
+      let probability = select(vec4<f32>(0.0f), exp2(masked - vec4<f32>(maximum)), visible);
+      let local_sum = probability.x + probability.y + probability.z + probability.w;
+      let denominator = subgroupAdd(local_sum);
+      if (first_column < kv_rows) {
+        probabilities[r * kv_rows / 4u + lane] = vec4<matrix_element_t>(probability);
+      }
+#endif
+      if (lane == 0u) {
+        row_max[r] = maximum;
+        row_sum[r] = row_sum[r] * rescale + denominator;
+        row_scale[r] = rescale;
+      }
+    }
+    workgroupBarrier();
+#if matrix_n16
+    // Each subgroup reuses its 16-channel V fragment over both query blocks.
+    let kv_count = min(kv_step, total_length - k_start);
+    let row = lane / pv_lanes_per_row;
+    let scratch_offset = sg * pv_subgroup_elements + row * 16u + (lane % pv_lanes_per_row) * pv_values_per_lane;
+    accumulate_pv(sg, lane, cache_base, kv_stride, kv_count, sg * 16u);
+    workgroupBarrier();
+    output_0_0 = output_0_0 * row_scale[row] + read_scratch(scratch_offset);
+#if matrix_subgroup_size_param != 32 || matrix_m_param != 8
+    output_0_1 = output_0_1 * row_scale[row] + read_scratch(scratch_offset + 4u);
+#endif
+    output_1_0 = output_1_0 * row_scale[matrix_m + row] +
+                 read_scratch(scratch_offset + pv_matrix_elements);
+#if matrix_subgroup_size_param != 32 || matrix_m_param != 8
+    output_1_1 = output_1_1 * row_scale[matrix_m + row] +
+                 read_scratch(scratch_offset + pv_matrix_elements + 4u);
+#endif
+    workgroupBarrier();
+#if head_size_param > 128
+    accumulate_pv(sg, lane, cache_base, kv_stride, kv_count, 128u + sg * 16u);
+    workgroupBarrier();
+    output_0_2 = output_0_2 * row_scale[row] + read_scratch(scratch_offset);
+#if matrix_subgroup_size_param != 32 || matrix_m_param != 8
+    output_0_3 = output_0_3 * row_scale[row] + read_scratch(scratch_offset + 4u);
+#endif
+    output_1_2 = output_1_2 * row_scale[matrix_m + row] +
+                 read_scratch(scratch_offset + pv_matrix_elements);
+#if matrix_subgroup_size_param != 32 || matrix_m_param != 8
+    output_1_3 = output_1_3 * row_scale[matrix_m + row] +
+                 read_scratch(scratch_offset + pv_matrix_elements + 4u);
+#endif
+    workgroupBarrier();
+#endif
+#else
+    if (0u < head_size) {
+      // Redirect unused fragments to a complete in-head tile.
+#if head_size_param < 128
+      let v_column_0 = min(0u + sg * 16u, head_size - 8u);
+      let v_column_1 = min(8u + sg * 16u, head_size - 8u);
+#else
+      let v_column_0 = 0u + sg * 16u;
+      let v_column_1 = 8u + sg * 16u;
+#endif
+      var pv0_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv0_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv1_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv1_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv2_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv2_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv3_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv3_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      if (kv_step == kv_rows && k_start + kv_rows <= total_length) {
+        for (var k = 0u; k < kv_step; k += 8u) {
+          let p0 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (0u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p1 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (8u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p2 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (16u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
+          {
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
+                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
+            pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
+            pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
+            pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
+            pv3_0 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_0);
+          }
+          {
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
+                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
+            pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
+            pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
+            pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
+            pv3_1 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_1);
+          }
+        }
+      } else {
+        for (var k = 0u; k < kv_step; k += 8u) {
+          let p0 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (0u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p1 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (8u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p2 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (16u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
+          if (k_start + k + 8u <= total_length) {
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
+                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
+            pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
+            pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
+            pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
+            pv3_0 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_0);
+          } else {
+            workgroupBarrier();
+            for (var i = lane; i < 64u; i += 32u) {
+              var value = matrix_element_t(0);
+              if (k_start + k + i / 8u < total_length) {
+                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_0 + i % 8u];
+              }
+              tail_values[sg * 64u + i] = value;
+            }
+            workgroupBarrier();
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(&tail_values, sg * 64u, 8u);
+            pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
+            pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
+            pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
+            pv3_0 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_0);
+            workgroupBarrier();
+          }
+          if (k_start + k + 8u <= total_length) {
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
+                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
+            pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
+            pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
+            pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
+            pv3_1 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_1);
+          } else {
+            workgroupBarrier();
+            for (var i = lane; i < 64u; i += 32u) {
+              var value = matrix_element_t(0);
+              if (k_start + k + i / 8u < total_length) {
+                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_1 + i % 8u];
+              }
+              tail_values[sg * 64u + i] = value;
+            }
+            workgroupBarrier();
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(&tail_values, sg * 64u, 8u);
+            pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
+            pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
+            pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
+            pv3_1 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_1);
+            workgroupBarrier();
+          }
+        }
+      }
+      // Reuse scores for two query blocks at a time; each lane gathers eight output columns.
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 0u, pv0_0, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 64u, pv0_1, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 128u, pv1_0, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 192u, pv1_1, 8u);
+      workgroupBarrier();
+      output_0_0 = output_0_0 * row_scale[0u + lane / 2u] + vec4<f32>(
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 0u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 1u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 2u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 3u]);
+      output_0_1 = output_0_1 * row_scale[0u + lane / 2u] + vec4<f32>(
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 0u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 1u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 2u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 3u]);
+      workgroupBarrier();
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 0u, pv2_0, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 64u, pv2_1, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 128u, pv3_0, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 192u, pv3_1, 8u);
+      workgroupBarrier();
+      output_1_0 = output_1_0 * row_scale[16u + lane / 2u] + vec4<f32>(
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 0u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 1u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 2u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 3u]);
+      output_1_1 = output_1_1 * row_scale[16u + lane / 2u] + vec4<f32>(
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 0u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 1u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 2u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 3u]);
+      workgroupBarrier();
+    }
+    if (128u < head_size) {
+      // Redirect unused fragments to a complete in-head tile.
+#if head_size_param < 256
+      let v_column_0 = min(128u + sg * 16u, head_size - 8u);
+      let v_column_1 = min(136u + sg * 16u, head_size - 8u);
+#else
+      let v_column_0 = 128u + sg * 16u;
+      let v_column_1 = 136u + sg * 16u;
+#endif
+      var pv0_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv0_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv1_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv1_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv2_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv2_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv3_0 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      var pv3_1 = subgroup_matrix_result<f32, 8, 8>(0.0f);
+      if (kv_step == kv_rows && k_start + kv_rows <= total_length) {
+        for (var k = 0u; k < kv_step; k += 8u) {
+          let p0 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (0u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p1 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (8u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p2 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (16u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
+          {
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
+                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
+            pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
+            pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
+            pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
+            pv3_0 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_0);
+          }
+          {
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
+                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
+            pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
+            pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
+            pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
+            pv3_1 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_1);
+          }
+        }
+      } else {
+        for (var k = 0u; k < kv_step; k += 8u) {
+          let p0 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (0u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p1 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (8u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p2 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (16u * kv_rows + k) / 4u, kv_rows / 4u);
+          let p3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
+              &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
+          if (k_start + k + 8u <= total_length) {
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
+                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
+            pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
+            pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
+            pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
+            pv3_0 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_0);
+          } else {
+            workgroupBarrier();
+            for (var i = lane; i < 64u; i += 32u) {
+              var value = matrix_element_t(0);
+              if (k_start + k + i / 8u < total_length) {
+                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_0 + i % 8u];
+              }
+              tail_values[sg * 64u + i] = value;
+            }
+            workgroupBarrier();
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(&tail_values, sg * 64u, 8u);
+            pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
+            pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
+            pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
+            pv3_0 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_0);
+            workgroupBarrier();
+          }
+          if (k_start + k + 8u <= total_length) {
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
+                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
+            pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
+            pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
+            pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
+            pv3_1 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_1);
+          } else {
+            workgroupBarrier();
+            for (var i = lane; i < 64u; i += 32u) {
+              var value = matrix_element_t(0);
+              if (k_start + k + i / 8u < total_length) {
+                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_1 + i % 8u];
+              }
+              tail_values[sg * 64u + i] = value;
+            }
+            workgroupBarrier();
+            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(&tail_values, sg * 64u, 8u);
+            pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
+            pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
+            pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
+            pv3_1 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_1);
+            workgroupBarrier();
+          }
+        }
+      }
+      // Reuse scores for two query blocks at a time; each lane gathers eight output columns.
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 0u, pv0_0, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 64u, pv0_1, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 128u, pv1_0, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 192u, pv1_1, 8u);
+      workgroupBarrier();
+      output_0_2 = output_0_2 * row_scale[0u + lane / 2u] + vec4<f32>(
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 0u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 1u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 2u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 3u]);
+      output_0_3 = output_0_3 * row_scale[0u + lane / 2u] + vec4<f32>(
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 0u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 1u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 2u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 3u]);
+      workgroupBarrier();
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 0u, pv2_0, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 64u, pv2_1, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 128u, pv3_0, 8u);
+      subgroupMatrixStore<row_major>(&scores, sg * 256u + 192u, pv3_1, 8u);
+      workgroupBarrier();
+      output_1_2 = output_1_2 * row_scale[16u + lane / 2u] + vec4<f32>(
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 0u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 1u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 2u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 0u + 3u]);
+      output_1_3 = output_1_3 * row_scale[16u + lane / 2u] + vec4<f32>(
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 0u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 1u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 2u],
+          scores[sg * 256u + (lane / 16u) * 128u + (lane % 2u) * 64u + (lane / 2u % 8u) * 8u + 4u + 3u]);
+      workgroupBarrier();
+    }
+#endif
+  }
+#if matrix_n16
+  let row = lane / pv_lanes_per_row;
+  let d = sg * 16u + (lane % pv_lanes_per_row) * pv_values_per_lane;
+  if (q_start + row >= q_tile_start) {
+    write_pv(head, q_start + row, d, row_sum[row], output_0_0, output_0_1);
+#if head_size_param > 128
+    write_pv(head, q_start + row, 128u + d, row_sum[row], output_0_2, output_0_3);
+#endif
+  }
+  if (q_start + matrix_m + row >= q_tile_start) {
+    write_pv(head, q_start + matrix_m + row, d, row_sum[matrix_m + row], output_1_0, output_1_1);
+#if head_size_param > 128
+    write_pv(head, q_start + matrix_m + row, 128u + d, row_sum[matrix_m + row], output_1_2, output_1_3);
+#endif
+  }
+#else
+  if (0u < head_size) {
+    let row = 0u + lane / 2u;
+    let d = 0u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 128
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
+    if (q_start + row >= q_tile_start) {
+#endif
+      let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
+      let value = output_value_t(output_0_0 / row_sum[row]);
+      output.setByOffset(offset, value);
+    }
+  }
+  if (0u < head_size) {
+    let row = 0u + lane / 2u;
+    let d = 4u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 128
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
+    if (q_start + row >= q_tile_start) {
+#endif
+      let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
+      let value = output_value_t(output_0_1 / row_sum[row]);
+      output.setByOffset(offset, value);
+    }
+  }
+  if (0u < head_size) {
+    let row = 16u + lane / 2u;
+    let d = 0u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 128
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
+    if (q_start + row >= q_tile_start) {
+#endif
+      let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
+      let value = output_value_t(output_1_0 / row_sum[row]);
+      output.setByOffset(offset, value);
+    }
+  }
+  if (0u < head_size) {
+    let row = 16u + lane / 2u;
+    let d = 4u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 128
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
+    if (q_start + row >= q_tile_start) {
+#endif
+      let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
+      let value = output_value_t(output_1_1 / row_sum[row]);
+      output.setByOffset(offset, value);
+    }
+  }
+  if (128u < head_size) {
+    let row = 0u + lane / 2u;
+    let d = 128u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 256
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
+    if (q_start + row >= q_tile_start) {
+#endif
+      let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
+      let value = output_value_t(output_0_2 / row_sum[row]);
+      output.setByOffset(offset, value);
+    }
+  }
+  if (128u < head_size) {
+    let row = 0u + lane / 2u;
+    let d = 132u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 256
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
+    if (q_start + row >= q_tile_start) {
+#endif
+      let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
+      let value = output_value_t(output_0_3 / row_sum[row]);
+      output.setByOffset(offset, value);
+    }
+  }
+  if (128u < head_size) {
+    let row = 16u + lane / 2u;
+    let d = 128u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 256
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
+    if (q_start + row >= q_tile_start) {
+#endif
+      let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
+      let value = output_value_t(output_1_2 / row_sum[row]);
+      output.setByOffset(offset, value);
+    }
+  }
+  if (128u < head_size) {
+    let row = 16u + lane / 2u;
+    let d = 132u + sg * 16u + (lane % 2u) * 8u;
+#if head_size_param < 256
+    if (q_start + row >= q_tile_start && d < head_size) {
+#else
+    if (q_start + row >= q_tile_start) {
+#endif
+      let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
+      let value = output_value_t(output_1_3 / row_sum[row]);
+      output.setByOffset(offset, value);
+    }
+  }
+#endif
+}

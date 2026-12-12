@@ -297,6 +297,31 @@ void TestCopyAfterDeferredDispatch(bool upload, bool checked_completion = false)
 }
 
 #if !defined(__wasm__)
+#if defined(__APPLE__) && !defined(USE_EXTERNAL_DAWN)
+TEST(WebGpuContextTest, DefaultMetalSubgroupMatrixConfigs) {
+  RunWithFreshDefaultContext([]() {
+    auto provider = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+    ASSERT_NE(provider, nullptr);
+    const auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+    ASSERT_EQ(context.AdapterInfo().backendType, wgpu::BackendType::Metal);
+    const auto& configs = context.SubgroupMatrixConfigs();
+    bool has_fp32_8x8 = false;
+    bool has_mixed_8x8 = false;
+    for (size_t i = 0; i < configs.configCount; ++i) {
+      const auto& config = configs.configs[i];
+      if (config.M == 8 && config.N == 8 && config.K == 8 &&
+          config.resultComponentType == wgpu::SubgroupMatrixComponentType::F32) {
+        has_fp32_8x8 |= config.componentType == wgpu::SubgroupMatrixComponentType::F32;
+        has_mixed_8x8 |= config.componentType == wgpu::SubgroupMatrixComponentType::F16;
+      }
+    }
+    if (has_fp32_8x8) {
+      EXPECT_TRUE(has_mixed_8x8);
+    }
+  });
+}
+#endif
+
 TEST(WebGpuContextTest, DawnCacheInterfaceSharedContextIdentity) {
   RunWithFreshDefaultContext([]() {
     OrtDawnCacheInterface cache{};
