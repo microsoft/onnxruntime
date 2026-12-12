@@ -54,6 +54,8 @@ struct MLAS_CONV_WORK_BLOCK {
     ptrdiff_t TargetThreadCount;
 };
 
+#if defined(MLAS_TARGET_AMD64)
+
 static
 void
 MlasDepthwiseMultiplierGreaterThan1Threaded(
@@ -100,6 +102,8 @@ MlasDepthwiseMultiplierGreaterThan1Threaded(
         MlasActivation(Parameters->Activation, output, bias, FilterCount, OutputSize, OutputSize);
     }
 }
+
+#endif
 
 void
 MlasConvIm2Col(
@@ -1174,6 +1178,8 @@ Return Value:
         return;
     }
 
+#if defined(MLAS_TARGET_AMD64)
+
     if (Algorithm == MlasConvAlgorithmDepthwiseMultiplierGreaterThan1 && ((BatchCount > 1) || (GroupCount > 1))) {
         const size_t BatchGroupCount = BatchCount * GroupCount;
 
@@ -1198,6 +1204,7 @@ Return Value:
         return;
     }
 
+#endif
 
 #if defined(MLAS_TARGET_WASM_SCALAR) || defined(MLAS_TARGET_ARM64) || defined(MLAS_TARGET_RISCV64)
 
@@ -1292,22 +1299,27 @@ Return Value:
 
                 case MlasConvAlgorithmDepthwiseMultiplierGreaterThan1:
                 {
+#if defined(MLAS_TARGET_AMD64)
                     const float* Zeros = nullptr;
                     MlasConvDepthwiseWithMultiplierFloat_CHW(Parameters, Input, filter, Output, Zeros);
                     MlasActivation(Parameters->Activation, Output, bias, FilterCount, OutputSize, OutputSize);
                     break;
+#else
+                    MLAS_THROW_EX(std::runtime_error,
+                        "MlasConvAlgorithmDepthwiseMultiplierGreaterThan1 is not supported on this platform");
+#endif
                 }
-
-#if defined(MLAS_TARGET_WASM_SCALAR) || defined(MLAS_TARGET_ARM64) || defined(MLAS_TARGET_RISCV64)
 
                 case MlasConvAlgorithmDepthwise:
                 {
+#if defined(MLAS_TARGET_WASM_SCALAR) || defined(MLAS_TARGET_ARM64) || defined(MLAS_TARGET_RISCV64)
                     MlasConvDepthwiseFloat_CHW(Parameters, Input, filter, Output, WorkingBuffer);
                     MlasActivation(Parameters->Activation, Output, bias, FilterCount, OutputSize, OutputSize);
                     break;
-                }
-
+#else
+                    MLAS_THROW_EX(std::runtime_error, "MlasConvAlgorithmDepthwise is not supported on this platform");
 #endif
+                }
 
                 case MlasConvAlgorithmExpandThenGemmSegmented:
                 {
