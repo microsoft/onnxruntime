@@ -6,6 +6,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -17,9 +19,6 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
-
-#include <filesystem>
-#include <fstream>
 #endif
 
 #include "gtest/gtest.h"
@@ -1373,6 +1372,102 @@ TEST(QMoEOffloadAdmissionTest, Q8_0Fc2BatchMatchesSingleTokenUnderExtremeCancell
   }
 }
 #endif
+
+TEST(QMoEOffloadAdmissionTest, HomogeneousFourByteStrpBalancesLayersWhileHeterogeneousPreservesGlobalRank) {
+  constexpr uint32_t kStrpMagic = 0x50525453u;
+  constexpr int32_t kLayers = 24;
+  constexpr int32_t kExperts = 32;
+  const auto strp_path = std::filesystem::temp_directory_path() / "ort_qmoe_skewed_4b_strp_test.bin";
+  struct TempFileGuard {
+    std::filesystem::path p;
+    ~TempFileGuard() {
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+    }
+  } guard{strp_path};
+
+  // Write a layer-major skewed 4-byte STRP profile where all experts of early layers precede late layers,
+  // with reversed within-layer expert order (kExperts - 1 down to 0) to verify per-layer rank preservation.
+  {
+    std::ofstream out(strp_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    const uint32_t n_ranked = static_cast<uint32_t>(kLayers * kExperts);
+    const uint32_t hdr[6] = {kStrpMagic, 1u, static_cast<uint32_t>(kLayers), static_cast<uint32_t>(kExperts),
+                             n_ranked, n_ranked};
+    out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    for (int32_t l = 0; l < kLayers; ++l) {
+      for (int32_t e = kExperts - 1; e >= 0; --e) {
+        const uint16_t pair[2] = {static_cast<uint16_t>(l), static_cast<uint16_t>(e)};
+        out.write(reinterpret_cast<const char*>(pair), sizeof(pair));
+      }
+    }
+    ASSERT_TRUE(out.good());
+  }
+
+  // 1) Homogeneous 24-layer QMoE (identical slot bytes and expert counts): balanced across layers,
+  //    preserving each layer's within-layer expert ranking and shrinking elastic cores evenly.
+  {
+    std::vector<MockOffloadNode> nodes;
+    nodes.reserve(kLayers);
+    for (int32_t l = 0; l < kLayers; ++l) {
+      nodes.emplace_back(l, kExperts);
+      nodes.back().Descriptor().op_type = "QMoE";
+    }
+    constexpr int32_t kTargetSlotsPerLayer = 16;
+    const uint64_t budget =
+        static_cast<uint64_t>(kLayers) * (kFixedTableBytes + kTargetSlotsPerLayer * kDeviceSlotBytes);
+    MoeOffloadSessionPolicy policy = StaticPolicy(budget);
+    policy.popularity_file = strp_path;
+    policy.popularity_file_explicit = true;
+    policy.elastic_reclaim_bytes = static_cast<uint64_t>(kLayers) * 4 * kDeviceSlotBytes;
+
+    QMoESessionController controller(/*device_id=*/0);
+    for (int32_t l = 0; l < kLayers; ++l) {
+      int32_t idx = l;
+      controller.RegisterMoeOffloadNode(&nodes[static_cast<size_t>(l)], policy, idx);
+    }
+    QMoESessionController::SessionPlanReport report;
+    ASSERT_TRUE(controller.PlanAndAdmitSession(report).IsOK());
+    for (int32_t l = 0; l < kLayers; ++l) {
+      const auto& plan = nodes[static_cast<size_t>(l)].Plan();
+      EXPECT_EQ(plan.resident_slots, kTargetSlotsPerLayer) << "layer=" << l;
+      EXPECT_EQ(plan.core_resident_slots, kTargetSlotsPerLayer - 4) << "layer=" << l;
+      ASSERT_EQ(plan.initial_resident_experts.size(), static_cast<size_t>(kTargetSlotsPerLayer));
+      EXPECT_EQ(plan.initial_resident_experts.front(), kExperts - 1) << "layer=" << l;
+      EXPECT_EQ(plan.initial_resident_experts.back(), kExperts - kTargetSlotsPerLayer) << "layer=" << l;
+    }
+  }
+
+  // 2) Heterogeneous 24-layer QMoE (mixed slot byte sizes across layers): preserves global STRP ordering.
+  {
+    std::vector<MockOffloadNode> nodes;
+    nodes.reserve(kLayers);
+    uint64_t total_fixed = 0;
+    uint64_t half_slots_budget = 0;
+    for (int32_t l = 0; l < kLayers; ++l) {
+      nodes.emplace_back(l, kExperts);
+      nodes.back().Descriptor().op_type = "QMoE";
+      const uint64_t slot_bytes = (l < kLayers / 2) ? kDeviceSlotBytes : (2 * kDeviceSlotBytes);
+      nodes.back().Capabilities().gpu_slot_bytes = slot_bytes;
+      total_fixed += kFixedTableBytes;
+      half_slots_budget += 12 * slot_bytes;
+    }
+    MoeOffloadSessionPolicy policy = StaticPolicy(total_fixed + half_slots_budget);
+    policy.popularity_file = strp_path;
+    policy.popularity_file_explicit = true;
+
+    QMoESessionController controller(/*device_id=*/0);
+    for (int32_t l = 0; l < kLayers; ++l) {
+      int32_t idx = l;
+      controller.RegisterMoeOffloadNode(&nodes[static_cast<size_t>(l)], policy, idx);
+    }
+    QMoESessionController::SessionPlanReport report;
+    ASSERT_TRUE(controller.PlanAndAdmitSession(report).IsOK());
+    // Early layers follow global STRP order and take full residency while late layers stay at the 4-slot floor.
+    EXPECT_EQ(nodes[0].Plan().resident_slots, kExperts);
+    EXPECT_EQ(nodes[kLayers - 1].Plan().resident_slots, 4);
+  }
+}
 
 }  // namespace test
 }  // namespace cuda
