@@ -205,9 +205,10 @@ std::string GetActivationSnippet(const Activation& activation, std::string value
       return "value = value * (" + value_type_cast(FloatLiteral(1.0f)) + " / (" + value_type_cast(FloatLiteral(1.0f)) +
              " + exp(-(" + base_type_cast("uniforms.activation_param_0") + " * value))));";
     case ActivationKind::HardSwish:
-      return "value = value * clamp(value * " + value_type_cast(FloatLiteral(1.0f / 6.0f)) + " + " +
-             value_type_cast(FloatLiteral(0.5f)) + ", " + value_type_cast(FloatLiteral(0.0f)) + ", " +
-             value_type_cast(FloatLiteral(1.0f)) + ");";
+      // Match the standalone clipped form and keep scaling before the final product.
+      return "value = select(value * (clamp(value + " + value_type_cast(FloatLiteral(3.0f)) + ", " +
+             value_type_cast(FloatLiteral(0.0f)) + ", " + value_type_cast(FloatLiteral(6.0f)) + ") * " +
+             value_type_cast(FloatLiteral(1.0f / 6.0f)) + "), value, value >= " + value_type_cast(FloatLiteral(3.0f)) + ");";
     case ActivationKind::Elu:
       return "value = select(" + base_type_cast("uniforms.activation_param_0") + " * (exp(value) - " +
              value_type_cast(FloatLiteral(1.0f)) + "), value, value >= " + value_type_cast(FloatLiteral(0.0f)) + ");";
