@@ -2,12 +2,15 @@
 // Licensed under the MIT License.
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "core/framework/provider_options.h"
 #include "core/framework/tensor_shape.h"
@@ -621,6 +624,238 @@ TEST(OVEPConstantOutputTests, KeepsConstantOutputShapeOnNameCollision) {
   std::vector<float> actual_dx = RunConstantOutput(model_data, "X8", large_shape, "D/x", count_dx);
   EXPECT_EQ(count_dx, expected_dx.size());
   EXPECT_THAT(actual_dx, ::testing::ElementsAreArray(expected_dx));
+}
+
+namespace {
+
+struct OvBinHeader {
+  uint64_t magic;
+  uint64_t version;
+  uint64_t header_size;
+  uint64_t bson_start_offset;
+  uint64_t bson_size;
+};
+
+// Patches a generated OVEP .bin sidecar's BSON header to attach a shared weight
+// metadata entry for `tensor_name` pointing to `weight_location`.
+void PatchSharedWeightLocationInBin(const std::filesystem::path& bin_path,
+                                    const std::string& tensor_name,
+                                    const std::string& weight_location,
+                                    uint64_t data_offset,
+                                    uint64_t byte_size) {
+  std::fstream fs(bin_path, std::ios::in | std::ios::out | std::ios::binary);
+  ASSERT_TRUE(fs.is_open()) << "Failed to open bin sidecar: " << bin_path;
+
+  OvBinHeader header{};
+  fs.read(reinterpret_cast<char*>(&header), sizeof(header));
+  ASSERT_TRUE(fs.good()) << "Failed to read OVEP bin header.";
+
+  fs.seekg(static_cast<std::streamoff>(header.bson_start_offset));
+  std::vector<uint8_t> bson_data(static_cast<size_t>(header.bson_size));
+  fs.read(reinterpret_cast<char*>(bson_data.data()), static_cast<std::streamsize>(bson_data.size()));
+  ASSERT_TRUE(fs.good()) << "Failed to read BSON metadata.";
+
+  nlohmann::json j = nlohmann::json::from_bson(bson_data);
+  j["weights_metadata_map"][tensor_name] = {
+      {"location", weight_location},
+      {"data_offset", static_cast<int64_t>(data_offset)},
+      {"size", static_cast<int64_t>(byte_size)},
+  };
+
+  std::vector<uint8_t> updated_bson = nlohmann::json::to_bson(j);
+  uint64_t min_blob_offset = UINT64_MAX;
+  for (const auto& [_, blob_entry] : j["blob_metadata_map"].items()) {
+    min_blob_offset = std::min(min_blob_offset, blob_entry["data_offset"].get<uint64_t>());
+  }
+  ASSERT_LE(header.bson_start_offset + updated_bson.size(), min_blob_offset)
+      << "Updated BSON metadata exceeds pre-blob alignment padding.";
+
+  header.bson_size = updated_bson.size();
+  fs.seekp(static_cast<std::streamoff>(header.bson_start_offset));
+  fs.write(reinterpret_cast<const char*>(updated_bson.data()),
+           static_cast<std::streamsize>(updated_bson.size()));
+  fs.seekp(0);
+  fs.write(reinterpret_cast<const char*>(&header), sizeof(header));
+  ASSERT_TRUE(fs.good()) << "Failed to write updated OVEP bin header/BSON.";
+}
+
+// Exports a tiny Add(X, W) -> Y model as a non-embedded OpenVINO EPContext model
+// into `model_dir / "model_ctx.onnx"` with its sibling `.bin` sidecar.
+void ExportAddModelAsEpContext(const std::filesystem::path& model_dir,
+                               std::filesystem::path& out_ctx_model,
+                               std::filesystem::path& out_bin_path) {
+  std::filesystem::create_directories(model_dir);
+
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
+  auto* opset = model.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(13);
+
+  auto* graph = model.mutable_graph();
+  graph->set_name("shared_weights_path_test");
+  const std::array<int64_t, 1> shape = {4};
+  AddValueInfo(graph->add_input(), "X", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  AddValueInfo(graph->add_input(), "W", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  AddNode(graph, "Add", "add_xw", {"X", "W"}, "Y");
+  AddValueInfo(graph->add_output(), "Y", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+
+  const std::filesystem::path src_model = model_dir / "src.onnx";
+  {
+    std::ofstream ofs(src_model, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+    ASSERT_TRUE(model.SerializeToOstream(&ofs));
+  }
+
+  out_ctx_model = model_dir / "model_ctx.onnx";
+  Ort::SessionOptions export_opts;
+  export_opts.AddConfigEntry(kOrtSessionOptionEpContextEnable, "1");
+  export_opts.AddConfigEntry(kOrtSessionOptionEpContextFilePath, out_ctx_model.string().c_str());
+  export_opts.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, "0");
+  export_opts.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", "CPU"}};
+  export_opts.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  Ort::Session export_session(*ort_env, src_model.c_str(), export_opts);
+  ASSERT_TRUE(std::filesystem::exists(out_ctx_model));
+
+  // Locate the generated sibling .bin sidecar.
+  out_bin_path.clear();
+  for (const auto& entry : std::filesystem::directory_iterator(model_dir)) {
+    if (entry.path().extension() == ".bin") {
+      out_bin_path = entry.path();
+      break;
+    }
+  }
+  ASSERT_FALSE(out_bin_path.empty()) << "Expected a generated .bin sidecar in " << model_dir;
+}
+
+}  // namespace
+
+class OVEPSharedWeightsPathTests : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!IsIntelCPU()) {
+      GTEST_SKIP() << "OVEP embed_mode=0 CPU round-trip is only validated on Intel CPUs; skipping on non-Intel silicon.";
+    }
+  }
+
+  void TearDown() override {
+    if (!base_dir_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(base_dir_, ec);
+    }
+  }
+
+  std::filesystem::path InitTestDir(const std::string& name) {
+    base_dir_ = std::filesystem::path("testdata") / name;
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir_, ec);
+    const std::filesystem::path model_dir = base_dir_ / "model_subdir";
+    std::filesystem::create_directories(model_dir);
+    return model_dir;
+  }
+
+  std::filesystem::path base_dir_;
+};
+
+TEST_F(OVEPSharedWeightsPathTests, RejectsSharedWeightsPathTraversal) {
+  const std::filesystem::path model_dir = InitTestDir("ovep_shared_weights_traversal");
+
+  // Create a file outside model_dir that a traversal path would reach if unvalidated.
+  const std::filesystem::path outside_file = base_dir_ / "outside_weights.bin";
+  {
+    const std::array<float, 4> sentinel = {1.f, 2.f, 3.f, 4.f};
+    std::ofstream ofs(outside_file, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(sentinel.data()), sizeof(sentinel));
+  }
+
+  std::filesystem::path ctx_model;
+  std::filesystem::path bin_path;
+  ASSERT_NO_FATAL_FAILURE(ExportAddModelAsEpContext(model_dir, ctx_model, bin_path));
+  ASSERT_NO_FATAL_FAILURE(PatchSharedWeightLocationInBin(bin_path, "W", "../outside_weights.bin", 0, 4 * sizeof(float)));
+
+  Ort::SessionOptions load_opts;
+  load_opts.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", "CPU"}};
+  load_opts.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  bool threw = false;
+  std::string error_message;
+  try {
+    Ort::Session session(*ort_env, ctx_model.c_str(), load_opts);
+  } catch (const Ort::Exception& ex) {
+    threw = true;
+    error_message = ex.what();
+  }
+
+  ASSERT_TRUE(threw) << "Expected shared-weights path traversal to be rejected.";
+  EXPECT_THAT(error_message, ::testing::HasSubstr("escapes model directory"))
+      << "Unexpected error message: " << error_message;
+}
+
+TEST_F(OVEPSharedWeightsPathTests, RejectsAbsoluteSharedWeightsPath) {
+  const std::filesystem::path model_dir = InitTestDir("ovep_shared_weights_abs");
+
+  const std::filesystem::path outside_file = std::filesystem::absolute(base_dir_ / "outside_weights.bin");
+  {
+    const std::array<float, 4> sentinel = {1.f, 2.f, 3.f, 4.f};
+    std::ofstream ofs(outside_file, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(sentinel.data()), sizeof(sentinel));
+  }
+
+  std::filesystem::path ctx_model;
+  std::filesystem::path bin_path;
+  ASSERT_NO_FATAL_FAILURE(ExportAddModelAsEpContext(model_dir, ctx_model, bin_path));
+  ASSERT_NO_FATAL_FAILURE(PatchSharedWeightLocationInBin(bin_path, "W", outside_file.string(), 0, 4 * sizeof(float)));
+
+  Ort::SessionOptions load_opts;
+  load_opts.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", "CPU"}};
+  load_opts.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  bool threw = false;
+  std::string error_message;
+  try {
+    Ort::Session session(*ort_env, ctx_model.c_str(), load_opts);
+  } catch (const Ort::Exception& ex) {
+    threw = true;
+    error_message = ex.what();
+  }
+
+  ASSERT_TRUE(threw) << "Expected absolute shared-weights path to be rejected.";
+  EXPECT_THAT(error_message, ::testing::AnyOf(::testing::HasSubstr("relative path"),
+                                              ::testing::HasSubstr("Absolute path not allowed")))
+      << "Unexpected error message: " << error_message;
+}
+
+TEST_F(OVEPSharedWeightsPathTests, LoadsValidRelativeSharedWeightsPath) {
+  const std::filesystem::path model_dir = InitTestDir("ovep_shared_weights_valid");
+
+  std::filesystem::path ctx_model;
+  std::filesystem::path bin_path;
+  ASSERT_NO_FATAL_FAILURE(ExportAddModelAsEpContext(model_dir, ctx_model, bin_path));
+
+  const std::filesystem::path weights_file = model_dir / "weights.bin";
+  {
+    const std::array<float, 4> weights = {10.f, 20.f, 30.f, 40.f};
+    std::ofstream ofs(weights_file, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(weights.data()), sizeof(weights));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(PatchSharedWeightLocationInBin(bin_path, "W", "weights.bin", 0, 4 * sizeof(float)));
+
+  Ort::SessionOptions load_opts;
+  load_opts.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", "CPU"}};
+  load_opts.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  EXPECT_NO_THROW({
+    Ort::Session session(*ort_env, ctx_model.c_str(), load_opts);
+  });
 }
 
 }  // namespace test

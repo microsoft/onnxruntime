@@ -46,6 +46,9 @@ class SharedContext : public std::enable_shared_from_this<SharedContext> {
   }
 
   void AddExternalWeight(const std::string& name, size_t offset, size_t size, const std::filesystem::path& location) {
+    ORT_ENFORCE(!location.empty(), "AddExternalWeight: External weight location must not be empty.");
+    ORT_ENFORCE(location.root_path().empty(),
+                "AddExternalWeight: External weight location must be a relative path: ", location.string());
     std::unique_lock lock(mutex_);
     auto it = metadata_.find(name);
     if (it != metadata_.end()) {
