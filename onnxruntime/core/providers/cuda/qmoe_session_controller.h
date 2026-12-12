@@ -2271,6 +2271,30 @@ class QMoESessionController {
       }
     }
 
+    bool homogeneous_primary_layers = (num_layers >= 24);
+    if (homogeneous_primary_layers) {
+      uint64_t ref_slot_bytes = 0;
+      int32_t ref_num_experts = 0;
+      for (size_t i = 0; i < num_layers; ++i) {
+        if (primary_of[i] >= 0) continue;
+        const uint64_t sb = nodes[i]->GetBackendCapabilities().gpu_slot_bytes;
+        const int32_t ne = nodes[i]->GetSourceDescriptor().num_experts;
+        if (has_followers[i]) {
+          homogeneous_primary_layers = false;
+          break;
+        }
+        if (ref_slot_bytes == 0) {
+          ref_slot_bytes = sb;
+          ref_num_experts = ne;
+        } else if (sb != ref_slot_bytes || ne != ref_num_experts) {
+          homogeneous_primary_layers = false;
+          break;
+        }
+      }
+    }
+    const bool use_balanced_per_layer_strp =
+        (num_layers >= 24) && (is_8byte_strp || homogeneous_primary_layers);
+
     std::vector<int32_t> resident_counts(num_layers, 0);
     std::vector<int32_t> spare_counts(num_layers, 0);
     uint64_t remaining_gpu = admitted_gpu_expert_budget - total_base_bytes;
@@ -2390,7 +2414,7 @@ class QMoESessionController {
         }
       }
 
-      if (!is_8byte_strp || num_layers < 24) {
+      if (!use_balanced_per_layer_strp) {
         for (const auto& [l_id, e_id] : global_ranked_pairs) {
           auto it = layer_to_idx.find(l_id);
           if (it == layer_to_idx.end()) continue;
@@ -2523,7 +2547,7 @@ class QMoESessionController {
         // For already-partially-resident QMoE layers (which have no 128/128 pure-GPU fast path to preserve),
         // shrink balanced across layers (peeling coldest profile-ranked tails first, then reverse round-robin)
         // so no partial QMoE layer is greedily drained down to 4 experts.
-        if (!global_ranked_pairs.empty()) {
+        if (!global_ranked_pairs.empty() && !use_balanced_per_layer_strp) {
           for (auto it = global_ranked_pairs.rbegin();
                it != global_ranked_pairs.rend() && planned_elastic_bytes < policy.elastic_reclaim_bytes; ++it) {
             auto lit = layer_to_idx.find(it->first);
@@ -2761,7 +2785,7 @@ class QMoESessionController {
           }
 
           // 2) Follow STRP global popularity ranking across all layers when available.
-          if (!global_ranked_pairs.empty() && (!is_8byte_strp || num_layers < 24)) {
+          if (!global_ranked_pairs.empty() && !use_balanced_per_layer_strp) {
             for (const auto& [l_id, e_id] : global_ranked_pairs) {
               auto it = layer_to_idx.find(l_id);
               if (it == layer_to_idx.end()) continue;
