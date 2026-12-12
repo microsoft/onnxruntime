@@ -613,6 +613,15 @@ class FlashAttentionPagedDecodeMatrixReduceProgram final
   int num_heads_;
 };
 
+bool GroupQueryAttentionDecodeFitsBufferLimit(uint64_t batch_size, uint64_t num_heads, uint64_t head_size,
+                                              uint64_t capacity, uint64_t total_sequence_length,
+                                              int local_window_size, bool device_length, uint64_t max_buffer_size);
+
+bool CanApplyGroupQueryAttentionDecode(const WebgpuAttentionParameters& p,
+                                       const onnxruntime::webgpu::ComputeContext& context,
+                                       bool use_paged_kv_cache, uint32_t capacity, const Tensor* seqlens_k,
+                                       const Tensor* seqlens_q, const Tensor* indirect_buffer, int local_window_size);
+
 Status ApplyGroupQueryAttentionDecode(onnxruntime::webgpu::ComputeContext& context,
                                       const WebgpuAttentionParameters& p,
                                       const Tensor* q, const Tensor* key, const Tensor* value, const Tensor* bias,

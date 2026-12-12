@@ -77,15 +77,17 @@ $MAIN {
 #endif
   let kv_base = kv_bh * uniforms.capacity + tile_start;
   var q_vec = vec4<f32>(0);
-  if (local_idx < D) { q_vec = vec4<f32>(q.getByOffset(bh * D + local_idx)) * uniforms.alpha; }
+  if (local_idx < D) { q_vec = vec4<f32>(q.getByOffset(bh * D + local_idx)); }
 #if bit_width == 4
   q_vec = transform_head(q_vec, local_idx);
 #endif
-  if (local_idx < D) { query_vec[local_idx] = q_vec; }
+  if (local_idx < D) { query_vec[local_idx] = q_vec * uniforms.alpha; }
 #if bit_width != 0
-  if (tile_start + local_idx < length) {
+  if (tile_start + local_idx >= start && tile_start + local_idx < length) {
     let base = (kv_base + local_idx) * WORDS;
     scales[local_idx] = vec2<f32>(bitcast<f32>(key.getByOffset(base)), bitcast<f32>(value.getByOffset(base)));
+  } else {
+    scales[local_idx] = vec2<f32>(0.0f);
   }
 #if bit_width == 4
   if (local_idx < 16u) { tq_lut[local_idx] = TQ_CENTROIDS[local_idx]; }
@@ -133,9 +135,12 @@ $MAIN {
     score = uniforms.softcap * tanh(clamp(score / uniforms.softcap, -20.0f, 20.0f));
 #endif
 #if has_bias
-    let b = select(batch, 0u, uniforms.bias_batches == 1u);
-    let h = select(head, 0u, uniforms.bias_heads == 1u);
-    score += f32(bias.getByOffset((b * uniforms.bias_heads + h) * uniforms.bias_stride + token));
+    if (uniforms.bias_stride > 0u) {
+      let b = select(batch, 0u, uniforms.bias_batches == 1u);
+      let h = select(head, 0u, uniforms.bias_heads == 1u);
+      let bias_k = min(token, uniforms.bias_stride - 1u);
+      score += f32(bias.getByOffset((b * uniforms.bias_heads + h) * uniforms.bias_stride + bias_k));
+    }
 #endif
   }
   weights[local_idx] = score;
@@ -146,22 +151,13 @@ $MAIN {
     maxima[local_idx] = m;
   }
   workgroupBarrier();
-#if has_sink
-  let sink_score = f32(sink.getByOffset(head));
-  var m = sink_score;
-#else
   var m = LOW;
-#endif
   for (var i = 0u; i < 8u; i++) { m = max(m, maxima[i]); }
   let weight = select(0.0f, exp(score - m), visible);
   weights[local_idx] = weight;
   workgroupBarrier();
   if (local_idx == 0u) {
-#if has_sink
-    var sum = exp(sink_score - m);
-#else
     var sum = 0.0f;
-#endif
     for (var i = 0u; i < T; i++) { sum += weights[i]; }
     denom = sum;
 #if !direct_output
@@ -202,6 +198,15 @@ $MAIN {
     for (var i = 1u; i < rows; i++) { acc += pv[i * D + local_idx]; }
 #if bit_width == 0 && bounded_fp16
     acc *= inv_denom;
+#endif
+#if has_sink
+    if (denom > 0.0f) {
+      let sink_score = f32(sink.getByOffset(head));
+      let g_max = max(m, sink_score);
+      let tile_w = denom * exp(m - g_max);
+      let sink_w = exp(sink_score - g_max);
+      acc *= tile_w / (tile_w + sink_w);
+    }
 #endif
   }
 #if direct_output && bit_width == 4
