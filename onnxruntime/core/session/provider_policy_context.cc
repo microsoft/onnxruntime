@@ -10,7 +10,6 @@
 #include <memory>
 #include <utility>
 
-#include "core/common/inlined_containers.h"
 #include "core/framework/error_code_helper.h"
 #include "core/session/abi_devices.h"
 #include "core/session/abi_logger.h"
@@ -324,8 +323,7 @@ Status ProviderPolicyContext::SelectEpsForModelPackage(const Environment& env,
                                                        OrtKeyValuePairs& model_metadata,
                                                        std::vector<const OrtEpDevice*>& execution_devices,
                                                        std::vector<const OrtEpDevice*>& devices_selected,
-                                                       std::vector<std::unique_ptr<IExecutionProvider>>& providers,
-                                                       InlinedVector<SelectionInfo>& provider_selections) {
+                                                       std::vector<std::unique_ptr<IExecutionProvider>>& providers) {
   // Get the list of devices from the environment and order them.
   // Ordered by preference within each type. NPU -> GPU -> NPU
   // TODO: Should environment.cc do the ordering?
@@ -358,7 +356,6 @@ Status ProviderPolicyContext::SelectEpsForModelPackage(const Environment& env,
                                                 eps_selected[idx], ep));
     if (ep != nullptr) {
       providers.push_back(std::move(ep));
-      provider_selections.push_back(std::move(eps_selected[idx]));
     }
   }
 
@@ -433,11 +430,6 @@ void ProviderPolicyContext::FoldSelectedDevices(std::vector<const OrtEpDevice*> 
 
       if (iter != devices_selected.end()) {
         info.devices.push_back(*iter);
-        // hardware device and metadata come from the OrtEpDevice but we need a collection of just the pointers
-        // to pass through to the CreateEp call. other info in the OrtEpDevice is used on the ORT side like the
-        // allocator and data transfer setup.
-        info.hardware_devices.push_back((*iter)->device);
-        info.ep_metadata.push_back(&(*iter)->ep_metadata);
         devices_selected.erase(iter);
       } else {
         break;
@@ -456,11 +448,9 @@ Status ProviderPolicyContext::CreateExecutionProvider(const Environment& env, Or
   if (internal_factory) {
     // this is a factory we created and registered internally for internal and provider bridge EPs
     ORT_RETURN_IF_ERROR(ToStatusAndRelease(
-        internal_factory->CreateIExecutionProvider(info.hardware_devices.data(), info.ep_metadata.data(),
-                                                   info.hardware_devices.size(), &options, &logger,
-                                                   &ep)));
+        internal_factory->CreateIExecutionProvider(info.devices, &options, &logger, &ep)));
   } else {
-    PluginExecutionProviderFactory factory(*info.ep_factory, info.devices, info.hardware_devices, info.ep_metadata);
+    PluginExecutionProviderFactory factory(*info.ep_factory, info.devices);
     std::unique_ptr<PluginExecutionProvider> plugin_ep;
 
     ORT_RETURN_IF_ERROR(factory.CreatePluginExecutionProvider(options, logger, plugin_ep));

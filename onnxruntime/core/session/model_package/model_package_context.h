@@ -86,7 +86,6 @@ struct VariantSelectionEpInfo {
   std::shared_ptr<IExecutionProviderFactory> provider_factory;
   std::vector<const OrtEpDevice*> ep_devices{};
   std::vector<const OrtHardwareDevice*> hardware_devices{};
-  std::vector<const OrtKeyValuePairs*> ep_metadata{};
 };
 
 // The selected variant and the index of its target EP in the EP list used for selection.
