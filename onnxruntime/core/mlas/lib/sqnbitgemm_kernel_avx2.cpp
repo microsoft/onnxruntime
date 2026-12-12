@@ -1329,10 +1329,14 @@ QuantizeARow_CompInt8_avx2(
             const __m128i p2 = _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extractf128_si256(i2, 1));
             const __m128i p3 = _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extractf128_si256(i3, 1));
 
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob), _mm_packs_epi16(p0, p1));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob + 16), _mm_packs_epi16(p2, p3));
+            const __m128i q0 = _mm_packs_epi16(p0, p1);
+            const __m128i q1 = _mm_packs_epi16(p2, p3);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob), q0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob + 16), q1);
 
-            const __m256i sum_8_epi32 = _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3));
+            const __m256i sum_16_epi16 = _mm256_add_epi16(
+                _mm256_cvtepi8_epi16(q0), _mm256_cvtepi8_epi16(q1));
+            const __m256i sum_8_epi32 = _mm256_madd_epi16(one_16_epi16, sum_16_epi16);
             *AScaledBlkSum++ = scale * hsum_8_epi32(sum_8_epi32);
             blob += 32;
         }

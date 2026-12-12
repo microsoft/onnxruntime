@@ -389,13 +389,14 @@ QuantizeARow_CompInt8_avx512(
             const __m512i i0 = _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v0, mul), _MM_ROUND_NEAREST));
             const __m512i i1 = _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v1, mul), _MM_ROUND_NEAREST));
 
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob), _mm512_cvtepi32_epi8(i0));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob + 16), _mm512_cvtepi32_epi8(i1));
+            const __m128i q0 = _mm512_cvtepi32_epi8(i0);
+            const __m128i q1 = _mm512_cvtepi32_epi8(i1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob), q0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob + 16), q1);
 
-            const __m512i sum_16_epi32 = _mm512_add_epi32(i0, i1);
-            const __m256i sum_8_epi32 = _mm256_add_epi32(
-                _mm512_castsi512_si256(sum_16_epi32),
-                _mm512_extracti64x4_epi64(sum_16_epi32, 1));
+            const __m256i sum_16_epi16 = _mm256_add_epi16(
+                _mm256_cvtepi8_epi16(q0), _mm256_cvtepi8_epi16(q1));
+            const __m256i sum_8_epi32 = _mm256_madd_epi16(one_16_epi16, sum_16_epi16);
             *AScaledBlkSum++ = scale * hsum_8_epi32(sum_8_epi32);
             blob += 32;
         }
