@@ -10,6 +10,10 @@
 #include "core/framework/tensorprotoutils.h"
 #include "core/graph/onnx_protobuf.h"
 #include "test/util/include/asserts.h"
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS) && !defined(__wasm__)
+#include "core/session/inference_session.h"
+#include "test/test_environment.h"
+#endif
 #include "test/util/include/temp_dir.h"
 #include "file_util.h"
 
@@ -1254,6 +1258,53 @@ class HuggingFaceCachePathValidationTest : public PathValidationTest {
     CreateRelativeSymlink(repo_blob, link);
   }
 
+  std::filesystem::path OutsideModelViaParentTraversal() {
+    std::filesystem::create_directories(outside_dir_ / "child");
+    WriteFile(outside_dir_ / "real-model.onnx", "model");
+    CreateRelativeSymlink(outside_dir_ / "real-model.onnx", outside_dir_ / "model.onnx");
+    CreateRelativeSymlink(model_dir_ / "model.onnx_data", outside_dir_ / "model.onnx_data");
+    std::filesystem::create_directory_symlink(outside_dir_ / "child", model_dir_ / "redirect");
+    return model_dir_ / "redirect" / ".." / "model.onnx";
+  }
+
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS) && !defined(__wasm__)
+  void WriteInferenceModel(const std::filesystem::path& real_model) {
+    ModelProto model;
+    model.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    model.add_opset_import()->set_version(14);
+    auto& graph = *model.mutable_graph();
+    graph.set_name("shared-cache");
+    auto* weight = graph.add_initializer();
+    weight->set_name("weight");
+    weight->set_data_type(TensorProto_DataType_FLOAT);
+    weight->add_dims(1);
+    weight->set_data_location(TensorProto_DataLocation_EXTERNAL);
+    auto* location = weight->add_external_data();
+    location->set_key("location");
+    location->set_value("model.onnx_data");
+    auto* node = graph.add_node();
+    node->set_op_type("Identity");
+    node->add_input("weight");
+    node->add_output("output");
+    auto* output = graph.add_output();
+    output->set_name("output");
+    auto* tensor_type = output->mutable_type()->mutable_tensor_type();
+    tensor_type->set_elem_type(TensorProto_DataType_FLOAT);
+    tensor_type->mutable_shape()->add_dim()->set_dim_value(1);
+    {
+      std::ofstream model_file(real_model, std::ios::binary);
+      ASSERT_TRUE(model.SerializeToOstream(&model_file));
+      std::ofstream data_file(std::filesystem::canonical(model_dir_ / "model.onnx_data"), std::ios::binary);
+      const float expected = 42.0f;
+      std::array<unsigned char, sizeof(expected)> bytes{};
+      ASSERT_STATUS_OK(WriteLittleEndian(gsl::make_span(&expected, size_t{1}),
+                                         gsl::make_span(bytes.data(), bytes.size())));
+      data_file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+      ASSERT_TRUE(data_file.good());
+    }
+  }
+#endif
+
   const std::string model_hash_ = "28" + std::string(62, 'a');
   const std::string data_hash_ = "d4" + std::string(62, 'b');
   const std::array<uint8_t, 4> data_{1, 2, 3, 4};
@@ -1262,6 +1313,39 @@ class HuggingFaceCachePathValidationTest : public PathValidationTest {
   std::filesystem::path model_dir_;
   std::filesystem::path model_path_;
 };
+
+TEST_F(HuggingFaceCachePathValidationTest, SymlinkParentTraversalCannotSelectDifferentCacheModel) {
+  const auto model = OutsideModelViaParentTraversal();
+  ASSERT_NE(std::filesystem::canonical(model), std::filesystem::canonical(model_path_));
+  EXPECT_FALSE(utils::ValidateExternalDataPath(model, "model.onnx_data").IsOK());
+}
+
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS) && !defined(__wasm__)
+TEST_F(HuggingFaceCachePathValidationTest, OutsideModelCannotLoadSharedWeightsThroughParentTraversal) {
+  const auto model = OutsideModelViaParentTraversal();
+  ASSERT_NO_FATAL_FAILURE(WriteInferenceModel(outside_dir_ / "real-model.onnx"));
+  SessionOptions options;
+  options.intra_op_param.thread_pool_size = 1;
+  InferenceSession session(options, GetEnvironment());
+  auto status = session.Load(model.native());
+  if (status.IsOK()) status = session.Initialize();
+  EXPECT_FALSE(status.IsOK());
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, LoadExternalInitializerThroughTwoSymlinkHops) {
+  ASSERT_NO_FATAL_FAILURE(WriteInferenceModel(std::filesystem::canonical(model_path_)));
+  SessionOptions options;
+  options.intra_op_param.thread_pool_size = 1;
+  InferenceSession session(options, GetEnvironment());
+  ASSERT_STATUS_OK(session.Load(model_path_.native()));
+  ASSERT_STATUS_OK(session.Initialize());
+  std::vector<OrtValue> outputs;
+  const std::vector<std::string> output_names{"output"};
+  ASSERT_STATUS_OK(session.Run(NameMLValMap{}, output_names, &outputs));
+  ASSERT_EQ(outputs.size(), 1U);
+  EXPECT_FLOAT_EQ(outputs[0].Get<Tensor>().Data<float>()[0], 42.0f);
+}
+#endif
 
 TEST_F(HuggingFaceCachePathValidationTest, SharedBlobStore) {
   ASSERT_STATUS_OK(utils::ValidateExternalDataPath(model_path_, "model.onnx_data"));
