@@ -19,11 +19,11 @@ namespace contrib {
 namespace webgpu {
 
 Status TransferBSDToBNSHProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("qkv_input", ShaderUsage::UseUniform);
+  const auto& qkv_input = shader.AddInput("qkv_input", ShaderUsage::UseUniform);
   const auto& qkv_output = shader.AddOutput("qkv_output", ShaderUsage::UseUniform | ShaderUsage::UseOffsetToIndices);
-
+  const ShaderVariableHelper* bias = nullptr;
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
 
   shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.data_size")
@@ -31,13 +31,14 @@ Status TransferBSDToBNSHProgram::GenerateShaderCode(ShaderHelper& shader) const 
                             << "let input_offset_idx = output_indices[0] * uniforms.batch_offset + output_indices[1] *"
                             << " uniforms.head_offset + output_indices[2] * uniforms.sequence_offset + output_indices[3];\n";
   if (has_bias_) {
-    shader.MainFunctionBody() << "let bias_offset_idx = (input_offset_idx % uniforms.sequence_offset) + uniforms.bias_offset;\n";
-  }
-  shader.MainFunctionBody() << "qkv_output[global_idx] = qkv_input[input_offset_idx]";
-  if (has_bias_) {
-    shader.MainFunctionBody() << " + bias[bias_offset_idx];\n";
+    shader.MainFunctionBody() << "let bias_offset_idx = (input_offset_idx % uniforms.sequence_offset) + uniforms.bias_offset;\n"
+                              << qkv_output.SetByOffset("global_idx",
+                                                        qkv_input.GetByOffset("input_offset_idx") + " + " +
+                                                            bias->GetByOffset("bias_offset_idx"))
+                              << ";\n";
   } else {
-    shader.MainFunctionBody() << ";\n";
+    shader.MainFunctionBody() << qkv_output.SetByOffset("global_idx", qkv_input.GetByOffset("input_offset_idx"))
+                              << ";\n";
   }
 
   return Status::OK();
@@ -115,9 +116,9 @@ Status SplitPackedQKV(onnxruntime::webgpu::ComputeContext& context, const Webgpu
   return context.RunProgram(program);
 }
 
-void InitVarStub(std::ostringstream& ss, bool has_seqlen_k) {
-  if (has_seqlen_k) {
-    ss << "let raw_total_sequence_length = u32(max(seqlen_k[batch_idx], 0)) + 1u;\n";
+void InitVarStub(std::ostringstream& ss, const ShaderVariableHelper* seqlen_k) {
+  if (seqlen_k != nullptr) {
+    ss << "let raw_total_sequence_length = u32(max(" << seqlen_k->GetByOffset("batch_idx") << ", 0)) + 1u;\n";
     ss << "total_sequence_length = min(raw_total_sequence_length, min(uniforms.present_sequence_length, total_sequence_length));\n";
     ss << "let past_sequence_length = select(total_sequence_length - uniforms.kv_sequence_length, 0u, total_sequence_length <= uniforms.kv_sequence_length);\n";
   } else {
@@ -126,20 +127,24 @@ void InitVarStub(std::ostringstream& ss, bool has_seqlen_k) {
 }
 
 Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("q", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  shader.AddInput("key", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& q = shader.AddInput("q", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& key = shader.AddInput("key", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const ShaderVariableHelper* past_key = nullptr;
   if (feed_past_key_) {
-    shader.AddInput("past_key", ShaderUsage::UseUniform);
+    past_key = &shader.AddInput("past_key", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* attention_bias = nullptr;
   if (has_attention_bias_) {
-    shader.AddInput("attention_bias", ShaderUsage::UseUniform);
+    attention_bias = &shader.AddInput("attention_bias", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* seqlen_k = nullptr;
   if (has_seqlen_k_) {
-    shader.AddInput("seqlen_k", ShaderUsage::UseUniform);
+    seqlen_k = &shader.AddInput("seqlen_k", ShaderUsage::UseUniform);
   }
-  shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const ShaderVariableHelper* present_key = nullptr;
   if (has_present_key_) {
-    shader.AddOutput("present_key", ShaderUsage::UseUniform);
+    present_key = &shader.AddOutput("present_key", ShaderUsage::UseUniform);
   }
 
   shader.AdditionalImplementation() << "var<workgroup> tileQ: array<q_value_t, " << tile_size_ * tile_size_ << ">;\n"
@@ -147,7 +152,7 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
                                     << "alias f32_val_t = " << (components_ == 4 ? "vec4<f32>" : (components_ == 2 ? "vec2<f32>" : "f32")) << ";\n";
 
   if (has_attention_bias_) {
-    shader.AdditionalImplementation() << "fn loadAttentionBias(batch_idx: u32, head_idx: u32, q_idx: u32, k_idx: u32) -> output_value_t {\n"
+    shader.AdditionalImplementation() << "fn loadAttentionBias(batch_idx: u32, head_idx: u32, q_idx: u32, k_idx: u32) -> f32 {\n"
                                       << "  // Handle broadcasting: if dimension size is 1, use index 0\n"
                                       << "  let bias_batch_idx = select(batch_idx, 0u, batch_idx >= uniforms.attn_bias_dim0);\n"
                                       << "  let bias_head_idx = select(head_idx, 0u, head_idx >= uniforms.attn_bias_dim1);\n"
@@ -157,7 +162,7 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
                                       << "               bias_head_idx * uniforms.M * uniforms.N +\n"
                                       << "               q_idx * uniforms.N +\n"
                                       << "               k_idx;\n"
-                                      << "  return attention_bias[offset];\n"
+                                      << "  return f32(" << attention_bias->GetByOffset("offset") << ");\n"
                                       << "}\n";
   }
 
@@ -170,7 +175,7 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "let sequence_length = uniforms.M;\n"
                             << "var total_sequence_length = uniforms.N;\n";
   std::ostringstream oss;
-  InitVarStub(oss, has_seqlen_k_);
+  InitVarStub(oss, seqlen_k);
   shader.MainFunctionBody() << oss.str();
   shader.MainFunctionBody() << "let kOffset = (batch_head_idx / uniforms.n_reps) * uniforms.kv_sequence_length * uniforms.K;\n";
   if (has_present_key_) {
@@ -178,24 +183,30 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
   }
 
   shader.MainFunctionBody() << "var value = f32_val_t(0);\n"
-                               "for (var w: u32 = 0u; w < uniforms.K; w += TILE_SIZE) {\n"
-                               "  if (m + local_id.y < uniforms.M && w + local_id.x < uniforms.K) {\n"
-                               "    tileQ[TILE_SIZE * local_id.y + local_id.x] = q[qOffset + local_id.y * uniforms.K + w + local_id.x];\n"
-                               "  }\n"
-                               "  if (n + local_id.y < uniforms.N && w + local_id.x < uniforms.K) {\n"
-                               "    var idx = TILE_SIZE * local_id.y + local_id.x;\n";
+                            << "for (var w: u32 = 0u; w < uniforms.K; w += TILE_SIZE) {\n"
+                            << "  if (m + local_id.y < uniforms.M && w + local_id.x < uniforms.K) {\n"
+                            << "    tileQ[TILE_SIZE * local_id.y + local_id.x] = "
+                            << q.GetByOffset("qOffset + local_id.y * uniforms.K + w + local_id.x") << ";\n"
+                            << "  }\n"
+                            << "  if (n + local_id.y < uniforms.N && w + local_id.x < uniforms.K) {\n"
+                            << "    var idx = TILE_SIZE * local_id.y + local_id.x;\n";
 
   if ((feed_past_key_ && has_present_key_) || (past_present_share_buffer_ && !is_first_prompt_)) {
+    const auto* past_source = past_present_share_buffer_ ? present_key : past_key;
+    ORT_ENFORCE(past_source != nullptr);
     shader.MainFunctionBody() << "    if (n + local_id.y < past_sequence_length) {\n"
                               << "      let pastKeyOffset = (batch_head_idx / uniforms.n_reps) * uniforms.past_sequence_length * uniforms.K;\n"
-                              << "      tileK[idx] = " << (past_present_share_buffer_ ? "present_key" : "past_key") << "[pastKeyOffset + (n + local_id.y) * uniforms.K + w + local_id.x];\n"
-                              << "    } else  if (n + local_id.y - past_sequence_length < uniforms.kv_sequence_length) {\n"
-                              << "      tileK[idx] = key[kOffset + (n + local_id.y - past_sequence_length) * uniforms.K + w + local_id.x];\n"
+                              << "      tileK[idx] = "
+                              << past_source->GetByOffset("pastKeyOffset + (n + local_id.y) * uniforms.K + w + local_id.x") << ";\n"
+                              << "    } else if (n + local_id.y - past_sequence_length < uniforms.kv_sequence_length) {\n"
+                              << "      tileK[idx] = "
+                              << key.GetByOffset("kOffset + (n + local_id.y - past_sequence_length) * uniforms.K + w + local_id.x") << ";\n"
                               << "    }\n";
   } else {
     shader.MainFunctionBody() << "    if (n + local_id.y < uniforms.kv_sequence_length) {\n"
-                                 "      tileK[idx] = key[kOffset + (n + local_id.y) * uniforms.K + w + local_id.x];\n"
-                                 "    }\n";
+                              << "      tileK[idx] = "
+                              << key.GetByOffset("kOffset + (n + local_id.y) * uniforms.K + w + local_id.x") << ";\n"
+                              << "    }\n";
   }
 
   if (has_present_key_) {
@@ -204,14 +215,15 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
     } else {
       shader.MainFunctionBody() << "    if (n + local_id.y < uniforms.kv_sequence_length + past_sequence_length) {\n";
     }
-    shader.MainFunctionBody() << "      present_key[presentKeyOffset + (n + local_id.y) * uniforms.K + w + local_id.x] = tileK[idx];\n"
+    shader.MainFunctionBody() << "      "
+                              << present_key->SetByOffset("presentKeyOffset + (n + local_id.y) * uniforms.K + w + local_id.x", "tileK[idx]") << ";\n"
                               << "    }\n";
   }
 
   shader.MainFunctionBody() << "  }\n"
                             << "  workgroupBarrier();\n"
                             << "  for (var k: u32 = 0u; k < TILE_SIZE && w+k < uniforms.K; k++) {\n"
-                            << "    value += f32_val_t(tileQ[TILE_SIZE * local_id.y + k] * tileK[TILE_SIZE * local_id.x + k]);\n"
+                            << "    value += f32_val_t(tileQ[TILE_SIZE * local_id.y + k]) * f32_val_t(tileK[TILE_SIZE * local_id.x + k]);\n"
                             << "  }\n"
                             << "  workgroupBarrier();\n"
                             << "}\n";
@@ -220,23 +232,23 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "  let headOffset = batch_head_idx * uniforms.M * uniforms.N;\n"
                             << "  let outputIdx = headOffset + (m + local_id.y) * uniforms.N + n + local_id.x;\n"
                             << "  let head_idx = batch_head_idx % uniforms.num_heads;\n"
-                            << "  var sum: f32 = " << (components_ == 4 ? "value.x + value.y + value.z + value.w" : (components_ == 2 ? "value.x + value.y" : "value")) << ";\n";
-
-  // Add causal masking for unidirectional attention
+                            << "  var sum: f32 = " << (components_ == 4 ? "value.x + value.y + value.z + value.w" : (components_ == 2 ? "value.x + value.y" : "value")) << ";\n"
+                            << "  var score: f32 = sum * uniforms.alpha;\n";
+  if (has_softcap_) {
+    shader.MainFunctionBody() << "  score = tanh(clamp(score / uniforms.softcap, -20.0f, 20.0f)) * uniforms.softcap;\n";
+  }
+  if (has_attention_bias_) {
+    shader.MainFunctionBody() << "  score += loadAttentionBias(batch_idx, head_idx, m + local_id.y, n + local_id.x);\n";
+  }
   if (is_unidirectional_) {
     shader.MainFunctionBody() << "  // Apply causal masking for unidirectional attention\n"
                               << "  let query_pos = m + local_id.y + past_sequence_length;\n"
                               << "  let key_pos = n + local_id.x;\n"
                               << "  if (key_pos > query_pos) {\n"
-                              << "    sum = -3.4028234663852886e+38; // Set to very negative value for masking\n"
+                              << "    score = -3.4028234663852886e+38f;\n"
                               << "  }\n";
   }
-
-  shader.MainFunctionBody() << "  output[outputIdx] = output_value_t(sum * uniforms.alpha)";
-  if (has_attention_bias_) {
-    shader.MainFunctionBody() << " + loadAttentionBias(batch_idx, head_idx, m + local_id.y, n + local_id.x)";
-  }
-  shader.MainFunctionBody() << ";\n"
+  shader.MainFunctionBody() << "  " << output.SetByOffset("outputIdx", "output_value_t(score)") << ";\n"
                             << "}\n";
 
   return Status::OK();
@@ -252,11 +264,12 @@ Status ComputeAttentionProbs(onnxruntime::webgpu::ComputeContext& context, int o
   const bool feed_past_key = present_key != nullptr && past_key != nullptr && past_key->SizeInBytes() > 0 && !parameters.past_present_share_buffer_;
   const bool has_present_key = output_count > 1 && past_key;
   const bool has_attention_bias = attention_bias != nullptr;
+  const bool has_softcap = parameters.is_gqa_ && parameters.softcap_ > 0.0f;
   constexpr int tile_size = 12;
   const int components = parameters.head_size_ % 4 == 0 ? 4 : (parameters.head_size_ % 2 == 0 ? 2 : 1);
 
   AttentionProbsProgram program{"AttentionProbs", feed_past_key, has_present_key, has_attention_bias, tile_size,
-                                components, parameters.is_first_prompt_, seqlen_k != nullptr, parameters.past_present_share_buffer_, parameters.is_unidirectional_};
+                                components, parameters.is_first_prompt_, seqlen_k != nullptr, parameters.past_present_share_buffer_, parameters.is_unidirectional_, has_softcap};
   program.AddInputs({{Q, ProgramTensorMetadataDependency::TypeAndRank, components},
                      {K, ProgramTensorMetadataDependency::TypeAndRank, components}});
   if (feed_past_key) {
@@ -268,7 +281,7 @@ Status ComputeAttentionProbs(onnxruntime::webgpu::ComputeContext& context, int o
   if (seqlen_k != nullptr) {
     program.AddInput({seqlen_k, ProgramTensorMetadataDependency::TypeAndRank});
   }
-  program.AddOutputs({{probs, ProgramTensorMetadataDependency::Rank}});
+  program.AddOutputs({{probs, ProgramTensorMetadataDependency::TypeAndRank}});
   if (has_present_key) {
     program.AddOutput({present_key, ProgramTensorMetadataDependency::Rank, components});
   }
@@ -288,7 +301,7 @@ Status ComputeAttentionProbs(onnxruntime::webgpu::ComputeContext& context, int o
 
   program.SetDispatchGroupSize(parameters.batch_size_ * parameters.num_heads_ * num_seq_length_tile * num_total_seq_length_tile)
       .SetWorkgroupSize(tile_size, tile_size)
-      .CacheHint(std::to_string(tile_size), parameters.past_present_share_buffer_, feed_past_key, has_present_key, has_attention_bias, seqlen_k != nullptr, components, parameters.is_first_prompt_, parameters.is_unidirectional_)
+      .CacheHint(std::to_string(tile_size), parameters.past_present_share_buffer_, feed_past_key, has_present_key, has_attention_bias, seqlen_k != nullptr, components, parameters.is_first_prompt_, parameters.is_unidirectional_, has_softcap)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(vectorized_head_size)},
                             {static_cast<uint32_t>(total_sequence_length)},
@@ -303,7 +316,8 @@ Status ComputeAttentionProbs(onnxruntime::webgpu::ComputeContext& context, int o
                             {num_total_seq_length_tile},
                             {num_seq_length_tile},
                             {attn_bias_dim0},
-                            {attn_bias_dim1}})
+                            {attn_bias_dim1},
+                            {has_softcap ? parameters.softcap_ : 0.0f}})
       .SetOverridableConstants({{static_cast<uint32_t>(tile_size)}});
 
   return context.RunProgram(program);
@@ -318,13 +332,15 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
                                                ? "(shifted_exp.x + shifted_exp.y + shifted_exp.z + shifted_exp.w)"
                                                : (components_ == 2 ? "(shifted_exp.x + shifted_exp.y)" : "shifted_exp");
 
+  const ShaderVariableHelper* seqlen_k = nullptr;
   if (has_seqlen_k_) {
-    shader.AddInput("seqlen_k", ShaderUsage::UseUniform);
+    seqlen_k = &shader.AddInput("seqlen_k", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* head_sink = nullptr;
   if (has_head_sink_) {
-    shader.AddInput("head_sink", ShaderUsage::UseUniform);
+    head_sink = &shader.AddInput("head_sink", ShaderUsage::UseUniform);
   }
-  shader.AddOutput("x", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const auto& x = shader.AddOutput("x", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   shader.AdditionalImplementation() << "var<workgroup> thread_max: array<f32, " << work_group_size_ << ">;\n"
                                     << "var<workgroup> thread_sum: array<f32, " << work_group_size_ << ">;\n"
                                     << "alias f32_val_t = " << (components_ == 4 ? "vec4<f32>" : (components_ == 2 ? "vec2<f32>" : "f32")) << ";\n";
@@ -333,7 +349,7 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "let head_idx = u32(workgroup_idx / sequence_length) % uniforms.num_heads;\n"
                             << "var total_sequence_length = uniforms.total_sequence_length_comp * " << components_ << ";\n";
   std::ostringstream oss;
-  InitVarStub(oss, has_seqlen_k_);
+  InitVarStub(oss, seqlen_k);
   shader.MainFunctionBody() << oss.str()
                             << "let seq_causal_length = " << (has_seqlen_k_ ? "min(past_sequence_length + workgroup_idx % sequence_length + 1u, total_sequence_length)" : "uniforms.total_sequence_length_comp") << ";\n"
                             << "let local_offset = local_idx * uniforms.elements_per_thread;\n"
@@ -358,7 +374,7 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
       << "for (var i: u32 = 0; i < uniforms.elements_per_thread && i + local_offset < effective_seq_length; i++) {\n"
       << "  let actual_pos = local_offset + i + start_offset;\n"
       << "  if (!should_apply_local_window || actual_pos < seq_causal_length) {\n"
-      << "    let value = f32_val_t(x[offset + i + start_offset]);\n"
+      << "    let value = f32_val_t(" << x.GetByOffset("offset + i + start_offset") << ");\n"
       << "    let value_max = " << value_max_expr << ";\n"
       << "    let new_max = max(thread_max_local, value_max);\n"
       << "    let shifted_exp = exp(value - f32_val_t(new_max));\n"
@@ -372,7 +388,7 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
 
   if (has_head_sink_) {
     // Handle head sink
-    shader.MainFunctionBody() << "let sink_value: f32 = f32(head_sink[head_idx]);\n"
+    shader.MainFunctionBody() << "let sink_value: f32 = f32(" << head_sink->GetByOffset("head_idx") << ");\n"
                               << "var max_value = sink_value;\n";
   } else if (use_smooth_softmax_) {
     shader.MainFunctionBody() << "var max_value: f32 = 0.0;\n";
@@ -398,7 +414,7 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "  for (var i: u32 = 0; i < uniforms.elements_per_thread && i + local_offset < effective_seq_length; i++) {\n"
                             << "  let actual_pos = local_offset + i + start_offset;\n"
                             << "    if (actual_pos < seq_causal_length) {\n"
-                            << "      x[offset + i + start_offset] = x_value_t(x_element_t(1.0)/x_element_t(effective_seq_length));\n"
+                            << "      " << x.SetByOffset("offset + i + start_offset", "x_value_t(x_element_t(1.0)/x_element_t(effective_seq_length))") << ";\n"
                             << "    }\n"
                             << "  }\n"
                             << "} else {\n"
@@ -406,8 +422,8 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "    let actual_pos = local_offset + i + start_offset;\n"
                             << "    let pos = offset + i + start_offset;\n"
                             << "    if (!should_apply_local_window || actual_pos < seq_causal_length) {\n"
-                            << "       var f32input = f32_val_t(x[pos]);\n"
-                            << "       x[pos] = x_value_t(exp(f32input - f32_val_t(max_value)) / f32_val_t(sum));\n"
+                            << "       var f32input = f32_val_t(" << x.GetByOffset("pos") << ");\n"
+                            << "       " << x.SetByOffset("pos", "x_value_t(exp(f32input - f32_val_t(max_value)) / f32_val_t(sum))") << ";\n"
                             << "    }\n"
                             << "  }\n"
                             << "}\n";
@@ -417,14 +433,14 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "  for (var i: u32 = 0; i < uniforms.elements_per_thread && i + local_offset < seq_causal_length; i++) {\n"
                             << "    let global_pos = i + local_offset;\n"
                             << "    if (global_pos < start_offset) {\n"
-                            << "      x[offset + i] = x_value_t(x_element_t(0));\n"
+                            << "      " << x.SetByOffset("offset + i", "x_value_t(x_element_t(0))") << ";\n"
                             << "    }\n"
                             << "  }\n"
                             << "}\n";
 
   if (has_seqlen_k_) {
     shader.MainFunctionBody() << "for (var total_seq_id: u32 = seq_causal_length; total_seq_id + local_offset < uniforms.total_sequence_length_comp; total_seq_id++) {\n"
-                              << "   x[offset + total_seq_id] = x_value_t(x_element_t(0));\n"
+                              << "   " << x.SetByOffset("offset + total_seq_id", "x_value_t(x_element_t(0))") << ";\n"
                               << "}\n";
   }
 
@@ -469,21 +485,25 @@ Status ComputeInPlaceSoftmax(onnxruntime::webgpu::ComputeContext& context, Tenso
 }
 
 Status VxAttentionScoreProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("probs", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  shader.AddInput("v", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& probs = shader.AddInput("probs", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& v = shader.AddInput("v", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const ShaderVariableHelper* past_value = nullptr;
   if (feed_past_value_) {
-    shader.AddInput("past_value", ShaderUsage::UseUniform);
+    past_value = &shader.AddInput("past_value", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* seqlen_k = nullptr;
   if (seqlen_k_) {
-    shader.AddInput("seqlen_k", ShaderUsage::UseUniform);
+    seqlen_k = &shader.AddInput("seqlen_k", ShaderUsage::UseUniform);
   }
-  shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const ShaderVariableHelper* present_value = nullptr;
   if (has_present_value_) {
-    shader.AddOutput("present_value", ShaderUsage::UseUniform);
+    present_value = &shader.AddOutput("present_value", ShaderUsage::UseUniform);
   }
 
   shader.AdditionalImplementation() << "var<workgroup> tileQ: array<probs_value_t, " << tile_size_ * tile_size_ << ">;\n"
-                                    << "var<workgroup> tileK: array<v_value_t, " << tile_size_ * tile_size_ << ">;\n";
+                                    << "var<workgroup> tileK: array<v_value_t, " << tile_size_ * tile_size_ << ">;\n"
+                                    << "alias f32_val_t = " << (components_ == 4 ? "vec4<f32>" : (components_ == 2 ? "vec2<f32>" : "f32")) << ";\n";
   shader.MainFunctionBody() << "let batch_head_idx = u32(workgroup_idx / (uniforms.num_head_size_tile * uniforms.num_seq_length_tile));\n"
                             << "let head_idx = batch_head_idx % uniforms.num_heads;\n"
                             << "let batch_idx = batch_head_idx / uniforms.num_heads;\n"
@@ -493,31 +513,37 @@ Status VxAttentionScoreProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "let sequence_length = uniforms.M;\n"
                             << "var total_sequence_length = uniforms.K;\n";
   std::ostringstream oss;
-  InitVarStub(oss, seqlen_k_);
+  InitVarStub(oss, seqlen_k);
   shader.MainFunctionBody() << oss.str();
   shader.MainFunctionBody() << "let vOffset = (batch_head_idx / uniforms.n_reps) * uniforms.N * uniforms.kv_sequence_length + n;\n";
   if (has_present_value_) {
     shader.MainFunctionBody() << "let presentValueOffset = (batch_head_idx / uniforms.n_reps) * uniforms.N * uniforms.present_sequence_length + n;\n";
   }
 
-  shader.MainFunctionBody() << "var value = output_value_t(0);\n"
+  shader.MainFunctionBody() << "var value = f32_val_t(0);\n"
                             << "for (var w: u32 = 0u; w < uniforms.K; w += TILE_SIZE) {\n"
                             << "  if (m < uniforms.M && w + local_id.x < uniforms.K) {\n"
-                            << "    tileQ[TILE_SIZE * local_id.y + local_id.x] = probs[offsetA + w + local_id.x];\n"
+                            << "    tileQ[TILE_SIZE * local_id.y + local_id.x] = "
+                            << probs.GetByOffset("offsetA + w + local_id.x") << ";\n"
                             << "  }\n"
                             << "  if (n < uniforms.N && w + local_id.y < uniforms.K) {\n"
                             << "    var idx = TILE_SIZE * local_id.y + local_id.x;\n";
 
   if ((feed_past_value_ && has_present_value_) || (past_present_share_buffer_ && !is_first_prompt_)) {
+    const auto* past_source = past_present_share_buffer_ ? present_value : past_value;
+    ORT_ENFORCE(past_source != nullptr);
     shader.MainFunctionBody() << "    if (w + local_id.y < past_sequence_length) {\n"
                               << "      let pastValueOffset = (batch_head_idx / uniforms.n_reps) * uniforms.N * uniforms.past_sequence_length + n;\n"
-                              << "      tileK[idx] = " << (past_present_share_buffer_ ? "present_value" : "past_value") << "[pastValueOffset + (w + local_id.y) * uniforms.N];\n"
+                              << "      tileK[idx] = "
+                              << past_source->GetByOffset("pastValueOffset + (w + local_id.y) * uniforms.N") << ";\n"
                               << "    } else if (w + local_id.y - past_sequence_length < uniforms.kv_sequence_length) {\n"
-                              << "      tileK[idx] = v[vOffset + (w + local_id.y - past_sequence_length) * uniforms.N];\n"
+                              << "      tileK[idx] = "
+                              << v.GetByOffset("vOffset + (w + local_id.y - past_sequence_length) * uniforms.N") << ";\n"
                               << "    }\n";
   } else {
     shader.MainFunctionBody() << "    if (w + local_id.y < uniforms.kv_sequence_length) {\n"
-                              << "      tileK[idx] = v[vOffset + (w + local_id.y) * uniforms.N];\n"
+                              << "      tileK[idx] = "
+                              << v.GetByOffset("vOffset + (w + local_id.y) * uniforms.N") << ";\n"
                               << "    }\n";
   }
 
@@ -527,14 +553,15 @@ Status VxAttentionScoreProgram::GenerateShaderCode(ShaderHelper& shader) const {
     } else {
       shader.MainFunctionBody() << "    if (w + local_id.y < uniforms.kv_sequence_length + past_sequence_length) {\n";
     }
-    shader.MainFunctionBody() << "      present_value[presentValueOffset + (w + local_id.y) * uniforms.N] = tileK[idx];\n"
+    shader.MainFunctionBody() << "      "
+                              << present_value->SetByOffset("presentValueOffset + (w + local_id.y) * uniforms.N", "tileK[idx]") << ";\n"
                               << "    }\n";
   }
 
   shader.MainFunctionBody() << "  }\n"
                             << "  workgroupBarrier();\n"
                             << "  for (var k: u32 = 0u; k < TILE_SIZE && w+k < total_sequence_length; k++) {\n"
-                            << "    value += tileQ[TILE_SIZE * local_id.y + k] * tileK[TILE_SIZE * k + local_id.x];\n"
+                            << "    value += f32(tileQ[TILE_SIZE * local_id.y + k]) * f32_val_t(tileK[TILE_SIZE * k + local_id.x]);\n"
                             << "  }\n"
                             << "  workgroupBarrier();\n"
                             << "}\n";
@@ -543,7 +570,7 @@ Status VxAttentionScoreProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "if (m < uniforms.M && n < uniforms.N) {\n"
                             << "  let outputIdx = batch_idx * uniforms.M * uniforms.v_hidden_size + "
                             << "  m * uniforms.v_hidden_size + head_idx * uniforms.N + n;\n"
-                            << "  output[outputIdx] = value;\n"
+                            << "  " << output.SetByOffset("outputIdx", "output_value_t(value)") << ";\n"
                             << "}\n";
 
   return Status::OK();
@@ -564,7 +591,7 @@ Status ComputeVxAttentionScore(onnxruntime::webgpu::ComputeContext& context, int
   const int components = parameters.v_head_size_ % 4 == 0 ? 4 : (parameters.v_head_size_ % 2 == 0 ? 2 : 1);
   constexpr int tile_size = 12;
   int tile_n_size = tile_size * components;
-  VxAttentionScoreProgram program{"VxAttentionScore", feed_past_value, has_present_value, tile_size, parameters.is_first_prompt_, seqlen_k, parameters.past_present_share_buffer_};
+  VxAttentionScoreProgram program{"VxAttentionScore", feed_past_value, has_present_value, tile_size, components, parameters.is_first_prompt_, seqlen_k, parameters.past_present_share_buffer_};
   program.AddInputs({{probs, ProgramTensorMetadataDependency::TypeAndRank},
                      {V, ProgramTensorMetadataDependency::TypeAndRank, components}});
   if (feed_past_value) {
@@ -581,7 +608,7 @@ Status ComputeVxAttentionScore(onnxruntime::webgpu::ComputeContext& context, int
   const uint32_t num_head_size_tile = (parameters.v_head_size_ + tile_n_size - 1) / tile_n_size;
   const uint32_t num_seq_length_tile = (parameters.sequence_length_ + tile_size - 1) / tile_size;
   program.SetDispatchGroupSize(parameters.batch_size_ * parameters.num_heads_ * num_head_size_tile * num_seq_length_tile)
-      .CacheHint(std::to_string(tile_size), parameters.past_present_share_buffer_, feed_past_value, has_present_value, seqlen_k != nullptr, parameters.is_first_prompt_)
+      .CacheHint(std::to_string(tile_size), parameters.past_present_share_buffer_, feed_past_value, has_present_value, seqlen_k != nullptr, components, parameters.is_first_prompt_)
       .SetWorkgroupSize(tile_size, tile_size)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(total_sequence_length)},
@@ -616,7 +643,12 @@ Status ApplyAttention(const Tensor* Q, const Tensor* K, const Tensor* V, const T
   const TensorShapeVector probs_dims({parameters.batch_size_, parameters.num_heads_,
                                       parameters.sequence_length_, total_sequence_length});
   const TensorShape probs_shape(probs_dims);
-  Tensor probs = context.CreateGPUTensor(Q->DataType(), probs_shape);
+  const auto probs_data_type =
+      (output_qk == nullptr && parameters.is_gqa_ &&
+       Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16)
+          ? DataTypeImpl::GetType<float>()
+          : Q->DataType();
+  Tensor probs = context.CreateGPUTensor(probs_data_type, probs_shape);
   ORT_RETURN_IF_ERROR(ComputeAttentionProbs(context, output_count, Q, K, past_key, attention_bias, &probs, present_key,
                                             parameters, past_sequence_length, total_sequence_length, seqlen_k));
 
