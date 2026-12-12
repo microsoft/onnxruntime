@@ -45,11 +45,17 @@ void LoraAdapter::Load(std::vector<uint8_t> buffer) {
   // pointer, so the alias remains valid after we move `buffer` into buffer_.
   const auto* new_adapter = adapters::utils::ValidateAndGetAdapterFromBytes(buffer);
   auto new_params_values = BuildParamsValues(new_adapter);
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  auto new_cache_token = std::make_shared<const int>(0);
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
   // Commit. None of the operations below can throw.
   buffer_.emplace<BufferHolder>(std::move(buffer));
   adapter_ = new_adapter;
   params_values_ = std::move(new_params_values);
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  cache_token_ = std::move(new_cache_token);
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 }
 
 void LoraAdapter::MemoryMap(const std::filesystem::path& file_path) {
@@ -61,11 +67,17 @@ void LoraAdapter::MemoryMap(const std::filesystem::path& file_path) {
   // built against `mapped_memory.get()` remain valid after the move into buffer_.
   const auto* new_adapter = adapters::utils::ValidateAndGetAdapterFromBytes(u8_span);
   auto new_params_values = BuildParamsValues(new_adapter);
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  auto new_cache_token = std::make_shared<const int>(0);
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
   // Commit. None of the operations below can throw.
   buffer_.emplace<MemMapHolder>(std::move(mapped_memory), file_size);
   adapter_ = new_adapter;
   params_values_ = std::move(new_params_values);
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  cache_token_ = std::move(new_cache_token);
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 }
 
 static std::unique_ptr<IDataTransfer> GetDataTransfer(const OrtMemoryInfo& mem_info) {

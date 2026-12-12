@@ -105,6 +105,15 @@ class IExecutionProvider {
  public:
   virtual ~IExecutionProvider() = default;
 
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  /**
+   * Opt in to session-owned copies of immutable LoRA inputs on the devices
+   * selected by the execution plan. The provider must support copying those
+   * inputs through the session's data transfer manager before execution.
+   */
+  virtual bool SupportsLoraInputCaching() const { return false; }
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+
   /**
    * Returns a data transfer object that implements methods to copy to and
    * from this device.
