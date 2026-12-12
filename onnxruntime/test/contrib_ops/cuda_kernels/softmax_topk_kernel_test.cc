@@ -429,6 +429,132 @@ TEST(CUDA_EP_Unittest, FusedRouteMaps_E256_BFloat16) {
   }
 }
 
+// Captures one fused routing launch that reads the active row count from a device word, then replays the graph
+// with shrinking, growing, and out-of-range counts. Out-of-range counts (including ones whose low byte alone would
+// be a valid prefix) must route every row.
+template <typename T>
+void RunFusedRouteMapsActiveRowsReplayTest(int num_experts, int k) {
+  constexpr int num_rows = 8;
+  const int num_pairs = num_rows * k;
+
+  const auto logits_float = MakeLogits(num_rows, num_experts);
+  std::vector<T> logits(logits_float.size());
+  std::transform(logits_float.begin(), logits_float.end(), logits.begin(), [](float v) { return FromFloat<T>(v); });
+  CudaBuffer d_logits(logits.size() * sizeof(T));
+  d_logits.CopyFromHost(logits.data());
+
+  CudaBuffer d_ref_scales(static_cast<size_t>(num_pairs) * sizeof(float));
+  CudaBuffer d_ref_indices(static_cast<size_t>(num_pairs) * sizeof(int));
+  CudaBuffer d_scales(static_cast<size_t>(num_pairs) * sizeof(float));
+  CudaBuffer d_indices(static_cast<size_t>(num_pairs) * sizeof(int));
+  CudaBuffer d_r2u(static_cast<size_t>(num_pairs) * sizeof(int));
+  CudaBuffer d_u2r(static_cast<size_t>(num_pairs) * sizeof(int));
+  CudaBuffer d_expert(static_cast<size_t>(num_pairs) * sizeof(int));
+  CudaBuffer d_offsets(static_cast<size_t>(num_experts + 1) * sizeof(int64_t));
+  CudaBuffer d_word(sizeof(int64_t));
+
+  cudaStream_t stream = nullptr;
+  CUDA_CALL_THROW(cudaStreamCreate(&stream));
+  onnxruntime::contrib::cuda::LaunchSoftmaxTopK(d_logits.As<T>(), d_ref_scales.As<float>(), d_ref_indices.As<int>(),
+                                                num_rows, num_experts, k, true, stream);
+
+  auto launch = [&]() {
+    return onnxruntime::contrib::cuda::LaunchFusedRouteMaps(
+        d_logits.As<T>(), d_scales.As<float>(), d_indices.As<int>(), d_r2u.As<int>(), d_u2r.As<int>(),
+        d_expert.As<int>(), d_offsets.As<int64_t>(), num_rows, num_experts, k, true, false, stream,
+        d_word.As<int64_t>());
+  };
+  const int64_t full_rows = 0;
+  d_word.CopyFromHost(&full_rows);
+  // An eager launch first so the kernel image probe does not run during capture.
+  if (!launch()) {
+    CUDA_CALL_THROW(cudaStreamSynchronize(stream));
+    CUDA_CALL_THROW(cudaStreamDestroy(stream));
+    GTEST_SKIP() << "SM90 fused route maps kernel is not available on this device/build.";
+  }
+  CUDA_CALL_THROW(cudaStreamSynchronize(stream));
+
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t graph_exec = nullptr;
+  CUDA_CALL_THROW(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  const bool captured = launch();
+  CUDA_CALL_THROW(cudaStreamEndCapture(stream, &graph));
+  ASSERT_TRUE(captured);
+  CUDA_CALL_THROW(cudaGraphInstantiate(&graph_exec, graph, 0));
+
+  std::vector<float> ref_scales(num_pairs);
+  std::vector<int> ref_indices(num_pairs);
+  d_ref_scales.CopyToHost(ref_scales.data());
+  d_ref_indices.CopyToHost(ref_indices.data());
+
+  const int64_t words[] = {5, 2, 7, 1, num_rows, 0, -1, num_rows + 1, 256 + 3, (int64_t{1} << 32) | 2, 4};
+  for (const int64_t word : words) {
+    SCOPED_TRACE(testing::Message() << "active_rows word=" << word);
+    const int active = (word > 0 && word < num_rows) ? static_cast<int>(word) : num_rows;
+    const int active_pairs = active * k;
+    d_word.CopyFromHost(&word);
+    for (CudaBuffer* buffer : {&d_scales, &d_indices, &d_r2u, &d_expert, &d_offsets}) {
+      CUDA_CALL_THROW(cudaMemset(buffer->data, 0x7f, buffer->bytes));
+    }
+    CUDA_CALL_THROW(cudaGraphLaunch(graph_exec, stream));
+    CUDA_CALL_THROW(cudaStreamSynchronize(stream));
+
+    std::vector<float> scales(num_pairs);
+    std::vector<int> indices(num_pairs);
+    std::vector<int> r2u(num_pairs);
+    std::vector<int> expert(num_pairs);
+    std::vector<int64_t> offsets(num_experts + 1);
+    d_scales.CopyToHost(scales.data());
+    d_indices.CopyToHost(indices.data());
+    d_r2u.CopyToHost(r2u.data());
+    d_expert.CopyToHost(expert.data());
+    d_offsets.CopyToHost(offsets.data());
+
+    struct PairItem {
+      int expert;
+      int token;
+      int k_idx;
+    };
+    std::vector<PairItem> pairs;
+    for (int p = 0; p < active_pairs; ++p) {
+      pairs.push_back(PairItem{ref_indices[p], p / k, p % k});
+    }
+    std::sort(pairs.begin(), pairs.end(), [](const PairItem& a, const PairItem& b) {
+      return a.expert < b.expert || (a.expert == b.expert && a.token < b.token);
+    });
+
+    for (int p = 0; p < num_pairs; ++p) {
+      if (p < active_pairs) {
+        EXPECT_EQ(indices[p], ref_indices[p]) << "pair " << p;
+        EXPECT_EQ(scales[p], ref_scales[p]) << "pair " << p;
+        EXPECT_EQ(r2u[p], pairs[p].k_idx * num_rows + pairs[p].token) << "rank " << p;
+        EXPECT_EQ(expert[p], pairs[p].expert) << "rank " << p;
+      } else {
+        EXPECT_EQ(indices[p], -1) << "inactive pair " << p;
+        EXPECT_EQ(scales[p], 0.0f) << "inactive pair " << p;
+        EXPECT_EQ(expert[p], -1) << "inactive rank " << p;
+      }
+    }
+    for (int e = 0; e <= num_experts; ++e) {
+      const int64_t expected = std::count_if(pairs.begin(), pairs.end(),
+                                             [e](const PairItem& item) { return item.expert < e; });
+      EXPECT_EQ(offsets[e], expected) << "expert " << e;
+    }
+  }
+
+  CUDA_CALL_THROW(cudaGraphExecDestroy(graph_exec));
+  CUDA_CALL_THROW(cudaGraphDestroy(graph));
+  CUDA_CALL_THROW(cudaStreamDestroy(stream));
+}
+
+TEST(CUDA_EP_Unittest, FusedRouteMaps_E512_ActiveRowsGraphReplay) {
+  RunFusedRouteMapsActiveRowsReplayTest<half>(512, 10);
+}
+
+TEST(CUDA_EP_Unittest, FusedRouteMaps_E256_ActiveRowsGraphReplay) {
+  RunFusedRouteMapsActiveRowsReplayTest<__nv_bfloat16>(256, 8);
+}
+
 void VerifyPairedFirstRouteGroups(const std::vector<int>& indices, const std::vector<int2>& groups) {
   const int num_routes = static_cast<int>(indices.size());
   ASSERT_EQ(static_cast<int>(groups.size()), num_routes);

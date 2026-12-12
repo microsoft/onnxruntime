@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC push_options
@@ -162,8 +163,21 @@ void FinishBlock128Avx2(float* y, const uint8_t* svh, float scale) {
 
 float QuantizeBlock128Avx2(const float* x, int8_t* q, int* isum) {
   const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+  const __m256 inf = _mm256_set1_ps(std::numeric_limits<float>::infinity());
   __m256 m = _mm256_setzero_ps();
-  for (int i = 0; i < 128; i += 8) m = _mm256_max_ps(m, _mm256_and_ps(_mm256_loadu_ps(x + i), abs_mask));
+  __m256 nonfinite = _mm256_setzero_ps();
+  for (int i = 0; i < 128; i += 8) {
+    const __m256 ax = _mm256_and_ps(_mm256_loadu_ps(x + i), abs_mask);
+    // max_ps drops a NaN in its first operand, so track non-finite inputs separately (NaN compares unordered).
+    nonfinite = _mm256_or_ps(nonfinite, _mm256_cmp_ps(ax, inf, _CMP_NLT_UQ));
+    m = _mm256_max_ps(m, ax);
+  }
+  if (_mm256_movemask_ps(nonfinite) != 0) {
+    // As on CUDA: the block's codes are zero and its scale is NaN, so the non-finite value reaches the output.
+    std::memset(q, 0, 128);
+    *isum = 0;
+    return std::numeric_limits<float>::quiet_NaN();
+  }
   __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
   m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
   m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));

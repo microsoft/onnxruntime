@@ -24,6 +24,8 @@ struct HyperConnectionLowRankMixConfig {
   float gate_div = 1.0f;
   float gate_mul = 1.0f;
   bool require_tc8 = false;
+  // ORT_HC8_NONCLUSTER: run hc8 decode on the non-cluster Tc8Hc8 kernels even where the cluster kernels can run.
+  bool hc8_noncluster = false;
 };
 
 template <typename T>

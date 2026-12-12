@@ -2487,6 +2487,10 @@ struct MoEPackedOffloadState {
   std::vector<float> x_f32_buf;
   std::vector<float> inter_buf;
   std::vector<float> exl3_rot_buf;  // EXL3 cold decode: the routes' rotated gate, up and down inputs
+  // INT8 forms of exl3_rot_buf (codes, block scales, block code sums, row sums), quantized once per rotated input.
+  std::vector<int8_t> exl3_q_buf;
+  std::vector<float> exl3_qscale_buf;
+  std::vector<int32_t> exl3_qisum_buf;
   std::vector<gguf_quant::GgufQ8Block> x_q8_buf;
   std::vector<gguf_quant::GgufQ8Block> inter_q8_buf;
   std::unique_ptr<onnxruntime::cuda::CudaVmmMultiBankBuffer> vmm_resident_buf;
@@ -6308,6 +6312,47 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
   float* up_y = gate_y + act_region;
   float* rot_down = up_y + act_region;
 
+  // The INT8 paths of MatBlock read the rotated inputs as INT8. Quantize each rotated input once, when it is rotated,
+  // instead of again in each of its output blocks. Layout per projection (gate, up, down): codes [route, k], block
+  // scales and code sums [route, k / 128], row sums [route].
+  const size_t gu_blocks = static_cast<size_t>(total_routes) * (hidden_size / 128);
+  const size_t dn_blocks = static_cast<size_t>(total_routes) * (inter_size / 128);
+  if (exl3_q_buf.size() < 2 * gu_region + act_region) exl3_q_buf.resize(2 * gu_region + act_region);
+  if (exl3_qisum_buf.size() < 2 * gu_blocks + dn_blocks) exl3_qisum_buf.resize(2 * gu_blocks + dn_blocks);
+  const size_t qscale_needed = 2 * gu_blocks + dn_blocks + 3 * static_cast<size_t>(total_routes);
+  if (exl3_qscale_buf.size() < qscale_needed) exl3_qscale_buf.resize(qscale_needed);
+  struct QuantRegion {
+    int8_t* q;
+    float* scale;
+    int32_t* isum;
+    float* xsum;
+    int k;
+  };
+  const QuantRegion quant_regions[3] = {
+      {exl3_q_buf.data(), exl3_qscale_buf.data(), exl3_qisum_buf.data(),
+       exl3_qscale_buf.data() + 2 * gu_blocks + dn_blocks, hidden_size},
+      {exl3_q_buf.data() + gu_region, exl3_qscale_buf.data() + gu_blocks, exl3_qisum_buf.data() + gu_blocks,
+       exl3_qscale_buf.data() + 2 * gu_blocks + dn_blocks + total_routes, hidden_size},
+      {exl3_q_buf.data() + 2 * gu_region, exl3_qscale_buf.data() + 2 * gu_blocks,
+       exl3_qisum_buf.data() + 2 * gu_blocks, exl3_qscale_buf.data() + 2 * gu_blocks + dn_blocks + 2 * total_routes,
+       inter_size},
+  };
+  // Quantizes the R rotated rows of projection proj (0 gate, 1 up, 2 down) that start at route base, when MatBlock
+  // reads that projection as INT8.
+  const auto quantize_rotated = [&](int proj, int type, const float* rotated, int base, int R) {
+    if (!trellis::MatBlockUsesInt8(type, R, exl3_cpu_int8)) return;
+    const QuantRegion& qr = quant_regions[proj];
+    const size_t blocks = static_cast<size_t>(base) * (qr.k / 128);
+    trellis::QuantizeRows(rotated, R, qr.k, qr.q + static_cast<size_t>(base) * qr.k, qr.scale + blocks,
+                          qr.isum + blocks, qr.xsum + base);
+  };
+  const auto quantized_rows = [&](int proj, int type, int base, int R) -> trellis::QuantizedRows {
+    if (!trellis::MatBlockUsesInt8(type, R, exl3_cpu_int8)) return {};
+    const QuantRegion& qr = quant_regions[proj];
+    const size_t blocks = static_cast<size_t>(base) * (qr.k / 128);
+    return {qr.q + static_cast<size_t>(base) * qr.k, qr.scale + blocks, qr.isum + blocks, qr.xsum + base};
+  };
+
   struct alignas(64) GroupState {
     std::atomic<int> rotated[2];
     std::atomic<int> fc1_left;
@@ -6360,6 +6405,8 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
     }
     trellis::RotateRows(xs, R, ColdDownPtr(groups[g].expert), down_type, inter_size, hidden_size,
                         rot_down + static_cast<size_t>(group_route_base[g]) * inter_size);
+    quantize_rotated(2, down_type, rot_down + static_cast<size_t>(group_route_base[g]) * inter_size,
+                     group_route_base[g], R);
     const int slot = publish_next.v.fetch_add(1, std::memory_order_relaxed);
     ready_group[slot] = g;
     ready_flag[slot].store(1, std::memory_order_release);
@@ -6382,6 +6429,9 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
       trellis::RotateRows(xs, R, is_up ? ColdUpPtr(exp) : ColdGatePtr(exp), is_up ? up_type : gate_type, hidden_size,
                           inter_size,
                           (is_up ? rot_up : rot_gate) + static_cast<size_t>(group_route_base[g]) * hidden_size);
+      quantize_rotated(k, is_up ? up_type : gate_type,
+                       (is_up ? rot_up : rot_gate) + static_cast<size_t>(group_route_base[g]) * hidden_size,
+                       group_route_base[g], R);
       state[g].rotated[k].store(1, std::memory_order_release);
       return;
     }
@@ -6389,9 +6439,10 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
     const int ob = (k - 2) >> 1;
     while (state[g].rotated[is_up ? 1 : 0].load(std::memory_order_acquire) == 0) spin();
     float y[kRows * 128];
+    const trellis::QuantizedRows xq = quantized_rows(is_up ? 1 : 0, is_up ? up_type : gate_type, group_route_base[g], R);
     trellis::MatBlock(is_up ? ColdUpPtr(exp) : ColdGatePtr(exp), is_up ? up_type : gate_type, hidden_size, inter_size,
                       ob, (is_up ? rot_up : rot_gate) + static_cast<size_t>(group_route_base[g]) * hidden_size, R, y,
-                      exl3_cpu_int8);
+                      exl3_cpu_int8, xq.q != nullptr ? &xq : nullptr);
     const float gu_sc = host_gate_up_scales.empty() ? 1.0f : host_gate_up_scales[static_cast<size_t>(exp)];
     float* out = is_up ? up_y : gate_y;
     for (int r = 0; r < R; ++r) {
@@ -6425,8 +6476,10 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
     const int exp = groups[g].expert;
     const int R = groups[g].count;
     float y[kRows * 128];
+    const trellis::QuantizedRows xq = quantized_rows(2, down_type, group_route_base[g], R);
     trellis::MatBlock(ColdDownPtr(exp), down_type, inter_size, hidden_size, ob,
-                      rot_down + static_cast<size_t>(group_route_base[g]) * inter_size, R, y, exl3_cpu_int8);
+                      rot_down + static_cast<size_t>(group_route_base[g]) * inter_size, R, y, exl3_cpu_int8,
+                      xq.q != nullptr ? &xq : nullptr);
     const float dn_sc = host_down_scales.empty() ? 1.0f : host_down_scales[static_cast<size_t>(exp)];
     for (int r = 0; r < R; ++r) {
       float* dst = down_out + static_cast<size_t>(group_route_base[g] + r) * hidden_size + ob * 128;

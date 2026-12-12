@@ -601,6 +601,7 @@ class QMoEControllerRunRollback {
 }  // namespace
 
 Status CUDAExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_options) {
+  ++onnxruntime::cuda::ThreadRunGeneration();
   onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
   const int64_t* decode_active_rows = nullptr;
   if (auto entry = run_options.GetConfigOptions().GetConfigEntry(onnxruntime::cuda::kDecodeActiveRowsRunConfig)) {

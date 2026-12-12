@@ -495,6 +495,29 @@ Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
     out_ptrs[static_cast<size_t>(o)] = y->MutableDataRaw();
   }
 
+  // Validate every member's weight and scale shapes before the empty-batch return; only the copies and launches below
+  // need work to do.
+  for (int i = 0; i < count_; ++i) {
+    const MemberMeta& meta = members_[static_cast<size_t>(i)];
+    const Tensor* b = context->Input<Tensor>(meta.input_b);
+    ORT_RETURN_IF_NOT(b != nullptr, "MatMulPackedGroup missing B tensor at member ", i);
+    const auto& b_shape = b->Shape();
+    ORT_RETURN_IF_NOT(b_shape.NumDimensions() == 2 && b_shape[0] == meta.n && b_shape[1] == meta.expected_rb,
+                      "MatMulPackedGroup invalid B shape at member ", i);
+    ORT_RETURN_IF_NOT(PackedTensorBytesFit(meta.n, meta.expected_rb, 1),
+                      "MatMulPackedGroup B byte size exceeds supported range");
+    if (meta.input_pre >= 0) {
+      const Tensor* pre = context->Input<Tensor>(meta.input_pre);
+      ORT_RETURN_IF_NOT(pre != nullptr && pre->Shape().NumDimensions() == 1 && pre->Shape()[0] == k_,
+                        "MatMulPackedGroup pre must have shape [K] at member ", i);
+    }
+    if (meta.input_post >= 0) {
+      const Tensor* post = context->Input<Tensor>(meta.input_post);
+      ORT_RETURN_IF_NOT(post != nullptr && post->Shape().NumDimensions() == 1 && post->Shape()[0] == meta.n,
+                        "MatMulPackedGroup post must have shape [N] at member ", i);
+    }
+  }
+
   if (m == 0) return Status::OK();
 
   const void* a_data = a->DataRaw();
@@ -528,12 +551,6 @@ Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
   for (int i = 0; i < count_; ++i) {
     const MemberMeta& meta = members_[static_cast<size_t>(i)];
     const Tensor* b = context->Input<Tensor>(meta.input_b);
-    ORT_RETURN_IF_NOT(b != nullptr, "MatMulPackedGroup missing B tensor at member ", i);
-    const auto& b_shape = b->Shape();
-    ORT_RETURN_IF_NOT(b_shape.NumDimensions() == 2 && b_shape[0] == meta.n && b_shape[1] == meta.expected_rb,
-                      "MatMulPackedGroup invalid B shape at member ", i);
-    ORT_RETURN_IF_NOT(PackedTensorBytesFit(meta.n, meta.expected_rb, 1),
-                      "MatMulPackedGroup B byte size exceeds supported range");
 
     if (meta.b_is_constant && b->Location().device.Type() == OrtDevice::GPU) {
       decode_l2_prefetch::NoteWeights(GetSessionKey(), &meta, b->Data<uint8_t>(), b->SizeInBytes());
@@ -549,16 +566,10 @@ Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
     }
 
     if (meta.input_pre >= 0) {
-      const Tensor* pre = context->Input<Tensor>(meta.input_pre);
-      ORT_RETURN_IF_NOT(pre != nullptr && pre->Shape().NumDimensions() == 1 && pre->Shape()[0] == k_,
-                        "MatMulPackedGroup pre must have shape [K] at member ", i);
-      gm.pre = pre->Data<float>();
+      gm.pre = context->Input<Tensor>(meta.input_pre)->Data<float>();
     }
     if (meta.input_post >= 0) {
-      const Tensor* post = context->Input<Tensor>(meta.input_post);
-      ORT_RETURN_IF_NOT(post != nullptr && post->Shape().NumDimensions() == 1 && post->Shape()[0] == meta.n,
-                        "MatMulPackedGroup post must have shape [N] at member ", i);
-      gm.post = post->Data<float>();
+      gm.post = context->Input<Tensor>(meta.input_post)->Data<float>();
     }
 
     gm.n = meta.n;

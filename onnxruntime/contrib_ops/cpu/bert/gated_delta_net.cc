@@ -373,6 +373,14 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
                                       static_cast<int64_t>(num_heads_k) * head_size_qk +
                                       static_cast<int64_t>(num_heads_v) * head_size_v);
   Tensor* state_update = context->Output(2, TensorShape{batch, state_update_width});
+  if (pending_state_update != nullptr && state_update != nullptr) {
+    // state_update is cleared before the pending transitions are read, so the two must not share memory.
+    const auto* pending_begin = static_cast<const char*>(pending_state_update->DataRaw());
+    const auto* update_begin = static_cast<const char*>(state_update->DataRaw());
+    ORT_RETURN_IF(pending_begin < update_begin + state_update->SizeInBytes() &&
+                      update_begin < pending_begin + pending_state_update->SizeInBytes(),
+                  "GatedDeltaNet: pending_state_update must not share memory with state_update");
+  }
   if (pending_state_update != nullptr) {
     ORT_RETURN_IF_NOT(pending_state_update->Shape().NumDimensions() == 2 &&
                           pending_state_update->Shape()[0] == batch &&
@@ -493,8 +501,9 @@ Status GatedDeltaNet<T>::Compute(OpKernelContext* context) const {
           raw_capped = std::max(0, std::min(capture_count_data[b], state_update_capacity_));
           captured = std::min(raw_capped, static_cast<int>(seq_len));
         }
-        const bool deferred_row =
-            pending_count_data != nullptr && seq_len > 0 && raw_capped == static_cast<int>(seq_len);
+        // A row is deferred only when its transitions are returned in state_update (see the CUDA kernel).
+        const bool deferred_row = pending_count_data != nullptr && state_update_data != nullptr && seq_len > 0 &&
+                                  raw_capped == static_cast<int>(seq_len);
         if (deferred_row && final_state_data != nullptr) {
           std::memcpy(final_state_data + state_offset, S.data(), S.size() * sizeof(float));
         }

@@ -594,10 +594,12 @@ __device__ __noinline__ void RunScanStepExactBf16Fallback(
     __syncthreads();
 
     float* v_f = reinterpret_cast<float*>(s.wq_h);
+    // v_stride is the output row stride; with direct packed QKV the input V rows use the packed stride.
+    const int64_t v_in_stride = pack.packed_qkv ? packed_stride : v_stride;
     for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
       const int t = idx / DVB, c = idx % DVB;
       const int64_t tok = tok_base + chunk0 + t;
-      const T vv = (t < len) ? pack.value[tok * v_stride + hv * DV + v0 + c] : FloatToElem<T>(0.f);
+      const T vv = (t < len) ? pack.value[tok * v_in_stride + hv * DV + v0 + c] : FloatToElem<T>(0.f);
       v_f[t * L::kF2 + c] = ElemToFloat(vv) * beta[t];
     }
     const float saved_gc = (tid < BT) ? gc[tid] : 0.0f;
@@ -1629,7 +1631,10 @@ Status LaunchGatedDeltaNetSplitBT(const Descriptor& desc, const Plan& plan,
   p.state_update_tail_pass = plan.state_update_tail_pass;
   p.short_row_tail_pass = plan.short_row_tail_pass;
 
-  const int64_t longest = desc.batch > 0 ? (desc.total_tokens + desc.batch - 1) / desc.batch : 0;
+  // Must match the non-KDA split sizing in SelectPlan (gated_delta_net_plan.h).
+  const int64_t longest =
+      desc.ragged ? desc.total_tokens
+                  : (desc.batch > 0 ? (desc.total_tokens + desc.batch - 1) / desc.batch : 0);
   const int total_chunks = static_cast<int>((longest + BT - 1) / BT);
   if (total_chunks <= 0) return Status::OK();
   const int chunks_per_pass =

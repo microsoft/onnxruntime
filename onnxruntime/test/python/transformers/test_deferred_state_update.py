@@ -51,7 +51,7 @@ class _Gdn:
         decay_w = hv * dk if per_key_decay else hv
         self.width = capacity * (decay_w + hk * dk + hv * dv)
 
-    def model(self, pending):
+    def model(self, pending, with_update=True):
         f16, f32, i32 = TensorProto.FLOAT16, TensorProto.FLOAT, TensorProto.INT32
         if self.packed:
             qkv = [_vi("q", f16, ["T", 2 * self.hk * self.dk + self.hv * self.dv])]
@@ -83,7 +83,7 @@ class _Gdn:
         node = helper.make_node(
             "GatedDeltaNet",
             names,
-            ["out", "final", "update"],
+            ["out", "final", "update"] if with_update else ["out", "final"],
             domain="com.microsoft",
             gate_activation="kda" if self.per_key_decay else "qwen",
             beta_activation="sigmoid",
@@ -93,8 +93,9 @@ class _Gdn:
         outputs = [
             _vi("out", f16, ["T", self.hv, self.dv]),
             _vi("final", f32, ["B", self.hv, self.dv, self.dk]),
-            _vi("update", f32, ["B", self.width]),
         ]
+        if with_update:
+            outputs.append(_vi("update", f32, ["B", self.width]))
         graph = helper.make_graph([node], "gdn", inputs, outputs)
         return helper.make_model(
             graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
@@ -238,6 +239,44 @@ class TestDeferredStateUpdate(unittest.TestCase):
                 with self.subTest(providers=providers[0], per_key_decay=per_key_decay, case="capture_inactive"):
                     self._gdn_case(providers, geo, [4, 2], [80, 68], [2, 1], [4, 4], active2=0, alias_state=True)
 
+    def test_gdn_without_state_update_output_commits(self):
+        """Without the state_update output nothing is deferred: final_state commits the tokens of every row."""
+        for geo in (
+            _Gdn(hk=2, hv=4, dk=128, dv=128, capacity=4),
+            _Gdn(hk=16, hv=48, dk=128, dv=128, capacity=3, packed=True),
+        ):
+            for providers in _providers():
+                with self.subTest(providers=providers[0], packed=geo.packed):
+                    rng = np.random.default_rng(23)
+                    lengths = [3] if geo.packed else [3, 2]
+                    batch = len(lengths)
+                    plain = _session(geo.model(False), providers)
+                    no_update = _session(geo.model(True, with_update=False), providers)
+                    s0 = (0.1 * rng.standard_normal((batch, geo.hv, geo.dv, geo.dk))).astype(np.float32)
+                    params = {
+                        "a_log": rng.uniform(-1.0, 0.5, geo.hv).astype(np.float32),
+                        "dt_bias": rng.uniform(-0.5, 0.5, geo.hv).astype(np.float32),
+                    }
+                    x1, x2 = geo.tokens(rng, sum(lengths)), geo.tokens(rng, sum(lengths))
+
+                    def feeds(tokens, s, capture, params=params, geo=geo, lengths=lengths, **extra):
+                        f = dict(tokens, **params, s0=s, capture=np.asarray(capture, np.int32))
+                        f["active"] = np.asarray([1], np.int32)
+                        if not geo.packed:
+                            f["cu"] = _cu_seqlens(lengths)
+                        return dict(f, **extra)
+
+                    # Pending transitions are every token of step 1; each step-2 row captures all its tokens, which
+                    # would defer it if state_update were produced.
+                    _, s1, update1 = plain.run(None, feeds(x1, s0, lengths))
+                    out_ref, final_ref, _ = plain.run(None, feeds(x2, s1, lengths))
+                    out, final = no_update.run(
+                        None,
+                        feeds(x2, s0, lengths, pending=update1, pending_count=np.asarray(lengths, np.int32)),
+                    )
+                    np.testing.assert_allclose(out.astype(np.float32), out_ref.astype(np.float32), rtol=2e-2, atol=2e-2)
+                    np.testing.assert_allclose(final, final_ref, rtol=1e-3, atol=1e-3)
+
     def test_gdn_small_heads_and_prefill(self):
         geo = _Gdn(hk=2, hv=2, dk=32, dv=64, capacity=3)
         for providers in _providers():
@@ -255,7 +294,7 @@ class TestDeferredStateUpdate(unittest.TestCase):
                     with self.subTest(providers=providers[0], kept=kept, capture=capture2):
                         self._gdn_case(providers, geo, [3], [3], kept, capture2)
 
-    def _conv_model(self, channels, kernel_size, capacity, pending):
+    def _conv_model(self, channels, kernel_size, capacity, pending, tree=False):
         f16, i32 = TensorProto.FLOAT16, TensorProto.INT32
         pad = kernel_size - 1
         inputs = [
@@ -270,6 +309,9 @@ class TestDeferredStateUpdate(unittest.TestCase):
         if pending:
             inputs += [_vi("pending", f16, ["B", capacity, channels]), _vi("pending_count", i32, ["B"])]
             names += ["", "", "", "", "", "pending", "pending_count"]
+        if tree:
+            inputs.append(_vi("tree", i32, ["T"]))
+            names += ([] if pending else ["", "", "", "", "", "", ""]) + ["tree"]
         node = helper.make_node(
             "VarlenCausalConvWithState",
             names,
@@ -334,6 +376,95 @@ class TestDeferredStateUpdate(unittest.TestCase):
                 self._conv_case(providers, 300, [2, 2], [1, 1], [2, 1], [1, 0])
             with self.subTest(providers=providers[0], case="prefill"):
                 self._conv_case(providers, 300, [3, 2], [60, 70], [3, 1], [0, 4])
+
+    def test_conv_empty_rows_apply_pending_updates(self):
+        """An empty request still shifts in its pending values and writes final_state, matching CPU."""
+        for providers in _providers():
+            with self.subTest(providers=providers[0], case="general"):
+                self._conv_case(providers, 300, [3, 2], [0, 5], [2, 1], [0, 2])
+            with self.subTest(providers=providers[0], case="prefix and body"):
+                self._conv_case(providers, 300, [3, 2], [60, 0], [3, 1], [4, 0])
+
+    def test_conv_uneven_rows_with_one_token_per_row_on_average(self):
+        """total_tokens == batch_size does not mean one token per row; the decode shortcut must not skip rows."""
+        if not _has_cuda():
+            self.skipTest("CUDAExecutionProvider is required")
+        rng = np.random.default_rng(13)
+        channels, kernel_size, capacity = 96, 4, 4
+        model = self._conv_model(channels, kernel_size, capacity, False)
+        cpu = _session(model, ["CPUExecutionProvider"])
+        cuda = _session(model, ["CUDAExecutionProvider"])
+        for lengths in ([0, 2], [2, 0], [0, 3, 0], [1, 1, 1]):
+            with self.subTest(lengths=lengths):
+                batch = len(lengths)
+                feeds = {
+                    "x": rng.standard_normal((sum(lengths), channels)).astype(np.float16),
+                    "w": rng.standard_normal((channels, 1, kernel_size)).astype(np.float16),
+                    "cu": _cu_seqlens(lengths),
+                    "bias": rng.standard_normal(channels).astype(np.float16),
+                    "s0": rng.standard_normal((batch, channels, kernel_size - 1)).astype(np.float16),
+                    "capture": np.asarray(lengths, np.int32),
+                }
+                for want, got in zip(cpu.run(None, feeds), cuda.run(None, feeds), strict=True):
+                    np.testing.assert_allclose(got.astype(np.float32), want.astype(np.float32), rtol=1e-3, atol=1e-3)
+
+    def test_conv_tree_branch_handoff_next_to_empty_row(self):
+        """Accept a non-prefix tree branch and hand it to the next call as pending values, beside an empty row."""
+        rng = np.random.default_rng(17)
+        channels, kernel_size, capacity = 64, 4, 4
+        pad = kernel_size - 1
+        w = rng.standard_normal((channels, 1, kernel_size)).astype(np.float16)
+        bias = rng.standard_normal(channels).astype(np.float16)
+        s0 = rng.standard_normal((2, channels, pad)).astype(np.float16)
+        # Step 1: row 0 is a tree (tokens 1 and 2 are siblings, 3 follows 2); row 1 is linear.
+        lengths1 = [4, 3]
+        x1 = rng.standard_normal((sum(lengths1), channels)).astype(np.float16)
+        tree1 = np.array([-1, 0, 0, 2, -2, -2, -2], dtype=np.int32)
+        accepted = [[0, 2, 3], [0, 1]]  # row 0 keeps the branch 0 -> 2 -> 3, skipping token 1
+        # Step 2: row 0 has no new tokens, row 1 continues.
+        lengths2 = [0, 5]
+        x2 = rng.standard_normal((sum(lengths2), channels)).astype(np.float16)
+        offsets1 = _cu_seqlens(lengths1)
+        s_kept = np.empty_like(s0)
+        for r in range(2):
+            kept_tokens = x1[offsets1[r] + np.asarray(accepted[r])].T
+            s_kept[r] = np.concatenate([s0[r], kept_tokens], axis=1)[:, -pad:]
+        for providers in _providers():
+            with self.subTest(providers=providers[0]):
+                tree = _session(self._conv_model(channels, kernel_size, capacity, False, tree=True), providers)
+                plain = _session(self._conv_model(channels, kernel_size, capacity, False), providers)
+                deferred = _session(self._conv_model(channels, kernel_size, capacity, True), providers)
+                _, _, update1 = tree.run(
+                    None,
+                    {
+                        "x": x1,
+                        "w": w,
+                        "cu": _cu_seqlens(lengths1),
+                        "bias": bias,
+                        "s0": s0,
+                        "capture": np.asarray(lengths1, np.int32),
+                        "tree": tree1,
+                    },
+                )
+                # The caller compacts the accepted branch into the leading pending slots.
+                pending = np.zeros_like(update1)
+                for r in range(2):
+                    pending[r, : len(accepted[r])] = update1[r, accepted[r]]
+                common = {"x": x2, "w": w, "cu": _cu_seqlens(lengths2), "bias": bias}
+                y_ref, final_ref, _ = plain.run(None, {**common, "s0": s_kept, "capture": np.zeros(2, np.int32)})
+                y, final, _ = deferred.run(
+                    None,
+                    {
+                        **common,
+                        "s0": s0,
+                        "capture": np.zeros(2, np.int32),
+                        "pending": pending,
+                        "pending_count": np.asarray([len(a) for a in accepted], np.int32),
+                    },
+                )
+                np.testing.assert_allclose(y.astype(np.float32), y_ref.astype(np.float32), rtol=1e-3, atol=1e-3)
+                np.testing.assert_array_equal(final[0], s_kept[0])
+                np.testing.assert_array_equal(final, final_ref)
 
 
 if __name__ == "__main__":
