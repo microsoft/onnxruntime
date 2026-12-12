@@ -175,6 +175,7 @@ Status CopyPastToPresent(cudaStream_t stream, const GroupQueryAttentionParameter
     // When past is absent and UnpackRoPEAppend will overwrite every row [0, sequence_length)
     // (explicitly zeroing legacy right-padded rows), skip the redundant full-buffer memset.
     const bool full_overwrite =
+        parameters.is_first_prompt &&
         past == nullptr &&
         data.query_seqlens == nullptr &&
         parameters.kv_sequence_length == parameters.sequence_length &&
