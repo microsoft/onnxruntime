@@ -53,17 +53,34 @@ constexpr int kMinKvChunk = 512;   // cached rows per split of the cache, at lea
 constexpr int kMergeRows = 8;      // query rows per merge task
 constexpr int kCopyRows = 4096;    // past rows per copy task
 constexpr float kLowest = std::numeric_limits<float>::lowest();
+constexpr float kFloatMax = std::numeric_limits<float>::max();
+constexpr double kFloatMin = static_cast<double>(std::numeric_limits<float>::min());
 
-// Round the denominator's upper bound up to a power of two for an exact reciprocal.
-float RoundUpBound(float minimum, float& log_bound) {
-  minimum = std::max(minimum, 1.0f);
-  if (!std::isfinite(minimum)) {
-    log_bound = minimum;
-    return minimum;
+// Choose a power-of-two bound for a split of `row_count` cached rows and its natural log.
+// Single-row splits keep bound = 1 so singleton rows stay exact; larger splits add 2x headroom so
+// FP32 rounding in exp / PV GEMM cannot overflow near FLT_MAX.
+float SplitRowBound(std::ptrdiff_t row_count, float& log_bound) {
+  if (row_count <= 1) {
+    log_bound = 0.0f;
+    return 1.0f;
   }
-  const uint32_t bits = (std::bit_cast<uint32_t>(minimum) + 0x007fffffu) & 0x7f800000u;
-  log_bound = static_cast<float>(static_cast<int>(bits >> 23) - 127) * 0.6931471805599453f;
-  return std::bit_cast<float>(bits);
+  const uint64_t ceil_rows = std::bit_ceil(static_cast<uint64_t>(row_count));
+  const int exp2 = std::countr_zero(ceil_rows) + 1;  // 2 * ceil_rows <= 2^32 for int32 row counts
+  constexpr double kLn2 = 0.693147180559945309417232121458;
+  log_bound = static_cast<float>(static_cast<double>(exp2) * kLn2);
+  return std::bit_cast<float>(static_cast<uint32_t>(exp2 + 127) << 23);
+}
+
+// Round a positive double upper bound up to a power-of-two float for an exact reciprocal.
+float RoundUpPowerOfTwo(double minimum) {
+  if (!(minimum > 1.0)) {
+    return std::isnan(minimum) ? std::numeric_limits<float>::quiet_NaN() : 1.0f;
+  }
+  if (!std::isfinite(minimum)) {
+    return static_cast<float>(minimum);
+  }
+  const uint64_t bits = (std::bit_cast<uint64_t>(minimum) + 0x000fffffffffffffull) & 0x7ff0000000000000ull;
+  return static_cast<float>(std::bit_cast<double>(bits));
 }
 
 template <typename T>
@@ -153,8 +170,10 @@ WorkPlan MakeWorkPlan(int batch_size, int sequence_length, int num_heads, int ma
 // m holds the running max; empty rows have l = acc = 0.
 template <typename T>
 void AttendRowBlock(const LatentAttentionArgs<T>& args, const WorkPlan& plan, int b, std::ptrdiff_t row_begin,
-                    int row_count, std::ptrdiff_t kv_begin, std::ptrdiff_t kv_end, [[maybe_unused]] float* q_buffer, [[maybe_unused]] float* k_buffer,
-                    float* scores, float* bound_buffer, float* m, float* l, float* acc) {
+                    int row_count, std::ptrdiff_t kv_begin, std::ptrdiff_t kv_end, [[maybe_unused]] float* q_buffer,
+                    [[maybe_unused]] float* k_buffer, float* scores, [[maybe_unused]] float* bound_buffer, float* m,
+                    float* l, float* acc) {
+  constexpr bool kBound = std::is_same_v<T, float>;
   const size_t head_size = static_cast<size_t>(args.head_size);
   const size_t v_head_size = static_cast<size_t>(args.v_head_size);
   const int past_rows = args.past_rows[b];
@@ -162,7 +181,9 @@ void AttendRowBlock(const LatentAttentionArgs<T>& args, const WorkPlan& plan, in
 
   std::fill_n(m, row_count, kLowest);
   std::fill_n(l, row_count, 0.0f);
-  std::fill_n(bound_buffer, row_count, 1.0f);
+  if constexpr (kBound) {
+    std::fill_n(bound_buffer, row_count, 1.0f);
+  }
   std::fill_n(acc, static_cast<size_t>(row_count) * v_head_size, 0.0f);
 
   // The first row of the block sees the fewest cached rows and the last row the most.
@@ -171,9 +192,13 @@ void AttendRowBlock(const LatentAttentionArgs<T>& args, const WorkPlan& plan, in
   if (kv_begin >= kv_end) {
     return;
   }
-  float log_bound;
-  const float split_bound = RoundUpBound(static_cast<float>(kv_end - kv_begin), log_bound);
-  const float inverse_bound = 1.0f / split_bound;
+  float log_bound = 0.0f;
+  float split_bound = 1.0f;
+  double inverse_bound64 = 1.0;
+  if constexpr (kBound) {
+    split_bound = SplitRowBound(kv_end - kv_begin, log_bound);
+    inverse_bound64 = 1.0 / static_cast<double>(split_bound);
+  }
 
   const size_t q_offset = (static_cast<size_t>(b) * plan.rows_per_batch + row_begin) * head_size;
   const float* q = nullptr;
@@ -214,40 +239,95 @@ void AttendRowBlock(const LatentAttentionArgs<T>& args, const WorkPlan& plan, in
         std::fill_n(s, n, 0.0f);
         continue;
       }
-      float minimum, maximum;
-      MlasFindMinMaxElement(s, &minimum, &maximum, static_cast<size_t>(valid));
-      const float m_new = std::max(m[i], maximum);
-      const float alpha = m_new > m[i] ? (l[i] != 0.0f ? std::exp(m[i] - m_new) : 0.0f) : 1.0f;
-      const float previous_scale = bound_buffer[i] * alpha;
-      float bound = split_bound;
-      float inv = inverse_bound;
-      const float offset = m_new + log_bound;
-      // Large logits can swallow log_bound in a float addition; exp may also flush subnormal probabilities.
-      // Retain exp-then-scale for those rows. -87 leaves rounding margin above log(FLT_MIN).
-      const bool fuse = std::abs((offset - m_new) - log_bound) <= 1e-5f &&
-                        minimum - m_new - log_bound >= -87.0f;
-      float sum = MlasComputeSumExp(s, s, static_cast<size_t>(valid), -(fuse ? offset : m_new));
-      if (!fuse) {
-        bound = std::max(l[i] * previous_scale + sum, 1.0f);
-        inv = 1.0f / bound;
-        if (bound != 1.0f) {
+      if constexpr (kBound) {
+        float minimum, maximum;
+        MlasFindMinMaxElement(s, &minimum, &maximum, static_cast<size_t>(valid));
+        const float m_new = std::max(m[i], maximum);
+        const double alpha64 =
+            m_new > m[i] ? (l[i] != 0.0f ? std::exp(static_cast<double>(m[i]) - static_cast<double>(m_new)) : 0.0)
+                         : 1.0;
+        const double previous_scale64 = static_cast<double>(bound_buffer[i]) * alpha64;
+        float bound = split_bound;
+        double inv64 = inverse_bound64;
+        const float offset = m_new + log_bound;
+        // Large logits can swallow log_bound in a float addition; exp may also flush subnormal probabilities.
+        // Retain exp-then-scale for those rows. -87 leaves rounding margin above log(FLT_MIN).
+        const bool fuse = std::abs((offset - m_new) - log_bound) <= 1e-5f &&
+                          minimum - m_new - log_bound >= -87.0f;
+        const float sum = MlasComputeSumExp(s, s, static_cast<size_t>(valid), -(fuse ? offset : m_new));
+        double sum64 = static_cast<double>(sum);
+        if (!fuse) {
+          const double raw_bound = static_cast<double>(l[i]) * previous_scale64 + sum64;
+          bound = (valid == 1 && l[i] == 0.0f) ? 1.0f : RoundUpPowerOfTwo(std::max(raw_bound, 1.0) * 2.0);
+          inv64 = 1.0 / static_cast<double>(bound);
+        }
+        const double keep64 = previous_scale64 * inv64;
+        if (keep64 != 1.0 && l[i] != 0.0f) {
+          float* a = acc + static_cast<size_t>(i) * v_head_size;
+          if (keep64 >= kFloatMin || keep64 == 0.0) {
+            const float keep = static_cast<float>(keep64);
+            for (size_t c = 0; c < v_head_size; ++c) {
+              a[c] *= keep;
+            }
+          } else {
+            for (size_t c = 0; c < v_head_size; ++c) {
+              a[c] = static_cast<float>(static_cast<double>(a[c]) * keep64);
+            }
+          }
+        }
+        if (!fuse && bound != 1.0f) {
+          const float inv = static_cast<float>(inv64);
+          int tiny_idx[kKvTile];
+          double tiny_w[kKvTile];
+          int tiny_count = 0;
           for (int j = 0; j < valid; ++j) {
+            if (s[j] > 0.0f) {
+              const double scaled = static_cast<double>(s[j]) * inv64;
+              if (scaled < kFloatMin) {
+                tiny_idx[tiny_count] = j;
+                tiny_w[tiny_count] = scaled;
+                ++tiny_count;
+                s[j] = 0.0f;
+                continue;
+              }
+            }
             s[j] *= inv;
           }
-          sum *= inv;
+          sum64 *= inv64;
+          if (tiny_count > 0) {
+            float* a = acc + static_cast<size_t>(i) * v_head_size;
+            for (size_t c = 0; c < v_head_size; ++c) {
+              double delta = static_cast<double>(a[c]);
+              for (int t = 0; t < tiny_count; ++t) {
+                delta += tiny_w[t] *
+                         static_cast<double>(k[static_cast<size_t>(tiny_idx[t]) * head_size + args.v_offset + c]);
+              }
+              a[c] = static_cast<float>(delta);
+            }
+          }
         }
-      }
-      std::fill(s + valid, s + n, 0.0f);
-      const float keep = previous_scale * inv;
-      if (keep != 1.0f && l[i] != 0.0f) {
-        float* a = acc + static_cast<size_t>(i) * v_head_size;
-        for (size_t c = 0; c < v_head_size; ++c) {
-          a[c] *= keep;
+        std::fill(s + valid, s + n, 0.0f);
+        m[i] = m_new;
+        l[i] = static_cast<float>(keep64 * static_cast<double>(l[i]) + sum64);
+        bound_buffer[i] = bound;
+      } else {
+        // Finite fp16 values are at most 65504, so an unnormalized fp32 sum over <= INT32_MAX rows cannot overflow.
+        const float m_new = std::max(m[i], MlasReduceMaximum(s, static_cast<size_t>(valid)));
+        const float sum = MlasComputeSumExp(s, s, static_cast<size_t>(valid), -m_new);
+        std::fill(s + valid, s + n, 0.0f);
+        if (m_new > m[i]) {
+          if (l[i] > 0.0f) {
+            const float alpha = std::exp(m[i] - m_new);
+            l[i] *= alpha;
+            float* a = acc + static_cast<size_t>(i) * v_head_size;
+            for (size_t c = 0; c < v_head_size; ++c) {
+              a[c] *= alpha;
+            }
+          }
+          m[i] = m_new;
         }
+        l[i] += sum;
       }
-      m[i] = m_new;
-      l[i] = keep * l[i] + sum;
-      bound_buffer[i] = bound;
       used = std::max(used, valid);
     }
 
@@ -262,10 +342,25 @@ template <typename T>
 void WriteOutputRows(float* acc, const float* l, int row_count, size_t v_head_size, T* out) {
   if (l != nullptr) {
     for (int i = 0; i < row_count; ++i) {
-      const float inv = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
+      const float denom = l[i];
+      const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
       float* a = acc + static_cast<size_t>(i) * v_head_size;
-      for (size_t c = 0; c < v_head_size; ++c) {
-        a[c] *= inv;
+      if constexpr (std::is_same_v<T, float>) {
+        const bool finite_denom = denom > 0.0f && std::isfinite(denom);
+        for (size_t c = 0; c < v_head_size; ++c) {
+          const float orig = a[c];
+          float scaled = orig * inv;
+          if (!std::isfinite(scaled) && std::isfinite(orig) && finite_denom) {
+            const double exact = static_cast<double>(orig) / static_cast<double>(denom);
+            scaled = static_cast<float>(
+                std::clamp(exact, static_cast<double>(kLowest), static_cast<double>(kFloatMax)));
+          }
+          a[c] = scaled;
+        }
+      } else {
+        for (size_t c = 0; c < v_head_size; ++c) {
+          a[c] *= inv;
+        }
       }
     }
   }
@@ -295,11 +390,13 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
   // state of a row block unless it goes to the split buffer. The sizes are SafeInt products since kKvTile * head_size
   // can wrap a 32-bit size_t; offsets into the buffers stay below the checked sizes.
   constexpr bool kConvert = !std::is_same_v<T, float>;
+  constexpr bool kBound = std::is_same_v<T, float>;
+  constexpr size_t kScalarArrays = kBound ? 3 : 2;
   const size_t q_size = SafeInt<size_t>(kConvert ? row_block : 0) * head_size;
   const size_t k_size = SafeInt<size_t>(kConvert ? kKvTile : 0) * head_size;
   const size_t score_size = SafeInt<size_t>(row_block) * kKvTile;
   const size_t state_rows = (row_block + 15) / 16 * 16;
-  const size_t state_size = (SafeInt<size_t>(row_block) * v_head_size + 3 * state_rows + 15) / 16 * 16;
+  const size_t state_size = (SafeInt<size_t>(row_block) * v_head_size + kScalarArrays * state_rows + 15) / 16 * 16;
   const size_t worker_size = SafeInt<size_t>(q_size) + k_size + score_size + (split ? 0 : state_size);
   const std::ptrdiff_t worker_count = std::min<std::ptrdiff_t>(thread_count, plan.task_count);
 
@@ -333,8 +430,8 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
 
       float* m = split ? split_state(b, block, split_index) : scores + score_size;
       float* l = m + state_rows;
-      float* bound_buffer = l + state_rows;
-      float* acc = bound_buffer + state_rows;
+      float* bound_buffer = kBound ? l + state_rows : nullptr;
+      float* acc = m + kScalarArrays * state_rows;
       AttendRowBlock(args, plan, b, row_begin, row_count, kv_begin, kv_end, q_buffer, k_buffer, scores, bound_buffer,
                      m, l, acc);
       if (!split) {
@@ -357,6 +454,8 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
     const std::ptrdiff_t row_begin = task % merge_groups * kMergeRows;
     const int row_count = static_cast<int>(std::min<std::ptrdiff_t>(kMergeRows, plan.rows_per_batch - row_begin));
     float* out = merged.get() + static_cast<size_t>(task) * kMergeRows * v_head_size;
+    InlinedVector<double, 64> weights(static_cast<size_t>(plan.kv_splits));
+    InlinedVector<double, 128> row_acc(v_head_size);
     for (int i = 0; i < row_count; ++i) {
       const std::ptrdiff_t row = row_begin + i;
       const std::ptrdiff_t block = row / plan.row_block;
@@ -368,28 +467,40 @@ Status RunLatentAttention(const LatentAttentionArgs<T>& args, AllocatorPtr alloc
           max_m = std::max(max_m, state[r]);
         }
       }
-      float* o = out + static_cast<size_t>(i) * v_head_size;
-      std::fill_n(o, v_head_size, 0.0f);
-      float sum = 0.0f;
+      double sum = 0.0;
       for (std::ptrdiff_t c = 0; c < plan.kv_splits; ++c) {
         const float* state = split_state(b, block, c);
         const float l = state[state_rows + r];
         if (l > 0.0f) {
-          sum += (std::exp(state[r] - max_m) * state[2 * state_rows + r]) * l;
+          const double bound_scale = kBound ? static_cast<double>(state[2 * state_rows + r]) : 1.0;
+          const double w = std::exp(static_cast<double>(state[r]) - static_cast<double>(max_m)) * bound_scale;
+          weights[static_cast<size_t>(c)] = w;
+          sum += w * static_cast<double>(l);
+        } else {
+          weights[static_cast<size_t>(c)] = 0.0;
         }
       }
-      const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+      const double inv = sum > 0.0 ? 1.0 / sum : 0.0;
+      std::fill_n(row_acc.data(), v_head_size, 0.0);
       for (std::ptrdiff_t c = 0; c < plan.kv_splits; ++c) {
         const float* state = split_state(b, block, c);
         const float l = state[state_rows + r];
         if (!(l > 0.0f)) {
           continue;  // this split saw no cached row of this query row
         }
-        const float w = (std::exp(state[r] - max_m) * state[2 * state_rows + r]) * inv;
-        const float* a = state + 3 * state_rows + r * v_head_size;
+        const double w = weights[static_cast<size_t>(c)] * inv;
+        const float* a = state + kScalarArrays * state_rows + r * v_head_size;
         for (size_t d = 0; d < v_head_size; ++d) {
-          o[d] += w * a[d];
+          row_acc[d] += w * static_cast<double>(a[d]);
         }
+      }
+      float* o = out + static_cast<size_t>(i) * v_head_size;
+      constexpr double kMaxFloat = static_cast<double>(kFloatMax);
+      constexpr double kMinFloat = static_cast<double>(kLowest);
+      for (size_t d = 0; d < v_head_size; ++d) {
+        const double val = row_acc[d];
+        o[d] = std::isfinite(val) ? static_cast<float>(std::clamp(val, kMinFloat, kMaxFloat))
+                                  : static_cast<float>(val);
       }
     }
     WriteOutputRows(out, nullptr, row_count, v_head_size,

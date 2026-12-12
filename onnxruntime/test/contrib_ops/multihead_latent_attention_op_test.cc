@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
@@ -13,8 +16,10 @@
 
 #include "gtest/gtest.h"
 
+#include "core/common/denormal.h"
 #include "core/framework/session_options.h"
 #include "core/graph/constants.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "core/graph/model.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/test_environment.h"
@@ -208,23 +213,256 @@ TEST(MultiHeadLatentAttentionTest, LargeFiniteValues) {
   }
 }
 
+class ScopedDenormalAsZero {
+ public:
+  explicit ScopedDenormalAsZero(bool enable) : enabled_(enable && SetDenormalAsZero(true)) {}
+  ~ScopedDenormalAsZero() {
+    if (enabled_) {
+      SetDenormalAsZero(false);
+    }
+  }
+
+ private:
+  bool enabled_;
+};
+
 TEST(MultiHeadLatentAttentionTest, SmallProbabilitiesLargeValues) {
-  OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
-  tester.AddAttribute<int64_t>("num_heads", 1);
-  tester.AddAttribute<int64_t>("v_head_size", 1);
-  tester.AddAttribute<int64_t>("v_offset", 1);
-  tester.AddAttribute<float>("scale", 1.0f);
-  tester.AddInput<float>("query", {1, 4, 2}, {1, 0, 1, 0, 1, 0, 1, 0});
-  tester.AddInput<float>("key", {1, 4, 2}, {0, 0, -86, 1e38f, -86, 1e38f, -86, 1e38f});
-  tester.AddOptionalInputEdge<float>();
-  tester.AddInput<int32_t>("seqlens_k", {1}, {3});
-  tester.AddInput<int32_t>("total_sequence_length", {1}, {4});
-  const float contribution = static_cast<float>(std::exp(-86.0) * static_cast<double>(1e38f));
-  tester.AddOutput<float>("output", {1, 4, 1}, {0, contribution, 2 * contribution, 3 * contribution});
-  tester.SetOutputTolerance(2e-5f);
-  std::vector<std::unique_ptr<IExecutionProvider>> providers;
-  providers.push_back(DefaultCpuExecutionProvider());
-  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  {
+    OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", 1);
+    tester.AddAttribute<int64_t>("v_head_size", 1);
+    tester.AddAttribute<int64_t>("v_offset", 1);
+    tester.AddAttribute<float>("scale", 1.0f);
+    tester.AddInput<float>("query", {1, 4, 2}, {1, 0, 1, 0, 1, 0, 1, 0});
+    tester.AddInput<float>("key", {1, 4, 2}, {0, 0, -86, 1e38f, -86, 1e38f, -86, 1e38f});
+    tester.AddOptionalInputEdge<float>();
+    tester.AddInput<int32_t>("seqlens_k", {1}, {3});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {4});
+    const float contribution = static_cast<float>(std::exp(-86.0) * static_cast<double>(1e38f));
+    tester.AddOutput<float>("output", {1, 4, 1}, {0, contribution, 2 * contribution, 3 * contribution});
+    tester.SetOutputTolerance(2e-5f);
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+
+  // Fallback path with bound > 1: scaling exp(-86) by 1 / bound crosses FLT_MIN and must not flush under FTZ.
+  for (bool denormal_as_zero : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "denormal_as_zero=" << denormal_as_zero);
+    ScopedDenormalAsZero ftz(denormal_as_zero);
+    OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", 1);
+    tester.AddAttribute<int64_t>("v_head_size", 1);
+    tester.AddAttribute<int64_t>("v_offset", 1);
+    tester.AddAttribute<float>("scale", 1.0f);
+    tester.AddInput<float>("query", {1, 5, 2}, {1, 0, 1, 0, 1, 0, 1, 0, 1, 0});
+    tester.AddInput<float>("key", {1, 5, 2}, {0, 0, 0, 0, 0, 0, 0, 0, -86, 1e38f});
+    tester.AddOptionalInputEdge<float>();
+    tester.AddInput<int32_t>("seqlens_k", {1}, {4});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {5});
+    const float expected = static_cast<float>(std::exp(-86.0) * static_cast<double>(1e38f) / 4.0);
+    tester.AddOutput<float>("output", {1, 5, 1}, {0, 0, 0, 0, expected});
+    tester.SetOutputTolerance(2e-5f);
+    SessionOptions options;
+    options.intra_op_param.thread_pool_size = 1;
+    if (denormal_as_zero) {
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsConfigSetDenormalAsZero, "1"));
+    }
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+}
+
+TEST(MultiHeadLatentAttentionTest, TileRescaleSmallProbabilities) {
+  // Tile 0 has a large value at logit 0; tile 1 raises the maximum so alpha / bound crosses FLT_MIN (FTZ) or
+  // FLT_TRUE_MIN (default FP). Accumulator rescaling must preserve the contribution in both modes.
+  struct CaseParams {
+    float tile1_logit;
+    bool denormal_as_zero;
+  };
+  for (const CaseParams& tc : {CaseParams{99.0f, false}, CaseParams{83.0f, true}}) {
+    SCOPED_TRACE(testing::Message() << "tile1_logit=" << tc.tile1_logit
+                                    << " denormal_as_zero=" << tc.denormal_as_zero);
+    ScopedDenormalAsZero ftz(tc.denormal_as_zero);
+    constexpr int kPast = 128;
+    std::vector<float> past_kv(kPast * 2, 0.0f);
+    past_kv[0] = 0.0f;
+    past_kv[1] = 1e38f;
+    for (int i = 1; i < kPast; ++i) {
+      past_kv[i * 2] = -1000.0f;
+      past_kv[i * 2 + 1] = 0.0f;
+    }
+    OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", 1);
+    tester.AddAttribute<int64_t>("v_head_size", 1);
+    tester.AddAttribute<int64_t>("v_offset", 1);
+    tester.AddAttribute<float>("scale", 1.0f);
+    tester.AddInput<float>("query", {1, 1, 2}, {1.0f, 0.0f});
+    tester.AddInput<float>("key", {1, 1, 2}, {tc.tile1_logit, 0.0f});
+    tester.AddInput<float>("past_kv", {1, 1, kPast, 2}, past_kv);
+    tester.AddInput<int32_t>("seqlens_k", {1}, {kPast});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {kPast + 1});
+    const double expected = std::exp(-static_cast<double>(tc.tile1_logit)) * static_cast<double>(1e38f);
+    tester.AddOutput<float>("output", {1, 1, 1}, {static_cast<float>(expected)});
+    tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+      const float actual = fetches[0].Get<Tensor>().Data<float>()[0];
+      ASSERT_TRUE(std::isfinite(actual));
+      EXPECT_NEAR(static_cast<double>(actual) / expected, 1.0, 2e-3);
+    });
+    SessionOptions options;
+    options.intra_op_param.thread_pool_size = 1;
+    if (tc.denormal_as_zero) {
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsConfigSetDenormalAsZero, "1"));
+    }
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+}
+
+TEST(MultiHeadLatentAttentionTest, SplitMergeSmallProbabilities) {
+  // 2049 rows with 4 threads splits the cache into four 512-row chunks plus a 1-row tail. The tail's merge weight
+  // would underflow in fp32 (at -98 in default FP and -82 under FTZ) unless merge weights and accumulation stay in
+  // fp64.
+  struct CaseParams {
+    float tail_logit;
+    bool denormal_as_zero;
+  };
+  for (const CaseParams& tc : {CaseParams{-98.0f, false}, CaseParams{-82.0f, true}}) {
+    SCOPED_TRACE(testing::Message() << "tail_logit=" << tc.tail_logit
+                                    << " denormal_as_zero=" << tc.denormal_as_zero);
+    ScopedDenormalAsZero ftz(tc.denormal_as_zero);
+    constexpr int kPast = 2048;
+    std::vector<float> past_kv(kPast * 2, 0.0f);
+    OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", 1);
+    tester.AddAttribute<int64_t>("v_head_size", 1);
+    tester.AddAttribute<int64_t>("v_offset", 1);
+    tester.AddAttribute<float>("scale", 1.0f);
+    tester.AddInput<float>("query", {1, 1, 2}, {1.0f, 0.0f});
+    tester.AddInput<float>("key", {1, 1, 2}, {tc.tail_logit, 1e38f});
+    tester.AddInput<float>("past_kv", {1, 1, kPast, 2}, past_kv);
+    tester.AddInput<int32_t>("seqlens_k", {1}, {kPast});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {kPast + 1});
+    const double expected = std::exp(static_cast<double>(tc.tail_logit)) * static_cast<double>(1e38f) / kPast;
+    tester.AddOutput<float>("output", {1, 1, 1}, {static_cast<float>(expected)});
+    tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+      const float actual = fetches[0].Get<Tensor>().Data<float>()[0];
+      ASSERT_TRUE(std::isfinite(actual));
+      EXPECT_NEAR(static_cast<double>(actual) / expected, 1.0, 2e-3);
+    });
+    SessionOptions options;
+    options.intra_op_param.thread_pool_size = 4;
+    if (tc.denormal_as_zero) {
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsConfigSetDenormalAsZero, "1"));
+    }
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+}
+
+TEST(MultiHeadLatentAttentionTest, MaxFiniteValues) {
+  constexpr float kMax = std::numeric_limits<float>::max();
+  constexpr float kMin = std::numeric_limits<float>::lowest();
+  const float kNearMax = std::bit_cast<float>(0x7f7fffefu);
+
+  // Singleton causal row with FLT_MAX and a non-power-of-two weight must not overflow during finalization.
+  for (float value : {kMax, kMin}) {
+    SCOPED_TRACE(testing::Message() << "singleton value=" << value);
+    OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", 1);
+    tester.AddAttribute<int64_t>("v_head_size", 1);
+    tester.AddAttribute<int64_t>("v_offset", 1);
+    tester.AddAttribute<float>("scale", 1.0f);
+    tester.AddInput<float>("query", {1, 2, 2}, {1.0f, 0.0f, 1.0f, 0.0f});
+    tester.AddInput<float>("key", {1, 2, 2}, {0.7f, value, 0.7f, 0.0f});
+    tester.AddOptionalInputEdge<float>();
+    tester.AddInput<int32_t>("seqlens_k", {1}, {1});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {2});
+    tester.AddOutput<float>("output", {1, 2, 1}, {value, 0.5f * value});
+    tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+      const float* out = fetches[0].Get<Tensor>().Data<float>();
+      ASSERT_TRUE(std::isfinite(out[0]));
+      EXPECT_NEAR(static_cast<double>(out[0]) / value, 1.0, 2e-5);
+      ASSERT_TRUE(std::isfinite(out[1]));
+      EXPECT_NEAR(static_cast<double>(out[1]) / (0.5 * static_cast<double>(value)), 1.0, 2e-5);
+    });
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+
+  // Fused and fallback PV paths near FLT_MAX must retain headroom against rounding overflow.
+  struct PvCase {
+    int tokens;
+    float logit;
+    float value;
+  };
+  for (const PvCase& tc : {PvCase{2, 32.0f, kMax}, PvCase{2, 100.0f, kNearMax}, PvCase{2, 32.0f, kMin},
+                           PvCase{6, 1e30f, kMax}, PvCase{10, 1e30f, kMin}}) {
+    SCOPED_TRACE(testing::Message() << "tokens=" << tc.tokens << " logit=" << tc.logit << " value=" << tc.value);
+    std::vector<float> query(tc.tokens * 2, 0.0f);
+    std::vector<float> key(tc.tokens * 2, 0.0f);
+    for (int i = 0; i < tc.tokens; ++i) {
+      query[i * 2] = 1.0f;
+      key[i * 2] = tc.logit;
+      key[i * 2 + 1] = tc.value;
+    }
+    OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", 1);
+    tester.AddAttribute<int64_t>("v_head_size", 1);
+    tester.AddAttribute<int64_t>("v_offset", 1);
+    tester.AddAttribute<float>("scale", 1.0f);
+    tester.AddInput<float>("query", {1, tc.tokens, 2}, query);
+    tester.AddInput<float>("key", {1, tc.tokens, 2}, key);
+    tester.AddOptionalInputEdge<float>();
+    tester.AddInput<int32_t>("seqlens_k", {1}, {tc.tokens - 1});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {tc.tokens});
+    tester.AddOutput<float>("output", {1, tc.tokens, 1}, std::vector<float>(tc.tokens, tc.value));
+    tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+      const float* out = fetches[0].Get<Tensor>().Data<float>();
+      for (int i = 0; i < tc.tokens; ++i) {
+        ASSERT_TRUE(std::isfinite(out[i])) << "token " << i;
+        EXPECT_NEAR(static_cast<double>(out[i]) / tc.value, 1.0, 2e-5);
+      }
+    });
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+
+  // Multi-split decode with 10 splits of +/-FLT_MAX must not overflow during split merge.
+  for (float value : {kMax, kMin}) {
+    SCOPED_TRACE(testing::Message() << "split_merge value=" << value);
+    constexpr int kTotal = 5120;
+    std::vector<float> past_kv((kTotal - 1) * 2, 0.0f);
+    for (int i = 0; i < kTotal - 1; ++i) {
+      past_kv[i * 2 + 1] = value;
+    }
+    OpTester tester("MultiHeadLatentAttention", 1, kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", 1);
+    tester.AddAttribute<int64_t>("v_head_size", 1);
+    tester.AddAttribute<int64_t>("v_offset", 1);
+    tester.AddAttribute<float>("scale", 1.0f);
+    tester.AddInput<float>("query", {1, 1, 2}, {1.0f, 0.0f});
+    tester.AddInput<float>("key", {1, 1, 2}, {0.0f, value});
+    tester.AddInput<float>("past_kv", {1, 1, kTotal - 1, 2}, past_kv);
+    tester.AddInput<int32_t>("seqlens_k", {1}, {kTotal - 1});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {kTotal});
+    tester.AddOutput<float>("output", {1, 1, 1}, {value});
+    tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+      const float actual = fetches[0].Get<Tensor>().Data<float>()[0];
+      ASSERT_TRUE(std::isfinite(actual));
+      EXPECT_NEAR(static_cast<double>(actual) / value, 1.0, 2e-5);
+    });
+    SessionOptions options;
+    options.intra_op_param.thread_pool_size = 4;
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
 }
 
 template <typename T>
