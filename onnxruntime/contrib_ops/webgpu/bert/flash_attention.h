@@ -18,6 +18,9 @@ namespace webgpu {
 
 using namespace onnxruntime::webgpu;
 
+// Token tile shared by the split decode shaders and the cache writers that size their indirect grid.
+inline constexpr uint32_t kAttentionDecodeTile = 64;
+
 class SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram final : public Program<SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram> {
  public:
   SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram(bool interleaved, bool prepare_indirect_dispatch, uint32_t multi_rotary_cache_concat_offset)
@@ -101,14 +104,15 @@ class FlashAttentionProgram final : public Program<FlashAttentionProgram> {
                         bool is_unidirectional,
                         bool is_nvidia,
                         bool is_apple,
-                        bool has_subgroups,
+                        bool can_shuffle,
                         bool q_BNSH,
                         bool use_seqlen_k = false,
                         bool has_head_sink = false,
                         bool has_local_window = false,
                         uint32_t kv_cache_quantization_bits = 0,
                         int compressed_head_size_u32 = 0,
-                        bool use_seqlens_q = false);
+                        bool use_seqlens_q = false,
+                        bool has_softcap = false);
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
@@ -124,7 +128,8 @@ class FlashAttentionProgram final : public Program<FlashAttentionProgram> {
                                           {"attn_bias_dim0", ProgramUniformVariableDataType::Uint32},
                                           {"attn_bias_dim1", ProgramUniformVariableDataType::Uint32},
                                           {"attn_bias_dim3", ProgramUniformVariableDataType::Uint32},
-                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+                                          {"local_window_size", ProgramUniformVariableDataType::Uint32},
+                                          {"softcap", ProgramUniformVariableDataType::Float32});
 
  private:
   bool has_attention_bias_;
@@ -138,6 +143,7 @@ class FlashAttentionProgram final : public Program<FlashAttentionProgram> {
   bool use_seqlen_k_;
   bool has_head_sink_;
   bool has_local_window_;
+  bool has_softcap_;
   int max_k_step_;
   bool kv_cache_quantization_;
   uint32_t kv_cache_quantization_bits_;
@@ -314,7 +320,8 @@ class FlashAttentionPrefillProgram final : public Program<FlashAttentionPrefillP
                                bool has_local_window,
                                bool use_seqlens_q,
                                bool q_BNSH,
-                               bool has_head_sink)
+                               bool has_head_sink,
+                               bool has_softcap = false)
       : Program{kernel_name},
         has_attention_bias_(has_attention_bias),
         is_unidirectional_(is_unidirectional),
@@ -326,7 +333,8 @@ class FlashAttentionPrefillProgram final : public Program<FlashAttentionPrefillP
         has_local_window_(has_local_window),
         use_seqlens_q_(use_seqlens_q),
         q_BNSH_(q_BNSH),
-        has_head_sink_(has_head_sink) {}
+        has_head_sink_(has_head_sink),
+        has_softcap_(has_softcap) {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
@@ -340,7 +348,8 @@ class FlashAttentionPrefillProgram final : public Program<FlashAttentionPrefillP
                                           {"attn_bias_dim0", ProgramUniformVariableDataType::Uint32},
                                           {"attn_bias_dim1", ProgramUniformVariableDataType::Uint32},
                                           {"attn_bias_dim3", ProgramUniformVariableDataType::Uint32},
-                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+                                          {"local_window_size", ProgramUniformVariableDataType::Uint32},
+                                          {"softcap", ProgramUniformVariableDataType::Float32});
 
  private:
   bool has_attention_bias_;
@@ -354,6 +363,7 @@ class FlashAttentionPrefillProgram final : public Program<FlashAttentionPrefillP
   bool use_seqlens_q_;
   bool q_BNSH_;
   bool has_head_sink_;
+  bool has_softcap_;
 };
 
 bool CanApplyFlashAttentionPrefill(bool is_intel,
@@ -372,7 +382,7 @@ Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
                                   bool has_local_window,
                                   int local_window_size,
                                   uint32_t present_sequence_length,
-                                  uint32_t subgroup_min_size,
+                                  bool can_shuffle,
                                   float alpha,
                                   uint32_t attn_bias_dim0,
                                   uint32_t attn_bias_dim1,
@@ -393,8 +403,9 @@ class FlashAttentionDecodeQKVProgram final : public Program<FlashAttentionDecode
                                  bool use_seqlen_k = false,
                                  uint32_t kv_cache_quantization_bits = 0,
                                  int compressed_head_size_u32 = 0,
-                                 bool use_seqlens_q = false)
-      : Program{kernel_name}, has_attention_bias_(has_attention_bias), tile_size_(tile_size), head_size_vec_(head_size_vec), use_indirect_dispatch_(use_indirect_dispatch), q_BNSH_(q_BNSH), is_unidirectional_(is_unidirectional), m_tile_(m_tile), use_seqlen_k_(use_seqlen_k), kv_cache_quantization_(kv_cache_quantization_bits != 0), kv_cache_quantization_bits_(kv_cache_quantization_bits), compressed_head_size_u32_(compressed_head_size_u32), use_seqlens_q_(use_seqlens_q) {
+                                 bool use_seqlens_q = false,
+                                 bool has_softcap = false)
+      : Program{kernel_name}, has_attention_bias_(has_attention_bias), tile_size_(tile_size), head_size_vec_(head_size_vec), use_indirect_dispatch_(use_indirect_dispatch), q_BNSH_(q_BNSH), is_unidirectional_(is_unidirectional), m_tile_(m_tile), use_seqlen_k_(use_seqlen_k), kv_cache_quantization_(kv_cache_quantization_bits != 0), kv_cache_quantization_bits_(kv_cache_quantization_bits), compressed_head_size_u32_(compressed_head_size_u32), use_seqlens_q_(use_seqlens_q), has_softcap_(has_softcap) {
   }
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
@@ -411,7 +422,8 @@ class FlashAttentionDecodeQKVProgram final : public Program<FlashAttentionDecode
                                           {"attn_bias_dim1", ProgramUniformVariableDataType::Uint32},
                                           {"attn_bias_dim3", ProgramUniformVariableDataType::Uint32},
                                           {"new_sequence_length", ProgramUniformVariableDataType::Uint32},
-                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+                                          {"local_window_size", ProgramUniformVariableDataType::Uint32},
+                                          {"softcap", ProgramUniformVariableDataType::Float32});
 
  private:
   bool has_attention_bias_;
@@ -427,6 +439,7 @@ class FlashAttentionDecodeQKVProgram final : public Program<FlashAttentionDecode
   int compressed_head_size_u32_;
   // See FlashAttentionProgram::use_seqlens_q_ for semantics.
   bool use_seqlens_q_;
+  bool has_softcap_;
 };
 
 class FlashAttentionDecodeVxReduceProgram final : public Program<FlashAttentionDecodeVxReduceProgram> {
@@ -525,6 +538,21 @@ class FlashAttentionPagedDecodeVxReduceProgram final : public Program<FlashAtten
   uint32_t m_tile_;
   bool use_seqlen_k_;
 };
+
+bool GroupQueryAttentionDecodeFitsBufferLimit(uint64_t batch_size, uint64_t num_heads, uint64_t head_size,
+                                              uint64_t capacity, uint64_t total_sequence_length,
+                                              int local_window_size, bool device_length, uint64_t max_buffer_size);
+
+bool CanApplyGroupQueryAttentionDecode(const WebgpuAttentionParameters& p,
+                                       const onnxruntime::webgpu::ComputeContext& context,
+                                       bool use_paged_kv_cache, uint32_t capacity, const Tensor* seqlens_k,
+                                       const Tensor* seqlens_q, const Tensor* indirect_buffer, int local_window_size);
+
+Status ApplyGroupQueryAttentionDecode(onnxruntime::webgpu::ComputeContext& context,
+                                      const WebgpuAttentionParameters& p,
+                                      const Tensor* q, const Tensor* key, const Tensor* value, const Tensor* bias,
+                                      const Tensor* seqlens, const Tensor* sink, const Tensor* total,
+                                      const Tensor* indirect_buffer, Tensor* output, int local_window_size);
 
 // seqlens_q (optional): int32[batch_size] of per-batch new-Q lengths. Enables
 // LEFT-aligned variable-q_len callers (e.g. PagedAttention). Uniform-q_len

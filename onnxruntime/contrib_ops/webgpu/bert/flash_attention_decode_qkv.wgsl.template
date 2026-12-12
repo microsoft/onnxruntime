@@ -4,13 +4,14 @@
 #param bit_width
 #param compressed_head_size_u32
 #param has_attention_bias
+#param has_softcap
 #param is_unidirectional
+#param kv_cache_quantization
 #param m_tile
 #param q_BNSH
 #param sub_tile_count
 #param tile_size
 #param tile_size_k_vec
-#param kv_cache_quantization
 #param use_indirect_dispatch
 #param use_seqlen_k
 #param use_seqlens_q
@@ -32,7 +33,7 @@ const COMPRESSED_HEAD_U32_WITHOUT_SCALE : u32 = COMPRESSED_HEAD_U32 - 1u;
 // Each workgroup processes one KV tile (tile_size rows of present_key/value)
 // for m_tile Q rows. The computation has two phases:
 //
-// Phase 1: QK^T (dot product of Q with K, attention bias, causal mask,
+// Phase 1: QK^T (dot product of Q with K, softcap, attention bias, causal mask,
 //          per-tile max/sum for online softmax)
 // Phase 2: Local softmax normalization + V multiply (using local max/sum,
 //          no cross-workgroup dependency)
@@ -57,6 +58,13 @@ var<workgroup> qkv_values: array<array<array<q_value_t, tile_size_k_vec>, sub_ti
 var<workgroup> tile_max: array<f32, m_tile>;
 var<workgroup> tile_sum: array<f32, m_tile>;
 
+#if has_softcap
+fn apply_softcap(score: f32) -> f32 {
+  let scaled = clamp(score / uniforms.softcap, -20.0f, 20.0f);
+  return tanh(scaled) * uniforms.softcap;
+}
+#endif
+
 #if has_attention_bias
   fn loadAttentionBias(batch_idx: u32, head_idx: u32, q_idx: u32, k_idx: u32) -> q_element_t
   {
@@ -66,11 +74,14 @@ var<workgroup> tile_sum: array<f32, m_tile>;
     // differ from the per-step total_sequence_length (e.g. graph-capture sets that uniform
     // to 0, or batches use a global max). The host passes attn_bias_dim3 explicitly.
     let stride_total_seq = uniforms.attn_bias_dim3;
+    if (stride_total_seq == 0u) {
+      return q_element_t(0);
+    }
     let offset = bias_batch_idx * uniforms.attn_bias_dim1 * uniforms.new_sequence_length * stride_total_seq +
                  bias_head_idx * uniforms.new_sequence_length * stride_total_seq +
                  q_idx * stride_total_seq +
-                 k_idx;
-    return attention_bias[offset];
+                 min(k_idx, stride_total_seq - 1u);
+    return attention_bias.getByOffset(offset);
   }
 #else
   fn loadAttentionBias(batch_idx: u32, head_idx: u32, q_idx: u32, k_idx: u32) -> q_element_t
@@ -120,14 +131,14 @@ $MAIN {
   }
   // Per-batch total_sequence_length used for K/V bounds, causal mask, and softmax range.
   #if use_seqlen_k
-  let raw_total_sequence_length = u32(max(seqlens_k[batch_idx], 0)) + 1u;
+  let raw_total_sequence_length = u32(max(seqlens_k.getByOffset(batch_idx), 0)) + 1u;
   let total_sequence_length = min(raw_total_sequence_length, uniforms.present_sequence_length);
   #else
   let total_sequence_length = global_total_sequence_length;
   #endif
 #if use_seqlens_q
   // LEFT-aligned per-batch Q length: past_len_b = total_kv_b - q_len_b.
-  let q_len_b = u32(seqlens_q[batch_idx]);
+  let q_len_b = u32(seqlens_q.getByOffset(batch_idx));
   let past_sequence_length = total_sequence_length - q_len_b;
 #else
   let past_sequence_length = select(total_sequence_length - uniforms.new_sequence_length,
@@ -166,8 +177,8 @@ $MAIN {
   // Preload K scales for this tile.
   if (local_idx < tile_size && total_seq_offset + local_idx < total_sequence_length) {
     let scale_base = kv_head_offset + (total_seq_offset + local_idx) * COMPRESSED_HEAD_U32;
-    kv_cache_k_scales[local_idx] = bitcast<f32>(present_key[scale_base]);
-    kv_cache_v_scales[local_idx] = bitcast<f32>(present_value[scale_base]);
+    kv_cache_k_scales[local_idx] = bitcast<f32>(present_key.getByOffset(scale_base));
+    kv_cache_v_scales[local_idx] = bitcast<f32>(present_value.getByOffset(scale_base));
   }
 
   // Preload all Q into shared memory.
@@ -183,7 +194,7 @@ $MAIN {
                    head_idx * uniforms.head_size_vec;
 #endif
     for (var i = local_idx; i < v_head_size_vec; i += workgroup_size_x) {
-      all_q[m][i] = q.getByOffset(q_offset + i) * q_element_t(uniforms.alpha);
+      all_q[m][i] = q.getByOffset(q_offset + i);
     }
   }
   workgroupBarrier();
@@ -199,15 +210,15 @@ $MAIN {
         let seq_idx = total_seq_offset + row_offset + local_row;
         if (seq_idx < total_sequence_length) {
           let base = kv_head_offset + seq_idx * COMPRESSED_HEAD_U32;
-          let packed = present_key[base + 1u + word_idx];
+          let packed = present_key.getByOffset(base + 1u + word_idx);
           for (var m = 0u; m < m_tile && q_base + m < uniforms.new_sequence_length; m++) {
             for (var vec = 0u; vec < KV_CACHE_QUANT_VEC4S_PER_WORD; vec++) {
               let k_vec = kv_cache_quant_dequant_vec4(
                   packed >> (vec * 4u * KV_CACHE_QUANT_BITS),
                   kv_cache_k_scales[row_offset + local_row]);
-              let q_vec = all_q[m][word_idx * KV_CACHE_QUANT_VEC4S_PER_WORD + vec];
+              let q_vec = vec4<f32>(all_q[m][word_idx * KV_CACHE_QUANT_VEC4S_PER_WORD + vec]) * uniforms.alpha;
               inner_qk_values[m][row_offset + local_row][local_col] +=
-                  dot(vec4<f32>(k_vec), vec4<f32>(q_vec));
+                  dot(vec4<f32>(k_vec), q_vec);
             }
           }
         }
@@ -245,9 +256,9 @@ $MAIN {
         if (total_seq_offset + row_offset + local_row < total_sequence_length) {
           let k_data = present_key.getByOffset(present_key_offset + (total_seq_offset + row_offset + local_row) * uniforms.head_size_vec + k + local_col);
           for (var m = 0u; m < m_tile && q_base + m < uniforms.new_sequence_length; m++) {
-            let q_data = tile_q[m][local_col] * q_element_t(uniforms.alpha);
+            let q_data = vec4<f32>(tile_q[m][local_col]) * uniforms.alpha;
             inner_qk_values[m][row_offset + local_row][local_col] +=
-                dot(vec4<f32>(k_data), vec4<f32>(q_data));
+                dot(vec4<f32>(k_data), q_data);
           }
         }
       }
@@ -256,7 +267,7 @@ $MAIN {
   }
 #endif
 
-  // Reduce inner_qk_values to tile_qk, apply attention bias and causal mask
+  // Reduce inner_qk_values to tile_qk, apply softcap, attention bias, and causal mask
   for (var m = 0u; m < m_tile && q_base + m < uniforms.new_sequence_length; m++) {
     let q_idx = q_base + m;
     let key_bounds = visible_key_bounds(total_sequence_length, past_sequence_length, q_idx);
@@ -267,7 +278,9 @@ $MAIN {
       for (var i = 0u; i < tile_size_k_vec; i++) {
         sum += inner_qk_values[m][local_idx][i];
       }
-
+#if has_softcap
+      sum = apply_softcap(sum);
+#endif
       sum += f32(loadAttentionBias(batch_idx, head_idx, q_idx, total_seq_offset + local_idx));
       if (total_seq_offset + local_idx < valid_key_start ||
           total_seq_offset + local_idx >= valid_key_end) {
@@ -335,7 +348,7 @@ $MAIN {
           let quantized_word_idx = elem_base / KV_CACHE_QUANT_ELEMENTS_PER_WORD;
           let base = kv_head_offset + seq_idx * COMPRESSED_HEAD_U32;
           let scale = kv_cache_v_scales[row_offset + local_row];
-          let packed = present_value[base + 1u + quantized_word_idx];
+          let packed = present_value.getByOffset(base + 1u + quantized_word_idx);
           let quantized_shift =
               (elem_base % KV_CACHE_QUANT_ELEMENTS_PER_WORD) * KV_CACHE_QUANT_BITS;
           let v_val = kv_cache_quant_dequant_vec4(packed >> quantized_shift, scale);
