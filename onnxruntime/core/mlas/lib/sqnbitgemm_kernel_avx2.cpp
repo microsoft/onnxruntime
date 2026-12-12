@@ -25,6 +25,7 @@ Abstract:
 #include "sqnbitgemm_kernel_avx_common_int8.h"
 #include "sqnbitgemm_kernel_avx2_int8_blklen16.h"
 #include "sqnbitgemm_kernel_avx2_int8_blklen32.h"
+#include "sqnbitgemm_kernel_avx2_int8_blklen32_panel.h"
 #include "sqnbitgemm_kernel_avx2_int8_blklen64.h"
 
 #include "sqnbitgemm_kernel_avx512_2bit.h"
@@ -581,20 +582,29 @@ SQ4BitGemmKernel_BlkSum_CompInt8_avx2(
         return CountM;
     }
 
-    SQ4BitGemmKernel_CompInt8_avx2<false>(
-        BlkLen,
-        QuantA,
-        QuantAScale,
-        QuantBData,
-        QuantBScale,
-        C,
-        CountM,
-        CountN,
-        CountK,
-        BlockCountK,
-        Bias,
-        ldc
-    );
+    size_t PanelCountN = 0;
+    if (BlkLen == 32 && CountM >= sq4bit_panel_avx2::MinRows && BlockCountK % 2 == 0) {
+        PanelCountN = sq4bit_panel_avx2::Q4Int8GemmPanelsBlkLen32(
+            QuantA, QuantAScale, QuantBData, QuantBScale, C, CountM, CountN, BlockCountK, Bias, ldc
+        );
+    }
+    if (PanelCountN < CountN) {
+        const size_t ldb = BlockCountK * MlasQNBitBlkDataSizeInBytes(4, BlkLen);
+        SQ4BitGemmKernel_CompInt8_avx2<false>(
+            BlkLen,
+            QuantA,
+            QuantAScale,
+            QuantBData + PanelCountN * ldb,
+            QuantBScale + PanelCountN * BlockCountK,
+            C + PanelCountN,
+            CountM,
+            CountN - PanelCountN,
+            CountK,
+            BlockCountK,
+            Bias != nullptr ? Bias + PanelCountN : nullptr,
+            ldc
+        );
+    }
     float* c_blk = C;
     const float* b_blk_sum = QuantBBlkSum;
 
