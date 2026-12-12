@@ -308,7 +308,8 @@ struct ScatterNDDispatchTarget {
     if (prepare.element_to_copy == 0 || prepare.element_offsets.empty()) {
       return Status::OK();
     }
-    if (prepare.serialize_updates) {
+    // reductions with duplicate indices race when run in parallel, so apply them serially.
+    if (prepare.serialize_updates || reduction != ScatterND::Reduction::None) {
       tp = nullptr;
     }
 
