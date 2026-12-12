@@ -18,6 +18,7 @@ Status LaunchPrefixCommit(const int64_t* tokens, const int64_t* ids, const int32
                           const int64_t* ctl, int64_t* ctl_out, const int64_t* ctx, int64_t* ctx_out,
                           const int64_t* prefixes, const int64_t* ptrs, int32_t* head_c,
                           int rows, int head_rows, int batch_size, int ids_stride, int ctl_stride,
-                          int prefix_stride, bool use_active_verify_rows, cudaStream_t stream);
+                          int prefix_stride, bool use_active_verify_rows, const int64_t* active_rows_ptr,
+                          cudaStream_t stream);
 
 }  // namespace onnxruntime::contrib::cuda::speculative_fold
