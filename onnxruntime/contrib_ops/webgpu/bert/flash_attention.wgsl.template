@@ -94,7 +94,7 @@ fn loadq(batch_idx : u32, q_idx_global : u32, head_idx : u32) {
 fn load_kv(start: u32, batch_head_idx: u32, local_idx: u32, step: u32, total_seq: u32) {
   let head_base = (batch_head_idx / uniforms.n_reps) * uniforms.present_sequence_length;
 #if kv_cache_quantization
-  let threads_per_slot = workgroup_size_x / step;
+  let threads_per_slot = max(1u, workgroup_size_x / step);
   let slot_stride = workgroup_size_x / threads_per_slot;
   let lane = local_idx % threads_per_slot;
   for (var slot = local_idx / threads_per_slot; slot < step; slot += slot_stride) {

@@ -1929,9 +1929,14 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
                                                ? static_cast<uint32_t>(parameters.total_sequence_length_)
                                                : static_cast<uint32_t>(present_key->Shape()[2]);
 
-  const bool use_gqa_decode = !use_paged_kv_cache && parameters.is_gqa_ &&
-                              parameters.sequence_length_ == 1 && parameters.head_size_ <= 256 &&
-                              seqlen_k != nullptr && seqlens_q == nullptr;
+  Tensor* attention_key = kv_cache_quantization_enabled ? quantized_present_key : present_key;
+  Tensor* attention_value = kv_cache_quantization_enabled ? quantized_present_value : present_value;
+  const uint32_t gqa_decode_capacity =
+      (!use_paged_kv_cache && attention_key != nullptr) ? static_cast<uint32_t>(attention_key->Shape()[2])
+                                                        : present_sequence_length;
+  const bool use_gqa_decode = CanApplyGroupQueryAttentionDecode(
+      parameters, context, use_paged_kv_cache, gqa_decode_capacity, seqlen_k, seqlens_q,
+      indirect_buffer_ptr, local_window_size);
 
   // Q4 stores Hadamard-rotated K/V, so rotate Q into the same basis. Q8 is vanilla INT8.
   if (use_q4_turbo_quant && !use_gqa_decode) {
@@ -1947,9 +1952,6 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
     attn_output_temp = context.CreateGPUTensor(output->DataType(), output->Shape());
     attn_output = &attn_output_temp;
   }
-
-  Tensor* attention_key = kv_cache_quantization_enabled ? quantized_present_key : present_key;
-  Tensor* attention_value = kv_cache_quantization_enabled ? quantized_present_value : present_value;
 
   if (use_gqa_decode) {
     ORT_RETURN_IF_ERROR(ApplyGroupQueryAttentionDecode(

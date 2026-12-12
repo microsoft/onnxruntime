@@ -724,6 +724,121 @@ TEST(GroupQueryAttentionTest, WebGPU_SubgroupsWithoutSubgroupUniformity_PrefillA
   }
 }
 
+TEST(GroupQueryAttentionTest, WebGPU_Q4DecodePreHadamardScaleRange) {
+  constexpr int dim = 128, words = 1 + dim / 8;
+  constexpr float scale = 2.0f;
+  constexpr float centroid = 0.0829f;
+  const float inv_v_norm = 1.0f / (centroid * std::sqrt(static_cast<float>(dim)));
+
+  for (const int length : {2, 130}) {
+    SCOPED_TRACE(length);
+    ConfigOptions config;
+    ASSERT_STATUS_OK(config.AddConfigEntry(webgpu::options::kKvCacheQuantizationBits, "4"));
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", 1);
+    test.AddAttribute<int64_t>("kv_num_heads", 1);
+    test.AddAttribute<float>("scale", scale);
+
+    // Unnormalized WHT of all-2^120 is 128 * 2^120 = 2^127 (finite). Pre-multiplying by scale=2
+    // before transform_head would overflow to +Inf and produce NaN.
+    test.AddInput<float>("query", {1, 1, dim}, std::vector<float>(dim, 0x1p120f));
+    test.AddInput<float>("key", {1, 0, dim}, {});
+    test.AddInput<float>("value", {1, 0, dim}, {});
+
+    std::vector<float> past_k(length * words, 0.0f);
+    std::vector<float> past_v(length * words, 0.0f);
+    for (int t = 0; t < length; ++t) {
+      past_k[t * words] = 0x1p-120f;
+      const uint32_t k_packed = t == 0 ? 0xBBBBBBBBu : 0x44444444u;
+      std::fill_n(past_k.begin() + t * words + 1, words - 1, std::bit_cast<float>(k_packed));
+    }
+    past_v[0] = inv_v_norm;
+    std::fill_n(past_v.begin() + 1, words - 1, std::bit_cast<float>(0xBBBBBBBBu));
+
+    test.AddInput<float>("past_key", {1, 1, length, words}, past_k);
+    test.AddInput<float>("past_value", {1, 1, length, words}, past_v);
+    test.AddInput<int32_t>("seqlens_k", {1}, {length - 1});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {length}, true);
+
+    const double s_pos = static_cast<double>(scale) * std::sqrt(static_cast<double>(dim)) * centroid;
+    const double s_neg = -s_pos;
+    const double w0 = 1.0 / (1.0 + static_cast<double>(length - 1) * std::exp(s_neg - s_pos));
+    std::vector<float> expected(dim, 0.0f);
+    expected[0] = static_cast<float>(w0);
+    test.AddOutput<float>("output", {1, 1, dim}, expected);
+    test.SetOutputAbsErr("output", 1e-4f);
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(options).ConfigEp(WebGpuExecutionProviderWithOptions(config)).RunWithConfig();
+  }
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_GqaDecodePartialBufferLimitGate) {
+  constexpr uint64_t k256MiB = 256ull * 1024 * 1024;
+  constexpr uint64_t k512MiB = 512ull * 1024 * 1024;
+  // B=4, H=128, D=128, L=65536 -> partial = 512 * 1024 * 33 * 16 = 264 MiB > 256 MiB.
+  EXPECT_FALSE(contrib::webgpu::GroupQueryAttentionDecodeFitsBufferLimit(
+      4, 128, 128, 65536, 65536, -1, false, k256MiB));
+  // Direct window <= 64 allocates no partial scratch buffer.
+  EXPECT_TRUE(contrib::webgpu::GroupQueryAttentionDecodeFitsBufferLimit(
+      4, 128, 128, 65536, 65536, 64, false, k256MiB));
+  // Fits when maxBufferSize is 512 MiB.
+  EXPECT_TRUE(contrib::webgpu::GroupQueryAttentionDecodeFitsBufferLimit(
+      4, 128, 128, 65536, 65536, -1, false, k512MiB));
+  // Half total_sequence_length (132 MiB) fits when device_length is false, but not when true (uses capacity=65536).
+  EXPECT_TRUE(contrib::webgpu::GroupQueryAttentionDecodeFitsBufferLimit(
+      4, 128, 128, 65536, 32768, -1, false, k256MiB));
+  EXPECT_FALSE(contrib::webgpu::GroupQueryAttentionDecodeFitsBufferLimit(
+      4, 128, 128, 65536, 32768, -1, true, k256MiB));
+  // Overflow-safe rejection on huge dimensions.
+  EXPECT_FALSE(contrib::webgpu::GroupQueryAttentionDecodeFitsBufferLimit(
+      uint64_t{1} << 20, uint64_t{1} << 20, 128, 1024, 1024, -1, false, k512MiB));
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_DirectDecodeSinkPreservesSubnormalProduct) {
+  constexpr int dim = 64;
+  // Logits [0, -45] with V = [0, 1e38] and sink = 45. Folding sink into direct m before PV
+  // computes exp(-90) (~8.2e-40 < FLT_MIN), which flushes to 0 under WGSL FTZ; rescaling after PV
+  // keeps both factors normal (~2.86e18 * 2.86e-20 ~= 0.08194) and matches multi-tile merge.
+  const double expected_val = (std::exp(-90.0) / (std::exp(-45.0) + std::exp(-90.0) + 1.0)) * 1e38;
+  for (const int length : {2, 65}) {
+    SCOPED_TRACE(length);
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", 1);
+    test.AddAttribute<int64_t>("kv_num_heads", 1);
+    test.AddAttribute<float>("scale", 1.0f);
+
+    std::vector<float> q(dim, 0.0f);
+    q[0] = 1.0f;
+    std::vector<float> past_k(length * dim, 0.0f);
+    std::vector<float> past_v(length * dim, 0.0f);
+    past_k[0] = 0.0f;
+    past_k[dim] = -45.0f;
+    std::fill_n(past_v.begin() + dim, dim, 1e38f);
+    for (int t = 2; t < length; ++t) {
+      past_k[t * dim] = -1000.0f;
+    }
+
+    test.AddInput<float>("query", {1, 1, dim}, q);
+    test.AddInput<float>("key", {1, 0, dim}, {});
+    test.AddInput<float>("value", {1, 0, dim}, {});
+    test.AddInput<float>("past_key", {1, 1, length, dim}, past_k);
+    test.AddInput<float>("past_value", {1, 1, length, dim}, past_v);
+    test.AddInput<int32_t>("seqlens_k", {1}, {length - 1});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {length}, true);
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<int64_t>();
+    test.AddOptionalInputEdge<float>();
+    test.AddInput<float>("head_sink", {1}, {45.0f});
+    test.AddOutput<float>("output", {1, 1, dim}, std::vector<float>(dim, static_cast<float>(expected_val)));
+    test.SetOutputAbsErr("output", 1e-3f);
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+  }
+}
+
 }  // namespace
 }  // namespace onnxruntime::test
 
