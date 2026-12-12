@@ -184,8 +184,23 @@ void MatMulReadFnSource(ShaderHelper& shader,
                         const ShaderVariableHelper& b,
                         const ShaderIndicesHelper* batch_dims,
                         bool transA,
-                        bool transB) {
-  MatMulReadFnSource(shader, "mm_readA", a, "a", batch_dims, "uniforms.dim_a_outer", "uniforms.dim_inner", transA);
+                        bool transB,
+                        const ShaderVariableHelper* input_scale,
+                        const ShaderVariableHelper* input_residual) {
+  MatMulReadFnSource(shader, input_scale ? "mm_readA_unscaled" : "mm_readA", a, "a", batch_dims,
+                     "uniforms.dim_a_outer", "uniforms.dim_inner", transA);
+  if (input_scale) {
+    ORT_ENFORCE(!transA && a.NumComponents() == 4 && batch_dims);
+    shader.AdditionalImplementation()
+        << "fn mm_readA(batch: i32, row: i32, colIn: i32, batch_indices: batch_dims_indices_t) -> a_value_t {\n"
+        << "if (row < 0 || row >= i32(uniforms.dim_a_outer) || colIn < 0 || colIn >= i32(uniforms.dim_inner / 4u)) { return a_value_t(0); }\n"
+        << "return mm_readA_unscaled(batch, row, colIn, batch_indices) * "
+        << input_scale->GetByOffset("u32(batch) * (uniforms.dim_inner / 4u) + u32(colIn)");
+    if (input_residual) {
+      shader.AdditionalImplementation() << " + " << input_residual->GetByOffset("(u32(batch) * uniforms.dim_a_outer + u32(row)) * (uniforms.dim_inner / 4u) + u32(colIn)");
+    }
+    shader.AdditionalImplementation() << ";\n}\n";
+  }
   MatMulReadFnSource(shader, "mm_readB", b, "b", batch_dims, "uniforms.dim_inner", "uniforms.dim_b_outer", transB);
 }
 
