@@ -4,6 +4,8 @@
 #include "core/optimizer/transpose_optimization/ort_transpose_optimization.h"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 
 #include <gsl/gsl>
 
@@ -20,6 +22,28 @@ static bool EPAwareHandleResize(HandlerArgs& args) {
   // layout. Due to that, only push a Transpose through a Resize once it is assigned and we know it's being handled
   // by an EP that supports multiple layouts. Currently that's the CPU and XNNPACK EPs.
   const auto ep_type = args.node.GetExecutionProviderType();
+  if (ep_type == kWebGpuExecutionProvider && args.perm == std::vector<int64_t>({0, 3, 1, 2}) &&
+      args.node.GetAttributeString("mode").value_or("nearest") == "linear" &&
+      args.node.GetAttributeIntDefault("antialias", 0) == 0 && !args.node.GetAttributeInts("axes")) {
+    const auto inputs = args.node.Inputs();
+    if (args.ctx.opset >= 11 && inputs.size() > 2 && !inputs[2].empty()) {
+      const auto scales = args.ctx.graph.GetConstant(inputs[2]);
+      const auto roi = inputs[1].empty() ? nullptr : args.ctx.graph.GetConstant(inputs[1]);
+      if (scales && scales->DType() == api::DataType::FLOAT && scales->NumElements() == 4 &&
+          (inputs[1].empty() || (roi && roi->NumElements() == 0))) {
+        const auto data = scales->Data();
+        std::array<float, 4> values;
+        if (data.size() == sizeof(values)) {
+          std::memcpy(values.data(), data.data(), sizeof(values));
+          // The existing bilinear shader selects NHWC when its height scale differs from one.
+          if (values[0] == 1.0f && values[1] == 1.0f && values[2] > 0.0f && values[2] != 1.0f &&
+              values[3] > 0.0f) {
+            return HandleResize(args);
+          }
+        }
+      }
+    }
+  }
   if (ep_type == kCpuExecutionProvider) {
     // allow NCHW <-> NHWC for now. not clear any other sort of transpose has a valid usage in a real model
     int64_t rank_int = gsl::narrow_cast<int64_t>(args.perm.size());
