@@ -7,6 +7,8 @@
 
 #pragma once
 
+#if !defined(ORT_MINIMAL_BUILD)
+
 #include <functional>
 #include <string>
 #include <string_view>
@@ -26,13 +28,11 @@ struct KvCacheLayoutConfig {
   kv_cache::KvCacheFormatPair global_pair;
   std::unordered_map<std::string, kv_cache::KvCacheFormatPair> layer_overrides;  // keyed by key-cache input name
   std::unordered_set<std::string> streamed_inputs;                               // key-cache input names for P1 tiering
-  std::string scales_file;
   bool strict = true;
   bool has_any_setting = false;
 };
 
-// Returns true when any session.kv_cache.* graph-rewriting option is present. Header-only so that sessions in
-// minimal builds, which load only ORT format models, can reject these options.
+// Returns true when any session.kv_cache.* graph-rewriting option is present.
 inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
   static const char* const kKeys[] = {
       kOrtSessionOptionsKvCachePreset,
@@ -84,3 +84,5 @@ class KvCacheLayoutTransformer final : public GraphTransformer {
 };
 
 }  // namespace onnxruntime
+
+#endif  // !defined(ORT_MINIMAL_BUILD)
