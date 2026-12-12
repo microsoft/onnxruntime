@@ -9,6 +9,7 @@ import json
 import logging
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -647,6 +648,73 @@ class TestCalibrationCache(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             quantize_static(str(model_path), str(out_path), calibration_data_reader=None)
+
+    def test_minmax_cache_uses_effective_moving_average_settings(self):
+        directory = Path(self._tmp_dir.name)
+        model_path = directory / "moving_average.onnx"
+        self._make_simple_model(model_path)
+        cache_path = directory / "moving_average.json"
+        quantize = partial(
+            quantize_static, model_path, directory / "moving_average_quant.onnx", calibration_cache_path=cache_path
+        )
+        reader = TestDataReader()
+        reader.input_data_list = [np.full((1, 3, 1, 3), value, dtype=np.float32) for value in (2, 8)]
+
+        quantize(reader)
+        self.assertEqual(json.loads(cache_path.read_text())["minmax_settings"], {"moving_average": False})
+        quantize(None, extra_options={"CalibMovingAverage": False, "CalibMovingAverageConstant": 0.5})
+        np.testing.assert_equal(load_tensors_data(cache_path)["input"].highest, 8)
+
+        for options, constant in [
+            ({"CalibMovingAverage": True}, 0.01),
+            ({"CalibMovingAverage": True, "CalibMovingAverageConstant": 0.5}, 0.5),
+        ]:
+            with self.subTest(constant=constant):
+                with self.assertRaisesRegex(ValueError, "incompatible.*MinMax.*regenerate"):
+                    quantize(None, extra_options=options)
+                reader.rewind()
+                quantize(reader, extra_options=options)
+                self.assertFalse(reader.preprocess_flag)  # The calibrator consumed the reader.
+                self.assertEqual(
+                    json.loads(cache_path.read_text())["minmax_settings"],
+                    {"moving_average": True, "averaging_constant": constant},
+                )
+                np.testing.assert_equal(load_tensors_data(cache_path)["input"].highest, 5)
+                quantize(None, extra_options={"CalibMovingAverage": True, "CalibMovingAverageConstant": constant})
+
+    def test_legacy_minmax_cache_requires_recalibration(self):
+        directory = Path(self._tmp_dir.name)
+        model_path = directory / "legacy_minmax.onnx"
+        self._make_simple_model(model_path)
+        cache_path = directory / "legacy_minmax.json"
+        quantize = partial(
+            quantize_static, model_path, directory / "legacy_minmax_quant.onnx", calibration_cache_path=cache_path
+        )
+        quantize(TestDataReader())
+        raw = json.loads(cache_path.read_text())
+        del raw["minmax_settings"]
+        cache_path.write_text(json.dumps(raw))
+
+        with self.assertRaisesRegex(ValueError, "MinMax.*unknown.*regenerate"):
+            quantize(None)
+        quantize(TestDataReader())
+        quantize(None)
+
+    def test_percentile_cache_ignores_moving_average_settings(self):
+        directory = Path(self._tmp_dir.name)
+        model_path = directory / "percentile.onnx"
+        self._make_simple_model(model_path)
+        cache_path = directory / "percentile.json"
+        quantize = partial(
+            quantize_static,
+            model_path,
+            directory / "percentile_quant.onnx",
+            calibrate_method=CalibrationMethod.Percentile,
+            calibration_cache_path=cache_path,
+        )
+        quantize(TestDataReader())
+        self.assertNotIn("minmax_settings", json.loads(cache_path.read_text()))
+        quantize(None, extra_options={"CalibMovingAverage": True})
 
     def test_save_tensors_data_creates_parent_dir(self):
         nested_path = Path(self._tmp_dir.name) / "nested" / "dir" / "cache.json"
