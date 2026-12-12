@@ -220,9 +220,12 @@ MlasGemmQuantCopyPackA<MLAS_GEMM_QUANT_KERNEL_RVV>(
 
 /* ── Pack B: column-major copy with column sum computation ──
  *
- * RVV optimized: use vlse8 (strided load) to gather column data from
- * row-major B matrix. Replaces scalar per-byte copy with vectorized
- * strided load + vectorized column sum.
+ * For a group of vl columns, read each row of B contiguously (vle8) and
+ * scatter it into the column-major panel with a strided store (vsse8,
+ * stride = AlignedK). Reading B along its rows keeps the source access
+ * sequential; gathering one column at a time with a strided load
+ * (stride = ldb) touches a new cache line, and for wide B a new page,
+ * for every byte.
  *
  * B layout: row-major [K × ldb], column n starts at B[n], stride=ldb
  * D layout: column-packed [N × AlignedK], column n at D[n*AlignedK]
@@ -244,45 +247,41 @@ MlasGemmQuantCopyPackB<MLAS_GEMM_QUANT_KERNEL_RVV>(
                                  ~(MLAS_GEMM_QUANT_KERNEL_RVV::PackedK - 1);
     const uint8_t BitFlipValue = (BIsSigned ? 0x80 : 0);
 
-    for (size_t n = 0; n < CountN; n++) {
+    size_t n = 0;
+    while (n < CountN) {
+        const size_t vl = __riscv_vsetvl_e8m1(CountN - n);
         const uint8_t* b = B + n;
-        int32_t ColSum = 0;
+        uint8_t* d = D + n * AlignedCountK;
 
-        /* RVV strided load: gather column from row-major matrix.
-         * Initialize the m4 column-sum accumulator across the full vlmax
-         * so vredsum below sees zero in tail lanes (see RowSum comment).
-         */
+        /* Column sums: accumulate up to 256 rows in u16 (256 * 255 < 65536),
+         * then widen into u32. All accumulators are created and used at the
+         * same vl. */
+        vuint32m4_t vsum32 = __riscv_vmv_v_x_u32m4(0, vl);
         size_t k = 0;
-        vint32m4_t vsum = __riscv_vmv_v_x_i32m4(0, __riscv_vsetvlmax_e32m4());
-
         while (k < CountK) {
-            size_t vl = __riscv_vsetvl_e8m1(CountK - k);
-            /* Strided load: load B[k*ldb+n], B[(k+1)*ldb+n], ... */
-            vuint8m1_t vb = __riscv_vlse8_v_u8m1(b + k * ldb, (ptrdiff_t)ldb, vl);
-            if (BitFlipValue) {
-                vb = __riscv_vxor_vx_u8m1(vb, BitFlipValue, vl);
+            const size_t kend = (CountK - k > 256) ? k + 256 : CountK;
+            vuint16m2_t vsum16 = __riscv_vmv_v_x_u16m2(0, vl);
+            for (; k < kend; k++) {
+                vuint8m1_t vb = __riscv_vle8_v_u8m1(b, vl);
+                if (BitFlipValue) {
+                    vb = __riscv_vxor_vx_u8m1(vb, BitFlipValue, vl);
+                }
+                /* Strided store: D[n*AlignedK + k], D[(n+1)*AlignedK + k], ... */
+                __riscv_vsse8_v_u8m1(d + k, (ptrdiff_t)AlignedCountK, vb, vl);
+                vsum16 = __riscv_vwaddu_wv_u16m2(vsum16, vb, vl);
+                b += ldb;
             }
-            /* Contiguous store to packed output */
-            __riscv_vse8_v_u8m1(D + k, vb, vl);
-            /* Accumulate column sum: widen u8→u16→u32 and add */
-            vuint16m2_t vb16 = __riscv_vzext_vf2_u16m2(vb, vl);
-            vuint32m4_t vb32 = __riscv_vzext_vf2_u32m4(vb16, vl);
-            vsum = __riscv_vadd_vv_i32m4(vsum, __riscv_vreinterpret_v_u32m4_i32m4(vb32), vl);
-            k += vl;
+            vsum32 = __riscv_vwaddu_wv_u32m4(vsum32, vsum16, vl);
         }
-
-        /* Horizontal sum */
-        vint32m1_t vzero = __riscv_vmv_v_x_i32m1(0, 1);
-        ColSum = __riscv_vmv_x_s_i32m1_i32(
-            __riscv_vredsum_vs_i32m4_i32m1(vsum, vzero, __riscv_vsetvl_e32m4(CountK)));
 
         /* Zero-pad remaining */
+        const vuint8m1_t vzero = __riscv_vmv_v_x_u8m1(0, vl);
         for (size_t p = CountK; p < AlignedCountK; p++) {
-            D[p] = 0;
+            __riscv_vsse8_v_u8m1(d + p, (ptrdiff_t)AlignedCountK, vzero, vl);
         }
 
-        ColumnSumBuffer[n] = ColSum;
-        D += AlignedCountK;
+        __riscv_vse32_v_i32m4(ColumnSumBuffer + n, __riscv_vreinterpret_v_u32m4_i32m4(vsum32), vl);
+        n += vl;
     }
 }
 
@@ -491,9 +490,9 @@ MlasGemmQuantKernel<MLAS_GEMM_QUANT_KERNEL_RVV>(
 // fields in platform.cpp all alias this same struct.
 const MLAS_GEMM_QUANT_DISPATCH MlasGemmQuantDispatchRvv = {
     MlasGemmQuantOperation<MLAS_GEMM_QUANT_KERNEL_RVV>,
-    nullptr,
-    nullptr,
+    MlasGemmQuantPackedOperation<MLAS_GEMM_QUANT_KERNEL_RVV>,
+    MlasGemmQuantCopyPackB<MLAS_GEMM_QUANT_KERNEL_RVV>,
     MLAS_GEMM_QUANT_KERNEL_RVV::PackedK,
-    0,
+    MLAS_GEMM_QUANT_KERNEL_RVV::PackedStrides.K,
     MLAS_GEMM_QUANT_KERNEL_RVV::Strides.M,
 };
