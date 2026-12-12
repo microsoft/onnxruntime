@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <limits>
+#include <random>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 
 #include "gtest/gtest.h"
@@ -985,6 +988,121 @@ TEST(TensorOpTest, DepthToSpaceTest_CRD_Batched) {
 
   test.AddOutput<float>("output", {2, 1, 4, 6}, result);
   test.Run();
+}
+
+// DepthToSpace straight from the ONNX definition: output (n, c, h * bs + i, w * bs + j)
+// reads input channel (i * bs + j) * C_out + c for DCR and c * bs * bs + i * bs + j for CRD.
+template <typename T>
+std::vector<T> DepthToSpaceReference(const std::vector<T>& x, int64_t n, int64_t c, int64_t h, int64_t w,
+                                     int64_t bs, bool dcr) {
+  const int64_t c_out = c / (bs * bs);
+  const int64_t h_out = h * bs;
+  const int64_t w_out = w * bs;
+  std::vector<T> y(x.size());
+  for (int64_t b = 0; b < n; ++b) {
+    for (int64_t co = 0; co < c_out; ++co) {
+      for (int64_t oh = 0; oh < h_out; ++oh) {
+        for (int64_t ow = 0; ow < w_out; ++ow) {
+          const int64_t i = oh % bs;
+          const int64_t j = ow % bs;
+          const int64_t ci = dcr ? (i * bs + j) * c_out + co : co * bs * bs + i * bs + j;
+          y[((b * c_out + co) * h_out + oh) * w_out + ow] = x[((b * c + ci) * h + oh / bs) * w + ow / bs];
+        }
+      }
+    }
+  }
+  return y;
+}
+
+template <typename T>
+void RunDepthToSpaceAgainstReference(int64_t n, int64_t c_out, int64_t h, int64_t w, int64_t bs,
+                                     const std::string& mode, std::mt19937& rng) {
+  const int64_t c = c_out * bs * bs;
+  std::vector<T> x(static_cast<size_t>(n * c * h * w));
+  if constexpr (std::is_floating_point_v<T>) {
+    std::uniform_real_distribution<double> dist(-1000.0, 1000.0);
+    for (auto& v : x) v = static_cast<T>(dist(rng));
+  } else {
+    std::uniform_int_distribution<int> dist(std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
+    for (auto& v : x) v = static_cast<T>(dist(rng));
+  }
+
+  OpTester test("DepthToSpace", 13);
+  test.AddAttribute("blocksize", bs);
+  test.AddAttribute("mode", mode);
+  test.AddInput<T>("input", {n, c, h, w}, x);
+  test.AddOutput<T>("output", {n, c_out, h * bs, w * bs},
+                    DepthToSpaceReference(x, n, c, h, w, bs, mode == "DCR"));
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
+template <typename T>
+void RunDepthToSpaceShapeSweep() {
+  std::mt19937 rng(1234);
+  for (const std::string mode : {"DCR", "CRD"}) {
+    for (int64_t bs : {1, 2, 3, 4, 8}) {
+      for (int64_t n : {1, 3}) {
+        for (int64_t w : {1, 7, 64, 65}) {
+          SCOPED_TRACE(mode + " bs=" + std::to_string(bs) + " n=" + std::to_string(n) + " w=" + std::to_string(w));
+          RunDepthToSpaceAgainstReference<T>(n, 3, 5, w, bs, mode, rng);
+        }
+      }
+    }
+  }
+}
+
+TEST(TensorOpTest, DepthToSpaceMatchesReference_float) { RunDepthToSpaceShapeSweep<float>(); }
+TEST(TensorOpTest, DepthToSpaceMatchesReference_double) { RunDepthToSpaceShapeSweep<double>(); }
+TEST(TensorOpTest, DepthToSpaceMatchesReference_uint8) { RunDepthToSpaceShapeSweep<uint8_t>(); }
+TEST(TensorOpTest, DepthToSpaceMatchesReference_int8) { RunDepthToSpaceShapeSweep<int8_t>(); }
+
+// Large enough (16 MiB) that the work is split across the intra-op thread pool.
+TEST(TensorOpTest, DepthToSpaceMatchesReference_Large) {
+  std::mt19937 rng(5678);
+  for (const std::string mode : {"DCR", "CRD"}) {
+    SCOPED_TRACE(mode);
+    RunDepthToSpaceAgainstReference<float>(1, 64, 64, 64, 4, mode, rng);
+  }
+}
+
+// The parallel split is sized from the dimensions rather than the element
+// count, so the last case has to cost nothing despite its large extent.
+TEST(TensorOpTest, DepthToSpaceEmptyInput) {
+  struct Case {
+    int64_t n, c, h, w, bs;
+  };
+  const std::vector<Case> cases = {
+      {0, 4, 2, 2, 2},
+      {1, 0, 1, 1, 2},
+      {1, 4, 0, 2, 2},
+      {1, 4, 2, 0, 2},
+      {1, 4, 1000000000, 0, 2},
+  };
+
+  for (const auto& c : cases) {
+    for (const std::string mode : {"DCR", "CRD"}) {
+      SCOPED_TRACE(mode + " n=" + std::to_string(c.n) + " c=" + std::to_string(c.c) +
+                   " h=" + std::to_string(c.h) + " w=" + std::to_string(c.w) +
+                   " bs=" + std::to_string(c.bs));
+      OpTester test("DepthToSpace", 13);
+      test.AddAttribute("blocksize", c.bs);
+      test.AddAttribute("mode", mode);
+      test.AddInput<float>("input", {c.n, c.c, c.h, c.w}, {});
+      test.AddOutput<float>("output", {c.n, c.c / c.bs / c.bs, c.h * c.bs, c.w * c.bs}, {});
+      test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    }
+  }
+}
+
+// The last work item must not form a source pointer past the end of the input.
+// Caught by UBSan rather than by a wrong result, so the shapes are chosen to put
+// the final advance beyond the allocation: DCR reaches element 38 of 32 here.
+TEST(TensorOpTest, DepthToSpaceStaysInsideInput) {
+  std::mt19937 rng(91011);
+  for (const std::string mode : {"DCR", "CRD"}) {
+    SCOPED_TRACE(mode);
+    RunDepthToSpaceAgainstReference<float>(1, 2, 2, 2, 2, mode, rng);
+  }
 }
 
 }  // namespace test
