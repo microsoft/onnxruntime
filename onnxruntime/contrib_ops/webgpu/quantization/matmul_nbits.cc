@@ -157,7 +157,9 @@ Status ApplyWideTileMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* 
   const bool has_weight_idx_indirect = weight_index_indirect != nullptr;
   const bool has_weight_idx = weight_index > 0 || has_weight_idx_indirect;
   const bool has_qlora_up = lora_t != nullptr;
-  const bool acc_f32 = context.EnableMatmulFp32Accumulation();
+  // Keep the long dot-product accumulation in FP32 on Metal.
+  const bool acc_f32 = context.EnableMatmulFp32Accumulation() ||
+                       context.AdapterInfo().backendType == wgpu::BackendType::Metal;
   const uint32_t block_size_per_col = block_size == K * N ? K : block_size;
   const uint32_t n_blocks_per_col = CeilDiv(K, block_size_per_col);
   const uint32_t blob_size = (block_size_per_col / 8) * nbits;
@@ -376,12 +378,11 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
                                           weight_index_indirect, nullptr, lora_t, lora_b, lora_b_scales);
   }
 
-  // On FP32 only GPUs and Qualcomm GPUs, integer math is faster than FP32 therefore always use DP4A independent of
-  // length of M. DP4A Q2 path now supports custom zero points via a 1024-entry LUT (4 zero-point sections × 256 byte
-  // values).
+  // For FP32 outputs, Qualcomm, and AMD, the DP4A selector permits any M when
+  // the shape and device support it. DP4A Q2 supports custom zero points via a
+  // 1024-entry LUT (4 zero-point sections × 256 byte values).
   if (!has_qlora_down &&
-      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, components_a, M,
-                                    has_weight_idx_indirect, y)) {
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, components_a, M, y)) {
     return ApplyDP4AMatrixMatMulNBits(a, b, scales, zero_points, bias, batch_count, M, dispatch_M, N, K, block_size,
                                       zero_blocks_per_col, kMinMForTileOptimization, static_cast<uint32_t>(nbits),
                                       context, y, weight_index, weight_index_indirect, quantized_input, lora_t, lora_b,
