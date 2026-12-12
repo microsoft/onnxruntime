@@ -141,6 +141,33 @@ TEST(ConvTransposeTest, ConvTranspose_1D) {
   TestConvTransposeOp(attrs, {X, W}, {X_shape, W_shape}, expected_vals, Y_shape);
 }
 
+// 'pads' is optional and defaults to all zeros.
+TEST(ConvTransposeTest, ConvTranspose_2D_PadsOmitted) {
+  ConvTransposeOpAttributes attrs{
+      std::vector<int64_t>{2, 2},  // kernel_shape
+      {},                          // output_padding
+      {},                          // output_shape
+      {},                          // pads
+      std::vector<int64_t>{1, 1},  // strides
+      std::vector<int64_t>{1, 1},  // dilations
+      1,                           // group
+      "NOTSET"                     // auto_pad
+  };
+
+  std::vector<int64_t> X_shape = {1, 1, 2, 2};
+  std::vector<float> X = {1.0f, 2.0f,
+                          3.0f, 4.0f};
+  std::vector<int64_t> W_shape = {1, 1, 2, 2};
+  std::vector<float> W = {1.0f, 2.0f,
+                          3.0f, 4.0f};
+  std::vector<int64_t> Y_shape = {1, 1, 3, 3};
+  std::vector<float> expected_vals = {1.0f, 4.0f, 4.0f,
+                                      6.0f, 20.0f, 16.0f,
+                                      9.0f, 24.0f, 16.0f};
+
+  TestConvTransposeOp(attrs, {X, W}, {X_shape, W_shape}, expected_vals, Y_shape);
+}
+
 TEST(ConvTransposeTest, ConvTranspose_2x2_Stride2_GroupBiasBatch) {
   const ConvTransposeOpAttributes attrs{
       {2, 2}, {}, {}, {0, 0, 0, 0}, {2, 2}, {1, 1}, 2, "NOTSET"};
