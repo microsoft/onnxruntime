@@ -19,10 +19,10 @@ from build_info import (
     BUILD_INFO_FILENAME,
     CMAKE_BUILD_TYPES,
     DEFAULT_ORT_SOURCE_DIR,
+    SUPPORTED_PLATFORMS,
     VERSION_TYPES,
     PackagingError,
     create_build_info,
-    parse_platforms,
     write_build_info,
 )
 from tasks._common import prepare_output_dir
@@ -53,50 +53,124 @@ def _add_nuget_config_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_output_dir_arg(parser: argparse.ArgumentParser, help_text: str) -> None:
+    parser.add_argument("--output-dir", required=True, type=_path, help=f"{help_text} Must be empty or not exist.")
+
+
 def _add_platforms_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--platforms",
         required=True,
-        help="Comma-separated IDs of the platforms to include, e.g. win-x64,linux-x64.",
+        nargs="+",
+        choices=SUPPORTED_PLATFORMS,
+        metavar="PLATFORM",
+        help=f"IDs of the platforms to include: {', '.join(SUPPORTED_PLATFORMS)}.",
+    )
+
+
+def _add_task(subparsers, name: str, summary: str, description: str) -> argparse.ArgumentParser:
+    return subparsers.add_parser(
+        name, help=summary, description=description, formatter_class=argparse.RawDescriptionHelpFormatter
     )
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            f"Platform IDs: {', '.join(SUPPORTED_PLATFORMS)}.\n"
+            "Tasks that build or package for one platform use the host platform, so run them on a native host (or, for\n"
+            "Linux, in the build container) with a native Python.\n"
+            "\n"
+            "Run 'run_task.py <task> --help' for a description of a task."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     subparsers = parser.add_subparsers(dest="task", required=True, metavar="TASK")
 
-    p = subparsers.add_parser("create-build-info", help="Compute the package versions once for a packaging run.")
+    p = _add_task(
+        subparsers,
+        "create-build-info",
+        summary="Compute the package versions once for a packaging run.",
+        description=(
+            f"Computes the package versions once for a packaging run and writes them to {BUILD_INFO_FILENAME}, so that\n"
+            "all packages from the run share them. Also records the source commit and a unique build ID, which the\n"
+            "tasks that combine platforms use to check that their inputs come from the same run.\n"
+            "\n"
+            "The version number comes from plugin-ep-webgpu/VERSION_NUMBER. A dev version is\n"
+            "<VERSION_NUMBER>-dev.<UTC commit timestamp>+<commit SHA>. A release version is VERSION_NUMBER and\n"
+            "requires the Release config. Run this task in a git checkout."
+        ),
+    )
     p.add_argument("--version-type", required=True, choices=VERSION_TYPES, help="Type of package version.")
     p.add_argument("--config", default="Release", choices=CMAKE_BUILD_TYPES, help="Build config. (default: Release)")
-    p.add_argument("--output-dir", required=True, type=_path, help=f"Directory to write {BUILD_INFO_FILENAME} to.")
+    _add_output_dir_arg(p, f"Directory to write {BUILD_INFO_FILENAME} to.")
 
-    p = subparsers.add_parser(
+    p = _add_task(
+        subparsers,
         "build-binaries",
-        help="Build the plugin EP for the host platform and collect the native binaries.",
+        summary="Build the plugin EP for the host platform and collect the native binaries.",
         description=(
-            "Arguments after -- are passed to build.py, e.g. CI environment options. Options set by this task take "
-            "precedence over them."
+            "Builds the plugin EP for the host platform with tools/ci_build/build.py and collects the files that ship\n"
+            "in the output directory:\n"
+            f"  {BUILD_INFO_FILENAME:<19}the build info, plus the platform\n"
+            "  bin/               the native binaries: onnxruntime_providers_webgpu.dll and .pdb, dxcompiler.dll and\n"
+            "                     D3D12/ (the Agility SDK runtime) on Windows, libonnxruntime_providers_webgpu.so on\n"
+            "                     Linux, libonnxruntime_providers_webgpu.dylib on macOS\n"
+            "  version/<version>  an empty file named after the package version\n"
+            "\n"
+            "Arguments after -- are passed to build.py, e.g. options that depend on the CI environment. The task's own\n"
+            "options, such as the config and the plugin EP version, take precedence over them.\n"
+            "\n"
+            "On Windows, the task first gets the pinned Dawn Agility SDK package through the NuGet sources, so\n"
+            "nuget.exe must be on PATH. The task checks that each binary matches the host architecture."
         ),
     )
     p.add_argument(
         "--build-info", required=True, type=_path, help=f"{BUILD_INFO_FILENAME} written by create-build-info."
     )
     p.add_argument("--build-dir", required=True, type=_path, help="build.py build directory.")
-    p.add_argument("--output-dir", required=True, type=_path, help="Directory to collect the binaries in.")
+    _add_output_dir_arg(p, "Directory to collect the binaries in.")
     _add_ort_source_dir_arg(p)
     _add_nuget_config_arg(p)
     p.add_argument("build_py_args", nargs="*", metavar="-- BUILD_PY_ARGS", help="Extra build.py arguments.")
 
-    p = subparsers.add_parser("package-wheel", help="Package the host platform binaries into a Python wheel.")
+    p = _add_task(
+        subparsers,
+        "package-wheel",
+        summary="Package the host platform binaries into a Python wheel.",
+        description=(
+            "Packages the binaries from build-binaries into an onnxruntime-ep-webgpu wheel. The binaries must be for\n"
+            "the host platform, which determines the wheel's platform tag."
+        ),
+    )
     p.add_argument("--input-dir", required=True, type=_path, help="build-binaries output directory.")
-    p.add_argument("--output-dir", required=True, type=_path, help="Directory to write the wheel to.")
+    _add_output_dir_arg(p, "Directory to write the wheel to.")
 
-    p = subparsers.add_parser("test-wheel", help="Install a Python wheel in a new environment and test it.")
+    p = _add_task(
+        subparsers,
+        "test-wheel",
+        summary="Install a Python wheel in a new environment and test it.",
+        description=(
+            "Installs the wheel in a new virtual environment with the minimum supported ONNX Runtime version\n"
+            "(plugin-ep-webgpu/MIN_ONNXRUNTIME_VERSION) and runs plugin-ep-webgpu/python/test/test_webgpu_plugin_ep.py\n"
+            "on the host platform.\n"
+            "\n"
+            "The test script reads environment variables that describe the test machine, such as\n"
+            "ORT_WEBGPU_TEST_REQUIRE_EP_DEVICE and ORT_WEBGPU_TEST_REQUIRE_AGILITY_SDK; see the script for details."
+        ),
+    )
     p.add_argument("--input-dir", required=True, type=_path, help="Directory containing the wheel.")
 
-    p = subparsers.add_parser(
+    p = _add_task(
+        subparsers,
         "build-nuget-assembly",
-        help="Stage the binaries for the NuGet package and build its managed assembly.",
+        summary="Stage the binaries for the NuGet package and build its managed assembly.",
+        description=(
+            "Stages the binaries of the given platforms in the NuGet package layout and builds the package's managed\n"
+            "assembly in the output directory. package-nuget then packs it, so the assembly can be signed in between.\n"
+            "The platforms' binaries must come from the same create-build-info output."
+        ),
     )
     p.add_argument(
         "--input-dir",
@@ -104,30 +178,58 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=_path,
         help="Directory containing build-binaries output directories, one per platform.",
     )
-    p.add_argument("--output-dir", required=True, type=_path, help="Directory to stage the NuGet package in.")
+    _add_output_dir_arg(p, "Directory to stage the NuGet package in.")
     _add_platforms_arg(p)
     _add_ort_source_dir_arg(p)
     _add_nuget_config_arg(p)
 
-    p = subparsers.add_parser("package-nuget", help="Pack a build-nuget-assembly staging directory into a .nupkg.")
+    p = _add_task(
+        subparsers,
+        "package-nuget",
+        summary="Pack a build-nuget-assembly staging directory into a .nupkg.",
+        description="Packs a build-nuget-assembly output directory into the Microsoft.ML.OnnxRuntime.EP.WebGpu .nupkg "
+        "and .snupkg.",
+    )
     p.add_argument("--input-dir", required=True, type=_path, help="build-nuget-assembly output directory.")
-    p.add_argument("--output-dir", required=True, type=_path, help="Directory to write the .nupkg to.")
+    _add_output_dir_arg(p, "Directory to write the .nupkg to.")
     _add_ort_source_dir_arg(p)
     _add_nuget_config_arg(p)
 
-    p = subparsers.add_parser("test-nuget", help="Build and run a test application against a .nupkg.")
+    p = _add_task(
+        subparsers,
+        "test-nuget",
+        summary="Build and run a test application against a .nupkg.",
+        description=(
+            "Builds and runs the .NET test application in plugin-ep-webgpu/csharp/test/WebGpuEpNuGetTest against the\n"
+            ".nupkg and the minimum supported ONNX Runtime version (plugin-ep-webgpu/MIN_ONNXRUNTIME_VERSION).\n"
+            "The package contains every platform's binaries; this tests the host platform's binaries.\n"
+            "Requires the .NET SDK.\n"
+            "\n"
+            "The plugin EP package is restored only from the given .nupkg. Other packages are restored with the\n"
+            "settings of the NuGet configuration."
+        ),
+    )
     p.add_argument("--input-dir", required=True, type=_path, help="Directory containing the .nupkg.")
     _add_ort_source_dir_arg(p)
     _add_nuget_config_arg(p)
 
-    p = subparsers.add_parser("package-foundry-local-zips", help="Package each platform's binaries for Foundry Local.")
+    p = _add_task(
+        subparsers,
+        "package-foundry-local-zips",
+        summary="Package each platform's binaries for Foundry Local.",
+        description=(
+            "Creates webgpu_ep_<version>_<platform>.zip for each given platform, containing its native libraries and\n"
+            "a version.json, and an empty version/<version> marker file. <version> is the package version with '-'\n"
+            "and '+' replaced by '.'. The platforms' binaries must come from the same create-build-info output."
+        ),
+    )
     p.add_argument(
         "--input-dir",
         required=True,
         type=_path,
         help="Directory containing build-binaries output directories, one per platform.",
     )
-    p.add_argument("--output-dir", required=True, type=_path, help="Directory to write the zips to.")
+    _add_output_dir_arg(p, "Directory to write the zips to.")
     _add_platforms_arg(p)
 
     return parser.parse_args(argv)
@@ -159,7 +261,7 @@ def _run_task(args: argparse.Namespace) -> None:
         build_nuget_assembly(
             args.input_dir,
             args.output_dir,
-            parse_platforms(args.platforms),
+            args.platforms,
             args.ort_source_dir,
             args.nuget_config,
         )
@@ -168,7 +270,7 @@ def _run_task(args: argparse.Namespace) -> None:
     elif args.task == "test-nuget":
         test_nuget(args.input_dir, args.ort_source_dir, args.nuget_config)
     elif args.task == "package-foundry-local-zips":
-        package_foundry_local_zips(args.input_dir, args.output_dir, parse_platforms(args.platforms))
+        package_foundry_local_zips(args.input_dir, args.output_dir, args.platforms)
     else:
         raise AssertionError(f"Unhandled task: {args.task}")
 

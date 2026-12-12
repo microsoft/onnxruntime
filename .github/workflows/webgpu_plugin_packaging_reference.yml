@@ -28,7 +28,7 @@ permissions:
 
 env:
   RUN_TASK: plugin-ep-webgpu/tools/packaging/run_task.py
-  PLATFORMS: win-x64,win-arm64,linux-x64,macos-arm64
+  PLATFORMS: win-x64 win-arm64 linux-x64 macos-arm64
 
 jobs:
   build_info:
@@ -252,7 +252,7 @@ jobs:
           python $env:RUN_TASK build-nuget-assembly
           --input-dir "${{ runner.temp }}/artifacts"
           --output-dir "${{ runner.temp }}/nuget_staging"
-          --platforms $env:PLATFORMS
+          --platforms ${{ env.PLATFORMS }}
 
       # A release pipeline signs Microsoft.ML.OnnxRuntime.EP.WebGpu.dll in the staging directory here.
 
@@ -286,7 +286,7 @@ jobs:
           python "$RUN_TASK" package-foundry-local-zips
           --input-dir "$RUNNER_TEMP/artifacts"
           --output-dir "$RUNNER_TEMP/foundry_local_zips"
-          --platforms "$PLATFORMS"
+          --platforms ${{ env.PLATFORMS }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

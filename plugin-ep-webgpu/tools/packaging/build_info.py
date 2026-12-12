@@ -66,19 +66,6 @@ def platform_system(platform_id: str) -> str:
     return _OS_TO_SYSTEM[platform_id.split("-", 1)[0]]
 
 
-def parse_platforms(value: str) -> list[str]:
-    """Parse a comma-separated platform list."""
-    platforms = [token.strip() for token in value.split(",") if token.strip()]
-    if not platforms:
-        raise PackagingError("The platform list is empty.")
-    invalid = [p for p in platforms if p not in SUPPORTED_PLATFORMS]
-    if invalid:
-        raise PackagingError(
-            f"Unknown platform(s): {', '.join(invalid)}. Supported platforms: {', '.join(SUPPORTED_PLATFORMS)}."
-        )
-    return list(dict.fromkeys(platforms))
-
-
 def read_version_file(path: Path) -> str:
     if not path.is_file():
         raise PackagingError(f"Version file not found: {path}")
@@ -226,8 +213,10 @@ def find_platform_artifacts(input_dir: Path) -> dict[str, tuple[Path, BuildInfo]
 def select_platform_artifacts(input_dir: Path, platforms: list[str]) -> tuple[BuildInfo, dict[str, Path]]:
     """Select the platform artifacts to package and check that they come from the same packaging run.
 
-    Returns the shared run-level build info and platform ID -> artifact directory, in `platforms` order.
+    Returns the shared run-level build info and platform ID -> artifact directory, in `platforms` order without
+    duplicates.
     """
+    platforms = list(dict.fromkeys(platforms))
     found = find_platform_artifacts(input_dir)
     missing = [p for p in platforms if p not in found]
     if missing:

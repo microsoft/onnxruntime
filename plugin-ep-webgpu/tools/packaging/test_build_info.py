@@ -95,12 +95,6 @@ class PlatformTest(unittest.TestCase):
         ):
             build_info.get_host_platform()
 
-    def test_parse_platforms(self):
-        self.assertEqual(build_info.parse_platforms(" win-x64, linux-x64,win-x64 "), ["win-x64", "linux-x64"])
-        for value in ("", "win-x86"):
-            with self.subTest(value=value), self.assertRaises(build_info.PackagingError):
-                build_info.parse_platforms(value)
-
 
 class BuildInfoFileTest(unittest.TestCase):
     def setUp(self):
@@ -134,13 +128,13 @@ class BuildInfoFileTest(unittest.TestCase):
                 with self.assertRaisesRegex(build_info.PackagingError, message):
                     build_info.read_build_info(path)
 
-    def test_selects_requested_platforms_in_order(self):
+    def test_selects_requested_platforms_in_order_without_duplicates(self):
         self.write_artifact("a", DEV_INFO.with_platform("linux-x64"))
         self.write_artifact("b", DEV_INFO.with_platform("win-x64"))
         self.write_artifact("run", DEV_INFO)
-        info, artifacts = build_info.select_platform_artifacts(self.root, ["win-x64", "linux-x64"])
+        info, artifacts = build_info.select_platform_artifacts(self.root, ["win-x64", "linux-x64", "win-x64"])
         self.assertEqual(info, DEV_INFO)
-        self.assertEqual(artifacts, {"win-x64": self.root / "b", "linux-x64": self.root / "a"})
+        self.assertEqual(list(artifacts.items()), [("win-x64", self.root / "b"), ("linux-x64", self.root / "a")])
 
     def test_rejects_missing_platform(self):
         self.write_artifact("a", DEV_INFO.with_platform("linux-x64"))
