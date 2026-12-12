@@ -2060,6 +2060,48 @@ TEST(SparseTensorConversionTests, SparseTensorProtoToDense_RejectsValuesForZeroE
       "data field count (1) does not match expected count from shape (0)");
 }
 
+TEST(SparseTensorConversionTests, SparseTensorProtoToDense_RejectsSubByteValues) {
+  const std::array sub_byte_types{
+      TensorProto_DataType_UINT4, TensorProto_DataType_INT4, TensorProto_DataType_FLOAT4E2M1,
+      TensorProto_DataType_UINT2, TensorProto_DataType_INT2,
+      TensorProto_DataType_FLOAT6E2M3, TensorProto_DataType_FLOAT6E3M2};
+
+  for (const auto type : sub_byte_types) {
+    SCOPED_TRACE(TensorProto_DataType_Name(type));
+    for (const int64_t dense_size : {int64_t{0}, int64_t{4}}) {
+      SCOPED_TRACE(dense_size);
+      for (const int64_t nnz : {int64_t{0}, int64_t{1}}) {
+        if (nnz > dense_size) {
+          continue;
+        }
+        SCOPED_TRACE(nnz);
+        SparseTensorProto sparse;
+        sparse.add_dims(dense_size);
+
+        auto* values = sparse.mutable_values();
+        values->set_name("sub_byte_values");
+        values->set_data_type(type);
+        values->add_dims(nnz);
+        if (nnz != 0) {
+          values->set_raw_data("\x01", 1);
+        }
+
+        auto* indices = sparse.mutable_indices();
+        indices->set_data_type(TensorProto_DataType_INT64);
+        indices->add_dims(nnz);
+        if (nnz != 0) {
+          indices->add_int64_data(3);
+        }
+
+        TensorProto dense;
+        const auto status = utils::SparseTensorProtoToDenseTensorProto(sparse, {}, dense);
+        EXPECT_EQ(status.Code(), common::INVALID_GRAPH);
+        EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("values of sub-byte type"));
+      }
+    }
+  }
+}
+
 #if !defined(DISABLE_FLOAT8_TYPES)
 TEST(SparseTensorConversionTests, SparseTensorProtoToDense_RejectsFloat8E8M0) {
   SparseTensorProto sparse;
