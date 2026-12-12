@@ -172,7 +172,7 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     // FP32 may select DP4A even for M=1. The joint floating-point down
     // shader must not replace that base projection's activation quantization.
     const bool base_dp4a = CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, 32, narrow<uint32_t>(n),
-                                                         narrow<uint32_t>(k), 4, m, false, y);
+                                                         narrow<uint32_t>(k), /*nbits=*/4, 4, m, false, y);
     std::optional<SubgroupMatrixConfig> base_subgroup_matrix_config;
     const auto subgroup_m = narrow<uint32_t>(helper.M());
     const bool base_subgroup_matrix =

@@ -316,8 +316,8 @@ Status MatMulNBitsMlp::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                         subgroup_matrix_config,
                                         M);
   const bool would_use_dp4a_unfused =
-      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, N, K, components_a,
-                                    M, /*has_weight_idx_indirect=*/false, y);
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, N, K, static_cast<uint32_t>(bits_),
+                                    components_a, M, /*has_weight_idx_indirect=*/false, y);
   const bool would_use_wide_tile_unfused =
       CanApplyWideTileMatMulNBits(M,
                                   K,

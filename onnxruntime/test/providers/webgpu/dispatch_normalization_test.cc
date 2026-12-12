@@ -520,6 +520,66 @@ TEST_F(WebGpuDispatchExecutionTest, QLoRASubgroupDownPreservesPaddingAfterNormal
 TEST_F(WebGpuDispatchExecutionTest, QLoRADP4ADownPreservesPaddingAfterNormalization) {
   CheckQLoRADownPadding(Ep(), true, false);
 }
+
+TEST_F(WebGpuDispatchExecutionTest, DP4APerRowQuantizePreservesPaddingAfterNormalization) {
+  // K / 4 exceeds the 256 lanes, so some lanes read two vec4 values.
+  constexpr uint32_t rows = 7, K = 1280;
+  constexpr uint32_t kQuantizedCanary = 0xA5A5A5A5u;
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  // Row r is q * 2^-r with |q| <= 63, except one value of magnitude 127 * 2^-r whose block, lane and
+  // vec4 component vary by row, so a maximum over part of the row gives a wrong scale.
+  std::vector<float> row_data(rows * K);
+  std::vector<uint32_t> expected_quantized(rows * K / 4);
+  for (uint32_t row = 0; row < rows; ++row) {
+    const uint32_t max_k = K - 1 - row * 129;
+    for (uint32_t k = 0; k < K; ++k) {
+      const int32_t q = k == max_k ? (row % 2 == 0 ? 127 : -127) : static_cast<int32_t>((row + k) * 37 % 127) - 63;
+      row_data[row * K + k] = std::ldexp(static_cast<float>(q), -static_cast<int>(row));
+      expected_quantized[(row * K + k) / 4] |= uint32_t{static_cast<uint8_t>(q)} << (8 * (k % 4));
+    }
+  }
+  // Each workgroup quantizes one row; normalization rounds the dispatch up past the last row.
+  for (uint32_t limit : {3u, 5u}) {
+    SCOPED_TRACE(limit);
+    std::array<uint32_t, 3> physical{rows, 1, 1};
+    ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical[0], physical[1], physical[2], limit));
+    const uint32_t physical_count = physical[0] * physical[1] * physical[2];
+    ASSERT_GT(physical_count, rows);
+    // Oversize the backing buffers so an unguarded shader writes the canary
+    // instead of accessing unallocated GPU memory, even with robustness enabled.
+    std::vector<float> a_data(row_data);
+    a_data.resize(physical_count * K, 0.5f);
+    std::vector<uint32_t> quantized_data(physical_count * K / 4, kQuantizedCanary);
+    std::vector<float> scales_data(physical_count, kOutputPaddingCanary);
+    auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+    auto quantized_buffer = CreateStorageBuffer(Ep(), quantized_data);
+    auto scales_buffer = CreateStorageBuffer(Ep(), scales_data);
+    Tensor a(DataTypeImpl::GetType<float>(), {rows, K}, a_buffer.Get(), memory_info);
+    Tensor quantized(DataTypeImpl::GetType<uint32_t>(), {rows, K / 4}, quantized_buffer.Get(), memory_info);
+    Tensor scales(DataTypeImpl::GetType<float>(), {rows}, scales_buffer.Get(), memory_info);
+    contrib::webgpu::DP4AMatMulQuantizeProgram program{/*per_row=*/true};
+    program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank, 4}})
+        .AddOutputs({{&quantized, ProgramTensorMetadataDependency::Rank, quantized.Shape(), 1},
+                     {&scales, ProgramTensorMetadataDependency::Rank, 1}})
+        .AddUniformVariables({{rows * K / 4}, {K / 4}})
+        .SetWorkgroupSize(256)
+        .SetDispatchGroupSize(physical[0], physical[1], physical[2]);
+    ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, scales_buffer.Get(), scales_data));
+    Ep().BufferManager().Download(Ep().Recording(), quantized_buffer.Get(), quantized_data.data(),
+                                  quantized_data.size() * sizeof(uint32_t));
+    for (uint32_t row = 0; row < physical_count; ++row) {
+      if (row < rows) {
+        EXPECT_FLOAT_EQ(scales_data[row], std::ldexp(1.0f, -static_cast<int>(row))) << "row " << row;
+      } else {
+        EXPECT_EQ(scales_data[row], kOutputPaddingCanary) << "Normalization-added workgroup wrote scale " << row;
+      }
+    }
+    EXPECT_TRUE(std::equal(expected_quantized.begin(), expected_quantized.end(), quantized_data.begin()));
+    EXPECT_TRUE(std::all_of(quantized_data.begin() + rows * K / 4, quantized_data.end(),
+                            [](uint32_t value) { return value == kQuantizedCanary; }))
+        << "Normalization-added workgroups modified the quantized padding.";
+  }
+}
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 class LogicalDispatchProbeProgram final : public Program<LogicalDispatchProbeProgram> {

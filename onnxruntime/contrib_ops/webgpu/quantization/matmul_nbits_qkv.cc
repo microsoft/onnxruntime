@@ -205,8 +205,8 @@ Status MatMulNBitsQkv::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                         M);
   const bool would_use_dp4a_unfused =
       !would_use_subgroup_unfused &&
-      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, Nq, K, GetMaxComponents(K),
-                                    M, /*has_weight_idx_indirect=*/false, q_output);
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, Nq, K, static_cast<uint32_t>(bits_),
+                                    GetMaxComponents(K), M, /*has_weight_idx_indirect=*/false, q_output);
   const bool would_use_wide_tile_unfused =
       !would_use_subgroup_unfused &&
       !would_use_dp4a_unfused &&
