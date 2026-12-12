@@ -280,7 +280,7 @@ Status PrepareQKV(
         data.past_seq_lens, data.cache_past_seq_lens,
         reinterpret_cast<const T*>(data.cos_cache), reinterpret_cast<const T*>(data.sin_cache),
         parameters.rotary_dim, data.position_ids, parameters.rotary_interleaved,
-        is_cache_bnsh, parameters.k_quant_type,
+        is_cache_bnsh, parameters.k_quant_type, parameters.v_quant_type,
         data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
         stream, max_threads_per_block, valid_cache_seq_lens, 0, data.query_seqlens)));
   }
@@ -1081,6 +1081,7 @@ Status ExtremeDecoding(
       parameters.rotary_interleaved,
       !past_bsnh,  // is_cache_bnsh
       parameters.k_quant_type,
+      parameters.v_quant_type,
       data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
       stream,
       device_prop.maxThreadsPerBlock,
@@ -1328,6 +1329,7 @@ Status DequantizeFlashAttentionFallback(
       parameters.rotary_dim, data.position_ids, parameters.rotary_interleaved,
       (parameters.past_kv_format == AttentionQkvFormat::Q_K_V_BNSH),
       parameters.k_quant_type,
+      parameters.v_quant_type,
       data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
       stream, device_prop.maxThreadsPerBlock, valid_cache_seq_lens, 0, data.query_seqlens)));
 
@@ -1365,7 +1367,7 @@ Status DequantizeFlashAttentionFallback(
         RopeMaxPosition(parameters), parameters.seqlen_present_kv_cache,
         data.past_seq_lens, data.cache_past_seq_lens,
         data.cos_cache, data.sin_cache, parameters.rotary_dim, data.position_ids, parameters.rotary_interleaved,
-        !is_bsnh, KVQuantizationType::NONE,
+        !is_bsnh, KVQuantizationType::NONE, KVQuantizationType::NONE,
         data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
         stream, device_prop.maxThreadsPerBlock, valid_cache_seq_lens,
         /*min_first_prompt_length=*/parameters.total_sequence_length == 1 ? 1 : 2, data.query_seqlens)));
@@ -1436,6 +1438,7 @@ Status FlashAttentionAndQuantizeKV(
       reinterpret_cast<const T*>(data.cos_cache), reinterpret_cast<const T*>(data.sin_cache),
       parameters.rotary_dim, data.position_ids, parameters.rotary_interleaved,
       false,  // BSNH for scratch
+      KVQuantizationType::NONE,
       KVQuantizationType::NONE,
       data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
       stream, max_threads_per_block, data.total_seq_lens)));
