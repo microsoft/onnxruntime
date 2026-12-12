@@ -3,7 +3,9 @@
 
 #include "core/framework/kernel_type_str_resolver.h"
 
+#if !defined(ORT_MINIMAL_BUILD)
 #include <algorithm>
+#endif
 #include <array>
 #include <mutex>  // for std::lock_guard
 #include <string_view>
@@ -200,6 +202,7 @@ Status KernelTypeStrResolver::SaveToOrtFormat(
 }
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
+#if !defined(ORT_MINIMAL_BUILD)
 // Kernel type strings that were renamed after ORT format models recorded them. Each legacy string is split into
 // a "first" string (for the listed args) and a "second" string (for its remaining args), matching the current
 // schema, so kernel lookup keeps working for ORT format models saved by an earlier runtime.
@@ -243,6 +246,7 @@ static void UpgradeRenamedKernelTypeStrs(OpKernelTypeStrMap& op_kernel_type_str_
     type_str_map.emplace(std::string{rename.second_str}, std::move(second_args));
   }
 }
+#endif  // !defined(ORT_MINIMAL_BUILD)
 
 // returns an error message string which is empty if successful
 static std::string LoadFromOrtFormatImpl(const fbs::KernelTypeStrResolver& fbs_kernel_type_str_resolver,
@@ -316,7 +320,9 @@ static std::string LoadFromOrtFormatImpl(const fbs::KernelTypeStrResolver& fbs_k
     }
   }
 
+#if !defined(ORT_MINIMAL_BUILD)
   UpgradeRenamedKernelTypeStrs(op_kernel_type_str_map);
+#endif
   op_kernel_type_str_map_out = std::move(op_kernel_type_str_map);
   return "";
 }

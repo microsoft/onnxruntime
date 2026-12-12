@@ -72,6 +72,7 @@ enum class KVQuantizationType : int {
   PER_GROUP = 4,
 };
 
+#if !defined(ORT_MINIMAL_BUILD)
 inline const char* KVQuantizationTypeToString(KVQuantizationType t) {
   switch (t) {
     case KVQuantizationType::NONE:
@@ -88,6 +89,7 @@ inline const char* KVQuantizationTypeToString(KVQuantizationType t) {
       return "NONE";
   }
 }
+#endif
 
 inline KVQuantizationType StringToKVQuantizationType(std::string s) {
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::toupper(c); });
@@ -100,6 +102,7 @@ inline KVQuantizationType StringToKVQuantizationType(std::string s) {
   if (s == "PER_CHANNEL") {
     return KVQuantizationType::PER_CHANNEL;
   }
+#if !defined(ORT_MINIMAL_BUILD)
   if (s == "PER_TOKEN_HEAD") {
     return KVQuantizationType::PER_TOKEN_HEAD;
   }
@@ -108,6 +111,10 @@ inline KVQuantizationType StringToKVQuantizationType(std::string s) {
   }
   ORT_THROW("Invalid KV quantization type: '", s,
             "'. Valid values are: NONE, PER_TENSOR, PER_CHANNEL, PER_TOKEN_HEAD, PER_GROUP.");
+#else
+  ORT_THROW("Invalid KV quantization type: '", s,
+            "'. Valid values are: NONE, PER_TENSOR, PER_CHANNEL.");
+#endif
 }
 
 // NONE / PER_TENSOR / PER_CHANNEL use a static scale tensor. PER_TOKEN_HEAD and PER_GROUP need a dynamic side

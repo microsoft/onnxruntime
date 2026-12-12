@@ -760,6 +760,167 @@ TEST(KvCacheLayoutTransformerTest, RewritingQuantizedToNativeClearsStaleScales) 
   EXPECT_EQ(pa->OutputDefs()[4]->Name(), "present.0.value_side");
 }
 
+TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAndRejectsUncalibrated) {
+  auto build_int8_per_channel_model = []() {
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+    Graph& g = model->MainGraph();
+    Node* pa = nullptr;
+    for (auto& n : g.Nodes()) {
+      if (n.OpType() == "PagedAttention") {
+        pa = &n;
+        break;
+      }
+    }
+    ORT_ENFORCE(pa != nullptr);
+
+    auto retype_int8 = [&](NodeArg& arg) {
+      ONNX_NAMESPACE::TypeProto tp = *arg.TypeAsProto();
+      tp.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT8);
+      ORT_ENFORCE(arg.UpdateTypeAndShape(tp, false, true, logging::LoggingManager::DefaultLogger()).IsOK());
+    };
+    retype_int8(*pa->MutableInputDefs()[3]);
+    retype_int8(*pa->MutableInputDefs()[4]);
+    retype_int8(*pa->MutableOutputDefs()[1]);
+    retype_int8(*pa->MutableOutputDefs()[2]);
+
+    auto add_scale_init = [&](const std::string& name, float val) -> NodeArg& {
+      ONNX_NAMESPACE::TensorProto init;
+      init.set_name(name);
+      init.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+      init.add_dims(2);
+      init.add_dims(1);
+      init.add_dims(128);
+      std::vector<float> vals(256, val);
+      init.mutable_raw_data()->assign(reinterpret_cast<const char*>(vals.data()), vals.size() * sizeof(float));
+      g.AddInitializedTensor(init);
+      ONNX_NAMESPACE::TypeProto tp;
+      auto* tt = tp.mutable_tensor_type();
+      tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+      tt->mutable_shape()->add_dim()->set_dim_value(2);
+      tt->mutable_shape()->add_dim()->set_dim_value(1);
+      tt->mutable_shape()->add_dim()->set_dim_value(128);
+      return g.GetOrCreateNodeArg(name, &tp);
+    };
+
+    NodeArg& empty_arg = g.GetOrCreateNodeArg("", nullptr);
+    while (pa->MutableInputDefs().size() < 16) {
+      pa->MutableInputDefs().push_back(&empty_arg);
+      pa->MutableInputArgsCount().push_back(1);
+    }
+    pa->MutableInputDefs()[14] = &add_scale_init("calib_k_scale_0", 0.25f);
+    pa->MutableInputDefs()[15] = &add_scale_init("calib_v_scale_0", 0.5f);
+    pa->AddAttribute("k_quant_type", std::string("PER_CHANNEL"));
+    pa->AddAttribute("v_quant_type", std::string("PER_CHANNEL"));
+    ORT_ENFORCE(g.Resolve().IsOK());
+    return model;
+  };
+
+  // 1. Calibrated INT8 per-channel graph -> FP16 clears scale inputs and drops unused scale initializers.
+  {
+    auto model = build_int8_per_channel_model();
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCachePreset, "fp16"}}, modified));
+    ASSERT_TRUE(modified);
+    const Node* pa = FindOp(g, "PagedAttention");
+    ASSERT_NE(pa, nullptr);
+    EXPECT_EQ(pa->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+    EXPECT_EQ(pa->InputDefs()[4]->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+    EXPECT_FALSE(pa->InputDefs()[14]->Exists());
+    EXPECT_FALSE(pa->InputDefs()[15]->Exists());
+    EXPECT_FALSE(g.IsInitializedTensor("calib_k_scale_0"));
+    EXPECT_FALSE(g.IsInitializedTensor("calib_v_scale_0"));
+  }
+
+  // 2. Calibrated INT8 per-channel graph -> k8v4 attaches dynamic side planes and drops unused static scales.
+  {
+    auto model = build_int8_per_channel_model();
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCachePreset, "k8v4"}}, modified));
+    ASSERT_TRUE(modified);
+    const Node* pa = FindOp(g, "PagedAttention");
+    ASSERT_NE(pa, nullptr);
+    EXPECT_EQ(pa->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN);
+    EXPECT_EQ(pa->InputDefs()[4]->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    EXPECT_EQ(pa->InputDefs()[14]->Name(), "past_key_values.0.key_side");
+    EXPECT_EQ(pa->InputDefs()[15]->Name(), "past_key_values.0.value_side");
+    EXPECT_FALSE(g.IsInitializedTensor("calib_k_scale_0"));
+    EXPECT_FALSE(g.IsInitializedTensor("calib_v_scale_0"));
+  }
+
+  // 3. Explicit int8 per-channel on calibrated INT8 graph preserves in-graph calibrated scale initializers.
+  {
+    auto model = build_int8_per_channel_model();
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "int8"},
+                                       {kOrtSessionOptionsKvCacheFormatV, "int8"},
+                                       {kOrtSessionOptionsKvCacheGranularityK, "per_channel"},
+                                       {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+                                   modified));
+    ASSERT_TRUE(modified);
+    const Node* pa = FindOp(g, "PagedAttention");
+    ASSERT_NE(pa, nullptr);
+    EXPECT_EQ(pa->InputDefs()[14]->Name(), "calib_k_scale_0");
+    EXPECT_EQ(pa->InputDefs()[15]->Name(), "calib_v_scale_0");
+    EXPECT_TRUE(g.IsInitializedTensor("calib_k_scale_0"));
+    EXPECT_TRUE(g.IsInitializedTensor("calib_v_scale_0"));
+  }
+
+  // 4. Calibrated INT8 graph cannot be rewritten to FP8 per-channel (scales are for INT8, not FP8).
+  {
+    auto model = build_int8_per_channel_model();
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "fp8_e4m3"},
+                                        {kOrtSessionOptionsKvCacheFormatV, "fp8_e4m3"},
+                                        {kOrtSessionOptionsKvCacheGranularityK, "per_channel"},
+                                        {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+                                    modified);
+    EXPECT_EQ(st.Code(), common::INVALID_ARGUMENT) << st.ErrorMessage();
+    EXPECT_FALSE(modified);
+  }
+
+  // 5. Uncalibrated FP16/BF16 graph rejects static INT8 per-channel atomically (even when K is valid).
+  {
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "fp16"},
+                                        {kOrtSessionOptionsKvCacheFormatV, "int8"},
+                                        {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+                                    modified);
+    EXPECT_EQ(st.Code(), common::INVALID_ARGUMENT) << st.ErrorMessage();
+    EXPECT_FALSE(modified);
+    const Node* pa = FindOp(g, "PagedAttention");
+    ASSERT_NE(pa, nullptr);
+    EXPECT_EQ(pa->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+    EXPECT_EQ(pa->InputDefs()[4]->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+  }
+
+  // 6. Uncalibrated graph still allows FP8 per-tensor with default scale 1.0.
+  {
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCachePreset, "fp8_tensor"}}, modified));
+    ASSERT_TRUE(modified);
+    const Node* pa = FindOp(g, "PagedAttention");
+    ASSERT_NE(pa, nullptr);
+    EXPECT_EQ(pa->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN);
+    EXPECT_TRUE(pa->InputDefs()[14]->Exists());
+    EXPECT_TRUE(g.IsInitializedTensor(pa->InputDefs()[14]->Name()));
+  }
+}
+
 // Every requirement of the kernel path the rewrite selects is checked before the node is changed: strict mode fails,
 // strict=0 leaves the whole node untouched.
 TEST(KvCacheLayoutTransformerTest, RejectsNodeInputsTheSelectedKernelCannotRun) {

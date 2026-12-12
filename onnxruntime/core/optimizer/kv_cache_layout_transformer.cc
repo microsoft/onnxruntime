@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -18,7 +17,6 @@
 #include "core/graph/graph_utils.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
-#include "nlohmann/json.hpp"
 
 namespace onnxruntime {
 
@@ -44,7 +42,6 @@ struct KvRewriteDescriptor {
   int host_version_idx = -1;
   bool has_quant_attrs = false;
   bool has_cache_dtype_attrs = false;
-  bool flat_per_channel_scales = false;
 };
 
 const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
@@ -57,7 +54,7 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_host_idx=*/24, /*v_host_idx=*/25,
        /*k_side_host_idx=*/26, /*v_side_host_idx=*/27,
        /*host_version_idx=*/-1,
-       /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true, /*flat_per_channel_scales=*/false},
+       /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true},
       {"SparsePagedAttention",
        /*k_idx=*/3, /*v_idx=*/4, /*block_table_idx=*/7,
        /*k_scale_idx=*/19, /*v_scale_idx=*/20,
@@ -66,7 +63,7 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_host_idx=*/22, /*v_host_idx=*/23,
        /*k_side_host_idx=*/24, /*v_side_host_idx=*/25,
        /*host_version_idx=*/26,
-       /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true, /*flat_per_channel_scales=*/false},
+       /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true},
       {"DynamicSparseAttention",
        /*k_idx=*/3, /*v_idx=*/4, /*block_table_idx=*/-1,
        /*k_scale_idx=*/18, /*v_scale_idx=*/19,
@@ -75,7 +72,7 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_host_idx=*/-1, /*v_host_idx=*/-1,
        /*k_side_host_idx=*/-1, /*v_side_host_idx=*/-1,
        /*host_version_idx=*/-1,
-       /*has_quant_attrs=*/false, /*has_cache_dtype_attrs=*/true, /*flat_per_channel_scales=*/true},
+       /*has_quant_attrs=*/false, /*has_cache_dtype_attrs=*/true},
   };
   for (const auto& d : kDescriptors) {
     if (op_type == d.op_type) return &d;
@@ -227,69 +224,32 @@ size_t CountTargetedNodesInSubgraphs(const Graph& graph) {
   return count;
 }
 
-// Minimal safetensors loader for static FP32 scale tensors (optional scales_file).
-struct LoadedScalesFile {
-  std::unordered_map<std::string, std::vector<float>> tensors;
-
-  static Status Load(const std::string& path, LoadedScalesFile& out) {
-    if (path.empty()) return Status::OK();
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    ORT_RETURN_IF_NOT(file.is_open(), "Failed to open KV scales safetensors file: '", path, "'");
-    const std::streamoff file_size = file.tellg();
-    file.seekg(0, std::ios::beg);
-
-    uint64_t header_len = 0;
-    file.read(reinterpret_cast<char*>(&header_len), sizeof(header_len));
-    ORT_RETURN_IF_NOT(file.good() && header_len > 0 && header_len < (64ULL << 20) &&
-                          sizeof(header_len) + header_len <= static_cast<uint64_t>(file_size),
-                      "Invalid safetensors header length in '", path, "'");
-
-    std::string header_str(static_cast<size_t>(header_len), '\0');
-    file.read(header_str.data(), static_cast<std::streamsize>(header_len));
-    ORT_RETURN_IF_NOT(file.good(), "Failed to read safetensors header in '", path, "'");
-
-    nlohmann::json header = nlohmann::json::parse(header_str, nullptr, /*allow_exceptions=*/false);
-    ORT_RETURN_IF(header.is_discarded() || !header.is_object(),
-                  "Failed to parse safetensors JSON header in '", path, "'");
-
-    const uint64_t data_base = sizeof(uint64_t) + header_len;
-    for (auto it = header.begin(); it != header.end(); ++it) {
-      if (it.key() == "__metadata__") continue;
-      if (!it.value().is_object()) continue;
-      const std::string dtype = it.value().value("dtype", "");
-      if (dtype != "F32") continue;
-      const auto offsets = it.value().value("data_offsets", std::vector<uint64_t>{});
-      if (offsets.size() != 2 || offsets[1] < offsets[0] || ((offsets[1] - offsets[0]) % sizeof(float)) != 0 ||
-          offsets[1] > static_cast<uint64_t>(file_size) - data_base) {
-        continue;
-      }
-      const size_t byte_len = static_cast<size_t>(offsets[1] - offsets[0]);
-      std::vector<float> values(byte_len / sizeof(float));
-      file.seekg(static_cast<std::streamoff>(data_base + offsets[0]), std::ios::beg);
-      file.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(byte_len));
-      ORT_RETURN_IF_NOT(file.good(), "Failed to read scale tensor '", it.key(), "' from '", path, "'");
-      out.tensors.emplace(it.key(), std::move(values));
-    }
-    return Status::OK();
+// Returns true if `node` already has a calibrated in-graph FP32 static scale initializer at `scale_in_idx`
+// compatible with `fmt` and the target cache element type.
+bool HasCompatibleInGraphStaticScale(const Graph& graph, const Node& node, int scale_in_idx,
+                                     const KvFormat& fmt, int32_t orig_cache_dtype, int32_t target_cache_dtype,
+                                     const DerivedGeometry& geom, int64_t side_head_dim) {
+  if (orig_cache_dtype != target_cache_dtype || !HasInput(node, scale_in_idx)) {
+    return false;
   }
-
-  const std::vector<float>* FindScale(const std::string& cache_input_name, bool is_key) const {
-    auto it = tensors.find(cache_input_name + "_scale");
-    if (it != tensors.end()) return &it->second;
-    // Also match "layers.<L>.k_scale" / "layers.<L>.v_scale" from "past_key_values.<L>.key|value".
-    constexpr std::string_view kPrefix = "past_key_values.";
-    if (cache_input_name.rfind(kPrefix, 0) == 0) {
-      const size_t dot = cache_input_name.find('.', kPrefix.size());
-      if (dot != std::string::npos) {
-        const std::string layer = cache_input_name.substr(kPrefix.size(), dot - kPrefix.size());
-        const std::string key = "layers." + layer + (is_key ? ".k_scale" : ".v_scale");
-        it = tensors.find(key);
-        if (it != tensors.end()) return &it->second;
-      }
-    }
-    return nullptr;
+  const ONNX_NAMESPACE::TensorProto* init = nullptr;
+  if (!graph.GetInitializedTensor(node.InputDefs()[scale_in_idx]->Name(), init) || init == nullptr) {
+    return false;
   }
-};
+  if (init->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+    return false;
+  }
+  int64_t num_elems = 1;
+  for (int i = 0; i < init->dims_size(); ++i) {
+    if (init->dims(i) <= 0) return false;
+    num_elems *= init->dims(i);
+  }
+  if (fmt.scale.granularity == KvQuantGranularity::kPerTensor) {
+    return num_elems == 1;
+  }
+  const int64_t expected = (geom.kv_heads > 0 && side_head_dim > 0) ? (geom.kv_heads * side_head_dim) : 0;
+  return expected > 0 ? (num_elems == expected) : (num_elems > 0);
+}
 
 Status RetypeNodeArg(NodeArg& arg, int32_t new_elem_type, int64_t new_last_dim, const logging::Logger& logger) {
   ONNX_NAMESPACE::TypeProto new_type;
@@ -516,8 +476,6 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
     }
   }
 
-  config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheScalesFile, out.scales_file);
-
   std::string strict_str;
   if (config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheStrict, strict_str) && !strict_str.empty()) {
     ORT_RETURN_IF(strict_str != "0" && strict_str != "1",
@@ -540,9 +498,6 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
                            "session.kv_cache.* options cannot rewrite ", sub_count,
                            " attention node(s) inside a subgraph; KV cache boundaries must reside in the main graph.");
   }
-
-  LoadedScalesFile scales;
-  ORT_RETURN_IF_ERROR(LoadedScalesFile::Load(config_.scales_file, scales));
 
   std::vector<const NodeArg*> new_graph_inputs(graph.GetInputs().begin(), graph.GetInputs().end());
   std::vector<const NodeArg*> new_graph_outputs(graph.GetOutputs().begin(), graph.GetOutputs().end());
@@ -700,17 +655,43 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
                               << "' unchanged: " << reason;
         continue;
       }
-      if (caps.quality == KvFormatQuality::kExperimental) {
-        LOGS(logger, WARNING) << "KvCacheLayoutTransformer: node '" << node.Name() << "' (" << node.OpType()
-                              << ") uses an EXPERIMENTAL KV configuration (" << KvFormatPairToString(caps_q.pair)
-                              << (tiered ? ", host-tiered" : "") << "): " << caps.reason
-                              << ". Suitable for accuracy evaluation; performance is not tuned.";
-      }
     }
 
     if (format_rewrite) {
+      // Pre-validate static scale requirements on both sides before mutating any graph types or attributes.
+      auto validate_static_scale = [&](const KvFormat& fmt, const NodeArg* cache_in, int scale_in_idx,
+                                       int64_t side_head_dim, bool& preserve_existing) -> Status {
+        preserve_existing = false;
+        if (cache_in == nullptr || fmt.IsAuto() || !fmt.NeedsStaticScale() || scale_in_idx < 0) {
+          return Status::OK();
+        }
+        const auto layout = fmt.Layout(side_head_dim, io_type);
+        const int32_t orig_cache_dtype = GetElementType(cache_in);
+        if (HasCompatibleInGraphStaticScale(graph, node, scale_in_idx, fmt, orig_cache_dtype, layout.data_type,
+                                            geom, side_head_dim)) {
+          preserve_existing = true;
+          return Status::OK();
+        }
+        if (fmt.scale.granularity == KvQuantGranularity::kPerTensor &&
+            fmt.element == KvLogicalType::kFloat8E4M3FN) {
+          return Status::OK();
+        }
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "KvCacheLayoutTransformer: cannot transform '", cache_in->Name(), "' to static ",
+                               GranularityToOpQuantAttr(fmt.scale.granularity), " (", KvFormatToString(fmt),
+                               ") without calibrated in-graph FP32 scales matching the target cache data type.");
+      };
+
+      bool k_preserve_scale = false;
+      bool v_preserve_scale = false;
+      ORT_RETURN_IF_ERROR(validate_static_scale(pair.k, kin, desc->k_scale_idx, geom.head_size, k_preserve_scale));
+      if (!is_latent && vin != nullptr) {
+        ORT_RETURN_IF_ERROR(validate_static_scale(pair.v, vin, desc->v_scale_idx, geom.v_head_size, v_preserve_scale));
+      }
+
       auto rewrite_side = [&](bool is_key, const KvFormat& fmt, NodeArg* cache_in, int out_idx,
-                              int scale_in_idx, int side_out_idx, int64_t side_head_dim) -> Status {
+                              int scale_in_idx, int side_out_idx, int64_t side_head_dim,
+                              bool preserve_existing_scale) -> Status {
         if (cache_in == nullptr || fmt.IsAuto()) return Status::OK();
         const auto layout = fmt.Layout(side_head_dim, io_type);
         ORT_RETURN_IF_ERROR(RetypeNodeArg(*cache_in, layout.data_type, layout.data_extent, logger));
@@ -767,57 +748,19 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
             add_graph_output(side_out);
           }
         } else if (fmt.NeedsStaticScale() && scale_in_idx >= 0) {
-          // Static PER_TENSOR or PER_CHANNEL initializer.
-          std::vector<int64_t> scale_dims;
-          std::vector<float> scale_vals;
-          const auto* loaded = scales.FindScale(cache_in->Name(), is_key);
-          if (fmt.scale.granularity == KvQuantGranularity::kPerTensor) {
-            scale_dims = {1};
-            if (loaded != nullptr && loaded->size() == 1) {
-              scale_vals = *loaded;
-            } else if (fmt.element == KvLogicalType::kFloat8E4M3FN) {
-              LOGS(logger, WARNING) << "KvCacheLayoutTransformer: no static scale for '" << cache_in->Name()
-                                    << "'; defaulting FP8 PER_TENSOR scale to 1.0.";
-              scale_vals = {1.0f};
-            } else {
-              return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                                     "PER_TENSOR scale required for '", cache_in->Name(),
-                                     "' via session.kv_cache.scales_file.");
-            }
-          } else {
-            // PER_CHANNEL
-            ORT_RETURN_IF(loaded == nullptr,
-                          "PER_CHANNEL quantization for '", cache_in->Name(),
-                          "' requires scales in session.kv_cache.scales_file.");
-            int64_t effective_head_dim = side_head_dim;
-            if (!desc->flat_per_channel_scales) {
-              ORT_RETURN_IF(geom.kv_heads <= 0,
-                            "PER_CHANNEL quantization for '", cache_in->Name(),
-                            "' requires a known kv_num_heads.");
-              if (effective_head_dim <= 0) {
-                ORT_RETURN_IF(loaded->empty() || (static_cast<int64_t>(loaded->size()) % geom.kv_heads) != 0,
-                              "PER_CHANNEL quantization for '", cache_in->Name(),
-                              "' requires a known head_size or a scale count divisible by kv_num_heads.");
-                effective_head_dim = static_cast<int64_t>(loaded->size()) / geom.kv_heads;
-              }
-            }
-            const int64_t expected = geom.kv_heads * effective_head_dim;
-            ORT_RETURN_IF(expected > 0 && static_cast<int64_t>(loaded->size()) != expected,
-                          "PER_CHANNEL scale count mismatch for '", cache_in->Name(),
-                          "': expected ", expected, ", got ", loaded->size());
-            if (desc->flat_per_channel_scales) {
-              scale_dims = {static_cast<int64_t>(loaded->size())};
-            } else {
-              scale_dims = {geom.kv_heads, 1, effective_head_dim};
-            }
-            scale_vals = *loaded;
+          if (!preserve_existing_scale) {
+            // Default FP8 PER_TENSOR scale to 1.0 when no calibrated in-graph scale is present.
+            LOGS(logger, WARNING) << "KvCacheLayoutTransformer: no static scale for '" << cache_in->Name()
+                                  << "'; defaulting FP8 PER_TENSOR scale to 1.0.";
+            const std::string init_name = cache_in->Name() + "_scale";
+            const std::vector<int64_t> scale_dims = {1};
+            const std::vector<float> scale_vals = {1.0f};
+            AddOrUpdateFloatInitializer(graph, init_name, scale_dims, scale_vals);
+            ONNX_NAMESPACE::TensorShapeProto sp;
+            sp.add_dim()->set_dim_value(1);
+            const auto tp = MakeTensorTypeProto(kDataTypeFloat, sp);
+            set_input(node, scale_in_idx, ensure_arg(init_name, tp, nullptr));
           }
-          const std::string init_name = cache_in->Name() + "_scale";
-          AddOrUpdateFloatInitializer(graph, init_name, scale_dims, scale_vals);
-          ONNX_NAMESPACE::TensorShapeProto sp;
-          for (int64_t d : scale_dims) sp.add_dim()->set_dim_value(d);
-          const auto tp = MakeTensorTypeProto(kDataTypeFloat, sp);
-          set_input(node, scale_in_idx, ensure_arg(init_name, tp, nullptr));
           detach_output(node, side_out_idx);
         } else {
           // Native format uses neither a dynamic side plane nor a static scale initializer.
@@ -830,10 +773,10 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       };
 
       ORT_RETURN_IF_ERROR(rewrite_side(/*is_key=*/true, pair.k, kin, desc->k_out_idx,
-                                       desc->k_scale_idx, desc->k_side_out_idx, geom.head_size));
+                                       desc->k_scale_idx, desc->k_side_out_idx, geom.head_size, k_preserve_scale));
       if (!is_latent && vin != nullptr) {
         ORT_RETURN_IF_ERROR(rewrite_side(/*is_key=*/false, pair.v, vin, desc->v_out_idx,
-                                         desc->v_scale_idx, desc->v_side_out_idx, geom.v_head_size));
+                                         desc->v_scale_idx, desc->v_side_out_idx, geom.v_head_size, v_preserve_scale));
       }
       ORT_RETURN_IF_ERROR(arg_status);
     }
