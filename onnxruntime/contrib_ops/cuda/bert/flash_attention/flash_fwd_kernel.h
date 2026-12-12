@@ -1239,7 +1239,9 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   // For the case where all local lse == -kInfinity, we want to set lse_logsum to kInfinity. Otherwise
   // lse_logsum is log(0.0) = -kInfinity and we get NaN when we do lse_accum(l) - lse_logsum.
-  ElementAccum lse_logsum = (lse_sum == 0.f || lse_sum != lse_sum) ? kInfinity : logf(lse_sum) + lse_max;
+  const bool invalid_lse_sum = (lse_sum == 0.f || lse_sum != lse_sum);
+  ElementAccum lse_logsum = invalid_lse_sum ? kInfinity : logf(lse_sum) + lse_max;
+  const float inv_lse_sum = invalid_lse_sum ? 0.f : 1.f / lse_sum;
   // if (bidx == 0 && tidx < 32) { printf("tidx = %d, lse = %f, lse_max = %f, lse_logsum = %f\n", tidx, lse_accum(0), lse_max, lse_logsum); }
   if (tidx % kRowsPerLoadTranspose == 0 && tidx / kRowsPerLoadTranspose < kBlockM) {
     if (params.unpadded_lse) {
@@ -1253,13 +1255,15 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
       }
     }
   }
-// Store the scales exp(lse - lse_logsum) in shared memory.
+// Store the normalized split weights exp(lse - lse_max) / lse_sum in shared memory rather than
+// exp(lse - lse_logsum), avoiding precision loss when |lse_max| is large enough that
+// logf(lse_sum) + lse_max rounds to lse_max in FP32.
 #pragma unroll
   for (int l = 0; l < kNLsePerThread; ++l) {
     const int row = l * kRowsPerLoadTranspose + tidx % kRowsPerLoadTranspose;
     const int col = tidx / kRowsPerLoadTranspose;
     if (row < params.num_splits && col < kBlockM) {
-      sLSE[row][col] = expf(lse_accum(l) - lse_logsum);
+      sLSE[row][col] = invalid_lse_sum ? 0.f : expf(lse_accum(l) - lse_max) * inv_lse_sum;
     }
   }
   __syncthreads();

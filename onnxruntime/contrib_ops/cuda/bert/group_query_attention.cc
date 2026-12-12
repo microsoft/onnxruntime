@@ -390,6 +390,21 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                            "GroupQueryAttention (CUDA): query_seqlens requires causal=1.");
   }
 
+  constexpr bool is_quantized_cache = !std::is_same_v<T, U>;
+  if constexpr (is_quantized_cache) {
+    if (k_quant_type_ == KVQuantizationType::NONE || v_quant_type_ == KVQuantizationType::NONE) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "GroupQueryAttention (CUDA): quantized KV cache requires both k_quant_type and v_quant_type to be set (not NONE).");
+    }
+  } else {
+    if (k_quant_type_ != KVQuantizationType::NONE || v_quant_type_ != KVQuantizationType::NONE) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "GroupQueryAttention (CUDA): unquantized KV cache requires both k_quant_type and v_quant_type to be NONE.");
+    }
+  }
+
   if (k_quant_type_ != KVQuantizationType::NONE) {
     if (k_scale == nullptr) {
       return ORT_MAKE_STATUS(
@@ -463,21 +478,35 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                                                                 local_window_size_,
                                                                 query_seqlens));
 
-  // Validate KV quantization scale element counts once head_size is known so per-channel
-  // kernels cannot read past the scale tensor when a broadcastable shape is supplied.
+  // Validate KV quantization scale shapes once head_size is known so per-channel kernels
+  // (which index scale[kv_head * head_size + d] contiguously) cannot read out of bounds
+  // or misindex wrong-axis broadcastable shapes.
   auto validate_kv_scale = [&](const Tensor* scale_tensor, KVQuantizationType quant_type, const char* name) -> Status {
     if (quant_type == KVQuantizationType::NONE) {
       return Status::OK();
     }
-    const int64_t expected_elements =
-        quant_type == KVQuantizationType::PER_CHANNEL
-            ? static_cast<int64_t>(kv_num_heads_) * static_cast<int64_t>(parameters.head_size)
-            : 1;
-    if (scale_tensor->Shape().Size() != expected_elements) {
+    const TensorShape& shape = scale_tensor->Shape();
+    if (quant_type == KVQuantizationType::PER_TENSOR) {
+      if (shape.Size() != 1) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "GroupQueryAttention (CUDA): ", name,
+                               " with PER_TENSOR quantization must contain 1 element, got shape ", shape, ".");
+      }
+      return Status::OK();
+    }
+    const int64_t kv_heads = static_cast<int64_t>(kv_num_heads_);
+    const int64_t head_dim = static_cast<int64_t>(parameters.head_size);
+    const bool valid_per_channel_shape =
+        (shape.NumDimensions() == 4 && shape[0] == 1 && shape[1] == kv_heads && shape[2] == 1 && shape[3] == head_dim) ||
+        (shape.NumDimensions() == 3 && shape[0] == kv_heads && shape[1] == 1 && shape[2] == head_dim) ||
+        (shape.NumDimensions() == 2 && shape[0] == kv_heads && shape[1] == head_dim) ||
+        (shape.NumDimensions() == 1 && shape[0] == kv_heads * head_dim);
+    if (!valid_per_channel_shape) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                             "GroupQueryAttention (CUDA): ", name, " must contain ", expected_elements,
-                             " elements for the configured quantization granularity, got ",
-                             scale_tensor->Shape().Size(), ".");
+                             "GroupQueryAttention (CUDA): ", name,
+                             " with PER_CHANNEL quantization must have shape [1, ", kv_heads, ", 1, ", head_dim,
+                             "], [", kv_heads, ", 1, ", head_dim, "], [", kv_heads, ", ", head_dim,
+                             "], or [", kv_heads * head_dim, "], got ", shape, ".");
     }
     return Status::OK();
   };
