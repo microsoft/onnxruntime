@@ -82,6 +82,7 @@ struct MoEPackedParams {
   float routed_scaling_factor{1.0f};
   float routing_epsilon{0.0f};
   bool bf16_tc_supported{false};
+  bool sm90_wgmma_supported{false};
   bool relu_squared{false};
   bool situ_activation{false};
   float situ_beta{4.0f};
@@ -125,7 +126,7 @@ struct MoEPackedL2Prefetch {
 
 Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes, size_t& workspace_bytes);
 
-Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported);
+Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported, bool* sm90_wgmma_supported = nullptr);
 
 #ifdef ORT_ENABLE_BLOCKQUANT_SM120
 bool IsMoEPackedMxf4Sm120Available();
@@ -445,6 +446,7 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   bool has_up_type_{false};
   int64_t down_type_{-1};
   bool bf16_tc_supported_{false};
+  bool sm90_wgmma_supported_{false};
 
   onnxruntime::moe_offload::MoeOffloadSessionPolicy offload_policy_{};
   onnxruntime::moe_offload::MoeExpertSourceDescriptor offload_source_desc_{};

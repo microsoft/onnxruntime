@@ -13,6 +13,9 @@
 #include "contrib_ops/cuda/quantization/gguf_quant_cuda.cuh"
 #include "contrib_ops/cuda/quantization/matmul_packed_ptq1.h"
 #include "contrib_ops/cuda/quantization/matmul_packed_q6k_pdl.cuh"
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+#include "contrib_ops/cuda/quantization/matmul_packed_sm90.h"
+#endif
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
 #include "core/providers/cuda/cuda_common.h"
@@ -891,6 +894,27 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcMultiMKernel(
     }
   }
 }
+
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+bool CanUseMatMulPackedBf16Sm90Wgmma(const MatMulPackedParams& params, int64_t m) {
+  using namespace onnxruntime::contrib::gguf_quant;
+  // This launcher writes native BF16 and does not implement the softcap epilogue.
+  if (!params.sm90_wgmma_supported || !params.is_bf16 || params.output_float || params.fp32_prefill ||
+      params.softcap != 0.0f || params.global_scale != nullptr || params.input_hadamard_block != 0 ||
+      (params.ggml_type != kGgmlTypeQ6_K && params.ggml_type != kGgmlTypeQ8_0) ||
+      m <= 8 || m > 64 || (params.k % 128) != 0 ||
+      params.n < 2560 || params.n > std::numeric_limits<int>::max() - 63) {
+    return false;
+  }
+  if (params.n <= kMatMulPackedSm90SplitKMaxN) {
+    const int n_tiles = (params.n + 63) / 64;
+    if (n_tiles * GetMatMulPackedSm90SplitK(params.k, params.n) < 320) return false;
+    // For these small weights, dequantization plus cuBLAS is faster at larger M.
+    if (m > 32 && params.k <= 2560 && params.n <= 6144) return false;
+  }
+  return true;
+}
+#endif
 
 bool CanUseMatMulPackedBf16TcMultiM(const MatMulPackedParams& params, int64_t m) {
   static const bool enable_multi_m_tc = []() {
@@ -2212,6 +2236,14 @@ Status DispatchMatMulPackedCuda(
   }
 
   if constexpr (std::is_same_v<CudaT, __nv_bfloat16>) {
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+      if (CanUseMatMulPackedBf16Sm90Wgmma(params, m)) {
+        return CUDA_CALL(LaunchMatMulPackedBf16Sm90WgmmaCuda(
+            stream, a, params, static_cast<float*>(scratch_w), y, static_cast<int>(m)));
+      }
+    }
+#endif
     MatMulPackedParams multi_m_params = params;
     multi_m_params.is_bf16 = true;
     if (CanUseMatMulPackedBf16TcMultiM(multi_m_params, m)) {
@@ -2373,6 +2405,20 @@ Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m
   if (matmul_packed_ptq1::GetPtq1FastWorkspaceBytes(params, m, workspace_bytes)) {
     return Status::OK();
   }
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+  if (CanUseMatMulPackedBf16Sm90Wgmma(params, m)) {
+    const int split_k = GetMatMulPackedSm90SplitK(params.k, params.n);
+    if (split_k == 1) {
+      workspace_bytes = 0;
+      return Status::OK();
+    }
+    const SafeInt<size_t> count = SafeInt<size_t>(split_k) * m * params.n;
+    ORT_RETURN_IF_NOT(IAllocator::CalcMemSizeForArray(count, sizeof(float), &workspace_bytes) &&
+                          workspace_bytes <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),
+                      "MatMulPacked split-K workspace byte size exceeds the supported address range");
+    return Status::OK();
+  }
+#endif
   if (m <= 8 || CanUseMatMulPackedBf16TcMultiM(params, m) ||
       (!params.fp32_prefill &&
        ((params.is_bf16 && params.ggml_type == gguf_quant::kGgmlTypeBF16) ||
@@ -2399,7 +2445,7 @@ Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m
   return Status::OK();
 }
 
-Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported) {
+Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported, bool* sm90_wgmma_supported) {
   int previous_device = -1;
   CUDA_RETURN_IF_ERROR(cudaGetDevice(&previous_device));
   auto restore_device = gsl::finally([previous_device, device_id]() {
@@ -2414,6 +2460,18 @@ Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported) {
   // All BF16 MMA instantiations in this translation unit use the same virtual architecture.
   CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, MatMulPackedBf16TcWarpKSplitKernel<4, 2, -1>));
   supported = attributes.ptxVersion >= 80;
+  if (sm90_wgmma_supported != nullptr) {
+    *sm90_wgmma_supported = false;
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+    if (supported) {
+      int major = 0;
+      int minor = 0;
+      CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id));
+      CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id));
+      *sm90_wgmma_supported = major == 9 && minor == 0;
+    }
+#endif
+  }
   return Status::OK();
 }
 
