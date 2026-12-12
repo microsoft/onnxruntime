@@ -859,6 +859,11 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
   return result;
 }
 
+Status WebGpuExecutionProvider::Sync() const {
+  std::lock_guard<std::recursive_mutex> lock{Recording().mutex};
+  return context_.FlushAndWaitChecked(BufferManager(), Recording());
+}
+
 #endif  // !defined(ORT_USE_EP_API_ADAPTERS)
 
 std::unique_ptr<onnxruntime::IDataTransfer> WebGpuExecutionProvider::GetDataTransfer() const {
