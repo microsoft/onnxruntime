@@ -126,6 +126,8 @@ class BufferManager {
   std::unique_ptr<IBufferCacheManager> uniform_cache_;
   std::unique_ptr<IBufferCacheManager> query_resolve_cache_;
   std::unique_ptr<IBufferCacheManager> default_cache_;
+  // A readback is reusable only after its mapping completed and was unmapped.
+  mutable wgpu::Buffer readback_buffer_;
   // Created on release, only for reusable buffers waiting for this recording's submission.
   mutable InlinedHashMap<const CommandRecordingState*, InlinedVector<wgpu::Buffer>> pending_buffers_;
 };
