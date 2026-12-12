@@ -615,6 +615,73 @@ TEST(GroupQueryAttentionTest, WindowedCacheAttentionBiasRejectsAbsoluteLengthBey
              "exceeds the attention_bias sequence dimension 10", {}, nullptr, &execution_providers);
 }
 
+template <typename T>
+static void RunGQAStaticCacheAttentionBiasBoundsTest(int32_t total_sequence_length, int32_t seqlen_k) {
+  constexpr int batch_size = 1;
+  constexpr int sequence_length = 1;
+  constexpr int num_heads = 4;
+  constexpr int kv_num_heads = 2;
+  constexpr int head_size = 16;
+  constexpr int hidden_size = num_heads * head_size;
+  constexpr int kv_hidden_size = kv_num_heads * head_size;
+  constexpr int cache_capacity = 64;
+  constexpr int cache_elements = kv_num_heads * cache_capacity * head_size;
+  SCOPED_TRACE(MakeString("total_sequence_length=", total_sequence_length, " seqlens_k=", seqlen_k));
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+  tester.AddInput<T>("query", {batch_size, sequence_length, hidden_size}, std::vector<T>(hidden_size, T(1.0f)));
+  tester.AddInput<T>("key", {batch_size, sequence_length, kv_hidden_size}, std::vector<T>(kv_hidden_size, T(1.0f)));
+  tester.AddInput<T>("value", {batch_size, sequence_length, kv_hidden_size}, std::vector<T>(kv_hidden_size, T(1.0f)));
+  tester.AddInput<T>("past_key", {batch_size, kv_num_heads, cache_capacity, head_size},
+                     std::vector<T>(cache_elements, T(1.0f)));
+  tester.AddInput<T>("past_value", {batch_size, kv_num_heads, cache_capacity, head_size},
+                     std::vector<T>(cache_elements, T(1.0f)));
+  tester.AddInput<int32_t>("seqlens_k", {batch_size}, {seqlen_k});
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {total_sequence_length});
+  tester.AddOptionalInputEdge<T>();        // cos_cache
+  tester.AddOptionalInputEdge<T>();        // sin_cache
+  tester.AddOptionalInputEdge<int64_t>();  // position_ids
+  tester.AddInput<T>("attention_bias", {batch_size, num_heads, sequence_length, total_sequence_length},
+                     std::vector<T>(num_heads * total_sequence_length, T(0.0f)));
+  tester.AddOptionalInputEdge<T>();  // head_sink
+  tester.AddOutput<T>("output", {batch_size, sequence_length, hidden_size},
+                      std::vector<T>(hidden_size, T(1.0f)));
+  tester.AddOutput<T>("present_key", {batch_size, kv_num_heads, cache_capacity, head_size},
+                      std::vector<T>(cache_elements, T(1.0f)));
+  tester.AddOutput<T>("present_value", {batch_size, kv_num_heads, cache_capacity, head_size},
+                      std::vector<T>(cache_elements, T(1.0f)));
+  // Unused cache rows need not be initialized.
+  tester.SetCustomOutputVerifier([](const std::vector<OrtValue>& fetches, const std::string&) {
+    const auto& output = fetches[0].Get<Tensor>();
+    for (int64_t i = 0; i < output.Shape().Size(); ++i) {
+      EXPECT_NEAR(static_cast<float>(output.Data<T>()[i]), 1.0f, 0.001f);
+    }
+  });
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  const bool valid = seqlen_k < total_sequence_length;
+  tester.Run(valid ? OpTester::ExpectResult::kExpectSuccess : OpTester::ExpectResult::kExpectFailure,
+             valid ? "" : MakeString("exceeds the attention_bias sequence dimension ", total_sequence_length),
+             {}, nullptr, &execution_providers);
+}
+
+TEST(GroupQueryAttentionTest, StaticCacheAttentionBiasBounds_Float_CPU) {
+  for (int32_t seqlen_k : {11, 12, 40}) {
+    RunGQAStaticCacheAttentionBiasBoundsTest<float>(12, seqlen_k);
+  }
+  RunGQAStaticCacheAttentionBiasBoundsTest<float>(41, 40);
+}
+
+TEST(GroupQueryAttentionTest, StaticCacheAttentionBiasBounds_Float16_CPU) {
+  for (int32_t seqlen_k : {11, 12, 40}) {
+    RunGQAStaticCacheAttentionBiasBoundsTest<MLFloat16>(12, seqlen_k);
+  }
+  RunGQAStaticCacheAttentionBiasBoundsTest<MLFloat16>(41, 40);
+}
+
 TEST(GroupQueryAttentionTest, QuantizedWindowedCacheRaggedBiasOffsetsDecode_CPU) {
   constexpr int batch_size = 2;
   constexpr int sequence_length = 1;
@@ -1488,6 +1555,53 @@ TEST(GroupQueryAttentionTest, QuerySeqlensOutOfRangeRejected_CPU) {
     RunGQAQuerySeqlensTest<float>(GqaTargetEp::kCpu, test_case, OpTester::ExpectResult::kExpectFailure,
                                   invalid.expected_message);
   }
+}
+
+TEST(GroupQueryAttentionTest, QuerySeqlensRejectsNonDivisibleQueryHiddenSize_CPU) {
+  constexpr int batch_size = 1;
+  constexpr int sequence_length = 2;
+  constexpr int num_heads = 4;
+  constexpr int kv_num_heads = 2;
+  constexpr int cache_capacity = 64;
+  constexpr int head_size = 16;
+  constexpr int past_elements = batch_size * kv_num_heads * cache_capacity * head_size;
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+  tester.AddInput<float>("query", {batch_size, sequence_length, 65},
+                         std::vector<float>(batch_size * sequence_length * 65, 1.0f));
+  tester.AddInput<float>("key", {batch_size, sequence_length, kv_num_heads * head_size},
+                         std::vector<float>(batch_size * sequence_length * kv_num_heads * head_size, 1.0f));
+  tester.AddInput<float>("value", {batch_size, sequence_length, kv_num_heads * head_size},
+                         std::vector<float>(batch_size * sequence_length * kv_num_heads * head_size, 1.0f));
+  tester.AddInput<float>("past_key", {batch_size, kv_num_heads, cache_capacity, head_size},
+                         std::vector<float>(past_elements, 1.0f));
+  tester.AddInput<float>("past_value", {batch_size, kv_num_heads, cache_capacity, head_size},
+                         std::vector<float>(past_elements, 1.0f));
+  tester.AddInput<int32_t>("seqlens_k", {batch_size}, {40});
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {cache_capacity});
+  tester.AddOptionalInputEdge<float>();    // cos_cache
+  tester.AddOptionalInputEdge<float>();    // sin_cache
+  tester.AddOptionalInputEdge<int64_t>();  // position_ids
+  tester.AddOptionalInputEdge<float>();    // attention_bias
+  tester.AddOptionalInputEdge<float>();    // head_sink
+  tester.AddOptionalInputEdge<float>();    // k_scale
+  tester.AddOptionalInputEdge<float>();    // v_scale
+  tester.AddOptionalInputEdge<float>();    // q_norm_weight
+  tester.AddOptionalInputEdge<float>();    // k_norm_weight
+  tester.AddInput<int32_t>("query_seqlens", {batch_size}, {sequence_length});
+  tester.AddOutput<float>("output", {batch_size, sequence_length, 65},
+                          std::vector<float>(batch_size * sequence_length * 65, 0.0f));
+  tester.AddOutput<float>("present_key", {batch_size, kv_num_heads, cache_capacity, head_size},
+                          std::vector<float>(past_elements, 0.0f));
+  tester.AddOutput<float>("present_value", {batch_size, kv_num_heads, cache_capacity, head_size},
+                          std::vector<float>(past_elements, 0.0f));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectFailure,
+             "query hidden size must be divisible by num_heads", {}, nullptr, &execution_providers);
 }
 
 TEST(GroupQueryAttentionTest, QuerySeqlensBatchedChunks_CPU) {

@@ -41,6 +41,13 @@ Status Check_Q_K_V(const T* query, const T* key, const T* value, const int num_h
   batch_size = static_cast<int>(query_dims[0]);
   sequence_length = static_cast<int>(query_dims[1]);
   q_hidden_size = static_cast<int>(query_dims[2]);
+  // query_seqlens uses a manual copy path that does not reshape-check the hidden size; truncating
+  // the per-head width would make its strides inconsistent with the query buffer and can write past scratch.
+  if (q_hidden_size % num_heads != 0) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "query hidden size must be divisible by num_heads. Got query hidden size % num_heads == ",
+                           q_hidden_size % num_heads);
+  }
   head_size = static_cast<int>(q_hidden_size) / num_heads;
   if (head_size % 8 != 0) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
