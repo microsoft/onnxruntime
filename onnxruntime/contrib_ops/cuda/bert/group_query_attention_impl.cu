@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/common/safeint.h"
 #include "contrib_ops/cpu/utils/debug_macros.h"
 #include "contrib_ops/cuda/bert/add_bias_transpose.h"
+#include "contrib_ops/cuda/bert/group_query_attention_workspace.h"
 #include "contrib_ops/cuda/bert/attention_impl.h"
 #include "contrib_ops/cuda/bert/attention_softmax.h"
 #include "contrib_ops/cuda/bert/bert_padding.h"
@@ -171,7 +172,17 @@ Status CopyPastToPresent(cudaStream_t stream, const GroupQueryAttentionParameter
     if (past == present) {
       return Status::OK();
     }
-    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemsetAsync(present, 0, SafeInt<size_t>(dst_pitch) * height, stream)));
+    // When past is absent and UnpackRoPEAppend will overwrite every row [0, sequence_length)
+    // (explicitly zeroing legacy right-padded rows), skip the redundant full-buffer memset.
+    const bool full_overwrite =
+        parameters.is_first_prompt &&
+        past == nullptr &&
+        data.query_seqlens == nullptr &&
+        parameters.kv_sequence_length == parameters.sequence_length &&
+        parameters.seqlen_present_kv_cache == parameters.sequence_length;
+    if (!full_overwrite) {
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemsetAsync(present, 0, SafeInt<size_t>(dst_pitch) * height, stream)));
+    }
     if (past != nullptr && src_pitch > 0) {
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy2DAsync(present, dst_pitch, past, src_pitch,
                                                       std::min(src_pitch, dst_pitch), height,
@@ -280,7 +291,7 @@ Status PrepareQKV(
         data.past_seq_lens, data.cache_past_seq_lens,
         reinterpret_cast<const T*>(data.cos_cache), reinterpret_cast<const T*>(data.sin_cache),
         parameters.rotary_dim, data.position_ids, parameters.rotary_interleaved,
-        is_cache_bnsh, parameters.k_quant_type,
+        is_cache_bnsh, parameters.k_quant_type, parameters.v_quant_type,
         data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
         stream, max_threads_per_block, valid_cache_seq_lens, 0, data.query_seqlens)));
   }
@@ -1081,6 +1092,7 @@ Status ExtremeDecoding(
       parameters.rotary_interleaved,
       !past_bsnh,  // is_cache_bnsh
       parameters.k_quant_type,
+      parameters.v_quant_type,
       data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
       stream,
       device_prop.maxThreadsPerBlock,
@@ -1195,6 +1207,11 @@ Status FlashDecoding(
   DUMP_PRINTF("[FlashDecoding] key=%p, value=%p, present_key=%p, present_value=%p, seqlens_k=%p, is_packed_qkv=%d",
               key, value, present_key, present_value, seqlens_k, static_cast<int>(parameters.is_packed_qkv));
 
+  const int local_window_size = parameters.local_window_size > 0 ? parameters.local_window_size - 1 : -1;
+  const bool enable_grouped_decode = CanUseGQAGroupedFlashDecode(
+      sequence_length, num_heads, kv_num_heads,
+      parameters.local_window_size, data.has_query_seqlens, head_sink != nullptr);
+
   ORT_RETURN_IF_ERROR(onnxruntime::flash::mha_fwd_kvcache(
       device_prop, stream, query, present_key, present_value, key, value, data.output,
       reinterpret_cast<void*>(data.softmax_lse), seqlens_k, cos_cache, sin_cache,
@@ -1203,8 +1220,8 @@ Status FlashDecoding(
       parameters.seqlen_present_kv_cache, kv_sequence_length, parameters.rotary_dim,
       scale, parameters.softcap, is_causal, is_bf16, parameters.use_smooth_softmax, past_bsnh, parameters.num_splits,
       reinterpret_cast<void*>(data.softmax_lse_accum), reinterpret_cast<void*>(data.out_accum),
-      parameters.local_window_size - 1, parameters.rotary_interleaved, parameters.is_packed_qkv,
-      0, 1));
+      local_window_size, parameters.rotary_interleaved, parameters.is_packed_qkv,
+      0, 1, /*seqused_q=*/nullptr, enable_grouped_decode));
 
   return Status::OK();
 }
@@ -1261,6 +1278,11 @@ Status FlashAttention(
   // After PrepareQKV, the input for flash attention is no longer packed.
   constexpr bool is_packed_qkv_for_flash = false;
 
+  const int local_window_size = parameters.local_window_size > 0 ? parameters.local_window_size - 1 : -1;
+  const bool enable_grouped_decode = CanUseGQAGroupedFlashDecode(
+      sequence_length, num_heads, kv_num_heads,
+      parameters.local_window_size, data.has_query_seqlens, head_sink != nullptr);
+
   ORT_RETURN_IF_ERROR(onnxruntime::flash::mha_fwd_kvcache(
       device_prop, stream, query, present_key, present_value,
       kernel_new_k, kernel_new_v,
@@ -1272,8 +1294,9 @@ Status FlashAttention(
       scale, parameters.softcap, is_causal, is_bf16,
       parameters.use_smooth_softmax, past_bsnh, parameters.num_splits,
       reinterpret_cast<void*>(data.softmax_lse_accum),
-      reinterpret_cast<void*>(data.out_accum), parameters.local_window_size - 1,
-      parameters.rotary_interleaved, is_packed_qkv_for_flash, 0, 1, data.query_seqlens));
+      reinterpret_cast<void*>(data.out_accum), local_window_size,
+      parameters.rotary_interleaved, is_packed_qkv_for_flash, 0, 1, data.query_seqlens,
+      enable_grouped_decode));
 
   DUMP_TENSOR("Total Seq Lens", data.total_seq_lens, batch_size, 1);
   DUMP_TENSOR("Past Seq Lens", data.past_seq_lens, batch_size, 1);
@@ -1328,6 +1351,7 @@ Status DequantizeFlashAttentionFallback(
       parameters.rotary_dim, data.position_ids, parameters.rotary_interleaved,
       (parameters.past_kv_format == AttentionQkvFormat::Q_K_V_BNSH),
       parameters.k_quant_type,
+      parameters.v_quant_type,
       data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
       stream, device_prop.maxThreadsPerBlock, valid_cache_seq_lens, 0, data.query_seqlens)));
 
@@ -1365,7 +1389,7 @@ Status DequantizeFlashAttentionFallback(
         RopeMaxPosition(parameters), parameters.seqlen_present_kv_cache,
         data.past_seq_lens, data.cache_past_seq_lens,
         data.cos_cache, data.sin_cache, parameters.rotary_dim, data.position_ids, parameters.rotary_interleaved,
-        !is_bsnh, KVQuantizationType::NONE,
+        !is_bsnh, KVQuantizationType::NONE, KVQuantizationType::NONE,
         data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
         stream, device_prop.maxThreadsPerBlock, valid_cache_seq_lens,
         /*min_first_prompt_length=*/parameters.total_sequence_length == 1 ? 1 : 2, data.query_seqlens)));
@@ -1376,6 +1400,10 @@ Status DequantizeFlashAttentionFallback(
   void* seqlens_k_ptr = const_cast<void*>(reinterpret_cast<const void*>(dequant_seq_lens));
   int local_window_size = parameters.local_window_size > 0 ? parameters.local_window_size - 1 : -1;
 
+  const bool enable_grouped_decode = CanUseGQAGroupedFlashDecode(
+      parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
+      parameters.local_window_size, data.has_query_seqlens, data.head_sink != nullptr);
+
   ORT_RETURN_IF_ERROR(onnxruntime::flash::mha_fwd_kvcache(
       device_prop, stream, q_rot, k_dequant, v_dequant, nullptr /*new K*/, nullptr /*new V*/, data.output,
       reinterpret_cast<void*>(data.softmax_lse), seqlens_k_ptr, nullptr /*cos_cache*/, nullptr /*sin_cache*/,
@@ -1385,7 +1413,7 @@ Status DequantizeFlashAttentionFallback(
       scale, parameters.softcap, is_causal, is_bf16, parameters.use_smooth_softmax, is_bsnh, parameters.num_splits,
       reinterpret_cast<void*>(data.softmax_lse_accum), reinterpret_cast<void*>(data.out_accum),
       local_window_size, parameters.rotary_interleaved, false,
-      0, 1, data.query_seqlens));
+      0, 1, data.query_seqlens, enable_grouped_decode));
 
   return Status::OK();
 }
@@ -1436,6 +1464,7 @@ Status FlashAttentionAndQuantizeKV(
       reinterpret_cast<const T*>(data.cos_cache), reinterpret_cast<const T*>(data.sin_cache),
       parameters.rotary_dim, data.position_ids, parameters.rotary_interleaved,
       false,  // BSNH for scratch
+      KVQuantizationType::NONE,
       KVQuantizationType::NONE,
       data.q_norm_weight, data.k_norm_weight, parameters.q_norm_epsilon, parameters.k_norm_epsilon,
       stream, max_threads_per_block, data.total_seq_lens)));

@@ -145,7 +145,7 @@ struct GQACachePreparationResult {
 };
 
 // This recipe covers only simultaneously-live preparation/cross-cutting transients.
-// Outputs, present KV tensors, constructor zeros_, prepacked xqa_head_sink_, and
+// Outputs, present KV tensors, prepacked xqa_head_sink_, and
 // backend-internal scratch are deliberately excluded. In particular, XQA backend-internal
 // and extra scratch is composed later; this recipe includes only the current
 // QKV preprocess term for an already-selected XQA route. Staged
@@ -259,6 +259,36 @@ struct GQAXqaWorkspaceResult {
   GQAXqaWorkspaceRecipe recipe;
 };
 
+// Dispatched kHeadDim matching HEADDIM_SWITCH in flash_attention/static_switch.h.
+// Shared by workspace recipes, bounds estimation, and FlashAttention accumulator sizing.
+constexpr size_t GetFlashDispatchedHeadSize(size_t head_size) noexcept {
+  return head_size <= 32
+             ? 32
+             : (head_size <= 64
+                    ? 64
+                    : (head_size <= 96
+                           ? 96
+                           : (head_size <= 128 ? 128 : (head_size <= 192 ? 192 : 256))));
+}
+
+// Single-token GQA decode with global attention and no per-head sink packs the G = num_heads / kv_num_heads
+// query heads of each KV group into FlashAttention's M dimension (seqlenq_ngroups_swapped) with zero transpose.
+constexpr bool CanUseGQAGroupedFlashDecode(int64_t sequence_length,
+                                           int64_t num_heads,
+                                           int64_t kv_num_heads,
+                                           int64_t local_window_size,
+                                           bool has_query_seqlens,
+                                           bool has_head_sink) noexcept {
+  return sequence_length == 1 &&
+         kv_num_heads > 0 &&
+         num_heads > kv_num_heads &&
+         (num_heads % kv_num_heads) == 0 &&
+         (num_heads / kv_num_heads) <= 64 &&
+         local_window_size <= 0 &&
+         !has_query_seqlens &&
+         !has_head_sink;
+}
+
 struct GQAFlashConfig {
   // Standalone recipes consume this value as-is. Complete recipes accept the
   // absolute length and apply the windowed resident/staged-capacity bound.
@@ -270,6 +300,7 @@ struct GQAFlashConfig {
   // past/present aliasing and kv_sequence_length. When composed into a complete
   // route, it must equal the authoritative preparation value.
   bool fast_decode = false;
+  bool has_head_sink = false;
 };
 
 // Flash owns up to three separate runtime allocations. Their offsets describe a

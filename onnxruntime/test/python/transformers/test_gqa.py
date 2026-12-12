@@ -4364,6 +4364,893 @@ class TestGQARegressions(unittest.TestCase):
                 providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")],
             )
 
+    @unittest.skipIf(not has_flash_attention(), "Flash Attention is not available.")
+    def test_flash_splitkv_head_sink_and_smooth_softmax_parity(self):
+        """Regression test: split-KV FlashAttention must apply head_sink / smooth_softmax once across splits."""
+        if not has_cuda_provider():
+            self.skipTest("CUDA required")
+        if not has_sdpa_kernel("FLASH_ATTENTION"):
+            self.skipTest("Flash Attention kernel not available")
+
+        batch_size, num_heads, kv_num_heads, head_size, cap = 1, 4, 2, 128, 2048
+
+        def run_splitkv_case(past_len, use_sink, use_smooth):
+            total_live = past_len + 1
+            config = GQAConfig(
+                batch_size=batch_size,
+                num_heads=num_heads,
+                kv_num_heads=kv_num_heads,
+                head_size=head_size,
+                q_sequence_length=1,
+                kv_sequence_length=1,
+                past_kv_sequence_length=past_len,
+                buffer_sequence_length=cap,
+                use_smooth_softmax=use_smooth,
+                has_head_sink=use_sink,
+                share_buffer=True,
+            )
+            model_bytes = create_group_query_attention_graph_past(
+                config, ort_type=TensorProto.FLOAT16, share_buffer=True
+            )
+            q_np = numpy.zeros((batch_size, 1, num_heads * head_size), dtype=numpy.float16)
+            k_np = numpy.zeros((batch_size, 1, kv_num_heads * head_size), dtype=numpy.float16)
+            v_np = numpy.ones((batch_size, 1, kv_num_heads * head_size), dtype=numpy.float16)
+            pk_np = numpy.zeros((batch_size, kv_num_heads, cap, head_size), dtype=numpy.float16)
+            pv_np = numpy.ones((batch_size, kv_num_heads, cap, head_size), dtype=numpy.float16)
+            feeds = {
+                "query": q_np,
+                "key": k_np,
+                "value": v_np,
+                "past_key": pk_np,
+                "past_value": pv_np,
+                "seqlens_k": numpy.array([past_len], dtype=numpy.int32),
+                "total_sequence_length": numpy.array([cap], dtype=numpy.int32),
+            }
+            if use_sink:
+                sink_val = numpy.float16(math.log(float(total_live)))
+                feeds["head_sink"] = numpy.full((num_heads,), sink_val, dtype=numpy.float16)
+                # Real logits are 0 -> real mass = total_live, sink mass = exp(sink_val) ~= total_live -> out ~= 0.5.
+                expected_val = float(total_live) / (float(total_live) + math.exp(float(sink_val)))
+            else:
+                # smooth_softmax has effective sink = 0 (sink mass = 1). Choose Q/K so every real logit ~= -log(total_live),
+                # giving real mass ~= 1 and expected output ~= 0.5 (vs <= 1/(1+num_splits) under split double-counting).
+                q_np.reshape(batch_size, 1, num_heads, head_size)[..., 0] = numpy.float16(1.0)
+                k_val = numpy.float16(-math.log(float(total_live)) * math.sqrt(float(head_size)))
+                k_np.reshape(batch_size, 1, kv_num_heads, head_size)[..., 0] = k_val
+                pk_np[:, :, :past_len, 0] = k_val
+                real_logit = float(k_val) / math.sqrt(float(head_size))
+                real_mass = float(total_live) * math.exp(real_logit)
+                expected_val = real_mass / (real_mass + 1.0)
+
+            with (
+                scoped_env_var("ORT_ENABLE_XQA", "0"),
+                scoped_env_var("ORT_ENABLE_CUDNN_FLASH_ATTENTION", "0"),
+                scoped_env_var("ORT_DISABLE_FLASH_ATTENTION", "0"),
+                scoped_env_var("ORT_DISABLE_FLASH_DECODE", "0"),
+                scoped_env_var("ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO", "1"),
+            ):
+                sess = InferenceSession(model_bytes, providers=["CUDAExecutionProvider"])
+                with CaptureStdout() as captured:
+                    out = sess.run(None, feeds)[0]
+                debug_text = captured.output.decode(errors="replace")
+
+            self.assertIn("SdpaKernel=FLASH_ATTENTION", debug_text)
+            splits_match = re.search(r"NumSplits=(\d+)", debug_text)
+            self.assertIsNotNone(splits_match, f"Expected NumSplits in debug info: {debug_text}")
+            self.assertGreater(int(splits_match.group(1)), 1)
+            numpy.testing.assert_allclose(
+                out.astype(numpy.float32),
+                numpy.full_like(out, expected_val, dtype=numpy.float32),
+                rtol=1e-2,
+                atol=1e-2,
+            )
+
+        # Multi-tile live KV (total_live=1024 -> 8 live tiles at kBlockN=128) and single-tile live KV (39 -> empty splits).
+        for past_len in (1023, 38):
+            for use_sink, use_smooth in ((True, True), (False, True)):
+                run_splitkv_case(past_len, use_sink, use_smooth)
+
+        # BF16 large-logit multi-split head_sink regression:
+        # When lse_max = 2^24, logf(2.0) + lse_max rounds to lse_max in FP32, so computing split combine
+        # weights as expf(lse - lse_logsum) would evaluate expf(0) = 1.0 and discard the sink entirely.
+        # Computing expf(lse - lse_max) * (1 / lse_sum) preserves the exact 0.5 weight.
+        bf16_node = helper.make_node(
+            "GroupQueryAttention",
+            inputs=[
+                "query",
+                "key",
+                "value",
+                "past_key",
+                "past_value",
+                "seqlens_k",
+                "total_sequence_length",
+                "",
+                "",
+                "",
+                "",
+                "head_sink",
+            ],
+            outputs=["output", "present_key", "present_value"],
+            name="GroupQueryAttention_BF16LargeLogitSink",
+            domain="com.microsoft",
+            num_heads=num_heads,
+            kv_num_heads=kv_num_heads,
+            scale=1.0,
+            causal=1,
+            smooth_softmax=1,
+        )
+        bf16_graph = helper.make_graph(
+            [bf16_node],
+            "GQA_BF16_LargeLogitSink",
+            [
+                helper.make_tensor_value_info("query", TensorProto.BFLOAT16, [batch_size, 1, num_heads * head_size]),
+                helper.make_tensor_value_info("key", TensorProto.BFLOAT16, [batch_size, 1, kv_num_heads * head_size]),
+                helper.make_tensor_value_info("value", TensorProto.BFLOAT16, [batch_size, 1, kv_num_heads * head_size]),
+                helper.make_tensor_value_info(
+                    "past_key", TensorProto.BFLOAT16, [batch_size, kv_num_heads, cap, head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "past_value", TensorProto.BFLOAT16, [batch_size, kv_num_heads, cap, head_size]
+                ),
+                helper.make_tensor_value_info("seqlens_k", TensorProto.INT32, [batch_size]),
+                helper.make_tensor_value_info("total_sequence_length", TensorProto.INT32, [1]),
+                helper.make_tensor_value_info("head_sink", TensorProto.BFLOAT16, [num_heads]),
+            ],
+            [
+                helper.make_tensor_value_info("output", TensorProto.BFLOAT16, [batch_size, 1, num_heads * head_size]),
+                helper.make_tensor_value_info(
+                    "present_key", TensorProto.BFLOAT16, [batch_size, kv_num_heads, cap, head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "present_value", TensorProto.BFLOAT16, [batch_size, kv_num_heads, cap, head_size]
+                ),
+            ],
+        )
+        bf16_model = helper.make_model(
+            bf16_graph, opset_imports=[helper.make_opsetid("", 26), helper.make_opsetid("com.microsoft", 1)]
+        )
+        with (
+            scoped_env_var("ORT_ENABLE_XQA", "0"),
+            scoped_env_var("ORT_ENABLE_CUDNN_FLASH_ATTENTION", "0"),
+            scoped_env_var("ORT_DISABLE_FLASH_ATTENTION", "0"),
+            scoped_env_var("ORT_DISABLE_FLASH_DECODE", "0"),
+            scoped_env_var("ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO", "1"),
+        ):
+            bf16_sess = InferenceSession(bf16_model.SerializeToString(), providers=["CUDAExecutionProvider"])
+            q_bf16 = torch.zeros((batch_size, 1, num_heads * head_size), dtype=torch.bfloat16, device="cuda")
+            k_bf16 = torch.zeros((batch_size, 1, kv_num_heads * head_size), dtype=torch.bfloat16, device="cuda")
+            q_bf16.view(batch_size, 1, num_heads, head_size)[..., 0] = 4096.0
+            k_bf16.view(batch_size, 1, kv_num_heads, head_size)[..., 0] = 4096.0
+            v_bf16 = torch.ones((batch_size, 1, kv_num_heads * head_size), dtype=torch.bfloat16, device="cuda")
+            pk_bf16 = torch.zeros((batch_size, kv_num_heads, cap, head_size), dtype=torch.bfloat16, device="cuda")
+            pv_bf16 = torch.zeros((batch_size, kv_num_heads, cap, head_size), dtype=torch.bfloat16, device="cuda")
+            seq_bf16 = torch.tensor([0], dtype=torch.int32, device="cuda")
+            total_bf16 = torch.tensor([cap], dtype=torch.int32, device="cpu")
+            sink_bf16 = torch.full((num_heads,), float(2**24), dtype=torch.bfloat16, device="cuda")
+            out_bf16 = torch.full(
+                (batch_size, 1, num_heads * head_size), float("nan"), dtype=torch.bfloat16, device="cuda"
+            )
+
+            io = bf16_sess.io_binding()
+            bind_tensor(io, "query", q_bf16, "cuda", TensorProto.BFLOAT16)
+            bind_tensor(io, "key", k_bf16, "cuda", TensorProto.BFLOAT16)
+            bind_tensor(io, "value", v_bf16, "cuda", TensorProto.BFLOAT16)
+            bind_tensor(io, "past_key", pk_bf16, "cuda", TensorProto.BFLOAT16)
+            bind_tensor(io, "past_value", pv_bf16, "cuda", TensorProto.BFLOAT16)
+            bind_tensor(io, "seqlens_k", seq_bf16, "cuda", TensorProto.INT32)
+            bind_tensor(io, "total_sequence_length", total_bf16, "cpu", TensorProto.INT32)
+            bind_tensor(io, "head_sink", sink_bf16, "cuda", TensorProto.BFLOAT16)
+            bind_output_tensor(io, "output", out_bf16, "cuda", TensorProto.BFLOAT16)
+            bind_output_tensor(io, "present_key", pk_bf16, "cuda", TensorProto.BFLOAT16)
+            bind_output_tensor(io, "present_value", pv_bf16, "cuda", TensorProto.BFLOAT16)
+
+            io.synchronize_inputs()
+            with CaptureStdout() as captured:
+                bf16_sess.run_with_iobinding(io)
+            io.synchronize_outputs()
+            bf16_debug = captured.output.decode(errors="replace")
+
+        self.assertIn("SdpaKernel=FLASH_ATTENTION", bf16_debug)
+        bf16_splits = re.search(r"NumSplits=(\d+)", bf16_debug)
+        self.assertIsNotNone(bf16_splits, f"Expected NumSplits in debug info: {bf16_debug}")
+        self.assertGreater(int(bf16_splits.group(1)), 1)
+        numpy.testing.assert_allclose(
+            out_bf16.float().cpu().numpy(),
+            numpy.full((batch_size, 1, num_heads * head_size), 0.5, dtype=numpy.float32),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+
+    @unittest.skipIf(not has_flash_attention(), "Flash Attention is not available.")
+    @unittest.skipIf(
+        quick_build, "Quick build only has hdim128 flash attention kernels; head_size=160/224 need hdim192/256."
+    )
+    def test_flash_splitkv_non_aligned_head_size_parity(self):
+        """Regression test: split-KV FlashAttention for head_size=160/224 uses dispatched kHeadDim accumulator pitch."""
+        if not has_cuda_provider():
+            self.skipTest("CUDA required")
+        if not has_sdpa_kernel("FLASH_ATTENTION"):
+            self.skipTest("Flash Attention kernel not available")
+
+        with (
+            scoped_env_var("ORT_ENABLE_XQA", "0"),
+            scoped_env_var("ORT_ENABLE_CUDNN_FLASH_ATTENTION", "0"),
+            scoped_env_var("ORT_DISABLE_FLASH_ATTENTION", "0"),
+            scoped_env_var("ORT_DISABLE_FLASH_DECODE", "0"),
+        ):
+            for head_size in (160, 224):
+                # win=128 is strictly smaller than the sampled live length (226) while still spanning multiple kBlockN=64 tiles.
+                for use_sink, win in ((False, -1), (True, -1), (False, 128)):
+                    config = GQAConfig(
+                        batch_size=1,
+                        num_heads=16,
+                        kv_num_heads=2,
+                        head_size=head_size,
+                        q_sequence_length=1,
+                        kv_sequence_length=1,
+                        past_kv_sequence_length=1023,
+                        buffer_sequence_length=1024,
+                        local_window_size=win,
+                        has_head_sink=use_sink,
+                        share_buffer=True,
+                    )
+                    parity_check_gqa_past(
+                        config=config,
+                        ep="CUDAExecutionProvider",
+                        device="cuda",
+                        torch_type=torch.float16,
+                        ort_type=TensorProto.FLOAT16,
+                        causal=True,
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+
+    @unittest.skipIf(not has_flash_attention(), "Flash Attention is not available.")
+    def test_mixed_kv_quant_granularity_decode_append(self):
+        """Regression test: UnpackRoPEAppend must index k_scale and v_scale independently when granularities differ."""
+        if not has_cuda_provider():
+            self.skipTest("CUDA required")
+        if not has_sdpa_kernel("FLASH_ATTENTION"):
+            self.skipTest("Flash Attention kernel not available")
+
+        # 1. End-to-end parity across both mixed granularities.
+        for k_qt, v_qt in [("PER_CHANNEL", "PER_TENSOR"), ("PER_TENSOR", "PER_CHANNEL")]:
+            config = GQAConfig(
+                batch_size=1,
+                num_heads=8,
+                kv_num_heads=2,
+                head_size=128,
+                q_sequence_length=1,
+                kv_sequence_length=1,
+                past_kv_sequence_length=63,
+                buffer_sequence_length=64,
+                rotary=True,
+                k_quant_type=k_qt,
+                v_quant_type=v_qt,
+                kv_cache_type="int8",
+                kv_cache_bit_width=8,
+                share_buffer=True,
+                share_kv_scale=False,
+            )
+            parity_check_gqa_past(
+                config=config,
+                ep="CUDAExecutionProvider",
+                device="cuda",
+                torch_type=torch.float16,
+                ort_type=TensorProto.FLOAT16,
+                causal=True,
+                rtol=5e-2,
+                atol=5e-2,
+            )
+
+        # 2. Directly inspect the newly appended quantized present_key and present_value rows
+        # using strongly distinct per-channel scales (head 0 vs head 1, dim-varying) so any
+        # swapped per-channel/per-tensor scale indexing fails immediately.
+        # head_size=128 keeps this valid under ORT_QUICK_BUILD while group_size=2 still
+        # disqualifies quantized XQA and exercises DequantizeFlashAttentionFallback + UnpackRoPEAppend.
+        rng = numpy.random.default_rng(2026)
+        batch_size, seq_len, past_len, cap, num_heads, kv_num_heads, head_size = 1, 1, 7, 16, 4, 2, 128
+        q_np = (rng.standard_normal((batch_size, seq_len, num_heads * head_size)) * 0.5).astype(numpy.float16)
+        k_np = (rng.standard_normal((batch_size, seq_len, kv_num_heads * head_size)) * 1.5).astype(numpy.float16)
+        v_np = (rng.standard_normal((batch_size, seq_len, kv_num_heads * head_size)) * 1.5).astype(numpy.float16)
+        per_chan = numpy.linspace(0.02, 0.20, kv_num_heads * head_size, dtype=numpy.float32).reshape(
+            1, kv_num_heads, 1, head_size
+        )
+        per_tens = numpy.array([0.05], dtype=numpy.float32)
+
+        for k_qt, v_qt, ks, vs in [
+            ("PER_TENSOR", "PER_CHANNEL", per_tens, per_chan),
+            ("PER_CHANNEL", "PER_TENSOR", per_chan, per_tens),
+        ]:
+            config = GQAConfig(
+                batch_size=batch_size,
+                num_heads=num_heads,
+                kv_num_heads=kv_num_heads,
+                head_size=head_size,
+                q_sequence_length=seq_len,
+                kv_sequence_length=seq_len,
+                past_kv_sequence_length=past_len,
+                buffer_sequence_length=cap,
+                rotary=False,
+                k_quant_type=k_qt,
+                v_quant_type=v_qt,
+                kv_cache_type="int8",
+                kv_cache_bit_width=8,
+                share_buffer=True,
+                share_kv_scale=False,
+            )
+            model_bytes = create_group_query_attention_graph_past(
+                config,
+                ort_type=TensorProto.FLOAT16,
+                share_buffer=True,
+            )
+            sess = InferenceSession(model_bytes, providers=["CUDAExecutionProvider"])
+            pk = numpy.zeros((batch_size, kv_num_heads, cap, head_size), dtype=numpy.int8)
+            pv = numpy.zeros((batch_size, kv_num_heads, cap, head_size), dtype=numpy.int8)
+            outs = sess.run(
+                None,
+                {
+                    "query": q_np,
+                    "key": k_np,
+                    "value": v_np,
+                    "past_key": pk,
+                    "past_value": pv,
+                    "seqlens_k": numpy.array([past_len], dtype=numpy.int32),
+                    "total_sequence_length": numpy.array([past_len + 1], dtype=numpy.int32),
+                    "k_scale": ks,
+                    "v_scale": vs,
+                },
+            )
+            present_k_row = outs[1][0, :, past_len, :]
+            present_v_row = outs[2][0, :, past_len, :]
+            k_scale_ref = ks.reshape(kv_num_heads, head_size) if k_qt == "PER_CHANNEL" else ks
+            v_scale_ref = vs.reshape(kv_num_heads, head_size) if v_qt == "PER_CHANNEL" else vs
+            k_ref = numpy.clip(
+                numpy.rint(k_np.reshape(kv_num_heads, head_size).astype(numpy.float32) / k_scale_ref), -128, 127
+            ).astype(numpy.int8)
+            v_ref = numpy.clip(
+                numpy.rint(v_np.reshape(kv_num_heads, head_size).astype(numpy.float32) / v_scale_ref), -128, 127
+            ).astype(numpy.int8)
+            self.assertLessEqual(int(numpy.max(numpy.abs(present_k_row.astype(int) - k_ref.astype(int)))), 1)
+            self.assertLessEqual(int(numpy.max(numpy.abs(present_v_row.astype(int) - v_ref.astype(int)))), 1)
+
+        # 3. Undersized and wrong-axis (equal-element-count) PER_CHANNEL scale shapes must be rejected.
+        bad_bs = 2
+        bad_cfg = GQAConfig(
+            batch_size=bad_bs,
+            num_heads=num_heads,
+            kv_num_heads=kv_num_heads,
+            head_size=head_size,
+            q_sequence_length=seq_len,
+            kv_sequence_length=seq_len,
+            past_kv_sequence_length=past_len,
+            buffer_sequence_length=cap,
+            rotary=False,
+            k_quant_type="PER_TENSOR",
+            v_quant_type="PER_CHANNEL",
+            kv_cache_type="int8",
+            kv_cache_bit_width=8,
+            share_buffer=True,
+            share_kv_scale=False,
+        )
+        bad_model_bytes = create_group_query_attention_graph_past(
+            bad_cfg, ort_type=TensorProto.FLOAT16, share_buffer=True
+        )
+        bad_sess = InferenceSession(bad_model_bytes, providers=["CUDAExecutionProvider"])
+        bad_base_feeds = {
+            "query": numpy.zeros((bad_bs, seq_len, num_heads * head_size), dtype=numpy.float16),
+            "key": numpy.zeros((bad_bs, seq_len, kv_num_heads * head_size), dtype=numpy.float16),
+            "value": numpy.zeros((bad_bs, seq_len, kv_num_heads * head_size), dtype=numpy.float16),
+            "past_key": numpy.zeros((bad_bs, kv_num_heads, cap, head_size), dtype=numpy.int8),
+            "past_value": numpy.zeros((bad_bs, kv_num_heads, cap, head_size), dtype=numpy.int8),
+            "seqlens_k": numpy.full((bad_bs,), past_len, dtype=numpy.int32),
+            "total_sequence_length": numpy.array([past_len + 1], dtype=numpy.int32),
+            "k_scale": per_tens,
+        }
+        for bad_v_shape in (
+            (head_size,),  # undersized
+            (bad_bs, 1, 1, head_size),  # equal element count, wrong (batch) axis
+            (1, 1, kv_num_heads, head_size),  # equal element count, wrong (seq) axis
+            (head_size, kv_num_heads),  # equal element count, transposed
+        ):
+            with self.assertRaisesRegex(Exception, "v_scale with PER_CHANNEL quantization must have shape"):
+                bad_sess.run(None, {**bad_base_feeds, "v_scale": numpy.ones(bad_v_shape, dtype=numpy.float32)})
+
+        # 4. Mismatched KV quantization mode vs cache storage type must be rejected (no GPU null-pointer dereference).
+        def build_quant_mode_model(cache_ort_type, k_qt, v_qt, include_k_scale, include_v_scale):
+            node_inputs = [
+                "query",
+                "key",
+                "value",
+                "past_key",
+                "past_value",
+                "seqlens_k",
+                "total_sequence_length",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "k_scale" if include_k_scale else "",
+                "v_scale" if include_v_scale else "",
+            ]
+            while node_inputs and node_inputs[-1] == "":
+                node_inputs.pop()
+            attrs = {
+                "num_heads": num_heads,
+                "kv_num_heads": kv_num_heads,
+                "k_quant_type": k_qt,
+                "v_quant_type": v_qt,
+                "causal": 1,
+            }
+            if cache_ort_type == TensorProto.INT8:
+                attrs["kv_cache_bit_width"] = 8
+            node = helper.make_node(
+                "GroupQueryAttention",
+                inputs=node_inputs,
+                outputs=["output", "present_key", "present_value"],
+                name="GroupQueryAttention_QuantModeValidation",
+                domain="com.microsoft",
+                **attrs,
+            )
+            graph_inputs = [
+                helper.make_tensor_value_info(
+                    "query", TensorProto.FLOAT16, [batch_size, seq_len, num_heads * head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "key", TensorProto.FLOAT16, [batch_size, seq_len, kv_num_heads * head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "value", TensorProto.FLOAT16, [batch_size, seq_len, kv_num_heads * head_size]
+                ),
+                helper.make_tensor_value_info("past_key", cache_ort_type, [batch_size, kv_num_heads, cap, head_size]),
+                helper.make_tensor_value_info("past_value", cache_ort_type, [batch_size, kv_num_heads, cap, head_size]),
+                helper.make_tensor_value_info("seqlens_k", TensorProto.INT32, [batch_size]),
+                helper.make_tensor_value_info("total_sequence_length", TensorProto.INT32, [1]),
+            ]
+            if include_k_scale:
+                graph_inputs.append(helper.make_tensor_value_info("k_scale", TensorProto.FLOAT, None))
+            if include_v_scale:
+                graph_inputs.append(helper.make_tensor_value_info("v_scale", TensorProto.FLOAT, None))
+            graph_outputs = [
+                helper.make_tensor_value_info(
+                    "output", TensorProto.FLOAT16, [batch_size, seq_len, num_heads * head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "present_key", cache_ort_type, [batch_size, kv_num_heads, cap, head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "present_value", cache_ort_type, [batch_size, kv_num_heads, cap, head_size]
+                ),
+            ]
+            graph = helper.make_graph([node], "GQA_QuantModeValidation", graph_inputs, graph_outputs)
+            return helper.make_model(
+                graph, opset_imports=[helper.make_opsetid("", 26), helper.make_opsetid("com.microsoft", 1)]
+            ).SerializeToString()
+
+        mismatch_cases = [
+            (TensorProto.INT8, numpy.int8, "PER_CHANNEL", "NONE", per_chan, None, "quantized KV cache requires both"),
+            (TensorProto.INT8, numpy.int8, "NONE", "PER_CHANNEL", None, per_chan, "quantized KV cache requires both"),
+            (TensorProto.INT8, numpy.int8, "NONE", "NONE", None, None, "quantized KV cache requires both"),
+            (
+                TensorProto.FLOAT16,
+                numpy.float16,
+                "PER_TENSOR",
+                "PER_TENSOR",
+                per_tens,
+                per_tens,
+                "unquantized KV cache requires both",
+            ),
+        ]
+        for cache_ort_type, cache_np_dtype, k_qt, v_qt, ks_val, vs_val, err_pat in mismatch_cases:
+            m_bytes = build_quant_mode_model(cache_ort_type, k_qt, v_qt, ks_val is not None, vs_val is not None)
+            m_sess = InferenceSession(m_bytes, providers=["CUDAExecutionProvider"])
+            m_feeds = {
+                "query": q_np,
+                "key": k_np,
+                "value": v_np,
+                "past_key": numpy.zeros((batch_size, kv_num_heads, cap, head_size), dtype=cache_np_dtype),
+                "past_value": numpy.zeros((batch_size, kv_num_heads, cap, head_size), dtype=cache_np_dtype),
+                "seqlens_k": numpy.array([past_len], dtype=numpy.int32),
+                "total_sequence_length": numpy.array([past_len + 1], dtype=numpy.int32),
+            }
+            if ks_val is not None:
+                m_feeds["k_scale"] = ks_val
+            if vs_val is not None:
+                m_feeds["v_scale"] = vs_val
+            with self.assertRaisesRegex(Exception, err_pat):
+                m_sess.run(None, m_feeds)
+
+    @unittest.skipIf(not has_flash_attention(), "Flash Attention is not available.")
+    def test_flash_grouped_decode_parity(self):
+        """Parity tests for zero-transpose grouped-head FlashAttention decode (seqlenq_ngroups_swapped)."""
+        if not has_cuda_provider():
+            self.skipTest("CUDA required")
+        if not has_sdpa_kernel("FLASH_ATTENTION"):
+            self.skipTest("Flash Attention kernel not available")
+
+        def assert_head_contrast(out_arr, bs, h_q, h_kv, dim):
+            grouped = out_arr.astype(numpy.float32).reshape(bs, 1, h_kv, h_q // h_kv, dim)
+            bcast = numpy.broadcast_to(grouped[:, :, :, :1, :], grouped.shape)
+            reversed_heads = grouped[:, :, :, ::-1, :]
+            self.assertGreater(
+                float(numpy.max(numpy.abs(grouped - bcast))),
+                0.1,
+                "Test inputs lack sufficient contrast to distinguish within-group head broadcast.",
+            )
+            self.assertGreater(
+                float(numpy.max(numpy.abs(grouped - reversed_heads))),
+                0.1,
+                "Test inputs lack sufficient contrast to distinguish within-group head reversal.",
+            )
+
+        with (
+            scoped_env_var("ORT_ENABLE_XQA", "0"),
+            scoped_env_var("ORT_ENABLE_CUDNN_FLASH_ATTENTION", "0"),
+            scoped_env_var("ORT_DISABLE_FLASH_ATTENTION", "0"),
+            scoped_env_var("ORT_DISABLE_FLASH_DECODE", "0"),
+            scoped_env_var("ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO", "1"),
+        ):
+            cases = [
+                # (batch, num_heads, kv_heads, head_size, past_len, packed, rotary, interleaved, softcap, qk_norm, smooth, dtype)
+                # Single-split grouped decode (ctx=64, num_splits=1)
+                (1, 12, 2, 128, 63, False, True, False, 0.0, False, False, torch.float16),
+                # Multi-split grouped decode across packed/unpacked, softcap, QK-norm, smooth_softmax (D=128 stays active on quick_build)
+                (1, 12, 2, 128, 1023, False, True, False, 0.0, False, False, torch.float16),
+                (2, 16, 4, 128, 511, False, True, False, 30.0, True, False, torch.bfloat16),
+                (1, 8, 2, 128, 2047, True, True, False, 0.0, False, True, torch.float16),
+            ]
+            if not quick_build:
+                cases.extend(
+                    [
+                        (2, 12, 4, 96, 511, True, True, True, 0.0, False, False, torch.float16),
+                        (1, 16, 2, 160, 1023, False, False, False, 0.0, False, False, torch.float16),
+                        (1, 16, 2, 224, 1023, False, False, False, 0.0, False, False, torch.float16),
+                        (1, 8, 2, 64, 2047, True, True, False, 0.0, False, True, torch.float16),
+                    ]
+                )
+            for (
+                batch_size,
+                num_heads,
+                kv_num_heads,
+                head_size,
+                past_len,
+                packed,
+                rotary,
+                interleaved,
+                softcap,
+                qk_norm,
+                smooth,
+                torch_type,
+            ) in cases:
+                ort_type = TensorProto.BFLOAT16 if torch_type == torch.bfloat16 else TensorProto.FLOAT16
+                config = GQAConfig(
+                    batch_size=batch_size,
+                    num_heads=num_heads,
+                    kv_num_heads=kv_num_heads,
+                    head_size=head_size,
+                    q_sequence_length=1,
+                    kv_sequence_length=1,
+                    past_kv_sequence_length=past_len,
+                    buffer_sequence_length=past_len + 1,
+                    packed=packed,
+                    rotary=rotary,
+                    rotary_interleaved=interleaved,
+                    softcap=softcap,
+                    has_qk_norm=qk_norm,
+                    use_smooth_softmax=smooth,
+                    share_buffer=True,
+                )
+                with CaptureStdout() as captured:
+                    parity_check_gqa_past(
+                        config=config,
+                        ep="CUDAExecutionProvider",
+                        device="cuda",
+                        torch_type=torch_type,
+                        ort_type=ort_type,
+                        causal=True,
+                        rtol=2e-2 if torch_type == torch.bfloat16 else 1e-2,
+                        atol=2e-2 if torch_type == torch.bfloat16 else 1e-2,
+                        std=1.0,
+                    )
+                debug_text = captured.output.decode(errors="replace")
+                self.assertIn("SdpaKernel=FLASH_ATTENTION", debug_text)
+                self.assertIn("GroupedFlashDecode=1", debug_text)
+
+            # Single-token decode with query_seqlens must bypass grouped decode and match reference.
+            # Use unit-std (high-contrast) inputs so distinct heads attend to distinct keys/values.
+            rng = numpy.random.default_rng(777)
+            batch_size, num_heads, kv_num_heads, head_size, past_len, cap = 2, 8, 2, 128, 255, 256
+            q_np = rng.standard_normal((batch_size, 1, num_heads * head_size)).astype(numpy.float16)
+            k_np = rng.standard_normal((batch_size, 1, kv_num_heads * head_size)).astype(numpy.float16)
+            v_np = rng.standard_normal((batch_size, 1, kv_num_heads * head_size)).astype(numpy.float16)
+            pk_np = rng.standard_normal((batch_size, kv_num_heads, cap, head_size)).astype(numpy.float16)
+            pv_np = rng.standard_normal((batch_size, kv_num_heads, cap, head_size)).astype(numpy.float16)
+            seqlens_k = numpy.array([past_len, past_len - 10], dtype=numpy.int32)
+            total_seq = numpy.array([cap], dtype=numpy.int32)
+            q_seqlens = numpy.array([1, 1], dtype=numpy.int32)
+            q_cfg_base = GQAConfig(
+                batch_size=batch_size,
+                num_heads=num_heads,
+                kv_num_heads=kv_num_heads,
+                head_size=head_size,
+                q_sequence_length=1,
+                kv_sequence_length=1,
+                past_kv_sequence_length=past_len,
+                buffer_sequence_length=cap,
+                share_buffer=True,
+            )
+            q_cfg_qs = GQAConfig(
+                batch_size=batch_size,
+                num_heads=num_heads,
+                kv_num_heads=kv_num_heads,
+                head_size=head_size,
+                q_sequence_length=1,
+                kv_sequence_length=1,
+                past_kv_sequence_length=past_len,
+                buffer_sequence_length=cap,
+                share_buffer=True,
+                has_query_seqlens=True,
+            )
+            sess_base = InferenceSession(
+                create_group_query_attention_graph_past(q_cfg_base, TensorProto.FLOAT16, share_buffer=True),
+                providers=["CUDAExecutionProvider"],
+            )
+            sess_qs = InferenceSession(
+                create_group_query_attention_graph_past(q_cfg_qs, TensorProto.FLOAT16, share_buffer=True),
+                providers=["CUDAExecutionProvider"],
+            )
+            with CaptureStdout() as cap_base:
+                out_base = sess_base.run(
+                    None,
+                    {
+                        "query": q_np,
+                        "key": k_np,
+                        "value": v_np,
+                        "past_key": pk_np.copy(),
+                        "past_value": pv_np.copy(),
+                        "seqlens_k": seqlens_k,
+                        "total_sequence_length": total_seq,
+                    },
+                )[0]
+            base_debug = cap_base.output.decode(errors="replace")
+            self.assertIn("SdpaKernel=FLASH_ATTENTION", base_debug)
+            self.assertIn("GroupedFlashDecode=1", base_debug)
+            assert_head_contrast(out_base, batch_size, num_heads, kv_num_heads, head_size)
+
+            with CaptureStdout() as cap_qs:
+                out_qs = sess_qs.run(
+                    None,
+                    {
+                        "query": q_np,
+                        "key": k_np,
+                        "value": v_np,
+                        "past_key": pk_np.copy(),
+                        "past_value": pv_np.copy(),
+                        "seqlens_k": seqlens_k,
+                        "total_sequence_length": total_seq,
+                        "query_seqlens": q_seqlens,
+                    },
+                )[0]
+            qs_debug = cap_qs.output.decode(errors="replace")
+            self.assertIn("SdpaKernel=FLASH_ATTENTION", qs_debug)
+            self.assertIn("GroupedFlashDecode=0", qs_debug)
+            numpy.testing.assert_allclose(out_qs, out_base, rtol=1e-2, atol=1e-2)
+
+            # Global-attention idle/active query_seqlens=[0, 1] check: batch 0's sentinel output
+            # and KV cache must remain untouched while batch 1 matches active single-token decode.
+            q_idle_t = torch.from_numpy(q_np.copy()).cuda()
+            k_idle_t = torch.from_numpy(k_np.copy()).cuda()
+            v_idle_t = torch.from_numpy(v_np.copy()).cuda()
+            pk_idle_t = torch.from_numpy(pk_np.copy()).cuda()
+            pv_idle_t = torch.from_numpy(pv_np.copy()).cuda()
+            seq_idle_t = torch.from_numpy(seqlens_k.copy()).cuda()
+            qseq_idle_t = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+            out_idle_t = torch.full((batch_size, 1, num_heads * head_size), 17.0, dtype=torch.float16, device="cuda")
+            pk_idle_before = pk_idle_t[0].clone()
+            pv_idle_before = pv_idle_t[0].clone()
+            io_idle = sess_qs.io_binding()
+            io_idle.bind_input("query", "cuda", 0, numpy.float16, q_idle_t.shape, q_idle_t.data_ptr())
+            io_idle.bind_input("key", "cuda", 0, numpy.float16, k_idle_t.shape, k_idle_t.data_ptr())
+            io_idle.bind_input("value", "cuda", 0, numpy.float16, v_idle_t.shape, v_idle_t.data_ptr())
+            io_idle.bind_input("past_key", "cuda", 0, numpy.float16, pk_idle_t.shape, pk_idle_t.data_ptr())
+            io_idle.bind_input("past_value", "cuda", 0, numpy.float16, pv_idle_t.shape, pv_idle_t.data_ptr())
+            io_idle.bind_input("seqlens_k", "cuda", 0, numpy.int32, seq_idle_t.shape, seq_idle_t.data_ptr())
+            io_idle.bind_cpu_input("total_sequence_length", total_seq)
+            io_idle.bind_input("query_seqlens", "cuda", 0, numpy.int32, qseq_idle_t.shape, qseq_idle_t.data_ptr())
+            io_idle.bind_output("output", "cuda", 0, numpy.float16, out_idle_t.shape, out_idle_t.data_ptr())
+            io_idle.bind_output("present_key", "cuda", 0, numpy.float16, pk_idle_t.shape, pk_idle_t.data_ptr())
+            io_idle.bind_output("present_value", "cuda", 0, numpy.float16, pv_idle_t.shape, pv_idle_t.data_ptr())
+            io_idle.synchronize_inputs()
+            with CaptureStdout() as cap_idle:
+                sess_qs.run_with_iobinding(io_idle)
+            io_idle.synchronize_outputs()
+            idle_debug = cap_idle.output.decode(errors="replace")
+            self.assertIn("SdpaKernel=FLASH_ATTENTION", idle_debug)
+            self.assertIn("GroupedFlashDecode=0", idle_debug)
+            self.assertTrue(torch.all(out_idle_t[0] == 17.0))
+            torch.testing.assert_close(pk_idle_t[0], pk_idle_before, rtol=0, atol=0)
+            torch.testing.assert_close(pv_idle_t[0], pv_idle_before, rtol=0, atol=0)
+            numpy.testing.assert_allclose(out_idle_t[1].cpu().numpy(), out_base[1], rtol=1e-2, atol=1e-2)
+            numpy.testing.assert_array_equal(
+                pk_idle_t[1, :, int(seqlens_k[1]), :].cpu().numpy(),
+                k_np[1, 0].reshape(kv_num_heads, head_size),
+            )
+            numpy.testing.assert_array_equal(
+                pv_idle_t[1, :, int(seqlens_k[1]), :].cpu().numpy(),
+                v_np[1, 0].reshape(kv_num_heads, head_size),
+            )
+
+            # CUDA Graph capture + replay with grouped decode: mutate bound inputs and seqlens_k in place
+            # after capture, poison out_t with NaNs, and verify replay matches a fresh eager run.
+            cg_model = create_group_query_attention_graph_past(q_cfg_base, TensorProto.FLOAT16, share_buffer=True)
+            cg_sess = InferenceSession(
+                cg_model,
+                providers=[("CUDAExecutionProvider", {"enable_cuda_graph": "1"})],
+            )
+            q_t = torch.from_numpy(q_np.copy()).cuda()
+            k_t = torch.from_numpy(k_np.copy()).cuda()
+            v_t = torch.from_numpy(v_np.copy()).cuda()
+            pk_t = torch.from_numpy(pk_np.copy()).cuda()
+            pv_t = torch.from_numpy(pv_np.copy()).cuda()
+            seq_t = torch.from_numpy(seqlens_k.copy()).cuda()
+            out_t = torch.full((batch_size, 1, num_heads * head_size), float("nan"), dtype=torch.float16, device="cuda")
+            io = cg_sess.io_binding()
+            io.bind_input("query", "cuda", 0, numpy.float16, q_t.shape, q_t.data_ptr())
+            io.bind_input("key", "cuda", 0, numpy.float16, k_t.shape, k_t.data_ptr())
+            io.bind_input("value", "cuda", 0, numpy.float16, v_t.shape, v_t.data_ptr())
+            io.bind_input("past_key", "cuda", 0, numpy.float16, pk_t.shape, pk_t.data_ptr())
+            io.bind_input("past_value", "cuda", 0, numpy.float16, pv_t.shape, pv_t.data_ptr())
+            io.bind_input("seqlens_k", "cuda", 0, numpy.int32, seq_t.shape, seq_t.data_ptr())
+            io.bind_cpu_input("total_sequence_length", total_seq)
+            io.bind_output("output", "cuda", 0, numpy.float16, out_t.shape, out_t.data_ptr())
+            io.bind_output("present_key", "cuda", 0, numpy.float16, pk_t.shape, pk_t.data_ptr())
+            io.bind_output("present_value", "cuda", 0, numpy.float16, pv_t.shape, pv_t.data_ptr())
+
+            # Calls 1-3: warm-up runs (default min_num_runs_before_cuda_graph_capture=2) + graph capture.
+            cg_warmup_debug = []
+            for _ in range(3):
+                pk_t.copy_(torch.from_numpy(pk_np))
+                pv_t.copy_(torch.from_numpy(pv_np))
+                out_t.fill_(float("nan"))
+                io.synchronize_inputs()
+                with CaptureStdout() as cap_cg:
+                    cg_sess.run_with_iobinding(io)
+                io.synchronize_outputs()
+                cg_warmup_debug.append(cap_cg.output.decode(errors="replace"))
+            combined_warmup_debug = "\n".join(cg_warmup_debug)
+            cg_warmup_kernels = re.findall(r"SdpaKernel=([A-Z_]+)", combined_warmup_debug)
+            self.assertGreaterEqual(len(cg_warmup_kernels), 1)
+            self.assertEqual(set(cg_warmup_kernels), {"FLASH_ATTENTION"})
+            self.assertIn("GroupedFlashDecode=1", combined_warmup_debug)
+            numpy.testing.assert_allclose(out_t.cpu().numpy(), out_base, rtol=1e-2, atol=1e-2)
+
+            # Mutate all bound device inputs and seqlens_k in place and poison out_t with NaNs.
+            q_np2 = rng.standard_normal((batch_size, 1, num_heads * head_size)).astype(numpy.float16)
+            k_np2 = rng.standard_normal((batch_size, 1, kv_num_heads * head_size)).astype(numpy.float16)
+            v_np2 = rng.standard_normal((batch_size, 1, kv_num_heads * head_size)).astype(numpy.float16)
+            pk_np2 = rng.standard_normal((batch_size, kv_num_heads, cap, head_size)).astype(numpy.float16)
+            pv_np2 = rng.standard_normal((batch_size, kv_num_heads, cap, head_size)).astype(numpy.float16)
+            seqlens_k2 = numpy.array([past_len - 17, past_len - 3], dtype=numpy.int32)
+            q_t.copy_(torch.from_numpy(q_np2))
+            k_t.copy_(torch.from_numpy(k_np2))
+            v_t.copy_(torch.from_numpy(v_np2))
+            pk_t.copy_(torch.from_numpy(pk_np2))
+            pv_t.copy_(torch.from_numpy(pv_np2))
+            seq_t.copy_(torch.from_numpy(seqlens_k2))
+            out_t.fill_(float("nan"))
+
+            # Call 4: CUDA Graph replay (must log zero kernel launches and overwrite NaN output).
+            io.synchronize_inputs()
+            with CaptureStdout() as cap_cg_replay:
+                cg_sess.run_with_iobinding(io)
+            io.synchronize_outputs()
+            cg_replay_debug = cap_cg_replay.output.decode(errors="replace")
+            self.assertEqual(re.findall(r"SdpaKernel=([A-Z_]+)", cg_replay_debug), [])
+
+            out_base2 = sess_base.run(
+                None,
+                {
+                    "query": q_np2,
+                    "key": k_np2,
+                    "value": v_np2,
+                    "past_key": pk_np2.copy(),
+                    "past_value": pv_np2.copy(),
+                    "seqlens_k": seqlens_k2,
+                    "total_sequence_length": total_seq,
+                },
+            )[0]
+            assert_head_contrast(out_base2, batch_size, num_heads, kv_num_heads, head_size)
+            self.assertGreater(
+                float(numpy.max(numpy.abs(out_base2.astype(numpy.float32) - out_base.astype(numpy.float32)))),
+                0.1,
+            )
+            numpy.testing.assert_allclose(out_t.cpu().numpy(), out_base2, rtol=1e-2, atol=1e-2)
+
+    @unittest.skipIf(not has_flash_attention(), "Flash Attention is not available.")
+    def test_prompt_memset_skip_preserves_zero_padded_present(self):
+        """Regression test: skipping CopyPastToPresent memset on full-overwrite prompt still zeroes padded KV tail."""
+        if not has_cuda_provider():
+            self.skipTest("CUDA required")
+        if not has_sdpa_kernel("FLASH_ATTENTION"):
+            self.skipTest("Flash Attention kernel not available")
+
+        rng = numpy.random.default_rng(404)
+        batch_size, seq_len, num_heads, kv_num_heads, head_size = 2, 32, 8, 2, 128
+        node = helper.make_node(
+            "GroupQueryAttention",
+            inputs=["query", "key", "value", "", "", "seqlens_k", "total_sequence_length"],
+            outputs=["output", "present_key", "present_value"],
+            domain="com.microsoft",
+            num_heads=num_heads,
+            kv_num_heads=kv_num_heads,
+        )
+        graph = helper.make_graph(
+            [node],
+            "GQA_Prompt_NoPast",
+            [
+                helper.make_tensor_value_info(
+                    "query", TensorProto.FLOAT16, [batch_size, seq_len, num_heads * head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "key", TensorProto.FLOAT16, [batch_size, seq_len, kv_num_heads * head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "value", TensorProto.FLOAT16, [batch_size, seq_len, kv_num_heads * head_size]
+                ),
+                helper.make_tensor_value_info("seqlens_k", TensorProto.INT32, [batch_size]),
+                helper.make_tensor_value_info("total_sequence_length", TensorProto.INT32, [1]),
+            ],
+            [
+                helper.make_tensor_value_info(
+                    "output", TensorProto.FLOAT16, [batch_size, seq_len, num_heads * head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "present_key", TensorProto.FLOAT16, [batch_size, kv_num_heads, seq_len, head_size]
+                ),
+                helper.make_tensor_value_info(
+                    "present_value", TensorProto.FLOAT16, [batch_size, kv_num_heads, seq_len, head_size]
+                ),
+            ],
+        )
+        model_bytes = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        ).SerializeToString()
+        with (
+            scoped_env_var("ORT_ENABLE_XQA", "0"),
+            scoped_env_var("ORT_ENABLE_CUDNN_FLASH_ATTENTION", "0"),
+            scoped_env_var("ORT_DISABLE_FLASH_ATTENTION", "0"),
+            scoped_env_var("ORT_DISABLE_FLASH_DECODE", "0"),
+        ):
+            sess = InferenceSession(model_bytes, providers=["CUDAExecutionProvider"])
+            q_np = rng.standard_normal((batch_size, seq_len, num_heads * head_size)).astype(numpy.float16)
+            k_np = rng.standard_normal((batch_size, seq_len, kv_num_heads * head_size)).astype(numpy.float16)
+            v_np = rng.standard_normal((batch_size, seq_len, kv_num_heads * head_size)).astype(numpy.float16)
+            # Pre-poison output buffers on GPU to prove UnpackRoPEAppend explicitly zeroes padded rows [16:32] of batch 0.
+            out_t = torch.full((batch_size, seq_len, num_heads * head_size), 7.0, dtype=torch.float16, device="cuda")
+            pk_t = torch.full((batch_size, kv_num_heads, seq_len, head_size), 7.0, dtype=torch.float16, device="cuda")
+            pv_t = torch.full((batch_size, kv_num_heads, seq_len, head_size), 7.0, dtype=torch.float16, device="cuda")
+            q_t = torch.from_numpy(q_np).cuda()
+            k_t = torch.from_numpy(k_np).cuda()
+            v_t = torch.from_numpy(v_np).cuda()
+            seq_t = torch.tensor([15, 31], dtype=torch.int32, device="cuda")
+            io = sess.io_binding()
+            io.bind_input("query", "cuda", 0, numpy.float16, q_t.shape, q_t.data_ptr())
+            io.bind_input("key", "cuda", 0, numpy.float16, k_t.shape, k_t.data_ptr())
+            io.bind_input("value", "cuda", 0, numpy.float16, v_t.shape, v_t.data_ptr())
+            io.bind_input("seqlens_k", "cuda", 0, numpy.int32, seq_t.shape, seq_t.data_ptr())
+            io.bind_cpu_input("total_sequence_length", numpy.array([seq_len], dtype=numpy.int32))
+            io.bind_output("output", "cuda", 0, numpy.float16, out_t.shape, out_t.data_ptr())
+            io.bind_output("present_key", "cuda", 0, numpy.float16, pk_t.shape, pk_t.data_ptr())
+            io.bind_output("present_value", "cuda", 0, numpy.float16, pv_t.shape, pv_t.data_ptr())
+            io.synchronize_inputs()
+            sess.run_with_iobinding(io)
+            io.synchronize_outputs()
+            pk_cpu = pk_t.cpu().numpy()
+            pv_cpu = pv_t.cpu().numpy()
+            numpy.testing.assert_array_equal(pk_cpu[0, :, 16:, :], 0.0)
+            numpy.testing.assert_array_equal(pv_cpu[0, :, 16:, :], 0.0)
+
     def test_gqa_rope_separate_qkv_bug(self):
         """
         Regression test for separate QKV + RoPE + FlashAttention bug.

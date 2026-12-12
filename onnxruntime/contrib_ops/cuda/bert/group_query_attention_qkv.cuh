@@ -82,7 +82,8 @@ __global__ void UnpackRoPEAppend(
     const int64_t* position_ids,
     const bool interleaved,
     const bool is_cache_bnsh,
-    const bool per_channel,
+    const bool k_per_channel,
+    const bool v_per_channel,
     // QK-Norm (per-head Q/K RMSNorm) weights of shape (head_size,), shared across heads.
     // nullptr disables normalization for the corresponding head type; V heads are never normalized.
     const T* q_norm_weight,
@@ -94,10 +95,11 @@ __global__ void UnpackRoPEAppend(
 
   // Determine grid coordinates:
   // - s: current sequence index (within the new tokens batch)
-  // - head_idx: global head index (0 to num_heads + 2*kv_num_heads - 1)
+  // - head_idx: global head index (0 to num_heads + 2*kv_num_heads - 1);
+  //   when unpacked_q == nullptr, query blocks are omitted and blockIdx.y covers K and V only.
   // - b: batch index
   const int s = blockIdx.x;
-  const int head_idx = blockIdx.y;
+  const int head_idx = (unpacked_q == nullptr ? num_heads : 0) + blockIdx.y;
   const int b = blockIdx.z;
   // Each block owns one token/head. Return uniformly before any input, weight, position or scale
   // loads, and before all QK-Norm/RoPE barriers. Never write query padding into the resident cache.
@@ -318,13 +320,14 @@ __global__ void UnpackRoPEAppend(
           } else if constexpr (BIT_WIDTH == 8) {
             // 8-bit quantization: either INT8 or FP8 E4M3 based on cache type U
             const float* scale_buffer = (head_type == KEY) ? k_scale : v_scale;
+            const bool scale_per_channel = (head_type == KEY) ? k_per_channel : v_per_channel;
             uint64_t packed = 0;
 #ifdef USE_FP8_KV_CACHE
             if constexpr (std::is_same<U, __nv_fp8_e4m3>::value) {
               // FP8 E4M3 Quantization: scale and convert to FP8 format
               constexpr float kFp8E4M3Max = 448.0f;
               for (int i = 0; i < elements_per_thread; ++i) {
-                float sc = per_channel ? scale_buffer[n * head_size + h + i] : scale_buffer[0];
+                float sc = scale_per_channel ? scale_buffer[n * head_size + h + i] : scale_buffer[0];
                 float scaled_val = min(kFp8E4M3Max, max(-kFp8E4M3Max, static_cast<float>(vals[i]) * (sc == 0.0f ? 0.0f : 1.0f / sc)));
                 __nv_fp8_e4m3 fp8_val = __nv_fp8_e4m3(scaled_val);
                 packed |= (static_cast<uint64_t>(*reinterpret_cast<uint8_t*>(&fp8_val)) << (i * 8));
@@ -334,7 +337,7 @@ __global__ void UnpackRoPEAppend(
             {
               // INT8 Quantization: round and clamp to [-128, 127]
               for (int i = 0; i < elements_per_thread; ++i) {
-                float sc = per_channel ? scale_buffer[n * head_size + h + i] : scale_buffer[0];
+                float sc = scale_per_channel ? scale_buffer[n * head_size + h + i] : scale_buffer[0];
                 int8_t q = static_cast<int8_t>(max(-128.0f, min(127.0f, rintf(static_cast<float>(vals[i]) * (sc == 0.0f ? 0.0f : 1.0f / sc)))));
                 packed |= (static_cast<uint64_t>(static_cast<uint8_t>(q)) << (i * 8));
               }
@@ -347,11 +350,12 @@ __global__ void UnpackRoPEAppend(
             constexpr float kInt4Min = -8.0f;
             constexpr float kInt4Max = 7.0f;
             const float* scale_buffer = (head_type == KEY) ? k_scale : v_scale;
+            const bool scale_per_channel = (head_type == KEY) ? k_per_channel : v_per_channel;
             uint32_t packed = 0;
             for (int i = 0; i < elements_per_thread / 2; ++i) {
               // Elements are paired as (0,1), (2,3), etc. into single bytes.
-              float s0 = per_channel ? scale_buffer[n * head_size + h + i * 2] : scale_buffer[0];
-              float s1 = per_channel ? scale_buffer[n * head_size + h + i * 2 + 1] : scale_buffer[0];
+              float s0 = scale_per_channel ? scale_buffer[n * head_size + h + i * 2] : scale_buffer[0];
+              float s1 = scale_per_channel ? scale_buffer[n * head_size + h + i * 2 + 1] : scale_buffer[0];
               int8_t q0 = static_cast<int8_t>(max(kInt4Min, min(kInt4Max, rintf(static_cast<float>(vals[i * 2]) * (s0 == 0 ? 0 : 1.0f / s0)))));
               int8_t q1 = static_cast<int8_t>(max(kInt4Min, min(kInt4Max, rintf(static_cast<float>(vals[i * 2 + 1]) * (s1 == 0 ? 0 : 1.0f / s1)))));
               uint8_t p = ((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4);
@@ -378,7 +382,8 @@ Status DispatchUnpackRoPEAppendHeadSize(
     const int rope_max_pos, const int cache_capacity,
     const int* past_seq_lens, const int* cache_past_seq_lens, const int* valid_seq_lens,
     const T* cos_cache, const T* sin_cache, const int rotary_dim,
-    const int64_t* position_ids, const bool interleaved, const bool is_cache_bnsh, const bool per_channel,
+    const int64_t* position_ids, const bool interleaved, const bool is_cache_bnsh,
+    const bool k_per_channel, const bool v_per_channel,
     const T* q_norm_weight, const T* k_norm_weight, const float q_norm_epsilon, const float k_norm_epsilon,
     const int min_first_prompt_length, const int* query_seqlens) {
   if (head_size <= 64) {
@@ -386,28 +391,28 @@ Status DispatchUnpackRoPEAppendHeadSize(
         packed_qkv, query, key, value, unpacked_q, k_cache, v_cache, k_scale, v_scale, q_fold_scale,
         num_heads, kv_num_heads, head_size, d, rope_max_pos, cache_capacity,
         past_seq_lens, cache_past_seq_lens, valid_seq_lens,
-        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, per_channel,
+        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, k_per_channel, v_per_channel,
         q_norm_weight, k_norm_weight, q_norm_epsilon, k_norm_epsilon, min_first_prompt_length, query_seqlens);
   } else if (head_size <= 128) {
     UnpackRoPEAppend<T, U, BIT_WIDTH, 128><<<grid, block, 0, stream>>>(
         packed_qkv, query, key, value, unpacked_q, k_cache, v_cache, k_scale, v_scale, q_fold_scale,
         num_heads, kv_num_heads, head_size, d, rope_max_pos, cache_capacity,
         past_seq_lens, cache_past_seq_lens, valid_seq_lens,
-        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, per_channel,
+        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, k_per_channel, v_per_channel,
         q_norm_weight, k_norm_weight, q_norm_epsilon, k_norm_epsilon, min_first_prompt_length, query_seqlens);
   } else if (head_size <= 256) {
     UnpackRoPEAppend<T, U, BIT_WIDTH, 256><<<grid, block, 0, stream>>>(
         packed_qkv, query, key, value, unpacked_q, k_cache, v_cache, k_scale, v_scale, q_fold_scale,
         num_heads, kv_num_heads, head_size, d, rope_max_pos, cache_capacity,
         past_seq_lens, cache_past_seq_lens, valid_seq_lens,
-        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, per_channel,
+        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, k_per_channel, v_per_channel,
         q_norm_weight, k_norm_weight, q_norm_epsilon, k_norm_epsilon, min_first_prompt_length, query_seqlens);
   } else if (head_size <= 512) {
     UnpackRoPEAppend<T, U, BIT_WIDTH, 512><<<grid, block, 0, stream>>>(
         packed_qkv, query, key, value, unpacked_q, k_cache, v_cache, k_scale, v_scale, q_fold_scale,
         num_heads, kv_num_heads, head_size, d, rope_max_pos, cache_capacity,
         past_seq_lens, cache_past_seq_lens, valid_seq_lens,
-        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, per_channel,
+        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, k_per_channel, v_per_channel,
         q_norm_weight, k_norm_weight, q_norm_epsilon, k_norm_epsilon, min_first_prompt_length, query_seqlens);
   } else {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Head size (", head_size, ") exceeds maximum supported MAX_HEAD_SIZE (512).");
@@ -431,7 +436,7 @@ Status LaunchUnpackRoPEAppend(
     const int* past_seq_lens, const int* cache_past_seq_lens,
     const T* cos_cache, const T* sin_cache,
     const int rotary_dim, const int64_t* position_ids, const bool interleaved,
-    const bool is_cache_bnsh, const KVQuantizationType k_quant_type,
+    const bool is_cache_bnsh, const KVQuantizationType k_quant_type, const KVQuantizationType v_quant_type,
     const T* q_norm_weight, const T* k_norm_weight, const float q_norm_epsilon, const float k_norm_epsilon,
     cudaStream_t stream, const int max_threads_per_block,
     const int* valid_seq_lens = nullptr, const int min_first_prompt_length = 0,
@@ -460,23 +465,25 @@ Status LaunchUnpackRoPEAppend(
 
   const int total_heads = num_heads + 2 * kv_num_heads;
   const int d = total_heads * head_size;
+  const int launch_heads = (unpacked_q == nullptr) ? (2 * kv_num_heads) : total_heads;
 
   const int threads_per_block = (head_size + elements_per_vector - 1) / elements_per_vector;
   if (threads_per_block > max_threads_per_block) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Head size too large for current block configuration.");
   }
 
-  if (total_heads > 65535) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Total heads (", total_heads, ") exceeds CUDA grid limit (65535).");
+  if (launch_heads > 65535) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Total heads (", launch_heads, ") exceeds CUDA grid limit (65535).");
   }
   if (batch_size > 65535) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "batch_size (", batch_size, ") exceeds CUDA grid limit (65535).");
   }
 
-  const dim3 grid(sequence_length, total_heads, batch_size);
+  const dim3 grid(sequence_length, launch_heads, batch_size);
   const dim3 block(threads_per_block);
 
-  bool per_channel = (k_quant_type == KVQuantizationType::PER_CHANNEL);
+  const bool k_per_channel = (k_quant_type == KVQuantizationType::PER_CHANNEL);
+  const bool v_per_channel = (v_quant_type == KVQuantizationType::PER_CHANNEL);
 
   // Dispatch based on cache type U:
   // - std::is_same<T, U>: No quantization (BIT_WIDTH=16)
@@ -488,7 +495,7 @@ Status LaunchUnpackRoPEAppend(
         grid, block, stream, packed_qkv, query, key, value, unpacked_q, k_cache, v_cache,
         k_scale, v_scale, q_fold_scale, num_heads, kv_num_heads, head_size, d, rope_max_pos, cache_capacity,
         past_seq_lens, cache_past_seq_lens, valid_seq_lens,
-        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, per_channel,
+        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, k_per_channel, v_per_channel,
         q_norm_weight, k_norm_weight, q_norm_epsilon, k_norm_epsilon, min_first_prompt_length, query_seqlens);
   } else if constexpr (std::is_same<U, int8_t>::value
 #ifdef USE_FP8_KV_CACHE
@@ -500,7 +507,7 @@ Status LaunchUnpackRoPEAppend(
         grid, block, stream, packed_qkv, query, key, value, unpacked_q, k_cache, v_cache,
         k_scale, v_scale, q_fold_scale, num_heads, kv_num_heads, head_size, d, rope_max_pos, cache_capacity,
         past_seq_lens, cache_past_seq_lens, valid_seq_lens,
-        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, per_channel,
+        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, k_per_channel, v_per_channel,
         q_norm_weight, k_norm_weight, q_norm_epsilon, k_norm_epsilon, min_first_prompt_length, query_seqlens);
 #ifdef USE_INT4_KV_CACHE
   } else if constexpr (std::is_same<U, uint8_t>::value) {
@@ -509,7 +516,7 @@ Status LaunchUnpackRoPEAppend(
         grid, block, stream, packed_qkv, query, key, value, unpacked_q, k_cache, v_cache,
         k_scale, v_scale, q_fold_scale, num_heads, kv_num_heads, head_size, d, rope_max_pos, cache_capacity,
         past_seq_lens, cache_past_seq_lens, valid_seq_lens,
-        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, per_channel,
+        cos_cache, sin_cache, rotary_dim, position_ids, interleaved, is_cache_bnsh, k_per_channel, v_per_channel,
         q_norm_weight, k_norm_weight, q_norm_epsilon, k_norm_epsilon, min_first_prompt_length, query_seqlens);
 #endif
   } else {

@@ -198,11 +198,6 @@ GroupQueryAttention<T, U>::GroupQueryAttention(const OpKernelInfo& info)
   enable_cudnn_flash_attention_ = kIsFp16OrBf16 && kernel_options_->UseCudnnFlashAttention();
   auto_enable_cudnn_flash_attention_ = kIsFp16OrBf16 && kernel_options_->AllowCudnnFlashAttentionAuto();
 
-  if (!disable_flash_attention_) {
-    zeros_ = this->GetScratchBuffer<int>(kZerosCount, nullptr);
-    CUDA_CALL_THROW(cudaMemset(zeros_.get(), 0, kZerosCount * sizeof(int)));
-  }
-
   disable_flash_decode_ = ParseEnvironmentVariableWithDefault<bool>(kDisableFlashDecode, false);
 }
 
@@ -390,6 +385,21 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                            "GroupQueryAttention (CUDA): query_seqlens requires causal=1.");
   }
 
+  constexpr bool is_quantized_cache = !std::is_same_v<T, U>;
+  if constexpr (is_quantized_cache) {
+    if (k_quant_type_ == KVQuantizationType::NONE || v_quant_type_ == KVQuantizationType::NONE) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "GroupQueryAttention (CUDA): quantized KV cache requires both k_quant_type and v_quant_type to be set (not NONE).");
+    }
+  } else {
+    if (k_quant_type_ != KVQuantizationType::NONE || v_quant_type_ != KVQuantizationType::NONE) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "GroupQueryAttention (CUDA): unquantized KV cache requires both k_quant_type and v_quant_type to be NONE.");
+    }
+  }
+
   if (k_quant_type_ != KVQuantizationType::NONE) {
     if (k_scale == nullptr) {
       return ORT_MAKE_STATUS(
@@ -463,6 +473,41 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                                                                 local_window_size_,
                                                                 query_seqlens));
 
+  // Validate KV quantization scale shapes once head_size is known so per-channel kernels
+  // (which index scale[kv_head * head_size + d] contiguously) cannot read out of bounds
+  // or misindex wrong-axis broadcastable shapes.
+  auto validate_kv_scale = [&](const Tensor* scale_tensor, KVQuantizationType quant_type, const char* name) -> Status {
+    if (quant_type == KVQuantizationType::NONE) {
+      return Status::OK();
+    }
+    const TensorShape& shape = scale_tensor->Shape();
+    if (quant_type == KVQuantizationType::PER_TENSOR) {
+      if (shape.Size() != 1) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "GroupQueryAttention (CUDA): ", name,
+                               " with PER_TENSOR quantization must contain 1 element, got shape ", shape, ".");
+      }
+      return Status::OK();
+    }
+    const int64_t kv_heads = static_cast<int64_t>(kv_num_heads_);
+    const int64_t head_dim = static_cast<int64_t>(parameters.head_size);
+    const bool valid_per_channel_shape =
+        (shape.NumDimensions() == 4 && shape[0] == 1 && shape[1] == kv_heads && shape[2] == 1 && shape[3] == head_dim) ||
+        (shape.NumDimensions() == 3 && shape[0] == kv_heads && shape[1] == 1 && shape[2] == head_dim) ||
+        (shape.NumDimensions() == 2 && shape[0] == kv_heads && shape[1] == head_dim) ||
+        (shape.NumDimensions() == 1 && shape[0] == kv_heads * head_dim);
+    if (!valid_per_channel_shape) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "GroupQueryAttention (CUDA): ", name,
+                             " with PER_CHANNEL quantization must have shape [1, ", kv_heads, ", 1, ", head_dim,
+                             "], [", kv_heads, ", 1, ", head_dim, "], [", kv_heads, ", ", head_dim,
+                             "], or [", kv_heads * head_dim, "], got ", shape, ".");
+    }
+    return Status::OK();
+  };
+  ORT_RETURN_IF_ERROR(validate_kv_scale(k_scale, k_quant_type_, "k_scale"));
+  ORT_RETURN_IF_ERROR(validate_kv_scale(v_scale, v_quant_type_, "v_scale"));
+
   // Explicit lengths also distinguish idle (Q=0) from active (Q=1) single-token entries.
   const int* query_seqlens_data = query_seqlens != nullptr ? query_seqlens->Data<int>() : nullptr;
   data.has_query_seqlens = query_seqlens_data != nullptr;
@@ -521,8 +566,6 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   parameters.local_window_size = local_window_size_;
   parameters.is_unidirectional = is_unidirectional_;
   parameters.use_smooth_softmax = use_smooth_softmax_ || head_sink != nullptr;
-  parameters.zeros_count = kZerosCount;
-  parameters.zero_ptr = zeros_.get();
   parameters.k_quant_type = k_quant_type_;
   parameters.v_quant_type = v_quant_type_;
   parameters.kv_cache_bit_width = kv_cache_bit_width_;
@@ -962,6 +1005,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     flash_config.local_window_size = parameters.local_window_size;
     flash_config.multi_processor_count = device_prop.multiProcessorCount;
     flash_config.fast_decode = data.use_flash_attention_fast_decode;
+    flash_config.has_head_sink = head_sink != nullptr;
 
     const auto flash_result = GetGQAFlashWorkspaceRecipe(workspace_problem, flash_config);
     ORT_RETURN_IF_NOT(flash_result.status.IsOK(),
@@ -979,16 +1023,8 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     softmax_lse_accum_buffer = GetScratchBuffer<void>(softmax_lse_accum_bytes, GetComputeStream(context));
     out_accum_buffer = GetScratchBuffer<void>(out_accum_bytes, GetComputeStream(context));
 
-    auto cuda_stream = Stream(context);
-    if (softmax_lse_accum_bytes > 0) {
-      // Initialize to 0 is fine because Flash kernel will write -inf to it if needed.
-      // However, the standard Flash kernel often doesn't zero it globally.
-      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(softmax_lse_accum_buffer.get(), 0, softmax_lse_accum_bytes, cuda_stream));
-    }
-    if (out_accum_bytes > 0) {
-      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(out_accum_buffer.get(), 0, out_accum_bytes, cuda_stream));
-    }
-
+    // compute_attn_1rowblock_splitkv writes every active and empty-split valid row, and
+    // combine_attn_seqk_parallel guards all loads with valid_row, so zeroing is unnecessary.
     data.softmax_lse = reinterpret_cast<CudaT*>(softmax_lse_buffer.get());
     data.softmax_lse_accum = reinterpret_cast<CudaT*>(softmax_lse_accum_buffer.get());
     data.out_accum = reinterpret_cast<CudaT*>(out_accum_buffer.get());
@@ -1155,13 +1191,23 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     } else if (data.use_unfused) {
       selected_backend = "unfused";
     }
+    const bool use_grouped_flash_decode =
+        data.use_flash_attention &&
+        !(parameters.is_first_prompt && is_inputs_quantized) &&
+        CanUseGQAGroupedFlashDecode(parameters.sequence_length,
+                                    parameters.num_heads,
+                                    parameters.kv_num_heads,
+                                    parameters.local_window_size,
+                                    data.has_query_seqlens,
+                                    head_sink != nullptr);
     std::ostringstream dispatch_info;
     dispatch_info << "GroupQueryAttentionDispatch Node=" << this->Node().Name()
                   << " Policy=" << KernelDispatchPolicyName(dispatch_policy_)
                   << " Phase=" << GQAExecutionPhaseName(execution_phase)
                   << " PermittedBackends=" << static_cast<uint32_t>(GetGQAPermittedBackends(execution_phase))
                   << " PastPresentShareBuffer=" << parameters.past_present_share_buffer
-                  << " SelectedBackend=" << selected_backend;
+                  << " SelectedBackend=" << selected_backend
+                  << " GroupedFlashDecode=" << (use_grouped_flash_decode ? 1 : 0);
     std::cout << dispatch_info.str() << std::endl;
   }
 
