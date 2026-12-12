@@ -2267,6 +2267,7 @@ MlasConvDepthwiseFloat_CHW(
 
 #endif
 
+#if defined(MLAS_TARGET_AMD64)
 void
 MlasConvDepthwiseWithMultiplierFloat_CHW(
     const MLAS_CONV_PARAMETERS* Parameters,
@@ -2276,7 +2277,6 @@ MlasConvDepthwiseWithMultiplierFloat_CHW(
     const float* Zeros
     );
 
-#if defined(MLAS_TARGET_AMD64)
 void
 MlasConvDepthwiseMultiplier2CHWKernel7x7S2Avx512F(
     const float* Input,
