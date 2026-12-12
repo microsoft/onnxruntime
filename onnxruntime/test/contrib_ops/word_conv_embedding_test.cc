@@ -164,7 +164,7 @@ TEST(ContribOpTest, WordConvEmbedding_rejects_sequence_rank_one) {
   test.AddInput<float>("C", {3, 1}, {0.0f, 1.0f, 2.0f});
   test.AddOutput<float>("Y", {1, 1}, {0.0f});
 
-  test.Run(OpTester::ExpectResult::kExpectFailure, "Sequence input must have rank greater than 1");
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Sequence input must have rank 2");
 }
 
 TEST(ContribOpTest, WordConvEmbedding_rejects_undersized_bias) {
@@ -191,6 +191,59 @@ TEST(ContribOpTest, WordConvEmbedding_rejects_2d_bias) {
   test.AddOutput<float>("Y", {1, 2}, {0.0f, 0.0f});
 
   test.Run(OpTester::ExpectResult::kExpectFailure, "conv bias B must be a 1-D tensor of length 2");
+}
+
+TEST(ContribOpTest, WordConvEmbedding_rejects_empty_sequence_with_extra_dim) {
+  // Rank-3 sequence with zero elements: seq_len * word_len ints would be read out of bounds.
+  OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
+  test.AddInput<int>("Sequence", {1, 2, 0}, {});
+  test.AddInput<float>("W", {1, 1, 2, 1}, {1.0f, 1.0f});
+  test.AddInput<float>("B", {1}, {0.0f});
+  test.AddInput<float>("C", {3, 1}, {0.0f, 1.0f, 2.0f});
+  test.AddOutput<float>("Y", {1, 1}, {0.0f});
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Sequence input must have rank 2");
+}
+
+TEST(ContribOpTest, WordConvEmbedding_rejects_empty_char_embedding_with_extra_dim) {
+  // Rank-3 char embedding with zero elements: rows of size C[1] would be read out of bounds.
+  OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
+  test.AddInput<int>("Sequence", {1, 2}, {1, 2});
+  test.AddInput<float>("W", {1, 1, 2, 1}, {1.0f, 1.0f});
+  test.AddInput<float>("B", {1}, {0.0f});
+  test.AddInput<float>("C", {3, 1, 0}, {});
+  test.AddOutput<float>("Y", {1, 1}, {0.0f});
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Char embedding input must have rank 2");
+}
+
+TEST(ContribOpTest, WordConvEmbedding_rejects_empty_conv_weight_with_extra_dim) {
+  OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
+  test.AddInput<int>("Sequence", {1, 2}, {1, 2});
+  test.AddInput<float>("W", {1, 1, 2, 1, 0}, {});
+  test.AddInput<float>("B", {1}, {0.0f});
+  test.AddInput<float>("C", {3, 1}, {0.0f, 1.0f, 2.0f});
+  test.AddOutput<float>("Y", {1, 1}, {0.0f});
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Conv weight input must have rank 4");
+}
+
+TEST(ContribOpTest, WordConvEmbedding_rejects_empty_conv_weight_channel) {
+  // W[1] == 0 makes W empty while the GEMM reads M * kW * E floats.
+  OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
+  test.AddInput<int>("Sequence", {1, 2}, {1, 2});
+  test.AddInput<float>("W", {1, 0, 2, 1}, {});
+  test.AddInput<float>("B", {1}, {0.0f});
+  test.AddInput<float>("C", {3, 1}, {0.0f, 1.0f, 2.0f});
+  test.AddOutput<float>("Y", {1, 1}, {0.0f});
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Conv weight dimension 1 must be 1");
+}
+
+TEST(ContribOpTest, WordConvEmbedding_rejects_zero_kernel_width) {
+  OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
+  test.AddInput<int>("Sequence", {1, 2}, {1, 2});
+  test.AddInput<float>("W", {1, 1, 0, 1}, {});
+  test.AddInput<float>("B", {1}, {0.0f});
+  test.AddInput<float>("C", {3, 1}, {0.0f, 1.0f, 2.0f});
+  test.AddOutput<float>("Y", {1, 1}, {0.0f});
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Conv kernel width must be at least 1");
 }
 
 }  // namespace test
