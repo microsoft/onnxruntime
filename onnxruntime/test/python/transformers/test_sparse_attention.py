@@ -540,8 +540,8 @@ def get_simple_test_case(provider: str, has_past_kv: bool):
     device, dtype, _formats = get_provider_support_info(provider, False)
     if provider == "CPUExecutionProvider":
         # A simple case for debugging purpose.
-        max_sequence_length = 16
-        sequence_length = 15
+        max_sequence_length = 64
+        sequence_length = 63
         packed_qkv = False
         config = SparseAttentionConfig(
             batch_size=1,
@@ -551,7 +551,7 @@ def get_simple_test_case(provider: str, has_past_kv: bool):
             num_heads=4,
             kv_num_heads=2,
             head_size=8,
-            sparse_block_size=4,
+            sparse_block_size=16,
             num_layout=2,
             local_blocks=2,
             vert_stride=2,
