@@ -1191,13 +1191,23 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     } else if (data.use_unfused) {
       selected_backend = "unfused";
     }
+    const bool use_grouped_flash_decode =
+        data.use_flash_attention &&
+        !(parameters.is_first_prompt && is_inputs_quantized) &&
+        CanUseGQAGroupedFlashDecode(parameters.sequence_length,
+                                    parameters.num_heads,
+                                    parameters.kv_num_heads,
+                                    parameters.local_window_size,
+                                    data.has_query_seqlens,
+                                    head_sink != nullptr);
     std::ostringstream dispatch_info;
     dispatch_info << "GroupQueryAttentionDispatch Node=" << this->Node().Name()
                   << " Policy=" << KernelDispatchPolicyName(dispatch_policy_)
                   << " Phase=" << GQAExecutionPhaseName(execution_phase)
                   << " PermittedBackends=" << static_cast<uint32_t>(GetGQAPermittedBackends(execution_phase))
                   << " PastPresentShareBuffer=" << parameters.past_present_share_buffer
-                  << " SelectedBackend=" << selected_backend;
+                  << " SelectedBackend=" << selected_backend
+                  << " GroupedFlashDecode=" << (use_grouped_flash_decode ? 1 : 0);
     std::cout << dispatch_info.str() << std::endl;
   }
 

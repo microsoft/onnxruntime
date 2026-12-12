@@ -510,7 +510,7 @@ Status mha_fwd_kvcache(const cudaDeviceProp& dprops,
   const bool use_grouped_decode =
       enable_seqlenq_ngroups_swapped &&
       CanUseGQAGroupedFlashDecode(seqlen_q, num_heads, num_heads_k,
-                                  local_window_size < 0 ? -1 : local_window_size + 1,
+                                  local_window_size < 0 ? int64_t{-1} : static_cast<int64_t>(local_window_size) + 1,
                                   seqused_q != nullptr, head_sink != nullptr) &&
       cache_batch_idx == nullptr &&
       !paged_KV;
