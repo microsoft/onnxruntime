@@ -215,7 +215,7 @@ SQ4BitGemmKernel_BlkSum_CompInt8_avx512vnni(
     const float* QuantAScale,
     const std::byte* QuantBData,
     const float* QuantBScale,
-    const std::byte* /*QuantBZeroPoint*/,
+    const std::byte* QuantBZeroPoint,
     float* C,
     size_t CountM,
     size_t CountN,
@@ -227,6 +227,37 @@ SQ4BitGemmKernel_BlkSum_CompInt8_avx512vnni(
     const float* QuantBBlkSum
 )
 {
+    if (CountM == 1 && QuantBZeroPoint == nullptr) {
+        if (BlkLen == 64) {
+            Q4Int8GemmM1SymBlkLen64Avx512Vnni(
+                QuantA,
+                QuantAScale,
+                ABlockSum,
+                QuantBData,
+                QuantBScale,
+                C,
+                CountN,
+                BlockCountK,
+                Bias
+            );
+            return CountM;
+        }
+        if (BlkLen == 32) {
+            Q4Int8GemmM1SymBlkLen32Avx512Vnni(
+                QuantA,
+                QuantAScale,
+                ABlockSum,
+                QuantBData,
+                QuantBScale,
+                C,
+                CountN,
+                BlockCountK,
+                Bias
+            );
+            return CountM;
+        }
+    }
+
     if (BlkLen == 16) {
         MlasQ4Int8GemmKernelBlkLen16Avx512<true>(
             QuantA,

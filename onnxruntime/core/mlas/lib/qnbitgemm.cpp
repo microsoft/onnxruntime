@@ -1348,7 +1348,15 @@ InitializeWorkspace_CompInt8<float>(
     const size_t BlockCountK = MlasDivRoundup(K, BlkLen);
     const size_t QuantAStride = BlockCountK * Q8BlkSize(BlkLen);
 
-    // TODO: try parallel on BatchN * M threads because BatchN is usually 1.
+    const size_t total_rows = BatchN * M;
+    if (total_rows == 0) {
+        return;
+    }
+    const size_t max_threads = static_cast<size_t>(MlasGetMaximumThreadCount(ThreadPool));
+    // Retain the previous BatchN task count below the row-splitting threshold, and
+    // parallelize across BatchN * M rows above it when there is enough work to amortize dispatch.
+    const size_t num_tasks = (total_rows >= 16 && max_threads > 1) ? std::min(total_rows, max_threads) : BatchN;
+
     // TODO(hasesh): The (BlkBitWidth x A-layout x A-signedness) matrix below is
     // resolved by a hand-rolled cascade because the dispatch exposes both an
     // interleaved-scale (W4-style) and a separate-scale (W8-style) quantize fn,
@@ -1367,16 +1375,17 @@ InitializeWorkspace_CompInt8<float>(
         // W8), force W2 down the W8-compatible branch.
         const bool prefer_compute_blksum = (BlkBitWidth == 2);
         if (QuantizeARow && !prefer_compute_blksum) {
-            MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t gemm_idx) {
-                const auto& data = DataParams[gemm_idx];
-
-                const float* ARowPtr = data.A;
-                std::byte* QuantARowPtr = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
-                for (size_t m = 0; m < M; ++m) {
+            MlasTrySimpleParallel(ThreadPool, static_cast<ptrdiff_t>(num_tasks), [&](ptrdiff_t tid) {
+                const size_t row_begin = (static_cast<size_t>(tid) * total_rows) / num_tasks;
+                const size_t row_end = (static_cast<size_t>(tid + 1) * total_rows) / num_tasks;
+                for (size_t row = row_begin; row < row_end; ++row) {
+                    const size_t gemm_idx = row / M;
+                    const size_t m = row % M;
+                    const auto& data = DataParams[gemm_idx];
+                    const float* ARowPtr = data.A + m * data.lda;
+                    std::byte* QuantARowPtr =
+                        static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride + m * QuantAStride;
                     QuantizeARow(BlkLen, ARowPtr, K, QuantARowPtr);
-
-                    ARowPtr += data.lda;
-                    QuantARowPtr += QuantAStride;
                 }
             });
         } else if (QuantizeARow2) {
@@ -1388,55 +1397,49 @@ InitializeWorkspace_CompInt8<float>(
                 (BlkBitWidth == 2 && GetMlasPlatform().QNBitGemmDispatch->QuantizeARowComputeBlkSum_CompInt8_W2 != nullptr)
                     ? GetMlasPlatform().QNBitGemmDispatch->QuantizeARowComputeBlkSum_CompInt8_W2
                     : QuantizeARow2;
-            MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t gemm_idx) {
-                const auto& data = DataParams[gemm_idx];
-                const float* ARowPtr = data.A;
-                const MLAS_FP16* AFp16RowPtr = data.AFp16;
-                const bool quant_from_fp16 = AFp16RowPtr != nullptr && QuantizeARow2Fp16 != nullptr;
+            MlasTrySimpleParallel(ThreadPool, static_cast<ptrdiff_t>(num_tasks), [&](ptrdiff_t tid) {
+                const size_t row_begin = (static_cast<size_t>(tid) * total_rows) / num_tasks;
+                const size_t row_end = (static_cast<size_t>(tid + 1) * total_rows) / num_tasks;
+                for (size_t row = row_begin; row < row_end; ++row) {
+                    const size_t gemm_idx = row / M;
+                    const size_t m = row % M;
+                    const auto& data = DataParams[gemm_idx];
+                    const bool quant_from_fp16 = data.AFp16 != nullptr && QuantizeARow2Fp16 != nullptr;
 
-                void* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
-                PerGemmQuantAWorkspace quant_a_data(PerGemmWorkspace, M, BlockCountK, BlkLen);
-                std::byte* QuantARowPtr = quant_a_data.QuantData;
-                float* QuantARowScalePtr = quant_a_data.QuantScale;
-                float* QuantARowBlkSum = quant_a_data.BlockSum;
-                for (size_t m = 0; m < M; ++m) {
+                    void* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
+                    PerGemmQuantAWorkspace quant_a_data(PerGemmWorkspace, M, BlockCountK, BlkLen);
+                    std::byte* QuantARowPtr = quant_a_data.QuantData + m * BlockCountK * BlkLen;
+                    float* QuantARowScalePtr = quant_a_data.QuantScale + m * BlockCountK;
+                    float* QuantARowBlkSum = quant_a_data.BlockSum + m * BlockCountK;
                     if (quant_from_fp16) {
-                        QuantizeARow2Fp16(BlkLen, AFp16RowPtr, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
-                        AFp16RowPtr += data.lda;
+                        QuantizeARow2Fp16(BlkLen, data.AFp16 + m * data.lda, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
                     } else {
-                        QuantizeARow2_W2(BlkLen, ARowPtr, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
-                        ARowPtr += data.lda;
+                        QuantizeARow2_W2(BlkLen, data.A + m * data.lda, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
                     }
-                    QuantARowPtr += BlockCountK * BlkLen;
-                    QuantARowScalePtr += BlockCountK;
-                    QuantARowBlkSum += BlockCountK;
                 }
             });
         }
     } else if (BlkBitWidth == 8) {
         if (QuantizeARow2) {
-            MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t gemm_idx) {
-                const auto& data = DataParams[gemm_idx];
-                const float* ARowPtr = data.A;
-                const MLAS_FP16* AFp16RowPtr = data.AFp16;
-                const bool quant_from_fp16 = AFp16RowPtr != nullptr && QuantizeARow2Fp16 != nullptr;
+            MlasTrySimpleParallel(ThreadPool, static_cast<ptrdiff_t>(num_tasks), [&](ptrdiff_t tid) {
+                const size_t row_begin = (static_cast<size_t>(tid) * total_rows) / num_tasks;
+                const size_t row_end = (static_cast<size_t>(tid + 1) * total_rows) / num_tasks;
+                for (size_t row = row_begin; row < row_end; ++row) {
+                    const size_t gemm_idx = row / M;
+                    const size_t m = row % M;
+                    const auto& data = DataParams[gemm_idx];
+                    const bool quant_from_fp16 = data.AFp16 != nullptr && QuantizeARow2Fp16 != nullptr;
 
-                void* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
-                PerGemmQuantAWorkspace quant_a_data(PerGemmWorkspace, M, BlockCountK, BlkLen);
-                std::byte* QuantARowPtr = quant_a_data.QuantData;
-                float* QuantARowScalePtr = quant_a_data.QuantScale;
-                float* QuantARowBlkSum = quant_a_data.BlockSum;
-                for (size_t m = 0; m < M; ++m) {
+                    void* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
+                    PerGemmQuantAWorkspace quant_a_data(PerGemmWorkspace, M, BlockCountK, BlkLen);
+                    std::byte* QuantARowPtr = quant_a_data.QuantData + m * BlockCountK * BlkLen;
+                    float* QuantARowScalePtr = quant_a_data.QuantScale + m * BlockCountK;
+                    float* QuantARowBlkSum = quant_a_data.BlockSum + m * BlockCountK;
                     if (quant_from_fp16) {
-                        QuantizeARow2Fp16(BlkLen, AFp16RowPtr, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
-                        AFp16RowPtr += data.lda;
+                        QuantizeARow2Fp16(BlkLen, data.AFp16 + m * data.lda, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
                     } else {
-                        QuantizeARow2(BlkLen, ARowPtr, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
-                        ARowPtr += data.lda;
+                        QuantizeARow2(BlkLen, data.A + m * data.lda, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
                     }
-                    QuantARowPtr += BlockCountK * BlkLen;
-                    QuantARowScalePtr += BlockCountK;
-                    QuantARowBlkSum += BlockCountK;
                 }
             });
         }

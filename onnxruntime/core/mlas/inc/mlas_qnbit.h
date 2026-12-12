@@ -50,7 +50,11 @@ struct MLAS_QNBIT_GEMM_DATA_PARAMS {
     const void* QuantBDataWorkspace;              ///< address of quantized B (quantized n-bit int values)
     const std::byte* PackedQuantBData = nullptr;  /// address of packed quantized B data
     const T* QuantBScale = nullptr;               ///< address of scale values of quantized B, one per block
-    const void* QuantBZeroPoint = nullptr;        ///< optional address of zero point values of quantized B, one per block
+    /// Optional address of zero point values of quantized B, one per block.
+    /// For CompInt8 kernels with asymmetric quantization (HasZeroPoint == true), callers must still
+    /// supply a non-null QuantBZeroPoint at compute time (even when pre-folded into QuantBBlkSum)
+    /// so M == 1 symmetric fast paths do not infer zp == 8.
+    const void* QuantBZeroPoint = nullptr;
     const T* QuantBBlkSum = nullptr;              ///< optional address of scale * zp, one per block
 
     /// <summary>
