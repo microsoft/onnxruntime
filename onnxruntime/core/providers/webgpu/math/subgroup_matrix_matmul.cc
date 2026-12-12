@@ -3,7 +3,6 @@
 
 #include "core/providers/webgpu/math/subgroup_matrix_tiling.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -60,25 +59,6 @@ class SubgroupMatrixMatMulProgram final : public Program<SubgroupMatrixMatMulPro
 };
 
 namespace {
-
-// A staged tiling reads A and B as vec4 so N must be a multiple of 4 and the template
-// unrolls at most 2x2 subgroup matrices per subgroup.
-bool IsStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatrixConfig& config,
-                             const SubgroupMatrixTiling& tiling, uint32_t N) {
-  const uint32_t cell_m = config.M * tiling.sg_grid_m;
-  const uint32_t cell_n = config.N * tiling.sg_grid_n;
-  if (N % 4 != 0 || tiling.split_k != 1 || cell_m == 0 || cell_n == 0 || tiling.tile_k == 0 ||
-      tiling.tile_k % config.K != 0 || tiling.tile_m % cell_m != 0 || tiling.tile_n % cell_n != 0 ||
-      tiling.tile_m / cell_m > 2 || tiling.tile_n / cell_n > 2) {
-    return false;
-  }
-  const uint64_t threads = uint64_t{config.subgroupSize} * tiling.sg_grid_m * tiling.sg_grid_n;
-  // Matches the scratch size in the template where each staged row is padded by 8 elements.
-  const uint64_t staged_elems = uint64_t{tiling.tile_m} * (tiling.tile_k + 8) + uint64_t{tiling.tile_k} * (tiling.tile_n + 8);
-  const uint64_t scratch_bytes = sizeof(uint16_t) * std::max(staged_elems, uint64_t{tiling.tile_m} * tiling.tile_n);
-  return threads <= limits.maxComputeInvocationsPerWorkgroup && threads <= limits.maxComputeWorkgroupSizeX &&
-         scratch_bytes <= limits.maxComputeWorkgroupStorageSize;
-}
 
 // Subgroup-matrix MatMul implementation. Loads both A and B directly from global
 // memory (or stages them in shared memory when the tiling sets tile_k) and runs the
@@ -146,7 +126,7 @@ class SubgroupMatrixMatMulImplInternal final : public SubgroupMatrixMatMulImpl {
 
     const auto& config = config_;
     if (tiling->tile_k > 0) {
-      return config.K != 0 && K % config.K == 0 && IsStagedTilingSupported(context.DeviceLimits(), config, *tiling, N);
+      return IsStagedTilingSupported(context.DeviceLimits(), config, *tiling, M, N, K);
     }
     const uint32_t n_align = config.Is(16, 16, 16) ? 8 : 2;
     const bool needs_padded_b = N % n_align != 0;
@@ -209,7 +189,7 @@ class SubgroupMatrixMatMulImplInternal final : public SubgroupMatrixMatMulImpl {
     const auto& config = config_;
     // Staged tilings read B through shared memory so they never need the padded copy.
     const bool staged = tiling->tile_k > 0;
-    ORT_RETURN_IF_NOT(staged ? IsStagedTilingSupported(context.DeviceLimits(), config, *tiling, N)
+    ORT_RETURN_IF_NOT(staged ? IsStagedTilingSupported(context.DeviceLimits(), config, *tiling, M, N, K)
                              : tiling->sg_grid_m == 1 && tiling->sg_grid_n == 1,
                       "MatMul algorithm subgroup_matrix got a tiling this device cannot run.");
     // Vulkan cooperative matrix loads need 16 byte aligned rows so the
@@ -360,14 +340,35 @@ SubgroupMatrixTilingSelector MakeStagedTilingSelector(const SubgroupMatrixConfig
       const bool large = M >= 128 && uint64_t{(M + 63) / 64} * ((N + 63) / 64) >= 256;
       const SubgroupMatrixTiling tile128{config.M * 8, config.N * 8, 1, 4, 4, 64};
       const SubgroupMatrixTiling tile64{config.M * 4, config.N * 4, 1, 4, 4, 64};
-      if (large && IsStagedTilingSupported(limits, config, tile128, N)) {
+      if (large && IsStagedTilingSupported(limits, config, tile128, M, N, K)) {
         return tile128;
       }
-      if (IsStagedTilingSupported(limits, config, tile64, N)) {
+      if (IsStagedTilingSupported(limits, config, tile64, M, N, K)) {
         return tile64;
       }
     }
     return fallback(context, M, N, K, batch);
+  };
+}
+
+// Intel: prefer the shared-memory staged tiling when the vendor policy proposes
+// one that this kernel can run for the problem (see IsStagedTilingSupported), else
+// the direct-load table/heuristic tiling.
+SubgroupMatrixTilingSelector MakeIntelTilingSelector(const ComputeContextBase& context,
+                                                     const SubgroupMatrixConfig& config) {
+  SubgroupMatrixTilingSelector direct = intel::CreateSubgroupMatrixTilingSelector(context);
+  SubgroupMatrixTilingSelector staged = intel::CreateSubgroupMatrixStagedTilingSelector(context);
+  if (!direct || !staged) {
+    return direct;
+  }
+  return [config, direct = std::move(direct), staged = std::move(staged)](
+             const ComputeContext& context, uint32_t M, uint32_t N,
+             uint32_t K, uint32_t batch) -> std::optional<SubgroupMatrixTiling> {
+    if (const auto tiling = staged(context, M, N, K, batch);
+        tiling && IsStagedTilingSupported(context.DeviceLimits(), config, *tiling, M, N, K)) {
+      return tiling;
+    }
+    return direct(context, M, N, K, batch);
   };
 }
 
@@ -415,7 +416,7 @@ std::unique_ptr<SubgroupMatrixMatMulImpl> CreateSubgroupMatrixMatMulImpl(const C
   // to a default tiling.
   const auto vendor = context.AdapterInfo().vendor;
   SubgroupMatrixTilingSelector tiling_selector =
-      vendor == std::string_view{"intel"}    ? intel::CreateSubgroupMatrixTilingSelector(context)
+      vendor == std::string_view{"intel"}    ? MakeIntelTilingSelector(context, *config)
       : vendor == std::string_view{"nvidia"} ? MakeStagedTilingSelector(*config)
                                              : MakeDefaultTilingSelector();
   if (!tiling_selector) {

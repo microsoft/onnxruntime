@@ -26,11 +26,15 @@ std::unique_ptr<Gemm::GemmOptImpl> CreateSubgroupMatrixGemmImpl(
 // many subgroup matrices the tile spans along M/N; split_k is the number of subgroups that
 // cooperatively reduce the K dimension. trans_a / trans_b select the A / B load
 // majorness; has_c enables the beta * C epilogue (C broadcast to [M, N] via the
-// c_stride_m / c_stride_n uniforms).
+// c_stride_m / c_stride_n uniforms). When tile_k > 0 the workgroup is a
+// sg_grid_m x sg_grid_n grid of subgroups that stage tile_k deep slices of A and
+// B in shared memory (vec4 global loads) and split_k must be 1; otherwise every
+// subgroup loads its operands directly from global memory.
 class SubgroupMatrixGemmProgram final : public Program<SubgroupMatrixGemmProgram> {
  public:
   SubgroupMatrixGemmProgram(bool has_c, bool trans_a, bool trans_b, SubgroupMatrixConfig config,
-                            uint32_t sg_mat_count_m, uint32_t sg_mat_count_n, uint32_t split_k)
+                            uint32_t sg_mat_count_m, uint32_t sg_mat_count_n, uint32_t split_k,
+                            uint32_t sg_grid_m = 1, uint32_t sg_grid_n = 1, uint32_t tile_k = 0)
       : Program{"SubgroupMatrixGemm"},
         has_c_(has_c),
         trans_a_(trans_a),
@@ -38,7 +42,10 @@ class SubgroupMatrixGemmProgram final : public Program<SubgroupMatrixGemmProgram
         config_(config),
         sg_mat_count_m_(sg_mat_count_m),
         sg_mat_count_n_(sg_mat_count_n),
-        split_k_(split_k) {}
+        split_k_(split_k),
+        sg_grid_m_(sg_grid_m),
+        sg_grid_n_(sg_grid_n),
+        tile_k_(tile_k) {}
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"M", ProgramUniformVariableDataType::Uint32},
                                           {"N", ProgramUniformVariableDataType::Uint32},
@@ -56,6 +63,9 @@ class SubgroupMatrixGemmProgram final : public Program<SubgroupMatrixGemmProgram
   const uint32_t sg_mat_count_m_;
   const uint32_t sg_mat_count_n_;
   const uint32_t split_k_;
+  const uint32_t sg_grid_m_;
+  const uint32_t sg_grid_n_;
+  const uint32_t tile_k_;
 };
 
 }  // namespace webgpu

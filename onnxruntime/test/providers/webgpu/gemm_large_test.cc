@@ -175,5 +175,32 @@ TEST(Gemm_Large, DISABLED_SubgroupMatrixEdges) {
   RunBothTypes({256, 32}, 0, {32, 256}, 0, {256});
 }
 
+// Intel subgroup-matrix staged (shared-memory) path. Partial M/N tiles and a K that
+// is a multiple of 16 but not of the staged tile_k exercise the zero-filled staging
+// loads; the transposes stage the operand in its stored layout and load it
+// column-major from shared memory.
+TEST(Gemm_Large, DISABLED_SubgroupMatrixStaged) {
+  // Many output tiles: wide 64x128 tile, K = 1040 is not a multiple of tile_k.
+  RunBothTypes({1100, 1040}, 0, {1040, 2600}, 0, {2600});
+  // Wide tile with trans_a and trans_b: both column-major shared-memory loads of the
+  // second A and B subgroup matrices (2x2 per subgroup).
+  RunBothTypes({1040, 1100}, 1, {2600, 1040}, 1, {2600});
+  // Fewer tiles: 64x64 tile.
+  RunBothTypes({128, 1024}, 0, {1024, 1024}, 0, {1024});
+  // trans_a (M % 4 == 0) and trans_b with partial tiles, full C and alpha/beta.
+  RunBothTypes({1040, 388}, 1, {404, 1040}, 1, {388, 404}, 1.5f, 1.3f);
+  RunBothTypes({1040, 388}, 1, {1040, 404}, 0, {388, 1});
+  RunBothTypes({388, 1040}, 0, {404, 1040}, 1, {1, 404});
+  // Staging needs vec4 rows: trans_a with M % 4 != 0 and !trans_b with N % 4 != 0
+  // take the direct-load path instead. K = 80 with 8 tiles passes the Xe3-LPG occupancy
+  // check, so only the alignment check sends these shapes to the direct path (with
+  // K = 1024, 6 or 8 tiles would be rejected by the occupancy check first).
+  RunBothTypes({80, 70}, 1, {80, 256}, 0, {256});
+  RunBothTypes({96, 80}, 0, {80, 194}, 0, {194});
+  // A 64x64 grid too small to fill the GPU (8 tiles, K > 256) keeps the direct
+  // tiling and its split-K.
+  RunBothTypes({256, 1024}, 0, {1024, 128}, 0, {128});
+}
+
 }  // namespace test
 }  // namespace onnxruntime

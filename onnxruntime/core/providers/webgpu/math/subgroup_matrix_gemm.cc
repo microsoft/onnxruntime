@@ -12,6 +12,7 @@
 #include "core/common/narrow.h"
 #include "core/providers/webgpu/compute_context.h"
 #include "core/providers/webgpu/math/subgroup_matrix_config.h"
+#include "core/providers/webgpu/math/subgroup_matrix_tiling.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/vendor/intel/math/subgroup_matrix_tiling_selector.h"
 
@@ -21,8 +22,9 @@ namespace webgpu {
 namespace {
 
 // Subgroup-matrix Gemm implementation. Loads A and B directly from global memory
-// (transposed operands via column-major loads) and runs the cooperative
-// subgroup-matrix kernel during Compute. Y = alpha * op(A) @ op(B) + beta * C.
+// (transposed operands via column-major loads), or stages them in shared memory
+// when the tiling sets tile_k, and runs the cooperative subgroup-matrix kernel
+// during Compute. Y = alpha * op(A) @ op(B) + beta * C.
 // f16 only; anything the kernel cannot serve (odd load stride, non-f16, K not a
 // multiple of the tile) falls back to the generic Gemm path. The per-problem
 // output tiling is supplied by a vendor-specific selector kept internal to this
@@ -30,10 +32,12 @@ namespace {
 class SubgroupMatrixGemmImpl final : public Gemm::GemmOptImpl {
  public:
   SubgroupMatrixGemmImpl(const Gemm& parent, SubgroupMatrixConfig config,
-                         SubgroupMatrixTilingSelector tiling_selector)
+                         SubgroupMatrixTilingSelector tiling_selector,
+                         SubgroupMatrixTilingSelector staged_tiling_selector)
       : Gemm::GemmOptImpl(parent),
         config_(config),
-        tiling_selector_(std::move(tiling_selector)) {}
+        tiling_selector_(std::move(tiling_selector)),
+        staged_tiling_selector_(std::move(staged_tiling_selector)) {}
 
   Status Compute(ComputeContext& context, /*out*/ bool& handled) override {
     handled = false;
@@ -100,19 +104,31 @@ class SubgroupMatrixGemmImpl final : public Gemm::GemmOptImpl {
       c_stride_m = (rm == static_cast<int64_t>(M)) ? narrow<uint32_t>(rn) : 0u;
     }
 
-    // Tile shape and split-K come from the vendor selector, which also enforces
-    // the subgroup-matrix K alignment (K % sg_mat_k == 0) and declines otherwise.
-    // Gemm is 2D (no batch), so batch is fixed at 1; the cooperative-matrix kernel
-    // shape matches MatMul's, so the same selection and pretuned table apply.
-    const std::optional<SubgroupMatrixTiling> tiling = tiling_selector_(context, M, N, K, /*batch=*/1);
-    if (!tiling) {
-      return Status::OK();
+    // Prefer a shared-memory staged tiling when the vendor offers one for this
+    // problem and the kernel can run it here: IsStagedTilingSupported checks the
+    // vec4 alignment of the operands, the subgroup-matrix K alignment and the
+    // device limits. Otherwise the tile shape and split-K come from the
+    // direct-load vendor selector, which also enforces the subgroup-matrix K
+    // alignment (K % sg_mat_k == 0) and declines otherwise. Gemm is 2D (no
+    // batch), so batch is fixed at 1; the direct kernel's shape matches
+    // MatMul's, so the same selection and pretuned table apply.
+    std::optional<SubgroupMatrixTiling> tiling;
+    if (staged_tiling_selector_) {
+      tiling = staged_tiling_selector_(context, M, N, K, /*batch=*/1);
+      if (tiling && !IsStagedTilingSupported(context.DeviceLimits(), config_, *tiling, M, N, K, trans_a, trans_b)) {
+        tiling.reset();
+      }
     }
-
-    // The kernel keeps its operand loads in bounds by shifting a trailing partial
-    // tile back, which is only possible when the tile fits within M and N.
-    if (M < tiling->tile_m || N < tiling->tile_n) {
-      return Status::OK();
+    if (!tiling) {
+      tiling = tiling_selector_(context, M, N, K, /*batch=*/1);
+      if (!tiling || tiling->tile_k != 0 || tiling->sg_grid_m != 1 || tiling->sg_grid_n != 1) {
+        return Status::OK();
+      }
+      // The direct kernel keeps its operand loads in bounds by shifting a trailing
+      // partial tile back, which is only possible when the tile fits within M and N.
+      if (M < tiling->tile_m || N < tiling->tile_n) {
+        return Status::OK();
+      }
     }
 
     TensorShape output_shape{{static_cast<int64_t>(M), static_cast<int64_t>(N)}};
@@ -126,16 +142,22 @@ class SubgroupMatrixGemmImpl final : public Gemm::GemmOptImpl {
     const uint32_t tile_m = tiling->tile_m;
     const uint32_t tile_n = tiling->tile_n;
     const uint32_t split_k = tiling->split_k;
-    ORT_ENFORCE(tile_m % config.M == 0 && tile_n % config.N == 0,
-                "Tiling must be a multiple of the subgroup-matrix shape: ",
-                tile_m, "x", tile_n, " vs ", config.M, "x", config.N);
-    const uint32_t sg_mat_count_m = tile_m / config.M;
-    const uint32_t sg_mat_count_n = tile_n / config.N;
+    const uint32_t sg_grid_m = tiling->sg_grid_m;
+    const uint32_t sg_grid_n = tiling->sg_grid_n;
+    const uint32_t tile_k = tiling->tile_k;
+    const bool staged = tile_k > 0;
+    ORT_ENFORCE(tile_m % (config.M * sg_grid_m) == 0 && tile_n % (config.N * sg_grid_n) == 0,
+                "Tiling must be a multiple of the subgroup-matrix shape times the subgroup grid: ",
+                tile_m, "x", tile_n, " vs ", config.M, "x", config.N, " on a ", sg_grid_m, "x", sg_grid_n,
+                " grid");
+    const uint32_t sg_mat_count_m = tile_m / (config.M * sg_grid_m);
+    const uint32_t sg_mat_count_n = tile_n / (config.N * sg_grid_n);
     const uint32_t dispatch_x = (N + tile_n - 1) / tile_n;
     const uint32_t dispatch_y = (M + tile_m - 1) / tile_m;
 
-    SubgroupMatrixGemmProgram program{has_c, trans_a, trans_b, config, sg_mat_count_m, sg_mat_count_n, split_k};
-    program.SetWorkgroupSize(config.subgroupSize * split_k);
+    SubgroupMatrixGemmProgram program{has_c, trans_a, trans_b, config, sg_mat_count_m, sg_mat_count_n, split_k,
+                                      sg_grid_m, sg_grid_n, tile_k};
+    program.SetWorkgroupSize(config.subgroupSize * split_k * sg_grid_m * sg_grid_n);
     if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
       program.SetSubgroupSize(config.subgroupSize);
     }
@@ -144,9 +166,10 @@ class SubgroupMatrixGemmImpl final : public Gemm::GemmOptImpl {
                       static_cast<uint32_t>(config.componentType),
                       static_cast<uint32_t>(config.resultComponentType),
                       config.M, config.N, config.K, config.subgroupSize,
-                      sg_mat_count_m, sg_mat_count_n, split_k)
-        .AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, 1},
-                    {b, ProgramTensorMetadataDependency::TypeAndRank, 1}})
+                      sg_mat_count_m, sg_mat_count_n, split_k, sg_grid_m, sg_grid_n, tile_k)
+        // Staged mode reads A and B as vec4 along their contiguous dimension.
+        .AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, staged ? 4 : 1},
+                    {b, ProgramTensorMetadataDependency::TypeAndRank, staged ? 4 : 1}})
         .AddOutput({output, ProgramTensorMetadataDependency::Rank, output->Shape(), 1})
         .AddUniformVariables({{M}, {N}, {K}, {alpha}, {beta}, {c_stride_m}, {c_stride_n}});
     if (has_c) {
@@ -161,19 +184,26 @@ class SubgroupMatrixGemmImpl final : public Gemm::GemmOptImpl {
  private:
   const SubgroupMatrixConfig config_;
   SubgroupMatrixTilingSelector tiling_selector_;
+  // Optional: proposes a shared-memory staged tiling (tile_k > 0). An empty
+  // selector, a nullopt result or an unsupported tiling uses tiling_selector_.
+  SubgroupMatrixTilingSelector staged_tiling_selector_;
 };
 
 Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelper& output,
                                  bool has_c, bool trans_a, bool trans_b,
-                                 uint32_t sg_mat_count_m, uint32_t sg_mat_count_n, uint32_t split_k) {
+                                 uint32_t sg_mat_count_m, uint32_t sg_mat_count_n, uint32_t split_k,
+                                 uint32_t sg_grid_m, uint32_t sg_grid_n, uint32_t tile_k) {
   return WGSL_TEMPLATE_APPLY(shader, "math/subgroup_matrix_gemm_8x16x16.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(has_c, has_c),
+                             WGSL_TEMPLATE_PARAMETER(sg_grid_m, sg_grid_m),
+                             WGSL_TEMPLATE_PARAMETER(sg_grid_n, sg_grid_n),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_count_m, sg_mat_count_m),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_count_n, sg_mat_count_n),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_k, 16),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_m, 8),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_n, 16),
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k),
+                             WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
                              WGSL_TEMPLATE_PARAMETER(trans_a, trans_a),
                              WGSL_TEMPLATE_PARAMETER(trans_b, trans_b),
                              WGSL_TEMPLATE_VARIABLE(output, output));
@@ -200,7 +230,8 @@ Status SubgroupMatrixGemmProgram::GenerateShaderCode(ShaderHelper& shader) const
 
   if (config_.Is(8, 16, 16)) {
     return GenerateShaderCode8x16x16(shader, output, has_c_, trans_a_, trans_b_,
-                                     sg_mat_count_m_, sg_mat_count_n_, split_k_);
+                                     sg_mat_count_m_, sg_mat_count_n_, split_k_,
+                                     sg_grid_m_, sg_grid_n_, tile_k_);
   }
   return Status(onnxruntime::common::ONNXRUNTIME, onnxruntime::common::NOT_IMPLEMENTED,
                 "Unsupported subgroup matrix config dimensions.");
@@ -223,7 +254,11 @@ std::unique_ptr<Gemm::GemmOptImpl> CreateSubgroupMatrixGemmImpl(
   if (!tiling_selector) {
     return nullptr;
   }
-  return std::make_unique<SubgroupMatrixGemmImpl>(parent, *config, std::move(tiling_selector));
+  // Intel additionally stages large problems through shared memory.
+  SubgroupMatrixTilingSelector staged_tiling_selector =
+      is_intel ? intel::CreateSubgroupMatrixStagedTilingSelector(context) : nullptr;
+  return std::make_unique<SubgroupMatrixGemmImpl>(parent, *config, std::move(tiling_selector),
+                                                  std::move(staged_tiling_selector));
 }
 
 }  // namespace webgpu
