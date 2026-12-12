@@ -264,18 +264,30 @@ Status RoiAlign<T>::Compute(OpKernelContext* context) const {
   const auto* rois_ptr = context->Input<Tensor>(1);
   const auto* batch_indices_ptr = context->Input<Tensor>(2);
 
+  if (!X_ptr || !rois_ptr || !batch_indices_ptr) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "All RoiAlign inputs are required.");
+  }
+
   const auto& x_dims = X_ptr->Shape();
   const auto& rois_dims = rois_ptr->Shape();
   const auto& batch_indices_dims = batch_indices_ptr->Shape();
 
+  if (x_dims.NumDimensions() != 4) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Input 'X' must be a 4-D tensor, got rank: ", x_dims.NumDimensions());
+  }
+
+  ORT_RETURN_IF_ERROR(CheckROIAlignValidInput(X_ptr, rois_ptr, batch_indices_ptr));
+
+  if (x_dims[2] == 0 || x_dims[3] == 0) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Input 'X' spatial dimensions must be positive, got height ", x_dims[2],
+                           " and width ", x_dims[3]);
+  }
+
   auto num_channels = x_dims[1];
   auto num_rois = batch_indices_dims[0];
   auto num_roi_cols = rois_dims[1];
-
-  auto status = CheckROIAlignValidInput(X_ptr, rois_ptr, batch_indices_ptr);
-  if (!status.IsOK()) {
-    return status;
-  }
 
   const T* rois_data = rois_ptr->Data<T>();
   const int64_t rois_size = rois_ptr->Shape().Size();

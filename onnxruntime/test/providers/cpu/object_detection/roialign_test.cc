@@ -876,6 +876,84 @@ TEST(RoiAlignTest, RoiCoordinatesMustBeFinite) {
            {}, nullptr, &execution_providers);
 }
 
+TEST(RoiAlignTest, InvalidInputRanks) {
+  struct TestCase {
+    std::vector<int64_t> x_shape;
+    std::vector<int64_t> rois_shape;
+    std::vector<float> rois;
+    std::vector<int64_t> batch_shape;
+    const char* error;
+  };
+  const std::vector<TestCase> cases{
+      {{}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Input 'X' must be a 4-D tensor"},
+      {{1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Input 'X' must be a 4-D tensor"},
+      {{1, 1, 1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Input 'X' must be a 4-D tensor"},
+      {{1, 1, 1, 1, 1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Input 'X' must be a 4-D tensor"},
+      {{1, 1, 1, 1}, {}, {0.f}, {1}, "Number of dimensions for rois should be exactly 2"},
+      {{1, 1, 1, 1}, {4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Number of dimensions for rois should be exactly 2"},
+      {{1, 1, 1, 1}, {1, 4, 1}, {0.f, 0.f, 1.f, 1.f}, {1}, "Number of dimensions for rois should be exactly 2"},
+      {{1, 1, 1, 1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {}, "Number of dimensions for batch indices should be exactly 1"},
+      {{1, 1, 1, 1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1, 1}, "Number of dimensions for batch indices should be exactly 1"},
+  };
+
+  for (int opset : {10, 16}) {
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(opset);
+      SCOPED_TRACE(test_case.error);
+      OpTester test("RoiAlign", opset);
+      test.AddShapeToTensorData(false);
+      test.AddInput<float>("X", test_case.x_shape, {1.f});
+      test.AddInput<float>("rois", test_case.rois_shape, test_case.rois);
+      test.AddInput<int64_t>("batch_indices", test_case.batch_shape, {0});
+      test.AddOutput<float>("Y", {1, 1, 1, 1}, {0.f});
+
+      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+      execution_providers.push_back(DefaultCpuExecutionProvider());
+      test.Run(OpTester::ExpectResult::kExpectFailure, test_case.error, {}, nullptr, &execution_providers);
+    }
+  }
+}
+
+TEST(RoiAlignTest, EmptySpatialDimensions) {
+  for (int opset : {10, 16}) {
+    for (const auto& x_shape : std::vector<std::vector<int64_t>>{{1, 1, 0, 1}, {1, 1, 1, 0}, {1, 1, 0, 0}}) {
+      SCOPED_TRACE(opset);
+      SCOPED_TRACE(TensorShape(x_shape).ToString());
+      OpTester test("RoiAlign", opset);
+      test.AddShapeToTensorData(false);
+      test.AddAttribute<int64_t>("sampling_ratio", 1);
+      test.AddInput<float>("X", x_shape, std::vector<float>{});
+      test.AddInput<float>("rois", {1, 4}, {0.f, 0.f, 1.f, 1.f});
+      test.AddInput<int64_t>("batch_indices", {1}, {0});
+      test.AddOutput<float>("Y", {1, 1, 1, 1}, {0.f});
+
+      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+      execution_providers.push_back(DefaultCpuExecutionProvider());
+      test.Run(OpTester::ExpectResult::kExpectFailure, "Input 'X' spatial dimensions must be positive",
+               {}, nullptr, &execution_providers);
+    }
+  }
+}
+
+TEST(RoiAlignTest, EmptyRoisAndChannels) {
+  for (bool empty_rois : {false, true}) {
+    SCOPED_TRACE(empty_rois);
+    OpTester test("RoiAlign", 16);
+    test.AddInput<float>("X", empty_rois ? std::vector<int64_t>{1, 1, 1, 1} : std::vector<int64_t>{1, 0, 1, 1},
+                         empty_rois ? std::vector<float>{1.f} : std::vector<float>{});
+    test.AddInput<float>("rois", empty_rois ? std::vector<int64_t>{0, 4} : std::vector<int64_t>{1, 4},
+                         empty_rois ? std::vector<float>{} : std::vector<float>{0.f, 0.f, 1.f, 1.f});
+    test.AddInput<int64_t>("batch_indices", empty_rois ? std::vector<int64_t>{0} : std::vector<int64_t>{1},
+                           empty_rois ? std::vector<int64_t>{} : std::vector<int64_t>{0});
+    test.AddOutput<float>("Y", empty_rois ? std::vector<int64_t>{0, 1, 1, 1} : std::vector<int64_t>{1, 0, 1, 1},
+                          std::vector<float>{});
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  }
+}
+
 TEST(RoiAlignTest, BatchIndicesOutOfRange_CUDA) {
 #if !defined(NDEBUG)
   GTEST_SKIP() << "Skipping in Debug builds because CUDA device-side asserts poison the CUDA context.";
