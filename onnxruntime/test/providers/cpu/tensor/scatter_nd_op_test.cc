@@ -1,9 +1,12 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <random>
+
 #include "gtest/gtest.h"
 #include "core/providers/cpu/tensor/scatter_nd.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
 namespace test {
@@ -307,6 +310,70 @@ TEST(ScatterNDOpTest, ScatterND_nonempty_indices_reject_indexed_zero_dimension) 
   ASSERT_FALSE(status.IsOK());
   EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr(
                                          "indices must be empty when an indexed data dimension has size 0"));
+}
+
+// Regression test for a data race in ScatterND's CPU kernel: when reduction="add" (or
+// mul/min/max) and the indices tensor has duplicate targets, TryParallelFor may run two
+// updates that land on the same output offset on different threads, racing on the
+// unsynchronized read-modify-write in Func_Add_ND and silently dropping updates. This test
+// forces ORT's parallel executor with several worker threads and enough duplicate-heavy
+// updates to cross TryParallelFor's parallelization threshold, then checks the result
+// against a sequential ground truth across repeated runs with identical inputs -- a
+// correct, race-free kernel must be both correct and deterministic for fixed inputs.
+TEST(ScatterNDOpTest, ScatterND_add_duplicate_indices_multithreaded_determinism) {
+  const int64_t num_rows = 2000;
+  const int64_t row_width = 16;
+  const size_t num_updates = 400000;
+  const int64_t num_groups = 2000;
+
+  std::mt19937 rng(0xC0FFEE);
+  std::uniform_int_distribution<int64_t> index_dist(0, num_groups - 1);
+  std::uniform_real_distribution<float> value_dist(-1.0f, 1.0f);
+
+  std::vector<int64_t> indices(num_updates);
+  std::vector<float> updates(num_updates * static_cast<size_t>(row_width));
+  for (size_t i = 0; i < num_updates; ++i) {
+    indices[i] = index_dist(rng);
+    for (int64_t d = 0; d < row_width; ++d) {
+      updates[i * static_cast<size_t>(row_width) + static_cast<size_t>(d)] = value_dist(rng);
+    }
+  }
+
+  const std::vector<float> data(static_cast<size_t>(num_rows * row_width), 0.0f);
+
+  // Sequential ground truth, accumulated in the same update order the kernel's serial
+  // fallback uses, so a race-free kernel matches it bit-for-bit (not just approximately).
+  std::vector<float> expected = data;
+  for (size_t i = 0; i < num_updates; ++i) {
+    const size_t row = static_cast<size_t>(indices[i]);
+    for (int64_t d = 0; d < row_width; ++d) {
+      expected[row * static_cast<size_t>(row_width) + static_cast<size_t>(d)] +=
+          updates[i * static_cast<size_t>(row_width) + static_cast<size_t>(d)];
+    }
+  }
+
+  SessionOptions so;
+  so.execution_mode = ExecutionMode::ORT_PARALLEL;
+  so.intra_op_param.thread_pool_size = 8;
+
+  constexpr int kNumRuns = 10;
+  for (int run = 0; run < kNumRuns; ++run) {
+    OpTester test("ScatterND", 18);
+    test.AddAttribute("reduction", "add");
+    test.AddInput<float>("data", {num_rows, row_width}, data);
+    test.AddInput<int64_t>("indices", {static_cast<int64_t>(num_updates), 1}, indices);
+    test.AddInput<float>("updates", {static_cast<int64_t>(num_updates), row_width}, updates);
+    test.AddOutput<float>("output", {num_rows, row_width}, expected);
+    // The reference is accumulated in the exact order the kernel's serial fallback uses, so a
+    // race-free kernel must match it bit-for-bit; zero tolerance (rather than OpTester's default
+    // float tolerance) makes sure this test can't pass on a merely "close enough" result.
+    test.SetOutputAbsErr("output", 0.0f);
+    test.SetOutputRelErr("output", 0.0f);
+    test
+        .Config(so)
+        .ConfigEp(DefaultCpuExecutionProvider())
+        .RunWithConfig();
+  }
 }
 
 }  // namespace test

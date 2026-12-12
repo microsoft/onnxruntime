@@ -3,6 +3,7 @@
 
 #include "core/providers/cpu/tensor/scatter_nd.h"
 
+#include "core/common/inlined_containers.h"
 #include "core/framework/element_type_lists.h"
 #include "core/framework/op_kernel_type_control_utils.h"
 #include "core/platform/threadpool.h"
@@ -310,6 +311,32 @@ struct ScatterNDDispatchTarget {
     }
     if (prepare.serialize_updates) {
       tp = nullptr;
+    }
+
+    // Reduction ops (Add/Mul/Min/Max) read-modify-write the destination element directly
+    // (see Func_Add_ND et al.), with no synchronization between threads. When two different
+    // updates target the same output offset, TryParallelFor below may run them concurrently
+    // on different threads, racing on that read-modify-write and silently losing updates
+    // (most visibly: lost increments under "add"). A plain copy ("none" reduction) has no
+    // such hazard -- whichever thread writes last simply wins, which is well-defined for a
+    // non-accumulating write. Detect duplicate target offsets with one cheap serial pass and
+    // fall back to sequential execution only when both conditions needed for the race are
+    // present: an accumulating reduction, and more than one update landing on the same
+    // offset. This keeps the existing parallel fast path for the common duplicate-free case.
+    if (tp != nullptr && reduction != ScatterND::Reduction::None && prepare.element_offsets.size() > 1) {
+      // Duplicate target offsets can only repeat among this many distinct slices of the data
+      // tensor, so there's no reason to reserve more buckets than that even when there are far
+      // more updates than that (the common case this guards: few targets, many duplicates).
+      const auto max_distinct_targets = onnxruntime::narrow<size_t>(
+          context->Input<Tensor>(0)->Shape().Size() / static_cast<int64_t>(prepare.element_to_copy));
+      InlinedHashSet<uint64_t> seen_offsets;
+      seen_offsets.reserve(std::min(prepare.element_offsets.size(), max_distinct_targets));
+      for (const auto offset : prepare.element_offsets) {
+        if (!seen_offsets.insert(offset).second) {
+          tp = nullptr;
+          break;
+        }
+      }
     }
 
     auto lambda = [&](ptrdiff_t i) {
