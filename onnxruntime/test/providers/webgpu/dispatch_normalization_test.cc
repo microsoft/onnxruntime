@@ -20,6 +20,7 @@
 #include "core/providers/webgpu/math/gemm_utils.h"
 #include "core/providers/webgpu/math/matmul.h"
 #include "core/providers/webgpu/math/matmul_packed.h"
+#include "core/providers/webgpu/math/matmul_small.h"
 #include "core/providers/webgpu/math/matmul_utils.h"
 #include "core/providers/webgpu/nn/conv2d_mm.h"
 #include "core/providers/webgpu/program_manager.h"
@@ -159,6 +160,43 @@ class WebGpuDispatchExecutionTest : public ::testing::Test {
  private:
   std::unique_ptr<IExecutionProvider> ep_;
 };
+
+TEST_F(WebGpuDispatchExecutionTest, SmallSplitMatMulReusesWeightsAcrossRowsAndHandlesTails) {
+  const auto& context = WebGpuContextFactory::GetContext(0);
+  if (!Ep().DeviceHasFeature(wgpu::FeatureName::Subgroups) ||
+      !context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId)) {
+    GTEST_SKIP() << "Subgroup IDs are not supported";
+  }
+  constexpr uint32_t m = 65, k = 12, n = 20;
+  std::vector<float> a_data(m * k), b_data(k * n), output_data(m * n, 0.f);
+  for (size_t i = 0; i < a_data.size(); ++i) a_data[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * .125f;
+  for (size_t i = 0; i < b_data.size(); ++i) b_data[i] = static_cast<float>(static_cast<int>(i % 11) - 5) * .0625f;
+  auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+  auto b_buffer = CreateStorageBuffer(Ep(), b_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor a(DataTypeImpl::GetType<float>(), {m, k}, a_buffer.Get(), info);
+  Tensor b(DataTypeImpl::GetType<float>(), {k, n}, b_buffer.Get(), info);
+  Tensor output(DataTypeImpl::GetType<float>(), {m, n}, output_buffer.Get(), info);
+  const Activation activation;
+  for (uint32_t rows : {1u, 2u, 4u, 8u}) {
+    for (uint32_t lanes : {2u, 4u, 8u}) {
+      SCOPED_TRACE(MakeString("rows=", rows, ", lanes=", lanes));
+      MatMulSmallSplitProgram program{activation, false, false, lanes};
+      program.SetRows(rows);
+      program.CacheHint(rows, lanes).AddInputs({{&a, ProgramTensorMetadataDependency::Type, 4}, {&b, ProgramTensorMetadataDependency::Type, 4}}).AddOutput({&output, ProgramTensorMetadataDependency::Type, 4}).SetUseSubgroupId(true).SetWorkgroupSize(64).SetDispatchGroupSize(CeilDiv(CeilDiv(m, rows) * (n / 4) * lanes, 64u)).AddUniformVariables({m, n, k});
+      AppendActivationUniformsData(activation, program);
+      ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
+      for (uint32_t row = 0; row < m; ++row) {
+        for (uint32_t col = 0; col < n; ++col) {
+          float expected = 0;
+          for (uint32_t inner = 0; inner < k; ++inner) expected += a_data[row * k + inner] * b_data[inner * n + col];
+          ASSERT_NEAR(output_data[row * n + col], expected, 1e-5f);
+        }
+      }
+    }
+  }
+}
 
 TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {
   constexpr uint32_t M = 4;
