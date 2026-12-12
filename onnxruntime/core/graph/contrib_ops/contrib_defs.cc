@@ -2230,6 +2230,10 @@ constexpr const char* qMoE_ver1_doc = R"DOC(
       GEGLU requires fused FC1 projections: swiglu_fusion=1 stores [g0,l0,g1,l1,...],
       and swiglu_fusion=2 stores [g | l]. Separate FC3 weights are not supported.
       activation_alpha, activation_beta and swiglu_limit do not affect GEGLU.
+      CPU also supports GEGLU with quant_type='int' and swiglu_fusion=1 (interleaved) only. The CPU kernel
+      applies activation_alpha, activation_beta and swiglu_limit as it does for SwiGLU:
+      geglu = GELU(alpha * clamp(g, max=limit), approximate='tanh') * (clamp(l, -limit, limit) + beta),
+      which matches the CUDA definition at the defaults (alpha=1, beta=0, no limit).
       )DOC";
 
 static void QMoETypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) {
@@ -2441,7 +2445,7 @@ static OpSchema QMoESchema() {
   auto schema = OpSchema()
                     .SetDoc(std::string(qMoE_ver1_doc) + qMoE_int3_doc)
                     .Attr("activation_type",
-                          "Activation function to use. Choose from relu, gelu, silu, swiglu and identity. CUDA also supports relu2 (squared ReLU) and geglu (GELU-tanh(gate) * up). GEGLU requires quant_type='int', fused FC1 gate/up weights, swiglu_fusion=1 or 2, and no separate FC3 weights. Default is relu",
+                          "Activation function to use. Choose from relu, gelu, silu, swiglu and identity. CUDA also supports relu2 (squared ReLU) and geglu (GELU-tanh(gate) * up); CPU also supports geglu with swiglu_fusion=1. GEGLU requires quant_type='int', fused FC1 gate/up weights, swiglu_fusion=1 or 2, and no separate FC3 weights. Default is relu",
                           AttributeProto::STRING,
                           std::string("relu"))
                     .Attr("k",
