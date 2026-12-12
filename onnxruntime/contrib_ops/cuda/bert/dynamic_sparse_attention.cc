@@ -14,6 +14,7 @@
 
 #include "contrib_ops/cuda/bert/dynamic_sparse_attention_impl.h"
 #include "core/common/safeint.h"
+#include "core/framework/kv_cache_format.h"
 #include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
@@ -25,25 +26,43 @@ namespace cuda {
 
 using namespace onnxruntime::cuda;
 
-#define REGISTER_KERNEL_TYPED(T, ...)                                          \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                               \
-      DynamicSparseAttention,                                                  \
-      kMSDomain,                                                               \
-      1,                                                                       \
-      T,                                                                       \
-      kCudaExecutionProvider,                                                  \
-      (*KernelDefBuilder::Create())                                            \
-          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())               \
-          .TypeConstraint("TRotary", BuildKernelDefConstraints<T, float>())    \
-          .TypeConstraint("TNorm", BuildKernelDefConstraints<T, float>())      \
-          .TypeConstraint("TQuery", BuildKernelDefConstraints<T, MLFloat16>()) \
-          .TypeConstraint("TValue", BuildKernelDefConstraints<T, MLFloat16>()) \
-          .TypeConstraint("TCache", BuildKernelDefConstraints<__VA_ARGS__>())  \
-          .TypeConstraint("S", DataTypeImpl::GetTensorType<float>())           \
-          .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>())         \
-          .MayInplace(3, 1)                                                    \
-          .MayInplace(4, 2)                                                    \
-          .InputMemoryType(OrtMemTypeCPUInput, 10),                            \
+#if defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES) && defined(USE_INT4_KV_CACHE)
+#define DSA_DYNAMIC_CACHE_TYPES , Float8E4M3FN, uint8_t
+#define DSA_DYNAMIC_SCALE_TYPES , MLFloat16, uint8_t, Float8E4M3FN
+#elif defined(USE_INT4_KV_CACHE)
+#define DSA_DYNAMIC_CACHE_TYPES , uint8_t
+#define DSA_DYNAMIC_SCALE_TYPES , MLFloat16, uint8_t
+#elif defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES)
+#define DSA_DYNAMIC_CACHE_TYPES , Float8E4M3FN
+#define DSA_DYNAMIC_SCALE_TYPES , MLFloat16, Float8E4M3FN
+#else
+#define DSA_DYNAMIC_CACHE_TYPES
+#define DSA_DYNAMIC_SCALE_TYPES
+#endif
+
+#define REGISTER_KERNEL_TYPED(T, ...)                                                                  \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                                       \
+      DynamicSparseAttention,                                                                          \
+      kMSDomain,                                                                                       \
+      1,                                                                                               \
+      T,                                                                                               \
+      kCudaExecutionProvider,                                                                          \
+      (*KernelDefBuilder::Create())                                                                    \
+          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())                                       \
+          .TypeConstraint("TRotary", BuildKernelDefConstraints<T, float>())                            \
+          .TypeConstraint("TNorm", BuildKernelDefConstraints<T, float>())                              \
+          .TypeConstraint("TQuery", BuildKernelDefConstraints<T, MLFloat16>())                         \
+          .TypeConstraint("TValue", BuildKernelDefConstraints<T, MLFloat16>())                         \
+          .TypeConstraint("TCacheK", BuildKernelDefConstraints<__VA_ARGS__ DSA_DYNAMIC_CACHE_TYPES>()) \
+          .TypeConstraint("TCacheV", BuildKernelDefConstraints<__VA_ARGS__ DSA_DYNAMIC_CACHE_TYPES>()) \
+          .TypeConstraint("SK", BuildKernelDefConstraints<float DSA_DYNAMIC_SCALE_TYPES>())            \
+          .TypeConstraint("SV", BuildKernelDefConstraints<float DSA_DYNAMIC_SCALE_TYPES>())            \
+          .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>())                                 \
+          .MayInplace(3, 1)                                                                            \
+          .MayInplace(4, 2)                                                                            \
+          .MayInplace(18, 4)                                                                           \
+          .MayInplace(19, 5)                                                                           \
+          .InputMemoryType(OrtMemTypeCPUInput, 10),                                                    \
       DynamicSparseAttention<T>);
 
 REGISTER_KERNEL_TYPED(float, float, MLFloat16, int8_t)
@@ -51,6 +70,8 @@ REGISTER_KERNEL_TYPED(MLFloat16, MLFloat16, int8_t)
 REGISTER_KERNEL_TYPED(BFloat16, BFloat16, MLFloat16, int8_t)
 
 #undef REGISTER_KERNEL_TYPED
+#undef DSA_DYNAMIC_CACHE_TYPES
+#undef DSA_DYNAMIC_SCALE_TYPES
 
 namespace {
 
@@ -470,6 +491,83 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
   kv_hot_cache_tokens_ =
       ReadCudaSessionOption(info, kOrtSessionOptionsCudaDsaKvHotCacheTokens,
                             "ORT_DSA_KV_HOT_CACHE_TOKENS", 0, 0, std::numeric_limits<int>::max());
+  if (kv_hot_cache_tokens_ == 0) {
+    kv_hot_cache_tokens_ =
+        ReadCudaSessionOption(info, kOrtSessionOptionsKvCacheHotCacheTokens,
+                              "ORT_DSA_KV_HOT_CACHE_TOKENS", 0, 0, std::numeric_limits<int>::max());
+  }
+  if (auto store = GetKvBlockStore(); store && !store->IsConfigured()) {
+    onnxruntime::cuda::KvBlockStoreConfig scfg;
+    std::string err;
+    ORT_ENFORCE(onnxruntime::cuda::ParseKvBlockStoreConfig(
+                    [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); }, scfg, err,
+                    ParseEnvironmentVariableWithDefault<int>("ORT_KV_STORE_LOG", 0) != 0),
+                "DynamicSparseAttention: ", err);
+    if (scfg.hot_cache_tokens == 0) {
+      scfg.hot_cache_tokens = kv_hot_cache_tokens_;  // environment alias
+    }
+    store->Configure(scfg);
+  }
+  {
+    // Runtime KV formats: native (activation type or fp16), per-channel int8, k8v4, and nvfp4_g16.
+    constexpr int32_t kIoType = std::is_same_v<T, BFloat16>    ? kv_cache::kDataTypeBFloat16
+                                : std::is_same_v<T, MLFloat16> ? kv_cache::kDataTypeFloat16
+                                                               : kv_cache::kDataTypeFloat;
+    const std::string k_spec = info.GetAttrOrDefault<std::string>("k_cache_format", "");
+    const std::string v_spec = info.GetAttrOrDefault<std::string>("v_cache_format", "");
+    kv_cache::KvFormat k_fmt;
+    kv_cache::KvFormat v_fmt;
+    std::string err;
+    if (!k_spec.empty()) {
+      ORT_ENFORCE(kv_cache::ParseKvFormat(k_spec, k_fmt, err), "DynamicSparseAttention: invalid k_cache_format '",
+                  k_spec, "': ", err);
+    }
+    if (!v_spec.empty()) {
+      ORT_ENFORCE(kv_cache::ParseKvFormat(v_spec, v_fmt, err), "DynamicSparseAttention: invalid v_cache_format '",
+                  v_spec, "': ", err);
+    }
+    if (!k_fmt.IsAuto() || !v_fmt.IsAuto()) {
+      const auto k_codec = kv_cache::ClassifyKvSideCodec(k_fmt, kIoType);
+      const auto v_codec = kv_cache::ClassifyKvSideCodec(v_fmt, kIoType);
+      const bool is_k8v4 = k_codec.kind == kv_cache::KvSideCodecKind::kFp8PerTokenHeadFp16 && k_codec.rotate_hadamard &&
+                           v_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && v_codec.rotate_hadamard;
+      const bool is_nvfp4 = k_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && k_codec.rotate_hadamard &&
+                            v_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && v_codec.rotate_hadamard;
+#if !(defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES) && defined(USE_INT4_KV_CACHE))
+      if (is_k8v4) {
+        ORT_NOT_IMPLEMENTED(
+            "DynamicSparseAttention (CUDA): k8v4 needs FP8 and packed 4-bit KV caches, which are not "
+            "enabled in this build.");
+      }
+#endif
+#if !defined(USE_INT4_KV_CACHE)
+      if (is_nvfp4) {
+        ORT_NOT_IMPLEMENTED(
+            "DynamicSparseAttention (CUDA): nvfp4_g16 needs packed 4-bit KV caches, which are not "
+            "enabled in this build.");
+      }
+#endif
+      if (is_k8v4) {
+        dynamic_kv_mode_ = DsaDynamicKvMode::kK8V4;
+      } else if (is_nvfp4) {
+        dynamic_kv_mode_ = DsaDynamicKvMode::kNvfp4G16;
+      } else {
+        auto side_ok = [&](const kv_cache::KvSideCodecInfo& codec) {
+          const int32_t storage = kv_cache::KvSideCodecStorageType(codec.kind);
+          return !codec.rotate_hadamard &&
+                 ((codec.kind == kv_cache::KvSideCodecKind::kInt8StaticFp32 && codec.static_per_channel) ||
+                  storage == kIoType || storage == kv_cache::kDataTypeFloat16);
+        };
+        if ((!k_fmt.IsAuto() && !side_ok(k_codec)) || (!v_fmt.IsAuto() && !side_ok(v_codec))) {
+          ORT_NOT_IMPLEMENTED("DynamicSparseAttention (CUDA): k_cache_format='", k_spec, "' v_cache_format='", v_spec,
+                              "' is not implemented; supported formats are native (activation type or fp16), "
+                              "int8 with fp32 PER_CHANNEL scales, k8v4, and nvfp4_g16.");
+        }
+        if (!k_fmt.IsAuto()) expected_k_storage_type_ = kv_cache::KvSideCodecStorageType(k_codec.kind);
+        if (!v_fmt.IsAuto()) expected_v_storage_type_ = kv_cache::KvSideCodecStorageType(v_codec.kind);
+      }
+    }
+  }
   kv_stream_log_ =
       ParseEnvironmentVariableWithDefault<int>("ORT_DSA_KV_STREAM_LOG", 0) != 0 ||
       ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_LOG", 0) != 0;
@@ -533,9 +631,10 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   const Tensor* key_scale = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
   const Tensor* value_scale = context->InputCount() > 19 ? context->Input<Tensor>(19) : nullptr;
   const Tensor* output_gate = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
-  const bool quantized_cache = past_key != nullptr && past_key->IsDataType<int8_t>();
+  const bool dynamic_kv = dynamic_kv_mode_ != DsaDynamicKvMode::kNone;
+  const bool quantized_cache = !dynamic_kv && past_key != nullptr && past_key->IsDataType<int8_t>();
   // Without past inputs, the schema infers the present cache type from query.
-  const bool fp16_cache = !std::is_same_v<T, MLFloat16> &&
+  const bool fp16_cache = !dynamic_kv && !std::is_same_v<T, MLFloat16> &&
                           (past_key != nullptr ? past_key->IsDataType<MLFloat16>() : query->IsDataType<MLFloat16>());
   const bool query_fp16 = !std::is_same_v<T, MLFloat16> &&
                           query != nullptr && query->IsDataType<MLFloat16>();
@@ -561,17 +660,54 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
                     "DynamicSparseAttention: output_gate must have type T.");
   ORT_RETURN_IF_NOT((key_scale != nullptr) == (value_scale != nullptr),
                     "DynamicSparseAttention: key_scale and value_scale must be provided together.");
-  ORT_RETURN_IF_NOT(quantized_cache == (key_scale != nullptr),
-                    "DynamicSparseAttention: INT8 caches require per-channel key_scale and value_scale.");
-  ORT_RETURN_IF_NOT((past_key == nullptr || past_key->IsDataType<T>() || quantized_cache || fp16_cache) &&
-                        (past_value == nullptr || (quantized_cache ? past_value->IsDataType<int8_t>()
-                                                   : fp16_cache    ? past_value->IsDataType<MLFloat16>()
-                                                                   : past_value->IsDataType<T>())),
-                    "DynamicSparseAttention: cache types must match activations or both be FP16 or INT8.");
-  ORT_RETURN_IF_NOT((query->IsDataType<T>() || ((fp16_cache || quantized_cache) && query_fp16)) &&
-                        (key == nullptr || key->IsDataType<T>() || ((fp16_cache || quantized_cache) && key_fp16)) &&
-                        (value == nullptr || value->IsDataType<T>() || ((fp16_cache || quantized_cache) && value_fp16)),
-                    "DynamicSparseAttention: query, key, and value types must match T or FP16/INT8 cache.");
+  if (dynamic_kv) {
+    ORT_RETURN_IF_NOT(past_key != nullptr && past_value != nullptr && key_scale != nullptr && value_scale != nullptr,
+                      "DynamicSparseAttention: dynamic KV formats require past_key, past_value, key_side, and value_side.");
+    if (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) {
+      ORT_RETURN_IF_NOT(past_key->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN &&
+                            past_value->IsDataType<uint8_t>() &&
+                            key_scale->IsDataType<MLFloat16>() && value_scale->IsDataType<uint8_t>(),
+                        "DynamicSparseAttention: k8v4 requires FP8 past_key, uint8 past_value, FP16 key_side, uint8 value_side.");
+    } else {
+      ORT_RETURN_IF_NOT(past_key->IsDataType<uint8_t>() && past_value->IsDataType<uint8_t>() &&
+                            key_scale->IsDataType<uint8_t>() && value_scale->IsDataType<uint8_t>(),
+                        "DynamicSparseAttention: nvfp4_g16 requires uint8 past_key, past_value, key_side, value_side.");
+    }
+    ORT_RETURN_IF_NOT((query->IsDataType<T>() || query_fp16) &&
+                          (key == nullptr || key->IsDataType<T>() || key_fp16) &&
+                          (value == nullptr || value->IsDataType<T>() || value_fp16),
+                      "DynamicSparseAttention: query, key, and value types must match T or FP16.");
+  } else {
+    ORT_RETURN_IF_NOT(quantized_cache == (key_scale != nullptr),
+                      "DynamicSparseAttention: INT8 caches require per-channel key_scale and value_scale.");
+    ORT_RETURN_IF_NOT((past_key == nullptr || past_key->IsDataType<T>() || quantized_cache || fp16_cache) &&
+                          (past_value == nullptr || (quantized_cache ? past_value->IsDataType<int8_t>()
+                                                     : fp16_cache    ? past_value->IsDataType<MLFloat16>()
+                                                                     : past_value->IsDataType<T>())),
+                      "DynamicSparseAttention: cache types must match activations or both be FP16 or INT8.");
+    ORT_RETURN_IF_NOT((query->IsDataType<T>() || ((fp16_cache || quantized_cache) && query_fp16)) &&
+                          (key == nullptr || key->IsDataType<T>() || ((fp16_cache || quantized_cache) && key_fp16)) &&
+                          (value == nullptr || value->IsDataType<T>() || ((fp16_cache || quantized_cache) && value_fp16)),
+                      "DynamicSparseAttention: query, key, and value types must match T or FP16/INT8 cache.");
+    const int32_t actual_k_type = past_key != nullptr ? past_key->GetElementType() : query->GetElementType();
+    const int32_t actual_v_type = past_value != nullptr ? past_value->GetElementType() : query->GetElementType();
+    ORT_RETURN_IF(expected_k_storage_type_ != 0 && actual_k_type != expected_k_storage_type_,
+                  "DynamicSparseAttention: k_cache_format does not match the key-cache element type.");
+    ORT_RETURN_IF(expected_v_storage_type_ != 0 && actual_v_type != expected_v_storage_type_,
+                  "DynamicSparseAttention: v_cache_format does not match the value-cache element type.");
+  }
+
+  int expected_past_key_width = 0;
+  int expected_past_value_width = 0;
+  if (dynamic_kv && query != nullptr && query->Shape().NumDimensions() == 3) {
+    const int64_t q_width = query->Shape()[2];
+    const int64_t denom = key == nullptr ? (static_cast<int64_t>(num_heads_) + 2LL * kv_num_heads_) : num_heads_;
+    if (denom > 0 && q_width % denom == 0) {
+      const int hs = static_cast<int>(q_width / denom);
+      expected_past_key_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? hs : (hs / 2);
+      expected_past_value_width = hs / 2;
+    }
+  }
 
   DynamicSparseAttentionParameters parameters;
   ORT_RETURN_IF_ERROR(dynamic_sparse_attention_helper::CheckInputs(
@@ -580,7 +716,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       cos_cache, sin_cache, position_ids, q_norm_weight, k_norm_weight, head_sink,
       num_heads_, kv_num_heads_, local_window_size_, rotary_offset_, do_rotary_,
       auxiliary_kv_shared_, attention_mode_, selected_kv_source_, scale_, has_scale_,
-      qk_norm_epsilon_, parameters));
+      qk_norm_epsilon_, parameters, expected_past_key_width, expected_past_value_width));
   parameters.rotary_interleaved = rotary_interleaved_;
   parameters.use_smooth_softmax = use_smooth_softmax_ || head_sink != nullptr;
   if (quantized_cache) {
@@ -588,6 +724,20 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
                           key_scale->Shape() == TensorShape({parameters.kv_num_heads * parameters.head_size}) &&
                           value_scale->Shape() == key_scale->Shape(),
                       "DynamicSparseAttention: INT8 cache scales must have shape [kv_num_heads * head_size].");
+  }
+  if (dynamic_kv) {
+    ORT_RETURN_IF_NOT(parameters.head_size == 32 || parameters.head_size == 64 ||
+                          parameters.head_size == 128 || parameters.head_size == 256,
+                      "DynamicSparseAttention: dynamic KV formats require head_size in {32, 64, 128, 256}.");
+    const int64_t k_side_extent =
+        (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? 1 : (parameters.head_size / 16);
+    const int64_t v_side_extent = parameters.head_size / 16;
+    const TensorShape expected_k_side({parameters.batch_size, parameters.kv_num_heads,
+                                       parameters.cache_capacity, k_side_extent});
+    const TensorShape expected_v_side({parameters.batch_size, parameters.kv_num_heads,
+                                       parameters.cache_capacity, v_side_extent});
+    ORT_RETURN_IF_NOT(key_scale->Shape() == expected_k_side && value_scale->Shape() == expected_v_side,
+                      "DynamicSparseAttention: dynamic KV side-plane shapes do not match cache geometry.");
   }
 
   ORT_RETURN_IF_NOT(parameters.head_size <= GetDeviceProp().maxThreadsPerBlock,
@@ -606,32 +756,53 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   Tensor* output = context->Output(0, output_shape);
   ORT_RETURN_IF_NOT(output != nullptr, "DynamicSparseAttention: output is required.");
 
-  TensorShape present_shape({parameters.batch_size, parameters.kv_num_heads,
-                             parameters.cache_capacity, parameters.head_size});
-  Tensor* present_key_output = context->OutputCount() > 1 ? context->Output(1, present_shape) : nullptr;
-  Tensor* present_value_output = context->OutputCount() > 2 ? context->Output(2, present_shape) : nullptr;
+  const int64_t present_key_width =
+      dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? parameters.head_size : (parameters.head_size / 2))
+                 : parameters.head_size;
+  const int64_t present_value_width =
+      dynamic_kv ? (parameters.head_size / 2) : parameters.head_size;
+  TensorShape present_key_shape({parameters.batch_size, parameters.kv_num_heads,
+                                 parameters.cache_capacity, present_key_width});
+  TensorShape present_value_shape({parameters.batch_size, parameters.kv_num_heads,
+                                   parameters.cache_capacity, present_value_width});
+  Tensor* present_key_output = context->OutputCount() > 1 ? context->Output(1, present_key_shape) : nullptr;
+  Tensor* present_value_output = context->OutputCount() > 2 ? context->Output(2, present_value_shape) : nullptr;
   Tensor* validation_status_output =
       context->OutputCount() > 3 ? context->Output(3, TensorShape({1})) : nullptr;
+  Tensor* key_side_output =
+      context->OutputCount() > 4 ? context->Output(4, key_scale != nullptr ? key_scale->Shape() : TensorShape({0}))
+                                 : nullptr;
+  Tensor* value_side_output =
+      context->OutputCount() > 5 ? context->Output(5, value_scale != nullptr ? value_scale->Shape() : TensorShape({0}))
+                                 : nullptr;
+  ORT_RETURN_IF((key_side_output != nullptr && key_scale == nullptr) ||
+                    (value_side_output != nullptr && value_scale == nullptr),
+                "DynamicSparseAttention: present_key_side / present_value_side require key_scale / value_scale.");
   const size_t query_elements = SafeInt<size_t>(parameters.batch_size) *
                                 parameters.sequence_length * parameters.query_hidden_size;
   auto prepared_query = GetScratchBuffer<T>(query_elements, GetComputeStream(context));
 
-  const size_t cache_elements = SafeInt<size_t>(parameters.batch_size) *
-                                parameters.kv_num_heads * parameters.cache_capacity *
-                                parameters.head_size;
+  const size_t key_cache_elements = SafeInt<size_t>(parameters.batch_size) *
+                                    parameters.kv_num_heads * parameters.cache_capacity *
+                                    present_key_width;
+  const size_t value_cache_elements = SafeInt<size_t>(parameters.batch_size) *
+                                      parameters.kv_num_heads * parameters.cache_capacity *
+                                      present_value_width;
   const size_t cache_element_bytes =
-      quantized_cache ? 1 : (fp16_cache ? sizeof(MLFloat16) : sizeof(T));
-  const size_t cache_bytes = SafeInt<size_t>(cache_elements) * cache_element_bytes;
+      (quantized_cache || dynamic_kv) ? 1 : (fp16_cache ? sizeof(MLFloat16) : sizeof(T));
+  const size_t key_cache_bytes = SafeInt<size_t>(key_cache_elements) * cache_element_bytes;
+  const size_t value_cache_bytes = SafeInt<size_t>(value_cache_elements) * cache_element_bytes;
+  const size_t cache_bytes = std::max(key_cache_bytes, value_cache_bytes);
   IAllocatorUniquePtr<uint8_t> key_cache_scratch;
   IAllocatorUniquePtr<uint8_t> value_cache_scratch;
   void* key_cache = present_key_output == nullptr ? nullptr : present_key_output->MutableDataRaw();
   void* value_cache = present_value_output == nullptr ? nullptr : present_value_output->MutableDataRaw();
   if (key_cache == nullptr) {
-    key_cache_scratch = GetScratchBuffer<uint8_t>(cache_bytes, GetComputeStream(context));
+    key_cache_scratch = GetScratchBuffer<uint8_t>(key_cache_bytes, GetComputeStream(context));
     key_cache = key_cache_scratch.get();
   }
   if (value_cache == nullptr) {
-    value_cache_scratch = GetScratchBuffer<uint8_t>(cache_bytes, GetComputeStream(context));
+    value_cache_scratch = GetScratchBuffer<uint8_t>(value_cache_bytes, GetComputeStream(context));
     value_cache = value_cache_scratch.get();
   }
 
@@ -653,8 +824,11 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   data.value_fp16 = value_fp16;
   data.rotary_fp32 = rotary_fp32;
   data.norm_fp32 = norm_fp32;
-  data.key_scale = key_scale == nullptr ? nullptr : key_scale->Data<float>();
-  data.value_scale = value_scale == nullptr ? nullptr : value_scale->Data<float>();
+  data.dynamic_kv_mode = dynamic_kv_mode_;
+  data.key_scale = (dynamic_kv || key_scale == nullptr) ? nullptr : key_scale->Data<float>();
+  data.value_scale = (dynamic_kv || value_scale == nullptr) ? nullptr : value_scale->Data<float>();
+  data.key_side = (dynamic_kv && key_scale != nullptr) ? const_cast<void*>(key_scale->DataRaw()) : nullptr;
+  data.value_side = (dynamic_kv && value_scale != nullptr) ? const_cast<void*>(value_scale->DataRaw()) : nullptr;
   data.auxiliary_key =
       auxiliary_key == nullptr ? nullptr : reinterpret_cast<const CudaT*>(auxiliary_key->Data<T>());
   data.auxiliary_value = auxiliary_value == nullptr
@@ -685,6 +859,45 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   }
 
   cudaStream_t stream = Stream(context);
+  // Side-plane outputs carry the updated per-token scales forward. When ORT did not alias them with the inputs,
+  // start from the past planes; the append kernel then writes the new tokens' scales into the present planes.
+  auto prepare_side_output = [&](const Tensor* side_in, Tensor* side_out) -> Status {
+    if (side_out == nullptr || side_out->MutableDataRaw() == side_in->DataRaw() || side_in->SizeInBytes() == 0) {
+      return Status::OK();
+    }
+    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(side_out->MutableDataRaw(), side_in->DataRaw(), side_in->SizeInBytes(),
+                                         cudaMemcpyDeviceToDevice, stream));
+    return Status::OK();
+  };
+  ORT_RETURN_IF_ERROR(prepare_side_output(key_scale, key_side_output));
+  ORT_RETURN_IF_ERROR(prepare_side_output(value_scale, value_side_output));
+  IAllocatorUniquePtr<uint8_t> key_side_scratch;
+  IAllocatorUniquePtr<uint8_t> value_side_scratch;
+  if (dynamic_kv) {
+    // The new tokens' payload and their scales must land in the same place: both in the present outputs, or both in
+    // scratch when the present outputs are omitted. Never update the caller's key_scale / value_scale inputs unless
+    // the runtime aliased them with the side outputs.
+    ORT_RETURN_IF((present_key_output != nullptr) != (key_side_output != nullptr) ||
+                      (present_value_output != nullptr) != (value_side_output != nullptr),
+                  "DynamicSparseAttention: dynamic KV formats require present_key_side / present_value_side exactly "
+                  "when present_key / present_value are produced.");
+    auto side_target = [&](const Tensor* side_in, Tensor* side_out, IAllocatorUniquePtr<uint8_t>& scratch,
+                           void*& target) -> Status {
+      if (side_out != nullptr) {
+        target = side_out->MutableDataRaw();
+        return Status::OK();
+      }
+      scratch = GetScratchBuffer<uint8_t>(side_in->SizeInBytes(), GetComputeStream(context));
+      if (side_in->SizeInBytes() > 0) {
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(scratch.get(), side_in->DataRaw(), side_in->SizeInBytes(),
+                                             cudaMemcpyDeviceToDevice, stream));
+      }
+      target = scratch.get();
+      return Status::OK();
+    };
+    ORT_RETURN_IF_ERROR(side_target(key_scale, key_side_output, key_side_scratch, data.key_side));
+    ORT_RETURN_IF_ERROR(side_target(value_scale, value_side_output, value_side_scratch, data.value_side));
+  }
   if (strict_validation_) {
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &capture_status));
@@ -763,7 +976,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   cudaStreamCaptureStatus stream_cap_status = cudaStreamCaptureStatusNone;
   CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &stream_cap_status));
   const bool eligible_for_hot_cache =
-      kv_hot_cache_tokens_ > 0 &&
+      !dynamic_kv && kv_hot_cache_tokens_ > 0 &&
       parameters.batch_size == 1 &&
       parameters.selected_kv_source == DynamicSparseAttentionKvSource::kMain &&
       !initialize_key_cache && !initialize_value_cache;
@@ -988,7 +1201,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   const size_t attention_workspace_elements =
       GetDynamicSparseAttentionWorkspaceSize(
           parameters, sizeof(CudaT), GetDeviceProp().sharedMemPerBlock, quantized_cache, fp16_cache,
-          data.use_hot_cache_decode);
+          data.use_hot_cache_decode, dynamic_kv_mode_);
   auto attention_workspace =
       GetScratchBuffer<float>(attention_workspace_elements, GetComputeStream(context));
   data.attention_workspace = attention_workspace.get();

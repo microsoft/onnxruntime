@@ -1920,6 +1920,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Whether to apply rotary embedding to Q and newly appended K.</dd>
 <dt><tt>is_causal</tt> : int</dt>
 <dd>Must be 1. DynamicSparseAttention version 1 supports causal attention only.</dd>
+<dt><tt>k_cache_dtype</tt> : string</dt>
+<dd>Logical key-cache element type when packed.</dd>
+<dt><tt>k_cache_format</tt> : string</dt>
+<dd>Canonical key-cache KvFormat specification.</dd>
 <dt><tt>kv_num_heads</tt> : int (required)</dt>
 <dd>Number of main and auxiliary KV heads.</dd>
 <dt><tt>local_window_size</tt> : int</dt>
@@ -1940,6 +1944,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Source addressed by selected indices: 'main' or 'auxiliary'.</dd>
 <dt><tt>smooth_softmax</tt> : int</dt>
 <dd>Add a zero-valued sink logit when no explicit head_sink is supplied.</dd>
+<dt><tt>v_cache_dtype</tt> : string</dt>
+<dd>Logical value-cache element type when packed.</dd>
+<dt><tt>v_cache_format</tt> : string</dt>
+<dd>Canonical value-cache KvFormat specification.</dd>
 </dl>
 
 #### Inputs (11 - 21)
@@ -1951,10 +1959,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Current main key [batch, sequence, kv_num_heads * head_size].</dd>
 <dt><tt>value</tt> (optional) : TValue</dt>
 <dd>Current main value [batch, sequence, kv_num_heads * head_size].</dd>
-<dt><tt>past_key</tt> (optional) : TCache</dt>
-<dd>Main key cache in BNSH layout, same type as query, FP16, or INT8.</dd>
-<dt><tt>past_value</tt> (optional) : TCache</dt>
-<dd>Main value cache in BNSH layout, same type as past_key.</dd>
+<dt><tt>past_key</tt> (optional) : TCacheK</dt>
+<dd>Main key cache in BNSH layout, independent of past_value storage type.</dd>
+<dt><tt>past_value</tt> (optional) : TCacheV</dt>
+<dd>Main value cache in BNSH layout, independent of past_key storage type.</dd>
 <dt><tt>auxiliary_key</tt> (optional) : T</dt>
 <dd>Read-only auxiliary key sequence in BNSH layout.</dd>
 <dt><tt>auxiliary_value</tt> (optional) : T</dt>
@@ -1981,25 +1989,29 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional sink logit [num_heads]. Participates in the shared softmax denominator in both attention modes.</dd>
 <dt><tt>committed_length</tt> (optional) : M</dt>
 <dd>Optional per-request committed token count ([1] or [batch]) for cursor validation. When supplied, validation_status is 9 if seqlens_k, sequence_length, or cache_capacity is inconsistent, and CUDA strict validation fails with a cursor-specific error. CUDA only.</dd>
-<dt><tt>key_scale</tt> (optional) : S</dt>
-<dd>Positive finite per-channel INT8 key-cache scales [kv_num_heads * head_size].</dd>
-<dt><tt>value_scale</tt> (optional) : S</dt>
-<dd>Positive finite per-channel INT8 value-cache scales [kv_num_heads * head_size].</dd>
+<dt><tt>key_scale</tt> (optional) : SK</dt>
+<dd>Key-cache quantization scales.</dd>
+<dt><tt>value_scale</tt> (optional) : SV</dt>
+<dd>Value-cache quantization scales.</dd>
 <dt><tt>output_gate</tt> (optional) : T</dt>
 <dd>Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. CUDA only.</dd>
 </dl>
 
-#### Outputs (1 - 4)
+#### Outputs (1 - 6)
 
 <dl>
 <dt><tt>output</tt> : T</dt>
 <dd>Attention output [batch, sequence, num_heads * head_size].</dd>
-<dt><tt>present_key</tt> (optional) : TCache</dt>
+<dt><tt>present_key</tt> (optional) : TCacheK</dt>
 <dd>Updated main key cache in BNSH layout.</dd>
-<dt><tt>present_value</tt> (optional) : TCache</dt>
+<dt><tt>present_value</tt> (optional) : TCacheV</dt>
 <dd>Updated main value cache in BNSH layout.</dd>
 <dt><tt>validation_status</tt> (optional) : M</dt>
 <dd>Optional CUDA-only int32 status: 0 when valid, otherwise a validation code (1-8: selection, sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; 10: invalid INT8 cache scale).</dd>
+<dt><tt>present_key_side</tt> (optional) : SK</dt>
+<dd>Updated key-cache side plane for dynamic per-token formats (k_cache_format k8v4 / nvfp4_g16), with the shape and type of key_scale. May alias key_scale; otherwise key_scale is copied into it before the new tokens' scales are written. Requires key_scale.</dd>
+<dt><tt>present_value_side</tt> (optional) : SV</dt>
+<dd>Updated value-cache side plane for dynamic per-token formats, with the shape and type of value_scale. May alias value_scale. Requires value_scale.</dd>
 </dl>
 
 #### Type Constraints
@@ -2012,13 +2024,17 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>TNorm</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Q/K RMSNorm weight type must match T or be float32.</dd>
 <dt><tt>TQuery</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
-<dd>Query and key type must match T or TCache.</dd>
+<dd>Query and key type must match T or TCacheK.</dd>
 <dt><tt>TValue</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
-<dd>Value type must match T or TCache.</dd>
-<dt><tt>TCache</tt> : tensor(float), tensor(float16), tensor(bfloat16), tensor(int8)</dt>
-<dd>Cache type must match T, be FP16, or use INT8 per-channel scales.</dd>
-<dt><tt>S</tt> : tensor(float)</dt>
-<dd>INT8 cache scales use float32.</dd>
+<dd>Value type must match T or TCacheV.</dd>
+<dt><tt>TCacheK</tt> : tensor(float), tensor(float16), tensor(bfloat16), tensor(int8), tensor(float8e4m3fn), tensor(uint8)</dt>
+<dd>Key cache storage type.</dd>
+<dt><tt>TCacheV</tt> : tensor(float), tensor(float16), tensor(bfloat16), tensor(int8), tensor(float8e4m3fn), tensor(uint8)</dt>
+<dd>Value cache storage type.</dd>
+<dt><tt>SK</tt> : tensor(float), tensor(float16), tensor(uint8), tensor(float8e4m3fn)</dt>
+<dd>Key cache scale/side-plane type.</dd>
+<dt><tt>SV</tt> : tensor(float), tensor(float16), tensor(uint8), tensor(float8e4m3fn)</dt>
+<dd>Value cache scale/side-plane type.</dd>
 <dt><tt>M</tt> : tensor(int32)</dt>
 <dd>Constrain selection and sequence metadata to int32.</dd>
 </dl>
@@ -6925,8 +6941,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Whether the attention mask is causal (bottom-right aligned). Default value is 1. Set to 0 for a block drafter whose query tokens attend to each other bidirectionally; local_window_size then bounds the mask on the left only.</dd>
 <dt><tt>k_cache_dtype</tt> : string</dt>
 <dd>Logical element type stored in 'key_cache', named after the ONNX element type it denotes: '' (the default) means the cache tensor's own element type is also the logical type. 'float16', 'bfloat16', 'int8' and 'float8e4m3fn' name that same type explicitly and must agree with the tensor. 'int4' and 'float4e2m1' name sub-byte types packed two per byte into a uint8 cache, where the last cache dimension holds (head_size + 1) / 2 bytes and logical element 2*i occupies the low-order bits of byte i. Every value is a signed, zero-symmetric type: quantization uses a scale with no zero point, so unsigned logical types are not expressible.</dd>
+<dt><tt>k_cache_format</tt> : string</dt>
+<dd>Canonical per-side KvFormat specification for key_cache (authoritative when non-empty).</dd>
+<dt><tt>k_quant_group_size</tt> : int</dt>
+<dd>Informational mirror of the PER_GROUP group size in 'k_cache_format' (0 when unused). Kernels read the group size from 'k_cache_format'.</dd>
 <dt><tt>k_quant_type</tt> : string</dt>
-<dd>Quantization granularity of the key cache: 'NONE', 'PER_TENSOR' or 'PER_CHANNEL'. Must be non-'NONE' exactly when 'key_cache' has a quantized element type, and then 'k_scale' is required. Default value is 'NONE'.</dd>
+<dd>Quantization granularity of the key cache: 'NONE', 'PER_TENSOR', 'PER_CHANNEL', 'PER_TOKEN_HEAD' or 'PER_GROUP'. Must be non-'NONE' exactly when 'key_cache' has a quantized element type. 'PER_TENSOR' and 'PER_CHANNEL' require a static 'k_scale'. 'PER_TOKEN_HEAD' and 'PER_GROUP' use a dynamic side plane in 'k_scale'; 'PER_GROUP' additionally requires 'k_cache_format'. Default value is 'NONE'.</dd>
 <dt><tt>kv_cache_layout</tt> : string</dt>
 <dd>Physical layout of the KV cache: 'SEPARATE' or 'LATENT'. 'SEPARATE' (the default) uses distinct 'key_cache' and 'value_cache' tensors. 'LATENT' selects absorbed Multi-head Latent Attention: there is a single cache, 'value' and 'value_cache' must be absent, 'kv_num_heads' must be 1, and V for every head is the leading 'v_head_size' channels of the same 'key_cache' row that supplies K. Default value is 'SEPARATE'.</dd>
 <dt><tt>kv_num_heads</tt> : int (required)</dt>
@@ -6955,17 +6975,21 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Softcap value for attention weights. Default value is 0.</dd>
 <dt><tt>v_cache_dtype</tt> : string</dt>
 <dd>Logical element type stored in 'value_cache', with the same values and packing rule as 'k_cache_dtype'. Default value is '' (use the cache tensor's element type).</dd>
+<dt><tt>v_cache_format</tt> : string</dt>
+<dd>Canonical per-side KvFormat specification for value_cache (authoritative when non-empty).</dd>
 <dt><tt>v_head_size</tt> : int</dt>
 <dd>Width of the value head, which may be narrower than head_size. Only valid when 'kv_cache_layout' is 'LATENT' (DeepSeek-V3 uses head_size=576 and v_head_size=512). When v_head_size differs from head_size the 'scale' attribute is required, because the 1/sqrt(head_size) default no longer matches the pre-absorption head width. Default value is 0, meaning the same as head_size.</dd>
+<dt><tt>v_quant_group_size</tt> : int</dt>
+<dd>Informational mirror of the PER_GROUP group size in 'v_cache_format' (0 when unused). Kernels read the group size from 'v_cache_format'.</dd>
 <dt><tt>v_quant_type</tt> : string</dt>
-<dd>Quantization granularity of the value cache: 'NONE', 'PER_TENSOR' or 'PER_CHANNEL'. Must be non-'NONE' exactly when 'value_cache' has a quantized element type, and then 'v_scale' is required. Default value is 'NONE'.</dd>
+<dd>Quantization granularity of the value cache, with the same values and rules as 'k_quant_type' applied to 'v_scale' and 'v_cache_format'. Default value is 'NONE'.</dd>
 <dt><tt>v_rms_norm</tt> : int</dt>
 <dd>When non-zero, applies parameterless per-head RMSNorm with epsilon 'v_rms_norm_epsilon' to V before the KV-cache write. Default value is 0. Currently requires 'rel_query'.</dd>
 <dt><tt>v_rms_norm_epsilon</tt> : float</dt>
 <dd>Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. Default value is 1e-6.</dd>
 </dl>
 
-#### Inputs (8 - 24)
+#### Inputs (8 - 28)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -6974,10 +6998,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Key with shape (num_tokens, kv_hidden_size). With relative-position attention and 'value' omitted, packed K and V with shape (num_tokens, 2 * kv_hidden_size).</dd>
 <dt><tt>value</tt> (optional) : T</dt>
 <dd>Value with shape (num_tokens, kv_hidden_size). Must be absent when 'kv_cache_layout' is 'LATENT', and may be absent with relative-position attention when 'key' holds packed K and V.</dd>
-<dt><tt>key_cache</tt> : T_CACHE</dt>
-<dd>Block-based key cache with shape (num_blocks, block_size, kv_num_heads, cache_head_size), where cache_head_size is (head_size + 1) / 2 for packed INT4 and head_size otherwise. This is updated in place within the op. When 'kv_cache_layout' is 'LATENT' this is the only cache, and V is read from its leading v_head_size channels.</dd>
-<dt><tt>value_cache</tt> (optional) : T_CACHE</dt>
-<dd>Block-based value cache with shape (num_blocks, block_size, kv_num_heads, cache_head_size), where cache_head_size is (head_size + 1) / 2 for packed INT4 and head_size otherwise. This is updated in place within the op. This should be the same shape as key_cache. Must be absent when 'kv_cache_layout' is 'LATENT'.</dd>
+<dt><tt>key_cache</tt> : T_CACHE_K</dt>
+<dd>Block-based key cache with shape (num_blocks, block_size, kv_num_heads, cache_head_size), where cache_head_size is determined by k_cache_format / k_cache_dtype. This is updated in place within the op. When 'kv_cache_layout' is 'LATENT' this is the only cache, and V is read from its leading v_head_size channels.</dd>
+<dt><tt>value_cache</tt> (optional) : T_CACHE_V</dt>
+<dd>Block-based value cache with shape (num_blocks, block_size, kv_num_heads, cache_head_size), where cache_head_size is determined by v_cache_format / v_cache_dtype (independent of key_cache). This is updated in place within the op. Must be absent when 'kv_cache_layout' is 'LATENT'.</dd>
 <dt><tt>cumulative_sequence_length</tt> : S</dt>
 <dd>A tensor with shape (batch_size + 1). It specifies the cumulative sequence lengths between the packed entries in Q/K/V.</dd>
 <dt><tt>past_seqlens</tt> : S</dt>
@@ -6996,10 +7020,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>1D tensor with shape (head_size). RMSNorm gain applied to each query head before rotary embedding. Must be provided together with 'k_norm_weight'.</dd>
 <dt><tt>k_norm_weight</tt> (optional) : T</dt>
 <dd>1D tensor with shape (head_size). RMSNorm gain applied to each key head before rotary embedding and before the key is written to the KV cache. Must be provided together with 'q_norm_weight'.</dd>
-<dt><tt>k_scale</tt> (optional) : T_KV_SCALE</dt>
-<dd>Dequantization scale of the key cache. Shape is (1) when 'k_quant_type' is 'PER_TENSOR' and (kv_num_heads, 1, head_size) when it is 'PER_CHANNEL'. Quantization is symmetric (no zero point).</dd>
-<dt><tt>v_scale</tt> (optional) : T_KV_SCALE</dt>
-<dd>Dequantization scale of the value cache. Shape is (1) when 'v_quant_type' is 'PER_TENSOR' and (kv_num_heads, 1, head_size) when it is 'PER_CHANNEL'. Quantization is symmetric (no zero point).</dd>
+<dt><tt>k_scale</tt> (optional) : T_K_SCALE</dt>
+<dd>Key-cache quantization scale or per-row side plane. Shape is (1) for PER_TENSOR, (kv_num_heads, 1, head_size) for PER_CHANNEL, (num_blocks, block_size, kv_num_heads) or (num_blocks, block_size, kv_num_heads, side_extent) for PER_TOKEN_HEAD / PER_GROUP / side-record formats.</dd>
+<dt><tt>v_scale</tt> (optional) : T_V_SCALE</dt>
+<dd>Value-cache quantization scale or per-row side plane, independent of k_scale.</dd>
 <dt><tt>attention_metadata</tt> (optional) : S</dt>
 <dd>1D tensor with shape (2) or (3) holding [max_query_len_bound, max_kv_len_bound, optional max_kv_len_lower_bound] in CPU memory. max_query_len_bound is an upper bound on the number of new tokens any one sequence contributes; max_kv_len_bound is an upper bound on past_seqlens[i] + query_len[i]. Both are replay-wide upper bounds, never exact per-step values: they must hold for every step this node -- or a CUDA Graph capturing it -- will serve, and 0 means 'unknown'. They may only select the backend and size launch dimensions and workspaces; they never enter a mask comparison, so over-estimating only costs empty work. max_kv_len_lower_bound is a replay-wide lower bound on the largest per-sequence KV length in the batch and 0 means 'unknown'. It is a provider-neutral performance hint; omitting it preserves the shape-(2) contract and disables optimizations that require a lower bound unless the op reads exact lengths back from the device. The op can otherwise obtain the upper bounds only by copying 'cumulative_sequence_length' and 'past_seqlens' back from the device and synchronizing the stream on every call, which stalls the pipeline once per node per step and makes the op impossible to capture into a CUDA Graph. Schedulers already track these bounds on the host, so supplying them is normally free. When absent, the op falls back to the device readback. The upper bounds are trusted: an under-sized bound violates the contract and may omit attention work.</dd>
 <dt><tt>rel_query</tt> (optional) : T</dt>
@@ -7016,17 +7040,29 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus the offset of the token within its sequence. Values must be non-negative. Only the log temperature reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : S</dt>
 <dd>Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position attention. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows and its K/V is not written to the cache.</dd>
+<dt><tt>key_cache_host</tt> (optional) : T_CACHE_K</dt>
+<dd>Optional host-tier key cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.</dd>
+<dt><tt>value_cache_host</tt> (optional) : T_CACHE_V</dt>
+<dd>Optional host-tier value cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.</dd>
+<dt><tt>k_scale_host</tt> (optional) : T_K_SCALE</dt>
+<dd>Optional host-tier key side-plane cache addressed by tiered block_table ids >= num_device_blocks.</dd>
+<dt><tt>v_scale_host</tt> (optional) : T_V_SCALE</dt>
+<dd>Optional host-tier value side-plane cache addressed by tiered block_table ids >= num_device_blocks.</dd>
 </dl>
 
-#### Outputs (1 - 3)
+#### Outputs (1 - 5)
 
 <dl>
 <dt><tt>output</tt> : T</dt>
 <dd>2D output tensor with shape (num_tokens, num_heads * v_head_size), which is (num_tokens, hidden_size) unless 'kv_cache_layout' is 'LATENT' with a narrower v_head_size.</dd>
-<dt><tt>key_cache_out</tt> (optional) : T_CACHE</dt>
-<dd>Aliases key_cache with the same shape and element type, including its packed dimension for INT4.</dd>
-<dt><tt>value_cache_out</tt> (optional) : T_CACHE</dt>
-<dd>Aliases value_cache with the same shape and element type, including its packed dimension for INT4. Must be absent when 'kv_cache_layout' is 'LATENT'.</dd>
+<dt><tt>key_cache_out</tt> (optional) : T_CACHE_K</dt>
+<dd>Aliases key_cache with the same shape and element type.</dd>
+<dt><tt>value_cache_out</tt> (optional) : T_CACHE_V</dt>
+<dd>Aliases value_cache with the same shape and element type. Must be absent when 'kv_cache_layout' is 'LATENT'.</dd>
+<dt><tt>k_scale_out</tt> (optional) : T_K_SCALE</dt>
+<dd>Optional in-place alias of k_scale when k_scale is a dynamic per-row side plane.</dd>
+<dt><tt>v_scale_out</tt> (optional) : T_V_SCALE</dt>
+<dd>Optional in-place alias of v_scale when v_scale is a dynamic per-row side plane.</dd>
 </dl>
 
 #### Type Constraints
@@ -7034,10 +7070,14 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>T</tt> : tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain input and output to float tensors.</dd>
-<dt><tt>T_CACHE</tt> : tensor(float16), tensor(bfloat16), tensor(int8), tensor(float8e4m3fn), tensor(uint8)</dt>
-<dd>Constrain the KV cache to float or quantized tensors.</dd>
-<dt><tt>T_KV_SCALE</tt> : tensor(float)</dt>
-<dd>Constrain KV cache scales to float tensors.</dd>
+<dt><tt>T_CACHE_K</tt> : tensor(float16), tensor(bfloat16), tensor(int8), tensor(float8e4m3fn), tensor(uint8)</dt>
+<dd>Constrain the key cache to float or quantized tensors.</dd>
+<dt><tt>T_CACHE_V</tt> : tensor(float16), tensor(bfloat16), tensor(int8), tensor(float8e4m3fn), tensor(uint8)</dt>
+<dd>Constrain the value cache to float or quantized tensors (independent of T_CACHE_K).</dd>
+<dt><tt>T_K_SCALE</tt> : tensor(float), tensor(float16), tensor(uint8), tensor(float8e4m3fn)</dt>
+<dd>Constrain key cache scales / side plane.</dd>
+<dt><tt>T_V_SCALE</tt> : tensor(float), tensor(float16), tensor(uint8), tensor(float8e4m3fn)</dt>
+<dd>Constrain value cache scales / side plane.</dd>
 <dt><tt>T_PARAM</tt> : tensor(float)</dt>
 <dd>Constrain learned relative-position and clipping parameters to float tensors.</dd>
 <dt><tt>S</tt> : tensor(int32)</dt>
@@ -9539,8 +9579,14 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Apply rotary embedding to current Q/K.</dd>
 <dt><tt>is_causal</tt> : int</dt>
 <dd>Apply causal filtering to main-cache reads.</dd>
+<dt><tt>k_cache_dtype</tt> : string</dt>
+<dd>Logical key-cache element type when packed.</dd>
+<dt><tt>k_cache_format</tt> : string</dt>
+<dd>Canonical per-side KvFormat specification for key_cache.</dd>
+<dt><tt>k_quant_group_size</tt> : int</dt>
+<dd>Informational mirror of the PER_GROUP group size in k_cache_format.</dd>
 <dt><tt>k_quant_type</tt> : string</dt>
-<dd>Main key-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL.</dd>
+<dd>Main key-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL (PER_TOKEN_HEAD and PER_GROUP are reserved and not implemented).</dd>
 <dt><tt>kv_num_heads</tt> : int (required)</dt>
 <dd>Number of main K/V heads.</dd>
 <dt><tt>local_window_size</tt> : int</dt>
@@ -9559,11 +9605,17 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>'main' or 'auxiliary'.</dd>
 <dt><tt>softcap</tt> : float</dt>
 <dd>Optional tanh softcap for attention logits.</dd>
+<dt><tt>v_cache_dtype</tt> : string</dt>
+<dd>Logical value-cache element type when packed.</dd>
+<dt><tt>v_cache_format</tt> : string</dt>
+<dd>Canonical per-side KvFormat specification for value_cache.</dd>
+<dt><tt>v_quant_group_size</tt> : int</dt>
+<dd>Informational mirror of the PER_GROUP group size in v_cache_format.</dd>
 <dt><tt>v_quant_type</tt> : string</dt>
-<dd>Main value-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL.</dd>
+<dd>Main value-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL (PER_TOKEN_HEAD and PER_GROUP are reserved and not implemented).</dd>
 </dl>
 
-#### Inputs (11 - 22)
+#### Inputs (11 - 27)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -9572,9 +9624,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Current key.</dd>
 <dt><tt>value</tt> (optional) : T</dt>
 <dd>Current value.</dd>
-<dt><tt>key_cache</tt> : T_CACHE</dt>
+<dt><tt>key_cache</tt> : T_CACHE_K</dt>
 <dd>Paged main key cache.</dd>
-<dt><tt>value_cache</tt> : T_CACHE</dt>
+<dt><tt>value_cache</tt> : T_CACHE_V</dt>
 <dd>Paged main value cache.</dd>
 <dt><tt>cumulative_sequence_length</tt> : S</dt>
 <dd>Packed query offsets.</dd>
@@ -9604,23 +9656,37 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>QK-Norm query weight.</dd>
 <dt><tt>k_norm_weight</tt> (optional) : T</dt>
 <dd>QK-Norm key weight.</dd>
-<dt><tt>k_scale</tt> (optional) : T_KV_SCALE</dt>
-<dd>Main key-cache quantization scale.</dd>
-<dt><tt>v_scale</tt> (optional) : T_KV_SCALE</dt>
-<dd>Main value-cache quantization scale.</dd>
+<dt><tt>k_scale</tt> (optional) : T_K_SCALE</dt>
+<dd>Main key-cache quantization scale or side plane.</dd>
+<dt><tt>v_scale</tt> (optional) : T_V_SCALE</dt>
+<dd>Main value-cache quantization scale or side plane.</dd>
 <dt><tt>attention_metadata</tt> (optional) : S</dt>
 <dd>CPU tensor [max_query_len, max_local_main_len, max_selected_entries, max_auxiliary_len, max_combined_attention_len].</dd>
+<dt><tt>key_cache_host</tt> (optional) : T_CACHE_K</dt>
+<dd>Optional host-tier key cache (mapped pinned memory).</dd>
+<dt><tt>value_cache_host</tt> (optional) : T_CACHE_V</dt>
+<dd>Optional host-tier value cache (mapped pinned memory).</dd>
+<dt><tt>k_scale_host</tt> (optional) : T_K_SCALE</dt>
+<dd>Optional host-tier key side-plane cache.</dd>
+<dt><tt>v_scale_host</tt> (optional) : T_V_SCALE</dt>
+<dd>Optional host-tier value side-plane cache.</dd>
+<dt><tt>host_block_version</tt> (optional) : S</dt>
+<dd>Optional int32 [1 + num_host_blocks]: [0]=pool generation, [1+i]=version.</dd>
 </dl>
 
-#### Outputs (1 - 3)
+#### Outputs (1 - 5)
 
 <dl>
 <dt><tt>output</tt> : T</dt>
 <dd>Shape (token_count, num_heads * head_size).</dd>
-<dt><tt>key_cache_out</tt> (optional) : T_CACHE</dt>
+<dt><tt>key_cache_out</tt> (optional) : T_CACHE_K</dt>
 <dd>In-place alias of key_cache.</dd>
-<dt><tt>value_cache_out</tt> (optional) : T_CACHE</dt>
+<dt><tt>value_cache_out</tt> (optional) : T_CACHE_V</dt>
 <dd>In-place alias of value_cache.</dd>
+<dt><tt>k_scale_out</tt> (optional) : T_K_SCALE</dt>
+<dd>Optional in-place alias of k_scale.</dd>
+<dt><tt>v_scale_out</tt> (optional) : T_V_SCALE</dt>
+<dd>Optional in-place alias of v_scale.</dd>
 </dl>
 
 #### Type Constraints
@@ -9628,10 +9694,14 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>T</tt> : tensor(float16), tensor(bfloat16)</dt>
 <dd>Activation type.</dd>
-<dt><tt>T_CACHE</tt> : tensor(float16), tensor(bfloat16), tensor(int8)</dt>
-<dd>Main cache storage type.</dd>
-<dt><tt>T_KV_SCALE</tt> : tensor(float)</dt>
-<dd>Main cache scale type.</dd>
+<dt><tt>T_CACHE_K</tt> : tensor(float16), tensor(bfloat16), tensor(int8), tensor(float8e4m3fn), tensor(uint8)</dt>
+<dd>Main key-cache storage type.</dd>
+<dt><tt>T_CACHE_V</tt> : tensor(float16), tensor(bfloat16), tensor(int8), tensor(float8e4m3fn), tensor(uint8)</dt>
+<dd>Main value-cache storage type.</dd>
+<dt><tt>T_K_SCALE</tt> : tensor(float), tensor(float16), tensor(uint8), tensor(float8e4m3fn)</dt>
+<dd>Main key-cache scale/side-plane type.</dd>
+<dt><tt>T_V_SCALE</tt> : tensor(float), tensor(float16), tensor(uint8), tensor(float8e4m3fn)</dt>
+<dd>Main value-cache scale/side-plane type.</dd>
 <dt><tt>S</tt> : tensor(int32)</dt>
 <dd>Index and length type.</dd>
 </dl>

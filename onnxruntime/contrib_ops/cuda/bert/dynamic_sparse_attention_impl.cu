@@ -14,6 +14,7 @@
 #include <limits>
 #include <type_traits>
 
+#include "contrib_ops/cuda/bert/dynamic_sparse_attention_dynamic_kv.cuh"
 #include "contrib_ops/cuda/bert/dynamic_sparse_attention_prefill.cuh"
 #include "contrib_ops/cuda/bert/dynamic_sparse_attention_prefill_int8.cuh"
 #include "core/common/safeint.h"
@@ -1904,7 +1905,7 @@ __global__ void MergeDynamicSparseAttentionKernel(const float* partial_max,
   }
 }
 
-template <typename T, bool kSharedScales = false>
+template <typename T, bool kSharedScales = false, bool kRotateV = false>
 __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* partial_max,
                                                                const float* partial_sum,
                                                                const float* partial_output,
@@ -2009,6 +2010,21 @@ __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* part
       }
       const int64_t out_idx = static_cast<int64_t>(query_block) * head_size + h;
       float out_val = denominator == 0.0f ? 0.0f : (accumulator / denominator);
+      if constexpr (kRotateV) {
+        __shared__ float s_rot[256];
+        s_rot[h] = out_val;
+        __syncthreads();
+        if (h < 32) {
+          float rv[8];
+#pragma unroll
+          for (int r = 0; r < 8; ++r) rv[r] = s_rot[lane + 32 * r];
+          KvNormalizedHadamardWarp<256>(rv, lane);
+#pragma unroll
+          for (int r = 0; r < 8; ++r) s_rot[lane + 32 * r] = rv[r];
+        }
+        __syncthreads();
+        out_val = s_rot[h];
+      }
       if (output_gate != nullptr) {
         out_val *= dsa_prefill::SigmoidGate(ToFloat(output_gate[out_idx]));
       }
@@ -2259,7 +2275,20 @@ size_t GetDynamicSparseAttentionWorkspaceSize(
     size_t max_shared_memory_per_block,
     bool quantized_cache,
     bool fp16_cache,
-    bool hot_cache_decode) {
+    bool hot_cache_decode,
+    DsaDynamicKvMode dynamic_kv_mode) {
+  if (dynamic_kv_mode != DsaDynamicKvMode::kNone) {
+    if (parameters.sequence_length > 8 || parameters.max_selected <= 0) {
+      return 0;
+    }
+    const size_t query_blocks =
+        SafeInt<size_t>(parameters.batch_size) * parameters.sequence_length * parameters.num_heads;
+    const size_t tiles = (static_cast<size_t>(parameters.max_selected) + dsa_dynamic_kv::kDynDecodeCandTile - 1) /
+                         dsa_dynamic_kv::kDynDecodeCandTile;
+    const size_t split_count = std::max<size_t>(1, std::min<size_t>(tiles, dsa_prefill::kMaxPlanSplits));
+    return SafeInt<size_t>(query_blocks) * split_count *
+           (static_cast<size_t>(parameters.head_size) + 2);
+  }
   if (quantized_cache) {
     if (GetCandidateCapacity(parameters) <= kSplitCandidateSize) return 0;
     const size_t query_blocks =
@@ -3011,6 +3040,257 @@ Status LaunchDynamicSparseAttention(
   const int threads = GetThreadsPerBlock(parameters.head_size);
   ORT_RETURN_IF_NOT(threads <= max_threads_per_block,
                     "DynamicSparseAttention: head_size exceeds the CUDA thread-block limit.");
+
+  if (data.dynamic_kv_mode != DsaDynamicKvMode::kNone) {
+    // The dynamic-KV kernels attend over the selected main-cache tokens only.
+    if (parameters.attention_mode != DynamicSparseAttentionMode::kSelectedOnly ||
+        parameters.selected_kv_source != DynamicSparseAttentionKvSource::kMain) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "DynamicSparseAttention dynamic KV formats (k8v4, nvfp4_g16) support only "
+                             "attention_mode='selected_only' with selected_kv_source='main'.");
+    }
+    const int64_t total_slots =
+        static_cast<int64_t>(parameters.batch_size) * parameters.kv_num_heads * parameters.cache_capacity;
+    const size_t key_row_bytes =
+        data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4 ? static_cast<size_t>(parameters.head_size)
+                                                        : static_cast<size_t>(parameters.head_size / 2);
+    const size_t val_row_bytes = static_cast<size_t>(parameters.head_size / 2);
+    const size_t key_bytes = SafeInt<size_t>(total_slots) * key_row_bytes;
+    const size_t val_bytes = SafeInt<size_t>(total_slots) * val_row_bytes;
+    if (initialize_key_cache) {
+      if (data.past_key == nullptr) {
+        CUDA_RETURN_IF_ERROR(cudaMemsetAsync(data.present_key, 0, key_bytes, stream));
+      } else {
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+            data.present_key, data.past_key, key_bytes, cudaMemcpyDeviceToDevice, stream));
+      }
+    }
+    if (initialize_value_cache) {
+      if (data.past_value == nullptr) {
+        CUDA_RETURN_IF_ERROR(cudaMemsetAsync(data.present_value, 0, val_bytes, stream));
+      } else {
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+            data.present_value, data.past_value, val_bytes, cudaMemcpyDeviceToDevice, stream));
+      }
+    }
+
+    const int total_rows = parameters.batch_size * parameters.sequence_length;
+    const int packed_stride = parameters.query_hidden_size + 2 * parameters.kv_hidden_size;
+    const dim3 append_grid(static_cast<unsigned int>(total_rows), static_cast<unsigned int>(parameters.kv_num_heads));
+
+    auto launch_append = [&](auto mode_tag, auto hd_tag) {
+      constexpr DsaDynamicKvMode kM = decltype(mode_tag)::value;
+      constexpr int kHD = decltype(hd_tag)::value;
+      dsa_dynamic_kv::DsaAppendDynamicKvKernel<T, kM, kHD><<<append_grid, 64, 0, stream>>>(
+          data.query, data.key, data.value, reinterpret_cast<uint8_t*>(data.present_key),
+          reinterpret_cast<uint8_t*>(data.present_value), data.key_side, data.value_side,
+          data.seqlens_k, data.position_ids, data.cos_cache, data.sin_cache, data.k_norm_weight,
+          total_rows, parameters.sequence_length, parameters.kv_num_heads,
+          parameters.query_hidden_size, parameters.kv_hidden_size, packed_stride,
+          parameters.cache_capacity, parameters.rotary_dim, parameters.rotary_max_position,
+          parameters.rotary_offset, parameters.rotary_interleaved, parameters.is_packed_qkv,
+          parameters.qk_norm_epsilon, data.query_fp16, data.key_fp16, data.value_fp16, data.rotary_fp32, data.norm_fp32,
+          data.active_rows);
+    };
+    auto dispatch_append_hd = [&](auto mode_tag) -> Status {
+      switch (parameters.head_size) {
+        case 32:
+          launch_append(mode_tag, std::integral_constant<int, 32>{});
+          break;
+        case 64:
+          launch_append(mode_tag, std::integral_constant<int, 64>{});
+          break;
+        case 128:
+          launch_append(mode_tag, std::integral_constant<int, 128>{});
+          break;
+        case 256:
+          launch_append(mode_tag, std::integral_constant<int, 256>{});
+          break;
+        default:
+          return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                                 "DynamicSparseAttention dynamic KV requires head_size in {32, 64, 128, 256}.");
+      }
+      return CUDA_CALL(cudaGetLastError());
+    };
+    if (data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4) {
+      ORT_RETURN_IF_ERROR(dispatch_append_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kK8V4>{}));
+    } else {
+      ORT_RETURN_IF_ERROR(dispatch_append_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kNvfp4G16>{}));
+    }
+
+    const int64_t query_blocks =
+        static_cast<int64_t>(parameters.batch_size) * parameters.sequence_length * parameters.num_heads;
+    ORT_RETURN_IF_ERROR(CheckBlockCount(query_blocks, "dynamic KV query preparation"));
+    const bool need_prepare_query =
+        parameters.is_packed_qkv || data.q_norm_weight != nullptr || parameters.rotary_dim > 0;
+    const bool query_for_attn_fp16 = data.query_fp16;
+    const T* query_for_attn = need_prepare_query ? data.prepared_query : data.query;
+    if (need_prepare_query) {
+      const size_t prepare_shared_bytes = static_cast<size_t>(threads) * sizeof(float);
+      PrepareQueryKernel<<<static_cast<int>(query_blocks), threads, prepare_shared_bytes, stream>>>(
+          data.query, data.prepared_query, data.seqlens_k, data.position_ids,
+          data.cos_cache, data.sin_cache, data.q_norm_weight,
+          static_cast<int>(query_blocks), parameters.sequence_length, parameters.num_heads,
+          parameters.head_size,
+          parameters.is_packed_qkv ? packed_stride : parameters.query_hidden_size,
+          parameters.rotary_dim, parameters.rotary_max_position, parameters.rotary_offset,
+          parameters.rotary_interleaved, parameters.qk_norm_epsilon,
+          query_for_attn_fp16, data.query_fp16, data.rotary_fp32, data.norm_fp32, data.active_rows);
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    }
+
+    static const bool force_dyn_ref = ParseEnvironmentVariableWithDefault<int>("ORT_DSA_DYNAMIC_KV_REF", 0) != 0;
+    const bool tc_eligible =
+        !force_dyn_ref && std::is_same_v<T, __nv_bfloat16> && device_prop.major >= 8 &&
+        parameters.head_size == dsa_dynamic_kv::kDynHeadDim &&
+        parameters.attention_mode == DynamicSparseAttentionMode::kSelectedOnly &&
+        parameters.selected_kv_source == DynamicSparseAttentionKvSource::kMain &&
+        !parameters.use_smooth_softmax && parameters.max_selected > 0 &&
+        parameters.num_heads / parameters.kv_num_heads <= dsa_dynamic_kv::kDynMaxGroup &&
+        IsAligned(data.present_key, 16) && IsAligned(data.present_value, 16) &&
+        IsAligned(data.value_side, 16) &&
+        (data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4 || IsAligned(data.key_side, 16));
+
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      if (tc_eligible) {
+        auto launch_tc = [&](auto mode_tag) -> Status {
+          constexpr DsaDynamicKvMode kM = decltype(mode_tag)::value;
+          const bool use_split_k =
+              parameters.sequence_length <= 8 && data.attention_workspace != nullptr &&
+              IsAligned(data.attention_workspace, 16);
+          if (use_split_k) {
+            constexpr size_t kSmem = dsa_dynamic_kv::DynamicKvTcSharedBytes<kM, true>();
+            auto tc_kernel = dsa_dynamic_kv::DynamicSparseAttentionDynamicKvTcKernel<kM, true>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
+            int blocks_per_sm = 0;
+            CUDA_RETURN_IF_ERROR(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &blocks_per_sm, tc_kernel, dsa_dynamic_kv::kDynThreads, kSmem));
+            const int resident_ctas = std::max(1, device_prop.multiProcessorCount * std::max(blocks_per_sm, 1));
+            const int64_t tiles =
+                (static_cast<int64_t>(parameters.max_selected) + dsa_dynamic_kv::kDynDecodeCandTile - 1) /
+                dsa_dynamic_kv::kDynDecodeCandTile;
+            const int64_t ws_splits = std::max<int64_t>(1, std::min<int64_t>(tiles, dsa_prefill::kMaxPlanSplits));
+
+            dsa_prefill::DecodeSplitPlan plan;
+            int grid_splits = 1;
+            int split_count = static_cast<int>(ws_splits);
+            if (total_rows <= dsa_prefill::kMaxPlanRows) {
+              const int first_active = data.active_rows != nullptr ? 1 : total_rows;
+              plan.enabled = 1;
+              for (int active = 1; active <= total_rows; ++active) {
+                int64_t tiles_per_split = 1;
+                while (tiles_per_split * resident_ctas < tiles * active * parameters.kv_num_heads) {
+                  tiles_per_split *= 2;
+                }
+                const int splits = static_cast<int>(std::max<int64_t>(
+                    1, std::min<int64_t>((tiles + tiles_per_split - 1) / tiles_per_split, ws_splits)));
+                plan.splits[active] = splits;
+                if (active >= first_active) {
+                  grid_splits = std::max(grid_splits, (active * splits + total_rows - 1) / total_rows);
+                }
+              }
+              split_count = plan.splits[total_rows];
+            } else {
+              int64_t tiles_per_split = 1;
+              while (tiles_per_split * resident_ctas < tiles * total_rows * parameters.kv_num_heads) {
+                tiles_per_split *= 2;
+              }
+              split_count = static_cast<int>(std::max<int64_t>(
+                  1, std::min<int64_t>((tiles + tiles_per_split - 1) / tiles_per_split, ws_splits)));
+              grid_splits = split_count;
+            }
+            const int64_t partial_blocks = query_blocks * (plan.enabled ? grid_splits : split_count);
+            float* partial_output = data.attention_workspace;
+            float* partial_max = partial_output + partial_blocks * parameters.head_size;
+            float* partial_sum = partial_max + partial_blocks;
+
+            const dim3 grid(static_cast<unsigned int>(total_rows),
+                            static_cast<unsigned int>(parameters.kv_num_heads),
+                            static_cast<unsigned int>(plan.enabled ? grid_splits : split_count));
+            tc_kernel<<<grid, dsa_dynamic_kv::kDynThreads, kSmem, stream>>>(
+                query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
+                reinterpret_cast<const uint8_t*>(data.present_value), data.key_side,
+                reinterpret_cast<const uint8_t*>(data.value_side), data.selected_indices, data.selected_counts,
+                data.seqlens_k, data.output, partial_max, partial_sum, partial_output, split_count,
+                parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
+                parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
+                data.active_rows, plan, data.output_gate);
+            CUDA_RETURN_IF_ERROR(cudaGetLastError());
+
+            MergeGroupedDecodeDynamicSparseAttentionKernel<T, true, true>
+                <<<static_cast<int>(query_blocks), threads, 0, stream>>>(
+                    partial_max, partial_sum, partial_output, data.output,
+                    static_cast<int>(query_blocks), split_count, parameters.head_size,
+                    data.active_rows, plan, parameters.num_heads, data.output_gate);
+            return CUDA_CALL(cudaGetLastError());
+          } else {
+            constexpr size_t kSmem = dsa_dynamic_kv::DynamicKvTcSharedBytes<kM, false>();
+            auto tc_kernel = dsa_dynamic_kv::DynamicSparseAttentionDynamicKvTcKernel<kM, false>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
+            const dim3 grid(static_cast<unsigned int>(total_rows),
+                            static_cast<unsigned int>(parameters.kv_num_heads));
+            tc_kernel<<<grid, dsa_dynamic_kv::kDynThreads, kSmem, stream>>>(
+                query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
+                reinterpret_cast<const uint8_t*>(data.present_value), data.key_side,
+                reinterpret_cast<const uint8_t*>(data.value_side), data.selected_indices, data.selected_counts,
+                data.seqlens_k, data.output, nullptr, nullptr, nullptr, 1,
+                parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
+                parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
+                data.active_rows, dsa_prefill::DecodeSplitPlan{}, data.output_gate);
+            return CUDA_CALL(cudaGetLastError());
+          }
+        };
+        if (data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4) {
+          return launch_tc(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kK8V4>{});
+        } else {
+          return launch_tc(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kNvfp4G16>{});
+        }
+      }
+    }
+
+    // Reference FP32 fallback (for float/fp16 activations, non-256 head_dim, head_sink, or ORT_DSA_DYNAMIC_KV_REF=1).
+    constexpr int kRefWarps = 4;
+    const int ref_blocks = static_cast<int>((query_blocks + kRefWarps - 1) / kRefWarps);
+    auto launch_ref = [&](auto mode_tag, auto hd_tag) {
+      constexpr DsaDynamicKvMode kM = decltype(mode_tag)::value;
+      constexpr int kHD = decltype(hd_tag)::value;
+      dsa_dynamic_kv::DsaDynamicKvReferenceKernel<T, kM, kHD><<<ref_blocks, kRefWarps * 32, 0, stream>>>(
+          query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
+          reinterpret_cast<const uint8_t*>(data.present_value), data.key_side,
+          reinterpret_cast<const uint8_t*>(data.value_side), data.selected_indices, data.selected_counts,
+          data.seqlens_k, data.head_sink, data.output_gate, data.output,
+          total_rows, parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
+          parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
+          parameters.use_smooth_softmax, data.active_rows);
+    };
+    auto dispatch_ref_hd = [&](auto mode_tag) -> Status {
+      switch (parameters.head_size) {
+        case 32:
+          launch_ref(mode_tag, std::integral_constant<int, 32>{});
+          break;
+        case 64:
+          launch_ref(mode_tag, std::integral_constant<int, 64>{});
+          break;
+        case 128:
+          launch_ref(mode_tag, std::integral_constant<int, 128>{});
+          break;
+        case 256:
+          launch_ref(mode_tag, std::integral_constant<int, 256>{});
+          break;
+        default:
+          return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                                 "DynamicSparseAttention dynamic KV requires head_size in {32, 64, 128, 256}.");
+      }
+      return CUDA_CALL(cudaGetLastError());
+    };
+    if (data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4) {
+      return dispatch_ref_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kK8V4>{});
+    } else {
+      return dispatch_ref_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kNvfp4G16>{});
+    }
+  }
 
   const int64_t cache_elements =
       static_cast<int64_t>(parameters.batch_size) * parameters.kv_num_heads *

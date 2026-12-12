@@ -1,0 +1,280 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#include "core/optimizer/kv_cache_format_caps.h"
+
+#include <string>
+
+namespace onnxruntime {
+namespace kv_cache {
+
+namespace {
+
+bool HasEp(const std::vector<std::string>& eps, std::string_view target) noexcept {
+  for (const auto& ep : eps) {
+    if (ep == target) return true;
+  }
+  return false;
+}
+
+bool IsFp16OrBf16(int32_t dt) noexcept {
+  return dt == kDataTypeFloat16 || dt == kDataTypeBFloat16;
+}
+
+bool IsNativeKvSide(const KvFormat& f) noexcept {
+  return f.IsAuto() || (f.encoding == KvEncoding::kNative && f.rotation == KvRotation::kNone &&
+                        f.scale.granularity == KvQuantGranularity::kNone);
+}
+
+bool IsFp8Codec(KvSideCodecKind k) noexcept {
+  return k == KvSideCodecKind::kFp8StaticFp32 || k == KvSideCodecKind::kFp8PerTokenHeadFp16;
+}
+
+bool IsPackedUint8Codec(KvSideCodecKind k) noexcept {
+  return KvSideCodecStorageType(k) == kDataTypeUint8;
+}
+
+KvFormatCapsResult Unsupported(std::string reason, std::string summary) {
+  KvFormatCapsResult r;
+  r.supported = false;
+  r.reason = std::move(reason);
+  r.supported_summary = std::move(summary);
+  return r;
+}
+
+KvFormatCapsResult Supported(KvFormatQuality quality, std::string reason, std::string summary) {
+  KvFormatCapsResult r;
+  r.supported = true;
+  r.quality = quality;
+  r.reason = std::move(reason);
+  r.supported_summary = std::move(summary);
+  return r;
+}
+
+// Classifies both sides and applies geometry and build-feature predicates shared by all CUDA ops.
+bool ClassifyPair(const KvFormatCapsQuery& q, KvSideCodecInfo& k, KvSideCodecInfo& v, std::string& reason) {
+  k = ClassifyKvSideCodec(q.pair.k, q.activation_type);
+  if (k.kind == KvSideCodecKind::kUnsupported) {
+    reason = "Key format '" + KvFormatToString(q.pair.k) + "' is not implemented: " + k.reason;
+    return false;
+  }
+  v = ClassifyKvSideCodec(q.pair.v, q.activation_type);
+  if (v.kind == KvSideCodecKind::kUnsupported) {
+    reason = "Value format '" + KvFormatToString(q.pair.v) + "' is not implemented: " + v.reason;
+    return false;
+  }
+  std::string geo;
+  if (!CheckKvSideCodecGeometry(k, q.head_dim, geo)) {
+    reason = "Key format: " + geo;
+    return false;
+  }
+  if (!CheckKvSideCodecGeometry(v, q.head_dim, geo)) {
+    reason = "Value format: " + geo;
+    return false;
+  }
+  if ((IsFp8Codec(k.kind) || IsFp8Codec(v.kind)) && !q.features.cuda_fp8_kv) {
+    reason = "FP8 KV caches are not enabled in this build (onnxruntime_USE_FP8_KV_CACHE)";
+    return false;
+  }
+  if ((IsPackedUint8Codec(k.kind) || IsPackedUint8Codec(v.kind)) && !q.features.cuda_int4_kv) {
+    reason = "Packed 4-bit (int4 / NVFP4) KV caches are not enabled in this build (onnxruntime_USE_INT4_KV_CACHE)";
+    return false;
+  }
+  return true;
+}
+
+constexpr const char* kPagedSummary =
+    "CUDA PagedAttention. Production: native fp16/bf16 (symmetric; bf16 activations may also use an fp16 cache), "
+    "int8 / fp8e4m3 / int4 with fp32 PER_TENSOR or PER_CHANNEL scales. Experimental (runtime-format kernels, "
+    "head_dim in {32,64,128,256}): presets bf16k_fp16v, int8_g64, fp8_token_head, nvfp4_g16, k8v4; int8/int4 PER_TOKEN_HEAD; "
+    "any host-tiered (streamed) layer. Not implemented: fp8e5m2, other K/V storage pairs.";
+
+KvFormatCapsResult CheckCudaPagedAttention(const KvFormatCapsQuery& q) {
+  if (!IsFp16OrBf16(q.activation_type)) {
+    return Unsupported("CUDA PagedAttention requires float16 or bfloat16 activations", kPagedSummary);
+  }
+
+  KvSideCodecInfo k, v;
+  std::string reason;
+  if (!ClassifyPair(q, k, v, reason)) return Unsupported(reason, kPagedSummary);
+
+  const int32_t ks = KvSideCodecStorageType(k.kind);
+  const int32_t vs = KvSideCodecStorageType(v.kind);
+  const bool act_bf16 = q.activation_type == kDataTypeBFloat16;
+
+  // Registered PagedAttention<T, TK, TV> instantiations (cuda_contrib_kernels.cc).
+  bool registered = false;
+  if (ks == vs) {
+    if (ks == kDataTypeFloat16) {
+      registered = true;  // MLFloat16_MLFloat16, BFloat16_MLFloat16
+    } else if (ks == kDataTypeBFloat16) {
+      registered = act_bf16;  // BFloat16_BFloat16
+    } else {
+      registered = true;  // int8_t, uint8_t, Float8E4M3FN for both activations
+    }
+  } else if (ks == kDataTypeBFloat16 && vs == kDataTypeFloat16) {
+    registered = act_bf16;  // BFloat16_BFloat16_MLFloat16
+  } else if (ks == kDataTypeFloat8E4M3FN && vs == kDataTypeUint8) {
+    registered = true;  // {MLFloat16,BFloat16}_Float8E4M3FN_uint8_t
+  }
+  if (!registered) {
+    return Unsupported("no CUDA PagedAttention kernel is registered for K/V storage pair (" +
+                           KvFormatToString(q.pair.k) + " / " + KvFormatToString(q.pair.v) +
+                           ") with this activation type",
+                       kPagedSummary);
+  }
+
+  const bool standard_backend = ks == vs && IsStandardPagedKvSideCodec(k) && IsStandardPagedKvSideCodec(v) &&
+                                !(ks == kDataTypeFloat16 && act_bf16);  // bf16 act + fp16 cache: rel-bias kernel only
+  if (standard_backend && !q.tiered) {
+    return Supported(KvFormatQuality::kProduction, "", kPagedSummary);
+  }
+
+  // Experimental reference path: warp-per-row append kernel.
+  if (q.head_dim > 0 && q.head_dim != 32 && q.head_dim != 64 && q.head_dim != 128 && q.head_dim != 256) {
+    return Unsupported(
+        "the experimental KvFormat / tiered PagedAttention kernels require head_dim in "
+        "{32, 64, 128, 256}, got " +
+            std::to_string(q.head_dim),
+        kPagedSummary);
+  }
+  const bool k8v4 = k.kind == KvSideCodecKind::kFp8PerTokenHeadFp16 && v.kind == KvSideCodecKind::kNvfp4G16Fp8;
+  const bool int8_g64 = k.kind == KvSideCodecKind::kInt8G64Fp16 && v.kind == KvSideCodecKind::kInt8G64Fp16;
+  const bool fp8_token_head = k.kind == KvSideCodecKind::kFp8PerTokenHeadFp16 &&
+                              v.kind == KvSideCodecKind::kFp8PerTokenHeadFp16;
+  const bool int8_token_head = k.kind == KvSideCodecKind::kInt8PerTokenHeadFp32 &&
+                               v.kind == KvSideCodecKind::kInt8PerTokenHeadFp32;
+  const bool nvfp4_g16 = k.kind == KvSideCodecKind::kNvfp4G16Fp8 && v.kind == KvSideCodecKind::kNvfp4G16Fp8;
+  return Supported(
+      KvFormatQuality::kExperimental,
+      q.tiered ? "host-tiered streaming runs on the reference split-KV kernel"
+               : (k8v4 || int8_g64 || fp8_token_head || int8_token_head || nvfp4_g16
+                      ? "format uses optimized Inkling relative-attention kernels where eligible, "
+                        "reference kernels otherwise"
+                      : "format runs on the reference split-KV kernel"),
+      kPagedSummary);
+}
+
+constexpr const char* kSparsePagedSummary =
+    "CUDA SparsePagedAttention. Production: native (== activation type) and int8 with fp32 PER_TENSOR or "
+    "PER_CHANNEL scales. Experimental: host-tiered (streamed) layers (zero-copy reads, no hot cache). "
+    "Not implemented: every other format (fp8, int4, NVFP4, PER_TOKEN_HEAD / PER_GROUP scales, rotation, asymmetric K/V).";
+
+KvFormatCapsResult CheckCudaSparsePagedAttention(const KvFormatCapsQuery& q) {
+  if (!IsFp16OrBf16(q.activation_type)) {
+    return Unsupported("CUDA SparsePagedAttention requires float16 or bfloat16 activations", kSparsePagedSummary);
+  }
+  KvSideCodecInfo k, v;
+  std::string reason;
+  if (!ClassifyPair(q, k, v, reason)) return Unsupported(reason, kSparsePagedSummary);
+
+  auto side_ok = [&](const KvSideCodecInfo& c) {
+    if (c.rotate_hadamard) return false;
+    if (c.kind == KvSideCodecKind::kInt8StaticFp32) return true;
+    return KvSideCodecStorageType(c.kind) == q.activation_type;
+  };
+  if (!side_ok(k) || !side_ok(v) || KvSideCodecStorageType(k.kind) != KvSideCodecStorageType(v.kind)) {
+    return Unsupported("K/V format pair (" + KvFormatToString(q.pair.k) + " / " + KvFormatToString(q.pair.v) +
+                           ") is not implemented by CUDA SparsePagedAttention",
+                       kSparsePagedSummary);
+  }
+  if (q.tiered) {
+    return Supported(KvFormatQuality::kExperimental,
+                     "host-tiered streaming reads host blocks zero-copy (no hot cache)", kSparsePagedSummary);
+  }
+  return Supported(KvFormatQuality::kProduction, "", kSparsePagedSummary);
+}
+
+constexpr const char* kDynamicSparseSummary =
+    "CUDA DynamicSparseAttention. Production: native (== activation type, or fp16) and int8 with fp32 "
+    "PER_CHANNEL scales; host-backed past_key/past_value with the device hot cache (batch 1). "
+    "Experimental (runtime-format kernels, head_dim in {32,64,128,256}): presets k8v4, nvfp4_g16. "
+    "Not implemented: every other format.";
+
+KvFormatCapsResult CheckCudaDynamicSparseAttention(const KvFormatCapsQuery& q) {
+  if (!IsFp16OrBf16(q.activation_type) && q.activation_type != kDataTypeFloat) {
+    return Unsupported("CUDA DynamicSparseAttention requires float, float16, or bfloat16 activations",
+                       kDynamicSparseSummary);
+  }
+  KvSideCodecInfo k, v;
+  std::string reason;
+  if (!ClassifyPair(q, k, v, reason)) return Unsupported(reason, kDynamicSparseSummary);
+
+  const bool is_k8v4 = k.kind == KvSideCodecKind::kFp8PerTokenHeadFp16 && k.rotate_hadamard &&
+                       v.kind == KvSideCodecKind::kNvfp4G16Fp8 && v.rotate_hadamard;
+  const bool is_nvfp4 = k.kind == KvSideCodecKind::kNvfp4G16Fp8 && k.rotate_hadamard &&
+                        v.kind == KvSideCodecKind::kNvfp4G16Fp8 && v.rotate_hadamard;
+  if (is_k8v4 || is_nvfp4) {
+    if (q.head_dim > 0 && q.head_dim != 32 && q.head_dim != 64 && q.head_dim != 128 && q.head_dim != 256) {
+      return Unsupported("DynamicSparseAttention dynamic KV formats require head_dim in {32, 64, 128, 256}, got " +
+                             std::to_string(q.head_dim),
+                         kDynamicSparseSummary);
+    }
+    return Supported(KvFormatQuality::kExperimental,
+                     "format uses optimized tensor-core kernels for head_dim=256 and FP32 reference otherwise",
+                     kDynamicSparseSummary);
+  }
+
+  auto side_ok = [&](const KvSideCodecInfo& c) {
+    if (c.rotate_hadamard) return false;
+    if (c.kind == KvSideCodecKind::kInt8StaticFp32) return c.static_per_channel;
+    const int32_t st = KvSideCodecStorageType(c.kind);
+    return st == q.activation_type || st == kDataTypeFloat16;
+  };
+  if (!side_ok(k) || !side_ok(v) || KvSideCodecStorageType(k.kind) != KvSideCodecStorageType(v.kind)) {
+    return Unsupported("K/V format pair (" + KvFormatToString(q.pair.k) + " / " + KvFormatToString(q.pair.v) +
+                           ") is not implemented by CUDA DynamicSparseAttention",
+                       kDynamicSparseSummary);
+  }
+  return Supported(KvFormatQuality::kProduction, "", kDynamicSparseSummary);
+}
+
+}  // namespace
+
+KvFormatBuildFeatures DefaultKvFormatBuildFeatures() noexcept {
+  KvFormatBuildFeatures f;
+#if defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES)
+  f.cuda_fp8_kv = true;
+#else
+  f.cuda_fp8_kv = false;
+#endif
+#if defined(USE_INT4_KV_CACHE)
+  f.cuda_int4_kv = true;
+#else
+  f.cuda_int4_kv = false;
+#endif
+  return f;
+}
+
+KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
+  const bool has_cuda = HasEp(query.registered_eps, "CUDAExecutionProvider") ||
+                        HasEp(query.registered_eps, "CudaPluginExecutionProvider");
+  if (!has_cuda) {
+    return Unsupported("no registered execution provider implements runtime KV cache formats or host tiering for '" +
+                           std::string(query.op_type) + "' (only the CUDA EP does; WebGPU and CPU support native caches only)",
+                       "CUDAExecutionProvider / CudaPluginExecutionProvider");
+  }
+  // Partitioning gives the node to the first registered EP that has a matching kernel, so CUDA being registered is
+  // not enough. WebGPU also implements these operators for native caches; ahead of CUDA it would take a native node,
+  // which then fails on host-tier inputs, or silently ignore a format it does not implement.
+  for (const auto& ep : query.registered_eps) {
+    if (ep == "CUDAExecutionProvider" || ep == "CudaPluginExecutionProvider") break;
+    if (ep == "WebGpuExecutionProvider" &&
+        (query.tiered || !IsNativeKvSide(query.pair.k) || !IsNativeKvSide(query.pair.v))) {
+      return Unsupported("WebGpuExecutionProvider is registered ahead of the CUDA EP and would be assigned '" +
+                             std::string(query.op_type) +
+                             "'; it implements only native KV caches without host tiering. Register the CUDA EP "
+                             "first to use runtime KV formats or host tiering",
+                         "CUDAExecutionProvider / CudaPluginExecutionProvider registered ahead of other EPs that "
+                         "implement the operator");
+    }
+  }
+  if (query.op_type == "PagedAttention") return CheckCudaPagedAttention(query);
+  if (query.op_type == "SparsePagedAttention") return CheckCudaSparsePagedAttention(query);
+  if (query.op_type == "DynamicSparseAttention") return CheckCudaDynamicSparseAttention(query);
+  return Unsupported("unsupported operator for KV cache format rewriting: '" + std::string(query.op_type) + "'",
+                     "PagedAttention, SparsePagedAttention, DynamicSparseAttention");
+}
+
+}  // namespace kv_cache
+}  // namespace onnxruntime
