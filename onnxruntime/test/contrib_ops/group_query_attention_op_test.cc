@@ -17,7 +17,11 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "contrib_ops/cpu/bert/attention_common.h"
 #include "contrib_ops/cpu/bert/group_query_attention_helper.h"
+#include "contrib_ops/cpu/bert/grouped_flash_attention.h"
+#include "core/framework/allocator.h"
+#include "core/common/cpuid_info.h"
 #include "core/common/inlined_containers.h"
 #include "core/mlas/inc/mlas.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -3013,6 +3017,820 @@ TEST(GroupQueryAttentionTest, SharedKV_ReadOnlyCache_BatchedPrefillAndDecode_CPU
         }
       }
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Grouped flash attention: the CPU path for fp32 and fp16 caches that multiplies all query heads of a KV head against
+// each cache tile together, splits long decode caches across threads and keeps the softmax in fp32.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct GroupedFlashCase {
+  const char* name;
+  int sequence_length;
+  std::vector<int32_t> total_lengths;
+  std::vector<int32_t> causal_offsets;
+  std::vector<int32_t> query_lengths;  // empty: every token is valid
+  bool causal = true;
+  int local_window_size = -1;
+  float softcap = 0.0f;
+  bool bias = false;
+  int sink = 0;  // 0: none, 1: smooth softmax, 2: head_sink
+};
+
+template <typename T>
+void RunGroupedFlashAttentionCase(const GroupedFlashCase& test_case, int group_size, int head_size,
+                                  concurrency::ThreadPool* thread_pool) {
+  constexpr int kv_num_heads = 2;
+  constexpr int bias_offset_step = 3;
+  constexpr float kUnwritten = 7.0f;
+  const int batch_size = static_cast<int>(test_case.total_lengths.size());
+  const int num_heads = kv_num_heads * group_size;
+  const int sequence_length = test_case.sequence_length;
+  const int capacity = *std::max_element(test_case.total_lengths.begin(), test_case.total_lengths.end()) + 5;
+  const int bias_columns = capacity + bias_offset_step * batch_size;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
+
+  auto high = [&](int b, int s) {
+    return test_case.causal ? std::min(test_case.causal_offsets[b] + s + 1, test_case.total_lengths[b])
+                            : test_case.total_lengths[b];
+  };
+  auto low = [&](int hi) {
+    return test_case.local_window_size > 0 && hi > test_case.local_window_size ? hi - test_case.local_window_size : 0;
+  };
+  auto valid_tokens = [&](int b) {
+    return test_case.query_lengths.empty() ? sequence_length : test_case.query_lengths[b];
+  };
+
+  std::mt19937 random(1234);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  auto make = [&](size_t count, float amplitude) {
+    std::vector<T> values(count);
+    for (auto& value : values) value = T(amplitude * distribution(random));
+    return values;
+  };
+  std::vector<T> query = make(static_cast<size_t>(batch_size) * num_heads * sequence_length * head_size, 2.0f);
+  std::vector<T> key = make(static_cast<size_t>(batch_size) * kv_num_heads * capacity * head_size, 1.0f);
+  std::vector<T> value = make(key.size(), 1.0f);
+  std::vector<T> bias = make(static_cast<size_t>(batch_size) * num_heads * sequence_length * bias_columns, 2.0f);
+  std::vector<T> head_sink = make(num_heads, 3.0f);
+  std::vector<int32_t> bias_offsets(batch_size);
+  for (int b = 0; b < batch_size; ++b) bias_offsets[b] = b * bias_offset_step;
+
+  // Cached rows no query may see must not be read at all: unused capacity, and history before the first query's
+  // window.
+  for (int b = 0; b < batch_size; ++b) {
+    for (int kv = 0; kv < kv_num_heads; ++kv) {
+      for (int t = 0; t < capacity; ++t) {
+        if (t >= test_case.total_lengths[b] || t < low(high(b, 0))) {
+          const size_t row = ((static_cast<size_t>(b) * kv_num_heads + kv) * capacity + t) * head_size;
+          std::fill_n(key.begin() + row, head_size, T(std::numeric_limits<float>::quiet_NaN()));
+          std::fill_n(value.begin() + row, head_size, T(std::numeric_limits<float>::quiet_NaN()));
+        }
+      }
+    }
+  }
+
+  std::vector<T> output(static_cast<size_t>(batch_size) * sequence_length * num_heads * head_size, T(kUnwritten));
+  contrib::GroupedFlashAttentionArgs<T> args;
+  args.batch_size = batch_size;
+  args.sequence_length = sequence_length;
+  args.num_heads = num_heads;
+  args.kv_num_heads = kv_num_heads;
+  args.head_size = head_size;
+  args.v_head_size = head_size;
+  args.query = query.data();
+  args.q_seq_stride = head_size;
+  args.q_head_stride = static_cast<size_t>(sequence_length) * head_size;
+  args.q_batch_stride = static_cast<size_t>(num_heads) * args.q_head_stride;
+  args.key = key.data();
+  args.value = value.data();
+  args.k_row_stride = args.v_row_stride = head_size;
+  args.k_head_stride = args.v_head_stride = static_cast<size_t>(capacity) * head_size;
+  args.k_batch_stride = args.v_batch_stride = static_cast<size_t>(kv_num_heads) * args.k_head_stride;
+  args.output = output.data();
+  args.o_head_stride = head_size;
+  args.o_seq_stride = static_cast<size_t>(num_heads) * head_size;
+  args.o_batch_stride = static_cast<size_t>(sequence_length) * args.o_seq_stride;
+  args.total_lengths = test_case.total_lengths.data();
+  args.causal_offsets = test_case.causal_offsets.data();
+  args.query_lengths = test_case.query_lengths.empty() ? nullptr : test_case.query_lengths.data();
+  args.causal = test_case.causal;
+  args.local_window_size = test_case.local_window_size;
+  args.scale = scale;
+  args.softcap = test_case.softcap;
+  if (test_case.bias) {
+    args.attention_bias = bias.data();
+    args.bias_seq_stride = bias_columns;
+    args.bias_head_stride = static_cast<size_t>(sequence_length) * bias_columns;
+    args.bias_batch_stride = static_cast<size_t>(num_heads) * args.bias_head_stride;
+    args.bias_offsets = bias_offsets.data();
+  }
+  args.use_sink = test_case.sink != 0;
+  args.head_sink = test_case.sink == 2 ? head_sink.data() : nullptr;
+  ASSERT_STATUS_OK(contrib::RunGroupedFlashAttention(args, std::make_shared<CPUAllocator>(), thread_pool));
+
+  const double tolerance = std::is_same_v<T, float> ? 2e-5 : 1e-3;
+  for (int b = 0; b < batch_size; ++b) {
+    for (int s = 0; s < sequence_length; ++s) {
+      for (int h = 0; h < num_heads; ++h) {
+        const T* actual = output.data() + ((static_cast<size_t>(b) * sequence_length + s) * num_heads + h) * head_size;
+        if (s >= valid_tokens(b)) {
+          for (int d = 0; d < head_size; ++d) ASSERT_EQ(static_cast<float>(actual[d]), kUnwritten);
+          continue;
+        }
+        const int kv = h / group_size;
+        const int hi = high(b, s);
+        const int lo = low(hi);
+        const T* q = query.data() + ((static_cast<size_t>(b) * num_heads + h) * sequence_length + s) * head_size;
+        const size_t cache_head = (static_cast<size_t>(b) * kv_num_heads + kv) * capacity;
+        std::vector<double> scores(hi - lo);
+        double maximum = -std::numeric_limits<double>::infinity();
+        for (int t = lo; t < hi; ++t) {
+          double score = 0.0;
+          for (int d = 0; d < head_size; ++d) {
+            score += static_cast<double>(static_cast<float>(q[d])) *
+                     static_cast<float>(key[(cache_head + t) * head_size + d]);
+          }
+          score *= scale;
+          if (test_case.softcap > 0.0f) score = test_case.softcap * std::tanh(score / test_case.softcap);
+          if (test_case.bias) {
+            score += static_cast<float>(
+                bias[((static_cast<size_t>(b) * num_heads + h) * sequence_length + s) * bias_columns +
+                     bias_offsets[b] + t]);
+          }
+          scores[t - lo] = score;
+          maximum = std::max(maximum, score);
+        }
+        const double sink = test_case.sink == 2 ? static_cast<float>(head_sink[h]) : 0.0;
+        if (test_case.sink != 0) maximum = std::max(maximum, sink);
+        double denominator = test_case.sink != 0 ? std::exp(sink - maximum) : 0.0;
+        for (auto& score : scores) {
+          score = std::exp(score - maximum);
+          denominator += score;
+        }
+        for (int d = 0; d < head_size; ++d) {
+          double expected = 0.0;
+          for (int t = lo; t < hi; ++t) {
+            expected += scores[t - lo] * static_cast<float>(value[(cache_head + t) * head_size + d]);
+          }
+          ASSERT_NEAR(static_cast<float>(actual[d]), expected / denominator, tolerance)
+              << "b=" << b << " s=" << s << " h=" << h << " d=" << d;
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+// Exercises the kernel directly with a fixed 4-thread pool, so decode always splits long caches across threads.
+TEST(GroupQueryAttentionTest, GroupedFlashAttention_Reference_CPU) {
+  concurrency::ThreadPool thread_pool(&Env::Default(), ThreadOptions{}, nullptr, 4, concurrency::kSpinDurationDefault,
+                                      false);
+  const std::vector<GroupedFlashCase> cases = {
+      {"decode_split", 1, {1500, 777}, {1499, 776}, {}},
+      {"decode_window_softcap_bias_sink", 1, {1300, 900}, {1299, 899}, {}, true, 257, 30.0f, true, 2},
+      // Long enough to split the window across threads, which starts off the 128-row tile grid.
+      {"decode_window_split", 1, {3000, 1700}, {2999, 1699}, {}, true, 1100},
+      {"prefill_past_padded", 37, {637, 20}, {600, 0}, {37, 20}, true, -1, 0.0f, false, 1},
+      {"prefill_window_bias", 150, {1150, 150}, {1000, 0}, {}, true, 300, 0.0f, true, 0},
+      {"bidirectional_bias", 5, {700, 5}, {695, 0}, {}, false, -1, 0.0f, true, 0},
+  };
+  for (const auto& test_case : cases) {
+    for (int group_size : {1, 3, 8}) {
+      for (int head_size : {40, 128}) {
+        SCOPED_TRACE(testing::Message() << test_case.name << " group=" << group_size << " head_size=" << head_size);
+        RunGroupedFlashAttentionCase<float>(test_case, group_size, head_size, &thread_pool);
+        RunGroupedFlashAttentionCase<MLFloat16>(test_case, group_size, head_size, &thread_pool);
+      }
+    }
+  }
+}
+
+namespace {
+
+template <typename T>
+void CheckGroupedFlashAccumulator(float score_offset,
+                                  float value_magnitude = std::is_same_v<T, float> ? 1e37f : 60000.0f) {
+  concurrency::ThreadPool thread_pool(&Env::Default(), ThreadOptions{}, nullptr, 4, concurrency::kSpinDurationDefault,
+                                      false);
+  constexpr int head_size = 128;
+  for (int total_length : {128, 2048}) {
+    for (int group_size : {1, 3}) {
+      for (int sink : {0, 1, 2}) {
+        for (concurrency::ThreadPool* pool : {static_cast<concurrency::ThreadPool*>(nullptr), &thread_pool}) {
+          SCOPED_TRACE(testing::Message() << "total_length=" << total_length << " group=" << group_size
+                                          << " sink=" << sink << " score_offset=" << score_offset
+                                          << " threads=" << (pool ? 4 : 1));
+          const int num_heads = group_size;
+          std::vector<T> head_sink(num_heads);
+          std::vector<T> query(static_cast<size_t>(num_heads) * head_size, T(0.0f));
+          for (int h = 0; h < num_heads; ++h) {
+            head_sink[h] = T(sink == 2 ? 0.5f * static_cast<float>(h + 1) : 0.0f);
+            query[static_cast<size_t>(h) * head_size] = T(static_cast<float>(head_sink[h]) + score_offset);
+          }
+          std::vector<T> key(static_cast<size_t>(total_length) * head_size, T(0.0f));
+          for (int t = 0; t < total_length; ++t) key[static_cast<size_t>(t) * head_size] = T(1.0f);
+          const std::vector<T> value(key.size(), T(value_magnitude));
+          std::vector<T> output(query.size(), T(0.0f));
+          const std::vector<int32_t> total_lengths{total_length};
+          const std::vector<int32_t> causal_offsets{total_length - 1};
+
+          contrib::GroupedFlashAttentionArgs<T> args;
+          args.batch_size = 1;
+          args.sequence_length = 1;
+          args.num_heads = num_heads;
+          args.kv_num_heads = 1;
+          args.head_size = args.v_head_size = head_size;
+          args.query = query.data();
+          args.q_head_stride = args.q_seq_stride = head_size;
+          args.q_batch_stride = query.size();
+          args.key = key.data();
+          args.value = value.data();
+          args.k_row_stride = args.v_row_stride = head_size;
+          args.k_head_stride = args.v_head_stride = args.k_batch_stride = args.v_batch_stride = key.size();
+          args.output = output.data();
+          args.o_head_stride = head_size;
+          args.o_seq_stride = args.o_batch_stride = output.size();
+          args.total_lengths = total_lengths.data();
+          args.causal_offsets = causal_offsets.data();
+          args.use_sink = sink != 0;
+          args.head_sink = sink == 2 ? head_sink.data() : nullptr;
+          ASSERT_STATUS_OK(contrib::RunGroupedFlashAttention(args, std::make_shared<CPUAllocator>(), pool));
+
+          const double weight = std::exp(static_cast<double>(score_offset));
+          const double expected =
+              static_cast<double>(value_magnitude) * total_length * weight /
+              ((sink != 0 ? 1.0 : 0.0) + total_length * weight);
+          const double tolerance = std::is_same_v<T, float> ? 1e-4 : 1e-3;
+          for (size_t i = 0; i < output.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(static_cast<float>(output[i]))) << "element " << i;
+            ASSERT_NEAR(static_cast<float>(output[i]), expected, expected * tolerance) << "element " << i;
+          }
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+// Seeding the maximum with the sink protects scores below it, but scores equal to it also need a bounded PV
+// accumulator, both within a tile and while merging splits. FP16 exercises the in-place half-cache kernels on ARM64.
+TEST(GroupQueryAttentionTest, GroupedFlashAttention_SinkBoundsAccumulator_CPU) {
+  CheckGroupedFlashAccumulator<float>(-80.0f);
+  CheckGroupedFlashAccumulator<float>(-85.0f);
+  CheckGroupedFlashAccumulator<float>(0.0f);
+  CheckGroupedFlashAccumulator<float>(80.0f);
+  CheckGroupedFlashAccumulator<float>(0.0f, 1e38f);
+  CheckGroupedFlashAccumulator<MLFloat16>(0.0f);
+}
+
+// Where the scale goes in the Q*K' GEMM. A magnifying scale must not overflow a query element whose scaled dots are
+// finite (all-zero keys make every score exactly zero), and a shrinking one must not leave an unscaled dot of 2^128
+// whose scaled value is finite. One-row blocks (group 1) use an unpacked GEMM on x64; larger groups, and all groups
+// elsewhere, a packed one that takes the scale as alpha, which overflows on the second case like the other paths.
+TEST(GroupQueryAttentionTest, GroupedFlashAttention_QkScaleOverflow_CPU) {
+  constexpr int head_size = 8;
+  auto run = [](int group_size, int total_length, float scale, float q0, float k0, float v0) {
+    const int num_heads = group_size;
+    std::vector<float> query(static_cast<size_t>(num_heads) * head_size, 0.0f);
+    for (int h = 0; h < num_heads; ++h) query[static_cast<size_t>(h) * head_size] = q0;
+    std::vector<float> key(static_cast<size_t>(total_length) * head_size, 0.0f);
+    key[0] = k0;
+    std::vector<float> value(key.size(), v0);
+    value[0] = 1.0f;
+    std::vector<float> output(query.size(), 0.0f);
+    const std::vector<int32_t> total_lengths{total_length};
+    const std::vector<int32_t> causal_offsets{total_length - 1};
+
+    contrib::GroupedFlashAttentionArgs<float> args;
+    args.batch_size = 1;
+    args.sequence_length = 1;
+    args.num_heads = num_heads;
+    args.kv_num_heads = 1;
+    args.head_size = args.v_head_size = head_size;
+    args.query = query.data();
+    args.q_head_stride = args.q_seq_stride = head_size;
+    args.q_batch_stride = query.size();
+    args.key = key.data();
+    args.value = value.data();
+    args.k_row_stride = args.v_row_stride = head_size;
+    args.k_head_stride = args.v_head_stride = args.k_batch_stride = args.v_batch_stride = key.size();
+    args.output = output.data();
+    args.o_head_stride = head_size;
+    args.o_seq_stride = args.o_batch_stride = output.size();
+    args.total_lengths = total_lengths.data();
+    args.causal_offsets = causal_offsets.data();
+    args.scale = scale;
+    EXPECT_STATUS_OK(contrib::RunGroupedFlashAttention(args, std::make_shared<CPUAllocator>(), nullptr));
+    return output;
+  };
+
+  for (int total_length : {2, 300}) {
+    for (int group_size : {1, 3}) {
+      SCOPED_TRACE(testing::Message() << "scale 2, group=" << group_size << " total_length=" << total_length);
+      const std::vector<float> output = run(group_size, total_length, 2.0f, 2e38f, 0.0f, 1.0f);
+      for (size_t i = 0; i < output.size(); ++i) {
+        ASSERT_NEAR(output[i], 1.0f, 1e-6f) << "element " << i;
+      }
+    }
+#if defined(MLAS_TARGET_AMD64)
+    // The operator's default scale, 1/sqrt(head_size). The first row's score is about 1.2e38 and every other one is
+    // zero, so the output is the first row of V.
+    SCOPED_TRACE(testing::Message() << "default scale, group=1 total_length=" << total_length);
+    const std::vector<float> output = run(1, total_length, 1.0f / std::sqrt(static_cast<float>(head_size)),
+                                          std::ldexp(1.0f, 126), 4.0f, 0.0f);
+    for (size_t i = 0; i < output.size(); ++i) {
+      ASSERT_NEAR(output[i], i == 0 ? 1.0f : 0.0f, 1e-6f) << "element " << i;
+    }
+#endif
+  }
+}
+
+// Attention is a convex combination of V, so finite values a few ULPs below FLT_MAX must not round to infinity, in
+// the final normalization (unsplit) or in the merge of cache splits (four threads).
+TEST(GroupQueryAttentionTest, GroupedFlashAttention_NearMaxValuesStayFinite_CPU) {
+  concurrency::ThreadPool thread_pool(&Env::Default(), ThreadOptions{}, nullptr, 4, concurrency::kSpinDurationDefault,
+                                      false);
+  constexpr int head_size = 8;
+  const float value = std::nextafter(std::nextafter(std::numeric_limits<float>::max(), 0.0f), 0.0f);
+  struct NearMaxCase {
+    int total_length;
+    bool use_sink;
+    float sink;
+    bool split;
+  };
+  for (const NearMaxCase& c : {NearMaxCase{15, true, -40.0f, false}, NearMaxCase{15, false, 0.0f, false},
+                               NearMaxCase{255, true, -40.0f, false}, NearMaxCase{1000, false, 0.0f, true},
+                               NearMaxCase{2049, true, 5.0f, true}}) {
+    for (int group_size : {1, 3}) {
+      SCOPED_TRACE(testing::Message() << "total_length=" << c.total_length << " group=" << group_size
+                                      << " sink=" << (c.use_sink ? c.sink : -INFINITY) << " split=" << c.split);
+      const int num_heads = group_size;
+      const std::vector<float> head_sink(num_heads, c.sink);
+      const std::vector<float> query(static_cast<size_t>(num_heads) * head_size, 0.0f);
+      const std::vector<float> key(static_cast<size_t>(c.total_length) * head_size, 0.0f);
+      const std::vector<float> values(key.size(), value);
+      std::vector<float> output(query.size(), 0.0f);
+      const std::vector<int32_t> total_lengths{c.total_length};
+      const std::vector<int32_t> causal_offsets{c.total_length - 1};
+
+      contrib::GroupedFlashAttentionArgs<float> args;
+      args.batch_size = 1;
+      args.sequence_length = 1;
+      args.num_heads = num_heads;
+      args.kv_num_heads = 1;
+      args.head_size = args.v_head_size = head_size;
+      args.query = query.data();
+      args.q_head_stride = args.q_seq_stride = head_size;
+      args.q_batch_stride = query.size();
+      args.key = key.data();
+      args.value = values.data();
+      args.k_row_stride = args.v_row_stride = head_size;
+      args.k_head_stride = args.v_head_stride = args.k_batch_stride = args.v_batch_stride = key.size();
+      args.output = output.data();
+      args.o_head_stride = head_size;
+      args.o_seq_stride = args.o_batch_stride = output.size();
+      args.total_lengths = total_lengths.data();
+      args.causal_offsets = causal_offsets.data();
+      args.use_sink = c.use_sink;
+      args.head_sink = c.use_sink ? head_sink.data() : nullptr;
+      ASSERT_STATUS_OK(contrib::RunGroupedFlashAttention(args, std::make_shared<CPUAllocator>(),
+                                                         c.split ? &thread_pool : nullptr));
+
+      const double expected = static_cast<double>(value) * c.total_length /
+                              (c.total_length + (c.use_sink ? std::exp(static_cast<double>(c.sink)) : 0.0));
+      for (size_t i = 0; i < output.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(output[i])) << "element " << i;
+        ASSERT_NEAR(output[i] / expected, 1.0, 1e-5) << "element " << i;
+      }
+    }
+  }
+}
+
+// A NaN or infinite V at a visible row whose weight is zero (its score far below the sink, or a -inf bias) gives NaN,
+// as softmax followed by P*V does, whether or not the cache is split across threads.
+TEST(GroupQueryAttentionTest, GroupedFlashAttention_ZeroWeightNonFiniteValue_CPU) {
+  concurrency::ThreadPool thread_pool(&Env::Default(), ThreadOptions{}, nullptr, 4, concurrency::kSpinDurationDefault,
+                                      false);
+  constexpr int group_size = 3;
+  constexpr int head_size = 8;
+  constexpr int total_length = 1024;
+  constexpr int masked_rows = 512;
+  for (const bool use_sink : {true, false}) {
+    for (const float bad_value : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+      for (concurrency::ThreadPool* pool : {static_cast<concurrency::ThreadPool*>(nullptr), &thread_pool}) {
+        SCOPED_TRACE(testing::Message() << "sink=" << use_sink << " V=" << bad_value << " threads=" << (pool ? 4 : 1));
+        const std::vector<float> query(static_cast<size_t>(group_size) * head_size, 0.0f);
+        const std::vector<float> key(static_cast<size_t>(total_length) * head_size, 0.0f);
+        std::vector<float> value(key.size(), 1.0f);
+        value[0] = bad_value;
+        std::vector<float> bias(total_length, 0.0f);
+        std::fill_n(bias.begin(), masked_rows, use_sink ? -1000.0f : -std::numeric_limits<float>::infinity());
+        const std::vector<float> head_sink(group_size, 0.0f);
+        std::vector<float> output(query.size(), 0.0f);
+        const std::vector<int32_t> total_lengths{total_length};
+        const std::vector<int32_t> causal_offsets{total_length - 1};
+
+        contrib::GroupedFlashAttentionArgs<float> args;
+        args.batch_size = 1;
+        args.sequence_length = 1;
+        args.num_heads = group_size;
+        args.kv_num_heads = 1;
+        args.head_size = args.v_head_size = head_size;
+        args.query = query.data();
+        args.q_head_stride = args.q_seq_stride = head_size;
+        args.q_batch_stride = query.size();
+        args.key = key.data();
+        args.value = value.data();
+        args.k_row_stride = args.v_row_stride = head_size;
+        args.k_head_stride = args.v_head_stride = args.k_batch_stride = args.v_batch_stride = key.size();
+        args.output = output.data();
+        args.o_head_stride = head_size;
+        args.o_seq_stride = args.o_batch_stride = output.size();
+        args.total_lengths = total_lengths.data();
+        args.causal_offsets = causal_offsets.data();
+        args.attention_bias = bias.data();
+        args.use_sink = use_sink;
+        args.head_sink = use_sink ? head_sink.data() : nullptr;
+        ASSERT_STATUS_OK(contrib::RunGroupedFlashAttention(args, std::make_shared<CPUAllocator>(), pool));
+
+        const double expected = (total_length - masked_rows) / (total_length - masked_rows + (use_sink ? 1.0 : 0.0));
+        for (int h = 0; h < group_size; ++h) {
+          for (int d = 0; d < head_size; ++d) {
+            const float actual = output[static_cast<size_t>(h) * head_size + d];
+            if (d == 0) {
+              EXPECT_TRUE(std::isnan(actual)) << "head " << h << " got " << actual;
+            } else {
+              EXPECT_NEAR(actual, expected, 1e-6) << "head " << h << " element " << d;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// The short ungrouped GEMV fallback must stay bounded too, including its KV-split path with fewer heads than threads.
+TEST(GroupQueryAttentionTest, UngroupedDecodeLargeFiniteValues_CPU) {
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", std::string("0")}}};
+  constexpr int head_size = 128;
+  constexpr float value = 1e38f;
+  for (int heads : {1, 8}) {
+    for (int total : {128, 2048}) {
+      for (int threads : {1, 4}) {
+        SCOPED_TRACE(testing::Message() << "heads=" << heads << " total=" << total << " threads=" << threads);
+        OpTester tester("GroupQueryAttention", 1, kMSDomain);
+        tester.AddAttribute<int64_t>("num_heads", heads);
+        tester.AddAttribute<int64_t>("kv_num_heads", heads);
+        tester.AddInput<float>("query", {1, 1, heads * head_size}, std::vector<float>(heads * head_size, 0.0f));
+        tester.AddInput<float>("key", {1, 1, heads * head_size}, std::vector<float>(heads * head_size, 0.0f));
+        tester.AddInput<float>("value", {1, 1, heads * head_size}, std::vector<float>(heads * head_size, value));
+        const size_t past_size = static_cast<size_t>(heads) * (total - 1) * head_size;
+        tester.AddInput<float>("past_key", {1, heads, total - 1, head_size}, std::vector<float>(past_size, 0.0f));
+        tester.AddInput<float>("past_value", {1, heads, total - 1, head_size}, std::vector<float>(past_size, value));
+        tester.AddInput<int32_t>("seqlens_k", {1}, {total - 1});
+        tester.AddInput<int32_t>("total_sequence_length", {1}, {total});
+        tester.AddOutput<float>("output", {1, 1, heads * head_size}, std::vector<float>(heads * head_size, value));
+        const size_t present_size = static_cast<size_t>(heads) * total * head_size;
+        tester.AddOutput<float>("present_key", {1, heads, total, head_size}, std::vector<float>(present_size, 0.0f));
+        tester.AddOutput<float>("present_value", {1, heads, total, head_size}, std::vector<float>(present_size, value));
+        tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+          const float* output = fetches[0].Get<Tensor>().Data<float>();
+          for (int i = 0; i < heads * head_size; ++i) {
+            ASSERT_TRUE(std::isfinite(output[i]));
+            EXPECT_NEAR(static_cast<double>(output[i]) / value, 1.0, 2e-5);
+          }
+        });
+        SessionOptions options;
+        options.intra_op_param.thread_pool_size = threads;
+        std::vector<std::unique_ptr<IExecutionProvider>> providers;
+        providers.push_back(DefaultCpuExecutionProvider());
+        tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+      }
+    }
+  }
+}
+
+namespace {
+
+struct GqaPathCase {
+  const char* name;
+  int sequence_length;
+  std::vector<int32_t> past_lengths;
+  int local_window_size = -1;
+  float softcap = 0.0f;
+  bool bias = false;
+  bool head_sink = false;
+  bool smooth_softmax = false;
+};
+
+// Runs GroupQueryAttention on the CPU EP and returns output, present_key and present_value as float.
+template <typename T>
+std::vector<std::vector<float>> RunGqaPathCase(const GqaPathCase& test_case, bool disable_flash, bool qk_output) {
+  constexpr int num_heads = 6;
+  constexpr int kv_num_heads = 2;
+  constexpr int head_size = 64;
+  const int batch_size = static_cast<int>(test_case.past_lengths.size());
+  const int sequence_length = test_case.sequence_length;
+  const int past_capacity = *std::max_element(test_case.past_lengths.begin(), test_case.past_lengths.end());
+  const int total_length = past_capacity + sequence_length;
+
+  std::mt19937 random(7);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  auto make = [&](size_t count, float amplitude) {
+    std::vector<float> values(count);
+    for (auto& value : values) value = amplitude * distribution(random);
+    return values;
+  };
+  auto to_t = [](const std::vector<float>& values) {
+    if constexpr (std::is_same_v<T, float>) {
+      return values;
+    } else {
+      return ToFloat16(values);
+    }
+  };
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", std::string(disable_flash ? "1" : "0")}}};
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+  tester.AddAttribute<int64_t>("local_window_size", test_case.local_window_size);
+  tester.AddAttribute<float>("softcap", test_case.softcap);
+  tester.AddAttribute<int64_t>("smooth_softmax", test_case.smooth_softmax ? 1 : 0);
+  if (qk_output) {
+    tester.AddAttribute<int64_t>("qk_output", static_cast<int64_t>(contrib::QKOutputType::AFTER_SOFTMAX));
+  }
+  tester.AddInput<T>("query", {batch_size, sequence_length, num_heads * head_size},
+                     to_t(make(static_cast<size_t>(batch_size) * sequence_length * num_heads * head_size, 2.0f)));
+  const std::vector<int64_t> new_kv_shape{batch_size, sequence_length, kv_num_heads * head_size};
+  const size_t new_kv_size = static_cast<size_t>(batch_size) * sequence_length * kv_num_heads * head_size;
+  tester.AddInput<T>("key", new_kv_shape, to_t(make(new_kv_size, 1.0f)));
+  tester.AddInput<T>("value", new_kv_shape, to_t(make(new_kv_size, 1.0f)));
+  const std::vector<int64_t> past_shape{batch_size, kv_num_heads, past_capacity, head_size};
+  const size_t past_size = static_cast<size_t>(batch_size) * kv_num_heads * past_capacity * head_size;
+  tester.AddInput<T>("past_key", past_shape, to_t(make(past_size, 1.0f)));
+  tester.AddInput<T>("past_value", past_shape, to_t(make(past_size, 1.0f)));
+  std::vector<int32_t> seqlens_k(batch_size);
+  for (int b = 0; b < batch_size; ++b) seqlens_k[b] = test_case.past_lengths[b] + sequence_length - 1;
+  tester.AddInput<int32_t>("seqlens_k", {batch_size}, seqlens_k);
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {total_length});
+  tester.AddOptionalInputEdge<T>();        // cos_cache
+  tester.AddOptionalInputEdge<T>();        // sin_cache
+  tester.AddOptionalInputEdge<int64_t>();  // position_ids
+  if (test_case.bias) {
+    tester.AddInput<T>("attention_bias", {batch_size, 1, sequence_length, total_length},
+                       to_t(make(static_cast<size_t>(batch_size) * sequence_length * total_length, 2.0f)));
+  } else {
+    tester.AddOptionalInputEdge<T>();
+  }
+  if (test_case.head_sink) {
+    tester.AddInput<T>("head_sink", {num_heads}, to_t(make(num_heads, 3.0f)));
+  } else {
+    tester.AddOptionalInputEdge<T>();
+  }
+
+  const std::vector<int64_t> output_shape{batch_size, sequence_length, num_heads * head_size};
+  const std::vector<int64_t> present_shape{batch_size, kv_num_heads, total_length, head_size};
+  tester.AddOutput<T>("output", output_shape,
+                      std::vector<T>(static_cast<size_t>(batch_size) * sequence_length * num_heads * head_size));
+  const size_t present_size = static_cast<size_t>(batch_size) * kv_num_heads * total_length * head_size;
+  tester.AddOutput<T>("present_key", present_shape, std::vector<T>(present_size));
+  tester.AddOutput<T>("present_value", present_shape, std::vector<T>(present_size));
+  if (qk_output) {
+    const size_t qk_size = static_cast<size_t>(batch_size) * num_heads * sequence_length * total_length;
+    tester.AddOutput<T>("output_qk", {batch_size, num_heads, sequence_length, total_length}, std::vector<T>(qk_size));
+  }
+  tester.SetOutputTolerance(1e6f);  // compared below
+
+  SessionOptions session_options;
+  session_options.intra_op_param.thread_pool_size = 4;
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+
+  std::vector<std::vector<float>> results;
+  const auto fetches = tester.GetFetches();
+  for (size_t i = 0; i < 3; ++i) {
+    const Tensor& tensor = fetches[i].Get<Tensor>();
+    const T* data = tensor.Data<T>();
+    std::vector<float>& result = results.emplace_back(static_cast<size_t>(tensor.Shape().Size()));
+    for (size_t j = 0; j < result.size(); ++j) result[j] = static_cast<float>(data[j]);
+  }
+  return results;
+}
+
+template <typename T>
+void ExpectGqaPathsMatch(const GqaPathCase& test_case) {
+  const float tolerance = std::is_same_v<T, float> ? 2e-5f : 2e-3f;
+  const auto grouped = RunGqaPathCase<T>(test_case, /*disable_flash*/ false, /*qk_output*/ false);
+  // The old per-head path, selected by the environment variable or by a feature the grouped path doesn't cover.
+  for (bool qk_output : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "fallback=" << (qk_output ? "qk_output" : "ORT_GQA_DISABLE_FLASH_ATTENTION"));
+    const auto reference = RunGqaPathCase<T>(test_case, /*disable_flash*/ !qk_output, qk_output);
+    for (size_t i = 0; i < grouped.size(); ++i) {
+      ASSERT_EQ(grouped[i].size(), reference[i].size());
+      for (size_t j = 0; j < grouped[i].size(); ++j) {
+        ASSERT_NEAR(grouped[i][j], reference[i][j], tolerance) << "output " << i << " element " << j;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+// The grouped path must agree with the per-head path it replaces, including the present cache it writes.
+TEST(GroupQueryAttentionTest, GroupedFlashAttentionMatchesPerHeadPath_CPU) {
+  const std::vector<GqaPathCase> cases = {
+      {"decode_long", 1, {1100, 700}},
+      {"decode_features", 1, {1100, 700}, 333, 20.0f, true, true, false},
+      {"prefill_features", 9, {300}, -1, 0.0f, true, false, true},
+      {"prefill_window_softcap", 200, {700}, 64, 15.0f, false, false, false},
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    ExpectGqaPathsMatch<float>(test_case);
+    ExpectGqaPathsMatch<MLFloat16>(test_case);
+  }
+}
+
+struct Fp16AttentionOptions {
+  int padded_length = 0;  // when positive, the new tokens are the valid rows of a right-padded chunk (query_seqlens)
+  bool features = false;  // a 6000-row local window, a random attention bias and head_sink
+  int threads = 4;
+};
+
+// Runs fp16 GQA over an 8K cache, new_tokens of which are new (causal), and returns the largest relative L2 error per
+// (token, head) of the output against fp64. fp16 rounding of the output alone gives about 2e-4.
+static double Fp16AttentionErrorVsFp64(int new_tokens, const Fp16AttentionOptions& options = {}) {
+  constexpr int num_heads = 6;
+  constexpr int kv_num_heads = 2;
+  constexpr int group_size = num_heads / kv_num_heads;
+  constexpr int head_size = 128;
+  constexpr int total_length = 8192;
+  constexpr int local_window_size = 6000;
+  const int past_length = total_length - new_tokens;
+  const int padded_length = options.padded_length;
+  const int rows = std::max(new_tokens, padded_length);
+  // Room for the whole padded chunk after the past rows.
+  const int capacity = past_length + rows;
+
+  std::mt19937 random(11);
+  std::normal_distribution<float> distribution(0.0f, 1.0f);
+  auto make = [&](size_t count) {
+    std::vector<MLFloat16> values(count);
+    for (auto& value : values) value = MLFloat16(distribution(random));
+    return values;
+  };
+  const size_t q_size = static_cast<size_t>(rows) * num_heads * head_size;
+  const size_t new_kv_size = static_cast<size_t>(rows) * kv_num_heads * head_size;
+  const std::vector<MLFloat16> query = make(q_size);
+  const std::vector<MLFloat16> new_key = make(new_kv_size);
+  const std::vector<MLFloat16> new_value = make(new_kv_size);
+  const std::vector<MLFloat16> past_key = make(static_cast<size_t>(kv_num_heads) * past_length * head_size);
+  const std::vector<MLFloat16> past_value = make(past_key.size());
+  const std::vector<MLFloat16> bias = options.features ? make(static_cast<size_t>(num_heads) * rows * capacity)
+                                                       : std::vector<MLFloat16>{};
+  std::vector<MLFloat16> head_sink = options.features ? make(num_heads) : std::vector<MLFloat16>{};
+  for (auto& sink : head_sink) sink = MLFloat16(4.0f * sink.ToFloat());
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+  if (options.features) {
+    tester.AddAttribute<int64_t>("local_window_size", local_window_size);
+  }
+  tester.AddInput<MLFloat16>("query", {1, rows, num_heads * head_size}, query);
+  tester.AddInput<MLFloat16>("key", {1, rows, kv_num_heads * head_size}, new_key);
+  tester.AddInput<MLFloat16>("value", {1, rows, kv_num_heads * head_size}, new_value);
+  tester.AddInput<MLFloat16>("past_key", {1, kv_num_heads, past_length, head_size}, past_key);
+  tester.AddInput<MLFloat16>("past_value", {1, kv_num_heads, past_length, head_size}, past_value);
+  tester.AddInput<int32_t>("seqlens_k", {1}, {total_length - 1});
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {capacity});
+  if (padded_length > 0 || options.features) {
+    tester.AddOptionalInputEdge<MLFloat16>();  // cos_cache
+    tester.AddOptionalInputEdge<MLFloat16>();  // sin_cache
+    tester.AddOptionalInputEdge<int64_t>();    // position_ids
+    if (options.features) {
+      tester.AddInput<MLFloat16>("attention_bias", {1, num_heads, rows, capacity}, bias);
+      tester.AddInput<MLFloat16>("head_sink", {num_heads}, head_sink);
+    } else {
+      tester.AddOptionalInputEdge<MLFloat16>();  // attention_bias
+      tester.AddOptionalInputEdge<MLFloat16>();  // head_sink
+    }
+  }
+  if (padded_length > 0) {
+    tester.AddOptionalInputEdge<float>();      // k_scale
+    tester.AddOptionalInputEdge<float>();      // v_scale
+    tester.AddOptionalInputEdge<MLFloat16>();  // q_norm_weight
+    tester.AddOptionalInputEdge<MLFloat16>();  // k_norm_weight
+    tester.AddInput<int32_t>("query_seqlens", {1}, {new_tokens});
+  }
+  const size_t present_size = static_cast<size_t>(kv_num_heads) * capacity * head_size;
+  tester.AddOutput<MLFloat16>("output", {1, rows, num_heads * head_size}, std::vector<MLFloat16>(q_size));
+  tester.AddOutput<MLFloat16>("present_key", {1, kv_num_heads, capacity, head_size},
+                              std::vector<MLFloat16>(present_size));
+  tester.AddOutput<MLFloat16>("present_value", {1, kv_num_heads, capacity, head_size},
+                              std::vector<MLFloat16>(present_size));
+  // Compared below. Padding rows of the output and cache rows past the chunk are unspecified.
+  tester.SetCustomOutputVerifier([](const std::vector<OrtValue>&, const std::string&) {});
+
+  SessionOptions session_options;
+  session_options.intra_op_param.thread_pool_size = options.threads;
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  const MLFloat16* output = tester.GetFetches()[0].Get<Tensor>().Data<MLFloat16>();
+
+  // Cached rows: past rows in BNSH, then the new rows in BSNH.
+  auto cached = [&](const std::vector<MLFloat16>& past, const std::vector<MLFloat16>& added, int kv, int t, int d) {
+    return t < past_length
+               ? past[(static_cast<size_t>(kv) * past_length + t) * head_size + d].ToFloat()
+               : added[(static_cast<size_t>(t - past_length) * kv_num_heads + kv) * head_size + d].ToFloat();
+  };
+  const double scale = 1.0 / std::sqrt(static_cast<double>(head_size));
+  double max_error = 0.0;
+  for (int s = 0; s < new_tokens; ++s) {
+    const int visible = past_length + s + 1;
+    const int first = options.features ? std::max(0, visible - local_window_size) : 0;
+    for (int h = 0; h < num_heads; ++h) {
+      const int kv = h / group_size;
+      const MLFloat16* q = query.data() + (static_cast<size_t>(s) * num_heads + h) * head_size;
+      std::vector<double> scores(visible, 0.0);
+      double maximum = options.features ? static_cast<double>(head_sink[h].ToFloat())
+                                        : -std::numeric_limits<double>::infinity();
+      for (int t = first; t < visible; ++t) {
+        double score = 0.0;
+        for (int d = 0; d < head_size; ++d) {
+          score += static_cast<double>(q[d].ToFloat()) * cached(past_key, new_key, kv, t, d);
+        }
+        scores[t] = score * scale;
+        if (options.features) scores[t] += bias[(static_cast<size_t>(h) * rows + s) * capacity + t].ToFloat();
+        maximum = std::max(maximum, scores[t]);
+      }
+      double denominator = options.features ? std::exp(head_sink[h].ToFloat() - maximum) : 0.0;
+      for (int t = 0; t < visible; ++t) {
+        scores[t] = t < first ? 0.0 : std::exp(scores[t] - maximum);
+        denominator += scores[t];
+      }
+      const MLFloat16* out = output + (static_cast<size_t>(s) * num_heads + h) * head_size;
+      double error = 0.0;
+      double norm = 0.0;
+      for (int d = 0; d < head_size; ++d) {
+        double expected = 0.0;
+        for (int t = 0; t < visible; ++t) expected += scores[t] * cached(past_value, new_value, kv, t, d);
+        expected /= denominator;
+        const double difference = out[d].ToFloat() - expected;
+        error += difference * difference;
+        norm += expected * expected;
+      }
+      const double relative_error = std::sqrt(error / norm);
+      if (!std::isfinite(relative_error)) {
+        return std::numeric_limits<double>::infinity();
+      }
+      max_error = std::max(max_error, relative_error);
+    }
+  }
+  return max_error;
+}
+
+// fp16 decode over a long cache must accumulate in fp32 on every CPU. Where MLAS has fp16 GEMMs (ARM64 with fp16
+// arithmetic), it reads the fp16 cache with MLAS's fp32-accumulating kernels; the per-head fp16 path it replaces there
+// sums the scores and the softmax-weighted values in fp16, which at this length is off by about 1e-2 relative to fp64.
+TEST(GroupQueryAttentionTest, Fp16DecodeMatchesFp64_CPU) {
+  EXPECT_LT(Fp16AttentionErrorVsFp64(1), 1e-3);
+}
+
+// A decode step right-padded to a fixed chunk (query_seqlens) must take the same path as the unpadded step.
+TEST(GroupQueryAttentionTest, Fp16PaddedDecodeMatchesFp64_CPU) {
+  EXPECT_LT(Fp16AttentionErrorVsFp64(1, {/*padded_length*/ 6}), 1e-3);
+}
+
+// The same with a local window, an attention bias and head_sink, unsplit and split across threads.
+TEST(GroupQueryAttentionTest, Fp16DecodeFeaturesMatchFp64_CPU) {
+  for (int padded_length : {0, 6}) {
+    for (int threads : {1, 4}) {
+      SCOPED_TRACE(testing::Message() << "padded_length=" << padded_length << " threads=" << threads);
+      EXPECT_LT(Fp16AttentionErrorVsFp64(1, {padded_length, /*features*/ true, threads}), 1e-3);
+    }
+  }
+}
+
+// fp16 prefill over a long cache accumulates in fp32 except on ARM64 cores with fp16 arithmetic but without FEAT_FHM
+// (such as Neoverse N1), where the per-head fp16 path is faster and stays.
+TEST(GroupQueryAttentionTest, Fp16PrefillMatchesFp64_CPU) {
+  const bool fp16_gemm = MlasGQASupported<MLFloat16>(CblasNoTrans, CblasTrans) &&
+                         MlasGQASupported<MLFloat16>(CblasNoTrans, CblasNoTrans);
+  const double error = Fp16AttentionErrorVsFp64(16);
+  if (!fp16_gemm || CPUIDInfo::GetCPUIDInfo().HasArmNeon_FHM()) {
+    EXPECT_LT(error, 1e-3);
+  } else {
+    EXPECT_LT(error, 1e-1);
   }
 }
 
