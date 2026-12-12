@@ -103,6 +103,8 @@ class Attention final : public AttentionBase<T> {
   float scale_;
   float softcap_;
   int softmax_precision_;
+  int l2_cache_size_;
+  bool disable_flash_;
 };
 
 }  // namespace onnxruntime
