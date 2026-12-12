@@ -2493,6 +2493,56 @@ for out in outputs:
                             rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                             self.assertLess(rel_rms, 2e-2)
 
+    def test_cptc_moe_cuda_tiny_bf16_and_non_finite_activations(self):
+        """Exercise CUDA MoEPacked CPTC decode (CptcDecodeStageInt8) and 32/64-route prefill
+        (CptcRotateAndPackBlock128Int8) on tiny BF16 activations where 127 / amax overflows float32
+        (both FC1 input at ~2^-122 and FC2 input after SwiGLU at ~2^-61) and non-finite prefill rows."""
+        rng = np.random.default_rng(5158)
+        for rates in ((2.5, 3.5), (3, 4)):
+            raw, dense = self._banks(rng, rates)
+            types = (_cptc_type(rates[0]), _cptc_type(rates[1]))
+            model = _cptc_moe_model(
+                self.num_experts,
+                self.hidden,
+                self.inter,
+                self.top_k,
+                TensorProto.BFLOAT16,
+                types,
+                (raw[0].shape[2], raw[2].shape[2]),
+                activation_type="swiglu",
+            )
+            sess = _create_session(model, "CUDAExecutionProvider")
+            # rows=1,5: decode; rows=160,300: 32-route & 64-route INT8 IMMA prefill
+            for rows in (1, 5, 160, 300):
+                logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                for exp_pow in (-122, -61):
+                    with self.subTest(case="tiny_bf16", rates=rates, rows=rows, exp_pow=exp_pow):
+                        x_tiny = np.zeros((rows, self.hidden), dtype=np.float32)
+                        x_tiny[:, 0] = np.ldexp(1.0, exp_pow)
+                        x_tiny[:, 128] = -np.ldexp(1.0, exp_pow)
+                        got = sess.run(
+                            None, {"X_f32": x_tiny, "R_f32": logits, "G": raw[0], "U": raw[1], "D": raw[2]}
+                        )[0]
+                        ref = _cptc_moe_reference(x_tiny, logits, *dense, self.top_k, TensorProto.BFLOAT16)
+                        self.assertTrue(np.all(np.isfinite(got)))
+                        np.testing.assert_allclose(got, ref, rtol=5e-2, atol=1e-30)
+
+                if rows >= 160:
+                    x_clean = rng.normal(0, 0.3, (rows, self.hidden)).astype(np.float32)
+                    clean_out = sess.run(
+                        None, {"X_f32": x_clean, "R_f32": logits, "G": raw[0], "U": raw[1], "D": raw[2]}
+                    )[0]
+                    for bad_val in (np.nan, np.inf):
+                        with self.subTest(case="non_finite_prefill", rates=rates, rows=rows, bad=float(bad_val)):
+                            x_bad = x_clean.copy()
+                            x_bad[0, 17] = np.float32(bad_val)
+                            got_bad = sess.run(
+                                None, {"X_f32": x_bad, "R_f32": logits, "G": raw[0], "U": raw[1], "D": raw[2]}
+                            )[0]
+                            self.assertFalse(np.any(np.isfinite(got_bad[0])))
+                            self.assertTrue(np.all(np.isfinite(got_bad[1:])))
+                            np.testing.assert_array_equal(got_bad[1:], clean_out[1:])
+
     def test_cptc_moe_offload_cpu_cold_experts(self):
         rng = np.random.default_rng(5155)
         for rates in ((4, 4), (2.5, 3.5), (3, 2.5), (6, 1)):
