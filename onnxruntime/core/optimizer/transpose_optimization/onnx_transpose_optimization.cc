@@ -1851,6 +1851,10 @@ static void PermuteInput(api::GraphRef& graph, api::NodeRef& node, size_t i, con
   int64_t rank_int = gsl::narrow_cast<int64_t>(rank);
 
   std::string_view input_name = node.Inputs()[i];
+  const auto input_shape = graph.GetValueInfo(input_name)->Shape();
+  if (input_shape && input_shape->size() == 1 && input_shape->front() == 0) {
+    return;
+  }
   auto constant = graph.GetConstant(input_name);
   if (constant != nullptr) {
     auto shape = constant->Shape();
