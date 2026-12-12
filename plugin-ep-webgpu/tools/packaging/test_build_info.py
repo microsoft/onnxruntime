@@ -102,8 +102,9 @@ class BuildInfoFileTest(unittest.TestCase):
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
 
-    def write_artifact(self, name, info):
-        build_info.write_build_info(info, self.root / name / build_info.BUILD_INFO_FILENAME)
+    def write_platform_binaries(self, platform_dir_name, info, binaries_dir=None):
+        binaries_dir = binaries_dir or self.root
+        build_info.write_build_info(info, binaries_dir / platform_dir_name / build_info.BUILD_INFO_FILENAME)
 
     def test_round_trip_with_and_without_platform(self):
         for info in (DEV_INFO, DEV_INFO.with_platform("linux-arm64")):
@@ -129,35 +130,35 @@ class BuildInfoFileTest(unittest.TestCase):
                     build_info.read_build_info(path)
 
     def test_selects_requested_platforms_in_order_without_duplicates(self):
-        self.write_artifact("a", DEV_INFO.with_platform("linux-x64"))
-        self.write_artifact("b", DEV_INFO.with_platform("win-x64"))
-        self.write_artifact("run", DEV_INFO)
-        info, artifacts = build_info.select_platform_artifacts(self.root, ["win-x64", "linux-x64", "win-x64"])
+        self.write_platform_binaries("linux-x64", DEV_INFO.with_platform("linux-x64"))
+        self.write_platform_binaries("win-x64", DEV_INFO.with_platform("win-x64"))
+        info, platform_dirs = build_info.select_platform_binaries(self.root, ["win-x64", "linux-x64", "win-x64"])
         self.assertEqual(info, DEV_INFO)
-        self.assertEqual(list(artifacts.items()), [("win-x64", self.root / "b"), ("linux-x64", self.root / "a")])
+        self.assertEqual(
+            list(platform_dirs.items()), [("win-x64", self.root / "win-x64"), ("linux-x64", self.root / "linux-x64")]
+        )
 
     def test_rejects_missing_platform(self):
-        self.write_artifact("a", DEV_INFO.with_platform("linux-x64"))
-        with self.assertRaisesRegex(build_info.PackagingError, "Missing platform artifact.*win-x64"):
-            build_info.select_platform_artifacts(self.root, ["linux-x64", "win-x64"])
+        self.write_platform_binaries("linux-x64", DEV_INFO.with_platform("linux-x64"))
+        with self.assertRaisesRegex(build_info.PackagingError, "Binaries for win-x64 not found"):
+            build_info.select_platform_binaries(self.root, ["linux-x64", "win-x64"])
 
-    def test_rejects_same_version_artifacts_from_different_runs(self):
+    def test_rejects_platform_binaries_from_different_runs(self):
         for other in (
             dataclasses.replace(DEV_INFO, build_id="build-2"),
             dataclasses.replace(DEV_INFO, source_commit="1" * 40),
         ):
             with self.subTest(other=other), tempfile.TemporaryDirectory() as temp_dir:
                 root = Path(temp_dir)
-                build_info.write_build_info(DEV_INFO.with_platform("linux-x64"), root / "a" / "build_info.json")
-                build_info.write_build_info(other.with_platform("win-x64"), root / "b" / "build_info.json")
+                self.write_platform_binaries("linux-x64", DEV_INFO.with_platform("linux-x64"), root)
+                self.write_platform_binaries("win-x64", other.with_platform("win-x64"), root)
                 with self.assertRaisesRegex(build_info.PackagingError, "not from the same packaging run"):
-                    build_info.select_platform_artifacts(root, ["linux-x64", "win-x64"])
+                    build_info.select_platform_binaries(root, ["linux-x64", "win-x64"])
 
-    def test_rejects_duplicate_platform_artifacts(self):
-        self.write_artifact("a", DEV_INFO.with_platform("linux-x64"))
-        self.write_artifact("c", DEV_INFO.with_platform("linux-x64"))
-        with self.assertRaisesRegex(build_info.PackagingError, "more than one artifact for platform linux-x64"):
-            build_info.select_platform_artifacts(self.root, ["linux-x64"])
+    def test_rejects_platform_directory_mismatch(self):
+        self.write_platform_binaries("win-x64", DEV_INFO.with_platform("linux-x64"))
+        with self.assertRaisesRegex(build_info.PackagingError, "is for platform linux-x64, expected win-x64"):
+            build_info.select_platform_binaries(self.root, ["win-x64"])
 
 
 if __name__ == "__main__":

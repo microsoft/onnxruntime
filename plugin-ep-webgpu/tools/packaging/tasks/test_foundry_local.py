@@ -10,7 +10,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from build_info import BUILD_INFO_FILENAME, BuildInfo, PackagingError, write_build_info
+from _common import PackagingError
+from build_info import BUILD_INFO_FILENAME, BuildInfo, write_build_info
 
 from tasks.foundry_local import package_foundry_local_zips
 
@@ -41,18 +42,18 @@ class PackageFoundryLocalZipsTest(unittest.TestCase):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
-        self.input_dir = self.root / "input"
+        self.binaries_dir = self.root / "binaries"
         self.output_dir = self.root / "output"
         for platform_id, files in PLATFORM_FILES.items():
-            artifact_dir = self.input_dir / f"artifact_{platform_id}"
+            platform_dir = self.binaries_dir / platform_id
             for name in files:
-                path = artifact_dir / "bin" / name
+                path = platform_dir / "bin" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(name.encode())
-            write_build_info(INFO.with_platform(platform_id), artifact_dir / BUILD_INFO_FILENAME)
+            write_build_info(INFO.with_platform(platform_id), platform_dir / BUILD_INFO_FILENAME)
 
     def test_creates_zip_per_platform_and_version_marker(self):
-        package_foundry_local_zips(self.input_dir, self.output_dir, list(PLATFORM_FILES))
+        package_foundry_local_zips(self.binaries_dir, self.output_dir, list(PLATFORM_FILES))
 
         self.assertEqual(
             sorted(p.relative_to(self.output_dir).as_posix() for p in self.output_dir.rglob("*") if p.is_file()),
@@ -81,11 +82,11 @@ class PackageFoundryLocalZipsTest(unittest.TestCase):
     def test_requires_platform_binaries(self):
         for missing in ("onnxruntime_providers_webgpu.dll", "D3D12/D3D12Core.dll"):
             with self.subTest(missing=missing):
-                path = self.input_dir / "artifact_win-x64" / "bin" / missing
+                path = self.binaries_dir / "win-x64" / "bin" / missing
                 content = path.read_bytes()
                 path.unlink()
                 with self.assertRaisesRegex(PackagingError, f"Missing binaries for win-x64 .*{missing}"):
-                    package_foundry_local_zips(self.input_dir, self.output_dir, ["win-x64"])
+                    package_foundry_local_zips(self.binaries_dir, self.output_dir, ["win-x64"])
                 self.assertFalse(self.output_dir.exists())
                 path.write_bytes(content)
 

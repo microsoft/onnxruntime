@@ -18,18 +18,16 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from _common import PackagingError, find_single_file, prepare_output_dir, resolve_nuget_config, run_command
 from build_info import (
     BUILD_INFO_FILENAME,
     MIN_ONNXRUNTIME_VERSION_FILE,
     PLUGIN_EP_ROOT,
-    PackagingError,
     read_build_info,
     read_version_file,
-    select_platform_artifacts,
+    select_platform_binaries,
     write_build_info,
 )
-
-from tasks._common import find_single_file, prepare_output_dir, resolve_nuget_config, run_command
 
 _CSHARP_DIR = PLUGIN_EP_ROOT / "csharp"
 _PACK_NUGET_SCRIPT = _CSHARP_DIR / "pack_nuget.py"
@@ -50,14 +48,14 @@ _PACK_NUGET_PLATFORM_NAMES = {
 
 
 def build_nuget_assembly(
-    input_dir: Path,
+    binaries_dir: Path,
     output_dir: Path,
     platforms: list[str],
     ort_source_dir: Path,
     nuget_config: Path | None = None,
 ) -> None:
     """Stage the native binaries of each platform and build the managed assembly in the staging directory `output_dir`."""
-    info, artifacts = select_platform_artifacts(input_dir, platforms)
+    info, platform_dirs = select_platform_binaries(binaries_dir, platforms)
     nuget_config = resolve_nuget_config(ort_source_dir, nuget_config)
     prepare_output_dir(output_dir)
 
@@ -79,11 +77,11 @@ def build_nuget_assembly(
             "--nuget-config",
             nuget_config,
             "--required-platforms",
-            ",".join(_PACK_NUGET_PLATFORM_NAMES[p] for p in artifacts),
+            ",".join(_PACK_NUGET_PLATFORM_NAMES[p] for p in platform_dirs),
         ]
-        for platform_id, artifact_dir in artifacts.items():
+        for platform_id, platform_dir in platform_dirs.items():
             flag = "--binary-dir-" + _PACK_NUGET_PLATFORM_NAMES[platform_id].replace("_", "-")
-            command += [flag, artifact_dir / "bin"]
+            command += [flag, platform_dir / "bin"]
         run_command(command)
 
     # pack_nuget.py replaces the staging directory contents, so write the build info afterwards.
@@ -91,9 +89,9 @@ def build_nuget_assembly(
     print(f"Built managed assembly in {output_dir}")
 
 
-def package_nuget(input_dir: Path, output_dir: Path, ort_source_dir: Path, nuget_config: Path | None = None) -> None:
+def package_nuget(staging_dir: Path, output_dir: Path, ort_source_dir: Path, nuget_config: Path | None = None) -> None:
     """Pack a staging directory prepared by build-nuget-assembly into a .nupkg."""
-    info = read_build_info(input_dir / BUILD_INFO_FILENAME)
+    info = read_build_info(staging_dir / BUILD_INFO_FILENAME)
     nuget_config = resolve_nuget_config(ort_source_dir, nuget_config)
     prepare_output_dir(output_dir)
     run_command(
@@ -104,7 +102,7 @@ def package_nuget(input_dir: Path, output_dir: Path, ort_source_dir: Path, nuget
             "--version",
             info.package_version,
             "--staging-dir",
-            input_dir,
+            staging_dir,
             "--output-dir",
             output_dir,
             "--configuration",
@@ -187,9 +185,9 @@ def _write_test_nuget_config(
     ET.ElementTree(config).write(output_file, encoding="utf-8", xml_declaration=True)
 
 
-def test_nuget(input_dir: Path, ort_source_dir: Path, nuget_config: Path | None = None) -> None:
+def test_nuget(nuget_dir: Path, ort_source_dir: Path, nuget_config: Path | None = None) -> None:
     """Build and run the NuGet test project against the .nupkg and the minimum supported ONNX Runtime."""
-    nupkg = find_single_file(input_dir, f"{_PACKAGE_ID}.*.nupkg")
+    nupkg = find_single_file(nuget_dir, f"{_PACKAGE_ID}.*.nupkg")
     package_version = _package_version_from_nupkg(nupkg)
     min_ort_version = read_version_file(MIN_ONNXRUNTIME_VERSION_FILE)
     nuget_config = resolve_nuget_config(ort_source_dir, nuget_config)

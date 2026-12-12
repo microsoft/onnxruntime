@@ -26,22 +26,22 @@ $tasks = "plugin-ep-webgpu\tools\packaging\run_task.py"
 $out = "build\webgpu_plugin_packaging"
 
 # Compute the package versions for this packaging run.
-python $tasks create-build-info --version-type dev --output-dir $out\build_info
+python $tasks create-build-info --version-type dev --output-build-info-dir $out\build_info
 
-# Build the plugin EP for this platform and collect the binaries that ship.
-python $tasks build-binaries --build-info $out\build_info\build_info.json --build-dir $out\build --output-dir $out\binaries\win-x64
+# Build the plugin EP for this platform and collect the binaries that ship in $out\binaries\win-x64.
+python $tasks build-binaries --input-build-info-dir $out\build_info --build-dir $out\build --output-binaries-dir $out\binaries
 
 # Package the binaries into a Python wheel, then install and test it.
-python $tasks package-wheel --input-dir $out\binaries\win-x64 --output-dir $out\wheel
-python $tasks test-wheel --input-dir $out\wheel
+python $tasks package-wheel --input-binaries-dir $out\binaries --output-wheel-dir $out\wheel
+python $tasks test-wheel --input-wheel-dir $out\wheel
 
 # Build the NuGet package's managed assembly with the binaries of the given platforms, pack it, then test it.
-python $tasks build-nuget-assembly --input-dir $out\binaries --output-dir $out\nuget_staging --platforms win-x64
-python $tasks package-nuget --input-dir $out\nuget_staging --output-dir $out\nuget
-python $tasks test-nuget --input-dir $out\nuget
+python $tasks build-nuget-assembly --input-binaries-dir $out\binaries --output-nuget-staging-dir $out\nuget_staging --platforms win-x64
+python $tasks package-nuget --input-nuget-staging-dir $out\nuget_staging --output-nuget-dir $out\nuget
+python $tasks test-nuget --input-nuget-dir $out\nuget
 
 # Create the Foundry Local zips for the given platforms.
-python $tasks package-foundry-local-zips --input-dir $out\binaries --output-dir $out\zips --platforms win-x64
+python $tasks package-foundry-local-zips --input-binaries-dir $out\binaries --output-foundry-local-zips-dir $out\zips --platforms win-x64
 ```
 
 ## Unit tests
@@ -50,7 +50,7 @@ python $tasks package-foundry-local-zips --input-dir $out\binaries --output-dir 
 python -m pytest plugin-ep-webgpu/tools/packaging
 ```
 
-## Reference packaging workflows
+## Reference packaging pipelines
 
 [`webgpu_plugin_packaging_reference.yml`](../../../.github/workflows/webgpu_plugin_packaging_reference.yml) is a
 reference packaging GitHub Actions workflow that runs the build and package tasks.

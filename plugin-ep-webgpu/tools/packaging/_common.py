@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Helpers shared by the packaging task implementations."""
+"""Helpers shared by the packaging tasks."""
 
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from build_info import PackagingError
+
+class PackagingError(Exception):
+    """A user-actionable packaging failure."""
 
 
 def run_command(

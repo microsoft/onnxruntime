@@ -121,7 +121,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Test wheel
-        run: python $env:RUN_TASK test-wheel --input-dir "${{ runner.temp }}/wheel"
+        run: python $env:RUN_TASK test-wheel --input-wheel-dir "${{ runner.temp }}/wheel"
 
   test_wheel_linux:
     name: Test wheel linux-x64
@@ -171,7 +171,7 @@ jobs:
             --env ORT_WEBGPU_EP_ALLOW_SOFTWARE_ADAPTER=1 \
             --env ORT_WEBGPU_TEST_REQUIRE_EP_DEVICE=1 \
             "$DOCKER_IMAGE" \
-            python3 "$RUN_TASK" test-wheel --input-dir /work/wheel
+            python3 "$RUN_TASK" test-wheel --input-wheel-dir /work/wheel
 
   test_wheel_macos:
     name: Test wheel macos-arm64
@@ -197,7 +197,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Test wheel
-        run: python "$RUN_TASK" test-wheel --input-dir "$RUNNER_TEMP/wheel"
+        run: python "$RUN_TASK" test-wheel --input-wheel-dir "$RUNNER_TEMP/wheel"
 
   test_nuget_windows:
     name: Test NuGet win-x64
@@ -223,7 +223,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Test NuGet
-        run: python $env:RUN_TASK test-nuget --input-dir "${{ runner.temp }}/nuget"
+        run: python $env:RUN_TASK test-nuget --input-nuget-dir "${{ runner.temp }}/nuget"
 
   test_nuget_linux:
     name: Test NuGet linux-x64
@@ -285,7 +285,7 @@ jobs:
             --env DOTNET_NOLOGO=1 \
             --env RUN_TASK \
             "$DOCKER_IMAGE" \
-            /bin/bash -c 'export PATH="/opt/dotnet:$PATH"; python3 "$RUN_TASK" test-nuget --input-dir /work/nuget'
+            /bin/bash -c 'export PATH="/opt/dotnet:$PATH"; python3 "$RUN_TASK" test-nuget --input-nuget-dir /work/nuget'
 
   test_nuget_macos:
     name: Test NuGet macos-arm64
@@ -314,4 +314,4 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Test NuGet
-        run: python "$RUN_TASK" test-nuget --input-dir "$RUNNER_TEMP/nuget"
+        run: python "$RUN_TASK" test-nuget --input-nuget-dir "$RUNNER_TEMP/nuget"

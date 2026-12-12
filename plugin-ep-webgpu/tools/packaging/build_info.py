@@ -19,6 +19,8 @@ import subprocess
 import uuid
 from pathlib import Path
 
+from _common import PackagingError
+
 PLUGIN_EP_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ORT_SOURCE_DIR = PLUGIN_EP_ROOT.parent
 MIN_ONNXRUNTIME_VERSION_FILE = PLUGIN_EP_ROOT / "MIN_ONNXRUNTIME_VERSION"
@@ -42,10 +44,6 @@ _PEP440_PATTERN = re.compile(
     r"^([1-9][0-9]*!)?(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))*((a|b|rc)(0|[1-9][0-9]*))?"
     r"(\.post(0|[1-9][0-9]*))?(\.dev(0|[1-9][0-9]*))?$"
 )
-
-
-class PackagingError(Exception):
-    """A user-actionable packaging failure."""
 
 
 def get_host_platform() -> str:
@@ -185,52 +183,35 @@ def read_build_info(path: Path) -> BuildInfo:
     return info
 
 
-def find_platform_artifacts(input_dir: Path) -> dict[str, tuple[Path, BuildInfo]]:
-    """Find platform artifact directories in `input_dir` or its immediate subdirectories.
-
-    A platform artifact directory contains a build_info.json with a platform. Returns platform ID -> (directory,
-    build info).
-    """
-    if not input_dir.is_dir():
-        raise PackagingError(f"Input directory not found: {input_dir}")
-
-    found: dict[str, tuple[Path, BuildInfo]] = {}
-    for candidate in [input_dir, *sorted(p for p in input_dir.iterdir() if p.is_dir())]:
-        info_file = candidate / BUILD_INFO_FILENAME
-        if not info_file.is_file():
-            continue
-        info = read_build_info(info_file)
-        if info.platform is None:
-            continue
-        if info.platform in found:
-            raise PackagingError(
-                f"Found more than one artifact for platform {info.platform}: {found[info.platform][0]} and {candidate}."
-            )
-        found[info.platform] = (candidate, info)
-    return found
+def read_platform_build_info(binaries_dir: Path, platform_id: str) -> BuildInfo:
+    """Read the build info of a platform's binaries in `binaries_dir`/`platform_id`, as written by build-binaries."""
+    info_file = binaries_dir / platform_id / BUILD_INFO_FILENAME
+    if not info_file.is_file():
+        raise PackagingError(f"Binaries for {platform_id} not found in {binaries_dir}.")
+    info = read_build_info(info_file)
+    if info.platform != platform_id:
+        raise PackagingError(f"{info_file} is for platform {info.platform}, expected {platform_id}.")
+    return info
 
 
-def select_platform_artifacts(input_dir: Path, platforms: list[str]) -> tuple[BuildInfo, dict[str, Path]]:
-    """Select the platform artifacts to package and check that they come from the same packaging run.
+def select_platform_binaries(binaries_dir: Path, platforms: list[str]) -> tuple[BuildInfo, dict[str, Path]]:
+    """Select the binaries of the given platforms and check that they come from the same packaging run.
 
-    Returns the shared run-level build info and platform ID -> artifact directory, in `platforms` order without
+    Returns the shared run-level build info and platform ID -> platform binaries directory, in `platforms` order without
     duplicates.
     """
     platforms = list(dict.fromkeys(platforms))
-    found = find_platform_artifacts(input_dir)
-    missing = [p for p in platforms if p not in found]
+    missing = [p for p in platforms if not (binaries_dir / p / BUILD_INFO_FILENAME).is_file()]
     if missing:
-        raise PackagingError(
-            f"Missing platform artifact(s) in {input_dir}: {', '.join(missing)}. Found: {', '.join(found) or 'none'}."
-        )
+        raise PackagingError(f"Binaries for {', '.join(missing)} not found in {binaries_dir}.")
 
-    selected = {p: found[p] for p in platforms}
-    run_infos = {info.without_platform() for _, info in selected.values()}
+    infos = {p: read_platform_build_info(binaries_dir, p) for p in platforms}
+    run_infos = {info.without_platform() for info in infos.values()}
     if len(run_infos) != 1:
         details = "; ".join(
             f"{p}: version {info.package_version}, config {info.config}, commit {info.source_commit}, "
             f"build {info.build_id}"
-            for p, (_, info) in selected.items()
+            for p, info in infos.items()
         )
-        raise PackagingError(f"Platform artifacts are not from the same packaging run: {details}.")
-    return run_infos.pop(), {p: directory for p, (directory, _) in selected.items()}
+        raise PackagingError(f"Platform binaries are not from the same packaging run: {details}.")
+    return run_infos.pop(), {p: binaries_dir / p for p in platforms}

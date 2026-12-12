@@ -10,9 +10,8 @@ import sys
 import zipfile
 from pathlib import Path
 
-from build_info import PLUGIN_EP_ROOT, PackagingError, filename_version, platform_system, select_platform_artifacts
-
-from tasks._common import prepare_output_dir
+from _common import PackagingError, prepare_output_dir
+from build_info import PLUGIN_EP_ROOT, filename_version, platform_system, select_platform_binaries
 
 sys.path.insert(0, str(PLUGIN_EP_ROOT))
 from _packaging_utils import get_plugin_binaries
@@ -47,18 +46,18 @@ def _zip_entries(platform_id: str, bin_dir: Path) -> list[tuple[Path, str]]:
     return entries
 
 
-def package_foundry_local_zips(input_dir: Path, output_dir: Path, platforms: list[str]) -> None:
+def package_foundry_local_zips(binaries_dir: Path, output_dir: Path, platforms: list[str]) -> None:
     """Create a zip of each platform's native binaries for Foundry Local.
 
     Each zip is named webgpu_ep_<version>_<platform>.zip and contains the native libraries and a version.json. The
     output directory also gets a version/<version> marker file so that consumers can find the version without
     parsing zip file names. <version> is the package version with "-" and "+" replaced by ".".
     """
-    info, artifacts = select_platform_artifacts(input_dir, platforms)
+    info, platform_dirs = select_platform_binaries(binaries_dir, platforms)
     version_in_filename = filename_version(info.package_version)
     version_json = json.dumps({"version": info.package_version}, indent=2) + "\n"
 
-    entries_by_platform = {p: _zip_entries(p, d / "bin") for p, d in artifacts.items()}
+    entries_by_platform = {p: _zip_entries(p, d / "bin") for p, d in platform_dirs.items()}
 
     prepare_output_dir(output_dir)
     for platform_id, entries in entries_by_platform.items():

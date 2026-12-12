@@ -15,17 +15,15 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from _common import PackagingError, prepare_output_dir, resolve_nuget_config, run_command
 from build_info import (
     BUILD_INFO_FILENAME,
     PLUGIN_EP_ROOT,
-    PackagingError,
     get_host_platform,
     platform_system,
     read_build_info,
     write_build_info,
 )
-
-from tasks._common import prepare_output_dir, resolve_nuget_config, run_command
 
 sys.path.insert(0, str(PLUGIN_EP_ROOT))
 from _packaging_utils import get_plugin_binaries
@@ -239,20 +237,21 @@ def _stage_binaries(platform_id: str, source_dir: Path, bin_dir: Path) -> None:
 
 
 def build_binaries(
-    build_info_file: Path,
+    build_info_dir: Path,
     build_dir: Path,
-    output_dir: Path,
+    binaries_dir: Path,
     ort_source_dir: Path,
     extra_build_py_args: Sequence[str],
     nuget_config: Path | None = None,
 ) -> None:
-    """Build the plugin EP for the host platform and collect the binaries that ship in `output_dir`.
+    """Build the plugin EP for the host platform and collect the binaries that ship in `binaries_dir`/<platform>.
 
-    `output_dir` gets bin/ with the binaries, build_info.json with the platform added, and a version/<version>
-    marker file.
+    The platform directory gets bin/ with the binaries, build_info.json with the platform added, and a
+    version/<version> marker file.
     """
     platform_id = get_host_platform()
-    info = read_build_info(build_info_file).with_platform(platform_id)
+    info = read_build_info(build_info_dir / BUILD_INFO_FILENAME).with_platform(platform_id)
+    output_dir = binaries_dir / platform_id
     prepare_output_dir(output_dir)
     build_dir = build_dir.resolve()
     ort_source_dir = ort_source_dir.resolve()

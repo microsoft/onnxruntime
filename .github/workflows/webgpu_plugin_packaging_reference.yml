@@ -42,7 +42,7 @@ jobs:
           python-version: "3.12"
 
       - name: Create build info
-        run: python "$RUN_TASK" create-build-info --version-type "${{ inputs.version_type || 'dev' }}" --output-dir "$RUNNER_TEMP/build_info"
+        run: python "$RUN_TASK" create-build-info --version-type "${{ inputs.version_type || 'dev' }}" --output-build-info-dir "$RUNNER_TEMP/build_info"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -96,17 +96,17 @@ jobs:
       - name: Build binaries
         run: >-
           python $env:RUN_TASK build-binaries
-          --build-info "${{ runner.temp }}/build_info/build_info.json"
+          --input-build-info-dir "${{ runner.temp }}/build_info"
           --build-dir "${{ runner.temp }}/build"
-          --output-dir "${{ runner.temp }}/binaries"
+          --output-binaries-dir "${{ runner.temp }}/binaries"
           -- --use_vcpkg_ms_internal_asset_cache
 
       - name: Package wheel
-        run: python $env:RUN_TASK package-wheel --input-dir "${{ runner.temp }}/binaries" --output-dir "${{ runner.temp }}/wheel"
+        run: python $env:RUN_TASK package-wheel --input-binaries-dir "${{ runner.temp }}/binaries" --output-wheel-dir "${{ runner.temp }}/wheel"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: webgpu_plugin_win_${{ matrix.arch }}
+          name: webgpu_plugin_binaries_win_${{ matrix.arch }}
           path: ${{ runner.temp }}/binaries
           if-no-files-found: error
 
@@ -161,13 +161,13 @@ jobs:
             --workdir /onnxruntime_src \
             "$DOCKER_IMAGE" \
             /bin/bash -c "set -ex
-              python3 $RUN_TASK build-binaries --build-info /work/build_info/build_info.json \
-                --build-dir /work/build --output-dir /work/binaries -- --use_vcpkg_ms_internal_asset_cache
-              python3 $RUN_TASK package-wheel --input-dir /work/binaries --output-dir /work/wheel"
+              python3 $RUN_TASK build-binaries --input-build-info-dir /work/build_info \
+                --build-dir /work/build --output-binaries-dir /work/binaries -- --use_vcpkg_ms_internal_asset_cache
+              python3 $RUN_TASK package-wheel --input-binaries-dir /work/binaries --output-wheel-dir /work/wheel"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: webgpu_plugin_linux_x64
+          name: webgpu_plugin_binaries_linux_x64
           path: ${{ runner.temp }}/binaries
           if-no-files-found: error
 
@@ -207,17 +207,17 @@ jobs:
       - name: Build binaries
         run: >-
           python "$RUN_TASK" build-binaries
-          --build-info "$RUNNER_TEMP/build_info/build_info.json"
+          --input-build-info-dir "$RUNNER_TEMP/build_info"
           --build-dir "$RUNNER_TEMP/build"
-          --output-dir "$RUNNER_TEMP/binaries"
+          --output-binaries-dir "$RUNNER_TEMP/binaries"
           -- --use_vcpkg_ms_internal_asset_cache
 
       - name: Package wheel
-        run: python "$RUN_TASK" package-wheel --input-dir "$RUNNER_TEMP/binaries" --output-dir "$RUNNER_TEMP/wheel"
+        run: python "$RUN_TASK" package-wheel --input-binaries-dir "$RUNNER_TEMP/binaries" --output-wheel-dir "$RUNNER_TEMP/wheel"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: webgpu_plugin_macos_arm64
+          name: webgpu_plugin_binaries_macos_arm64
           path: ${{ runner.temp }}/binaries
           if-no-files-found: error
 
@@ -241,23 +241,24 @@ jobs:
 
       - uses: ./.github/actions/setup-dotnet
 
-      # Downloads each platform's binaries to its own subdirectory. The tasks find them by their build_info.json.
+      # Each binaries artifact contains a <platform> subdirectory, so merging them gives the layout the tasks expect.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: webgpu_plugin_*
-          path: ${{ runner.temp }}/artifacts
+          pattern: webgpu_plugin_binaries_*
+          path: ${{ runner.temp }}/binaries
+          merge-multiple: true
 
       - name: Build NuGet assembly
         run: >-
           python $env:RUN_TASK build-nuget-assembly
-          --input-dir "${{ runner.temp }}/artifacts"
-          --output-dir "${{ runner.temp }}/nuget_staging"
+          --input-binaries-dir "${{ runner.temp }}/binaries"
+          --output-nuget-staging-dir "${{ runner.temp }}/nuget_staging"
           --platforms ${{ env.PLATFORMS }}
 
       # A release pipeline signs Microsoft.ML.OnnxRuntime.EP.WebGpu.dll in the staging directory here.
 
       - name: Package NuGet
-        run: python $env:RUN_TASK package-nuget --input-dir "${{ runner.temp }}/nuget_staging" --output-dir "${{ runner.temp }}/nuget"
+        run: python $env:RUN_TASK package-nuget --input-nuget-staging-dir "${{ runner.temp }}/nuget_staging" --output-nuget-dir "${{ runner.temp }}/nuget"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -278,14 +279,15 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: webgpu_plugin_*
-          path: ${{ runner.temp }}/artifacts
+          pattern: webgpu_plugin_binaries_*
+          path: ${{ runner.temp }}/binaries
+          merge-multiple: true
 
       - name: Package Foundry Local zips
         run: >-
           python "$RUN_TASK" package-foundry-local-zips
-          --input-dir "$RUNNER_TEMP/artifacts"
-          --output-dir "$RUNNER_TEMP/foundry_local_zips"
+          --input-binaries-dir "$RUNNER_TEMP/binaries"
+          --output-foundry-local-zips-dir "$RUNNER_TEMP/foundry_local_zips"
           --platforms ${{ env.PLATFORMS }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

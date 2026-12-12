@@ -12,9 +12,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from build_info import PackagingError
+import _common
+from _common import PackagingError
 
-from tasks import _common, binaries
+from tasks import binaries
 
 PE_MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
 
