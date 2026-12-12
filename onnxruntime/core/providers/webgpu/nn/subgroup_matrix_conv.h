@@ -10,6 +10,7 @@
 #include "core/framework/tensor_shape.h"
 #include "core/providers/webgpu/compute_context.h"
 #include "core/providers/webgpu/math/subgroup_matrix_config.h"
+#include "core/providers/webgpu/math/subgroup_matrix_tiling.h"
 #include "core/providers/webgpu/nn/conv.h"
 #include "core/providers/webgpu/nn/fuse_utils.h"
 #include "core/providers/webgpu/program.h"
@@ -19,13 +20,16 @@ namespace onnxruntime {
 namespace webgpu {
 
 // Implicit-GEMM channels-last Conv via subgroupMatrixMultiplyAccumulate.
-// sg_mat_count_m/n: subgroup matrices per output tile along M/N. split_k:
-// subgroups cooperatively reducing K.
+// sg_mat_count_m/n: subgroup matrices per subgroup along M/N. split_k:
+// subgroups cooperatively reducing K. tile_k > 0 selects the staged mode: a
+// sg_grid_m x sg_grid_n grid of subgroups shares tile_k deep A and B slices
+// through workgroup memory.
 class SubgroupMatrixConvProgram final : public Program<SubgroupMatrixConvProgram> {
  public:
   SubgroupMatrixConvProgram(bool has_bias, SubgroupMatrixConfig config,
                             uint32_t sg_mat_count_m, uint32_t sg_mat_count_n, uint32_t split_k,
-                            uint32_t vec_size, bool b_is_hwio, const Activation& activation)
+                            uint32_t vec_size, bool b_is_hwio, uint32_t sg_grid_m, uint32_t sg_grid_n,
+                            uint32_t tile_k, const Activation& activation)
       : Program{"SubgroupMatrixConv"},
         has_bias_(has_bias),
         config_(config),
@@ -34,6 +38,9 @@ class SubgroupMatrixConvProgram final : public Program<SubgroupMatrixConvProgram
         split_k_(split_k),
         vec_size_(vec_size),
         b_is_hwio_(b_is_hwio),
+        sg_grid_m_(sg_grid_m),
+        sg_grid_n_(sg_grid_n),
+        tile_k_(tile_k),
         activation_(activation) {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
@@ -66,8 +73,17 @@ class SubgroupMatrixConvProgram final : public Program<SubgroupMatrixConvProgram
   const uint32_t vec_size_;
   // Whether input_b is HWIO rather than OHWI.
   const bool b_is_hwio_;
+  const uint32_t sg_grid_m_;
+  const uint32_t sg_grid_n_;
+  const uint32_t tile_k_;
   const Activation activation_;
 };
+
+// Whether the staged shader (tile_k > 0) can run `tiling` within `limits`: the
+// template's fixed 8x16x16 / 32-lane shape, and its workgroup size and shared
+// memory (scratch sized for an HWIO or OHWI weight slice) within the device limits.
+// Compute() falls back to the direct tiling when this is false. Exposed for tests.
+bool IsConvStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatrixTiling& tiling, bool b_is_hwio);
 
 // Eligibility: fp16, channels-last, group == 1, a 4D non-1x1 kernel, a device
 // reporting the 8x16x16 F16 subgroup-matrix config, and K = kernel_h * kernel_w *

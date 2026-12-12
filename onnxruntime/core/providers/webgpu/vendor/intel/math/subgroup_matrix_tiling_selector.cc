@@ -9,6 +9,7 @@
 #include "core/providers/webgpu/compute_context.h"
 #include "core/providers/webgpu/math/subgroup_matrix_tiling.h"
 #include "core/providers/webgpu/vendor/intel/intel_device_info.h"
+#include "core/providers/webgpu/vendor/intel/math/gemm_subgroup_utils.h"
 #include "core/providers/webgpu/vendor/intel/math/subgroup_matrix_tiling_selector.h"
 
 // Pretuned tile + split-K table baked into the build; consulted before the
@@ -225,6 +226,27 @@ SubgroupMatrixTiling SelectConvTiling(uint32_t N, uint32_t K) {
 
 }  // namespace
 
+// Conv staged tiling: 128x64 output tiles on an 8x2 grid of subgroups (512
+// invocations, 2x2 subgroup matrices each) sharing each 32 deep im2col A slice
+// and weight slice through workgroup memory. Tuned on Xe3-LPG against 64x64,
+// 64x128 and 128x128 tiles and tile_k 16 / 64. Used only when its tile grid
+// fills the GPU; below that the direct tiling's split-K keeps more subgroups
+// busy. K < 64 would leave most of each 32 deep slice zero-filled and is left
+// to the direct tiling too.
+std::optional<SubgroupMatrixTiling> SelectConvStagedTiling(std::string_view arch, uint32_t M, uint32_t N, uint32_t K,
+                                                           uint32_t batch) {
+  constexpr uint32_t kTileM = 128, kTileN = 64, kGridM = 8, kGridN = 2;
+  if (arch != gpu_arch::kXe3Lpg || K % kSubgroupMatrixK != 0 || K < 64) {
+    return std::nullopt;
+  }
+  auto tile_count = [](uint32_t dim, uint32_t tile) { return uint64_t{(dim + tile - 1) / tile}; };
+  const uint64_t subgroups = uint64_t{batch} * tile_count(M, kTileM) * tile_count(N, kTileN) * kGridM * kGridN;
+  if (subgroups < EffectiveHwSubgroups(arch)) {
+    return std::nullopt;
+  }
+  return SubgroupMatrixTiling{kTileM, kTileN, /*split_k=*/1, kGridM, kGridN, /*tile_k=*/32};
+}
+
 SubgroupMatrixTilingSelector CreateSubgroupMatrixTilingSelector(
     const ComputeContextBase& context) {
   if (context.AdapterInfo().vendor != std::string_view{"intel"}) {
@@ -254,6 +276,17 @@ SubgroupMatrixTilingSelector CreateSubgroupMatrixConvTilingSelector(
       return std::nullopt;
     }
     return SelectConvTiling(N, K);
+  };
+}
+
+SubgroupMatrixTilingSelector CreateSubgroupMatrixConvStagedTilingSelector(
+    const ComputeContextBase& context) {
+  if (context.AdapterInfo().vendor != std::string_view{"intel"}) {
+    return nullptr;
+  }
+  return [](const ComputeContext& context, uint32_t M, uint32_t N,
+            uint32_t K, uint32_t batch) -> std::optional<SubgroupMatrixTiling> {
+    return SelectConvStagedTiling(std::string_view{context.AdapterInfo().architecture}, M, N, K, batch);
   };
 }
 
