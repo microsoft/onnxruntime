@@ -28,6 +28,7 @@ else:
     from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
 
 import unittest
+from unittest import mock
 
 
 def unique_element(lst):
@@ -315,6 +316,446 @@ class TestSymbolicShapeInference(unittest.TestCase):
 
 
 class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
+    def test_compress_known_condition_shape(self):
+        cases = [
+            ([5], None, [True, False, True], [2]),
+            ([5], 0, [False] * 5, [0]),
+            ([0], None, [], [0]),
+            ([2, 3], None, [True, False, False, True], [2]),
+            ([2, 3], 0, [True, False], [1, 3]),
+            ([2, 3], -1, [True, False, True], [2, 2]),
+            (["B", 3], -1, [True, False, True], ["B", 2]),
+            (["B", 3], None, [], [0]),
+            (["B", 3], None, [False, False], [0]),
+            ([2, 0, 3], None, [], [0]),
+            (["B", 0, 3], None, [], [0]),
+        ]
+        for shape, axis, condition, expected in cases:
+            for constant_node in (False, True):
+                with self.subTest(shape=shape, axis=axis, condition=condition, constant_node=constant_node):
+                    value = numpy_helper.from_array(numpy.array(condition, dtype=bool), "condition")
+                    nodes = [helper.make_node("Constant", [], ["condition"], value=value)] if constant_node else []
+                    nodes.append(
+                        helper.make_node(
+                            "Compress",
+                            ["input", "condition"],
+                            ["output"],
+                            **({"axis": axis} if axis is not None else {}),
+                        )
+                    )
+                    graph = helper.make_graph(
+                        nodes,
+                        "compress_known_condition",
+                        [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+                        [helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
+                        initializer=[] if constant_node else [value],
+                    )
+                    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+                    inferred = SymbolicShapeInference.infer_shapes(model)
+                    actual = [
+                        dim.dim_value if dim.HasField("dim_value") else dim.dim_param
+                        for dim in inferred.graph.output[0].type.tensor_type.shape.dim
+                    ]
+                    self.assertEqual(actual, expected)
+
+    def test_compress_condition_is_limited_to_input_extent(self):
+        for shape, axis, expected in (([2], None, [1]), ([3, 2], -1, [3, 1])):
+            with self.subTest(shape=shape, axis=axis):
+                model = helper.make_model(
+                    helper.make_graph(
+                        [
+                            helper.make_node(
+                                "Compress",
+                                ["input", "condition"],
+                                ["output"],
+                                **({"axis": axis} if axis is not None else {}),
+                            )
+                        ],
+                        "compress_overlong_condition",
+                        [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+                        [helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
+                        [numpy_helper.from_array(numpy.array([True, False, True, True]), "condition")],
+                    ),
+                    opset_imports=[helper.make_opsetid("", 13)],
+                )
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                self.assertEqual(
+                    [dim.dim_value for dim in inferred.graph.output[0].type.tensor_type.shape.dim], expected
+                )
+
+    def test_compress_shape_values(self):
+        for source in ("initializer", "constant", "shape"):
+            for axis in (None, 0, -1):
+                for empty in (False, True):
+                    with self.subTest(source=source, axis=axis, empty=empty):
+                        condition = numpy_helper.from_array(
+                            numpy.array([False, False, False] if empty else [True, False, True]), "condition"
+                        )
+                        initializers = [condition]
+                        nodes = []
+                        if source == "shape":
+                            input_shape = [1, 1, 1] if empty else ["B", 1, 3]
+                            expected = [] if empty else ["B", 3]
+                            nodes.append(helper.make_node("Shape", ["input"], ["shape"]))
+                        else:
+                            input_shape = [1] if empty else [6]
+                            expected = [] if empty else [2, 3]
+                            shape = numpy_helper.from_array(numpy.array([2, 99, 3], dtype=numpy.int64), "shape")
+                            if source == "constant":
+                                nodes.append(helper.make_node("Constant", [], ["shape"], value=shape))
+                            else:
+                                initializers.append(shape)
+                        nodes.extend(
+                            [
+                                helper.make_node(
+                                    "Compress",
+                                    ["shape", "condition"],
+                                    ["selected"],
+                                    **({"axis": axis} if axis is not None else {}),
+                                ),
+                                helper.make_node("Reshape", ["input", "selected"], ["output"]),
+                            ]
+                        )
+                        model = helper.make_model(
+                            helper.make_graph(
+                                nodes,
+                                "compressed_reshape_shape",
+                                [helper.make_tensor_value_info("input", TensorProto.FLOAT, input_shape)],
+                                [helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
+                                initializers,
+                            ),
+                            opset_imports=[helper.make_opsetid("", 13)],
+                        )
+                        inferred = SymbolicShapeInference.infer_shapes(model)
+                        actual = [
+                            dim.dim_value if dim.HasField("dim_value") else dim.dim_param
+                            for dim in inferred.graph.output[0].type.tensor_type.shape.dim
+                        ]
+                        self.assertEqual(actual, expected)
+
+    def test_compress_fractional_values(self):
+        for constant_node in (False, True):
+            with self.subTest(constant_node=constant_node):
+                values = numpy_helper.from_array(numpy.array([1.25, 99.0, 2.5], dtype=numpy.float32), "values")
+                initializers = [
+                    numpy_helper.from_array(numpy.array([True, False, False]), "condition"),
+                    numpy_helper.from_array(numpy.array(2.0, dtype=numpy.float32), "factor"),
+                ]
+                nodes = []
+                if constant_node:
+                    nodes.append(helper.make_node("Constant", [], ["values"], value=values))
+                else:
+                    initializers.append(values)
+                nodes.extend(
+                    [
+                        helper.make_node("Compress", ["values", "condition"], ["selected"]),
+                        helper.make_node("Mul", ["selected", "factor"], ["scaled"]),
+                        helper.make_node("Mul", ["scaled", "factor"], ["scaled_again"]),
+                        helper.make_node("Cast", ["scaled_again"], ["shape"], to=TensorProto.INT64),
+                        helper.make_node("Reshape", ["input", "shape"], ["output"]),
+                    ]
+                )
+                model = helper.make_model(
+                    helper.make_graph(
+                        nodes,
+                        "compressed_fractional_values",
+                        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [5])],
+                        [helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
+                        initializers,
+                    ),
+                    opset_imports=[helper.make_opsetid("", 13)],
+                )
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                dims = inferred.graph.output[0].type.tensor_type.shape.dim
+                self.assertEqual(len(dims), 1)
+                self.assertTrue(dims[0].HasField("dim_param"))
+
+    def test_compress_overridable_mask(self):
+        for captured in (False, True):
+            with self.subTest(captured=captured):
+                compress = helper.make_node("Compress", ["data", "condition"], ["selected"])
+                inputs = [helper.make_tensor_value_info("condition", TensorProto.BOOL, [2])]
+                if captured:
+                    branch = helper.make_graph(
+                        [compress], "branch", [], [helper.make_tensor_value_info("selected", TensorProto.INT64, [None])]
+                    )
+                    nodes = [helper.make_node("If", ["choose"], ["output"], then_branch=branch, else_branch=branch)]
+                    inputs.append(helper.make_tensor_value_info("choose", TensorProto.BOOL, []))
+                else:
+                    nodes = [compress, helper.make_node("Identity", ["selected"], ["output"])]
+                model = helper.make_model(
+                    helper.make_graph(
+                        nodes,
+                        "overridable_mask",
+                        inputs,
+                        [helper.make_tensor_value_info("output", TensorProto.INT64, [None])],
+                        [
+                            numpy_helper.from_array(numpy.array([7, 8], dtype=numpy.int64), "data"),
+                            numpy_helper.from_array(numpy.array([True, False]), "condition"),
+                        ],
+                    ),
+                    opset_imports=[helper.make_opsetid("", 13)],
+                    ir_version=8,
+                )
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                onnx.checker.check_model(inferred, full_check=True)
+                self.assertTrue(inferred.graph.output[0].type.tensor_type.shape.dim[0].HasField("dim_param"))
+
+    def test_compress_overridable_shape_data(self):
+        model = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Compress", ["shape_data", "condition"], ["selected"]),
+                    helper.make_node("Reshape", ["input", "selected"], ["output"]),
+                ],
+                "overridable_data",
+                [
+                    helper.make_tensor_value_info("input", TensorProto.FLOAT, [6]),
+                    helper.make_tensor_value_info("shape_data", TensorProto.INT64, [2]),
+                ],
+                [helper.make_tensor_value_info("output", TensorProto.FLOAT, [None, None])],
+                [
+                    numpy_helper.from_array(numpy.array([2, 3], dtype=numpy.int64), "shape_data"),
+                    numpy_helper.from_array(numpy.array([True, True]), "condition"),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 13)],
+            ir_version=8,
+        )
+        inferred = SymbolicShapeInference.infer_shapes(model)
+        onnx.checker.check_model(inferred, full_check=True)
+        self.assertTrue(all(dim.HasField("dim_param") for dim in inferred.graph.output[0].type.tensor_type.shape.dim))
+
+    def test_compress_unloaded_external_values(self):
+        for external_name in ("condition", "data"):
+            with self.subTest(external_name=external_name):
+                data = numpy_helper.from_array(numpy.array([7, 8], dtype=numpy.int64), "data")
+                condition = numpy_helper.from_array(numpy.array([False, False]), "condition")
+                external = data if external_name == "data" else condition
+                onnx.external_data_helper.set_external_data(external, location="model-relative.data")
+                external.ClearField("raw_data")
+                model = helper.make_model(
+                    helper.make_graph(
+                        [helper.make_node("Compress", ["data", "condition"], ["output"])],
+                        "external_values",
+                        [],
+                        [helper.make_tensor_value_info("output", TensorProto.INT64, [None])],
+                        [data, condition],
+                    ),
+                    opset_imports=[helper.make_opsetid("", 13)],
+                    ir_version=8,
+                )
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                dim = inferred.graph.output[0].type.tensor_type.shape.dim[0]
+                if external_name == "data":
+                    self.assertEqual(dim.dim_value, 0)
+                else:
+                    self.assertTrue(dim.HasField("dim_param"))
+
+    def test_compress_unknown_input_rank(self):
+        for mask, expected in (([True, False], None), ([False, False], 0), ([], 0)):
+            with self.subTest(mask=mask):
+                model = helper.make_model(
+                    helper.make_graph(
+                        [helper.make_node("Compress", ["input", "condition"], ["output"])],
+                        "unknown_rank",
+                        [helper.make_tensor_value_info("input", TensorProto.FLOAT, None)],
+                        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [None])],
+                        [numpy_helper.from_array(numpy.array(mask, dtype=bool), "condition")],
+                    ),
+                    opset_imports=[helper.make_opsetid("", 13)],
+                )
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                dims = inferred.graph.output[0].type.tensor_type.shape.dim
+                self.assertEqual(len(dims), 1)
+                self.assertEqual(dims[0].dim_value if dims[0].HasField("dim_value") else None, expected)
+
+    def test_compress_empty_selection_scalar_arithmetic(self):
+        for op_type in ("Add", "Mul", "Sub"):
+            with self.subTest(op_type=op_type):
+                model = helper.make_model(
+                    helper.make_graph(
+                        [
+                            helper.make_node("Compress", ["data", "condition"], ["selected"]),
+                            helper.make_node(op_type, ["selected", "factor"], ["shape"]),
+                            helper.make_node("Reshape", ["input", "shape"], ["output"]),
+                        ],
+                        "empty_arithmetic",
+                        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1])],
+                        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [])],
+                        [
+                            numpy_helper.from_array(numpy.array([7], dtype=numpy.int64), "data"),
+                            numpy_helper.from_array(numpy.array([False]), "condition"),
+                            numpy_helper.from_array(numpy.array(2, dtype=numpy.int64), "factor"),
+                        ],
+                    ),
+                    opset_imports=[helper.make_opsetid("", 13)],
+                    ir_version=8,
+                )
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                onnx.checker.check_model(inferred, full_check=True)
+                self.assertEqual(len(inferred.graph.output[0].type.tensor_type.shape.dim), 0)
+
+    def test_compress_does_not_cache_string_or_symbolic_boolean_data(self):
+        for data_type in (TensorProto.STRING, TensorProto.BOOL):
+            with self.subTest(data_type=data_type):
+                initializers = [numpy_helper.from_array(numpy.array([True]), "condition")]
+                if data_type == TensorProto.STRING:
+                    initializers.extend(
+                        [
+                            helper.make_tensor("data", TensorProto.STRING, [1], ["abc"]),
+                            helper.make_tensor("other", TensorProto.STRING, [1], ["abc"]),
+                        ]
+                    )
+                    nodes = [
+                        helper.make_node("Compress", ["data", "condition"], ["selected"]),
+                        helper.make_node("Equal", ["selected", "other"], ["output"]),
+                    ]
+                    inputs = []
+                    output = helper.make_tensor_value_info("output", TensorProto.BOOL, [1])
+                else:
+                    initializers.extend(
+                        [
+                            helper.make_tensor("three", TensorProto.INT64, [1], [3]),
+                            helper.make_tensor("yes", TensorProto.INT64, [2], [2, 3]),
+                            helper.make_tensor("no", TensorProto.INT64, [2], [3, 2]),
+                        ]
+                    )
+                    nodes = [
+                        helper.make_node("Shape", ["signal"], ["signal_shape"]),
+                        helper.make_node("Equal", ["signal_shape", "three"], ["data"]),
+                        helper.make_node("Compress", ["data", "condition"], ["selected"]),
+                        helper.make_node("Where", ["selected", "yes", "no"], ["shape"]),
+                        helper.make_node("Reshape", ["input", "shape"], ["output"]),
+                    ]
+                    inputs = [
+                        helper.make_tensor_value_info("signal", TensorProto.FLOAT, ["N"]),
+                        helper.make_tensor_value_info("input", TensorProto.FLOAT, [6]),
+                    ]
+                    output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [None, None])
+                model = helper.make_model(
+                    helper.make_graph(nodes, "unsupported_cached_data", inputs, [output], initializers),
+                    opset_imports=[helper.make_opsetid("", 19)],
+                    ir_version=8,
+                )
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                onnx.checker.check_model(inferred, full_check=True)
+                if data_type == TensorProto.BOOL:
+                    self.assertTrue(
+                        all(dim.HasField("dim_param") for dim in inferred.graph.output[0].type.tensor_type.shape.dim)
+                    )
+
+    def test_compress_zero_reshape_target_stays_dynamic(self):
+        model = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Compress", ["data", "condition"], ["shape"]),
+                    helper.make_node("Reshape", ["input", "shape"], ["output"], allowzero=1),
+                ],
+                "zero_target",
+                [helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, 0, 3])],
+                [helper.make_tensor_value_info("output", TensorProto.FLOAT, [None, None])],
+                [
+                    helper.make_tensor("data", TensorProto.INT64, [3], [0, 99, 3]),
+                    numpy_helper.from_array(numpy.array([True, False, True]), "condition"),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 14)],
+            ir_version=8,
+        )
+        inferred = SymbolicShapeInference.infer_shapes(model)
+        onnx.checker.check_model(inferred, full_check=True)
+        self.assertTrue(all(dim.HasField("dim_param") for dim in inferred.graph.output[0].type.tensor_type.shape.dim))
+
+    def test_compress_does_not_materialize_whole_arrays_as_lists(self):
+        class ArrayWithoutList(numpy.ndarray):
+            def tolist(self):
+                raise AssertionError("Compress should not expand the whole array into Python objects")
+
+        original_to_array = numpy_helper.to_array
+
+        def guarded_to_array(tensor, *args, **kwargs):
+            result = original_to_array(tensor, *args, **kwargs)
+            return result.view(ArrayWithoutList) if tensor.name in ("data", "condition") else result
+
+        for data_length, mask_length in ((1, 1_000_000), (1_000_000, 1)):
+            with self.subTest(data_length=data_length, mask_length=mask_length):
+                model = helper.make_model(
+                    helper.make_graph(
+                        [helper.make_node("Compress", ["data", "condition"], ["output"])],
+                        "small_prefix",
+                        [],
+                        [helper.make_tensor_value_info("output", TensorProto.INT64, [None])],
+                        [
+                            numpy_helper.from_array(numpy.full(data_length, 7, dtype=numpy.int64), "data"),
+                            numpy_helper.from_array(numpy.ones(mask_length, dtype=bool), "condition"),
+                        ],
+                    ),
+                    opset_imports=[helper.make_opsetid("", 13)],
+                    ir_version=8,
+                )
+                with mock.patch.object(numpy_helper, "to_array", side_effect=guarded_to_array):
+                    inferred = SymbolicShapeInference.infer_shapes(model)
+                self.assertEqual(inferred.graph.output[0].type.tensor_type.shape.dim[0].dim_value, 1)
+
+    def test_compress_condition_depends_on_symbolic_dimension(self):
+        model = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Shape", ["input"], ["shape"]),
+                    helper.make_node("Equal", ["shape", "three"], ["condition"]),
+                    helper.make_node("Compress", ["data", "condition"], ["output"]),
+                ],
+                "compress_symbolic_condition",
+                [helper.make_tensor_value_info("input", TensorProto.FLOAT, ["N"])],
+                [helper.make_tensor_value_info("output", TensorProto.INT64, None)],
+                [
+                    numpy_helper.from_array(numpy.array([3], dtype=numpy.int64), "three"),
+                    numpy_helper.from_array(numpy.array([7], dtype=numpy.int64), "data"),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 13)],
+        )
+        inferred = SymbolicShapeInference.infer_shapes(model)
+        dimension = inferred.graph.output[0].type.tensor_type.shape.dim[0]
+        self.assertTrue(dimension.HasField("dim_param"))
+        self.assertTrue(dimension.dim_param.startswith("Compress"))
+
+    def test_compress_unknown_condition_or_extent(self):
+        for axis in (None, 0, -1):
+            for known_condition in (False, True):
+                with self.subTest(axis=axis, known_condition=known_condition):
+                    inputs = [helper.make_tensor_value_info("input", TensorProto.FLOAT, ["B", "N"])]
+                    initializers = []
+                    if known_condition:
+                        initializers.append(numpy_helper.from_array(numpy.array([True, False]), "condition"))
+                    else:
+                        inputs.append(helper.make_tensor_value_info("condition", TensorProto.BOOL, [2]))
+                    model = helper.make_model(
+                        helper.make_graph(
+                            [
+                                helper.make_node(
+                                    "Compress",
+                                    ["input", "condition"],
+                                    ["output"],
+                                    **({"axis": axis} if axis is not None else {}),
+                                )
+                            ],
+                            "compress_unknown",
+                            inputs,
+                            [helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
+                            initializers,
+                        ),
+                        opset_imports=[helper.make_opsetid("", 13)],
+                    )
+                    inferred = SymbolicShapeInference.infer_shapes(model)
+                    dims = inferred.graph.output[0].type.tensor_type.shape.dim
+                    compressed_axis = 0 if axis is None else axis
+                    self.assertTrue(dims[compressed_axis].HasField("dim_param"))
+                    self.assertTrue(dims[compressed_axis].dim_param.startswith("Compress"))
+                    if axis is not None:
+                        self.assertEqual(dims[1 if axis == 0 else 0].dim_param, "N" if axis == 0 else "B")
+
     def _check_shapes(self, graph, inferred_graph, vis):  # type: (GraphProto, GraphProto, List[ValueInfoProto]) -> None
         names_in_vis = {x.name for x in vis}
         vis = [x for x in graph.value_info if x.name not in names_in_vis] + vis
