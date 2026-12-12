@@ -27,12 +27,12 @@
 
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 #include "core/common/denormal.h"
+#include "core/common/endian_utils.h"
 #include "core/common/logging/logging.h"
 #include "core/common/logging/sinks/clog_sink.h"
 #include "core/common/profiler.h"
 #include "core/framework/compute_capability.h"
 #include "core/framework/data_transfer_manager.h"
-#include "core/framework/endian_utils.h"
 #include "core/framework/execution_provider.h"
 #include "core/framework/kernel_registry.h"
 #include "core/framework/kernel_pilot_moe_expert_state.h"
@@ -4717,7 +4717,23 @@ static OrtStatus* ORT_API_CALL HandleCompileApiInitializer(
     Ort::ConstValue value{initializer_value};
     const size_t byte_size = value.GetTensorSizeInBytes();
     const int64_t offset = handler_state.external_file->tellp();
-    handler_state.external_file->write(static_cast<const char*>(value.GetTensorRawData()), byte_size);
+
+    if constexpr (onnxruntime::endian::native == onnxruntime::endian::little) {
+      handler_state.external_file->write(static_cast<const char*>(value.GetTensorRawData()), byte_size);
+    } else {
+      std::vector<char> external_data_le;
+
+      size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(initializer_value->Get<Tensor>().GetElementType()));
+
+      external_data_le.resize(byte_size);
+
+      ORT_THROW_IF_ERROR(onnxruntime::utils::WriteLittleEndian(element_size,
+                                                               gsl::make_span(reinterpret_cast<const unsigned char*>(value.GetTensorRawData()), byte_size),
+                                                               gsl::make_span(reinterpret_cast<unsigned char*>(external_data_le.data()), byte_size)));
+
+      handler_state.external_file->write(external_data_le.data(), byte_size);
+    }
+
     handler_state.external_file->flush();
 
     Ort::ExternalInitializerInfo external_info{nullptr};
@@ -5964,14 +5980,27 @@ TEST(InferenceSessionTests, ExternalInitializerInjectionIsMainGraphOnly) {
   const float attribute_value = 5.f;
   const std::vector<float> weights{1.f, 2.f, 3.f, 4.f};
   const size_t data_size = weights.size() * sizeof(float);
+  float attribute_value_le = attribute_value;
+  std::vector<float> weights_le = weights;
+
+  if constexpr (onnxruntime::endian::native != onnxruntime::endian::little) {
+    onnxruntime::utils::SwapByteOrderInplace(
+        sizeof(float),
+        gsl::make_span(reinterpret_cast<std::byte*>(&attribute_value_le), sizeof(float)));
+
+    onnxruntime::utils::SwapByteOrderInplace(
+        sizeof(float),
+        gsl::make_span(reinterpret_cast<std::byte*>(weights_le.data()), weights_le.size() * sizeof(float)));
+  }
+
   {
     std::ofstream attribute_file(model_dir / ORT_TSTR("attr.bin"), std::ios::binary);
-    attribute_file.write(reinterpret_cast<const char*>(&attribute_value), sizeof(attribute_value));
+    attribute_file.write(reinterpret_cast<const char*>(&attribute_value_le), sizeof(attribute_value_le));
     ASSERT_TRUE(attribute_file.good());
   }
   {
     std::ofstream weights_file(model_dir / ORT_TSTR("weights.bin"), std::ios::binary);
-    weights_file.write(reinterpret_cast<const char*>(weights.data()), data_size);
+    weights_file.write(reinterpret_cast<const char*>(weights_le.data()), data_size);
     ASSERT_TRUE(weights_file.good());
   }
 
@@ -6058,10 +6087,19 @@ TEST(InferenceSessionTests, ExternalInitializerInjectionIsMainGraphOnly) {
       SCOPED_TRACE(named_override);
       std::vector<float> weights_copy{10.f, 20.f, 30.f, 40.f};
       std::vector<float> override_data{100.f, 200.f, 300.f, 400.f};
+      std::vector<float> weights_copy_le = weights_copy;
+      std::vector<float> override_data_le = override_data;
+
+      if constexpr (onnxruntime::endian::native != onnxruntime::endian::little) {
+        onnxruntime::utils::SwapByteOrderInplace(
+            sizeof(float),
+            gsl::make_span(reinterpret_cast<std::byte*>(weights_copy_le.data()), weights_copy_le.size() * sizeof(float)));
+      }
+
       SessionOptions options;
       options.graph_optimization_level = TransformerLevel::Default;
       options.external_initializer_files_mmap = {
-          {ORT_TSTR("weights.bin"), {reinterpret_cast<char*>(weights_copy.data()), data_size}}};
+          {ORT_TSTR("weights.bin"), {reinterpret_cast<char*>(weights_copy_le.data()), data_size}}};
       ASSERT_STATUS_OK(options.config_options.AddConfigEntry(
           kOrtSessionOptionsConfigUseExternalInitializerFileBuffersDirectly, direct ? "1" : "0"));
       if (named_override) {

@@ -22,10 +22,12 @@
 
 #include "gtest/gtest.h"
 
+#include "core/common/endian_utils.h"
 #include "core/common/float16.h"
 #include "core/framework/allocator.h"
 #include "core/framework/prepacked_weights_container.h"
 #include "core/framework/tensor.h"
+#include "core/framework/tensorprotoutils.h"
 #include "core/graph/constants.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -165,7 +167,18 @@ void SetValueInfo(ONNX_NAMESPACE::ValueInfoProto& info, const std::string& name,
 
 template <typename T>
 std::string ToBytes(const std::vector<T>& data) {
-  return std::string(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(T));
+  if constexpr (onnxruntime::endian::native == onnxruntime::endian::little) {
+    return std::string(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(T));
+  } else {
+    std::vector<T> le_data;
+    le_data.resize(data.size());
+
+    auto src_span = gsl::make_span(reinterpret_cast<const unsigned char*>(data.data()), data.size() * sizeof(T));
+    auto dst_span = gsl::make_span(reinterpret_cast<unsigned char*>(le_data.data()), le_data.size() * sizeof(T));
+    ORT_THROW_IF_ERROR(onnxruntime::utils::WriteLittleEndian(sizeof(T), src_span, dst_span));
+
+    return std::string(reinterpret_cast<const char*>(le_data.data()), le_data.size() * sizeof(T));
+  }
 }
 
 std::vector<MLFloat16> ToFp16(const std::vector<float>& v) {
