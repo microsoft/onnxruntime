@@ -401,5 +401,58 @@ TEST(PoolTest, GlobalLpPool_ZeroBatch_WebGpu) {
   RunWebGpuLpPool2dTest<MLFloat16>(tc, /*is_nhwc=*/false);
 }
 
+template <typename T>
+static void RunGlobalAveragePoolReductionTest(const std::vector<int64_t>& shape, bool large_values = false) {
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry("ep.webgpuexecutionprovider.validationMode", "full"));
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry("ep.webgpuexecutionprovider.preferredLayout", "NHWC"));
+  auto ep = WebGpuExecutionProviderWithOptions(provider_options);
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+  const auto spatial = TensorShape(shape).Size() / (shape[0] * shape[1]);
+  std::vector<T> input;
+  input.reserve(TensorShape(shape).Size());
+  for (int64_t i = 0; i < TensorShape(shape).Size(); ++i) {
+    input.emplace_back(large_values ? 60000.0f : static_cast<float>(i % 31 - 15) * 0.125f);
+  }
+  std::vector<T> expected;
+  expected.reserve(shape[0] * shape[1]);
+  for (int64_t nc = 0; nc < shape[0] * shape[1]; ++nc) {
+    double sum = 0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      if constexpr (std::is_same_v<T, float>) {
+        sum += input[nc * spatial + s];
+      } else {
+        sum += input[nc * spatial + s].ToFloat();
+      }
+    }
+    expected.emplace_back(static_cast<float>(sum / spatial));
+  }
+  auto output_shape = shape;
+  std::fill(output_shape.begin() + 2, output_shape.end(), 1);
+  OpTester test("GlobalAveragePool", 13);
+  test.AddInput<T>("X", shape, input);
+  test.AddOutput<T>("Y", output_shape, expected, false, 1e-3f, 2e-6f);
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(std::move(ep)).RunWithConfig();
+}
+
+TEST(PoolTest, GlobalAveragePool_NhwcReduction_WebGpu) {
+  // Scalar, vec2 and vec4 channels; one-pass and tiled reductions; batch and spatial tails.
+  for (const auto& shape : std::vector<std::vector<int64_t>>{
+           {1, 3, 9, 16}, {1, 96, 9, 16}, {1, 16, 36, 64}, {1, 16, 72, 128}, {2, 6, 47, 45}, {1, 4, 1, 1}, {2, 8, 257}, {1, 4, 3, 9, 11}}) {
+    SCOPED_TRACE(TensorShape(shape).ToString());
+    RunGlobalAveragePoolReductionTest<float>(shape);
+    RunGlobalAveragePoolReductionTest<MLFloat16>(shape);
+  }
+}
+
+TEST(PoolTest, GlobalAveragePool_NhwcReduction_Float16NoOverflow_WebGpu) {
+  // The average fits in FP16 although the sum does not.
+  RunGlobalAveragePoolReductionTest<MLFloat16>({1, 16, 36, 64}, true);
+}
+
 }  // namespace test
 }  // namespace onnxruntime
