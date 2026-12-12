@@ -100,7 +100,7 @@ constexpr size_t DensePrefillWorkgroupStorageBytes(bool use_shm_path,
   const size_t head_size_bytes = static_cast<size_t>(head_size) * element_size;
   const size_t kv_tiles = 2 * head_size_bytes * max_k_step;
   const size_t q4_lut = kv_cache_quantization_bits == 4 ? 16 * sizeof(float) : 0;
-  const size_t qualcomm_output_tile = is_qualcomm ? head_size_bytes * workgroup_size / 2 : 0;
+  const size_t qualcomm_output_tile = (is_qualcomm && !use_shm_path) ? head_size_bytes * workgroup_size / 2 : 0;
   return kv_tiles + q4_lut + qualcomm_output_tile;
 }
 
@@ -196,7 +196,11 @@ static_assert(DensePrefillFitsWorkgroupStorage(true, false, 256, 8, false, 64, 3
 static_assert(!DensePrefillFitsWorkgroupStorage(true, false, 128, 4, false, 64, 16384));
 static_assert(DensePrefillFitsWorkgroupStorage(true, true, 128, 0, false, 64, 16384));
 static_assert(DensePrefillFitsWorkgroupStorage(false, true, 128, 0, false, 64, 16384));
-static_assert(!DensePrefillFitsWorkgroupStorage(true, true, 128, 8, true, 64, 16384));
+static_assert(DensePrefillFitsWorkgroupStorage(true, true, 128, 8, true, 64, 16384));
+static_assert(DensePrefillFitsWorkgroupStorage(true, true, 128, 0, true, 64, 16384));
+static_assert(DensePrefillFitsWorkgroupStorage(false, true, 128, 0, true, 64, 16384));
+static_assert(!DensePrefillFitsWorkgroupStorage(false, true, 128, 4, true, 64, 16384));
+static_assert(!DensePrefillFitsWorkgroupStorage(false, false, 128, 0, true, 64, 16384));
 static_assert(SelectDensePrefillMaxKStep(true, false, 64, /*is_nvidia=*/false) == 32);
 static_assert(SelectDensePrefillMaxKStep(true, false, 64, /*is_nvidia=*/true) == 16);
 static_assert(SelectDensePrefillMaxKStep(true, true, 128, /*is_nvidia=*/false) == 32);
@@ -1022,7 +1026,7 @@ Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
   program.SetDispatchGroupSize(dispatch_size)
       .SetWorkgroupSize(workgroup_size)
       .CacheHint(has_attention_bias, parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
-                 use_seqlen_k, workgroup_size, kv_step, can_shuffle, shuffle_chunk,
+                 use_seqlen_k, workgroup_size, kv_step, shuffle_chunk,
                  has_local_window, use_seqlens_q, q_BNSH, has_head_sink, has_softcap)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
@@ -1733,6 +1737,7 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   bool is_fp16 = Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   bool q_BNSH = parameters.qkv_format_ == Q_K_V_BNSH;
   bool has_head_sink = head_sink != nullptr;
+  const bool has_softcap = parameters.is_gqa_ && parameters.softcap_ > 0.0f;
   const float alpha = parameters.scale_ == 0.0f ? 1.f / sqrt(static_cast<float>(parameters.head_size_))
                                                 : parameters.scale_;
 
@@ -1740,7 +1745,7 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   // Unsupported masks, cache formats and small queries retain the existing paths.
   const auto max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
   const bool matrix_eligible = parameters.batch_size_ == 1 && parameters.sequence_length_ >= 256 &&
-                               !kv_cache_quantization_enabled && !has_attention_bias && !has_head_sink &&
+                               !kv_cache_quantization_enabled && !has_attention_bias && !has_head_sink && !has_softcap &&
                                present_sequence_length % 64u == 0 &&
                                Q->SizeInBytes() <= max_binding_size && present_key->SizeInBytes() <= max_binding_size &&
                                present_value->SizeInBytes() <= max_binding_size;
@@ -1796,8 +1801,6 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
         present_sequence_length, can_shuffle, alpha, attn_bias_dim0, attn_bias_dim1, attn_bias_dim3,
         use_seqlens_q, seqlens_q, q_BNSH, has_head_sink, head_sink);
   }
-
-  const bool has_softcap = parameters.is_gqa_ && parameters.softcap_ > 0.0f;
 
   FlashAttentionProgram program{"FlashAttention",
                                 has_attention_bias,
