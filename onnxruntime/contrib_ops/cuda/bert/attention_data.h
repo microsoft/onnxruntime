@@ -309,6 +309,10 @@ struct PagedAttentionData {
   float* xqa_head_sink = nullptr;
   float* xqa_k_scale_norm = nullptr;
   uint32_t* xqa_spec_dec_mask = nullptr;
+  const int32_t* tree_parent_ids = nullptr;
+  // Per-sequence flags (batch_size,) set on device by LaunchClassifyTreeRows: nonzero marks a malformed
+  // tree_parent_ids row, whose K/V is not stored and whose output rows are NaN. nullptr without tree_parent_ids.
+  const int* tree_row_invalid = nullptr;
 
   // Output Tensors
   T* output = nullptr;

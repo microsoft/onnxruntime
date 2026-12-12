@@ -96,6 +96,9 @@ struct DynamicSparseAttentionCase {
   std::vector<float> head_sink;
   std::vector<float> key_scale;
   std::vector<float> value_scale;
+  std::vector<float> output_gate;
+  bool rotary_fp32 = false;
+  bool norm_fp32 = false;
   std::optional<int32_t> committed_length;
   std::optional<int32_t> expected_validation_status;
 
@@ -225,6 +228,9 @@ void RunDynamicSparseAttentionCase(
   if (c.cos_cache.empty()) {
     tester.AddOptionalInputEdge<T>();
     tester.AddOptionalInputEdge<T>();
+  } else if (c.rotary_fp32) {
+    tester.AddInput<float>("cos_cache", {c.rotary_cache_length, c.rotary_half_dim}, c.cos_cache);
+    tester.AddInput<float>("sin_cache", {c.rotary_cache_length, c.rotary_half_dim}, c.sin_cache);
   } else {
     tester.AddInput<T>("cos_cache", {c.rotary_cache_length, c.rotary_half_dim},
                        ToTensorData<T>(c.cos_cache));
@@ -239,6 +245,9 @@ void RunDynamicSparseAttentionCase(
   if (c.q_norm_weight.empty()) {
     tester.AddOptionalInputEdge<T>();
     tester.AddOptionalInputEdge<T>();
+  } else if (c.norm_fp32) {
+    tester.AddInput<float>("q_norm_weight", {c.head_size}, c.q_norm_weight);
+    tester.AddInput<float>("k_norm_weight", {c.head_size}, c.k_norm_weight);
   } else {
     tester.AddInput<T>("q_norm_weight", {c.head_size}, ToTensorData<T>(c.q_norm_weight));
     tester.AddInput<T>("k_norm_weight", {c.head_size}, ToTensorData<T>(c.k_norm_weight));
@@ -253,7 +262,7 @@ void RunDynamicSparseAttentionCase(
   } else {
     tester.AddOptionalInputEdge<int32_t>();
   }
-  if (!c.key_scale.empty() || !c.value_scale.empty()) {
+  if (!c.key_scale.empty() || !c.value_scale.empty() || !c.output_gate.empty()) {
     if (c.key_scale.empty())
       tester.AddOptionalInputEdge<float>();
     else
@@ -262,6 +271,10 @@ void RunDynamicSparseAttentionCase(
       tester.AddOptionalInputEdge<float>();
     else
       tester.AddInput<float>("value_scale", {int64_t(c.value_scale.size())}, c.value_scale);
+  }
+  if (!c.output_gate.empty()) {
+    tester.AddInput<T>("output_gate", {c.batch_size, c.sequence_length, hidden_size},
+                       ToTensorData<T>(c.output_gate));
   }
 
   tester.AddOutput<T>("output", {c.batch_size, c.sequence_length, hidden_size},
@@ -3951,6 +3964,210 @@ TEST(DynamicSparseAttentionTest, FloatingCachePrefillMisalignedBuffers_CUDA) {
       }
       if (::testing::Test::HasFailure()) return;
     }
+  }
+}
+
+TEST(DynamicSparseAttentionTest, Fp32QkNormRotaryAndOutputGate_CUDA) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) GTEST_SKIP() << "CUDA EP not available.";
+  if (!CudaHasBF16Support()) GTEST_SKIP() << "CUDA device does not support BFloat16.";
+
+  auto run_case = [](int64_t seq_len, bool int8_cache) {
+    constexpr int64_t kBatch = 1;
+    constexpr int64_t kHeads = 16;
+    constexpr int64_t kKvHeads = 2;
+    constexpr int64_t kHeadDim = 256;
+    constexpr int64_t kRotaryDim = 64;
+    constexpr int64_t kPastLen = 32;
+    const int64_t total_len = kPastLen + seq_len;
+    const int64_t max_sel = std::min<int64_t>(total_len, 48);
+
+    std::mt19937 rng(static_cast<unsigned>(seq_len * 131 + (int8_cache ? 17 : 3)));
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+    std::uniform_real_distribution<float> scale_dist(0.01f, 0.04f);
+
+    DynamicSparseAttentionCase c;
+    c.batch_size = kBatch;
+    c.sequence_length = seq_len;
+    c.num_heads = kHeads;
+    c.kv_num_heads = kKvHeads;
+    c.head_size = kHeadDim;
+    c.cache_sequence_length = total_len;
+    c.max_selected = max_sel;
+    c.total_sequence_length = static_cast<int32_t>(total_len);
+    c.scale = 0.0625f;
+    c.do_rotary = 1;
+    c.rotary_cache_length = total_len + 4;
+    c.rotary_half_dim = kRotaryDim / 2;
+    c.rotary_fp32 = true;
+    c.norm_fp32 = true;
+    c.seqlens_k = {static_cast<int32_t>(total_len - 1)};
+    c.output_abs_tolerance = 0.03f;
+    c.output_rel_tolerance = 0.03f;
+
+    c.query.resize(static_cast<size_t>(seq_len * kHeads * kHeadDim));
+    c.key.resize(static_cast<size_t>(seq_len * kKvHeads * kHeadDim));
+    c.value.resize(static_cast<size_t>(seq_len * kKvHeads * kHeadDim));
+    c.output_gate.resize(c.query.size());
+    for (float& x : c.query) x = BFloat16(dist(rng)).ToFloat();
+    for (float& x : c.key) x = BFloat16(dist(rng)).ToFloat();
+    for (float& x : c.value) x = BFloat16(dist(rng)).ToFloat();
+    for (float& x : c.output_gate) x = BFloat16(dist(rng) * 2.0f).ToFloat();
+
+    c.q_norm_weight.resize(kHeadDim);
+    c.k_norm_weight.resize(kHeadDim);
+    for (int64_t d = 0; d < kHeadDim; ++d) {
+      c.q_norm_weight[static_cast<size_t>(d)] = 0.75f + 0.5f * static_cast<float>(d) / static_cast<float>(kHeadDim);
+      c.k_norm_weight[static_cast<size_t>(d)] = 1.25f - 0.5f * static_cast<float>(d) / static_cast<float>(kHeadDim);
+    }
+
+    c.cos_cache.resize(static_cast<size_t>(c.rotary_cache_length * c.rotary_half_dim));
+    c.sin_cache.resize(c.cos_cache.size());
+    for (int64_t p = 0; p < c.rotary_cache_length; ++p) {
+      for (int64_t d = 0; d < c.rotary_half_dim; ++d) {
+        const double angle = static_cast<double>(p) * std::pow(10000.0, -2.0 * static_cast<double>(d) / kRotaryDim);
+        c.cos_cache[static_cast<size_t>(p * c.rotary_half_dim + d)] = static_cast<float>(std::cos(angle));
+        c.sin_cache[static_cast<size_t>(p * c.rotary_half_dim + d)] = static_cast<float>(std::sin(angle));
+      }
+    }
+    c.position_ids.resize(static_cast<size_t>(seq_len));
+    for (int64_t s = 0; s < seq_len; ++s) c.position_ids[static_cast<size_t>(s)] = kPastLen + s;
+
+    c.past_key.resize(static_cast<size_t>(kKvHeads * total_len * kHeadDim), 0.0f);
+    c.past_value.resize(c.past_key.size(), 0.0f);
+    if (int8_cache) {
+      c.key_scale.resize(static_cast<size_t>(kKvHeads * kHeadDim));
+      c.value_scale.resize(static_cast<size_t>(kKvHeads * kHeadDim));
+      for (size_t i = 0; i < c.key_scale.size(); ++i) {
+        c.key_scale[i] = scale_dist(rng);
+        c.value_scale[i] = scale_dist(rng);
+      }
+      for (int64_t kh = 0; kh < kKvHeads; ++kh) {
+        for (int64_t p = 0; p < kPastLen; ++p) {
+          for (int64_t d = 0; d < kHeadDim; ++d) {
+            const size_t off = static_cast<size_t>((kh * total_len + p) * kHeadDim + d);
+            c.past_key[off] = static_cast<float>(static_cast<int>(rng() % 121) - 60);
+            c.past_value[off] = static_cast<float>(static_cast<int>(rng() % 121) - 60);
+          }
+        }
+      }
+    } else {
+      for (int64_t kh = 0; kh < kKvHeads; ++kh) {
+        for (int64_t p = 0; p < kPastLen; ++p) {
+          for (int64_t d = 0; d < kHeadDim; ++d) {
+            const size_t off = static_cast<size_t>((kh * total_len + p) * kHeadDim + d);
+            c.past_key[off] = MLFloat16(dist(rng)).ToFloat();
+            c.past_value[off] = MLFloat16(dist(rng)).ToFloat();
+          }
+        }
+      }
+    }
+
+    c.selected_indices.assign(static_cast<size_t>(seq_len * max_sel), -1);
+    c.selected_counts.resize(static_cast<size_t>(seq_len));
+    for (int64_t s = 0; s < seq_len; ++s) {
+      const int32_t cnt = static_cast<int32_t>(std::min<int64_t>(max_sel, kPastLen + s + 1));
+      c.selected_counts[static_cast<size_t>(s)] = cnt;
+      for (int32_t j = 0; j < cnt; ++j) {
+        c.selected_indices[static_cast<size_t>(s * max_sel + j)] = static_cast<int32_t>(kPastLen + s) - cnt + 1 + j;
+      }
+    }
+
+    auto norm_and_rotary = [&](const float* src, const std::vector<float>& nw, int64_t pos) {
+      std::vector<float> out(kHeadDim);
+      float sq = 0.0f;
+      for (int64_t d = 0; d < kHeadDim; ++d) sq += src[d] * src[d];
+      const float inv = 1.0f / std::sqrt(sq / static_cast<float>(kHeadDim) + c.qk_norm_epsilon);
+      for (int64_t d = 0; d < kHeadDim; ++d) out[d] = src[d] * inv * nw[static_cast<size_t>(d)];
+      std::vector<float> rot = out;
+      const int64_t half = kRotaryDim / 2;
+      for (int64_t d = 0; d < half; ++d) {
+        const float co = c.cos_cache[static_cast<size_t>(pos * half + d)];
+        const float si = c.sin_cache[static_cast<size_t>(pos * half + d)];
+        rot[static_cast<size_t>(d)] = out[static_cast<size_t>(d)] * co - out[static_cast<size_t>(d + half)] * si;
+        rot[static_cast<size_t>(d + half)] = out[static_cast<size_t>(d + half)] * co + out[static_cast<size_t>(d)] * si;
+      }
+      return rot;
+    };
+
+    c.expected_present_key = c.past_key;
+    c.expected_present_value = c.past_value;
+    for (int64_t s = 0; s < seq_len; ++s) {
+      for (int64_t kh = 0; kh < kKvHeads; ++kh) {
+        const auto rk = norm_and_rotary(&c.key[static_cast<size_t>((s * kKvHeads + kh) * kHeadDim)],
+                                        c.k_norm_weight, c.position_ids[static_cast<size_t>(s)]);
+        for (int64_t d = 0; d < kHeadDim; ++d) {
+          const size_t dst = static_cast<size_t>((kh * total_len + kPastLen + s) * kHeadDim + d);
+          const float v = c.value[static_cast<size_t>((s * kKvHeads + kh) * kHeadDim + d)];
+          if (int8_cache) {
+            const size_t ch = static_cast<size_t>(kh * kHeadDim + d);
+            c.expected_present_key[dst] =
+                std::nearbyint(std::clamp(rk[static_cast<size_t>(d)] / c.key_scale[ch], -128.0f, 127.0f));
+            c.expected_present_value[dst] =
+                std::nearbyint(std::clamp(v / c.value_scale[ch], -128.0f, 127.0f));
+          } else {
+            c.expected_present_key[dst] = MLFloat16(rk[static_cast<size_t>(d)]).ToFloat();
+            c.expected_present_value[dst] = MLFloat16(v).ToFloat();
+          }
+        }
+      }
+    }
+
+    c.expected_output.assign(c.query.size(), 0.0f);
+    const int64_t group = kHeads / kKvHeads;
+    for (int64_t s = 0; s < seq_len; ++s) {
+      const int32_t cnt = c.selected_counts[static_cast<size_t>(s)];
+      for (int64_t h = 0; h < kHeads; ++h) {
+        const int64_t kh = h / group;
+        const auto rq = norm_and_rotary(&c.query[static_cast<size_t>((s * kHeads + h) * kHeadDim)],
+                                        c.q_norm_weight, c.position_ids[static_cast<size_t>(s)]);
+        std::vector<float> logits(static_cast<size_t>(cnt), -FLT_MAX);
+        float max_l = -FLT_MAX;
+        for (int32_t j = 0; j < cnt; ++j) {
+          const int32_t pos = c.selected_indices[static_cast<size_t>(s * max_sel + j)];
+          float dot = 0.0f;
+          for (int64_t d = 0; d < kHeadDim; ++d) {
+            const size_t koff = static_cast<size_t>((kh * total_len + pos) * kHeadDim + d);
+            const float kv = int8_cache ? c.expected_present_key[koff] * c.key_scale[static_cast<size_t>(kh * kHeadDim + d)]
+                                        : c.expected_present_key[koff];
+            dot += rq[static_cast<size_t>(d)] * kv;
+          }
+          logits[static_cast<size_t>(j)] = dot * c.scale;
+          max_l = std::max(max_l, logits[static_cast<size_t>(j)]);
+        }
+        float sum = 0.0f;
+        for (float& l : logits) {
+          l = std::exp(l - max_l);
+          sum += l;
+        }
+        for (int64_t d = 0; d < kHeadDim; ++d) {
+          float acc = 0.0f;
+          for (int32_t j = 0; j < cnt; ++j) {
+            const int32_t pos = c.selected_indices[static_cast<size_t>(s * max_sel + j)];
+            const size_t voff = static_cast<size_t>((kh * total_len + pos) * kHeadDim + d);
+            const float vv = int8_cache ? c.expected_present_value[voff] * c.value_scale[static_cast<size_t>(kh * kHeadDim + d)]
+                                        : c.expected_present_value[voff];
+            acc += (logits[static_cast<size_t>(j)] / sum) * vv;
+          }
+          const size_t ooff = static_cast<size_t>((s * kHeads + h) * kHeadDim + d);
+          const float g = 1.0f / (1.0f + std::exp(-c.output_gate[ooff]));
+          c.expected_output[ooff] = BFloat16(acc * g).ToFloat();
+        }
+      }
+    }
+
+    if (int8_cache) {
+      RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+    } else {
+      RunDynamicSparseAttentionCase<BFloat16, MLFloat16>(c, DefaultCudaExecutionProvider());
+    }
+  };
+
+  for (int64_t seq_len : {int64_t{8}, int64_t{16}}) {
+    SCOPED_TRACE("seq_len=" + std::to_string(seq_len) + " int8_cache=true");
+    run_case(seq_len, true);
+    SCOPED_TRACE("seq_len=" + std::to_string(seq_len) + " int8_cache=false");
+    run_case(seq_len, false);
   }
 }
 

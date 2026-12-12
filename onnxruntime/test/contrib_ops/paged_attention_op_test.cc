@@ -92,6 +92,8 @@ struct IoBindingCase {
   std::vector<std::vector<int32_t>> replay_cumulative_seqlens_q;
   std::vector<int32_t> block_table;
   std::vector<int32_t> attention_metadata;
+  // tree_parent_ids of each run; runs past the end reuse the last entry. Empty omits the input.
+  std::vector<std::vector<int32_t>> replay_tree_parent_ids;
   std::string skip_input_sanitizer;
   std::string expected_error;
   bool allow_malformed_sequence_metadata = false;
@@ -292,6 +294,25 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
   test.ConfigEp(std::move(execution_provider)).RunWithConfig();
 }
 
+// Mirrors tree_verify::ValidateTreeParentIdsHost for one sequence. An eager run rejects such a sequence; CUDA graph
+// replay instead writes NaN to its output rows and leaves its KV cache unchanged.
+bool IsMalformedTreeRow(const std::vector<int32_t>& tree_parent_ids, int start, int seq_len) {
+  if (seq_len <= 0) {
+    return false;
+  }
+  const bool linear = tree_parent_ids[start] == -2;
+  if (!linear && seq_len > 32) {
+    return true;
+  }
+  for (int t = 0; t < seq_len; ++t) {
+    const int32_t parent = tree_parent_ids[start + t];
+    if (linear ? parent != -2 : (parent < -1 || parent >= t)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                       const char* provider_type,
                       bool alias_cache_outputs,
@@ -452,6 +473,15 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                                       k_scale_arg,
                                       v_scale_arg,
                                       attention_metadata_arg};
+  const bool has_tree = !c.replay_tree_parent_ids.empty();
+  // The reference below has no tree-aware sliding window.
+  ASSERT_TRUE(!has_tree || c.local_window_size <= 0);
+  if (has_tree) {
+    // Inputs 17 - 22 are the relative-position attention inputs.
+    input_defs.insert(input_defs.end(), 6, &empty_optional_arg);
+    input_defs.push_back(&graph.GetOrCreateNodeArg(
+        "tree_parent_ids", add_tensor_type(ONNX_NAMESPACE::TensorProto_DataType_INT32, {token_count})));
+  }
 
   auto& output_arg = graph.GetOrCreateNodeArg(
       "output", add_tensor_type(query_elem_type, {token_count, hidden_size}));
@@ -794,6 +824,14 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   if (!c.attention_metadata.empty()) {
     ASSERT_STATUS_OK(io_binding->BindInput("attention_metadata", attention_metadata_value));
   }
+  std::vector<int32_t> tree_parent_ids_data;
+  OrtValue tree_parent_ids_value;
+  if (has_tree) {
+    tree_parent_ids_data = c.replay_tree_parent_ids.front();
+    ASSERT_EQ(tree_parent_ids_data.size(), static_cast<size_t>(token_count));
+    tree_parent_ids_value = make_gpu(tree_parent_ids_data, TensorShape({token_count}));
+    ASSERT_STATUS_OK(io_binding->BindInput("tree_parent_ids", tree_parent_ids_value));
+  }
   ASSERT_STATUS_OK(io_binding->BindOutput("output", output_value));
   if (!omit_cache_outputs) {
     ASSERT_STATUS_OK(io_binding->BindOutput("key_cache_out", alias_cache_outputs ? key_cache_value : key_cache_out_value));
@@ -821,6 +859,26 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                             cumulative_sequence_length_data.data(), cpu_alloc->Info());
       ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(
           cpu_cumulative, *cumulative_sequence_length_value.GetMutable<Tensor>()));
+    }
+    if (has_tree) {
+      // Rewrite the bound buffer in place so that a replayed CUDA graph reads this run's tree.
+      tree_parent_ids_data = c.replay_tree_parent_ids[std::min(run_index, c.replay_tree_parent_ids.size() - 1)];
+      ASSERT_EQ(tree_parent_ids_data.size(), static_cast<size_t>(token_count));
+      Tensor cpu_tree_parent_ids(DataTypeImpl::GetType<int32_t>(), TensorShape({token_count}),
+                                 tree_parent_ids_data.data(), cpu_alloc->Info());
+      ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(
+          cpu_tree_parent_ids, *tree_parent_ids_value.GetMutable<Tensor>()));
+    }
+    // Only a replayed CUDA graph runs a malformed tree; an eager run fails with expected_error above.
+    std::vector<char> malformed_tree_row(batch_size, 0);
+    bool any_malformed_tree_row = false;
+    if (has_tree) {
+      for (int b = 0; b < batch_size; ++b) {
+        malformed_tree_row[b] = IsMalformedTreeRow(
+            tree_parent_ids_data, cumulative_sequence_length_data[b],
+            cumulative_sequence_length_data[b + 1] - cumulative_sequence_length_data[b]);
+        any_malformed_tree_row = any_malformed_tree_row || malformed_tree_row[b] != 0;
+      }
     }
 
     const Status run_status = session.Run(run_options, *io_binding);
@@ -886,6 +944,9 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       c.captured_output->assign(output_span.begin(), output_span.end());
     }
     for (int b = 0; b < batch_size; ++b) {
+      if (malformed_tree_row[b]) {
+        continue;
+      }
       for (int token = cumulative_sequence_length_data[b];
            token < cumulative_sequence_length_data[b + 1]; ++token) {
         const int local_token = token - cumulative_sequence_length_data[b];
@@ -909,12 +970,63 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       }
     }
 
+    if (any_malformed_tree_row) {
+      // A malformed tree must not store its K/V, so the device cache still equals the reference cache.
+      ASSERT_FALSE(c.bf16_query);
+      ASSERT_FALSE(quantized_cache);
+      const TensorShape cache_shape({num_blocks, block_size, kv_num_heads, head_size});
+      Tensor cpu_key_cache(DataTypeImpl::GetType<MLFloat16>(), cache_shape, cpu_alloc);
+      Tensor cpu_value_cache(DataTypeImpl::GetType<MLFloat16>(), cache_shape, cpu_alloc);
+      ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(
+          key_cache_value.Get<Tensor>(), cpu_key_cache));
+      ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(
+          value_cache_value.Get<Tensor>(), cpu_value_cache));
+      const auto actual_key_cache = cpu_key_cache.DataAsSpan<MLFloat16>();
+      const auto actual_value_cache = cpu_value_cache.DataAsSpan<MLFloat16>();
+      ASSERT_EQ(actual_key_cache.size(), key_cache_data.size());
+      ASSERT_EQ(actual_value_cache.size(), value_cache_data.size());
+      size_t changed_elements = 0;
+      for (size_t i = 0; i < key_cache_data.size(); ++i) {
+        if (actual_key_cache[i].val != key_cache_data[i].val) ++changed_elements;
+        if (actual_value_cache[i].val != value_cache_data[i].val) ++changed_elements;
+      }
+      EXPECT_EQ(changed_elements, 0u) << "run=" << run_index;
+    }
+
     for (int b = 0; b < batch_size; ++b) {
       const int gqa_factor = num_heads / kv_num_heads;
+      const int seq_start = cumulative_sequence_length_data[b];
+      const int seq_len = cumulative_sequence_length_data[b + 1] - seq_start;
+      if (malformed_tree_row[b]) {
+        const int64_t first = static_cast<int64_t>(seq_start) * hidden_size;
+        const int64_t last = static_cast<int64_t>(seq_start + seq_len) * hidden_size;
+        for (int64_t i = first; i < last; ++i) {
+          const float actual_output = c.bf16_query ? cpu_output.Data<BFloat16>()[i].ToFloat()
+                                                   : cpu_output.Data<MLFloat16>()[i].ToFloat();
+          EXPECT_TRUE(std::isnan(actual_output)) << "run=" << run_index << ", batch=" << b << ", element=" << i;
+        }
+        continue;
+      }
+      const bool is_tree_row = has_tree && seq_len > 0 && tree_parent_ids_data[seq_start] != -2;
       for (int token = cumulative_sequence_length_data[b];
            token < cumulative_sequence_length_data[b + 1]; ++token) {
         const int local_token = token - cumulative_sequence_length_data[b];
         const int new_slot = past_seqlens_data[b] + local_token;
+        // A tree token sees its ancestors among the new tokens. As in the kernels, a parent outside
+        // [0, cur) ends the walk, which makes it a root, and the walk stops after 32 steps.
+        std::vector<char> tree_visible;
+        if (is_tree_row) {
+          tree_visible.assign(seq_len, 0);
+          int cur = local_token;
+          for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
+            tree_visible[cur] = 1;
+            const int parent = tree_parent_ids_data[seq_start + cur];
+            cur = (parent >= 0 && parent < cur) ? parent : -1;
+          }
+        }
+        const auto is_visible = [&](int slot) {
+          return tree_visible.empty() || slot < past_seqlens_data[b] || tree_visible[slot - past_seqlens_data[b]];
+        };
         const int last_visible_slot =
             c.is_causal ? new_slot
                         : past_seqlens_data[b] +
@@ -929,7 +1041,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
           for (int slot = first_visible_slot; slot <= last_visible_slot; ++slot) {
             const int block_id =
                 block_table_data[b * max_num_blocks_per_seq + slot / block_size];
-            if (block_id < 0) {
+            if (block_id < 0 || !is_visible(slot)) {
               scores[slot] = -std::numeric_limits<float>::infinity();
               continue;
             }
@@ -957,7 +1069,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
             for (int slot = first_visible_slot; slot <= last_visible_slot; ++slot) {
               const int block_id =
                   block_table_data[b * max_num_blocks_per_seq + slot / block_size];
-              if (block_id < 0) {
+              if (block_id < 0 || !is_visible(slot)) {
                 continue;
               }
               const int cache_index = CacheIndex(block_id, slot % block_size, kv_head, dim,
@@ -2218,6 +2330,43 @@ TEST(PagedAttention, CudaGraphWithoutAttentionMetadata) {
   IoBindingCase c;
   c.enable_cuda_graph = true;
   c.replay_past_seqlens = {{4}, {5}, {6}, {7}};
+  RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options),
+                   kCudaExecutionProvider, true, false, c);
+}
+
+// A decoder step captured once is replayed with a new draft tree on every step, so replays must follow the
+// tree_parent_ids of each run. Replays skip the host-side validation of eager runs, so the kernels validate each
+// sequence on device: a malformed tree yields NaN output rows and stores no K/V, and the next valid replay is exact.
+TEST(PagedAttention, CudaGraphReplayFollowsTreeParentIdsOfEachRun) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+
+  OrtCUDAProviderOptionsV2 provider_options{};
+  provider_options.enable_cuda_graph = true;
+
+  // Group size 4 selects the portable decode kernel.
+  IoBindingCase c;
+  c.token_count = 12;
+  c.num_heads = 16;
+  c.kv_num_heads = 4;
+  c.head_size = 128;
+  c.past_seqlen = 40;
+  c.cumulative_seqlens_q = {0, 12};
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.enable_cuda_graph = true;
+  // The malformed run appends at a different offset, so any K/V it stored would change the cache.
+  c.replay_past_seqlens = {{40}, {40}, {40}, {44}, {40}};
+  c.attention_metadata = {12, 56, 40};
+  c.replay_tree_parent_ids = {
+      {-1, 0, 0, 2, 3, 4, 1, 6, 7, 2, 9, 10},
+      {-1, 0, 1, 2, 0, 4, 5, 1, 7, 8, 4, 10},
+      {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+      // Self, forward, mid-sequence -2 and out-of-range parents, which an eager run rejects.
+      {-1, 1, 2, 3, 3, -2, 1, 40, 7, -7, 9, 10},
+      {-1, 0, 0, 2, 3, 4, 1, 6, 7, 2, 9, 10},
+  };
   RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options),
                    kCudaExecutionProvider, true, false, c);
 }

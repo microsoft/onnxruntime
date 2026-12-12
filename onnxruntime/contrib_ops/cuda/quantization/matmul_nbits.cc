@@ -1367,22 +1367,48 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                                          : KernelType::BF16Int2Groupwise;
       }
 
-      if constexpr (std::is_same_v<T, BFloat16>) {
-        if (short_gemm_ && tensor_core_gemv_ && m <= 16 && !bias_data && !ctx->GetUseDeterministicCompute()) {
+      if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
+        static const int int4_tc_short_gemm_env =
+            ParseEnvironmentVariableWithDefault<int>("ORT_INT4_TC_SHORT_GEMM", -1);
+        const bool want_explicit_short = short_gemm_ && m <= 16;
+        // When ORT_INT4_TC_SHORT_GEMM is unset (-1), use the Tensor Core short-M kernel on SM 12.x
+        // whenever wave_aware_gemv_ does not cover the shape: BFloat16 (8 < M <= 32, e.g. UBTree
+        // drafter) and MLFloat16 above wave_aware_gemv_'s M=16 ceiling (16 < M <= 32), or 8 < M <= 32
+        // when wave_aware_gemv_ is off. Explicit 0/1 overrides disable or enable 8 < M <= 32.
+        const int auto_min_m =
+            int4_tc_short_gemm_env > 0
+                ? 8
+                : (int4_tc_short_gemm_env == 0
+                       ? 33
+                       : ((std::is_same_v<T, MLFloat16> && wave_aware_gemv_) ? 16 : 8));
+        const bool want_auto_short = short_gemm_auto_ && m > auto_min_m && m <= 32;
+        if ((want_explicit_short || want_auto_short) && tensor_core_gemv_ && !bias_data &&
+            !ctx->GetUseDeterministicCompute()) {
           onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
               a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
               1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
-          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(params, stream)) {
+          const int max_short_m = want_explicit_short ? 16 : 32;
+          const bool launched = std::is_same_v<T, BFloat16>
+                                    ? onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(
+                                          params, stream, max_short_m)
+                                    : onnxruntime::llm::kernels::fpA_intB_gemv::LaunchFp16Int4ShortGemm(
+                                          params, stream, max_short_m);
+          if (launched) {
             last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
-                        << " block_size=" << block_size_ << " kernel=short GEMM" << std::endl;
+                        << " block_size=" << block_size_
+                        << (want_explicit_short ? " kernel=short GEMM" : " kernel=int4 tc short GEMM")
+                        << std::endl;
             }
             return CUDA_CALL(cudaGetLastError());
           }
         }
+      }
+
+      if constexpr (std::is_same_v<T, BFloat16>) {
         static const bool int8_short_gemm =
             ParseEnvironmentVariableWithDefault<int>("ORT_INT8_TC_SHORT_GEMM", 1) != 0;
         if (int8_short_gemm && tensor_core_gemv_ && nbits_ == 8 && m > 8 && m <= 32 &&
@@ -1407,6 +1433,63 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // Rows of A are independent, so a large M runs as row chunks. The workspace and any lazily
       // profiled M bucket are then bounded by the chunk instead of the full M.
       const int chunk_m = static_cast<int>(FpAIntBRowsPerLaunch(m));
+
+      // SM120+ W8A8 INT8 Tensor Core fast path for large-M (prefill) 8-bit MatMulNBits:
+      // Consumer Blackwell delivers 4x higher INT8 TOPS (CUBLAS_COMPUTE_32I) than BF16 FP32-acc TFLOPS.
+      // Unpack SM80 groupwise INT8 weights once into per-row INT8 + scales, quantize activation rows to INT8,
+      // run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I), and apply the row/col scale epilogue.
+      {
+        static const int w8a8_min_m_env =
+            ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_W8A8_MIN_M", -1);
+        const int w8a8_min_m = w8a8_min_m_env >= 0 ? w8a8_min_m_env : (sm_ == 120 ? 512 : 0);
+        if (w8a8_min_m > 0 && m >= w8a8_min_m && nbits_ == 8 && !has_zero_points_ && bias_data == nullptr &&
+            !stream_is_capturing && !ctx->GetUseDeterministicCompute() && FpAIntBPackingSmForKernel() == 80 &&
+            n % 16 == 0 && k % 64 == 0 && static_cast<int64_t>(n) * k <= 128LL * 1024 * 1024) {
+          auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
+          const size_t kMaxCBytes = 128u * 1024u * 1024u;
+          const int max_c_rows = std::max(256, static_cast<int>(kMaxCBytes / (static_cast<size_t>(n) * sizeof(int32_t))));
+          const int w8a8_chunk_m = std::min(m, max_c_rows);
+          const size_t w_i8_bytes = align256(static_cast<size_t>(n) * k);
+          const size_t w_sc_bytes = align256(static_cast<size_t>(n) * sizeof(float));
+          const size_t a_i8_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * k);
+          const size_t a_sc_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * sizeof(float));
+          const size_t c_i32_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * n * sizeof(int32_t));
+          const size_t total_scratch = w_i8_bytes + w_sc_bytes + a_i8_bytes + a_sc_bytes + c_i32_bytes;
+          auto scratch = this->template GetScratchBuffer<uint8_t>(total_scratch, this->GetComputeStream(ctx));
+          uint8_t* base = scratch.get();
+          int8_t* w_i8 = reinterpret_cast<int8_t*>(base);
+          float* w_scales = reinterpret_cast<float*>(base + w_i8_bytes);
+          int8_t* a_i8 = reinterpret_cast<int8_t*>(base + w_i8_bytes + w_sc_bytes);
+          float* a_scales = reinterpret_cast<float*>(base + w_i8_bytes + w_sc_bytes + a_i8_bytes);
+          int32_t* c_i32 = reinterpret_cast<int32_t*>(base + w_i8_bytes + w_sc_bytes + a_i8_bytes + a_sc_bytes);
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved_to_row_int8(
+                  cuda_kernel_type, fpA_intB_weight, fpA_intB_scale_buffer_.get(), w_i8, w_scales, n, k,
+                  static_cast<int>(block_size_), stream)) {
+            last_compute_workspace_bytes_.store(total_scratch, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc" << std::endl;
+            }
+            const int32_t i1 = 1;
+            const int32_t i0 = 0;
+            cublasHandle_t handle = GetCublasHandle(ctx);
+            for (int row0 = 0; row0 < m; row0 += w8a8_chunk_m) {
+              const int cur_m = std::min(w8a8_chunk_m, m - row0);
+              const CudaT* a_chunk = reinterpret_cast<const CudaT*>(a_data) + static_cast<int64_t>(row0) * k;
+              CudaT* out_chunk = out_data + static_cast<int64_t>(row0) * n;
+              ORT_ENFORCE(onnxruntime::llm::kernels::fpA_intB_gemv::quantize_rows_to_int8(
+                  cuda_kernel_type, a_chunk, a_i8, a_scales, cur_m, k, stream));
+              CUBLAS_RETURN_IF_ERROR(cublasGemmEx(
+                  handle, CUBLAS_OP_T, CUBLAS_OP_N, n, cur_m, k, &i1,
+                  w_i8, CUDA_R_8I, k, a_i8, CUDA_R_8I, k, &i0,
+                  c_i32, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+              ORT_ENFORCE(onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int32_gemm_output(
+                  cuda_kernel_type, c_i32, a_scales, w_scales, out_chunk, cur_m, n, stream));
+            }
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+      }
 
       // Large M: dequantize the weights once into a scratch matrix and run a single cuBLAS GEMM. The row-chunked
       // CUTLASS path below converts every weight element again for each chunk. Skipped under deterministic compute

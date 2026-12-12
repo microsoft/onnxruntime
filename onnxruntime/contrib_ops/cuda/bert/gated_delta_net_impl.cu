@@ -48,6 +48,7 @@
 
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
+#include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "core/providers/cuda/cu_inc/common.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
@@ -125,18 +126,93 @@ __device__ __forceinline__ bool IsRecurrentTailRow(const VariantPack<T>& pack,
          (p.short_row_tail_pass && seq_len < kChunkedMinTokens);
 }
 
+// In deferred mode a row whose capture covers every token keeps final_state at the state before its tokens.
+template <typename T>
+__device__ __forceinline__ bool IsDeferredRow(const VariantPack<T>& pack, const KernelParams& p, int b,
+                                              int seq_len) {
+  if (!pack.defer_state_update || seq_len <= 0 || pack.capture_count == nullptr || p.state_update_capacity <= 0) {
+    return false;
+  }
+  const int capped = max(0, min(pack.capture_count[b], p.state_update_capacity));
+  return capped == seq_len;
+}
+
+template <typename T>
+__device__ __forceinline__ int PendingCount(const VariantPack<T>& pack, const KernelParams& p, int b) {
+  if (pack.pending_count == nullptr || pack.pending_state_update == nullptr) return 0;
+  return max(0, min(pack.pending_count[b], p.state_update_capacity));
+}
+
+// Offsets of transition `t` inside one row of the compact state_update layout (shared by the captured output
+// and the pending input).
+struct CapsuleOffsets {
+  int64_t row_width;
+  int64_t decay;  // decay of (t, hv), first of d_k entries when the decay is per key dim
+  int64_t key;    // key of (t, hk), d_k entries
+  int64_t delta;  // delta of (t, hv), d_v entries
+};
+
+__device__ __forceinline__ CapsuleOffsets CapsuleOffsetsFor(const KernelParams& p, int t, int hv, int hk,
+                                                            int d_k, int d_v) {
+  const int64_t decay_width =
+      p.decay_per_key_dim_flag ? static_cast<int64_t>(p.num_heads_v) * d_k : p.num_heads_v;
+  CapsuleOffsets o;
+  o.row_width = static_cast<int64_t>(p.state_update_capacity) *
+                (decay_width + p.num_heads_k * d_k + p.num_heads_v * d_v);
+  o.decay = p.decay_per_key_dim_flag ? (static_cast<int64_t>(t) * p.num_heads_v + hv) * d_k
+                                     : static_cast<int64_t>(t) * p.num_heads_v + hv;
+  o.key = static_cast<int64_t>(p.state_update_capacity) * decay_width +
+          (static_cast<int64_t>(t) * p.num_heads_k + hk) * d_k;
+  o.delta = static_cast<int64_t>(p.state_update_capacity) * (decay_width + p.num_heads_k * d_k) +
+            (static_cast<int64_t>(t) * p.num_heads_v + hv) * d_v;
+  return o;
+}
+
+// Folds the pending transitions of row b into one state element (value column `col`, key index `k`) with the
+// arithmetic of GenAI's replay: s = s * decay; s = fma(key, delta, s).
+template <typename T>
+__device__ __forceinline__ float ApplyPendingElement(const VariantPack<T>& pack, const KernelParams& p, int b,
+                                                     int pending, int hv, int hk, int col, int k, int d_k,
+                                                     int d_v, float s) {
+  const float* row = pack.pending_state_update +
+                     static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, d_k, d_v).row_width;
+  for (int t = 0; t < pending; ++t) {
+    const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, d_k, d_v);
+    const float decay = row[o.decay + (p.decay_per_key_dim_flag ? k : 0)];
+    s *= decay;
+    s = fmaf(row[o.key + k], row[o.delta + col], s);
+  }
+  return s;
+}
+
+// Deferred mode for the engines that do not fold pending transitions themselves: writes
+// final_state = initial_state + pending transitions, after which the engine runs from final_state.
+template <typename T>
+__global__ void GatedDeltaNetApplyPendingKernel(VariantPack<T> pack, KernelParams p, int d_k, int d_v) {
+  const int b = blockIdx.x, hv = blockIdx.y;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+  const int pending = PendingCount(pack, p, b);
+  const int64_t base = (static_cast<int64_t>(b) * p.num_heads_v + hv) * static_cast<int64_t>(d_v) * d_k;
+  for (int idx = blockIdx.z * blockDim.x + threadIdx.x; idx < d_v * d_k; idx += gridDim.z * blockDim.x) {
+    const int col = idx / d_k, k = idx - col * d_k;
+    float s = pack.initial_state != nullptr ? pack.initial_state[base + idx] : 0.0f;
+    s = ApplyPendingElement(pack, p, b, pending, hv, hk, col, k, d_k, d_v, s);
+    pack.final_state[base + idx] = s;
+  }
+}
+
 // Padded leading dimensions. A row stride of DK halves (256 B) makes every mma fragment
 // load hit the same shared-memory bank across the 8 rows a warp reads, costing an 8-way
 // conflict per load; +8 halves (+4 floats) staggers them.
-template <int DK, int BT>
+template <int DK, int BT, int DVB = kDVB>
 struct Ld {
   static constexpr int kKh = DK + 8;
-  static constexpr int kVh = kDVB + 8;
+  static constexpr int kVh = DVB + 8;
   static constexpr int kMh = BT + 8;
-  static constexpr int kVf = (kDVB > BT ? kDVB : BT) + 4;
+  static constexpr int kVf = (DVB > BT ? DVB : BT) + 4;
 };
 
-template <typename T, int DK, int BT>
+template <typename T, int DK, int BT, int DVB = kDVB>
 struct ChunkedSmem {
   T* k_h;       // [BT][LdKh]  k, scaled in place to Kd late in the chunk
   T* q_h;       // [BT][LdKh]  q, scaled in place to Qg late in the chunk
@@ -153,10 +229,10 @@ struct ChunkedSmem {
   float* beta;  // [BT]
 };
 
-template <typename T, int DK, int BT>
-__device__ __forceinline__ ChunkedSmem<T, DK, BT> CarveChunked(char* raw) {
-  using L = Ld<DK, BT>;
-  ChunkedSmem<T, DK, BT> s;
+template <typename T, int DK, int BT, int DVB = kDVB>
+__device__ __forceinline__ ChunkedSmem<T, DK, BT, DVB> CarveChunked(char* raw) {
+  using L = Ld<DK, BT, DVB>;
+  ChunkedSmem<T, DK, BT, DVB> s;
   float* f = reinterpret_cast<float*>(raw);
   s.s_f = f;
   f += DK * L::kVf;
@@ -190,19 +266,19 @@ __device__ __forceinline__ ChunkedSmem<T, DK, BT> CarveChunked(char* raw) {
   return s;
 }
 
-// Writes the scaled [BT x kDVB] fp32 scratch tile to the output tensor. The 16-byte stores need a
+// Writes the scaled [BT x DVB] fp32 scratch tile to the output tensor. The 16-byte stores need a
 // 16-byte aligned output base pointer (the tensor may start mid-allocation), else go element-wise.
-template <typename T, int DK, int DV, int BT>
+template <typename T, int DK, int DV, int BT, int DVB = kDVB>
 __device__ __forceinline__ void StoreChunkOutput(
     const VariantPack<T>& pack, const KernelParams& p, const float* t_f, int64_t tok_base,
     int chunk0, int len, int hv, int v0, int64_t v_stride, int tid) {
-  using L = Ld<DK, BT>;
-  constexpr bool kVecOut = sizeof(T) == 2 && (DV % 8) == 0 && (kDVB % 8) == 0;
+  using L = Ld<DK, BT, DVB>;
+  constexpr bool kVecOut = sizeof(T) == 2 && (DV % 8) == 0 && (DVB % 8) == 0;
   const bool vec_out = kVecOut && IsAligned16(pack.output);
   if constexpr (kVecOut) {
     if (vec_out) {
-      for (int vec = tid; vec < BT * (kDVB / 8); vec += kChunkedThreads) {
-        const int t = vec / (kDVB / 8), c = (vec % (kDVB / 8)) * 8;
+      for (int vec = tid; vec < BT * (DVB / 8); vec += kChunkedThreads) {
+        const int t = vec / (DVB / 8), c = (vec % (DVB / 8)) * 8;
         if (t < len) {
           const int64_t tok = tok_base + chunk0 + t;
           const float* tf_row = t_f + t * L::kVf + c;
@@ -217,8 +293,8 @@ __device__ __forceinline__ void StoreChunkOutput(
     }
   }
   if (!vec_out) {
-    for (int idx = tid; idx < BT * kDVB; idx += kChunkedThreads) {
-      const int t = idx / kDVB, c = idx % kDVB;
+    for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
+      const int t = idx / DVB, c = idx % DVB;
       if (t < len) {
         const int64_t tok = tok_base + chunk0 + t;
         pack.output[tok * v_stride + hv * DV + v0 + c] = FloatToElem<T>(p.scale * t_f[t * L::kVf + c]);
@@ -227,29 +303,29 @@ __device__ __forceinline__ void StoreChunkOutput(
   }
 }
 
-template <typename T, typename MT, bool kExactFp32StateAndU, int DK, int DV, int BT>
+template <typename T, typename MT, bool kExactFp32StateAndU, int DK, int DV, int BT, int DVB = kDVB>
 __device__ __forceinline__ void RunChunkedStep(
     char* smem_raw, const VariantPack<T>& pack, const KernelParams& p, int64_t tok_base,
     int chunk0, int len, int hv, int v0, int64_t v_stride, bool needs_retrieval, int tid,
     int warp_id, int lane) {
-  using L = Ld<DK, BT>;
-  const ChunkedSmem<MT, DK, BT> s = CarveChunked<MT, DK, BT>(smem_raw);
+  using L = Ld<DK, BT, DVB>;
+  const ChunkedSmem<MT, DK, BT, DVB> s = CarveChunked<MT, DK, BT, DVB>(smem_raw);
   T* k_in = reinterpret_cast<T*>(s.k_h);
   T* q_in = reinterpret_cast<T*>(s.q_h);
   T* v_in = reinterpret_cast<T*>(s.v_h);
 
   if constexpr (!kExactFp32StateAndU) {
-    for (int pair_idx = tid; pair_idx < (DK * kDVB) / 2; pair_idx += kChunkedThreads) {
-      const int r = pair_idx / (kDVB / 2);
-      const int c = (pair_idx % (kDVB / 2)) * 2;
+    for (int pair_idx = tid; pair_idx < (DK * DVB) / 2; pair_idx += kChunkedThreads) {
+      const int r = pair_idx / (DVB / 2);
+      const int c = (pair_idx % (DVB / 2)) * 2;
       const float2 sf2 = *reinterpret_cast<const float2*>(s.s_f + r * L::kVf + c);
       *reinterpret_cast<uint32_t*>(s.s_h + r * L::kVh + c) =
           PackHalf2(FloatToElem<MT>(sf2.x), FloatToElem<MT>(sf2.y));
     }
   }
   if constexpr (!std::is_same_v<T, MT>) {
-    for (int idx = tid; idx < BT * kDVB; idx += kChunkedThreads) {
-      const int t = idx / kDVB, d = idx % kDVB;
+    for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
+      const int t = idx / DVB, d = idx % DVB;
       s.v_h[t * L::kVh + d] = FloatToElem<MT>(ElemToFloat(v_in[t * L::kVh + d]));
     }
     if (!p.qk_l2_norm) {
@@ -333,7 +409,7 @@ __device__ __forceinline__ void RunChunkedStep(
       __syncthreads();
 
       float* r_f = reinterpret_cast<float*>(s.v_h);
-      SmemGemmFp32StateDualS0Bf16<BT, kDVB, DK>(
+      SmemGemmFp32StateDualS0Bf16<BT, DVB, DK>(
           r_f, L::kVf, s.t_f, L::kVf, s.k_h, L::kKh, s.q_h, L::kKh,
           s.s_f, L::kVf, s.s_h, L::kVh, s.v_h, L::kVh, s.gc, s.beta,
           needs_retrieval, warp_id, lane, tid);
@@ -348,8 +424,8 @@ __device__ __forceinline__ void RunChunkedStep(
         *reinterpret_cast<uint32_t*>(s.k_h + t * L::kKh + d) =
             PackHalf2(ScaleElem(kh_e[0], sk), ScaleElem(kh_e[1], sk));
       }
-      for (int pair_idx = tid; pair_idx < (DK * kDVB) / 2; pair_idx += kChunkedThreads) {
-        const int r = pair_idx / (kDVB / 2), c = (pair_idx % (kDVB / 2)) * 2;
+      for (int pair_idx = tid; pair_idx < (DK * DVB) / 2; pair_idx += kChunkedThreads) {
+        const int r = pair_idx / (DVB / 2), c = (pair_idx % (DVB / 2)) * 2;
         const float2 sf2 = *reinterpret_cast<const float2*>(s.s_f + r * L::kVf + c);
         *reinterpret_cast<float2*>(s.s_f + r * L::kVf + c) =
             make_float2(sf2.x * decay_all, sf2.y * decay_all);
@@ -357,30 +433,30 @@ __device__ __forceinline__ void RunChunkedStep(
       __syncthreads();
 
       float* u_f = reinterpret_cast<float*>(s.s_h);
-      SmemGemmFp32State<BT, kDVB, BT, false>(u_f, L::kVf, s.ti_h, L::kMh, r_f, L::kVf, s.u_h,
-                                             L::kVh, warp_id, lane, tid);
+      SmemGemmFp32State<BT, DVB, BT, false>(u_f, L::kVf, s.ti_h, L::kMh, r_f, L::kVf, s.u_h,
+                                            L::kVh, warp_id, lane, tid);
       __syncthreads();
 
-      SmemGemmFp32StateDualUBf16<BT, DK, kDVB>(
+      SmemGemmFp32StateDualUBf16<BT, DK, DVB>(
           s.t_f, L::kVf, s.s_f, L::kVf, s.m_h, L::kMh, s.k_h, L::kKh,
           u_f, L::kVf, s.u_h, L::kVh, warp_id, lane, tid);
       __syncthreads();
-      StoreChunkOutput<T, DK, DV, BT>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
+      StoreChunkOutput<T, DK, DV, BT, DVB>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
       __syncthreads();
     } else {
-      SmemGemmFp32State<BT, kDVB, DK, false>(s.t_f, L::kVf, s.k_h, L::kKh, s.s_f, L::kVf, s.s_h,
-                                             L::kVh, warp_id, lane, tid);
+      SmemGemmFp32State<BT, DVB, DK, false>(s.t_f, L::kVf, s.k_h, L::kKh, s.s_f, L::kVf, s.s_h,
+                                            L::kVh, warp_id, lane, tid);
       __syncthreads();
-      for (int idx = tid; idx < BT * kDVB; idx += kChunkedThreads) {
-        const int t = idx / kDVB, c = idx % kDVB;
+      for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
+        const int t = idx / DVB, c = idx % DVB;
         const float vv = ElemToFloat(s.v_h[t * L::kVh + c]);
         const float r = needs_retrieval ? vv - __expf(s.gc[t]) * s.t_f[t * L::kVf + c] : vv;
         s.t_f[t * L::kVf + c] = s.beta[t] * r;
       }
       __syncthreads();
       float* u_f = reinterpret_cast<float*>(s.v_h);
-      SmemGemmFp32State<BT, kDVB, BT, false>(u_f, L::kVf, s.ti_h, L::kMh, s.t_f, L::kVf, s.u_h,
-                                             L::kVh, warp_id, lane, tid);
+      SmemGemmFp32State<BT, DVB, BT, false>(u_f, L::kVf, s.ti_h, L::kMh, s.t_f, L::kVf, s.u_h,
+                                            L::kVh, warp_id, lane, tid);
       __syncthreads();
 
       SmemGemm<BT, BT, DK, false, true, false>(s.t_f, L::kVf, s.q_h, L::kKh, s.k_h, L::kKh, warp_id,
@@ -398,30 +474,30 @@ __device__ __forceinline__ void RunChunkedStep(
       }
       __syncthreads();
 
-      SmemGemmFp32State<BT, kDVB, BT, false>(s.t_f, L::kVf, s.m_h, L::kMh, u_f, L::kVf, s.u_h,
-                                             L::kVh, warp_id, lane, tid);
-      __syncthreads();
-      SmemGemmFp32State<BT, kDVB, DK, true>(s.t_f, L::kVf, s.q_h, L::kKh, s.s_f, L::kVf, s.s_h,
+      SmemGemmFp32State<BT, DVB, BT, false>(s.t_f, L::kVf, s.m_h, L::kMh, u_f, L::kVf, s.u_h,
                                             L::kVh, warp_id, lane, tid);
       __syncthreads();
-      StoreChunkOutput<T, DK, DV, BT>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
+      SmemGemmFp32State<BT, DVB, DK, true>(s.t_f, L::kVf, s.q_h, L::kKh, s.s_f, L::kVf, s.s_h,
+                                           L::kVh, warp_id, lane, tid);
+      __syncthreads();
+      StoreChunkOutput<T, DK, DV, BT, DVB>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
 
       const float decay_all = __expf(g_total);
-      for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
-        s.s_f[(idx / kDVB) * L::kVf + idx % kDVB] *= decay_all;
+      for (int idx = tid; idx < DK * DVB; idx += kChunkedThreads) {
+        s.s_f[(idx / DVB) * L::kVf + idx % DVB] *= decay_all;
       }
       __syncthreads();
-      SmemGemmFp32State<DK, kDVB, BT, true, kChunkedWarps, MT, /*TA=*/true>(
+      SmemGemmFp32State<DK, DVB, BT, true, kChunkedWarps, MT, /*TA=*/true>(
           s.s_f, L::kVf, s.k_h, L::kKh, u_f, L::kVf, s.u_h, L::kVh, warp_id, lane, tid);
       __syncthreads();
     }
   } else {
-    SmemGemm<BT, kDVB, DK, false, false, false>(s.t_f, L::kVf, s.k_h, L::kKh, s.s_h, L::kVh,
-                                                warp_id, lane);
+    SmemGemm<BT, DVB, DK, false, false, false>(s.t_f, L::kVf, s.k_h, L::kKh, s.s_h, L::kVh,
+                                               warp_id, lane);
     __syncthreads();
-    for (int pair_idx = tid; pair_idx < (BT * kDVB) / 2; pair_idx += kChunkedThreads) {
-      const int t = pair_idx / (kDVB / 2);
-      const int c = (pair_idx % (kDVB / 2)) * 2;
+    for (int pair_idx = tid; pair_idx < (BT * DVB) / 2; pair_idx += kChunkedThreads) {
+      const int t = pair_idx / (DVB / 2);
+      const int c = (pair_idx % (DVB / 2)) * 2;
       const uint32_t vv2 = *reinterpret_cast<const uint32_t*>(s.v_h + t * L::kVh + c);
       const MT* vv_elems = reinterpret_cast<const MT*>(&vv2);
       const float vv0 = ElemToFloat(vv_elems[0]);
@@ -435,7 +511,7 @@ __device__ __forceinline__ void RunChunkedStep(
           PackHalf2(FloatToElem<MT>(beta_t * r0), FloatToElem<MT>(beta_t * r1));
     }
     __syncthreads();
-    SmemGemm<BT, kDVB, BT, false, false, false, MT, kChunkedWarps, MT, /*SyncBeforeStore=*/true>(
+    SmemGemm<BT, DVB, BT, false, false, false, MT, kChunkedWarps, MT, /*SyncBeforeStore=*/true>(
         s.u_h, L::kVh, s.ti_h, L::kMh, s.u_h, L::kVh, warp_id, lane);
     __syncthreads();
 
@@ -464,26 +540,26 @@ __device__ __forceinline__ void RunChunkedStep(
     }
     __syncthreads();
 
-    SmemGemm<BT, kDVB, BT, false, false, false>(s.t_f, L::kVf, s.m_h, L::kMh, s.u_h, L::kVh,
-                                                warp_id, lane);
-    __syncthreads();
-    SmemGemm<BT, kDVB, DK, false, false, true>(s.t_f, L::kVf, s.q_h, L::kKh, s.s_h, L::kVh,
+    SmemGemm<BT, DVB, BT, false, false, false>(s.t_f, L::kVf, s.m_h, L::kMh, s.u_h, L::kVh,
                                                warp_id, lane);
     __syncthreads();
-    StoreChunkOutput<T, DK, DV, BT>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
+    SmemGemm<BT, DVB, DK, false, false, true>(s.t_f, L::kVf, s.q_h, L::kKh, s.s_h, L::kVh,
+                                              warp_id, lane);
+    __syncthreads();
+    StoreChunkOutput<T, DK, DV, BT, DVB>(pack, p, s.t_f, tok_base, chunk0, len, hv, v0, v_stride, tid);
 
-    SmemGemm<DK, kDVB, BT, true, false, true>(s.s_f, L::kVf, s.k_h, L::kKh, s.u_h, L::kVh,
-                                              warp_id, lane, __expf(g_total));
+    SmemGemm<DK, DVB, BT, true, false, true>(s.s_f, L::kVf, s.k_h, L::kKh, s.u_h, L::kVh,
+                                             warp_id, lane, __expf(g_total));
     __syncthreads();
   }
 }
 
-template <typename T, int DK, int DV, int BT>
+template <typename T, int DK, int DV, int BT, int DVB = kDVB>
 __device__ __noinline__ void RunChunkedStepExactBf16Fallback(
     char* smem_raw, const VariantPack<T>& pack, const KernelParams& p, int64_t tok_base,
     int chunk0, int len, int hv, int v0, int64_t v_stride, bool needs_retrieval, int tid,
     int warp_id, int lane) {
-  RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT>(
+  RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT, DVB>(
       smem_raw, pack, p, tok_base, chunk0, len, hv, v0, v_stride, needs_retrieval, tid, warp_id,
       lane);
 }
@@ -492,15 +568,15 @@ __device__ __noinline__ void RunChunkedStepExactBf16Fallback(
 // Chunked engine
 // ---------------------------------------------------------------------------
 template <typename T, int DK, int DV, int BT, bool InputTypeGates,
-          Bf16Precision kBf16Prec = Bf16Precision::kFp32>
+          Bf16Precision kBf16Prec = Bf16Precision::kFp32, int DVB = kDVB>
 __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
     VariantPack<T> pack, KernelParams p) {
-  using L = Ld<DK, BT>;
+  using L = Ld<DK, BT, DVB>;
   // ldmatrix and the uint4/float2 shared-memory accesses need a 16-byte aligned base.
   extern __shared__ __align__(16) char smem_raw[];
-  const ChunkedSmem<T, DK, BT> s = CarveChunked<T, DK, BT>(smem_raw);
+  const ChunkedSmem<T, DK, BT, DVB> s = CarveChunked<T, DK, BT, DVB>(smem_raw);
 
-  const int b = blockIdx.x, hv = blockIdx.y, v0 = blockIdx.z * kDVB;
+  const int b = blockIdx.x, hv = blockIdx.y, v0 = blockIdx.z * DVB;
   const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
   const int hq = hv * p.num_heads_q / p.num_heads_v;
   const int hk = hv * p.num_heads_k / p.num_heads_v;
@@ -530,13 +606,13 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
   // The uint4 global loads need 16-byte aligned base pointers and row strides; a valid tensor may start at any
   // 2-byte offset inside an allocation, so fall back to the scalar loads when it does not.
   constexpr bool kVecIo =
-      !kCheckFp16 && sizeof(T) == 2 && (DK % 8) == 0 && (DV % 8) == 0 && (kDVB % 8) == 0;
+      !kCheckFp16 && sizeof(T) == 2 && (DK % 8) == 0 && (DV % 8) == 0 && (DVB % 8) == 0;
   const bool vec_in =
       kVecIo && IsAligned16(pack.key) && IsAligned16(pack.query) && IsAligned16(pack.value) &&
       ((q_stride * sizeof(T)) & 15) == 0;
 
-  for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
-    const int r = idx / kDVB, c = idx % kDVB;
+  for (int idx = tid; idx < DK * DVB; idx += kChunkedThreads) {
+    const int r = idx / DVB, c = idx % DVB;
     s.s_f[r * L::kVf + c] =
         pack.initial_state != nullptr
             ? pack.initial_state[st_off + static_cast<int64_t>(v0 + c) * DK + r]
@@ -551,8 +627,8 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
     bool thread_out_of_fp16 = kCheckFp16 && (fabsf(p.scale) > 16.0f);
     if constexpr (kCheckFp16) {
       int thread_s_max = 0, s_flags = 0;
-      for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
-        const int r = idx / kDVB, c = idx % kDVB;
+      for (int idx = tid; idx < DK * DVB; idx += kChunkedThreads) {
+        const int r = idx / DVB, c = idx % DVB;
         const int abits = __float_as_int(fabsf(s.s_f[r * L::kVf + c]));
         thread_s_max = max(thread_s_max, abits);
         s_flags |= (abits == 0) ? 1 : ((abits < 0x33800000) ? 2 : 0);
@@ -582,8 +658,8 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
           *reinterpret_cast<uint4*>(s.k_h + t * L::kKh + d) = kv4;
           *reinterpret_cast<uint4*>(s.q_h + t * L::kKh + d) = qv4;
         }
-        for (int vec = tid; vec < BT * (kDVB / 8); vec += kChunkedThreads) {
-          const int t = vec / (kDVB / 8), d = (vec % (kDVB / 8)) * 8;
+        for (int vec = tid; vec < BT * (DVB / 8); vec += kChunkedThreads) {
+          const int t = vec / (DVB / 8), d = (vec % (DVB / 8)) * 8;
           const int64_t tok = tok_base + chunk0 + t;
           const uint4 vv4 = (t < len)
                                 ? *reinterpret_cast<const uint4*>(pack.value + tok * v_stride + hv * DV + v0 + d)
@@ -614,8 +690,8 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
           thread_out_of_fp16 = true;
         }
       }
-      for (int idx = tid; idx < BT * kDVB; idx += kChunkedThreads) {
-        const int t = idx / kDVB, d = idx % kDVB;
+      for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
+        const int t = idx / DVB, d = idx % DVB;
         const int64_t tok = tok_base + chunk0 + t;
         const T vv = (t < len) ? pack.value[tok * v_stride + hv * DV + v0 + d] : FloatToElem<T>(0.f);
         s.v_h[t * L::kVh + d] = vv;
@@ -653,37 +729,37 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
       if constexpr (kBf16Prec == Bf16Precision::kBf16) {
         __syncthreads();
-        RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
+        RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT, DVB>(
             smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
             warp_id, lane);
       } else if constexpr (kBf16Prec == Bf16Precision::kFp16) {
         const bool out_of_fp16 = __syncthreads_or(thread_out_of_fp16) != 0;
         if (!out_of_fp16) {
-          RunChunkedStep<T, __half, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
+          RunChunkedStep<T, __half, /*kExactFp32StateAndU=*/false, DK, DV, BT, DVB>(
               smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
               warp_id, lane);
         } else {
-          RunChunkedStepExactBf16Fallback<T, DK, DV, BT>(
+          RunChunkedStepExactBf16Fallback<T, DK, DV, BT, DVB>(
               smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
               warp_id, lane);
         }
       } else {
         __syncthreads();
-        RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT>(
+        RunChunkedStep<T, T, /*kExactFp32StateAndU=*/true, DK, DV, BT, DVB>(
             smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
             warp_id, lane);
       }
     } else {
       __syncthreads();
-      RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT>(
+      RunChunkedStep<T, T, /*kExactFp32StateAndU=*/false, DK, DV, BT, DVB>(
           smem_raw, pack, p, tok_base, chunk0, len, hv, v0, out_stride, needs_retrieval, tid,
           warp_id, lane);
     }
   }
 
   if (pack.final_state != nullptr) {
-    for (int idx = tid; idx < DK * kDVB; idx += kChunkedThreads) {
-      const int r = idx / kDVB, c = idx % kDVB;
+    for (int idx = tid; idx < DK * DVB; idx += kChunkedThreads) {
+      const int r = idx / DVB, c = idx % DVB;
       pack.final_state[st_off + static_cast<int64_t>(v0 + c) * DK + r] = s.s_f[r * L::kVf + c];
     }
   }
@@ -765,11 +841,70 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
   // contiguous run: each of the kRegs accesses is then its own fully coalesced warp
   // transaction, and the extra requests in flight beat the single wide float4 a contiguous
   // run would allow (measured 5.86 us against 6.37 us at the Qwen3.8 decode shape).
+  // Pending transitions are loaded before the state so all of these independent loads are in flight together;
+  // folding them one dependent load at a time would serialize several memory round trips per warp.
+  constexpr int kFoldRegs = 4;
+  const int pending = PendingCount(pack, p, b);
+  const float* pending_row =
+      pending > 0 ? pack.pending_state_update +
+                        static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, DK, d_v).row_width
+                  : nullptr;
+  const bool fast_fold = pending > 0 && pending <= kFoldRegs && !decay_per_key_dim;
+  float fold_key[kFoldRegs][kRegs];
+  float fold_decay[kFoldRegs];
+  float fold_delta[kFoldRegs];
+  if (fast_fold) {
+#pragma unroll
+    for (int t = 0; t < kFoldRegs; ++t) {
+      if (t < pending) {
+        const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, d_v);
+        fold_decay[t] = pending_row[o.decay];
+        fold_delta[t] = pending_row[o.delta + col];
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          fold_key[t][i] = pending_row[o.key + lane + i * 32];
+        }
+      }
+    }
+  }
+
   float s[kRegs];
 #pragma unroll
   for (int i = 0; i < kRegs; ++i) {
     const int k = lane + i * 32;
     s[i] = pack.initial_state != nullptr ? pack.initial_state[st_off + k] : 0.0f;
+  }
+
+  if (fast_fold) {
+#pragma unroll
+    for (int t = 0; t < kFoldRegs; ++t) {
+      if (t < pending) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          s[i] *= fold_decay[t];
+          s[i] = fmaf(fold_key[t][i], fold_delta[t], s[i]);
+        }
+      }
+    }
+  } else if (pending > 0) {
+    for (int t = 0; t < pending; ++t) {
+      const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, d_v);
+      const float delta = pending_row[o.delta + col];
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        const int k = lane + i * 32;
+        s[i] *= pending_row[o.decay + (decay_per_key_dim ? k : 0)];
+        s[i] = fmaf(pending_row[o.key + k], delta, s[i]);
+      }
+    }
+  }
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+    // Each lane rewrites only the elements it already read, so aliasing initial_state is safe.
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      pack.final_state[st_off + lane + i * 32] = s[i];
+    }
   }
 
   for (int t = 0; t < seq_len; ++t) {
@@ -873,7 +1008,7 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
     }
   }
 
-  if (pack.final_state != nullptr) {
+  if (pack.final_state != nullptr && !deferred_row) {
 #pragma unroll
     for (int i = 0; i < kRegs; ++i) {
       pack.final_state[st_off + lane + i * 32] = s[i];
@@ -901,7 +1036,7 @@ constexpr int kStagedMaxTokens = 8;
 constexpr int kStagedLanesPerColumn = 8;
 constexpr int kStagedColumnsPerWarp = 32 / kStagedLanesPerColumn;
 
-template <typename T, int kWarps, bool InputTypeGates>
+template <typename T, int kWarps, bool InputTypeGates, int kNumHeadsV = 48>
 __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKernel(VariantPack<T> pack,
                                                                                    KernelParams p) {
   constexpr int DK = 128;
@@ -909,7 +1044,7 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
   constexpr int kRegs = DK / 32;
   static_assert(kStagedMaxTokens <= kStagedLanesPerColumn, "the lanes of a column hold the value of every token");
   p.num_heads_q = p.num_heads_k = 16;
-  p.num_heads_v = 48;
+  p.num_heads_v = kNumHeadsV;
   p.decay_per_key_dim_flag = 0;
   __shared__ __align__(16) float s_q[kStagedMaxTokens][DK];
   __shared__ __align__(16) float s_k[kStagedMaxTokens][DK];
@@ -938,12 +1073,75 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
   const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * kDV;
   const int64_t st_off = (static_cast<int64_t>(b) * p.num_heads_v + hv) * kDV * DK + static_cast<int64_t>(col) * DK;
 
+  // Pending transitions (deferred state updates) are loaded together with the state so their latency overlaps.
+  constexpr int kFoldRegs = 4;
+  const int pending = PendingCount(pack, p, b);
+  const float* pending_row =
+      pending > 0 ? pack.pending_state_update +
+                        static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, DK, kDV).row_width
+                  : nullptr;
+  float4 fold_key[kFoldRegs][4];
+  float fold_decay[kFoldRegs];
+  float fold_delta[kFoldRegs];
+#pragma unroll
+  for (int t = 0; t < kFoldRegs; ++t) {
+    if (t < pending) {
+      const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, kDV);
+      fold_decay[t] = pending_row[o.decay];
+      fold_delta[t] = pending_row[o.delta + col];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float* kp = pending_row + o.key + 32 * i + 4 * j;
+        fold_key[t][i] = make_float4(kp[0], kp[1], kp[2], kp[3]);
+      }
+    }
+  }
+
   float4 st[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     st[i] = pack.initial_state != nullptr
                 ? *reinterpret_cast<const float4*>(pack.initial_state + st_off + 32 * i + 4 * j)
                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  if (pending > 0) {
+    for (int t = 0; t < pending; ++t) {
+      float decay, delta;
+      float4 kk[4];
+      if (t < kFoldRegs) {
+        // Indexing the register arrays needs a compile-time index.
+#pragma unroll
+        for (int u = 0; u < kFoldRegs; ++u) {
+          if (u == t) {
+            decay = fold_decay[u];
+            delta = fold_delta[u];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) kk[i] = fold_key[u][i];
+          }
+        }
+      } else {
+        const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, kDV);
+        decay = pending_row[o.decay];
+        delta = pending_row[o.delta + col];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float* kp = pending_row + o.key + 32 * i + 4 * j;
+          kk[i] = make_float4(kp[0], kp[1], kp[2], kp[3]);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        st[i].x = fmaf(kk[i].x, delta, st[i].x * decay);
+        st[i].y = fmaf(kk[i].y, delta, st[i].y * decay);
+        st[i].z = fmaf(kk[i].z, delta, st[i].z * decay);
+        st[i].w = fmaf(kk[i].w, delta, st[i].w * decay);
+      }
+    }
+  }
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = st[i];
   }
   // Lane j of a column holds token j's value of the column.
   const float v_lane =
@@ -1025,7 +1223,7 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeQwenStagedKern
     for (int t = run_len; t < seq_len; ++t) pack.output[(tok_base + t) * v_stride + hv * kDV + col] = static_cast<T>(0.0f);
   }
 
-  if (pack.final_state != nullptr) {
+  if (pack.final_state != nullptr && !deferred_row) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = st[i];
   }
@@ -1076,13 +1274,23 @@ __global__ __launch_bounds__(kThreads) void GatedDeltaNetRecurrentKernel(Variant
 
   // Read the whole incoming state before anything is written back: initial_state and
   // final_state are permitted to be the same allocation.
+  const int pending = PendingCount(pack, p, b);
   for (int idx = tid; idx < d_k * d_v; idx += kThreads) {
     const int r = idx / d_v, c = idx % d_v;
-    S[idx] = pack.initial_state != nullptr
-                 ? pack.initial_state[st_off + static_cast<int64_t>(c) * d_k + r]
-                 : 0.0f;
+    float s0 = pack.initial_state != nullptr
+                   ? pack.initial_state[st_off + static_cast<int64_t>(c) * d_k + r]
+                   : 0.0f;
+    if (pending > 0) s0 = ApplyPendingElement(pack, p, b, pending, hv, hk, c, r, d_k, d_v, s0);
+    S[idx] = s0;
   }
   __syncthreads();
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+    for (int idx = tid; idx < d_k * d_v; idx += kThreads) {
+      const int r = idx / d_v, c = idx % d_v;
+      pack.final_state[st_off + static_cast<int64_t>(c) * d_k + r] = S[idx];
+    }
+  }
 
   for (int t = 0; t < seq_len; ++t) {
     const int64_t tok = tok_base + t;
@@ -1187,7 +1395,7 @@ __global__ __launch_bounds__(kThreads) void GatedDeltaNetRecurrentKernel(Variant
     __syncthreads();
   }
 
-  if (pack.final_state != nullptr) {
+  if (pack.final_state != nullptr && !deferred_row) {
     for (int idx = tid; idx < d_k * d_v; idx += kThreads) {
       const int r = idx / d_v, c = idx % d_v;
       pack.final_state[st_off + static_cast<int64_t>(c) * d_k + r] = S[idx];
@@ -1197,6 +1405,552 @@ __global__ __launch_bounds__(kThreads) void GatedDeltaNetRecurrentKernel(Variant
 
 constexpr int kRecurrentThreads = 256;
 constexpr int kDecodeWarps = kRecurrentThreads / 32;
+
+template <typename T, int DK, bool InputTypeGates, bool PackedQkv>
+__global__ __launch_bounds__(32) void GatedDeltaNetTreeDecodeWarpKernel(
+    VariantPack<T> pack, KernelParams p, int d_v) {
+  constexpr int kMaxTreeNodes = 32;
+  constexpr int kRegs = DK / 32;
+  extern __shared__ float smem_tree[];
+
+  const int lane = threadIdx.x;
+  const int b = blockIdx.x, hv = blockIdx.y;
+  const int col = blockIdx.z;
+  if (col >= d_v) return;
+
+  const int hq = hv * p.num_heads_q / p.num_heads_v;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+
+  int64_t tok_base, seq_len64;
+  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
+  const int seq_len = static_cast<int>(seq_len64);
+  if ((p.state_update_tail_pass || p.short_row_tail_pass) &&
+      !IsRecurrentTailRow(pack, p, b, seq_len)) {
+    return;
+  }
+  const int capture_count = CaptureCount(pack, p, b, seq_len);
+
+  const int64_t packed_stride = (static_cast<int64_t>(p.num_heads_q) + p.num_heads_k) * DK +
+                                static_cast<int64_t>(p.num_heads_v) * d_v;
+  const int64_t q_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * d_v;
+  const int64_t v_input_stride = PackedQkv ? packed_stride : v_stride;
+  const int64_t st_off =
+      (static_cast<int64_t>(b) * p.num_heads_v + hv) * static_cast<int64_t>(d_v) * DK +
+      static_cast<int64_t>(col) * DK;
+
+  // A malformed tree can only reach the kernel on CUDA graph replay. Like an eager rejection it consumes nothing:
+  // NaN output, final_state equal to initial_state (pending transitions not folded), no state_update capture.
+  const tree_verify_device::TreeRowKind row_kind =
+      tree_verify_device::TreeRowKindWarp(pack.tree_parent_ids, tok_base, seq_len, lane);
+  if (row_kind == tree_verify_device::TreeRowKind::kInvalid) {
+    const T nan_output = static_cast<T>(tree_verify_device::InvalidTreeRowOutput());
+    for (int t = lane; t < seq_len; t += 32) {
+      pack.output[(tok_base + t) * v_stride + hv * d_v + col] = nan_output;
+    }
+    if (pack.final_state != nullptr && pack.final_state != pack.initial_state) {
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        const int k = lane + i * 32;
+        pack.final_state[st_off + k] = pack.initial_state != nullptr ? pack.initial_state[st_off + k] : 0.0f;
+      }
+    }
+    return;
+  }
+
+  const bool needs_decay = pack.decay != nullptr && (p.update_rule == UpdateRule::kGated ||
+                                                     p.update_rule == UpdateRule::kGatedDelta);
+  const bool needs_retrieval =
+      p.update_rule == UpdateRule::kDelta || p.update_rule == UpdateRule::kGatedDelta;
+  const bool decay_per_key_dim = p.decay_per_key_dim_flag != 0;
+
+  const int pending = PendingCount(pack, p, b);
+  const float* pending_row =
+      pending > 0 ? pack.pending_state_update +
+                        static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, DK, d_v).row_width
+                  : nullptr;
+
+  float s0[kRegs];
+#pragma unroll
+  for (int i = 0; i < kRegs; ++i) {
+    const int k = lane + i * 32;
+    s0[i] = pack.initial_state != nullptr ? pack.initial_state[st_off + k] : 0.0f;
+  }
+  if (pending > 0) {
+    for (int t = 0; t < pending; ++t) {
+      const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, d_v);
+      const float delta = pending_row[o.delta + col];
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        const int k = lane + i * 32;
+        s0[i] *= pending_row[o.decay + (decay_per_key_dim ? k : 0)];
+        s0[i] = fmaf(pending_row[o.key + k], delta, s0[i]);
+      }
+    }
+  }
+
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      pack.final_state[st_off + lane + i * 32] = s0[i];
+    }
+  }
+
+  float s[kRegs];
+#pragma unroll
+  for (int i = 0; i < kRegs; ++i) {
+    s[i] = s0[i];
+  }
+  const bool is_tree = row_kind == tree_verify_device::TreeRowKind::kTree;
+
+  for (int t = 0; t < seq_len; ++t) {
+    const int64_t tok = tok_base + t;
+    if (is_tree) {
+      const int parent = pack.tree_parent_ids[tok];
+      if (parent >= 0 && parent < t && parent < kMaxTreeNodes) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          s[i] = smem_tree[parent * DK + lane + i * 32];
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          s[i] = s0[i];
+        }
+      }
+    }
+
+    const int64_t gi = tok * p.num_heads_v + hv;
+    float kv[kRegs], qv[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      const int k = lane + i * 32;
+      kv[i] = static_cast<float>(pack.key[tok * k_stride + hk * DK + k]);
+      qv[i] = static_cast<float>(pack.query[tok * q_stride + hq * DK + k]);
+    }
+
+    if (p.qk_l2_norm) {
+      float nq = 0.0f, nk = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        nq += qv[i] * qv[i];
+        nk += kv[i] * kv[i];
+      }
+      const float l2_eps = (p.gate_activation == GateActivation::kSigmoidDecay) ? 1e-6f : 1e-12f;
+      const float rq = rsqrtf(WarpReduceK<DK>(nq) + l2_eps);
+      const float rk = rsqrtf(WarpReduceK<DK>(nk) + l2_eps);
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        qv[i] *= rq;
+        kv[i] *= rk;
+      }
+    }
+
+    float decay_scalar = 1.0f;
+    if (needs_decay && !decay_per_key_dim) {
+      decay_scalar = __expf(EffectiveDecay(LoadGate<T>(pack.decay, gi, InputTypeGates), pack.a_log, pack.dt_bias, hv,
+                                           p.gate_activation, p.gate_lower_bound));
+    }
+    float g_regs[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      if (needs_decay && decay_per_key_dim) {
+        const int k = lane + i * 32;
+        const float raw = LoadGate<T>(pack.decay, (tok * p.num_heads_v + hv) * DK + k, InputTypeGates);
+        g_regs[i] = __expf(EffectiveDecay(raw, pack.a_log, pack.dt_bias, hv, k, DK,
+                                          p.dt_bias_per_key_dim_flag != 0, p.gate_lower_bound,
+                                          p.gate_activation));
+        s[i] *= g_regs[i];
+      } else {
+        g_regs[i] = decay_scalar;
+        s[i] *= decay_scalar;
+      }
+    }
+
+    float r = 0.0f;
+    if (needs_retrieval) {
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) r += s[i] * kv[i];
+      r = WarpReduceK<DK>(r);
+    }
+
+    const float beta_t =
+        pack.beta != nullptr ? EffectiveBeta(LoadGate<T>(pack.beta, gi, InputTypeGates), p.beta_activation) : 1.0f;
+    const float vv = static_cast<float>(pack.value[tok * v_input_stride + hv * d_v + col]);
+    const float delta = beta_t * (vv - r);
+
+    if (t < capture_count) {
+      float* update_decay = StateUpdateDecay(pack, p, b, t, hv, DK, d_v);
+      if (decay_per_key_dim) {
+        if (blockIdx.z == 0 && update_decay != nullptr) {
+#pragma unroll
+          for (int i = 0; i < kRegs; ++i) {
+            update_decay[lane + i * 32] = g_regs[i];
+          }
+        }
+      } else if (blockIdx.z == 0 && lane == 0 && update_decay != nullptr) {
+        *update_decay = decay_scalar;
+      }
+      float* update_key = StateUpdateKey(pack, p, b, t, hk, DK, d_v);
+      if (blockIdx.z == 0 && hv == hk * p.num_heads_v / p.num_heads_k && update_key != nullptr) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          update_key[lane + i * 32] = kv[i];
+        }
+      }
+      float* update_delta = StateUpdateDelta(pack, p, b, t, hv, DK, d_v);
+      if (lane == 0 && update_delta != nullptr) {
+        update_delta[col] = delta;
+      }
+    }
+
+    float o = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      s[i] += kv[i] * delta;
+      o += s[i] * qv[i];
+    }
+    o = WarpReduceK<DK>(o);
+    if (lane == 0) {
+      pack.output[tok * v_stride + hv * d_v + col] = static_cast<T>(p.scale * o);
+    }
+    if (is_tree && t < kMaxTreeNodes) {
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        smem_tree[t * DK + lane + i * 32] = s[i];
+      }
+      __syncwarp();
+    }
+  }
+
+  if (pack.final_state != nullptr && !deferred_row) {
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      pack.final_state[st_off + lane + i * 32] = s[i];
+    }
+  }
+}
+
+constexpr int kTreeMaxTokens = 32;
+
+template <typename T, int kWarps, bool InputTypeGates, bool PackedQkv>
+__global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetTreeDecodeQwenStagedKernel(
+    VariantPack<T> pack, KernelParams p) {
+  constexpr int DK = 128;
+  constexpr int kDV = 128;
+  constexpr int kRegs = DK / 32;
+  constexpr int kColsPerCta = kWarps * kStagedColumnsPerWarp;
+
+  __shared__ __align__(16) float s_q[kTreeMaxTokens][DK];
+  __shared__ __align__(16) float s_k[kTreeMaxTokens][DK];
+  __shared__ float s_v[kTreeMaxTokens][kColsPerCta];
+  __shared__ float s_delta[kTreeMaxTokens][kColsPerCta];
+  __shared__ float s_decay[kTreeMaxTokens];
+  __shared__ float s_beta[kTreeMaxTokens];
+  __shared__ int32_t s_parent[kTreeMaxTokens];
+
+  const int lane = threadIdx.x;
+  const int warp = threadIdx.y;
+  const int tid = warp * 32 + lane;
+  const int b = blockIdx.x;
+  const int hv = blockIdx.y;
+  const int hq = hv * p.num_heads_q / p.num_heads_v;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+  const int j = lane % kStagedLanesPerColumn;
+  const int col_local = warp * kStagedColumnsPerWarp + lane / kStagedLanesPerColumn;
+  const int col_base = blockIdx.z * kColsPerCta;
+  const int col = col_base + col_local;
+
+  int64_t tok_base, seq_len64;
+  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
+  const int seq_len = static_cast<int>(seq_len64);
+  if ((p.state_update_tail_pass || p.short_row_tail_pass) &&
+      !IsRecurrentTailRow(pack, p, b, seq_len)) {
+    return;
+  }
+  const int capture_count = CaptureCount(pack, p, b, seq_len);
+
+  const int64_t packed_stride = (static_cast<int64_t>(p.num_heads_q) + p.num_heads_k) * DK +
+                                static_cast<int64_t>(p.num_heads_v) * kDV;
+  const int64_t q_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * kDV;
+  const int64_t v_input_stride = PackedQkv ? packed_stride : v_stride;
+  const int64_t st_off =
+      (static_cast<int64_t>(b) * p.num_heads_v + hv) * kDV * DK + static_cast<int64_t>(col) * DK;
+
+  // Every warp classifies the same sequence, so the early return below is uniform across the CTA. See
+  // GatedDeltaNetTreeDecodeWarpKernel for what a malformed tree writes.
+  const tree_verify_device::TreeRowKind row_kind =
+      tree_verify_device::TreeRowKindWarp(pack.tree_parent_ids, tok_base, seq_len, lane);
+  if (row_kind == tree_verify_device::TreeRowKind::kInvalid) {
+    const T nan_output = static_cast<T>(tree_verify_device::InvalidTreeRowOutput());
+    for (int idx = tid; idx < seq_len * kColsPerCta; idx += 32 * kWarps) {
+      const int t = idx / kColsPerCta;
+      const int c_loc = idx - t * kColsPerCta;
+      pack.output[(tok_base + t) * v_stride + hv * kDV + col_base + c_loc] = nan_output;
+    }
+    if (pack.final_state != nullptr && pack.final_state != pack.initial_state) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) =
+            pack.initial_state != nullptr
+                ? *reinterpret_cast<const float4*>(pack.initial_state + st_off + 32 * i + 4 * j)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
+    }
+    return;
+  }
+
+  const int pending = PendingCount(pack, p, b);
+  const float* pending_row =
+      pending > 0 ? pack.pending_state_update +
+                        static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, DK, kDV).row_width
+                  : nullptr;
+
+  float4 s0[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    s0[i] = pack.initial_state != nullptr
+                ? *reinterpret_cast<const float4*>(pack.initial_state + st_off + 32 * i + 4 * j)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  if (pending > 0) {
+    for (int t = 0; t < pending; ++t) {
+      const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, kDV);
+      const float dec = pending_row[o.decay];
+      const float del = pending_row[o.delta + col];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float* kp = pending_row + o.key + 32 * i + 4 * j;
+        s0[i].x = __fmaf_rn(kp[0], del, __fmul_rn(s0[i].x, dec));
+        s0[i].y = __fmaf_rn(kp[1], del, __fmul_rn(s0[i].y, dec));
+        s0[i].z = __fmaf_rn(kp[2], del, __fmul_rn(s0[i].z, dec));
+        s0[i].w = __fmaf_rn(kp[3], del, __fmul_rn(s0[i].w, dec));
+      }
+    }
+  }
+  if (seq_len <= 0) {
+    if (pack.final_state != nullptr) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = s0[i];
+      }
+    }
+    return;
+  }
+  const int run_len = min(seq_len, kTreeMaxTokens);
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  if (deferred_row && pack.final_state != nullptr) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = s0[i];
+    }
+  }
+
+  const bool is_tree = row_kind == tree_verify_device::TreeRowKind::kTree;
+  const float l2_eps = (p.gate_activation == GateActivation::kSigmoidDecay) ? 1e-6f : 1e-12f;
+
+  for (int t = warp; t < run_len; t += kWarps) {
+    const int64_t tok = tok_base + t;
+    float kv[kRegs], qv[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      const int k = lane + i * 32;
+      kv[i] = static_cast<float>(pack.key[tok * k_stride + hk * DK + k]);
+      qv[i] = static_cast<float>(pack.query[tok * q_stride + hq * DK + k]);
+    }
+    float nq = 0.0f, nk = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      nq += qv[i] * qv[i];
+      nk += kv[i] * kv[i];
+    }
+    const float rq = p.qk_l2_norm ? rsqrtf(WarpReduceK<DK>(nq) + l2_eps) : 1.0f;
+    const float rk = p.qk_l2_norm ? rsqrtf(WarpReduceK<DK>(nk) + l2_eps) : 1.0f;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      s_q[t][lane + i * 32] = qv[i] * rq;
+      s_k[t][lane + i * 32] = kv[i] * rk;
+    }
+  }
+  for (int t = tid; t < run_len; t += 32 * kWarps) {
+    const int64_t tok = tok_base + t;
+    const int64_t gi = tok * p.num_heads_v + hv;
+    s_decay[t] = pack.decay != nullptr
+                     ? __expf(EffectiveDecay(LoadGate<T>(pack.decay, gi, InputTypeGates), pack.a_log,
+                                             pack.dt_bias, hv, p.gate_activation, p.gate_lower_bound))
+                     : 1.0f;
+    s_beta[t] = pack.beta != nullptr
+                    ? EffectiveBeta(LoadGate<T>(pack.beta, gi, InputTypeGates), p.beta_activation)
+                    : 1.0f;
+    s_parent[t] = is_tree ? pack.tree_parent_ids[tok] : (t - 1);
+  }
+  for (int idx = tid; idx < run_len * kColsPerCta; idx += 32 * kWarps) {
+    const int t = idx / kColsPerCta;
+    const int c_loc = idx - t * kColsPerCta;
+    s_v[t][c_loc] = static_cast<float>(
+        pack.value[(tok_base + t) * v_input_stride + hv * kDV + col_base + c_loc]);
+  }
+  __syncthreads();
+
+  float4 st[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) st[i] = s0[i];
+  int cur_state_node = -1;
+
+  for (int t = 0; t < run_len; ++t) {
+    const int parent = s_parent[t];
+    const int target_parent = (parent >= 0 && parent < t) ? parent : -1;
+    if (target_parent != cur_state_node) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) st[i] = s0[i];
+      if (target_parent >= 0) {
+        int8_t anc[kTreeMaxTokens];
+        int depth = 0;
+        int u = target_parent;
+        while (u >= 0 && depth < kTreeMaxTokens) {
+          anc[depth++] = static_cast<int8_t>(u);
+          const int next_p = s_parent[u];
+          u = (next_p >= 0 && next_p < u) ? next_p : -1;
+        }
+        for (int d = depth - 1; d >= 0; --d) {
+          const int node = static_cast<int>(anc[d]);
+          const float dec = s_decay[node];
+          const float del = s_delta[node][col_local];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float4 kn = *reinterpret_cast<const float4*>(&s_k[node][32 * i + 4 * j]);
+            st[i].x = __fmaf_rn(kn.x, del, __fmul_rn(st[i].x, dec));
+            st[i].y = __fmaf_rn(kn.y, del, __fmul_rn(st[i].y, dec));
+            st[i].z = __fmaf_rn(kn.z, del, __fmul_rn(st[i].z, dec));
+            st[i].w = __fmaf_rn(kn.w, del, __fmul_rn(st[i].w, dec));
+          }
+        }
+      }
+    }
+
+    float4 kk[4], qq[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      kk[i] = *reinterpret_cast<const float4*>(&s_k[t][32 * i + 4 * j]);
+      qq[i] = *reinterpret_cast<const float4*>(&s_q[t][32 * i + 4 * j]);
+    }
+    const float decay_scalar = s_decay[t];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      st[i].x = __fmul_rn(st[i].x, decay_scalar);
+      st[i].y = __fmul_rn(st[i].y, decay_scalar);
+      st[i].z = __fmul_rn(st[i].z, decay_scalar);
+      st[i].w = __fmul_rn(st[i].w, decay_scalar);
+    }
+    const float retrieved = ColumnDot8Lanes(st, kk);
+    const float delta = s_beta[t] * (s_v[t][col_local] - retrieved);
+    if (j == 0) {
+      s_delta[t][col_local] = delta;
+    }
+    __syncwarp();
+
+    if (t < capture_count) {
+      float* update_decay = StateUpdateDecay(pack, p, b, t, hv, DK, kDV);
+      if (blockIdx.z == 0 && warp == 0 && lane == 0 && update_decay != nullptr) {
+        *update_decay = decay_scalar;
+      }
+      float* update_key = StateUpdateKey(pack, p, b, t, hk, DK, kDV);
+      if (blockIdx.z == 0 && warp == 0 && hv == hk * p.num_heads_v / p.num_heads_k &&
+          update_key != nullptr) {
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) update_key[lane + i * 32] = s_k[t][lane + i * 32];
+      }
+      float* update_delta = StateUpdateDelta(pack, p, b, t, hv, DK, kDV);
+      if (j == 0 && update_delta != nullptr) update_delta[col] = delta;
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      st[i].x = __fmaf_rn(kk[i].x, delta, st[i].x);
+      st[i].y = __fmaf_rn(kk[i].y, delta, st[i].y);
+      st[i].z = __fmaf_rn(kk[i].z, delta, st[i].z);
+      st[i].w = __fmaf_rn(kk[i].w, delta, st[i].w);
+    }
+    cur_state_node = t;
+    const float out = ColumnDot8Lanes(st, qq);
+    if (j == 0) {
+      pack.output[(tok_base + t) * v_stride + hv * kDV + col] = static_cast<T>(p.scale * out);
+    }
+  }
+
+  if (pack.final_state != nullptr && !deferred_row) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      *reinterpret_cast<float4*>(pack.final_state + st_off + 32 * i + 4 * j) = st[i];
+    }
+  }
+}
+
+template <typename T, bool InputTypeGates, bool PackedQkv>
+Status LaunchTreeDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
+                                 const KernelParams& p, size_t max_shared_memory_per_block,
+                                 cudaStream_t stream) {
+  const bool state_aligned = reinterpret_cast<uintptr_t>(pack.initial_state) % 16 == 0 &&
+                             reinterpret_cast<uintptr_t>(pack.final_state) % 16 == 0;
+  // Only select the fixed-32 staged kernel when every sequence is proven to have <= kTreeMaxTokens tokens;
+  // ragged batches with total_tokens > kTreeMaxTokens fall back to the uncapped warp kernel.
+  const bool within_tree_max =
+      pack.cu_seqlens == nullptr ? (p.uniform_len <= kTreeMaxTokens) : (p.total_tokens <= kTreeMaxTokens);
+  if (desc.head_size_qk == 128 && desc.head_size_v == 128 && within_tree_max &&
+      p.update_rule == UpdateRule::kGatedDelta && p.decay_per_key_dim_flag == 0 &&
+      !p.state_update_tail_pass && !p.short_row_tail_pass && state_aligned) {
+    constexpr int kStagedWarps = 4;
+    const dim3 staged_grid(desc.batch, desc.num_heads_v,
+                           desc.head_size_v / (kStagedWarps * kStagedColumnsPerWarp));
+    GatedDeltaNetTreeDecodeQwenStagedKernel<T, kStagedWarps, InputTypeGates, PackedQkv>
+        <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+    return CUDA_CALL(cudaGetLastError());
+  }
+  constexpr int kMaxTreeNodes = 32;
+  const dim3 grid(desc.batch, desc.num_heads_v, desc.head_size_v);
+  const dim3 block(32, 1, 1);
+  const size_t smem = static_cast<size_t>(kMaxTreeNodes) * desc.head_size_qk * sizeof(float);
+  switch (desc.head_size_qk) {
+    case 64: {
+      static DynamicSmemConfig smem_cfg;
+      if (smem > 48 * 1024) {
+        ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
+            GatedDeltaNetTreeDecodeWarpKernel<T, 64, InputTypeGates, PackedQkv>,
+            max_shared_memory_per_block, smem_cfg));
+      }
+      GatedDeltaNetTreeDecodeWarpKernel<T, 64, InputTypeGates, PackedQkv>
+          <<<grid, block, smem, stream>>>(pack, p, desc.head_size_v);
+      break;
+    }
+    case 128: {
+      static DynamicSmemConfig smem_cfg;
+      if (smem > 48 * 1024) {
+        ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
+            GatedDeltaNetTreeDecodeWarpKernel<T, 128, InputTypeGates, PackedQkv>,
+            max_shared_memory_per_block, smem_cfg));
+      }
+      GatedDeltaNetTreeDecodeWarpKernel<T, 128, InputTypeGates, PackedQkv>
+          <<<grid, block, smem, stream>>>(pack, p, desc.head_size_v);
+      break;
+    }
+    default: {
+      static DynamicSmemConfig smem_cfg;
+      if (smem > 48 * 1024) {
+        ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
+            GatedDeltaNetTreeDecodeWarpKernel<T, 256, InputTypeGates, PackedQkv>,
+            max_shared_memory_per_block, smem_cfg));
+      }
+      GatedDeltaNetTreeDecodeWarpKernel<T, 256, InputTypeGates, PackedQkv>
+          <<<grid, block, smem, stream>>>(pack, p, desc.head_size_v);
+      break;
+    }
+  }
+  return CUDA_CALL(cudaGetLastError());
+}
 
 template <typename T, bool InputTypeGates, bool PackedQkv, int Warps>
 Status LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
@@ -1225,7 +1979,7 @@ Status LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
         if (specialize && desc.batch >= 1 && p.uniform_len >= 1 && p.uniform_len <= 8 &&
             p.total_tokens == static_cast<int64_t>(desc.batch) * p.uniform_len &&
             (desc.batch == 1 || pack.active_rows == nullptr) &&
-            p.num_heads_q == 16 && p.num_heads_k == 16 && p.num_heads_v == 48 &&
+            p.num_heads_q == 16 && p.num_heads_k == 16 && (p.num_heads_v == 48 || p.num_heads_v == 32) &&
             desc.head_size_v == 128 && pack.cu_seqlens == nullptr &&
             p.gate_activation == GateActivation::kSoftplusDecay &&
             p.beta_activation == BetaActivation::kSigmoid && p.update_rule == UpdateRule::kGatedDelta &&
@@ -1240,12 +1994,17 @@ Status LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
             static_assert(kStagedMaxTokens >= 8, "the staged kernel must hold every token of the window");
             const dim3 staged_grid(desc.batch, desc.num_heads_v,
                                    desc.head_size_v / (kStagedWarps * kStagedColumnsPerWarp));
-            GatedDeltaNetDecodeQwenStagedKernel<T, kStagedWarps, InputTypeGates>
-                <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+            if (p.num_heads_v == 32) {
+              GatedDeltaNetDecodeQwenStagedKernel<T, kStagedWarps, InputTypeGates, 32>
+                  <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+            } else {
+              GatedDeltaNetDecodeQwenStagedKernel<T, kStagedWarps, InputTypeGates, 48>
+                  <<<staged_grid, dim3(32, kStagedWarps, 1), 0, stream>>>(pack, p);
+            }
             return Status::OK();
           }
           ORT_RETURN_IF_ERROR(reject_active_rows());
-          if (desc.batch == 1) {
+          if (desc.batch == 1 && p.num_heads_v == 48) {
             GatedDeltaNetDecodeWarpKernel<T, 128, Warps, InputTypeGates, PackedQkv, true>
                 <<<grid, block, 0, stream>>>(pack, p, desc.head_size_v);
             return Status::OK();
@@ -1269,12 +2028,29 @@ Status LaunchRecurrent(const Descriptor& desc, bool warp_specialized, const Vari
                        const KernelParams& p, size_t max_shared_memory_per_block,
                        cudaStream_t stream) {
   if (warp_specialized) {
-    if (pack.packed_qkv) {
-      ORT_RETURN_IF_ERROR((LaunchDecodeWarpSized<T, InputTypeGates, true, kDecodeWarps>(desc, pack, p, stream)));
+    if (pack.tree_parent_ids != nullptr) {
+      if (pack.active_rows != nullptr) {
+        return ORT_MAKE_STATUS(
+            ONNXRUNTIME, NOT_IMPLEMENTED,
+            "GatedDeltaNet: ep.cuda.decode_active_rows_ptr capture is unsupported with tree_parent_ids.");
+      }
+      // The warp kernel runs linear (-2) rows of any length as a plain recurrence and keeps only tree-row node
+      // states (<= 32, validated) in shared memory, so it also serves a long linear row batched with a tree row.
+      // The general RecurrentKernel ignores tree_parent_ids and the packed-QKV strides, so never fall through.
+      if (pack.packed_qkv) {
+        return LaunchTreeDecodeWarpSized<T, InputTypeGates, true>(
+            desc, pack, p, max_shared_memory_per_block, stream);
+      }
+      return LaunchTreeDecodeWarpSized<T, InputTypeGates, false>(
+          desc, pack, p, max_shared_memory_per_block, stream);
     } else {
-      ORT_RETURN_IF_ERROR((LaunchDecodeWarpSized<T, InputTypeGates, false, kDecodeWarps>(desc, pack, p, stream)));
+      if (pack.packed_qkv) {
+        ORT_RETURN_IF_ERROR((LaunchDecodeWarpSized<T, InputTypeGates, true, kDecodeWarps>(desc, pack, p, stream)));
+      } else {
+        ORT_RETURN_IF_ERROR((LaunchDecodeWarpSized<T, InputTypeGates, false, kDecodeWarps>(desc, pack, p, stream)));
+      }
+      return CUDA_CALL(cudaGetLastError());
     }
-    return CUDA_CALL(cudaGetLastError());
   }
   if (pack.active_rows != nullptr) {
     return ORT_MAKE_STATUS(
@@ -1316,6 +2092,22 @@ static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& 
   p.dt_bias_per_key_dim_flag = desc.dt_bias_per_key_dim ? 1 : 0;
   p.bf16_precision = desc.bf16_precision;
 
+  if ((plan.engine == Engine::kChunkedSplit || plan.engine == Engine::kChunked) && pack.pending_count != nullptr) {
+    // The chunked engines read the state once per CTA in their own layout and do not fold pending
+    // transitions, so fold them into final_state first and run the engine in place from there.
+    ORT_RETURN_IF_NOT(pack.final_state != nullptr, "GatedDeltaNet: pending_state_update requires final_state");
+    const int threads = 256;
+    const dim3 grid(desc.batch, desc.num_heads_v, (desc.head_size_v * desc.head_size_qk + threads * 4 - 1) / (threads * 4));
+    GatedDeltaNetApplyPendingKernel<T><<<grid, threads, 0, stream>>>(pack, p, desc.head_size_qk, desc.head_size_v);
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    VariantPack<T> folded = pack;
+    folded.initial_state = pack.final_state;
+    folded.pending_state_update = nullptr;
+    folded.pending_count = nullptr;
+    return LaunchGatedDeltaNetTypedGates<T, InputTypeGates>(desc, plan, folded, scale, max_threads_per_block,
+                                                            max_shared_memory_per_block, stream);
+  }
+
   if (plan.engine == Engine::kChunkedSplit) {
     if (pack.active_rows != nullptr) {
       return ORT_MAKE_STATUS(
@@ -1346,32 +2138,37 @@ static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& 
     } else {
       p.state_update_tail_pass = plan.state_update_tail_pass;
       p.short_row_tail_pass = plan.short_row_tail_pass;
-      const dim3 grid(desc.batch, desc.num_heads_v, desc.head_size_v / kDVB);
-      auto launch_chunked = [&]<int BT, Bf16Precision kPrec>() -> Status {
+      const int dvb = plan.v_block == 32 ? 32 : kDVB;
+      const dim3 grid(desc.batch, desc.num_heads_v, desc.head_size_v / dvb);
+      auto launch_chunked = [&]<int BT, Bf16Precision kPrec, int DVB>() -> Status {
         static DynamicSmemConfig smem_config;
         ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
-            GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec>, plan.smem_bytes, smem_config));
-        GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec>
+            GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec, DVB>, plan.smem_bytes, smem_config));
+        GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec, DVB>
             <<<grid, kChunkedThreads, plan.smem_bytes, stream>>>(pack, p);
         return CUDA_CALL(cudaGetLastError());
       };
-      auto dispatch_prec = [&]<int BT>() -> Status {
+      auto dispatch_prec = [&]<int BT, int DVB>() -> Status {
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
           if (desc.bf16_precision == Bf16Precision::kFp16) {
-            return launch_chunked.template operator()<BT, Bf16Precision::kFp16>();
+            return launch_chunked.template operator()<BT, Bf16Precision::kFp16, DVB>();
           }
           if (desc.bf16_precision == Bf16Precision::kBf16) {
-            return launch_chunked.template operator()<BT, Bf16Precision::kBf16>();
+            return launch_chunked.template operator()<BT, Bf16Precision::kBf16, DVB>();
           }
         }
-        return launch_chunked.template operator()<BT, Bf16Precision::kFp32>();
+        return launch_chunked.template operator()<BT, Bf16Precision::kFp32, DVB>();
       };
       // BT=32 halves the [BT x BT] and per-token tiles, which is what lets the chunked
       // engine fit devices with a 99 KB opt-in limit (SM120) instead of SM90's 227 KB.
       if (plan.chunk_size == 32) {
-        ORT_RETURN_IF_ERROR(dispatch_prec.template operator()<32>());
+        if (dvb == 32) {
+          ORT_RETURN_IF_ERROR((dispatch_prec.template operator()<32, 32>()));
+        } else {
+          ORT_RETURN_IF_ERROR((dispatch_prec.template operator()<32, 64>()));
+        }
       } else {
-        ORT_RETURN_IF_ERROR(dispatch_prec.template operator()<64>());
+        ORT_RETURN_IF_ERROR((dispatch_prec.template operator()<64, 64>()));
       }
       if (!plan.state_update_tail_pass && !plan.short_row_tail_pass) {
         return Status::OK();

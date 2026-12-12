@@ -22,22 +22,6 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "b6a4228f970e6900a4caaf54e8ba95bf0d22f939",
-          "repositoryUrl": "https://github.com/microsoft/DirectXShaderCompiler.git",
-          "tag": "v1.10.2611"
-        }
-      },
-      "comments": "runtime; redistributed by Windows WebGPU plugin packages as dxcompiler.dll. Release zip: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip; SHA256: C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113.",
-      "detectedComponentLocations": [
-        "{SourceFileRoot}/tools/ci_build/github/azure-pipelines/stages/plugin-win-webgpu-stage.yml",
-        "{SourceFileRoot}/plugin-ep-webgpu/csharp/pack_nuget.py",
-        "{SourceFileRoot}/plugin-ep-webgpu/python/build_wheel.py"
-      ]
-    },
-    {
-      "component": {
-        "type": "git",
-        "git": {
           "commitHash": "0ae72b8d8f558a4e711d087951c107033ddfcc45",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp"
         }
@@ -219,7 +203,7 @@
           "repositoryUrl": "https://github.com/microsoft/DirectXShaderCompiler.git"
         }
       },
-      "comments": "runtime; Dawn DEPS third_party/directx-shader-compiler/src used when ORT builds Dawn's built DXC path for Windows WebGPU builds.",
+      "comments": "runtime; Dawn DEPS third_party/directx-shader-compiler/src built when ORT builds Dawn's built DXC path for Windows WebGPU builds. Redistributed as dxcompiler.dll in Windows WebGPU packages.",
       "dependencyRoots": [
         {
           "type": "git",

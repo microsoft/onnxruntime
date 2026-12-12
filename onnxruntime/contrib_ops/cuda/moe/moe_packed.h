@@ -199,7 +199,8 @@ Status LaunchMoEPackedCuda(
     const uint8_t* down_weights,
     const MoEPackedParams& params,
     void* workspace,
-    void* output);
+    void* output,
+    const int64_t* d_active_rows = nullptr);
 
 Status LaunchMoEPackedOffloadDecodeCuda(
     cudaStream_t stream,
@@ -396,6 +397,7 @@ struct MoEPackedSessionSettings {
   bool host_vmm_prefault{false};                 // ep.cuda.moe_packed_host_vmm_prefault
   int cpu_spin_us{kDefaultCpuSpinUs};            // ep.cuda.moe_packed_cpu_spin_us
   bool l2_prefetch{false};                       // ep.cuda.moe_packed_l2_prefetch
+  bool exl3_cpu_int8{false};                     // ep.cuda.moe_packed_exl3_cpu_int8
   // ep.cuda.moe_packed_cpu_thread_priority is "highest" (ORT_QMOE_CPU_THREAD_PRIORITY=highest raises the threads too).
   bool raise_cpu_thread_priority{false};
 };

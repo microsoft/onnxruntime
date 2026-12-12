@@ -737,14 +737,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(9, "seqlens_k", "Total logical main sequence length minus one for each batch entry.", "M")
         .Input(10, "total_sequence_length", "Maximum total main sequence length, as a scalar or one-element tensor.",
                "M")
-        .Input(11, "cos_cache", "Rotary cosine cache [max_sequence_length, rotary_dim / 2].", "T",
+        .Input(11, "cos_cache", "Rotary cosine cache [max_sequence_length, rotary_dim / 2].", "TRotary",
                OpSchema::Optional)
-        .Input(12, "sin_cache", "Rotary sine cache [max_sequence_length, rotary_dim / 2].", "T",
+        .Input(12, "sin_cache", "Rotary sine cache [max_sequence_length, rotary_dim / 2].", "TRotary",
                OpSchema::Optional)
         .Input(13, "position_ids", "Optional rotary positions [batch, sequence].", "tensor(int64)",
                OpSchema::Optional)
-        .Input(14, "q_norm_weight", "Optional Q RMSNorm weight [head_size].", "T", OpSchema::Optional)
-        .Input(15, "k_norm_weight", "Optional K RMSNorm weight [head_size].", "T", OpSchema::Optional)
+        .Input(14, "q_norm_weight", "Optional Q RMSNorm weight [head_size].", "TNorm", OpSchema::Optional)
+        .Input(15, "k_norm_weight", "Optional K RMSNorm weight [head_size].", "TNorm", OpSchema::Optional)
         .Input(16, "head_sink",
                "Optional sink logit [num_heads]. Participates in the shared softmax denominator in both attention modes.",
                "T", OpSchema::Optional)
@@ -757,6 +757,11 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "S", OpSchema::Optional)
         .Input(19, "value_scale", "Positive finite per-channel INT8 value-cache scales [kv_num_heads * head_size].",
                "S", OpSchema::Optional)
+        .Input(20, "output_gate",
+               "Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, "
+               "the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. "
+               "CUDA only.",
+               "T", OpSchema::Optional)
         .Output(0, "output", "Attention output [batch, sequence, num_heads * head_size].", "T")
         .Output(1, "present_key", "Updated main key cache in BNSH layout.", "TCache", OpSchema::Optional)
         .Output(2, "present_value", "Updated main value cache in BNSH layout.", "TCache", OpSchema::Optional)
@@ -766,7 +771,11 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "10: invalid INT8 cache scale).",
                 "M", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
-                        "Constrain auxiliary, rotary, normalization, sink, and output tensors to one element type.")
+                        "Constrain auxiliary, sink, output gate, and output tensors to one element type.")
+        .TypeConstraint("TRotary", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Rotary cache type must match T or be float32.")
+        .TypeConstraint("TNorm", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Q/K RMSNorm weight type must match T or be float32.")
         .TypeConstraint("TQuery", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Query and key type must match T or TCache.")
         .TypeConstraint("TValue", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
@@ -2508,6 +2517,18 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.",
                "TI64",
                OpSchema::Optional)
+        .Input(23,
+               "tree_parent_ids",
+               "Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: "
+               "if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; "
+               "otherwise the sequence must have length <= 32 and every local index t must satisfy "
+               "-1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). "
+               "Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position "
+               "attention. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that "
+               "check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output "
+               "rows and its K/V is not written to the cache.",
+               "S",
+               OpSchema::Optional)
         .Output(0,
                 "output",
                 "2D output tensor with shape (num_tokens, num_heads * v_head_size), which is "
@@ -2736,8 +2757,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
     SparseAttention, 1,
     OpSchema()
         .SetDoc(SparseAttention_ver1_doc)
-        .Attr("num_heads", "Number of attention heads for query", AttributeProto::INT)
-        .Attr("kv_num_heads", "Number of attention heads for key and value", AttributeProto::INT)
+        .Attr("num_heads", "Positive number of query heads. Must be divisible by kv_num_heads.", AttributeProto::INT)
+        .Attr("kv_num_heads", "Positive number of attention heads for key and value.", AttributeProto::INT)
         .Attr("scale", "Scaling factor applied prior to softmax. The default value is 1/sqrt(head_size)", AttributeProto::FLOAT,
               OPTIONAL_VALUE)
         .Attr("sparse_block_size", "Number of tokens per sparse block. Choices: 16, 32, 64, 128", AttributeProto::INT)
@@ -5541,6 +5562,16 @@ Dynamic mode requires kernel_size=2, dilation=1, activation='none', and no bias.
 new inputs retains the original static-weight behavior. An omitted capture_count must occupy
 input position 5 as an empty name when the new inputs are supplied.
 The CPU and WebGPU implementations reject dynamic mode rather than ignoring these operands.
+
+Deferred state updates: when pending_state_update (same shape as state_update) and pending_count
+(int32, shape (batch_size)) are supplied, each request first shifts min(pending_count[b],
+state_update_capacity) pending input values (slots [0, n) of pending_state_update[b]) into its
+initial_state window. When state_update is produced and clamp(capture_count[b], 0,
+state_update_capacity) equals the request's sequence length, final_state for that request holds
+this post-pending window, before the request's own tokens; the caller is expected to supply the
+captured values as the next call's pending updates. Otherwise final_state is the state after the
+request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
+implementation rejects them.
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
@@ -5561,7 +5592,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               static_cast<int64_t>(1))
         .Attr("state_update_capacity",
               "Static number of compact contiguous-prefix transition values to expose per request. "
-              "Valid range is [0, 8]. capture_count is required exactly when this is positive.",
+              "Valid range is [0, 32]. capture_count is required exactly when this is positive.",
               AttributeProto::INT,
               static_cast<int64_t>(0))
         .Attr("group_size",
@@ -5644,6 +5675,27 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "base_state_update",
                "Optional state_update carrier [batch_size, state_update_capacity, total_state_channels] supplying channels [0, state_slice_offset).",
                "T", OpSchema::Optional)
+        .Input(11,
+               "pending_state_update",
+               "Optional pending transition values with the same shape as state_update that are applied to "
+               "initial_state before this call's tokens.",
+               "T", OpSchema::Optional)
+        .Input(12,
+               "pending_count",
+               "Optional device int32 tensor with shape (batch_size): number of leading pending_state_update "
+               "slots to apply per request. Required exactly when pending_state_update is present.",
+               "M", OpSchema::Optional)
+        .Input(13,
+               "tree_parent_ids",
+               "Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each "
+               "non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and "
+               "standard linear order is used; otherwise the sequence must have length <= 32 and every local "
+               "index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order). Supported on CPU "
+               "and CUDA (basic mode, dilation=1, kernel_size<=8). The CUDA EP returns an error for invalid values in "
+               "an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a "
+               "malformed sequence gets NaN in all of its output rows, its final_state equals its initial_state "
+               "(pending updates are not applied), and nothing is captured into state_update.",
+               "M", OpSchema::Optional)
         .Output(0,
                 "output",
                 "Token-major convolution output with the same shape as input.",
@@ -6229,6 +6281,17 @@ disabled, `capture_count` is ignored, `state_update` is zero-filled, and the pla
 engine that cannot emit compact updates. Omitting it preserves the conservative behavior of
 treating capture as active.
 
+Deferred state updates. The optional inputs `pending_state_update` (same layout and width as
+`state_update`) and `pending_count` (`[batch_size]` int32) must be given together and require
+`initial_state`, `final_state` and a positive C. Request b first folds its first
+`min(pending_count[b], C)` pending transitions into `initial_state` with the replay rule above, then
+runs its tokens from that state. When capture is active and covers every token of request b
+(`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
+transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
+the captured `state_update` as the next call's `pending_state_update`. Other requests write the state
+after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
+without a separate state replay pass.
+
 Recurrence, per value head, with S the [head_size_qk x head_size_v] state:
 
   S_t = exp(g_t) S_{t-1} + k_t (beta_t (v_t - exp(g_t) S_{t-1}^T k_t))^T
@@ -6295,7 +6358,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "default 64 retains recurrent execution. Default 64.",
               AttributeProto::INT, static_cast<int64_t>(64))
         .Attr("state_update_capacity",
-              "Capacity C for compact contiguous-prefix transition capture, in [0, 8]. "
+              "Capacity C for compact contiguous-prefix transition capture, in [0, 32]. "
               "0 (default) disables compact state-update outputs.",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "query", "Query or packed QKV, shaped as described above.", "T")
@@ -6333,6 +6396,25 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(10, "state_update_active",
                "CPU int32 control with shape (1). Zero disables transition capture, ignores "
                "capture_count, and produces a zero-filled state_update. Omission is conservative.",
+               "TI", OpSchema::Optional)
+        .Input(11, "pending_state_update",
+               "Deferred transitions in the state_update layout, shape (batch_size, state_update width). "
+               "Provided together with pending_count; enables the deferred state-update mode.",
+               "TS", OpSchema::Optional)
+        .Input(12, "pending_count",
+               "Number of leading pending transitions to fold into initial_state for each request, shape "
+               "(batch_size). Clamped on device to [0, state_update_capacity].",
+               "TI", OpSchema::Optional)
+        .Input(13, "tree_parent_ids",
+               "Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each "
+               "non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and "
+               "standard linear order is used; otherwise the sequence must have length <= 32 and every local "
+               "index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order), with "
+               "state_update_capacity <= 32. Supported on CPU and CUDA (head_size_qk in {64, 128, 256}); "
+               "unsupported on WebGPU. The CUDA EP returns an error for invalid values in an eager run. CUDA graph "
+               "replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN "
+               "in all of its output rows, its final_state equals its initial_state (pending transitions are not "
+               "applied), and nothing is captured into state_update.",
                "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Output, shape (total_tokens, max(num_heads_q, num_heads_v), head_size_v)", "T")
@@ -6478,11 +6560,15 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             }
           };
 
+          const bool has_tree_parent_ids = ctx.getNumInputs() > 13 && ctx.hasInput(13);
           const int64_t state_update_capacity =
               getAttribute(ctx, "state_update_capacity", static_cast<int64_t>(0));
-          if (state_update_capacity < 0 || state_update_capacity > kMaxStateWindow) {
+          if (state_update_capacity < 0 ||
+              (has_tree_parent_ids && state_update_capacity > kMaxStateWindow) ||
+              state_update_capacity > std::numeric_limits<int>::max()) {
             fail_shape_inference("GatedDeltaNet: state_update_capacity must be in [0, ",
-                                 kMaxStateWindow, "], got ", state_update_capacity);
+                                 has_tree_parent_ids ? kMaxStateWindow : std::numeric_limits<int>::max(),
+                                 "], got ", state_update_capacity);
           }
           if (ctx.getNumOutputs() > 2) {
             ONNX_NAMESPACE::TensorShapeProto capsule_shape;

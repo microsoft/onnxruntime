@@ -38,6 +38,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.EngramGate">com.microsoft.EngramGate</a>
   * <a href="#com.microsoft.ExpandDims">com.microsoft.ExpandDims</a>
   * <a href="#com.microsoft.FastGelu">com.microsoft.FastGelu</a>
+  * <a href="#com.microsoft.FastWalshHadamard">com.microsoft.FastWalshHadamard</a>
   * <a href="#com.microsoft.FusedConv">com.microsoft.FusedConv</a>
   * <a href="#com.microsoft.FusedGemm">com.microsoft.FusedGemm</a>
   * <a href="#com.microsoft.FusedMatMul">com.microsoft.FusedMatMul</a>
@@ -83,6 +84,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.MatMulNBitsQLoRAQkv">com.microsoft.MatMulNBitsQLoRAQkv</a>
   * <a href="#com.microsoft.MatMulNBitsQkv">com.microsoft.MatMulNBitsQkv</a>
   * <a href="#com.microsoft.MatMulPacked">com.microsoft.MatMulPacked</a>
+  * <a href="#com.microsoft.MatMulPackedGroup">com.microsoft.MatMulPackedGroup</a>
   * <a href="#com.microsoft.MaxpoolWithMask">com.microsoft.MaxpoolWithMask</a>
   * <a href="#com.microsoft.MoE">com.microsoft.MoE</a>
   * <a href="#com.microsoft.MoEGroupRouter">com.microsoft.MoEGroupRouter</a>
@@ -1940,7 +1942,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Add a zero-valued sink logit when no explicit head_sink is supplied.</dd>
 </dl>
 
-#### Inputs (11 - 20)
+#### Inputs (11 - 21)
 
 <dl>
 <dt><tt>query</tt> : TQuery</dt>
@@ -1965,15 +1967,15 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Total logical main sequence length minus one for each batch entry.</dd>
 <dt><tt>total_sequence_length</tt> : M</dt>
 <dd>Maximum total main sequence length, as a scalar or one-element tensor.</dd>
-<dt><tt>cos_cache</tt> (optional) : T</dt>
+<dt><tt>cos_cache</tt> (optional) : TRotary</dt>
 <dd>Rotary cosine cache [max_sequence_length, rotary_dim / 2].</dd>
-<dt><tt>sin_cache</tt> (optional) : T</dt>
+<dt><tt>sin_cache</tt> (optional) : TRotary</dt>
 <dd>Rotary sine cache [max_sequence_length, rotary_dim / 2].</dd>
 <dt><tt>position_ids</tt> (optional) : tensor(int64)</dt>
 <dd>Optional rotary positions [batch, sequence].</dd>
-<dt><tt>q_norm_weight</tt> (optional) : T</dt>
+<dt><tt>q_norm_weight</tt> (optional) : TNorm</dt>
 <dd>Optional Q RMSNorm weight [head_size].</dd>
-<dt><tt>k_norm_weight</tt> (optional) : T</dt>
+<dt><tt>k_norm_weight</tt> (optional) : TNorm</dt>
 <dd>Optional K RMSNorm weight [head_size].</dd>
 <dt><tt>head_sink</tt> (optional) : T</dt>
 <dd>Optional sink logit [num_heads]. Participates in the shared softmax denominator in both attention modes.</dd>
@@ -1983,6 +1985,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Positive finite per-channel INT8 key-cache scales [kv_num_heads * head_size].</dd>
 <dt><tt>value_scale</tt> (optional) : S</dt>
 <dd>Positive finite per-channel INT8 value-cache scales [kv_num_heads * head_size].</dd>
+<dt><tt>output_gate</tt> (optional) : T</dt>
+<dd>Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. CUDA only.</dd>
 </dl>
 
 #### Outputs (1 - 4)
@@ -2002,7 +2006,11 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 <dl>
 <dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
-<dd>Constrain auxiliary, rotary, normalization, sink, and output tensors to one element type.</dd>
+<dd>Constrain auxiliary, sink, output gate, and output tensors to one element type.</dd>
+<dt><tt>TRotary</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Rotary cache type must match T or be float32.</dd>
+<dt><tt>TNorm</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Q/K RMSNorm weight type must match T or be float32.</dd>
 <dt><tt>TQuery</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Query and key type must match T or TCache.</dd>
 <dt><tt>TValue</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
@@ -2295,6 +2303,50 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>T</tt> : tensor(float), tensor(double), tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain input and output types to float or half tensors.</dd>
+</dl>
+
+
+### <a name="com.microsoft.FastWalshHadamard"></a><a name="com.microsoft.fastwalshhadamard">**com.microsoft.FastWalshHadamard**</a>
+
+  Applies a blockwise normalized Sylvester Fast Walsh-Hadamard Transform (FWHT) along the last dimension of X. The last dimension K must be divisible by block_size N. The input is partitioned into K/N consecutive, non-overlapping blocks of size N, and an independent Sylvester Hadamard transform is applied to each block. For each block j:
+  Y_j = post_scale_j * H_N(X_j * pre_scale_j) / sqrt(N), where H_N is the recursively constructed Sylvester Hadamard matrix and * denotes elementwise multiplication. pre_scale and post_scale, when provided, are FP32 vectors of shape [K] broadcast across all leading dimensions. All scaling, butterfly operations, and normalization are computed in float32. The result is cast to the input element type.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>block_size</tt> : int (required)</dt>
+<dd>Hadamard block size (power of two in [1, 4096]) dividing the last dimension K.</dd>
+</dl>
+
+#### Inputs (1 - 3)
+
+<dl>
+<dt><tt>X</tt> : T</dt>
+<dd>Input tensor of shape [..., K].</dd>
+<dt><tt>pre_scale</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 scale/sign vector of shape [K] applied before H_block.</dd>
+<dt><tt>post_scale</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 scale/sign vector of shape [K] applied after H_block.</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>Y</tt> : T</dt>
+<dd>Transformed output tensor of shape [..., K].</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Activation type.</dd>
+<dt><tt>Tscale</tt> : tensor(float)</dt>
+<dd>FP32 rotation sign/scale type.</dd>
 </dl>
 
 
@@ -2632,6 +2684,17 @@ This version of the operator has been available since version 1 of the 'com.micr
   engine that cannot emit compact updates. Omitting it preserves the conservative behavior of
   treating capture as active.
   
+  Deferred state updates. The optional inputs `pending_state_update` (same layout and width as
+  `state_update`) and `pending_count` (`[batch_size]` int32) must be given together and require
+  `initial_state`, `final_state` and a positive C. Request b first folds its first
+  `min(pending_count[b], C)` pending transitions into `initial_state` with the replay rule above, then
+  runs its tokens from that state. When capture is active and covers every token of request b
+  (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
+  transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
+  the captured `state_update` as the next call's `pending_state_update`. Other requests write the state
+  after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
+  without a separate state replay pass.
+  
   Recurrence, per value head, with S the [head_size_qk x head_size_v] state:
   
     S_t = exp(g_t) S_{t-1} + k_t (beta_t (v_t - exp(g_t) S_{t-1}^T k_t))^T
@@ -2683,12 +2746,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>scale</tt> : float</dt>
 <dd>Output scaling factor. When 0.0 (default) uses 1/sqrt(head_size_qk).</dd>
 <dt><tt>state_update_capacity</tt> : int</dt>
-<dd>Capacity C for compact contiguous-prefix transition capture, in [0, 8]. 0 (default) disables compact state-update outputs.</dd>
+<dd>Capacity C for compact contiguous-prefix transition capture, in [0, 32]. 0 (default) disables compact state-update outputs.</dd>
 <dt><tt>update_rule</tt> : string</dt>
 <dd>One of: 'linear', 'gated', 'delta', 'gated_delta'. Default is 'gated_delta'.</dd>
 </dl>
 
-#### Inputs (1 - 11)
+#### Inputs (1 - 14)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -2713,6 +2776,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Number of leading local token transitions to capture for each request, shape (batch_size). Clamped on device to [0, min(state_update_capacity, sequence_length)]. Required exactly when state_update_capacity is positive.</dd>
 <dt><tt>state_update_active</tt> (optional) : TI</dt>
 <dd>CPU int32 control with shape (1). Zero disables transition capture, ignores capture_count, and produces a zero-filled state_update. Omission is conservative.</dd>
+<dt><tt>pending_state_update</tt> (optional) : TS</dt>
+<dd>Deferred transitions in the state_update layout, shape (batch_size, state_update width). Provided together with pending_count; enables the deferred state-update mode.</dd>
+<dt><tt>pending_count</tt> (optional) : TI</dt>
+<dd>Number of leading pending transitions to fold into initial_state for each request, shape (batch_size). Clamped on device to [0, state_update_capacity].</dd>
+<dt><tt>tree_parent_ids</tt> (optional) : TI</dt>
+<dd>Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear order is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order), with state_update_capacity <= 32. Supported on CPU and CUDA (head_size_qk in {64, 128, 256}); unsupported on WebGPU. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows, its final_state equals its initial_state (pending transitions are not applied), and nothing is captured into state_update.</dd>
 </dl>
 
 #### Outputs (1 - 3)
@@ -3255,15 +3324,21 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>ONNX TensorProto DataType for output (default 16 = BFLOAT16).</dd>
 <dt><tt>packed_type</tt> : int (required)</dt>
 <dd>Stable packed-format ID from the packed-weight format contract. Only listed IDs are supported.</dd>
+<dt><tt>trellis_desc</tt> : list of ints</dt>
+<dd>Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, 0] used for native EXL3 (111..118, 122, 123); each side is 0 (identity) or 1 with block=128, shards=1.</dd>
 </dl>
 
-#### Inputs
+#### Inputs (2 - 4)
 
 <dl>
 <dt><tt>data</tt> : T1</dt>
 <dd>2D little-endian packed weight blob [vocab_size, row_bytes].</dd>
 <dt><tt>indices</tt> : Tind</dt>
 <dd>Token indices of arbitrary rank. Negative indices and indices >= vocab_size select row 0.</dd>
+<dt><tt>trellis_pre</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 column signs/scales [K] for native EXL3 trellis-coded weights.</dd>
+<dt><tt>trellis_post</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 row signs/scales [vocab_size] for native EXL3 trellis-coded weights.</dd>
 </dl>
 
 #### Outputs
@@ -3282,6 +3357,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Output floating-point type.</dd>
 <dt><tt>Tind</tt> : tensor(int32), tensor(int64)</dt>
 <dd>Index type.</dd>
+<dt><tt>Tscale</tt> : tensor(float)</dt>
+<dd>Trellis FP32 scale type.</dd>
 </dl>
 
 
@@ -5307,7 +5384,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 ### <a name="com.microsoft.MatMulPacked"></a><a name="com.microsoft.matmulpacked">**com.microsoft.MatMulPacked**</a>
 
   Matrix multiplication Y = A @ B^T where B is a 2D block-packed weight tensor.
-  Complete dequantized weights are rounded to A's dtype before multiplication by default. CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. For F16 weights with BF16 activations, M <= 8 and N <= 256, the small-N CUDA GEMV always uses the original F16 weights regardless of this option. Prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, including when using float32 scratch buffers. Kernel reduction orders can still differ. CUDA execution requires weights in device memory.
+  For block-packed formats, complete dequantized weights are rounded to A's dtype before multiplication by default. For those formats, CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. For F16 weights with BF16 activations, M <= 8 and N <= 256, the small-N CUDA GEMV always uses the original F16 weights regardless of this option. Block-packed prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, including when using float32 scratch buffers. Trellis formats use their own factored scales and rotations with FP16-rounded rotated activations and codebook values, independent of this option; on SM89 and SM120/SM121, Trellis prefill can use FP16 partial accumulation before FP32 reduction. On SM80+ CUDA, PTQ1_0 quantizes activations per 32 elements to INT8 and accumulates in INT32 for all M, independent of this option (see the format contract). Kernel reduction orders can still differ. CUDA execution requires weights in device memory.
   Supported format IDs and their stable byte layouts are defined in the [packed-weight format contract](https://github.com/microsoft/onnxruntime/blob/main/docs/PackedWeightFormats.md).
 
 #### Version
@@ -5323,15 +5400,19 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Output dimension.</dd>
 <dt><tt>activation_type</tt> : string</dt>
 <dd>Optional epilogue activation applied after rounding Y to T1: 'none' (default), 'relu2' ('relu_squared' alias), 'silu' ('swish' alias), or 'softcap'.</dd>
+<dt><tt>input_hadamard_block_size</tt> : int</dt>
+<dd>Optional block size (power of two in [1, 4096] dividing K; 0 = none, the default) of a normalized Sylvester Fast Walsh-Hadamard Transform applied to A first, exactly as com.microsoft.FastWalshHadamard(A, input_hadamard_signs) with that block_size, including rounding the transformed A to T1. Not supported with trellis packed types.</dd>
 <dt><tt>output_dtype</tt> : int</dt>
 <dd>Optional TensorProto::DataType override for output Y (0 = same as A, 1 = FLOAT, or A's native type: 10 = FLOAT16 when A is FLOAT16, 16 = BFLOAT16 when A is BFLOAT16).</dd>
 <dt><tt>packed_type</tt> : int (required)</dt>
 <dd>Stable packed-format ID for B from the packed-weight format contract. Only listed IDs are supported.</dd>
 <dt><tt>softcap</tt> : float</dt>
 <dd>Optional logit softcap scale (> 0) applied as softcap * tanh(y / softcap) after rounding to T1.</dd>
+<dt><tt>trellis_desc</tt> : list of ints</dt>
+<dd>Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, 0] used for native EXL3 (111..118, 122, 123); each side is 0 (identity) or 1 with block=128, shards=1.</dd>
 </dl>
 
-#### Inputs (2 - 3)
+#### Inputs (2 - 6)
 
 <dl>
 <dt><tt>A</tt> : T1</dt>
@@ -5340,6 +5421,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Packed weight blob [N, row_bytes].</dd>
 <dt><tt>global_scale</tt> (optional) : Tscale</dt>
 <dd>Optional scalar FP32 multiplier for NVFP4, applied to FP32 accumulation before the output cast. BF16 CUDA prefill (M > 8) applies it in the cuBLAS GEMM epilogue, which can round one unit in the last place differently from an FP32 multiply followed by the cast.</dd>
+<dt><tt>trellis_pre</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 input signs/scales [K] for native EXL3 trellis-coded weights.</dd>
+<dt><tt>trellis_post</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 output signs/scales [N] for native EXL3 trellis-coded weights.</dd>
+<dt><tt>input_hadamard_signs</tt> (optional) : Tscale</dt>
+<dd>Optional FP32 signs/scales [K] multiplied into A before the input Hadamard (the pre_scale of FastWalshHadamard); requires input_hadamard_block_size.</dd>
 </dl>
 
 #### Outputs
@@ -5357,9 +5444,62 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>T2</tt> : tensor(uint8)</dt>
 <dd>Packed byte storage.</dd>
 <dt><tt>Tscale</tt> : tensor(float)</dt>
-<dd>Global scale type.</dd>
+<dd>Global/trellis FP32 scale type.</dd>
 <dt><tt>TOut</tt> : tensor(bfloat16), tensor(float16), tensor(float)</dt>
 <dd>Output tensor type.</dd>
+</dl>
+
+
+### <a name="com.microsoft.MatMulPackedGroup"></a><a name="com.microsoft.matmulpackedgroup">**com.microsoft.MatMulPackedGroup**</a>
+
+  Grouped native EXL3 linear projections sharing one activation input A, with optional strided last-axis concatenation of sibling projection outputs.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>K</tt> : int (required)</dt>
+<dd>Shared reduction dimension (divisible by 128).</dd>
+<dt><tt>N_list</tt> : list of ints (required)</dt>
+<dd>Output column widths for each of the G projections (1..8 entries).</dd>
+<dt><tt>activation_types</tt> : list of ints</dt>
+<dd>Optional G-entry list of epilogue activation codes (0=none, 1=relu2, 2=silu), applied after rounding each projection to T; defaults to all 0.</dd>
+<dt><tt>had_flags</tt> : list of ints (required)</dt>
+<dd>Per-projection Hadamard flags (bit 0 = HAD128_IN, bit 1 = HAD128_OUT).</dd>
+<dt><tt>input_mask</tt> : list of ints (required)</dt>
+<dd>Per-projection bitmask of optional side tensors following B_i in weights (bit 0 = trellis_pre, bit 1 = trellis_post).</dd>
+<dt><tt>output_map</tt> : list of ints (required)</dt>
+<dd>Output tensor index (0..num_outputs-1) written by each of the G projections.</dd>
+<dt><tt>packed_types</tt> : list of ints (required)</dt>
+<dd>Packed native EXL3 format IDs (111..118, 122, 123) for each of the G projections.</dd>
+</dl>
+
+#### Inputs (2 - &#8734;)
+
+<dl>
+<dt><tt>A</tt> : T</dt>
+<dd>Shared activation tensor of shape [..., K].</dd>
+<dt><tt>weights</tt> (variadic, heterogeneous) : Tw</dt>
+<dd>Concatenated per-projection tuples (B_i, [pre_i], [post_i]) matching input_mask.</dd>
+</dl>
+
+#### Outputs (1 - &#8734;)
+
+<dl>
+<dt><tt>outputs</tt> (variadic) : T</dt>
+<dd>Grouped projection output tensors.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float16), tensor(bfloat16)</dt>
+<dd>Activation and output type.</dd>
+<dt><tt>Tw</tt> : tensor(uint8), tensor(float)</dt>
+<dd>Packed weight and scale types.</dd>
 </dl>
 
 
@@ -6825,7 +6965,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. Default value is 1e-6.</dd>
 </dl>
 
-#### Inputs (8 - 23)
+#### Inputs (8 - 24)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -6874,6 +7014,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Learned per-channel relative-query scale with shape (num_heads, d_rel), applied before 'rel_clip' clipping. Currently requires 'rel_query'.</dd>
 <dt><tt>position_ids</tt> (optional) : TI64</dt>
 <dd>Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus the offset of the token within its sequence. Values must be non-negative. Only the log temperature reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.</dd>
+<dt><tt>tree_parent_ids</tt> (optional) : S</dt>
+<dd>Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position attention. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows and its K/V is not written to the cache.</dd>
 </dl>
 
 #### Outputs (1 - 3)
@@ -9184,9 +9326,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>do_rotary</tt> : int</dt>
 <dd>Whether to use rotary position embedding. Default value is 0.</dd>
 <dt><tt>kv_num_heads</tt> : int (required)</dt>
-<dd>Number of attention heads for key and value</dd>
+<dd>Positive number of attention heads for key and value.</dd>
 <dt><tt>num_heads</tt> : int (required)</dt>
-<dd>Number of attention heads for query</dd>
+<dd>Positive number of query heads. Must be divisible by kv_num_heads.</dd>
 <dt><tt>rotary_interleaved</tt> : int</dt>
 <dd>Rotary use interleaved pattern or not. Default value is 0.</dd>
 <dt><tt>scale</tt> : float</dt>
@@ -10003,6 +10145,16 @@ This version of the operator has been available since version 1 of the 'com.micr
   new inputs retains the original static-weight behavior. An omitted capture_count must occupy
   input position 5 as an empty name when the new inputs are supplied.
   The CPU and WebGPU implementations reject dynamic mode rather than ignoring these operands.
+  
+  Deferred state updates: when pending_state_update (same shape as state_update) and pending_count
+  (int32, shape (batch_size)) are supplied, each request first shifts min(pending_count[b],
+  state_update_capacity) pending input values (slots [0, n) of pending_state_update[b]) into its
+  initial_state window. When state_update is produced and clamp(capture_count[b], 0,
+  state_update_capacity) equals the request's sequence length, final_state for that request holds
+  this post-pending window, before the request's own tokens; the caller is expected to supply the
+  captured values as the next call's pending updates. Otherwise final_state is the state after the
+  request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
+  implementation rejects them.
 
 #### Version
 
@@ -10028,12 +10180,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>state_slice_offset</tt> : int</dt>
 <dd>Starting channel offset within initial_state / final_state / state_update when multiple convolutions share a packed per-layer state tensor. Default is 0.</dd>
 <dt><tt>state_update_capacity</tt> : int</dt>
-<dd>Static number of compact contiguous-prefix transition values to expose per request. Valid range is [0, 8]. capture_count is required exactly when this is positive.</dd>
+<dd>Static number of compact contiguous-prefix transition values to expose per request. Valid range is [0, 32]. capture_count is required exactly when this is positive.</dd>
 <dt><tt>total_state_channels</tt> : int</dt>
 <dd>Total channel width of final_state / state_update when packing multiple convolutions (0 = same as input channels).</dd>
 </dl>
 
-#### Inputs (5 - 11)
+#### Inputs (5 - 14)
 
 <dl>
 <dt><tt>input</tt> : T</dt>
@@ -10058,6 +10210,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional state carrier [batch_size, total_state_channels, pad] supplying channels [0, state_slice_offset).</dd>
 <dt><tt>base_state_update</tt> (optional) : T</dt>
 <dd>Optional state_update carrier [batch_size, state_update_capacity, total_state_channels] supplying channels [0, state_slice_offset).</dd>
+<dt><tt>pending_state_update</tt> (optional) : T</dt>
+<dd>Optional pending transition values with the same shape as state_update that are applied to initial_state before this call's tokens.</dd>
+<dt><tt>pending_count</tt> (optional) : M</dt>
+<dd>Optional device int32 tensor with shape (batch_size): number of leading pending_state_update slots to apply per request. Required exactly when pending_state_update is present.</dd>
+<dt><tt>tree_parent_ids</tt> (optional) : M</dt>
+<dd>Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear order is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order). Supported on CPU and CUDA (basic mode, dilation=1, kernel_size<=8). The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows, its final_state equals its initial_state (pending updates are not applied), and nothing is captured into state_update.</dd>
 </dl>
 
 #### Outputs (2 - 3)
