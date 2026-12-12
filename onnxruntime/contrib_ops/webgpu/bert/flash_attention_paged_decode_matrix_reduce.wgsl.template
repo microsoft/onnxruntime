@@ -1,0 +1,87 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// Combines the splits of FlashAttentionPagedDecodeMatrix in f32, one workgroup per query head and token. The
+// order depends only on the split index, so the result does not depend on the number of splits.
+
+#param head_size_param
+#param num_heads_param
+
+const cols: u32 = head_size_param / 4u;
+const phases: u32 = 256u / cols;
+const num_heads: u32 = num_heads_param;
+const neg_max: f32 = -3.402823466e+38f;
+
+var<workgroup> phase_max: array<f32, phases>;
+var<workgroup> phase_sum: array<f32, phases>;
+var<workgroup> phase_acc: array<vec4<f32>, 256u>;
+
+$MAIN {
+  let row = workgroup_idx;
+  if (row >= num_heads * uniforms.new_sequence_length) {
+    return;
+  }
+  let head = row / uniforms.new_sequence_length;
+  let t = row % uniforms.new_sequence_length;
+  let col = local_idx % cols;
+  let ph = local_idx / cols;
+  let n = uniforms.num_splits;
+  let base = row * n;
+  var m = neg_max;
+  for (var i = ph; i < n; i += phases) {
+    m = max(m, metadata[base + i].x);
+  }
+  if (col == 0u) {
+    phase_max[ph] = m;
+  }
+  workgroupBarrier();
+
+  var g = neg_max;
+  for (var p = 0u; p < phases; p++) {
+    g = max(g, phase_max[p]);
+  }
+  var acc = vec4<f32>(0.0f);
+  var w_sum = 0.0f;
+  for (var i = ph; i < n; i += 4u * phases) {
+    // Four splits per iteration with every load issued first. Indices past n read the last split with weight 0.
+    let i0 = min(i, n - 1u);
+    let i1 = min(i + phases, n - 1u);
+    let i2 = min(i + 2u * phases, n - 1u);
+    let i3 = min(i + 3u * phases, n - 1u);
+    let md0 = metadata[base + i0];
+    let md1 = metadata[base + i1];
+    let md2 = metadata[base + i2];
+    let md3 = metadata[base + i3];
+    let p0 = vec4<f32>(out_split_vx[(base + i0) * cols + col]);
+    let p1 = vec4<f32>(out_split_vx[(base + i1) * cols + col]);
+    let p2 = vec4<f32>(out_split_vx[(base + i2) * cols + col]);
+    let p3 = vec4<f32>(out_split_vx[(base + i3) * cols + col]);
+    let w0 = select(0.0f, md0.y * exp(md0.x - g), i < n);
+    acc += p0 * w0;
+    w_sum += w0;
+    let w1 = select(0.0f, md1.y * exp(md1.x - g), i + phases < n);
+    acc += p1 * w1;
+    w_sum += w1;
+    let w2 = select(0.0f, md2.y * exp(md2.x - g), i + 2u * phases < n);
+    acc += p2 * w2;
+    w_sum += w2;
+    let w3 = select(0.0f, md3.y * exp(md3.x - g), i + 3u * phases < n);
+    acc += p3 * w3;
+    w_sum += w3;
+  }
+  phase_acc[local_idx] = acc;
+  if (col == 0u) {
+    phase_sum[ph] = w_sum;
+  }
+  workgroupBarrier();
+
+  if (ph == 0u) {
+    var total = phase_acc[col];
+    var total_w = phase_sum[0];
+    for (var p = 1u; p < phases; p++) {
+      total += phase_acc[p * cols + col];
+      total_w += phase_sum[p];
+    }
+    output[(t * num_heads + head) * cols + col] = output_value_t(total / total_w);
+  }
+}
