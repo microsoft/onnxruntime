@@ -85,4 +85,13 @@ Status LaunchHyperConnectionLowRankMixUnfused(cublasHandle_t cublas, cudaStream_
                                               const HyperConnectionLowRankMixTensors<T>& tensors,
                                               T* hn, T* down, T* up);
 
+// Fused INT8 Tensor-Core (m16n8k32) hc8 up + PreMix + InjectPostGate prefill path (eliminates BF16 up DRAM traffic).
+size_t HyperConnectionLowRankMixFusedHc8UpScratchBytes(const HyperConnectionLowRankMixConfig& config);
+
+template <typename T>
+Status LaunchHyperConnectionLowRankMixFusedHc8Up(cudaStream_t stream,
+                                                 const HyperConnectionLowRankMixConfig& config,
+                                                 const HyperConnectionLowRankMixTensors<T>& tensors,
+                                                 const T* hn, const T* down, uint8_t* scratch);
+
 }  // namespace onnxruntime::contrib::cuda

@@ -1444,10 +1444,12 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         // tensors bound at an element offset fall back to the paths below.
         const bool w8a8_aligned = reinterpret_cast<uintptr_t>(a_data) % 16 == 0 &&
                                   reinterpret_cast<uintptr_t>(out_data) % 8 == 0;
-        // Rounding activations to INT8 is only allowed when the node asks for INT8 compute (accuracy_level 4).
+        // Rounding activations to INT8 is allowed when the node asks for INT8 compute (accuracy_level 4)
+        // or when explicitly opted in via ep.cuda.matmul_nbits_w8a8_prefill=1 on default accuracy_level 0.
         // With |a|, |w| <= 127 the INT32 accumulator cannot overflow while K <= (2^31 - 1) / 127^2.
         constexpr int kW8A8MaxK = static_cast<int>(std::numeric_limits<int32_t>::max() / (127 * 127));
-        if (w8a8_min_m > 0 && m >= w8a8_min_m && nbits_ == 8 && accuracy_level_ == 4 && k <= kW8A8MaxK &&
+        const bool w8a8_acc_ok = (accuracy_level_ == 4) || (w8a8_prefill_ && accuracy_level_ == 0);
+        if (w8a8_min_m > 0 && m >= w8a8_min_m && nbits_ == 8 && w8a8_acc_ok && k <= kW8A8MaxK &&
             !has_zero_points_ && bias_data == nullptr &&
             w8a8_aligned && !stream_is_capturing && !ctx->GetUseDeterministicCompute() &&
             FpAIntBPackingSmForKernel() == 80 &&
