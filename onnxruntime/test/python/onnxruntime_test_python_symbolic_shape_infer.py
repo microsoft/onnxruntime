@@ -1604,22 +1604,31 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
         )
         return graph, helper.make_model(graph)
 
+    def _check_group_query_attention_unknown_total_sequence_length(self, inferred):
+        """Check the shapes of a GQA node whose 'total_sequence_length' has no usable constant value.
+
+        'output_qk' then gets a new symbolic last dimension. It must not be the 32-row past_key length: with a
+        shared past/present buffer that is the cache capacity, while the kernels size 'output_qk' from the
+        run-time total_sequence_length.
+        """
+        shapes = {vi.name: self._tensor_shape(vi) for vi in inferred.graph.value_info}
+        self.assertEqual(shapes["output"], ["b", "s", 32])
+        self.assertEqual(shapes["present_key"], ["b", 2, 32, 8])
+        self.assertEqual(shapes["present_value"], ["b", 2, 32, 8])
+        output_qk = shapes["output_qk"]
+        self.assertEqual(output_qk[:3], ["b", 4, "s"])
+        self.assertIsInstance(output_qk[3], str)
+        self.assertNotIn(output_qk[3], ["", "b", "s"])
+
     def test_group_query_attention_output_qk(self):
         """
         Test that the optional 'output_qk' output of com.microsoft::GroupQueryAttention gets a shape.
-        It is (batch_size, num_heads, sequence_length, total_sequence_length), and total_sequence_length
-        falls back to the past_key cache length, which is what present_key/present_value already use.
+        It is (batch_size, num_heads, sequence_length, total_sequence_length). Here total_sequence_length is a
+        graph input, so its length is a new symbolic dimension rather than the past_key cache length.
         """
-        graph, model = self._make_group_query_attention_model(with_output_qk=True)
+        _, model = self._make_group_query_attention_model(with_output_qk=True)
         inferred = SymbolicShapeInference.infer_shapes(model, auto_merge=True)
-
-        expected_shapes = [
-            helper.make_tensor_value_info("output", TensorProto.FLOAT, ["b", "s", 32]),
-            helper.make_tensor_value_info("present_key", TensorProto.FLOAT, ["b", 2, 32, 8]),
-            helper.make_tensor_value_info("present_value", TensorProto.FLOAT, ["b", 2, 32, 8]),
-            helper.make_tensor_value_info("output_qk", TensorProto.FLOAT, ["b", 4, "s", 32]),
-        ]
-        self._check_shapes(graph, inferred.graph, expected_shapes)
+        self._check_group_query_attention_unknown_total_sequence_length(inferred)
 
     def test_group_query_attention_output_qk_constant_total_sequence_length(self):
         """
@@ -1643,19 +1652,11 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
 
         BaseGroupQueryAttentionTypeAndShapeInference in bert_defs.cc defaults total_sequence_length_value to 0
         when the input carries no data and gates the output_qk shape on 'total_sequence_length_value > 0', so 0
-        means "not provided" there. This falls back to the past_key cache length the same way an unknown value
-        does.
+        means "not provided" there. It gets a new symbolic dimension the same way a run-time value does.
         """
-        graph, model = self._make_group_query_attention_model(with_output_qk=True, total_sequence_length_value=0)
+        _, model = self._make_group_query_attention_model(with_output_qk=True, total_sequence_length_value=0)
         inferred = SymbolicShapeInference.infer_shapes(model, auto_merge=True)
-
-        expected_shapes = [
-            helper.make_tensor_value_info("output", TensorProto.FLOAT, ["b", "s", 32]),
-            helper.make_tensor_value_info("present_key", TensorProto.FLOAT, ["b", 2, 32, 8]),
-            helper.make_tensor_value_info("present_value", TensorProto.FLOAT, ["b", 2, 32, 8]),
-            helper.make_tensor_value_info("output_qk", TensorProto.FLOAT, ["b", 4, "s", 32]),
-        ]
-        self._check_shapes(graph, inferred.graph, expected_shapes)
+        self._check_group_query_attention_unknown_total_sequence_length(inferred)
 
     def test_group_query_attention_without_output_qk(self):
         """

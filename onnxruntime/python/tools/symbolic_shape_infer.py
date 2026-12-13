@@ -2682,9 +2682,9 @@ class SymbolicShapeInference:
                     vi = self.known_vi_[node.output[0]]
                     vi.CopyFrom(helper.make_tensor_value_info(node.output[0], output_dtype, query_shape))
 
-        self._infer_GroupQueryAttention_output_qk(node, output_dtype, past_shape)
+        self._infer_GroupQueryAttention_output_qk(node, output_dtype)
 
-    def _infer_GroupQueryAttention_output_qk(self, node, output_dtype, past_shape):  # noqa: N802
+    def _infer_GroupQueryAttention_output_qk(self, node, output_dtype):  # noqa: N802
         """Infer the optional 4th output (output_qk) of GroupQueryAttention.
 
         Its shape is (batch_size, num_heads, sequence_length, total_sequence_length), matching
@@ -2702,21 +2702,17 @@ class SymbolicShapeInference:
         if query_shape is None or len(query_shape) != 3:
             return
 
-        # total_sequence_length is a scalar input at index 6. It is normally a run-time value, so fall back
-        # to the cache length carried by past_key when that is available, and to a fresh symbolic dimension
-        # otherwise. past_key is the same source the present_key/present_value shapes above are taken from.
-        #
-        # Only a positive constant is usable. bert_defs.cc defaults total_sequence_length_value to 0 when the
-        # input carries no data and then gates the output_qk shape on `total_sequence_length_value > 0`, so a
-        # literal 0 there means "not provided" rather than a zero-length dimension. Treat it the same way
-        # instead of writing an empty dimension into the graph.
+        # total_sequence_length is a scalar input at index 6, and the kernels size output_qk from its run-time
+        # value. Only a positive constant is usable: bert_defs.cc defaults total_sequence_length_value to 0 when
+        # the input carries no data and only sets the output_qk shape when it is positive, so a literal 0 means
+        # "not provided" rather than a zero-length dimension. Anything else gets a fresh symbolic dimension.
+        # The past_key length is not a substitute: with a shared past/present buffer it is the cache capacity,
+        # not the number of positions attended to in this run.
         total_sequence_length = self._try_get_value(node, 6)
         if total_sequence_length is not None:
             total_sequence_length = as_scalar(total_sequence_length)
         if is_literal(total_sequence_length) and int(total_sequence_length) > 0:
             total_sequence_length = int(total_sequence_length)
-        elif past_shape is not None and len(past_shape) == 4:
-            total_sequence_length = past_shape[2]
         else:
             total_sequence_length = str(self._new_symbolic_dim_from_output(node, 3, 3))
 
