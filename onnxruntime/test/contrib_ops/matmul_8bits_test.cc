@@ -60,6 +60,10 @@ struct TestOptions8Bits {
   bool has_bias{false};
   bool disable_cpu_ep_fallback{false};
 
+  // When nonzero, the first element of every row of A is set to this value. A large outlier makes rounding the
+  // activations to INT8 lose the other elements, so a tight tolerance shows that a run kept 16-bit activations.
+  float a_row_outlier{0.0f};
+
   // When set, RunTest8Bits validates cross-session sharing of the pre-packed weights instead of
   // doing a single run. The model is run in two CPU sessions that use the same container.
   std::optional<PrepackSharingMode> prepack_sharing_mode{};
@@ -95,6 +99,11 @@ void RunTest8Bits(const TestOptions8Bits& opts,
 
   RandomValueGenerator random{1234};
   std::vector<float> input0_fp32_vals(random.Gaussian<float>(AsSpan({M, K}), 0.0f, 0.25f));
+  if (opts.a_row_outlier != 0.0f) {
+    for (int64_t m = 0; m < M; ++m) {
+      input0_fp32_vals[m * K] = opts.a_row_outlier;
+    }
+  }
   std::vector<float> input1_fp32_vals(random.Gaussian<float>(AsSpan({K, N}), 0.0f, 0.25f));
 
   int q_rows, q_cols;
@@ -626,6 +635,45 @@ TEST(MatMulNBits, BFloat16_Int8_LargeM_DequantGemm_Cuda) {
   // Group sizes other than 32 are only fpA_intB-eligible in non-compact builds.
   TestMatMul8BitsTyped<BFloat16, 600, 256, 512, 64>(abs_error, rel_error, zp_abs_error, zp_rel_error);
   TestMatMul8BitsTyped<BFloat16, 700, 256, 1024, 128>(abs_error, rel_error, zp_abs_error, zp_rel_error);
+}
+
+// The W8A8 INT8 prefill path (M >= ORT_FPA_INTB_W8A8_MIN_M) rounds activations to INT8, so it must only run for
+// accuracy_level 4 and for K small enough that the INT32 accumulator cannot overflow (K <= 133144). Rows with a large
+// outlier lose their other elements when rounded to INT8, so a tight tolerance on them shows a run kept 16-bit
+// activations; the cases on the W8A8 side use ordinary activations and a looser tolerance.
+TEST(MatMulNBits, Fp16_Int8_W8A8Prefill_Cutoffs_Cuda) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Skipping 8-bit W8A8 prefill tests on CUDA < 8.0";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_FPA_INTB_W8A8_MIN_M", "64"}}};
+  auto run = [](int64_t m, int64_t k, int64_t accuracy_level, float outlier, float abs_error, float rel_error) {
+    TestOptions8Bits opts{};
+    opts.M = m;
+    opts.N = 64;
+    opts.K = k;
+    opts.block_size = 32;
+    opts.accuracy_level = accuracy_level;
+    opts.a_row_outlier = outlier;
+    opts.output_abs_error = abs_error;
+    opts.output_rel_error = rel_error;
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultCudaExecutionProvider());
+    RunTest8Bits<MLFloat16>(opts, std::move(eps));
+  };
+  constexpr float kOutlier = 100.0f;
+  constexpr int64_t kMaxK = 133120;    // largest multiple of 64 <= 133144
+  constexpr int64_t kAboveK = 133184;  // smallest multiple of 64 > 133144
+
+  // accuracy_level 0 keeps 16-bit activations above the row cutoff.
+  run(64, 512, 0, kOutlier, 0.1f, 0.02f);
+  // accuracy_level 4: below the row cutoff, and above the K cutoff, keep 16-bit activations.
+  run(63, 512, 4, kOutlier, 0.1f, 0.02f);
+  run(64, kAboveK, 4, kOutlier, 0.5f, 0.02f);
+  // accuracy_level 4 at the row cutoff, at and below the K cutoff: the W8A8 path matches the reference.
+  run(64, 512, 4, 0.0f, 0.5f, 0.05f);
+  run(64, kMaxK, 4, 0.0f, 3.0f, 0.05f);
 }
 
 TEST(MatMulNBits, InvalidGIdx_OutOfRange_Cuda) {

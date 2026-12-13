@@ -10,6 +10,7 @@
 
 #include "contrib_ops/cpu/bert/tree_parent_ids_helper.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/decode_active_rows.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -25,6 +26,11 @@ namespace cuda {
 // to its KV cache, recurrent/conv state or state_update capture entries (a separate present/final state output
 // receives a copy of the past/initial state; pending transitions are not applied). Every ancestor walk is also
 // bounded, so even a malformed tree never reads or writes outside the sequence's tokens, cache, or state.
+//
+// Every layer of a tree-verify step consumes the same tree_parent_ids graph input. The host copy and stream
+// synchronization run once per Run and calling thread: later consumers in the same Run with the same buffers and
+// shape reuse the successful result (ThreadRunGeneration). A new Run, a different buffer or shape, or a kernel on
+// another thread validates again, and the on-device checks above still guard every launch.
 inline Status ValidateTreeParentIdsCuda(cudaStream_t stream,
                                         const char* op_name,
                                         const int32_t* d_tree_parent_ids,
@@ -44,6 +50,22 @@ inline Status ValidateTreeParentIdsCuda(cudaStream_t stream,
   if (cap_status != cudaStreamCaptureStatusNone) {
     return Status::OK();
   }
+  struct ValidatedTree {
+    uint64_t run = 0;
+    const int32_t* parents = nullptr;
+    const int32_t* cu_seqlens = nullptr;
+    int64_t batch = 0;
+    int64_t total_tokens = 0;
+    int64_t uniform_seq_len = 0;
+    bool has_tree_rows = true;
+  };
+  thread_local ValidatedTree last;
+  const uint64_t run = onnxruntime::cuda::ThreadRunGeneration();
+  if (run != 0 && last.run == run && last.parents == d_tree_parent_ids && last.cu_seqlens == d_cu_seqlens &&
+      last.batch == batch && last.total_tokens == total_tokens && last.uniform_seq_len == uniform_seq_len) {
+    if (has_tree_rows != nullptr) *has_tree_rows = last.has_tree_rows;
+    return Status::OK();
+  }
   std::vector<int32_t> h_parents(static_cast<size_t>(total_tokens));
   CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
       h_parents.data(), d_tree_parent_ids,
@@ -56,9 +78,13 @@ inline Status ValidateTreeParentIdsCuda(cudaStream_t stream,
         static_cast<size_t>(batch + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
   }
   CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
-  return tree_verify::ValidateTreeParentIdsHost(
+  bool tree_rows = true;
+  ORT_RETURN_IF_ERROR(tree_verify::ValidateTreeParentIdsHost(
       op_name, h_parents.data(), h_cu.empty() ? nullptr : h_cu.data(), batch, total_tokens, uniform_seq_len,
-      has_tree_rows);
+      &tree_rows));
+  if (has_tree_rows != nullptr) *has_tree_rows = tree_rows;
+  last = ValidatedTree{run, d_tree_parent_ids, d_cu_seqlens, batch, total_tokens, uniform_seq_len, tree_rows};
+  return Status::OK();
 }
 
 }  // namespace cuda

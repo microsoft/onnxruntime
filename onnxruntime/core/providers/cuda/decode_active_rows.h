@@ -61,4 +61,13 @@ inline const int64_t* CapturedDecodeActiveRows(cudaStream_t stream) noexcept {
   return capture == cudaStreamCaptureStatusActive ? word : nullptr;
 }
 
+// Counts the Runs that started on the calling thread. The execution provider increments it when a Run starts, so a
+// kernel can tell whether two of its calls on this thread belong to the same Run (for example to check a graph input
+// shared by every layer once per Run). Kernels that run on another thread see a different count and must not assume
+// they share a Run.
+inline uint64_t& ThreadRunGeneration() noexcept {
+  thread_local uint64_t generation = 0;
+  return generation;
+}
+
 }  // namespace onnxruntime::cuda
