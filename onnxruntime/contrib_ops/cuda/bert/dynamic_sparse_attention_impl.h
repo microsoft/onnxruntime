@@ -90,6 +90,8 @@ struct DynamicSparseAttentionData {
   T* present_value = nullptr;
   T* output = nullptr;
   float* attention_workspace = nullptr;
+  void* union_workspace = nullptr;
+  size_t union_workspace_bytes = 0;
   bool quantized_cache = false;
   bool fp16_cache = false;
   bool query_fp16 = false;

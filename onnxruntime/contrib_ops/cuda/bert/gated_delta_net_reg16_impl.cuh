@@ -1,0 +1,788 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+//
+// CK=16 register-resident-state split chunked engine for BF16 GatedDeltaNet prefill (DK=128, DV=128,
+// Bf16Precision::kBf16, kGatedDelta, scalar per-head decay, Hq == Hk, Hv % Hk == 0).
+//
+// Compared to the BT=32 SMEM-state split engine:
+//   * K1 (Prepare) runs once per (batch, key_head, 16-token chunk) and shares Q/K loads, L2 norm, and K*K^T / Q*K^T
+//     Gram products across all G = Hv / Hk value heads, emitting only QkChunk (8 KB) + G * Control (2.3 KB each).
+//     This reduces workspace traffic by ~3.4x so a 4096-token chunk fits in a single pass (< 52 MB) inside the existing
+//     64 MB workspace cap (1 pass instead of 3).
+//   * K2 (Scan) keeps each warp's [128 x 8] FP32 recurrent state entirely in MMA accumulator registers (32 regs/thread)
+//     while a dedicated producer warp prefetches QkChunk, Control, and V stripes through a 4-stage cp.async + mbarrier
+//     ring buffer, eliminating SMEM state staging and per-chunk __syncthreads() barriers.
+
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+#include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
+#include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
+#include "core/platform/env_var_utils.h"
+#include "core/providers/cuda/cuda_common.h"
+
+namespace onnxruntime {
+namespace contrib {
+namespace cuda {
+namespace gated_delta_net {
+namespace reg16 {
+
+constexpr int kS = 128;
+constexpr int kCK = 16;
+constexpr int kPrepThreads = 256;
+constexpr int kStages = 4;
+constexpr float kLog2E = 1.44269504088896341f;
+
+struct alignas(16) QkTile {
+  __nv_bfloat16 q[kCK * kS];
+  __nv_bfloat16 k[kCK * kS];
+};
+
+struct alignas(256) QkChunk {
+  __nv_bfloat16 q[kCK * kS];
+  __nv_bfloat16 k[kCK * kS];
+};
+
+struct alignas(256) Control {
+  float solve[kCK * kCK];   // (I + L)^-1 diag(beta) in TF32 MMA A-fragment order
+  float mqk[kCK * kCK];     // decayed inclusive lower Q K^T in TF32 MMA A-fragment order
+  float prefix[kCK];        // exp(G_i)
+  float suffix[kCK];        // exp(G_last - G_i)
+  uint32_t pad[32];
+};
+
+struct alignas(16) ControlTile {
+  float solve[kCK * kCK];
+  float mqk[kCK * kCK];
+  float prefix[kCK];
+  float suffix[kCK];
+};
+
+static_assert(sizeof(QkChunk) == 8192, "QkChunk size");
+static_assert(sizeof(Control) == 2304, "Control size");
+static_assert(sizeof(ControlTile) == 2176, "ControlTile size");
+
+__host__ __device__ constexpr int VectorIndex(int row, int col) { return row * kS + (col ^ (row * 8)); }
+__host__ __device__ constexpr int SquareIndex(int row, int col) {
+  return row * kCK + (col ^ (((row >> 1) & 3) * 4));
+}
+// 16x16 matrix layout in TF32 MMA m16n8k8 A-fragment order.
+__host__ __device__ constexpr int FragmentIndex(int row, int col) {
+  return (col / 8 * 32 + (row % 8) * 4 + (col % 8) / 2) * 4 + (col % 2) * 2 + row / 8;
+}
+
+template <int kDV>
+__device__ __forceinline__ int ValueIndex(int row, int col) {
+  if constexpr (kDV >= 32) {
+    return row * kDV + (col ^ ((row & 3) * 8));
+  } else if constexpr (kDV == 16) {
+    return row * kDV + (col ^ (((row >> 1) & 1) * 8));
+  } else {
+    return row * kDV + col;
+  }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint32_t SmemAddr(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ float FastEx2(float x) {
+  float y;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
+__device__ __forceinline__ uint32_t PackBf16x2(float lo, float hi) {
+  uint32_t out;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(out) : "r"(__float_as_uint(hi)), "r"(__float_as_uint(lo)));
+  return out;
+}
+
+__device__ __forceinline__ void LdsmX2(uint32_t& r0, uint32_t& r1, uint32_t a) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
+}
+
+__device__ __forceinline__ void LdsmX4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t a) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(a));
+}
+
+__device__ __forceinline__ void LdsmX4Trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t a) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(a));
+}
+
+__device__ __forceinline__ void MmaBf16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                        uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void MmaTf32(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                        uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void CpAsync16(void* dst, const void* src, int bytes) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(SmemAddr(dst)), "l"(src), "r"(bytes));
+}
+
+__device__ __forceinline__ void MbarInit(uint64_t* b, uint32_t count) {
+  asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(SmemAddr(b)), "r"(count) : "memory");
+}
+
+__device__ __forceinline__ void MbarWait(uint64_t* b, uint32_t parity) {
+  asm volatile(
+      "{\n"
+      ".reg .pred done;\n"
+      "wait_%=:\n"
+      "mbarrier.try_wait.parity.shared.b64 done, [%0], %1;\n"
+      "@!done bra wait_%=;\n"
+      "}" ::"r"(SmemAddr(b)),
+      "r"(parity)
+      : "memory");
+}
+
+__device__ __forceinline__ void MbarArrive(uint64_t* b) {
+  asm volatile("mbarrier.arrive.shared.b64 _, [%0];" ::"r"(SmemAddr(b)) : "memory");
+}
+
+__device__ __forceinline__ void MbarArriveCpAsync(uint64_t* b) {
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(SmemAddr(b)) : "memory");
+}
+
+__device__ __forceinline__ uint32_t MovmatrixTrans(uint32_t pair) {
+  uint32_t v;
+  asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
+  return v;
+}
+
+__device__ __forceinline__ void TransposeFp32(float x, float y, float& lo, float& hi) {
+  const uint32_t a = __float_as_uint(x);
+  const uint32_t b = __float_as_uint(y);
+  const uint32_t low = MovmatrixTrans(__byte_perm(a, b, 0x5410));
+  const uint32_t high = MovmatrixTrans(__byte_perm(a, b, 0x7632));
+  lo = __uint_as_float(__byte_perm(low, high, 0x5410));
+  hi = __uint_as_float(__byte_perm(low, high, 0x7632));
+}
+
+__device__ __forceinline__ void LoadBf16A(const __nv_bfloat16* p, int k, int lane, uint32_t (&a)[4]) {
+  LdsmX4(a[0], a[1], a[2], a[3],
+         SmemAddr(p + VectorIndex((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 8)));
+}
+
+__device__ __forceinline__ void LoadBf16ATrans(const __nv_bfloat16* p, int key, int lane, uint32_t (&a)[4]) {
+  LdsmX4Trans(a[0], a[1], a[2], a[3],
+              SmemAddr(p + VectorIndex((lane & 7) + (lane >> 4) * 8, key + ((lane >> 3) & 1) * 8)));
+}
+
+__device__ __forceinline__ void MatrixX(float (&acc)[4], const float* m, const float (&x)[4], int lane) {
+  float lo0, hi0, lo1, hi1;
+  TransposeFp32(x[0], x[1], lo0, hi0);
+  TransposeFp32(x[2], x[3], lo1, hi1);
+  const uint4 a0 = *reinterpret_cast<const uint4*>(m + lane * 4);
+  const uint4 a1 = *reinterpret_cast<const uint4*>(m + (32 + lane) * 4);
+  MmaTf32(acc, a0.x, a0.y, a0.z, a0.w, __float_as_uint(lo0), __float_as_uint(hi0));
+  MmaTf32(acc, a1.x, a1.y, a1.z, a1.w, __float_as_uint(lo1), __float_as_uint(hi1));
+}
+#endif
+
+template <int kG>
+struct PrepareShared {
+  QkChunk qk;
+  Control control[kG];
+  float gram[2][kCK * kCK];
+  float prefix[kG][kCK];
+  float beta[kG][kCK];
+  float lower[kG][kCK * kCK];
+  float inv[kG][kCK * kCK];
+  float sumsq[kPrepThreads / 32][kCK];
+};
+
+template <int kDV>
+struct alignas(16) ScanStage {
+  QkTile qk;
+  ControlTile control;
+  __nv_bfloat16 value[kCK * kDV];
+};
+
+template <int kDV>
+struct ScanShared {
+  ScanStage<kDV> stage[kStages];
+  uint64_t full[kStages];
+  uint64_t empty[kStages];
+};
+
+template <int kG>
+__global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKernel(
+    VariantPack<__nv_bfloat16> pack, KernelParams p, QkChunk* __restrict__ qk_out,
+    Control* __restrict__ ctl_out, int chunk_base, int chunks_per_pass) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ PrepareShared<kG> sm;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int b = blockIdx.x;
+  const int qh = blockIdx.y;
+  const int c_local = blockIdx.z;
+
+  int64_t tok_base, seq_len64;
+  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
+  const int seq_len = static_cast<int>(seq_len64);
+  if (p.state_update_tail_pass && pack.capture_count != nullptr && p.state_update_capacity > 0 &&
+      max(0, min(min(pack.capture_count[b], p.state_update_capacity), seq_len)) > 0) {
+    return;
+  }
+  if (p.short_row_tail_pass && seq_len < kChunkedMinTokens) {
+    return;
+  }
+
+  const int chunk0 = (chunk_base + c_local) * kCK;
+  if (chunk0 >= seq_len) return;
+  const int len = min(kCK, seq_len - chunk0);
+
+  const int64_t packed_stride = static_cast<int64_t>(p.num_heads_q) * kS +
+                                static_cast<int64_t>(p.num_heads_k) * kS +
+                                static_cast<int64_t>(p.num_heads_v) * kS;
+  const int64_t q_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * kS;
+  const int64_t k_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * kS;
+
+  const bool is_q = tid < kS;
+  const int col = tid & (kS - 1);
+  const __nv_bfloat16* src_base = (is_q ? pack.query : pack.key) + static_cast<int64_t>(qh) * kS + col;
+  const int64_t src_stride = is_q ? q_stride : k_stride;
+
+  float v[kCK];
+#pragma unroll
+  for (int r = 0; r < kCK; ++r) {
+    v[r] = (r < len) ? __bfloat162float(src_base[(tok_base + chunk0 + r) * src_stride]) : 0.0f;
+  }
+
+  __nv_bfloat16* dst_qk = is_q ? sm.qk.q : sm.qk.k;
+  if (p.qk_l2_norm) {
+#pragma unroll
+    for (int r = 0; r < kCK; ++r) {
+      float sq = v[r] * v[r];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+      if (lane == 0) sm.sumsq[warp][r] = sq;
+    }
+    __syncthreads();
+    const int w0 = is_q ? 0 : 4;
+    const float l2_eps = (p.gate_activation == GateActivation::kSigmoidDecay) ? 1e-6f : 1e-12f;
+#pragma unroll
+    for (int r = 0; r < kCK; ++r) {
+      const float inv =
+          rsqrtf(sm.sumsq[w0][r] + sm.sumsq[w0 + 1][r] + sm.sumsq[w0 + 2][r] + sm.sumsq[w0 + 3][r] + l2_eps);
+      dst_qk[VectorIndex(r, col)] = __float2bfloat16_rn(v[r] * inv);
+    }
+  } else {
+#pragma unroll
+    for (int r = 0; r < kCK; ++r) {
+      dst_qk[VectorIndex(r, col)] = __float2bfloat16_rn(v[r]);
+    }
+  }
+
+  if (tid < 32) {
+#pragma unroll
+    for (int j = 0; j < kG; ++j) sm.control[j].pad[tid] = 0;
+  }
+
+  // Contiguous GQA pairing matching ORT: value heads owned by key head qh are hv = qh * kG + j.
+  if (tid < kCK * kG) {
+    const int j = tid / kCK;
+    const int i = tid % kCK;
+    const int hv = qh * kG + j;
+    const int live = min(32, kCK * kG - 32 * warp);
+    const uint32_t mask = live == 32 ? 0xffffffffu : ((1u << live) - 1u);
+    float g = 0.0f;
+    float bval = 0.0f;
+    if (i < len) {
+      const int64_t gi = (tok_base + chunk0 + i) * p.num_heads_v + hv;
+      g = pack.decay != nullptr
+              ? EffectiveDecay(LoadGate<__nv_bfloat16>(pack.decay, gi, pack.gates_in_input_type),
+                               pack.a_log, pack.dt_bias, hv, p.gate_activation, p.gate_lower_bound)
+              : 0.0f;
+      bval = pack.beta != nullptr
+                 ? EffectiveBeta(LoadGate<__nv_bfloat16>(pack.beta, gi, pack.gates_in_input_type),
+                                 p.beta_activation)
+                 : 1.0f;
+    }
+    sm.beta[j][i] = bval;
+#pragma unroll
+    for (int o = 1; o < kCK; o <<= 1) {
+      const float prev = __shfl_up_sync(mask, g, o, kCK);
+      if (i >= o) g += prev;
+    }
+    sm.prefix[j][i] = g;
+    sm.control[j].prefix[i] = FastEx2(g * kLog2E);
+    const float last = __shfl_sync(mask, g, kCK - 1, kCK);
+    sm.control[j].suffix[i] = FastEx2((last - g) * kLog2E);
+  }
+  __syncthreads();
+
+  // K K^T (warp 0) and Q K^T (warp 1) on the normalized BF16 Q/K tiles.
+  if (tid < 64) {
+    const __nv_bfloat16* a = tid < 32 ? sm.qk.k : sm.qk.q;
+    float acc[2][4] = {};
+#pragma unroll
+    for (int off = 0; off < kS; off += 16) {
+      uint32_t af[4];
+      LdsmX4(af[0], af[1], af[2], af[3],
+             SmemAddr(a + VectorIndex((lane & 7) + ((lane >> 3) & 1) * 8, off + (lane >> 4) * 8)));
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        uint32_t bf[2];
+        LdsmX2(bf[0], bf[1],
+               SmemAddr(sm.qk.k + VectorIndex(n * 8 + (lane & 7), off + ((lane >> 3) & 1) * 8)));
+        MmaBf16(acc[n], af[0], af[1], af[2], af[3], bf[0], bf[1]);
+      }
+    }
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = (lane >> 2) + (i >> 1) * 8;
+        const int c = n * 8 + (lane & 3) * 2 + (i & 1);
+        sm.gram[warp][r * kCK + c] = acc[n][i];
+      }
+    }
+  }
+  __syncthreads();
+
+  for (int e = tid; e < kG * kCK * kCK; e += kPrepThreads) {
+    const int j = e / (kCK * kCK);
+    const int r = (e / kCK) % kCK;
+    const int c = e % kCK;
+    const float decay = r >= c ? FastEx2((sm.prefix[j][r] - sm.prefix[j][c]) * kLog2E) : 0.0f;
+    const float kk = r >= c ? sm.gram[0][r * kCK + c] * decay : 0.0f;
+    sm.lower[j][r * kCK + c] = r > c ? sm.beta[j][r] * kk : 0.0f;
+    sm.control[j].mqk[FragmentIndex(r, c)] = r >= c ? sm.gram[1][r * kCK + c] * decay : 0.0f;
+  }
+  __syncthreads();
+
+  // Exact forward substitution for (I + L)^-1: warp j owns value head j, lane c (0..15) owns column c.
+  if (warp < kG) {
+    const int c = lane & 15;
+    const float* lower = sm.lower[warp];
+    float* solve = sm.inv[warp];
+#pragma unroll
+    for (int r = 0; r < kCK; ++r) {
+      float val = (r == c) ? 1.0f : 0.0f;
+#pragma unroll
+      for (int j = 0; j < r; ++j) {
+        val = fmaf(-lower[r * kCK + j], solve[SquareIndex(j, c)], val);
+      }
+      if (lane < kCK) solve[SquareIndex(r, c)] = val;
+      __syncwarp();
+    }
+  }
+  __syncthreads();
+
+  for (int e = tid; e < kG * kCK * kCK; e += kPrepThreads) {
+    const int j = e / (kCK * kCK);
+    const int r = (e / kCK) % kCK;
+    const int c = e % kCK;
+    sm.control[j].solve[FragmentIndex(r, c)] = sm.inv[j][SquareIndex(r, c)] * sm.beta[j][c];
+  }
+  __syncthreads();
+
+  constexpr int kCW = static_cast<int>(sizeof(Control) / 16);
+  for (int e = tid; e < kG * kCW; e += kPrepThreads) {
+    const int j = e / kCW;
+    const int hv = qh * kG + j;
+    const int64_t ctl_idx = (static_cast<int64_t>(b) * p.num_heads_v + hv) * chunks_per_pass + c_local;
+    reinterpret_cast<uint4*>(ctl_out + ctl_idx)[e % kCW] =
+        reinterpret_cast<const uint4*>(&sm.control[j])[e % kCW];
+  }
+  const int64_t qk_idx = (static_cast<int64_t>(b) * p.num_heads_k + qh) * chunks_per_pass + c_local;
+  uint4* qd = reinterpret_cast<uint4*>(qk_out + qk_idx);
+  const uint4* qs = reinterpret_cast<const uint4*>(&sm.qk);
+#pragma unroll
+  for (int i = tid; i < static_cast<int>(sizeof(QkChunk) / 16); i += kPrepThreads) {
+    qd[i] = qs[i];
+  }
+#else
+  (void)pack;
+  (void)p;
+  (void)qk_out;
+  (void)ctl_out;
+  (void)chunk_base;
+  (void)chunks_per_pass;
+#endif
+}
+
+template <int kDV>
+__global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKernel(
+    VariantPack<__nv_bfloat16> pack, KernelParams p, const QkChunk* __restrict__ qk_in,
+    const Control* __restrict__ ctl_in, float* __restrict__ carry,
+    int chunk_base, int chunks_per_pass, int n_chunks, bool first_pass, bool last_pass) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int kNC = kDV / 8;  // consumer warps
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  auto& sm = *reinterpret_cast<ScanShared<kDV>*>(smem_raw);
+
+  const int b = blockIdx.x;
+  const int hv = blockIdx.y;
+  const int v0 = blockIdx.z * kDV;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+
+  int64_t tok_base, seq_len64;
+  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
+  const int seq_len = static_cast<int>(seq_len64);
+  if (p.state_update_tail_pass && pack.capture_count != nullptr && p.state_update_capacity > 0 &&
+      max(0, min(min(pack.capture_count[b], p.state_update_capacity), seq_len)) > 0) {
+    return;
+  }
+  if (p.short_row_tail_pass && seq_len < kChunkedMinTokens) {
+    return;
+  }
+
+  const int total_seq_chunks = (seq_len + kCK - 1) / kCK;
+  const int run_chunks = max(0, min(n_chunks, total_seq_chunks - chunk_base));
+
+  if (threadIdx.x == 0) {
+#pragma unroll
+    for (int i = 0; i < kStages; ++i) {
+      MbarInit(&sm.full[i], 32);
+      MbarInit(&sm.empty[i], kNC);
+    }
+  }
+  __syncthreads();
+
+  const int64_t packed_stride = static_cast<int64_t>(p.num_heads_q) * kS +
+                                static_cast<int64_t>(p.num_heads_k) * kS +
+                                static_cast<int64_t>(p.num_heads_v) * kS;
+  const int64_t v_in_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_v) * kS;
+  const int64_t v_out_stride = static_cast<int64_t>(p.num_heads_v) * kS;
+  const int qh = hv * p.num_heads_k / p.num_heads_v;
+
+  if (warp == kNC) {
+    // Producer warp: streams QkChunk, ControlTile, and V stripe via cp.async into the 4-stage ring.
+    constexpr int kPerRow = kDV * static_cast<int>(sizeof(__nv_bfloat16)) / 16;  // 16B transfers per V row
+    constexpr int kElPerXfer = 16 / static_cast<int>(sizeof(__nv_bfloat16));     // 8 bf16 per transfer
+    const QkChunk* qsrc = qk_in + (static_cast<int64_t>(b) * p.num_heads_k + qh) * chunks_per_pass;
+    const Control* csrc = ctl_in + (static_cast<int64_t>(b) * p.num_heads_v + hv) * chunks_per_pass;
+    const __nv_bfloat16* vsrc = pack.value + static_cast<int64_t>(hv) * kS + v0;
+
+    for (int c_local = 0; c_local < run_chunks; ++c_local) {
+      const int slot = c_local % kStages;
+      if (c_local >= kStages) {
+        MbarWait(&sm.empty[slot], ((c_local / kStages) - 1) & 1);
+      }
+      ScanStage<kDV>& st = sm.stage[slot];
+      const uint4* qs = reinterpret_cast<const uint4*>(qsrc + c_local);
+      uint4* qd = reinterpret_cast<uint4*>(&st.qk);
+#pragma unroll
+      for (int i = lane; i < static_cast<int>(sizeof(QkChunk) / 16); i += 32) {
+        CpAsync16(qd + i, qs + i, 16);
+      }
+      const uint4* cs = reinterpret_cast<const uint4*>(csrc + c_local);
+      uint4* cd = reinterpret_cast<uint4*>(&st.control);
+#pragma unroll
+      for (int i = lane; i < static_cast<int>(sizeof(ControlTile) / 16); i += 32) {
+        CpAsync16(cd + i, cs + i, 16);
+      }
+      const int chunk0 = (chunk_base + c_local) * kCK;
+#pragma unroll
+      for (int i = lane; i < kCK * kPerRow; i += 32) {
+        const int row = i / kPerRow;
+        const int col = (i % kPerRow) * kElPerXfer;
+        const int t = chunk0 + row;
+        CpAsync16(st.value + ValueIndex<kDV>(row, col),
+                  vsrc + (tok_base + (t < seq_len ? t : 0)) * v_in_stride + col,
+                  t < seq_len ? 16 : 0);
+      }
+      MbarArriveCpAsync(&sm.full[slot]);
+    }
+    return;
+  }
+
+  // Consumer warps (0 .. kNC - 1): warp owns 8 value columns and all 128 key rows of FP32 state in registers.
+  constexpr int kMT = kS / 16;  // 8 key tiles of 16
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int col = warp * 8 + t * 2;
+  const int64_t st_off = (static_cast<int64_t>(b) * p.num_heads_v + hv) * kS * kS;
+  const float* seed = first_pass ? pack.initial_state : carry;
+
+  // ORT state is V-major: [B, Hv, V, K], element (key = r, value = v0 + c) is at st_off + (v0 + c) * 128 + r.
+  float st[kMT][4];
+  if (seed != nullptr) {
+    const float* s0 = seed + st_off + static_cast<int64_t>(v0 + col) * kS;
+    const float* s1 = s0 + kS;
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+      const int key = m * 16 + g;
+      st[m][0] = s0[key];
+      st[m][1] = s1[key];
+      st[m][2] = s0[key + 8];
+      st[m][3] = s1[key + 8];
+    }
+  } else {
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+      st[m][0] = st[m][1] = st[m][2] = st[m][3] = 0.0f;
+    }
+  }
+
+  for (int c_local = 0; c_local < run_chunks; ++c_local) {
+    const int slot = c_local % kStages;
+    MbarWait(&sm.full[slot], (c_local / kStages) & 1);
+    const ScanStage<kDV>& sg = sm.stage[slot];
+    const ControlTile& ctl = sg.control;
+
+    float hist_acc[4] = {};
+    float pred[4] = {};
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+      uint32_t ka[4];
+      uint32_t qa[4];
+      LoadBf16A(sg.qk.k, m * 16, lane, ka);
+      LoadBf16A(sg.qk.q, m * 16, lane, qa);
+      const uint32_t b0 = MovmatrixTrans(PackBf16x2(st[m][0], st[m][1]));
+      const uint32_t b1 = MovmatrixTrans(PackBf16x2(st[m][2], st[m][3]));
+      MmaBf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
+      MmaBf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
+    }
+
+    const float2 v0p = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g, col)));
+    const float2 v1p = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g + 8, col)));
+
+    const float r[4] = {
+        v0p.x - ctl.prefix[g] * pred[0],
+        v0p.y - ctl.prefix[g] * pred[1],
+        v1p.x - ctl.prefix[g + 8] * pred[2],
+        v1p.y - ctl.prefix[g + 8] * pred[3],
+    };
+
+    // Delta = solve * R (exact TF32 MMA in registers).
+    float d[4] = {};
+    MatrixX(d, ctl.solve, r, lane);
+
+    // Output = scale * (diag(prefix) * Q S + mqk * Delta).
+    hist_acc[0] *= ctl.prefix[g];
+    hist_acc[1] *= ctl.prefix[g];
+    hist_acc[2] *= ctl.prefix[g + 8];
+    hist_acc[3] *= ctl.prefix[g + 8];
+    MatrixX(hist_acc, ctl.mqk, d, lane);
+
+    const int t0 = (chunk_base + c_local) * kCK + g;
+    if (t0 < seq_len) {
+      __nv_bfloat16* o0 = pack.output + (tok_base + t0) * v_out_stride + static_cast<int64_t>(hv) * kS + v0 + col;
+      *reinterpret_cast<__nv_bfloat162*>(o0) = __floats2bfloat162_rn(hist_acc[0] * p.scale, hist_acc[1] * p.scale);
+    }
+    if (t0 + 8 < seq_len) {
+      __nv_bfloat16* o1 =
+          pack.output + (tok_base + t0 + 8) * v_out_stride + static_cast<int64_t>(hv) * kS + v0 + col;
+      *reinterpret_cast<__nv_bfloat162*>(o1) = __floats2bfloat162_rn(hist_acc[2] * p.scale, hist_acc[3] * p.scale);
+    }
+
+    // S = decay * S + K^T * diag(suffix) * Delta (state stays FP32 in registers).
+    const uint32_t db0 = MovmatrixTrans(PackBf16x2(d[0] * ctl.suffix[g], d[1] * ctl.suffix[g]));
+    const uint32_t db1 = MovmatrixTrans(PackBf16x2(d[2] * ctl.suffix[g + 8], d[3] * ctl.suffix[g + 8]));
+    const float decay = ctl.prefix[kCK - 1];
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+      st[m][0] *= decay;
+      st[m][1] *= decay;
+      st[m][2] *= decay;
+      st[m][3] *= decay;
+      uint32_t af[4];
+      LoadBf16ATrans(sg.qk.k, m * 16, lane, af);
+      MmaBf16(st[m], af[0], af[1], af[2], af[3], db0, db1);
+    }
+
+    __syncwarp();
+    if (lane == 0) MbarArrive(&sm.empty[slot]);
+  }
+
+  // Write final / carry state back to V-major [B, Hv, V, K].
+  if (carry != nullptr) {
+    float* d0 = carry + st_off + static_cast<int64_t>(v0 + col) * kS;
+    float* d1 = d0 + kS;
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+      const int key = m * 16 + g;
+      d0[key] = st[m][0];
+      d1[key] = st[m][1];
+      d0[key + 8] = st[m][2];
+      d1[key + 8] = st[m][3];
+    }
+  }
+  if (last_pass && pack.final_state != nullptr) {
+    float* d0 = pack.final_state + st_off + static_cast<int64_t>(v0 + col) * kS;
+    float* d1 = d0 + kS;
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+      const int key = m * 16 + g;
+      d0[key] = st[m][0];
+      d1[key] = st[m][1];
+      d0[key + 8] = st[m][2];
+      d1[key + 8] = st[m][3];
+    }
+  }
+#else
+  (void)pack;
+  (void)p;
+  (void)qk_in;
+  (void)ctl_in;
+  (void)carry;
+  (void)chunk_base;
+  (void)chunks_per_pass;
+  (void)n_chunks;
+  (void)first_pass;
+  (void)last_pass;
+#endif
+}
+
+inline bool CanUseReg16Split(const Descriptor& desc, const Plan& plan, const VariantPack<__nv_bfloat16>& pack) {
+  static const bool enabled = onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_GDN_REG16_PREFILL", 1) != 0;
+  if (!enabled) return false;
+  if (desc.bf16_precision != Bf16Precision::kBf16) return false;
+  if (desc.update_rule != UpdateRule::kGatedDelta || desc.decay_per_key_dim) return false;
+  if (desc.head_size_qk != kS || desc.head_size_v != kS) return false;
+  if (desc.num_heads_q != desc.num_heads_k || desc.num_heads_k <= 0 || desc.num_heads_v <= 0) return false;
+  if (desc.num_heads_v % desc.num_heads_k != 0) return false;
+  const int g = desc.num_heads_v / desc.num_heads_k;
+  if (g < 1 || g > 4) return false;
+  if (desc.sm_major < 8 || pack.workspace == nullptr) return false;
+  if ((reinterpret_cast<uintptr_t>(pack.value) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(pack.workspace) & 15u) != 0) {
+    return false;
+  }
+  // Check compiled kernel image supports SM80+ (m16n8k16 bf16, m16n8k8 tf32, mbarrier).
+  static const bool cached_ok = []() {
+    cudaFuncAttributes a1{}, a2{};
+    const bool ok =
+        cudaFuncGetAttributes(&a1, GatedDeltaNetReg16PrepareKernel<2>) == cudaSuccess && a1.ptxVersion >= 80 &&
+        cudaFuncGetAttributes(&a2, GatedDeltaNetReg16ScanKernel<32>) == cudaSuccess && a2.ptxVersion >= 80;
+    if (!ok) (void)cudaGetLastError();
+    return ok;
+  }();
+  if (!cached_ok) return false;
+  // Require enough workspace for at least 1 chunk + optional carry.
+  const size_t per_chunk =
+      static_cast<size_t>(desc.batch) * (static_cast<size_t>(desc.num_heads_k) * sizeof(QkChunk) +
+                                         static_cast<size_t>(desc.num_heads_v) * sizeof(Control));
+  const size_t carry_bytes =
+      sizeof(float) * static_cast<size_t>(desc.batch) * desc.num_heads_v * kS * kS;
+  return plan.workspace_bytes >= per_chunk + carry_bytes + 512;
+}
+
+inline Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& plan,
+                                            const VariantPack<__nv_bfloat16>& pack, float scale,
+                                            cudaStream_t stream) {
+  KernelParams p{};
+  p.total_tokens = desc.total_tokens;
+  p.uniform_len = desc.batch > 0 ? desc.total_tokens / desc.batch : 0;
+  p.num_heads_q = desc.num_heads_q;
+  p.num_heads_k = desc.num_heads_k;
+  p.num_heads_v = desc.num_heads_v;
+  p.scale = scale;
+  p.gate_lower_bound = desc.gate_lower_bound;
+  p.gate_activation = desc.gate_activation;
+  p.beta_activation = desc.beta_activation;
+  p.update_rule = desc.update_rule;
+  p.qk_l2_norm = desc.qk_l2_norm;
+  p.state_update_capacity = desc.state_update_capacity;
+  p.decay_per_key_dim_flag = 0;
+  p.bf16_precision = desc.bf16_precision;
+  p.state_update_tail_pass = plan.state_update_tail_pass;
+  p.short_row_tail_pass = plan.short_row_tail_pass;
+
+  const int64_t longest =
+      desc.ragged ? desc.total_tokens
+                  : (desc.batch > 0 ? (desc.total_tokens + desc.batch - 1) / desc.batch : 0);
+  const int total_chunks = static_cast<int>((longest + kCK - 1) / kCK);
+  if (total_chunks <= 0) return Status::OK();
+
+  auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
+  const size_t per_chunk =
+      static_cast<size_t>(desc.batch) * (static_cast<size_t>(desc.num_heads_k) * sizeof(QkChunk) +
+                                         static_cast<size_t>(desc.num_heads_v) * sizeof(Control));
+  const size_t carry_bytes =
+      sizeof(float) * static_cast<size_t>(desc.batch) * desc.num_heads_v * kS * kS;
+  const size_t usable = plan.workspace_bytes > 512 ? (plan.workspace_bytes - 512) : 0;
+  const bool multi_pass = static_cast<size_t>(total_chunks) * per_chunk > usable;
+  const size_t tile_budget = multi_pass ? (usable - carry_bytes) : usable;
+  int chunks_per_pass = static_cast<int>(tile_budget / per_chunk);
+  chunks_per_pass = std::max(1, std::min(chunks_per_pass, total_chunks));
+
+  uintptr_t ws_base = reinterpret_cast<uintptr_t>(pack.workspace);
+  ws_base = align256(ws_base);
+  auto* qk_buf = reinterpret_cast<QkChunk*>(ws_base);
+  const size_t qk_bytes =
+      align256(static_cast<size_t>(desc.batch) * desc.num_heads_k * chunks_per_pass * sizeof(QkChunk));
+  auto* ctl_buf = reinterpret_cast<Control*>(ws_base + qk_bytes);
+  const size_t ctl_bytes =
+      align256(static_cast<size_t>(desc.batch) * desc.num_heads_v * chunks_per_pass * sizeof(Control));
+  float* carry = (chunks_per_pass < total_chunks) ? reinterpret_cast<float*>(ws_base + qk_bytes + ctl_bytes) : nullptr;
+
+  constexpr int kDV = 32;
+  constexpr size_t kScanSmem = sizeof(ScanShared<kDV>);
+  static std::once_flag scan_attr_flag;
+  static cudaError_t scan_attr_err = cudaSuccess;
+  std::call_once(scan_attr_flag, []() {
+    scan_attr_err = cudaFuncSetAttribute(GatedDeltaNetReg16ScanKernel<kDV>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kScanSmem));
+  });
+  if (scan_attr_err != cudaSuccess) {
+    return CUDA_CALL(scan_attr_err);
+  }
+
+  const int g = desc.num_heads_v / desc.num_heads_k;
+  const dim3 scan_grid(desc.batch, desc.num_heads_v, kS / kDV);
+  constexpr int kScanThreads = (kDV / 8 + 1) * 32;
+
+  for (int base = 0; base < total_chunks; base += chunks_per_pass) {
+    const int n = std::min(chunks_per_pass, total_chunks - base);
+    const bool first = base == 0;
+    const bool last = base + n >= total_chunks;
+    const dim3 prep_grid(desc.batch, desc.num_heads_k, n);
+    switch (g) {
+      case 1:
+        GatedDeltaNetReg16PrepareKernel<1><<<prep_grid, kPrepThreads, 0, stream>>>(
+            pack, p, qk_buf, ctl_buf, base, chunks_per_pass);
+        break;
+      case 2:
+        GatedDeltaNetReg16PrepareKernel<2><<<prep_grid, kPrepThreads, 0, stream>>>(
+            pack, p, qk_buf, ctl_buf, base, chunks_per_pass);
+        break;
+      case 3:
+        GatedDeltaNetReg16PrepareKernel<3><<<prep_grid, kPrepThreads, 0, stream>>>(
+            pack, p, qk_buf, ctl_buf, base, chunks_per_pass);
+        break;
+      case 4:
+        GatedDeltaNetReg16PrepareKernel<4><<<prep_grid, kPrepThreads, 0, stream>>>(
+            pack, p, qk_buf, ctl_buf, base, chunks_per_pass);
+        break;
+      default:
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "GatedDeltaNetReg16: unsupported GQA ratio ", g);
+    }
+    GatedDeltaNetReg16ScanKernel<kDV><<<scan_grid, kScanThreads, kScanSmem, stream>>>(
+        pack, p, qk_buf, ctl_buf, carry, base, chunks_per_pass, n, first, last);
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+  }
+  return Status::OK();
+}
+
+}  // namespace reg16
+}  // namespace gated_delta_net
+}  // namespace cuda
+}  // namespace contrib
+}  // namespace onnxruntime
