@@ -454,5 +454,171 @@ TEST(SkipGroupNormTest, SkipGroupNorm_WebGpu_BroadcastSkipSpatial) {
   }
 }
 
+namespace {
+
+struct SkipGroupNormCudaShape {
+  int64_t batch;
+  int64_t height;
+  int64_t width;
+  int64_t channels;
+  int64_t groups;
+};
+
+// The noise is rounded to a multiple of quantum when quantum is non-zero, which keeps x + skip + bias exactly
+// representable in FP16 so the reference does not have to model the rounding of S.
+std::vector<float> MakeOffsetValues(size_t count, float offset, float amplitude, float quantum, uint32_t seed) {
+  std::vector<float> values(count, offset);
+  if (amplitude != 0.0f) {
+    std::mt19937 generator(seed);
+    std::uniform_real_distribution<float> distribution(-amplitude, amplitude);
+    for (float& v : values) {
+      const float noise = distribution(generator);
+      v += quantum != 0.0f ? std::round(noise / quantum) * quantum : noise;
+    }
+  }
+  return values;
+}
+
+// Runs on the CUDA EP only, so a CPU fallback cannot hide a wrong or NaN result.
+template <typename TX>
+void RunSkipGroupNormCuda(const SkipGroupNormCudaShape& shape, SkipLayout skip_layout, bool has_bias, float x_offset,
+                          float skip_offset, float bias_offset, float amplitude, float quantum,
+                          float abs_error, float first_element_delta = 0.0f) {
+  constexpr float epsilon = 1e-5f;
+  const int64_t hw = shape.height * shape.width;
+  const std::vector<int64_t> dims{shape.batch, shape.height, shape.width, shape.channels};
+  const std::vector<int64_t> channel_dims{shape.channels};
+  std::vector<int64_t> skip_dims = dims;
+  if (skip_layout == SkipLayout::kNC) {
+    skip_dims = {shape.batch, shape.channels};
+  } else if (skip_layout == SkipLayout::kN11C) {
+    skip_dims = {shape.batch, 1, 1, shape.channels};
+  }
+  const bool skip_broadcast = skip_layout != SkipLayout::kFull;
+
+  RandomValueGenerator random{1234};
+  const size_t x_count = static_cast<size_t>(shape.batch * hw * shape.channels);
+  const size_t skip_count = skip_broadcast ? static_cast<size_t>(shape.batch * shape.channels) : x_count;
+  auto x_values = MakeOffsetValues(x_count, x_offset, amplitude, quantum, 3);
+  if (first_element_delta != 0.0f) {
+    // The first element (h = 0, w = 0) of every group, in every instance.
+    const int64_t channels_per_group = shape.channels / shape.groups;
+    for (int64_t n = 0; n < shape.batch; ++n) {
+      for (int64_t g = 0; g < shape.groups; ++g) {
+        x_values[static_cast<size_t>(n * hw * shape.channels + g * channels_per_group)] += first_element_delta;
+      }
+    }
+  }
+  const auto x = RoundTripThrough<TX>(x_values);
+  const auto skip = RoundTripThrough<TX>(MakeOffsetValues(skip_count, skip_offset, amplitude, quantum, 5));
+  const auto bias = RoundTripThrough<TX>(MakeOffsetValues(static_cast<size_t>(shape.channels), bias_offset, 0.0f, 0.0f, 0));
+  const auto gamma = random.Uniform<float>(channel_dims, 0.5f, 1.5f);
+  const auto beta = random.Uniform<float>(channel_dims, -0.5f, 0.5f);
+
+  std::vector<float> y;
+  std::vector<float> s;
+  SkipGroupNormReference(x, skip, skip_broadcast, has_bias ? &bias : nullptr, gamma, beta, shape.batch, hw,
+                         shape.channels, shape.groups, epsilon, y, s);
+
+  OpTester test("SkipGroupNorm", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<float>("epsilon", epsilon);
+  test.AddAttribute<int64_t>("groups", shape.groups);
+  test.AddAttribute<int64_t>("activation", 0);
+  test.AddAttribute<int64_t>("channels_last", 1);
+  test.AddInput<TX>("X", dims, GetTypedArray<TX>(x));
+  test.AddInput<float>("gamma", channel_dims, gamma);
+  test.AddInput<float>("beta", channel_dims, beta);
+  test.AddInput<TX>("skip", skip_dims, GetTypedArray<TX>(skip));
+  if (has_bias) {
+    test.AddInput<TX>("bias", channel_dims, GetTypedArray<TX>(bias));
+  }
+  test.AddOutput<TX>("Y", dims, GetTypedArray<TX>(y), false, 0.0f, abs_error);
+  test.AddOutput<TX>("S", dims, GetTypedArray<TX>(s), false, 0.0f, abs_error);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+// The block layout edge cases of GroupNorm_Cuda_*: hw = 1, a prime hw above 1024, hw = 1023 and a partly filled last
+// channel block. The 2048 channel shape takes the chunked path of the sum kernel.
+const std::vector<SkipGroupNormCudaShape> kSkipGroupNormCudaShapes = {
+    {1, 64, 64, 320, 32},
+    {2, 32, 32, 640, 32},
+    {1, 3, 2, 64, 32},
+    {1, 1, 1, 64, 32},
+    {1, 1, 1031, 64, 32},
+    {2, 31, 33, 192, 32},
+    {1, 3, 5, 192, 32},
+    {1, 64, 64, 2048, 32},
+};
+
+}  // namespace
+
+// x + skip + bias is constant, so the variance is zero and the output has to be exactly beta.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_ConstantRows) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const auto& shape : kSkipGroupNormCudaShapes) {
+    for (const auto layout : {SkipLayout::kFull, SkipLayout::kNC, SkipLayout::kN11C}) {
+      for (const bool has_bias : {false, true}) {
+        RunSkipGroupNormCuda<float>(shape, layout, has_bias, 41.3f, 43.7f, 2.1f, 0.0f, 0.0f, 1e-4f);
+        RunSkipGroupNormCuda<MLFloat16>(shape, layout, has_bias, 41.3f, 43.7f, 2.1f, 0.0f, 0.0f, 1e-3f);
+      }
+    }
+  }
+}
+
+// Same large-mean, tiny-variance regime as the GroupNorm test, built from the sum of x, skip and bias.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_HighOffsetTinyVariance) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const auto& shape : kSkipGroupNormCudaShapes) {
+    for (const auto layout : {SkipLayout::kFull, SkipLayout::kNC, SkipLayout::kN11C}) {
+      for (const bool has_bias : {false, true}) {
+        RunSkipGroupNormCuda<float>(shape, layout, has_bias, 500.0f, 400.0f, 100.0f, 0.03f, 0.0f, 5e-3f);
+        RunSkipGroupNormCuda<MLFloat16>(shape, layout, has_bias, 8.0f, 6.0f, 2.0f, 0.25f, 0.0625f, 0.02f);
+      }
+    }
+  }
+}
+
+// The first element of every group is about 40 standard deviations away from the rest of the group.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_FirstElementOutlier) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const auto& shape : kSkipGroupNormCudaShapes) {
+    for (const auto layout : {SkipLayout::kFull, SkipLayout::kNC, SkipLayout::kN11C}) {
+      for (const bool has_bias : {false, true}) {
+        RunSkipGroupNormCuda<float>(shape, layout, has_bias, 500.0f, 400.0f, 100.0f, 0.03f, 0.0f, 5e-3f, 1.0f);
+        RunSkipGroupNormCuda<MLFloat16>(shape, layout, has_bias, 8.0f, 6.0f, 2.0f, 0.25f, 0.0625f, 0.02f, 4.0f);
+      }
+    }
+  }
+}
+
+// A zero-centered tensor whose first element in each group is huge, so the group mean is far from most of the values.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_ZeroCenteredCornerOutlier) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const auto& shape : kSkipGroupNormCudaShapes) {
+    for (const auto layout : {SkipLayout::kFull, SkipLayout::kNC, SkipLayout::kN11C}) {
+      for (const bool has_bias : {false, true}) {
+        RunSkipGroupNormCuda<float>(shape, layout, has_bias, 0.0f, 0.0f, 0.0f, 0.01f, 0.0f, 1e-3f, 1000.0f);
+        // 1000 is not exactly representable as the FP16 sum of x, skip and bias, so the FP16 case uses 32.
+        RunSkipGroupNormCuda<MLFloat16>(shape, layout, has_bias, 0.0f, 0.0f, 0.0f, 0.03f, 0.0078125f, 0.02f, 32.0f);
+      }
+    }
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime

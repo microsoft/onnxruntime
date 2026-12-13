@@ -20,7 +20,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include "contrib_ops/cuda/diffusion/group_norm_common_base.h"
+#include "contrib_ops/cuda/diffusion/group_norm_impl.h"
 
 using namespace onnxruntime::cuda;
 
@@ -58,6 +60,14 @@ int32_t FindMaxDivisor(int32_t n, int32_t max_allowed_divisor) {
     }
   }
   return max_divisor;
+}
+
+size_t GetGroupNormWorkspaceSizeInBytes(size_t batch_size, size_t num_groups, size_t hw) {
+  // Same block count as GroupNormNHWCParams: hw is split into FindMaxDivisor(hw, 1024) equal blocks.
+  constexpr int32_t max_blocks_per_hw = 1024;
+  const size_t blocks_per_hw = static_cast<size_t>(std::max(1, FindMaxDivisor(static_cast<int32_t>(hw), max_blocks_per_hw)));
+  // A float4 partial per hw block and a float4 of merged statistics, for every (instance, group).
+  return (sizeof(float) * 4) * batch_size * num_groups * (blocks_per_hw + 1);
 }
 
 // Find proper channels per block based on a cost function: The cost is number of channels corresponding to

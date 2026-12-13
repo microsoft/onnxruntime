@@ -256,7 +256,8 @@ Status GroupNorm::ComputeInternal(OpKernelContext* context) const {
     }
   }
 
-  auto workspace = GetScratchBuffer<void>(GetGroupNormWorkspaceSizeInBytes(batch_size, num_groups_),
+  auto workspace = GetScratchBuffer<void>(GetGroupNormWorkspaceSizeInBytes(batch_size, num_groups_,
+                                                                           static_cast<size_t>(height) * width),
                                           GetComputeStream(context));
 
   utils::MLTypeCallDispatcher<GROUP_NORM_TYPES> dispatcher(input->GetElementType());

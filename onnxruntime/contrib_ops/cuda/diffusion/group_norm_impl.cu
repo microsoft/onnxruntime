@@ -48,12 +48,22 @@ void GroupNormNHWCSum(GroupNormNHWCParams<T> const& params, cudaStream_t stream)
   // The number of instances.
   grid.z = params.n;
 
-#define LAUNCH_GROUPNORM_SUM(ThreadsPerBlock, VecSize)                                               \
-  GroupNormNHWCSumKernel<T, ThreadsPerBlock, VecSize>                                                \
-      <<<grid, ThreadsPerBlock, 0, stream>>>(                                                        \
-          params.skip_workspace, params.group_sum_buffer, params.src, params.skip, params.bias,      \
-          params.channels_per_block, params.hw_per_block, params.hw, params.hwc, params.c,           \
-          params.channels_per_group, params.groups, params.groups_per_block, params.broadcast_skip); \
+  // Large hw blocks with many channels per group take the chunked path, see kGroupNormMaxValuesPerAnchor.
+  const bool chunked = static_cast<int64_t>(params.hw_per_block) * params.channels_per_group > kGroupNormMaxValuesPerAnchor;
+
+#define LAUNCH_GROUPNORM_SUM_ARGS                                                                                 \
+  params.skip_workspace, params.group_partials, params.group_stats, params.src, params.skip, params.bias,         \
+      params.channels_per_block, params.hw_per_block, params.hw, params.hwc, params.c, params.channels_per_group, \
+      params.groups, params.groups_per_block, params.broadcast_skip
+
+#define LAUNCH_GROUPNORM_SUM(ThreadsPerBlock, VecSize)                     \
+  if (chunked) {                                                           \
+    GroupNormNHWCSumKernel<T, ThreadsPerBlock, VecSize, true>              \
+        <<<grid, ThreadsPerBlock, 0, stream>>>(LAUNCH_GROUPNORM_SUM_ARGS); \
+  } else {                                                                 \
+    GroupNormNHWCSumKernel<T, ThreadsPerBlock, VecSize, false>             \
+        <<<grid, ThreadsPerBlock, 0, stream>>>(LAUNCH_GROUPNORM_SUM_ARGS); \
+  }                                                                        \
   break;
 
   // Threads_per_block is half of values in kSizes since CHANNELS_PER_THREAD = 2.
@@ -72,6 +82,14 @@ void GroupNormNHWCSum(GroupNormNHWCParams<T> const& params, cudaStream_t stream)
 }
 
 template <typename T>
+void GroupNormNHWCFinalize(GroupNormNHWCParams<T> const& params, cudaStream_t stream) {
+  constexpr int32_t kThreads = 128;
+  dim3 grid(params.groups, params.n);
+  GroupNormNHWCFinalizeKernel<kThreads><<<grid, kThreads, 0, stream>>>(
+      params.group_partials, params.group_stats, params.blocks_per_hw, params.groups);
+}
+
+template <typename T>
 void GroupNormNHWCScale(GroupNormNHWCParams<T> const& params, cudaStream_t stream) {
   dim3 grid;
 
@@ -82,13 +100,13 @@ void GroupNormNHWCScale(GroupNormNHWCParams<T> const& params, cudaStream_t strea
   // The number of instances.
   grid.z = params.n;
 
-#define LAUNCH_GROUPNORM_SCALE(ThreadsPerBlock, VecSize)                                                           \
-  GroupNormNHWCScaleKernel<T, VecSize>                                                                             \
-      <<<grid, ThreadsPerBlock, 0, stream>>>(                                                                      \
-          params.dst, params.src, params.skip, params.gamma, params.beta, params.skip_workspace,                   \
-          params.group_sum_buffer, params.epsilon, params.c, params.channels_per_block, params.channels_per_group, \
-          params.groups, params.hwc, params.inv_hw_channels_per_group, params.hw, params.hw_per_block,             \
-          params.use_silu);                                                                                        \
+#define LAUNCH_GROUPNORM_SCALE(ThreadsPerBlock, VecSize)                                                      \
+  GroupNormNHWCScaleKernel<T, VecSize>                                                                        \
+      <<<grid, ThreadsPerBlock, 0, stream>>>(                                                                 \
+          params.dst, params.src, params.skip, params.gamma, params.beta, params.skip_workspace,              \
+          params.group_stats, params.epsilon, params.c, params.channels_per_block, params.channels_per_group, \
+          params.groups, params.hwc, params.hw, params.hw_per_block,                                          \
+          params.use_silu);                                                                                   \
   break;
 
   // Threads_per_block is half of values in kSizes since CHANNELS_PER_THREAD = 2.
@@ -145,14 +163,17 @@ Status LaunchGroupNormKernel(
   }
 
   auto stream = static_cast<cudaStream_t>(ort_stream->GetHandle());
-  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(
-      params.group_sum_buffer, 0, GetGroupNormWorkspaceSizeInBytes(batch_size, num_groups), stream));
-
   GroupNormNHWCSum<T>(params, stream);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
+  // A single hw block already wrote the final statistics.
+  if (params.blocks_per_hw > 1) {
+    GroupNormNHWCFinalize<T>(params, stream);
+    CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  }
+
   DUMP_TENSOR_INIT();
-  DUMP_TENSOR("workspace", params.group_sum_buffer, batch_size, 2, num_groups);
+  DUMP_TENSOR("group_stats", reinterpret_cast<const float*>(params.group_stats), batch_size, num_groups, 4);
 
   GroupNormNHWCScale<T>(params, stream);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
