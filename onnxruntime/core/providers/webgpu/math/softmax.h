@@ -15,7 +15,7 @@ class Softmax final : public WebGpuKernel {
  public:
   Softmax(const OpKernelInfo& info) : WebGpuKernel{info} {
     opset_ = info.node().SinceVersion();
-    int64_t axis;
+    int64_t axis = 0;
     Status status = info.GetAttr<int64_t>("axis", &axis);
 
     if (status.IsOK()) {
@@ -44,7 +44,8 @@ class SoftmaxProgram final : public Program<SoftmaxProgram> {
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
-  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"packedCols", ProgramUniformVariableDataType::Int32});
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"packedCols", ProgramUniformVariableDataType::Int32},
+                                          {"rows", ProgramUniformVariableDataType::Uint32});
 
  private:
   uint32_t wg_;

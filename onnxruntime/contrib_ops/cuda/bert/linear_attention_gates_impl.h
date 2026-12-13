@@ -4,12 +4,14 @@
 #pragma once
 
 #include <cuda_fp16.h>
-#include "contrib_ops/bert/linear_attention_gates_common.h"
+#include "contrib_ops/cpu/bert/linear_attention_gates_helper.h"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
+
+using namespace onnxruntime::contrib::linear_attention_gates_helper;
 
 // decay = decay_scale * Softplus(a + dt_bias); beta = Sigmoid(b).
 // `beta` and `b` may both be nullptr; the two per-head parameter vectors are float32.
@@ -39,6 +41,20 @@ Status LaunchGatedRMSNormKernel(
     float epsilon,
     GatedRMSNormActivation activation,
     int max_threads_per_block);
+
+template <typename T>
+Status LaunchMoEGroupRouterKernel(
+    cudaStream_t stream,
+    T* output,
+    const T* logits,
+    const float* expert_bias,
+    int64_t num_rows,
+    int num_experts,
+    int n_group,
+    int topk_group,
+    int group_topk,
+    int top_k,
+    float router_sentinel);
 
 }  // namespace cuda
 }  // namespace contrib

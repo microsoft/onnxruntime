@@ -22,7 +22,6 @@ class KernelRegistryManager;
 class IExecutionProvider;
 class Node;
 #if !defined(ORT_MINIMAL_BUILD)
-class RunInstrumentationContext;
 #endif
 class Tensor;
 struct KernelCreateInfo;
@@ -65,6 +64,8 @@ bool IsMemcpyNode(const Node& node);
 // DEFAULT -> HOST_ACCESSIBLE is NOT valid (CPU cannot read device-only memory).
 bool CanSourceSatisfyTarget(const OrtDevice& src, const OrtDevice& tgt);
 
+common::Status NormalizePreallocatedOutputShape(const TensorShape& source_shape, Tensor& destination);
+
 common::Status CopyOneInputAcrossDevices(const SessionState& session_state, const std::string& input_name,
                                          const OrtValue& orig_mlvalue, OrtValue& new_mlvalue);
 
@@ -92,13 +93,7 @@ common::Status ExecuteGraph(const SessionState& session_state, FeedsFetchesManag
 #endif
                             bool only_execute_path_to_fetches = false,
                             Stream* parent_stream = nullptr,
-                            profiling::Profiler* run_profiler = nullptr
-#if !defined(ORT_MINIMAL_BUILD)
-                            ,
-                            const RunInstrumentationContext* run_instrumentation_context = nullptr);
-#else
-);
-#endif
+                            profiling::Profiler* run_profiler = nullptr);
 
 common::Status ExecuteGraph(const SessionState& session_state, FeedsFetchesManager& feeds_fetches_manager,
                             gsl::span<const OrtValue> feeds, std::vector<OrtValue>& fetches,
@@ -107,13 +102,7 @@ common::Status ExecuteGraph(const SessionState& session_state, FeedsFetchesManag
                             DeviceStreamCollectionHolder& device_stream_collection_holder,
 #endif
                             const logging::Logger& logger,
-                            profiling::Profiler* run_profiler = nullptr
-#if !defined(ORT_MINIMAL_BUILD)
-                            ,
-                            const RunInstrumentationContext* run_instrumentation_context = nullptr);
-#else
-);
-#endif
+                            profiling::Profiler* run_profiler = nullptr);
 
 #ifdef ENABLE_TRAINING
 common::Status ExecutePartialGraph(const SessionState& session_state, FeedsFetchesManager& feeds_fetches_manager,
@@ -136,13 +125,7 @@ common::Status ExecuteSubgraph(const SessionState& session_state, const FeedsFet
                                is complete. this is mainly used when the parent kernel depends on the CPU value of the
                                subgraph fetches, i.e. the loop condition*/
                                bool sync_subgraph_fetches = false,
-                               profiling::Profiler* run_profiler = nullptr
-#if !defined(ORT_MINIMAL_BUILD)
-                               ,
-                               const RunInstrumentationContext* run_instrumentation_context = nullptr);
-#else
-);
-#endif
+                               profiling::Profiler* run_profiler = nullptr);
 
 bool IsInputOnCpu(const Node& node, const KernelCreateInfo* p_kci, size_t index);
 bool IsOutputOnCpu(const Node& node, const KernelCreateInfo* p_kci, size_t index);

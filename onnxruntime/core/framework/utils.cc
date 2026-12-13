@@ -630,6 +630,23 @@ common::Status CopyOneInputAcrossDevices(const SessionState& session_state, cons
   return BatchOrCopyMLValue(session_state, copy_info, orig_mlvalue, new_mlvalue, device_stream);
 }
 
+common::Status NormalizePreallocatedOutputShape(const TensorShape& source_shape, Tensor& destination) {
+  const auto& destination_shape = destination.Shape();
+  if (destination_shape == source_shape) {
+    return Status::OK();
+  }
+
+  if (destination_shape.Size() == 1 && source_shape.Size() == 1 &&
+      (destination_shape.NumDimensions() == 0 || source_shape.NumDimensions() == 0)) {
+    destination.Reshape(source_shape);
+    return Status::OK();
+  }
+
+  return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                         "The pre-allocated output shape ", destination_shape,
+                         " does not match the computed output shape ", source_shape);
+}
+
 static common::Status CopyOutputsAcrossDevices(const SessionState& session_state,
                                                gsl::span<const OrtValue> fetches,
                                                std::vector<OrtValue>& user_fetches,
@@ -644,6 +661,10 @@ static common::Status CopyOutputsAcrossDevices(const SessionState& session_state
 #endif
 
   for (size_t idx = 0; idx < num_outputs; ++idx) {
+    if (fetches[idx].IsTensor() && user_fetches[idx].IsTensor()) {
+      ORT_RETURN_IF_ERROR(NormalizePreallocatedOutputShape(fetches[idx].Get<Tensor>().Shape(),
+                                                           *user_fetches[idx].GetMutable<Tensor>()));
+    }
 #if !defined(DISABLE_SPARSE_TENSORS)
     ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], fetches[idx], user_fetches[idx], fetch_streams[idx],
                                            &batched_data_transfers, &batched_sparse_data_transfers));
@@ -678,13 +699,7 @@ ExecuteGraphImpl(const SessionState& session_state,
 #endif
                  const bool only_execute_path_to_fetches = false,
                  Stream* parent_stream = nullptr,
-                 profiling::Profiler* run_profiler = nullptr
-#if !defined(ORT_MINIMAL_BUILD)
-                 ,
-                 const RunInstrumentationContext* run_instrumentation_context = nullptr) {
-#else
-) {
-#endif
+                 profiling::Profiler* run_profiler = nullptr) {
   const auto& feeds_fetches_info = feeds_fetches_manager.GetFeedsFetchesInfo();
   const auto& device_copy_checks = feeds_fetches_manager.GetDeviceCopyChecks();
 #ifdef ORT_ENABLE_STREAM
@@ -717,13 +732,7 @@ ExecuteGraphImpl(const SessionState& session_state,
                                   only_execute_path_to_fetches,
                                   // single thread mode
                                   single_thread_mode,
-                                  run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                                  ,
-                                  run_instrumentation_context));
-#else
-                                  ));
-#endif
+                                  run_profiler));
     ORT_RETURN_IF_ERROR(status);
   } else {
     auto feeds_to_use = feeds;
@@ -759,13 +768,7 @@ ExecuteGraphImpl(const SessionState& session_state,
                                   terminate_flag,
                                   only_execute_path_to_fetches,
                                   single_thread_mode,
-                                  run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                                  ,
-                                  run_instrumentation_context));
-#else
-                                  ));
-#endif
+                                  run_profiler));
     ORT_RETURN_IF_ERROR(status);
     InlinedVector<Stream*> fetches_streams;
     fetches_streams.reserve(feeds_fetches_info.fetches_mlvalue_idxs.size());
@@ -804,13 +807,7 @@ common::Status ExecuteGraph(const SessionState& session_state,
 #endif
                             bool only_execute_path_to_fetches,
                             Stream* parent_stream,
-                            profiling::Profiler* run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                            ,
-                            const RunInstrumentationContext* run_instrumentation_context) {
-#else
-) {
-#endif
+                            profiling::Profiler* run_profiler) {
   ORT_RETURN_IF_ERROR(utils::InitializeFeedFetchCopyInfo(session_state, feeds_fetches_manager));
 
   // finalize the copy info using the provided feeds and fetches. will update device_copy_checks in the background
@@ -822,26 +819,14 @@ common::Status ExecuteGraph(const SessionState& session_state,
                                  device_stream_collection,
                                  only_execute_path_to_fetches,
                                  parent_stream,
-                                 run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                                 ,
-                                 run_instrumentation_context);
-#else
-  );
-#endif
+                                 run_profiler);
   return retval;
 #else
   return ExecuteGraphImpl(session_state, feeds_fetches_manager, feeds, fetches, {},
                           execution_mode, terminate_flag, logger,
                           only_execute_path_to_fetches,
                           parent_stream,
-                          run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                          ,
-                          run_instrumentation_context);
-#else
-  );
-#endif
+                          run_profiler);
 #endif
 }
 
@@ -853,13 +838,7 @@ common::Status ExecuteGraph(const SessionState& session_state,
                             DeviceStreamCollectionHolder& device_stream_collection_holder,
 #endif
                             const logging::Logger& logger,
-                            profiling::Profiler* run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                            ,
-                            const RunInstrumentationContext* run_instrumentation_context) {
-#else
-) {
-#endif
+                            profiling::Profiler* run_profiler) {
   return ExecuteGraph(session_state, feeds_fetches_manager, feeds, fetches,
                       execution_mode, run_options.terminate, logger,
 #ifdef ORT_ENABLE_STREAM
@@ -867,13 +846,7 @@ common::Status ExecuteGraph(const SessionState& session_state,
 #endif
                       run_options.only_execute_path_to_fetches,
                       nullptr /* parent_stream */,
-                      run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                      ,
-                      run_instrumentation_context);
-#else
-  );
-#endif
+                      run_profiler);
 }
 
 #ifdef ENABLE_TRAINING
@@ -985,38 +958,20 @@ common::Status ExecuteSubgraph(const SessionState& session_state, const FeedsFet
                                ExecutionMode execution_mode, const bool& terminate_flag, const logging::Logger& logger,
                                Stream* parent_stream,
                                bool sync_subgraph_fetches,
-                               profiling::Profiler* run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                               ,
-                               const RunInstrumentationContext* run_instrumentation_context) {
-#else
-) {
-#endif
+                               profiling::Profiler* run_profiler) {
 #ifdef ORT_ENABLE_STREAM
   DeviceStreamCollectionHolder device_stream_collection_holder(&session_state);
   DeviceStreamCollection* device_stream_collection = device_stream_collection_holder.p_.get();
 
   auto retval = ExecuteGraphImpl(session_state, feeds_fetches_manager, feeds, fetches, fetch_allocators,
                                  execution_mode, terminate_flag, logger, device_stream_collection, false, parent_stream,
-                                 run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                                 ,
-                                 run_instrumentation_context);
-#else
-  );
-#endif
+                                 run_profiler);
   if (device_stream_collection)
     ORT_CHECK_AND_SET_RETVAL(device_stream_collection->CleanUp(false));
 #else
   auto retval = ExecuteGraphImpl(session_state, feeds_fetches_manager, feeds, fetches, fetch_allocators,
                                  execution_mode, terminate_flag, logger, false, parent_stream,
-                                 run_profiler
-#if !defined(ORT_MINIMAL_BUILD)
-                                 ,
-                                 run_instrumentation_context);
-#else
-  );
-#endif
+                                 run_profiler);
 #endif
   if (retval.IsOK() && sync_subgraph_fetches && parent_stream) {
     parent_stream->Flush();

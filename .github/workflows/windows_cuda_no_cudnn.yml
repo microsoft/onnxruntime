@@ -23,19 +23,15 @@ concurrency:
 jobs:
   build:
     name: Windows CUDA Plugin EP Build without cuDNN
-    runs-on: [
-        "self-hosted",
-        "1ES.Pool=onnxruntime-github-vs2022-latest",
-        "JobId=windows-cuda-plugin-no-cudnn-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}"
-        ]
+    runs-on: [ort-github-win-16-amd-scus-ss]
     timeout-minutes: 210
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           submodules: 'none'
 
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
           architecture: x64
@@ -45,26 +41,31 @@ jobs:
         with:
           architecture: x64
 
+      - name: Setup VCPKG Cache
+        uses: ./.github/actions/setup-vcpkg-cache
+        with:
+          key: windows-x64-cuda-no-cudnn-relwithdebinfo
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+
       - name: Install python modules
         run: python -m pip install -r .\tools\ci_build\github\windows\python\requirements.txt
         working-directory: ${{ github.workspace }}
         shell: cmd
 
-      - name: Download CUDA SDK v13.0
+      - name: Copy CUDA SDK v13.0 from runner image cache
         working-directory: ${{ runner.temp }}
         run: |
-          azcopy.exe cp --recursive "https://lotusscus.blob.core.windows.net/models/cuda_sdk/v13.0" .
+          Copy-Item -Path "C:\local\cuda_sdk\v13.0" -Destination . -Recurse -Force
           dir
         shell: pwsh
 
       - name: Prepare cuDNN SDK without runtime DLLs
         working-directory: ${{ runner.temp }}
         run: |
-          $cudnnSdkUri = "https://lotusscus.blob.core.windows.net/models/cudnn_sdk/$env:CUDNN_FOLDER"
-          azcopy.exe cp --recursive $cudnnSdkUri .
+          Copy-Item -Path "C:\local\cudnn_sdk\$env:CUDNN_FOLDER" -Destination . -Recurse -Force
           $cudnnRoot = Join-Path $env:RUNNER_TEMP $env:CUDNN_FOLDER
           if (-not (Test-Path $cudnnRoot)) {
-            Write-Error "cuDNN SDK was not downloaded to the expected folder: $cudnnRoot"
+            Write-Error "cuDNN SDK was not copied to the expected folder: $cudnnRoot"
             exit 1
           }
           Get-ChildItem -Path $cudnnRoot -Recurse -Include "cudnn*.dll" | Remove-Item -Force
@@ -145,7 +146,7 @@ jobs:
           }
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cuda-plugin-no-cudnn-build-artifacts
           path: ${{ runner.temp }}\build
@@ -154,32 +155,26 @@ jobs:
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
       ONNXRUNTIME_TEST_GPU_DEVICE_ID: '0'
-      AZCOPY_AUTO_LOGIN_TYPE: MSI
-      AZCOPY_MSI_CLIENT_ID: d712a4c7-a0cf-4e87-af75-31510eba0a8e
       CUDNN_FOLDER: 9.14.0.64_cuda13
 
   test:
     name: Windows CUDA Plugin EP Test without cuDNN
     needs: build
     timeout-minutes: 120
-    runs-on: [
-      "self-hosted",
-      "1ES.Pool=onnxruntime-github-Win2022-GPU-A10",
-      "JobId=windows-cuda-plugin-no-cudnn-test-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}"
-    ]
+    runs-on: [ort-github-win-6-a10-scus-ss]
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           submodules: 'none'
 
       - name: Download build artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cuda-plugin-no-cudnn-build-artifacts
           path: ${{ runner.temp }}\build
 
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
           architecture: x64
@@ -199,10 +194,10 @@ jobs:
         working-directory: ${{ github.workspace }}
         shell: cmd
 
-      - name: Download CUDA SDK v13.0
+      - name: Copy CUDA SDK v13.0 from runner image cache
         working-directory: ${{ runner.temp }}
         run: |
-          azcopy.exe cp --recursive "https://lotusscus.blob.core.windows.net/models/cuda_sdk/v13.0" .
+          Copy-Item -Path "C:\local\cuda_sdk\v13.0" -Destination . -Recurse -Force
           dir
         shell: pwsh
 
@@ -273,5 +268,3 @@ jobs:
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
       ONNXRUNTIME_TEST_GPU_DEVICE_ID: '0'
-      AZCOPY_AUTO_LOGIN_TYPE: MSI
-      AZCOPY_MSI_CLIENT_ID: d712a4c7-a0cf-4e87-af75-31510eba0a8e

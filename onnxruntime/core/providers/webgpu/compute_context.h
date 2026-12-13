@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -41,6 +42,7 @@ class ComputeContextBase {
 
    private:
     static const webgpu::BufferManager& Get(const ComputeContextBase& context);
+    static CommandRecordingState& GetRecording(const ComputeContextBase& context);
   };
 
   ComputeContextBase(WebGpuContext& webgpu_context,
@@ -74,7 +76,10 @@ class ComputeContextBase {
     return webgpu_context_.DeviceLimits();
   }
   inline bool HasFeature(wgpu::FeatureName feature) const {
-    return webgpu_context_.DeviceHasFeature(feature);
+    return ep_.DeviceHasFeature(feature);
+  }
+  inline bool HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName feature) const {
+    return webgpu_context_.Instance().HasWGSLLanguageFeature(feature);
   }
   inline const wgpu::AdapterPropertiesSubgroupMatrixConfigs& SubgroupMatrixConfigs() const {
     return webgpu_context_.SubgroupMatrixConfigs();
@@ -122,24 +127,34 @@ class ComputeContextBase {
     return ep_.EnableMatmulFp32Accumulation();
   }
 
+  inline std::optional<MatMulAlgorithm> ForcedMatMulAlgorithm() const {
+    return ep_.ForcedMatMulAlgorithm();
+  }
+
   //
   // Get the logger.
   //
+  inline const auto& Logger() const {
 #if defined(ORT_USE_EP_API_ADAPTERS)
-  inline const onnxruntime::ep::adapter::Logger& Logger() const {
     return ep_.GetEpLogger();
-  }
 #else
-  inline const logging::Logger& Logger() const {
     return *ep_.GetLogger();
-  }
 #endif
+  }
 
   //
   // Run a compute shader program.
   //
   inline Status RunProgram(const ProgramBase& program) {
     return webgpu_context_.Run(*this, program);
+  }
+
+  inline Status FlushAndWaitChecked() {
+    return webgpu_context_.FlushAndWaitChecked(ep_.BufferManager(), ep_.Recording());
+  }
+
+  inline Status RunAndWaitChecked(const std::function<Status()>& enqueue) {
+    return webgpu_context_.RunAndWaitChecked(ep_.BufferManager(), ep_.Recording(), enqueue);
   }
 
  protected:
@@ -216,13 +231,10 @@ class ComputeContext final : public ComputeContextBase {
   //
   // This method creates a tensor of the given data type and shape, using the WebGPU allocator.
   // The tensor owns the underlying WebGPU storage buffer.
+  // In the plugin, the temp-space allocator is the existing Session device allocator,
+  // not an Env shared allocator or a new allocator created for each tensor.
   //
-  template <typename TensorShapeType>
-  Tensor CreateGPUTensor(MLDataType data_type, TensorShapeType&& shape) {
-    AllocatorPtr allocator;
-    ORT_THROW_IF_ERROR(kernel_context_.GetTempSpaceAllocator(&allocator));
-    return {data_type, std::forward<TensorShapeType>(shape), allocator};
-  }
+  Tensor CreateGPUTensor(MLDataType data_type, const TensorShape& shape);
 
   //
   // Copy data from a tensor to another tensor.
@@ -237,11 +249,8 @@ class ComputeContext final : public ComputeContextBase {
   // Fill a GPU tensor with zeros.
   //
   inline void FillZero(Tensor& dst) {
-    ORT_THROW_IF_ERROR(webgpu_context_.EncodeDeferredDispatches());
-    webgpu_context_.EndComputePass();
-    auto& command_encoder = webgpu_context_.GetCommandEncoder();
     WGPUBuffer buffer = reinterpret_cast<WGPUBuffer>(dst.MutableDataRaw());
-    command_encoder.ClearBuffer(buffer, 0, dst.SizeInBytes());
+    webgpu_context_.ClearBuffer(buffer, dst.SizeInBytes(), ep_.Recording());
   }
 
  private:

@@ -4,7 +4,6 @@
 #pragma once
 
 #include <atomic>
-#include <memory>
 #include "core/providers/cuda/cuda_kernel.h"
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
 #include "contrib_ops/cuda/bert/attention_kernel_options.h"
@@ -16,12 +15,17 @@ namespace cuda {
 using namespace onnxruntime::cuda;
 
 // T is the activation type (float16 / bfloat16). TCACHE is the paged KV cache element type:
-// the same as T for an unquantized cache, or int8_t / Float8E4M3FN for a quantized one.
+// the same as T for an unquantized cache, or int8_t / Float8E4M3FN for a quantized one. BFloat16
+// activations with an MLFloat16 cache are supported only by the relative-position (rel_query) path.
 template <typename T, typename TCACHE>
 class PagedAttention final : public CudaKernel {
  public:
   PagedAttention(const OpKernelInfo& info);
   Status ComputeInternal(OpKernelContext* context) const override;
+
+ private:
+  // Non-relative-position path. Never instantiated for <BFloat16, MLFloat16>.
+  Status ComputeStandard(OpKernelContext* context) const;
 
  protected:
   int num_heads_;     // number of attention heads
@@ -45,6 +49,12 @@ class PagedAttention final : public CudaKernel {
   bool is_latent_kv_;
   int v_head_size_;
   int rotary_offset_;
+  float qk_clip_{0.0f};
+  float rel_clip_{0.0f};
+  bool v_rms_norm_{false};
+  float v_rms_norm_epsilon_{1e-6f};
+  float log_scale_floor_{0.0f};
+  float log_scale_alpha_{0.0f};
   bool has_explicit_scale_;
   bool disable_flash_attention_;
   bool disable_memory_efficient_attention_;
@@ -64,10 +74,13 @@ class PagedAttention final : public CudaKernel {
   // for every cuDNN attention path in the CUDA EP.
   bool enable_cudnn_paged_;
   bool auto_enable_cudnn_paged_;
+  bool skip_input_sanitizer_;
+  bool bf16_tc_supported_{false};
   // -1 = not yet resolved, 0 = the kernel needs more shared memory than this device allows,
   // 1 = it fits. Resolved once per node because it only depends on head_size / group size.
   mutable std::atomic<int> xqa_shared_memory_ok_{-1};
   mutable std::atomic<int> xqa_spec_dec_shared_memory_ok_{-1};
+  int xqa_shared_memory_limit_for_test_;
   // No node-scalar latch for cuDNN paged: the graph cache in cudnn_flash_attention.cc is
   // thread_local and keyed on the full PagedGraphParams (shape + handle), so buildability is a
   // per-(thread, shape) property, not a per-node one. ComputeInternal calls try_build_paged_graph

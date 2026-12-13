@@ -1297,6 +1297,7 @@ class Initializer {
   Initializer* this_ptr_;
 };
 
+// Retained for source and provider vtable ABI compatibility. New code should use KernelPilot.
 class RunInstrumentationContext final {
  public:
   const std::string& RequestId() const { return g_host->RunInstrumentationContext__RequestId(this); }
@@ -1360,6 +1361,9 @@ struct OpKernelContext final {
   Stream* GetComputeStream() const { return g_host->OpKernelContext__GetComputeStream(this); }
   const RunInstrumentationContext* GetRunInstrumentationContext() const {
     return g_host->OpKernelContext__GetRunInstrumentationContext(this);
+  }
+  KernelPilot* GetKernelPilot() const {
+    return g_host->OpKernelContext__GetKernelPilot(this);
   }
 
   PROVIDER_DISALLOW_ALL(OpKernelContext)
@@ -1494,6 +1498,7 @@ class SessionState {
 struct Tensor final {
   static std::unique_ptr<Tensor> CreateDefault() { return g_host->Tensor__construct_default(); }
   static std::unique_ptr<Tensor> Create(MLDataType p_type, const TensorShape& shape, std::shared_ptr<IAllocator> allocator) { return g_host->Tensor__construct(p_type, shape, std::move(allocator)); }
+  static std::unique_ptr<Tensor> Create(MLDataType p_type, const TensorShape& shape, std::shared_ptr<IAllocator> allocator, Stream* stream) { return g_host->Tensor__construct_on_stream(p_type, shape, std::move(allocator), stream); }
   static std::unique_ptr<Tensor> Create(MLDataType p_type, const TensorShape& shape, void* p_data, const OrtMemoryInfo& alloc, ptrdiff_t offset = 0) { return g_host->Tensor__construct(p_type, shape, p_data, alloc, offset); }
 
   static void operator delete(void* p) noexcept { g_host->Tensor__operator_delete(reinterpret_cast<Tensor*>(p)); }
@@ -1765,6 +1770,12 @@ struct OrtSessionOptions final {
 
   bool GetEnableProfiling() const {
     return onnxruntime::g_host->SessionOptions__GetEnableProfiling(this);
+  }
+
+  void GetEpContextDataCallbacks(OrtReadNamedBufferFunc* read_func, void** read_state,
+                                 OrtWriteNamedBufferFunc* write_func, void** write_state) const {
+    onnxruntime::g_host->SessionOptions__GetEpContextDataCallbacks(this, read_func, read_state,
+                                                                   write_func, write_state);
   }
   PROVIDER_DISALLOW_ALL(OrtSessionOptions)
 };

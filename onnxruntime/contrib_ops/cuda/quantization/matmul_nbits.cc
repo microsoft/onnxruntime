@@ -5,8 +5,23 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>  // NOLINT(build/c++17)
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <corecrt_startup.h>
+#endif
 
 #include "core/common/status.h"
 #include "core/common/float16.h"
@@ -22,6 +37,7 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_preprocessors.h"
 #include "contrib_ops/cuda/llm/common/cuda_runtime_utils.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_sm90_validation.h"
+#include "contrib_ops/cuda/quantization/matmul_nbits_tactic_cache.h"
 #endif
 #include "contrib_ops/cuda/llm/common/logger.h"
 #include "contrib_ops/cpu/quantization/matmul_nbits_helper.h"
@@ -77,6 +93,15 @@ Status MatMulNBits<T>::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr
                                /*out*/ bool& is_packed,
                                /*out*/ PrePackedWeights* /*prepacked_weights*/) {
   is_packed = false;
+  if (tensor.Shape().Size() == 0) {
+    // Reject empty weights before fpA_intB prepacking can read their buffer.
+    if (input_idx == MatMulNBits_Input_B) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "CUDA MatMulNBits does not support empty B weights yet.");
+    }
+    // Leave empty quantization parameters for runtime validation: B may be a runtime input.
+    return Status::OK();
+  }
   constexpr int kInputIndexGroupIndex = 4;
   if (input_idx == kInputIndexGroupIndex) {
     const int64_t k_blocks = K_ / block_size_ + (K_ % block_size_ != 0);
@@ -115,6 +140,157 @@ using onnxruntime::llm::kernels::weight_only::GemmPluginProfilerManager;
 using onnxruntime::llm::kernels::weight_only::WeightOnlyGroupwiseQuantGemmPluginProfiler;
 using onnxruntime::llm::kernels::weight_only::WeightTypeId;
 static GemmPluginProfilerManager<WeightOnlyGroupwiseQuantGemmPluginProfiler> s_profilerManager;
+
+namespace {
+// Process-global registry of persistent tactic caches, keyed by their resolved file location so that
+// identical shapes are tuned once and reused across sessions and nodes that share a location.
+struct GlobalTacticCacheRegistry {
+  std::mutex mutex;
+  std::unordered_map<std::string, std::shared_ptr<onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache>> caches;
+};
+
+GlobalTacticCacheRegistry& GetGlobalTacticCacheRegistry() {
+  // Leaked on purpose: a CUDA EP owned by another static may be destroyed after this library's statics.
+  static auto* registry = new GlobalTacticCacheRegistry();
+  return *registry;
+}
+
+bool IsWindowsDllShutdownInProgress() {
+#if defined(_WIN32)
+  using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)();
+  static const auto rtl_dll_shutdown_in_progress = reinterpret_cast<RtlDllShutdownInProgressFn>(
+      ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress"));
+  return rtl_dll_shutdown_in_progress != nullptr && rtl_dll_shutdown_in_progress() != 0;
+#else
+  return false;
+#endif
+}
+
+void FlushAllTacticCaches(bool log_failures, bool allow_blocking) {
+  if (IsWindowsDllShutdownInProgress()) {
+    return;
+  }
+  try {
+    auto& registry = GetGlobalTacticCacheRegistry();
+    std::vector<std::shared_ptr<onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache>> caches;
+    {
+      std::unique_lock<std::mutex> lock(registry.mutex, std::defer_lock);
+      if (allow_blocking) {
+        lock.lock();
+      } else if (!lock.try_lock()) {
+        return;
+      }
+      caches.reserve(registry.caches.size());
+      for (const auto& entry : registry.caches) {
+        caches.push_back(entry.second);
+      }
+    }
+    // Flush outside the registry lock so file I/O never blocks session creation on another thread.
+    for (const auto& cache : caches) {
+      if (cache == nullptr) {
+        continue;
+      }
+      if (IsWindowsDllShutdownInProgress()) {
+        return;
+      }
+      try {
+        auto status = allow_blocking ? cache->Flush() : cache->TryFlush();
+        if (!status.IsOK() && log_failures) {
+          ORT_LLM_LOG_WARNING("Failed to flush MatMulNBits gemm tactic cache: " + status.ErrorMessage());
+        }
+      } catch (...) {
+        // Swallow: cache persistence is best-effort and must not escape teardown.
+      }
+    }
+  } catch (...) {
+    // Registry snapshot allocation must not escape teardown either.
+  }
+}
+
+void OnProcessExitFlushTacticCaches() {
+  FlushAllTacticCaches(/*log_failures*/ false, /*allow_blocking*/ false);
+}
+
+void RegisterProcessExitTacticCacheFlusher() {
+#if defined(_WIN32)
+  // Static destructors in a Windows DLL run during DLL_PROCESS_DETACH, after ExitProcess has
+  // already stopped worker threads (which may still hold a registry or cache mutex). Register a
+  // process-wide CRT exit callback instead so live sessions save during exit() before worker
+  // threads are stopped, and pin the DLL so the callback address stays valid if the provider is
+  // unloaded earlier.
+  static std::once_flag once;
+  std::call_once(once, []() {
+    HMODULE module = nullptr;
+    if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                             reinterpret_cast<LPCWSTR>(&OnProcessExitFlushTacticCaches), &module)) {
+      _crt_atexit(&OnProcessExitFlushTacticCaches);
+    }
+  });
+#endif
+}
+
+// Saves tactics of sessions still alive at process exit / module unload without blocking during
+// Windows DLL shutdown. Does not log: the default logger may be gone.
+struct ExitTacticCacheFlusher {
+  ~ExitTacticCacheFlusher() { FlushAllTacticCaches(/*log_failures*/ false, /*allow_blocking*/ false); }
+};
+ExitTacticCacheFlusher s_exit_tactic_cache_flusher;
+}  // namespace
+
+// Returns the process-global cache for `file_path` (creating, loading, and registering it on first
+// use). Returns nullptr when the location is already bound to a different GPU's signature (e.g. one
+// explicit prefix shared by heterogeneous devices). When `load` is set, an existing cache is re-read
+// if the file changed since it was last loaded or written, so each new session starts from the
+// latest file. Tactics are only staged in memory while sessions run; the disk write happens in
+// FlushMatMulNBitsTacticCaches() when a session closes.
+static std::shared_ptr<onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache> GetGlobalMatMulNBitsTacticCache(
+    std::string file_path, onnxruntime::llm::gemm_cache::HardwareSignature signature, bool load) {
+  using onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache;
+  auto& registry = GetGlobalTacticCacheRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  auto it = registry.caches.find(file_path);
+  if (it != registry.caches.end()) {
+    if (!it->second->Signature().StrictMatches(signature)) {
+      ORT_LLM_LOG_WARNING("fpA_intB tactic cache " + file_path +
+                          " is already used by a different GPU in this process; persistence is disabled for " +
+                          signature.device_name);
+      return nullptr;
+    }
+    if (load) {
+      static_cast<void>(it->second->ReloadIfChanged());
+    }
+    return it->second;
+  }
+
+  RegisterProcessExitTacticCacheFlusher();
+  auto cache = std::make_shared<MatMulNBitsTacticCache>(file_path, std::move(signature));
+  auto status = cache->Load();
+  static_cast<void>(status);  // A missing/mismatched file simply yields an empty cache.
+  registry.caches.emplace(std::move(file_path), cache);
+  return cache;
+}
+
+// Flushes every registered tactic cache to disk when a session closes. This is the only place tuned
+// tactics reach disk, which keeps file I/O off session creation and inference. Best-effort and
+// dirty-guarded (Flush() is a no-op when nothing new was staged), so calling it once per CUDA EP
+// teardown is cheap even when several sessions share the process. Safe to call from a destructor:
+// never throws.
+void FlushMatMulNBitsTacticCaches() {
+  FlushAllTacticCaches(/*log_failures*/ true, /*allow_blocking*/ true);
+}
+
+void FlushMatMulNBitsTacticCachesForShutdown() {
+  FlushAllTacticCaches(/*log_failures*/ false, /*allow_blocking*/ false);
+}
+
+std::shared_ptr<onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache> GetGlobalMatMulNBitsTacticCacheForTesting(
+    std::string file_path, onnxruntime::llm::gemm_cache::HardwareSignature signature, bool load) {
+  return GetGlobalMatMulNBitsTacticCache(std::move(file_path), std::move(signature), load);
+}
+
+std::unique_lock<std::mutex> LockMatMulNBitsTacticCacheRegistryForTesting() {
+  return std::unique_lock<std::mutex>(GetGlobalTacticCacheRegistry().mutex);
+}
 
 constexpr auto kScaleAndZeros = cutlass::WeightOnlyQuantOp::FINEGRAINED_SCALE_AND_ZEROS;
 constexpr auto kScaleOnly = cutlass::WeightOnlyQuantOp::FINEGRAINED_SCALE_ONLY;
@@ -202,6 +378,7 @@ bool CheckFpAIntBEligibility(int32_t input0_elem_type, int64_t N, int64_t K,
 
   return true;
 }
+#endif
 
 std::optional<int64_t> ComputeMatMulNBitsLeadingDimProduct(gsl::span<const int64_t> input_a_shape) {
   if (input_a_shape.empty()) {
@@ -282,12 +459,25 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
     return std::nullopt;
   }
   const int32_t input0_elem_type = type_proto->tensor_type().elem_type();
+  const size_t element_size =
+      input0_elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT
+          ? sizeof(float)
+      : input0_elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ||
+              input0_elem_type == ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16
+          ? sizeof(uint16_t)
+          : 0;
+  if (element_size == 0) {
+    return std::nullopt;
+  }
 
   const int64_t N = get_attr("N", 0);
   const int64_t K = get_attr("K", 0);
   const int64_t nbits = get_attr("bits", 0);
   const int64_t block_size = get_attr("block_size", 0);
   const int64_t weight_prepacked = get_attr("weight_prepacked", kMatMulNBitsWeightNotPrepacked);
+  if (nbits != 2 && nbits != 4 && nbits != 8) {
+    return std::nullopt;
+  }
 
   constexpr int kInputIndexGroupIndex = 4;
   constexpr int kInputIndexZeroPoints = 3;
@@ -302,6 +492,38 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
                         input_defs[kInputIndexBias] != nullptr &&
                         input_defs[kInputIndexBias]->Exists();
 
+  const auto estimate_legacy_route = [&]() -> std::optional<Level1MemoryEstimate> {
+    if (weight_prepacked != kMatMulNBitsWeightNotPrepacked) {
+      return std::nullopt;
+    }
+
+    // The fused legacy helpers decide at launch time whether they can run.
+    // Reserve the dequantize+GEMM catch-all so every reachable legacy route
+    // remains covered without duplicating those kernel predicates.
+    // Keep env defaults and clamping identical to the constructor's legacy
+    // N-chunk policy; the fpA-only M-chunk session option does not apply here.
+    int64_t chunk_target_rows =
+        ParseEnvironmentVariableWithDefault<int64_t>(
+            kChunkSizeEnvVar, kDefaultChunkTargetRows);
+    if (chunk_target_rows < 1) {
+      chunk_target_rows = kDefaultChunkTargetRows;
+    }
+    const bool force_chunked =
+        ParseEnvironmentVariableWithDefault<int>(kForceChunkedEnvVar, 0) != 0;
+    const auto legacy_plan = ComputeMatMulNBitsLegacyWorkspacePlan(
+        N, K, block_size, element_size,
+        /*can_chunk=*/!has_g_idx, force_chunked, chunk_target_rows);
+    if (!legacy_plan.has_value()) {
+      return std::nullopt;
+    }
+
+    Level1MemoryEstimate legacy_estimate;
+    legacy_estimate.runtime_workspace_bytes =
+        legacy_plan->workspace_bytes;
+    return legacy_estimate;
+  };
+
+#if USE_FPA_INTB_GEMM
   const int device_sm = device_prop.major * 10 + device_prop.minor;
 
   const std::string fpa_intb_gemm =
@@ -315,7 +537,7 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       input0_elem_type, N, K, nbits, block_size, weight_prepacked,
       has_zero_points, has_g_idx, has_bias, device_sm, fpa_intb_option);
   if (!fpa_intb_eligible) {
-    return std::nullopt;
+    return estimate_legacy_route();
   }
 
   auto estimate = ComputeMatMulNBitsPrepackMemoryEstimate(
@@ -333,9 +555,32 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
     const std::vector<int> profile_m =
         WeightOnlyGroupwiseQuantGemmPluginProfiler::ParseProfileMList(
             profile_m_value);
-    const int requested_constructor_profile_max_m =
+    int requested_constructor_profile_max_m =
         profile_m.empty() ? onnxruntime::llm::kernels::weight_only::kDefaultProfileMaxM
                           : profile_m.back();
+    const std::string m_chunk_size_value =
+        options.m_chunk_size.has_value()
+            ? std::string{*options.m_chunk_size}
+            : ParseEnvironmentVariableWithDefault<std::string>(
+                  kMChunkSizeEnvVar, "");
+    const int m_chunk_size = static_cast<int>(
+        FpAIntBProfileSafeMCap(
+            ParseMatMulNBitsMChunkSize(m_chunk_size_value)));
+    const bool force_chunked =
+        ParseEnvironmentVariableWithDefault<int>(kForceChunkedEnvVar, 0) != 0;
+    const int64_t m_chunk_min_rows =
+        ComputeMatMulNBitsFpAIntBChunkMinRows(
+            N, K, element_size);
+    if (m_chunk_size > 0) {
+      const int64_t maximum_unchunked_rows =
+          force_chunked
+              ? m_chunk_size
+              : std::max<int64_t>(m_chunk_size, m_chunk_min_rows);
+      requested_constructor_profile_max_m =
+          static_cast<int>(std::min<int64_t>(
+              requested_constructor_profile_max_m,
+              maximum_unchunked_rows));
+    }
     const int constructor_profile_max_m =
         onnxruntime::llm::kernels::weight_only::RoundUpProfileM(
             requested_constructor_profile_max_m,
@@ -355,10 +600,25 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       }
       return onnxruntime::llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerScratchSize(
           profile_bucket_m, SafeInt<size_t>(packed_n), SafeInt<size_t>(K), SafeInt<int>(nbits),
-          SafeInt<size_t>(block_size), *profiler_runner_workspace);
+          SafeInt<size_t>(block_size), *profiler_runner_workspace,
+          profile_bucket_m == 1 && nbits == 4 && block_size == 32 && !has_bias && !has_zero_points &&
+                  weight_prepacked != kMatMulNBitsWeightPrepackedSm90
+              ? static_cast<size_t>(device_prop.l2CacheSize)
+              : 0);
     };
 
-    const auto constructor_profile_scratch = compute_profiler_scratch(constructor_profile_max_m);
+    const auto constructor_profile_scratch = [&]() -> std::optional<size_t> {
+      size_t peak = 0;
+      for (int profile_bucket_m : WeightOnlyGroupwiseQuantGemmPluginProfiler::GetInitialProfileMBuckets(
+               1, constructor_profile_max_m, profile_m)) {
+        const auto scratch = compute_profiler_scratch(profile_bucket_m);
+        if (!scratch.has_value()) {
+          return std::nullopt;
+        }
+        peak = std::max(peak, *scratch);
+      }
+      return peak;
+    }();
     if (!constructor_profile_scratch.has_value()) {
       return std::nullopt;
     }
@@ -366,25 +626,50 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
     estimate->initialization_scratch_bytes =
         std::max(estimate->initialization_scratch_bytes, *constructor_profile_scratch);
 
+    std::optional<int64_t> maximum_runtime_rows;
     if (m.has_value()) {
+      maximum_runtime_rows =
+          options.input_shape_is_upper_bound
+              ? MatMulNBitsFpAIntBMaxRowsPerLaunch(
+                    *m, m_chunk_size, m_chunk_min_rows,
+                    force_chunked)
+              : MatMulNBitsFpAIntBRowsPerLaunch(
+                    *m, m_chunk_size, m_chunk_min_rows,
+                    force_chunked);
+    } else if (m_chunk_size > 0) {
+      maximum_runtime_rows =
+          force_chunked
+              ? m_chunk_size
+              : std::max<int64_t>(m_chunk_size,
+                                  m_chunk_min_rows);
+    }
+    if (maximum_runtime_rows.has_value()) {
       estimate->runtime_workspace_bytes =
           onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize(
-              SafeInt<int>(*m), original_n, SafeInt<int>(K), sm,
+              SafeInt<int>(*maximum_runtime_rows), original_n,
+              SafeInt<int>(K), sm,
               device_prop.multiProcessorCount);
     }
 
     std::optional<int> lazy_profile_m;
-    if (!m.has_value()) {
+    if (!m.has_value() && !maximum_runtime_rows.has_value()) {
       // A dynamic M can request any rounded bucket at runtime.
       lazy_profile_m = onnxruntime::llm::kernels::weight_only::kMaxProfileM;
-    } else if (*m > 0) {
+    } else if (maximum_runtime_rows.value_or(0) > 0) {
       const auto initial_profile_m =
           WeightOnlyGroupwiseQuantGemmPluginProfiler::GetInitialProfileMBuckets(
               1, constructor_profile_max_m, profile_m);
-      if (options.input_shape_is_upper_bound) {
+      const bool rows_are_upper_bound =
+          options.input_shape_is_upper_bound ||
+          !m.has_value() ||
+          *maximum_runtime_rows != *m;
+      if (rows_are_upper_bound) {
         const int maximum_runtime_profile_m =
             onnxruntime::llm::kernels::weight_only::RoundUpProfileM(
-                SafeInt<int>(*m), onnxruntime::llm::kernels::weight_only::kMaxProfileM);
+                SafeInt<int>(*maximum_runtime_rows),
+                onnxruntime::llm::kernels::weight_only::kMaxProfileM);
+        // M=1 is always profiled at construction. Scratch for the remaining
+        // buckets is nondecreasing in M, so retain the largest missing bucket.
         for (int candidate_m = 1; candidate_m <= maximum_runtime_profile_m; candidate_m *= 2) {
           if (std::find(initial_profile_m.begin(), initial_profile_m.end(), candidate_m) ==
               initial_profile_m.end()) {
@@ -397,9 +682,11 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       } else {
         const int runtime_profile_m =
             onnxruntime::llm::kernels::weight_only::RoundUpProfileM(
-                SafeInt<int>(*m), onnxruntime::llm::kernels::weight_only::kMaxProfileM);
+                SafeInt<int>(*maximum_runtime_rows),
+                onnxruntime::llm::kernels::weight_only::kMaxProfileM);
         const bool initially_profiled =
-            std::find(initial_profile_m.begin(), initial_profile_m.end(), *m) != initial_profile_m.end() ||
+            std::find(initial_profile_m.begin(), initial_profile_m.end(),
+                      *maximum_runtime_rows) != initial_profile_m.end() ||
             std::find(initial_profile_m.begin(), initial_profile_m.end(), runtime_profile_m) != initial_profile_m.end();
         if (!initially_profiled) {
           lazy_profile_m = runtime_profile_m;
@@ -412,9 +699,40 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       if (!lazy_profile_scratch.has_value()) {
         return std::nullopt;
       }
-      // Lazy profiling occurs during Run() before the ordinary GEMM. The two allocations do not
-      // overlap, so the accountant peaks them rather than summing them.
-      estimate->runtime_transient_bytes = *lazy_profile_scratch;
+      SafeInt<size_t> runtime_preparation_peak = *lazy_profile_scratch;
+      const bool can_chunk =
+          m_chunk_size > 0 &&
+          (!m.has_value() ||
+           MatMulNBitsFpAIntBRowsPerLaunch(
+               *m, m_chunk_size, m_chunk_min_rows, force_chunked) < *m);
+      if (can_chunk) {
+        if (!estimate->runtime_workspace_bytes.has_value()) {
+          return std::nullopt;
+        }
+        // A partial tail can profile while the preceding GEMM's workspace is still retained.
+        runtime_preparation_peak += *estimate->runtime_workspace_bytes;
+      }
+      estimate->runtime_transient_bytes = static_cast<size_t>(runtime_preparation_peak);
+    }
+
+    // At or above the threshold, ComputeInternal replaces the CUTLASS GEMM, chunked or not, with one cuBLAS GEMM over
+    // a dequantized [N, K] copy of the weights. That route profiles only to prime a CUDA-graph-enabled session, and it
+    // does so before allocating the copy, so the copy only raises the ordinary workspace and the lazy-profile peak
+    // above keeps the CUTLASS workspace alone. Resolving the threshold here matches the kernel constructor: an
+    // invalid value leaves the node without a route-complete estimate.
+    if (estimate->runtime_workspace_bytes.has_value()) {
+      const int dequant_gemm_min_m = ComputeFpAIntBDequantGemmMinM(
+          ResolveCudaSessionOption(
+              options.dequant_gemm_min_m.has_value()
+                  ? std::optional<std::string>{std::string{*options.dequant_gemm_min_m}}
+                  : std::nullopt,
+              kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, kFpAIntBDequantGemmMinMEnvVar,
+              device_sm == 90 ? kFpAIntBDequantGemmDefaultMinM : 0, 0, std::numeric_limits<int>::max()),
+          sm, N, K, nbits, block_size, has_zero_points, has_bias, element_size);
+      if (dequant_gemm_min_m > 0 && (!m.has_value() || *m >= dequant_gemm_min_m)) {
+        estimate->runtime_workspace_bytes = std::max<size_t>(
+            *estimate->runtime_workspace_bytes, static_cast<size_t>(SafeInt<size_t>(N) * K * element_size));
+      }
     }
 
     return estimate;
@@ -422,6 +740,15 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
     // Treat invalid or overflowing model-derived sizes as not estimable.
     return std::nullopt;
   }
+#else
+  ORT_UNUSED_PARAMETER(device_prop);
+  ORT_UNUSED_PARAMETER(m);
+  ORT_UNUSED_PARAMETER(options);
+  ORT_UNUSED_PARAMETER(nbits);
+  ORT_UNUSED_PARAMETER(has_zero_points);
+  ORT_UNUSED_PARAMETER(has_bias);
+  return estimate_legacy_route();
+#endif
 }
 
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemory(
@@ -456,6 +783,7 @@ std::optional<size_t> EstimateMatMulNBitsWorkspace(
   return estimate.has_value() ? estimate->runtime_workspace_bytes : std::nullopt;
 }
 
+#if USE_FPA_INTB_GEMM
 template <typename T>
 int MatMulNBits<T>::FpAIntBPackingSmForKernel() const {
   // Select the native SM90 (Hopper) mixed-weight layout only when the weights were prepacked for it
@@ -507,6 +835,41 @@ void ValidateSm90PrepackedWeightSupport(int sm, int64_t block_size) {
 
 template <typename T>
 void MatMulNBits<T>::InitGemmProfiler(int sm) {
+  // Resolve the persistent tactic cache from session config (falls back to env vars).
+  namespace gc = onnxruntime::llm::gemm_cache;
+  const auto& info = this->Info();
+  const std::string mode = ResolveFpAIntBConfigOrEnv(info, gc::kSessionConfigCacheMode, gc::kEnvCacheMode);
+  const std::optional<gc::CacheAccess> parsed_access = gc::ParseCacheAccess(mode);
+  ORT_ENFORCE(parsed_access.has_value(), "Invalid ", gc::kSessionConfigCacheMode, " value '", mode,
+              "'. Expected load_save, load, or save.");
+  const gc::CacheAccess cache_access = *parsed_access;
+  const std::string to_model = ResolveFpAIntBConfigOrEnv(info, gc::kSessionConfigCacheToModel, gc::kEnvCacheToModel);
+  const std::optional<bool> use_sidecar = gc::ParseCacheFlag(to_model);
+  ORT_ENFORCE(use_sidecar.has_value(), "Invalid ", gc::kSessionConfigCacheToModel, " value '", to_model,
+              "'. Expected 0 or 1.");
+  std::string sidecar_prefix;
+  if (*use_sidecar) {
+    // Empty for models loaded from bytes, in which case the other locations still apply.
+    std::filesystem::path model_path = this->GetSessionModelPath();
+    if (!model_path.empty() && model_path.is_relative()) {
+      std::error_code ec;
+      std::filesystem::path abs_path = std::filesystem::absolute(model_path, ec);
+      if (!ec && !abs_path.empty()) {
+        model_path = std::move(abs_path);
+      }
+    }
+    const auto model_path_u8 = model_path.u8string();
+    sidecar_prefix.assign(model_path_u8.begin(), model_path_u8.end());
+  }
+
+  const auto& device_prop = this->GetDeviceProp();
+  const gc::HardwareSignature cache_signature = gc::HardwareSignature::FromDevice(
+      device_prop.name, device_prop.major * 10 + device_prop.minor, device_prop.multiProcessorCount);
+  std::string cache_file_path = gc::MatMulNBitsTacticCache::ResolveFilePath(
+      info.GetConfigOptions().GetConfigOrDefault(gc::kSessionConfigCacheDir, ""),
+      info.GetConfigOptions().GetConfigOrDefault(gc::kSessionConfigCachePrefix, ""), cache_signature,
+      sidecar_prefix);
+
   gemmProfiler_ = s_profilerManager.createGemmPluginProfiler(/*inference*/ false);
 
   using onnxruntime::llm::kernels::fpA_intB_gemv::KernelType;
@@ -611,8 +974,30 @@ void MatMulNBits<T>::InitGemmProfiler(int sm) {
 #endif
 
   gemmProfiler_->setCudaKernelType(cuda_kernel_type, sm);
+  gemmProfiler_->setWaveAwareGemv(wave_aware_gemv_);
+  gemmProfiler_->setTensorCoreGemv(tensor_core_gemv_);
+  gemmProfiler_->setL2CacheBytes(static_cast<size_t>(this->GetDeviceProp().l2CacheSize));
+  gemmProfiler_->setDeviceInfo(device_prop.major * 10 + device_prop.minor, device_prop.multiProcessorCount);
   gemmProfiler_->setQuant(static_cast<int>(nbits_), has_bias_, has_zero_points_);
   gemmProfiler_->setGroupSize(static_cast<int>(block_size_));
+  gemmProfiler_->setDecodeInterleave(weight_prepacked_ == kMatMulNBitsWeightPrepackedSm90 ? 1 : 4);
+
+  if (!cache_file_path.empty()) {
+    // Persisted sessions use a session-local profile map so they deduplicate identical shapes
+    // within the session while loading new or retuned tactics from the persistent cache rather
+    // than reusing stale entries from the process-global map.
+    gemmProfiler_->setPersistentCache(
+        GetGlobalMatMulNBitsTacticCache(std::move(cache_file_path), cache_signature, cache_access.load),
+        cache_access,
+        s_profilerManager.getSessionProfileMap(this->GetSessionKey()));
+  }
+  const std::string tuning_results_prefix =
+      info.GetConfigOptions().GetConfigOrDefault(gc::kSessionConfigTuningResultsPrefix, "");
+  if (!tuning_results_prefix.empty()) {
+    gemmProfiler_->setTuningResultsCache(GetGlobalMatMulNBitsTacticCache(
+        gc::MatMulNBitsTacticCache::ResolveFilePath("", tuning_results_prefix, cache_signature), cache_signature,
+        /*load*/ false));
+  }
 
   auto allocator = this->Info().GetAllocator(OrtMemType::OrtMemTypeDefault);
   gemmProfiler_->setAllocator(allocator);
@@ -626,13 +1011,14 @@ void MatMulNBits<T>::RunGemmProfile(bool hasWeightOnlyCudaKernel, int min_m, int
   // Include the packing/kernel SM in the GEMM id so the SM80-compatibility and native SM90 kernels
   // (which need different tactics) do not share profiled configs for the same (N, K, dtype).
   const int kernel_sm = FpAIntBPackingSmForKernel();
-  if constexpr (std::is_same_v<T, MLFloat16>) {
-    gemmId_ = GemmIdCore(n_16b, static_cast<int>(K_), onnxruntime::llm::nvinfer::DataType::kHALF, kernel_sm);
-  } else if constexpr (std::is_same_v<T, BFloat16>) {
-    gemmId_ = GemmIdCore(n_16b, static_cast<int>(K_), onnxruntime::llm::nvinfer::DataType::kBF16, kernel_sm);
-  }
+  const auto dtype = std::is_same_v<T, BFloat16> ? onnxruntime::llm::nvinfer::DataType::kBF16
+                                                 : onnxruntime::llm::nvinfer::DataType::kHALF;
+  gemmId_ = GemmIdCore(n_16b, static_cast<int>(K_), dtype, kernel_sm, static_cast<int>(nbits_),
+                       static_cast<int>(block_size_), has_zero_points_, hasWeightOnlyCudaKernel, has_bias_,
+                       this->GetDeviceProp().name, wave_aware_gemv_, paired_gemv_mode_, this->GetDeviceId());
 
   GemmDims dims = {min_m, max_m, n_16b, K_};
+  gemmId_.tensor_core = tensor_core_gemv_;
   gemmProfiler_->profileTactics(weightOnlyGemmRunner_, gemmId_.dtype, dims, gemmId_, hasWeightOnlyCudaKernel);
 }
 
@@ -720,8 +1106,8 @@ Status MatMulNBits<T>::PrePack_Scale([[maybe_unused]] const Tensor& tensor,
     size_t n = static_cast<size_t>(N_);
     size_t k = static_cast<size_t>(K_);
 
-    size_t k_blocks = (k + block_size_ - 1) / block_size_;
-    size_t scale_bytes = n * k_blocks * sizeof(T);
+    const size_t k_blocks = (k + block_size_ - 1) / block_size_;
+    const size_t scale_bytes = SafeInt<size_t>(n) * k_blocks * sizeof(T);
 
     fpA_intB_scale_buffer_ = IAllocator::MakeUniquePtr<void>(alloc, scale_bytes, true);  // Transient buffer.
 
@@ -791,49 +1177,70 @@ Status MatMulNBits<T>::PrePack_ZeroPoint([[maybe_unused]] const Tensor& tensor,
 }
 #endif
 
-#if USE_FPA_INTB_GEMM && !defined(BUILD_CUDA_EP_AS_PLUGIN)
-// Level 2 (Phase-A memory roadmap, issue microsoft/onnxruntime#29775). Uses the constructed runner
-// state and effective arch from ComputeInternal(). The size is exact for its CUTLASS GEMM branch.
-// Runtime may instead select the CUDA GEMV tactic, which requests no workspace; in that case this is
-// a safe upper bound. Unknown/negative dimensions and arithmetic overflow use dynamic fallback.
-// The shared formula returns zero for empty output; a zero-sized requirement is omitted.
+#if !defined(BUILD_CUDA_EP_AS_PLUGIN)
 template <typename T>
 Status MatMulNBits<T>::DeclareWorkspaceRequirements(
     gsl::span<const WorkspaceInputShape> input_shapes,
     /*out*/ InlinedVector<WorkspaceRequirement>& requirements) const {
   requirements.clear();
-  if (!has_fpA_intB_gemm_ || weightOnlyGemmRunner_ == nullptr) {
+  const auto& input_a = GetWorkspaceInputShape(input_shapes, 0);
+  if (input_a.GetState() == WorkspaceInputShapeState::Missing) {
     return Status::OK();
   }
 
-  // Input A is the only input needed for this estimate. Missing or unknown unrelated optional
-  // inputs do not suppress declaration.
-  const TensorShape* a_shape = GetWorkspaceInputShape(input_shapes, 0).GetShape();
-  if (a_shape == nullptr) {
-    return Status::OK();
-  }
+#if USE_FPA_INTB_GEMM
+  if (has_fpA_intB_gemm_) {
+    if (weightOnlyGemmRunner_ == nullptr) {
+      return Status::OK();
+    }
 
-  // Input A is the same tensor as ctx->Input(0) in Compute(). m = product of all its dims except
-  // the last (K), which comes from the kernel attribute and may remain unknown here.
-  const std::optional<int64_t> m64 =
-      ComputeMatMulNBitsLeadingDimProduct(a_shape->GetDims());
-  if (!m64.has_value()) {
+    const TensorShape* a_shape = input_a.GetShape();
+    const auto m = a_shape != nullptr
+                       ? ComputeMatMulNBitsLeadingDimProduct(a_shape->GetDims())
+                       : std::nullopt;
+    const auto& input_defs = this->Node().InputDefs();
+    const auto static_m = StaticLeadingDimProduct(input_defs.empty() ? nullptr : input_defs[0]);
+    // Shape hints alone cannot prove an empty runtime output.
+    if (m == std::optional<int64_t>{0} && static_m != std::optional<int64_t>{0}) {
+      return Status::OK();
+    }
+    if (!m.has_value() && m_chunk_size_ <= 0) {
+      return Status::OK();
+    }
+
+    // A maximum M may be chunked while smaller admitted M values remain unchunked.
+    const int64_t workspace_m =
+        static_m.has_value() && m == static_m
+            ? FpAIntBRowsPerLaunch(*m)
+            : MatMulNBitsFpAIntBMaxRowsPerLaunch(
+                  m.value_or(std::numeric_limits<int64_t>::max()),
+                  m_chunk_size_, m_chunk_min_rows_, force_chunked_);
+    std::optional<size_t> ws;
+    try {
+      ws = onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize(
+          SafeInt<int>(workspace_m), SafeInt<int>(N_), SafeInt<int>(K_),
+          FpAIntBPackingSmForKernel(), this->GetDeviceProp().multiProcessorCount);
+    } catch (const OnnxRuntimeException&) {
+      return Status::OK();
+    }
+    if (ws.has_value()) {
+      size_t declared_bytes = *ws;
+      // The INT8 threshold applies to total M, even when GEMM launch rows are capped.
+      if (dequant_gemm_min_m_ > 0 && (!m.has_value() || *m >= dequant_gemm_min_m_)) {
+        declared_bytes = std::max(declared_bytes, DequantGemmScratchBytes());
+      }
+      requirements.push_back(WorkspaceRequirement{declared_bytes, /*slot_id=*/0, /*alignment_bytes=*/0});
+    }
     return Status::OK();
   }
-  // Feed the SAME effective arch the runner resolved after setArch() - not the raw sm_ member.
-  const int effective_sm = FpAIntBPackingSmForKernel();
-  std::optional<size_t> ws;
-  try {
-    ws = onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize(
-        SafeInt<int>(*m64), SafeInt<int>(N_), SafeInt<int>(K_),
-        effective_sm, this->GetDeviceProp().multiProcessorCount);
-  } catch (const OnnxRuntimeException&) {
-    return Status::OK();
+#endif
+
+  const auto legacy_plan = ComputeMatMulNBitsLegacyWorkspacePlan(
+      N_, K_, block_size_, sizeof(T), /*can_chunk=*/!has_g_idx_, force_chunked_, chunk_target_rows_);
+  if (legacy_plan.has_value()) {
+    requirements.push_back(
+        WorkspaceRequirement{legacy_plan->workspace_bytes, /*slot_id=*/0, /*alignment_bytes=*/0});
   }
-  if (!ws.has_value() || *ws == 0) {
-    return Status::OK();
-  }
-  requirements.push_back(WorkspaceRequirement{*ws, /*slot_id=*/0, /*alignment_bytes=*/0});
   return Status::OK();
 }
 #endif
@@ -872,6 +1279,10 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
   const auto* scales_data = scales->Data<T>();
   const auto* zero_points_data = zero_points == nullptr ? nullptr : zero_points->DataRaw();
 #endif
+  if (b != nullptr && b->Shape().Size() == 0) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "CUDA MatMulNBits does not support empty B weights yet.");
+  }
   const auto* bias_data = bias == nullptr ? nullptr : bias->Data<T>();
 
   ORT_RETURN_IF_ERROR(matmul_nbits_helper::CheckInputs<Tensor>(
@@ -888,6 +1299,13 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
   TensorShape b_shape({N_, K_});
   ORT_RETURN_IF_ERROR(helper.Compute(a->Shape(), b_shape, transa, transb));
 
+  Tensor* Y = ctx->Output(0, helper.OutputShape());
+
+  // Empty input (M == 0) produces an empty output; nothing reads the weights or g_idx.
+  if (Y->Shape().Size() == 0) {
+    return Status::OK();
+  }
+
   cudaStream_t stream = this->Stream(ctx);
   if (reorder_idx != nullptr) {
     const int64_t k_blocks = K_ / block_size_ + (K_ % block_size_ != 0);
@@ -902,18 +1320,11 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
     }
   }
 
-  Tensor* Y = ctx->Output(0, helper.OutputShape());
-
-  // Bail out early if the output is going to be empty
-  if (Y->Shape().Size() == 0)
-    return Status::OK();
-
   typedef typename onnxruntime::cuda::OrtToCudaType<T>::type CudaT;
 
   int m = SafeInt<int>(helper.M());
   int n = SafeInt<int>(helper.N());
   int k = SafeInt<int>(helper.K());
-
   DUMP_TENSOR_INIT();
 
 #if USE_FPA_INTB_GEMM
@@ -937,101 +1348,314 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // single-bucket profiling. Note: a null cudaStream_t is the default stream (a valid capture
       // target under per-thread default streams), so query the capture status unconditionally.
       const bool stream_is_capturing = onnxruntime::llm::common::isCapturing(stream);
-      auto const bestTactic = stream_is_capturing ? gemmProfiler_->getBestConfig(m, gemmId_)
-                                                  : gemmProfiler_->getBestConfigOrProfile(m, gemmId_);
-      if (!bestTactic.has_value()) {
-        return ORT_MAKE_STATUS(
-            ONNXRUNTIME, FAIL,
-            "No valid fpA_intB MatMulNBits tactic for M=", m, ", N=", n, ", K=", k,
-            stream_is_capturing
-                ? ". The M bucket was not profiled before CUDA graph capture; run a warmup inference outside capture first."
-                : "");
-      }
 
       // Env-gated diagnostics (ORT_FPA_INTB_DEBUG=1): dump the selected tactic, the kernel path
       // (GEMV CUDA kernel vs CUTLASS GEMM), the weight format, and the device/packing SM so that
       // SM90 layout-selection issues can be traced.
       static const bool fpA_intB_debug =
           ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_DEBUG", 0) != 0;
-      if (fpA_intB_debug) {
-        const char* weight_fmt = is_prepacked_weight_ ? "runtime-prepacked(SM80 layout)"
-                                                      : (weight_prepacked_ == kMatMulNBitsWeightPrepackedSm80 ? "offline-prepacked-SM80"
-                                                                                                              : (weight_prepacked_ == kMatMulNBitsWeightPrepackedSm90 ? "offline-prepacked-SM90"
-                                                                                                                                                                      : "raw"));
-        std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k
-                  << " nbits=" << nbits_ << " block_size=" << block_size_
-                  << " device_sm=" << sm_
-                  << " packing_sm=" << FpAIntBPackingSmForKernel()
-                  << " has_bias=" << (bias_data != nullptr ? 1 : 0)
-                  << " has_zero_points=" << (has_zero_points_ ? 1 : 0)
-                  << " weight_format=" << weight_fmt
-                  << " kernel=" << (bestTactic->enableCudaKernel ? "GEMV(cuda)" : (FpAIntBPackingSmForKernel() == 90 ? "CUTLASS(hopper gemm)" : "CUTLASS(non-hopper gemm)"))
-                  << " tactic=" << bestTactic->toString()
-                  << std::endl;
+
+      using onnxruntime::llm::kernels::fpA_intB_gemv::KernelType;
+      KernelType cuda_kernel_type;
+      if constexpr (std::is_same<T, MLFloat16>::value) {
+        cuda_kernel_type = nbits_ == 8   ? KernelType::FP16Int8Groupwise
+                           : nbits_ == 4 ? KernelType::FP16Int4Groupwise
+                                         : KernelType::FP16Int2Groupwise;
+      } else if constexpr (std::is_same<T, BFloat16>::value) {
+        cuda_kernel_type = nbits_ == 8   ? KernelType::BF16Int8Groupwise
+                           : nbits_ == 4 ? KernelType::BF16Int4Groupwise
+                                         : KernelType::BF16Int2Groupwise;
       }
 
-#if ORT_LLM_VERBOSE > 1
-      std::cout << "Best tactic for m=" << m << ", n=" << n << ", k=" << k << "group_size=" << block_size_
-                << " is: " << bestTactic->toString() << std::endl;
-#endif
+      if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
+        static const int int4_tc_short_gemm_env =
+            ParseEnvironmentVariableWithDefault<int>("ORT_INT4_TC_SHORT_GEMM", -1);
+        const bool want_explicit_short = short_gemm_ && m <= 16;
+        // When ORT_INT4_TC_SHORT_GEMM is unset (-1), use the Tensor Core short-M kernel on SM 12.x
+        // whenever wave_aware_gemv_ does not cover the shape: BFloat16 (8 < M <= 32, e.g. UBTree
+        // drafter) and MLFloat16 above wave_aware_gemv_'s M=16 ceiling (16 < M <= 32), or 8 < M <= 32
+        // when wave_aware_gemv_ is off. Explicit 0/1 overrides disable or enable 8 < M <= 32.
+        const int auto_min_m =
+            int4_tc_short_gemm_env > 0
+                ? 8
+                : (int4_tc_short_gemm_env == 0
+                       ? 33
+                       : ((std::is_same_v<T, MLFloat16> && wave_aware_gemv_) ? 16 : 8));
+        const bool want_auto_short = short_gemm_auto_ && m > auto_min_m && m <= 32;
+        if ((want_explicit_short || want_auto_short) && tensor_core_gemv_ && !bias_data &&
+            !ctx->GetUseDeterministicCompute()) {
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
+              1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
+          params.device_sm = sm_;
+          params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          const int max_short_m = want_explicit_short ? 16 : 32;
+          const bool launched = std::is_same_v<T, BFloat16>
+                                    ? onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(
+                                          params, stream, max_short_m)
+                                    : onnxruntime::llm::kernels::fpA_intB_gemv::LaunchFp16Int4ShortGemm(
+                                          params, stream, max_short_m);
+          if (launched) {
+            last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_
+                        << (want_explicit_short ? " kernel=short GEMM" : " kernel=int4 tc short GEMM")
+                        << std::endl;
+            }
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+      }
 
-      if (bestTactic->enableCudaKernel) {
-        using onnxruntime::llm::kernels::fpA_intB_gemv::KernelType;
-        KernelType cuda_kernel_type;
-        if constexpr (std::is_same<T, MLFloat16>::value) {
-          cuda_kernel_type = nbits_ == 8   ? KernelType::FP16Int8Groupwise
-                             : nbits_ == 4 ? KernelType::FP16Int4Groupwise
-                                           : KernelType::FP16Int2Groupwise;
-        } else if constexpr (std::is_same<T, BFloat16>::value) {
-          cuda_kernel_type = nbits_ == 8   ? KernelType::BF16Int8Groupwise
-                             : nbits_ == 4 ? KernelType::BF16Int4Groupwise
-                                           : KernelType::BF16Int2Groupwise;
+      if constexpr (std::is_same_v<T, BFloat16>) {
+        static const bool int8_short_gemm =
+            ParseEnvironmentVariableWithDefault<int>("ORT_INT8_TC_SHORT_GEMM", 1) != 0;
+        if (int8_short_gemm && tensor_core_gemv_ && nbits_ == 8 && m > 8 && m <= 32 &&
+            !has_zero_points_ && !bias_data && FpAIntBPackingSmForKernel() == 80 &&
+            !ctx->GetUseDeterministicCompute()) {
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
+              1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
+          params.device_sm = sm_;
+          params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int8ShortGemm(params, stream)) {
+            last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=int8 short GEMM" << std::endl;
+            }
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+      }
+
+      // Rows of A are independent, so a large M runs as row chunks. The workspace and any lazily
+      // profiled M bucket are then bounded by the chunk instead of the full M.
+      const int chunk_m = static_cast<int>(FpAIntBRowsPerLaunch(m));
+
+      // SM120+ W8A8 INT8 Tensor Core fast path for large-M (prefill) 8-bit MatMulNBits:
+      // Consumer Blackwell delivers 4x higher INT8 TOPS (CUBLAS_COMPUTE_32I) than BF16 FP32-acc TFLOPS.
+      // Unpack SM80 groupwise INT8 weights once into per-row INT8 + scales, quantize activation rows to INT8,
+      // run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I), and apply the row/col scale epilogue.
+      {
+        static const int w8a8_min_m_env =
+            ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_W8A8_MIN_M", -1);
+        const int w8a8_min_m = w8a8_min_m_env >= 0 ? w8a8_min_m_env : (sm_ == 120 ? 512 : 0);
+        if (w8a8_min_m > 0 && m >= w8a8_min_m && nbits_ == 8 && !has_zero_points_ && bias_data == nullptr &&
+            !stream_is_capturing && !ctx->GetUseDeterministicCompute() && FpAIntBPackingSmForKernel() == 80 &&
+            n % 16 == 0 && k % 64 == 0 && static_cast<int64_t>(n) * k <= 128LL * 1024 * 1024) {
+          auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
+          const size_t kMaxCBytes = 128u * 1024u * 1024u;
+          const int max_c_rows = std::max(256, static_cast<int>(kMaxCBytes / (static_cast<size_t>(n) * sizeof(int32_t))));
+          const int w8a8_chunk_m = std::min(m, max_c_rows);
+          const size_t w_i8_bytes = align256(static_cast<size_t>(n) * k);
+          const size_t w_sc_bytes = align256(static_cast<size_t>(n) * sizeof(float));
+          const size_t a_i8_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * k);
+          const size_t a_sc_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * sizeof(float));
+          const size_t c_i32_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * n * sizeof(int32_t));
+          const size_t total_scratch = w_i8_bytes + w_sc_bytes + a_i8_bytes + a_sc_bytes + c_i32_bytes;
+          auto scratch = this->template GetScratchBuffer<uint8_t>(total_scratch, this->GetComputeStream(ctx));
+          uint8_t* base = scratch.get();
+          int8_t* w_i8 = reinterpret_cast<int8_t*>(base);
+          float* w_scales = reinterpret_cast<float*>(base + w_i8_bytes);
+          int8_t* a_i8 = reinterpret_cast<int8_t*>(base + w_i8_bytes + w_sc_bytes);
+          float* a_scales = reinterpret_cast<float*>(base + w_i8_bytes + w_sc_bytes + a_i8_bytes);
+          int32_t* c_i32 = reinterpret_cast<int32_t*>(base + w_i8_bytes + w_sc_bytes + a_i8_bytes + a_sc_bytes);
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved_to_row_int8(
+                  cuda_kernel_type, fpA_intB_weight, fpA_intB_scale_buffer_.get(), w_i8, w_scales, n, k,
+                  static_cast<int>(block_size_), stream)) {
+            last_compute_workspace_bytes_.store(total_scratch, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc" << std::endl;
+            }
+            const int32_t i1 = 1;
+            const int32_t i0 = 0;
+            cublasHandle_t handle = GetCublasHandle(ctx);
+            for (int row0 = 0; row0 < m; row0 += w8a8_chunk_m) {
+              const int cur_m = std::min(w8a8_chunk_m, m - row0);
+              const CudaT* a_chunk = reinterpret_cast<const CudaT*>(a_data) + static_cast<int64_t>(row0) * k;
+              CudaT* out_chunk = out_data + static_cast<int64_t>(row0) * n;
+              ORT_ENFORCE(onnxruntime::llm::kernels::fpA_intB_gemv::quantize_rows_to_int8(
+                  cuda_kernel_type, a_chunk, a_i8, a_scales, cur_m, k, stream));
+              CUBLAS_RETURN_IF_ERROR(cublasGemmEx(
+                  handle, CUBLAS_OP_T, CUBLAS_OP_N, n, cur_m, k, &i1,
+                  w_i8, CUDA_R_8I, k, a_i8, CUDA_R_8I, k, &i0,
+                  c_i32, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+              ORT_ENFORCE(onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int32_gemm_output(
+                  cuda_kernel_type, c_i32, a_scales, w_scales, out_chunk, cur_m, n, stream));
+            }
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+      }
+
+      // Large M: dequantize the weights once into a scratch matrix and run a single cuBLAS GEMM. The row-chunked
+      // CUTLASS path below converts every weight element again for each chunk. Skipped under deterministic compute
+      // and CUDA graph capture (scratch allocation), which keep the CUTLASS path.
+      if (dequant_gemm_min_m_ > 0 && m >= dequant_gemm_min_m_ && bias_data == nullptr && !stream_is_capturing &&
+          !ctx->GetUseDeterministicCompute()) {
+        if (graph_capture_enabled_) {
+          // A graph-enabled session captures this M on the CUTLASS path, which cannot profile during capture, and the
+          // warmup runs that would normally tune it take this route instead. Tune the buckets now, before the scratch
+          // copy exists. A failed lookup is ignored here; the capture path reports it.
+          gemmProfiler_->getBestConfigOrProfile(chunk_m, gemmId_);
+          if (m % chunk_m != 0) {
+            gemmProfiler_->getBestConfigOrProfile(m % chunk_m, gemmId_);
+          }
+        }
+        const size_t scratch_bytes = DequantGemmScratchBytes();
+        auto dequant_buffer = this->template GetScratchBuffer<void>(scratch_bytes, this->GetComputeStream(ctx));
+        if (onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved(
+                cuda_kernel_type, fpA_intB_weight, fpA_intB_scale_buffer_.get(), dequant_buffer.get(), n, k,
+                static_cast<int>(block_size_), stream)) {
+          last_compute_workspace_bytes_.store(scratch_bytes, std::memory_order_relaxed);
+          if (fpA_intB_debug) {
+            std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                      << " block_size=" << block_size_ << " kernel=dequant+cuBLAS" << std::endl;
+          }
+          const CudaT alpha = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(1.f);
+          const CudaT zero = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(0.f);
+          CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
+              GetCublasHandle(ctx), CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
+              reinterpret_cast<const CudaT*>(dequant_buffer.get()), k, reinterpret_cast<const CudaT*>(a_data), k,
+              &zero, out_data, n, GetDeviceProp(), UseTF32()));
+          return Status::OK();
+        }
+      }
+
+      decltype(gemmProfiler_->getBestConfig(m, gemmId_)) bestTactic;
+      int tactic_m = 0;
+      IAllocatorUniquePtr<void> workspace_buffer;
+      size_t workspace_size = 0;
+      bool workspace_allocated = false;
+
+      for (int row_start = 0; row_start < m; row_start += chunk_m) {
+        const int rows = std::min(chunk_m, m - row_start);
+        // Only a trailing partial chunk can change rows, so this looks up at most two tactics.
+        if (rows != tactic_m) {
+          bestTactic = ctx->GetUseDeterministicCompute()
+                           ? gemmProfiler_->getDeterministicConfig(rows)
+                           : (stream_is_capturing ? gemmProfiler_->getBestConfig(rows, gemmId_)
+                                                  : gemmProfiler_->getBestConfigOrProfile(rows, gemmId_));
+          if (!bestTactic.has_value()) {
+            return ORT_MAKE_STATUS(
+                ONNXRUNTIME, FAIL,
+                "No valid fpA_intB MatMulNBits tactic for M=", rows, ", N=", n, ", K=", k,
+                stream_is_capturing
+                    ? ". The M bucket was not profiled before CUDA graph capture; run a warmup inference outside capture first."
+                    : "");
+          }
+          tactic_m = rows;
+
+          if (fpA_intB_debug) {
+            const char* weight_fmt = is_prepacked_weight_ ? "runtime-prepacked(SM80 layout)"
+                                                          : (weight_prepacked_ == kMatMulNBitsWeightPrepackedSm80 ? "offline-prepacked-SM80"
+                                                                                                                  : (weight_prepacked_ == kMatMulNBitsWeightPrepackedSm90 ? "offline-prepacked-SM90"
+                                                                                                                                                                          : "raw"));
+            std::cout << "[fpA_intB_debug] M=" << m << " chunk_M=" << rows << " N=" << n << " K=" << k
+                      << " nbits=" << nbits_ << " block_size=" << block_size_
+                      << " device_sm=" << sm_
+                      << " packing_sm=" << FpAIntBPackingSmForKernel()
+                      << " has_bias=" << (bias_data != nullptr ? 1 : 0)
+                      << " has_zero_points=" << (has_zero_points_ ? 1 : 0)
+                      << " weight_format=" << weight_fmt
+                      << " kernel=" << (bestTactic->enableCudaKernel ? "GEMV(cuda)" : (FpAIntBPackingSmForKernel() == 90 ? "CUTLASS(hopper gemm)" : "CUTLASS(non-hopper gemm)"))
+                      << " tactic=" << bestTactic->toString()
+                      << std::endl;
+          }
+
+#if ORT_LLM_VERBOSE > 1
+          std::cout << "Best tactic for m=" << rows << ", n=" << n << ", k=" << k << "group_size=" << block_size_
+                    << " is: " << bestTactic->toString() << std::endl;
+#endif
         }
 
-        void const* pre_quant_scale_ptr = nullptr;
-        bool apply_alpha_in_advance = false;
-        float alpha = 1.0f;
-        onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
-            a_data, pre_quant_scale_ptr, fpA_intB_weight,
-            fpA_intB_scale_buffer_.get(), has_zero_points_ ? fpA_intB_zero_buffer_.get() : nullptr,
-            bias_data, out_data,
-            alpha, m, n, k, static_cast<int>(block_size_), cuda_kernel_type, apply_alpha_in_advance);
+        const T* chunk_a_data = a_data + static_cast<size_t>(row_start) * static_cast<size_t>(k);
+        CudaT* chunk_out_data = out_data + static_cast<size_t>(row_start) * static_cast<size_t>(n);
 
-        // Launch the GEMV with the arch the weights were PACKED for (FpAIntBPackingSmForKernel),
-        // not the raw device SM. The GEMV interleave layout is arch-dependent: arch in [90,100)
-        // uses ColumnMajorInterleavedForHopper while the SM80 packing uses ColumnMajorInterleaved.
-        // PrePack_B packs the SM80 layout, and the tactic profiler also profiles with the packing
-        // arch, so passing the device SM (e.g. 90) here would read the SM80-packed weights with the
-        // Hopper interleave and produce wrong results.
-        onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(FpAIntBPackingSmForKernel(), params, stream);
-      } else {
-        const size_t workspace_size = weightOnlyGemmRunner_->getWorkspaceSize(m, n, k);
-        auto workspace_buffer = this->template GetScratchBuffer<void>(workspace_size, this->GetComputeStream(ctx));
-        // TEST verification hook only. Relaxed ordering is sufficient: the pilot's single-threaded
-        // tests only read this after the compute call has returned, so no cross-thread happens-before
-        // relationship needs to be established here.
-        last_compute_workspace_bytes_.store(workspace_size, std::memory_order_relaxed);
+        if (bestTactic->enableCudaKernel) {
+          void const* pre_quant_scale_ptr = nullptr;
+          bool apply_alpha_in_advance = false;
+          float alpha = 1.0f;
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              chunk_a_data, pre_quant_scale_ptr, fpA_intB_weight,
+              fpA_intB_scale_buffer_.get(), has_zero_points_ ? fpA_intB_zero_buffer_.get() : nullptr,
+              bias_data, chunk_out_data,
+              alpha, rows, n, k, static_cast<int>(block_size_), cuda_kernel_type, apply_alpha_in_advance);
+          params.decode_variant = bestTactic->cudaKernelVariant >= 2 ? bestTactic->cudaKernelVariant : 0;
+          params.paired_k = bestTactic->cudaKernelVariant == 1;
+          params.wave_aware = wave_aware_gemv_;
+          params.tensor_core = tensor_core_gemv_;
+          const auto& device_prop = GetDeviceProp();
+          params.device_sm = device_prop.major * 10 + device_prop.minor;
+          params.device_sm_count = device_prop.multiProcessorCount;
+          params.debug = fpA_intB_debug;
 
-        weightOnlyGemmRunner_->gemm(
-            a_data,
-            fpA_intB_weight,
-            fpA_intB_scale_buffer_.get(),
-            has_zero_points_ ? fpA_intB_zero_buffer_.get() : nullptr,
-            bias_data,
-            1.f,
-            out_data,
-            m, n, k,
-            static_cast<int>(block_size_),
-            *bestTactic,
-            reinterpret_cast<char*>(workspace_buffer.get()),
-            workspace_size,
-            stream);
+          // Launch the GEMV with the arch the weights were PACKED for (FpAIntBPackingSmForKernel),
+          // not the raw device SM. The GEMV interleave layout is arch-dependent: arch in [90,100)
+          // uses ColumnMajorInterleavedForHopper while the SM80 packing uses ColumnMajorInterleaved.
+          // PrePack_B packs the SM80 layout, and the tactic profiler also profiles with the packing
+          // arch, so passing the device SM (e.g. 90) here would read the SM80-packed weights with the
+          // Hopper interleave and produce wrong results.
+          onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(FpAIntBPackingSmForKernel(), params, stream);
+        } else {
+          if (!workspace_allocated) {
+            // Sized for a full chunk; the workspace size is non-decreasing in M, so it also covers
+            // a smaller trailing chunk.
+            workspace_size = weightOnlyGemmRunner_->getWorkspaceSize(chunk_m, n, k);
+            workspace_buffer = this->template GetScratchBuffer<void>(workspace_size, this->GetComputeStream(ctx));
+            workspace_allocated = true;
+            // TEST verification hook only. Relaxed ordering is sufficient: the pilot's single-threaded
+            // tests only read this after the compute call has returned, so no cross-thread happens-before
+            // relationship needs to be established here.
+            last_compute_workspace_bytes_.store(workspace_size, std::memory_order_relaxed);
+          }
+
+          weightOnlyGemmRunner_->gemm(
+              chunk_a_data,
+              fpA_intB_weight,
+              fpA_intB_scale_buffer_.get(),
+              has_zero_points_ ? fpA_intB_zero_buffer_.get() : nullptr,
+              bias_data,
+              1.f,
+              chunk_out_data,
+              rows, n, k,
+              static_cast<int>(block_size_),
+              *bestTactic,
+              reinterpret_cast<char*>(workspace_buffer.get()),
+              workspace_size,
+              stream);
+        }
       }
 
       return Status::OK();
     }
   }
 #endif
+
+#if USE_FPA_INTB_GEMM
+  const bool unaligned4_has_fpA_intB = has_fpA_intB_gemm_;
+#else
+  constexpr bool unaligned4_has_fpA_intB = false;
+#endif
+  if constexpr (std::is_same_v<T, MLFloat16>) {
+    if (IsUnaligned4FastPathEligible(
+            unaligned4_fast_path_, true, m, n, k, static_cast<int>(nbits_), static_cast<int>(block_size_),
+            column_wise_quant_blk_, zero_points != nullptr, bias != nullptr, reorder_idx != nullptr,
+            unaligned4_has_fpA_intB, force_chunked_) &&
+        TryMatMulUnaligned4Bits<CudaT>(
+            reinterpret_cast<CudaT*>(Y->MutableData<T>()), reinterpret_cast<const CudaT*>(a_data),
+            blob_data, reinterpret_cast<const CudaT*>(scales_data), m, n, k,
+            GetDeviceProp().sharedMemPerBlock, stream)) {
+      if (unaligned4_log_.ShouldLog(m == 1)) {
+        CUDA_RETURN_IF_ERROR(cudaPeekAtLastError());
+        unaligned4_log_.Log(m == 1, this->Node().Name(), m, k, n);
+      }
+      return Status::OK();
+    }
+  }
 
   if ((reorder_idx_data == nullptr) && (!zero_points || !zero_points->IsDataType<T>())) {
     // First, try the fused fast path. It handles bias only for the GPT-OSS router GEMV
@@ -1087,29 +1711,19 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
   // fall back to the generic dequantize + GEMM path (which ignores bias) and add the
   // bias with a separate kernel after the GEMM completes.
 
-  int64_t K_padded = (K_ + block_size_ - 1) / block_size_ * block_size_;
-
-  // Chunked dequant+GEMM trades peak scratch memory for repeated kernel launches.
-  // Thresholds:
-  //   256 MB  – scratch budget; above this the full N*K_padded buffer would dominate
-  //             device memory and risk OOM on consumer GPUs (8–12 GB).
-  //   N > 2*chunk_target_rows (default 65536) – ensures at least two chunks so the
-  //             overhead of per-chunk cuBLAS calls is amortised.
-  //   chunk_target_rows (default 32768) – chosen so that each dequant+GEMM tile is
-  //             large enough to saturate SMs while keeping scratch ≤ ~128 MB.
-  // Only column-wise quantization without reorder_idx is supported; row-wise layouts
-  // interleave K blocks across N and cannot be sliced along the N axis.
+  const auto legacy_workspace = ComputeMatMulNBitsLegacyWorkspacePlan(
+      N_, K_, block_size_, sizeof(T),
+      column_wise_quant_blk_ && reorder_idx_data == nullptr,
+      force_chunked_, chunk_target_rows_);
+  ORT_RETURN_IF_NOT(legacy_workspace.has_value(),
+                    "MatMulNBits legacy workspace size overflow.");
+  int64_t K_padded = legacy_workspace->k_padded;
+  const bool will_use_chunked = legacy_workspace->use_chunked;
   const int64_t chunk_target_rows = chunk_target_rows_;
-  const int64_t scratch_bytes = N_ * K_padded * static_cast<int64_t>(sizeof(T));
-  const bool will_use_chunked = column_wise_quant_blk_ &&
-                                (reorder_idx_data == nullptr) &&
-                                (force_chunked_ ||
-                                 ((scratch_bytes > 256 * 1024 * 1024) &&
-                                  (N_ > chunk_target_rows * 2)));
-
-  // Allocate scratch: full size normally, chunk size if chunked path will be used
-  const int64_t scratch_n = will_use_chunked ? chunk_target_rows : N_;
-  IAllocatorUniquePtr<T> b_data_ptr = this->template GetScratchBuffer<T>(scratch_n * K_padded, this->GetComputeStream(ctx));
+  IAllocatorUniquePtr<T> b_data_ptr =
+      this->template GetScratchBuffer<T>(
+          legacy_workspace->workspace_bytes / sizeof(T),
+          this->GetComputeStream(ctx));
   auto* b_data = b_data_ptr.get();
 
   // Column-wise dequant helper: dispatches 8/4/2-bit x typed / uint8 zero-points.

@@ -9,6 +9,8 @@
 #include "core/providers/cuda/cuda_execution_provider.h"
 #include "core/providers/cuda/cudnn_loader.h"
 #include "core/providers/cuda/cuda_fwd.h"
+#include "core/providers/cuda/bounded_pinned_pool.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include <mutex>
 #include "core/providers/cuda/cuda_stream_handle.h"
 
@@ -120,7 +122,26 @@ class CudaKernel : public OpKernel {
                               [deleter](void* p) { deleter(static_cast<T*>(p)); }));
   }
 
+  inline std::shared_ptr<onnxruntime::cuda::QMoESessionController> GetQMoESessionController() const {
+    return provider_ ? provider_->GetQMoESessionController() : nullptr;
+  }
+
+  inline IAllocatorUniquePtr<uint8_t> AllocateReusableQMoEPinnedBuffer(
+      size_t bytes, size_t limit, std::shared_ptr<bool> completed) const {
+    auto controller = GetQMoESessionController();
+    ORT_ENFORCE(controller != nullptr, "QMoE pinned pool requires a valid QMoESessionController.");
+    auto pool = controller->GetOrCreatePinnedPool(limit);
+    ORT_ENFORCE(pool != nullptr && pool->Limit() == limit, "QMoE pinned-pool limits conflict within one provider.");
+    auto* pointer = static_cast<uint8_t*>(pool->Acquire(bytes));
+    return IAllocatorUniquePtr<uint8_t>(pointer, [pool, completed = std::move(completed)](uint8_t* buffer) {
+      pool->Release(buffer, *completed);
+    });
+  }
+
   const cudaDeviceProp& GetDeviceProp() const { return provider_->GetDeviceProp(); }
+  std::filesystem::path GetSessionModelPath() const { return provider_->GetSessionModelPath(); }
+  // Identifies the session (execution provider instance) that owns this kernel.
+  const void* GetSessionKey() const { return provider_; }
   int GetCudnnConvAlgo() const { return provider_->GetCudnnConvAlgo(); }
   bool GetCudnnConvUseMaxWorkspace() const { return provider_->GetCudnnConvUseMaxWorkspace(); }
   bool GetCudnnConv1dPadToNc1d() const { return provider_->GetCudnnConv1dPadToNc1d(); }
@@ -133,6 +154,15 @@ class CudaKernel : public OpKernel {
 
   inline OrtStreamAdapter GetOrtStream(OpKernelContext* ctx) const {
     return OrtStreamAdapter(GetComputeStream(ctx));
+  }
+
+  // The stream an allocation may be tagged with when the buffer outlives the call that fills it
+  // (see Tensor's stream aware constructor). A stream aware arena keeps the pointer in the chunk
+  // and later queries sync ids through it, so it has to be the framework stream - here that is the
+  // compute stream itself. The plugin build returns null when its host cannot hand out a framework
+  // stream, so callers have to treat null as "allocate untagged".
+  inline onnxruntime::Stream* GetAllocationStream(OpKernelContext* ctx) const {
+    return GetComputeStream(ctx);
   }
 
   inline cudaStream_t Stream(OpKernelContext* ctx) const {
@@ -316,11 +346,6 @@ class CudaKernel : public OpKernel {
   }
 
  protected:
-  template <typename T>
-  inline const T* GetConstOnes(size_t count, cudaStream_t stream) const {
-    return provider_->template GetConstOnes<T>(count, stream);
-  }
-
   inline int GetDeviceId() const { return provider_->GetDeviceId(); }
 
  private:
@@ -333,3 +358,35 @@ class CudaKernel : public OpKernel {
 #else
 #include "core/providers/cuda/plugin/cuda_kernel_adapter.h"
 #endif
+
+namespace onnxruntime {
+namespace cuda {
+
+inline bool InputExists(const OpKernelInfo& info, size_t input_index) {
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+  const auto node = info.node();
+  return node.InputExists(input_index);
+#else
+  const auto& input_defs = info.node().InputDefs();
+  return input_index < input_defs.size() && input_defs[input_index]->Exists();
+#endif
+}
+
+// Returns the tensor element type of the input at input_index. Out-of-range inputs and omitted
+// optional inputs both return TensorProto_DataType_UNDEFINED.
+inline int32_t GetInputElementType(const OpKernelInfo& info, size_t input_index) {
+  if (!InputExists(info, input_index)) {
+    return ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED;
+  }
+
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+  return static_cast<int32_t>(
+      info.GetKernelInfo().GetInputTypeInfo(input_index).GetTensorTypeAndShapeInfo().GetElementType());
+#else
+  const auto& input_defs = info.node().InputDefs();
+  return input_defs[input_index]->TypeAsProto()->tensor_type().elem_type();
+#endif
+}
+
+}  // namespace cuda
+}  // namespace onnxruntime

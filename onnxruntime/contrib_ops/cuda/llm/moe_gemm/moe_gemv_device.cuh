@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cuda_fp16.h>
+#include <math_constants.h>
 #include <cstdint>
 #include <type_traits>
 
@@ -241,13 +242,31 @@ __device__ __forceinline__ void swiglu_epilogue(void* out, void* tile_acc, void*
       gate += static_cast<float>(reinterpret_cast<TypeA*>(bias)[gate_idx]);
       linear += static_cast<float>(reinterpret_cast<TypeA*>(bias)[linear_idx]);
     }
+    if (activation_params.is_situ) {
+      const float bg = activation_params.alpha;
+      const float bu = activation_params.beta;
+      const float act_g = (bg * tanhf(gate / bg)) * (1.0f / (1.0f + expf(-gate)));
+      const float act_u = (bu > 0.0f) ? (bu * tanhf(linear / bu)) : linear;
+      reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>(act_g * act_u);
+      continue;
+    }
     if (isfinite(activation_params.limit)) {
-      gate = fminf(gate, activation_params.limit);
+      if (!activation_params.swiglu_limit_after_activation) {
+        gate = fminf(gate, activation_params.limit);
+      }
       linear = fminf(fmaxf(linear, -activation_params.limit), activation_params.limit);
     }
     linear += activation_params.beta;
     const float sigmoid = 1.0f / (1.0f + expf(-activation_params.alpha * gate));
-    reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>(gate * sigmoid * linear);
+    float activated = gate * sigmoid;
+    if (activation_params.swiglu_limit_after_activation) {
+      if ((activation_params.alpha > 0.0f && gate == -CUDART_INF_F) ||
+          (activation_params.alpha < 0.0f && gate == CUDART_INF_F)) {
+        activated = 0.0f;
+      }
+      activated = fminf(activated, activation_params.limit);
+    }
+    reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>(activated * linear);
   }
 }
 

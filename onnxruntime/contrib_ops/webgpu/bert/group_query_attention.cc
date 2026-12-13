@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cmath>
+
 #include "contrib_ops/cpu/bert/group_query_attention_helper.h"
 #include "contrib_ops/webgpu/bert/attention_common.h"
 #include "contrib_ops/webgpu/bert/group_query_attention.h"
@@ -136,7 +138,8 @@ Status RunFusedQKRotaryEmbedding(onnxruntime::webgpu::ComputeContext& context,
                                  Tensor* key_out,
                                  const Tensor* q_norm_weight = nullptr,
                                  const Tensor* k_norm_weight = nullptr,
-                                 float qk_norm_epsilon = 0.0f) {
+                                 float q_norm_epsilon = 0.0f,
+                                 float k_norm_epsilon = 0.0f) {
   const auto half_rotary_embedding_dim = gsl::narrow_cast<uint32_t>(cos_cache->Shape()[1]);
   const auto head_size = params.head_size_;
 
@@ -210,7 +213,8 @@ Status RunFusedQKRotaryEmbedding(onnxruntime::webgpu::ComputeContext& context,
           {gsl::make_span(k_input_output_strides)},
           {q_domain_size},
           {static_cast<uint32_t>(head_size)},
-          {qk_norm_epsilon},
+          {q_norm_epsilon},
+          {k_norm_epsilon},
       });
 
   if (has_qk_norm) {
@@ -253,6 +257,12 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
   if (has_qk_norm && !do_rotary_) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "GroupQueryAttention: q_norm_weight / k_norm_weight require do_rotary=1.");
+  }
+  // Input 16 is query_seqlens (right-padded query chunks), which WebGPU does not implement. Reject it
+  // instead of treating the padded rows of the chunk as real tokens.
+  if (context.InputCount() > 16 && context.Input<Tensor>(16) != nullptr) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "GroupQueryAttention (WebGPU): query_seqlens input is not supported.");
   }
 
   GroupQueryAttentionParameters params = {};
@@ -312,6 +322,10 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
                            "GroupQueryAttention: q_norm_weight / k_norm_weight are not supported when QKV is packed.");
   }
   if (has_qk_norm) {
+    ORT_RETURN_IF_NOT(std::isfinite(q_norm_epsilon_) && q_norm_epsilon_ > 0.0f,
+                      "GroupQueryAttention: q_norm_epsilon must be finite and positive.");
+    ORT_RETURN_IF_NOT(std::isfinite(k_norm_epsilon_) && k_norm_epsilon_ > 0.0f,
+                      "GroupQueryAttention: k_norm_epsilon must be finite and positive.");
     // The fused rotary shader multiplies q/k elements by q/k_norm_weight values without
     // inserting casts between storage element types. Enforce dtype parity so hand-authored
     // models fail with a clear INVALID_ARGUMENT instead of a shader compile error.
@@ -390,7 +404,8 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
 
   const int flash_local_window_size = kv_empty ? -1 : local_window_size_;
   bool will_use_flash_attention = false;
-  if (!use_smooth_softmax_) {
+  // An explicit sink replaces the implicit zero logit from smooth softmax.
+  if (!use_smooth_softmax_ || head_sink != nullptr) {
     // Create a temporary parameters copy with is_packed_qkv_ set to false to check if flash attention can be applied after unpacking
     WebgpuAttentionParameters temp_params = parameters;
     temp_params.is_packed_qkv_ = false;
@@ -398,10 +413,20 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
   }
 
   if (kv_empty) {
-    // KV inputs are empty - shared KV layer. Only need to optionally apply RoPE to Q.
     ORT_ENFORCE(!parameters.is_packed_qkv_, "Packed QKV is not supported with kv_sequence_length==0 (shared KV layers).");
     if (do_rotary_) {
-      // Apply RoPE to Q only — K doesn't need rotation since we reuse another layer's already-rotated KV cache.
+      // The shared cache already contains processed K; this layer still owns the Q prologue.
+      Tensor normalized_query;
+      const Tensor* rotary_input = query;
+      if (has_qk_norm) {
+        normalized_query = context.CreateGPUTensor(query->DataType(), query->Shape());
+        ORT_RETURN_IF_ERROR(onnxruntime::webgpu::RunLayerNormProgram(
+            context, query, q_norm_weight, /*bias=*/nullptr, q_norm_epsilon_,
+            narrow<uint32_t>(query->Shape().Size() / parameters.head_size_), parameters.head_size_,
+            /*simplified=*/true, &normalized_query, /*mean=*/nullptr, /*inv_std_dev=*/nullptr,
+            /*fp32_normalization=*/true));
+        rotary_input = &normalized_query;
+      }
       qRotary = context.CreateGPUTensor(query->DataType(), query->Shape());
       // Query is BSD (3 dims): [batch, sequence, hidden]. Strides for bsnh layout:
       // {batch_stride, hidden_size, head_size, 1}.
@@ -412,7 +437,7 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
           static_cast<uint32_t>(parameters.head_size_),
           1u};
       ORT_RETURN_IF_ERROR(RunRotaryEmbedding(context,
-                                             query, seqlen_k, cos_cache, sin_cache, &qRotary,
+                                             rotary_input, seqlen_k, cos_cache, sin_cache, &qRotary,
                                              parameters.batch_size_, parameters.sequence_length_,
                                              parameters.hidden_size_, parameters.head_size_,
                                              parameters.scale_, parameters.rotary_interleaved_,
@@ -484,11 +509,11 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
             static_cast<uint32_t>(parameters.sequence_length_) *
             static_cast<uint32_t>(parameters.kv_num_heads_);
         ORT_RETURN_IF_ERROR(onnxruntime::webgpu::RunLayerNormProgram(
-            context, query, q_norm_weight, /*bias=*/nullptr, qk_norm_epsilon_,
+            context, query, q_norm_weight, /*bias=*/nullptr, q_norm_epsilon_,
             q_norm_count, static_cast<int64_t>(parameters.head_size_),
             /*simplified=*/true, &qNorm, /*mean=*/nullptr, /*inv_std_dev=*/nullptr));
         ORT_RETURN_IF_ERROR(onnxruntime::webgpu::RunLayerNormProgram(
-            context, key, k_norm_weight, /*bias=*/nullptr, qk_norm_epsilon_,
+            context, key, k_norm_weight, /*bias=*/nullptr, k_norm_epsilon_,
             k_norm_count, static_cast<int64_t>(parameters.head_size_),
             /*simplified=*/true, &kNorm, /*mean=*/nullptr, /*inv_std_dev=*/nullptr));
         q_for_rotary = &qNorm;
@@ -506,7 +531,7 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
                                                     cos_cache, sin_cache,
                                                     &qRotary, &kRotary,
                                                     q_norm_for_fused, k_norm_for_fused,
-                                                    qk_norm_epsilon_));
+                                                    q_norm_epsilon_, k_norm_epsilon_));
       query = &qRotary;
       key = &kRotary;
     } else if (has_qk_norm) {

@@ -2070,6 +2070,46 @@ TEST(ReductionOpTest, ReduceMean_bfloat16_cuda_opset18) {
   execution_providers.push_back(DefaultCudaExecutionProvider());
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
+
+// One reduced middle span [outer, R <= 64, inner >= 8] runs ORT's native CUDA reduction instead of cuDNN.
+TEST(ReductionOpTest, ReduceMean_middle_axis_native_cuda) {
+  constexpr int64_t outer = 2, reduce = 3, inner = 16;
+  std::vector<float> data(outer * reduce * inner);
+  std::vector<float> expected(outer * inner, 0.0f);
+  for (int64_t o = 0; o < outer; ++o) {
+    for (int64_t r = 0; r < reduce; ++r) {
+      for (int64_t i = 0; i < inner; ++i) {
+        const float value = static_cast<float>((o * 7 + r * 5 + i * 3) % 17) - 8.0f;
+        data[(o * reduce + r) * inner + i] = value;
+        expected[o * inner + i] += value;
+      }
+    }
+  }
+  for (float& value : expected) value /= static_cast<float>(reduce);
+
+  OpTester test("ReduceMean", 18);
+  test.AddAttribute("keepdims", static_cast<int64_t>(0));
+  test.AddInput<MLFloat16>("data", {outer, reduce, inner}, FloatsToMLFloat16s(data));
+  test.AddInput<int64_t>("axes", {1}, {1}, true);
+  test.AddOutput<MLFloat16>("reduced", {outer, inner}, FloatsToMLFloat16s(expected));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+// Integer means run the native CUDA reduction too; they truncate toward zero.
+TEST(ReductionOpTest, ReduceMean_int32_native_cuda) {
+  OpTester test("ReduceMean", 18);
+  test.AddAttribute("keepdims", static_cast<int64_t>(0));
+  test.AddInput<int32_t>("data", {2, 3}, {-7, 0, 0, 7, 1, 0});
+  test.AddInput<int64_t>("axes", {1}, {1}, true);
+  test.AddOutput<int32_t>("reduced", {2}, {-2, 2});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
 #endif
 
 #ifdef USE_DNNL
@@ -6387,6 +6427,31 @@ void test_empty_set(const std::string& op, int opset, bool axes_as_input, float 
       });
 }
 
+void TestEmptySetNegativeAxis(const char* op, int opset, bool axes_as_input,
+                              int64_t keepdims, const std::vector<int64_t>& input_shape,
+                              const std::vector<int64_t>& output_shape) {
+  OpTester test(op, opset);
+  test.AddAttribute("keepdims", keepdims);
+  test.AddInput<float>("data", input_shape, {});
+  const std::vector<int64_t> axes{-1};
+  if (axes_as_input) {
+    test.AddInput<int64_t>("axes", {1}, axes);
+  } else {
+    test.AddAttribute("axes", axes);
+  }
+  test.AddOutput<float>("reduced", output_shape, {});
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
+TEST(ReductionOpTest, EmptySetNegativeAxis) {
+  for (const char* op : {"ReduceSum", "ReduceProd", "ReduceMean"}) {
+    TestEmptySetNegativeAxis(op, 18, true, 1, {1, 0, 3}, {1, 0, 1});
+    TestEmptySetNegativeAxis(op, 18, true, 0, {0, 3}, {0});
+  }
+
+  TestEmptySetNegativeAxis("ReduceProd", 13, false, 1, {1, 0, 3}, {1, 0, 1});
+}
+
 TEST(ReductionOpTest, EmptySetMissingOptionalAxesReducesAllDimensions) {
   OpTester test("ReduceSum", 20);
   test.AddInput<float>("data", {2, 0, 4}, {});
@@ -6692,6 +6757,40 @@ TEST(ReductionOpTest, ReduceLogSumExp_NoopWithEmptyAxes_3D_Identity) {
   test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
 }
 
+template <typename T>
+static void TestReduceLogSumExpNoopSpecialValues(bool explicit_empty_axes) {
+  constexpr T inf = std::numeric_limits<T>::infinity();
+  constexpr T nan = std::numeric_limits<T>::quiet_NaN();
+  constexpr T max = std::numeric_limits<T>::max();
+
+  OpTester test("ReduceLogSumExp", 18);
+  test.AddInput<T>("data", {2, 4}, {-T{0}, T{0}, -inf, inf, nan, max, -max, T{-3}});
+  if (explicit_empty_axes) {
+    test.AddInput<int64_t>("axes", {0}, {}, true);
+  }
+  test.AddAttribute<int64_t>("noop_with_empty_axes", 1);
+  test.AddAttribute<int64_t>("keepdims", explicit_empty_axes ? 1 : 0);
+  test.AddOutput<T>("reduced", {2, 4}, {T{0}, T{0}, -inf, inf, nan, max, -max, T{-3}});
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+
+  const auto fetches = test.GetFetches();
+  ASSERT_EQ(fetches.size(), 1u);
+  const auto output = fetches[0].Get<Tensor>().DataAsSpan<T>();
+  ASSERT_EQ(output.size(), 8u);
+  EXPECT_FALSE(std::signbit(output[0]));
+  EXPECT_FALSE(std::signbit(output[1]));
+  EXPECT_EQ(output[5], max);
+  EXPECT_EQ(output[6], -max);
+}
+
+TEST(ReductionOpTest, ReduceLogSumExp_NoopWithEmptyAxes_SpecialValues) {
+  TestReduceLogSumExpNoopSpecialValues<float>(true);
+}
+
+TEST(ReductionOpTest, ReduceLogSumExp_NoopWithOmittedAxes_SpecialValues_Double) {
+  TestReduceLogSumExpNoopSpecialValues<double>(false);
+}
+
 // Edge case: all -inf input should produce -inf (log(sum(exp(-inf))) = log(0) = -inf)
 TEST(ReductionOpTest, ReduceLogSumExp_AllNegInf) {
   OpTester test("ReduceLogSumExp", 18);
@@ -6956,6 +7055,54 @@ TEST(ReductionOpTest, ReduceMin_float_Opset20_NoKeepdims_Cuda) {
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCudaExecutionProvider());
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(ReductionOpTest, ArgMax_bfloat16_non_last_axis_Cuda) {
+  for (int64_t keepdims : {int64_t{0}, int64_t{1}}) {
+    OpTester test("ArgMax", 13);
+    test.AddAttribute("axis", int64_t{1});
+    test.AddAttribute("keepdims", keepdims);
+    test.AddInput<BFloat16>("data", {3, 2, 2},
+                            MakeBFloat16({1.0f, 4.0f,
+                                          3.0f, 2.0f,
+
+                                          8.0f, 5.0f,
+                                          7.0f, 6.0f,
+
+                                          9.0f, 12.0f,
+                                          11.0f, 10.0f}));
+    test.AddOutput<int64_t>("reduced", keepdims ? std::vector<int64_t>{3, 1, 2} : std::vector<int64_t>{3, 2},
+                            {1, 0,
+                             0, 1,
+                             1, 0});
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  }
+}
+
+TEST(ReductionOpTest, ArgMin_bfloat16_non_last_axis_Cuda) {
+  for (int64_t keepdims : {int64_t{0}, int64_t{1}}) {
+    OpTester test("ArgMin", 13);
+    test.AddAttribute("axis", int64_t{1});
+    test.AddAttribute("keepdims", keepdims);
+    test.AddInput<BFloat16>("data", {3, 2, 2},
+                            MakeBFloat16({1.0f, 4.0f,
+                                          3.0f, 2.0f,
+
+                                          8.0f, 5.0f,
+                                          7.0f, 6.0f,
+
+                                          9.0f, 12.0f,
+                                          11.0f, 10.0f}));
+    test.AddOutput<int64_t>("reduced", keepdims ? std::vector<int64_t>{3, 1, 2} : std::vector<int64_t>{3, 2},
+                            {0, 1,
+                             1, 0,
+                             0, 1});
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  }
 }
 
 #endif  // defined(USE_CUDA)

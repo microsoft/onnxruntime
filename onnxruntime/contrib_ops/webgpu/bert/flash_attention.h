@@ -3,8 +3,11 @@
 
 #pragma once
 
+#include <optional>
+
 #include "contrib_ops/webgpu/bert/attention_common.h"
 #include "core/providers/webgpu/compute_context.h"
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/program.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_kernel.h"
@@ -154,13 +157,15 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                     int qkv_head_size,
                                     int qkv_num_heads,
                                     bool is_unidirectional,
-                                    bool q_varlen)
+                                    bool q_varlen,
+                                    bool split_k)
       : Program{"FlashAttentionPagedPrefill"},
         is_fp16_(is_fp16),
         qkv_head_size_(qkv_head_size),
         qkv_num_heads_(qkv_num_heads),
         is_unidirectional_(is_unidirectional),
-        q_varlen_(q_varlen) {
+        q_varlen_(q_varlen),
+        split_k_(split_k) {
     // The shader is shared-memory only (no subgroup intrinsics). max_k_step
     // falls out of the workgroup shm budget: k_tile + v_tile = 2 *
     // element_size * head_size * max_k_step bytes.
@@ -181,7 +186,9 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                           {"alpha", ProgramUniformVariableDataType::Float32},
                                           {"num_seq_tile", ProgramUniformVariableDataType::Uint32},
                                           {"block_size", ProgramUniformVariableDataType::Uint32},
-                                          {"kv_num_heads", ProgramUniformVariableDataType::Uint32});
+                                          {"kv_num_heads", ProgramUniformVariableDataType::Uint32},
+                                          {"num_kv_splits", ProgramUniformVariableDataType::Uint32},
+                                          {"kv_chunk_size", ProgramUniformVariableDataType::Uint32});
 
  private:
   bool is_fp16_;
@@ -190,20 +197,191 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
   bool is_unidirectional_;
   int max_k_step_;
   bool q_varlen_;
+  bool split_k_;
 };
 
-Status ComputeFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& context,
-                                         const Tensor* q,
-                                         const Tensor* key_cache,
-                                         const Tensor* value_cache,
-                                         const Tensor* block_table,
-                                         Tensor* output,
-                                         const Tensor* seqlen_k,
-                                         const Tensor* seqlens_q,
-                                         const WebgpuAttentionParameters& parameters,
-                                         uint32_t block_size,
-                                         uint32_t max_num_blocks_per_seq,
-                                         const Tensor* cumulative_seqlens_q = nullptr);
+bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, const wgpu::Limits& limits);
+
+std::optional<SubgroupMatrixConfig> SelectPagedPrefillSubgroupMatrixConfig(
+    const onnxruntime::webgpu::ComputeContext& context, const Tensor& query, const Tensor& key_cache, const Tensor& value_cache,
+    int batch_size, uint32_t query_length, int head_size, uint32_t block_size);
+
+Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& context,
+                                       const Tensor* q,
+                                       const Tensor* key_cache,
+                                       const Tensor* value_cache,
+                                       const Tensor* block_table,
+                                       Tensor* output,
+                                       const Tensor* seqlen_k,
+                                       const Tensor* seqlens_q,
+                                       const WebgpuAttentionParameters& parameters,
+                                       uint32_t block_size,
+                                       uint32_t max_num_blocks_per_seq,
+                                       const Tensor* cumulative_seqlens_q,
+                                       int local_window_size);
+
+class FlashAttentionPagedPrefillSubgroupMatrixProgram final
+    : public Program<FlashAttentionPagedPrefillSubgroupMatrixProgram> {
+ public:
+  FlashAttentionPagedPrefillSubgroupMatrixProgram(int head_size, int num_heads, bool causal,
+                                                  const SubgroupMatrixConfig& matrix_config, bool has_local_window)
+      : Program{matrix_config.N == 16 ? "FlashAttentionPagedPrefillSubgroupMatrixTiled"
+                                      : "FlashAttentionPagedPrefillSubgroupMatrix"},
+        head_size_(head_size),
+        num_heads_(num_heads),
+        causal_(causal),
+        matrix_m_(matrix_config.M),
+        matrix_subgroup_size_(matrix_config.subgroupSize),
+        matrix_n16_(matrix_config.N == 16),
+        matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
+        has_local_window_(has_local_window) {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"new_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"n_reps", ProgramUniformVariableDataType::Uint32},
+                                          {"alpha", ProgramUniformVariableDataType::Float32},
+                                          {"num_seq_tile", ProgramUniformVariableDataType::Uint32},
+                                          {"block_size", ProgramUniformVariableDataType::Uint32},
+                                          {"kv_num_heads", ProgramUniformVariableDataType::Uint32},
+                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  int head_size_;
+  int num_heads_;
+  bool causal_;
+  uint32_t matrix_m_;
+  uint32_t matrix_subgroup_size_;
+  bool matrix_n16_;
+  bool matrix_f16_;
+  bool has_local_window_;
+};
+
+class FlashAttentionPrefillSubgroupMatrixProgram final
+    : public Program<FlashAttentionPrefillSubgroupMatrixProgram> {
+ public:
+  FlashAttentionPrefillSubgroupMatrixProgram(int head_size, int num_heads, bool causal,
+                                             bool q_bnsh, bool use_seqlen_k, bool use_seqlens_q,
+                                             const SubgroupMatrixConfig& matrix_config, bool has_local_window)
+      : Program{matrix_config.N == 16 ? "FlashAttentionPrefillSubgroupMatrixTiled"
+                                      : "FlashAttentionPrefillSubgroupMatrix"},
+        head_size_(head_size),
+        num_heads_(num_heads),
+        causal_(causal),
+        q_bnsh_(q_bnsh),
+        use_seqlen_k_(use_seqlen_k),
+        use_seqlens_q_(use_seqlens_q),
+        matrix_m_(matrix_config.M),
+        matrix_subgroup_size_(matrix_config.subgroupSize),
+        matrix_n16_(matrix_config.N == 16),
+        matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
+        has_local_window_(has_local_window) {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"new_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"n_reps", ProgramUniformVariableDataType::Uint32},
+                                          {"alpha", ProgramUniformVariableDataType::Float32},
+                                          {"num_seq_tile", ProgramUniformVariableDataType::Uint32},
+                                          {"present_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"total_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  int head_size_;
+  int num_heads_;
+  bool causal_;
+  bool q_bnsh_;
+  bool use_seqlen_k_;
+  bool use_seqlens_q_;
+  uint32_t matrix_m_;
+  uint32_t matrix_subgroup_size_;
+  bool matrix_n16_;
+  bool matrix_f16_;
+  bool has_local_window_;
+};
+
+class FlashAttentionPrefillProgram final : public Program<FlashAttentionPrefillProgram> {
+ public:
+  FlashAttentionPrefillProgram(const std::string& kernel_name,
+                               bool has_attention_bias,
+                               bool is_unidirectional,
+                               int qkv_head_size,
+                               int qkv_num_heads,
+                               bool use_seqlen_k,
+                               uint32_t kv_step,
+                               uint32_t shuffle_chunk,
+                               bool has_local_window,
+                               bool use_seqlens_q,
+                               bool q_BNSH,
+                               bool has_head_sink)
+      : Program{kernel_name},
+        has_attention_bias_(has_attention_bias),
+        is_unidirectional_(is_unidirectional),
+        qkv_head_size_(qkv_head_size),
+        qkv_num_heads_(qkv_num_heads),
+        use_seqlen_k_(use_seqlen_k),
+        kv_step_(kv_step),
+        shuffle_chunk_(shuffle_chunk),
+        has_local_window_(has_local_window),
+        use_seqlens_q_(use_seqlens_q),
+        q_BNSH_(q_BNSH),
+        has_head_sink_(has_head_sink) {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"new_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"total_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"present_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"batch_size", ProgramUniformVariableDataType::Uint32},
+                                          {"n_reps", ProgramUniformVariableDataType::Uint32},
+                                          {"alpha", ProgramUniformVariableDataType::Float32},
+                                          {"num_seq_tile", ProgramUniformVariableDataType::Uint32},
+                                          {"attn_bias_dim0", ProgramUniformVariableDataType::Uint32},
+                                          {"attn_bias_dim1", ProgramUniformVariableDataType::Uint32},
+                                          {"attn_bias_dim3", ProgramUniformVariableDataType::Uint32},
+                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  bool has_attention_bias_;
+  bool is_unidirectional_;
+  int qkv_head_size_;
+  int qkv_num_heads_;
+  bool use_seqlen_k_;
+  uint32_t kv_step_;
+  uint32_t shuffle_chunk_;
+  bool has_local_window_;
+  bool use_seqlens_q_;
+  bool q_BNSH_;
+  bool has_head_sink_;
+};
+
+bool CanApplyFlashAttentionPrefill(bool is_intel,
+                                   bool kv_cache_quantization_enabled);
+
+Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
+                                  const Tensor* Q,
+                                  const Tensor* present_key,
+                                  const Tensor* present_value,
+                                  const Tensor* attention_bias,
+                                  const Tensor* seqlen_k,
+                                  Tensor* attn_output,
+                                  const WebgpuAttentionParameters& parameters,
+                                  bool has_attention_bias,
+                                  bool use_seqlen_k,
+                                  bool has_local_window,
+                                  int local_window_size,
+                                  uint32_t present_sequence_length,
+                                  uint32_t subgroup_min_size,
+                                  float alpha,
+                                  uint32_t attn_bias_dim0,
+                                  uint32_t attn_bias_dim1,
+                                  uint32_t attn_bias_dim3,
+                                  bool use_seqlens_q,
+                                  const Tensor* seqlens_q,
+                                  bool q_BNSH,
+                                  bool has_head_sink,
+                                  const Tensor* head_sink);
 
 class FlashAttentionDecodeQKVProgram final : public Program<FlashAttentionDecodeQKVProgram> {
  public:
@@ -380,11 +558,11 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
 //
 // The shader uses only shared-memory algorithms (no subgroup intrinsics), so
 // it runs correctly on every WebGPU adapter — no adapter-class gate.
-bool ShouldRunFusedPagedPrefill(onnxruntime::webgpu::ComputeContext& context,
-                                bool is_fp16,
-                                int max_seqlen_q,
-                                int head_size,
-                                int block_size);
+bool CanApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& context,
+                                        bool is_fp16,
+                                        int max_seqlen_q,
+                                        int head_size,
+                                        int block_size);
 
 bool CanApplyFlashAttention(const WebgpuAttentionParameters& parameters, onnxruntime::webgpu::ComputeContext& context);
 

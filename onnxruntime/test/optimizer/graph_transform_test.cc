@@ -5,8 +5,11 @@
 #pragma warning(disable : 4244)
 #endif
 
+#include <cmath>
 #include <functional>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 
@@ -29,6 +32,8 @@
 #include "core/graph/model.h"
 #include "core/mlas/inc/mlas_q4.h"
 #include "core/optimizer/attention_fusion.h"
+#include "core/optimizer/multi_head_attention_fusion.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/optimizer/bias_dropout_fusion.h"
 #include "core/optimizer/bias_gelu_fusion.h"
 #include "core/optimizer/bias_softmax_fusion.h"
@@ -1768,6 +1773,61 @@ TEST_F(GraphTransformationTests, ConstantFoldingConfiguredLimitBlocksLargeConsta
                                         pre_graph_checker, post_graph_checker));
 }
 
+TEST_F(GraphTransformationTests, ConstantFoldingConstantOfShapeSmallOutputs) {
+  for (const auto& dimensions : {std::vector<int64_t>{}, std::vector<int64_t>{0}, std::vector<int64_t>{2, 3}}) {
+    auto build_model = [&dimensions](ModelTestBuilder& builder) {
+      auto* shape = builder.Make1DInitializer<int64_t>(dimensions);
+      builder.AddNode("ConstantOfShape", {shape}, {builder.MakeOutput()});
+    };
+
+    auto post_graph_checker = [&dimensions](Graph& graph) -> Status {
+      TEST_RETURN_IF_NOT(CountOpsInGraph(graph)["ConstantOfShape"] == 0);
+      const auto* output = graph.GetConstantInitializer(graph.GetOutputs()[0]->Name(), false);
+      TEST_RETURN_IF_NOT(output != nullptr);
+      TEST_RETURN_IF_NOT(std::vector<int64_t>(output->dims().begin(), output->dims().end()) == dimensions);
+      return Status::OK();
+    };
+
+    CPUExecutionProvider cpu_ep{CPUExecutionProviderInfo()};
+    ConfigOptions config_options;
+    ASSERT_STATUS_OK(config_options.AddConfigEntry(kOrtSessionOptionsConstantFoldingMaxOutputSizeInBytes, "1024"));
+    ASSERT_STATUS_OK(TestGraphTransformer(build_model, 14, *logger_,
+                                          std::make_unique<ConstantFolding>(cpu_ep, false, config_options),
+                                          TransformerLevel::Level1, 1, nullptr, post_graph_checker));
+  }
+}
+
+TEST_F(GraphTransformationTests, ConstantFoldingSkipsOverflowingConstantOfShape) {
+  auto build_model = [](ModelTestBuilder& builder) {
+    auto* shape = builder.Make1DInitializer<int64_t>({std::numeric_limits<int64_t>::max(), 2});
+    builder.AddNode("ConstantOfShape", {shape}, {builder.MakeOutput()});
+  };
+
+  auto pre_graph_checker = [](Graph& graph) -> Status {
+    ONNX_NAMESPACE::TensorShapeProto stale_shape;
+    stale_shape.add_dim()->set_dim_value(1);
+    for (auto& node : graph.Nodes()) {
+      if (node.OpType() == "ConstantOfShape") {
+        node.MutableOutputDefs()[0]->SetShape(stale_shape);
+        return Status::OK();
+      }
+    }
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "ConstantOfShape node not found");
+  };
+
+  auto post_graph_checker = [](Graph& graph) -> Status {
+    TEST_RETURN_IF_NOT(CountOpsInGraph(graph)["ConstantOfShape"] == 1);
+    return Status::OK();
+  };
+
+  CPUExecutionProvider cpu_ep{CPUExecutionProviderInfo()};
+  ConfigOptions config_options;
+  ASSERT_STATUS_OK(config_options.AddConfigEntry(kOrtSessionOptionsConstantFoldingMaxOutputSizeInBytes, "1024"));
+  ASSERT_STATUS_OK(TestGraphTransformer(build_model, 14, *logger_,
+                                        std::make_unique<ConstantFolding>(cpu_ep, false, config_options),
+                                        TransformerLevel::Level1, 1, pre_graph_checker, post_graph_checker));
+}
+
 // Verify that ConstantOfShape output size is estimated directly from the input shape
 // initializer (and not just from shape inference) so that excessive constant-folded
 // allocations are blocked before kernel execution. The 'value' attribute uses int64
@@ -2343,108 +2403,257 @@ TEST_F(GraphTransformationTests, FusePadWithNoPadsConv) {
   }
 }
 
-TEST_F(GraphTransformationTests, FusePadWithMaxPool) {
+struct PadMaxPoolFusionTestConfig {
+  std::vector<int64_t> pad_pads{0, 0, 1, 0, 0, 0};
+  std::vector<int64_t> max_pool_pads{0, 1};
+  std::vector<int64_t> strides{};
+  int64_t ceil_mode{0};
+  bool use_explicit_pad_value{true};
+};
+
+template <typename PadType, typename PoolType = PadType>
+void RunPadMaxPoolFusionTest(const std::vector<PadType>& input_values, bool expect_fusion,
+                             PadMaxPoolFusionTestConfig config = {}) {
+  constexpr bool add_cast = !std::is_same_v<PadType, PoolType>;
+
+  auto build_test_case = [&input_values, &config](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<PadType>({1, 1, 2}, input_values);
+    auto* pads = builder.Make1DInitializer<int64_t>(config.pad_pads);
+    auto* pad_output = builder.MakeIntermediate<PadType>(std::nullopt);
+    if (config.use_explicit_pad_value) {
+      auto* pad_value = builder.MakeScalarInitializer<PadType>(PadType{0});
+      builder.AddNode("Pad", {input, pads, pad_value}, {pad_output});
+    } else {
+      builder.AddNode("Pad", {input, pads}, {pad_output});
+    }
+
+    NodeArg* pool_input = pad_output;
+    if constexpr (add_cast) {
+      auto* cast_output = builder.MakeIntermediate<PoolType>(std::nullopt);
+      builder.AddNode("Cast", {pad_output}, {cast_output})
+          .AddAttribute("to", static_cast<int64_t>(utils::ToTensorProtoElementType<PoolType>()));
+      pool_input = cast_output;
+    }
+
+    auto* output = builder.MakeOutput<PoolType>(std::nullopt);
+    auto& max_pool = builder.AddNode("MaxPool", {pool_input}, {output});
+    max_pool.AddAttribute("kernel_shape", std::vector<int64_t>{2});
+    max_pool.AddAttribute("pads", config.max_pool_pads);
+    if (!config.strides.empty()) {
+      max_pool.AddAttribute("strides", config.strides);
+    }
+    if (config.ceil_mode != 0) {
+      max_pool.AddAttribute("ceil_mode", config.ceil_mode);
+    }
+  };
+
+  auto check_transformed_graph = [expect_fusion, &config](InferenceSessionWrapper& session) {
+    const auto op_to_count = CountOpsInGraph(session.GetGraph());
+    const auto pad_count = op_to_count.find("Pad");
+    ASSERT_EQ(op_to_count.at("MaxPool"), 1);
+    ASSERT_EQ(pad_count == op_to_count.end() ? 0 : pad_count->second, expect_fusion ? 0 : 1);
+    for (const auto& node : session.GetGraph().Nodes()) {
+      if (node.OpType() == "MaxPool") {
+        const auto& pads = node.GetAttributes().at("pads").ints();
+        ASSERT_EQ(pads.size(), 2);
+        ASSERT_EQ(pads[0], config.max_pool_pads[0] + (expect_fusion ? config.pad_pads[2] : 0));
+        ASSERT_EQ(pads[1], config.max_pool_pads[1] + (expect_fusion ? config.pad_pads[5] : 0));
+      }
+    }
+    if constexpr (add_cast) {
+      ASSERT_EQ(op_to_count.at("Cast"), 1);
+      for (const auto& node : session.GetGraph().Nodes()) {
+        if (node.OpType() == "Cast") {
+          const auto* cast_output_shape = node.OutputDefs()[0]->Shape();
+          ASSERT_NE(cast_output_shape, nullptr);
+          ASSERT_EQ(cast_output_shape->dim_size(), 3);
+          ASSERT_EQ(cast_output_shape->dim(0).dim_value(), 1);
+          ASSERT_EQ(cast_output_shape->dim(1).dim_value(), 1);
+          const int64_t expected_width = expect_fusion ? 2 : 2 + config.pad_pads[2] + config.pad_pads[5];
+          ASSERT_EQ(cast_output_shape->dim(2).dim_value(), expected_width);
+        }
+      }
+    }
+  };
+
+  auto rule_transformer_l1 = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
+  ASSERT_STATUS_OK(rule_transformer_l1->Register(std::make_unique<PadFusion>()));
+  TransformerTester(build_test_case,
+                    check_transformed_graph,
+                    TransformerLevel::Default,
+                    TransformerLevel::Level1,
+                    13,
+                    0.0,
+                    0.0,
+                    std::move(rule_transformer_l1));
+}
+
+TEST_F(GraphTransformationTests, PadMaxPoolFusionSkipsFloat) {
+  PadMaxPoolFusionTestConfig config;
+  config.use_explicit_pad_value = false;
+  RunPadMaxPoolFusionTest<float>({-1.0f, -2.0f}, false, config);
+}
+
+TEST_F(GraphTransformationTests, PadMaxPoolFusionSkipsInt8) {
+  RunPadMaxPoolFusionTest<int8_t>({-1, -2}, false);
+}
+
+TEST_F(GraphTransformationTests, PadMaxPoolFusionPreservesUint8) {
+  RunPadMaxPoolFusionTest<uint8_t>({1, 2}, true);
+}
+
+TEST_F(GraphTransformationTests, PadCastMaxPoolFusionSkipsDouble) {
+  RunPadMaxPoolFusionTest<float, double>({-1.0f, -2.0f}, false);
+}
+
+TEST_F(GraphTransformationTests, PadCastMaxPoolFusionPreservesUint8) {
+  RunPadMaxPoolFusionTest<float, uint8_t>({1.0f, 2.0f}, true);
+}
+
+TEST_F(GraphTransformationTests, PadCastMaxPoolFusionHandlesMissingInputShape) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>(std::nullopt);
+    auto* pads = builder.Make1DInitializer<int64_t>({0, 0, 1, 0, 0, 0});
+    auto* pad_output = builder.MakeIntermediate<float>(std::nullopt);
+    builder.AddNode("Pad", {input, pads}, {pad_output});
+
+    auto* cast_output = builder.MakeIntermediate<uint8_t>(std::nullopt);
+    builder.AddNode("Cast", {pad_output}, {cast_output})
+        .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_UINT8));
+
+    auto* output = builder.MakeOutput<uint8_t>(std::nullopt);
+    auto& max_pool = builder.AddNode("MaxPool", {cast_output}, {output});
+    max_pool.AddAttribute("kernel_shape", std::vector<int64_t>{2});
+    max_pool.AddAttribute("pads", std::vector<int64_t>{0, 0});
+  };
+
+  auto post_graph_checker = [](Graph& graph) {
+    const auto op_to_count = CountOpsInGraph(graph);
+    ORT_RETURN_IF_NOT(op_to_count.find("Pad") == op_to_count.end(), "Pad should be fused away");
+    ORT_RETURN_IF_NOT(op_to_count.at("Cast") == 1, "Cast should remain");
+    ORT_RETURN_IF_NOT(op_to_count.at("MaxPool") == 1, "MaxPool should remain");
+
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == "Cast") {
+        ORT_RETURN_IF_NOT(node.OutputDefs()[0]->Shape() == nullptr,
+                          "Cast output shape should remain unknown after fusion");
+      }
+    }
+
+    return Status::OK();
+  };
+
+  auto rule_transformer = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
+  ASSERT_STATUS_OK(rule_transformer->Register(std::make_unique<PadFusion>()));
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case,
+                                        13,
+                                        *logger_,
+                                        std::move(rule_transformer),
+                                        TransformerLevel::Level1,
+                                        1,
+                                        nullptr,
+                                        post_graph_checker));
+}
+
+TEST_F(GraphTransformationTests, PadMaxPoolFusionSkipsCeilModeWithTrailingPad) {
+  PadMaxPoolFusionTestConfig config;
+  config.pad_pads = {0, 0, 0, 0, 0, 1};
+  config.max_pool_pads = {0, 0};
+  config.strides = {2};
+  config.ceil_mode = 1;
+  RunPadMaxPoolFusionTest<uint8_t>({1, 2}, false, config);
+}
+
+TEST_F(GraphTransformationTests, PadMaxPoolFusionSkipsFusedPadNotSmallerThanKernel) {
+  PadMaxPoolFusionTestConfig config;
+  config.max_pool_pads = {1, 0};
+  RunPadMaxPoolFusionTest<uint8_t>({1, 2}, false, config);
+}
+
+TEST_F(GraphTransformationTests, PadMaxPoolFusionSkipsFloatModel) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/fuse-pad-maxpool.onnx";
 
   std::shared_ptr<Model> p_model;
   ASSERT_STATUS_OK(Model::Load(model_uri, p_model, nullptr, *logger_));
   Graph& graph = p_model->MainGraph();
 
-  std::vector<int64_t> expected_pads;
-  GraphViewer graphViewer(graph);
-  for (auto& node_index : graphViewer.GetNodesInTopologicalOrder()) {
-    auto& node = *graph.GetNode(node_index);
-    if (node.OpType() == "Pad") {
-      const auto* pads_proto = graph_utils::GetConstantInitializer(graph, node.InputDefs()[1]->Name());
-      Initializer pads{graph, *pads_proto, graph.ModelPath()};
-      gsl::span<const int64_t> pads_values = pads.DataAsSpan<int64_t>();
-      expected_pads.resize(pads_values.size() - 4);
-
-      for (uint32_t pads_index = 2, index = 0; pads_index < pads_values.size() / 2; pads_index++, index++) {
-        expected_pads[index] = pads_values[pads_index];
-        expected_pads[index + (expected_pads.size() / 2)] = pads_values[pads_index + (pads_values.size() / 2)];
-      }
-    } else if (node.OpType() == "MaxPool") {
-      auto child_pads = node.GetMutableAttributes()["pads"].mutable_ints();
-      for (uint32_t index = 0; index < expected_pads.size(); index++) {
-        expected_pads[index] += child_pads->Get(index);
-      }
-    }
-  }
-
   onnxruntime::GraphTransformerManager graph_transformation_mgr{5};
-  auto rule_transformer_L1 = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
-  ASSERT_STATUS_OK(rule_transformer_L1->Register(std::make_unique<PadFusion>()));
-  ASSERT_STATUS_OK(graph_transformation_mgr.Register(std::move(rule_transformer_L1), TransformerLevel::Level1));
-
+  auto rule_transformer_l1 = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
+  ASSERT_STATUS_OK(rule_transformer_l1->Register(std::make_unique<PadFusion>()));
+  ASSERT_STATUS_OK(graph_transformation_mgr.Register(std::move(rule_transformer_l1), TransformerLevel::Level1));
   ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
 
-  std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
-  ASSERT_EQ(op_to_count["Pad"], 0);
-  ASSERT_EQ(op_to_count["MaxPool"], 1);
-
-  for (auto& node : graph.Nodes()) {
-    if (node.OpType() == "MaxPool") {
-      auto child_pads = node.GetMutableAttributes()["pads"].mutable_ints();
-      ASSERT_EQ(child_pads->size(), static_cast<int32_t>(expected_pads.size()))
-          << "fusion should produce the same size of pads integer as the MaxPool node";
-      for (uint32_t index = 0; index < expected_pads.size(); index++) {
-        ASSERT_EQ(expected_pads[index], child_pads->Get(index))
-            << "fusion does not produce correct padding value";
-      }
-    }
-  }
+  const auto op_to_count = CountOpsInGraph(graph);
+  ASSERT_EQ(op_to_count.at("Pad"), 1);
+  ASSERT_EQ(op_to_count.at("MaxPool"), 1);
 }
 
-TEST_F(GraphTransformationTests, FusePadWithMaxPoolOpsetLessThan11) {
+TEST_F(GraphTransformationTests, PadMaxPoolFusionSkipsFloatModelOpsetLessThan11) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/fuse-pad-maxpool-opset8.onnx";
 
   std::shared_ptr<Model> p_model;
   ASSERT_STATUS_OK(Model::Load(model_uri, p_model, nullptr, *logger_));
   Graph& graph = p_model->MainGraph();
 
-  std::vector<int64_t> expected_pads;
-  GraphViewer graphViewer(graph);
-  for (auto& node_index : graphViewer.GetNodesInTopologicalOrder()) {
-    auto& node = *graph.GetNode(node_index);
-    if (node.OpType() == "Pad") {
-      gsl::span<const int64_t> pads_values = node.GetAttributes().at("pads").ints();
-      expected_pads.resize(pads_values.size() - 4);
-
-      for (uint32_t pads_index = 2, index = 0; pads_index < pads_values.size() / 2; pads_index++, index++) {
-        expected_pads[index] = pads_values[pads_index];
-        expected_pads[index + (expected_pads.size() / 2)] = pads_values[pads_index + (pads_values.size() / 2)];
-      }
-    } else if (node.OpType() == "MaxPool") {
-      auto child_pads = node.GetMutableAttributes()["pads"].mutable_ints();
-      for (uint32_t index = 0; index < expected_pads.size(); index++) {
-        expected_pads[index] += child_pads->Get(index);
-      }
-    }
-  }
-
   onnxruntime::GraphTransformerManager graph_transformation_mgr{5};
-  auto rule_transformer_L1 = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
-  ASSERT_STATUS_OK(rule_transformer_L1->Register(std::make_unique<PadFusion>()));
-  ASSERT_STATUS_OK(graph_transformation_mgr.Register(std::move(rule_transformer_L1), TransformerLevel::Level1));
-
+  auto rule_transformer_l1 = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
+  ASSERT_STATUS_OK(rule_transformer_l1->Register(std::make_unique<PadFusion>()));
+  ASSERT_STATUS_OK(graph_transformation_mgr.Register(std::move(rule_transformer_l1), TransformerLevel::Level1));
   ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
 
-  std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
-  ASSERT_EQ(op_to_count["Pad"], 0);
-  ASSERT_EQ(op_to_count["MaxPool"], 1);
+  const auto op_to_count = CountOpsInGraph(graph);
+  ASSERT_EQ(op_to_count.at("Pad"), 1);
+  ASSERT_EQ(op_to_count.at("MaxPool"), 1);
+}
 
-  for (auto& node : graph.Nodes()) {
-    if (node.OpType() == "MaxPool") {
-      auto child_pads = node.GetMutableAttributes()["pads"].mutable_ints();
-      ASSERT_EQ(child_pads->size(), static_cast<int32_t>(expected_pads.size()))
-          << "fusion should produce the same size of pads integer as the MaxPool node";
-      for (uint32_t index = 0; index < expected_pads.size(); index++) {
-        ASSERT_EQ(expected_pads[index], child_pads->Get(index))
-            << "fusion does not produce correct padding value";
+TEST_F(GraphTransformationTests, PadAveragePoolFusionPreservesCeilModeDivisor) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({1, 1, 2}, {2.0f, 4.0f});
+    auto* pads = builder.Make1DInitializer<int64_t>({0, 0, 1, 0, 0, 0});
+    auto* pad_output = builder.MakeIntermediate<float>(std::nullopt);
+    builder.AddNode("Pad", {input, pads}, {pad_output});
+
+    auto* output = builder.MakeOutput<float>(std::nullopt);
+    auto& average_pool = builder.AddNode("AveragePool", {pad_output}, {output});
+    average_pool.AddAttribute("kernel_shape", std::vector<int64_t>{2});
+    average_pool.AddAttribute("strides", std::vector<int64_t>{2});
+    average_pool.AddAttribute("pads", std::vector<int64_t>{0, 0});
+    average_pool.AddAttribute("ceil_mode", static_cast<int64_t>(1));
+  };
+
+  auto check_transformed_graph = [](InferenceSessionWrapper& session) {
+    const auto op_to_count = CountOpsInGraph(session.GetGraph());
+    const auto pad_count = op_to_count.find("Pad");
+    ASSERT_EQ(pad_count == op_to_count.end() ? 0 : pad_count->second, 0);
+    ASSERT_EQ(op_to_count.at("AveragePool"), 1);
+
+    for (const auto& node : session.GetGraph().Nodes()) {
+      if (node.OpType() == "AveragePool") {
+        const auto& attributes = node.GetAttributes();
+        const auto& pads = attributes.at("pads").ints();
+        ASSERT_EQ(pads.size(), 2);
+        ASSERT_EQ(pads[0], 1);
+        ASSERT_EQ(pads[1], 0);
+        ASSERT_EQ(attributes.at("count_include_pad").i(), 1);
       }
     }
-  }
+  };
+
+  auto rule_transformer_l1 = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
+  ASSERT_STATUS_OK(rule_transformer_l1->Register(std::make_unique<PadFusion>()));
+
+  // Before fusion the explicit zero is a real input value, while the extra cell created by
+  // ceil_mode is outside the padded tensor. The expected output is [1, 4]: only the former is
+  // included in an average. TransformerTester verifies that the fused graph preserves this
+  // distinction when it changes the explicit Pad to count_include_pad=1.
+  TransformerTester(build_test_case,
+                    check_transformed_graph,
+                    TransformerLevel::Default,
+                    TransformerLevel::Level1,
+                    13,
+                    0.0,
+                    0.0,
+                    std::move(rule_transformer_l1));
 }
 
 TEST_F(GraphTransformationTests, FusePadWithAvgPool) {
@@ -2876,6 +3085,7 @@ TEST_F(GraphTransformationTests, DoNotApplyFuseMatmulBNDirectly) {
   ASSERT_EQ(op_to_count["Gemm"], 0);
 }
 
+// should not fuse: the Reshape to [1, 1, 1, 5] moves the MatMul columns off the channel axis
 TEST_F(GraphTransformationTests, FuseMatmulBNWithOnlyReshape) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/fuse-matmul-bn-only-reshape.onnx";
 
@@ -2883,15 +3093,6 @@ TEST_F(GraphTransformationTests, FuseMatmulBNWithOnlyReshape) {
   ASSERT_STATUS_OK(Model::Load(model_uri, p_model, nullptr, *logger_));
   Graph& graph = p_model->MainGraph();
 
-  std::string expected_output_name;
-  GraphViewer graphViewer(graph);
-  for (auto& node_index : graphViewer.GetNodesInTopologicalOrder()) {
-    auto& node = *graph.GetNode(node_index);
-    if (node.OpType() == "MatMul") {
-      expected_output_name = node.OutputDefs()[0]->Name();
-    }
-  }
-
   onnxruntime::GraphTransformerManager graph_transformation_mgr{5};
   auto rule_transformer_L1 = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
   ASSERT_STATUS_OK(rule_transformer_L1->Register(std::make_unique<MatmulBNFusion>()));
@@ -2900,18 +3101,12 @@ TEST_F(GraphTransformationTests, FuseMatmulBNWithOnlyReshape) {
   ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
 
   std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
-  ASSERT_EQ(op_to_count["BatchNormalization"], 0);
-  ASSERT_EQ(op_to_count["MatMul"], 0);
-  ASSERT_EQ(op_to_count["Gemm"], 1);
-
-  for (auto& node : graph.Nodes()) {
-    if (node.OpType() == "Gemm") {
-      ASSERT_EQ(node.OutputDefs()[0]->Name(), expected_output_name)
-          << "fusion should produce the same output name as the MatMul node";
-    }
-  }
+  ASSERT_EQ(op_to_count["BatchNormalization"], 1);
+  ASSERT_EQ(op_to_count["MatMul"], 1);
+  ASSERT_EQ(op_to_count["Gemm"], 0);
 }
 
+// should not fuse: the Transpose moves the MatMul columns off the channel axis
 TEST_F(GraphTransformationTests, FuseMatmulBNWithOnlyTranspose) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/fuse-matmul-bn-only-transpose.onnx";
 
@@ -2919,15 +3114,6 @@ TEST_F(GraphTransformationTests, FuseMatmulBNWithOnlyTranspose) {
   ASSERT_STATUS_OK(Model::Load(model_uri, p_model, nullptr, *logger_));
   Graph& graph = p_model->MainGraph();
 
-  std::string expected_output_name;
-  GraphViewer graphViewer(graph);
-  for (auto& node_index : graphViewer.GetNodesInTopologicalOrder()) {
-    auto& node = *graph.GetNode(node_index);
-    if (node.OpType() == "MatMul") {
-      expected_output_name = node.OutputDefs()[0]->Name();
-    }
-  }
-
   onnxruntime::GraphTransformerManager graph_transformation_mgr{5};
   auto rule_transformer_L1 = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
   ASSERT_STATUS_OK(rule_transformer_L1->Register(std::make_unique<MatmulBNFusion>()));
@@ -2936,16 +3122,9 @@ TEST_F(GraphTransformationTests, FuseMatmulBNWithOnlyTranspose) {
   ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
 
   std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
-  ASSERT_EQ(op_to_count["BatchNormalization"], 0);
-  ASSERT_EQ(op_to_count["MatMul"], 0);
-  ASSERT_EQ(op_to_count["Gemm"], 1);
-
-  for (auto& node : graph.Nodes()) {
-    if (node.OpType() == "Gemm") {
-      ASSERT_EQ(node.OutputDefs()[0]->Name(), expected_output_name)
-          << "fusion should produce the same output name as the MatMul node";
-    }
-  }
+  ASSERT_EQ(op_to_count["BatchNormalization"], 1);
+  ASSERT_EQ(op_to_count["MatMul"], 1);
+  ASSERT_EQ(op_to_count["Gemm"], 0);
 }
 
 TEST_F(GraphTransformationTests, FuseMatmulBNWithoutBatchNormalization) {
@@ -2993,6 +3172,48 @@ TEST_F(GraphTransformationTests, FuseMatmulBNWithNonIgnorableNode) {
   ASSERT_EQ(op_to_count["BatchNormalization"], 1);
   ASSERT_EQ(op_to_count["MatMul"], 1);
   ASSERT_EQ(op_to_count["Gemm"], 0);
+}
+
+// The fusion is only valid if the Reshape keeps the MatMul columns as the BatchNormalization channels.
+TEST_F(GraphTransformationTests, FuseMatmulBNWithChannelChangingReshape) {
+  for (const auto& [reshape_shape, should_fuse] : std::vector<std::pair<std::vector<int64_t>, bool>>{
+           {{2, 4, 1, 1}, true},
+           {{1, 4, 2, 1}, false}}) {
+    auto build_test_case = [&reshape_shape](ModelTestBuilder& builder) {
+      auto* input = builder.MakeInput<float>({2, 3}, -1.0f, 1.0f);
+      auto* matmul_b = builder.MakeInitializer<float>({3, 4}, -1.0f, 1.0f);
+      auto* shape = builder.MakeInitializer<int64_t>({4}, reshape_shape);
+      auto* bn_scale = builder.MakeInitializer<float>({4}, 0.5f, 1.5f);
+      auto* bn_bias = builder.MakeInitializer<float>({4}, -1.0f, 1.0f);
+      auto* bn_mean = builder.MakeInitializer<float>({4}, -1.0f, 1.0f);
+      auto* bn_var = builder.MakeInitializer<float>({4}, 0.5f, 1.5f);
+      auto* matmul_output = builder.MakeIntermediate();
+      auto* reshape_output = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("MatMul", {input, matmul_b}, {matmul_output});
+      builder.AddNode("Reshape", {matmul_output, shape}, {reshape_output});
+      builder.AddNode("BatchNormalization", {reshape_output, bn_scale, bn_bias, bn_mean, bn_var}, {output})
+          .AddAttribute("epsilon", 1e-5f);
+    };
+
+    auto check_transformed_graph = [should_fuse](InferenceSessionWrapper& session) {
+      auto op_to_count = CountOpsInGraph(session.GetGraph());
+      ASSERT_EQ(op_to_count["BatchNormalization"], should_fuse ? 0 : 1);
+      ASSERT_EQ(op_to_count["Gemm"], should_fuse ? 1 : 0);
+    };
+
+    auto rule_transformer_L1 = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
+    ASSERT_STATUS_OK(rule_transformer_L1->Register(std::make_unique<MatmulBNFusion>()));
+    TransformerTester(build_test_case,
+                      check_transformed_graph,
+                      TransformerLevel::Default,
+                      TransformerLevel::Level1,
+                      15,
+                      1e-4,
+                      1e-4,
+                      std::move(rule_transformer_L1));
+  }
 }
 
 TEST_F(GraphTransformationTests, DontFuseConvWithBNWithOptionalOutputs) {
@@ -4258,6 +4479,60 @@ TEST_F(GraphTransformationTests, FuseNhwcConvErfForWebGpuEp) {
   ASSERT_STATUS_OK(RunConvActivationFusion(build_test_case, *logger_, check, 17));
 }
 
+TEST_F(GraphTransformationTests, NoFuseNhwcConvWithExistingActivation) {
+  // Graph-only coverage does not require the assigned EP to be available in this build.
+  for (const std::string ep : {"", kCpuExecutionProvider, kJsExecutionProvider, kWebGpuExecutionProvider}) {
+    SCOPED_TRACE(ep.empty() ? "unassigned" : ep);
+    // The empty activation is a positive control: each EP must allow ordinary Conv + Tanh fusion.
+    for (const std::string activation : {"", "Relu", "Tanh", "LeakyRelu"}) {
+      SCOPED_TRACE(activation);
+      auto build_test_case = [&ep, &activation](ModelTestBuilder& builder) {
+        auto* input = builder.MakeInput<float>({1, 2, 2, 1}, -2.0f, 2.0f);
+        auto* weight = builder.MakeInitializer<float>({1, 1, 1, 1}, {1.0f});
+        auto* conv_out = builder.MakeIntermediate();
+        auto* output = builder.MakeOutput();
+        auto& conv = builder.AddNode("Conv", {input, weight}, {conv_out}, kMSInternalNHWCDomain);
+        conv.SetExecutionProviderType(ep);
+        if (!activation.empty()) {
+          conv.AddAttribute("activation", activation);
+        }
+        if (activation == "LeakyRelu") {
+          conv.AddAttribute("activation_params", std::vector<float>{0.25f});
+        }
+        builder.AddNode("Tanh", {conv_out}, {output}).SetExecutionProviderType(ep);
+      };
+      auto check = [&ep, &activation](Graph& graph) -> Status {
+        for (const auto& node : graph.Nodes()) {
+          ORT_RETURN_IF_NOT(node.GetExecutionProviderType() == ep, "execution provider assignment changed");
+        }
+        if (activation.empty()) {
+          return ExpectFusedInto(graph, "Tanh", {});
+        }
+
+        ORT_RETURN_IF_ERROR(ExpectNotFused("Tanh")(graph));
+        ORT_RETURN_IF_NOT(graph.NumberOfNodes() == 2, "expected Conv followed by Tanh");
+        for (const auto& node : graph.Nodes()) {
+          if (node.OpType() == "Conv") {
+            ORT_RETURN_IF_NOT(node.GetOutputEdgesCount() == 1 && node.OutputNodesBegin()->OpType() == "Tanh",
+                              "Tanh must still consume the fused Conv output");
+            const auto* attr = graph_utils::GetNodeAttribute(node, "activation");
+            ORT_RETURN_IF_NOT(attr && attr->s() == activation, "existing activation was replaced");
+            const auto* params = graph_utils::GetNodeAttribute(node, "activation_params");
+            if (activation == "LeakyRelu") {
+              ORT_RETURN_IF_NOT(params && params->floats_size() == 1 && params->floats(0) == 0.25f,
+                                "existing activation parameters were changed");
+            } else {
+              ORT_RETURN_IF_NOT(params == nullptr, "unexpected activation parameters");
+            }
+          }
+        }
+        return Status::OK();
+      };
+      EXPECT_STATUS_OK(RunConvActivationFusion(build_test_case, *logger_, check, 17));
+    }
+  }
+}
+
 // WebGPU has no Selu kernel.
 TEST_F(GraphTransformationTests, NoFuseNhwcConvSeluForWebGpuEp) {
   auto build_test_case = [](ModelTestBuilder& builder) {
@@ -4282,6 +4557,71 @@ TEST_F(GraphTransformationTests, NoFuseNhwcConvGeluForCpuEp) {
   };
 
   ASSERT_STATUS_OK(RunConvActivationFusion(build_test_case, *logger_, ExpectNotFused("Gelu"), 20));
+}
+
+TEST_F(GraphTransformationTests, NhwcConvActivationFusionPreservesOutput) {
+  // Ordinary CPU Conv + Relu fusion produces FusedConv, which this selector does
+  // not select again. A normal CPU Conv -> Relu -> Tanh test therefore passes even
+  // without the guard. Internal NHWC Conv retains its Conv type after fusion and
+  // can be selected again, so construct Conv(activation=Relu) -> Tanh directly in
+  // that domain and apply the shared transformer before choosing an execution EP.
+  // Input -1 and weight 1 should produce tanh(relu(-1)) = 0; overwriting Relu with
+  // Tanh instead produces tanh(-1), approximately -0.761594.
+  Model model("ConvActivationFusionTest", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(),
+              {{kOnnxDomain, 17}, {kMSDomain, 1}, {kMSInternalNHWCDomain, 17}}, {}, *logger_);
+  Graph& graph = model.MainGraph();
+  ModelTestBuilder builder(graph);
+  auto* input = builder.MakeInput<float>({1, 1, 1, 1}, {-1.0f});
+  auto* weight = builder.MakeInitializer<float>({1, 1, 1, 1}, {1.0f});
+  auto* conv_out = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+  auto& conv = builder.AddNode("Conv", {input, weight}, {conv_out}, kMSInternalNHWCDomain);
+  conv.AddAttribute("activation", "Relu");
+  // Explicit zero pads avoid CoreML's missing MIL pad input for implicit padding.
+  conv.AddAttribute("pads", std::vector<int64_t>{0, 0, 0, 0});
+  builder.AddNode("Tanh", {conv_out}, {output});
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  ConvActivationFusion transformer;
+  bool modified = false;
+  ASSERT_STATUS_OK(transformer.Apply(graph, modified, *logger_));
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  // Both CPU and WebGPU support com.microsoft.FusedConv. Convert only the actual
+  // transformer's output type/domain to that shared interface, preserving all
+  // activation attributes and wiring, including an incorrect result without the
+  // guard. Converting before Apply() would bypass the Conv selector and hide the
+  // bug. Shape [1,1,1,1] makes NCHW/NHWC ordering identical, so this test-only
+  // conversion needs no tensor transpose.
+  auto model_proto = model.ToProto();
+  int converted_convs = 0;
+  for (auto& node : *model_proto.mutable_graph()->mutable_node()) {
+    if (node.domain() == kMSInternalNHWCDomain && node.op_type() == "Conv") {
+      node.set_domain(kMSDomain);
+      node.set_op_type("FusedConv");
+      ++converted_convs;
+    }
+  }
+  ASSERT_EQ(converted_convs, 1);
+  Model executable_model(std::move(model_proto), nullptr, *logger_);
+  ASSERT_STATUS_OK(executable_model.MainGraph().Resolve());
+  TemporaryDirectory temporary_dir(ORT_TSTR("NhwcConvActivationFusionPreservesOutput"),
+                                   /*delete_if_exists=*/false);
+  const auto model_path = temporary_dir.Path() + ORT_TSTR("/model.onnx");
+  ASSERT_STATUS_OK(Model::Save(executable_model, model_path));
+
+  SessionOptions session_options;
+  // Disable optional session optimizations when evaluating the transformed graph.
+  // ModelTester runs the same saved model in separate sessions for enabled EPs
+  // that support it. CPU uses its FusedConv kernel; WebGPU uses GPU kernels and
+  // may still perform the layout conversion required by its preferred NHWC format.
+  session_options.graph_optimization_level = TransformerLevel::Default;
+  ModelTester tester("NhwcConvActivationFusionPreservesOutput", model_path, 17);
+  tester.AddInput<float>(input->Name().c_str(), {1, 1, 1, 1}, {-1.0f});
+  tester.AddOutput<float>(output->Name().c_str(), {1, 1, 1, 1}, {0.0f});
+  tester.Config(session_options).RunWithConfig();
 }
 
 #if defined(USE_WEBGPU)
@@ -4357,13 +4697,14 @@ ConvActivationBuilder SimpleActivation(const std::string& op_type,
 // Use fp16, group 1, NHWC, and a non-1x1 kernel to select Im2ColMatMulProgram.
 void RunWebGpuIm2ColActivationParity(const ConvActivationBuilder& add_activation,
                                      const std::string& expected_activation,
-                                     int opset_version) {
+                                     int opset_version,
+                                     int64_t input_channels = 4) {
   if (!DefaultWebGpuExecutionProvider()) {
     GTEST_SKIP() << "WebGPU EP unavailable in this build.";
   }
 
-  const std::vector<int64_t> input_shape{1, 4, 14, 14};
-  const std::vector<int64_t> weight_shape{8, 4, 3, 3};
+  const std::vector<int64_t> input_shape{1, input_channels, 14, 14};
+  const std::vector<int64_t> weight_shape{8, input_channels, 3, 3};
 
   auto to_fp16 = [](const std::vector<float>& values) {
     std::vector<MLFloat16> converted;
@@ -4384,8 +4725,10 @@ void RunWebGpuIm2ColActivationParity(const ConvActivationBuilder& add_activation
   };
 
   auto build_test_case = [&](ModelTestBuilder& builder) {
-    auto* input = builder.MakeInput<MLFloat16>(input_shape, to_fp16(ramp(1 * 4 * 14 * 14, -3.0f, 3.0f)));
-    auto* weight = builder.MakeInitializer<MLFloat16>(weight_shape, to_fp16(ramp(8 * 4 * 3 * 3, -0.5f, 0.5f)));
+    auto* input = builder.MakeInput<MLFloat16>(
+        input_shape, to_fp16(ramp(static_cast<size_t>(input_channels * 14 * 14), -3.0f, 3.0f)));
+    auto* weight = builder.MakeInitializer<MLFloat16>(
+        weight_shape, to_fp16(ramp(static_cast<size_t>(8 * input_channels * 3 * 3), -0.5f, 0.5f)));
     auto* bias = builder.MakeInitializer<MLFloat16>({weight_shape[0]}, to_fp16(ramp(8, -0.5f, 0.5f)));
     auto* conv_out = builder.MakeIntermediate();
     auto* output = builder.MakeOutput();
@@ -4440,10 +4783,11 @@ void RunWebGpuIm2ColActivationParity(const ConvActivationBuilder& add_activation
            "whether the im2col program was selected";
   };
 
-  RunWebGpuFusionTransformerTest(build_test_case, check_transformed_graph, TransformerLevel::Level1, TransformerLevel::Level2, opset_version,
-                                 /*per_sample_tolerance=*/2e-2,
-                                 /*relative_per_sample_tolerance=*/2e-2,
-                                 /*transformer=*/nullptr, []() { return DefaultWebGpuExecutionProvider(); }, [](SessionOptions& session_options) {
+  RunWebGpuFusionTransformerTest(
+      build_test_case, check_transformed_graph, TransformerLevel::Level1, TransformerLevel::Level2, opset_version,
+      /*per_sample_tolerance=*/2e-2,
+      /*relative_per_sample_tolerance=*/2e-2,
+      /*transformer=*/nullptr, []() { return DefaultWebGpuExecutionProvider(); }, [](SessionOptions& session_options) {
                                    session_options.enable_profiling = true;
                                    session_options.profile_file_prefix = ORT_TSTR("webgpu_im2col_activation"); });
 
@@ -4553,6 +4897,16 @@ TEST_F(GraphTransformationTests, WebGpuConvLeakyReluParityAcrossAlphaValues) {
 
 TEST_F(GraphTransformationTests, WebGpuIm2ColConvReluFusionMatchesUnfusedResults) {
   RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17);
+}
+
+// Odd input channels give vec_size == 1, which takes the scalar path of the shader (including the
+// subgroup variant when subgroup-size control is available). 4 channels give vec_size == 4 and 2 give 2.
+TEST_F(GraphTransformationTests, WebGpuIm2ColConvOddInputChannelsMatchesUnfusedResults) {
+  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/3);
+}
+
+TEST_F(GraphTransformationTests, WebGpuIm2ColConvTwoInputChannelsMatchesUnfusedResults) {
+  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/2);
 }
 
 TEST_F(GraphTransformationTests, WebGpuIm2ColConvLeakyReluFusionMatchesUnfusedResults) {
@@ -5259,6 +5613,86 @@ TEST_F(GraphTransformationTests, MatMulAddFusion_NeedReshape_3D) {
                                         1, pre_graph_checker, post_graph_checker));
 }
 
+TEST_F(GraphTransformationTests, MatMulAddFusion_EmptyReshapeDimensions) {
+  struct TestCase {
+    std::vector<int64_t> input_dims;
+    int64_t output_columns;
+  };
+  const std::vector<TestCase> cases{
+      {{2, 0, 4}, 5},
+      {{0, 2, 4}, 5},
+      {{2, 3, 0}, 5},
+      {{2, 3, 4}, 0},
+      {{0}, 5},
+      {{2, 0, 0}, 5},
+      {{2, 0, 3, 4}, 5},
+  };
+  for (int opset : {7, 13, 14, 18}) {
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(opset);
+      SCOPED_TRACE(TensorShape(test_case.input_dims).ToString());
+      SCOPED_TRACE(test_case.output_columns);
+      auto build_test_case = [&test_case](ModelTestBuilder& builder) {
+        const auto& input_dims = test_case.input_dims;
+        auto output_dims = input_dims;
+        if (input_dims.size() == 1) {
+          output_dims = {test_case.output_columns};
+        } else {
+          output_dims.back() = test_case.output_columns;
+        }
+        auto* input = builder.MakeInput<float>(input_dims, 1.0f, 1.0f);
+        auto* weights = builder.MakeInput<float>({input_dims.back(), test_case.output_columns}, 1.0f, 1.0f);
+        auto* bias = builder.MakeInput<float>({test_case.output_columns}, 1.0f, 1.0f);
+        auto* intermediate = builder.MakeIntermediate();
+        auto* output = builder.MakeOutput<float>(output_dims);
+        builder.AddNode("MatMul", {input, weights}, {intermediate});
+        builder.AddNode("Add", {intermediate, bias}, {output});
+      };
+      auto check_unfused = [](InferenceSessionWrapper& session) {
+        auto counts = CountOpsInGraph(session.GetGraph());
+        EXPECT_EQ(counts["Gemm"], 0);
+        EXPECT_EQ(counts["Reshape"], 0);
+        EXPECT_EQ(counts["MatMul"], 1);
+        EXPECT_EQ(counts["Add"], 1);
+      };
+      TransformerTester(build_test_case, check_unfused, TransformerLevel::Default,
+                        TransformerLevel::Level1, opset, 0.0, 0.0,
+                        std::make_unique<MatMulAddFusion>());
+    }
+  }
+}
+
+TEST_F(GraphTransformationTests, MatMulAddFusion_NonemptyReshapeDimensions) {
+  const std::vector<std::vector<int64_t>> shapes{{4}, {2, 3, 4}, {2, 3, 2, 4}};
+  for (int opset : {7, 13, 14, 18}) {
+    for (const auto& input_dims : shapes) {
+      SCOPED_TRACE(opset);
+      SCOPED_TRACE(TensorShape(input_dims).ToString());
+      auto build_test_case = [&input_dims](ModelTestBuilder& builder) {
+        auto output_dims = input_dims;
+        output_dims.back() = 5;
+        auto* input = builder.MakeInput<float>(input_dims, 1.0f, 1.0f);
+        auto* weights = builder.MakeInput<float>({input_dims.back(), 5}, 1.0f, 1.0f);
+        auto* bias = builder.MakeInput<float>({5}, 1.0f, 1.0f);
+        auto* intermediate = builder.MakeIntermediate();
+        auto* output = builder.MakeOutput<float>(output_dims);
+        builder.AddNode("MatMul", {input, weights}, {intermediate});
+        builder.AddNode("Add", {intermediate, bias}, {output});
+      };
+      auto check_fused = [](InferenceSessionWrapper& session) {
+        auto counts = CountOpsInGraph(session.GetGraph());
+        EXPECT_EQ(counts["Gemm"], 1);
+        EXPECT_EQ(counts["Reshape"], 2);
+        EXPECT_EQ(counts["MatMul"], 0);
+        EXPECT_EQ(counts["Add"], 0);
+      };
+      TransformerTester(build_test_case, check_fused, TransformerLevel::Default,
+                        TransformerLevel::Level1, opset, 0.0, 0.0,
+                        std::make_unique<MatMulAddFusion>());
+    }
+  }
+}
+
 // With attention pattern, but targeting an execution provider that does not perform
 // AttentionFusion, fuse into GEMM should still be happen, rather than skipping them
 TEST_F(GraphTransformationTests, MatMulAddFusion_PreserveAttentionPattern) {
@@ -5326,6 +5760,42 @@ TEST_F(GraphTransformationTests, TransposeMatmulFusion) {
   ASSERT_TRUE(op_to_count["Transpose"] == 0);
   ASSERT_TRUE(op_to_count["MatMul"] == 0);
   ASSERT_TRUE(op_to_count["com.microsoft.FusedMatMul"] == 1);
+}
+
+TEST_F(GraphTransformationTests, TransposeMatmulFusionEmptyReduction) {
+  for (bool batch_transpose_b : {false, true}) {
+    SCOPED_TRACE(batch_transpose_b);
+    auto build_test_case = [batch_transpose_b](ModelTestBuilder& builder) {
+      auto* a = builder.MakeInput<float>(batch_transpose_b ? std::vector<int64_t>{3, 0, 2}
+                                                           : std::vector<int64_t>{0, 3, 2},
+                                         std::vector<float>{});
+      auto* b = builder.MakeInput<float>(batch_transpose_b ? std::vector<int64_t>{0, 3, 2}
+                                                           : std::vector<int64_t>{3, 2, 0},
+                                         std::vector<float>{});
+      auto* at = builder.MakeIntermediate();
+      auto* bt = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput<float>({{3, 2, 2}});
+      builder.AddNode("Transpose", {a}, {at})
+          .AddAttribute("perm", batch_transpose_b ? std::vector<int64_t>{0, 2, 1}
+                                                  : std::vector<int64_t>{1, 2, 0});
+      builder.AddNode("Transpose", {b}, {bt})
+          .AddAttribute("perm", batch_transpose_b ? std::vector<int64_t>{1, 0, 2}
+                                                  : std::vector<int64_t>{0, 2, 1});
+      builder.AddNode("MatMul", {at, bt}, {output});
+    };
+    auto check_fused = [batch_transpose_b](InferenceSessionWrapper& session) {
+      auto counts = CountOpsInGraph(session.GetGraph());
+      ASSERT_EQ(counts["Transpose"], 0);
+      ASSERT_EQ(counts["MatMul"], 0);
+      ASSERT_EQ(counts["com.microsoft.FusedMatMul"], 1);
+      const auto& node = *session.GetGraph().Nodes().begin();
+      EXPECT_EQ(node.GetAttributes().at("transBatchA").i(), batch_transpose_b ? 0 : 1);
+      EXPECT_EQ(node.GetAttributes().at("transBatchB").i(), batch_transpose_b ? 1 : 0);
+    };
+    TransformerTester(build_test_case, check_fused, TransformerLevel::Default,
+                      TransformerLevel::Level2, 13, 0.0, 0.0,
+                      std::make_unique<MatmulTransposeFusion>());
+  }
 }
 
 TEST_F(GraphTransformationTests, TransposeMatmulNoFusionForCpuFp16) {
@@ -5752,6 +6222,163 @@ TEST_F(GraphTransformationTests, GemmTransposeFusionPreservesIdentityOutputWhenF
     ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 13, *logger_, std::move(rule_transformer),
                                           TransformerLevel::Level1, 1, nullptr, check_graph));
   }
+}
+
+TEST_F(GraphTransformationTests, GemmTransposeFusionPreservesPublicInputTransposeWhenFusingOtherInput) {
+  for (bool public_input_a : {false, true}) {
+    for (bool initial_trans_a : {false, true}) {
+      for (bool initial_trans_b : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "public_input_a=" << public_input_a << ", transA=" << initial_trans_a
+                                        << ", transB=" << initial_trans_b);
+
+        std::string public_transpose_output_name;
+        auto build_test_case = [public_input_a, initial_trans_a, initial_trans_b,
+                                &public_transpose_output_name](ModelTestBuilder& builder) {
+          const std::vector<int64_t> input_a_shape = initial_trans_a ? std::vector<int64_t>{3, 4}
+                                                                     : std::vector<int64_t>{4, 3};
+          const std::vector<int64_t> input_b_shape = initial_trans_b ? std::vector<int64_t>{4, 5}
+                                                                     : std::vector<int64_t>{5, 4};
+          const std::vector<int64_t> transpose_a_shape = initial_trans_a ? std::vector<int64_t>{4, 3}
+                                                                         : std::vector<int64_t>{3, 4};
+          const std::vector<int64_t> transpose_b_shape = initial_trans_b ? std::vector<int64_t>{5, 4}
+                                                                         : std::vector<int64_t>{4, 5};
+          auto* input_a = builder.MakeInput<float>(input_a_shape, "A");
+          auto* input_b = builder.MakeInput<float>(input_b_shape, "B");
+          auto* transpose_a_output = public_input_a ? builder.MakeOutput<float>(transpose_a_shape)
+                                                    : builder.MakeIntermediate<float>(transpose_a_shape);
+          auto* transpose_b_output = public_input_a ? builder.MakeIntermediate<float>(transpose_b_shape)
+                                                    : builder.MakeOutput<float>(transpose_b_shape);
+
+          builder.AddNode("Transpose", {input_a}, {transpose_a_output})
+              .AddAttribute("perm", std::vector<int64_t>{1, 0});
+          builder.AddNode("Transpose", {input_b}, {transpose_b_output})
+              .AddAttribute("perm", std::vector<int64_t>{1, 0});
+          public_transpose_output_name = (public_input_a ? transpose_a_output : transpose_b_output)->Name();
+
+          auto* output = builder.MakeOutput<float>(std::vector<int64_t>{3, 5});
+          auto& gemm = builder.AddNode("Gemm", {transpose_a_output, transpose_b_output}, {output});
+          gemm.AddAttribute("transA", static_cast<int64_t>(initial_trans_a));
+          gemm.AddAttribute("transB", static_cast<int64_t>(initial_trans_b));
+          gemm.AddAttribute("alpha", 1.0f);
+          gemm.AddAttribute("beta", 1.0f);
+        };
+
+        auto check_graph = [public_input_a, initial_trans_a, initial_trans_b,
+                            &public_transpose_output_name](Graph& graph) {
+          auto op_counts = CountOpsInGraph(graph);
+          TEST_RETURN_IF_NOT(op_counts["Transpose"] == 1);
+          TEST_RETURN_IF_NOT(op_counts["Gemm"] == 1);
+
+          const Node* gemm_node = nullptr;
+          const Node* public_transpose = nullptr;
+          for (const auto& node : graph.Nodes()) {
+            if (node.OpType() == "Gemm") {
+              gemm_node = &node;
+            } else if (node.OpType() == "Transpose") {
+              public_transpose = &node;
+              TEST_RETURN_IF_NOT(graph.NodeProducesGraphOutput(node));
+            }
+          }
+          TEST_RETURN_IF_NOT(gemm_node != nullptr);
+          TEST_RETURN_IF_NOT(public_transpose != nullptr);
+
+          const size_t public_input_index = public_input_a ? 0 : 1;
+          const size_t fused_input_index = 1 - public_input_index;
+          const std::string expected_public_input_name = public_input_a ? "A" : "B";
+          const std::string expected_fused_input_name = public_input_a ? "B" : "A";
+          const bool expected_trans_a = public_input_a ? initial_trans_a : !initial_trans_a;
+          const bool expected_trans_b = public_input_a ? !initial_trans_b : initial_trans_b;
+          TEST_RETURN_IF_NOT(gemm_node->InputDefs().size() == 2);
+          TEST_RETURN_IF_NOT(public_transpose->InputDefs()[0]->Name() == expected_public_input_name);
+          TEST_RETURN_IF_NOT(public_transpose->OutputDefs()[0]->Name() == public_transpose_output_name);
+          TEST_RETURN_IF_NOT(gemm_node->InputDefs()[public_input_index]->Name() == public_transpose_output_name);
+          TEST_RETURN_IF_NOT(gemm_node->InputDefs()[fused_input_index]->Name() == expected_fused_input_name);
+          TEST_RETURN_IF_NOT(gemm_node->GetAttributes().at("transA").i() ==
+                             static_cast<int64_t>(expected_trans_a));
+          TEST_RETURN_IF_NOT(gemm_node->GetAttributes().at("transB").i() ==
+                             static_cast<int64_t>(expected_trans_b));
+          return Status::OK();
+        };
+
+        auto rule_transformer = std::make_unique<RuleBasedGraphTransformer>("RuleTransformer");
+        ASSERT_STATUS_OK(rule_transformer->Register(std::make_unique<GemmTransposeFusion>()));
+        ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 13, *logger_, std::move(rule_transformer),
+                                              TransformerLevel::Level1, 1, nullptr, check_graph));
+      }
+    }
+  }
+}
+
+TEST_F(GraphTransformationTests, GemmTransposeFusionPreservesPublicInputTransposesWhenFusingOutput) {
+  std::string transpose_a_output_name;
+  std::string transpose_b_output_name;
+  std::string final_output_name;
+  auto build_test_case = [&transpose_a_output_name, &transpose_b_output_name,
+                          &final_output_name](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<float>(std::vector<int64_t>{4, 3}, "A");
+    auto* input_b = builder.MakeInput<float>(std::vector<int64_t>{5, 4}, "B");
+    auto* transpose_a_output = builder.MakeOutput<float>(std::vector<int64_t>{3, 4});
+    auto* transpose_b_output = builder.MakeOutput<float>(std::vector<int64_t>{4, 5});
+    transpose_a_output_name = transpose_a_output->Name();
+    transpose_b_output_name = transpose_b_output->Name();
+
+    builder.AddNode("Transpose", {input_a}, {transpose_a_output}).AddAttribute("perm", std::vector<int64_t>{1, 0});
+    builder.AddNode("Transpose", {input_b}, {transpose_b_output}).AddAttribute("perm", std::vector<int64_t>{1, 0});
+
+    auto* gemm_output = builder.MakeIntermediate<float>(std::vector<int64_t>{3, 5});
+    auto& gemm = builder.AddNode("Gemm", {transpose_a_output, transpose_b_output}, {gemm_output});
+    gemm.AddAttribute("transA", int64_t{0});
+    gemm.AddAttribute("transB", int64_t{0});
+    gemm.AddAttribute("alpha", 1.0f);
+    gemm.AddAttribute("beta", 1.0f);
+    auto* output = builder.MakeOutput<float>(std::vector<int64_t>{5, 3});
+    final_output_name = output->Name();
+    builder.AddNode("Transpose", {gemm_output}, {output}).AddAttribute("perm", std::vector<int64_t>{1, 0});
+  };
+
+  auto check_graph = [&transpose_a_output_name, &transpose_b_output_name, &final_output_name](Graph& graph) {
+    auto op_counts = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_counts["Transpose"] == 2);
+    TEST_RETURN_IF_NOT(op_counts["Gemm"] == 1);
+
+    const Node* gemm_node = nullptr;
+    const Node* transpose_a = nullptr;
+    const Node* transpose_b = nullptr;
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == "Gemm") {
+        gemm_node = &node;
+      } else if (node.OpType() == "Transpose") {
+        TEST_RETURN_IF_NOT(graph.NodeProducesGraphOutput(node));
+        TEST_RETURN_IF_NOT(node.InputDefs().size() == 1);
+        if (node.InputDefs()[0]->Name() == "A") {
+          transpose_a = &node;
+          TEST_RETURN_IF_NOT(node.OutputDefs()[0]->Name() == transpose_a_output_name);
+        } else if (node.InputDefs()[0]->Name() == "B") {
+          transpose_b = &node;
+          TEST_RETURN_IF_NOT(node.OutputDefs()[0]->Name() == transpose_b_output_name);
+        } else {
+          TEST_RETURN_IF_NOT(false);
+        }
+      }
+    }
+    TEST_RETURN_IF_NOT(gemm_node != nullptr);
+    TEST_RETURN_IF_NOT(transpose_a != nullptr);
+    TEST_RETURN_IF_NOT(transpose_b != nullptr);
+    TEST_RETURN_IF_NOT(gemm_node->InputDefs().size() == 2);
+    TEST_RETURN_IF_NOT(gemm_node->InputDefs()[0]->Name() == transpose_b_output_name);
+    TEST_RETURN_IF_NOT(gemm_node->InputDefs()[1]->Name() == transpose_a_output_name);
+    TEST_RETURN_IF_NOT(gemm_node->GetAttributes().at("transA").i() == 1);
+    TEST_RETURN_IF_NOT(gemm_node->GetAttributes().at("transB").i() == 1);
+    TEST_RETURN_IF_NOT(graph.NodeProducesGraphOutput(*gemm_node));
+    TEST_RETURN_IF_NOT(gemm_node->OutputDefs().size() == 1);
+    TEST_RETURN_IF_NOT(gemm_node->OutputDefs()[0]->Name() == final_output_name);
+    return Status::OK();
+  };
+
+  auto rule_transformer = std::make_unique<RuleBasedGraphTransformer>("RuleTransformer");
+  ASSERT_STATUS_OK(rule_transformer->Register(std::make_unique<GemmTransposeFusion>()));
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 13, *logger_, std::move(rule_transformer),
+                                        TransformerLevel::Level1, 1, nullptr, check_graph));
 }
 
 // (A')'B' = AB' where transpose has multiple consumers
@@ -7026,6 +7653,190 @@ TEST_F(GraphTransformationTests, ReshapeFusionContiguousReshapesWithZeroDimExecu
   EXPECT_EQ(output_shape[2], 4);
 }
 
+// Two chained Reshapes where the first Reshape's shape input is computed by a Where node.
+// The fusion collapses them into a single Reshape with the constant shape {6} and deletes
+// the Where, whose only consumer is the removed shape input.
+// See https://github.com/microsoft/onnxruntime/issues/32837.
+TEST_F(GraphTransformationTests, ReshapeFusionContiguousReshapesWithNodeProducedShape) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input_arg = builder.MakeInput<float>({{2, 3}});
+    auto* cond_arg = builder.MakeInputBool({2});
+    auto* target_shape = builder.MakeInitializer<int64_t>({2}, {2, 3});
+    auto* final_shape = builder.MakeInitializer<int64_t>({1}, {6});
+    auto* where_out = builder.MakeIntermediate();
+    auto* reshape_out = builder.MakeIntermediate();
+    auto* output_arg = builder.MakeOutput();
+    builder.AddNode("Where", {cond_arg, target_shape, target_shape}, {where_out});
+    builder.AddNode("Reshape", {input_arg, where_out}, {reshape_out});
+    builder.AddNode("Reshape", {reshape_out, final_shape}, {output_arg});
+  };
+
+  auto pre_graph_checker = [](Graph& graph) {
+    std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["Reshape"] == 2);
+    TEST_RETURN_IF_NOT(op_to_count["Where"] == 1);
+    return Status::OK();
+  };
+
+  auto post_graph_checker = [](Graph& graph) {
+    std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["Reshape"] == 1);
+    // The Where's only consumer is the removed shape input, so the fusion deletes it.
+    TEST_RETURN_IF_NOT(op_to_count["Where"] == 0);
+
+    for (const Node& node : graph.Nodes()) {
+      if (node.OpType() != "Reshape") {
+        continue;
+      }
+      // The remaining Reshape takes the model input as data and the initializer {6} as shape.
+      const auto* shape_proto = graph_utils::GetConstantInitializer(graph, node.InputDefs()[1]->Name());
+      TEST_RETURN_IF_NOT(shape_proto != nullptr);
+      const int64_t fused_first_dim = *Initializer(*shape_proto, graph.ModelPath()).data<int64_t>();
+      TEST_RETURN_IF_NOT(shape_proto->dims_size() == 1 && fused_first_dim == 6);
+    }
+    return Status::OK();
+  };
+
+  std::unique_ptr<GraphTransformer> transformer = std::make_unique<ReshapeFusion>();
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 18, *logger_, std::move(transformer), TransformerLevel::Level1,
+                                        1, pre_graph_checker, post_graph_checker));
+}
+
+// The Where's output feeds both the first Reshape's shape input and an Identity node; the
+// fusion keeps the Where because the Identity still consumes it.
+// See https://github.com/microsoft/onnxruntime/issues/32837.
+TEST_F(GraphTransformationTests, ReshapeFusionContiguousReshapesWithSharedShapeProducer) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input_arg = builder.MakeInput<float>({{2, 3}});
+    auto* cond_arg = builder.MakeInputBool({2});
+    auto* target_shape = builder.MakeInitializer<int64_t>({2}, {2, 3});
+    auto* final_shape = builder.MakeInitializer<int64_t>({1}, {6});
+    auto* where_out = builder.MakeIntermediate();
+    auto* reshape_out = builder.MakeIntermediate();
+    auto* shape_output_arg = builder.MakeOutput();
+    auto* output_arg = builder.MakeOutput();
+    builder.AddNode("Where", {cond_arg, target_shape, target_shape}, {where_out});
+    builder.AddNode("Identity", {where_out}, {shape_output_arg});
+    builder.AddNode("Reshape", {input_arg, where_out}, {reshape_out});
+    builder.AddNode("Reshape", {reshape_out, final_shape}, {output_arg});
+  };
+
+  auto post_graph_checker = [](Graph& graph) {
+    std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["Reshape"] == 1);  // chain fused
+    TEST_RETURN_IF_NOT(op_to_count["Where"] == 1);    // shared producer kept
+    TEST_RETURN_IF_NOT(op_to_count["Identity"] == 1);
+    return Status::OK();
+  };
+
+  std::unique_ptr<GraphTransformer> transformer = std::make_unique<ReshapeFusion>();
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build_test_case, 18, *logger_, std::move(transformer), TransformerLevel::Level1, 1, [](Graph&) { return Status::OK(); }, post_graph_checker));
+}
+
+// Full-session test of a Reshape chain whose first shape input is produced by a Where node.
+// Initialization applies the Level1 optimizers (including ReshapeFusion); Run() returns the
+// input tensor reshaped to [6].
+// Where(cond, target_shape, target_shape) -> Reshape(X, shape1) -> Reshape(r1, shape2) -> Y
+// See https://github.com/microsoft/onnxruntime/issues/32837.
+TEST_F(GraphTransformationTests, ReshapeFusionContiguousReshapesWithNodeProducedShapeExecution) {
+  std::unordered_map<std::string, int> domain_to_version;
+  domain_to_version[kOnnxDomain] = 18;
+  Model model("ReshapeFusionContiguousReshapesWithNodeProducedShapeExecution", false, ModelMetaData(),
+              PathString(), IOnnxRuntimeOpSchemaRegistryList(), domain_to_version,
+              std::vector<ONNX_NAMESPACE::FunctionProto>(), *logger_);
+  auto& graph = model.MainGraph();
+
+  // X: float[2, 3]
+  TypeProto x_type;
+  x_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+  x_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(2);
+  x_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(3);
+
+  // cond: bool[2]
+  TypeProto cond_type;
+  cond_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_BOOL);
+  cond_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(2);
+
+  TypeProto float_unshaped;  // float with unknown shape (r1, Y)
+  float_unshaped.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+  TypeProto int64_unshaped;  // int64 with unknown shape (shape1)
+  int64_unshaped.mutable_tensor_type()->set_elem_type(TensorProto_DataType_INT64);
+
+  auto& X = graph.GetOrCreateNodeArg("X", &x_type);
+  auto& cond = graph.GetOrCreateNodeArg("cond", &cond_type);
+  auto& shape1 = graph.GetOrCreateNodeArg("shape1", &int64_unshaped);
+  auto& r1 = graph.GetOrCreateNodeArg("r1", &float_unshaped);
+  auto& Y = graph.GetOrCreateNodeArg("Y", &float_unshaped);
+
+  // target_shape = [2, 3]; shape2 = [6]
+  ONNX_NAMESPACE::TensorProto target_shape_proto;
+  target_shape_proto.set_name("target_shape");
+  target_shape_proto.set_data_type(TensorProto_DataType_INT64);
+  target_shape_proto.add_dims(2);
+  for (int64_t v : {2, 3}) {
+    target_shape_proto.add_int64_data(v);
+  }
+  graph.AddInitializedTensor(target_shape_proto);
+
+  ONNX_NAMESPACE::TensorProto shape2_proto;
+  shape2_proto.set_name("shape2");
+  shape2_proto.set_data_type(TensorProto_DataType_INT64);
+  shape2_proto.add_dims(1);
+  shape2_proto.add_int64_data(6);
+  graph.AddInitializedTensor(shape2_proto);
+
+  auto& target_shape = graph.GetOrCreateNodeArg("target_shape", nullptr);
+  auto& shape2 = graph.GetOrCreateNodeArg("shape2", nullptr);
+
+  graph.AddNode("shape_producer", "Where", "dynamic shape producer",
+                {&cond, &target_shape, &target_shape}, {&shape1});
+  graph.AddNode("reshape_dynamic", "Reshape", "first reshape", {&X, &shape1}, {&r1});
+  graph.AddNode("reshape_static", "Reshape", "second reshape", {&r1, &shape2}, {&Y});
+
+  graph.SetInputs({&X, &cond});
+  graph.SetOutputs({&Y});
+
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  // Serialize and run through a real InferenceSession to cover the full optimization and
+  // execution path.
+  auto model_proto = model.ToProto();
+  std::string serialized_model;
+  ASSERT_TRUE(model_proto.SerializeToString(&serialized_model));
+
+  SessionOptions so;
+  InferenceSession session_object{so, GetEnvironment()};
+  std::stringstream model_stream(serialized_model);
+  ASSERT_STATUS_OK(session_object.Load(model_stream));
+  ASSERT_STATUS_OK(session_object.Initialize());
+
+  std::vector<int64_t> x_dims = {2, 3};
+  OrtValue x_val;
+  CreateMLValue<float>(TestCPUExecutionProvider()->CreatePreferredAllocators()[0],
+                       x_dims, std::vector<float>{0.f, 1.f, 2.f, 3.f, 4.f, 5.f}, &x_val);
+  std::vector<int64_t> cond_dims = {2};
+  OrtValue cond_val;
+  CreateMLValue<bool>(TestCPUExecutionProvider()->CreatePreferredAllocators()[0],
+                      cond_dims, std::vector<bool>{true, false}, &cond_val);
+
+  NameMLValMap feeds = {{"X", x_val}, {"cond", cond_val}};
+  std::vector<std::string> output_names = {"Y"};
+  std::vector<OrtValue> fetches;
+  RunOptions run_options;
+  ASSERT_STATUS_OK(session_object.Run(run_options, feeds, output_names, &fetches));
+
+  ASSERT_EQ(fetches.size(), 1U);
+  const auto& output_tensor = fetches[0].Get<Tensor>();
+  const TensorShape& output_shape = output_tensor.Shape();
+  ASSERT_EQ(output_shape.NumDimensions(), 1U);
+  EXPECT_EQ(output_shape[0], 6);
+  const float* output_data = output_tensor.Data<float>();
+  for (int64_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(output_data[i], static_cast<float>(i)) << "Element order must be preserved";
+  }
+}
+
 TEST_F(GraphTransformationTests, ReshapeFusionWithSlice1) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/reshape_fusion_with_slice1.onnx";
   std::shared_ptr<Model> p_model;
@@ -7415,6 +8226,12 @@ TEST_F(GraphTransformationTests, SliceConcatToSpaceToDepthFusionTest) {
   auto check_transformed_graph = [get_op_count](InferenceSessionWrapper& session) {
     const Graph& graph = session.GetGraph();
     const auto op_to_count = CountOpsInGraph(graph);
+    if (graph.DomainToVersionMap().at(kOnnxDomain) >= 28) {
+      ASSERT_EQ(get_op_count(op_to_count, "Slice"), 4);
+      ASSERT_EQ(get_op_count(op_to_count, "Concat"), 1);
+      ASSERT_EQ(get_op_count(op_to_count, "SpaceToDepth"), 0);
+      return;
+    }
     ASSERT_TRUE(op_to_count.count("Slice") == 0 || op_to_count.at("Slice") == 0);
     ASSERT_TRUE(op_to_count.count("Concat") == 0 || op_to_count.at("Concat") == 0);
     ASSERT_EQ(get_op_count(op_to_count, "SpaceToDepth"), 1);
@@ -7427,14 +8244,17 @@ TEST_F(GraphTransformationTests, SliceConcatToSpaceToDepthFusionTest) {
     }
   };
 
-  TransformerTester(build_test_case,
-                    check_transformed_graph,
-                    TransformerLevel::Default,
-                    TransformerLevel::Level1,
-                    13,
-                    0.0,
-                    0.0,
-                    std::make_unique<SliceConcatToSpaceToDepthFusion>());
+  for (int opset : {13, 27, 28}) {
+    SCOPED_TRACE(opset);
+    TransformerTester(build_test_case,
+                      check_transformed_graph,
+                      TransformerLevel::Default,
+                      TransformerLevel::Level1,
+                      opset,
+                      0.0,
+                      0.0,
+                      std::make_unique<SliceConcatToSpaceToDepthFusion>());
+  }
 }
 
 TEST_F(GraphTransformationTests, SliceConcatToSpaceToDepthFusionWithConstantNodesTest) {
@@ -7833,6 +8653,166 @@ TEST_F(GraphTransformationTests, SliceConcatToSpaceToDepthFusionNotTriggeredForR
   auto transformer = std::make_unique<SliceConcatToSpaceToDepthFusion>();
   ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 13, *logger_, std::move(transformer), TransformerLevel::Level1,
                                         1, pre_graph_checker, post_graph_checker));
+}
+
+namespace {
+
+// Builds the initializers shared by the chained-Slice focus tests below.
+struct ChainedSliceInitializers {
+  NodeArg* axis_h;
+  NodeArg* axis_w;
+  NodeArg* step2;
+  NodeArg* start0;
+  NodeArg* start1;
+  NodeArg* end_full;
+};
+
+ChainedSliceInitializers MakeChainedSliceInitializers(ModelTestBuilder& builder, int64_t extent) {
+  return {builder.Make1DInitializer<int64_t>({2}),
+          builder.Make1DInitializer<int64_t>({3}),
+          builder.Make1DInitializer<int64_t>({2}),
+          builder.Make1DInitializer<int64_t>({0}),
+          builder.Make1DInitializer<int64_t>({1}),
+          builder.Make1DInitializer<int64_t>({extent})};
+}
+
+int GetOpCountOrZero(const OpCountMap& op_to_count, std::string_view op_type) {
+  const auto it = op_to_count.find(std::string(op_type));
+  return it == op_to_count.end() ? 0 : it->second;
+}
+
+}  // namespace
+
+// A focus layer is commonly exported as two chained Slice nodes per branch, one
+// striding height and one striding width, rather than a single Slice striding
+// both axes. The composed phase is still a blocksize=2 space-to-depth, so the
+// chain must fuse.
+TEST_F(GraphTransformationTests, SliceConcatToSpaceToDepthFusionChainedSlicesTest) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({1, 3, 8, 8}, -1.0f, 1.0f);
+    const auto init = MakeChainedSliceInitializers(builder, 8);
+
+    auto slice_height_then_width = [&](NodeArg* h_start, NodeArg* w_start) {
+      auto* h_out = builder.MakeIntermediate();
+      auto* w_out = builder.MakeIntermediate();
+      builder.AddNode("Slice", {input, h_start, init.end_full, init.axis_h, init.step2}, {h_out});
+      builder.AddNode("Slice", {h_out, w_start, init.end_full, init.axis_w, init.step2}, {w_out});
+      return w_out;
+    };
+
+    // Canonical block order, so no channel permutation is required.
+    auto* branch00 = slice_height_then_width(init.start0, init.start0);
+    auto* branch01 = slice_height_then_width(init.start0, init.start1);
+    auto* branch10 = slice_height_then_width(init.start1, init.start0);
+    auto* branch11 = slice_height_then_width(init.start1, init.start1);
+
+    auto* concat_out = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    builder.AddNode("Concat", {branch00, branch01, branch10, branch11}, {concat_out})
+        .AddAttribute("axis", static_cast<int64_t>(1));
+    builder.AddNode("Identity", {concat_out}, {output});
+  };
+
+  auto check_transformed_graph = [](InferenceSessionWrapper& session) {
+    const auto op_to_count = CountOpsInGraph(session.GetGraph());
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "Slice"), 0);
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "Concat"), 0);
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "SpaceToDepth"), 1);
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "Gather"), 0);
+  };
+
+  TransformerTester(build_test_case, check_transformed_graph, TransformerLevel::Default,
+                    TransformerLevel::Level1, 13, 0.0, 0.0,
+                    std::make_unique<SliceConcatToSpaceToDepthFusion>());
+}
+
+// The height Slice is normally shared by two width branches, so the graph holds
+// six Slice nodes rather than eight and the upstream node has two consumers.
+// This is the shape a YOLO focus layer actually exports, including its
+// non-canonical (0,0) (1,0) (0,1) (1,1) block order, which needs a Gather to
+// restore the channel order that Concat produced.
+TEST_F(GraphTransformationTests, SliceConcatToSpaceToDepthFusionSharedHeightSliceTest) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({1, 3, 8, 8}, -1.0f, 1.0f);
+    const auto init = MakeChainedSliceInitializers(builder, 8);
+
+    auto slice_height = [&](NodeArg* h_start) {
+      auto* h_out = builder.MakeIntermediate();
+      builder.AddNode("Slice", {input, h_start, init.end_full, init.axis_h, init.step2}, {h_out});
+      return h_out;
+    };
+    auto slice_width = [&](NodeArg* h_out, NodeArg* w_start) {
+      auto* w_out = builder.MakeIntermediate();
+      builder.AddNode("Slice", {h_out, w_start, init.end_full, init.axis_w, init.step2}, {w_out});
+      return w_out;
+    };
+
+    auto* top = slice_height(init.start0);
+    auto* bottom = slice_height(init.start1);
+
+    auto* top_left = slice_width(top, init.start0);
+    auto* top_right = slice_width(top, init.start1);
+    auto* bottom_left = slice_width(bottom, init.start0);
+    auto* bottom_right = slice_width(bottom, init.start1);
+
+    auto* concat_out = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    builder.AddNode("Concat", {top_left, bottom_left, top_right, bottom_right}, {concat_out})
+        .AddAttribute("axis", static_cast<int64_t>(1));
+    builder.AddNode("Identity", {concat_out}, {output});
+  };
+
+  auto check_transformed_graph = [](InferenceSessionWrapper& session) {
+    const auto op_to_count = CountOpsInGraph(session.GetGraph());
+    // Both the width Slices and the shared height Slices must be gone.
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "Slice"), 0);
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "Concat"), 0);
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "SpaceToDepth"), 1);
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "Gather"), 1);
+  };
+
+  TransformerTester(build_test_case, check_transformed_graph, TransformerLevel::Default,
+                    TransformerLevel::Level1, 13, 0.0, 0.0,
+                    std::make_unique<SliceConcatToSpaceToDepthFusion>());
+}
+
+// A chain that strides the same axis twice is a 4x height decimation, not a
+// space-to-depth, and must be left alone.
+TEST_F(GraphTransformationTests, SliceConcatToSpaceToDepthFusionNotTriggeredForRepeatedAxisChainTest) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({1, 3, 8, 8}, -1.0f, 1.0f);
+    const auto init = MakeChainedSliceInitializers(builder, 8);
+
+    auto slice_height_twice = [&](NodeArg* first_start, NodeArg* second_start) {
+      auto* first_out = builder.MakeIntermediate();
+      auto* second_out = builder.MakeIntermediate();
+      builder.AddNode("Slice", {input, first_start, init.end_full, init.axis_h, init.step2}, {first_out});
+      builder.AddNode("Slice", {first_out, second_start, init.end_full, init.axis_h, init.step2}, {second_out});
+      return second_out;
+    };
+
+    auto* branch00 = slice_height_twice(init.start0, init.start0);
+    auto* branch01 = slice_height_twice(init.start0, init.start1);
+    auto* branch10 = slice_height_twice(init.start1, init.start0);
+    auto* branch11 = slice_height_twice(init.start1, init.start1);
+
+    auto* concat_out = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    builder.AddNode("Concat", {branch00, branch01, branch10, branch11}, {concat_out})
+        .AddAttribute("axis", static_cast<int64_t>(1));
+    builder.AddNode("Identity", {concat_out}, {output});
+  };
+
+  auto check_transformed_graph = [](InferenceSessionWrapper& session) {
+    const auto op_to_count = CountOpsInGraph(session.GetGraph());
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "Slice"), 8);
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "Concat"), 1);
+    ASSERT_EQ(GetOpCountOrZero(op_to_count, "SpaceToDepth"), 0);
+  };
+
+  TransformerTester(build_test_case, check_transformed_graph, TransformerLevel::Default,
+                    TransformerLevel::Level1, 13, 0.0, 0.0,
+                    std::make_unique<SliceConcatToSpaceToDepthFusion>());
 }
 
 TEST_F(GraphTransformationTests, ExpandElimination) {
@@ -8661,6 +9641,64 @@ TEST_F(GraphTransformationTests, AttentionFusionMobileClipMhaInvalidQkvWeightSha
                                         TransformerLevel::Level2, 1, nullptr, CheckMobileClipAttentionUnfusedMatMulGraph));
 }
 
+TEST_F(GraphTransformationTests, AttentionFusionMobileClipMhaOverflowingQkvShapeTest) {
+  auto capturing_sink = std::make_unique<CapturingSink>();
+  const auto* capturing_sink_raw = capturing_sink.get();
+  logging::LoggingManager logging_manager(std::move(capturing_sink), logging::Severity::kVERBOSE, false,
+                                          logging::LoggingManager::InstanceType::Temporal);
+  auto logger = logging_manager.CreateLogger("MobileClipOverflowTest");
+
+  for (const auto& [num_heads, head_size] :
+       {std::pair{std::numeric_limits<int64_t>::max(), int64_t{2}},
+        std::pair{std::numeric_limits<int64_t>::max() / 3 + 1, int64_t{1}}}) {
+    auto build_test_case = [](ModelTestBuilder& builder) {
+      BuildMobileClipAttentionTestCase(builder, MobileClipProjectionType::MatMulAdd);
+    };
+
+    auto replace_qkv_shape = [num_heads, head_size](Graph& graph) -> Status {
+      for (const Node& node : graph.Nodes()) {
+        if (node.OpType() != "Reshape" || node.InputDefs().size() < 2) {
+          continue;
+        }
+
+        const auto& shape_name = node.InputDefs()[1]->Name();
+        const ONNX_NAMESPACE::TensorProto* shape = nullptr;
+        if (!graph.GetInitializedTensor(shape_name, shape) ||
+            shape->data_type() != ONNX_NAMESPACE::TensorProto_DataType_INT64) {
+          continue;
+        }
+
+        Initializer shape_data{graph, *shape, graph.ModelPath()};
+        const auto dimensions = shape_data.DataAsSpan<int64_t>();
+        if (dimensions.size() != 5 || dimensions[2] != 3) {
+          continue;
+        }
+
+        ONNX_NAMESPACE::TensorProto overflow_shape(*shape);
+        overflow_shape.clear_raw_data();
+        for (int64_t dimension : dimensions) {
+          overflow_shape.add_int64_data(dimension);
+        }
+        overflow_shape.set_int64_data(3, num_heads);
+        overflow_shape.set_int64_data(4, head_size);
+        graph.RemoveInitializedTensor(shape_name);
+        graph.AddInitializedTensor(overflow_shape);
+        return Status::OK();
+      }
+
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QKV reshape initializer not found");
+    };
+
+    const size_t previous_message_count = capturing_sink_raw->Messages().size();
+    ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 14, *logger, std::make_unique<AttentionFusion>(),
+                                          TransformerLevel::Level2, 1, replace_qkv_shape,
+                                          CheckMobileClipAttentionUnfusedMatMulGraph));
+    const auto& messages = capturing_sink_raw->Messages();
+    EXPECT_THAT(std::vector<std::string>(messages.begin() + previous_message_count, messages.end()),
+                testing::Contains(testing::HasSubstr("unable to derive num_heads/head_size from qkv reshape initializer")));
+  }
+}
+
 TEST_F(GraphTransformationTests, AttentionFusionMobileClipMhaProjectionGemmNonDefaultAttributesTest) {
   auto build_test_case = [](ModelTestBuilder& builder) {
     BuildMobileClipAttentionTestCase(builder, MobileClipProjectionType::GemmWithReshapes, {}, true);
@@ -8680,6 +9718,543 @@ TEST_F(GraphTransformationTests, AttentionFusionMobileClipMhaProjectionRewriteFa
                                         TransformerLevel::Level2, 1, nullptr,
                                         CheckMobileClipAttentionUnfusedMatMulGraph));
 }
+
+#if !defined(DISABLE_CONTRIB_OPS)
+enum class VitAttentionScaleOp {
+  Div,
+  Mul,
+  // MatMul feeds Softmax directly.
+  None,
+};
+
+struct VitAttentionTestConfig {
+  VitAttentionScaleOp scale_op = VitAttentionScaleOp::Div;
+  // Mul only: put the scalar in input 0.
+  bool scale_is_first_input = false;
+  // Overrides the Div/Mul scalar, which defaults to the usual sqrt(head_size) divisor or its reciprocal.
+  std::optional<float> scale_value;
+  // Unset means no Softmax axis attribute.
+  std::optional<int64_t> softmax_axis = 3;
+  std::vector<int64_t> k_perm = {0, 2, 3, 1};
+  int64_t seq_len = 64;
+  int64_t num_heads = 4;
+  int64_t head_size = 16;
+  // Fewer K/V heads than the query heads makes MatMul broadcast them, as in multi-query attention.
+  // 0 means the same as num_heads.
+  int64_t kv_num_heads = 0;
+  // Projects K/V from a second input with batch 1; a larger query batch then makes MatMul broadcast them.
+  bool separate_kv_input = false;
+  int64_t q_batch = 1;
+  // Leaves the batch and sequence dims of the inputs unknown, as in models exported with dynamic axes.
+  bool dynamic_input_dims = false;
+  // A non-zero value gives the Q weight this leading batch dim, which MatMul broadcasts into the Q batch.
+  int64_t q_weight_batch = 0;
+  // Adds bias Adds after the projections: Q uses this shape, K/V use their 1D hidden size.
+  std::vector<int64_t> q_bias_shape;
+  // Leading two dims of every head-split Reshape shape, ahead of [N, H].
+  std::vector<int64_t> split_heads_leading_dims = {0, 0};
+  // Output width of the K/V projections; 0 means kv_num_heads * head_size. A different width only reshapes into
+  // [*, *, N, H] when a -1 leading dim absorbs it.
+  int64_t kv_projection_width = 0;
+  // Shape of the Reshape that merges the heads back; empty means {0, 0, hidden_size}.
+  std::vector<int64_t> merge_heads_shape;
+  bool fp16 = false;
+};
+
+// Unmasked ViT/DINOv2 self-attention with separate Q, K and V projections:
+//   x -> MatMul(Wq/Wk/Wv) -> Reshape[0,0,N,H] -> Transpose -> MatMul(Q, K^T) -> Div|Mul -> Softmax
+//     -> MatMul(V) -> Transpose(0,2,1,3) -> Reshape[0,0,N*H]
+// The fp16 variant uses constant data and is only meant for graph checks.
+static void BuildVitAttentionTestCase(ModelTestBuilder& builder, const VitAttentionTestConfig& config = {}) {
+  const int64_t num_heads = config.num_heads;
+  const int64_t kv_num_heads = config.kv_num_heads == 0 ? num_heads : config.kv_num_heads;
+  const int64_t head_size = config.head_size;
+  const int64_t hidden_size = num_heads * head_size;
+
+  auto make_input = [&](int64_t batch) -> NodeArg* {
+    if (config.dynamic_input_dims) {
+      return builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{-1, -1, hidden_size}});
+    }
+    const std::vector<int64_t> shape{batch, config.seq_len, hidden_size};
+    if (config.fp16) {
+      return builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{shape});
+    }
+    return builder.MakeInput<float>(shape, -1.0f, 1.0f);
+  };
+  auto make_weight = [&](int64_t output_size, int64_t batch = 0) -> NodeArg* {
+    std::vector<int64_t> shape{hidden_size, output_size};
+    if (batch > 0) {
+      shape.insert(shape.begin(), batch);
+    }
+    if (config.fp16) {
+      return builder.MakeInitializer<MLFloat16>(
+          shape, std::vector<MLFloat16>(static_cast<size_t>(TensorShape(shape).Size()), MLFloat16(0.01f)));
+    }
+    return builder.MakeInitializer<float>(shape, -0.2f, 0.2f);
+  };
+
+  NodeArg* q_input = make_input(config.q_batch);
+  NodeArg* kv_input = config.separate_kv_input ? make_input(1) : q_input;
+  const float sqrt_head_size = std::sqrt(static_cast<float>(head_size));
+  const float scale_value = config.scale_value.value_or(
+      config.scale_op == VitAttentionScaleOp::Div ? sqrt_head_size : 1.0f / sqrt_head_size);
+  NodeArg* scale = config.fp16 ? builder.MakeScalarInitializer<MLFloat16>(MLFloat16(scale_value))
+                               : builder.MakeScalarInitializer<float>(scale_value);
+  NodeArg* merge_heads_shape = builder.Make1DInitializer<int64_t>(
+      config.merge_heads_shape.empty() ? std::vector<int64_t>{0, 0, hidden_size} : config.merge_heads_shape);
+
+  auto add_head_split = [&](NodeArg* x, int64_t heads, int64_t width, const std::vector<int64_t>& perm,
+                            int64_t weight_batch, const std::vector<int64_t>& bias_shape) {
+    auto* weight = make_weight(width, weight_batch);
+    auto* split_heads_shape = builder.Make1DInitializer<int64_t>(
+        {config.split_heads_leading_dims[0], config.split_heads_leading_dims[1], heads, head_size});
+    auto* projected = builder.MakeIntermediate();
+    auto* bsnh = builder.MakeIntermediate();
+    auto* transposed = builder.MakeIntermediate();
+    builder.AddNode("MatMul", {x, weight}, {projected});
+    if (!config.q_bias_shape.empty()) {
+      auto* bias = builder.MakeInitializer<float>(bias_shape, -0.1f, 0.1f);
+      auto* biased = builder.MakeIntermediate();
+      builder.AddNode("Add", {bias, projected}, {biased});
+      projected = biased;
+    }
+    builder.AddNode("Reshape", {projected, split_heads_shape}, {bsnh});
+    builder.AddNode("Transpose", {bsnh}, {transposed}).AddAttribute("perm", perm);
+    return transposed;
+  };
+  const int64_t kv_width = config.kv_projection_width == 0 ? kv_num_heads * head_size : config.kv_projection_width;
+  const std::vector<int64_t> kv_bias_shape{kv_width};
+  auto* q = add_head_split(q_input, num_heads, hidden_size, {0, 2, 1, 3}, config.q_weight_batch, config.q_bias_shape);
+  auto* k = add_head_split(kv_input, kv_num_heads, kv_width, config.k_perm, 0, kv_bias_shape);
+  auto* v = add_head_split(kv_input, kv_num_heads, kv_width, {0, 2, 1, 3}, 0, kv_bias_shape);
+
+  auto* qk = builder.MakeIntermediate();
+  auto* scaled = builder.MakeIntermediate();
+  auto* probs = builder.MakeIntermediate();
+  auto* context = builder.MakeIntermediate();
+  auto* context_bsnh = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+  builder.AddNode("MatMul", {q, k}, {qk});
+  if (config.scale_op == VitAttentionScaleOp::Div) {
+    builder.AddNode("Div", {qk, scale}, {scaled});
+  } else if (config.scale_op == VitAttentionScaleOp::None) {
+    scaled = qk;
+  } else if (config.scale_is_first_input) {
+    builder.AddNode("Mul", {scale, qk}, {scaled});
+  } else {
+    builder.AddNode("Mul", {qk, scale}, {scaled});
+  }
+  auto& softmax = builder.AddNode("Softmax", {scaled}, {probs});
+  if (config.softmax_axis.has_value()) {
+    softmax.AddAttribute("axis", *config.softmax_axis);
+  }
+  builder.AddNode("MatMul", {probs, v}, {context});
+  builder.AddNode("Transpose", {context}, {context_bsnh}).AddAttribute("perm", std::vector<int64_t>{0, 2, 1, 3});
+  builder.AddNode("Reshape", {context_bsnh, merge_heads_shape}, {output});
+}
+
+static Status AssignVitAttentionEp(Graph& graph, const char* ep) {
+  for (auto& node : graph.Nodes()) {
+    node.SetExecutionProviderType(ep);
+  }
+  return Status::OK();
+}
+
+static Status CheckVitAttentionFusedWithScale(Graph& graph, float expected_scale) {
+  auto op_to_count = CountOpsInGraph(graph);
+  ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 1, "expected one MultiHeadAttention");
+  ORT_RETURN_IF_NOT(op_to_count["Softmax"] == 0, "Softmax was not fused");
+  ORT_RETURN_IF_NOT(op_to_count["Transpose"] == 0, "head Transposes were not removed");
+  ORT_RETURN_IF_NOT(op_to_count["MatMul"] == 3, "only the Q/K/V projections should remain");
+  ORT_RETURN_IF_NOT(op_to_count["Div"] == 0 && op_to_count["Mul"] == 0, "the scale was not folded");
+  // Three head-split Reshapes, the three added BSD Reshapes and the output Reshape.
+  ORT_RETURN_IF_NOT(op_to_count["Reshape"] == 7, "unexpected Reshape count");
+
+  for (const auto& node : graph.Nodes()) {
+    if (node.OpType() == "MultiHeadAttention") {
+      const auto& attrs = node.GetAttributes();
+      ORT_RETURN_IF_NOT(attrs.at("num_heads").i() == 4, "unexpected num_heads");
+      ORT_RETURN_IF_NOT(std::abs(attrs.at("scale").f() - expected_scale) < 1e-6f, "unexpected scale");
+      ORT_RETURN_IF_NOT(node.GetExecutionProviderType() == kWebGpuExecutionProvider, "unexpected EP");
+      // Q, K and V must be the [0, 0, -1] Reshapes of the head-split [B, S, N, H] tensors, not those tensors.
+      for (int i = 0; i < 3; ++i) {
+        const Node* bsd = graph_utils::GetInputNode(node, i);
+        ORT_RETURN_IF_NOT(bsd != nullptr && bsd->OpType() == "Reshape", "MultiHeadAttention input ", i,
+                          " is not a BSD Reshape");
+        InlinedVector<int64_t> bsd_shape;
+        const InlinedVector<int64_t> expected_bsd_shape{0, 0, -1};
+        const bool is_bsd_shape =
+            optimizer_utils::AppendTensorFromInitializer(graph, *bsd->InputDefs()[1], bsd_shape, true) &&
+            bsd_shape == expected_bsd_shape;
+        ORT_RETURN_IF_NOT(is_bsd_shape, "MultiHeadAttention input ", i, " is not reshaped to [0, 0, -1]");
+        const Node* head_split = graph_utils::GetInputNode(*bsd, 0);
+        ORT_RETURN_IF_NOT(head_split != nullptr && head_split->OpType() == "Reshape", "MultiHeadAttention input ", i,
+                          " does not come from a head-split Reshape");
+      }
+    }
+  }
+  return Status::OK();
+}
+
+static Status CheckVitAttentionFused(Graph& graph) {
+  return CheckVitAttentionFusedWithScale(graph, 0.25f);
+}
+
+static Status CheckVitAttentionFusedUnscaled(Graph& graph) {
+  return CheckVitAttentionFusedWithScale(graph, 1.0f);
+}
+
+static Status CheckVitAttentionUnfused(Graph& graph) {
+  auto op_to_count = CountOpsInGraph(graph);
+  ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 0, "unexpected MultiHeadAttention");
+  ORT_RETURN_IF_NOT(op_to_count["Softmax"] == 1, "Softmax should remain");
+  return Status::OK();
+}
+
+static Status AssignVitAttentionWebGpuEp(Graph& graph) {
+  return AssignVitAttentionEp(graph, kWebGpuExecutionProvider);
+}
+
+static Status TestVitAttentionFusion(const VitAttentionTestConfig& config, int opset,
+                                     const std::function<Status(Graph&)>& check, const logging::Logger& logger,
+                                     const std::function<Status(Graph&)>& assign_ep = AssignVitAttentionWebGpuEp) {
+  return TestGraphTransformer(
+      [&config](ModelTestBuilder& builder) { BuildVitAttentionTestCase(builder, config); }, opset, logger,
+      std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2, 1, assign_ep, check);
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitDivScale) {
+  // Opset 11 matches exported ViT/DINOv2 models, where Softmax needs the explicit last-axis attribute.
+  ASSERT_STATUS_OK(TestVitAttentionFusion({}, 11, CheckVitAttentionFused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitMulScaleDefaultAxis) {
+  // From opset 13 Softmax defaults to the last axis.
+  VitAttentionTestConfig config;
+  config.scale_op = VitAttentionScaleOp::Mul;
+  config.softmax_axis = std::nullopt;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 13, CheckVitAttentionFused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitMulScaleFirstInput) {
+  VitAttentionTestConfig config;
+  config.scale_op = VitAttentionScaleOp::Mul;
+  config.scale_is_first_input = true;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionFused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitNoScale) {
+  VitAttentionTestConfig config;
+  config.scale_op = VitAttentionScaleOp::None;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionFusedUnscaled, *logger_));
+}
+
+// Fails when ONNX bumps the since_version of an op in the pattern beyond the version lists in
+// onnxruntime/core/optimizer/multi_head_attention_fusion.cc.
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionCurrentOpsetTest) {
+  const int current_opset = GetCurrentOnnxOpset();
+  auto check = [current_opset](Graph& graph) -> Status {
+    Status status = CheckVitAttentionFused(graph);
+    if (!status.IsOK()) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MultiHeadAttentionFusion failed at opset ", current_opset, ": ",
+                             status.ErrorMessage(), ". Update the version lists in ",
+                             "onnxruntime/core/optimizer/multi_head_attention_fusion.cc.");
+    }
+    return Status::OK();
+  };
+  // As in GeluFusionCurrentOpsetTest, allow the current opset even while it is still under development in ONNX.
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      [](ModelTestBuilder& builder) { BuildVitAttentionTestCase(builder); }, current_opset, *logger_,
+      std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, check,
+      ModelOptions{kAllowReleasedOpsetsOnly, /*strict_shape_type_inference*/ false}));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitOverflowingScaleNotFused) {
+  // The reciprocal of a denormal divisor overflows to inf, so there is no finite scale attribute to emit.
+  VitAttentionTestConfig config;
+  config.scale_value = 1e-40f;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitPositiveInfiniteDivisorNotFused) {
+  // Dividing by +inf zeroes the logits and makes attention uniform, but its reciprocal is a zero scale, which
+  // MultiHeadAttention reads as the default 1/sqrt(head_size).
+  VitAttentionTestConfig config;
+  config.scale_value = std::numeric_limits<float>::infinity();
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitNegativeInfiniteDivisorNotFused) {
+  VitAttentionTestConfig config;
+  config.scale_value = -std::numeric_limits<float>::infinity();
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitFloat16) {
+  VitAttentionTestConfig config;
+  config.fp16 = true;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionFused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitOpset11DefaultAxisNotFused) {
+  // Before opset 13 the default Softmax axis is 1, which normalizes over heads and keys together.
+  VitAttentionTestConfig config;
+  config.softmax_axis = std::nullopt;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitUntransposedKeyNotFused) {
+  // seq_len == head_size keeps Q x K a valid MatMul although it no longer computes Q x K^T.
+  VitAttentionTestConfig config;
+  config.k_perm = {0, 2, 1, 3};
+  config.seq_len = 32;
+  config.head_size = 32;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitMultiQueryNotFused) {
+  VitAttentionTestConfig config;
+  config.kv_num_heads = 1;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitBroadcastBatchNotFused) {
+  VitAttentionTestConfig config;
+  config.separate_kv_input = true;
+  config.q_batch = 2;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitDynamicDimsSelfAttention) {
+  // The inferred batch dims are unknown, but Q, K and V project the same tensor, so they share them.
+  VitAttentionTestConfig config;
+  config.dynamic_input_dims = true;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionFused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitDynamicDimsCrossAttentionNotFused) {
+  // With unknown dims and a separate K/V input, nothing shows that the batch dims match.
+  VitAttentionTestConfig config;
+  config.dynamic_input_dims = true;
+  config.separate_kv_input = true;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitDynamicDimsWithBiasFused) {
+  // 1D biases keep the leading dims, so the shared projection source still proves matching batches.
+  VitAttentionTestConfig config;
+  config.dynamic_input_dims = true;
+  config.q_bias_shape = {64};
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionFused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitDynamicDimsInferredBatchNotFused) {
+  // [B, S, D] projected to D for Q and 2 * D for K/V, then split with [-1, S, N, H]: the -1 absorbs the width, giving
+  // batches B and 2 * B although both share the source and the reshape shape.
+  VitAttentionTestConfig config;
+  config.dynamic_input_dims = true;
+  config.split_heads_leading_dims = {-1, config.seq_len};
+  config.kv_projection_width = 2 * config.num_heads * config.head_size;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitDynamicDimsInferredBatchSameWidthFused) {
+  // The same [-1, S, N, H] split as above, but with equal projection widths every Reshape sees the same input shape.
+  VitAttentionTestConfig config;
+  config.dynamic_input_dims = true;
+  config.split_heads_leading_dims = {-1, config.seq_len};
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionFused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitDynamicDimsCopiedBatchInferredSequence) {
+  // A 0 copies the batch dim from the shared source, so a -1 in the sequence dim is fine.
+  VitAttentionTestConfig config;
+  config.dynamic_input_dims = true;
+  config.split_heads_leading_dims = {0, -1};
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionFused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitSharedSourceBatchedWeightNotFused) {
+  // Q, K and V project the same [1, S, D] input, but the [2, D, D] Q weight broadcasts Q to batch 2. The static
+  // inferred batch dims (2 vs. 1) reject it before the projection-source check is consulted.
+  VitAttentionTestConfig config;
+  config.q_weight_batch = 2;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitSharedSourceBatchedWeightDynamicDimsNotFused) {
+  // As above with unknown inferred batch dims, so only the projection-source check can reject it.
+  VitAttentionTestConfig config;
+  config.dynamic_input_dims = true;
+  config.q_weight_batch = 2;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitSharedSourceBatchedBiasDynamicDimsNotFused) {
+  // A [2, 1, D] Q bias broadcasts Q to batch 2 even though all three project the same input.
+  VitAttentionTestConfig config;
+  config.dynamic_input_dims = true;
+  config.q_bias_shape = {2, 1, 64};
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitZeroInMergedHeadDimNotFused) {
+  // The output Reshape would read the MultiHeadAttention output, whose dim 2 is N*H rather than N.
+  VitAttentionTestConfig config;
+  config.merge_heads_shape = {0, 0, 0, -1};
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitTooManyHeadsNotFused) {
+  // The WebGPU kernel rejects more heads than maxComputeInvocationsPerWorkgroup, which is only guaranteed to be 256.
+  // The other guards pass: the head size is a multiple of 8 and the query is not short.
+  VitAttentionTestConfig config;
+  config.num_heads = 257;
+  config.head_size = 8;
+  config.seq_len = 32;
+  config.fp16 = true;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitShortQueryNotFused) {
+  // Queries shorter than 32 would run the split-reduce decode kernel.
+  VitAttentionTestConfig config;
+  config.seq_len = 31;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitHeadSizeNotMultipleOf8NotFused) {
+  // Such head sizes can miss the FlashAttention path, whose fallback does not support graph capture.
+  VitAttentionTestConfig config;
+  config.head_size = 12;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitLargeFloatHeadNotFused) {
+  // fp32 K/V tiles for a head size of 256 exceed the guaranteed 16 KB of workgroup storage.
+  VitAttentionTestConfig config;
+  config.head_size = 256;
+  ASSERT_STATUS_OK(TestVitAttentionFusion(config, 11, CheckVitAttentionUnfused, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitOtherEpNotFused) {
+  ASSERT_STATUS_OK(TestVitAttentionFusion({}, 11, CheckVitAttentionUnfused, *logger_, [](Graph& graph) {
+    return AssignVitAttentionEp(graph, kCpuExecutionProvider);
+  }));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitMixedEpNotFused) {
+  // One head-split Transpose left on the CPU EP.
+  ASSERT_STATUS_OK(TestVitAttentionFusion({}, 11, CheckVitAttentionUnfused, *logger_, [](Graph& graph) {
+    ORT_RETURN_IF_ERROR(AssignVitAttentionEp(graph, kWebGpuExecutionProvider));
+    for (auto& node : graph.Nodes()) {
+      if (node.OpType() == "Transpose") {
+        node.SetExecutionProviderType(kCpuExecutionProvider);
+        break;
+      }
+    }
+    return Status::OK();
+  }));
+}
+
+// Runs the graph on WebGPU with and without the fusion through the default session optimizers and compares the
+// outputs. A sequence length of at least 32 takes MultiHeadAttention down the dense FlashAttention prefill path; 97
+// also leaves a partial K/V tile. Each session gets its own EP instance.
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionVitWebGpuNumerics) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+
+  const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 11}, {kMSDomain, 1}};
+  Model model("VitAttention", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+  VitAttentionTestConfig config;
+  config.seq_len = 97;
+  BuildVitAttentionTestCase(builder, config);
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+
+  auto run = [&](bool fuse, std::vector<OrtValue>& fetches) {
+    InferenceSessionWrapper session{SessionOptions{}, GetEnvironment()};
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+    std::istringstream model_istream(model_data);
+    ASSERT_STATUS_OK(session.Load(model_istream));
+    if (!fuse) {
+      ASSERT_STATUS_OK(session.FilterEnabledOptimizers({"MultiHeadAttentionFusion"}));
+    }
+    ASSERT_STATUS_OK(session.Initialize());
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MultiHeadAttention"], fuse ? 1 : 0);
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+  };
+
+  std::vector<OrtValue> unfused, fused;
+  ASSERT_NO_FATAL_FAILURE(run(false, unfused));
+  ASSERT_NO_FATAL_FAILURE(run(true, fused));
+  ASSERT_EQ(fused.size(), 1u);
+  auto [result, message] = CompareOrtValue(fused[0], unfused[0], 1e-4, 1e-4, false);
+  EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;
+}
+
+// Runs the graph through the default session optimizers on a WebGPU session and checks how many attention blocks
+// were fused. A non-empty `kv_cache_quantization_bits` is set in both the session config and the EP, as the public
+// provider-option API does.
+static void RunVitAttentionOnWebGpu(const VitAttentionTestConfig& config, const std::string& kv_cache_quantization_bits,
+                                    int expected_fused, const logging::Logger& logger) {
+  const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 11}, {kMSDomain, 1}};
+  Model model("VitAttention", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, logger);
+  ModelTestBuilder builder(model.MainGraph());
+  BuildVitAttentionTestCase(builder, config);
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+
+  SessionOptions session_options;
+  if (!kv_cache_quantization_bits.empty()) {
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(webgpu::options::kKvCacheQuantizationBits,
+                                                                   kv_cache_quantization_bits.c_str()));
+  }
+  InferenceSessionWrapper session{session_options, GetEnvironment()};
+  ASSERT_STATUS_OK(
+      session.RegisterExecutionProvider(WebGpuExecutionProviderWithOptions(session_options.config_options)));
+  std::istringstream model_istream(model_data);
+  ASSERT_STATUS_OK(session.Load(model_istream));
+  ASSERT_STATUS_OK(session.Initialize());
+  auto op_to_count = CountOpsInGraph(session.GetGraph());
+  EXPECT_EQ(op_to_count["com.microsoft.MultiHeadAttention"], expected_fused);
+  std::vector<OrtValue> fetches;
+  ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionWebGpuKvCacheQuantizationNotFused) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  // With KV-cache quantization configured, MultiHeadAttention would quantize K/V and, for Q4, reject head sizes that
+  // are not powers of two such as 24. The unfused graph is unaffected and must keep running.
+  VitAttentionTestConfig config;
+  config.head_size = 24;
+  ASSERT_NO_FATAL_FAILURE(RunVitAttentionOnWebGpu(config, webgpu::options::kKvCacheQuantizationBits_4Bit, 0, *logger_));
+  ASSERT_NO_FATAL_FAILURE(RunVitAttentionOnWebGpu({}, webgpu::options::kKvCacheQuantizationBits_8Bit, 0, *logger_));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionWebGpuKvCacheQuantizationOffFused) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  VitAttentionTestConfig config;
+  config.head_size = 24;
+  ASSERT_NO_FATAL_FAILURE(RunVitAttentionOnWebGpu(config, "", 1, *logger_));
+  ASSERT_NO_FATAL_FAILURE(RunVitAttentionOnWebGpu(config, webgpu::options::kKvCacheQuantizationBits_OFF, 1, *logger_));
+}
+#endif  // !defined(DISABLE_CONTRIB_OPS)
 
 // Current-opset regression tests for fusion optimizers.
 // These construct minimal graphs at the current ONNX opset and verify the optimizer fires.
@@ -9141,6 +10716,32 @@ TEST_F(GraphTransformationTests, GeluFusionTest_Opset20) {
 
 TEST_F(GraphTransformationTests, GeluFusionTestSwitchOrderFormat2) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/gelu_format2_0.onnx";
+  std::shared_ptr<Model> p_model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, p_model, nullptr, *logger_));
+  Graph& graph = p_model->MainGraph();
+
+  onnxruntime::GraphTransformerManager graph_transformation_mgr{5};
+  const InlinedHashSet<std::string_view> no_limit_empty_ep_list = {};
+  ASSERT_STATUS_OK(graph_transformation_mgr.Register(std::make_unique<GeluFusion>(), TransformerLevel::Level1));
+  ASSERT_STATUS_OK(graph_transformation_mgr.Register(
+      std::make_unique<GeluFusion>(no_limit_empty_ep_list, TransformerLevel::Level2), TransformerLevel::Level2));
+  ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+  ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level2, *logger_));
+
+  std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
+  ASSERT_TRUE(op_to_count["Div"] == 0);
+  ASSERT_TRUE(op_to_count["Add"] == 0);
+  ASSERT_TRUE(op_to_count["Erf"] == 0);
+  ASSERT_TRUE(op_to_count["Mul"] == 0);
+  ASSERT_TRUE(op_to_count["com.microsoft.Gelu"] == 1);
+}
+
+// Pattern 3: same ops as pattern 2 (Add -> Mul -> Mul), but the two Muls appear in
+// reversed order — the first Mul after Add multiplies by 0.5, and the second multiplies
+// by root, instead of root-then-0.5. Multiplication commutes so this is the same Gelu
+// value, but GeluFusion's matcher is structural and needs an explicit branch for it.
+TEST_F(GraphTransformationTests, GeluFusionTestFormat3) {
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/gelu_format3_0.onnx";
   std::shared_ptr<Model> p_model;
   ASSERT_STATUS_OK(Model::Load(model_uri, p_model, nullptr, *logger_));
   Graph& graph = p_model->MainGraph();
@@ -11219,6 +12820,133 @@ TEST_F(GraphTransformationTests, MatMulScaleFusionDoubleType) {
       {kCpuExecutionProvider});
 }
 
+TEST_F(GraphTransformationTests, MatMulScaleFusionRejectsLossyDoubleScale) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<double>({{2, 2}});
+    auto* input_b = builder.MakeInput<double>({{2, 2}});
+    auto* scale = builder.MakeScalarInitializer<double>(std::nextafter(1.0, 2.0));
+    auto* scaled_a = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    builder.AddNode("Mul", {input_a, scale}, {scaled_a});
+    builder.AddNode("MatMul", {scaled_a, input_b}, {output});
+  };
+
+  auto check_not_fused = [](Graph& graph) {
+    const auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count.at("Mul") == 1);
+    TEST_RETURN_IF_NOT(op_to_count.at("MatMul") == 1);
+    TEST_RETURN_IF(op_to_count.count("com.microsoft.FusedMatMul") != 0);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build_test_case, 13, *logger_, std::make_unique<MatMulScaleFusion>(),
+      TransformerLevel::Level2, 1, check_not_fused, check_not_fused));
+}
+
+TEST_F(GraphTransformationTests, MatMulScaleFusionRejectsLossyDoubleDivScale) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<double>({{2, 2}});
+    auto* input_b = builder.MakeInput<double>({{2, 2}});
+    auto* divisor = builder.MakeScalarInitializer<double>(3.0);
+    auto* scaled_a = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    builder.AddNode("Div", {input_a, divisor}, {scaled_a});
+    builder.AddNode("MatMul", {scaled_a, input_b}, {output});
+  };
+
+  auto check_not_fused = [](Graph& graph) {
+    const auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count.at("Div") == 1);
+    TEST_RETURN_IF_NOT(op_to_count.at("MatMul") == 1);
+    TEST_RETURN_IF(op_to_count.count("com.microsoft.FusedMatMul") != 0);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build_test_case, 13, *logger_, std::make_unique<MatMulScaleFusion>(),
+      TransformerLevel::Level2, 1, check_not_fused, check_not_fused));
+}
+
+TEST_F(GraphTransformationTests, MatMulScaleFusionRejectsLossyCombinedDoubleScale) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<double>({{2, 2}});
+    auto* input_b = builder.MakeInput<double>({{2, 2}});
+    const double scale_value = static_cast<double>(std::nextafter(1.0f, 2.0f));
+    auto* scale1 = builder.MakeScalarInitializer<double>(scale_value);
+    auto* scale2 = builder.MakeScalarInitializer<double>(scale_value);
+    auto* scaled_a = builder.MakeIntermediate();
+    auto* matmul_output = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    builder.AddNode("Mul", {input_a, scale1}, {scaled_a});
+    builder.AddNode("MatMul", {scaled_a, input_b}, {matmul_output});
+    builder.AddNode("Mul", {matmul_output, scale2}, {output});
+  };
+
+  auto check_not_fused = [](Graph& graph) {
+    const auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count.at("Mul") == 2);
+    TEST_RETURN_IF_NOT(op_to_count.at("MatMul") == 1);
+    TEST_RETURN_IF(op_to_count.count("com.microsoft.FusedMatMul") != 0);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build_test_case, 13, *logger_, std::make_unique<MatMulScaleFusion>(),
+      TransformerLevel::Level2, 1, check_not_fused, check_not_fused));
+}
+
+TEST_F(GraphTransformationTests, MatMulScaleFusionRejectsCancellingLossyDoubleScales) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<double>({{1, 1}});
+    auto* input_b = builder.MakeInput<double>({{1, 1}});
+    auto* scale1 = builder.MakeScalarInitializer<double>(1e300);
+    auto* scale2 = builder.MakeScalarInitializer<double>(1e-300);
+    auto* scaled_a = builder.MakeIntermediate();
+    auto* matmul_output = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    builder.AddNode("Mul", {input_a, scale1}, {scaled_a});
+    builder.AddNode("MatMul", {scaled_a, input_b}, {matmul_output});
+    builder.AddNode("Mul", {matmul_output, scale2}, {output});
+  };
+
+  auto check_not_fused = [](Graph& graph) {
+    const auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count.at("Mul") == 2);
+    TEST_RETURN_IF_NOT(op_to_count.at("MatMul") == 1);
+    TEST_RETURN_IF(op_to_count.count("com.microsoft.FusedMatMul") != 0);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build_test_case, 13, *logger_, std::make_unique<MatMulScaleFusion>(),
+      TransformerLevel::Level2, 1, check_not_fused, check_not_fused));
+}
+
+TEST_F(GraphTransformationTests, MatMulScaleFusionRejectsLossyIntegerScale) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<int64_t>({{2, 2}});
+    auto* input_b = builder.MakeInput<int64_t>({{2, 2}});
+    auto* scale = builder.MakeScalarInitializer<int64_t>((int64_t{1} << 24) + 1);
+    auto* scaled_a = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    builder.AddNode("Mul", {input_a, scale}, {scaled_a});
+    builder.AddNode("MatMul", {scaled_a, input_b}, {output});
+  };
+
+  auto check_not_fused = [](Graph& graph) {
+    const auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count.at("Mul") == 1);
+    TEST_RETURN_IF_NOT(op_to_count.at("MatMul") == 1);
+    TEST_RETURN_IF(op_to_count.count("com.microsoft.FusedMatMul") != 0);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build_test_case, 13, *logger_, std::make_unique<MatMulScaleFusion>(),
+      TransformerLevel::Level2, 1, check_not_fused, check_not_fused));
+}
+
 TEST_F(GraphTransformationTests, MatMulScaleFusionWithScaleInput) {
   TestMatMulScaleFusion(
       MODEL_FOLDER "fusion/matmul_scale_with_scale_input.onnx", *logger_,
@@ -12470,6 +14198,40 @@ TEST_F(GraphTransformationTests, ConstantSharing_ShouldNotShareForGraphOutput) {
   }
 }
 
+// Initializers are shared exactly when their shapes and values are equal.
+TEST_F(GraphTransformationTests, ConstantSharing_ShareOnlyEqualValuesAndShapes) {
+  using Constant = std::pair<std::vector<int64_t>, std::vector<float>>;  // shape, values
+  const std::vector<Constant> constants{
+      {{}, {1.0f}}, {{}, {2.0f}}, {{}, {1.0f}}, {{2}, {1.0f, 2.0f}}, {{1, 2}, {1.0f, 2.0f}}, {{2}, {1.0f, 2.0f}}};
+
+  std::map<std::string, size_t> output_to_constant;  // Mul output name -> index into `constants`
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({{1, 2}});
+    for (size_t i = 0; i < constants.size(); ++i) {
+      auto* output = builder.MakeOutput();
+      builder.AddNode("Mul", {input, builder.MakeInitializer(constants[i].first, constants[i].second)}, {output});
+      output_to_constant[output->Name()] = i;
+    }
+  };
+
+  auto post_graph_checker = [&](Graph& graph) {
+    std::map<size_t, const NodeArg*> initializers;  // index into `constants` -> initializer after sharing
+    for (const auto& node : graph.Nodes()) {
+      initializers[output_to_constant.at(node.OutputDefs()[0]->Name())] = node.InputDefs()[1];
+    }
+    for (size_t i = 0; i < constants.size(); ++i) {
+      for (size_t j = 0; j < constants.size(); ++j) {
+        TEST_RETURN_IF_NOT((initializers[i] == initializers[j]) == (constants[i] == constants[j]));
+      }
+    }
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build_test_case, 13, *logger_, std::make_unique<ConstantSharing>(), TransformerLevel::Level1, 1,
+      [](Graph&) { return Status::OK(); }, post_graph_checker));
+}
+
 TEST_F(GraphTransformationTests, GatherSliceToSplitFusion_AllGather) {
   auto build_test_case = [&](ModelTestBuilder& builder) {
     auto* data_arg = builder.MakeInput<float>({{54}});
@@ -13046,13 +14808,15 @@ TEST_F(GraphTransformationTests, MatMulNBitsBiasFusion) {
     bool add_produces_graph_output{false};
     bool use_cuda_ep{false};
     bool use_gpt_oss_router_shape{false};
+    int64_t weight_prepacked{0};
   };
 
   auto run_test = [&logger = *logger_](const TestOptions& opts) {
     SCOPED_TRACE(MakeString("bias_is_first_add_input:", opts.bias_is_first_add_input,
                             ", add_produces_graph_output:", opts.add_produces_graph_output,
                             ", use_cuda_ep:", opts.use_cuda_ep,
-                            ", use_gpt_oss_router_shape:", opts.use_gpt_oss_router_shape));
+                            ", use_gpt_oss_router_shape:", opts.use_gpt_oss_router_shape,
+                            ", weight_prepacked:", opts.weight_prepacked));
 
     auto build_test_case = [&](ModelTestBuilder& builder) {
       constexpr size_t qbits = 4;
@@ -13093,6 +14857,9 @@ TEST_F(GraphTransformationTests, MatMulNBitsBiasFusion) {
       matmul.AddAttribute("K", K);
       matmul.AddAttribute("block_size", static_cast<int64_t>(block_size));
       matmul.AddAttribute("bits", static_cast<int64_t>(qbits));
+      if (opts.weight_prepacked != 0) {
+        matmul.AddAttribute("weight_prepacked", opts.weight_prepacked);
+      }
       if (opts.use_cuda_ep) {
         matmul.SetExecutionProviderType(kCudaExecutionProvider);
       }
@@ -13127,9 +14894,9 @@ TEST_F(GraphTransformationTests, MatMulNBitsBiasFusion) {
       return Status::OK();
     };
 
-    auto post_graph_checker = [](Graph& graph) {
+    auto post_graph_checker = [&opts](Graph& graph) {
       auto op_count = CountOpsInGraph(graph);
-      EXPECT_EQ(op_count["Add"], 0);
+      EXPECT_EQ(op_count["Add"], opts.weight_prepacked == 0 ? 0 : 1);
       return Status::OK();
     };
 
@@ -13152,6 +14919,15 @@ TEST_F(GraphTransformationTests, MatMulNBitsBiasFusion) {
       opts.use_gpt_oss_router_shape = true;
       run_test(opts);
     }
+  }
+
+  for (int64_t weight_prepacked : {int64_t{1}, int64_t{2}}) {
+    TestOptions opts{};
+    opts.weight_prepacked = weight_prepacked;
+    run_test(opts);
+
+    opts.use_cuda_ep = true;
+    run_test(opts);
   }
 }
 
@@ -13490,6 +15266,30 @@ TEST_F(GraphTransformationTests, STFTDecomposition_NoWindowInput) {
   // Valid windowless STFT should be successfully decomposed
   op_to_count = CountOpsInGraph(graph);
   ASSERT_EQ(op_to_count["STFT"], 0);
+}
+
+TEST_F(GraphTransformationTests, FusionPreservesPublicAndSharedValues) {
+  const std::vector<std::pair<std::basic_string<ORTCHAR_T>, bool>> models = {
+      {ORT_TSTR("fusion/matmul_transpose_public_cast.onnx"), false},
+      {ORT_TSTR("fusion/gather_to_slice_public_range.onnx"), false},
+      {ORT_TSTR("fusion/fast_gelu_public_entry.onnx"), false},
+      {ORT_TSTR("fusion/attention_public_past_key_transpose.onnx"), false},
+      {ORT_TSTR("fusion/attention_public_qk_intermediate.onnx"), false},
+      {ORT_TSTR("fusion/qdq_public_first_node.onnx"), true},
+      {ORT_TSTR("fusion/qdq_shared_source_value.onnx"), true},
+  };
+
+  for (const auto& [model, enable_qdq_cleanup] : models) {
+    SessionOptions so;
+    so.graph_optimization_level = TransformerLevel::MaxLevel;
+    if (enable_qdq_cleanup) {
+      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsEnableQuantQDQCleanup, "1"));
+    }
+
+    InferenceSessionWrapper session{so, GetEnvironment()};
+    ASSERT_STATUS_OK(session.Load(PathString(MODEL_FOLDER) + model));
+    ASSERT_STATUS_OK(session.Initialize());
+  }
 }
 
 }  // namespace test
