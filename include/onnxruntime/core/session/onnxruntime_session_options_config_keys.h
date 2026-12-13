@@ -960,6 +960,52 @@ static const char* const kOrtSessionOptionEpEnableWeightlessEpContextNodes = "ep
 // changes the layout the session expects at its inputs and outputs rather than optimizing the graph.
 static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_layout";
 
+// KV cache manager / runtime format and tiered streaming session options.
+//
+// Format strings. Shorthand dtype words mean the same thing everywhere (preset, per-side, per-layer):
+//   "auto", "fp16", "bf16", "int8" (per_token_head fp32), "fp8" / "fp8_e4m3" (per_tensor fp32),
+//   "int4" (per_token_head fp32), "nvfp4" (unrotated PER_GROUP(16, fp8e4m3)),
+//   or a canonical spec "<encoding>[;key=value]*".
+// Named presets (never collide with shorthand words): "bf16k_fp16v", "int8_g64", "fp8_token_head", "nvfp4_g16",
+//   "k8v4", "fp8_tensor", "int8_token_head", "int4_token_head". Unsupported combinations fail session creation
+//   with NOT_IMPLEMENTED (strict) or leave the node unchanged with a warning (strict=0).
+//
+// The format, granularity, layer_format, and streamed_inputs options rewrite the graph when an ONNX model is loaded.
+// They are rejected for ORT format models, which skip that rewrite; save the ORT format model with the options set
+// instead, and load it without them.
+//
+// Global K/V pair: a preset, a symmetric shorthand/spec, or "k=<spec>|v=<spec>".
+static const char* const kOrtSessionOptionsKvCachePreset = "session.kv_cache.preset";
+// Per-side format (overrides the corresponding side of the preset).
+static const char* const kOrtSessionOptionsKvCacheFormatK = "session.kv_cache.format_k";
+static const char* const kOrtSessionOptionsKvCacheFormatV = "session.kv_cache.format_v";
+// Per-side scale granularity ("auto", "none", "per_tensor", "per_channel", "per_token_head", "per_group:<N>").
+// "per_token_head" means one scale per (token, kv_head) over its head_dim values.
+static const char* const kOrtSessionOptionsKvCacheGranularityK = "session.kv_cache.granularity_k";
+static const char* const kOrtSessionOptionsKvCacheGranularityV = "session.kv_cache.granularity_v";
+// Per-layer override: one entry per key-cache graph input, "session.kv_cache.layer_format.<key_input_name>" = a pair
+// spec as for session.kv_cache.preset. The override replaces the whole global pair for that layer, so producers
+// should emit both sides ("k=<canonical>|v=<canonical>").
+static const char* const kOrtSessionOptionsKvCacheLayerFormatPrefix = "session.kv_cache.layer_format.";
+// "1" (default): fail session creation on unsupported format pair; "0": leave node unchanged and warn.
+static const char* const kOrtSessionOptionsKvCacheStrict = "session.kv_cache.strict";
+// Comma-separated key-cache graph input names that should be wired for host-tiered streaming (Mode B).
+static const char* const kOrtSessionOptionsKvCacheStreamedInputs = "session.kv_cache.streamed_inputs";
+// Total non-pageable pinned host KV bytes allocated by the application; forwarded to QMoESessionController.
+static const char* const kOrtSessionOptionsKvCacheHostPinnedBytes = "session.kv_cache.host_pinned_bytes";
+// Per-layer device hot-cache window in tokens for selective streaming (SparsePagedAttention / DSA).
+static const char* const kOrtSessionOptionsKvCacheHotCacheTokens = "session.kv_cache.hot_cache_tokens";
+// Dense streaming decode mode: "staged" (default) or "zero_copy".
+static const char* const kOrtSessionOptionsKvCacheDenseMode = "session.kv_cache.dense_mode";
+// Max query tokens eligible for zero-copy dense decode (default "8").
+static const char* const kOrtSessionOptionsKvCacheZeroCopyMaxQueryTokens = "session.kv_cache.zero_copy_max_query_tokens";
+// Per-call device staging budget in bytes for dense staged streaming (default 256 MiB). Each call stages its distinct
+// live host pages up to this budget and reads any remaining host pages directly from host memory.
+static const char* const kOrtSessionOptionsKvCacheStageBytes = "session.kv_cache.stage_bytes";
+// "1" logs KvBlockStore telemetry on session teardown.
+static const char* const kOrtSessionOptionsKvCacheLog = "session.kv_cache.log";
+// Concurrency: dense staging buffers are per call, so concurrent Run() calls may use streamed (host-tiered) layers.
+
 // Enable weightless mode for all initializers (internal and external).
 //
 // When enabled, ONNX Runtime requests that the execution provider operate without embedding or copying

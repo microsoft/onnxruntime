@@ -12,6 +12,7 @@
 #include "core/framework/execution_provider.h"
 #include <mutex>
 #include "core/providers/cuda/cuda_execution_provider_info.h"
+#include "core/providers/cuda/kv_block_store.h"
 #include "core/providers/cuda/cuda_graph.h"
 #include "core/providers/cuda/cuda_pch.h"
 #include "core/providers/cuda/qmoe_session_controller.h"
@@ -152,12 +153,17 @@ class CUDAExecutionProvider : public IExecutionProvider {
     return qmoe_controller_;
   }
 
+  const std::shared_ptr<onnxruntime::cuda::KvBlockStore>& GetKvBlockStore() const {
+    return kv_block_store_;
+  }
+
  private:
   mutable std::mutex captured_host_buffers_mutex_;
   mutable std::vector<std::shared_ptr<void>> captured_host_buffers_;
   void RegisterSharedExpertBridgeOutputs(const onnxruntime::GraphViewer& graph,
                                          const std::vector<std::unique_ptr<ComputeCapability>>& capabilities) const;
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> qmoe_controller_;
+  std::shared_ptr<onnxruntime::cuda::KvBlockStore> kv_block_store_;
   std::shared_ptr<SessionBudgetAccount> session_budget_account_;
 
   mutable std::mutex model_path_mutex_;

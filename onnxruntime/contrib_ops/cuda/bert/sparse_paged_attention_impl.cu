@@ -53,7 +53,10 @@ __global__ void SparsePagedAttentionSplitKernel(
     int current_value_stride, float scale, float softcap,
     int local_window_size, bool is_causal, bool local_plus_selected,
     bool selected_from_auxiliary, bool auxiliary_kv_shared, bool k_per_channel,
-    bool v_per_channel, int num_splits) {
+    bool v_per_channel, int num_splits,
+    const TCACHE* key_cache_host, const TCACHE* value_cache_host, int num_host_blocks) {
+  const int64_t dev_slots = static_cast<int64_t>(num_blocks) * block_size;
+  const int total_blocks = num_blocks + (key_cache_host != nullptr ? num_host_blocks : 0);
   const int64_t token_head_id = blockIdx.x;
   const int head_id = static_cast<int>(token_head_id % num_heads);
   const int token_id = static_cast<int>(token_head_id / num_heads);
@@ -161,25 +164,26 @@ __global__ void SparsePagedAttentionSplitKernel(
                                                   logical_position % block_size
                                             : -1;
             const int64_t slot = slot_mapping == nullptr ? mapped_slot : slot_mapping[current_token];
-            if (physical_block >= 0 && physical_block < num_blocks) {
-              if (slot >= 0 && static_cast<int64_t>(slot) < cache_capacity) {
+            if (slot >= 0) {
+              if (physical_block >= 0 && physical_block < num_blocks && static_cast<int64_t>(slot) < cache_capacity) {
                 if constexpr (std::is_same<TCACHE, int8_t>::value) {
                   // Read back the quantized row so current and past tokens have identical semantics.
                   candidate_ref = slot;
                 } else {
                   candidate_ref = kSparsePagedAttentionDirectCandidate + current_token;
                 }
-              } else if (slot < 0 && mapped_slot >= 0 && mapped_slot < cache_capacity) {
-                // A suppressed write can denote a prefix-cache hit; read its logical cache row.
-                candidate_ref = mapped_slot;
               }
+            } else if (physical_block >= 0 && physical_block < total_blocks) {
+              // A suppressed write can denote a prefix-cache hit; read its logical cache row from whichever tier
+              // holds the mapped block (the write target and the read page are resolved independently).
+              candidate_ref = mapped_slot;
             }
           } else {
             const int logical_block = logical_position / block_size;
             if (logical_block < max_num_blocks_per_seq) {
               const int physical_block =
                   block_table[static_cast<int64_t>(batch_id) * max_num_blocks_per_seq + logical_block];
-              if (physical_block >= 0 && physical_block < num_blocks) {
+              if (physical_block >= 0 && physical_block < total_blocks) {
                 candidate_ref = static_cast<int64_t>(physical_block) * block_size + logical_position % block_size;
               }
             }
@@ -212,11 +216,14 @@ __global__ void SparsePagedAttentionSplitKernel(
             dot += query_shared[c] * SparseActivationValue(current_key[current_base + c]);
           }
         } else {
+          const bool from_host = (key_cache_host != nullptr && candidate_location >= dev_slots);
+          const int64_t tier_slot = from_host ? (candidate_location - dev_slots) : candidate_location;
+          const TCACHE* k_src = from_host ? key_cache_host : key_cache;
           const int64_t cache_base =
-              (candidate_location * kv_num_heads + kv_head_id) * head_size;
+              (tier_slot * kv_num_heads + kv_head_id) * head_size;
           const int scale_base = kv_head_id * head_size;
           for (int c = lane_id; c < head_size; c += 32) {
-            dot += query_shared[c] * SparseCacheValue(key_cache[cache_base + c], k_scale,
+            dot += query_shared[c] * SparseCacheValue(k_src[cache_base + c], k_scale,
                                                       scale_base + c, k_per_channel);
           }
         }
@@ -302,9 +309,12 @@ __global__ void SparsePagedAttentionSplitKernel(
             const int64_t current_base = candidate_location * current_value_stride + kv_head_id * head_size;
             value_sum += logits[index] * SparseActivationValue(current_value[current_base + c]);
           } else {
+            const bool from_host = (value_cache_host != nullptr && candidate_location >= dev_slots);
+            const int64_t tier_slot = from_host ? (candidate_location - dev_slots) : candidate_location;
+            const TCACHE* v_src = from_host ? value_cache_host : value_cache;
             const int64_t cache_base =
-                (candidate_location * kv_num_heads + kv_head_id) * head_size;
-            value_sum += logits[index] * SparseCacheValue(value_cache[cache_base + c], v_scale,
+                (tier_slot * kv_num_heads + kv_head_id) * head_size;
+            value_sum += logits[index] * SparseCacheValue(v_src[cache_base + c], v_scale,
                                                           kv_head_id * head_size + c, v_per_channel);
           }
         }
@@ -340,9 +350,12 @@ __global__ void SparsePagedAttentionSplitKernel(
           const int64_t current_base = candidate_location * current_value_stride + kv_head_id * head_size;
           value_sum += logits[index] * SparseActivationValue(current_value[current_base + c]);
         } else {
+          const bool from_host = (value_cache_host != nullptr && candidate_location >= dev_slots);
+          const int64_t tier_slot = from_host ? (candidate_location - dev_slots) : candidate_location;
+          const TCACHE* v_src = from_host ? value_cache_host : value_cache;
           const int64_t cache_base =
-              (candidate_location * kv_num_heads + kv_head_id) * head_size;
-          value_sum += logits[index] * SparseCacheValue(value_cache[cache_base + c], v_scale,
+              (tier_slot * kv_num_heads + kv_head_id) * head_size;
+          value_sum += logits[index] * SparseCacheValue(v_src[cache_base + c], v_scale,
                                                         kv_head_id * head_size + c, v_per_channel);
         }
       }
@@ -458,7 +471,8 @@ Status SparseQkvToContext(
     const T* auxiliary_key, const T* auxiliary_value, const int* auxiliary_lengths,
     int auxiliary_capacity, int auxiliary_num_heads, SparseAttentionMode attention_mode,
     SelectedKvSource selected_kv_source, bool auxiliary_kv_shared,
-    float* partial_out, float* partial_max, float* partial_sum, int num_splits) {
+    float* partial_out, float* partial_max, float* partial_sum, int num_splits,
+    const TCACHE* key_cache_host, const TCACHE* value_cache_host, int num_host_blocks) {
   const size_t shared_memory_bytes = GetSparsePagedAttentionSharedMemoryBytes(parameters.head_size);
   if (shared_memory_bytes > static_cast<size_t>(device_prop.sharedMemPerBlock)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -501,7 +515,8 @@ Status SparseQkvToContext(
       attention_mode == SparseAttentionMode::kLocalPlusSelected,
       selected_kv_source == SelectedKvSource::kAuxiliary, auxiliary_kv_shared,
       parameters.k_quant_type == KVQuantizationType::PER_CHANNEL,
-      parameters.v_quant_type == KVQuantizationType::PER_CHANNEL, num_splits);
+      parameters.v_quant_type == KVQuantizationType::PER_CHANNEL, num_splits,
+      key_cache_host, value_cache_host, num_host_blocks);
   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
   if (num_splits > 1) {
@@ -519,7 +534,7 @@ Status SparseQkvToContext(
       const cudaDeviceProp&, Stream*, contrib::PagedAttentionParameters&,    \
       PagedAttentionData<T, TCACHE>&, const int*, const int*, int, const T*, \
       const T*, const int*, int, int, SparseAttentionMode, SelectedKvSource, \
-      bool, float*, float*, float*, int);
+      bool, float*, float*, float*, int, const TCACHE*, const TCACHE*, int);
 
 INSTANTIATE_SPARSE_PAGED_ATTENTION(half, half)
 INSTANTIATE_SPARSE_PAGED_ATTENTION(BFloat16, BFloat16)

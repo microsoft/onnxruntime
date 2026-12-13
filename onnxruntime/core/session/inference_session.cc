@@ -60,6 +60,9 @@
 #if defined(ORT_ENABLE_GQA_VALUE_LAYOUT)
 #include "core/optimizer/gqa_value_layout_transformer.h"
 #endif
+#if !defined(ORT_MINIMAL_BUILD)
+#include "core/optimizer/kv_cache_layout_transformer.h"
+#endif
 #include "core/optimizer/layout_transformation/layout_transformation.h"
 #include "core/optimizer/insert_cast_transformer.h"
 #include "core/optimizer/qdq_transformer/ensure_unique_dq_for_node_unit.h"
@@ -1810,6 +1813,15 @@ common::Status InferenceSession::TransformGraph(onnxruntime::Graph& graph, bool 
   }
 #endif
 
+#if !defined(ORT_MINIMAL_BUILD)
+  if (HasKvCacheLayoutConfig(session_options_.config_options)) {
+    KvCacheLayoutConfig kv_layout_cfg;
+    ORT_RETURN_IF_ERROR_SESSIONID_(ParseKvCacheLayoutConfig(session_options_.config_options, kv_layout_cfg));
+    KvCacheLayoutTransformer kv_layout_transformer(std::move(kv_layout_cfg), execution_providers_.GetIds());
+    ORT_RETURN_IF_ERROR_SESSIONID_(apply_transformer_once(kv_layout_transformer, *session_logger_, graph));
+  }
+#endif
+
   // if saving model to ORT format we only assign nodes a custom EP can handle and don't compile them.
   // we do this to preserve the original nodes in the model but prevent optimizers from changing them.
   // at runtime, the ORT format model will re-do the partitioning/compilation of these nodes, which may change
@@ -3125,6 +3137,17 @@ common::Status InferenceSession::Initialize() {
         "session.strict_workspace_verification is not supported when loading an ORT format model because "
         "partition-time workspace reservations are not serialized in the model. Load the ONNX model to use "
         "strict workspace verification.");
+#endif
+
+#if !defined(ORT_MINIMAL_BUILD)
+    // The KV cache format / streaming graph rewrite runs only when an ONNX model is transformed, so these options
+    // would be silently ignored for an ORT format model. Models saved in ORT format with these options already
+    // carry the rewritten graph and load without them.
+    ORT_RETURN_IF(loading_ort_format && HasKvCacheLayoutConfig(session_options_.config_options),
+                  "session.kv_cache.* KV cache format and streaming options (preset, format_k/v, granularity_k/v, "
+                  "layer_format.*, streamed_inputs) are not supported when loading an ORT format model, because the "
+                  "graph rewrite they request is not applied to ORT format models. Load the ONNX model, or save the "
+                  "ORT format model with these options set and load it without them.");
 #endif
 
     if (!loading_ort_format) {

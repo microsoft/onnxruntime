@@ -33,6 +33,7 @@
 #include <cublas_v2.h>
 #include <cudnn.h>
 #include "core/providers/cuda/bounded_pinned_pool.h"
+#include "core/providers/cuda/kv_block_store.h"
 #include "core/providers/cuda/qmoe_session_controller.h"
 #include "core/providers/cuda/shared_inc/cuda_call.h"
 #include "core/providers/cuda/cudnn_loader.h"
@@ -549,6 +550,7 @@ struct CudaKernelAdapterRuntimeConfig {
   std::shared_ptr<onnxruntime::cuda::BoundedPinnedPool> qmoe_pinned_pool;
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> qmoe_controller =
       std::make_shared<onnxruntime::cuda::QMoESessionController>();
+  std::shared_ptr<onnxruntime::cuda::KvBlockStore> kv_block_store;
 
   void RetainBufferForGraphCapture(std::shared_ptr<void> buffer) {
     std::lock_guard<std::mutex> lock(captured_host_buffers_mutex);
@@ -797,6 +799,11 @@ inline void SetCudaKernelAdapterRuntimeConfigForProvider(
     if (init_config.qmoe_controller && init_config.qmoe_controller->BudgetAccount()) {
       config->qmoe_controller->SetBudgetAccount(init_config.qmoe_controller->BudgetAccount());
     }
+  }
+  if (init_config.kv_block_store && init_config.kv_block_store->DeviceId() == init_config.device_id) {
+    config->kv_block_store = init_config.kv_block_store;
+  } else {
+    config->kv_block_store = std::make_shared<onnxruntime::cuda::KvBlockStore>(init_config.device_id, config->qmoe_controller);
   }
   PL_CUDA_CALL_THROW(cudaGetDeviceProperties(&config->device_prop, config->device_id));
 }
@@ -1348,6 +1355,10 @@ class CudaKernel : public OpKernel {
 
   inline std::shared_ptr<onnxruntime::cuda::QMoESessionController> GetQMoESessionController() const {
     return runtime_config_->qmoe_controller;
+  }
+
+  inline std::shared_ptr<onnxruntime::cuda::KvBlockStore> GetKvBlockStore() const {
+    return runtime_config_->kv_block_store;
   }
 
   template <typename T>
