@@ -2518,8 +2518,9 @@ __global__ void __launch_bounds__(kThreads, 2)
   constexpr int kLen = kHidden / 2;
   constexpr int kKIters = kLen / 128;  // 128 K rows (8 warps x 16) per MMA step
   constexpr int kInjectIters = kLen / kThreads;
-  constexpr int kColBlocks = kRank / 64;  // blockIdx.x == kColBlocks is the inject CTA
-  constexpr int kDownPre = kRank == 256 ? 4 : 2;
+  constexpr int kColBlock = 32;            // 32 rank columns per CTA (4 cols/lane -> 32B full sector/row)
+  constexpr int kColBlocks = kRank / kColBlock;  // blockIdx.x == kColBlocks is the inject CTA
+  constexpr int kDownPre = 2;
   constexpr int64_t K = static_cast<int64_t>(kBranches) * kHidden;
 
   const int j = static_cast<int>(blockIdx.x);
@@ -2534,14 +2535,20 @@ __global__ void __launch_bounds__(kThreads, 2)
   const int h0 = piece * kLen;
   const int64_t k0 = static_cast<int64_t>(c) * kHidden + h0;
   const bool is_inject = (j == kColBlocks);
-  const int col0 = j * 64 + g * 8;
+  const int col0 = j * kColBlock + g * 4;
 
   __shared__ __align__(16) uint16_t xs[kRows][kLen + 8];
   __shared__ __align__(16) uint4 wsm_inj[kLen * kBranches / 8];
   __shared__ float sq_red[8][kRows];
-  static_assert(sizeof(xs) >= sizeof(float) * 8 * kRows * 64, "xs is reused for the MMA reduction");
+  static_assert(sizeof(xs) >= sizeof(float) * 8 * kRows * kColBlock, "xs is reused for the MMA reduction");
 
   GridTrigger();
+
+  auto load_q = [](const int8_t* q) { return make_uint2(__ldcg(reinterpret_cast<const unsigned int*>(q)), 0u); };
+  auto load_sc = [&](int64_t row) {
+    const uint2 v = __ldg(reinterpret_cast<const uint2*>(w_down_scale + (row >> 5) * kRank + col0));
+    return make_uint4(v.x, v.y, 0u, 0u);
+  };
 
   uint2 qp_pre[kDownPre][4] = {};
   uint4 sc_pre[kDownPre] = {};
@@ -2551,11 +2558,11 @@ __global__ void __launch_bounds__(kThreads, 2)
     for (int it = 0; it < kDownPre; ++it) {
       const int64_t row_abs = k0 + r_k0 + it * 128;
       const int8_t* qb = w_down_q8 + row_abs * kRank + col0;
-      sc_pre[it] = __ldg(reinterpret_cast<const uint4*>(w_down_scale + (row_abs >> 5) * kRank + col0));
-      qp_pre[it][0] = __ldcg(reinterpret_cast<const uint2*>(qb));
-      qp_pre[it][1] = __ldcg(reinterpret_cast<const uint2*>(qb + kRank));
-      qp_pre[it][2] = __ldcg(reinterpret_cast<const uint2*>(qb + 8 * kRank));
-      qp_pre[it][3] = __ldcg(reinterpret_cast<const uint2*>(qb + 9 * kRank));
+      sc_pre[it] = load_sc(row_abs);
+      qp_pre[it][0] = load_q(qb);
+      qp_pre[it][1] = load_q(qb + kRank);
+      qp_pre[it][2] = load_q(qb + 8 * kRank);
+      qp_pre[it][3] = load_q(qb + 9 * kRank);
     }
   } else {
     for (int q = tid; q < kLen * kBranches / 8; q += kThreads) {
@@ -2647,43 +2654,43 @@ __global__ void __launch_bounds__(kThreads, 2)
   __syncthreads();
 
   if (!is_inject) {
-    float acc[4][4] = {};
+    // 2-deep register software pipeline: qp_pre[0..1] were issued before GridWait(); while consuming iteration `it`,
+    // prefetch iteration `it + 2` so DRAM latency is hidden with minimal register pressure.
+    float acc[2][4] = {};
 #pragma unroll
     for (int it = 0; it < kKIters; ++it) {
-      const int r_k0 = (it * 8 + warp) * 16 + 2 * t;
-      uint2 q0, q1, q2, q3;
-      uint4 scu;
-      if (it < kDownPre) {
-        q0 = qp_pre[it][0];
-        q1 = qp_pre[it][1];
-        q2 = qp_pre[it][2];
-        q3 = qp_pre[it][3];
-        scu = sc_pre[it];
-      } else {
-        const int64_t row_abs = k0 + r_k0;
-        const int8_t* qb = w_down_q8 + row_abs * kRank + col0;
-        scu = __ldg(reinterpret_cast<const uint4*>(w_down_scale + (row_abs >> 5) * kRank + col0));
-        q0 = __ldcg(reinterpret_cast<const uint2*>(qb));
-        q1 = __ldcg(reinterpret_cast<const uint2*>(qb + kRank));
-        q2 = __ldcg(reinterpret_cast<const uint2*>(qb + 8 * kRank));
-        q3 = __ldcg(reinterpret_cast<const uint2*>(qb + 9 * kRank));
+      const int cur = it & 1;
+      const uint2 q0 = qp_pre[cur][0];
+      const uint2 q1 = qp_pre[cur][1];
+      const uint2 q2 = qp_pre[cur][2];
+      const uint2 q3 = qp_pre[cur][3];
+      const uint4 scu = sc_pre[cur];
+      if (it + 2 < kKIters) {
+        const int64_t next_row = k0 + ((it + 2) * 8 + warp) * 16 + 2 * t;
+        const int8_t* qb = w_down_q8 + next_row * kRank + col0;
+        sc_pre[cur] = load_sc(next_row);
+        qp_pre[cur][0] = load_q(qb);
+        qp_pre[cur][1] = load_q(qb + kRank);
+        qp_pre[cur][2] = load_q(qb + 8 * kRank);
+        qp_pre[cur][3] = load_q(qb + 9 * kRank);
       }
+      const int r_k0 = (it * 8 + warp) * 16 + 2 * t;
       float sc[8];
       UnpackHc8Scales8(scu, sc);
       const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&xs[g][r_k0]);
       const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&xs[g][r_k0 + 8]);
 #pragma unroll
-      for (int mma_j = 0; mma_j < 4; ++mma_j) {
+      for (int mma_j = 0; mma_j < 2; ++mma_j) {
         uint32_t a[4];
         BuildHc8MmaTileA(q0, q1, q2, q3, sc, mma_j, a);
         HcMma16816Bf16(acc[mma_j], a, b0, b1);
       }
     }
     __syncthreads();
-    float (*red)[kRows][64] = reinterpret_cast<float (*)[kRows][64]>(xs);
+    float (*red)[kRows][kColBlock] = reinterpret_cast<float (*)[kRows][kColBlock]>(xs);
 #pragma unroll
-    for (int mma_j = 0; mma_j < 4; ++mma_j) {
-      const int c_local = g * 8 + 2 * mma_j;
+    for (int mma_j = 0; mma_j < 2; ++mma_j) {
+      const int c_local = g * 4 + 2 * mma_j;
       red[warp][2 * t][c_local] = acc[mma_j][0];
       red[warp][2 * t + 1][c_local] = acc[mma_j][1];
       red[warp][2 * t][c_local + 1] = acc[mma_j][2];
@@ -2691,15 +2698,10 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
     __syncthreads();
     const int r_out = warp;
-    const int c_out = lane * 2;
-    float v0 = 0.0f, v1 = 0.0f;
+    float v = 0.0f;
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
-      v0 += red[q][r_out][c_out];
-      v1 += red[q][r_out][c_out + 1];
-    }
-    *reinterpret_cast<float2*>(partial + (r_out * 8 + s) * p.partial_stride + j * 64 + c_out) =
-        make_float2(v0, v1);
+    for (int q = 0; q < 8; ++q) v += red[q][r_out][lane];
+    partial[(r_out * 8 + s) * p.partial_stride + j * kColBlock + lane] = v;
   } else {
     const __nv_bfloat16* wi = reinterpret_cast<const __nv_bfloat16*>(wsm_inj);
     float a[kRows][kBranches] = {};
@@ -2798,6 +2800,20 @@ __global__ void __launch_bounds__(kThreads, 2)
 
   GridWait();
 
+  // Overlap epilogue streams / inv_rms loads with the partial reduction and MMA loop.
+  float ep_x[2][2];
+  float ep_inv[2];
+#pragma unroll
+  for (int rh = 0; rh < 2; ++rh) {
+    const int r_cur = r_ep + rh * 4;
+    ep_inv[rh] = __ldcg(inv_rms_in + r_cur * kBranches + b_ep);
+#pragma unroll
+    for (int ti_it = 0; ti_it < 2; ++ti_it) {
+      ep_x[ti_it][rh] = BitsToFloat<__nv_bfloat16>(__ldcg(reinterpret_cast<const uint16_t*>(
+          streams + static_cast<int64_t>(r_cur) * K + static_cast<int64_t>(b_ep) * kHidden + h0 + ti_it * 16 + hl_ep)));
+    }
+  }
+
   for (int idx = tid; idx < kRows * kRankQuads; idx += kThreads) {
     const int r = idx / kRankQuads;
     const int cq = (idx % kRankQuads) * 4;
@@ -2894,9 +2910,8 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll
       for (int q = 0; q < 4; ++q) v += red[red_ti][q][r_cur][red_col];
       const float my_s = Rnd<__nv_bfloat16>(SigmoidF32(Rnd<__nv_bfloat16>(v)));
-      const float xv = BitsToFloat<__nv_bfloat16>(__ldcg(reinterpret_cast<const uint16_t*>(
-          streams + static_cast<int64_t>(r_cur) * K + static_cast<int64_t>(b_ep) * kHidden + h_col)));
-      const float inv = __ldcg(inv_rms_in + r_cur * kBranches + b_ep);
+      const float xv = ep_x[ti_it][rh];
+      const float inv = ep_inv[rh];
       const float my_n = Rnd<__nv_bfloat16>(xv * inv * nw);
       float sum = 0.0f;
 #pragma unroll
@@ -2965,7 +2980,7 @@ Status LaunchFusedTc8Hc8(bool use_pdl, cudaStream_t stream,
   }();
   (void)carveout_set;
   use_pdl = use_pdl && IsTc8Hc8ProgrammaticLaunchAvailable<kHidden, kRank>();
-  const dim3 down_grid(kRank / 64 + 1, 8, 1);
+  const dim3 down_grid(kRank / 32 + 1, 8, 1);
   const dim3 up_grid(kHidden / 32, 1, 1);
   const auto* down_sc = static_cast<const half*>(tensors.down_scale_f16);
   const auto* up_sc = static_cast<const half*>(tensors.up_scale_f16);
