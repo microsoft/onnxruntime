@@ -332,6 +332,11 @@ class MatMulNBits final : public CudaKernel {
                                      FpAIntBPackingSmForKernel() == 80;
     short_gemm_ = short_gemm == "1" && short_gemm_shape_ok;
     short_gemm_auto_ = short_gemm.empty() && short_gemm_shape_ok;
+    const std::string w8a8_prefill_opt =
+        ResolveFpAIntBConfigOrEnv(info, "ep.cuda.matmul_nbits_w8a8_prefill", "ORT_MATMUL_NBITS_W8A8_PREFILL");
+    ORT_ENFORCE(w8a8_prefill_opt.empty() || w8a8_prefill_opt == "0" || w8a8_prefill_opt == "1",
+                "Invalid MatMulNBits W8A8 prefill option '", w8a8_prefill_opt, "': expected 0 or 1.");
+    w8a8_prefill_ = (w8a8_prefill_opt == "1");
     m_chunk_size_ = ParseMatMulNBitsMChunkSize(ResolveFpAIntBConfigOrEnv(
         info, kOrtSessionOptionsCudaMatMulNBitsMChunkSize, kMChunkSizeEnvVar));
     m_chunk_size_ = static_cast<int>(FpAIntBProfileSafeMCap(m_chunk_size_));
@@ -525,11 +530,13 @@ class MatMulNBits final : public CudaKernel {
   int64_t N_;
   int64_t block_size_;
   int64_t nbits_;
-  // MatMulNBits accuracy_level: 4 is the only level that permits INT8 activations.
+  // MatMulNBits accuracy_level: 4 permits INT8 activations without a session opt-in.
   int64_t accuracy_level_{0};
   // ORT_FPA_INTB_W8A8_MIN_M: minimum M for the W8A8 INT8 prefill path; -1 keeps the per-architecture default.
   int w8a8_min_m_env_{ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_W8A8_MIN_M", -1)};
   bool fp_a_int_b_debug_{ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_DEBUG", 0) != 0};
+  // ep.cuda.matmul_nbits_w8a8_prefill: opt-in to SM120 W8A8 INT8 TC prefill even when accuracy_level is 0 (default).
+  bool w8a8_prefill_{false};
   int sm_{0};
   bool column_wise_quant_blk_{true};
 
