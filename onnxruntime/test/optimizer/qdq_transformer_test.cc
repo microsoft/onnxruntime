@@ -7322,6 +7322,44 @@ TEST(QDQTransformerTests, WeightBiasQuantization_NonNegativeAxisWithUnknownWeigh
                                         pre_graph_checker, post_graph_checker));
 }
 
+// In a float16 model, bias / (input_scale * weight_scale) can exceed the float16 range (65504). Quantizing the bias
+// in float16 turns it into inf before the cast to int32, so WeightBiasQuantization must leave such a node alone.
+TEST(QDQTransformerTests, WeightBiasQuantization_Conv_Float16Bias) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    NodeArg* input_arg = builder.MakeInput<uint8_t>({1, 3, 4, 4}, std::numeric_limits<uint8_t>::min(),
+                                                    std::numeric_limits<uint8_t>::max());
+    NodeArg* weight_arg = builder.MakeInitializer<int8_t>({4, 3, 1, 1}, -127, 127);
+    NodeArg* bias_arg = builder.MakeInitializer<MLFloat16>({4}, std::vector<MLFloat16>(4, MLFloat16(1.0f)));
+    NodeArg* input_dq_arg = builder.MakeIntermediate();
+    NodeArg* weight_dq_arg = builder.MakeIntermediate();
+    NodeArg* conv_arg = builder.MakeIntermediate();
+    NodeArg* output_arg = builder.MakeOutput();
+
+    builder.AddDequantizeLinearNode<uint8_t, MLFloat16>(input_arg, MLFloat16(0.01f), static_cast<uint8_t>(0),
+                                                        input_dq_arg);
+    builder.AddDequantizeLinearNode<int8_t, MLFloat16>(weight_arg, MLFloat16(0.001f), static_cast<int8_t>(0),
+                                                       weight_dq_arg);
+    builder.AddNode("Conv", {input_dq_arg, weight_dq_arg, bias_arg}, {conv_arg});
+    builder.AddQuantizeLinearNode<uint8_t, MLFloat16>(conv_arg, MLFloat16(0.05f), static_cast<uint8_t>(0),
+                                                      output_arg);
+  };
+
+  auto check_transformed_graph = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["DequantizeLinear"], 2);
+    EXPECT_EQ(op_to_count["Div"], 0);
+  };
+
+  TransformerTester(build_test_case,
+                    check_transformed_graph,
+                    TransformerLevel::Default,
+                    TransformerLevel::Level1,
+                    /*opset_version=*/19,
+                    /*per_sample_tolerance=*/0.0,
+                    /*relative_per_sample_tolerance=*/0.0,
+                    /*transformer=*/std::make_unique<WeightBiasQuantization>());
+}
+
 TEST(QDQTransformerTests, WeightBiasQuantization_Gemm_Weight_Bias) {
   auto test_case = [](bool use_contrib_qdq) {
     auto build_test_case = [&](ModelTestBuilder& builder) {
