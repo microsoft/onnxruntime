@@ -1406,9 +1406,10 @@ bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context
   // Up to 8 tokens, or 16 with a local window if the score tile fits in workgroup storage.
   const uint32_t tokens = static_cast<uint32_t>(q_tokens);
   const uint32_t max_tokens = local_window_size > 0 ? 16u : 8u;
+  const uint32_t valid_rows = tokens * static_cast<uint32_t>(n_reps);
   const uint32_t row_groups = kPagedDecodeMatrixWorkgroupSize / static_cast<uint32_t>(head_size / 4);
-  const uint32_t rows_per_thread = (tokens * static_cast<uint32_t>(n_reps) + row_groups - 1u) / row_groups;
-  if (tokens > max_tokens || rows_per_thread > 8 || block_size % kPagedDecodeMatrixKeyTile != 0) {
+  const uint32_t rows_per_thread = (valid_rows + row_groups - 1u) / row_groups;
+  if (tokens > max_tokens || rows_per_thread > 12 || block_size % kPagedDecodeMatrixKeyTile != 0) {
     return false;
   }
   if (!context.HasFeature(wgpu::FeatureName::Subgroups) ||
@@ -1417,9 +1418,12 @@ bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context
                                                                  8, 8, 8, 32, false}})) {
     return false;
   }
-  // Score tile plus row max, sum and scale, each with a spare row.
+  // Scores, row max, sum and scale of the valid rows plus a spare row, and the QK staging tile.
   const auto& limits = context.DeviceLimits();
-  const size_t storage = (tokens * 8u + 1u) * (kPagedDecodeMatrixKeyTile + 3u) * sizeof(float);
+  const size_t storage =
+      ((static_cast<size_t>(valid_rows) + 1u) * (kPagedDecodeMatrixKeyTile + 3u) +
+       8u * kPagedDecodeMatrixKeyTile) *
+      sizeof(float);
   return limits.maxComputeWorkgroupStorageSize >= storage &&
          limits.maxComputeInvocationsPerWorkgroup >= kPagedDecodeMatrixWorkgroupSize &&
          limits.maxComputeWorkgroupSizeX >= kPagedDecodeMatrixWorkgroupSize &&

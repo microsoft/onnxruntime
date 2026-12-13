@@ -3935,6 +3935,9 @@ TEST(PagedAttention, WebGpu_Decode_TargetShape) {
       {2, 63, 256, true},         // rows on both sides of a key tile
       {5, 254, 256, true},        // rows on both sides of a split and page
       {5, 1000, 256, true},       // several splits
+      {8, 254, 256, true},        // most tokens, rows on both sides of a split and page
+      {8, 1000, 256, true},       // most tokens, several splits
+      {9, 254, 256, true},        // too many tokens, falls back
       {5, 254, 256, false},       // non-causal
       {3, 1022, 64, true},        // four pages per split
       {5, 254, 256, true, true},  // Q.K overflows f16
@@ -3966,8 +3969,8 @@ TEST(PagedAttention, WebGpu_Decode_DraftShape) {
       {2, 2303, 2048},   // window starts at a split and page edge
       {1, 4000, 2048},
       {10, 1054, 100},        // short window, starts cross a key tile
-      {15, 2100, 2048},       // most rows that fit in 32 KB of workgroup storage
-      {16, 2100, 2048},       // more rows than fit in 32 KB of workgroup storage
+      {16, 2100, 2048},       // most tokens with a window
+      {17, 2100, 2048},       // too many tokens, falls back
       {10, 1084, 126, true},  // causal, both ends of the window cross a key tile
   };
   for (const auto& call : calls) {
@@ -3993,7 +3996,7 @@ TEST(PagedAttention, WebGpu_Decode_RowsMatchSingleTokenCalls) {
     GTEST_SKIP() << "Only FlashAttentionPagedDecodeMatrix keeps rows identical across row counts.";
   }
   DecodeCase multi;
-  multi.tokens = 5;
+  multi.tokens = 8;
   multi.past = 253;
   multi.logical_blocks = 2;
   const auto probe = DecodeProbes(multi);
