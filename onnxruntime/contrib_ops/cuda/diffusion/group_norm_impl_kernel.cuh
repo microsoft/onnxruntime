@@ -60,7 +60,10 @@ inline __device__ Moments MergeMoments(const Moments& a, const Moments& b) {
   const float w = b.n * __frcp_rn(n);
   // The anchors are close to each other whenever the data is, so their difference is exact or nearly so.
   const float delta = (b.anchor - a.anchor) + (b.d - a.d);
-  return Moments{n, a.anchor, a.d + delta * w, a.m2 + b.m2 + delta * delta * a.n * w};
+  // a.n * w = a.n * b.n / n is at most n / 2, so delta * delta is the only factor that can overflow, and it does so only
+  // when the result does too. Multiplying by a.n before w would overflow early, for example for eight zeros merged with
+  // two values of 2^63, where M2 is 1.4e38 but delta * delta * 8 is not finite.
+  return Moments{n, a.anchor, a.d + delta * w, a.m2 + b.m2 + (delta * delta) * (a.n * w)};
 }
 
 struct GroupSums {
@@ -110,33 +113,77 @@ constexpr int32_t kGroupNormRowsPerChunk = 8;
 // in the group, or in the chunked path the thread's first value of the chunk. Then (anchor - mean)^2 <= M2 and the
 // conversion to M2 loses at most log2(n + 1) bits. An anchor shared by a whole tensor would not have this bound: with
 // a corner outlier as the anchor, every other value would sit at -outlier.
-template <typename T>
+//
+// The anchor has to be bit-identical to the value AddSkip / AddSkipBias produce for that element, including the order
+// of the additions and the FP16 rounding of every intermediate. Otherwise the anchor could be a value that is not among
+// the summed ones and the cancellation bound above would not hold. These helpers mirror the order of the vector
+// helpers below for every specialization; a lane of a half2 or float2 operation rounds like the scalar one.
+template <typename T, int ILP>
+inline __device__ T AddSkipValue(T x, T skip) {
+  return x + skip;
+}
+
+template <typename T, int ILP>
+inline __device__ T AddSkipBiasValue(T x, T skip, T bias) {
+  return x + skip + bias;
+}
+
+// The half2 and float2 AddSkipBias helpers add in a different order than the generic one.
+template <>
+inline __device__ half AddSkipBiasValue<half, 2>(half x, half skip, half bias) {
+  return (x + bias) + skip;
+}
+
+template <>
+inline __device__ float AddSkipBiasValue<float, 2>(float x, float skip, float bias) {
+  return x + (skip + bias);
+}
+
+template <typename T, int ILP>
 inline __device__ float GetChunkAnchor(const T* src, const T* skip, const T* bias, int32_t ni, int32_t row,
                                        int32_t hwc, int32_t c, int32_t channel, bool broadcast_skip) {
   const int64_t offset = static_cast<int64_t>(ni) * hwc + static_cast<int64_t>(row) * c + channel;
-  float anchor = static_cast<float>(src[offset]);
-  if (skip != nullptr) {
-    anchor += static_cast<float>(skip[broadcast_skip ? static_cast<int64_t>(ni) * c + channel : offset]);
-    if (bias != nullptr) {
-      anchor += static_cast<float>(bias[channel]);
-    }
+  if (skip == nullptr) {
+    return static_cast<float>(src[offset]);
   }
-  return anchor;
+  const T skip_value = skip[broadcast_skip ? static_cast<int64_t>(ni) * c + channel : offset];
+  if (bias == nullptr) {
+    return static_cast<float>(AddSkipValue<T, ILP>(src[offset], skip_value));
+  }
+  return static_cast<float>(AddSkipBiasValue<T, ILP>(src[offset], skip_value, bias[channel]));
+}
+
+// The differences to the anchor are scaled by 2^-16 before they are squared, which is exact for a power of two. A
+// difference can be up to twice the largest magnitude and a block adds up to kGroupNormMaxValuesPerAnchor squares of
+// it, so unscaled squares overflow for inputs around 2^63 whose plain sum of squares is still finite. The scale is
+// folded into the subtraction as fma(x, scale, -anchor * scale), which rounds exactly like (x - anchor) * scale, so it
+// costs no extra instruction. Sums and sums of squares below are in the scaled domain, and ToMoments() undoes the
+// scale; the mean offset gets 2^16 back and M2 gets 2^32.
+constexpr float kGroupNormShiftScale = 1.52587890625e-05F;  // 2^-16
+constexpr float kGroupNormMeanUnscale = 65536.F;            // 2^16
+constexpr float kGroupNormM2Unscale = 4294967296.F;         // 2^32
+
+// Count, anchor, mean offset and M2 from the scaled sum and sum of squares of n values around anchor.
+// M2 = sum_sq - sum^2 / n is non-negative in exact arithmetic (Cauchy-Schwarz); rounding can only push it a few ulps
+// of sum_sq below zero.
+inline __device__ Moments ToMoments(float n, float anchor, float scaled_sum, float scaled_sum_sq) {
+  const float d = scaled_sum * __frcp_rn(n);
+  return Moments{n, anchor, d * kGroupNormMeanUnscale, fmaxf(scaled_sum_sq - scaled_sum * d, 0.F) * kGroupNormM2Unscale};
 }
 
 template <int ILP>
-inline __device__ void AccumulateShifted(const float (&v)[ILP], float shift, float& sum, float& sum_sq) {
+inline __device__ void AccumulateShifted(const float (&v)[ILP], float scaled_shift, float& sum, float& sum_sq) {
 #pragma unroll
   for (int i = 0; i < ILP; i++) {
-    const float val = v[i] - shift;
+    const float val = fmaf(v[i], kGroupNormShiftScale, -scaled_shift);
     sum += val;
     sum_sq += val * val;
   }
 }
 
-inline __device__ void AccumulatePair(float a, float b, float shift, float& sum, float& sum_sq) {
-  const float x = a - shift;
-  const float y = b - shift;
+inline __device__ void AccumulatePair(float a, float b, float scaled_shift, float& sum, float& sum_sq) {
+  const float x = fmaf(a, kGroupNormShiftScale, -scaled_shift);
+  const float y = fmaf(b, kGroupNormShiftScale, -scaled_shift);
   sum += x + y;
   sum_sq += x * x + y * y;
 }
@@ -347,15 +394,12 @@ __global__ void GroupNormNHWCSumKernel(T* skip_workspace, float4* group_partials
       const int32_t chunk_end = min(chunk_begin + kGroupNormRowsPerChunk, hw_end);
       float sum = 0.F;
       float sum_sq = 0.F;
-      const float shift = GetChunkAnchor<T>(src, skip, bias, ni, chunk_begin, hwc, c, ci, broadcast_skip);
+      const float anchor = GetChunkAnchor<T, ILP>(src, skip, bias, ni, chunk_begin, hwc, c, ci, broadcast_skip);
       AccumulateRows<T, ILP>(skip_workspace, src, skip, bias, ni, ci, c, hwc, chunk_begin, chunk_end, broadcast_skip,
-                             shift, sum, sum_sq);
+                             anchor * kGroupNormShiftScale, sum, sum_sq);
 
-      // M2 = sum_sq - sum^2 / n is non-negative in exact arithmetic (Cauchy-Schwarz); rounding can only push it a few
-      // ulps of sum_sq below zero.
       const float chunk_n = static_cast<float>((chunk_end - chunk_begin) * ILP);
-      const float chunk_d = sum * __frcp_rn(chunk_n);
-      thread_moments = MergeMoments(thread_moments, Moments{chunk_n, shift, chunk_d, fmaxf(sum_sq - sum * chunk_d, 0.F)});
+      thread_moments = MergeMoments(thread_moments, ToMoments(chunk_n, anchor, sum, sum_sq));
     }
 
     // The data for the segmented merge.
@@ -374,9 +418,9 @@ __global__ void GroupNormNHWCSumKernel(T* skip_workspace, float4* group_partials
     float sum = 0.F;
     float sum_sq = 0.F;
     const int32_t group_first_channel = ci - cj;
-    const float shift = GetChunkAnchor<T>(src, skip, bias, ni, hw_begin, hwc, c, group_first_channel, broadcast_skip);
-    AccumulateRows<T, ILP>(skip_workspace, src, skip, bias, ni, ci, c, hwc, hw_begin, hw_end, broadcast_skip, shift,
-                           sum, sum_sq);
+    const float shift = GetChunkAnchor<T, ILP>(src, skip, bias, ni, hw_begin, hwc, c, group_first_channel, broadcast_skip);
+    AccumulateRows<T, ILP>(skip_workspace, src, skip, bias, ni, ci, c, hwc, hw_begin, hw_end, broadcast_skip,
+                           shift * kGroupNormShiftScale, sum, sum_sq);
 
     // The data for the summations.
     GroupSums inp{cj == 0 ? 1 : 0, sum, sum_sq};
@@ -405,11 +449,10 @@ __global__ void GroupNormNHWCSumKernel(T* skip_workspace, float4* group_partials
   if (gj < groups) {
     float4 moments = smem[threadIdx.x];
     if constexpr (!kChunked) {
-      // Turn the sums into (count, anchor, mean offset from the anchor, M2). M2 = sum_sq - sum^2 / n is non-negative in
-      // exact arithmetic (Cauchy-Schwarz); rounding can only push it a few ulps of sum_sq below zero.
-      const float n = static_cast<float>(hw_end - hw_begin) * channels_per_group;
-      const float d = moments.x * __frcp_rn(n);
-      moments = make_float4(n, moments.z, d, fmaxf(moments.y - moments.x * d, 0.F));
+      // Turn the scaled sums into (count, anchor, mean offset from the anchor, M2).
+      const Moments block = ToMoments(static_cast<float>(hw_end - hw_begin) * channels_per_group, moments.z, moments.x,
+                                      moments.y);
+      moments = make_float4(block.n, block.anchor, block.d, block.m2);
     }
     const int64_t group_index = static_cast<int64_t>(ni) * groups + gj;
     if (gridDim.y == 1) {

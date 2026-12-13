@@ -620,5 +620,101 @@ TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_ZeroCenteredCornerOutlier) {
   }
 }
 
+namespace {
+
+// One instance, hw = 1, 64 channels in 16 groups of four. Every group sees the same x, skip, bias and S, so the four
+// element patterns below are repeated 16 times. S is what the kernel adds up in its own order and precision, which is
+// given explicitly because the cases below depend on how x + skip + bias is rounded. gamma is 1 and beta is 0.
+template <typename TX>
+void RunSkipGroupNormCudaGroupPattern(const std::vector<float>& x_pattern, const std::vector<float>& skip_pattern,
+                                      const std::vector<float>& bias_pattern, const std::vector<float>& s_pattern,
+                                      float epsilon, float abs_error) {
+  constexpr int64_t channels = 64;
+  constexpr int64_t groups = 16;
+  const std::vector<int64_t> dims{1, 1, 1, channels};
+  const std::vector<int64_t> channel_dims{channels};
+
+  double mean = 0.0;
+  for (float v : s_pattern) {
+    mean += v;
+  }
+  mean /= 4.0;
+  double m2 = 0.0;
+  for (float v : s_pattern) {
+    m2 += (v - mean) * (v - mean);
+  }
+  const double inv_std = 1.0 / std::sqrt(m2 / 4.0 + epsilon);
+
+  auto repeat = [&](const std::vector<float>& pattern) {
+    std::vector<float> values;
+    for (int64_t g = 0; g < groups; ++g) {
+      values.insert(values.end(), pattern.begin(), pattern.end());
+    }
+    return values;
+  };
+  std::vector<float> y_pattern;
+  for (float v : s_pattern) {
+    y_pattern.push_back(static_cast<float>((v - mean) * inv_std));
+  }
+
+  OpTester test("SkipGroupNorm", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<float>("epsilon", epsilon);
+  test.AddAttribute<int64_t>("groups", groups);
+  test.AddAttribute<int64_t>("activation", 0);
+  test.AddAttribute<int64_t>("channels_last", 1);
+  test.AddInput<TX>("X", dims, GetTypedArray<TX>(repeat(x_pattern)));
+  test.AddInput<float>("gamma", channel_dims, std::vector<float>(channels, 1.0f));
+  test.AddInput<float>("beta", channel_dims, std::vector<float>(channels, 0.0f));
+  test.AddInput<TX>("skip", dims, GetTypedArray<TX>(repeat(skip_pattern)));
+  test.AddInput<TX>("bias", channel_dims, GetTypedArray<TX>(repeat(bias_pattern)));
+  test.AddOutput<TX>("Y", dims, GetTypedArray<TX>(repeat(y_pattern)), false, 0.0f, abs_error);
+  test.AddOutput<TX>("S", dims, GetTypedArray<TX>(repeat(s_pattern)), false, 0.0f, abs_error);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+}  // namespace
+
+// The anchor of a group has to be the value S the kernel adds up for that element, rounded in the same order. In FP32
+// the kernel computes x + (skip + bias): skip + bias rounds back to -2^60, so S = [0, 1, 1, 1]. The sum in the order
+// (x + skip) + bias would give 2^30, which is not one of the summed values and puts the anchor 2^30 away from them.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_AnchorFollowsSkipBiasRounding) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float big = std::ldexp(1.0f, 60);
+  RunSkipGroupNormCudaGroupPattern<float>({big, 1.0f, 1.0f, 1.0f}, {-big, 0.0f, 0.0f, 0.0f},
+                                          {std::ldexp(1.0f, 30), 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 1.0f, 1.0f},
+                                          1e-5f, 1e-3f);
+}
+
+// The FP16 kernel computes (x + bias) + skip with a rounding after each addition: 32768 + 8 rounds back to 32768 and S0
+// is 0, while (x + skip) + bias would give 8. The other values are about 1e-3, so an anchor of 8 loses all of their
+// variance, and epsilon is small enough for the variance to matter.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_AnchorFollowsHalfSkipBiasRounding) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float unit = std::ldexp(1.0f, -10);
+  RunSkipGroupNormCudaGroupPattern<MLFloat16>({32768.0f, unit, 2.0f * unit, 3.0f * unit}, {-32768.0f, 0.0f, 0.0f, 0.0f},
+                                              {8.0f, 0.0f, 0.0f, 0.0f}, {0.0f, unit, 2.0f * unit, 3.0f * unit}, 1e-9f,
+                                              0.02f);
+}
+
+// Same range as GroupNorm_Cuda_ExtremeMagnitudes, through x + skip + bias.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_ExtremeMagnitudes) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float magnitude = std::ldexp(1.0f, 63);
+  RunSkipGroupNormCudaGroupPattern<float>({magnitude, -magnitude, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+                                          {0.0f, 0.0f, 0.0f, 0.0f}, {magnitude, -magnitude, 0.0f, 0.0f}, 1e-5f, 1e-3f);
+}
+
 }  // namespace test
 }  // namespace onnxruntime

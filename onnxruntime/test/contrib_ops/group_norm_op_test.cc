@@ -1096,5 +1096,39 @@ TEST(GroupNormTest, GroupNorm_Cuda_ZeroCenteredCornerOutlier) {
   }
 }
 
+// [A, -A, 0, 0] per group with A = 2^63: the sum of squares is 2^127 and the variance 2^125, both finite in FP32. The
+// anchor is A, so the differences to it reach 2A and their squares are not finite unless they are scaled down.
+TEST(GroupNormTest, GroupNorm_Cuda_ExtremeMagnitudes) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const GroupNormCudaShape shape{1, 1, 1, 64, 16};
+  const float magnitude = std::ldexp(1.0f, 63);
+  std::vector<float> x(static_cast<size_t>(shape.channels), 0.0f);
+  for (size_t c = 0; c < x.size(); c += 4) {
+    x[c] = magnitude;
+    x[c + 1] = -magnitude;
+  }
+  RunGroupNormCuda<float>(shape, x, false, 1e-3f);
+}
+
+// 1023 hw blocks of two values per group, all zero except one row of 2^63. Merging the partials of eight zero rows with
+// the partial of that row gives M2 = 1.4e38, which is finite, but only if the merge does not multiply delta * delta by
+// the count before the weight.
+TEST(GroupNormTest, GroupNorm_Cuda_LargeDeltaFinalizeMerge) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const GroupNormCudaShape shape{1, 1023, 1, 64, 32};
+  const int64_t spike_row = 512;
+  std::vector<float> x(static_cast<size_t>(shape.height * shape.channels), 0.0f);
+  for (int64_t c = 0; c < shape.channels; ++c) {
+    x[static_cast<size_t>(spike_row * shape.channels + c)] = std::ldexp(1.0f, 63);
+  }
+  RunGroupNormCuda<float>(shape, x, false, 5e-3f);
+}
+
 }  // namespace test
 }  // namespace onnxruntime
