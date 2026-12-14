@@ -147,7 +147,11 @@ __device__ __forceinline__ void MbarWait(uint64_t* b, uint32_t parity) {
       "{\n"
       ".reg .pred done;\n"
       "wait_%=:\n"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
       "mbarrier.try_wait.parity.shared.b64 done, [%0], %1;\n"
+#else
+      "mbarrier.test_wait.parity.shared.b64 done, [%0], %1;\n"
+#endif
       "@!done bra wait_%=;\n"
       "}" ::"r"(SmemAddr(b)),
       "r"(parity)
