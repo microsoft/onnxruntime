@@ -78,6 +78,12 @@
       PROPERTIES COMPILE_FLAGS "/arch:AVX512"
     )
   endif()
+  if(NOT MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"))
+    set_source_files_properties(
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_neon.cc"
+      PROPERTIES COMPILE_FLAGS "-march=armv8.2-a+dotprod"
+    )
+  endif()
 
   if(onnxruntime_MINIMAL_BUILD)
     list(REMOVE_ITEM onnxruntime_cuda_contrib_ops_cc_srcs

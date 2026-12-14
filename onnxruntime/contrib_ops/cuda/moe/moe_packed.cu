@@ -5224,7 +5224,7 @@ Status DispatchMoEPackedCuda(
   if (params.num_rows == 0) return Status::OK();
   const int total_routes = params.num_rows * params.k;
   constexpr bool kIsBf16 = std::is_same<CudaT, __nv_bfloat16>::value;
-  const bool is_exl3 = gguf_quant::IsTrellisType(params.gate_type);
+  const bool is_exl3 = gguf_quant::IsTrellisMoEAnyType(params.gate_type);
   const bool use_tensor_cores = kIsBf16 && params.bf16_tc_supported && !is_exl3;
   static const bool use_allgpu_fused_topk =
       ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_ALLGPU_FUSED_TOPK", 1) != 0;
@@ -6781,7 +6781,7 @@ Status LaunchMoEPackedSimtTiles(
     const MoEPackedParams& params,
     CudaT* fc1_out,
     CudaT* fc2_out) {
-  if (gguf_quant::IsTrellisType(params.gate_type)) {
+  if (gguf_quant::IsTrellisMoEAnyType(params.gate_type)) {
     return LaunchMoEPackedExl3Tiles<CudaT>(stream, input, gate_bank, up_bank, down_bank, sorted_routes, tiles,
                                            d_num_tiles, launch_tiles, params, fc1_out, fc2_out);
   }
@@ -6932,7 +6932,7 @@ Status DispatchMoEPackedOffloadDecodeCuda(
   const int total_routes = eff_rows * params.k;
   const int max_tiles = total_routes;
   constexpr bool kIsBf16 = std::is_same<CudaT, __nv_bfloat16>::value;
-  const bool is_exl3 = gguf_quant::IsTrellisType(params.gate_type);
+  const bool is_exl3 = gguf_quant::IsTrellisMoEAnyType(params.gate_type);
   const int eff_uva_share = ((is_exl3 || (kIsBf16 && params.bf16_tc_supported)) &&
                              d_uva_gate_ptrs != nullptr && d_uva_up_ptrs != nullptr && d_uva_down_ptrs != nullptr)
                                 ? uva_share_256
@@ -7208,7 +7208,7 @@ Status DispatchMoEPackedPeerDecodeStepCuda(
   if (peer_resident_slots > 0 && peer_gate_bank != nullptr && peer_up_bank != nullptr && peer_down_bank != nullptr) {
     bool launched_tc = false;
     if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
-      if (params.bf16_tc_supported && !gguf_quant::IsTrellisType(params.gate_type)) {
+      if (params.bf16_tc_supported && !gguf_quant::IsTrellisMoEAnyType(params.gate_type)) {
         const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8),
                             static_cast<unsigned int>(max_tiles));
         if (!LaunchMoEPackedFc1Pipe(peer_stream, d_peer_input, peer_gate_bank, peer_up_bank, d_sorted_routes,
@@ -7674,18 +7674,18 @@ Status LaunchMoEPackedGroupTilesCuda(
     void* d_fc1_out,
     void* d_fc2_out) {
   if (max_tiles <= 0) return Status::OK();
-  if (gguf_quant::IsTrellisType(params.gate_type)) {
-    // The EXL3/CPTC kernels take tiles of any route count; prefill tiles dispatch the 32/64-route chunked-K path.
+  if (gguf_quant::IsTrellisMoEAnyType(params.gate_type)) {
+    // The EXL3/CPTC kernels take tiles of any route count; prefill tiles dispatch the 64-route chunked-K path.
     if (is_bf16) {
       return LaunchMoEPackedExl3Tiles<__nv_bfloat16>(
           stream, static_cast<const __nv_bfloat16*>(input), gate_bank, up_bank, down_bank, d_sorted_routes, d_tiles,
           d_num_tiles, max_tiles, params, static_cast<__nv_bfloat16*>(d_fc1_out),
-          static_cast<__nv_bfloat16*>(d_fc2_out), nullptr, nullptr, nullptr, use_prefill_tiles);
+          static_cast<__nv_bfloat16*>(d_fc2_out), nullptr, nullptr, nullptr, use_prefill_tiles, use_prefill_tiles);
     }
     return LaunchMoEPackedExl3Tiles<half>(
         stream, static_cast<const half*>(input), gate_bank, up_bank, down_bank, d_sorted_routes, d_tiles,
         d_num_tiles, max_tiles, params, static_cast<half*>(d_fc1_out), static_cast<half*>(d_fc2_out),
-        nullptr, nullptr, nullptr, use_prefill_tiles);
+        nullptr, nullptr, nullptr, use_prefill_tiles, use_prefill_tiles);
   }
   // 32-route prefill tiles exist only for the BF16 tensor-core kernels; SIMT kernels stage 8 routes per tile.
   ORT_RETURN_IF(use_prefill_tiles && !(is_bf16 && params.bf16_tc_supported),

@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -16,6 +17,76 @@
 namespace onnxruntime {
 namespace contrib {
 namespace trellis_quant {
+
+// Self-describing container format for kPackedTypeCptcInt8Var (141) 1D uint8 MoEPacked weight blobs:
+//   [CptcVarHeader (24 B)] [CptcVarExpertEntry x num_experts (16 B each)] [zero pad to 64 B] [expert slabs...]
+// Each expert slab is a standard fixed-rate CPTC expert slab [trellis tiles, suh fp16[K], svh fp16[N], 16B pad].
+inline constexpr uint32_t kCptcVarMagic = 0x56545043u;  // "CPTV" little-endian
+inline constexpr uint32_t kCptcVarVersion = 1u;
+inline constexpr size_t kCptcVarHeaderAlign = 64u;
+
+struct CptcVarHeader {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t num_experts;
+  uint32_t out_dim;
+  uint32_t in_dim;
+  uint32_t reserved;
+};
+static_assert(sizeof(CptcVarHeader) == 24, "CptcVarHeader must be 24 bytes");
+
+struct CptcVarExpertEntry {
+  uint64_t byte_offset;
+  uint32_t byte_length;
+  uint8_t packed_type;
+  uint8_t bits_code;
+  uint16_t pad;
+};
+static_assert(sizeof(CptcVarExpertEntry) == 16, "CptcVarExpertEntry must be 16 bytes");
+
+inline size_t CptcVarDataStart(uint32_t num_experts) {
+  const size_t raw = sizeof(CptcVarHeader) + static_cast<size_t>(num_experts) * sizeof(CptcVarExpertEntry);
+  return (raw + kCptcVarHeaderAlign - 1u) & ~(kCptcVarHeaderAlign - 1u);
+}
+
+inline int64_t CptcSlabRowBytes(int type, int64_t k, int64_t n) {
+  const int64_t base = gguf_quant::GgmlRowBytes(type, k);
+  if (base <= 0 || n <= 0) return -1;
+  int64_t side = (2 * k + 2 * n + n - 1) / n;
+  while ((n * (base + side)) % 16 != 0) ++side;
+  return base + side;
+}
+
+inline bool ParseCptcVarContainer(const uint8_t* data, size_t size_bytes, CptcVarHeader& out_hdr,
+                                  std::vector<CptcVarExpertEntry>& out_entries) {
+  if (data == nullptr || size_bytes < sizeof(CptcVarHeader)) return false;
+  std::memcpy(&out_hdr, data, sizeof(CptcVarHeader));
+  if (out_hdr.magic != kCptcVarMagic || out_hdr.version != kCptcVarVersion || out_hdr.reserved != 0u) return false;
+  if (out_hdr.num_experts == 0u || out_hdr.num_experts > 512u) return false;
+  if (out_hdr.out_dim == 0u || out_hdr.in_dim == 0u || (out_hdr.out_dim % 128u) != 0u || (out_hdr.in_dim % 128u) != 0u) {
+    return false;
+  }
+  const size_t data_start = CptcVarDataStart(out_hdr.num_experts);
+  if (size_bytes < data_start) return false;
+  out_entries.resize(out_hdr.num_experts);
+  std::memcpy(out_entries.data(), data + sizeof(CptcVarHeader),
+              static_cast<size_t>(out_hdr.num_experts) * sizeof(CptcVarExpertEntry));
+  for (uint32_t e = 0; e < out_hdr.num_experts; ++e) {
+    const auto& ent = out_entries[e];
+    if (!gguf_quant::IsCptcMoEType(ent.packed_type)) return false;
+    if (ent.bits_code != static_cast<uint8_t>(gguf_quant::TrellisBits(ent.packed_type))) return false;
+    const int64_t rb = CptcSlabRowBytes(ent.packed_type, out_hdr.in_dim, out_hdr.out_dim);
+    if (rb <= 0) return false;
+    const uint64_t expected_len = static_cast<uint64_t>(out_hdr.out_dim) * static_cast<uint64_t>(rb);
+    if (ent.byte_length != expected_len) return false;
+    if ((ent.byte_offset & 15u) != 0u) return false;
+    if (ent.byte_offset < data_start || ent.byte_offset > size_bytes ||
+        expected_len > size_bytes - ent.byte_offset) {
+      return false;
+    }
+  }
+  return true;
+}
 
 inline constexpr uint32_t kExl3Mul1Multiplier = 0x83DCD12Du;
 

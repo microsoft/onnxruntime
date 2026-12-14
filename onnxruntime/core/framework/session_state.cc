@@ -1819,8 +1819,43 @@ bool ValidateNodeForMoeOffload(const Node& node,
     }
     if (gw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
         (uw_tp && uw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8) ||
-        dw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
-        gw_tp->dims_size() != 3 || (uw_tp && uw_tp->dims_size() != 3) || dw_tp->dims_size() != 3) {
+        dw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8) {
+      out_reason = "MoEPacked expert weight inputs must be UINT8 tensors";
+      return false;
+    }
+    const int64_t gate_type = get_int_attr("gate_type", -1);
+    const int64_t up_type = get_int_attr("up_type", gate_type);
+    const int64_t down_type = get_int_attr("down_type", -1);
+    constexpr int64_t kPackedTypeCptcInt8Var = 141;
+    const bool is_var_cptc =
+        (gate_type == kPackedTypeCptcInt8Var || up_type == kPackedTypeCptcInt8Var || down_type == kPackedTypeCptcInt8Var);
+    if (is_var_cptc) {
+      if (gate_type != kPackedTypeCptcInt8Var || up_type != kPackedTypeCptcInt8Var ||
+          down_type != kPackedTypeCptcInt8Var || !has_separate_up) {
+        out_reason = "MoEPacked CPTC_INT8_VAR offload requires gate_type=up_type=down_type=141 and separate up weights";
+        return false;
+      }
+      if (gw_tp->dims_size() != 1 || uw_tp->dims_size() != 1 || dw_tp->dims_size() != 1 ||
+          gw_tp->dims(0) < 64 || uw_tp->dims(0) < 64 || dw_tp->dims(0) < 64) {
+        out_reason = "MoEPacked CPTC_INT8_VAR expert weight inputs must be 1D UINT8 container tensors";
+        return false;
+      }
+      for (size_t s_slot : {size_t{6}, size_t{7}}) {
+        if (mp_input_exists(s_slot)) {
+          const auto* stp = get_constant_initializer(input_defs[s_slot]->Name());
+          if (!stp || stp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT || stp->dims_size() != 1) {
+            out_reason = "MoEPacked scale input " + std::to_string(s_slot) + " must be a constant 1D FLOAT initializer";
+            return false;
+          }
+          if (graph_output_names.find(input_defs[s_slot]->Name()) != graph_output_names.end()) {
+            out_reason = "MoEPacked scale initializer '" + input_defs[s_slot]->Name() + "' is also a graph output";
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    if (gw_tp->dims_size() != 3 || (uw_tp && uw_tp->dims_size() != 3) || dw_tp->dims_size() != 3) {
       out_reason = "MoEPacked expert weight inputs must be 3D UINT8 tensors";
       return false;
     }

@@ -2659,6 +2659,145 @@ for out in outputs:
                 self.assertFalse(np.all(np.isfinite(bad[2])), "inf input row must stay non-finite")
                 np.testing.assert_array_equal(bad[1], out[1])
 
+    def test_cptc_moe_var_per_expert_full_gpu_and_offload(self):
+        """Verify kPackedTypeCptcInt8Var (141) per-expert variable-rate CPTC in full-GPU and offload modes."""
+        import struct
+        from onnx import numpy_helper
+
+        rng = np.random.default_rng(5158)
+        fc1_rates = [2, 2.5, 3, 3.5, 4, 1, 5, 6]
+        fc2_rates = [4, 3.5, 3, 2.5, 2, 3, 4, 2.5]
+        assert len(fc1_rates) == self.num_experts
+
+        def _bits_code(r):
+            if r == 2.5:
+                return 9
+            if r == 3.5:
+                return 10
+            return int(r)
+
+        def _pack_var(slabs, rates, k, n):
+            raw_hdr = 24 + len(slabs) * 16
+            data_start = (raw_hdr + 63) & ~63
+            pos = data_start
+            tbl = bytearray()
+            chunks = []
+            for s, r in zip(slabs, rates):
+                flat = np.ascontiguousarray(s, dtype=np.uint8).ravel()
+                tbl.extend(struct.pack("<QIBBH", pos, flat.size, _cptc_type(r), _bits_code(r), 0))
+                chunks.append(flat)
+                pos += flat.size
+            buf = np.zeros((pos,), dtype=np.uint8)
+            buf[:24] = np.frombuffer(struct.pack("<6I", 0x56545043, 1, len(slabs), n, k, 0), dtype=np.uint8)
+            buf[24 : 24 + len(tbl)] = np.frombuffer(tbl, dtype=np.uint8)
+            cur = data_start
+            for ch in chunks:
+                buf[cur : cur + ch.size] = ch
+                cur += ch.size
+            return buf
+
+        g_slabs, u_slabs, d_slabs = [], [], []
+        g_dense, u_dense, d_dense = [], [], []
+        for e in range(self.num_experts):
+            sg, wg = _make_cptc_moe_bank(rng, 1, fc1_rates[e], self.hidden, self.inter)
+            su, wu = _make_cptc_moe_bank(rng, 1, fc1_rates[e], self.hidden, self.inter)
+            sd, wd = _make_cptc_moe_bank(rng, 1, fc2_rates[e], self.inter, self.hidden)
+            g_slabs.append(sg[0]); u_slabs.append(su[0]); d_slabs.append(sd[0])
+            g_dense.append(wg[0]); u_dense.append(wu[0]); d_dense.append(wd[0])
+
+        g_var = _pack_var(g_slabs, fc1_rates, self.hidden, self.inter)
+        u_var = _pack_var(u_slabs, fc1_rates, self.hidden, self.inter)
+        d_var = _pack_var(d_slabs, fc2_rates, self.inter, self.hidden)
+        dense = (np.stack(g_dense), np.stack(u_dense), np.stack(d_dense))
+
+        def _make_var_model(dtype, as_initializers):
+            inputs = [
+                helper.make_tensor_value_info("X_f32", TensorProto.FLOAT, [None, self.hidden]),
+                helper.make_tensor_value_info("R_f32", TensorProto.FLOAT, [None, self.num_experts]),
+            ]
+            inits = []
+            if as_initializers:
+                inits = [
+                    numpy_helper.from_array(g_var, "G"),
+                    numpy_helper.from_array(u_var, "U"),
+                    numpy_helper.from_array(d_var, "D"),
+                ]
+            else:
+                inputs.extend([
+                    helper.make_tensor_value_info("G", TensorProto.UINT8, [None]),
+                    helper.make_tensor_value_info("U", TensorProto.UINT8, [None]),
+                    helper.make_tensor_value_info("D", TensorProto.UINT8, [None]),
+                ])
+            nodes = [
+                helper.make_node("Cast", ["X_f32"], ["X"], to=dtype),
+                helper.make_node("Cast", ["R_f32"], ["R"], to=dtype),
+                helper.make_node(
+                    "MoEPacked",
+                    ["X", "R", "G", "U", "D"],
+                    ["Y"],
+                    domain="com.microsoft",
+                    k=self.top_k,
+                    normalize_routing_weights=1,
+                    activation_type="swiglu",
+                    gate_type=141,
+                    up_type=141,
+                    down_type=141,
+                ),
+                helper.make_node("Cast", ["Y"], ["Y_f32"], to=TensorProto.FLOAT),
+            ]
+            graph = helper.make_graph(
+                nodes,
+                "cptc_var_moe",
+                inputs,
+                [helper.make_tensor_value_info("Y_f32", TensorProto.FLOAT, [None, self.hidden])],
+                inits,
+            )
+            return helper.make_model(
+                graph,
+                opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+            )
+
+        # 1) Full-GPU non-offload (both constant initializers and dynamic inputs, FP16 and BF16)
+        for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            for as_init in (True, False):
+                sess = _create_session(_make_var_model(dtype, as_init), "CUDAExecutionProvider")
+                for rows in (1, 5, 160, 300):
+                    with self.subTest(mode="full_gpu", dtype=dtype, as_init=as_init, rows=rows):
+                        x = rng.normal(0, 0.3, (rows, self.hidden)).astype(np.float32)
+                        logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                        feeds = {"X_f32": x, "R_f32": logits}
+                        if not as_init:
+                            feeds.update({"G": g_var, "U": u_var, "D": d_var})
+                        got = sess.run(None, feeds)[0]
+                        ref = _cptc_moe_reference(x, logits, *dense, self.top_k, dtype)
+                        rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                        self.assertLess(rel_rms, 2e-2)
+
+        # 2) Hybrid CPU/GPU offload (CPU-only resident=0 and hybrid resident=4, decode + streaming prefill)
+        avg_slot_bytes = (g_var.size + u_var.size + d_var.size) // self.num_experts
+        for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            model = _make_var_model(dtype, as_initializers=True)
+            for resident in (0, 4):
+                so = ort.SessionOptions()
+                so.add_session_config_entry("session.moe.offload.mode", "required")
+                so.add_session_config_entry("session.moe.offload.placement", "adaptive")
+                so.add_session_config_entry("session.moe.offload.cpu_execution", "auto")
+                so.add_session_config_entry("session.moe.offload.async_max_tokens", "16")
+                so.add_session_config_entry(
+                    "session.moe.offload.device_expert_bytes", str(resident * avg_slot_bytes + 4096)
+                )
+                sess = ort.InferenceSession(
+                    model.SerializeToString(), sess_options=so, providers=["CUDAExecutionProvider"]
+                )
+                for rows in (1, 3, 16, 96, 1100):
+                    with self.subTest(mode="offload", dtype=dtype, resident=resident, rows=rows):
+                        x = rng.normal(0, 0.4, (rows, self.hidden)).astype(np.float32)
+                        logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                        got = sess.run(None, {"X_f32": x, "R_f32": logits})[0]
+                        ref = _cptc_moe_reference(x, logits, *dense, self.top_k, dtype)
+                        rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                        self.assertLess(rel_rms, 2e-2)
+
 
 if __name__ == "__main__":
     unittest.main()
