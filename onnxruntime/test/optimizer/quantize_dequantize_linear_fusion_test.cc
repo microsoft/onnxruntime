@@ -386,6 +386,63 @@ TEST(QuantizeDequantizeLinearFusionTests, SelectionWithSymbolicShape) {
   }
 }
 
+// Q[seq, 32] -> {Gather(-1) -> DQ, Transpose -> DQ}. The Gather's DQ cannot be compared with the Q input, but the
+// Transpose's DQ covers the whole tensor, so the tree is fused whichever branch is created first.
+TEST(QuantizeDequantizeLinearFusionTests, SelectionResultIndependentOfNodeOrder) {
+  for (bool gather_first : {true, false}) {
+    SCOPED_TRACE(gather_first ? "Gather first" : "Transpose first");
+    auto build = [gather_first](ModelTestBuilder& builder) {
+      NodeArg* q = builder.MakeIntermediate();
+      builder.AddQuantizeLinearNode<uint16_t>(builder.MakeSymbolicInput<float>({std::string("seq"), int64_t{32}}),
+                                              0.001f, static_cast<uint16_t>(32768), q);
+      auto add_branch = [&](bool gather) {
+        NodeArg* moved = builder.MakeIntermediate();
+        if (gather) {
+          builder.AddNode("Gather", {q, builder.Make1DInitializer<int64_t>({-1})}, {moved});
+        } else {
+          NodeAttributes perm;
+          utils::SetNodeAttribute(utils::MakeAttribute("perm", std::vector<int64_t>{1, 0}), perm);
+          builder.AddNode("Transpose", {q}, {moved}, "", &perm);
+        }
+        NodeArg* dq = builder.MakeIntermediate();
+        builder.AddDequantizeLinearNode<uint16_t>(moved, 0.001f, static_cast<uint16_t>(32768), dq);
+        builder.AddNode("Relu", {dq}, {builder.MakeOutput()});
+      };
+      add_branch(gather_first);
+      add_branch(!gather_first);
+    };
+    auto post = [](Graph& graph) {
+      ExpectFused(graph, 1);
+      return Status::OK();
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 21, DefaultLoggingManager().DefaultLogger(),
+        std::make_unique<QuantizeDequantizeLinearFusion>(InlinedHashSet<std::string_view>{kCpuExecutionProvider}),
+        TransformerLevel::Level3, 1, AssignAllNodesToCpu, post));
+  }
+}
+
+// X -> Q16 -> Transpose -> DQ -> Relu -> Y. With no direct DQ the fused node gets a new float output; run it end to
+// end and compare with the unfused graph bitwise.
+TEST(QuantizeDequantizeLinearFusionTests, NoDirectDQRunsEndToEnd) {
+  auto build = [](ModelTestBuilder& builder) {
+    NodeArg* q = builder.MakeIntermediate();
+    builder.AddQuantizeLinearNode<uint16_t>(builder.MakeInput<float>({4, 300}, -15.0f, 15.0f), 0.0004f,
+                                            static_cast<uint16_t>(30000), q);
+    NodeAttributes perm;
+    utils::SetNodeAttribute(utils::MakeAttribute("perm", std::vector<int64_t>{1, 0}), perm);
+    NodeArg* transposed = builder.MakeIntermediate();
+    builder.AddNode("Transpose", {q}, {transposed}, "", &perm);
+    NodeArg* dq = builder.MakeIntermediate();
+    builder.AddDequantizeLinearNode<uint16_t>(transposed, 0.0004f, static_cast<uint16_t>(30000), dq);
+    builder.AddNode("Relu", {dq}, {builder.MakeOutput()});
+  };
+  RunPipeline(build, [](InferenceSessionWrapper& session) {
+    ExpectFused(session.GetGraph(), 1);
+    EXPECT_EQ(OpCount(CountOpsInGraph(session.GetGraph()), "Transpose"), 1);
+  });
+}
+
 TEST(QuantizeDequantizeLinearFusionTests, NotFused_DifferentDQParameters) {
   for (bool different_scale : {true, false}) {
     SCOPED_TRACE(different_scale ? "scale" : "zero point");

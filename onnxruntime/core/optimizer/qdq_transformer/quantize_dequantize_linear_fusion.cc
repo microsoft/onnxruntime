@@ -169,7 +169,8 @@ bool IsSelectionOp(const Node& node) {
 // The fused node writes the whole tensor as float, twice the bytes of the 16-bit Q output. That pays off when the
 // DQs dequantize at least as many elements as Q quantizes. A Gather, Slice or Split can select a small part of
 // the tensor (for example the last token), so a tree containing one is fused only if the DQ outputs provably hold
-// at least as many elements as the Q input.
+// at least as many elements as the Q input. A DQ whose size cannot be compared with the Q input is counted as
+// zero elements, which keeps the sum a lower bound and the result independent of the order of the DQs.
 bool IsProfitable(const Node& q_node, const QuantizedTree& tree) {
   if (std::none_of(tree.data_movement_nodes.begin(), tree.data_movement_nodes.end(),
                    [](const Node* node) { return IsSelectionOp(*node); })) {
@@ -183,7 +184,7 @@ bool IsProfitable(const Node& q_node, const QuantizedTree& tree) {
   for (const DQLeaf& leaf : tree.dq_leaves) {
     const std::optional<ElementCount> count = GetElementCount(*leaf.dq_node->OutputDefs()[0]);
     if (!count.has_value() || count->symbols != quantized->symbols) {
-      return false;
+      continue;
     }
     dequantized += count->known;
     if (dequantized >= quantized->known) {

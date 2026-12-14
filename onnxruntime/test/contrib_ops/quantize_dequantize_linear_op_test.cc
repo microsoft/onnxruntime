@@ -10,6 +10,7 @@
 #include "gtest/gtest.h"
 #include "test/common/random_generator.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
 namespace test {
@@ -39,7 +40,8 @@ void RunQuantizeDequantizeLinear(const std::vector<int64_t>& dims, const std::ve
   test.AddInput<T>("y_zero_point", {}, {zero_point}, true);
   test.AddOutput<float>("y", dims, expected);
   test.SetOutputTolerance(0.0f, 0.0f);
-  test.Run();
+  // The op has only a CPU kernel; other EPs (TensorRT) cannot import 16-bit zero points.
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
 }
 
 }  // namespace
@@ -80,7 +82,9 @@ TEST(QuantizeDequantizeLinearOpTest, RejectsPerAxisParameters) {
   test.AddInput<float>("y_scale", {2}, {0.5f, 0.25f});
   test.AddInput<uint16_t>("y_zero_point", {2}, {0, 0});
   test.AddOutput<float>("y", {2, 2}, {1.0f, 2.0f, 3.0f, 4.0f});
-  test.Run(OpTester::ExpectResult::kExpectFailure, "requires a scalar y_scale and y_zero_point");
+  test.ConfigEp(DefaultCpuExecutionProvider())
+      .Config(OpTester::ExpectResult::kExpectFailure, "requires a scalar y_scale and y_zero_point")
+      .RunWithConfig();
 }
 
 }  // namespace test
