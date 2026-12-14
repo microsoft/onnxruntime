@@ -4002,7 +4002,9 @@ TEST(CoreMLExecutionProviderTest, AttentionLayoutWorkaroundOptions) {
                 ->GetProviderOptions()
                 .at(kCoremlProviderOption_EnableAttentionLayoutWorkaround),
             "0");
+#if !defined(ORT_NO_EXCEPTIONS)
   EXPECT_ANY_THROW(CoreMLProviderFactoryCreator::Create({{kCoremlProviderOption_EnableAttentionLayoutWorkaround, "true"}}));
+#endif
 }
 }  // namespace test
 }  // namespace onnxruntime
