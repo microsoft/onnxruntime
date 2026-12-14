@@ -87,7 +87,9 @@ __device__ __forceinline__ LinearAttentionReadoutHeads GetLinearAttentionReadout
     return {query_head, query_head};
   }
 
-  return {kv_head * q_num_heads / kv_num_heads, kv_head};
+  // Inverse GQA: kv_num_heads is a multiple of q_num_heads (validated by the op). Dividing by the
+  // group size avoids the kv_head * q_num_heads product, which overflows int for large head counts.
+  return {kv_head / (kv_num_heads / q_num_heads), kv_head};
 }
 
 // =============================================================================

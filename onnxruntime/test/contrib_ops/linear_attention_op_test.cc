@@ -247,7 +247,7 @@ void LinearAttentionGQAReference(
           }
         } else {
           // Inverse GQA: output indexed by kv_head, Q broadcast
-          int q_h = kv_h * q_num_heads / kv_num_heads;
+          int q_h = kv_h / (kv_num_heads / q_num_heads);  // kv_h * q_num_heads can overflow int
           int q_base = ((b * q_num_heads + q_h) * seq_length + t) * head_dim_k;
           for (int v_idx = 0; v_idx < head_dim_v; v_idx++) {
             float sum = 0.0f;
@@ -2044,6 +2044,14 @@ TEST(ContribOpLinearAttentionTest, SmallState_GatedDeltaRule_StandardGQA_KGQA_Cu
   RunLinearAttentionSmallStateCudaTest<float>("gated_delta", /*B=*/2, /*q_H=*/16, /*kv_H=*/4, /*n_k=*/2, /*T=*/18,
                                               /*dk=*/16, /*dv=*/2, SmallStateDecay::kPerHead,
                                               /*with_past_state=*/true, 1e-3f);
+}
+
+// Inverse GQA with more kv heads than one grid dimension of per-head blocks could hold: the
+// readout head index must not be computed as kv_head * q_num_heads, which overflows int here.
+TEST(ContribOpLinearAttentionTest, SmallState_InverseGQA_LargeHeadCount_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("linear", /*B=*/1, /*q_H=*/32769, /*kv_H=*/65538, /*n_k=*/1,
+                                              /*T=*/2, /*dk=*/1, /*dv=*/1, SmallStateDecay::kNone,
+                                              /*with_past_state=*/false, 1e-3f);
 }
 
 TEST(ContribOpLinearAttentionTest, SmallState_GatedDeltaRule_PerKeyDimDecay_Float16_Cuda) {
