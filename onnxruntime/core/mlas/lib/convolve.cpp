@@ -1301,6 +1301,7 @@ Return Value:
                     MlasActivation(Parameters->Activation, Output, bias, FilterCount, OutputSize, OutputSize);
                     break;
 #else
+                    // MlasConvPrepare() will not select this algorithm on this platform.
                     MLAS_THROW_EX(std::runtime_error,
                         "MlasConvAlgorithmDepthwiseMultiplierGreaterThan1 is not supported on this platform");
 #endif
@@ -1313,6 +1314,7 @@ Return Value:
                     MlasActivation(Parameters->Activation, Output, bias, FilterCount, OutputSize, OutputSize);
                     break;
 #else
+                    // MlasConvPrepare() will not select this algorithm on this platform.
                     MLAS_THROW_EX(std::runtime_error, "MlasConvAlgorithmDepthwise is not supported on this platform");
 #endif
                 }
