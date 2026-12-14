@@ -44,6 +44,13 @@ var<workgroup> row_max: array<f32, q_rows>;
 var<workgroup> row_sum: array<f32, q_rows>;
 var<workgroup> row_scale: array<f32, q_rows>;
 
+fn normalize_pv(value: vec4<f32>, denominator: f32) -> output_value_t {
+  if (denominator == 0.0f) {
+    return output_value_t(0);
+  }
+  return output_value_t(value / denominator);
+}
+
 #if matrix_n16
 const pv_lanes_per_row: u32 = matrix_subgroup_size / matrix_m;
 const pv_values_per_lane: u32 = 16u / pv_lanes_per_row;
@@ -88,9 +95,9 @@ fn read_scratch(offset: u32) -> vec4<f32> {
 
 fn write_pv(head: u32, row: u32, d: u32, denominator: f32, lo: vec4<f32>, hi: vec4<f32>) {
   let offset = ((row * num_heads + head) * head_size + d) / 4u;
-  output.setByOffset(offset, output_value_t(lo / denominator));
+  output.setByOffset(offset, normalize_pv(lo, denominator));
 #if matrix_subgroup_size_param != 32 || matrix_m_param != 8
-  output.setByOffset(offset + 1u, output_value_t(hi / denominator));
+  output.setByOffset(offset + 1u, normalize_pv(hi, denominator));
 #endif
 }
 #endif
@@ -676,7 +683,7 @@ $MAIN {
     if (q_start + row >= q_tile_start) {
 #endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
-      let value = output_value_t(output_0_0 / row_sum[row]);
+      let value = normalize_pv(output_0_0, row_sum[row]);
       output.setByOffset(offset, value);
     }
   }
@@ -689,7 +696,7 @@ $MAIN {
     if (q_start + row >= q_tile_start) {
 #endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
-      let value = output_value_t(output_0_1 / row_sum[row]);
+      let value = normalize_pv(output_0_1, row_sum[row]);
       output.setByOffset(offset, value);
     }
   }
@@ -702,7 +709,7 @@ $MAIN {
     if (q_start + row >= q_tile_start) {
 #endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
-      let value = output_value_t(output_1_0 / row_sum[row]);
+      let value = normalize_pv(output_1_0, row_sum[row]);
       output.setByOffset(offset, value);
     }
   }
@@ -715,7 +722,7 @@ $MAIN {
     if (q_start + row >= q_tile_start) {
 #endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
-      let value = output_value_t(output_1_1 / row_sum[row]);
+      let value = normalize_pv(output_1_1, row_sum[row]);
       output.setByOffset(offset, value);
     }
   }
@@ -728,7 +735,7 @@ $MAIN {
     if (q_start + row >= q_tile_start) {
 #endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
-      let value = output_value_t(output_0_2 / row_sum[row]);
+      let value = normalize_pv(output_0_2, row_sum[row]);
       output.setByOffset(offset, value);
     }
   }
@@ -741,7 +748,7 @@ $MAIN {
     if (q_start + row >= q_tile_start) {
 #endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
-      let value = output_value_t(output_0_3 / row_sum[row]);
+      let value = normalize_pv(output_0_3, row_sum[row]);
       output.setByOffset(offset, value);
     }
   }
@@ -754,7 +761,7 @@ $MAIN {
     if (q_start + row >= q_tile_start) {
 #endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
-      let value = output_value_t(output_1_2 / row_sum[row]);
+      let value = normalize_pv(output_1_2, row_sum[row]);
       output.setByOffset(offset, value);
     }
   }
@@ -767,7 +774,7 @@ $MAIN {
     if (q_start + row >= q_tile_start) {
 #endif
       let offset = ((q_start + row) * num_heads * head_size + head * head_size + d) / 4u;
-      let value = output_value_t(output_1_3 / row_sum[row]);
+      let value = normalize_pv(output_1_3, row_sum[row]);
       output.setByOffset(offset, value);
     }
   }
