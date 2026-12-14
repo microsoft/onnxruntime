@@ -319,7 +319,9 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
           const size_t per_chunk = tile * static_cast<size_t>(batch) * desc.num_heads_v;
           const size_t carry_bytes = sizeof(float) * static_cast<size_t>(batch) *
                                      desc.num_heads_v * desc.head_size_v * desc.head_size_qk;
-          const int64_t longest = longest_seq;
+          // Ragged rows can be longer than the average; size by total_tokens (an upper bound on
+          // the longest row) so no tail chunk is skipped. Must match LaunchGatedDeltaNetSplitBT.
+          const int64_t longest = desc.ragged ? desc.total_tokens : longest_seq;
           const int total_chunks = static_cast<int>((longest + bt - 1) / bt);
           const size_t kWorkspaceCap = 64u << 20;
           const bool needs_multi_pass =

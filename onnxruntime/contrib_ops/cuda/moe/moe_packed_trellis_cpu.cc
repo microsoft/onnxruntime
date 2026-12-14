@@ -4,7 +4,7 @@
 // Scalar CPU path for EXL3 cold experts of the MoEPacked offload decode: a 64K-entry table maps each 16-bit trellis
 // state to its fp16-rounded mul1 value, and a per-rate table gives each tile position's state window. On x86-64 CPUs
 // with AVX2, FMA and F16C, MatBlock runs TrellisBlockAvx2 (moe_packed_trellis_cpu_avx2.cc) instead, or with AVX-VNNI and
-// int8 inputs requested, TrellisBlockAvxVnni.
+// int8 inputs requested, TrellisBlockAvxVnni. CPTC formats read INT8 activations (QuantizeRows) on every path.
 
 #include "contrib_ops/cuda/moe/moe_packed_trellis_cpu.h"
 
@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -310,15 +311,129 @@ void RotateRows(const float* const* x, int rows, const uint8_t* slab, int type, 
   }
 }
 
-void MatBlock(const uint8_t* slab, int type, int k, int n, int ob, const float* xr, int rows, float* y, bool int8_x) {
+namespace {
+
+// Portable form of QuantizeBlock128Avx2 with the same codes: nearbyint rounds to nearest even, as cvtps does under the
+// default MXCSR.
+float QuantizeBlock128Scalar(const float* x, int8_t* q, int* isum) {
+  float amax = 0.0f;
+  bool nonfinite = false;
+  for (int i = 0; i < 128; ++i) {
+    nonfinite = nonfinite || !std::isfinite(x[i]);
+    amax = std::max(amax, std::fabs(x[i]));
+  }
+  if (nonfinite) {
+    std::memset(q, 0, 128);
+    *isum = 0;
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  const float inv_scale = amax > 0.0f ? 127.0f / amax : 0.0f;
+  const bool reciprocal_overflows = amax > 0.0f && !(inv_scale <= std::numeric_limits<float>::max());
+  int sum = 0;
+  for (int i = 0; i < 128; ++i) {
+    const float scaled = reciprocal_overflows ? (x[i] / amax) * 127.0f : x[i] * inv_scale;
+    const int v = std::clamp(static_cast<int>(std::nearbyint(scaled)), -128, 127);
+    q[i] = static_cast<int8_t>(v);
+    sum += v;
+  }
+  *isum = sum;
+  return amax;
+}
+
+// Scalar MatBlock body before the output transform. With xq, the activations are the dequantized INT8 rows.
+void ScalarBlock(const uint8_t* codes, const PosTable& pt, const std::vector<float>& lut, int k, int n_tiles, int ob,
+                 const float* xr, const QuantizedRows* xq, int rows, float* y) {
+  const int kblocks = k / 128;
+  std::memset(y, 0, static_cast<size_t>(rows) * 128 * sizeof(float));
+  float tile[256];
+  for (int kt = 0; kt < k / 16; ++kt) {
+    for (int t8 = 0; t8 < 8; ++t8) {
+      const uint8_t* w = codes + (static_cast<int64_t>(kt) * n_tiles + ob * 8 + t8) * pt.nw * sizeof(uint32_t);
+      for (int p = 0; p < 256; ++p) {
+        const uint64_t pair = (static_cast<uint64_t>(gguf_quant::ReadU32Le(w + 4 * pt.w0[p])) << 32) |
+                              gguf_quant::ReadU32Le(w + 4 * pt.w1[p]);
+        tile[pt.dst[p]] = lut[static_cast<uint32_t>(pair >> pt.shift[p]) & 0xFFFFu];
+      }
+      for (int r = 0; r < rows; ++r) {
+        float* acc = y + static_cast<size_t>(r) * 128 + t8 * 16;
+        const size_t x0 = static_cast<size_t>(r) * k + kt * 16;
+        const float d = xq != nullptr ? xq->scale[static_cast<size_t>(r) * kblocks + (kt * 16) / 128] : 0.0f;
+        for (int i = 0; i < 16; ++i) {
+          const float xv = xq != nullptr ? static_cast<float>(xq->q[x0 + i]) * d : xr[x0 + i];
+          const float* ti = tile + i * 16;
+          for (int o = 0; o < 16; ++o) acc[o] += ti[o] * xv;
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void QuantizeRows(const float* x, int rows, int k, int8_t* q, float* scale, int32_t* isum, float* xsum) {
+  const int kblocks = k / 128;
+#if ORT_MOE_PACKED_EXL3_CPU_X86_64
+  static const bool use_avx2 = qmoe_shared::CpuHasAvx2FmaF16c();
+#endif
+  for (int r = 0; r < rows; ++r) {
+    float sum = 0.0f;
+    for (int b = 0; b < kblocks; ++b) {
+      const float* xb = x + static_cast<size_t>(r) * k + b * 128;
+      int8_t* qb = q + static_cast<size_t>(r) * k + b * 128;
+      int s = 0;
+#if ORT_MOE_PACKED_EXL3_CPU_X86_64
+      const float amax = use_avx2 ? QuantizeBlock128Avx2(xb, qb, &s) : QuantizeBlock128Scalar(xb, qb, &s);
+#else
+      const float amax = QuantizeBlock128Scalar(xb, qb, &s);
+#endif
+      const float d = amax / 127.0f;
+      scale[static_cast<size_t>(r) * kblocks + b] = d;
+      isum[static_cast<size_t>(r) * kblocks + b] = s;
+      sum += static_cast<float>(s) * d;
+    }
+    xsum[r] = sum;
+  }
+}
+
+bool MatBlockUsesInt8(int type, int rows, bool int8_x) {
+  if (gguf_quant::IsCptcType(type)) return true;
+#if ORT_MOE_PACKED_EXL3_CPU_X86_64 && defined(ORT_MOE_PACKED_EXL3_AVXVNNI)
+  return int8_x && qmoe_shared::CpuHasAvx2FmaF16c() && CpuHasAvxVnni() && rows <= 16;
+#else
+  static_cast<void>(rows);
+  static_cast<void>(int8_x);
+  return false;
+#endif
+}
+
+void MatBlock(const uint8_t* slab, int type, int k, int n, int ob, const float* xr, int rows, float* y, bool int8_x,
+              const QuantizedRows* xq) {
   const PosTable& pt = Positions(gguf_quant::TrellisBits(type));
   const uint8_t* codes = slab;
   const int n_tiles = n / 16;
   const bool is_cptc = gguf_quant::IsCptcType(type);
+  const bool use_int8 = MatBlockUsesInt8(type, rows, int8_x);
+  QuantizedRows local;
+  if (use_int8 && xq == nullptr) {
+    thread_local std::vector<int8_t> q_buf;
+    thread_local std::vector<float> scale_buf;
+    thread_local std::vector<int32_t> isum_buf;
+    thread_local std::vector<float> xsum_buf;
+    const size_t blocks = static_cast<size_t>(rows) * (k / 128);
+    q_buf.resize(static_cast<size_t>(rows) * k);
+    scale_buf.resize(blocks);
+    isum_buf.resize(blocks);
+    xsum_buf.resize(static_cast<size_t>(rows));
+    QuantizeRows(xr, rows, k, q_buf.data(), scale_buf.data(), isum_buf.data(), xsum_buf.data());
+    local = QuantizedRows{q_buf.data(), scale_buf.data(), isum_buf.data(), xsum_buf.data()};
+    xq = &local;
+  }
+  bool done = false;
 #if ORT_MOE_PACKED_EXL3_CPU_X86_64
   static const bool use_avx2 = qmoe_shared::CpuHasAvx2FmaF16c();
   if (is_cptc) {
-    // Optional ISA override for benchmarking/testing: "scalar", "avx2", "avxvnni", or "avx512" (default auto).
+    // Optional ISA override for benchmarking/testing: "scalar", "avx2", "avxvnni", or "avx512" (default auto). Every
+    // choice reads the same INT8 activations.
     static const std::string isa_override = []() {
 #if defined(_MSC_VER)
       char* raw = nullptr;
@@ -340,115 +455,33 @@ void MatBlock(const uint8_t* slab, int type, int k, int n, int ob, const float* 
 #else
     constexpr bool use_avxvnni = false;
 #endif
-    const bool allow_simd = (isa_override != "scalar") && use_avx2 && rows <= 16;
-    if (allow_simd) {
-      thread_local std::vector<int8_t> xq;
-      thread_local std::vector<float> xscale;
-      thread_local std::vector<int32_t> xisum;
-      const int kblocks = k / 128;
-      xq.resize(static_cast<size_t>(rows) * k);
-      xscale.resize(static_cast<size_t>(rows) * kblocks);
-      xisum.resize(static_cast<size_t>(rows) * kblocks);
-      for (int r = 0; r < rows; ++r) {
-        for (int b = 0; b < kblocks; ++b) {
-          const float* xb = xr + static_cast<size_t>(r) * k + b * 128;
-          int8_t* qb = xq.data() + static_cast<size_t>(r) * k + b * 128;
-          int isum = 0;
-          const float d = QuantizeBlock128Avx2(xb, qb, &isum) / 127.0f;
-          xscale[static_cast<size_t>(r) * kblocks + b] = d;
-          xisum[static_cast<size_t>(r) * kblocks + b] = isum;
-        }
-      }
+    if ((isa_override != "scalar") && use_avx2 && rows <= 16) {
       if (use_avx512 && (isa_override.empty() || isa_override == "avx512")) {
-        CptcBlockAvx512Vnni(codes, pt.simd, k, n_tiles, ob, xq.data(), xscale.data(), xisum.data(), rows, y);
+        CptcBlockAvx512Vnni(codes, pt.simd, k, n_tiles, ob, xq->q, xq->scale, xq->isum, rows, y);
       } else if (use_avxvnni && (isa_override.empty() || isa_override == "avxvnni")) {
 #if defined(ORT_MOE_PACKED_EXL3_AVXVNNI)
-        CptcBlockAvxVnni(codes, pt.simd, k, n_tiles, ob, xq.data(), xscale.data(), xisum.data(), rows, y);
+        CptcBlockAvxVnni(codes, pt.simd, k, n_tiles, ob, xq->q, xq->scale, xq->isum, rows, y);
 #endif
       } else {
-        CptcBlockAvx2(codes, pt.simd, k, n_tiles, ob, xq.data(), xscale.data(), rows, y);
+        CptcBlockAvx2(codes, pt.simd, k, n_tiles, ob, xq->q, xq->scale, rows, y);
       }
-    } else {
-      const std::vector<float>& lut = CptcLut();
-      std::memset(y, 0, static_cast<size_t>(rows) * 128 * sizeof(float));
-      float tile[256];
-      for (int kt = 0; kt < k / 16; ++kt) {
-        for (int t8 = 0; t8 < 8; ++t8) {
-          const uint8_t* w = codes + (static_cast<int64_t>(kt) * n_tiles + ob * 8 + t8) * pt.nw * sizeof(uint32_t);
-          for (int p = 0; p < 256; ++p) {
-            const uint64_t pair = (static_cast<uint64_t>(gguf_quant::ReadU32Le(w + 4 * pt.w0[p])) << 32) |
-                                  gguf_quant::ReadU32Le(w + 4 * pt.w1[p]);
-            tile[pt.dst[p]] = lut[static_cast<uint32_t>(pair >> pt.shift[p]) & 0xFFFFu];
-          }
-          for (int r = 0; r < rows; ++r) {
-            const float* xs = xr + static_cast<size_t>(r) * k + kt * 16;
-            float* acc = y + static_cast<size_t>(r) * 128 + t8 * 16;
-            for (int i = 0; i < 16; ++i) {
-              const float xv = xs[i];
-              const float* ti = tile + i * 16;
-              for (int o = 0; o < 16; ++o) acc[o] += ti[o] * xv;
-            }
-          }
-        }
-      }
+      done = true;
     }
-  } else
+  } else {
 #if defined(ORT_MOE_PACKED_EXL3_AVXVNNI)
-      if (int8_x && use_avx2 && CpuHasAvxVnni() && rows <= 16) {
-    // Each call quantizes its rows again: k values against the k * 128 multiply-adds of the block.
-    thread_local std::vector<int8_t> xq;
-    thread_local std::vector<float> xscale;
-    float xsum[16];
-    const int kblocks = k / 128;
-    xq.resize(static_cast<size_t>(rows) * k);
-    xscale.resize(static_cast<size_t>(rows) * kblocks);
-    for (int r = 0; r < rows; ++r) {
-      float sum = 0.0f;
-      for (int b = 0; b < kblocks; ++b) {
-        const float* xb = xr + static_cast<size_t>(r) * k + b * 128;
-        int8_t* qb = xq.data() + static_cast<size_t>(r) * k + b * 128;
-        int isum = 0;
-        const float d = QuantizeBlock128Avx2(xb, qb, &isum) / 127.0f;
-        xscale[static_cast<size_t>(r) * kblocks + b] = d;
-        sum += static_cast<float>(isum) * d;
-      }
-      xsum[r] = sum;
+    if (use_int8) {
+      TrellisBlockAvxVnni(codes, pt.simd, k, n_tiles, ob, xq->q, xq->scale, xq->xsum, rows, y);
+      done = true;
     }
-    TrellisBlockAvxVnni(codes, pt.simd, k, n_tiles, ob, xq.data(), xscale.data(), xsum, rows, y);
-  } else
 #endif
-      if (use_avx2 && rows <= 16) {
-#if !defined(ORT_MOE_PACKED_EXL3_AVXVNNI)
-    static_cast<void>(int8_x);
-#endif
-    TrellisBlockAvx2(codes, pt.simd, k, n_tiles, ob, xr, rows, y);
-  } else
-#else
-  static_cast<void>(int8_x);
-#endif
-  {
-    const std::vector<float>& lut = is_cptc ? CptcLut() : MulLut();
-    std::memset(y, 0, static_cast<size_t>(rows) * 128 * sizeof(float));
-    float tile[256];
-    for (int kt = 0; kt < k / 16; ++kt) {
-      for (int t8 = 0; t8 < 8; ++t8) {
-        const uint8_t* w = codes + (static_cast<int64_t>(kt) * n_tiles + ob * 8 + t8) * pt.nw * sizeof(uint32_t);
-        for (int p = 0; p < 256; ++p) {
-          const uint64_t pair = (static_cast<uint64_t>(gguf_quant::ReadU32Le(w + 4 * pt.w0[p])) << 32) |
-                                gguf_quant::ReadU32Le(w + 4 * pt.w1[p]);
-          tile[pt.dst[p]] = lut[static_cast<uint32_t>(pair >> pt.shift[p]) & 0xFFFFu];
-        }
-        for (int r = 0; r < rows; ++r) {
-          const float* xs = xr + static_cast<size_t>(r) * k + kt * 16;
-          float* acc = y + static_cast<size_t>(r) * 128 + t8 * 16;
-          for (int i = 0; i < 16; ++i) {
-            const float xv = xs[i];
-            const float* ti = tile + i * 16;
-            for (int o = 0; o < 16; ++o) acc[o] += ti[o] * xv;
-          }
-        }
-      }
+    if (!done && use_avx2 && rows <= 16) {
+      TrellisBlockAvx2(codes, pt.simd, k, n_tiles, ob, xr, rows, y);
+      done = true;
     }
+  }
+#endif
+  if (!done) {
+    ScalarBlock(codes, pt, is_cptc ? CptcLut() : MulLut(), k, n_tiles, ob, xr, use_int8 ? xq : nullptr, rows, y);
   }
   const uint8_t* svh = slab + TrellisBytes(type, k, n) + 2 * (k + ob * 128);
 #if ORT_MOE_PACKED_EXL3_CPU_X86_64

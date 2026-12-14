@@ -43,6 +43,7 @@
 #include "cutlass/numeric_types.h"
 #include "contrib_ops/cuda/llm/cutlass_extensions/detail/collective/mixed_input_utils.hpp"
 #include "contrib_ops/cuda/llm/cutlass_extensions/epilogue/thread/fused_activations.h"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 #include "core/providers/cuda/decode_active_rows.h"
 
 #ifdef __GNUC__
@@ -3091,8 +3092,22 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, ScaleBiasType, Ena
       const int sm_ver = onnxruntime::llm::common::getSMVersion();
       const int configured_min_rows = (w4a8_min_rows_env >= 0) ? w4a8_min_rows_env : quant_params.w4a8_prefill_min_rows;
       const int w4a8_min_rows = (configured_min_rows >= 0) ? configured_min_rows : (sm_ver == 120 ? 128 : 0);
+      // The GEMM bodies are compiled only for SM80+; an image built for older architectures (SASS or JIT of older
+      // PTX) has empty stubs, so the device type alone does not show that the INT8 MMA code is there.
+      static onnxruntime::cuda::CudaPerDeviceFlag w4a8_kernel_images;
+      const bool w4a8_kernels_loaded = w4a8_kernel_images.Get([](int) {
+        return onnxruntime::cuda::KernelImagesAtLeast(
+            80, fpA_intB_gemv::moe_w4a8::MoeGemmW4A8Int8Kernel<true, true>,
+            fpA_intB_gemv::moe_w4a8::MoeGemmW4A8Int8Kernel<true, false>,
+            fpA_intB_gemv::moe_w4a8::MoeGemmW4A8Int8Kernel<false, true>,
+            fpA_intB_gemv::moe_w4a8::MoeGemmW4A8Int8Kernel<false, false>);
+      });
+      // A captured decode with an active-row word fills routing entries only for the active rows, and the INT8
+      // expansion reads every expanded row. Keep such replays on the existing path.
+      const bool compact_replay = onnxruntime::cuda::CapturedDecodeActiveRows(stream) != nullptr;
       const bool can_use_w4a8 =
-          w4a8_min_rows > 0 && num_rows >= w4a8_min_rows && experts_per_token >= 2 &&
+          w4a8_min_rows > 0 && num_rows >= w4a8_min_rows && experts_per_token >= 2 && w4a8_kernels_loaded &&
+          !compact_replay &&
           quant_params.groupwise.group_size == 32 &&
           quant_params.groupwise.fc1.weight_scales != nullptr &&
           quant_params.groupwise.fc2.weight_scales != nullptr &&

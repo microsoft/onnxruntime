@@ -18,16 +18,46 @@ int64_t SlabRowBytes(int type, int64_t k, int64_t n);
 // out[r * k + i] = H128(x[r] * suh)[i] / sqrt(128) with the slab's suh, for each 128-block of the k inputs.
 void RotateRows(const float* const* x, int rows, const uint8_t* slab, int type, int k, int n, float* out);
 
+// INT8 activations of RotateRows outputs [rows, k], quantized once per 128-input block and shared by every output
+// block of the same rows: q [rows, k], scale [rows, k / 128] (amax / 127), isum [rows, k / 128] (sum of the block's
+// q) and xsum [rows] (sum over blocks of isum * scale). As on CUDA, a block with a non-finite input has zero codes and
+// a NaN scale, so the non-finite value reaches the output.
+struct QuantizedRows {
+  const int8_t* q = nullptr;
+  const float* scale = nullptr;
+  const int32_t* isum = nullptr;
+  const float* xsum = nullptr;
+};
+
+// Quantizes x [rows, k] into the caller's buffers as described for QuantizedRows. Every host CPU gives the same codes.
+void QuantizeRows(const float* x, int rows, int k, int8_t* q, float* scale, int32_t* isum, float* xsum);
+
+// Whether MatBlock reads INT8 activations for this format and int8_x setting (and therefore can take QuantizedRows).
+bool MatBlockUsesInt8(int type, int rows, bool int8_x);
+
 // y[r * 128 + o] = svh[128 ob + o] * H128(W^T xr[r])[o] / sqrt(128) for output block ob, where W is the decoded
-// trellis (mul1 values) and xr holds RotateRows outputs. With int8_x on a CPU with AVX-VNNI, each 128-block of xr is
-// quantized to int8 with its own scale and W is taken before its fp16 rounding (TrellisBlockAvxVnni), which is about
-// 1.7 times as fast and adds the error of the int8 inputs (about 0.6% relative RMS on Gaussian inputs).
+// trellis (mul1 values) and xr holds RotateRows outputs.
+// CPTC (INT8-table) formats always use INT8 activations (QuantizedRows), on every CPU path and as CUDA does, so the
+// output does not depend on the host CPU's SIMD support beyond float summation order.
+// EXL3 formats use the float xr, except that with int8_x on a CPU with AVX-VNNI each 128-block of xr is quantized to
+// int8 and W is taken before its fp16 rounding (TrellisBlockAvxVnni), which is about 1.7 times as fast and adds the
+// error of the int8 inputs (about 0.6% relative RMS on Gaussian inputs).
+// xq, when given, must be QuantizeRows(xr) and is used instead of quantizing xr again for each output block.
 void MatBlock(const uint8_t* slab, int type, int k, int n, int ob, const float* xr, int rows, float* y,
-              bool int8_x = false);
+              bool int8_x = false, const QuantizedRows* xq = nullptr);
 #else
+struct QuantizedRows {
+  const int8_t* q = nullptr;
+  const float* scale = nullptr;
+  const int32_t* isum = nullptr;
+  const float* xsum = nullptr;
+};
 inline int64_t SlabRowBytes(int, int64_t, int64_t) { return 0; }
 inline void RotateRows(const float* const*, int, const uint8_t*, int, int, int, float*) {}
-inline void MatBlock(const uint8_t*, int, int, int, int, const float*, int, float*, bool = false) {}
+inline void QuantizeRows(const float*, int, int, int8_t*, float*, int32_t*, float*) {}
+inline bool MatBlockUsesInt8(int, int, bool) { return false; }
+inline void MatBlock(const uint8_t*, int, int, int, int, const float*, int, float*, bool = false,
+                     const QuantizedRows* = nullptr) {}
 #endif
 
 // State extraction for a tile's 32 groups of 8 positions (in trellis order). Broadcast four wrapped code words at
@@ -90,8 +120,9 @@ void RotateBlock128Avx2(const float* x, const uint8_t* suh, float scale, float* 
 // Callers check qmoe_shared::CpuHasAvx2FmaF16c() first.
 void FinishBlock128Avx2(float* y, const uint8_t* svh, float scale);
 
-// AVX2 int8 quantization of 128 values as MatBlock's int8_x path does it: q[i] = nearbyint(x[i] * 127 / amax) (0 when
-// amax is 0), *isum = sum of q. Returns amax. Callers check qmoe_shared::CpuHasAvx2FmaF16c() first.
+// AVX2 int8 quantization of 128 values as QuantizeRows does it: q[i] = nearbyint(x[i] * 127 / amax) (0 when amax is
+// 0), *isum = sum of q. Returns amax, or NaN with zero codes when an input is not finite. Callers check
+// qmoe_shared::CpuHasAvx2FmaF16c() first.
 float QuantizeBlock128Avx2(const float* x, int8_t* q, int* isum);
 
 }  // namespace moe_packed_trellis_cpu

@@ -25,6 +25,8 @@ namespace cuda {
 // to its KV cache, recurrent/conv state or state_update capture entries (a separate present/final state output
 // receives a copy of the past/initial state; pending transitions are not applied). Every ancestor walk is also
 // bounded, so even a malformed tree never reads or writes outside the sequence's tokens, cache, or state.
+//
+// Validate each eager use: the execution planner can recycle a buffer for another graph value within one Run.
 inline Status ValidateTreeParentIdsCuda(cudaStream_t stream,
                                         const char* op_name,
                                         const int32_t* d_tree_parent_ids,

@@ -3652,13 +3652,11 @@ Status LaunchHyperConnectionLowRankMixFused(const cudaDeviceProp& device_prop, c
            ((reinterpret_cast<uintptr_t>(tensors.prev_block_output) & 15u) == 0 &&
             (reinterpret_cast<uintptr_t>(tensors.streams_out) & 15u) == 0))) {
         cudaFuncAttributes tc8_attr{};
-        static const bool prefer_noncluster =
-            onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_NONCLUSTER", 0) != 0;
         // On cluster-capable GPUs (SM90/SM100/SM120), use the cluster-fused Hc8Tc8 kernel for both (2560, 320) and
         // (2048, 256); on SM8x and integrated SM121 (where cluster size > 1 is unsupported), fall back to Tc8Hc8.
         const bool cluster_capable =
             device_prop.major >= 9 && !(device_prop.major == 12 && device_prop.minor >= 1);
-        if (!prefer_noncluster && cluster_capable) {
+        if (!config.hc8_noncluster && cluster_capable) {
           if (config.hidden == 2560 &&
               cudaFuncGetAttributes(&tc8_attr, HcDownHc8Tc8Kernel<true, 2560, 320>) == cudaSuccess &&
               tc8_attr.ptxVersion >= 90) {

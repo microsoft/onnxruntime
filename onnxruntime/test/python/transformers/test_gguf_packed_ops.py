@@ -1741,6 +1741,173 @@ class TestGgufPackedOps(unittest.TestCase):
                         ref = _moe_reference(x, logits, *weights, 2, dtype, True)
                         np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-3)
 
+    def test_matmul_nbits_prefill_offset_bindings(self):
+        # Prefill (M = 512) MatMulNBits with the default dispatch options reaches the fpA_intB CUTLASS GEMM on most
+        # GPUs (including SM120, where W8A8 also starts at M = 512 but needs aligned rows). A and Y bound at an
+        # element offset must give the same result as aligned bindings instead of failing CUTLASS's alignment check.
+        rng = np.random.default_rng(1002)
+        m, n, k, block = 512, 256, 512, 32
+        for bits in (4, 8):
+            q = rng.integers(0, 1 << bits, size=(n, k), dtype=np.uint8)
+            if bits == 4:
+                packed = (q[:, 0::2] | (q[:, 1::2] << 4)).astype(np.uint8).reshape(n, k // block, block // 2)
+            else:
+                packed = q.reshape(n, k // block, block)
+            for dtype in self.activation_dtypes:
+                scales = _round_to_dtype(rng.uniform(0.001, 0.004, size=(n, k // block)).astype(np.float32), dtype)
+                deq = (q.astype(np.float32) - (1 << (bits - 1))) * np.repeat(scales, block, axis=1)
+                scale_init = (
+                    helper.make_tensor("S", dtype, list(scales.shape), _f32_to_bf16_u16(scales).tobytes(), raw=True)
+                    if dtype == TensorProto.BFLOAT16
+                    else numpy_helper.from_array(scales.astype(np.float16), "S")
+                )
+                graph = helper.make_graph(
+                    [
+                        helper.make_node(
+                            "MatMulNBits",
+                            ["A", "B", "S"],
+                            ["Y"],
+                            domain="com.microsoft",
+                            K=k,
+                            N=n,
+                            bits=bits,
+                            block_size=block,
+                        )
+                    ],
+                    "matmul_nbits_offsets",
+                    [helper.make_tensor_value_info("A", dtype, ["M", k])],
+                    [helper.make_tensor_value_info("Y", dtype, ["M", n])],
+                    [numpy_helper.from_array(packed, "B"), scale_init],
+                )
+                model = helper.make_model(
+                    graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+                )
+                options = ort.SessionOptions()
+                options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+                options.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
+                session = ort.InferenceSession(
+                    model.SerializeToString(), sess_options=options, providers=["CUDAExecutionProvider"]
+                )
+                a = rng.standard_normal((m, k), dtype=np.float32) * 0.5
+                ref = _round_to_dtype(a, dtype) @ deq.T
+                for offset in (0, 2):
+                    with self.subTest(bits=bits, dtype=dtype, offset=offset):
+                        got = _run_cuda_bound(
+                            session, {"A": (dtype, _activation_storage(a, dtype), offset)}, (m, n), dtype, offset
+                        )
+                        np.testing.assert_allclose(got, ref, rtol=3e-2, atol=3e-2)
+
+    def test_moe_packed_graph_replay_active_rows_output_alignment(self):
+        # Replays of a captured decode read the active row count from ep.cuda.decode_active_rows_ptr, and the router
+        # fills only the active rows. The finalize must skip the other rows both when the output is 16-byte aligned
+        # (vectorized finalize) and when it is only element-aligned (scalar finalize).
+        rng = np.random.default_rng(1001)
+        num_experts, hidden_size, inter_size, top_k, rows = 256, 256, 256, 2, 8
+        gtype, block_elements, block_bytes = 8, 32, 34
+        raw_weights, weights = [], []
+        for out_size, k in ((inter_size, hidden_size), (inter_size, hidden_size), (hidden_size, inter_size)):
+            raw = _make_synthetic_gguf_rows(rng, num_experts * out_size, k, gtype, block_elements, block_bytes)
+            raw = raw.reshape(num_experts, out_size, -1)
+            raw_weights.append(raw)
+            weights.append(_dequantize_weights(raw, k, gtype))
+        output_bytes = rows * hidden_size * 2
+        sentinel = 7.0
+        for dtype in self.activation_dtypes:
+            model = _model(
+                [
+                    helper.make_node(
+                        "MoEPacked",
+                        ["X", "R", "G", "U", "D"],
+                        ["Y"],
+                        domain="com.microsoft",
+                        k=top_k,
+                        normalize_routing_weights=1,
+                        activation_type="swiglu",
+                        gate_type=gtype,
+                        up_type=gtype,
+                        down_type=gtype,
+                    )
+                ],
+                [
+                    helper.make_tensor_value_info("X", dtype, [rows, hidden_size]),
+                    helper.make_tensor_value_info("R", dtype, [rows, num_experts]),
+                    *[
+                        helper.make_tensor_value_info(name, TensorProto.UINT8, list(raw.shape))
+                        for name, raw in zip(("G", "U", "D"), raw_weights, strict=True)
+                    ],
+                ],
+                [helper.make_tensor_value_info("Y", dtype, [rows, hidden_size])],
+            )
+            x = rng.standard_normal((rows, hidden_size), dtype=np.float32) * 0.2
+            logits = rng.standard_normal((rows, num_experts), dtype=np.float32)
+            inputs = {
+                "X": (dtype, _activation_storage(x, dtype)),
+                "R": (dtype, _activation_storage(logits, dtype)),
+                **{name: (TensorProto.UINT8, raw) for name, raw in zip(("G", "U", "D"), raw_weights, strict=True)},
+            }
+            sentinel_bytes = (
+                _activation_storage(np.full((rows, hidden_size), sentinel, dtype=np.float32), dtype)
+                .view(np.uint8)
+                .ravel()
+            )
+            for output_offset in (0, 2):
+                with self.subTest(dtype=dtype, output_offset=output_offset):
+                    options = ort.SessionOptions()
+                    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+                    session = ort.InferenceSession(
+                        model.SerializeToString(),
+                        sess_options=options,
+                        providers=[("CUDAExecutionProvider", {"enable_cuda_graph": "1"})],
+                    )
+                    # Driver-API buffers work with both the in-tree and the plugin CUDA EP.
+                    binding = session.io_binding()
+                    owners = {}
+                    for name, (elem_type, raw_values) in inputs.items():
+                        values = np.ascontiguousarray(raw_values)
+                        owners[name] = _CudaDriverBuffer(values.nbytes)
+                        owners[name].copy_from_numpy(values)
+                        binding.bind_input(name, "cuda", 0, elem_type, list(values.shape), owners[name].data_ptr())
+                    output_storage = _CudaDriverBuffer(output_bytes + 16)
+                    binding.bind_output(
+                        "Y", "cuda", 0, dtype, [rows, hidden_size], output_storage.data_ptr() + output_offset
+                    )
+                    word = _CudaDriverBuffer(8)
+                    run_options = ort.RunOptions()
+                    run_options.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(word.data_ptr()))
+
+                    def run(
+                        active_word,
+                        word=word,
+                        output_storage=output_storage,
+                        session=session,
+                        binding=binding,
+                        run_options=run_options,
+                        output_offset=output_offset,
+                        sentinel_bytes=sentinel_bytes,
+                        dtype=dtype,
+                    ):
+                        word.copy_from_numpy(np.array([active_word], dtype=np.int64))
+                        storage = np.zeros(output_bytes + 16, dtype=np.uint8)
+                        storage[output_offset : output_offset + output_bytes] = sentinel_bytes
+                        output_storage.copy_from_numpy(storage)
+                        _CudaDriverBuffer.sync()
+                        session.run_with_iobinding(binding, run_options)
+                        _CudaDriverBuffer.sync()
+                        raw = output_storage.to_numpy_u8()[output_offset : output_offset + output_bytes]
+                        if dtype == TensorProto.BFLOAT16:
+                            return _bf16_u16_to_f32(raw.view(np.uint16)).reshape(rows, hidden_size)
+                        return raw.view(np.float16).astype(np.float32).reshape(rows, hidden_size)
+
+                    # Warm-up runs and the capture compute every row.
+                    for _ in range(3):
+                        run(0)
+                    for active_word in (5, 2, 7, 0, 256 + 3, 1):
+                        active = active_word if 0 < active_word < rows else rows
+                        got = run(active_word)
+                        ref = _moe_reference(x[:active], logits[:active], *weights, top_k, dtype, True)
+                        np.testing.assert_allclose(got[:active], ref, rtol=2e-2, atol=2e-3, err_msg=f"{active_word=}")
+                        np.testing.assert_array_equal(got[active:], sentinel, err_msg=f"{active_word=}")
+
     def _require_moe_offload(self):
         # MoE offload requires SM80+, which is exactly when BF16 activations are enabled for this suite.
         if TensorProto.BFLOAT16 not in self.activation_dtypes:

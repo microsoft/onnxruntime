@@ -52,6 +52,7 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
   enable_hc8_ = hc8_cfg.empty()
                     ? onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_HYPER_CONNECTION_HC8", false)
                     : hc8_cfg == "1";
+  hc8_noncluster_ = onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_NONCLUSTER", 0) != 0;
 }
 
 template <typename T>
@@ -226,6 +227,7 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   config.gate_div = gate_div_;
   config.gate_mul = gate_mul_;
   config.require_tc8 = ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_HC_REQUIRE_TC8", 0) != 0;
+  config.hc8_noncluster = hc8_noncluster_;
 
   IAllocatorUniquePtr<T> streams_scratch;
   HyperConnectionLowRankMixTensors<CudaT> tensors;

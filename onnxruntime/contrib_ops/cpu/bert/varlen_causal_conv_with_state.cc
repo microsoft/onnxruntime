@@ -151,6 +151,14 @@ Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
   Tensor* final_state_tensor = context->Output(1, state_shape);
   Tensor* state_update_tensor =
       context->Output(2, state_update_shape);
+  if (pending_tensor != nullptr && state_update_tensor != nullptr) {
+    // state_update is cleared before the pending values are read, so the two must not share memory.
+    const auto* pending_begin = static_cast<const char*>(pending_tensor->DataRaw());
+    const auto* update_begin = static_cast<const char*>(state_update_tensor->DataRaw());
+    ORT_RETURN_IF(pending_begin < update_begin + state_update_tensor->SizeInBytes() &&
+                      update_begin < pending_begin + pending_tensor->SizeInBytes(),
+                  "VarlenCausalConvWithState: pending_state_update must not share memory with state_update");
+  }
   if (state_update_tensor != nullptr && state_update_tensor->SizeInBytes() > 0) {
     std::memset(state_update_tensor->MutableDataRaw(), 0, state_update_tensor->SizeInBytes());
   }
