@@ -82,6 +82,8 @@ jobs:
             ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/testdata
             ${{ github.workspace }}/RelWithDebInfo/RelWithDebInfo/samples
           if-no-files-found: error
+          # Allow "Re-run all jobs", which reuses this run's existing artifacts.
+          overwrite: true
 
   test:
     name: Test
@@ -152,3 +154,5 @@ jobs:
         with:
           name: shader-dump-log
           path: ${{ env.ORT_WEBGPU_EP_SHADER_DUMP_FILE }}
+          # Allow re-runs of a failed test job, which reuse this run's existing artifacts.
+          overwrite: true
