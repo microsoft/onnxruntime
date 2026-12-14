@@ -72,3 +72,5 @@ Abstract:
         .equ    .LTanhConstants_beta_4, 40
         .equ    .LTanhConstants_beta_2, 44
         .equ    .LTanhConstants_beta_0, 48
+        .equ    .LTanhConstants_NegativeOne, 52
+        .equ    .LTanhConstants_PositiveOne, 56
