@@ -780,10 +780,10 @@ __global__ void __launch_bounds__(128, 4)
   __shared__ int s_block_counts[kTokensPerCta];
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;   // 0..3 (4 tokens per warp)
-  const int lane = tid & 31;   // 0..31
-  const int g = lane >> 2;     // 0..7
-  const int t = lane & 3;      // 0..3
+  const int warp = tid >> 5;  // 0..3 (4 tokens per warp)
+  const int lane = tid & 31;  // 0..31
+  const int g = lane >> 2;    // 0..7
+  const int t = lane & 3;     // 0..3
 
   const int key_len_after = present_state_lengths[psai::kKeyStateLength];
   const int overflowed = overflow_flags[0];
@@ -858,12 +858,12 @@ __global__ void __launch_bounds__(128, 4)
     }
 
     auto load_k_tile = [&](int buf, int blk_base) {
-      // 32 key blocks x 128 dims = 1024 float4s across 128 threads -> 8 float4s per thread.
+    // 32 key blocks x 128 dims = 1024 float4s across 128 threads -> 8 float4s per thread.
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         const int vec_idx = i * 128 + tid;
-        const int kb = vec_idx >> 5;           // 0..31
-        const int d4 = (vec_idx & 31) << 2;    // 0, 4, ..., 124
+        const int kb = vec_idx >> 5;         // 0..31
+        const int d4 = (vec_idx & 31) << 2;  // 0, 4, ..., 124
         const int blk = blk_base + kb;
         uint2 packed = make_uint2(0u, 0u);
         if (blk < max_bc) {

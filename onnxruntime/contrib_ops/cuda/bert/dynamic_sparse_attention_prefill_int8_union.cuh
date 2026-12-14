@@ -27,11 +27,11 @@ namespace dsa_prefill {
 constexpr int kUnionQ = 8;
 constexpr int kUnionHeads = 8;
 constexpr int kUnionThreads = 256;
-constexpr int kUnionTile = 64;        // union keys per stage (16 x 4-token blocks)
-constexpr int kUnionWin = 32768;      // 4-token blocks per bitmap window (131,072 KV tokens/pass)
+constexpr int kUnionTile = 64;    // union keys per stage (16 x 4-token blocks)
+constexpr int kUnionWin = 32768;  // 4-token blocks per bitmap window (131,072 KV tokens/pass)
 constexpr int kUnionWords = kUnionWin / 32;
-constexpr int kUnionCap = 2048;       // max 4-token blocks per 8-query union (8,192 union keys)
-constexpr int kUnionMaxDepth = 32768; // above 32K context, 8-query unions widen past 1-query crossover -> fallback
+constexpr int kUnionCap = 2048;        // max 4-token blocks per 8-query union (8,192 union keys)
+constexpr int kUnionMaxDepth = 32768;  // above 32K context, 8-query unions widen past 1-query crossover -> fallback
 constexpr int kUnionFallback = -1;
 
 struct alignas(8) UnionBlock {
@@ -474,8 +474,14 @@ __global__ void __launch_bounds__(kUnionThreads, 1) DynamicSparseAttentionInt8Tc
             reinterpret_cast<const float*>(q_prep.q_norm_weight) + lane * 8);
         const float4 w1 = *reinterpret_cast<const float4*>(
             reinterpret_cast<const float*>(q_prep.q_norm_weight) + lane * 8 + 4);
-        qn[0] = w0.x; qn[1] = w0.y; qn[2] = w0.z; qn[3] = w0.w;
-        qn[4] = w1.x; qn[5] = w1.y; qn[6] = w1.z; qn[7] = w1.w;
+        qn[0] = w0.x;
+        qn[1] = w0.y;
+        qn[2] = w0.z;
+        qn[3] = w0.w;
+        qn[4] = w1.x;
+        qn[5] = w1.y;
+        qn[6] = w1.z;
+        qn[7] = w1.w;
       } else {
         const uint4 w = *reinterpret_cast<const uint4*>(
             reinterpret_cast<const __nv_bfloat16*>(q_prep.q_norm_weight) + lane * 8);
@@ -483,8 +489,14 @@ __global__ void __launch_bounds__(kUnionThreads, 1) DynamicSparseAttentionInt8Tc
         const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
         const float2 w45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.z));
         const float2 w67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.w));
-        qn[0] = w01.x; qn[1] = w01.y; qn[2] = w23.x; qn[3] = w23.y;
-        qn[4] = w45.x; qn[5] = w45.y; qn[6] = w67.x; qn[7] = w67.y;
+        qn[0] = w01.x;
+        qn[1] = w01.y;
+        qn[2] = w23.x;
+        qn[3] = w23.y;
+        qn[4] = w45.x;
+        qn[5] = w45.y;
+        qn[6] = w67.x;
+        qn[7] = w67.y;
       }
     }
     if (do_inline_rotary && lane < 2 * half_lanes) {
@@ -496,10 +508,22 @@ __global__ void __launch_bounds__(kUnionThreads, 1) DynamicSparseAttentionInt8Tc
         const float4 c1 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.cos_cache) + cache_off + 4);
         const float4 s0v = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.sin_cache) + cache_off);
         const float4 s1v = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.sin_cache) + cache_off + 4);
-        cs[0] = c0.x; cs[1] = c0.y; cs[2] = c0.z; cs[3] = c0.w;
-        cs[4] = c1.x; cs[5] = c1.y; cs[6] = c1.z; cs[7] = c1.w;
-        sn[0] = s0v.x; sn[1] = s0v.y; sn[2] = s0v.z; sn[3] = s0v.w;
-        sn[4] = s1v.x; sn[5] = s1v.y; sn[6] = s1v.z; sn[7] = s1v.w;
+        cs[0] = c0.x;
+        cs[1] = c0.y;
+        cs[2] = c0.z;
+        cs[3] = c0.w;
+        cs[4] = c1.x;
+        cs[5] = c1.y;
+        cs[6] = c1.z;
+        cs[7] = c1.w;
+        sn[0] = s0v.x;
+        sn[1] = s0v.y;
+        sn[2] = s0v.z;
+        sn[3] = s0v.w;
+        sn[4] = s1v.x;
+        sn[5] = s1v.y;
+        sn[6] = s1v.z;
+        sn[7] = s1v.w;
       } else {
         const uint4 cu = *reinterpret_cast<const uint4*>(
             reinterpret_cast<const __nv_bfloat16*>(q_prep.cos_cache) + cache_off);
@@ -513,10 +537,22 @@ __global__ void __launch_bounds__(kUnionThreads, 1) DynamicSparseAttentionInt8Tc
         const float2 s23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.y));
         const float2 s45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.z));
         const float2 s67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.w));
-        cs[0] = c01.x; cs[1] = c01.y; cs[2] = c23.x; cs[3] = c23.y;
-        cs[4] = c45.x; cs[5] = c45.y; cs[6] = c67.x; cs[7] = c67.y;
-        sn[0] = s01.x; sn[1] = s01.y; sn[2] = s23.x; sn[3] = s23.y;
-        sn[4] = s45.x; sn[5] = s45.y; sn[6] = s67.x; sn[7] = s67.y;
+        cs[0] = c01.x;
+        cs[1] = c01.y;
+        cs[2] = c23.x;
+        cs[3] = c23.y;
+        cs[4] = c45.x;
+        cs[5] = c45.y;
+        cs[6] = c67.x;
+        cs[7] = c67.y;
+        sn[0] = s01.x;
+        sn[1] = s01.y;
+        sn[2] = s23.x;
+        sn[3] = s23.y;
+        sn[4] = s45.x;
+        sn[5] = s45.y;
+        sn[6] = s67.x;
+        sn[7] = s67.y;
       }
     }
     if (tid < kHeadDim / 4) {
@@ -915,10 +951,30 @@ __global__ void __launch_bounds__(kUnionThreads, 1) DynamicSparseAttentionInt8Tc
     *reinterpret_cast<__nv_bfloat162*>(output + row_head1 + d1) = __floats2bfloat162_rn(o3e, o3o);
   }
 #else
-  (void)query; (void)key; (void)value; (void)selected_indices; (void)selected_counts; (void)seqlens_k;
-  (void)output; (void)tiles; (void)tiles_per_batch; (void)sequence_length; (void)num_heads; (void)kv_num_heads;
-  (void)capacity; (void)max_selected; (void)scale; (void)key_scale; (void)value_scale; (void)query_fp16;
-  (void)page_table; (void)kv_stride_capacity; (void)fallback_key; (void)fallback_value; (void)output_gate; (void)q_prep;
+  (void)query;
+  (void)key;
+  (void)value;
+  (void)selected_indices;
+  (void)selected_counts;
+  (void)seqlens_k;
+  (void)output;
+  (void)tiles;
+  (void)tiles_per_batch;
+  (void)sequence_length;
+  (void)num_heads;
+  (void)kv_num_heads;
+  (void)capacity;
+  (void)max_selected;
+  (void)scale;
+  (void)key_scale;
+  (void)value_scale;
+  (void)query_fp16;
+  (void)page_table;
+  (void)kv_stride_capacity;
+  (void)fallback_key;
+  (void)fallback_value;
+  (void)output_gate;
+  (void)q_prep;
 #endif
 }
 

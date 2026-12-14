@@ -47,10 +47,10 @@ struct alignas(256) QkChunk {
 };
 
 struct alignas(256) Control {
-  float solve[kCK * kCK];   // (I + L)^-1 diag(beta) in TF32 MMA A-fragment order
-  float mqk[kCK * kCK];     // decayed inclusive lower Q K^T in TF32 MMA A-fragment order
-  float prefix[kCK];        // exp(G_i)
-  float suffix[kCK];        // exp(G_last - G_i)
+  float solve[kCK * kCK];  // (I + L)^-1 diag(beta) in TF32 MMA A-fragment order
+  float mqk[kCK * kCK];    // decayed inclusive lower Q K^T in TF32 MMA A-fragment order
+  float prefix[kCK];       // exp(G_i)
+  float suffix[kCK];       // exp(G_last - G_i)
   uint32_t pad[32];
 };
 

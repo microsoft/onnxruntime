@@ -3985,12 +3985,12 @@ __global__ void __launch_bounds__(128, 4)
   __shared__ float sInj[kBM][4];
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;      // 0..3
-  const int lane = tid & 31;      // 0..31
-  const int warp_m = warp >> 1;   // 0..1 (16 rows each)
-  const int warp_n = warp & 1;    // 0..1 (32 cols each = 4 x n8)
-  const int g = lane >> 2;        // 0..7
-  const int t = lane & 3;         // 0..3
+  const int warp = tid >> 5;     // 0..3
+  const int lane = tid & 31;     // 0..31
+  const int warp_m = warp >> 1;  // 0..1 (16 rows each)
+  const int warp_n = warp & 1;   // 0..1 (32 cols each = 4 x n8)
+  const int g = lane >> 2;       // 0..7
+  const int t = lane & 3;        // 0..3
 
   const int h0 = static_cast<int>(blockIdx.x) * kBH;
   const int64_t row0 = static_cast<int64_t>(blockIdx.y) * kBM;
@@ -4023,8 +4023,8 @@ __global__ void __launch_bounds__(128, 4)
   const int num_groups = rank >> 5;
 
   // Coalesced 4x4 byte-perm loader for one k=32 x 64-col weight tile into sW[buf].
-  const int rg = tid >> 4;   // 0..7 (4 consecutive k rows)
-  const int cg = tid & 15;   // 0..15 (4 consecutive cols)
+  const int rg = tid >> 4;  // 0..7 (4 consecutive k rows)
+  const int cg = tid & 15;  // 0..15 (4 consecutive cols)
   auto load_w_tile = [&](int buf, int64_t col0, int grp) {
     const int64_t k_base = static_cast<int64_t>(grp) * 32 + rg * 4;
     const int64_t c_base = col0 + cg * 4;
@@ -4214,9 +4214,9 @@ __global__ void FinalizePostGateKernel(const float* __restrict__ gate_accum, T* 
 size_t HyperConnectionLowRankMixFusedHc8UpScratchBytes(const HyperConnectionLowRankMixConfig& config) {
   const size_t rows = static_cast<size_t>(config.rows);
   const size_t R = static_cast<size_t>(config.rank);
-  return Align256(rows * R) +                       // down_i8
-         Align256(rows * sizeof(float)) +           // down_scale
-         Align256(rows * 4 * sizeof(float));        // gate_accum
+  return Align256(rows * R) +                 // down_i8
+         Align256(rows * sizeof(float)) +     // down_scale
+         Align256(rows * 4 * sizeof(float));  // gate_accum
 }
 
 template <typename T>
