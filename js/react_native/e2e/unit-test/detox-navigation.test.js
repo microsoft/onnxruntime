@@ -69,5 +69,5 @@ test.each(['android', 'ios'])('EPContext navigation taps the unique button on %s
   );
   expect(element.mock.results[0].value.tap).toHaveBeenCalledTimes(1);
   expect(waitFor).toHaveBeenCalledWith({ tap: expect.any(Function) });
-  expect(waitFor.mock.results[0].value.toHaveText).toHaveBeenCalledWith('14/14 checks passed');
+  expect(waitFor.mock.results[0].value.toHaveText).toHaveBeenCalledWith('15/15 checks passed');
 });
