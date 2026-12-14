@@ -23,6 +23,119 @@ using namespace std;
 namespace onnxruntime {
 namespace test {
 
+namespace {
+class QuantizedMatMulScaleTester : public OpTester {
+ public:
+  explicit QuantizedMatMulScaleTester(bool dynamic)
+      : OpTester(dynamic ? "DynamicQuantizeMatMul" : "MatMulIntegerToFloat", 1, kMSDomain) {}
+
+  void RunWithCallerOutput(const std::vector<int64_t>& output_dims, const char* expected_error,
+                           float expected_value) {
+    SetTestFunctionCalled();
+    auto& model = BuildModel();
+    ASSERT_STATUS_OK(model.MainGraph().Resolve());
+    const std::string model_bytes = model.ToProto().SerializeAsString();
+    SessionOptions options;
+    options.graph_optimization_level = TransformerLevel::Default;
+    InferenceSession session(options, GetEnvironment());
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultCpuExecutionProvider()));
+    ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    std::unordered_map<std::string, OrtValue> feeds;
+    std::vector<std::string> output_names;
+    FillFeedsAndOutputNames(feeds, output_names);
+
+    const TensorShape output_shape(output_dims);
+    constexpr float canary = -12345.f;
+    std::vector<float> buffer(static_cast<size_t>(output_shape.Size()) + 2, canary);
+    std::vector<OrtValue> fetches(1);
+    auto allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+    Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), output_shape, buffer.data() + 1,
+                         allocator->Info(), fetches[0]);
+    const auto status = session.Run(RunOptions{}, feeds, output_names, &fetches);
+    EXPECT_EQ(buffer.front(), canary);
+    EXPECT_EQ(buffer.back(), canary);
+    if (expected_error != nullptr) {
+      EXPECT_FALSE(status.IsOK());
+      EXPECT_NE(status.ErrorMessage().find(expected_error), std::string::npos) << status.ErrorMessage();
+    } else {
+      ASSERT_STATUS_OK(status);
+      EXPECT_EQ(fetches[0].Get<Tensor>().Data<float>(), buffer.data() + 1);
+      for (size_t i = 1; i + 1 < buffer.size(); ++i) {
+        EXPECT_FLOAT_EQ(buffer[i], expected_value);
+      }
+    }
+  }
+};
+
+void TestQuantizedMatMulScale(const std::vector<int64_t>& a_dims, const std::vector<int64_t>& b_dims,
+                              const std::vector<int64_t>& output_dims,
+                              const std::vector<int64_t>& a_scale_dims,
+                              const std::vector<int64_t>& b_scale_dims,
+                              const char* expected_error, bool dynamic = false) {
+  for (bool constant_b : {false, true}) {
+    for (bool constant_scale : {false, true}) {
+      SCOPED_TRACE(MakeString("dynamic=", dynamic, ", constant_b=", constant_b,
+                              ", constant_scale=", constant_scale));
+      QuantizedMatMulScaleTester test(dynamic);
+      const auto a_size = static_cast<size_t>(TensorShape(a_dims).Size());
+      const auto b_size = static_cast<size_t>(TensorShape(b_dims).Size());
+      if (dynamic) {
+        test.AddInput<float>("A", a_dims, std::vector<float>(a_size, 1.f));
+      } else {
+        test.AddInput<uint8_t>("A", a_dims, std::vector<uint8_t>(a_size, 1));
+      }
+      test.AddInput<int8_t>("B", b_dims, std::vector<int8_t>(b_size, 1), constant_b);
+      if (!dynamic) {
+        test.AddInput<float>("a_scale", a_scale_dims,
+                             std::vector<float>(static_cast<size_t>(TensorShape(a_scale_dims).Size()), 2.f),
+                             constant_scale);
+      }
+      test.AddInput<float>("b_scale", b_scale_dims,
+                           std::vector<float>(static_cast<size_t>(TensorShape(b_scale_dims).Size()), 3.f),
+                           constant_scale);
+      test.AddOutput<float>("Y", output_dims,
+                            std::vector<float>(static_cast<size_t>(TensorShape(output_dims).Size()), 0.f));
+      test.RunWithCallerOutput(output_dims, expected_error, dynamic ? 6.f : 12.f);
+    }
+  }
+}
+}  // namespace
+
+TEST(QuantizedMatMulScaleTest, RejectOutputExpansion) {
+  constexpr const char* error = "must not expand the output shape";
+  TestQuantizedMatMulScale({1, 2}, {2, 1}, {1, 1}, {2, 1}, {}, error);
+  TestQuantizedMatMulScale({1, 2}, {2, 1}, {1, 1}, {}, {1, 1, 2}, error);
+  // FixupScaleTensor swaps a vector A scale into the B scale fallback.
+  TestQuantizedMatMulScale({1, 2}, {2, 1}, {1, 1}, {2}, {}, error);
+  TestQuantizedMatMulScale({2}, {2}, {}, {}, {2}, error);
+  // Even an extra leading singleton dimension changes the output shape.
+  TestQuantizedMatMulScale({1, 2}, {2, 1}, {1, 1}, {1, 1, 1}, {}, error);
+  TestQuantizedMatMulScale({1, 2}, {2, 1}, {1, 1}, {}, {2, 1}, error, true);
+}
+
+TEST(QuantizedMatMulScaleTest, RejectIncompatibleScale) {
+  TestQuantizedMatMulScale({2, 2}, {2, 1}, {2, 1}, {3, 1}, {}, "cannot broadcast");
+  TestQuantizedMatMulScale({2, 2}, {2, 1}, {2, 1}, {}, {3, 1}, "cannot broadcast", true);
+}
+
+TEST(QuantizedMatMulScaleTest, PreserveValidBroadcasting) {
+  TestQuantizedMatMulScale({2, 2}, {2, 2}, {2, 2}, {2, 1}, {2}, nullptr);
+  TestQuantizedMatMulScale({2, 2, 2}, {2, 2, 2}, {2, 2, 2}, {2, 2, 1}, {2, 1, 2}, nullptr);
+  TestQuantizedMatMulScale({2, 2}, {2}, {2}, {}, {2}, nullptr);
+  TestQuantizedMatMulScale({2, 2}, {2, 2}, {2, 2}, {}, {2, 1}, nullptr, true);
+}
+
+TEST(QuantizedMatMulScaleTest, EmptyOutput) {
+  TestQuantizedMatMulScale({0, 2}, {2, 1}, {0, 1}, {0, 1}, {}, nullptr);
+  TestQuantizedMatMulScale({0, 2}, {2, 1}, {0, 1}, {}, {0, 1}, nullptr, true);
+  TestQuantizedMatMulScale({0, 2}, {2, 1}, {0, 1}, {1, 2}, {},
+                           "must not expand the output shape");
+  TestQuantizedMatMulScale({0, 2}, {2, 1}, {0, 1}, {}, {1, 2},
+                           "must not expand the output shape", true);
+}
+
 template <typename IType, typename WType, typename OType>
 static void CalculateMatMulIntegerToFloat(const int64_t M, const int64_t N, const int64_t K,
                                           const std::vector<IType>& A_data, const std::vector<OType>& A_scale,

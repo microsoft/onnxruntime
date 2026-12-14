@@ -4,6 +4,7 @@
 #include "core/common/narrow.h"
 #include "core/common/safeint.h"
 #include "core/mlas/inc/mlas.h"
+#include "core/providers/common.h"
 #include "core/providers/cpu/math/element_wise_ops.h"
 #include "core/providers/cpu/math/matmul_helper.h"
 #include "core/providers/cpu/quantization/matmul_integer_base.h"
@@ -18,7 +19,16 @@ namespace onnxruntime {
 namespace contrib {
 
 namespace {
-void ScaleOutput(const Tensor& scale, Tensor& output) {
+Status ScaleOutput(const Tensor& scale, Tensor& output) {
+  TensorShape broadcast_shape;
+  ORT_RETURN_IF_ERROR(ComputeBroadcastOutputShape("ScaleOutput", scale.Shape(), output.Shape(), broadcast_shape));
+  ORT_RETURN_IF_NOT(broadcast_shape == output.Shape(),
+                    "ScaleOutput: scale shape ", scale.Shape().ToString(),
+                    " must not expand the output shape ", output.Shape().ToString());
+  if (output.Shape().Size() == 0) {
+    return Status::OK();
+  }
+
   ProcessBroadcastSpanFuncs funcs{
       [](BroadcastHelper& per_iter_bh) {
         per_iter_bh.OutputEigen<float>() = per_iter_bh.ScalarInput0<float>() * per_iter_bh.EigenInput1<float>().array();
@@ -36,6 +46,7 @@ void ScaleOutput(const Tensor& scale, Tensor& output) {
   BroadcastHelper broadcast_helper(input_broadcaster, output_broadcaster);
 
   BroadcastLooper(broadcast_helper, funcs);
+  return Status::OK();
 }
 }  // namespace
 
@@ -267,7 +278,7 @@ Status DynamicQuantizeMatMul::Compute(OpKernelContext* ctx) const {
         ctx->Input<Tensor>(IN_BIAS)));
 
     if (!is_b_scale_supported) {
-      ScaleOutput(*b_scale_tensor, *ctx->Output<Tensor>(0));
+      ORT_RETURN_IF_ERROR(ScaleOutput(*b_scale_tensor, *ctx->Output<Tensor>(0)));
     }
   }
   // Guard against KleidiAI functions being called in non-Kleidi builds
@@ -383,10 +394,10 @@ Status MatMulIntegerToFloat::Compute(OpKernelContext* ctx) const {
       ctx->Input<Tensor>(IN_BIAS)));
 
   if (!is_a_scale_scalar) {
-    ScaleOutput(*a_scale_tensor, *ctx->Output<Tensor>(0));
+    ORT_RETURN_IF_ERROR(ScaleOutput(*a_scale_tensor, *ctx->Output<Tensor>(0)));
   }
   if (!is_b_scale_supported) {
-    ScaleOutput(*b_scale_tensor, *ctx->Output<Tensor>(0));
+    ORT_RETURN_IF_ERROR(ScaleOutput(*b_scale_tensor, *ctx->Output<Tensor>(0)));
   }
 
   return Status::OK();
