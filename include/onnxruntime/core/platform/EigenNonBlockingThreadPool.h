@@ -1612,12 +1612,12 @@ class ThreadPoolTempl : public onnxruntime::concurrency::ExtendedThreadPoolInter
   }
 
   // Convert spin_duration_us into an iteration count for the spin loop.
-  //   -1 (default): use the original fixed iteration count (1 << 20).
+  //   -1 (default): DefaultSpinCount(), the duration of 1 << 20 PAUSE instructions.
   //    0: no spinning.
   //   >0: calibrate SpinPause() latency and compute the corresponding count.
   static int ComputeSpinCount(int spin_duration_us) {
     if (spin_duration_us == 0) return 0;
-    if (spin_duration_us < 0) return 1 << 20;  // ~1M iterations (original default)
+    if (spin_duration_us < 0) return DefaultSpinCount();
     int ns_per_iter = CalibrateSpinPauseNs();
     auto count = static_cast<int64_t>(spin_duration_us) * 1000 / ns_per_iter;
     return static_cast<int>(std::min<int64_t>(count, 1 << 30));
@@ -1734,7 +1734,7 @@ class ThreadPoolTempl : public onnxruntime::concurrency::ExtendedThreadPoolInter
       Work w = q.PopFront();
       if (!w) {
         // Spin waiting for work. spin_count_ is determined at construction:
-        //   default (-1): 1<<20 iterations (original behavior)
+        //   default (-1): DefaultSpinCount()
         //   0: no spinning (skip loop entirely)
         //   >0 us: iteration count derived from one-time SpinPause() calibration
         // When spin_backoff_max_ > 1, ThreadPoolWaiter emits an exponentially
