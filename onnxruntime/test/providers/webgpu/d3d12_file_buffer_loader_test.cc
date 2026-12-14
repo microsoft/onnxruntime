@@ -291,16 +291,32 @@ TEST_F(D3D12FileBufferLoaderTest, UmaEarlyCancellationDuringAllocationReturnsCan
   if (!loader->UsesUMA()) {
     GTEST_SKIP() << "Selected adapter does not support the UMA write-back path";
   }
+  // LoadInternal checks once and LoadUma checks once per range during validation
+  // (1 + ranges.size() = 5 checks). Allow the first allocated buffer to publish
+  // and begin reading, then cancel during allocation/publication of later ranges.
+  const unsigned validation_checks = 1u + static_cast<unsigned>(ranges.size());
+  const unsigned cancel_after_calls = validation_checks + 1u;
   struct State {
     std::atomic<unsigned> calls{0};
-  } state;
+    unsigned cancel_after = 0;
+  } state{{0}, cancel_after_calls};
   const Loader::CancellationToken cancellation{
-      [](void* opaque) noexcept { return static_cast<State*>(opaque)->calls.fetch_add(1) >= 4; }, &state};
+      [](void* opaque) noexcept {
+        auto& s = *static_cast<State*>(opaque);
+        return s.calls.fetch_add(1) >= s.cancel_after;
+      },
+      &state};
   Loader::BufferCollection batch;
   status = loader->Load(ranges, batch, cancellation);
   EXPECT_EQ(status.Code(), common::MODEL_LOAD_CANCELED);
+  // Confirm cancellation occurred after validation had finished and allocation started.
+  EXPECT_GT(state.calls.load(), cancel_after_calls);
   EXPECT_TRUE(batch.buffers.empty());
   EXPECT_TRUE(batch.heaps.empty());
+  // Loader must remain reusable after mid-allocation cancellation.
+  status = loader->Load(ranges, batch);
+  ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
+  CheckReadback(batch, ranges);
 }
 
 TEST_F(D3D12FileBufferLoaderTest, InvalidUmaConfigurationIsRejected) {
