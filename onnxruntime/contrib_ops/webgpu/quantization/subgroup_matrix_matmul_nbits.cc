@@ -120,12 +120,10 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader,
 
 Status GenerateShaderCode8x8x8(ShaderHelper& shader, const ShaderVariableHelper& a, const ShaderVariableHelper& b,
                                const ShaderVariableHelper& scales_b,
-                               const ShaderVariableHelper& output, uint32_t nbits, bool fp16_inputs,
-                               bool has_zero_points, bool has_bias,
+                               const ShaderVariableHelper& output, uint32_t nbits, bool has_zero_points, bool has_bias,
                                bool has_weight_idx, bool has_weight_idx_indirect, bool has_qlora_up,
                                const ShaderVariableHelper* lora_t) {
   return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_matmul_nbits_8x8x8.wgsl.template",
-                             WGSL_TEMPLATE_PARAMETER(fp16_inputs, fp16_inputs),
                              WGSL_TEMPLATE_PARAMETER(has_bias, has_bias),
                              WGSL_TEMPLATE_PARAMETER(has_qlora_up, has_qlora_up),
                              WGSL_TEMPLATE_PARAMETER(has_weight_idx, has_weight_idx),
@@ -167,9 +165,7 @@ Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader
 
   if (config_.Is(8, 8, 8)) {
     ORT_ENFORCE(config_.resultComponentType == wgpu::SubgroupMatrixComponentType::F32);
-    const bool fp16_inputs = config_.componentType == wgpu::SubgroupMatrixComponentType::F16;
-    return GenerateShaderCode8x8x8(shader, a, b, scales_b, output, nbits_, fp16_inputs,
-                                   has_zero_points_, has_bias_,
+    return GenerateShaderCode8x8x8(shader, a, b, scales_b, output, nbits_, has_zero_points_, has_bias_,
                                    has_weight_idx_, has_weight_idx_indirect_, has_qlora_up_, lora_t);
   } else if (config_.Is(8, 16, 16)) {
     return GenerateShaderCode8x16x16(shader, b, scales_b, output, nbits_, config_, has_zero_points_, has_bias_,

@@ -304,6 +304,7 @@ void RunFp32Numerics(const ConfigOptions& provider_options = {}) {
       {2, 2048, 129, 2},
       {37, 2176, 127, 2},
       {37, 2176, 64, 2},
+      {65, 2048, 128, 1},  // Includes partial rows in the FP32 subgroup-matrix tile.
   };
   for (const auto& shape : shapes) {
     const auto [m, k, n, batch] = shape;

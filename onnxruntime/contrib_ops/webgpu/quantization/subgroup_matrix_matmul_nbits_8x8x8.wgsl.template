@@ -5,7 +5,6 @@
 // https://github.com/ggml-org/llama.cpp/blob/d04e7163c85a847bc61d58c22f2c503596db7aa8/ggml/src/ggml-metal/ggml-metal.metal#L6066
 
 #param n_bits
-#param fp16_inputs
 #param has_zero_points
 #param has_bias
 #param has_qlora_up
@@ -161,21 +160,10 @@ fn storeOutput(offset:u32, row: u32, col:u32, src_slot:u32, row_limit:i32) {
 
 #if has_qlora_up
 const kQLoRAAddCount = 4u;
-#if fp16_inputs
 alias QLoRAMatGroup = array<subgroup_matrix_result<f32, 8, 8>, kQLoRAAddCount>;
-#else
-alias QLoRAElement = compute_precision;
-const kQLoRAMatM = 8u;
-const kQLoRAMatN = 8u;
-const kQLoRABaseCapacity = tile_cols * tile_k;
-const kQLoRADeltaCapacity = tile_rows * tile_k;
-const kQLoRASubgroups = 4u;
-#include "quantization/subgroup_matrix_qlora_add.wgsl.template"
-#endif
 
 fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
-            a_global_base: u32, b_global_base: u32, local_idx: u32,
-            subgroup: u32, lane: u32, lanes: u32) -> QLoRAMatGroup {
+            a_global_base: u32, b_global_base: u32, local_idx: u32) -> QLoRAMatGroup {
   for (var idx = local_idx; idx < tile_rows * tile_k; idx += workgroup_size_x) {
     let row = idx / tile_k;
     let col = idx % tile_k;
@@ -198,13 +186,8 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
   }
   workgroupBarrier();
 
-
-#if fp16_inputs
-  // Accumulate the up projection into the FP32 base before narrowing the output.
+  // Accumulate the up projection into the FP32 base.
   var accum = base;
-#else
-  var accum: QLoRAMatGroup;
-#endif
   for (var k = 0u; k < tile_k; k += 8u) {
     let a = subgroupMatrixLoad<subgroup_matrix_left<compute_precision, 8, 8>, row_major>(
         &tile_A, a_offset + k, tile_k);
@@ -214,13 +197,9 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
       accum[n] = subgroupMatrixMultiplyAccumulate(a, b, accum[n]);
     }
   }
-#if fp16_inputs
-  // All waves must finish loading the shared adapter inputs before reuse.
+  // All subgroups must finish loading the shared adapter inputs before reuse.
   workgroupBarrier();
   return accum;
-#else
-  return qlora_add(base, accum, &tile_B, &tile_A, subgroup, lane, lanes);
-#endif
 }
 #endif
 
@@ -281,14 +260,14 @@ $MAIN {
 #if has_qlora_up
   let row0 = qlora_up(QLoRAMatGroup(matC00, matC01, matC02, matC03),
                        (subtile_idy * subtile_rows + 0u) * tile_k, subtile_idx * subtile_cols * tile_k,
-                       a_global_base, b_global_base, local_idx, subtile_id, sg_id, sg_size);
+                       a_global_base, b_global_base, local_idx);
   matC00 = row0[0];
   matC01 = row0[1];
   matC02 = row0[2];
   matC03 = row0[3];
   let row1 = qlora_up(QLoRAMatGroup(matC10, matC11, matC12, matC13),
                        (subtile_idy * subtile_rows + 8u) * tile_k, subtile_idx * subtile_cols * tile_k,
-                       a_global_base, b_global_base, local_idx, subtile_id, sg_id, sg_size);
+                       a_global_base, b_global_base, local_idx);
   matC10 = row1[0];
   matC11 = row1[1];
   matC12 = row1[2];
