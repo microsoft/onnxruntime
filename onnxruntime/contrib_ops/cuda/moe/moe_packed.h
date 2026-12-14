@@ -105,6 +105,12 @@ struct MoEPackedParams {
   int64_t up_exp_stride_bytes{0};
   int native_slots{0};
   const MoEPackedSlotWeights* borrowed_weights{nullptr};
+  // Per-slot/per-expert variable-rate CPTC metadata (used when gate_type/down_type == kPackedTypeCptcInt8Var).
+  const uint8_t* const* var_gate_ptrs{nullptr};
+  const uint8_t* const* var_up_ptrs{nullptr};
+  const uint8_t* const* var_down_ptrs{nullptr};
+  const uint8_t* var_gate_bits{nullptr};
+  const uint8_t* var_down_bits{nullptr};
 };
 
 inline constexpr int kMoEPackedL2PrefetchMaxRanges = 16;
@@ -452,6 +458,19 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   int64_t down_type_{-1};
   bool bf16_tc_supported_{false};
   bool sm90_wgmma_supported_{false};
+
+  // Cached device metadata for non-offload full-GPU kPackedTypeCptcInt8Var constant weight tensors.
+  int32_t var_num_experts_{0};
+  int32_t var_inter_size_{0};
+  int32_t var_hidden_size_{0};
+  const uint8_t* var_cached_gate_base_{nullptr};
+  const uint8_t* var_cached_up_base_{nullptr};
+  const uint8_t* var_cached_down_base_{nullptr};
+  IAllocatorUniquePtr<const uint8_t*> d_var_gate_ptrs_;
+  IAllocatorUniquePtr<const uint8_t*> d_var_up_ptrs_;
+  IAllocatorUniquePtr<const uint8_t*> d_var_down_ptrs_;
+  IAllocatorUniquePtr<uint8_t> d_var_gate_bits_;
+  IAllocatorUniquePtr<uint8_t> d_var_down_bits_;
 
   onnxruntime::moe_offload::MoeOffloadSessionPolicy offload_policy_{};
   onnxruntime::moe_offload::MoeExpertSourceDescriptor offload_source_desc_{};

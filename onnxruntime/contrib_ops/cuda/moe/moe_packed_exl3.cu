@@ -1944,7 +1944,7 @@ Status LaunchMoEPackedExl3Tiles(
     bool use_prefill_128,
     void* prefill_act_ws,
     size_t prefill_act_ws_bytes) {
-  if (gguf_quant::IsCptcType(params.gate_type)) {
+  if (gguf_quant::IsCptcMoEAnyType(params.gate_type)) {
     return LaunchMoEPackedCptcTiles<CudaT>(
         stream, input, gate_bank, up_bank, down_bank, sorted_routes, tiles, d_num_tiles, launch_tiles, params,
         fc1_out, fc2_out, gate_ptrs, up_ptrs, down_ptrs, use_prefill_tiles, use_prefill_64, use_prefill_128,
