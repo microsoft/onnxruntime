@@ -1352,8 +1352,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // Env-gated diagnostics (ORT_FPA_INTB_DEBUG=1): dump the selected tactic, the kernel path
       // (GEMV CUDA kernel vs CUTLASS GEMM), the weight format, and the device/packing SM so that
       // SM90 layout-selection issues can be traced.
-      static const bool fpA_intB_debug =
-          ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_DEBUG", 0) != 0;
+      const bool fpA_intB_debug = fp_a_int_b_debug_;
 
       using onnxruntime::llm::kernels::fpA_intB_gemv::KernelType;
       KernelType cuda_kernel_type;

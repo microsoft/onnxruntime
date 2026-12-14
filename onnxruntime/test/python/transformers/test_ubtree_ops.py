@@ -260,7 +260,8 @@ def _short_gemm_worker():
     # two iterations of its 128-wide K step loop.
     sm_count = _cuda_sm_count() or 256
     k_cols = 17 * 128
-    for n_cols in (256, 16 * (3 * sm_count + 16)):
+    large_n = 64 * ((3 * sm_count) // 4 + 1)
+    for n_cols in (256, large_n):
         print(f"SHAPE N={n_cols} K={k_cols} KWARPS={8 if n_cols // 16 <= 3 * sm_count else 4}", flush=True)
         weights = rng.integers(0, 256, (n_cols, k_cols // 32, 16), dtype=np.uint8)
         q = np.empty((n_cols, k_cols), dtype=np.float64)
@@ -1493,6 +1494,68 @@ class TestUBTreeCudaOps(unittest.TestCase):
         np.testing.assert_array_equal(out_tree.view(np.uint16), out_ref.view(np.uint16))
         np.testing.assert_array_equal(pk_tree.view(np.uint16), pk_ref.view(np.uint16))
         np.testing.assert_array_equal(pv_tree.view(np.uint16), pv_ref.view(np.uint16))
+
+    def test_paged_attention_revalidates_reused_tree_metadata_buffer(self):
+        nh, nkv, hd, q_len = 8, 4, 64, 4
+        blk_size, num_blks = 256, 2
+        model = self._build_paged_attention_append_graph(
+            nh, nkv, hd, q_len, blk_size, num_blks, is_causal=1, with_tree=True
+        )
+        graph = model.graph
+        second_attention = onnx.NodeProto()
+        second_attention.CopyFrom(graph.node[2])
+        graph.node[2].input[-1] = "first_parents"
+        second_attention.input[3] = "second_kc"
+        second_attention.input[4] = "second_vc"
+        second_attention.input[-1] = "second_parents"
+        second_attention.output[0] = "second_out"
+        graph.node.insert(0, helper.make_node("Neg", ["parents"], ["first_parents"]))
+        graph.node.extend(
+            [
+                helper.make_node("Cast", ["dep"], ["zero_i32"], to=TensorProto.INT32),
+                helper.make_node("Add", ["next_parents", "zero_i32"], ["second_parents"]),
+                helper.make_node("Add", ["kc", "zero"], ["second_kc"]),
+                helper.make_node("Add", ["vc", "zero"], ["second_vc"]),
+                second_attention,
+            ]
+        )
+        graph.input.append(helper.make_tensor_value_info("next_parents", TensorProto.INT32, [q_len]))
+        for name in ("first_parents", "second_parents"):
+            graph.output.append(helper.make_tensor_value_info(name, TensorProto.INT32, [q_len]))
+        graph.output.append(helper.make_tensor_value_info("second_out", TensorProto.FLOAT16, [q_len, nh * hd]))
+
+        sess = _make_cuda_session(self.ort, model)
+        if sess is None:
+            self.skipTest("CUDAExecutionProvider session unavailable")
+        feeds, kc, vc = self._paged_attention_append_feed(nh, nkv, hd, 0, q_len, blk_size, num_blks, seed=95)
+        feeds.update(
+            kc=kc,
+            vc=vc,
+            meta=np.array([q_len, q_len, 0], dtype=np.int32),
+            parents=np.full(q_len, 2, dtype=np.int32),
+            next_parents=np.array([-1, 0, 0, 1], dtype=np.int32),
+        )
+        # Both intermediates are graph outputs so I/O binding can force the same GPU address. The data dependency
+        # through `dep` ensures the second write happens only after the first attention consumes the all-linear IDs.
+        storage = self.ort.OrtValue.ortvalue_from_numpy(np.empty(q_len, dtype=np.int32), "cuda", 0)
+        io = sess.io_binding()
+        for name, value in feeds.items():
+            io.bind_cpu_input(name, value)
+        for output in graph.output:
+            if output.name in ("first_parents", "second_parents"):
+                io.bind_ortvalue_output(output.name, storage)
+            else:
+                io.bind_output(output.name)
+        sess.run_with_iobinding(io)
+        io.synchronize_outputs()
+        outputs = dict(zip((output.name for output in graph.output), io.get_outputs(), strict=True))
+        for name in ("first_parents", "second_parents"):
+            self.assertEqual(outputs[name].data_ptr(), storage.data_ptr())
+        np.testing.assert_array_equal(storage.numpy(), feeds["next_parents"])
+
+        io.bind_cpu_input("next_parents", np.array([0, 0, 1, 2], dtype=np.int32))
+        with self.assertRaisesRegex(Exception, "topological order"):
+            sess.run_with_iobinding(io)
 
     def test_paged_attention_rejects_short_tree_row_beside_long_linear_row(self):
         # The tree-capable backends size their launches by the batch's longest row, so a 4-token tree row next to a

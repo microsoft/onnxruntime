@@ -529,6 +529,7 @@ class MatMulNBits final : public CudaKernel {
   int64_t accuracy_level_{0};
   // ORT_FPA_INTB_W8A8_MIN_M: minimum M for the W8A8 INT8 prefill path; -1 keeps the per-architecture default.
   int w8a8_min_m_env_{ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_W8A8_MIN_M", -1)};
+  bool fp_a_int_b_debug_{ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_DEBUG", 0) != 0};
   int sm_{0};
   bool column_wise_quant_blk_{true};
 

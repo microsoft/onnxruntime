@@ -566,10 +566,12 @@ Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
     }
 
     if (meta.input_pre >= 0) {
-      gm.pre = context->Input<Tensor>(meta.input_pre)->Data<float>();
+      const Tensor* pre = context->Input<Tensor>(meta.input_pre);
+      gm.pre = pre->Data<float>();
     }
     if (meta.input_post >= 0) {
-      gm.post = context->Input<Tensor>(meta.input_post)->Data<float>();
+      const Tensor* post = context->Input<Tensor>(meta.input_post);
+      gm.post = post->Data<float>();
     }
 
     gm.n = meta.n;

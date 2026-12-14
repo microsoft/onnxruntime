@@ -466,13 +466,21 @@ class TestTrellisPackedOps(unittest.TestCase):
             model.graph.node[0].input[0] = "A_typed"
             model.graph.node.insert(0, helper.make_node("Cast", ["A"], ["A_typed"], to=TensorProto.BFLOAT16))
             sess = _create_session(model, "CUDAExecutionProvider")
-            for rows in (1, 8, 33, 64):
-                with self.subTest(rate=rate, rows=rows):
-                    a = (rng.normal(0, 0.2, (rows, k)) * 2.0**-60).astype(np.float32)
+            for rows, tiny_pre_scale in ((1, False), (8, False), (33, False), (64, False), (33, True)):
+                with self.subTest(rate=rate, rows=rows, tiny_pre_scale=tiny_pre_scale):
+                    if tiny_pre_scale:
+                        # The BF16 impulse is normal, but PRE makes its FP32 magnitude subnormal. In the FP32
+                        # accumulation GEMM the inverse prologue shift is too small to store as a float.
+                        a = np.zeros((rows, k), dtype=np.float32)
+                        a[:, 0] = np.ldexp(1.0, -120)
+                        case_pre = np.ldexp(pre, -18)
+                    else:
+                        a = (rng.normal(0, 0.2, (rows, k)) * 2.0**-60).astype(np.float32)
+                        case_pre = pre
                     typed = _bf16_u16_to_f32(_f32_to_bf16_u16(a)).astype(np.float64)
-                    ref = _fwht_blocks(_fwht_blocks(typed * pre, 128) @ w, 128) * post.astype(np.float64)
+                    ref = _fwht_blocks(_fwht_blocks(typed * case_pre, 128) @ w, 128) * post.astype(np.float64)
                     self.assertTrue(np.all(np.isfinite(ref)) and np.max(np.abs(ref)) < 1e30)
-                    got = sess.run(None, {"A": a, "B": codes, "PRE": pre, "POST": post})[0]
+                    got = sess.run(None, {"A": a, "B": codes, "PRE": case_pre, "POST": post})[0]
                     self.assertTrue(np.all(np.isfinite(got)), "EXL3 MatMulPacked output overflowed")
                     relative_max = float(np.max(np.abs(got - ref))) / float(np.max(np.abs(ref)))
                     self.assertLess(relative_max, 3e-3)
@@ -2481,8 +2489,8 @@ for out in outputs:
                     )
                     sess = _create_session(model, "CUDAExecutionProvider")
                     top_k = 8 if act == "situ" else self.top_k
-                    # rows=1,5: decode; rows=160,300: 32-route & 64-route INT8 IMMA prefill
-                    for rows in (1, 5, 160, 300):
+                    # At top_k=2, 160 rows reach 32-route prefill; 1024 rows reach the 2048-route cutoff for 64-route prefill.
+                    for rows in (1, 5, 160, 1024):
                         with self.subTest(rates=rates, act=act, dtype=dtype, rows=rows):
                             x = rng.normal(0, 0.3, (rows, self.hidden)).astype(np.float32)
                             logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
@@ -2520,9 +2528,9 @@ for out in outputs:
                         x_tiny = np.zeros((rows, self.hidden), dtype=np.float32)
                         x_tiny[:, 0] = np.ldexp(1.0, exp_pow)
                         x_tiny[:, 128] = -np.ldexp(1.0, exp_pow)
-                        got = sess.run(
-                            None, {"X_f32": x_tiny, "R_f32": logits, "G": raw[0], "U": raw[1], "D": raw[2]}
-                        )[0]
+                        got = sess.run(None, {"X_f32": x_tiny, "R_f32": logits, "G": raw[0], "U": raw[1], "D": raw[2]})[
+                            0
+                        ]
                         ref = _cptc_moe_reference(x_tiny, logits, *dense, self.top_k, TensorProto.BFLOAT16)
                         self.assertTrue(np.all(np.isfinite(got)))
                         np.testing.assert_allclose(got, ref, rtol=5e-2, atol=1e-30)
