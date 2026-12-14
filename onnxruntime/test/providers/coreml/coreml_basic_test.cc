@@ -13,10 +13,12 @@
 #include "core/graph/constants.h"
 #include "core/graph/graph.h"
 #include "core/graph/graph_viewer.h"
+#include "core/graph/indexed_sub_graph.h"
 #include "core/optimizer/graph_transformer_level.h"
 #include "core/providers/coreml/coreml_provider_factory_creator.h"
 #include "core/providers/coreml/coreml_provider_factory.h"
-#include "core/providers/coreml/builders/coreml_spec.h"
+#include "core/providers/coreml/builders/model_builder.h"
+#include "core/providers/coreml/model/host_utils.h"
 #include "core/session/inference_session.h"
 #include "core/session/onnxruntime_cxx_api.h"
 #include "test/common/tensor_op_test_utils.h"
@@ -3965,6 +3967,54 @@ void RunAttentionLayoutWorkaroundTest(gsl::span<const int64_t> perm,
   EXPECT_TRUE(std::filesystem::exists(cache_root / "attentionlayout" / "0_dynamic_mlprogram_attention_layout_v2"));
 }
 }  // namespace
+
+TEST(CoreMLExecutionProviderTest, AttentionLayoutWorkaroundAfterConsumerFusion) {
+  const auto& logger = DefaultLoggingManager().DefaultLogger();
+  onnxruntime::Model model("consumer_fusion", false, ModelMetaData(), PathString(),
+                           IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 17}}, {}, logger);
+  auto& graph = model.MainGraph();
+  TypeProto type;
+  auto* tensor = type.mutable_tensor_type();
+  tensor->set_elem_type(TensorProto_DataType_FLOAT);
+  tensor->mutable_shape()->add_dim()->set_dim_value(4);
+  auto& x = graph.GetOrCreateNodeArg("X", &type);
+  auto& y = graph.GetOrCreateNodeArg("Y", &type);
+  auto& product = graph.GetOrCreateNodeArg("product", &type);
+  auto& output = graph.GetOrCreateNodeArg("output", &type);
+  auto& mul = graph.AddNode("mul", "Mul", "", {&x, &y}, {&product});
+  auto& relu = graph.AddNode("relu", "Relu", "", {&product}, {&output});
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  auto partition = [](const Node& node) {
+    IndexedSubGraph subgraph;
+    subgraph.nodes = {node.Index()};
+    auto meta = std::make_unique<IndexedSubGraph::MetaDef>();
+    meta->name = node.Name() + "_partition";
+    meta->domain = "test";
+    meta->since_version = 1;
+    for (const auto* input : node.InputDefs()) {
+      meta->inputs.push_back(input->Name());
+    }
+    meta->outputs = {node.OutputDefs()[0]->Name()};
+    subgraph.SetMetaDef(std::move(meta));
+    return subgraph;
+  };
+
+  // During ORT format loading, another EP can fuse a consumer without a subsequent Resolve.
+  auto previous = partition(relu);
+  auto& fused = graph.BeginFuseSubGraph(previous, "fused_relu");
+  graph.FinalizeFuseSubGraph(previous, fused);
+  auto current = partition(mul);
+  GraphViewer view(graph, current);
+  ASSERT_THAT(view.GetConsumerNodes("product"), testing::Contains(nullptr));
+
+  auto options = MakeCoreMLProviderOptions("MLProgram", "CPUOnly");
+  options[kCoremlProviderOption_EnableAttentionLayoutWorkaround] = "1";
+  std::unique_ptr<coreml::Model> compiled;
+  ASSERT_STATUS_OK(coreml::ModelBuilder::Build(view, logger, coreml::util::CoreMLVersion(),
+                                               CoreMLOptions(options), {"X", "Y"}, {"product"}, compiled));
+  ASSERT_NE(compiled, nullptr);
+}
 
 TEST(CoreMLExecutionProviderTest, AttentionLayoutWorkaround) {
   RunAttentionLayoutWorkaroundTest(AsSpan<int64_t>({0, 2, 3, 1}), {}, false, false, true, true);

@@ -77,8 +77,12 @@ bool TryAddScaledKeyTranspose(ModelBuilder& model_builder, const Node& node) {
   const auto& output_name = node.OutputDefs()[0]->Name();
   bool feeds_matmul_rhs = false;
   for (const auto* consumer : graph.GetConsumerNodes(output_name)) {
-    if (graph.GetNode(consumer->Index()) != nullptr && consumer->Domain() == kOnnxDomain &&
-        consumer->OpType() == "MatMul" && consumer->InputDefs()[1]->Name() == output_name) {
+    // A previous EP fusion can leave stale consumer indices until the next graph resolve.
+    if (consumer == nullptr || graph.GetNode(consumer->Index()) == nullptr) {
+      continue;
+    }
+    if (consumer->Domain() == kOnnxDomain && consumer->OpType() == "MatMul" &&
+        consumer->InputDefs()[1]->Name() == output_name) {
       feeds_matmul_rhs = true;
       break;
     }
