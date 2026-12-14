@@ -826,10 +826,17 @@ class InferenceSession {
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
   void PruneExpiredLoraInputs();
 
-  [[nodiscard]] common::Status PrepareLoraFeeds(const RunOptions& run_options,
-                                                gsl::span<const std::string> feed_names,
-                                                gsl::span<const OrtValue> feeds,
-                                                InlinedVector<OrtValue>& prepared_feeds);
+  struct LoraFeedCopy {
+    const lora::LoraAdapter* adapter;
+    std::weak_ptr<const int> token;
+    size_t feed_index;
+  };
+
+  void PrepareLoraFeeds(const RunOptions& run_options, gsl::span<const std::string> feed_names,
+                        gsl::span<const OrtValue> feeds, InlinedVector<OrtValue>& prepared_feeds,
+                        InlinedVector<LoraFeedCopy>& pending_copies);
+  void CacheCopiedLoraFeeds(gsl::span<const std::string> feed_names, gsl::span<const OrtValue> copied_feeds,
+                            gsl::span<const LoraFeedCopy> pending_copies);
 #endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
   void SetLoggingManager(const SessionOptions& session_options,
@@ -971,7 +978,7 @@ class InferenceSession {
   std::unique_ptr<SessionState> session_state_;
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-  InlinedHashSet<std::string> lora_input_cache_ep_types_;
+  bool has_device_lora_inputs_ = false;
 
   struct CachedAdapterInputs {
     std::weak_ptr<const int> token;

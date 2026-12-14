@@ -30,7 +30,6 @@
 #include "core/framework/bfc_arena.h"
 #include "core/framework/error_code_helper.h"
 #include "core/framework/device_stream_collection.h"
-#include "core/framework/data_transfer.h"
 #include "core/framework/ep_context_utils.h"
 #include "core/framework/execution_frame.h"
 #include "core/framework/feeds_fetches_manager.h"
@@ -1078,13 +1077,7 @@ common::Status InferenceSession::RegisterExecutionProvider(const std::shared_ptr
 
   p_exec_provider->SetLogger(session_logger_);
   session_profiler_.AddEpProfilers(p_exec_provider->GetProfiler());
-  auto status = execution_providers_.Add(provider_type, p_exec_provider);
-#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-  if (status.IsOK() && p_exec_provider->SupportsLoraInputCaching()) {
-    lora_input_cache_ep_types_.insert(provider_type);
-  }
-#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-  return status;
+  return execution_providers_.Add(provider_type, p_exec_provider);
 }
 
 // Custom Op support
@@ -3361,6 +3354,15 @@ common::Status InferenceSession::Initialize() {
                                              !saving_model,
                                              saving_ort_format));
 
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+    const auto& input_nodes = session_state_->GetInputNodeInfoMap();
+    has_device_lora_inputs_ = std::any_of(input_nodes.begin(), input_nodes.end(), [](const auto& input) {
+      const auto& consumers = input.second;
+      return !consumers.empty() && consumers.front().p_node && consumers.front().device &&
+             !consumers.front().device->UsesCpuMemory();
+    });
+#endif
+
 #if !defined(ORT_MINIMAL_BUILD)
     if (saving_model) {
       if (session_state_->GetFuncMgr().NumFuncs() > 0) {
@@ -3828,7 +3830,7 @@ Status InferenceSession::SetEpDynamicOptions(gsl::span<const char* const> keys,
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 void InferenceSession::PruneExpiredLoraInputs() {
-  if (lora_input_cache_ep_types_.empty()) {
+  if (!has_device_lora_inputs_) {
     return;
   }
 
@@ -3836,14 +3838,11 @@ void InferenceSession::PruneExpiredLoraInputs() {
   std::erase_if(lora_input_cache_, [](const auto& entry) { return entry.second.token.expired(); });
 }
 
-Status InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
-                                          gsl::span<const std::string> feed_names,
-                                          gsl::span<const OrtValue> feeds,
-                                          InlinedVector<OrtValue>& prepared_feeds) {
-  if (run_options.active_adapters.empty() || lora_input_cache_ep_types_.empty()) {
-    return Status::OK();
-  }
-
+void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
+                                        gsl::span<const std::string> feed_names,
+                                        gsl::span<const OrtValue> feeds,
+                                        InlinedVector<OrtValue>& prepared_feeds,
+                                        InlinedVector<LoraFeedCopy>& pending_copies) {
   InlinedHashMap<std::string_view, size_t> feed_indices;
   feed_indices.reserve(feed_names.size());
   for (size_t i = 0; i < feed_names.size(); ++i) {
@@ -3852,19 +3851,13 @@ Status InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
   }
 
   std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
+  const auto& input_nodes = session_state_->GetInputNodeInfoMap();
   for (const auto* adapter : run_options.active_adapters) {
     const auto& token = adapter->CacheToken();
-    CachedAdapterInputs* cache = nullptr;
-    if (auto entry = lora_input_cache_.find(adapter); entry != lora_input_cache_.end()) {
-      if (entry->second.token.lock() == token) {
-        cache = &entry->second;
-      } else {
-        lora_input_cache_.erase(entry);
-      }
-    }
-
-    std::unordered_map<std::string, OrtValue> new_device_values;
-    std::vector<IDataTransfer::SrcDstPair> copies;
+    const auto entry = lora_input_cache_.find(adapter);
+    const auto* cache = entry != lora_input_cache_.end() && entry->second.token.lock() == token
+                            ? &entry->second.device_values
+                            : nullptr;
     const auto [begin, end] = adapter->GetParamIterators();
     for (auto it = begin; it != end; ++it) {
       const auto& [name, param] = *it;
@@ -3874,62 +3867,68 @@ Status InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
       }
 
       const auto& feed = feeds[index->second];
-      if (!feed.IsAllocated() || !feed.IsTensor()) {
+      if (!feed.IsTensor()) {
         continue;
       }
       const auto& source = feed.Get<Tensor>();
-      // Python and the C API resolve duplicate names differently. Preserve the
-      // exact adapter tensor selected by the caller in either case.
+      // Preserve the exact adapter tensor selected by the caller for overlapping names.
       if (&source != &param.GetMapped().Get<Tensor>() &&
           &source != &param.GetDeviceOrMapped().Get<Tensor>()) {
         continue;
       }
 
-      const OrtValue* device_value = nullptr;
       if (cache) {
-        if (const auto cached = cache->device_values.find(name); cached != cache->device_values.end()) {
-          device_value = &cached->second;
-        }
-      }
-
-      if (!device_value) {
-        InlinedVector<SessionState::NodeInfo> node_info;
-        ORT_RETURN_IF_ERROR(session_state_->GetInputNodeInfo(name, node_info));
-        const auto* target_device = node_info.empty() ? nullptr : node_info.front().device;
-        if (!target_device || target_device->UsesCpuMemory() ||
-            utils::CanSourceSatisfyTarget(source.Location().device, *target_device) ||
-            !std::all_of(node_info.begin(), node_info.end(), [this, target_device](const auto& info) {
-              return info.p_node != nullptr && info.device != nullptr && *info.device == *target_device &&
-                     lora_input_cache_ep_types_.contains(info.p_node->GetExecutionProviderType());
-            })) {
+        if (const auto cached = cache->find(name); cached != cache->end()) {
+          if (!utils::CanSourceSatisfyTarget(source.Location().device, cached->second.Get<Tensor>().Location().device)) {
+            if (prepared_feeds.empty()) {
+              prepared_feeds.assign(feeds.begin(), feeds.end());
+            }
+            prepared_feeds[index->second] = cached->second;
+          }
           continue;
         }
-
-        auto allocator = session_state_->GetAllocator(*target_device);
-        ORT_RETURN_IF_NOT(allocator, "No device allocator for LoRA input: ", name);
-        auto& new_value = new_device_values[name];
-        Tensor::InitOrtValue(source.DataType(), source.Shape(), std::move(allocator), new_value);
-        copies.push_back({source, *new_value.GetMutable<Tensor>(), nullptr});
-        device_value = &new_value;
       }
 
-      if (prepared_feeds.empty()) {
-        prepared_feeds.assign(feeds.begin(), feeds.end());
+      const auto input = input_nodes.find(name);
+      if (input == input_nodes.end() || input->second.empty()) {
+        continue;
       }
-      prepared_feeds[index->second] = *device_value;
-    }
-
-    if (!copies.empty()) {
-      ORT_RETURN_IF_ERROR(session_state_->GetDataTransferMgr().CopyTensors(copies));
-      if (cache) {
-        cache->device_values.merge(new_device_values);
-      } else {
-        lora_input_cache_.emplace(adapter, CachedAdapterInputs{token, std::move(new_device_values)});
+      const auto& consumers = input->second;
+      const auto* target = consumers.front().device;
+      if (target && !target->UsesCpuMemory() &&
+          !utils::CanSourceSatisfyTarget(source.Location().device, *target) &&
+          std::all_of(consumers.begin(), consumers.end(), [target](const auto& consumer) {
+            return consumer.p_node && consumer.device && *consumer.device == *target;
+          })) {
+        pending_copies.push_back({adapter, token, index->second});
       }
     }
   }
+}
 
-  return Status::OK();
+void InferenceSession::CacheCopiedLoraFeeds(gsl::span<const std::string> feed_names,
+                                            gsl::span<const OrtValue> copied_feeds,
+                                            gsl::span<const LoraFeedCopy> pending_copies) {
+  if (copied_feeds.empty()) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
+  for (const auto& pending : pending_copies) {
+    const auto token = pending.token.lock();
+    if (!token) {
+      continue;
+    }
+    const auto& value = copied_feeds[pending.feed_index];
+    if (!value.IsTensor() || value.Get<Tensor>().Location().device.UsesCpuMemory()) {
+      continue;
+    }
+    auto& cache = lora_input_cache_[pending.adapter];
+    if (cache.token.lock() != token) {
+      cache = {token, {}};
+    }
+    cache.device_values.try_emplace(feed_names[pending.feed_index], value);
+  }
 }
 #endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
@@ -4208,16 +4207,24 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
 #endif
 
       gsl::span<const OrtValue> feeds_to_execute = feeds;
+      std::vector<OrtValue>* retained_feeds = nullptr;
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
       InlinedVector<OrtValue> prepared_feeds;
-      // Capture uses graph-owned input copies. The session's LoRA cache can evict
-      // a tensor while a captured graph would still reference its GPU buffer.
+      InlinedVector<LoraFeedCopy> pending_copies;
+      std::vector<OrtValue> copied_feeds;
+      // Only synchronized runs can publish or release cache references safely.
+      // Capture uses graph-owned copies that must outlive the adapter cache.
       const bool capture_run = cached_execution_provider_for_graph_replay_.IsGraphCaptureEnabled() &&
                                cached_execution_provider_for_graph_replay_.AllowGraphCaptureOnRun(graph_annotation_id);
-      if (retval.IsOK() && use_lora_cache && !capture_run) {
-        retval = PrepareLoraFeeds(run_options, feed_names, feeds, prepared_feeds);
+      if (retval.IsOK() && use_lora_cache && has_device_lora_inputs_ && !run_options.active_adapters.empty() &&
+          !capture_run && run_options.sync_stream == nullptr &&
+          run_options.config_options.GetConfigOrDefault(kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "0") == "0") {
+        PrepareLoraFeeds(run_options, feed_names, feeds, prepared_feeds, pending_copies);
         if (!prepared_feeds.empty()) {
           feeds_to_execute = gsl::make_span(prepared_feeds);
+        }
+        if (!pending_copies.empty()) {
+          retained_feeds = &copied_feeds;
         }
       }
 #endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
@@ -4229,7 +4236,7 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
                                      device_stream_collection_holder,
 #endif
                                      run_logger,
-                                     run_profiler ? &*run_profiler : nullptr);
+                                     run_profiler ? &*run_profiler : nullptr, retained_feeds);
       }
 
       // info all execution providers InferenceSession:Run ended
@@ -4267,6 +4274,11 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
       if (device_stream_collection) {
         bool sync_execution_provider = run_options.config_options.GetConfigOrDefault(kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "0") == "0";
         ORT_CHECK_AND_SET_RETVAL(device_stream_collection->CleanUp(sync_execution_provider));
+      }
+#endif
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+      if (retval.IsOK() && !run_options.terminate && retained_feeds) {
+        CacheCopiedLoraFeeds(feed_names, copied_feeds, pending_copies);
       }
 #endif
     }

@@ -95,10 +95,6 @@ class WebGpuExecutionProvider : public IExecutionProvider {
     return GetKernelRegistryImpl();
   }
 #endif
-#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-  bool SupportsLoraInputCaching() const override { return true; }
-#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-
   std::unique_ptr<onnxruntime::IDataTransfer> GetDataTransfer() const override;
 #if defined(__wasm__) || (defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING))
   std::unique_ptr<onnxruntime::IExternalDataLoader> GetExternalDataLoader() const override;

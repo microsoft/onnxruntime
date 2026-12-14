@@ -699,7 +699,8 @@ ExecuteGraphImpl(const SessionState& session_state,
 #endif
                  const bool only_execute_path_to_fetches = false,
                  Stream* parent_stream = nullptr,
-                 profiling::Profiler* run_profiler = nullptr) {
+                 profiling::Profiler* run_profiler = nullptr,
+                 std::vector<OrtValue>* copied_feeds = nullptr) {
   const auto& feeds_fetches_info = feeds_fetches_manager.GetFeedsFetchesInfo();
   const auto& device_copy_checks = feeds_fetches_manager.GetDeviceCopyChecks();
 #ifdef ORT_ENABLE_STREAM
@@ -748,7 +749,12 @@ ExecuteGraphImpl(const SessionState& session_state,
 #endif
                                             feed_copy_info);
       ORT_RETURN_IF_ERROR(status);
-      feeds_to_use = device_feeds;
+      if (copied_feeds) {
+        *copied_feeds = std::move(device_feeds);
+        feeds_to_use = *copied_feeds;
+      } else {
+        feeds_to_use = device_feeds;
+      }
     }
 
     const auto& fetch_copy_info = feeds_fetches_manager.GetFetchesDeviceCopyInfo();
@@ -807,7 +813,8 @@ common::Status ExecuteGraph(const SessionState& session_state,
 #endif
                             bool only_execute_path_to_fetches,
                             Stream* parent_stream,
-                            profiling::Profiler* run_profiler) {
+                            profiling::Profiler* run_profiler,
+                            std::vector<OrtValue>* copied_feeds) {
   ORT_RETURN_IF_ERROR(utils::InitializeFeedFetchCopyInfo(session_state, feeds_fetches_manager));
 
   // finalize the copy info using the provided feeds and fetches. will update device_copy_checks in the background
@@ -819,14 +826,14 @@ common::Status ExecuteGraph(const SessionState& session_state,
                                  device_stream_collection,
                                  only_execute_path_to_fetches,
                                  parent_stream,
-                                 run_profiler);
+                                 run_profiler, copied_feeds);
   return retval;
 #else
   return ExecuteGraphImpl(session_state, feeds_fetches_manager, feeds, fetches, {},
                           execution_mode, terminate_flag, logger,
                           only_execute_path_to_fetches,
                           parent_stream,
-                          run_profiler);
+                          run_profiler, copied_feeds);
 #endif
 }
 
@@ -838,7 +845,8 @@ common::Status ExecuteGraph(const SessionState& session_state,
                             DeviceStreamCollectionHolder& device_stream_collection_holder,
 #endif
                             const logging::Logger& logger,
-                            profiling::Profiler* run_profiler) {
+                            profiling::Profiler* run_profiler,
+                            std::vector<OrtValue>* copied_feeds) {
   return ExecuteGraph(session_state, feeds_fetches_manager, feeds, fetches,
                       execution_mode, run_options.terminate, logger,
 #ifdef ORT_ENABLE_STREAM
@@ -846,7 +854,7 @@ common::Status ExecuteGraph(const SessionState& session_state,
 #endif
                       run_options.only_execute_path_to_fetches,
                       nullptr /* parent_stream */,
-                      run_profiler);
+                      run_profiler, copied_feeds);
 }
 
 #ifdef ENABLE_TRAINING

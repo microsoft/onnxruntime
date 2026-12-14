@@ -255,7 +255,6 @@ TEST(LoraAdapterTest, WebGpuCachePreservesSelectedAdapterFeed) {
   if (!provider) {
     GTEST_SKIP() << "WebGPU execution provider is unavailable";
   }
-  ASSERT_TRUE(provider->SupportsLoraInputCaching());
 
   SessionOptions session_options;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));

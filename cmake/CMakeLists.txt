@@ -544,11 +544,6 @@ else()
   set(onnxruntime_WEBGPU_LINKED_INTO_HOST OFF)
 endif()
 
-# Minimal builds cannot load plugin EPs. WebGPU is the only built-in EP that opts into the LoRA input cache.
-if(onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_USE_WEBGPU)
-  add_compile_definitions(ORT_DISABLE_LORA_INPUT_CACHE)
-endif()
-
 # General C# properties
 if (onnxruntime_BUILD_CSHARP)
   check_language(CSharp)
@@ -588,6 +583,11 @@ endif()
 # 'extended' implies minimal.
 if (onnxruntime_EXTENDED_MINIMAL_BUILD AND NOT onnxruntime_MINIMAL_BUILD)
   set(onnxruntime_MINIMAL_BUILD ON)
+endif()
+
+# Keep the LoRA device cache out of basic minimal builds without WebGPU.
+if(onnxruntime_MINIMAL_BUILD AND NOT (onnxruntime_EXTENDED_MINIMAL_BUILD OR onnxruntime_USE_WEBGPU))
+  add_compile_definitions(ORT_DISABLE_LORA_INPUT_CACHE)
 endif()
 
 set(ONNXRUNTIME_ROOT ${PROJECT_SOURCE_DIR}/../onnxruntime)
