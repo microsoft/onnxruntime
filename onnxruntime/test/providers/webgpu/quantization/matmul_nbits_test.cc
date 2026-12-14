@@ -217,8 +217,9 @@ TEST(WebGpuMatMulNBitsTest, Float16_2Bits_Generic_Block128) {
   }
 }
 
-TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32Accumulation) {
+static void RunFloat16SubgroupMatrixFp32AccumulationTest(bool has_bias) {
 #if defined(ORT_USE_EP_API_ADAPTERS)
+  ORT_UNUSED_PARAMETER(has_bias);
   GTEST_SKIP() << "Hardware-specific dispatch checks require direct adapter capability inspection.";
 #else
   ConfigOptions options;
@@ -238,15 +239,22 @@ TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32Accumulation) {
     GTEST_SKIP() << "Requires an 8x8x8 FP16-input, FP32-result subgroup matrix.";
   }
 
-  constexpr int64_t m = 33, n = 64, k = 96, block_size = 32;
+  constexpr int64_t m = 33, n = 64, block_size = 32;
+  const int64_t k = has_bias ? 64 : 96;
   std::vector<MLFloat16> a(m * k);
   for (int64_t row = 0; row < m; ++row) {
-    // The tiles contribute 1024, 0.5, and -1024. FP16 accumulation
-    // loses each 0.125 increment in the middle tile.
     auto row_start = a.begin() + row * k;
-    std::fill_n(row_start, block_size, MLFloat16(32.0f));
-    std::fill_n(row_start + block_size, block_size, MLFloat16(1.0f / 64));
-    std::fill_n(row_start + 2 * block_size, block_size, MLFloat16(-32.0f));
+    if (has_bias) {
+      // The dot product is 2048.5. Narrowing it before adding -2048 loses the residual.
+      std::fill_n(row_start, block_size, MLFloat16(64.0f));
+      std::fill_n(row_start + block_size, block_size, MLFloat16(1.0f / 64));
+    } else {
+      // The tiles contribute 1024, 0.5, and -1024. FP16 accumulation
+      // loses each 0.125 increment in the middle tile.
+      std::fill_n(row_start, block_size, MLFloat16(32.0f));
+      std::fill_n(row_start + block_size, block_size, MLFloat16(1.0f / 64));
+      std::fill_n(row_start + 2 * block_size, block_size, MLFloat16(-32.0f));
+    }
   }
 
   for (int64_t accuracy_level = 0; accuracy_level <= 4; ++accuracy_level) {
@@ -261,6 +269,11 @@ TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32Accumulation) {
     test.AddInput<uint8_t>("B", {n, k / block_size, block_size / 2}, std::vector<uint8_t>(n * k / 2, 0x99), true);
     test.AddInput<MLFloat16>("scales", {n, k / block_size},
                              std::vector<MLFloat16>(n * k / block_size, MLFloat16(1.0f)), true);
+    if (has_bias) {
+      test.AddOptionalInputEdge<uint8_t>();  // zero_points
+      test.AddOptionalInputEdge<int32_t>();  // g_idx
+      test.AddInput<MLFloat16>("bias", {n}, std::vector<MLFloat16>(n, MLFloat16(-2048.0f)), true);
+    }
     test.AddOutput<MLFloat16>("Y", {m, n}, std::vector<MLFloat16>(m * n, MLFloat16(0.5f)));
 
     SessionOptions session_options;
@@ -274,6 +287,14 @@ TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32Accumulation) {
     EXPECT_NE(logs.find("SubgroupMatrixMatMulNBits"), std::string::npos) << logs;
   }
 #endif
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32Accumulation) {
+  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/false);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32BiasCancellation) {
+  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/true);
 }
 
 TEST(WebGpuMatMulNBitsTest, Float16_4Bits_SubgroupMatrixTiles) {
