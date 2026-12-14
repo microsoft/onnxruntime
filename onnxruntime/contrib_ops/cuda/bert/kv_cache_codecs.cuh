@@ -322,6 +322,69 @@ inline cudaError_t LaunchKvRotateHeads(const T* src, T* dst, int64_t total_heads
   return cudaGetLastError();
 }
 
+// ---- SealKV RHT (seed-0 balanced +-1 signs + normalized Sylvester Hadamard) & L=10 CPTC codebook ----
+//
+// Each 32-bit word has popcount == 16 so every prefix of D in {32, 64, 128, 256} has exactly D/2 +1s and D/2 -1s.
+// Forward: x' = H_D (diag(s) x). Inverse: x = diag(s) (H_D x'). Orthogonal: (H_D S)^T (H_D S) = I.
+
+template <int HeadDim>
+__device__ __forceinline__ void KvApplyRhtSignsWarp(float (&v)[HeadDim / 32], int lane) {
+  static constexpr uint32_t kMasks[8] = {
+      0x9B452DCCu, 0xF6895C94u, 0x7C254F61u, 0x256D31DCu,
+      0x88255FD3u, 0x92BD70E1u, 0xD8E42DE1u, 0xAE1B855Cu};
+  constexpr int R = HeadDim / 32;
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const uint32_t flip = ((kMasks[r] >> lane) & 1u) << 31;
+    v[r] = __uint_as_float(__float_as_uint(v[r]) ^ flip);
+  }
+}
+
+template <int HeadDim>
+__device__ __forceinline__ void KvRhtForwardWarp(float (&v)[HeadDim / 32], int lane) {
+  KvApplyRhtSignsWarp<HeadDim>(v, lane);
+  KvNormalizedHadamardWarp<HeadDim>(v, lane);
+}
+
+template <int HeadDim>
+__device__ __forceinline__ void KvRhtInverseWarp(float (&v)[HeadDim / 32], int lane) {
+  KvNormalizedHadamardWarp<HeadDim>(v, lane);
+  KvApplyRhtSignsWarp<HeadDim>(v, lane);
+}
+
+// SealKV L=10 CPTC reconstruction codebook (arXiv:2612.02036v1 Appendix E & G):
+// a0 = 0x39C0, a1 = 0x4E00, 127 distinct E2M5 (bias=1) entries targeting N(0, 4) (std = 2.0008, range +-6.75).
+// All 64 entries are exact in IEEE FP16.
+__device__ __forceinline__ float KvSealKvCptcL10Value(uint32_t w) {
+  static constexpr float kDown64[64] = {
+      -6.750000f, -6.000000f, -5.625000f, -5.375000f, -5.125000f, -4.875000f, -4.750000f, -4.625000f,
+      -4.500000f, -4.375000f, -4.250000f, -4.125000f, -3.937500f, -3.812500f, -3.750000f, -3.625000f,
+      -3.500000f, -3.437500f, -3.312500f, -3.250000f, -3.187500f, -3.062500f, -3.000000f, -2.875000f,
+      -2.812500f, -2.750000f, -2.687500f, -2.625000f, -2.500000f, -2.437500f, -2.375000f, -2.312500f,
+      -2.250000f, -2.125000f, -2.062500f, -2.000000f, -1.906250f, -1.843750f, -1.781250f, -1.687500f,
+      -1.625000f, -1.562500f, -1.468750f, -1.406250f, -1.343750f, -1.281250f, -1.218750f, -1.125000f,
+      -1.062500f, -1.000000f, -0.937500f, -0.875000f, -0.781250f, -0.718750f, -0.656250f, -0.593750f,
+      -0.500000f, -0.437500f, -0.375000f, -0.312500f, -0.218750f, -0.156250f, -0.062500f,  0.000000f,
+  };
+  const uint32_t wu = w & 0x3FFu;
+  const uint32_t x0 = ((0x39C0u * wu) & 0xFFFFu) >> 10;
+  const uint32_t x1 = ((0x4E00u * wu) & 0xFFFFu) >> 10;
+  const uint32_t h = x0 + x1;
+  return h < 64u ? kDown64[h] : -kDown64[126u - h];
+}
+
+__device__ __forceinline__ void KvInitSealKvCptcL10Bf16Lut(__nv_bfloat16* s_lut) {
+  for (int w = static_cast<int>(threadIdx.x); w < 1024; w += static_cast<int>(blockDim.x)) {
+    s_lut[w] = __float2bfloat16_rn(KvSealKvCptcL10Value(static_cast<uint32_t>(w)));
+  }
+}
+
+__device__ __forceinline__ void KvInitSealKvCptcL10HalfLut(__half* s_lut) {
+  for (int w = static_cast<int>(threadIdx.x); w < 1024; w += static_cast<int>(blockDim.x)) {
+    s_lut[w] = __float2half_rn(KvSealKvCptcL10Value(static_cast<uint32_t>(w)));
+  }
+}
+
 }  // namespace cuda
 }  // namespace contrib
 }  // namespace onnxruntime

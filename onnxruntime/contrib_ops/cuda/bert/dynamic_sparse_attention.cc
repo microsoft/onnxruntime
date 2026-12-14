@@ -129,6 +129,39 @@ struct DsaKvHotCacheState {
   ~DsaKvHotCacheState();
 };
 
+struct DsaCptcDenseCacheState {
+  int device_id = -1;
+  int allocated_batch = 0;
+  int allocated_kv_heads = 0;
+  int allocated_head_size = 0;
+  DsaCptcDenseCache cache{};
+
+  void Release() noexcept {
+    int prev = 0;
+    const bool restore = (device_id >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != device_id);
+    if (restore) static_cast<void>(cudaSetDevice(device_id));
+    auto safe_free = [](void*& p) {
+      if (p != nullptr) {
+        if (cudaFree(p) != cudaSuccess) static_cast<void>(cudaGetLastError());
+        p = nullptr;
+      }
+    };
+    safe_free(cache.sink_key);
+    safe_free(cache.sink_value);
+    safe_free(cache.ring_key);
+    safe_free(cache.ring_value);
+    void* se = cache.sealed_end;
+    safe_free(se);
+    cache.sealed_end = nullptr;
+    allocated_batch = 0;
+    allocated_kv_heads = 0;
+    allocated_head_size = 0;
+    if (restore) static_cast<void>(cudaSetDevice(prev));
+  }
+
+  ~DsaCptcDenseCacheState() { Release(); }
+};
+
 namespace {
 
 struct DevicePrefillStageEntry {
@@ -514,6 +547,8 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
                            v_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && v_codec.rotate_hadamard;
       const bool is_nvfp4 = k_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && k_codec.rotate_hadamard &&
                             v_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && v_codec.rotate_hadamard;
+      const bool is_k4v4_cptc = k_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && k_codec.rotate_rht &&
+                                v_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && v_codec.rotate_rht;
 #if !(defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES) && defined(USE_INT4_KV_CACHE))
       if (is_k8v4) {
         ORT_NOT_IMPLEMENTED(
@@ -522,9 +557,9 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
       }
 #endif
 #if !defined(USE_INT4_KV_CACHE)
-      if (is_nvfp4) {
+      if (is_nvfp4 || is_k4v4_cptc) {
         ORT_NOT_IMPLEMENTED(
-            "DynamicSparseAttention (CUDA): nvfp4_g16 needs packed 4-bit KV caches, which are not "
+            "DynamicSparseAttention (CUDA): nvfp4_g16 / k4v4_cptc need packed 4-bit KV caches, which are not "
             "enabled in this build.");
       }
 #endif
@@ -532,17 +567,19 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
         dynamic_kv_mode_ = DsaDynamicKvMode::kK8V4;
       } else if (is_nvfp4) {
         dynamic_kv_mode_ = DsaDynamicKvMode::kNvfp4G16;
+      } else if (is_k4v4_cptc) {
+        dynamic_kv_mode_ = DsaDynamicKvMode::kK4V4Cptc;
       } else {
         auto side_ok = [&](const kv_cache::KvSideCodecInfo& codec) {
           const int32_t storage = kv_cache::KvSideCodecStorageType(codec.kind);
-          return !codec.rotate_hadamard &&
+          return !codec.rotate_hadamard && !codec.rotate_rht &&
                  ((codec.kind == kv_cache::KvSideCodecKind::kInt8StaticFp32 && codec.static_per_channel) ||
                   storage == kIoType || storage == kv_cache::kDataTypeFloat16);
         };
         if ((!k_fmt.IsAuto() && !side_ok(k_codec)) || (!v_fmt.IsAuto() && !side_ok(v_codec))) {
           ORT_NOT_IMPLEMENTED("DynamicSparseAttention (CUDA): k_cache_format='", k_spec, "' v_cache_format='", v_spec,
                               "' is not implemented; supported formats are native (activation type or fp16), "
-                              "int8 with fp32 PER_CHANNEL scales, k8v4, and nvfp4_g16.");
+                              "int8 with fp32 PER_CHANNEL scales, k8v4, nvfp4_g16, and k4v4_cptc.");
         }
         if (!k_fmt.IsAuto()) expected_k_storage_type_ = kv_cache::KvSideCodecStorageType(k_codec.kind);
         if (!v_fmt.IsAuto()) expected_v_storage_type_ = kv_cache::KvSideCodecStorageType(v_codec.kind);
@@ -660,7 +697,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     } else {
       ORT_RETURN_IF_NOT(past_key->IsDataType<uint8_t>() && past_value->IsDataType<uint8_t>() &&
                             key_scale->IsDataType<uint8_t>() && value_scale->IsDataType<uint8_t>(),
-                        "DynamicSparseAttention: nvfp4_g16 requires uint8 past_key, past_value, key_side, value_side.");
+                        "DynamicSparseAttention: nvfp4_g16 / k4v4_cptc require uint8 past_key, past_value, key_side, value_side.");
     }
     ORT_RETURN_IF_NOT((query->IsDataType<T>() || query_fp16) &&
                           (key == nullptr || key->IsDataType<T>() || key_fp16) &&
@@ -718,9 +755,18 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     ORT_RETURN_IF_NOT(parameters.head_size == 32 || parameters.head_size == 64 ||
                           parameters.head_size == 128 || parameters.head_size == 256,
                       "DynamicSparseAttention: dynamic KV formats require head_size in {32, 64, 128, 256}.");
+    auto cptc_side_extent = [](int hs) -> int64_t {
+      const int64_t block_bytes = static_cast<int64_t>(kDsaCptcBlockSize) * 2 + (hs / 2) + 4;
+      const int64_t per_row = (block_bytes + kDsaCptcBlockSize - 1) / kDsaCptcBlockSize;
+      return (per_row + 3) & ~int64_t{3};
+    };
     const int64_t k_side_extent =
-        (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? 1 : (parameters.head_size / 16);
-    const int64_t v_side_extent = parameters.head_size / 16;
+        (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4)      ? 1
+        : (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V4Cptc) ? cptc_side_extent(parameters.head_size)
+                                                            : (parameters.head_size / 16);
+    const int64_t v_side_extent =
+        (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V4Cptc) ? cptc_side_extent(parameters.head_size)
+                                                          : (parameters.head_size / 16);
     const TensorShape expected_k_side({parameters.batch_size, parameters.kv_num_heads,
                                        parameters.cache_capacity, k_side_extent});
     const TensorShape expected_v_side({parameters.batch_size, parameters.kv_num_heads,
@@ -1218,6 +1264,56 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
         }
       }
     }
+  }
+
+  if (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V4Cptc) {
+    std::lock_guard<std::mutex> lock(hot_cache_mutex_);
+    if (!cptc_dense_state_) {
+      cptc_dense_state_ = std::make_unique<DsaCptcDenseCacheState>();
+    }
+    auto& st = *cptc_dense_state_;
+    if (st.cache.sink_key == nullptr || st.allocated_batch < parameters.batch_size ||
+        st.allocated_kv_heads != parameters.kv_num_heads || st.allocated_head_size != parameters.head_size) {
+      ORT_RETURN_IF_NOT(stream_cap_status == cudaStreamCaptureStatusNone,
+                        "DynamicSparseAttention: cannot allocate or resize SealKV sink/ring buffers during CUDA graph capture.");
+      int dev_id = 0;
+      CUDA_RETURN_IF_ERROR(cudaGetDevice(&dev_id));
+      const int alloc_batch = std::max(st.allocated_batch, parameters.batch_size);
+      st.device_id = dev_id;
+      st.Release();
+      const size_t sink_bytes = SafeInt<size_t>(alloc_batch) * parameters.kv_num_heads *
+                                kDsaCptcSinkTokens * parameters.head_size * sizeof(BFloat16);
+      const size_t ring_bytes = SafeInt<size_t>(alloc_batch) * parameters.kv_num_heads *
+                                kDsaCptcRingTokens * parameters.head_size * sizeof(BFloat16);
+      const size_t sealed_bytes = SafeInt<size_t>(alloc_batch) * sizeof(int32_t);
+      auto alloc_or_fail = [&](void** ptr, size_t bytes) -> Status {
+        const cudaError_t err = cudaMalloc(ptr, bytes);
+        if (err != cudaSuccess) {
+          st.Release();
+          return CUDA_CALL(err);
+        }
+        return Status::OK();
+      };
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&st.cache.sink_key, sink_bytes));
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&st.cache.sink_value, sink_bytes));
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&st.cache.ring_key, ring_bytes));
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&st.cache.ring_value, ring_bytes));
+      void* se_ptr = nullptr;
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&se_ptr, sealed_bytes));
+      st.cache.sealed_end = reinterpret_cast<int32_t*>(se_ptr);
+      st.allocated_batch = alloc_batch;
+      st.allocated_kv_heads = parameters.kv_num_heads;
+      st.allocated_head_size = parameters.head_size;
+
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(st.cache.sink_key, 0, sink_bytes, stream));
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(st.cache.sink_value, 0, sink_bytes, stream));
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(st.cache.ring_key, 0, ring_bytes, stream));
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(st.cache.ring_value, 0, ring_bytes, stream));
+      std::vector<int32_t> init_sealed(static_cast<size_t>(alloc_batch), kDsaCptcSinkTokens);
+      CUDA_RETURN_IF_ERROR(
+          cudaMemcpyAsync(st.cache.sealed_end, init_sealed.data(), sealed_bytes, cudaMemcpyHostToDevice, stream));
+    }
+    data.cptc_dense_cache = &st.cache;
   }
 
   const size_t attention_workspace_elements =

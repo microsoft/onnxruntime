@@ -469,7 +469,7 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
     if ((is_dynamic(pair.k) || is_dynamic(pair.v)) &&
         (GetStringAttr(node, "attention_mode", "selected_only") != "selected_only" ||
          GetStringAttr(node, "selected_kv_source", "main") != "main")) {
-      return "dynamic KV formats (k8v4, nvfp4_g16) support only attention_mode='selected_only' with "
+      return "dynamic KV formats (k8v4, nvfp4_g16, k4v4_cptc) support only attention_mode='selected_only' with "
              "selected_kv_source='main'";
     }
   }
@@ -510,6 +510,15 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
   } else if (!gran_v.empty()) {
     ORT_RETURN_IF_NOT(ApplyKvGranularityOverride(out.global_pair.v, gran_v, err),
                       "Invalid '", kOrtSessionOptionsKvCacheGranularityV, "': ", err);
+    out.has_any_setting = true;
+  }
+
+  std::string window_str;
+  if (config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheWindow, window_str) && !window_str.empty()) {
+    KvRecentWindow w;
+    ORT_RETURN_IF_NOT(ParseKvWindow(window_str, w, err),
+                      "Invalid '", kOrtSessionOptionsKvCacheWindow, "': ", err);
+    out.global_pair.window = std::move(w);
     out.has_any_setting = true;
   }
 

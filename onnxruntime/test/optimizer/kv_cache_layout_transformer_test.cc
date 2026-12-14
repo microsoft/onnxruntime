@@ -620,16 +620,18 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
   }
 
   // DynamicSparseAttention: native (activation or fp16) and per-channel int8 are production; the rotated
-  // k8v4 / nvfp4_g16 presets run on the experimental dynamic-KV kernels; other quantized formats are rejected.
+  // k8v4 / nvfp4_g16 / k4v4_cptc presets run on the experimental dynamic-KV kernels; other quantized formats are rejected.
   EXPECT_TRUE(QueryCaps("DynamicSparseAttention", "fp16").supported);
   EXPECT_TRUE(QueryCaps("DynamicSparseAttention", "linear;elem=int8;scale=channel;st=f32").supported);
-  for (const char* spec : {"k8v4", "nvfp4_g16"}) {
+  for (const char* spec : {"k8v4", "nvfp4_g16", "k4v4_cptc"}) {
     SCOPED_TRACE(spec);
     const auto r = QueryCaps("DynamicSparseAttention", spec);
     ASSERT_TRUE(r.supported) << r.reason;
     EXPECT_EQ(r.quality, KvFormatQuality::kExperimental);
     EXPECT_FALSE(QueryCaps("DynamicSparseAttention", spec, false, kDataTypeFloat16, 96).supported);
   }
+  EXPECT_FALSE(QueryCaps("PagedAttention", "k4v4_cptc").supported);
+  EXPECT_FALSE(QueryCaps("SparsePagedAttention", "k4v4_cptc").supported);
   for (const char* spec : {"int8", "linear;elem=int8;scale=tensor;st=f32", "fp8", "int8_g64"}) {
     SCOPED_TRACE(spec);
     EXPECT_FALSE(QueryCaps("DynamicSparseAttention", spec).supported);
@@ -750,13 +752,33 @@ TEST(KvCacheFormatTest, ShorthandWordsMeanTheSameEverywhere) {
 }
 
 TEST(KvCacheFormatTest, PresetAliases) {
-  const char* aliases[][2] = {{"fp8k_nvfp4v", "k8v4"}};
+  const char* aliases[][2] = {{"fp8k_nvfp4v", "k8v4"}, {"sealkv_k4v4", "k4v4_cptc"}};
   for (const auto& names : aliases) {
     SCOPED_TRACE(names[0]);
     KvCacheFormatPair alias, canonical;
     ASSERT_TRUE(ResolveKvPreset(names[0], alias));
     ASSERT_TRUE(ResolveKvPreset(names[1], canonical));
     EXPECT_EQ(alias, canonical);
+  }
+  // Verify k4v4_cptc canonical round-trip and block-structured side-plane layout at head_dim=256.
+  {
+    KvCacheFormatPair cptc;
+    ASSERT_TRUE(ResolveKvPreset("k4v4_cptc", cptc));
+    ASSERT_TRUE(cptc.window.has_value());
+    EXPECT_EQ(cptc.window->sink_tokens, 128);
+    EXPECT_EQ(cptc.window->ring_tokens, 256);
+    EXPECT_EQ(cptc.window->read_distance, 224);
+    const std::string pair_s = KvFormatPairToString(cptc);
+    KvCacheFormatPair parsed_pair;
+    std::string err;
+    ASSERT_TRUE(ParseKvFormatPair(pair_s, parsed_pair, err)) << err;
+    EXPECT_EQ(parsed_pair, cptc);
+    const auto lay256 = cptc.k.Layout(256, kDataTypeBFloat16);
+    EXPECT_EQ(lay256.data_type, kDataTypeUint8);
+    EXPECT_EQ(lay256.data_extent, 128);
+    EXPECT_EQ(lay256.side_type, kDataTypeUint8);
+    EXPECT_EQ(lay256.side_extent, 12);
+    EXPECT_EQ(lay256.PhysicalBytes(), 140u);
   }
   for (const char* removed : {"bf16_bf16", "fp8keynvfp4value", "q4keyvq2value", "vq2", "k4v2",
                               "q4k_vq2v", "bf16p", "bf16packed", "fp8_row", "fp8e4m3row256",
@@ -780,8 +802,20 @@ TEST(KvCacheFormatTest, RemovedEncodingsAndWindowsAreRejected) {
   }
   KvFormat f;
   EXPECT_FALSE(ParseKvFormat("int8", f, err, "per_token"));  // renamed to per_token_head
+  // A valid recent-token window parses, but capabilities reject it on non-CPTC formats and PagedAttention.
   KvCacheFormatPair pair;
-  EXPECT_FALSE(ParseKvFormatPair("k=fp16|v=fp16|window=64,1024,768,kv,int8", pair, err));
+  ASSERT_TRUE(ParseKvFormatPair("k=fp16|v=fp16|window=64,1024,768,kv,int8", pair, err)) << err;
+  ASSERT_TRUE(pair.window.has_value());
+  KvFormatCapsQuery q;
+  q.op_type = "PagedAttention";
+  q.registered_eps = {"CUDAExecutionProvider"};
+  q.activation_type = kDataTypeBFloat16;
+  q.head_dim = 256;
+  q.pair = pair;
+  q.features = KvFormatBuildFeatures{true, true};
+  EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
+  q.op_type = "DynamicSparseAttention";
+  EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
 }
 
 #if !defined(DISABLE_CONTRIB_OPS)

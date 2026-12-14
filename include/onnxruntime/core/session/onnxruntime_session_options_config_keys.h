@@ -972,15 +972,16 @@ static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_l
 //   "int4" (per_token_head fp32), "nvfp4" (unrotated PER_GROUP(16, fp8e4m3)),
 //   or a canonical spec "<encoding>[;key=value]*".
 // Named presets (never collide with shorthand words): "bf16k_fp16v", "int8_g64", "fp8_token_head", "nvfp4_g16",
-//   "k8v4", "fp8_tensor", "int8_token_head", "int4_token_head". Unsupported combinations fail session creation
-//   with NOT_IMPLEMENTED (strict) or leave the node unchanged with a warning (strict=0).
+//   "k8v4", "k4v4_cptc", "fp8_tensor", "int8_token_head", "int4_token_head". Unsupported combinations fail session
+//   creation with NOT_IMPLEMENTED (strict) or leave the node unchanged with a warning (strict=0).
 //
-// The format, granularity, layer_format, and streamed_inputs options rewrite the graph when an ONNX model is loaded.
-// They are rejected for ORT format models, which skip that rewrite; save the ORT format model with the options set
-// instead, and load it without them.
+// The format, granularity, layer_format, window, and streamed_inputs options rewrite the graph when an ONNX model is
+// loaded. They are rejected for ORT format models, which skip that rewrite; save the ORT format model with the options
+// set instead, and load it without them.
 //
-// Global K/V pair: a preset, a symmetric shorthand/spec, or "k=<spec>|v=<spec>".
 // In basic CPU-only minimal builds, AddSessionConfigEntry rejects nonempty session.kv_cache.* settings.
+//
+// Global K/V pair: a preset, a symmetric shorthand/spec, or "k=<spec>|v=<spec>[|window=...]".
 static const char* const kOrtSessionOptionsKvCachePreset = "session.kv_cache.preset";
 // Per-side format (overrides the corresponding side of the preset).
 static const char* const kOrtSessionOptionsKvCacheFormatK = "session.kv_cache.format_k";
@@ -996,6 +997,8 @@ static const char* const kOrtSessionOptionsKvCacheLayerFormatPrefix = "session.k
 // "1" (default): fail session creation on unsupported format pairs or incompatible consumers of a shared cache;
 // "0": warn and leave affected nodes (including attention inside subgraphs) unchanged.
 static const char* const kOrtSessionOptionsKvCacheStrict = "session.kv_cache.strict";
+// Optional recent-token window descriptor "<sink>,<ring>,<read>,<k|v|kv>,<copy_spec>".
+static const char* const kOrtSessionOptionsKvCacheWindow = "session.kv_cache.window";
 // Comma-separated key-cache graph input names that should be wired for host-tiered streaming (Mode B).
 static const char* const kOrtSessionOptionsKvCacheStreamedInputs = "session.kv_cache.streamed_inputs";
 // Total non-pageable pinned host KV bytes allocated by the application; forwarded to QMoESessionController.

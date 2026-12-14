@@ -17,6 +17,7 @@ namespace contrib {
 namespace cuda {
 
 struct DsaKvHotCacheState;
+struct DsaCptcDenseCacheState;
 
 template <typename T>
 class DynamicSparseAttention final : public onnxruntime::cuda::CudaKernel {
@@ -54,6 +55,7 @@ class DynamicSparseAttention final : public onnxruntime::cuda::CudaKernel {
   mutable PerThreadCudaSideLanes validation_lanes_;
   mutable std::mutex hot_cache_mutex_;
   mutable std::unique_ptr<DsaKvHotCacheState> hot_cache_state_;
+  mutable std::unique_ptr<DsaCptcDenseCacheState> cptc_dense_state_;
 };
 
 }  // namespace cuda

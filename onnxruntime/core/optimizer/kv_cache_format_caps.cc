@@ -113,10 +113,17 @@ KvFormatCapsResult CheckCudaPagedAttention(const KvFormatCapsQuery& q) {
   if (!IsFp16OrBf16(q.activation_type)) {
     return Unsupported("CUDA PagedAttention requires float16 or bfloat16 activations", kPagedSummary);
   }
+  if (q.pair.window.has_value()) {
+    return Unsupported("recent-token windows are not implemented for CUDA PagedAttention", kPagedSummary);
+  }
 
   KvSideCodecInfo k, v;
   std::string reason;
   if (!ClassifyPair(q, k, v, reason)) return Unsupported(reason, kPagedSummary);
+  if (k.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 || v.kind == KvSideCodecKind::kCptc4L10Bms16Fp16) {
+    return Unsupported("CPTC (k4v4_cptc) KV compression is currently implemented only for CUDA DynamicSparseAttention",
+                       kPagedSummary);
+  }
 
   const int32_t ks = KvSideCodecStorageType(k.kind);
   const int32_t vs = KvSideCodecStorageType(v.kind);
@@ -184,12 +191,15 @@ KvFormatCapsResult CheckCudaSparsePagedAttention(const KvFormatCapsQuery& q) {
   if (!IsFp16OrBf16(q.activation_type)) {
     return Unsupported("CUDA SparsePagedAttention requires float16 or bfloat16 activations", kSparsePagedSummary);
   }
+  if (q.pair.window.has_value()) {
+    return Unsupported("recent-token windows are not implemented for CUDA SparsePagedAttention", kSparsePagedSummary);
+  }
   KvSideCodecInfo k, v;
   std::string reason;
   if (!ClassifyPair(q, k, v, reason)) return Unsupported(reason, kSparsePagedSummary);
 
   auto side_ok = [&](const KvSideCodecInfo& c) {
-    if (c.rotate_hadamard) return false;
+    if (c.rotate_hadamard || c.rotate_rht) return false;
     if (c.kind == KvSideCodecKind::kInt8StaticFp32) return true;
     return KvSideCodecStorageType(c.kind) == q.activation_type;
   };
@@ -208,7 +218,7 @@ KvFormatCapsResult CheckCudaSparsePagedAttention(const KvFormatCapsQuery& q) {
 constexpr const char* kDynamicSparseSummary =
     "CUDA DynamicSparseAttention. Production: native (== activation type, or fp16) and int8 with fp32 "
     "PER_CHANNEL scales; host-backed past_key/past_value with the device hot cache (batch 1). "
-    "Experimental (runtime-format kernels, head_dim in {32,64,128,256}): presets k8v4, nvfp4_g16. "
+    "Experimental (runtime-format kernels, head_dim in {32,64,128,256}): presets k8v4, nvfp4_g16, k4v4_cptc. "
     "Not implemented: every other format.";
 
 KvFormatCapsResult CheckCudaDynamicSparseAttention(const KvFormatCapsQuery& q) {
@@ -224,7 +234,21 @@ KvFormatCapsResult CheckCudaDynamicSparseAttention(const KvFormatCapsQuery& q) {
                        v.kind == KvSideCodecKind::kNvfp4G16Fp8 && v.rotate_hadamard;
   const bool is_nvfp4 = k.kind == KvSideCodecKind::kNvfp4G16Fp8 && k.rotate_hadamard &&
                         v.kind == KvSideCodecKind::kNvfp4G16Fp8 && v.rotate_hadamard;
-  if (is_k8v4 || is_nvfp4) {
+  const bool is_k4v4_cptc = k.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 && k.rotate_rht &&
+                            v.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 && v.rotate_rht;
+  if (is_k8v4 || is_nvfp4 || is_k4v4_cptc) {
+    if (q.pair.window.has_value()) {
+      if (!is_k4v4_cptc) {
+        return Unsupported("recent-token windows are only implemented for k4v4_cptc on CUDA DynamicSparseAttention",
+                           kDynamicSparseSummary);
+      }
+      const auto& w = *q.pair.window;
+      if (w.sink_tokens != 128 || w.ring_tokens != 256 || w.read_distance != 224 || !w.k || !w.v ||
+          w.copy_format.encoding != KvEncoding::kNative || w.copy_format.element != KvLogicalType::kBFloat16) {
+        return Unsupported("k4v4_cptc supports only the 128,256,224,kv,bf16 recent-token window",
+                           kDynamicSparseSummary);
+      }
+    }
     if (q.head_dim > 0 && q.head_dim != 32 && q.head_dim != 64 && q.head_dim != 128 && q.head_dim != 256) {
       return Unsupported("DynamicSparseAttention dynamic KV formats require head_dim in {32, 64, 128, 256}, got " +
                              std::to_string(q.head_dim),
@@ -234,9 +258,13 @@ KvFormatCapsResult CheckCudaDynamicSparseAttention(const KvFormatCapsQuery& q) {
                      "format uses optimized tensor-core kernels for head_dim=256 and FP32 reference otherwise",
                      kDynamicSparseSummary);
   }
+  if (q.pair.window.has_value()) {
+    return Unsupported("recent-token windows are only implemented for k4v4_cptc on CUDA DynamicSparseAttention",
+                       kDynamicSparseSummary);
+  }
 
   auto side_ok = [&](const KvSideCodecInfo& c) {
-    if (c.rotate_hadamard) return false;
+    if (c.rotate_hadamard || c.rotate_rht) return false;
     if (c.kind == KvSideCodecKind::kInt8StaticFp32) return c.static_per_channel;
     const int32_t st = KvSideCodecStorageType(c.kind);
     return st == q.activation_type || st == kDataTypeFloat16;
