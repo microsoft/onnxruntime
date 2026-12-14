@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,9 +19,10 @@ from wgsl_template.code_generator import resolve_code_generator  # noqa: E402
 from wgsl_template.generator import generate  # noqa: E402
 from wgsl_template.loader import load_from_directory  # noqa: E402
 from wgsl_template.parser import parse  # noqa: E402
+from wgsl_template.test.cpp_compiler import find_cpp_compiler  # noqa: E402
 
 _SOURCE_ROOT = _THIS_DIR.parents[3] / "onnxruntime" / "contrib_ops" / "webgpu"
-_COMPILER = shutil.which("clang++") or shutil.which("g++") or shutil.which("cl")
+_COMPILER = find_cpp_compiler()
 
 
 class FlashAttentionTemplateTest(unittest.TestCase):

@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,6 +33,7 @@ from wgsl_template.errors import WgslTemplateGenerateError  # noqa: E402
 from wgsl_template.generator import generate  # noqa: E402
 from wgsl_template.loader import load_from_directory  # noqa: E402
 from wgsl_template.parser import parse  # noqa: E402
+from wgsl_template.test.cpp_compiler import find_cpp_compiler  # noqa: E402
 
 # Fixtures live next to this file. Resolve relative to __file__ so the
 # suite runs on any platform and from any working directory.
@@ -372,11 +372,10 @@ let b = x;
             ):
                 _gen("#use loop\n#param FLAG\nloop(x, 0, 1) {\n#if FLAG\nv.\n#endif\nx;\n}\n", generator=mode)
 
-    @unittest.skipUnless(
-        shutil.which("clang++") or shutil.which("g++") or shutil.which("cl"), "C++ compiler unavailable"
-    )
     def test_execute_generated_cpp(self) -> None:
-        compiler = shutil.which("clang++") or shutil.which("g++") or shutil.which("cl")
+        compiler = find_cpp_compiler()
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
         text = """#use loop .offsetToIndices .indicesToOffset .getByOffset .setByOffset
 #param N STEP
 loop(i, +(0), N - (1 - 1), STEP) {
