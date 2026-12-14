@@ -549,6 +549,8 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
                             v_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && v_codec.rotate_hadamard;
       const bool is_k4v4_cptc = k_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && k_codec.rotate_rht &&
                                 v_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && v_codec.rotate_rht;
+      const bool is_k4v2_cptc = k_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && k_codec.rotate_rht &&
+                                v_codec.kind == kv_cache::KvSideCodecKind::kCptc2L10Bms16Fp16 && v_codec.rotate_rht;
 #if !(defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES) && defined(USE_INT4_KV_CACHE))
       if (is_k8v4) {
         ORT_NOT_IMPLEMENTED(
@@ -557,9 +559,9 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
       }
 #endif
 #if !defined(USE_INT4_KV_CACHE)
-      if (is_nvfp4 || is_k4v4_cptc) {
+      if (is_nvfp4 || is_k4v4_cptc || is_k4v2_cptc) {
         ORT_NOT_IMPLEMENTED(
-            "DynamicSparseAttention (CUDA): nvfp4_g16 / k4v4_cptc need packed 4-bit KV caches, which are not "
+            "DynamicSparseAttention (CUDA): nvfp4_g16 / k4v4_cptc / k4v2_cptc need packed KV caches, which are not "
             "enabled in this build.");
       }
 #endif
@@ -569,6 +571,8 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
         dynamic_kv_mode_ = DsaDynamicKvMode::kNvfp4G16;
       } else if (is_k4v4_cptc) {
         dynamic_kv_mode_ = DsaDynamicKvMode::kK4V4Cptc;
+      } else if (is_k4v2_cptc) {
+        dynamic_kv_mode_ = DsaDynamicKvMode::kK4V2Cptc;
       } else {
         auto side_ok = [&](const kv_cache::KvSideCodecInfo& codec) {
           const int32_t storage = kv_cache::KvSideCodecStorageType(codec.kind);
@@ -579,7 +583,7 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
         if ((!k_fmt.IsAuto() && !side_ok(k_codec)) || (!v_fmt.IsAuto() && !side_ok(v_codec))) {
           ORT_NOT_IMPLEMENTED("DynamicSparseAttention (CUDA): k_cache_format='", k_spec, "' v_cache_format='", v_spec,
                               "' is not implemented; supported formats are native (activation type or fp16), "
-                              "int8 with fp32 PER_CHANNEL scales, k8v4, nvfp4_g16, and k4v4_cptc.");
+                              "int8 with fp32 PER_CHANNEL scales, k8v4, nvfp4_g16, k4v4_cptc, and k4v2_cptc.");
         }
         if (!k_fmt.IsAuto()) expected_k_storage_type_ = kv_cache::KvSideCodecStorageType(k_codec.kind);
         if (!v_fmt.IsAuto()) expected_v_storage_type_ = kv_cache::KvSideCodecStorageType(v_codec.kind);
@@ -731,7 +735,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     if (denom > 0 && q_width % denom == 0) {
       const int hs = static_cast<int>(q_width / denom);
       expected_past_key_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? hs : (hs / 2);
-      expected_past_value_width = hs / 2;
+      expected_past_value_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V2Cptc) ? (hs / 4) : (hs / 2);
     }
   }
 
@@ -761,12 +765,12 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       return (per_row + 3) & ~int64_t{3};
     };
     const int64_t k_side_extent =
-        (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4)      ? 1
-        : (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V4Cptc) ? cptc_side_extent(parameters.head_size)
-                                                            : (parameters.head_size / 16);
+        (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? 1
+        : IsDsaCptcMode(dynamic_kv_mode_)             ? cptc_side_extent(parameters.head_size)
+                                                      : (parameters.head_size / 16);
     const int64_t v_side_extent =
-        (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V4Cptc) ? cptc_side_extent(parameters.head_size)
-                                                          : (parameters.head_size / 16);
+        IsDsaCptcMode(dynamic_kv_mode_) ? cptc_side_extent(parameters.head_size)
+                                        : (parameters.head_size / 16);
     const TensorShape expected_k_side({parameters.batch_size, parameters.kv_num_heads,
                                        parameters.cache_capacity, k_side_extent});
     const TensorShape expected_v_side({parameters.batch_size, parameters.kv_num_heads,
@@ -795,7 +799,9 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? parameters.head_size : (parameters.head_size / 2))
                  : parameters.head_size;
   const int64_t present_value_width =
-      dynamic_kv ? (parameters.head_size / 2) : parameters.head_size;
+      dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK4V2Cptc) ? (parameters.head_size / 4)
+                                                                      : (parameters.head_size / 2))
+                 : parameters.head_size;
   TensorShape present_key_shape({parameters.batch_size, parameters.kv_num_heads,
                                  parameters.cache_capacity, present_key_width});
   TensorShape present_value_shape({parameters.batch_size, parameters.kv_num_heads,
@@ -1266,7 +1272,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     }
   }
 
-  if (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V4Cptc) {
+  if (IsDsaCptcMode(dynamic_kv_mode_)) {
     std::lock_guard<std::mutex> lock(hot_cache_mutex_);
     if (!cptc_dense_state_) {
       cptc_dense_state_ = std::make_unique<DsaCptcDenseCacheState>();

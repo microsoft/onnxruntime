@@ -620,10 +620,10 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
   }
 
   // DynamicSparseAttention: native (activation or fp16) and per-channel int8 are production; the rotated
-  // k8v4 / nvfp4_g16 / k4v4_cptc presets run on the experimental dynamic-KV kernels; other quantized formats are rejected.
+  // k8v4 / nvfp4_g16 / k4v4_cptc / k4v2_cptc presets run on the experimental dynamic-KV kernels; other quantized formats are rejected.
   EXPECT_TRUE(QueryCaps("DynamicSparseAttention", "fp16").supported);
   EXPECT_TRUE(QueryCaps("DynamicSparseAttention", "linear;elem=int8;scale=channel;st=f32").supported);
-  for (const char* spec : {"k8v4", "nvfp4_g16", "k4v4_cptc"}) {
+  for (const char* spec : {"k8v4", "nvfp4_g16", "k4v4_cptc", "k4v2_cptc"}) {
     SCOPED_TRACE(spec);
     const auto r = QueryCaps("DynamicSparseAttention", spec);
     ASSERT_TRUE(r.supported) << r.reason;
@@ -632,6 +632,8 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
   }
   EXPECT_FALSE(QueryCaps("PagedAttention", "k4v4_cptc").supported);
   EXPECT_FALSE(QueryCaps("SparsePagedAttention", "k4v4_cptc").supported);
+  EXPECT_FALSE(QueryCaps("PagedAttention", "k4v2_cptc").supported);
+  EXPECT_FALSE(QueryCaps("SparsePagedAttention", "k4v2_cptc").supported);
   for (const char* spec : {"int8", "linear;elem=int8;scale=tensor;st=f32", "fp8", "int8_g64"}) {
     SCOPED_TRACE(spec);
     EXPECT_FALSE(QueryCaps("DynamicSparseAttention", spec).supported);
@@ -752,13 +754,34 @@ TEST(KvCacheFormatTest, ShorthandWordsMeanTheSameEverywhere) {
 }
 
 TEST(KvCacheFormatTest, PresetAliases) {
-  const char* aliases[][2] = {{"fp8k_nvfp4v", "k8v4"}, {"sealkv_k4v4", "k4v4_cptc"}};
+  const char* aliases[][2] = {
+      {"fp8k_nvfp4v", "k8v4"}, {"sealkv_k4v4", "k4v4_cptc"}, {"sealkv_k4v2", "k4v2_cptc"}};
   for (const auto& names : aliases) {
     SCOPED_TRACE(names[0]);
     KvCacheFormatPair alias, canonical;
     ASSERT_TRUE(ResolveKvPreset(names[0], alias));
     ASSERT_TRUE(ResolveKvPreset(names[1], canonical));
     EXPECT_EQ(alias, canonical);
+  }
+  // Verify k4v2_cptc asymmetric canonical round-trip and block-structured side-plane layout at head_dim=256.
+  {
+    KvCacheFormatPair cptc2;
+    ASSERT_TRUE(ResolveKvPreset("k4v2_cptc", cptc2));
+    ASSERT_TRUE(cptc2.window.has_value());
+    const std::string pair_s = KvFormatPairToString(cptc2);
+    KvCacheFormatPair parsed_pair;
+    std::string err;
+    ASSERT_TRUE(ParseKvFormatPair(pair_s, parsed_pair, err)) << err;
+    EXPECT_EQ(parsed_pair, cptc2);
+    const auto k_lay = cptc2.k.Layout(256, kDataTypeBFloat16);
+    const auto v_lay = cptc2.v.Layout(256, kDataTypeBFloat16);
+    EXPECT_EQ(k_lay.data_extent, 128);
+    EXPECT_EQ(k_lay.side_extent, 12);
+    EXPECT_EQ(v_lay.data_type, kDataTypeUint8);
+    EXPECT_EQ(v_lay.data_extent, 64);
+    EXPECT_EQ(v_lay.side_type, kDataTypeUint8);
+    EXPECT_EQ(v_lay.side_extent, 12);
+    EXPECT_EQ(v_lay.PhysicalBytes(), 76U);
   }
   // Verify k4v4_cptc canonical round-trip and block-structured side-plane layout at head_dim=256.
   {

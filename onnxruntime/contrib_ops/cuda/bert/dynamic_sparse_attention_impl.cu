@@ -2302,7 +2302,7 @@ size_t GetDynamicSparseAttentionWorkspaceSize(
     DsaDynamicKvMode dynamic_kv_mode) {
   if (dynamic_kv_mode != DsaDynamicKvMode::kNone) {
     if (parameters.sequence_length > 8) {
-      if (dynamic_kv_mode == DsaDynamicKvMode::kK4V4Cptc) {
+      if (IsDsaCptcMode(dynamic_kv_mode)) {
         // Two BF16 rotated-chunk scratch tensors (K and V): 2 * B * Hkv * S * D * 2 bytes == B * Hkv * S * D floats.
         return SafeInt<size_t>(parameters.batch_size) * parameters.kv_num_heads *
                parameters.sequence_length * parameters.head_size;
@@ -3110,7 +3110,9 @@ Status LaunchDynamicSparseAttention(
     const size_t key_row_bytes =
         data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4 ? static_cast<size_t>(parameters.head_size)
                                                         : static_cast<size_t>(parameters.head_size / 2);
-    const size_t val_row_bytes = static_cast<size_t>(parameters.head_size / 2);
+    const size_t val_row_bytes =
+        data.dynamic_kv_mode == DsaDynamicKvMode::kK4V2Cptc ? static_cast<size_t>(parameters.head_size / 4)
+                                                            : static_cast<size_t>(parameters.head_size / 2);
     const size_t key_bytes = SafeInt<size_t>(total_slots) * key_row_bytes;
     const size_t val_bytes = SafeInt<size_t>(total_slots) * val_row_bytes;
     if (initialize_key_cache) {
@@ -3173,15 +3175,17 @@ Status LaunchDynamicSparseAttention(
     } else if (data.dynamic_kv_mode == DsaDynamicKvMode::kNvfp4G16) {
       ORT_RETURN_IF_ERROR(dispatch_append_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kNvfp4G16>{}));
     } else {
+      const bool is_v2 = data.dynamic_kv_mode == DsaDynamicKvMode::kK4V2Cptc;
       ORT_RETURN_IF_NOT(data.cptc_dense_cache != nullptr,
-                        "DynamicSparseAttention: k4v4_cptc requires initialized dense sink/ring buffers.");
+                        "DynamicSparseAttention: CPTC requires initialized dense sink/ring buffers.");
       const DsaCptcDenseCache dense = *data.cptc_dense_cache;
       auto launch_cptc_append_seal = [&](auto hd_tag) -> Status {
         constexpr int kHD = decltype(hd_tag)::value;
         constexpr size_t kSealSmem = dsa_cptc::SealBlocksSharedBytes<kHD>();
+        constexpr size_t kSeal2Smem = dsa_cptc::SealBlocks2BitSharedBytes<kHD>();
         if (parameters.sequence_length > 8) {
           ORT_RETURN_IF_NOT(data.attention_workspace != nullptr,
-                            "DynamicSparseAttention: k4v4_cptc prefill requires rotated-chunk workspace.");
+                            "DynamicSparseAttention: CPTC prefill requires rotated-chunk workspace.");
           const size_t chunk_elems = SafeInt<size_t>(parameters.batch_size) * parameters.kv_num_heads *
                                      parameters.sequence_length * kHD;
           __nv_bfloat16* chunk_rot_k = reinterpret_cast<__nv_bfloat16*>(data.attention_workspace);
@@ -3197,20 +3201,44 @@ Status LaunchDynamicSparseAttention(
               data.rotary_fp32, data.norm_fp32);
           CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
-          auto seal_kernel = dsa_cptc::DsaCptcSealBlocksKernel<kHD, true>;
-          CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
-              seal_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSealSmem)));
           const int max_new_blocks =
               (parameters.sequence_length + kDsaCptcRingTokens) / kDsaCptcBlockSize + 1;
-          const dim3 seal_grid(static_cast<unsigned int>(max_new_blocks),
-                               static_cast<unsigned int>(parameters.kv_num_heads * 2),
-                               static_cast<unsigned int>(parameters.batch_size));
-          seal_kernel<<<seal_grid, 128, kSealSmem, stream>>>(
-              chunk_rot_k, chunk_rot_v, dense,
-              reinterpret_cast<uint8_t*>(data.present_key), reinterpret_cast<uint8_t*>(data.present_value),
-              reinterpret_cast<uint8_t*>(data.key_side), reinterpret_cast<uint8_t*>(data.value_side),
-              data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
-          CUDA_RETURN_IF_ERROR(cudaGetLastError());
+          if (!is_v2) {
+            auto seal_kernel = dsa_cptc::DsaCptcSealBlocksKernel<kHD, true, false>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                seal_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSealSmem)));
+            const dim3 seal_grid(static_cast<unsigned int>(max_new_blocks),
+                                 static_cast<unsigned int>(parameters.kv_num_heads * 2),
+                                 static_cast<unsigned int>(parameters.batch_size));
+            seal_kernel<<<seal_grid, 128, kSealSmem, stream>>>(
+                chunk_rot_k, chunk_rot_v, dense,
+                reinterpret_cast<uint8_t*>(data.present_key), reinterpret_cast<uint8_t*>(data.present_value),
+                reinterpret_cast<uint8_t*>(data.key_side), reinterpret_cast<uint8_t*>(data.value_side),
+                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
+            CUDA_RETURN_IF_ERROR(cudaGetLastError());
+          } else {
+            auto seal_k = dsa_cptc::DsaCptcSealBlocksKernel<kHD, true, true>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                seal_k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSealSmem)));
+            const dim3 seal_grid_1(static_cast<unsigned int>(max_new_blocks),
+                                   static_cast<unsigned int>(parameters.kv_num_heads),
+                                   static_cast<unsigned int>(parameters.batch_size));
+            seal_k<<<seal_grid_1, 128, kSealSmem, stream>>>(
+                chunk_rot_k, chunk_rot_v, dense,
+                reinterpret_cast<uint8_t*>(data.present_key), reinterpret_cast<uint8_t*>(data.present_value),
+                reinterpret_cast<uint8_t*>(data.key_side), reinterpret_cast<uint8_t*>(data.value_side),
+                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
+            CUDA_RETURN_IF_ERROR(cudaGetLastError());
+
+            auto seal_v2 = dsa_cptc::DsaCptcSealBlocks2BitKernel<kHD, true>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                seal_v2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSeal2Smem)));
+            seal_v2<<<seal_grid_1, 128, kSeal2Smem, stream>>>(
+                chunk_rot_v, dense,
+                reinterpret_cast<uint8_t*>(data.present_value), reinterpret_cast<uint8_t*>(data.value_side),
+                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
+            CUDA_RETURN_IF_ERROR(cudaGetLastError());
+          }
 
           const int copy_count = std::min(parameters.sequence_length, kDsaCptcRingTokens);
           const dim3 ring_grid(static_cast<unsigned int>(parameters.batch_size * copy_count),
@@ -3221,18 +3249,42 @@ Status LaunchDynamicSparseAttention(
           return CUDA_CALL(cudaGetLastError());
         } else {
           // Decode (CUDA-Graph safe): seal any completed blocks from ring BEFORE overwriting ring slots.
-          auto seal_kernel = dsa_cptc::DsaCptcSealBlocksKernel<kHD, false>;
-          CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
-              seal_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSealSmem)));
-          const dim3 seal_grid(2u,
-                               static_cast<unsigned int>(parameters.kv_num_heads * 2),
-                               static_cast<unsigned int>(parameters.batch_size));
-          seal_kernel<<<seal_grid, 128, kSealSmem, stream>>>(
-              nullptr, nullptr, dense,
-              reinterpret_cast<uint8_t*>(data.present_key), reinterpret_cast<uint8_t*>(data.present_value),
-              reinterpret_cast<uint8_t*>(data.key_side), reinterpret_cast<uint8_t*>(data.value_side),
-              data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
-          CUDA_RETURN_IF_ERROR(cudaGetLastError());
+          if (!is_v2) {
+            auto seal_kernel = dsa_cptc::DsaCptcSealBlocksKernel<kHD, false, false>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                seal_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSealSmem)));
+            const dim3 seal_grid(2u,
+                                 static_cast<unsigned int>(parameters.kv_num_heads * 2),
+                                 static_cast<unsigned int>(parameters.batch_size));
+            seal_kernel<<<seal_grid, 128, kSealSmem, stream>>>(
+                nullptr, nullptr, dense,
+                reinterpret_cast<uint8_t*>(data.present_key), reinterpret_cast<uint8_t*>(data.present_value),
+                reinterpret_cast<uint8_t*>(data.key_side), reinterpret_cast<uint8_t*>(data.value_side),
+                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
+            CUDA_RETURN_IF_ERROR(cudaGetLastError());
+          } else {
+            auto seal_k = dsa_cptc::DsaCptcSealBlocksKernel<kHD, false, true>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                seal_k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSealSmem)));
+            const dim3 seal_grid_1(2u,
+                                   static_cast<unsigned int>(parameters.kv_num_heads),
+                                   static_cast<unsigned int>(parameters.batch_size));
+            seal_k<<<seal_grid_1, 128, kSealSmem, stream>>>(
+                nullptr, nullptr, dense,
+                reinterpret_cast<uint8_t*>(data.present_key), reinterpret_cast<uint8_t*>(data.present_value),
+                reinterpret_cast<uint8_t*>(data.key_side), reinterpret_cast<uint8_t*>(data.value_side),
+                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
+            CUDA_RETURN_IF_ERROR(cudaGetLastError());
+
+            auto seal_v2 = dsa_cptc::DsaCptcSealBlocks2BitKernel<kHD, false>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                seal_v2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSeal2Smem)));
+            seal_v2<<<seal_grid_1, 128, kSeal2Smem, stream>>>(
+                nullptr, dense,
+                reinterpret_cast<uint8_t*>(data.present_value), reinterpret_cast<uint8_t*>(data.value_side),
+                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
+            CUDA_RETURN_IF_ERROR(cudaGetLastError());
+          }
 
           dsa_cptc::DsaCptcAppendRingSinkKernel<T, kHD><<<append_grid, 64, 0, stream>>>(
               data.query, data.key, data.value, dense,
@@ -3297,7 +3349,7 @@ Status LaunchDynamicSparseAttention(
         IsAligned(data.present_key, 16) && IsAligned(data.present_value, 16) &&
         IsAligned(data.value_side, 16) &&
         (data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4 || IsAligned(data.key_side, 16)) &&
-        (data.dynamic_kv_mode != DsaDynamicKvMode::kK4V4Cptc ||
+        (!IsDsaCptcMode(data.dynamic_kv_mode) ||
          (parameters.cache_capacity % 4 == 0 && data.cptc_dense_cache != nullptr));
 
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
@@ -3407,99 +3459,106 @@ Status LaunchDynamicSparseAttention(
           const bool use_split_k =
               parameters.sequence_length <= 8 && data.attention_workspace != nullptr &&
               IsAligned(data.attention_workspace, 16);
-          if (use_split_k) {
-            constexpr size_t kSmem = dsa_cptc::CptcTcSharedBytes<true>();
-            auto tc_kernel = dsa_cptc::DynamicSparseAttentionCptcTcKernel<true>;
-            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
-                tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
-            int blocks_per_sm = 0;
-            CUDA_RETURN_IF_ERROR(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &blocks_per_sm, tc_kernel, dsa_cptc::kCptcThreads, kSmem));
-            const int resident_ctas = std::max(1, device_prop.multiProcessorCount * std::max(blocks_per_sm, 1));
-            const int64_t tiles =
-                (static_cast<int64_t>(parameters.max_selected) + dsa_cptc::kCptcDecodeCandTile - 1) /
-                dsa_cptc::kCptcDecodeCandTile;
-            const int64_t full_tiles =
-                std::max<int64_t>(1, static_cast<int64_t>(parameters.max_selected) / dsa_cptc::kCptcDecodeCandTile);
-            const int64_t wave_tiles =
-                (parameters.max_selected % dsa_cptc::kCptcDecodeCandTile) <= (dsa_cptc::kCptcDecodeCandTile / 4)
-                    ? full_tiles
-                    : tiles;
-            const int64_t ws_splits = std::max<int64_t>(1, std::min<int64_t>(tiles, dsa_prefill::kMaxPlanSplits));
+          auto launch_cptc_tc = [&](auto vbits_tag) -> Status {
+            constexpr int kVBits = decltype(vbits_tag)::value;
+            if (use_split_k) {
+              constexpr size_t kSmem = dsa_cptc::CptcTcSharedBytes<true, kVBits>();
+              auto tc_kernel = dsa_cptc::DynamicSparseAttentionCptcTcKernel<true, kVBits>;
+              CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                  tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
+              int blocks_per_sm = 0;
+              CUDA_RETURN_IF_ERROR(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                  &blocks_per_sm, tc_kernel, dsa_cptc::kCptcThreads, kSmem));
+              const int resident_ctas = std::max(1, device_prop.multiProcessorCount * std::max(blocks_per_sm, 1));
+              const int64_t tiles =
+                  (static_cast<int64_t>(parameters.max_selected) + dsa_cptc::kCptcDecodeCandTile - 1) /
+                  dsa_cptc::kCptcDecodeCandTile;
+              const int64_t full_tiles =
+                  std::max<int64_t>(1, static_cast<int64_t>(parameters.max_selected) / dsa_cptc::kCptcDecodeCandTile);
+              const int64_t wave_tiles =
+                  (parameters.max_selected % dsa_cptc::kCptcDecodeCandTile) <= (dsa_cptc::kCptcDecodeCandTile / 4)
+                      ? full_tiles
+                      : tiles;
+              const int64_t ws_splits = std::max<int64_t>(1, std::min<int64_t>(tiles, dsa_prefill::kMaxPlanSplits));
 
-            dsa_prefill::DecodeSplitPlan plan;
-            int grid_splits = 1;
-            int split_count = static_cast<int>(ws_splits);
-            if (total_rows <= dsa_prefill::kMaxPlanRows) {
-              const int first_active = data.active_rows != nullptr ? 1 : total_rows;
-              plan.enabled = 1;
-              for (int active = 1; active <= total_rows; ++active) {
+              dsa_prefill::DecodeSplitPlan plan;
+              int grid_splits = 1;
+              int split_count = static_cast<int>(ws_splits);
+              if (total_rows <= dsa_prefill::kMaxPlanRows) {
+                const int first_active = data.active_rows != nullptr ? 1 : total_rows;
+                plan.enabled = 1;
+                for (int active = 1; active <= total_rows; ++active) {
+                  int64_t tiles_per_split = 1;
+                  while (tiles_per_split * resident_ctas < wave_tiles * active * parameters.kv_num_heads) {
+                    tiles_per_split *= 2;
+                  }
+                  const int splits = static_cast<int>(std::max<int64_t>(
+                      1, std::min<int64_t>((tiles + tiles_per_split - 1) / tiles_per_split, ws_splits)));
+                  plan.splits[active] = splits;
+                  if (active >= first_active) {
+                    grid_splits = std::max(grid_splits, (active * splits + total_rows - 1) / total_rows);
+                  }
+                }
+                split_count = plan.splits[total_rows];
+              } else {
                 int64_t tiles_per_split = 1;
-                while (tiles_per_split * resident_ctas < wave_tiles * active * parameters.kv_num_heads) {
+                while (tiles_per_split * resident_ctas < wave_tiles * total_rows * parameters.kv_num_heads) {
                   tiles_per_split *= 2;
                 }
-                const int splits = static_cast<int>(std::max<int64_t>(
+                split_count = static_cast<int>(std::max<int64_t>(
                     1, std::min<int64_t>((tiles + tiles_per_split - 1) / tiles_per_split, ws_splits)));
-                plan.splits[active] = splits;
-                if (active >= first_active) {
-                  grid_splits = std::max(grid_splits, (active * splits + total_rows - 1) / total_rows);
-                }
+                grid_splits = split_count;
               }
-              split_count = plan.splits[total_rows];
+              const int64_t partial_blocks = query_blocks * (plan.enabled ? grid_splits : split_count);
+              float* partial_output = data.attention_workspace;
+              float* partial_max = partial_output + partial_blocks * parameters.head_size;
+              float* partial_sum = partial_max + partial_blocks;
+
+              const dim3 grid(static_cast<unsigned int>(total_rows),
+                              static_cast<unsigned int>(parameters.kv_num_heads),
+                              static_cast<unsigned int>(plan.enabled ? grid_splits : split_count));
+              tc_kernel<<<grid, dsa_cptc::kCptcThreads, kSmem, stream>>>(
+                  query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
+                  reinterpret_cast<const uint8_t*>(data.present_value),
+                  reinterpret_cast<const uint8_t*>(data.key_side),
+                  reinterpret_cast<const uint8_t*>(data.value_side), dense,
+                  data.selected_indices, data.selected_counts, data.seqlens_k, data.output,
+                  partial_max, partial_sum, partial_output, split_count,
+                  parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
+                  parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
+                  data.active_rows, plan, data.output_gate);
+              CUDA_RETURN_IF_ERROR(cudaGetLastError());
+
+              MergeGroupedDecodeDynamicSparseAttentionKernel<T, true, true, true>
+                  <<<static_cast<int>(query_blocks), threads, 0, stream>>>(
+                      partial_max, partial_sum, partial_output, data.output,
+                      static_cast<int>(query_blocks), split_count, parameters.head_size,
+                      data.active_rows, plan, parameters.num_heads, data.output_gate);
+              return CUDA_CALL(cudaGetLastError());
             } else {
-              int64_t tiles_per_split = 1;
-              while (tiles_per_split * resident_ctas < wave_tiles * total_rows * parameters.kv_num_heads) {
-                tiles_per_split *= 2;
-              }
-              split_count = static_cast<int>(std::max<int64_t>(
-                  1, std::min<int64_t>((tiles + tiles_per_split - 1) / tiles_per_split, ws_splits)));
-              grid_splits = split_count;
+              constexpr size_t kSmem = dsa_cptc::CptcTcSharedBytes<false, kVBits>();
+              auto tc_kernel = dsa_cptc::DynamicSparseAttentionCptcTcKernel<false, kVBits>;
+              CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                  tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
+              const dim3 grid(static_cast<unsigned int>(total_rows),
+                              static_cast<unsigned int>(parameters.kv_num_heads));
+              tc_kernel<<<grid, dsa_cptc::kCptcThreads, kSmem, stream>>>(
+                  query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
+                  reinterpret_cast<const uint8_t*>(data.present_value),
+                  reinterpret_cast<const uint8_t*>(data.key_side),
+                  reinterpret_cast<const uint8_t*>(data.value_side), dense,
+                  data.selected_indices, data.selected_counts, data.seqlens_k, data.output,
+                  nullptr, nullptr, nullptr, 1,
+                  parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
+                  parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
+                  data.active_rows, dsa_prefill::DecodeSplitPlan{}, data.output_gate);
+              return CUDA_CALL(cudaGetLastError());
             }
-            const int64_t partial_blocks = query_blocks * (plan.enabled ? grid_splits : split_count);
-            float* partial_output = data.attention_workspace;
-            float* partial_max = partial_output + partial_blocks * parameters.head_size;
-            float* partial_sum = partial_max + partial_blocks;
-
-            const dim3 grid(static_cast<unsigned int>(total_rows),
-                            static_cast<unsigned int>(parameters.kv_num_heads),
-                            static_cast<unsigned int>(plan.enabled ? grid_splits : split_count));
-            tc_kernel<<<grid, dsa_cptc::kCptcThreads, kSmem, stream>>>(
-                query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
-                reinterpret_cast<const uint8_t*>(data.present_value),
-                reinterpret_cast<const uint8_t*>(data.key_side),
-                reinterpret_cast<const uint8_t*>(data.value_side), dense,
-                data.selected_indices, data.selected_counts, data.seqlens_k, data.output,
-                partial_max, partial_sum, partial_output, split_count,
-                parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
-                parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
-                data.active_rows, plan, data.output_gate);
-            CUDA_RETURN_IF_ERROR(cudaGetLastError());
-
-            MergeGroupedDecodeDynamicSparseAttentionKernel<T, true, true, true>
-                <<<static_cast<int>(query_blocks), threads, 0, stream>>>(
-                    partial_max, partial_sum, partial_output, data.output,
-                    static_cast<int>(query_blocks), split_count, parameters.head_size,
-                    data.active_rows, plan, parameters.num_heads, data.output_gate);
-            return CUDA_CALL(cudaGetLastError());
-          } else {
-            constexpr size_t kSmem = dsa_cptc::CptcTcSharedBytes<false>();
-            auto tc_kernel = dsa_cptc::DynamicSparseAttentionCptcTcKernel<false>;
-            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
-                tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
-            const dim3 grid(static_cast<unsigned int>(total_rows),
-                            static_cast<unsigned int>(parameters.kv_num_heads));
-            tc_kernel<<<grid, dsa_cptc::kCptcThreads, kSmem, stream>>>(
-                query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
-                reinterpret_cast<const uint8_t*>(data.present_value),
-                reinterpret_cast<const uint8_t*>(data.key_side),
-                reinterpret_cast<const uint8_t*>(data.value_side), dense,
-                data.selected_indices, data.selected_counts, data.seqlens_k, data.output,
-                nullptr, nullptr, nullptr, 1,
-                parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
-                parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
-                data.active_rows, dsa_prefill::DecodeSplitPlan{}, data.output_gate);
-            return CUDA_CALL(cudaGetLastError());
+          };
+          if (data.dynamic_kv_mode == DsaDynamicKvMode::kK4V2Cptc) {
+            return launch_cptc_tc(std::integral_constant<int, 2>{});
           }
+          return launch_cptc_tc(std::integral_constant<int, 4>{});
         }
       }
     }
@@ -3545,18 +3604,32 @@ Status LaunchDynamicSparseAttention(
       return dispatch_ref_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kNvfp4G16>{});
     } else {
       const DsaCptcDenseCache dense = *data.cptc_dense_cache;
+      const bool is_v2 = data.dynamic_kv_mode == DsaDynamicKvMode::kK4V2Cptc;
       auto launch_cptc_ref = [&](auto hd_tag) {
         constexpr int kHD = decltype(hd_tag)::value;
-        dsa_cptc::DsaCptcReferenceKernel<T, kHD><<<ref_blocks, kRefWarps * 32, 0, stream>>>(
-            query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
-            reinterpret_cast<const uint8_t*>(data.present_value),
-            reinterpret_cast<const uint8_t*>(data.key_side),
-            reinterpret_cast<const uint8_t*>(data.value_side), dense,
-            data.selected_indices, data.selected_counts, data.seqlens_k,
-            data.head_sink, data.output_gate, data.output,
-            total_rows, parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
-            parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
-            parameters.use_smooth_softmax, data.active_rows);
+        if (is_v2) {
+          dsa_cptc::DsaCptcReferenceKernel<T, kHD, 2><<<ref_blocks, kRefWarps * 32, 0, stream>>>(
+              query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
+              reinterpret_cast<const uint8_t*>(data.present_value),
+              reinterpret_cast<const uint8_t*>(data.key_side),
+              reinterpret_cast<const uint8_t*>(data.value_side), dense,
+              data.selected_indices, data.selected_counts, data.seqlens_k,
+              data.head_sink, data.output_gate, data.output,
+              total_rows, parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
+              parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
+              parameters.use_smooth_softmax, data.active_rows);
+        } else {
+          dsa_cptc::DsaCptcReferenceKernel<T, kHD, 4><<<ref_blocks, kRefWarps * 32, 0, stream>>>(
+              query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
+              reinterpret_cast<const uint8_t*>(data.present_value),
+              reinterpret_cast<const uint8_t*>(data.key_side),
+              reinterpret_cast<const uint8_t*>(data.value_side), dense,
+              data.selected_indices, data.selected_counts, data.seqlens_k,
+              data.head_sink, data.output_gate, data.output,
+              total_rows, parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
+              parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
+              parameters.use_smooth_softmax, data.active_rows);
+        }
       };
       switch (parameters.head_size) {
         case 32:

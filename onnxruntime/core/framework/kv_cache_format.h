@@ -748,7 +748,8 @@ enum class KvSideCodecKind : uint8_t {
   kInt8G64Fp16,           // int8_g64: int8, fp16 scale per 64 channels
   kFp8PerTokenHeadFp16,   // fp8_token_head: fp8 e4m3, one fp16 scale per (token, kv_head)
   kNvfp4G16Fp8,           // nvfp4_g16: packed e2m1, e4m3 scale per 16 channels, no global scale
-  kCptc4L10Bms16Fp16,     // k4v4_cptc (SealKV): L=10 b=4 CPTC + 16-token INT4 BMS + FP16 scales + RHT
+  kCptc4L10Bms16Fp16,     // k4v4_cptc / k4v2_cptc (SealKV K/V): L=10 b=4 CPTC + 16-token INT4 BMS + FP16 scales + RHT
+  kCptc2L10Bms16Fp16,     // k4v2_cptc (SealKV V): L=10 b=2 CPTC + 16-token INT4 BMS + FP16 scales + RHT
 };
 
 struct KvSideCodecInfo {
@@ -792,6 +793,7 @@ inline int32_t KvSideCodecStorageType(KvSideCodecKind k) noexcept {
     case KvSideCodecKind::kInt4PerTokenHeadFp32:
     case KvSideCodecKind::kNvfp4G16Fp8:
     case KvSideCodecKind::kCptc4L10Bms16Fp16:
+    case KvSideCodecKind::kCptc2L10Bms16Fp16:
       return kDataTypeUint8;
     default:
       return kDataTypeUndefined;
@@ -811,8 +813,8 @@ inline KvSideCodecInfo ClassifyKvSideCodec(const KvFormat& f, int32_t io_type) {
     if (f.rotation != KvRotation::kRandomizedHadamard || f.rotation_seed != 0) {
       return fail("cptc requires rot=rh0 (seed-0 randomized Hadamard)");
     }
-    if (f.bits_per_value != 4 || f.trellis_window != 10) {
-      return fail("cptc supports only bits=4 with trellis window L=10");
+    if ((f.bits_per_value != 4 && f.bits_per_value != 2) || f.trellis_window != 10) {
+      return fail("cptc supports only bits in {2, 4} with trellis window L=10");
     }
     if (f.mean_block_size != 16 || f.mean_bits != 4) {
       return fail("cptc supports only 16-token INT4 block-mean subtraction (bms=16, mb=4)");
@@ -822,7 +824,7 @@ inline KvSideCodecInfo ClassifyKvSideCodec(const KvFormat& f, int32_t io_type) {
       return fail("cptc requires per-(token, head) fp16 residual scales without global scale");
     }
     out.rotate_rht = true;
-    out.kind = KvSideCodecKind::kCptc4L10Bms16Fp16;
+    out.kind = f.bits_per_value == 2 ? KvSideCodecKind::kCptc2L10Bms16Fp16 : KvSideCodecKind::kCptc4L10Bms16Fp16;
     return out;
   }
 
@@ -913,7 +915,8 @@ inline bool CheckKvSideCodecGeometry(const KvSideCodecInfo& c, int64_t head_dim,
   const bool rotated = c.rotate_hadamard || c.rotate_rht;
   if (head_dim <= 0) {
     if (rotated || c.kind == KvSideCodecKind::kInt8G64Fp16 || c.kind == KvSideCodecKind::kNvfp4G16Fp8 ||
-        c.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 || KvSideCodecStorageType(c.kind) == kDataTypeUint8) {
+        c.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 || c.kind == KvSideCodecKind::kCptc2L10Bms16Fp16 ||
+        KvSideCodecStorageType(c.kind) == kDataTypeUint8) {
       reason =
           "this format's cache or scale layout depends on the head width, which could not be derived from the "
           "node's attributes and query/key shapes";
@@ -1035,9 +1038,10 @@ inline bool ResolveKvPreset(std::string_view preset_name, KvCacheFormatPair& out
     out.v = nvfp4_p.v;
     return true;
   }
-  if (p == "k4v4_cptc" || p == "sealkv_k4v4") {
-    // k4v4_cptc: seed-0 RHT + 16-token INT4 BMS + L=10 b=4 CPTC + per-(token, head) FP16 scale
-    // with protected 128-token BF16 sink and 256-token BF16 ring (seal margin 224).
+  if (p == "k4v4_cptc" || p == "sealkv_k4v4" || p == "k4v2_cptc" || p == "sealkv_k4v2") {
+    // SealKV CPTC: seed-0 RHT + 16-token INT4 BMS + L=10 CPTC (K=4-bit, V=4-bit or 2-bit) +
+    // per-(token, head) FP16 scale with protected 128-token BF16 sink and 256-token BF16 ring (seal margin 224).
+    const bool v2 = (p == "k4v2_cptc" || p == "sealkv_k4v2");
     out.k.encoding = KvEncoding::kCptc;
     out.k.element = KvLogicalType::kInt4;
     out.k.bits_per_value = 4;
@@ -1050,6 +1054,10 @@ inline bool ResolveKvPreset(std::string_view preset_name, KvCacheFormatPair& out
     out.k.scale.type = kDataTypeFloat16;
     out.k.scale.global_scale = false;
     out.v = out.k;
+    if (v2) {
+      out.v.element = KvLogicalType::kDefault;
+      out.v.bits_per_value = 2;
+    }
     KvRecentWindow w;
     w.sink_tokens = 128;
     w.ring_tokens = 256;

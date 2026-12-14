@@ -70,7 +70,12 @@ enum class DsaDynamicKvMode : int32_t {
   kK8V4 = 1,      // rotated FP8 E4M3 K (per-(token,kv_head) FP16 scale) + rotated NVFP4 G16 V (FP8 scales)
   kNvfp4G16 = 2,  // rotated NVFP4 G16 K + rotated NVFP4 G16 V (FP8 scales)
   kK4V4Cptc = 3,  // SealKV: RHT + BF16 sink/ring + 16-token INT4 BMS + L=10 b=4 CPTC K & V
+  kK4V2Cptc = 4,  // SealKV: RHT + BF16 sink/ring + 16-token INT4 BMS + L=10 b=4 CPTC K & b=2 CPTC V
 };
+
+inline constexpr bool IsDsaCptcMode(DsaDynamicKvMode m) noexcept {
+  return m == DsaDynamicKvMode::kK4V4Cptc || m == DsaDynamicKvMode::kK4V2Cptc;
+}
 
 inline constexpr int kDsaCptcSinkTokens = 128;
 inline constexpr int kDsaCptcRingTokens = 256;
