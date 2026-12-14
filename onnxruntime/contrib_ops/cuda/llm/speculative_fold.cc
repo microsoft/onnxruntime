@@ -24,6 +24,7 @@ class SpeculativePrefixCommit final : public CudaKernel {
   explicit SpeculativePrefixCommit(const OpKernelInfo& info) : CudaKernel(info) {
     head_rows_ = SafeInt<int>(info.GetAttrOrDefault<int64_t>("head_rows", 8));
     ORT_ENFORCE(head_rows_ >= 3 && head_rows_ <= 8, "SpeculativePrefixCommit: head_rows must be in [3, 8]");
+    use_active_verify_rows_ = info.GetAttrOrDefault<int64_t>("use_active_verify_rows", 0) != 0;
   }
 
   Status ComputeInternal(OpKernelContext* context) const override {
@@ -68,11 +69,12 @@ class SpeculativePrefixCommit final : public CudaKernel {
         ptrs->Data<int64_t>(), head_c->MutableData<int32_t>(), static_cast<int>(rows), head_rows_,
         static_cast<int>(batch), static_cast<int>(ids->Shape().Size() / batch),
         static_cast<int>(ctl->Shape().Size() / batch), static_cast<int>(prefixes->Shape().Size() / batch),
-        Stream(context));
+        use_active_verify_rows_, Stream(context));
   }
 
  private:
   int head_rows_;
+  bool use_active_verify_rows_{false};
 };
 }  // namespace
 

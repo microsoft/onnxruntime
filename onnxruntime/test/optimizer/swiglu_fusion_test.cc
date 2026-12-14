@@ -386,6 +386,45 @@ TEST_F(GraphTransformationTests, SwiGluFusionCudaBFloat16KeepsSignOfZero) {
   RunCudaSignedZeroTest<BFloat16>();
 }
 
+TEST_F(GraphTransformationTests, SwiGluFusionFusesEqualLastAxisSplit) {
+  std::string packed_name;
+  auto build = [&](ModelTestBuilder& builder) {
+    const std::vector<int64_t> packed_shape{kRows, 2 * kCols};
+    const std::vector<int64_t> half_shape{kRows, kCols};
+    NodeArg* packed = builder.MakeInput<MLFloat16>(packed_shape, MLFloat16(-3.0f), MLFloat16(3.0f));
+    NodeArg* split_sizes = builder.Make1DInitializer<int64_t>({kCols, kCols});
+    NodeArg* gate = builder.MakeIntermediate<MLFloat16>(half_shape);
+    NodeArg* up = builder.MakeIntermediate<MLFloat16>(half_shape);
+    NodeArg* activated = builder.MakeIntermediate<MLFloat16>(half_shape);
+    NodeArg* output = builder.MakeOutput<MLFloat16>(half_shape);
+    packed_name = packed->Name();
+
+    Node& split = builder.AddNode("Split", {packed, split_sizes}, {gate, up});
+    split.AddAttribute("axis", static_cast<int64_t>(-1));
+    Node& quick_gelu = builder.AddNode("QuickGelu", {gate}, {activated}, kMSDomain);
+    quick_gelu.AddAttribute("alpha", 1.0f);
+    builder.AddNode("Mul", {activated, up}, {output});
+    for (auto& node : builder.graph_.Nodes()) {
+      node.SetExecutionProviderType(kCudaExecutionProvider);
+    }
+  };
+  auto check = [&](Graph& graph) {
+    auto op_to_count = CountOpsInGraph(graph);
+    ORT_RETURN_IF_NOT(op_to_count["Split"] == 0, "Split should be fused into SwiGLU.");
+    ORT_RETURN_IF_NOT(op_to_count["com.microsoft.QuickGelu"] == 0, "QuickGelu should be fused.");
+    ORT_RETURN_IF_NOT(op_to_count["Mul"] == 0, "Mul should be fused.");
+    ORT_RETURN_IF_NOT(op_to_count["com.microsoft.SwiGLU"] == 1, "Expected one SwiGLU node.");
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() != "SwiGLU") continue;
+      ORT_RETURN_IF_NOT(node.InputDefs().size() == 1 && node.InputDefs()[0]->Name() == packed_name,
+                        "SwiGLU must take the single packed input directly.");
+    }
+    return Status::OK();
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(build, /*opset_version=*/18, *logger_, MakeCudaTransformer(),
+                                        TransformerLevel::Level2, /*steps=*/1, nullptr, check));
+}
+
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 }  // namespace test

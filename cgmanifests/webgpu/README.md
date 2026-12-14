@@ -44,7 +44,7 @@ The commands below are for manifest-only maintenance; they are not additional st
    The updater resolves Dawn's commit or tag, downloads `DEPS` at that exact commit, and updates the Dawn root,
    registered Dawn dependency commits, and `dependencyRoots`. It recognizes Chromium mirrors of public repositories
    and updates renamed DEPS paths in comments. It preserves the reviewed classifications, other comments, public
-   repository URLs, and detected locations, including the separate redistributed DXC release registration.
+   repository URLs, and detected locations.
 
    This command needs network access and Git on `PATH` when Dawn is pinned to a tag. It parses DEPS without executing
    it and does not clone dependency repositories or evaluate platform conditions. A missing, changed, or ambiguous
@@ -72,20 +72,18 @@ The commands below are for manifest-only maintenance; they are not additional st
      or otherwise part of the WebGPU package/runtime closure should not be marked as development dependencies; build
      tools, test inputs, disabled optional backends, and unfetched conditional dependencies should be marked
      `developmentDependency: true` if they remain registered.
-   - Verify actual WebGPU package contents, especially platform-specific artifacts. For example, the Windows WebGPU
-     plugin pipeline downloads and redistributes DXC DLLs separately from Dawn's `third_party/dxc` source dependency, so
-     both the Dawn build-input registration and the redistributed DXC release registration may need review.
+   - Verify actual WebGPU package contents, especially platform-specific artifacts. For example, Windows WebGPU
+     packages redistribute `dxcompiler.dll`, built from Dawn's `third_party/directx-shader-compiler/src` source
+     dependency, so that registration must not be marked as a development dependency.
    - Keep Dawn-derived registrations connected to the Dawn root with `dependencyRoots`.
-3. If the Windows WebGPU plugin pipeline changes the downloaded DXC release, update the DirectXShaderCompiler release
-   registration to match `tools/ci_build/github/azure-pipelines/stages/plugin-win-webgpu-stage.yml`.
-4. Run:
+3. Run:
 
    ```powershell
    python cgmanifests/webgpu/validate_webgpu_cgmanifest.py
    python cgmanifests/webgpu/update_webgpu_cgmanifest.py --check
    ```
 
-The validator checks the local Dawn pin, DXC release metadata, and Dawn dependency roots without network access.
+The validator checks the local Dawn pin and Dawn dependency roots without network access.
 The updater's `--check` mode also resolves the pinned Dawn revision and compares every registered Dawn dependency
 against its DEPS, returning a nonzero exit code for stale hashes or paths without writing. Neither replaces the
 dependency selection and classification review in step 2. Use `--deps-file PATH` and `--manifest PATH` to update or
