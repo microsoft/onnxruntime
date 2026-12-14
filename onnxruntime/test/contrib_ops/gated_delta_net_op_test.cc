@@ -768,6 +768,8 @@ bool NeedSkipGatedDeltaNetSplitTest() {
   desc.io_type = gdn::IoType::kFloat16;
   desc.preferred_engine = gdn::Engine::kChunkedSplit;
   desc.sm_major = GetCudaArchitecture() / 100;
+  // SelectPlan treats SM 12.0 and 12.1 differently, so the prediction must see the minor version as well.
+  desc.sm_minor = (GetCudaArchitecture() % 100) / 10;
   return gdn::SelectPlan(desc, static_cast<size_t>(max_shared_memory)).engine !=
          gdn::Engine::kChunkedSplit;
 #else
@@ -1800,71 +1802,73 @@ void TestQwenS2PackedParity() {
   if (NeedSkipGatedDeltaNetTest()) return;
   constexpr float kOutputTolerance = std::is_same_v<T, BFloat16> ? 2e-2f : 4e-3f;
   constexpr float kStateTolerance = 1e-5f;
-  for (int batch : {1, 2, 4}) {
-    for (int tokens : {1, 2, 8}) {
-      for (bool with_capture : {false, true}) {
-        Geometry geometry{batch * tokens, batch, 16, 48, 128, 128};
-        Options options;
-        options.qk_l2_norm = 1;
-        options.gate_activation = "softplus";
-        options.beta_activation = "sigmoid";
-        options.gates_in_input_type = true;
-        Inputs inputs = MakeInputs(geometry, 151 + batch * 31 + tokens + (with_capture ? 7 : 0));
-        if (with_capture) {
-          options.state_update_capacity = tokens;
-          inputs.capture_count.resize(static_cast<size_t>(batch));
-          for (int b = 0; b < batch; ++b) {
-            // Mix zero, partial, and full capture counts across batch slots.
-            inputs.capture_count[static_cast<size_t>(b)] = (b == 0) ? 0 : std::min(tokens, b + 1);
-          }
-        }
-        std::vector<OrtValue> reference, packed;
-        RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, true, &reference);
-        RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, true, &packed,
-                        false, false, nullptr, 0, true);
-        ASSERT_EQ(reference.size(), packed.size());
-        const int64_t decay_elems = static_cast<int64_t>(options.state_update_capacity) * geometry.hv;
-        const int64_t key_elems = static_cast<int64_t>(options.state_update_capacity) * geometry.hq * geometry.dk;
-        const int64_t su_width =
-            decay_elems + key_elems + static_cast<int64_t>(options.state_update_capacity) * geometry.hv * geometry.dv;
-        for (size_t index = 0; index < reference.size(); ++index) {
-          const auto& expected = reference[index].Get<Tensor>();
-          const auto& actual = packed[index].Get<Tensor>();
-          ASSERT_EQ(expected.Shape(), actual.Shape());
-          const int64_t count = expected.Shape().Size();
-          if (index == 2 && options.state_update_capacity > 0) {
-            const float* e = expected.Data<float>();
-            const float* a = actual.Data<float>();
+  for (int hv : {32, 48}) {
+    for (int batch : {1, 2, 4}) {
+      for (int tokens : {1, 2, 8}) {
+        for (bool with_capture : {false, true}) {
+          Geometry geometry{batch * tokens, batch, 16, hv, 128, 128};
+          Options options;
+          options.qk_l2_norm = 1;
+          options.gate_activation = "softplus";
+          options.beta_activation = "sigmoid";
+          options.gates_in_input_type = true;
+          Inputs inputs = MakeInputs(geometry, 151 + hv * 7 + batch * 31 + tokens + (with_capture ? 7 : 0));
+          if (with_capture) {
+            options.state_update_capacity = tokens;
+            inputs.capture_count.resize(static_cast<size_t>(batch));
             for (int b = 0; b < batch; ++b) {
-              const int cnt = std::clamp(inputs.capture_count[static_cast<size_t>(b)], 0,
-                                         std::min(options.state_update_capacity, tokens));
-              auto check_range = [&](int64_t offset, int64_t elements) {
-                for (int64_t i = 0; i < elements; ++i) {
-                  const int64_t idx = static_cast<int64_t>(b) * su_width + offset + i;
-                  ASSERT_NEAR(a[idx], e[idx], kStateTolerance * (1.0f + std::abs(e[idx])))
-                      << "batch=" << batch << " tokens=" << tokens << " capture=" << with_capture
-                      << " slot=" << b << " element " << idx;
-                }
-              };
-              check_range(0, static_cast<int64_t>(cnt) * geometry.hv);
-              check_range(decay_elems, static_cast<int64_t>(cnt) * geometry.hq * geometry.dk);
-              check_range(decay_elems + key_elems, static_cast<int64_t>(cnt) * geometry.hv * geometry.dv);
+              // Mix zero, partial, and full capture counts across batch slots.
+              inputs.capture_count[static_cast<size_t>(b)] = (b == 0) ? 0 : std::min(tokens, b + 1);
             }
-          } else if (expected.IsDataType<float>()) {
-            const float* e = expected.Data<float>();
-            const float* a = actual.Data<float>();
-            for (int64_t i = 0; i < count; ++i) {
-              ASSERT_NEAR(a[i], e[i], kStateTolerance * (1.0f + std::abs(e[i])))
-                  << "batch=" << batch << " tokens=" << tokens << " capture=" << with_capture
-                  << " output=" << index << " element " << i;
-            }
-          } else {
-            const T* e = expected.Data<T>();
-            const T* a = actual.Data<T>();
-            for (int64_t i = 0; i < count; ++i) {
-              ASSERT_NEAR(a[i].ToFloat(), e[i].ToFloat(), kOutputTolerance * (1.0f + std::abs(e[i].ToFloat())))
-                  << "batch=" << batch << " tokens=" << tokens << " capture=" << with_capture
-                  << " output=" << index << " element " << i;
+          }
+          std::vector<OrtValue> reference, packed;
+          RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, true, &reference);
+          RunTypedCase<T>(geometry, options, inputs, 2e-2f, 2e-2f, true, &packed,
+                          false, false, nullptr, 0, true);
+          ASSERT_EQ(reference.size(), packed.size());
+          const int64_t decay_elems = static_cast<int64_t>(options.state_update_capacity) * geometry.hv;
+          const int64_t key_elems = static_cast<int64_t>(options.state_update_capacity) * geometry.hq * geometry.dk;
+          const int64_t su_width =
+              decay_elems + key_elems + static_cast<int64_t>(options.state_update_capacity) * geometry.hv * geometry.dv;
+          for (size_t index = 0; index < reference.size(); ++index) {
+            const auto& expected = reference[index].Get<Tensor>();
+            const auto& actual = packed[index].Get<Tensor>();
+            ASSERT_EQ(expected.Shape(), actual.Shape());
+            const int64_t count = expected.Shape().Size();
+            if (index == 2 && options.state_update_capacity > 0) {
+              const float* e = expected.Data<float>();
+              const float* a = actual.Data<float>();
+              for (int b = 0; b < batch; ++b) {
+                const int cnt = std::clamp(inputs.capture_count[static_cast<size_t>(b)], 0,
+                                           std::min(options.state_update_capacity, tokens));
+                auto check_range = [&](int64_t offset, int64_t elements) {
+                  for (int64_t i = 0; i < elements; ++i) {
+                    const int64_t idx = static_cast<int64_t>(b) * su_width + offset + i;
+                    ASSERT_NEAR(a[idx], e[idx], kStateTolerance * (1.0f + std::abs(e[idx])))
+                        << "hv=" << hv << " batch=" << batch << " tokens=" << tokens << " capture=" << with_capture
+                        << " slot=" << b << " element " << idx;
+                  }
+                };
+                check_range(0, static_cast<int64_t>(cnt) * geometry.hv);
+                check_range(decay_elems, static_cast<int64_t>(cnt) * geometry.hq * geometry.dk);
+                check_range(decay_elems + key_elems, static_cast<int64_t>(cnt) * geometry.hv * geometry.dv);
+              }
+            } else if (expected.IsDataType<float>()) {
+              const float* e = expected.Data<float>();
+              const float* a = actual.Data<float>();
+              for (int64_t i = 0; i < count; ++i) {
+                ASSERT_NEAR(a[i], e[i], kStateTolerance * (1.0f + std::abs(e[i])))
+                    << "hv=" << hv << " batch=" << batch << " tokens=" << tokens << " capture=" << with_capture
+                    << " output=" << index << " element " << i;
+              }
+            } else {
+              const T* e = expected.Data<T>();
+              const T* a = actual.Data<T>();
+              for (int64_t i = 0; i < count; ++i) {
+                ASSERT_NEAR(a[i].ToFloat(), e[i].ToFloat(), kOutputTolerance * (1.0f + std::abs(e[i].ToFloat())))
+                    << "hv=" << hv << " batch=" << batch << " tokens=" << tokens << " capture=" << with_capture
+                    << " output=" << index << " element " << i;
+              }
             }
           }
         }
@@ -3598,9 +3602,10 @@ TEST(GatedDeltaNetTest, StateUpdateCapacityIsBounded) {
   if (NeedSkipGatedDeltaNetTest()) return;
   Geometry g{1, 1, 1, 1, 64, 32};
   Inputs in = MakeInputs(g, 81);
+  // Tree verification (input 13 = tree_parent_ids) caps state_update_capacity at 32.
   OpTester test("GatedDeltaNet", 1, onnxruntime::kMSDomain);
   Options options;
-  options.state_update_capacity = 9;
+  options.state_update_capacity = 33;
   AddCommonAttrs(test, options);
   test.AddInput<MLFloat16>("query", {g.total_tokens, g.hq, g.dk}, ToFloat16(in.q));
   test.AddInput<MLFloat16>("key", {g.total_tokens, g.hq, g.dk}, ToFloat16(in.k));
@@ -3612,15 +3617,19 @@ TEST(GatedDeltaNetTest, StateUpdateCapacityIsBounded) {
   test.AddOptionalInputEdge<float>();
   test.AddOptionalInputEdge<float>();
   test.AddInput<int32_t>("capture_count", {g.batch}, {1});
+  test.AddOptionalInputEdge<int32_t>();  // 10: state_update_active
+  test.AddOptionalInputEdge<float>();    // 11: pending_state_update
+  test.AddOptionalInputEdge<int32_t>();  // 12: pending_count
+  test.AddInput<int32_t>("tree_parent_ids", {g.total_tokens}, std::vector<int32_t>(static_cast<size_t>(g.total_tokens), -1));
   test.AddOutput<MLFloat16>("output", {g.total_tokens, g.hv, g.dv},
                             std::vector<MLFloat16>(static_cast<size_t>(g.total_tokens) * g.hv * g.dv));
   test.AddOutput<float>("final_state", {g.batch, g.hv, g.dv, g.dk},
                         std::vector<float>(in.state0.size()));
-  const int64_t width = 9 * (g.hv + g.hq * g.dk + g.hv * g.dv);
+  const int64_t width = 33 * (g.hv + g.hq * g.dk + g.hv * g.dv);
   test.AddOutput<float>("state_update", {g.batch, width},
                         std::vector<float>(static_cast<size_t>(g.batch) * width));
   test.Run(OpTester::ExpectResult::kExpectFailure,
-           "state_update_capacity must be in [0, 8]");
+           "state_update_capacity must be in [0, 32]");
 }
 
 // The plan decision is pure host code, so the consumer-Blackwell shared-memory budget can
@@ -3773,12 +3782,36 @@ TEST(GatedDeltaNetPlanTest, SplitEngineIsTwoCtasPerSmAndBoundedWorkspace) {
   EXPECT_LE(lng.workspace_bytes, 64u << 20);
   EXPECT_LT(lng.workspace_bytes, 16 * short_ws);
 
-  // Where the scan does not fit, the request degrades to the fused engine rather than failing.
+  // On discrete consumer Blackwell (SM120, 99 KB opt-in smem), BT=32 fits both K1 and narrow K2.
   d.total_tokens = 1024;
   d.sm_major = 12;
+  d.sm_minor = 0;
   const gdn::Plan blackwell = gdn::SelectPlan(d, 101376);
   EXPECT_TRUE(blackwell.supported);
-  EXPECT_EQ(blackwell.engine, gdn::Engine::kChunked);
+  EXPECT_EQ(blackwell.engine, gdn::Engine::kChunkedSplit);
+  EXPECT_EQ(blackwell.chunk_size, 32);
+  EXPECT_EQ(blackwell.v_block, 32);
+  EXPECT_LE(blackwell.smem_bytes, 101376u);
+  EXPECT_LE(blackwell.smem_bytes_prepare, 101376u);
+
+  // Under kAuto, discrete SM120 auto-selects kChunkedSplit (BT=32, v_block=32), while integrated
+  // SM121 stays on the fused SMEM kChunked engine (BT=32, v_block=64) to avoid LPDDR5X workspace spill.
+  gdn::Descriptor d_auto = d;
+  d_auto.preferred_engine = gdn::Engine::kAuto;
+  const gdn::Plan sm120_auto = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm120_auto.engine, gdn::Engine::kChunkedSplit);
+  EXPECT_EQ(sm120_auto.chunk_size, 32);
+  EXPECT_EQ(sm120_auto.v_block, 32);
+  d_auto.sm_minor = 1;
+  const gdn::Plan sm121_auto = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm121_auto.engine, gdn::Engine::kChunked);
+  EXPECT_EQ(sm121_auto.chunk_size, 32);
+  EXPECT_EQ(sm121_auto.v_block, 64);
+
+  // Where neither split chunk fits, the request degrades rather than failing.
+  const gdn::Plan tiny = gdn::SelectPlan(d, 48 * 1024);
+  EXPECT_TRUE(tiny.supported);
+  EXPECT_EQ(tiny.engine, gdn::Engine::kRecurrent);
 }
 
 TEST(GatedDeltaNetPlanTest, CompactCaptureUsesDeviceCountRecurrentTail) {

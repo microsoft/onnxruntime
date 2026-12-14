@@ -34,6 +34,8 @@ using namespace onnxruntime::cuda;
       kCudaExecutionProvider,                                                  \
       (*KernelDefBuilder::Create())                                            \
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())               \
+          .TypeConstraint("TRotary", BuildKernelDefConstraints<T, float>())    \
+          .TypeConstraint("TNorm", BuildKernelDefConstraints<T, float>())      \
           .TypeConstraint("TQuery", BuildKernelDefConstraints<T, MLFloat16>()) \
           .TypeConstraint("TValue", BuildKernelDefConstraints<T, MLFloat16>()) \
           .TypeConstraint("TCache", BuildKernelDefConstraints<__VA_ARGS__>())  \
@@ -530,6 +532,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       context->InputCount() > 17 ? context->Input<Tensor>(17) : nullptr;
   const Tensor* key_scale = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
   const Tensor* value_scale = context->InputCount() > 19 ? context->Input<Tensor>(19) : nullptr;
+  const Tensor* output_gate = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
   const bool quantized_cache = past_key != nullptr && past_key->IsDataType<int8_t>();
   // Without past inputs, the schema infers the present cache type from query.
   const bool fp16_cache = !std::is_same_v<T, MLFloat16> &&
@@ -540,6 +543,22 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
                         key != nullptr && key->IsDataType<MLFloat16>();
   const bool value_fp16 = !std::is_same_v<T, MLFloat16> &&
                           value != nullptr && value->IsDataType<MLFloat16>();
+  const bool rotary_fp32 = !std::is_same_v<T, float> &&
+                           cos_cache != nullptr && cos_cache->IsDataType<float>();
+  const bool norm_fp32 = !std::is_same_v<T, float> &&
+                         q_norm_weight != nullptr && q_norm_weight->IsDataType<float>();
+  ORT_RETURN_IF_NOT(cos_cache == nullptr || sin_cache == nullptr ||
+                        cos_cache->GetElementType() == sin_cache->GetElementType(),
+                    "DynamicSparseAttention: cos_cache and sin_cache must have the same element type.");
+  ORT_RETURN_IF_NOT(cos_cache == nullptr || cos_cache->IsDataType<T>() || cos_cache->IsDataType<float>(),
+                    "DynamicSparseAttention: rotary caches must have type T or float32.");
+  ORT_RETURN_IF_NOT(q_norm_weight == nullptr || k_norm_weight == nullptr ||
+                        q_norm_weight->GetElementType() == k_norm_weight->GetElementType(),
+                    "DynamicSparseAttention: q_norm_weight and k_norm_weight must have the same element type.");
+  ORT_RETURN_IF_NOT(q_norm_weight == nullptr || q_norm_weight->IsDataType<T>() || q_norm_weight->IsDataType<float>(),
+                    "DynamicSparseAttention: Q/K RMSNorm weights must have type T or float32.");
+  ORT_RETURN_IF_NOT(output_gate == nullptr || output_gate->IsDataType<T>(),
+                    "DynamicSparseAttention: output_gate must have type T.");
   ORT_RETURN_IF_NOT((key_scale != nullptr) == (value_scale != nullptr),
                     "DynamicSparseAttention: key_scale and value_scale must be provided together.");
   ORT_RETURN_IF_NOT(quantized_cache == (key_scale != nullptr),
@@ -580,6 +599,10 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
 
   TensorShape output_shape({parameters.batch_size, parameters.sequence_length,
                             parameters.query_hidden_size});
+  if (output_gate != nullptr) {
+    ORT_RETURN_IF_NOT(output_gate->Shape() == output_shape,
+                      "DynamicSparseAttention: output_gate must have shape [B, S, num_heads * head_size].");
+  }
   Tensor* output = context->Output(0, output_shape);
   ORT_RETURN_IF_NOT(output != nullptr, "DynamicSparseAttention: output is required.");
 
@@ -628,6 +651,8 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   data.query_fp16 = query_fp16;
   data.key_fp16 = key_fp16;
   data.value_fp16 = value_fp16;
+  data.rotary_fp32 = rotary_fp32;
+  data.norm_fp32 = norm_fp32;
   data.key_scale = key_scale == nullptr ? nullptr : key_scale->Data<float>();
   data.value_scale = value_scale == nullptr ? nullptr : value_scale->Data<float>();
   data.auxiliary_key =
@@ -638,14 +663,15 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   data.selected_indices = selected_indices->Data<int32_t>();
   data.selected_counts = selected_counts->Data<int32_t>();
   data.seqlens_k = seqlens_k->Data<int32_t>();
-  data.cos_cache = cos_cache == nullptr ? nullptr : reinterpret_cast<const CudaT*>(cos_cache->Data<T>());
-  data.sin_cache = sin_cache == nullptr ? nullptr : reinterpret_cast<const CudaT*>(sin_cache->Data<T>());
+  data.cos_cache = cos_cache == nullptr ? nullptr : reinterpret_cast<const CudaT*>(cos_cache->DataRaw());
+  data.sin_cache = sin_cache == nullptr ? nullptr : reinterpret_cast<const CudaT*>(sin_cache->DataRaw());
   data.position_ids = position_ids == nullptr ? nullptr : position_ids->Data<int64_t>();
   data.q_norm_weight =
-      q_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(q_norm_weight->Data<T>());
+      q_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(q_norm_weight->DataRaw());
   data.k_norm_weight =
-      k_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(k_norm_weight->Data<T>());
+      k_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(k_norm_weight->DataRaw());
   data.head_sink = head_sink == nullptr ? nullptr : reinterpret_cast<const CudaT*>(head_sink->Data<T>());
+  data.output_gate = output_gate == nullptr ? nullptr : reinterpret_cast<const CudaT*>(output_gate->Data<T>());
   data.prepared_query = reinterpret_cast<CudaT*>(prepared_query.get());
   data.present_key = reinterpret_cast<CudaT*>(key_cache);
   data.present_value = reinterpret_cast<CudaT*>(value_cache);

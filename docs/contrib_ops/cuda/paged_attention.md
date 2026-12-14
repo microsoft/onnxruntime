@@ -383,6 +383,9 @@ attention_metadata : (2,) or (3,) int32, OrtMemTypeCPUInput
 - Even for an invalid bound, every device read must remain memory-safe: device lengths and static
   tensor capacities guard all accesses. This safety property does not imply a correct result when
   the producer violates the upper-bound contract.
+- CUDA accepts `max_kv_len_lower_bound == -2` as an append-only sentinel for causal and non-causal
+  nodes alike: the step only normalizes/rotates K and appends K/V to the paged cache, skips
+  attention, and zero-fills `output`. Use it only when no consumer reads `output` for that step.
 - It must be a **graph input fed from the host**, never the output of an in-graph node. An in-graph
   producer would be placed on the CPU EP and trip the `AreAllNodesInMainGraphAssignedToOneEp` check
   that gates graph capture.
@@ -817,6 +820,23 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   metadata-bounded speculative steps. Non-causal H128 multi-token steps use a portable or gathered
 >   backend. Single-token decode reads and
 >   dequantizes the cache in place through XQA when eligible or `PagedDecodeSplitKV` otherwise.
+> - **Tree speculative verification (`tree_parent_ids`) provider limits:** `tree_parent_ids` is
+>   supported on CUDA only (both `PagedXqaSpecDec` for eligible geometries when XQA is enabled and
+>   `PagedDecodeSplitKV` portable paged decode otherwise) up to 32 tokens per tree sequence; it is
+>   rejected on the relative-bias path (`rel_query != nullptr`), with sliding-window XQA
+>   (`local_window_size > 0` falls back to portable paged decode), and whenever `max_query_len > 32`.
+>   For each non-empty sequence, local index 0 equal to `-2` selects standard linear masking (all
+>   entries in that sequence must be `-2`); otherwise every local index `t` must satisfy
+>   `-1 <= tree_parent_ids[t] < t` (strict topological order). An eager run validates this on the host
+>   and returns an error before writing the KV cache. CUDA graph replay skips that check because each
+>   speculative step replays the captured graph with a new draft tree, so the kernels validate each
+>   sequence on device instead: a malformed sequence gets NaN in its output rows and its K/V is not
+>   written to the cache.
+>   Outside CUDA graph capture, an input whose every sequence is `-2` is treated as if
+>   `tree_parent_ids` were omitted, so a long linear prefill through a tree-capable graph keeps the
+>   regular backends (including FlashAttention) and is not subject to the 32-token tree limit.
+>   Non-tree speculative width limits remain separate: 2–8 for XQA speculative decode and 2–16 for
+>   portable speculative decode.
 > - Because a quantized cache never reaches Flash's *paged* kernel, the `block_size` tiling
 >   constraint of §18.1 does not apply to it; Flash eligibility skips that check when the cache is
 >   quantized. Any power-of-two `block_size >= 16` works with a quantized cache on either backend.

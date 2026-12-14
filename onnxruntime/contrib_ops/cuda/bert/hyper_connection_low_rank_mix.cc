@@ -72,10 +72,12 @@ Status HyperConnectionLowRankMix<T>::PrePack(const Tensor& tensor, int input_idx
     }
     const int64_t rows = tensor.Shape()[0];
     const int64_t cols = tensor.Shape()[1];
-    const bool valid_down = (input_idx == 2 && rows >= 1024 && (rows % 1280) == 0 &&
-                             ((rows / 4) % 16) == 0 && cols == 320);
-    const bool valid_up = (input_idx == 3 && rows == 320 && cols >= 1024 &&
-                           (cols % 1280) == 0 && ((cols / 4) % 16) == 0);
+    const bool valid_down =
+        (input_idx == 2 && rows >= 1024 && ((rows / 4) % 16) == 0 &&
+         (((rows % 1280) == 0 && cols == 320) || ((rows % 1024) == 0 && cols == 256)));
+    const bool valid_up =
+        (input_idx == 3 && cols >= 1024 && ((cols / 4) % 16) == 0 &&
+         ((rows == 320 && (cols % 1280) == 0) || (rows == 256 && (cols % 1024) == 0)));
     if (!valid_down && !valid_up) {
       return Status::OK();
     }
@@ -223,6 +225,7 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   config.silu_alpha = silu_alpha_;
   config.gate_div = gate_div_;
   config.gate_mul = gate_mul_;
+  config.require_tc8 = ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_HC_REQUIRE_TC8", 0) != 0;
 
   IAllocatorUniquePtr<T> streams_scratch;
   HyperConnectionLowRankMixTensors<CudaT> tensors;

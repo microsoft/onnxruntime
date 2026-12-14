@@ -64,7 +64,9 @@ void RunSparseAttentionInputTest(const std::vector<int32_t>& total_key_lengths_d
                                  int64_t sequence_length,
                                  int32_t total_sequence_length,
                                  bool do_rotary = false,
-                                 int64_t block_size = 16) {
+                                 int64_t block_size = 16,
+                                 int64_t num_heads = 2) {
+  constexpr int64_t kv_num_heads = 2;
   std::unordered_map<std::string, int> domain_to_version = {{onnxruntime::kOnnxDomain, 13},
                                                             {onnxruntime::kMSDomain, 1}};
   std::vector<ONNX_NAMESPACE::FunctionProto> model_specific_functions;
@@ -108,8 +110,8 @@ void RunSparseAttentionInputTest(const std::vector<int32_t>& total_key_lengths_d
   std::vector<onnxruntime::NodeArg*> output_defs = {&output_arg, &present_key_arg, &present_value_arg};
 
   NodeAttributes attrs{
-      {"num_heads", utils::MakeAttribute("num_heads", int64_t{2})},
-      {"kv_num_heads", utils::MakeAttribute("kv_num_heads", int64_t{2})},
+      {"num_heads", utils::MakeAttribute("num_heads", num_heads)},
+      {"kv_num_heads", utils::MakeAttribute("kv_num_heads", kv_num_heads)},
       {"sparse_block_size", utils::MakeAttribute("sparse_block_size", block_size)},
       {"scale", utils::MakeAttribute("scale", 1.0f)},
       {"do_rotary", utils::MakeAttribute("do_rotary", int64_t{do_rotary ? 1 : 0})},
@@ -131,14 +133,15 @@ void RunSparseAttentionInputTest(const std::vector<int32_t>& total_key_lengths_d
   ASSERT_STATUS_OK(session.Load(model_stream));
   ASSERT_STATUS_OK(session.Initialize());
 
-  const int64_t hidden_size = do_rotary ? 32 : 16;
-  const int64_t kv_num_heads = 2;
-  const int64_t head_size = hidden_size / kv_num_heads;
+  const int64_t head_size = do_rotary ? 16 : 8;
+  const int64_t q_hidden_size = num_heads * head_size;
+  const int64_t kv_hidden_size = kv_num_heads * head_size;
   const int64_t max_cache_sequence_length = total_sequence_length;
+  const bool is_prompt = sequence_length == total_sequence_length;
 
-  const std::vector<int64_t> qkv_dims = {batch_size, sequence_length, hidden_size};
+  const std::vector<int64_t> query_dims = {batch_size, sequence_length, q_hidden_size};
+  const std::vector<int64_t> kv_dims = {batch_size, sequence_length, kv_hidden_size};
   const std::vector<int64_t> cache_dims = {batch_size, kv_num_heads, max_cache_sequence_length, head_size};
-  const std::vector<int64_t> output_dims = {batch_size, sequence_length, hidden_size};
   const std::vector<int64_t> block_row_dims = {1, 6};
   const std::vector<int64_t> block_col_dims = {1, 15};
   const std::vector<int64_t> scalar_dims = {1};
@@ -147,45 +150,42 @@ void RunSparseAttentionInputTest(const std::vector<int32_t>& total_key_lengths_d
 
   auto cpu_alloc = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
 
-  std::vector<float> query_data(static_cast<size_t>(batch_size * sequence_length * hidden_size), 0.0f);
-  std::vector<float> key_data(static_cast<size_t>(batch_size * sequence_length * hidden_size), 0.0f);
-  std::vector<float> value_data(static_cast<size_t>(batch_size * sequence_length * hidden_size), 0.0f);
+  std::vector<float> query_data(static_cast<size_t>(batch_size * sequence_length * q_hidden_size), 0.0f);
+  std::vector<float> key_data(static_cast<size_t>(batch_size * sequence_length * kv_hidden_size), 0.0f);
+  std::vector<float> value_data(key_data.size(), 0.0f);
   std::vector<float> past_key_data(static_cast<size_t>(batch_size * kv_num_heads * max_cache_sequence_length * head_size), 0.0f);
   std::vector<float> past_value_data(static_cast<size_t>(batch_size * kv_num_heads * max_cache_sequence_length * head_size), 0.0f);
-  std::vector<float> output_data(static_cast<size_t>(batch_size * sequence_length * hidden_size), 0.0f);
+  std::vector<float> output_data(query_data.size(), 0.0f);
   std::vector<float> cos_cache_data(static_cast<size_t>(total_sequence_length * head_size / 2), 1.0f);
   std::vector<float> sin_cache_data(cos_cache_data.size(), 0.0f);
 
   if (do_rotary) {
     std::fill(query_data.begin(), query_data.end(), 1.0f);
-    std::fill(key_data.begin(), key_data.end(), 1.0f);
     for (int32_t s = 0; s < total_sequence_length; ++s) {
       std::fill_n(cos_cache_data.begin() + s * (head_size / 2), head_size / 2, static_cast<float>(s + 1));
     }
   }
 
   for (int64_t b = 0; b < batch_size; ++b) {
+    const int64_t past_length = is_prompt ? 0 : total_key_lengths_data[b] - sequence_length;
     for (int64_t h = 0; h < kv_num_heads; ++h) {
       const float value = static_cast<float>(1 + b * kv_num_heads + h);
       for (int64_t s = 0; s < sequence_length; ++s) {
-        for (int64_t d = 0; d < head_size; ++d) {
-          value_data[(b * sequence_length + s) * hidden_size + h * head_size + d] = value;
-        }
+        const auto offset = (b * sequence_length + s) * kv_hidden_size + h * head_size;
+        std::fill_n(key_data.begin() + offset, head_size, do_rotary ? 1.0f : -value);
+        std::fill_n(value_data.begin() + offset, head_size, value);
       }
-      for (int64_t s = 0; s < max_cache_sequence_length; ++s) {
-        for (int64_t d = 0; d < head_size; ++d) {
-          past_value_data[((b * kv_num_heads + h) * max_cache_sequence_length + s) * head_size + d] = value;
-        }
-      }
+      const auto cache_head_offset = (b * kv_num_heads + h) * max_cache_sequence_length * head_size;
+      std::fill_n(past_value_data.begin() + cache_head_offset, past_length * head_size, value);
     }
   }
 
   OrtValue query_value;
-  CreateMLValue<float>(cpu_alloc, qkv_dims, query_data, &query_value);
+  CreateMLValue<float>(cpu_alloc, query_dims, query_data, &query_value);
   OrtValue key_value;
-  CreateMLValue<float>(cpu_alloc, qkv_dims, key_data, &key_value);
+  CreateMLValue<float>(cpu_alloc, kv_dims, key_data, &key_value);
   OrtValue value_value;
-  CreateMLValue<float>(cpu_alloc, qkv_dims, value_data, &value_value);
+  CreateMLValue<float>(cpu_alloc, kv_dims, value_data, &value_value);
   OrtValue past_key_value;
   CreateMLValue<float>(cache_dims, past_key_data.data(), cpu_alloc->Info(), &past_key_value);
   OrtValue past_value_value;
@@ -203,7 +203,7 @@ void RunSparseAttentionInputTest(const std::vector<int32_t>& total_key_lengths_d
   OrtValue sin_cache_value;
   CreateMLValue<float>(cpu_alloc, rotary_cache_dims, sin_cache_data, &sin_cache_value);
   OrtValue output_value;
-  CreateMLValue<float>(output_dims, output_data.data(), cpu_alloc->Info(), &output_value);
+  CreateMLValue<float>(query_dims, output_data.data(), cpu_alloc->Info(), &output_value);
 
   std::unique_ptr<IOBinding> io_binding;
   ASSERT_STATUS_OK(session.NewIOBinding(&io_binding));
@@ -231,29 +231,33 @@ void RunSparseAttentionInputTest(const std::vector<int32_t>& total_key_lengths_d
   EXPECT_EQ(outputs[2].Get<Tensor>().Data<float>(), past_value_data.data());
 
   const float* result = outputs[0].Get<Tensor>().Data<float>();
+  const int64_t heads_per_group = num_heads / kv_num_heads;
   for (int64_t b = 0; b < batch_size; ++b) {
     for (int64_t s = 0; s < sequence_length; ++s) {
       // Outputs for padded query positions are not specified.
-      if (sequence_length == total_sequence_length && s >= total_key_lengths_data[b]) continue;
-      for (int64_t h = 0; h < kv_num_heads; ++h) {
+      if (is_prompt && s >= total_key_lengths_data[b]) continue;
+      for (int64_t h = 0; h < num_heads; ++h) {
         for (int64_t d = 0; d < head_size; ++d) {
-          EXPECT_NEAR(result[(b * sequence_length + s) * hidden_size + h * head_size + d],
-                      static_cast<float>(1 + b * kv_num_heads + h), 1e-5f);
+          EXPECT_NEAR(result[(b * sequence_length + s) * q_hidden_size + h * head_size + d],
+                      static_cast<float>(1 + b * kv_num_heads + h / heads_per_group), 1e-5f);
         }
       }
     }
-  }
-  if (do_rotary) {
-    const bool is_prompt = sequence_length == total_sequence_length;
-    for (int64_t b = 0; b < batch_size; ++b) {
-      const int64_t start = is_prompt ? 0 : total_key_lengths_data[b] - sequence_length;
-      for (int64_t h = 0; h < kv_num_heads; ++h) {
-        for (int64_t s = 0; s < sequence_length; ++s) {
-          for (int64_t d = 0; d < head_size; ++d) {
-            const int64_t token_offset = (b * kv_num_heads + h) * max_cache_sequence_length + start + s;
-            EXPECT_FLOAT_EQ(past_key_data[static_cast<size_t>(token_offset * head_size + d)],
-                            static_cast<float>(start + s + 1));
-          }
+
+    const int64_t past_length = is_prompt ? 0 : total_key_lengths_data[b] - sequence_length;
+    for (int64_t h = 0; h < kv_num_heads; ++h) {
+      const float value = static_cast<float>(1 + b * kv_num_heads + h);
+      for (int64_t s = 0; s < max_cache_sequence_length; ++s) {
+        const bool valid_token = s < total_key_lengths_data[b];
+        if (is_prompt && !valid_token) continue;
+        const bool appended = s >= past_length && valid_token;
+        const float expected_key = appended ? (do_rotary ? static_cast<float>(s + 1) : -value) : 0.0f;
+        const float expected_value = valid_token ? value : 0.0f;
+        for (int64_t d = 0; d < head_size; ++d) {
+          const auto offset = static_cast<size_t>(
+              ((b * kv_num_heads + h) * max_cache_sequence_length + s) * head_size + d);
+          EXPECT_FLOAT_EQ(past_key_data[offset], expected_key);
+          EXPECT_FLOAT_EQ(past_value_data[offset], expected_value);
         }
       }
     }
@@ -479,6 +483,10 @@ TEST(SparseAttentionTest, ComputesAttentionForDifferentKeyLengths) {
   for (int64_t block_size : {16, 32, 64, 128}) {
     RunSparseAttentionInputTest({4, 2}, 2, 1, 4, false, block_size);
   }
+}
+
+TEST(SparseAttentionTest, ComputesGroupedHeadAttentionAndUpdatesKVCache) {
+  RunSparseAttentionInputTest({16, 15}, 2, 1, 16, false, 16, /*num_heads=*/4);
 }
 
 TEST(SparseAttentionTest, ComputesRotaryForSingleTokenPromptBatch) {
