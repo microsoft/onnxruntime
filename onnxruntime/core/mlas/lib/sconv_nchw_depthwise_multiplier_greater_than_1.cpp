@@ -29,8 +29,6 @@ Abstract:
 
 #include "mlasi.h"
 
-#if defined(MLAS_TARGET_AMD64)
-
 #include <cassert>
 
 void
@@ -111,5 +109,3 @@ Return Value:
         Parameters->OutputShape[1],
         Parameters->Beta);
 }
-
-#endif  // defined(MLAS_TARGET_AMD64)
