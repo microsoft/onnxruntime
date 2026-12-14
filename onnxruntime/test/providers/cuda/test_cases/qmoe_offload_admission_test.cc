@@ -1467,6 +1467,45 @@ TEST(QMoEOffloadAdmissionTest, HomogeneousFourByteStrpBalancesLayersWhileHeterog
     EXPECT_EQ(nodes[0].Plan().resident_slots, kExperts);
     EXPECT_EQ(nodes[kLayers - 1].Plan().resident_slots, 4);
   }
+
+  // With one slot less than full residency, all but one layer can drop their adaptive spares and become full.
+  {
+    constexpr uint64_t kBudget = kLayers * kFixedTableBytes + (kLayers * kExperts - 1) * kDeviceSlotBytes;
+    MoeOffloadSessionPolicy policy = StaticPolicy(kBudget);
+    policy.placement = moe_offload::PlacementPolicy::kAdaptive;
+    policy.popularity_file = strp_path;
+    policy.popularity_file_explicit = true;
+
+    std::vector<MockOffloadNode> nodes;
+    nodes.reserve(kLayers);
+    QMoESessionController controller(/*device_id=*/0);
+    for (int32_t l = 0; l < kLayers; ++l) {
+      nodes.emplace_back(l, kExperts);
+      nodes.back().Descriptor().op_type = "QMoE";
+      int32_t idx = l;
+      controller.RegisterMoeOffloadNode(&nodes.back(), policy, idx);
+    }
+
+    QMoESessionController::SessionPlanReport report;
+    const auto status = controller.PlanAndAdmitSession(report);
+    ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
+    int32_t full_layers = 0;
+    uint64_t admitted_bytes = 0;
+    for (const auto& node : nodes) {
+      const auto& plan = node.Plan();
+      const bool full = plan.resident_slots == kExperts;
+      full_layers += full ? 1 : 0;
+      admitted_bytes += plan.admitted_gpu_expert_bytes;
+      EXPECT_EQ(plan.resident_slots, full ? kExperts : kExperts - 3);
+      EXPECT_EQ(plan.spare_slots, full ? 0 : 2);
+      ASSERT_EQ(plan.initial_resident_experts.size(), static_cast<size_t>(plan.resident_slots));
+      for (int32_t rank = 0; rank < plan.resident_slots; ++rank) {
+        EXPECT_EQ(plan.initial_resident_experts[static_cast<size_t>(rank)], kExperts - 1 - rank);
+      }
+    }
+    EXPECT_EQ(full_layers, kLayers - 1);
+    EXPECT_EQ(admitted_bytes, kBudget);
+  }
 }
 
 }  // namespace test

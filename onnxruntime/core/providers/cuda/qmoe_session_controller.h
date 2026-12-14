@@ -2312,21 +2312,22 @@ class QMoESessionController {
       }
     }
 
-    // Moves node `idx` to one more resident slot. Spare slots exist only while a QMoE node is adaptively and partially
-    // resident (MoEPacked promotes in-place into unpinned resident slots and allocates no spare slots).
+    // Spare slots exist only while a QMoE node is adaptively and partially resident
+    // (MoEPacked promotes in-place into unpinned resident slots and allocates no spare slots).
     auto spare_slots_for = [&](size_t idx, int32_t resident) -> int32_t {
       const auto& desc = nodes[idx]->GetSourceDescriptor();
       if (desc.op_type == "MoEPacked") return 0;
       return (is_adaptive && resident > 0 && resident < desc.num_experts) ? 2 : 0;
     };
-    auto try_add_slot = [&](size_t idx) -> bool {
+    auto try_set_resident_slots = [&](size_t idx, int32_t target) -> bool {
       if (primary_of[idx] >= 0) return false;
       const auto& desc = nodes[idx]->GetSourceDescriptor();
       const uint64_t slot_cost = nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
       const int32_t cur = resident_counts[idx];
-      if (cur >= max_resident_slots_for_node[idx] || cur >= desc.num_experts) return false;
-      const uint64_t old_slots = static_cast<uint64_t>(cur + spare_slots_for(idx, cur));
-      const uint64_t new_slots = static_cast<uint64_t>(cur + 1 + spare_slots_for(idx, cur + 1));
+      if (target <= cur || target > max_resident_slots_for_node[idx] || target > desc.num_experts) return false;
+      const int32_t spares = spare_slots_for(idx, target);
+      const uint64_t old_slots = static_cast<uint64_t>(cur) + spare_slots_for(idx, cur);
+      const uint64_t new_slots = static_cast<uint64_t>(target) + spares;
       if (new_slots * slot_cost > node_slot_budget_bytes[idx]) return false;
       if (new_slots >= old_slots) {
         const uint64_t delta = (new_slots - old_slots) * slot_cost;
@@ -2335,9 +2336,13 @@ class QMoESessionController {
       } else {
         remaining_gpu += (old_slots - new_slots) * slot_cost;
       }
-      ++resident_counts[idx];
-      spare_counts[idx] = spare_slots_for(idx, resident_counts[idx]);
+      resident_counts[idx] = target;
+      spare_counts[idx] = spares;
       return true;
+    };
+    auto try_add_slot = [&](size_t idx) {
+      return resident_counts[idx] < max_resident_slots_for_node[idx] &&
+             try_set_resident_slots(idx, resident_counts[idx] + 1);
     };
 
     std::vector<uint32_t> visit_counts(num_layers, 1);
@@ -2427,7 +2432,7 @@ class QMoESessionController {
         }
       }
 
-      // Remainder water-filling pass over completed per-layer rankings when a partial profile ends early (F18).
+      // Round-robin over completed per-layer rankings for balanced STRP, or to fill gaps in a partial global profile.
       std::vector<size_t> next_rank_cursor(num_layers, 0);
       bool rem_progress = true;
       while (rem_progress) {
@@ -2444,6 +2449,15 @@ class QMoESessionController {
             admitted[i][static_cast<size_t>(cand_e)] = 1;
             ++next_rank_cursor[i];
             rem_progress = true;
+          }
+        }
+        if (!rem_progress && use_balanced_per_layer_strp) {
+          // A full layer needs no adaptive spares, so it may fit even when the next partial step does not.
+          for (size_t i = 0; i < num_layers; ++i) {
+            if (spare_counts[i] > 0 && try_set_resident_slots(i, nodes[i]->GetSourceDescriptor().num_experts)) {
+              next_rank_cursor[i] = per_layer_ranked[i].size();
+              rem_progress = true;
+            }
           }
         }
       }
@@ -2472,24 +2486,8 @@ class QMoESessionController {
           }
           // When adaptive spares (+2 slots) block the penultimate cur -> cur+1 step even though full num_experts
           // requires 0 spares (same or fewer physical slots than cur + 2), upgrade directly to full residency.
-          const auto& desc = nodes[idx]->GetSourceDescriptor();
-          const int32_t cur = resident_counts[idx];
-          const int32_t full = desc.num_experts;
-          if (cur > 0 && cur < full && full <= max_resident_slots_for_node[idx]) {
-            const uint64_t slot_cost = nodes[idx]->GetBackendCapabilities().gpu_slot_bytes;
-            const uint64_t old_slots = static_cast<uint64_t>(cur + spare_slots_for(idx, cur));
-            const uint64_t full_slots = static_cast<uint64_t>(full);
-            if (full_slots * slot_cost <= node_slot_budget_bytes[idx]) {
-              if (full_slots <= old_slots) {
-                remaining_gpu += (old_slots - full_slots) * slot_cost;
-                resident_counts[idx] = full;
-                spare_counts[idx] = 0;
-              } else if ((full_slots - old_slots) * slot_cost <= remaining_gpu) {
-                remaining_gpu -= (full_slots - old_slots) * slot_cost;
-                resident_counts[idx] = full;
-                spare_counts[idx] = 0;
-              }
-            }
+          if (spare_counts[idx] > 0) {
+            try_set_resident_slots(idx, nodes[idx]->GetSourceDescriptor().num_experts);
           }
         }
       } else {
