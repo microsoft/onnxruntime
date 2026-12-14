@@ -376,7 +376,7 @@ let b = x;
         compiler = find_cpp_compiler()
         if compiler is None:
             self.skipTest("C++ compiler unavailable")
-        text = """#use loop .offsetToIndices .indicesToOffset .getByOffset .setByOffset
+        text = """#use loop getElementAt .offsetToIndices .indicesToOffset .getByOffset .setByOffset
 #param N STEP
 loop(i, +(0), N - (1 - 1), STEP) {
 loop(j, i, N) {
@@ -408,6 +408,14 @@ output.offsetToIndices(1-x);
 loop(k, -2147483648, -2147483647) {
 min_value = k;
 }
+loop(k, 2147483646, 2147483647, 2147483647) {
+near_max_value = k;
+}
+loop(rank, 2, 5) {
+  {
+    let value = getElementAt(values, 0, rank);
+  }
+}
 flat_begin;
 loop(flat, 0, 2) {
   accumulator += flat;
@@ -430,6 +438,8 @@ scoped_end;
             header = (_THIS_DIR.parents[3] / "onnxruntime/core/providers/webgpu/shader_variable.h").read_text(
                 encoding="utf-8"
             )
+            element_at_start = header.rindex("template <", 0, header.index("std::string GetElementAt("))
+            get_element_at = header[element_at_start : header.index("\n}\n", element_at_start) + 3]
             converter = header[header.index("namespace detail {") : header.index("}  // namespace detail")]
             converter += "}  // namespace detail\n"
             indices_methods = header[
@@ -509,6 +519,7 @@ class ShaderIndicesHelper {
   mutable int usage_ = 0;
 };
 """
+                    + get_element_at
                     + indices_methods
                     + variable_helper
                     + """
@@ -578,6 +589,8 @@ int main() {
                 self.assertIn("store(-2,-2);", result.stdout)
                 self.assertIn("offset(1-(-2));", result.stdout)
                 self.assertIn("min_value = (-2147483648);", result.stdout)
+                self.assertIn("near_max_value = (2147483646);", result.stdout)
+                self.assertEqual(result.stdout.count("let value = values[0];"), 3)
                 flat = result.stdout.split("flat_begin;", 1)[1].split("flat_end;", 1)[0]
                 self.assertEqual(re.sub(r"\s+", "", flat), "accumulator+=(0);accumulator+=(1);")
                 scoped = result.stdout.split("scoped_begin;", 1)[1].split("scoped_end;", 1)[0]

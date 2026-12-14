@@ -603,10 +603,12 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                 f"ORT_RETURN_IF_NOT({prefix}_{suffix} >= (-2147483647LL - 1) && "
                 f'{prefix}_{suffix} <= 2147483647LL, "Template loop bound exceeds int32 range");\n',
             )
+        # The body only sees values within the checked bounds, even when the final increment exceeds int32.
         output(
             "raw",
-            f"for (int64_t {prefix}_index = {prefix}_begin; "
-            f"{prefix}_index < {prefix}_end; {prefix}_index += {prefix}_step) {{\n",
+            f"for (int64_t {prefix}_counter = {prefix}_begin; "
+            f"{prefix}_counter < {prefix}_end; {prefix}_counter += {prefix}_step) {{\n"
+            f"[[maybe_unused]] const int {prefix}_index = static_cast<int>({prefix}_counter);\n",
         )
         pattern = CodePattern(
             type="loop-index", pattern=re.compile(rf"\b{re.escape(name)}\b"), replace=f"{prefix}_index"
