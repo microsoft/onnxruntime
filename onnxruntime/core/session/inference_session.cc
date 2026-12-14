@@ -3844,7 +3844,7 @@ Status InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
     return Status::OK();
   }
 
-  std::unordered_map<std::string_view, size_t> feed_indices;
+  InlinedHashMap<std::string_view, size_t> feed_indices;
   feed_indices.reserve(feed_names.size());
   for (size_t i = 0; i < feed_names.size(); ++i) {
     // The execution frame uses the last feed when C API runs supply duplicate names.
@@ -3853,10 +3853,14 @@ Status InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
 
   std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
   for (const auto* adapter : run_options.active_adapters) {
-    auto& cache = lora_input_cache_[adapter];
-    if (cache.token.lock() != adapter->CacheToken()) {
-      cache.device_values.clear();
-      cache.token = adapter->CacheToken();
+    const auto& token = adapter->CacheToken();
+    CachedAdapterInputs* cache = nullptr;
+    if (auto entry = lora_input_cache_.find(adapter); entry != lora_input_cache_.end()) {
+      if (entry->second.token.lock() == token) {
+        cache = &entry->second;
+      } else {
+        lora_input_cache_.erase(entry);
+      }
     }
 
     std::unordered_map<std::string, OrtValue> new_device_values;
@@ -3881,26 +3885,27 @@ Status InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
         continue;
       }
 
-      const auto cached = cache.device_values.find(name);
-      const OrtValue* device_value;
-      if (cached != cache.device_values.end()) {
-        device_value = &cached->second;
-      } else {
+      const OrtValue* device_value = nullptr;
+      if (cache) {
+        if (const auto cached = cache->device_values.find(name); cached != cache->device_values.end()) {
+          device_value = &cached->second;
+        }
+      }
+
+      if (!device_value) {
         InlinedVector<SessionState::NodeInfo> node_info;
         ORT_RETURN_IF_ERROR(session_state_->GetInputNodeInfo(name, node_info));
-        if (node_info.empty() || !std::all_of(node_info.begin(), node_info.end(), [this](const auto& info) {
-              return info.p_node != nullptr &&
+        const auto* target_device = node_info.empty() ? nullptr : node_info.front().device;
+        if (!target_device || target_device->UsesCpuMemory() ||
+            utils::CanSourceSatisfyTarget(source.Location().device, *target_device) ||
+            !std::all_of(node_info.begin(), node_info.end(), [this, target_device](const auto& info) {
+              return info.p_node != nullptr && info.device != nullptr && *info.device == *target_device &&
                      lora_input_cache_ep_types_.contains(info.p_node->GetExecutionProviderType());
             })) {
           continue;
         }
 
-        const auto& target_device = *node_info.front().device;
-        if (target_device.UsesCpuMemory() || utils::CanSourceSatisfyTarget(source.Location().device, target_device)) {
-          continue;
-        }
-
-        auto allocator = session_state_->GetAllocator(target_device);
+        auto allocator = session_state_->GetAllocator(*target_device);
         ORT_RETURN_IF_NOT(allocator, "No device allocator for LoRA input: ", name);
         auto& new_value = new_device_values[name];
         Tensor::InitOrtValue(source.DataType(), source.Shape(), std::move(allocator), new_value);
@@ -3916,7 +3921,11 @@ Status InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
 
     if (!copies.empty()) {
       ORT_RETURN_IF_ERROR(session_state_->GetDataTransferMgr().CopyTensors(copies));
-      cache.device_values.merge(new_device_values);
+      if (cache) {
+        cache->device_values.merge(new_device_values);
+      } else {
+        lora_input_cache_.emplace(adapter, CachedAdapterInputs{token, std::move(new_device_values)});
+      }
     }
   }
 

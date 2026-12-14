@@ -61,9 +61,12 @@ static const char* const kOrtModelMetadata_WeightlessMode = "weightless_mode";
 // \since Version 1.32.
 static const char* const kOrtModelMetadata_ExternalDependencies = "external_dependencies";
 
-// Optional EP device metadata. "1" opts in to session-owned copies of immutable LoRA inputs.
+// Optional EP device metadata for session-owned copies of immutable LoRA inputs.
+// A value of "1" enables caching. An absent key or any other value leaves it disabled.
 // The EP must support copying the inputs to its device through the session's data transfer manager
-// before execution. An absent key leaves caching disabled.
+// before execution.
+//
+// \since Version 1.33.
 static const char* const kOrtEpDevice_EpMetadataKey_CacheLoraInputs = "cache_lora_inputs";
 
 // Key for the execution provider library path (for dynamically loaded EPs)

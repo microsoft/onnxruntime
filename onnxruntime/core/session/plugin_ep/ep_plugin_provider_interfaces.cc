@@ -1406,6 +1406,7 @@ Status PluginExecutionProvider::SetEpDynamicOptions(gsl::span<const char* const>
   return ToStatusAndRelease(ort_ep_->SetDynamicOptions(ort_ep_.get(), keys.data(), values.data(), keys.size()));
 }
 
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 bool PluginExecutionProvider::SupportsLoraInputCaching() const {
   return !ep_devices_.empty() && std::all_of(ep_devices_.begin(), ep_devices_.end(), [](const OrtEpDevice* device) {
     const auto& metadata = device->ep_metadata.Entries();
@@ -1413,6 +1414,7 @@ bool PluginExecutionProvider::SupportsLoraInputCaching() const {
     return entry != metadata.end() && entry->second == "1";
   });
 }
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
 std::unique_ptr<onnxruntime::IDataTransfer> PluginExecutionProvider::GetDataTransfer() const {
   OrtDataTransferImpl* data_transfer_impl = nullptr;

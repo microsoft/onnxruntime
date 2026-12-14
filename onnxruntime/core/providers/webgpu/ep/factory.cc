@@ -113,7 +113,9 @@ OrtStatus* ORT_API_CALL Factory::GetSupportedDevicesImpl(
   size_t& num_ep_devices = *p_num_ep_devices;
   num_ep_devices = 0;
   Ort::KeyValuePairs ep_metadata;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
   ep_metadata.Add(kOrtEpDevice_EpMetadataKey_CacheLoraInputs, "1");
+#endif
 
   for (size_t i = 0; i < num_devices && num_ep_devices < max_ep_devices; ++i) {
     const OrtHardwareDevice& device = *devices[i];

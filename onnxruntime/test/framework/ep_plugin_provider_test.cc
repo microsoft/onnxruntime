@@ -474,6 +474,26 @@ TEST(PluginExecutionProviderTest, ShouldConvertDataLayoutForOp) {
 #endif  // !defined(ORT_NO_EXCEPTIONS)
 }
 
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+TEST(PluginExecutionProviderTest, SupportsLoraInputCachingRequiresAllDevicesToOptIn) {
+  const auto hardware = test_plugin_ep::MakeTestOrtHardwareDevice(OrtHardwareDeviceType_GPU);
+  auto enabled = test_plugin_ep::MakeTestOrtEpDevice(hardware.get());
+  auto other = test_plugin_ep::MakeTestOrtEpDevice(hardware.get());
+  enabled->ep_metadata.Add(kOrtEpDevice_EpMetadataKey_CacheLoraInputs, "1");
+
+  EXPECT_TRUE(test_plugin_ep::MakeTestOrtEp({enabled.get()}).ep->SupportsLoraInputCaching());
+  EXPECT_FALSE(test_plugin_ep::MakeTestOrtEp({other.get()}).ep->SupportsLoraInputCaching());
+  EXPECT_FALSE(test_plugin_ep::MakeTestOrtEp({enabled.get(), other.get()}).ep->SupportsLoraInputCaching());
+
+  other->ep_metadata.Add(kOrtEpDevice_EpMetadataKey_CacheLoraInputs, "0");
+  EXPECT_FALSE(test_plugin_ep::MakeTestOrtEp({other.get()}).ep->SupportsLoraInputCaching());
+  EXPECT_FALSE(test_plugin_ep::MakeTestOrtEp({enabled.get(), other.get()}).ep->SupportsLoraInputCaching());
+
+  other->ep_metadata.Add(kOrtEpDevice_EpMetadataKey_CacheLoraInputs, "1");
+  EXPECT_TRUE(test_plugin_ep::MakeTestOrtEp({enabled.get(), other.get()}).ep->SupportsLoraInputCaching());
+}
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+
 TEST(PluginExecutionProviderTest, InferOrtDeviceFromDeviceMemoryInfo) {
   // 1 OrtEpDevice without a device_memory_info.
   // PluginExecutionProvider should decide to use a default OrtDevice.
