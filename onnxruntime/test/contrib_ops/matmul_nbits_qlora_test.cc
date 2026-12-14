@@ -658,5 +658,122 @@ TEST(MatMulNBitsQLoRA, DecodeSubgroupReduction) {
   }
 }
 
+TEST(MatMulNBitsQLoRA, RawInt8AdaptersGeometriesAndTypes) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  struct Case {
+    int64_t m, k, n, rank;
+    bool use_fp32_x;
+    bool use_fp16_scales;
+    bool acc_f32;
+  };
+  // Covers vec4 (R%4==0, N%4==0), scalar fallbacks (R%4!=0, N%4!=0), multi-block R (>32),
+  // prefill M>1, empty adapters (R=0), FP16/FP32 activations, and FP16/FP32 scales.
+  const Case cases[] = {
+      {1, 64, 128, 32, false, false, true},  // vec4 decode FP16 X + FP32 scales
+      {1, 64, 128, 32, false, true, false},  // vec4 decode FP16 X + FP16 scales + f16 acc
+      {3, 64, 13, 7, false, false, true},    // scalar R & scalar N prefill FP16
+      {2, 64, 68, 33, true, false, true},    // multi-block R (>32) + scalar R + vec4 N + FP32 X
+      {1, 64, 12, 0, false, false, true},    // empty adapter fast path
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(MakeString("M=", c.m, ", K=", c.k, ", N=", c.n, ", R=", c.rank,
+                            ", fp32=", c.use_fp32_x, ", f16s=", c.use_fp16_scales));
+    const int64_t k_blocks = c.k / 32;
+    const int64_t r_blocks = (c.rank + 31) / 32;
+    std::vector<float> x_f(c.m * c.k);
+    for (int64_t i = 0; i < c.m * c.k; ++i) x_f[i] = ((i % 7) - 3) * 0.125f;
+    // Base weights = 0x88 (zero after subtracting zero-point 8), so output equals pure LoRA delta when R > 0.
+    std::vector<uint8_t> w(c.n * k_blocks * 16, 0x88);
+    std::vector<int8_t> aq(c.k * c.rank);
+    std::vector<float> as_f(k_blocks * c.rank);
+    std::vector<int8_t> bq(c.rank * c.n);
+    std::vector<float> bs_f(r_blocks * c.n);
+    for (int64_t i = 0; i < static_cast<int64_t>(aq.size()); ++i) aq[i] = static_cast<int8_t>((i * 11 % 17) - 8);
+    for (int64_t i = 0; i < static_cast<int64_t>(as_f.size()); ++i) as_f[i] = 0.03125f * (1 + (i % 3));
+    for (int64_t i = 0; i < static_cast<int64_t>(bq.size()); ++i) bq[i] = static_cast<int8_t>((i * 13 % 15) - 7);
+    for (int64_t i = 0; i < static_cast<int64_t>(bs_f.size()); ++i) bs_f[i] = 0.03125f * (1 + (i % 2));
+
+    std::vector<float> expected(c.m * c.n, 0.0f);
+    if (c.rank > 0) {
+      std::vector<float> t_ref(c.m * c.rank, 0.0f);
+      for (int64_t row = 0; row < c.m; ++row) {
+        for (int64_t r = 0; r < c.rank; ++r) {
+          double acc = 0.0;
+          for (int64_t col = 0; col < c.k; ++col) {
+            const float xv = c.use_fp32_x ? x_f[row * c.k + col] : MLFloat16(x_f[row * c.k + col]).ToFloat();
+            const float sc = c.use_fp16_scales ? MLFloat16(as_f[(col / 32) * c.rank + r]).ToFloat()
+                                               : as_f[(col / 32) * c.rank + r];
+            const float aw_raw = static_cast<float>(aq[col * c.rank + r]) * sc;
+            const float aw = c.use_fp32_x ? aw_raw : MLFloat16(aw_raw).ToFloat();
+            acc += static_cast<double>(xv) * static_cast<double>(aw);
+          }
+          t_ref[row * c.rank + r] = c.use_fp32_x ? static_cast<float>(acc) : MLFloat16(static_cast<float>(acc)).ToFloat();
+        }
+      }
+      for (int64_t row = 0; row < c.m; ++row) {
+        for (int64_t col = 0; col < c.n; ++col) {
+          double acc = 0.0;
+          for (int64_t r = 0; r < c.rank; ++r) {
+            const float sc = c.use_fp16_scales ? MLFloat16(bs_f[(r / 32) * c.n + col]).ToFloat()
+                                               : bs_f[(r / 32) * c.n + col];
+            const float bw_raw = static_cast<float>(bq[r * c.n + col]) * sc;
+            const float bw = c.use_fp32_x ? bw_raw : MLFloat16(bw_raw).ToFloat();
+            acc += static_cast<double>(t_ref[row * c.rank + r]) * static_cast<double>(bw);
+          }
+          expected[row * c.n + col] = static_cast<float>(acc);
+        }
+      }
+    }
+
+    OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", c.k);
+    test.AddAttribute<int64_t>("N", c.n);
+    if (c.use_fp32_x) {
+      test.AddInput<float>("X", {1, c.m, c.k}, x_f);
+      test.AddInput<uint8_t>("W", {c.n, k_blocks, 16}, w, true);
+      test.AddInput<float>("S", {c.n, k_blocks}, std::vector<float>(c.n * k_blocks, 1.0f), true);
+    } else {
+      std::vector<MLFloat16> x_h(x_f.size());
+      std::transform(x_f.begin(), x_f.end(), x_h.begin(), [](float v) { return MLFloat16(v); });
+      test.AddInput<MLFloat16>("X", {1, c.m, c.k}, x_h);
+      test.AddInput<uint8_t>("W", {c.n, k_blocks, 16}, w, true);
+      test.AddInput<MLFloat16>("S", {c.n, k_blocks}, std::vector<MLFloat16>(c.n * k_blocks, MLFloat16(1.0f)), true);
+    }
+    test.AddInput<int8_t>("AQ", {c.k, c.rank}, aq);
+    if (c.use_fp16_scales) {
+      std::vector<MLFloat16> as_h(as_f.size()), bs_h(bs_f.size());
+      std::transform(as_f.begin(), as_f.end(), as_h.begin(), [](float v) { return MLFloat16(v); });
+      std::transform(bs_f.begin(), bs_f.end(), bs_h.begin(), [](float v) { return MLFloat16(v); });
+      test.AddInput<MLFloat16>("AS", {k_blocks, c.rank}, as_h);
+      test.AddInput<int8_t>("BQ", {c.rank, c.n}, bq);
+      test.AddInput<MLFloat16>("BS", {r_blocks, c.n}, bs_h);
+    } else {
+      test.AddInput<float>("AS", {k_blocks, c.rank}, as_f);
+      test.AddInput<int8_t>("BQ", {c.rank, c.n}, bq);
+      test.AddInput<float>("BS", {r_blocks, c.n}, bs_f);
+    }
+    if (c.use_fp32_x) {
+      test.AddOutput<float>("Y", {1, c.m, c.n}, expected);
+      test.SetOutputAbsErr("Y", 1e-3f);
+    } else {
+      std::vector<MLFloat16> y_h(expected.size());
+      std::transform(expected.begin(), expected.end(), y_h.begin(), [](float v) { return MLFloat16(v); });
+      test.AddOutput<MLFloat16>("Y", {1, c.m, c.n}, y_h);
+      test.SetOutputAbsErr("Y", 1e-2f);
+      test.SetOutputRelErr("Y", 1e-2f);
+    }
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(
+        webgpu::options::kEnableMatmulFp32Accumulation,
+        c.acc_f32 ? webgpu::options::kEnableMatmulFp32Accumulation_ON
+                  : webgpu::options::kEnableMatmulFp32Accumulation_OFF));
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(WebGpuExecutionProviderWithOptions(options));
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  }
+}
+
 #endif
 }  // namespace onnxruntime::test

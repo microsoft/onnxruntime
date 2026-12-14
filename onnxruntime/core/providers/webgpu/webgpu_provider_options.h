@@ -54,6 +54,9 @@ namespace options {
 
 constexpr const char* kPreferredLayout = "ep.webgpuexecutionprovider.preferredLayout";
 constexpr const char* kEnableGraphCapture = "ep.webgpuexecutionprovider.enableGraphCapture";
+// Per-session dispatch batch limit used when replaying captured graphs.
+// 0 inherits maxNumPendingDispatches; valid values are 0-4096. Ignored while profiling.
+constexpr const char* kGraphReplayDispatches = "ep.webgpuexecutionprovider.graphReplayDispatches";
 constexpr const char* kWeightLoadAcceleration = "ep.webgpuexecutionprovider.weightLoadAcceleration";
 // Number of generations of buffers to retain in the per-session pool for reuse
 // across captured-graph lifetimes. 0 disables pooling. Default 1 caches one

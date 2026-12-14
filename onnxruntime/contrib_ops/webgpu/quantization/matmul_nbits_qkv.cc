@@ -467,7 +467,9 @@ ONNX_OPERATOR_KERNEL_EX(
     MatMulNBitsQLoRAQkv, kMSDomain, 1, kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T1", WebGpuSupportedFloatTypes())
-        .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>()),
+        .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>())
+        .TypeConstraint("TA", {DataTypeImpl::GetTensorType<uint8_t>(), DataTypeImpl::GetTensorType<int8_t>()})
+        .TypeConstraint("TS", WebGpuSupportedFloatTypes()),
     MatMulNBitsQLoRAQkv);
 
 }  // namespace webgpu

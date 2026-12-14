@@ -358,7 +358,8 @@ class WebGpuContext final {
   void CaptureEnd(CommandRecordingState& recording);
   void Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
               const webgpu::BufferManager& buffer_manager,
-              CommandRecordingState& recording);
+              CommandRecordingState& recording,
+              uint32_t replay_dispatches = 0);
   void ReleaseGraphResources(std::vector<webgpu::CapturedCommand>& captured_commands);
 
   Status Flush(const webgpu::BufferManager& buffer_mgr, CommandRecordingState& recording);
@@ -497,7 +498,9 @@ class WebGpuContext final {
                                   const std::vector<uint32_t>& bind_buffers_segments,
                                   const wgpu::BindGroupLayout& bind_group_layout,
                                   std::string_view label) const;
-  void DispatchCommand(const webgpu::DispatchCommandInfo& command, CommandRecordingState& recording);
+  void DispatchCommand(const webgpu::DispatchCommandInfo& command,
+                       CommandRecordingState& recording,
+                       uint32_t dispatch_limit = 0);
   Status EncodeDeferredDispatches(CommandRecordingState& recording);
 
   std::vector<const char*> GetEnabledAdapterToggles() const;
