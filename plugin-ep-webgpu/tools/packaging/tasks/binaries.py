@@ -143,6 +143,9 @@ def _build_py_command(
         "--disable_rtti",
         "--enable_lto",
         "--enable_onnx_tests",
+        # Build only the plugin EP and its dependencies, not the other default targets.
+        "--target",
+        "onnxruntime_providers_webgpu",
     ]
     cmake_defines = [
         "onnxruntime_BUILD_UNIT_TESTS=OFF",
@@ -206,22 +209,24 @@ def _get_binary_arch(path: Path) -> str | None:
     return None
 
 
-def _stage_binaries(platform_id: str, source_dir: Path, bin_dir: Path) -> None:
-    """Copy the files that ship from the build output to `bin_dir` and check their architecture."""
+def _stage_binaries(platform_id: str, source_dir: Path, bin_dir: Path, symbols_dir: Path) -> None:
+    """Copy the files that ship from the build output to `bin_dir`, and the symbols to `symbols_dir`.
+
+    Also checks the architecture of the binaries.
+    """
     system = platform_system(platform_id)
     required = list(get_plugin_binaries(system, include_agility_sdk_files=system == "Windows"))
-    if system == "Windows":
-        required.append(_WINDOWS_PLUGIN_PDB)
+    symbols = [_WINDOWS_PLUGIN_PDB] if system == "Windows" else []
 
-    missing = [str(path) for path in required if not (source_dir / path).is_file()]
+    missing = [str(path) for path in [*required, *symbols] if not (source_dir / path).is_file()]
     if missing:
         raise PackagingError(f"Expected build outputs not found in {source_dir}: {', '.join(missing)}")
 
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    for relative_path in required:
-        destination = bin_dir / relative_path
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_dir / relative_path, destination)
+    for directory, relative_paths in ((bin_dir, required), (symbols_dir, symbols)):
+        for relative_path in relative_paths:
+            destination = directory / relative_path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_dir / relative_path, destination)
     if system == "Windows":
         # Keep any other Agility SDK runtime files that the build placed next to the required DLLs.
         shutil.copytree(source_dir / _AGILITY_SDK_DIR, bin_dir / _AGILITY_SDK_DIR, dirs_exist_ok=True)
@@ -246,8 +251,8 @@ def build_binaries(
 ) -> None:
     """Build the plugin EP for the host platform and collect the binaries that ship in `binaries_dir`/<platform>.
 
-    The platform directory gets bin/ with the binaries, build_info.json with the platform added, and a
-    version/<version> marker file.
+    The platform directory gets bin/ with the binaries, symbols/ with the Windows PDB, build_info.json with the
+    platform added, and a version/<version> marker file.
     """
     platform_id = get_host_platform()
     info = read_build_info(build_info_dir / BUILD_INFO_FILENAME).with_platform(platform_id)
@@ -273,7 +278,12 @@ def build_binaries(
     )
     run_command(command, env=_build_py_env(platform_id, os.environ))
 
-    _stage_binaries(platform_id, _build_output_dir(platform_id, build_dir, info.config), output_dir / "bin")
+    _stage_binaries(
+        platform_id,
+        _build_output_dir(platform_id, build_dir, info.config),
+        output_dir / "bin",
+        output_dir / "symbols",
+    )
     write_build_info(info, output_dir / BUILD_INFO_FILENAME)
     version_marker_dir = output_dir / "version"
     version_marker_dir.mkdir()

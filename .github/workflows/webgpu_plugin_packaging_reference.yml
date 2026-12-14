@@ -103,10 +103,20 @@ jobs:
       - name: Package wheel
         run: python $env:RUN_TASK package-wheel --input-binaries-dir "${{ runner.temp }}/binaries" --output-wheel-dir "${{ runner.temp }}/wheel"
 
+      # The packaging tasks don't use the symbols, so keep them out of the binaries artifact that the packaging jobs
+      # download.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webgpu_plugin_binaries_win_${{ matrix.arch }}
-          path: ${{ runner.temp }}/binaries
+          path: |
+            ${{ runner.temp }}/binaries
+            !${{ runner.temp }}/binaries/*/symbols
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu_plugin_symbols_win_${{ matrix.arch }}
+          path: ${{ runner.temp }}/binaries/${{ matrix.platform }}/symbols
           if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

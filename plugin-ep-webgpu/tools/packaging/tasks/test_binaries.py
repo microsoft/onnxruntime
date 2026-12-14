@@ -54,6 +54,7 @@ class BuildPyCommandTest(unittest.TestCase):
                 command = self.command(platform_id)
                 self.assertEqual(command[command.index("--use_webgpu") + 1], "shared_lib")
                 self.assertEqual(command[command.index("--config") + 1], "Release")
+                self.assertEqual(command[command.index("--target") + 1], "onnxruntime_providers_webgpu")
                 for flag in ("--use_vcpkg", "--disable_rtti", "--enable_lto", "--use_binskim_compliant_compile_flags"):
                     self.assertIn(flag, command)
                 defines = self.cmake_defines(command)
@@ -102,6 +103,7 @@ class StageBinariesTest(unittest.TestCase):
         self.root = Path(temp_dir.name)
         self.source_dir = self.root / "build"
         self.bin_dir = self.root / "out" / "bin"
+        self.symbols_dir = self.root / "out" / "symbols"
 
     def write(self, name, content):
         path = self.source_dir / name
@@ -117,12 +119,16 @@ class StageBinariesTest(unittest.TestCase):
         self.write("D3D12/D3D12Core.pdb", b"pdb")
         self.write("onnxruntime_providers_webgpu.lib", b"not shipped")
 
-    def staged_files(self):
-        return sorted(p.relative_to(self.bin_dir).as_posix() for p in self.bin_dir.rglob("*") if p.is_file())
+    def stage(self, platform_id):
+        binaries._stage_binaries(platform_id, self.source_dir, self.bin_dir, self.symbols_dir)
 
-    def test_stages_windows_binaries_and_agility_sdk_directory(self):
+    def staged_files(self, directory=None):
+        directory = directory or self.bin_dir
+        return sorted(p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file())
+
+    def test_stages_windows_binaries_agility_sdk_directory_and_symbols(self):
         self.write_windows_outputs("arm64")
-        binaries._stage_binaries("win-arm64", self.source_dir, self.bin_dir)
+        self.stage("win-arm64")
         self.assertEqual(
             self.staged_files(),
             [
@@ -131,19 +137,19 @@ class StageBinariesTest(unittest.TestCase):
                 "D3D12/d3d12SDKLayers.dll",
                 "dxcompiler.dll",
                 "onnxruntime_providers_webgpu.dll",
-                "onnxruntime_providers_webgpu.pdb",
             ],
         )
+        self.assertEqual(self.staged_files(self.symbols_dir), ["onnxruntime_providers_webgpu.pdb"])
 
     def test_rejects_binary_for_another_architecture(self):
         self.write_windows_outputs("arm64", dxcompiler_arch="x64")
         with self.assertRaisesRegex(PackagingError, r"dxcompiler\.dll has architecture x64, expected arm64"):
-            binaries._stage_binaries("win-arm64", self.source_dir, self.bin_dir)
+            self.stage("win-arm64")
 
     def test_rejects_missing_output(self):
         self.write("onnxruntime_providers_webgpu.dll", pe_bytes("x64"))
         with self.assertRaisesRegex(PackagingError, "dxcompiler.dll"):
-            binaries._stage_binaries("win-x64", self.source_dir, self.bin_dir)
+            self.stage("win-x64")
 
     def test_stages_linux_and_macos_binaries(self):
         for platform_id, name, content in (
@@ -152,8 +158,9 @@ class StageBinariesTest(unittest.TestCase):
         ):
             with self.subTest(platform=platform_id):
                 self.write(name, content)
-                binaries._stage_binaries(platform_id, self.source_dir, self.bin_dir)
+                self.stage(platform_id)
                 self.assertIn(name, self.staged_files())
+                self.assertFalse(self.symbols_dir.exists())
 
     def test_binary_arch(self):
         for content, expected in (
