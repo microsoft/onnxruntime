@@ -379,7 +379,109 @@ namespace DmlGraphFusionHelper
         _Inout_ std::vector<DML_GRAPH_EDGE_DESC>& dmlOutputEdges,
         _Inout_ std::vector<DML_GRAPH_EDGE_DESC>& dmlIntermediateEdges)
     {
+        // DirectML binds the wrong output when several outputs of one operator feed different consumers
+        // (microsoft/onnxruntime#32146). Routing each such output through its own identity node keeps the
+        // graph fused while giving every consumer edge a distinct single-output producer.
+        std::map<uint32_t, std::vector<uint32_t>> producerOutputIndices;
+        for (const auto& intermediateEdge : graphDesc.IntermediateEdges)
+        {
+            if (!std::holds_alternative<AbstractOperatorDesc>(graphDesc.Nodes[intermediateEdge.FromNodeIndex].Desc))
+            {
+                continue;
+            }
+            std::vector<uint32_t>& outputIndices = producerOutputIndices[intermediateEdge.FromNodeIndex];
+            if (std::find(outputIndices.begin(), outputIndices.end(), intermediateEdge.FromNodeOutputIndex) == outputIndices.end())
+            {
+                outputIndices.push_back(intermediateEdge.FromNodeOutputIndex);
+            }
+        }
+
+        auto allocateString = [&allocator](const std::string& value)
+        {
+            char* buffer = allocator.template Allocate<char>(value.size() + 1);
+            std::copy(value.c_str(), value.c_str() + value.size() + 1, buffer);
+            return buffer;
+        };
+
+        std::map<std::pair<uint32_t, uint32_t>, uint32_t> identityNodeIndices;
         std::unordered_map<uint32_t, uint32_t> oldNodeIndexToNewNodeIndexMap;
+
+        // Emitted right after the producer so each identity sits between its producer and its consumers.
+        auto appendIdentityNodes = [&](uint32_t producerIndex)
+        {
+            auto producer = producerOutputIndices.find(producerIndex);
+            if (producer == producerOutputIndices.end() || producer->second.size() < 2)
+            {
+                return;
+            }
+
+            const auto outputTensors = std::get<AbstractOperatorDesc>(graphDesc.Nodes[producerIndex].Desc).GetOutputTensors();
+            for (uint32_t outputIndex : producer->second)
+            {
+                if (outputIndex >= outputTensors.size() || outputTensors[outputIndex] == nullptr)
+                {
+                    continue;
+                }
+                const DmlBufferTensorDesc& sourceDesc = *outputTensors[outputIndex];
+
+                DML_BUFFER_TENSOR_DESC* bufferDesc = allocator.template Allocate<DML_BUFFER_TENSOR_DESC>();
+                bufferDesc->DataType = sourceDesc.dataType;
+                bufferDesc->Flags = sourceDesc.flags;
+                bufferDesc->DimensionCount = gsl::narrow_cast<uint32_t>(sourceDesc.sizes.size());
+                uint32_t* sizes = allocator.template Allocate<uint32_t>(sourceDesc.sizes.size());
+                std::copy(sourceDesc.sizes.begin(), sourceDesc.sizes.end(), sizes);
+                bufferDesc->Sizes = sizes;
+                bufferDesc->Strides = nullptr;
+                if (sourceDesc.strides)
+                {
+                    uint32_t* strides = allocator.template Allocate<uint32_t>(sourceDesc.strides->size());
+                    std::copy(sourceDesc.strides->begin(), sourceDesc.strides->end(), strides);
+                    bufferDesc->Strides = strides;
+                }
+                bufferDesc->TotalTensorSizeInBytes = sourceDesc.totalTensorSizeInBytes;
+                bufferDesc->GuaranteedBaseOffsetAlignment = sourceDesc.guaranteedBaseOffsetAlignment;
+
+                DML_TENSOR_DESC* tensorDesc = allocator.template Allocate<DML_TENSOR_DESC>();
+                tensorDesc->Type = DML_TENSOR_TYPE_BUFFER;
+                tensorDesc->Desc = bufferDesc;
+
+                DML_TENSOR_DESC* outputTensorDesc = allocator.template Allocate<DML_TENSOR_DESC>();
+                *outputTensorDesc = *tensorDesc;
+
+                DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC* identityDesc = allocator.template Allocate<DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC>();
+                identityDesc->InputTensor = tensorDesc;
+                identityDesc->OutputTensor = outputTensorDesc;
+                identityDesc->ScaleBias = nullptr;
+
+                DML_OPERATOR_DESC dmlDesc = {DML_OPERATOR_ELEMENT_WISE_IDENTITY, identityDesc};
+                ComPtr<IDMLOperator> op;
+                if (FAILED(device->CreateOperator(&dmlDesc, IID_PPV_ARGS(&op))))
+                {
+                    // The workaround is best effort: a descriptor this operator cannot consume leaves the edge
+                    // untouched, which is the pre-existing behaviour, instead of failing a graph that loads today.
+                    continue;
+                }
+                dmlOperators.push_back(op);
+
+                const std::string suffix = std::to_string(producerIndex) + ":output" + std::to_string(outputIndex);
+                DML_OPERATOR_GRAPH_NODE_DESC* identityNode = allocator.template Allocate<DML_OPERATOR_GRAPH_NODE_DESC>();
+                identityNode->Name = allocateString("identity-workaround:node" + suffix);
+                identityNode->Operator = op.Get();
+
+                const uint32_t identityIndex = static_cast<uint32_t>(dmlGraphNodes.size());
+                dmlGraphNodes.push_back(DML_GRAPH_NODE_DESC{DML_GRAPH_NODE_TYPE_OPERATOR, identityNode});
+                identityNodeIndices[{producerIndex, outputIndex}] = identityIndex;
+
+                DML_INTERMEDIATE_GRAPH_EDGE_DESC* identityEdge = allocator.template Allocate<DML_INTERMEDIATE_GRAPH_EDGE_DESC>();
+                identityEdge->FromNodeIndex = oldNodeIndexToNewNodeIndexMap.at(producerIndex);
+                identityEdge->FromNodeOutputIndex = outputIndex;
+                identityEdge->ToNodeIndex = identityIndex;
+                identityEdge->ToNodeInputIndex = 0;
+                identityEdge->Name = allocateString("identity-workaround-edge:node" + suffix);
+                dmlIntermediateEdges.push_back(DML_GRAPH_EDGE_DESC{DML_GRAPH_EDGE_TYPE_INTERMEDIATE, identityEdge});
+            }
+        };
+
         for (uint32_t index = 0; index < static_cast<uint32_t>(graphDesc.Nodes.size()); index++)
         {
             const DmlSerializedGraphNode& node = graphDesc.Nodes[index];
@@ -394,6 +496,7 @@ namespace DmlGraphFusionHelper
                 dmlOperatorGraphNode->Name = node.Name.data();
                 dmlOperatorGraphNode->Operator = op.Get();
                 dmlGraphNodes.push_back(DML_GRAPH_NODE_DESC{DML_GRAPH_NODE_TYPE_OPERATOR, dmlOperatorGraphNode});
+                appendIdentityNodes(index);
             }
             else
             {
@@ -412,6 +515,16 @@ namespace DmlGraphFusionHelper
                 }
             }
         }
+
+        auto redirectToIdentity = [&identityNodeIndices](uint32_t oldFromNodeIndex, DML_INTERMEDIATE_GRAPH_EDGE_DESC* edge)
+        {
+            auto identity = identityNodeIndices.find({oldFromNodeIndex, edge->FromNodeOutputIndex});
+            if (identity != identityNodeIndices.end())
+            {
+                edge->FromNodeIndex = identity->second;
+                edge->FromNodeOutputIndex = 0;
+            }
+        };
 
         uint32_t graphMaxInputIndex = 0;
 
@@ -465,6 +578,7 @@ namespace DmlGraphFusionHelper
                     edge->ToNodeIndex = oldNodeIndexToNewNodeIndexMap[graphDesc.IntermediateEdges[i].ToNodeIndex];
                     edge->ToNodeInputIndex = graphDesc.IntermediateEdges[i].ToNodeInputIndex;
                     edge->Name = graphDesc.IntermediateEdges[i].Name.data();
+                    redirectToIdentity(graphDesc.IntermediateEdges[i].FromNodeIndex, edge);
                     dmlIntermediateEdges.push_back(DML_GRAPH_EDGE_DESC{DML_GRAPH_EDGE_TYPE_INTERMEDIATE, edge});
                 }
                 else
@@ -492,6 +606,7 @@ namespace DmlGraphFusionHelper
                 edge->ToNodeIndex = oldNodeIndexToNewNodeIndexMap[graphDesc.IntermediateEdges[i].ToNodeIndex];
                 edge->ToNodeInputIndex = graphDesc.IntermediateEdges[i].ToNodeInputIndex;
                 edge->Name = graphDesc.IntermediateEdges[i].Name.data();
+                redirectToIdentity(graphDesc.IntermediateEdges[i].FromNodeIndex, edge);
                 dmlIntermediateEdges.push_back(DML_GRAPH_EDGE_DESC{DML_GRAPH_EDGE_TYPE_INTERMEDIATE, edge});
             }
         }
