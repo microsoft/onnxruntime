@@ -226,7 +226,7 @@ class _CudaDriverBuffer:
             self.ptr.value = 0
 
 
-def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2):
+def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2, *, output_name="Y"):
     binding = session.io_binding()
     owners = []
     item_size = 4 if output_dtype == TensorProto.FLOAT else 2
@@ -240,7 +240,9 @@ def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2
             owners.append(owner)
             binding.bind_input(name, "cuda", 0, dtype, values.shape, owner.data_ptr() + offset)
         output_storage = ort.OrtValue.ortvalue_from_numpy(np.zeros(output_nbytes, dtype=np.uint8), "cuda", 0)
-        binding.bind_output("Y", "cuda", 0, output_dtype, output_shape, output_storage.data_ptr() + output_offset)
+        binding.bind_output(
+            output_name, "cuda", 0, output_dtype, output_shape, output_storage.data_ptr() + output_offset
+        )
         binding.synchronize_inputs()
         session.run_with_iobinding(binding)
         binding.synchronize_outputs()
@@ -258,7 +260,9 @@ def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2
             binding.bind_input(name, "cuda", dev_id, dtype, values.shape, owner.data_ptr() + offset)
         output_storage = _CudaDriverBuffer(output_nbytes, dev_id)
         output_storage.copy_from_numpy(np.zeros(output_nbytes, dtype=np.uint8))
-        binding.bind_output("Y", "cuda", dev_id, output_dtype, output_shape, output_storage.data_ptr() + output_offset)
+        binding.bind_output(
+            output_name, "cuda", dev_id, output_dtype, output_shape, output_storage.data_ptr() + output_offset
+        )
         _CudaDriverBuffer.sync()
         session.run_with_iobinding(binding)
         _CudaDriverBuffer.sync()
@@ -364,7 +368,7 @@ def _dequantize_weights(raw, k, gtype):
     return result.reshape(*raw.shape[:-1], k)
 
 
-def _matmul_model(k, n, row_bytes, gtype, dtype=TensorProto.BFLOAT16):
+def _matmul_model(k, n, row_bytes, gtype, dtype=TensorProto.BFLOAT16, *, activation="none"):
     return _model(
         [
             helper.make_node("Cast", ["A_f32"], ["A_typed"], to=int(dtype)),
@@ -376,6 +380,7 @@ def _matmul_model(k, n, row_bytes, gtype, dtype=TensorProto.BFLOAT16):
                 K=k,
                 N=n,
                 packed_type=gtype,
+                activation_type=activation,
             ),
             helper.make_node("Cast", ["Y_typed"], ["Y_f32"], to=int(TensorProto.FLOAT)),
         ],
@@ -1038,19 +1043,33 @@ class TestGgufPackedOps(unittest.TestCase):
             self.skipTest("Requires a CUDA build with Hopper SM90a kernels")
         rng = np.random.default_rng(20261116)
         dtype = TensorProto.BFLOAT16
-        for gtype, block_elems, block_bytes, k, n in (
-            (14, 256, 210, 2560, 6144),  # Q6_K grid split-K
-            (8, 32, 34, 4096, 2561),  # Q8_0 grid split-K with an odd output width
-            (8, 32, 34, 256, 32768),  # Q8_0 direct write without split-K
+        for gtype, block_elems, block_bytes, k, n, row_counts in (
+            (14, 256, 210, 2560, 6144, (9, 17)),  # Q6_K split-K, 4-byte-aligned rows
+            (14, 256, 210, 2304, 6144, (17,)),  # Q6_K split-K, 1890-byte rows
+            (8, 32, 34, 4096, 2561, (9, 17, 33, 64)),  # Q8_0 split-K, odd output width
+            (8, 32, 34, 256, 32768, (9, 17, 33, 64)),  # Q8_0 direct write
         ):
             raw = _make_synthetic_gguf_rows(rng, n, k, gtype, block_elems, block_bytes, quant_scale=2**-8)
             weights = _round_to_dtype(_dequantize_weights(raw, k, gtype), dtype)
-            session = _session(_matmul_model(k, n, raw.shape[1], gtype, dtype), "CUDAExecutionProvider", "0")
-            for m in (9, 17):
-                with self.subTest(gtype=gtype, k=k, n=n, m=m):
-                    a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
-                    got = session.run(None, {"A_f32": a, "B": raw})[0]
-                    np.testing.assert_allclose(got, _round_to_dtype(a @ weights.T, dtype), rtol=1e-2, atol=2e-3)
+            activations = ("none", "relu2", "silu") if gtype == 8 else ("none",)
+            sessions = {
+                act: _session(
+                    _matmul_model(k, n, raw.shape[1], gtype, dtype, activation=act), "CUDAExecutionProvider", "0"
+                )
+                for act in activations
+            }
+            for m in row_counts:
+                a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+                product = _round_to_dtype(a @ weights.T, dtype)
+                for act, session in sessions.items():
+                    with self.subTest(gtype=gtype, k=k, n=n, m=m, activation=act):
+                        ref = product
+                        if act == "relu2":
+                            ref = np.maximum(product, 0) ** 2
+                        elif act == "silu":
+                            ref = product / (1.0 + np.exp(-product))
+                        got = session.run(None, {"A_f32": a, "B": raw})[0]
+                        np.testing.assert_allclose(got, _round_to_dtype(ref, dtype), rtol=1e-2, atol=2e-3)
 
     def test_matmul_packed_weight_rounding_across_dispatch(self):
         k = 32
@@ -1225,7 +1244,18 @@ class TestGgufPackedOps(unittest.TestCase):
             session.run(None, inputs)
 
     def _check_moe(
-        self, num_experts, hidden_size, inter_size, dtype, formats, row_counts, normalize, quant_scale=2**-7, top_k=4
+        self,
+        num_experts,
+        hidden_size,
+        inter_size,
+        dtype,
+        formats,
+        row_counts,
+        normalize,
+        quant_scale=2**-7,
+        top_k=4,
+        *,
+        weight_offset=0,
     ):
         rng = np.random.default_rng(999)
         top_k = min(top_k, num_experts)
@@ -1258,9 +1288,19 @@ class TestGgufPackedOps(unittest.TestCase):
                 # High expert IDs check compact tile indexing and fill BF16 prefill subtiles.
                 logits[:, -8:] += 4.0
                 logits[0] = 0.0  # Exercise tie-breaking in both routing kernels.
-                got = session.run(
-                    None, {"X_f32": x, "R_f32": logits, "G": raw_weights[0], "U": raw_weights[1], "D": raw_weights[2]}
-                )[0]
+                inputs = {"X_f32": x, "R_f32": logits, "G": raw_weights[0], "U": raw_weights[1], "D": raw_weights[2]}
+                if weight_offset:
+                    bound_inputs = {
+                        name: (TensorProto.UINT8, value, weight_offset)
+                        if value.dtype == np.uint8
+                        else (TensorProto.FLOAT, value, 0)
+                        for name, value in inputs.items()
+                    }
+                    got = _run_cuda_bound(
+                        session, bound_inputs, (m, hidden_size), TensorProto.FLOAT, output_offset=0, output_name="Y_f32"
+                    )
+                else:
+                    got = session.run(None, inputs)[0]
                 ref = _moe_reference(x, logits, *weights, top_k, dtype, normalize)
                 self.assertEqual(got.shape, (m, hidden_size))
                 self.assertTrue(np.all(np.isfinite(got)))
@@ -1332,8 +1372,31 @@ class TestGgufPackedOps(unittest.TestCase):
     def test_moe_packed_sm90_wgmma_prefill(self):
         if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
             self.skipTest("Requires a CUDA build with Hopper SM90a kernels")
-        formats = ((18, 256, 98), (18, 256, 98), (20, 32, 18))
-        self._check_moe(8, 512, 256, TensorProto.BFLOAT16, formats, (161, 257), True, quant_scale=2**-10)
+        iq3_xxs = (18, 256, 98)
+        iq4_nl = (20, 32, 18)
+        iq2_s = (22, 256, 82)
+        iq4_xs = (23, 256, 136)
+        # 161 * 4 routes crosses the WGMMA threshold; K=512 runs beyond the first
+        # quantization block in both stages. A byte offset selects unaligned loads.
+        for formats, inter_size, row_counts, offsets, quant_scale in (
+            ((iq3_xxs, iq3_xxs, iq4_nl), 256, (161, 257), (0, 1), 2**-10),
+            ((iq2_s, iq2_s, iq3_xxs), 512, (161,), (0, 1), 2**-10),
+            ((iq4_xs, iq4_xs, iq2_s), 512, (161,), (0, 1), 2**-12),
+            ((iq2_s, iq4_xs, iq4_xs), 512, (161,), (1,), 2**-12),
+        ):
+            for offset in offsets:
+                with self.subTest(formats=formats, weight_offset=offset):
+                    self._check_moe(
+                        8,
+                        512,
+                        inter_size,
+                        TensorProto.BFLOAT16,
+                        formats,
+                        row_counts,
+                        True,
+                        quant_scale=quant_scale,
+                        weight_offset=offset,
+                    )
 
     def test_gather_packed_unaligned_weights(self):
         rng = np.random.default_rng(44)
