@@ -173,9 +173,8 @@ constexpr bool LAYOUT_BNSH = true;
 // grow linearly with it, so cap it rather than let a model request an unbounded allocation.
 constexpr int64_t kMaxStateWindow = 32;
 
-// Upper bound on compact per-token `state_update_capacity` across GatedDeltaNet and
-// CausalConvWithState / VarlenCausalConvWithState (e.g. 16-row block drafters such as DSpine-b16
-// need up to 15 speculative transitions, plus 1).
+// Compact state-update capacity supported by packed CUDA CausalConvWithState and
+// the WebGPU GatedDeltaNet and VarlenCausalConvWithState kernels.
 constexpr int64_t kMaxStateUpdateCapacity = 16;
 
 namespace sparse_attention {

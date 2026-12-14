@@ -419,8 +419,8 @@ TEST(CausalConvWithStateTest, PackedChannelsExtendedHistory) {
 
 // Lengths 16, 17 and 24 select CausalConvProjectionTiledK4Kernel (kernel 4, dilation 1, history 4):
 // two full eight-position tiles, a partial trailing tile, and three full tiles. 130 channels spans a full and a
-// partial 128-channel block. Positive capacities cover the captured rows in the tiled path and in
-// the per-position short-K4 path (lengths 1..8), including capacity above the sequence length.
+// partial 128-channel block. Capacity 16 covers both capture tiles and trailing zero rows in
+// the short tiled and per-position K4 paths.
 TEST(CausalConvWithStateTest, PackedChannelsTiledK4AndCapture) {
   for (int length : {16, 17, 24}) {
     for (bool state_last : {false, true}) {

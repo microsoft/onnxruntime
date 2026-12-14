@@ -1048,7 +1048,8 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
        (parameters.head_size == 128 && group_size == 6));
   const bool bf16_int4_spec_xqa_eligible =
       int4_xqa_eligible && std::is_same_v<T, BFloat16> && parameters.head_size == 128;
-  const int xqa_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 16;
+  const int xqa_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : kMaxSpecDecQueryLen;
+  // Longer linear steps that cannot use XQA retain the FlashAttention prefill optimizations.
   const int portable_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 8;
   const bool tree_spec_dec_window =
       tree_parent_ids != nullptr &&
