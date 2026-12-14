@@ -595,7 +595,8 @@ Status SessionState::PrepackConstantInitializedTensors(
                 // pre-packed weights' contents.
                 ORT_RETURN_IF_ERROR(kernel->PrePack(const_initialized_tensor, input_idx, allocator_for_caching,
                                                     is_packed,
-                                                    &weights_to_be_filled_in));
+                                                    &weights_to_be_filled_in,
+                                                    GetThreadPool()));
 
                 if (is_packed) {
                   // BUG CHECK: Ensure that a kernel either filled in the pre-packed weights
@@ -718,7 +719,8 @@ Status SessionState::PrepackConstantInitializedTensors(
                 // other nodes' PrePack() calls on the parallel path.
                 ORT_RETURN_IF_ERROR(kernel->PrePack(const_initialized_tensor, input_idx, session_initializer_alloc,
                                                     is_packed,
-                                                    &weights_to_be_filled_in));
+                                                    &weights_to_be_filled_in,
+                                                    guard_bookkeeping ? nullptr : GetThreadPool()));
 
                 if (guard_bookkeeping) {
                   bookkeeping_lock.lock();

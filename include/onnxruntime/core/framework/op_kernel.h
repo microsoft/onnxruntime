@@ -36,6 +36,10 @@ class OpKernelContext;
 
 namespace onnxruntime {
 
+namespace concurrency {
+class ThreadPool;
+}
+
 std::unique_ptr<OpKernelInfo> CopyOpKernelInfo(const OpKernelInfo& info);
 
 class OpKernel {
@@ -101,6 +105,13 @@ class OpKernel {
           /*out*/ bool& is_packed, /*out*/ PrePackedWeights* /*prepacked_weights*/) {
     is_packed = false;
     return Status::OK();
+  }
+
+  virtual Status
+  PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
+          /*out*/ bool& is_packed, /*out*/ PrePackedWeights* prepacked_weights,
+          concurrency::ThreadPool* /*thread_pool*/) {
+    return PrePack(tensor, input_idx, std::move(alloc), is_packed, prepacked_weights);
   }
 
   // Indicates whether SessionState is concurrently dispatching this kernel's PrePack() with other kernels.

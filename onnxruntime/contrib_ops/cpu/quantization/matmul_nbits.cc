@@ -386,7 +386,14 @@ class MatMulNBits final : public OpKernel {
 
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                  /*out*/ bool& is_packed,
-                 /*out*/ PrePackedWeights* prepacked_weights) override;
+                 /*out*/ PrePackedWeights* prepacked_weights) override {
+    return PrePack(tensor, input_idx, std::move(alloc), is_packed, prepacked_weights, nullptr);
+  }
+
+  Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
+                 /*out*/ bool& is_packed,
+                 /*out*/ PrePackedWeights* prepacked_weights,
+                 concurrency::ThreadPool* thread_pool) override;
 
   Status UseSharedPrePackedBuffers(std::vector<BufferUniquePtr>& prepacked_buffers,
                                    gsl::span<const size_t> prepacked_buffer_sizes,
@@ -603,7 +610,8 @@ Status MatMulNBits<T1>::ToExecutionLayoutForCompute(const Tensor* tensor, int in
 template <typename T1>
 Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out*/ AllocatorPtr alloc,
                                 /*out*/ bool& is_packed,
-                                /*out*/ PrePackedWeights* prepacked_weights) {
+                                /*out*/ PrePackedWeights* prepacked_weights,
+                                concurrency::ThreadPool* thread_pool) {
   is_packed = false;
 
   if (skip_prepack_) return Status::OK();
@@ -642,9 +650,13 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
   ORT_RETURN_IF_ERROR(ToExecutionLayout(input_tensor, input_idx, alloc, exec_tensor_storage, exec_tensor));
   const Tensor& tensor = *exec_tensor;
 
+  // Reuse the session's intra-op threadpool for parallel weight prepacking when outer
+  // node-level prepack parallelism is not active. Fall back to a temporary threadpool
+  // only for LUT GEMM if no session threadpool was provided.
   std::unique_ptr<concurrency::ThreadPool> temp_threadpool;
-  concurrency::ThreadPool* threadpool_ptr = nullptr;
-  if (prefer_lut_gemm_ && input_idx == InputIndex::B && !IsOuterPrePackParallelismEnabled()) {
+  concurrency::ThreadPool* threadpool_ptr = IsOuterPrePackParallelismEnabled() ? nullptr : thread_pool;
+  if (prefer_lut_gemm_ && input_idx == InputIndex::B && threadpool_ptr == nullptr &&
+      !IsOuterPrePackParallelismEnabled()) {
     OrtThreadPoolParams tpo;
     tpo.thread_pool_size = Env::Default().GetNumPhysicalCpuCores();
     tpo.allow_spinning = false;
@@ -749,7 +761,7 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
         std::memset(packed_b_.get(), 0, packed_b_size_);
       }
       MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, qptr, packed_b_.get(), scale_ptr,
-                                  has_zp_input_, zp_ptr, nullptr, &mlas_backend_kernel_selector_config_);
+                                  has_zp_input_, zp_ptr, threadpool_ptr, &mlas_backend_kernel_selector_config_);
 
       // Fold the scales and (constant) zero points into packed_b_ now, during the B PrePack, instead
       // of deferring them to the later scales/zero_points PrePack calls. Pre-packed weight sharing
@@ -773,9 +785,19 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
                                                     has_zp_input_, &mlas_backend_kernel_selector_config_));
 #endif
       if (finalize_scale_zp_into_packed_b) {
+#if defined(MLAS_TARGET_AMD64_IX86)
+        // On x86-64, 4-bit and 8-bit PackQuantBDataAndBlkSum already packed scales and computed
+        // block sums during the B pack call above when scale_ptr != nullptr.
+        if (nbits_ == 2) {
+          MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, nullptr /*QuantBData*/,
+                                      packed_b_.get(), scale_ptr, has_zp_input_, zp_ptr, threadpool_ptr,
+                                      &mlas_backend_kernel_selector_config_);
+        }
+#else
         MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, nullptr /*QuantBData*/,
-                                    packed_b_.get(), scale_ptr, has_zp_input_, zp_ptr, nullptr,
+                                    packed_b_.get(), scale_ptr, has_zp_input_, zp_ptr, threadpool_ptr,
                                     &mlas_backend_kernel_selector_config_);
+#endif
         packed_b_finalized_ = true;
       }
     }
@@ -988,7 +1010,8 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
 template <>
 Status MatMulNBits<MLFloat16>::PrePack(const Tensor& input_tensor, int input_idx, /*out*/ AllocatorPtr alloc,
                                        /*out*/ bool& is_packed,
-                                       /*out*/ PrePackedWeights* prepacked_weights) {
+                                       /*out*/ PrePackedWeights* prepacked_weights,
+                                       concurrency::ThreadPool* thread_pool) {
   is_packed = false;
   if (skip_prepack_) return Status::OK();
 
@@ -1072,8 +1095,9 @@ Status MatMulNBits<MLFloat16>::PrePack(const Tensor& input_tensor, int input_idx
     if (prepacked_weights != nullptr) {
       std::memset(packed_b_.get(), 0, packed_b_size_);
     }
+    concurrency::ThreadPool* threadpool_ptr = IsOuterPrePackParallelismEnabled() ? nullptr : thread_pool;
     MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, qptr, packed_b_.get(),
-                                scales_fp32_.get(), has_zp_input_, zp_ptr, nullptr,
+                                scales_fp32_.get(), has_zp_input_, zp_ptr, threadpool_ptr,
                                 &mlas_backend_kernel_selector_config_);
 
     // Fold the scales and (constant) zero points into packed_b_ now (see the primary PrePack above):
@@ -1094,9 +1118,19 @@ Status MatMulNBits<MLFloat16>::PrePack(const Tensor& input_tensor, int input_idx
                                                   has_zp_input_, &mlas_backend_kernel_selector_config_));
 #endif
     if (finalize_scale_zp_into_packed_b) {
+#if defined(MLAS_TARGET_AMD64_IX86)
+      // On x86-64, 4-bit and 8-bit PackQuantBDataAndBlkSum already packed scales and computed
+      // block sums during the B pack call above when scales_fp32_ != nullptr.
+      if (nbits_ == 2) {
+        MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, nullptr /*QuantBData*/,
+                                    packed_b_.get(), scales_fp32_.get(), has_zp_input_, zp_ptr, threadpool_ptr,
+                                    &mlas_backend_kernel_selector_config_);
+      }
+#else
       MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, nullptr /*QuantBData*/,
-                                  packed_b_.get(), scales_fp32_.get(), has_zp_input_, zp_ptr, nullptr,
+                                  packed_b_.get(), scales_fp32_.get(), has_zp_input_, zp_ptr, threadpool_ptr,
                                   &mlas_backend_kernel_selector_config_);
+#endif
       packed_b_finalized_ = true;
     }
     is_packed = true;
