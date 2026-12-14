@@ -854,6 +854,12 @@ __global__ void __launch_bounds__(128, (MT == 1) ? 5 : 3) MoeGemvTcNvfp4RowMajor
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
 
+  // Compact early exit: total chunks c0 + c1 <= active_pairs, and permuted_row_to_expert[i] < 0 for i >= active_pairs.
+  const int cid = static_cast<int>(blockIdx.y);
+  if (cid >= expanded_num_rows || __ldg(&permuted_row_to_expert[cid]) < 0) {
+    return;
+  }
+
   // Compact discovery of 8-route expert chunk leaders across expanded_num_rows <= 64
   const int e0 = (lane < expanded_num_rows) ? __ldg(&permuted_row_to_expert[lane]) : -1;
   const int e1 = (32 + lane < expanded_num_rows) ? __ldg(&permuted_row_to_expert[32 + lane]) : -1;
@@ -870,7 +876,6 @@ __global__ void __launch_bounds__(128, (MT == 1) ? 5 : 3) MoeGemvTcNvfp4RowMajor
   const uint32_t m1 = __ballot_sync(0xffffffffu, e1 >= 0 && (((lane - f1) & 7) == 0));
   const int c0 = __popc(m0);
   const int c1 = __popc(m1);
-  const int cid = static_cast<int>(blockIdx.y);
   if (cid >= c0 + c1) {
     return;
   }
