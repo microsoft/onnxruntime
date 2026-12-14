@@ -12,7 +12,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import _common
 from _common import PackagingError
 
 from tasks import binaries
@@ -187,7 +186,7 @@ class MirrorDawnAgilitySdkTest(unittest.TestCase):
         which = unittest.mock.patch.object(binaries.shutil, "which", return_value=str(self.root / "nuget.exe"))
         self.which = which.start()
         self.addCleanup(which.stop)
-        run = unittest.mock.patch.object(_common.subprocess, "run", side_effect=self.fake_nuget)
+        run = unittest.mock.patch.object(subprocess, "run", side_effect=self.fake_nuget)
         self.run = run.start()
         self.addCleanup(run.stop)
         self.write_pin()
