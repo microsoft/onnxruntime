@@ -336,7 +336,7 @@ def _mamba2_verify_model(heads, groups, slots, include_readout=False):
     )
 
 
-def _mamba2_verify_batched_model(heads, groups, slots, include_readout=False):
+def _mamba2_verify_batched_model(heads, groups, slots):
     di = heads * 64
     channels = di + 2 * groups * 128
     stride = di + channels + heads
@@ -362,7 +362,7 @@ def _mamba2_verify_batched_model(heads, groups, slots, include_readout=False):
                     "cu_seqlens",
                     "state_slots",
                 ],
-                ["Y_bf16", "conv_out_bf16", "ssm_out"] + (["", "readout"] if include_readout else []),
+                ["Y_bf16", "conv_out_bf16", "ssm_out", "xbc_bf16", "readout"],
                 domain="com.microsoft",
                 heads=heads,
                 n_groups=groups,
@@ -370,6 +370,7 @@ def _mamba2_verify_batched_model(heads, groups, slots, include_readout=False):
             ),
             helper.make_node("Cast", ["Y_bf16"], ["Y"], to=int(TensorProto.FLOAT)),
             helper.make_node("Cast", ["conv_out_bf16"], ["conv_out"], to=int(TensorProto.FLOAT)),
+            helper.make_node("Cast", ["xbc_bf16"], ["xbc"], to=int(TensorProto.FLOAT)),
         ],
         [
             helper.make_tensor_value_info("proj_f", TensorProto.FLOAT, ["R", stride]),
@@ -389,8 +390,9 @@ def _mamba2_verify_batched_model(heads, groups, slots, include_readout=False):
             helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["R", di]),
             helper.make_tensor_value_info("conv_out", TensorProto.FLOAT, ["num_banks", slots, channels, 3]),
             helper.make_tensor_value_info("ssm_out", TensorProto.FLOAT, ["num_banks", slots, heads, 128, 64]),
-        ]
-        + ([helper.make_tensor_value_info("readout", TensorProto.FLOAT, ["R", di])] if include_readout else []),
+            helper.make_tensor_value_info("xbc", TensorProto.FLOAT, ["R", channels]),
+            helper.make_tensor_value_info("readout", TensorProto.FLOAT, ["R", di]),
+        ],
     )
 
 
@@ -4528,6 +4530,10 @@ class TestMamba2VerifyBatched(unittest.TestCase):
             tuple((rows, [2, 0], [0, 0]) for rows in ([1, 5], [1, 2], [2, 0], [0, 2], [1, 1])),
         )
 
+    def test_mamba2_verify_batched_prefill_invalid_selector_parity(self):
+        # 25 rows exceed the 8 * batch_size decode cutoff without changing the prefix-sum contract.
+        self._mamba2_verify_batched_parity(8, (([8, 8, 9], [1, -1, 3], [2, 0, 9]),))
+
     def _mamba2_verify_batched_parity(self, slots, cases):
         if not _cuda_bf16_supported():
             self.skipTest("Requires CUDA SM80+")
@@ -4539,9 +4545,7 @@ class TestMamba2VerifyBatched(unittest.TestCase):
         single_sess = _session(
             _mamba2_verify_model(heads, groups, slots, include_readout=True), "CUDAExecutionProvider"
         )
-        batched_sess = _session(
-            _mamba2_verify_batched_model(heads, groups, slots, include_readout=True), "CUDAExecutionProvider"
-        )
+        batched_sess = _session(_mamba2_verify_batched_model(heads, groups, slots), "CUDAExecutionProvider")
 
         cw = rng.standard_normal((channels, 4), dtype=np.float32) * 0.2
         cb = rng.standard_normal((channels,), dtype=np.float32) * 0.1
@@ -4561,7 +4565,7 @@ class TestMamba2VerifyBatched(unittest.TestCase):
                 )
                 ssm_banks = rng.standard_normal((num_banks, slots, heads, 128, 64), dtype=np.float32) * 0.05
 
-                y_b, conv_b, ssm_b, readout_b = batched_sess.run(
+                y_b, conv_b, ssm_b, xbc_b, readout_b = batched_sess.run(
                     None,
                     {
                         "proj_f": proj,
@@ -4586,10 +4590,19 @@ class TestMamba2VerifyBatched(unittest.TestCase):
                 for idx, (slot, sel) in enumerate(zip(active_slots, sel_rows, strict=True)):
                     if seq_rows[idx] == 0:
                         continue
+                    seq = slice(cu[idx], cu[idx + 1])
+                    valid_bank = 0 <= slot < num_banks
+                    if not valid_bank or not 0 <= sel < slots:
+                        self.assertTrue(np.isnan(xbc_b[seq]).all())
+                    if not valid_bank:
+                        rejected = np.full((seq_rows[idx], di), np.nan, dtype=np.float32)
+                        ref_y.append(rejected)
+                        ref_readout.append(rejected)
+                        continue
                     yi, ci, si, ri = single_sess.run(
                         None,
                         {
-                            "proj_f": proj[cu[idx] : cu[idx + 1]],
+                            "proj_f": proj[seq],
                             "conv_in_f": conv_banks[slot],
                             "ssm_in": ssm_banks[slot],
                             "cw_f": cw,
