@@ -134,12 +134,12 @@ jobs:
           - platform: linux-x64
             arch: x64
             runner: ort-github-linux-16-amd-wcus-ss
-            image: onnxruntimewebgpuplugin
+            image: onnxruntimewebgpupluginpackagingreferencex64
             base_image_family: cpu_x64_almalinux8_gcc14
           - platform: linux-arm64
             arch: arm64
             runner: ort-github-linux-16-arm64-eus2-ss
-            image: onnxruntimewebgpupluginaarch64
+            image: onnxruntimewebgpupluginpackagingreferenceaarch64
             base_image_family: cpu_aarch64_almalinux8_gcc14
     runs-on: ["${{ matrix.runner }}"]
     timeout-minutes: 60
@@ -267,12 +267,12 @@ jobs:
           - platform: linux-x64
             arch: x64
             runner: ort-github-linux-16-amd-wcus-ss
-            image: onnxruntimewebgpuplugin
+            image: onnxruntimewebgpupluginpackagingreferencex64
             base_image_family: cpu_x64_almalinux8_gcc14
           - platform: linux-arm64
             arch: arm64
             runner: ort-github-linux-16-arm64-eus2-ss
-            image: onnxruntimewebgpupluginaarch64
+            image: onnxruntimewebgpupluginpackagingreferenceaarch64
             base_image_family: cpu_aarch64_almalinux8_gcc14
     runs-on: ["${{ matrix.runner }}"]
     timeout-minutes: 60
