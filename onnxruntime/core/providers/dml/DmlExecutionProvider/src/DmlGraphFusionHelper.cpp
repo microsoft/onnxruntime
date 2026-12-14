@@ -424,32 +424,14 @@ namespace DmlGraphFusionHelper
                 }
                 const DmlBufferTensorDesc& sourceDesc = *outputTensors[outputIndex];
 
-                DML_BUFFER_TENSOR_DESC* bufferDesc = allocator.template Allocate<DML_BUFFER_TENSOR_DESC>();
-                bufferDesc->DataType = sourceDesc.dataType;
-                bufferDesc->Flags = sourceDesc.flags;
-                bufferDesc->DimensionCount = gsl::narrow_cast<uint32_t>(sourceDesc.sizes.size());
-                uint32_t* sizes = allocator.template Allocate<uint32_t>(sourceDesc.sizes.size());
-                std::copy(sourceDesc.sizes.begin(), sourceDesc.sizes.end(), sizes);
-                bufferDesc->Sizes = sizes;
-                bufferDesc->Strides = nullptr;
-                if (sourceDesc.strides)
-                {
-                    uint32_t* strides = allocator.template Allocate<uint32_t>(sourceDesc.strides->size());
-                    std::copy(sourceDesc.strides->begin(), sourceDesc.strides->end(), strides);
-                    bufferDesc->Strides = strides;
-                }
-                bufferDesc->TotalTensorSizeInBytes = sourceDesc.totalTensorSizeInBytes;
-                bufferDesc->GuaranteedBaseOffsetAlignment = sourceDesc.guaranteedBaseOffsetAlignment;
-
-                DML_TENSOR_DESC* tensorDesc = allocator.template Allocate<DML_TENSOR_DESC>();
-                tensorDesc->Type = DML_TENSOR_TYPE_BUFFER;
-                tensorDesc->Desc = bufferDesc;
-
+                // Two separate descriptors for the same tensor, so the node is not declared in-place.
+                DML_TENSOR_DESC* inputTensorDesc = allocator.template Allocate<DML_TENSOR_DESC>();
+                *inputTensorDesc = SchemaHelpers::MakeTensorDesc(sourceDesc, &allocator);
                 DML_TENSOR_DESC* outputTensorDesc = allocator.template Allocate<DML_TENSOR_DESC>();
-                *outputTensorDesc = *tensorDesc;
+                *outputTensorDesc = SchemaHelpers::MakeTensorDesc(sourceDesc, &allocator);
 
                 DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC* identityDesc = allocator.template Allocate<DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC>();
-                identityDesc->InputTensor = tensorDesc;
+                identityDesc->InputTensor = inputTensorDesc;
                 identityDesc->OutputTensor = outputTensorDesc;
                 identityDesc->ScaleBias = nullptr;
 
