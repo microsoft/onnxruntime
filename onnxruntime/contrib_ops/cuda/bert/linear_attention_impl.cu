@@ -1395,8 +1395,10 @@ __global__ void LinearAttentionSmallStateKernel(
     }
   }
 
-  SmallStateTokenInputs<DK_MAX, DV_MAX> cur;
-  SmallStateTokenInputs<DK_MAX, DV_MAX> next;
+  // Zero-initialized: the loader writes only the first d_k / d_v entries, and the token loop also
+  // reads the padded ones (their results are never stored).
+  SmallStateTokenInputs<DK_MAX, DV_MAX> cur{};
+  SmallStateTokenInputs<DK_MAX, DV_MAX> next{};
   auto load = [&](SmallStateTokenInputs<DK_MAX, DV_MAX>& in, int t) {
     LoadSmallStateTokenInputs<T, DK_MAX, DV_MAX>(
         in, query, key, value, decay, beta_in, static_cast<int64_t>(b) * seq_len + t,
