@@ -21,7 +21,13 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-void RunFloat16NarrowDP4AAccumulationTest(int64_t bits) {
+// N=32 excludes subgroup-matrix dispatch. At M=4, K >= 2048 selects the
+// K-parallel DP4A path and smaller K selects the tiled DP4A path.
+constexpr int64_t M = 4, N = 32, block_size = 32;
+
+void RunFloat16DP4ATest(int64_t bits, int64_t K, const InlinedVector<MLFloat16>& a,
+                        const InlinedVector<uint8_t>& packed_weights, const InlinedVector<MLFloat16>& scales,
+                        const InlinedVector<MLFloat16>& expected) {
   ConfigOptions config_options;
   ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
                                                  webgpu::options::kEnableMatmulFp32Accumulation_OFF));
@@ -39,9 +45,29 @@ void RunFloat16NarrowDP4AAccumulationTest(int64_t bits) {
     GTEST_SKIP() << "WebGPU DP4A path is unavailable.";
   }
 
-  // N=32 excludes subgroup-matrix dispatch. M=4 and K=4096 select the narrow
-  // K-parallel DP4A path, including its unconditional FP32 accumulation.
-  constexpr int64_t M = 4, N = 32, K = 4096, block_size = 32;
+  const int64_t blocks = K / block_size;
+  const int64_t blob_size = block_size * bits / 8;
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", K);
+  test.AddAttribute<int64_t>("N", N);
+  test.AddAttribute<int64_t>("bits", bits);
+  test.AddAttribute<int64_t>("block_size", block_size);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<MLFloat16>("A", {M, K}, a.data(), a.size());
+  test.AddInput<uint8_t>("B", {N, blocks, blob_size}, packed_weights.data(), packed_weights.size(), true);
+  test.AddInput<MLFloat16>("scales", {N, blocks}, scales.data(), scales.size(), true);
+  test.AddOutput<MLFloat16>("Y", {M, N}, expected.data(), expected.size());
+  test.SetOutputAbsErr("Y", 0.0f);
+  test.SetOutputRelErr("Y", 0.0f);
+
+  SessionOptions options;
+  options.use_per_session_threads = false;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
+}
+
+void RunFloat16NarrowDP4AAccumulationTest(int64_t bits) {
+  constexpr int64_t K = 4096;
   constexpr int64_t blocks = K / block_size;
   const int64_t values_per_byte = 8 / bits;
   const int64_t blob_size = block_size / values_per_byte;
@@ -73,23 +99,19 @@ void RunFloat16NarrowDP4AAccumulationTest(int64_t bits) {
     }
   }
 
-  OpTester test("MatMulNBits", 1, kMSDomain);
-  test.AddAttribute<int64_t>("K", K);
-  test.AddAttribute<int64_t>("N", N);
-  test.AddAttribute<int64_t>("bits", bits);
-  test.AddAttribute<int64_t>("block_size", block_size);
-  test.AddAttribute<int64_t>("accuracy_level", 4);
-  test.AddInput<MLFloat16>("A", {M, K}, a.data(), a.size());
-  test.AddInput<uint8_t>("B", {N, blocks, blob_size}, packed_weights.data(), packed_weights.size(), true);
-  test.AddInput<MLFloat16>("scales", {N, blocks}, scales.data(), scales.size(), true);
-  test.AddOutput<MLFloat16>("Y", {M, N}, expected.data(), expected.size());
-  test.SetOutputAbsErr("Y", 0.0f);
-  test.SetOutputRelErr("Y", 0.0f);
+  RunFloat16DP4ATest(bits, K, a, packed_weights, scales, expected);
+}
 
-  SessionOptions options;
-  options.use_per_session_threads = false;
-  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
+void RunFloat16Int8SmallScalesTest(int64_t K) {
+  // Both scales are 2^-13. Their product rounds to zero in FP16, but each
+  // 32-value dot product is 32 * 127, so its scaled contribution is normal.
+  constexpr float scale = 1.0f / 8192.0f;
+  const InlinedVector<MLFloat16> a(M * K, MLFloat16(127.0f * scale));
+  const InlinedVector<uint8_t> packed_weights(N * K, 129);  // 1 after subtracting the default zero point.
+  const InlinedVector<MLFloat16> scales(N * (K / block_size), MLFloat16(scale));
+  const InlinedVector<MLFloat16> expected(M * N, MLFloat16(static_cast<float>(K) * 127.0f * scale * scale));
+
+  RunFloat16DP4ATest(8, K, a, packed_weights, scales, expected);
 }
 
 }  // namespace
@@ -104,6 +126,14 @@ TEST(WebGpuMatMulNBitsTest, Float16_Int4_NarrowDP4AAccumulation) {
 
 TEST(WebGpuMatMulNBitsTest, Float16_Int8_NarrowDP4AAccumulation) {
   RunFloat16NarrowDP4AAccumulationTest(8);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_Int8_TiledDP4ASmallScales) {
+  RunFloat16Int8SmallScalesTest(128);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_Int8_KParallelDP4ASmallScales) {
+  RunFloat16Int8SmallScalesTest(2048);
 }
 
 }  // namespace test
