@@ -14,7 +14,6 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass, field
-from typing import NoReturn
 
 from .code_generator.static_cpp import (
     CodeSegment,
@@ -205,7 +204,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
 
         ptype = pattern.type
         if parsing_loop_bound and ptype in ("function", "method", "variable", "loop"):
-            loop_error("Loop bounds require integer values, not shader helpers")
+            raise loop_error("Loop bounds require integer values, not shader helpers")
 
         if ptype == "control":
             if matched == "(":
@@ -216,7 +215,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                     delta = 1 if matched == "[" else -1
                     square_bracket_context = {depth + delta for depth in square_bracket_context}
                     if state.loops and min(square_bracket_context) < 0:
-                        loop_error("Unbalanced square brackets in loop body")
+                        raise loop_error("Unbalanced square brackets in loop body")
                 output("code", matched)
             elif matched == ",":
                 if fn_call and fn_call[-1].parentheses_state + 1 == state.current_parentheses_state:
@@ -284,11 +283,11 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                 if state.loops and state.current_bracket_state == state.loops[-1].bracket_depth:
                     loop = state.loops[-1]
                     if len(if_stack) != loop.if_depth:
-                        loop_error("Conditional directive crosses loop boundary")
+                        raise loop_error("Conditional directive crosses loop boundary")
                     if state.current_parentheses_state or fn_call:
-                        loop_error("Unbalanced expression in loop body")
+                        raise loop_error("Unbalanced expression in loop body")
                     if square_bracket_context != {0}:
-                        loop_error("Square bracket expression crosses loop boundary")
+                        raise loop_error("Square bracket expression crosses loop boundary")
                     output("raw", "}\n}\n")
                     patterns.remove(loop.pattern)
                     state.loops.pop()
@@ -363,9 +362,9 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                 [p for p in patterns if p.type in ("method", "property", "variable")],
             )
             if receiver_match is not None and receiver_match[1] == 0:
-                loop_error("Loop index conflicts with a shader variable used in its body")
+                raise loop_error("Loop index conflicts with a shader variable used in its body")
             if not parsing_loop_bound and pre_processor_expression is None and len(selector_context) > 1:
-                loop_error("Loop index has inconsistent member-selector context across conditional branches")
+                raise loop_error("Loop index has inconsistent member-selector context across conditional branches")
             if not parsing_loop_bound and pre_processor_expression is None and selector_context == {True}:
                 output("code", matched)
                 return
@@ -376,7 +375,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                 return
             output("expression", str(pattern.replace))
         elif ptype == "loop":
-            loop_error("loop(...) must have a standalone header followed by an opening brace")
+            raise loop_error("loop(...) must have a standalone header followed by an opening brace")
         elif ptype == "param":
             state.used_params[matched] = pattern.param_type or "int"
             output("expression", cg.param(matched))
@@ -446,7 +445,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                         targets = ("for", "while", "loop") + (("switch",) if token == "break" else ())
                         target = next((b for b in reversed(blocks) if b in targets or b == "template"), None)
                         if target == "template":
-                            loop_error("break and continue cannot exit a template loop body")
+                            raise loop_error("break and continue cannot exit a template loop body")
                     if token == "{":
                         next_blocks.add(((*blocks, pending or "block"), None))
                     elif token == "}":
@@ -466,7 +465,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                         if context in ("name", "var") and any(
                             loop.pattern.pattern.fullmatch(token) for loop in state.loops
                         ):
-                            loop_error("Cannot redeclare a template loop index")
+                            raise loop_error("Cannot redeclare a template loop index")
                         next_context.add("var" if token == "var" else "name" if token in ("let", "const") else "none")
                 declaration_context = next_context
 
@@ -494,9 +493,9 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             output("code", line[state.current_column :])
         output("code", "\n")
 
-    def loop_error(message: str) -> NoReturn:
+    def loop_error(message: str) -> WgslTemplateGenerateError:
         reference = pass1[state.current_line].code_reference
-        raise WgslTemplateGenerateError(
+        return WgslTemplateGenerateError(
             message,
             "code-generation-failed",
             file_path=reference.file_path,
@@ -506,7 +505,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
     def loop_bound(text: str) -> str:
         nonlocal pre_processor_expression, parsing_loop_bound
         if not text:
-            loop_error("Empty loop bound")
+            raise loop_error("Empty loop bound")
         pre_processor_expression = []
         parsing_loop_bound = True
         state.current_column = 0
@@ -515,13 +514,13 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
         pre_processor_expression = None
         parsing_loop_bound = False
         if state.current_parentheses_state != 0 or fn_call:
-            loop_error("Unbalanced loop bound")
+            raise loop_error("Unbalanced loop bound")
         # Bounds are host integers, never shader expressions or arbitrary C++.
         atoms: dict[str, str] = {}
         expression = ""
         for segment in segments:
             if segment.type == "code" and not re.fullmatch(r"[0-9\s()+\-]*", segment.content):
-                loop_error("Loop bounds require integer literals, parameters, indices, or metadata (+/- allowed)")
+                raise loop_error("Loop bounds require integer literals, parameters, indices, or metadata (+/- allowed)")
             if segment.type == "code":
                 expression += segment.content
             else:
@@ -532,7 +531,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
         def render(node: ast.AST) -> str:
             if isinstance(node, ast.Constant) and type(node.value) is int:
                 if node.value > 2147483647:
-                    loop_error("Loop integer literals must fit in int32")
+                    raise loop_error("Loop integer literals must fit in int32")
                 return f"{node.value}LL"
             if isinstance(node, ast.Name) and node.id in atoms:
                 return atoms[node.id]
@@ -545,12 +544,12 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                         return "(-2147483648LL)"
                 operator = "+" if isinstance(node.op, ast.UAdd) else "-"
                 return f"({operator}{render(node.operand)})"
-            loop_error("Invalid integer loop bound")
+            raise loop_error("Invalid integer loop bound")
 
         try:
             tree = ast.parse(expression.strip(), mode="eval")
         except SyntaxError:
-            loop_error("Invalid integer loop bound")
+            raise loop_error("Invalid integer loop bound") from None
         return render(tree.body)
 
     def start_loop(line: str) -> bool:
@@ -558,12 +557,12 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
         if not any(p.type == "loop" for p in patterns) or not re.match(r"\s*loop\s*\(", line):
             return False
         if state.current_parentheses_state or fn_call:
-            loop_error("Loop header inside an expression")
+            raise loop_error("Loop header inside an expression")
         if square_bracket_context != {0}:
-            loop_error("Square bracket expression crosses loop boundary")
+            raise loop_error("Square bracket expression crosses loop boundary")
         match = re.fullmatch(r"\s*loop\s*\((.*)\)\s*\{\s*", line)
         if match is None:
-            loop_error("Expected loop(index, begin, end[, step]) { on a standalone line")
+            raise loop_error("Expected loop(index, begin, end[, step]) { on a standalone line")
         args = []
         depth = 0
         start = 0
@@ -578,17 +577,17 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                 start = pos + 1
         args.append(header[start:].strip())
         if depth or len(args) not in (3, 4):
-            loop_error("Expected loop(index, begin, end[, step])")
+            raise loop_error("Expected loop(index, begin, end[, step])")
         name = args[0]
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name) or name == "loop":
-            loop_error("Invalid loop index name")
+            raise loop_error("Invalid loop index name")
         if name in state.used_variables or any(
             p.type in ("param", "loop-index") and p.pattern.fullmatch(name) for p in patterns
         ):
-            loop_error("Loop index conflicts with a parameter, variable, or active index")
+            raise loop_error("Loop index conflicts with a parameter, variable, or active index")
         bounds = [loop_bound(arg) for arg in args[1:]]
         if name in state.used_variables:
-            loop_error("Loop index conflicts with a shader variable used in its bounds")
+            raise loop_error("Loop index conflicts with a shader variable used in its bounds")
         if len(bounds) == 2:
             bounds.append("1")
         prefix = f"__loop_{state.loop_count}"
@@ -649,7 +648,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             continue
         if state.loops:
             if stripped.startswith(("#elif", "#else", "#endif")) and len(if_stack) <= state.loops[-1].if_depth:
-                loop_error("Conditional directive crosses loop boundary")
+                raise loop_error("Conditional directive crosses loop boundary")
         if stripped.startswith("#"):
             if stripped.startswith("#use "):
                 uses = [p for p in stripped[5:].split(" ") if p.strip()]
@@ -674,7 +673,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                     )
                 for param in params:
                     if any(loop.pattern.pattern.fullmatch(param) for loop in state.loops):
-                        loop_error("Parameter conflicts with an active loop index")
+                        raise loop_error("Parameter conflicts with an active loop index")
                     pat = create_param_pattern(param)
                     # Allow duplicates if same; error on type mismatch.
                     pat_str = pat.pattern.pattern if hasattr(pat.pattern, "pattern") else str(pat.pattern)
