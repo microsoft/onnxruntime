@@ -73,14 +73,14 @@ class QGemm : protected GemmBase, public MatMulIntegerBase {
     // prepare output buffer of GEMM
     int32_t* gemm_output_data = nullptr;
     std::optional<Tensor> gemm_output_buffer;
-    bool need_requant = y_scale != nullptr;
+    // Y is quantized iff y_zero_point is provided; y_scale alone yields a float output.
+    bool need_requant = y_zp != nullptr;
     if (need_requant) {
       TensorShape outputshape{static_cast<int64_t>(M), static_cast<int64_t>(N)};
       gemm_output_buffer.emplace(DataTypeImpl::GetType<int32_t>(), outputshape, allocator);
       gemm_output_data = gemm_output_buffer->MutableData<int32_t>();
     } else {
-      // y_scale is NULL. Then y_zp must also be NULL. In this case Y's type must be int32_t. This is checked by the
-      // OP schema type. So the following cast is safe.
+      // Y is float32 and can hold the int32_t accumulators until the output processor converts them in place.
       gemm_output_data = static_cast<int32_t*>(y->MutableDataRaw());
     }
 
