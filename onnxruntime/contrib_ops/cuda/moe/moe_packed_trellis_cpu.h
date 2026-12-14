@@ -125,6 +125,19 @@ void FinishBlock128Avx2(float* y, const uint8_t* svh, float scale);
 // qmoe_shared::CpuHasAvx2FmaF16c() first.
 float QuantizeBlock128Avx2(const float* x, int8_t* q, int* isum);
 
+#if defined(_M_ARM64) || defined(__aarch64__)
+// Runtime check for ARMv8.2-A DotProd (SDOT) support.
+bool CpuHasNeonDotProd();
+
+// ARM64 NEON + SDOT CPTC block kernel (16-bit vmulq_u16 + single-instruction 64-byte vqtbl4q_s8 + vdotq_s32).
+void CptcBlockNeonDotProd(const uint8_t* codes, const TilePositions& pos, int k, int n_tiles, int ob,
+                          const int8_t* xq, const float* xscale, int rows, float* y);
+
+void RotateBlock128Neon(const float* x, const uint8_t* suh, float scale, float* out);
+void FinishBlock128Neon(float* y, const uint8_t* svh, float scale);
+float QuantizeBlock128Neon(const float* x, int8_t* q, int* isum);
+#endif
+
 }  // namespace moe_packed_trellis_cpu
 }  // namespace cuda
 }  // namespace contrib
