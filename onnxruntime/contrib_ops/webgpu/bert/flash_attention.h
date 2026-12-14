@@ -504,8 +504,8 @@ class FlashAttentionPagedDecodeQKVProgram final : public Program<FlashAttentionP
 
 class FlashAttentionPagedDecodeVxReduceProgram final : public Program<FlashAttentionPagedDecodeVxReduceProgram> {
  public:
-  FlashAttentionPagedDecodeVxReduceProgram(const std::string& kernel_name, uint32_t tile_size, uint32_t seq_tile_size, bool has_head_sink = false, uint32_t m_tile = 1, bool use_seqlen_k = false)
-      : Program{kernel_name}, tile_size_(tile_size), seq_tile_size_(seq_tile_size), has_head_sink_(has_head_sink), m_tile_(m_tile), use_seqlen_k_(use_seqlen_k) {
+  FlashAttentionPagedDecodeVxReduceProgram(const std::string& kernel_name, uint32_t tile_size, bool has_head_sink, uint32_t m_tile, bool use_seqlen_k)
+      : Program{kernel_name}, tile_size_(tile_size), has_head_sink_(has_head_sink), m_tile_(m_tile), use_seqlen_k_(use_seqlen_k) {
   }
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
@@ -516,11 +516,11 @@ class FlashAttentionPagedDecodeVxReduceProgram final : public Program<FlashAtten
                                           {"num_head_size_tile", ProgramUniformVariableDataType::Uint32},
                                           {"batch_heads", ProgramUniformVariableDataType::Uint32},
                                           {"new_sequence_length", ProgramUniformVariableDataType::Uint32},
-                                          {"num_heads", ProgramUniformVariableDataType::Uint32});
+                                          {"num_heads", ProgramUniformVariableDataType::Uint32},
+                                          {"seq_tile_size", ProgramUniformVariableDataType::Uint32});
 
  private:
   uint32_t tile_size_;
-  uint32_t seq_tile_size_;
   bool has_head_sink_;
   uint32_t m_tile_;
   bool use_seqlen_k_;

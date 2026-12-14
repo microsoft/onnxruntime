@@ -55,7 +55,8 @@ namespace {
 
 enum class EndToEndInputs { Default,
                             PageAndHeadValues,
-                            LargeScores };
+                            LargeScores,
+                            LowestFp16Scores };
 
 struct EndToEndCase {
   int batch_size = 1;
@@ -185,6 +186,19 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
     std::fill(query_f.begin(), query_f.end(), 128.0f);
     std::fill(key_f.begin(), key_f.end(), 128.0f);
     std::fill(value_f.begin(), value_f.end(), 1.0f);
+  } else if (c.inputs == EndToEndInputs::LowestFp16Scores) {
+    std::fill(query_f.begin(), query_f.end(), 0.0f);
+    for (size_t i = 0; i < query_f.size(); i += c.head_size) {
+      query_f[i] = -65504.0f;
+    }
+    for (size_t i = 0; i < key_f.size(); ++i) {
+      key_f[i] = i % c.head_size == 0 ? 1.0f : 0.0f;
+    }
+    for (size_t i = 0; i < key_cache_f.size(); ++i) {
+      key_cache_f[i] = i % c.head_size == 0 ? 1.0f : 0.0f;
+    }
+    std::fill(value_f.begin(), value_f.end(), 16.0f);
+    std::fill(value_cache_f.begin(), value_cache_f.end(), 1.0f);
   }
 
   const float scale = c.scale != 0.0f ? c.scale : 1.0f / std::sqrt(static_cast<float>(c.head_size));
@@ -3575,9 +3589,12 @@ TEST(PagedAttention, WebGpu_Prefill_SplitKv_UnequalPast) {
     c.num_blocks = 19;
     c.max_num_blocks_per_seq = 17;
     c.cumulative_seqlens_q = {0, query_length, 2 * query_length};
-    c.past_seqlens = {4096, 0};
     c.is_causal = query_length == 33;
-    c.inputs = EndToEndInputs::PageAndHeadValues;
+    // The causal query tile straddles the KV split at 4096. Real scores
+    // match the FP16 mask sentinel, so masked future values expose leakage.
+    c.past_seqlens = {c.is_causal ? 4080 : 4096, 0};
+    c.inputs = c.is_causal ? EndToEndInputs::LowestFp16Scores : EndToEndInputs::PageAndHeadValues;
+    c.scale = c.is_causal ? 1.0f : 0.0f;
     c.block_table.assign(34, 0);
     // Reverse the long sequence's pages; the short sequence uses its own page.
     std::iota(c.block_table.rbegin() + 17, c.block_table.rend(), 0);
