@@ -104,12 +104,13 @@ void RunFloat16NarrowDP4AAccumulationTest(int64_t bits) {
 
 void RunFloat16Int8SmallScalesTest(int64_t K) {
   // Both scales are 2^-13. Their product rounds to zero in FP16, but each
-  // 32-value dot product is 32 * 127, so its scaled contribution is normal.
+  // 32-value dot product is 32 * 127 * 2, so its scaled contribution is normal.
   constexpr float scale = 1.0f / 8192.0f;
+  constexpr int32_t weight = 2;
   const InlinedVector<MLFloat16> a(M * K, MLFloat16(127.0f * scale));
-  const InlinedVector<uint8_t> packed_weights(N * K, 129);  // 1 after subtracting the default zero point.
+  const InlinedVector<uint8_t> packed_weights(N * K, 128 + weight);
   const InlinedVector<MLFloat16> scales(N * (K / block_size), MLFloat16(scale));
-  const InlinedVector<MLFloat16> expected(M * N, MLFloat16(static_cast<float>(K) * 127.0f * scale * scale));
+  const InlinedVector<MLFloat16> expected(M * N, MLFloat16(static_cast<float>(K) * 127.0f * weight * scale * scale));
 
   RunFloat16DP4ATest(8, K, a, packed_weights, scales, expected);
 }
