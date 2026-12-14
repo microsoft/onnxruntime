@@ -59,7 +59,8 @@ From `js/react_native`, run `npm run test:cpp` for the native option-policy test
 
 The device checks exercise in-flight aborts, pre-dispatch aborts, and isolated Env-listener teardown.
 They verify native worker completion hooks run before success or failure settlement is dispatched
-to JavaScript. EPContext Detox navigation targets the button's unique `testID`, avoiding child text
+to JavaScript, including across 64 repeated resolve/reject publications. EPContext Detox navigation
+targets the button's unique `testID`, avoiding child text
 views and accessibility labels duplicated across native wrappers on iOS.
 The `__testEpContextDataReadCallback` native hook and its `__testWorker` handles are internal test APIs.
 
