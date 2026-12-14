@@ -11,8 +11,10 @@ class MlasComputeTanhTest : public MlasTestBase {
  private:
   MatrixGuardBuffer<float> BufferInputFp32;
   MatrixGuardBuffer<float> BufferOutputFp32;
+#if defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
   MatrixGuardBuffer<MLAS_FP16> BufferInputFp16;
   MatrixGuardBuffer<MLAS_FP16> BufferOutputFp16;
+#endif  // defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
 
   void TestFp32CodomainAndSpecials(size_t N) {
     float* Input = BufferInputFp32.GetBuffer(N);
@@ -93,11 +95,15 @@ class MlasComputeTanhTest : public MlasTestBase {
     for (size_t n = 1; n <= 32; n++) {
       TestFp32CodomainAndSpecials(n);
     }
-    for (size_t n = 1; n < 128; n++) {
+    TestFp32CodomainAndSpecials(64);
+    TestFp32CodomainAndSpecials(65);
 #if defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
-      TestFp16(n, -3.51562f, 3.51562f);
-#endif  // defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
+    if (MlasFp16AccelerationSupported()) {
+      for (size_t n = 1; n < 128; n++) {
+        TestFp16(n, -3.51562f, 3.51562f);
+      }
     }
+#endif  // defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
   }
 };
 
@@ -149,15 +155,17 @@ class MlasComputeSoftcapTest : public MlasTestBase {
   }
 };
 
-#if defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
-// Both suites only have FP16 test paths, so register them only when FP16
-// arithmetic is available; otherwise they would pass without running any check.
 static UNUSED_VARIABLE bool added_to_main = AddTestRegister([](bool is_short_execute) {
   size_t count = 0;
-  if (is_short_execute && MlasFp16AccelerationSupported()) {
+  if (is_short_execute) {
     count += MlasDirectShortExecuteTests<MlasComputeTanhTest>::RegisterShortExecute();
-    count += MlasDirectShortExecuteTests<MlasComputeSoftcapTest>::RegisterShortExecute();
+#if defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
+    // Softcap only has FP16 test paths, so register it only when FP16
+    // arithmetic is available; otherwise it would pass without running any check.
+    if (MlasFp16AccelerationSupported()) {
+      count += MlasDirectShortExecuteTests<MlasComputeSoftcapTest>::RegisterShortExecute();
+    }
+#endif  // defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
   }
   return count;
 });
-#endif  // defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
