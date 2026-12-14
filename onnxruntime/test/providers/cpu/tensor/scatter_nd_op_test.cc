@@ -312,14 +312,10 @@ TEST(ScatterNDOpTest, ScatterND_nonempty_indices_reject_indexed_zero_dimension) 
                                          "indices must be empty when an indexed data dimension has size 0"));
 }
 
-// Regression test for a data race in ScatterND's CPU kernel: when reduction="add" (or
-// mul/min/max) and the indices tensor has duplicate targets, TryParallelFor may run two
-// updates that land on the same output offset on different threads, racing on the
-// unsynchronized read-modify-write in Func_Add_ND and silently dropping updates. This test
-// forces ORT's parallel executor with several worker threads and enough duplicate-heavy
-// updates to cross TryParallelFor's parallelization threshold, then checks the result
-// against a sequential ground truth across repeated runs with identical inputs -- a
-// correct, race-free kernel must be both correct and deterministic for fixed inputs.
+// Regression test for the ScatterND(reduction="add") duplicate-indices race: forces the
+// parallel executor with enough duplicate-heavy updates to cross TryParallelFor's threshold,
+// then checks repeated runs against a sequential ground truth -- a race-free kernel must be
+// both correct and deterministic for fixed inputs.
 TEST(ScatterNDOpTest, ScatterND_add_duplicate_indices_multithreaded_determinism) {
   const int64_t num_rows = 2000;
   const int64_t row_width = 16;
@@ -341,8 +337,7 @@ TEST(ScatterNDOpTest, ScatterND_add_duplicate_indices_multithreaded_determinism)
 
   const std::vector<float> data(static_cast<size_t>(num_rows * row_width), 0.0f);
 
-  // Sequential ground truth, accumulated in the same update order the kernel's serial
-  // fallback uses, so a race-free kernel matches it bit-for-bit (not just approximately).
+  // Accumulated in the kernel's own serial order, so a correct result matches bit-for-bit.
   std::vector<float> expected = data;
   for (size_t i = 0; i < num_updates; ++i) {
     const size_t row = static_cast<size_t>(indices[i]);
@@ -364,9 +359,7 @@ TEST(ScatterNDOpTest, ScatterND_add_duplicate_indices_multithreaded_determinism)
     test.AddInput<int64_t>("indices", {static_cast<int64_t>(num_updates), 1}, indices);
     test.AddInput<float>("updates", {static_cast<int64_t>(num_updates), row_width}, updates);
     test.AddOutput<float>("output", {num_rows, row_width}, expected);
-    // The reference is accumulated in the exact order the kernel's serial fallback uses, so a
-    // race-free kernel must match it bit-for-bit; zero tolerance (rather than OpTester's default
-    // float tolerance) makes sure this test can't pass on a merely "close enough" result.
+    // Zero tolerance, not OpTester's default: the reference must match bit-for-bit.
     test.SetOutputAbsErr("output", 0.0f);
     test.SetOutputRelErr("output", 0.0f);
     test

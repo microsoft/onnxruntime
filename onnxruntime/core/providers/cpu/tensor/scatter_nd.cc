@@ -313,20 +313,12 @@ struct ScatterNDDispatchTarget {
       tp = nullptr;
     }
 
-    // Reduction ops (Add/Mul/Min/Max) read-modify-write the destination element directly
-    // (see Func_Add_ND et al.), with no synchronization between threads. When two different
-    // updates target the same output offset, TryParallelFor below may run them concurrently
-    // on different threads, racing on that read-modify-write and silently losing updates
-    // (most visibly: lost increments under "add"). A plain copy ("none" reduction) has no
-    // such hazard -- whichever thread writes last simply wins, which is well-defined for a
-    // non-accumulating write. Detect duplicate target offsets with one cheap serial pass and
-    // fall back to sequential execution only when both conditions needed for the race are
-    // present: an accumulating reduction, and more than one update landing on the same
-    // offset. This keeps the existing parallel fast path for the common duplicate-free case.
+    // Add/Mul/Min/Max read-modify-write the output directly (Func_Add_ND et al.) with no
+    // synchronization, so two updates landing on the same offset can race under TryParallelFor
+    // and silently drop one. Detect duplicate offsets cheaply, and serialize only when both an
+    // accumulating reduction and a duplicate are present -- the duplicate-free case stays parallel.
     if (tp != nullptr && reduction != ScatterND::Reduction::None && prepare.element_offsets.size() > 1) {
-      // Duplicate target offsets can only repeat among this many distinct slices of the data
-      // tensor, so there's no reason to reserve more buckets than that even when there are far
-      // more updates than that (the common case this guards: few targets, many duplicates).
+      // Bounded by how many distinct slices exist, not the (often much larger) update count.
       const auto max_distinct_targets = onnxruntime::narrow<size_t>(
           context->Input<Tensor>(0)->Shape().Size() / static_cast<int64_t>(prepare.element_to_copy));
       InlinedHashSet<uint64_t> seen_offsets;
