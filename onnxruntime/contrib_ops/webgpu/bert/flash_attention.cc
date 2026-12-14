@@ -700,8 +700,9 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                      ((query_length + 63) / 64);
   uint32_t kv_chunk_size = 0;
   uint32_t num_kv_splits = 1;
+  // The paged prefill workgroup storage check caps FP16 head sizes at 256.
   if (context.AdapterInfo().vendor == std::string_view{"nvidia"} &&
-      !q_varlen && is_fp16 && parameters.head_size_ == 256 &&
+      !q_varlen && is_fp16 && parameters.head_size_ >= 64 &&
       query_length <= 128 && unsplit_workgroups <= 64 && total_length >= min_split_length) {
     // About eleven partitions balances GPU occupancy and partial-output traffic. Align to
     // 256 tokens so every supported K tile remains inside one paged block.

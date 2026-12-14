@@ -197,7 +197,7 @@ void RunEndToEndCase(const EndToEndCase& c, std::unique_ptr<IExecutionProvider> 
     for (size_t i = 0; i < key_cache_f.size(); ++i) {
       key_cache_f[i] = i % c.head_size == 0 ? 1.0f : 0.0f;
     }
-    std::fill(value_f.begin(), value_f.end(), 16.0f);
+    std::fill(value_f.begin(), value_f.end(), 8.0f);
     std::fill(value_cache_f.begin(), value_cache_f.end(), 1.0f);
   }
 
@@ -3573,7 +3573,8 @@ TEST(PagedAttention, EndToEnd_Prefill_FusedPrefill_GQA_WithPast) {
 
 #ifdef USE_WEBGPU
 TEST(PagedAttention, WebGpu_Prefill_SplitKv_UnequalPast) {
-  for (const int query_length : {32, 33}) {
+  for (const auto& [head_size, query_length] : {std::pair{256, 32}, std::pair{256, 33}, std::pair{128, 33}}) {
+    SCOPED_TRACE(head_size);
     SCOPED_TRACE(query_length);
     auto ep = DefaultWebGpuExecutionProvider();
     if (!ep || !IsNvidiaWebGpuProvider(*ep)) {
@@ -3584,7 +3585,7 @@ TEST(PagedAttention, WebGpu_Prefill_SplitKv_UnequalPast) {
     c.token_count = 2 * query_length;
     c.num_heads = 6;
     c.kv_num_heads = 1;
-    c.head_size = 256;
+    c.head_size = head_size;
     c.block_size = 256;
     c.num_blocks = 19;
     c.max_num_blocks_per_seq = 17;
