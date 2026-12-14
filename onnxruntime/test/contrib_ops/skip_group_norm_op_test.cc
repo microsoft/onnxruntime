@@ -716,5 +716,84 @@ TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_ExtremeMagnitudes) {
                                           {0.0f, 0.0f, 0.0f, 0.0f}, {magnitude, -magnitude, 0.0f, 0.0f}, 1e-5f, 1e-3f);
 }
 
+// Squares of the differences are about 2^-118, far below anything a fixed scale-down of the differences could keep: the
+// variance is 2^-121, epsilon is 2^-120 and the output is +-1/sqrt(1.5) = +-0.8164966.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_TinyVariance) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float tiny = std::ldexp(1.0f, -60);
+  const std::vector<float> zeros(4, 0.0f);
+  RunSkipGroupNormCudaGroupPattern<float>({tiny, -tiny, 0.0f, 0.0f}, zeros, zeros, {tiny, -tiny, 0.0f, 0.0f},
+                                          std::ldexp(1.0f, -120), 1e-4f);
+}
+
+// The anchor is zero, so a scale picked from the anchor would not see the large values next to it.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_ExtremeMagnitudesZeroAnchor) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float magnitude = std::ldexp(1.0f, 63);
+  const std::vector<float> zeros(4, 0.0f);
+  RunSkipGroupNormCudaGroupPattern<float>({0.0f, magnitude, -magnitude, 0.0f}, zeros, zeros,
+                                          {0.0f, magnitude, -magnitude, 0.0f}, 1e-5f, 1e-3f);
+}
+
+// All 16 groups are in one block. Group 0 overflows when its differences are squared unscaled and group 1 holds tiny
+// values, so the retry of group 0 must not rescale group 1: its squares would flush to zero and its output would be +-1
+// instead of +-0.8164966. Skip and bias are zero, so S equals X.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_MixedGroupsInOneBlock) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  constexpr int64_t channels = 64;
+  constexpr int64_t groups = 16;
+  const float epsilon = std::ldexp(1.0f, -120);
+  const float huge = std::ldexp(1.0f, 63);
+  const float tiny = std::ldexp(1.0f, -60);
+  std::vector<float> x(channels, 0.0f);
+  x[0] = huge;
+  x[1] = -huge;
+  x[4] = tiny;
+  x[5] = -tiny;
+
+  std::vector<float> y(channels);
+  for (int64_t g = 0; g < groups; ++g) {
+    double mean = 0.0;
+    for (int64_t k = 0; k < 4; ++k) {
+      mean += x[g * 4 + k] / 4.0;
+    }
+    double m2 = 0.0;
+    for (int64_t k = 0; k < 4; ++k) {
+      m2 += (x[g * 4 + k] - mean) * (x[g * 4 + k] - mean);
+    }
+    for (int64_t k = 0; k < 4; ++k) {
+      y[g * 4 + k] = static_cast<float>((x[g * 4 + k] - mean) / std::sqrt(m2 / 4.0 + epsilon));
+    }
+  }
+
+  const std::vector<int64_t> dims{1, 1, 1, channels};
+  const std::vector<int64_t> channel_dims{channels};
+  OpTester test("SkipGroupNorm", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<float>("epsilon", epsilon);
+  test.AddAttribute<int64_t>("groups", groups);
+  test.AddAttribute<int64_t>("activation", 0);
+  test.AddAttribute<int64_t>("channels_last", 1);
+  test.AddInput<float>("X", dims, x);
+  test.AddInput<float>("gamma", channel_dims, std::vector<float>(channels, 1.0f));
+  test.AddInput<float>("beta", channel_dims, std::vector<float>(channels, 0.0f));
+  test.AddInput<float>("skip", dims, std::vector<float>(channels, 0.0f));
+  test.AddInput<float>("bias", channel_dims, std::vector<float>(channels, 0.0f));
+  test.AddOutput<float>("Y", dims, y, false, 0.0f, 1e-3f);
+  test.AddOutput<float>("S", dims, x, false, 0.0f, 1e-3f);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
 }  // namespace test
 }  // namespace onnxruntime

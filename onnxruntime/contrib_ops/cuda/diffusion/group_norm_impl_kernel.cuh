@@ -153,43 +153,60 @@ inline __device__ float GetChunkAnchor(const T* src, const T* skip, const T* bia
   return static_cast<float>(AddSkipBiasValue<T, ILP>(src[offset], skip_value, bias[channel]));
 }
 
-// The differences to the anchor are scaled by 2^-16 before they are squared, which is exact for a power of two. A
-// difference can be up to twice the largest magnitude and a block adds up to kGroupNormMaxValuesPerAnchor squares of
-// it, so unscaled squares overflow for inputs around 2^63 whose plain sum of squares is still finite. The scale is
-// folded into the subtraction as fma(x, scale, -anchor * scale), which rounds exactly like (x - anchor) * scale, so it
-// costs no extra instruction. Sums and sums of squares below are in the scaled domain, and ToMoments() undoes the
-// scale; the mean offset gets 2^16 back and M2 gets 2^32.
-constexpr float kGroupNormShiftScale = 1.52587890625e-05F;  // 2^-16
-constexpr float kGroupNormMeanUnscale = 65536.F;            // 2^16
-constexpr float kGroupNormM2Unscale = 4294967296.F;         // 2^32
+// Sums and sums of squares are taken on the differences to the anchor. The squares of such a difference are not finite
+// when it is above 2^64, which can happen for inputs whose plain sum of squares is still finite: a difference reaches
+// twice the largest magnitude, for example 2^64 for [2^63, -2^63, 0, 0] with the anchor 2^63. Scaling every difference
+// down by a fixed factor would fix that but flushes the squares of small inputs (a difference of 2^-60 squared and
+// scaled is below the smallest FP32 denormal), and a scale chosen from the anchor does not see a large value next to a
+// zero anchor. So the first pass is unscaled, which is exact for normal data, and only a group whose sum of squares
+// comes out non-finite is accumulated again with the differences scaled by kGroupNormRetryScale. The decision is one
+// block-wide vote at the barrier that the kernel needs anyway, so normal inputs pay one compare.
+// A scale is a power of two, and it is folded into the subtraction as fma(x, scale, -anchor * scale), which rounds like
+// (x - anchor) * scale and costs no extra instruction. Sums and sums of squares are in the scaled domain until
+// ToMoments() converts them back.
+constexpr float kGroupNormRetryScale = 2.3283064365386963e-10F;  // 2^-32
+
+struct ShiftScale {
+  float scale;
+  float shift;  // anchor * scale
+
+  inline __device__ static ShiftScale Make(float anchor, bool retry) {
+    const float scale = retry ? kGroupNormRetryScale : 1.F;
+    return ShiftScale{scale, anchor * scale};
+  }
+  // Factors that undo the scale on the mean offset and on M2.
+  inline __device__ float MeanUnscale() const { return scale == 1.F ? 1.F : 4294967296.F; }          // 2^32
+  inline __device__ float M2Unscale() const { return scale == 1.F ? 1.F : 18446744073709551616.F; }  // 2^64
+};
 
 // Count, anchor, mean offset and M2 from the scaled sum and sum of squares of n values around anchor.
 // M2 = sum_sq - sum^2 / n is non-negative in exact arithmetic (Cauchy-Schwarz); rounding can only push it a few ulps
 // of sum_sq below zero.
-inline __device__ Moments ToMoments(float n, float anchor, float scaled_sum, float scaled_sum_sq) {
+inline __device__ Moments ToMoments(float n, float anchor, float scaled_sum, float scaled_sum_sq,
+                                    const ShiftScale& shift) {
   const float d = scaled_sum * __frcp_rn(n);
-  return Moments{n, anchor, d * kGroupNormMeanUnscale, fmaxf(scaled_sum_sq - scaled_sum * d, 0.F) * kGroupNormM2Unscale};
+  return Moments{n, anchor, d * shift.MeanUnscale(), fmaxf(scaled_sum_sq - scaled_sum * d, 0.F) * shift.M2Unscale()};
 }
 
 template <int ILP>
-inline __device__ void AccumulateShifted(const float (&v)[ILP], float scaled_shift, float& sum, float& sum_sq) {
+inline __device__ void AccumulateShifted(const float (&v)[ILP], ShiftScale shift, float& sum, float& sum_sq) {
 #pragma unroll
   for (int i = 0; i < ILP; i++) {
-    const float val = fmaf(v[i], kGroupNormShiftScale, -scaled_shift);
+    const float val = fmaf(v[i], shift.scale, -shift.shift);
     sum += val;
     sum_sq += val * val;
   }
 }
 
-inline __device__ void AccumulatePair(float a, float b, float scaled_shift, float& sum, float& sum_sq) {
-  const float x = fmaf(a, kGroupNormShiftScale, -scaled_shift);
-  const float y = fmaf(b, kGroupNormShiftScale, -scaled_shift);
+inline __device__ void AccumulatePair(float a, float b, ShiftScale shift, float& sum, float& sum_sq) {
+  const float x = fmaf(a, shift.scale, -shift.shift);
+  const float y = fmaf(b, shift.scale, -shift.shift);
   sum += x + y;
   sum_sq += x * x + y * y;
 }
 
 template <typename T, int ILP>
-inline __device__ void UpdateSum(const T* src, int64_t offset, float shift, float& sum, float& sum_sq) {
+inline __device__ void UpdateSum(const T* src, int64_t offset, ShiftScale shift, float& sum, float& sum_sq) {
   using VecT = onnxruntime::cuda::aligned_vector<T, ILP>;
   const VecT input_v = *reinterpret_cast<const VecT*>(src + offset);
 
@@ -202,7 +219,7 @@ inline __device__ void UpdateSum(const T* src, int64_t offset, float shift, floa
 }
 
 template <>
-inline __device__ void UpdateSum<half, 2>(const half* src, int64_t offset, float shift, float& sum, float& sum_sq) {
+inline __device__ void UpdateSum<half, 2>(const half* src, int64_t offset, ShiftScale shift, float& sum, float& sum_sq) {
   // Fetch two channels per thread.
   __half2 h2 = *reinterpret_cast<__half2 const*>(&src[offset]);
 
@@ -212,7 +229,7 @@ inline __device__ void UpdateSum<half, 2>(const half* src, int64_t offset, float
 }
 
 template <>
-inline __device__ void UpdateSum<float, 2>(const float* src, int64_t offset, float shift, float& sum, float& sum_sq) {
+inline __device__ void UpdateSum<float, 2>(const float* src, int64_t offset, ShiftScale shift, float& sum, float& sum_sq) {
   // Fetch two channels per thread.
   float2 f2 = *reinterpret_cast<float2 const*>(&src[offset]);
 
@@ -222,7 +239,7 @@ inline __device__ void UpdateSum<float, 2>(const float* src, int64_t offset, flo
 // Sum for SkipGroupNorm: add_out[offset] = src[offset] + skip[skip_offset] + bias[bias_offset]
 template <typename T, int32_t ILP>
 inline __device__ void AddSkipBias(T* add_out, const T* src, const T* skip, const T* bias,
-                                   int64_t offset, int64_t skip_offset, int64_t bias_offset, float shift, float& sum, float& sum_sq) {
+                                   int64_t offset, int64_t skip_offset, int64_t bias_offset, ShiftScale shift, float& sum, float& sum_sq) {
   using VecT = onnxruntime::cuda::aligned_vector<T, ILP>;
   const VecT input_v = *reinterpret_cast<const VecT*>(src + offset);
   const VecT skip_v = *reinterpret_cast<const VecT*>(skip + skip_offset);
@@ -241,7 +258,7 @@ inline __device__ void AddSkipBias(T* add_out, const T* src, const T* skip, cons
 
 template <>
 inline __device__ void AddSkipBias<half, 2>(half* add_out, const half* src, const half* skip, const half* bias,
-                                            int64_t offset, int64_t skip_offset, int64_t bias_offset, float shift, float& sum, float& sum_sq) {
+                                            int64_t offset, int64_t skip_offset, int64_t bias_offset, ShiftScale shift, float& sum, float& sum_sq) {
   // Fetch two channels per thread.
   __half2 h2 = *reinterpret_cast<__half2 const*>(&src[offset]);
   __half2 s = *reinterpret_cast<__half2 const*>(&skip[skip_offset]);
@@ -257,7 +274,7 @@ inline __device__ void AddSkipBias<half, 2>(half* add_out, const half* src, cons
 
 template <>
 inline __device__ void AddSkipBias<float, 2>(float* add_out, const float* src, const float* skip, const float* bias,
-                                             int64_t offset, int64_t skip_offset, int64_t bias_offset, float shift, float& sum, float& sum_sq) {
+                                             int64_t offset, int64_t skip_offset, int64_t bias_offset, ShiftScale shift, float& sum, float& sum_sq) {
   float2 f2 = *reinterpret_cast<float2 const*>(&src[offset]);
   float2 s = *reinterpret_cast<float2 const*>(&skip[skip_offset]);
   float2 b = *reinterpret_cast<float2 const*>(&bias[bias_offset]);
@@ -272,7 +289,7 @@ inline __device__ void AddSkipBias<float, 2>(float* add_out, const float* src, c
 // Sum for SkipGroupNorm without bias: add_out[offset] = src[offset] + skip[skip_offset]
 template <typename T, int32_t ILP>
 inline __device__ void AddSkip(T* add_out, const T* src, const T* skip,
-                               int64_t offset, int64_t skip_offset, float shift, float& sum, float& sum_sq) {
+                               int64_t offset, int64_t skip_offset, ShiftScale shift, float& sum, float& sum_sq) {
   using VecT = onnxruntime::cuda::aligned_vector<T, ILP>;
   const VecT input_v = *reinterpret_cast<const VecT*>(src + offset);
   const VecT skip_v = *reinterpret_cast<const VecT*>(skip + skip_offset);
@@ -290,7 +307,7 @@ inline __device__ void AddSkip(T* add_out, const T* src, const T* skip,
 
 template <>
 inline __device__ void AddSkip<half, 2>(half* add_out, const half* src, const half* skip,
-                                        int64_t offset, int64_t skip_offset, float shift, float& sum, float& sum_sq) {
+                                        int64_t offset, int64_t skip_offset, ShiftScale shift, float& sum, float& sum_sq) {
   __half2 h2 = *reinterpret_cast<__half2 const*>(&src[offset]);
   __half2 s = *reinterpret_cast<__half2 const*>(&skip[skip_offset]);
   h2 = h2 + s;
@@ -303,7 +320,7 @@ inline __device__ void AddSkip<half, 2>(half* add_out, const half* src, const ha
 
 template <>
 inline __device__ void AddSkip<float, 2>(float* add_out, const float* src, const float* skip,
-                                         int64_t offset, int64_t skip_offset, float shift, float& sum, float& sum_sq) {
+                                         int64_t offset, int64_t skip_offset, ShiftScale shift, float& sum, float& sum_sq) {
   float2 f2 = *reinterpret_cast<float2 const*>(&src[offset]);
   float2 s = *reinterpret_cast<float2 const*>(&skip[skip_offset]);
   f2.x += s.x;
@@ -317,7 +334,7 @@ inline __device__ void AddSkip<float, 2>(float* add_out, const float* src, const
 template <typename T, int32_t ILP>
 inline __device__ void AccumulateRows(T* add_out, const T* src, const T* skip, const T* bias, int32_t ni, int32_t ci,
                                       int32_t c, int32_t hwc, int32_t row_begin, int32_t row_end, bool broadcast_skip,
-                                      float shift, float& sum, float& sum_sq) {
+                                      ShiftScale shift, float& sum, float& sum_sq) {
   int64_t offset = static_cast<int64_t>(ni) * hwc + static_cast<int64_t>(row_begin) * c + ci;
   if (skip != nullptr) {
     // SkipGroupNorm: skip is (n, h, w, c) or (n, 1, 1, c) or (n, c),  bias is (c), and add_out is (n, h, w, c)
@@ -395,11 +412,20 @@ __global__ void GroupNormNHWCSumKernel(T* skip_workspace, float4* group_partials
       float sum = 0.F;
       float sum_sq = 0.F;
       const float anchor = GetChunkAnchor<T, ILP>(src, skip, bias, ni, chunk_begin, hwc, c, ci, broadcast_skip);
+      ShiftScale shift = ShiftScale::Make(anchor, false);
       AccumulateRows<T, ILP>(skip_workspace, src, skip, bias, ni, ci, c, hwc, chunk_begin, chunk_end, broadcast_skip,
-                             anchor * kGroupNormShiftScale, sum, sum_sq);
+                             shift, sum, sum_sq);
+      if (!isfinite(sum_sq)) {
+        // Only chunks of a few rows of huge values get here. add_out is written again with the same values.
+        shift = ShiftScale::Make(anchor, true);
+        sum = 0.F;
+        sum_sq = 0.F;
+        AccumulateRows<T, ILP>(skip_workspace, src, skip, bias, ni, ci, c, hwc, chunk_begin, chunk_end, broadcast_skip,
+                               shift, sum, sum_sq);
+      }
 
       const float chunk_n = static_cast<float>((chunk_end - chunk_begin) * ILP);
-      thread_moments = MergeMoments(thread_moments, ToMoments(chunk_n, anchor, sum, sum_sq));
+      thread_moments = MergeMoments(thread_moments, ToMoments(chunk_n, anchor, sum, sum_sq, shift));
     }
 
     // The data for the segmented merge.
@@ -414,28 +440,57 @@ __global__ void GroupNormNHWCSumKernel(T* skip_workspace, float4* group_partials
     if (cj == channels_per_group - ILP) {
       smem[gi] = make_float4(out.moments.n, out.moments.anchor, out.moments.d, out.moments.m2);
     }
+
+    // Make sure the data is in shared memory.
+    __syncthreads();
   } else {
-    float sum = 0.F;
-    float sum_sq = 0.F;
     const int32_t group_first_channel = ci - cj;
-    const float shift = GetChunkAnchor<T, ILP>(src, skip, bias, ni, hw_begin, hwc, c, group_first_channel, broadcast_skip);
-    AccumulateRows<T, ILP>(skip_workspace, src, skip, bias, ni, ci, c, hwc, hw_begin, hw_end, broadcast_skip,
-                           shift * kGroupNormShiftScale, sum, sum_sq);
+    const float anchor = GetChunkAnchor<T, ILP>(src, skip, bias, ni, hw_begin, hwc, c, group_first_channel, broadcast_skip);
+    const bool is_last_in_group = cj == channels_per_group - ILP;
 
-    // The data for the summations.
-    GroupSums inp{cj == 0 ? 1 : 0, sum, sum_sq};
+    // Whether this thread's group overflowed in the unscaled pass. It is only meaningful for the last thread of a group.
+    bool group_overflow = false;
 
-    // Do the segmented scan. InclusiveScan is not deterministic.
-    GroupSums out;
-    BlockScan(temp_storage).InclusiveScan(inp, out, GroupSumsOp());
+    // One pass over the block's rows. The scale is a literal at both call sites, so the unscaled pass compiles to plain
+    // subtractions. The first pass stores every group and returns whether any group's sum of squares is not finite. The
+    // second pass stores only the groups that overflowed and marks them scaled in smem.w, so the groups that were
+    // finite keep their unscaled result, which a scale of 2^-32 would flush to zero for small values.
+    auto accumulate_pass = [&](const ShiftScale& shift, bool second_pass) {
+      float sum = 0.F;
+      float sum_sq = 0.F;
+      AccumulateRows<T, ILP>(skip_workspace, src, skip, bias, ni, ci, c, hwc, hw_begin, hw_end, broadcast_skip, shift,
+                             sum, sum_sq);
 
-    if (cj == channels_per_group - ILP) {
-      smem[gi] = make_float4(out.sum, out.sum_sq, shift, 0.F);
+      // The data for the summations.
+      GroupSums inp{cj == 0 ? 1 : 0, sum, sum_sq};
+
+      // Do the segmented scan. InclusiveScan is not deterministic.
+      GroupSums out;
+      BlockScan(temp_storage).InclusiveScan(inp, out, GroupSumsOp());
+
+      if (second_pass) {
+        if (group_overflow) {
+          smem[gi] = make_float4(out.sum, out.sum_sq, anchor, 1.F);
+        }
+        __syncthreads();
+        return false;
+      }
+
+      group_overflow = is_last_in_group && !isfinite(out.sum_sq);
+      if (is_last_in_group) {
+        smem[gi] = make_float4(out.sum, out.sum_sq, anchor, 0.F);
+      }
+
+      // Makes sure the data is in shared memory, and tells every thread whether a group overflowed.
+      return __syncthreads_or(group_overflow) != 0;
+    };
+
+    // The first pass is unscaled. If a group's sum of squares is not finite, the block accumulates again with the
+    // differences scaled down (see ShiftScale) for those groups. add_out is written again with the same values.
+    if (accumulate_pass(ShiftScale{1.F, anchor}, false)) {
+      accumulate_pass(ShiftScale{kGroupNormRetryScale, anchor * kGroupNormRetryScale}, true);
     }
   }
-
-  // Make sure the data is in shared memory.
-  __syncthreads();
 
   // Threads that have nothing left to do, exit.
   if (threadIdx.x >= groups_per_block) {
@@ -451,7 +506,7 @@ __global__ void GroupNormNHWCSumKernel(T* skip_workspace, float4* group_partials
     if constexpr (!kChunked) {
       // Turn the scaled sums into (count, anchor, mean offset from the anchor, M2).
       const Moments block = ToMoments(static_cast<float>(hw_end - hw_begin) * channels_per_group, moments.z, moments.x,
-                                      moments.y);
+                                      moments.y, ShiftScale::Make(moments.z, moments.w != 0.F));
       moments = make_float4(block.n, block.anchor, block.d, block.m2);
     }
     const int64_t group_index = static_cast<int64_t>(ni) * groups + gj;

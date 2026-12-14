@@ -1113,6 +1113,85 @@ TEST(GroupNormTest, GroupNorm_Cuda_ExtremeMagnitudes) {
   RunGroupNormCuda<float>(shape, x, false, 1e-3f);
 }
 
+namespace {
+
+// One instance, hw = 1, 64 channels in 16 groups of four, the same four values in every group, gamma 1, beta 0 and no
+// activation, with an epsilon that is explicit because the cases below need it to be tiny.
+void RunGroupNormCudaChannels(const std::vector<float>& x, float epsilon, float abs_error) {
+  constexpr int64_t channels = 64;
+  constexpr int64_t groups = 16;
+  const std::vector<int64_t> dims{1, 1, 1, channels};
+  const std::vector<int64_t> channel_dims{channels};
+
+  const std::vector<float> gamma(channels, 1.0f);
+  const std::vector<float> beta(channels, 0.0f);
+  const auto y = GroupNormReference(x, gamma, beta, 1, 1, channels, groups, epsilon, false);
+
+  OpTester test("GroupNorm", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<float>("epsilon", epsilon);
+  test.AddAttribute<int64_t>("groups", groups);
+  test.AddAttribute<int64_t>("activation", 0);
+  test.AddAttribute<int64_t>("channels_last", 1);
+  test.AddInput<float>("X", dims, x);
+  test.AddInput<float>("gamma", channel_dims, gamma);
+  test.AddInput<float>("beta", channel_dims, beta);
+  test.AddOutput<float>("Y", dims, y, false, 0.0f, abs_error);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+void RunGroupNormCudaGroupPattern(const std::vector<float>& pattern, float epsilon, float abs_error) {
+  std::vector<float> x;
+  for (int group = 0; group < 16; ++group) {
+    x.insert(x.end(), pattern.begin(), pattern.end());
+  }
+  RunGroupNormCudaChannels(x, epsilon, abs_error);
+}
+
+}  // namespace
+
+// Squares of the differences are about 2^-118, far below anything a fixed scale-down of the differences could keep: the
+// variance is 2^-121, epsilon is 2^-120 and the output is +-1/sqrt(1.5) = +-0.8164966.
+TEST(GroupNormTest, GroupNorm_Cuda_TinyVariance) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float tiny = std::ldexp(1.0f, -60);
+  RunGroupNormCudaGroupPattern({tiny, -tiny, 0.0f, 0.0f}, std::ldexp(1.0f, -120), 1e-4f);
+}
+
+// The anchor is zero, so a scale picked from the anchor would not see the large values next to it. The differences are
+// +-2^63 and their squares and sum of squares are finite without any scaling.
+TEST(GroupNormTest, GroupNorm_Cuda_ExtremeMagnitudesZeroAnchor) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float magnitude = std::ldexp(1.0f, 63);
+  RunGroupNormCudaGroupPattern({0.0f, magnitude, -magnitude, 0.0f}, 1e-5f, 1e-3f);
+}
+
+// All 16 groups are in one block. Group 0 overflows when its differences are squared unscaled and group 1 holds tiny
+// values, so the retry of group 0 must not rescale group 1: its squares would flush to zero and its output would be +-1
+// instead of +-0.8164966.
+TEST(GroupNormTest, GroupNorm_Cuda_MixedGroupsInOneBlock) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float huge = std::ldexp(1.0f, 63);
+  const float tiny = std::ldexp(1.0f, -60);
+  std::vector<float> x(64, 0.0f);
+  x[0] = huge;
+  x[1] = -huge;
+  x[4] = tiny;
+  x[5] = -tiny;
+  RunGroupNormCudaChannels(x, std::ldexp(1.0f, -120), 1e-3f);
+}
+
 // 1023 hw blocks of two values per group, all zero except one row of 2^63. Merging the partials of eight zero rows with
 // the partial of that row gives M2 = 1.4e38, which is finite, but only if the merge does not multiply delta * delta by
 // the count before the weight.
