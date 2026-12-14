@@ -1,9 +1,8 @@
 # Reference packaging pipeline for the WebGPU plugin EP packaging tasks in plugin-ep-webgpu/tools/packaging.
 #
-# It shows how a packaging pipeline calls the tasks. It builds the binaries and packages them without signing them.
-# webgpu_plugin_packaging_test_reference.yml tests the packages when a run of this workflow completes. Release packages
-# are produced by a separate packaging pipeline that calls the same tasks and also signs the outputs between them (see
-# plugin-ep-webgpu/tools/packaging/README.md).
+# This is an example of how to construct a packaging pipeline from the tasks, not the pipeline that produces released
+# packages. It builds the binaries for each platform and packages them, without signing them.
+# webgpu_plugin_packaging_test_reference.yml tests the packages when a manually started run of this workflow succeeds.
 
 name: WebGPU Plugin EP Packaging Reference
 
@@ -255,7 +254,8 @@ jobs:
           --output-nuget-staging-dir "${{ runner.temp }}/nuget_staging"
           --platforms ${{ env.PLATFORMS }}
 
-      # A release pipeline signs Microsoft.ML.OnnxRuntime.EP.WebGpu.dll in the staging directory here.
+      # A pipeline that produces released packages would sign Microsoft.ML.OnnxRuntime.EP.WebGpu.dll in the staging
+      # directory here.
 
       - name: Package NuGet
         run: python $env:RUN_TASK package-nuget --input-nuget-staging-dir "${{ runner.temp }}/nuget_staging" --output-nuget-dir "${{ runner.temp }}/nuget"

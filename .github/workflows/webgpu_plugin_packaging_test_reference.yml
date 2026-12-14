@@ -1,8 +1,9 @@
 # Reference test pipeline for the WebGPU plugin EP packaging tasks in plugin-ep-webgpu/tools/packaging.
 #
-# It tests the packages produced by a run of webgpu_plugin_packaging_reference.yml. It runs when a manually started
-# run of that workflow succeeds, and can be started manually for any of its runs, e.g. to rerun flaky tests without
-# rebuilding. The test scripts come from the commit that the packaging run built.
+# Like webgpu_plugin_packaging_reference.yml, this is an example of how to construct a packaging pipeline from the
+# tasks, not a pipeline for released packages. It tests the packages produced by a run of that workflow. It runs when a
+# manually started run of that workflow succeeds, and can be started manually for any of its runs, e.g. to rerun flaky
+# tests without rebuilding. The test scripts come from the commit that the packaging run built.
 
 name: WebGPU Plugin EP Packaging Test Reference
 

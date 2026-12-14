@@ -52,9 +52,11 @@ python -m pytest plugin-ep-webgpu/tools/packaging
 
 ## Reference packaging pipelines
 
-[`webgpu_plugin_packaging_reference.yml`](../../../.github/workflows/webgpu_plugin_packaging_reference.yml) is a
-reference packaging GitHub Actions workflow that runs the build and package tasks.
+Two GitHub Actions workflows show how to construct a packaging pipeline from the tasks. They are examples, not the
+pipelines that produce released packages, and they don't sign the packages.
+
+[`webgpu_plugin_packaging_reference.yml`](../../../.github/workflows/webgpu_plugin_packaging_reference.yml) runs the
+build and package tasks.
 
 [`webgpu_plugin_packaging_test_reference.yml`](../../../.github/workflows/webgpu_plugin_packaging_test_reference.yml)
-is the companion reference workflow that runs the test tasks on its packages. Keeping the tests in a separate workflow
-lets them be rerun without rebuilding.
+runs the test tasks on its packages. Keeping the tests in a separate workflow lets them be rerun without rebuilding.

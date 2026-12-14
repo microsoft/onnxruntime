@@ -5,8 +5,8 @@
 """Runs a WebGPU plugin EP packaging task.
 
 Packaging pipelines run this script for each packaging step. The task names, their arguments and the layout of their
-inputs and outputs form the interface between the pipelines and this repository; see README.md. Keep changes to that
-interface backward compatible.
+inputs and outputs form the interface between the pipelines and this repository. Keep changes to that interface
+backward compatible.
 """
 
 from __future__ import annotations
