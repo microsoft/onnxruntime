@@ -698,25 +698,28 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
   const uint32_t min_split_length = query_length <= 64 ? 1024u : 32768u;
   const int64_t unsplit_workgroups = static_cast<int64_t>(parameters.batch_size_) * parameters.num_heads_ *
                                      ((query_length + 63) / 64);
-  const bool split_k = context.AdapterInfo().vendor == std::string_view{"nvidia"} &&
-                       !q_varlen && is_fp16 && parameters.head_size_ == 256 &&
-                       query_length <= 128 && unsplit_workgroups <= 64 && total_length >= min_split_length;
-  // About eleven partitions balances GPU occupancy and partial-output traffic. Align to
-  // 256 tokens so every supported K tile remains inside one paged block.
-  constexpr uint32_t target_splits = 11;
-  uint32_t kv_chunk_size = std::max(256u, (total_length + target_splits * 256 - 1) /
-                                              (target_splits * 256) * 256);
-  constexpr uint64_t partial_output_budget = 16 * 1024 * 1024;
-  const uint64_t bytes_per_split = static_cast<uint64_t>(parameters.batch_size_) * parameters.num_heads_ *
-                                   query_length * parameters.head_size_ * q->DataType()->Size();
-  const uint32_t max_splits = static_cast<uint32_t>(std::max(uint64_t{1}, partial_output_budget / bytes_per_split));
-  while (split_k && (total_length + kv_chunk_size - 1) / kv_chunk_size > max_splits) {
-    kv_chunk_size *= 2;
+  uint32_t kv_chunk_size = 0;
+  uint32_t num_kv_splits = 1;
+  // The paged prefill workgroup storage check caps FP16 head sizes at 256.
+  if (context.AdapterInfo().vendor == std::string_view{"nvidia"} &&
+      !q_varlen && is_fp16 && parameters.head_size_ >= 64 &&
+      query_length <= 128 && unsplit_workgroups <= 64 && total_length >= min_split_length) {
+    // About eleven partitions balances GPU occupancy and partial-output traffic. Align to
+    // 256 tokens so every supported K tile remains inside one paged block.
+    constexpr uint32_t target_splits = 11;
+    constexpr uint32_t alignment = 256;
+    kv_chunk_size = CeilDiv(total_length, target_splits * alignment) * alignment;
+    constexpr uint64_t partial_output_budget = 16 * 1024 * 1024;
+    const uint64_t bytes_per_split = static_cast<uint64_t>(parameters.batch_size_) * parameters.num_heads_ *
+                                     query_length * parameters.head_size_ * q->DataType()->Size();
+    const uint32_t max_splits = static_cast<uint32_t>(std::max(uint64_t{1}, partial_output_budget / bytes_per_split));
+    num_kv_splits = CeilDiv(total_length, kv_chunk_size);
+    while (num_kv_splits > max_splits) {
+      kv_chunk_size *= 2;
+      num_kv_splits = CeilDiv(total_length, kv_chunk_size);
+    }
   }
-  const uint32_t num_kv_splits = split_k
-                                     ? (static_cast<uint32_t>(parameters.total_sequence_length_) + kv_chunk_size - 1) /
-                                           kv_chunk_size
-                                     : 1;
+  const bool split_k = num_kv_splits > 1;
   Tensor partial_output;
   Tensor metadata;
   Tensor* prefill_output = output;
@@ -1252,7 +1255,6 @@ Status FlashAttentionPagedDecodeVxReduceProgram::GenerateShaderCode(ShaderHelper
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_decode_vx_reduce.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(has_head_sink, has_head_sink_),
                              WGSL_TEMPLATE_PARAMETER(m_tile, m_tile_),
-                             WGSL_TEMPLATE_PARAMETER(seq_tile_size, seq_tile_size_),
                              WGSL_TEMPLATE_PARAMETER(tile_size, tile_size_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
                              WGSL_TEMPLATE_VARIABLE(input, input),
@@ -1320,7 +1322,7 @@ Status ComputeFlashAttentionPagedDecodeVxReduce(onnxruntime::webgpu::ComputeCont
   constexpr int tile_size = 8;
   int tile_head_size = tile_size * components;
   bool has_head_sink = head_sink != nullptr;
-  FlashAttentionPagedDecodeVxReduceProgram program{"FlashAttentionPagedDecodeVxReduce", tile_size, seq_tile_size, has_head_sink, m_tile, use_seqlen_k};
+  FlashAttentionPagedDecodeVxReduceProgram program{"FlashAttentionPagedDecodeVxReduce", tile_size, has_head_sink, m_tile, use_seqlen_k};
   program.AddInputs({{out_split_vx, ProgramTensorMetadataDependency::TypeAndRank, components},
                      {metadata, ProgramTensorMetadataDependency::TypeAndRank, 2}});
   if (use_seqlen_k) {
@@ -1333,7 +1335,7 @@ Status ComputeFlashAttentionPagedDecodeVxReduce(onnxruntime::webgpu::ComputeCont
   const uint32_t num_head_size_tile = static_cast<uint32_t>((parameters.v_head_size_ + tile_head_size - 1) / tile_head_size);
   const uint32_t batch_heads = static_cast<uint32_t>(parameters.batch_size_ * parameters.num_heads_);
   program.SetDispatchGroupSize(batch_heads * ((parameters.sequence_length_ + m_tile - 1) / m_tile) * num_head_size_tile)
-      .CacheHint(tile_size, seq_tile_size, has_head_sink, m_tile, use_seqlen_k)
+      .CacheHint(tile_size, has_head_sink, m_tile, use_seqlen_k)
       .SetWorkgroupSize(tile_size * tile_size)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.v_head_size_ / components)},
                             num_total_seq_length_tile,
@@ -1341,7 +1343,8 @@ Status ComputeFlashAttentionPagedDecodeVxReduce(onnxruntime::webgpu::ComputeCont
                             {num_head_size_tile},
                             {batch_heads},
                             {static_cast<uint32_t>(parameters.sequence_length_)},
-                            {static_cast<uint32_t>(parameters.num_heads_)}});
+                            {static_cast<uint32_t>(parameters.num_heads_)},
+                            {seq_tile_size}});
 
   return context.RunProgram(program);
 }

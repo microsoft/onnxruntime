@@ -217,28 +217,42 @@ $MAIN {
 
     var sum = q_element_t(0);
     for (var k = 0u; k < max_k_step; k++) {
-      let exp_val = q_element_t(exp(f32(qk_scores[k]) - f32(new_max)));
+      // A fully masked row can have the same maximum as the mask sentinel.
+      let exp_val = select(q_element_t(0), q_element_t(exp(f32(qk_scores[k]) - f32(new_max))),
+                           k_start + k < seq_causal_length);
       qk_scores[k] = exp_val;
       sum += exp_val;
     }
 
     let dleft = previous_denom * q_element_t(exp(f32(previous_max) - f32(new_max)));
-    var d = dleft + sum;
-    d = select(d, q_element_t(0.0000001), d == 0);
+    let d = dleft + sum;
+    let safe_d = select(d, q_element_t(1), d == 0);
 
     for (var k = 0u; k < max_k_step; k++) {
-      qk_scores[k] = qk_scores[k] / d;
+      qk_scores[k] = qk_scores[k] / safe_d;
     }
     previous_max = new_max;
     previous_denom = d;
-    let o_ratio = dleft / d;
+    let o_ratio = dleft / safe_d;
 
-    for (var i : u32 = 0; i < head_size_vec; i++) {
-      var acc = q_value_t(0);
-      for (var k = 0u; k < max_k_step; k++) {
-        acc += v_tile[k][i] * qk_scores[k];
+    if (k_start + max_k_step <= seq_causal_length) {
+      for (var i : u32 = 0; i < head_size_vec; i++) {
+        var acc = q_value_t(0);
+        for (var k = 0u; k < max_k_step; k++) {
+          acc += v_tile[k][i] * qk_scores[k];
+        }
+        o_tile[i] = o_tile[i] * o_ratio + acc;
       }
-      o_tile[i] = o_tile[i] * o_ratio + acc;
+    } else if (k_start < seq_causal_length) {
+      for (var i : u32 = 0; i < head_size_vec; i++) {
+        var acc = q_value_t(0);
+        for (var k = 0u; k < max_k_step; k++) {
+          // Exclude masked V even when its value is nonfinite.
+          let v = select(q_value_t(0), v_tile[k][i], k_start + k < seq_causal_length);
+          acc += v * qk_scores[k];
+        }
+        o_tile[i] = o_tile[i] * o_ratio + acc;
+      }
     }
   }
 
