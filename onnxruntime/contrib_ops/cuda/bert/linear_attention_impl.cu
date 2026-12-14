@@ -1268,12 +1268,17 @@ __global__ void LinearAttentionDecodeColSplitKernel(
 // adjacent threads read are adjacent in memory. The next token's inputs do not depend on the
 // state, so they are loaded before the current token is processed to overlap the recurrence.
 //
+// Limited to d_k <= 16 and d_v <= 4: for larger key dims the serial per-thread work and the
+// register footprint (state plus two token-input buffers) grow until one block per head, with the
+// key dim spread across lanes, is faster again, notably when there are few heads.
+//
 // Grid:  (batch_size, ceil(kv_num_heads / kSmallStateHeadsPerBlock), 1)
 // Block: (kSmallStateHeadsPerBlock, 1, 1)
 // DK_MAX / DV_MAX size the register arrays; the runtime d_k / d_v may be smaller.
 // =============================================================================
 constexpr int kSmallStateHeadsPerBlock = 64;
-constexpr int kSmallStateMaxElements = 64;
+constexpr int kSmallStateMaxDk = 16;
+constexpr int kSmallStateMaxDv = 4;
 
 template <int DK_MAX, int DV_MAX>
 struct SmallStateTokenInputs {
@@ -1513,16 +1518,14 @@ __global__ void LinearAttentionSmallStateKernel(
   }
 }
 
-// Smallest register tile (DK_MAX, DV_MAX) that holds a d_k x d_v state, or false when the state is
-// too large for the small-state kernel. Bounding DK_MAX * DV_MAX keeps the state, the two token
-// input buffers and the readout in registers without spilling.
-inline bool SelectSmallStateTile(int d_k, int d_v, int& dk_max, int& dv_max) {
-  if (d_k <= 0 || d_v <= 0 || d_k > kSmallStateMaxElements || d_v > 4) {
+// Register tile width DV_MAX for a d_v-column state, or false when the state is too large for the
+// small-state kernel. DK_MAX is always kSmallStateMaxDk.
+inline bool SelectSmallStateTile(int d_k, int d_v, int& dv_max) {
+  if (d_k <= 0 || d_v <= 0 || d_k > kSmallStateMaxDk || d_v > kSmallStateMaxDv) {
     return false;
   }
-  dk_max = d_k <= 16 ? 16 : (d_k <= 32 ? 32 : 64);
   dv_max = d_v == 1 ? 1 : (d_v == 2 ? 2 : 4);
-  return dk_max * dv_max <= kSmallStateMaxElements;
+  return true;
 }
 
 }  // anonymous namespace
@@ -1677,12 +1680,11 @@ Status LaunchLinearAttentionKernel(
     }
   }
 
-  // Small per-head state (d_k * d_v <= 64 after padding, d_v <= 4): one thread per kv head with
-  // the state in registers. None of the fixed-shape kernels cover these shapes, and the generic
-  // kernel below runs a warp per head at a few useful lanes.
-  int small_dk_max = 0;
+  // Small per-head state (d_k <= 16, d_v <= 4): one thread per kv head with the state in
+  // registers. None of the fixed-shape kernels cover these shapes, and the generic kernel below
+  // runs a warp per head with at most d_k useful lanes.
   int small_dv_max = 0;
-  if (SelectSmallStateTile(d_k, d_v, small_dk_max, small_dv_max)) {
+  if (SelectSmallStateTile(d_k, d_v, small_dv_max)) {
     const dim3 small_grid(batch_size, (kv_num_heads + kSmallStateHeadsPerBlock - 1) / kSmallStateHeadsPerBlock, 1);
     const dim3 small_block(kSmallStateHeadsPerBlock, 1, 1);
     auto launch_small = [&](auto dk_tag, auto dv_tag) -> Status {
@@ -1694,22 +1696,14 @@ Status LaunchLinearAttentionKernel(
           needs_decay, decay_per_key_dim, needs_beta, beta_per_head, needs_retrieval, batch_size, state_window);
       return CUDA_CALL(cudaGetLastError());
     };
-    using I1 = std::integral_constant<int, 1>;
-    using I2 = std::integral_constant<int, 2>;
-    using I4 = std::integral_constant<int, 4>;
-    using I16 = std::integral_constant<int, 16>;
-    using I32 = std::integral_constant<int, 32>;
-    using I64 = std::integral_constant<int, 64>;
+    using DkMax = std::integral_constant<int, kSmallStateMaxDk>;
     if (small_dv_max == 1) {
-      if (small_dk_max == 16) return launch_small(I16{}, I1{});
-      if (small_dk_max == 32) return launch_small(I32{}, I1{});
-      return launch_small(I64{}, I1{});
+      return launch_small(DkMax{}, std::integral_constant<int, 1>{});
     }
     if (small_dv_max == 2) {
-      if (small_dk_max == 16) return launch_small(I16{}, I2{});
-      return launch_small(I32{}, I2{});
+      return launch_small(DkMax{}, std::integral_constant<int, 2>{});
     }
-    return launch_small(I16{}, I4{});
+    return launch_small(DkMax{}, std::integral_constant<int, 4>{});
   }
 
   if (recurrent_smem_exceeds_device) {

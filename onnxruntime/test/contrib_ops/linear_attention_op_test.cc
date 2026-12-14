@@ -1889,10 +1889,10 @@ TEST(ContribOpLinearAttentionTest, BFloat16_Cuda) {
 }
 // ===========================================================================
 // Small-state CUDA kernel: one thread per kv head with the [d_k, d_v] state in registers. It is
-// selected when the state fits a DK_MAX x DV_MAX register tile (DK_MAX in {16, 32, 64}, DV_MAX in
-// {1, 2, 4}, DK_MAX * DV_MAX <= 64) and no decode kernel applies. The cases cover every tile,
-// partial blocks of heads, all update rules, both decay layouts, every head-sharing mode, and the
-// Mamba-1 form (d_k = d_state = 16, d_v = 1, one head per channel, q = C and k = B shared).
+// selected for d_k <= 16 and d_v <= 4. The cases cover each register tile (d_v in {1, 2, 4}),
+// partial tiles, partial blocks of heads, all update rules, both decay layouts, every head-sharing
+// mode, and the Mamba-1 form (d_k = d_state = 16, d_v = 1, one head per channel, q = C and k = B
+// shared). One case checks the shape just past the limit, which the generic kernel runs.
 // ===========================================================================
 enum class SmallStateDecay { kNone,
                              kPerHead,
@@ -2013,9 +2013,9 @@ TEST(ContribOpLinearAttentionTest, SmallState_Mamba1SharedQK_Float16_Cuda) {
                                                   /*with_past_state=*/true, 2e-2f);
 }
 
-TEST(ContribOpLinearAttentionTest, SmallState_LinearRule_Dk32Dv2_Cuda) {
+TEST(ContribOpLinearAttentionTest, SmallState_LinearRule_Dk16Dv2_Cuda) {
   RunLinearAttentionSmallStateCudaTest<float>("linear", /*B=*/2, /*q_H=*/5, /*kv_H=*/5, /*n_k=*/5, /*T=*/19,
-                                              /*dk=*/32, /*dv=*/2, SmallStateDecay::kNone,
+                                              /*dk=*/16, /*dv=*/2, SmallStateDecay::kNone,
                                               /*with_past_state=*/true, 1e-3f);
 }
 
@@ -2025,10 +2025,10 @@ TEST(ContribOpLinearAttentionTest, SmallState_GatedRule_PerHeadDecay_Dk16Dv4_Cud
                                               /*with_past_state=*/true, 1e-3f);
 }
 
-// d_k = 64 with T above the decode threshold (16): small-state kernel rather than the decode kernels.
-TEST(ContribOpLinearAttentionTest, SmallState_GatedRule_Dk64Dv1_Cuda) {
+// d_k = 17 is just past the small-state limit, so the generic recurrent kernel runs.
+TEST(ContribOpLinearAttentionTest, SmallState_LimitExceeded_GenericKernel_Cuda) {
   RunLinearAttentionSmallStateCudaTest<float>("gated", /*B=*/1, /*q_H=*/70, /*kv_H=*/70, /*n_k=*/70, /*T=*/21,
-                                              /*dk=*/64, /*dv=*/1, SmallStateDecay::kPerKeyDim,
+                                              /*dk=*/17, /*dv=*/1, SmallStateDecay::kPerKeyDim,
                                               /*with_past_state=*/true, 1e-3f);
 }
 
