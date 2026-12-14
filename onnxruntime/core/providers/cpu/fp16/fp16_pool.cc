@@ -392,6 +392,20 @@ ONNX_CPU_OPERATOR_TYPED_KERNEL(
 #ifndef DISABLE_CONTRIB_OPS
 namespace contrib {
 
+// The NHWC kernels must cover every version the internal NHWC schemas are registered with
+// (internal_nhwc_onnx_schemas.cc) that also has an NCHW fp16 kernel above. NhwcTransformer moves a node
+// to the NHWC domain, where it resolves to the latest NHWC schema that is not newer than the model's
+// ONNX opset, and a kernel without an end version only matches its exact start version.
+ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_EX(
+    MaxPool,
+    kMSInternalNHWCDomain,
+    8, 11,
+    MLFloat16,
+    kCpuExecutionProvider,
+    KernelDefBuilder()
+        .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>()),
+    PoolFp16);
+
 ONNX_OPERATOR_TYPED_KERNEL_EX(
     MaxPool,
     kMSInternalNHWCDomain,
@@ -402,10 +416,20 @@ ONNX_OPERATOR_TYPED_KERNEL_EX(
         .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>()),
     PoolFp16);
 
+ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_EX(
+    AveragePool,
+    kMSInternalNHWCDomain,
+    11, 18,
+    MLFloat16,
+    kCpuExecutionProvider,
+    KernelDefBuilder()
+        .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>()),
+    PoolFp16);
+
 ONNX_OPERATOR_TYPED_KERNEL_EX(
     AveragePool,
     kMSInternalNHWCDomain,
-    11,
+    19,
     MLFloat16,
     kCpuExecutionProvider,
     KernelDefBuilder()
