@@ -2518,7 +2518,7 @@ __global__ void __launch_bounds__(kThreads, 2)
   constexpr int kLen = kHidden / 2;
   constexpr int kKIters = kLen / 128;  // 128 K rows (8 warps x 16) per MMA step
   constexpr int kInjectIters = kLen / kThreads;
-  constexpr int kColBlock = 32;            // 32 rank columns per CTA (4 cols/lane -> 32B full sector/row)
+  constexpr int kColBlock = 32;                  // 32 rank columns per CTA (4 cols/lane -> 32B full sector/row)
   constexpr int kColBlocks = kRank / kColBlock;  // blockIdx.x == kColBlocks is the inject CTA
   constexpr int kDownPre = 2;
   constexpr int64_t K = static_cast<int64_t>(kBranches) * kHidden;

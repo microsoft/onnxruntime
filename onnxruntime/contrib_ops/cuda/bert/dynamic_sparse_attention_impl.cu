@@ -2712,7 +2712,8 @@ __global__ void DsaKvHotCopyKernel(
   uint8_t* dst_value = static_cast<uint8_t*>(m.hot_value);
   const bool base_aligned_16 =
       ((reinterpret_cast<uintptr_t>(src_key) | reinterpret_cast<uintptr_t>(src_value) |
-        reinterpret_cast<uintptr_t>(dst_key) | reinterpret_cast<uintptr_t>(dst_value)) & 15) == 0 &&
+        reinterpret_cast<uintptr_t>(dst_key) | reinterpret_cast<uintptr_t>(dst_value)) &
+       15) == 0 &&
       (row_bytes & 15) == 0;
   const int tid = static_cast<int>(threadIdx.x);
   const int stride = static_cast<int>(blockDim.x);
