@@ -7335,10 +7335,15 @@ TEST(ReductionOpTest, ReduceShared_TwoStage_LargePrimeSize) {
   run_op("ReduceLogSum", 18, expected_log_sum);
 }
 
+#if defined(USE_WEBGPU)
 TEST(ReductionOpTest, ReduceProd_LargeInput_NoPartialOverflow) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
   // 4096 elements whose overall product is 1.0 (2^-64 * 2^128 * 2^-64), but contiguous 1024-element
-  // partitions would overflow float32 to +inf on [1024, 1152). Verifies ReduceProd stays on the
-  // single-stage path and produces the exact finite product.
+  // partitions would overflow float32 to +inf on [1024, 1152). Verifies WebGPU ReduceProd stays on
+  // the strided single-stage path and produces the exact finite product.
   constexpr int64_t kCount = 4096;
   std::vector<float> data(kCount, 1.0f);
   for (int64_t i = 0; i < 64; ++i) {
@@ -7353,10 +7358,9 @@ TEST(ReductionOpTest, ReduceProd_LargeInput_NoPartialOverflow) {
   test.AddInput<float>("data", {1, kCount}, data);
   test.AddInput<int64_t>("axes", {1}, {1}, true);
   test.AddOutput<float>("reduced", {1, 1}, {1.0f});
-  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  test.ConfigEp(std::move(provider)).RunWithConfig();
 }
 
-#if defined(USE_WEBGPU)
 TEST(ReductionOpTest, ReduceShared_Float32_SignedCancellation_StaysSingleStage) {
   // Signed f32 reductions (Sum, Mean, LogSum) stay on the strided single-stage path so
   // contiguous partitioning cannot introduce spurious partial overflow or cross-lane cancellation loss.
@@ -7410,11 +7414,14 @@ TEST(ReductionOpTest, ReduceShared_Float32_SignedCancellation_StaysSingleStage) 
     test.ConfigEp(std::move(provider)).RunWithConfig();
   }
 }
-#endif
 
 TEST(ReductionOpTest, ReduceShared_TwoStage_Float16_NoIntermediateOverflow) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
   // 16384 elements of 10.0f: each of the 16 ReduceL2 partitions sums 1024 * 100 = 102400 (> f16 max 65504),
-  // while the final L2 norm sqrt(1638400) = 1280.0 is exact in f16. Verifies the Stage 1 -> Stage 2
+  // while the final L2 norm sqrt(1638400) = 1280.0 is exact in f16. Verifies the WebGPU Stage 1 -> Stage 2
   // partial buffer stays in f32 for f16 inputs.
   constexpr int64_t kCount = 16384;
   std::vector<MLFloat16> data(kCount, MLFloat16(10.0f));
@@ -7423,10 +7430,9 @@ TEST(ReductionOpTest, ReduceShared_TwoStage_Float16_NoIntermediateOverflow) {
   test.AddInput<MLFloat16>("data", {1, kCount}, data);
   test.AddInput<int64_t>("axes", {2}, {0, 1}, true);
   test.AddOutput<MLFloat16>("reduced", {1, 1}, {MLFloat16(1280.0f)});
-  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  test.ConfigEp(std::move(provider)).RunWithConfig();
 }
 
-#if defined(USE_WEBGPU)
 TEST(ReductionOpTest, ReduceSharedWebGpu_SegmentedAndSpareWorkgroups) {
   // 2-stage path (ReduceL1) over segmented storage buffers (32764 B / 8192 B = 4 segments;
   // 5 buffers <= WebGPU min 8) with 7 partial workgroups reshaped to 3x3 (2 spare workgroups),
