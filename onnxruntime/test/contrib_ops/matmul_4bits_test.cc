@@ -1788,7 +1788,7 @@ TEST(MatMulNBits, Fp16_Int4_PrepackedSm90BlockSize32Rejected) {
 // MatMulNBitsSm90ValidationTest in test/contrib_ops/cuda_kernels/matmul_nbits_sm90_validation_test.cc
 // (see the comment there for why that coverage lives in a separate translation unit).
 
-#ifdef USE_CUDA
+#if defined(USE_CUDA) && !defined(USE_CUDA_MINIMAL)
 TEST(MatMulNBits, DirectScaleExperimentSelection) {
   using contrib::cuda::SelectMatMul4BitsM1DirectUnroll;
   EXPECT_EQ(SelectMatMul4BitsM1DirectUnroll(0, 1024, 3072, 32, false), 0);
@@ -1844,7 +1844,7 @@ TEST(MatMulNBits, Fp16_Int4_DirectScaleExperiment) {
 }
 #endif
 
-#ifdef USE_CUDA
+#if defined(USE_CUDA) && !defined(USE_CUDA_MINIMAL)
 TEST(MatMulNBits, Cuda_DirectScaleExperimentFallbacks) {
   if (!DefaultCudaExecutionProvider()) {
     GTEST_SKIP() << "CUDA execution provider unavailable";
