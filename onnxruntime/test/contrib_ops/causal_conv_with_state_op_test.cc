@@ -419,26 +419,26 @@ TEST(CausalConvWithStateTest, PackedChannelsExtendedHistory) {
 
 // Lengths 16, 17 and 24 select CausalConvProjectionTiledK4Kernel (kernel 4, dilation 1, history 4):
 // two full eight-position tiles, a partial trailing tile, and three full tiles. 130 channels spans a full and a
-// partial 128-channel block. Positive capacities cover the captured rows in the tiled path and in
-// the per-position short-K4 path (lengths 1..8), including capacity above the sequence length.
+// partial 128-channel block. Capacity 16 covers both capture tiles and trailing zero rows in
+// the short tiled and per-position K4 paths.
 TEST(CausalConvWithStateTest, PackedChannelsTiledK4AndCapture) {
   for (int length : {16, 17, 24}) {
     for (bool state_last : {false, true}) {
       for (bool past : {false, true}) {
         for (int channels : {7, 130}) {
-          TestPackedChannelHistory<float>(length, state_last, past, true, true, 1, 0, channels);
-          TestPackedChannelHistory<MLFloat16>(length, state_last, past, false, true, 1, 7, channels);
-          TestPackedChannelHistory<BFloat16>(length, state_last, past, true, false, 1, 8, channels);
+          TestPackedChannelHistory<float>(length, state_last, past, true, true, 1, 16, channels);
+          TestPackedChannelHistory<MLFloat16>(length, state_last, past, false, true, 1, 16, channels);
+          TestPackedChannelHistory<BFloat16>(length, state_last, past, true, false, 1, 16, channels);
         }
       }
     }
   }
-  for (int length : {1, 3, 8}) {
+  for (int length : {1, 3, 8, 12}) {
     for (bool state_last : {false, true}) {
       for (bool past : {false, true}) {
-        TestPackedChannelHistory<float>(length, state_last, past, true, true, 1, 2);
-        TestPackedChannelHistory<MLFloat16>(length, state_last, past, false, true, 1, 8, 130);
-        TestPackedChannelHistory<BFloat16>(length, state_last, past, true, false, 1, 7);
+        TestPackedChannelHistory<float>(length, state_last, past, true, true, 1, 16);
+        TestPackedChannelHistory<MLFloat16>(length, state_last, past, false, true, 1, 16, 130);
+        TestPackedChannelHistory<BFloat16>(length, state_last, past, true, false, 1, 16);
       }
     }
   }
@@ -3418,6 +3418,18 @@ TEST(ContribOpVarlenCausalConvWithStateTest, StateUpdateCapacityIsBounded) {
   tester.AddOutput<float>("final_state", {1, 1, 1}, {1.0f});
   tester.AddOutput<float>("state_update", {1, 33, 1}, std::vector<float>(33, 0.0f));
   tester.Run(OpTester::ExpectResult::kExpectFailure, "state_update_capacity must be in [0, 32]");
+}
+
+TEST(ContribOpVarlenCausalConvWithStateTest, StateUpdateCapacity15WideBlock) {
+  VarlenCausalConvCase c;
+  c.seq_lens = {16, 12};
+  c.channels = 8;
+  c.kernel_size = 4;
+  c.with_initial_state = true;
+  c.state_update_capacity = 15;
+  c.capture_count = {15, 11};
+  c.verify_compact_replay = true;
+  RunVarlenCausalConvCase(c);
 }
 
 TEST(ContribOpVarlenCausalConvWithStateTest, CpuFloatFp16Bf16RaggedDilationAndCompactCapture) {
