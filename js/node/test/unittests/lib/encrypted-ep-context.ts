@@ -5,8 +5,9 @@ import assert from 'assert';
 import { createCipheriv, createDecipheriv, randomBytes } from 'crypto';
 import { readFileSync } from 'fs';
 import * as path from 'path';
-import { InferenceSession, Tensor } from 'onnxruntime-common';
+import { InferenceSession, registerBackend, Tensor } from 'onnxruntime-common';
 
+import { onnxruntimeBackend } from '../../../lib/backend';
 import { binding, initOrt } from '../../../lib/binding';
 
 const pluginPath = process.env.ORT_ENCRYPTION_PLUGIN_LIBRARY;
@@ -25,6 +26,7 @@ describe('Encrypted external EPContext inference', () => {
     assert(register, 'Rebuild with ORT_NODEJS_TEST_EP_CONTEXT=ON to run this test.');
     initOrt();
     register(pluginPath);
+    registerBackend('example_ep', onnxruntimeBackend, 100);
 
     // This is an already-compiled external EPContext model, not an input Mul graph.
     const fixture = readFileSync(path.join(__dirname, '../../testdata/encrypted-ep-context-mul.onnx.base64'), 'utf8');
