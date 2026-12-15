@@ -7,6 +7,7 @@ import base64
 import functools
 import itertools
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2903,9 +2904,6 @@ for out in outputs:
 
     def test_cptc_moe_var_per_expert_full_gpu_and_offload(self):
         """Verify kPackedTypeCptcInt8Var (141) per-expert variable-rate CPTC in full-GPU and offload modes."""
-        import struct
-        from onnx import numpy_helper
-
         rng = np.random.default_rng(5158)
         fc1_rates = [2, 2.5, 3, 3.5, 4, 1, 5, 6]
         fc2_rates = [4, 3.5, 3, 2.5, 2, 3, 4, 2.5]
@@ -2924,7 +2922,7 @@ for out in outputs:
             pos = data_start
             tbl = bytearray()
             chunks = []
-            for s, r in zip(slabs, rates):
+            for s, r in zip(slabs, rates, strict=True):
                 flat = np.ascontiguousarray(s, dtype=np.uint8).ravel()
                 tbl.extend(struct.pack("<QIBBH", pos, flat.size, _cptc_type(r), _bits_code(r), 0))
                 chunks.append(flat)
@@ -2944,8 +2942,12 @@ for out in outputs:
             sg, wg = _make_cptc_moe_bank(rng, 1, fc1_rates[e], self.hidden, self.inter)
             su, wu = _make_cptc_moe_bank(rng, 1, fc1_rates[e], self.hidden, self.inter)
             sd, wd = _make_cptc_moe_bank(rng, 1, fc2_rates[e], self.inter, self.hidden)
-            g_slabs.append(sg[0]); u_slabs.append(su[0]); d_slabs.append(sd[0])
-            g_dense.append(wg[0]); u_dense.append(wu[0]); d_dense.append(wd[0])
+            g_slabs.append(sg[0])
+            u_slabs.append(su[0])
+            d_slabs.append(sd[0])
+            g_dense.append(wg[0])
+            u_dense.append(wu[0])
+            d_dense.append(wd[0])
 
         g_var = _pack_var(g_slabs, fc1_rates, self.hidden, self.inter)
         u_var = _pack_var(u_slabs, fc1_rates, self.hidden, self.inter)
@@ -2960,16 +2962,18 @@ for out in outputs:
             inits = []
             if as_initializers:
                 inits = [
-                    numpy_helper.from_array(g_var, "G"),
-                    numpy_helper.from_array(u_var, "U"),
-                    numpy_helper.from_array(d_var, "D"),
+                    onnx.numpy_helper.from_array(g_var, "G"),
+                    onnx.numpy_helper.from_array(u_var, "U"),
+                    onnx.numpy_helper.from_array(d_var, "D"),
                 ]
             else:
-                inputs.extend([
-                    helper.make_tensor_value_info("G", TensorProto.UINT8, [None]),
-                    helper.make_tensor_value_info("U", TensorProto.UINT8, [None]),
-                    helper.make_tensor_value_info("D", TensorProto.UINT8, [None]),
-                ])
+                inputs.extend(
+                    [
+                        helper.make_tensor_value_info("G", TensorProto.UINT8, [None]),
+                        helper.make_tensor_value_info("U", TensorProto.UINT8, [None]),
+                        helper.make_tensor_value_info("D", TensorProto.UINT8, [None]),
+                    ]
+                )
             nodes = [
                 helper.make_node("Cast", ["X_f32"], ["X"], to=dtype),
                 helper.make_node("Cast", ["R_f32"], ["R"], to=dtype),

@@ -5588,29 +5588,29 @@ void MoEPackedOffloadState::PostMappedNonResidentPrefetch() const {
                         owner->var_expert_down_bytes[idx]});
     }
   } else {
-  for (int e = 0; e < owner->num_experts;) {
-    if (skip_expert(e)) {
-      ++e;
-      continue;
+    for (int e = 0; e < owner->num_experts;) {
+      if (skip_expert(e)) {
+        ++e;
+        continue;
+      }
+      int end_e = e + 1;
+      while (end_e < owner->num_experts && !skip_expert(end_e)) {
+        ++end_e;
+      }
+      const size_t span = static_cast<size_t>(end_e - e);
+      if (fused_host) {
+        ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(e) * owner->host_gate_exp_stride),
+                          span * owner->host_gate_exp_stride});
+      } else {
+        ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(e) * owner->host_gate_exp_stride),
+                          span * owner->gate_exp_bytes});
+        ranges.push_back({const_cast<uint8_t*>(owner->host_up_w + static_cast<size_t>(e) * owner->host_up_exp_stride),
+                          span * owner->up_exp_bytes});
+      }
+      ranges.push_back({const_cast<uint8_t*>(owner->host_down_w + static_cast<size_t>(e) * owner->down_exp_bytes),
+                        span * owner->down_exp_bytes});
+      e = end_e;
     }
-    int end_e = e + 1;
-    while (end_e < owner->num_experts && !skip_expert(end_e)) {
-      ++end_e;
-    }
-    const size_t span = static_cast<size_t>(end_e - e);
-    if (fused_host) {
-      ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(e) * owner->host_gate_exp_stride),
-                        span * owner->host_gate_exp_stride});
-    } else {
-      ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(e) * owner->host_gate_exp_stride),
-                        span * owner->gate_exp_bytes});
-      ranges.push_back({const_cast<uint8_t*>(owner->host_up_w + static_cast<size_t>(e) * owner->host_up_exp_stride),
-                        span * owner->up_exp_bytes});
-    }
-    ranges.push_back({const_cast<uint8_t*>(owner->host_down_w + static_cast<size_t>(e) * owner->down_exp_bytes),
-                      span * owner->down_exp_bytes});
-    e = end_e;
-  }
   }
   if (!ranges.empty()) {
     MoEPackedMappedPrefetchService::Instance().Post(
@@ -7899,89 +7899,89 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
               st->d_res_down_scales.get(), slot_dn_sc.data(), slot_dn_sc.size() * sizeof(float), cudaMemcpyHostToDevice)));
         }
       } else {
-      const bool want_elastic_vmm =
-          (st->core_slots < st->resident_slots) &&
-          onnxruntime::cuda::CudaDriverVmmApi::Instance().available;
-      if (want_elastic_vmm) {
-        const size_t bank_slot_bytes[3] = {st->gate_exp_bytes, st->up_exp_bytes, st->down_exp_bytes};
-        auto vmm = onnxruntime::cuda::CudaVmmMultiBankBuffer::TryCreate(
-            st->device_id, bank_slot_bytes, 3, st->max_physical_slots, st->core_slots,
-            st->session_controller ? st->session_controller->BudgetAccount() : nullptr);
-        if (vmm) {
-          st->gpu_gate_bank = vmm->BankPtr(0);
-          st->gpu_up_bank = vmm->BankPtr(1);
-          st->gpu_down_bank = vmm->BankPtr(2);
-          st->vmm_resident_buf = std::move(vmm);
+        const bool want_elastic_vmm =
+            (st->core_slots < st->resident_slots) &&
+            onnxruntime::cuda::CudaDriverVmmApi::Instance().available;
+        if (want_elastic_vmm) {
+          const size_t bank_slot_bytes[3] = {st->gate_exp_bytes, st->up_exp_bytes, st->down_exp_bytes};
+          auto vmm = onnxruntime::cuda::CudaVmmMultiBankBuffer::TryCreate(
+              st->device_id, bank_slot_bytes, 3, st->max_physical_slots, st->core_slots,
+              st->session_controller ? st->session_controller->BudgetAccount() : nullptr);
+          if (vmm) {
+            st->gpu_gate_bank = vmm->BankPtr(0);
+            st->gpu_up_bank = vmm->BankPtr(1);
+            st->gpu_down_bank = vmm->BankPtr(2);
+            st->vmm_resident_buf = std::move(vmm);
+          }
         }
-      }
-      if (!st->vmm_resident_buf) {
-        st->core_slots = st->resident_slots;
-        const size_t total_gate = static_cast<size_t>(st->resident_slots) * st->gate_exp_bytes;
-        const size_t total_up = static_cast<size_t>(st->resident_slots) * st->up_exp_bytes;
-        const size_t total_down = static_cast<size_t>(st->resident_slots) * st->down_exp_bytes;
-        const std::string vmm_env = GetEnvironmentVar("ORT_MOE_PACKED_ENABLE_VMM");
-        const bool allow_vmm =
-            !plan.part_of_shared_weight_group && (vmm_env != "0") && (st->resident_slots < st->num_experts);
-        auto banks = allow_vmm ? std::make_shared<MoEPackedVmmWeights>() : nullptr;
-        if (banks &&
-            banks->gate.Allocate(GetDeviceId(), total_gate) &&
-            banks->up.Allocate(GetDeviceId(), total_up) &&
-            banks->down.Allocate(GetDeviceId(), total_down)) {
-          st->gpu_gate_bank = banks->gate.Data();
-          st->gpu_up_bank = banks->up.Data();
-          st->gpu_down_bank = banks->down.Data();
-          st->vmm_weights = std::move(banks);
-        } else {
-          banks.reset();
-          st->gpu_resident_buf = IAllocator::MakeUniquePtr<uint8_t>(alloc, total_gate + total_up + total_down, false, nullptr);
-          st->gpu_gate_bank = st->gpu_resident_buf.get();
-          st->gpu_up_bank = st->gpu_gate_bank + total_gate;
-          st->gpu_down_bank = st->gpu_up_bank + total_up;
+        if (!st->vmm_resident_buf) {
+          st->core_slots = st->resident_slots;
+          const size_t total_gate = static_cast<size_t>(st->resident_slots) * st->gate_exp_bytes;
+          const size_t total_up = static_cast<size_t>(st->resident_slots) * st->up_exp_bytes;
+          const size_t total_down = static_cast<size_t>(st->resident_slots) * st->down_exp_bytes;
+          const std::string vmm_env = GetEnvironmentVar("ORT_MOE_PACKED_ENABLE_VMM");
+          const bool allow_vmm =
+              !plan.part_of_shared_weight_group && (vmm_env != "0") && (st->resident_slots < st->num_experts);
+          auto banks = allow_vmm ? std::make_shared<MoEPackedVmmWeights>() : nullptr;
+          if (banks &&
+              banks->gate.Allocate(GetDeviceId(), total_gate) &&
+              banks->up.Allocate(GetDeviceId(), total_up) &&
+              banks->down.Allocate(GetDeviceId(), total_down)) {
+            st->gpu_gate_bank = banks->gate.Data();
+            st->gpu_up_bank = banks->up.Data();
+            st->gpu_down_bank = banks->down.Data();
+            st->vmm_weights = std::move(banks);
+          } else {
+            banks.reset();
+            st->gpu_resident_buf = IAllocator::MakeUniquePtr<uint8_t>(alloc, total_gate + total_up + total_down, false, nullptr);
+            st->gpu_gate_bank = st->gpu_resident_buf.get();
+            st->gpu_up_bank = st->gpu_gate_bank + total_gate;
+            st->gpu_down_bank = st->gpu_up_bank + total_up;
+          }
         }
-      }
 
-      std::vector<int32_t> permanent_uploaded;
-      permanent_uploaded.reserve(static_cast<size_t>(st->core_slots));
-      std::vector<float> slot_gu_sc;
-      std::vector<float> slot_dn_sc;
-      if (!st->host_gate_up_scales.empty()) slot_gu_sc.assign(static_cast<size_t>(st->resident_slots), 1.0f);
-      if (!st->host_down_scales.empty()) slot_dn_sc.assign(static_cast<size_t>(st->resident_slots), 1.0f);
+        std::vector<int32_t> permanent_uploaded;
+        permanent_uploaded.reserve(static_cast<size_t>(st->core_slots));
+        std::vector<float> slot_gu_sc;
+        std::vector<float> slot_dn_sc;
+        if (!st->host_gate_up_scales.empty()) slot_gu_sc.assign(static_cast<size_t>(st->resident_slots), 1.0f);
+        if (!st->host_down_scales.empty()) slot_dn_sc.assign(static_cast<size_t>(st->resident_slots), 1.0f);
 
-      for (int32_t s = 0; s < st->resident_slots; ++s) {
-        const int32_t exp = st->slot_to_expert[static_cast<size_t>(s)];
-        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
-            st->gpu_gate_bank + static_cast<size_t>(s) * st->gate_exp_bytes,
-            st->host_gate_w + static_cast<size_t>(exp) * st->host_gate_exp_stride,
-            st->gate_exp_bytes, cudaMemcpyHostToDevice)));
-        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
-            st->gpu_up_bank + static_cast<size_t>(s) * st->up_exp_bytes,
-            st->host_up_w + static_cast<size_t>(exp) * st->host_up_exp_stride,
-            st->up_exp_bytes, cudaMemcpyHostToDevice)));
-        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
-            st->gpu_down_bank + static_cast<size_t>(s) * st->down_exp_bytes,
-            st->host_down_w + static_cast<size_t>(exp) * st->down_exp_bytes,
-            st->down_exp_bytes, cudaMemcpyHostToDevice)));
-        if (!slot_gu_sc.empty()) slot_gu_sc[static_cast<size_t>(s)] = st->host_gate_up_scales[static_cast<size_t>(exp)];
-        if (!slot_dn_sc.empty()) slot_dn_sc[static_cast<size_t>(s)] = st->host_down_scales[static_cast<size_t>(exp)];
-        if (s < st->core_slots) permanent_uploaded.push_back(exp);
-      }
-      if (!slot_gu_sc.empty()) {
-        st->d_res_gate_up_scales = IAllocator::MakeUniquePtr<float>(alloc, slot_gu_sc.size(), false, nullptr);
-        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
-            st->d_res_gate_up_scales.get(), slot_gu_sc.data(),
-            slot_gu_sc.size() * sizeof(float), cudaMemcpyHostToDevice)));
-      }
-      if (!slot_dn_sc.empty()) {
-        st->d_res_down_scales = IAllocator::MakeUniquePtr<float>(alloc, slot_dn_sc.size(), false, nullptr);
-        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
-            st->d_res_down_scales.get(), slot_dn_sc.data(),
-            slot_dn_sc.size() * sizeof(float), cudaMemcpyHostToDevice)));
-      }
-      const bool bounded_host_evict =
-          plan.use_file_backing && plan.host_cache_slots < st->num_experts - st->core_slots;
-      if (!permanent_uploaded.empty() && (!st->is_adaptive || st->vmm_resident_buf != nullptr || bounded_host_evict)) {
-        onnxruntime::cuda::QMoESessionController::EvictUploadedHostPages(offload_source_desc_, permanent_uploaded);
-      }
+        for (int32_t s = 0; s < st->resident_slots; ++s) {
+          const int32_t exp = st->slot_to_expert[static_cast<size_t>(s)];
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
+              st->gpu_gate_bank + static_cast<size_t>(s) * st->gate_exp_bytes,
+              st->host_gate_w + static_cast<size_t>(exp) * st->host_gate_exp_stride,
+              st->gate_exp_bytes, cudaMemcpyHostToDevice)));
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
+              st->gpu_up_bank + static_cast<size_t>(s) * st->up_exp_bytes,
+              st->host_up_w + static_cast<size_t>(exp) * st->host_up_exp_stride,
+              st->up_exp_bytes, cudaMemcpyHostToDevice)));
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
+              st->gpu_down_bank + static_cast<size_t>(s) * st->down_exp_bytes,
+              st->host_down_w + static_cast<size_t>(exp) * st->down_exp_bytes,
+              st->down_exp_bytes, cudaMemcpyHostToDevice)));
+          if (!slot_gu_sc.empty()) slot_gu_sc[static_cast<size_t>(s)] = st->host_gate_up_scales[static_cast<size_t>(exp)];
+          if (!slot_dn_sc.empty()) slot_dn_sc[static_cast<size_t>(s)] = st->host_down_scales[static_cast<size_t>(exp)];
+          if (s < st->core_slots) permanent_uploaded.push_back(exp);
+        }
+        if (!slot_gu_sc.empty()) {
+          st->d_res_gate_up_scales = IAllocator::MakeUniquePtr<float>(alloc, slot_gu_sc.size(), false, nullptr);
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
+              st->d_res_gate_up_scales.get(), slot_gu_sc.data(),
+              slot_gu_sc.size() * sizeof(float), cudaMemcpyHostToDevice)));
+        }
+        if (!slot_dn_sc.empty()) {
+          st->d_res_down_scales = IAllocator::MakeUniquePtr<float>(alloc, slot_dn_sc.size(), false, nullptr);
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
+              st->d_res_down_scales.get(), slot_dn_sc.data(),
+              slot_dn_sc.size() * sizeof(float), cudaMemcpyHostToDevice)));
+        }
+        const bool bounded_host_evict =
+            plan.use_file_backing && plan.host_cache_slots < st->num_experts - st->core_slots;
+        if (!permanent_uploaded.empty() && (!st->is_adaptive || st->vmm_resident_buf != nullptr || bounded_host_evict)) {
+          onnxruntime::cuda::QMoESessionController::EvictUploadedHostPages(offload_source_desc_, permanent_uploaded);
+        }
       }
     }
 
