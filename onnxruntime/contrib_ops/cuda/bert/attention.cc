@@ -303,7 +303,10 @@ Status Attention<T>::ComputeInternal(OpKernelContext* context) const {
   if (cudnn_sdpa_supported ||
       (use_memory_efficient_attention &&
        parameters.mask_type == AttentionMaskType::MASK_1D_KEY_SEQ_LEN_START)) {
-    ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.allocator));
+    data.allocator = Info().GetAllocator(OrtMemType::OrtMemTypeDefault);
+    if (!data.allocator) {
+      ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.allocator));
+    }
   }
   if (cudnn_sdpa_supported) {
     data.kernel_type = AttentionKernelType::AttentionKernel_CudnnFlashAttention;

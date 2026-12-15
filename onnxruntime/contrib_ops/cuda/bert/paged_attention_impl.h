@@ -71,6 +71,16 @@ Status LaunchPrepareCudnnBlockTable(const int32_t* block_table, int32_t* cudnn_b
                                     size_t element_count, int batch_size,
                                     int max_num_blocks_per_seq, int block_size,
                                     cudaStream_t stream);
+// Device-side tree_parent_ids validation, which a replayed CUDA graph relies on because the host check of eager runs
+// is skipped there. LaunchClassifyTreeRows sets tree_row_invalid[b] to 1 for a malformed sequence and 0 otherwise;
+// such a sequence stores no K/V (PagedAttentionData::tree_row_invalid) and LaunchMaskInvalidTreeRowOutputs writes
+// NaN to its output rows.
+Status LaunchClassifyTreeRows(const int32_t* tree_parent_ids, const int32_t* cumulative_seqlens_q,
+                              int32_t* tree_row_invalid, int batch_size, int token_count, cudaStream_t stream);
+template <typename T>
+Status LaunchMaskInvalidTreeRowOutputs(T* output, const int32_t* tree_row_invalid,
+                                       const int32_t* cumulative_seqlens_q, int batch_size,
+                                       int v_hidden_size, cudaStream_t stream);
 // Paged decode backend sizing helpers, used by paged_attention.cc to test eligibility (the kernel
 // needs more dynamic shared memory than the device provides for very wide heads) and to size the
 // split-KV workspaces.

@@ -193,7 +193,10 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
                                            const int32_t* __restrict__ page_table = nullptr,
                                            int main_capacity = 0,
                                            const int8_t* __restrict__ fallback_key = nullptr,
-                                           const int8_t* __restrict__ fallback_value = nullptr) {
+                                           const int8_t* __restrict__ fallback_value = nullptr,
+                                           const __nv_bfloat16* __restrict__ output_gate = nullptr,
+                                           InlineQPrepParams q_prep = {},
+                                           int rotary_pos = -1) {
   float ks[8];
   float vs[8];
 #pragma unroll
@@ -208,6 +211,42 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
     for (int j = 0; j < 8; ++j) {
       const int64_t q_idx = static_cast<int64_t>(h) * kHeadDim + lane + j * 32;
       q[j] = query_fp16 ? __half2float(query_h[q_idx]) : __bfloat162float(query[q_idx]);
+    }
+    if constexpr (!kSplitK) {
+      if (q_prep.q_norm_weight != nullptr) {
+        float sq = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sq += q[j] * q[j];
+#pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, delta);
+        const float inv_rms = rsqrtf(sq * (1.0f / static_cast<float>(kHeadDim)) + q_prep.qk_norm_epsilon);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int d = lane + j * 32;
+          const float w = q_prep.norm_fp32
+                              ? reinterpret_cast<const float*>(q_prep.q_norm_weight)[d]
+                              : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(q_prep.q_norm_weight)[d]);
+          q[j] = q[j] * inv_rms * w;
+        }
+      }
+      if (q_prep.rotary_dim > 0 && rotary_pos >= 0 && rotary_pos < q_prep.rotary_max_position) {
+        const int half_rot = q_prep.rotary_dim >> 1;
+        const int half_j = half_rot >> 5;  // rotary_dim in {64, 128, 256} -> half_j in {1, 2, 4}
+        const int64_t cache_row = static_cast<int64_t>(rotary_pos) * half_rot;
+        for (int j = 0; j < half_j; ++j) {
+          const int64_t cache_idx = cache_row + j * 32 + lane;
+          const float c = q_prep.rotary_fp32
+                              ? reinterpret_cast<const float*>(q_prep.cos_cache)[cache_idx]
+                              : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(q_prep.cos_cache)[cache_idx]);
+          const float s = q_prep.rotary_fp32
+                              ? reinterpret_cast<const float*>(q_prep.sin_cache)[cache_idx]
+                              : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(q_prep.sin_cache)[cache_idx]);
+          const float a = q[j];
+          const float b = q[j + half_j];
+          q[j] = a * c - b * s;
+          q[j + half_j] = b * c + a * s;
+        }
+      }
     }
     float numerator[8] = {};
     float maximum = -FLT_MAX;
@@ -274,7 +313,12 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const int d = lane + j * 32;
-        output[static_cast<int64_t>(h) * kHeadDim + d] = __float2bfloat16_rn(numerator[j] * inverse);
+        const int64_t out_off = static_cast<int64_t>(h) * kHeadDim + d;
+        float v = numerator[j] * inverse;
+        if (output_gate != nullptr) {
+          v *= SigmoidGate(__bfloat162float(output_gate[out_off]));
+        }
+        output[out_off] = __float2bfloat16_rn(v);
       }
     }
   }
@@ -312,7 +356,9 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     const int32_t* __restrict__ page_table = nullptr,
     int kv_stride_capacity = 0,
     const int8_t* __restrict__ fallback_key = nullptr,
-    const int8_t* __restrict__ fallback_value = nullptr) {
+    const int8_t* __restrict__ fallback_value = nullptr,
+    const __nv_bfloat16* __restrict__ output_gate = nullptr,
+    InlineQPrepParams q_prep = {}) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) unsigned char smem_raw[];
   constexpr int kKVStages = kTwoBufferSmem ? 1 : 2;
@@ -376,12 +422,110 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   // head, or when a value_scale is not finite. A finite value_scale above kInt8TcMaxValueScale only arms the check of
   // the probability depth after the tile loop.
   const __nv_bfloat16* query_group = query + (static_cast<int64_t>(row) * num_heads + kv_head * group) * kHeadDim;
+  const int rotary_pos = (!kSplitK && q_prep.rotary_dim > 0)
+                             ? (q_prep.position_ids != nullptr ? static_cast<int>(q_prep.position_ids[row])
+                                                               : query_position)
+                             : -1;
   bool needs_fp32 = false;
   bool large_value_scale = false;
   {
     const int chunk = tid & 31;
     const float4 k0 = *reinterpret_cast<const float4*>(key_scale + kv_head * kHeadDim + chunk * 8);
     const float4 k1 = *reinterpret_cast<const float4*>(key_scale + kv_head * kHeadDim + chunk * 8 + 4);
+    float qn[8];
+    float cs[8];
+    float sn[8];
+    const bool do_inline_norm = !kSplitK && q_prep.q_norm_weight != nullptr;
+    const bool do_inline_rotary =
+        !kSplitK && q_prep.rotary_dim > 0 && rotary_pos >= 0 && rotary_pos < q_prep.rotary_max_position;
+    const int half_lanes = do_inline_rotary ? ((q_prep.rotary_dim >> 1) >> 3) : 0;
+    if (do_inline_norm) {
+      if (q_prep.norm_fp32) {
+        const float4 w0 = *reinterpret_cast<const float4*>(
+            reinterpret_cast<const float*>(q_prep.q_norm_weight) + chunk * 8);
+        const float4 w1 = *reinterpret_cast<const float4*>(
+            reinterpret_cast<const float*>(q_prep.q_norm_weight) + chunk * 8 + 4);
+        qn[0] = w0.x;
+        qn[1] = w0.y;
+        qn[2] = w0.z;
+        qn[3] = w0.w;
+        qn[4] = w1.x;
+        qn[5] = w1.y;
+        qn[6] = w1.z;
+        qn[7] = w1.w;
+      } else {
+        const uint4 w = *reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(q_prep.q_norm_weight) + chunk * 8);
+        const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.x));
+        const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
+        const float2 w45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.z));
+        const float2 w67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.w));
+        qn[0] = w01.x;
+        qn[1] = w01.y;
+        qn[2] = w23.x;
+        qn[3] = w23.y;
+        qn[4] = w45.x;
+        qn[5] = w45.y;
+        qn[6] = w67.x;
+        qn[7] = w67.y;
+      }
+    }
+    if (do_inline_rotary && chunk < 2 * half_lanes) {
+      const int half_rot = q_prep.rotary_dim >> 1;
+      const int cache_col = (chunk < half_lanes ? chunk : chunk - half_lanes) * 8;
+      const int64_t cache_off = static_cast<int64_t>(rotary_pos) * half_rot + cache_col;
+      if (q_prep.rotary_fp32) {
+        const float4 c0 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.cos_cache) + cache_off);
+        const float4 c1 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.cos_cache) + cache_off + 4);
+        const float4 s0 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.sin_cache) + cache_off);
+        const float4 s1 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.sin_cache) + cache_off + 4);
+        cs[0] = c0.x;
+        cs[1] = c0.y;
+        cs[2] = c0.z;
+        cs[3] = c0.w;
+        cs[4] = c1.x;
+        cs[5] = c1.y;
+        cs[6] = c1.z;
+        cs[7] = c1.w;
+        sn[0] = s0.x;
+        sn[1] = s0.y;
+        sn[2] = s0.z;
+        sn[3] = s0.w;
+        sn[4] = s1.x;
+        sn[5] = s1.y;
+        sn[6] = s1.z;
+        sn[7] = s1.w;
+      } else {
+        const uint4 cu = *reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(q_prep.cos_cache) + cache_off);
+        const uint4 su = *reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(q_prep.sin_cache) + cache_off);
+        const float2 c01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cu.x));
+        const float2 c23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cu.y));
+        const float2 c45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cu.z));
+        const float2 c67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cu.w));
+        const float2 s01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.x));
+        const float2 s23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.y));
+        const float2 s45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.z));
+        const float2 s67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.w));
+        cs[0] = c01.x;
+        cs[1] = c01.y;
+        cs[2] = c23.x;
+        cs[3] = c23.y;
+        cs[4] = c45.x;
+        cs[5] = c45.y;
+        cs[6] = c67.x;
+        cs[7] = c67.y;
+        sn[0] = s01.x;
+        sn[1] = s01.y;
+        sn[2] = s23.x;
+        sn[3] = s23.y;
+        sn[4] = s45.x;
+        sn[5] = s45.y;
+        sn[6] = s67.x;
+        sn[7] = s67.y;
+      }
+    }
     if (tid < kHeadDim / 4) {
       const float4 v = *reinterpret_cast<const float4*>(value_scale + kv_head * kHeadDim + tid * 4);
       needs_fp32 = !(fabsf(v.x) <= FLT_MAX) || !(fabsf(v.y) <= FLT_MAX) || !(fabsf(v.z) <= FLT_MAX) ||
@@ -414,10 +558,31 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
                                       : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
         const float2 q67 = query_fp16 ? __half22float2(*reinterpret_cast<const __half2*>(&q.w))
                                       : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.w));
-        const __half2 h01 = to_half2(q01.x * k0.x, q01.y * k0.y);
-        const __half2 h23 = to_half2(q23.x * k0.z, q23.y * k0.w);
-        const __half2 h45 = to_half2(q45.x * k1.x, q45.y * k1.y);
-        const __half2 h67 = to_half2(q67.x * k1.z, q67.y * k1.w);
+        float qv[8] = {q01.x, q01.y, q23.x, q23.y, q45.x, q45.y, q67.x, q67.y};
+        if (do_inline_norm) {
+          float sq = 0.0f;
+#pragma unroll
+          for (int m = 0; m < 8; ++m) sq += qv[m] * qv[m];
+#pragma unroll
+          for (int offset = 16; offset > 0; offset >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, offset);
+          const float inv_rms = rsqrtf(sq * (1.0f / static_cast<float>(kHeadDim)) + q_prep.qk_norm_epsilon);
+#pragma unroll
+          for (int m = 0; m < 8; ++m) qv[m] = qv[m] * inv_rms * qn[m];
+        }
+        if (do_inline_rotary) {
+          const float sgn = chunk < half_lanes ? -1.0f : 1.0f;
+#pragma unroll
+          for (int m = 0; m < 8; ++m) {
+            const float partner = __shfl_xor_sync(0xffffffffu, qv[m], half_lanes);
+            if (chunk < 2 * half_lanes) {
+              qv[m] = qv[m] * cs[m] + sgn * partner * sn[m];
+            }
+          }
+        }
+        const __half2 h01 = to_half2(qv[0] * k0.x, qv[1] * k0.y);
+        const __half2 h23 = to_half2(qv[2] * k0.z, qv[3] * k0.w);
+        const __half2 h45 = to_half2(qv[4] * k1.x, qv[5] * k1.y);
+        const __half2 h67 = to_half2(qv[6] * k1.z, qv[7] * k1.w);
         packed.x = *reinterpret_cast<const uint32_t*>(&h01);
         packed.y = *reinterpret_cast<const uint32_t*>(&h23);
         packed.z = *reinterpret_cast<const uint32_t*>(&h45);
@@ -444,11 +609,13 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
                           group, nullptr, partial_max, partial_sum, partial_output, partial_block, split_count, warp,
                           lane, query_fp16, page_table, capacity, fallback_key_base, fallback_value_base);
     } else {
+      const int64_t group_off = (static_cast<int64_t>(row) * num_heads + kv_head * group) * kHeadDim;
       AttendRowFp32<false>(query_group, key_base, value_base, kv_key_scale, kv_value_scale, row_indices, 0, count,
                            total, query_position, scale, group,
-                           output + (static_cast<int64_t>(row) * num_heads + kv_head * group) * kHeadDim, nullptr,
+                           output + group_off, nullptr,
                            nullptr, nullptr, 0, 1, warp, lane, query_fp16, page_table, capacity,
-                           fallback_key_base, fallback_value_base);
+                           fallback_key_base, fallback_value_base,
+                           output_gate != nullptr ? output_gate + group_off : nullptr, q_prep, rotary_pos);
     }
   };
   if (__syncthreads_or(needs_fp32)) {
@@ -868,31 +1035,54 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
       const int dim = warp * 64 + chunk * 16 + t * 4;
       const float4 vs = *reinterpret_cast<const float4*>(value_scale + kv_head * kHeadDim + dim);
       if (r0 < group) {
-        __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
-        const __nv_bfloat162 lo =
-            __floats2bfloat162_rn(acc_o[2 * chunk][0] * inv0 * vs.x, acc_o[2 * chunk + 1][0] * inv0 * vs.y);
-        const __nv_bfloat162 hi =
-            __floats2bfloat162_rn(acc_o[2 * chunk][1] * inv0 * vs.z, acc_o[2 * chunk + 1][1] * inv0 * vs.w);
+        const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
+        float v0 = acc_o[2 * chunk][0] * inv0 * vs.x;
+        float v1 = acc_o[2 * chunk + 1][0] * inv0 * vs.y;
+        float v2 = acc_o[2 * chunk][1] * inv0 * vs.z;
+        float v3 = acc_o[2 * chunk + 1][1] * inv0 * vs.w;
+        if (output_gate != nullptr) {
+          const uint2 g = *reinterpret_cast<const uint2*>(output_gate + out_off);
+          const float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.x));
+          const float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.y));
+          v0 *= SigmoidGate(g01.x);
+          v1 *= SigmoidGate(g01.y);
+          v2 *= SigmoidGate(g23.x);
+          v3 *= SigmoidGate(g23.y);
+        }
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v0, v1);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v2, v3);
         uint2 packed;
         packed.x = *reinterpret_cast<const uint32_t*>(&lo);
         packed.y = *reinterpret_cast<const uint32_t*>(&hi);
-        *reinterpret_cast<uint2*>(dst) = packed;
+        *reinterpret_cast<uint2*>(output + out_off) = packed;
       }
       if (r0 + 8 < group) {
-        __nv_bfloat16* dst =
-            output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
-        const __nv_bfloat162 lo =
-            __floats2bfloat162_rn(acc_o[2 * chunk][2] * inv1 * vs.x, acc_o[2 * chunk + 1][2] * inv1 * vs.y);
-        const __nv_bfloat162 hi =
-            __floats2bfloat162_rn(acc_o[2 * chunk][3] * inv1 * vs.z, acc_o[2 * chunk + 1][3] * inv1 * vs.w);
+        const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
+        float v0 = acc_o[2 * chunk][2] * inv1 * vs.x;
+        float v1 = acc_o[2 * chunk + 1][2] * inv1 * vs.y;
+        float v2 = acc_o[2 * chunk][3] * inv1 * vs.z;
+        float v3 = acc_o[2 * chunk + 1][3] * inv1 * vs.w;
+        if (output_gate != nullptr) {
+          const uint2 g = *reinterpret_cast<const uint2*>(output_gate + out_off);
+          const float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.x));
+          const float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.y));
+          v0 *= SigmoidGate(g01.x);
+          v1 *= SigmoidGate(g01.y);
+          v2 *= SigmoidGate(g23.x);
+          v3 *= SigmoidGate(g23.y);
+        }
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v0, v1);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v2, v3);
         uint2 packed;
         packed.x = *reinterpret_cast<const uint32_t*>(&lo);
         packed.y = *reinterpret_cast<const uint32_t*>(&hi);
-        *reinterpret_cast<uint2*>(dst) = packed;
+        *reinterpret_cast<uint2*>(output + out_off) = packed;
       }
     }
   }
 #else
+  (void)output_gate;
+  (void)q_prep;
   (void)query;
   (void)key;
   (void)value;
