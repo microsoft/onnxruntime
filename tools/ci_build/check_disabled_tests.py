@@ -6,7 +6,8 @@
 GoogleTest silently excludes any test or suite prefixed with ``DISABLED_``
 (only a run-time stderr note is emitted), so disabled tests rot indefinitely with
 no owner or linked issue. This script counts them and fails when the total grows
-beyond a baseline, so the count can only go down over time.
+beyond a baseline, so the count can only go down over time. It checks the total,
+not test identities: re-enabling one test and disabling another leaves the check unchanged.
 
 Counts TEST, TEST_F, TEST_P, TYPED_TEST and TYPED_TEST_P declarations in all
 preprocessor branches, including multiline declarations and disabled suites.
@@ -28,13 +29,18 @@ import argparse
 import os
 import re
 import sys
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 _TEST_RE = re.compile(r"\b(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)")
-_NON_CODE_RE = re.compile(
-    r'R"([^ ()\\\t\r\n]{0,16})\(.*?\)\1"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
+_CPP_TOKEN_RE = re.compile(
+    r'R"(?P<raw_delimiter>[^ ()\\\t\r\n]{0,16})\(.*?\)(?P=raw_delimiter)"'
+    r"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*.*?\*/"""
+    # Consume preprocessing numbers as tokens so their apostrophes cannot start character literals.
+    r"|(?P<number>(?<!\w)(?:[0-9]|\.[0-9])(?:[eEpP][+-]|[\w.]|'\w)*)",
     re.DOTALL,
 )
+_LINE_SPLICE = "\\\n"
 
 # Initial baseline is frozen against main 3d9d664a45. Count declarations, not
 # parameterized instances; inspect all preprocessor branches. Lower this when
@@ -42,6 +48,29 @@ _NON_CODE_RE = re.compile(
 _DEFAULT_BASELINE = 188
 
 _SOURCE_SUFFIXES = (".cc", ".cpp", ".cxx", ".cu")
+
+
+def _mask_non_code(source: str) -> tuple[str, list[int]]:
+    source_splices = [match.start() for match in re.finditer(re.escape(_LINE_SPLICE), source)]
+    logical_splices = [offset - len(_LINE_SPLICE) * i for i, offset in enumerate(source_splices)]
+    text = source.replace(_LINE_SPLICE, "")
+    parts: list[str] = []
+    end = 0
+    while match := _CPP_TOKEN_RE.search(text, end):
+        parts.append(text[end : match.start()])
+        end = match.end()
+        if (delimiter := match["raw_delimiter"]) is not None:
+            # Raw strings undo splicing in their contents; a split terminator is not real.
+            closing = f'){delimiter}"'
+            start = end - len(closing)
+            source_start = start + len(_LINE_SPLICE) * bisect_right(logical_splices, start)
+            if (source_close := source.find(closing, source_start)) != -1:
+                source_end = source_close + len(closing)
+                end = source_end - len(_LINE_SPLICE) * bisect_left(source_splices, source_end)
+        token = text[match.start() : end]
+        parts.append(token if match["number"] is not None else re.sub(r"[^\n]", " ", token))
+    parts.append(text[end:])
+    return "".join(parts), logical_splices
 
 
 def find_disabled_tests(test_dir: Path) -> list[tuple[Path, int, str]]:
@@ -56,11 +85,10 @@ def find_disabled_tests(test_dir: Path) -> list[tuple[Path, int, str]]:
             path = Path(directory) / filename
             if path.suffix not in _SOURCE_SUFFIXES:
                 continue
-            text = path.read_text(encoding="utf-8")
-            code = _NON_CODE_RE.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), text)
+            code, splices = _mask_non_code(path.read_text(encoding="utf-8"))
             for match in _TEST_RE.finditer(code):
                 if any(name.startswith("DISABLED_") for name in match.groups()):
-                    lineno = code.count("\n", 0, match.start()) + 1
+                    lineno = code.count("\n", 0, match.start()) + bisect_right(splices, match.start()) + 1
                     declaration = " ".join(match.group().split())
                     hits.append((path, lineno, declaration))
     return sorted(hits)

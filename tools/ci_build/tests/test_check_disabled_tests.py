@@ -62,6 +62,36 @@ class DisabledTestsCheckerTest(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0][1], 7)
 
+    def test_numeric_digit_separators_do_not_hide_declarations(self):
+        for number in ("1'000", "0xAB'CD", ".12'34", "1.2e+5'6"):
+            with self.subTest(number=number):
+                path = self.write(
+                    "cases.cc",
+                    f"constexpr auto before = {number};\nTEST(S, DISABLED_Real) {{}}\nconstexpr auto after = 1'000;\n",
+                )
+                self.assertEqual(
+                    check_disabled_tests.find_disabled_tests(self.root), [(path, 2, "TEST(S, DISABLED_Real)")]
+                )
+
+    def test_splicing_continues_line_comments_and_preserves_line_numbers(self):
+        path = self.write(
+            "cases.cc",
+            "// comment \\\n"
+            "TEST(S, DISABLED_Comment) \\\n"
+            "TEST(S, DISABLED_StillInComment)\n"
+            "\\\n"
+            "TE\\\n"
+            "ST(S, DISABLED_Real) {}\n",
+        )
+        self.assertEqual(check_disabled_tests.find_disabled_tests(self.root), [(path, 5, "TEST(S, DISABLED_Real)")])
+
+    def test_splicing_does_not_create_a_raw_string_terminator(self):
+        path = self.write(
+            "cases.cc",
+            'const char* r = R"tag(raw text )ta\\\ng" TEST(S, DISABLED_Raw)\n)tag";\nTEST(S, DISABLED_Real) {}\n',
+        )
+        self.assertEqual(check_disabled_tests.find_disabled_tests(self.root), [(path, 4, "TEST(S, DISABLED_Real)")])
+
     def test_exact_baseline_both_directions_and_update(self):
         self.write("cases.cpp", "TEST(S, DISABLED_Test) {}")
         self.assertEqual(self.invoke("--baseline", "1")[0], 0)
