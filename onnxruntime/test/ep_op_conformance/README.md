@@ -186,7 +186,7 @@ means the test is not migrated.
 1. Select the concrete C++ test variant and a stable case ID. Confirm it is generic operator coverage rather than
    provider-specific or host-specific behavior; split a test that mixes the two, and migrate only the generic part.
    Likewise, a test that also checks data types the exporter does not support keeps those checks, as
-   `MathOpTest.Mul_float16_bfloat16` does for the float32 case migrated from `MathOpTest.Mul_float`.
+   `MathOpTest.Mul_float16` and `MathOpTest.Mul_bfloat16` do for the float32 case migrated from `MathOpTest.Mul_float`.
 2. Add the export call locally and run the test on CPU; the exporter writes the JSON only if the test passes. Remove
    the export call afterwards.
    Review the JSON: it must reflect authored expected values and comparison policy, not observed EP outputs.

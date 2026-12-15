@@ -928,6 +928,12 @@ template <typename T>
 QMoECPU<T>::QMoECPU(const OpKernelInfo& op_kernel_info)
     : OpKernel(op_kernel_info),
       MoEBaseCPU(op_kernel_info) {
+  const std::string routing_type = op_kernel_info.GetAttrOrDefault<std::string>("routing_type", "softmax");
+  ORT_ENFORCE(routing_type == "softmax",
+              "CPU QMoE only supports routing_type='softmax', got '", routing_type, "'.");
+  const float routed_scaling_factor = op_kernel_info.GetAttrOrDefault<float>("routed_scaling_factor", 1.0f);
+  ORT_ENFORCE(std::isfinite(routed_scaling_factor) && routed_scaling_factor == 1.0f,
+              "CPU QMoE only supports routed_scaling_factor=1.0, got ", routed_scaling_factor, ".");
   const std::string deferred_scale = op_kernel_info.GetConfigOptions().GetConfigOrDefault(
       kOrtSessionOptionsCpuQmoeDeferredScale, "0");
   ORT_ENFORCE(deferred_scale == "0" || deferred_scale == "1",
@@ -2644,6 +2650,7 @@ ONNX_OPERATOR_TYPED_KERNEL_EX(
     QMoE, kMSDomain, 1, float, kCpuExecutionProvider,
     KernelDefBuilder()
         .TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_ROUTER", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("T1", DataTypeImpl::GetTensorType<uint8_t>())
         .TypeConstraint("T2", QMOE_CPU_SCALE_CONSTRAINTS(float))
         .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>()),
@@ -2653,6 +2660,7 @@ ONNX_OPERATOR_TYPED_KERNEL_EX(
     QMoE, kMSDomain, 1, MLFloat16, kCpuExecutionProvider,
     KernelDefBuilder()
         .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_ROUTER", DataTypeImpl::GetTensorType<MLFloat16>())
         .TypeConstraint("T1", DataTypeImpl::GetTensorType<uint8_t>())
         .TypeConstraint("T2", QMOE_CPU_SCALE_CONSTRAINTS(MLFloat16))
         .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>()),
@@ -2662,6 +2670,7 @@ ONNX_OPERATOR_TYPED_KERNEL_EX(
     QMoE, kMSDomain, 1, BFloat16, kCpuExecutionProvider,
     KernelDefBuilder()
         .TypeConstraint("T", DataTypeImpl::GetTensorType<BFloat16>())
+        .TypeConstraint("T_ROUTER", DataTypeImpl::GetTensorType<BFloat16>())
         .TypeConstraint("T1", DataTypeImpl::GetTensorType<uint8_t>())
         .TypeConstraint("T2", QMOE_CPU_SCALE_CONSTRAINTS(BFloat16))
         .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>()),

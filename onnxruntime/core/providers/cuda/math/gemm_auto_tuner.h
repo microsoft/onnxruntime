@@ -23,6 +23,11 @@ constexpr const char* kSmallNGemvEnvVar = "ORT_ENABLE_SMALL_N_GEMV";
 // Fallback for session config ep.cuda.enable_gemm_auto_tune.
 constexpr const char* kGemmAutoTuneEnvVar = "ORT_CUDA_GEMM_AUTO_TUNE";
 constexpr const char* kGemmGraphReplayTuneEnvVar = "ORT_CUDA_GEMM_GRAPH_REPLAY_TUNING";
+// "1" lets fp16/bf16 MatMul with a constant B and M <= 8 use the sm_90+ small-M cluster GEMV (see
+// matmul_small_n_gemv.h); "0" (default) keeps cuBLAS. Takes the same values as the other GEMM options. The session
+// config takes precedence over the environment variable.
+constexpr const char* kSmallMClusterGemvConfig = "ep.cuda.small_m_cluster_gemv";
+constexpr const char* kSmallMClusterGemvEnvVar = "ORT_CUDA_SMALL_M_CLUSTER_GEMV";
 
 // A candidate other than the default (cuBLAS) must be at least this much faster to be selected.
 constexpr float kGemmAutoTuneMinSpeedup = 1.05f;

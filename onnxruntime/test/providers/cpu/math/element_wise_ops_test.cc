@@ -39,7 +39,8 @@ void TestBinaryFloat16(const char* op_name,
                        const std::initializer_list<float>& rhs_values,
                        const std::vector<int64_t>& out_dim,
                        const std::initializer_list<float>& out_values,
-                       bool enable_bf16 = true) {
+                       bool enable_bf16 = true,
+                       bool skip_if_no_fp16_ep = false) {
   {
     std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
 #ifdef USE_COREML
@@ -47,6 +48,10 @@ void TestBinaryFloat16(const char* op_name,
 #elif USE_CUDA
     execution_providers.push_back(DefaultCudaExecutionProvider());
 #endif
+    // Mixed FP32/FP16 callers must retain their FP32 result; only standalone FP16 tests opt into skipping.
+    if (execution_providers.empty() && skip_if_no_fp16_ep) {
+      GTEST_SKIP() << "Float16 helper requires a CUDA or CoreML execution provider.";
+    }
     if (execution_providers.size() > 0) {
       OpTester tester(op_name, 14);
       tester.AddInput<MLFloat16>("A", lhs_dim, MakeMLFloat16(lhs_values));
@@ -276,11 +281,21 @@ TEST(MathOpTest, Add_float) {
   test.Run();
 #endif
 
-  TestBinaryFloat16("Add", dims, lhs_values, dims, rhs_values, dims, out_values);
-
 #if defined(USE_DNNL)
   TestBFloat16("Add", dims, lhs_values, dims, rhs_values, dims, out_values);
 #endif  // USE_DNNL
+}
+
+TEST(MathOpTest, Add_float16) {
+#if defined(USE_CUDA) || defined(USE_COREML)
+  std::vector<int64_t> dims{3, 3};
+  std::initializer_list<float> lhs_values{1.0f, 2.0f, -1.0f, 0.0f, 1.5f, -100.0f, -5.4f, 9.3f, -10000.0f};
+  std::initializer_list<float> rhs_values{-1.0f, 4.4f, 432.3f, 0.0f, 3.5f, 64.0f, -5.4f, 9.3f, 10000.0f};
+  std::initializer_list<float> out_values{0.0f, 6.4f, 431.3f, 0.0f, 5.0f, -36.0f, -10.8f, 18.6f, 0.0f};
+  TestBinaryFloat16("Add", dims, lhs_values, dims, rhs_values, dims, out_values);
+#else
+  GTEST_SKIP() << "Add float16 is only exercised on CUDA or CoreML EP builds.";
+#endif
 }
 
 TEST(MathOpTest, Add_double) {
@@ -301,18 +316,30 @@ TEST(MathOpTest, Add_double) {
   test.Run();
 }
 
-// The float32 variant is the EP op conformance case ai.onnx.Add.opset7.float32_broadcast_axis.
-TEST(MathOpTest, Add_Broadcast_Axis_float16_bfloat16) {
+// The float32 variant is the EP op conformance case ai.onnx.Add.opset7.float32_broadcast_axis, and the float16
+// variant is Add_Broadcast_Axis_float16.
+TEST(MathOpTest, Add_Broadcast_Axis_bfloat16) {
+#if defined(USE_DNNL)
   std::vector<int64_t> dims{3, 3};
   std::initializer_list<float> lhs_values{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f};
   std::initializer_list<float> rhs_values{3.0f, 2.0f, 1.0f};
   std::initializer_list<float> out_values{4.0f, 5.0f, 6.0f, 6.0f, 7.0f, 8.0f, 8.0f, 9.0f, 10.0f};
-
-  TestBinaryFloat16("Add", dims, lhs_values, {3, 1}, rhs_values, dims, out_values);
-
-#if defined(USE_DNNL)
   TestBFloat16("Add", dims, lhs_values, {3, 1}, rhs_values, dims, out_values);
-#endif  // USE_DNNL
+#else
+  GTEST_SKIP() << "Add broadcast bfloat16 is only exercised on DNNL EP builds.";
+#endif
+}
+
+TEST(MathOpTest, Add_Broadcast_Axis_float16) {
+#if defined(USE_CUDA) || defined(USE_COREML)
+  std::vector<int64_t> dims{3, 3};
+  std::initializer_list<float> lhs_values{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f};
+  std::initializer_list<float> rhs_values{3.0f, 2.0f, 1.0f};
+  std::initializer_list<float> out_values{4.0f, 5.0f, 6.0f, 6.0f, 7.0f, 8.0f, 8.0f, 9.0f, 10.0f};
+  TestBinaryFloat16("Add", dims, lhs_values, {3, 1}, rhs_values, dims, out_values);
+#else
+  GTEST_SKIP() << "Add broadcast float16 is only exercised on CUDA or CoreML EP builds.";
+#endif
 }
 
 TEST(MathOpTest, Add_Broadcast_MultidirectionalAB) {
@@ -332,11 +359,20 @@ TEST(MathOpTest, Add_Broadcast_MultidirectionalAB) {
            {kTensorrtExecutionProvider});  // TensorRT: got C with shape [3, 1]
 #endif
 
-  TestBinaryFloat16("Add", {3, 1}, lhs_values, {3}, rhs_values, {3, 3}, out_values);
-
 #if defined(USE_DNNL)
   TestBFloat16("Add", {3, 1}, lhs_values, {3}, rhs_values, {3, 3}, out_values);
 #endif  // USE_DNNL
+}
+
+TEST(MathOpTest, Add_Broadcast_MultidirectionalAB_float16) {
+#if defined(USE_CUDA) || defined(USE_COREML)
+  std::initializer_list<float> lhs_values{3.0f, 2.0f, 1.0f};
+  std::initializer_list<float> rhs_values{1.0f, 2.0f, 3.0f};
+  std::initializer_list<float> out_values{4.0f, 5.0f, 6.0f, 3.0f, 4.0f, 5.0f, 2.0f, 3.0f, 4.0f};
+  TestBinaryFloat16("Add", {3, 1}, lhs_values, {3}, rhs_values, {3, 3}, out_values);
+#else
+  GTEST_SKIP() << "Add broadcast float16 is only exercised on CUDA or CoreML EP builds.";
+#endif
 }
 
 TEST(MathOpTest, Add_Broadcast_MultidirectionalBA) {
@@ -356,11 +392,20 @@ TEST(MathOpTest, Add_Broadcast_MultidirectionalBA) {
            {kTensorrtExecutionProvider});  // TensorRT: got C with shape [3, 1]
 #endif
 
-  TestBinaryFloat16("Add", {3}, lhs_values, {3, 1}, rhs_values, {3, 3}, out_values);
-
 #if defined(USE_DNNL)
   TestBFloat16("Add", {3}, lhs_values, {3, 1}, rhs_values, {3, 3}, out_values);
 #endif  // USE_DNNL
+}
+
+TEST(MathOpTest, Add_Broadcast_MultidirectionalBA_float16) {
+#if defined(USE_CUDA) || defined(USE_COREML)
+  std::initializer_list<float> lhs_values{1.0f, 2.0f, 3.0f};
+  std::initializer_list<float> rhs_values{3.0f, 2.0f, 1.0f};
+  std::initializer_list<float> out_values{4.0f, 5.0f, 6.0f, 3.0f, 4.0f, 5.0f, 2.0f, 3.0f, 4.0f};
+  TestBinaryFloat16("Add", {3}, lhs_values, {3, 1}, rhs_values, {3, 3}, out_values);
+#else
+  GTEST_SKIP() << "Add broadcast float16 is only exercised on CUDA or CoreML EP builds.";
+#endif
 }
 
 TEST(MathOpTest, Add_Broadcast_0x0) {
@@ -707,10 +752,20 @@ TEST(MathOpTest, Sub_float) {
   test.AddOutput<float>("C", dims, out_values);
   test.Run();
 
-  TestBinaryFloat16("Sub", dims, lhs_values, dims, rhs_values, dims, out_values);
-
 #if defined(USE_DNNL)
   TestBFloat16("Sub", dims, lhs_values, dims, rhs_values, dims, out_values);
+#endif
+}
+
+TEST(MathOpTest, Sub_float16) {
+#if defined(USE_CUDA) || defined(USE_COREML)
+  std::vector<int64_t> dims{3, 3};
+  std::initializer_list<float> lhs_values{1.0f, 2.0f, -1.0f, 0.0f, 1.5f, -100.0f, -5.4f, 9.3f, -10000.0f};
+  std::initializer_list<float> rhs_values{-1.0f, 4.4f, 432.3f, 0.0f, 3.5f, 64.0f, -5.4f, 9.3f, 10000.0f};
+  std::initializer_list<float> out_values{2.0f, -2.4f, -433.3f, 0.0f, -2.0f, -164.0f, 0.0f, 0.0f, -20000.0f};
+  TestBinaryFloat16("Sub", dims, lhs_values, dims, rhs_values, dims, out_values);
+#else
+  GTEST_SKIP() << "Sub float16 is only exercised on CUDA or CoreML EP builds.";
 #endif
 }
 
@@ -817,17 +872,29 @@ TEST(MathOpTest, Mul_uint64) {
   test.Run();
 }
 
-// The float32 variant is the EP op conformance case ai.onnx.Mul.opset7.float32_3x3.
-TEST(MathOpTest, Mul_float16_bfloat16) {
+// The float32 variant is the EP op conformance case ai.onnx.Mul.opset7.float32_3x3, and the float16 variant is
+// Mul_float16.
+TEST(MathOpTest, Mul_bfloat16) {
+#if defined(USE_DNNL)
   std::vector<int64_t> dims{3, 3};
   std::initializer_list<float> lhs_values{1.0f, 2.0f, -1.0f, 0.0f, 1.5f, -100.0f, -5.0f, 9.3f, -10000.0f};
   std::initializer_list<float> rhs_values{-1.0f, 4.4f, 432.3f, 0.0f, 3.5f, 64.0f, -5.4f, 9.0f, 10000.0f};
   std::initializer_list<float> out_values{-1.0f, 8.8f, -432.3f, 0.0f, 5.25f, -6400.0f, 27.0f, 83.7f, -100000000.0f};
-
-  TestBinaryFloat16("Mul", dims, lhs_values, dims, rhs_values, dims, out_values);
-
-#if defined(USE_DNNL)
   TestBFloat16("Mul", dims, lhs_values, dims, rhs_values, dims, out_values);
+#else
+  GTEST_SKIP() << "Mul bfloat16 is only exercised on DNNL EP builds.";
+#endif
+}
+
+TEST(MathOpTest, Mul_float16) {
+#if defined(USE_CUDA) || defined(USE_COREML)
+  std::vector<int64_t> dims{3, 3};
+  std::initializer_list<float> lhs_values{1.0f, 2.0f, -1.0f, 0.0f, 1.5f, -100.0f, -5.0f, 9.3f, -10000.0f};
+  std::initializer_list<float> rhs_values{-1.0f, 4.4f, 432.3f, 0.0f, 3.5f, 64.0f, -5.4f, 9.0f, 10000.0f};
+  std::initializer_list<float> out_values{-1.0f, 8.8f, -432.3f, 0.0f, 5.25f, -6400.0f, 27.0f, 83.7f, -100000000.0f};
+  TestBinaryFloat16("Mul", dims, lhs_values, dims, rhs_values, dims, out_values);
+#else
+  GTEST_SKIP() << "Mul float16 is only exercised on CUDA or CoreML EP builds.";
 #endif
 }
 
@@ -987,10 +1054,20 @@ TEST(MathOpTest, Div_float) {
   test.AddOutput<float>("C", dims, out_values);
   test.Run();
 
-  TestBinaryFloat16("Div", dims, lhs_values, dims, rhs_values, dims, out_values);
-
 #if defined(USE_DNNL)
   TestBFloat16("Div", dims, lhs_values, dims, rhs_values, dims, out_values);
+#endif
+}
+
+TEST(MathOpTest, Div_float16) {
+#if defined(USE_CUDA) || defined(USE_COREML)
+  std::vector<int64_t> dims{2, 3};
+  std::initializer_list<float> lhs_values{1000.0f, 1.0f, 6.0f, 0.0f, -10.0f, -1.0f};
+  std::initializer_list<float> rhs_values{1000.0f, 2.0f, 3.0f, 1.0f, -1.0f, 4.0f};
+  std::initializer_list<float> out_values{1.0f, 0.5f, 2.0f, 0.0f, 10.0f, -0.25f};
+  TestBinaryFloat16("Div", dims, lhs_values, dims, rhs_values, dims, out_values);
+#else
+  GTEST_SKIP() << "Div float16 is only exercised on CUDA or CoreML EP builds.";
 #endif
 }
 
@@ -1206,7 +1283,17 @@ TEST(MathOpTest, Reciprocal) {
   test.AddInput<float>("X", dims, inputs);
   test.AddOutput<float>("Y", dims, outputs);
   test.Run();
+}
+
+TEST(MathOpTest, Reciprocal_float16) {
+#if defined(USE_CUDA) || defined(USE_COREML)
+  std::vector<int64_t> dims{2, 2};
+  std::initializer_list<float> inputs = {1.0f, 2.0f, -1.0f, -2.0f};
+  std::initializer_list<float> outputs = {1.0f, 0.5f, -1.0f, -0.5f};
   TestUnaryFloat16("Reciprocal", dims, inputs, dims, outputs, 12, false);
+#else
+  GTEST_SKIP() << "Reciprocal float16 is only exercised on CUDA or CoreML EP builds.";
+#endif
 }
 
 TEST(MathOpTest, Reciprocal_double) {
@@ -1229,7 +1316,17 @@ TEST(MathOpTest, Sqrt_Float) {
   test.AddInput<float>("X", dims, inputs);
   test.AddOutput<float>("Y", dims, outputs);
   test.Run();
+}
+
+TEST(MathOpTest, Sqrt_float16) {
+#if defined(USE_CUDA) || defined(USE_COREML)
+  std::initializer_list<float> inputs = {1.0f, 4.0f, 0.0f, 9.0f};
+  std::initializer_list<float> outputs = {1.0f, 2.0f, 0.0f, 3.0f};
+  std::vector<int64_t> dims{2, 2};
   TestUnaryFloat16("Sqrt", dims, inputs, dims, outputs);
+#else
+  GTEST_SKIP() << "Sqrt float16 is only exercised on CUDA or CoreML EP builds.";
+#endif
 }
 
 #if defined(USE_DNNL) || defined(USE_CUDA)
@@ -1566,7 +1663,18 @@ TEST(MathOpTest, Pow_double_int64) {
 TEST(MathOpTest, Pow_float16_float16) {
   std::vector<int64_t> dims{4};
   TestBinaryFloat16("Pow", dims, {2.0f, 2.0f, std::sqrt(2.0f), 1.0f}, dims, {0.0f, 8.0f, 2.0f, 9.0f},
-                    dims, {1.0f, 256.0f, 2.0f, 1.0f}, false);
+                    dims, {1.0f, 256.0f, 2.0f, 1.0f}, false, true);
+}
+
+TEST(MathOpTest, Float16SupplementPreservesFloat32Result) {
+  OpTester test("Add");
+  test.AddInput<float>("A", {1}, {1.0f});
+  test.AddInput<float>("B", {1}, {2.0f});
+  test.AddOutput<float>("C", {1}, {3.0f});
+  test.Run();
+
+  TestBinaryFloat16("Add", {1}, {1.0f}, {1}, {2.0f}, {1}, {3.0f}, false);
+  EXPECT_FALSE(::testing::Test::IsSkipped());
 }
 
 #if defined(USE_CUDA) || defined(USE_COREML)
