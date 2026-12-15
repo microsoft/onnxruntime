@@ -937,20 +937,24 @@ TEST(RoiAlignTest, EmptySpatialDimensions) {
 
 TEST(RoiAlignTest, EmptyRoisAndChannels) {
   for (bool empty_rois : {false, true}) {
-    SCOPED_TRACE(empty_rois);
-    OpTester test("RoiAlign", 16);
-    test.AddInput<float>("X", empty_rois ? std::vector<int64_t>{1, 1, 1, 1} : std::vector<int64_t>{1, 0, 1, 1},
-                         empty_rois ? std::vector<float>{1.f} : std::vector<float>{});
-    test.AddInput<float>("rois", empty_rois ? std::vector<int64_t>{0, 4} : std::vector<int64_t>{1, 4},
-                         empty_rois ? std::vector<float>{} : std::vector<float>{0.f, 0.f, 1.f, 1.f});
-    test.AddInput<int64_t>("batch_indices", empty_rois ? std::vector<int64_t>{0} : std::vector<int64_t>{1},
-                           empty_rois ? std::vector<int64_t>{} : std::vector<int64_t>{0});
-    test.AddOutput<float>("Y", empty_rois ? std::vector<int64_t>{0, 1, 1, 1} : std::vector<int64_t>{1, 0, 1, 1},
-                          std::vector<float>{});
+    for (int64_t spatial_width : {0, 1}) {
+      SCOPED_TRACE(empty_rois);
+      SCOPED_TRACE(spatial_width);
+      OpTester test("RoiAlign", 16);
+      const int64_t channels = empty_rois ? 1 : 0;
+      test.AddInput<float>("X", {1, channels, 1, spatial_width},
+                           std::vector<float>(static_cast<size_t>(channels * spatial_width), 1.f));
+      test.AddInput<float>("rois", empty_rois ? std::vector<int64_t>{0, 4} : std::vector<int64_t>{1, 4},
+                           empty_rois ? std::vector<float>{} : std::vector<float>{0.f, 0.f, 1.f, 1.f});
+      test.AddInput<int64_t>("batch_indices", empty_rois ? std::vector<int64_t>{0} : std::vector<int64_t>{1},
+                             empty_rois ? std::vector<int64_t>{} : std::vector<int64_t>{0});
+      test.AddOutput<float>("Y", empty_rois ? std::vector<int64_t>{0, 1, 1, 1} : std::vector<int64_t>{1, 0, 1, 1},
+                            std::vector<float>{});
 
-    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-    execution_providers.push_back(DefaultCpuExecutionProvider());
-    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+      execution_providers.push_back(DefaultCpuExecutionProvider());
+      test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+    }
   }
 }
 
