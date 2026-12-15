@@ -7275,6 +7275,40 @@ TEST(ReductionOpTest, ReduceMaxMinNaN) {
   // kRKR: non-contiguous multi-axis.
   run("ReduceMax", {2, 3, 2}, {1, 1, nan, 2, 3, 3, 4, 4, 5, nan, 6, 6}, {0, 2}, {3}, {4, nan, 6});
   run("ReduceMin", {2, 3, 2}, {1, 1, nan, 2, 3, 3, 4, 4, 5, nan, 6, 6}, {0, 2}, {3}, {1, nan, 3});
+
+  // Longer slices so NaNs land in SIMD packet lanes and in the scalar tail (#10514).
+  std::vector<float> slice(37);
+  for (size_t i = 0; i < slice.size(); ++i) slice[i] = static_cast<float>(i + 1);
+  slice[5] = nan;  // packet lane
+  run("ReduceMax", {37}, slice, {0}, {}, {nan});
+  run("ReduceMin", {37}, slice, {0}, {}, {nan});
+  slice[5] = 6.0f;
+  slice[34] = nan;  // scalar tail
+  run("ReduceMax", {37}, slice, {0}, {}, {nan});
+  run("ReduceMin", {37}, slice, {0}, {}, {nan});
+  // kKR: 33 = packets + 1-element tail; NaN in the tail (row 0) and a lane (row 1).
+  std::vector<float> kr(2 * 33);
+  for (size_t i = 0; i < kr.size(); ++i) kr[i] = static_cast<float>(i + 1);
+  kr[32] = nan;
+  kr[33 + 9] = nan;
+  run("ReduceMax", {2, 33}, kr, {1}, {2}, {nan, nan});
+  run("ReduceMin", {2, 33}, kr, {1}, {2}, {nan, nan});
+  // kKRK: kept width 9 spans more than one packet, exercising the vectorized fold and tail.
+  std::vector<float> krk(2 * 3 * 9);
+  for (size_t i = 0; i < krk.size(); ++i) krk[i] = static_cast<float>(i + 1);
+  krk[9] = nan;
+  krk[27 + 17] = nan;
+  std::vector<float> krk_max(18), krk_min(18);
+  for (int c = 0; c < 9; ++c) {  // k=2 is the max, k=0 the min, over the middle axis
+    krk_max[c] = 19.0f + c;
+    krk_min[c] = 1.0f + c;
+    krk_max[9 + c] = 46.0f + c;
+    krk_min[9 + c] = 28.0f + c;
+  }
+  krk_max[0] = krk_min[0] = nan;
+  krk_max[17] = krk_min[17] = nan;
+  run("ReduceMax", {2, 3, 9}, krk, {1}, {2, 9}, krk_max);
+  run("ReduceMin", {2, 3, 9}, krk, {1}, {2, 9}, krk_min);
 }
 
 // The kRK dispatcher only takes the fast path above a size threshold, so pin the intra-op
@@ -7335,6 +7369,16 @@ TEST(ReductionOpTest, ArgMaxArgMinNaN) {
   run("ArgMin", {2, 4}, {1.0f, nan, 3.0f, nan, nan, 1.0f, nan, 3.0f}, 1, 0, {2}, {1, 0});
   run("ArgMax", {2, 4}, {1.0f, nan, 3.0f, nan, nan, 1.0f, nan, 3.0f}, 1, 1, {2}, {3, 2});
   run("ArgMin", {2, 4}, {1.0f, nan, 3.0f, nan, nan, 1.0f, nan, 3.0f}, 1, 1, {2}, {3, 2});
+  // Slice longer than one SIMD packet: a NaN in the scalar tail must still win the index,
+  // and select_last_index must pick the tail NaN over a packet-lane one.
+  std::vector<float> slice(37);
+  for (size_t i = 0; i < slice.size(); ++i) slice[i] = static_cast<float>(i + 1);
+  slice[34] = nan;
+  run("ArgMax", {37}, slice, 0, 0, {}, {34});
+  run("ArgMin", {37}, slice, 0, 0, {}, {34});
+  slice[5] = nan;
+  run("ArgMax", {37}, slice, 0, 1, {}, {34});
+  run("ArgMin", {37}, slice, 0, 1, {}, {34});
 }
 
 TEST(ReductionOpTest, ReduceProd_EmptySet_DefaultAxes_KeepDims) {

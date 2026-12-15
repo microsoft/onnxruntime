@@ -752,7 +752,7 @@ class ReduceAggregatorMax : public ReduceAggregator<T> {
   inline T aggall(const T* from_data) {
     return aggall(from_data, this->N_);
   }
-  // A NaN always wins over a number, and a NaN accumulator is never replaced.
+  // NaN wins over a number and is never replaced.
   inline void update(const T& v) {
     this->accumulator_ = (v > this->accumulator_) ? v : (reduce_isnan(v) ? v : this->accumulator_);
   }
@@ -843,7 +843,6 @@ class ReduceAggregatorMax : public ReduceAggregator<T> {
                       .maxCoeff()
                       .cast<bool>();
             } else {
-              // Fold the contiguous chunks with a NaN propagating max, one vector at a time.
               const T* base = data + j * stridei;
               const Eigen::Index n = onnxruntime::narrow<Eigen::Index>(strideo);
               EigenVectorArrayMap<T> out_vec(out + j * strideo, n);
@@ -900,8 +899,7 @@ class ReduceAggregatorArgMax : public ReduceAggregatorArgMinMax<T, TVAL> {
     return this->get_value();
   }
   inline void update(const T& v) {
-    // Only take a NaN when the accumulator is not one already, so that the first NaN
-    // keeps the index (select_last_index=0).
+    // Take a NaN only while the accumulator is not NaN, keeping the first NaN's index.
     if ((reduce_isnan(v) && !reduce_isnan(this->accumulator_)) || v > this->accumulator_) {
       this->accumulator_ = v;
       this->arg_ = this->index_;
@@ -939,8 +937,7 @@ class ReduceAggregatorArgMin : public ReduceAggregatorArgMinMax<T, TVAL> {
     return this->get_value();
   }
   inline void update(const T& v) {
-    // Only take a NaN when the accumulator is not one already, so that the first NaN
-    // keeps the index (select_last_index=0).
+    // Take a NaN only while the accumulator is not NaN, keeping the first NaN's index.
     if ((reduce_isnan(v) && !reduce_isnan(this->accumulator_)) || v < this->accumulator_) {
       this->accumulator_ = v;
       this->arg_ = this->index_;
@@ -979,7 +976,7 @@ class ReduceAggregatorMin : public ReduceAggregator<T, T> {
   inline T aggall(const T* from_data) {
     return aggall(from_data, this->N_);
   }
-  // A NaN always wins over a number, and a NaN accumulator is never replaced.
+  // NaN wins over a number and is never replaced.
   inline void update(const T& v) {
     this->accumulator_ = (v < this->accumulator_) ? v : (reduce_isnan(v) ? v : this->accumulator_);
   }
@@ -1070,7 +1067,6 @@ class ReduceAggregatorMin : public ReduceAggregator<T, T> {
                       .minCoeff()
                       .cast<bool>();
             } else {
-              // Fold the contiguous chunks with a NaN propagating min, one vector at a time.
               const T* base = data + j * stridei;
               const Eigen::Index n = onnxruntime::narrow<Eigen::Index>(strideo);
               EigenVectorArrayMap<T> out_vec(out + j * strideo, n);
