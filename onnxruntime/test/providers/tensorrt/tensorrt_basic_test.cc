@@ -1754,7 +1754,18 @@ void RunReshapeMultidimensionalShapeInput(bool use_explicit_profile) {
     std::vector<std::string> output_names;
     output_names.push_back("Y");
     std::vector<int64_t> expected_dims_y = {1, 2, 6};
-    std::unique_ptr<IExecutionProvider> execution_provider = DefaultTensorrtExecutionProvider();
+    std::unique_ptr<IExecutionProvider> execution_provider;
+    // With explicit profile shapes, profile creation does not read S, so binding
+    // must copy all 3 int64 values of the [1, 3] shape input.
+    if (use_explicit_profile) {
+        OrtTensorRTProviderOptionsV2 params;
+        params.trt_profile_min_shapes = "X:12,S:1x2x6";
+        params.trt_profile_max_shapes = "X:12,S:1x2x6";
+        params.trt_profile_opt_shapes = "X:12,S:1x2x6";
+        execution_provider = TensorrtExecutionProviderWithOptions(&params);
+    } else {
+        execution_provider = DefaultTensorrtExecutionProvider();
+    }
     EXPECT_TRUE(session_object.RegisterExecutionProvider(std::move(execution_provider)).IsOK());
     ASSERT_STATUS_OK(session_object.Load(model_file_name));
     ASSERT_STATUS_OK(session_object.Initialize());
@@ -1765,6 +1776,10 @@ void RunReshapeMultidimensionalShapeInput(bool use_explicit_profile) {
 
 TEST(TensorrtExecutionProviderTest, ReshapeMultidimensionalShapeInput) {
   RunReshapeMultidimensionalShapeInput(false);
+}
+
+TEST(TensorrtExecutionProviderTest, ReshapeMultidimensionalShapeInputExplicitProfile) {
+  RunReshapeMultidimensionalShapeInput(true);
 }
 
 }  // namespace test
