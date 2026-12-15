@@ -57,14 +57,32 @@ Status ComputeChannelScaleShiftProgram::GenerateShaderCode(ShaderHelper& shader)
   return Status::OK();
 }
 
+namespace {
+constexpr const char* kChanMergeFn = R"(
+fn chan_merge(a : vec4<f32>, b : vec4<f32>) -> vec4<f32> {
+  let n_a = a.z;
+  let n_b = b.z;
+  if (n_a == 0.0) { return b; }
+  if (n_b == 0.0) { return a; }
+  let n = n_a + n_b;
+  let w_a = n_a / n;
+  let w_b = n_b / n;
+  let delta = b.x - a.x;
+  let mean = a.x + delta * w_b;
+  let variance = w_a * a.y + w_b * b.y + (w_a * delta) * (w_b * delta);
+  return vec4<f32>(mean, variance, n, 0.0);
+}
+)";
+}  // namespace
+
 Status ComputeChannelPartialSumProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& input = shader.AddInput("x", ShaderUsage::UseUniform);
   const auto& partial = shader.AddOutput("partial", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
 
   shader.AdditionalImplementation() << "alias f32_val_t = " << (components_ == 4 ? "vec4<f32>" : (components_ == 2 ? "vec2<f32>" : "f32")) << ";\n"
-                                    << "var<workgroup> workgroup_shared_sum : array<f32_val_t, " << workgroup_size_ << ">;\n"
-                                    << "var<workgroup> workgroup_shared_squared_sum : array<f32_val_t, " << workgroup_size_ << ">;\n"
-                                    << "const workgroup_size = " << workgroup_size_ << "u;\n";
+                                    << "var<workgroup> workgroup_shared : array<vec4<f32>, " << workgroup_size_ << ">;\n"
+                                    << "const workgroup_size = " << workgroup_size_ << "u;\n"
+                                    << kChanMergeFn;
 
   shader.MainFunctionBody() << "  if (workgroup_idx >= uniforms.total_workgroups) {\n"
                             << "    return;\n"
@@ -76,27 +94,36 @@ Status ComputeChannelPartialSumProgram::GenerateShaderCode(ShaderHelper& shader)
                             << "  let start = part_idx * base_chunk + min(part_idx, remainder);\n"
                             << "  let chunk_len = base_chunk + select(0u, 1u, part_idx < remainder);\n"
                             << "  let row_offset = unit_idx * uniforms.spatial_vec + start;\n"
-                            << "  var sum = f32_val_t(0);\n"
-                            << "  var squared_sum = f32_val_t(0);\n"
+                            << "  var mean = f32_val_t(0);\n"
+                            << "  var variance = f32_val_t(0);\n"
+                            << "  var vec_count = 0.0;\n"
                             << "  for (var h = local_idx; h < chunk_len; h += workgroup_size) {\n"
                             << "    let value = f32_val_t(" << input.GetByOffset("row_offset + h") << ");\n"
-                            << "    sum += value;\n"
-                            << "    squared_sum += value * value;\n"
-                            << "  }\n"
-                            << "  workgroup_shared_sum[local_idx] = sum;\n"
-                            << "  workgroup_shared_squared_sum[local_idx] = squared_sum;\n"
-                            << "  workgroupBarrier();\n"
+                            << "    let prev_count = vec_count;\n"
+                            << "    vec_count += 1.0;\n"
+                            << "    let inv_c = 1.0 / vec_count;\n"
+                            << "    let delta = value - mean;\n"
+                            << "    mean += delta * inv_c;\n"
+                            << "    variance = variance * (prev_count * inv_c) + (delta * inv_c) * (value - mean);\n"
+                            << "  }\n";
+  if (components_ == 4) {
+    shader.MainFunctionBody() << "  let s01 = chan_merge(vec4<f32>(mean.x, variance.x, vec_count, 0.0), vec4<f32>(mean.y, variance.y, vec_count, 0.0));\n"
+                              << "  let s23 = chan_merge(vec4<f32>(mean.z, variance.z, vec_count, 0.0), vec4<f32>(mean.w, variance.w, vec_count, 0.0));\n"
+                              << "  workgroup_shared[local_idx] = chan_merge(s01, s23);\n";
+  } else if (components_ == 2) {
+    shader.MainFunctionBody() << "  workgroup_shared[local_idx] = chan_merge(vec4<f32>(mean.x, variance.x, vec_count, 0.0), vec4<f32>(mean.y, variance.y, vec_count, 0.0));\n";
+  } else {
+    shader.MainFunctionBody() << "  workgroup_shared[local_idx] = vec4<f32>(mean, variance, vec_count, 0.0);\n";
+  }
+  shader.MainFunctionBody() << "  workgroupBarrier();\n"
                             << "  for (var currSize = workgroup_size >> 1u; currSize > 0u; currSize = currSize >> 1u) {\n"
                             << "    if (local_idx < currSize) {\n"
-                            << "      workgroup_shared_sum[local_idx] = workgroup_shared_sum[local_idx] + workgroup_shared_sum[local_idx + currSize];\n"
-                            << "      workgroup_shared_squared_sum[local_idx] = workgroup_shared_squared_sum[local_idx] + workgroup_shared_squared_sum[local_idx + currSize];\n"
+                            << "      workgroup_shared[local_idx] = chan_merge(workgroup_shared[local_idx], workgroup_shared[local_idx + currSize]);\n"
                             << "    }\n"
                             << "    workgroupBarrier();\n"
                             << "  }\n"
                             << "  if (local_idx == 0u) {\n"
-                            << "    let sum_part = " << SumVector("workgroup_shared_sum[0]", components_) << ";\n"
-                            << "    let squared_sum_part = " << SumVector("workgroup_shared_squared_sum[0]", components_) << ";\n"
-                            << "    " << partial.SetByOffset("workgroup_idx", "partial_value_t(sum_part, squared_sum_part)") << ";\n"
+                            << "    " << partial.SetByOffset("workgroup_idx", "partial_value_t(workgroup_shared[0])") << ";\n"
                             << "  }\n";
   return Status::OK();
 }
@@ -107,8 +134,9 @@ Status ComputeChannelScaleShiftFromPartialProgram::GenerateShaderCode(ShaderHelp
   const auto& bias = shader.AddInput("bias", ShaderUsage::UseUniform);
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
 
-  shader.AdditionalImplementation() << "var<workgroup> workgroup_shared : array<vec2<f32>, " << workgroup_size_ << ">;\n"
-                                    << "const workgroup_size = " << workgroup_size_ << "u;\n";
+  shader.AdditionalImplementation() << "var<workgroup> workgroup_shared : array<vec4<f32>, " << workgroup_size_ << ">;\n"
+                                    << "const workgroup_size = " << workgroup_size_ << "u;\n"
+                                    << kChanMergeFn;
 
   shader.MainFunctionBody() << "  if (workgroup_idx >= uniforms.total_workgroups) {\n"
                             << "    return;\n"
@@ -116,25 +144,24 @@ Status ComputeChannelScaleShiftFromPartialProgram::GenerateShaderCode(ShaderHelp
                             << "  let unit_idx = workgroup_idx;\n"
                             << "  let channel = unit_idx % uniforms.channels;\n"
                             << "  let base = unit_idx * uniforms.parts_per_unit;\n"
-                            << "  var acc = vec2<f32>(0.0, 0.0);\n"
+                            << "  var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n"
                             << "  for (var p = local_idx; p < uniforms.parts_per_unit; p += workgroup_size) {\n"
-                            << "    acc += " << partial.GetByOffset("base + p") << ";\n"
+                            << "    acc = chan_merge(acc, " << partial.GetByOffset("base + p") << ");\n"
                             << "  }\n"
                             << "  workgroup_shared[local_idx] = acc;\n"
                             << "  workgroupBarrier();\n"
                             << "  for (var currSize = workgroup_size >> 1u; currSize > 0u; currSize = currSize >> 1u) {\n"
                             << "    if (local_idx < currSize) {\n"
-                            << "      workgroup_shared[local_idx] += workgroup_shared[local_idx + currSize];\n"
+                            << "      workgroup_shared[local_idx] = chan_merge(workgroup_shared[local_idx], workgroup_shared[local_idx + currSize]);\n"
                             << "    }\n"
                             << "    workgroupBarrier();\n"
                             << "  }\n"
                             << "  if (local_idx == 0u) {\n"
                             << "    let total = workgroup_shared[0];\n"
-                            << "    let sum_final = total.x / f32(uniforms.spatial_size);\n"
-                            << "    let squared_sum_final = total.y / f32(uniforms.spatial_size);\n"
-                            << "    let inv_std_dev = inverseSqrt(max(squared_sum_final - sum_final * sum_final, 0.0) + uniforms.epsilon);\n"
+                            << "    let mean = total.x;\n"
+                            << "    let inv_std_dev = inverseSqrt(max(total.y, 0.0) + uniforms.epsilon);\n"
                             << "    let channel_scale = inv_std_dev * f32(" << scale.GetByOffset("channel") << ");\n"
-                            << "    let channel_shift = f32(" << bias.GetByOffset("channel") << ") - sum_final * channel_scale;\n"
+                            << "    let channel_shift = f32(" << bias.GetByOffset("channel") << ") - mean * channel_scale;\n"
                             << "    " << output.SetByOffset("unit_idx", "output_value_t(output_element_t(channel_scale), output_element_t(channel_shift))") << ";\n"
                             << "  }\n";
   return Status::OK();
@@ -175,7 +202,8 @@ Status ComputeChannelScaleAndShift(ComputeContext& context, const Tensor* input,
     constexpr int kStage1WorkgroupSize = 256;
     const int stage2_workgroup_size = parts_per_unit <= 64 ? static_cast<int>(WORKGROUP_SIZE) : 256;
 
-    TensorShape partial_shape({units_of_work, parts_per_unit, 2});
+    // Each partial stores vec4<f32>(mean, variance, count, 0) for stable Chan parallel merging.
+    TensorShape partial_shape({units_of_work, parts_per_unit, 4});
     TensorShape reduced_partial_shape({units_of_work, parts_per_unit, 1});
     Tensor partial = context.CreateGPUTensor(DataTypeImpl::GetType<float>(), partial_shape);
 
@@ -183,7 +211,7 @@ Status ComputeChannelScaleAndShift(ComputeContext& context, const Tensor* input,
     ComputeChannelPartialSumProgram stage1(components, kStage1WorkgroupSize);
     stage1.CacheHint(components, kStage1WorkgroupSize)
         .AddInput({input, ProgramTensorMetadataDependency::TypeAndRank, reduced_input_shape, components})
-        .AddOutput({&partial, ProgramTensorMetadataDependency::TypeAndRank, reduced_partial_shape, 2})
+        .AddOutput({&partial, ProgramTensorMetadataDependency::TypeAndRank, reduced_partial_shape, 4})
         .SetDispatchGroupSize(stage1_workgroups)
         .SetWorkgroupSize(kStage1WorkgroupSize)
         .AddUniformVariables({{static_cast<uint32_t>(spatial_vec)},
@@ -194,7 +222,7 @@ Status ComputeChannelScaleAndShift(ComputeContext& context, const Tensor* input,
     const uint32_t stage2_workgroups = static_cast<uint32_t>(units_of_work);
     ComputeChannelScaleShiftFromPartialProgram stage2(stage2_workgroup_size);
     stage2.CacheHint(stage2_workgroup_size)
-        .AddInputs({{&partial, ProgramTensorMetadataDependency::TypeAndRank, reduced_partial_shape, 2},
+        .AddInputs({{&partial, ProgramTensorMetadataDependency::TypeAndRank, reduced_partial_shape, 4},
                     {scale, ProgramTensorMetadataDependency::TypeAndRank},
                     {bias, ProgramTensorMetadataDependency::TypeAndRank}})
         .AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, 2})
@@ -202,7 +230,6 @@ Status ComputeChannelScaleAndShift(ComputeContext& context, const Tensor* input,
         .SetWorkgroupSize(stage2_workgroup_size)
         .AddUniformVariables({{static_cast<uint32_t>(channels)},
                               {static_cast<uint32_t>(parts_per_unit)},
-                              {static_cast<uint32_t>(spatial_size)},
                               {stage2_workgroups},
                               {epsilon}});
     return context.RunProgram(stage2);

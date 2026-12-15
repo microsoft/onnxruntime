@@ -509,6 +509,53 @@ TEST(InstanceNormalizationOpTest, InstanceNormWebGpu_EmptyTensor) {
   test.AddOutput<float>("Y", {0, 2, 16}, {});
   test.ConfigEp(std::move(provider)).RunWithConfig();
 }
+
+TEST(InstanceNormalizationOpTest, InstanceNormWebGpu_TwoStage_LargeMeanVarianceAccuracy) {
+  auto run_centered_case = [](int64_t spatial, float offset, float amplitude, float abs_err) {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    constexpr float epsilon = 1e-5f;
+    const vector<int64_t> dims = {1, 1, spatial};
+    vector<float> input(static_cast<size_t>(spatial));
+    double sum = 0.0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      const float v = offset + std::sin(static_cast<float>(s * 0.017)) * amplitude;
+      input[static_cast<size_t>(s)] = v;
+      sum += static_cast<double>(v);
+    }
+    const double mean = sum / static_cast<double>(spatial);
+    double centered_sq_sum = 0.0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      const double diff = static_cast<double>(input[static_cast<size_t>(s)]) - mean;
+      centered_sq_sum += diff * diff;
+    }
+    const double var = centered_sq_sum / static_cast<double>(spatial);
+    const double inv_std = 1.0 / std::sqrt(var + static_cast<double>(epsilon));
+    vector<float> expected(static_cast<size_t>(spatial));
+    for (int64_t s = 0; s < spatial; ++s) {
+      expected[static_cast<size_t>(s)] =
+          static_cast<float>((static_cast<double>(input[static_cast<size_t>(s)]) - mean) * inv_std);
+    }
+
+    OpTester test("InstanceNormalization");
+    test.AddAttribute("epsilon", epsilon);
+    test.AddInput<float>("input", dims, input);
+    test.AddInput<float>("scale", {1}, {1.0f});
+    test.AddInput<float>("B", {1}, {0.0f});
+    test.AddOutput<float>("Y", dims, expected);
+    test.SetOutputAbsErr("Y", abs_err);
+    test.SetOutputRelErr("Y", abs_err);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  };
+
+  // Near-constant FP32 inputs with a large nonzero mean (1e4^2 = 1e8, ULP = 8.0 >> var ~ 0.06):
+  // raw E[x^2] - E[x]^2 cancels to zero and amplifies output via 1/sqrt(eps), whereas two-stage
+  // Welford/Chan preserves centered variance accuracy on both vectorized (16384) and scalar (9001) paths.
+  run_centered_case(16384, 10000.0f, 0.35f, 1e-2f);
+  run_centered_case(9001, 10000.0f, 0.35f, 1e-2f);
+}
 #endif
 
 }  // namespace test

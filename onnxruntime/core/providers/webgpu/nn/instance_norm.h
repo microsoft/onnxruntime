@@ -49,7 +49,6 @@ class ComputeChannelScaleShiftFromPartialProgram final : public Program<ComputeC
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"channels", ProgramUniformVariableDataType::Uint32},
                                           {"parts_per_unit", ProgramUniformVariableDataType::Uint32},
-                                          {"spatial_size", ProgramUniformVariableDataType::Uint32},
                                           {"total_workgroups", ProgramUniformVariableDataType::Uint32},
                                           {"epsilon", ProgramUniformVariableDataType::Float32});
 
