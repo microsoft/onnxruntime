@@ -356,6 +356,7 @@ __device__ __forceinline__ void KvRhtInverseWarp(float (&v)[HeadDim / 32], int l
 // a0 = 0x39C0, a1 = 0x4E00, 127 distinct E2M5 (bias=1) entries targeting N(0, 4) (std = 2.0008, range +-6.75).
 // All 64 entries are exact in IEEE FP16.
 __device__ __forceinline__ float KvSealKvCptcL10Value(uint32_t w) {
+  // clang-format off
   static constexpr float kDown64[64] = {
       -6.750000f, -6.000000f, -5.625000f, -5.375000f, -5.125000f, -4.875000f, -4.750000f, -4.625000f,
       -4.500000f, -4.375000f, -4.250000f, -4.125000f, -3.937500f, -3.812500f, -3.750000f, -3.625000f,
@@ -366,6 +367,7 @@ __device__ __forceinline__ float KvSealKvCptcL10Value(uint32_t w) {
       -1.062500f, -1.000000f, -0.937500f, -0.875000f, -0.781250f, -0.718750f, -0.656250f, -0.593750f,
       -0.500000f, -0.437500f, -0.375000f, -0.312500f, -0.218750f, -0.156250f, -0.062500f,  0.000000f,
   };
+  // clang-format on
   const uint32_t wu = w & 0x3FFu;
   const uint32_t x0 = ((0x39C0u * wu) & 0xFFFFu) >> 10;
   const uint32_t x1 = ((0x4E00u * wu) & 0xFFFFu) >> 10;

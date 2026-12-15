@@ -85,10 +85,10 @@ inline constexpr int kDsaCptcSealMargin = 224;  // W - 2*B; seals 16+ tokens bef
 // Fixed-address device buffers for SealKV's protected BF16 prefix sink and recent ring window.
 // All pointers stay constant across CUDA graph capture and replay.
 struct DsaCptcDenseCache {
-  void* sink_key = nullptr;     // [batch, kv_num_heads, kDsaCptcSinkTokens, head_size] (__nv_bfloat16)
-  void* sink_value = nullptr;   // [batch, kv_num_heads, kDsaCptcSinkTokens, head_size] (__nv_bfloat16)
-  void* ring_key = nullptr;     // [batch, kv_num_heads, kDsaCptcRingTokens, head_size] (__nv_bfloat16)
-  void* ring_value = nullptr;   // [batch, kv_num_heads, kDsaCptcRingTokens, head_size] (__nv_bfloat16)
+  void* sink_key = nullptr;       // [batch, kv_num_heads, kDsaCptcSinkTokens, head_size] (__nv_bfloat16)
+  void* sink_value = nullptr;     // [batch, kv_num_heads, kDsaCptcSinkTokens, head_size] (__nv_bfloat16)
+  void* ring_key = nullptr;       // [batch, kv_num_heads, kDsaCptcRingTokens, head_size] (__nv_bfloat16)
+  void* ring_value = nullptr;     // [batch, kv_num_heads, kDsaCptcRingTokens, head_size] (__nv_bfloat16)
   int32_t* sealed_end = nullptr;  // [batch] highest sealed position (multiple of 16, >= kDsaCptcSinkTokens)
 };
 

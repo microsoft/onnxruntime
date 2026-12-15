@@ -234,7 +234,8 @@ struct KvFormat {
 };
 
 struct KvRecentWindow {
-  enum class Validation : uint8_t { kTag = 0, kLifecycle = 1 };
+  enum class Validation : uint8_t { kTag = 0,
+                                    kLifecycle = 1 };
 
   int32_t sink_tokens = 0;    // protected prefix tokens kept in copy_format (e.g. 128 for k4v4_cptc)
   int32_t ring_tokens = 0;    // recent ring-buffer tokens kept in copy_format (e.g. 256 for k4v4_cptc)

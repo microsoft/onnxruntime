@@ -1084,8 +1084,8 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
   static_assert(kCandTile == 32 || kCandTile == 64, "kCandTile must be 32 or 64");
   static_assert(kVBits == 4 || kVBits == 2, "kVBits must be 4 or 2");
   constexpr int kPStride = kCandTile + 8;
-  constexpr int kVCodeBytesRow = (kCptcHeadDim * kVBits) / 8;          // 128 (4-bit) or 64 (2-bit)
-  constexpr int kVCodeStride = kVBits == 4 ? kCptcCodeStride : 80;     // 16-byte aligned + 4 wrap bytes
+  constexpr int kVCodeBytesRow = (kCptcHeadDim * kVBits) / 8;       // 128 (4-bit) or 64 (2-bit)
+  constexpr int kVCodeStride = kVBits == 4 ? kCptcCodeStride : 80;  // 16-byte aligned + 4 wrap bytes
   constexpr size_t kKCodeBytes = static_cast<size_t>(kCandTile) * kCptcCodeStride;
   constexpr size_t kVCodeBytes = static_cast<size_t>(kCandTile) * kVCodeStride;
   constexpr int kSideExt = SealKvSideExtent(kCptcHeadDim);             // 12
@@ -1271,7 +1271,7 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
   };
 
   auto issue_v = [&](int idx_buf) {
-    constexpr int kVChunks = kVCodeBytesRow / 16;          // 8 (4-bit) or 4 (2-bit)
+    constexpr int kVChunks = kVCodeBytesRow / 16;  // 8 (4-bit) or 4 (2-bit)
     constexpr int kVChunkShift = kVBits == 4 ? 3 : 2;
     constexpr int kVChunkMask = kVChunks - 1;
     constexpr int kSteps = (kCandTile * kVChunks) / kCptcThreads;
