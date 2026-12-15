@@ -76,6 +76,8 @@ struct MLValueCopyInfo {
 
   // if all the consume ops are from the same stream, this variable is the stream index; otherwise -1
   int unique_stream_index_consumes_it = -1;
+
+  bool copy_needed = false;
 };
 
 class FeedsFetchesManager {

@@ -84,6 +84,11 @@ void FinalizeFeedFetchCopyInfo(FeedsFetchesManager& feeds_fetches_manager,
                                gsl::span<const OrtDevice> feed_locations,
                                gsl::span<const OrtDevice* const> fetch_alloc_info);
 
+// Finalize the fetch copy info using fetch_alloc_info and determine whether any copies will be
+// required.
+bool FinalizeCopyInfoForFetches(gsl::span<const OrtDevice* const>& fetch_alloc_info,
+                                std::vector<MLValueCopyInfo>& copy_info);
+
 // Execute the main graph. The feed_fetches_manager will be finalized based on the provided feeds and fetches.
 common::Status ExecuteGraph(const SessionState& session_state, FeedsFetchesManager& feeds_fetches_manager,
                             gsl::span<const OrtValue> feeds, std::vector<OrtValue>& fetches,

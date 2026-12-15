@@ -167,7 +167,7 @@ const std::string& GetNodeInputProviderType(const SessionState::NodeInfo& info) 
 // Populate device_fetches for the output-copy path.
 // When the user pre-allocates a fetch buffer, reuse it directly as the EP's output buffer if
 // the user's buffer (tgt) can satisfy the EP's output device (src) requirements — i.e.,
-// CanSourceSatisfyTarget(tgt, src). This avoids a post-execution copy.
+// !fetch_copy_info.copy_needed. This avoids a post-execution copy.
 // Otherwise inserts an empty placeholder for the EP to allocate into.
 static void PopulateDeviceFetches(gsl::span<const MLValueCopyInfo> fetch_copy_info,
                                   const std::vector<OrtValue>& fetches,
@@ -179,14 +179,7 @@ static void PopulateDeviceFetches(gsl::span<const MLValueCopyInfo> fetch_copy_in
   device_fetches.clear();
   device_fetches.reserve(fetches.size());
   for (size_t i = 0; i < fetches.size(); ++i) {
-    const auto& src = fetch_copy_info[i].source_device;
-    const auto& tgt = fetch_copy_info[i].target_device;
-
-    // The swapped order is intentional. We're checking if a user's fetch buffer (tgt)
-    // can be reused for EP's output (src) buffer — i.e. CanSourceSatisfyTarget(tgt, src).
-    // Example: A user provided CPU buffer cannot satisfy a non-CPU host accessible EP output device so a copy should be
-    // inserted.
-    if (CanSourceSatisfyTarget(tgt, src) && fetches[i].IsAllocated()) {
+    if (!fetch_copy_info[i].copy_needed && fetches[i].IsAllocated()) {
       device_fetches.push_back(fetches[i]);
     } else {
       device_fetches.push_back({});
@@ -211,7 +204,7 @@ static Status BatchOrCopyMLValue(const SessionState& session_state,
 {
   // No data transfer needed if devices are identical, or the source can satisfy the target
   // (HOST_ACCESSIBLE source serving a DEFAULT target on the same physical device).
-  if (CanSourceSatisfyTarget(copy_info.source_device, copy_info.target_device)) {
+  if (!copy_info.copy_needed) {
     target_mlvalue = source_mlvalue;
     return Status::OK();
   }
@@ -402,7 +395,9 @@ static bool FinalizeCopyInfoForFeeds(gsl::span<const OrtDevice> feed_locations,
   for (size_t i = 0, end = feed_locations.size(); i < end; ++i) {
     copy_info[i].source_device = feed_locations[i];
 
-    if (!CanSourceSatisfyTarget(copy_info[i].source_device, copy_info[i].target_device)) {
+    copy_info[i].copy_needed = !CanSourceSatisfyTarget(copy_info[i].source_device,
+                                                       copy_info[i].target_device);
+    if (copy_info[i].copy_needed) {
       copy_needed = true;
     }
   }
@@ -410,8 +405,8 @@ static bool FinalizeCopyInfoForFeeds(gsl::span<const OrtDevice> feed_locations,
   return copy_needed;
 }
 
-static bool FinalizeCopyInfoForFetches(gsl::span<const OrtDevice* const>& fetch_alloc_info,
-                                       std::vector<MLValueCopyInfo>& copy_info) {
+bool FinalizeCopyInfoForFetches(gsl::span<const OrtDevice* const>& fetch_alloc_info,
+                                std::vector<MLValueCopyInfo>& copy_info) {
   ORT_ENFORCE(fetch_alloc_info.size() == copy_info.size());
   bool copy_needed = false;
 
@@ -421,9 +416,24 @@ static bool FinalizeCopyInfoForFetches(gsl::span<const OrtDevice* const>& fetch_
 
     if (alloc_info != nullptr) {
       copy_info[i].target_device = *alloc_info;
+      // The swapped order is intentional. We're checking if a user's fetch buffer (target_device)
+      // can be reused for EP's output (source_device) buffer - i.e.
+      // CanSourceSatisfyTarget(target_device, source_device).
+      // Example: A user provided CPU buffer cannot satisfy a non-CPU host accessible EP output
+      // device so a copy should be inserted.
+      copy_info[i].copy_needed = !CanSourceSatisfyTarget(copy_info[i].target_device,
+                                                         copy_info[i].source_device);
+    } else {
+      // With no user-provided fetch buffer, a copy can be avoided if the buffer created for the
+      // EP's output (source_device) can satisfy the requirements for the user's fetch
+      // (target_device) - i.e. CanSourceSatisfyTarget(source_device, target_device).
+      // Example: A user requests a CPU fetch and the EP output device is host accessible, then a
+      // copy can be avoided.
+      copy_info[i].copy_needed = !CanSourceSatisfyTarget(copy_info[i].source_device,
+                                                         copy_info[i].target_device);
     }
 
-    if (!CanSourceSatisfyTarget(copy_info[i].source_device, copy_info[i].target_device)) {
+    if (copy_info[i].copy_needed) {
       copy_needed = true;
     }
   }
@@ -609,6 +619,7 @@ common::Status CopyOneInputAcrossDevices(const SessionState& session_state, cons
 #else
   copy_info.source_device = orig_mlvalue.Get<Tensor>().Location().device;
 #endif
+  copy_info.copy_needed = !CanSourceSatisfyTarget(copy_info.source_device, copy_info.target_device);
 
   Stream* device_stream = nullptr;
 #ifdef ORT_ENABLE_STREAM
