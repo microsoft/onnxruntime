@@ -2602,6 +2602,21 @@ MlasFlashAttentionGQA(
     MLAS_THREADPOOL* ThreadPool
 );
 
+/**
+ * @brief Single-token (decode) GroupQueryAttention with FP32 queries and an FP16 KV cache.
+ *        Reads K/V rows from k_cache/v_cache ([batch, kv_num_heads, seqlen_present_kv, head_size]
+ *        FP16); args->k_cache / args->v_cache are ignored.
+ * @return false when the platform or the arguments are not supported (nothing was computed).
+ */
+bool
+MLASCALL
+MlasFlashAttentionGQADecodeFp16Kv(
+    const MlasFlashAttentionGQAArgs* args,
+    const MLAS_FP16* k_cache,
+    const MLAS_FP16* v_cache,
+    MLAS_THREADPOOL* ThreadPool
+);
+
 //
 // Linear (recurrent) attention.
 //

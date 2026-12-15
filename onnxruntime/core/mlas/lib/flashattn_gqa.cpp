@@ -840,3 +840,30 @@ MlasFlashAttentionGQA(
         );
     }
 }
+
+bool
+MLASCALL
+MlasFlashAttentionGQADecodeFp16Kv(
+    const MlasFlashAttentionGQAArgs* args,
+    const MLAS_FP16* k_cache,
+    const MLAS_FP16* v_cache,
+    MLAS_THREADPOOL* ThreadPool
+)
+{
+    if (args->sequence_length != 1 || args->valid_query_length == 0) {
+        return false;
+    }
+#if defined(MLAS_TARGET_AMD64)
+    // F16C ships with every AVX2 CPU; the platform records the CPUID bit for the KV-quant FP16 path.
+    const auto& platform = GetMlasPlatform();
+    if (platform.Avx2Supported_ && platform.KVQuantGemmFp16Supported_) {
+        return MlasGQADecodeGroupedAvx2Fp16Kv(args, k_cache, v_cache, ThreadPool);
+    }
+#else
+    MLAS_UNREFERENCED_PARAMETER(args);
+    MLAS_UNREFERENCED_PARAMETER(k_cache);
+    MLAS_UNREFERENCED_PARAMETER(v_cache);
+    MLAS_UNREFERENCED_PARAMETER(ThreadPool);
+#endif
+    return false;
+}
