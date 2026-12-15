@@ -745,7 +745,8 @@ class ReduceAggregatorMax : public ReduceAggregator<T> {
     if constexpr (std::is_same_v<bool, T>) { /* bool specific impl */
       return Eigen::Map<const Eigen::Matrix<bool, Eigen::Dynamic, 1>>(from_data, onnxruntime::narrow<size_t>(size)).cast<int>().maxCoeff();
     } else { /* generic impl */
-      return Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(from_data, onnxruntime::narrow<size_t>(size)).template maxCoeff<Eigen::PropagateNaN>();
+      return Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(from_data, onnxruntime::narrow<size_t>(size))
+          .template maxCoeff<Eigen::PropagateNaN>();
     }
   }
   inline T aggall(const T* from_data) {
@@ -789,7 +790,8 @@ class ReduceAggregatorMax : public ReduceAggregator<T> {
                                                                   .maxCoeff()
                                                                   .cast<bool>();
           } else {
-            auto block = ConstEigenMatrixMap<T>(data + first * stridei, onnxruntime::narrow<size_t>(stridei), last - first);
+            auto block = ConstEigenMatrixMap<T>(data + first * stridei, onnxruntime::narrow<size_t>(stridei),
+                                                last - first);
             for (ptrdiff_t j = first; j < last; ++j) {
               out[j] = block.col(j - first).template maxCoeff<Eigen::PropagateNaN>();
             }
@@ -841,12 +843,13 @@ class ReduceAggregatorMax : public ReduceAggregator<T> {
                       .maxCoeff()
                       .cast<bool>();
             } else {
+              // Fold the contiguous chunks with a NaN propagating max, one vector at a time.
               const T* base = data + j * stridei;
-              EigenVectorMap<T> out_vec(out + j * strideo, onnxruntime::narrow<size_t>(strideo));
-              out_vec = Eigen::Map<const Eigen::Array<T, Eigen::Dynamic, 1>>(base, onnxruntime::narrow<Eigen::Index>(strideo));
+              const Eigen::Index n = onnxruntime::narrow<Eigen::Index>(strideo);
+              EigenVectorArrayMap<T> out_vec(out + j * strideo, n);
+              out_vec = ConstEigenVectorArrayMap<T>(base, n);
               for (int64_t k = 1; k < fast_shape[1]; ++k) {
-                out_vec = out_vec.array().template max<Eigen::PropagateNaN>(
-                    Eigen::Map<const Eigen::Array<T, Eigen::Dynamic, 1>>(base + k * strideo, onnxruntime::narrow<Eigen::Index>(strideo)));
+                out_vec = out_vec.template max<Eigen::PropagateNaN>(ConstEigenVectorArrayMap<T>(base + k * strideo, n));
               }
             }
           }
@@ -892,7 +895,8 @@ class ReduceAggregatorArgMax : public ReduceAggregatorArgMinMax<T, TVAL> {
  public:
   inline ReduceAggregatorArgMax(int64_t N, const T& init) : ReduceAggregatorArgMinMax<T, TVAL>(N, init) {}
   inline TVAL aggall(const T* from_data) {
-    Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(from_data, onnxruntime::narrow<size_t>(this->N_)).template maxCoeff<Eigen::PropagateNaN>(&this->arg_);
+    Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(from_data, onnxruntime::narrow<size_t>(this->N_))
+        .template maxCoeff<Eigen::PropagateNaN>(&this->arg_);
     return this->get_value();
   }
   inline void update(const T& v) {
@@ -930,7 +934,8 @@ class ReduceAggregatorArgMin : public ReduceAggregatorArgMinMax<T, TVAL> {
  public:
   inline ReduceAggregatorArgMin(int64_t N, const T& init) : ReduceAggregatorArgMinMax<T, TVAL>(N, init) {}
   inline TVAL aggall(const T* from_data) {
-    Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(from_data, onnxruntime::narrow<size_t>(this->N_)).template minCoeff<Eigen::PropagateNaN>(&this->arg_);
+    Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(from_data, onnxruntime::narrow<size_t>(this->N_))
+        .template minCoeff<Eigen::PropagateNaN>(&this->arg_);
     return this->get_value();
   }
   inline void update(const T& v) {
@@ -968,7 +973,8 @@ class ReduceAggregatorMin : public ReduceAggregator<T, T> {
  public:
   inline ReduceAggregatorMin(int64_t N, const T& init) : ReduceAggregator<T, T>(N, init) {}
   static T aggall(const T* from_data, int64_t size) {
-    return Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(from_data, onnxruntime::narrow<size_t>(size)).template minCoeff<Eigen::PropagateNaN>();
+    return Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(from_data, onnxruntime::narrow<size_t>(size))
+        .template minCoeff<Eigen::PropagateNaN>();
   }
   inline T aggall(const T* from_data) {
     return aggall(from_data, this->N_);
@@ -1011,7 +1017,8 @@ class ReduceAggregatorMin : public ReduceAggregator<T, T> {
                                                                   .minCoeff()
                                                                   .cast<bool>();
           } else {
-            auto block = ConstEigenMatrixMap<T>(data + first * stridei, onnxruntime::narrow<size_t>(stridei), last - first);
+            auto block = ConstEigenMatrixMap<T>(data + first * stridei, onnxruntime::narrow<size_t>(stridei),
+                                                last - first);
             for (ptrdiff_t j = first; j < last; ++j) {
               out[j] = block.col(j - first).template minCoeff<Eigen::PropagateNaN>();
             }
@@ -1063,12 +1070,13 @@ class ReduceAggregatorMin : public ReduceAggregator<T, T> {
                       .minCoeff()
                       .cast<bool>();
             } else {
+              // Fold the contiguous chunks with a NaN propagating min, one vector at a time.
               const T* base = data + j * stridei;
-              EigenVectorMap<T> out_vec(out + j * strideo, onnxruntime::narrow<size_t>(strideo));
-              out_vec = Eigen::Map<const Eigen::Array<T, Eigen::Dynamic, 1>>(base, onnxruntime::narrow<Eigen::Index>(strideo));
+              const Eigen::Index n = onnxruntime::narrow<Eigen::Index>(strideo);
+              EigenVectorArrayMap<T> out_vec(out + j * strideo, n);
+              out_vec = ConstEigenVectorArrayMap<T>(base, n);
               for (int64_t k = 1; k < fast_shape[1]; ++k) {
-                out_vec = out_vec.array().template min<Eigen::PropagateNaN>(
-                    Eigen::Map<const Eigen::Array<T, Eigen::Dynamic, 1>>(base + k * strideo, onnxruntime::narrow<Eigen::Index>(strideo)));
+                out_vec = out_vec.template min<Eigen::PropagateNaN>(ConstEigenVectorArrayMap<T>(base + k * strideo, n));
               }
             }
           }
