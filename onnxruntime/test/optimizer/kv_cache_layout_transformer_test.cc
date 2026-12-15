@@ -1000,6 +1000,77 @@ TEST(KvCacheLayoutTransformerTest, StreamingStaticGraphInputScalesAddsNoHostSide
   EXPECT_FALSE(pa->InputDefs()[27]->Exists());
 }
 
+// Selecting fp8_tensor for a legacy FP8 PER_TENSOR node keeps its runtime-fed scales instead of substituting 1.0.
+TEST(KvCacheLayoutTransformerTest, Fp8TensorPreservesGraphInputScales) {
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+  Graph& g = model->MainGraph();
+  AttachNodeInput(g, "PagedAttention", 14, "k_scale", MakeTp(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {1}));
+  AttachNodeInput(g, "PagedAttention", 15, "v_scale", MakeTp(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {1}));
+  Node* node = nullptr;
+  for (auto& n : g.Nodes()) {
+    if (n.OpType() == "PagedAttention") node = &n;
+  }
+  ASSERT_NE(node, nullptr);
+  for (NodeArg* arg : {node->MutableInputDefs()[3], node->MutableInputDefs()[4], node->MutableOutputDefs()[1],
+                       node->MutableOutputDefs()[2]}) {
+    ONNX_NAMESPACE::TypeProto tp = *arg->TypeAsProto();
+    tp.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN);
+    ASSERT_STATUS_OK(arg->UpdateTypeAndShape(tp, false, true, logging::LoggingManager::DefaultLogger()));
+  }
+  node->AddAttribute("k_quant_type", std::string("PER_TENSOR"));
+  node->AddAttribute("v_quant_type", std::string("PER_TENSOR"));
+  g.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(g.Resolve());
+
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCachePreset, "fp8_tensor"}}, modified));
+  const Node* pa = FindOp(g, "PagedAttention");
+  ASSERT_NE(pa, nullptr);
+  EXPECT_EQ(pa->InputDefs()[14]->Name(), "k_scale");
+  EXPECT_EQ(pa->InputDefs()[15]->Name(), "v_scale");
+  EXPECT_FALSE(g.IsInitializedTensor(pa->InputDefs()[14]->Name()));
+  EXPECT_EQ(pa->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(),
+            ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN);
+}
+
+// A value that merely shares the "<cache>_side" name is never reused (and retyped) as the side plane.
+TEST(KvCacheLayoutTransformerTest, SidePlaneNameDoesNotReuseUnrelatedValue) {
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+  Graph& g = model->MainGraph();
+  // An unrelated graph output happens to use the name the K side plane would get.
+  NodeArg* q = g.GetNodeArg("q");
+  ASSERT_NE(q, nullptr);
+  NodeArg& unrelated = g.GetOrCreateNodeArg("past_key_values.0.key_side", q->TypeAsProto());
+  g.AddNode("unrelated", "Identity", "", {q}, {&unrelated});
+  std::vector<const NodeArg*> outputs(g.GetOutputs().begin(), g.GetOutputs().end());
+  outputs.push_back(&unrelated);
+  g.SetOutputs(outputs);
+  g.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(g.Resolve());
+
+  std::string k_side_name;
+  for (int pass = 0; pass < 2; ++pass) {
+    SCOPED_TRACE(pass == 0 ? "first pass" : "second pass");
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCachePreset, "k8v4"}}, modified));
+    const Node* pa = FindOp(g, "PagedAttention");
+    ASSERT_NE(pa, nullptr);
+    const Node* identity = FindOp(g, "Identity");
+    ASSERT_NE(identity, nullptr);
+    EXPECT_EQ(identity->OutputDefs()[0]->Name(), "past_key_values.0.key_side");
+    EXPECT_EQ(identity->OutputDefs()[0]->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+    ASSERT_TRUE(pa->InputDefs()[14]->Exists());
+    EXPECT_NE(pa->InputDefs()[14]->Name(), "past_key_values.0.key_side");
+    if (pass == 0) {
+      k_side_name = pa->InputDefs()[14]->Name();
+    } else {
+      EXPECT_EQ(pa->InputDefs()[14]->Name(), k_side_name);  // a re-run reuses the plane it wired
+    }
+    EXPECT_EQ(pa->InputDefs()[15]->Name(), "past_key_values.0.value_side");
+  }
+}
+
 // Every requirement of the kernel path the rewrite selects is checked before the node is changed: strict mode fails,
 // strict=0 leaves the whole node untouched.
 TEST(KvCacheLayoutTransformerTest, RejectsNodeInputsTheSelectedKernelCannotRun) {
@@ -1016,6 +1087,7 @@ TEST(KvCacheLayoutTransformerTest, RejectsNodeInputsTheSelectedKernelCannotRun) 
   const int32_t i32 = ONNX_NAMESPACE::TensorProto_DataType_INT32;
   const Case cases[] = {
       {"rel_query with host tiering", "", true, 17, "rel_query", bf16, {-1, 8 * 16}},
+      {"rel_query with fp8_tensor", "fp8_tensor", false, 17, "rel_query", bf16, {-1, 8 * 16}},
       {"tree_parent_ids with k8v4", "k8v4", false, 23, "tree_parent_ids", i32, {-1}},
       {"tree_parent_ids with host tiering", "", true, 23, "tree_parent_ids", i32, {-1}},
   };

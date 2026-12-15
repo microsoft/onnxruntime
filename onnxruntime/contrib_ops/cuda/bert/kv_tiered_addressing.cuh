@@ -9,7 +9,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #ifdef __CUDACC__
-#include <cub/block/block_scan.cuh>
+#include "core/providers/cuda/cu_inc/cub.cuh"
 #endif
 
 namespace onnxruntime {

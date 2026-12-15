@@ -415,6 +415,18 @@ KvFormat ExistingSideFormat(const Node& node, const KvRewriteDescriptor& desc, c
 std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geom, const KvCacheFormatPair& pair,
                                     int32_t io_type, bool tiered, bool runtime_path) {
   const std::string& op = node.OpType();
+  if (op == "PagedAttention" && HasInput(node, 17) && !tiered && !runtime_path) {
+    // The standard CUDA relative-position kernel stores matching BF16/FP16 caches or per-channel INT8 caches.
+    auto rel_side_supported = [](const KvFormat& f) {
+      if (f.rotation != KvRotation::kNone) return false;
+      if (f.IsNative()) return f.scale.granularity == KvQuantGranularity::kNone;
+      return f.element == KvLogicalType::kInt8 && f.scale.granularity == KvQuantGranularity::kPerChannel;
+    };
+    if (!rel_side_supported(pair.k) || !rel_side_supported(pair.v) ||
+        pair.k.StorageDataType(io_type) != pair.v.StorageDataType(io_type)) {
+      return "relative-position attention requires matching BF16/FP16 or per-channel INT8 K/V caches";
+    }
+  }
   if (op == "PagedAttention" && (tiered || runtime_path)) {
     const std::string path = tiered ? "host-tiered caches" : "runtime KV formats";
     if (HasInput(node, 17)) {
@@ -611,6 +623,43 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       modified = true;
     }
   };
+  // Side planes are named "<cache>_side". That name is reused only when it is already wired to this slot, was created
+  // by this pass for the same cache (shared caches share one plane), or is not used by anything else; otherwise a
+  // unique name is generated so an unrelated value with the same name is never retyped.
+  std::unordered_map<std::string, NodeArg*> side_args;
+  auto name_in_use = [&](const std::string& name) {
+    const ONNX_NAMESPACE::TensorProto* init = nullptr;
+    if (known_inputs.count(name) > 0 || known_outputs.count(name) > 0 || graph.GetInitializedTensor(name, init)) {
+      return true;
+    }
+    auto uses = [&name](const auto& defs) {
+      for (const NodeArg* d : defs) {
+        if (d != nullptr && d->Exists() && d->Name() == name) return true;
+      }
+      return false;
+    };
+    for (const auto& n : graph.Nodes()) {
+      if (uses(n.InputDefs()) || uses(n.OutputDefs()) || uses(n.ImplicitInputDefs())) return true;
+    }
+    return false;
+  };
+  auto side_arg = [&](const Node& node, int idx, bool is_output, const std::string& cache_name,
+                      const ONNX_NAMESPACE::TypeProto& tp) -> NodeArg& {
+    const std::string key = (is_output ? "out:" : "in:") + cache_name;
+    if (auto it = side_args.find(key); it != side_args.end()) {
+      return ensure_arg(it->second->Name(), tp, nullptr);
+    }
+    std::string name = cache_name + "_side";
+    const auto& defs = is_output ? node.OutputDefs() : node.InputDefs();
+    const bool wired_here = idx >= 0 && static_cast<size_t>(idx) < defs.size() && defs[idx] != nullptr &&
+                            defs[idx]->Exists() && defs[idx]->Name() == name;
+    if (!wired_here && name_in_use(name)) {
+      name = graph.GenerateNodeArgName(name);
+    }
+    NodeArg& arg = ensure_arg(name, tp, nullptr);
+    side_args.emplace(key, &arg);
+    return arg;
+  };
 
   // A cache input shared by several rewritable nodes is retyped for every consumer, so all of them must request the
   // same format for it; otherwise a later rewrite would leave an earlier node's attributes and outputs inconsistent.
@@ -766,6 +815,16 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
           preserve_existing = true;
           return Status::OK();
         }
+        // Scales fed at runtime (graph inputs or computed values) for an unchanged cache type are kept as-is; the
+        // kernel validates their shape.
+        if (orig_cache_dtype == layout.data_type && HasInput(node, scale_in_idx)) {
+          const NodeArg* scale_arg = node.InputDefs()[scale_in_idx];
+          const ONNX_NAMESPACE::TensorProto* init = nullptr;
+          if (GetElementType(scale_arg) == kDataTypeFloat && !graph.GetInitializedTensor(scale_arg->Name(), init)) {
+            preserve_existing = true;
+            return Status::OK();
+          }
+        }
         if (fmt.scale.granularity == KvQuantGranularity::kPerTensor &&
             fmt.element == KvLogicalType::kFloat8E4M3FN) {
           return Status::OK();
@@ -840,12 +899,13 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
           }
           side_shape.add_dim()->set_dim_value(layout.side_extent);
           const auto side_tp = MakeTensorTypeProto(layout.side_type, side_shape);
-          NodeArg& side_in = ensure_arg(cache_in->Name() + "_side", side_tp, nullptr);
+          NodeArg& side_in = side_arg(node, scale_in_idx, /*is_output=*/false, cache_in->Name(), side_tp);
           set_input(node, scale_in_idx, side_in);
           add_graph_input(side_in);
 
           if (side_out_idx >= 0 && HasOutput(node, out_idx)) {
-            NodeArg& side_out = ensure_arg(node.OutputDefs()[out_idx]->Name() + "_side", side_tp, nullptr);
+            NodeArg& side_out =
+                side_arg(node, side_out_idx, /*is_output=*/true, node.OutputDefs()[out_idx]->Name(), side_tp);
             set_output(node, side_out_idx, side_out);
             add_graph_output(side_out);
           }

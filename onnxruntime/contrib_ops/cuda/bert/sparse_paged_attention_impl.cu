@@ -165,7 +165,9 @@ __global__ void SparsePagedAttentionSplitKernel(
                                             : -1;
             const int64_t slot = slot_mapping == nullptr ? mapped_slot : slot_mapping[current_token];
             if (slot >= 0) {
-              if (physical_block >= 0 && physical_block < num_blocks && static_cast<int64_t>(slot) < cache_capacity) {
+              // The append kernels write only device slots, so an explicit slot is valid whenever it is in
+              // device capacity, even if this token's logical block is currently on the host tier.
+              if (slot < cache_capacity) {
                 if constexpr (std::is_same<TCACHE, int8_t>::value) {
                   // Read back the quantized row so current and past tokens have identical semantics.
                   candidate_ref = slot;

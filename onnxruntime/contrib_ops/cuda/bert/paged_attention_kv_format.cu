@@ -5,7 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <cub/block/block_scan.cuh>
+#include "core/providers/cuda/cu_inc/cub.cuh"
 
 #include "contrib_ops/cuda/bert/paged_attention_kv_format.h"
 
