@@ -121,14 +121,14 @@ using namespace onnxruntime;
 #endif
 #endif
 
-#define TENSOR_READ_API_BEGIN                          \
-  API_IMPL_BEGIN                                       \
+#define ORT_TENSOR_READ_API_BEGIN                      \
+  ORT_API_IMPL_BEGIN                                   \
   auto v = reinterpret_cast<const ::OrtValue*>(value); \
   const auto& tensor = v->Get<onnxruntime::Tensor>();
 
-#define TENSOR_READWRITE_API_BEGIN \
-  API_IMPL_BEGIN                   \
-  auto v = (value);                \
+#define ORT_TENSOR_READWRITE_API_BEGIN \
+  ORT_API_IMPL_BEGIN                   \
+  auto v = (value);                    \
   auto* tensor = v->GetMutable<onnxruntime::Tensor>();
 
 namespace {
@@ -1399,18 +1399,23 @@ ORT_API_STATUS_IMPL(OrtApis::SynchronizeBoundOutputs, _Inout_ OrtIoBinding* bind
 }
 
 ORT_API_STATUS_IMPL(OrtApis::IsTensor, _In_ const OrtValue* value, _Out_ int* out) {
+  ORT_API_IMPL_BEGIN
   auto v = reinterpret_cast<const ::OrtValue*>(value);
   *out = v->IsTensor() ? 1 : 0;
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::HasValue, _In_ const OrtValue* value, _Out_ int* out) {
+  ORT_API_IMPL_BEGIN
   auto v = reinterpret_cast<const ::OrtValue*>(value);
   *out = v->IsAllocated() ? 1 : 0;
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::IsSparseTensor, _In_ const OrtValue* value, _Out_ int* out) {
+  ORT_API_IMPL_BEGIN
 #if !defined(DISABLE_SPARSE_TENSORS)
   auto v = reinterpret_cast<const ::OrtValue*>(value);
   *out = v->IsSparseTensor() ? 1 : 0;
@@ -1421,10 +1426,11 @@ ORT_API_STATUS_IMPL(OrtApis::IsSparseTensor, _In_ const OrtValue* value, _Out_ i
 
   return OrtApis::CreateStatus(ORT_FAIL, "SparseTensor is not supported in this build.");
 #endif
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::GetTensorMutableData, _Inout_ OrtValue* value, _Outptr_ void** output) {
-  TENSOR_READWRITE_API_BEGIN
+  ORT_TENSOR_READWRITE_API_BEGIN
   // Uncomment when WinML fixed their code
   // if (tensor->IsDataTypeString()) {
   //  return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED, "this API does not support strings");
@@ -1435,14 +1441,14 @@ ORT_API_STATUS_IMPL(OrtApis::GetTensorMutableData, _Inout_ OrtValue* value, _Out
 }
 
 ORT_API_STATUS_IMPL(OrtApis::GetTensorData, _In_ const OrtValue* value, _Outptr_ const void** output) {
-  TENSOR_READ_API_BEGIN
+  ORT_TENSOR_READ_API_BEGIN
   *output = tensor.DataRaw();
   return nullptr;
   API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::FillStringTensor, _Inout_ OrtValue* value, _In_ const char* const* s, size_t s_len) {
-  TENSOR_READWRITE_API_BEGIN
+  ORT_TENSOR_READWRITE_API_BEGIN
   auto* dst = tensor->MutableData<std::string>();
   auto len = static_cast<size_t>(tensor->Shape().Size());
   if (s_len != len) {
@@ -1457,7 +1463,7 @@ ORT_API_STATUS_IMPL(OrtApis::FillStringTensor, _Inout_ OrtValue* value, _In_ con
 }
 
 ORT_API_STATUS_IMPL(OrtApis::FillStringTensorElement, _Inout_ OrtValue* value, _In_ const char* s, size_t index) {
-  TENSOR_READWRITE_API_BEGIN
+  ORT_TENSOR_READWRITE_API_BEGIN
   auto* dst = tensor->MutableData<std::string>();
   const auto len = static_cast<size_t>(tensor->Shape().Size());
   if (index >= len) {
@@ -1472,7 +1478,7 @@ ORT_API_STATUS_IMPL(OrtApis::FillStringTensorElement, _Inout_ OrtValue* value, _
 
 ORT_API_STATUS_IMPL(OrtApis::GetResizedStringTensorElementBuffer, _Inout_ OrtValue* value,
                     _In_ size_t index, _In_ size_t length_in_bytes, _Inout_ char** buffer) {
-  TENSOR_READWRITE_API_BEGIN
+  ORT_TENSOR_READWRITE_API_BEGIN
   auto* dst = tensor->MutableData<std::string>();
   const auto len = static_cast<size_t>(tensor->Shape().Size());
 
@@ -1679,15 +1685,21 @@ static ORT_STATUS_PTR GetNodeDefListCountHelper(const OrtSession* sess, GetDefLi
 }
 
 ORT_API_STATUS_IMPL(OrtApis::SessionGetInputCount, _In_ const OrtSession* sess, _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   return GetNodeDefListCountHelper(sess, get_inputs_fn, out);
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::SessionGetOutputCount, _In_ const OrtSession* sess, _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   return GetNodeDefListCountHelper(sess, get_outputs_fn, out);
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::SessionGetOverridableInitializerCount, _In_ const OrtSession* sess, _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   return GetNodeDefListCountHelper(sess, get_overridable_initializers_fn, out);
+  ORT_API_IMPL_END
 }
 
 static ORT_STATUS_PTR GetNodeDefTypeInfoHelper(const OrtSession* sess, GetDefListFn get_fn, size_t index,
@@ -1707,15 +1719,21 @@ static ORT_STATUS_PTR GetNodeDefTypeInfoHelper(const OrtSession* sess, GetDefLis
 }
 
 ORT_API_STATUS_IMPL(OrtApis::SessionGetInputTypeInfo, _In_ const OrtSession* sess, size_t index, _Outptr_ struct OrtTypeInfo** out) {
+  ORT_API_IMPL_BEGIN
   return GetNodeDefTypeInfoHelper(sess, get_inputs_fn, index, out);
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::SessionGetOutputTypeInfo, _In_ const OrtSession* sess, size_t index, _Outptr_ struct OrtTypeInfo** out) {
+  ORT_API_IMPL_BEGIN
   return GetNodeDefTypeInfoHelper(sess, get_outputs_fn, index, out);
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::SessionGetOverridableInitializerTypeInfo, _In_ const OrtSession* sess, size_t index, _Outptr_ struct OrtTypeInfo** out) {
+  ORT_API_IMPL_BEGIN
   return GetNodeDefTypeInfoHelper(sess, get_overridable_initializers_fn, index, out);
+  ORT_API_IMPL_END
 }
 
 char* onnxruntime::StrDup(std::string_view str, OrtAllocator* allocator) {
@@ -2534,7 +2552,7 @@ ORT_API_STATUS_IMPL(OrtApis::GetExecutionProviderApi,
 
 ORT_API_STATUS_IMPL(OrtApis::TensorAt, _Inout_ OrtValue* value, const int64_t* location_values, size_t location_values_count,
                     _Outptr_ void** out) {
-  TENSOR_READWRITE_API_BEGIN
+  ORT_TENSOR_READWRITE_API_BEGIN
 
   if (tensor->IsDataTypeString()) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "this API does not support strings");
@@ -2731,7 +2749,7 @@ ORT_API_STATUS_IMPL(OrtApis::CreateSessionFromArrayWithPrepackedWeightsContainer
 }
 
 ORT_API_STATUS_IMPL(OrtApis::GetTensorMemoryInfo, _In_ const OrtValue* value, _Outptr_ const OrtMemoryInfo** memory_info) {
-  TENSOR_READ_API_BEGIN
+  ORT_TENSOR_READ_API_BEGIN
   *memory_info = &tensor.Location();
   return nullptr;
   API_IMPL_END

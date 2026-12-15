@@ -18,12 +18,21 @@ class CapiExceptionBoundaryCheckerTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.source = self.root / "boundary.cc"
-        self.source.write_text("API_IMPL_BEGIN\nAPI_IMPL_END\n", encoding="utf-8")
+        self.source.write_text(
+            "ORT_API_STATUS_IMPL(OrtApis::Example, int value) {\n"
+            "  ORT_API_IMPL_BEGIN\n"
+            "  return nullptr;\n"
+            "  ORT_API_IMPL_END\n"
+            "}\n",
+            encoding="utf-8",
+        )
 
-    def invoke(self, root):
+    def invoke(self, *roots):
         output = io.StringIO()
         with (
-            unittest.mock.patch.object(sys, "argv", ["checker", "--root", str(root), "--list"]),
+            unittest.mock.patch.object(
+                sys, "argv", ["checker", *[arg for root in roots for arg in ("--root", str(root))], "--list"]
+            ),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(output),
         ):
@@ -36,7 +45,6 @@ class CapiExceptionBoundaryCheckerTest(unittest.TestCase):
         result, output = self.invoke(relative_root)
         self.assertEqual(result, 0, output)
         self.assertIn((relative_root / "boundary.cc").as_posix(), output)
-        self.assertIn(f"under {relative_root.as_posix()}.", output)
 
     def test_absolute_root_outside_repo(self):
         with unittest.mock.patch.object(
@@ -45,26 +53,111 @@ class CapiExceptionBoundaryCheckerTest(unittest.TestCase):
             result, output = self.invoke(self.root)
         self.assertEqual(result, 0, output)
         self.assertIn(self.source.as_posix(), output)
-        self.assertIn(f"under {self.root.as_posix()}.", output)
 
-    def test_unbalanced_external_source_reports_failure(self):
-        self.source.write_text("API_IMPL_BEGIN\n", encoding="utf-8")
+    def test_missing_both_macros_fails_even_when_other_function_is_balanced(self):
+        with self.source.open("a", encoding="utf-8") as file:
+            file.write("ORT_API_STATUS_IMPL(OrtApis::Unguarded, int value) { return nullptr; }\n")
         result, output = self.invoke(self.root)
         self.assertEqual(result, 1, output)
-        self.assertIn("1 opening macro(s) vs 0 API_IMPL_END", output)
+        self.assertIn("OrtApis::Unguarded: expected one opening and one closing boundary", output)
+        self.assertIn("found 0 opening, 0 closing", output)
+
+    def test_missing_closing_boundary_fails(self):
+        self.source.write_text(
+            "ORT_API_STATUS_IMPL(OrtApis::MissingEnd) { ORT_API_IMPL_BEGIN return nullptr; }\n", encoding="utf-8"
+        )
+        result, output = self.invoke(self.root)
+        self.assertEqual(result, 1, output)
+        self.assertIn("found 1 opening, 0 closing", output)
+
+    def test_nested_boundary_does_not_guard_entry_point(self):
+        self.source.write_text(
+            "ORT_API_STATUS_IMPL(OrtApis::Nested) {\n"
+            "  auto helper = [] { ORT_API_IMPL_BEGIN return nullptr; ORT_API_IMPL_END };\n"
+            "  return helper();\n}\n",
+            encoding="utf-8",
+        )
+        result, output = self.invoke(self.root)
+        self.assertEqual(result, 1, output)
+        self.assertIn("boundary must enclose the entry point", output)
+
+    def test_code_outside_boundary_fails(self):
+        self.source.write_text(
+            "ORT_API_STATUS_IMPL(OrtApis::Partial) {\n"
+            "#if 1\n  ORT_API_IMPL_BEGIN\n  return nullptr;\n  ORT_API_IMPL_END\n"
+            '#else\n  return OrtApis::CreateStatus(ORT_FAIL, "unwrapped");\n#endif\n}\n',
+            encoding="utf-8",
+        )
+        result, output = self.invoke(self.root)
+        self.assertEqual(result, 1, output)
+        self.assertIn("executable code lies outside the exception boundary", output)
+
+    def test_default_roots_include_framework_and_providers(self):
+        session = self.root / "onnxruntime" / "core" / "session"
+        framework = self.root / "onnxruntime" / "core" / "framework"
+        providers = self.root / "onnxruntime" / "core" / "providers" / "cpu"
+        util = self.root / "onnxruntime" / "core" / "util"
+        training = self.root / "orttraining" / "orttraining" / "training_api"
+        session.mkdir(parents=True)
+        framework.mkdir(parents=True)
+        providers.mkdir(parents=True)
+        util.mkdir(parents=True)
+        training.mkdir(parents=True)
+        (session / "entry.cc").write_text(self.source.read_text(encoding="utf-8"), encoding="utf-8")
+        (framework / "entry.cc").write_text(
+            "ORT_API_STATUS_IMPL(OrtApis::Unwrapped) { return nullptr; }\n", encoding="utf-8"
+        )
+        (providers / "entry.cc").write_text(
+            "ORT_API_STATUS_IMPL(OrtApis::Provider) { return nullptr; }\n", encoding="utf-8"
+        )
+        (util / "entry.cc").write_text(self.source.read_text(encoding="utf-8"), encoding="utf-8")
+        (training / "entry.cc").write_text(self.source.read_text(encoding="utf-8"), encoding="utf-8")
+        with unittest.mock.patch.object(checker, "__file__", str(self.root / "tools" / "ci_build" / "checker.py")):
+            result, output = self.invoke()
+        self.assertEqual(result, 1, output)
+        self.assertIn("onnxruntime/core/framework/entry.cc", output)
+        self.assertIn("OrtApis::Unwrapped", output)
+        self.assertIn("onnxruntime/core/providers/cpu/entry.cc", output)
+        self.assertIn("OrtApis::Provider", output)
+
+    def test_missing_framework_directory_fails_coverage(self):
+        session = self.root / "onnxruntime" / "core" / "session"
+        training = self.root / "orttraining" / "orttraining" / "training_api"
+        session.mkdir(parents=True)
+        training.mkdir(parents=True)
+        (session / "entry.cc").write_text(self.source.read_text(encoding="utf-8"), encoding="utf-8")
+        (training / "entry.cc").write_text(self.source.read_text(encoding="utf-8"), encoding="utf-8")
+        with unittest.mock.patch.object(checker, "__file__", str(self.root / "tools" / "ci_build" / "checker.py")):
+            result, output = self.invoke()
+        self.assertEqual(result, 2, output)
+        self.assertIn(str(self.root / "onnxruntime" / "core" / "framework"), output)
 
     def test_missing_root_reports_usage_error(self):
         result, output = self.invoke(self.root / "missing")
         self.assertEqual(result, 2, output)
         self.assertIn("root directory not found", output)
 
-    def test_macro_definitions_and_line_comments_are_not_call_sites(self):
-        self.assertEqual(
-            checker.count_boundaries(
-                "#define OPEN \\\nAPI_IMPL_BEGIN\n// API_IMPL_END\nAPI_IMPL_BEGIN\nAPI_IMPL_END\n"
-            ),
-            (1, 1),
+    def test_empty_root_fails_coverage(self):
+        self.source.unlink()
+        result, output = self.invoke(self.root)
+        self.assertEqual(result, 1, output)
+        self.assertIn("scan coverage is incomplete", output)
+
+    def test_macro_definitions_strings_and_comments_are_not_call_sites(self):
+        checked, errors = checker.check_source(
+            "#define ORT_TEST_OPEN \\\nORT_API_IMPL_BEGIN\n"
+            "// ORT_API_STATUS_IMPL(OrtApis::Comment) { ORT_API_IMPL_BEGIN ORT_API_IMPL_END }\n"
+            'const char* s = "ORT_API_STATUS_IMPL(OrtApis::Literal) { ORT_API_IMPL_BEGIN ORT_API_IMPL_END }";\n'
+            "ORT_API_STATUS_IMPL(OrtApis::Real) { /* ORT_API_IMPL_BEGIN */\n"
+            "  ORT_TENSOR_READ_API_BEGIN\n  return nullptr;\n  ORT_API_IMPL_END\n}\n"
         )
+        self.assertEqual((checked, errors), (1, []))
+
+    def test_existing_unprefixed_boundary_macros_are_recognized(self):
+        checked, errors = checker.check_source(
+            "ORT_API_STATUS_IMPL(OrtApis::Legacy) { API_IMPL_BEGIN return nullptr; API_IMPL_END }\n"
+        )
+        self.assertEqual((checked, errors), (1, []))
 
 
 if __name__ == "__main__":

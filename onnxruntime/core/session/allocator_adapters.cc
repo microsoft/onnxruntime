@@ -249,6 +249,7 @@ ORT_API_STATUS_IMPL(OrtApis::CreateAllocator, const OrtSession* sess,
 ORT_API_STATUS_IMPL(OrtApis::CreateAndRegisterAllocator, _Inout_ OrtEnv* ort_env,
                     _In_ const OrtMemoryInfo* mem_info,
                     _In_ const OrtArenaCfg* arena_cfg) {
+  ORT_API_IMPL_BEGIN
   using namespace onnxruntime;
   if (!ort_env) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Env is null");
@@ -265,10 +266,12 @@ ORT_API_STATUS_IMPL(OrtApis::CreateAndRegisterAllocator, _Inout_ OrtEnv* ort_env
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, st.ErrorMessage().c_str());
   }
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::RegisterAllocator, _Inout_ OrtEnv* ort_env,
                     _In_ OrtAllocator* allocator) {
+  ORT_API_IMPL_BEGIN
   using namespace onnxruntime;
   if (!ort_env) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Env is null");
@@ -293,10 +296,12 @@ ORT_API_STATUS_IMPL(OrtApis::RegisterAllocator, _Inout_ OrtEnv* ort_env,
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, st.ErrorMessage().c_str());
   }
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::UnregisterAllocator, _Inout_ OrtEnv* ort_env,
                     _In_ const OrtMemoryInfo* mem_info) {
+  ORT_API_IMPL_BEGIN
   using namespace onnxruntime;
   if (!ort_env) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Env is null");
@@ -313,6 +318,7 @@ ORT_API_STATUS_IMPL(OrtApis::UnregisterAllocator, _Inout_ OrtEnv* ort_env,
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, st.ErrorMessage().c_str());
   }
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API(void, OrtApis::ReleaseAllocator, _Frees_ptr_opt_ OrtAllocator* allocator) {
@@ -324,6 +330,7 @@ ORT_API_STATUS_IMPL(OrtApis::CreateAndRegisterAllocatorV2, _Inout_ OrtEnv* ort_e
                     _In_reads_(num_keys) const char* const* provider_options_keys,
                     _In_reads_(num_keys) const char* const* provider_options_values,
                     _In_ size_t num_keys) {
+  ORT_API_IMPL_BEGIN
   using namespace onnxruntime;
   std::unordered_map<std::string, std::string> options;
   for (size_t i = 0; i != num_keys; i++) {
@@ -351,10 +358,12 @@ ORT_API_STATUS_IMPL(OrtApis::CreateAndRegisterAllocatorV2, _Inout_ OrtEnv* ort_e
   auto& env = ort_env->GetEnvironment();
   auto st = env.CreateAndRegisterAllocatorV2(provider_type, *mem_info, options, arena_cfg);
   return onnxruntime::ToOrtStatus(st);
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::GetSharedAllocator, _In_ OrtEnv* ort_env, _In_ const OrtMemoryInfo* mem_info,
                     _Outptr_result_maybenull_ OrtAllocator** allocator) {
+  ORT_API_IMPL_BEGIN
   *allocator = nullptr;
 
   if (ort_env == nullptr || mem_info == nullptr) {
@@ -364,6 +373,7 @@ ORT_API_STATUS_IMPL(OrtApis::GetSharedAllocator, _In_ OrtEnv* ort_env, _In_ cons
   auto& env = ort_env->GetEnvironment();
   auto st = env.GetSharedAllocator(*mem_info, *allocator);
   return onnxruntime::ToOrtStatus(st);
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::CreateSharedAllocator,
@@ -373,6 +383,7 @@ ORT_API_STATUS_IMPL(OrtApis::CreateSharedAllocator,
                     [[maybe_unused]] _In_ OrtAllocatorType allocator_type,
                     [[maybe_unused]] _In_opt_ const OrtKeyValuePairs* allocator_options,
                     _Outptr_opt_ OrtAllocator** allocator) {
+  ORT_API_IMPL_BEGIN
 #if !defined(ORT_MINIMAL_BUILD)
 
   if (ort_env == nullptr || ep_device == nullptr) {
@@ -389,12 +400,14 @@ ORT_API_STATUS_IMPL(OrtApis::CreateSharedAllocator,
   *allocator = nullptr;
   return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED, "This API in not supported in a minimal build.");
 #endif
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::ReleaseSharedAllocator,
                     [[maybe_unused]] _In_ OrtEnv* ort_env,
                     [[maybe_unused]] _In_ const OrtEpDevice* ep_device,
                     [[maybe_unused]] _In_ OrtDeviceMemoryType mem_type) {
+  ORT_API_IMPL_BEGIN
 #if !defined(ORT_MINIMAL_BUILD)
   if (ort_env == nullptr || ep_device == nullptr) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "OrtEnv and OrtEpDevice must be provided");
@@ -408,4 +421,5 @@ ORT_API_STATUS_IMPL(OrtApis::ReleaseSharedAllocator,
   // there's no support for plugin EPs in a minimal build so you can't get an OrtEpDevice
   return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED, "This API in not supported in a minimal build.");
 #endif
+  ORT_API_IMPL_END
 }

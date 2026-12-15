@@ -84,28 +84,35 @@ ORT_API_STATUS_IMPL(OrtApis::SetDimensions, OrtTensorTypeAndShapeInfo* info,
 
 ORT_API_STATUS_IMPL(OrtApis::GetTensorElementType, _In_ const struct OrtTensorTypeAndShapeInfo* info,
                     _Out_ ONNXTensorElementDataType* out) {
+  ORT_API_IMPL_BEGIN
   *out = info->GetElementType();
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::GetDimensionsCount, _In_ const struct OrtTensorTypeAndShapeInfo* info,
                     _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   *out = (info->HasShape()) ? info->GetShape()->NumDimensions() : 0;
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::GetDimensions, _In_ const struct OrtTensorTypeAndShapeInfo* info,
                     _Out_ int64_t* dim_values, size_t dim_values_length) {
+  ORT_API_IMPL_BEGIN
   if (info->HasShape()) {
     info->GetShape()->CopyDims(dim_values, dim_values_length);
   }
   // else we should probably return an error, but for backward compatibility with the previous implementation we don't.
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::GetSymbolicDimensions,
                     _In_ const struct OrtTensorTypeAndShapeInfo* info,
                     _Out_writes_all_(dim_params_length) const char** names, size_t dim_params_length) {
+  ORT_API_IMPL_BEGIN
   if (info->HasShape()) {
     size_t end = info->GetShape()->NumDimensions();
     end = std::min(end, dim_params_length);
@@ -116,6 +123,7 @@ ORT_API_STATUS_IMPL(OrtApis::GetSymbolicDimensions,
   }
   // else we should probably return an error, but for backward compatibility with the previous implementation we don't.
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API(bool, OrtApis::TensorTypeAndShape_HasShape, _In_ const struct OrtTensorTypeAndShapeInfo* info) {
@@ -125,6 +133,7 @@ ORT_API(bool, OrtApis::TensorTypeAndShape_HasShape, _In_ const struct OrtTensorT
 ORT_API_STATUS_IMPL(OrtApis::SetSymbolicDimensions,
                     _In_ struct OrtTensorTypeAndShapeInfo* info,
                     _In_ const char** names, _In_ size_t dim_params_length) {
+  ORT_API_IMPL_BEGIN
   size_t num_dims = dim_params_length;
   onnxruntime::TensorShapeVector shape_vec;
   if (info->HasShape()) {
@@ -149,6 +158,7 @@ ORT_API_STATUS_IMPL(OrtApis::SetSymbolicDimensions,
   info->SetShape(std::move(shape_info));
 
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::GetTensorShapeElementCount,

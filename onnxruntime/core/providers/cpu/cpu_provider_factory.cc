@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include "core/framework/error_code_helper.h"
 #include "core/providers/cpu/cpu_execution_provider.h"
 #include "core/providers/cpu/cpu_provider_factory_creator.h"
 #include "core/session/abi_session_options_impl.h"
@@ -46,14 +47,18 @@ std::shared_ptr<IExecutionProviderFactory> CPUProviderFactoryCreator::Create(int
 }  // namespace onnxruntime
 
 ORT_API_STATUS_IMPL(OrtSessionOptionsAppendExecutionProvider_CPU, _In_ OrtSessionOptions* options, int use_arena) {
+  ORT_API_IMPL_BEGIN
   options->provider_factories.push_back(onnxruntime::CPUProviderFactoryCreator::Create(use_arena));
   return nullptr;
+  ORT_API_IMPL_END
 }
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma warning(disable : 26409)
 #endif
 ORT_API_STATUS_IMPL(OrtApis::CreateCpuMemoryInfo, enum OrtAllocatorType type, enum OrtMemType mem_type,
                     _Outptr_ OrtMemoryInfo** out) {
+  ORT_API_IMPL_BEGIN
   *out = new OrtMemoryInfo(onnxruntime::CPU, type, OrtDevice(), mem_type);
   return nullptr;
+  ORT_API_IMPL_END
 }

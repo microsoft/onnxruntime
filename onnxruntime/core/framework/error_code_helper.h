@@ -40,6 +40,9 @@ Status ToStatusAndRelease(OrtStatus* ort_status,
 #define API_IMPL_END }
 #endif
 
+#define ORT_API_IMPL_BEGIN API_IMPL_BEGIN
+#define ORT_API_IMPL_END API_IMPL_END
+
 // Check condition. If met, return an OrtStatus* error with the given OrtErrorCode.
 #define ORT_API_RETURN_IF(condition, ort_error_code, ...)                                           \
   do {                                                                                              \

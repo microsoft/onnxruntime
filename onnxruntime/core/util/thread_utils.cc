@@ -11,6 +11,7 @@
 #endif
 #include <thread>
 #include "core/session/ort_apis.h"
+#include "core/framework/error_code_helper.h"
 #include "core/common/string_utils.h"
 #include "core/common/logging/logging.h"
 
@@ -191,8 +192,10 @@ CreateThreadPool(Env* env, OrtThreadPoolParams options, ThreadPoolType tpool_typ
 #endif
 namespace OrtApis {
 ORT_API_STATUS_IMPL(CreateThreadingOptions, _Outptr_ OrtThreadingOptions** out) {
+  ORT_API_IMPL_BEGIN
   *out = new OrtThreadingOptions();
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API(void, ReleaseThreadingOptions, _Frees_ptr_opt_ OrtThreadingOptions* p) {
@@ -200,21 +203,26 @@ ORT_API(void, ReleaseThreadingOptions, _Frees_ptr_opt_ OrtThreadingOptions* p) {
 }
 
 ORT_API_STATUS_IMPL(SetGlobalIntraOpNumThreads, _Inout_ OrtThreadingOptions* tp_options, int intra_op_num_threads) {
+  ORT_API_IMPL_BEGIN
   if (!tp_options) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Received null OrtThreadingOptions");
   }
   tp_options->intra_op_thread_pool_params.thread_pool_size = intra_op_num_threads;
   return nullptr;
+  ORT_API_IMPL_END
 }
 ORT_API_STATUS_IMPL(SetGlobalInterOpNumThreads, _Inout_ OrtThreadingOptions* tp_options, int inter_op_num_threads) {
+  ORT_API_IMPL_BEGIN
   if (!tp_options) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Received null OrtThreadingOptions");
   }
   tp_options->inter_op_thread_pool_params.thread_pool_size = inter_op_num_threads;
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(SetGlobalSpinControl, _Inout_ OrtThreadingOptions* tp_options, int allow_spinning) {
+  ORT_API_IMPL_BEGIN
   if (!tp_options) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Received null OrtThreadingOptions");
   }
@@ -224,45 +232,55 @@ ORT_API_STATUS_IMPL(SetGlobalSpinControl, _Inout_ OrtThreadingOptions* tp_option
   tp_options->intra_op_thread_pool_params.allow_spinning = (allow_spinning != 0);
   tp_options->inter_op_thread_pool_params.allow_spinning = (allow_spinning != 0);
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(SetGlobalDenormalAsZero, _Inout_ OrtThreadingOptions* tp_options) {
+  ORT_API_IMPL_BEGIN
   if (!tp_options) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Received null OrtThreadingOptions");
   }
   tp_options->intra_op_thread_pool_params.set_denormal_as_zero = true;
   tp_options->inter_op_thread_pool_params.set_denormal_as_zero = true;
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(SetGlobalCustomCreateThreadFn, _Inout_ OrtThreadingOptions* tp_options, _In_ OrtCustomCreateThreadFn ort_custom_create_thread_fn) {
+  ORT_API_IMPL_BEGIN
   if (!tp_options) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Received null OrtThreadingOptions");
   }
   tp_options->inter_op_thread_pool_params.custom_create_thread_fn = ort_custom_create_thread_fn;
   tp_options->intra_op_thread_pool_params.custom_create_thread_fn = ort_custom_create_thread_fn;
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(SetGlobalCustomThreadCreationOptions, _Inout_ OrtThreadingOptions* tp_options, _In_ void* ort_custom_thread_creation_options) {
+  ORT_API_IMPL_BEGIN
   if (!tp_options) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Received null OrtThreadingOptions");
   }
   tp_options->inter_op_thread_pool_params.custom_thread_creation_options = ort_custom_thread_creation_options;
   tp_options->intra_op_thread_pool_params.custom_thread_creation_options = ort_custom_thread_creation_options;
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(SetGlobalCustomJoinThreadFn, _Inout_ OrtThreadingOptions* tp_options, _In_ OrtCustomJoinThreadFn ort_custom_join_thread_fn) {
+  ORT_API_IMPL_BEGIN
   if (!tp_options) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Received null OrtThreadingOptions");
   }
   tp_options->inter_op_thread_pool_params.custom_join_thread_fn = ort_custom_join_thread_fn;
   tp_options->intra_op_thread_pool_params.custom_join_thread_fn = ort_custom_join_thread_fn;
   return nullptr;
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(SetGlobalIntraOpThreadAffinity, _Inout_ OrtThreadingOptions* tp_options, const char* affinity_string) {
+  ORT_API_IMPL_BEGIN
 #if defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
   ORT_UNUSED_PARAMETER(tp_options);
   ORT_UNUSED_PARAMETER(affinity_string);
@@ -285,6 +303,7 @@ ORT_API_STATUS_IMPL(SetGlobalIntraOpThreadAffinity, _Inout_ OrtThreadingOptions*
   tp_options->intra_op_thread_pool_params.affinity_str = affinity_string;
   return nullptr;
 #endif
+  ORT_API_IMPL_END
 }
 
 }  // namespace OrtApis

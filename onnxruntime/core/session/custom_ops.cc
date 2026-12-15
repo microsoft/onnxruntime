@@ -162,40 +162,49 @@ static OrtStatusPtr ExecuteIfKernelApiEnabled(const T&) {
 #endif
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetInputCount, _In_ const OrtKernelContext* context, _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     *out = reinterpret_cast<const onnxruntime::OpKernelContextInternal*>(context)->InputCount();
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetOutputCount, _In_ const OrtKernelContext* context, _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     *out = reinterpret_cast<const onnxruntime::OpKernelContextInternal*>(context)->OutputCount();
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetInput, _In_ const OrtKernelContext* context, _In_ size_t index,
                     _Out_ const OrtValue** out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* ctx = reinterpret_cast<const onnxruntime::OpKernelContextInternal*>(context);
     *out = reinterpret_cast<const OrtValue*>(ctx->GetInputMLValue(onnxruntime::narrow<int>(index)));
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetOutput, _Inout_ OrtKernelContext* context, _In_ size_t index,
                     _In_ const int64_t* dim_values, size_t dim_count, _Out_ OrtValue** out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     onnxruntime::TensorShape shape(dim_values, dim_count);
     auto* ctx = reinterpret_cast<onnxruntime::OpKernelContextInternal*>(context);
     *out = reinterpret_cast<OrtValue*>(ctx->OutputMLValue(onnxruntime::narrow<int>(index), shape));
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetGPUComputeStream, _In_ const OrtKernelContext* context,
                     _Outptr_ void** out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     auto* stream = reinterpret_cast<const onnxruntime::OpKernelContext*>(context)->GetComputeStream();
     if (stream)
@@ -204,19 +213,23 @@ ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetGPUComputeStream, _In_ const OrtKe
       *out = nullptr;
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetSyncStream, _In_ const OrtKernelContext* context,
                     _Outptr_result_maybenull_ OrtSyncStream** out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     auto* stream = reinterpret_cast<const onnxruntime::OpKernelContext*>(context)->GetComputeStream();
     *out = reinterpret_cast<OrtSyncStream*>(stream);
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetAllocator, _In_ const OrtKernelContext* context,
                     _In_ const OrtMemoryInfo* mem_info, _Outptr_ OrtAllocator** out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* ctx = reinterpret_cast<const onnxruntime::OpKernelContextInternal*>(context);
     onnxruntime::AllocatorPtr allocator = ctx->GetAllocator(mem_info->device);
@@ -228,10 +241,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetAllocator, _In_ const OrtKernelCon
     *out = p.release();
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetResource, _In_ const OrtKernelContext* context,
                     _In_ int resource_version, _In_ int resource_id, _Outptr_ void** resource) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     *resource = {};
     const auto* ctx = reinterpret_cast<const onnxruntime::OpKernelContext*>(context);
@@ -242,10 +257,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetResource, _In_ const OrtKernelCont
     *resource = stream->GetResource(resource_version, resource_id);
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_ParallelFor, _In_ const OrtKernelContext* context,
                     _In_ void (*fn)(void*, size_t), _In_ size_t total, _In_ size_t num_batch, _In_ void* usr_data) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     if (!context) {
       return OrtApis::CreateStatus(ORT_RUNTIME_EXCEPTION, "Invalid context");
@@ -268,22 +285,26 @@ ORT_API_STATUS_IMPL(OrtApis::KernelContext_ParallelFor, _In_ const OrtKernelCont
     }
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetLogger, _In_ const OrtKernelContext* context,
                     _Outptr_ const OrtLogger** logger) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto& kernel_ctx_logger = reinterpret_cast<const onnxruntime::OpKernelContextInternal*>(context)->Logger();
 
     *logger = kernel_ctx_logger.ToExternal();
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 // Enabled via ExecuteIfKernelApiEnabled due to KernelContext_GetLogger
 ORT_API_STATUS_IMPL(OrtApis::Logger_LogMessage, _In_ const OrtLogger* logger, OrtLoggingLevel log_severity_level,
                     _In_z_ const char* message, _In_z_ const ORTCHAR_T* file_path, int line_number,
                     _In_z_ const char* func_name) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto& actual_logger = *reinterpret_cast<const onnxruntime::logging::Logger*>(logger);
     const auto severity = static_cast<onnxruntime::logging::Severity>(log_severity_level);
@@ -309,16 +330,19 @@ ORT_API_STATUS_IMPL(OrtApis::Logger_LogMessage, _In_ const OrtLogger* logger, Or
 
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 // Enabled via ExecuteIfKernelApiEnabled due to KernelContext_GetLogger
 ORT_API_STATUS_IMPL(OrtApis::Logger_GetLoggingSeverityLevel, _In_ const OrtLogger* logger,
                     _Out_ OrtLoggingLevel* out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto& actual_logger = *reinterpret_cast<const onnxruntime::logging::Logger*>(logger);
     *out = static_cast<OrtLoggingLevel>(actual_logger.GetSeverity());
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 #if ENABLE_CUSTOM_OP_API
@@ -337,14 +361,17 @@ static OrtStatusPtr ExecuteIfCustomOpsApiEnabled(const T&) {
 
 ORT_API_STATUS_IMPL(OrtApis::ShapeInferContext_GetInputCount, _In_ const OrtShapeInferContext* context,
                     _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfCustomOpsApiEnabled([&]() -> OrtStatusPtr {
     *out = context->GetInputCount();
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::ShapeInferContext_GetInputTypeShape, _In_ const OrtShapeInferContext* context,
                     _In_ size_t index, _Outptr_ OrtTensorTypeAndShapeInfo** info) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfCustomOpsApiEnabled([&]() -> OrtStatusPtr {
     *info = context->GetInputTypeShape(index);
     if (*info) {
@@ -354,10 +381,12 @@ ORT_API_STATUS_IMPL(OrtApis::ShapeInferContext_GetInputTypeShape, _In_ const Ort
                                    "Failed to fetch type shape info for the index.");
     }
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::ShapeInferContext_GetAttribute, _In_ const OrtShapeInferContext* context,
                     _In_ const char* attr_name, _Outptr_ const OrtOpAttr** attr) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfCustomOpsApiEnabled([&]() -> OrtStatusPtr {
     *attr = reinterpret_cast<const OrtOpAttr*>(context->GetAttr(attr_name));
     if (*attr) {
@@ -366,10 +395,12 @@ ORT_API_STATUS_IMPL(OrtApis::ShapeInferContext_GetAttribute, _In_ const OrtShape
       return OrtApis::CreateStatus(OrtErrorCode::ORT_INVALID_ARGUMENT, "Attribute does not exist.");
     }
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::ShapeInferContext_SetOutputTypeShape, _In_ const OrtShapeInferContext* context,
                     _In_ size_t index, _In_ const OrtTensorTypeAndShapeInfo* info) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfCustomOpsApiEnabled([&]() -> OrtStatusPtr {
     auto status = context->SetOutputTypeShape(index, info);
     if (status.IsOK()) {
@@ -378,10 +409,12 @@ ORT_API_STATUS_IMPL(OrtApis::ShapeInferContext_SetOutputTypeShape, _In_ const Or
       return OrtApis::CreateStatus(static_cast<OrtErrorCode>(status.Code()), status.ErrorMessage().c_str());
     }
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::ReadOpAttr, _In_ const OrtOpAttr* op_attr, _In_ OrtOpAttrType type, _Inout_ void* data,
                     _In_ size_t len, _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfCustomOpsApiEnabled([&]() -> OrtStatusPtr {
     if (!op_attr) {
       return OrtApis::CreateStatus(OrtErrorCode::ORT_INVALID_ARGUMENT, "Invalid attribute.");
@@ -495,30 +528,36 @@ ORT_API_STATUS_IMPL(OrtApis::ReadOpAttr, _In_ const OrtOpAttr* op_attr, _In_ Ort
 
     return ret;
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttribute_float, _In_ const OrtKernelInfo* info, _In_ const char* name,
                     _Out_ float* out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     auto status = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetAttr<float>(name, out);
     if (status.IsOK())
       return nullptr;
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttribute_int64, _In_ const OrtKernelInfo* info, _In_ const char* name,
                     _Out_ int64_t* out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     auto status = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetAttr<int64_t>(name, out);
     if (status.IsOK())
       return nullptr;
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttribute_string, _In_ const OrtKernelInfo* info, _In_ const char* name,
                     _Out_ char* out, _Inout_ size_t* size) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     std::string value;
     auto status = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetAttr<std::string>(name, &value);
@@ -538,6 +577,7 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttribute_string, _In_ const OrtKernel
     }
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 template <typename T, typename std::enable_if<std::is_fundamental<T>::value, int>::type = 0>
@@ -617,6 +657,7 @@ static Status CopyStringDataFromVectorToMemory(const std::vector<std::string>& v
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttributeArray_float, _In_ const OrtKernelInfo* info, _In_ const char* name,
                     _Out_ float* out, _Inout_ size_t* size) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     std::vector<float> values;
     auto status = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetAttrs<float>(name, values);
@@ -625,10 +666,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttributeArray_float, _In_ const OrtKe
     }
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttributeArray_int64, _In_ const OrtKernelInfo* info, _In_ const char* name,
                     _Out_ int64_t* out, _Inout_ size_t* size) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     std::vector<int64_t> values;
     auto status = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetAttrs<int64_t>(name, values);
@@ -637,10 +680,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttributeArray_int64, _In_ const OrtKe
     }
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttributeArray_string, _In_ const OrtKernelInfo* info, _In_ const char* name,
                     _Inout_ OrtAllocator* allocator, _Outptr_result_buffer_maybenull_(*size) char*** out, _Out_ size_t* size) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     std::vector<std::string> values;
     auto status = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetAttrs<std::string>(name, values);
@@ -649,10 +694,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttributeArray_string, _In_ const OrtK
     }
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttribute_tensor, _In_ const OrtKernelInfo* info, _In_z_ const char* name,
                     _Inout_ OrtAllocator* allocator, _Outptr_ OrtValue** out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_kinfo = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
 
@@ -690,24 +737,30 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAttribute_tensor, _In_ const OrtKernel
     *out = value.release();
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetInputCount, _In_ const OrtKernelInfo* info, _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     *out = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetInputCount();
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOutputCount, _In_ const OrtKernelInfo* info, _Out_ size_t* out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     *out = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetOutputCount();
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetInputName, _In_ const OrtKernelInfo* info, size_t index,
                     _Out_opt_ char* out, _Inout_ size_t* size) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
     const auto input_defs = op_info->node().InputDefs();
@@ -721,10 +774,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetInputName, _In_ const OrtKernelInfo* 
 
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOutputName, _In_ const OrtKernelInfo* info, size_t index,
                     _Out_opt_ char* out, _Inout_ size_t* size) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
     const auto output_defs = op_info->node().OutputDefs();
@@ -739,10 +794,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOutputName, _In_ const OrtKernelInfo*
 
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetInputTypeInfo, _In_ const OrtKernelInfo* info, size_t index,
                     _Outptr_ OrtTypeInfo** type_info) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
     const auto input_defs = op_info->node().InputDefs();
@@ -762,10 +819,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetInputTypeInfo, _In_ const OrtKernelIn
     *type_info = type_info_ret.release();
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOutputTypeInfo, _In_ const OrtKernelInfo* info, size_t index,
                     _Outptr_ OrtTypeInfo** type_info) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
     const auto output_defs = op_info->node().OutputDefs();
@@ -785,19 +844,23 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOutputTypeInfo, _In_ const OrtKernelI
     *type_info = type_info_ret.release();
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetConstantInput_tensor, _In_ const OrtKernelInfo* info, _In_ size_t index,
                     _Out_ int* is_constant, _Outptr_ const OrtValue** out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
     *is_constant = static_cast<int>(op_info->TryGetConstantInput(gsl::narrow_cast<int>(index), out));
     return nullptr;
   });
+  ORT_API_IMPL_END
 };
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetNodeName, _In_ const OrtKernelInfo* info, _Out_opt_ char* out,
                     _Inout_ size_t* size) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
 
@@ -806,10 +869,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetNodeName, _In_ const OrtKernelInfo* i
 
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOperatorDomain, _In_ const OrtKernelInfo* info, _Out_opt_ char* out,
                     _Inout_ size_t* size) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
 
@@ -819,10 +884,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOperatorDomain, _In_ const OrtKernelI
 
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOperatorType, _In_ const OrtKernelInfo* info, _Out_opt_ char* out,
                     _Inout_ size_t* size) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
 
@@ -832,10 +899,12 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOperatorType, _In_ const OrtKernelInf
 
     return onnxruntime::ToOrtStatus(status);
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOperatorSinceVersion, _In_ const OrtKernelInfo* info,
                     _Out_ int* since_version) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
 
@@ -847,9 +916,11 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetOperatorSinceVersion, _In_ const OrtK
     *since_version = op_info->node().SinceVersion();
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetLogger, _In_ const OrtKernelInfo* info, _Outptr_ const OrtLogger** logger) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* ep = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetExecutionProvider();
 
@@ -868,9 +939,11 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetLogger, _In_ const OrtKernelInfo* inf
     *logger = ep_logger->ToExternal();
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAllocator, _In_ const OrtKernelInfo* info, _In_ OrtMemType mem_type, _Outptr_ OrtAllocator** out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     onnxruntime::AllocatorPtr allocator = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info)->GetAllocator(mem_type);
     if (!allocator) {
@@ -880,9 +953,11 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfoGetAllocator, _In_ const OrtKernelInfo* i
     *out = p.release();
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetConfigEntries, _In_ const OrtKernelInfo* info, _Outptr_ OrtKeyValuePairs** out) {
+  ORT_API_IMPL_BEGIN
   return ExecuteIfKernelApiEnabled([&]() -> OrtStatusPtr {
     const auto* op_info = reinterpret_cast<const onnxruntime::OpKernelInfo*>(info);
     const auto& config_options_map = op_info->GetConfigOptions().GetConfigOptionsMap();
@@ -895,9 +970,11 @@ ORT_API_STATUS_IMPL(OrtApis::KernelInfo_GetConfigEntries, _In_ const OrtKernelIn
     *out = kvps.release();
     return nullptr;
   });
+  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetScratchBuffer, _In_ const OrtKernelContext* context, _In_ const OrtMemoryInfo* mem_info, _In_ size_t count_or_bytes, _Outptr_ void** out) {
+  ORT_API_IMPL_BEGIN
   if (count_or_bytes == 0) {
     *out = nullptr;
     return nullptr;
@@ -909,6 +986,7 @@ ORT_API_STATUS_IMPL(OrtApis::KernelContext_GetScratchBuffer, _In_ const OrtKerne
   onnxruntime::Stream* stream = reinterpret_cast<const onnxruntime::OpKernelContext*>(context)->GetComputeStream();
   *out = AllocateBufferWithOptions(*allocator, count_or_bytes, false, stream);
   return nullptr;
+  ORT_API_IMPL_END
 };
 
 #if ENABLE_CUSTOM_OP_API

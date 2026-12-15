@@ -2,7 +2,9 @@
 // Licensed under the MIT License.
 
 #include "core/providers/coreml/coreml_provider_factory.h"
+#include "core/framework/error_code_helper.h"
 #include "core/session/abi_session_options_impl.h"
+#include "core/session/ort_apis.h"
 #include "coreml_execution_provider.h"
 #include "coreml_provider_factory_creator.h"
 
@@ -36,6 +38,8 @@ std::shared_ptr<IExecutionProviderFactory> CoreMLProviderFactoryCreator::Create(
 
 ORT_API_STATUS_IMPL(OrtSessionOptionsAppendExecutionProvider_CoreML,
                     _In_ OrtSessionOptions* options, uint32_t coreml_flags) {
+  ORT_API_IMPL_BEGIN
   options->provider_factories.push_back(onnxruntime::CoreMLProviderFactoryCreator::Create(coreml_flags));
   return nullptr;
+  ORT_API_IMPL_END
 }
