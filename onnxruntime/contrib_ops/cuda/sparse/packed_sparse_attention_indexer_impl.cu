@@ -33,6 +33,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <type_traits>
 
 #include "contrib_ops/cpu/sparse/packed_sparse_attention_indexer_common.h"
 #include "contrib_ops/cuda/sparse/sparse_attention_indexer_device_math.cuh"
@@ -2825,7 +2826,10 @@ Status LaunchQsaPackedSparseAttentionIndexer(
         ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", true);
     static const bool warp_heads =
         ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", true);
-    if (tc_score && params.batch_size == 1 && params.total_tokens >= 64) {
+    // The tensor-core scorer rounds query/key to BF16, so it is only used when the op already computes in BF16;
+    // FP32/FP16 keep the exact scorer so their top-k selection is not perturbed by BF16 rounding.
+    constexpr bool bf16_compute = std::is_same<T, __nv_bfloat16>::value;
+    if (bf16_compute && tc_score && params.batch_size == 1 && params.total_tokens >= 64) {
       static const bool tc_kernel_ready = []() {
         cudaFuncAttributes attrs{};
         return cudaFuncGetAttributes(&attrs, QsaRaggedPrefillScoreTcKernel<TState>) == cudaSuccess &&
