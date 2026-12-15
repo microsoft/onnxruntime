@@ -129,7 +129,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "  bin/               the native binaries that ship: onnxruntime_providers_webgpu.dll, dxcompiler.dll and\n"
             "                     D3D12/ (the Agility SDK runtime) on Windows, libonnxruntime_providers_webgpu.so on\n"
             "                     Linux, libonnxruntime_providers_webgpu.dylib on macOS\n"
-            "  symbols/           onnxruntime_providers_webgpu.pdb on Windows; no packaging task uses it\n"
+            "  symbols/           the debug symbols: onnxruntime_providers_webgpu.pdb on Windows\n"
             "  version/<version>  an empty file named after the package version\n"
             "Other platforms' subdirectories may already be in the output binaries directory, so one directory can\n"
             "collect the binaries of all platforms.\n"

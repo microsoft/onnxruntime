@@ -103,8 +103,7 @@ jobs:
       - name: Package wheel
         run: python $env:RUN_TASK package-wheel --input-binaries-dir "${{ runner.temp }}/binaries" --output-wheel-dir "${{ runner.temp }}/wheel"
 
-      # The packaging tasks don't use the symbols, so keep them out of the binaries artifact that the packaging jobs
-      # download.
+      # Upload the symbols separately, so that the packaging jobs that download the binaries don't download them too.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webgpu_plugin_binaries_win_${{ matrix.arch }}
