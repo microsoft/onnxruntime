@@ -508,7 +508,7 @@ AddBiasForGemm(const float* Bias, float* C, size_t CountM, size_t CountN, size_t
 {
     for (size_t m = 0; m < CountM; m++) {
         const float* bias = Bias;
-        float* sum = C;
+        float* sum = C + m * ldc;
         for (size_t n = 0; n < CountN; n += 4) {
             if (CountN - n < 4) {
                 for (size_t nn = n; nn < CountN; nn++) {
@@ -525,7 +525,6 @@ AddBiasForGemm(const float* Bias, float* C, size_t CountM, size_t CountN, size_t
             bias += 4;
             sum += 4;
         }
-        C += ldc;
     }
 }
 
@@ -886,6 +885,46 @@ HQ8BitGemm_CompFp16(
     }
 }
 
+template <typename KernelFn>
+void
+RunBlockSumGemm(
+    KernelFn&& Kernel,
+    const MLAS_QNBIT_GEMM_DATA_PARAMS<float>* DataParams,
+    size_t StartM,
+    size_t StartN,
+    size_t CountM,
+    size_t CountN
+)
+{
+    const size_t ldc = DataParams->ldc;
+    const size_t offset = StartM * ldc + StartN;
+    const float* bias = DataParams->Bias ? DataParams->Bias + StartN : nullptr;
+    const auto compute = [&](float* out, size_t out_ldc) {
+#if defined(MLAS_TARGET_RISCV64)
+        // RVV already applies bias after correcting each block.
+        Kernel(out, out_ldc, bias);
+#else
+        // The uncorrected dot product can be large enough to round away the bias
+        // even when the zero-point correction cancels the entire dot product.
+        Kernel(out, out_ldc, nullptr);
+        if (bias) {
+            AddBiasForGemm(bias, out, CountM, CountN, out_ldc);
+        }
+#endif
+    };
+
+    if (DataParams->CFp16 != nullptr) {
+        assert(DataParams->PostProcessor == nullptr);
+        StripCToFp16(compute, DataParams->CFp16 + offset, CountM, CountN, ldc);
+        return;
+    }
+
+    compute(DataParams->C + offset, ldc);
+    if (DataParams->PostProcessor != nullptr) {
+        DataParams->PostProcessor->Process(DataParams->C, StartM, StartN, CountM, CountN, ldc);
+    }
+}
+
 void
 SQ4BitGemm_CompInt8(
     const size_t BlkLen,
@@ -926,14 +965,7 @@ SQ4BitGemm_CompInt8(
     const float* ABlockSum = per_gemm_quant_a_workspace->BlockSum + RangeStartM * k_blks;
     const float* QuantBBlkSum = DataParams->QuantBBlkSum + RangeStartN * k_blks;
 
-    // fp16 output: let the kernel write each N-strip into a per-thread fp32 scratch, then
-    // convert that strip straight to fp16, so the full fp32 result never lands in a caller
-    // buffer. The scratch is grown to the strip actually computed (RangeCountM x CountN) and
-    // reused across calls; it only ever allocates on threads that take this path.
-    // In this mode DataParams->C is not a full result buffer, so leave the fp32 C base null.
-    const bool to_fp16 = DataParams->CFp16 != nullptr;
-    MLAS_FP16* CFp16 = to_fp16 ? DataParams->CFp16 + RangeStartM * ldc + RangeStartN : nullptr;
-    float* C = to_fp16 ? nullptr : DataParams->C + RangeStartM * ldc + RangeStartN;
+    float* C = DataParams->CFp16 ? nullptr : DataParams->C + RangeStartM * ldc + RangeStartN;
 
     const float* Bias = (DataParams->Bias == nullptr) ? nullptr : DataParams->Bias + RangeStartN;
 #else
@@ -997,58 +1029,15 @@ SQ4BitGemm_CompInt8(
         else if (GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8 != nullptr)
         {
             const float* b_blk_sum = QuantBBlkSum + n * k_blks;
-            if (to_fp16) {
-                // fp16 output and a post-processor are never set together by the operator, so the
-                // fp32-branch post-processing does not apply here; assert rather than silently
-                // drop it.
-                assert(DataParams->PostProcessor == nullptr);
-                StripCToFp16(
-                    [&](float* c_out, size_t c_out_ldc) {
-                        GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8(
-                            BlkLen,
-                            QuantA,
-                            QuantAScale,
-                            b_col,
-                            b_col_scale,
-                            b_col_zp,
-                            c_out,
-                            RangeCountM,
-                            CountN,
-                            K,
-                            k_blks,
-                            bias,
-                            c_out_ldc,
-                            ABlockSum,
-                            b_blk_sum
-                        );
-                    },
-                    CFp16 + n, RangeCountM, CountN, ldc
-                );
-            } else {
-                GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8(
-                    BlkLen,
-                    QuantA,
-                    QuantAScale,
-                    b_col,
-                    b_col_scale,
-                    b_col_zp,
-                    c_blk,
-                    RangeCountM,
-                    CountN,
-                    K,
-                    k_blks,
-                    bias,
-                    ldc,
-                    ABlockSum,
-                    b_blk_sum
-                );
-                if (DataParams->PostProcessor != nullptr) {
-                    DataParams->PostProcessor->Process(
-                        DataParams->C, RangeStartM, RangeStartN + n,
-                        RangeCountM, CountN, ldc
+            RunBlockSumGemm(
+                [&](float* out, size_t out_ldc, const float* kernel_bias) {
+                    GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8(
+                        BlkLen, QuantA, QuantAScale, b_col, b_col_scale, b_col_zp,
+                        out, RangeCountM, CountN, K, k_blks, kernel_bias, out_ldc, ABlockSum, b_blk_sum
                     );
-                }
-            }
+                },
+                DataParams, RangeStartM, RangeStartN + n, RangeCountM, CountN
+            );
         }
 #endif
     }
@@ -1075,7 +1064,6 @@ SQ8BitGemm_CompInt8(
 
     // quant A scale is embedded in QuantData if QuantScale is nullptr.
     const size_t lda = k_blks * (per_gemm_quant_a_workspace->QuantScale ? BlkLen : Q8BlkSize(BlkLen));
-    const size_t ldc = DataParams->ldc;
     const size_t ldb = k_blks * MlasQNBitBlkDataSizeInBytes(BlkBitWidth, BlkLen);
     const size_t k_blks_zp_bytes = MlasQNBitZeroPointsForBlksSizeInBytes<BlkBitWidth>(k_blks);
 
@@ -1094,12 +1082,6 @@ SQ8BitGemm_CompInt8(
     const float* BlkUnsignedQuantAZeroPointCorrection =
         DataParams->BlkUnsignedQuantAZeroPointCorrection ? DataParams->BlkUnsignedQuantAZeroPointCorrection + RangeStartN * k_blks : nullptr;
 
-    const bool to_fp16 = DataParams->CFp16 != nullptr;
-    MLAS_FP16* CFp16 = to_fp16 ? DataParams->CFp16 + RangeStartM * ldc + RangeStartN : nullptr;
-    float* C = to_fp16 ? nullptr : DataParams->C + RangeStartM * ldc + RangeStartN;
-
-    const float* Bias = (DataParams->Bias == nullptr) ? nullptr : DataParams->Bias + RangeStartN;
-
     size_t CountN;
     for (size_t n = 0; n < RangeCountN; n += CountN) {
         CountN = std::min(RangeCountN - n, size_t{128});
@@ -1108,65 +1090,21 @@ SQ8BitGemm_CompInt8(
         const float* b_col_scale = QuantBScale + n * k_blks;
         const std::byte* b_col_zp =
             (QuantBZeroPoint == nullptr) ? nullptr : QuantBZeroPoint + n * k_blks_zp_bytes;
-        float* c_blk = (C == nullptr) ? nullptr : C + n;
-        const float* bias = (Bias == nullptr) ? nullptr : Bias + n;
 
         if (GetMlasPlatform().QNBitGemmDispatch->SQ8BitGemmKernel_BlkSum_CompInt8 != nullptr) {
             const float* b_blk_sum = QuantBBlkSum + n * k_blks;
             const float* blk_unsigned_quant_A_zp_correction = BlkUnsignedQuantAZeroPointCorrection ?
                 BlkUnsignedQuantAZeroPointCorrection + n * k_blks : nullptr;
-            if (to_fp16) {
-                assert(DataParams->PostProcessor == nullptr);
-                StripCToFp16(
-                    [&](float* c_out, size_t c_out_ldc) {
-                        GetMlasPlatform().QNBitGemmDispatch->SQ8BitGemmKernel_BlkSum_CompInt8(
-                            BlkLen,
-                            QuantA,
-                            QuantAScale,
-                            b_col,
-                            b_col_scale,
-                            b_col_zp,
-                            c_out,
-                            RangeCountM,
-                            CountN,
-                            K,
-                            k_blks,
-                            bias,
-                            c_out_ldc,
-                            ABlockSum,
-                            b_blk_sum,
-                            blk_unsigned_quant_A_zp_correction
-                        );
-                    },
-                    CFp16 + n, RangeCountM, CountN, ldc
-                );
-            } else {
-                GetMlasPlatform().QNBitGemmDispatch->SQ8BitGemmKernel_BlkSum_CompInt8(
-                    BlkLen,
-                    QuantA,
-                    QuantAScale,
-                    b_col,
-                    b_col_scale,
-                    b_col_zp,
-                    c_blk,
-                    RangeCountM,
-                    CountN,
-                    K,
-                    k_blks,
-                    bias,
-                    ldc,
-                    ABlockSum,
-                    b_blk_sum,
-                    blk_unsigned_quant_A_zp_correction
-                );
-
-                if (DataParams->PostProcessor != nullptr) {
-                    DataParams->PostProcessor->Process(
-                        DataParams->C, RangeStartM, RangeStartN + n,
-                        RangeCountM, CountN, ldc
+            RunBlockSumGemm(
+                [&](float* out, size_t out_ldc, const float* kernel_bias) {
+                    GetMlasPlatform().QNBitGemmDispatch->SQ8BitGemmKernel_BlkSum_CompInt8(
+                        BlkLen, QuantA, QuantAScale, b_col, b_col_scale, b_col_zp,
+                        out, RangeCountM, CountN, K, k_blks, kernel_bias, out_ldc, ABlockSum, b_blk_sum,
+                        blk_unsigned_quant_A_zp_correction
                     );
-                }
-            }
+                },
+                DataParams, RangeStartM, RangeStartN + n, RangeCountM, CountN
+            );
         }
     }
 }
@@ -1217,7 +1155,6 @@ SQ2BitGemm_CompInt8(
                                   : k_blks;
 
     const size_t lda = k_blks * (per_gemm_quant_a_workspace->QuantScale ? BlkLen : Q8BlkSize(BlkLen));
-    const size_t ldc = DataParams->ldc;
     const size_t ldb = k_blks_eff * MlasQNBitBlkDataSizeInBytes(BlkBitWidth, BlkLen);  // BlkLen / 4 bytes per block
 
     const std::byte* QuantA = per_gemm_quant_a_workspace->QuantData + RangeStartM * lda;
@@ -1236,73 +1173,23 @@ SQ2BitGemm_CompInt8(
     const float* ABlockSum = per_gemm_quant_a_workspace->BlockSum + RangeStartM * k_blks;
     const float* QuantBBlkSum = DataParams->QuantBBlkSum + RangeStartN * k_blks;
 
-    const bool to_fp16 = DataParams->CFp16 != nullptr;
-    MLAS_FP16* CFp16 = to_fp16 ? DataParams->CFp16 + RangeStartM * ldc + RangeStartN : nullptr;
-    float* C = to_fp16 ? nullptr : DataParams->C + RangeStartM * ldc + RangeStartN;
-
-    const float* Bias = (DataParams->Bias == nullptr) ? nullptr : DataParams->Bias + RangeStartN;
-
     size_t CountN;
     for (size_t n = 0; n < RangeCountN; n += CountN) {
         CountN = std::min(RangeCountN - n, size_t{128});
 
         const std::byte* b_col = QuantBData + n * ldb;
         const float* b_col_scale = QuantBScale + n * k_blks_eff;
-        float* c_blk = (C == nullptr) ? nullptr : C + n;
-        const float* bias = (Bias == nullptr) ? nullptr : Bias + n;
         const float* b_blk_sum = QuantBBlkSum + n * k_blks;
 
-        if (to_fp16) {
-            assert(DataParams->PostProcessor == nullptr);
-            StripCToFp16(
-                [&](float* c_out, size_t c_out_ldc) {
-                    Dispatch->SQ2BitGemmKernel_BlkSum_CompInt8(
-                        BlkLen,
-                        QuantA,
-                        QuantAScale,
-                        b_col,
-                        b_col_scale,
-                        /*QuantBZeroPoint*/ nullptr,
-                        c_out,
-                        RangeCountM,
-                        CountN,
-                        K,
-                        k_blks,
-                        bias,
-                        c_out_ldc,
-                        ABlockSum,
-                        b_blk_sum
-                    );
-                },
-                CFp16 + n, RangeCountM, CountN, ldc
-            );
-            continue;
-        }
-
-        Dispatch->SQ2BitGemmKernel_BlkSum_CompInt8(
-            BlkLen,
-            QuantA,
-            QuantAScale,
-            b_col,
-            b_col_scale,
-            /*QuantBZeroPoint*/ nullptr,
-            c_blk,
-            RangeCountM,
-            CountN,
-            K,
-            k_blks,
-            bias,
-            ldc,
-            ABlockSum,
-            b_blk_sum
+        RunBlockSumGemm(
+            [&](float* out, size_t out_ldc, const float* kernel_bias) {
+                Dispatch->SQ2BitGemmKernel_BlkSum_CompInt8(
+                    BlkLen, QuantA, QuantAScale, b_col, b_col_scale, /*QuantBZeroPoint*/ nullptr,
+                    out, RangeCountM, CountN, K, k_blks, kernel_bias, out_ldc, ABlockSum, b_blk_sum
+                );
+            },
+            DataParams, RangeStartM, RangeStartN + n, RangeCountM, CountN
         );
-
-        if (DataParams->PostProcessor != nullptr) {
-            DataParams->PostProcessor->Process(
-                DataParams->C, RangeStartM, RangeStartN + n,
-                RangeCountM, CountN, ldc
-            );
-        }
     }
 }
 
