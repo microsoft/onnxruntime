@@ -18,6 +18,7 @@ namespace {
 constexpr uint32_t kValueChannelsPerWorkgroup = 4;
 constexpr uint32_t kParallelPrefillChunkSize = 32;
 constexpr uint32_t kDeltaPrefillChunkSize = 16;
+constexpr int64_t kDefaultChunkSize = 64;  // schema default of the chunk_size attribute
 
 GatedDeltaNetUpdateRule ParseUpdateRule(const std::string& rule) {
   if (rule == "linear") return GatedDeltaNetUpdateRule::Linear;
@@ -62,7 +63,10 @@ GatedDeltaNet::GatedDeltaNet(const OpKernelInfo& info) : WebGpuKernel(info) {
               "beta_activation must be one of: none, sigmoid");
   sigmoid_beta_ = beta_activation == "sigmoid";
   qk_l2_norm_ = info.GetAttrOrDefault<int64_t>("qk_l2_norm", 0) != 0;
-  chunkwise_prefill_ = info.GetAttrOrDefault<int64_t>("chunk_size", 64) == kDeltaPrefillChunkSize;
+  // The default chunk_size takes the chunkwise prefill route too, so exported models get it without a graph edit.
+  // The shaders always use chunks of kDeltaPrefillChunkSize, and other explicit values stay recurrent.
+  const int64_t chunk_size = info.GetAttrOrDefault<int64_t>("chunk_size", kDefaultChunkSize);
+  chunkwise_prefill_ = chunk_size == kDeltaPrefillChunkSize || chunk_size == kDefaultChunkSize;
   scale_ = info.GetAttrOrDefault<float>("scale", 0.0f);
   const auto state_update_capacity = info.GetAttrOrDefault<int64_t>("state_update_capacity", 0);
   ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= 8,

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -38,6 +39,7 @@
 #ifdef USE_WEBGPU
 #include "contrib_ops/webgpu/bert/gated_delta_net.h"
 #include "core/providers/webgpu/webgpu_provider_options.h"
+#include "test/providers/webgpu/flash_attention_test_utils.h"
 #endif
 
 namespace onnxruntime {
@@ -477,7 +479,8 @@ void RunTypedCase(const Geometry& g, const Options& o, const Inputs& in_raw, flo
                   bool use_webgpu = false, bool omit_final_state = false,
                   [[maybe_unused]] const ConfigOptions* webgpu_config = nullptr,
                   [[maybe_unused]] uint64_t test_max_storage_buffer_binding_size = 0,
-                  bool packed_qkv = false) {
+                  bool packed_qkv = false,
+                  [[maybe_unused]] std::optional<bool> expect_chunkwise_on_apple = std::nullopt) {
   Inputs in = in_raw;
   in.q = RoundToTensorType<T>(in_raw.q);
   in.k = RoundToTensorType<T>(in_raw.k);
@@ -669,6 +672,21 @@ void RunTypedCase(const Geometry& g, const Options& o, const Inputs& in_raw, flo
   } else {
     eps.push_back(DefaultCudaExecutionProvider());
   }
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  if (use_webgpu && expect_chunkwise_on_apple.has_value()) {
+    // Both routes match the reference, so the profile has to show which one ran.
+    const bool is_apple = GetWebGpuTestContext(*eps.front()).AdapterInfo().vendor == std::string_view{"apple"};
+    const FlashAttentionProgramTrace trace{*eps.front()};
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, trace.Options(), &eps);
+    if (is_apple && *expect_chunkwise_on_apple) {
+      trace.Check({"GatedDeltaNetChunkScan"});
+    } else {
+      trace.Check({}, "GatedDeltaNetChunkScan");
+    }
+    if (fetches != nullptr) *fetches = test.GetFetches();
+    return;
+  }
+#endif
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
   if (fetches != nullptr) *fetches = test.GetFetches();
 }
@@ -1175,6 +1193,53 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillPartialChunk) {
     inputs.cu_seqlens = {0, 65};
     RunTypedCase<MLFloat16>(geometry, options, inputs, 3e-3f, 5e-4f,
                             /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true);
+  }
+}
+
+// The default chunk_size, given explicitly or omitted, takes the chunkwise route on supported Apple GPUs, and an
+// explicit 32 stays recurrent. Every value matches the reference.
+TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillDefaultChunkSize) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  const Geometry geometry{65, 1, 16, 48, 128, 128};
+  Options options;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  for (int chunk_size : {64, 0, 32}) {  // 0 omits the attribute
+    SCOPED_TRACE(chunk_size == 0 ? "chunk_size omitted" : "chunk_size " + std::to_string(chunk_size));
+    options.chunk_size = chunk_size;
+    Inputs inputs = MakeInputs(geometry, 236);
+    inputs.cu_seqlens = {0, 65};
+    RunTypedCase<MLFloat16>(geometry, options, inputs, 3e-3f, 5e-4f,
+                            /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
+                            /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
+                            /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
+                            /*expect_chunkwise_on_apple=*/chunk_size != 32);
+  }
+}
+
+// The chunkwise route needs an average of at least 32 tokens per sequence in the batch, so a single sequence of 31
+// tokens stays recurrent and one of 32 takes it.
+TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillTokenBoundary) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  Options options;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  for (int tokens : {31, 32}) {
+    SCOPED_TRACE(tokens);
+    const Geometry geometry{tokens, 1, 2, 4, 128, 128};
+    Inputs inputs = MakeInputs(geometry, 237);
+    inputs.cu_seqlens = {0, tokens};
+    RunTypedCase<float>(geometry, options, inputs, 5e-4f, 5e-4f,
+                        /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
+                        /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
+                        /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
+                        /*expect_chunkwise_on_apple=*/tokens >= 32);
   }
 }
 
