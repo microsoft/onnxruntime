@@ -37,7 +37,7 @@ struct Report {
 
   // Whether no case failed. Hosts decide whether a run also needs a passing case, for example when every case was
   // skipped.
-  bool ok() const { return failed == 0; }
+  bool IsOK() const { return failed == 0; }
 };
 
 Json ToJson(const CaseResult& result);

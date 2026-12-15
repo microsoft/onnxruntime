@@ -148,7 +148,7 @@ class BuiltinCaseSession : public conformance::CaseSession {
       return session_->Run(RunOptions{}, feeds, gsl::span<const std::string>(output_names.data(), output_names.size()),
                            &fetches);
     });
-    if (!status.ok()) {
+    if (!status.IsOK()) {
       return status;
     }
 
@@ -215,7 +215,7 @@ class BuiltinEpCaseRunner : public conformance::EpCaseRunner {
       ORT_RETURN_IF_ERROR(session->Load(test_case.model.data(), static_cast<int>(test_case.model.size())));
       return session->Initialize();
     });
-    if (!status.ok()) {
+    if (!status.IsOK()) {
       return status;
     }
     return std::make_unique<BuiltinCaseSession>(std::move(session));
@@ -238,17 +238,17 @@ conformance::Result<conformance::Skips> LoadSkips(const BuiltinEp& ep) {
     return conformance::Skips{};
   }
   auto profile = conformance::LoadProfile(path);
-  if (!profile.ok()) {
-    return profile.status();
+  if (!profile.IsOK()) {
+    return profile.GetStatus();
   }
-  if (profile.value().plugin || profile.value().ep_name != ep.ep_name) {
+  if (profile.Value().plugin || profile.Value().ep_name != ep.ep_name) {
     return conformance::Status::Error(path.string() + ": requires kind \"builtin\" and ep_name " + ep.ep_name);
   }
-  if (!profile.value().options.empty()) {
+  if (!profile.Value().options.empty()) {
     return conformance::Status::Error(path.string() +
                                       ": built-in EPs are created with OpTester's factories and take no options");
   }
-  return std::move(profile.value().skips);
+  return std::move(profile.Value().skips);
 }
 
 struct Corpus {
@@ -272,18 +272,18 @@ Corpus LoadCorpus() {
     return result;
   }
   auto cases = conformance::LoadCases(CasesDirectory());
-  if (!cases.ok()) {
-    result.status = cases.status();
+  if (!cases.IsOK()) {
+    result.status = cases.GetStatus();
     return result;
   }
-  result.cases = std::move(cases.value());
+  result.cases = std::move(cases.Value());
   for (const auto& ep : BuiltinEps()) {
     auto skips = LoadSkips(ep);
-    if (!skips.ok()) {
-      result.status = skips.status();
+    if (!skips.IsOK()) {
+      result.status = skips.GetStatus();
       return result;
     }
-    auto runner = std::make_unique<BuiltinEpCaseRunner>(ep, std::move(skips.value()));
+    auto runner = std::make_unique<BuiltinEpCaseRunner>(ep, std::move(skips.Value()));
     // Built-in profiles change with the cases they skip, so a skip that names no case is a stale or mistyped entry.
     if (const auto unmatched = runner->UnmatchedSkips(result.cases); !unmatched.empty()) {
       std::string ids;
@@ -319,7 +319,7 @@ void PrintTo(const CaseParam& param, std::ostream* stream) {
 
 std::vector<CaseParam> CaseParams() {
   const auto& corpus = GetCorpus();
-  if (!corpus.status.ok() || corpus.cases.empty()) {
+  if (!corpus.status.IsOK() || corpus.cases.empty()) {
     return {CaseParam{}};
   }
   std::vector<CaseParam> params;
@@ -363,7 +363,7 @@ class EpOpConformanceTest : public testing::TestWithParam<CaseParam> {};
 
 TEST_P(EpOpConformanceTest, Run) {
   auto& corpus = GetCorpus();
-  ASSERT_TRUE(corpus.status.ok()) << corpus.status.message();
+  ASSERT_TRUE(corpus.status.IsOK()) << corpus.status.Message();
   const auto& param = GetParam();
   if (!param.ep) {
     if (!kCasesGenerated) {

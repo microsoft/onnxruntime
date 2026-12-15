@@ -10,7 +10,7 @@ namespace {
 
 TEST(StatusDeathTest, ValueOfErrorResultAborts) {
   const Result<int> result = Status::Error("broken");
-  EXPECT_DEATH(static_cast<void>(result.value()), "Result::value\\(\\) called on an error: broken");
+  EXPECT_DEATH(static_cast<void>(result.Value()), "Result::Value\\(\\) called on an error: broken");
 }
 
 }  // namespace

@@ -30,7 +30,7 @@ class FakeCaseSession : public CaseSession {
   Result<std::vector<Assignment>> Assignments() const override { return behavior_.assignments; }
 
   Result<std::vector<Tensor>> Run(std::span<const Tensor> inputs, std::span<const std::string> output_names) override {
-    if (!behavior_.run.ok()) {
+    if (!behavior_.run.IsOK()) {
       return behavior_.run;
     }
     EXPECT_EQ(inputs.size(), 1U);
@@ -52,7 +52,7 @@ class FakeEpCaseRunner : public EpCaseRunner {
  private:
   Result<SessionOrSkip> CreateSession(const Case&, const SessionSettings& session_settings) override {
     settings.push_back(session_settings);
-    if (!behavior.create.ok()) {
+    if (!behavior.create.IsOK()) {
       return behavior.create;
     }
     if (behavior.skip) {
@@ -214,7 +214,7 @@ TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   const auto report = runner.RunAll(cases);
   EXPECT_EQ(report.passed, 1U);
   EXPECT_EQ(report.skipped, 1U);
-  EXPECT_TRUE(report.ok()) << "an unmatched skip does not fail the run";
+  EXPECT_TRUE(report.IsOK()) << "an unmatched skip does not fail the run";
   EXPECT_EQ(report.unmatched_skips, std::vector<std::string>{"missing"});
   EXPECT_EQ(runner.settings.size(), 1U) << "a skipped case creates no session";
 

@@ -48,15 +48,15 @@ Status RunDataset(CaseSession& session, const Case& test_case, const Dataset& da
     output_names.push_back(output.name);
   }
   auto outputs = session.Run(dataset.inputs, output_names);
-  if (!outputs.ok()) {
-    return outputs.status();
+  if (!outputs.IsOK()) {
+    return outputs.GetStatus();
   }
-  if (outputs.value().size() != dataset.outputs.size()) {
+  if (outputs.Value().size() != dataset.outputs.size()) {
     return Status::Error("Session returned an unexpected number of outputs");
   }
   for (size_t index = 0; index < dataset.outputs.size(); ++index) {
     const auto& expected = dataset.outputs[index];
-    const auto& actual = outputs.value()[index];
+    const auto& actual = outputs.Value()[index];
     if (actual.name != expected.name) {
       return Status::Error("Session returned output " + actual.name + " instead of " + expected.name);
     }
@@ -137,7 +137,7 @@ CaseResult EpCaseRunner::Run(const Case& test_case) {
   const auto fail = [&result](const char* phase, const Status& status) {
     result.outcome = Outcome::kFail;
     result.phase = phase;
-    result.reason = status.message();
+    result.reason = status.Message();
   };
 
   SessionSettings settings;
@@ -149,25 +149,25 @@ CaseResult EpCaseRunner::Run(const Case& test_case) {
   if (const auto* profile_skip = FindSkip(skips_, test_case.id)) {
     result.outcome = Outcome::kSkip;
     result.reason = profile_skip->reason;
-  } else if (auto created = CreateSession(test_case, settings); !created.ok()) {
-    fail("session", created.status());
-  } else if (const auto* host_skip = std::get_if<SkipCase>(&created.value())) {
+  } else if (auto created = CreateSession(test_case, settings); !created.IsOK()) {
+    fail("session", created.GetStatus());
+  } else if (const auto* host_skip = std::get_if<SkipCase>(&created.Value())) {
     if (host_skip->reason.empty()) {
       fail("session", Status::Error("The case was skipped without a reason"));
     } else {
       result.outcome = Outcome::kSkip;
       result.reason = host_skip->reason;
     }
-  } else if (auto& session = *std::get_if<std::unique_ptr<CaseSession>>(&created.value()); !session) {
+  } else if (auto& session = *std::get_if<std::unique_ptr<CaseSession>>(&created.Value()); !session) {
     fail("session", Status::Error("No session was created"));
-  } else if (auto assignments = session->Assignments(); !assignments.ok()) {
-    fail("assignment", assignments.status());
-  } else if (auto assigned = CheckAssignment(assignments.value(), test_case, ep_name_); !assigned.ok()) {
+  } else if (auto assignments = session->Assignments(); !assignments.IsOK()) {
+    fail("assignment", assignments.GetStatus());
+  } else if (auto assigned = CheckAssignment(assignments.Value(), test_case, ep_name_); !assigned.IsOK()) {
     fail("assignment", assigned);
   } else {
     result.outcome = Outcome::kPass;
     for (const auto& dataset : test_case.datasets) {
-      if (auto executed = RunDataset(*session, test_case, dataset); !executed.ok()) {
+      if (auto executed = RunDataset(*session, test_case, dataset); !executed.IsOK()) {
         fail("execution_or_comparison", executed);
         break;
       }

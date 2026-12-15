@@ -69,7 +69,7 @@ class EpCaseRunner {
   EpCaseRunner(const EpCaseRunner&) = delete;
   EpCaseRunner& operator=(const EpCaseRunner&) = delete;
 
-  const std::string& ep_name() const { return ep_name_; }
+  const std::string& EpName() const { return ep_name_; }
 
   // Returns the IDs of case skips that match none of test_cases, in sorted order. A host may treat them as an error.
   // Operator skips describe the EP rather than particular cases, so they may match no case.

@@ -33,21 +33,21 @@ std::string RawBytes(const std::vector<float>& values) {
 
 TEST(TensorProtoTest, ReadsFloatAndRawData) {
   auto tensor = ReadTensor(FloatTensor({1, 2}));
-  ASSERT_TRUE(tensor.ok()) << tensor.status().message();
-  EXPECT_EQ(tensor.value().name, "X");
-  EXPECT_EQ(tensor.value().shape, (std::vector<int64_t>{2}));
-  EXPECT_EQ(tensor.value().values, (std::vector<float>{1, 2}));
+  ASSERT_TRUE(tensor.IsOK()) << tensor.GetStatus().Message();
+  EXPECT_EQ(tensor.Value().name, "X");
+  EXPECT_EQ(tensor.Value().shape, (std::vector<int64_t>{2}));
+  EXPECT_EQ(tensor.Value().values, (std::vector<float>{1, 2}));
 
   auto raw = FloatTensor({});
   raw.set_dims(0, 2);
   raw.set_raw_data(RawBytes({3, 4}));
   tensor = ReadTensor(raw);
-  ASSERT_TRUE(tensor.ok()) << tensor.status().message();
-  EXPECT_EQ(tensor.value().values, (std::vector<float>{3, 4}));
+  ASSERT_TRUE(tensor.IsOK()) << tensor.GetStatus().Message();
+  EXPECT_EQ(tensor.Value().values, (std::vector<float>{3, 4}));
 }
 
 TEST(TensorProtoTest, RejectsInvalidPayloads) {
-  const auto error = [](const onnx::TensorProto& proto) { return ReadTensor(proto).status().message(); };
+  const auto error = [](const onnx::TensorProto& proto) { return ReadTensor(proto).GetStatus().Message(); };
   const std::string unsupported = "EP op conformance requires named, inline, dense float32 TensorProto";
 
   auto proto = FloatTensor({1, 2});
@@ -61,7 +61,7 @@ TEST(TensorProtoTest, RejectsInvalidPayloads) {
   proto = FloatTensor({1, 2});
   proto.clear_name();
   EXPECT_EQ(error(proto), unsupported);
-  EXPECT_TRUE(ReadTensor(proto, false).ok()) << "attribute tensors need no name";
+  EXPECT_TRUE(ReadTensor(proto, false).IsOK()) << "attribute tensors need no name";
 
   proto = FloatTensor({1, 2});
   proto.add_float_data(3);

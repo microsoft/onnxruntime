@@ -95,15 +95,15 @@ class Runtime {
 };
 
 void ThrowIfError(const Status& status) {
-  if (!status.ok()) {
-    throw std::runtime_error(status.message());
+  if (!status.IsOK()) {
+    throw std::runtime_error(status.Message());
   }
 }
 
 template <typename T>
 void ThrowIfError(const Result<T>& result) {
-  if (!result.ok()) {
-    ThrowIfError(result.status());
+  if (!result.IsOK()) {
+    ThrowIfError(result.GetStatus());
   }
 }
 
@@ -254,23 +254,23 @@ int Main(int argc, char** argv) try {
   Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
   auto profile = LoadProfile(arguments.profile);
   ThrowIfError(profile);
-  if (!profile.value().plugin) {
+  if (!profile.Value().plugin) {
     throw std::runtime_error("The runner tests plugin EPs; built-in EPs are tested by ONNX Runtime's own tests");
   }
-  PluginEpCaseRunner runner(env, profile.value(), arguments.ep_library);
+  PluginEpCaseRunner runner(env, profile.Value(), arguments.ep_library);
 
   auto cases = LoadCases(arguments.cases);
   ThrowIfError(cases);
-  const auto report = runner.RunAll(cases.value());
+  const auto report = runner.RunAll(cases.Value());
 
   // A run that executed no case, because every selected case was skipped, tested nothing and does not pass.
-  const bool passed = report.ok() && report.passed > 0;
+  const bool passed = report.IsOK() && report.passed > 0;
 
   {
     auto json = ToJson(report);
     json["status"] = passed ? "PASS" : "FAIL";
     json["runtime_version"] = runtime.version;
-    json["profile"] = profile.value().json;
+    json["profile"] = profile.Value().json;
     const auto text = json.dump(2);
     if (arguments.report) {
       std::ofstream file(*arguments.report, std::ios::binary | std::ios::trunc);

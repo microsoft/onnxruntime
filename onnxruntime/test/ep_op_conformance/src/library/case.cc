@@ -69,11 +69,11 @@ Result<std::vector<std::string>> StringArray(const Json& value, const std::strin
 
 Result<Tensor> ReadTensorFile(const fs::path& path) {
   auto bytes = ReadFile(path);
-  if (!bytes.ok()) {
-    return bytes.status();
+  if (!bytes.IsOK()) {
+    return bytes.GetStatus();
   }
   onnx::TensorProto proto;
-  if (!proto.ParseFromString(bytes.value())) {
+  if (!proto.ParseFromString(bytes.Value())) {
     return Status::Error("Invalid TensorProto: " + PathToUtf8(path));
   }
   return ReadTensor(proto);
@@ -97,8 +97,8 @@ Result<std::set<std::string>> ValidateModel(const onnx::ModelProto& model) {
   }
   for (const auto& initializer : graph.initializer()) {
     auto tensor = ReadTensor(initializer);
-    if (!tensor.ok()) {
-      return tensor.status();
+    if (!tensor.IsOK()) {
+      return tensor.GetStatus();
     }
   }
 
@@ -115,14 +115,14 @@ Result<std::set<std::string>> ValidateModel(const onnx::ModelProto& model) {
       }
       if (attribute.has_t()) {
         auto tensor = ReadTensor(attribute.t(), false);
-        if (!tensor.ok()) {
-          return tensor.status();
+        if (!tensor.IsOK()) {
+          return tensor.GetStatus();
         }
       }
       for (const auto& value : attribute.tensors()) {
         auto tensor = ReadTensor(value, false);
-        if (!tensor.ok()) {
-          return tensor.status();
+        if (!tensor.IsOK()) {
+          return tensor.GetStatus();
         }
       }
     }
@@ -135,24 +135,24 @@ Status ReadDataset(const fs::path& directory, const Json& dataset, const onnx::M
   EP_OP_CONFORMANCE_RETURN_IF_ERROR(RequireFields(dataset, {"inputs", "outputs"}));
   for (const char* kind : {"inputs", "outputs"}) {
     auto files = StringArray(*Field(dataset, kind), std::string("Dataset ") + kind);
-    if (!files.ok()) {
-      return files.status();
+    if (!files.IsOK()) {
+      return files.GetStatus();
     }
     auto& tensors = std::string(kind) == "inputs" ? data.inputs : data.outputs;
     std::set<std::string> names;
-    for (const auto& file : files.value()) {
+    for (const auto& file : files.Value()) {
       auto path = CasePath(directory, file);
-      if (!path.ok()) {
-        return path.status();
+      if (!path.IsOK()) {
+        return path.GetStatus();
       }
-      auto tensor = ReadTensorFile(path.value());
-      if (!tensor.ok()) {
-        return tensor.status();
+      auto tensor = ReadTensorFile(path.Value());
+      if (!tensor.IsOK()) {
+        return tensor.GetStatus();
       }
-      if (!names.insert(tensor.value().name).second) {
+      if (!names.insert(tensor.Value().name).second) {
         return Status::Error("Duplicate tensor name");
       }
-      tensors.push_back(std::move(tensor.value()));
+      tensors.push_back(std::move(tensor.Value()));
     }
   }
 
@@ -197,14 +197,14 @@ Status ReadDataset(const fs::path& directory, const Json& dataset, const onnx::M
 
 Result<Case> LoadCase(const fs::path& directory) {
   auto text = ReadFile(directory / "case.json");
-  if (!text.ok()) {
-    return text.status();
+  if (!text.IsOK()) {
+    return text.GetStatus();
   }
-  auto parsed = ParseJson(text.value(), PathToUtf8(directory / "case.json"));
-  if (!parsed.ok()) {
-    return parsed.status();
+  auto parsed = ParseJson(text.Value(), PathToUtf8(directory / "case.json"));
+  if (!parsed.IsOK()) {
+    return parsed.GetStatus();
   }
-  const auto& manifest = parsed.value();
+  const auto& manifest = parsed.Value();
   const std::set<std::string> fields{"schema_version", "id", "model", "required_nodes", "datasets", "comparison",
                                      "source"};
   EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(manifest, fields));
@@ -225,39 +225,39 @@ Result<Case> LoadCase(const fs::path& directory) {
   }
 
   auto nodes = StringArray(*Field(manifest, "required_nodes"), "Required nodes");
-  if (!nodes.ok()) {
-    return nodes.status();
+  if (!nodes.IsOK()) {
+    return nodes.GetStatus();
   }
-  if (nodes.value().empty()) {
+  if (nodes.Value().empty()) {
     return Status::Error("Required nodes cannot be empty");
   }
   std::set<std::string> required;
-  for (const auto& node : nodes.value()) {
+  for (const auto& node : nodes.Value()) {
     if (node.empty() || !required.insert(node).second) {
       return Status::Error("Invalid required node identity");
     }
   }
-  result.required_nodes = std::move(nodes.value());
+  result.required_nodes = std::move(nodes.Value());
 
   auto model_path = CasePath(directory, *Field(manifest, "model"));
-  if (!model_path.ok()) {
-    return model_path.status();
+  if (!model_path.IsOK()) {
+    return model_path.GetStatus();
   }
-  auto model_bytes = ReadFile(model_path.value());
-  if (!model_bytes.ok()) {
-    return model_bytes.status();
+  auto model_bytes = ReadFile(model_path.Value());
+  if (!model_bytes.IsOK()) {
+    return model_bytes.GetStatus();
   }
-  result.model = std::move(model_bytes.value());
+  result.model = std::move(model_bytes.Value());
   onnx::ModelProto model;
   if (!model.ParseFromString(result.model) || !model.has_graph()) {
     return Status::Error("Invalid ONNX model");
   }
   auto model_nodes = ValidateModel(model);
-  if (!model_nodes.ok()) {
-    return model_nodes.status();
+  if (!model_nodes.IsOK()) {
+    return model_nodes.GetStatus();
   }
   for (const auto& node : required) {
-    if (!model_nodes.value().count(node)) {
+    if (!model_nodes.Value().count(node)) {
       return Status::Error("Required node absent from model: " + node);
     }
   }
@@ -268,10 +268,10 @@ Result<Case> LoadCase(const fs::path& directory) {
   }
   for (const auto& [name, policy] : comparison.items()) {
     auto parsed_policy = ReadComparison(policy);
-    if (!parsed_policy.ok()) {
-      return parsed_policy.status();
+    if (!parsed_policy.IsOK()) {
+      return parsed_policy.GetStatus();
     }
-    result.comparison.emplace(name, parsed_policy.value());
+    result.comparison.emplace(name, parsed_policy.Value());
   }
 
   const auto& datasets = *Field(manifest, "datasets");
@@ -342,13 +342,13 @@ Result<std::vector<Case>> LoadCases(const fs::path& root) {
   std::set<std::string> ids;
   for (const auto& directory : directories) {
     auto loaded = LoadCase(directory);
-    if (!loaded.ok()) {
-      return loaded.status();
+    if (!loaded.IsOK()) {
+      return loaded.GetStatus();
     }
-    if (!ids.insert(loaded.value().id).second) {
+    if (!ids.insert(loaded.Value().id).second) {
       return Status::Error("Duplicate case ID");
     }
-    cases.push_back(std::move(loaded.value()));
+    cases.push_back(std::move(loaded.Value()));
   }
   return cases;
 }

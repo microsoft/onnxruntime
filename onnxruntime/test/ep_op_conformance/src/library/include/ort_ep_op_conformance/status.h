@@ -32,8 +32,8 @@ class Status {
     return status;
   }
 
-  bool ok() const { return ok_; }
-  const std::string& message() const { return message_; }
+  bool IsOK() const { return ok_; }
+  const std::string& Message() const { return message_; }
 
  private:
   bool ok_ = true;
@@ -52,17 +52,17 @@ class Result {
   Result(U&& value) : value_(std::in_place, std::forward<U>(value)) {}  // NOLINT(google-explicit-constructor)
 
   Result(Status status)  // NOLINT(google-explicit-constructor)
-      : status_(status.ok() ? Status::Error("Result created from an OK status without a value") : std::move(status)) {}
+      : status_(status.IsOK() ? Status::Error("Result created from an OK status without a value") : std::move(status)) {}
 
-  bool ok() const { return value_.has_value(); }
-  const Status& status() const { return status_; }
+  bool IsOK() const { return value_.has_value(); }
+  const Status& GetStatus() const { return status_; }
 
   // Aborts if there is no value, which is a programming error.
-  T& value() {
+  T& Value() {
     CheckHasValue();
     return *value_;
   }
-  const T& value() const {
+  const T& Value() const {
     CheckHasValue();
     return *value_;
   }
@@ -70,7 +70,7 @@ class Result {
  private:
   void CheckHasValue() const {
     if (!value_) {
-      std::fprintf(stderr, "Result::value() called on an error: %s\n", status_.message().c_str());
+      std::fprintf(stderr, "Result::Value() called on an error: %s\n", status_.Message().c_str());
       std::abort();
     }
   }
@@ -83,7 +83,7 @@ class Result {
 #define EP_OP_CONFORMANCE_RETURN_IF_ERROR(expression) \
   do {                                                \
     auto _status = (expression);                      \
-    if (!_status.ok()) {                              \
+    if (!_status.IsOK()) {                            \
       return _status;                                 \
     }                                                 \
   } while (0)

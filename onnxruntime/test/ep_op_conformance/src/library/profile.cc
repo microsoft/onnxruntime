@@ -94,17 +94,17 @@ Result<Profile> ParseProfile(const Json& json) {
   profile.ep_name = ep_name->get<std::string>();
   if (const auto* options = Field(json, "options")) {
     auto parsed = StringMap(*options, "Profile options");
-    if (!parsed.ok()) {
-      return parsed.status();
+    if (!parsed.IsOK()) {
+      return parsed.GetStatus();
     }
-    profile.options = std::move(parsed.value());
+    profile.options = std::move(parsed.Value());
   }
   if (const auto* skips = Field(json, "skips")) {
     auto parsed = ParseSkips(*skips);
-    if (!parsed.ok()) {
-      return parsed.status();
+    if (!parsed.IsOK()) {
+      return parsed.GetStatus();
     }
-    profile.skips = std::move(parsed.value());
+    profile.skips = std::move(parsed.Value());
   }
 
   // The kind is explicit in the file so that a stray or missing plugin field is an error rather than a silent change
@@ -145,16 +145,16 @@ Result<Profile> ParseProfile(const Json& json) {
 
 Result<Profile> LoadProfile(const fs::path& path) {
   auto text = ReadFile(path);
-  if (!text.ok()) {
-    return text.status();
+  if (!text.IsOK()) {
+    return text.GetStatus();
   }
-  auto parsed = ParseJson(text.value(), PathToUtf8(path));
-  if (!parsed.ok()) {
-    return parsed.status();
+  auto parsed = ParseJson(text.Value(), PathToUtf8(path));
+  if (!parsed.IsOK()) {
+    return parsed.GetStatus();
   }
-  auto profile = ParseProfile(parsed.value());
-  if (!profile.ok()) {
-    return Status::Error(PathToUtf8(path) + ": " + profile.status().message());
+  auto profile = ParseProfile(parsed.Value());
+  if (!profile.IsOK()) {
+    return Status::Error(PathToUtf8(path) + ": " + profile.GetStatus().Message());
   }
   return profile;
 }

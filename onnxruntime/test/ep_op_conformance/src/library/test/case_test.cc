@@ -97,8 +97,8 @@ class CaseTest : public ::testing::Test {
 
   std::string LoadError(const std::string& id) {
     auto loaded = LoadCase(root_ / ("case-" + id));
-    EXPECT_FALSE(loaded.ok());
-    return loaded.status().message();
+    EXPECT_FALSE(loaded.IsOK());
+    return loaded.GetStatus().Message();
   }
 
   fs::path root_;
@@ -107,8 +107,8 @@ class CaseTest : public ::testing::Test {
 TEST_F(CaseTest, LoadsValidCase) {
   WriteCase("a");
   auto loaded = LoadCase(root_ / "case-a");
-  ASSERT_TRUE(loaded.ok()) << loaded.status().message();
-  const auto& test_case = loaded.value();
+  ASSERT_TRUE(loaded.IsOK()) << loaded.GetStatus().Message();
+  const auto& test_case = loaded.Value();
   EXPECT_EQ(test_case.id, "a");
   EXPECT_EQ(test_case.required_nodes, std::vector<std::string>{"node1"});
   ASSERT_EQ(test_case.datasets.size(), 1U);
@@ -182,28 +182,28 @@ TEST_F(CaseTest, LoadsDirectoriesOfCases) {
   WriteCase("b");
   WriteCase("a");
   auto loaded = LoadCases(root_);
-  ASSERT_TRUE(loaded.ok()) << loaded.status().message();
-  ASSERT_EQ(loaded.value().size(), 2U);
-  EXPECT_EQ(loaded.value()[0].id, "a");
+  ASSERT_TRUE(loaded.IsOK()) << loaded.GetStatus().Message();
+  ASSERT_EQ(loaded.Value().size(), 2U);
+  EXPECT_EQ(loaded.Value()[0].id, "a");
 
   auto single = LoadCases(root_ / "case-b");
-  ASSERT_TRUE(single.ok());
-  EXPECT_EQ(single.value().size(), 1U);
+  ASSERT_TRUE(single.IsOK());
+  EXPECT_EQ(single.Value().size(), 1U);
 
   auto duplicate = WriteCase("c");
   duplicate["id"] = "a";
   SaveManifest("c", duplicate);
-  EXPECT_EQ(LoadCases(root_).status().message(), "Duplicate case ID");
+  EXPECT_EQ(LoadCases(root_).GetStatus().Message(), "Duplicate case ID");
 
   fs::create_directories(root_ / "empty");
-  EXPECT_EQ(LoadCases(root_ / "empty").status().message(), "No cases selected");
-  EXPECT_FALSE(LoadCases(root_ / "missing").ok());
+  EXPECT_EQ(LoadCases(root_ / "empty").GetStatus().Message(), "No cases selected");
+  EXPECT_FALSE(LoadCases(root_ / "missing").IsOK());
 }
 
 TEST_F(CaseTest, RejectsCaseDirectoryWithoutManifest) {
   WriteCase("a");
   fs::create_directories(root_ / "case-b");
-  const auto message = LoadCases(root_).status().message();
+  const auto message = LoadCases(root_).GetStatus().Message();
   EXPECT_EQ(message.rfind("Case directory has no case.json: ", 0), 0U) << message;
 }
 

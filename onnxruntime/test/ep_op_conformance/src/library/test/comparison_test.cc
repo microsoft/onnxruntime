@@ -13,7 +13,7 @@ namespace ort_ep_op_conformance {
 namespace {
 
 bool Matches(const std::vector<float>& expected, const std::vector<float>& actual, Comparison policy = {}) {
-  return CompareValues(expected, actual, policy).ok();
+  return CompareValues(expected, actual, policy).IsOK();
 }
 
 TEST(ComparisonTest, EqualAndEmptyOutputs) {
@@ -51,7 +51,7 @@ TEST(ComparisonTest, InfinitiesAndNan) {
 
 TEST(ComparisonTest, InvalidInputsAndPolicies) {
   const float nan = std::numeric_limits<float>::quiet_NaN();
-  EXPECT_EQ(CompareValues(std::vector<float>{1}, std::vector<float>{1, 1}, {}).message(),
+  EXPECT_EQ(CompareValues(std::vector<float>{1}, std::vector<float>{1, 1}, {}).Message(),
             "Output element count mismatch");
   EXPECT_FALSE(Matches({}, {}, {-1, 0, true}));
   EXPECT_FALSE(Matches({}, {}, {nan, 0, true}));
@@ -61,9 +61,9 @@ TEST(ComparisonTest, InvalidInputsAndPolicies) {
 
 TEST(ComparisonTest, ShapeAndElementDiagnostics) {
   const Tensor expected{"Y", {2}, {1, 2}};
-  EXPECT_TRUE(Compare(expected, {"Y", {2}, {1, 2}}, {}).ok());
-  EXPECT_EQ(Compare(expected, {"Y", {1, 2}, {1, 2}}, {}).message(), "Output dtype or shape mismatch: Y");
-  EXPECT_EQ(Compare(expected, {"Y", {2}, {1, 3}}, {}).message(), "Output mismatch at element 1");
+  EXPECT_TRUE(Compare(expected, {"Y", {2}, {1, 2}}, {}).IsOK());
+  EXPECT_EQ(Compare(expected, {"Y", {1, 2}, {1, 2}}, {}).Message(), "Output dtype or shape mismatch: Y");
+  EXPECT_EQ(Compare(expected, {"Y", {2}, {1, 3}}, {}).Message(), "Output mismatch at element 1");
 }
 
 }  // namespace

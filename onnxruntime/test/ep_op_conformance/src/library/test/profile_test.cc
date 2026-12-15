@@ -19,13 +19,13 @@ TEST(ProfileTest, PluginProfile) {
   json["skips"] = Json::array({Json{{"case", "case.id"}, {"reason", "reason"}},
                                Json{{"domain", "ai.onnx"}, {"operator", "Mul"}, {"reason", "operator reason"}}});
   const auto profile = ParseProfile(json);
-  ASSERT_TRUE(profile.ok()) << profile.status().message();
-  ASSERT_TRUE(profile.value().plugin.has_value());
-  EXPECT_EQ(profile.value().ep_name, "ExampleEP");
-  EXPECT_EQ(profile.value().plugin->registration_name, "Example");
-  EXPECT_EQ(profile.value().plugin->device_index, 2u);
-  EXPECT_EQ(profile.value().options.at("key"), "value");
-  const auto& skips = profile.value().skips;
+  ASSERT_TRUE(profile.IsOK()) << profile.GetStatus().Message();
+  ASSERT_TRUE(profile.Value().plugin.has_value());
+  EXPECT_EQ(profile.Value().ep_name, "ExampleEP");
+  EXPECT_EQ(profile.Value().plugin->registration_name, "Example");
+  EXPECT_EQ(profile.Value().plugin->device_index, 2u);
+  EXPECT_EQ(profile.Value().options.at("key"), "value");
+  const auto& skips = profile.Value().skips;
   ASSERT_EQ(skips.size(), 2u);
   EXPECT_EQ(skips[0].case_id, "case.id");
   EXPECT_EQ(skips[0].reason, "reason");
@@ -38,16 +38,16 @@ TEST(ProfileTest, PluginProfile) {
 TEST(ProfileTest, BuiltinProfile) {
   const Json json{{"schema_version", 1}, {"kind", "builtin"}, {"ep_name", "CPUExecutionProvider"}};
   const auto profile = ParseProfile(json);
-  ASSERT_TRUE(profile.ok()) << profile.status().message();
-  EXPECT_FALSE(profile.value().plugin.has_value());
+  ASSERT_TRUE(profile.IsOK()) << profile.GetStatus().Message();
+  EXPECT_FALSE(profile.Value().plugin.has_value());
 
   // The kind in the file must agree with the plugin fields.
   auto with_registration = json;
   with_registration["registration_name"] = "Example";
-  EXPECT_FALSE(ParseProfile(with_registration).ok());
+  EXPECT_FALSE(ParseProfile(with_registration).IsOK());
   auto plugin_without_registration = PluginProfile();
   plugin_without_registration.erase("registration_name");
-  EXPECT_FALSE(ParseProfile(plugin_without_registration).ok());
+  EXPECT_FALSE(ParseProfile(plugin_without_registration).IsOK());
 }
 
 TEST(ProfileTest, InvalidFieldsRejected) {
@@ -58,7 +58,7 @@ TEST(ProfileTest, InvalidFieldsRejected) {
     } else {
       json[field] = value;
     }
-    return !ParseProfile(json).ok();
+    return !ParseProfile(json).IsOK();
   };
   EXPECT_TRUE(rejected("schema_version", 2));
   EXPECT_TRUE(rejected("ep_name", ""));
