@@ -1654,8 +1654,8 @@ block()
     )
   endif()
 
-  # The EP op conformance adapter (providers/ep_op_conformance_test.cc) runs the generated cases on the
-  # built-in EPs using the EP op conformance library, which cmake/CMakeLists.txt adds.
+  # The onnxruntime_provider_test EP op conformance host (providers/ep_op_conformance_test.cc) runs the generated cases
+  # on the built-in EPs using the EP op conformance library, which cmake/CMakeLists.txt adds.
   set(ep_op_conformance_dir ${TEST_SRC_DIR}/ep_op_conformance)
 
   list(APPEND onnxruntime_provider_test_srcs
@@ -1736,8 +1736,8 @@ block()
     add_custom_target(onnxruntime_ep_op_conformance_test_cases DEPENDS ${ep_op_conformance_cases_stamp})
     set_target_properties(onnxruntime_ep_op_conformance_test_cases PROPERTIES FOLDER "ONNXRuntimeTest")
     add_dependencies(${onnxruntime_provider_test_target} onnxruntime_ep_op_conformance_test_cases)
-    # Lets the adapter fail, rather than skip, when cases were expected but are missing at run time. Set on the
-    # adapter source only, so toggling the option does not rebuild the whole test target.
+    # Lets the EP op conformance host fail, rather than skip, when cases were expected but are missing at run time.
+    # Set on that source file only, so toggling the option does not rebuild the whole test target.
     set_source_files_properties(${TEST_SRC_DIR}/providers/ep_op_conformance_test.cc PROPERTIES
       COMPILE_DEFINITIONS ORT_EP_OP_CONFORMANCE_TEST_CASES_GENERATED)
 

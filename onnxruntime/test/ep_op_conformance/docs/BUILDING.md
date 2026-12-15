@@ -28,6 +28,9 @@ The runner is built at:
 
 On Windows, the file name ends in `.exe`.
 
+The project treats compiler warnings as errors. If a compiler newer than those ORT tests with reports new warnings,
+add `--compile-no-warning-as-error` to the configure command to build anyway.
+
 The example builds only the runner and its dependencies. To include the runner and library unit tests, configure with
 `-DEP_OP_CONFORMANCE_BUILD_TESTS=ON`, build all targets, and run
 `ctest --test-dir build -C Release --output-on-failure`. These tests check the harness, not your provider.

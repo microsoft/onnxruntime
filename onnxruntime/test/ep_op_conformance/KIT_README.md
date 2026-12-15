@@ -25,7 +25,7 @@ Use the same models, inputs, authored expected outputs, and comparison policies 
 selects the plugin, its device and options, and any case exclusions, each with its reason.
 
 ```text
-case artifacts + plugin target profile
+cases + plugin target profile
                   |
                   v
 native runner + ORT runtime + your plugin
@@ -43,11 +43,10 @@ meet the comparison policies. Each dataset represents one execution of the model
 to keep the test focused on the supplied graph, and your plugin cannot pass by falling back to CPU. Assignment
 checks establish ORT provider dispatch, not the plugin's internal hardware execution.
 
-The cases are generated from JSON definitions in the ORT repository and distributed, with the runner's sources, in an
-EP op conformance kit for each ORT version. Running the cases requires the native runner, the ORT runtime and provider
-libraries, the cases, and a target profile selecting the EP and its options. Running the cases needs neither Python nor
-an ORT source checkout; building the runner needs a Python interpreter, as described in
-[building the runner](docs/BUILDING.md).
+The cases are generated from JSON definitions in the ORT repository, and distributed with the runner's sources in a
+kit for each ORT version. Running them needs the runner, the ORT runtime, your plugin library, the cases, and a target
+profile, but neither Python nor an ORT source checkout. Building the runner needs a Python interpreter, as described
+in [building the runner](docs/BUILDING.md).
 
 ## Quick start
 
@@ -130,7 +129,7 @@ coverage changes.
 
 The runner writes a JSON report to the `--report` file, or to stdout if `--report` is omitted; diagnostics and a
 one-line summary go to stderr. The report records the runtime version, target profile, and per-case results. Failed
-cases identify whether the problem occurred during session creation, assignment checking, or execution/output
+cases identify whether the problem occurred during session creation, assignment checking, or execution and output
 comparison; an assignment failure names every node that was not on your EP.
 
 | Exit code | Meaning |
@@ -146,8 +145,8 @@ be used on a test host without Python or an ORT checkout. See the
 
 ## Supported cases
 
-Cases currently use dense float32 tensors, and models in domains supported by the loaded runtime that are expected to
-run successfully; there are no expected-failure cases.
-The runtime must provide the required operator schemas and your EP must support execution. Profiles do not currently
+Cases currently use dense float32 tensors, and every case is expected to run successfully; there are no
+expected-failure cases. The runtime must provide the operator schemas for each case's domain, and your EP must support
+the operators it does not skip. Profiles do not currently
 configure custom-op library registration. See [supported models and tensors](docs/TEST_CONTRACTS.md#models-and-tensors)
 for the exact format limits.

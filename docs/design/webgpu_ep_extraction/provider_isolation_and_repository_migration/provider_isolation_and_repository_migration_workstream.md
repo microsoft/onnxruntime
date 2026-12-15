@@ -201,16 +201,24 @@ registration, and compatibility behavior are owned end-to-end by
 
 ## Test relocation
 
-The `test-conformance` workstream owns test classification and gating policy. This workstream physically relocates
-the tests it classifies as WebGPU-owned and supplies the targets and environments they need:
+This workstream owns the provider-specific tests: those that validate the WebGPU EP's implementation rather than
+portable operator semantics. They include `onnxruntime/test/providers/webgpu`, `onnxruntime/test/webgpu`, and
+provider-specific browser tests. Typical subjects are WGSL generation, Dawn integration, device features and limits,
+caches, provider options, `GPUDevice` and `GPUBuffer` interop, device loss, and plugin package contents.
 
-- Moving test sources and data into the staging root and then the external repository.
-- Building provider test targets against the plugin EP API and an installed ORT package rather than the ORT build
+For these tests, this workstream:
+
+- Inventories and classifies them, and keeps the inventory current as tests are added.
+- Moves test sources and data into the staging root and then the external repository.
+- Builds provider test targets against the plugin EP API and an installed ORT package rather than the ORT build
   graph.
-- Providing CI environments, devices, and browser hosts for the relocated lanes.
-- Retaining in-tree originals until their relocated equivalents run.
+- Provides CI environments, devices, and browser hosts for the relocated lanes.
+- Retains in-tree originals until their relocated equivalents run.
+- Defines the extraction gate: every provider-specific test is classified, and has moved or has blocking equivalent
+  coverage.
 
-The classification table, coverage continuity rules, and extraction gates are in
+The `test-conformance` workstream owns the generic operator tests, which move to the portable EP op conformance suite,
+and the coverage continuity rules that apply to every moved or replaced test. See
 [Test ownership and operator conformance](../test_ownership_and_conformance/test_ownership_and_conformance_workstream.md).
 
 ## Repository foundation
@@ -318,6 +326,9 @@ ORT pre-release exists to shorten it.
 6. **Repository and CI scaffold:** validate clean-checkout development and release jobs, including component
    governance and compliance registration for the new repository.
 7. **Source transfer:** copy the proven staging root, import filtered history, and switch ORT to pinned consumption.
+8. **Provider-specific tests:** inventory and classify the provider-specific tests, relocate them with the provider
+   sources, and make the relocated lanes blocking before removing the in-tree originals (see
+   [Test relocation](#test-relocation)). The inventory can start immediately; source transfer waits on its gate.
 
 The staging-root move is deliberately separate and mechanical. It is one behavior-preserving relocation that
 conflicts with in-flight WebGPU changes exactly once, and it lets later contributions land in the destination rather
@@ -352,7 +363,8 @@ Sequencing:
 
 ### Test ownership and operator conformance
 
-- The `test-conformance` workstream owns test classification and gating policy.
+- This workstream owns the inventory, classification, relocation, and extraction gate for provider-specific tests.
+- The `test-conformance` workstream owns the generic operator tests and the coverage continuity rules.
 - This workstream supplies external test targets, CI environments, and browser hosts.
 
 ### Node plugin migration

@@ -14,7 +14,7 @@ maintaining test parity for built-in EPs in the ORT repository.
 ## Overview
 
 ```text
-definitions/*.json --create_cases_from_json.py--> cases --+--> adapter in onnxruntime_provider_test --> built-in EPs
+definitions/*.json --create_cases_from_json.py--> cases --+--> onnxruntime_provider_test --> built-in EPs
                                                           +--> kit --> standalone runner --> plugin EPs
 ```
 
@@ -24,9 +24,11 @@ definitions/*.json --create_cases_from_json.py--> cases --+--> adapter in onnxru
 - **Required nodes:** the nodes of a case's model that must be assigned to the EP under test. **Assignment** is ORT's
   choice of EP for each node.
 - **Target profile:** JSON that selects the EP under test and its options, and lists cases to skip with reasons. The
-  runner takes a plugin profile; the adapter reads built-in profiles.
-- **Adapter:** the GoogleTest suite in `onnxruntime_provider_test` that runs the cases on built-in EPs.
-- **Runner:** the standalone executable that runs the cases on a plugin EP.
+  runner takes a plugin profile; the `onnxruntime_provider_test` conformance host reads built-in profiles.
+- **Conformance host:** a program that runs the cases through the EP op conformance library. There are two:
+  - The **`onnxruntime_provider_test` conformance host**, the GoogleTest suite `EpOpConformanceTest` in
+    `onnxruntime_provider_test`, runs the cases on built-in EPs.
+  - The **runner**, a standalone executable, runs the cases on a plugin EP.
 - **Kit:** the runner's sources and the generated cases, packaged with their documentation for plugin EP developers.
 
 ## References
@@ -132,8 +134,8 @@ supported when cross-compiling or for Android, iOS, or WebAssembly. To build the
 
 ## Converting existing C++ tests
 
-The ORT-private exporter transfers an existing `OpTester` test's authored intent into authoring JSON once. It is an
-offline developer tool: export locally, review the JSON, and check it in. CI never runs the exporter; it generates
+The ORT-private exporter converts an existing `OpTester` test into a JSON definition, once. It is an offline
+developer tool: export locally, review the JSON, and check it in. CI never runs the exporter; it generates
 cases only from checked-in definitions.
 
 Enable export for one tester by calling `ConfigEpOpConformanceExport(json_path, id)` before running it, for example in
@@ -189,7 +191,7 @@ means the test is not migrated.
    the export call afterwards.
    Review the JSON: it must reflect authored expected values and comparison policy, not observed EP outputs.
 3. Add the exported case object, from the `cases` array of the exported file, to its operator's definition file. Run
-   the generated case on the built-in EPs with the adapter, alongside the original C++ test. Audit assertions outside
+   the generated case on the built-in EPs with `onnxruntime_provider_test`, alongside the original C++ test. Audit assertions outside
    the exported data, such as custom checks on fetched outputs, guards, error expectations, and provider-dependent
    behavior. For each provider the C++ test excludes, add a profile exclusion for the case, with its reason, or drop a
    stale exclusion.
@@ -224,10 +226,10 @@ Begin migrating tests at scale only after the
 
 ## Built-in EP integration
 
-Built-in EPs are tested inside ORT's own test build, not through the standalone runner. A GoogleTest adapter in
-`onnxruntime_provider_test` ([ep_op_conformance_test.cc](../providers/ep_op_conformance_test.cc)) runs the
-generated cases with the same provider factories `OpTester` uses, in every lane and build variant that runs that test
-binary; see the
+Built-in EPs are tested inside ORT's own test build, not through the standalone runner. The
+`onnxruntime_provider_test` conformance host ([ep_op_conformance_test.cc](../providers/ep_op_conformance_test.cc))
+runs the generated cases with the same EP factories `OpTester` uses, in every lane and build variant that runs that
+test binary; see the
 [migration readiness plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#conformance-hosts).
 
 Builds with unit tests generate the cases by default, through `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES`,
@@ -250,7 +252,7 @@ Exclusions for built-in EPs live in [built-in profiles](docs/TEST_CONTRACTS.md#b
 [`profiles/`](profiles/README.md). Plugin EPs are tested with the standalone runner and
 [plugin profiles](KIT_README.md#configure-your-plugin).
 
-The runner and the adapter share the EP op conformance library under `src/library/`, in namespace
+The runner and the `onnxruntime_provider_test` conformance host share the EP op conformance library under `src/library/`, in namespace
 `ort_ep_op_conformance`. Its public headers are in `src/library/include/ort_ep_op_conformance/`; everything else is
 internal:
 
@@ -264,8 +266,8 @@ internal:
 
 A host derives from `EpCaseRunner` and implements its private `CreateSession(test_case, settings)`, which creates a
 session for the case on the host's EP, applying the settings it is given. It can instead return `SkipCase` with a
-reason, to skip a case when that is not a failure for the host; the adapter does this for an EP that is not available
-in the current environment. `EpCaseRunner` handles everything else: skips, session settings, assignment checks,
+reason, to skip a case when that is not a failure for the host; the `onnxruntime_provider_test` conformance host
+does this for an EP that is not available in the current environment. `EpCaseRunner` handles everything else: skips, session settings, assignment checks,
 execution, and comparison. Each host decides which profiles and EPs it accepts.
 
 Header-only utilities that the library and the runner share, but that are not part of the library's API, are in
@@ -273,13 +275,17 @@ Header-only utilities that the library and the runner share, but that are not pa
 
 `src/CMakeLists.txt` is one CMake project containing the library (`src/library/`), the runner (`src/runner/`), and
 `src/common/`. As in ORT, sources include the project's headers by their paths from `src/`, for example
-`"library/json_util.h"`, and the library's public headers as `"ort_ep_op_conformance/<header>"`. Built on its own,
-it fetches its dependencies. ORT's build adds it once, whenever it builds `onnxruntime_provider_test` or the runner:
-ORT supplies the dependency targets and C++ standard, and applies its own compile settings to the project's targets,
-since `onnxruntime_provider_test` links the library. It does not add ORT's internal include directories, so the code
-builds against ORT's public headers only, as in the kit. The library does not throw exceptions, so it also works in ORT
-builds with exceptions disabled, where it is compiled with those builds' settings. The standalone runner itself
-requires exceptions; it can still test a runtime built without them, since it calls ORT only through the C API.
+`"library/json_util.h"`, and the library's public headers as `"ort_ep_op_conformance/<header>"`.
+
+- **Built on its own,** as from a kit, the project fetches its dependencies.
+- **In ORT's build,** the project is added once, whenever ORT builds `onnxruntime_provider_test` or the runner. ORT
+  supplies the dependency targets and C++ standard, and applies its own compile settings to the project's targets,
+  since `onnxruntime_provider_test` links the library. It does not add ORT's internal include directories, so the code
+  builds against ORT's public headers only, as in the kit.
+
+The library does not throw exceptions, so it also works in ORT builds with exceptions disabled, where it is compiled
+with those builds' settings. The standalone runner requires exceptions; it can still test a runtime built without
+them, since it calls ORT only through the C API.
 
 ## Debugging a failing case
 
@@ -339,10 +345,10 @@ so run the integration tests explicitly.
 
 ## CI integration
 
-- **Every lane that runs `onnxruntime_provider_test`** runs the cases on its built-in EPs through the adapter,
-  since builds with unit tests generate them by default. Lanes install the packages in `tools/requirements.txt`
-  before configuring, and lanes that build and test in separate jobs carry `testdata/ep_op_conformance` to the test
-  job with the rest of the test data.
+- **Every lane that runs `onnxruntime_provider_test`** runs the cases on its built-in EPs through the
+  `onnxruntime_provider_test` conformance host, since builds with unit tests generate them by default. Lanes install
+  the packages in `tools/requirements.txt` before configuring, and lanes that build and test in separate jobs carry
+  `testdata/ep_op_conformance` to the test job with the rest of the test data.
 - **Plugin EP lanes** also build the runner and the shared runtime, run the cases on the plugin with its target
   profile, and keep the report as an artifact. The Windows WebGPU plugin lane does this with
   [its profile](../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).

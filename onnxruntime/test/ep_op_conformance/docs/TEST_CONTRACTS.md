@@ -67,7 +67,7 @@ case-ai.onnx.Mul.opset14.float32_scalar/
 | `required_nodes` | Nonempty array of unique, nonempty node names present in the model |
 | `datasets` | Nonempty array of objects with `inputs` and `outputs` arrays of relative TensorProto paths |
 | `comparison` | Map from every graph output name to its comparison policy; no extra entries |
-| `source` | Nonempty provenance object. Generated cases record the definition file name as `definition` and, when present, the authoring `migrated_from` object |
+| `source` | Nonempty provenance object. Generated cases record the definition file name as `definition` and, when present, the definition's `migrated_from` object |
 
 All manifest fields are required. Paths resolve from the case directory, must exist, and must remain inside that
 directory after symlink resolution. Absolute paths and `..` traversal are rejected.
@@ -93,7 +93,8 @@ Dataset TensorProtos must be named, inline, dense float32 tensors with concrete 
 element counts. Data uses either `float_data` or little-endian `raw_data`, not both. Raw data requires a little-endian
 host and exactly four bytes per element. External data, segments, and other tensor types are rejected.
 
-TensorProto artifacts can represent NaNs and infinities even though authoring JSON accepts only finite float32 values.
+TensorProto artifacts can represent NaNs and infinities, even though JSON definitions accept only finite float32
+values.
 
 ## Target Profiles
 
@@ -108,7 +109,7 @@ Profiles select the provider without changing case artifacts. Common fields are:
 | `skips` | Optional array of [skip entries](#skips) |
 
 The standalone runner tests plugin EPs only. Built-in EPs are tested inside ORT's own test build, through the
-GoogleTest adapter in `onnxruntime_provider_test`, which reads [built-in profiles](#built-in-profiles).
+`onnxruntime_provider_test` conformance host, a GoogleTest suite that reads [built-in profiles](#built-in-profiles).
 
 Plugin profiles require these additional fields; built-in profiles cannot contain them:
 
@@ -149,12 +150,12 @@ executes nothing and is unsuccessful.
 
 ### Built-in profiles
 
-The `onnxruntime_provider_test` adapter reads exclusions for a built-in EP from
+The `onnxruntime_provider_test` conformance host reads exclusions for a built-in EP from
 `onnxruntime/test/ep_op_conformance/profiles/<EP label>.json` in the ORT repository, which the build copies, together
 with the generated cases, to the test data next to the test binary. A missing file means no exclusions. A built-in
 profile contains only `schema_version` (`1`), `kind` (`builtin`), `ep_name` (the EP's canonical name), and `skips`,
 under the same skip rules, except that a case entry selecting no case is an error: built-in profiles change together
-with the cases, and the adapter always runs every generated case. A built-in profile may skip every case; the adapter
+with the cases, and the host always runs every generated case. A built-in profile may skip every case; the host
 then reports each of them as a skipped test.
 
 ```json
