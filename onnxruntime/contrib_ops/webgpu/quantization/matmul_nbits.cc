@@ -8,6 +8,7 @@
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_qlora.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_common.h"
+#include "contrib_ops/webgpu/quantization/matmul_nbits_gemv.h"
 #include "contrib_ops/webgpu/quantization/subgroup_matrix_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
@@ -389,6 +390,14 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
   }
 
   // This program is optimized for FP32/FP16 Block32 prefill.
+  // Decode-shaped (small-M) projections that none of the specialized paths
+  // above claimed go to the GEMV kernel. LoRA-fused calls are excluded: this
+  // kernel does not add the adapter contribution.
+  if (!has_qlora_down && !has_qlora_up && lora_b == nullptr &&
+      CanApplyMatMulNBitsGEMV(a, N, K, block_size, nbits, has_weight_idx_indirect,
+                              override_M, context)) {
+    return ApplyMatMulNBitsGEMV(a, b, scales, zero_points, bias, N, K, weight_index, context, y);
+  }
   if (!has_qlora_down && CanApplyWideTileMatMulNBits(M, K, block_size, nbits, has_weight_idx_indirect,
                                                      components_a, components_b)) {
     return ApplyWideTileMatMulNBits(a, b, scales, zero_points, bias, batch_count, dispatch_M, N, K,
