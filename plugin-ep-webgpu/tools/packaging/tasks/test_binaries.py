@@ -105,8 +105,7 @@ class BuildPyCommandTest(unittest.TestCase):
             Path("ort"),
             Path("mirror"),
             actions=("--update",),
-            host_platform="win-x64",
-            host_tools_dir=Path("host_tools"),
+            windows_arm64_host_tools_dir=Path("host_tools"),
         )
         self.assertIn("--arm64", command)
         self.assertIn("--update", command)
@@ -124,12 +123,12 @@ class TargetPlatformTest(unittest.TestCase):
     def test_allows_host_platform_and_supported_cross_compilation(self):
         for host, target in (("win-x64", "win-x64"), ("linux-arm64", "linux-arm64"), ("win-x64", "win-arm64")):
             with self.subTest(host=host, target=target):
-                binaries.check_target_platform(host, target)
+                binaries._check_target_platform(host, target)
 
     def test_rejects_unsupported_cross_compilation(self):
         for host, target in (("win-arm64", "win-x64"), ("linux-x64", "linux-arm64"), ("win-x64", "linux-x64")):
             with self.subTest(host=host, target=target), self.assertRaisesRegex(PackagingError, "isn't supported"):
-                binaries.check_target_platform(host, target)
+                binaries._check_target_platform(host, target)
 
 
 class BuildBinariesCrossCompileTest(unittest.TestCase):
