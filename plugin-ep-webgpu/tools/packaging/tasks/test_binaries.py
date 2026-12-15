@@ -13,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from _common import PackagingError
+from build_info import BUILD_INFO_FILENAME, BuildInfo, read_build_info, write_build_info
 
 from tasks import binaries
 
@@ -94,6 +95,83 @@ class BuildPyCommandTest(unittest.TestCase):
         for platform_id in ("win-x64", "linux-arm64"):
             with self.subTest(platform=platform_id):
                 self.assertEqual(binaries._build_py_env(platform_id, base_env), base_env)
+
+    def test_cross_compiles_windows_arm64_with_host_tablegen(self):
+        command = binaries._build_py_command(
+            "win-arm64",
+            "Release",
+            "1.2.3",
+            Path("build"),
+            Path("ort"),
+            Path("mirror"),
+            actions=("--update",),
+            host_platform="win-x64",
+            host_tools_dir=Path("host_tools"),
+        )
+        self.assertIn("--arm64", command)
+        self.assertIn("--update", command)
+        self.assertNotIn("--build", command)
+        defines = self.cmake_defines(command)
+        self.assertIn("LLVM_TABLEGEN=host_tools/Release/bin/llvm-tblgen.exe", defines)
+        self.assertIn("CLANG_TABLEGEN=host_tools/Release/bin/clang-tblgen.exe", defines)
+
+        native = self.command("win-arm64")
+        self.assertNotIn("--arm64", native)
+        self.assertFalse([d for d in self.cmake_defines(native) if "TABLEGEN" in d])
+
+
+class TargetPlatformTest(unittest.TestCase):
+    def test_allows_host_platform_and_supported_cross_compilation(self):
+        for host, target in (("win-x64", "win-x64"), ("linux-arm64", "linux-arm64"), ("win-x64", "win-arm64")):
+            with self.subTest(host=host, target=target):
+                binaries.check_target_platform(host, target)
+
+    def test_rejects_unsupported_cross_compilation(self):
+        for host, target in (("win-arm64", "win-x64"), ("linux-x64", "linux-arm64"), ("win-x64", "linux-x64")):
+            with self.subTest(host=host, target=target), self.assertRaisesRegex(PackagingError, "isn't supported"):
+                binaries.check_target_platform(host, target)
+
+
+class BuildBinariesCrossCompileTest(unittest.TestCase):
+    def test_builds_host_tablegen_between_configure_and_build(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            info = BuildInfo("1.2.3", "1.2.3", "release", "Release", "a" * 40, "build-1")
+            write_build_info(info, root / "build_info" / BUILD_INFO_FILENAME)
+            steps = unittest.mock.Mock()
+            with (
+                unittest.mock.patch.object(binaries, "get_host_platform", return_value="win-x64"),
+                unittest.mock.patch.object(binaries, "resolve_nuget_config"),
+                unittest.mock.patch.object(binaries, "_mirror_dawn_agility_sdk"),
+                unittest.mock.patch.object(binaries, "_stage_binaries"),
+                unittest.mock.patch.object(binaries, "run_command", steps.run_command),
+                unittest.mock.patch.object(binaries, "_build_host_tablegen", steps.build_host_tablegen),
+            ):
+                binaries.build_binaries(
+                    root / "build_info",
+                    root / "build",
+                    root / "binaries",
+                    root / "ort",
+                    [],
+                    target_platform="win-arm64",
+                )
+
+            build_dir = (root / "build").resolve()
+            self.assertEqual(
+                [call[0] for call in steps.mock_calls], ["run_command", "build_host_tablegen", "run_command"]
+            )
+            configure, build = steps.run_command.call_args_list[0].args[0], steps.run_command.call_args_list[1].args[0]
+            self.assertIn("--update", configure)
+            self.assertNotIn("--build", configure)
+            self.assertIn("--build", build)
+            self.assertNotIn("--update", build)
+            steps.build_host_tablegen.assert_called_once_with(
+                build_dir / "Release" / "_deps/dawn-src/third_party/directx-shader-compiler/src",
+                build_dir / "host_tools",
+            )
+            self.assertEqual(
+                read_build_info(root / "binaries" / "win-arm64" / BUILD_INFO_FILENAME).platform, "win-arm64"
+            )
 
 
 class StageBinariesTest(unittest.TestCase):

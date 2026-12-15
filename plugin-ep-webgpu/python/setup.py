@@ -35,7 +35,8 @@ class PlatformBdistWheel(bdist_wheel):
 
     def get_tag(self):
         _, _, plat = super().get_tag()
-        if sys.platform == "darwin":
+        # An explicitly given platform name (e.g. for binaries built for another platform) is used as is.
+        if sys.platform == "darwin" and not self.plat_name_supplied:
             plat = _macos_platform_tag_for_machine(plat, platform.machine())
         return "py3", "none", plat
 
