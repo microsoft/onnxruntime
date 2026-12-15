@@ -114,7 +114,7 @@ class FusionSimplifiedLayerNormalization(Fusion):
                 return
         else:
             assert reduce_mean_parent.op_type == "Mul"
-            if reduce_mean_parent[0] != reduce_mean_parent[1]:
+            if reduce_mean_parent.input[0] != reduce_mean_parent.input[1]:
                 return
 
         root_input = reduce_mean_parent.input[0]
@@ -131,14 +131,22 @@ class FusionSimplifiedLayerNormalization(Fusion):
         if not keepdims:
             return
 
-        # ReduceMean axes must refer only to the last dimension.
-        # Axes became an input in opset 18. Before then, axes was an attribute.
+        # ReduceMean reduces just the specified axes, while SimplifiedLayerNormalization
+        # normalizes the entire suffix starting at axis.
         axes = self.model.get_node_attribute(reduce_mean_node, "axes")
-        if (not axes) and len(reduce_mean_node.input) > 1:
-            axes = self.model.get_constant_value(reduce_mean_node.input[1])
-        # Make sure only one axis as required by SimplifiedLayerNormalization spec.
-        if not axes or len(axes) != 1:
+        if axes is None and len(reduce_mean_node.input) > 1:
+            axes_input = reduce_mean_node.input[1]
+            if axes_input in self.model.get_graphs_input_names():
+                return
+            axes = self.model.get_constant_value(axes_input)
+        if axes is None or len(axes) != 1:
             return
+
+        axis = int(axes[0])
+        if axis != -1:
+            shape = self.model.get_shape(root_input)
+            if shape is None or axis != len(shape) - 1:
+                return
 
         self.nodes_to_remove.extend(sim_ln_nodes)
         self.nodes_to_remove.append(reduce_mean_parent)
@@ -150,8 +158,8 @@ class FusionSimplifiedLayerNormalization(Fusion):
             outputs=[node.output[0]],
             name=self.model.create_node_name("SimplifiedLayerNormalization", name_prefix="RMSNorm"),
         )
-        normalize_node.attribute.extend([helper.make_attribute("epsilon", float(epsilon))])
-        normalize_node.attribute.extend([helper.make_attribute("axis", axes[0])])
+        normalize_node.attribute.extend([helper.make_attribute("epsilon", float(epsilon.item()))])
+        normalize_node.attribute.extend([helper.make_attribute("axis", axis)])
         normalize_node.attribute.extend([helper.make_attribute("stash_type", 1)])
         self.nodes_to_add.append(normalize_node)
         self.node_name_to_graph_name[normalize_node.name] = self.this_graph_name
