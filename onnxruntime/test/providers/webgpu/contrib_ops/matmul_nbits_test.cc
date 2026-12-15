@@ -100,7 +100,7 @@ void RunFloat16NarrowDP4AAccumulationTest(int64_t bits) {
     for (int64_t k = 0; k < K; ++k) {
       const int32_t weight = k == K - 1 ? 0 : (k < K / 2 ? 1 : -1);
       const auto quantized = static_cast<uint8_t>(zero_point + weight);
-      packed_weights[(n * K + k) / values_per_byte] |=
+      packed_weights.at((n * K + k) / values_per_byte) |=
           static_cast<uint8_t>(quantized << ((k % values_per_byte) * bits));
     }
   }
