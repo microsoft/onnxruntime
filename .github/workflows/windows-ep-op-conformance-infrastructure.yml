@@ -66,17 +66,18 @@ jobs:
           # Build the kit packaged by the ORT build, not the checkout, so that CI builds exactly what is delivered.
           $kit = "$env:RUNNER_TEMP/ep-op-conformance-inputs/kit"
           $build = "$env:RUNNER_TEMP/ep-op-conformance-build"
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/ep-op-conformance-diagnostics" | Out-Null
+          $diagnostics = "$env:RUNNER_TEMP/ep-op-conformance-diagnostics"
+          New-Item -ItemType Directory -Force $diagnostics | Out-Null
           $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
           $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'
-          & $cmake -S "$kit/src" -B "$build" `
-            -G 'Visual Studio 17 2022' -A x64 *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/configure.log"
-          if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/configure.log" -Tail 80; exit 1 }
-          & $cmake --build "$build" --config RelWithDebInfo `
-            --target ep_op_conformance_test_runner ep_op_conformance_unit_tests ep_op_conformance_runner_unit_tests --parallel 4 *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/build.log"
-          if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/build.log" -Tail 80; exit 1 }
-          & $ctest --test-dir "$build" -C RelWithDebInfo --output-on-failure *> "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"
-          if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP/ep-op-conformance-diagnostics/test.log"; exit 1 }
+          & $cmake -S "$kit/src" -B "$build" -G 'Visual Studio 17 2022' -A x64 *> "$diagnostics/configure.log"
+          if ($LASTEXITCODE -ne 0) { Get-Content "$diagnostics/configure.log" -Tail 80; exit 1 }
+          & $cmake --build "$build" --config RelWithDebInfo --parallel 4 `
+            --target ep_op_conformance_test_runner ep_op_conformance_unit_tests ep_op_conformance_runner_unit_tests `
+            *> "$diagnostics/build.log"
+          if ($LASTEXITCODE -ne 0) { Get-Content "$diagnostics/build.log" -Tail 80; exit 1 }
+          & $ctest --test-dir "$build" -C RelWithDebInfo --output-on-failure *> "$diagnostics/test.log"
+          if ($LASTEXITCODE -ne 0) { Get-Content "$diagnostics/test.log"; exit 1 }
 
       - name: Test Kit Runner
         run: |
@@ -89,8 +90,10 @@ jobs:
 
           # Run cases shipped in the kit, as delivered, on the example plugin, which implements Mul.
           $profile = "$env:RUNNER_TEMP/example-plugin-profile.json"
-          '{"schema_version": 1, "kind": "plugin", "ep_name": "ConformanceExampleEP", "registration_name": "ConformanceExampleEP"}' |
-            Set-Content $profile
+          @'
+          {"schema_version": 1, "kind": "plugin", "ep_name": "ConformanceExampleEP",
+           "registration_name": "ConformanceExampleEP"}
+          '@ | Set-Content $profile
           foreach ($id in @('ai.onnx.Mul.opset7.float32_3x3')) {
             $report = "$env:RUNNER_TEMP/kit-case-report.json"
             & $runner --runtime "$root/bin/onnxruntime.dll" --ep-library "$root/bin/example_plugin_ep.dll" `
