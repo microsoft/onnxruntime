@@ -1811,15 +1811,21 @@ void RunPadAgainstReference(const std::vector<int64_t>& dims, const std::vector<
   std::vector<int64_t> out_dims;
   const std::vector<T> expected = PadReference(x, dims, pads, mode, value, out_dims);
 
-  OpTester test("Pad", 19);
-  test.AddAttribute("mode", mode);
-  test.AddInput<T>("data", dims, x);
-  test.AddInput<int64_t>("pads", {static_cast<int64_t>(pads.size())}, pads);
-  if (mode == "constant") {
-    test.AddInput<T>("constant_value", {}, {value});
+  // One intra-op thread covers the single-threaded paths and two cover the threaded split, without creating a
+  // machine-sized thread pool for every case.
+  for (const int threads : {1, 2}) {
+    OpTester test("Pad", 19);
+    test.AddAttribute("mode", mode);
+    test.AddInput<T>("data", dims, x);
+    test.AddInput<int64_t>("pads", {static_cast<int64_t>(pads.size())}, pads);
+    if (mode == "constant") {
+      test.AddInput<T>("constant_value", {}, {value});
+    }
+    test.AddOutput<T>("output", out_dims, expected);
+    SessionOptions session_options;
+    session_options.intra_op_param.thread_pool_size = threads;
+    test.Config(session_options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
   }
-  test.AddOutput<T>("output", out_dims, expected);
-  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
 }
 
 template <typename T>

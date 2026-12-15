@@ -423,8 +423,10 @@ static void PadAxisConstant(OutputSink<T>& sink, T* output, T constant, size_t s
   }
 }
 
-// True when nothing is cropped and only the last two axes (or the only axis) are padded. Every output row is
-// then [pre-pad][one input row][post-pad], so rows can be written independently.
+// True when nothing is cropped, only the last two axes (or the only axis) are padded, and the last axis is padded.
+// Every output row is then [pre-pad][one input row][post-pad], so rows can be written independently. Without
+// padding on the last axis the existing path merges whole rows into larger block copies, which per-row copies
+// would only slow down.
 static bool PadsOnlyInnerTwoAxes(gsl::span<const int64_t> dims, const PadsVector& pads, const PadsVector& slices) {
   const size_t rank = dims.size();
   for (size_t i = 0; i < 2 * rank; ++i) {
@@ -435,7 +437,7 @@ static bool PadsOnlyInnerTwoAxes(gsl::span<const int64_t> dims, const PadsVector
       return false;
     }
   }
-  return true;
+  return pads[rank - 1] != 0 || pads[2 * rank - 1] != 0;
 }
 
 // Maps an index on an axis of length 'extent' to the input index that supplies it in a non-constant mode.
