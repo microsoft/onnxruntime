@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/conversion.h"
@@ -405,10 +406,16 @@ TEST(PoolTest, GlobalLpPool_ZeroBatch_WebGpu) {
 
 #if !defined(DISABLE_CONTRIB_OPS)
 template <typename T>
-static void RunSqueezeExcitationTest(bool project, bool prepool) {
-  auto ep = DefaultWebGpuExecutionProvider();
+static void RunSqueezeExcitationTest(bool project, bool prepool, bool limit_storage_buffers = false) {
+  ConfigOptions provider_options;
+  if (limit_storage_buffers) {
+    ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  }
+  auto ep = limit_storage_buffers ? WebGpuExecutionProviderWithOptions(provider_options)
+                                  : DefaultWebGpuExecutionProvider();
   if (!ep) GTEST_SKIP() << "WebGPU EP is not available";
   ScopedEnvironmentVariables settings{{{"ORT_WEBGPU_SE_TWO_PASS", prepool ? "1" : "0"},
+                                       {"ORT_WEBGPU_SE_GATE_PASS", "0"},
                                        {"ORT_WEBGPU_SE_POOL_SINGLE_PASS", "1"},
                                        {"ORT_WEBGPU_SE_VECTOR_FC", "1"}}};
   constexpr int64_t batch = 2, height = 3, width = 7, channels = 16, hidden = 8, outputs = 8;
@@ -500,6 +507,10 @@ TEST(PoolTest, SqueezeExcitationResidualsAndProjection_WebGpu) {
       RunSqueezeExcitationTest<MLFloat16>(project, prepool);
     }
   }
+}
+
+TEST(PoolTest, SqueezeExcitationResidualsWithEightStorageBuffers_WebGpu) {
+  RunSqueezeExcitationTest<float>(/*project=*/false, /*prepool=*/false, /*limit_storage_buffers=*/true);
 }
 #endif
 

@@ -40,6 +40,9 @@ var<workgroup> gates: array<x_element_t, 128>;
     auto& body = shader.MainFunctionBody();
     body << R"(
   let batch = workgroup_idx / uniforms.tiles;
+  if (batch >= uniforms.batch_count) {
+    return;
+  }
   let tile = workgroup_idx % uniforms.tiles;
   let channel_vec = local_idx % uniforms.channel_tile;
   let spatial_lane = local_idx / uniforms.channel_tile;
@@ -148,6 +151,7 @@ var<workgroup> gates: array<x_element_t, 128>;
                                           {"channel_tile", ProgramUniformVariableDataType::Uint32},
                                           {"tile_vectors", ProgramUniformVariableDataType::Uint32},
                                           {"tiles", ProgramUniformVariableDataType::Uint32},
+                                          {"batch_count", ProgramUniformVariableDataType::Uint32},
                                           {"prepooled", ProgramUniformVariableDataType::Uint32},
                                           {"output_gates", ProgramUniformVariableDataType::Uint32});
 
@@ -264,7 +268,14 @@ class SqueezeExcitation final : public WebGpuKernel {
     }
     ORT_RETURN_IF_NOT(tile_vectors > 0, "SE tile must be positive");
     uint32_t tiles = 1 + (vectors - 1) / tile_vectors;
-    const bool output_gates = projection || Env::Default().GetEnvironmentVar("ORT_WEBGPU_SE_GATE_PASS") == "1";
+    const auto prepool_setting = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SE_TWO_PASS");
+    const bool prepooled = prepool_setting == "1" || (prepool_setting == "2" && spatial >= 4096);
+    const bool add_pool_residual = pool_residual && !prepooled;
+    // The fused pass binds six required inputs, one output, and any residuals.
+    const uint32_t fused_storage_buffers = 7u + (scale_residual != nullptr) + add_pool_residual;
+    const bool output_gates = projection ||
+                              fused_storage_buffers > context.DeviceLimits().maxStorageBuffersPerShaderStage ||
+                              Env::Default().GetEnvironmentVar("ORT_WEBGPU_SE_GATE_PASS") == "1";
     Tensor gate_tensor;
     Tensor* first_output = y;
     if (output_gates) {
@@ -274,8 +285,6 @@ class SqueezeExcitation final : public WebGpuKernel {
     }
     Tensor pooled_tensor;
     const Tensor* pool_input = x;
-    const auto prepool_setting = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SE_TWO_PASS");
-    const bool prepooled = prepool_setting == "1" || (prepool_setting == "2" && spatial >= 4096);
     if (prepooled) {
       pooled_tensor = context.CreateGPUTensor(x->DataType(), TensorShape{batch, 1, 1, channels});
       const bool single_pass = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SE_POOL_SINGLE_PASS") == "1";
@@ -284,7 +293,7 @@ class SqueezeExcitation final : public WebGpuKernel {
     }
     const bool vector_fc = hidden % 4 == 0 && Env::Default().GetEnvironmentVar("ORT_WEBGPU_SE_VECTOR_FC") == "1";
     SqueezeExcitationProgram program{context.EnableMatmulFp32Accumulation(), scale_residual && !output_gates,
-                                     vector_fc, pool_residual && !prepooled};
+                                     vector_fc, add_pool_residual};
     const auto subgroup_setting = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SE_SG_SIZE");
     if (!subgroup_setting.empty() && subgroup_setting != "0") {
       const uint32_t size = narrow<uint32_t>(std::stoul(subgroup_setting));
@@ -293,7 +302,7 @@ class SqueezeExcitation final : public WebGpuKernel {
                         "Unsupported requested SE subgroup size: ", size);
       program.SetSubgroupSize(size);
     }
-    program.CacheHint(context.EnableMatmulFp32Accumulation(), scale_residual && !output_gates, vector_fc, pool_residual && !prepooled)
+    program.CacheHint(context.EnableMatmulFp32Accumulation(), scale_residual && !output_gates, vector_fc, add_pool_residual)
         .AddInputs({{pool_input, ProgramTensorMetadataDependency::TypeAndRank, 4},
                     {w1, ProgramTensorMetadataDependency::TypeAndRank, onnxruntime::webgpu::ProgramInput::Flatten, vector_fc ? 4 : 1},
                     {b1, ProgramTensorMetadataDependency::TypeAndRank},
@@ -303,10 +312,10 @@ class SqueezeExcitation final : public WebGpuKernel {
         .AddOutput({first_output, ProgramTensorMetadataDependency::TypeAndRank, 4})
         .SetWorkgroupSize(128)
         .SetDispatchGroupSize(batch * tiles)
-        .AddUniformVariables({channels, hidden, spatial, channel_tile, tile_vectors, tiles,
+        .AddUniformVariables({channels, hidden, spatial, channel_tile, tile_vectors, tiles, batch,
                               static_cast<uint32_t>(prepooled), static_cast<uint32_t>(output_gates)});
     if (scale_residual && !output_gates) program.AddInput({scale_residual, ProgramTensorMetadataDependency::TypeAndRank, 4});
-    if (pool_residual && !prepooled) program.AddInput({pool_residual, ProgramTensorMetadataDependency::TypeAndRank, 4});
+    if (add_pool_residual) program.AddInput({pool_residual, ProgramTensorMetadataDependency::TypeAndRank, 4});
     ORT_RETURN_IF_ERROR(context.RunProgram(program));
     if (projection) {
       const auto small_split = Env::Default().GetEnvironmentVar("ORT_WEBGPU_SE_PROJECTION_SPLIT");

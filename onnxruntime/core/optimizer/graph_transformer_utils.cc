@@ -415,7 +415,8 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       transformers.emplace_back(std::make_unique<DynamicQuantizeMatMulFusion>(cpu_ep));
 
       transformers.emplace_back(std::make_unique<ConvActivationFusion>(cpu_js_webgpu_eps));
-      if (session_options.config_options.GetConfigOrDefault("optimization.enable_webgpu_se_fusion", "0") == "1") {
+      if (session_options.config_options.GetConfigOrDefault("optimization.enable_webgpu_se_fusion", "0") == "1" &&
+          WebGpuEpHasContribKernel(execution_providers, "SqueezeExcitation", logger)) {
         transformers.emplace_back(std::make_unique<SqueezeExcitationFusion>(
             session_options.config_options.GetConfigOrDefault("optimization.enable_webgpu_se_projection_fusion", "0") == "1"));
       }

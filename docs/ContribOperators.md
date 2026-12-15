@@ -143,6 +143,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.SparsePagedAttention">com.microsoft.SparsePagedAttention</a>
   * <a href="#com.microsoft.SparseToDenseMatMul">com.microsoft.SparseToDenseMatMul</a>
   * <a href="#com.microsoft.SpeculativePrefixCommit">com.microsoft.SpeculativePrefixCommit</a>
+  * <a href="#com.microsoft.SqueezeExcitation">com.microsoft.SqueezeExcitation</a>
   * <a href="#com.microsoft.SwiGLU">com.microsoft.SwiGLU</a>
   * <a href="#com.microsoft.Tokenizer">com.microsoft.Tokenizer</a>
   * <a href="#com.microsoft.TorchEmbedding">com.microsoft.TorchEmbedding</a>
@@ -9142,6 +9143,65 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Token, control and pointer words.</dd>
 <dt><tt>I32</tt> : tensor(int32)</dt>
 <dd>Status words and cache lengths.</dd>
+</dl>
+
+
+### <a name="com.microsoft.SqueezeExcitation"></a><a name="com.microsoft.squeezeexcitation">**com.microsoft.SqueezeExcitation**</a>
+
+  NHWC global average pooling followed by a ReLU projection, sigmoid projection and channel scaling.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>activation</tt> : string</dt>
+<dd>Optional projection activation.</dd>
+<dt><tt>activation_params</tt> : list of floats</dt>
+<dd>Projection activation parameters.</dd>
+</dl>
+
+#### Inputs (5 - 11)
+
+<dl>
+<dt><tt>X</tt> : T</dt>
+<dd>NHWC features to pool.</dd>
+<dt><tt>W1</tt> : T</dt>
+<dd>First projection weights, [hidden, channels, 1, 1].</dd>
+<dt><tt>B1</tt> : T</dt>
+<dd>First projection bias.</dd>
+<dt><tt>W2</tt> : T</dt>
+<dd>Second projection weights, [channels, hidden, 1, 1].</dd>
+<dt><tt>B2</tt> : T</dt>
+<dd>Second projection bias.</dd>
+<dt><tt>S</tt> (optional) : T</dt>
+<dd>Optional NHWC features to scale, with the same shape as X.</dd>
+<dt><tt>W3</tt> (optional) : T</dt>
+<dd>Optional pointwise projection weights, [output_channels, channels, 1, 1].</dd>
+<dt><tt>B3</tt> (optional) : T</dt>
+<dd>Optional projection bias.</dd>
+<dt><tt>R</tt> (optional) : T</dt>
+<dd>Optional residual added after projection and activation.</dd>
+<dt><tt>A</tt> (optional) : T</dt>
+<dd>Optional residual added after scaling and before projection.</dd>
+<dt><tt>P</tt> (optional) : T</dt>
+<dd>Optional tensor added to X in its element type before pooling.</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>Y</tt> : T</dt>
+<dd>Scaled features.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float16), tensor(float)</dt>
+<dd>Floating point tensors.</dd>
 </dl>
 
 

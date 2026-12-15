@@ -1,8 +1,16 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#if !defined(DISABLE_CONTRIB_OPS)
+
+#include <algorithm>
+#include <memory>
+
 #include "gtest/gtest.h"
+#include "core/framework/execution_providers.h"
+#include "core/optimizer/graph_transformer_utils.h"
 #include "core/optimizer/squeeze_excitation_fusion.h"
+#include "core/providers/cpu/cpu_execution_provider.h"
 #include "test/test_environment.h"
 #include "test/unittest_util/graph_transform_test_builder.h"
 #include "test/util/include/asserts.h"
@@ -107,6 +115,26 @@ void CheckSE(const SEOptions& options, bool expected) {
   ASSERT_STATUS_OK(graph.Resolve());
 }
 
+TEST(SqueezeExcitationFusionTest, SkipsRegistrationWhenWebGpuKernelIsUnavailable) {
+  class WebGpuProviderWithoutKernels final : public IExecutionProvider {
+   public:
+    WebGpuProviderWithoutKernels() : IExecutionProvider(kWebGpuExecutionProvider) {}
+  };
+
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry("optimization.enable_webgpu_se_fusion", "1"));
+  ExecutionProviders execution_providers;
+  ASSERT_STATUS_OK(execution_providers.Add(kWebGpuExecutionProvider, std::make_shared<WebGpuProviderWithoutKernels>()));
+  CPUExecutionProvider cpu_ep{CPUExecutionProviderInfo{}};
+  const auto& logger = DefaultLoggingManager().DefaultLogger();
+  const auto transformers = optimizer_utils::GenerateTransformers(
+      TransformerLevel::Level2, session_options, cpu_ep, logger, {}, nullptr, &execution_providers);
+
+  EXPECT_TRUE(std::none_of(transformers.begin(), transformers.end(), [](const auto& transformer) {
+    return transformer->Name() == "SqueezeExcitationFusion";
+  }));
+}
+
 TEST(SqueezeExcitationFusionTest, FloatAndHalf) {
   for (bool add : {false, true}) {
     for (bool swap : {false, true}) {
@@ -170,3 +198,5 @@ TEST(SqueezeExcitationFusionTest, RejectUnsupportedPatterns) {
 }
 }  // namespace
 }  // namespace onnxruntime::test
+
+#endif  // !defined(DISABLE_CONTRIB_OPS)
