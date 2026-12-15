@@ -35,10 +35,10 @@ Status TransferBSDToBNSHProgram::GenerateShaderCode(ShaderHelper& shader) const 
                               << qkv_output.SetByOffset("global_idx",
                                                         qkv_input.GetByOffset("input_offset_idx") + " + " +
                                                             bias->GetByOffset("bias_offset_idx"))
-                              << ";\n";
+                              << "\n";
   } else {
     shader.MainFunctionBody() << qkv_output.SetByOffset("global_idx", qkv_input.GetByOffset("input_offset_idx"))
-                              << ";\n";
+                              << "\n";
   }
 
   return Status::OK();
@@ -216,7 +216,7 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
       shader.MainFunctionBody() << "    if (n + local_id.y < uniforms.kv_sequence_length + past_sequence_length) {\n";
     }
     shader.MainFunctionBody() << "      "
-                              << present_key->SetByOffset("presentKeyOffset + (n + local_id.y) * uniforms.K + w + local_id.x", "tileK[idx]") << ";\n"
+                              << present_key->SetByOffset("presentKeyOffset + (n + local_id.y) * uniforms.K + w + local_id.x", "tileK[idx]") << "\n"
                               << "    }\n";
   }
 
@@ -248,7 +248,7 @@ Status AttentionProbsProgram::GenerateShaderCode(ShaderHelper& shader) const {
                               << "    score = -3.4028234663852886e+38f;\n"
                               << "  }\n";
   }
-  shader.MainFunctionBody() << "  " << output.SetByOffset("outputIdx", "output_value_t(score)") << ";\n"
+  shader.MainFunctionBody() << "  " << output.SetByOffset("outputIdx", "output_value_t(score)") << "\n"
                             << "}\n";
 
   return Status::OK();
@@ -414,7 +414,7 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "  for (var i: u32 = 0; i < uniforms.elements_per_thread && i + local_offset < effective_seq_length; i++) {\n"
                             << "  let actual_pos = local_offset + i + start_offset;\n"
                             << "    if (actual_pos < seq_causal_length) {\n"
-                            << "      " << x.SetByOffset("offset + i + start_offset", "x_value_t(x_element_t(1.0)/x_element_t(effective_seq_length))") << ";\n"
+                            << "      " << x.SetByOffset("offset + i + start_offset", "x_value_t(x_element_t(1.0)/x_element_t(effective_seq_length))") << "\n"
                             << "    }\n"
                             << "  }\n"
                             << "} else {\n"
@@ -423,7 +423,7 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "    let pos = offset + i + start_offset;\n"
                             << "    if (!should_apply_local_window || actual_pos < seq_causal_length) {\n"
                             << "       var f32input = f32_val_t(" << x.GetByOffset("pos") << ");\n"
-                            << "       " << x.SetByOffset("pos", "x_value_t(exp(f32input - f32_val_t(max_value)) / f32_val_t(sum))") << ";\n"
+                            << "       " << x.SetByOffset("pos", "x_value_t(exp(f32input - f32_val_t(max_value)) / f32_val_t(sum))") << "\n"
                             << "    }\n"
                             << "  }\n"
                             << "}\n";
@@ -433,14 +433,14 @@ Status InPlaceSoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "  for (var i: u32 = 0; i < uniforms.elements_per_thread && i + local_offset < seq_causal_length; i++) {\n"
                             << "    let global_pos = i + local_offset;\n"
                             << "    if (global_pos < start_offset) {\n"
-                            << "      " << x.SetByOffset("offset + i", "x_value_t(x_element_t(0))") << ";\n"
+                            << "      " << x.SetByOffset("offset + i", "x_value_t(x_element_t(0))") << "\n"
                             << "    }\n"
                             << "  }\n"
                             << "}\n";
 
   if (has_seqlen_k_) {
     shader.MainFunctionBody() << "for (var total_seq_id: u32 = seq_causal_length; total_seq_id + local_offset < uniforms.total_sequence_length_comp; total_seq_id++) {\n"
-                              << "   " << x.SetByOffset("offset + total_seq_id", "x_value_t(x_element_t(0))") << ";\n"
+                              << "   " << x.SetByOffset("offset + total_seq_id", "x_value_t(x_element_t(0))") << "\n"
                               << "}\n";
   }
 
@@ -554,7 +554,7 @@ Status VxAttentionScoreProgram::GenerateShaderCode(ShaderHelper& shader) const {
       shader.MainFunctionBody() << "    if (w + local_id.y < uniforms.kv_sequence_length + past_sequence_length) {\n";
     }
     shader.MainFunctionBody() << "      "
-                              << present_value->SetByOffset("presentValueOffset + (w + local_id.y) * uniforms.N", "tileK[idx]") << ";\n"
+                              << present_value->SetByOffset("presentValueOffset + (w + local_id.y) * uniforms.N", "tileK[idx]") << "\n"
                               << "    }\n";
   }
 
@@ -570,7 +570,7 @@ Status VxAttentionScoreProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "if (m < uniforms.M && n < uniforms.N) {\n"
                             << "  let outputIdx = batch_idx * uniforms.M * uniforms.v_hidden_size + "
                             << "  m * uniforms.v_hidden_size + head_idx * uniforms.N + n;\n"
-                            << "  " << output.SetByOffset("outputIdx", "output_value_t(value)") << ";\n"
+                            << "  " << output.SetByOffset("outputIdx", "output_value_t(value)") << "\n"
                             << "}\n";
 
   return Status::OK();
@@ -643,12 +643,7 @@ Status ApplyAttention(const Tensor* Q, const Tensor* K, const Tensor* V, const T
   const TensorShapeVector probs_dims({parameters.batch_size_, parameters.num_heads_,
                                       parameters.sequence_length_, total_sequence_length});
   const TensorShape probs_shape(probs_dims);
-  const auto probs_data_type =
-      (output_qk == nullptr && parameters.is_gqa_ &&
-       Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16)
-          ? DataTypeImpl::GetType<float>()
-          : Q->DataType();
-  Tensor probs = context.CreateGPUTensor(probs_data_type, probs_shape);
+  Tensor probs = context.CreateGPUTensor(Q->DataType(), probs_shape);
   ORT_RETURN_IF_ERROR(ComputeAttentionProbs(context, output_count, Q, K, past_key, attention_bias, &probs, present_key,
                                             parameters, past_sequence_length, total_sequence_length, seqlen_k));
 

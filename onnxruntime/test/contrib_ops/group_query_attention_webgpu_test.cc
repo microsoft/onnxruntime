@@ -132,18 +132,19 @@ TEST(GroupQueryAttentionTest, WebGPU_FP16_HighMagnitude_Scale2_Prefill) {
   std::vector<float> q(seq * heads * dim), k(seq * dim), v(seq * dim), expected(q.size());
   const float odds = std::exp(80000.0f * k_step);
   for (int s = 0; s < seq; ++s) {
-    // The odd keys have logit 80000 * k_step. The two large products must cancel
-    // in FP32, not overflow to opposite infinities in FP16.
+    // The odd keys have logit 80000 * k_step (Q=40000, scale=2 must not overflow FP16 Q loads).
+    // Each 4-element dot stays within FP16 (+/-40000), while the sum across vec4s (+80000/-80000)
+    // cancels in the FP32 score accumulator.
     k[s * dim] = s % 2 ? k_step : 0.0f;
-    k[s * dim + 1] = k[s * dim + 2] = 300.0f;
+    k[s * dim + 4] = k[s * dim + 8] = k[s * dim + 12] = k[s * dim + 16] = 200.0f;
     std::fill_n(v.begin() + s * dim, dim, static_cast<float>(s % 2));
     const int ones = (s + 1) / 2;
     const float mean = (ones * odds) / (s + 1 - ones + ones * odds);
     for (int h = 0; h < heads; ++h) {
       const auto offset = (s * heads + h) * dim;
       q[offset] = 40000.0f;
-      q[offset + 1] = 300.0f;
-      q[offset + 2] = -300.0f;
+      q[offset + 4] = q[offset + 8] = 200.0f;
+      q[offset + 12] = q[offset + 16] = -200.0f;
       std::fill_n(expected.begin() + offset, dim, mean);
     }
   }
@@ -236,8 +237,9 @@ TEST(GroupQueryAttentionTest, WebGPU_NonFlash_SegmentedProbsAndBias) {
                            .DeviceHasFeature(wgpu::FeatureName::ShaderF16);
   check_ep.reset();
 
-  // probs and attention_bias have shape [1, 2, 48, 48]: 18432 B in FP32 (> 16 KiB -> 2 segments).
-  constexpr int seq = 48, heads = 2, kv_heads = 2, dim = 16;
+  // probs and attention_bias have shape [1, 2, 68, 68]: 18496 B in FP16 (> 16 KiB -> 2 segments),
+  // 36992 B in FP32 (3 segments).
+  constexpr int seq = 68, heads = 2, kv_heads = 2, dim = 16;
   constexpr float scale = 0.25f, softcap = 2.0f;
 
   auto run_case = [&](bool use_fp16) {
@@ -343,6 +345,10 @@ TEST(GroupQueryAttentionTest, WebGPU_SubgroupsWithoutSubgroupUniformity_PrefillA
   auto owned_ep = WebGpuProviderFactoryCreator::Create(default_options)->CreateProvider();
   ASSERT_NE(owned_ep, nullptr);
 
+  // Declare before Dawn instances so uncaptured error callbacks during teardown never see a dangling pointer.
+  std::atomic<size_t> blocked_uncaptured_errors{0};
+  std::atomic<size_t> unblocked_uncaptured_errors{0};
+
   const auto instance_feature = wgpu::InstanceFeatureName::TimedWaitAny;
   wgpu::InstanceDescriptor unblocked_instance_desc{};
   unblocked_instance_desc.requiredFeatureCount = 1;
@@ -404,10 +410,10 @@ TEST(GroupQueryAttentionTest, WebGPU_SubgroupsWithoutSubgroupUniformity_PrefillA
     ASSERT_STATUS_OK(program.GenerateShaderCode(sh));
     const std::string wgsl_body =
         std::move(sh.AdditionalImplementation()).str() + std::move(sh.MainFunctionBody()).str();
+    EXPECT_EQ(wgsl_body.find("subgroupBallot"), std::string::npos);
     if (expect_shuffle_ops) {
       EXPECT_NE(wgsl_body.find("subgroupShuffle"), std::string::npos);
     } else {
-      EXPECT_EQ(wgsl_body.find("subgroupBallot"), std::string::npos);
       EXPECT_EQ(wgsl_body.find("subgroupShuffle"), std::string::npos);
     }
 
@@ -476,31 +482,31 @@ TEST(GroupQueryAttentionTest, WebGPU_SubgroupsWithoutSubgroupUniformity_PrefillA
   configure_program(intel_shuffle);
 
   {
-    std::atomic<size_t> uncaptured_errors{0};
     wgpu::Device blocked_device;
-    auto blocked_ep = make_external_ep(blocked_instance, blocked_adapters.front(), uncaptured_errors, blocked_device);
+    auto blocked_ep =
+        make_external_ep(blocked_instance, blocked_adapters.front(), blocked_uncaptured_errors, blocked_device);
     ASSERT_NE(blocked_ep, nullptr);
     auto& blocked_ctx = webgpu::WebGpuContextFactory::GetContext(1);
     ASSERT_TRUE(blocked_ctx.DeviceHasFeature(wgpu::FeatureName::Subgroups));
     ASSERT_FALSE(blocked_ctx.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupUniformity));
 
+    // Direct subgroupShuffle under uniform control flow compiles without subgroup_uniformity.
     check_program_compile(generic_fallback, "generic_fallback_blocked", blocked_ctx, false, true);
-    check_program_compile(generic_shuffle, "generic_shuffle_blocked", blocked_ctx, true, false);
+    check_program_compile(generic_shuffle, "generic_shuffle_blocked", blocked_ctx, true, true);
     check_program_compile(intel_fallback, "intel_fallback_blocked", blocked_ctx, false, true);
-    check_program_compile(intel_shuffle, "intel_shuffle_blocked", blocked_ctx, true, false);
+    check_program_compile(intel_shuffle, "intel_shuffle_blocked", blocked_ctx, true, true);
 
-    // End-to-end prefill through CanUseGuardedShuffle on the blocklisted context.
+    // End-to-end prefill on a Subgroups-only context without subgroup_uniformity.
     CheckSharedKvMean<float>(std::move(blocked_ep), 60, 32);
-    EXPECT_EQ(uncaptured_errors.load(std::memory_order_relaxed), 0u);
+    EXPECT_EQ(blocked_uncaptured_errors.load(std::memory_order_relaxed), 0u);
   }
 
-  // Positive control: when subgroup_uniformity is enabled, both guarded-shuffle templates compile cleanly.
+  // Positive control: when subgroup_uniformity is enabled, both shuffle templates also compile cleanly.
   if (wgpu::Instance(unblocked_instance.Get())
           .HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupUniformity)) {
-    std::atomic<size_t> uncaptured_errors{0};
     wgpu::Device unblocked_device;
     auto unblocked_ep =
-        make_external_ep(unblocked_instance, unblocked_adapters.front(), uncaptured_errors, unblocked_device);
+        make_external_ep(unblocked_instance, unblocked_adapters.front(), unblocked_uncaptured_errors, unblocked_device);
     ASSERT_NE(unblocked_ep, nullptr);
     auto& unblocked_ctx = webgpu::WebGpuContextFactory::GetContext(1);
     ASSERT_TRUE(unblocked_ctx.DeviceHasFeature(wgpu::FeatureName::Subgroups));
@@ -508,7 +514,7 @@ TEST(GroupQueryAttentionTest, WebGPU_SubgroupsWithoutSubgroupUniformity_PrefillA
 
     check_program_compile(generic_shuffle, "generic_shuffle_unblocked", unblocked_ctx, true, true);
     check_program_compile(intel_shuffle, "intel_shuffle_unblocked", unblocked_ctx, true, true);
-    EXPECT_EQ(uncaptured_errors.load(std::memory_order_relaxed), 0u);
+    EXPECT_EQ(unblocked_uncaptured_errors.load(std::memory_order_relaxed), 0u);
   }
 }
 

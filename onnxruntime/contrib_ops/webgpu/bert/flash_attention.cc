@@ -931,7 +931,7 @@ Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
                                   bool has_local_window,
                                   int local_window_size,
                                   uint32_t present_sequence_length,
-                                  bool can_shuffle,
+                                  uint32_t subgroup_min_size,
                                   float alpha,
                                   uint32_t attn_bias_dim0,
                                   uint32_t attn_bias_dim1,
@@ -977,7 +977,7 @@ Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
                   context.DeviceLimits().maxComputeWorkgroupStorageSize,
               "FlashAttentionPrefill requires more workgroup storage than the device supports.");
   // Values below 8 select direct shared-memory reads, including without subgroups.
-  const uint32_t shuffle_chunk = can_shuffle ? std::min(kv_step, adapter_info.subgroupMinSize) : 0u;
+  const uint32_t shuffle_chunk = std::min(kv_step, subgroup_min_size);
   const bool has_softcap = parameters.is_gqa_ && parameters.softcap_ > 0.0f;
   const uint32_t num_seq_tile = CeilDiv(static_cast<uint32_t>(parameters.sequence_length_), workgroup_size);
   const uint32_t dispatch_size =
@@ -1579,10 +1579,9 @@ bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context
 
 namespace {
 
-bool CanUseGuardedShuffle(const onnxruntime::webgpu::ComputeContext& context) {
-  // Without subgroup_uniformity, Tint cannot prove the ballot-derived shuffle guard is uniform.
+bool CanUseSubgroupShuffle(const onnxruntime::webgpu::ComputeContext& context) {
   return context.HasFeature(wgpu::FeatureName::Subgroups) &&
-         context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupUniformity);
+         context.AdapterInfo().subgroupMinSize >= 8u;
 }
 
 bool CanApplyDensePrefill(const Tensor* Q, const WebgpuAttentionParameters& parameters,
@@ -1598,7 +1597,7 @@ bool CanApplyDensePrefill(const Tensor* Q, const WebgpuAttentionParameters& para
   const uint32_t workgroup_size =
       SelectDensePrefillWorkgroupSize(is_apple, is_nvidia, is_fp16, parameters.head_size_, parameters.sequence_length_);
   return DensePrefillFitsWorkgroupStorage(
-      is_apple || is_nvidia || !CanUseGuardedShuffle(context),
+      is_apple || is_nvidia || !CanUseSubgroupShuffle(context),
       is_fp16,
       parameters.head_size_, kv_cache_quantization_bits, vendor == std::string_view{"qualcomm"},
       workgroup_size, context.DeviceLimits().maxComputeWorkgroupStorageSize,
@@ -1731,7 +1730,8 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   const bool is_nvidia = context.AdapterInfo().vendor == std::string_view{"nvidia"};
   const bool is_apple = context.AdapterInfo().vendor == std::string_view{"apple"};
   const bool is_qualcomm = context.AdapterInfo().vendor == std::string_view{"qualcomm"};
-  const bool can_shuffle = CanUseGuardedShuffle(context);
+  const bool has_subgroups = context.HasFeature(wgpu::FeatureName::Subgroups);
+  const bool can_shuffle = CanUseSubgroupShuffle(context);
   // Prefill path: FlashAttentionProgram (single kernel with subgroup shuffles)
   bool has_attention_bias = attention_bias != nullptr;
   bool is_fp16 = Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
@@ -1793,12 +1793,13 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   }
 
   const bool is_intel = context.AdapterInfo().vendor == std::string_view{"intel"};
+  const uint32_t subgroup_min_size = has_subgroups ? context.AdapterInfo().subgroupMinSize : 0u;
   // TODO(daijh): Merge back into `FlashAttentionProgram`.
   if (CanApplyFlashAttentionPrefill(is_intel, kv_cache_quantization_enabled)) {
     return ApplyFlashAttentionPrefill(
         context, Q, present_key, present_value, attention_bias, seqlen_k, attn_output,
         parameters, has_attention_bias, use_seqlen_k, has_local_window, local_window_size,
-        present_sequence_length, can_shuffle, alpha, attn_bias_dim0, attn_bias_dim1, attn_bias_dim3,
+        present_sequence_length, subgroup_min_size, alpha, attn_bias_dim0, attn_bias_dim1, attn_bias_dim3,
         use_seqlens_q, seqlens_q, q_BNSH, has_head_sink, head_sink);
   }
 

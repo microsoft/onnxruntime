@@ -90,7 +90,7 @@ var<workgroup> v_tile : array<array<q_value_t, head_size_vec>, max_k_step>;
 var<workgroup> tq_lut : array<f32, 16>;
 #endif
 
-var<private> q_tile : array<vec4<f32>, head_size_vec>;
+var<private> q_tile : array<q_value_t, head_size_vec>;
 
 fn loadq(batch_idx : u32, q_idx_global : u32, head_idx : u32) {
 #if q_BNSH
@@ -106,11 +106,11 @@ fn loadq(batch_idx : u32, q_idx_global : u32, head_idx : u32) {
 #endif
 #if unroll_shm_inner
   loop(head_vec_idx, 0, head_size_vec_param) {
-    q_tile[head_vec_idx] = vec4<f32>(q.getByOffset(offset + u32(head_vec_idx))) * uniforms.alpha;
+    q_tile[head_vec_idx] = q.getByOffset(offset + u32(head_vec_idx));
   }
 #else
   for (var idx : u32 = 0; idx < head_size_vec; idx++) {
-    q_tile[idx] = vec4<f32>(q.getByOffset(idx + offset)) * uniforms.alpha;
+    q_tile[idx] = q.getByOffset(idx + offset);
   }
 #endif
 }
@@ -331,22 +331,20 @@ fn loadAttentionBias(batch_idx : u32, q_idx_global : u32, k_idx_global : u32, he
 }
  #endif
 
-fn fetchKTile(k_idx: u32, vec_idx: u32, k_val: q_value_t, can_shuffle: bool) -> vec4<qk_precision> {
+fn fetchKTile(k_idx: u32, vec_idx: u32, k_val: q_value_t) -> vec4<qk_precision> {
  #if prefer_subgroupshuffle
-    if (can_shuffle) {
-      return vec4<qk_precision>(subgroupShuffle(k_val, k_idx));
-    }
- #endif
+    return vec4<qk_precision>(subgroupShuffle(k_val, k_idx));
+ #else
     return vec4<qk_precision>(k_tile[k_idx][vec_idx]);
+ #endif
 }
 
-fn fetchVTile(k_idx: u32, vec_idx: u32, v_val: q_value_t, can_shuffle: bool) -> q_value_t {
+fn fetchVTile(k_idx: u32, vec_idx: u32, v_val: q_value_t) -> q_value_t {
  #if prefer_subgroupshuffle
-    if (can_shuffle) {
-      return subgroupShuffle(v_val, k_idx);
-    }
- #endif
+    return subgroupShuffle(v_val, k_idx);
+ #else
     return v_tile[k_idx][vec_idx];
+ #endif
 }
 
 #endif
@@ -443,7 +441,7 @@ $MAIN {
     var local_max = qk_min_value;
     loop(key_tile_idx, 0, max_k_step_param) {
       {
-        var s = qk_scores[key_tile_idx];
+        var s = qk_scores[key_tile_idx] * uniforms.alpha;
  #if has_softcap
         s = apply_softcap(s);
  #endif
@@ -508,6 +506,7 @@ $MAIN {
       for (var i = 0u; i < head_size_vec; i++) {
         score += dot(vec4<qk_precision>(q_tile[i]), vec4<qk_precision>(k_tile[k][i]));
       }
+      score *= uniforms.alpha;
 #if has_softcap
       score = apply_softcap(score);
 #endif
@@ -569,14 +568,9 @@ $MAIN {
   let use_16 = sg_size >= 16u;
   let capped_sg_size = select(8u, 16u, use_16);
   let capped_sg_id = min(sg_id, capped_sg_size - 1u);
-  // WGSL permits unpopulated lanes even at a nominally compatible subgroup size.
-  let active_mask = subgroupBallot(true);
-  let required_mask = select(0x000000FFu, 0x0000FFFFu, use_16);
-  let can_shuffle = (active_mask.x & required_mask) == required_mask;
 #else
   const use_16 = true;
   const capped_sg_size = max_k_step;
-  const can_shuffle = false;
 #endif
 
  #if is_qualcomm
@@ -611,22 +605,22 @@ $MAIN {
         var k_local = q_value_t(0);
  #endif
         let q_own = vec4<qk_precision>(q_tile[i]);
-        qk_1[0] += dot(q_own, fetchKTile(0, i, k_local, can_shuffle));
-        qk_1[1] += dot(q_own, fetchKTile(1, i, k_local, can_shuffle));
-        qk_1[2] += dot(q_own, fetchKTile(2, i, k_local, can_shuffle));
-        qk_1[3] += dot(q_own, fetchKTile(3, i, k_local, can_shuffle));
-        qk_2[0] += dot(q_own, fetchKTile(4, i, k_local, can_shuffle));
-        qk_2[1] += dot(q_own, fetchKTile(5, i, k_local, can_shuffle));
-        qk_2[2] += dot(q_own, fetchKTile(6, i, k_local, can_shuffle));
-        qk_2[3] += dot(q_own, fetchKTile(7, i, k_local, can_shuffle));
-        qk_3[0] += dot(q_own, fetchKTile(8, i, k_local, can_shuffle));
-        qk_3[1] += dot(q_own, fetchKTile(9, i, k_local, can_shuffle));
-        qk_3[2] += dot(q_own, fetchKTile(10, i, k_local, can_shuffle));
-        qk_3[3] += dot(q_own, fetchKTile(11, i, k_local, can_shuffle));
-        qk_4[0] += dot(q_own, fetchKTile(12, i, k_local, can_shuffle));
-        qk_4[1] += dot(q_own, fetchKTile(13, i, k_local, can_shuffle));
-        qk_4[2] += dot(q_own, fetchKTile(14, i, k_local, can_shuffle));
-        qk_4[3] += dot(q_own, fetchKTile(15, i, k_local, can_shuffle));
+        qk_1[0] += dot(q_own, fetchKTile(0, i, k_local));
+        qk_1[1] += dot(q_own, fetchKTile(1, i, k_local));
+        qk_1[2] += dot(q_own, fetchKTile(2, i, k_local));
+        qk_1[3] += dot(q_own, fetchKTile(3, i, k_local));
+        qk_2[0] += dot(q_own, fetchKTile(4, i, k_local));
+        qk_2[1] += dot(q_own, fetchKTile(5, i, k_local));
+        qk_2[2] += dot(q_own, fetchKTile(6, i, k_local));
+        qk_2[3] += dot(q_own, fetchKTile(7, i, k_local));
+        qk_3[0] += dot(q_own, fetchKTile(8, i, k_local));
+        qk_3[1] += dot(q_own, fetchKTile(9, i, k_local));
+        qk_3[2] += dot(q_own, fetchKTile(10, i, k_local));
+        qk_3[3] += dot(q_own, fetchKTile(11, i, k_local));
+        qk_4[0] += dot(q_own, fetchKTile(12, i, k_local));
+        qk_4[1] += dot(q_own, fetchKTile(13, i, k_local));
+        qk_4[2] += dot(q_own, fetchKTile(14, i, k_local));
+        qk_4[3] += dot(q_own, fetchKTile(15, i, k_local));
       }
     } else {
       for (var i : u32 = 0u; i < head_size_vec; i++) {
@@ -636,15 +630,21 @@ $MAIN {
         var k_local = q_value_t(0);
  #endif
         let q_own = vec4<qk_precision>(q_tile[i]);
-        qk_1[0] += dot(q_own, fetchKTile(0, i, k_local, can_shuffle));
-        qk_1[1] += dot(q_own, fetchKTile(1, i, k_local, can_shuffle));
-        qk_1[2] += dot(q_own, fetchKTile(2, i, k_local, can_shuffle));
-        qk_1[3] += dot(q_own, fetchKTile(3, i, k_local, can_shuffle));
-        qk_2[0] += dot(q_own, fetchKTile(4, i, k_local, can_shuffle));
-        qk_2[1] += dot(q_own, fetchKTile(5, i, k_local, can_shuffle));
-        qk_2[2] += dot(q_own, fetchKTile(6, i, k_local, can_shuffle));
-        qk_2[3] += dot(q_own, fetchKTile(7, i, k_local, can_shuffle));
+        qk_1[0] += dot(q_own, fetchKTile(0, i, k_local));
+        qk_1[1] += dot(q_own, fetchKTile(1, i, k_local));
+        qk_1[2] += dot(q_own, fetchKTile(2, i, k_local));
+        qk_1[3] += dot(q_own, fetchKTile(3, i, k_local));
+        qk_2[0] += dot(q_own, fetchKTile(4, i, k_local));
+        qk_2[1] += dot(q_own, fetchKTile(5, i, k_local));
+        qk_2[2] += dot(q_own, fetchKTile(6, i, k_local));
+        qk_2[3] += dot(q_own, fetchKTile(7, i, k_local));
       }
+    }
+    qk_1 *= uniforms.alpha;
+    qk_2 *= uniforms.alpha;
+    if (use_16) {
+      qk_3 *= uniforms.alpha;
+      qk_4 *= uniforms.alpha;
     }
 #if has_softcap
     qk_1 = apply_softcap_vec4(qk_1);
@@ -739,22 +739,22 @@ $MAIN {
           val = v_tile[sg_id][i];
         }
   #endif
-        var sum = fetchVTile(0, i, val, can_shuffle) * qk_1_value[0];
-        sum += fetchVTile(1, i, val, can_shuffle) * qk_1_value[1];
-        sum += fetchVTile(2, i, val, can_shuffle) * qk_1_value[2];
-        sum += fetchVTile(3, i, val, can_shuffle) * qk_1_value[3];
-        sum += fetchVTile(4, i, val, can_shuffle) * qk_2_value[0];
-        sum += fetchVTile(5, i, val, can_shuffle) * qk_2_value[1];
-        sum += fetchVTile(6, i, val, can_shuffle) * qk_2_value[2];
-        sum += fetchVTile(7, i, val, can_shuffle) * qk_2_value[3];
-        sum += fetchVTile(8, i, val, can_shuffle) * qk_3_value[0];
-        sum += fetchVTile(9, i, val, can_shuffle) * qk_3_value[1];
-        sum += fetchVTile(10, i, val, can_shuffle) * qk_3_value[2];
-        sum += fetchVTile(11, i, val, can_shuffle) * qk_3_value[3];
-        sum += fetchVTile(12, i, val, can_shuffle) * qk_4_value[0];
-        sum += fetchVTile(13, i, val, can_shuffle) * qk_4_value[1];
-        sum += fetchVTile(14, i, val, can_shuffle) * qk_4_value[2];
-        sum += fetchVTile(15, i, val, can_shuffle) * qk_4_value[3];
+        var sum = fetchVTile(0, i, val) * qk_1_value[0];
+        sum += fetchVTile(1, i, val) * qk_1_value[1];
+        sum += fetchVTile(2, i, val) * qk_1_value[2];
+        sum += fetchVTile(3, i, val) * qk_1_value[3];
+        sum += fetchVTile(4, i, val) * qk_2_value[0];
+        sum += fetchVTile(5, i, val) * qk_2_value[1];
+        sum += fetchVTile(6, i, val) * qk_2_value[2];
+        sum += fetchVTile(7, i, val) * qk_2_value[3];
+        sum += fetchVTile(8, i, val) * qk_3_value[0];
+        sum += fetchVTile(9, i, val) * qk_3_value[1];
+        sum += fetchVTile(10, i, val) * qk_3_value[2];
+        sum += fetchVTile(11, i, val) * qk_3_value[3];
+        sum += fetchVTile(12, i, val) * qk_4_value[0];
+        sum += fetchVTile(13, i, val) * qk_4_value[1];
+        sum += fetchVTile(14, i, val) * qk_4_value[2];
+        sum += fetchVTile(15, i, val) * qk_4_value[3];
         o_tile[i] = q_value_t(fma(vec4<qk_precision>(o_tile[i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
 
         let hi = half_head_size_vec + i;
@@ -763,22 +763,22 @@ $MAIN {
           val = v_tile[sg_id][hi];
         }
   #endif
-        sum = fetchVTile(0, hi, val, can_shuffle) * qk_1_value[0];
-        sum += fetchVTile(1, hi, val, can_shuffle) * qk_1_value[1];
-        sum += fetchVTile(2, hi, val, can_shuffle) * qk_1_value[2];
-        sum += fetchVTile(3, hi, val, can_shuffle) * qk_1_value[3];
-        sum += fetchVTile(4, hi, val, can_shuffle) * qk_2_value[0];
-        sum += fetchVTile(5, hi, val, can_shuffle) * qk_2_value[1];
-        sum += fetchVTile(6, hi, val, can_shuffle) * qk_2_value[2];
-        sum += fetchVTile(7, hi, val, can_shuffle) * qk_2_value[3];
-        sum += fetchVTile(8, hi, val, can_shuffle) * qk_3_value[0];
-        sum += fetchVTile(9, hi, val, can_shuffle) * qk_3_value[1];
-        sum += fetchVTile(10, hi, val, can_shuffle) * qk_3_value[2];
-        sum += fetchVTile(11, hi, val, can_shuffle) * qk_3_value[3];
-        sum += fetchVTile(12, hi, val, can_shuffle) * qk_4_value[0];
-        sum += fetchVTile(13, hi, val, can_shuffle) * qk_4_value[1];
-        sum += fetchVTile(14, hi, val, can_shuffle) * qk_4_value[2];
-        sum += fetchVTile(15, hi, val, can_shuffle) * qk_4_value[3];
+        sum = fetchVTile(0, hi, val) * qk_1_value[0];
+        sum += fetchVTile(1, hi, val) * qk_1_value[1];
+        sum += fetchVTile(2, hi, val) * qk_1_value[2];
+        sum += fetchVTile(3, hi, val) * qk_1_value[3];
+        sum += fetchVTile(4, hi, val) * qk_2_value[0];
+        sum += fetchVTile(5, hi, val) * qk_2_value[1];
+        sum += fetchVTile(6, hi, val) * qk_2_value[2];
+        sum += fetchVTile(7, hi, val) * qk_2_value[3];
+        sum += fetchVTile(8, hi, val) * qk_3_value[0];
+        sum += fetchVTile(9, hi, val) * qk_3_value[1];
+        sum += fetchVTile(10, hi, val) * qk_3_value[2];
+        sum += fetchVTile(11, hi, val) * qk_3_value[3];
+        sum += fetchVTile(12, hi, val) * qk_4_value[0];
+        sum += fetchVTile(13, hi, val) * qk_4_value[1];
+        sum += fetchVTile(14, hi, val) * qk_4_value[2];
+        sum += fetchVTile(15, hi, val) * qk_4_value[3];
         o_tile_r[local_idx][i] = q_value_t(fma(vec4<qk_precision>(o_tile_r[local_idx][i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
       }
     } else {
@@ -788,28 +788,28 @@ $MAIN {
   #else
         var val = q_value_t(0);
   #endif
-        var sum = fetchVTile(0, i, val, can_shuffle) * qk_1_value[0];
-        sum += fetchVTile(1, i, val, can_shuffle) * qk_1_value[1];
-        sum += fetchVTile(2, i, val, can_shuffle) * qk_1_value[2];
-        sum += fetchVTile(3, i, val, can_shuffle) * qk_1_value[3];
-        sum += fetchVTile(4, i, val, can_shuffle) * qk_2_value[0];
-        sum += fetchVTile(5, i, val, can_shuffle) * qk_2_value[1];
-        sum += fetchVTile(6, i, val, can_shuffle) * qk_2_value[2];
-        sum += fetchVTile(7, i, val, can_shuffle) * qk_2_value[3];
+        var sum = fetchVTile(0, i, val) * qk_1_value[0];
+        sum += fetchVTile(1, i, val) * qk_1_value[1];
+        sum += fetchVTile(2, i, val) * qk_1_value[2];
+        sum += fetchVTile(3, i, val) * qk_1_value[3];
+        sum += fetchVTile(4, i, val) * qk_2_value[0];
+        sum += fetchVTile(5, i, val) * qk_2_value[1];
+        sum += fetchVTile(6, i, val) * qk_2_value[2];
+        sum += fetchVTile(7, i, val) * qk_2_value[3];
         o_tile[i] = q_value_t(fma(vec4<qk_precision>(o_tile[i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
 
         let hi = half_head_size_vec + i;
   #if prefer_subgroupshuffle
         val = v_tile[capped_sg_id][hi];
   #endif
-        sum = fetchVTile(0, hi, val, can_shuffle) * qk_1_value[0];
-        sum += fetchVTile(1, hi, val, can_shuffle) * qk_1_value[1];
-        sum += fetchVTile(2, hi, val, can_shuffle) * qk_1_value[2];
-        sum += fetchVTile(3, hi, val, can_shuffle) * qk_1_value[3];
-        sum += fetchVTile(4, hi, val, can_shuffle) * qk_2_value[0];
-        sum += fetchVTile(5, hi, val, can_shuffle) * qk_2_value[1];
-        sum += fetchVTile(6, hi, val, can_shuffle) * qk_2_value[2];
-        sum += fetchVTile(7, hi, val, can_shuffle) * qk_2_value[3];
+        sum = fetchVTile(0, hi, val) * qk_1_value[0];
+        sum += fetchVTile(1, hi, val) * qk_1_value[1];
+        sum += fetchVTile(2, hi, val) * qk_1_value[2];
+        sum += fetchVTile(3, hi, val) * qk_1_value[3];
+        sum += fetchVTile(4, hi, val) * qk_2_value[0];
+        sum += fetchVTile(5, hi, val) * qk_2_value[1];
+        sum += fetchVTile(6, hi, val) * qk_2_value[2];
+        sum += fetchVTile(7, hi, val) * qk_2_value[3];
         o_tile_r[local_idx][i] = q_value_t(fma(vec4<qk_precision>(o_tile_r[local_idx][i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
       }
     }
@@ -826,22 +826,22 @@ $MAIN {
   #else
         var val = q_value_t(0);
   #endif
-        var sum = fetchVTile(0, i, val, can_shuffle) * qk_1_value[0];
-        sum += fetchVTile(1, i, val, can_shuffle) * qk_1_value[1];
-        sum += fetchVTile(2, i, val, can_shuffle) * qk_1_value[2];
-        sum += fetchVTile(3, i, val, can_shuffle) * qk_1_value[3];
-        sum += fetchVTile(4, i, val, can_shuffle) * qk_2_value[0];
-        sum += fetchVTile(5, i, val, can_shuffle) * qk_2_value[1];
-        sum += fetchVTile(6, i, val, can_shuffle) * qk_2_value[2];
-        sum += fetchVTile(7, i, val, can_shuffle) * qk_2_value[3];
-        sum += fetchVTile(8, i, val, can_shuffle) * qk_3_value[0];
-        sum += fetchVTile(9, i, val, can_shuffle) * qk_3_value[1];
-        sum += fetchVTile(10, i, val, can_shuffle) * qk_3_value[2];
-        sum += fetchVTile(11, i, val, can_shuffle) * qk_3_value[3];
-        sum += fetchVTile(12, i, val, can_shuffle) * qk_4_value[0];
-        sum += fetchVTile(13, i, val, can_shuffle) * qk_4_value[1];
-        sum += fetchVTile(14, i, val, can_shuffle) * qk_4_value[2];
-        sum += fetchVTile(15, i, val, can_shuffle) * qk_4_value[3];
+        var sum = fetchVTile(0, i, val) * qk_1_value[0];
+        sum += fetchVTile(1, i, val) * qk_1_value[1];
+        sum += fetchVTile(2, i, val) * qk_1_value[2];
+        sum += fetchVTile(3, i, val) * qk_1_value[3];
+        sum += fetchVTile(4, i, val) * qk_2_value[0];
+        sum += fetchVTile(5, i, val) * qk_2_value[1];
+        sum += fetchVTile(6, i, val) * qk_2_value[2];
+        sum += fetchVTile(7, i, val) * qk_2_value[3];
+        sum += fetchVTile(8, i, val) * qk_3_value[0];
+        sum += fetchVTile(9, i, val) * qk_3_value[1];
+        sum += fetchVTile(10, i, val) * qk_3_value[2];
+        sum += fetchVTile(11, i, val) * qk_3_value[3];
+        sum += fetchVTile(12, i, val) * qk_4_value[0];
+        sum += fetchVTile(13, i, val) * qk_4_value[1];
+        sum += fetchVTile(14, i, val) * qk_4_value[2];
+        sum += fetchVTile(15, i, val) * qk_4_value[3];
         o_tile[i] = q_value_t(fma(vec4<qk_precision>(o_tile[i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
       }
     } else {
@@ -851,14 +851,14 @@ $MAIN {
   #else
         var val = q_value_t(0);
   #endif
-        var sum = fetchVTile(0, i, val, can_shuffle) * qk_1_value[0];
-        sum += fetchVTile(1, i, val, can_shuffle) * qk_1_value[1];
-        sum += fetchVTile(2, i, val, can_shuffle) * qk_1_value[2];
-        sum += fetchVTile(3, i, val, can_shuffle) * qk_1_value[3];
-        sum += fetchVTile(4, i, val, can_shuffle) * qk_2_value[0];
-        sum += fetchVTile(5, i, val, can_shuffle) * qk_2_value[1];
-        sum += fetchVTile(6, i, val, can_shuffle) * qk_2_value[2];
-        sum += fetchVTile(7, i, val, can_shuffle) * qk_2_value[3];
+        var sum = fetchVTile(0, i, val) * qk_1_value[0];
+        sum += fetchVTile(1, i, val) * qk_1_value[1];
+        sum += fetchVTile(2, i, val) * qk_1_value[2];
+        sum += fetchVTile(3, i, val) * qk_1_value[3];
+        sum += fetchVTile(4, i, val) * qk_2_value[0];
+        sum += fetchVTile(5, i, val) * qk_2_value[1];
+        sum += fetchVTile(6, i, val) * qk_2_value[2];
+        sum += fetchVTile(7, i, val) * qk_2_value[3];
         o_tile[i] = q_value_t(fma(vec4<qk_precision>(o_tile[i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
       }
     }

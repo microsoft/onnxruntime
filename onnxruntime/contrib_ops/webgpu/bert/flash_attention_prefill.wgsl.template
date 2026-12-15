@@ -50,10 +50,6 @@ fn apply_softcap_vec4(scores : vec4<qk_precision>) -> vec4<qk_precision> {
 }
 #endif
 
-fn qk_dot(q_val: vec4<f32>, k_val: q_value_t) -> qk_precision {
-  return qk_precision(dot(q_val, vec4<f32>(k_val)));
-}
-
 // Local (sliding) attention window: key k_idx is attended to only when
 // local_window_start <= k_idx < causal_end.
 fn is_key_visible(k_idx: u32, local_window_start: u32, causal_end: u32) -> bool {
@@ -74,22 +70,6 @@ const o_tile_vec : u32 = ((head_size_vec + v_head_vec_step - 1u) / v_head_vec_st
 
 var<workgroup> k_tile : array<array<q_value_t, kv_step>, k_head_vec_step>;
 var<workgroup> v_tile : array<array<q_value_t, kv_step>, v_head_vec_step>;
-
-#if shuffle_chunk_param >= 8
-fn fetch_k_band(head_idx: u32, col: u32, lane: u32, k_local: q_value_t, can_shuffle: bool) -> q_value_t {
-  if (can_shuffle) {
-    return subgroupShuffle(k_local, lane);
-  }
-  return k_tile[head_idx][col];
-}
-
-fn fetch_v_band(head_idx: u32, col: u32, lane: u32, v_local: q_value_t, can_shuffle: bool) -> q_value_t {
-  if (can_shuffle) {
-    return subgroupShuffle(v_local, lane);
-  }
-  return v_tile[head_idx][col];
-}
-#endif
 
 // Cooperatively load k_step key columns starting at k_start into shared memory.
 fn loadk(k_start : u32, batch_head_idx : u32, local_idx : u32, k_step : u32, total_seq : u32) {
@@ -149,21 +129,7 @@ $MAIN {
     return;
   }
 
-#if shuffle_chunk_param >= 8
-  // WGSL §15.5 permits initially inactive lanes even when workgroup_size divides
-  // subgroup_size. Gate shuffles on lanes 0..shuffle_chunk-1 all being active;
-  // active_mask is subgroup-uniform, keeping subgroupShuffle subgroup-uniform.
-  let active_mask = subgroupBallot(true);
-#if shuffle_chunk_param == 64
-  let can_shuffle = active_mask.x == 0xFFFFFFFFu && active_mask.y == 0xFFFFFFFFu;
-#elif shuffle_chunk_param == 32
-  let can_shuffle = active_mask.x == 0xFFFFFFFFu;
-#else
-  let can_shuffle = (active_mask.x & ((1u << shuffle_chunk) - 1u)) == ((1u << shuffle_chunk) - 1u);
-#endif
-#endif
-
-  var q_tile : array<vec4<f32>, head_size_vec>;
+  var q_tile : array<q_value_t, head_size_vec>;
   var o_tile : array<q_value_t, o_tile_vec>;
 
   // This thread's query row within the tile; may run past the sequence end.
@@ -171,7 +137,8 @@ $MAIN {
   let q_idx_global = seq_tile_idx * workgroup_size_x + local_idx;
   let valid_q = q_idx_global < uniforms.new_sequence_length;
   if (valid_q) {
-    // Load this thread's query row into q_tile, pre-scaled by alpha.
+    // Load this thread's query row unscaled into q_tile; apply alpha in qk_precision after QK^T
+    // so alpha > 1 cannot overflow fp16 Q loads.
 #if q_BNSH
     let q_offset = batch_idx * num_heads * uniforms.new_sequence_length * head_size_vec +
                    head_idx * uniforms.new_sequence_length * head_size_vec +
@@ -182,7 +149,7 @@ $MAIN {
                    head_idx * head_size_vec;
 #endif
     for (var idx = 0u; idx < head_size_vec; idx++) {
-      q_tile[idx] = vec4<f32>(q.getByOffset(idx + q_offset)) * uniforms.alpha;
+      q_tile[idx] = q.getByOffset(idx + q_offset);
     }
   }
 
@@ -243,20 +210,20 @@ $MAIN {
     // Explicit initialization keeps the reset inside the KV loop in SPIR-V.
     var qk : array<vec4<qk_precision>, num_qk_vec> = array<vec4<qk_precision>, num_qk_vec>();
 
-    // Keep both scaling and the dot product in f32; either can overflow before softmax.
+    // 1. QK^T. Each 4-element dot runs in the native element type (f16 for fp16) and is widened to f32 only
+    //    when accumulated into the score.
     for (var i = 0u; i < head_size_vec; i++) {
       let q_own = q_tile[i];
 #if shuffle_chunk_param >= 8
       for (var band = 0u; band < kv_step / shuffle_chunk; band++) {
-        let band_base = band * shuffle_chunk;
-        let k_local = k_tile[i][band_base + (sg_id % shuffle_chunk)];
+        let k_local = k_tile[i][band * shuffle_chunk + (sg_id % shuffle_chunk)];
         for (var m = 0u; m < shuffle_chunk / 4u; m++) {
           let j = m * 4u;
           qk[band * (shuffle_chunk / 4u) + m] += vec4<qk_precision>(
-            qk_dot(q_own, fetch_k_band(i, band_base + j, j, k_local, can_shuffle)),
-            qk_dot(q_own, fetch_k_band(i, band_base + j + 1u, j + 1u, k_local, can_shuffle)),
-            qk_dot(q_own, fetch_k_band(i, band_base + j + 2u, j + 2u, k_local, can_shuffle)),
-            qk_dot(q_own, fetch_k_band(i, band_base + j + 3u, j + 3u, k_local, can_shuffle))
+            qk_precision(dot(q_own, subgroupShuffle(k_local, j))),
+            qk_precision(dot(q_own, subgroupShuffle(k_local, j + 1u))),
+            qk_precision(dot(q_own, subgroupShuffle(k_local, j + 2u))),
+            qk_precision(dot(q_own, subgroupShuffle(k_local, j + 3u)))
           );
         }
       }
@@ -265,21 +232,23 @@ $MAIN {
       for (var m = 0u; m < num_qk_vec; m++) {
         let j = m * 4u;
         qk[m] += vec4<qk_precision>(
-          qk_dot(q_own, k_tile[i][j]),
-          qk_dot(q_own, k_tile[i][j + 1u]),
-          qk_dot(q_own, k_tile[i][j + 2u]),
-          qk_dot(q_own, k_tile[i][j + 3u])
+          qk_precision(dot(q_own, k_tile[i][j])),
+          qk_precision(dot(q_own, k_tile[i][j + 1u])),
+          qk_precision(dot(q_own, k_tile[i][j + 2u])),
+          qk_precision(dot(q_own, k_tile[i][j + 3u]))
         );
       }
 #endif
     }
 
-    // 2. Apply softcap (if enabled), add attention bias, then mask columns outside the causal/window boundary.
-#if has_softcap
+    // 2. Scale scores in qk_precision, apply softcap (if enabled), add attention bias, then mask columns.
+    let alpha = qk_precision(uniforms.alpha);
     for (var m = 0u; m < num_qk_vec; m++) {
+      qk[m] *= alpha;
+#if has_softcap
       qk[m] = apply_softcap_vec4(qk[m]);
-    }
 #endif
+    }
     for (var j = 0u; j < kv_step; j++) {
       qk[j / 4u][j % 4u] += loadAttentionBias(batch_idx, q_idx_global, k_start + j, head_idx, total_sequence_length);
       qk[j / 4u][j % 4u] = select(min_value, qk[j / 4u][j % 4u], is_key_visible(k_start + j, local_window_start, seq_causal_length));
@@ -330,11 +299,10 @@ $MAIN {
         var acc = q_value_t(0);
 #if shuffle_chunk_param >= 8
         for (var band = 0u; band < kv_step / shuffle_chunk; band++) {
-          let band_base = band * shuffle_chunk;
-          let v_local = v_tile[i][band_base + (sg_id % shuffle_chunk)];
+          let v_local = v_tile[i][band * shuffle_chunk + (sg_id % shuffle_chunk)];
           for (var j = 0u; j < shuffle_chunk; j++) {
-            let col = band_base + j;
-            acc += fetch_v_band(i, col, j, v_local, can_shuffle) * qk_normalized[col / 4u][col % 4u];
+            let col = band * shuffle_chunk + j;
+            acc += subgroupShuffle(v_local, j) * qk_normalized[col / 4u][col % 4u];
           }
         }
 #else
