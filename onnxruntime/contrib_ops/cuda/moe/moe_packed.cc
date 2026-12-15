@@ -4221,19 +4221,25 @@ class MoEPackedDecodePromoManager {
         return std::any_of(cands.begin(), cands.begin() + num_cross, [&](const auto& p) { return matches(p, index); }) ||
                std::any_of(cands.begin() + first_of_layer, cands.end(), [&](const auto& p) { return matches(p, index); });
       };
-      for (int p = 0; p < max_per_layer; ++p) {
-        int best_cold = -1;
-        float best_cold_ema = 1.8f;
-        for (int e = 0; e < st->num_experts; ++e) {
-          if (st->host_expert_to_slot[static_cast<size_t>(e)] >= 0 || st->IsPeerResident(e)) continue;
-          if (st->expert_ema[static_cast<size_t>(e)] > best_cold_ema && !already_selected(used_expert, e)) {
-            best_cold_ema = st->expert_ema[static_cast<size_t>(e)];
-            best_cold = e;
-          }
+      // Cold candidates in descending EMA order (ties keep the lower expert index first). A candidate that fits no
+      // evictable slot (variable-rate CPTC capacity) is skipped so the remaining cold experts can still be promoted.
+      std::vector<int> cold_order;
+      for (int e = 0; e < st->num_experts; ++e) {
+        if (st->host_expert_to_slot[static_cast<size_t>(e)] >= 0 || st->IsPeerResident(e)) continue;
+        if (st->expert_ema[static_cast<size_t>(e)] > 1.8f && !already_selected(used_expert, e)) {
+          cold_order.push_back(e);
         }
-        if (best_cold < 0) break;
+      }
+      std::stable_sort(cold_order.begin(), cold_order.end(), [st](int a, int b) {
+        return st->expert_ema[static_cast<size_t>(a)] > st->expert_ema[static_cast<size_t>(b)];
+      });
+      int picked = 0;
+      for (const int best_cold : cold_order) {
+        if (picked >= max_per_layer) break;
+        const float best_cold_ema = st->expert_ema[static_cast<size_t>(best_cold)];
 
         int best_vs = -1;
+        bool capacity_skipped = false;
         float lowest_ema = best_cold_ema * 0.72f - 0.6f;
         const int slot_limit = st->d_borrowed_weights ? st->num_experts : st->live_resident_slots;
         for (int vs = min_evict_slot; vs < slot_limit; ++vs) {
@@ -4241,7 +4247,10 @@ class MoEPackedDecodePromoManager {
               (vs < st->resident_slots || !st->borrowed_slots[vs - st->resident_slots].banks)) continue;
           const int v_exp = st->slot_to_expert[static_cast<size_t>(vs)];
           if (v_exp == MoEPackedOffloadState::kLentSlot) continue;
-          if (!st->SlotFitsExpert(vs, best_cold)) continue;
+          if (!st->SlotFitsExpert(vs, best_cold)) {
+            capacity_skipped = true;
+            continue;
+          }
           // An empty slot (left by a rolled-back promotion) is the cheapest victim.
           const float v_ema =
               (v_exp >= 0 && v_exp < st->num_experts) ? st->expert_ema[static_cast<size_t>(v_exp)] : -1.0f;
@@ -4250,9 +4259,14 @@ class MoEPackedDecodePromoManager {
             best_vs = vs;
           }
         }
-        if (best_vs < 0) break;
+        if (best_vs < 0) {
+          // Without capacity rejections, colder candidates have a lower eviction threshold and cannot find a victim.
+          if (capacity_skipped) continue;
+          break;
+        }
         cands.push_back({st, best_cold, best_vs, st->slot_to_expert[static_cast<size_t>(best_vs)],
                          best_cold_ema - lowest_ema});
+        ++picked;
       }
     }
     if (cands.empty() || max_per_step <= 0) {
@@ -5874,7 +5888,8 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
           skip_covered_non_evictable = true;
         }
       }
-      const bool fused_host = (owner->host_gate_exp_stride == owner->gate_exp_bytes + owner->up_exp_bytes);
+      const bool fused_host =
+          !owner->is_var_cptc && (owner->host_gate_exp_stride == owner->gate_exp_bytes + owner->up_exp_bytes);
       std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
       ranges.reserve(static_cast<size_t>(num_groups) * (fused_host ? 2 : 3));
       for (int g = 0; g < num_groups; ++g) {
@@ -5886,14 +5901,14 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
         if (fused_host) {
           ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(exp) * owner->host_gate_exp_stride),
                             owner->host_gate_exp_stride});
+          ranges.push_back({const_cast<uint8_t*>(owner->host_down_w + static_cast<size_t>(exp) * owner->down_exp_bytes),
+                            owner->down_exp_bytes});
         } else {
-          ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + static_cast<size_t>(exp) * owner->host_gate_exp_stride),
-                            owner->gate_exp_bytes});
-          ranges.push_back({const_cast<uint8_t*>(owner->host_up_w + static_cast<size_t>(exp) * owner->host_up_exp_stride),
-                            owner->up_exp_bytes});
+          // Per-expert pointers and sizes also cover variable-rate CPTC (141) containers, which have no fixed stride.
+          ranges.push_back({const_cast<uint8_t*>(owner->ColdGatePtr(exp)), owner->ExpertGateBytes(exp)});
+          ranges.push_back({const_cast<uint8_t*>(owner->ColdUpPtr(exp)), owner->ExpertUpBytes(exp)});
+          ranges.push_back({const_cast<uint8_t*>(owner->ColdDownPtr(exp)), owner->ExpertDownBytes(exp)});
         }
-        ranges.push_back({const_cast<uint8_t*>(owner->host_down_w + static_cast<size_t>(exp) * owner->down_exp_bytes),
-                          owner->down_exp_bytes});
       }
       if (!ranges.empty()) {
         if (decode_pf_mode == 2) {
@@ -7174,8 +7189,11 @@ struct ParsedVarCptcMeta {
   size_t max_slot_bytes{0};
 };
 
+// For device-resident containers, the header/table prefix is copied on `stream` (ordered after prior work on that
+// stream, e.g. ORT's compute stream that produced a dynamic input) and the stream is synchronized before parsing.
+// A null stream uses a legacy synchronous cudaMemcpy, which is only used for constant initializers.
 Status ParseOneVarCptcTensor(const Tensor& t, trellis_quant::CptcVarHeader& out_hdr,
-                             std::vector<trellis_quant::CptcVarExpertEntry>& out_entries) {
+                             std::vector<trellis_quant::CptcVarExpertEntry>& out_entries, cudaStream_t stream) {
   ORT_RETURN_IF_NOT(t.IsDataType<uint8_t>() && t.Shape().NumDimensions() == 1,
                     "MoEPacked CPTC_INT8_VAR weight tensor must be 1D uint8");
   const size_t total_bytes = t.SizeInBytes();
@@ -7188,15 +7206,18 @@ Status ParseOneVarCptcTensor(const Tensor& t, trellis_quant::CptcVarHeader& out_
         "MoEPacked CPTC_INT8_VAR invalid container header or entries");
     return Status::OK();
   }
-  const size_t prefix_bytes = std::min(total_bytes, trellis_quant::CptcVarDataStart(512));
+  const size_t prefix_bytes =
+      std::min(total_bytes, trellis_quant::CptcVarDataStart(trellis_quant::kCptcVarMaxExperts));
   std::vector<uint8_t> hdr_buf(prefix_bytes);
-  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(hdr_buf.data(), t.DataRaw(), prefix_bytes, cudaMemcpyDeviceToHost)));
+  if (stream != nullptr) {
+    ORT_RETURN_IF_ERROR(CUDA_CALL(
+        cudaMemcpyAsync(hdr_buf.data(), t.DataRaw(), prefix_bytes, cudaMemcpyDeviceToHost, stream)));
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamSynchronize(stream)));
+  } else {
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(hdr_buf.data(), t.DataRaw(), prefix_bytes, cudaMemcpyDeviceToHost)));
+  }
   std::memcpy(&out_hdr, hdr_buf.data(), sizeof(trellis_quant::CptcVarHeader));
-  ORT_RETURN_IF_NOT(out_hdr.magic == trellis_quant::kCptcVarMagic &&
-                        out_hdr.version == trellis_quant::kCptcVarVersion && out_hdr.reserved == 0u &&
-                        out_hdr.num_experts > 0u && out_hdr.num_experts <= 512u &&
-                        out_hdr.out_dim > 0u && out_hdr.in_dim > 0u &&
-                        (out_hdr.out_dim % 128u) == 0u && (out_hdr.in_dim % 128u) == 0u,
+  ORT_RETURN_IF_NOT(trellis_quant::CptcVarHeaderValid(out_hdr),
                     "MoEPacked CPTC_INT8_VAR invalid device container header");
   const size_t data_start = trellis_quant::CptcVarDataStart(out_hdr.num_experts);
   ORT_RETURN_IF_NOT(total_bytes >= data_start && prefix_bytes >= data_start,
@@ -7205,25 +7226,18 @@ Status ParseOneVarCptcTensor(const Tensor& t, trellis_quant::CptcVarHeader& out_
   std::memcpy(out_entries.data(), hdr_buf.data() + sizeof(trellis_quant::CptcVarHeader),
               static_cast<size_t>(out_hdr.num_experts) * sizeof(trellis_quant::CptcVarExpertEntry));
   for (uint32_t e = 0; e < out_hdr.num_experts; ++e) {
-    const auto& ent = out_entries[e];
-    ORT_RETURN_IF_NOT(gguf_quant::IsCptcMoEType(ent.packed_type) &&
-                          ent.bits_code == static_cast<uint8_t>(gguf_quant::TrellisBits(ent.packed_type)),
-                      "MoEPacked CPTC_INT8_VAR invalid expert packed_type/bits_code");
-    const int64_t rb = trellis_quant::CptcSlabRowBytes(ent.packed_type, out_hdr.in_dim, out_hdr.out_dim);
-    const uint64_t expected_len = rb > 0 ? static_cast<uint64_t>(out_hdr.out_dim) * static_cast<uint64_t>(rb) : 0;
-    ORT_RETURN_IF_NOT(rb > 0 && ent.byte_length == expected_len && (ent.byte_offset & 15u) == 0u &&
-                          ent.byte_offset >= data_start && ent.byte_offset <= total_bytes &&
-                          expected_len <= total_bytes - ent.byte_offset,
-                      "MoEPacked CPTC_INT8_VAR invalid expert slab offset/length");
+    ORT_RETURN_IF_NOT(trellis_quant::CptcVarEntryValid(out_entries[e], out_hdr, data_start, total_bytes),
+                      "MoEPacked CPTC_INT8_VAR invalid expert packed_type/bits_code or slab offset/length");
   }
   return Status::OK();
 }
 
-Status ParseVarCptcTriple(const Tensor& gate_w, const Tensor& up_w, const Tensor& down_w, ParsedVarCptcMeta& out) {
+Status ParseVarCptcTriple(const Tensor& gate_w, const Tensor& up_w, const Tensor& down_w, ParsedVarCptcMeta& out,
+                          cudaStream_t stream = nullptr) {
   trellis_quant::CptcVarHeader gh{}, uh{}, dh{};
-  ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(gate_w, gh, out.gate_entries));
-  ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(up_w, uh, out.up_entries));
-  ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(down_w, dh, out.down_entries));
+  ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(gate_w, gh, out.gate_entries, stream));
+  ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(up_w, uh, out.up_entries, stream));
+  ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(down_w, dh, out.down_entries, stream));
   ORT_RETURN_IF_NOT(gh.num_experts == uh.num_experts && gh.num_experts == dh.num_experts &&
                         gh.out_dim == uh.out_dim && gh.in_dim == uh.in_dim &&
                         dh.in_dim == gh.out_dim && dh.out_dim == gh.in_dim &&
@@ -7254,6 +7268,22 @@ Status ParseVarCptcTriple(const Tensor& gate_w, const Tensor& up_w, const Tensor
     out.max_slot_bytes = std::max(out.max_slot_bytes, gb + ub + db);
   }
   return Status::OK();
+}
+
+// True when the CUDA EP may capture CUDA graphs for this session.
+bool MoEPackedGraphCaptureMayBeEnabled(const OpKernelInfo& info) {
+  const auto& options = info.GetConfigOptions();
+  for (const auto* key :
+       {"ep.cuda.enable_cuda_graph", "ep.CUDAExecutionProvider.enable_cuda_graph", "enable_cuda_graph"}) {
+    const auto graph = options.GetConfigEntry(key);
+    if (graph.has_value() && *graph != "0" && *graph != "false") return true;
+  }
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+  return onnxruntime::cuda::detail::GetCudaKernelAdapterRuntimeConfigForProvider(info.GetExecutionProvider())
+      ->enable_cuda_graph;
+#else
+  return info.GetExecutionProvider()->IsGraphCaptureEnabled();
+#endif
 }
 
 }  // namespace
@@ -7803,7 +7833,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
       size_t keep = 0;
       for (size_t s = 0; s < st->slot_to_expert.size(); ++s) {
         const size_t eb = st->ExpertTotalBytes(st->slot_to_expert[s]);
-        if (keep > 0 && used_bytes + eb > budget_bytes) break;
+        if (used_bytes + eb > budget_bytes) break;
         used_bytes += eb;
         ++keep;
       }
@@ -7983,15 +8013,31 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
           onnxruntime::cuda::QMoESessionController::EvictUploadedHostPages(offload_source_desc_, permanent_uploaded);
         }
       }
+    } else if (st->is_var_cptc) {
+      // No expert fits the admitted budget, so every expert runs cold. Variable-rate launches still require non-null
+      // per-slot pointer/bit tables; keep 1-entry placeholders that no route maps to (native_slots stays 0).
+      st->d_slot_gate_ptrs = IAllocator::MakeUniquePtr<const uint8_t*>(alloc, 1, false, nullptr);
+      st->d_slot_up_ptrs = IAllocator::MakeUniquePtr<const uint8_t*>(alloc, 1, false, nullptr);
+      st->d_slot_down_ptrs = IAllocator::MakeUniquePtr<const uint8_t*>(alloc, 1, false, nullptr);
+      st->d_slot_gate_bits = IAllocator::MakeUniquePtr<uint8_t>(alloc, 1, false, nullptr);
+      st->d_slot_down_bits = IAllocator::MakeUniquePtr<uint8_t>(alloc, 1, false, nullptr);
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemset(st->d_slot_gate_ptrs.get(), 0, sizeof(const uint8_t*))));
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemset(st->d_slot_up_ptrs.get(), 0, sizeof(const uint8_t*))));
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemset(st->d_slot_down_ptrs.get(), 0, sizeof(const uint8_t*))));
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemset(st->d_slot_gate_bits.get(), 0, 1)));
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemset(st->d_slot_down_bits.get(), 0, 1)));
     }
 
     // Peer GPUs hold extra experts in plain device banks with their own slot-indexed per-expert scales. Shared-weight
-    // groups keep slot-indexed state on the primary only, so those layers stay single-GPU.
+    // groups keep slot-indexed state on the primary only, so those layers stay single-GPU. Variable-rate CPTC (141)
+    // layers also stay single-GPU: peer banks use fixed max-size strides and the peer decode/prefill paths have no
+    // per-expert rate metadata, so peer placements are ignored and those experts fall back to host/cold placement.
     st->peer_expert_to_slot.assign(static_cast<size_t>(st->num_experts), -1);
     st->peer_devices.clear();
     st->peer_device_id = -1;
     st->peer_resident_slots = 0;
-    if (!plan.peers.empty() && !plan.part_of_shared_weight_group && st->resident_slots < st->num_experts) {
+    if (!plan.peers.empty() && !plan.part_of_shared_weight_group && !st->is_var_cptc &&
+        st->resident_slots < st->num_experts) {
       std::vector<onnxruntime::moe_offload::MoeNodeExecutionPlan::PeerDevicePlan> eff_peers = plan.peers;
       if (eff_peers.size() > static_cast<size_t>(kMaxMoEPackedPeerDevices)) {
         eff_peers.resize(static_cast<size_t>(kMaxMoEPackedPeerDevices));
@@ -8286,12 +8332,15 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   }
 
   // Only allocate persistent decode workspace and mapped pinned doorbell state when this node can execute hybrid CPU
-  // decode. Fully GPU-resident and CPU-disabled plans need no decode doorbell buffers.
+  // decode. Fully GPU-resident and CPU-disabled plans need no decode doorbell buffers, except that fully resident
+  // layers in a session-controlled offload session need them for active-row CUDA graph replay; that path only runs
+  // while a graph is being captured, so skip the workspace when CUDA graphs cannot be enabled.
   const MoEPackedOffloadState* owner_st = st->EffectiveOwner();
   const int32_t min_res_slots = std::min(owner_st->resident_slots, owner_st->core_slots);
   const bool want_hybrid_decode =
       ((plan.enable_hybrid_cpu_decode && st->cpu_execution_enabled) ||
-       (min_res_slots >= st->num_experts && st->session_controller != nullptr)) &&
+       (min_res_slots >= st->num_experts && st->session_controller != nullptr &&
+        MoEPackedGraphCaptureMayBeEnabled(Info()))) &&
       policy.async_max_tokens > 0 &&
       st->hidden_size <= kMoEPackedMaxHiddenSize;
   if (want_hybrid_decode) {
@@ -8626,8 +8675,15 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       active_var_d_bits = d_var_down_bits_.get();
     } else {
       // Dynamic (non-constant) runtime input tensors: parse headers and build transient scratch pointer/bits tables.
+      // Header parsing needs synchronous D2H/H2D copies, which are illegal while the stream is being captured.
+      cudaStream_t strm = Stream(context);
+      cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamIsCapturing(strm, &capture_status)));
+      ORT_RETURN_IF_NOT(capture_status == cudaStreamCaptureStatusNone,
+                        "MoEPacked CPTC_INT8_VAR weights must be constant initializers when CUDA graph capture is "
+                        "enabled; dynamic container inputs require synchronous header reads");
       ParsedVarCptcMeta meta{};
-      ORT_RETURN_IF_ERROR(ParseVarCptcTriple(*gate_w, *up_w, *down_w, meta));
+      ORT_RETURN_IF_ERROR(ParseVarCptcTriple(*gate_w, *up_w, *down_w, meta, strm));
       num_experts = meta.num_experts;
       inter_size = meta.inter_size;
       ORT_RETURN_IF_NOT(hidden_size == meta.hidden_size,
@@ -8650,7 +8706,6 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       dyn_var_d_ptrs = GetScratchBuffer<const uint8_t*>(n_e, GetComputeStream(context));
       dyn_var_g_bits = GetScratchBuffer<uint8_t>(n_e, GetComputeStream(context));
       dyn_var_d_bits = GetScratchBuffer<uint8_t>(n_e, GetComputeStream(context));
-      cudaStream_t strm = Stream(context);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(dyn_var_g_ptrs.get(), h_g.data(), n_e * sizeof(const uint8_t*), cudaMemcpyHostToDevice, strm)));
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(dyn_var_u_ptrs.get(), h_u.data(), n_e * sizeof(const uint8_t*), cudaMemcpyHostToDevice, strm)));
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpyAsync(dyn_var_d_ptrs.get(), h_d.data(), n_e * sizeof(const uint8_t*), cudaMemcpyHostToDevice, strm)));
@@ -9937,17 +9992,20 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           MEMORYSTATUSEX mem_stat{};
           mem_stat.dwLength = sizeof(mem_stat);
           if (GlobalMemoryStatusEx(&mem_stat) && mem_stat.ullAvailPhys >= (2ULL << 30)) {
-            const bool fused_host = (owner.host_gate_exp_stride == owner.gate_exp_bytes + owner.up_exp_bytes);
+            const bool fused_host =
+                !owner.is_var_cptc && (owner.host_gate_exp_stride == owner.gate_exp_bytes + owner.up_exp_bytes);
             std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
             ranges.reserve(cold_experts.size() * (fused_host ? 2 : 3));
             for (int ce : cold_experts) {
               if (fused_host) {
                 ranges.push_back({const_cast<uint8_t*>(owner.host_gate_w + static_cast<size_t>(ce) * owner.host_gate_exp_stride), owner.host_gate_exp_stride});
+                ranges.push_back({const_cast<uint8_t*>(owner.host_down_w + static_cast<size_t>(ce) * owner.down_exp_bytes), owner.down_exp_bytes});
               } else {
-                ranges.push_back({const_cast<uint8_t*>(owner.host_gate_w + static_cast<size_t>(ce) * owner.host_gate_exp_stride), owner.gate_exp_bytes});
-                ranges.push_back({const_cast<uint8_t*>(owner.host_up_w + static_cast<size_t>(ce) * owner.host_up_exp_stride), owner.up_exp_bytes});
+                // Per-expert pointers and sizes also cover variable-rate CPTC (141) containers (no fixed stride).
+                ranges.push_back({const_cast<uint8_t*>(owner.ColdGatePtr(ce)), owner.ExpertGateBytes(ce)});
+                ranges.push_back({const_cast<uint8_t*>(owner.ColdUpPtr(ce)), owner.ExpertUpBytes(ce)});
+                ranges.push_back({const_cast<uint8_t*>(owner.ColdDownPtr(ce)), owner.ExpertDownBytes(ce)});
               }
-              ranges.push_back({const_cast<uint8_t*>(owner.host_down_w + static_cast<size_t>(ce) * owner.down_exp_bytes), owner.down_exp_bytes});
             }
             // Keep bounded-cache and explicit chunk prefetch synchronous so it always completes before
             // wave staging can call EvictUploadedHostPages on evictable experts.

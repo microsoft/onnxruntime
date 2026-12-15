@@ -24,6 +24,9 @@ namespace trellis_quant {
 inline constexpr uint32_t kCptcVarMagic = 0x56545043u;  // "CPTV" little-endian
 inline constexpr uint32_t kCptcVarVersion = 1u;
 inline constexpr size_t kCptcVarHeaderAlign = 64u;
+// Upper bound on out_dim/in_dim; checked before any slab-size math so that products cannot overflow.
+inline constexpr uint32_t kCptcVarMaxDim = 4096u;
+inline constexpr uint32_t kCptcVarMaxExperts = 512u;
 
 struct CptcVarHeader {
   uint32_t magic;
@@ -50,40 +53,49 @@ inline size_t CptcVarDataStart(uint32_t num_experts) {
 }
 
 inline int64_t CptcSlabRowBytes(int type, int64_t k, int64_t n) {
+  if (k <= 0 || n <= 0 || k > static_cast<int64_t>(kCptcVarMaxDim) || n > static_cast<int64_t>(kCptcVarMaxDim)) {
+    return -1;
+  }
   const int64_t base = gguf_quant::GgmlRowBytes(type, k);
-  if (base <= 0 || n <= 0) return -1;
+  if (base <= 0) return -1;
   int64_t side = (2 * k + 2 * n + n - 1) / n;
   while ((n * (base + side)) % 16 != 0) ++side;
   return base + side;
+}
+
+inline bool CptcVarHeaderValid(const CptcVarHeader& hdr) {
+  return hdr.magic == kCptcVarMagic && hdr.version == kCptcVarVersion && hdr.reserved == 0u &&
+         hdr.num_experts > 0u && hdr.num_experts <= kCptcVarMaxExperts && hdr.out_dim > 0u && hdr.in_dim > 0u &&
+         hdr.out_dim <= kCptcVarMaxDim && hdr.in_dim <= kCptcVarMaxDim && (hdr.out_dim % 128u) == 0u &&
+         (hdr.in_dim % 128u) == 0u;
+}
+
+// Requires CptcVarHeaderValid(hdr), so every product below is bounded and cannot overflow.
+inline bool CptcVarEntryValid(const CptcVarExpertEntry& ent, const CptcVarHeader& hdr, size_t data_start,
+                              size_t size_bytes) {
+  if (!gguf_quant::IsCptcMoEType(ent.packed_type)) return false;
+  if (ent.bits_code != static_cast<uint8_t>(gguf_quant::TrellisBits(ent.packed_type))) return false;
+  const int64_t rb = CptcSlabRowBytes(ent.packed_type, hdr.in_dim, hdr.out_dim);
+  if (rb <= 0) return false;
+  const uint64_t expected_len = static_cast<uint64_t>(hdr.out_dim) * static_cast<uint64_t>(rb);
+  if (ent.byte_length != expected_len) return false;
+  if ((ent.byte_offset & 15u) != 0u) return false;
+  return ent.byte_offset >= data_start && ent.byte_offset <= size_bytes &&
+         expected_len <= size_bytes - ent.byte_offset;
 }
 
 inline bool ParseCptcVarContainer(const uint8_t* data, size_t size_bytes, CptcVarHeader& out_hdr,
                                   std::vector<CptcVarExpertEntry>& out_entries) {
   if (data == nullptr || size_bytes < sizeof(CptcVarHeader)) return false;
   std::memcpy(&out_hdr, data, sizeof(CptcVarHeader));
-  if (out_hdr.magic != kCptcVarMagic || out_hdr.version != kCptcVarVersion || out_hdr.reserved != 0u) return false;
-  if (out_hdr.num_experts == 0u || out_hdr.num_experts > 512u) return false;
-  if (out_hdr.out_dim == 0u || out_hdr.in_dim == 0u || (out_hdr.out_dim % 128u) != 0u || (out_hdr.in_dim % 128u) != 0u) {
-    return false;
-  }
+  if (!CptcVarHeaderValid(out_hdr)) return false;
   const size_t data_start = CptcVarDataStart(out_hdr.num_experts);
   if (size_bytes < data_start) return false;
   out_entries.resize(out_hdr.num_experts);
   std::memcpy(out_entries.data(), data + sizeof(CptcVarHeader),
               static_cast<size_t>(out_hdr.num_experts) * sizeof(CptcVarExpertEntry));
   for (uint32_t e = 0; e < out_hdr.num_experts; ++e) {
-    const auto& ent = out_entries[e];
-    if (!gguf_quant::IsCptcMoEType(ent.packed_type)) return false;
-    if (ent.bits_code != static_cast<uint8_t>(gguf_quant::TrellisBits(ent.packed_type))) return false;
-    const int64_t rb = CptcSlabRowBytes(ent.packed_type, out_hdr.in_dim, out_hdr.out_dim);
-    if (rb <= 0) return false;
-    const uint64_t expected_len = static_cast<uint64_t>(out_hdr.out_dim) * static_cast<uint64_t>(rb);
-    if (ent.byte_length != expected_len) return false;
-    if ((ent.byte_offset & 15u) != 0u) return false;
-    if (ent.byte_offset < data_start || ent.byte_offset > size_bytes ||
-        expected_len > size_bytes - ent.byte_offset) {
-      return false;
-    }
+    if (!CptcVarEntryValid(out_entries[e], out_hdr, data_start, size_bytes)) return false;
   }
   return true;
 }

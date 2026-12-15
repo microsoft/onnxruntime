@@ -7,6 +7,7 @@ import base64
 import functools
 import itertools
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -2022,6 +2023,151 @@ def _cptc_cpu_cold_outputs(seed: int, all_resident: bool):
     return [sess.run(None, {"X_f32": v, "R_f32": logits})[0] for v in (x, x_bad)]
 
 
+def _cptc_var_bits_code(rate: float) -> int:
+    if rate == 2.5:
+        return 9
+    if rate == 3.5:
+        return 10
+    return int(rate)
+
+
+def _pack_cptc_var(slabs, rates, k: int, n: int) -> np.ndarray:
+    """Packs per-expert CPTC slabs into a kPackedTypeCptcInt8Var (141) container: a 24-byte header, a 16-byte entry
+    per expert, then the slabs from a 64-byte aligned data start."""
+    raw_hdr = 24 + len(slabs) * 16
+    data_start = (raw_hdr + 63) & ~63
+    pos = data_start
+    tbl = bytearray()
+    chunks = []
+    for s, r in zip(slabs, rates, strict=True):
+        flat = np.ascontiguousarray(s, dtype=np.uint8).ravel()
+        tbl.extend(struct.pack("<QIBBH", pos, flat.size, _cptc_type(r), _cptc_var_bits_code(r), 0))
+        chunks.append(flat)
+        pos += flat.size
+    buf = np.zeros((pos,), dtype=np.uint8)
+    buf[:24] = np.frombuffer(struct.pack("<6I", 0x56545043, 1, len(slabs), n, k, 0), dtype=np.uint8)
+    buf[24 : 24 + len(tbl)] = np.frombuffer(tbl, dtype=np.uint8)
+    cur = data_start
+    for ch in chunks:
+        buf[cur : cur + ch.size] = ch
+        cur += ch.size
+    return buf
+
+
+def _make_cptc_var_banks(rng, hidden: int, inter: int, fc1_rates, fc2_rates):
+    """Returns the (G, U, D) variable-rate containers and the dense (gate, up, down) reference weights."""
+    slabs = ([], [], [])
+    dense = ([], [], [])
+    for r1, r2 in zip(fc1_rates, fc2_rates, strict=True):
+        for i, (rate, k, n) in enumerate(((r1, hidden, inter), (r1, hidden, inter), (r2, inter, hidden))):
+            s, w = _make_cptc_moe_bank(rng, 1, rate, k, n)
+            slabs[i].append(s[0])
+            dense[i].append(w[0])
+    containers = (
+        _pack_cptc_var(slabs[0], fc1_rates, hidden, inter),
+        _pack_cptc_var(slabs[1], fc1_rates, hidden, inter),
+        _pack_cptc_var(slabs[2], fc2_rates, inter, hidden),
+    )
+    return containers, tuple(np.stack(d) for d in dense)
+
+
+def _cptc_var_moe_model(num_experts, hidden, top_k, dtype, initializers=None):
+    inputs = [
+        helper.make_tensor_value_info("X_f32", TensorProto.FLOAT, [None, hidden]),
+        helper.make_tensor_value_info("R_f32", TensorProto.FLOAT, [None, num_experts]),
+    ]
+    inits = []
+    if initializers is not None:
+        inits = [onnx.numpy_helper.from_array(a, nm) for nm, a in zip("GUD", initializers, strict=True)]
+    else:
+        inputs.extend(helper.make_tensor_value_info(nm, TensorProto.UINT8, [None]) for nm in "GUD")
+    nodes = [
+        helper.make_node("Cast", ["X_f32"], ["X"], to=dtype),
+        helper.make_node("Cast", ["R_f32"], ["R"], to=dtype),
+        helper.make_node(
+            "MoEPacked",
+            ["X", "R", "G", "U", "D"],
+            ["Y"],
+            domain="com.microsoft",
+            k=top_k,
+            normalize_routing_weights=1,
+            activation_type="swiglu",
+            gate_type=141,
+            up_type=141,
+            down_type=141,
+        ),
+        helper.make_node("Cast", ["Y"], ["Y_f32"], to=TensorProto.FLOAT),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "cptc_var_moe",
+        inputs,
+        [helper.make_tensor_value_info("Y_f32", TensorProto.FLOAT, [None, hidden])],
+        inits,
+    )
+    return helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+    )
+
+
+def _cptc_var_promotion_run(seed: int):
+    """Decode replays of a variable-rate CPTC offload layer with more than 16 resident slots of mixed capacity under
+    CUDA graphs, routing each step to a different pair of cold experts so that background promotions copy experts of
+    other bitrates into the slots of colder resident experts. Prints the worst relative RMS error over the replays."""
+    from test_gguf_packed_ops import _CudaDriverBuffer  # noqa: PLC0415
+
+    _ensure_cuda_plugin()
+    rng = np.random.default_rng(seed)
+    num_experts, hidden, inter, top_k, m = 32, 256, 384, 2, 2
+    # The first experts start resident (no popularity file), so their bitrates set the slot capacities. The cold experts
+    # 24..31 mix rates that fit only the wider slots (5 or 6 bits) with rates that fit most slots.
+    fc1_rates = [6, 1, 2, 5, 2.5, 1, 6, 2, 3, 1, 5, 2, 1, 6, 2, 1, 3.5, 1, 5, 2, 1, 6, 2, 1, 5, 2, 4, 2.5, 6, 3, 4, 3.5]
+    fc2_rates = [5, 2, 1, 6, 2, 1, 5, 2, 3, 1, 6, 1, 2, 5, 1, 2, 3, 1, 6, 1, 2, 5, 1, 2, 4, 3, 5, 2, 6, 2.5, 4, 3]
+    containers, dense = _make_cptc_var_banks(rng, hidden, inter, fc1_rates, fc2_rates)
+    # Admission budgets 22 layer-average slots. The first resident experts are narrower than the average, so about 22
+    # slots stay resident (eviction needs more than 16) and slots 16 and up are the eviction candidates.
+    avg_slot_bytes = sum(c.size for c in containers) // num_experts
+    dtype = TensorProto.FLOAT16
+    model = _cptc_var_moe_model(num_experts, hidden, top_k, dtype, containers)
+    so = ort.SessionOptions()
+    so.add_session_config_entry("session.moe.offload.mode", "required")
+    so.add_session_config_entry("session.moe.offload.placement", "adaptive")
+    so.add_session_config_entry("session.moe.offload.cpu_execution", "auto")
+    so.add_session_config_entry("session.moe.offload.async_max_tokens", "16")
+    so.add_session_config_entry("session.moe.offload.device_expert_bytes", str(22 * avg_slot_bytes + 4096))
+    sess = ort.InferenceSession(
+        model.SerializeToString(),
+        sess_options=so,
+        providers=[("CUDAExecutionProvider", {"enable_cuda_graph": "1"})],
+    )
+    dev_id = sess.get_input_memory_infos()[0].device_id
+    x_dev = _CudaDriverBuffer(m * hidden * 4, dev_id)
+    r_dev = _CudaDriverBuffer(m * num_experts * 4, dev_id)
+    y_dev = _CudaDriverBuffer(m * hidden * 4, dev_id)
+    binding = sess.io_binding()
+    binding.bind_input("X_f32", "cuda", dev_id, np.float32, (m, hidden), x_dev.data_ptr())
+    binding.bind_input("R_f32", "cuda", dev_id, np.float32, (m, num_experts), r_dev.data_ptr())
+    binding.bind_output("Y_f32", "cuda", dev_id, np.float32, (m, hidden), y_dev.data_ptr())
+    worst = 0.0
+    for step in range(48):
+        x = rng.normal(0, 0.4, (m, hidden)).astype(np.float32)
+        logits = rng.normal(-4, 0.5, (m, num_experts)).astype(np.float32)
+        # Each step moves the hot pair over the cold experts, so the EMA keeps changing which experts are hot.
+        for row in range(m):
+            logits[row, 24 + (step // 4 + row) % 8] = 4.0
+            logits[row, 24 + (step // 4 + row + 3) % 8] = 3.0
+        x_dev.copy_from_numpy(x)
+        r_dev.copy_from_numpy(logits)
+        _CudaDriverBuffer.sync()
+        sess.run_with_iobinding(binding)
+        _CudaDriverBuffer.sync()
+        got = y_dev.to_numpy_u8().view(np.float32).reshape(m, hidden)
+        ref = _cptc_moe_reference(x, logits, *dense, top_k, dtype)
+        worst = max(worst, float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12))))
+    del binding, sess
+    print(f"CPTC_VAR_PROMO {worst}", flush=True)
+
+
 class TestCptcPackedOps(unittest.TestCase):
     num_experts, hidden, inter, top_k = 8, 256, 384, 2
     rates = ((4, 4), (2.5, 3.5))
@@ -2763,8 +2909,8 @@ for out in outputs:
                 activation_type="swiglu",
             )
             sess = _create_session(model, "CUDAExecutionProvider")
-            # rows=1,5: decode; rows=160,300: 32-route & 64-route INT8 IMMA prefill
-            for rows in (1, 5, 160, 300):
+            # rows=1,5: decode; rows=160,1024: 32-route & 64-route INT8 IMMA prefill (1024 rows reach the 2048-route cutoff)
+            for rows in (1, 5, 160, 1024):
                 logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
                 for exp_pow in (-122, -61):
                     with self.subTest(case="tiny_bf16", rates=rates, rows=rows, exp_pow=exp_pow):
@@ -2909,105 +3055,18 @@ for out in outputs:
         fc2_rates = [4, 3.5, 3, 2.5, 2, 3, 4, 2.5]
         assert len(fc1_rates) == self.num_experts
 
-        def _bits_code(r):
-            if r == 2.5:
-                return 9
-            if r == 3.5:
-                return 10
-            return int(r)
-
-        def _pack_var(slabs, rates, k, n):
-            raw_hdr = 24 + len(slabs) * 16
-            data_start = (raw_hdr + 63) & ~63
-            pos = data_start
-            tbl = bytearray()
-            chunks = []
-            for s, r in zip(slabs, rates, strict=True):
-                flat = np.ascontiguousarray(s, dtype=np.uint8).ravel()
-                tbl.extend(struct.pack("<QIBBH", pos, flat.size, _cptc_type(r), _bits_code(r), 0))
-                chunks.append(flat)
-                pos += flat.size
-            buf = np.zeros((pos,), dtype=np.uint8)
-            buf[:24] = np.frombuffer(struct.pack("<6I", 0x56545043, 1, len(slabs), n, k, 0), dtype=np.uint8)
-            buf[24 : 24 + len(tbl)] = np.frombuffer(tbl, dtype=np.uint8)
-            cur = data_start
-            for ch in chunks:
-                buf[cur : cur + ch.size] = ch
-                cur += ch.size
-            return buf
-
-        g_slabs, u_slabs, d_slabs = [], [], []
-        g_dense, u_dense, d_dense = [], [], []
-        for e in range(self.num_experts):
-            sg, wg = _make_cptc_moe_bank(rng, 1, fc1_rates[e], self.hidden, self.inter)
-            su, wu = _make_cptc_moe_bank(rng, 1, fc1_rates[e], self.hidden, self.inter)
-            sd, wd = _make_cptc_moe_bank(rng, 1, fc2_rates[e], self.inter, self.hidden)
-            g_slabs.append(sg[0])
-            u_slabs.append(su[0])
-            d_slabs.append(sd[0])
-            g_dense.append(wg[0])
-            u_dense.append(wu[0])
-            d_dense.append(wd[0])
-
-        g_var = _pack_var(g_slabs, fc1_rates, self.hidden, self.inter)
-        u_var = _pack_var(u_slabs, fc1_rates, self.hidden, self.inter)
-        d_var = _pack_var(d_slabs, fc2_rates, self.inter, self.hidden)
-        dense = (np.stack(g_dense), np.stack(u_dense), np.stack(d_dense))
+        (g_var, u_var, d_var), dense = _make_cptc_var_banks(rng, self.hidden, self.inter, fc1_rates, fc2_rates)
 
         def _make_var_model(dtype, as_initializers):
-            inputs = [
-                helper.make_tensor_value_info("X_f32", TensorProto.FLOAT, [None, self.hidden]),
-                helper.make_tensor_value_info("R_f32", TensorProto.FLOAT, [None, self.num_experts]),
-            ]
-            inits = []
-            if as_initializers:
-                inits = [
-                    onnx.numpy_helper.from_array(g_var, "G"),
-                    onnx.numpy_helper.from_array(u_var, "U"),
-                    onnx.numpy_helper.from_array(d_var, "D"),
-                ]
-            else:
-                inputs.extend(
-                    [
-                        helper.make_tensor_value_info("G", TensorProto.UINT8, [None]),
-                        helper.make_tensor_value_info("U", TensorProto.UINT8, [None]),
-                        helper.make_tensor_value_info("D", TensorProto.UINT8, [None]),
-                    ]
-                )
-            nodes = [
-                helper.make_node("Cast", ["X_f32"], ["X"], to=dtype),
-                helper.make_node("Cast", ["R_f32"], ["R"], to=dtype),
-                helper.make_node(
-                    "MoEPacked",
-                    ["X", "R", "G", "U", "D"],
-                    ["Y"],
-                    domain="com.microsoft",
-                    k=self.top_k,
-                    normalize_routing_weights=1,
-                    activation_type="swiglu",
-                    gate_type=141,
-                    up_type=141,
-                    down_type=141,
-                ),
-                helper.make_node("Cast", ["Y"], ["Y_f32"], to=TensorProto.FLOAT),
-            ]
-            graph = helper.make_graph(
-                nodes,
-                "cptc_var_moe",
-                inputs,
-                [helper.make_tensor_value_info("Y_f32", TensorProto.FLOAT, [None, self.hidden])],
-                inits,
-            )
-            return helper.make_model(
-                graph,
-                opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
-            )
+            inits = (g_var, u_var, d_var) if as_initializers else None
+            return _cptc_var_moe_model(self.num_experts, self.hidden, self.top_k, dtype, inits)
 
         # 1) Full-GPU non-offload (both constant initializers and dynamic inputs, FP16 and BF16)
         for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
             for as_init in (True, False):
                 sess = _create_session(_make_var_model(dtype, as_init), "CUDAExecutionProvider")
-                for rows in (1, 5, 160, 300):
+                # At top_k=2, 160 rows reach 32-route prefill; 1024 rows reach the 2048-route cutoff for 64-route prefill.
+                for rows in (1, 5, 160, 1024):
                     with self.subTest(mode="full_gpu", dtype=dtype, as_init=as_init, rows=rows):
                         x = rng.normal(0, 0.3, (rows, self.hidden)).astype(np.float32)
                         logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
@@ -3043,6 +3102,97 @@ for out in outputs:
                         ref = _cptc_moe_reference(x, logits, *dense, self.top_k, dtype)
                         rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                         self.assertLess(rel_rms, 2e-2)
+
+    def test_cptc_moe_var_container_validation_errors(self):
+        """Malformed kPackedTypeCptcInt8Var containers are rejected as constant initializers and as dynamic inputs."""
+        rng = np.random.default_rng(5159)
+        fc1_rates = [2, 2.5, 3, 3.5, 4, 1, 5, 6]
+        fc2_rates = [4, 3.5, 3, 2.5, 2, 3, 4, 2.5]
+        (g_var, u_var, d_var), _ = _make_cptc_var_banks(rng, self.hidden, self.inter, fc1_rates, fc2_rates)
+        entry0 = 24  # expert 0 entry: <QIBBH offset, length, packed_type, bits_code, pad
+
+        def patched(buf, offset, fmt, *values):
+            out = buf.copy()
+            raw = struct.pack(fmt, *values)
+            out[offset : offset + len(raw)] = np.frombuffer(raw, dtype=np.uint8)
+            return out
+
+        g_offset0, g_length0 = struct.unpack_from("<QI", g_var.tobytes(), entry0)
+        cases = {
+            "bad_magic": (patched(g_var, 0, "<I", 0x12345678), u_var, d_var),
+            # A dimension that is a multiple of 128 but whose slab size overflows int64.
+            "overflowing_dims": (patched(g_var, 12, "<I", 4294967168), u_var, d_var),
+            "dims_over_limit": (patched(g_var, 12, "<I", 8192), u_var, d_var),
+            "truncated_table": (g_var[: entry0 + 3 * 16], u_var, d_var),
+            "truncated_slabs": (g_var[:-16], u_var, d_var),
+            "misaligned_offset": (patched(g_var, entry0, "<Q", g_offset0 + 1), u_var, d_var),
+            "offset_out_of_bounds": (patched(g_var, entry0, "<Q", g_var.size), u_var, d_var),
+            "wrong_length": (patched(g_var, entry0 + 8, "<I", g_length0 + 16), u_var, d_var),
+            # Expert 0 is 2-bit: packed type of the 2-bit CPTC format with the 3-bit bits_code.
+            "type_bits_mismatch": (patched(g_var, entry0 + 13, "<B", 3), u_var, d_var),
+            # Down container with the gate/up dimensions.
+            "projection_dims_mismatch": (g_var, u_var, u_var),
+            # Up container whose expert bitrates differ from the gate container.
+            "gate_up_bitrate_mismatch": (
+                g_var,
+                _make_cptc_var_banks(rng, self.hidden, self.inter, fc1_rates[::-1], fc2_rates)[0][1],
+                d_var,
+            ),
+        }
+        dtype = TensorProto.FLOAT16
+        x = rng.normal(0, 0.3, (2, self.hidden)).astype(np.float32)
+        logits = rng.normal(0, 1, (2, self.num_experts)).astype(np.float32)
+        dynamic_sess = _create_session(
+            _cptc_var_moe_model(self.num_experts, self.hidden, self.top_k, dtype), "CUDAExecutionProvider"
+        )
+        for name, (g, u, d) in cases.items():
+            with self.subTest(case=name, mode="initializer"), self.assertRaisesRegex(Exception, "CPTC_INT8_VAR"):
+                sess = _create_session(
+                    _cptc_var_moe_model(self.num_experts, self.hidden, self.top_k, dtype, (g, u, d)),
+                    "CUDAExecutionProvider",
+                )
+                sess.run(None, {"X_f32": x, "R_f32": logits})
+            with self.subTest(case=name, mode="dynamic"), self.assertRaisesRegex(Exception, "CPTC_INT8_VAR"):
+                dynamic_sess.run(None, {"X_f32": x, "R_f32": logits, "G": g, "U": u, "D": d})
+        # The valid containers still run on the same dynamic session after the rejected inputs.
+        dynamic_sess.run(None, {"X_f32": x, "R_f32": logits, "G": g_var, "U": u_var, "D": d_var})
+
+    def test_cptc_moe_var_adaptive_promotions_across_bitrates(self):
+        """Background promotions under CUDA graph replay move variable-rate experts into the compact slots of colder
+        experts with other bitrates. The runner checks every replayed output against the reference; the slot copy
+        verification (ORT_MOE_PACKED_VERIFY_SLOT_COPIES) compares each promoted expert's device bytes with its exact
+        host slab. A copy that overran a narrower slot would corrupt the next compact slot and fail the output check."""
+        env = dict(os.environ, ORT_QMOE_SHARED_RESIDENT_LOG="1", ORT_MOE_PACKED_VERIFY_SLOT_COPIES="1")
+        runner = (
+            "import sys\n"
+            "try:\n"
+            "    import torch  # noqa: F401\n"
+            "except ImportError:\n"
+            "    pass\n"
+            "import test_trellis_packed_ops as t\n"
+            "t._cptc_var_promotion_run(int(sys.argv[1]))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", runner, "5160"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        log = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, log)
+        worst = [float(line.split()[1]) for line in proc.stdout.splitlines() if line.startswith("CPTC_VAR_PROMO ")]
+        self.assertEqual(len(worst), 1, log)
+        self.assertLess(worst[0], 2e-2, log)
+        self.assertNotIn("bytes differ after promotion", log)
+        resident = re.search(r"QMoEOffload resident layer=0 slots=(\d+) .* promotions=(\d+)", log)
+        self.assertIsNotNone(resident, log)
+        self.assertGreater(int(resident.group(1)), 16, log)
+        self.assertGreater(int(resident.group(2)), 0, log)
+        verified = re.search(r"QMoEOffload promotions .* verified_items=(\d+)", log)
+        self.assertIsNotNone(verified, log)
+        self.assertGreater(int(verified.group(1)), 0, log)
 
 
 if __name__ == "__main__":

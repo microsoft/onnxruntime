@@ -415,8 +415,10 @@ __device__ __forceinline__ void CptcVarDecodeHalf4Word(
   a_hi = trellis::PackCptcInt8Quad(s4, s5, s6, s7, cptc_lut);
 }
 
+// Slab offsets are 16-byte aligned within the container, but the container itself may start at any byte address
+// (e.g. an unaligned external-data initializer), so use the alignment-aware load.
 __device__ __forceinline__ uint32_t CptcVarLoadU32(const uint8_t* p) {
-  return __ldg(reinterpret_cast<const uint32_t*>(p));
+  return gguf_cuda::ReadU32Dev(p);
 }
 
 __device__ __forceinline__ void CptcVarLoadAndDecodePair(
