@@ -247,8 +247,10 @@ KvFormatCapsResult CheckCudaDynamicSparseAttention(const KvFormatCapsQuery& q) {
                            kDynamicSparseSummary);
       }
       const auto& w = *q.pair.window;
+      const auto copy_codec = ClassifyKvSideCodec(w.copy_format, kDataTypeBFloat16);
       if (w.sink_tokens != 128 || w.ring_tokens != 256 || w.read_distance != 224 || !w.k || !w.v ||
-          w.copy_format.encoding != KvEncoding::kNative || w.copy_format.element != KvLogicalType::kBFloat16) {
+          w.copy_format.encoding != KvEncoding::kNative || w.copy_format.element != KvLogicalType::kBFloat16 ||
+          copy_codec.kind != KvSideCodecKind::kBf16 || copy_codec.rotate_hadamard || copy_codec.rotate_rht) {
         return Unsupported("CPTC presets support only the 128,256,224,kv,bf16 recent-token window",
                            kDynamicSparseSummary);
       }

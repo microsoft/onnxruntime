@@ -1117,7 +1117,10 @@ inline std::string KvWindowToString(const KvRecentWindow& w) {
 inline bool ParseKvWindow(std::string_view spec, KvRecentWindow& out, std::string& err) {
   out = KvRecentWindow{};
   spec = detail::TrimSv(spec);
-  if (spec.empty()) return false;
+  if (spec.empty()) {
+    err = "Empty KV window spec (expected sink,ring,read,sides,copy_spec)";
+    return false;
+  }
   const auto parts = detail::SplitSv(spec, ',');
   if (parts.size() < 5) {
     err = "Invalid KV window spec (expected sink,ring,read,sides,copy_spec): '" + std::string(spec) + "'";
@@ -1125,19 +1128,33 @@ inline bool ParseKvWindow(std::string_view spec, KvRecentWindow& out, std::strin
   }
   if (!detail::ParseInt32(parts[0], out.sink_tokens) || out.sink_tokens < 0 ||
       !detail::ParseInt32(parts[1], out.ring_tokens) || out.ring_tokens <= 0 ||
-      !detail::ParseInt32(parts[2], out.read_distance) || out.read_distance < 0) {
-    err = "Invalid integer parameters in KV window spec: '" + std::string(spec) + "'";
+      !detail::ParseInt32(parts[2], out.read_distance) || out.read_distance < 0 ||
+      out.read_distance > out.ring_tokens) {
+    err = "Invalid integer parameters in KV window spec (require sink>=0, ring>0, 0<=read<=ring): '" +
+          std::string(spec) + "'";
     return false;
   }
   const std::string sides = detail::ToLowerCopy(detail::TrimSv(parts[3]));
-  out.k = (sides.find('k') != std::string::npos);
-  out.v = (sides.find('v') != std::string::npos);
-  if (!out.k && !out.v) {
-    err = "KV window sides must include 'k', 'v', or 'kv': '" + std::string(spec) + "'";
+  if (sides == "k") {
+    out.k = true;
+    out.v = false;
+  } else if (sides == "v") {
+    out.k = false;
+    out.v = true;
+  } else if (sides == "kv" || sides == "vk") {
+    out.k = true;
+    out.v = true;
+  } else {
+    err = "KV window sides must be 'k', 'v', or 'kv': '" + std::string(spec) + "'";
     return false;
   }
   const size_t copy_pos = static_cast<size_t>(parts[4].data() - spec.data());
-  if (!ParseKvFormat(spec.substr(copy_pos), out.copy_format, err)) return false;
+  const std::string_view copy_spec = detail::TrimSv(spec.substr(copy_pos));
+  if (copy_spec.empty()) {
+    err = "KV window copy_format cannot be empty: '" + std::string(spec) + "'";
+    return false;
+  }
+  if (!ParseKvFormat(copy_spec, out.copy_format, err)) return false;
   if (out.copy_format.encoding != KvEncoding::kNative && out.copy_format.encoding != KvEncoding::kScalarLinear) {
     err = "KV window copy_format must use native or linear encoding";
     return false;

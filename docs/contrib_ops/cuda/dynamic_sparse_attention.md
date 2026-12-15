@@ -327,3 +327,42 @@ automatically bypass the streaming path with zero memory or launch overhead, all
   layer's hot cache via VRAM-to-VRAM copy before decode begins.
 - **Telemetry**: Setting `ORT_DSA_KV_STREAM_LOG=1` (or `ORT_QMOE_SHARED_RESIDENT_LOG=1`) logs per-layer hot-cache lookups,
   PCIe H2D block misses, hit rate, prefill staged blocks, and overflow status on session teardown.
+
+## Runtime dynamic KV formats (`k8v4`, `nvfp4_g16`, `k4v4_cptc`, `k4v2_cptc`)
+
+`KvCacheLayoutTransformer` rewrites `DynamicSparseAttention` nodes on CUDA (`attention_mode="selected_only"`,
+`selected_kv_source="main"`, `head_size in {32, 64, 128, 256}`) when configured via `session.kv_cache.preset`
+(or explicit `session.kv_cache.format_k` / `format_v` / `window`). Dynamic KV formats require device-resident caches
+(host-mapped KV streaming is not used).
+
+| Preset (alias) | Key storage (`D = 256`) | Value storage (`D = 256`) | Side plane (`D = 256`) | Recent window | Bytes / token (`10L, Hkv=2`) |
+| :--- | :--- | :--- | :--- | :--- | ---: |
+| `k8v4` (`fp8k_nvfp4v`) | `fp8e4m3 [..., 256]` + Hadamard | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | K: `fp16 [..., 1]`, V: `uint8 [..., 16]` | none | `8,040 B` |
+| `nvfp4_g16` | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | K/V: `uint8 [..., 16]` (FP8 G16) | none | `5,760 B` |
+| `k4v4_cptc` (`sealkv_k4v4`) | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `5,600 B` |
+| `k4v2_cptc` (`sealkv_k4v2`) | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `4,320 B` |
+
+### SealKV CPTC (`k4v4_cptc` / `k4v2_cptc`) pipeline
+
+Implemented in [dynamic_sparse_attention_cptc.cuh](../../../onnxruntime/contrib_ops/cuda/bert/dynamic_sparse_attention_cptc.cuh)
+and [kv_cache_codecs.cuh](../../../onnxruntime/contrib_ops/cuda/bert/kv_cache_codecs.cuh) following
+*SealKV: Accurate Low-Bit KV Compression for Faster LLM Inference* (`arXiv:2612.02036`):
+
+1. **Seed-0 Randomized Hadamard Transform (RHT):** Balanced sign mask + normalized Sylvester Hadamard over `head_size`
+   applied to K/V before sealing and to Q once per CTA; a single inverse RHT is applied to the attention output.
+2. **BF16 Recent Window (`session.kv_cache.window = "128,256,224,kv,native;elem=bf16"`):** Kernel-private device buffers
+   (`DsaCptcDenseCacheState`) keep the first `128` sink tokens and a `256`-token ring buffer in rotated BF16. Blocks of
+   `16` tokens are sealed once `total_length - 224` advances past a 16-token boundary; `sealed_end[batch]` resets on
+   device when `write_pos == 0` with zero host synchronization (CUDA-graph safe).
+3. **Block-Mean Subtraction (BMS) + `L=10` Circular Viterbi Sealing:** Each 16-token block stores 16 FP16 residual scales
+   (`32 B`), a shared per-channel INT4 offset-binary mean (`128 B` at `D = 256`), and an FP16 mean scale + flag (`4 B`),
+   padded to `192 B` (`12 B/row`) so `cache_capacity % 4 == 0` keeps every block 16-byte aligned. Residuals are encoded
+   via FP16 `__half2` SIMD centered-boundary tail-biting Viterbi over the fixed `L = 10` (`a0 = 0x39C0`, `a1 = 0x4E00`,
+   E2M5 bias-1) 1,024-entry Gaussian codebook (`DsaCptcSealBlocksKernel` for `b = 4`, `DsaCptcSealBlocks2BitKernel` for
+   `b = 2` with automatic 2-warp fallback on SM75 64 KiB opt-in shared memory).
+4. **BF16 Tensor-Core Attention & Fallback:** On SM80+ with `head_size == 256`, `BFloat16` activations, `head_sink == nullptr`,
+   `smooth_softmax == 0`, and `cache_capacity % 4 == 0`, `DynamicSparseAttentionCptcTcKernel` executes BF16 `m16n8k16`
+   prefill (`kCandTile = 64`) and split-K decode (`kCandTile = 32`) with warp-0 run-length deduplicated factored BMS
+   means, fused per-token residual scales, and 4× bank-replicated 32-bit LUT + IMAD packing. Setting
+   `ORT_DSA_DYNAMIC_KV_REF=1` (or using non-256 `head_size`, FP16/FP32 activations, or `head_sink`) dispatches to the
+   exact FP32 `DsaCptcReferenceKernel`.

@@ -3102,7 +3102,7 @@ Status LaunchDynamicSparseAttention(
     if (parameters.attention_mode != DynamicSparseAttentionMode::kSelectedOnly ||
         parameters.selected_kv_source != DynamicSparseAttentionKvSource::kMain) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                             "DynamicSparseAttention dynamic KV formats (k8v4, nvfp4_g16, k4v4_cptc) support only "
+                             "DynamicSparseAttention dynamic KV formats (k8v4, nvfp4_g16, k4v4_cptc, k4v2_cptc) support only "
                              "attention_mode='selected_only' with selected_kv_source='main'.");
     }
     const int64_t total_slots =
@@ -3182,7 +3182,32 @@ Status LaunchDynamicSparseAttention(
       auto launch_cptc_append_seal = [&](auto hd_tag) -> Status {
         constexpr int kHD = decltype(hd_tag)::value;
         constexpr size_t kSealSmem = dsa_cptc::SealBlocksSharedBytes<kHD>();
-        constexpr size_t kSeal2Smem = dsa_cptc::SealBlocks2BitSharedBytes<kHD>();
+        constexpr size_t kSeal2Smem4 = dsa_cptc::SealBlocks2BitSharedBytes<kHD, 4>();
+        constexpr size_t kSeal2Smem2 = dsa_cptc::SealBlocks2BitSharedBytes<kHD, 2>();
+        const size_t max_optin_smem = static_cast<size_t>(
+            std::max<size_t>(device_prop.sharedMemPerBlock, device_prop.sharedMemPerBlockOptin));
+        auto launch_seal_v2 = [&](auto from_prefill_tag, const dim3& grid,
+                                  const __nv_bfloat16* rot_v) -> Status {
+          constexpr bool kFromPrefill = decltype(from_prefill_tag)::value;
+          if (kSeal2Smem4 <= max_optin_smem) {
+            auto seal_v2 = dsa_cptc::DsaCptcSealBlocks2BitKernel<kHD, kFromPrefill, 4>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                seal_v2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSeal2Smem4)));
+            seal_v2<<<grid, 128, kSeal2Smem4, stream>>>(
+                rot_v, dense,
+                reinterpret_cast<uint8_t*>(data.present_value), reinterpret_cast<uint8_t*>(data.value_side),
+                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
+          } else {
+            auto seal_v2 = dsa_cptc::DsaCptcSealBlocks2BitKernel<kHD, kFromPrefill, 2>;
+            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
+                seal_v2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSeal2Smem2)));
+            seal_v2<<<grid, 64, kSeal2Smem2, stream>>>(
+                rot_v, dense,
+                reinterpret_cast<uint8_t*>(data.present_value), reinterpret_cast<uint8_t*>(data.value_side),
+                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
+          }
+          return CUDA_CALL(cudaGetLastError());
+        };
         if (parameters.sequence_length > 8) {
           ORT_RETURN_IF_NOT(data.attention_workspace != nullptr,
                             "DynamicSparseAttention: CPTC prefill requires rotated-chunk workspace.");
@@ -3230,14 +3255,7 @@ Status LaunchDynamicSparseAttention(
                 data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
             CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
-            auto seal_v2 = dsa_cptc::DsaCptcSealBlocks2BitKernel<kHD, true>;
-            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
-                seal_v2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSeal2Smem)));
-            seal_v2<<<seal_grid_1, 128, kSeal2Smem, stream>>>(
-                chunk_rot_v, dense,
-                reinterpret_cast<uint8_t*>(data.present_value), reinterpret_cast<uint8_t*>(data.value_side),
-                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
-            CUDA_RETURN_IF_ERROR(cudaGetLastError());
+            ORT_RETURN_IF_ERROR(launch_seal_v2(std::true_type{}, seal_grid_1, chunk_rot_v));
           }
 
           const int copy_count = std::min(parameters.sequence_length, kDsaCptcRingTokens);
@@ -3276,14 +3294,7 @@ Status LaunchDynamicSparseAttention(
                 data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
             CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
-            auto seal_v2 = dsa_cptc::DsaCptcSealBlocks2BitKernel<kHD, false>;
-            CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
-                seal_v2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSeal2Smem)));
-            seal_v2<<<seal_grid_1, 128, kSeal2Smem, stream>>>(
-                nullptr, dense,
-                reinterpret_cast<uint8_t*>(data.present_value), reinterpret_cast<uint8_t*>(data.value_side),
-                data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
-            CUDA_RETURN_IF_ERROR(cudaGetLastError());
+            ORT_RETURN_IF_ERROR(launch_seal_v2(std::false_type{}, seal_grid_1, nullptr));
           }
 
           dsa_cptc::DsaCptcAppendRingSinkKernel<T, kHD><<<append_grid, 64, 0, stream>>>(
@@ -3344,7 +3355,7 @@ Status LaunchDynamicSparseAttention(
         parameters.head_size == dsa_dynamic_kv::kDynHeadDim &&
         parameters.attention_mode == DynamicSparseAttentionMode::kSelectedOnly &&
         parameters.selected_kv_source == DynamicSparseAttentionKvSource::kMain &&
-        !parameters.use_smooth_softmax && parameters.max_selected > 0 &&
+        data.head_sink == nullptr && !parameters.use_smooth_softmax && parameters.max_selected > 0 &&
         parameters.num_heads / parameters.kv_num_heads <= dsa_dynamic_kv::kDynMaxGroup &&
         IsAligned(data.present_key, 16) && IsAligned(data.present_value, 16) &&
         IsAligned(data.value_side, 16) &&

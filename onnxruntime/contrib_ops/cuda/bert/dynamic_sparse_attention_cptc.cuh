@@ -83,6 +83,18 @@ __device__ __forceinline__ uint32_t PackBf16Imad(uint32_t lo, uint32_t hi) {
   return out;
 }
 
+__device__ __forceinline__ uint32_t WarpReduceMinU32(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  return __reduce_min_sync(0xffffffffu, v);
+#else
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    v = min(v, __shfl_xor_sync(0xffffffffu, v, off));
+  }
+  return v;
+#endif
+}
+
 // Pack two INT4 offset-binary nibbles as exact BF16 (128 + u) without subtracting 136 (cancelled after MMA).
 __device__ __forceinline__ uint32_t Int4OffsetByteToBf162Plus128(uint8_t byte) {
   return (0x4300u | (static_cast<uint32_t>(byte) & 0xFu)) |
@@ -518,11 +530,11 @@ __global__ void __launch_bounds__(128, 2) DsaCptcSealBlocksKernel(
       viterbi_step(w_norm[d], w_warm_bp + d * 32);
     }
 
-    // Warp-parallel argmin over all 64 states via __reduce_min_sync.
+    // Warp-parallel argmin over all 64 states.
     const uint32_t k0 = (static_cast<uint32_t>(__half_as_ushort(w_cost[lane])) << 6) | static_cast<uint32_t>(lane);
     const uint32_t k1 =
         (static_cast<uint32_t>(__half_as_ushort(w_cost[lane + 32])) << 6) | static_cast<uint32_t>(lane + 32);
-    const int best_s = static_cast<int>(__reduce_min_sync(0xffffffffu, min(k0, k1)) & 63u);
+    const int best_s = static_cast<int>(WarpReduceMinU32(min(k0, k1)) & 63u);
 
     int s_star = 0;
     if (lane == 0) {
@@ -572,22 +584,24 @@ __global__ void __launch_bounds__(128, 2) DsaCptcSealBlocksKernel(
 }
 
 // ---- Fused SealKV 2-Bit V Block Sealer: BMS INT4 Mean + Residual Std + L=10 b=2 Tail-Biting Viterbi ----
-// One CTA (128 threads = 4 warps) seals one 16-token V block for one (batch, kv_head) -> 4 rows/warp.
+// One CTA (32 * kWarps threads; kWarps=4 on SM80+ opt-in SMEM, kWarps=2 fallback on SM75 64 KiB SMEM)
+// seals one 16-token V block for one (batch, kv_head).
 // 256 trellis states x 4 predecessors = 1024 transitions/dim (same work as 4-bit, 8 states/lane in 4 half2 pairs).
-// Dynamic shared memory layout (79,104 B at head_dim=256 -> fits Ada SM 8.9 100 KiB SMEM; sWarmBp aliases sBp).
+// Dynamic shared memory layout: 79,104 B for kWarps=4 (44,160 B for kWarps=2) at head_dim=256 (sWarmBp aliases sBp).
 
-template <int kHeadDim>
+template <int kHeadDim, int kWarps = 4>
 constexpr size_t SealBlocks2BitSharedBytes() {
+  static_assert(kWarps == 2 || kWarps == 4, "kWarps must be 2 or 4");
   return static_cast<size_t>(kDsaCptcBlockSize) * kHeadDim * sizeof(__nv_bfloat16) +  // sBlock (8192 B)
          static_cast<size_t>(kHeadDim) * sizeof(float) +                              // sMuHat (1024 B)
-         static_cast<size_t>(4) * kHeadDim * sizeof(__half) +                         // sNorm  (2048 B)
-         static_cast<size_t>(4) * 256 * sizeof(__half) +                              // sCost  (2048 B)
-         static_cast<size_t>(4) * kHeadDim * 64 * sizeof(uint8_t) +                   // sBp / sWarmBp alias (65536 B)
-         static_cast<size_t>(4) * (kHeadDim / 4) * sizeof(uint8_t);                   // sPack  (256 B)
+         static_cast<size_t>(kWarps) * kHeadDim * sizeof(__half) +                    // sNorm
+         static_cast<size_t>(kWarps) * 256 * sizeof(__half) +                         // sCost
+         static_cast<size_t>(kWarps) * kHeadDim * 64 * sizeof(uint8_t) +              // sBp / sWarmBp alias
+         static_cast<size_t>(kWarps) * (kHeadDim / 4) * sizeof(uint8_t);              // sPack
 }
 
-template <int kHeadDim, bool kFromPrefill>
-__global__ void __launch_bounds__(128, 1) DsaCptcSealBlocks2BitKernel(
+template <int kHeadDim, bool kFromPrefill, int kWarps = 4>
+__global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
     const __nv_bfloat16* __restrict__ chunk_rot_v,
     DsaCptcDenseCache dense,
     uint8_t* __restrict__ present_value,
@@ -596,6 +610,8 @@ __global__ void __launch_bounds__(128, 1) DsaCptcSealBlocks2BitKernel(
     int sequence_length,
     int kv_num_heads,
     int capacity) {
+  static_assert(kWarps == 2 || kWarps == 4, "kWarps must be 2 or 4");
+  constexpr int kThreads = 32 * kWarps;
   const int batch = static_cast<int>(blockIdx.z);
   const int kv_head = static_cast<int>(blockIdx.y);
 
@@ -617,9 +633,9 @@ __global__ void __launch_bounds__(128, 1) DsaCptcSealBlocks2BitKernel(
   __nv_bfloat16* sBlock = reinterpret_cast<__nv_bfloat16*>(smem_raw);
   float* sMuHat = reinterpret_cast<float*>(sBlock + kDsaCptcBlockSize * kHeadDim);
   __half* sNorm = reinterpret_cast<__half*>(sMuHat + kHeadDim);
-  __half* sCost = reinterpret_cast<__half*>(sNorm + 4 * kHeadDim);
-  uint8_t* sBp = reinterpret_cast<uint8_t*>(sCost + 4 * 256);
-  uint8_t* sPack = sBp + 4 * kHeadDim * 64;
+  __half* sCost = reinterpret_cast<__half*>(sNorm + kWarps * kHeadDim);
+  uint8_t* sBp = reinterpret_cast<uint8_t*>(sCost + kWarps * 256);
+  uint8_t* sPack = sBp + kWarps * kHeadDim * 64;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -631,7 +647,7 @@ __global__ void __launch_bounds__(128, 1) DsaCptcSealBlocks2BitKernel(
   const __nv_bfloat16* chunk_base = kFromPrefill ? (chunk_rot_v + bh * sequence_length * kHeadDim) : nullptr;
 
   // Step 1: Gather 16 rotated BF16 V rows into sBlock.
-  for (int i = tid; i < kDsaCptcBlockSize * kHeadDim; i += 128) {
+  for (int i = tid; i < kDsaCptcBlockSize * kHeadDim; i += kThreads) {
     const int t = i / kHeadDim;
     const int d = i - t * kHeadDim;
     const int pos = b_start + t;
@@ -655,7 +671,7 @@ __global__ void __launch_bounds__(128, 1) DsaCptcSealBlocks2BitKernel(
   uint8_t* blk_side = value_side + kv_head_slots * kSideExt + static_cast<int64_t>(blk_idx) * kBlockSideBytes;
 
   float local_max = 0.0f;
-  for (int d = tid; d < kHeadDim; d += 128) {
+  for (int d = tid; d < kHeadDim; d += kThreads) {
     float s0 = __bfloat162float(sBlock[0 * kHeadDim + d]) + __bfloat162float(sBlock[1 * kHeadDim + d]);
     float s1 = __bfloat162float(sBlock[2 * kHeadDim + d]) + __bfloat162float(sBlock[3 * kHeadDim + d]);
     float s2 = __bfloat162float(sBlock[4 * kHeadDim + d]) + __bfloat162float(sBlock[5 * kHeadDim + d]);
@@ -669,16 +685,19 @@ __global__ void __launch_bounds__(128, 1) DsaCptcSealBlocks2BitKernel(
     local_max = fmaxf(local_max, fabsf(mu));
   }
   local_max = KvWarpMax(local_max);
-  __shared__ float sWarpMax[4];
+  __shared__ float sWarpMax[kWarps];
   if (lane == 0) sWarpMax[warp] = local_max;
   __syncthreads();
-  const float max_abs = fmaxf(fmaxf(sWarpMax[0], sWarpMax[1]), fmaxf(sWarpMax[2], sWarpMax[3]));
+  float max_abs = fmaxf(sWarpMax[0], sWarpMax[1]);
+  if constexpr (kWarps == 4) {
+    max_abs = fmaxf(max_abs, fmaxf(sWarpMax[2], sWarpMax[3]));
+  }
   const __half m_h = __float2half_rn(max_abs > 0.0f ? (max_abs / 7.0f) : 0.0f);
   const float m_rep = __half2float(m_h);
   const float inv_m = m_rep > 0.0f ? (1.0f / m_rep) : 0.0f;
 
   uint8_t* u_dst = blk_side + kDsaCptcBlockSize * 2;
-  for (int b = tid; b < kHeadDim / 2; b += 128) {
+  for (int b = tid; b < kHeadDim / 2; b += kThreads) {
     const float mu0 = sMuHat[2 * b];
     const float mu1 = sMuHat[2 * b + 1];
     const int u0 = inv_m > 0.0f ? max(0, min(15, __float2int_rn(mu0 * inv_m) + 8)) : 8;
@@ -772,7 +791,7 @@ __global__ void __launch_bounds__(128, 1) DsaCptcSealBlocks2BitKernel(
     __syncwarp();
   };
 
-  for (int t = warp; t < kDsaCptcBlockSize; t += 4) {
+  for (int t = warp; t < kDsaCptcBlockSize; t += kWarps) {
     const __nv_bfloat16* row_bf = sBlock + t * kHeadDim;
     float e[R];
     float sum_e = 0.0f;
@@ -830,7 +849,7 @@ __global__ void __launch_bounds__(128, 1) DsaCptcSealBlocks2BitKernel(
       local_best = min(local_best, (static_cast<uint32_t>(__half_as_ushort(w_cost[sa])) << 8) | static_cast<uint32_t>(sa));
       local_best = min(local_best, (static_cast<uint32_t>(__half_as_ushort(w_cost[sb])) << 8) | static_cast<uint32_t>(sb));
     }
-    const int best_s = static_cast<int>(__reduce_min_sync(0xffffffffu, local_best) & 255u);
+    const int best_s = static_cast<int>(WarpReduceMinU32(local_best) & 255u);
 
     int s_star = 0;
     if (lane == 0) {

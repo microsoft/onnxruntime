@@ -130,36 +130,74 @@ struct DsaKvHotCacheState {
 };
 
 struct DsaCptcDenseCacheState {
+  struct RetiredAllocation {
+    int device_id = -1;
+    DsaCptcDenseCache cache{};
+  };
+
   int device_id = -1;
   int allocated_batch = 0;
   int allocated_kv_heads = 0;
   int allocated_head_size = 0;
+  bool used_in_capture = false;
   DsaCptcDenseCache cache{};
+  std::vector<RetiredAllocation> retired;
 
-  void Release() noexcept {
+  static void FreeCache(int dev_id, DsaCptcDenseCache& c) noexcept {
     int prev = 0;
-    const bool restore = (device_id >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != device_id);
-    if (restore) static_cast<void>(cudaSetDevice(device_id));
+    const bool restore = (dev_id >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != dev_id);
+    if (restore) static_cast<void>(cudaSetDevice(dev_id));
     auto safe_free = [](void*& p) {
       if (p != nullptr) {
         if (cudaFree(p) != cudaSuccess) static_cast<void>(cudaGetLastError());
         p = nullptr;
       }
     };
-    safe_free(cache.sink_key);
-    safe_free(cache.sink_value);
-    safe_free(cache.ring_key);
-    safe_free(cache.ring_value);
-    void* se = cache.sealed_end;
+    safe_free(c.sink_key);
+    safe_free(c.sink_value);
+    safe_free(c.ring_key);
+    safe_free(c.ring_value);
+    void* se = c.sealed_end;
     safe_free(se);
-    cache.sealed_end = nullptr;
-    allocated_batch = 0;
-    allocated_kv_heads = 0;
-    allocated_head_size = 0;
+    c.sealed_end = nullptr;
     if (restore) static_cast<void>(cudaSetDevice(prev));
   }
 
-  ~DsaCptcDenseCacheState() { Release(); }
+  void ReleaseCurrent() noexcept {
+    FreeCache(device_id, cache);
+    allocated_batch = 0;
+    allocated_kv_heads = 0;
+    allocated_head_size = 0;
+    used_in_capture = false;
+  }
+
+  void RetireOrReleaseCurrent() noexcept {
+    if (cache.sink_key == nullptr) {
+      ReleaseCurrent();
+      return;
+    }
+    if (used_in_capture) {
+      // Buffers referenced by a captured CUDA graph must remain valid until kernel destruction.
+      retired.push_back(RetiredAllocation{device_id, cache});
+      cache = DsaCptcDenseCache{};
+      allocated_batch = 0;
+      allocated_kv_heads = 0;
+      allocated_head_size = 0;
+      used_in_capture = false;
+    } else {
+      ReleaseCurrent();
+    }
+  }
+
+  void ReleaseAll() noexcept {
+    ReleaseCurrent();
+    for (auto& r : retired) {
+      FreeCache(r.device_id, r.cache);
+    }
+    retired.clear();
+  }
+
+  ~DsaCptcDenseCacheState() { ReleaseAll(); }
 };
 
 namespace {
@@ -701,7 +739,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     } else {
       ORT_RETURN_IF_NOT(past_key->IsDataType<uint8_t>() && past_value->IsDataType<uint8_t>() &&
                             key_scale->IsDataType<uint8_t>() && value_scale->IsDataType<uint8_t>(),
-                        "DynamicSparseAttention: nvfp4_g16 / k4v4_cptc require uint8 past_key, past_value, key_side, value_side.");
+                        "DynamicSparseAttention: nvfp4_g16 / k4v4_cptc / k4v2_cptc require uint8 past_key, past_value, key_side, value_side.");
     }
     ORT_RETURN_IF_NOT((query->IsDataType<T>() || query_fp16) &&
                           (key == nullptr || key->IsDataType<T>() || key_fp16) &&
@@ -1272,21 +1310,26 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     }
   }
 
+  std::unique_lock<std::mutex> cptc_lock;
   if (IsDsaCptcMode(dynamic_kv_mode_)) {
-    std::lock_guard<std::mutex> lock(hot_cache_mutex_);
+    cptc_lock = std::unique_lock<std::mutex>(hot_cache_mutex_);
     if (!cptc_dense_state_) {
       cptc_dense_state_ = std::make_unique<DsaCptcDenseCacheState>();
     }
     auto& st = *cptc_dense_state_;
-    if (st.cache.sink_key == nullptr || st.allocated_batch < parameters.batch_size ||
+    int dev_id = 0;
+    CUDA_RETURN_IF_ERROR(cudaGetDevice(&dev_id));
+    if (st.cache.sink_key == nullptr || st.device_id != dev_id || st.allocated_batch < parameters.batch_size ||
         st.allocated_kv_heads != parameters.kv_num_heads || st.allocated_head_size != parameters.head_size) {
       ORT_RETURN_IF_NOT(stream_cap_status == cudaStreamCaptureStatusNone,
                         "DynamicSparseAttention: cannot allocate or resize SealKV sink/ring buffers during CUDA graph capture.");
-      int dev_id = 0;
-      CUDA_RETURN_IF_ERROR(cudaGetDevice(&dev_id));
-      const int alloc_batch = std::max(st.allocated_batch, parameters.batch_size);
+      const int alloc_batch = (st.device_id == dev_id && st.allocated_kv_heads == parameters.kv_num_heads &&
+                               st.allocated_head_size == parameters.head_size)
+                                  ? std::max(st.allocated_batch, parameters.batch_size)
+                                  : parameters.batch_size;
+      // Release or retire existing allocation on its original device_id BEFORE switching device_id.
+      st.RetireOrReleaseCurrent();
       st.device_id = dev_id;
-      st.Release();
       const size_t sink_bytes = SafeInt<size_t>(alloc_batch) * parameters.kv_num_heads *
                                 kDsaCptcSinkTokens * parameters.head_size * sizeof(BFloat16);
       const size_t ring_bytes = SafeInt<size_t>(alloc_batch) * parameters.kv_num_heads *
@@ -1295,7 +1338,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       auto alloc_or_fail = [&](void** ptr, size_t bytes) -> Status {
         const cudaError_t err = cudaMalloc(ptr, bytes);
         if (err != cudaSuccess) {
-          st.Release();
+          st.ReleaseCurrent();
           return CUDA_CALL(err);
         }
         return Status::OK();
@@ -1318,6 +1361,9 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       std::vector<int32_t> init_sealed(static_cast<size_t>(alloc_batch), kDsaCptcSinkTokens);
       CUDA_RETURN_IF_ERROR(
           cudaMemcpyAsync(st.cache.sealed_end, init_sealed.data(), sealed_bytes, cudaMemcpyHostToDevice, stream));
+    }
+    if (stream_cap_status != cudaStreamCaptureStatusNone) {
+      st.used_in_capture = true;
     }
     data.cptc_dense_cache = &st.cache;
   }
