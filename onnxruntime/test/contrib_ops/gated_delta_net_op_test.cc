@@ -1729,7 +1729,7 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16PrecisionBf16MatchesReference) {
       EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
 
   for (int ratio : {1, 2, 3, 4}) {
-    for (int total : {17, 64, 149}) {
+    for (int total : {33, 64, 149}) {
       for (bool with_state : {false, true}) {
         SCOPED_TRACE("ratio=" + std::to_string(ratio) + " total=" + std::to_string(total) +
                      " with_state=" + std::to_string(with_state));
