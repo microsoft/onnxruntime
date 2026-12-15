@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(kUnionThreads) DynamicSparseAttentionBuildUnio
           const uint32_t bit = 1u << (8 * (idx & 3) + w);
           const uint32_t old = atomicOr(&tile.blocks[r].membership, bit);
           if ((old & bit) != 0u) {
-            has_dup = 1;
+            atomicExch(&has_dup, 1);
           }
         }
       }

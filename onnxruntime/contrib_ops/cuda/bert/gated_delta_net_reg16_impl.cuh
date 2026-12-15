@@ -23,6 +23,7 @@
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
 #include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -126,8 +127,21 @@ __device__ __forceinline__ void MmaBf16(float (&c)[4], uint32_t a0, uint32_t a1,
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+__device__ __forceinline__ uint32_t ToTf32(uint32_t fp32_bits) {
+  uint32_t r;
+  asm("cvt.rna.tf32.f32 %0, %1;\n" : "=r"(r) : "f"(__uint_as_float(fp32_bits)));
+  return r;
+}
+
+// Operands are raw FP32 bit patterns; round them to TF32 (cvt.rna) before the .tf32 MMA.
 __device__ __forceinline__ void MmaTf32(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                         uint32_t b0, uint32_t b1) {
+  a0 = ToTf32(a0);
+  a1 = ToTf32(a1);
+  a2 = ToTf32(a2);
+  a3 = ToTf32(a3);
+  b0 = ToTf32(b0);
+  b1 = ToTf32(b1);
   asm volatile(
       "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -654,6 +668,16 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
 #endif
 }
 
+// Whether the image loaded on the current device has the SM80+ implementation (m16n8k16 bf16, m16n8k8 tf32,
+// mbarrier) of the Reg16 kernels. Probed once per device.
+inline bool Reg16KernelImageReady() {
+  static onnxruntime::cuda::CudaPerDeviceFlag sm80_image;
+  return sm80_image.Get([](int /*device*/) {
+    return onnxruntime::cuda::KernelImagesAtLeast(80, GatedDeltaNetReg16PrepareKernel<2>,
+                                                  GatedDeltaNetReg16ScanKernel<32>);
+  });
+}
+
 inline bool CanUseReg16Split(const Descriptor& desc, const Plan& plan, const VariantPack<__nv_bfloat16>& pack) {
   static const bool enabled = onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_GDN_REG16_PREFILL", 1) != 0;
   if (!enabled) return false;
@@ -666,19 +690,11 @@ inline bool CanUseReg16Split(const Descriptor& desc, const Plan& plan, const Var
   if (g < 1 || g > 4) return false;
   if (desc.sm_major < 8 || pack.workspace == nullptr) return false;
   if ((reinterpret_cast<uintptr_t>(pack.value) & 15u) != 0 ||
-      (reinterpret_cast<uintptr_t>(pack.workspace) & 15u) != 0) {
+      (reinterpret_cast<uintptr_t>(pack.workspace) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(pack.output) & 3u) != 0) {
     return false;
   }
-  // Check compiled kernel image supports SM80+ (m16n8k16 bf16, m16n8k8 tf32, mbarrier).
-  static const bool cached_ok = []() {
-    cudaFuncAttributes a1{}, a2{};
-    const bool ok =
-        cudaFuncGetAttributes(&a1, GatedDeltaNetReg16PrepareKernel<2>) == cudaSuccess && a1.ptxVersion >= 80 &&
-        cudaFuncGetAttributes(&a2, GatedDeltaNetReg16ScanKernel<32>) == cudaSuccess && a2.ptxVersion >= 80;
-    if (!ok) (void)cudaGetLastError();
-    return ok;
-  }();
-  if (!cached_ok) return false;
+  if (!Reg16KernelImageReady()) return false;
   // Require enough workspace for at least 1 chunk + optional carry.
   const size_t per_chunk =
       static_cast<size_t>(desc.batch) * (static_cast<size_t>(desc.num_heads_k) * sizeof(QkChunk) +
@@ -739,15 +755,10 @@ inline Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& 
 
   constexpr int kDV = 32;
   constexpr size_t kScanSmem = sizeof(ScanShared<kDV>);
-  static std::once_flag scan_attr_flag;
-  static cudaError_t scan_attr_err = cudaSuccess;
-  std::call_once(scan_attr_flag, []() {
-    scan_attr_err = cudaFuncSetAttribute(GatedDeltaNetReg16ScanKernel<kDV>,
-                                         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kScanSmem));
-  });
-  if (scan_attr_err != cudaSuccess) {
-    return CUDA_CALL(scan_attr_err);
-  }
+  // The attribute is per device, so set it on every launch rather than caching it process-wide.
+  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaFuncSetAttribute(GatedDeltaNetReg16ScanKernel<kDV>,
+                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                     static_cast<int>(kScanSmem))));
 
   const int g = desc.num_heads_v / desc.num_heads_k;
   const dim3 scan_grid(desc.batch, desc.num_heads_v, kS / kDV);

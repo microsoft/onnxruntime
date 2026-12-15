@@ -1719,6 +1719,42 @@ TEST(GatedDeltaNetTest, ChunkedSplit_FusedActivationsMatchReference) {
   RunCase(g, options, MakeInputs(g, 137), 3e-2f, 3e-2f);
 }
 
+// BFloat16 I/O with the chunked_split engine and BF16 precision "bf16" on head size 128 is the configuration that
+// dispatches to the Reg16 split prefill (16-token chunks, 4-stage scan ring) on SM80+. Covers GQA ratios 1-4, partial
+// last chunks, zero and nonzero initial state, enough chunks to wrap the ring (and its mbarrier parity) more than
+// once, and uniform and ragged batches.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16PrecisionBf16MatchesReference) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  for (int ratio : {1, 2, 3, 4}) {
+    for (int total : {17, 64, 149}) {
+      for (bool with_state : {false, true}) {
+        SCOPED_TRACE("ratio=" + std::to_string(ratio) + " total=" + std::to_string(total) +
+                     " with_state=" + std::to_string(with_state));
+        Geometry g{total, 1, 1, ratio, kDim, kDim};
+        Inputs in = MakeInputs(g, static_cast<uint32_t>(1000 + 10 * ratio + total), with_state);
+        if (!with_state) in.cu_seqlens = {0, total};  // batch cannot be inferred from a missing state
+        RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f);
+      }
+    }
+  }
+
+  {
+    SCOPED_TRACE("uniform batch");
+    Geometry g{298, 2, 2, 8, kDim, kDim};
+    RunTypedCase<BFloat16>(g, Options{}, MakeInputs(g, 1201), 3e-2f, 3e-2f);
+  }
+  {
+    SCOPED_TRACE("ragged batch");
+    Geometry g{200, 3, 1, 3, kDim, kDim};
+    Inputs in = MakeInputs(g, 1202);
+    in.cu_seqlens = {0, 17, 150, 200};
+    RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Recurrent engine (decode / MTP verify): T below the plan threshold.
 // ---------------------------------------------------------------------------

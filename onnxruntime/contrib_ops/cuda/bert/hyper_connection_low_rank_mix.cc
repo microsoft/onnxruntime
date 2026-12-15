@@ -53,6 +53,17 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
                     ? onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_HYPER_CONNECTION_HC8", false)
                     : hc8_cfg == "1";
   hc8_noncluster_ = onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_NONCLUSTER", 0) != 0;
+  // The fused hc8 up prefill path additionally quantizes the down activations to INT8 (one FP32 scale per row), so
+  // it is opt-in on top of hc8: session config ep.cuda.hyper_connection_hc8_fused_up ("0" or "1"), else
+  // ORT_HC8_FUSED_UP_PREFILL (default off).
+  const std::string fused_up_cfg =
+      info.GetConfigOptions().GetConfigOrDefault("ep.cuda.hyper_connection_hc8_fused_up", "");
+  ORT_ENFORCE(fused_up_cfg.empty() || fused_up_cfg == "0" || fused_up_cfg == "1",
+              "ep.cuda.hyper_connection_hc8_fused_up must be \"0\" or \"1\", got \"", fused_up_cfg, "\"");
+  enable_hc8_fused_up_ =
+      fused_up_cfg.empty()
+          ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL", 0) != 0
+          : fused_up_cfg == "1";
 }
 
 template <typename T>
@@ -296,13 +307,14 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   // Fused INT8 TC (m16n8k32) hc8 up + PreMix + InjectPostGate: avoids dequantizing up_q8 and eliminates
   // the [rows, 4*H] up DRAM round-trip (~128 MiB per call at M=4096).
   if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
-    static const bool enable_fused_hc8_up =
-        ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL", 1) != 0;
-    const bool can_fuse_up = enable_fused_hc8_up &&
+    // The fused kernel also stores pre_output through half2/bfloat162, so it needs 4-byte alignment.
+    const bool pre_output_aligned = reinterpret_cast<uintptr_t>(tensors.pre_output) % 4 == 0;
+    const bool can_fuse_up = enable_hc8_fused_up_ &&
                              device_prop.major >= 8 &&
                              rows >= 64 && branches == 4 && (hidden == 2048 || hidden == 2560) &&
                              rank > 0 && rank <= 256 && (rank % 32) == 0 &&
-                             tensors.up_q8 != nullptr && aligned && !context->GetUseDeterministicCompute();
+                             tensors.up_q8 != nullptr && aligned && pre_output_aligned &&
+                             !context->GetUseDeterministicCompute() && HyperConnectionFusedHc8UpKernelImageReady();
     if (can_fuse_up) {
       // Run Norm + Down GEMM + ScaledSilu via the unfused prefix (up == nullptr signals fused up path).
       ORT_RETURN_IF_ERROR(LaunchHyperConnectionLowRankMixUnfused<CudaT>(

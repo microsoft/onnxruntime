@@ -2822,19 +2822,19 @@ Status LaunchQsaPackedSparseAttentionIndexer(
         merge_input, cumulative_sequence_lengths, past_sequence_lengths, position_ids, present_state_lengths,
         overflow_flags, key_stride, selected_indices, selected_counts, params);
   } else if (use_ragged_prefill) {
+    // The tensor-core scorer rounds query/key to BF16, which departs from the FP32 scoring contract of the op, so it
+    // is opt-in (ORT_PACKED_SPARSE_INDEXER_TC_SCORE=1, default off) and only used when the op already computes in
+    // BF16; FP32/FP16 always keep the exact scorer so their top-k selection is not perturbed by BF16 rounding.
     static const bool tc_score =
-        ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", true);
+        ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", false);
     static const bool warp_heads =
         ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", true);
-    // The tensor-core scorer rounds query/key to BF16, so it is only used when the op already computes in BF16;
-    // FP32/FP16 keep the exact scorer so their top-k selection is not perturbed by BF16 rounding.
     constexpr bool bf16_compute = std::is_same<T, __nv_bfloat16>::value;
     if (bf16_compute && tc_score && params.batch_size == 1 && params.total_tokens >= 64) {
-      static const bool tc_kernel_ready = []() {
-        cudaFuncAttributes attrs{};
-        return cudaFuncGetAttributes(&attrs, QsaRaggedPrefillScoreTcKernel<TState>) == cudaSuccess &&
-               attrs.ptxVersion >= 80;
-      }();
+      static onnxruntime::cuda::CudaPerDeviceFlag tc_sm80_image;
+      const bool tc_kernel_ready = tc_sm80_image.Get([](int /*device*/) {
+        return onnxruntime::cuda::KernelImagesAtLeast(80, QsaRaggedPrefillScoreTcKernel<TState>);
+      });
       if (tc_kernel_ready) {
         const int tc_blocks = static_cast<int>(std::min<int64_t>((params.total_tokens + 15) / 16, kSaiMaxGridDimX));
         QsaRaggedPrefillScoreTcKernel<TState><<<tc_blocks, 128, 0, stream>>>(

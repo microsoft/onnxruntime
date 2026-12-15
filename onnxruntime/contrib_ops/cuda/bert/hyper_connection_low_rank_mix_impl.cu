@@ -34,6 +34,7 @@
 #include "core/providers/cuda/cu_inc/cub.cuh"
 #include "core/providers/cuda/cu_inc/cuda_type_helper.cuh"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 
 // Include env_var_utils.h after cuda_common.h: the latter transitively pulls in provider_api.h,
 // which defines SHARED_PROVIDER and suppresses env_var_utils.h's own logging.h include.
@@ -4210,6 +4211,14 @@ __global__ void FinalizePostGateKernel(const float* __restrict__ gate_accum, T* 
 }
 
 }  // namespace
+
+bool HyperConnectionFusedHc8UpKernelImageReady() {
+  static onnxruntime::cuda::CudaPerDeviceFlag sm80_image;
+  return sm80_image.Get([](int /*device*/) {
+    return onnxruntime::cuda::KernelImagesAtLeast(80, FusedHcUpPreMixInjectHc8Kernel<half, 2048>,
+                                                  FusedHcUpPreMixInjectHc8Kernel<__nv_bfloat16, 2048>);
+  });
+}
 
 size_t HyperConnectionLowRankMixFusedHc8UpScratchBytes(const HyperConnectionLowRankMixConfig& config) {
   const size_t rows = static_cast<size_t>(config.rows);
