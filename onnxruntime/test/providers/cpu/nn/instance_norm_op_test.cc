@@ -552,9 +552,54 @@ TEST(InstanceNormalizationOpTest, InstanceNormWebGpu_TwoStage_LargeMeanVarianceA
 
   // Near-constant FP32 inputs with a large nonzero mean (1e4^2 = 1e8, ULP = 8.0 >> var ~ 0.06):
   // raw E[x^2] - E[x]^2 cancels to zero and amplifies output via 1/sqrt(eps), whereas two-stage
-  // Welford/Chan preserves centered variance accuracy on both vectorized (16384) and scalar (9001) paths.
-  run_centered_case(16384, 10000.0f, 0.35f, 1e-2f);
-  run_centered_case(9001, 10000.0f, 0.35f, 1e-2f);
+  // guarded-shift Welford/Chan preserves centered variance accuracy on both vectorized (16384)
+  // and scalar (9001) paths.
+  run_centered_case(16384, 10000.0f, 0.35f, 1e-4f);
+  run_centered_case(9001, 10000.0f, 0.35f, 1e-4f);
+
+  // Sparse 1-ULP perturbation around 32768 on [1, 1, 2049]: unshifted Welford rounds away small
+  // mean updates at full input magnitude, while guarded-shift Welford + separate (x - ref) - mean_delta
+  // keeps error below 1e-5 against the FP64 centered reference (y[0] ~ +1.10867).
+  {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    constexpr int64_t spatial = 2049;
+    constexpr float epsilon = 1e-5f;
+    const vector<int64_t> dims = {1, 1, spatial};
+    vector<float> input(static_cast<size_t>(spatial), 32768.0f);
+    double sum = 0.0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      if (s % 16 == 0) {
+        input[static_cast<size_t>(s)] = 32768.00390625f;
+      }
+      sum += static_cast<double>(input[static_cast<size_t>(s)]);
+    }
+    const double mean = sum / static_cast<double>(spatial);
+    double centered_sq_sum = 0.0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      const double diff = static_cast<double>(input[static_cast<size_t>(s)]) - mean;
+      centered_sq_sum += diff * diff;
+    }
+    const double var = centered_sq_sum / static_cast<double>(spatial);
+    const double inv_std = 1.0 / std::sqrt(var + static_cast<double>(epsilon));
+    vector<float> expected(static_cast<size_t>(spatial));
+    for (int64_t s = 0; s < spatial; ++s) {
+      expected[static_cast<size_t>(s)] =
+          static_cast<float>((static_cast<double>(input[static_cast<size_t>(s)]) - mean) * inv_std);
+    }
+
+    OpTester test("InstanceNormalization");
+    test.AddAttribute("epsilon", epsilon);
+    test.AddInput<float>("input", dims, input);
+    test.AddInput<float>("scale", {1}, {1.0f});
+    test.AddInput<float>("B", {1}, {0.0f});
+    test.AddOutput<float>("Y", dims, expected);
+    test.SetOutputAbsErr("Y", 1e-5f);
+    test.SetOutputRelErr("Y", 1e-5f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
 }
 #endif
 
