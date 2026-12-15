@@ -1573,9 +1573,10 @@ mod tests {
             aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM},
             rand::{SecureRandom, SystemRandom},
         };
-        use std::{fs, path::PathBuf};
+        use std::{cell::Cell, fs, path::PathBuf};
 
-        const REGISTRATION: &[u8] = b"rust_encryption_test\0";
+        const INFERENCE_REGISTRATION: &[u8] = b"rust_encrypted_inference_test\0";
+        const CLEANUP_REGISTRATION: &[u8] = b"rust_encrypted_cleanup_test\0";
         const PAYLOAD: &[u8] = b"ort-test-mul-float32-v1";
 
         struct Compilation(
@@ -1599,19 +1600,21 @@ mod tests {
             }
         }
 
-        struct Fixture {
+        struct Fixture<'a> {
             directory: PathBuf,
             api: sys::OrtApi,
             env: *mut sys::OrtEnv,
+            registration: &'static [u8],
+            unregister_error: Option<&'a Cell<Option<OrtApiError>>>,
         }
 
-        impl Drop for Fixture {
+        impl Drop for Fixture<'_> {
             fn drop(&mut self) {
                 let unregister = unsafe {
                     status_to_result_with_api(
                         self.api.UnregisterExecutionProviderLibrary.unwrap()(
                             self.env,
-                            REGISTRATION.as_ptr().cast(),
+                            self.registration.as_ptr().cast(),
                         ),
                         &self.api,
                     )
@@ -1623,6 +1626,9 @@ mod tests {
                             "Failed to unregister encrypted-context fixture during unwinding: {}",
                             error
                         );
+                        if let Some(unregister_error) = self.unregister_error {
+                            unregister_error.set(Some(error));
+                        }
                     }
                     if let Err(error) = cleanup {
                         error!(
@@ -1651,11 +1657,14 @@ mod tests {
             ));
             fs::create_dir(&directory).unwrap();
             fs::write(directory.join("unexpected.ctx"), b"fallback").unwrap();
+            let unregister_error = Cell::new(None);
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let _fixture = Fixture {
                     directory: directory.clone(),
                     api,
                     env,
+                    registration: CLEANUP_REGISTRATION,
+                    unregister_error: Some(&unregister_error),
                 };
                 // No library was registered: Drop must preserve this panic despite unregister failing.
                 panic!("original test failure");
@@ -1665,6 +1674,16 @@ mod tests {
                 Some(&"original test failure")
             );
             assert!(!directory.exists());
+            let unregister_error = unregister_error.into_inner();
+            assert!(
+                matches!(
+                    &unregister_error,
+                    Some(OrtApiError::Msg(message))
+                        if message == "Execution provider library: rust_encrypted_cleanup_test was not registered."
+                ),
+                "Expected cleanup to fail because its provider was never registered, got {:?}",
+                unregister_error
+            );
         }
 
         #[derive(Default)]
@@ -1739,7 +1758,7 @@ mod tests {
                     .copied()
                     .find(|device| {
                         CStr::from_ptr(api.EpDevice_EpName.unwrap()(*device)).to_bytes_with_nul()
-                            == REGISTRATION
+                            == INFERENCE_REGISTRATION
                     })
                     .expect("Registered example EP device not found");
                 status_to_result_with_api(
@@ -1795,7 +1814,10 @@ mod tests {
         }
 
         #[test]
-        #[ignore = "requires ORT_ENCRYPTION_PLUGIN_LIBRARY and an ONNX Runtime 1.31 library"]
+        #[cfg_attr(
+            not(feature = "test-encrypted-ep-context"),
+            ignore = "requires ORT_ENCRYPTION_PLUGIN_LIBRARY and a matching ONNX Runtime build"
+        )]
         fn persisted_encrypted_compiled_context_runs_inference() {
             let plugin = PathBuf::from(
                 var("ORT_ENCRYPTION_PLUGIN_LIBRARY").expect("Set ORT_ENCRYPTION_PLUGIN_LIBRARY"),
@@ -1814,7 +1836,7 @@ mod tests {
             unsafe {
                 let status = api.RegisterExecutionProviderLibrary.unwrap()(
                     env_ptr,
-                    REGISTRATION.as_ptr().cast(),
+                    INFERENCE_REGISTRATION.as_ptr().cast(),
                     path_chars(&plugin).as_ptr(),
                 );
                 if let Err(error) = status_to_result_with_api(status, &api) {
@@ -1826,6 +1848,8 @@ mod tests {
                 directory,
                 api,
                 env: env_ptr,
+                registration: INFERENCE_REGISTRATION,
+                unregister_error: None,
             };
             let key = {
                 let mut key = [0; 32];

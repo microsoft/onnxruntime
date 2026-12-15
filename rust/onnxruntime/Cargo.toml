@@ -39,6 +39,8 @@ ureq = "2.1"
 [features]
 # Fetch model from ONNX Model Zoo (https://github.com/onnx/models)
 model-fetching = ["ureq"]
+# Run the encrypted EPContext test with a matching example plugin.
+test-encrypted-ep-context = []
 
 [package.metadata.docs.rs]
 features = ["model-fetching"]

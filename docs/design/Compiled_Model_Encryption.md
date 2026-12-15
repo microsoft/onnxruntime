@@ -130,18 +130,21 @@ npx mocha --require .\dist\index.js .\test\unittests\lib\encrypted-ep-context.js
 Omitting the plugin variable skips the Node.js integration test; setting it with
 a normal native addon fails explicitly rather than silently skipping the fixture.
 
-For Rust, with the system-library build configured as described in
-[the Rust build guide](../../rust/BUILD.md), from `rust`:
+For Rust, see [the Rust build guide](../../rust/BUILD.md) and use headers, runtime,
+and plugin from the same checkout. Set `ORT_RUST_LIB_LOCATION` to a directory
+containing `lib\onnxruntime.lib` on Windows. From `rust`:
 
 ```powershell
+$env:ORT_RUST_STRATEGY = "system"
+$env:ORT_RUST_LIB_LOCATION = "<native-install-directory>"
+$env:ORT_RUST_HEADER_LOCATION = (Resolve-Path ..\include).Path
 $env:RUST_ONNXRUNTIME_LIBRARY_PATH = "<native-build-output-directory>\onnxruntime.dll"
 $env:ORT_ENCRYPTION_PLUGIN_LIBRARY = "<native-build-output-directory>\example_plugin_ep.dll"
-cargo test --package onnxruntime --lib session::tests -- --include-ignored --test-threads=1
+cargo test --package onnxruntime --lib --features test-encrypted-ep-context session::tests::encrypted_ep_context
 ```
 
-`--include-ignored` is required to execute the encryption integration test. A
-missing plugin variable then fails explicitly. The serial test run also avoids
-concurrent registration changes to the shared test environment.
+The Windows x64 release CI lane runs both focused Rust tests with this feature
+enabled. A missing plugin variable then fails explicitly.
 
 ## Background
 
