@@ -31,12 +31,13 @@ ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     Shape);
 
 // Opset 21 added support for int4 and uint4.
-// TODO(adrianlizarraga): Implement int4 and uint4 support.
 ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     Shape,
     21,
     22,
-    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::AllTensorTypesIRv9()).TypeConstraint("T1", DataTypeImpl::GetTensorType<int64_t>()),
+    KernelDefBuilder()
+        .TypeConstraint("T", DataTypeImpl::AllTensorTypesIRv10())
+        .TypeConstraint("T1", DataTypeImpl::GetTensorType<int64_t>()),
     Shape);
 
 // Opset 23 added support for float4e2m1.
@@ -45,21 +46,27 @@ ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     Shape,
     23,
     23,
-    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::AllTensorTypesIRv9()).TypeConstraint("T1", DataTypeImpl::GetTensorType<int64_t>()),
+    KernelDefBuilder()
+        .TypeConstraint("T", DataTypeImpl::AllTensorTypesIRv10())
+        .TypeConstraint("T1", DataTypeImpl::GetTensorType<int64_t>()),
     Shape);
 
 ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     Shape,
     24,
     24,
-    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::AllTensorTypesIRv9()).TypeConstraint("T1", DataTypeImpl::GetTensorType<int64_t>()),
+    KernelDefBuilder()
+        .TypeConstraint("T", DataTypeImpl::AllTensorTypesIRv10())
+        .TypeConstraint("T1", DataTypeImpl::GetTensorType<int64_t>()),
     Shape);
 
 // Opset 25
 ONNX_CPU_OPERATOR_KERNEL(
     Shape,
     25,
-    KernelDefBuilder().TypeConstraint("T", DataTypeImpl::AllTensorTypesIRv9()).TypeConstraint("T1", DataTypeImpl::GetTensorType<int64_t>()),
+    KernelDefBuilder()
+        .TypeConstraint("T", DataTypeImpl::AllTensorTypesIRv10())
+        .TypeConstraint("T1", DataTypeImpl::GetTensorType<int64_t>()),
     Shape);
 
 }  // namespace onnxruntime

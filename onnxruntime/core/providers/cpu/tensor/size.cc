@@ -84,7 +84,6 @@ ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     Size);
 
 // Opset 21 added the int4 and uint4 types.
-// TODO(adrianlizarraga): Implement support for int4 and uint4.
 ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     Size,
     21,
@@ -92,6 +91,8 @@ ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     KernelDefBuilder().TypeConstraint("T",
                                       std::vector<MLDataType>({DataTypeImpl::GetTensorType<float>(),
                                                                DataTypeImpl::GetTensorType<double>(),
+                                                               DataTypeImpl::GetTensorType<Int4x2>(),
+                                                               DataTypeImpl::GetTensorType<UInt4x2>(),
                                                                DataTypeImpl::GetTensorType<int8_t>(),
                                                                DataTypeImpl::GetTensorType<int16_t>(),
                                                                DataTypeImpl::GetTensorType<int32_t>(),
@@ -114,6 +115,8 @@ ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     KernelDefBuilder().TypeConstraint("T",
                                       std::vector<MLDataType>({DataTypeImpl::GetTensorType<float>(),
                                                                DataTypeImpl::GetTensorType<double>(),
+                                                               DataTypeImpl::GetTensorType<Int4x2>(),
+                                                               DataTypeImpl::GetTensorType<UInt4x2>(),
                                                                DataTypeImpl::GetTensorType<int8_t>(),
                                                                DataTypeImpl::GetTensorType<int16_t>(),
                                                                DataTypeImpl::GetTensorType<int32_t>(),
@@ -134,6 +137,8 @@ ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     KernelDefBuilder().TypeConstraint("T",
                                       std::vector<MLDataType>({DataTypeImpl::GetTensorType<float>(),
                                                                DataTypeImpl::GetTensorType<double>(),
+                                                               DataTypeImpl::GetTensorType<Int4x2>(),
+                                                               DataTypeImpl::GetTensorType<UInt4x2>(),
                                                                DataTypeImpl::GetTensorType<int8_t>(),
                                                                DataTypeImpl::GetTensorType<int16_t>(),
                                                                DataTypeImpl::GetTensorType<int32_t>(),
@@ -154,6 +159,8 @@ ONNX_CPU_OPERATOR_KERNEL(
     KernelDefBuilder().TypeConstraint("T",
                                       std::vector<MLDataType>({DataTypeImpl::GetTensorType<float>(),
                                                                DataTypeImpl::GetTensorType<double>(),
+                                                               DataTypeImpl::GetTensorType<Int4x2>(),
+                                                               DataTypeImpl::GetTensorType<UInt4x2>(),
                                                                DataTypeImpl::GetTensorType<int8_t>(),
                                                                DataTypeImpl::GetTensorType<int16_t>(),
                                                                DataTypeImpl::GetTensorType<int32_t>(),
