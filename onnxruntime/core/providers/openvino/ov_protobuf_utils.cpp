@@ -3,10 +3,13 @@
 
 #include "ov_protobuf_utils.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 
-#include "core/graph/onnx_protobuf.h"
 #include "core/common/common.h"
+#include "core/common/safeint.h"
+#include "core/graph/onnx_protobuf.h"
 
 namespace onnxruntime {
 namespace openvino_ep {
@@ -42,6 +45,54 @@ void set_float_initializer_data(const void* initializer, float data) {
   ORT_ENFORCE(tp->has_raw_data() && tp->raw_data().size() >= sizeof(float),
               "FLOAT initializer has neither float_data nor sufficient raw_data to write a value");
   tp->set_raw_data(&data, sizeof(float));
+}
+
+void scale_float_initializer_data(const void* initializer, float scale_factor) {
+  auto* tp = const_cast<ONNX_NAMESPACE::TensorProto*>(
+      reinterpret_cast<const ONNX_NAMESPACE::TensorProto*>(initializer));
+  ORT_ENFORCE(tp != nullptr && tp->has_data_type() &&
+              tp->data_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+
+  if (tp->dims_size() == 0) {
+    const float cur_scale = get_float_initializer_data(tp);
+    set_float_initializer_data(tp, cur_scale / scale_factor);
+    return;
+  }
+
+  SafeInt<std::size_t> elem_count = 1;
+  for (int i = 0; i < tp->dims_size(); ++i) {
+    const int64_t dim = tp->dims(i);
+    ORT_ENFORCE(dim >= 0, "FLOAT initializer has negative dimension: ", dim);
+    elem_count *= dim;
+  }
+
+  const std::size_t count = static_cast<std::size_t>(elem_count);
+  if (count == 0) {
+    return;
+  }
+
+  if (tp->float_data_size() > 0) {
+    ORT_ENFORCE(static_cast<std::size_t>(tp->float_data_size()) >= count,
+                "FLOAT initializer float_data size (", tp->float_data_size(),
+                ") is smaller than required by dims (", count, ")");
+    for (std::size_t i = 0; i < count; ++i) {
+      const int idx = static_cast<int>(i);
+      tp->set_float_data(idx, tp->float_data(idx) / scale_factor);
+    }
+    return;
+  }
+
+  const SafeInt<std::size_t> required_bytes = elem_count * sizeof(float);
+  ORT_ENFORCE(tp->has_raw_data() && tp->raw_data().size() >= static_cast<std::size_t>(required_bytes),
+              "FLOAT initializer has neither float_data nor sufficient raw_data for dims (",
+              static_cast<std::size_t>(required_bytes), " bytes required)");
+  std::string* raw = tp->mutable_raw_data();
+  for (std::size_t i = 0; i < count; ++i) {
+    float value;
+    std::memcpy(&value, raw->data() + i * sizeof(float), sizeof(float));
+    value /= scale_factor;
+    std::memcpy(raw->data() + i * sizeof(float), &value, sizeof(float));
+  }
 }
 }  // namespace openvino_ep
 }  // namespace onnxruntime
