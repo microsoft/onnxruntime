@@ -39,6 +39,8 @@ const USE_TENSORRT = !!buildArgs.use_tensorrt;
 const USE_COREML = !!buildArgs.use_coreml;
 // --use_qnn
 const USE_QNN = !!buildArgs.use_qnn;
+// --test-ep-context (only for the example plugin EP test build)
+const TEST_EP_CONTEXT = !!buildArgs['test-ep-context'];
 // --dll_deps=
 const DLL_DEPS = buildArgs.dll_deps;
 
@@ -83,6 +85,9 @@ if (USE_COREML) {
 }
 if (USE_QNN) {
   args.push('--CDUSE_QNN=ON');
+}
+if (TEST_EP_CONTEXT) {
+  args.push('--CDORT_NODEJS_TEST_EP_CONTEXT=ON');
 }
 if (DLL_DEPS) {
   args.push(`--CDORT_NODEJS_DLL_DEPS=${DLL_DEPS}`);

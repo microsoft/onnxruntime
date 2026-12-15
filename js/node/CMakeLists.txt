@@ -39,7 +39,7 @@ option(USE_CUDA "Build with CUDA support" OFF)
 option(USE_TENSORRT "Build with TensorRT support" OFF)
 option(USE_COREML "Build with CoreML support" OFF)
 option(USE_QNN "Build with QNN support" OFF)
-option(ORT_NODEJS_TEST_EP_CONTEXT "Enable test-only example EP compilation and selection" OFF)
+option(ORT_NODEJS_TEST_EP_CONTEXT "Enable test-only example EP registration and selection" OFF)
 
 if(ORT_NODEJS_TEST_EP_CONTEXT)
   add_compile_definitions(ORT_NODEJS_TEST_EP_CONTEXT=1)
