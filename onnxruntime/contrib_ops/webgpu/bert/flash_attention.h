@@ -531,13 +531,14 @@ class FlashAttentionPagedDecodeVxReduceProgram final : public Program<FlashAtten
 class FlashAttentionPagedDecodeMatrixProgram final : public Program<FlashAttentionPagedDecodeMatrixProgram> {
  public:
   FlashAttentionPagedDecodeMatrixProgram(int head_size, int num_heads, int n_reps, int q_tokens, bool causal,
-                                         bool use_seqlen_k, bool use_seqlens_q, bool local_window)
+                                         bool is_fp16, bool use_seqlen_k, bool use_seqlens_q, bool local_window)
       : Program{"FlashAttentionPagedDecodeMatrix"},
         head_size_(head_size),
         num_heads_(num_heads),
         n_reps_(n_reps),
         q_tokens_(q_tokens),
         causal_(causal),
+        is_fp16_(is_fp16),
         use_seqlen_k_(use_seqlen_k),
         use_seqlens_q_(use_seqlens_q),
         local_window_(local_window) {}
@@ -558,6 +559,7 @@ class FlashAttentionPagedDecodeMatrixProgram final : public Program<FlashAttenti
   int n_reps_;
   int q_tokens_;
   bool causal_;
+  bool is_fp16_;
   bool use_seqlen_k_;
   bool use_seqlens_q_;
   bool local_window_;

@@ -3716,7 +3716,7 @@ bool SupportsPagedDecodeMatrix() {
   const auto& gpu = webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId());
   const auto& adapter = gpu.AdapterInfo();
   const auto& configs = gpu.SubgroupMatrixConfigs();
-  return adapter.vendor == std::string_view{"apple"} && gpu.DeviceHasFeature(wgpu::FeatureName::Subgroups) &&
+  return gpu.DeviceHasFeature(wgpu::FeatureName::Subgroups) &&
          gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) &&
          webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
              {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
@@ -3728,7 +3728,8 @@ bool SupportsPagedDecodeMatrix() {
 #endif
 }
 
-// Paged decode calls with up to 16 new tokens. On Apple GPUs these take FlashAttentionPagedDecodeMatrix.
+// Paged decode calls with up to 16 new tokens. On GPUs with 8x8x8 subgroup matrices these take
+// FlashAttentionPagedDecodeMatrix.
 struct DecodeCase {
   int num_heads = 24;
   int kv_num_heads = 4;
@@ -3740,6 +3741,8 @@ struct DecodeCase {
   bool is_causal = true;
   bool large_qk = false;   // Q.K terms that overflow f16 when summed but cancel in f32
   int logical_blocks = 0;  // 0: just enough for this call
+  // A nonzero value replaces maxStorageBufferBindingSize for this call, which then also checks that the kernel ran.
+  uint64_t max_binding_size = 0;
 };
 
 // Deterministic value in [-1, 1).
@@ -3913,7 +3916,18 @@ void RunDecodeCase(const DecodeCase& c, const std::vector<bool>& probe, std::vec
   });
   SessionOptions session_options;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  test.Config(session_options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+  if (c.max_binding_size == 0) {
+    test.Config(session_options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+    return;
+  }
+#ifdef USE_WEBGPU
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.max_storage_buffer_binding_size = c.max_binding_size;
+  auto ep = WebGpuExecutionProviderWithTestOptions(test_options);
+  const FlashAttentionProgramTrace trace{*ep};
+  test.Config(session_options).Config(trace.Options()).ConfigEp(std::move(ep)).RunWithConfig();
+  trace.Check({"FlashAttentionPagedDecodeMatrix"});
+#endif
 }
 
 }  // namespace
@@ -3984,6 +3998,26 @@ TEST(PagedAttention, WebGpu_Decode_DraftShape) {
     c.is_causal = call.causal;
     RunDecodeCase(c, DecodeProbes(c));
   }
+}
+
+// A long window makes the split-K scratch larger than the K/V cache. With the binding limit between the two, only
+// the scratch is split over two bindings, and both must be read and written.
+TEST(PagedAttention, WebGpu_Decode_SplitScratch) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  if (!SupportsPagedDecodeMatrix()) {
+    GTEST_SKIP() << "Only FlashAttentionPagedDecodeMatrix uses this scratch.";
+  }
+  DecodeCase c;
+  c.head_size = 128;
+  c.tokens = 16;
+  c.past = 2100;
+  c.local_window_size = 2048;
+  c.is_causal = false;
+  // The caches take 2.5 MiB (10 blocks of 256 KiB) and the scratch 3.2 MiB (24 heads x 16 tokens x 34 splits x 256 B).
+  c.max_binding_size = 3u * 1024u * 1024u;
+  RunDecodeCase(c, DecodeProbes(c));
 }
 
 // Without a window, row t of a multi-token call (speculative verify) must equal a 1-token call at past + t

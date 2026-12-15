@@ -6,6 +6,7 @@
 
 #param head_size_param
 #param num_heads_param
+#use .getByOffset .setByOffset
 
 const cols: u32 = head_size_param / 4u;
 const phases: u32 = 256u / cols;
@@ -29,7 +30,7 @@ $MAIN {
   let base = row * n;
   var m = neg_max;
   for (var i = ph; i < n; i += phases) {
-    m = max(m, metadata[base + i].x);
+    m = max(m, metadata.getByOffset(base + i).x);
   }
   if (col == 0u) {
     phase_max[ph] = m;
@@ -48,14 +49,14 @@ $MAIN {
     let i1 = min(i + phases, n - 1u);
     let i2 = min(i + 2u * phases, n - 1u);
     let i3 = min(i + 3u * phases, n - 1u);
-    let md0 = metadata[base + i0];
-    let md1 = metadata[base + i1];
-    let md2 = metadata[base + i2];
-    let md3 = metadata[base + i3];
-    let p0 = vec4<f32>(out_split_vx[(base + i0) * cols + col]);
-    let p1 = vec4<f32>(out_split_vx[(base + i1) * cols + col]);
-    let p2 = vec4<f32>(out_split_vx[(base + i2) * cols + col]);
-    let p3 = vec4<f32>(out_split_vx[(base + i3) * cols + col]);
+    let md0 = metadata.getByOffset(base + i0);
+    let md1 = metadata.getByOffset(base + i1);
+    let md2 = metadata.getByOffset(base + i2);
+    let md3 = metadata.getByOffset(base + i3);
+    let p0 = vec4<f32>(out_split_vx.getByOffset((base + i0) * cols + col));
+    let p1 = vec4<f32>(out_split_vx.getByOffset((base + i1) * cols + col));
+    let p2 = vec4<f32>(out_split_vx.getByOffset((base + i2) * cols + col));
+    let p3 = vec4<f32>(out_split_vx.getByOffset((base + i3) * cols + col));
     let w0 = select(0.0f, md0.y * exp(md0.x - g), i < n);
     acc += p0 * w0;
     w_sum += w0;
@@ -82,6 +83,6 @@ $MAIN {
       total += phase_acc[p * cols + col];
       total_w += phase_sum[p];
     }
-    output[(t * num_heads + head) * cols + col] = output_value_t(total / total_w);
+    output.setByOffset((t * num_heads + head) * cols + col, output_value_t(total / total_w));
   }
 }

@@ -1267,34 +1267,46 @@ constexpr uint32_t kPagedDecodeMatrixWorkgroupSize = 256u;
 Status FlashAttentionPagedDecodeMatrixProgram::GenerateShaderCode(ShaderHelper& shader) const {
   shader.AddInput("q", ShaderUsage::None);
   shader.AddInput("key_cache", ShaderUsage::None);
-  shader.AddInput("value_cache", ShaderUsage::None);
-  shader.AddInput("block_table", ShaderUsage::None);
+  const auto& value_cache = shader.AddInput("value_cache", ShaderUsage::None);
+  const auto& block_table = shader.AddInput("block_table", ShaderUsage::None);
+  const ShaderVariableHelper* seqlens_k = nullptr;
   if (use_seqlen_k_) {
-    shader.AddInput("seqlens_k", ShaderUsage::None);
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
   }
+  const ShaderVariableHelper* seqlens_q = nullptr;
   if (use_seqlens_q_) {
-    shader.AddInput("seqlens_q", ShaderUsage::None);
+    seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
   }
-  shader.AddOutput("out_split_vx", ShaderUsage::None);
-  shader.AddOutput("metadata", ShaderUsage::None);
+  const auto& out_split_vx = shader.AddOutput("out_split_vx", ShaderUsage::UseValueTypeAlias);
+  const auto& metadata = shader.AddOutput("metadata", ShaderUsage::None);
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_decode_matrix.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(has_local_window, local_window_),
                              WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
                              WGSL_TEMPLATE_PARAMETER(is_causal, causal_),
+                             WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
                              WGSL_TEMPLATE_PARAMETER(n_reps_param, n_reps_),
                              WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                              WGSL_TEMPLATE_PARAMETER(q_tokens_param, q_tokens_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
-                             WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_));
+                             WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
+                             WGSL_TEMPLATE_VARIABLE(block_table, block_table),
+                             WGSL_TEMPLATE_VARIABLE(metadata, metadata),
+                             WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q),
+                             WGSL_TEMPLATE_VARIABLE(value_cache, value_cache));
 }
 
 Status FlashAttentionPagedDecodeMatrixReduceProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("out_split_vx", ShaderUsage::None);
-  shader.AddInput("metadata", ShaderUsage::None);
-  shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
+  const auto& out_split_vx = shader.AddInput("out_split_vx", ShaderUsage::None);
+  const auto& metadata = shader.AddInput("metadata", ShaderUsage::None);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_decode_matrix_reduce.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
-                             WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_));
+                             WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
+                             WGSL_TEMPLATE_VARIABLE(metadata, metadata),
+                             WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
+                             WGSL_TEMPLATE_VARIABLE(output, output));
 }
 
 Status ComputeFlashAttentionDecodeVxReduce(onnxruntime::webgpu::ComputeContext& context,
@@ -1387,10 +1399,10 @@ bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context
                                     const Tensor* key_cache, const Tensor* value_cache, int batch_size,
                                     int num_heads, int kv_num_heads, int head_size, int q_tokens,
                                     uint32_t block_size, int local_window_size) {
-  if (context.AdapterInfo().vendor != std::string_view{"apple"} ||
-      Q->GetElementType() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ||
-      key_cache->GetElementType() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ||
-      value_cache->GetElementType() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 || batch_size != 1) {
+  const int32_t elem_type = Q->GetElementType();
+  const bool is_fp16 = elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  if ((!is_fp16 && elem_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) ||
+      key_cache->GetElementType() != elem_type || value_cache->GetElementType() != elem_type || batch_size != 1) {
     return false;
   }
   if (head_size != 32 && head_size != 64 && head_size != 128 && head_size != 256) {
@@ -1412,9 +1424,9 @@ bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context
   if (tokens > max_tokens || rows_per_thread > 12 || block_size % kPagedDecodeMatrixKeyTile != 0) {
     return false;
   }
+  const auto component = is_fp16 ? wgpu::SubgroupMatrixComponentType::F16 : wgpu::SubgroupMatrixComponentType::F32;
   if (!context.HasFeature(wgpu::FeatureName::Subgroups) ||
-      !SelectSubgroupMatrixConfig(context, {SubgroupMatrixConfig{wgpu::SubgroupMatrixComponentType::F16,
-                                                                 wgpu::SubgroupMatrixComponentType::F32,
+      !SelectSubgroupMatrixConfig(context, {SubgroupMatrixConfig{component, wgpu::SubgroupMatrixComponentType::F32,
                                                                  8, 8, 8, 32, false}})) {
     return false;
   }
@@ -1524,6 +1536,7 @@ Status ApplyPagedDecodeMatrix(const Tensor* Q, const Tensor* present_key, const 
                                                 : parameters.scale_;
   FlashAttentionPagedDecodeMatrixProgram program{parameters.head_size_, parameters.num_heads_, parameters.n_reps,
                                                  parameters.sequence_length_, parameters.is_unidirectional_,
+                                                 Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
                                                  use_seqlen_k, use_seqlens_q, local_window};
   program.AddInputs({{Q, ProgramTensorMetadataDependency::TypeAndRank, 1},
                      {present_key, ProgramTensorMetadataDependency::TypeAndRank, 1},
