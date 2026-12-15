@@ -76,21 +76,23 @@ std::vector<std::unique_ptr<ComputeCapability>> GetCapability::Execute() {
 
   // Check for EpContext nodes
   const auto& nodes = graph_viewer_.GetNodesInTopologicalOrder();
-  if (nodes.size() > 1 && std::all_of(nodes.begin(), nodes.end(), [this](const auto index) {
-        const auto* node = graph_viewer_.GetNode(index);
-        return node != nullptr && ep_ctx_handler_.CheckForOVEPCtxNode(*node);
-      })) {
-    // Cached partitions must be imported individually, not translated as ONNX EPContext operations.
+  std::vector<NodeIndex> ep_ctx_nodes;
+  if (nodes.size() > 1) {
     for (const auto index : nodes) {
       const auto* node = graph_viewer_.GetNode(index);
-      std::vector<std::string> inputs;
-      std::vector<std::string> outputs;
-      Iterable2String(inputs, node->InputDefs());
-      Iterable2String(outputs, node->OutputDefs());
-      AppendClusterToSubGraph({index}, inputs, outputs, result);
+      if (node != nullptr && ep_ctx_handler_.CheckForOVEPCtxNode(*node)) {
+        ep_ctx_nodes.push_back(index);
+      }
     }
-    is_wholly_supported_graph_ = true;
-    return result;
+  }
+  // Cached partitions must be imported individually, never fused with each other or with ordinary nodes.
+  for (const auto index : ep_ctx_nodes) {
+    const auto* node = graph_viewer_.GetNode(index);
+    std::vector<std::string> inputs;
+    std::vector<std::string> outputs;
+    Iterable2String(inputs, node->InputDefs());
+    Iterable2String(outputs, node->OutputDefs());
+    AppendClusterToSubGraph({index}, inputs, outputs, result);
   }
 
   // Build set of all outputs actually produced by nodes in the graph
@@ -131,7 +133,9 @@ std::vector<std::unique_ptr<ComputeCapability>> GetCapability::Execute() {
   // This is a list of initializers that nGraph considers as constants. Example weights, reshape shape etc.
   std::unordered_set<std::string> ng_required_initializers;
 
-  const auto unsupported_nodes = data_ops_->GetUnsupportedNodeIndices(ng_required_initializers, has_external_weights_);
+  auto unsupported_nodes = data_ops_->GetUnsupportedNodeIndices(ng_required_initializers, has_external_weights_);
+  // EPContext nodes were already claimed above; keep them out of the ordinary clusters.
+  unsupported_nodes.insert(unsupported_nodes.end(), ep_ctx_nodes.begin(), ep_ctx_nodes.end());
 #ifndef NDEBUG
   if (openvino_ep::backend_utils::IsDebugEnabled()) {
     std::cout << "No of unsupported nodes " << unsupported_nodes.size() << std::endl;

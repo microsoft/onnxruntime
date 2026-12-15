@@ -6,6 +6,7 @@
 #include <sstream>
 #include <string>
 #include <memory>
+#include <unordered_map>
 
 #include "core/providers/shared_library/provider_api.h"
 #include "core/framework/execution_provider.h"
@@ -60,6 +61,8 @@ class EPCtxHandler {
   std::unique_ptr<Model> epctx_model_;
   const logging::Logger& logger_;
   std::shared_ptr<SharedContextManager> shared_context_manager_;
+  // Callback-loaded archives keyed by EP_CACHE_CONTEXT name; partition names are only unique within an archive.
+  std::unordered_map<std::string, std::shared_ptr<SharedContext>> callback_archives_;
 };
 
 }  // namespace openvino_ep
