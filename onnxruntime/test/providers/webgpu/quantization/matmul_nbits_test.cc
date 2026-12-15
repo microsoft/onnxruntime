@@ -217,14 +217,21 @@ TEST(WebGpuMatMulNBitsTest, Float16_2Bits_Generic_Block128) {
   }
 }
 
-static void RunFloat16SubgroupMatrixFp32AccumulationTest(bool has_bias) {
+constexpr int64_t kAccuracyLevels[] = {0, 1, 2, 3, 4};
+
+static void RunFloat16SubgroupMatrixFp32AccumulationTest(bool has_bias, bool force_fp32,
+                                                         gsl::span<const int64_t> accuracy_levels) {
 #if defined(ORT_USE_EP_API_ADAPTERS)
   ORT_UNUSED_PARAMETER(has_bias);
+  ORT_UNUSED_PARAMETER(force_fp32);
+  ORT_UNUSED_PARAMETER(accuracy_levels);
   GTEST_SKIP() << "Hardware-specific dispatch checks require direct adapter capability inspection.";
 #else
   ConfigOptions options;
-  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
-                                          webgpu::options::kEnableMatmulFp32Accumulation_ON));
+  if (force_fp32) {
+    ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
+                                            webgpu::options::kEnableMatmulFp32Accumulation_ON));
+  }
   auto initial_ep = WebGpuExecutionProviderWithOptions(options);
   ASSERT_NE(initial_ep, nullptr);
   const auto& gpu = webgpu::WebGpuContextFactory::GetContext(initial_ep->GetDeviceId());
@@ -237,6 +244,16 @@ static void RunFloat16SubgroupMatrixFp32AccumulationTest(bool has_bias) {
           {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
           gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl), {{kF16, kF32, 8, 8, 8, 32, false}})) {
     GTEST_SKIP() << "Requires an 8x8x8 FP16-input, FP32-result subgroup matrix.";
+  }
+
+  // The default selector may prefer an FP16-result tile on other adapters.
+  if (!force_fp32 &&
+      (adapter.vendor != std::string_view{"apple"} ||
+       webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+           {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+           gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
+           {{kF16, kF16, 16, 16, 16, 32, true}, {kF16, kF16, 8, 16, 16, 32, true}}))) {
+    GTEST_SKIP() << "Requires an Apple adapter that selects 8x8x8 with default options.";
   }
 
   constexpr int64_t m = 33, n = 64, block_size = 32;
@@ -257,7 +274,7 @@ static void RunFloat16SubgroupMatrixFp32AccumulationTest(bool has_bias) {
     }
   }
 
-  for (int64_t accuracy_level = 0; accuracy_level <= 4; ++accuracy_level) {
+  for (const int64_t accuracy_level : accuracy_levels) {
     SCOPED_TRACE(accuracy_level);
     OpTester test("MatMulNBits", 1, kMSDomain);
     test.AddAttribute<int64_t>("K", k);
@@ -284,17 +301,30 @@ static void RunFloat16SubgroupMatrixFp32AccumulationTest(bool has_bias) {
     testing::internal::CaptureStderr();
     test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
     const auto logs = testing::internal::GetCapturedStderr();
-    EXPECT_NE(logs.find("SubgroupMatrixMatMulNBits"), std::string::npos) << logs;
+    constexpr std::string_view dispatch_prefix = "Starting program \"SubgroupMatrixMatMulNBits[";
+    const auto dispatch = logs.find(dispatch_prefix);
+    ASSERT_NE(dispatch, std::string::npos) << logs;
+    const auto end = logs.find('"', dispatch + dispatch_prefix.size());
+    const auto key = std::string_view(logs).substr(dispatch, end - dispatch);
+    // The program cache hint records operand/result types, tile dimensions, and subgroup size.
+    const std::string expected_hint = std::to_string(static_cast<uint32_t>(kF16)) + "|" +
+                                      std::to_string(static_cast<uint32_t>(kF32)) + "|8|8|8|32|";
+    EXPECT_NE(key.find(expected_hint), std::string_view::npos) << key;
   }
 #endif
 }
 
 TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32Accumulation) {
-  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/false);
+  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/false, /*force_fp32=*/true, kAccuracyLevels);
 }
 
 TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32BiasCancellation) {
-  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/true);
+  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/true, /*force_fp32=*/true, kAccuracyLevels);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32DefaultDispatch) {
+  constexpr int64_t accuracy_levels[] = {1};
+  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/false, /*force_fp32=*/false, accuracy_levels);
 }
 
 TEST(WebGpuMatMulNBitsTest, Float16_4Bits_SubgroupMatrixTiles) {

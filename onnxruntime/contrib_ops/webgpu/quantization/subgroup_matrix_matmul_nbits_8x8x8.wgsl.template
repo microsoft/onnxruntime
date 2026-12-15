@@ -162,8 +162,7 @@ fn storeOutput(offset:u32, row: u32, col:u32, src_slot:u32, row_limit:i32) {
 const kQLoRAAddCount = 4u;
 alias QLoRAMatGroup = array<subgroup_matrix_result<f32, 8, 8>, kQLoRAAddCount>;
 
-fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
-            a_global_base: u32, b_global_base: u32, local_idx: u32) -> QLoRAMatGroup {
+fn load_qlora_tiles(a_global_base: u32, b_global_base: u32, local_idx: u32) {
   for (var idx = local_idx; idx < tile_rows * tile_k; idx += workgroup_size_x) {
     let row = idx / tile_k;
     let col = idx % tile_k;
@@ -184,8 +183,9 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
       tile_B[idx] = compute_precision(0);
     }
   }
-  workgroupBarrier();
+}
 
+fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32) -> QLoRAMatGroup {
   // Accumulate the up projection into the FP32 base.
   var accum = base;
   for (var k = 0u; k < tile_k; k += 8u) {
@@ -197,8 +197,6 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
       accum[n] = subgroupMatrixMultiplyAccumulate(a, b, accum[n]);
     }
   }
-  // All subgroups must finish loading the shared adapter inputs before reuse.
-  workgroupBarrier();
   return accum;
 }
 #endif
@@ -261,16 +259,15 @@ $MAIN {
   }
 
 #if has_qlora_up
-  let row0 = qlora_up(QLoRAMatGroup(matC00, matC01, matC02, matC03),
-                       (subtile_idy * subtile_rows + 0u) * tile_k, subtile_idx * subtile_cols * tile_k,
-                       a_global_base, b_global_base, local_idx);
+  // Both row groups read the same adapter tiles, and output stores use separate scratch.
+  load_qlora_tiles(a_global_base, b_global_base, local_idx);
+  workgroupBarrier();
+  let row0 = qlora_up(QLoRAMatGroup(matC00, matC01, matC02, matC03), base_A * tile_k, base_B * tile_k);
   matC00 = row0[0];
   matC01 = row0[1];
   matC02 = row0[2];
   matC03 = row0[3];
-  let row1 = qlora_up(QLoRAMatGroup(matC10, matC11, matC12, matC13),
-                       (subtile_idy * subtile_rows + 8u) * tile_k, subtile_idx * subtile_cols * tile_k,
-                       a_global_base, b_global_base, local_idx);
+  let row1 = qlora_up(QLoRAMatGroup(matC10, matC11, matC12, matC13), (base_A + 8u) * tile_k, base_B * tile_k);
   matC10 = row1[0];
   matC11 = row1[1];
   matC12 = row1[2];
