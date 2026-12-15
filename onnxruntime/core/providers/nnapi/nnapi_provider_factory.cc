@@ -3,12 +3,10 @@
 #include "core/providers/nnapi/nnapi_provider_factory.h"
 
 #include "core/common/optional.h"
-#include "core/framework/error_code_helper.h"
 #include "core/providers/nnapi/nnapi_builtin/nnapi_execution_provider.h"
 #include "core/providers/nnapi/nnapi_provider_factory_creator.h"
 #include "core/session/abi_session_options_impl.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
-#include "core/session/ort_apis.h"
 
 namespace onnxruntime {
 
@@ -41,11 +39,9 @@ std::shared_ptr<IExecutionProviderFactory> NnapiProviderFactoryCreator::Create(
 }  // namespace onnxruntime
 
 ORT_API_STATUS_IMPL(OrtSessionOptionsAppendExecutionProvider_Nnapi, _In_ OrtSessionOptions* options, uint32_t nnapi_flags) {
-  ORT_API_IMPL_BEGIN
   const auto partitioning_stop_ops_list = options->value.config_options.GetConfigEntry(
       kOrtSessionOptionsConfigNnapiEpPartitioningStopOps);
   options->provider_factories.push_back(
       onnxruntime::NnapiProviderFactoryCreator::Create(nnapi_flags, partitioning_stop_ops_list));
   return nullptr;
-  ORT_API_IMPL_END
 }

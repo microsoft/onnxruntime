@@ -22,11 +22,9 @@
  *
  *****************************************************************************/
 #include "core/framework/compute_capability.h"
-#include "core/framework/error_code_helper.h"
 #include "core/providers/vsinpu/vsinpu_provider_factory.h"
 #include "core/providers/vsinpu/vsinpu_provider_factory_creator.h"
 #include "core/providers/vsinpu/vsinpu_execution_provider.h"
-#include "core/session/ort_apis.h"
 
 namespace onnxruntime {
 
@@ -55,9 +53,7 @@ VSINPUProviderFactoryCreator::Create() {
 
 ORT_API_STATUS_IMPL(OrtSessionOptionsAppendExecutionProvider_VSINPU,
                     _In_ OrtSessionOptions* options) {
-  ORT_API_IMPL_BEGIN
   options->provider_factories.push_back(
       onnxruntime::VSINPUProviderFactoryCreator::Create());
   return nullptr;
-  ORT_API_IMPL_END
 }

@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 #include "core/framework/tensorprotoutils.h"
-#include "core/framework/error_code_helper.h"
 
 #include <memory>
 #include <algorithm>
@@ -1603,7 +1602,6 @@ struct UnInitializeParam {
 
 ORT_API_STATUS_IMPL(OrtInitializeBufferForTensor, _In_opt_ void* input, size_t input_len,
                     enum ONNXTensorElementDataType type) {
-  ORT_API_IMPL_BEGIN
   OrtStatus* status = nullptr;
   ORT_TRY {
     if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING || input == nullptr)
@@ -1619,7 +1617,6 @@ ORT_API_STATUS_IMPL(OrtInitializeBufferForTensor, _In_opt_ void* input, size_t i
   }
 
   return status;
-  ORT_API_IMPL_END
 }
 
 ORT_API(void, OrtUninitializeBuffer, _In_opt_ void* input, size_t input_len, enum ONNXTensorElementDataType type) {

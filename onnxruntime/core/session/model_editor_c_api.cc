@@ -528,7 +528,6 @@ ORT_API_STATUS_IMPL(OrtModelEditorAPI::CreateModelEditorSessionFromArray, _In_ c
 
 ORT_API_STATUS_IMPL(OrtModelEditorAPI::SessionGetOpsetForDomain, _In_ const OrtSession* ort_session,
                     _In_ const char* domain, _Out_ int* opset) {
-  ORT_API_IMPL_BEGIN
   const auto& session = *reinterpret_cast<const ::onnxruntime::InferenceSession*>(ort_session);
   const auto& domain_opset_map = session.GetModel().MainGraph().DomainToVersionMap();
 
@@ -539,7 +538,6 @@ ORT_API_STATUS_IMPL(OrtModelEditorAPI::SessionGetOpsetForDomain, _In_ const OrtS
 
   *opset = it->second;
   return nullptr;
-  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtModelEditorAPI::ApplyModelToModelEditorSession,

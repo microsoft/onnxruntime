@@ -4,12 +4,10 @@
 // Licensed under the MIT License.
 
 #include "core/providers/acl/acl_provider_factory.h"
-#include "core/framework/error_code_helper.h"
 #include <atomic>
 #include "acl_execution_provider.h"
 #include "acl_provider_factory_creator.h"
 #include "core/session/abi_session_options_impl.h"
-#include "core/session/ort_apis.h"
 
 namespace onnxruntime {
 
@@ -36,8 +34,6 @@ std::shared_ptr<IExecutionProviderFactory> ACLProviderFactoryCreator::Create(boo
 
 ORT_API_STATUS_IMPL(OrtSessionOptionsAppendExecutionProvider_ACL, _In_ OrtSessionOptions* options,
                     bool enable_fast_math) {
-  ORT_API_IMPL_BEGIN
   options->provider_factories.push_back(onnxruntime::ACLProviderFactoryCreator::Create(enable_fast_math));
   return nullptr;
-  ORT_API_IMPL_END
 }

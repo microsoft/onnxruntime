@@ -336,39 +336,29 @@ ORT_API(void, OrtApis::ReleaseMemoryInfo, _Frees_ptr_opt_ OrtMemoryInfo* p) { de
 #pragma warning(pop)
 #endif
 ORT_API_STATUS_IMPL(OrtApis::MemoryInfoGetName, _In_ const OrtMemoryInfo* ptr, _Out_ const char** out) {
-  ORT_API_IMPL_BEGIN
   *out = ptr->name.c_str();
   return nullptr;
-  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::MemoryInfoGetId, _In_ const OrtMemoryInfo* ptr, _Out_ int* out) {
-  ORT_API_IMPL_BEGIN
   *out = ptr->device.Id();
   return nullptr;
-  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::MemoryInfoGetMemType, _In_ const OrtMemoryInfo* ptr, _Out_ OrtMemType* out) {
-  ORT_API_IMPL_BEGIN
   *out = ptr->mem_type;
   return nullptr;
-  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::MemoryInfoGetType, _In_ const OrtMemoryInfo* ptr, _Out_ OrtAllocatorType* out) {
-  ORT_API_IMPL_BEGIN
   *out = ptr->alloc_type;
   return nullptr;
-  ORT_API_IMPL_END
 }
 
 ORT_API_STATUS_IMPL(OrtApis::CompareMemoryInfo, _In_ const OrtMemoryInfo* info1, _In_ const OrtMemoryInfo* info2,
                     _Out_ int* out) {
-  ORT_API_IMPL_BEGIN
   *out = (*info1 == *info2) ? 0 : -1;
   return nullptr;
-  ORT_API_IMPL_END
 }
 
 ORT_API(void, OrtApis::MemoryInfoGetDeviceType, _In_ const OrtMemoryInfo* info, _Out_ OrtMemoryInfoDeviceType* out) {
