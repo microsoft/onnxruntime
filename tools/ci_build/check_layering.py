@@ -26,8 +26,16 @@ Usage::
     python tools/ci_build/check_layering.py --list       # list current upward includes
     python tools/ci_build/check_layering.py --update-baseline   # print a fresh _BASELINE
 
-Exit code is non-zero when a new upward include appears (CI gate), or when a
-baselined entry disappears (a reminder to tighten the baseline).
+Exit code is non-zero when a new upward include appears, or when a baselined
+entry disappears (a reminder to tighten the baseline). CI runs this check as
+advisory: findings are reported as a warning and do not fail the job.
+
+Limitations: edges are keyed by the source file's path and the include as
+spelled (``core/...`` only), not by the header the compiler resolves. Relative
+includes (e.g. ``"../session/foo.h"``) are not checked, and renaming or moving a
+file shows up as a new edge plus a resolved one even when the dependency is
+unchanged. There is no mechanism for intentional exceptions other than the
+baseline.
 """
 
 from __future__ import annotations
