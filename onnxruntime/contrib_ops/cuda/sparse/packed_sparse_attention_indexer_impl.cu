@@ -2823,13 +2823,15 @@ Status LaunchQsaPackedSparseAttentionIndexer(
         overflow_flags, key_stride, selected_indices, selected_counts, params);
   } else if (use_ragged_prefill) {
     // The tensor-core scorer rounds query/key to BF16, which departs from the FP32 scoring contract of the op, so it
-    // is opt-in (ORT_PACKED_SPARSE_INDEXER_TC_SCORE=1, default off) and only used when the op already computes in
-    // BF16; FP32/FP16 always keep the exact scorer so their top-k selection is not perturbed by BF16 rounding.
+    // is opt-in (ORT_PACKED_SPARSE_INDEXER_TC_SCORE=1, default off) and only used when both the query and the key
+    // state are already BF16; FP32/FP16 queries or key states always keep the exact scorer so their top-k selection
+    // is not perturbed by BF16 rounding.
     static const bool tc_score =
         ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", false);
     static const bool warp_heads =
         ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", true);
-    constexpr bool bf16_compute = std::is_same<T, __nv_bfloat16>::value;
+    constexpr bool bf16_compute =
+        std::is_same<T, __nv_bfloat16>::value && std::is_same<TState, __nv_bfloat16>::value;
     if (bf16_compute && tc_score && params.batch_size == 1 && params.total_tokens >= 64) {
       static onnxruntime::cuda::CudaPerDeviceFlag tc_sm80_image;
       const bool tc_kernel_ready = tc_sm80_image.Get([](int /*device*/) {

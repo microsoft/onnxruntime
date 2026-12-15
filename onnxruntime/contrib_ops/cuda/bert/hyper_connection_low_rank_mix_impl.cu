@@ -4110,8 +4110,8 @@ __global__ void __launch_bounds__(128, 4)
           hv0 = f2.x;
           hv1 = f2.y;
         }
-        const float g0 = Rnd<T>(SigmoidF32(acc_up[n][0] * ds_a));
-        const float g1 = Rnd<T>(SigmoidF32(acc_up[n][1] * ds_a));
+        const float g0 = Rnd<T>(SigmoidF32(Rnd<T>(acc_up[n][0] * ds_a)));
+        const float g1 = Rnd<T>(SigmoidF32(Rnd<T>(acc_up[n][1] * ds_a)));
         pre_sum[n][0] = fmaf(hv0, g0, pre_sum[n][0]);
         pre_sum[n][1] = fmaf(hv1, g1, pre_sum[n][1]);
         inj_a[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_a[0]));
@@ -4131,8 +4131,8 @@ __global__ void __launch_bounds__(128, 4)
           hv0 = f2.x;
           hv1 = f2.y;
         }
-        const float g2 = Rnd<T>(SigmoidF32(acc_up[n][2] * ds_b));
-        const float g3 = Rnd<T>(SigmoidF32(acc_up[n][3] * ds_b));
+        const float g2 = Rnd<T>(SigmoidF32(Rnd<T>(acc_up[n][2] * ds_b)));
+        const float g3 = Rnd<T>(SigmoidF32(Rnd<T>(acc_up[n][3] * ds_b)));
         pre_sum[n][2] = fmaf(hv0, g2, pre_sum[n][2]);
         pre_sum[n][3] = fmaf(hv1, g3, pre_sum[n][3]);
         inj_b[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_b[0]));

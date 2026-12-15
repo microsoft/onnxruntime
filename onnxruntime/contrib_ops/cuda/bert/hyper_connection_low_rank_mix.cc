@@ -309,9 +309,11 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
     // The fused kernel also stores pre_output through half2/bfloat162, so it needs 4-byte alignment.
     const bool pre_output_aligned = reinterpret_cast<uintptr_t>(tensors.pre_output) % 4 == 0;
+    // Its grid has one y block per 32 rows, bounded by the device's grid-y limit.
+    const bool rows_fit_grid = (static_cast<int64_t>(rows) + 31) / 32 <= device_prop.maxGridSize[1];
     const bool can_fuse_up = enable_hc8_fused_up_ &&
                              device_prop.major >= 8 &&
-                             rows >= 64 && branches == 4 && (hidden == 2048 || hidden == 2560) &&
+                             rows >= 64 && rows_fit_grid && branches == 4 && (hidden == 2048 || hidden == 2560) &&
                              rank > 0 && rank <= 256 && (rank % 32) == 0 &&
                              tensors.up_q8 != nullptr && aligned && pre_output_aligned &&
                              !context->GetUseDeterministicCompute() && HyperConnectionFusedHc8UpKernelImageReady();

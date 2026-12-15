@@ -895,6 +895,33 @@ TEST(DynamicSparseAttentionTest, Int8PrefillUnionTiles_CUDA) {
     ComputeSelectedOnlyPrefillExpectedOutput(c, true);
     RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
   }
+  {
+    // One launch mixes tile outcomes: tile 0 (rows 0..7) unions 2049 blocks and overflows the union cap, tile 1
+    // (rows 8..15) stays small and overlapping and is served by the union kernel, and the partial tile 2 (row 16)
+    // has a duplicate index. Both fallback tiles go to the one-query kernel in the same launch as the union tile.
+    SCOPED_TRACE("union cap overflow, union and duplicate tiles in one launch");
+    constexpr int kCacheLength = 8240;
+    constexpr int kBlocksPerQuery = 256;
+    auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 1, false, kSequenceLength, kCacheLength);
+    c.max_selected = kBlocksPerQuery + 1;
+    c.selected_indices.assign(static_cast<size_t>(c.batch_size) * kSequenceLength * c.max_selected, -1);
+    for (int b = 0; b < c.batch_size; ++b) {
+      for (int s = 0; s < kSequenceLength; ++s) {
+        std::vector<int32_t> indices;
+        if (s < 8) {
+          for (int j = 0; j < kBlocksPerQuery; ++j) indices.push_back((s * kBlocksPerQuery + j) * 4 + (s & 3));
+          if (s == 0) indices.push_back(2048 * 4);
+        } else if (s < 16) {
+          for (int j = 0; j < 24; ++j) indices.push_back((s - 8) * 40 + j * 7);
+        } else {
+          indices = {5, 9, 9, 1000, 4097};
+        }
+        set_selection(c, b * kSequenceLength + s, indices);
+      }
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
 }
 
 std::vector<std::pair<const char*, const char*>> PrefillKernelConfigs(const char* kernel, const char* int8_tc) {
