@@ -1,8 +1,9 @@
 # Building the EP Operator Conformance Runner
 
 The runner and the EP op conformance library it uses build with CMake from `src/CMakeLists.txt`, in an EP op
-conformance kit or in `onnxruntime/test/ep_op_conformance` in an ORT checkout. They need no ORT build, private
-headers, or private libraries: the runner uses only ORT's public C/C++ API and loads the ORT runtime at run time.
+conformance kit or in `onnxruntime/test/ep_op_conformance` in an ORT checkout. They don't need ORT to be built from
+source, or ORT's private headers or libraries: the runner uses only ORT's public C/C++ API and loads the ORT runtime
+at run time.
 
 ## Build
 
@@ -27,9 +28,6 @@ The runner is built at:
 | Single-configuration, such as Ninja or Makefiles | `build/runner/ep_op_conformance_test_runner` |
 
 On Windows, the file name ends in `.exe`.
-
-The project treats compiler warnings as errors. If a compiler newer than those ORT tests with reports new warnings,
-add `--compile-no-warning-as-error` to the configure command to build anyway.
 
 The example builds only the runner and its dependencies. To include the runner and library unit tests, configure with
 `-DEP_OP_CONFORMANCE_BUILD_TESTS=ON`, build all targets, and run

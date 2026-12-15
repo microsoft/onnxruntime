@@ -174,8 +174,9 @@ Anything else is rejected instead of being dropped or approximated: custom verif
 sorted verification, repeated runs, custom registries or options, and unsupported graph, attribute, or value forms.
 The supported subset is expected to grow as migration proceeds. Other attribute types, dtypes, and model forms are
 added to the exporter, the generator, and the [case definition format](docs/DEFINITION_FORMAT.md) together with the
-first case that needs them, each with focused tests; see the [migration readiness plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md). A test that cannot be
-exported is blocked until support is added; it is not excluded from migration.
+first case that needs them, each with focused tests; see the
+[migration plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_plan.md). A test that cannot be exported is
+blocked until support is added; it is not excluded from migration.
 
 ### Migration procedure
 
@@ -191,10 +192,10 @@ means the test is not migrated.
    the export call afterwards.
    Review the JSON: it must reflect authored expected values and comparison policy, not observed EP outputs.
 3. Add the exported case object, from the `cases` array of the exported file, to its operator's definition file. Run
-   the generated case on the built-in EPs with `onnxruntime_provider_test`, alongside the original C++ test. Audit assertions outside
-   the exported data, such as custom checks on fetched outputs, guards, error expectations, and provider-dependent
-   behavior. For each provider the C++ test excludes, add a profile exclusion for the case, with its reason, or drop a
-   stale exclusion.
+   the generated case on the built-in EPs with `onnxruntime_provider_test`, alongside the original C++ test. Audit
+   assertions outside the exported data, such as custom checks on fetched outputs, guards, error expectations, and
+   provider-dependent behavior. For each provider the C++ test excludes, add a profile exclusion for the case, with its
+   reason, or drop a stale exclusion.
 4. Check in the definition file. CI generates the cases from every file in `definitions/` and runs them in each
    enabled EP lane.
 5. Delete the C++ test only when every lane where it runs executes the replacement as a blocking check. Until then,
@@ -220,9 +221,10 @@ Exported data does not capture arbitrary follow-up C++ assertions. The
 [comparison contract](docs/TEST_CONTRACTS.md#execution-and-comparison) also identifies the legacy infinity-comparison
 behavior that portable replay does not retain.
 
-Begin migrating tests at scale only after the
-[readiness gate](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#migration-readiness-gate). The [design](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/ep_operator_conformance_design.md) and
-[workstream](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md) describe the broader migration and extraction requirements.
+Migrate a test only when every lane where it runs executes its cases; see the
+[migration plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_plan.md), which also describes the order of migration. The
+[workstream](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md) describes the extraction
+requirements.
 
 ## Built-in EP integration
 
@@ -230,7 +232,7 @@ Built-in EPs are tested inside ORT's own test build, not through the standalone 
 `onnxruntime_provider_test` conformance host ([ep_op_conformance_test.cc](../providers/ep_op_conformance_test.cc))
 runs the generated cases with the same EP factories `OpTester` uses, in every lane and build variant that runs that
 test binary; see the
-[migration readiness plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md#conformance-hosts).
+[migration plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_plan.md#conformance-hosts).
 
 Builds with unit tests generate the cases by default, through `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES`,
 which is on unless the build is minimal or reduced-operator. Generation needs a Python with the packages in
@@ -252,9 +254,9 @@ Exclusions for built-in EPs live in [built-in profiles](docs/TEST_CONTRACTS.md#b
 [`profiles/`](profiles/README.md). Plugin EPs are tested with the standalone runner and
 [plugin profiles](KIT_README.md#configure-your-plugin).
 
-The runner and the `onnxruntime_provider_test` conformance host share the EP op conformance library under `src/library/`, in namespace
-`ort_ep_op_conformance`. Its public headers are in `src/library/include/ort_ep_op_conformance/`; everything else is
-internal:
+The runner and the `onnxruntime_provider_test` conformance host share the EP op conformance library under
+`src/library/`, in namespace `ort_ep_op_conformance`. Its public headers are in
+`src/library/include/ort_ep_op_conformance/`; everything else is internal:
 
 | Header | Purpose |
 | --- | --- |
@@ -267,8 +269,8 @@ internal:
 A host derives from `EpCaseRunner` and implements its private `CreateSession(test_case, settings)`, which creates a
 session for the case on the host's EP, applying the settings it is given. It can instead return `SkipCase` with a
 reason, to skip a case when that is not a failure for the host; the `onnxruntime_provider_test` conformance host
-does this for an EP that is not available in the current environment. `EpCaseRunner` handles everything else: skips, session settings, assignment checks,
-execution, and comparison. Each host decides which profiles and EPs it accepts.
+does this for an EP that is not available in the current environment. `EpCaseRunner` handles everything else: skips,
+session settings, assignment checks, execution, and comparison. Each host decides which profiles and EPs it accepts.
 
 Header-only utilities that the library and the runner share, but that are not part of the library's API, are in
 `src/common/`.
@@ -283,9 +285,9 @@ Header-only utilities that the library and the runner share, but that are not pa
   since `onnxruntime_provider_test` links the library. It does not add ORT's internal include directories, so the code
   builds against ORT's public headers only, as in the kit.
 
-The library does not throw exceptions, so it also works in ORT builds with exceptions disabled, where it is compiled
-with those builds' settings. The standalone runner requires exceptions; it can still test a runtime built without
-them, since it calls ORT only through the C API.
+The library reports errors as values rather than throwing them, so it also works in ORT builds with exceptions
+disabled, where it is compiled with those builds' settings. The standalone runner requires exceptions; it can still
+test a runtime built without them, since it calls ORT only through the C API.
 
 ## Debugging a failing case
 
@@ -359,4 +361,5 @@ so run the integration tests explicitly.
 
 ## Remaining work
 
-The [migration readiness plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_readiness_plan.md) tracks the remaining work, including which lanes are enabled next.
+The [migration plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_plan.md) tracks the remaining work,
+including which lanes are enabled next.

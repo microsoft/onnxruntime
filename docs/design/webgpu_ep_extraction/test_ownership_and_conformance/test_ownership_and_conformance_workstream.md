@@ -24,8 +24,8 @@ Related documents:
 
 - [Execution Provider Operator Conformance Suite](ep_operator_conformance_design.md): the design of the cases, hosts,
   comparison, and CI.
-- [Migration readiness plan](migration_readiness_plan.md): the EP lane inventory and the work needed before broad
-  migration.
+- [Migration plan](migration_plan.md): the EP lane inventory, the work to make each lane run the cases, and how and
+  in what order tests are migrated.
 - [EP op conformance README](../../../../onnxruntime/test/ep_op_conformance/README.md): build and execution commands.
 
 ## Implementation status
@@ -43,8 +43,8 @@ the sections below define requirements.
 | Exporter and JSON case generation | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
 | [1. Main-build integration](#1-main-build-integration) | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
 | [2. Kit and plugin validation CI](#2-kit-and-plugin-validation-ci) | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
-| [3. Existing EP CI adoption](#3-existing-ep-ci-adoption) | In progress | Built-in EPs run the cases in every lane that runs `onnxruntime_provider_test`, and the Windows WebGPU plugin lane runs them through the runner. The CUDA plugin lanes, the browser, and no-exception lanes remain; see the [readiness plan](migration_readiness_plan.md#phases). |
-| [4. Incremental generic migration](#4-incremental-generic-migration) | In progress | The pilot tests (`SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, `TransposeOpTest.TwoDim`) and the float32 variants of `MathOpTest.Mul_float` and `MathOpTest.Add_Broadcast_Axis` are migrated. Broad migration starts after the [readiness gate](migration_readiness_plan.md#migration-readiness-gate). |
+| [3. Existing EP CI adoption](#3-existing-ep-ci-adoption) | In progress | Built-in EPs run the cases in every lane that runs `onnxruntime_provider_test`, and the Windows WebGPU plugin lane runs them through the runner. The CUDA plugin lanes, the browser, and no-exception lanes remain; see the [migration plan](migration_plan.md#lane-readiness). |
+| [4. Incremental generic migration](#4-incremental-generic-migration) | In progress | The pilot tests (`SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, `TransposeOpTest.TwoDim`) and the float32 variants of `MathOpTest.Mul_float` and `MathOpTest.Add_Broadcast_Axis` are migrated; see the [migration plan](migration_plan.md#migration). |
 | [5. WebGPU parity gate](#5-webgpu-parity-gate) | Planned | |
 | [6. Broader migration and kit publication](#6-broader-migration-and-kit-publication) | Planned | Kit publication and release ownership are not yet established. |
 
@@ -240,7 +240,7 @@ behaves correctly. It does not prove release publication or WebGPU parity.
 **Deliverables:** run the suite on every supported built-in EP in its existing runtime lanes. Lanes that already run
 `onnxruntime_provider_test` need only the generated cases and, for EPs that don't support a case, a skip with a reason
 in the EP's built-in profile. Plugin lanes run the standalone runner with a plugin profile. The
-[migration readiness plan](migration_readiness_plan.md) lists the lanes, hosts, and phases.
+[migration plan](migration_plan.md) lists the lanes and hosts, and the work for each.
 
 **Dependencies:** package 1's build and generation. Adoption need not wait for package 2. For each EP, establish its
 owner, lanes and devices, profile and options, reviewed exclusions, and remaining work. Add hosts only for concrete
@@ -257,9 +257,9 @@ assignment is verified, fallback is prohibited, and the workflow triggers cover 
 **Deliverables:** migrate generic C++ tests to JSON definitions, deleting each C++ test in the same change. Extend the
 suite with focused tests as concrete migrations need.
 
-**Dependencies:** each migrated test's lanes must already run the suite blocking (package 3). The exporter and trial
-exports may proceed earlier, with the C++ test remaining canonical. Broad migration starts after the
-[readiness gate](migration_readiness_plan.md#migration-readiness-gate).
+**Dependencies:** each migrated test's lanes must already run the suite blocking (package 3); this is the migration
+plan's [per-test rule](migration_plan.md#the-per-test-rule). The exporter and trial exports may proceed earlier, with
+the C++ test remaining canonical. The [migration plan](migration_plan.md#migration) describes the order.
 
 ### 5. WebGPU parity gate
 
