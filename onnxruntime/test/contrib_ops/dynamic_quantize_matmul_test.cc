@@ -388,6 +388,27 @@ TEST(DynamicQuantizeMatMul, KleidiBiasInitializer) {
   test.Run();
 }
 
+TEST(DynamicQuantizeMatMul, KleidiFallsBackForRowDependentScale) {
+  if (!HasArmSME()) {
+    GTEST_SKIP();
+  }
+  KleidiDynMatMulData data;
+  auto expected = data.Reference(0.f, 0.f, 0.f);
+  auto scales = data.b_scale;
+  for (size_t n = 0; n < data.b_scale.size(); ++n) {
+    scales.push_back(2.f * data.b_scale[n]);
+    expected[data.b_scale.size() + n] *= 2.f;
+  }
+
+  OpTester test("DynamicQuantizeMatMul", 1, kMSDomain);
+  test.AddInput<float>("A", {data.M, data.K}, data.a);
+  test.AddInput<int8_t>("B", {data.K, data.N}, data.b, true);
+  test.AddInput<float>("b_scale", {data.M, data.N}, scales, true);
+  test.AddOutput<float>("Y", {data.M, data.N}, expected);
+  test.SetOutputAbsErr("Y", 0.06f);
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
 // 2. Bias as runtime tensor -> exercise deferred bias add branch.
 TEST(DynamicQuantizeMatMul, KleidiBiasRuntime) {
   if (!HasArmSME()) GTEST_SKIP();

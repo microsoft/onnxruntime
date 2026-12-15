@@ -35,7 +35,6 @@ bool HasElementDataType(const NodeArg& node_arg, int32_t data_type) {
   if (!node_arg.Exists()) {
     return false;
   }
-
   const auto* type_proto = node_arg.TypeAsProto();
   if (!type_proto) {
     return false;
@@ -47,6 +46,36 @@ bool HasElementDataType(const NodeArg& node_arg, int32_t data_type) {
   }
 
   return data_type == actual_data_type;
+}
+
+static bool ScalePreservesOutputShape(const NodeArg& scale, const NodeArg& output) {
+  const auto* scale_shape = scale.Shape();
+  if (!scale_shape) {
+    return false;
+  }
+  if (scale_shape->dim_size() == 0) {
+    return true;
+  }
+  const auto* output_shape = output.Shape();
+  if (!output_shape || scale_shape->dim_size() > output_shape->dim_size()) {
+    return false;
+  }
+  const int offset = output_shape->dim_size() - scale_shape->dim_size();
+  for (int i = 0; i < scale_shape->dim_size(); ++i) {
+    const auto& scale_dim = scale_shape->dim(i);
+    const auto& output_dim = output_shape->dim(i + offset);
+    if (scale_dim.has_dim_value()) {
+      if (scale_dim.dim_value() == 1 ||
+          (output_dim.has_dim_value() && scale_dim.dim_value() == output_dim.dim_value())) {
+        continue;
+      }
+    } else if (scale_dim.has_dim_param() && !scale_dim.dim_param().empty() &&
+               output_dim.has_dim_param() && scale_dim.dim_param() == output_dim.dim_param()) {
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 // Return total mnumber of Elements.
@@ -150,6 +179,12 @@ Status MatMulIntegerToFloatFusion::ApplyImpl(Graph& graph, bool& modified, int g
     Node& cast_node = *graph.GetNode(p_cast_node->Index());
     Node& matmulinteger_node = *graph.GetNode(p_matmulinteger_node->Index());
     Node& mul_node_right = *graph.GetNode(p_mul_node_right->Index());
+
+    if (!is_dml_ep &&
+        (!ScalePreservesOutputShape(*mul_node_right.InputDefs()[0], *cast_node.OutputDefs()[0]) ||
+         !ScalePreservesOutputShape(*mul_node_right.InputDefs()[1], *cast_node.OutputDefs()[0]))) {
+      continue;
+    }
 
     if (node_indices_to_remove.contains(matmulinteger_node.Index()) ||
         node_indices_to_remove.contains(cast_node.Index()) ||

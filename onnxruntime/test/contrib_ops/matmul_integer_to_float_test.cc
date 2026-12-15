@@ -5,6 +5,7 @@
 #include "core/framework/tensor.h"
 #include "core/mlas/inc/mlas.h"
 #include "core/session/inference_session.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -37,6 +38,7 @@ class QuantizedMatMulScaleTester : public OpTester {
     const std::string model_bytes = model.ToProto().SerializeAsString();
     SessionOptions options;
     options.graph_optimization_level = TransformerLevel::Default;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsMlasDisableKleidiAi, "1"));
     InferenceSession session(options, GetEnvironment());
     ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultCpuExecutionProvider()));
     ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));

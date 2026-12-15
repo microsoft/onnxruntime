@@ -182,10 +182,6 @@ class MatMulIntegerBase : public OpKernel {
       return false;
     }
 
-    if (!AreScalesValid(*ctx.scale)) {
-      return false;
-    }
-
     if (!IsBShapeSupportedForDynamicQuant(tensor.Shape())) {
       return false;
     }
@@ -206,13 +202,24 @@ class MatMulIntegerBase : public OpKernel {
 
     if (IsBTransposed()) {
       std::swap(ctx.K, ctx.N);
-      ctx.b_data = quantization::TransPoseInputData(ctx.b_data, ctx.transposed_buffer, alloc, ctx.N, ctx.K);
     }
 
     // KleidiAI dynamic-qgemm packing is not expected to handle degenerate shapes.
     // If K==0 there is nothing to reduce over, and the RHS packer may dereference invalid memory.
     if (ctx.K == 0 || ctx.N == 0) {
       return false;
+    }
+
+    const auto& scale_shape = ctx.scale->Shape();
+    if (!(scale_shape.NumDimensions() == 0 ||
+          (scale_shape.NumDimensions() == 1 &&
+           (scale_shape[0] == 1 || scale_shape[0] == static_cast<int64_t>(ctx.N)))) ||
+        !AreScalesValid(*ctx.scale)) {
+      return false;
+    }
+
+    if (IsBTransposed()) {
+      ctx.b_data = quantization::TransPoseInputData(ctx.b_data, ctx.transposed_buffer, alloc, ctx.N, ctx.K);
     }
 
     if (ctx.bias != nullptr) {

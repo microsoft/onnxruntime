@@ -12495,6 +12495,33 @@ TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusionRejectsOverlappingPat
                                         TransformerLevel::Level2, 1, {}, post_graph_checker));
 }
 
+TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusionPreservesExpandingMul) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* lhs = builder.MakeInput<uint8_t>({{2, 2}});
+    auto* rhs = builder.MakeInput<uint8_t>({{2, 1}});
+    auto* scale_a = builder.MakeInput<float>({{1}});
+    auto* scale_b = builder.MakeInput<float>({{3}});
+    auto* matmul = builder.MakeIntermediate();
+    auto* cast = builder.MakeIntermediate();
+    auto* scales = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+
+    builder.AddNode("MatMulInteger", {lhs, rhs}, {matmul});
+    builder.AddNode("Cast", {matmul}, {cast})
+        .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+    builder.AddNode("Mul", {scale_a, scale_b}, {scales});
+    builder.AddNode("Mul", {cast, scales}, {output});
+  };
+  auto post_graph_checker = [](InferenceSessionWrapper& session) {
+    auto counts = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(counts["MatMulInteger"], 1);
+    EXPECT_EQ(counts["Mul"], 2);
+    EXPECT_EQ(counts["com.microsoft.MatMulIntegerToFloat"], 0);
+  };
+  TransformerTester(build_test_case, post_graph_checker, TransformerLevel::Default, TransformerLevel::Level2,
+                    13, 0.0, 0.0, std::make_unique<MatMulIntegerToFloatFusion>());
+}
+
 TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusion_Int8Bias_Input0) {
   constexpr const ORTCHAR_T* model_uri = ORT_TSTR("testdata/matmul_integer_to_float_int8_bias_initializer_index1.onnx");
   std::shared_ptr<Model> p_model;
