@@ -364,6 +364,60 @@ KvCacheFormatPair CurrentNodeFormats(const Node& node) {
   return pair;
 }
 
+// The format a side currently stores: its k/v_cache_format attribute, or else the cache element type (with the
+// k/v_cache_dtype and k/v_quant_type attributes) of a pre-quantized model. Auto when it matches the activations.
+KvFormat ExistingSideFormat(const Node& node, const KvRewriteDescriptor& desc, const NodeArg* cache_arg,
+                            int32_t io_type, bool is_key) {
+  KvFormat f;
+  const std::string spec = GetStringAttr(node, is_key ? "k_cache_format" : "v_cache_format");
+  if (!spec.empty()) {
+    std::string err;
+    if (!ParseKvFormat(spec, f, err)) f = KvFormat{};
+    return f;
+  }
+  const int32_t cache_type = GetElementType(cache_arg);
+  if (cache_type == kDataTypeUndefined || cache_type == io_type) return f;
+  switch (cache_type) {
+    case kDataTypeFloat16:
+      f.element = KvLogicalType::kFloat16;
+      return f;
+    case kDataTypeBFloat16:
+      f.element = KvLogicalType::kBFloat16;
+      return f;
+    case kDataTypeInt8:
+      f.element = KvLogicalType::kInt8;
+      f.bits_per_value = 8;
+      break;
+    case kDataTypeFloat8E4M3FN:
+      f.element = KvLogicalType::kFloat8E4M3FN;
+      f.bits_per_value = 8;
+      break;
+    case kDataTypeUint8: {
+      const std::string dtype =
+          desc.has_cache_dtype_attrs ? GetStringAttr(node, is_key ? "k_cache_dtype" : "v_cache_dtype") : "";
+      f.element = kv_cache::detail::ToLowerCopy(dtype) == "float4e2m1" ? KvLogicalType::kFloat4E2M1 : KvLogicalType::kInt4;
+      f.bits_per_value = 4;
+      break;
+    }
+    default:
+      return f;
+  }
+  f.encoding = KvEncoding::kScalarLinear;
+  f.scale.type = kDataTypeFloat;
+  // DynamicSparseAttention has no quant attributes; its quantized caches use static PER_CHANNEL scales.
+  const std::string quant = desc.has_quant_attrs
+                                ? kv_cache::detail::ToLowerCopy(GetStringAttr(node, is_key ? "k_quant_type" : "v_quant_type"))
+                                : "per_channel";
+  if (quant == "per_channel") {
+    f.scale.granularity = KvQuantGranularity::kPerChannel;
+  } else if (quant == "per_token_head") {
+    f.scale.granularity = KvQuantGranularity::kPerTokenHead;
+  } else {
+    f.scale.granularity = KvQuantGranularity::kPerTensor;
+  }
+  return f;
+}
+
 // Checks the node's other inputs and attributes against the kernel path the rewrite selects, so a rewrite never
 // produces a node that only fails at execution. `runtime_path` is true when the format runs on the experimental
 // KvFormat kernels. Returns an empty string when compatible.
@@ -636,6 +690,14 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       caps_q.activation_type = io_type;
       caps_q.head_dim = geom.head_size;
       caps_q.pair = wants_format ? pair : CurrentNodeFormats(node);
+      if (wants_format) {
+        // rewrite_side leaves an auto side's cache unchanged, so check the format that side actually keeps rather
+        // than resolving it to the activation type.
+        if (pair.k.IsAuto()) caps_q.pair.k = ExistingSideFormat(node, *desc, kin, io_type, /*is_key=*/true);
+        if (pair.v.IsAuto() && !is_latent && vin != nullptr) {
+          caps_q.pair.v = ExistingSideFormat(node, *desc, vin, io_type, /*is_key=*/false);
+        }
+      }
       caps_q.features = build_features_;
       caps_q.tiered = tiered;
       const KvFormatCapsResult caps =
@@ -808,13 +870,19 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     if (!is_latent && vin != nullptr && desc->v_host_idx >= 0) {
       wire_host(desc->v_host_idx, vin);
     }
-    // Side planes that are graph inputs (dynamic side planes) need matching host side planes, and only then.
-    if (HasInput(node, desc->k_scale_idx) && is_dynamic_graph_input(node.InputDefs()[desc->k_scale_idx])) {
+    // Only dynamic side planes (PER_TOKEN_HEAD / PER_GROUP) need matching host side planes. A static PER_TENSOR or
+    // PER_CHANNEL scale can also be a graph input, so decide from the side's resolved format (rewrite_side has
+    // already recorded it in k/v_cache_format), not from graph-input membership.
+    auto has_dynamic_side_plane = [&](int scale_idx, const NodeArg* cache_arg, bool is_key) {
+      return HasInput(node, scale_idx) && is_dynamic_graph_input(node.InputDefs()[scale_idx]) &&
+             ExistingSideFormat(node, *desc, cache_arg, io_type, is_key).NeedsSidePlane();
+    };
+    if (has_dynamic_side_plane(desc->k_scale_idx, kin, /*is_key=*/true)) {
       wire_host(desc->k_side_host_idx, node.InputDefs()[desc->k_scale_idx]);
     } else {
       detach_input(node, desc->k_side_host_idx);
     }
-    if (HasInput(node, desc->v_scale_idx) && is_dynamic_graph_input(node.InputDefs()[desc->v_scale_idx])) {
+    if (has_dynamic_side_plane(desc->v_scale_idx, vin, /*is_key=*/false)) {
       wire_host(desc->v_side_host_idx, node.InputDefs()[desc->v_scale_idx]);
     } else {
       detach_input(node, desc->v_side_host_idx);

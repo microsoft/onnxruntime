@@ -3,6 +3,7 @@
 
 #include "core/optimizer/kv_cache_format_caps.h"
 
+#include <algorithm>
 #include <string>
 
 namespace onnxruntime {
@@ -269,9 +270,20 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
                          "implement the operator");
     }
   }
-  if (query.op_type == "PagedAttention") return CheckCudaPagedAttention(query);
-  if (query.op_type == "SparsePagedAttention") return CheckCudaSparsePagedAttention(query);
-  if (query.op_type == "DynamicSparseAttention") return CheckCudaDynamicSparseAttention(query);
+  // The build feature flags describe this core binary, which only matters for the in-tree CUDA EP. A separately built
+  // CUDA plugin EP has its own build options that the core cannot see, so let its kernels validate FP8 / packed
+  // 4-bit support instead of rejecting the rewrite here.
+  const auto first_cuda = std::find_if(query.registered_eps.begin(), query.registered_eps.end(),
+                                       [](const std::string& ep) {
+                                         return ep == "CUDAExecutionProvider" || ep == "CudaPluginExecutionProvider";
+                                       });
+  KvFormatCapsQuery effective_query = query;
+  if (*first_cuda == "CudaPluginExecutionProvider") {
+    effective_query.features = KvFormatBuildFeatures{};
+  }
+  if (query.op_type == "PagedAttention") return CheckCudaPagedAttention(effective_query);
+  if (query.op_type == "SparsePagedAttention") return CheckCudaSparsePagedAttention(effective_query);
+  if (query.op_type == "DynamicSparseAttention") return CheckCudaDynamicSparseAttention(effective_query);
   return Unsupported("unsupported operator for KV cache format rewriting: '" + std::string(query.op_type) + "'",
                      "PagedAttention, SparsePagedAttention, DynamicSparseAttention");
 }

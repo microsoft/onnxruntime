@@ -38,6 +38,8 @@ namespace {
 
 using namespace kv_cache;
 
+// Graph-building helpers and transformer tests need the contrib op schemas; the pure format / capability tests do not.
+#if !defined(DISABLE_CONTRIB_OPS)
 ONNX_NAMESPACE::TypeProto MakeTp(int32_t elem_type, const std::vector<int64_t>& dims,
                                  const std::vector<std::string>& dim_params = {}) {
   ONNX_NAMESPACE::TypeProto tp;
@@ -265,6 +267,7 @@ Status ApplyKvLayout(Graph& g, const std::vector<std::pair<const char*, std::str
   modified = false;
   return xf.Apply(g, modified, logging::LoggingManager::DefaultLogger());
 }
+#endif  // !defined(DISABLE_CONTRIB_OPS)
 
 }  // namespace
 
@@ -336,6 +339,7 @@ TEST(KvCacheFormatCapsTest, FiveInitialPresetsSupported) {
   }
 }
 
+#if !defined(DISABLE_CONTRIB_OPS)
 TEST(KvCacheLayoutTransformerTest, RewritesK8V4AsymmetricAndIsIdempotent) {
   auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 256);
   ConfigOptions opts;
@@ -460,6 +464,7 @@ TEST(KvCacheLayoutTransformerTest, WiresTieredHostInputsForPagedAndSparsePaged) 
     }
   }
 }
+#endif  // !defined(DISABLE_CONTRIB_OPS)
 
 namespace {
 
@@ -477,12 +482,14 @@ KvFormatCapsResult QueryCaps(std::string_view op, std::string_view spec, bool ti
   return CheckKvFormatCapabilities(q);
 }
 
+#if !defined(DISABLE_CONTRIB_OPS)
 const Node* FindOp(const Graph& g, std::string_view op) {
   for (const auto& n : g.Nodes()) {
     if (n.OpType() == op) return &n;
   }
   return nullptr;
 }
+#endif  // !defined(DISABLE_CONTRIB_OPS)
 
 }  // namespace
 
@@ -554,6 +561,24 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
   q.activation_type = kDataTypeFloat16;
   ASSERT_TRUE(ResolveKvPreset("int8_g64", q.pair));
   EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
+}
+
+// The core's build flags describe only the in-tree CUDA EP; a separately built CUDA plugin validates its own support.
+TEST(KvCacheFormatCapsTest, CoreBuildFeaturesDoNotGateCudaPluginEp) {
+  KvFormatCapsQuery q;
+  q.op_type = "PagedAttention";
+  q.activation_type = kDataTypeBFloat16;
+  q.head_dim = 128;
+  q.features = KvFormatBuildFeatures{/*cuda_fp8_kv=*/false, /*cuda_int4_kv=*/false};
+  for (const char* preset : {"fp8_token_head", "nvfp4_g16", "k8v4"}) {
+    SCOPED_TRACE(preset);
+    ASSERT_TRUE(ResolveKvPreset(preset, q.pair));
+    q.registered_eps = {"CUDAExecutionProvider"};
+    EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
+    q.registered_eps = {"CudaPluginExecutionProvider"};
+    const auto res = CheckKvFormatCapabilities(q);
+    EXPECT_TRUE(res.supported) << res.reason;
+  }
 }
 
 TEST(KvCacheFormatTest, ShorthandWordsMeanTheSameEverywhere) {
@@ -628,6 +653,7 @@ TEST(KvCacheFormatTest, RemovedEncodingsAndWindowsAreRejected) {
   EXPECT_FALSE(ParseKvFormatPair("k=fp16|v=fp16|window=64,1024,768,kv,int8", pair, err));
 }
 
+#if !defined(DISABLE_CONTRIB_OPS)
 TEST(KvCacheLayoutTransformerTest, UnsupportedFormatFailsWithNotImplemented) {
   auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 256);
   ConfigOptions opts;
@@ -912,6 +938,62 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
     EXPECT_TRUE(pa->InputDefs()[14]->Exists());
     EXPECT_TRUE(g.IsInitializedTensor(pa->InputDefs()[14]->Name()));
   }
+
+  // 7. Rewriting only V checks the K format the cache keeps (INT8 per-channel), not the activation type: INT8 K with
+  //    FP16 V has no kernel, so strict mode fails and strict=0 leaves the node unchanged.
+  for (const bool strict : {true, false}) {
+    SCOPED_TRACE(strict ? "strict" : "strict=0");
+    auto model = build_int8_per_channel_model();
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    const Status st = ApplyKvLayout(
+        g, {{kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}, {kOrtSessionOptionsKvCacheFormatV, "fp16"}},
+        modified);
+    if (strict) {
+      EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
+    } else {
+      ASSERT_STATUS_OK(st);
+    }
+    EXPECT_FALSE(modified);
+    const Node* pa = FindOp(g, "PagedAttention");
+    ASSERT_NE(pa, nullptr);
+    EXPECT_EQ(pa->InputDefs()[4]->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_INT8);
+  }
+}
+
+// Static PER_TENSOR scales supplied as graph inputs are not dynamic side planes, so streaming must not give them host
+// side planes.
+TEST(KvCacheLayoutTransformerTest, StreamingStaticGraphInputScalesAddsNoHostSidePlanes) {
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+  Graph& g = model->MainGraph();
+  AttachNodeInput(g, "PagedAttention", 14, "k_scale", MakeTp(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {1}));
+  AttachNodeInput(g, "PagedAttention", 15, "v_scale", MakeTp(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {1}));
+  Node* node = nullptr;
+  for (auto& n : g.Nodes()) {
+    if (n.OpType() == "PagedAttention") node = &n;
+  }
+  ASSERT_NE(node, nullptr);
+  for (NodeArg* arg : {node->MutableInputDefs()[3], node->MutableInputDefs()[4], node->MutableOutputDefs()[1],
+                       node->MutableOutputDefs()[2]}) {
+    ONNX_NAMESPACE::TypeProto tp = *arg->TypeAsProto();
+    tp.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT8);
+    ASSERT_STATUS_OK(arg->UpdateTypeAndShape(tp, false, true, logging::LoggingManager::DefaultLogger()));
+  }
+  node->AddAttribute("k_quant_type", std::string("PER_TENSOR"));
+  node->AddAttribute("v_quant_type", std::string("PER_TENSOR"));
+  g.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(g.Resolve());
+
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"}}, modified));
+  ASSERT_TRUE(modified);
+  const Node* pa = FindOp(g, "PagedAttention");
+  ASSERT_NE(pa, nullptr);
+  ASSERT_GT(pa->InputDefs().size(), 27U);
+  EXPECT_EQ(pa->InputDefs()[24]->Name(), "past_key_values.0.key_host");
+  EXPECT_EQ(pa->InputDefs()[25]->Name(), "past_key_values.0.value_host");
+  EXPECT_FALSE(pa->InputDefs()[26]->Exists());
+  EXPECT_FALSE(pa->InputDefs()[27]->Exists());
 }
 
 // Every requirement of the kernel path the rewrite selects is checked before the node is changed: strict mode fails,
@@ -2210,6 +2292,8 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, K8v4WideRangeBf16QueryMatchesRefere
 #endif  // !defined(DISABLE_FLOAT8_TYPES) && defined(USE_FP8_KV_CACHE) && defined(USE_INT4_KV_CACHE)
 
 #endif  // defined(USE_CUDA)
+
+#endif  // !defined(DISABLE_CONTRIB_OPS)
 
 }  // namespace test
 }  // namespace onnxruntime

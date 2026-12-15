@@ -146,7 +146,10 @@ struct KvFp16ScaleParams {
 };
 
 __device__ __forceinline__ KvFp16ScaleParams KvMakeInt8G64Scale(float absmax) {
-  const __half s = __float2half_rn(absmax > 0.0f ? absmax / 127.0f : 0.0f);
+  // Bound the scale to the finite FP16 range so very large (but finite) BF16/FP32 groups saturate instead of
+  // producing an infinite scale, which would decode as 0 * inf = NaN.
+  constexpr float kMaxScale = 65504.0f;
+  const __half s = __float2half_rn(absmax > 0.0f ? fminf(kMaxScale, absmax / 127.0f) : 0.0f);
   const float rep = __half2float(s);
   return {s, rep > 0.0f ? (1.0f / rep) : 0.0f};
 }
