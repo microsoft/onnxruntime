@@ -42,6 +42,23 @@ class LayeringCheckerTest(unittest.TestCase):
             {(source, f"core/framework/{name}.h") for name in ("one", "two", "three")},
         )
 
+    def test_multiline_comments_in_include_directives(self):
+        source = "onnxruntime/core/common/source.cc"
+        self.write(
+            source,
+            '#include /* first\nsecond */ "core/framework/one.h"\n'
+            "# /* first\nsecond */ include /* third\nfourth */ <core/framework/two.h>\n"
+            '#include /* fake\n#include "core/session/ignored.h"\n*/ "core/framework/three.h"\n'
+            '#include "core/framework/four.h" // comment\n'
+            '#include // comment\n"core/session/ignored.h"\n'
+            '#inc/* comment\ncontinued */lude "core/session/ignored2.h"\n'
+            '#include "core/framework/five.h"\n',
+        )
+        self.assertEqual(
+            check_layering.find_upward_includes(self.root),
+            {(source, f"core/framework/{name}.h") for name in ("one", "two", "three", "four", "five")},
+        )
+
     def test_comments_raw_strings_downward_unknown_and_top_sources_excluded(self):
         self.write(
             "onnxruntime/core/framework/source.cc",

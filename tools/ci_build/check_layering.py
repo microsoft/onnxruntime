@@ -166,7 +166,10 @@ def find_upward_includes(repo_root: Path) -> set[tuple[str, str]]:
         raise error
 
     def strip_non_directive(match: re.Match[str]) -> str:
-        if match.group("raw") is not None or match.group("comment") is not None:
+        comment = match.group("comment")
+        if comment is not None and comment.startswith("/*"):
+            return " "
+        if match.group("raw") is not None or comment is not None:
             return re.sub(r"[^\n]", " ", match.group())
         return match.group()
 
