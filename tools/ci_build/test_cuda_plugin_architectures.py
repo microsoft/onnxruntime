@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
+import re
 import subprocess
 import tempfile
 import unittest
@@ -79,12 +80,18 @@ endif()
             ("75;86;120", "75-real;86-real;120-virtual", ("120",)),
             ("75;86;120a", "75-real;86-real;120-virtual", ("120",)),
             ("121", "121-virtual", ("121",)),
-            # sm_120 SASS also runs on 12.1, so the Windows arm64 list gets no sm_121 copy.
+            # sm_120 SASS also runs on 12.1, so these targets need no sm_121 copy.
             ("120-real;121-real", "120-virtual;121-virtual", ("120",)),
         )
         for architectures, expected_architectures, expected_native_ccs in cases:
             with self.subTest(architectures=architectures):
                 self._check_llm_target(architectures, True, expected_architectures, expected_native_ccs)
+
+    def test_windows_arm64_cuda13_plugin_keeps_sm100_family_sass(self):
+        pipeline = Path(__file__).parent / "github" / "azure-pipelines" / "plugin-cuda13-pipeline.yml"
+        match = re.search(r"cmake_windows_arm64_cuda_archs:\s*'([^']+)'", pipeline.read_text(encoding="utf-8"))
+        self.assertIsNotNone(match)
+        self._check_llm_target(match.group(1), True, "100f-real;120-virtual;121-virtual", ("120",))
 
     def test_other_architectures_and_non_msvc_builds_do_not_add_sm120_sass(self):
         cases = (
