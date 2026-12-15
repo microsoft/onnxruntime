@@ -826,6 +826,12 @@ class SQNBitGemmShortExecuteTest : public MlasTestFixture<MlasSQNBitGemmTest<Blk
               tests_registered += RegisterSingleTest(1, N, K, ComputeType, WithThreadpool, Symmetric, true);
             }
           }
+
+          // AVX2 BlkLen32 prefill panel kernel: 8-column panels plus 4 general-kernel tail
+          // columns, row counts that leave 1-3-row tiles, and K long enough to span several
+          // L2 K-chunks (accumulate path).
+          tests_registered += RegisterSingleTest(37, 1036, 2048, ComputeType, WithThreadpool, Symmetric, true);
+          tests_registered += RegisterSingleTest(130, 20, 4096, ComputeType, WithThreadpool, Symmetric, false);
         }
       }
     }
