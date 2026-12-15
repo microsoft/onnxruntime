@@ -49,10 +49,16 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         if preset:
             options.add_session_config_entry("session.kv_cache.preset", preset)
         ep_devices = [d for d in get_ep_devices() if d.ep_name == "CUDAExecutionProvider"]
-        if ep_devices:
-            options.add_provider_for_devices(ep_devices, {})
-            return InferenceSession(model_bytes, sess_options=options)
-        return InferenceSession(model_bytes, sess_options=options, providers=["CUDAExecutionProvider"])
+        try:
+            if ep_devices:
+                options.add_provider_for_devices(ep_devices, {})
+                return InferenceSession(model_bytes, sess_options=options)
+            return InferenceSession(model_bytes, sess_options=options, providers=["CUDAExecutionProvider"])
+        except Exception as exc:
+            # FP8 and packed 4-bit KV caches are optional CUDA build features.
+            if preset and "not enabled in this build" in str(exc):
+                raise unittest.SkipTest(f"KV cache preset '{preset}' is not enabled in this build") from exc
+            raise
 
     @staticmethod
     def _build_rel_model(

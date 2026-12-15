@@ -2819,8 +2819,6 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Output(0, "output", "Shape (token_count, num_heads * head_size).", "T")
         .Output(1, "key_cache_out", "In-place alias of key_cache.", "T_CACHE_K", OpSchema::Optional)
         .Output(2, "value_cache_out", "In-place alias of value_cache.", "T_CACHE_V", OpSchema::Optional)
-        .Output(3, "k_scale_out", "Optional in-place alias of k_scale.", "T_K_SCALE", OpSchema::Optional)
-        .Output(4, "v_scale_out", "Optional in-place alias of v_scale.", "T_V_SCALE", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"}, "Activation type.")
         .TypeConstraint("T_CACHE_K", {"tensor(float16)", "tensor(bfloat16)", "tensor(int8)", "tensor(float8e4m3fn)", "tensor(uint8)"},
                         "Main key-cache storage type.")
@@ -2833,7 +2831,6 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("S", {"tensor(int32)"}, "Index and length type.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           PagedAttentionTypeAndShapeInference(ctx);
-          PropagatePagedSideOutputs(ctx, 19, 20);
         }));
 
 constexpr const char* SparseAttention_ver1_doc = R"DOC(

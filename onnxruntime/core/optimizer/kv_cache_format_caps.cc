@@ -35,6 +35,21 @@ bool IsPackedUint8Codec(KvSideCodecKind k) noexcept {
   return KvSideCodecStorageType(k) == kDataTypeUint8;
 }
 
+bool IsWebGpuFloatType(int32_t dt) noexcept {
+  return dt == kDataTypeFloat || dt == kDataTypeFloat16;
+}
+
+// Whether a WebGPU kernel registration matches the node after the rewrite: partitioning assigns the node to WebGPU
+// only if its type constraints accept the activation and the rewritten cache storage types.
+bool WebGpuKernelMatches(const KvFormatCapsQuery& q) noexcept {
+  const int32_t ks = q.pair.k.StorageDataType(q.activation_type);
+  const int32_t vs = q.pair.v.StorageDataType(q.activation_type);
+  if (q.op_type == "DynamicSparseAttention") {
+    return IsWebGpuFloatType(q.activation_type) && IsWebGpuFloatType(ks) && IsWebGpuFloatType(vs);
+  }
+  return q.activation_type == kDataTypeFloat16 && ks == kDataTypeFloat16 && vs == kDataTypeFloat16;
+}
+
 KvFormatCapsResult Unsupported(std::string reason, std::string summary) {
   KvFormatCapsResult r;
   r.supported = false;
@@ -256,11 +271,12 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
                        "CUDAExecutionProvider / CudaPluginExecutionProvider");
   }
   // Partitioning gives the node to the first registered EP that has a matching kernel, so CUDA being registered is
-  // not enough. WebGPU also implements these operators for native caches; ahead of CUDA it would take a native node,
-  // which then fails on host-tier inputs, or silently ignore a format it does not implement.
+  // not enough. WebGPU also implements these operators for native caches; ahead of CUDA it would take a node whose
+  // rewritten types still match its kernel, which then fails on host-tier inputs or silently ignores a format it does
+  // not implement. A rewrite that changes the cache types away from WebGPU's constraints falls through to CUDA.
   for (const auto& ep : query.registered_eps) {
     if (ep == "CUDAExecutionProvider" || ep == "CudaPluginExecutionProvider") break;
-    if (ep == "WebGpuExecutionProvider" &&
+    if (ep == "WebGpuExecutionProvider" && WebGpuKernelMatches(query) &&
         (query.tiered || !IsNativeKvSide(query.pair.k) || !IsNativeKvSide(query.pair.v))) {
       return Unsupported("WebGpuExecutionProvider is registered ahead of the CUDA EP and would be assigned '" +
                              std::string(query.op_type) +

@@ -1817,7 +1817,16 @@ common::Status InferenceSession::TransformGraph(onnxruntime::Graph& graph, bool 
   if (HasKvCacheLayoutConfig(session_options_.config_options)) {
     KvCacheLayoutConfig kv_layout_cfg;
     ORT_RETURN_IF_ERROR_SESSIONID_(ParseKvCacheLayoutConfig(session_options_.config_options, kv_layout_cfg));
-    KvCacheLayoutTransformer kv_layout_transformer(std::move(kv_layout_cfg), execution_providers_.GetIds());
+    // The CUDA plugin EP reports kCudaExecutionProvider as its type; name it separately so the capability check uses
+    // the plugin's own kernel validation instead of this core binary's in-tree CUDA build features.
+    std::vector<std::string> kv_layout_eps;
+    kv_layout_eps.reserve(execution_providers_.NumProviders());
+    for (const auto& ep : execution_providers_) {
+      kv_layout_eps.push_back(ep->Type() == kCudaExecutionProvider && ep->GetOrtEp() != nullptr
+                                  ? std::string("CudaPluginExecutionProvider")
+                                  : ep->Type());
+    }
+    KvCacheLayoutTransformer kv_layout_transformer(std::move(kv_layout_cfg), std::move(kv_layout_eps));
     ORT_RETURN_IF_ERROR_SESSIONID_(apply_transformer_once(kv_layout_transformer, *session_logger_, graph));
   }
 #endif

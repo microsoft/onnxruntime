@@ -1111,14 +1111,67 @@ TEST(KvCacheLayoutTransformerTest, TieringKeepsDistinctBlockTablesDistinct) {
   }
 }
 
+// Retyping a cache input changes it for every consumer, so layers sharing a cache must agree on its format.
+TEST(KvCacheLayoutTransformerTest, SharedCacheRejectsConflictingFormats) {
+  auto build_shared_value_model = []() {
+    auto model = BuildMultiLayerPagedAttentionModel(2, /*shared_block_table=*/true);
+    Graph& g = model->MainGraph();
+    NodeArg* shared_v = g.GetNodeArg("past_key_values.0.value");
+    for (auto& n : g.Nodes()) {
+      if (n.Name() == "attn_1") n.MutableInputDefs()[4] = shared_v;
+    }
+    std::vector<const NodeArg*> inputs;
+    for (const auto* in : g.GetInputs()) {
+      if (in->Name() != "past_key_values.1.value") inputs.push_back(in);
+    }
+    g.SetInputs(inputs);
+    ORT_ENFORCE(g.Resolve().IsOK());
+    return model;
+  };
+  const std::string layer1_key = std::string(kOrtSessionOptionsKvCacheLayerFormatPrefix) + "past_key_values.1.key";
+
+  {
+    auto model = build_shared_value_model();
+    bool modified = false;
+    const auto st = ApplyKvLayout(model->MainGraph(),
+                                  {{kOrtSessionOptionsKvCachePreset, "int8_g64"}, {layer1_key.c_str(), "fp8"}},
+                                  modified);
+    ASSERT_FALSE(st.IsOK());
+    EXPECT_NE(st.ErrorMessage().find("past_key_values.0.value"), std::string::npos) << st.ErrorMessage();
+    EXPECT_FALSE(modified);
+  }
+  {
+    auto model = build_shared_value_model();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(model->MainGraph(),
+                                   {{kOrtSessionOptionsKvCacheStrict, "0"},
+                                    {kOrtSessionOptionsKvCachePreset, "int8_g64"},
+                                    {layer1_key.c_str(), "fp8"}},
+                                   modified));
+    EXPECT_FALSE(modified);
+    EXPECT_EQ(model->MainGraph().GetNodeArg("past_key_values.0.value")->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+  }
+  {
+    // Layers that agree on the shared cache's format are rewritten together.
+    auto model = build_shared_value_model();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(model->MainGraph(), {{kOrtSessionOptionsKvCachePreset, "int8_g64"}}, modified));
+    EXPECT_TRUE(modified);
+    EXPECT_EQ(model->MainGraph().GetNodeArg("past_key_values.0.value")->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_INT8);
+  }
+}
+
 // Partitioning assigns the node to the first registered EP with a matching kernel; WebGPU ahead of CUDA would take
 // a native node and then reject its host-tier inputs.
 TEST(KvCacheFormatCapsTest, EpRegistrationOrderDecidesAssignment) {
-  auto query = [](std::vector<std::string> eps, std::string_view spec, bool tiered) {
+  auto query = [](std::vector<std::string> eps, std::string_view spec, bool tiered,
+                  int32_t activation_type = kDataTypeFloat16, std::string_view op_type = "PagedAttention") {
     KvFormatCapsQuery q;
-    q.op_type = "PagedAttention";
+    q.op_type = op_type;
     q.registered_eps = std::move(eps);
-    q.activation_type = kDataTypeFloat16;
+    q.activation_type = activation_type;
     q.head_dim = 128;
     q.features = KvFormatBuildFeatures{true, true};
     q.tiered = tiered;
@@ -1129,10 +1182,20 @@ TEST(KvCacheFormatCapsTest, EpRegistrationOrderDecidesAssignment) {
   const std::vector<std::string> webgpu_first = {"WebGpuExecutionProvider", "CUDAExecutionProvider"};
   const std::vector<std::string> cuda_first = {"CUDAExecutionProvider", "WebGpuExecutionProvider"};
   EXPECT_FALSE(query(webgpu_first, "auto", /*tiered=*/true).supported);
-  EXPECT_FALSE(query(webgpu_first, "int8_g64", false).supported);
   EXPECT_TRUE(query(webgpu_first, "fp16", false).supported);
   EXPECT_TRUE(query(cuda_first, "auto", /*tiered=*/true).supported);
   EXPECT_TRUE(query(cuda_first, "int8_g64", false).supported);
+  // WebGPU registers PagedAttention for FP16 caches only, so quantized caches or BF16 activations move the node to
+  // CUDA even when WebGPU is registered first.
+  for (const char* spec : {"int8_g64", "k8v4", "int8"}) {
+    SCOPED_TRACE(spec);
+    const auto r = query(webgpu_first, spec, false);
+    EXPECT_TRUE(r.supported) << r.reason;
+  }
+  EXPECT_TRUE(query(webgpu_first, "auto", /*tiered=*/true, kDataTypeBFloat16).supported);
+  // WebGPU DynamicSparseAttention accepts FP32/FP16 caches, so a tiered native FP16 node would still go to WebGPU.
+  EXPECT_FALSE(query(webgpu_first, "auto", /*tiered=*/true, kDataTypeFloat16, "DynamicSparseAttention").supported);
+  EXPECT_TRUE(query(webgpu_first, "k8v4", false, kDataTypeFloat16, "DynamicSparseAttention").supported);
 
   for (const auto& eps : {webgpu_first, cuda_first}) {
     const bool cuda_wins = eps.front() == "CUDAExecutionProvider";
@@ -1197,9 +1260,51 @@ TEST(KvCacheLayoutTransformerTest, OrtFormatModelRejectsKvCacheRewriteOptions) {
   std::filesystem::remove(ort_path);
 }
 
+// The CUDA plugin EP reports kCudaExecutionProvider as its type. The session must still identify it as the plugin so
+// the caps check does not reject FP8 / packed 4-bit formats based on this core binary's in-tree CUDA build flags.
+TEST(KvCacheLayoutTransformerTest, SessionIdentifiesCudaPluginEpByOrtEp) {
+  class FakeCudaPluginEp final : public IExecutionProvider {
+   public:
+    FakeCudaPluginEp() : IExecutionProvider{kCudaExecutionProvider} {}
+    std::vector<std::unique_ptr<ComputeCapability>> GetCapability(const GraphViewer&, const IKernelLookup&,
+                                                                  const GraphOptimizerRegistry&,
+                                                                  IResourceAccountant*) const override {
+      return {};
+    }
+    const OrtEp* GetOrtEp() const override { return reinterpret_cast<const OrtEp*>(this); }
+  };
+
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 256);
+  std::string model_bytes;
+  ASSERT_TRUE(model->ToProto().SerializeToString(&model_bytes));
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "k8v4"));
+  InferenceSession sess{so, GetEnvironment()};
+  ASSERT_STATUS_OK(sess.RegisterExecutionProvider(std::make_unique<FakeCudaPluginEp>()));
+  ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+  // The fake EP claims no nodes, so initialization may still fail later; it must not fail the caps check.
+  const auto st = sess.Initialize();
+  EXPECT_EQ(st.ErrorMessage().find("not enabled in this build"), std::string::npos) << st.ErrorMessage();
+  EXPECT_EQ(st.ErrorMessage().find("unsupported KV cache configuration"), std::string::npos) << st.ErrorMessage();
+}
+
 #if defined(USE_CUDA)
 
 namespace {
+
+// FP8 and packed 4-bit KV caches are optional CUDA build features (onnxruntime_USE_FP8_KV_CACHE /
+// onnxruntime_USE_INT4_KV_CACHE); end-to-end cases for formats this build lacks are skipped.
+bool CudaBuildSupportsKvFormat(const char* spec, int64_t head_dim) {
+  KvFormatCapsQuery q;
+  q.op_type = "PagedAttention";
+  q.registered_eps = {"CUDAExecutionProvider"};
+  q.activation_type = kDataTypeBFloat16;
+  q.head_dim = head_dim;
+  q.features = DefaultKvFormatBuildFeatures();
+  std::string err;
+  ORT_ENFORCE(ParseKvFormatPair(spec, q.pair, err), err);
+  return CheckKvFormatCapabilities(q).supported;
+}
 
 std::vector<float> CpuCausalSdpaRef(const std::vector<float>& q, const std::vector<float>& k,
                                     const std::vector<float>& v, int seq_len, int num_heads,
@@ -1349,6 +1454,10 @@ TEST(PagedAttentionKvFormatCudaTest, FivePresetsNoReExportMatchReference) {
 
   for (const auto& c : cases) {
     SCOPED_TRACE(c.name);
+    if (!CudaBuildSupportsKvFormat(c.name, kHeadDim)) {
+      GTEST_LOG_(INFO) << "Skipping KV format '" << c.name << "': not enabled in this CUDA build.";
+      continue;
+    }
     SessionOptions so;
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, c.name));
     InferenceSessionWrapper sess{so, GetEnvironment()};
@@ -1674,6 +1783,10 @@ TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingStageBudgetAndShare
 
   for (const char* preset : {"int8_g64", "k8v4"}) {
     SCOPED_TRACE(preset);
+    if (!CudaBuildSupportsKvFormat(preset, kHeadDim)) {
+      GTEST_LOG_(INFO) << "Skipping KV format '" << preset << "': not enabled in this CUDA build.";
+      continue;
+    }
     KvCacheFormatPair pair;
     ASSERT_TRUE(ResolveKvPreset(preset, pair));
     // Per-tensor layout: K data, V data, K side, V side.

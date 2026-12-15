@@ -57,7 +57,7 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_idx=*/3, /*v_idx=*/4, /*block_table_idx=*/7,
        /*k_scale_idx=*/19, /*v_scale_idx=*/20,
        /*k_out_idx=*/1, /*v_out_idx=*/2,
-       /*k_side_out_idx=*/3, /*v_side_out_idx=*/4,
+       /*k_side_out_idx=*/-1, /*v_side_out_idx=*/-1,  // no SparsePagedAttention format writes side planes
        /*k_host_idx=*/22, /*v_host_idx=*/23,
        /*k_side_host_idx=*/24, /*v_side_host_idx=*/25,
        /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true},
@@ -612,6 +612,41 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     }
   };
 
+  // A cache input shared by several rewritable nodes is retyped for every consumer, so all of them must request the
+  // same format for it; otherwise a later rewrite would leave an earlier node's attributes and outputs inconsistent.
+  std::unordered_set<const NodeArg*> conflicting_caches;
+  {
+    struct CacheRequest {
+      KvFormat format;
+      std::string node_name;
+    };
+    std::unordered_map<const NodeArg*, CacheRequest> requests;
+    for (const auto& node : graph.Nodes()) {
+      if (node.Domain() != kMSDomain) continue;
+      const KvRewriteDescriptor* desc = FindDescriptor(node.OpType());
+      if (desc == nullptr || !HasInput(node, desc->k_idx)) continue;
+      const NodeArg* kin = node.InputDefs()[desc->k_idx];
+      KvCacheFormatPair pair = config_.global_pair;
+      if (auto it = config_.layer_overrides.find(kin->Name()); it != config_.layer_overrides.end()) {
+        pair = it->second;
+      }
+      const bool is_latent = GetStringAttr(node, "kv_cache_layout", "SEPARATE") == "LATENT";
+      std::vector<std::pair<const NodeArg*, KvFormat>> sides = {{kin, pair.k}};
+      if (!is_latent && HasInput(node, desc->v_idx)) sides.emplace_back(node.InputDefs()[desc->v_idx], pair.v);
+      for (const auto& [arg, fmt] : sides) {
+        auto [it, inserted] = requests.emplace(arg, CacheRequest{fmt, node.Name()});
+        if (inserted || it->second.format == fmt) continue;
+        if (config_.strict) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "KvCacheLayoutTransformer: cache input '",
+                                 arg->Name(), "' is shared by nodes '", it->second.node_name, "' and '", node.Name(),
+                                 "', which request different formats (", KvFormatToString(it->second.format),
+                                 " vs ", KvFormatToString(fmt), ").");
+        }
+        conflicting_caches.insert(arg);
+      }
+    }
+  }
+
   for (auto& node : graph.Nodes()) {
     if (node.Domain() != kMSDomain) continue;
     const KvRewriteDescriptor* desc = FindDescriptor(node.OpType());
@@ -620,6 +655,12 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     if (!HasInput(node, desc->k_idx)) continue;
     NodeArg* kin = node.MutableInputDefs()[desc->k_idx];
     NodeArg* vin = HasInput(node, desc->v_idx) ? node.MutableInputDefs()[desc->v_idx] : nullptr;
+
+    if (conflicting_caches.count(kin) > 0 || (vin != nullptr && conflicting_caches.count(vin) > 0)) {
+      LOGS(logger, WARNING) << "KvCacheLayoutTransformer (strict=0): leaving node '" << node.Name()
+                            << "' unchanged because a cache input it shares requests conflicting formats.";
+      continue;
+    }
 
     if (!IsNonInitializerGraphInput(graph, kin)) {
       LOGS(logger, WARNING) << "KvCacheLayoutTransformer: skipping node '" << node.Name()

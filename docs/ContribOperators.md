@@ -9717,7 +9717,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional int32 [1 + num_host_blocks]: [0]=pool generation, [1+i]=version.</dd>
 </dl>
 
-#### Outputs (1 - 5)
+#### Outputs (1 - 3)
 
 <dl>
 <dt><tt>output</tt> : T</dt>
@@ -9726,10 +9726,6 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>In-place alias of key_cache.</dd>
 <dt><tt>value_cache_out</tt> (optional) : T_CACHE_V</dt>
 <dd>In-place alias of value_cache.</dd>
-<dt><tt>k_scale_out</tt> (optional) : T_K_SCALE</dt>
-<dd>Optional in-place alias of k_scale.</dd>
-<dt><tt>v_scale_out</tt> (optional) : T_V_SCALE</dt>
-<dd>Optional in-place alias of v_scale.</dd>
 </dl>
 
 #### Type Constraints
