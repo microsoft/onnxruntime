@@ -34,7 +34,8 @@ describe('Encrypted external EPContext inference', () => {
       const nonce = randomBytes(12);
       const cipher = createCipheriv('aes-256-gcm', key, nonce);
       cipher.setAAD(Buffer.from(name));
-      return Buffer.concat([nonce, cipher.getAuthTag(), cipher.update(plaintext), cipher.final()]);
+      const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+      return Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]);
     };
     const decrypt = (record: Buffer, name: string): Buffer => {
       const decipher = createDecipheriv('aes-256-gcm', key, record.subarray(0, 12));
