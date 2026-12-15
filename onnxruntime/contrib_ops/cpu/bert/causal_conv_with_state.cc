@@ -6,8 +6,10 @@
 
 #include "core/framework/tensorprotoutils.h"
 #include "core/common/safeint.h"
+#include "core/mlas/inc/mlas.h"
 #include "core/platform/threadpool.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -207,21 +209,46 @@ void ProcessChannelPrefill(
   // A contiguous output row is written in place; only a strided one needs the scratch round trip,
   // so the channels-first layout keeps the exact write pattern it had before strides existed.
   float* conv_dst = act_stride == 1 ? out_row : out_buf;
-  for (int64_t l = 0; l < L; ++l) {
-    float sum = bias_val;
-    for (int64_t k = 0; k < K; ++k) {
-      sum += w[k] * padded_row[l + k * dilation];
+  if (K == 4 && dilation == 1) {
+    // Qwen3.5 / GatedDeltaNet shape: an unrolled tap loop the compiler vectorizes over l.
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    for (int64_t l = 0; l < L; ++l) {
+      conv_dst[l] = bias_val + w0 * padded_row[l] + w1 * padded_row[l + 1] + w2 * padded_row[l + 2] +
+                    w3 * padded_row[l + 3];
     }
-    if (apply_silu) {
-      sum = ApplySilu(sum);
+  } else {
+    for (int64_t l = 0; l < L; ++l) {
+      float sum = bias_val;
+      for (int64_t k = 0; k < K; ++k) {
+        sum += w[k] * padded_row[l + k * dilation];
+      }
+      conv_dst[l] = sum;
     }
-    conv_dst[l] = sum;
+  }
+  if (apply_silu) {
+    // MlasComputeSilu needs distinct input and output buffers.
+    std::memcpy(padded_row, conv_dst, static_cast<size_t>(L) * sizeof(float));
+    MlasComputeSilu(padded_row, conv_dst, static_cast<size_t>(L));
   }
   if (act_stride != 1) {
     ScatterStrided(out_row, act_stride, out_buf, L);
   }
 
   // Save present_state: last pad elements of (past_state | input)
+  if (apply_silu) {
+    // padded_row was reused as SiLU scratch; the state is the tail of (past_state | input).
+    const int64_t from_input = std::min(pad, L);
+    const int64_t from_past = pad - from_input;
+    if (from_past > 0) {
+      for (int64_t s = 0; s < from_past; ++s) {
+        present_row[s * state_stride] = past_row != nullptr ? past_row[(L + s) * state_stride] : 0.0f;
+      }
+    }
+    for (int64_t s = 0; s < from_input; ++s) {
+      present_row[(from_past + s) * state_stride] = in_row[(L - from_input + s) * act_stride];
+    }
+    return;
+  }
   ScatterStrided(present_row, state_stride, padded_row + padded_len - pad, pad);
 }
 
