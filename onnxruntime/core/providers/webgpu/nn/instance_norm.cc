@@ -52,8 +52,7 @@ Status ComputeChannelScaleShiftProgram::GenerateShaderCode(ShaderHelper& shader)
                             << "    let inv_std_dev = inverseSqrt(max(squared_sum_final - sum_final * sum_final, 0.0) + uniforms.epsilon);\n"
                             << "    let channel_scale = inv_std_dev * f32(" << scale.GetByOffset("channel") << ");\n"
                             << "    let channel_bias = f32(" << bias.GetByOffset("channel") << ");\n"
-                            << "    let neg_mean_scaled = -sum_final * channel_scale;\n"
-                            << "    " << output.SetByOffset("workgroup_idx", "output_value_t(output_element_t(channel_scale), output_element_t(channel_bias), output_element_t(0.0), output_element_t(neg_mean_scaled))") << ";\n"
+                            << "    " << output.SetByOffset("workgroup_idx", "output_value_t(output_element_t(channel_scale), output_element_t(channel_bias), output_element_t(sum_final), output_element_t(0.0))") << ";\n"
                             << "  }\n";
   return Status::OK();
 }
@@ -223,9 +222,9 @@ Status ComputeChannelScaleShiftFromPartialProgram::GenerateShaderCode(ShaderHelp
                             << "  if (local_idx == 0u) {\n"
                             << "    let use_shift = workgroup_shiftable[0] != 0u;\n"
                             << "    let first = (" << partial.GetByOffset("2u * base + 1u") << ").w;\n"
-                            << "    let reference = select(0.0, first, use_shift);\n"
                             << "    let total = select(workgroup_shared[0], workgroup_shifted[0], use_shift);\n"
-                            << "    let mean_delta = total.x;\n"
+                            << "    let reference = select(total.x, first, use_shift);\n"
+                            << "    let mean_delta = select(0.0, total.x, use_shift);\n"
                             << "    let inv_std_dev = inverseSqrt(max(total.y, 0.0) + uniforms.epsilon);\n"
                             << "    let channel_scale = inv_std_dev * f32(" << scale.GetByOffset("channel") << ");\n"
                             << "    let channel_bias = f32(" << bias.GetByOffset("channel") << ");\n"

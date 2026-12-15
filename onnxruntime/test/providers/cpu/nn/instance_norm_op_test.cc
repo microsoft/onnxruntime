@@ -600,6 +600,30 @@ TEST(InstanceNormalizationOpTest, InstanceNormWebGpu_TwoStage_LargeMeanVarianceA
     test.SetOutputRelErr("Y", 1e-5f);
     test.ConfigEp(std::move(provider)).RunWithConfig();
   }
+
+  // Single-stage constant input with a large nonzero value: storing the mean in reference (with
+  // zero residual) ensures subtraction happens before scaling so fused FMA cannot expose rounding
+  // error from a pre-multiplied -mean * scale term.
+  {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    constexpr int64_t spatial = 16;
+    const vector<int64_t> dims = {1, 1, spatial};
+    vector<float> input(static_cast<size_t>(spatial), 10000.0f);
+    vector<float> expected(static_cast<size_t>(spatial), 0.0f);
+
+    OpTester test("InstanceNormalization");
+    test.AddAttribute("epsilon", 1e-5f);
+    test.AddInput<float>("input", dims, input);
+    test.AddInput<float>("scale", {1}, {1.0f});
+    test.AddInput<float>("B", {1}, {0.0f});
+    test.AddOutput<float>("Y", dims, expected);
+    test.SetOutputAbsErr("Y", 1e-5f);
+    test.SetOutputRelErr("Y", 1e-5f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
 }
 #endif
 
