@@ -35,6 +35,7 @@
 // guarded by OrtDevice::UsesCpuMemory().
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -46,6 +47,8 @@
 
 #include "core/framework/execution_provider.h"
 #include "core/framework/kernel_registry.h"
+#include "core/framework/ort_value.h"
+#include "core/framework/plugin_data_transfer.h"
 #include "core/graph/constants.h"
 #include "core/providers/get_execution_providers.h"
 
@@ -231,9 +234,15 @@ class OrtEpConformanceProvider : public IExecutionProvider {
     return {};
   }
 
+  std::unique_ptr<IDataTransfer> GetDataTransfer() const override {
+    if (data_transfer == nullptr) return nullptr;
+    return std::make_unique<plugin_ep::DataTransfer>(plugin_ep::OrtDataTransferImplUniquePtr{data_transfer});
+  }
+
   std::shared_ptr<KernelRegistry> kernel_registry;
   mutable size_t registry_queries = 0;
   size_t allocator_queries = 0;
+  OrtDataTransferImpl* data_transfer = nullptr;
 
  private:
   const OrtEp& ort_ep_;
@@ -361,7 +370,6 @@ TEST_F(OrtEpConformanceInvariantTest, Abi22SkipsNewerFunctions) {
 TEST_F(OrtEpConformanceInvariantTest, PluginAllocatorChecksSkipBeforeQueryingAllocators) {
   const auto checks = {ep_conformance::CheckPreferredAllocatorsAreNonNullAndRepeatable,
                        ep_conformance::CheckPreferredAllocatorsAllocateUsableMemory,
-                       ep_conformance::CheckDataTransferCpuCopyPreservesData,
                        ep_conformance::CheckPreferredAllocatorInfoIsConsistent};
   for (const auto check : checks) {
     testing::TestPartResultArray results;
@@ -373,6 +381,33 @@ TEST_F(OrtEpConformanceInvariantTest, PluginAllocatorChecksSkipBeforeQueryingAll
     ASSERT_EQ(results.size(), 1);
     EXPECT_EQ(results.GetTestPartResult(0).type(), testing::TestPartResult::kSkip);
   }
+  EXPECT_EQ(ep_.allocator_queries, 0u);
+}
+
+TEST_F(OrtEpConformanceInvariantTest, AdvertisedPluginHostCopyRunsWithoutPreferredAllocators) {
+  struct HostTransfer : OrtDataTransferImpl {
+    size_t copies = 0;
+  } transfer{};
+  transfer.ort_version_supported = ORT_API_VERSION;
+  transfer.Release = [](OrtDataTransferImpl*) noexcept {};
+  transfer.CanCopy = [](const OrtDataTransferImpl*, const OrtMemoryDevice* src,
+                        const OrtMemoryDevice* dst) noexcept {
+    return *src == OrtDevice{} && *dst == OrtDevice{};
+  };
+  transfer.CopyTensors = [](OrtDataTransferImpl* impl, const OrtValue** src, OrtValue** dst,
+                            OrtSyncStream**, size_t count) noexcept -> OrtStatus* {
+    static_cast<HostTransfer*>(impl)->copies += count;
+    for (size_t i = 0; i < count; ++i) {
+      const auto& input = src[i]->Get<Tensor>();
+      std::memcpy(dst[i]->GetMutable<Tensor>()->MutableDataRaw(), input.DataRaw(), input.SizeInBytes());
+    }
+    return nullptr;
+  };
+  ep_.data_transfer = &transfer;
+
+  // Assert dispatch even if the invariant incorrectly reports a skip.
+  ep_conformance::CheckDataTransferCpuCopyPreservesData(ep_, ep_.Type());
+  EXPECT_EQ(transfer.copies, 1u);
   EXPECT_EQ(ep_.allocator_queries, 0u);
 }
 
@@ -433,8 +468,8 @@ TEST_P(EpConformanceTest, PreferredAllocatorsAllocateUsableMemory) {
 }
 
 // Invariant: GetDataTransfer() is optional (may be null). When provided, and it
-// advertises the ability to copy within a CPU-accessible device, a CPU-to-CPU
-// CopyTensor must preserve the data exactly.
+// advertises a copy between ordinary CPU tensors, CopyTensor must preserve the
+// data exactly.
 TEST_P(EpConformanceTest, DataTransferCpuCopyPreservesData) {
   auto ep = MakeEp();
   if (!ep) GTEST_SKIP() << GetParam().name << " EP not available in this environment.";

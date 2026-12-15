@@ -24,7 +24,7 @@
 // and plugin EPs alike. A few instead inspect the OrtEp behind a plugin EP to assert
 // contracts that only exist at the plugin EP C API level; those skip when the EP under
 // test is a built-in one (IExecutionProvider::GetOrtEp() returns nullptr).
-// Allocator-dependent checks temporarily skip plugin EPs: the public CreateAllocator
+// Preferred-allocator checks temporarily skip plugin EPs: the public CreateAllocator
 // API permits a null result to select the default CPU allocator, but the adapter does
 // not yet handle that result in CreatePreferredAllocators().
 //
@@ -170,32 +170,17 @@ inline void CheckPreferredAllocatorsAllocateUsableMemory(IExecutionProvider& ep,
 }
 
 // Invariant: GetDataTransfer() is optional (may be null). When provided, and it
-// advertises the ability to copy within a CPU-accessible device, a CPU-to-CPU
-// CopyTensor must preserve the data exactly.
+// advertises a copy between ordinary CPU tensors, CopyTensor must preserve the
+// data exactly.
 //
 // May GTEST_SKIP(): invoke as the LAST statement of the test body (see file header).
 inline void CheckDataTransferCpuCopyPreservesData(IExecutionProvider& ep, std::string_view label) {
-  if (ep.GetOrtEp() != nullptr) {
-    GTEST_SKIP() << label << ": plugin allocator checks await support for nullable CreateAllocator results.";
-  }
-
   auto data_transfer = ep.GetDataTransfer();
   if (!data_transfer) {
     GTEST_SKIP() << label << " EP provides no IDataTransfer (allowed by the contract).";
   }
 
-  // Host the tensors on a CPU-accessible preferred allocator.
-  AllocatorPtr cpu_alloc;
-  for (auto& alloc : ep.CreatePreferredAllocators()) {
-    if (alloc && alloc->Info().device.UsesCpuMemory()) {
-      cpu_alloc = alloc;
-      break;
-    }
-  }
-  if (!cpu_alloc) {
-    GTEST_SKIP() << label << " EP has no CPU-accessible allocator to drive the copy.";
-  }
-
+  const auto cpu_alloc = CPUAllocator::DefaultInstance();
   const OrtDevice& cpu_device = cpu_alloc->Info().device;
   if (!data_transfer->CanCopy(cpu_device, cpu_device)) {
     GTEST_SKIP() << label << " EP data transfer does not advertise CPU<->CPU copy.";
@@ -211,7 +196,8 @@ inline void CheckDataTransferCpuCopyPreservesData(IExecutionProvider& ep, std::s
   std::memcpy(src.MutableDataRaw(), values, sizeof(values));
   std::memset(dst.MutableDataRaw(), 0, sizeof(values));
 
-  ASSERT_TRUE(data_transfer->CopyTensor(src, dst).IsOK()) << label << ": CopyTensor failed for a CPU<->CPU copy.";
+  const auto status = data_transfer->CopyTensor(src, dst);
+  ASSERT_TRUE(status.IsOK()) << label << ": CopyTensor failed for a CPU<->CPU copy: " << status.ErrorMessage();
   EXPECT_EQ(std::memcmp(src.DataRaw(), dst.DataRaw(), sizeof(values)), 0)
       << label << ": a CPU-to-CPU CopyTensor must preserve data exactly.";
 }
