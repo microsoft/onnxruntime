@@ -1506,12 +1506,11 @@ class ThreadPoolPrePackingTestOpKernel : public OpKernel {
   }
 
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
-                 /*out*/ bool& is_packed, /*out*/ PrePackedWeights* prepacked_weights,
-                 concurrency::ThreadPool* thread_pool) override {
+                 /*out*/ bool& is_packed, /*out*/ PrePackedWeights* prepacked_weights) override {
     ORT_UNUSED_PARAMETER(tensor);
     ORT_UNUSED_PARAMETER(input_idx);
 
-    state_->RecordCall(thread_pool, IsOuterPrePackParallelismEnabled());
+    state_->RecordCall(GetPrePackThreadPool(), IsOuterPrePackParallelismEnabled());
     if (prepacked_weights != nullptr) {
       constexpr size_t buffer_size = sizeof(float);
       auto buffer = IAllocator::MakeUniquePtr<void>(alloc, buffer_size, true);
@@ -1520,6 +1519,17 @@ class ThreadPoolPrePackingTestOpKernel : public OpKernel {
       prepacked_weights->buffer_sizes_.push_back(buffer_size);
     }
     is_packed = true;
+    return Status::OK();
+  }
+
+  Status UseSharedPrePackedBuffers(std::vector<BufferUniquePtr>& prepacked_buffers,
+                                   gsl::span<const size_t> prepacked_buffer_sizes,
+                                   int input_idx,
+                                   /*out*/ bool& used_shared_buffers) override {
+    ORT_UNUSED_PARAMETER(prepacked_buffers);
+    ORT_UNUSED_PARAMETER(prepacked_buffer_sizes);
+    ORT_UNUSED_PARAMETER(input_idx);
+    used_shared_buffers = true;
     return Status::OK();
   }
 

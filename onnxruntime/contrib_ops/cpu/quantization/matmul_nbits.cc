@@ -386,14 +386,7 @@ class MatMulNBits final : public OpKernel {
 
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                  /*out*/ bool& is_packed,
-                 /*out*/ PrePackedWeights* prepacked_weights) override {
-    return PrePack(tensor, input_idx, std::move(alloc), is_packed, prepacked_weights, nullptr);
-  }
-
-  Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
-                 /*out*/ bool& is_packed,
-                 /*out*/ PrePackedWeights* prepacked_weights,
-                 concurrency::ThreadPool* thread_pool) override;
+                 /*out*/ PrePackedWeights* prepacked_weights) override;
 
   Status UseSharedPrePackedBuffers(std::vector<BufferUniquePtr>& prepacked_buffers,
                                    gsl::span<const size_t> prepacked_buffer_sizes,
@@ -610,8 +603,7 @@ Status MatMulNBits<T1>::ToExecutionLayoutForCompute(const Tensor* tensor, int in
 template <typename T1>
 Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out*/ AllocatorPtr alloc,
                                 /*out*/ bool& is_packed,
-                                /*out*/ PrePackedWeights* prepacked_weights,
-                                concurrency::ThreadPool* thread_pool) {
+                                /*out*/ PrePackedWeights* prepacked_weights) {
   is_packed = false;
 
   if (skip_prepack_) return Status::OK();
@@ -654,7 +646,7 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
   // node-level prepack parallelism is not active. Fall back to a temporary threadpool
   // only for LUT GEMM if no session threadpool was provided.
   std::unique_ptr<concurrency::ThreadPool> temp_threadpool;
-  concurrency::ThreadPool* threadpool_ptr = IsOuterPrePackParallelismEnabled() ? nullptr : thread_pool;
+  concurrency::ThreadPool* threadpool_ptr = IsOuterPrePackParallelismEnabled() ? nullptr : GetPrePackThreadPool();
   if (prefer_lut_gemm_ && input_idx == InputIndex::B && threadpool_ptr == nullptr &&
       !IsOuterPrePackParallelismEnabled()) {
     OrtThreadPoolParams tpo;
@@ -770,10 +762,11 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
       // in for the hash to reflect them. Otherwise two initializers with identical B and scales but
       // different zero points would hash equal and the second would wrongly adopt the first's buffer
       // and silently compute wrong results. scales and zero_points are constant initializers, so they
-      // are available here. The B pack above only partially populates the buffer (on x64 the block sum
-      // is deferred; on ARM64 8-bit the scales are ignored during B packing), so issue one more pack
-      // call with QuantBData == nullptr to finalize it. This is byte-identical to the staged
-      // scales + zero_points packing it replaces.
+      // are available here. On x64 4-bit and 8-bit, the B pack call above already packs scales and
+      // computes block sums when scale_ptr is non-null; for x64 2-bit and ARM64 8-bit/KleidiAI, the
+      // B pack call only partially populates the buffer, so issue one more pack call with
+      // QuantBData == nullptr to finalize it. This is byte-identical to the staged scales +
+      // zero_points packing it replaces.
       bool finalize_scale_zp_into_packed_b = effective_compute_type == SQNBIT_CompInt8 && scale_ptr != nullptr;
 #if !defined(MLAS_TARGET_AMD64_IX86)
       // On ARM64 the scales/zero points are folded into B only for 8-bit, or for 4-bit when MLAS bakes
@@ -1010,8 +1003,7 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
 template <>
 Status MatMulNBits<MLFloat16>::PrePack(const Tensor& input_tensor, int input_idx, /*out*/ AllocatorPtr alloc,
                                        /*out*/ bool& is_packed,
-                                       /*out*/ PrePackedWeights* prepacked_weights,
-                                       concurrency::ThreadPool* thread_pool) {
+                                       /*out*/ PrePackedWeights* prepacked_weights) {
   is_packed = false;
   if (skip_prepack_) return Status::OK();
 
@@ -1095,7 +1087,7 @@ Status MatMulNBits<MLFloat16>::PrePack(const Tensor& input_tensor, int input_idx
     if (prepacked_weights != nullptr) {
       std::memset(packed_b_.get(), 0, packed_b_size_);
     }
-    concurrency::ThreadPool* threadpool_ptr = IsOuterPrePackParallelismEnabled() ? nullptr : thread_pool;
+    concurrency::ThreadPool* threadpool_ptr = IsOuterPrePackParallelismEnabled() ? nullptr : GetPrePackThreadPool();
     MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, qptr, packed_b_.get(),
                                 scales_fp32_.get(), has_zp_input_, zp_ptr, threadpool_ptr,
                                 &mlas_backend_kernel_selector_config_);
@@ -1104,8 +1096,9 @@ Status MatMulNBits<MLFloat16>::PrePack(const Tensor& input_tensor, int input_idx
     // the CompInt8 block sum and other packed metadata depend on the zero points, so they must be
     // folded in before the sharing content hash is taken. Otherwise two initializers with identical B
     // and scales but different zero points would hash equal and the second would wrongly adopt the
-    // first's buffer. The B pack above only partially populates the buffer, so issue one more pack
-    // call with QuantBData == nullptr to finalize it. This is byte-identical to the staged
+    // first's buffer. On x64 4-bit and 8-bit, the B pack call above already packs scales and computes
+    // block sums when scales_fp32_ is non-null; for x64 2-bit and ARM64 8-bit/KleidiAI, issue one
+    // more pack call with QuantBData == nullptr to finalize it. This is byte-identical to the staged
     // scales + zero_points packing it replaces.
     bool finalize_scale_zp_into_packed_b = effective_compute_type == SQNBIT_CompInt8 && scales_fp32_ != nullptr;
 #if !defined(MLAS_TARGET_AMD64_IX86)

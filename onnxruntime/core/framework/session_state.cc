@@ -522,10 +522,12 @@ Status SessionState::PrepackConstantInitializedTensors(
     auto kernel = GetMutableKernel(node.Index());
     if (kernel != nullptr) {
       kernel->SetOuterPrePackParallelism(outer_prepack_parallelism_enabled);
+      kernel->SetPrePackThreadPool(outer_prepack_parallelism_enabled ? nullptr : GetThreadPool());
     }
     auto reset_outer_prepack_parallelism = gsl::finally([kernel]() {
       if (kernel != nullptr) {
         kernel->SetOuterPrePackParallelism(false);
+        kernel->SetPrePackThreadPool(nullptr);
       }
     });
     int input_idx = 0;
@@ -595,8 +597,7 @@ Status SessionState::PrepackConstantInitializedTensors(
                 // pre-packed weights' contents.
                 ORT_RETURN_IF_ERROR(kernel->PrePack(const_initialized_tensor, input_idx, allocator_for_caching,
                                                     is_packed,
-                                                    &weights_to_be_filled_in,
-                                                    GetThreadPool()));
+                                                    &weights_to_be_filled_in));
 
                 if (is_packed) {
                   // BUG CHECK: Ensure that a kernel either filled in the pre-packed weights
@@ -719,8 +720,7 @@ Status SessionState::PrepackConstantInitializedTensors(
                 // other nodes' PrePack() calls on the parallel path.
                 ORT_RETURN_IF_ERROR(kernel->PrePack(const_initialized_tensor, input_idx, session_initializer_alloc,
                                                     is_packed,
-                                                    &weights_to_be_filled_in,
-                                                    guard_bookkeeping ? nullptr : GetThreadPool()));
+                                                    &weights_to_be_filled_in));
 
                 if (guard_bookkeeping) {
                   bookkeeping_lock.lock();

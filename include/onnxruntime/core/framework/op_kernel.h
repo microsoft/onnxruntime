@@ -107,13 +107,6 @@ class OpKernel {
     return Status::OK();
   }
 
-  virtual Status
-  PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
-          /*out*/ bool& is_packed, /*out*/ PrePackedWeights* prepacked_weights,
-          concurrency::ThreadPool* /*thread_pool*/) {
-    return PrePack(tensor, input_idx, std::move(alloc), is_packed, prepacked_weights);
-  }
-
   // Indicates whether SessionState is concurrently dispatching this kernel's PrePack() with other kernels.
   void SetOuterPrePackParallelism(bool enabled) noexcept {
     outer_prepack_parallelism_enabled_ = enabled;
@@ -121,6 +114,15 @@ class OpKernel {
 
   bool IsOuterPrePackParallelismEnabled() const noexcept {
     return outer_prepack_parallelism_enabled_;
+  }
+
+  // Optional thread pool made available to PrePack() by SessionState when outer prepack parallelism is disabled.
+  void SetPrePackThreadPool(concurrency::ThreadPool* thread_pool) noexcept {
+    prepack_thread_pool_ = thread_pool;
+  }
+
+  concurrency::ThreadPool* GetPrePackThreadPool() const noexcept {
+    return prepack_thread_pool_;
   }
 
   // Override this function to return a list of attributes the session can safely remove
@@ -190,6 +192,7 @@ class OpKernel {
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(OpKernel);
   std::unique_ptr<OpKernelInfo> op_kernel_info_;
   bool outer_prepack_parallelism_enabled_{false};
+  concurrency::ThreadPool* prepack_thread_pool_{nullptr};
 };
 class FuncManager;
 using KernelCreateFn = std::function<Status(FuncManager& func_mgr, const OpKernelInfo& info, std::unique_ptr<OpKernel>& out)>;
