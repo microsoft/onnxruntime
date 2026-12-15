@@ -1160,7 +1160,9 @@ function(onnxruntime_set_compile_flags target_name)
       # GCC versions (e.g. 13.x) when a local instance is default-constructed and
       # conditionally populated before use; the existing "GCC < 13" workaround below
       # doesn't cover this, so suppress it here too.
-      target_compile_options(${target_name} PRIVATE "$<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:-Wno-reorder;-Wno-sign-compare;-Wno-narrowing;-Wno-switch;-Wno-maybe-uninitialized>")
+      target_compile_options(${target_name} PRIVATE
+        "$<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:-Wno-reorder;-Wno-sign-compare;-Wno-narrowing;-Wno-switch>"
+        "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:-Wno-maybe-uninitialized>")
     endif()
     if (onnxruntime_USE_CUDA)
       # Suppress a "conversion_function_not_usable" warning in gsl/span

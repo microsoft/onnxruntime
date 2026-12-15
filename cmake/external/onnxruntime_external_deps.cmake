@@ -626,7 +626,7 @@ if(onnxruntime_USE_ONNX_LIGHT)
   # WITHOUT first including an onnx header, so ONNX_NAMESPACE must be defined
   # globally or those decls land in a bogus literal `ONNX_NAMESPACE` namespace
   # (yielding "undefined class" and type-mismatch errors). onnx-light lives in
-  # the onnx_light namespace, so mirror the upstream behaviour with onnx_light.
+  # the onnx_light namespace, so mirror the upstream behavior with onnx_light.
   add_compile_definitions(ONNX_NAMESPACE=onnx_light ONNX_ML=1)
 
   # When onnx-light is consumed as a prebuilt CMake package (e.g. the

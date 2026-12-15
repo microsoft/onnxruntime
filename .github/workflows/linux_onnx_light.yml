@@ -203,15 +203,11 @@ jobs:
           test -x "$test_bin"
           "$test_bin"
 
-      - name: Install the built onnxruntime wheel (no deps, so protobuf is not pulled)
+      - name: Install the built onnxruntime wheel with the onnx-light extra
         run: |
           set -e -x
           wheel=$(ls build/Release/Release/dist/*.whl)
-          echo "Installing ${wheel}"
-          # --no-deps: the onnxruntime wheel declares protobuf as a runtime dependency,
-          # but the onnx-light build does not need it. Installing without deps keeps the
-          # "no onnx / no protobuf" invariant intact while still letting us run inference.
-          python -m pip install --no-deps --force-reinstall "${wheel}"
+          python -m pip install "${wheel}[onnx-light]"
 
       - name: Assert onnx and protobuf are still NOT installed (after wheel install)
         run: |
@@ -238,6 +234,8 @@ jobs:
           PY
 
       - name: Smoke test - run inference with onnx-light-built onnxruntime
+        env:
+          USE_OPTIM_ONNX: "1"
         run: |
           set -e -x
           # Run from /tmp so Python does not pick up the local onnxruntime/ source
@@ -248,6 +246,9 @@ jobs:
           python - <<PY
           import numpy as np
           import onnxruntime as ort
+          from onnxruntime._onnx_shim import onnx
+
+          assert onnx.__name__ == "onnx_light.onnx"
 
           # Prove that an onnxruntime built against onnx-light (no onnx, no protobuf)
           # can load a real .onnx model and run inference. mul_1.onnx computes Y = X * X.
