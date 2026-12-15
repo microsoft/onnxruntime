@@ -494,6 +494,14 @@ __device__ __forceinline__ void swiglu_epilogue(void* out, void* tile_acc, void*
       gate += static_cast<float>(reinterpret_cast<TypeA*>(bias)[gate_idx]);
       linear += static_cast<float>(reinterpret_cast<TypeA*>(bias)[linear_idx]);
     }
+    if (activation_params.is_situ) {
+      const float bg = activation_params.alpha;
+      const float bu = activation_params.beta;
+      const float act_g = (bg * tanhf(gate / bg)) * (1.0f / (1.0f + expf(-gate)));
+      const float act_u = (bu > 0.0f) ? (bu * tanhf(linear / bu)) : linear;
+      reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>(act_g * act_u);
+      continue;
+    }
     if (isfinite(activation_params.limit)) {
       if (!activation_params.swiglu_limit_after_activation) {
         gate = fminf(gate, activation_params.limit);
@@ -711,6 +719,12 @@ __global__ void moe_gemv_splitk_reduce_swiglu_kernel(
     bias += static_cast<int64_t>(expert) * n;
     gate += static_cast<float>(bias[gate_idx]);
     linear += static_cast<float>(bias[linear_idx]);
+  }
+  if (activation_params.is_situ) {
+    const float act_g = (act_alpha * tanhf(gate / act_alpha)) * (1.0f / (1.0f + expf(-gate)));
+    const float act_u = (act_beta > 0.0f) ? (act_beta * tanhf(linear / act_beta)) : linear;
+    out[static_cast<int64_t>(row) * inter_size + col] = static_cast<TypeA>(act_g * act_u);
+    return;
   }
   if (isfinite(act_limit)) {
     if (!activation_params.swiglu_limit_after_activation) {
@@ -1378,12 +1392,13 @@ bool launch_moe_gemv_int_symmetric_interleaved_swiglu(
             group_size, activation_params.swiglu_alpha, activation_params.swiglu_beta,
             activation_params.swiglu_limit, activation_params.alpha, activation_params.beta,
             activation_params.limit, permuted_row_to_source_row, num_rows, stream, tensor_core_min_rows,
-            activation_params.swiglu_limit_after_activation)) {
+            activation_params.swiglu_limit_after_activation, activation_params.is_situ)) {
       return true;
     }
   }
   if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<WeightType, cutlass::uint2b_t>) {
-    if (fiv::moe_tc::TryLaunchInt2Bf16(
+    if (!activation_params.is_situ &&
+        fiv::moe_tc::TryLaunchInt2Bf16(
             /*swiglu=*/true, act, reinterpret_cast<const uint8_t*>(weight), scales, bias, out,
             expert_first_token_offset, permuted_row_to_expert, num_experts, expanded_num_rows, inter_size * 2, k,
             group_size, activation_params.swiglu_alpha, activation_params.swiglu_beta,

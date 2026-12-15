@@ -42,7 +42,7 @@ namespace cuda {
 namespace int3_tc {
 
 constexpr int kMaxRoutes = 8;         // mma N
-constexpr int kMaxTotalRoutes = 256;  // route ids are packed into bytes
+constexpr int kMaxTotalRoutes = 512;  // route ids are packed into uint16 slots (members_lo / members_hi)
 constexpr int kBlockSize = 64;        // quantization block (codes per scale)
 constexpr int kStepK = 512;           // K consumed per super-step: 4 lanes x 128 codes
 constexpr int kKPartitions = 5;       // super-steps are summed in this many partial sums (s % kKPartitions)
@@ -274,40 +274,90 @@ __global__ void __launch_bounds__(kWarps * 32, kMinCtas) Int3TcCoalescedKernel(c
   const int r0 = blockIdx.x;
   const int total = p.total_routes;
   const int expert = __ldg(p.experts + r0);
-  int ev[kRouteChunks];
-#pragma unroll
-  for (int i = 0; i < kRouteChunks; ++i) {
-    const int idx = i * 32 + lane;
-    ev[i] = idx < total ? __ldg(p.experts + idx) : -1;
-  }
   if (expert < 0 || expert >= p.num_experts) {
     return;
   }
   const int c0 = r0 >> 5;
   const int b0 = r0 & 31;
-  uint32_t match[kRouteChunks];
-  int rank = 0;
-#pragma unroll
-  for (int i = 0; i < kRouteChunks; ++i) {
-    match[i] = __ballot_sync(0xffffffffu, ev[i] == expert);
-    const uint32_t below = i < c0 ? 0xffffffffu : (i == c0 ? ((1u << b0) - 1u) : 0u);
-    rank += __popc(match[i] & below);
-  }
-  if ((rank & (kMaxRoutes - 1)) != 0) {
-    return;
-  }
   int count = 0;
-  uint64_t members = 0;
+  uint64_t members_lo = 0;
+  uint64_t members_hi = 0;
+  if constexpr (kRouteChunks <= 8) {
+    int ev[kRouteChunks];
 #pragma unroll
-  for (int i = 0; i < kRouteChunks; ++i) {
-    uint32_t bits = match[i] & (i < c0 ? 0u : (i == c0 ? (0xffffffffu << b0) : 0xffffffffu));
-    while (bits != 0u && count < kMaxRoutes) {
-      const int pos = (i << 5) + (__ffs(bits) - 1);
-      bits &= bits - 1u;
-      members |= static_cast<uint64_t>(pos) << (8 * count);
-      ++count;
+    for (int i = 0; i < kRouteChunks; ++i) {
+      const int idx = i * 32 + lane;
+      ev[i] = idx < total ? __ldg(p.experts + idx) : -1;
+    }
+    uint32_t match[kRouteChunks];
+    int rank = 0;
+#pragma unroll
+    for (int i = 0; i < kRouteChunks; ++i) {
+      match[i] = __ballot_sync(0xffffffffu, ev[i] == expert);
+      const uint32_t below = i < c0 ? 0xffffffffu : (i == c0 ? ((1u << b0) - 1u) : 0u);
+      rank += __popc(match[i] & below);
+    }
+    if ((rank & (kMaxRoutes - 1)) != 0) {
+      return;
+    }
+#pragma unroll
+    for (int i = 0; i < kRouteChunks; ++i) {
+      uint32_t bits = match[i] & (i < c0 ? 0u : (i == c0 ? (0xffffffffu << b0) : 0xffffffffu));
+      while (bits != 0u && count < kMaxRoutes) {
+        const int pos = (i << 5) + (__ffs(bits) - 1);
+        bits &= bits - 1u;
+        if (count < 4) {
+          members_lo |= static_cast<uint64_t>(pos) << (16 * count);
+        } else {
+          members_hi |= static_cast<uint64_t>(pos) << (16 * (count - 4));
+        }
+        ++count;
+      }
+    }
+  } else {
+    const int chunks = (total + 31) >> 5;
+    int rank = 0;
+    for (int i = 0; i < chunks; ++i) {
+      const int idx = i * 32 + lane;
+      const int ev = idx < total ? __ldg(p.experts + idx) : -1;
+      const uint32_t m = __ballot_sync(0xffffffffu, ev == expert);
+      if (i < c0) {
+        rank += __popc(m);
+      } else if (i == c0) {
+        rank += __popc(m & ((1u << b0) - 1u));
+        if ((rank & (kMaxRoutes - 1)) != 0) {
+          return;
+        }
+        uint32_t bits = m & (0xffffffffu << b0);
+        while (bits != 0u && count < kMaxRoutes) {
+          const int pos = (i << 5) + (__ffs(bits) - 1);
+          bits &= bits - 1u;
+          if (count < 4) {
+            members_lo |= static_cast<uint64_t>(pos) << (16 * count);
+          } else {
+            members_hi |= static_cast<uint64_t>(pos) << (16 * (count - 4));
+          }
+          ++count;
+        }
+      } else if (count < kMaxRoutes) {
+        uint32_t bits = m;
+        while (bits != 0u && count < kMaxRoutes) {
+          const int pos = (i << 5) + (__ffs(bits) - 1);
+          bits &= bits - 1u;
+          if (count < 4) {
+            members_lo |= static_cast<uint64_t>(pos) << (16 * count);
+          } else {
+            members_hi |= static_cast<uint64_t>(pos) << (16 * (count - 4));
+          }
+          ++count;
+        }
+      }
     }
   }
+  auto get_member_route = [&](int slot) -> int {
+    return slot < 4 ? static_cast<int>((members_lo >> (16 * slot)) & 0xffffu)
+                    : static_cast<int>((members_hi >> (16 * (slot - 4))) & 0xffffu);
+  };
 
   const int n = p.n;
   const int k = p.k;
@@ -393,7 +443,7 @@ __global__ void __launch_bounds__(kWarps * 32, kMinCtas) Int3TcCoalescedKernel(c
     const int rs = threadIdx.x & 7;
     const __nv_bfloat16* src = nullptr;
     if (rs < count) {
-      const int route = static_cast<int>((members >> (8 * rs)) & 0xffu);
+      const int route = get_member_route(rs);
       const int row = kSwiglu ? route / p.top_k : route;
       src = static_cast<const __nv_bfloat16*>(p.input) + static_cast<int64_t>(row) * k;
     }
@@ -427,7 +477,7 @@ __global__ void __launch_bounds__(kWarps * 32, kMinCtas) Int3TcCoalescedKernel(c
       if (slot >= count) {
         continue;
       }
-      const int route = static_cast<int>((members >> (8 * slot)) & 0xffu);
+      const int route = get_member_route(slot);
       float even = h == 0 ? d.x : d.y;
       float odd = h == 0 ? d.z : d.w;
       if constexpr (kSwiglu) {
@@ -789,7 +839,8 @@ __global__ void __launch_bounds__(kWarps * 32, kMinCtas) Int3TcKernel(const Para
 
   int expert = -1;
   int count = 0;
-  uint64_t members = 0;
+  uint64_t members_lo = 0;
+  uint64_t members_hi = 0;
   int grouped_routes[kMaxRoutes];
   if (p.tile_descs != nullptr) {
     const int tile_idx = blockIdx.x;
@@ -812,39 +863,54 @@ __global__ void __launch_bounds__(kWarps * 32, kMinCtas) Int3TcKernel(const Para
     const int r0 = blockIdx.x;
     const int total = p.total_routes;
     expert = __ldg(p.experts + r0);
-    int ev[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int idx = i * 32 + lane;
-      ev[i] = idx < total ? __ldg(p.experts + idx) : -1;
-    }
     if (expert < 0 || expert >= p.num_experts) {
       return;
     }
     const int c0 = r0 >> 5;
     const int b0 = r0 & 31;
-    uint32_t match[8];
+    const int chunks = (total + 31) >> 5;
     int rank = 0;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      match[i] = __ballot_sync(0xffffffffu, ev[i] == expert);
-      const uint32_t below = i < c0 ? 0xffffffffu : (i == c0 ? ((1u << b0) - 1u) : 0u);
-      rank += __popc(match[i] & below);
-    }
-    if ((rank & (kMaxRoutes - 1)) != 0) {
-      return;
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      uint32_t bits = match[i] & (i < c0 ? 0u : (i == c0 ? (0xffffffffu << b0) : 0xffffffffu));
-      while (bits != 0u && count < kMaxRoutes) {
-        const int pos = (i << 5) + (__ffs(bits) - 1);
-        bits &= bits - 1u;
-        members |= static_cast<uint64_t>(pos) << (8 * count);
-        ++count;
+    for (int i = 0; i < chunks; ++i) {
+      const int idx = i * 32 + lane;
+      const int ev = idx < total ? __ldg(p.experts + idx) : -1;
+      const uint32_t m = __ballot_sync(0xffffffffu, ev == expert);
+      if (i < c0) {
+        rank += __popc(m);
+      } else if (i == c0) {
+        rank += __popc(m & ((1u << b0) - 1u));
+        if ((rank & (kMaxRoutes - 1)) != 0) {
+          return;
+        }
+        uint32_t bits = m & (0xffffffffu << b0);
+        while (bits != 0u && count < kMaxRoutes) {
+          const int pos = (i << 5) + (__ffs(bits) - 1);
+          bits &= bits - 1u;
+          if (count < 4) {
+            members_lo |= static_cast<uint64_t>(pos) << (16 * count);
+          } else {
+            members_hi |= static_cast<uint64_t>(pos) << (16 * (count - 4));
+          }
+          ++count;
+        }
+      } else if (count < kMaxRoutes) {
+        uint32_t bits = m;
+        while (bits != 0u && count < kMaxRoutes) {
+          const int pos = (i << 5) + (__ffs(bits) - 1);
+          bits &= bits - 1u;
+          if (count < 4) {
+            members_lo |= static_cast<uint64_t>(pos) << (16 * count);
+          } else {
+            members_hi |= static_cast<uint64_t>(pos) << (16 * (count - 4));
+          }
+          ++count;
+        }
       }
     }
   }
+  auto get_member_route = [&](int slot) -> int {
+    return slot < 4 ? static_cast<int>((members_lo >> (16 * slot)) & 0xffffu)
+                    : static_cast<int>((members_hi >> (16 * (slot - 4))) & 0xffffu);
+  };
 
   const int n = p.n;
   const int k = p.k;
@@ -912,7 +978,7 @@ __global__ void __launch_bounds__(kWarps * 32, kMinCtas) Int3TcKernel(const Para
     if (rs < count) {
       const int route = (p.tile_descs != nullptr)
                             ? grouped_routes[rs]
-                            : static_cast<int>((members >> (8 * rs)) & 0xffu);
+                            : get_member_route(rs);
       const int row = kSwiglu
                           ? (p.input_is_gathered
                                  ? route
@@ -947,7 +1013,7 @@ __global__ void __launch_bounds__(kWarps * 32, kMinCtas) Int3TcKernel(const Para
       // so taking the bias owner from the first route (`route0`) is safe for the entire tile.
       const int route0 = (p.tile_descs != nullptr)
                              ? grouped_routes[0]
-                             : static_cast<int>(members & 0xffu);
+                             : get_member_route(0);
       const int orig_route0 = p.bias_route_ids != nullptr ? __ldg(&p.bias_route_ids[route0]) : route0;
       bias_expert = __ldg(&p.bias_expert_indices[orig_route0]);
     }
@@ -964,7 +1030,7 @@ __global__ void __launch_bounds__(kWarps * 32, kMinCtas) Int3TcKernel(const Para
       }
       const int route = (p.tile_descs != nullptr)
                             ? grouped_routes[slot]
-                            : static_cast<int>((members >> (8 * slot)) & 0xffu);
+                            : get_member_route(slot);
       float even = h == 0 ? d.x : d.y;
       float odd = h == 0 ? d.z : d.w;
       const int pair_column = tile_row0 + 16 * mb + 2 * g2;
@@ -1295,8 +1361,14 @@ inline cudaError_t LaunchFc1(const Params& fc1, int hidden, int grid_x, bool tc_
       if (total_routes <= 96) {
         Int3TcCoalescedKernel<true, 4, 2, 4, 0, 3>
             <<<grid, 4 * 32, static_cast<size_t>(hidden) * 16, stream>>>(fc1);
-      } else {
+      } else if (total_routes <= 256) {
         Int3TcCoalescedKernel<true, 4, 2, 4, 0, 8>
+            <<<grid, 4 * 32, static_cast<size_t>(hidden) * 16, stream>>>(fc1);
+      } else if (total_routes <= 320) {
+        Int3TcCoalescedKernel<true, 4, 2, 4, 0, 10>
+            <<<grid, 4 * 32, static_cast<size_t>(hidden) * 16, stream>>>(fc1);
+      } else {
+        Int3TcCoalescedKernel<true, 4, 2, 4, 0, 16>
             <<<grid, 4 * 32, static_cast<size_t>(hidden) * 16, stream>>>(fc1);
       }
     } else {
@@ -1304,8 +1376,14 @@ inline cudaError_t LaunchFc1(const Params& fc1, int hidden, int grid_x, bool tc_
       if (total_routes <= 96) {
         Int3TcCoalescedKernel<true, 8, 2, 2, 0, 3>
             <<<grid, 8 * 32, static_cast<size_t>(hidden) * 16, stream>>>(fc1);
-      } else {
+      } else if (total_routes <= 256) {
         Int3TcCoalescedKernel<true, 8, 2, 2, 0, 8>
+            <<<grid, 8 * 32, static_cast<size_t>(hidden) * 16, stream>>>(fc1);
+      } else if (total_routes <= 320) {
+        Int3TcCoalescedKernel<true, 8, 2, 2, 0, 10>
+            <<<grid, 8 * 32, static_cast<size_t>(hidden) * 16, stream>>>(fc1);
+      } else {
+        Int3TcCoalescedKernel<true, 8, 2, 2, 0, 16>
             <<<grid, 8 * 32, static_cast<size_t>(hidden) * 16, stream>>>(fc1);
       }
     }
@@ -1349,8 +1427,14 @@ inline cudaError_t LaunchFc2(const Params& fc2, int intermediate, int grid_x, bo
     } else if (total_routes <= 96) {
       Int3TcCoalescedKernel<false, 4, 1, 6, 1, 3>
           <<<grid, 4 * 32, static_cast<size_t>(intermediate) * 16, stream>>>(fc2);
-    } else {
+    } else if (total_routes <= 256) {
       Int3TcCoalescedKernel<false, 4, 1, 6, 1, 8>
+          <<<grid, 4 * 32, static_cast<size_t>(intermediate) * 16, stream>>>(fc2);
+    } else if (total_routes <= 320) {
+      Int3TcCoalescedKernel<false, 4, 1, 6, 1, 10>
+          <<<grid, 4 * 32, static_cast<size_t>(intermediate) * 16, stream>>>(fc2);
+    } else {
+      Int3TcCoalescedKernel<false, 4, 1, 6, 1, 16>
           <<<grid, 4 * 32, static_cast<size_t>(intermediate) * 16, stream>>>(fc2);
     }
   } else {
