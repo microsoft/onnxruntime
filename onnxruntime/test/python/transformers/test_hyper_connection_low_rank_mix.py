@@ -593,6 +593,35 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_hc8_fused_up"):
             ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
 
+    def test_hc8_fused_up_propagates_nan(self):
+        """A NaN activation row stays NaN through the fused hc8 up kernel's INT8 quantization, as on the cuBLAS path."""
+        C, H, R = 4, 2048, 256
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        for io_elem in HALF_TYPES:
+            dtype = DTYPES[io_elem]
+            weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+            weights = {k: weights[k] for k in weight_names}
+            model = build_model(io_elem, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+            sessions = {}
+            for fused_up in ("0", "1"):
+                so = ort.SessionOptions()
+                so.log_severity_level = 3
+                so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+                so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
+                sessions[fused_up] = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            with self.subTest(io_elem=io_elem):
+                streams = make_inputs(dtype, 64, C, H, R, False, seed=50)["streams"].numpy()
+                streams[5, 0] = np.nan  # The row's norm, and so its whole down activation row, become NaN.
+                unfused = sessions["0"].run(None, {"streams": streams})
+                pre, gate, streams_out = sessions["1"].run(None, {"streams": streams})
+                self.assertTrue(np.isnan(unfused[0][5]).all())
+                self.assertTrue(np.isnan(pre[5]).all())
+                self.assertTrue(np.isfinite(np.delete(pre, 5, axis=0)).all())
+                np.testing.assert_allclose(pre, unfused[0], rtol=5e-2, atol=3e-2)
+                rtol, atol = tolerances(io_elem)
+                np.testing.assert_allclose(gate, unfused[1], rtol=rtol, atol=atol)
+                np.testing.assert_allclose(streams_out, unfused[2], rtol=rtol, atol=atol)
+
     def test_zero_rows(self):
         C, H, R = 4, 64, 16
         inputs = make_inputs(torch.float16, 0, C, H, R, False, seed=7)

@@ -3933,16 +3933,23 @@ __global__ void __launch_bounds__(256, 4)
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
   }
   if ((tid & 31) == 0) red[tid >> 5] = amax;
-  __syncthreads();
+  // fmaxf drops NaN, so non-finite rows are flagged separately and keep the unfused GEMM's propagation: a NaN anywhere
+  // in the row makes every up output NaN, and an Inf contributes +/-Inf through its own weight.
+  const bool has_nan = __syncthreads_or(isnan(val)) != 0;
+  const bool has_inf = __syncthreads_or(isinf(val)) != 0;
 
   float row_amax = 0.0f;
 #pragma unroll
   for (int w = 0; w < 8; ++w) row_amax = fmaxf(row_amax, red[w]);
-  const float row_s = row_amax * (1.0f / 127.0f);
+  const float row_s = has_nan ? __int_as_float(0x7fc00000) : (has_inf ? INFINITY : row_amax * (1.0f / 127.0f));
   if (tid == 0) down_scale[row] = row_s;
-  const float inv_s = (row_s > 0.0f) ? (1.0f / row_s) : 0.0f;
   if (tid < rank) {
-    const int q = (row_s > 0.0f) ? __float2int_rn(fminf(fmaxf(val * inv_s, -127.0f), 127.0f)) : 0;
+    int q = 0;
+    if (has_inf) {
+      q = (!has_nan && isinf(val)) ? (val > 0.0f ? 127 : -127) : 0;
+    } else if (row_s > 0.0f) {
+      q = __float2int_rn(fminf(fmaxf(val * (1.0f / row_s), -127.0f), 127.0f));
+    }
     dst[tid] = static_cast<int8_t>(q);
   }
 }

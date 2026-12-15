@@ -48,9 +48,9 @@ struct alignas(256) QkChunk {
   __nv_bfloat16 k[kCK * kS];
 };
 
-// The scan applies the first-token decay exp(G_0) to the FP32 state before the Q S and K S products and scales
-// those products by the relative prefix exp(G_i - G_0), so a large state that the chunk decays into range cannot
-// overflow in the undecayed products.
+// The scan multiplies the Q S and K S products, taken on a range-normalized BF16 copy of exp(G_0) * S, by the
+// relative prefix exp(G_i - G_0) before restoring the normalization, so a large state that the chunk decays into range
+// cannot overflow and a small decayed state does not round to zero in BF16.
 struct alignas(256) Control {
   float solve[kCK * kCK];  // (I + L)^-1 diag(beta) in TF32 MMA A-fragment order
   float mqk[kCK * kCK];    // decayed inclusive lower Q K^T in TF32 MMA A-fragment order
@@ -571,15 +571,33 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
     const ScanStage<kDV>& sg = sm.stage[slot];
     const ControlTile& ctl = sg.control;
 
-    // Apply the first-token decay before the state products (see Control).
+    // The state products run on a BF16 copy of exp(G_0) * S (see Control). Pack it range-normalized, as
+    // S'' = exp(G_0) * S * 2^-E with max |S''| <= 2^-8, so a decayed state does not round to zero in BF16 and
+    // Q S'' / K S'' cannot overflow for BF16 Q and K. The FP32 results are scaled back by 2^E only after each row's
+    // relative decay (prefix) is applied. Power-of-two scaling is exact, so normal-range results are unchanged.
     const float head_decay = ctl.head[0];
+    float state_max = 0.0f;
 #pragma unroll
     for (int m = 0; m < kMT; ++m) {
-      st[m][0] *= head_decay;
-      st[m][1] *= head_decay;
-      st[m][2] *= head_decay;
-      st[m][3] *= head_decay;
+      state_max = fmaxf(state_max, fmaxf(fmaxf(fabsf(st[m][0]), fabsf(st[m][1])),
+                                         fmaxf(fabsf(st[m][2]), fabsf(st[m][3]))));
     }
+    state_max = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(state_max)));
+    int state_exp = 0;
+    int decay_exp = 0;
+    (void)frexpf(state_max, &state_exp);
+    const float decay_mantissa = frexpf(head_decay, &decay_exp);
+    const int pack_shift = -state_exp - 8;
+    const int pack_shift_a = pack_shift / 2;
+    const float pack_a = ldexpf(1.0f, pack_shift_a);
+    const float pack_b = ldexpf(decay_mantissa, pack_shift - pack_shift_a);
+    const int unpack_exp = decay_exp - pack_shift;
+    const int unpack_a = unpack_exp / 3;
+    const int unpack_b = (unpack_exp - unpack_a) / 2;
+    const float unpack0 = ldexpf(1.0f, unpack_a);
+    const float unpack1 = ldexpf(1.0f, unpack_b);
+    const float unpack2 = ldexpf(1.0f, unpack_exp - unpack_a - unpack_b);
+    const auto unpack = [&](float x) { return x * unpack0 * unpack1 * unpack2; };
 
     float hist_acc[4] = {};
     float pred[4] = {};
@@ -589,10 +607,15 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       uint32_t qa[4];
       LoadBf16A(sg.qk.k, m * 16, lane, ka);
       LoadBf16A(sg.qk.q, m * 16, lane, qa);
-      const uint32_t b0 = MovmatrixTrans(PackBf16x2(st[m][0], st[m][1]));
-      const uint32_t b1 = MovmatrixTrans(PackBf16x2(st[m][2], st[m][3]));
+      const uint32_t b0 = MovmatrixTrans(PackBf16x2(st[m][0] * pack_a * pack_b, st[m][1] * pack_a * pack_b));
+      const uint32_t b1 = MovmatrixTrans(PackBf16x2(st[m][2] * pack_a * pack_b, st[m][3] * pack_a * pack_b));
       MmaBf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
       MmaBf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
+      // The FP32 state carries the first-token decay from here on.
+      st[m][0] *= head_decay;
+      st[m][1] *= head_decay;
+      st[m][2] *= head_decay;
+      st[m][3] *= head_decay;
     }
 
     const float2 v0p = __bfloat1622float2(
@@ -601,10 +624,10 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
         *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g + 8, col)));
 
     const float r[4] = {
-        v0p.x - ctl.prefix[g] * pred[0],
-        v0p.y - ctl.prefix[g] * pred[1],
-        v1p.x - ctl.prefix[g + 8] * pred[2],
-        v1p.y - ctl.prefix[g + 8] * pred[3],
+        v0p.x - unpack(ctl.prefix[g] * pred[0]),
+        v0p.y - unpack(ctl.prefix[g] * pred[1]),
+        v1p.x - unpack(ctl.prefix[g + 8] * pred[2]),
+        v1p.y - unpack(ctl.prefix[g + 8] * pred[3]),
     };
 
     // Delta = solve * R (exact TF32 MMA in registers).
@@ -612,10 +635,10 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
     MatrixX(d, ctl.solve, r, lane);
 
     // Output = scale * (diag(prefix) * Q S + mqk * Delta).
-    hist_acc[0] *= ctl.prefix[g];
-    hist_acc[1] *= ctl.prefix[g];
-    hist_acc[2] *= ctl.prefix[g + 8];
-    hist_acc[3] *= ctl.prefix[g + 8];
+    hist_acc[0] = unpack(hist_acc[0] * ctl.prefix[g]);
+    hist_acc[1] = unpack(hist_acc[1] * ctl.prefix[g]);
+    hist_acc[2] = unpack(hist_acc[2] * ctl.prefix[g + 8]);
+    hist_acc[3] = unpack(hist_acc[3] * ctl.prefix[g + 8]);
     MatrixX(hist_acc, ctl.mqk, d, lane);
 
     const int t0 = (chunk_base + c_local) * kCK + g;

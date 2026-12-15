@@ -733,6 +733,24 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
         estimate->runtime_workspace_bytes = std::max<size_t>(
             *estimate->runtime_workspace_bytes, static_cast<size_t>(SafeInt<size_t>(N) * K * element_size));
       }
+
+      // The W8A8 INT8 prefill route comes first in ComputeInternal and keeps its own scratch. Resolve its opt-in as
+      // the kernel constructor does; an invalid value fails the session, so the node gets no estimate.
+      const std::string w8a8_prefill =
+          options.w8a8_prefill.has_value()
+              ? std::string{*options.w8a8_prefill}
+              : ParseEnvironmentVariableWithDefault<std::string>(kW8A8PrefillEnvVar, "");
+      if (!w8a8_prefill.empty() && w8a8_prefill != "0" && w8a8_prefill != "1") {
+        return std::nullopt;
+      }
+      const int w8a8_min_m = ComputeMatMulNBitsW8A8MinM(
+          ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), device_sm, sm, N, K, nbits,
+          get_attr("accuracy_level", 0), w8a8_prefill == "1", has_zero_points, has_bias);
+      if (w8a8_min_m > 0 && (!m.has_value() || *m >= w8a8_min_m)) {
+        estimate->runtime_workspace_bytes = std::max(
+            *estimate->runtime_workspace_bytes,
+            MatMulNBitsW8A8ScratchBytes(m.value_or(std::numeric_limits<int64_t>::max()), N, K));
+      }
     }
 
     return estimate;
@@ -1229,6 +1247,11 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
       if (dequant_gemm_min_m_ > 0 && (!m.has_value() || *m >= dequant_gemm_min_m_)) {
         declared_bytes = std::max(declared_bytes, DequantGemmScratchBytes());
       }
+      // The W8A8 route also applies to total M; its scratch grows with M up to one INT32 output chunk.
+      if (w8a8_min_m_ > 0 && (!m.has_value() || *m >= w8a8_min_m_)) {
+        declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(
+                                                      m.value_or(std::numeric_limits<int64_t>::max()), N_, K_));
+      }
       requirements.push_back(WorkspaceRequirement{declared_bytes, /*slot_id=*/0, /*alignment_bytes=*/0});
     }
     return Status::OK();
@@ -1438,31 +1461,22 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // Unpack SM80 groupwise INT8 weights once into per-row INT8 + scales, quantize activation rows to INT8,
       // run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I), and apply the row/col scale epilogue.
       {
-        const int w8a8_min_m = w8a8_min_m_env_ >= 0 ? w8a8_min_m_env_ : (sm_ == 120 ? 512 : 0);
         // quantize_rows_to_int8 needs 16-byte aligned A rows and the epilogue writes 8-byte vectors to Y;
         // tensors bound at an element offset fall back to the paths below.
         const bool w8a8_aligned = reinterpret_cast<uintptr_t>(a_data) % 16 == 0 &&
                                   reinterpret_cast<uintptr_t>(out_data) % 8 == 0;
         // Rounding activations to INT8 is allowed when the node asks for INT8 compute (accuracy_level 4)
-        // or when explicitly opted in via ep.cuda.matmul_nbits_w8a8_prefill=1 on default accuracy_level 0.
-        // With |a|, |w| <= 127 the INT32 accumulator cannot overflow while K <= (2^31 - 1) / 127^2.
-        constexpr int kW8A8MaxK = static_cast<int>(std::numeric_limits<int32_t>::max() / (127 * 127));
-        const bool w8a8_acc_ok = (accuracy_level_ == 4) || (w8a8_prefill_ && accuracy_level_ == 0);
-        if (w8a8_min_m > 0 && m >= w8a8_min_m && nbits_ == 8 && w8a8_acc_ok && k <= kW8A8MaxK &&
-            !has_zero_points_ && bias_data == nullptr &&
-            w8a8_aligned && !stream_is_capturing && !ctx->GetUseDeterministicCompute() &&
-            FpAIntBPackingSmForKernel() == 80 &&
-            n % 16 == 0 && k % 64 == 0 && static_cast<int64_t>(n) * k <= 128LL * 1024 * 1024) {
+        // or when explicitly opted in via ep.cuda.matmul_nbits_w8a8_prefill=1 on default accuracy_level 0;
+        // w8a8_min_m_ is 0 otherwise.
+        if (w8a8_min_m_ > 0 && m >= w8a8_min_m_ && w8a8_aligned && !stream_is_capturing &&
+            !ctx->GetUseDeterministicCompute()) {
           auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
-          const size_t kMaxCBytes = 128u * 1024u * 1024u;
-          const int max_c_rows = std::max(256, static_cast<int>(kMaxCBytes / (static_cast<size_t>(n) * sizeof(int32_t))));
-          const int w8a8_chunk_m = std::min(m, max_c_rows);
+          const int w8a8_chunk_m = static_cast<int>(MatMulNBitsW8A8ChunkRows(m, n));
           const size_t w_i8_bytes = align256(static_cast<size_t>(n) * k);
           const size_t w_sc_bytes = align256(static_cast<size_t>(n) * sizeof(float));
           const size_t a_i8_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * k);
           const size_t a_sc_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * sizeof(float));
-          const size_t c_i32_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * n * sizeof(int32_t));
-          const size_t total_scratch = w_i8_bytes + w_sc_bytes + a_i8_bytes + a_sc_bytes + c_i32_bytes;
+          const size_t total_scratch = MatMulNBitsW8A8ScratchBytes(m, n, k);
           auto scratch = this->template GetScratchBuffer<uint8_t>(total_scratch, this->GetComputeStream(ctx));
           uint8_t* base = scratch.get();
           int8_t* w_i8 = reinterpret_cast<int8_t*>(base);

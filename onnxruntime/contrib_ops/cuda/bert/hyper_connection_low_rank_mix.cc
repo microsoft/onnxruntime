@@ -311,12 +311,19 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
     const bool pre_output_aligned = reinterpret_cast<uintptr_t>(tensors.pre_output) % 4 == 0;
     // Its grid has one y block per 32 rows, bounded by the device's grid-y limit.
     const bool rows_fit_grid = (static_cast<int64_t>(rows) + 31) / 32 <= device_prop.maxGridSize[1];
+    // The fused up kernel reduces with atomics. The plugin EP adapter cannot report deterministic compute yet (it
+    // always returns false), so plugin builds never take the fused path.
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+    constexpr bool allow_nondeterministic = false;
+#else
+    const bool allow_nondeterministic = !context->GetUseDeterministicCompute();
+#endif
     const bool can_fuse_up = enable_hc8_fused_up_ &&
                              device_prop.major >= 8 &&
                              rows >= 64 && rows_fit_grid && branches == 4 && (hidden == 2048 || hidden == 2560) &&
                              rank > 0 && rank <= 256 && (rank % 32) == 0 &&
                              tensors.up_q8 != nullptr && aligned && pre_output_aligned &&
-                             !context->GetUseDeterministicCompute() && HyperConnectionFusedHc8UpKernelImageReady();
+                             allow_nondeterministic && HyperConnectionFusedHc8UpKernelImageReady();
     if (can_fuse_up) {
       // Run Norm + Down GEMM + ScaledSilu via the unfused prefix (up == nullptr signals fused up path).
       ORT_RETURN_IF_ERROR(LaunchHyperConnectionLowRankMixUnfused<CudaT>(
