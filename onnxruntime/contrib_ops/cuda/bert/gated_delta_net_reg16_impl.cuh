@@ -17,6 +17,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
@@ -47,12 +48,16 @@ struct alignas(256) QkChunk {
   __nv_bfloat16 k[kCK * kS];
 };
 
+// The scan applies the first-token decay exp(G_0) to the FP32 state before the Q S and K S products and scales
+// those products by the relative prefix exp(G_i - G_0), so a large state that the chunk decays into range cannot
+// overflow in the undecayed products.
 struct alignas(256) Control {
   float solve[kCK * kCK];  // (I + L)^-1 diag(beta) in TF32 MMA A-fragment order
   float mqk[kCK * kCK];    // decayed inclusive lower Q K^T in TF32 MMA A-fragment order
-  float prefix[kCK];       // exp(G_i)
+  float prefix[kCK];       // exp(G_i - G_0)
   float suffix[kCK];       // exp(G_last - G_i)
-  uint32_t pad[32];
+  float head[4];           // [0] = exp(G_0); others zero
+  uint32_t pad[28];
 };
 
 struct alignas(16) ControlTile {
@@ -60,11 +65,13 @@ struct alignas(16) ControlTile {
   float mqk[kCK * kCK];
   float prefix[kCK];
   float suffix[kCK];
+  float head[4];
 };
 
 static_assert(sizeof(QkChunk) == 8192, "QkChunk size");
 static_assert(sizeof(Control) == 2304, "Control size");
-static_assert(sizeof(ControlTile) == 2176, "ControlTile size");
+static_assert(sizeof(ControlTile) == 2192, "ControlTile size");
+static_assert(offsetof(Control, head) == offsetof(ControlTile, head), "ControlTile must be a prefix of Control");
 
 __host__ __device__ constexpr int VectorIndex(int row, int col) { return row * kS + (col ^ (row * 8)); }
 __host__ __device__ constexpr int SquareIndex(int row, int col) {
@@ -312,7 +319,7 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
     }
   }
 
-  if (tid < 32) {
+  if (tid < 28) {
 #pragma unroll
     for (int j = 0; j < kG; ++j) sm.control[j].pad[tid] = 0;
   }
@@ -344,9 +351,11 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
       if (i >= o) g += prev;
     }
     sm.prefix[j][i] = g;
-    sm.control[j].prefix[i] = FastEx2(g * kLog2E);
+    const float first = __shfl_sync(mask, g, 0, kCK);
+    sm.control[j].prefix[i] = FastEx2((g - first) * kLog2E);
     const float last = __shfl_sync(mask, g, kCK - 1, kCK);
     sm.control[j].suffix[i] = FastEx2((last - g) * kLog2E);
+    if (i < 4) sm.control[j].head[i] = i == 0 ? FastEx2(first * kLog2E) : 0.0f;
   }
   __syncthreads();
 
@@ -562,6 +571,16 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
     const ScanStage<kDV>& sg = sm.stage[slot];
     const ControlTile& ctl = sg.control;
 
+    // Apply the first-token decay before the state products (see Control).
+    const float head_decay = ctl.head[0];
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+      st[m][0] *= head_decay;
+      st[m][1] *= head_decay;
+      st[m][2] *= head_decay;
+      st[m][3] *= head_decay;
+    }
+
     float hist_acc[4] = {};
     float pred[4] = {};
 #pragma unroll
@@ -610,7 +629,7 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       *reinterpret_cast<__nv_bfloat162*>(o1) = __floats2bfloat162_rn(hist_acc[2] * p.scale, hist_acc[3] * p.scale);
     }
 
-    // S = decay * S + K^T * diag(suffix) * Delta (state stays FP32 in registers).
+    // S = exp(G_last - G_0) * (exp(G_0) * S) + K^T * diag(suffix) * Delta (state stays FP32 in registers).
     const uint32_t db0 = MovmatrixTrans(PackBf16x2(d[0] * ctl.suffix[g], d[1] * ctl.suffix[g]));
     const uint32_t db1 = MovmatrixTrans(PackBf16x2(d[2] * ctl.suffix[g + 8], d[3] * ctl.suffix[g + 8]));
     const float decay = ctl.prefix[kCK - 1];

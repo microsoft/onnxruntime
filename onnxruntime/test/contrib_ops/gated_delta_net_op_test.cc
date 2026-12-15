@@ -1755,6 +1755,39 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16PrecisionBf16MatchesReference) {
   }
 }
 
+// Reg16 must decay a large state before the Q S and K S products: undecayed, 128 * 1e37 overflows FP32 even though
+// every decayed output is finite.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16DecaysLargeStateBeforeProducts) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  constexpr float kDecay = -10.0f;
+  constexpr float kState = 1e37f;
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 1.0f);
+  in.k.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 0.0f);
+  in.v.assign(static_cast<size_t>(g.total_tokens) * g.hv * g.dv, 0.0f);
+  in.decay.assign(static_cast<size_t>(g.total_tokens) * g.hv, kDecay);
+  in.beta.assign(static_cast<size_t>(g.total_tokens) * g.hv, 0.0f);
+  in.state0.assign(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk, kState);
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const BFloat16* out = fetches[0].Get<Tensor>().Data<BFloat16>();
+  const double scale = 1.0 / std::sqrt(static_cast<double>(g.dk));
+  for (int t = 0; t < g.total_tokens; ++t) {
+    const double expected = scale * g.dk * static_cast<double>(kState) * std::exp(static_cast<double>(kDecay) * (t + 1));
+    for (int c = 0; c < g.dv; ++c) {
+      const float actual = out[static_cast<size_t>(t) * g.dv + c].ToFloat();
+      ASSERT_TRUE(std::isfinite(actual)) << "token " << t << " column " << c;
+      ASSERT_NEAR(actual, expected, 3e-2 * expected + 1e-4) << "token " << t << " column " << c;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Recurrent engine (decode / MTP verify): T below the plan threshold.
 // ---------------------------------------------------------------------------
