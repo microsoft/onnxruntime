@@ -82,6 +82,63 @@ formats. Node.js execution does not establish React Native coverage: its callbac
 bridge is a separate implementation. Objective-C and React Native still require
 Apple or mobile runners for end-to-end validation.
 
+### Opt-in React Native device workflow
+
+The E2E app's **Run Encrypted EPContext Workflow** action compiles through a
+test-only native fixture, persists both assets as AES-GCM ciphertext, then loads
+model bytes and runs numerical inference through the public React Native session
+and real JSI read callback. It also rejects wrong keys, tampering, authenticated
+name mismatches, missing callbacks, and invalid compiled context payloads.
+The fixture generates a new key per compilation and uses distinct counter nonces
+for the two assets. This is not production key-management coverage.
+
+Enable `ORT_RN_TEST_EP_CONTEXT=ON` when configuring the binding's Android CMake
+target, or set `ORT_RN_TEST_EP_CONTEXT=1` while installing the iOS pod. These
+compilation/plugin-selection hooks are absent from production builds. Use matching
+ORT 1.31 headers and native libraries. Build and provision the example plugin
+and `onnxruntime/test/testdata/encrypted_ep_context_mul.onnx` for the device's
+architecture. The plugin must be loadable in the app sandbox (and signed where
+required); desktop DLLs cannot be used on mobile.
+
+Provision `ort-encryption-config.json` in `RNFS.DocumentDirectoryPath`:
+
+```json
+{"plugin": "<absolute device path to example plugin>", "sourceModel": "<absolute device path to Mul model>"}
+```
+
+Run the action manually, or set `ORT_RN_ENCRYPTION_E2E=1` in the Detox runner
+environment and run
+`npx detox test --configuration <device configuration> -t "Encrypted compiled EPContext"`
+from `js/react_native/e2e`. The Detox test asserts
+the exact success result after two numerical cases and all negative controls.
+Without this opt-in, it is explicitly skipped. Host Jest crypto/configuration
+tests and native-header syntax checks do **not** establish device coverage.
+The React Native CI Android emulator and iOS simulator jobs enable this opt-in automatically.
+The Android build job cross-compiles the plugin for the emulator's x86_64 ABI using
+the same checkout as the ORT AAR. The test plugin links a private static libc++
+and exports only the existing EP/test-hook ABI, so it does not require newer C++
+symbols from React Native's packaged `libc++_shared.so`. CI checks that the plugin
+has no shared-libc++ dependency. The app packages it in `jniLibs` and loads it by
+library name through Android's linker namespace, avoiding executable code in
+writable app data. The model/configuration are APK assets; the app copies the
+source model into the per-run document subdirectory before compilation and removes
+it before checking ciphertext-only persistence. The same directory cleanup runs
+if asset copying, binding warmup, or compilation fails. Gradle enables the
+native test hooks only when `ORT_RN_TEST_EP_CONTEXT=1`. Missing assets, plugin load
+errors, or unavailable hooks fail the mandatory Detox test rather than skip it.
+
+The iOS build
+job compiles the plugin for the same arm64 simulator architecture as the ORT pod,
+using only the runtime-supplied API pointers rather than linking another ORT
+runtime. The E2E job enables the native hooks at pod installation, bundles and
+ad-hoc signs the plugin/model/configuration, and requires the exact Detox success
+assertion. Missing provisioning, authentication failures, and inference failures
+fail the job instead of skipping the test. The app reads this bundle configuration
+only when no document-directory configuration was supplied.
+
+This establishes coverage only after the actual CI emulator/simulator test passes;
+Windows host checks are not a substitute. Physical-device coverage is not claimed.
+
 The portable React Native C++ policy tests can run on Windows:
 
 ```powershell
