@@ -1395,10 +1395,31 @@ Status ComputeFlashAttentionPagedDecodeVxReduce(onnxruntime::webgpu::ComputeCont
   return context.RunProgram(program);
 }
 
+namespace {
+
+// The split length must not depend on the total length, or a row would round differently in a 1-row call
+// and in a multi-row call. A window covers few keys, so it gets one key tile per split.
+uint32_t PagedDecodeMatrixChunk(int local_window_size) {
+  return local_window_size > 0 ? kPagedDecodeMatrixKeyTile : 256u;
+}
+
+uint32_t PagedDecodeMatrixNumSplits(uint32_t total_length, uint32_t q_tokens, int local_window_size) {
+  const uint32_t chunk = PagedDecodeMatrixChunk(local_window_size);
+  const uint32_t num_splits = std::max(1u, (total_length + chunk - 1u) / chunk);
+  if (local_window_size <= 0) {
+    return num_splits;
+  }
+  // A call reads at most q_tokens + local_window_size - 1 keys.
+  const uint32_t span = q_tokens + static_cast<uint32_t>(local_window_size) - 1u;
+  return std::min(num_splits, (span + chunk - 1u) / chunk + 1u);
+}
+
+}  // namespace
+
 bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context, const Tensor* Q,
-                                    const Tensor* key_cache, const Tensor* value_cache, int batch_size,
-                                    int num_heads, int kv_num_heads, int head_size, int q_tokens,
-                                    uint32_t block_size, int local_window_size) {
+                                    const Tensor* key_cache, const Tensor* value_cache, const Tensor* block_table,
+                                    int batch_size, int num_heads, int kv_num_heads, int head_size, int q_tokens,
+                                    uint32_t total_length, uint32_t block_size, int local_window_size) {
   const int32_t elem_type = Q->GetElementType();
   const bool is_fp16 = elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   if ((!is_fp16 && elem_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) ||
@@ -1436,7 +1457,17 @@ bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context
       ((static_cast<size_t>(valid_rows) + 1u) * (kPagedDecodeMatrixKeyTile + 3u) +
        8u * kPagedDecodeMatrixKeyTile) *
       sizeof(float);
-  return limits.maxComputeWorkgroupStorageSize >= storage &&
+  // Q, K, V and the two length inputs take one binding each, and the block table and the split outputs take as many
+  // as their sizes need. A call that needs more bindings than the device allows falls back.
+  const uint64_t max_binding_size = limits.maxStorageBufferBindingSize;
+  const uint64_t split_rows = static_cast<uint64_t>(num_heads) * tokens *
+                              PagedDecodeMatrixNumSplits(total_length, tokens, local_window_size);
+  const uint64_t out_split_bytes = split_rows * static_cast<uint64_t>(head_size) * (is_fp16 ? 2u : 4u);
+  const uint32_t bindings = 5u + GetStorageBufferSegmentCount(block_table->SizeInBytes(), max_binding_size) +
+                            GetStorageBufferSegmentCount(out_split_bytes, max_binding_size) +
+                            GetStorageBufferSegmentCount(split_rows * 2u * sizeof(float), max_binding_size);
+  return bindings <= limits.maxStorageBuffersPerShaderStage &&
+         limits.maxComputeWorkgroupStorageSize >= storage &&
          limits.maxComputeInvocationsPerWorkgroup >= kPagedDecodeMatrixWorkgroupSize &&
          limits.maxComputeWorkgroupSizeX >= kPagedDecodeMatrixWorkgroupSize &&
          Q->SizeInBytes() <= limits.maxStorageBufferBindingSize &&
@@ -1499,9 +1530,11 @@ bool CanApplyPagedDecodeMatrix(const Tensor* Q, const Tensor* present_key, const
       parameters.n_reps != parameters.num_heads_ / parameters.kv_num_heads_) {
     return false;
   }
-  return CanApplyPagedDecodeMatrixShape(context, Q, present_key, present_value, parameters.batch_size_,
+  return CanApplyPagedDecodeMatrixShape(context, Q, present_key, present_value, block_table, parameters.batch_size_,
                                         parameters.num_heads_, parameters.kv_num_heads_, parameters.head_size_,
-                                        parameters.sequence_length_, block_size, local_window_size);
+                                        parameters.sequence_length_,
+                                        static_cast<uint32_t>(parameters.total_sequence_length_), block_size,
+                                        local_window_size);
 }
 
 Status ApplyPagedDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tensor* present_value,
@@ -1511,16 +1544,9 @@ Status ApplyPagedDecodeMatrix(const Tensor* Q, const Tensor* present_key, const 
                               int local_window_size) {
   const uint32_t total_length = static_cast<uint32_t>(parameters.total_sequence_length_);
   const bool local_window = local_window_size > 0;
-  // The split length must not depend on the total length, or a row would round differently in a 1-row call
-  // and in a multi-row call. A window covers few keys, so it gets one key tile per split.
-  const uint32_t chunk = local_window ? kPagedDecodeMatrixKeyTile : 256u;
-  uint32_t num_splits = std::max(1u, (total_length + chunk - 1u) / chunk);
-  if (local_window) {
-    // A call reads at most q_tokens + local_window_size - 1 keys.
-    const uint32_t span = static_cast<uint32_t>(parameters.sequence_length_) +
-                          static_cast<uint32_t>(local_window_size) - 1u;
-    num_splits = std::min(num_splits, (span + chunk - 1u) / chunk + 1u);
-  }
+  const uint32_t chunk = PagedDecodeMatrixChunk(local_window_size);
+  const uint32_t num_splits = PagedDecodeMatrixNumSplits(
+      total_length, static_cast<uint32_t>(parameters.sequence_length_), local_window_size);
 
   Tensor metadata = context.CreateGPUTensor(
       DataTypeImpl::GetType<float>(),

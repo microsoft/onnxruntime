@@ -38,6 +38,7 @@
 #if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
 #include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/webgpu_context.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
 #endif
 #ifdef USE_WEBGPU
 #include "test/providers/webgpu/flash_attention_test_utils.h"
@@ -3741,8 +3742,9 @@ struct DecodeCase {
   bool is_causal = true;
   bool large_qk = false;   // Q.K terms that overflow f16 when summed but cancel in f32
   int logical_blocks = 0;  // 0: just enough for this call
-  // A nonzero value replaces maxStorageBufferBindingSize for this call, which then also checks that the kernel ran.
+  // A nonzero value replaces maxStorageBufferBindingSize for this call, which then also checks which kernel ran.
   uint64_t max_binding_size = 0;
+  bool eight_bindings = false;  // with max_binding_size, also limits the call to 8 storage bindings
 };
 
 // Deterministic value in [-1, 1).
@@ -3920,13 +3922,24 @@ void RunDecodeCase(const DecodeCase& c, const std::vector<bool>& probe, std::vec
     test.Config(session_options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
     return;
   }
-#ifdef USE_WEBGPU
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
   WebGpuExecutionProviderTestOptions test_options{};
   test_options.max_storage_buffer_binding_size = c.max_binding_size;
-  auto ep = WebGpuExecutionProviderWithTestOptions(test_options);
+  ConfigOptions config_options;
+  if (c.eight_bindings) {
+    ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  }
+  auto ep = WebGpuExecutionProviderWithTestOptions(config_options, test_options);
+  const auto limits = GetWebGpuTestContext(*ep).DeviceLimits();
+  ASSERT_EQ(limits.maxStorageBufferBindingSize, c.max_binding_size);
   const FlashAttentionProgramTrace trace{*ep};
   test.Config(session_options).Config(trace.Options()).ConfigEp(std::move(ep)).RunWithConfig();
-  trace.Check({"FlashAttentionPagedDecodeMatrix"});
+  // The split scratch needs a ninth binding.
+  if (limits.maxStorageBuffersPerShaderStage >= 9) {
+    trace.Check({"FlashAttentionPagedDecodeMatrix"});
+  } else {
+    trace.Check({}, "FlashAttentionPagedDecodeMatrix");
+  }
 #endif
 }
 
@@ -4001,7 +4014,7 @@ TEST(PagedAttention, WebGpu_Decode_DraftShape) {
 }
 
 // A long window makes the split-K scratch larger than the K/V cache. With the binding limit between the two, only
-// the scratch is split over two bindings, and both must be read and written.
+// the scratch is split over two bindings, and both must be read and written. With 8 bindings the call falls back.
 TEST(PagedAttention, WebGpu_Decode_SplitScratch) {
   if (DefaultWebGpuExecutionProvider() == nullptr) {
     GTEST_SKIP() << "WebGPU EP not available.";
@@ -4018,6 +4031,42 @@ TEST(PagedAttention, WebGpu_Decode_SplitScratch) {
   // The caches take 2.5 MiB (10 blocks of 256 KiB) and the scratch 3.2 MiB (24 heads x 16 tokens x 34 splits x 256 B).
   c.max_binding_size = 3u * 1024u * 1024u;
   RunDecodeCase(c, DecodeProbes(c));
+  c.eight_bindings = true;
+  RunDecodeCase(c, DecodeProbes(c));
+}
+
+// With attention_metadata, a replayed call can have no active token. Its output must be zeros and not NaN.
+TEST(PagedAttention, WebGpu_Decode_ZeroActiveTokens) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  const DecodeCase c;
+  constexpr int tokens = 4;
+  const int hidden = c.num_heads * c.head_size;
+  const int kv_hidden = c.kv_num_heads * c.head_size;
+  const std::vector<int64_t> cache_shape = {2, c.block_size, c.kv_num_heads, c.head_size};
+  const std::vector<float> kv(tokens * kv_hidden, 0.5f);
+  const std::vector<float> cache(2 * c.block_size * kv_hidden, 0.25f);
+
+  OpTester test("PagedAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", c.num_heads);
+  test.AddAttribute<int64_t>("kv_num_heads", c.kv_num_heads);
+  test.AddInput<MLFloat16>("query", {tokens, hidden}, FloatsToMLFloat16s(std::vector<float>(tokens * hidden, 0.5f)));
+  test.AddInput<MLFloat16>("key", {tokens, kv_hidden}, FloatsToMLFloat16s(kv));
+  test.AddInput<MLFloat16>("value", {tokens, kv_hidden}, FloatsToMLFloat16s(kv));
+  test.AddInput<MLFloat16>("key_cache", cache_shape, FloatsToMLFloat16s(cache));
+  test.AddInput<MLFloat16>("value_cache", cache_shape, FloatsToMLFloat16s(cache));
+  test.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, 0});
+  test.AddInput<int32_t>("past_seqlens", {1}, {0});
+  test.AddInput<int32_t>("block_table", {1, 1}, {0});
+  for (int i = 8; i < 16; ++i) {
+    test.AddOptionalInputEdge<MLFloat16>();
+  }
+  test.AddInput<int32_t>("attention_metadata", {2}, {tokens, c.block_size}, /*is_initializer=*/true);
+  test.AddOutput<MLFloat16>("output", {tokens, hidden}, std::vector<MLFloat16>(tokens * hidden));
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(session_options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
 }
 
 // Without a window, row t of a multi-token call (speculative verify) must equal a 1-token call at past + t

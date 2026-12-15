@@ -844,10 +844,10 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   const bool windowed_matrix_decode =
       has_local_window && max_seqlen_q < 32 && uniform_q_lens &&
       head_sink == nullptr && !context.KvCacheQuantizationEnabled() &&
-      CanApplyPagedDecodeMatrixShape(context, query, key_cache_out, value_cache_out, parameters.batch_size,
-                                     parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
-                                     static_cast<int>(max_seqlen_q), static_cast<uint32_t>(parameters.block_size),
-                                     local_window_size_);
+      CanApplyPagedDecodeMatrixShape(context, query, key_cache_out, value_cache_out, block_table,
+                                     parameters.batch_size, parameters.num_heads, parameters.kv_num_heads,
+                                     parameters.head_size, static_cast<int>(max_seqlen_q), max_kv_len,
+                                     static_cast<uint32_t>(parameters.block_size), local_window_size_);
   const bool use_direct_paged_decode = max_seqlen_q < 32 && (!has_local_window || windowed_matrix_decode);
   // Direct-paged prefill is only safe when the fused paged-prefill shader
   // will actually run for this (adapter, dtype, shape, block_size) tuple.

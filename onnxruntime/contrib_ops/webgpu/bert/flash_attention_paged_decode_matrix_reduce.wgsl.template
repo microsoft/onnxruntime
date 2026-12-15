@@ -83,6 +83,8 @@ $MAIN {
       total += phase_acc[p * cols + col];
       total_w += phase_sum[p];
     }
-    output.setByOffset((t * num_heads + head) * cols + col, output_value_t(total / total_w));
+    // A call with no active token has no weight and writes zeros.
+    let value = select(output_value_t(0), output_value_t(total / total_w), total_w > 0.0f);
+    output.setByOffset((t * num_heads + head) * cols + col, value);
   }
 }

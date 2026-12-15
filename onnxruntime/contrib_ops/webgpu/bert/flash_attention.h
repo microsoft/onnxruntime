@@ -625,9 +625,9 @@ bool CanApplyFlashAttention(const WebgpuAttentionParameters& parameters, onnxrun
 // Shape and adapter gate of FlashAttentionPagedDecodeMatrixProgram. PagedAttention also uses it to decide
 // whether a call with a local window can skip the K/V gather.
 bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context, const Tensor* Q,
-                                    const Tensor* key_cache, const Tensor* value_cache, int batch_size,
-                                    int num_heads, int kv_num_heads, int head_size, int q_tokens,
-                                    uint32_t block_size, int local_window_size);
+                                    const Tensor* key_cache, const Tensor* value_cache, const Tensor* block_table,
+                                    int batch_size, int num_heads, int kv_num_heads, int head_size, int q_tokens,
+                                    uint32_t total_length, uint32_t block_size, int local_window_size);
 
 // Split packed QKV with Q/K rotary embedding and copy KV cache fusion
 Status RunSplitPackedQKVWithRotaryEmbeddingAndCopyKV(onnxruntime::webgpu::ComputeContext& context,
