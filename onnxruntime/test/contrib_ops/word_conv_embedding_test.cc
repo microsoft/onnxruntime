@@ -236,6 +236,30 @@ TEST(ContribOpTest, WordConvEmbedding_rejects_empty_conv_weight_channel) {
   test.Run(OpTester::ExpectResult::kExpectFailure, "Conv weight dimension 1 must be 1");
 }
 
+TEST(ContribOpTest, WordConvEmbedding_empty_output) {
+  for (bool empty_sequence : {false, true}) {
+    const int64_t sequence_length = empty_sequence ? 0 : 1;
+    const int64_t filters = empty_sequence ? 1 : 0;
+    OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
+    test.AddInput<int>("Sequence", {sequence_length, 1}, std::vector<int>(static_cast<size_t>(sequence_length), 1));
+    test.AddInput<float>("W", {filters, 1, 1, 1}, std::vector<float>(static_cast<size_t>(filters), 1.f));
+    test.AddInput<float>("B", {filters}, std::vector<float>(static_cast<size_t>(filters), 0.f));
+    test.AddInput<float>("C", {2, 1}, {0.f, 1.f});
+    test.AddOutput<float>("Y", {sequence_length, filters}, {});
+    test.Run();
+  }
+}
+
+TEST(ContribOpTest, WordConvEmbedding_rejects_zero_word_width) {
+  OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
+  test.AddInput<int>("Sequence", {1, 0}, {});
+  test.AddInput<float>("W", {1, 1, 1, 1}, {1.f});
+  test.AddInput<float>("B", {1}, {0.f});
+  test.AddInput<float>("C", {2, 1}, {0.f, 1.f});
+  test.AddOutput<float>("Y", {1, 1}, {0.f});
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Conv kernel width must not exceed word length");
+}
+
 TEST(ContribOpTest, WordConvEmbedding_rejects_zero_kernel_width) {
   OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
   test.AddInput<int>("Sequence", {1, 2}, {1, 2});

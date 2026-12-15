@@ -233,6 +233,10 @@ Status WordConvEmbedding::Compute(OpKernelContext* ctx) const {
 
   TensorShape Y_dims{seq_len, filter_size};
   Tensor* Y = ctx->Output(/*index*/ 0, Y_dims);
+  if (Y_dims.Size() == 0) {
+    return Status::OK();
+  }
+  ORT_RETURN_IF_NOT(char_embedding_size > 0, "WordConvEmbedding: char embedding width must be positive.");
 
   const int* seq_ptr = sequence.Data<int>();
 
