@@ -39,7 +39,6 @@ struct KvRewriteDescriptor {
   int v_host_idx = -1;
   int k_side_host_idx = -1;
   int v_side_host_idx = -1;
-  int host_version_idx = -1;
   bool has_quant_attrs = false;
   bool has_cache_dtype_attrs = false;
 };
@@ -53,7 +52,6 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_side_out_idx=*/3, /*v_side_out_idx=*/4,
        /*k_host_idx=*/24, /*v_host_idx=*/25,
        /*k_side_host_idx=*/26, /*v_side_host_idx=*/27,
-       /*host_version_idx=*/-1,
        /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true},
       {"SparsePagedAttention",
        /*k_idx=*/3, /*v_idx=*/4, /*block_table_idx=*/7,
@@ -62,7 +60,6 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_side_out_idx=*/3, /*v_side_out_idx=*/4,
        /*k_host_idx=*/22, /*v_host_idx=*/23,
        /*k_side_host_idx=*/24, /*v_side_host_idx=*/25,
-       /*host_version_idx=*/26,
        /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true},
       {"DynamicSparseAttention",
        /*k_idx=*/3, /*v_idx=*/4, /*block_table_idx=*/-1,
@@ -71,7 +68,6 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_side_out_idx=*/4, /*v_side_out_idx=*/5,
        /*k_host_idx=*/-1, /*v_host_idx=*/-1,
        /*k_side_host_idx=*/-1, /*v_side_host_idx=*/-1,
-       /*host_version_idx=*/-1,
        /*has_quant_attrs=*/false, /*has_cache_dtype_attrs=*/true},
   };
   for (const auto& d : kDescriptors) {
@@ -301,14 +297,9 @@ ONNX_NAMESPACE::TypeProto MakeTensorTypeProto(int32_t elem_type, const ONNX_NAME
   return tp;
 }
 
-void AddOrUpdateFloatInitializer(Graph& graph, const std::string& name,
-                                 const std::vector<int64_t>& dims,
-                                 const std::vector<float>& values) {
-  const ONNX_NAMESPACE::TensorProto* existing = nullptr;
-  if (graph.GetInitializedTensor(name, existing)) {
-    // A scale initializer from an earlier rewrite may have a different granularity or values.
-    graph.RemoveInitializedTensor(name);
-  }
+void AddFloatInitializer(Graph& graph, const std::string& name,
+                         const std::vector<int64_t>& dims,
+                         const std::vector<float>& values) {
   ONNX_NAMESPACE::TensorProto proto;
   proto.set_name(name);
   proto.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
@@ -553,7 +544,8 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
                            " attention node(s) inside a subgraph; KV cache boundaries must reside in the main graph.");
   }
 
-  std::vector<const NodeArg*> new_graph_inputs(graph.GetInputs().begin(), graph.GetInputs().end());
+  const auto& original_graph_inputs = graph.GetInputsIncludingInitializers();
+  std::vector<const NodeArg*> new_graph_inputs(original_graph_inputs.begin(), original_graph_inputs.end());
   std::vector<const NodeArg*> new_graph_outputs(graph.GetOutputs().begin(), graph.GetOutputs().end());
   std::unordered_set<std::string> known_inputs;
   std::unordered_set<std::string> known_outputs;
@@ -577,7 +569,6 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
 
   // Tiered block tables are created per original block table, so layers that read different tables keep doing so.
   std::unordered_map<std::string, NodeArg*> tiered_block_tables;
-  NodeArg* shared_host_block_version = nullptr;
   std::unordered_set<std::string> matched_streamed;
   // Args this pass disconnected from a node; removed from the graph inputs/outputs/initializers if nothing else uses
   // them afterwards.
@@ -746,9 +737,17 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
 
       bool k_preserve_scale = false;
       bool v_preserve_scale = false;
-      ORT_RETURN_IF_ERROR(validate_static_scale(pair.k, kin, desc->k_scale_idx, geom.head_size, k_preserve_scale));
-      if (!is_latent && vin != nullptr) {
-        ORT_RETURN_IF_ERROR(validate_static_scale(pair.v, vin, desc->v_scale_idx, geom.v_head_size, v_preserve_scale));
+      Status scale_status = validate_static_scale(pair.k, kin, desc->k_scale_idx, geom.head_size, k_preserve_scale);
+      if (scale_status.IsOK() && !is_latent && vin != nullptr) {
+        scale_status = validate_static_scale(pair.v, vin, desc->v_scale_idx, geom.v_head_size, v_preserve_scale);
+      }
+      if (!scale_status.IsOK()) {
+        if (config_.strict) {
+          return scale_status;
+        }
+        LOGS(logger, WARNING) << "KvCacheLayoutTransformer (strict=0): leaving node '" << node.Name()
+                              << "' unchanged: " << scale_status.ErrorMessage();
+        continue;
       }
 
       auto rewrite_side = [&](bool is_key, const KvFormat& fmt, NodeArg* cache_in, int out_idx,
@@ -814,10 +813,10 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
             // Default FP8 PER_TENSOR scale to 1.0 when no calibrated in-graph scale is present.
             LOGS(logger, WARNING) << "KvCacheLayoutTransformer: no static scale for '" << cache_in->Name()
                                   << "'; defaulting FP8 PER_TENSOR scale to 1.0.";
-            const std::string init_name = cache_in->Name() + "_scale";
+            const std::string init_name = graph.GenerateNodeArgName(cache_in->Name() + "_scale");
             const std::vector<int64_t> scale_dims = {1};
             const std::vector<float> scale_vals = {1.0f};
-            AddOrUpdateFloatInitializer(graph, init_name, scale_dims, scale_vals);
+            AddFloatInitializer(graph, init_name, scale_dims, scale_vals);
             ONNX_NAMESPACE::TensorShapeProto sp;
             sp.add_dim()->set_dim_value(1);
             const auto tp = MakeTensorTypeProto(kDataTypeFloat, sp);
@@ -904,19 +903,9 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
           add_graph_input(*tiered_bt);
         }
         node.MutableInputDefs()[desc->block_table_idx] = tiered_bt;
-      }
-
-      // Shared host_block_version for SparsePagedAttention.
-      if (desc->host_version_idx >= 0) {
-        if (shared_host_block_version == nullptr) {
-          ONNX_NAMESPACE::TensorShapeProto v_shape;
-          v_shape.add_dim()->set_dim_param("num_host_blocks_plus_1");
-          const auto tp = MakeTensorTypeProto(ONNX_NAMESPACE::TensorProto_DataType_INT32, v_shape);
-          shared_host_block_version = &graph.GetOrCreateNodeArg("host_block_version", &tp);
-          add_graph_input(*shared_host_block_version);
+        if (std::find(new_graph_outputs.begin(), new_graph_outputs.end(), orig_bt) == new_graph_outputs.end()) {
+          detached.insert(orig_bt->Name());
         }
-        EnsureNodeInputSize(graph, node, static_cast<size_t>(desc->host_version_idx) + 1);
-        node.MutableInputDefs()[desc->host_version_idx] = shared_host_block_version;
       }
       modified = true;
     }

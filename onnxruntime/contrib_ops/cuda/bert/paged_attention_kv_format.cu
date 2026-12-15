@@ -181,8 +181,8 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
       auto* dst = reinterpret_cast<uint8_t*>(cache_dev) + data_base;
       auto* s_dst = reinterpret_cast<float*>(side_dev) + side_base;
       for (int p = lane; p < HeadDim / 2; p += 32) {
-        const int q0 = inv == 0.0f ? 0 : max(kInt4MinVal, min(kInt4MaxVal, __float2int_rn(row_s[2 * p] * inv)));
-        const int q1 = inv == 0.0f ? 0 : max(kInt4MinVal, min(kInt4MaxVal, __float2int_rn(row_s[2 * p + 1] * inv)));
+        const int q0 = inv == 0.0f ? 0 : __float2int_rn(fmaxf(kInt4MinVal, fminf(kInt4MaxVal, row_s[2 * p] * inv)));
+        const int q1 = inv == 0.0f ? 0 : __float2int_rn(fmaxf(kInt4MinVal, fminf(kInt4MaxVal, row_s[2 * p + 1] * inv)));
         dst[p] = static_cast<uint8_t>((q0 - kInt4MinVal) | ((q1 - kInt4MinVal) << 4));
       }
       if (lane == 0) s_dst[0] = s;
@@ -195,7 +195,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
         const int d = lane + 32 * r;
         const float s = static_scale == nullptr ? 1.0f : (rt.static_per_channel ? static_scale[kv_head * HeadDim + d] : static_scale[0]);
         const float scaled = s == 0.0f ? 0.0f : (vals[r] / s);
-        dst[d] = static_cast<int8_t>(max(-128, min(127, __float2int_rn(scaled))));
+        dst[d] = static_cast<int8_t>(__float2int_rn(fmaxf(-128.0f, fminf(127.0f, scaled))));
       }
       break;
     }
@@ -220,8 +220,8 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
       for (int p = lane; p < HeadDim / 2; p += 32) {
         const float s0 = static_scale == nullptr ? 1.0f : (rt.static_per_channel ? static_scale[kv_head * HeadDim + 2 * p] : static_scale[0]);
         const float s1 = static_scale == nullptr ? 1.0f : (rt.static_per_channel ? static_scale[kv_head * HeadDim + 2 * p + 1] : static_scale[0]);
-        const int q0 = s0 == 0.0f ? 0 : max(kInt4MinVal, min(kInt4MaxVal, __float2int_rn(row_s[2 * p] / s0)));
-        const int q1 = s1 == 0.0f ? 0 : max(kInt4MinVal, min(kInt4MaxVal, __float2int_rn(row_s[2 * p + 1] / s1)));
+        const int q0 = s0 == 0.0f ? 0 : __float2int_rn(fmaxf(kInt4MinVal, fminf(kInt4MaxVal, row_s[2 * p] / s0)));
+        const int q1 = s1 == 0.0f ? 0 : __float2int_rn(fmaxf(kInt4MinVal, fminf(kInt4MaxVal, row_s[2 * p + 1] / s1)));
         dst[p] = static_cast<uint8_t>((q0 - kInt4MinVal) | ((q1 - kInt4MinVal) << 4));
       }
       break;

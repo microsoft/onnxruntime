@@ -102,7 +102,7 @@ __global__ void KvStageBuildPlanKernel(const int32_t* __restrict__ block_table,
     } else if (id - dev_blocks >= host_blocks) {
       rewritten_block_table[idx] = -1;
     } else {
-      host_slot_map[id - dev_blocks] = 1;
+      atomicExch(&host_slot_map[id - dev_blocks], 1);
     }
   }
   __syncthreads();

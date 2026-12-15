@@ -2228,19 +2228,18 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
   }
 
   // Shape inference for KV Cache output tensors
-  if (ctx.getNumOutputs() > 1) {  // has kv cache output
-    if (is_latent_kv) {
-      // A single physical cache: there is no value cache to alias out.
-      if (ctx.getNumOutputs() > 2 && ctx.hasOutput(2)) {
-        fail_shape_inference("value_cache_out must be absent when kv_cache_layout is 'LATENT'.");
-      }
-    } else if (ctx.getNumOutputs() < 3) {
-      fail_shape_inference("Key cache and value cache output tensors must be both present or both absent.");
-    } else if (!ctx.hasInput(4)) {
-      // value_cache is schema-optional (it must be absent for LATENT), so a SEPARATE node could omit it
-      // while still declaring value_cache_out. Fail with a clear message instead of reading input 4.
-      fail_shape_inference("value_cache is required when value_cache_out is present.");
-    }
+  const bool has_key_cache_out = ctx.getNumOutputs() > 1 && ctx.hasOutput(1);
+  const bool has_value_cache_out = ctx.getNumOutputs() > 2 && ctx.hasOutput(2);
+  if (is_latent_kv && has_value_cache_out) {
+    fail_shape_inference("value_cache_out must be absent when kv_cache_layout is 'LATENT'.");
+  }
+  if (!is_latent_kv && has_key_cache_out != has_value_cache_out) {
+    fail_shape_inference("Key cache and value cache output tensors must be both present or both absent.");
+  }
+  if (has_value_cache_out && !ctx.hasInput(4)) {
+    fail_shape_inference("value_cache is required when value_cache_out is present.");
+  }
+  if (has_key_cache_out) {
     // Types: the cache outputs alias the cache inputs, so their element type comes from inputs 3/4
     // (T_CACHE_K / T_CACHE_V) rather than from the query (T) — the two may differ for quantized or
     // asymmetric caches.
@@ -2253,11 +2252,10 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
     }
     // KV cache in and out share the same buffer, thus they have the same shape
     ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, 3, 1);
-
-    if (ctx.getNumOutputs() > 2 && ctx.hasOutput(2)) {
-      ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, 4, 2);
-      ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, 4, 2);
-    }
+  }
+  if (has_value_cache_out) {
+    ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, 4, 2);
+    ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, 4, 2);
   }
 }
 

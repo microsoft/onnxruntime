@@ -458,9 +458,9 @@ TEST(KvCacheLayoutTransformerTest, WiresTieredHostInputsForPagedAndSparsePaged) 
     ASSERT_GT(attn->InputDefs().size(), v_host_idx);
     EXPECT_EQ(attn->InputDefs()[k_host_idx]->Name(), "past_key_values.0.key_host");
     EXPECT_EQ(attn->InputDefs()[v_host_idx]->Name(), "past_key_values.0.value_host");
-    if (sparse) {
-      ASSERT_GT(attn->InputDefs().size(), 26U);
-      EXPECT_EQ(attn->InputDefs()[26]->Name(), "host_block_version");
+    for (const NodeArg* input : g.GetInputs()) {
+      EXPECT_NE(input->Name(), "block_table");
+      EXPECT_NE(input->Name(), "host_block_version");
     }
   }
 }
@@ -906,15 +906,19 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
     EXPECT_FALSE(modified);
   }
 
-  // 5. An uncalibrated graph rejects an otherwise supported INT8 per-channel pair atomically.
-  {
+  // 5. Missing calibration leaves both cache inputs unchanged in either strict mode.
+  for (bool strict : {true, false}) {
     auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
     Graph& g = model->MainGraph();
     bool modified = false;
-    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "int8"}, {kOrtSessionOptionsKvCacheFormatV, "int8"}, {kOrtSessionOptionsKvCacheGranularityK, "per_channel"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}, {kOrtSessionOptionsKvCacheFormatK, "int8"}, {kOrtSessionOptionsKvCacheFormatV, "int8"}, {kOrtSessionOptionsKvCacheGranularityK, "per_channel"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
                                     modified);
-    EXPECT_EQ(st.Code(), common::INVALID_ARGUMENT) << st.ErrorMessage();
-    EXPECT_NE(st.ErrorMessage().find("without calibrated in-graph FP32 scales"), std::string::npos);
+    if (strict) {
+      EXPECT_EQ(st.Code(), common::INVALID_ARGUMENT) << st.ErrorMessage();
+      EXPECT_NE(st.ErrorMessage().find("without calibrated in-graph FP32 scales"), std::string::npos);
+    } else {
+      ASSERT_STATUS_OK(st);
+    }
     EXPECT_FALSE(modified);
     const Node* pa = FindOp(g, "PagedAttention");
     ASSERT_NE(pa, nullptr);

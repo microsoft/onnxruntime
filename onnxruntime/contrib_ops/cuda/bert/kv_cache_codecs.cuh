@@ -196,8 +196,8 @@ __device__ __forceinline__ void KvEncodeInt8G64RowWarp(const float (&v)[HeadDim 
     const float v0 = v[2 * g];
     const float v1 = v[2 * g + 1];
     const KvFp16ScaleParams qp = KvMakeInt8G64Scale(KvWarpMax(fmaxf(fabsf(v0), fabsf(v1))));
-    const int q0 = qp.inv_scale == 0.0f ? 0 : max(-127, min(127, __float2int_rn(v0 * qp.inv_scale)));
-    const int q1 = qp.inv_scale == 0.0f ? 0 : max(-127, min(127, __float2int_rn(v1 * qp.inv_scale)));
+    const int q0 = qp.inv_scale == 0.0f ? 0 : __float2int_rn(fmaxf(-127.0f, fminf(127.0f, v0 * qp.inv_scale)));
+    const int q1 = qp.inv_scale == 0.0f ? 0 : __float2int_rn(fmaxf(-127.0f, fminf(127.0f, v1 * qp.inv_scale)));
     dst[g * 64 + lane] = static_cast<int8_t>(q0);
     dst[g * 64 + lane + 32] = static_cast<int8_t>(q1);
     if (lane == 0) {
@@ -218,7 +218,7 @@ __device__ __forceinline__ void KvEncodeInt8PerTokenHeadRowWarp(
   const float inv = s > 0.0f ? (1.0f / s) : 0.0f;
 #pragma unroll
   for (int r = 0; r < R; ++r) {
-    const int q = inv == 0.0f ? 0 : max(-127, min(127, __float2int_rn(v[r] * inv)));
+    const int q = inv == 0.0f ? 0 : __float2int_rn(fmaxf(-127.0f, fminf(127.0f, v[r] * inv)));
     dst[lane + 32 * r] = static_cast<int8_t>(q);
   }
   if (lane == 0) s_dst[0] = s;
@@ -276,8 +276,8 @@ __device__ __forceinline__ void KvEncodeNvfp4G16RowWarp(const float (&v)[HeadDim
 // ---- In-place or out-of-place warp Hadamard kernel for Q (forward) or O (inverse) ----
 
 template <typename T, int HeadDim>
-__global__ void KvRotateHeadsKernel(const T* __restrict__ src,
-                                    T* __restrict__ dst,
+__global__ void KvRotateHeadsKernel(const T* src,
+                                    T* dst,
                                     int64_t total_heads) {
   const int64_t head_idx = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
   if (head_idx >= total_heads) return;
