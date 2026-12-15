@@ -12,6 +12,22 @@
 
 namespace ort_ep_op_conformance {
 
+Result<size_t> ElementCount(std::span<const int64_t> shape) {
+  // Every dimension is checked, including those after a zero, because ORT multiplies all of them and fails if a
+  // partial product overflows.
+  int64_t count = 1;
+  for (const auto dimension : shape) {
+    if (dimension < 0 || (dimension != 0 && count > std::numeric_limits<int64_t>::max() / dimension)) {
+      return Status::Error("Invalid tensor shape");
+    }
+    count *= dimension;
+  }
+  if (static_cast<uint64_t>(count) > std::numeric_limits<size_t>::max()) {
+    return Status::Error("Tensor too large");
+  }
+  return static_cast<size_t>(count);
+}
+
 Result<Tensor> ReadTensor(const onnx::TensorProto& proto, bool require_name) {
   if (proto.data_type() != onnx::TensorProto::FLOAT || (require_name && proto.name().empty()) ||
       proto.has_segment() || proto.data_location() == onnx::TensorProto::EXTERNAL || proto.external_data_size() ||
@@ -21,23 +37,11 @@ Result<Tensor> ReadTensor(const onnx::TensorProto& proto, bool require_name) {
   }
 
   Tensor tensor{proto.name(), {proto.dims().begin(), proto.dims().end()}, {}};
-  size_t count = 1;
-  for (const auto dimension : tensor.shape) {
-    if (dimension < 0) {
-      return Status::Error("Invalid tensor shape");
-    }
-    // On 32-bit platforms, a dimension can exceed size_t.
-    if constexpr (sizeof(size_t) < sizeof(int64_t)) {
-      if (static_cast<uint64_t>(dimension) > std::numeric_limits<size_t>::max()) {
-        return Status::Error("Invalid tensor shape");
-      }
-    }
-    const auto size = static_cast<size_t>(dimension);
-    if (size && count > std::numeric_limits<size_t>::max() / size) {
-      return Status::Error("Invalid tensor shape");
-    }
-    count *= size;
+  auto element_count = ElementCount(tensor.shape);
+  if (!element_count.IsOK()) {
+    return element_count.GetStatus();
   }
+  const size_t count = element_count.Value();
   if (count > std::numeric_limits<size_t>::max() / sizeof(float)) {
     return Status::Error("Tensor too large");
   }

@@ -79,6 +79,13 @@ TEST(TensorProtoTest, RejectsInvalidPayloads) {
   proto = FloatTensor({1});
   proto.set_dims(0, -1);
   EXPECT_EQ(error(proto), "Invalid tensor shape");
+
+  // ORT fails on a partial product that overflows int64_t, even when a later dimension is zero.
+  proto = FloatTensor({});
+  proto.set_dims(0, int64_t{1} << 32);
+  proto.add_dims(int64_t{1} << 31);
+  proto.add_dims(0);
+  EXPECT_EQ(error(proto), "Invalid tensor shape");
 }
 
 }  // namespace

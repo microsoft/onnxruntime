@@ -180,8 +180,11 @@ Result<SessionOrSkip> CreateOrtSession(Ort::Env& env, const Case& test_case, con
     if (settings.disable_cpu_fallback) {
       session_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
     }
+    if (settings.strict_shape_type_inference) {
+      session_options.AddConfigEntry("session.strict_shape_type_inference", "1");
+    }
     session_options.AppendExecutionProvider_V2(env, devices, options);
-    Ort::Session session(env, test_case.model.data(), test_case.model.size(), session_options);
+    Ort::Session session(env, test_case.Model().data(), test_case.Model().size(), session_options);
     return std::make_unique<OrtCaseSession>(std::move(session));
   } catch (const std::exception& error) {
     return Status::Error(error.what());

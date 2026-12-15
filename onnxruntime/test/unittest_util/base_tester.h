@@ -809,6 +809,8 @@ class BaseTester {
   std::string ep_op_conformance_export_path_;
   std::string ep_op_conformance_export_id_;
   bool ep_op_conformance_exported_ = false;
+  // Whether an EP ran the test and its outputs were verified, which export requires.
+  bool ep_op_conformance_outputs_verified_ = false;
   bool custom_session_options_configured_ = false;
   bool custom_run_options_configured_ = false;
   bool custom_resolve_options_configured_ = false;

@@ -220,11 +220,36 @@ class GenerationTest(unittest.TestCase):
                     generate(self.definitions, self.destination)
                 self.assertFalse(self.destination.exists())
 
+    def test_full_check_rejects_inconsistent_types(self):
+        # Shape produces int64, so a float32 output conflicts with type inference.
+        shape_case = {
+            "id": "ai.onnx.Shape.opset15.float32_output",
+            "operator": "Shape",
+            "opset": 15,
+            "inputs": [{"name": "X", "shape": [2], "values": [1, 2]}],
+            "outputs": [{"name": "Y", "shape": [1], "values": [2]}],
+        }
+        self.definitions.write_text(json.dumps({"cases": [shape_case]}))
+        with self.assertRaisesRegex(onnx.shape_inference.InferenceError, "Inferred elem type differs"):
+            generate(self.definitions, self.destination)
+        self.assertFalse(self.destination.exists())
+
+    def test_opset_newer_than_onnx_rejected(self):
+        document = json.loads(self.definitions.read_text())
+        opset = onnx.defs.onnx_opset_version() + 1
+        case = document["cases"][0]
+        case["opset"] = opset
+        case["id"] = f"ai.onnx.{case['operator']}.opset{opset}.newer"
+        self.definitions.write_text(json.dumps({"cases": [case]}))
+        with self.assertRaisesRegex(ValueError, f"supports only up to {opset - 1}"):
+            generate(self.definitions, self.destination)
+        self.assertFalse(self.destination.exists())
+
     def test_cases_written_before_next_case_is_built(self):
         document = json.loads(self.definitions.read_text())
         original_check = onnx.checker.check_model
 
-        def check_model(model):
+        def check_model(model, **kwargs):
             self.assertFalse(self.destination.exists())
             if checker.call_count == 2:
                 manifests = list(self.destination.parent.rglob("case.json"))
@@ -232,7 +257,7 @@ class GenerationTest(unittest.TestCase):
                 self.assertEqual(json.loads(manifests[0].read_text())["id"], document["cases"][0]["id"])
                 self.assertTrue((manifests[0].parent / "model.onnx").is_file())
                 self.assertTrue((manifests[0].parent / "test_data_set_0/output_0.pb").is_file())
-            original_check(model)
+            original_check(model, **kwargs)
 
         with patch("create_cases_from_json.onnx.checker.check_model", side_effect=check_model) as checker:
             generate(self.definitions, self.destination)

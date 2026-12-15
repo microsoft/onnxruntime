@@ -199,7 +199,8 @@ Each case runs under settings that make a pass meaningful for the EP under test:
 - **Assignment is verified.** Each required node must be assigned to the target EP, and an assignment to any other EP
   fails the case.
 - **The authored graph runs.** Graph optimizations are disabled. Transformations that still run, such as layout
-  transformation, cannot make a missing node pass.
+  transformation, cannot make a missing node pass. Shape and type inference is strict, as in `OpTester`, so a
+  conflict with the model's declared shapes or types fails.
 - **Each dataset runs once**, on one session per case.
 
 The [execution and comparison](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#execution-and-comparison) contract defines the exact protocol.
@@ -281,16 +282,17 @@ them.
 
 ## Distribution
 
-The suite is distributed as source: a versioned EP op conformance kit, packaged from an ORT build by
+The suite is distributed as source: a versioned EP op conformance kit, packaged from an ORT source tree by
 `tools/package_kit.py`. EP implementers build the runner from the kit; they don't need an ORT source build, private
 libraries, or the producer tools. Prebuilt runners, built from the kit's commit, may be offered for tested platforms,
 but are not required for every release.
 
 The kit contains the generated cases, the runner and library sources with ORT's public headers, build files, and
 documentation; its [README](../../../../onnxruntime/test/ep_op_conformance/KIT_README.md) lists them and describes
-building and running the runner. The headers are copied from the ORT build the kit is packaged from. ORT's own build
-stages the same flat header set, as in an ORT release package, so the in-repository and kit builds of the runner use
-the same headers. Definitions, Python tools and their tests, and CI scripts stay in the repository.
+building and running the runner. The headers are ORT's base set of public C/C++ API headers, copied from the source
+tree the kit is packaged from, so they always match the kit's version. The list of base headers is shared with ORT's
+build, which copies the same headers into a flat directory, as in an ORT release package, so the in-repository and kit
+builds of the runner use the same headers. Definitions, Python tools and their tests, and CI scripts stay in the repository.
 
 Building the kit needs C++20, CMake, and the public dependencies it downloads, whose checksums are pinned. Running the
 built runner needs only the cases, a profile, a compatible runtime and EP, and their native dependencies. Offline
@@ -367,8 +369,7 @@ plugins. Their lanes already build ORT and the plugin, so building the runner al
 dependencies and takes seconds; building it from a kit would fetch and build them again. Plugin EPs maintained
 outside the repository use a kit. When the in-repository plugin EPs move out, the in-repository runner build and its
 header staging can be removed. ORT's build will then need only the EP op conformance library, for the
-`onnxruntime_provider_test` conformance host, and kits can be packaged from `cmake --install` output, whose `include`
-directory holds the same flat public header set that release packages contain.
+`onnxruntime_provider_test` conformance host.
 
 The runner needs dynamic library loading and ONNX model loading, so static-only and minimal runtimes can't use it;
 WebAssembly needs a separate host. Cross-compilation and Android and iOS deployment of the runner are not enabled or

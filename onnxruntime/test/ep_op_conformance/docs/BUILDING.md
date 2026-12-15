@@ -35,15 +35,13 @@ The example builds only the runner and its dependencies. To include the runner a
 
 ## ORT headers
 
-The runner builds against a flat directory of ORT's public C/C++ API headers, as in an ORT release package's `include`
-directory, given by `EP_OP_CONFORMANCE_ORT_INCLUDE_DIR`. It defaults to `src/runner/ort_include`, which a kit contains:
-the headers of the ORT build the kit was packaged from. The runner requires a runtime that supports the ORT API version
-of these headers. To build against another ORT release's headers, set `EP_OP_CONFORMANCE_ORT_INCLUDE_DIR` to that
-release package's `include` directory.
+The runner builds against ORT's base public C/C++ API headers, which a kit contains in `src/runner/ort_include`: the
+headers of the ORT source tree the kit was packaged from. The runner requires a runtime that supports the ORT API
+version of these headers.
 
-An ORT checkout has no `src/runner/ort_include`. Build the runner as part of ORT's build, as described under "Building
-with ORT" in `onnxruntime/test/ep_op_conformance/README.md` in the ORT repository, which supplies ORT's own headers,
-or set `EP_OP_CONFORMANCE_ORT_INCLUDE_DIR` to an ORT release package's `include` directory.
+An ORT checkout has no `src/runner/ort_include`. There, build the runner as part of ORT's build, which supplies the
+same headers, as described under "Building with ORT" in `onnxruntime/test/ep_op_conformance/README.md` in the ORT
+repository, or package a kit and build that.
 
 ## Dependencies
 

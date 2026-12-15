@@ -1701,7 +1701,10 @@ block()
         "  Details: ${ep_op_conformance_python_error}")
     endif()
 
-    # Generate into the test data directory next to the test binary, which Android pushes and Wasm preloads.
+    # Generate into this directory's test data, which Wasm preloads (--preload-file ${CMAKE_CURRENT_BINARY_DIR}/testdata),
+    # Android pushes, and iOS copies into the app bundle; it's also the test binary's directory, since ORT doesn't set
+    # CMAKE_RUNTIME_OUTPUT_DIRECTORY. $<TARGET_FILE_DIR> can't be used in the custom command's OUTPUT. If the directories
+    # ever diverge, the host fails because the cases are missing.
     get_property(ep_op_conformance_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
     if(ep_op_conformance_multi_config)
       set(ep_op_conformance_output_dir ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>)

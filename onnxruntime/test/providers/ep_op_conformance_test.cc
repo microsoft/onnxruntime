@@ -194,7 +194,7 @@ class BuiltinEpCaseRunner : public conformance::EpCaseRunner {
     }
 
     SessionOptions options;
-    options.session_logid = test_case.id;
+    options.session_logid = test_case.Id();
     if (settings.disable_graph_optimizations) {
       options.graph_optimization_level = TransformerLevel::Default;
     }
@@ -210,9 +210,13 @@ class BuiltinEpCaseRunner : public conformance::EpCaseRunner {
       if (settings.disable_cpu_fallback) {
         ORT_RETURN_IF_ERROR(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
       }
+      if (settings.strict_shape_type_inference) {
+        ORT_RETURN_IF_ERROR(
+            options.config_options.AddConfigEntry(kOrtSessionOptionsConfigStrictShapeTypeInference, "1"));
+      }
       session = std::make_unique<InferenceSession>(options, GetEnvironment());
       ORT_RETURN_IF_ERROR(session->RegisterExecutionProvider(std::move(ep)));
-      ORT_RETURN_IF_ERROR(session->Load(test_case.model.data(), static_cast<int>(test_case.model.size())));
+      ORT_RETURN_IF_ERROR(session->Load(test_case.Model().data(), static_cast<int>(test_case.Model().size())));
       return session->Initialize();
     });
     if (!status.IsOK()) {
@@ -314,7 +318,7 @@ void PrintTo(const CaseParam& param, std::ostream* stream) {
     *stream << "no runnable cases";
     return;
   }
-  *stream << BuiltinEps()[*param.ep].label << " " << GetCorpus().cases[*param.test_case].id;
+  *stream << BuiltinEps()[*param.ep].label << " " << GetCorpus().cases[*param.test_case].Id();
 }
 
 std::vector<CaseParam> CaseParams() {
@@ -342,7 +346,7 @@ std::string CaseParamName(const testing::TestParamInfo<CaseParam>& info) {
         result.push_back("Cases");
         continue;
       }
-      std::string name = BuiltinEps()[*param.ep].label + "_" + GetCorpus().cases[*param.test_case].id;
+      std::string name = BuiltinEps()[*param.ep].label + "_" + GetCorpus().cases[*param.test_case].Id();
       for (auto& character : name) {
         if (!std::isalnum(static_cast<unsigned char>(character))) {
           character = '_';

@@ -4,6 +4,7 @@
 #include "ort_ep_op_conformance/case.h"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <system_error>
 #include <utility>
@@ -37,11 +38,11 @@ Result<fs::path> CasePath(const fs::path& root, const Json& value) {
   std::error_code error;
   const auto base = fs::canonical(root, error);
   if (error) {
-    return Status::Error("Cannot resolve case directory " + PathToUtf8(root));
+    return Status::Error("Cannot resolve the case directory");
   }
   const auto resolved = fs::canonical(root / path, error);
   if (error) {
-    return Status::Error("Cannot open " + PathToUtf8(root / path));
+    return Status::Error("Cannot open " + relative);
   }
   auto base_part = base.begin();
   auto resolved_part = resolved.begin();
@@ -67,14 +68,23 @@ Result<std::vector<std::string>> StringArray(const Json& value, const std::strin
   return strings;
 }
 
-Result<Tensor> ReadTensorFile(const fs::path& path) {
+// Reads a file of the case directory, naming it by its case-relative path in errors.
+Result<std::string> ReadCaseFile(const fs::path& path, const std::string& name) {
   auto bytes = ReadFile(path);
+  if (!bytes.IsOK()) {
+    return Status::Error("Cannot read " + name);
+  }
+  return std::move(bytes.Value());
+}
+
+Result<Tensor> ReadTensorFile(const fs::path& path, const std::string& name) {
+  auto bytes = ReadCaseFile(path, name);
   if (!bytes.IsOK()) {
     return bytes.GetStatus();
   }
   onnx::TensorProto proto;
   if (!proto.ParseFromString(bytes.Value())) {
-    return Status::Error("Invalid TensorProto: " + PathToUtf8(path));
+    return Status::Error("Invalid TensorProto: " + name);
   }
   return ReadTensor(proto);
 }
@@ -130,31 +140,28 @@ Result<std::set<std::string>> ValidateModel(const onnx::ModelProto& model) {
   return names;
 }
 
-Status ReadDataset(const fs::path& directory, const Json& dataset, const onnx::ModelProto& model, Dataset& data) {
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(dataset, {"inputs", "outputs"}));
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(RequireFields(dataset, {"inputs", "outputs"}));
-  for (const char* kind : {"inputs", "outputs"}) {
-    auto files = StringArray(*Field(dataset, kind), std::string("Dataset ") + kind);
-    if (!files.IsOK()) {
-      return files.GetStatus();
+// Checks that each tensor's values match its shape, and that tensor names are unique.
+Status ValidateTensors(const std::vector<Tensor>& tensors) {
+  std::set<std::string> names;
+  for (const auto& tensor : tensors) {
+    auto count = ElementCount(tensor.shape);
+    if (!count.IsOK()) {
+      return count.GetStatus();
     }
-    auto& tensors = std::string(kind) == "inputs" ? data.inputs : data.outputs;
-    std::set<std::string> names;
-    for (const auto& file : files.Value()) {
-      auto path = CasePath(directory, file);
-      if (!path.IsOK()) {
-        return path.GetStatus();
-      }
-      auto tensor = ReadTensorFile(path.Value());
-      if (!tensor.IsOK()) {
-        return tensor.GetStatus();
-      }
-      if (!names.insert(tensor.Value().name).second) {
-        return Status::Error("Duplicate tensor name");
-      }
-      tensors.push_back(std::move(tensor.Value()));
+    if (count.Value() != tensor.values.size()) {
+      return Status::Error("Tensor values don't match its shape: " + tensor.name);
+    }
+    if (!names.insert(tensor.name).second) {
+      return Status::Error("Duplicate tensor name: " + tensor.name);
     }
   }
+  return Status();
+}
+
+// Checks that a dataset feeds the model's inputs and has expected data for its outputs.
+Status ValidateDataset(const Dataset& dataset, const onnx::ModelProto& model) {
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateTensors(dataset.inputs));
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateTensors(dataset.outputs));
 
   // Feeds must name graph inputs, and every graph input that is not also an initializer must be fed.
   std::set<std::string> initializers;
@@ -162,7 +169,7 @@ Status ReadDataset(const fs::path& directory, const Json& dataset, const onnx::M
     initializers.insert(initializer.name());
   }
   std::set<std::string> fed;
-  for (const auto& input : data.inputs) {
+  for (const auto& input : dataset.inputs) {
     fed.insert(input.name);
   }
   std::set<std::string> graph_inputs;
@@ -178,11 +185,11 @@ Status ReadDataset(const fs::path& directory, const Json& dataset, const onnx::M
     }
   }
 
-  if (data.outputs.empty() || data.outputs.size() != static_cast<size_t>(model.graph().output_size())) {
+  if (dataset.outputs.empty() || dataset.outputs.size() != static_cast<size_t>(model.graph().output_size())) {
     return Status::Error("Every model output must have expected data");
   }
   std::set<std::string> output_names;
-  for (const auto& output : data.outputs) {
+  for (const auto& output : dataset.outputs) {
     output_names.insert(output.name);
   }
   for (const auto& output : model.graph().output()) {
@@ -193,14 +200,102 @@ Status ReadDataset(const fs::path& directory, const Json& dataset, const onnx::M
   return Status();
 }
 
+Result<Dataset> ReadDataset(const fs::path& directory, const Json& dataset) {
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(dataset, {"inputs", "outputs"}));
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(RequireFields(dataset, {"inputs", "outputs"}));
+  Dataset result;
+  for (const char* kind : {"inputs", "outputs"}) {
+    auto files = StringArray(*Field(dataset, kind), std::string("Dataset ") + kind);
+    if (!files.IsOK()) {
+      return files.GetStatus();
+    }
+    auto& tensors = std::string(kind) == "inputs" ? result.inputs : result.outputs;
+    for (const auto& file : files.Value()) {
+      auto path = CasePath(directory, file);
+      if (!path.IsOK()) {
+        return path.GetStatus();
+      }
+      auto tensor = ReadTensorFile(path.Value(), file);
+      if (!tensor.IsOK()) {
+        return tensor.GetStatus();
+      }
+      tensors.push_back(std::move(tensor.Value()));
+    }
+  }
+  return result;
+}
+
 }  // namespace
 
+Result<Case> Case::Create(std::string id, std::string model, std::vector<std::string> required_nodes,
+                          std::vector<Dataset> datasets, std::map<std::string, Comparison> comparison, Json source) {
+  if (id.empty()) {
+    return Status::Error("Case ID cannot be empty");
+  }
+  if (!source.is_object() || source.empty()) {
+    return Status::Error("Case must retain source provenance");
+  }
+
+  if (required_nodes.empty()) {
+    return Status::Error("Required nodes cannot be empty");
+  }
+  std::set<std::string> required;
+  for (const auto& node : required_nodes) {
+    if (node.empty() || !required.insert(node).second) {
+      return Status::Error("Invalid required node identity");
+    }
+  }
+
+  onnx::ModelProto proto;
+  if (!proto.ParseFromString(model) || !proto.has_graph()) {
+    return Status::Error("Invalid ONNX model");
+  }
+  auto model_nodes = ValidateModel(proto);
+  if (!model_nodes.IsOK()) {
+    return model_nodes.GetStatus();
+  }
+  for (const auto& node : required) {
+    if (!model_nodes.Value().count(node)) {
+      return Status::Error("Required node absent from model: " + node);
+    }
+  }
+
+  for (const auto& [name, policy] : comparison) {
+    static_cast<void>(name);
+    EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateComparison(policy));
+  }
+
+  if (datasets.empty()) {
+    return Status::Error("Case has no datasets");
+  }
+  for (const auto& dataset : datasets) {
+    EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateDataset(dataset, proto));
+    if (comparison.size() != dataset.outputs.size()) {
+      return Status::Error("Unexpected comparison entry");
+    }
+    for (const auto& output : dataset.outputs) {
+      if (!comparison.count(output.name)) {
+        return Status::Error("Missing comparison policy for output: " + output.name);
+      }
+    }
+  }
+
+  Case result;
+  result.id_ = std::move(id);
+  result.model_ = std::move(model);
+  result.required_nodes_ = std::move(required_nodes);
+  result.datasets_ = std::move(datasets);
+  result.comparison_ = std::move(comparison);
+  result.source_ = std::move(source);
+  return result;
+}
+
 Result<Case> LoadCase(const fs::path& directory) {
-  auto text = ReadFile(directory / "case.json");
+  auto text = ReadCaseFile(directory / "case.json", "case.json");
   if (!text.IsOK()) {
     return text.GetStatus();
   }
-  auto parsed = ParseJson(text.Value(), PathToUtf8(directory / "case.json"));
+  auto parsed = ParseJson(text.Value(), "case.json");
   if (!parsed.IsOK()) {
     return parsed.GetStatus();
   }
@@ -211,87 +306,57 @@ Result<Case> LoadCase(const fs::path& directory) {
   EP_OP_CONFORMANCE_RETURN_IF_ERROR(RequireFields(manifest, fields));
 
   const auto& version = *Field(manifest, "schema_version");
-  const auto& id = *Field(manifest, "id");
-  if (!version.is_number_integer() || version.get<int64_t>() != 1 || !id.is_string() ||
-      id.get_ref<const std::string&>().empty()) {
-    return Status::Error("Unsupported case version or empty ID");
+  if (!version.is_number_integer() || version.get<int64_t>() != 1) {
+    return Status::Error("Unsupported case version");
   }
-
-  Case result;
-  result.id = id.get<std::string>();
-  result.source = *Field(manifest, "source");
-  if (!result.source.is_object() || result.source.empty()) {
-    return Status::Error("Case must retain source provenance");
+  const auto& id = *Field(manifest, "id");
+  if (!id.is_string()) {
+    return Status::Error("Case ID must be a string");
   }
 
   auto nodes = StringArray(*Field(manifest, "required_nodes"), "Required nodes");
   if (!nodes.IsOK()) {
     return nodes.GetStatus();
   }
-  if (nodes.Value().empty()) {
-    return Status::Error("Required nodes cannot be empty");
-  }
-  std::set<std::string> required;
-  for (const auto& node : nodes.Value()) {
-    if (node.empty() || !required.insert(node).second) {
-      return Status::Error("Invalid required node identity");
-    }
-  }
-  result.required_nodes = std::move(nodes.Value());
 
-  auto model_path = CasePath(directory, *Field(manifest, "model"));
+  const auto& model_name = *Field(manifest, "model");
+  auto model_path = CasePath(directory, model_name);
   if (!model_path.IsOK()) {
     return model_path.GetStatus();
   }
-  auto model_bytes = ReadFile(model_path.Value());
-  if (!model_bytes.IsOK()) {
-    return model_bytes.GetStatus();
-  }
-  result.model = std::move(model_bytes.Value());
-  onnx::ModelProto model;
-  if (!model.ParseFromString(result.model) || !model.has_graph()) {
-    return Status::Error("Invalid ONNX model");
-  }
-  auto model_nodes = ValidateModel(model);
-  if (!model_nodes.IsOK()) {
-    return model_nodes.GetStatus();
-  }
-  for (const auto& node : required) {
-    if (!model_nodes.Value().count(node)) {
-      return Status::Error("Required node absent from model: " + node);
-    }
+  auto model = ReadCaseFile(model_path.Value(), model_name.get<std::string>());
+  if (!model.IsOK()) {
+    return model.GetStatus();
   }
 
-  const auto& comparison = *Field(manifest, "comparison");
-  if (!comparison.is_object()) {
+  const auto& comparison_json = *Field(manifest, "comparison");
+  if (!comparison_json.is_object()) {
     return Status::Error("Comparison must map output names to policies");
   }
-  for (const auto& [name, policy] : comparison.items()) {
+  std::map<std::string, Comparison> comparison;
+  for (const auto& [name, policy] : comparison_json.items()) {
     auto parsed_policy = ReadComparison(policy);
     if (!parsed_policy.IsOK()) {
       return parsed_policy.GetStatus();
     }
-    result.comparison.emplace(name, parsed_policy.Value());
+    comparison.emplace(name, parsed_policy.Value());
   }
 
-  const auto& datasets = *Field(manifest, "datasets");
-  if (!datasets.is_array() || datasets.empty()) {
-    return Status::Error("Case has no datasets");
+  const auto& datasets_json = *Field(manifest, "datasets");
+  if (!datasets_json.is_array()) {
+    return Status::Error("Datasets must be an array");
   }
-  for (const auto& dataset : datasets) {
-    Dataset data;
-    EP_OP_CONFORMANCE_RETURN_IF_ERROR(ReadDataset(directory, dataset, model, data));
-    if (result.comparison.size() != data.outputs.size()) {
-      return Status::Error("Unexpected comparison entry");
+  std::vector<Dataset> datasets;
+  for (const auto& dataset : datasets_json) {
+    auto data = ReadDataset(directory, dataset);
+    if (!data.IsOK()) {
+      return data.GetStatus();
     }
-    for (const auto& output : data.outputs) {
-      if (!result.comparison.count(output.name)) {
-        return Status::Error("Missing comparison policy for output: " + output.name);
-      }
-    }
-    result.datasets.push_back(std::move(data));
+    datasets.push_back(std::move(data.Value()));
   }
-  return result;
+
+  return Case::Create(id.get<std::string>(), std::move(model.Value()), std::move(nodes.Value()), std::move(datasets),
+                      std::move(comparison), *Field(manifest, "source"));
 }
 
 Result<std::vector<Case>> LoadCases(const fs::path& root) {
@@ -343,10 +408,10 @@ Result<std::vector<Case>> LoadCases(const fs::path& root) {
   for (const auto& directory : directories) {
     auto loaded = LoadCase(directory);
     if (!loaded.IsOK()) {
-      return loaded.GetStatus();
+      return Status::Error(PathToUtf8(directory) + ": " + loaded.GetStatus().Message());
     }
-    if (!ids.insert(loaded.Value().id).second) {
-      return Status::Error("Duplicate case ID");
+    if (!ids.insert(loaded.Value().Id()).second) {
+      return Status::Error(PathToUtf8(directory) + ": Duplicate case ID: " + loaded.Value().Id());
     }
     cases.push_back(std::move(loaded.Value()));
   }

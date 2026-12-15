@@ -429,6 +429,7 @@ void BaseTester::ExecuteModel(Model& model, SessionType& session,
         }
       }
     }
+    ep_op_conformance_outputs_verified_ = true;
   }
 }
 
@@ -677,6 +678,7 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
                   "EP op conformance export does not support prepacked weight counters");
       ep_op_conformance_definition = CreateEpOpConformanceDefinition(model, feeds);
       ep_op_conformance_exported_ = true;
+      ep_op_conformance_outputs_verified_ = false;
     }
 
     // Run the model
@@ -824,7 +826,13 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
     }
 
     if (ep_op_conformance_definition && !::testing::Test::HasFailure()) {
-      WriteEpOpConformanceDefinition(*ep_op_conformance_definition);
+      // A test can pass without any EP running it, for example when no EP takes its node.
+      if (ep_op_conformance_outputs_verified_) {
+        WriteEpOpConformanceDefinition(*ep_op_conformance_definition);
+      } else {
+        ADD_FAILURE() << "EP op conformance export: no EP ran the test and verified its outputs, so "
+                      << ep_op_conformance_export_id_ << " was not exported";
+      }
     }
   }
   ORT_CATCH(const std::exception& ex) {

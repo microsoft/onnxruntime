@@ -1,0 +1,16 @@
+# The base set of public C/C++ API headers.
+include/onnxruntime/core/session/onnxruntime_c_api.h
+include/onnxruntime/core/session/onnxruntime_cxx_api.h
+include/onnxruntime/core/session/onnxruntime_cxx_inline.h
+include/onnxruntime/core/session/onnxruntime_env_config_keys.h
+include/onnxruntime/core/session/onnxruntime_ep_c_api.h
+include/onnxruntime/core/session/onnxruntime_ep_device_ep_metadata_keys.h
+include/onnxruntime/core/session/onnxruntime_error_code.h
+include/onnxruntime/core/session/onnxruntime_experimental_c_api.h
+include/onnxruntime/core/session/onnxruntime_experimental_c_api.inc
+include/onnxruntime/core/session/onnxruntime_experimental_cxx_api.h
+include/onnxruntime/core/session/onnxruntime_float16.h
+include/onnxruntime/core/session/onnxruntime_lite_custom_op.h
+include/onnxruntime/core/session/onnxruntime_run_options_config_keys.h
+include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h
+include/onnxruntime/core/session/onnxruntime_type_conversion.h

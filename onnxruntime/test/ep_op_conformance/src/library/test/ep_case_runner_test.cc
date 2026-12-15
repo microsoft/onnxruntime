@@ -5,65 +5,19 @@
 
 #include <gtest/gtest.h>
 
-#include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "library/test/test_util.h"
+
 namespace ort_ep_op_conformance {
 namespace {
 
-struct Behavior {
-  Status create{};
-  std::vector<Assignment> assignments{{"node1", "TestEP", "Identity"}};
-  std::vector<float> output{1, 2};
-  Status run{};
-  std::optional<SkipCase> skip{};  // Returned by CreateSession instead of a session.
-  bool null_session{};
-};
-
-class FakeCaseSession : public CaseSession {
- public:
-  explicit FakeCaseSession(const Behavior& behavior) : behavior_(behavior) {}
-
-  Result<std::vector<Assignment>> Assignments() const override { return behavior_.assignments; }
-
-  Result<std::vector<Tensor>> Run(std::span<const Tensor> inputs, std::span<const std::string> output_names) override {
-    if (!behavior_.run.IsOK()) {
-      return behavior_.run;
-    }
-    EXPECT_EQ(inputs.size(), 1U);
-    return std::vector<Tensor>{{output_names[0], {2}, behavior_.output}};
-  }
-
- private:
-  const Behavior& behavior_;
-};
-
-class FakeEpCaseRunner : public EpCaseRunner {
- public:
-  explicit FakeEpCaseRunner(Skips skips = {}, std::string ep_name = "TestEP")
-      : EpCaseRunner(std::move(ep_name), std::move(skips)) {}
-
-  Behavior behavior;
-  std::vector<SessionSettings> settings;
-
- private:
-  Result<SessionOrSkip> CreateSession(const Case&, const SessionSettings& session_settings) override {
-    settings.push_back(session_settings);
-    if (!behavior.create.IsOK()) {
-      return behavior.create;
-    }
-    if (behavior.skip) {
-      return *behavior.skip;
-    }
-    if (behavior.null_session) {
-      return std::unique_ptr<CaseSession>();
-    }
-    return std::make_unique<FakeCaseSession>(behavior);
-  }
-};
+using test::Behavior;
+using test::FakeEpCaseRunner;
+using test::IdentityDataset;
+using test::MakeCase;
 
 Skip CaseSkip(std::string id, std::string reason) {
   Skip skip;
@@ -78,16 +32,6 @@ Skip OperatorSkip(std::string domain, std::string op_type, std::string reason) {
   skip.op_type = std::move(op_type);
   skip.reason = std::move(reason);
   return skip;
-}
-
-Case MakeCase(std::string id) {
-  Case test_case;
-  test_case.id = std::move(id);
-  test_case.required_nodes = {"node1"};
-  test_case.datasets = {{{{"X", {2}, {1, 2}}}, {{"Y", {2}, {1, 2}}}}};
-  test_case.comparison = {{"Y", Comparison{0, 0, true}}};
-  test_case.source = {{"definition", "test.json"}};
-  return test_case;
 }
 
 TEST(EpCaseRunnerTest, Pass) {
@@ -107,6 +51,7 @@ TEST(EpCaseRunnerTest, SessionSettings) {
   EXPECT_EQ(runner.settings[0].ep_name, "TestEP");
   EXPECT_TRUE(runner.settings[0].disable_graph_optimizations);
   EXPECT_TRUE(runner.settings[0].disable_cpu_fallback);
+  EXPECT_TRUE(runner.settings[0].strict_shape_type_inference);
   ASSERT_EQ(cpu_runner.settings.size(), 1U);
   EXPECT_TRUE(cpu_runner.settings[0].disable_graph_optimizations);
   EXPECT_FALSE(cpu_runner.settings[0].disable_cpu_fallback);
@@ -172,13 +117,13 @@ TEST(EpCaseRunnerTest, HostSkipsCase) {
 }
 
 TEST(EpCaseRunnerTest, EveryDatasetRuns) {
-  auto test_case = MakeCase("a");
-  test_case.datasets.push_back(test_case.datasets[0]);
   FakeEpCaseRunner runner;
-  EXPECT_EQ(runner.Run(test_case).outcome, Outcome::kPass);
+  EXPECT_EQ(runner.Run(MakeCase("a", {IdentityDataset(), IdentityDataset()})).outcome, Outcome::kPass);
+  EXPECT_EQ(runner.behavior.inputs.size(), 2U);
 
-  test_case.datasets[1].outputs[0].values = {1, 3};
-  const auto result = runner.Run(test_case);
+  auto mismatched = IdentityDataset();
+  mismatched.outputs[0].values = {1, 3};
+  const auto result = runner.Run(MakeCase("a", {IdentityDataset(), mismatched}));
   EXPECT_EQ(result.outcome, Outcome::kFail);
   EXPECT_EQ(result.reason, "Output mismatch at element 1");
 }

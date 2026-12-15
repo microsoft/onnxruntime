@@ -27,6 +27,10 @@ ep_op_conformance_configure(ep_op_conformance_library)
 target_compile_features(ep_op_conformance_library PUBLIC cxx_std_${ep_op_conformance_cxx_standard})
 target_include_directories(ep_op_conformance_library PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(ep_op_conformance_library PUBLIC onnx_proto nlohmann_json::nlohmann_json)
+# The comparison rounds the relative tolerance and the tolerance sum separately, as documented; a fused multiply-add
+# would skip the first rounding and could change a verdict at the boundary.
+set_source_files_properties(comparison.cc PROPERTIES
+  COMPILE_OPTIONS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>")
 
 if(EP_OP_CONFORMANCE_BUILD_TESTS)
   add_executable(ep_op_conformance_unit_tests
@@ -35,7 +39,8 @@ if(EP_OP_CONFORMANCE_BUILD_TESTS)
     test/ep_case_runner_test.cc
     test/profile_test.cc
     test/status_test.cc
-    test/tensor_proto_test.cc)
+    test/tensor_proto_test.cc
+    test/test_util.h)
   ep_op_conformance_configure(ep_op_conformance_unit_tests)
   target_link_libraries(ep_op_conformance_unit_tests PRIVATE ep_op_conformance_library GTest::gtest_main)
   add_test(NAME ep_op_conformance_unit_tests COMMAND ep_op_conformance_unit_tests)

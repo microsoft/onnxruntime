@@ -130,8 +130,7 @@ jobs:
             "$infrastructure/bin"
           Copy-Item "$build/RelWithDebInfo/example_plugin_ep.dll" "$infrastructure/bin"
           python.exe onnxruntime/test/ep_op_conformance/tools/package_kit.py `
-            --output "$infrastructure/kit" `
-            --ort-include "$build/ep_op_conformance/ort_include"
+            --output "$infrastructure/kit"
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }

@@ -396,7 +396,8 @@ std::string BaseTester::CreateEpOpConformanceDefinition(const Model& model,
   }
   if (ctx_.run_with_specified_eps) {
     std::cerr << "EP op conformance export: " << ep_op_conformance_export_id_ << " runs only on providers:";
-    for (const auto& provider : ctx_.execution_providers) std::cerr << ' ' << provider->Type();
+    // An entry can be null when a provider is unavailable in this build; the run reports that.
+    for (const auto& provider : ctx_.execution_providers) std::cerr << ' ' << (provider ? provider->Type() : "(unavailable)");
     std::cerr << '\n';
   }
 

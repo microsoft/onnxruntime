@@ -20,9 +20,7 @@ Result<Comparison> ReadComparison(const Json& policy) {
   if (!atol.is_number() || !rtol.is_number() || !nan_equal.is_boolean()) {
     return Status::Error("Invalid comparison policy");
   }
-  Comparison result{atol.get<double>(), rtol.get<double>(), nan_equal.get<bool>()};
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateComparison(result));
-  return result;
+  return Comparison{atol.get<double>(), rtol.get<double>(), nan_equal.get<bool>()};
 }
 
 Status ValidateComparison(const Comparison& policy) {
@@ -37,7 +35,6 @@ Status ValidateComparison(const Comparison& policy) {
 }
 
 Status CompareValues(std::span<const float> expected, std::span<const float> actual, const Comparison& policy) {
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(ValidateComparison(policy));
   if (expected.size() != actual.size()) {
     return Status::Error("Output element count mismatch");
   }

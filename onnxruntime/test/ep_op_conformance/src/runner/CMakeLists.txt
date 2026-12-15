@@ -3,14 +3,15 @@
 
 # Standalone EP op conformance runner.
 
-# A flat directory of ORT's public C/C++ API headers, as in an ORT release package's include directory. An EP op
-# conformance kit contains them in ort_include; ORT's own build supplies its current headers.
+# A flat directory of ORT's base public C/C++ API headers, as in an ORT release package's include directory. An EP op
+# conformance kit contains them in ort_include, and ORT's own build sets EP_OP_CONFORMANCE_ORT_INCLUDE_DIR to its copy
+# of the same headers.
 if(NOT DEFINED EP_OP_CONFORMANCE_ORT_INCLUDE_DIR)
   set(EP_OP_CONFORMANCE_ORT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ort_include")
 endif()
 if(NOT EXISTS "${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}/onnxruntime_cxx_api.h")
-  message(FATAL_ERROR "No ORT public headers in EP_OP_CONFORMANCE_ORT_INCLUDE_DIR (${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}). "
-                      "Set it to the include directory of an ORT release package, or of an ORT build.")
+  message(FATAL_ERROR "No ORT public headers in ${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}. Build the runner from an EP op "
+                      "conformance kit, or as part of ORT's build.")
 endif()
 
 add_executable(ep_op_conformance_test_runner arguments.cc arguments.h main.cc)

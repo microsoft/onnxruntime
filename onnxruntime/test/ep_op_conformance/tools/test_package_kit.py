@@ -11,8 +11,8 @@ import unittest.mock
 from pathlib import Path
 
 from create_cases_from_json import case_directory_name
+from package_kit import base_api_headers, ignore_build_artifacts
 from package_kit import create as create_kit
-from package_kit import ignore_build_artifacts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,10 +22,6 @@ class KitTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.ort_include = self.root / "ort_include"
-        self.ort_include.mkdir()
-        for name in ("onnxruntime_c_api.h", "onnxruntime_cxx_api.h", "cpu_provider_factory.h"):
-            (self.ort_include / name).write_text(f"// {name}\n")
 
     def test_create(self):
         output = self.root / "kit"
@@ -36,8 +32,6 @@ class KitTest(unittest.TestCase):
                 str(ROOT / "tools/package_kit.py"),
                 "--output",
                 str(output),
-                "--ort-include",
-                str(self.ort_include),
             ],
             capture_output=True,
             text=True,
@@ -68,9 +62,12 @@ class KitTest(unittest.TestCase):
             "src/library/test/comparison_test.cc",
         ):
             self.assertTrue((output / relative).is_file(), relative)
+        # The kit has exactly the base public headers of this source tree, flattened as in an ORT release package.
+        headers = base_api_headers()
+        self.assertIn("onnxruntime_cxx_api.h", {header.name for header in headers})
         self.assertEqual(
             {path.name: path.read_bytes() for path in (output / "src/runner/ort_include").iterdir()},
-            {path.name: path.read_bytes() for path in self.ort_include.iterdir()},
+            {header.name: header.read_bytes() for header in headers},
         )
 
         expected_cases = {
@@ -107,10 +104,15 @@ class KitTest(unittest.TestCase):
             with self.subTest(dependency=name):
                 self.assertEqual(url, deps[deps_names.get(name, name)])
 
-    def test_missing_headers_rejected(self):
-        output = self.root / "kit"
-        with self.assertRaisesRegex(ValueError, "No ORT public headers"):
-            create_kit(output, self.root / "missing")
+        # The generator checks models with the onnx Python package, which must know every opset ORT supports.
+        onnx_version = re.search(r"/v([\d.]+)\.zip$", deps["onnx"]).group(1)
+        requirements = (ROOT / "tools/requirements.txt").read_text(encoding="utf-8")
+        self.assertIn(f"onnx>={onnx_version}\n", requirements)
+
+    def test_output_inside_sources_rejected(self):
+        output = ROOT / "src" / "kit"
+        with self.assertRaisesRegex(ValueError, "inside the sources"):
+            create_kit(output)
         self.assertFalse(output.exists())
 
     def test_failure_leaves_no_output(self):
@@ -119,7 +121,7 @@ class KitTest(unittest.TestCase):
             unittest.mock.patch("package_kit.generate", side_effect=ValueError("injected")),
             self.assertRaisesRegex(ValueError, "injected"),
         ):
-            create_kit(output, self.ort_include)
+            create_kit(output)
         self.assertEqual(list(output.parent.iterdir()), [])
 
     def test_existing_destination_preserved(self):
@@ -128,7 +130,7 @@ class KitTest(unittest.TestCase):
         sentinel = output / "keep.txt"
         sentinel.write_text("existing output")
         with self.assertRaisesRegex(ValueError, "already exists"):
-            create_kit(output, self.ort_include)
+            create_kit(output)
         self.assertEqual(list(output.iterdir()), [sentinel])
         self.assertEqual(sentinel.read_text(), "existing output")
 

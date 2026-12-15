@@ -158,6 +158,12 @@ def write_cases(cases: list[Any], definitions: Path, destination: Path, identiti
             or case["opset"] <= 0
         ):
             raise ValueError("Invalid operator or opset")
+        if not domain and case["opset"] > onnx.defs.onnx_opset_version():
+            # The checker would validate the node against older operator versions without failing.
+            raise ValueError(
+                f"Case {identity} uses ai.onnx opset {case['opset']}, but onnx {onnx.__version__} supports only up to "
+                f"{onnx.defs.onnx_opset_version()}. Install onnxruntime/test/ep_op_conformance/tools/requirements.txt."
+            )
         prefix = f"{domain or 'ai.onnx'}.{case['operator']}.opset{case['opset']}."
         if not identity.startswith(prefix):
             raise ValueError(f"Case ID {identity} must start with {prefix} to match its node")
@@ -197,7 +203,9 @@ def write_cases(cases: list[Any], definitions: Path, destination: Path, identiti
         if domain:
             opset_imports.append(onnx.helper.make_opsetid("", ONNX_OPSET_FOR_OTHER_DOMAINS))
         model = onnx.helper.make_model(graph, opset_imports=opset_imports, ir_version=10)
-        onnx.checker.check_model(model)
+        # The full check includes shape and type inference, so that, for example, a wrong output type is rejected here
+        # rather than when a host loads the case.
+        onnx.checker.check_model(model, full_check=True)
         files = {"model.onnx": model.SerializeToString(deterministic=True)}
         dataset: dict[str, list[str]] = {"inputs": [], "outputs": []}
         for kind, values in (("inputs", feeds), ("outputs", outputs)):

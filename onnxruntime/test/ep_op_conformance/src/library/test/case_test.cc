@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include "library/onnx_proto.h"
+#include "library/test/test_util.h"
 
 namespace ort_ep_op_conformance {
 namespace {
@@ -109,13 +110,25 @@ TEST_F(CaseTest, LoadsValidCase) {
   auto loaded = LoadCase(root_ / "case-a");
   ASSERT_TRUE(loaded.IsOK()) << loaded.GetStatus().Message();
   const auto& test_case = loaded.Value();
-  EXPECT_EQ(test_case.id, "a");
-  EXPECT_EQ(test_case.required_nodes, std::vector<std::string>{"node1"});
-  ASSERT_EQ(test_case.datasets.size(), 1U);
-  EXPECT_EQ(test_case.datasets[0].inputs[0].name, "X");
-  EXPECT_EQ(test_case.datasets[0].outputs[0].values, (std::vector<float>{1, 2}));
-  EXPECT_EQ(test_case.comparison.at("Y").absolute, 0);
-  EXPECT_EQ(test_case.source.at("definition"), "test.json");
+  EXPECT_EQ(test_case.Id(), "a");
+  EXPECT_FALSE(test_case.Model().empty());
+
+  // The case's other parts are internal to the library, so check them by running the case.
+  test::FakeEpCaseRunner runner;
+  auto result = runner.Run(test_case);
+  EXPECT_EQ(result.outcome, Outcome::kPass) << result.reason;
+  ASSERT_EQ(runner.behavior.inputs.size(), 1U);
+  ASSERT_EQ(runner.behavior.inputs[0].size(), 1U);
+  EXPECT_EQ(runner.behavior.inputs[0][0].name, "X");
+  EXPECT_EQ(runner.behavior.inputs[0][0].values, (std::vector<float>{1, 2}));
+  EXPECT_EQ(result.source.at("definition"), "test.json");
+
+  runner.behavior.output = {1, 2.0001f};
+  result = runner.Run(test_case);
+  EXPECT_EQ(result.reason, "Output mismatch at element 1") << "the case's zero tolerances apply";
+
+  runner.behavior.assignments = {{"node1", "OtherEP", "Identity"}};
+  EXPECT_EQ(runner.Run(test_case).phase, "assignment") << "node1 is required";
 }
 
 TEST_F(CaseTest, RejectsInvalidManifests) {
@@ -150,7 +163,7 @@ TEST_F(CaseTest, RejectsInvalidManifests) {
   manifest["required_nodes"] = Json::array({"node1"});
   manifest["schema_version"] = 2;
   SaveManifest("a", manifest);
-  EXPECT_EQ(LoadError("a"), "Unsupported case version or empty ID");
+  EXPECT_EQ(LoadError("a"), "Unsupported case version");
 
   manifest["schema_version"] = 1;
   manifest["comparison"]["Y"]["atol"] = -1;
@@ -184,7 +197,7 @@ TEST_F(CaseTest, LoadsDirectoriesOfCases) {
   auto loaded = LoadCases(root_);
   ASSERT_TRUE(loaded.IsOK()) << loaded.GetStatus().Message();
   ASSERT_EQ(loaded.Value().size(), 2U);
-  EXPECT_EQ(loaded.Value()[0].id, "a");
+  EXPECT_EQ(loaded.Value()[0].Id(), "a");
 
   auto single = LoadCases(root_ / "case-b");
   ASSERT_TRUE(single.IsOK());
@@ -193,11 +206,45 @@ TEST_F(CaseTest, LoadsDirectoriesOfCases) {
   auto duplicate = WriteCase("c");
   duplicate["id"] = "a";
   SaveManifest("c", duplicate);
-  EXPECT_EQ(LoadCases(root_).GetStatus().Message(), "Duplicate case ID");
+  const auto message = LoadCases(root_).GetStatus().Message();
+  EXPECT_NE(message.find("case-c: Duplicate case ID: a"), std::string::npos) << message;
 
   fs::create_directories(root_ / "empty");
   EXPECT_EQ(LoadCases(root_ / "empty").GetStatus().Message(), "No cases selected");
   EXPECT_FALSE(LoadCases(root_ / "missing").IsOK());
+}
+
+TEST_F(CaseTest, LoadErrorsNameTheCase) {
+  WriteCase("a");
+  auto manifest = WriteCase("b");
+  manifest["required_nodes"] = Json::array({"missing"});
+  SaveManifest("b", manifest);
+  const auto message = LoadCases(root_).GetStatus().Message();
+  EXPECT_NE(message.find("case-b: Required node absent from model: missing"), std::string::npos) << message;
+}
+
+TEST(CaseCreateTest, RejectsInvalidParts) {
+  const auto create_error = [](std::string id, std::vector<Dataset> datasets, Comparison comparison = {0, 0, true},
+                               std::vector<std::string> required_nodes = {"node1"}) {
+    auto created = Case::Create(std::move(id), test::IdentityModel(), std::move(required_nodes), std::move(datasets),
+                                {{"Y", comparison}}, {{"definition", "test.json"}});
+    EXPECT_FALSE(created.IsOK());
+    return created.GetStatus().Message();
+  };
+  EXPECT_EQ(create_error("", {test::IdentityDataset()}), "Case ID cannot be empty");
+  EXPECT_EQ(create_error("a", {}), "Case has no datasets");
+  EXPECT_EQ(create_error("a", {test::IdentityDataset()}, {-1, 0, true}),
+            "Comparison tolerances must be finite and nonnegative");
+  EXPECT_EQ(create_error("a", {test::IdentityDataset()}, {0, 0, true}, {"missing"}),
+            "Required node absent from model: missing");
+
+  auto mismatched = test::IdentityDataset();
+  mismatched.inputs[0].values = {1};
+  EXPECT_EQ(create_error("a", {mismatched}), "Tensor values don't match its shape: X");
+
+  auto created = Case::Create("a", test::IdentityModel(), {"node1"}, {test::IdentityDataset()}, {},
+                              {{"definition", "test.json"}});
+  EXPECT_EQ(created.GetStatus().Message(), "Unexpected comparison entry");
 }
 
 TEST_F(CaseTest, RejectsCaseDirectoryWithoutManifest) {

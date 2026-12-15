@@ -6,6 +6,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "core/common/path_string.h"
 #include "core/framework/data_types.h"
 #include "core/providers/cuda/shared_inc/device_memory_capacity.h"
 #include "core/session/onnxruntime_cxx_api.h"
@@ -528,8 +529,8 @@ TEST(OrtEpLibrary, LoadUnloadPluginLibraryCxxApi) {
   const char* metadata_library_path = metadata.GetValue(kOrtEpDevice_EpMetadataKey_LibraryPath);
   ASSERT_NE(metadata_library_path, nullptr) << "Expected library_path to be present in EP metadata.";
 
-  // Verify the library path matches the registered path
-  std::filesystem::path metadata_path{metadata_library_path};
+  // Verify the library path matches the registered path. The metadata value is UTF-8.
+  std::filesystem::path metadata_path{ToPathString(metadata_library_path)};
   ASSERT_EQ(std::filesystem::canonical(metadata_path), std::filesystem::canonical(library_path))
       << "Expected library_path in EP metadata to match the registered library path.";
 

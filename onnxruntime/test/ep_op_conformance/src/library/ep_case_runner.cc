@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <map>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -20,8 +21,9 @@ namespace {
 
 // Lists every node assigned to another EP, and every required node not assigned at all, so that a failure is fully
 // described by its message.
-Status CheckAssignment(std::span<const Assignment> assignments, const Case& test_case, const std::string& ep_name) {
-  std::set<std::string> required(test_case.required_nodes.begin(), test_case.required_nodes.end());
+Status CheckAssignment(std::span<const Assignment> assignments, std::span<const std::string> required_nodes,
+                       const std::string& ep_name) {
+  std::set<std::string> required(required_nodes.begin(), required_nodes.end());
   std::string unexpected;
   for (const auto& assignment : assignments) {
     if (assignment.ep_name != ep_name) {
@@ -42,7 +44,7 @@ Status CheckAssignment(std::span<const Assignment> assignments, const Case& test
   return Status();
 }
 
-Status RunDataset(CaseSession& session, const Case& test_case, const Dataset& dataset) {
+Status RunDataset(CaseSession& session, const std::map<std::string, Comparison>& comparison, const Dataset& dataset) {
   std::vector<std::string> output_names;
   for (const auto& output : dataset.outputs) {
     output_names.push_back(output.name);
@@ -60,11 +62,7 @@ Status RunDataset(CaseSession& session, const Case& test_case, const Dataset& da
     if (actual.name != expected.name) {
       return Status::Error("Session returned output " + actual.name + " instead of " + expected.name);
     }
-    const auto policy = test_case.comparison.find(expected.name);
-    if (policy == test_case.comparison.end()) {
-      return Status::Error("Missing comparison policy for output: " + expected.name);
-    }
-    EP_OP_CONFORMANCE_RETURN_IF_ERROR(Compare(expected, actual, policy->second));
+    EP_OP_CONFORMANCE_RETURN_IF_ERROR(Compare(expected, actual, comparison.at(expected.name)));
   }
   return Status();
 }
@@ -117,7 +115,7 @@ EpCaseRunner::EpCaseRunner(std::string ep_name, Skips skips) : ep_name_(std::mov
 std::vector<std::string> EpCaseRunner::UnmatchedSkips(std::span<const Case> test_cases) const {
   std::set<std::string> ids;
   for (const auto& test_case : test_cases) {
-    ids.insert(test_case.id);
+    ids.insert(test_case.Id());
   }
   std::vector<std::string> unmatched;
   for (const auto& skip : skips_) {
@@ -131,8 +129,8 @@ std::vector<std::string> EpCaseRunner::UnmatchedSkips(std::span<const Case> test
 
 CaseResult EpCaseRunner::Run(const Case& test_case) {
   CaseResult result;
-  result.id = test_case.id;
-  result.source = test_case.source;
+  result.id = test_case.id_;
+  result.source = test_case.source_;
   const auto start = std::chrono::steady_clock::now();
   const auto fail = [&result](const char* phase, const Status& status) {
     result.outcome = Outcome::kFail;
@@ -146,7 +144,7 @@ CaseResult EpCaseRunner::Run(const Case& test_case) {
   // The CPU EP is the fallback, so only other EPs disable it.
   settings.disable_cpu_fallback = ep_name_ != "CPUExecutionProvider";
 
-  if (const auto* profile_skip = FindSkip(skips_, test_case.id)) {
+  if (const auto* profile_skip = FindSkip(skips_, test_case.id_)) {
     result.outcome = Outcome::kSkip;
     result.reason = profile_skip->reason;
   } else if (auto created = CreateSession(test_case, settings); !created.IsOK()) {
@@ -162,12 +160,13 @@ CaseResult EpCaseRunner::Run(const Case& test_case) {
     fail("session", Status::Error("No session was created"));
   } else if (auto assignments = session->Assignments(); !assignments.IsOK()) {
     fail("assignment", assignments.GetStatus());
-  } else if (auto assigned = CheckAssignment(assignments.Value(), test_case, ep_name_); !assigned.IsOK()) {
+  } else if (auto assigned = CheckAssignment(assignments.Value(), test_case.required_nodes_, ep_name_);
+             !assigned.IsOK()) {
     fail("assignment", assigned);
   } else {
     result.outcome = Outcome::kPass;
-    for (const auto& dataset : test_case.datasets) {
-      if (auto executed = RunDataset(*session, test_case, dataset); !executed.IsOK()) {
+    for (const auto& dataset : test_case.datasets_) {
+      if (auto executed = RunDataset(*session, test_case.comparison_, dataset); !executed.IsOK()) {
         fail("execution_or_comparison", executed);
         break;
       }

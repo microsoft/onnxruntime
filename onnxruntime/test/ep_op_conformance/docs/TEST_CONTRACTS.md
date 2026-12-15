@@ -172,7 +172,9 @@ then reports each of them as a skipped test.
 ## Execution and Comparison
 
 The runner creates one session per unskipped case and makes one `Run` call per dataset, in manifest order, on that
-session. Graph optimizations are disabled, and `session.record_ep_graph_assignment_info=1` is enabled. Every required
+session. Graph optimizations are disabled, strict shape and type inference is enabled
+(`session.strict_shape_type_inference=1`, as in `OpTester`), and `session.record_ep_graph_assignment_info=1` is
+enabled. Every required
 node must appear in assignment information, and every reported node must belong to the profile's `ep_name`. Non-CPU
 targets also set `session.disable_cpu_ep_fallback=1`. Assignment verifies ORT dispatch, not the EP's internal
 hardware execution.

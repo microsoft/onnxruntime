@@ -13,8 +13,10 @@
 #include <random>
 #include <sstream>
 
+#include "gtest/gtest-spi.h"
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
+#include "core/providers/get_execution_providers.h"
 #include "test/unittest_util/op_tester.h"
 #include "test/util/include/default_providers.h"
 
@@ -608,6 +610,21 @@ TEST_F(EpOpConformanceExportTest, RejectsExpectedFailure) {
   authored_.AddTo(tester);
   Configure(tester);
   ExpectRejected([&] { tester.Run(BaseTester::ExpectResult::kExpectFailure); }, "expected failures");
+}
+
+TEST_F(EpOpConformanceExportTest, RequiresAnEpToVerifyOutputs) {
+  // The CPU EP has no Add kernel before opset 7. OpTester's default run skips an EP that can't take every node with
+  // only a warning, so with the other EPs excluded, the run passes without any EP running the test.
+  OpTester tester("Add", 6);
+  tester.AddInput<float>("A", {2}, {1, 2});
+  tester.AddInput<float>("B", {2}, {3, 4});
+  tester.AddOutput<float>("C", {2}, {4, 6});
+  Configure(tester, "ai.onnx.Add.opset6.unverified");
+  std::unordered_set<std::string> excluded(GetAllExecutionProviderNames().begin(), GetAllExecutionProviderNames().end());
+  excluded.erase(kCpuExecutionProvider);
+  EXPECT_NONFATAL_FAILURE(tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", excluded),
+                          "no EP ran the test and verified its outputs");
+  ExpectNoExport();
 }
 
 TEST_F(EpOpConformanceExportTest, RejectsLegacyRunOptions) {

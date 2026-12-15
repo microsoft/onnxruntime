@@ -44,20 +44,45 @@ struct Dataset {
   std::vector<Tensor> outputs;
 };
 
-struct Case {
-  std::string id;
-  std::string model;                        // Serialized, validated ONNX ModelProto.
-  std::vector<std::string> required_nodes;  // Nodes that must be assigned to the EP under test.
-  std::vector<Dataset> datasets;
-  std::map<std::string, Comparison> comparison;  // Keyed by output name.
-  Json source;                                   // Provenance, copied into results.
+class EpCaseRunner;
+
+// A valid case. Case::Create and LoadCase return a case only after checking that its parts are consistent, so code
+// that runs it doesn't check it again.
+class Case {
+ public:
+  // Checks that the parts form a valid case, and combines them:
+  // - model is a serialized ONNX ModelProto in a form the library supports.
+  // - required_nodes names the nodes of model that must be assigned to the EP under test.
+  // - Each dataset feeds every model input that isn't an initializer, and has an expected tensor for every model
+  //   output.
+  // - comparison has a policy for every model output, keyed by output name.
+  // - source is the case's provenance, which results include.
+  static Result<Case> Create(std::string id, std::string model, std::vector<std::string> required_nodes,
+                             std::vector<Dataset> datasets, std::map<std::string, Comparison> comparison, Json source);
+
+  const std::string& Id() const { return id_; }
+
+  // The serialized ONNX ModelProto.
+  const std::string& Model() const { return model_; }
+
+ private:
+  friend class EpCaseRunner;
+
+  Case() = default;
+
+  std::string id_;
+  std::string model_;
+  std::vector<std::string> required_nodes_;
+  std::vector<Dataset> datasets_;
+  std::map<std::string, Comparison> comparison_;
+  Json source_;
 };
 
-// Loads and validates one case directory.
+// Loads one case directory.
 Result<Case> LoadCase(const std::filesystem::path& directory);
 
 // Loads root as a single case directory, or every case directory directly inside it, sorted by path. Fails if no case
-// is found or two cases share an ID.
+// is found, a case is invalid, or two cases share an ID; an error names the case directory.
 Result<std::vector<Case>> LoadCases(const std::filesystem::path& root);
 
 }  // namespace ort_ep_op_conformance

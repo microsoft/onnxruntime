@@ -28,6 +28,8 @@ struct SessionSettings {
   std::string_view ep_name;                // The EP to use. Every node must be assigned to it.
   bool disable_graph_optimizations{true};  // So that the authored graph is what executes.
   bool disable_cpu_fallback{true};         // So that no node silently runs on the CPU EP instead.
+  // So that a conflict between inferred and declared shapes or types fails, as in OpTester.
+  bool strict_shape_type_inference{true};
 };
 
 // The EP that a node of a session's graph was assigned to.
