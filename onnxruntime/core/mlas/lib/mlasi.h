@@ -1740,6 +1740,14 @@ MlasGQADecodeGroupedAvx2(
     MLAS_THREADPOOL* ThreadPool
 );
 
+bool
+MlasGQADecodeGroupedAvx2Fp16Kv(
+    const MlasFlashAttentionGQAArgs* args,
+    const MLAS_FP16* k_cache,
+    const MLAS_FP16* v_cache,
+    MLAS_THREADPOOL* ThreadPool
+);
+
 //
 // Quantized depthwise convolution kernels.
 //

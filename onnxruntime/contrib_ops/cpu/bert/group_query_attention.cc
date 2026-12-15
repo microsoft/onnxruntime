@@ -249,6 +249,16 @@ void MoveKvCacheRows(const uint8_t* src,
 }  // namespace
 
 // These ops are internal-only, so register outside of onnx
+template <typename T>
+std::vector<MLDataType> GqaCacheTypes() {
+  std::vector<MLDataType> types{DataTypeImpl::GetTensorType<T>(), DataTypeImpl::GetTensorType<uint8_t>(),
+                                DataTypeImpl::GetTensorType<int8_t>()};
+  if constexpr (std::is_same_v<T, float>) {
+    types.push_back(DataTypeImpl::GetTensorType<MLFloat16>());  // FP16 KV cache with FP32 compute
+  }
+  return types;
+}
+
 #define REGISTER_KERNEL_TYPED(T)                                              \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                              \
       GroupQueryAttention,                                                    \
@@ -258,9 +268,7 @@ void MoveKvCacheRows(const uint8_t* src,
       kCpuExecutionProvider,                                                  \
       KernelDefBuilder()                                                      \
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())              \
-          .TypeConstraint("T_CACHE", {DataTypeImpl::GetTensorType<T>(),       \
-                                      DataTypeImpl::GetTensorType<uint8_t>(), \
-                                      DataTypeImpl::GetTensorType<int8_t>()}) \
+          .TypeConstraint("T_CACHE", GqaCacheTypes<T>())                      \
           .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>()) \
           .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>()),       \
       GroupQueryAttention<T>);
@@ -608,6 +616,23 @@ Status GroupQueryAttention<T>::Compute(OpKernelContext* context) const {
   ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&allocator));
 
   const T* head_sink_data = (head_sink != nullptr) ? head_sink->Data<T>() : nullptr;
+
+  if constexpr (std::is_same_v<T, float>) {
+    const bool fp16_cache = !kv_quant_enabled_ &&
+                            ((present_k != nullptr && present_k->IsDataType<MLFloat16>()) ||
+                             (past_key != nullptr && past_key->IsDataType<MLFloat16>()));
+    if (fp16_cache) {
+      ORT_RETURN_IF(present_k == nullptr || packed_qkv || parameters.is_windowed_kv_cache || right_padded_query ||
+                        output_qk != nullptr || kv_sequence_length == 0 || !is_unidirectional_ || softcap_ != 0.0f ||
+                        use_smooth_softmax_ || head_sink_data != nullptr,
+                    "GroupQueryAttention (CPU): an FP16 KV cache with FP32 inputs supports causal attention with "
+                    "separate Q/K/V, new K/V rows and present outputs only (no sliding-window cache, query_seqlens, "
+                    "qk_output, softcap, smooth softmax or head sink).");
+      return ApplyAttentionFp16Cache(q_rotary, k_rotary, V.Get<Tensor>().Data<float>(), attention_bias, past_key,
+                                     past_value, output, present_k, present_v, seqlens_k, parameters, allocator,
+                                     context);
+    }
+  }
 
   // ---- Windowed KV cache: switch to cache-relative coordinates ----
   // RoPE above is the last consumer of absolute positions, so everything from here on can run

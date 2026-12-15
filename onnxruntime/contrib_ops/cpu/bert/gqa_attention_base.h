@@ -1426,6 +1426,152 @@ class GQAAttentionBase {
     return Status::OK();
   }
 
+  // FP32 query/key/value with an FP16 past/present KV cache. New K/V rows are rounded to FP16 on
+  // write. Single-token decode reads the FP16 cache directly (MLAS); any other step runs the FP32
+  // paths on a temporary FP32 copy of the resident rows.
+  Status ApplyAttentionFp16Cache(
+      const float* Q,                // Q data [B, N, S, H] BNSH (rotary applied)
+      const float* K,                // new K [B, N_kv, L, H] (rotary applied)
+      const float* V,                // new V [B, N_kv, L, H]
+      const Tensor* attention_bias,  // additive bias or nullptr
+      const Tensor* past_key,        // past K (float16) or nullptr
+      const Tensor* past_value,      // past V (float16) or nullptr
+      Tensor* output,                // output [B, S, N*H] float
+      Tensor* present_key,           // present K (float16)
+      Tensor* present_value,         // present V (float16)
+      const Tensor* seqlens_k,
+      GroupQueryAttentionParameters& parameters,
+      AllocatorPtr allocator,
+      OpKernelContext* context) const {
+    const bool is_prompt = parameters.is_first_prompt;
+    const int batch_size = parameters.batch_size;
+    const int sequence_length = parameters.sequence_length;
+    const int kv_sequence_length = parameters.kv_sequence_length;
+    const int head_size = parameters.head_size;
+    auto* tp = context->GetOperatorThreadPool();
+
+    const int past_capacity = past_key != nullptr ? static_cast<int>(past_key->Shape()[2]) : 0;
+    const int capacity = static_cast<int>(present_key->Shape()[2]);
+    const MLFloat16* past_k = past_key != nullptr ? past_key->Data<MLFloat16>() : nullptr;
+    const MLFloat16* past_v = past_value != nullptr ? past_value->Data<MLFloat16>() : nullptr;
+    MLFloat16* present_k = present_key->MutableData<MLFloat16>();
+    MLFloat16* present_v = present_value->MutableData<MLFloat16>();
+    const int32_t* seqlens_k_data = seqlens_k->Data<int32_t>();
+
+    std::vector<size_t> totals(batch_size);
+    std::vector<size_t> pasts(batch_size);
+    std::vector<size_t> new_rows(batch_size);
+    for (int b = 0; b < batch_size; ++b) {
+      size_t causal_past = 0;
+      ResolveBatchStepLengths(seqlens_k_data[b], nullptr, static_cast<size_t>(b), sequence_length,
+                              kv_sequence_length, is_prompt, past_key != nullptr,
+                              totals[b], pasts[b], causal_past, new_rows[b]);
+      ORT_RETURN_IF(totals[b] > static_cast<size_t>(capacity) || pasts[b] + new_rows[b] > static_cast<size_t>(capacity),
+                    "GroupQueryAttention (CPU): sequence exceeds the FP16 present KV cache capacity.");
+      ORT_RETURN_IF(past_k != nullptr && pasts[b] > static_cast<size_t>(past_capacity),
+                    "GroupQueryAttention (CPU): past length exceeds the FP16 past KV cache capacity.");
+    }
+
+    // Copy the past rows (separate past/present buffers only) and append the new rows as FP16.
+    const size_t head_chunk = SafeInt<size_t>(capacity) * head_size;
+    const size_t past_chunk = SafeInt<size_t>(past_capacity) * head_size;
+    const size_t new_chunk = SafeInt<size_t>(kv_sequence_length) * head_size;
+    TensorOpCost append_cost;
+    append_cost.compute_cycles = static_cast<double>(new_chunk);
+    append_cost.bytes_loaded = static_cast<double>(new_chunk * sizeof(float));
+    append_cost.bytes_stored = static_cast<double>(new_chunk * sizeof(MLFloat16));
+    ThreadPool::TryParallelFor(
+        tp, SafeInt<ptrdiff_t>(batch_size) * kv_num_heads_, append_cost, [&](ptrdiff_t begin, ptrdiff_t end) {
+          for (ptrdiff_t i = begin; i < end; ++i) {
+            const size_t head = static_cast<size_t>(i);
+            const size_t b = head / static_cast<size_t>(kv_num_heads_);
+            MLFloat16* k_dst = present_k + head * head_chunk;
+            MLFloat16* v_dst = present_v + head * head_chunk;
+            const size_t past_elems = pasts[b] * head_size;
+            if (past_k != nullptr && past_elems > 0 && past_k + head * past_chunk != k_dst) {
+              memcpy(k_dst, past_k + head * past_chunk, past_elems * sizeof(MLFloat16));
+              memcpy(v_dst, past_v + head * past_chunk, past_elems * sizeof(MLFloat16));
+            }
+            const size_t elems = new_rows[b] * head_size;
+            MlasConvertFloatToHalfBuffer(K + head * new_chunk, reinterpret_cast<MLAS_FP16*>(k_dst + past_elems), elems);
+            MlasConvertFloatToHalfBuffer(V + head * new_chunk, reinterpret_cast<MLAS_FP16*>(v_dst + past_elems), elems);
+          }
+        });
+
+    const float scale = scale_ == 0.0f ? 1.0f / sqrt(static_cast<float>(head_size)) : scale_;
+    const int thread_count = std::max(concurrency::ThreadPool::DegreeOfParallelism(tp), 1);
+    if (sequence_length == 1 && attention_bias == nullptr) {
+      bool done = true;
+      for (int b = 0; b < batch_size && done; ++b) {
+        MlasFlashAttentionGQAArgs args = {};
+        args.batch_size = 1;
+        args.num_heads = num_heads_;
+        args.kv_num_heads = kv_num_heads_;
+        args.sequence_length = 1;
+        args.valid_query_length = 1;
+        args.total_seqlen = static_cast<int>(totals[b]);
+        args.head_size = head_size;
+        args.past_seqlen = static_cast<int>(totals[b]) - 1;
+        args.local_window_size = local_window_size_;
+        args.seqlen_present_kv = capacity;
+        args.q_block_size = 1;
+        args.kv_block_size = static_cast<int>(totals[b]);
+        args.scale = scale;
+        args.thread_count = thread_count;
+        args.query = Q + static_cast<size_t>(b) * num_heads_ * head_size;
+        args.q_batch_stride = SafeInt<size_t>(num_heads_) * head_size;
+        args.output = output->MutableData<float>() + static_cast<size_t>(b) * num_heads_ * head_size;
+        const size_t offset = static_cast<size_t>(b) * kv_num_heads_ * head_chunk;
+        done = MlasFlashAttentionGQADecodeFp16Kv(&args, reinterpret_cast<const MLAS_FP16*>(present_k + offset),
+                                                 reinterpret_cast<const MLAS_FP16*>(present_v + offset), tp);
+      }
+      if (done) {
+        return Status::OK();
+      }
+    }
+
+    // FP32 working cache holding the resident rows. The FP32 paths append the new rows themselves, so
+    // they get the FP16-rounded rows too: every path attends to exactly what the cache holds.
+    const int max_total = static_cast<int>(*std::max_element(totals.begin(), totals.end()));
+    const TensorShape cache_shape({batch_size, kv_num_heads_, max_total, head_size});
+    const TensorShape new_shape({batch_size, kv_num_heads_, kv_sequence_length, head_size});
+    Tensor key_cache(DataTypeImpl::GetType<float>(), cache_shape, allocator);
+    Tensor value_cache(DataTypeImpl::GetType<float>(), cache_shape, allocator);
+    Tensor key_new(DataTypeImpl::GetType<float>(), new_shape, allocator);
+    Tensor value_new(DataTypeImpl::GetType<float>(), new_shape, allocator);
+    float* key_work = key_cache.MutableData<float>();
+    float* value_work = value_cache.MutableData<float>();
+    float* key_rounded = key_new.MutableData<float>();
+    float* value_rounded = value_new.MutableData<float>();
+    const size_t work_chunk = SafeInt<size_t>(max_total) * head_size;
+    ThreadPool::TryParallelFor(
+        tp, SafeInt<ptrdiff_t>(batch_size) * kv_num_heads_, static_cast<double>(work_chunk),
+        [&](ptrdiff_t begin, ptrdiff_t end) {
+          for (ptrdiff_t i = begin; i < end; ++i) {
+            const size_t head = static_cast<size_t>(i);
+            const size_t b = head / static_cast<size_t>(kv_num_heads_);
+            const size_t elems = pasts[b] * head_size;
+            const auto* k_src = reinterpret_cast<const MLAS_FP16*>(present_k + head * head_chunk);
+            const auto* v_src = reinterpret_cast<const MLAS_FP16*>(present_v + head * head_chunk);
+            MlasConvertHalfToFloatBuffer(k_src, key_work + head * work_chunk, elems);
+            MlasConvertHalfToFloatBuffer(v_src, value_work + head * work_chunk, elems);
+            MlasConvertHalfToFloatBuffer(k_src + elems, key_rounded + head * new_chunk, new_rows[b] * head_size);
+            MlasConvertHalfToFloatBuffer(v_src + elems, value_rounded + head * new_chunk, new_rows[b] * head_size);
+          }
+        });
+
+    GroupQueryAttentionParameters work = parameters;
+    work.seqlen_past_kv_cache = max_total;
+    work.seqlen_present_kv_cache = max_total;
+    if (work.total_sequence_length > 1) {
+      return ApplyAttentionFlash(Q, key_rounded, value_rounded, attention_bias, nullptr, &key_cache, &value_cache,
+                                 output, &key_cache, &value_cache, seqlens_k, work, allocator, context);
+    }
+    return ApplyAttention<float>(Q, key_rounded, value_rounded, nullptr, attention_bias, nullptr, &key_cache,
+                                 &value_cache, output, &key_cache, &value_cache, nullptr, seqlens_k, work, allocator,
+                                 context);
+  }
+
  private:
   // Helper function to compute the attention probs. It does 2 things:
   //  attention_probs(B, N, S, T) = 1/sqrt(H) x Q(B, N, S, H) x K'(B, N, T, H -> B, N, H, T)

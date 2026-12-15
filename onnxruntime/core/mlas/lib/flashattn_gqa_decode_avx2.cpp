@@ -22,6 +22,9 @@ Abstract:
     sequence when there are fewer (batch, kv head) pairs than threads; their
     partial results are merged with the usual online-softmax rescaling.
 
+    The same kernel also reads an FP16 KV cache (F16C conversion on load), which
+    halves the KV bytes streamed per step; queries, scores and outputs stay FP32.
+
 --*/
 
 #include "mlasi.h"
@@ -47,6 +50,18 @@ ReduceAddAvx2(__m256 v)
     return _mm_cvtss_f32(s);
 }
 
+MLAS_FORCEINLINE __m256
+LoadKv8(const float* p)
+{
+    return _mm256_loadu_ps(p);
+}
+
+MLAS_FORCEINLINE __m256
+LoadKv8(const MLAS_FP16* p)
+{
+    return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+}
+
 //
 // One (batch, kv head, KV chunk) task: scores, chunk-local softmax statistics and the
 // unnormalized output for the G query heads of the group.
@@ -54,12 +69,12 @@ ReduceAddAvx2(__m256 v)
 //   l[g]    = sum exp(score - m[g])
 //   out[g]  = sum exp(score - m[g]) * V[t]          (head_size floats)
 //
-template <int G>
+template <int G, typename KvT>
 void
 DecodeGroupChunk(
     const float* const* q,  // G query rows
-    const float* k,         // K rows of this chunk
-    const float* v,         // V rows of this chunk
+    const KvT* k,           // K rows of this chunk
+    const KvT* v,           // V rows of this chunk
     ptrdiff_t n,            // rows in the chunk
     ptrdiff_t head_size,
     float scale,
@@ -70,13 +85,13 @@ DecodeGroupChunk(
 )
 {
     for (ptrdiff_t t = 0; t < n; ++t) {
-        const float* krow = k + t * head_size;
+        const KvT* krow = k + t * head_size;
         __m256 acc[G];
         for (int g = 0; g < G; ++g) {
             acc[g] = _mm256_setzero_ps();
         }
         for (ptrdiff_t h = 0; h < head_size; h += 8) {
-            const __m256 kv = _mm256_loadu_ps(krow + h);
+            const __m256 kv = LoadKv8(krow + h);
             for (int g = 0; g < G; ++g) {
                 acc[g] = _mm256_fmadd_ps(_mm256_loadu_ps(q[g] + h), kv, acc[g]);
             }
@@ -103,7 +118,7 @@ DecodeGroupChunk(
                 acc[g] = _mm256_loadu_ps(out + g * head_size + h);
             }
             for (ptrdiff_t t = t0; t < t1; ++t) {
-                const __m256 vv = _mm256_loadu_ps(v + t * head_size + h);
+                const __m256 vv = LoadKv8(v + t * head_size + h);
                 for (int g = 0; g < G; ++g) {
                     acc[g] = _mm256_fmadd_ps(_mm256_broadcast_ss(scores + g * n + t), vv, acc[g]);
                 }
@@ -115,30 +130,33 @@ DecodeGroupChunk(
     }
 }
 
-using DecodeGroupChunkFn = void (*)(const float* const*, const float*, const float*, ptrdiff_t, ptrdiff_t, float,
+template <typename KvT>
+using DecodeGroupChunkFn = void (*)(const float* const*, const KvT*, const KvT*, ptrdiff_t, ptrdiff_t, float,
                                     float*, float*, float*, float*);
 
-DecodeGroupChunkFn
+template <typename KvT>
+DecodeGroupChunkFn<KvT>
 SelectDecodeGroupChunk(int group)
 {
     switch (group) {
-        case 1: return DecodeGroupChunk<1>;
-        case 2: return DecodeGroupChunk<2>;
-        case 3: return DecodeGroupChunk<3>;
-        case 4: return DecodeGroupChunk<4>;
-        case 5: return DecodeGroupChunk<5>;
-        case 6: return DecodeGroupChunk<6>;
-        case 7: return DecodeGroupChunk<7>;
-        case 8: return DecodeGroupChunk<8>;
+        case 1: return DecodeGroupChunk<1, KvT>;
+        case 2: return DecodeGroupChunk<2, KvT>;
+        case 3: return DecodeGroupChunk<3, KvT>;
+        case 4: return DecodeGroupChunk<4, KvT>;
+        case 5: return DecodeGroupChunk<5, KvT>;
+        case 6: return DecodeGroupChunk<6, KvT>;
+        case 7: return DecodeGroupChunk<7, KvT>;
+        case 8: return DecodeGroupChunk<8, KvT>;
         default: return nullptr;
     }
 }
 
-}  // namespace
-
+template <typename KvT>
 bool
-MlasGQADecodeGroupedAvx2(
+DecodeGrouped(
     const MlasFlashAttentionGQAArgs* args,
+    const KvT* k_cache,
+    const KvT* v_cache,
     MLAS_THREADPOOL* ThreadPool
 )
 {
@@ -148,7 +166,7 @@ MlasGQADecodeGroupedAvx2(
     const ptrdiff_t head_size = args->head_size;
     const ptrdiff_t total_seqlen = args->total_seqlen;
     const int group = static_cast<int>(num_heads / kv_num_heads);
-    const DecodeGroupChunkFn kernel = SelectDecodeGroupChunk(group);
+    const DecodeGroupChunkFn<KvT> kernel = SelectDecodeGroupChunk<KvT>(group);
     if (kernel == nullptr || args->attention_bias != nullptr || head_size % 8 != 0 || total_seqlen <= 0) {
         return false;
     }
@@ -199,7 +217,7 @@ MlasGQADecodeGroupedAvx2(
 
         thread_local std::vector<float> scores;
         scores.resize(static_cast<size_t>(group * (t1 - t0)));
-        kernel(q, args->k_cache + kv_offset, args->v_cache + kv_offset, t1 - t0, head_size, args->scale,
+        kernel(q, k_cache + kv_offset, v_cache + kv_offset, t1 - t0, head_size, args->scale,
                scores.data(), m, l, out);
     });
 
@@ -237,4 +255,26 @@ MlasGQADecodeGroupedAvx2(
         }
     });
     return true;
+}
+
+}  // namespace
+
+bool
+MlasGQADecodeGroupedAvx2(
+    const MlasFlashAttentionGQAArgs* args,
+    MLAS_THREADPOOL* ThreadPool
+)
+{
+    return DecodeGrouped<float>(args, args->k_cache, args->v_cache, ThreadPool);
+}
+
+bool
+MlasGQADecodeGroupedAvx2Fp16Kv(
+    const MlasFlashAttentionGQAArgs* args,
+    const MLAS_FP16* k_cache,
+    const MLAS_FP16* v_cache,
+    MLAS_THREADPOOL* ThreadPool
+)
+{
+    return DecodeGrouped<MLAS_FP16>(args, k_cache, v_cache, ThreadPool);
 }

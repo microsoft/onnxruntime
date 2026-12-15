@@ -523,6 +523,194 @@ TEST(GroupQueryAttentionTest, QuantizedWindowedCacheRaggedBiasOffsetsDecode_CPU)
   tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 
+// FP32 query/key/value with an FP16 past/present KV cache. The reference is FP32 attention over the
+// FP16-rounded keys and values, and the present cache must hold exactly those FP16 rows.
+namespace {
+
+void RunGqaFp16KvCacheTest(int batch_size, int sequence_length, int past_length,
+                           const std::vector<int32_t>& seqlens_k, int64_t local_window_size = -1,
+                           float softcap = 0.0f, const std::string& expected_failure = "") {
+  constexpr int num_heads = 8;
+  constexpr int kv_num_heads = 2;
+  constexpr int head_size = 64;
+  constexpr int group = num_heads / kv_num_heads;
+  const int total_sequence_length = *std::max_element(seqlens_k.begin(), seqlens_k.end()) + 1;
+  const int present_length = std::max(total_sequence_length, past_length);
+  const bool first_prompt = sequence_length == total_sequence_length;
+
+  std::mt19937 rng(20261214);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  auto random_values = [&](size_t count) {
+    std::vector<float> values(count);
+    for (float& v : values) {
+      v = dist(rng);
+    }
+    return values;
+  };
+  const size_t q_count = static_cast<size_t>(batch_size) * sequence_length * num_heads * head_size;
+  const size_t kv_count = static_cast<size_t>(batch_size) * sequence_length * kv_num_heads * head_size;
+  const size_t past_count = static_cast<size_t>(batch_size) * kv_num_heads * past_length * head_size;
+  const size_t present_count = static_cast<size_t>(batch_size) * kv_num_heads * present_length * head_size;
+  const std::vector<float> query = random_values(q_count);
+  const std::vector<float> key = random_values(kv_count);
+  const std::vector<float> value = random_values(kv_count);
+  std::vector<MLFloat16> past_key, past_value;
+  for (float v : random_values(past_count)) {
+    past_key.emplace_back(v);
+  }
+  for (float v : random_values(past_count)) {
+    past_value.emplace_back(v);
+  }
+
+  std::vector<int> totals(batch_size), pasts(batch_size);
+  std::vector<float> ref_k(present_count, 0.0f), ref_v(present_count, 0.0f);
+  for (int b = 0; b < batch_size; ++b) {
+    totals[b] = seqlens_k[b] + 1;
+    pasts[b] = first_prompt ? 0 : totals[b] - sequence_length;
+    for (int h = 0; h < kv_num_heads; ++h) {
+      for (int t = 0; t < totals[b]; ++t) {
+        for (int d = 0; d < head_size; ++d) {
+          const size_t dst = ((static_cast<size_t>(b) * kv_num_heads + h) * present_length + t) * head_size + d;
+          if (t < pasts[b]) {
+            const size_t src = ((static_cast<size_t>(b) * kv_num_heads + h) * past_length + t) * head_size + d;
+            ref_k[dst] = past_key[src].ToFloat();
+            ref_v[dst] = past_value[src].ToFloat();
+          } else {
+            const int s = t - pasts[b];
+            const size_t src = ((static_cast<size_t>(b) * sequence_length + s) * kv_num_heads + h) * head_size + d;
+            ref_k[dst] = MLFloat16(key[src]).ToFloat();
+            ref_v[dst] = MLFloat16(value[src]).ToFloat();
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<float> expected(q_count, 0.0f);
+  const double scale = 1.0 / std::sqrt(static_cast<double>(head_size));
+  for (int b = 0; b < batch_size; ++b) {
+    for (int s = 0; s < sequence_length; ++s) {
+      const int last = pasts[b] + s;
+      const int first = local_window_size >= 0 ? std::max(0, last + 1 - static_cast<int>(local_window_size)) : 0;
+      for (int n = 0; n < num_heads; ++n) {
+        const float* q = query.data() + ((static_cast<size_t>(b) * sequence_length + s) * num_heads + n) * head_size;
+        const size_t kv_base = (static_cast<size_t>(b) * kv_num_heads + n / group) * present_length * head_size;
+        std::vector<double> scores(last + 1 - first);
+        double max_score = -std::numeric_limits<double>::infinity();
+        for (int t = first; t <= last; ++t) {
+          double dot = 0.0;
+          for (int d = 0; d < head_size; ++d) {
+            dot += static_cast<double>(q[d]) * ref_k[kv_base + static_cast<size_t>(t) * head_size + d];
+          }
+          scores[t - first] = dot * scale;
+          max_score = std::max(max_score, scores[t - first]);
+        }
+        double sum = 0.0;
+        for (double& score : scores) {
+          score = std::exp(score - max_score);
+          sum += score;
+        }
+        float* out = expected.data() + ((static_cast<size_t>(b) * sequence_length + s) * num_heads + n) * head_size;
+        for (int d = 0; d < head_size; ++d) {
+          double acc = 0.0;
+          for (int t = first; t <= last; ++t) {
+            acc += scores[t - first] * ref_v[kv_base + static_cast<size_t>(t) * head_size + d];
+          }
+          out[d] = static_cast<float>(acc / sum);
+        }
+      }
+    }
+  }
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+  if (local_window_size >= 0) {
+    tester.AddAttribute<int64_t>("local_window_size", local_window_size);
+  }
+  if (softcap != 0.0f) {
+    tester.AddAttribute<float>("softcap", softcap);
+  }
+  tester.AddInput<float>("query", {batch_size, sequence_length, num_heads * head_size}, query);
+  tester.AddInput<float>("key", {batch_size, sequence_length, kv_num_heads * head_size}, key);
+  tester.AddInput<float>("value", {batch_size, sequence_length, kv_num_heads * head_size}, value);
+  // Without past inputs, type inference gives present_key the query type, so the FP16 cache
+  // always comes with past inputs (zero-length on the first prompt, as GenAI feeds them).
+  tester.AddInput<MLFloat16>("past_key", {batch_size, kv_num_heads, past_length, head_size}, past_key);
+  tester.AddInput<MLFloat16>("past_value", {batch_size, kv_num_heads, past_length, head_size}, past_value);
+  tester.AddInput<int32_t>("seqlens_k", {batch_size}, seqlens_k);
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {total_sequence_length});
+  tester.AddOptionalInputEdge<float>();    // cos_cache
+  tester.AddOptionalInputEdge<float>();    // sin_cache
+  tester.AddOptionalInputEdge<int64_t>();  // position_ids
+  tester.AddOptionalInputEdge<float>();    // attention_bias
+  tester.AddOptionalInputEdge<float>();    // head_sink
+  tester.AddOutput<float>("output", {batch_size, sequence_length, num_heads * head_size},
+                          std::vector<float>(q_count, 0.0f));
+  tester.AddOutput<MLFloat16>("present_key", {batch_size, kv_num_heads, present_length, head_size},
+                              std::vector<MLFloat16>(present_count, MLFloat16(0.0f)));
+  tester.AddOutput<MLFloat16>("present_value", {batch_size, kv_num_heads, present_length, head_size},
+                              std::vector<MLFloat16>(present_count, MLFloat16(0.0f)));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  if (!expected_failure.empty()) {
+    tester.Run(OpTester::ExpectResult::kExpectFailure, expected_failure, {}, nullptr, &execution_providers);
+    return;
+  }
+
+  tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& /*provider*/) {
+    ASSERT_EQ(fetches.size(), 3u);
+    const float* output = fetches[0].Get<Tensor>().Data<float>();
+    float max_error = 0.0f;
+    for (size_t i = 0; i < q_count; ++i) {
+      max_error = std::max(max_error, std::abs(output[i] - expected[i]));
+    }
+    EXPECT_LT(max_error, 1e-4f);
+    // Only the first total_sequence_length rows of each batch entry are defined.
+    const MLFloat16* present_k = fetches[1].Get<Tensor>().Data<MLFloat16>();
+    const MLFloat16* present_v = fetches[2].Get<Tensor>().Data<MLFloat16>();
+    size_t mismatches = 0;
+    for (int b = 0; b < batch_size; ++b) {
+      for (int h = 0; h < kv_num_heads; ++h) {
+        const size_t base = (static_cast<size_t>(b) * kv_num_heads + h) * present_length * head_size;
+        for (size_t i = base; i < base + static_cast<size_t>(totals[b]) * head_size; ++i) {
+          mismatches += (present_k[i].ToFloat() != ref_k[i]) + (present_v[i].ToFloat() != ref_v[i]);
+        }
+      }
+    }
+    EXPECT_EQ(mismatches, 0u);
+  });
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+}  // namespace
+
+// Single-token decode with ragged past lengths (AVX2 + F16C: MLAS reads the FP16 cache directly).
+TEST(GroupQueryAttentionTest, Fp16KvCacheDecode_CPU) {
+  RunGqaFp16KvCacheTest(/*batch_size=*/2, /*sequence_length=*/1, /*past_length=*/37, {37, 20});
+}
+
+TEST(GroupQueryAttentionTest, Fp16KvCacheDecodeLocalWindow_CPU) {
+  RunGqaFp16KvCacheTest(/*batch_size=*/1, /*sequence_length=*/1, /*past_length=*/40, {40},
+                        /*local_window_size=*/16);
+}
+
+// Prompt and later prompt chunks run the FP32 paths on an FP32 copy of the resident rows.
+TEST(GroupQueryAttentionTest, Fp16KvCacheFirstPrompt_CPU) {
+  RunGqaFp16KvCacheTest(/*batch_size=*/2, /*sequence_length=*/9, /*past_length=*/0, {8, 8});
+}
+
+TEST(GroupQueryAttentionTest, Fp16KvCacheSubsequentPrompt_CPU) {
+  RunGqaFp16KvCacheTest(/*batch_size=*/1, /*sequence_length=*/5, /*past_length=*/12, {16});
+}
+
+TEST(GroupQueryAttentionTest, Fp16KvCacheRejectsSoftcap_CPU) {
+  RunGqaFp16KvCacheTest(/*batch_size=*/1, /*sequence_length=*/1, /*past_length=*/8, {8},
+                        /*local_window_size=*/-1, /*softcap=*/30.0f,
+                        "an FP16 KV cache with FP32 inputs supports causal attention");
+}
+
 // ---------------------------------------------------------------------------------------------
 // sliding_window_cache layout contract (docs/contrib_ops/cpu/gqa.md).
 //
