@@ -36,6 +36,7 @@ struct PluginEp {
   size_t device_index{};
 };
 
+// How to test an EP: which EP, its options, and the cases to skip.
 struct Profile {
   std::string ep_name;
   std::map<std::string, std::string> options;  // EP-specific provider options.
@@ -44,10 +45,10 @@ struct Profile {
   Json json;                       // The profile as written, for reports.
 };
 
-// Validates a profile.
+// Parses a profile from its JSON form, or returns an error if it's invalid.
 Result<Profile> ParseProfile(const Json& json);
 
-// Reads and validates a profile file. Errors identify the file.
+// Reads and parses a profile file. Errors name the file.
 Result<Profile> LoadProfile(const std::filesystem::path& path);
 
 }  // namespace ort_ep_op_conformance

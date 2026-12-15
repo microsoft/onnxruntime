@@ -127,9 +127,8 @@ builds and `build/Release/ep_op_conformance/runner/ep_op_conformance_test_runner
 `onnxruntime.dll`, `libonnxruntime.so`, or `libonnxruntime.dylib`, is in the directory with ORT's binaries.
 
 Building the runner also builds the shared runtime. The runner uses ORT's dependency targets and builds against ORT's
-base public C/C++ API headers, listed in `cmake/onnxruntime_base_api_headers.txt`, which the build copies into a flat
-directory, `build/Release/ep_op_conformance/ort_include`, as in an ORT release package and in a kit. It requires a full (not minimal) shared-library build with C++ exceptions enabled, and is not
-supported when cross-compiling or for Android, iOS, or WebAssembly. To build the runner on its own, see
+public headers. It requires a full (not minimal) shared-library build with C++ exceptions enabled, and is not supported
+when cross-compiling or for Android, iOS, or WebAssembly. To build the runner on its own, see
 [building the runner](docs/BUILDING.md).
 
 ## Converting existing C++ tests
@@ -302,16 +301,14 @@ test a runtime built without them, since it calls ORT only through the C API.
 
 ## Packaging an EP op conformance kit
 
-Package a kit from the ORT source tree; no ORT build is needed:
+Package a kit from the ORT source tree:
 
 ```shell
 python onnxruntime/test/ep_op_conformance/tools/package_kit.py --output build/ep_op_conformance_out/kit
 ```
 
 A kit contains the cases generated from `definitions/`, the runner and EP op conformance library sources with ORT's
-base public C/C++ API headers (listed in `cmake/onnxruntime_base_api_headers.txt`), build files, test contracts, build
-instructions, and notices. Everything comes from the same source tree, so the headers always match the kit's
-`VERSION_NUMBER`. [KIT_README.md](KIT_README.md), the
+public headers, build files, test contracts, build instructions, and notices. [KIT_README.md](KIT_README.md), the
 guide for plugin EP developers, becomes its README. The kit contains no definitions or Python tools: its cases are
 already generated. Its [compatibility](KIT_README.md#compatibility) section states which ORT runtimes a kit supports.
 

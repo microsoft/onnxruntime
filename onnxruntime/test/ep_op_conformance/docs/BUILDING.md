@@ -35,13 +35,12 @@ The example builds only the runner and its dependencies. To include the runner a
 
 ## ORT headers
 
-The runner builds against ORT's base public C/C++ API headers, which a kit contains in `src/runner/ort_include`: the
-headers of the ORT source tree the kit was packaged from. The runner requires a runtime that supports the ORT API
-version of these headers.
+The runner builds against ORT's public headers, which a kit contains in `src/runner/ort_include`. It requires a
+runtime that supports the ORT API version of these headers.
 
-An ORT checkout has no `src/runner/ort_include`. There, build the runner as part of ORT's build, which supplies the
-same headers, as described under "Building with ORT" in `onnxruntime/test/ep_op_conformance/README.md` in the ORT
-repository, or package a kit and build that.
+An ORT checkout has no `src/runner/ort_include`. There, build the runner as part of ORT's build, as described under
+"Building with ORT" in `onnxruntime/test/ep_op_conformance/README.md` in the ORT repository, or package a kit and build
+that.
 
 ## Dependencies
 

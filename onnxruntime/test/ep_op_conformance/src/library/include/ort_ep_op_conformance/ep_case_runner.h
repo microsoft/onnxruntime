@@ -25,29 +25,29 @@ namespace ort_ep_op_conformance {
 
 // Settings that a host must apply to the session it creates for a case.
 struct SessionSettings {
-  std::string_view ep_name;                // The EP to use. Every node must be assigned to it.
-  bool disable_graph_optimizations{true};  // So that the authored graph is what executes.
-  bool disable_cpu_fallback{true};         // So that no node silently runs on the CPU EP instead.
-  // So that a conflict between inferred and declared shapes or types fails, as in OpTester.
+  std::string_view ep_name;                // The EP to create the session for.
+  bool disable_graph_optimizations{true};  // Whether to disable graph optimizations.
+  bool disable_cpu_fallback{true};         // Whether to disable CPU fallback (session.disable_cpu_ep_fallback).
+  // Whether to enable strict shape and type inference (session.strict_shape_type_inference).
   bool strict_shape_type_inference{true};
 };
 
-// The EP that a node of a session's graph was assigned to.
+// A node of a session's graph, and the EP it was assigned to.
 struct Assignment {
   std::string node;
   std::string ep_name;
   std::string op_type;
 };
 
-// A session created for one case.
+// A session that a host created for a case.
 class CaseSession {
  public:
   virtual ~CaseSession() = default;
 
-  // Returns the EP assigned to each node of the session's graph.
+  // Returns each node of the session's graph with the EP it was assigned to.
   virtual Result<std::vector<Assignment>> Assignments() const = 0;
 
-  // Runs one dataset: feeds the inputs and returns the named outputs, in the requested order.
+  // Runs the session with inputs, and returns the outputs named by output_names, in that order.
   virtual Result<std::vector<Tensor>> Run(std::span<const Tensor> inputs,
                                           std::span<const std::string> output_names) = 0;
 };
@@ -60,32 +60,32 @@ struct SkipCase {
 // What a host creates for a case: a session, or a reason to skip the case.
 using SessionOrSkip = std::variant<std::unique_ptr<CaseSession>, SkipCase>;
 
-// Runs cases on one EP.
+// Runs cases on one EP, and reports their results.
 class EpCaseRunner {
  public:
-  // skips selects cases not to run on this EP, each with a nonempty reason. A case skip takes precedence over an operator
-  // skip. Skips that match no case are ignored.
+  // Creates a runner for the EP named ep_name that skips the cases skips selects, each with a nonempty reason. A case
+  // skip takes precedence over an operator skip; skips that match no case are ignored.
   EpCaseRunner(std::string ep_name, Skips skips);
   virtual ~EpCaseRunner() = default;
 
   EpCaseRunner(const EpCaseRunner&) = delete;
   EpCaseRunner& operator=(const EpCaseRunner&) = delete;
 
+  // The EP the cases run on.
   const std::string& EpName() const { return ep_name_; }
 
-  // Returns the IDs of case skips that match none of test_cases, in sorted order. A host may treat them as an error.
-  // Operator skips describe the EP rather than particular cases, so they may match no case.
+  // Returns the IDs of the case skips that select none of test_cases, sorted. Operator skips are never unmatched.
   std::vector<std::string> UnmatchedSkips(std::span<const Case> test_cases) const;
 
-  // Runs one case, or skips it. A failure is recorded in the result rather than returned as an error.
+  // Runs a case, or skips it, and returns its result. A failure is reported in the result, not as an error.
   CaseResult Run(const Case& test_case);
 
-  // Runs each case in order, and records the skips that match none of them.
+  // Runs each case in order, and returns the report.
   Report RunAll(std::span<const Case> test_cases);
 
  private:
-  // Creates a session for test_case.model, applying settings, or returns SkipCase with a nonempty reason to skip the
-  // case. Returns an error if creating the session fails.
+  // Creates a session for test_case on the host's EP, applying settings, or returns SkipCase with a nonempty reason to
+  // skip the case. Returns an error if the session can't be created.
   virtual Result<SessionOrSkip> CreateSession(const Case& test_case, const SessionSettings& settings) = 0;
 
   std::string ep_name_;

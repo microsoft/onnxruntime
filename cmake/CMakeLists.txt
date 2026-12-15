@@ -2155,7 +2155,7 @@ if(TARGET onnxruntime_provider_test OR onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_
     # The runner builds against the base set of public C/C++ API headers in a flat directory, as in an ORT release
     # package. An EP op conformance kit contains the same headers.
     set(EP_OP_CONFORMANCE_ORT_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/ep_op_conformance/ort_include")
-    foreach(header ${ONNXRUNTIME_BASE_API_HEADERS})
+    foreach(header ${ONNXRUNTIME_BASE_PUBLIC_HEADERS})
       get_filename_component(header_name "${header}" NAME)
       configure_file("${header}" "${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}/${header_name}" COPYONLY)
     endforeach()

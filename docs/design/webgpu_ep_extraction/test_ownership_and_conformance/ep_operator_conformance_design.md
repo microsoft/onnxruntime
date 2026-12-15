@@ -289,10 +289,7 @@ but are not required for every release.
 
 The kit contains the generated cases, the runner and library sources with ORT's public headers, build files, and
 documentation; its [README](../../../../onnxruntime/test/ep_op_conformance/KIT_README.md) lists them and describes
-building and running the runner. The headers are ORT's base set of public C/C++ API headers, copied from the source
-tree the kit is packaged from, so they always match the kit's version. The list of base headers is shared with ORT's
-build, which copies the same headers into a flat directory, as in an ORT release package, so the in-repository and kit
-builds of the runner use the same headers. Definitions, Python tools and their tests, and CI scripts stay in the repository.
+building and running the runner. Definitions, Python tools and their tests, and CI scripts stay in the repository.
 
 Building the kit needs C++20, CMake, and the public dependencies it downloads, whose checksums are pinned. Running the
 built runner needs only the cases, a profile, a compatible runtime and EP, and their native dependencies. Offline
@@ -430,5 +427,5 @@ migrated and verified, and in what order.
   assignment.
 - Define the compatibility policy for provider profiles and reports, and finalize provenance and deterministic
   generation checks.
-- Remove `schema_version` from case manifests. Definitions no longer have it.
+- Remove `schema_version` from case manifests. Definitions don't have it.
 - Define release artifacts, dependency packaging, large-data distribution, and later hosts separately.

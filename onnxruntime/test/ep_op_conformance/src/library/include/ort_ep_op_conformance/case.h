@@ -1,10 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Public header of the EP op conformance library: cases.
+// Public header of the EP op conformance library: test cases, and loading them from case directories.
 //
-// A case is a directory containing test case data. See docs/TEST_CONTRACTS.md in the EP op conformance directory for
-// the format.
+// See docs/TEST_CONTRACTS.md in the EP op conformance directory for the case directory format.
 
 #pragma once
 
@@ -22,16 +21,18 @@ namespace ort_ep_op_conformance {
 
 using Json = nlohmann::json;
 
+// A named tensor: its name, shape, and element values.
 struct Tensor {
   std::string name;
   std::vector<int64_t> shape;
-  // Only float32 is supported so far. To support more element types, change this to a std::variant of typed vectors
-  // (for example std::vector<float>, std::vector<int64_t>, std::vector<std::string>) and handle the active
-  // alternative where values are loaded, compared, and converted by hosts.
+  // To support more element types, this could become a std::variant of typed vectors (for example std::vector<float>,
+  // std::vector<int64_t>, and std::vector<std::string>), handled where values are loaded, compared, and converted by
+  // hosts.
   std::vector<float> values;
 };
 
-// Output tolerances. An element matches if |expected - actual| <= absolute + relative * |expected|.
+// How to compare an output with its expected values: an element matches if
+// |expected - actual| <= absolute + relative * |expected|.
 struct Comparison {
   double absolute{1e-5};
   double relative{1e-4};
@@ -46,23 +47,24 @@ struct Dataset {
 
 class EpCaseRunner;
 
-// A valid case. Case::Create and LoadCase return a case only after checking that its parts are consistent, so code
-// that runs it doesn't check it again.
+// A test case: an ONNX model, the nodes that the EP under test must run, and datasets of inputs with the outputs
+// expected for them. Get one from LoadCase or Case::Create; a Case is always valid.
 class Case {
  public:
-  // Checks that the parts form a valid case, and combines them:
-  // - model is a serialized ONNX ModelProto in a form the library supports.
-  // - required_nodes names the nodes of model that must be assigned to the EP under test.
-  // - Each dataset feeds every model input that isn't an initializer, and has an expected tensor for every model
-  //   output.
-  // - comparison has a policy for every model output, keyed by output name.
-  // - source is the case's provenance, which results include.
+  // Creates a case from its parts, or returns an error if they don't form a valid case.
+  //   id: the case's stable identifier.
+  //   model: a serialized ONNX ModelProto.
+  //   required_nodes: the names of the model's nodes that must be assigned to the EP under test.
+  //   datasets: the inputs to run the model with, and the outputs expected for them.
+  //   comparison: how to compare each model output, keyed by output name.
+  //   source: the case's provenance, which results include.
   static Result<Case> Create(std::string id, std::string model, std::vector<std::string> required_nodes,
                              std::vector<Dataset> datasets, std::map<std::string, Comparison> comparison, Json source);
 
+  // The case's stable identifier.
   const std::string& Id() const { return id_; }
 
-  // The serialized ONNX ModelProto.
+  // The case's model, a serialized ONNX ModelProto.
   const std::string& Model() const { return model_; }
 
  private:
@@ -78,11 +80,12 @@ class Case {
   Json source_;
 };
 
-// Loads one case directory.
+// Loads the case in a case directory.
 Result<Case> LoadCase(const std::filesystem::path& directory);
 
-// Loads root as a single case directory, or every case directory directly inside it, sorted by path. Fails if no case
-// is found, a case is invalid, or two cases share an ID; an error names the case directory.
+// Loads the cases in root: root itself if it's a case directory, or otherwise each case directory directly inside it,
+// in path order. Fails if no case is found, a case is invalid, or two cases share an ID. Errors name the case
+// directory.
 Result<std::vector<Case>> LoadCases(const std::filesystem::path& root);
 
 }  // namespace ort_ep_op_conformance
