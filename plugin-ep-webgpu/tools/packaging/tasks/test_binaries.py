@@ -96,28 +96,6 @@ class BuildPyCommandTest(unittest.TestCase):
             with self.subTest(platform=platform_id):
                 self.assertEqual(binaries._build_py_env(platform_id, base_env), base_env)
 
-    def test_cross_compiles_windows_arm64_with_host_tablegen(self):
-        command = binaries._build_py_command(
-            "win-arm64",
-            "Release",
-            "1.2.3",
-            Path("build"),
-            Path("ort"),
-            Path("mirror"),
-            actions=("--update",),
-            windows_arm64_host_tools_dir=Path("host_tools"),
-        )
-        self.assertIn("--arm64", command)
-        self.assertIn("--update", command)
-        self.assertNotIn("--build", command)
-        defines = self.cmake_defines(command)
-        self.assertIn("LLVM_TABLEGEN=host_tools/Release/bin/llvm-tblgen.exe", defines)
-        self.assertIn("CLANG_TABLEGEN=host_tools/Release/bin/clang-tblgen.exe", defines)
-
-        native = self.command("win-arm64")
-        self.assertNotIn("--arm64", native)
-        self.assertFalse([d for d in self.cmake_defines(native) if "TABLEGEN" in d])
-
 
 class TargetPlatformTest(unittest.TestCase):
     def test_allows_host_platform_and_supported_cross_compilation(self):
@@ -151,7 +129,7 @@ class BuildBinariesCrossCompileTest(unittest.TestCase):
                     root / "build",
                     root / "binaries",
                     root / "ort",
-                    [],
+                    ["--use_vcpkg_ms_internal_asset_cache"],
                     target_platform="win-arm64",
                 )
 
@@ -164,6 +142,12 @@ class BuildBinariesCrossCompileTest(unittest.TestCase):
             self.assertNotIn("--build", configure)
             self.assertIn("--build", build)
             self.assertNotIn("--update", build)
+            host_tools_bin = (build_dir / "host_tools" / "Release" / "bin").as_posix()
+            for command in (configure, build):
+                self.assertEqual(command[2], "--use_vcpkg_ms_internal_asset_cache")
+                self.assertIn("--arm64", command)
+                self.assertIn(f"LLVM_TABLEGEN={host_tools_bin}/llvm-tblgen.exe", command)
+                self.assertIn(f"CLANG_TABLEGEN={host_tools_bin}/clang-tblgen.exe", command)
             steps.build_host_tablegen.assert_called_once_with(
                 build_dir / "Release" / "_deps/dawn-src/third_party/directx-shader-compiler/src",
                 build_dir / "host_tools",

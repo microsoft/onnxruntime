@@ -137,19 +137,14 @@ def _build_py_command(
     extra_build_py_args: Sequence[str] = (),
     *,
     actions: Sequence[str] = ("--update", "--build"),
-    windows_arm64_host_tools_dir: Path | None = None,
 ) -> list[str]:
     """Return the build.py command that builds the plugin EP binaries for a platform.
 
-    `actions` are the build.py actions to run. `windows_arm64_host_tools_dir` is only for a win-arm64 build
-    cross-compiled on x64: it makes the command cross-compile, using the host DXC tablegen tools built there.
+    `actions` are the build.py actions to run.
 
     The task's own options follow `extra_build_py_args`, so they take precedence: build.py uses the last value of a
     repeated option, and CMake uses the last definition of a repeated --cmake_extra_defines variable.
     """
-    if windows_arm64_host_tools_dir is not None and platform_id != "win-arm64":
-        raise AssertionError(f"windows_arm64_host_tools_dir is only for win-arm64 builds, not {platform_id}.")
-
     command = [
         sys.executable,
         str(ort_source_dir / "tools" / "ci_build" / "build.py"),
@@ -189,11 +184,6 @@ def _build_py_command(
             str(cmake_deps_mirror_dir),
         ]
         cmake_defines += ["onnxruntime_ENABLE_DAWN_BACKEND_D3D12=1", "onnxruntime_ENABLE_DAWN_BACKEND_VULKAN=1"]
-        if windows_arm64_host_tools_dir is not None:
-            command.append("--arm64")
-            cmake_defines += [
-                f"{name}={path.as_posix()}" for name, path in _host_tablegen_paths(windows_arm64_host_tools_dir).items()
-            ]
     elif system == "Darwin":
         cmake_defines.append("CMAKE_OSX_ARCHITECTURES=arm64")
 
@@ -261,18 +251,21 @@ def _build_host_tablegen(dxc_source_dir: Path, host_tools_dir: Path) -> None:
         raise PackagingError(f"Host DXC tablegen tools not found after building them: {', '.join(missing)}")
 
 
-def _cross_compile_windows_arm64(build_py_args: Sequence, config: str, build_dir: Path, env: Mapping[str, str]) -> None:
+def _cross_compile_windows_arm64(
+    build_py_args: Sequence, extra_build_py_args: Sequence[str], config: str, build_dir: Path, env: Mapping[str, str]
+) -> None:
     """Build the win-arm64 binaries on an x64 host with build.py and host builds of DXC's tablegen tools.
 
-    `build_py_args` are the positional arguments of _build_py_command.
+    `build_py_args` are the positional arguments of _build_py_command before `extra_build_py_args`.
     """
     host_tools_dir = build_dir / "host_tools"
+    tablegen_defines = [f"{name}={path.as_posix()}" for name, path in _host_tablegen_paths(host_tools_dir).items()]
+    cross_build_py_args = [*extra_build_py_args, "--arm64", "--cmake_extra_defines", *tablegen_defines]
+
     # The host tools are built from the DXC source that the configure step fetches with Dawn.
-    configure = _build_py_command(*build_py_args, actions=("--update",), windows_arm64_host_tools_dir=host_tools_dir)
-    run_command(configure, env=env)
+    run_command(_build_py_command(*build_py_args, cross_build_py_args, actions=("--update",)), env=env)
     _build_host_tablegen(build_dir / config / _DXC_SOURCE_SUBDIR, host_tools_dir)
-    build = _build_py_command(*build_py_args, actions=("--build",), windows_arm64_host_tools_dir=host_tools_dir)
-    run_command(build, env=env)
+    run_command(_build_py_command(*build_py_args, cross_build_py_args, actions=("--build",)), env=env)
 
 
 def _build_py_env(platform_id: str, base_env: Mapping[str, str]) -> dict[str, str]:
@@ -383,14 +376,13 @@ def build_binaries(
         build_dir,
         ort_source_dir,
         cmake_deps_mirror_dir,
-        extra_build_py_args,
     )
     env = _build_py_env(platform_id, os.environ)
     if platform_id == host_platform:
-        run_command(_build_py_command(*build_py_args), env=env)
+        run_command(_build_py_command(*build_py_args, extra_build_py_args), env=env)
     elif (host_platform, platform_id) == ("win-x64", "win-arm64"):
         print(f"Cross-compiling {platform_id} binaries on {host_platform}", flush=True)
-        _cross_compile_windows_arm64(build_py_args, info.config, build_dir, env)
+        _cross_compile_windows_arm64(build_py_args, extra_build_py_args, info.config, build_dir, env)
     else:
         raise AssertionError(f"Unhandled cross-compilation from {host_platform} to {platform_id}.")
 
