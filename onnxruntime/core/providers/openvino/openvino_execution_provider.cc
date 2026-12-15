@@ -1,6 +1,8 @@
 // Copyright (C) Intel Corporation
 // Licensed under the MIT License
 #include <filesystem>
+#include <algorithm>
+#include <iterator>
 #include <utility>
 #include <string>
 #include <memory>
@@ -126,6 +128,11 @@ common::Status OpenVINOExecutionProvider::Compile(
     shared_context_ = ep_ctx_handle_.Initialize(fused_nodes, session_context_);
     ORT_ENFORCE(shared_context_,
                 "Failed to create or retrieve SharedContext");
+    if (std::find(retained_shared_contexts_.begin(), retained_shared_contexts_.end(), shared_context_) ==
+        retained_shared_contexts_.end()) {
+      retained_shared_contexts_.push_back(shared_context_);
+    }
+    const size_t first_backend_of_call = backend_managers_.size();
 
     struct OpenVINOEPFunctionState {
       AllocateFunc allocate_func = nullptr;
@@ -184,7 +191,8 @@ common::Status OpenVINOExecutionProvider::Compile(
 
     // Export compiled blobs as EPContext nodes if context enable is set
     if (session_context_.so_context_enable) {
-      auto backend_it = backend_managers_.begin();
+      // Export only the backends created by this call; earlier calls already exported theirs.
+      auto backend_it = std::next(backend_managers_.begin(), first_backend_of_call);
       bool is_first = true;
 
       for (const auto& fused_node_graph : fused_nodes) {

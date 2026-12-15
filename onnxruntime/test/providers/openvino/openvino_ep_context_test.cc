@@ -70,6 +70,7 @@ struct OpenVINOEpContextCallbackState {
   std::vector<char> payload;
   std::unordered_map<std::string, std::vector<char>> payloads_by_name;
   std::vector<std::string> read_names;
+  std::vector<std::vector<char>> written_payloads;
 };
 
 OrtStatus* ORT_API_CALL StoreOpenVINOEpContextData(void* state, const char* name, const void* buffer,
@@ -89,6 +90,7 @@ OrtStatus* ORT_API_CALL StoreOpenVINOEpContextData(void* state, const char* name
     }
     callback_state.payload.assign(static_cast<const char*>(buffer), static_cast<const char*>(buffer) + buffer_size);
   }
+  callback_state.written_payloads.push_back(callback_state.payload);
   return nullptr;
 }
 
@@ -1228,6 +1230,58 @@ void SetEpContextNodeAttribute(ONNX_NAMESPACE::NodeProto& node, const std::strin
   ORT_THROW("EPContext attribute not found: ", name);
 }
 
+void AddOnnxOpsetIfMissing(ONNX_NAMESPACE::ModelProto& model) {
+  for (const auto& opset : model.opset_import()) {
+    if (opset.domain().empty() || opset.domain() == "ai.onnx") {
+      return;
+    }
+  }
+  auto* opset = model.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(17);
+}
+
+void SaveModel(const ONNX_NAMESPACE::ModelProto& model, const std::filesystem::path& path) {
+  std::ofstream model_stream(path, std::ios::binary);
+  ORT_ENFORCE(model_stream && model.SerializeToOstream(&model_stream), "Failed to save ", path.string());
+}
+
+// Builds `X -> Relu -> cached EPContext -> ...` from a compiled single-node model. The Relu output feeds the
+// cached node, and `add_inputs` names the inputs of a trailing ordinary `Add` that produces graph output Z.
+ONNX_NAMESPACE::ModelProto MakeGraphAroundCachedNode(ONNX_NAMESPACE::ModelProto model,
+                                                     const std::vector<std::string>& add_inputs) {
+  auto* graph = model.mutable_graph();
+  ORT_ENFORCE(graph->node_size() == 1 && graph->input_size() == 1 && graph->output_size() == 1);
+  const std::string cached_input = graph->input(0).name();
+  const std::string cached_output = graph->output(0).name();
+  const std::array<int64_t, 2> shape = {3, 2};
+  graph->clear_input();
+  graph->clear_output();
+  AddValueInfo(graph->add_input(), "X", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  AddValueInfo(graph->add_value_info(), cached_input, ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  AddValueInfo(graph->add_value_info(), cached_output, ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  AddValueInfo(graph->add_output(), "Z", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  AddNode(graph, "Relu", "ordinary_relu", {"X"}, cached_input);
+  std::vector<std::string> resolved_inputs;
+  for (const auto& input : add_inputs) {
+    resolved_inputs.push_back(input == "cached_input" ? cached_input : cached_output);
+  }
+  AddNode(graph, "Add", "ordinary_add", resolved_inputs, "Z");
+  AddOnnxOpsetIfMissing(model);
+  return model;
+}
+
+std::vector<float> RunSingleOutput(Ort::Session& session, const char* input_name, const char* output_name) {
+  const std::array<int64_t, 2> input_shape = {3, 2};
+  std::vector<float> input_data(6, 2.0f);
+  Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtAllocatorType::OrtDeviceAllocator, OrtMemTypeDefault);
+  Ort::Value input = Ort::Value::CreateTensor<float>(mem_info, input_data.data(), input_data.size(),
+                                                     input_shape.data(), input_shape.size());
+  auto outputs = session.Run(Ort::RunOptions{nullptr}, &input_name, &input, 1, &output_name, 1);
+  const float* data = outputs[0].GetTensorData<float>();
+  return std::vector<float>(data, data + outputs[0].GetTensorTypeAndShapeInfo().GetElementCount());
+}
+
 }  // namespace
 
 TEST_F(OVEPOVIRModelsExportEPContextTests, CompileApiWriteCallbackReceivesOnlyItsOwnPartitions) {
@@ -1411,6 +1465,163 @@ TEST_F(OVEPOVIRModelsExportEPContextTests, EmbeddedBinaryContextIsNotTreatedAsPa
 
   Ort::Session session(*ort_env, epctx_model.c_str(), session_options);
   RunAndValidate(session);
+}
+
+// Partition boundaries around a cached node: Relu feeds the cached node, and an ordinary Add consumes its output.
+// With CPU fallback disabled every ordinary node must stay on OpenVINO in its own partition.
+class OVEPCachedNodeBoundaryTests : public OVEPOVIRModelsExportEPContextTests {
+ protected:
+  std::vector<float> RunAroundCachedNode(const std::string& test_name, const std::vector<std::string>& add_inputs) {
+    const std::filesystem::path out_dir = std::filesystem::path("testdata") / test_name;
+    std::filesystem::remove_all(out_dir);
+    std::filesystem::create_directories(out_dir);
+    auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(out_dir); });
+
+    Ort::SessionOptions session_options;
+    std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+    session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+    OpenVINOEpContextCallbackState callback_state;
+    auto model = MakeGraphAroundCachedNode(
+        CompilePrefixedOvirModel(kOvirModelPath, out_dir, "cached_", 1.0f, session_options, callback_state),
+        add_inputs);
+    const auto model_path = out_dir / "boundary_epctx.onnx";
+    SaveModel(model, model_path);
+
+    session_options.SetEpContextDataReadFunc(LoadOpenVINOEpContextData, &callback_state);
+    session_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    Ort::Session session(*ort_env, model_path.c_str(), session_options);
+    EXPECT_EQ(callback_state.read_count, 1u);
+    return RunSingleOutput(session, "X", "Z");
+  }
+};
+
+TEST_F(OVEPCachedNodeBoundaryTests, ProducerSharedWithCachedNodeIsNotMergedAcrossIt) {
+  // Z = Relu(X) + cached(Relu(X)); merging Relu with Add would form a cycle through the cached node.
+  EXPECT_THAT(RunAroundCachedNode("ovir_epctx_boundary_shared_producer", {"cached_input", "cached_output"}),
+              ::testing::ElementsAre(4.f, 6.f, 8.f, 10.f, 12.f, 14.f));
+}
+
+TEST_F(OVEPCachedNodeBoundaryTests, SingletonSplitByCachedNodeStaysOnOpenVINO) {
+  // Z = cached(Relu(X)) * 2; Relu has no direct edge to Add and is isolated only by the cached node.
+  EXPECT_THAT(RunAroundCachedNode("ovir_epctx_boundary_singleton", {"cached_output", "cached_output"}),
+              ::testing::ElementsAre(4.f, 8.f, 12.f, 16.f, 20.f, 24.f));
+}
+
+TEST_F(OVEPOVIRModelsExportEPContextTests, WriteCallbackRejectsNativeEpContextInput) {
+  const std::filesystem::path out_dir = std::filesystem::path("testdata") / "ovir_epctx_reject_native_recompile";
+  std::filesystem::remove_all(out_dir);
+  std::filesystem::create_directories(out_dir);
+  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(out_dir); });
+
+  Ort::SessionOptions session_options;
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+  session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+  OpenVINOEpContextCallbackState read_state;
+  auto model = MakeGraphAroundCachedNode(
+      CompilePrefixedOvirModel(kOvirModelPath, out_dir, "cached_", 1.0f, session_options, read_state),
+      {"cached_output", "cached_output"});
+  const auto mixed_path = out_dir / "mixed_epctx.onnx";
+  SaveModel(model, mixed_path);
+  read_state.read_count = 0;
+
+  // The mixed model's output would have to reference both the imported archive and a new one.
+  session_options.SetEpContextDataReadFunc(LoadOpenVINOEpContextData, &read_state);
+  OpenVINOEpContextCallbackState write_state;
+  const auto output_path = out_dir / "recompiled.onnx";
+  Ort::ModelCompilationOptions compile_options(*ort_env, session_options);
+  compile_options.SetInputModelPath(mixed_path.c_str());
+  compile_options.SetOutputModelPath(output_path.c_str());
+  compile_options.SetEpContextEmbedMode(false);
+  compile_options.SetEpContextDataWriteFunc(StoreOpenVINOEpContextData, &write_state);
+  Ort::Status status = Ort::CompileModel(*ort_env, compile_options);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_EQ(status.GetErrorCode(), ORT_NOT_IMPLEMENTED);
+  EXPECT_THAT(status.GetErrorMessage(), testing::HasSubstr("already contains native OpenVINO EPContext nodes"));
+  EXPECT_EQ(read_state.read_count, 0u);
+  EXPECT_EQ(write_state.write_count, 0u);
+  EXPECT_FALSE(std::filesystem::exists(output_path));
+}
+
+// Scan is not claimed by OpenVINO, so its body and the main graph are compiled in separate Compile calls of the
+// same session.
+TEST_F(OVEPOVIRModelsExportEPContextTests, WriteCallbackKeepsExportStateAcrossCompileCalls) {
+  const std::filesystem::path out_dir = std::filesystem::path("testdata") / "ovir_epctx_multi_compile";
+  std::filesystem::remove_all(out_dir);
+  std::filesystem::create_directories(out_dir);
+  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(out_dir); });
+
+  const std::array<int64_t, 2> shape = {3, 2};
+  const std::array<int64_t, 1> row_shape = {2};
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
+  auto* opset = model.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(17);
+  auto* graph = model.mutable_graph();
+  graph->set_name("multi_compile");
+  AddValueInfo(graph->add_input(), "X", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  AddValueInfo(graph->add_output(), "Y", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  auto* weights = graph->add_initializer();
+  weights->set_name("W");
+  weights->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  for (int64_t d : shape) weights->add_dims(d);
+  for (float v : {1.f, 2.f, 3.f, 4.f, 5.f, 6.f}) weights->add_float_data(v);
+  AddNode(graph, "Mul", "main_mul", {"X", "W"}, "M");
+
+  auto* scan = AddNode(graph, "Scan", "scan", {"M"}, "Y");
+  auto* num_scan_inputs = scan->add_attribute();
+  num_scan_inputs->set_name("num_scan_inputs");
+  num_scan_inputs->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
+  num_scan_inputs->set_i(1);
+  auto* body_attr = scan->add_attribute();
+  body_attr->set_name("body");
+  body_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+  auto* body = body_attr->mutable_g();
+  body->set_name("scan_body");
+  AddValueInfo(body->add_input(), "row", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, row_shape);
+  AddValueInfo(body->add_output(), "scaled_row", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, row_shape);
+  auto* scale_node = AddNode(body, "Constant", "body_scale", {}, "S");
+  auto* scale_value = scale_node->add_attribute();
+  scale_value->set_name("value");
+  scale_value->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_TENSOR);
+  auto* scale = scale_value->mutable_t();
+  scale->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  scale->add_dims(2);
+  scale->add_float_data(3.f);
+  scale->add_float_data(3.f);
+  AddNode(body, "Mul", "body_mul", {"row", "S"}, "scaled_row");
+  const auto source_path = out_dir / "multi_compile.onnx";
+  SaveModel(model, source_path);
+
+  Ort::SessionOptions session_options;
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+  session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+  {
+    Ort::Session source_session(*ort_env, source_path.c_str(), session_options);
+    EXPECT_THAT(RunSingleOutput(source_session, "X", "Y"),
+                ::testing::ElementsAre(6.f, 12.f, 18.f, 24.f, 30.f, 36.f));
+  }
+  OpenVINOEpContextCallbackState callback_state;
+  const auto epctx_model = out_dir / "multi_compile_epctx.onnx";
+  Ort::ModelCompilationOptions compile_options(*ort_env, session_options);
+  compile_options.SetInputModelPath(source_path.c_str());
+  compile_options.SetOutputModelPath(epctx_model.c_str());
+  compile_options.SetEpContextEmbedMode(false);
+  compile_options.SetEpContextDataWriteFunc(StoreOpenVINOEpContextData, &callback_state);
+  Ort::Status status = Ort::CompileModel(*ort_env, compile_options);
+  // ORT cannot yet serialize an EPContext model whose control-flow body contains a fused node, so only the
+  // provider's export state is checked here.
+  EXPECT_THAT(status.GetErrorMessage(), testing::Not(testing::HasSubstr("OpenVINO")));
+
+  // One write per Compile call. The export state is private to this session and kept across its Compile calls,
+  // so the second write holds the first call's partition plus the second call's.
+  ASSERT_EQ(callback_state.write_count, 2u);
+  ASSERT_EQ(callback_state.written_payloads.size(), 2u);
+  const auto first_blobs = GetOpenVINOContextBlobNames(callback_state.written_payloads[0]);
+  const auto second_blobs = GetOpenVINOContextBlobNames(callback_state.written_payloads[1]);
+  ASSERT_EQ(first_blobs.size(), 1u);
+  EXPECT_EQ(second_blobs.size(), 2u);
+  EXPECT_THAT(second_blobs, testing::Contains(first_blobs[0]));
 }
 
 TEST_F(OVEPOVIRModelsExportEPContextTests, CompileApiWriteCallbackErrorDoesNotFallbackToDisk) {
