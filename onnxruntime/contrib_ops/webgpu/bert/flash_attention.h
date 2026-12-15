@@ -526,8 +526,8 @@ class FlashAttentionPagedDecodeVxReduceProgram final : public Program<FlashAtten
   bool use_seqlen_k_;
 };
 
-// Paged decode on f16 x f16 -> f32 8x8x8 subgroup matrices. One workgroup serves every query token and query
-// head of one KV head over one key split, so each K/V tile is read once.
+// Paged decode on 8x8x8 subgroup matrices with f16 or f32 inputs and f32 results. One workgroup serves every query
+// token and query head of one KV head over one key split, so each K/V tile is read once.
 class FlashAttentionPagedDecodeMatrixProgram final : public Program<FlashAttentionPagedDecodeMatrixProgram> {
  public:
   FlashAttentionPagedDecodeMatrixProgram(int head_size, int num_heads, int n_reps, int q_tokens, bool causal,

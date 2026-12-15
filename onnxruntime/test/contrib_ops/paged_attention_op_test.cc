@@ -3719,6 +3719,7 @@ bool SupportsPagedDecodeMatrix() {
   const auto& configs = gpu.SubgroupMatrixConfigs();
   return gpu.DeviceHasFeature(wgpu::FeatureName::Subgroups) &&
          gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) &&
+         gpu.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
          webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
              {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
              gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),

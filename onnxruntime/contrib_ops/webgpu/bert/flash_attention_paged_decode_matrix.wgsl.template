@@ -3,9 +3,8 @@
 
 // Paged decode attention on f16 x f16 or f32 x f32 8x8x8 subgroup matrices with f32 results. One workgroup
 // (8 subgroups of 32) serves every query token and query head of one KV head over one key split. A key tile is 64
-// keys inside one page.
-// Subgroup s must hold invocations 32s to 32s + 31. Without a local window, every row runs the same operations
-// in the same order whatever the call's row count, so its result does not depend on the row count.
+// keys inside one page. Without a local window, every row runs the same operations in the same order whatever the
+// call's row count, so its result does not depend on the row count.
 
 #param has_local_window
 #param head_size_param
@@ -71,8 +70,8 @@ $MAIN {
   let k_begin = split_idx * uniforms.chunk;
 #endif
   let k_end = min(k_begin + uniforms.chunk, total_length);
-  let sg = local_idx / 32u;
-  let lane = local_idx % 32u;
+  let sg = subgroup_index;
+  let lane = sg_id;
   let head_base = min(kv * n_reps, num_heads - 8u);
   let row_off = kv * n_reps - head_base;
   for (var idx = local_idx; idx <= valid_rows; idx += 256u) {

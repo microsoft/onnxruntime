@@ -1447,6 +1447,7 @@ bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context
   }
   const auto component = is_fp16 ? wgpu::SubgroupMatrixComponentType::F16 : wgpu::SubgroupMatrixComponentType::F32;
   if (!context.HasFeature(wgpu::FeatureName::Subgroups) ||
+      !context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) ||
       !SelectSubgroupMatrixConfig(context, {SubgroupMatrixConfig{component, wgpu::SubgroupMatrixComponentType::F32,
                                                                  8, 8, 8, 32, false}})) {
     return false;
@@ -1463,10 +1464,13 @@ bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context
   const uint64_t split_rows = static_cast<uint64_t>(num_heads) * tokens *
                               PagedDecodeMatrixNumSplits(total_length, tokens, local_window_size);
   const uint64_t out_split_bytes = split_rows * static_cast<uint64_t>(head_size) * (is_fp16 ? 2u : 4u);
+  const uint64_t metadata_bytes = split_rows * 2u * sizeof(float);
   const uint32_t bindings = 5u + GetStorageBufferSegmentCount(block_table->SizeInBytes(), max_binding_size) +
                             GetStorageBufferSegmentCount(out_split_bytes, max_binding_size) +
-                            GetStorageBufferSegmentCount(split_rows * 2u * sizeof(float), max_binding_size);
+                            GetStorageBufferSegmentCount(metadata_bytes, max_binding_size);
   return bindings <= limits.maxStorageBuffersPerShaderStage &&
+         out_split_bytes <= limits.maxBufferSize &&
+         metadata_bytes <= limits.maxBufferSize &&
          limits.maxComputeWorkgroupStorageSize >= storage &&
          limits.maxComputeInvocationsPerWorkgroup >= kPagedDecodeMatrixWorkgroupSize &&
          limits.maxComputeWorkgroupSizeX >= kPagedDecodeMatrixWorkgroupSize &&
@@ -1576,7 +1580,8 @@ Status ApplyPagedDecodeMatrix(const Tensor* Q, const Tensor* present_key, const 
   }
   program.AddOutputs({{&out_split_vx, ProgramTensorMetadataDependency::TypeAndRank, 4},
                       {&metadata, ProgramTensorMetadataDependency::Rank, 2}});
-  program.SetWorkgroupSize(kPagedDecodeMatrixWorkgroupSize)
+  program.SetUseSubgroupId(true)
+      .SetWorkgroupSize(kPagedDecodeMatrixWorkgroupSize)
       .SetDispatchGroupSize(static_cast<uint32_t>(parameters.kv_num_heads_) * num_splits)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.n_reps, parameters.sequence_length_,
                  parameters.is_unidirectional_, use_seqlen_k, use_seqlens_q, local_window)
