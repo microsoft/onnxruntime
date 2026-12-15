@@ -30,12 +30,19 @@ Status MatMulProgram::GenerateShaderCode(ShaderHelper& shader) const {
   if (has_bias_) {
     bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* input_scale = input_scale_ ? &shader.AddInput("input_scale", ShaderUsage::None) : nullptr;
+  const ShaderVariableHelper* residual = residual_ ? &shader.AddInput("residual", ShaderUsage::None) : nullptr;
+  const ShaderVariableHelper* input_residual = input_residual_ ? &shader.AddInput("input_residual", ShaderUsage::None) : nullptr;
   std::string apply_activation = GetActivationSnippet(activation_, "output_value_t", "output_element_t");
+  if (residual) {
+    apply_activation += "\nvalue = value + " +
+                        residual->GetByOffset("(u32(batch) * uniforms.dim_a_outer + u32(row)) * (uniforms.dim_b_outer / 4u) + u32(colIn)") + ";\n";
+  }
   // Emit activation helpers before the write function uses them.
   shader.AdditionalImplementation() << GetActivationDeclaration(activation_, "output_value_t", "output_element_t");
   ProgramVariableDataType output_var_type = this->Outputs()[0].var_type;
   // declare the read and write functions
-  MatMulReadFnSource(shader, a, b, &batch_dims, /*transA = */ false, /*transB = */ false);
+  MatMulReadFnSource(shader, a, b, &batch_dims, /*transA = */ false, /*transB = */ false, input_scale, input_residual);
   if (need_split_k) {
     MatMulWriteFnSourceWithSplitK(shader, output, /*is_gemm = */ false, output_var_type);
   } else {

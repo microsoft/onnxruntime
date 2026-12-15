@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <array>
+#include "test/util/include/scoped_env_vars.h"
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -400,6 +402,106 @@ TEST(PoolTest, GlobalLpPool_ZeroBatch_WebGpu) {
   RunWebGpuLpPool2dTest<float>(tc, /*is_nhwc=*/false);
   RunWebGpuLpPool2dTest<MLFloat16>(tc, /*is_nhwc=*/false);
 }
+
+#if !defined(DISABLE_CONTRIB_OPS)
+template <typename T>
+static void RunSqueezeExcitationTest(bool project, bool prepool) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) GTEST_SKIP() << "WebGPU EP is not available";
+  ScopedEnvironmentVariables settings{{{"ORT_WEBGPU_SE_TWO_PASS", prepool ? "1" : "0"},
+                                       {"ORT_WEBGPU_SE_POOL_SINGLE_PASS", "1"},
+                                       {"ORT_WEBGPU_SE_VECTOR_FC", "1"}}};
+  constexpr int64_t batch = 2, height = 3, width = 7, channels = 16, hidden = 8, outputs = 8;
+  constexpr int64_t spatial = height * width;
+  const auto to_float = [](T value) {
+    if constexpr (std::is_same_v<T, float>)
+      return value;
+    else
+      return value.ToFloat();
+  };
+  const auto round = [&](float value) { return to_float(T(value)); };
+  const auto data = [](int64_t size, float scale) {
+    std::vector<T> values;
+    for (int64_t i = 0; i < size; ++i) values.emplace_back(static_cast<float>((i * 13 + 5) % 29 - 14) * scale);
+    return values;
+  };
+  const auto x = data(batch * spatial * channels, .05f), p = data(batch * spatial * channels, .02f);
+  const auto a = data(batch * spatial * channels, .01f);
+  const auto w1 = data(hidden * channels, .01f), b1 = data(hidden, .03f);
+  const auto w2 = data(channels * hidden, .02f), b2 = data(channels, .02f);
+  const auto w3 = data(outputs * channels, .01f), b3 = data(outputs, .01f);
+  std::vector<T> expected;
+  for (int64_t b = 0; b < batch; ++b) {
+    std::array<float, channels> pooled{}, gates{};
+    std::array<float, hidden> reduced{};
+    for (int64_t c = 0; c < channels; ++c) {
+      float sum = 0;
+      for (int64_t s = 0; s < spatial; ++s) {
+        const auto i = (b * spatial + s) * channels + c;
+        sum += round(to_float(x[i]) + to_float(p[i]));
+      }
+      pooled[c] = round(sum / spatial);
+    }
+    for (int64_t h = 0; h < hidden; ++h) {
+      float sum = 0;
+      for (int64_t c = 0; c < channels; ++c) sum += pooled[c] * to_float(w1[h * channels + c]);
+      reduced[h] = std::max(0.f, round(round(sum) + to_float(b1[h])));
+    }
+    for (int64_t c = 0; c < channels; ++c) {
+      float sum = 0;
+      for (int64_t h = 0; h < hidden; ++h) sum += reduced[h] * to_float(w2[c * hidden + h]);
+      gates[c] = round(1.f / (1.f + std::exp(-round(round(sum) + to_float(b2[c])))));
+    }
+    for (int64_t s = 0; s < spatial; ++s) {
+      std::array<float, channels> scaled{};
+      for (int64_t c = 0; c < channels; ++c) {
+        const auto i = (b * spatial + s) * channels + c;
+        scaled[c] = round(round(to_float(x[i]) * gates[c]) + to_float(a[i]));
+        if (!project) expected.emplace_back(scaled[c]);
+      }
+      if (project) {
+        for (int64_t o = 0; o < outputs; ++o) {
+          float sum = 0;
+          for (int64_t c = 0; c < channels; ++c) sum += scaled[c] * to_float(w3[o * channels + c]);
+          expected.emplace_back(round(round(sum) + to_float(b3[o])));
+        }
+      }
+    }
+  }
+  OpTester test("SqueezeExcitation", 1, kMSDomain);
+  const std::vector<int64_t> shape{batch, height, width, channels};
+  test.AddInput<T>("X", shape, x);
+  test.AddInput<T>("W1", {hidden, channels, 1, 1}, w1, true);
+  test.AddInput<T>("B1", {hidden}, b1, true);
+  test.AddInput<T>("W2", {channels, hidden, 1, 1}, w2, true);
+  test.AddInput<T>("B2", {channels}, b2, true);
+  test.AddInput<T>("S", shape, x);
+  if (project) {
+    test.AddInput<T>("W3", {outputs, channels, 1, 1}, w3, true);
+    test.AddInput<T>("B3", {outputs}, b3, true);
+  } else {
+    test.AddOptionalInputEdge<T>();
+    test.AddOptionalInputEdge<T>();
+  }
+  test.AddOptionalInputEdge<T>();
+  test.AddInput<T>("A", shape, a);
+  test.AddInput<T>("P", shape, p);
+  test.AddOutput<T>("Y", {batch, height, width, project ? outputs : channels}, expected);
+  test.SetOutputTolerance(std::is_same_v<T, float> ? 1e-5f : .002f);
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(std::move(ep)).RunWithConfig();
+}
+
+TEST(PoolTest, SqueezeExcitationResidualsAndProjection_WebGpu) {
+  for (bool project : {false, true}) {
+    for (bool prepool : {false, true}) {
+      RunSqueezeExcitationTest<float>(project, prepool);
+      RunSqueezeExcitationTest<MLFloat16>(project, prepool);
+    }
+  }
+}
+#endif
 
 }  // namespace test
 }  // namespace onnxruntime

@@ -629,6 +629,33 @@ ONNX_MS_OPERATOR_SET_SCHEMA(BiasGelu, 1,
 
 constexpr const char* QuickGelu_ver1_doc = R"DOC(Compute x * Sigmoid(alpha * x).)DOC";
 ONNX_MS_OPERATOR_SET_SCHEMA(
+    SqueezeExcitation, 1,
+    OpSchema()
+        .SetDoc("NHWC global average pooling followed by a ReLU projection, sigmoid projection and channel scaling.")
+        .Input(0, "X", "NHWC features to pool.", "T")
+        .Input(1, "W1", "First projection weights, [hidden, channels, 1, 1].", "T")
+        .Input(2, "B1", "First projection bias.", "T")
+        .Input(3, "W2", "Second projection weights, [channels, hidden, 1, 1].", "T")
+        .Input(4, "B2", "Second projection bias.", "T")
+        .Input(5, "S", "Optional NHWC features to scale, with the same shape as X.", "T", OpSchema::Optional)
+        .Input(6, "W3", "Optional pointwise projection weights, [output_channels, channels, 1, 1].", "T", OpSchema::Optional)
+        .Input(7, "B3", "Optional projection bias.", "T", OpSchema::Optional)
+        .Input(8, "R", "Optional residual added after projection and activation.", "T", OpSchema::Optional)
+        .Input(9, "A", "Optional residual added after scaling and before projection.", "T", OpSchema::Optional)
+        .Input(10, "P", "Optional tensor added to X in its element type before pooling.", "T", OpSchema::Optional)
+        .Attr("activation", "Optional projection activation.", AttributeProto::STRING, std::string(""))
+        .Attr("activation_params", "Projection activation parameters.", AttributeProto::FLOATS, OPTIONAL_VALUE)
+        .Output(0, "Y", "Scaled features.", "T")
+        .TypeConstraint("T", {"tensor(float16)", "tensor(float)"}, "Floating point tensors.")
+        .TypeAndShapeInferenceFunction([](InferenceContext& ctx) {
+          propagateShapeAndTypeFromFirstInput(ctx);
+          if (ctx.getNumInputs() > 6 && hasInputShape(ctx, 6) && hasInputShape(ctx, 0) &&
+              getInputShape(ctx, 6).dim_size() == 4 && getInputShape(ctx, 0).dim_size() == 4) {
+            *ctx.getOutputType(0)->mutable_tensor_type()->mutable_shape()->mutable_dim(3) = getInputShape(ctx, 6).dim(0);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
     QuickGelu, 1,
     OpSchema()
         .SetDomain(kMSDomain)

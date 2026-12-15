@@ -20,7 +20,9 @@ void MatMulReadFnSource(ShaderHelper& shader,
                         const ShaderVariableHelper& b,
                         const ShaderIndicesHelper* batch_dims,
                         bool transA,
-                        bool transB);
+                        bool transB,
+                        const ShaderVariableHelper* input_scale = nullptr,
+                        const ShaderVariableHelper* input_residual = nullptr);
 
 void MatMulWriteFnSourceForMatMul(ShaderHelper& shader,
                                   const ShaderVariableHelper& output,
