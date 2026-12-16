@@ -274,22 +274,12 @@ fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, local_idx : u32) 
 }
  #else
 var<private> o_tile : array<q_value_t, head_size_vec>;
-fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, inv_denom : q_element_t) {
+fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32) {
   let offset = batch_idx * uniforms.new_sequence_length * num_heads * head_size_vec +
                o_idx_global * num_heads * head_size_vec + head_idx * head_size_vec;
-#if unroll_shm_inner
-  loop(head_vec_idx, 0, head_size_vec_param) {
- #if defer_shm_norm
-    output[offset + u32(head_vec_idx)] = o_tile[head_vec_idx] * inv_denom;
- #else
-    output[offset + u32(head_vec_idx)] = o_tile[head_vec_idx];
- #endif
-  }
-#else
   for (var idx : u32 = 0; idx < head_size_vec; idx++) {
     output[offset + idx] = o_tile[idx];
   }
-#endif
 }
  #endif
 

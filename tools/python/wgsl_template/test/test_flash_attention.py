@@ -112,6 +112,18 @@ int main(int argc, char** argv) {
                                     self.assertNotIn("flash_pv_unrolled", shader)
                                     self.assertNotIn("flash_loadq_unrolled", shader)
                                     self.assertNotIn("flash_writeo_unrolled", shader)
+                                    if use_shm:
+                                        self.assertIn(
+                                            "fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, inv_denom : q_element_t) {",
+                                            shader,
+                                        )
+                                        self.assertIn("writeo(batch_idx, q_idx_global, head_idx, inv_denom);", shader)
+                                    else:
+                                        self.assertIn(
+                                            "fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32) {",
+                                            shader,
+                                        )
+                                        self.assertIn("writeo(batch_idx, q_idx_global, head_idx);", shader)
                                     if not expand:
                                         if use_shm:
                                             self.assertIn("for (var i = 0u; i < head_size_vec; i++)", shader)
