@@ -1587,6 +1587,213 @@ void LaunchMatMulPackedBf16PrefillDequant(
   }
 }
 
+inline size_t Align256MatMulPacked(size_t v) { return (v + 255u) & ~size_t{255u}; }
+
+inline bool CanUseQ8_0W8A8Prefill(const MatMulPackedParams& params, int64_t m) {
+  static const int env_w8a8 = []() {
+    const char* v = std::getenv("ORT_MATMUL_PACKED_Q8_W8A8_PREFILL");
+    return v != nullptr ? std::atoi(v) : 1;
+  }();
+  constexpr int kW8A8MaxK = static_cast<int>(std::numeric_limits<int32_t>::max() / (127 * 127));
+  return env_w8a8 != 0 && params.sm_arch == 120 && params.is_bf16 &&
+         params.ggml_type == gguf_quant::kGgmlTypeQ8_0 && !params.fp32_prefill &&
+         !params.output_float && !params.deterministic && params.global_scale == nullptr &&
+         params.activation_type == 0 && m >= 512 && params.n % 16 == 0 && params.k % 64 == 0 &&
+         params.k <= kW8A8MaxK && params.row_bytes == static_cast<int64_t>(params.k / 32) * 34 &&
+         static_cast<int64_t>(params.n) * params.k <= 128LL * 1024 * 1024;
+}
+
+inline int GetQ8_0W8A8ChunkM(int n, int64_t m) {
+  constexpr size_t kMaxCBytes = 128u * 1024u * 1024u;
+  const int max_c_rows = std::max(256, static_cast<int>(kMaxCBytes / (static_cast<size_t>(n) * sizeof(int32_t))));
+  return static_cast<int>(std::min<int64_t>(m, max_c_rows));
+}
+
+__device__ __forceinline__ int Q8WordMaxAbs(uint32_t w) {
+  int m = 0;
+#pragma unroll
+  for (int sh = 0; sh < 32; sh += 8) {
+    int v = static_cast<int>(static_cast<int8_t>((w >> sh) & 0xFFu));
+    v = v < 0 ? -v : v;
+    if (v > m) m = v;
+  }
+  return m;
+}
+
+__device__ __forceinline__ uint32_t Q8RequantWord(uint32_t w, float factor) {
+  auto q1 = [&](int sh) -> uint32_t {
+    const float val = static_cast<float>(static_cast<int8_t>((w >> sh) & 0xFFu)) * factor;
+    const int qi = __float2int_rn(val);
+    const int8_t c = static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    return static_cast<uint32_t>(static_cast<uint8_t>(c));
+  };
+  return q1(0) | (q1(8) << 8) | (q1(16) << 16) | (q1(24) << 24);
+}
+
+// 1 warp per output row (4 warps / 128 threads per CTA): converts Q8_0 [N, K] into per-row symmetric INT8 [N, K] +
+// FP32 row scales [N] in a single global read pass for K <= 4096 (up to 4 Q8_0 blocks/lane register-cached).
+__global__ __launch_bounds__(128) void MatMulPackedQ8_0ToRowInt8Kernel(
+    const uint8_t* __restrict__ b_data, int8_t* __restrict__ w_i8, float* __restrict__ w_scales,
+    int n, int k, int64_t row_bytes) {
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+  if (row >= n) return;
+
+  const int num_blocks = k >> 5;
+  const uint8_t* row_ptr = b_data + static_cast<int64_t>(row) * row_bytes;
+  const bool use_cache = (num_blocks <= 128);
+  uint32_t cache_q[4][8];
+  float cache_d[4];
+
+  float local_max = 0.0f;
+  int ci = 0;
+  for (int b = lane; b < num_blocks; b += 32) {
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(b) * 34;
+    const float d = gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(blk));
+    int bmax = 0;
+    uint32_t qw[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      qw[i] = gguf_cuda::ReadU32Unaligned2BDev(blk + 2 + i * 4);
+      const int wm = Q8WordMaxAbs(qw[i]);
+      if (wm > bmax) bmax = wm;
+    }
+    local_max = fmaxf(local_max, fabsf(d) * static_cast<float>(bmax));
+    if (use_cache) {
+      cache_d[ci] = d;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) cache_q[ci][i] = qw[i];
+      ++ci;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+  }
+  if (lane == 0) {
+    w_scales[row] = local_max * (1.0f / 127.0f);
+  }
+  const float inv = local_max > 0.0f ? (127.0f / local_max) : 0.0f;
+  int8_t* dst_row = w_i8 + static_cast<int64_t>(row) * k;
+
+  ci = 0;
+  for (int b = lane; b < num_blocks; b += 32) {
+    float d;
+    uint32_t qw[8];
+    if (use_cache) {
+      d = cache_d[ci];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) qw[i] = cache_q[ci][i];
+      ++ci;
+    } else {
+      const uint8_t* blk = row_ptr + static_cast<int64_t>(b) * 34;
+      d = gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(blk));
+#pragma unroll
+      for (int i = 0; i < 8; ++i) qw[i] = gguf_cuda::ReadU32Unaligned2BDev(blk + 2 + i * 4);
+    }
+    const float factor = d * inv;
+    uint4 out0, out1;
+    out0.x = Q8RequantWord(qw[0], factor);
+    out0.y = Q8RequantWord(qw[1], factor);
+    out0.z = Q8RequantWord(qw[2], factor);
+    out0.w = Q8RequantWord(qw[3], factor);
+    out1.x = Q8RequantWord(qw[4], factor);
+    out1.y = Q8RequantWord(qw[5], factor);
+    out1.z = Q8RequantWord(qw[6], factor);
+    out1.w = Q8RequantWord(qw[7], factor);
+    uint4* dst_u4 = reinterpret_cast<uint4*>(dst_row + static_cast<int64_t>(b) * 32);
+    dst_u4[0] = out0;
+    dst_u4[1] = out1;
+  }
+}
+
+__global__ __launch_bounds__(256) void MatMulPackedQuantizeBf16RowsToInt8Kernel(
+    const __nv_bfloat16* __restrict__ a, int8_t* __restrict__ a_i8, float* __restrict__ a_scales,
+    int m, int k) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= m) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int vec_k = k >> 3;
+  const uint4* a_row = reinterpret_cast<const uint4*>(a + static_cast<int64_t>(row) * k);
+
+  float local_max = 0.0f;
+  for (int v = tid; v < vec_k; v += 256) {
+    const uint4 raw = a_row[v];
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float lo = __uint_as_float((words[i] & 0xFFFFu) << 16);
+      const float hi = __uint_as_float(words[i] & 0xFFFF0000u);
+      local_max = fmaxf(local_max, fmaxf(fabsf(lo), fabsf(hi)));
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+  }
+  __shared__ float sm[8];
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  if (lane == 0) sm[warp] = local_max;
+  __syncthreads();
+  float row_max = 0.0f;
+  if (warp == 0) {
+    row_max = lane < 8 ? sm[lane] : 0.0f;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
+    }
+    if (lane == 0) {
+      sm[0] = row_max;
+      a_scales[row] = row_max * (1.0f / 127.0f);
+    }
+  }
+  __syncthreads();
+  row_max = sm[0];
+  const float inv = row_max > 0.0f ? (127.0f / row_max) : 0.0f;
+
+  uint2* out_row = reinterpret_cast<uint2*>(a_i8 + static_cast<int64_t>(row) * k);
+  auto q_byte = [&](float f) -> uint32_t {
+    const int qi = __float2int_rn(f * inv);
+    const int8_t c = static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    return static_cast<uint32_t>(static_cast<uint8_t>(c));
+  };
+  for (int v = tid; v < vec_k; v += 256) {
+    const uint4 raw = a_row[v];
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+    uint32_t p0 = q_byte(__uint_as_float((words[0] & 0xFFFFu) << 16)) |
+                  (q_byte(__uint_as_float(words[0] & 0xFFFF0000u)) << 8) |
+                  (q_byte(__uint_as_float((words[1] & 0xFFFFu) << 16)) << 16) |
+                  (q_byte(__uint_as_float(words[1] & 0xFFFF0000u)) << 24);
+    uint32_t p1 = q_byte(__uint_as_float((words[2] & 0xFFFFu) << 16)) |
+                  (q_byte(__uint_as_float(words[2] & 0xFFFF0000u)) << 8) |
+                  (q_byte(__uint_as_float((words[3] & 0xFFFFu) << 16)) << 16) |
+                  (q_byte(__uint_as_float(words[3] & 0xFFFF0000u)) << 24);
+    out_row[v] = make_uint2(p0, p1);
+  }
+}
+
+__global__ __launch_bounds__(256) void MatMulPackedDequantInt32ToBf16Kernel(
+    const int32_t* __restrict__ c_i32, const float* __restrict__ a_scales,
+    const float* __restrict__ w_scales, __nv_bfloat16* __restrict__ out, int m, int n) {
+  const int n4 = n >> 2;
+  const int64_t total = static_cast<int64_t>(m) * n4;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (idx >= total) return;
+  const int row = static_cast<int>(idx / n4);
+  const int col4 = static_cast<int>(idx - static_cast<int64_t>(row) * n4);
+  const int4 acc = reinterpret_cast<const int4*>(c_i32)[idx];
+  const float sa = __ldg(&a_scales[row]);
+  const float4 sw = __ldg(reinterpret_cast<const float4*>(w_scales) + col4);
+  const __nv_bfloat162 b0 = __floats2bfloat162_rn(static_cast<float>(acc.x) * sa * sw.x,
+                                                  static_cast<float>(acc.y) * sa * sw.y);
+  const __nv_bfloat162 b1 = __floats2bfloat162_rn(static_cast<float>(acc.z) * sa * sw.z,
+                                                  static_cast<float>(acc.w) * sa * sw.w);
+  reinterpret_cast<uint2*>(out)[idx] =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+}
+
 int GetMatMulPackedPrefillMaxN(const MatMulPackedParams& params) {
   if (params.fp32_prefill) return std::min(kMatMulPackedPrefillNTile, params.n);
   static const bool l2_tile_enabled = [] {
@@ -2284,6 +2491,55 @@ Status DispatchMatMulPackedCuda(
     }
   }
 
+  if constexpr (std::is_same_v<CudaT, __nv_bfloat16> && std::is_same_v<OutT, __nv_bfloat16>) {
+    if (CanUseQ8_0W8A8Prefill(params, m) && scratch_w != nullptr &&
+        (reinterpret_cast<uintptr_t>(a) & 15u) == 0 && (reinterpret_cast<uintptr_t>(y) & 7u) == 0) {
+      cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+      const bool capturing =
+          cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone;
+      if (!capturing) {
+        const int n = params.n;
+        const int k = params.k;
+        const int m_int = static_cast<int>(m);
+        const int chunk_m = GetQ8_0W8A8ChunkM(n, m);
+        const size_t w_i8_bytes = Align256MatMulPacked(static_cast<size_t>(n) * k);
+        const size_t w_sc_bytes = Align256MatMulPacked(static_cast<size_t>(n) * sizeof(float));
+        const size_t a_i8_bytes = Align256MatMulPacked(static_cast<size_t>(chunk_m) * k);
+        const size_t a_sc_bytes = Align256MatMulPacked(static_cast<size_t>(chunk_m) * sizeof(float));
+        uint8_t* base = static_cast<uint8_t*>(scratch_w);
+        int8_t* w_i8 = reinterpret_cast<int8_t*>(base);
+        float* w_scales = reinterpret_cast<float*>(base + w_i8_bytes);
+        int8_t* a_i8 = reinterpret_cast<int8_t*>(base + w_i8_bytes + w_sc_bytes);
+        float* a_scales = reinterpret_cast<float*>(base + w_i8_bytes + w_sc_bytes + a_i8_bytes);
+        int32_t* c_i32 = reinterpret_cast<int32_t*>(base + w_i8_bytes + w_sc_bytes + a_i8_bytes + a_sc_bytes);
+
+        MatMulPackedQ8_0ToRowInt8Kernel<<<static_cast<unsigned int>((n + 3) / 4), 128, 0, stream>>>(
+            params.b_data, w_i8, w_scales, n, k, params.row_bytes);
+        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+
+        const int32_t i1 = 1;
+        const int32_t i0 = 0;
+        for (int row0 = 0; row0 < m_int; row0 += chunk_m) {
+          const int cur_m = std::min(chunk_m, m_int - row0);
+          const __nv_bfloat16* a_chunk = a + static_cast<int64_t>(row0) * k;
+          __nv_bfloat16* y_chunk = y + static_cast<int64_t>(row0) * n;
+          MatMulPackedQuantizeBf16RowsToInt8Kernel<<<static_cast<unsigned int>(cur_m), 256, 0, stream>>>(
+              a_chunk, a_i8, a_scales, cur_m, k);
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+          CUBLAS_RETURN_IF_ERROR(cublasGemmEx(
+              cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, cur_m, k, &i1,
+              w_i8, CUDA_R_8I, k, a_i8, CUDA_R_8I, k, &i0,
+              c_i32, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+          const int64_t total_n4 = static_cast<int64_t>(cur_m) * (n >> 2);
+          MatMulPackedDequantInt32ToBf16Kernel<<<static_cast<unsigned int>((total_n4 + 255) / 256), 256, 0, stream>>>(
+              c_i32, a_scales, w_scales, y_chunk, cur_m, n);
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+        }
+        return Status::OK();
+      }
+    }
+  }
+
   // BF16 weights with BF16 activations and F16 weights with FP16 activations already have A's dtype, so cuBLAS reads them
   // in place instead of after an identity dequantization.
   const bool direct_bf16_weights =
@@ -2444,6 +2700,18 @@ Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m
   ORT_RETURN_IF_NOT(IAllocator::CalcMemSizeForArray(count, element_bytes, &workspace_bytes) &&
                         workspace_bytes <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),
                     "MatMulPacked workspace byte size exceeds the supported address range");
+  if (CanUseQ8_0W8A8Prefill(params, m)) {
+    const int chunk_m = GetQ8_0W8A8ChunkM(params.n, m);
+    const size_t w8a8_bytes =
+        Align256MatMulPacked(static_cast<size_t>(params.n) * params.k) +
+        Align256MatMulPacked(static_cast<size_t>(params.n) * sizeof(float)) +
+        Align256MatMulPacked(static_cast<size_t>(chunk_m) * params.k) +
+        Align256MatMulPacked(static_cast<size_t>(chunk_m) * sizeof(float)) +
+        Align256MatMulPacked(static_cast<size_t>(chunk_m) * params.n * sizeof(int32_t));
+    if (w8a8_bytes > workspace_bytes) {
+      workspace_bytes = w8a8_bytes;
+    }
+  }
   return Status::OK();
 }
 

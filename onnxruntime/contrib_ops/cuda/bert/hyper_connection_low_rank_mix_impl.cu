@@ -3974,11 +3974,22 @@ __device__ __forceinline__ float2 ProjectNonfiniteDownRow(
   return sum;
 }
 
+__device__ __forceinline__ float HcFastIntToFloat(int32_t c) {
+  // Exact for |c| < 2^22; 32 * 127 * 127 = 516,128 < 4,194,304.
+  return __uint_as_float(static_cast<uint32_t>(c) + 0x4B400000u) - 12582912.0f;
+}
+
+__device__ __forceinline__ float HcFastSigmoidF32(float x) {
+  return 1.0f / (1.0f + __expf(-x));
+}
+
 // Fused INT8 TC (m16n8k32) hc8 up projection + Sigmoid + PreMix + InjectPostGate accumulation.
 // Uses up_q8's native 32-row group scales directly per k=32 MMA step: zero weight repack, zero up DRAM traffic.
-// Grid: (H / 64, (rows + 31) / 32), Block: 128 (4 warps arranged 2x2 covering 32 rows x 64 hidden cols).
+// Grid: (H / 64, (rows + 63) / 64), Block: 256 (8 warps arranged 4x2 covering 64 rows x 64 hidden cols).
+// Each 256-thread CTA doubles up_q8 reuse (2x less weight traffic & transpose work), loads 2 k=32 groups per
+// barrier (halving __syncthreads), and halves gate_accum atomicAdds.
 template <typename T, int kHidden>
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(256, 3)
     FusedHcUpPreMixInjectHc8Kernel(const int8_t* __restrict__ down_i8,
                                    const float* __restrict__ down_scale,
                                    const T* __restrict__ down,
@@ -3990,36 +4001,36 @@ __global__ void __launch_bounds__(128, 4)
                                    float* __restrict__ gate_accum,
                                    int64_t rows, int rank, float reduction_scale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  constexpr int kBM = 32;
+  constexpr int kBM = 64;
   constexpr int kBH = 64;
   constexpr int64_t kK = 4 * kHidden;
 
-  // sDown [32, 272] (8.7 KB, 16B-aligned), double-buffered sW [2][64][9] uint32 (4.6 KB),
-  // double-buffered sScale [2][64] (512 B), sDownSc [32] (128 B), sInj [32][4] (512 B). Total ~14.5 KB.
+  // sDown [64, 272] (17.4 KB), double-buffered 2-group sW [2][2][64][9] (9.2 KB),
+  // sScale [2][2][64] (1.0 KB), sDownSc [64] (256 B), sInj [64][4] (1.0 KB). Total ~28.9 KB -> 3 CTAs/SM.
   __shared__ __align__(16) int8_t sDown[kBM][272];
-  __shared__ uint32_t sW[2][kBH][9];
-  __shared__ float sScale[2][kBH];
+  __shared__ uint32_t sW[2][2][kBH][9];
+  __shared__ float sScale[2][2][kBH];
   __shared__ float sDownSc[kBM];
   __shared__ float sInj[kBM][4];
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;     // 0..3
-  const int lane = tid & 31;     // 0..31
-  const int warp_m = warp >> 1;  // 0..1 (16 rows each)
-  const int warp_n = warp & 1;   // 0..1 (32 cols each = 4 x n8)
-  const int g = lane >> 2;       // 0..7
-  const int t = lane & 3;        // 0..3
+  const int warp = tid >> 5;      // 0..7
+  const int lane = tid & 31;      // 0..31
+  const int warp_m = warp >> 1;   // 0..3 (16 rows each -> 64 rows)
+  const int warp_n = warp & 1;    // 0..1 (32 cols each = 4 x n8)
+  const int g = lane >> 2;        // 0..7
+  const int t = lane & 3;         // 0..3
 
   const int h0 = static_cast<int>(blockIdx.x) * kBH;
   const int64_t row0 = static_cast<int64_t>(blockIdx.y) * kBM;
 
-  // 1. Load entire down_i8 tile [32, rank] and down_scale[32] once into shared memory.
+  // 1. Load entire down_i8 tile [64, rank] and down_scale[64] once into shared memory.
   if (tid < kBM) {
     const int64_t rr = row0 + tid;
     sDownSc[tid] = (rr < rows) ? __ldg(&down_scale[rr]) : 0.0f;
   }
   const int vec_per_row = rank >> 4;
-  for (int idx = tid; idx < kBM * vec_per_row; idx += 128) {
+  for (int idx = tid; idx < kBM * vec_per_row; idx += 256) {
     const int r_loc = idx / vec_per_row;
     const int c_vec = (idx - r_loc * vec_per_row) << 4;
     const int64_t rr = row0 + r_loc;
@@ -4027,9 +4038,7 @@ __global__ void __launch_bounds__(128, 4)
                                 : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sDown[r_loc][c_vec]) = v;
   }
-  if (tid < kBM * 4) {
-    sInj[tid >> 2][tid & 3] = 0.0f;
-  }
+  sInj[tid >> 2][tid & 3] = 0.0f;
   __syncthreads();
 
   const int r_loc0 = warp_m * 16 + g;
@@ -4040,68 +4049,80 @@ __global__ void __launch_bounds__(128, 4)
   const float ds_b = sDownSc[r_loc1];
   const int num_groups = rank >> 5;
 
-  // Coalesced 4x4 byte-perm loader for one k=32 x 64-col weight tile into sW[buf].
-  const int rg = tid >> 4;  // 0..7 (4 consecutive k rows)
-  const int cg = tid & 15;  // 0..15 (4 consecutive cols)
-  auto load_w_tile = [&](int buf, int64_t col0, int grp) {
-    const int64_t k_base = static_cast<int64_t>(grp) * 32 + rg * 4;
-    const int64_t c_base = col0 + cg * 4;
-    const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t*>(up_q8 + (k_base + 0) * kK + c_base));
-    const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t*>(up_q8 + (k_base + 1) * kK + c_base));
-    const uint32_t w2 = __ldg(reinterpret_cast<const uint32_t*>(up_q8 + (k_base + 2) * kK + c_base));
-    const uint32_t w3 = __ldg(reinterpret_cast<const uint32_t*>(up_q8 + (k_base + 3) * kK + c_base));
-    const uint32_t p0 = __byte_perm(w0, w1, 0x5140);
-    const uint32_t p1 = __byte_perm(w2, w3, 0x5140);
-    const uint32_t p2 = __byte_perm(w0, w1, 0x7362);
-    const uint32_t p3 = __byte_perm(w2, w3, 0x7362);
-    sW[buf][cg * 4 + 0][rg] = __byte_perm(p0, p1, 0x5410);
-    sW[buf][cg * 4 + 1][rg] = __byte_perm(p0, p1, 0x7632);
-    sW[buf][cg * 4 + 2][rg] = __byte_perm(p2, p3, 0x5410);
-    sW[buf][cg * 4 + 3][rg] = __byte_perm(p2, p3, 0x7632);
-    if (tid < kBH) {
-      sScale[buf][tid] = __half2float(__ldg(&up_scale_f16[static_cast<int64_t>(grp) * kK + col0 + tid]));
+  // Coalesced 4x4 byte-perm loader for TWO consecutive k=32 x 64-col weight tiles into sW[buf][0..1].
+  const int sub_g = tid >> 7;        // 0 or 1 (which of the two k=32 groups)
+  const int local_tid = tid & 127;   // 0..127
+  const int rg = local_tid >> 4;     // 0..7 (4 consecutive k rows)
+  const int cg = local_tid & 15;     // 0..15 (4 consecutive cols)
+  auto load_w_pair = [&](int buf, int64_t col0, int grp_pair) {
+    const int grp = grp_pair * 2 + sub_g;
+    if (grp < num_groups) {
+      const int64_t k_base = static_cast<int64_t>(grp) * 32 + rg * 4;
+      const int64_t c_base = col0 + cg * 4;
+      const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t*>(up_q8 + (k_base + 0) * kK + c_base));
+      const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t*>(up_q8 + (k_base + 1) * kK + c_base));
+      const uint32_t w2 = __ldg(reinterpret_cast<const uint32_t*>(up_q8 + (k_base + 2) * kK + c_base));
+      const uint32_t w3 = __ldg(reinterpret_cast<const uint32_t*>(up_q8 + (k_base + 3) * kK + c_base));
+      const uint32_t p0 = __byte_perm(w0, w1, 0x5140);
+      const uint32_t p1 = __byte_perm(w2, w3, 0x5140);
+      const uint32_t p2 = __byte_perm(w0, w1, 0x7362);
+      const uint32_t p3 = __byte_perm(w2, w3, 0x7362);
+      sW[buf][sub_g][cg * 4 + 0][rg] = __byte_perm(p0, p1, 0x5410);
+      sW[buf][sub_g][cg * 4 + 1][rg] = __byte_perm(p0, p1, 0x7632);
+      sW[buf][sub_g][cg * 4 + 2][rg] = __byte_perm(p2, p3, 0x5410);
+      sW[buf][sub_g][cg * 4 + 3][rg] = __byte_perm(p2, p3, 0x7632);
+      if (local_tid < kBH) {
+        sScale[buf][sub_g][local_tid] =
+            __half2float(__ldg(&up_scale_f16[static_cast<int64_t>(grp) * kK + col0 + local_tid]));
+      }
     }
   };
 
   float pre_sum[4][4] = {{0}};
   float inj_a[4] = {0.f, 0.f, 0.f, 0.f};
   float inj_b[4] = {0.f, 0.f, 0.f, 0.f};
+  const int num_pairs = (num_groups + 1) >> 1;
 
-  // 2. Loop over all 4 branches, double-buffering sW across k=32 groups (1 __syncthreads per group).
+  // 2. Loop over all 4 branches, double-buffering sW across k=64 group pairs (1 __syncthreads per 64 K).
 #pragma unroll
   for (int b = 0; b < 4; ++b) {
     const int64_t col0 = static_cast<int64_t>(b) * kHidden + h0;
     float acc_up[4][4] = {{0}};
 
-    load_w_tile(0, col0, 0);
+    load_w_pair(0, col0, 0);
     __syncthreads();
 
-    for (int grp = 0; grp < num_groups; ++grp) {
-      const int cur = grp & 1;
-      if (grp + 1 < num_groups) {
-        load_w_tile(cur ^ 1, col0, grp + 1);
+    for (int gp = 0; gp < num_pairs; ++gp) {
+      const int cur = gp & 1;
+      if (gp + 1 < num_pairs) {
+        load_w_pair(cur ^ 1, col0, gp + 1);
       }
 
-      const int k_off = grp * 32;
-      const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sDown[r_loc0][k_off + 4 * t]);
-      const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sDown[r_loc1][k_off + 4 * t]);
-      const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sDown[r_loc0][k_off + 4 * t + 16]);
-      const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sDown[r_loc1][k_off + 4 * t + 16]);
+#pragma unroll
+      for (int sg = 0; sg < 2; ++sg) {
+        const int grp = gp * 2 + sg;
+        if (grp >= num_groups) break;
+        const int k_off = grp * 32;
+        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sDown[r_loc0][k_off + 4 * t]);
+        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sDown[r_loc1][k_off + 4 * t]);
+        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sDown[r_loc0][k_off + 4 * t + 16]);
+        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sDown[r_loc1][k_off + 4 * t + 16]);
 
 #pragma unroll
-      for (int n = 0; n < 4; ++n) {
-        const int n_col = warp_n * 32 + n * 8;
-        const uint32_t b0 = sW[cur][n_col + g][t];
-        const uint32_t b1 = sW[cur][n_col + g][t + 4];
-        const float ws0 = sScale[cur][n_col + 2 * t];
-        const float ws1 = sScale[cur][n_col + 2 * t + 1];
+        for (int n = 0; n < 4; ++n) {
+          const int n_col = warp_n * 32 + n * 8;
+          const uint32_t b0 = sW[cur][sg][n_col + g][t];
+          const uint32_t b1 = sW[cur][sg][n_col + g][t + 4];
+          const float ws0 = sScale[cur][sg][n_col + 2 * t];
+          const float ws1 = sScale[cur][sg][n_col + 2 * t + 1];
 
-        int32_t d[4] = {0, 0, 0, 0};
-        MmaS8M16N8K32(d, a0, a1, a2, a3, b0, b1);
-        acc_up[n][0] = fmaf(static_cast<float>(d[0]), ws0, acc_up[n][0]);
-        acc_up[n][1] = fmaf(static_cast<float>(d[1]), ws1, acc_up[n][1]);
-        acc_up[n][2] = fmaf(static_cast<float>(d[2]), ws0, acc_up[n][2]);
-        acc_up[n][3] = fmaf(static_cast<float>(d[3]), ws1, acc_up[n][3]);
+          int32_t d[4] = {0, 0, 0, 0};
+          MmaS8M16N8K32(d, a0, a1, a2, a3, b0, b1);
+          acc_up[n][0] = fmaf(HcFastIntToFloat(d[0]), ws0, acc_up[n][0]);
+          acc_up[n][1] = fmaf(HcFastIntToFloat(d[1]), ws1, acc_up[n][1]);
+          acc_up[n][2] = fmaf(HcFastIntToFloat(d[2]), ws0, acc_up[n][2]);
+          acc_up[n][3] = fmaf(HcFastIntToFloat(d[3]), ws1, acc_up[n][3]);
+        }
       }
       __syncthreads();
     }
@@ -4131,8 +4152,8 @@ __global__ void __launch_bounds__(128, 4)
         const float2 up = isfinite(ds_a)
                               ? make_float2(acc_up[n][0] * ds_a, acc_up[n][1] * ds_a)
                               : ProjectNonfiniteDownRow(down + row_a * rank, up_q8, up_scale_f16, rank, kK, k_idx);
-        const float g0 = Rnd<T>(SigmoidF32(Rnd<T>(up.x)));
-        const float g1 = Rnd<T>(SigmoidF32(Rnd<T>(up.y)));
+        const float g0 = Rnd<T>(HcFastSigmoidF32(Rnd<T>(up.x)));
+        const float g1 = Rnd<T>(HcFastSigmoidF32(Rnd<T>(up.y)));
         pre_sum[n][0] = fmaf(hv0, g0, pre_sum[n][0]);
         pre_sum[n][1] = fmaf(hv1, g1, pre_sum[n][1]);
         inj_a[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_a[0]));
@@ -4155,8 +4176,8 @@ __global__ void __launch_bounds__(128, 4)
         const float2 up = isfinite(ds_b)
                               ? make_float2(acc_up[n][2] * ds_b, acc_up[n][3] * ds_b)
                               : ProjectNonfiniteDownRow(down + row_b * rank, up_q8, up_scale_f16, rank, kK, k_idx);
-        const float g2 = Rnd<T>(SigmoidF32(Rnd<T>(up.x)));
-        const float g3 = Rnd<T>(SigmoidF32(Rnd<T>(up.y)));
+        const float g2 = Rnd<T>(HcFastSigmoidF32(Rnd<T>(up.x)));
+        const float g3 = Rnd<T>(HcFastSigmoidF32(Rnd<T>(up.y)));
         pre_sum[n][2] = fmaf(hv0, g2, pre_sum[n][2]);
         pre_sum[n][3] = fmaf(hv1, g3, pre_sum[n][3]);
         inj_b[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_b[0]));
@@ -4278,13 +4299,13 @@ Status LaunchHyperConnectionLowRankMixFusedHc8Up(cudaStream_t stream,
         down, down_i8, down_sc, rows, rank);
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-    const dim3 grid(static_cast<unsigned>(config.hidden / 64), static_cast<unsigned>((rows + 31) / 32));
+    const dim3 grid(static_cast<unsigned>(config.hidden / 64), static_cast<unsigned>((rows + 63) / 64));
     if (config.hidden == 2048) {
-      FusedHcUpPreMixInjectHc8Kernel<T, 2048><<<grid, 128, 0, stream>>>(
+      FusedHcUpPreMixInjectHc8Kernel<T, 2048><<<grid, 256, 0, stream>>>(
           down_i8, down_sc, down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
           hn, tensors.inject_weight, tensors.pre_output, gate_accum, rows, rank, config.reduction_scale);
     } else {
-      FusedHcUpPreMixInjectHc8Kernel<T, 2560><<<grid, 128, 0, stream>>>(
+      FusedHcUpPreMixInjectHc8Kernel<T, 2560><<<grid, 256, 0, stream>>>(
           down_i8, down_sc, down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
           hn, tensors.inject_weight, tensors.pre_output, gate_accum, rows, rank, config.reduction_scale);
     }

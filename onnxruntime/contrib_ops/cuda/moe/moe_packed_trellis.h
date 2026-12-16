@@ -40,7 +40,10 @@ Status LaunchMoEPackedExl3Tiles(
     const uint8_t* const* up_ptrs = nullptr,
     const uint8_t* const* down_ptrs = nullptr,
     bool use_prefill_tiles = false,
-    bool use_prefill_64 = false);
+    bool use_prefill_64 = false,
+    bool use_prefill_128 = false,
+    void* prefill_act_ws = nullptr,
+    size_t prefill_act_ws_bytes = 0);
 
 template <typename CudaT>
 Status LaunchMoEPackedCptcTiles(
@@ -60,7 +63,10 @@ Status LaunchMoEPackedCptcTiles(
     const uint8_t* const* up_ptrs = nullptr,
     const uint8_t* const* down_ptrs = nullptr,
     bool use_prefill_tiles = false,
-    bool use_prefill_64 = false);
+    bool use_prefill_64 = false,
+    bool use_prefill_128 = false,
+    void* prefill_act_ws = nullptr,
+    size_t prefill_act_ws_bytes = 0);
 #else
 inline bool MoEPackedExl3Supported(const MoEPackedParams&) { return false; }
 inline bool MoEPackedCptcSupported(const MoEPackedParams&) { return false; }

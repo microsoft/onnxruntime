@@ -55,6 +55,8 @@ struct MatMulPackedParams {
   bool fp32_prefill{false};
   bool is_bf16{false};
   int l2_cache_bytes{0};
+  int sm_arch{0};
+  bool deterministic{false};
   // Fused input FastWalshHadamard (input_hadamard_block_size == 1024) applied by the PTQ1_0 fast-path quantizers;
   // signs may be null. Other paths receive an already-transformed A and leave these unset.
   int input_hadamard_block{0};

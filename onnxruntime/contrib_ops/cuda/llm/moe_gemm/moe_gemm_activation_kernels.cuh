@@ -213,6 +213,123 @@ __global__ void doActivationKernel(T* output, const GemmOutputType* gemm_result,
 
   const int64_t num_valid_tokens = expert_first_token_offset[num_experts_per_node];
 
+  // Fast path when inter_size / ACTIVATION_ELEM_PER_THREAD == 64 (e.g. Qwen4 inter_size=512 with NVFP4 8 elems/thread)
+  // and blockDim.x == 256: put all 256 threads to work (4 tokens per CTA, 2 warps per token, zero idle threads),
+  // use vectorized 2x uint4 loads for interleaved [gate, up], and track expert index in O(1) over contiguous slices.
+  if (blockDim.x == 256 && (inter_size / ACTIVATION_ELEM_PER_THREAD) == 64 && padded_inter_size == inter_size &&
+      bias_ptr == nullptr && gated && activation_params.swiglu_fusion == 1 && sizeof(GemmOutputType) == 2 &&
+      ACTIVATION_ELEM_PER_THREAD == 8) {
+    const int64_t sub_tok = tid >> 6;     // 0..3 (uniform across each 2-warp pair)
+    const int64_t elem_index = tid & 63;  // 0..63 (preserves lane^1 pairing for NVFP4 VecSize=16)
+    const int64_t tokens_per_cta = ((num_valid_tokens + gridDim.x - 1) / gridDim.x + 3) & ~int64_t{3};
+    const int64_t t_begin = static_cast<int64_t>(blockIdx.x) * tokens_per_cta;
+    const int64_t t_end = (t_begin + tokens_per_cta < num_valid_tokens) ? (t_begin + tokens_per_cta) : num_valid_tokens;
+    int64_t expert = 0;
+    int64_t exp_start = 0;
+    int64_t exp_end = num_valid_tokens;
+    const bool need_expert = IsNVFP4 || IsMXFP8 || use_per_expert_act_scale;
+    if (need_expert && t_begin + sub_tok < t_end) {
+      expert = findTotalEltsLessThanTarget(expert_first_token_offset, num_experts_per_node, t_begin + sub_tok + 1) - 1;
+      exp_start = expert_first_token_offset[expert];
+      exp_end = expert_first_token_offset[expert + 1];
+    }
+    using ComputeElem = cutlass::Array<float, ACTIVATION_ELEM_PER_THREAD>;
+    ActFn<ComputeElem> fn{};
+    constexpr bool IsSiLu = std::is_same_v<ActFn<float>, cutlass::epilogue::thread::SiLu<float>>;
+    const bool use_custom_swiglu = IsSiLu &&
+                                   (activation_params.is_situ || activation_params.alpha != 1.0f ||
+                                    activation_params.beta != 0.0f || isfinite(activation_params.limit));
+    using OutputElem = std::conditional_t<IsNVFP4, uint32_t,
+                                          std::conditional_t<IsMXFP8, uint64_t, cutlass::Array<T, ACTIVATION_ELEM_PER_THREAD>>>;
+    for (int64_t token = t_begin + sub_tok; token < t_end; token += 4) {
+      if (need_expert) {
+        while (token >= exp_end && expert + 1 < num_experts_per_node) {
+          ++expert;
+          exp_start = exp_end;
+          exp_end = expert_first_token_offset[expert + 1];
+        }
+      }
+      const size_t act_scale_idx = use_per_expert_act_scale ? static_cast<size_t>(expert) : 0;
+      const float quant_scale = fp8_quant ? fp8_quant[act_scale_idx] : 1.f;
+      const float global_scale_val = fc2_act_global_scale ? fc2_act_global_scale[act_scale_idx] : 1.0f;
+
+      const uint4* v_src = reinterpret_cast<const uint4*>(gemm_result + token * inter_size * 2) + elem_index * 2;
+      const uint4 r0 = v_src[0];
+      const uint4 r1 = v_src[1];
+      const uint32_t words[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+      ComputeElem gate_part;
+      ComputeElem linear_part;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if constexpr (std::is_same_v<GemmOutputType, __nv_bfloat16>) {
+          const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[i]));
+          gate_part[i] = f2.x;
+          linear_part[i] = f2.y;
+        } else if constexpr (std::is_same_v<GemmOutputType, half>) {
+          const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&words[i]));
+          gate_part[i] = f2.x;
+          linear_part[i] = f2.y;
+        } else {
+          const auto* pair = reinterpret_cast<const GemmOutputType*>(&words[i]);
+          gate_part[i] = static_cast<float>(pair[0]);
+          linear_part[i] = static_cast<float>(pair[1]);
+        }
+      }
+
+      ComputeElem gate_act;
+      if (use_custom_swiglu) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float g = gate_part[i];
+          float l = linear_part[i];
+          if (activation_params.is_situ) {
+            const float bg = activation_params.alpha;
+            const float bu = activation_params.beta;
+            const float act_g = (bg * tanhf(g / bg)) * (1.0f / (1.0f + __expf(-g)));
+            const float act_u = (bu > 0.0f) ? (bu * tanhf(l / bu)) : l;
+            gate_act[i] = act_g * act_u;
+            continue;
+          }
+          if (isfinite(activation_params.limit) && !activation_params.swiglu_limit_after_activation) {
+            g = fminf(g, activation_params.limit);
+          }
+          const float sigmoid = 1.0f / (1.0f + __expf(-activation_params.alpha * g));
+          if (isfinite(activation_params.limit)) {
+            l = fminf(fmaxf(l, -activation_params.limit), activation_params.limit);
+          }
+          l += activation_params.beta;
+          const bool silu_limit_is_zero = (activation_params.alpha > 0.0f && g == -CUDART_INF_F) ||
+                                          (activation_params.alpha < 0.0f && g == CUDART_INF_F);
+          float activated = silu_limit_is_zero ? 0.0f : g * sigmoid;
+          if (activation_params.swiglu_limit_after_activation) {
+            activated = fminf(activated, activation_params.limit);
+          }
+          gate_act[i] = activated * l;
+        }
+      } else {
+        gate_act = fn(gate_part);
+        if constexpr (IsSiLu) {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            if (gate_part[i] == -CUDART_INF_F) gate_act[i] = 0.0f;
+          }
+        }
+        gate_act = gate_act * linear_part;
+      }
+
+      auto post_act_val = gate_act * quant_scale;
+      auto* output_vec = reinterpret_cast<OutputElem*>(safe_inc_ptr(output, token * inter_size));
+      if constexpr (IsNVFP4 || IsMXFP8) {
+        auto res = quantizePackedFPXValue<GemmOutputType, T, ComputeElem, VecSize>(
+            post_act_val, global_scale_val, exp_start, expert, token, elem_index, inter_size, fc2_act_sf_flat,
+            IsNVFP4 ? TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4
+                    : TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX);
+        output_vec[elem_index] = res;
+      } else {
+        output_vec[elem_index] = arrayConvert<ComputeElem, OutputElem>(post_act_val);
+      }
+    }
+  } else {
   for (int64_t token = blockIdx.x; token < num_valid_tokens; token += gridDim.x) {
     size_t gemm_result_offset = token * inter_size * gated_size_mul;
     size_t output_offset = token * inter_size;
@@ -366,6 +483,7 @@ __global__ void doActivationKernel(T* output, const GemmOutputType* gemm_result,
       }
     }
   }
+  }  // end else (general doActivationKernel path)
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.launch_dependents;");

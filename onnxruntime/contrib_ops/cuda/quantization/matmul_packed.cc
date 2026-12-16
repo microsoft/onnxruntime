@@ -321,6 +321,8 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   params.ggml_type = static_cast<int>(ggml_type_);
   params.activation_type = activation_type_;
   params.l2_cache_bytes = GetDeviceProp().l2CacheSize;
+  params.sm_arch = GetDeviceProp().major * 10 + GetDeviceProp().minor;
+  params.deterministic = context->GetUseDeterministicCompute();
   params.softcap = softcap_;
   params.output_float = output_float;
   params.bf16_tc_supported = bf16_tc_supported_;
