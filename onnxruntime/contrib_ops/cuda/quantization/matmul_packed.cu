@@ -1590,12 +1590,8 @@ void LaunchMatMulPackedBf16PrefillDequant(
 inline size_t Align256MatMulPacked(size_t v) { return (v + 255u) & ~size_t{255u}; }
 
 inline bool CanUseQ8_0W8A8Prefill(const MatMulPackedParams& params, int64_t m) {
-  static const int env_w8a8 = []() {
-    const char* v = std::getenv("ORT_MATMUL_PACKED_Q8_W8A8_PREFILL");
-    return v != nullptr ? std::atoi(v) : 1;
-  }();
   constexpr int kW8A8MaxK = static_cast<int>(std::numeric_limits<int32_t>::max() / (127 * 127));
-  return env_w8a8 != 0 && params.sm_arch == 120 && params.is_bf16 &&
+  return params.q8_w8a8_prefill && !params.is_capturing && params.sm_arch == 120 && params.is_bf16 &&
          params.ggml_type == gguf_quant::kGgmlTypeQ8_0 && !params.fp32_prefill &&
          !params.output_float && !params.deterministic && params.global_scale == nullptr &&
          params.activation_type == 0 && m >= 512 && params.n % 16 == 0 && params.k % 64 == 0 &&
@@ -1605,7 +1601,8 @@ inline bool CanUseQ8_0W8A8Prefill(const MatMulPackedParams& params, int64_t m) {
 
 inline int GetQ8_0W8A8ChunkM(int n, int64_t m) {
   constexpr size_t kMaxCBytes = 128u * 1024u * 1024u;
-  const int max_c_rows = std::max(256, static_cast<int>(kMaxCBytes / (static_cast<size_t>(n) * sizeof(int32_t))));
+  const int64_t max_c_rows =
+      std::max<int64_t>(1, static_cast<int64_t>(kMaxCBytes / (static_cast<size_t>(n) * sizeof(int32_t))));
   return static_cast<int>(std::min<int64_t>(m, max_c_rows));
 }
 
@@ -1647,10 +1644,12 @@ __global__ __launch_bounds__(128) void MatMulPackedQ8_0ToRowInt8Kernel(
   float cache_d[4];
 
   float local_max = 0.0f;
+  bool local_nonfinite = false;
   int ci = 0;
   for (int b = lane; b < num_blocks; b += 32) {
     const uint8_t* blk = row_ptr + static_cast<int64_t>(b) * 34;
     const float d = gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(blk));
+    if (!isfinite(d)) local_nonfinite = true;
     int bmax = 0;
     uint32_t qw[8];
 #pragma unroll
@@ -1667,14 +1666,17 @@ __global__ __launch_bounds__(128) void MatMulPackedQ8_0ToRowInt8Kernel(
       ++ci;
     }
   }
+  const bool row_nonfinite = __any_sync(0xffffffffu, local_nonfinite);
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
   }
+  const bool valid = (!row_nonfinite && local_max > 0.0f && isfinite(local_max));
   if (lane == 0) {
-    w_scales[row] = local_max * (1.0f / 127.0f);
+    w_scales[row] = row_nonfinite ? __int_as_float(0x7fc00000) : (valid ? (local_max * (1.0f / 127.0f)) : 0.0f);
   }
-  const float inv = local_max > 0.0f ? (127.0f / local_max) : 0.0f;
+  const float inv = valid ? (127.0f / local_max) : 0.0f;
+  const bool inv_overflows = valid && !isfinite(inv);
   int8_t* dst_row = w_i8 + static_cast<int64_t>(row) * k;
 
   ci = 0;
@@ -1692,7 +1694,7 @@ __global__ __launch_bounds__(128) void MatMulPackedQ8_0ToRowInt8Kernel(
 #pragma unroll
       for (int i = 0; i < 8; ++i) qw[i] = gguf_cuda::ReadU32Unaligned2BDev(blk + 2 + i * 4);
     }
-    const float factor = d * inv;
+    const float factor = valid ? (inv_overflows ? (__fdiv_rn(d, local_max) * 127.0f) : (d * inv)) : 0.0f;
     uint4 out0, out1;
     out0.x = Q8RequantWord(qw[0], factor);
     out0.y = Q8RequantWord(qw[1], factor);
@@ -1717,7 +1719,11 @@ __global__ __launch_bounds__(256) void MatMulPackedQuantizeBf16RowsToInt8Kernel(
   const int vec_k = k >> 3;
   const uint4* a_row = reinterpret_cast<const uint4*>(a + static_cast<int64_t>(row) * k);
 
+  __shared__ float sm[8];
+  __shared__ int sm_nonfinite[8];
+
   float local_max = 0.0f;
+  bool local_nonfinite = false;
   for (int v = tid; v < vec_k; v += 256) {
     const uint4 raw = a_row[v];
     const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -1725,37 +1731,49 @@ __global__ __launch_bounds__(256) void MatMulPackedQuantizeBf16RowsToInt8Kernel(
     for (int i = 0; i < 4; ++i) {
       const float lo = __uint_as_float((words[i] & 0xFFFFu) << 16);
       const float hi = __uint_as_float(words[i] & 0xFFFF0000u);
+      if (!isfinite(lo) || !isfinite(hi)) local_nonfinite = true;
       local_max = fmaxf(local_max, fmaxf(fabsf(lo), fabsf(hi)));
     }
   }
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const bool warp_nonfinite = __any_sync(0xffffffffu, local_nonfinite);
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
   }
-  __shared__ float sm[8];
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  if (lane == 0) sm[warp] = local_max;
+  if (lane == 0) {
+    sm[warp] = local_max;
+    sm_nonfinite[warp] = warp_nonfinite ? 1 : 0;
+  }
   __syncthreads();
   float row_max = 0.0f;
   if (warp == 0) {
     row_max = lane < 8 ? sm[lane] : 0.0f;
+    const int nf = lane < 8 ? sm_nonfinite[lane] : 0;
+    const bool any_nf = __any_sync(0xffffffffu, nf != 0);
 #pragma unroll
     for (int off = 4; off > 0; off >>= 1) {
       row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
     }
     if (lane == 0) {
       sm[0] = row_max;
-      a_scales[row] = row_max * (1.0f / 127.0f);
+      sm_nonfinite[0] = any_nf ? 1 : 0;
+      const bool valid_row = (!any_nf && row_max > 0.0f && isfinite(row_max));
+      a_scales[row] = any_nf ? __int_as_float(0x7fc00000) : (valid_row ? (row_max * (1.0f / 127.0f)) : 0.0f);
     }
   }
   __syncthreads();
   row_max = sm[0];
-  const float inv = row_max > 0.0f ? (127.0f / row_max) : 0.0f;
+  const bool row_nonfinite = (sm_nonfinite[0] != 0);
+  const bool valid = (!row_nonfinite && row_max > 0.0f && isfinite(row_max));
+  const float inv = valid ? (127.0f / row_max) : 0.0f;
+  const bool inv_overflows = valid && !isfinite(inv);
 
   uint2* out_row = reinterpret_cast<uint2*>(a_i8 + static_cast<int64_t>(row) * k);
   auto q_byte = [&](float f) -> uint32_t {
-    const int qi = __float2int_rn(f * inv);
+    if (!valid) return 0u;
+    const int qi = __float2int_rn(inv_overflows ? (__fdiv_rn(f, row_max) * 127.0f) : (f * inv));
     const int8_t c = static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
     return static_cast<uint32_t>(static_cast<uint8_t>(c));
   };
@@ -2494,10 +2512,7 @@ Status DispatchMatMulPackedCuda(
   if constexpr (std::is_same_v<CudaT, __nv_bfloat16> && std::is_same_v<OutT, __nv_bfloat16>) {
     if (CanUseQ8_0W8A8Prefill(params, m) && scratch_w != nullptr &&
         (reinterpret_cast<uintptr_t>(a) & 15u) == 0 && (reinterpret_cast<uintptr_t>(y) & 7u) == 0) {
-      cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-      const bool capturing =
-          cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone;
-      if (!capturing) {
+      {
         const int n = params.n;
         const int k = params.k;
         const int m_int = static_cast<int>(m);

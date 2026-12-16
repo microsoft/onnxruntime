@@ -82,14 +82,16 @@ template <typename CudaT>
 inline Status LaunchMoEPackedExl3Tiles(
     cudaStream_t, const CudaT*, const uint8_t*, const uint8_t*, const uint8_t*, const int*, const MoEPackedTile*,
     const int*, int, const MoEPackedParams&, CudaT*, CudaT*, const uint8_t* const* = nullptr,
-    const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false) {
+    const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false,
+    bool = false, void* = nullptr, size_t = 0) {
   return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "MoEPacked trellis experts require onnxruntime_USE_TRELLIS=ON");
 }
 template <typename CudaT>
 inline Status LaunchMoEPackedCptcTiles(
     cudaStream_t, const CudaT*, const uint8_t*, const uint8_t*, const uint8_t*, const int*, const MoEPackedTile*,
     const int*, int, const MoEPackedParams&, CudaT*, CudaT*, const uint8_t* const* = nullptr,
-    const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false) {
+    const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false,
+    bool = false, void* = nullptr, size_t = 0) {
   return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "MoEPacked CPTC experts require onnxruntime_USE_TRELLIS=ON");
 }
 #endif

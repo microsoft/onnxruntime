@@ -5617,8 +5617,10 @@ Status DispatchMoEPackedCuda(
   const bool use_prefill_tiles = use_tensor_cores && (total_routes > decode_max_routes);
   // 32/64-route chunked-K EXL3 prefill kernel pays off once average routes per expert approaches a full 8-route tile.
   const bool use_exl3_prefill_tiles = is_exl3 && (total_routes >= std::max(256, params.num_experts * 6));
-  static const int prefill_tile64_min_routes =
-      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES", 2048);
+  const int prefill_tile64_min_routes = []() {
+    static const int v = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES", 2048);
+    return v;
+  }();
   static const int trellis_prefill_128_min_routes =
       ParseEnvironmentVariableWithDefault<int>("ORT_MOE_TRELLIS_PREFILL_128_MIN_ROUTES", 8192);
   const bool use_exl3_prefill_64 =
@@ -7783,7 +7785,10 @@ Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_byt
                                gguf_quant::IsCptcMoEType(params.down_type) && params.up_type == params.gate_type;
   const bool is_exl3_pipe_ws = gguf_quant::IsExl3MoEType(params.gate_type) &&
                                gguf_quant::IsExl3MoEType(params.down_type) && params.up_type == params.gate_type;
-  if (total_routes >= 2048 && (is_cptc_pipe_ws || is_exl3_pipe_ws) && (params.inter_size % 128) == 0) {
+  static const int prefill_tile64_min_routes =
+      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES", 2048);
+  if (prefill_tile64_min_routes > 0 && total_routes >= static_cast<size_t>(prefill_tile64_min_routes) &&
+      (is_cptc_pipe_ws || is_exl3_pipe_ws) && (params.inter_size % 128) == 0) {
     const size_t launch_tiles_64 =
         std::min<size_t>((total_routes + 63) / 64 + static_cast<size_t>(params.num_experts), total_routes);
     const size_t act_elem_bytes = is_exl3_pipe_ws ? sizeof(half) : size_t{1};

@@ -3979,10 +3979,6 @@ __device__ __forceinline__ float HcFastIntToFloat(int32_t c) {
   return __uint_as_float(static_cast<uint32_t>(c) + 0x4B400000u) - 12582912.0f;
 }
 
-__device__ __forceinline__ float HcFastSigmoidF32(float x) {
-  return 1.0f / (1.0f + __expf(-x));
-}
-
 // Fused INT8 TC (m16n8k32) hc8 up projection + Sigmoid + PreMix + InjectPostGate accumulation.
 // Uses up_q8's native 32-row group scales directly per k=32 MMA step: zero weight repack, zero up DRAM traffic.
 // Grid: (H / 64, (rows + 63) / 64), Block: 256 (8 warps arranged 4x2 covering 64 rows x 64 hidden cols).
@@ -4152,8 +4148,8 @@ __global__ void __launch_bounds__(256, 3)
         const float2 up = isfinite(ds_a)
                               ? make_float2(acc_up[n][0] * ds_a, acc_up[n][1] * ds_a)
                               : ProjectNonfiniteDownRow(down + row_a * rank, up_q8, up_scale_f16, rank, kK, k_idx);
-        const float g0 = Rnd<T>(HcFastSigmoidF32(Rnd<T>(up.x)));
-        const float g1 = Rnd<T>(HcFastSigmoidF32(Rnd<T>(up.y)));
+        const float g0 = Rnd<T>(SigmoidF32(Rnd<T>(up.x)));
+        const float g1 = Rnd<T>(SigmoidF32(Rnd<T>(up.y)));
         pre_sum[n][0] = fmaf(hv0, g0, pre_sum[n][0]);
         pre_sum[n][1] = fmaf(hv1, g1, pre_sum[n][1]);
         inj_a[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_a[0]));
@@ -4176,8 +4172,8 @@ __global__ void __launch_bounds__(256, 3)
         const float2 up = isfinite(ds_b)
                               ? make_float2(acc_up[n][2] * ds_b, acc_up[n][3] * ds_b)
                               : ProjectNonfiniteDownRow(down + row_b * rank, up_q8, up_scale_f16, rank, kK, k_idx);
-        const float g2 = Rnd<T>(HcFastSigmoidF32(Rnd<T>(up.x)));
-        const float g3 = Rnd<T>(HcFastSigmoidF32(Rnd<T>(up.y)));
+        const float g2 = Rnd<T>(SigmoidF32(Rnd<T>(up.x)));
+        const float g3 = Rnd<T>(SigmoidF32(Rnd<T>(up.y)));
         pre_sum[n][2] = fmaf(hv0, g2, pre_sum[n][2]);
         pre_sum[n][3] = fmaf(hv1, g3, pre_sum[n][3]);
         inj_b[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_b[0]));
