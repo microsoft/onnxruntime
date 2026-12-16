@@ -45,6 +45,15 @@ static void SwitchDimsNchwNhwc(TensorShapeVector& dims, bool from_nchw_to_nhwc) 
     dims.pop_back();
   }
 }
+
+// A ceil-mode window may extend beyond the explicitly padded input.
+static int64_t CountPaddedPoolElements(int64_t output_index, int64_t stride,
+                                      int64_t kernel_size, int64_t input_size,
+                                      int64_t pad_head, int64_t pad_tail) {
+  const int64_t start = output_index * stride - pad_head;
+  return std::min(kernel_size, input_size + pad_tail - start);
+}
+
 template <typename T8Bits, typename PoolType>
 struct QLinearPool1DTask final {
   const float* X_data;
@@ -85,7 +94,8 @@ struct QLinearPool1DTask final {
         PoolType::Process(x_d[h], Yh, pool_context_);
       }
       if (pool_attrs_.count_include_pad) {
-        PoolType::Finalize(kernel_shape[0], Yh, pool_context_);
+        const int64_t count = CountPaddedPoolElements(ph, stride_h, kernel_shape[0], height, pads[0], pads[1]);
+        PoolType::Finalize(count, Yh, pool_context_);
       } else {
         PoolType::Finalize(hend - hstart, Yh, pool_context_);
       }
@@ -147,7 +157,11 @@ struct QLinearPoolNhwc1DTask final {
         }
       }
 
-      int64_t element_count = (pool_attrs_.count_include_pad) ? kernel_shape[0] : hend - hstart;
+      int64_t element_count = hend - hstart;
+      if (pool_attrs_.count_include_pad) {
+        element_count =
+            CountPaddedPoolElements(ph, stride_h, kernel_shape[0], height, pads[0], pads[1]);
+      }
       for (int64_t c = 0; c < channels; ++c) {
         PoolType::Finalize(element_count, Yh[onnxruntime::narrow<size_t>(c)], pool_context_);
         y_d[phc + c] = quantize_value(Yh[onnxruntime::narrow<size_t>(c)], y_scale, y_zero_point);
@@ -207,7 +221,9 @@ struct QLinearPool2DTask final {
           }
         }
         if (pool_attrs_.count_include_pad) {
-          PoolType::Finalize(kernel_shape[0] * kernel_shape[1], Yh, pool_context_);
+          const int64_t count = CountPaddedPoolElements(ph, stride_h, kernel_shape[0], height, pads[0], pads[2]) *
+                                CountPaddedPoolElements(pw, stride_w, kernel_shape[1], width, pads[1], pads[3]);
+          PoolType::Finalize(count, Yh, pool_context_);
         } else {
           PoolType::Finalize((hend - hstart) * (wend - wstart), Yh, pool_context_);
         }
@@ -293,7 +309,12 @@ struct QLinearPoolNhwc2DTask final {
           }
         }
 
-        int64_t elements_count = (pool_attrs_.count_include_pad) ? kernel_size : (hend - hstart) * (wend - wstart);
+        int64_t elements_count = (hend - hstart) * (wend - wstart);
+        if (pool_attrs_.count_include_pad) {
+          elements_count =
+              CountPaddedPoolElements(ph, stride_h, kernel_shape[0], height, pads[0], pads[2]) *
+              CountPaddedPoolElements(pw, stride_w, kernel_shape[1], width, pads[1], pads[3]);
+        }
         for (int64_t c = 0; c < channels; c++) {
           PoolType::Finalize(elements_count, Yh[onnxruntime::narrow<size_t>(c)], pool_context_);
           auto y_value = quantize_value(Yh[onnxruntime::narrow<size_t>(c)], y_scale, y_zero_point);
@@ -370,7 +391,10 @@ struct QLinearPool3DTask final {
             }
           }
           if (pool_attrs_.count_include_pad) {
-            PoolType::Finalize(kernel_shape[0] * kernel_shape[1] * kernel_shape[2], Yh, pool_context_);
+            const int64_t count = CountPaddedPoolElements(ph, stride_h, kernel_shape[0], height, pads[0], pads[3]) *
+                                  CountPaddedPoolElements(pw, stride_w, kernel_shape[1], width, pads[1], pads[4]) *
+                                  CountPaddedPoolElements(pd, stride_d, kernel_shape[2], depth, pads[2], pads[5]);
+            PoolType::Finalize(count, Yh, pool_context_);
           } else {
             PoolType::Finalize((hend - hstart) * (wend - wstart) * (dend - dstart), Yh, pool_context_);
           }
@@ -469,7 +493,13 @@ struct QLinearPoolNhwc3DTask final {
             }
           }
 
-          int64_t elements_count = (pool_attrs_.count_include_pad) ? kernel_size : (hend - hstart) * (wend - wstart) * (dend - dstart);
+          int64_t elements_count = (hend - hstart) * (wend - wstart) * (dend - dstart);
+          if (pool_attrs_.count_include_pad) {
+            elements_count =
+                CountPaddedPoolElements(ph, stride_h, kernel_shape[0], height, pads[0], pads[3]) *
+                CountPaddedPoolElements(pw, stride_w, kernel_shape[1], width, pads[1], pads[4]) *
+                CountPaddedPoolElements(pd, stride_d, kernel_shape[2], depth, pads[2], pads[5]);
+          }
           for (int64_t c = 0; c < channels; c++) {
             PoolType::Finalize(elements_count, Yh[onnxruntime::narrow<size_t>(c)], pool_context_);
             auto y_value = quantize_value(Yh[onnxruntime::narrow<size_t>(c)], y_scale, y_zero_point);
