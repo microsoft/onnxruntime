@@ -128,6 +128,35 @@ jobs:
           .\onnxruntime_provider_test.exe
         working-directory: ${{ github.workspace }}\build\RelWithDebInfo\RelWithDebInfo
 
+      - name: Test Rust encrypted EPContext with example_plugin_ep
+        shell: pwsh
+        working-directory: rust
+        env:
+          CARGO_HOME: ${{ runner.temp }}\ort-rust-cargo
+          RUSTUP_HOME: ${{ runner.temp }}\ort-rust-toolchains
+          ORT_RUST_STRATEGY: system
+          ORT_RUST_HEADER_LOCATION: ${{ github.workspace }}\include
+          ORT_RUST_LIB_LOCATION: ${{ runner.temp }}\ort-rust-native
+        run: |
+          $rustup = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+          Invoke-WebRequest -Uri https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe -OutFile $rustup
+          & $rustup -y --no-modify-path --profile minimal --default-toolchain stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $clang = Join-Path $env:RUNNER_TEMP 'ort-rust-clang'
+          python -m pip install --target $clang libclang==18.1.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LIBCLANG_PATH = Join-Path $clang 'clang\native'
+
+          $native = Join-Path $env:GITHUB_WORKSPACE 'build\RelWithDebInfo\RelWithDebInfo'
+          $lib = New-Item -ItemType Directory -Force -Path "$env:ORT_RUST_LIB_LOCATION\lib"
+          Copy-Item "$native\onnxruntime.lib" -Destination $lib.FullName
+          $env:Path = "$native;$env:Path"
+          $env:RUST_ONNXRUNTIME_LIBRARY_PATH = Join-Path $native 'onnxruntime.dll'
+          $env:ORT_ENCRYPTION_PLUGIN_LIBRARY = Join-Path $native 'example_plugin_ep.dll'
+          & "$env:CARGO_HOME\bin\cargo.exe" test --package onnxruntime --lib --features test-encrypted-ep-context session::tests::encrypted_ep_context
+          exit $LASTEXITCODE
+
       - name: Validate C# native delegates
         shell: cmd
         run: python tools\ValidateNativeDelegateAttributes.py
