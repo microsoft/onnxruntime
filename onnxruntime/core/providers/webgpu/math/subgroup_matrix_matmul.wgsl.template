@@ -82,7 +82,9 @@ const kSubgroupSize: u32 = 32;                   // Lanes per subgroup
 // summed during write-back. Storing here also lets us write to global memory
 // with M/N bounds checks for dimensions that are not multiples of the tile size.
 // When tile_k > 0 it holds the staged kTileM x kTileK slice of A and kTileK x kTileN
-// slice of B during the K loop and the single output tile after it.
+// slice of B during the K loop and the single output tile after it. The host checks its
+// size against the device limit with StagedScratchElems (subgroup_matrix_tiling.h), which
+// must match this layout.
 #if tile_k > 0
 var<workgroup> scratch: array<f16, max(kTileM * kStrideA + kTileK * kStrideB, kTileM * kTileN)>;
 #else
