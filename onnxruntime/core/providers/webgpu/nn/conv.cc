@@ -11,7 +11,6 @@
 #include "core/providers/webgpu/tensor/transpose.h"
 #include "core/providers/webgpu/nn/grouped_conv.h"
 #include "core/providers/webgpu/webgpu_utils.h"
-#include "core/platform/env.h"
 
 namespace onnxruntime {
 namespace webgpu {
@@ -264,8 +263,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
                                            : 1);
     auto output_size = output_shape.Size() / components;
     const bool unroll = is_depthwise_vec && kernel_height == kernel_width &&
-                        (kernel_height == 3 || kernel_height == 5) &&
-                        Env::Default().GetEnvironmentVar("ORT_WEBGPU_DEPTHWISE_UNROLL") == "1";
+                        (kernel_height == 3 || kernel_height == 5);
     const uint32_t unroll_height = unroll ? narrow<uint32_t>(kernel_height) : 0u;
     const uint32_t unroll_width = unroll ? narrow<uint32_t>(kernel_width) : 0u;
     GroupedConvProgram program(activation_, has_bias, is_channels_last, is_depthwise_vec, unroll_height, unroll_width);

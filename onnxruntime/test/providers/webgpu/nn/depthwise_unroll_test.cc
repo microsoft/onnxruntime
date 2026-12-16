@@ -7,7 +7,6 @@
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
-#include "test/util/include/scoped_env_vars.h"
 
 namespace onnxruntime::test {
 namespace {
@@ -15,7 +14,6 @@ template <typename T>
 void CheckDepthwise(int64_t kernel, int64_t stride, int64_t dilation, int64_t channels) {
   auto ep = DefaultWebGpuExecutionProvider(true);
   if (!ep) GTEST_SKIP() << "WebGPU EP is not available";
-  ScopedEnvironmentVariables unroll{{{"ORT_WEBGPU_DEPTHWISE_UNROLL", "1"}}};
   constexpr int64_t batch = 2, height = 9, width = 11;
   const int64_t padding = kernel / 2 * dilation;
   const int64_t oh = (height - 1) / stride + 1, ow = (width - 1) / stride + 1;
@@ -73,5 +71,6 @@ TEST(WebGpuDepthwiseUnrollTest, KernelsStridesDilationsAndFallback) {
   }
   CheckDepthwise<float>(7, 1, 1, 16);
   CheckDepthwise<MLFloat16>(3, 1, 1, 6);
+  CheckDepthwise<MLFloat16>(3, 1, 1, 7);
 }
 }  // namespace onnxruntime::test
