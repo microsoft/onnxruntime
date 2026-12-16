@@ -407,8 +407,8 @@ TEST(MatMulNBits, Float32_8b_AccuracyLevel1) {
   GTEST_SKIP() << "Skipping test on Android x86_64 (emulator).";
 #endif
 
-  // At the time of writing these tests, Fp32 activations + 8 bit weights + Accuracy level 1
-  // do not have MLAS optimized kernels on any platform and hence this will use the "unpacked"
+  // Fp32 activations + 8 bit weights + Accuracy level 1 only have MLAS optimized kernels on ARM64.
+  // Other platforms will use the "unpacked"
   // compute mode (i.e.) de-quantize the 8 bit weights to fp32 and invoke vanilla fp32 Gemm
   // in MLAS. This test helps keep that path tested.
   TestMatMul8BitsTyped<float, 1, 1, 16, 16, 1>();

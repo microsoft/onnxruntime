@@ -221,13 +221,14 @@ class MlasSQNBitGemmTest : public MlasTestBase {
         const float* b = DequantizedBData + n * K;
         float* c = C + (m * ldc) + n;
 
-        float sum = Bias == nullptr ? 0.0f : Bias[n];
+        // Accumulate in double so that cancellation does not make the reference itself inaccurate.
+        double sum = Bias == nullptr ? 0.0 : Bias[n];
         for (size_t k = 0; k < K; k++) {
-          sum += (*a) * (*b);
+          sum += static_cast<double>(*a) * (*b);
           b += 1;
           a += 1;
         }
-        *c = sum;
+        *c = static_cast<float>(sum);
       }
     }
   }
@@ -299,6 +300,13 @@ class MlasSQNBitGemmTest : public MlasTestBase {
                                                 static_cast<int>(K), static_cast<int>(N),
                                                 static_cast<int>(N),
                                                 GetMlasThreadPool());
+
+      // Quantizing random data yields zero points close to the middle of the range. Use the full range for 8-bit.
+      if (BlkBitWidth == 8 && QuantBZeroPoint != nullptr) {
+        for (size_t i = 0; i < QuantBZeroPointSizeInBytes; ++i) {
+          QuantBZeroPoint[i] = static_cast<uint8_t>(i * 37);
+        }
+      }
     }
 
     void* Workspace = nullptr;
@@ -340,8 +348,12 @@ class MlasSQNBitGemmTest : public MlasTestBase {
         CallReferenceGemm_CompFp32(
             M, N, K, BatchA, lda, QuantBData, QuantBScale, QuantBZeroPoint, Bias, BatchCReference, ldc);
       } else if (ComputeType == SQNBIT_CompInt8) {
-        CallReferenceGemm_CompInt8(
-            M, N, K, BatchA, lda, QuantBData, QuantBScale, QuantBZeroPoint, Bias, BatchCReference, ldc);
+        if constexpr (BlkBitWidth == 4) {
+          CallReferenceGemm_CompInt8(
+              M, N, K, BatchA, lda, QuantBData, QuantBScale, QuantBZeroPoint, Bias, BatchCReference, ldc);
+        } else {
+          FAIL() << "The CompInt8 reference is only implemented for 4-bit quantized B";
+        }
       } else {
         FAIL() << "Test is not implemented for compute type "
                << ComputeType << " (" << ComputeTypeName(ComputeType) << ")";
@@ -780,6 +792,9 @@ class SQNBitGemmShortExecuteTest : public MlasTestFixture<MlasSQNBitGemmTest<Blk
     size_t tests_registered = 0;
 
     for (MLAS_QNBIT_GEMM_COMPUTE_TYPE ComputeType : {SQNBIT_CompFp32, SQNBIT_CompInt8}) {
+      if (BlkBitWidth != 4 && ComputeType == SQNBIT_CompInt8) {
+        continue;  // no reference implementation
+      }
       for (bool WithThreadpool : {false, true}) {
         for (bool Symmetric : {false, true}) {
           for (size_t b = 1; b < 16; b++) {
@@ -1011,6 +1026,11 @@ static size_t SQNBitGemmRegisterAllShortExecuteTests() {
   count += SQNBitGemmShortExecuteTest<4, 64>::RegisterShortExecuteTests();
   count += SQNBitGemmShortExecuteTest<4, 128>::RegisterShortExecuteTests();
   count += SQNBitGemmShortExecuteTest<4, 256>::RegisterShortExecuteTests();
+  count += SQNBitGemmShortExecuteTest<8, 16>::RegisterShortExecuteTests();
+  count += SQNBitGemmShortExecuteTest<8, 32>::RegisterShortExecuteTests();
+  count += SQNBitGemmShortExecuteTest<8, 64>::RegisterShortExecuteTests();
+  count += SQNBitGemmShortExecuteTest<8, 128>::RegisterShortExecuteTests();
+  count += SQNBitGemmShortExecuteTest<8, 256>::RegisterShortExecuteTests();
   count += SQNBitGemmFullRangeZeroPointShortExecuteTest<4, 16>::RegisterShortExecuteTests();
   count += SQNBitGemmFullRangeZeroPointShortExecuteTest<4, 32>::RegisterShortExecuteTests();
   count += SQNBitGemmFullRangeZeroPointShortExecuteTest<4, 64>::RegisterShortExecuteTests();

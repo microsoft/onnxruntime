@@ -127,8 +127,8 @@ namespace contrib {
 constexpr const char* kUseMlasQ4GemmMoe = "ORT_USE_MLAS_Q4_GEMM_MOE";
 
 // Overrides the node's accuracy_level for the MLAS QNBit GEMM (MatMulNBits kernel) path of
-// block-wise 4/8-bit experts. Unset: the attribute decides for 4-bit; 8-bit has no fp32 kernel
-// and uses int8 activations at every level. "fp32": fp32 activations only, so 8-bit keeps the
+// block-wise 4/8-bit experts. Unset: the attribute decides for 4-bit; 8-bit does not use an
+// fp32 kernel and uses int8 activations at every level. "fp32": fp32 activations only, so 8-bit keeps the
 // dequantize path. "int8": int8 activations (accuracy_level 4). "0": path disabled. Any other
 // value is an error.
 constexpr const char* kQMoEQNBitGemmEnv = "ORT_QMOE_CPU_QNBIT_GEMM";
@@ -1019,9 +1019,8 @@ QMoECPU<T>::QMoECPU(const OpKernelInfo& op_kernel_info)
   // (no re-quantization), have NEON/AVX2/AVX512 backends, and thread a single GEMM over N, so they
   // are preferred for block-wise 4/8-bit experts. Int8 activations are lossier than the
   // dequantize+SGEMM path they replace, so for 4-bit they need accuracy_level=4 as in MatMulNBits
-  // and the default is fp32 activations. 8-bit has no fp32 kernel; unlike MatMulNBits (which
-  // dequantizes at level 0) it uses int8 activations at every level, since that is the only way
-  // onto these kernels. The environment variable overrides the attribute.
+  // and the default is fp32 activations. 8-bit does not use an fp32 kernel; unlike MatMulNBits
+  // it uses int8 activations at every level. The environment variable overrides the attribute.
   accuracy_level_ = op_kernel_info.GetAttrOrDefault<int64_t>("accuracy_level", 0);
   bool allow_int8_compute = (accuracy_level_ == 4);
   bool allow_fp32_compute = true;
@@ -1044,10 +1043,11 @@ QMoECPU<T>::QMoECPU(const OpKernelInfo& op_kernel_info)
   if (use_qnbit_gemm_ && (expert_weight_bits_ == 4 || expert_weight_bits_ == 8) && block_size_ > 0) {
     const size_t nbits = static_cast<size_t>(expert_weight_bits_);
     const size_t blk = static_cast<size_t>(block_size_);
-    const bool fp32_available = MlasIsQNBitGemmAvailable(nbits, blk, SQNBIT_CompFp32);
+    // MLAS has an 8-bit fp32 kernel on some platforms, but the faster int8 path stays the choice for 8-bit here.
+    const bool fp32_available = nbits == 4 && MlasIsQNBitGemmAvailable(nbits, blk, SQNBIT_CompFp32);
     const bool int8_available = MlasIsQNBitGemmAvailable(nbits, blk, SQNBIT_CompInt8);
     // int8 is taken when asked for (accuracy_level 4 or the env override), like MatMulNBits, and
-    // also where MLAS has no fp32 kernel for the bit width (8-bit) unless fp32 was forced, since
+    // also where no fp32 kernel is used for the bit width (8-bit) unless fp32 was forced, since
     // int8 is then the only way onto these kernels. fp32 is the fallback whenever it is allowed.
     const bool want_int8 = allow_int8_compute || (!fp32_available && !fp32_compute_forced);
     if (want_int8 && int8_available) {

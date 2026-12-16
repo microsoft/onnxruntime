@@ -290,6 +290,9 @@ struct MLAS_QNBIT_GEMM_DISPATCH {
 
     SQ4BitGemmM1Kernel_CompFp32_Fn* SQ4BitGemmM1Kernel_CompFp32 = nullptr;
 
+    /** Same as SQ4BitGemmM1Kernel_CompFp32, but B is an 8-bit integer matrix with one zero point byte per block. */
+    SQ4BitGemmM1Kernel_CompFp32_Fn* SQ8BitGemmM1Kernel_CompFp32 = nullptr;
+
     /**
      * @brief Dequantize B into the format expected by the Sgemm kernel.
      *        B is a quantized 4-bit integer matrix that is block quantized and column major.
@@ -320,6 +323,31 @@ struct MLAS_QNBIT_GEMM_DISPATCH {
     );
 
     Q4BitBlkDequantBForSgemm_CompFp32_Fn* SQ4BitBlkDequantBForSgemm_CompFp32 = nullptr;
+
+    /**
+     * @brief Dequantize columns of an 8-bit, block quantized, column major matrix B to float.
+     *
+     * @param       BlkLen              Number of values in a block.
+     * @param[out]  FpData              Supplies the output buffer. Columns are stored contiguously, CountK values each.
+     * @param       QuantBData          Supplies the quantized B matrix block data.
+     * @param       QuantBScale         Supplies the quantized B matrix block scale values.
+     * @param       QuantBZeroPoint     Supplies the quantized B matrix block zero point values. Optional.
+     * @param       CountN              Number of columns of B.
+     * @param       CountK              Number of rows of B.
+     * @param       BlockStrideQuantB   Number of blocks between adjacent columns of the quantized B matrix.
+     */
+    typedef void(SQ8BitDequantB_CompFp32_Fn)(
+        size_t BlkLen,
+        float* FpData,
+        const std::byte* QuantBData,
+        const float* QuantBScale,
+        const std::byte* QuantBZeroPoint,
+        size_t CountN,
+        size_t CountK,
+        size_t BlockStrideQuantB
+    );
+
+    SQ8BitDequantB_CompFp32_Fn* SQ8BitDequantB_CompFp32 = nullptr;
 
     /**
      * @brief Dequantize B into the format expected by the Sgemm kernel.
