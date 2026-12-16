@@ -1855,7 +1855,9 @@ static void PermuteInput(api::GraphRef& graph, api::NodeRef& node, size_t i, con
   if (constant != nullptr) {
     auto shape = constant->Shape();
     if (shape.size() == 1 && (shape[0] == rank_int || shape[0] == 0)) {
-      Permute1DConstant(graph, node, *constant, i, input_name, perm);
+      if (shape[0] != 0) {
+        Permute1DConstant(graph, node, *constant, i, input_name, perm);
+      }
       return;
     }
   }
