@@ -14,7 +14,7 @@ namespace onnxruntime {
 namespace {
 
 Node* SingleConsumer(Graph& graph, const Node& node) {
-  if (node.GetOutputEdgesCount() != 1 || graph.NodeProducesGraphOutput(node)) {
+  if (!optimizer_utils::CheckOutputEdges(graph, node, 1)) {
     return nullptr;
   }
   return graph.GetNode(node.OutputNodesBegin()->Index());
