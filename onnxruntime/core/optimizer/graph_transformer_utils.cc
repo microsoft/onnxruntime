@@ -10,7 +10,6 @@
 #include "core/framework/execution_providers.h"
 
 #include "core/optimizer/conv_activation_fusion.h"
-#include "core/optimizer/hard_swish_fusion.h"
 #include "core/optimizer/matmul_nbits_fusion.h"
 #include "core/optimizer/nhwc_transformer.h"
 #include "core/optimizer/qdq_transformer/qdq_final_cleanup.h"
@@ -53,6 +52,7 @@
 #include "core/optimizer/gemm_sum_fusion.h"
 #include "core/optimizer/gemm_transpose_fusion.h"
 #include "core/optimizer/group_query_attention_fusion.h"
+#include "core/optimizer/hard_swish_fusion.h"
 #include "core/optimizer/identical_children_consolidation.h"
 #include "core/optimizer/identity_elimination.h"
 #include "core/optimizer/label_encoder_fusion.h"
