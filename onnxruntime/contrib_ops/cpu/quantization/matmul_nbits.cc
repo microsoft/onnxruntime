@@ -359,7 +359,9 @@ class MatMulNBits final : public OpKernel {
     const bool constant_b_is_empty = has_constant_b && weight->Shape().Size() == 0;
     // Runtime B may be empty. Defer parameter validation/conversion until Compute
     // in that case, and never pack unused parameters for a constant empty B.
-    skip_prepack_ = !has_constant_b || constant_b_is_empty;
+    // Both native INT2 and LUT GEMM pack scales and zero-point corrections into B.
+    skip_prepack_ = !has_constant_b || constant_b_is_empty ||
+                    (nbits_ == 2 && (!has_scales_initializer_ || (has_zp_arg_ && !has_zp_input_)));
 
     if (IsBlockLayoutAdapted()) {
       ORT_ENFORCE(nbits_ != 2, "2-bit MatMulNBits block_size must not exceed 256. Got ", logical_block_size_);
@@ -614,13 +616,6 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
     return Status::OK();
   }
   if (has_unquantized_zero_point_ && !prefer_lut_gemm_) {
-    return Status::OK();
-  }
-
-  // LUT GEMM requires ZP to be a constant initializer for prepacking. If the node
-  // has a ZP input but it's dynamic, skip LUT packing and fall through to the
-  // unpacked dequant path at compute time (similar to KleidiAI's dynamic ZP fallback).
-  if (prefer_lut_gemm_ && has_zp_arg_ && !has_zp_input_) {
     return Status::OK();
   }
 
