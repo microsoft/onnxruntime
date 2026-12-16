@@ -5594,8 +5594,8 @@ Status DispatchMoEPackedCuda(
   const bool use_exl3_prefill_64 =
       use_exl3_prefill_tiles && (prefill_tile64_min_routes > 0) && (total_routes >= prefill_tile64_min_routes);
   const bool use_cptc_prefill_pipe =
-      use_exl3_prefill_64 && gguf_quant::IsCptcMoEType(params.gate_type) &&
-      gguf_quant::IsCptcMoEType(params.down_type) && params.up_type == params.gate_type;
+      use_exl3_prefill_64 && gguf_quant::IsCptcMoEAnyType(params.gate_type) &&
+      gguf_quant::IsCptcMoEAnyType(params.down_type) && params.up_type == params.gate_type;
   const bool use_exl3_prefill_pipe =
       use_exl3_prefill_64 && gguf_quant::IsExl3MoEType(params.gate_type) &&
       gguf_quant::IsExl3MoEType(params.down_type) && params.up_type == params.gate_type;
@@ -7719,8 +7719,8 @@ Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_byt
                       "MoEPacked SM120 NVFP4 workspace byte size exceeds the supported address range");
   }
 #endif
-  const bool is_cptc_pipe_ws = gguf_quant::IsCptcMoEType(params.gate_type) &&
-                               gguf_quant::IsCptcMoEType(params.down_type) && params.up_type == params.gate_type;
+  const bool is_cptc_pipe_ws = gguf_quant::IsCptcMoEAnyType(params.gate_type) &&
+                               gguf_quant::IsCptcMoEAnyType(params.down_type) && params.up_type == params.gate_type;
   const bool is_exl3_pipe_ws = gguf_quant::IsExl3MoEType(params.gate_type) &&
                                gguf_quant::IsExl3MoEType(params.down_type) && params.up_type == params.gate_type;
   if (total_routes >= 2048 && (is_cptc_pipe_ws || is_exl3_pipe_ws) && (params.inter_size % 128) == 0) {

@@ -420,8 +420,10 @@ __device__ __forceinline__ void CptcVarDecodeHalf4Word(
   a_hi = trellis::PackCptcInt8Quad(s4, s5, s6, s7, cptc_lut);
 }
 
+// Slab offsets are 16-byte aligned within the container, but the container itself may start at any byte address
+// (e.g. an unaligned external-data initializer), so use the alignment-aware load.
 __device__ __forceinline__ uint32_t CptcVarLoadU32(const uint8_t* p) {
-  return __ldg(reinterpret_cast<const uint32_t*>(p));
+  return gguf_cuda::ReadU32Dev(p);
 }
 
 __device__ __forceinline__ void CptcVarLoadAndDecodePair(
@@ -455,9 +457,17 @@ __device__ __forceinline__ void CptcVarLoadAndDecodePair(
   }
 }
 
-// Unified runtime-parameterized CPTC decode loop for B==0: handles all 8 rates in ~1/6th the SASS size
-// with zero local-stack spills and full software-pipelined global memory prefetch.
-__device__ __forceinline__ void CptcDecodeAccumulateInt8Var(
+template <bool kAligned4>
+__device__ __forceinline__ uint32_t CptcVarLoadU32Fast(const uint8_t* p) {
+  if constexpr (kAligned4) {
+    return __ldg(reinterpret_cast<const uint32_t*>(p));
+  } else {
+    return gguf_cuda::ReadU32Dev(p);
+  }
+}
+
+template <bool kAligned4>
+__device__ __forceinline__ void CptcDecodeAccumulateInt8VarImpl(
     int bits, const uint8_t* __restrict__ codes, int k, int n, int ntg,
     const uint32_t* cptc_lut, const int8_t* s_b, const float* s_inv, float (&acc)[4]) {
   const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -484,19 +494,19 @@ __device__ __forceinline__ void CptcDecodeAccumulateInt8Var(
     for (int b = b_begin; b < b_end; ++b) {
       int32_t g[4] = {0, 0, 0, 0};
       const uint8_t* p_ptr = base_col + static_cast<int64_t>(b * 8) * row_stride;
-      uint32_t w00 = CptcVarLoadU32(p_ptr + o0);
-      uint32_t w01 = CptcVarLoadU32(p_ptr + o1);
-      uint32_t w10 = CptcVarLoadU32(p_ptr + row_stride + o0);
-      uint32_t w11 = CptcVarLoadU32(p_ptr + row_stride + o1);
+      uint32_t w00 = CptcVarLoadU32Fast<kAligned4>(p_ptr + o0);
+      uint32_t w01 = CptcVarLoadU32Fast<kAligned4>(p_ptr + o1);
+      uint32_t w10 = CptcVarLoadU32Fast<kAligned4>(p_ptr + row_stride + o0);
+      uint32_t w11 = CptcVarLoadU32Fast<kAligned4>(p_ptr + row_stride + o1);
 #pragma unroll
       for (int p = 0; p < 4; ++p) {
         uint32_t n00 = 0, n01 = 0, n10 = 0, n11 = 0;
         if (p + 1 < 4) {
           const uint8_t* np = p_ptr + 2 * row_stride;
-          n00 = CptcVarLoadU32(np + o0);
-          n01 = CptcVarLoadU32(np + o1);
-          n10 = CptcVarLoadU32(np + row_stride + o0);
-          n11 = CptcVarLoadU32(np + row_stride + o1);
+          n00 = CptcVarLoadU32Fast<kAligned4>(np + o0);
+          n01 = CptcVarLoadU32Fast<kAligned4>(np + o1);
+          n10 = CptcVarLoadU32Fast<kAligned4>(np + row_stride + o0);
+          n11 = CptcVarLoadU32Fast<kAligned4>(np + row_stride + o1);
           p_ptr = np;
         }
         uint32_t af[4];
@@ -519,38 +529,42 @@ __device__ __forceinline__ void CptcDecodeAccumulateInt8Var(
       acc[3] = fmaf(static_cast<float>(g[3]), s1, acc[3]);
     }
   } else {
-    auto load_decode_4w = [&](const uint8_t* t_ptr, uint32_t (&dst)[4]) {
-      const uint32_t a0 = CptcVarLoadU32(t_ptr + o0);
-      const uint32_t a1 = CptcVarLoadU32(t_ptr + o1);
-      const uint32_t a2 = CptcVarLoadU32(t_ptr + plan.Off2());
-      const uint32_t a3 = CptcVarLoadU32(t_ptr + plan.Off3());
-      CptcVarDecodeHalf4Word(a0, a1, a2, a3, plan, cptc_lut, dst[0], dst[1]);
+    const uint32_t o2 = plan.Off2();
+    const uint32_t o3 = plan.Off3();
+    auto load_raw_4w = [&](const uint8_t* t_ptr, uint32_t (&w0)[4], uint32_t (&w1)[4]) {
+      w0[0] = CptcVarLoadU32Fast<kAligned4>(t_ptr + o0);
+      w0[1] = CptcVarLoadU32Fast<kAligned4>(t_ptr + o1);
+      w0[2] = CptcVarLoadU32Fast<kAligned4>(t_ptr + o2);
+      w0[3] = CptcVarLoadU32Fast<kAligned4>(t_ptr + o3);
       const uint8_t* t1 = t_ptr + row_stride;
-      const uint32_t b0 = CptcVarLoadU32(t1 + o0);
-      const uint32_t b1 = CptcVarLoadU32(t1 + o1);
-      const uint32_t b2 = CptcVarLoadU32(t1 + plan.Off2());
-      const uint32_t b3 = CptcVarLoadU32(t1 + plan.Off3());
-      CptcVarDecodeHalf4Word(b0, b1, b2, b3, plan, cptc_lut, dst[2], dst[3]);
+      w1[0] = CptcVarLoadU32Fast<kAligned4>(t1 + o0);
+      w1[1] = CptcVarLoadU32Fast<kAligned4>(t1 + o1);
+      w1[2] = CptcVarLoadU32Fast<kAligned4>(t1 + o2);
+      w1[3] = CptcVarLoadU32Fast<kAligned4>(t1 + o3);
     };
     for (int b = b_begin; b < b_end; ++b) {
       int32_t g[4] = {0, 0, 0, 0};
       const uint8_t* p_ptr = base_col + static_cast<int64_t>(b * 8) * row_stride;
-      uint32_t af[4];
-      load_decode_4w(p_ptr, af);
+      uint32_t w0[4], w1[4];
+      load_raw_4w(p_ptr, w0, w1);
 #pragma unroll
       for (int p = 0; p < 4; ++p) {
-        uint32_t an[4];
+        uint32_t nw0[4], nw1[4];
         if (p + 1 < 4) {
           p_ptr += 2 * row_stride;
-          load_decode_4w(p_ptr, an);
+          load_raw_4w(p_ptr, nw0, nw1);
         }
+        uint32_t af[4];
+        CptcVarDecodeHalf4Word(w0[0], w0[1], w0[2], w0[3], plan, cptc_lut, af[0], af[1]);
+        CptcVarDecodeHalf4Word(w1[0], w1[1], w1[2], w1[3], plan, cptc_lut, af[2], af[3]);
         const uint2 bb = xb[(b * 4 + p) * 32 + lane];
         trellis::MmaM16N8K32S8(g, af, bb.x, bb.y);
         if (p + 1 < 4) {
-          af[0] = an[0];
-          af[1] = an[1];
-          af[2] = an[2];
-          af[3] = an[3];
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            w0[e] = nw0[e];
+            w1[e] = nw1[e];
+          }
         }
       }
       const float s0 = s_inv[(2 * q) * nblk + b];
@@ -560,6 +574,25 @@ __device__ __forceinline__ void CptcDecodeAccumulateInt8Var(
       acc[2] = fmaf(static_cast<float>(g[2]), s0, acc[2]);
       acc[3] = fmaf(static_cast<float>(g[3]), s1, acc[3]);
     }
+  }
+}
+
+// Cold unaligned fallback kept out-of-line so the aligned hot path stays small in icache.
+__device__ __noinline__ void CptcDecodeAccumulateInt8VarUnaligned(
+    int bits, const uint8_t* __restrict__ codes, int k, int n, int ntg,
+    const uint32_t* cptc_lut, const int8_t* s_b, const float* s_inv, float (&acc)[4]) {
+  CptcDecodeAccumulateInt8VarImpl<false>(bits, codes, k, n, ntg, cptc_lut, s_b, s_inv, acc);
+}
+
+// Unified runtime-parameterized CPTC decode loop for B==0: handles all 8 rates in ~1/6th the SASS size
+// with zero local-stack spills and full software-pipelined global memory prefetch.
+__device__ __forceinline__ void CptcDecodeAccumulateInt8Var(
+    int bits, const uint8_t* __restrict__ codes, int k, int n, int ntg,
+    const uint32_t* cptc_lut, const int8_t* s_b, const float* s_inv, float (&acc)[4]) {
+  if ((reinterpret_cast<uintptr_t>(codes) & 3u) == 0u) {
+    CptcDecodeAccumulateInt8VarImpl<true>(bits, codes, k, n, ntg, cptc_lut, s_b, s_inv, acc);
+  } else {
+    CptcDecodeAccumulateInt8VarUnaligned(bits, codes, k, n, ntg, cptc_lut, s_b, s_inv, acc);
   }
 }
 
@@ -1197,6 +1230,15 @@ struct CptcPrefillPipePlan {
       (kStages * kStageBytes > kEpilogueBytes) ? (kStages * kStageBytes) : kEpilogueBytes;
 };
 
+template <>
+struct CptcPrefillPipePlan<0> {
+  // 3 stages for tile_words <= 28 (<= 3.5 bpw, max 46,848 B) and 2 stages for >= 32 (4-6 bpw, max 41,472 B);
+  // both fit cleanly at 2 CTAs/SM on SM 12.0.
+  static constexpr int kSmemBytes = CptcPrefillPipePlan<10>::kSmemBytes;
+  static_assert(kSmemBytes >= CptcPrefillPipePlan<6>::kSmemBytes,
+                "CptcPrefillPipePlan<0>::kSmemBytes must cover 2-stage 6-bpw slabs");
+};
+
 // kMode: 0 = fc1 gate, 1 = fc1 up, 2 = fc2 down
 template <typename CudaT, int B, int kMode>
 __global__ __launch_bounds__(kCptcPrefillThreads, 2) void PrepareMoEPackedCptcPrefillActsKernel(
@@ -1242,7 +1284,9 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void PrepareMoEPackedCptcPr
   const uint8_t* slab = (kMode == 0) ? CptcSlab<&MoEPackedSlotWeights::gate>(p, weight_bank, weight_ptrs, expert, stride)
                                      : ((kMode == 1) ? CptcSlab<&MoEPackedSlotWeights::up>(p, weight_bank, weight_ptrs, expert, stride)
                                                      : CptcSlab<&MoEPackedSlotWeights::down>(p, weight_bank, weight_ptrs, expert, stride));
-  const uint8_t* suh = slab + CptcTileBytes<B>(k, n);
+  const int bits =
+      (B == 0) ? static_cast<int>(__ldg((kMode < 2 ? p.var_gate_bits : p.var_down_bits) + expert)) : B;
+  const uint8_t* suh = slab + ((B == 0) ? CptcTileBytesForBits(bits, k, n) : CptcTileBytes<B>(k, n));
 
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -1276,30 +1320,18 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void PrepareMoEPackedCptcPr
   }
 }
 
-// kMode: 0 = fc1 gate -> fc1_out, 1 = fc1 up + SwiGLU -> fc1_out, 2 = fc2 down -> fc2_out
-template <typename CudaT, int B, int kMode>
-__global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPipeKernel(
-    const int8_t* __restrict__ packed_acts,
-    const float* __restrict__ act_scales,
-    const uint8_t* __restrict__ weight_bank,
-    const uint8_t* const* __restrict__ weight_ptrs,
-    const int* __restrict__ sorted_routes,
-    const MoEPackedTile* __restrict__ tiles,
-    const int* __restrict__ d_num_tiles,
-    MoEPackedParams p,
-    CudaT* __restrict__ out) {
-  int ch_blk = static_cast<int>(blockIdx.x);
-  int tile_idx = static_cast<int>(blockIdx.y);
-  if ((gridDim.y & 3u) == 0u && gridDim.y >= 16u) {
-    const uint32_t cta_lin = blockIdx.y * gridDim.x + blockIdx.x;
-    const uint32_t span = gridDim.x * 4u;
-    const uint32_t tgrp = cta_lin / span;
-    const uint32_t rem = cta_lin - tgrp * span;
-    ch_blk = static_cast<int>(rem >> 2);
-    tile_idx = static_cast<int>((tgrp << 2) + (rem & 3u));
-  }
-  if (tile_idx >= *d_num_tiles) return;
-
+template <int B>
+__device__ __forceinline__ void CptcPrefillPipeMainloop(
+    uint32_t* smem,
+    const uint32_t* cptc_lut,
+    const uint32_t* slab_u32,
+    const uint32_t* act_base,
+    const float* sc_base,
+    int nblk,
+    int n_tiles,
+    int n_tile0,
+    int active_groups,
+    float (&acc)[8][4]) {
   using Plan = CptcPrefillPipePlan<B>;
   constexpr int kRoutes = 64;
   constexpr int kGroups = 8;
@@ -1312,50 +1344,13 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPi
   constexpr int kCodeUnits = 8 * kTileUnits;
   constexpr int kCodeCopies = (kCodeUnits + kCptcPrefillThreads - 1) / kCptcPrefillThreads;
 
-  extern __shared__ __align__(16) uint32_t smem[];
-  __shared__ uint32_t cptc_lut[128];
-  __shared__ int s_route[kRoutes];
-  trellis::InitCptcInt8Lut(cptc_lut);
-
-  const MoEPackedTile tile = tiles[tile_idx];
-  const int cnt = min(kRoutes, tile.count);
-  const int active_groups = (cnt + 7) >> 3;
   const int tid = static_cast<int>(threadIdx.x);
-  if (tid < kRoutes) {
-    s_route[tid] = (tid < cnt) ? sorted_routes[tile.start_route + tid] : 0;
-  }
-
-  const int k = (kMode < 2) ? p.hidden_size : p.inter_size;
-  const int n = (kMode < 2) ? p.inter_size : p.hidden_size;
-  const int nblk = k >> 7;
-  const int n_tiles = n >> 4;
-  const int expert = tile.expert;
-  const int64_t stride = (kMode == 0)
-                             ? (p.gate_exp_stride_bytes > 0 ? p.gate_exp_stride_bytes
-                                                            : static_cast<int64_t>(n) * p.gate_row_bytes)
-                             : ((kMode == 1) ? (p.up_exp_stride_bytes > 0 ? p.up_exp_stride_bytes
-                                                                          : static_cast<int64_t>(n) * p.up_row_bytes)
-                                             : static_cast<int64_t>(n) * p.down_row_bytes);
-  const uint8_t* slab = (kMode == 0) ? CptcSlab<&MoEPackedSlotWeights::gate>(p, weight_bank, weight_ptrs, expert, stride)
-                                     : ((kMode == 1) ? CptcSlab<&MoEPackedSlotWeights::up>(p, weight_bank, weight_ptrs, expert, stride)
-                                                     : CptcSlab<&MoEPackedSlotWeights::down>(p, weight_bank, weight_ptrs, expert, stride));
-  const uint32_t* slab_u32 = reinterpret_cast<const uint32_t*>(slab);
-  const int o0 = ch_blk * 128;
-  const uint8_t* svh = slab + CptcTileBytes<B>(k, n) + 2 * (k + o0);
-  const float out_sc = (kMode < 2) ? (p.gate_up_scales != nullptr ? __ldg(p.gate_up_scales + expert) : 1.0f)
-                                   : (p.down_scales != nullptr ? __ldg(p.down_scales + expert) : 1.0f);
-
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int g_lane = lane >> 2;
   const int q = lane & 3;
-  const int n_tile0 = ch_blk * 8;
 
   const uint32_t smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   const int64_t stage_code_step = static_cast<int64_t>(8) * n_tiles * kTileWords;
-  const uint32_t* act_base =
-      reinterpret_cast<const uint32_t*>(packed_acts + static_cast<size_t>(tile_idx) * nblk * (kRoutes * 128));
-  const float* sc_base = act_scales + static_cast<size_t>(tile_idx) * nblk * kRoutes;
 
   const uint32_t* code_src[kCodeCopies];
   uint32_t code_dst[kCodeCopies];
@@ -1399,12 +1394,6 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPi
   }
 
   const trellis::LaneBitMeta<B> plan(lane);
-  float acc[kGroups][4];
-#pragma unroll
-  for (int r = 0; r < kGroups; ++r)
-#pragma unroll
-    for (int e = 0; e < 4; ++e) acc[r][e] = 0.f;
-
   auto run_k_loop = [&](auto full_tag) {
     constexpr bool kFull = decltype(full_tag)::value;
 #pragma unroll 1
@@ -1470,6 +1459,277 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPi
   }
   trellis::CpAsyncWait<0>();
   __syncthreads();
+}
+
+// Unified inline multi-stage cp.async prefill mainloop for CPTC_INT8_VAR (B == 0): uses 3 stages for <= 3.5 bpw
+// and 2 stages for 4-6 bpw, keeps acc[8][4] in registers, and hoists is4 outside the K-loop.
+__device__ __forceinline__ void CptcPrefillPipeMainloopVar(
+    int bits,
+    uint32_t* smem,
+    const uint32_t* cptc_lut,
+    const uint32_t* slab_u32,
+    const uint32_t* act_base,
+    const float* sc_base,
+    int nblk,
+    int n_tiles,
+    int n_tile0,
+    int active_groups,
+    float (&acc)[8][4]) {
+  constexpr int kRoutes = 64;
+  constexpr int kGroups = 8;
+  constexpr int kActWords = 8 * 256;
+  constexpr int kScaleWords = 64;
+  constexpr int kMaxCodeCopies = 3;  // B == 6 has 768 16B units / 256 threads = 3
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int q = lane & 3;
+
+  const CptcVarLanePlan plan(bits, lane);
+  if (plan.tile_bytes == 0u) return;
+
+  const int tile_words = static_cast<int>(plan.tile_bytes >> 2);
+  const int code_words = 64 * tile_words;
+  const int stage_words = code_words + kActWords + kScaleWords;
+  const int q_words = tile_words >> 2;
+  const int tile_units = 8 * q_words;
+  const int code_units = 8 * tile_units;
+
+  const uint32_t smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  const int64_t stage_code_step = static_cast<int64_t>(8) * n_tiles * tile_words;
+
+  const uint32_t* code_src[kMaxCodeCopies];
+  uint32_t code_dst[kMaxCodeCopies];
+  bool code_ok[kMaxCodeCopies];
+#pragma unroll
+  for (int i = 0; i < kMaxCodeCopies; ++i) {
+    const int u = tid + kCptcPrefillThreads * i;
+    code_ok[i] = (u < code_units);
+    if (u < code_units) {
+      const int w = u / tile_units;
+      const int uu = u - w * tile_units;
+      const int d = uu / q_words;
+      const int word = 4 * (uu - d * q_words);
+      const int64_t t_idx = static_cast<int64_t>(d) * n_tiles + (n_tile0 + w);
+      code_src[i] = slab_u32 + t_idx * tile_words + word;
+      code_dst[i] = smem_base + 4u * static_cast<uint32_t>(w * 8 * tile_words + 4 * uu);
+    } else {
+      code_src[i] = slab_u32;
+      code_dst[i] = smem_base;
+    }
+  }
+  const uint32_t act_dst0 = smem_base + 4u * static_cast<uint32_t>(code_words + 4 * tid);
+  const uint32_t act_dst1 = smem_base + 4u * static_cast<uint32_t>(code_words + 4 * (tid + 256));
+  const uint32_t sc_dst0 = smem_base + 4u * static_cast<uint32_t>(code_words + kActWords + 4 * tid);
+
+  auto issue_stage = [&](int b, int buf_idx) {
+    const uint32_t byte_off = 4u * static_cast<uint32_t>(stage_words * buf_idx);
+#pragma unroll
+    for (int i = 0; i < kMaxCodeCopies; ++i) {
+      if (code_ok[i]) {
+        trellis::CpAsync16(code_dst[i] + byte_off, code_src[i] + static_cast<int64_t>(b) * stage_code_step);
+      }
+    }
+    const uint32_t* a_ptr = act_base + static_cast<size_t>(b) * kActWords;
+    trellis::CpAsync16(act_dst0 + byte_off, a_ptr + 4 * tid);
+    trellis::CpAsync16(act_dst1 + byte_off, a_ptr + 4 * (tid + 256));
+    if (tid < 16) {
+      trellis::CpAsync16(sc_dst0 + byte_off, sc_base + static_cast<size_t>(b) * kRoutes + 4 * tid);
+    }
+  };
+
+  const uint32_t wi0 = plan.Off0() >> 2;
+  const uint32_t wi1 = plan.Off1() >> 2;
+  const uint32_t wi2 = plan.Off2() >> 2;
+  const uint32_t wi3 = plan.Off3() >> 2;
+  const bool is4 = plan.Is4Word();
+  const bool use_3stage = (tile_words <= 28);
+
+  auto run_k_loop = [&](auto stages_tag, auto is4_tag, auto full_tag) {
+    constexpr int kS = decltype(stages_tag)::value;
+    constexpr bool kIs4 = decltype(is4_tag)::value;
+    constexpr bool kFull = decltype(full_tag)::value;
+    auto decode_pair = [&](const uint32_t* t0, const uint32_t* t1, uint32_t (&af)[4]) {
+      if constexpr (!kIs4) {
+        CptcVarDecodeHalf2Word(t0[wi0], t0[wi1], plan, cptc_lut, af[0], af[1]);
+        CptcVarDecodeHalf2Word(t1[wi0], t1[wi1], plan, cptc_lut, af[2], af[3]);
+      } else {
+        CptcVarDecodeHalf4Word(t0[wi0], t0[wi1], t0[wi2], t0[wi3], plan, cptc_lut, af[0], af[1]);
+        CptcVarDecodeHalf4Word(t1[wi0], t1[wi1], t1[wi2], t1[wi3], plan, cptc_lut, af[2], af[3]);
+      }
+    };
+#pragma unroll 1
+    for (int s = 0; s < kS - 1; ++s) {
+      if (s < nblk) issue_stage(s, s);
+      trellis::CpAsyncCommit();
+    }
+#pragma unroll 1
+    for (int b = 0, cur = 0, next = kS - 1; b < nblk; ++b) {
+      trellis::CpAsyncWait<kS - 2>();
+      __syncthreads();
+      if (b + kS - 1 < nblk) issue_stage(b + kS - 1, next);
+      trellis::CpAsyncCommit();
+
+      const uint32_t* stage_ptr = smem + cur * stage_words;
+      cur = (cur + 1 == kS) ? 0 : (cur + 1);
+      next = (next + 1 == kS) ? 0 : (next + 1);
+
+      const uint32_t* tile_base = stage_ptr + warp * 8 * tile_words;
+      const uint2* xb = reinterpret_cast<const uint2*>(stage_ptr + code_words);
+      const float* s_inv = reinterpret_cast<const float*>(stage_ptr + code_words + kActWords);
+
+      int32_t gacc[kGroups][4];
+#pragma unroll
+      for (int r = 0; r < kGroups; ++r)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) gacc[r][e] = 0;
+
+      uint32_t af[4];
+      decode_pair(tile_base, tile_base + tile_words, af);
+#pragma unroll
+      for (int p_idx = 0; p_idx < 4; ++p_idx) {
+        uint32_t an[4];
+        if (p_idx + 1 < 4) {
+          decode_pair(tile_base + (2 * (p_idx + 1)) * tile_words,
+                      tile_base + (2 * (p_idx + 1) + 1) * tile_words, an);
+        }
+#pragma unroll
+        for (int r = 0; r < kGroups; ++r) {
+          if (kFull || r < active_groups) {
+            const uint2 bb = xb[(p_idx * kGroups + r) * 32 + lane];
+            trellis::MmaM16N8K32S8(gacc[r], af, bb.x, bb.y);
+          }
+        }
+        if (p_idx + 1 < 4) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) af[e] = an[e];
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < kGroups; ++r) {
+        if (kFull || r < active_groups) {
+          const float s0 = s_inv[r * 8 + 2 * q];
+          const float s1 = s_inv[r * 8 + 2 * q + 1];
+          acc[r][0] = fmaf(CptcFastIntToFloat(gacc[r][0]), s0, acc[r][0]);
+          acc[r][1] = fmaf(CptcFastIntToFloat(gacc[r][1]), s1, acc[r][1]);
+          acc[r][2] = fmaf(CptcFastIntToFloat(gacc[r][2]), s0, acc[r][2]);
+          acc[r][3] = fmaf(CptcFastIntToFloat(gacc[r][3]), s1, acc[r][3]);
+        }
+      }
+    }
+  };
+
+  auto dispatch_full = [&](auto stages_tag, auto is4_tag) {
+    if (active_groups == kGroups) {
+      run_k_loop(stages_tag, is4_tag, std::true_type{});
+    } else {
+      run_k_loop(stages_tag, is4_tag, std::false_type{});
+    }
+  };
+
+  if (use_3stage) {
+    if (!is4) {
+      dispatch_full(std::integral_constant<int, 3>{}, std::false_type{});
+    } else {
+      dispatch_full(std::integral_constant<int, 3>{}, std::true_type{});
+    }
+  } else {
+    if (!is4) {
+      dispatch_full(std::integral_constant<int, 2>{}, std::false_type{});
+    } else {
+      dispatch_full(std::integral_constant<int, 2>{}, std::true_type{});
+    }
+  }
+  trellis::CpAsyncWait<0>();
+  __syncthreads();
+}
+
+// kMode: 0 = fc1 gate -> fc1_out, 1 = fc1 up + SwiGLU -> fc1_out, 2 = fc2 down -> fc2_out
+template <typename CudaT, int B, int kMode>
+__global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPipeKernel(
+    const int8_t* __restrict__ packed_acts,
+    const float* __restrict__ act_scales,
+    const uint8_t* __restrict__ weight_bank,
+    const uint8_t* const* __restrict__ weight_ptrs,
+    const int* __restrict__ sorted_routes,
+    const MoEPackedTile* __restrict__ tiles,
+    const int* __restrict__ d_num_tiles,
+    MoEPackedParams p,
+    CudaT* __restrict__ out) {
+  int ch_blk = static_cast<int>(blockIdx.x);
+  int tile_idx = static_cast<int>(blockIdx.y);
+  if ((gridDim.y & 3u) == 0u && gridDim.y >= 16u) {
+    const uint32_t cta_lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t span = gridDim.x * 4u;
+    const uint32_t tgrp = cta_lin / span;
+    const uint32_t rem = cta_lin - tgrp * span;
+    ch_blk = static_cast<int>(rem >> 2);
+    tile_idx = static_cast<int>((tgrp << 2) + (rem & 3u));
+  }
+  if (tile_idx >= *d_num_tiles) return;
+
+  constexpr int kRoutes = 64;
+  constexpr int kGroups = 8;
+
+  extern __shared__ __align__(16) uint32_t smem[];
+  __shared__ uint32_t cptc_lut[128];
+  __shared__ int s_route[kRoutes];
+  trellis::InitCptcInt8Lut(cptc_lut);
+
+  const MoEPackedTile tile = tiles[tile_idx];
+  const int cnt = min(kRoutes, tile.count);
+  const int active_groups = (cnt + 7) >> 3;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < kRoutes) {
+    s_route[tid] = (tid < cnt) ? sorted_routes[tile.start_route + tid] : 0;
+  }
+
+  const int k = (kMode < 2) ? p.hidden_size : p.inter_size;
+  const int n = (kMode < 2) ? p.inter_size : p.hidden_size;
+  const int nblk = k >> 7;
+  const int n_tiles = n >> 4;
+  const int expert = tile.expert;
+  const int64_t stride = (kMode == 0)
+                             ? (p.gate_exp_stride_bytes > 0 ? p.gate_exp_stride_bytes
+                                                            : static_cast<int64_t>(n) * p.gate_row_bytes)
+                             : ((kMode == 1) ? (p.up_exp_stride_bytes > 0 ? p.up_exp_stride_bytes
+                                                                          : static_cast<int64_t>(n) * p.up_row_bytes)
+                                             : static_cast<int64_t>(n) * p.down_row_bytes);
+  const uint8_t* slab = (kMode == 0) ? CptcSlab<&MoEPackedSlotWeights::gate>(p, weight_bank, weight_ptrs, expert, stride)
+                                     : ((kMode == 1) ? CptcSlab<&MoEPackedSlotWeights::up>(p, weight_bank, weight_ptrs, expert, stride)
+                                                     : CptcSlab<&MoEPackedSlotWeights::down>(p, weight_bank, weight_ptrs, expert, stride));
+  const uint32_t* slab_u32 = reinterpret_cast<const uint32_t*>(slab);
+  const int bits =
+      (B == 0) ? static_cast<int>(__ldg((kMode < 2 ? p.var_gate_bits : p.var_down_bits) + expert)) : B;
+  const int64_t tile_bytes = (B == 0) ? CptcTileBytesForBits(bits, k, n) : CptcTileBytes<B>(k, n);
+  const int o0 = ch_blk * 128;
+  const uint8_t* svh = slab + tile_bytes + 2 * (k + o0);
+  const float out_sc = (kMode < 2) ? (p.gate_up_scales != nullptr ? __ldg(p.gate_up_scales + expert) : 1.0f)
+                                   : (p.down_scales != nullptr ? __ldg(p.down_scales + expert) : 1.0f);
+
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g_lane = lane >> 2;
+  const int q = lane & 3;
+  const int n_tile0 = ch_blk * 8;
+
+  const uint32_t* act_base =
+      reinterpret_cast<const uint32_t*>(packed_acts + static_cast<size_t>(tile_idx) * nblk * (kRoutes * 128));
+  const float* sc_base = act_scales + static_cast<size_t>(tile_idx) * nblk * kRoutes;
+
+  float acc[kGroups][4];
+#pragma unroll
+  for (int r = 0; r < kGroups; ++r)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[r][e] = 0.f;
+
+  if constexpr (B != 0) {
+    CptcPrefillPipeMainloop<B>(smem, cptc_lut, slab_u32, act_base, sc_base, nblk, n_tiles, n_tile0, active_groups, acc);
+  } else {
+    CptcPrefillPipeMainloopVar(bits, smem, cptc_lut, slab_u32, act_base, sc_base, nblk, n_tiles, n_tile0,
+                               active_groups, acc);
+  }
 
   float post[4];
 #pragma unroll
@@ -2013,7 +2273,7 @@ Status LaunchCptcFc1(cudaStream_t stream, const CudaT* input, const uint8_t* gat
                      bool use_prefill_tiles, bool use_prefill_64, bool use_prefill_128,
                      size_t fc2_out_bytes) {
   if (use_prefill_tiles) {
-    if constexpr (B != 0) {
+    {
       static const bool pipe_prefill_enabled = []() {
         const char* v = std::getenv("ORT_MOE_CPTC_PREFILL_PIPE");
         return v == nullptr || std::atoi(v) != 0;
@@ -2028,10 +2288,15 @@ Status LaunchCptcFc1(cudaStream_t stream, const CudaT* input, const uint8_t* gat
       const size_t acts_bytes = ((static_cast<size_t>(launch_tiles) * 64 * p.hidden_size) + 255u) & ~size_t{255u};
       const size_t scales_bytes =
           ((static_cast<size_t>(launch_tiles) * nblk * 64 * sizeof(float)) + 255u) & ~size_t{255u};
-      const bool aligned = gate_ptrs == nullptr && up_ptrs == nullptr && p.borrowed_weights == nullptr &&
-                           (reinterpret_cast<uintptr_t>(gate_bank) & 15u) == 0 &&
-                           (reinterpret_cast<uintptr_t>(up_bank) & 15u) == 0 &&
-                           (g_stride & 15) == 0 && (u_stride & 15) == 0;
+      const bool aligned =
+          (B == 0) ? (p.borrowed_weights == nullptr && gate_ptrs != nullptr && gate_ptrs == p.var_gate_ptrs &&
+                      up_ptrs != nullptr && up_ptrs == p.var_up_ptrs && gate_bank != nullptr && up_bank != nullptr &&
+                      (reinterpret_cast<uintptr_t>(gate_bank) & 15u) == 0 &&
+                      (reinterpret_cast<uintptr_t>(up_bank) & 15u) == 0)
+                   : (gate_ptrs == nullptr && up_ptrs == nullptr && p.borrowed_weights == nullptr &&
+                      (reinterpret_cast<uintptr_t>(gate_bank) & 15u) == 0 &&
+                      (reinterpret_cast<uintptr_t>(up_bank) & 15u) == 0 &&
+                      (g_stride & 15) == 0 && (u_stride & 15) == 0);
       if (pipe_prefill_enabled && use_prefill_64 && !use_prefill_128 && aligned && up_scratch != nullptr &&
           acts_bytes + scales_bytes <= fc2_out_bytes) {
         int8_t* packed_acts = reinterpret_cast<int8_t*>(up_scratch);
@@ -2160,7 +2425,7 @@ Status LaunchCptcFc2(cudaStream_t stream, const CudaT* fc1_out, const uint8_t* d
                      bool use_prefill_tiles, bool use_prefill_64, bool use_prefill_128,
                      void* prefill_act_ws, size_t prefill_act_ws_bytes) {
   if (use_prefill_tiles) {
-    if constexpr (B != 0) {
+    {
       static const bool pipe_prefill_enabled = []() {
         const char* v = std::getenv("ORT_MOE_CPTC_PREFILL_PIPE");
         return v == nullptr || std::atoi(v) != 0;
@@ -2170,8 +2435,11 @@ Status LaunchCptcFc2(cudaStream_t stream, const CudaT* fc1_out, const uint8_t* d
       const size_t acts_bytes = ((static_cast<size_t>(launch_tiles) * 64 * p.inter_size) + 255u) & ~size_t{255u};
       const size_t scales_bytes =
           ((static_cast<size_t>(launch_tiles) * nblk * 64 * sizeof(float)) + 255u) & ~size_t{255u};
-      const bool aligned = down_ptrs == nullptr && p.borrowed_weights == nullptr &&
-                           (reinterpret_cast<uintptr_t>(down_bank) & 15u) == 0 && (d_stride & 15) == 0;
+      const bool aligned =
+          (B == 0) ? (p.borrowed_weights == nullptr && down_ptrs != nullptr && down_ptrs == p.var_down_ptrs &&
+                      down_bank != nullptr && (reinterpret_cast<uintptr_t>(down_bank) & 15u) == 0)
+                   : (down_ptrs == nullptr && p.borrowed_weights == nullptr &&
+                      (reinterpret_cast<uintptr_t>(down_bank) & 15u) == 0 && (d_stride & 15) == 0);
       if (pipe_prefill_enabled && use_prefill_64 && !use_prefill_128 && aligned && prefill_act_ws != nullptr &&
           acts_bytes + scales_bytes <= prefill_act_ws_bytes) {
         int8_t* packed_acts = static_cast<int8_t*>(prefill_act_ws);
