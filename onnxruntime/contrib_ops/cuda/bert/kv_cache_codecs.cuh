@@ -145,6 +145,19 @@ struct KvFp16ScaleParams {
   float inv_scale;
 };
 
+__device__ __forceinline__ __half KvCptcFp16Scale(float scale) {
+  return __float2half_rn(fminf(scale, 65504.0f));
+}
+
+__device__ __forceinline__ int KvCptcQuantizeMean(float mean, float inv_scale) {
+  return inv_scale > 0.0f ? __float2int_rn(fminf(7.0f, fmaxf(-8.0f, mean * inv_scale))) + 8 : 8;
+}
+
+__device__ __forceinline__ __half KvCptcNormalizeResidual(float value, float inv_scale) {
+  // Keep the half-precision Viterbi costs finite when the stored scale saturates.
+  return __float2half_rn(inv_scale > 0.0f ? fminf(6.75f, fmaxf(-6.75f, value * inv_scale)) : 0.0f);
+}
+
 __device__ __forceinline__ KvFp16ScaleParams KvMakeInt8G64Scale(float absmax) {
   // Bound the scale to the finite FP16 range so very large (but finite) BF16/FP32 groups saturate instead of
   // producing an infinite scale, which would decode as 0 * inf = NaN.
@@ -353,13 +366,15 @@ __device__ __forceinline__ void KvRhtInverseWarp(float (&v)[HeadDim / 32], int l
 }
 
 template <typename T, int HeadDim, bool kInverse>
-__global__ void KvRhtHeadsKernel(const T* __restrict__ src, T* __restrict__ dst, int64_t total_heads) {
+__global__ void KvRhtHeadsKernel(const T* src, T* dst, int64_t total_heads,
+                                 int heads_per_token, int src_stride) {
   constexpr int R = HeadDim / 32;
   const int64_t head = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   if (head >= total_heads) return;
 
-  const T* s = src + head * HeadDim;
+  const T* s = src + (src_stride == 0 ? head * HeadDim
+                                      : (head / heads_per_token) * src_stride + (head % heads_per_token) * HeadDim);
   T* d = dst + head * HeadDim;
   float v[R];
 #pragma unroll
@@ -375,7 +390,7 @@ __global__ void KvRhtHeadsKernel(const T* __restrict__ src, T* __restrict__ dst,
 
 template <typename T>
 inline cudaError_t LaunchKvRhtHeads(const T* src, T* dst, int64_t total_heads, int32_t head_dim,
-                                    bool inverse, cudaStream_t stream) {
+                                    bool inverse, cudaStream_t stream, int heads_per_token = 0, int src_stride = 0) {
   if (total_heads <= 0) return cudaSuccess;
   constexpr int kWarpsPerBlock = 8;
   constexpr int kThreads = kWarpsPerBlock * 32;
@@ -383,9 +398,9 @@ inline cudaError_t LaunchKvRhtHeads(const T* src, T* dst, int64_t total_heads, i
   auto launch = [&](auto hd_tag) {
     constexpr int kHD = decltype(hd_tag)::value;
     if (inverse) {
-      KvRhtHeadsKernel<T, kHD, true><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads);
+      KvRhtHeadsKernel<T, kHD, true><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads, heads_per_token, src_stride);
     } else {
-      KvRhtHeadsKernel<T, kHD, false><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads);
+      KvRhtHeadsKernel<T, kHD, false><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads, heads_per_token, src_stride);
     }
   };
   switch (head_dim) {

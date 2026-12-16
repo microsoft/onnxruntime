@@ -5,8 +5,10 @@
 #include <cmath>
 #include <limits>
 #include <tuple>
+#include <utility>
 
 #include "core/common/safeint.h"
+#include "core/common/parse_string.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/platform/env_var_utils.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -2096,6 +2098,16 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
 
   const bool is_cptc = IsCptcSideCodec(p.k_rt.codec) || IsCptcSideCodec(p.v_rt.codec);
   std::unique_lock<std::mutex> cptc_lock;
+  PagedCptcWindowState* window_state = nullptr;
+  auto record_window_on_error = gsl::finally([&]() {
+    if (window_state != nullptr) {
+      static_cast<void>(window_state->Record(cuda_stream));
+    }
+  });
+  auto finish_window = [&]() {
+    auto* state = std::exchange(window_state, nullptr);
+    return state == nullptr ? Status::OK() : state->Record(cuda_stream);
+  };
   if (is_cptc) {
     ORT_RETURN_IF_NOT(IsCptcSideCodec(p.k_rt.codec) && IsCptcSideCodec(p.v_rt.codec),
                       "PagedAttention: CPTC requires both key and value caches to use CPTC codecs.");
@@ -2107,23 +2119,26 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
     ORT_RETURN_IF_NOT(block_size >= 16 && (block_size % 16) == 0,
                       "PagedAttention: SealKV CPTC requires block_size to be a positive multiple of 16, got ",
                       block_size);
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(cuda_stream, &cap_status));
-    int dev_id = 0;
-    CUDA_RETURN_IF_ERROR(cudaGetDevice(&dev_id));
-    auto next_pow2 = [](int v) {
-      int r = 1;
-      while (r < v) r <<= 1;
-      return r;
-    };
-    const int sink_slots = std::max(64, next_pow2(batch_size * 16));
-    const int ring_slots = std::max(64, next_pow2(batch_size * 32));
-    cptc_lock = std::unique_lock<std::mutex>(cptc_window_mutex_);
-    if (!cptc_window_state_) cptc_window_state_ = std::make_unique<PagedCptcWindowState>();
-    ORT_RETURN_IF_ERROR(cptc_window_state_->EnsureAllocated(
-        dev_id, sink_slots, ring_slots, kv_num_heads_, head_size, /*sink_tokens=*/128, /*read_window=*/true,
-        cap_status != cudaStreamCaptureStatusNone, cuda_stream));
-    p.cptc_window = cptc_window_state_->cache;
+    uint64_t budget = uint64_t{16} << 20;
+    const auto configured = Info().GetConfigOptions().GetConfigEntry(kOrtSessionOptionsKvCacheCptcWindowBytes);
+    ORT_RETURN_IF_NOT(!configured || TryParseStringWithClassicLocale(*configured, budget),
+                      "PagedAttention: invalid ", kOrtSessionOptionsKvCacheCptcWindowBytes, ": ", *configured);
+    if (budget != 0 && token_count != 0) {
+      cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+      CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(cuda_stream, &cap_status));
+      ORT_RETURN_IF_NOT(cap_status == cudaStreamCaptureStatusNone,
+                        "PagedAttention: SealKV CPTC CUDA graphs require ", kOrtSessionOptionsKvCacheCptcWindowBytes,
+                        "=0 (no shared BF16 window).");
+      cptc_lock = std::unique_lock<std::mutex>(cptc_window_mutex_);
+      if (!cptc_window_state_) cptc_window_state_ = std::make_unique<PagedCptcWindowState>();
+      const std::array<const void*, 4> binding{key_cache->DataRaw(), value_cache->DataRaw(),
+                                               k_scale != nullptr ? k_scale->DataRaw() : nullptr,
+                                               v_scale != nullptr ? v_scale->DataRaw() : nullptr};
+      ORT_RETURN_IF_ERROR(cptc_window_state_->Prepare(Info().GetAllocator(OrtMemType::OrtMemTypeDefault), binding,
+                                                      batch_size, kv_num_heads_, head_size, block_size, budget, cuda_stream));
+      window_state = cptc_window_state_.get();
+      p.cptc_window = window_state->cache;
+    }
   }
 
   ORT_RETURN_IF_NOT(kc_dims[3] == p.k_rt.data_extent && vc_dims[3] == p.v_rt.data_extent,
@@ -2364,22 +2379,41 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         &q_ptr, &k_ptr, &v_ptr, &p.key_stride, &p.value_stride));
   }
 
-  // Append new K and V tokens into the device cache (+ dynamic side plane if present).
-  if (!fused_dynamic) {
-    ORT_RETURN_IF_ERROR(LaunchKvFormatAppend(
+  auto append_kv = [&]() {
+    return LaunchKvFormatAppend(
         kIsBf16, k_ptr, v_ptr,
         const_cast<void*>(key_cache->DataRaw()), const_cast<void*>(value_cache->DataRaw()),
         k_side_dev, v_side_dev, k_static_scale, v_static_scale,
         active_bt, active_past, active_cu_q, active_valid,
         slot_mapping ? slot_mapping->Data<int32_t>() : nullptr,
-        p, err_flag_buf.get(), cuda_stream));
+        p, err_flag_buf.get(), cuda_stream);
+  };
+  if (!fused_dynamic && (!is_cptc || kv_append_only)) {
+    ORT_RETURN_IF_ERROR(append_kv());
   }
 
   if (kv_append_only) {
     CUDA_RETURN_IF_ERROR(cudaMemsetAsync(output->MutableDataRaw(), 0, output->SizeInBytes(), cuda_stream));
-    return LaunchKvPoisonOutputIfFlagged(
+    ORT_RETURN_IF_ERROR(LaunchKvPoisonOutputIfFlagged(
         kIsBf16, output->MutableDataRaw(), static_cast<int64_t>(token_count) * hidden_size, err_flag_buf.get(),
-        nullptr, cuda_stream);
+        nullptr, cuda_stream));
+    return finish_window();
+  }
+
+  IAllocatorUniquePtr<void> cptc_key_buf, cptc_value_buf;
+  if (is_cptc) {
+    // Read the new chunk directly. Sealing before attention could mix future tokens
+    // into the reconstructed rows of a partially visible sub-block.
+    const int64_t heads = static_cast<int64_t>(token_count) * kv_num_heads_;
+    const size_t bytes = SafeInt<size_t>(heads) * head_size * sizeof(T);
+    cptc_key_buf = GetScratchBuffer<void>(bytes, GetComputeStream(context));
+    cptc_value_buf = GetScratchBuffer<void>(bytes, GetComputeStream(context));
+    ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(kIsBf16, k_ptr, cptc_key_buf.get(), heads, head_size, false,
+                                               cuda_stream, kv_num_heads_, p.key_stride));
+    ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(kIsBf16, v_ptr, cptc_value_buf.get(), heads, head_size, false,
+                                               cuda_stream, kv_num_heads_, p.value_stride));
+    p.cptc_current_key = cptc_key_buf.get();
+    p.cptc_current_value = cptc_value_buf.get();
   }
 
   // Rotate Q if K is Hadamard- or RHT-rotated (exact because R is orthogonal); the fused prologue already did.
@@ -2532,12 +2566,15 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         static_cast<int64_t>(token_count) * hidden_size, cuda_stream));
   }
 
+  if (is_cptc) {
+    ORT_RETURN_IF_ERROR(append_kv());
+  }
   // Never return a silently truncated result: mark this invocation's output invalid.
   ORT_RETURN_IF_ERROR(LaunchKvPoisonOutputIfFlagged(
       kIsBf16, output->MutableDataRaw(), static_cast<int64_t>(token_count) * hidden_size, err_flag_buf.get(),
       nullptr, cuda_stream));
 
-  return Status::OK();
+  return finish_window();
 }
 
 }  // namespace cuda

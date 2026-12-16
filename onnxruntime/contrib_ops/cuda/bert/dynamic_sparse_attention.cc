@@ -130,18 +130,17 @@ struct DsaKvHotCacheState {
 };
 
 struct DsaCptcDenseCacheState {
-  struct RetiredAllocation {
-    int device_id = -1;
-    DsaCptcDenseCache cache{};
-  };
-
   int device_id = -1;
   int allocated_batch = 0;
-  int allocated_kv_heads = 0;
-  int allocated_head_size = 0;
-  bool used_in_capture = false;
+  int capacity = 0;
+  int head_size = 0;
+  int kv_heads = 0;
+  std::array<const void*, 4> binding{};
+  std::vector<int32_t> lengths;
   DsaCptcDenseCache cache{};
-  std::vector<RetiredAllocation> retired;
+  cudaEvent_t ready = nullptr;
+  bool recorded = false;
+  bool usable = true;
 
   static void FreeCache(int dev_id, DsaCptcDenseCache& c) noexcept {
     int prev = 0;
@@ -166,38 +165,13 @@ struct DsaCptcDenseCacheState {
   void ReleaseCurrent() noexcept {
     FreeCache(device_id, cache);
     allocated_batch = 0;
-    allocated_kv_heads = 0;
-    allocated_head_size = 0;
-    used_in_capture = false;
+    lengths.clear();
   }
 
-  void RetireOrReleaseCurrent() noexcept {
-    if (cache.sink_key == nullptr) {
-      ReleaseCurrent();
-      return;
-    }
-    if (used_in_capture) {
-      // Buffers referenced by a captured CUDA graph must remain valid until kernel destruction.
-      retired.push_back(RetiredAllocation{device_id, cache});
-      cache = DsaCptcDenseCache{};
-      allocated_batch = 0;
-      allocated_kv_heads = 0;
-      allocated_head_size = 0;
-      used_in_capture = false;
-    } else {
-      ReleaseCurrent();
-    }
-  }
-
-  void ReleaseAll() noexcept {
+  ~DsaCptcDenseCacheState() {
     ReleaseCurrent();
-    for (auto& r : retired) {
-      FreeCache(r.device_id, r.cache);
-    }
-    retired.clear();
+    if (ready != nullptr) static_cast<void>(CUDA_CALL(cudaEventDestroy(ready)));
   }
-
-  ~DsaCptcDenseCacheState() { ReleaseAll(); }
 };
 
 namespace {
@@ -1324,30 +1298,62 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   }
 
   std::unique_lock<std::mutex> cptc_lock;
+  std::vector<int32_t> cptc_lengths;
   if (IsDsaCptcMode(dynamic_kv_mode_)) {
+    ORT_RETURN_IF_NOT(stream_cap_status == cudaStreamCaptureStatusNone,
+                      "DynamicSparseAttention: SealKV CPTC does not support CUDA graph capture.");
+    ORT_RETURN_IF_NOT(data.past_key == data.present_key && data.past_value == data.present_value &&
+                          key_scale->DataRaw() == data.key_side && value_scale->DataRaw() == data.value_side,
+                      "DynamicSparseAttention: SealKV CPTC requires in-place K/V and side-plane bindings.");
     cptc_lock = std::unique_lock<std::mutex>(hot_cache_mutex_);
     if (!cptc_dense_state_) {
       cptc_dense_state_ = std::make_unique<DsaCptcDenseCacheState>();
     }
     auto& st = *cptc_dense_state_;
+    ORT_RETURN_IF_NOT(st.usable, "DynamicSparseAttention: SealKV CPTC completion event failed.");
     int dev_id = 0;
     CUDA_RETURN_IF_ERROR(cudaGetDevice(&dev_id));
-    if (st.cache.sink_key == nullptr || st.device_id != dev_id || st.allocated_batch < parameters.batch_size ||
-        st.allocated_kv_heads != parameters.kv_num_heads || st.allocated_head_size != parameters.head_size) {
-      ORT_RETURN_IF_NOT(stream_cap_status == cudaStreamCaptureStatusNone,
-                        "DynamicSparseAttention: cannot allocate or resize SealKV sink/ring buffers during CUDA graph capture.");
-      const int alloc_batch = (st.device_id == dev_id && st.allocated_kv_heads == parameters.kv_num_heads &&
-                               st.allocated_head_size == parameters.head_size)
-                                  ? std::max(st.allocated_batch, parameters.batch_size)
-                                  : parameters.batch_size;
-      // Release or retire existing allocation on its original device_id BEFORE switching device_id.
-      st.RetireOrReleaseCurrent();
+    if (st.ready == nullptr) {
+      CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&st.ready, cudaEventDisableTiming));
       st.device_id = dev_id;
+    }
+    ORT_RETURN_IF_NOT(st.device_id == dev_id, "DynamicSparseAttention: SealKV CPTC cannot change devices.");
+    if (st.recorded) CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(stream, st.ready, 0));
+    const std::array<const void*, 4> binding{data.past_key, data.past_value, data.key_side, data.value_side};
+    const bool same_cache = st.allocated_batch == parameters.batch_size && st.device_id == dev_id &&
+                            st.binding == binding && st.capacity == parameters.cache_capacity &&
+                            st.head_size == parameters.head_size && st.kv_heads == parameters.kv_num_heads;
+    cptc_lengths.resize(parameters.batch_size);
+    std::vector<int32_t> sealed(cptc_lengths.size(), kDsaCptcSinkTokens);
+    const size_t sealed_bytes = cptc_lengths.size() * sizeof(int32_t);
+    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(cptc_lengths.data(), data.seqlens_k, sealed_bytes,
+                                         cudaMemcpyDeviceToHost, stream));
+    if (same_cache && !st.lengths.empty()) {
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(sealed.data(), st.cache.sealed_end, sealed_bytes,
+                                           cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+    for (int b = 0; b < parameters.batch_size; ++b) {
+      const int64_t total = static_cast<int64_t>(cptc_lengths[b]) + 1;
+      const int64_t start = total - parameters.sequence_length;
+      ORT_RETURN_IF_NOT(start >= 0 && total <= parameters.cache_capacity,
+                        "DynamicSparseAttention: invalid SealKV CPTC cache length in row ", b);
+      if (start != 0) {
+        ORT_RETURN_IF_NOT(same_cache && !st.lengths.empty() && start <= st.lengths[b],
+                          "DynamicSparseAttention: SealKV CPTC requires an initialized cache with unchanged bindings and batch rows.");
+        ORT_RETURN_IF_NOT(sealed[b] == kDsaCptcSinkTokens || start >= sealed[b],
+                          "DynamicSparseAttention: SealKV CPTC cannot roll back into sealed rows (batch row ", b, ").");
+      }
+      cptc_lengths[b] = static_cast<int32_t>(total);
+    }
+    if (!same_cache) {
+      st.ReleaseCurrent();
+      st.device_id = dev_id;
+      const int alloc_batch = parameters.batch_size;
       const size_t sink_bytes = SafeInt<size_t>(alloc_batch) * parameters.kv_num_heads *
                                 kDsaCptcSinkTokens * parameters.head_size * sizeof(BFloat16);
       const size_t ring_bytes = SafeInt<size_t>(alloc_batch) * parameters.kv_num_heads *
                                 kDsaCptcRingTokens * parameters.head_size * sizeof(BFloat16);
-      const size_t sealed_bytes = SafeInt<size_t>(alloc_batch) * sizeof(int32_t);
       auto alloc_or_fail = [&](void** ptr, size_t bytes) -> Status {
         const cudaError_t err = cudaMalloc(ptr, bytes);
         if (err != cudaSuccess) {
@@ -1363,20 +1369,12 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       void* se_ptr = nullptr;
       ORT_RETURN_IF_ERROR(alloc_or_fail(&se_ptr, sealed_bytes));
       st.cache.sealed_end = reinterpret_cast<int32_t*>(se_ptr);
-      st.allocated_batch = alloc_batch;
-      st.allocated_kv_heads = parameters.kv_num_heads;
-      st.allocated_head_size = parameters.head_size;
 
-      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(st.cache.sink_key, 0, sink_bytes, stream));
-      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(st.cache.sink_value, 0, sink_bytes, stream));
-      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(st.cache.ring_key, 0, ring_bytes, stream));
-      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(st.cache.ring_value, 0, ring_bytes, stream));
-      std::vector<int32_t> init_sealed(static_cast<size_t>(alloc_batch), kDsaCptcSinkTokens);
-      CUDA_RETURN_IF_ERROR(
-          cudaMemcpyAsync(st.cache.sealed_end, init_sealed.data(), sealed_bytes, cudaMemcpyHostToDevice, stream));
-    }
-    if (stream_cap_status != cudaStreamCaptureStatusNone) {
-      st.used_in_capture = true;
+      st.allocated_batch = alloc_batch;
+      st.capacity = parameters.cache_capacity;
+      st.head_size = parameters.head_size;
+      st.kv_heads = parameters.kv_num_heads;
+      st.binding = binding;
     }
     data.cptc_dense_cache = &st.cache;
   }
@@ -1403,6 +1401,22 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   Status launch_status = LaunchDynamicSparseAttention<CudaT>(
       stream, parameters, data, initialize_key_cache, initialize_value_cache, GetDeviceProp(),
       allocate_union_workspace);
+  if (cptc_lock.owns_lock()) {
+    auto& st = *cptc_dense_state_;
+    const auto completion = cudaEventRecord(st.ready, stream);
+    st.usable = completion == cudaSuccess;
+    if (st.usable) {
+      st.recorded = true;
+    } else {
+      static_cast<void>(CUDA_CALL(cudaStreamSynchronize(stream)));
+    }
+    if (launch_status.IsOK() && st.usable) {
+      st.lengths = std::move(cptc_lengths);
+    } else {
+      st.lengths.clear();
+    }
+    CUDA_RETURN_IF_ERROR(completion);
+  }
   if (locked_stage_entry != nullptr) {
     if (cudaEventRecord(locked_stage_entry->ready_event, stream) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());

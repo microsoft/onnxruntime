@@ -8,9 +8,10 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <array>
 #include <cstdint>
-#include <vector>
 #include "core/common/status.h"
+#include "core/framework/allocator.h"
 #include "core/framework/kv_cache_format.h"
 #include "contrib_ops/cpu/bert/attention_common.h"
 #include "contrib_ops/cuda/bert/kv_tiered_addressing.cuh"
@@ -47,26 +48,20 @@ struct PagedCptcRecentCache {
   bool read_window = false;  // true when decode reads BF16 hits from sink/ring
 };
 
-// Owns the device allocations backing PagedCptcRecentCache, retiring buffers referenced by
-// captured CUDA graphs until kernel destruction.
 struct PagedCptcWindowState {
-  struct Retired {
-    int device_id = -1;
-    PagedCptcRecentCache cache{};
-  };
-  int device_id = -1;
-  int allocated_sink_slots = 0;
-  int allocated_ring_slots = 0;
-  int allocated_kv_heads = 0;
-  int allocated_head_size = 0;
-  bool used_in_capture = false;
+  std::array<IAllocatorUniquePtr<void>, 8> buffers;
   PagedCptcRecentCache cache{};
-  std::vector<Retired> retired;
+  std::array<const void*, 4> binding{};
+  size_t payload_bytes = 0;
+  int block_size = 0;
+  cudaEvent_t ready = nullptr;
+  bool recorded = false;
+  bool usable = true;
 
-  Status EnsureAllocated(int dev_id, int sink_slots, int ring_slots, int kv_num_heads, int head_size,
-                         int sink_tokens, bool read_window, bool is_capturing, cudaStream_t stream);
-  void ReleaseAll() noexcept;
-  ~PagedCptcWindowState() { ReleaseAll(); }
+  Status Prepare(const AllocatorPtr& allocator, const std::array<const void*, 4>& pool,
+                 int batch_size, int kv_num_heads, int head_size, int page_size, uint64_t budget, cudaStream_t stream);
+  Status Record(cudaStream_t stream);
+  ~PagedCptcWindowState();
 };
 
 struct KvFormatSideRuntime {
@@ -106,6 +101,8 @@ struct KvFormatPagedAttentionParams {
   KvFormatSideRuntime k_rt;
   KvFormatSideRuntime v_rt;
   PagedCptcRecentCache cptc_window;
+  const void* cptc_current_key = nullptr;  // Contiguous, RHT-rotated input chunk
+  const void* cptc_current_value = nullptr;
 };
 
 Status ResolveKvSideRuntime(const kv_cache::KvFormat& fmt,
@@ -172,7 +169,8 @@ Status LaunchKvFormatRotateHeads(bool is_bf16, const void* src, void* dst,
                                  int64_t total_heads, int32_t head_dim, cudaStream_t stream);
 
 Status LaunchKvFormatRhtHeads(bool is_bf16, const void* src, void* dst,
-                              int64_t total_heads, int32_t head_dim, bool inverse, cudaStream_t stream);
+                              int64_t total_heads, int32_t head_dim, bool inverse, cudaStream_t stream,
+                              int heads_per_token = 0, int src_stride = 0);
 
 Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
                                 int64_t elements, cudaStream_t stream);

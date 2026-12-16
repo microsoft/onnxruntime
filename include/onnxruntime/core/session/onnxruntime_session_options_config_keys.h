@@ -1015,6 +1015,10 @@ static const char* const kOrtSessionOptionsKvCacheZeroCopyMaxQueryTokens = "sess
 // Per-call device staging budget in bytes for dense staged streaming (default 256 MiB). Each call stages its distinct
 // live host pages up to this budget and reads any remaining host pages directly from host memory.
 static const char* const kOrtSessionOptionsKvCacheStageBytes = "session.kv_cache.stage_bytes";
+
+// Maximum bytes per CUDA PagedAttention node for the optional SealKV BF16 window.
+// The default is 16777216 (16 MiB). Set to "0" to use only the packed KV cache.
+static const char* const kOrtSessionOptionsKvCacheCptcWindowBytes = "session.kv_cache.cptc_window_bytes";
 // "1" logs KvBlockStore telemetry on session teardown.
 static const char* const kOrtSessionOptionsKvCacheLog = "session.kv_cache.log";
 // Concurrency: dense staging buffers are per call, so concurrent Run() calls may use streamed (host-tiered) layers.

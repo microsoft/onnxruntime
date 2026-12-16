@@ -749,10 +749,9 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
         reinterpret_cast<uint8_t*>(side_dev) + (static_cast<int64_t>(base_global_slot) * kv_num_heads + kv_head) * side_extent;
     const int u_bytes_per_slot = HeadDim >> 5;
 
-    // If rolling back into an already-sealed sub-block (slot_in_sub > 0 with non-zero m_h),
-    // encode the residual against the existing shared block mean without clobbering its u bytes.
+    // Only a sub-block that began before this append can have a live mean.
     float existing_m = 0.0f;
-    if (slot_in_sub > 0) {
+    if (sub_base < past_len) {
       __half m_h;
       if constexpr (HeadDim >= 64) {
         m_h = *reinterpret_cast<const __half*>(side0 + 2 + u_bytes_per_slot);
@@ -791,11 +790,11 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) var_e += __shfl_xor_sync(0xffffffffu, var_e, off);
     const float rho = fmaxf(sqrtf(var_e * (1.0f / static_cast<float>(HeadDim))), 1e-12f);
-    const __half a_h = __float2half_rn(rho * 0.5f);
+    const __half a_h = KvCptcFp16Scale(rho * 0.5f);
     const float a_rep = __half2float(a_h);
     const float inv_a = a_rep > 0.0f ? (1.0f / a_rep) : 0.0f;
 #pragma unroll
-    for (int r = 0; r < R; ++r) w_norm[lane + 32 * r] = __float2half_rn(inv_a > 0.0f ? (vals[r] * inv_a) : 0.0f);
+    for (int r = 0; r < R; ++r) w_norm[lane + 32 * r] = KvCptcNormalizeResidual(vals[r], inv_a);
     __syncwarp();
     PagedCptcViterbiEncodeRowWarp<HeadDim, kBits>(w_norm, w_cost, w_bp, w_pack, lane);
 
@@ -973,7 +972,7 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   __syncthreads();
   float max_abs = fmaxf(sWarpMax[0], sWarpMax[1]);
   if constexpr (kWarps == 4) max_abs = fmaxf(max_abs, fmaxf(sWarpMax[2], sWarpMax[3]));
-  const __half m_h = __float2half_rn(max_abs > 0.0f ? (max_abs / 7.0f) : 0.0f);
+  const __half m_h = KvCptcFp16Scale(max_abs / 7.0f);
   const float m_rep = __half2float(m_h);
   const float inv_m = m_rep > 0.0f ? (1.0f / m_rep) : 0.0f;
 
@@ -984,8 +983,8 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   for (int b_idx = tid; b_idx < HeadDim / 2; b_idx += kThreads) {
     const float mu0 = sMuHat[2 * b_idx];
     const float mu1 = sMuHat[2 * b_idx + 1];
-    const int u0 = inv_m > 0.0f ? max(0, min(15, __float2int_rn(mu0 * inv_m) + 8)) : 8;
-    const int u1 = inv_m > 0.0f ? max(0, min(15, __float2int_rn(mu1 * inv_m) + 8)) : 8;
+    const int u0 = KvCptcQuantizeMean(mu0, inv_m);
+    const int u1 = KvCptcQuantizeMean(mu1, inv_m);
     const int u_slot = b_idx / kUBytesPerSlot;
     const int u_in_slot = b_idx - u_slot * kUBytesPerSlot;
     side0[static_cast<int64_t>(u_slot) * row_stride + 2 + u_in_slot] =
@@ -1036,12 +1035,12 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) var_e += __shfl_xor_sync(0xffffffffu, var_e, off);
     const float rho = fmaxf(sqrtf(var_e * (1.0f / static_cast<float>(HeadDim))), 1e-12f);
-    const __half a_h = __float2half_rn(rho * 0.5f);
+    const __half a_h = KvCptcFp16Scale(rho * 0.5f);
     const float a_rep = __half2float(a_h);
     const float inv_a = a_rep > 0.0f ? (1.0f / a_rep) : 0.0f;
     if (lane == 0) *reinterpret_cast<__half*>(side0 + static_cast<int64_t>(t) * row_stride) = a_h;
 #pragma unroll
-    for (int r = 0; r < R; ++r) w_norm[lane + 32 * r] = __float2half_rn(inv_a > 0.0f ? (e[r] * inv_a) : 0.0f);
+    for (int r = 0; r < R; ++r) w_norm[lane + 32 * r] = KvCptcNormalizeResidual(e[r], inv_a);
     __syncwarp();
     PagedCptcViterbiEncodeRowWarp<HeadDim, kBits>(w_norm, w_cost, w_bp, w_pack, lane);
 
@@ -1163,7 +1162,8 @@ __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
   const int q_index = token_id - cu_q[batch_id];
   const int q_len = cu_q[batch_id + 1] - cu_q[batch_id];
   const int seq_kv_len = cu_kv[batch_id + 1] - cu_kv[batch_id];
-  const int query_end = seq_kv_len - q_len + q_index + 1;
+  const int past_len = seq_kv_len - q_len;
+  const int query_end = past_len + q_index + 1;
   const int kv_len = params.is_causal ? query_end : seq_kv_len;
 
   const int tokens_per_split = (kv_len + num_splits - 1) / num_splits;
@@ -1217,6 +1217,9 @@ __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
     const uint8_t* ks_blk = pools.k_side.dev != nullptr ? ResolveBlock(pools.k_side, block_id) : nullptr;
     const uint8_t* v_blk = ResolveBlock(pools.v, block_id);
     const uint8_t* vs_blk = pools.v_side.dev != nullptr ? ResolveBlock(pools.v_side, block_id) : nullptr;
+    const bool current = params.cptc_current_key != nullptr && pos >= past_len;
+    const int64_t current_offset =
+        ((static_cast<int64_t>(cu_q[batch_id]) + pos - past_len) * params.kv_num_heads + kv_head) * head_size;
 
     float dot = 0.0f;
 #pragma unroll
@@ -1224,9 +1227,11 @@ __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
       const int c = lane + 32 * r;
       if (c < head_size) {
         float kv = 0.0f;
-        if (!IsCptcSideCodec(params.k_rt.codec) ||
-            !PagedCptcTryReadWindow(params.cptc_window, /*is_val=*/false, block_id, slot_in_block, pos, kv_head,
-                                    params.kv_num_heads, head_size, c, kv)) {
+        if (current) {
+          kv = static_cast<float>(static_cast<const T*>(params.cptc_current_key)[current_offset + c]);
+        } else if (!IsCptcSideCodec(params.k_rt.codec) ||
+                   !PagedCptcTryReadWindow(params.cptc_window, /*is_val=*/false, block_id, slot_in_block, pos, kv_head,
+                                           params.kv_num_heads, head_size, c, kv)) {
           kv = KvReadDecodedChannel(k_blk, ks_blk, k_static_scale, slot_in_block, kv_head,
                                     params.kv_num_heads, head_size, c, params.k_rt);
         }
@@ -1260,9 +1265,11 @@ __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
       const int c = lane + 32 * r;
       if (c < head_size) {
         float vv = 0.0f;
-        if (!IsCptcSideCodec(params.v_rt.codec) ||
-            !PagedCptcTryReadWindow(params.cptc_window, /*is_val=*/true, block_id, slot_in_block, pos, kv_head,
-                                    params.kv_num_heads, head_size, c, vv)) {
+        if (current) {
+          vv = static_cast<float>(static_cast<const T*>(params.cptc_current_value)[current_offset + c]);
+        } else if (!IsCptcSideCodec(params.v_rt.codec) ||
+                   !PagedCptcTryReadWindow(params.cptc_window, /*is_val=*/true, block_id, slot_in_block, pos, kv_head,
+                                           params.kv_num_heads, head_size, c, vv)) {
           vv = KvReadDecodedChannel(v_blk, vs_blk, v_static_scale, slot_in_block, kv_head,
                                     params.kv_num_heads, head_size, c, params.v_rt);
         }
@@ -1814,122 +1821,105 @@ Status LaunchKvFormatRotateHeads(bool is_bf16, const void* src, void* dst,
 }
 
 Status LaunchKvFormatRhtHeads(bool is_bf16, const void* src, void* dst,
-                              int64_t total_heads, int32_t head_dim, bool inverse, cudaStream_t stream) {
+                              int64_t total_heads, int32_t head_dim, bool inverse, cudaStream_t stream,
+                              int heads_per_token, int src_stride) {
   if (is_bf16) {
     return CUDA_CALL(LaunchKvRhtHeads<__nv_bfloat16>(
-        static_cast<const __nv_bfloat16*>(src), static_cast<__nv_bfloat16*>(dst), total_heads, head_dim, inverse, stream));
+        static_cast<const __nv_bfloat16*>(src), static_cast<__nv_bfloat16*>(dst), total_heads, head_dim, inverse, stream,
+        heads_per_token, src_stride));
   }
   return CUDA_CALL(LaunchKvRhtHeads<half>(
-      static_cast<const half*>(src), static_cast<half*>(dst), total_heads, head_dim, inverse, stream));
+      static_cast<const half*>(src), static_cast<half*>(dst), total_heads, head_dim, inverse, stream,
+      heads_per_token, src_stride));
 }
 
-namespace {
-
-void FreePagedCptcRecentCache(int dev_id, PagedCptcRecentCache& c) noexcept {
-  int prev = 0;
-  const bool restore = (dev_id >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != dev_id);
-  if (restore) static_cast<void>(cudaSetDevice(dev_id));
-  auto safe_free = [](void* p) {
-    if (p != nullptr && cudaFree(p) != cudaSuccess) static_cast<void>(cudaGetLastError());
-  };
-  safe_free(c.sink_tags);
-  safe_free(c.sink_valid_mask);
-  safe_free(c.sink_k);
-  safe_free(c.sink_v);
-  safe_free(c.ring_tags);
-  safe_free(c.ring_valid_mask);
-  safe_free(c.ring_k);
-  safe_free(c.ring_v);
-  c = PagedCptcRecentCache{};
-  if (restore) static_cast<void>(cudaSetDevice(prev));
-}
-
-}  // namespace
-
-void PagedCptcWindowState::ReleaseAll() noexcept {
-  FreePagedCptcRecentCache(device_id, cache);
-  allocated_sink_slots = 0;
-  allocated_ring_slots = 0;
-  allocated_kv_heads = 0;
-  allocated_head_size = 0;
-  used_in_capture = false;
-  for (auto& r : retired) {
-    FreePagedCptcRecentCache(r.device_id, r.cache);
-  }
-  retired.clear();
-}
-
-Status PagedCptcWindowState::EnsureAllocated(int dev_id, int sink_slots, int ring_slots, int kv_num_heads,
-                                             int head_size, int sink_tokens, bool read_window, bool is_capturing,
-                                             cudaStream_t stream) {
-  if (cache.sink_k == nullptr || device_id != dev_id || allocated_sink_slots < sink_slots ||
-      allocated_ring_slots < ring_slots || allocated_kv_heads != kv_num_heads || allocated_head_size != head_size) {
-    ORT_RETURN_IF_NOT(!is_capturing,
-                      "PagedAttention: cannot allocate or resize SealKV CPTC recent-window buffers during CUDA graph capture.");
-    const bool same_geo =
-        (device_id == dev_id && allocated_kv_heads == kv_num_heads && allocated_head_size == head_size);
-    const int alloc_sink = same_geo ? std::max(allocated_sink_slots, sink_slots) : sink_slots;
-    const int alloc_ring = same_geo ? std::max(allocated_ring_slots, ring_slots) : ring_slots;
-    if (cache.sink_k != nullptr) {
-      if (used_in_capture) {
-        retired.push_back(Retired{device_id, cache});
-        cache = PagedCptcRecentCache{};
-      } else {
-        FreePagedCptcRecentCache(device_id, cache);
-      }
+PagedCptcWindowState::~PagedCptcWindowState() {
+  if (ready != nullptr) {
+    if (recorded) {
+      static_cast<void>(CUDA_CALL(cudaEventSynchronize(ready)));
     }
-    device_id = dev_id;
-    used_in_capture = false;
-    allocated_sink_slots = 0;
-    allocated_ring_slots = 0;
-    allocated_kv_heads = 0;
-    allocated_head_size = 0;
-
-    auto alloc = [&](void** ptr, size_t bytes) -> Status {
-      const cudaError_t err = cudaMalloc(ptr, bytes);
-      if (err != cudaSuccess) {
-        FreePagedCptcRecentCache(device_id, cache);
-        return CUDA_CALL(err);
-      }
-      return Status::OK();
-    };
-    const size_t sink_data_bytes =
-        static_cast<size_t>(alloc_sink) * 16U * kv_num_heads * head_size * sizeof(__nv_bfloat16);
-    const size_t ring_data_bytes =
-        static_cast<size_t>(alloc_ring) * 16U * kv_num_heads * head_size * sizeof(__nv_bfloat16);
-    void* p_st = nullptr;
-    void* p_sm = nullptr;
-    void* p_rt = nullptr;
-    void* p_rm = nullptr;
-    ORT_RETURN_IF_ERROR(alloc(&p_st, static_cast<size_t>(alloc_sink) * sizeof(uint64_t)));
-    cache.sink_tags = reinterpret_cast<uint64_t*>(p_st);
-    ORT_RETURN_IF_ERROR(alloc(&p_sm, static_cast<size_t>(alloc_sink) * sizeof(uint32_t)));
-    cache.sink_valid_mask = reinterpret_cast<uint32_t*>(p_sm);
-    ORT_RETURN_IF_ERROR(alloc(&cache.sink_k, sink_data_bytes));
-    ORT_RETURN_IF_ERROR(alloc(&cache.sink_v, sink_data_bytes));
-
-    ORT_RETURN_IF_ERROR(alloc(&p_rt, static_cast<size_t>(alloc_ring) * sizeof(uint64_t)));
-    cache.ring_tags = reinterpret_cast<uint64_t*>(p_rt);
-    ORT_RETURN_IF_ERROR(alloc(&p_rm, static_cast<size_t>(alloc_ring) * sizeof(uint32_t)));
-    cache.ring_valid_mask = reinterpret_cast<uint32_t*>(p_rm);
-    ORT_RETURN_IF_ERROR(alloc(&cache.ring_k, ring_data_bytes));
-    ORT_RETURN_IF_ERROR(alloc(&cache.ring_v, ring_data_bytes));
-
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(cache.sink_tags, 0xFF, static_cast<size_t>(alloc_sink) * sizeof(uint64_t), stream));
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(cache.sink_valid_mask, 0, static_cast<size_t>(alloc_sink) * sizeof(uint32_t), stream));
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(cache.ring_tags, 0xFF, static_cast<size_t>(alloc_ring) * sizeof(uint64_t), stream));
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(cache.ring_valid_mask, 0, static_cast<size_t>(alloc_ring) * sizeof(uint32_t), stream));
-    allocated_sink_slots = alloc_sink;
-    allocated_ring_slots = alloc_ring;
-    allocated_kv_heads = kv_num_heads;
-    allocated_head_size = head_size;
-    cache.sink_slots = alloc_sink;
-    cache.ring_slots = alloc_ring;
+    static_cast<void>(CUDA_CALL(cudaEventDestroy(ready)));
   }
-  cache.sink_tokens = sink_tokens;
-  cache.read_window = read_window;
-  if (is_capturing) used_in_capture = true;
+}
+
+Status PagedCptcWindowState::Prepare(const AllocatorPtr& allocator, const std::array<const void*, 4>& pool,
+                                     int batch_size, int kv_num_heads, int head_size, int page_size, uint64_t budget,
+                                     cudaStream_t stream) {
+  ORT_RETURN_IF_NOT(usable, "PagedAttention: SealKV CPTC window completion event failed.");
+
+  const size_t payload = SafeInt<size_t>(16) * kv_num_heads * head_size * sizeof(__nv_bfloat16);
+  const uint64_t slots_per_pool = budget / (2 * (2 * payload + sizeof(uint64_t) + sizeof(uint32_t)));
+  const bool same_geometry = payload == payload_bytes && page_size == block_size;
+  auto slots_for = [slots_per_pool](int64_t requested, int allocated) {
+    if (slots_per_pool == 0) return 0;
+    int slots = 1;
+    while (slots < requested && slots <= INT_MAX / 2 && static_cast<uint64_t>(slots) * 2 <= slots_per_pool) {
+      slots *= 2;
+    }
+    return std::max(slots, allocated);
+  };
+  const int sink_slots = slots_for(std::max<int64_t>(64, 16LL * batch_size), same_geometry ? cache.sink_slots : 0);
+  const int ring_slots = slots_for(std::max<int64_t>(64, 32LL * batch_size), same_geometry ? cache.ring_slots : 0);
+  const bool reallocate = !same_geometry || sink_slots != cache.sink_slots || ring_slots != cache.ring_slots;
+  if (ready == nullptr) {
+    CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+  } else if (recorded) {
+    if (reallocate) {
+      CUDA_RETURN_IF_ERROR(cudaEventSynchronize(ready));
+    } else {
+      CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(stream, ready, 0));
+    }
+  }
+
+  if (reallocate) {
+    cache = {};
+    for (auto& buffer : buffers) buffer.reset();
+    binding = {};
+    payload_bytes = payload;
+    block_size = page_size;
+    if (sink_slots == 0) return Status::OK();
+    auto allocate_pool = [&](int base, int slots, uint64_t*& tags, uint32_t*& masks, void*& key, void*& value) {
+      buffers[base] = IAllocator::MakeUniquePtr<void>(allocator, static_cast<size_t>(slots) * sizeof(uint64_t));
+      buffers[base + 1] = IAllocator::MakeUniquePtr<void>(allocator, static_cast<size_t>(slots) * sizeof(uint32_t));
+      buffers[base + 2] = IAllocator::MakeUniquePtr<void>(allocator, SafeInt<size_t>(slots) * payload);
+      buffers[base + 3] = IAllocator::MakeUniquePtr<void>(allocator, SafeInt<size_t>(slots) * payload);
+      tags = static_cast<uint64_t*>(buffers[base].get());
+      masks = static_cast<uint32_t*>(buffers[base + 1].get());
+      key = buffers[base + 2].get();
+      value = buffers[base + 3].get();
+    };
+    allocate_pool(0, sink_slots, cache.sink_tags, cache.sink_valid_mask, cache.sink_k, cache.sink_v);
+    allocate_pool(4, ring_slots, cache.ring_tags, cache.ring_valid_mask, cache.ring_k, cache.ring_v);
+    cache.sink_slots = sink_slots;
+    cache.ring_slots = ring_slots;
+    cache.read_window = true;
+  }
+  if (cache.read_window && pool != binding) {
+    const auto invalidate = [&]() -> Status {
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(cache.sink_tags, 0xFF, static_cast<size_t>(cache.sink_slots) * sizeof(uint64_t), stream));
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(cache.ring_tags, 0xFF, static_cast<size_t>(cache.ring_slots) * sizeof(uint64_t), stream));
+      return Status::OK();
+    }();
+    if (!invalidate.IsOK()) {
+      static_cast<void>(CUDA_CALL(cudaStreamSynchronize(stream)));
+      usable = false;
+      return invalidate;
+    }
+    binding = pool;
+  }
   return Status::OK();
+}
+
+Status PagedCptcWindowState::Record(cudaStream_t stream) {
+  if (ready == nullptr) return Status::OK();
+  const auto error = cudaEventRecord(ready, stream);
+  usable = error == cudaSuccess;
+  if (usable) {
+    recorded = true;
+  } else {
+    static_cast<void>(CUDA_CALL(cudaStreamSynchronize(stream)));
+  }
+  return CUDA_CALL(error);
 }
 
 template <typename T>

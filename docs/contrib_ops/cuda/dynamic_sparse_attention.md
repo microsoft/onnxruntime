@@ -353,8 +353,11 @@ and [kv_cache_codecs.cuh](../../../onnxruntime/contrib_ops/cuda/bert/kv_cache_co
    applied to K/V before sealing and to Q once per CTA; a single inverse RHT is applied to the attention output.
 2. **BF16 Recent Window (`session.kv_cache.window = "128,256,224,kv,native;elem=bf16"`):** Kernel-private device buffers
    (`DsaCptcDenseCacheState`) keep the first `128` sink tokens and a `256`-token ring buffer in rotated BF16. Blocks of
-   `16` tokens are sealed once `total_length - 224` advances past a 16-token boundary; `sealed_end[batch]` resets on
-   device when `write_pos == 0` with zero host synchronization (CUDA-graph safe).
+   `16` tokens are sealed once `total_length - 224` advances past a 16-token boundary. Prefill attends to the current
+   chunk before sealing it, so a shared block mean cannot expose future tokens. For now, the private window requires
+   eager execution and in-place K/V and side-plane bindings. Start all rows at position zero when rebinding or resizing
+   the cache; do not interleave logical caches or reorder live rows in place. A rollback into sealed rows is rejected
+   before updating the cache.
 3. **Block-Mean Subtraction (BMS) + `L=10` Circular Viterbi Sealing:** Each 16-token block stores 16 FP16 residual scales
    (`32 B`), a shared per-channel INT4 offset-binary mean (`128 B` at `D = 256`), and an FP16 mean scale + flag (`4 B`),
    padded to `192 B` (`12 B/row`) so `cache_capacity % 4 == 0` keeps every block 16-byte aligned. Residuals are encoded

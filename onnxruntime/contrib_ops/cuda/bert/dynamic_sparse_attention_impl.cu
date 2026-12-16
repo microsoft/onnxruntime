@@ -3172,11 +3172,10 @@ Status LaunchDynamicSparseAttention(
       }
       return CUDA_CALL(cudaGetLastError());
     };
-    if (data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4) {
-      ORT_RETURN_IF_ERROR(dispatch_append_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kK8V4>{}));
-    } else if (data.dynamic_kv_mode == DsaDynamicKvMode::kNvfp4G16) {
-      ORT_RETURN_IF_ERROR(dispatch_append_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kNvfp4G16>{}));
-    } else {
+    const bool cptc_prefill = IsDsaCptcMode(data.dynamic_kv_mode) && parameters.sequence_length > 8;
+    __nv_bfloat16* chunk_rot_k = nullptr;
+    __nv_bfloat16* chunk_rot_v = nullptr;
+    auto prepare_or_append_cptc = [&](bool prepare_chunk) -> Status {
       const bool is_k2v2 = data.dynamic_kv_mode == DsaDynamicKvMode::kK2V2Cptc;
       const bool is_k4v2 = data.dynamic_kv_mode == DsaDynamicKvMode::kK4V2Cptc;
       ORT_RETURN_IF_NOT(data.cptc_dense_cache != nullptr,
@@ -3215,22 +3214,24 @@ Status LaunchDynamicSparseAttention(
           return CUDA_CALL(cudaGetLastError());
         };
         if (parameters.sequence_length > 8) {
-          ORT_RETURN_IF_NOT(data.attention_workspace != nullptr,
-                            "DynamicSparseAttention: CPTC prefill requires rotated-chunk workspace.");
-          const size_t chunk_elems = SafeInt<size_t>(parameters.batch_size) * parameters.kv_num_heads *
-                                     parameters.sequence_length * kHD;
-          __nv_bfloat16* chunk_rot_k = reinterpret_cast<__nv_bfloat16*>(data.attention_workspace);
-          __nv_bfloat16* chunk_rot_v = chunk_rot_k + chunk_elems;
-          dsa_cptc::DsaCptcRotateChunkKernel<T, kHD><<<append_grid, 64, 0, stream>>>(
-              data.query, data.key, data.value, chunk_rot_k, chunk_rot_v, dense,
-              data.seqlens_k, data.position_ids, data.cos_cache, data.sin_cache, data.k_norm_weight,
-              total_rows, parameters.sequence_length, parameters.kv_num_heads,
-              parameters.query_hidden_size, parameters.kv_hidden_size, packed_stride,
-              parameters.cache_capacity, parameters.rotary_dim, parameters.rotary_max_position,
-              parameters.rotary_offset, parameters.rotary_interleaved, parameters.is_packed_qkv,
-              parameters.qk_norm_epsilon, data.query_fp16, data.key_fp16, data.value_fp16,
-              data.rotary_fp32, data.norm_fp32);
-          CUDA_RETURN_IF_ERROR(cudaGetLastError());
+          if (prepare_chunk) {
+            ORT_RETURN_IF_NOT(data.attention_workspace != nullptr,
+                              "DynamicSparseAttention: CPTC prefill requires rotated-chunk workspace.");
+            const size_t chunk_elems = SafeInt<size_t>(parameters.batch_size) * parameters.kv_num_heads *
+                                       parameters.sequence_length * kHD;
+            chunk_rot_k = reinterpret_cast<__nv_bfloat16*>(data.attention_workspace);
+            chunk_rot_v = chunk_rot_k + chunk_elems;
+            dsa_cptc::DsaCptcRotateChunkKernel<T, kHD><<<append_grid, 64, 0, stream>>>(
+                data.query, data.key, data.value, chunk_rot_k, chunk_rot_v, dense,
+                data.seqlens_k, data.position_ids, data.cos_cache, data.sin_cache, data.k_norm_weight,
+                total_rows, parameters.sequence_length, parameters.kv_num_heads,
+                parameters.query_hidden_size, parameters.kv_hidden_size, packed_stride,
+                parameters.cache_capacity, parameters.rotary_dim, parameters.rotary_max_position,
+                parameters.rotary_offset, parameters.rotary_interleaved, parameters.is_packed_qkv,
+                parameters.qk_norm_epsilon, data.query_fp16, data.key_fp16, data.value_fp16,
+                data.rotary_fp32, data.norm_fp32);
+            return CUDA_CALL(cudaGetLastError());
+          }
 
           const int max_new_blocks =
               (parameters.sequence_length + kDsaCptcRingTokens) / kDsaCptcBlockSize + 1;
@@ -3329,21 +3330,24 @@ Status LaunchDynamicSparseAttention(
       };
       switch (parameters.head_size) {
         case 32:
-          ORT_RETURN_IF_ERROR(launch_cptc_append_seal(std::integral_constant<int, 32>{}));
-          break;
+          return launch_cptc_append_seal(std::integral_constant<int, 32>{});
         case 64:
-          ORT_RETURN_IF_ERROR(launch_cptc_append_seal(std::integral_constant<int, 64>{}));
-          break;
+          return launch_cptc_append_seal(std::integral_constant<int, 64>{});
         case 128:
-          ORT_RETURN_IF_ERROR(launch_cptc_append_seal(std::integral_constant<int, 128>{}));
-          break;
+          return launch_cptc_append_seal(std::integral_constant<int, 128>{});
         case 256:
-          ORT_RETURN_IF_ERROR(launch_cptc_append_seal(std::integral_constant<int, 256>{}));
-          break;
+          return launch_cptc_append_seal(std::integral_constant<int, 256>{});
         default:
           return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                                  "DynamicSparseAttention k4v4_cptc requires head_size in {32, 64, 128, 256}.");
       }
+    };
+    if (data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4) {
+      ORT_RETURN_IF_ERROR(dispatch_append_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kK8V4>{}));
+    } else if (data.dynamic_kv_mode == DsaDynamicKvMode::kNvfp4G16) {
+      ORT_RETURN_IF_ERROR(dispatch_append_hd(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kNvfp4G16>{}));
+    } else {
+      ORT_RETURN_IF_ERROR(prepare_or_append_cptc(cptc_prefill));
     }
 
     const int64_t query_blocks =
@@ -3551,7 +3555,7 @@ Status LaunchDynamicSparseAttention(
                   query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
                   reinterpret_cast<const uint8_t*>(data.present_value),
                   reinterpret_cast<const uint8_t*>(data.key_side),
-                  reinterpret_cast<const uint8_t*>(data.value_side), dense,
+                  reinterpret_cast<const uint8_t*>(data.value_side), dense, nullptr, nullptr,
                   data.selected_indices, data.selected_counts, data.seqlens_k, data.output,
                   partial_max, partial_sum, partial_output, split_count,
                   parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
@@ -3576,13 +3580,14 @@ Status LaunchDynamicSparseAttention(
                   query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
                   reinterpret_cast<const uint8_t*>(data.present_value),
                   reinterpret_cast<const uint8_t*>(data.key_side),
-                  reinterpret_cast<const uint8_t*>(data.value_side), dense,
+                  reinterpret_cast<const uint8_t*>(data.value_side), dense, chunk_rot_k, chunk_rot_v,
                   data.selected_indices, data.selected_counts, data.seqlens_k, data.output,
                   nullptr, nullptr, nullptr, 1,
                   parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
                   parameters.cache_capacity, parameters.max_selected, parameters.scale, query_for_attn_fp16,
                   data.active_rows, dsa_prefill::DecodeSplitPlan{}, data.output_gate);
-              return CUDA_CALL(cudaGetLastError());
+              CUDA_RETURN_IF_ERROR(cudaGetLastError());
+              return cptc_prefill ? prepare_or_append_cptc(false) : Status::OK();
             }
           };
           if (data.dynamic_kv_mode == DsaDynamicKvMode::kK2V2Cptc) {
@@ -3639,15 +3644,15 @@ Status LaunchDynamicSparseAttention(
       const DsaCptcDenseCache dense = *data.cptc_dense_cache;
       const auto cptc_mode = data.dynamic_kv_mode;
       auto launch_cptc_ref = [&](auto hd_tag) {
-        constexpr int kHD = decltype(hd_tag)::value;
         auto run_ref_bits = [&](auto kb_tag, auto vb_tag) {
+          constexpr int kHD = decltype(hd_tag)::value;
           constexpr int kKB = decltype(kb_tag)::value;
           constexpr int kVB = decltype(vb_tag)::value;
           dsa_cptc::DsaCptcReferenceKernel<T, kHD, kKB, kVB><<<ref_blocks, kRefWarps * 32, 0, stream>>>(
               query_for_attn, reinterpret_cast<const uint8_t*>(data.present_key),
               reinterpret_cast<const uint8_t*>(data.present_value),
               reinterpret_cast<const uint8_t*>(data.key_side),
-              reinterpret_cast<const uint8_t*>(data.value_side), dense,
+              reinterpret_cast<const uint8_t*>(data.value_side), dense, chunk_rot_k, chunk_rot_v,
               data.selected_indices, data.selected_counts, data.seqlens_k,
               data.head_sink, data.output_gate, data.output,
               total_rows, parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
@@ -3679,7 +3684,8 @@ Status LaunchDynamicSparseAttention(
           return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                                  "DynamicSparseAttention k4v4_cptc requires head_size in {32, 64, 128, 256}.");
       }
-      return CUDA_CALL(cudaGetLastError());
+      CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      return cptc_prefill ? prepare_or_append_cptc(false) : Status::OK();
     }
   }
 

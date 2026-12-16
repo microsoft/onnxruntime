@@ -410,7 +410,7 @@ __global__ void __launch_bounds__(128, 2) DsaCptcSealBlocksKernel(
   if (lane == 0) sWarpMax[warp] = local_max;
   __syncthreads();
   const float max_abs = fmaxf(fmaxf(sWarpMax[0], sWarpMax[1]), fmaxf(sWarpMax[2], sWarpMax[3]));
-  const __half m_h = __float2half_rn(max_abs > 0.0f ? (max_abs / 7.0f) : 0.0f);
+  const __half m_h = KvCptcFp16Scale(max_abs / 7.0f);
   const float m_rep = __half2float(m_h);
   const float inv_m = m_rep > 0.0f ? (1.0f / m_rep) : 0.0f;
 
@@ -419,8 +419,8 @@ __global__ void __launch_bounds__(128, 2) DsaCptcSealBlocksKernel(
   for (int b = tid; b < kHeadDim / 2; b += 128) {
     const float mu0 = sMuHat[2 * b];
     const float mu1 = sMuHat[2 * b + 1];
-    const int u0 = inv_m > 0.0f ? max(0, min(15, __float2int_rn(mu0 * inv_m) + 8)) : 8;
-    const int u1 = inv_m > 0.0f ? max(0, min(15, __float2int_rn(mu1 * inv_m) + 8)) : 8;
+    const int u0 = KvCptcQuantizeMean(mu0, inv_m);
+    const int u1 = KvCptcQuantizeMean(mu1, inv_m);
     u_dst[b] = static_cast<uint8_t>((u0 & 0xFu) | ((u1 & 0xFu) << 4));
     sMuHat[2 * b] = m_rep * static_cast<float>(u0 - 8);
     sMuHat[2 * b + 1] = m_rep * static_cast<float>(u1 - 8);
@@ -505,7 +505,7 @@ __global__ void __launch_bounds__(128, 2) DsaCptcSealBlocksKernel(
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) var_e += __shfl_xor_sync(0xffffffffu, var_e, off);
     const float rho = fmaxf(sqrtf(var_e * (1.0f / static_cast<float>(kHeadDim))), 1e-12f);
-    const __half a_h = __float2half_rn(rho * 0.5f);
+    const __half a_h = KvCptcFp16Scale(rho * 0.5f);
     const float a_rep = __half2float(a_h);
     const float inv_a = a_rep > 0.0f ? (1.0f / a_rep) : 0.0f;
     if (lane == 0) {
@@ -514,7 +514,7 @@ __global__ void __launch_bounds__(128, 2) DsaCptcSealBlocksKernel(
 
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      w_norm[lane + 32 * r] = __float2half_rn(inv_a > 0.0f ? (e[r] * inv_a) : 0.0f);
+      w_norm[lane + 32 * r] = KvCptcNormalizeResidual(e[r], inv_a);
     }
     __syncwarp();
 
@@ -699,7 +699,7 @@ __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
   if constexpr (kWarps == 4) {
     max_abs = fmaxf(max_abs, fmaxf(sWarpMax[2], sWarpMax[3]));
   }
-  const __half m_h = __float2half_rn(max_abs > 0.0f ? (max_abs / 7.0f) : 0.0f);
+  const __half m_h = KvCptcFp16Scale(max_abs / 7.0f);
   const float m_rep = __half2float(m_h);
   const float inv_m = m_rep > 0.0f ? (1.0f / m_rep) : 0.0f;
 
@@ -707,8 +707,8 @@ __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
   for (int b = tid; b < kHeadDim / 2; b += kThreads) {
     const float mu0 = sMuHat[2 * b];
     const float mu1 = sMuHat[2 * b + 1];
-    const int u0 = inv_m > 0.0f ? max(0, min(15, __float2int_rn(mu0 * inv_m) + 8)) : 8;
-    const int u1 = inv_m > 0.0f ? max(0, min(15, __float2int_rn(mu1 * inv_m) + 8)) : 8;
+    const int u0 = KvCptcQuantizeMean(mu0, inv_m);
+    const int u1 = KvCptcQuantizeMean(mu1, inv_m);
     u_dst[b] = static_cast<uint8_t>((u0 & 0xFu) | ((u1 & 0xFu) << 4));
     sMuHat[2 * b] = m_rep * static_cast<float>(u0 - 8);
     sMuHat[2 * b + 1] = m_rep * static_cast<float>(u1 - 8);
@@ -821,7 +821,7 @@ __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) var_e += __shfl_xor_sync(0xffffffffu, var_e, off);
     const float rho = fmaxf(sqrtf(var_e * (1.0f / static_cast<float>(kHeadDim))), 1e-12f);
-    const __half a_h = __float2half_rn(rho * 0.5f);
+    const __half a_h = KvCptcFp16Scale(rho * 0.5f);
     const float a_rep = __half2float(a_h);
     const float inv_a = a_rep > 0.0f ? (1.0f / a_rep) : 0.0f;
     if (lane == 0) {
@@ -830,7 +830,7 @@ __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
 
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      w_norm[lane + 32 * r] = __float2half_rn(inv_a > 0.0f ? (e[r] * inv_a) : 0.0f);
+      w_norm[lane + 32 * r] = KvCptcNormalizeResidual(e[r], inv_a);
     }
     __syncwarp();
 
@@ -1039,6 +1039,18 @@ __global__ void DsaCptcAppendRingSinkKernel(
 // 4x bank-replicated 32-bit LUT + IMAD BF16 packing, single-pass BF16 P*V MMA, and carried w_lo in K & V
 // (inspired by Dao-AILab sealkv/csrc/{k4v4,k4v2,k2v2}_decode.cu).
 
+template <int HeadDim>
+__device__ __forceinline__ const __nv_bfloat16* DsaCptcDenseRow(
+    int pos, const __nv_bfloat16* sink, const __nv_bfloat16* ring,
+    const __nv_bfloat16* chunk, int chunk_start) {
+  if (chunk != nullptr && pos >= chunk_start) {
+    return chunk + static_cast<int64_t>(pos - chunk_start) * HeadDim;
+  }
+  return pos < kDsaCptcSinkTokens
+             ? sink + static_cast<int64_t>(pos) * HeadDim
+             : ring + static_cast<int64_t>(pos & (kDsaCptcRingTokens - 1)) * HeadDim;
+}
+
 template <bool kSplitK, int kKBits = 4, int kVBits = 4, int kCandTile = kSplitK ? kCptcDecodeCandTile : kCptcPrefillCandTile>
 constexpr size_t CptcTcSharedBytes() {
   static_assert(kKBits == 4 || kKBits == 2, "kKBits must be 4 or 2");
@@ -1071,6 +1083,8 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
     const uint8_t* __restrict__ key_side,
     const uint8_t* __restrict__ value_side,
     DsaCptcDenseCache dense,
+    const __nv_bfloat16* __restrict__ chunk_k,
+    const __nv_bfloat16* __restrict__ chunk_v,
     const int32_t* __restrict__ selected_indices,
     const int32_t* __restrict__ selected_counts,
     const int32_t* __restrict__ seqlens_k,
@@ -1179,6 +1193,10 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
       reinterpret_cast<const __nv_bfloat16*>(dense.ring_key) + bh * kDsaCptcRingTokens * kCptcHeadDim;
   const __nv_bfloat16* ring_v_base =
       reinterpret_cast<const __nv_bfloat16*>(dense.ring_value) + bh * kDsaCptcRingTokens * kCptcHeadDim;
+  const int chunk_start = total - sequence_length;
+  const int64_t chunk_offset = bh * sequence_length * kCptcHeadDim;
+  const auto* chunk_k_base = chunk_k != nullptr ? chunk_k + chunk_offset : nullptr;
+  const auto* chunk_v_base = chunk_v != nullptr ? chunk_v + chunk_offset : nullptr;
 
   int tile_begin = 0;
   int tiles = (count + kCandTile - 1) / kCandTile;
@@ -1242,7 +1260,7 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
     return (raw >= 0 && raw < total && raw <= query_position && raw < capacity) ? raw : -1;
   };
   auto is_sealed_pos = [&](int phys) -> bool {
-    return phys >= kDsaCptcSinkTokens && phys < sealed_end;
+    return phys >= kDsaCptcSinkTokens && phys < sealed_end && (chunk_k == nullptr || phys < chunk_start);
   };
 
   const int first_candidate = tile_begin * kCandTile;
@@ -1436,9 +1454,7 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
       const bool dense = phys >= 0 && !sealed;
       const uint8_t* kr = sKCode + k_cand * kKCodeStride;
       const __nv_bfloat16* dense_row =
-          dense ? ((phys < kDsaCptcSinkTokens)
-                       ? (sink_k_base + static_cast<int64_t>(phys) * kCptcHeadDim)
-                       : (ring_k_base + static_cast<int64_t>(phys & (kDsaCptcRingTokens - 1)) * kCptcHeadDim))
+          dense ? DsaCptcDenseRow<kCptcHeadDim>(phys, sink_k_base, ring_k_base, chunk_k_base, chunk_start)
                 : nullptr;
       uint32_t w_lo = sealed ? *reinterpret_cast<const uint32_t*>(kr) : 0u;
       const int shift_bits = t * 8;
@@ -1610,30 +1626,15 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
       const uint8_t* vc1 = sVCode + c1 * kVCodeStride + base_byte;
       const uint8_t* vc2 = sVCode + c2 * kVCodeStride + base_byte;
       const uint8_t* vc3 = sVCode + c3 * kVCodeStride + base_byte;
-      const __nv_bfloat16* dv0 =
-          (ph0 >= 0 && !s_c0)
-              ? ((ph0 < kDsaCptcSinkTokens)
-                     ? (sink_v_base + static_cast<int64_t>(ph0) * kCptcHeadDim)
-                     : (ring_v_base + static_cast<int64_t>(ph0 & (kDsaCptcRingTokens - 1)) * kCptcHeadDim))
-              : nullptr;
-      const __nv_bfloat16* dv1 =
-          (ph1 >= 0 && !s_c1)
-              ? ((ph1 < kDsaCptcSinkTokens)
-                     ? (sink_v_base + static_cast<int64_t>(ph1) * kCptcHeadDim)
-                     : (ring_v_base + static_cast<int64_t>(ph1 & (kDsaCptcRingTokens - 1)) * kCptcHeadDim))
-              : nullptr;
-      const __nv_bfloat16* dv2 =
-          (ph2 >= 0 && !s_c2)
-              ? ((ph2 < kDsaCptcSinkTokens)
-                     ? (sink_v_base + static_cast<int64_t>(ph2) * kCptcHeadDim)
-                     : (ring_v_base + static_cast<int64_t>(ph2 & (kDsaCptcRingTokens - 1)) * kCptcHeadDim))
-              : nullptr;
-      const __nv_bfloat16* dv3 =
-          (ph3 >= 0 && !s_c3)
-              ? ((ph3 < kDsaCptcSinkTokens)
-                     ? (sink_v_base + static_cast<int64_t>(ph3) * kCptcHeadDim)
-                     : (ring_v_base + static_cast<int64_t>(ph3 & (kDsaCptcRingTokens - 1)) * kCptcHeadDim))
-              : nullptr;
+      auto dense_v_row = [&](int pos, bool sealed) {
+        return pos >= 0 && !sealed
+                   ? DsaCptcDenseRow<kCptcHeadDim>(pos, sink_v_base, ring_v_base, chunk_v_base, chunk_start)
+                   : nullptr;
+      };
+      const auto* dv0 = dense_v_row(ph0, s_c0);
+      const auto* dv1 = dense_v_row(ph1, s_c1);
+      const auto* dv2 = dense_v_row(ph2, s_c2);
+      const auto* dv3 = dense_v_row(ph3, s_c3);
 
       uint32_t w0_lo = s_c0 ? *reinterpret_cast<const uint32_t*>(vc0) : 0u;
       uint32_t w1_lo = s_c1 ? *reinterpret_cast<const uint32_t*>(vc1) : 0u;
@@ -1851,6 +1852,8 @@ __global__ void DsaCptcReferenceKernel(
     const uint8_t* __restrict__ key_side,
     const uint8_t* __restrict__ value_side,
     DsaCptcDenseCache dense,
+    const __nv_bfloat16* __restrict__ chunk_k,
+    const __nv_bfloat16* __restrict__ chunk_v,
     const int32_t* __restrict__ selected_indices,
     const int32_t* __restrict__ selected_counts,
     const int32_t* __restrict__ seqlens_k,
@@ -1930,6 +1933,10 @@ __global__ void DsaCptcReferenceKernel(
       reinterpret_cast<const __nv_bfloat16*>(dense.ring_key) + bh * kDsaCptcRingTokens * kHeadDim;
   const __nv_bfloat16* ring_v_base =
       reinterpret_cast<const __nv_bfloat16*>(dense.ring_value) + bh * kDsaCptcRingTokens * kHeadDim;
+  const int chunk_start = total_length - sequence_length;
+  const int64_t chunk_offset = bh * sequence_length * kHeadDim;
+  const auto* chunk_k_base = chunk_k != nullptr ? chunk_k + chunk_offset : nullptr;
+  const auto* chunk_v_base = chunk_v != nullptr ? chunk_v + chunk_offset : nullptr;
 
   auto decode_cptc4_dim = [&](const uint8_t* code_row, const uint8_t* blk_side, int off_in_blk, int d) -> float {
     const int d0 = d;
@@ -1977,7 +1984,7 @@ __global__ void DsaCptcReferenceKernel(
   for (int i = 0; i < count; ++i) {
     const int idx = row_indices[i];
     if (idx < 0 || idx >= total_length || idx > query_position || idx >= capacity) continue;
-    const bool sealed = idx >= kDsaCptcSinkTokens && idx < sealed_end;
+    const bool sealed = idx >= kDsaCptcSinkTokens && idx < sealed_end && (chunk_k == nullptr || idx < chunk_start);
     float dot = 0.0f;
     if (sealed) {
       const uint8_t* kr = k_base + static_cast<int64_t>(idx) * kKRowBytes;
@@ -1988,9 +1995,7 @@ __global__ void DsaCptcReferenceKernel(
       }
     } else {
       const __nv_bfloat16* kr =
-          (idx < kDsaCptcSinkTokens)
-              ? (sink_k_base + static_cast<int64_t>(idx) * kHeadDim)
-              : (ring_k_base + static_cast<int64_t>(idx & (kDsaCptcRingTokens - 1)) * kHeadDim);
+          DsaCptcDenseRow<kHeadDim>(idx, sink_k_base, ring_k_base, chunk_k_base, chunk_start);
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         dot += qv[r] * __bfloat162float(kr[lane + 32 * r]);
@@ -2015,9 +2020,7 @@ __global__ void DsaCptcReferenceKernel(
       }
     } else {
       const __nv_bfloat16* vr =
-          (idx < kDsaCptcSinkTokens)
-              ? (sink_v_base + static_cast<int64_t>(idx) * kHeadDim)
-              : (ring_v_base + static_cast<int64_t>(idx & (kDsaCptcRingTokens - 1)) * kHeadDim);
+          DsaCptcDenseRow<kHeadDim>(idx, sink_v_base, ring_v_base, chunk_v_base, chunk_start);
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         acc[r] = acc[r] * alpha + prob * __bfloat162float(vr[lane + 32 * r]);

@@ -119,13 +119,15 @@ are rejected).
   paged block reuse and host-tiered staging (`KvStageGather`).
 - **Physical-block-tagged BF16 Sink/Ring cache (`PagedCptcWindowState`):** Kernel-private device buffers cache the
   leading 128 sink tokens and recent 256-token ring in rotated BF16, keyed by `(physical_block_id, sub_block)` and
-  logical `base_pos`. Because keys are tied to physical pages rather than batch slot indices, continuous-batching
-  slot permutation, prefix sharing, and physical block recycling stay coherent without host synchronization.
+  logical `base_pos`. The window uses the CUDA provider allocator and is capped per node by
+  `session.kv_cache.cptc_window_bytes` (default 16 MiB). Switching the bound cache tensors invalidates the window;
+  reads then use the self-contained packed cache. Set the budget to `0` to disable the window, as required for CUDA
+  graph capture.
 - **Write-through sealing:** Full 16-token prefill sub-blocks contained in the step's input are sealed directly from
   the input tensor; boundary and decode tokens stage into the tagged BF16 window and write a valid per-token CPTC
-  row (`mu = 0`) until slot 15 completes and seals the full 16-token BMS block. Attention reads from the tagged BF16
-  window on tag hit for sink/ring positions and falls back to CPTC + BMS decoding for older or evicted blocks,
-  with seed-0 forward RHT on `Q` and inverse RHT on `output`.
+  row until slot 15 completes and seals the full 16-token BMS block when the full window entry is available. Attention
+  reads the current chunk before appending or sealing, uses the tagged BF16 window on a hit for previous tokens, and
+  falls back to CPTC + BMS decoding otherwise. It applies seed-0 forward RHT on `Q` and inverse RHT on `output`.
 
 > **Compatibility decision.** `PagedAttention` is already serialized as `com.microsoft::PagedAttention`
 > opset 1. [§4](#4-schema-the-compatible-contract) is the single normative contract for that opset and
