@@ -391,6 +391,13 @@ def _build_canonical_nvfp4_qmoe_model(
     quant_type: str = "nvfp4",
     use_fp16: bool = False,
     weight_layout: str = "legacy",
+    activation_type: str = "swiglu",
+    activation_alpha: float | None = None,
+    activation_beta: float | None = None,
+    routing_type: str | None = None,
+    routed_scaling_factor: float | None = None,
+    normalize_routing_weights: int = 1,
+    with_router_bias: bool = False,
 ) -> str:
     """Builds a chain of QMoE layers with random NVFP4 weights.
 
@@ -506,9 +513,33 @@ def _build_canonical_nvfp4_qmoe_model(
             add_tensor(wf, s2_name, fc2_s, scale_dtype)
             add_tensor(wf, g1_name, fc1_g, TensorProto.FLOAT)
             add_tensor(wf, g2_name, fc2_g, TensorProto.FLOAT)
+            rb_name = ""
+            if with_router_bias:
+                rb_name = f"model.layers.{l_idx}.mlp.router_bias"
+                rb_f32 = rng.uniform(-0.35, 0.35, size=(ne,)).astype(np.float32)
+                rb_data = rb_f32.astype(np.float16).view(np.uint16) if use_fp16 else _float32_to_bfloat16_u16(rb_f32)
+                add_tensor(wf, rb_name, rb_data, act_onnx_dtype)
 
             r_in_name = "router_probs" if layer_experts is None else f"router_probs_{l_idx}"
             out_name = "Y" if l_idx == num_layers - 1 else f"H_{l_idx}"
+            node_kwargs = {
+                "activation_type": activation_type,
+                "normalize_routing_weights": normalize_routing_weights,
+                "k": min(top_k, ne),
+                "expert_weight_bits": 4,
+                "block_size": blk_size,
+                "swiglu_fusion": 1,
+                "quant_type": quant_type,
+                "weights_prepacked": 1,
+            }
+            if activation_alpha is not None:
+                node_kwargs["activation_alpha"] = activation_alpha
+            if activation_beta is not None:
+                node_kwargs["activation_beta"] = activation_beta
+            if routing_type is not None:
+                node_kwargs["routing_type"] = routing_type
+            if routed_scaling_factor is not None:
+                node_kwargs["routed_scaling_factor"] = routed_scaling_factor
             node = helper.make_node(
                 "QMoE",
                 inputs=[
@@ -526,21 +557,14 @@ def _build_canonical_nvfp4_qmoe_model(
                     "",
                     "",
                     "",
-                    "",
+                    rb_name,
                     g1_name,
                     g2_name,
                 ],
                 outputs=[out_name],
                 name=f"model/layers.{l_idx}/mlp/QMoE_node_{l_idx}",
                 domain="com.microsoft",
-                activation_type="swiglu",
-                normalize_routing_weights=1,
-                k=min(top_k, ne),
-                expert_weight_bits=4,
-                block_size=blk_size,
-                swiglu_fusion=1,
-                quant_type=quant_type,
-                weights_prepacked=1,
+                **node_kwargs,
             )
             nodes.append(node)
             cur_in = out_name
@@ -695,6 +719,7 @@ class TestQMoEOffloadV4(unittest.TestCase):
             "test_v4_zero_cold_doorbell_",
             "test_v4_skip_zero_cold_doorbell_",
             "test_v4_tail_substitution_",
+            "test_v4_elastic_reclaim_api_",
         )
         if not self._nvfp4_supported and not self._testMethodName.startswith(int_only_prefixes):
             self.skipTest(self._nvfp4_skip_reason or "This build does not enable USE_FP4_QMOE (NVFP4 QMoE)")
@@ -781,8 +806,8 @@ class TestQMoEOffloadV4(unittest.TestCase):
             f"Relative L2 mismatch in {label}: rel_l2={rel_l2}, max_diff={max_diff}, max_ref={max_ref}",
         )
 
-    def _run_bf16(self, sess, x_f32: np.ndarray, r_f32: np.ndarray) -> np.ndarray:
-        return _run_qmoe_bf16(sess, x_f32, r_f32)
+    def _run_bf16(self, sess, x_f32: np.ndarray, r_f32: np.ndarray, run_options=None) -> np.ndarray:
+        return _run_qmoe_bf16(sess, x_f32, r_f32, run_options=run_options)
 
     def test_discarded_prototype_features_rejected(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -5958,6 +5983,170 @@ with tempfile.TemporaryDirectory() as directory:
                 if hidden_size == 256:
                     self.assertIn("QMoEOffload INT3 prefill layer=0 source=resident routes=40 grouped=1", captured[0])
                     self.assertIn("QMoEOffload INT3 prefill layer=0 source=streamed routes=80 grouped=1", captured[0])
+
+    def test_v4_situ_routing_primary_peer_cold_placement_reclaim_and_substitution(self):
+        # Forces primary GPU, peer GPU (when >=2 GPUs are available), and cold CPU placement with non-default
+        # SiTU (alpha=2.5, beta=1.25) and sigmoid routing (routed_scaling_factor=1.5, router_bias), verifying
+        # reference parity before and after elastic reclaim with tail substitution disabled, then tests tail
+        # substitution separately.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            num_experts = 16
+            top_k = 4
+            model_path = _build_canonical_nvfp4_qmoe_model(
+                tmpdir,
+                num_layers=1,
+                num_experts=num_experts,
+                hidden_size=128,
+                inter_size=64,
+                top_k=top_k,
+                seed=7741,
+                activation_type="situ",
+                activation_alpha=2.5,
+                activation_beta=1.25,
+                routing_type="sigmoid",
+                routed_scaling_factor=1.5,
+                normalize_routing_weights=1,
+                with_router_bias=True,
+            )
+            slot_bytes = 13832
+            fixed_bytes = 2 * num_experts * 4
+            primary_slots = 6
+            peer_slots = 4
+
+            sess_ref = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+
+            offload_cfg = {
+                "session.moe.offload.mode": "required",
+                "session.moe.offload.placement": "static",
+                "session.moe.offload.cpu_execution": "auto",
+                "session.moe.offload.device_expert_bytes": str(fixed_bytes + primary_slots * slot_bytes),
+                "session.moe.offload.elastic_reclaim_bytes": str(4 * slot_bytes),
+                "session.moe.offload.tail_substitution_threshold": "0",
+            }
+            has_peer_gpu = False
+            try:
+                cudart = _load_cudart()
+                dev_count = ctypes.c_int(0)
+                if cudart.cudaGetDeviceCount(ctypes.byref(dev_count)) == 0:
+                    has_peer_gpu = dev_count.value >= 2
+            except Exception:
+                has_peer_gpu = False
+            if has_peer_gpu:
+                offload_cfg["session.moe.offload.peer_device_ids"] = "1"
+                offload_cfg["session.moe.offload.peer_device_expert_bytes"] = str(fixed_bytes + peer_slots * slot_bytes)
+
+            sess_offload = self._make_session(model_path, offload_cfg)
+
+            rng = np.random.default_rng(7742)
+            # Construct batches whose top-k routes span low (primary), mid (peer), and high (cold CPU) experts.
+            cases = []
+            for t_rows in (1, 2, 4, 16):
+                x = rng.standard_normal((t_rows, 128), dtype=np.float32) * 0.5
+                r = rng.standard_normal((t_rows, num_experts), dtype=np.float32) * 0.25
+                for row in range(t_rows):
+                    # Explicitly boost one low (primary), one mid (peer), and two high (cold) experts per row.
+                    r[row, row % 4] += 4.0
+                    r[row, 6 + (row % 4)] += 3.5
+                    r[row, 12 + (row % 4)] += 3.0
+                    r[row, 15 - (row % 4)] += 2.5
+                y_ref = self._run_bf16(sess_ref, x, r)
+                cases.append((t_rows, x, r, y_ref))
+
+            # 1. Before elastic reclaim: primary + (peer) + cold CPU must match un-offloaded reference.
+            for t_rows, x, r, y_ref in cases:
+                y_got = self._run_bf16(sess_offload, x, r)
+                self._assert_parity(y_ref, y_got, f"situ_before_reclaim(T={t_rows})")
+
+            # 2. Trigger elastic reclaim via run control and verify parity after reclaim.
+            ro_reclaim = ort.RunOptions()
+            ro_reclaim.add_run_config_entry("ep.cuda.qmoe_elastic_reclaim_bytes", str(4 * slot_bytes))
+            for idx, (t_rows, x, r, y_ref) in enumerate(cases):
+                y_got = self._run_bf16(sess_offload, x, r, run_options=ro_reclaim if idx == 0 else None)
+                self._assert_parity(y_ref, y_got, f"situ_after_reclaim(T={t_rows})")
+
+            # 3. Restore elastic pages (target=0) and verify parity again.
+            ro_restore = ort.RunOptions()
+            ro_restore.add_run_config_entry("ep.cuda.qmoe_elastic_reclaim_bytes", "0")
+            for idx, (t_rows, x, r, y_ref) in enumerate(cases):
+                y_got = self._run_bf16(sess_offload, x, r, run_options=ro_restore if idx == 0 else None)
+                self._assert_parity(y_ref, y_got, f"situ_after_restore(T={t_rows})")
+            del sess_offload
+
+            # 4. Separate tail-substitution check on the same SiTU + sigmoid model.
+            sub_cfg = dict(offload_cfg)
+            sub_cfg["session.moe.offload.tail_substitution_threshold"] = "0.5"
+            sub_cfg["session.moe.offload.tail_substitution_min_rank"] = "2"
+            sess_sub = self._make_session(model_path, sub_cfg)
+            x_sub = rng.standard_normal((2, 128), dtype=np.float32) * 0.5
+            r_sub = np.full((2, num_experts), -10.0, dtype=np.float32)
+            # Top-2 are primary-resident, rank 2-3 are cold experts with small margin above resident experts.
+            r_sub[:, 0] = 5.0
+            r_sub[:, 1] = 4.5
+            r_sub[:, 12] = 0.05
+            r_sub[:, 13] = 0.04
+            r_sub[:, 2] = 0.02
+            r_sub[:, 3] = 0.01
+            y_no_sub = self._run_bf16(sess_ref, x_sub, r_sub)
+            y_sub = self._run_bf16(sess_sub, x_sub, r_sub)
+            self.assertTrue(np.all(np.isfinite(y_sub)))
+            self.assertGreater(float(np.max(np.abs(y_sub - y_no_sub))), 1e-4)
+            del sess_sub
+            del sess_ref
+
+    def test_v4_elastic_reclaim_api_symbols_in_cuda_provider_libraries(self):
+        # Verify OrtCudaMoeTrySetDeviceElasticReclaimBytes (OrtErrorCode return) and
+        # OrtCudaMoeSetDeviceElasticReclaimBytes (uint64_t return) can be loaded and invoked
+        # from every available CUDA provider shared library (built-in and/or plugin).
+        ort_dir = os.path.dirname(os.path.abspath(ort.__file__))
+        search_dirs = [
+            os.path.join(ort_dir, "capi"),
+            ort_dir,
+            os.getcwd(),
+        ]
+        plugin_env = os.environ.get("ORT_CUDA_PLUGIN_PATH", "")
+        if plugin_env:
+            search_dirs.insert(0, os.path.dirname(os.path.abspath(plugin_env)))
+
+        if sys.platform == "win32":
+            lib_names = ("onnxruntime_providers_cuda.dll", "onnxruntime_providers_cuda_plugin.dll")
+        else:
+            lib_names = ("libonnxruntime_providers_cuda.so", "libonnxruntime_providers_cuda_plugin.so")
+
+        found_paths = []
+        seen = set()
+        if plugin_env and os.path.isfile(plugin_env):
+            rp = os.path.realpath(plugin_env)
+            seen.add(rp)
+            found_paths.append(plugin_env)
+        for d in search_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            for name in lib_names:
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    rp = os.path.realpath(p)
+                    if rp not in seen:
+                        seen.add(rp)
+                        found_paths.append(p)
+
+        self.assertGreater(len(found_paths), 0, f"No CUDA provider library found in {search_dirs}")
+        for lib_path in found_paths:
+            with self.subTest(library=os.path.basename(lib_path)):
+                lib = ctypes.CDLL(lib_path)
+                try_fn = lib.OrtCudaMoeTrySetDeviceElasticReclaimBytes
+                try_fn.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+                try_fn.restype = ctypes.c_int
+
+                best_effort_fn = lib.OrtCudaMoeSetDeviceElasticReclaimBytes
+                best_effort_fn.argtypes = [ctypes.c_int, ctypes.c_uint64]
+                best_effort_fn.restype = ctypes.c_uint64
+
+                out_evicted = ctypes.c_uint64(999)
+                # Invalid device_id (-1) must return ORT_INVALID_ARGUMENT (2) and write 0 to out_evicted.
+                err = try_fn(-1, 0, ctypes.byref(out_evicted))
+                self.assertEqual(err, 2)
+                self.assertEqual(out_evicted.value, 0)
+                self.assertEqual(best_effort_fn(-1, 0), 0)
 
     def test_v4_int4_and_int3_overridable_expert_initializers_are_not_relocated_to_cpu(self):
         # An initializer that is also a graph input can be overridden per run, so it is not constant, and the offload

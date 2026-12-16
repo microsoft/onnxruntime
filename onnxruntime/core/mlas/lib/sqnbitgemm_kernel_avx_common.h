@@ -92,6 +92,61 @@ QNBitGemmPackQuantBDataSize(
     }
 }
 
+static inline void
+PackQ4SubBlk(
+    const std::byte* QuantBData,
+    std::byte* PackedQuantBData,
+    size_t pack_byte_pair_count,
+    size_t pack_data_size)
+{
+    const size_t half_data_size = pack_data_size / 2;
+    size_t byte_pair_idx = 0;
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+    const __m128i mask_hi = _mm_set1_epi8(static_cast<char>(0xF0));
+    for (; byte_pair_idx + 16 <= pack_byte_pair_count; byte_pair_idx += 16) {
+        const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(QuantBData + byte_pair_idx));
+        const __m128i s1 = _mm_loadu_si128(
+            reinterpret_cast<const __m128i*>(QuantBData + byte_pair_idx + half_data_size));
+        const __m128i d0 = _mm_or_si128(
+            _mm_and_si128(s0, mask_lo),
+            _mm_and_si128(_mm_slli_epi16(s1, 4), mask_hi));
+        const __m128i d1 = _mm_or_si128(
+            _mm_and_si128(_mm_srli_epi16(s0, 4), mask_lo),
+            _mm_and_si128(s1, mask_hi));
+        _mm_storeu_si128(
+            reinterpret_cast<__m128i*>(PackedQuantBData + 2 * byte_pair_idx),
+            _mm_unpacklo_epi8(d0, d1));
+        _mm_storeu_si128(
+            reinterpret_cast<__m128i*>(PackedQuantBData + 2 * byte_pair_idx + 16),
+            _mm_unpackhi_epi8(d0, d1));
+    }
+    if (byte_pair_idx + 8 <= pack_byte_pair_count) {
+        const __m128i s0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(QuantBData + byte_pair_idx));
+        const __m128i s1 = _mm_loadl_epi64(
+            reinterpret_cast<const __m128i*>(QuantBData + byte_pair_idx + half_data_size));
+        const __m128i d0 = _mm_or_si128(
+            _mm_and_si128(s0, mask_lo),
+            _mm_and_si128(_mm_slli_epi16(s1, 4), mask_hi));
+        const __m128i d1 = _mm_or_si128(
+            _mm_and_si128(_mm_srli_epi16(s0, 4), mask_lo),
+            _mm_and_si128(s1, mask_hi));
+        _mm_storeu_si128(
+            reinterpret_cast<__m128i*>(PackedQuantBData + 2 * byte_pair_idx),
+            _mm_unpacklo_epi8(d0, d1));
+        byte_pair_idx += 8;
+    }
+    for (; byte_pair_idx < pack_byte_pair_count; ++byte_pair_idx) {
+        const std::byte src0 = QuantBData[byte_pair_idx];
+        const std::byte src1 = QuantBData[byte_pair_idx + half_data_size];
+
+        std::byte& dst0 = PackedQuantBData[2 * byte_pair_idx];
+        std::byte& dst1 = PackedQuantBData[2 * byte_pair_idx + 1];
+
+        dst0 = (src0 & std::byte{0x0F}) | ((src1 & std::byte{0x0F}) << 4);
+        dst1 = (src0 >> 4) | ((src1 >> 4) << 4);
+    }
+}
+
 static void
 SQ4BitGemmPackQuantBData(
     size_t N,
@@ -110,61 +165,35 @@ SQ4BitGemmPackQuantBData(
 
     const size_t BlockCountK = MlasDivRoundup(K, BlkLen);
     const size_t BlkDataSize = MlasQNBitBlkDataSizeInBytes(BlkBitWidth, BlkLen);
-    const size_t Iterations = N * BlockCountK;  // one iteration per block
+    if (N == 0 || BlockCountK == 0) {
+        return;
+    }
 
     size_t SubBlkLen = (BlkLen == 16) ? 16 : (BlkLen == 32 ? 32 : 64);
 
     const size_t SubBlkDataSize = SubBlkLen / 2;
     const size_t SubBlkBytePairCount = SubBlkLen / 4;
 
-    //
-    // For SubBlkLen == 16, pack 16 4-bit values (8 bytes) at a time like this:
-    //
-    // src: | v0 v1 | v2 v3 | v4 v5 | v6 v7 | v8 v9 | vA vB | vC vD | vE vF |
-    //   =>
-    // dst: | v0 v8 | v1 v9 | v2 vA | v3 vB | v4 vC | v5 vD | v6 vE | v7 vF |
-    //
-
-    //
-    // For SubBlkLen == 32, pack 32 4-bit values (16 bytes) at a time like this:
-    //
-    // src: | v0  v1  | v2  v3  | ... | v28 v29 | v30 v31 |
-    //   =>
-    // dst: | v0  v16 | v1  v17 | ... | v14 v30 | v15 v31 |
-    //
-
-    //
-    // For SubBlkLen == 64, pack 32 4-bit values (16 bytes) at a time like this:
-    //
-    // src: | v0  v1  | v2  v3  | ... | v28 v29 | v30 v31 | v32 v33 | v34 v33 |
-    //   =>
-    // dst: | v0  v32 | v1  v33 | ... | v30 v62 | v31 v63 |
-    //
+    const size_t NPanels = MlasDivRoundup(N, 16);
+    MLAS_THREADPOOL* PackThreadPool = (NPanels >= 4 && N * BlockCountK * BlkDataSize >= 262144) ? ThreadPool : nullptr;
 
     MlasTrySimpleParallel(
-        ThreadPool, Iterations,
-        [&](ptrdiff_t tid) {
-            const size_t n = tid / BlockCountK;
-            const size_t k_blk = tid % BlockCountK;
+        PackThreadPool, NPanels,
+        [&](ptrdiff_t panel_idx) {
+            const size_t n_start = static_cast<size_t>(panel_idx) * 16;
+            const size_t n_end = std::min(n_start + 16, N);
+            for (size_t n = n_start; n < n_end; ++n) {
+                for (size_t k_blk = 0; k_blk < BlockCountK; ++k_blk) {
+                    const size_t data_offset = n * BlockCountK * BlkDataSize + k_blk * BlkDataSize;
+                    const std::byte* QuantBData = QuantBDataBegin + data_offset;
+                    std::byte* PackedQuantBData = PackedQuantBDataBegin + data_offset;
 
-            const size_t data_offset = n * BlockCountK * BlkDataSize + k_blk * BlkDataSize;
-            const std::byte* QuantBData = QuantBDataBegin + data_offset;
-            std::byte* PackedQuantBData = PackedQuantBDataBegin + data_offset;
-
-            for (size_t kk = 0; kk < BlkLen; kk += SubBlkLen) {
-                for (size_t byte_pair_idx = 0; byte_pair_idx < SubBlkBytePairCount; ++byte_pair_idx) {
-                    const std::byte src0 = QuantBData[byte_pair_idx];
-                    const std::byte src1 = QuantBData[byte_pair_idx + SubBlkDataSize / 2];
-
-                    std::byte& dst0 = PackedQuantBData[2 * byte_pair_idx];
-                    std::byte& dst1 = PackedQuantBData[2 * byte_pair_idx + 1];
-
-                    dst0 = (src0 & std::byte{0x0F}) | ((src1 & std::byte{0x0F}) << 4);
-                    dst1 = (src0 >> 4) | ((src1 >> 4) << 4);
+                    for (size_t kk = 0; kk < BlkLen; kk += SubBlkLen) {
+                        PackQ4SubBlk(QuantBData, PackedQuantBData, SubBlkBytePairCount, SubBlkDataSize);
+                        QuantBData += SubBlkDataSize;
+                        PackedQuantBData += SubBlkDataSize;
+                    }
                 }
-
-                QuantBData += SubBlkDataSize;
-                PackedQuantBData += SubBlkDataSize;
             }
         }
     );
@@ -224,10 +253,10 @@ PackQuantB(
         return;
     }
     
-    // OPTIMIZATION: Coarser-grained parallelization for PackQuantB too
-    const size_t ChunkSubBlks = MlasQNBitPackChunkSize(SubBlkCountK, N, ThreadPool);
-    const size_t ChunkCount = MlasDivRoundup(SubBlkCountK, ChunkSubBlks);
-    const size_t Iterations = N * ChunkCount;  // Reduced from N * SubBlkCountK
+    // Parallelize over 16-column panels so threads write to strictly disjoint cache lines
+    // (GetContinueLayoutOffset* groups 4 columns per tile, so 16-column panels never share lines).
+    const size_t NPanels = MlasDivRoundup(N, 16);
+    MLAS_THREADPOOL* PackThreadPool = (NPanels >= 4 && N * SubBlkCountK * SubBlkDataSize >= 262144) ? ThreadPool : nullptr;
 
     // for avx2
     // dst: | v0 v32 | v1 v33 | ... | v30 v62 | v31 v63 |
@@ -242,34 +271,19 @@ PackQuantB(
     // dst blklen32: | v0 v16 | v1 v17 | ... | v14 v30 | v15 v31 |
     // dst blklen16: | v0 v8 | v1 v9 | v2 v11 | v3 v12 | v4 v13 | v5 v14 | v6 v15 | v7 v16 |
     MlasTrySimpleParallel(
-        ThreadPool, Iterations,
-        [&](ptrdiff_t tid) {
-            const size_t n = tid / ChunkCount;
-            const size_t chunk_idx = tid % ChunkCount;
-            const size_t k_subblk_start = chunk_idx * ChunkSubBlks;
-            const size_t k_subblk_end = std::min(k_subblk_start + ChunkSubBlks, SubBlkCountK);
-            
-            // Process multiple subblocks in this chunk
-            for (size_t k_subblk = k_subblk_start; k_subblk < k_subblk_end; ++k_subblk) {
+        PackThreadPool, NPanels,
+        [&](ptrdiff_t panel_idx) {
+            const size_t n_start = static_cast<size_t>(panel_idx) * 16;
+            const size_t n_end = std::min(n_start + 16, N);
+            for (size_t n = n_start; n < n_end; ++n) {
+            for (size_t k_subblk = 0; k_subblk < SubBlkCountK; ++k_subblk) {
                 const size_t src_data_offset = n * BlockCountK * BlkDataSize + k_subblk * SubBlkDataSize;
                 const std::byte* QuantBData = QuantBDataBegin + src_data_offset;
 
                 size_t PackBytePairCount = SubBlkBytePairCount;
                 size_t PackDataSize = SubBlkDataSize;
 
-                auto pack_subblk = [](
-                  const std::byte* QuantBData, std::byte* PackedQuantBData,
-                  size_t pack_byte_pair_count, size_t pack_data_size) {
-                for (size_t byte_pair_idx = 0; byte_pair_idx < pack_byte_pair_count; ++byte_pair_idx) {
-                    const std::byte src0 = QuantBData[byte_pair_idx];
-                    const std::byte src1 = QuantBData[byte_pair_idx + pack_data_size / 2];
-
-                    std::byte& dst0 = PackedQuantBData[2 * byte_pair_idx];
-                    std::byte& dst1 = PackedQuantBData[2 * byte_pair_idx + 1];
-
-                    dst0 = (src0 & std::byte{0x0F}) | ((src1 & std::byte{0x0F}) << 4);
-                    dst1 = (src0 >> 4) | ((src1 >> 4) << 4);
-                } };
+                auto pack_subblk = PackQ4SubBlk;
 
                 if (SubBlkLen > BlkLen && k_subblk == SubBlkCountK - 1 &&
                     SubBlkLen * SubBlkCountK > BlkLen * BlockCountK) {
@@ -312,6 +326,7 @@ PackQuantB(
                         pack_subblk(QuantBData, PackedQuantBData, PackBytePairCount, PackDataSize);
                     }
                 }
+            }
             }
         }
     );
@@ -390,7 +405,8 @@ ComputePackBlkSum(
   size_t BlkLen,
   size_t SubBlkLen,
   size_t N,
-  float* QuantBScaleBegin,
+  const float* SrcQuantBScaleBegin,
+  float* DstQuantBScaleBegin,
   const std::byte* QuantBZPBegin,
   float* BlockSumBegin,
   MLAS_THREADPOOL* ThreadPool,
@@ -400,56 +416,62 @@ ComputePackBlkSum(
         return;
     }
 
-    std::vector<float> QuantBScaleBeginCopy(N * BlockCountK);
-    std::copy(QuantBScaleBegin, QuantBScaleBegin + N * BlockCountK, QuantBScaleBeginCopy.begin());
+    // Read directly from SrcQuantBScaleBegin on the single-shot path; preallocate one scratch
+    // copy on the caller thread only for the staged null-scales (or in-place) path so worker
+    // threads never allocate.
+    std::vector<float> ScaleScratch;
+    const float* ScaleReadPtr = SrcQuantBScaleBegin;
+    if (ScaleReadPtr == nullptr || ScaleReadPtr == DstQuantBScaleBegin) {
+        ScaleScratch.assign(DstQuantBScaleBegin, DstQuantBScaleBegin + N * BlockCountK);
+        ScaleReadPtr = ScaleScratch.data();
+    }
 
     const size_t ZPCountK = QuantBZPBegin ? MlasDivRoundup(BlockCountK, 2) : 0;
     const int blks_per_sub = (BlkLen < SubBlkLen) ? (int)(SubBlkLen / BlkLen) : 0;
-    
-    // Coarser-grained parallelization: process chunks of K blocks together
-    const size_t ChunkBlks = MlasQNBitPackChunkSize(BlockCountK, N, ThreadPool);
-    const size_t ChunkCount = MlasDivRoundup(BlockCountK, ChunkBlks);
-    const size_t TotalIterations = N * ChunkCount;
-    
-    MlasTrySimpleParallel(ThreadPool, TotalIterations, [&](ptrdiff_t tid) {
-        const size_t n = tid / ChunkCount;
-        const size_t chunk_idx = tid % ChunkCount;
-        const size_t k_blk_start = chunk_idx * ChunkBlks;
-        const size_t k_blk_end = std::min(k_blk_start + ChunkBlks, BlockCountK);
-        
-        // Pre-compute row-major index for BlockSum (width 16 matrix)
-        const size_t blocksum_row_offset = (n / 16) * BlockCountK * 16;
-        const size_t blocksum_col_offset = n % 16;
-        
-        // Process all K blocks in this chunk
-        for (size_t k_blk = k_blk_start; k_blk < k_blk_end; ++k_blk) {
-            const float QuantBScale = QuantBScaleBeginCopy[n * BlockCountK + k_blk];
-            
-            uint8_t zp = 8;
-            if (QuantBZPBegin) {
-                size_t src_zp_offset = ZPCountK * n + k_blk / 2;
-                bool low_zp = k_blk % 2 == 0;
-                const std::byte* QuantBZP = QuantBZPBegin + src_zp_offset;
-                const std::byte low_mask{0X0F};
-                zp = (uint8_t)(low_zp ? ((*QuantBZP) & low_mask) : ((*QuantBZP) >> 4));
-            }
 
-            // BlockSum write using pre-computed offsets
-            const size_t dst_offset = blocksum_row_offset + k_blk * 16 + blocksum_col_offset;
-            *(BlockSumBegin + dst_offset) = -QuantBScale * zp;
-            
-            if (BlkLen == 16) {  // TODO
+    // Parallelize over 16-column panels so each thread owns disjoint 64-byte BlockSum cache lines
+    // and disjoint QuantBScale tiles (no false sharing, no allocations inside worker threads).
+    const size_t NPanels = MlasDivRoundup(N, 16);
+    MLAS_THREADPOOL* PackThreadPool = (NPanels >= 4 && N * BlockCountK >= 16384) ? ThreadPool : nullptr;
 
-            } else if (BlkLen >= SubBlkLen) {
-                const size_t scale_dst_offset = GetContinueLayoutOffsetSubBlk(N, n, BlockCountK, k_blk);
-                *(QuantBScaleBegin + scale_dst_offset) = QuantBScale;
-            } else {
-                size_t scale_dst_offset = GetContinueLayoutOffsetBlkInSubBlk(N, n, BlockCountK, k_blk, blks_per_sub);
-                *(QuantBScaleBegin + scale_dst_offset) = QuantBScale;
+    MlasTrySimpleParallel(PackThreadPool, NPanels, [&](ptrdiff_t panel_idx) {
+        const size_t n_start = static_cast<size_t>(panel_idx) * 16;
+        const size_t n_end = std::min(n_start + 16, N);
+        const size_t panel_cols = n_end - n_start;
+        const size_t blocksum_row_offset = static_cast<size_t>(panel_idx) * BlockCountK * 16;
+
+        for (size_t local_col = 0; local_col < panel_cols; ++local_col) {
+            const size_t n = n_start + local_col;
+            const size_t blocksum_col_offset = local_col;
+            const float* col_scales = ScaleReadPtr + n * BlockCountK;
+
+            for (size_t k_blk = 0; k_blk < BlockCountK; ++k_blk) {
+                const float QuantBScale = col_scales[k_blk];
+
+                uint8_t zp = 8;
+                if (QuantBZPBegin) {
+                    size_t src_zp_offset = ZPCountK * n + k_blk / 2;
+                    bool low_zp = k_blk % 2 == 0;
+                    const std::byte* QuantBZP = QuantBZPBegin + src_zp_offset;
+                    const std::byte low_mask{0X0F};
+                    zp = (uint8_t)(low_zp ? ((*QuantBZP) & low_mask) : ((*QuantBZP) >> 4));
+                }
+
+                const size_t dst_offset = blocksum_row_offset + k_blk * 16 + blocksum_col_offset;
+                *(BlockSumBegin + dst_offset) = -QuantBScale * zp;
+
+                if (BlkLen == 16) {
+                    *(DstQuantBScaleBegin + n * BlockCountK + k_blk) = QuantBScale;
+                } else if (BlkLen >= SubBlkLen) {
+                    const size_t scale_dst_offset = GetContinueLayoutOffsetSubBlk(N, n, BlockCountK, k_blk);
+                    *(DstQuantBScaleBegin + scale_dst_offset) = QuantBScale;
+                } else {
+                    size_t scale_dst_offset = GetContinueLayoutOffsetBlkInSubBlk(N, n, BlockCountK, k_blk, blks_per_sub);
+                    *(DstQuantBScaleBegin + scale_dst_offset) = QuantBScale;
+                }
             }
         }
-    }
-    );
+    });
 }
 
 static void
@@ -544,12 +566,10 @@ PackQuantBDataAndBlkSum(
         PackQuantB(QuantBDataBegin, PackedQuantB.PackedQuantBData, ThreadPool, N, BlockCountK, BlkLen, SubBlkLen);
     }
 
-    if (QuantBScaleBegin) {
-        std::copy(QuantBScaleBegin, QuantBScaleBegin + N * BlockCountK, PackedQuantB.PackedQuantBScale);
-    }
-
     if ((QuantBScaleBegin && !HasZeroPoint) || QuantBZPBegin) {
-        ComputePackBlkSum(BlkLen, SubBlkLen, N, PackedQuantB.PackedQuantBScale, QuantBZPBegin, PackedQuantB.QuantBBlkSum, ThreadPool, BlockCountK);
+        ComputePackBlkSum(BlkLen, SubBlkLen, N, QuantBScaleBegin, PackedQuantB.PackedQuantBScale, QuantBZPBegin, PackedQuantB.QuantBBlkSum, ThreadPool, BlockCountK);
+    } else if (QuantBScaleBegin) {
+        std::copy(QuantBScaleBegin, QuantBScaleBegin + N * BlockCountK, PackedQuantB.PackedQuantBScale);
     }
 }
 

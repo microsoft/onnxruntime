@@ -66,6 +66,8 @@ ONNX_OPERATOR_KERNEL_EX(
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TRotary", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TNorm", WebGpuSupportedFloatTypes())
         .TypeConstraint("TQuery", WebGpuSupportedFloatTypes())
         .TypeConstraint("TValue", WebGpuSupportedFloatTypes())
         .TypeConstraint("TCache", WebGpuSupportedFloatTypes())
@@ -569,6 +571,8 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   ORT_RETURN_IF_NOT((context.InputCount() <= 18 || context.Input<Tensor>(18) == nullptr) &&
                         (context.InputCount() <= 19 || context.Input<Tensor>(19) == nullptr),
                     "DynamicSparseAttention: INT8 cache scales are only supported by CUDA.");
+  ORT_RETURN_IF(context.InputCount() > 20 && context.Input<Tensor>(20) != nullptr,
+                "DynamicSparseAttention: output_gate is only supported by CUDA.");
   const Tensor* auxiliary_key = context.Input<Tensor>(5);
   const Tensor* auxiliary_value = context.Input<Tensor>(6);
   const Tensor* selected_indices = context.Input<Tensor>(7);
