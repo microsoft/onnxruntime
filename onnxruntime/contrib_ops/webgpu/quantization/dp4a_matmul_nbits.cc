@@ -14,9 +14,59 @@ Status DP4AMatMulQuantizeProgram::GenerateShaderCode(ShaderHelper& shader) const
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
                                                  ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
-  const auto& scales = shader.AddOutput("scales", ShaderUsage::UseUniform);
-  return WGSL_TEMPLATE_APPLY(shader, "quantization/dp4a_quantize.wgsl.template", WGSL_TEMPLATE_VARIABLE(a, a),
-                             WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales, scales));
+  const auto* scales = combined_output_ ? nullptr : &shader.AddOutput("scales", ShaderUsage::UseUniform);
+  return WGSL_TEMPLATE_APPLY(shader, "quantization/dp4a_quantize.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(combined_output, combined_output_),
+                             WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(output, output),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(scales, scales));
+}
+
+Status ApplyDP4AQuantizeCombined(const Tensor* a, uint32_t batch_count, uint32_t K,
+                                 onnxruntime::webgpu::ComputeContext& context, Tensor* output) {
+  ORT_RETURN_IF_NOT(K % 128 == 0 && output->Shape().Size() ==
+                                        static_cast<int64_t>(batch_count) * (K / 4 + K / 128),
+                    "Invalid fused DP4A quantization shape.");
+  DP4AMatMulQuantizeProgram program{true};
+  program.SetWorkgroupSize(64);
+  program.SetDispatchGroupSize((batch_count * K / 4 + 63) / 64);
+  program.AddInput({a, ProgramTensorMetadataDependency::TypeAndRank, 4})
+      .AddOutput({output, ProgramTensorMetadataDependency::Rank, 1})
+      .AddUniformVariable({batch_count * K / 4});
+  return context.RunProgram(program);
+}
+
+Status DP4AFusedDecodeProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& packed_a = shader.AddInput("packed_a");
+  const auto& b0 = shader.AddInput("b0");
+  const auto& scales0 = shader.AddInput("scales0");
+  const auto& b1 = shader.AddInput("b1");
+  const auto& scales1 = shader.AddInput("scales1");
+  const auto* b2 = is_mlp_ ? nullptr : &shader.AddInput("b2");
+  const auto* scales2 = is_mlp_ ? nullptr : &shader.AddInput("scales2");
+  const auto* bias0 = has_bias0_ ? &shader.AddInput("bias0") : nullptr;
+  const auto* bias1 = has_bias1_ ? &shader.AddInput("bias1") : nullptr;
+  const auto& out0 = shader.AddOutput("out0", ShaderUsage::UseElementTypeAlias);
+  const auto* out1 = is_mlp_ ? nullptr : &shader.AddOutput("out1");
+  const auto* out2 = is_mlp_ ? nullptr : &shader.AddOutput("out2");
+  return WGSL_TEMPLATE_APPLY(shader, "quantization/dp4a_fused_decode.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(has_bias0, has_bias0_),
+                             WGSL_TEMPLATE_PARAMETER(has_bias1, has_bias1_),
+                             WGSL_TEMPLATE_PARAMETER(is_mlp, is_mlp_),
+                             WGSL_TEMPLATE_PARAMETER(n_bits, nbits_),
+                             WGSL_TEMPLATE_PARAMETER(packed_a_words, packed_a_words_),
+                             WGSL_TEMPLATE_PARAMETER(single_scale_weights, single_scale_weights_),
+                             WGSL_TEMPLATE_PARAMETER(tiled_k, tiled_k_),
+                             WGSL_TEMPLATE_VARIABLE(b0, b0), WGSL_TEMPLATE_VARIABLE(b1, b1),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(b2, b2),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias0, bias0),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias1, bias1),
+                             WGSL_TEMPLATE_VARIABLE(out0, out0),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(out1, out1),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(out2, out2),
+                             WGSL_TEMPLATE_VARIABLE(packed_a, packed_a),
+                             WGSL_TEMPLATE_VARIABLE(scales0, scales0),
+                             WGSL_TEMPLATE_VARIABLE(scales1, scales1),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(scales2, scales2));
 }
 
 Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
@@ -119,7 +169,7 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
                                   const Tensor* lora_at, Tensor* lora_down, const Tensor* lora_b_scales,
                                   const Tensor* lora_a_scales) {
   const bool has_qlora_down = lora_at != nullptr;
-  ORT_RETURN_IF_NOT(!has_qlora_down || (lora_a_scales && lora_down && a->IsDataType<float>() && nbits == 4 &&
+  ORT_RETURN_IF_NOT(!has_qlora_down || (lora_a_scales && lora_down && nbits == 4 &&
                                         block_size == 32 && M == 1 && dispatch_M == 1 &&
                                         !weight_index && !weight_index_indirect && !zero_points && !bias && !lora_t),
                     "Unsupported joint DP4A QLoRA decode projection.");
@@ -171,7 +221,7 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
     const bool broadcast_a = dispatch_M > M;
     // The narrow projection changes the K reduction order. Keep partial sums
     // and the final reduction in FP32, then cast once when storing the output.
-    const bool acc_f32 = small_n || context.EnableMatmulFp32Accumulation();
+    const bool acc_f32 = small_n || has_qlora_down || context.EnableMatmulFp32Accumulation();
     DP4AMatMulNBitsKParallelProgram mul_program{
         tile_size_k_vec, tile_size_n, nbits, has_zero_points, has_bias, has_weight_idx,
         has_weight_idx_indirect, single_scale_weights, broadcast_a, acc_f32, has_qlora_up, has_qlora_down};
@@ -270,26 +320,20 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
 }
 
 bool CanApplyDP4AMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& context, uint64_t accuracy_level,
-                                   uint32_t block_size, uint32_t N, uint32_t K, uint32_t components_k, uint32_t M,
-                                   bool has_weight_idx_indirect, const Tensor* y) {
+                                   uint32_t block_size, uint32_t N, uint32_t K, uint32_t components_k,
+                                   uint32_t M, const Tensor* y) {
+  // Extra preparation dispatches outweigh DP4A savings for NVIDIA FP16 at small M.
+  if (M < kMinMForTileOptimization && y->IsDataType<MLFloat16>() &&
+      context.AdapterInfo().vendor == std::string_view{"nvidia"}) {
+    return false;
+  }
   // macOS - Avoid using dp4a on Metal, as it does not appear to have native dp4a support.
   // https://github.com/gpuweb/gpuweb/issues/2677#issuecomment-1713292226
   // Use 'vendor' to check for metal; 'backend' is always WEBGPU when running under wasm.
-  // DP4A requires quantization blocks to divide K evenly.
-  bool use_dp4a = block_size != 0 && K % block_size == 0 &&
-                  context.HasFeature(wgpu::FeatureName::Subgroups) &&
-                  context.AdapterInfo().vendor != std::string_view{"apple"};
-  if (!(accuracy_level == 4 && block_size % 32 == 0 && components_k == 4 && K % 128 == 0 && N % 16 == 0 && use_dp4a)) {
-    return false;
-  }
-
-  // Dispatch precondition: DP4A is used either when M is large enough (and the
-  // weight is contiguous), or unconditionally on FP32-only GPUs and Qualcomm
-  // GPUs where integer math beats FP32.
-  const bool m_large_enough = (M >= kMinMForTileOptimization && !has_weight_idx_indirect);
-  const bool fp32_output = (y != nullptr && y->DataType() == DataTypeImpl::GetType<float>());
-  const bool qualcomm_vendor = context.AdapterInfo().vendor == std::string_view{"qualcomm"};
-  return m_large_enough || fp32_output || qualcomm_vendor;
+  const bool use_dp4a = context.HasFeature(wgpu::FeatureName::Subgroups) &&
+                        context.AdapterInfo().vendor != std::string_view{"apple"};
+  return accuracy_level == 4 && block_size % 32 == 0 && components_k == 4 &&
+         K % 128 == 0 && K % block_size == 0 && N % 16 == 0 && use_dp4a;
 }
 
 }  // namespace webgpu

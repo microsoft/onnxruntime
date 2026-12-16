@@ -1,0 +1,160 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// One workgroup computes four columns of all projections. Each column has 32
+// lanes along K; the activation quantization is shared by every projection.
+#param is_mlp
+#param packed_a_words
+#param tiled_k
+#param has_bias0
+#param has_bias1
+#param n_bits
+#param single_scale_weights
+#use .getByOffset .setByOffset
+
+var<workgroup> partial0 : array<array<f32, 32>, 4>;
+var<workgroup> partial1 : array<array<f32, 32>, 4>;
+var<workgroup> staged_a : array<u32, packed_a_words>;
+#if !is_mlp
+var<workgroup> partial2 : array<array<f32, 32>, 4>;
+#endif
+
+fn dot_weight_word(a0: u32, a1: u32, w: u32) -> i32 {
+  let low = unpack4xU8(w & 0x0f0f0f0fu);
+  let high = unpack4xU8((w >> 4u) & 0x0f0f0f0fu);
+  let w0 = pack4xI8(vec4<i32>(i32(low[0]) - 8, i32(high[0]) - 8,
+                              i32(low[1]) - 8, i32(high[1]) - 8));
+  let w1 = pack4xI8(vec4<i32>(i32(low[2]) - 8, i32(high[2]) - 8,
+                              i32(low[3]) - 8, i32(high[3]) - 8));
+  return dot4I8Packed(a0, w0) + dot4I8Packed(a1, w1);
+}
+
+fn dot_block(a0: vec4<u32>, a1: vec4<u32>, weights: vec4<u32>) -> i32 {
+  return dot_weight_word(a0[0], a0[1], weights[0]) +
+         dot_weight_word(a0[2], a0[3], weights[1]) +
+         dot_weight_word(a1[0], a1[1], weights[2]) +
+         dot_weight_word(a1[2], a1[3], weights[3]);
+}
+
+#if is_mlp && n_bits == 2
+fn dot_block_2(a0: vec4<u32>, a1: vec4<u32>, w0: u32, w1: u32) -> i32 {
+  var result = 0;
+  for (var group = 0u; group < 8u; group++) {
+    let word = select(w0, w1, group >= 4u);
+    let shift = (group % 4u) * 8u;
+    let weights = pack4xI8(vec4<i32>(
+        i32((word >> shift) & 3u) - 2,
+        i32((word >> (shift + 2u)) & 3u) - 2,
+        i32((word >> (shift + 4u)) & 3u) - 2,
+        i32((word >> (shift + 6u)) & 3u) - 2));
+    if (group < 4u) {
+      result += dot4I8Packed(a0[group], weights);
+    } else {
+      result += dot4I8Packed(a1[group - 4u], weights);
+    }
+  }
+  return result;
+}
+#endif
+
+#if is_mlp && n_bits == 8
+fn dot_block_8(a0: vec4<u32>, a1: vec4<u32>, w0: vec4<u32>, w1: vec4<u32>) -> i32 {
+  var result = 0;
+  for (var group = 0u; group < 4u; group++) {
+    result += dot4I8Packed(a0[group], w0[group] ^ 0x80808080u);
+    result += dot4I8Packed(a1[group], w1[group] ^ 0x80808080u);
+  }
+  return result;
+}
+#endif
+
+$MAIN {
+  // Dispatch normalization may add workgroups beyond the logical grid.
+  if (workgroup_idx >= uniforms.batch_count * uniforms.M * uniforms.num_tiles) {
+    return;
+  }
+  let row = workgroup_idx / uniforms.num_tiles;
+  let column = (workgroup_idx % uniforms.num_tiles) * 4u + local_idx / 32u;
+  let column_local = local_idx / 32u;
+  let lane = local_idx % 32u;
+  let k_blocks = uniforms.K / 32u;
+  let packed_row = row * (uniforms.K / 4u);
+  let scale_row = uniforms.batch_count * uniforms.M * (uniforms.K / 4u) + row * (uniforms.K / 128u);
+#if tiled_k
+  var sum0 = 0.0;
+  var sum1 = 0.0;
+#if !is_mlp
+  var sum2 = 0.0;
+#endif
+  for (var tile_block = 0u; tile_block < k_blocks; tile_block += 64u) {
+    let tile_end = min(tile_block + 64u, k_blocks);
+    let tile_words = (tile_end - tile_block) * 8u;
+    for (var index = local_idx; index < tile_words; index += workgroup_size_x) {
+      staged_a[index] = packed_a.getByOffset(packed_row + tile_block * 8u + index);
+    }
+    workgroupBarrier();
+    for (var block = tile_block + lane; block < tile_end; block += 32u) {
+      let a_offset = (block - tile_block) * 8u;
+#include "quantization/dp4a_fused_decode_block.wgsl.template"
+    }
+    if (tile_end < k_blocks) {
+      workgroupBarrier();
+    }
+  }
+#else
+  for (var index = local_idx; index < uniforms.K / 4u; index += workgroup_size_x) {
+    staged_a[index] = packed_a.getByOffset(packed_row + index);
+  }
+  workgroupBarrier();
+  var sum0 = 0.0;
+  var sum1 = 0.0;
+#if !is_mlp
+  var sum2 = 0.0;
+#endif
+  for (var block = lane; block < k_blocks; block += 32u) {
+    let a_offset = block * 8u;
+#include "quantization/dp4a_fused_decode_block.wgsl.template"
+  }
+#endif
+  partial0[column_local][lane] = sum0;
+  partial1[column_local][lane] = sum1;
+#if !is_mlp
+  partial2[column_local][lane] = sum2;
+#endif
+  workgroupBarrier();
+
+  if (lane == 0u) {
+    var value0 = 0.0;
+    var value1 = 0.0;
+#if !is_mlp
+    var value2 = 0.0;
+#endif
+    for (var i = 0u; i < 32u; i++) {
+      value0 += partial0[column_local][i];
+      value1 += partial1[column_local][i];
+#if !is_mlp
+      value2 += partial2[column_local][i];
+#endif
+    }
+#if is_mlp
+    if (column < uniforms.N0) {
+#if has_bias0
+      value0 += f32(bias0.getByOffset(column));
+#endif
+#if has_bias1
+      value1 += f32(bias1.getByOffset(column));
+#endif
+      let activated = value0 / (1.0 + exp(-value0));
+      out0.setByOffset(row * uniforms.N0 + column, out0_element_t(activated * value1));
+    }
+#else
+    if (column < uniforms.N0) {
+      out0.setByOffset(row * uniforms.N0 + column, out0_element_t(value0));
+    }
+    if (column < uniforms.N1) {
+      out1.setByOffset(row * uniforms.N1 + column, out0_element_t(value1));
+      out2.setByOffset(row * uniforms.N1 + column, out0_element_t(value2));
+    }
+#endif
+  }
+}

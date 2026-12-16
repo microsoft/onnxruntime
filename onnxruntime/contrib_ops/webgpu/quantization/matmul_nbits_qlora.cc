@@ -138,14 +138,15 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     MatMulComputeHelper helper;
     ORT_RETURN_IF_ERROR(helper.Compute(x->Shape(), TensorShape({n_, k_}), false, true));
     auto* y = context.Output(0, helper.OutputShape());
-    return ComputeProjection(x, w, s, aq, as, bq, bs, k_, n_, accuracy_level_, helper, context, y);
+    return ComputeProjection(x, w, s, aq, as, bq, bs, k_, n_, accuracy_level_, helper, context, y, nullptr);
   }
 
   static Status ComputeProjection(const Tensor* x, const Tensor* w, const Tensor* s,
                                   const Tensor* aq, const Tensor* as, const Tensor* bq, const Tensor* bs,
                                   int64_t k, int64_t n, int64_t accuracy_level,
                                   const MatMulComputeHelper& helper,
-                                  onnxruntime::webgpu::ComputeContext& context, Tensor* y) {
+                                  onnxruntime::webgpu::ComputeContext& context, Tensor* y,
+                                  DP4AQuantizedInput* shared_quantized_input) {
     ORT_RETURN_IF_NOT(x->Shape().NumDimensions() >= 2, "WebGPU MatMulNBitsQLoRA requires X rank at least two.");
     ORT_RETURN_IF_ERROR(ValidateQLoRABaseWeights(w, s, k, n));
     ORT_RETURN_IF_ERROR(ValidateQLoRAPackedAdapters(aq, bq, k, n));
@@ -154,8 +155,11 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     const auto rank_a = aq->Shape()[0];
     const auto blocks_b = bq->Shape()[1];
     if (y->Shape().Size() == 0) return Status::OK();
+    DP4AQuantizedInput local_quantized_input;
+    DP4AQuantizedInput* quantized_x = shared_quantized_input ? shared_quantized_input : &local_quantized_input;
     if (blocks_b == 0) {
-      return ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, y);
+      return ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, y,
+                              0, nullptr, 0, quantized_x);
     }
     ORT_RETURN_IF_NOT((rank_a == 0 || as->Shape() == TensorShape({32, k / 32})) &&
                           bs->Shape() == TensorShape({n, 1}),
@@ -165,67 +169,62 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     auto t_shape = x->Shape().AsShapeVector();
     t_shape.back() = 32;
     auto t = context.CreateGPUTensor(x->DataType(), TensorShape(t_shape));
-    const auto m = narrow<uint32_t>(x->Shape()[x->Shape().NumDimensions() - 2]);
+    const auto m = narrow<uint32_t>(helper.M());
+    const auto batch_count = narrow<uint32_t>(helper.OutputOffsets().size());
+    const auto n_u32 = narrow<uint32_t>(n);
+    const auto k_u32 = narrow<uint32_t>(k);
     // Prefill fuses T * B_up into the base shader's output stage. Single-row
     // decode uses ApplyQLoRAOutput after computing the base projection and T.
     const bool fuse_up = m > 1;
-    // FP32 may select DP4A even for M=1. The joint floating-point down
-    // shader must not replace that base projection's activation quantization.
-    const bool base_dp4a = CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, 32, narrow<uint32_t>(n),
-                                                         narrow<uint32_t>(k), 4, m, false, y);
     std::optional<SubgroupMatrixConfig> base_subgroup_matrix_config;
-    const auto subgroup_m = narrow<uint32_t>(helper.M());
-    const bool base_subgroup_matrix =
-        fuse_up && CanApplySubgroupMatrixMatMulNBits(
-                       context, accuracy_level, 32, narrow<uint32_t>(helper.OutputOffsets().size()),
-                       narrow<uint32_t>(n), narrow<uint32_t>(k), 4, x->IsDataType<MLFloat16>(),
-                       base_subgroup_matrix_config, subgroup_m, false);
-    if (rank_a != 0 && base_subgroup_matrix && base_subgroup_matrix_config->Is(8, 16, 16)) {
+    if (rank_a != 0 && fuse_up &&
+        CanApplySubgroupMatrixMatMulNBits(context, accuracy_level, 32, batch_count, n_u32, k_u32, 4,
+                                          x->IsDataType<MLFloat16>(), base_subgroup_matrix_config, m, false) &&
+        base_subgroup_matrix_config->Is(8, 16, 16)) {
       const auto down_config = SelectSubgroupMatrixConfig(
           context, {{wgpu::SubgroupMatrixComponentType::F16, wgpu::SubgroupMatrixComponentType::F32,
                      8, 16, 16, 32, true}});
       if (down_config.has_value()) {
         return ApplySubgroupMatrixMatMulNBitsQLoRA(
-            x, w, s, aq, as, bq, bs, subgroup_m, narrow<uint32_t>(n), narrow<uint32_t>(k),
+            x, w, s, aq, as, bq, bs, m, n_u32, k_u32,
             *base_subgroup_matrix_config, *down_config, context, &t, y);
       }
     }
-    if (rank_a != 0 && !fuse_up && m == 1 && x->IsDataType<float>() && base_dp4a && k >= 2048 && k <= 8192) {
-      auto base = context.CreateGPUTensor(y->DataType(), y->Shape());
-      ORT_RETURN_IF_ERROR(ApplyDP4AMatrixMatMulNBits(
-          x, w, s, nullptr, nullptr, narrow<uint32_t>(x->Shape().Size() / k), 1, 1, narrow<uint32_t>(n),
-          narrow<uint32_t>(k), 32, narrow<uint32_t>(k / 32), kMinMForTileOptimization, 4, context, &base, 0, nullptr,
-          nullptr, nullptr, nullptr, aq, &t, nullptr, as));
-      return ApplyQLoRAOutput(context, &base, &t, bq, bs, y);
-    }
-    // For one input vector, append four rank-reduction workgroups to the generic
-    // base dispatch. GenerateQLoRADown supplies their shader body; DP4A has its own.
-    const bool joint_down = rank_a != 0 && !fuse_up && x->Shape().Size() == k && k >= 2048 && k <= 8192 && !base_dp4a;
+    // When the base selects DP4A for single-row decode, the joint down shader
+    // must preserve that base projection's activation quantization.
+    const bool base_dp4a = CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, 32, n_u32, k_u32, 4, m, y);
+    // The generic joint down shader handles only one input row; the DP4A
+    // version also handles multiple batches of single-row decode.
+    const bool joint_down = rank_a != 0 && !fuse_up && k >= 2048 && k <= 8192 &&
+                            (base_dp4a || x->Shape().Size() == k);
     if (joint_down) {
       auto base = context.CreateGPUTensor(y->DataType(), y->Shape());
-      ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, &base, 0,
-                                           nullptr, 0, nullptr, nullptr, nullptr, aq, &t, nullptr, as));
+      if (base_dp4a) {
+        ORT_RETURN_IF_ERROR(ApplyDP4AMatrixMatMulNBits(
+            x, w, s, nullptr, nullptr, batch_count, 1, 1, n_u32,
+            k_u32, 32, k_u32 / 32, kMinMForTileOptimization, 4, context, &base, 0, nullptr,
+            quantized_x, nullptr, nullptr, aq, &t, nullptr, as));
+      } else {
+        ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, &base, 0,
+                                             nullptr, 0, nullptr, nullptr, nullptr, aq, &t, nullptr, as));
+      }
       return ApplyQLoRAOutput(context, &base, &t, bq, bs, y);
     }
-    // FP32 small-M prefill can use the existing DP4A down kernel and share
-    // quantized X with the base projection when accuracy_level permits it.
-    const auto down_accuracy =
-        fuse_up &&
-                (m >= kMinMForTileOptimization || (x->IsDataType<float>() && base_dp4a))
-            ? accuracy_level
-            : 0;
-    DP4AQuantizedInput quantized_x;
+    // Small-M prefill only quantizes the down input when the base can reuse it.
+    const auto down_accuracy = fuse_up && (m >= kMinMForTileOptimization || base_dp4a)
+                                   ? accuracy_level
+                                   : 0;
     // Empty down weights fill T with zeros. The active up projection must still
     // run: its dequantized weights may overflow, and 0 * Inf must not be skipped.
     ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, aq, as, nullptr, nullptr, k, 32, 32, down_accuracy, 8, context, &t, 0,
-                                         nullptr, 0, &quantized_x));
+                                         nullptr, 0, quantized_x));
     if (fuse_up) {
       return ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, y, 0, nullptr, 0,
-                              &quantized_x, &t, bq, nullptr, nullptr, bs);
+                              quantized_x, &t, bq, nullptr, nullptr, bs);
     }
     auto base = context.CreateGPUTensor(y->DataType(), y->Shape());
     ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, &base, 0,
-                                         nullptr, 0, &quantized_x));
+                                         nullptr, 0, quantized_x));
     return ApplyQLoRAOutput(context, &base, &t, bq, bs, y);
   }
 
@@ -238,10 +237,12 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
 Status ApplyMatMulNBitsQLoRA(const Tensor* x, const Tensor* w, const Tensor* s,
                              const Tensor* aq, const Tensor* as, const Tensor* bq, const Tensor* bs,
                              int64_t k, int64_t n, int64_t accuracy_level,
-                             onnxruntime::webgpu::ComputeContext& context, Tensor* y) {
+                             onnxruntime::webgpu::ComputeContext& context, Tensor* y,
+                             DP4AQuantizedInput* quantized_input) {
   MatMulComputeHelper helper;
   ORT_RETURN_IF_ERROR(helper.Compute(x->Shape(), TensorShape({n, k}), false, true));
-  return MatMulNBitsQLoRA::ComputeProjection(x, w, s, aq, as, bq, bs, k, n, accuracy_level, helper, context, y);
+  return MatMulNBitsQLoRA::ComputeProjection(x, w, s, aq, as, bq, bs, k, n, accuracy_level,
+                                             helper, context, y, quantized_input);
 }
 
 ONNX_OPERATOR_KERNEL_EX(MatMulNBitsQLoRA, kMSDomain, 1, kWebGpuExecutionProvider,

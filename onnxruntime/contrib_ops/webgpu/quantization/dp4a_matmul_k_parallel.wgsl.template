@@ -101,7 +101,7 @@ fn qlora_down(group: u32, local_idx: u32) {
     if (local_idx < 4u) {
         var sum = f32(0);
         for (var i = 0u; i < 32u; i++) { sum += inter_results[local_idx][i]; }
-        lora_down.setByOffset(batch * 32u + rank_base + local_idx, sum);
+        lora_down.setByOffset(batch * 32u + rank_base + local_idx, output_element_t(sum));
     }
 }
 #endif

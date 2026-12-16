@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <limits>
+#include <algorithm>
 #include <optional>
 
 #include "core/providers/webgpu/program.h"
@@ -21,11 +21,58 @@ struct DP4AQuantizedInput {
   std::optional<Tensor> scales;
 };
 
+constexpr uint32_t kDP4AFusedActivationTileK = 2048;
+
+constexpr uint32_t DP4AFusedActivationTileWords(uint32_t k) {
+  return std::min(k, kDP4AFusedActivationTileK) / 4u;
+}
+
 class DP4AMatMulQuantizeProgram final : public Program<DP4AMatMulQuantizeProgram> {
  public:
-  DP4AMatMulQuantizeProgram() : Program{"DP4AMatMulQuantize"} {}
+  explicit DP4AMatMulQuantizeProgram(bool combined_output = false)
+      : Program{"DP4AMatMulQuantize"}, combined_output_(combined_output) {}
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"output_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  bool combined_output_;
+};
+
+// Pack INT8 activations and their FP32 scales into one storage buffer for fused decode.
+Status ApplyDP4AQuantizeCombined(const Tensor* a, uint32_t batch_count, uint32_t K,
+                                 onnxruntime::webgpu::ComputeContext& context, Tensor* output);
+
+class DP4AFusedDecodeProgram final : public Program<DP4AFusedDecodeProgram> {
+ public:
+  DP4AFusedDecodeProgram(bool is_mlp, uint32_t k, bool has_bias0 = false, bool has_bias1 = false,
+                         uint32_t nbits = 4, bool single_scale_weights = false)
+      : Program{is_mlp ? "DP4AFusedMlpDecode" : "DP4AFusedQkvDecode"},
+        is_mlp_(is_mlp),
+        packed_a_words_(DP4AFusedActivationTileWords(k)),
+        tiled_k_(k > kDP4AFusedActivationTileK),
+        has_bias0_(has_bias0),
+        has_bias1_(has_bias1),
+        nbits_(nbits),
+        single_scale_weights_(single_scale_weights) {}
+  Status GenerateShaderCode(ShaderHelper& shader) const override;
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
+      {"N0", ProgramUniformVariableDataType::Uint32},
+      {"N1", ProgramUniformVariableDataType::Uint32},
+      {"K", ProgramUniformVariableDataType::Uint32},
+      {"batch_count", ProgramUniformVariableDataType::Uint32},
+      {"num_tiles", ProgramUniformVariableDataType::Uint32},
+      {"M", ProgramUniformVariableDataType::Uint32},
+      {"block_size", ProgramUniformVariableDataType::Uint32},
+      {"blocks_per_col", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  bool is_mlp_;
+  uint32_t packed_a_words_;
+  bool tiled_k_;
+  bool has_bias0_;
+  bool has_bias1_;
+  uint32_t nbits_;
+  bool single_scale_weights_;
 };
 
 class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
@@ -119,15 +166,10 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
                                   Tensor* lora_down = nullptr, const Tensor* lora_b_scales = nullptr,
                                   const Tensor* lora_a_scales = nullptr);
 
-// The optional M / has_weight_idx_indirect / y arguments fold the original
-// dispatch-precondition (DP4A is preferred when M is large enough, or
-// unconditionally on FP32 outputs and Qualcomm GPUs) into the feasibility check
-// so callers don't need a separate wrapper. Defaults make the precondition
-// trivially satisfied for callers that only want the feasibility check.
+// Test DP4A shape, device, and small-M performance requirements.
 bool CanApplyDP4AMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& context, uint64_t accuracy_level,
                                    uint32_t block_size, uint32_t N, uint32_t K, uint32_t components_k,
-                                   uint32_t M = std::numeric_limits<uint32_t>::max(),
-                                   bool has_weight_idx_indirect = false, const Tensor* y = nullptr);
+                                   uint32_t M, const Tensor* y);
 
 }  // namespace webgpu
 }  // namespace contrib

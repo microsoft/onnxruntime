@@ -101,8 +101,11 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
           !config->needsPrepack) {
         GTEST_SKIP() << "A compatible subgroup-matrix layout is unavailable.";
       }
-    } else if (!quantization::CanApplyDP4AMatrixMatMulNBits(context, 4, 32, 64, K, 4)) {
-      GTEST_SKIP() << "DP4A is unavailable.";
+    } else {
+      Tensor output(DataTypeImpl::GetType<T>(), TensorShape{M, 64}, allocator_);
+      if (!quantization::CanApplyDP4AMatrixMatMulNBits(context, 4, 32, 64, K, 4, M, &output)) {
+        GTEST_SKIP() << "DP4A is unavailable.";
+      }
     }
     // Each invocation owns a new workspace; two projections reuse it within that invocation.
     for (int invocation = 0; invocation < 2; ++invocation) {

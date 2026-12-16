@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <string_view>
 
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -51,6 +52,45 @@ void RunEmptyAndActiveAdapters() {
 
 TEST(MatMulNBitsQLoRA, EmptyAndActiveAdapters) { RunEmptyAndActiveAdapters<MLFloat16>(); }
 TEST(MatMulNBitsQLoRA, EmptyAndActiveAdaptersFp32) { RunEmptyAndActiveAdapters<float>(); }
+
+TEST(MatMulNBitsQLoRA, Fp16SmallMDp4a) {
+  constexpr int64_t k = 2048;
+  for (const int64_t batch : {1, 2}) {
+    for (const int64_t m : {1, 2, 3}) {
+      for (const int64_t n : {16, 17, 128}) {
+        for (const bool active : {false, true}) {
+          SCOPED_TRACE(MakeString("batch=", batch, ", M=", m, ", N=", n, ", active=", active));
+          OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
+          test.AddAttribute<int64_t>("K", k);
+          test.AddAttribute<int64_t>("N", n);
+          test.AddAttribute<int64_t>("accuracy_level", 4);
+          std::vector<MLFloat16> x(batch * m * k);
+          std::vector<MLFloat16> expected(batch * m * n);
+          for (int64_t row = 0; row < batch * m; ++row) {
+            const float row_scale = static_cast<float>(row + 1) / 8.0f;
+            std::fill_n(x.begin() + row * k, k, MLFloat16(row_scale));
+            std::fill_n(expected.begin() + row * n, n,
+                        MLFloat16((active ? 32.0f : 16.0f) * row_scale));
+          }
+          test.AddInput<MLFloat16>("X", {batch, m, k}, x);
+          test.AddInput<uint8_t>("W", {n, k / 32, 16}, std::vector<uint8_t>(n * k / 2, 0x99), true);
+          test.AddInput<MLFloat16>("S", {n, k / 32}, std::vector<MLFloat16>(n * k / 32, MLFloat16(1.0f / 128)), true);
+          test.AddInput<uint8_t>("AQ", {active ? 32 : 0, k / 32, 32},
+                                 std::vector<uint8_t>(active ? 32 * k : 0, 129));
+          test.AddInput<MLFloat16>("AS", {32, k / 32}, std::vector<MLFloat16>(k, MLFloat16(1.0f / 128)));
+          test.AddInput<uint8_t>("BQ", {n, active ? 1 : 0, 32},
+                                 std::vector<uint8_t>(active ? n * 32 : 0, 129));
+          test.AddInput<MLFloat16>("BS", {n, 1}, std::vector<MLFloat16>(n, MLFloat16(1.0f / 32)));
+          test.AddOutput<MLFloat16>("Y", {batch, m, n}, expected);
+          test.SetOutputAbsErr("Y", 0.5f);
+          std::vector<std::unique_ptr<IExecutionProvider>> eps;
+          eps.push_back(DefaultWebGpuExecutionProvider());
+          test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+        }
+      }
+    }
+  }
+}
 
 TEST(MatMulNBitsQLoRA, FusedEmptyAdaptersRejectMalformedBaseWeights) {
   for (bool qkv : {false, true}) {
