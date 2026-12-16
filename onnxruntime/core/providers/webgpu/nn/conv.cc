@@ -207,33 +207,19 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   // For SAME_LOWER: head gets more padding ((pad_needed + 1) / 2)
   std::vector<uint32_t> updated_pads{pads[0], pads[1]};
 
-  if (CanApplyIm2ColMatMulProgram(context,
-                                  is_channels_last,
+  if (CanApplyIm2ColMatMulProgram(is_channels_last,
                                   activation_,
                                   kernel_shape,
                                   onnxruntime::narrow<uint32_t>(conv_attrs_.group),
                                   kernel->DataType())) {
-    // A prepacked kernel must be OHWI here. If it were packed for another consumer, the
-    // argument below would be null and ApplyIm2ColMatMulProgram would fall back to
-    // transposing input 1 -- which PrePackInternal already had ORT release.
-    ORT_ENFORCE(!prepacked_kernel_ || kernel_layout_ == KernelLayout::OHWI,
-                "Im2ColMatMul path reached with a kernel prepacked for a different layout.");
-    return ApplyIm2ColMatMulProgram(context,
-                                    is_channels_last,
-                                    activation_,
-                                    dilations,
-                                    pads,
-                                    strides,
-                                    kernel_layout_ == KernelLayout::OHWI ? kernel : nullptr,
-                                    output);
+    Tensor transposed_kernel;
+    const Tensor* hwio_kernel = kernel;
+    if (kernel_layout_ != KernelLayout::HWIO) {
+      ORT_RETURN_IF_ERROR(TransposeKernel(context, kernel, kernel_shape, &transposed_kernel, perm));
+      hwio_kernel = &transposed_kernel;
+    }
+    return ApplyIm2ColMatMulProgram(context, activation_, dilations, pads, strides, hwio_kernel, output);
   }
-
-  // The OHWI layout is only understood by the im2col path above. Reaching here with it
-  // would mean PrePackInternal and ComputeInternal disagree on whether the im2col path
-  // applies, and the branches below -- which expect either OIHW or HWIO -- would
-  // silently misread the layout.
-  ORT_ENFORCE(kernel_layout_ != KernelLayout::OHWI,
-              "Kernel was prepacked as OHWI but the Im2ColMatMul path was not taken.");
 
   // Every remaining consumer wants HWIO, so the kernel has to be transposed unless
   // PrePackInternal already produced that layout.
@@ -366,30 +352,13 @@ Status Conv<is_channels_last, is_fused>::PrePackInternal(ComputeContextBase& con
     return Status::OK();
   }
 
-  // Im2ColMatMul path: transpose OIHW -> OHWI once here instead of on every inference.
-  // Subgroup-matrix Conv (tried first in ComputeInternal) shares this same prepack.
-  //
-  // Placed before the auto_pad check below on purpose:
-  //   - Safe: CanApplyIm2ColMatMulProgram() only looks at the adapter, dtype, layout,
-  //     fusion, group and kernel H/W -- never at pads -- and ComputeInternal tests it
-  //     before every pads-dependent branch. So a true here means the im2col path is
-  //     taken at runtime no matter what the padding turns out to be.
-  //   - Necessary: otherwise every auto_pad != NOTSET model would bail out below and
-  //     keep paying for the transpose on every inference.
-  //
-  // This call and the one in ComputeInternal must stay in agreement: only im2col and
-  // subgroup-matrix Conv can read OHWI, so a decision made here that ComputeInternal
-  // later reverses would corrupt the weights. If CanApplyIm2ColMatMulProgram() ever
-  // gains a condition not known at prepack time (pads, strides, input shape), this
-  // shortcut must go away. ComputeInternal ORT_ENFORCEs the invariant.
-  if (CanApplyIm2ColMatMulProgram(context, is_channels_last, activation_,
-                                  kernel_shape, onnxruntime::narrow<uint32_t>(conv_attrs_.group),
-                                  tensor.DataType())) {
-    ORT_RETURN_IF_ERROR(PrePackIm2ColMatMulWeight(context, tensor, alloc, prepacked_kernel_));
-    kernel_layout_ = KernelLayout::OHWI;
-    is_packed = true;  // set this flag to true so that ORT will release the initializer tensor
-    return Status::OK();
-  }
+  // Im2ColMatMul reads the HWIO kernel produced by the transpose below. CanApplyIm2ColMatMulProgram() never looks at
+  // pads, so its answer here is the one ComputeInternal reaches, whatever the padding turns out to be; that lets
+  // auto_pad models prepack too. If it ever gains a condition unknown at prepack time (pads, strides, input shape),
+  // the auto_pad exemption below must go away.
+  const bool use_im2col_matmul = CanApplyIm2ColMatMulProgram(is_channels_last, activation_, kernel_shape,
+                                                             onnxruntime::narrow<uint32_t>(conv_attrs_.group),
+                                                             tensor.DataType());
 
   // Grouped convolution (group > 1):
   //   - Only transposes when is_channels_last
@@ -406,15 +375,15 @@ Status Conv<is_channels_last, is_fused>::PrePackInternal(ComputeContextBase& con
   // the actual padding values are computed at runtime based on input dimensions.
   // We can't predict the execution path without knowing the runtime padding,
   // so skip prepacking to avoid incorrect behavior.
-  if (conv_attrs_.auto_pad != AutoPadType::NOTSET) {
+  if (!use_im2col_matmul && conv_attrs_.auto_pad != AutoPadType::NOTSET) {
     return Status::OK();
   }
 
   // Analyze execution paths in ComputeInternal to determine if kernel transpose is needed:
   //
   // 0. Subgroup-matrix Conv path: no dedicated branch -- reads whatever layout falls
-  //    out below (OIHW, OHWI from Im2ColMatMul, or HWIO from the general transpose).
-  // 1. Im2ColMatMul path: handled above (prepacked as OHWI)
+  //    out below (OIHW, or HWIO from the general transpose).
+  // 1. Im2ColMatMul path: reads HWIO, produced below
   // 2. Grouped conv (group > 1): handled above (skip if !is_channels_last)
   // 3. MatMul optimization (same_size || is_1x1_conv):
   //    - is_channels_last: transposes
