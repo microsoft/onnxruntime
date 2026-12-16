@@ -10458,35 +10458,128 @@ TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaGuardsNotFused) {
 }
 
 TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaFloat16ScaleUnderflowNotFused) {
-  // Two FLOAT16 pre-scales of 2^-13 are individually representable, but their folded product (2^-26)
-  // rounds to zero in FLOAT16, which would zero all logits in FlashAttention. Must not fuse.
-  auto build = [](ModelTestBuilder& builder) {
-    auto* q = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
-    auto* k = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
-    auto* v = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
-    const MLFloat16 tiny_scale(1.0f / 8192.0f);  // 2^-13
-    auto* q_scale = builder.MakeScalarInitializer<MLFloat16>(tiny_scale);
-    auto* k_scale = builder.MakeScalarInitializer<MLFloat16>(tiny_scale);
-    auto* q_scaled = builder.MakeIntermediate();
-    auto* k_t = builder.MakeIntermediate();
-    auto* k_scaled = builder.MakeIntermediate();
-    auto* qk = builder.MakeIntermediate();
-    auto* probs = builder.MakeIntermediate();
-    auto* ctx = builder.MakeIntermediate();
-    auto* output = builder.MakeOutput();
+  // Two FLOAT16 scales (Q pre-scale 2^-13 and post-MatMul scale 2^-13) are individually representable,
+  // but their folded product (2^-26) rounds to zero in FLOAT16, which would zero all logits in
+  // FlashAttention. Must not fuse; meanwhile a normal Q-only FLOAT16 scale still fuses.
+  auto run_fp16_q_post_scale = [&](float q_scale_val, float post_scale_val,
+                                   const std::function<Status(Graph&)>& check) {
+    auto build = [&](ModelTestBuilder& builder) {
+      auto* q = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
+      auto* k = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
+      auto* v = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
+      auto* q_scale = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(q_scale_val));
+      auto* post_scale = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(post_scale_val));
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* qk_scaled = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
 
-    builder.AddNode("Mul", {q, q_scale}, {q_scaled});
-    builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
-    builder.AddNode("Mul", {k_t, k_scale}, {k_scaled});
-    builder.AddNode("MatMul", {q_scaled, k_scaled}, {qk});
-    builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
-    builder.AddNode("MatMul", {probs, v}, {ctx});
-    builder.AddNode("Identity", {ctx}, {output});
+      builder.AddNode("Mul", {q, q_scale}, {q_scaled});
+      builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Mul", {qk, post_scale}, {qk_scaled});
+      builder.AddNode("Softmax", {qk_scaled}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v}, {ctx});
+      builder.AddNode("Identity", {ctx}, {output});
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, check));
   };
-  ASSERT_STATUS_OK(TestGraphTransformer(
-      build, 17, *logger_,
-      std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
-      TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, CheckVitAttentionUnfused));
+
+  auto check_fused = [](Graph& graph) -> Status {
+    auto op_to_count = CountOpsInGraph(graph);
+    ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 1, "expected 1 MHA");
+    ORT_RETURN_IF_NOT(op_to_count["Softmax"] == 0, "expected Softmax fused");
+    return Status::OK();
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_fp16_q_post_scale(1.0f / 8192.0f, 1.0f / 8192.0f, CheckVitAttentionUnfused));
+  ASSERT_NO_FATAL_FAILURE(run_fp16_q_post_scale(0.5f, 0.5f, check_fused));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaFloat16KScaleNotFused) {
+  // Moving a FLOAT16 pre-MatMul scale from K onto Q can underflow Q * scale to zero when Q is small
+  // (e.g. 2^-12) and K is large (±2^15) with K scale = 2^-14. Verify FLOAT16 K-scale folding is
+  // rejected and preserves non-uniform outputs on WebGPU.
+  constexpr int64_t kBatch = 1;
+  constexpr int64_t kHeads = 4;
+  constexpr int64_t kSeq = 128;
+  constexpr int64_t kHeadSize = 128;
+
+  const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}, {kMSDomain, 1}};
+  Model model("Fp16KScaleGuard", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+
+  std::vector<MLFloat16> q_data(static_cast<size_t>(kBatch * kHeads * kSeq * kHeadSize),
+                                MLFloat16(std::ldexp(1.0f, -12)));
+  std::vector<MLFloat16> k_data(static_cast<size_t>(kBatch * kHeads * kSeq * kHeadSize));
+  std::vector<MLFloat16> v_data(static_cast<size_t>(kBatch * kHeads * kSeq * kHeadSize));
+  for (int64_t h = 0; h < kHeads; ++h) {
+    for (int64_t s = 0; s < kSeq; ++s) {
+      const MLFloat16 k_val((s % 2 == 0) ? 32768.0f : -32768.0f);
+      const MLFloat16 v_val((s % 2 == 0) ? 1.0f : 0.0f);
+      for (int64_t d = 0; d < kHeadSize; ++d) {
+        const size_t idx = static_cast<size_t>((h * kSeq + s) * kHeadSize + d);
+        k_data[idx] = k_val;
+        v_data[idx] = v_val;
+      }
+    }
+  }
+
+  auto* q = builder.MakeInput<MLFloat16>({kBatch, kHeads, kSeq, kHeadSize}, q_data);
+  auto* k = builder.MakeInput<MLFloat16>({kBatch, kHeads, kSeq, kHeadSize}, k_data);
+  auto* v = builder.MakeInput<MLFloat16>({kBatch, kHeads, kSeq, kHeadSize}, v_data);
+  auto* k_scale = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(std::ldexp(1.0f, -14)));
+  auto* k_t = builder.MakeIntermediate();
+  auto* k_scaled = builder.MakeIntermediate();
+  auto* qk = builder.MakeIntermediate();
+  auto* probs = builder.MakeIntermediate();
+  auto* ctx = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+  builder.AddNode("Mul", {k_t, k_scale}, {k_scaled});
+  builder.AddNode("MatMul", {q, k_scaled}, {qk});
+  builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+  builder.AddNode("MatMul", {probs, v}, {ctx});
+  builder.AddNode("Identity", {ctx}, {output});
+
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+
+  // Graph-level check: must not fuse.
+  ASSERT_STATUS_OK(AssignVitAttentionWebGpuEp(model.MainGraph()));
+  MultiHeadAttentionFusion fusion(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider});
+  bool modified = false;
+  ASSERT_STATUS_OK(fusion.Apply(model.MainGraph(), modified, *logger_));
+  EXPECT_FALSE(modified);
+  ASSERT_STATUS_OK(CheckVitAttentionUnfused(model.MainGraph()));
+
+  // Numerical regression on WebGPU when available: logits are ±0.0625, so output must be ~sigmoid(0.125)
+  // (~0.5312), not 0.5 (which would happen if Q * 2^-14 underflowed to zero).
+  if (DefaultWebGpuExecutionProvider()) {
+    InferenceSessionWrapper session{SessionOptions{}, GetEnvironment()};
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+    std::istringstream model_istream(model_data);
+    ASSERT_STATUS_OK(session.Load(model_istream));
+    ASSERT_STATUS_OK(session.Initialize());
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MultiHeadAttention"], 0);
+    std::vector<OrtValue> fetches;
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+    ASSERT_EQ(fetches.size(), 1u);
+    const auto* out_data = fetches[0].Get<Tensor>().Data<MLFloat16>();
+    const float expected_val = 1.0f / (1.0f + std::exp(-0.125f));  // ~0.53121
+    EXPECT_NEAR(out_data[0].ToFloat(), expected_val, 5e-3f);
+  }
 }
 
 TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaFloat32ScaleUnderflowNotFused) {
