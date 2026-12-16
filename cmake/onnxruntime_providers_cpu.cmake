@@ -14,6 +14,12 @@ file(GLOB_RECURSE onnxruntime_cpu_contrib_ops_srcs CONFIGURE_DEPENDS
   "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/*.h"
   "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/*.cc"
 )
+if (onnxruntime_USE_TRELLIS)
+  set_source_files_properties(
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/quantization/gather_packed.cc"
+    PROPERTIES COMPILE_DEFINITIONS "USE_TRELLIS=1"
+  )
+endif()
 list(REMOVE_ITEM onnxruntime_cpu_contrib_ops_srcs
   "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout_int4_avx512.cc"
   "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout_int4_avx2.cc"

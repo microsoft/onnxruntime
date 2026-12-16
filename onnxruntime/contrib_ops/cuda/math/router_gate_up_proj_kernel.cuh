@@ -15,8 +15,10 @@
 // shared-memory staging or transposes are needed and every row segment a warp touches is 128 contiguous bytes.
 //
 // A cluster of kKSplit CTAs splits K and reduces through distributed shared memory in a fixed order, so the
-// result is deterministic. All weight loads are issued before griddepcontrol.wait so that, when the launch uses
-// programmatic dependent launch, they overlap the tail of the producer kernel.
+// result is deterministic. By default (Params::pre_reduce) each CTA first sums its own warps, so a quarter of the
+// partials crosses CTAs. Weight loads are issued before griddepcontrol.wait so that, when the launch uses
+// programmatic dependent launch, they overlap the tail of the producer kernel: into registers for the first K
+// iterations, as L2 prefetches for the others (see RouterGateUpProjKernel).
 //
 // This header only depends on the CUDA runtime so it can be benchmarked standalone.
 
@@ -47,6 +49,8 @@ constexpr int kMaxIters = 5;
 struct Params {
   const uint16_t* x;
   const uint16_t* w;
+  const int8_t* w_shexp_q8;
+  const __half* s_shexp_f16;
   uint16_t* router_out;
   uint16_t* act_out;
   int rows;
@@ -57,6 +61,8 @@ struct Params {
   float limit;
   float alpha;
   float beta;
+  // Sum each CTA's warps before the cross-CTA reduction (see RouterGateUpProjKernel).
+  bool pre_reduce;
 };
 
 // Shapes the kernel handles; everything else must use the generic path. The kernel also needs `w` aligned to 16 bytes
@@ -85,6 +91,25 @@ __device__ __forceinline__ uint16_t ToBits(float v) {
   }
 }
 
+// Two values rounded to T and packed (low = a), with one paired conversion; the same bits as two ToBits calls.
+template <bool kBf16>
+__device__ __forceinline__ uint32_t ToBits2(float a, float b) {
+  if constexpr (kBf16) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+  } else {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+  }
+}
+
+// Exact float of signed byte c (0..7) of q without I2F, a low-throughput conversion: the biased byte goes into the
+// mantissa of 2^23, from which 2^23 + 128 is subtracted.
+__device__ __forceinline__ float S8ToFloat(const uint2& q, int c) {
+  const uint32_t w = (c < 4 ? q.x : q.y) ^ 0x80808080u;
+  return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7540u | static_cast<uint32_t>(c & 3))) - 8388736.0f;
+}
+
 template <bool kBf16>
 __device__ __forceinline__ void Mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   if constexpr (kBf16) {
@@ -105,11 +130,17 @@ __device__ __forceinline__ void Mma16816(float (&d)[4], const uint32_t (&a)[4], 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
 // Clusters and programmatic dependent launch need sm_90. Device code generated from older PTX, including a JIT for a
 // newer device, lands here, so the host launches this kernel only after checking the loaded image was built for sm_90+.
-template <int NI, bool kBf16>
+template <int NI, bool kBf16, int kPre>
 __global__ void RouterGateUpProjKernel(Params) {}
 #else
-template <int NI, bool kBf16>
-__global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(kKSplit, 1, 1) RouterGateUpProjKernel(Params p) {
+// The weights of the first kPre K iterations are loaded into registers before griddepcontrol.wait and those of the
+// others are only prefetched into L2, then loaded right before their MMAs. With kPre < NI the kernel stays within 128
+// registers, so a CTA fits on an SM next to one of the hyper-connection kernels that run before it; with all NI
+// iterations in registers (206 registers at NI = 5) its clusters only found SMs as those kernels exited. The MMAs and
+// their order are the same either way.
+template <int NI, bool kBf16, int kPre>
+__global__ void __launch_bounds__(kThreads, kPre < NI ? 2 : 1) __cluster_dims__(kKSplit, 1, 1)
+    RouterGateUpProjKernel(Params p) {
   namespace cg = cooperative_groups;
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = static_cast<int>(cluster.block_rank());
@@ -139,15 +170,71 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(kKSplit, 1, 1) R
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
-  uint4 wv[NI][4];
-#pragma unroll
-  for (int it = 0; it < NI; ++it) {
+  const bool dense_w = is_router || p.w_shexp_q8 == nullptr;
+  const int w_stride = (p.w_shexp_q8 != nullptr) ? p.router : p.n;
+  const int shexp_n = 2 * p.inter;
+  const int sc_col0 = ti * p.inter + (unit - router_units) * kGatedUnit + g * 8;
+  // The four 16-bit weight rows of K iteration `it` this lane feeds to its MMAs (dequantized for the Q8 shared
+  // expert).
+  auto fetch = [&](int it, uint4(&wq4)[4]) {
     const int r0 = k0 + (it * kWarpsPerTile + wq) * 16 + 2 * t;
-    const uint16_t* base = p.w + static_cast<size_t>(r0) * p.n + col0;
-    wv[it][0] = __ldg(reinterpret_cast<const uint4*>(base));
-    wv[it][1] = __ldg(reinterpret_cast<const uint4*>(base + p.n));
-    wv[it][2] = __ldg(reinterpret_cast<const uint4*>(base + 8 * static_cast<size_t>(p.n)));
-    wv[it][3] = __ldg(reinterpret_cast<const uint4*>(base + 9 * static_cast<size_t>(p.n)));
+    if (dense_w) {
+      const uint16_t* base = p.w + static_cast<size_t>(r0) * w_stride + col0;
+      wq4[0] = __ldg(reinterpret_cast<const uint4*>(base));
+      wq4[1] = __ldg(reinterpret_cast<const uint4*>(base + w_stride));
+      wq4[2] = __ldg(reinterpret_cast<const uint4*>(base + 8 * static_cast<size_t>(w_stride)));
+      wq4[3] = __ldg(reinterpret_cast<const uint4*>(base + 9 * static_cast<size_t>(w_stride)));
+    } else {
+      const int8_t* qbase = p.w_shexp_q8 + static_cast<size_t>(r0) * shexp_n + sc_col0;
+      const uint2 q_rows[4] = {
+          __ldg(reinterpret_cast<const uint2*>(qbase)),
+          __ldg(reinterpret_cast<const uint2*>(qbase + shexp_n)),
+          __ldg(reinterpret_cast<const uint2*>(qbase + 8 * static_cast<size_t>(shexp_n))),
+          __ldg(reinterpret_cast<const uint2*>(qbase + 9 * static_cast<size_t>(shexp_n))),
+      };
+      const uint4 sc_u4 = __ldg(
+          reinterpret_cast<const uint4*>(p.s_shexp_f16 + static_cast<size_t>(r0 >> 5) * shexp_n + sc_col0));
+      const __half* sh = reinterpret_cast<const __half*>(&sc_u4);
+      float sf[8];
+#pragma unroll
+      for (int m = 0; m < 8; ++m) sf[m] = __half2float(sh[m]);
+#pragma unroll
+      for (int rr = 0; rr < 4; ++rr) {
+        uint32_t packed[4];
+#pragma unroll
+        for (int m = 0; m < 8; m += 2) {
+          packed[m / 2] = ToBits2<kBf16>(S8ToFloat(q_rows[rr], m) * sf[m], S8ToFloat(q_rows[rr], m + 1) * sf[m + 1]);
+        }
+        wq4[rr] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+      }
+    }
+  };
+
+  uint4 wv[kPre][4];
+#pragma unroll
+  for (int it = 0; it < kPre; ++it) fetch(it, wv[it]);
+#pragma unroll
+  for (int it = kPre; it < NI; ++it) {
+    // One lane per row segment group pulls the rows of the later iterations into L2.
+    if (g == 0) {
+      const int r0 = k0 + (it * kWarpsPerTile + wq) * 16 + 2 * t;
+      const void* rows[4];
+      if (dense_w) {
+        const uint16_t* base = p.w + static_cast<size_t>(r0) * w_stride + tile_col;
+        rows[0] = base;
+        rows[1] = base + w_stride;
+        rows[2] = base + 8 * static_cast<size_t>(w_stride);
+        rows[3] = base + 9 * static_cast<size_t>(w_stride);
+      } else {
+        const int8_t* qbase = p.w_shexp_q8 + static_cast<size_t>(r0) * shexp_n + sc_col0;
+        rows[0] = qbase;
+        rows[1] = qbase + shexp_n;
+        rows[2] = qbase + 8 * static_cast<size_t>(shexp_n);
+        rows[3] = qbase + 9 * static_cast<size_t>(shexp_n);
+      }
+#pragma unroll
+      for (int rr = 0; rr < 4; ++rr) asm volatile("prefetch.global.L2 [%0];" ::"l"(rows[rr]));
+    }
   }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -177,12 +264,19 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(kKSplit, 1, 1) R
 
 #pragma unroll
   for (int it = 0; it < NI; ++it) {
+    uint4 cur[4];
+    if (it < kPre) {
+#pragma unroll
+      for (int rr = 0; rr < 4; ++rr) cur[rr] = wv[it < kPre ? it : 0][rr];
+    } else {
+      fetch(it, cur);
+    }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const uint32_t v0 = (&wv[it][0].x)[j];
-      const uint32_t v1 = (&wv[it][1].x)[j];
-      const uint32_t v2 = (&wv[it][2].x)[j];
-      const uint32_t v3 = (&wv[it][3].x)[j];
+      const uint32_t v0 = (&cur[0].x)[j];
+      const uint32_t v1 = (&cur[1].x)[j];
+      const uint32_t v2 = (&cur[2].x)[j];
+      const uint32_t v3 = (&cur[3].x)[j];
       const uint32_t a[4] = {__byte_perm(v0, v1, 0x5410), __byte_perm(v0, v1, 0x7632), __byte_perm(v2, v3, 0x5410),
                              __byte_perm(v2, v3, 0x7632)};
       Mma16816<kBf16>(acc[j], a, xb[it][0], xb[it][1]);
@@ -190,6 +284,8 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(kKSplit, 1, 1) R
   }
 
   __shared__ float red[kTilesPerCta][kWarpsPerTile][kMaxRows][kTileCols];
+  // With p.pre_reduce: each CTA's sum over its warps, [token][tile][column].
+  __shared__ float red_cta[kMaxRows][kTilesPerCta][kTileCols];
 
   // acc[j][0..1]: column g * 8 + 2j, tokens 2t / 2t + 1; acc[j][2..3]: column g * 8 + 2j + 1.
 #pragma unroll
@@ -200,16 +296,40 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(kKSplit, 1, 1) R
     red[ti][wq][2 * t][c + 1] = acc[j][2];
     red[ti][wq][2 * t + 1][c + 1] = acc[j][3];
   }
+  if (p.pre_reduce) {
+    // Remote shared-memory reads are slow on sm_120 (about 3.5 us for the 16 KB of partials per CTA), so the warps
+    // of a tile are summed locally first and only a quarter of the data crosses CTAs. This changes the order of the
+    // fp32 sum (CTA partials of four warps each, then the eight ranks) but not its terms.
+    __syncthreads();
+    for (int idx = tid; idx < p.rows * kTilesPerCta * kTileCols; idx += kThreads) {
+      const int token = idx / (kTilesPerCta * kTileCols);
+      const int tile = (idx / kTileCols) % kTilesPerCta;
+      const int c = idx % kTileCols;
+      float s = 0.0f;
+#pragma unroll
+      for (int q = 0; q < kWarpsPerTile; ++q) s += red[tile][q][token][c];
+      red_cta[token][tile][c] = s;
+    }
+  }
   cluster.sync();
 
   // Rank r finalizes token r: it sums the K slices of every warp of every CTA in the cluster in a fixed order.
   const int tok = rank;
   if (tok < p.rows) {
     const float* parts[kKSplit];
+    const float* parts_cta[kKSplit];
 #pragma unroll
-    for (int r = 0; r < kKSplit; ++r) parts[r] = cluster.map_shared_rank(&red[0][0][0][0], r);
+    for (int r = 0; r < kKSplit; ++r) {
+      parts[r] = cluster.map_shared_rank(&red[0][0][0][0], r);
+      parts_cta[r] = cluster.map_shared_rank(&red_cta[0][0][0], r);
+    }
     auto slice = [&](int tile, int c) {
       float s = 0.0f;
+      if (p.pre_reduce) {
+#pragma unroll
+        for (int r = 0; r < kKSplit; ++r) s += parts_cta[r][(tok * kTilesPerCta + tile) * kTileCols + c];
+        return s;
+      }
 #pragma unroll
       for (int r = 0; r < kKSplit; ++r) {
 #pragma unroll
@@ -232,11 +352,13 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(kKSplit, 1, 1) R
       p.act_out[static_cast<size_t>(tok) * p.inter + (unit - router_units) * kGatedUnit + tid] = ToBits<kBf16>(val);
     }
   }
-  cluster.sync();
+  // No CTA may exit while a peer still reads its partials. Every remote read above was consumed before this
+  // point, so the arrive needs no release fence (which would wait for the output stores just issued).
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
 }
 #endif
 
-template <int NI, bool kBf16>
+template <int NI, bool kBf16, int kPre>
 inline cudaError_t LaunchIters(const Params& p, cudaStream_t stream, bool use_pdl) {
   const int units = p.router / kRouterUnit + p.inter / kGatedUnit;
   cudaLaunchConfig_t config = {};
@@ -249,27 +371,39 @@ inline cudaError_t LaunchIters(const Params& p, cudaStream_t stream, bool use_pd
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attr;
   config.numAttrs = use_pdl ? 1 : 0;
-  return cudaLaunchKernelEx(&config, RouterGateUpProjKernel<NI, kBf16>, p);
+  return cudaLaunchKernelEx(&config, RouterGateUpProjKernel<NI, kBf16, kPre>, p);
+}
+
+// preload_iters: how many K iterations' weights go into registers before the wait (clamped to the iteration count;
+// 0 = all, the previous behavior). Values above 2 fall back to all.
+template <int NI, bool kBf16>
+inline cudaError_t LaunchItersPre(const Params& p, cudaStream_t stream, bool use_pdl, int preload_iters) {
+  if constexpr (NI > 2) {
+    if (preload_iters == 1) return LaunchIters<NI, kBf16, 1>(p, stream, use_pdl);
+    if (preload_iters == 2) return LaunchIters<NI, kBf16, 2>(p, stream, use_pdl);
+  }
+  return LaunchIters<NI, kBf16, NI>(p, stream, use_pdl);
 }
 
 template <bool kBf16>
-inline cudaError_t LaunchT(const Params& p, cudaStream_t stream, bool use_pdl) {
+inline cudaError_t LaunchT(const Params& p, cudaStream_t stream, bool use_pdl, int preload_iters) {
   switch (p.k / kKSplit / kKPerIter) {
     case 1:
-      return LaunchIters<1, kBf16>(p, stream, use_pdl);
+      return LaunchItersPre<1, kBf16>(p, stream, use_pdl, preload_iters);
     case 2:
-      return LaunchIters<2, kBf16>(p, stream, use_pdl);
+      return LaunchItersPre<2, kBf16>(p, stream, use_pdl, preload_iters);
     case 3:
-      return LaunchIters<3, kBf16>(p, stream, use_pdl);
+      return LaunchItersPre<3, kBf16>(p, stream, use_pdl, preload_iters);
     case 4:
-      return LaunchIters<4, kBf16>(p, stream, use_pdl);
+      return LaunchItersPre<4, kBf16>(p, stream, use_pdl, preload_iters);
     default:
-      return LaunchIters<5, kBf16>(p, stream, use_pdl);
+      return LaunchItersPre<5, kBf16>(p, stream, use_pdl, preload_iters);
   }
 }
 
-inline cudaError_t Launch(const Params& p, cudaStream_t stream, bool use_pdl, bool is_bf16) {
-  return is_bf16 ? LaunchT<true>(p, stream, use_pdl) : LaunchT<false>(p, stream, use_pdl);
+inline cudaError_t Launch(const Params& p, cudaStream_t stream, bool use_pdl, bool is_bf16, int preload_iters = 0) {
+  return is_bf16 ? LaunchT<true>(p, stream, use_pdl, preload_iters)
+                 : LaunchT<false>(p, stream, use_pdl, preload_iters);
 }
 
 }  // namespace onnxruntime::contrib::cuda::router_gate_up

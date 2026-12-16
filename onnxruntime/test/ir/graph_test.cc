@@ -1846,6 +1846,29 @@ TEST_F(GraphTest, VariadicOutput) {
   CheckTensorEltType(Z.TypeAsProto(), TensorProto_DataType_FLOAT);
 }
 
+#if !defined(DISABLE_CONTRIB_OPS)
+// EPContext must accept INT4/UINT4 tensors at the boundary of the subgraph it replaces.
+TEST_F(GraphTest, EPContextInt4TypeConstraint) {
+  for (auto elem_type : {TensorProto_DataType_INT4, TensorProto_DataType_UINT4}) {
+    TypeProto tensor_type;
+    SetTypeAndShape(tensor_type.mutable_tensor_type(), elem_type, {2, 4});
+
+    Model model("ep_context_int4", false, *logger_);
+    auto& graph = model.MainGraph();
+    auto& input_arg = graph.GetOrCreateNodeArg("X", &tensor_type);
+    auto& output_arg = graph.GetOrCreateNodeArg("Y", &tensor_type);
+    auto& node = graph.AddNode("ep_context_node", "EPContext", "EPContext node.",
+                               {&input_arg}, {&output_arg}, nullptr, kMSDomain);
+    node.AddAttribute("main_context", static_cast<int64_t>(1));
+    node.AddAttribute("embed_mode", static_cast<int64_t>(1));
+    node.AddAttribute("ep_cache_context", "cache");
+
+    auto status = graph.Resolve();
+    EXPECT_TRUE(status.IsOK()) << "elem_type " << elem_type << ": " << status.ErrorMessage();
+  }
+}
+#endif  // !defined(DISABLE_CONTRIB_OPS)
+
 // test that we prefer the graph input shape for a non-const initializer (initializer with matching graph input)
 TEST_F(GraphTest, NonConstInitializer) {
   Model model("graph_1", false, *logger_);

@@ -38,5 +38,17 @@ jobs:
         python-version: "3.12"
     # The suite only uses the standard library, so no dependency install is needed.
     - name: Run wgsl_template tests
+      if: runner.os != 'Windows'
       run: python wgsl_template/test/run_tests.py
+      working-directory: tools/python
+    - name: Run wgsl_template tests with MSVC
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+        $vsPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        Import-Module (Join-Path $vsPath 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+        Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+        Get-Command cl.exe -ErrorAction Stop | Out-Null
+        python wgsl_template/test/run_tests.py
       working-directory: tools/python
