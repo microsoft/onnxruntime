@@ -406,14 +406,19 @@ Status mha_varlen_fwd(const cudaDeviceProp& dprops,
   params.dprops = &dprops;
   const bool pure_decode = max_seqlen_q == 1 && total_q == batch_size;
   if (num_splits > 1) {
-    ORT_RETURN_IF_NOT(pure_decode,
-                      "FlashAttention varlen split-KV requires exactly one query token per sequence.");
+    ORT_RETURN_IF_NOT(pure_decode || batch_size == 1,
+                      "FlashAttention varlen split-KV requires one query token per sequence or a single sequence.");
     ORT_RETURN_IF_NOT(softmax_lse_accum != nullptr && out_accum != nullptr,
                       "FlashAttention varlen split-KV requires LSE and output accumulator workspaces.");
     // Varlen normally uses cu_seqlens_q and leaves the batch stride at zero. In pure decode the
     // packed output has exactly one row per batch, so the split-combine kernel can address it as
-    // a dense [batch, 1, heads, head_size] tensor.
-    params.o_batch_stride = num_heads * head_size;
+    // a dense [batch, 1, heads, head_size] tensor. A single sequence's packed rows are already a
+    // dense [1, max_seqlen_q, heads, head_size] prefix; max_seqlen_q is a replay-wide bound there,
+    // so cu_seqlens_q[1] (its live query count) limits the rows the combine kernel writes.
+    params.o_batch_stride = static_cast<int64_t>(max_seqlen_q) * num_heads * head_size;
+    if (!pure_decode) {
+      params.seqused_q = cu_seqlens_q + 1;
+    }
     params.num_splits = num_splits;
     params.softmax_lseaccum_ptr = softmax_lse_accum;
     params.oaccum_ptr = out_accum;

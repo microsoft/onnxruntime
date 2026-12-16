@@ -13,6 +13,7 @@
 #include "gtest/gtest.h"
 
 #include "core/common/status.h"
+#include "core/providers/cuda/cuda_vmm_buffer.h"
 #include "core/providers/cuda/qmoe_session_controller.h"
 
 namespace onnxruntime {
@@ -277,6 +278,236 @@ TEST_F(QMoESessionControllerRunTest, PendingWarmupTrimIsConsumedOnlyByTheSession
   EXPECT_FALSE(other.ConsumeWarmupTouchedHostPages());
   EXPECT_TRUE(controller_.ConsumeWarmupTouchedHostPages());
   EXPECT_FALSE(controller_.ConsumeWarmupTouchedHostPages());
+}
+
+TEST_F(QMoESessionControllerRunTest, SharedExpertBridgeDeferConsumeFlushDropAndErrors) {
+  struct EventLog {
+    struct Call {
+      int id;
+      cudaStream_t stream;
+      int trigger;
+    };
+    std::vector<Call> calls;
+    int rc_to_return{0};
+  };
+  struct EntryCtx {
+    EventLog* log;
+    int id;
+    int rc;
+  };
+  auto cb = [](void* raw, cudaStream_t stream, void* /*shared_out*/, int trigger) -> int {
+    auto* c = static_cast<EntryCtx*>(raw);
+    c->log->calls.push_back({c->id, stream, trigger});
+    return c->rc;
+  };
+
+  MoeSharedExpertBridge& bridge = controller_.SharedExpertBridge();
+  bridge.DropAll();
+  EXPECT_FALSE(bridge.HasPending());
+
+  const auto s1 = reinterpret_cast<cudaStream_t>(uintptr_t{0x100});
+  const auto s2 = reinterpret_cast<cudaStream_t>(uintptr_t{0x200});
+  const auto s3 = reinterpret_cast<cudaStream_t>(uintptr_t{0x300});
+  int buf_a = 0, buf_b = 0, buf_c = 0, buf_other = 0;
+
+  EventLog log;
+  EntryCtx ctx1{&log, 1, 0};
+  EntryCtx ctx2{&log, 2, 0};
+  EntryCtx ctx3{&log, 3, 7};
+
+  // Defer on s1, then replace on the same stream s1 -> previous entry (1) flushes with trigger=0 on s1.
+  EXPECT_EQ(bridge.Defer(s1, &buf_a, cb, &ctx1), 0);
+  EXPECT_TRUE(bridge.HasPending());
+  EXPECT_EQ(bridge.Defer(s1, &buf_b, cb, &ctx2), 0);
+  ASSERT_EQ(log.calls.size(), 1u);
+  EXPECT_EQ(log.calls[0].id, 1);
+  EXPECT_EQ(log.calls[0].stream, s1);
+  EXPECT_EQ(log.calls[0].trigger, 0);
+
+  // Defer an unrelated entry on s2, then consume &buf_b via y on s3 -> entry 2 runs on s3 with trigger=1, entry 3 stays.
+  EXPECT_EQ(bridge.Defer(s2, &buf_c, cb, &ctx3), 0);
+  EXPECT_EQ(bridge.Consume(s3, &buf_other, &buf_b), 0);
+  ASSERT_EQ(log.calls.size(), 2u);
+  EXPECT_EQ(log.calls[1].id, 2);
+  EXPECT_EQ(log.calls[1].stream, s3);
+  EXPECT_EQ(log.calls[1].trigger, 1);
+  EXPECT_TRUE(bridge.HasPending());
+
+  // FlushAll invokes remaining entry 3 on its own stream s2 with trigger=0 and propagates its non-zero error code.
+  EXPECT_EQ(bridge.FlushAll(), 7);
+  EXPECT_FALSE(bridge.HasPending());
+  ASSERT_EQ(log.calls.size(), 3u);
+  EXPECT_EQ(log.calls[2].id, 3);
+  EXPECT_EQ(log.calls[2].stream, s2);
+  EXPECT_EQ(log.calls[2].trigger, 0);
+
+  // DropAll clears pending entries without invoking callbacks.
+  EXPECT_EQ(bridge.Defer(s1, &buf_a, cb, &ctx1), 0);
+  bridge.DropAll();
+  EXPECT_FALSE(bridge.HasPending());
+  EXPECT_EQ(log.calls.size(), 3u);
+}
+
+TEST_F(QMoESessionControllerRunTest, FailedBeforeReplayRollsBackHooksAndAllowsNextRunAndReclaim) {
+  int hook0_active = 0;
+  int hook0_after_calls = 0;
+  int hook1_after_calls = 0;
+  bool fail_hook1 = true;
+
+  const int owner0 = 0;
+  const int owner1 = 1;
+  controller_.RegisterGraphReplayHook(
+      &owner0,
+      [&](cudaStream_t) {
+        ++hook0_active;
+        return common::Status::OK();
+      },
+      [&](cudaStream_t, bool) {
+        --hook0_active;
+        ++hook0_after_calls;
+        return common::Status::OK();
+      });
+  controller_.RegisterGraphReplayHook(
+      &owner1,
+      [&](cudaStream_t) {
+        if (fail_hook1) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "injected before_replay failure");
+        }
+        return common::Status::OK();
+      },
+      [&](cudaStream_t, bool) {
+        ++hook1_after_calls;
+        return common::Status::OK();
+      });
+
+  // Run 1: before_replay fails on hook 1; hook 0 must be rolled back via after_replay before replay count drops.
+  StartRun();
+  const common::Status prep_err = controller_.OnBeforeGraphReplay(/*stream=*/nullptr, /*graph_annotation_id=*/0);
+  ASSERT_FALSE(prep_err.IsOK());
+  EXPECT_EQ(hook0_active, 0);
+  EXPECT_EQ(hook0_after_calls, 1);
+  EXPECT_EQ(hook1_after_calls, 0);
+  ASSERT_TRUE(EndRun(/*run_succeeded=*/false).IsOK());
+
+  // Subsequent normal run and elastic reclaim must both succeed without hanging or seeing leaked state.
+  fail_hook1 = false;
+  StartRun();
+  ASSERT_TRUE(controller_.OnBeforeGraphReplay(/*stream=*/nullptr, /*graph_annotation_id=*/0).IsOK());
+  EXPECT_EQ(hook0_active, 1);
+  ASSERT_TRUE(controller_.OnAfterGraphReplay(/*stream=*/nullptr, /*sync_stream=*/false).IsOK());
+  EXPECT_EQ(hook0_active, 0);
+  EXPECT_EQ(hook0_after_calls, 2);
+  EXPECT_EQ(hook1_after_calls, 1);
+  ASSERT_TRUE(EndRun().IsOK());
+
+  uint64_t evicted = 123;
+  const common::Status reclaim_st = controller_.TrySetSessionElasticReclaimBytes(0, evicted);
+  EXPECT_TRUE(reclaim_st.IsOK()) << reclaim_st.ErrorMessage();
+  EXPECT_EQ(evicted, 0u);
+}
+
+TEST(CudaVmmMultiBankBufferTest, RetainsHandleAndBudgetChargeOnMapAndAccessFailureReleaseErrors) {
+  struct FakeVmmState {
+    size_t granularity = 2u << 20;
+    CUmemGenericAllocationHandle next_handle = 1;
+    int live_handles = 0;
+    bool fail_map = false;
+    bool fail_access = false;
+    bool fail_release = false;
+    static FakeVmmState*& Current() {
+      static FakeVmmState* s = nullptr;
+      return s;
+    }
+  };
+
+  auto make_api = []() {
+    CudaDriverVmmApi api{};
+    api.available = true;
+    api.get_granularity = [](size_t* gran, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) -> CUresult {
+      *gran = FakeVmmState::Current()->granularity;
+      return CUDA_SUCCESS;
+    };
+    api.address_reserve = [](CUdeviceptr* ptr, size_t, size_t, CUdeviceptr, unsigned long long) -> CUresult {
+      *ptr = static_cast<CUdeviceptr>(0x10000000ULL);
+      return CUDA_SUCCESS;
+    };
+    api.address_free = [](CUdeviceptr, size_t) -> CUresult { return CUDA_SUCCESS; };
+    api.mem_create = [](CUmemGenericAllocationHandle* h, size_t, const CUmemAllocationProp*,
+                        unsigned long long) -> CUresult {
+      auto* s = FakeVmmState::Current();
+      *h = s->next_handle++;
+      ++s->live_handles;
+      return CUDA_SUCCESS;
+    };
+    api.mem_release = [](CUmemGenericAllocationHandle) -> CUresult {
+      auto* s = FakeVmmState::Current();
+      if (s->fail_release) return CUDA_ERROR_UNKNOWN;
+      --s->live_handles;
+      return CUDA_SUCCESS;
+    };
+    api.mem_map = [](CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) -> CUresult {
+      return FakeVmmState::Current()->fail_map ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+    };
+    api.mem_unmap = [](CUdeviceptr, size_t) -> CUresult { return CUDA_SUCCESS; };
+    api.mem_set_access = [](CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) -> CUresult {
+      return FakeVmmState::Current()->fail_access ? CUDA_ERROR_NOT_SUPPORTED : CUDA_SUCCESS;
+    };
+    return api;
+  };
+
+  const CudaDriverVmmApi api = make_api();
+  constexpr size_t kGran = 2u << 20;
+  const size_t bank_slot_bytes[1] = {kGran};
+
+  for (const bool inject_access_failure : {false, true}) {
+    SCOPED_TRACE(inject_access_failure ? "access_failure_branch" : "map_failure_branch");
+    FakeVmmState state{};
+    FakeVmmState::Current() = &state;
+    auto physical = std::make_shared<CudaDeviceMemoryBudget>();
+    auto account = std::make_shared<SessionBudgetAccount>(physical);
+
+    auto buf = CudaVmmMultiBankBuffer::TryCreateWithApi(
+        api, /*device_id=*/0, bank_slot_bytes, /*num_banks=*/1, /*max_slots=*/2, /*min_slots=*/1,
+        account, /*manage_cuda_device=*/false);
+    ASSERT_NE(buf, nullptr);
+    EXPECT_EQ(buf->ActiveSlots(), 2);
+    EXPECT_EQ(buf->MappedBytes(), 2 * kGran);
+    EXPECT_EQ(physical->GetStats().committed, 2 * kGran);
+
+    // Shrink to 1 slot so growing back to 2 allocates a fresh page.
+    bool all_unmapped = false;
+    EXPECT_EQ(buf->ShrinkToSlots(1, &all_unmapped), kGran);
+    EXPECT_TRUE(all_unmapped);
+    EXPECT_EQ(buf->MappedBytes(), kGran);
+    EXPECT_EQ(state.live_handles, 1);
+
+    // Inject map-failure or access-failure TOGETHER WITH a failed cuMemRelease.
+    state.fail_map = !inject_access_failure;
+    state.fail_access = inject_access_failure;
+    state.fail_release = true;
+    EXPECT_EQ(buf->GrowToSlots(2), 1);
+    EXPECT_EQ(buf->PendingReleaseCount(), 1u);
+    EXPECT_EQ(state.live_handles, 2);
+    EXPECT_EQ(buf->MappedBytes(), 2 * kGran);
+    EXPECT_EQ(physical->GetStats().committed, 2 * kGran);
+
+    // Once cuMemRelease recovers, retry via ShrinkToSlots(1) drains the retained handle and drops the charge.
+    state.fail_map = false;
+    state.fail_access = false;
+    state.fail_release = false;
+    EXPECT_EQ(buf->ShrinkToSlots(1, &all_unmapped), kGran);
+    EXPECT_TRUE(all_unmapped);
+    EXPECT_EQ(buf->PendingReleaseCount(), 0u);
+    EXPECT_EQ(state.live_handles, 1);
+    EXPECT_EQ(buf->MappedBytes(), kGran);
+    EXPECT_EQ(physical->GetStats().committed, kGran);
+
+    buf->ReleaseAll();
+    EXPECT_EQ(state.live_handles, 0);
+    EXPECT_EQ(buf->MappedBytes(), 0u);
+    EXPECT_EQ(physical->GetStats().committed, 0u);
+    FakeVmmState::Current() = nullptr;
+  }
 }
 
 }  // namespace test

@@ -464,9 +464,9 @@ TEST(PoolTest, GlobalAveragePool_NhwcReduction_Float16NoOverflow_WebGpu) {
 }
 
 TEST(PoolTest, GlobalAveragePool_NhwcReduction_NormalizedDispatch_WebGpu) {
-  // Odd channel counts keep scalar packing. Both dispatches exceed 65,535 workgroups and
-  // normalize to a padded 2D grid: one-pass reduction, then partitioned partial reduction.
-  for (const auto& shape : std::vector<std::vector<int64_t>>{{1, 65537, 128}, {1, 8193, 2049}}) {
+  // Cover high output parallelism and a low-output partitioned reduction with 65,538 workgroups,
+  // which normalizes to a padded 2D grid. Odd channel counts keep scalar packing.
+  for (const auto& shape : std::vector<std::vector<int64_t>>{{1, 65537, 128}, {1, 3, 256 * 21846}}) {
     SCOPED_TRACE(TensorShape(shape).ToString());
     RunGlobalAveragePoolReductionTest<float>(shape);
     RunGlobalAveragePoolReductionTest<MLFloat16>(shape);
@@ -532,7 +532,8 @@ TEST(PoolTest, GlobalAveragePool_NhwcReduction_PreservesOutputPadding_WebGpu) {
   Tensor input(DataTypeImpl::GetType<float>(), TensorShape{1, spatial, channels}, input_buffer.Get(), memory_info);
   Tensor output(DataTypeImpl::GetType<float>(), TensorShape{1, 1, channels}, output_buffer.Get(), memory_info);
   ASSERT_STATUS_OK(webgpu::ComputeGlobalAveragePoolNhwc(compute_context, input, output));
-  webgpu_ep.BufferManager().Download(recording, output_buffer.Get(), output_data.data(), output_data.size() * sizeof(float));
+  ASSERT_STATUS_OK(webgpu_ep.BufferManager().Download(recording, output_buffer.Get(), output_data.data(),
+                                                      output_data.size() * sizeof(float)));
   EXPECT_TRUE(std::all_of(output_data.begin(), output_data.begin() + channels, [](float v) { return v == 1.0f; }));
   EXPECT_TRUE(std::all_of(output_data.begin() + channels, output_data.end(), [](float v) { return v == sentinel; }));
 }
