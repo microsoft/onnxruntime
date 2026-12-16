@@ -1235,7 +1235,10 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   cublasHandle_t cublas = GetCublasHandle(context);
 
   if (data.use_cudnn_sdpa) {
-    ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.allocator));
+    data.allocator = Info().GetAllocator(OrtMemType::OrtMemTypeDefault);
+    if (!data.allocator) {
+      ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.allocator));
+    }
     auto* compute_stream = GetComputeStream(context);
     data.scratch_allocator = [this, compute_stream](size_t bytes) {
       return this->GetScratchBuffer<void>(bytes, compute_stream);

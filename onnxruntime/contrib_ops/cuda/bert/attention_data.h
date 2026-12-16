@@ -248,6 +248,7 @@ struct PagedAttentionData {
   const int* slot_mapping = nullptr;
   const T* cos_cache = nullptr;
   const T* sin_cache = nullptr;
+  int rotary_cache_length = 0;
   // Per-head attention sink (num_heads,). nullptr with use_smooth_softmax means a sink value of 0.
   const T* head_sink = nullptr;
   // QK-Norm weights (head_size,), shared across heads. Both are set or neither is.
@@ -308,6 +309,10 @@ struct PagedAttentionData {
   float* xqa_head_sink = nullptr;
   float* xqa_k_scale_norm = nullptr;
   uint32_t* xqa_spec_dec_mask = nullptr;
+  const int32_t* tree_parent_ids = nullptr;
+  // Per-sequence flags (batch_size,) set on device by LaunchClassifyTreeRows: nonzero marks a malformed
+  // tree_parent_ids row, whose K/V is not stored and whose output rows are NaN. nullptr without tree_parent_ids.
+  const int* tree_row_invalid = nullptr;
 
   // Output Tensors
   T* output = nullptr;
@@ -317,6 +322,7 @@ struct PagedAttentionData {
   bool use_int8_paged_prefill = false;
   bool use_int8_vectorized_gather = false;
   bool use_int8_tiled_prefill = false;
+  bool bf16_tc_supported = false;
   bool use_memory_efficient_attention = false;
   // Paged decode kernel: reads the paged cache in place and dequantizes inside the kernel, so it
   // needs neither the dense staging buffers nor FlashAttention's page-alignment constraint.
