@@ -15,6 +15,11 @@ __global__ void _UnaryElementWise(
     OutT* output_data,
     const FuncT functor,
     int64_t N) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // Kernels launched after this one with programmatic dependent launch (for example the small-M MatMul) only read
+  // constant data before they wait for it, so they may start now.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   int64_t start = static_cast<int64_t>(NumElementsPerThread) * NumThreadsPerBlock * blockIdx.x + threadIdx.x;
   InT value[NumElementsPerThread];
 

@@ -17,9 +17,10 @@ hardware support or guarantee a particular kernel will execute. Disabling
 prevents this session from using the feature, including on externally supplied
 devices; it does not change the device itself.
 
-| Feature          | Default                | Scope                        | Behavior when disabled                                     |
-| ---------------- | ---------------------- | ---------------------------- | ---------------------------------------------------------- |
-| `subgroupMatrix` | Enabled when supported | Session                      | Existing fallback kernels replace subgroup matrix kernels. |
+| Feature          | Default                | Scope                        | Behavior when disabled                                                                                                |
+| ---------------- | ---------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `subgroupMatrix` | Enabled when supported | Session                      | Existing fallback kernels replace subgroup matrix kernels.                                                            |
+| `weightLoadUma`  | Disabled               | Session                      | Native D3D12 accelerated weight loading (`weightLoadAcceleration` = `preferred` or `required`) uses upload staging/copy. |
 
 Each session applies its own feature settings, independently of creation order.
 Omitted features use their defaults, including when sharing a context with a

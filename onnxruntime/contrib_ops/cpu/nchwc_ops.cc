@@ -330,8 +330,11 @@ Status NchwcUpsample::Compute(OpKernelContext* context) const {
   const int64_t input_h = X_shape[2];
   const int64_t input_w = X_shape[3];
 
-  const int64_t output_h = input_h * scales_[2];
-  const int64_t output_w = input_w * scales_[3];
+  int64_t output_h;
+  int64_t output_w;
+  if (!SafeMultiply(input_h, scales_[2], output_h) || !SafeMultiply(input_w, scales_[3], output_w)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "NCHWc Upsample output dimension overflows int64");
+  }
 
   auto* Y = context->Output(0, {batch_count, nchwc_channels, output_h, output_w});
 

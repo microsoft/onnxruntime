@@ -4,10 +4,12 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
@@ -346,6 +348,150 @@ TEST(ReductionFunctionsTest, ReduceSumNdRank9) {
   ASSERT_STATUS_OK(reduce_sum_nd(0, d_input.get(), d_output.get(), dims, axes));
   ASSERT_TRUE(CUDA_CALL(cudaDeviceSynchronize()).IsOK());
   CheckDeviceValues(expected.size(), d_output.get(), expected.data(), 0.0f);
+}
+
+namespace {
+template <typename T>
+T ReduceTestValue(double value) {
+  if constexpr (std::is_same_v<T, half>) {
+    return __float2half(static_cast<float>(value));
+  } else if constexpr (std::is_same_v<T, BFloat16>) {
+    return BFloat16(static_cast<float>(value));
+  } else {
+    return static_cast<T>(value);
+  }
+}
+
+template <typename T>
+double ReduceTestDouble(T value) {
+  if constexpr (std::is_same_v<T, half>) {
+    return static_cast<double>(__half2float(value));
+  } else if constexpr (std::is_same_v<T, BFloat16>) {
+    return static_cast<double>(value.ToFloat());
+  } else {
+    return static_cast<double>(value);
+  }
+}
+
+template <typename T>
+std::vector<T> RunReduceSumNd(const std::vector<T>& input, const std::vector<int64_t>& dims,
+                              const std::vector<int64_t>& axes, bool compute_mean, size_t output_size) {
+  auto d_input = AllocateDeviceMemory<T>(input.size());
+  auto d_output = AllocateDeviceMemory<T>(output_size);
+  std::vector<T> output(output_size);
+  EXPECT_EQ(cudaMemcpy(d_input.get(), input.data(), input.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_STATUS_OK(reduce_sum_nd(0, d_input.get(), d_output.get(), dims, axes, compute_mean));
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(output.data(), d_output.get(), output_size * sizeof(T), cudaMemcpyDeviceToHost), cudaSuccess);
+  return output;
+}
+
+// Reduces the middle axis of [outer, reduce, inner] (dims [reduce, inner] when `leading`) holding small integers,
+// whose sums every kernel computes exactly. A mean divides in the accumulation type and rounds once to T; an
+// integer mean truncates toward zero.
+template <typename T>
+void CheckReduceSumNdSingleSpan(int64_t outer, int64_t reduce, int64_t inner, bool leading, bool compute_mean) {
+  SCOPED_TRACE(MakeString("outer: ", outer, ", reduce: ", reduce, ", inner: ", inner, ", leading: ", leading,
+                          ", compute_mean: ", compute_mean));
+  using TAccum = std::conditional_t<std::is_same_v<T, double> || std::is_integral_v<T>, double, float>;
+  std::vector<T> input(static_cast<size_t>(outer * reduce * inner));
+  std::vector<double> sums(static_cast<size_t>(outer * inner), 0.0);
+  for (int64_t o = 0; o < outer; ++o) {
+    for (int64_t r = 0; r < reduce; ++r) {
+      for (int64_t i = 0; i < inner; ++i) {
+        const double value = static_cast<double>((o * 7 + r * 5 + i * 3) % 17) - 8.0;
+        input[static_cast<size_t>((o * reduce + r) * inner + i)] = ReduceTestValue<T>(value);
+        sums[static_cast<size_t>(o * inner + i)] += value;
+      }
+    }
+  }
+  const std::vector<int64_t> dims = leading ? std::vector<int64_t>{reduce, inner}
+                                            : std::vector<int64_t>{outer, reduce, inner};
+  const std::vector<int64_t> axes{leading ? 0 : 1};
+  const auto actual = RunReduceSumNd(input, dims, axes, compute_mean, sums.size());
+  for (size_t i = 0; i < sums.size(); ++i) {
+    double expected = sums[i];
+    if (compute_mean) {
+      if constexpr (std::is_integral_v<T>) {
+        expected = std::trunc(expected / static_cast<double>(reduce));
+      } else {
+        expected = static_cast<double>(static_cast<TAccum>(expected) / static_cast<TAccum>(reduce));
+      }
+    }
+    EXPECT_EQ(ReduceTestDouble(actual[i]), ReduceTestDouble(ReduceTestValue<T>(expected))) << "i: " << i;
+  }
+}
+}  // namespace
+
+TEST(ReductionFunctionsTest, ReduceSumNdSingleSpanVectorized) {
+  // inner % 8 == 0 for the 16-bit types and inner % 4 == 0 for float take the vectorized middle-axis kernels.
+  for (bool compute_mean : {false, true}) {
+    for (bool leading : {false, true}) {
+      const int64_t outer = leading ? 1 : 3;
+      CheckReduceSumNdSingleSpan<half>(outer, 5, 16, leading, compute_mean);
+      CheckReduceSumNdSingleSpan<BFloat16>(outer, 7, 24, leading, compute_mean);
+      CheckReduceSumNdSingleSpan<float>(outer, 3, 12, leading, compute_mean);
+      CheckReduceSumNdSingleSpan<float>(outer, 64, 8, leading, compute_mean);
+    }
+  }
+}
+
+TEST(ReductionFunctionsTest, ReduceSumNdSingleSpanScalar) {
+  // Inner sizes that are not a multiple of the vector width, and the types without a vectorized kernel.
+  for (bool compute_mean : {false, true}) {
+    for (bool leading : {false, true}) {
+      const int64_t outer = leading ? 1 : 2;
+      CheckReduceSumNdSingleSpan<half>(outer, 3, 12, leading, compute_mean);
+      CheckReduceSumNdSingleSpan<BFloat16>(outer, 6, 9, leading, compute_mean);
+      CheckReduceSumNdSingleSpan<float>(outer, 7, 10, leading, compute_mean);
+      CheckReduceSumNdSingleSpan<double>(outer, 3, 8, leading, compute_mean);
+      CheckReduceSumNdSingleSpan<int32_t>(outer, 3, 8, leading, compute_mean);
+      CheckReduceSumNdSingleSpan<int64_t>(outer, 7, 11, leading, compute_mean);
+    }
+  }
+}
+
+TEST(ReductionFunctionsTest, ReduceSumNdSingleSpanIntegerAccumulation) {
+  // The scalar middle-axis kernel saturates integer sums and cancels int64 values exactly, like the general kernel.
+  const std::vector<int64_t> dims{1, 3, 8};
+  const std::vector<int64_t> axes{1};
+  const auto saturated = RunReduceSumNd(std::vector<int32_t>(24, 1'100'000'000), dims, axes, false, 8);
+  EXPECT_EQ(saturated, std::vector<int32_t>(8, std::numeric_limits<int32_t>::max()));
+
+  const int64_t large = int64_t{1} << 53;
+  std::vector<int64_t> input(24);
+  for (int i = 0; i < 8; ++i) {
+    input[i] = large;
+    input[8 + i] = i + 1;
+    input[16 + i] = -large;
+  }
+  const auto cancelled = RunReduceSumNd(input, dims, axes, false, 8);
+  EXPECT_EQ(cancelled, (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8}));
+}
+
+TEST(ReductionFunctionsTest, ReduceSumNdDoubleInfinities) {
+  // The compensated double sum keeps an infinite sum instead of turning it into NaN (inf - inf), in the scalar
+  // middle-axis kernel (inner 8) and in the general kernel (inner 1).
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::vector<std::vector<double>> columns{{1.0, inf, 2.0}, {-inf, 1.0, 2.0}, {inf, -inf, 1.0}};
+  for (int64_t inner : {8, 1}) {
+    SCOPED_TRACE(MakeString("inner: ", inner));
+    for (bool compute_mean : {false, true}) {
+      for (const auto& column : columns) {
+        std::vector<double> input;
+        for (double value : column) input.insert(input.end(), static_cast<size_t>(inner), value);
+        const auto actual = RunReduceSumNd(input, {1, 3, inner}, {1}, compute_mean, static_cast<size_t>(inner));
+        const double expected = column[0] + column[1] + column[2];
+        for (double value : actual) {
+          if (std::isnan(expected)) {
+            EXPECT_TRUE(std::isnan(value));
+          } else {
+            EXPECT_EQ(value, expected);
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(ReductionFunctionsTest, BufferOffsets) {
