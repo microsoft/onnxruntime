@@ -711,6 +711,9 @@ cudaError_t InitMoEPackedSm90WgmmaKernels() {
   chk(SetMaxDynamicSmem(MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeIQ4_XS, false>, kMoEPackedSm90Fc1SmemBytes));
   chk(SetMaxDynamicSmem(MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeIQ4_XS, true>, kMoEPackedSm90Fc1SmemBytes));
   chk(SetMaxDynamicSmem(MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeQ8_0>, kMoEPackedSm90Fc1SmemBytes));
+  chk(SetMaxDynamicSmem(MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeQ4_K>, kMoEPackedSm90Fc1SmemBytes));
+  chk(SetMaxDynamicSmem(MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeQ5_K>, kMoEPackedSm90Fc1SmemBytes));
+  chk(SetMaxDynamicSmem(MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeQ6_K>, kMoEPackedSm90Fc1SmemBytes));
   chk(SetMaxDynamicSmem(MoEPackedFc1SwiGLUSm90WgmmaKernel<-1>, kMoEPackedSm90Fc1SmemBytes));
 
   chk(SetMaxDynamicSmem(MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeQ2_0>, kMoEPackedSm90Fc2SmemBytes));
@@ -723,6 +726,9 @@ cudaError_t InitMoEPackedSm90WgmmaKernels() {
   chk(SetMaxDynamicSmem(MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeIQ3_XXS>, kMoEPackedSm90Fc2SmemBytes));
   chk(SetMaxDynamicSmem(MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeIQ4_XS>, kMoEPackedSm90Fc2SmemBytes));
   chk(SetMaxDynamicSmem(MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeQ8_0>, kMoEPackedSm90Fc2SmemBytes));
+  chk(SetMaxDynamicSmem(MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeQ4_K>, kMoEPackedSm90Fc2SmemBytes));
+  chk(SetMaxDynamicSmem(MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeQ5_K>, kMoEPackedSm90Fc2SmemBytes));
+  chk(SetMaxDynamicSmem(MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeQ6_K>, kMoEPackedSm90Fc2SmemBytes));
   chk(SetMaxDynamicSmem(MoEPackedFc2Sm90WgmmaKernel<-1>, kMoEPackedSm90Fc2SmemBytes));
   return err;
 }
@@ -799,6 +805,18 @@ cudaError_t LaunchMoEPackedSm90WgmmaPrefillCuda(
       MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeQ8_0><<<fc1_grid, 256, kMoEPackedSm90Fc1SmemBytes, stream>>>(
           input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
       break;
+    case kGgmlTypeQ4_K:
+      MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeQ4_K><<<fc1_grid, 256, kMoEPackedSm90Fc1SmemBytes, stream>>>(
+          input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+      break;
+    case kGgmlTypeQ5_K:
+      MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeQ5_K><<<fc1_grid, 256, kMoEPackedSm90Fc1SmemBytes, stream>>>(
+          input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+      break;
+    case kGgmlTypeQ6_K:
+      MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeQ6_K><<<fc1_grid, 256, kMoEPackedSm90Fc1SmemBytes, stream>>>(
+          input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
+      break;
     default:
       MoEPackedFc1SwiGLUSm90WgmmaKernel<-1><<<fc1_grid, 256, kMoEPackedSm90Fc1SmemBytes, stream>>>(
           input, gate_weights, up_weights, sorted_routes, tiles, d_num_tiles, params, fc1_out);
@@ -849,6 +867,18 @@ cudaError_t LaunchMoEPackedSm90WgmmaPrefillCuda(
       break;
     case kGgmlTypeQ8_0:
       MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeQ8_0><<<fc2_grid, 256, kMoEPackedSm90Fc2SmemBytes, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+      break;
+    case kGgmlTypeQ4_K:
+      MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeQ4_K><<<fc2_grid, 256, kMoEPackedSm90Fc2SmemBytes, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+      break;
+    case kGgmlTypeQ5_K:
+      MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeQ5_K><<<fc2_grid, 256, kMoEPackedSm90Fc2SmemBytes, stream>>>(
+          fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
+      break;
+    case kGgmlTypeQ6_K:
+      MoEPackedFc2Sm90WgmmaKernel<kGgmlTypeQ6_K><<<fc2_grid, 256, kMoEPackedSm90Fc2SmemBytes, stream>>>(
           fc1_out, down_weights, sorted_routes, tiles, d_num_tiles, params, fc2_out);
       break;
     default:

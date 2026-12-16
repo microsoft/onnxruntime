@@ -1069,7 +1069,9 @@ class TestGgufPackedOps(unittest.TestCase):
                         elif act == "silu":
                             ref = product / (1.0 + np.exp(-product))
                         got = session.run(None, {"A_f32": a, "B": raw})[0]
-                        np.testing.assert_allclose(got, _round_to_dtype(ref, dtype), rtol=1e-2, atol=2e-3)
+                        # Squaring in relu2 doubles a 1-ULP BF16 matmul rounding difference (~0.78% -> ~1.6-2.0%).
+                        rtol = 2.5e-2 if act == "relu2" else 1e-2
+                        np.testing.assert_allclose(got, _round_to_dtype(ref, dtype), rtol=rtol, atol=2e-3)
 
     def test_matmul_packed_weight_rounding_across_dispatch(self):
         k = 32
@@ -1372,6 +1374,9 @@ class TestGgufPackedOps(unittest.TestCase):
     def test_moe_packed_sm90_wgmma_prefill(self):
         if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
             self.skipTest("Requires a CUDA build with Hopper SM90a kernels")
+        q4_k = (12, 256, 144)
+        q5_k = (13, 256, 176)
+        q6_k = (14, 256, 210)
         iq3_xxs = (18, 256, 98)
         iq4_nl = (20, 32, 18)
         iq2_s = (22, 256, 82)
@@ -1379,6 +1384,8 @@ class TestGgufPackedOps(unittest.TestCase):
         # 161 * 4 routes crosses the WGMMA threshold; K=512 runs beyond the first
         # quantization block in both stages. A byte offset selects unaligned loads.
         for formats, inter_size, row_counts, offsets, quant_scale in (
+            ((q4_k, q4_k, q5_k), 512, (161,), (0, 1), 2**-12),
+            ((q5_k, q5_k, q6_k), 512, (161,), (0, 1), 2**-13),
             ((iq3_xxs, iq3_xxs, iq4_nl), 256, (161, 257), (0, 1), 2**-10),
             ((iq2_s, iq2_s, iq3_xxs), 512, (161,), (0, 1), 2**-10),
             ((iq4_xs, iq4_xs, iq2_s), 512, (161,), (0, 1), 2**-12),

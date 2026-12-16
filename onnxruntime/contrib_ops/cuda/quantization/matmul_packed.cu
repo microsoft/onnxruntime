@@ -907,6 +907,8 @@ bool CanUseMatMulPackedBf16Sm90Wgmma(const MatMulPackedParams& params, int64_t m
     return false;
   }
   if (params.n <= kMatMulPackedSm90SplitKMaxN) {
+    // For Q8_0 body projections with m <= 32, the single-launch MultiM kernel avoids split-K reduction overhead.
+    if (params.ggml_type == kGgmlTypeQ8_0 && m <= 32) return false;
     const int n_tiles = (params.n + 63) / 64;
     if (n_tiles * GetMatMulPackedSm90SplitK(params.k, params.n) < 320) return false;
     // For these small weights, dequantization plus cuBLAS is faster at larger M.

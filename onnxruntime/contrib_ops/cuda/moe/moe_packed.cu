@@ -5294,8 +5294,10 @@ Status DispatchMoEPackedCuda(
 #endif
 #if defined(COMPILE_HOPPER_TMA_GEMMS)
   bool use_sm90_wgmma_prefill = false;
-  // WGMMA uses compact expert banks and plain SwiGLU without per-expert scales.
-  if (use_prefill_tiles && total_routes > 640 && params.sm90_wgmma_supported &&
+  // WGMMA 128-route tiles need sufficient per-expert route density (>=48 routes/expert on average)
+  // to amortize their 82 KB shared-memory footprint over the lighter SM80 32/64-route tiles.
+  if (use_prefill_tiles && total_routes > 640 && total_routes >= params.num_experts * 48 &&
+      params.sm90_wgmma_supported &&
       !params.relu_squared && !params.situ_activation &&
       params.gate_up_scales == nullptr && params.down_scales == nullptr &&
       params.expert_to_slot == nullptr && params.physical_slots <= 0 &&
