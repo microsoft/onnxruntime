@@ -181,7 +181,7 @@ split-reduce threshold):
 - **Fused paged prefill** (`max_seqlen_q >= 32`): dispatch
   `FlashAttentionPagedPrefillProgram`. Port of the dense FA
   prefill shader's shared-memory algorithm, with f32 accumulation and each Q
-  row shared by several lanes at larger head sizes. The shader uses no subgroup
+  row shared by several lanes so that it stays fast. The shader uses no subgroup
   intrinsics, so it runs on every WebGPU adapter that satisfies the
   dtype / shm-budget / block-alignment gates — no adapter-class fallback.
   (A paged subgroup-shuffle variant could be added later if benchmarks on

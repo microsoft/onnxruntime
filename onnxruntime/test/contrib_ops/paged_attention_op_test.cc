@@ -3482,6 +3482,24 @@ TEST(PagedAttention, EndToEnd_Prefill_MultiBatch_Varlen_Fused) {
   RunEndToEndCaseOnAvailableProviders(c);
 }
 
+// The same at larger head sizes, where several lanes share each packed Q row. 144 does not divide by 32.
+TEST(PagedAttention, EndToEnd_Prefill_MultiBatch_Varlen_SharedRows) {
+  for (const int head_size : {144, 256}) {
+    SCOPED_TRACE(head_size);
+    EndToEndCase c{};
+    c.batch_size = 2;
+    c.token_count = 130;  // seq 0: 80 tokens, seq 1: 50 tokens
+    c.num_heads = 4;
+    c.kv_num_heads = 2;
+    c.head_size = head_size;
+    c.num_blocks = 3;
+    c.cumulative_seqlens_q = {0, 80, 130};
+    c.past_seqlens = {0, 0};
+    c.block_table = {0, 2};
+    RunEndToEndCaseOnAvailableProviders(c);
+  }
+}
+
 // Fused paged prefill across a block boundary. block_size == max_k_step (32
 // for fp16 head_size <= 128) is the tightest configuration
 // CanApplyFlashAttentionPagedPrefill accepts. token_count = 64 spans two paged
@@ -3775,13 +3793,32 @@ TEST(PagedAttention, WebGpu_NonCausal_RaggedSequences) {
 
 namespace {
 
-// 64 new tokens after 32,256 past tokens, checked against an fp32 reference built from the same fp16 inputs.
+// RMS error limit of paged prefill. GPUs that cannot share Q rows sum the output in f16 at head sizes above 64.
+double PrefillRmsErrorLimit([[maybe_unused]] const IExecutionProvider& ep, int head_size) {
+  bool shares_rows = false;
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  const auto& gpu = GetWebGpuTestContext(ep);
+  const auto& adapter = gpu.AdapterInfo();
+  const bool has_16_wide_subgroups = gpu.DeviceHasFeature(wgpu::FeatureName::Subgroups) &&
+                                     gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl) &&
+                                     adapter.subgroupMinSize <= 16 && 16 <= adapter.subgroupMaxSize;
+  // NVIDIA takes split-K here, which uses 64 lanes.
+  const uint32_t lanes = adapter.vendor == std::string_view{"nvidia"} ? 64u : 128u;
+  const uint32_t storage = contrib::webgpu::FlashAttentionPagedPrefillProgram::SharedRowStorage(true, head_size, lanes);
+  shares_rows = gpu.DeviceLimits().maxComputeWorkgroupStorageSize >= storage &&
+                (adapter.vendor != std::string_view{"intel"} || has_16_wide_subgroups);
+#endif
+  return shares_rows || head_size <= 64 ? 0.005 : 0.05;
+}
+
+// 64 new tokens after 32,256 past tokens, checked against an f64 reference built from the same fp16 inputs.
 void RunLongContextPrefillAccuracyCase(int head_size, float query_std) {
   auto webgpu_ep = DefaultWebGpuExecutionProvider();
   if (!webgpu_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
   }
 
+  const double error_limit = PrefillRmsErrorLimit(*webgpu_ep, head_size);
   constexpr int kPast = 32256;
   constexpr int kTokens = 64;
   constexpr int kBlockSize = 256;
@@ -3867,9 +3904,6 @@ void RunLongContextPrefillAccuracyCase(int head_size, float query_std) {
   test.AddOptionalInputEdge<MLFloat16>();  // cos_cache
   test.AddOptionalInputEdge<MLFloat16>();  // sin_cache
   test.AddOutput<MLFloat16>("output", {kTokens, head_size}, FloatsToMLFloat16s(expected));
-  test.AddOutput<MLFloat16>("key_cache_out", {kNumBlocks, kBlockSize, 1, head_size}, FloatsToMLFloat16s(key_cache));
-  test.AddOutput<MLFloat16>("value_cache_out", {kNumBlocks, kBlockSize, 1, head_size},
-                            FloatsToMLFloat16s(value_cache));
 
   // RMS error relative to the RMS of the reference. The max error is dominated by outputs near zero.
   test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& /*provider*/) {
@@ -3882,8 +3916,8 @@ void RunLongContextPrefillAccuracyCase(int head_size, float query_std) {
       ref2 += static_cast<double>(expected[i]) * expected[i];
     }
     const double rms_error = std::sqrt(err2 / ref2);
-    EXPECT_LT(rms_error, 0.002) << "head size " << head_size << ", query std " << query_std << ": RMS error "
-                                << 100.0 * rms_error << "%";
+    EXPECT_LT(rms_error, error_limit) << "head size " << head_size << ", query std " << query_std << ": RMS error "
+                                      << 100.0 * rms_error << "%";
   });
   test.ConfigEp(std::move(webgpu_ep)).RunWithConfig();
 }

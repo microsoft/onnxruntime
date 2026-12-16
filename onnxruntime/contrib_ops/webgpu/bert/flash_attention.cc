@@ -546,9 +546,11 @@ Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shade
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_prefill.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
                              WGSL_TEMPLATE_PARAMETER(max_k_step_param, max_k_step_),
+                             WGSL_TEMPLATE_PARAMETER(output_f32, output_f32_),
                              WGSL_TEMPLATE_PARAMETER(q_varlen, q_varlen_),
                              WGSL_TEMPLATE_PARAMETER(qkv_head_size, qkv_head_size_),
                              WGSL_TEMPLATE_PARAMETER(qkv_num_heads, qkv_num_heads_),
+                             WGSL_TEMPLATE_PARAMETER(short_v_loop, short_v_loop_),
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k_),
                              WGSL_TEMPLATE_PARAMETER(threads_per_row_param, threads_per_row_),
                              WGSL_TEMPLATE_VARIABLE(block_table, block_table),
@@ -727,17 +729,21 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                        adapter_info.subgroupMinSize <= kIntelSubgroupSize &&
                                        kIntelSubgroupSize <= adapter_info.subgroupMaxSize;
 
-  // Sharing a row needs up to 32 KiB of workgroup storage.
-  const bool can_share_row = context.DeviceLimits().maxComputeWorkgroupStorageSize >= 32768 &&
-                             (!is_intel || use_intel_subgroup_size);
-  uint32_t threads_per_row = 1;
-  // Split-K keeps one lane per row in its narrower Q tiles.
-  if (can_share_row && !split_k && parameters.head_size_ >= 128) {
-    threads_per_row = is_intel ? 8u : (parameters.head_size_ >= 256 ? 4u : 2u);
-    if (static_cast<uint32_t>(parameters.head_size_) % (4 * threads_per_row) != 0) {
-      threads_per_row = 1;
-    }
+  // Lanes that share a Q row each hold a slice of its f32 output, which keeps it in registers. Intel has the fewest
+  // registers per lane, so more lanes share a row there.
+  const uint32_t head_size = static_cast<uint32_t>(parameters.head_size_);
+  uint32_t threads_per_row = is_intel ? (use_intel_subgroup_size ? 8u : 1u) : 2u;
+  while (threads_per_row > 1 && head_size % (4u * threads_per_row) != 0) {
+    threads_per_row /= 2u;
   }
+  // Split-K uses 32 Q rows per workgroup to reduce register pressure.
+  const uint32_t shared_row_lanes = split_k ? 32u * threads_per_row : 128u;
+  if (FlashAttentionPagedPrefillProgram::SharedRowStorage(is_fp16, parameters.head_size_, shared_row_lanes) >
+      context.DeviceLimits().maxComputeWorkgroupStorageSize) {
+    threads_per_row = 1;
+  }
+  // A whole f32 output row only fits in registers at small head sizes.
+  const bool output_f32 = threads_per_row > 1 || head_size <= 64;
 
   FlashAttentionPagedPrefillProgram program{is_fp16,
                                             parameters.head_size_,
@@ -745,14 +751,13 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                             parameters.is_unidirectional_,
                                             q_varlen,
                                             threads_per_row,
-                                            split_k};
+                                            split_k,
+                                            output_f32,
+                                            /*short_v_loop=*/is_intel};
 
-  // Dispatch shape mirrors the dense FA shm_path: one workgroup per (batch, head,
-  // Q-tile) triple, where a Q-tile is prefill_tile_size contiguous Q rows.
-  // Split-K uses narrower Q tiles to reduce per-workgroup register pressure. Otherwise Apple GPUs,
-  // Intel GPUs and shared rows use a 128-lane workgroup, and everything else uses 64.
-  const uint32_t shm_workgroup_size = (is_apple || is_intel || threads_per_row > 1) ? 128u : 64u;
-  const uint32_t workgroup_size = split_k ? 32u : shm_workgroup_size;
+  // One workgroup serves prefill_tile_size contiguous Q rows of one (batch, head) pair.
+  const uint32_t unshared_lanes = split_k ? 32u : ((is_apple || is_intel) ? 128u : 64u);
+  const uint32_t workgroup_size = threads_per_row > 1 ? shared_row_lanes : unshared_lanes;
   const uint32_t prefill_tile_size = workgroup_size / threads_per_row;
   const uint32_t num_seq_tile =
       (static_cast<uint32_t>(parameters.sequence_length_) + prefill_tile_size - 1u) / prefill_tile_size;
@@ -785,7 +790,7 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
       .SetWorkgroupSize(workgroup_size)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                  parameters.kv_num_heads_, block_size, max_num_blocks_per_seq,
-                 program.max_k_step(), prefill_tile_size, is_fp16, q_varlen, threads_per_row, split_k)
+                 program.max_k_step(), q_varlen, threads_per_row, split_k, output_f32)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<uint32_t>(parameters.batch_size_)},
