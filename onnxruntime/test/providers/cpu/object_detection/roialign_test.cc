@@ -3,6 +3,7 @@
 
 #include <limits>
 
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "gtest/gtest.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -876,7 +877,28 @@ TEST(RoiAlignTest, RoiCoordinatesMustBeFinite) {
            {}, nullptr, &execution_providers);
 }
 
-TEST(RoiAlignTest, InvalidInputRanks) {
+class RoiAlignInputValidationTest : public testing::TestWithParam<bool> {
+ protected:
+  std::unique_ptr<IExecutionProvider> CreateProvider() const {
+    return GetParam() ? DefaultCudaExecutionProvider() : DefaultCpuExecutionProvider();
+  }
+
+  void SetUp() override {
+    if (GetParam()) {
+      if (!DefaultCudaExecutionProvider()) {
+        GTEST_SKIP() << "CUDA execution provider is not available.";
+      }
+      ASSERT_STATUS_OK(options_.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    }
+  }
+
+  SessionOptions options_;
+};
+
+INSTANTIATE_TEST_SUITE_P(CpuAndCuda, RoiAlignInputValidationTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) { return info.param ? "Cuda" : "Cpu"; });
+
+TEST_P(RoiAlignInputValidationTest, InvalidInputRanks) {
   struct TestCase {
     std::vector<int64_t> x_shape;
     std::vector<int64_t> rois_shape;
@@ -907,14 +929,15 @@ TEST(RoiAlignTest, InvalidInputRanks) {
       test.AddInput<int64_t>("batch_indices", test_case.batch_shape, {0});
       test.AddOutput<float>("Y", {1, 1, 1, 1}, {0.f});
 
-      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-      execution_providers.push_back(DefaultCpuExecutionProvider());
-      test.Run(OpTester::ExpectResult::kExpectFailure, test_case.error, {}, nullptr, &execution_providers);
+      test.Config(options_)
+          .ConfigEp(CreateProvider())
+          .Config(OpTester::ExpectResult::kExpectFailure, test_case.error)
+          .RunWithConfig();
     }
   }
 }
 
-TEST(RoiAlignTest, EmptySpatialDimensions) {
+TEST_P(RoiAlignInputValidationTest, EmptySpatialDimensions) {
   for (int opset : {10, 16}) {
     for (const auto& x_shape : std::vector<std::vector<int64_t>>{{1, 1, 0, 1}, {1, 1, 1, 0}, {1, 1, 0, 0}}) {
       SCOPED_TRACE(opset);
@@ -927,15 +950,15 @@ TEST(RoiAlignTest, EmptySpatialDimensions) {
       test.AddInput<int64_t>("batch_indices", {1}, {0});
       test.AddOutput<float>("Y", {1, 1, 1, 1}, {0.f});
 
-      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-      execution_providers.push_back(DefaultCpuExecutionProvider());
-      test.Run(OpTester::ExpectResult::kExpectFailure, "Input 'X' spatial dimensions must be positive",
-               {}, nullptr, &execution_providers);
+      test.Config(options_)
+          .ConfigEp(CreateProvider())
+          .Config(OpTester::ExpectResult::kExpectFailure, "Input 'X' spatial dimensions must be positive")
+          .RunWithConfig();
     }
   }
 }
 
-TEST(RoiAlignTest, EmptyRoisAndChannels) {
+TEST_P(RoiAlignInputValidationTest, EmptyRoisAndChannels) {
   for (bool empty_rois : {false, true}) {
     for (int64_t spatial_width : {0, 1}) {
       SCOPED_TRACE(empty_rois);
@@ -951,9 +974,7 @@ TEST(RoiAlignTest, EmptyRoisAndChannels) {
       test.AddOutput<float>("Y", empty_rois ? std::vector<int64_t>{0, 1, 1, 1} : std::vector<int64_t>{1, 0, 1, 1},
                             std::vector<float>{});
 
-      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-      execution_providers.push_back(DefaultCpuExecutionProvider());
-      test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+      test.Config(options_).ConfigEp(CreateProvider()).RunWithConfig();
     }
   }
 }
