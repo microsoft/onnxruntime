@@ -4,8 +4,11 @@
 #include "core/providers/cuda/math/matmul_small_n_gemv.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 
 #include "core/providers/cuda/cu_inc/common.cuh"
+#include "core/providers/cuda/math/matmul_small_m_cluster.cuh"
 
 namespace onnxruntime {
 namespace cuda {
@@ -336,6 +339,71 @@ template Status LaunchSmallNGemv<half>(cudaStream_t, const half*, const half*, h
                                        unsigned int*);
 template Status LaunchSmallNGemv<nv_bfloat16>(cudaStream_t, const nv_bfloat16*, const nv_bfloat16*, nv_bfloat16*,
                                               int, int, int, float*, unsigned int*);
+
+namespace {
+
+constexpr int kSmallMClusterMaxDevices = 64;
+
+// SM count of `device` when the cluster kernel images there are sm_90+, else -1. Probed once per device: a process can
+// drive GPUs of different architectures.
+int SmallMClusterDeviceSmCount(int device) {
+  static std::array<std::atomic<int>, kSmallMClusterMaxDevices> sm_counts{};  // 0 = not probed yet
+  if (device < 0 || device >= kSmallMClusterMaxDevices) return -1;
+  int sm_count = sm_counts[device].load(std::memory_order_relaxed);
+  if (sm_count == 0) {
+    int major = 0;
+    cudaFuncAttributes attr{};
+    const bool ok =
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 9 &&
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess && sm_count > 0 &&
+        cudaFuncGetAttributes(&attr, small_m_cluster::SmallMGemvClusterKernel<half>) == cudaSuccess &&
+        attr.ptxVersion >= 90 &&
+        cudaFuncGetAttributes(&attr, small_m_cluster::SmallMGemvClusterKernel<nv_bfloat16>) == cudaSuccess &&
+        attr.ptxVersion >= 90;
+    if (!ok) {
+      static_cast<void>(cudaGetLastError());
+      sm_count = -1;
+    }
+    sm_counts[device].store(sm_count, std::memory_order_relaxed);
+  }
+  return sm_count;
+}
+
+}  // namespace
+
+int SmallMClusterGemvClusterSize(int64_t m, int64_t n, int64_t k, const void* a, const void* b, const void* c) {
+  // Larger N already fills the GPU with cuBLAS tiles.
+  if (m < 1 || m > small_m_cluster::kMaxRows || n < 1 || n > 2048 || k < 1 || k > (1 << 16)) return 0;
+  if ((reinterpret_cast<uintptr_t>(a) & 3u) != 0 || (reinterpret_cast<uintptr_t>(b) & 7u) != 0 ||
+      (reinterpret_cast<uintptr_t>(c) & 1u) != 0) {
+    return 0;
+  }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return 0;
+  }
+  const int sm_count = SmallMClusterDeviceSmCount(device);
+  if (sm_count <= 0) return 0;
+  // Eight CTAs per tile while one wave holds them all, otherwise four.
+  const int64_t tiles = n / small_m_cluster::kTileN;
+  const int preferred = tiles * 8 <= sm_count ? 8 : 4;
+  for (int cluster : {preferred, preferred == 8 ? 4 : 8}) {
+    if (small_m_cluster::Supports(static_cast<int>(m), static_cast<int>(n), static_cast<int>(k), cluster)) {
+      return cluster;
+    }
+  }
+  return 0;
+}
+
+template <typename T>
+Status LaunchSmallMClusterGemv(cudaStream_t stream, const T* a, const T* b, T* c, int m, int n, int k, int cluster) {
+  return CUDA_CALL(small_m_cluster::Launch<T>(stream, a, b, c, m, n, k, cluster, /*pdl*/ true));
+}
+
+template Status LaunchSmallMClusterGemv<half>(cudaStream_t, const half*, const half*, half*, int, int, int, int);
+template Status LaunchSmallMClusterGemv<nv_bfloat16>(cudaStream_t, const nv_bfloat16*, const nv_bfloat16*,
+                                                     nv_bfloat16*, int, int, int, int);
 
 }  // namespace cuda
 }  // namespace onnxruntime

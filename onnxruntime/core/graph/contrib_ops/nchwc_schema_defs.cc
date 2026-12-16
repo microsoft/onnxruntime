@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/common/safeint.h"
 #include "core/framework/tensorprotoutils.h"
 #include "core/graph/constants.h"
 #include "core/graph/contrib_ops/contrib_defs.h"
@@ -222,7 +223,11 @@ void RegisterNchwcSchemas() {
           const auto& input_dim = input_shape.dim(i);
           auto* output_dim = output_shape->add_dim();
           if (input_dim.has_dim_value()) {
-            output_dim->set_dim_value(input_dim.dim_value() * scales[i]);
+            int64_t scaled_dim;
+            if (!SafeMultiply(input_dim.dim_value(), scales[i], scaled_dim)) {
+              fail_shape_inference("NCHWc Upsample output dimension overflows int64 at axis ", i);
+            }
+            output_dim->set_dim_value(scaled_dim);
           }
         }
       });

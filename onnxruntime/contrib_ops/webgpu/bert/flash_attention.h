@@ -3,8 +3,11 @@
 
 #pragma once
 
+#include <optional>
+
 #include "contrib_ops/webgpu/bert/attention_common.h"
 #include "core/providers/webgpu/compute_context.h"
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/program.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_kernel.h"
@@ -154,13 +157,15 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                     int qkv_head_size,
                                     int qkv_num_heads,
                                     bool is_unidirectional,
-                                    bool q_varlen)
+                                    bool q_varlen,
+                                    bool split_k)
       : Program{"FlashAttentionPagedPrefill"},
         is_fp16_(is_fp16),
         qkv_head_size_(qkv_head_size),
         qkv_num_heads_(qkv_num_heads),
         is_unidirectional_(is_unidirectional),
-        q_varlen_(q_varlen) {
+        q_varlen_(q_varlen),
+        split_k_(split_k) {
     // The shader is shared-memory only (no subgroup intrinsics). max_k_step
     // falls out of the workgroup shm budget: k_tile + v_tile = 2 *
     // element_size * head_size * max_k_step bytes.
@@ -181,7 +186,9 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                           {"alpha", ProgramUniformVariableDataType::Float32},
                                           {"num_seq_tile", ProgramUniformVariableDataType::Uint32},
                                           {"block_size", ProgramUniformVariableDataType::Uint32},
-                                          {"kv_num_heads", ProgramUniformVariableDataType::Uint32});
+                                          {"kv_num_heads", ProgramUniformVariableDataType::Uint32},
+                                          {"num_kv_splits", ProgramUniformVariableDataType::Uint32},
+                                          {"kv_chunk_size", ProgramUniformVariableDataType::Uint32});
 
  private:
   bool is_fp16_;
@@ -190,7 +197,14 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
   bool is_unidirectional_;
   int max_k_step_;
   bool q_varlen_;
+  bool split_k_;
 };
+
+bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, const wgpu::Limits& limits);
+
+std::optional<SubgroupMatrixConfig> SelectPagedPrefillSubgroupMatrixConfig(
+    const onnxruntime::webgpu::ComputeContext& context, const Tensor& query, const Tensor& key_cache, const Tensor& value_cache,
+    int batch_size, uint32_t query_length, int head_size, uint32_t block_size);
 
 Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& context,
                                        const Tensor* q,
@@ -203,7 +217,89 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                        const WebgpuAttentionParameters& parameters,
                                        uint32_t block_size,
                                        uint32_t max_num_blocks_per_seq,
-                                       const Tensor* cumulative_seqlens_q = nullptr);
+                                       const Tensor* cumulative_seqlens_q,
+                                       int local_window_size);
+
+class FlashAttentionPagedPrefillSubgroupMatrixProgram final
+    : public Program<FlashAttentionPagedPrefillSubgroupMatrixProgram> {
+ public:
+  FlashAttentionPagedPrefillSubgroupMatrixProgram(int head_size, int num_heads, bool causal,
+                                                  const SubgroupMatrixConfig& matrix_config, bool has_local_window)
+      : Program{matrix_config.N == 16 ? "FlashAttentionPagedPrefillSubgroupMatrixTiled"
+                                      : "FlashAttentionPagedPrefillSubgroupMatrix"},
+        head_size_(head_size),
+        num_heads_(num_heads),
+        causal_(causal),
+        matrix_m_(matrix_config.M),
+        matrix_subgroup_size_(matrix_config.subgroupSize),
+        matrix_n16_(matrix_config.N == 16),
+        matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
+        has_local_window_(has_local_window) {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"new_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"n_reps", ProgramUniformVariableDataType::Uint32},
+                                          {"alpha", ProgramUniformVariableDataType::Float32},
+                                          {"num_seq_tile", ProgramUniformVariableDataType::Uint32},
+                                          {"block_size", ProgramUniformVariableDataType::Uint32},
+                                          {"kv_num_heads", ProgramUniformVariableDataType::Uint32},
+                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  int head_size_;
+  int num_heads_;
+  bool causal_;
+  uint32_t matrix_m_;
+  uint32_t matrix_subgroup_size_;
+  bool matrix_n16_;
+  bool matrix_f16_;
+  bool has_local_window_;
+};
+
+class FlashAttentionPrefillSubgroupMatrixProgram final
+    : public Program<FlashAttentionPrefillSubgroupMatrixProgram> {
+ public:
+  FlashAttentionPrefillSubgroupMatrixProgram(int head_size, int num_heads, bool causal,
+                                             bool q_bnsh, bool use_seqlen_k, bool use_seqlens_q,
+                                             const SubgroupMatrixConfig& matrix_config, bool has_local_window)
+      : Program{matrix_config.N == 16 ? "FlashAttentionPrefillSubgroupMatrixTiled"
+                                      : "FlashAttentionPrefillSubgroupMatrix"},
+        head_size_(head_size),
+        num_heads_(num_heads),
+        causal_(causal),
+        q_bnsh_(q_bnsh),
+        use_seqlen_k_(use_seqlen_k),
+        use_seqlens_q_(use_seqlens_q),
+        matrix_m_(matrix_config.M),
+        matrix_subgroup_size_(matrix_config.subgroupSize),
+        matrix_n16_(matrix_config.N == 16),
+        matrix_f16_(matrix_config.componentType == wgpu::SubgroupMatrixComponentType::F16),
+        has_local_window_(has_local_window) {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"new_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"n_reps", ProgramUniformVariableDataType::Uint32},
+                                          {"alpha", ProgramUniformVariableDataType::Float32},
+                                          {"num_seq_tile", ProgramUniformVariableDataType::Uint32},
+                                          {"present_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"total_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  int head_size_;
+  int num_heads_;
+  bool causal_;
+  bool q_bnsh_;
+  bool use_seqlen_k_;
+  bool use_seqlens_q_;
+  uint32_t matrix_m_;
+  uint32_t matrix_subgroup_size_;
+  bool matrix_n16_;
+  bool matrix_f16_;
+  bool has_local_window_;
+};
 
 class FlashAttentionPrefillProgram final : public Program<FlashAttentionPrefillProgram> {
  public:
@@ -408,8 +504,8 @@ class FlashAttentionPagedDecodeQKVProgram final : public Program<FlashAttentionP
 
 class FlashAttentionPagedDecodeVxReduceProgram final : public Program<FlashAttentionPagedDecodeVxReduceProgram> {
  public:
-  FlashAttentionPagedDecodeVxReduceProgram(const std::string& kernel_name, uint32_t tile_size, uint32_t seq_tile_size, bool has_head_sink = false, uint32_t m_tile = 1, bool use_seqlen_k = false)
-      : Program{kernel_name}, tile_size_(tile_size), seq_tile_size_(seq_tile_size), has_head_sink_(has_head_sink), m_tile_(m_tile), use_seqlen_k_(use_seqlen_k) {
+  FlashAttentionPagedDecodeVxReduceProgram(const std::string& kernel_name, uint32_t tile_size, bool has_head_sink, uint32_t m_tile, bool use_seqlen_k)
+      : Program{kernel_name}, tile_size_(tile_size), has_head_sink_(has_head_sink), m_tile_(m_tile), use_seqlen_k_(use_seqlen_k) {
   }
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
@@ -420,14 +516,70 @@ class FlashAttentionPagedDecodeVxReduceProgram final : public Program<FlashAtten
                                           {"num_head_size_tile", ProgramUniformVariableDataType::Uint32},
                                           {"batch_heads", ProgramUniformVariableDataType::Uint32},
                                           {"new_sequence_length", ProgramUniformVariableDataType::Uint32},
-                                          {"num_heads", ProgramUniformVariableDataType::Uint32});
+                                          {"num_heads", ProgramUniformVariableDataType::Uint32},
+                                          {"seq_tile_size", ProgramUniformVariableDataType::Uint32});
 
  private:
   uint32_t tile_size_;
-  uint32_t seq_tile_size_;
   bool has_head_sink_;
   uint32_t m_tile_;
   bool use_seqlen_k_;
+};
+
+// Paged decode on 8x8x8 subgroup matrices with f16 or f32 inputs and f32 results. One workgroup serves every query
+// token and query head of one KV head over one key split, so each K/V tile is read once.
+class FlashAttentionPagedDecodeMatrixProgram final : public Program<FlashAttentionPagedDecodeMatrixProgram> {
+ public:
+  FlashAttentionPagedDecodeMatrixProgram(int head_size, int num_heads, int n_reps, int q_tokens, bool causal,
+                                         bool is_fp16, bool use_seqlen_k, bool use_seqlens_q, bool local_window)
+      : Program{"FlashAttentionPagedDecodeMatrix"},
+        head_size_(head_size),
+        num_heads_(num_heads),
+        n_reps_(n_reps),
+        q_tokens_(q_tokens),
+        causal_(causal),
+        is_fp16_(is_fp16),
+        use_seqlen_k_(use_seqlen_k),
+        use_seqlens_q_(use_seqlens_q),
+        local_window_(local_window) {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"total_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"new_sequence_length", ProgramUniformVariableDataType::Uint32},
+                                          {"alpha", ProgramUniformVariableDataType::Float32},
+                                          {"block_size", ProgramUniformVariableDataType::Uint32},
+                                          {"chunk", ProgramUniformVariableDataType::Uint32},
+                                          {"num_splits", ProgramUniformVariableDataType::Uint32},
+                                          {"local_window_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  int head_size_;
+  int num_heads_;
+  int n_reps_;
+  int q_tokens_;
+  bool causal_;
+  bool is_fp16_;
+  bool use_seqlen_k_;
+  bool use_seqlens_q_;
+  bool local_window_;
+};
+
+// Combines the splits of FlashAttentionPagedDecodeMatrixProgram in f32, in an order fixed by the split index.
+class FlashAttentionPagedDecodeMatrixReduceProgram final
+    : public Program<FlashAttentionPagedDecodeMatrixReduceProgram> {
+ public:
+  FlashAttentionPagedDecodeMatrixReduceProgram(int head_size, int num_heads)
+      : Program{"FlashAttentionPagedDecodeMatrixReduce"}, head_size_(head_size), num_heads_(num_heads) {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"num_splits", ProgramUniformVariableDataType::Uint32},
+                                          {"new_sequence_length", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  int head_size_;
+  int num_heads_;
 };
 
 // seqlens_q (optional): int32[batch_size] of per-batch new-Q lengths. Enables
@@ -469,6 +621,13 @@ bool CanApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& con
                                         int block_size);
 
 bool CanApplyFlashAttention(const WebgpuAttentionParameters& parameters, onnxruntime::webgpu::ComputeContext& context);
+
+// Shape and adapter gate of FlashAttentionPagedDecodeMatrixProgram. PagedAttention also uses it to decide
+// whether a call with a local window can skip the K/V gather.
+bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context, const Tensor* Q,
+                                    const Tensor* key_cache, const Tensor* value_cache, const Tensor* block_table,
+                                    int batch_size, int num_heads, int kv_num_heads, int head_size, int q_tokens,
+                                    uint32_t total_length, uint32_t block_size, int local_window_size);
 
 // Split packed QKV with Q/K rotary embedding and copy KV cache fusion
 Status RunSplitPackedQKVWithRotaryEmbeddingAndCopyKV(onnxruntime::webgpu::ComputeContext& context,
