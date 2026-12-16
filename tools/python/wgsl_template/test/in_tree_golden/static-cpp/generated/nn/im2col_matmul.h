@@ -32,7 +32,7 @@ Status ApplyTemplate<"nn/im2col_matmul.wgsl.template">(ShaderHelper& shader_help
 //   7 | #param use_subgroup
 //   8 | #param vec_size
 //   9 | // Mirrors ActivationKind; static_asserts in im2col_matmul.cc enforce these values.
-//  10 | // 0=None, 1=Relu, 2=Sigmoid, 3=Clip, 4=HardSigmoid, 5=LeakyRelu, 6=Tanh, 7=QuickGelu.
+//  10 | // 0=None, 1=Relu, 2=Sigmoid, 3=Clip, 4=HardSigmoid, 5=LeakyRelu, 6=Tanh, 7=QuickGelu, 8=HardSwish.
 //  11 | // Keep branches synchronized with IsActivationSupported().
 //  12 | #param activation_kind
 //  13 | // QuickGelu only: alpha 1 drops the multiply, and the alpha uniform is not emitted.
@@ -362,16 +362,22 @@ ss << __str_449;
 ss << __str_450;
 // 173 | #endif
 }
-// 174 | #endif
-}
-// 175 |     write_output(batch, m_base + m_idx, n_base, output_data);
+// 174 | #elif activation_kind == 8
+} else if (__param_activation_kind == 8) {
+// 175 |     let clipped = clamp(output_data + output_element_t(3.0), output_element_t(0.0), output_element_t(6.0));
 ss << __str_451;
-// 176 |   }
+// 176 |     output_data = select(output_data * (clipped * output_element_t(1.0 / 6.0)), output_data, output_data >= output_element_t(3.0));
+ss << __str_452;
+// 177 | #endif
+}
+// 178 |     write_output(batch, m_base + m_idx, n_base, output_data);
+ss << __str_453;
+// 179 |   }
 ss << __str_11;
-// 177 | }  // MAIN
+// 180 | }  // MAIN
 MainFunctionEnd();
 ss << __str_5;
-// 178 |
+// 181 |
 
 
   return Status::OK();
