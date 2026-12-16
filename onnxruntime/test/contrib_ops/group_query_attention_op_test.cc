@@ -8699,6 +8699,102 @@ TEST(GroupQueryAttentionTest, WebGPU_BlockQuantInt8_NonPowerOfTwoHeadSize) {
                             /*max_absolute_error=*/0.03f);
 }
 
+TEST(GroupQueryAttentionTest, WebGPU_Fp32DeferredNorm_HeadSink_TileBoundary) {
+  // Exercises FP32 deferred-normalization path (defer_shm_norm on NVIDIA) with head_sink and
+  // causal masking across the WG=64 (seq_len=64) vs WG=128 (seq_len=65) tile boundary.
+  constexpr int64_t kBatch = 1;
+  constexpr int64_t kNumHeads = 4;
+  constexpr int64_t kKvNumHeads = 2;
+  constexpr int64_t kHeadSize = 64;
+  constexpr int64_t kHidden = kNumHeads * kHeadSize;
+  constexpr int64_t kKvHidden = kKvNumHeads * kHeadSize;
+  constexpr int64_t kReps = kNumHeads / kKvNumHeads;
+
+  for (const int64_t seq_len : {int64_t{64}, int64_t{65}}) {
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU EP not available";
+    }
+
+    std::vector<float> q(static_cast<size_t>(kBatch * seq_len * kHidden));
+    std::vector<float> k(static_cast<size_t>(kBatch * seq_len * kKvHidden));
+    std::vector<float> v(static_cast<size_t>(kBatch * seq_len * kKvHidden));
+    std::vector<float> head_sink = {0.5f, -0.25f, 1.25f, 2.0f};
+    for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin(static_cast<float>(i) * 0.037f) * 0.6f;
+    for (size_t i = 0; i < k.size(); ++i) k[i] = std::cos(static_cast<float>(i) * 0.029f) * 0.6f;
+    for (size_t i = 0; i < v.size(); ++i) v[i] = std::sin(static_cast<float>(i) * 0.019f + 0.4f);
+
+    const double scale = 1.0 / std::sqrt(static_cast<double>(kHeadSize));
+    std::vector<float> expected(static_cast<size_t>(kBatch * seq_len * kHidden), 0.0f);
+    std::vector<double> scores(static_cast<size_t>(seq_len));
+    for (int64_t h = 0; h < kNumHeads; ++h) {
+      const int64_t kv_h = h / kReps;
+      const double sink = static_cast<double>(head_sink[static_cast<size_t>(h)]);
+      for (int64_t sq = 0; sq < seq_len; ++sq) {
+        double max_score = sink;
+        for (int64_t sk = 0; sk <= sq; ++sk) {
+          double dot = 0.0;
+          for (int64_t d = 0; d < kHeadSize; ++d) {
+            dot += static_cast<double>(q[static_cast<size_t>(sq * kHidden + h * kHeadSize + d)]) *
+                   static_cast<double>(k[static_cast<size_t>(sk * kKvHidden + kv_h * kHeadSize + d)]);
+          }
+          const double s = dot * scale;
+          scores[static_cast<size_t>(sk)] = s;
+          max_score = std::max(max_score, s);
+        }
+        double denom = std::exp(sink - max_score);
+        for (int64_t sk = 0; sk <= sq; ++sk) {
+          scores[static_cast<size_t>(sk)] = std::exp(scores[static_cast<size_t>(sk)] - max_score);
+          denom += scores[static_cast<size_t>(sk)];
+        }
+        for (int64_t d = 0; d < kHeadSize; ++d) {
+          double acc = 0.0;
+          for (int64_t sk = 0; sk <= sq; ++sk) {
+            acc += (scores[static_cast<size_t>(sk)] / denom) *
+                   static_cast<double>(v[static_cast<size_t>(sk * kKvHidden + kv_h * kHeadSize + d)]);
+          }
+          expected[static_cast<size_t>(sq * kHidden + h * kHeadSize + d)] = static_cast<float>(acc);
+        }
+      }
+    }
+
+    std::vector<float> expected_present_k(static_cast<size_t>(kBatch * kKvNumHeads * seq_len * kHeadSize));
+    std::vector<float> expected_present_v(static_cast<size_t>(kBatch * kKvNumHeads * seq_len * kHeadSize));
+    for (int64_t kv_h = 0; kv_h < kKvNumHeads; ++kv_h) {
+      for (int64_t s = 0; s < seq_len; ++s) {
+        for (int64_t d = 0; d < kHeadSize; ++d) {
+          const size_t src = static_cast<size_t>(s * kKvHidden + kv_h * kHeadSize + d);
+          const size_t dst = static_cast<size_t>((kv_h * seq_len + s) * kHeadSize + d);
+          expected_present_k[dst] = k[src];
+          expected_present_v[dst] = v[src];
+        }
+      }
+    }
+
+    OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", kNumHeads);
+    tester.AddAttribute<int64_t>("kv_num_heads", kKvNumHeads);
+    tester.AddInput<float>("query", {kBatch, seq_len, kHidden}, q);
+    tester.AddInput<float>("key", {kBatch, seq_len, kKvHidden}, k);
+    tester.AddInput<float>("value", {kBatch, seq_len, kKvHidden}, v);
+    tester.AddInput<float>("past_key", {kBatch, kKvNumHeads, 0, kHeadSize}, {});
+    tester.AddInput<float>("past_value", {kBatch, kKvNumHeads, 0, kHeadSize}, {});
+    tester.AddInput<int32_t>("seqlens_k", {kBatch}, {static_cast<int32_t>(seq_len - 1)});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {static_cast<int32_t>(seq_len)}, /*is_initializer=*/true);
+    tester.AddOptionalInputEdge<float>();    // cos_cache
+    tester.AddOptionalInputEdge<float>();    // sin_cache
+    tester.AddOptionalInputEdge<int64_t>();  // position_ids
+    tester.AddOptionalInputEdge<float>();    // attention_bias
+    tester.AddInput<float>("head_sink", {kNumHeads}, head_sink);
+    tester.AddOutput<float>("output", {kBatch, seq_len, kHidden}, expected);
+    tester.AddOutput<float>("present_key", {kBatch, kKvNumHeads, seq_len, kHeadSize}, expected_present_k);
+    tester.AddOutput<float>("present_value", {kBatch, kKvNumHeads, seq_len, kHeadSize}, expected_present_v);
+    tester.SetOutputAbsErr("output", 1e-4f);
+    tester.SetOutputRelErr("output", 1e-4f);
+    tester.ConfigEp(std::move(ep)).RunWithConfig();
+  }
+}
+
 #endif  // USE_WEBGPU
 
 }  // namespace test
