@@ -4,6 +4,8 @@
 #pragma once
 
 #include "contrib_ops/cpu/sparse/packed_sparse_attention_indexer_common.h"
+#include "contrib_ops/cuda/sparse/packed_sparse_attention_indexer_impl.h"
+#include "contrib_ops/cuda/utils/per_thread_side_lanes.h"
 #include "core/common/common.h"
 #include "core/providers/cuda/cuda_kernel.h"
 
@@ -35,6 +37,10 @@ class PackedSparseAttentionIndexer final : public onnxruntime::cuda::CudaKernel 
   float head_weight_scale_;
   bool has_scale_;
   bool has_head_weight_scale_;
+  // ORT_QSA_ROTATE_SIDE_STREAM=0 keeps the query rotation on the op's stream in captured graphs.
+  bool rotate_side_stream_ = true;
+  // The side lanes of the QSA query rotation.
+  mutable PerThreadCudaSideLanes rotate_lanes_;
 };
 
 }  // namespace cuda

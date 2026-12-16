@@ -13,6 +13,7 @@ import math
 import os
 import platform
 import random
+import re
 import sys
 import tempfile
 import unittest
@@ -1233,6 +1234,10 @@ def _webgpu_supports_config(config: Config) -> bool:
         return False
     return True
 
+
+# Bit value matching AttentionBackend::FLASH_ATTENTION in onnxruntime/contrib_ops/cpu/bert/attention_common.h. Passing
+# this as the CUDA provider option `sdpa_kernel` leaves FlashAttention as the only enabled backend.
+SDPA_KERNEL_FLASH_ATTENTION = 1
 
 # Bit value matching AttentionBackend::EFFICIENT_ATTENTION in
 # onnxruntime/contrib_ops/cpu/bert/attention_common.h. Passing this as the
@@ -3550,6 +3555,42 @@ class TestPagedAttentionAttentionMetadata(unittest.TestCase):
 
     def test_batch_one(self):
         parity_check_paged_attention(self._config(batch_size=1), sdpa_kernel=SDPA_KERNEL_DECODER_ATTENTION)
+
+    @parameterized.expand([("causal", True), ("non_causal", False)])
+    @unittest.skipIf(not has_flash_attention(), reason="Flash Attention is not available")
+    def test_single_sequence_multi_query_split_kv_local_window(self, _, causal):
+        # The lower bound lets FlashAttention split the keys of one sequence's multi-token step (a
+        # speculative or block-drafting window). Only the tiles from the window's left edge on are
+        # partitioned, so with a context far longer than the window every split still has work.
+        past, new, window = 6000, 8, 2048
+        config = self._config(
+            batch_size=1,
+            sequence_length=new,
+            total_sequence_length=past + new + 256,
+            num_heads=2,
+            kv_num_heads=1,
+            head_size=128,
+            local=True,
+            is_causal=causal,
+            attention_metadata_shape=[3],
+        )
+        config.attention_metadata_override = numpy.array([new, past + new, past + new], dtype=numpy.int32)
+        with patch.dict(os.environ, {"ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO": "1"}):
+            debug_output = capture_native_stdout(
+                lambda: parity_check_paged_attention(
+                    config,
+                    rtol=5e-3,
+                    atol=5e-3,
+                    sdpa_kernel=SDPA_KERNEL_FLASH_ATTENTION,
+                    new_seqlens_override=torch.tensor([new], dtype=torch.int32),
+                    past_seqlens_override=torch.tensor([past], dtype=torch.int32),
+                    local_window_size_override=window,
+                )
+            )
+        # The parity only covers the split path if FlashAttention ran it with more than one split.
+        splits = [int(n) for n in re.findall(r"SdpaKernel=FLASH_ATTENTION NumSplits=(\d+)", debug_output)]
+        self.assertTrue(splits, debug_output)
+        self.assertTrue(all(n > 1 for n in splits), debug_output)
 
     def test_negative_entry_is_rejected(self):
         config = self._config()
