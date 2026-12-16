@@ -694,7 +694,7 @@ ComputeDotProducts_BlkBitWidth8_CompFp32(
 
     assert(BlkLen >= SubBlkLen && BlkLen % SubBlkLen == 0);
 
-    float32x4_t acc[NCols]{};
+    float32x4_t acc[NCols][4]{};
 
     for (size_t k = 0, k_blk = 0; k < CountK; k += BlkLen, ++k_blk) {
         const size_t k_blk_len = std::min(CountK - k, BlkLen);
@@ -705,9 +705,6 @@ ComputeDotProducts_BlkBitWidth8_CompFp32(
                 HasZeroPoint ? QuantBZeroPoint + i * BlockCountK + k_blk : nullptr
             );
         });
-
-        // accumulate the unscaled products of a block, then apply the block's scale once
-        float32x4_t blk_acc[NCols][4]{};
 
         for (size_t kk = 0; kk < k_blk_len; kk += SubBlkLen) {
             // load `SubBlkLen` elements from A, padded with 0's if there aren't enough
@@ -722,20 +719,22 @@ ComputeDotProducts_BlkBitWidth8_CompFp32(
             UnrolledLoop<NCols>([&](size_t i) {
                 float32x4_t bv[4];
                 LoadQ8AsFloat_x16(QuantBData + (i * BlockCountK + k_blk) * BlkLen + kk, zp[i], bv);
-                UnrolledLoop<4>([&](size_t j) { blk_acc[i][j] = vfmaq_f32(blk_acc[i][j], av[j], bv[j]); });
+                // scale B before multiplying by A so that the intermediate values do not overflow
+                const float scale = QuantBScale[i * BlockCountK + k_blk];
+                UnrolledLoop<4>([&](size_t j) {
+                    acc[i][j] = vfmaq_f32(acc[i][j], av[j], vmulq_n_f32(bv[j], scale));
+                });
             });
         }
-
-        UnrolledLoop<NCols>([&](size_t i) {
-            const float32x4_t blk_sum = vaddq_f32(
-                vaddq_f32(blk_acc[i][0], blk_acc[i][1]), vaddq_f32(blk_acc[i][2], blk_acc[i][3])
-            );
-            acc[i] = vfmaq_n_f32(acc[i], blk_sum, QuantBScale[i * BlockCountK + k_blk]);
-        });
     }
 
+    float32x4_t col_acc[NCols];
+    UnrolledLoop<NCols>([&](size_t i) {
+        col_acc[i] = vaddq_f32(vaddq_f32(acc[i][0], acc[i][1]), vaddq_f32(acc[i][2], acc[i][3]));
+    });
+
     if constexpr (NCols == 4) {
-        float32x4_t sum = FoldAccumulators(acc[0], acc[1], acc[2], acc[3]);
+        float32x4_t sum = FoldAccumulators(col_acc[0], col_acc[1], col_acc[2], col_acc[3]);
 
         if (BiasPtr != nullptr) {
             sum = vaddq_f32(sum, vld1q_f32(BiasPtr));
@@ -743,7 +742,7 @@ ComputeDotProducts_BlkBitWidth8_CompFp32(
 
         vst1q_f32(SumPtr, sum);
     } else {
-        *SumPtr = vaddvq_f32(acc[0]) + (BiasPtr != nullptr ? *BiasPtr : 0.0f);
+        *SumPtr = vaddvq_f32(col_acc[0]) + (BiasPtr != nullptr ? *BiasPtr : 0.0f);
     }
 }
 
