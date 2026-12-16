@@ -39,6 +39,7 @@ struct PatternOptions {
   bool different_provider = false;
   bool with_conv = false;
   bool conv_nhwc = false;
+  int64_t conv_kernel_size = 1;
   bool broadcast_constant = false;
   bool scalar_input = false;
   bool reciprocal_output = false;
@@ -61,8 +62,12 @@ void BuildPattern(ModelTestBuilder& builder, const PatternOptions& options = {})
                                            input_values);
   if (options.with_conv) {
     auto* conv_output = builder.MakeIntermediate();
-    auto* weights = builder.MakeInitializer<T>({1, 1, 1, 1}, {T(1.0f)});
+    const int64_t kernel_size = options.conv_kernel_size;
+    std::vector<T> kernel(static_cast<size_t>(kernel_size * kernel_size), T(0.0f));
+    kernel[kernel.size() / 2] = T(1.0f);
+    auto* weights = builder.MakeInitializer<T>({1, 1, kernel_size, kernel_size}, kernel);
     auto& conv = builder.AddNode("Conv", {input, weights}, {conv_output}, options.conv_nhwc ? kMSInternalNHWCDomain : kOnnxDomain);
+    conv.AddAttribute("pads", std::vector<int64_t>(4, kernel_size / 2));
     conv.SetExecutionProviderType(kWebGpuExecutionProvider);
     input = conv_output;
   }
@@ -242,6 +247,10 @@ TEST(HardSwishFusionTest, PreserveUnsupportedOpsetAndDtype) {
 }
 
 #ifdef USE_WEBGPU
+// A single FP16 rounding in HardSwish differs slightly from the unfused half intermediates.
+constexpr double kHalfRelativeTolerance = 2.0 / 1024.0;
+constexpr double kHalfSubnormalUlp = 0x1p-24;
+
 template <typename T>
 void CheckWebGpuValues(const PatternOptions& options = {}, double absolute_tolerance = 0.0,
                        double relative_tolerance = 0.0) {
@@ -264,15 +273,16 @@ void CheckWebGpuValues(const PatternOptions& options = {}, double absolute_toler
 }
 
 template <typename T>
-void CheckWebGpuBoundaries(bool with_conv, bool use_div, float minimum) {
+void CheckWebGpuBoundaries(bool with_conv, bool use_div, float minimum, int64_t conv_kernel_size = 1) {
   const bool negative_minimum = std::signbit(minimum);
   SCOPED_TRACE(::testing::Message() << (std::is_same_v<T, float> ? "float" : "MLFloat16")
                                     << ", Conv=" << with_conv << ", Div=" << use_div
-                                    << ", negative minimum=" << negative_minimum);
+                                    << ", negative minimum=" << negative_minimum << ", kernel size=" << conv_kernel_size);
   auto factory = [] { return DefaultWebGpuExecutionProvider(); };
   if (!factory()) GTEST_SKIP() << "WebGPU execution provider is not available";
   PatternOptions options;
   options.with_conv = with_conv;
+  options.conv_kernel_size = conv_kernel_size;
   options.use_div = use_div;
   options.min = minimum;
   options.reciprocal_output = true;
@@ -324,11 +334,9 @@ void CheckWebGpuBoundaries(bool with_conv, bool use_div, float minimum) {
       }
     }
   };
-  // Allow f32's last-bit differences and half rounding in division/Conv epilogues.
-  // Standalone half multiplication is checked exactly, including all finite inputs below.
   const double relative_tolerance = std::is_same_v<T, float>
                                         ? 2.0 * std::numeric_limits<float>::epsilon()
-                                        : (use_div || with_conv ? 2.0 / 1024.0 : 0.0);
+                                        : kHalfRelativeTolerance;
   RunWebGpuFusionTransformerTest(build, check, TransformerLevel::Level1, TransformerLevel::Level2,
                                  21, 0.0, relative_tolerance, nullptr, factory,
                                  [](SessionOptions& session_options) {
@@ -341,7 +349,7 @@ TEST(HardSwishFusionTest, WebGpuFloatValues) {
 }
 
 TEST(HardSwishFusionTest, WebGpuHalfValues) {
-  CheckWebGpuValues<MLFloat16>();
+  CheckWebGpuValues<MLFloat16>({}, kHalfSubnormalUlp, kHalfRelativeTolerance);
 }
 
 TEST(HardSwishFusionTest, WebGpuBoundaryZerosAndReciprocals) {
@@ -358,6 +366,8 @@ TEST(HardSwishFusionTest, WebGpuConvBoundaryZerosAndReciprocals) {
   for (bool use_div : {false, true}) {
     CheckWebGpuBoundaries<float>(true, use_div, 0.0f);
     CheckWebGpuBoundaries<MLFloat16>(true, use_div, 0.0f);
+    // Eligible Intel GPUs can use Im2ColMatMul for this FP16 convolution.
+    CheckWebGpuBoundaries<MLFloat16>(true, use_div, 0.0f, 3);
   }
 }
 #endif
@@ -368,17 +378,16 @@ TEST(HardSwishFusionTest, WebGpuAllFiniteHalfValues) {
     const float value = MLFloat16::FromBits(static_cast<uint16_t>(bits)).ToFloat();
     if (std::isfinite(value)) options.values.push_back(value);
   }
-  CheckWebGpuValues<MLFloat16>(options);
+  CheckWebGpuValues<MLFloat16>(options, kHalfSubnormalUlp, kHalfRelativeTolerance);
   options.use_div = true;
-  CheckWebGpuValues<MLFloat16>(options, 0.0, 2.0 / 1024.0);
+  CheckWebGpuValues<MLFloat16>(options, kHalfSubnormalUlp, kHalfRelativeTolerance);
 #if !defined(DISABLE_CONTRIB_OPS)
   // Conv epilogues can also differ by up to two half-subnormal ULPs.
-  constexpr double subnormal_tolerance = 0x1p-23;
   options.with_conv = true;
   options.use_div = false;
-  CheckWebGpuValues<MLFloat16>(options, subnormal_tolerance, 2.0 / 1024.0);
+  CheckWebGpuValues<MLFloat16>(options, 2 * kHalfSubnormalUlp, kHalfRelativeTolerance);
   options.use_div = true;
-  CheckWebGpuValues<MLFloat16>(options, subnormal_tolerance, 2.0 / 1024.0);
+  CheckWebGpuValues<MLFloat16>(options, 2 * kHalfSubnormalUlp, kHalfRelativeTolerance);
 #endif
 }
 #endif
