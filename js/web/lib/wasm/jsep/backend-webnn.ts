@@ -190,6 +190,14 @@ export class WebNNBackend {
     }
   }
 
+  /**
+   * Discards the graph inputs and outputs registered while creating a session that failed.
+   */
+  public onCreateSessionFailed(): void {
+    this.temporaryGraphInputs = [];
+    this.temporaryGraphOutputs = [];
+  }
+
   public onReleaseSession(sessionId: number): void {
     this.sessionGraphInputs.delete(sessionId);
     this.sessionGraphOutputs.delete(sessionId);

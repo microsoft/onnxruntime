@@ -10,6 +10,7 @@
 #include "core/common/logging/logging.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/providers/common.h"
+#include "helper.h"
 #include "model.h"
 
 namespace onnxruntime {
@@ -136,9 +137,9 @@ onnxruntime::common::Status Model::Compute(const InlinedHashMap<std::string, Onn
 
     output_views.insert({name, view});
   }
-  emscripten::val results = wnn_context_.call<emscripten::val>(
-                                            "compute", wnn_graph_, wnn_inputs_, wnn_outputs_)
-                                .await();
+  emscripten::val results;
+  ORT_RETURN_IF_ERROR(AwaitPromise(wnn_context_.call<emscripten::val>("compute", wnn_graph_, wnn_inputs_, wnn_outputs_),
+                                   "Failed to compute WebNN graph", &results));
 
   // Copy the outputs from pre-allocated ArrayBuffers back to the Wasm ArrayBuffer.
   for (const auto& output : outputs) {
@@ -184,7 +185,9 @@ onnxruntime::common::Status Model::Dispatch(const InlinedHashMap<std::string, On
   if (trace) {
     console.call<void>("timeEnd", emscripten::val("ORT::Dispatch::webnnEnsureTensor"));
   }
-  auto ml_tensors = emscripten::val::global("Promise").call<emscripten::val>("all", promises).await();
+  emscripten::val ml_tensors;
+  ORT_RETURN_IF_ERROR(AwaitPromise(emscripten::val::global("Promise").call<emscripten::val>("all", promises),
+                                   "Failed to create MLTensors for WebNN graph inputs and outputs", &ml_tensors));
   for (const auto& [name, _] : inputs) {
     wnn_inputs_.set(name, ml_tensors.call<emscripten::val>("shift"));
   }
