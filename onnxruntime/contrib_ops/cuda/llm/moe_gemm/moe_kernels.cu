@@ -1375,7 +1375,20 @@ __global__ void expandInputRowsKernel(const InputActivationsType* unpermuted_inp
   const int64_t padded_hidden_size = TmaWarpSpecializedGroupedGemmInput::alignToSfDim(hidden_size, min_k_dim_alignment);
 
   const int64_t num_valid_tokens = expert_first_token_offset[num_experts_per_node];
-  for (int64_t permuted_row = blockIdx.x; permuted_row < num_valid_tokens; permuted_row += gridDim.x) {
+  const int64_t rows_per_cta = (num_valid_tokens + gridDim.x - 1) / gridDim.x;
+  const int64_t row_begin = static_cast<int64_t>(blockIdx.x) * rows_per_cta;
+  const int64_t row_end = (row_begin + rows_per_cta < num_valid_tokens) ? (row_begin + rows_per_cta) : num_valid_tokens;
+  int64_t cur_expert = 0;
+  int64_t cur_exp_start = 0;
+  int64_t cur_exp_end = num_valid_tokens;
+  if constexpr (is_nvfp4 || is_mxfp8) {
+    if (row_begin < row_end) {
+      cur_expert = findTotalEltsLessThanTarget(expert_first_token_offset, num_experts_per_node, row_begin + 1) - 1;
+      cur_exp_start = expert_first_token_offset[cur_expert];
+      cur_exp_end = expert_first_token_offset[cur_expert + 1];
+    }
+  }
+  for (int64_t permuted_row = row_begin; permuted_row < row_end; ++permuted_row) {
     const int64_t unpermuted_row = permuted_row_to_unpermuted_row[permuted_row];
 
     // Load 128-bits per thread
@@ -1402,14 +1415,17 @@ __global__ void expandInputRowsKernel(const InputActivationsType* unpermuted_inp
 
     if constexpr (is_nvfp4 || is_mxfp8) {
       static_assert(ELEM_PER_THREAD == 8, "Expecting 8 elements per thread for quantized types");
-      int64_t expert = findTotalEltsLessThanTarget(
-                           expert_first_token_offset, num_experts_per_node, (int64_t)permuted_row + 1) -
-                       1;
+      while (permuted_row >= cur_exp_end && cur_expert + 1 < num_experts_per_node) {
+        ++cur_expert;
+        cur_exp_start = cur_exp_end;
+        cur_exp_end = expert_first_token_offset[cur_expert + 1];
+      }
+      const int64_t expert = cur_expert;
 
       assert(!fc1_act_global_scale || is_nvfp4 && "Global scale is only supported for NVFP4");
       size_t act_scale_idx = use_per_expert_act_scale ? expert : 0;
       float global_scale_val = fc1_act_global_scale ? fc1_act_global_scale[act_scale_idx] : 1.0f;
-      int64_t num_tokens_before_expert = expert_first_token_offset[expert];
+      int64_t num_tokens_before_expert = cur_exp_start;
 
       for (int elem_index = start_offset; elem_index < num_elems_in_col; elem_index += stride) {
         auto in_vec = source_row_ptr[elem_index];
