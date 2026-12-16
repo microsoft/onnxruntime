@@ -1834,11 +1834,15 @@ void RunPadShapeSweep() {
   // {top, bottom, left, right} on the last two axes.
   const std::vector<std::array<int64_t, 4>> inner_pads = {
       {0, 0, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 2}, {1, 1, 0, 0}, {1, 0, 1, 0}, {2, 3, 3, 2}, {0, 0, 8, 9}};
+  // Includes axes of length 1, where edge and wrap map every pad element to index 0.
+  const std::vector<std::vector<int64_t>> shapes = {{1}, {9}, {3, 1}, {1, 4}, {5, 7}, {3, 4, 6}, {2, 3, 5, 7}};
   for (const std::string mode : {"constant", "edge", "reflect", "wrap"}) {
-    for (const std::vector<int64_t>& dims : std::vector<std::vector<int64_t>>{{9}, {5, 7}, {3, 4, 6}, {2, 3, 5, 7}}) {
+    for (const std::vector<int64_t>& dims : shapes) {
       const size_t rank = dims.size();
+      std::string shape_str;
+      for (int64_t d : dims) shape_str += std::to_string(d) + "x";
+      shape_str.pop_back();
       for (const auto& p : inner_pads) {
-        if (mode == "reflect" && p[3] > 5) continue;  // reflect pads must stay below the axis length
         std::vector<int64_t> pads(2 * rank, 0);
         pads[rank - 1] = p[2];
         pads[2 * rank - 1] = p[3];
@@ -1846,8 +1850,14 @@ void RunPadShapeSweep() {
           pads[rank - 2] = p[0];
           pads[2 * rank - 2] = p[1];
         }
-        SCOPED_TRACE(mode + " rank=" + std::to_string(rank) + " pads=" + std::to_string(p[0]) + "," +
-                     std::to_string(p[1]) + "," + std::to_string(p[2]) + "," + std::to_string(p[3]));
+        // Reflect pads must not exceed the axis length minus one, so reflect needs length >= 2 on a padded axis.
+        bool reflect_invalid = false;
+        for (size_t axis = 0; axis < rank; ++axis) {
+          reflect_invalid |= std::max(pads[axis], pads[axis + rank]) > dims[axis] - 1;
+        }
+        if (mode == "reflect" && reflect_invalid) continue;
+        SCOPED_TRACE(mode + " shape=" + shape_str + " pads=" + std::to_string(p[0]) + "," + std::to_string(p[1]) +
+                     "," + std::to_string(p[2]) + "," + std::to_string(p[3]));
         RunPadAgainstReference<T>(dims, pads, mode, rng);
       }
       // Padding an outer axis takes the general path.
