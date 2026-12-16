@@ -1026,7 +1026,7 @@ static void RunGQAQuerySeqlensTest(GqaTargetEp target_ep,
       dst = std::copy_n(key.data() + row * kv_hidden_size, kv_hidden_size, dst);
       std::copy_n(value.data() + row * kv_hidden_size, kv_hidden_size, dst);
     }
-    const std::vector<std::string> dim_params{"", "", "packed_width"};
+    const std::vector<std::string> dim_params{"1", "8", "packed_width"};
     tester.AddInput<T>("query", {batch_size, sequence_length, packed_width}, packed, false, &dim_params);
     tester.AddOptionalInputEdge<T>();  // key
     tester.AddOptionalInputEdge<T>();  // value
