@@ -12497,12 +12497,12 @@ TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusionRejectsOverlappingPat
 
 TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusionPreservesExpandingMul) {
   auto build_test_case = [](ModelTestBuilder& builder) {
-    auto* lhs = builder.MakeInput<uint8_t>({{2, 2}});
-    auto* rhs = builder.MakeInput<uint8_t>({{2, 1}});
+    auto* lhs = builder.MakeInput<uint8_t>({2, 2}, uint8_t{0}, uint8_t{3});
+    auto* rhs = builder.MakeInput<uint8_t>({2, 1}, uint8_t{0}, uint8_t{3});
     auto* a_zero_point = builder.MakeScalarInitializer<uint8_t>(0);
     auto* b_zero_point = builder.MakeScalarInitializer<uint8_t>(0);
-    auto* scale_a = builder.MakeInput<float>({{1}});
-    auto* scale_b = builder.MakeInput<float>({{3}});
+    auto* scale_a = builder.MakeInput<float>({1}, 0.5f, 1.5f);
+    auto* scale_b = builder.MakeInput<float>({3}, 0.5f, 1.5f);
     auto* matmul = builder.MakeIntermediate();
     auto* cast = builder.MakeIntermediate();
     auto* scales = builder.MakeIntermediate();
