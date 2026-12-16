@@ -867,148 +867,148 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }
       }));
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      QGemm, 1,
-      OpSchema()
-          .SetDoc("Quantized Gemm")
-          .Input(0, "A",
-                 "Input tensor A. "
-                 "The shape of A should be (M, K) if transA is 0, "
-                 "or (K, M) if transA is non-zero.",
-                 "TA")
-          .Input(1, "a_scale",
-                 "Scale of quantized input 'A'. "
-                 "It is a scalar,which means a per-tensor quantization.",
-                 "T")
-          .Input(2, "a_zero_point", "Zero point tensor for input 'A'. It is a scalar.", "TA")
-          .Input(3, "B",
-                 "Input tensor B. "
-                 "The shape of B should be (K, N) if transB is 0, "
-                 "or (N, K) if transB is non-zero.",
-                 "TB")
-          .Input(4, "b_scale",
-                 "Scale of quantized input 'B'. It could be a scalar or a 1-D tensor, "
-                 "which means a per-tensor or per-column quantization. If it's a 1-D tensor, its number "
-                 "of elements should be equal to the number of columns of input 'B'.",
-                 "T")
-          .Input(5, "b_zero_point",
-                 "Zero point tensor for input 'B'. It's optional and default value is 0.  It could be a scalar or a 1-D "
-                 "tensor, "
-                 "which means a per-tensor or per-column quantization. If it's a 1-D tensor, its number "
-                 "of elements should be equal to the number of columns of input 'B'.",
-                 "TB")
-          .Input(6, "C",
-                 "Optional input tensor C. "
-                 "If not specified, the computation is done as if C is a scalar 0. "
-                 "The shape of C should be unidirectional broadcastable to (M, N). "
-                 "Its type is int32_t and must be quantized with zero_point = 0 and "
-                 "scale = alpha / beta * a_scale * b_scale.",
-                 "TC", OpSchema::Optional)
-          .Input(7, "y_scale",
-                 "Optional scalar that divides the output multiplier (alpha * a_scale * b_scale). "
-                 "Defaults to 1 when omitted and does not determine the output type.",
-                 "T", OpSchema::Optional)
-          .Input(8, "y_zero_point",
-                 "Optional scalar zero point for output 'Y'. If provided, 'Y' is quantized to the same "
-                 "element type as 'y_zero_point'. If omitted, 'Y' is float32.",
-                 "TYZ", OpSchema::Optional)
-          .Output(0, "Y", "Output tensor of shape (M, N).", "TY")
-          .Attr("transA", "Whether A should be transposed", AttributeProto::INT, static_cast<int64_t>(0))
-          .Attr("transB", "Whether B should be transposed", AttributeProto::INT, static_cast<int64_t>(0))
-          .Attr("alpha", "Scalar multiplier for the product of input tensors A * B.", AttributeProto::FLOAT, 1.0f)
-          .TypeConstraint("T", {"tensor(float)"}, "Constrain scale types to float tensors.")
-          .TypeConstraint("TA", {"tensor(uint8)", "tensor(int8)"},
-                          "Constrain input A and its zero point types to 8 bit tensors.")
-          .TypeConstraint("TB", {"tensor(uint8)", "tensor(int8)"},
-                          "Constrain input B and its zero point types to 8 bit tensors.")
-          .TypeConstraint("TC", {"tensor(int32)"}, "Constrain input C to 32 bit integer tensors.")
-          .TypeConstraint("TYZ", {"tensor(uint8)", "tensor(int8)"}, "Constrain output zero point types to 8 bit tensors.")
-          .TypeConstraint("TY", {"tensor(float)", "tensor(uint8)", "tensor(int8)"},
-                          "Constrain output type to float32 or 8 bit tensors.")
-          .TypeAndShapeInferenceFunction([](InferenceContext& ctx) {
-            if (ctx.getNumInputs() == 9 && nullptr != ctx.getInputType(8)) {
-              propagateElemTypeFromInputToOutput(ctx, 8, 0);
-            } else {
-              updateOutputElemType(ctx, 0, ONNX_NAMESPACE::TensorProto::FLOAT);
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    QGemm, 1,
+    OpSchema()
+        .SetDoc("Quantized Gemm")
+        .Input(0, "A",
+               "Input tensor A. "
+               "The shape of A should be (M, K) if transA is 0, "
+               "or (K, M) if transA is non-zero.",
+               "TA")
+        .Input(1, "a_scale",
+               "Scale of quantized input 'A'. "
+               "It is a scalar,which means a per-tensor quantization.",
+               "T")
+        .Input(2, "a_zero_point", "Zero point tensor for input 'A'. It is a scalar.", "TA")
+        .Input(3, "B",
+               "Input tensor B. "
+               "The shape of B should be (K, N) if transB is 0, "
+               "or (N, K) if transB is non-zero.",
+               "TB")
+        .Input(4, "b_scale",
+               "Scale of quantized input 'B'. It could be a scalar or a 1-D tensor, "
+               "which means a per-tensor or per-column quantization. If it's a 1-D tensor, its number "
+               "of elements should be equal to the number of columns of input 'B'.",
+               "T")
+        .Input(5, "b_zero_point",
+               "Zero point tensor for input 'B'. It's optional and default value is 0.  It could be a scalar or a 1-D "
+               "tensor, "
+               "which means a per-tensor or per-column quantization. If it's a 1-D tensor, its number "
+               "of elements should be equal to the number of columns of input 'B'.",
+               "TB")
+        .Input(6, "C",
+               "Optional input tensor C. "
+               "If not specified, the computation is done as if C is a scalar 0. "
+               "The shape of C should be unidirectional broadcastable to (M, N). "
+               "Its type is int32_t and must be quantized with zero_point = 0 and "
+               "scale = alpha / beta * a_scale * b_scale.",
+               "TC", OpSchema::Optional)
+        .Input(7, "y_scale",
+               "Optional scalar that divides the output multiplier (alpha * a_scale * b_scale). "
+               "Defaults to 1 when omitted and does not determine the output type.",
+               "T", OpSchema::Optional)
+        .Input(8, "y_zero_point",
+               "Optional scalar zero point for output 'Y'. If provided, 'Y' is quantized to the same "
+               "element type as 'y_zero_point'. If omitted, 'Y' is float32.",
+               "TYZ", OpSchema::Optional)
+        .Output(0, "Y", "Output tensor of shape (M, N).", "TY")
+        .Attr("transA", "Whether A should be transposed", AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("transB", "Whether B should be transposed", AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("alpha", "Scalar multiplier for the product of input tensors A * B.", AttributeProto::FLOAT, 1.0f)
+        .TypeConstraint("T", {"tensor(float)"}, "Constrain scale types to float tensors.")
+        .TypeConstraint("TA", {"tensor(uint8)", "tensor(int8)"},
+                        "Constrain input A and its zero point types to 8 bit tensors.")
+        .TypeConstraint("TB", {"tensor(uint8)", "tensor(int8)"},
+                        "Constrain input B and its zero point types to 8 bit tensors.")
+        .TypeConstraint("TC", {"tensor(int32)"}, "Constrain input C to 32 bit integer tensors.")
+        .TypeConstraint("TYZ", {"tensor(uint8)", "tensor(int8)"}, "Constrain output zero point types to 8 bit tensors.")
+        .TypeConstraint("TY", {"tensor(float)", "tensor(uint8)", "tensor(int8)"},
+                        "Constrain output type to float32 or 8 bit tensors.")
+        .TypeAndShapeInferenceFunction([](InferenceContext& ctx) {
+          if (ctx.getNumInputs() == 9 && nullptr != ctx.getInputType(8)) {
+            propagateElemTypeFromInputToOutput(ctx, 8, 0);
+          } else {
+            updateOutputElemType(ctx, 0, ONNX_NAMESPACE::TensorProto::FLOAT);
+          }
+
+          if (hasInputShape(ctx, 0) && hasInputShape(ctx, 3)) {
+            auto transAAttr = ctx.getAttribute("transA");
+            bool transA = transAAttr ? static_cast<int>(transAAttr->i()) != 0 : false;
+            auto transBAttr = ctx.getAttribute("transB");
+            bool transB = transBAttr ? static_cast<int>(transBAttr->i()) != 0 : false;
+            auto& first_input_shape = getInputShape(ctx, 0);
+            auto& second_input_shape = getInputShape(ctx, 3);
+            if (first_input_shape.dim_size() != 2) {
+              fail_shape_inference("First input does not have rank 2");
             }
-
-            if (hasInputShape(ctx, 0) && hasInputShape(ctx, 3)) {
-              auto transAAttr = ctx.getAttribute("transA");
-              bool transA = transAAttr ? static_cast<int>(transAAttr->i()) != 0 : false;
-              auto transBAttr = ctx.getAttribute("transB");
-              bool transB = transBAttr ? static_cast<int>(transBAttr->i()) != 0 : false;
-              auto& first_input_shape = getInputShape(ctx, 0);
-              auto& second_input_shape = getInputShape(ctx, 3);
-              if (first_input_shape.dim_size() != 2) {
-                fail_shape_inference("First input does not have rank 2");
-              }
-              if (second_input_shape.dim_size() != 2) {
-                fail_shape_inference("Second input does not have rank 2");
-              }
-              updateOutputShape(ctx, 0, {first_input_shape.dim(transA ? 1 : 0), second_input_shape.dim(transB ? 0 : 1)});
+            if (second_input_shape.dim_size() != 2) {
+              fail_shape_inference("Second input does not have rank 2");
             }
-          }));
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      QAttention, 1,
-      OpSchema()
-          .SetDoc("Quantization of Multi-Head Self Attention.")
-          .Attr("num_heads", "Number of attention heads", AttributeProto::INT)
-          .Attr("unidirectional", "Whether every token can only attend to previous tokens. Default value is 0.",
-                AttributeProto::INT, static_cast<int64_t>(0))
-          .Attr("do_rotary", "Whether to use rotary position embedding. Default value is 0.",
-                AttributeProto::INT, OPTIONAL_VALUE)
-          .Attr("past_present_share_buffer",
-                "Corresponding past and present are same tensor, its shape is "
-                "(2, batch_size, num_heads, max_sequence_length, head_size)",
-                AttributeProto::INT, OPTIONAL_VALUE)
-          .Attr("mask_filter_value",
-                "The value to be filled in the attention mask. Default value is -10000.0f",
-                AttributeProto::FLOAT,
-                OPTIONAL_VALUE)
-          .Attr("scale",
-                "Custom scale will be used if specified. Default value is 1/sqrt(head_size)",
-                AttributeProto::FLOAT,
-                OPTIONAL_VALUE)
-          .Input(0, "input", "3D input tensor with shape (batch_size, sequence_length, input_hidden_size)", "T1")
-          .Input(1, "weight",
-                 "2D input tensor with shape (input_hidden_size, 3 * hidden_size), hidden_size = num_heads * head_size",
-                 "T2")
-          .Input(2, "bias", "1D input tensor with shape (3 * hidden_size)", "T3")
-          .Input(3, "input_scale",
-                 "scale of quantized input tensor. It's a scalar, which means a per-tensor/layer quantization.", "T3")
-          .Input(4, "weight_scale",
-                 "scale of weight scale. It's a scalar or a 1D tensor, which means a per-tensor/per-column quantization."
-                 "Its size should be 3 * hidden_size if it is per-column quantization",
-                 "T3")
-          .Input(5, "mask_index", "Attention mask index with shape (batch_size)", "T4", OpSchema::Optional)
-          .Input(6, "input_zero_point",
-                 "zero point of quantized input tensor.It's a scalar, which means a per-tensor/layer quantization.", "T1",
-                 OpSchema::Optional)
-          .Input(7, "weight_zero_point",
-                 "zero point of quantized weight tensor. It's a scalar or a 1D tensor, which means a "
-                 "per-tensor/per-column quantization."
-                 "Its size should be 3 * hidden_size if it is per-column quantization",
-                 "T2", OpSchema::Optional)
-          .Input(8, "past",
-                 "past state for key and value with shape (2, batch_size, num_heads, past_sequence_length, head_size).",
-                 "T3", OpSchema::Optional)
-          .Output(0, "output", "3D output tensor with shape (batch_size, sequence_length, hidden_size)", "T3")
-          .Output(1, "present",
-                  "present state for key and value with shape (2, batch_size, num_heads, past_sequence_length + "
-                  "sequence_length, head_size)",
-                  "T3", OpSchema::Optional)
-          .TypeConstraint("T1", {"tensor(int8)", "tensor(uint8)"}, "Constrain input and output types to int8 tensors.")
-          .TypeConstraint("T2", {"tensor(int8)", "tensor(uint8)"}, "Constrain input and output types to int8 tensors.")
-          .TypeConstraint("T3", {"tensor(float)", "tensor(float16)"},
-                          "Constrain input and output types to float tensors.")
-          .TypeConstraint("T4", {"tensor(int32)"}, "Constrain mask index to integer types")
-          .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
-            constexpr int past_input_index = 8;
+            updateOutputShape(ctx, 0, {first_input_shape.dim(transA ? 1 : 0), second_input_shape.dim(transB ? 0 : 1)});
+          }
+        }));
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    QAttention, 1,
+    OpSchema()
+        .SetDoc("Quantization of Multi-Head Self Attention.")
+        .Attr("num_heads", "Number of attention heads", AttributeProto::INT)
+        .Attr("unidirectional", "Whether every token can only attend to previous tokens. Default value is 0.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("do_rotary", "Whether to use rotary position embedding. Default value is 0.",
+              AttributeProto::INT, OPTIONAL_VALUE)
+        .Attr("past_present_share_buffer",
+              "Corresponding past and present are same tensor, its shape is "
+              "(2, batch_size, num_heads, max_sequence_length, head_size)",
+              AttributeProto::INT, OPTIONAL_VALUE)
+        .Attr("mask_filter_value",
+              "The value to be filled in the attention mask. Default value is -10000.0f",
+              AttributeProto::FLOAT,
+              OPTIONAL_VALUE)
+        .Attr("scale",
+              "Custom scale will be used if specified. Default value is 1/sqrt(head_size)",
+              AttributeProto::FLOAT,
+              OPTIONAL_VALUE)
+        .Input(0, "input", "3D input tensor with shape (batch_size, sequence_length, input_hidden_size)", "T1")
+        .Input(1, "weight",
+               "2D input tensor with shape (input_hidden_size, 3 * hidden_size), hidden_size = num_heads * head_size",
+               "T2")
+        .Input(2, "bias", "1D input tensor with shape (3 * hidden_size)", "T3")
+        .Input(3, "input_scale",
+               "scale of quantized input tensor. It's a scalar, which means a per-tensor/layer quantization.", "T3")
+        .Input(4, "weight_scale",
+               "scale of weight scale. It's a scalar or a 1D tensor, which means a per-tensor/per-column quantization."
+               "Its size should be 3 * hidden_size if it is per-column quantization",
+               "T3")
+        .Input(5, "mask_index", "Attention mask index with shape (batch_size)", "T4", OpSchema::Optional)
+        .Input(6, "input_zero_point",
+               "zero point of quantized input tensor.It's a scalar, which means a per-tensor/layer quantization.", "T1",
+               OpSchema::Optional)
+        .Input(7, "weight_zero_point",
+               "zero point of quantized weight tensor. It's a scalar or a 1D tensor, which means a "
+               "per-tensor/per-column quantization."
+               "Its size should be 3 * hidden_size if it is per-column quantization",
+               "T2", OpSchema::Optional)
+        .Input(8, "past",
+               "past state for key and value with shape (2, batch_size, num_heads, past_sequence_length, head_size).",
+               "T3", OpSchema::Optional)
+        .Output(0, "output", "3D output tensor with shape (batch_size, sequence_length, hidden_size)", "T3")
+        .Output(1, "present",
+                "present state for key and value with shape (2, batch_size, num_heads, past_sequence_length + "
+                "sequence_length, head_size)",
+                "T3", OpSchema::Optional)
+        .TypeConstraint("T1", {"tensor(int8)", "tensor(uint8)"}, "Constrain input and output types to int8 tensors.")
+        .TypeConstraint("T2", {"tensor(int8)", "tensor(uint8)"}, "Constrain input and output types to int8 tensors.")
+        .TypeConstraint("T3", {"tensor(float)", "tensor(float16)"},
+                        "Constrain input and output types to float tensors.")
+        .TypeConstraint("T4", {"tensor(int32)"}, "Constrain mask index to integer types")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          constexpr int past_input_index = 8;
 
-            AttentionTypeAndShapeInference(ctx, past_input_index);
-          }));
+          AttentionTypeAndShapeInference(ctx, past_input_index);
+        }));
 
-  constexpr const char* QEmbedLayerNormalization_ver1_doc = R"DOC(
+constexpr const char* QEmbedLayerNormalization_ver1_doc = R"DOC(
 QEmbedLayerNormalization is the quantized fusion of embedding layer in BERT model, with optional mask processing.
 The embedding layer takes input_ids (word IDs) and segment_ids (sentence IDs) to look up word_embedding, position_embedding,
 and segment_emedding; the embeddings are added then applied layer normalization using gamma and beta tensors. The input_ids
@@ -1017,104 +1017,104 @@ segment_ids, segment_embedding, segment_embedding_scale, and segment_embedding_z
 be omitted.
 If mask is provided, mask index (that is position of first 0 in mask, or number of words will be calculated.)DOC";
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      QEmbedLayerNormalization, 1,
-      OpSchema()
-          .SetSupportLevel(OpSchema::SupportType::EXPERIMENTAL)
-          .SetDoc(QEmbedLayerNormalization_ver1_doc)
-          .Attr("epsilon", "The epsilon value to use to avoid division by zero.", AttributeProto::FLOAT,
-                kDefaultEmbedLayerNormEpsilon)
-          .Input(0, "input_ids", "2D words IDs with shape (batch_size, sequence_length)", "T1")
-          .Input(1, "segment_ids", "2D segment IDs with shape (batch_size, sequence_length). Part of the all-or-none segment input group.", "T1", OpSchema::Optional)
-          .Input(2, "word_embedding_quant", "2D with shape (,hidden_size)", "T2")
-          .Input(3, "position_embedding_quant", "2D with shape (, hidden_size)", "T2")
-          .Input(4, "segment_embedding", "2D with shape (, hidden_size). Part of the all-or-none segment input group.", "T2", OpSchema::Optional)
-          .Input(5, "gamma_quant", "1D gamma tensor for layer normalization with shape (hidden_size)", "T2")
-          .Input(6, "beta_quant", "1D beta tensor for layer normalization  with shape (hidden_size)", "T2")
-          .Input(7, "mask", "Mask", "T1", OpSchema::Optional)
-          .Input(8, "word_embedding_scale", "Scale for word embeddings", "T")
-          .Input(9, "position_embedding_scale", "Scale for position embeddings", "T")
-          .Input(10, "segment_embedding_scale", "Scale for segment embeddings. Part of the all-or-none segment input group.", "T", OpSchema::Optional)
-          .Input(11, "gamma_scale", "Scale for 1D gamma tensor", "T")
-          .Input(12, "beta_scale", "Scale for 1D beta tensor", "T")
-          .Input(13, "word_embedding_zero_point", "Zero point for word embeddings", "T2")
-          .Input(14, "position_embedding_zero_point", "Zero point for position embeddings", "T2")
-          .Input(15, "segment_embedding_zero_point", "Zero Point for segment embeddings. Part of the all-or-none segment input group.", "T2", OpSchema::Optional)
-          .Input(16, "gamma_zero_point", "Zero Point for 1D gamma tensor", "T2")
-          .Input(17, "beta_zero_point", "Zero Point for 1D beta tensor", "T2")
-          .Output(0, "layernorm_out", "LayerNorm Output", "T")
-          .Output(1, "mask_index_out", "Mask Index Output", "T1")
-          .TypeConstraint("T1", {"tensor(int32)"}, "Constrain mask index to integer types")
-          .TypeConstraint("T2", {"tensor(int8)", "tensor(uint8)"}, "Constrain input and output types to int8 tensors.")
-          .TypeConstraint("T", {"tensor(float)"}, "Constrain input and output types to float32 tensors.")
-          .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
-            const bool has_segment_ids = ctx.getInputType(1) != nullptr;
-            if (has_segment_ids != (ctx.getInputType(4) != nullptr) ||
-                has_segment_ids != (ctx.getInputType(10) != nullptr) ||
-                has_segment_ids != (ctx.getInputType(15) != nullptr)) {
-              fail_type_inference(
-                  "segment_ids, segment_embedding, segment_embedding_scale, and segment_embedding_zero_point "
-                  "must either all be provided or all be omitted");
-            }
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    QEmbedLayerNormalization, 1,
+    OpSchema()
+        .SetSupportLevel(OpSchema::SupportType::EXPERIMENTAL)
+        .SetDoc(QEmbedLayerNormalization_ver1_doc)
+        .Attr("epsilon", "The epsilon value to use to avoid division by zero.", AttributeProto::FLOAT,
+              kDefaultEmbedLayerNormEpsilon)
+        .Input(0, "input_ids", "2D words IDs with shape (batch_size, sequence_length)", "T1")
+        .Input(1, "segment_ids", "2D segment IDs with shape (batch_size, sequence_length). Part of the all-or-none segment input group.", "T1", OpSchema::Optional)
+        .Input(2, "word_embedding_quant", "2D with shape (,hidden_size)", "T2")
+        .Input(3, "position_embedding_quant", "2D with shape (, hidden_size)", "T2")
+        .Input(4, "segment_embedding", "2D with shape (, hidden_size). Part of the all-or-none segment input group.", "T2", OpSchema::Optional)
+        .Input(5, "gamma_quant", "1D gamma tensor for layer normalization with shape (hidden_size)", "T2")
+        .Input(6, "beta_quant", "1D beta tensor for layer normalization  with shape (hidden_size)", "T2")
+        .Input(7, "mask", "Mask", "T1", OpSchema::Optional)
+        .Input(8, "word_embedding_scale", "Scale for word embeddings", "T")
+        .Input(9, "position_embedding_scale", "Scale for position embeddings", "T")
+        .Input(10, "segment_embedding_scale", "Scale for segment embeddings. Part of the all-or-none segment input group.", "T", OpSchema::Optional)
+        .Input(11, "gamma_scale", "Scale for 1D gamma tensor", "T")
+        .Input(12, "beta_scale", "Scale for 1D beta tensor", "T")
+        .Input(13, "word_embedding_zero_point", "Zero point for word embeddings", "T2")
+        .Input(14, "position_embedding_zero_point", "Zero point for position embeddings", "T2")
+        .Input(15, "segment_embedding_zero_point", "Zero Point for segment embeddings. Part of the all-or-none segment input group.", "T2", OpSchema::Optional)
+        .Input(16, "gamma_zero_point", "Zero Point for 1D gamma tensor", "T2")
+        .Input(17, "beta_zero_point", "Zero Point for 1D beta tensor", "T2")
+        .Output(0, "layernorm_out", "LayerNorm Output", "T")
+        .Output(1, "mask_index_out", "Mask Index Output", "T1")
+        .TypeConstraint("T1", {"tensor(int32)"}, "Constrain mask index to integer types")
+        .TypeConstraint("T2", {"tensor(int8)", "tensor(uint8)"}, "Constrain input and output types to int8 tensors.")
+        .TypeConstraint("T", {"tensor(float)"}, "Constrain input and output types to float32 tensors.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          const bool has_segment_ids = ctx.getInputType(1) != nullptr;
+          if (has_segment_ids != (ctx.getInputType(4) != nullptr) ||
+              has_segment_ids != (ctx.getInputType(10) != nullptr) ||
+              has_segment_ids != (ctx.getInputType(15) != nullptr)) {
+            fail_type_inference(
+                "segment_ids, segment_embedding, segment_embedding_scale, and segment_embedding_zero_point "
+                "must either all be provided or all be omitted");
+          }
 
-            EmbedLayerNormalizationShapeInference(ctx);
-          }));
+          EmbedLayerNormalizationShapeInference(ctx);
+        }));
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      QuantizeWithOrder, 1,
-      OpSchema()
-          .SetDoc(R"DOC(Quantize input matrix to specific layout used in cublaslt.)DOC")
-          .Attr("order_input",
-                "cublasLt order of input matrix. ORDER_COL = 0, ORDER_ROW = 1, ORDER_COL32 = 2, ORDER_COL4_4R2_8C = 3, "
-                "ORDER_COL32_2R_4R4 = 4. "
-                "Please refer https://docs.nvidia.com/cuda/cublas/index.html#cublasLtOrder_t for their meaning.",
-                AttributeProto::INT)
-          .Attr("order_output", "cublasLt order of output matrix.", AttributeProto::INT)
-          .Input(0, "input",
-                 "TODO: input tensor of (ROWS, COLS). if less than 2d, will broadcast to (1, X). If 3d, it is treated as "
-                 "(B, ROWS, COS)",
-                 "F")
-          .Input(1, "scale_input", "scale of the input", "S")
-          .Output(0, "output", "output tensor", "Q")
-          .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
-          .TypeConstraint("F", {"tensor(float16)", "tensor(float)"}, "Constrain to float types")
-          .TypeConstraint("S", {"tensor(float)"}, "Constrain Scale to float32 types")
-          .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
-            propagateElemTypeFromDtypeToOutput(ctx, ONNX_NAMESPACE::TensorProto::INT8, 0);
-            if (!hasInputShape(ctx, 0)) return;
-            auto& input_shape = getInputShape(ctx, 0);
-            updateOutputShape(ctx, 0, input_shape);
-          }));
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    QuantizeWithOrder, 1,
+    OpSchema()
+        .SetDoc(R"DOC(Quantize input matrix to specific layout used in cublaslt.)DOC")
+        .Attr("order_input",
+              "cublasLt order of input matrix. ORDER_COL = 0, ORDER_ROW = 1, ORDER_COL32 = 2, ORDER_COL4_4R2_8C = 3, "
+              "ORDER_COL32_2R_4R4 = 4. "
+              "Please refer https://docs.nvidia.com/cuda/cublas/index.html#cublasLtOrder_t for their meaning.",
+              AttributeProto::INT)
+        .Attr("order_output", "cublasLt order of output matrix.", AttributeProto::INT)
+        .Input(0, "input",
+               "TODO: input tensor of (ROWS, COLS). if less than 2d, will broadcast to (1, X). If 3d, it is treated as "
+               "(B, ROWS, COS)",
+               "F")
+        .Input(1, "scale_input", "scale of the input", "S")
+        .Output(0, "output", "output tensor", "Q")
+        .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
+        .TypeConstraint("F", {"tensor(float16)", "tensor(float)"}, "Constrain to float types")
+        .TypeConstraint("S", {"tensor(float)"}, "Constrain Scale to float32 types")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromDtypeToOutput(ctx, ONNX_NAMESPACE::TensorProto::INT8, 0);
+          if (!hasInputShape(ctx, 0)) return;
+          auto& input_shape = getInputShape(ctx, 0);
+          updateOutputShape(ctx, 0, input_shape);
+        }));
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      DequantizeWithOrder, 1,
-      OpSchema()
-          .SetDoc(
-              R"DOC(Dequantize input matrix to specific layout used in cublaslt. attr to specify output type, float16 or float32)DOC")
-          .Attr("order_input",
-                "cublasLt order of input matrix. See the schema of QuantizeWithOrder for order definition.",
-                AttributeProto::INT)
-          .Attr("order_output", "cublasLt order of output matrix", AttributeProto::INT)
-          .Attr("to",
-                "The output data type, only support TensorProto_DataType_FLOAT (1) and TensorProto_DataType_FLOAT16 (10)",
-                AttributeProto::INT)
-          .Input(0, "input",
-                 "TODO: input tensor of (ROWS, COLS). if less than 2d, will broadcast to (1, X). If 3d, it is treated as "
-                 "(B, ROWS, COS)",
-                 "Q")
-          .Input(1, "scale_input", "scale of the input", "S")
-          .Output(0, "output", "output tensor", "F")
-          .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
-          .TypeConstraint("F", {"tensor(float16)", "tensor(float)"}, "Constrain to float types")
-          .TypeConstraint("S", {"tensor(float)"}, "Constrain Scale to float32 types")
-          .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
-            propagateElemTypeFromAttributeToOutput(ctx, "to", 0);
-            if (!hasInputShape(ctx, 0)) return;
-            auto& input_shape = getInputShape(ctx, 0);
-            updateOutputShape(ctx, 0, input_shape);
-          }));
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    DequantizeWithOrder, 1,
+    OpSchema()
+        .SetDoc(
+            R"DOC(Dequantize input matrix to specific layout used in cublaslt. attr to specify output type, float16 or float32)DOC")
+        .Attr("order_input",
+              "cublasLt order of input matrix. See the schema of QuantizeWithOrder for order definition.",
+              AttributeProto::INT)
+        .Attr("order_output", "cublasLt order of output matrix", AttributeProto::INT)
+        .Attr("to",
+              "The output data type, only support TensorProto_DataType_FLOAT (1) and TensorProto_DataType_FLOAT16 (10)",
+              AttributeProto::INT)
+        .Input(0, "input",
+               "TODO: input tensor of (ROWS, COLS). if less than 2d, will broadcast to (1, X). If 3d, it is treated as "
+               "(B, ROWS, COS)",
+               "Q")
+        .Input(1, "scale_input", "scale of the input", "S")
+        .Output(0, "output", "output tensor", "F")
+        .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
+        .TypeConstraint("F", {"tensor(float16)", "tensor(float)"}, "Constrain to float types")
+        .TypeConstraint("S", {"tensor(float)"}, "Constrain Scale to float32 types")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromAttributeToOutput(ctx, "to", 0);
+          if (!hasInputShape(ctx, 0)) return;
+          auto& input_shape = getInputShape(ctx, 0);
+          updateOutputShape(ctx, 0, input_shape);
+        }));
 
-  constexpr const char* QOrderedMatMul_ver1_doc = R"DOC(
+constexpr const char* QOrderedMatMul_ver1_doc = R"DOC(
 Quantize (Int8) MatMul with order. Implement Y = alpha * A * B + bias + beta * C. Matrix A, B, C, Y are all int8 matrix.
 Two type of order combination supported:
   *) When order_B is ORDER_COL, order_A must be ORDER_ROW.
@@ -1127,32 +1127,32 @@ order_Y and order_C will be same as order_A.
 Support per column quantized weight, ie, scale_B is 1-D vector of size [#cols of matrix B].
 )DOC";
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      QOrderedMatMul, 1,
-      OpSchema()
-          .SetDoc(QOrderedMatMul_ver1_doc)
-          .Attr("order_A", "cublasLt order of matrix A. See the schema of QuantizeWithOrder for order definition.",
-                AttributeProto::INT)
-          .Attr("order_B", "cublasLt order of matrix B", AttributeProto::INT)
-          .Attr("order_Y", "cublasLt order of matrix Y and optional matrix C", AttributeProto::INT)
-          .Input(0, "A", "3-dimensional matrix A", "Q")
-          .Input(1, "scale_A", "scale of the input A.", "S")
-          .Input(2, "B", "2-dimensional matrix B. Transposed if order_B is ORDER_COL.", "Q")
-          .Input(3, "scale_B", "scale of the input B. Scalar or 1-D float32.", "S")
-          .Input(4, "scale_Y", "scale of the output Y.", "S")
-          .Input(5, "bias", "1d bias, not scaled with scale_Y.", "S", OpSchema::Optional)
-          .Input(6, "C", "3d or 2d matrix C. if 2d expand to 3d first. Shape[0] should be 1 or same as A.shape[0] ", "Q",
-                 OpSchema::Optional)
-          .Input(7, "scale_C", "scale of the input A.", "S", OpSchema::Optional)
-          .Output(0, "Y", "Matrix multiply results from A * B", "Q")
-          .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
-          .TypeConstraint("S", {"tensor(float)"}, "Constrain bias and scales to float32")
-          .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
-            propagateElemTypeFromInputToOutput(ctx, 0, 0);
-            ONNX_NAMESPACE::defs::math::utils::MatMulShapeInference(ctx, 0, 2);
-          }));
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    QOrderedMatMul, 1,
+    OpSchema()
+        .SetDoc(QOrderedMatMul_ver1_doc)
+        .Attr("order_A", "cublasLt order of matrix A. See the schema of QuantizeWithOrder for order definition.",
+              AttributeProto::INT)
+        .Attr("order_B", "cublasLt order of matrix B", AttributeProto::INT)
+        .Attr("order_Y", "cublasLt order of matrix Y and optional matrix C", AttributeProto::INT)
+        .Input(0, "A", "3-dimensional matrix A", "Q")
+        .Input(1, "scale_A", "scale of the input A.", "S")
+        .Input(2, "B", "2-dimensional matrix B. Transposed if order_B is ORDER_COL.", "Q")
+        .Input(3, "scale_B", "scale of the input B. Scalar or 1-D float32.", "S")
+        .Input(4, "scale_Y", "scale of the output Y.", "S")
+        .Input(5, "bias", "1d bias, not scaled with scale_Y.", "S", OpSchema::Optional)
+        .Input(6, "C", "3d or 2d matrix C. if 2d expand to 3d first. Shape[0] should be 1 or same as A.shape[0] ", "Q",
+               OpSchema::Optional)
+        .Input(7, "scale_C", "scale of the input A.", "S", OpSchema::Optional)
+        .Output(0, "Y", "Matrix multiply results from A * B", "Q")
+        .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
+        .TypeConstraint("S", {"tensor(float)"}, "Constrain bias and scales to float32")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          ONNX_NAMESPACE::defs::math::utils::MatMulShapeInference(ctx, 0, 2);
+        }));
 
-  static const char* Attention_QOrdered_doc = R"DOC(
+static const char* Attention_QOrdered_doc = R"DOC(
 Quantized version of simplified Multi-Head Self Attention(using int8 with specific matrix Layout).
 Multi-Head Self Attention that can be either unidirectional (like GPT-2) or bidirectional (like BERT).
 The mask_index input is optional. Besides raw attention mask with shape (batch_size, past_sequence_length + sequence_length)
@@ -1166,217 +1166,217 @@ Current version does not support past/present, attention_bias and qkv_hidden_siz
 TODO: Support them if needed in the future.
 )DOC";
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      QOrderedAttention, 1,
-      OpSchema()
-          .SetDoc(Attention_QOrdered_doc)
-          .Attr("num_heads", "Number of attention heads", AttributeProto::INT)
-          .Attr("unidirectional", "Whether every token can only attend to previous tokens. Default value is 0.",
-                AttributeProto::INT, static_cast<int64_t>(0))
-          .Attr("qkv_hidden_sizes", "Hidden layer sizes of Q, K, V paths in Attention", AttributeProto::INTS,
-                OPTIONAL_VALUE)
-          .Attr("order_input",
-                "cublasLt order of input matrix. See the schema of QuantizeWithOrder for order definition.",
-                AttributeProto::INT)
-          .Attr("order_weight", "cublasLt order of weight matrix", AttributeProto::INT)
-          .Attr("order_output", "cublasLt order of global bias", AttributeProto::INT)
-          .Input(0, "input", "3D input tensor with shape (batch_size, sequence_length, input_hidden_size)", "Q")
-          .Input(1, "scale_input", "scale of the input, scalar value (per tensor) currently.", "S")
-          .Input(2, "scale_Q_gemm", "scale of the gemm - scalar (per-tensor quantization)", "S")
-          .Input(3, "scale_K_gemm", "scale of the gemm - scalar (per-tensor quantization)", "S")
-          .Input(4, "scale_V_gemm", "scale of the gemm - scalar (per-tensor quantization)", "S")
-          .Input(5, "Q_weight",
-                 "2D input tensor with shape (input_hidden_size, hidden_size), where hidden_size = num_heads * head_size",
-                 "Q")
-          .Input(6, "K_weight",
-                 "2D input tensor with shape (input_hidden_size, hidden_size), where hidden_size = num_heads * head_size",
-                 "Q")
-          .Input(7, "V_weight",
-                 "2D input tensor with shape (input_hidden_size, hidden_size), where hidden_size = num_heads * head_size",
-                 "Q")
-          .Input(8, "scale_Q_weight",
-                 "scale of the weight (scalar for per-tensor quantization or 1-D of dims [hidden_size] for per-channel "
-                 "quantization)",
-                 "S")
-          .Input(9, "scale_K_weight",
-                 "scale of the weight (scalar for per-tensor quantization or 1-D of dims [hidden_size] for per-channel "
-                 "quantization)",
-                 "S")
-          .Input(10, "scale_V_weight",
-                 "scale of the weight (scalar for per-tensor quantization or 1-D of dims [hidden_size] for per-channel "
-                 "quantization)",
-                 "S")
-          .Input(11, "Q_bias", "1D input tensor with shape (hidden_size)", "S")
-          .Input(12, "K_bias", "1D input tensor with shape (hidden_size)", "S")
-          .Input(13, "V_bias", "1D input tensor with shape (hidden_size)", "S")
-          .Input(14, "scale_QKT_gemm", "scale of the gemm - scalar (per-tensor quantization)", "S", OpSchema::Optional)
-          .Input(15, "scale_QKT_softmax", "scale of the softmax result - scalar (per-tensor quantization)", "S",
-                 OpSchema::Optional)
-          .Input(16, "scale_values_gemm",
-                 "scale of the gemm - scalar (per-tensor quantization). Also this is the output scale for the operator.",
-                 "S")
-          .Input(17, "mask_index",
-                 "Attention mask with shape (batch_size, 1, max_sequence_length, max_sequence_length), (batch_size, "
-                 "past_sequence_length + sequence_length)"
-                 "or (batch_size, sequence_length, past_sequence_length + sequence_length), or index with shape "
-                 "(batch_size) or (2 * batch_size).",
-                 "G", OpSchema::Optional)
-          .Input(18, "past",
-                 "past state for key and value with shape (2, batch_size, num_heads, past_sequence_length, head_size).",
-                 "Q", OpSchema::Optional)
-          .Input(19, "attention_bias",
-                 "additional add to QxK' with shape (batch_size or 1, num_heads or 1, sequence_length, total_sequence_length).", "S",
-                 OpSchema::Optional)
-          .Output(0, "output", "3D output tensor with shape (batch_size, sequence_length, hidden_size)", "Q")
-          .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
-          .TypeConstraint("S", {"tensor(float)"}, "Constrain scales to float32 tensors.")
-          .TypeConstraint("G", {"tensor(int32)"}, "Constrain to integer types")
-          .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput));
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    QOrderedAttention, 1,
+    OpSchema()
+        .SetDoc(Attention_QOrdered_doc)
+        .Attr("num_heads", "Number of attention heads", AttributeProto::INT)
+        .Attr("unidirectional", "Whether every token can only attend to previous tokens. Default value is 0.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("qkv_hidden_sizes", "Hidden layer sizes of Q, K, V paths in Attention", AttributeProto::INTS,
+              OPTIONAL_VALUE)
+        .Attr("order_input",
+              "cublasLt order of input matrix. See the schema of QuantizeWithOrder for order definition.",
+              AttributeProto::INT)
+        .Attr("order_weight", "cublasLt order of weight matrix", AttributeProto::INT)
+        .Attr("order_output", "cublasLt order of global bias", AttributeProto::INT)
+        .Input(0, "input", "3D input tensor with shape (batch_size, sequence_length, input_hidden_size)", "Q")
+        .Input(1, "scale_input", "scale of the input, scalar value (per tensor) currently.", "S")
+        .Input(2, "scale_Q_gemm", "scale of the gemm - scalar (per-tensor quantization)", "S")
+        .Input(3, "scale_K_gemm", "scale of the gemm - scalar (per-tensor quantization)", "S")
+        .Input(4, "scale_V_gemm", "scale of the gemm - scalar (per-tensor quantization)", "S")
+        .Input(5, "Q_weight",
+               "2D input tensor with shape (input_hidden_size, hidden_size), where hidden_size = num_heads * head_size",
+               "Q")
+        .Input(6, "K_weight",
+               "2D input tensor with shape (input_hidden_size, hidden_size), where hidden_size = num_heads * head_size",
+               "Q")
+        .Input(7, "V_weight",
+               "2D input tensor with shape (input_hidden_size, hidden_size), where hidden_size = num_heads * head_size",
+               "Q")
+        .Input(8, "scale_Q_weight",
+               "scale of the weight (scalar for per-tensor quantization or 1-D of dims [hidden_size] for per-channel "
+               "quantization)",
+               "S")
+        .Input(9, "scale_K_weight",
+               "scale of the weight (scalar for per-tensor quantization or 1-D of dims [hidden_size] for per-channel "
+               "quantization)",
+               "S")
+        .Input(10, "scale_V_weight",
+               "scale of the weight (scalar for per-tensor quantization or 1-D of dims [hidden_size] for per-channel "
+               "quantization)",
+               "S")
+        .Input(11, "Q_bias", "1D input tensor with shape (hidden_size)", "S")
+        .Input(12, "K_bias", "1D input tensor with shape (hidden_size)", "S")
+        .Input(13, "V_bias", "1D input tensor with shape (hidden_size)", "S")
+        .Input(14, "scale_QKT_gemm", "scale of the gemm - scalar (per-tensor quantization)", "S", OpSchema::Optional)
+        .Input(15, "scale_QKT_softmax", "scale of the softmax result - scalar (per-tensor quantization)", "S",
+               OpSchema::Optional)
+        .Input(16, "scale_values_gemm",
+               "scale of the gemm - scalar (per-tensor quantization). Also this is the output scale for the operator.",
+               "S")
+        .Input(17, "mask_index",
+               "Attention mask with shape (batch_size, 1, max_sequence_length, max_sequence_length), (batch_size, "
+               "past_sequence_length + sequence_length)"
+               "or (batch_size, sequence_length, past_sequence_length + sequence_length), or index with shape "
+               "(batch_size) or (2 * batch_size).",
+               "G", OpSchema::Optional)
+        .Input(18, "past",
+               "past state for key and value with shape (2, batch_size, num_heads, past_sequence_length, head_size).",
+               "Q", OpSchema::Optional)
+        .Input(19, "attention_bias",
+               "additional add to QxK' with shape (batch_size or 1, num_heads or 1, sequence_length, total_sequence_length).", "S",
+               OpSchema::Optional)
+        .Output(0, "output", "3D output tensor with shape (batch_size, sequence_length, hidden_size)", "Q")
+        .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
+        .TypeConstraint("S", {"tensor(float)"}, "Constrain scales to float32 tensors.")
+        .TypeConstraint("G", {"tensor(int32)"}, "Constrain to integer types")
+        .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput));
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(QOrderedLayerNormalization, 1,
-                              OpSchema()
-                                  .SetDoc("QOrderedLayerNormalization")
-                                  .Attr("axis",
-                                        "The first normalization dimension: normalization "
-                                        "will be performed along dimensions axis "
-                                        ": rank(inputs).",
-                                        AttributeProto::INT, static_cast<int64_t>(-1))
-                                  .Attr("epsilon", "The epsilon value to use to avoid division by zero.",
-                                        AttributeProto::FLOAT, 1e-5f)
-                                  .Attr("order_X",
-                                        "cublasLt order of input X. Default is ROW MAJOR. See the schema of "
-                                        "QuantizeWithOrder for order definition.",
-                                        AttributeProto::INT, static_cast<int64_t>(1))
-                                  .Attr("order_Y",
-                                        "cublasLt order of matrix Y, must be same as order_X. Default is ROW MAJOR.",
-                                        AttributeProto::INT, static_cast<int64_t>(1))
-                                  .AllowUncheckedAttributes()
-                                  .Input(0, "X", "Input data tensor from the previous layer.", "Q")
-                                  .Input(1, "scale_X", "scale of the quantized X", "S")
-                                  .Input(2, "scale", "Scale tensor, i.e., gamma vector.", "F")
-                                  .Input(3, "B", "Bias tensor.", "F", OpSchema::Optional)
-                                  .Input(4, "scale_Y", "scale of the quantized X", "S")
-                                  .Output(0, "Y", "Output data tensor.", "Q")
-                                  .TypeConstraint("F", {"tensor(float16)", "tensor(float)"},
-                                                  "Constrain input gamma and bias could be float16/float tensors. "
-                                                  "float may get better precision, float16 runs faster.")
-                                  .TypeConstraint("S", {"tensor(float)"}, "quantization scale must be float tensors.")
-                                  .TypeConstraint("Q", {"tensor(int8)"}, "quantization tensor must be int8 tensors.")
-                                  .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
-                                    propagateShapeAndTypeFromFirstInput(ctx);
-                                    propagateElemTypeFromInputToOutput(ctx, 0, 0);
-                                  }));
+ONNX_MS_OPERATOR_SET_SCHEMA(QOrderedLayerNormalization, 1,
+                            OpSchema()
+                                .SetDoc("QOrderedLayerNormalization")
+                                .Attr("axis",
+                                      "The first normalization dimension: normalization "
+                                      "will be performed along dimensions axis "
+                                      ": rank(inputs).",
+                                      AttributeProto::INT, static_cast<int64_t>(-1))
+                                .Attr("epsilon", "The epsilon value to use to avoid division by zero.",
+                                      AttributeProto::FLOAT, 1e-5f)
+                                .Attr("order_X",
+                                      "cublasLt order of input X. Default is ROW MAJOR. See the schema of "
+                                      "QuantizeWithOrder for order definition.",
+                                      AttributeProto::INT, static_cast<int64_t>(1))
+                                .Attr("order_Y",
+                                      "cublasLt order of matrix Y, must be same as order_X. Default is ROW MAJOR.",
+                                      AttributeProto::INT, static_cast<int64_t>(1))
+                                .AllowUncheckedAttributes()
+                                .Input(0, "X", "Input data tensor from the previous layer.", "Q")
+                                .Input(1, "scale_X", "scale of the quantized X", "S")
+                                .Input(2, "scale", "Scale tensor, i.e., gamma vector.", "F")
+                                .Input(3, "B", "Bias tensor.", "F", OpSchema::Optional)
+                                .Input(4, "scale_Y", "scale of the quantized X", "S")
+                                .Output(0, "Y", "Output data tensor.", "Q")
+                                .TypeConstraint("F", {"tensor(float16)", "tensor(float)"},
+                                                "Constrain input gamma and bias could be float16/float tensors. "
+                                                "float may get better precision, float16 runs faster.")
+                                .TypeConstraint("S", {"tensor(float)"}, "quantization scale must be float tensors.")
+                                .TypeConstraint("Q", {"tensor(int8)"}, "quantization tensor must be int8 tensors.")
+                                .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+                                  propagateShapeAndTypeFromFirstInput(ctx);
+                                  propagateElemTypeFromInputToOutput(ctx, 0, 0);
+                                }));
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      QOrderedGelu, 1,
-      OpSchema()
-          .SetDoc(R"DOC(Ordered Quantize Gelu.)DOC")
-          .Attr("order_X",
-                "cublasLt order of input X. Optional. See the schema of QuantizeWithOrder for order definition.",
-                AttributeProto::INT, OPTIONAL_VALUE)
-          .Attr("order_Y", "cublasLt order of matrix Y, must be same as order_X if specified together. Optional.",
-                AttributeProto::INT, OPTIONAL_VALUE)
-          .Input(0, "X", "N-dimensional input A", "Q")
-          .Input(1, "scale_X", "scale of the input A", "S")
-          .Input(2, "scale_Y", "scale of the output Y", "S")
-          .Output(0, "Y", "Output of the Gelu", "Q")
-          .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
-          .TypeConstraint("S", {"tensor(float)"}, "Constrain scales to float32")
-          .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput));
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    QOrderedGelu, 1,
+    OpSchema()
+        .SetDoc(R"DOC(Ordered Quantize Gelu.)DOC")
+        .Attr("order_X",
+              "cublasLt order of input X. Optional. See the schema of QuantizeWithOrder for order definition.",
+              AttributeProto::INT, OPTIONAL_VALUE)
+        .Attr("order_Y", "cublasLt order of matrix Y, must be same as order_X if specified together. Optional.",
+              AttributeProto::INT, OPTIONAL_VALUE)
+        .Input(0, "X", "N-dimensional input A", "Q")
+        .Input(1, "scale_X", "scale of the input A", "S")
+        .Input(2, "scale_Y", "scale of the output Y", "S")
+        .Output(0, "Y", "Output of the Gelu", "Q")
+        .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
+        .TypeConstraint("S", {"tensor(float)"}, "Constrain scales to float32")
+        .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput));
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      QOrderedLongformerAttention, 1,
-      OpSchema()
-          .SetDoc(R"DOC(Quantized version of Longformer Self Attention (using int8 with specific matrix Layout).)DOC")
-          .Attr("num_heads", "Number of attention heads", AttributeProto::INT)
-          .Attr("window", "One sided attention windows length W, or half of total window length", AttributeProto::INT)
-          .Attr("order_input",
-                "cublasLt order of input matrix. See the schema of QuantizeWithOrder for order definition.",
-                AttributeProto::INT)
-          .Attr("order_weight", "cublasLt order of weight matrix", AttributeProto::INT)
-          .Attr("order_global_weight", "cublasLt order of weight matrix", AttributeProto::INT)
-          .Attr("order_output", "cublasLt order of global bias", AttributeProto::INT)
-          .Input(0, "input",
-                 "3D input tensor with shape (batch_size, sequence_length, hidden_size), hidden_size = num_heads * "
-                 "head_size",
-                 "Q")
-          .Input(1, "scale_input", "scale of the input", "S")
-          .Input(2, "weight", "2D input tensor with shape (hidden_size, 3 * hidden_size)", "Q")
-          .Input(3, "scale_weight", "scale of the weight", "S")
-          .Input(4, "bias", "1D input tensor with shape (3 * hidden_size), fp32 only currently.", "S")
-          .Input(5, "scale_bias", "reserved. (not used as add bias need float value in cublasLt for normal order.)", "S")
-          .Input(6, "scale_qkv_gemm", "scale of the output for fused kqv gemm", "S")
-          .Input(7, "mask", "Attention mask with shape (batch_size, sequence_length)", "F")
-          .Input(8, "global_weight", "2D input tensor with shape (hidden_size, 3 * hidden_size)", "Q")
-          .Input(9, "scale_global_weight", "scale of the global_weight", "S")
-          .Input(10, "global_bias", "1D input tensor with shape (3 * hidden_size)", "S")
-          .Input(11, "scale_global_gemm", "scale of the global_qkv_gemm", "S")
-          .Input(12, "global", "Global attention flags with shape (batch_size, sequence_length)", "G")
-          .Input(13, "scale_output", "scale of the output", "S")
-          .Output(0, "output", "3D output tensor with shape (batch_size, sequence_length, hidden_size)", "Q")
-          .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
-          .TypeConstraint("S", {"tensor(float)"}, "Constrain scales to float32 tensors.")
-          .TypeConstraint("G", {"tensor(int32)"}, "Constrain to integer types")
-          .TypeConstraint("F", {"tensor(float16)"}, "Be compatible with float version.")
-          .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput));
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    QOrderedLongformerAttention, 1,
+    OpSchema()
+        .SetDoc(R"DOC(Quantized version of Longformer Self Attention (using int8 with specific matrix Layout).)DOC")
+        .Attr("num_heads", "Number of attention heads", AttributeProto::INT)
+        .Attr("window", "One sided attention windows length W, or half of total window length", AttributeProto::INT)
+        .Attr("order_input",
+              "cublasLt order of input matrix. See the schema of QuantizeWithOrder for order definition.",
+              AttributeProto::INT)
+        .Attr("order_weight", "cublasLt order of weight matrix", AttributeProto::INT)
+        .Attr("order_global_weight", "cublasLt order of weight matrix", AttributeProto::INT)
+        .Attr("order_output", "cublasLt order of global bias", AttributeProto::INT)
+        .Input(0, "input",
+               "3D input tensor with shape (batch_size, sequence_length, hidden_size), hidden_size = num_heads * "
+               "head_size",
+               "Q")
+        .Input(1, "scale_input", "scale of the input", "S")
+        .Input(2, "weight", "2D input tensor with shape (hidden_size, 3 * hidden_size)", "Q")
+        .Input(3, "scale_weight", "scale of the weight", "S")
+        .Input(4, "bias", "1D input tensor with shape (3 * hidden_size), fp32 only currently.", "S")
+        .Input(5, "scale_bias", "reserved. (not used as add bias need float value in cublasLt for normal order.)", "S")
+        .Input(6, "scale_qkv_gemm", "scale of the output for fused kqv gemm", "S")
+        .Input(7, "mask", "Attention mask with shape (batch_size, sequence_length)", "F")
+        .Input(8, "global_weight", "2D input tensor with shape (hidden_size, 3 * hidden_size)", "Q")
+        .Input(9, "scale_global_weight", "scale of the global_weight", "S")
+        .Input(10, "global_bias", "1D input tensor with shape (3 * hidden_size)", "S")
+        .Input(11, "scale_global_gemm", "scale of the global_qkv_gemm", "S")
+        .Input(12, "global", "Global attention flags with shape (batch_size, sequence_length)", "G")
+        .Input(13, "scale_output", "scale of the output", "S")
+        .Output(0, "output", "3D output tensor with shape (batch_size, sequence_length, hidden_size)", "Q")
+        .TypeConstraint("Q", {"tensor(int8)"}, "Constrain input and output types to int8 tensors.")
+        .TypeConstraint("S", {"tensor(float)"}, "Constrain scales to float32 tensors.")
+        .TypeConstraint("G", {"tensor(int32)"}, "Constrain to integer types")
+        .TypeConstraint("F", {"tensor(float16)"}, "Be compatible with float version.")
+        .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput));
 
-  /*
-  static void convTransposeShapeInference(InferenceContext& ctx,
-                                          std::array<int, 3>& input_remap) {
-    // Sometimes, the onnx shapeInfer function does supply the QlinearVersion of
-    // relavant Op. But there is not too much difference except input_idx.
-    // For example, ConvTranspose has 3 inputs (input,weight,bias),
-    // while QlinearConvTranspose has 7 inputs (input,scale_input,Zp,weight,
-    // scale_weight,Zp,output_scale,Zp,bias).
-    //That's why we need to remap the input index.
-    class InputIdxReMappingInferContext : public InferenceContext {
-     private:
-      InferenceContext& ctx_pa_;
-      std::array<int, 3>& input_map_;
+/*
+static void convTransposeShapeInference(InferenceContext& ctx,
+                                        std::array<int, 3>& input_remap) {
+  // Sometimes, the onnx shapeInfer function does supply the QlinearVersion of
+  // relavant Op. But there is not too much difference except input_idx.
+  // For example, ConvTranspose has 3 inputs (input,weight,bias),
+  // while QlinearConvTranspose has 7 inputs (input,scale_input,Zp,weight,
+  // scale_weight,Zp,output_scale,Zp,bias).
+  //That's why we need to remap the input index.
+  class InputIdxReMappingInferContext : public InferenceContext {
+   private:
+    InferenceContext& ctx_pa_;
+    std::array<int, 3>& input_map_;
 
-     public:
-      InputIdxReMappingInferContext(InferenceContext& ctx, std::array<int, 3>& input_map) : ctx_pa_(ctx),
-                                                                                         input_map_(input_map) {}
-      const onnx::TypeProto* getInputType(size_t index) const override {
-        return ctx_pa_.getInputType(input_map_[index]);
-      }
-      const AttributeProto* getAttribute(const std::string& name) const override {
-        return ctx_pa_.getAttribute(name);
-      }
-      size_t getNumInputs() const override {
-        return ctx_pa_.getNumInputs();
-      }
-      const onnx::TensorProto* getInputData(size_t index) const override {
-        return ctx_pa_.getInputData(input_map_[index]);
-      }
-      size_t getNumOutputs() const override {
-        return ctx_pa_.getNumOutputs();
-      }
-      onnx::TypeProto* getOutputType(size_t index) override {
-        return ctx_pa_.getOutputType(input_map_[index]);
-      }
-      onnx::GraphInferencer* getGraphAttributeInferencer(const std::string& attribute_name) override {
-        return ctx_pa_.getGraphAttributeInferencer(attribute_name);
-      }
-      const onnx::SparseTensorProto* getInputSparseData(size_t index) const override {
-        return ctx_pa_.getInputSparseData(input_map_[index]);
-      }
-      // Gets the shape inputs computed by partial data propagation.
-      const onnx::TensorShapeProto* getSymbolicInput(size_t index) const override {
-        return ctx_pa_.getSymbolicInput(input_map_[index]);
-      }
-    };
+   public:
+    InputIdxReMappingInferContext(InferenceContext& ctx, std::array<int, 3>& input_map) : ctx_pa_(ctx),
+                                                                                       input_map_(input_map) {}
+    const onnx::TypeProto* getInputType(size_t index) const override {
+      return ctx_pa_.getInputType(input_map_[index]);
+    }
+    const AttributeProto* getAttribute(const std::string& name) const override {
+      return ctx_pa_.getAttribute(name);
+    }
+    size_t getNumInputs() const override {
+      return ctx_pa_.getNumInputs();
+    }
+    const onnx::TensorProto* getInputData(size_t index) const override {
+      return ctx_pa_.getInputData(input_map_[index]);
+    }
+    size_t getNumOutputs() const override {
+      return ctx_pa_.getNumOutputs();
+    }
+    onnx::TypeProto* getOutputType(size_t index) override {
+      return ctx_pa_.getOutputType(input_map_[index]);
+    }
+    onnx::GraphInferencer* getGraphAttributeInferencer(const std::string& attribute_name) override {
+      return ctx_pa_.getGraphAttributeInferencer(attribute_name);
+    }
+    const onnx::SparseTensorProto* getInputSparseData(size_t index) const override {
+      return ctx_pa_.getInputSparseData(input_map_[index]);
+    }
+    // Gets the shape inputs computed by partial data propagation.
+    const onnx::TensorShapeProto* getSymbolicInput(size_t index) const override {
+      return ctx_pa_.getSymbolicInput(input_map_[index]);
+    }
+  };
 
-    InputReMappingInferContext remapped_ctx(ctx, input_remap);
-    ONNX_NAMESPACE::convTransposeShapeInference(remapped_ctx);
-  }
-  */
+  InputReMappingInferContext remapped_ctx(ctx, input_remap);
+  ONNX_NAMESPACE::convTransposeShapeInference(remapped_ctx);
+}
+*/
 
-  ONNX_MS_OPERATOR_SET_SCHEMA(
-      QLinearConvTranspose,
-      1,
-      OpSchema()
-          .SetDoc(R"DOC( Similar to ConvTranspose in onnx, but with quantization.
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    QLinearConvTranspose,
+    1,
+    OpSchema()
+        .SetDoc(R"DOC( Similar to ConvTranspose in onnx, but with quantization.
 The convolution transpose operator consumes an input tensor and a filter,
 and computes the output.
 
@@ -1391,159 +1391,159 @@ output_shape can also be explicitly specified in which case pads values are auto
   Else: pads[start_i] = total_padding[i] - (total_padding[i]/2); pads[end_i] = (total_padding[i]/2).
 
     )DOC")
-          .Input(
-              0,
-              "x",
-              "Input data tensor from previous layer; has size (N x C x H x W)"
-              ", where N is the batch size, C is the number of channels, and"
-              " H and W are the height and width. Note that this is for the 2D image. "
-              "Otherwise the size is (N x C x D1 x D2 ... x Dn)",
-              "T1")
-          .Input(
-              1,
-              "x_scale",
-              "Scale tensor for input 'x'. It's a scalar, which means a per-tensor/layer quantization.",
-              "tensor(float)")
-          .Input(
-              2,
-              "x_zero_point",
-              "Zero point tensor for input 'x'. It's a scalar, which means a per-tensor/layer quantization.",
-              "T1")
-          .Input(
-              3,
-              "w",
-              "The weight tensor that will be used in the "
-              "convolutions; has size (C x M/group x kH x kW), where C "
-              "is the number of channels, and kH and kW are the "
-              "height and width of the kernel, and M is the number "
-              "of feature maps. ",
-              "T2")
-          .Input(
-              4,
-              "w_scale",
-              "Scale tensor for input 'w'. It could be a scalar or a 1-D tensor, which means a per-tensor/layer or per output channel quantization. If it's a 1-D tensor, its number of elements should be equal to the number of output channels (M).",
-              "tensor(float)")
-          .Input(
-              5,
-              "w_zero_point",
-              "Zero point tensor for input 'w'. It could be a scalar or a 1-D tensor, which means a per-tensor/layer or per output channel quantization. If it's a 1-D tensor, its number of elements should be equal to the number of output channels (M).",
-              "T2")
-          .Input(
-              6,
-              "y_scale",
-              "Scale tensor for output 'y'. It's a scalar, which means a per-tensor/layer quantization.",
-              "tensor(float)")
-          .Input(
-              7,
-              "y_zero_point",
-              "Zero point tensor for output 'y'. It's a scalar, which means a per-tensor/layer quantization.",
-              "T3")
-          .Input(
-              8,
-              "B",
-              "Optional 1D bias to be added to the convolution, has size of M. "
-              "Bias must be quantized using scale = x_scale * w_scale and zero_point = 0",
-              "T4",
-              OpSchema::Optional)
-          .Output(
-              0,
-              "y",
-              "Output data tensor that contains the result of the "
-              "convolution. The output dimensions are functions "
-              "of the kernel size, stride size, and pad lengths.",
-              "T3")
-          .TypeConstraint("T1", {"tensor(int8)", "tensor(uint8)"}, "Constrain input type to 8-bit integer tensor.")
-          .TypeConstraint("T2", {"tensor(int8)", "tensor(uint8)"}, "Constrain filter type to 8-bit integer tensor.")
-          .TypeConstraint("T3", {"tensor(int8)", "tensor(uint8)"}, "Constrain output type to 8-bit integer tensor.")
-          .TypeConstraint("T4", {"tensor(int32)"}, "Constrain bias type to 32-bit integer tensor.")
-          .Attr(
-              "kernel_shape",
-              "The shape of the convolution kernel. If not present, should be inferred from input W.",
-              AttributeProto::INTS,
-              OPTIONAL_VALUE)
-          .Attr(
-              "output_shape",
-              "The shape of the output can be explicitly set which will cause pads values to be auto generated. If output_shape is specified "
-              "pads values are ignored. See doc for details for equations to generate pads",
-              AttributeProto::INTS,
-              OPTIONAL_VALUE)
-          .Attr(
-              "output_padding",
-              "Additional elements added to the side with higher coordinate indices in the output. "
-              "Each padding value in \"output_padding\" must be less than the corresponding stride/dilation dimension. "
-              "By default, this attribute is a zero vector. "
-              "Note that this attribute doesn't directly affect the computed output values. "
-              "It only controls the selection of the computed values, "
-              "so changing this attribute only adds or removes output elements. "
-              "If \"output_shape\" is explicitly provided, "
-              "\"output_padding\" does not contribute additional size to \"output_shape\" but "
-              "participates in the computation of the needed padding amount. "
-              "This is also called adjs or adjustment in some frameworks.",
-              AttributeProto::INTS,
-              OPTIONAL_VALUE)
-          .Attr(
-              "dilations",
-              "dilation value along each spatial axis of the filter. If not present, the dilation defaults to 1 along each spatial axis.",
-              AttributeProto::INTS,
-              OPTIONAL_VALUE)
-          .Attr(
-              "strides",
-              "Stride along each spatial axis. If not present, the stride defaults to 1 along each spatial axis.",
-              AttributeProto::INTS,
-              OPTIONAL_VALUE)
-          .Attr("auto_pad",
-                "auto_pad must be either NOTSET, SAME_UPPER, SAME_LOWER or VALID. Where "
-                "default value is NOTSET",
-                AttributeProto::STRING, std::string("NOTSET"))
-          .Attr("pads", "Padding for the beginning and ending along each spatial axis", AttributeProto::INTS, OPTIONAL_VALUE)
-          .Attr(
-              "group",
-              "number of groups input channels and output channels are divided into.",
-              AttributeProto::INT,
-              static_cast<int64_t>(1))
-          .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
-            auto x_type = ctx.getInputType(0);
-            auto w_type = ctx.getInputType(3);
-            if (nullptr == x_type || nullptr == w_type || x_type->value_case() != ONNX_NAMESPACE::TypeProto::kTensorType ||
-                w_type->value_case() != ONNX_NAMESPACE::TypeProto::kTensorType) {
-              fail_type_inference("inputs are expected to have tensor type.");
-            }
+        .Input(
+            0,
+            "x",
+            "Input data tensor from previous layer; has size (N x C x H x W)"
+            ", where N is the batch size, C is the number of channels, and"
+            " H and W are the height and width. Note that this is for the 2D image. "
+            "Otherwise the size is (N x C x D1 x D2 ... x Dn)",
+            "T1")
+        .Input(
+            1,
+            "x_scale",
+            "Scale tensor for input 'x'. It's a scalar, which means a per-tensor/layer quantization.",
+            "tensor(float)")
+        .Input(
+            2,
+            "x_zero_point",
+            "Zero point tensor for input 'x'. It's a scalar, which means a per-tensor/layer quantization.",
+            "T1")
+        .Input(
+            3,
+            "w",
+            "The weight tensor that will be used in the "
+            "convolutions; has size (C x M/group x kH x kW), where C "
+            "is the number of channels, and kH and kW are the "
+            "height and width of the kernel, and M is the number "
+            "of feature maps. ",
+            "T2")
+        .Input(
+            4,
+            "w_scale",
+            "Scale tensor for input 'w'. It could be a scalar or a 1-D tensor, which means a per-tensor/layer or per output channel quantization. If it's a 1-D tensor, its number of elements should be equal to the number of output channels (M).",
+            "tensor(float)")
+        .Input(
+            5,
+            "w_zero_point",
+            "Zero point tensor for input 'w'. It could be a scalar or a 1-D tensor, which means a per-tensor/layer or per output channel quantization. If it's a 1-D tensor, its number of elements should be equal to the number of output channels (M).",
+            "T2")
+        .Input(
+            6,
+            "y_scale",
+            "Scale tensor for output 'y'. It's a scalar, which means a per-tensor/layer quantization.",
+            "tensor(float)")
+        .Input(
+            7,
+            "y_zero_point",
+            "Zero point tensor for output 'y'. It's a scalar, which means a per-tensor/layer quantization.",
+            "T3")
+        .Input(
+            8,
+            "B",
+            "Optional 1D bias to be added to the convolution, has size of M. "
+            "Bias must be quantized using scale = x_scale * w_scale and zero_point = 0",
+            "T4",
+            OpSchema::Optional)
+        .Output(
+            0,
+            "y",
+            "Output data tensor that contains the result of the "
+            "convolution. The output dimensions are functions "
+            "of the kernel size, stride size, and pad lengths.",
+            "T3")
+        .TypeConstraint("T1", {"tensor(int8)", "tensor(uint8)"}, "Constrain input type to 8-bit integer tensor.")
+        .TypeConstraint("T2", {"tensor(int8)", "tensor(uint8)"}, "Constrain filter type to 8-bit integer tensor.")
+        .TypeConstraint("T3", {"tensor(int8)", "tensor(uint8)"}, "Constrain output type to 8-bit integer tensor.")
+        .TypeConstraint("T4", {"tensor(int32)"}, "Constrain bias type to 32-bit integer tensor.")
+        .Attr(
+            "kernel_shape",
+            "The shape of the convolution kernel. If not present, should be inferred from input W.",
+            AttributeProto::INTS,
+            OPTIONAL_VALUE)
+        .Attr(
+            "output_shape",
+            "The shape of the output can be explicitly set which will cause pads values to be auto generated. If output_shape is specified "
+            "pads values are ignored. See doc for details for equations to generate pads",
+            AttributeProto::INTS,
+            OPTIONAL_VALUE)
+        .Attr(
+            "output_padding",
+            "Additional elements added to the side with higher coordinate indices in the output. "
+            "Each padding value in \"output_padding\" must be less than the corresponding stride/dilation dimension. "
+            "By default, this attribute is a zero vector. "
+            "Note that this attribute doesn't directly affect the computed output values. "
+            "It only controls the selection of the computed values, "
+            "so changing this attribute only adds or removes output elements. "
+            "If \"output_shape\" is explicitly provided, "
+            "\"output_padding\" does not contribute additional size to \"output_shape\" but "
+            "participates in the computation of the needed padding amount. "
+            "This is also called adjs or adjustment in some frameworks.",
+            AttributeProto::INTS,
+            OPTIONAL_VALUE)
+        .Attr(
+            "dilations",
+            "dilation value along each spatial axis of the filter. If not present, the dilation defaults to 1 along each spatial axis.",
+            AttributeProto::INTS,
+            OPTIONAL_VALUE)
+        .Attr(
+            "strides",
+            "Stride along each spatial axis. If not present, the stride defaults to 1 along each spatial axis.",
+            AttributeProto::INTS,
+            OPTIONAL_VALUE)
+        .Attr("auto_pad",
+              "auto_pad must be either NOTSET, SAME_UPPER, SAME_LOWER or VALID. Where "
+              "default value is NOTSET",
+              AttributeProto::STRING, std::string("NOTSET"))
+        .Attr("pads", "Padding for the beginning and ending along each spatial axis", AttributeProto::INTS, OPTIONAL_VALUE)
+        .Attr(
+            "group",
+            "number of groups input channels and output channels are divided into.",
+            AttributeProto::INT,
+            static_cast<int64_t>(1))
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          auto x_type = ctx.getInputType(0);
+          auto w_type = ctx.getInputType(3);
+          if (nullptr == x_type || nullptr == w_type || x_type->value_case() != ONNX_NAMESPACE::TypeProto::kTensorType ||
+              w_type->value_case() != ONNX_NAMESPACE::TypeProto::kTensorType) {
+            fail_type_inference("inputs are expected to have tensor type.");
+          }
 
-            auto x_zero_point_type = ctx.getInputType(2);
-            if (nullptr == x_zero_point_type ||
-                x_zero_point_type->tensor_type().elem_type() != x_type->tensor_type().elem_type()) {
-              fail_type_inference("input and zero_point pair is expected to have be same type.");
-            }
+          auto x_zero_point_type = ctx.getInputType(2);
+          if (nullptr == x_zero_point_type ||
+              x_zero_point_type->tensor_type().elem_type() != x_type->tensor_type().elem_type()) {
+            fail_type_inference("input and zero_point pair is expected to have be same type.");
+          }
 
-            auto w_zero_point_type = ctx.getInputType(5);
-            if (nullptr == w_zero_point_type ||
-                w_zero_point_type->tensor_type().elem_type() != w_type->tensor_type().elem_type()) {
-              fail_type_inference("weight and zero_point pair is expected to have same type.");
-            }
+          auto w_zero_point_type = ctx.getInputType(5);
+          if (nullptr == w_zero_point_type ||
+              w_zero_point_type->tensor_type().elem_type() != w_type->tensor_type().elem_type()) {
+            fail_type_inference("weight and zero_point pair is expected to have same type.");
+          }
 
-            if (nullptr == x_type || nullptr == w_type || x_type->value_case() != ONNX_NAMESPACE::TypeProto::kTensorType ||
-                w_type->value_case() != ONNX_NAMESPACE::TypeProto::kTensorType) {
-              fail_type_inference("inputs are expected to have tensor type.");
-            }
+          if (nullptr == x_type || nullptr == w_type || x_type->value_case() != ONNX_NAMESPACE::TypeProto::kTensorType ||
+              w_type->value_case() != ONNX_NAMESPACE::TypeProto::kTensorType) {
+            fail_type_inference("inputs are expected to have tensor type.");
+          }
 
-            // validate scale and zero points
-            // scale and zero points could be scalar or 1-D tensor which depends on quanization per-channel or per-tensor
-            ValidateTypeAndShapeForScaleAndZP(ctx, 1, ONNX_NAMESPACE::TensorProto::FLOAT, QuantParamTensorType::Scalar);
-            ValidateTypeAndShapeForScaleAndZP(ctx, 2, x_type->tensor_type().elem_type(), QuantParamTensorType::Scalar);
-            ValidateTypeAndShapeForScaleAndZP(ctx, 4, ONNX_NAMESPACE::TensorProto::FLOAT, QuantParamTensorType::Both);
-            ValidateTypeAndShapeForScaleAndZP(ctx, 5, w_type->tensor_type().elem_type(), QuantParamTensorType::Scalar);
-            ValidateTypeAndShapeForScaleAndZP(ctx, 6, ONNX_NAMESPACE::TensorProto::FLOAT, QuantParamTensorType::Scalar);
-            ValidateTypeAndShapeForScaleAndZP(ctx, 7, x_type->tensor_type().elem_type(), QuantParamTensorType::Scalar);
+          // validate scale and zero points
+          // scale and zero points could be scalar or 1-D tensor which depends on quanization per-channel or per-tensor
+          ValidateTypeAndShapeForScaleAndZP(ctx, 1, ONNX_NAMESPACE::TensorProto::FLOAT, QuantParamTensorType::Scalar);
+          ValidateTypeAndShapeForScaleAndZP(ctx, 2, x_type->tensor_type().elem_type(), QuantParamTensorType::Scalar);
+          ValidateTypeAndShapeForScaleAndZP(ctx, 4, ONNX_NAMESPACE::TensorProto::FLOAT, QuantParamTensorType::Both);
+          ValidateTypeAndShapeForScaleAndZP(ctx, 5, w_type->tensor_type().elem_type(), QuantParamTensorType::Scalar);
+          ValidateTypeAndShapeForScaleAndZP(ctx, 6, ONNX_NAMESPACE::TensorProto::FLOAT, QuantParamTensorType::Scalar);
+          ValidateTypeAndShapeForScaleAndZP(ctx, 7, x_type->tensor_type().elem_type(), QuantParamTensorType::Scalar);
 
-            propagateElemTypeFromInputToOutput(ctx, 7, 0);
+          propagateElemTypeFromInputToOutput(ctx, 7, 0);
 
-            // TODO: uncomment this after we really need to infer the output shape.
-            // Since we haven't implemented QLinearConvTranspose in CPU EP yet,
-            // we just leverage ConvTranspose's shape inference.
-            // input, weight, bias
-            // std::array<int, 3> input_remap = {0, 3, 8};
-            // convTransposeShapeInference(ctx, input_remap);
-          }));
+          // TODO: uncomment this after we really need to infer the output shape.
+          // Since we haven't implemented QLinearConvTranspose in CPU EP yet,
+          // we just leverage ConvTranspose's shape inference.
+          // input, weight, bias
+          // std::array<int, 3> input_remap = {0, 3, 8};
+          // convTransposeShapeInference(ctx, input_remap);
+        }));
 
 }  // namespace contrib
 }  // namespace onnxruntime
