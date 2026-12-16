@@ -131,17 +131,21 @@ bool LaunchShortGemm(const Params& p, cudaStream_t stream) {
 
 }  // namespace
 
-bool LaunchBf16Int4ShortGemm(const Params& p, cudaStream_t stream) {
-  if (p.type != KernelType::BF16Int4Groupwise || p.device_sm < 80 || p.m < 1 || p.m > 16 ||
+bool LaunchBf16Int4ShortGemm(const Params& p, cudaStream_t stream, int max_m) {
+  if (p.type != KernelType::BF16Int4Groupwise || p.device_sm < 80 || p.m < 1 || p.m > max_m || p.m > 32 ||
       p.n < 16 || p.n % 16 || p.k < 128 || p.k % 128 || p.groupsize != 32 || p.zeros || p.bias ||
       p.act_scale || p.apply_alpha_in_advance || p.alpha != 1.f ||
       (reinterpret_cast<uintptr_t>(p.act) | reinterpret_cast<uintptr_t>(p.weight)) % 16 != 0) {
     return false;
   }
   if (p.n / 16 <= 3 * p.device_sm_count) {
-    return p.m <= 8 ? LaunchShortGemm<8, 1>(p, stream) : LaunchShortGemm<8, 2>(p, stream);
+    if (p.m <= 8) return LaunchShortGemm<8, 1>(p, stream);
+    if (p.m <= 16) return LaunchShortGemm<8, 2>(p, stream);
+    return LaunchShortGemm<8, 4>(p, stream);
   }
-  return p.m <= 8 ? LaunchShortGemm<4, 1>(p, stream) : LaunchShortGemm<4, 2>(p, stream);
+  if (p.m <= 8) return LaunchShortGemm<4, 1>(p, stream);
+  if (p.m <= 16) return LaunchShortGemm<4, 2>(p, stream);
+  return LaunchShortGemm<4, 4>(p, stream);
 }
 
 // KTile=128 for Ada w4a8

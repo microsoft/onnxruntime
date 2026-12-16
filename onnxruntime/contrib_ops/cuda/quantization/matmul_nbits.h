@@ -276,6 +276,7 @@ class MatMulNBits final : public CudaKernel {
     ORT_ENFORCE(Status::OK() == info.GetAttr<int64_t>("N", &N_));
     ORT_ENFORCE(Status::OK() == info.GetAttr<int64_t>("block_size", &block_size_));
     ORT_ENFORCE(Status::OK() == info.GetAttr<int64_t>("bits", &nbits_));
+    accuracy_level_ = info.GetAttrOrDefault<int64_t>("accuracy_level", 0);
     ORT_ENFORCE(block_size_ > 0, "block_size must be greater than zero");
     // The op schema and matmul_nbits_helper::CheckInputs accept bits in {2, 4, 8}. Keep this in
     // lockstep with the widths the CUDA kernels actually implement: without it a node with an
@@ -325,9 +326,12 @@ class MatMulNBits final : public CudaKernel {
         ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaFpAIntBShortGemm, "ORT_FPA_INTB_SHORT_GEMM");
     ORT_ENFORCE(short_gemm.empty() || short_gemm == "0" || short_gemm == "1",
                 "Invalid MatMulNBits short GEMM option '", short_gemm, "': expected 0 or 1.");
-    short_gemm_ = short_gemm == "1" && std::is_same_v<T, BFloat16> && sm_ / 10 == 12 && nbits_ == 4 &&
-                  block_size_ == 32 && !has_zero_points_ && !has_g_idx_ && !has_bias_ &&
-                  FpAIntBPackingSmForKernel() == 80;
+    const bool short_gemm_shape_ok = (std::is_same_v<T, BFloat16> || std::is_same_v<T, MLFloat16>) &&
+                                     sm_ / 10 == 12 && nbits_ == 4 && block_size_ == 32 &&
+                                     !has_zero_points_ && !has_g_idx_ && !has_bias_ &&
+                                     FpAIntBPackingSmForKernel() == 80;
+    short_gemm_ = short_gemm == "1" && short_gemm_shape_ok;
+    short_gemm_auto_ = short_gemm.empty() && short_gemm_shape_ok;
     m_chunk_size_ = ParseMatMulNBitsMChunkSize(ResolveFpAIntBConfigOrEnv(
         info, kOrtSessionOptionsCudaMatMulNBitsMChunkSize, kMChunkSizeEnvVar));
     m_chunk_size_ = static_cast<int>(FpAIntBProfileSafeMCap(m_chunk_size_));
@@ -521,6 +525,11 @@ class MatMulNBits final : public CudaKernel {
   int64_t N_;
   int64_t block_size_;
   int64_t nbits_;
+  // MatMulNBits accuracy_level: 4 is the only level that permits INT8 activations.
+  int64_t accuracy_level_{0};
+  // ORT_FPA_INTB_W8A8_MIN_M: minimum M for the W8A8 INT8 prefill path; -1 keeps the per-architecture default.
+  int w8a8_min_m_env_{ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_W8A8_MIN_M", -1)};
+  bool fp_a_int_b_debug_{ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_DEBUG", 0) != 0};
   int sm_{0};
   bool column_wise_quant_blk_{true};
 
@@ -545,6 +554,7 @@ class MatMulNBits final : public CudaKernel {
   bool wave_aware_gemv_{false};
   // kOrtSessionOptionsCudaFpAIntBShortGemm resolved with the shape and device conditions it needs.
   bool short_gemm_{false};
+  bool short_gemm_auto_{false};
   bool tensor_core_gemv_{true};
   int64_t weight_prepacked_{kMatMulNBitsWeightNotPrepacked};
   // Max rows of A per fpA_intB launch; 0 disables M chunking.

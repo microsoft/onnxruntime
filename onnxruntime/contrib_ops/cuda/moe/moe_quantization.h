@@ -35,6 +35,7 @@ constexpr const char* kQMoEDisableInt3TensorCorePrefillConfig = "ep.cuda.qmoe_di
 constexpr const char* kQMoEInt3TcCompatibilityUlpsConfig = "ep.cuda.qmoe_int3_tc_compatibility_ulps";
 constexpr const char* kQMoEInt3TcCompatibilityFc2UlpsConfig = "ep.cuda.qmoe_int3_tc_compatibility_fc2_ulps";
 constexpr const char* kQMoEInt3TcCompatibilityVerifyConfig = "ep.cuda.qmoe_int3_tc_compatibility_verify";
+constexpr const char* kQMoEW4A8PrefillConfig = "ep.cuda.qmoe_w4a8_prefill";
 
 class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_offload::IMoeOffloadNode {
  public:
@@ -180,6 +181,8 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   bool int3_tc_compatibility_verify_ = false;
   int int3_tc_min_routes_ = 33;
   int moe_tc_min_rows_ = 33;
+  int w4a8_prefill_min_rows_ = -1;
+  int w4a8_prefill_act_mode_ = 2;
 
   std::unique_ptr<onnxruntime::llm::kernels::cutlass_kernels::CutlassMoeFCRunnerInterface> m_moe_runner;
 

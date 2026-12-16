@@ -13,6 +13,8 @@
 //     up over the key tiles.
 //   * threads_per_row lanes share each Q row, so that a lane's slice of the
 //     f32 output row fits in registers.
+// Optional split-K workgroups scan independent KV chunks and emit normalized
+// partial outputs plus (max, denominator) metadata for the paged Vx reduction.
 //
 // Simplifications vs. the dense template (v1):
 //   * TurboQuant is not supported (the paged cache is never TQ-packed).
@@ -43,6 +45,7 @@
 #param max_k_step_param
 #param q_varlen
 #param threads_per_row_param
+#param split_k
 
 #use .getByIndices .getByOffset .setByOffset
 
@@ -131,8 +134,11 @@ fn loadv(v_start : u32, batch_idx : u32, head_idx : u32, local_idx : u32, total_
   }
 }
 
-fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, slice_start : u32) {
-#if q_varlen
+fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, slice_start : u32, split_idx : u32) {
+#if split_k
+  let row = (batch_idx * num_heads + head_idx) * uniforms.new_sequence_length + o_idx_global;
+  let offset = (row * uniforms.num_kv_splits + split_idx) * head_size_vec;
+#elif q_varlen
   // Varlen output: raw packed layout [token_count, num_heads, head_size].
   let q_row = u32(cumulative_seqlens_q[batch_idx]) + o_idx_global;
   let offset = q_row * num_heads * head_size_vec + head_idx * head_size_vec;
@@ -147,7 +153,8 @@ fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, slice_start : u32
 }
 
 $MAIN {
-  let batch_head_idx = u32(workgroup_idx / uniforms.num_seq_tile);
+  let q_tile_idx = (workgroup_idx / uniforms.num_kv_splits) % uniforms.num_seq_tile;
+  let batch_head_idx = u32(workgroup_idx / (uniforms.num_seq_tile * uniforms.num_kv_splits));
   let head_idx = batch_head_idx % num_heads;
   let batch_idx = batch_head_idx / num_heads;
 
@@ -158,7 +165,7 @@ $MAIN {
   // Load this lane's slice of its Q row.
   let row = local_idx / threads_per_row;
   let slice_start = (local_idx % threads_per_row) * slice_vec;
-  let q_idx_global = (workgroup_idx % uniforms.num_seq_tile) * rows_per_workgroup + row;
+  let q_idx_global = q_tile_idx * rows_per_workgroup + row;
 #if q_varlen
   // Varlen mode: q_idx_global is dispatch-clamped to max_seqlen_q, but the
   // real per-batch Q length may be shorter. Gate on seqlens_q[batch_idx] to
@@ -177,20 +184,28 @@ $MAIN {
   let total_sequence_length = u32(seqlens_k[batch_idx]) + 1u;
 
 #if is_unidirectional
-  // Causal masking loop bound.
-  // LEFT-aligned per-batch Q length: past_len_b = total_kv_b - q_len_b (>= 0).
   let q_len_b = u32(seqlens_q[batch_idx]);
   let past_sequence_length = total_sequence_length - q_len_b;
+  let query_end = past_sequence_length + q_idx_global + 1u;
+  // Causal masking loop bound.
   let max_causal_len_for_workgroup = past_sequence_length +
-                                     (workgroup_idx % uniforms.num_seq_tile + 1) * rows_per_workgroup;
+                                     (q_tile_idx + 1) * rows_per_workgroup;
   let loop_bound = min(total_sequence_length, max_causal_len_for_workgroup);
-  let seq_causal_length = past_sequence_length + q_idx_global + 1;
+  let seq_causal_length = min(total_sequence_length, query_end);
 #else
   let loop_bound = total_sequence_length;
   let seq_causal_length = total_sequence_length;
 #endif
 
-  for (var k_start = 0u; k_start < loop_bound; k_start += max_k_step) {
+#if split_k
+  let split_idx = workgroup_idx % uniforms.num_kv_splits;
+  let split_start = split_idx * uniforms.kv_chunk_size;
+  let split_end = min(loop_bound, split_start + uniforms.kv_chunk_size);
+#else
+  let split_start = 0u;
+  let split_end = loop_bound;
+#endif
+  for (var k_start = split_start; k_start < split_end; k_start += max_k_step) {
     workgroupBarrier();
     loadk(k_start, batch_idx, head_idx, local_idx, total_sequence_length);
     loadv(k_start, batch_idx, head_idx, local_idx, total_sequence_length);
@@ -229,32 +244,49 @@ $MAIN {
 
     var sum = 0.0f;
     for (var k = 0u; k < max_k_step; k++) {
-      let exp_val = exp(qk_scores[k] - new_max);
+      // A fully masked row can have the same maximum as the mask sentinel.
+      let exp_val = select(0.0f, exp(qk_scores[k] - new_max), k_start + k < seq_causal_length);
       qk_scores[k] = exp_val;
       sum += exp_val;
     }
 
     let dleft = previous_denom * exp(previous_max - new_max);
-    var d = dleft + sum;
-    d = select(d, 0.0000001f, d == 0);
+    let d = dleft + sum;
+    let safe_d = select(d, 1.0f, d == 0);
 
     for (var k = 0u; k < max_k_step; k++) {
-      qk_scores[k] = qk_scores[k] / d;
+      qk_scores[k] = qk_scores[k] / safe_d;
     }
     previous_max = new_max;
     previous_denom = d;
-    let o_ratio = dleft / d;
+    let o_ratio = dleft / safe_d;
 
-    for (var i : u32 = 0; i < slice_vec; i++) {
-      var acc = vec4<f32>(0);
-      for (var k = 0u; k < max_k_step; k++) {
-        acc += vec4<f32>(v_tile[k][slice_start + i]) * qk_scores[k];
+    if (k_start + max_k_step <= seq_causal_length) {
+      for (var i : u32 = 0; i < slice_vec; i++) {
+        var acc = vec4<f32>(0);
+        for (var k = 0u; k < max_k_step; k++) {
+          acc += vec4<f32>(v_tile[k][slice_start + i]) * qk_scores[k];
+        }
+        o_tile[i] = o_tile[i] * o_ratio + acc;
       }
-      o_tile[i] = o_tile[i] * o_ratio + acc;
+    } else if (k_start < seq_causal_length) {
+      for (var i : u32 = 0; i < slice_vec; i++) {
+        var acc = vec4<f32>(0);
+        for (var k = 0u; k < max_k_step; k++) {
+          // Exclude masked V even when its value is nonfinite.
+          let v = select(q_value_t(0), v_tile[k][slice_start + i], k_start + k < seq_causal_length);
+          acc += vec4<f32>(v) * qk_scores[k];
+        }
+        o_tile[i] = o_tile[i] * o_ratio + acc;
+      }
     }
   }
 
   if (valid_q) {
-    writeo(batch_idx, q_idx_global, head_idx, slice_start);
+    writeo(batch_idx, q_idx_global, head_idx, slice_start, workgroup_idx % uniforms.num_kv_splits);
+#if split_k
+    let metadata_row = (batch_idx * num_heads + head_idx) * uniforms.new_sequence_length + q_idx_global;
+    metadata[metadata_row * uniforms.num_kv_splits + split_idx] = vec2<f32>(previous_max, previous_denom);
+#endif
   }
 }  // MAIN
