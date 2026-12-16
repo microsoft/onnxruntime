@@ -265,6 +265,10 @@ void CheckWebGpuValues(const PatternOptions& options = {}, double absolute_toler
 
 template <typename T>
 void CheckWebGpuBoundaries(bool with_conv, bool use_div, float minimum) {
+  const bool negative_minimum = std::signbit(minimum);
+  SCOPED_TRACE(::testing::Message() << (std::is_same_v<T, float> ? "float" : "MLFloat16")
+                                    << ", Conv=" << with_conv << ", Div=" << use_div
+                                    << ", negative minimum=" << negative_minimum);
   auto factory = [] { return DefaultWebGpuExecutionProvider(); };
   if (!factory()) GTEST_SKIP() << "WebGPU execution provider is not available";
   PatternOptions options;
@@ -282,7 +286,7 @@ void CheckWebGpuBoundaries(bool with_conv, bool use_div, float minimum) {
     output_names = builder.output_names_;
   };
   auto check = [&](InferenceSessionWrapper& session) {
-    const bool expect_fusion = !std::signbit(minimum);
+    const bool expect_fusion = !negative_minimum;
     auto counts = CountOpsInGraph(session.GetGraph());
     EXPECT_EQ(counts["Clip"], expect_fusion ? 0 : 1);
     EXPECT_EQ(counts["HardSwish"], expect_fusion && !with_conv ? 1 : 0);
@@ -308,11 +312,15 @@ void CheckWebGpuBoundaries(bool with_conv, bool use_div, float minimum) {
     for (size_t i = 0; i < options.values.size(); ++i) {
       SCOPED_TRACE(i);
       if (options.values[i] <= -3.0f) {
-        const bool negative = !std::signbit(minimum) || options.values[i] == -3.0f;
-        EXPECT_EQ(as_float(values[i]), 0.0f);
-        EXPECT_EQ(std::signbit(as_float(values[i])), negative);
-        EXPECT_TRUE(std::isinf(as_float(reciprocals[i])));
-        EXPECT_EQ(std::signbit(as_float(reciprocals[i])), negative);
+        const float value = as_float(values[i]);
+        const float reciprocal = as_float(reciprocals[i]);
+        EXPECT_EQ(value, 0.0f);
+        EXPECT_TRUE(std::isinf(reciprocal));
+        EXPECT_EQ(std::signbit(reciprocal), std::signbit(value));
+        // At x = -3, the unfused Clip can choose either sign when +0 ties with its -0 minimum.
+        if (!negative_minimum || options.values[i] < -3.0f) {
+          EXPECT_EQ(std::signbit(value), !negative_minimum);
+        }
       }
     }
   };
