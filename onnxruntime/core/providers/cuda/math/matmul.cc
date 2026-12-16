@@ -37,6 +37,16 @@ bool GetGemmGraphReplayTuning(const OpKernelInfo& info) {
 #endif
 }
 
+bool GetSmallMClusterGemvEnabled(const OpKernelInfo& info) {
+  std::optional<bool> enabled =
+      ParseGemmOnOffOption(info.GetConfigOptions().GetConfigEntry(kSmallMClusterGemvConfig), kSmallMClusterGemvConfig);
+  if (!enabled.has_value()) {
+    enabled = ParseGemmOnOffOption(ParseEnvironmentVariable<std::string>(kSmallMClusterGemvEnvVar),
+                                   kSmallMClusterGemvEnvVar);
+  }
+  return enabled.value_or(false);
+}
+
 #define REGISTER_KERNEL_TYPED(T)                                  \
   ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_EX(                        \
       MatMul,                                                     \
@@ -445,6 +455,25 @@ Status MatMul<T>::ComputeDefault(OpKernelContext* ctx, MatMulComputeHelper& help
     };
 
     if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
+      if (small_m_cluster_gemv_ && b_is_constant_ && !transa && !transb && alpha_ == 1.0f &&
+          static_cast<int64_t>(lda) == helper.K() && static_cast<int64_t>(ldb) == helper.N() &&
+          static_cast<int64_t>(ldc) == helper.N() && !small_m_cluster_failed_.load(std::memory_order_relaxed)) {
+        const void* a = left_X->DataRaw();
+        const void* b = right_X->DataRaw();
+        void* c = Y->MutableDataRaw();
+        const int cluster = SmallMClusterGemvClusterSize(helper.M(), helper.N(), helper.K(), a, b, c);
+        if (cluster > 0) {
+          using ElementT = std::conditional_t<std::is_same_v<T, MLFloat16>, half, nv_bfloat16>;
+          const Status status = LaunchSmallMClusterGemv(
+              Stream(ctx), static_cast<const ElementT*>(a), static_cast<const ElementT*>(b), static_cast<ElementT*>(c),
+              static_cast<int>(helper.M()), static_cast<int>(helper.N()), static_cast<int>(helper.K()), cluster);
+          if (status.IsOK()) {
+            return status;
+          }
+          static_cast<void>(cudaGetLastError());
+          small_m_cluster_failed_.store(true, std::memory_order_relaxed);
+        }
+      }
       if (gemm_policy_ != GemmDispatchPolicy::kCublas && !transa && !transb && alpha_ == 1.0f &&
           static_cast<int64_t>(lda) == helper.K() && static_cast<int64_t>(ldb) == helper.N() &&
           static_cast<int64_t>(ldc) == helper.N()) {

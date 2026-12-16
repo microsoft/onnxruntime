@@ -1,53 +1,40 @@
 name: Build Docker image with shared base pins
-description: Resolve ORT base-image families before the Docker action calculates its cache key.
+description: >-
+  Resolve ORT base-image families, then build and tag a Docker image for the runner UID using a checksum of its build
+  inputs. Reuse a previously published image with the same checksum when available.
 inputs:
   dockerfile:
-    description: Path to the Dockerfile
+    description: Path to the Dockerfile. Its directory is the build context.
     required: true
   image-name:
-    description: Derived image repository
+    description: Untagged GHCR image repository (for example ghcr.io/owner/repo/img); the action appends the checksum tag.
     required: true
   base-image-family:
     description: Family from base-images.json; otherwise use the Dockerfile's configured default
     default: ''
   build-args:
-    description: Additional Docker build arguments
+    description: Additional Docker build arguments (for example "--build-arg NAME=value"); names must be unique.
     default: ''
-  push:
-    description: Allow the upstream action to publish according to its existing event and branch policy
+  force-rebuild:
+    description: Skip the registry cache and rebuild every layer, for example to refresh OS packages.
     default: 'false'
-  azure-container-registry-name:
-    description: Base-image Azure container registry
-    default: onnxruntimebuildcache
 outputs:
   full-image-name:
-    description: Derived image reference returned by the Docker action
+    description: Image reference including the checksum tag
     value: ${{ steps.build.outputs.full-image-name }}
+  cache-hit:
+    description: Whether the checksum-tagged image was pulled instead of built
+    value: ${{ steps.build.outputs.cache-hit }}
 runs:
   using: composite
   steps:
-    - name: Resolve Docker base image
-      id: resolve
+    - name: Build Docker image
+      id: build
       shell: bash
       env:
         DOCKERFILE: ${{ inputs.dockerfile }}
+        IMAGE_NAME: ${{ inputs.image-name }}
         BASE_IMAGE_FAMILY: ${{ inputs.base-image-family }}
         BUILD_ARGS: ${{ inputs.build-args }}
-      run: |
-        # The resolver prints shell-quoted Docker build arguments to stdout.
-        # Publish them as steps.resolve.outputs.build-args so the Docker action
-        # below includes the resolved BASEIMAGE digest in its cache key.
-        build_args="$(python3 "$GITHUB_WORKSPACE/tools/ci_build/resolve_docker_base_image.py" \
-          --dockerfile "$DOCKERFILE" \
-          --family "$BASE_IMAGE_FAMILY" \
-          --build-args="$BUILD_ARGS")"
-        printf 'build-args=%s\n' "$build_args" >> "$GITHUB_OUTPUT"
-    - name: Build Docker image
-      id: build
-      uses: microsoft/onnxruntime-github-actions/build-docker-image@8bad63a3c05d448311dfa8e5f531171c97471aa1 # v0.0.12
-      with:
-        dockerfile: ${{ inputs.dockerfile }}
-        image-name: ${{ inputs.image-name }}
-        build-args: ${{ steps.resolve.outputs.build-args }}
-        push: ${{ inputs.push }}
-        azure-container-registry-name: ${{ inputs.azure-container-registry-name }}
+        FORCE_REBUILD: ${{ inputs.force-rebuild }}
+      run: python3 "$GITHUB_ACTION_PATH/build_docker_image.py"

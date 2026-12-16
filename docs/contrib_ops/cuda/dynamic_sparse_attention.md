@@ -82,6 +82,18 @@ and 8 otherwise.
 | `ORT_DSA_DECODE_INT8_TC_TILES_PER_SPLIT` | `0` | `ORT_DSA_DECODE_INT8_TC=1` and the conditions above | `0` | Automatic: the smallest power-of-two number of 64-candidate tiles per split for which all `ceil(max_selected / 64) * rows * kv_heads` tiles fit one wave of resident CTAs (`rows = batch_size * sequence_length`; resident CTAs = SM count times the CTAs per SM that the kernel's shared-memory and register footprint allow, queried with `cudaOccupancyMaxActiveBlocksPerMultiprocessor`: 396 on an H200). The split count is `ceil(tiles / tiles_per_split)`, at most 32 and never more than the grouped decode workspace was sized for. |
 | | | | `N > 0` | A requested `N` tiles per split instead of the automatic choice. The 32-split cap, the workspace size and the even distribution of the tiles over the splits still apply, so the number of tiles of a split can exceed `N` (8192 candidates are 128 tiles: `N = 1` asks for 128 splits and runs 32 splits of 4 tiles). Used by the tests to force many or few splits. |
 
+The decode and prefill switches also cover an FP16 main cache with BF16 queries.
+`ORT_DSA_PREFILL_KERNEL=1` runs the prefill with `DynamicSparseAttentionFp16TcKernel<false, 64>`
+([dynamic_sparse_attention_prefill.cuh](../../../onnxruntime/contrib_ops/cuda/bert/dynamic_sparse_attention_prefill.cuh))
+and `ORT_DSA_DECODE_INT8_TC=1` runs the grouped decode with `DynamicSparseAttentionFp16TcKernel<true, kCandTile>`; the
+switch name keeps the INT8 spelling. The kernel gathers the FP16 K/V rows with `cp.async` into a two-buffer pipeline and
+uses FP16 `mma` with FP32 accumulation. The decode kernel is split over the candidate tiles with the partial layout of
+the INT8 kernel and the same merge kernel, and splits each probability tile into an FP16 high part plus an FP16 residual.
+`kCandTile` is 64, or 32 on GPUs with about 100 KB of shared memory per SM (SM 8.6, 8.9, 12.x), where two CTAs then stay
+resident. The row sum is kept per lane and reduced at the end, so the rescaling of the output accumulator after a new
+maximum depends on the running maximum only. With `ORT_DSA_DECODE_INT8_TC=0` the decode uses the CUDA-core grouped
+kernel and with `ORT_DSA_PREFILL_KERNEL=0` the generic prefill kernels.
+
 The decode time is not flat in the tiles per split: with too few splits the CTAs are long and SMs stay idle, with too
 many the grid spills into a second, partly filled wave. On an H200, 8 rows and 2048 candidates (16 pairs of row and KV
 head with 32 tiles each), kernel plus merge,
@@ -290,3 +302,28 @@ listed under [Numerics and fallbacks](#numerics-and-fallbacks) the guards.
 
 The corresponding indexer switch results are in
 [../packed_sparse_attention_indexer.md](../packed_sparse_attention_indexer.md#benchmark).
+
+## Host-mapped KV streaming and on-GPU CLOCK hot cache
+
+Session option `ep.cuda.dsa_kv_hot_cache_tokens` (environment override `ORT_DSA_KV_HOT_CACHE_TOKENS`, default `0`) enables
+bit-exact sparse KV streaming when a layer's in-place `past_key` / `past_value` buffers reside in pinned, device-mapped
+host memory (`cudaHostAllocMapped`) and `cache_capacity > hot_cache_tokens` (`batch_size == 1`, `selected_kv_source == "main"`).
+Layers whose `past_key` buffer resides in device VRAM (`cudaMemoryTypeDevice`, queried once outside CUDA graph capture)
+automatically bypass the streaming path with zero memory or launch overhead, allowing hybrid per-layer placement.
+
+- **Decode (`sequence_length <= 8`, CUDA-graph capturable)**: Each streamed layer owns a fixed-address VRAM hot pool of
+  `n_slots` 4-token blocks (`n_slots >= 8 * (ceil(max_selected / 4) + 2)` when `max_selected >= 512`, i.e. `>= 4,112`
+  blocks = `16,448` tokens for `S = 8, max_selected = 2048` so an 8-row speculative verification step cannot overflow)
+  and a residency map (`page_table[block] -> slot` or `-1`). `DsaKvHotResolveKernel` marks newly appended blocks and all
+  selected candidate blocks, selects victims via a parallel CLOCK second-chance sweep without evicting current-epoch
+  slots, and self-resets in-graph when `dest_start == 0` or `dest_start <= prev_dest_start`. `DsaKvHotCopyKernel` streams
+  only missed blocks with pre-existing committed tokens (`4 * b < dest_start`) over PCIe into VRAM slots; `AppendKvKernel`
+  writes newly appended rows to both VRAM hot slots and the authoritative host cache; attention kernels translate
+  `raw_idx -> (page_table[raw_idx >> 2] << 2) | (raw_idx & 3)` and execute unchanged in VRAM.
+- **Prefill (`sequence_length > 8`, eager)**: A ref-counted per-device single-layer VRAM staging buffer
+  (`SharedDsaPrefillStagePool`) marks and compacts only prefix blocks referenced by `selected_indices` (plus any
+  unaligned `pos >> 2` boundary block), copies those blocks from mapped host memory, appends the chunk in VRAM, writes
+  the appended span out via coalesced 16-byte stores, runs the tensor-core prefill kernel in VRAM, and pre-warms the
+  layer's hot cache via VRAM-to-VRAM copy before decode begins.
+- **Telemetry**: Setting `ORT_DSA_KV_STREAM_LOG=1` (or `ORT_QMOE_SHARED_RESIDENT_LOG=1`) logs per-layer hot-cache lookups,
+  PCIe H2D block misses, hit rate, prefill staged blocks, and overflow status on session teardown.
