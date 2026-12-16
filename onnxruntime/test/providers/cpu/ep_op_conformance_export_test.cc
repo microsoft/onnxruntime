@@ -616,6 +616,8 @@ TEST_F(EpOpConformanceExportTest, RejectsExpectedFailure) {
 TEST_F(EpOpConformanceExportTest, RequiresAnEpToVerifyOutputs) {
   // The CPU EP has no Add kernel before opset 7. OpTester's default run skips an EP that can't take every node with
   // only a warning, so with the other EPs excluded, the run passes without any EP running the test.
+  // TODO: OpTester could instead skip a test that no EP ran, including in TensorRT builds, which also allow a run in
+  // which no EP ran. Then the exporter would no longer need this check, and this test could be removed.
   OpTester tester("Add", 6);
   tester.AddInput<float>("A", {2}, {1, 2});
   tester.AddInput<float>("B", {2}, {3, 4});
