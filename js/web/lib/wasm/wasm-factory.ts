@@ -112,7 +112,7 @@ const isWasmExceptionHandlingSupported = (): boolean => {
   }
 };
 
-export const isJspiSupported = (): boolean =>
+const isJspiSupported = (): boolean =>
   typeof WebAssembly !== 'undefined' &&
   'Suspending' in WebAssembly &&
   typeof (WebAssembly as unknown as { promising?: unknown }).promising === 'function' &&
@@ -207,7 +207,7 @@ const inferJspiFromOverrides = (flags?: Env.WebAssemblyFlags): boolean | undefin
  * Throws if JSPI is strictly required by the build or by `flags.jspi === true` (or an explicit `.jspi` override)
  * but is unsupported.
  */
-export const shouldUseJspi = (flags?: Env.WebAssemblyFlags): boolean => {
+const shouldUseJspi = (flags?: Env.WebAssemblyFlags): boolean => {
   if (!BUILD_DEFS.ENABLE_JSPI) {
     return false;
   }
@@ -325,6 +325,8 @@ export const initializeWebAssembly = async (
     };
 
     const loadAndInstantiate = async (activeUseJspi: boolean): Promise<OrtWasmModule> => {
+      getRemainingTimeout();
+
       const effectiveWasmPath =
         wasmPathOverride ??
         (rebasedWasmUrls ? (activeUseJspi ? rebasedWasmUrls.jspi : rebasedWasmUrls.fallback) : undefined);
@@ -337,190 +339,197 @@ export const initializeWebAssembly = async (
         activeUseJspi,
       );
 
-      const remainingTimeout = getRemainingTimeout();
-      let isTimeout = false;
-      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-
-      const tasks: Array<Promise<OrtWasmModule | undefined>> = [];
-
-      // promise for timeout (shares a single deadline across any fallback attempts)
-      if (remainingTimeout !== undefined) {
-        tasks.push(
-          new Promise((resolve) => {
-            timeoutHandle = setTimeout(() => {
-              isTimeout = true;
-              didTimeout = true;
-              resolve(undefined);
-            }, remainingTimeout);
-          }),
-        );
-      }
-
-      // Track any pthread Workers spawned by this attempt so we can terminate them cleanly if instantiation fails
-      // before retrying with Asyncify (Emscripten allocates the pthread pool before fetching/instantiating the .wasm).
-      const spawnedWorkers: Worker[] = [];
-      const originalWorker = typeof Worker !== 'undefined' ? Worker : undefined;
-      let restoreWorker: (() => void) | undefined;
-      if (numThreads > 1 && originalWorker && typeof globalThis !== 'undefined') {
-        const trackingWorker = new Proxy(originalWorker, {
-          construct: (target, argArray, newTarget) => {
-            const w = Reflect.construct(target, argArray, newTarget) as Worker;
-            spawnedWorkers.push(w);
-            return w;
-          },
-        });
-        const globalObj = globalThis as unknown as Record<string, unknown>;
-        globalObj.Worker = trackingWorker;
-        restoreWorker = () => {
-          if (globalObj.Worker === trackingWorker) {
-            globalObj.Worker = originalWorker;
-          }
-        };
-      }
-
-      const terminateSpawnedWorkers = () => {
-        for (const w of spawnedWorkers) {
-          try {
-            w.terminate();
-          } catch {
-            // ignore worker termination errors
-          }
+      let objectUrlRevoked = false;
+      const revokeObjectUrl = () => {
+        if (objectUrl && !objectUrlRevoked) {
+          objectUrlRevoked = true;
+          URL.revokeObjectURL(objectUrl);
         }
-        spawnedWorkers.length = 0;
       };
 
-      // When custom mjs/wasm/wasmBinary overrides are supplied, wrap `WebAssembly.instantiate` /
-      // `WebAssembly.instantiateStreaming` during this initialization to detect whether the loaded module includes
-      // the JSPI Blob-streaming import (`__asyncjs__OrtLoadWebAssemblyExternalDataAsync`, which Emscripten wraps in a
-      // non-callable `WebAssembly.Suspending` object and may place under a minified import namespace) when the
-      // explicit `module.hasJspiBlobExternalData` flag is absent on older/custom loaders.
-      const needPositiveBlobCapabilityCheck = !!mjsPathOverride || !!wasmPathOverride || !!wasmBinaryOverride;
-      hasNativeBlobStreamingImport = false;
-      const originalInstantiate = WebAssembly.instantiate;
-      const originalInstantiateStreaming = WebAssembly.instantiateStreaming;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let restoreWorker: (() => void) | undefined;
       let restoreWebAssembly: (() => void) | undefined;
-      if (needPositiveBlobCapabilityCheck && typeof WebAssembly !== 'undefined') {
-        const suspendingProp = 'Suspending';
-        const suspendingCtor = (WebAssembly as unknown as Record<string, unknown>)[suspendingProp] as
-          | (new (...a: unknown[]) => unknown)
-          | undefined;
-        const isSuspendingOrFunc = (val: unknown): boolean =>
-          typeof val === 'function' || (typeof suspendingCtor === 'function' && val instanceof suspendingCtor);
-        const recordImports = (imports?: WebAssembly.Imports) => {
-          if (!imports || typeof imports !== 'object') {
-            return;
-          }
-          // Search all import namespaces because optimized Emscripten builds may minify `env` (e.g. to `a`).
-          for (const ns of Object.values(imports)) {
-            if (!ns || typeof ns !== 'object') {
-              continue;
-            }
-            const nsRecord = ns as Record<string, unknown>;
-            if (isSuspendingOrFunc(nsRecord[blobLoaderImportName])) {
-              hasNativeBlobStreamingImport = true;
-              return;
-            }
-            // Fallback for heavily minified import names: JSPI builds wrap suspending imports in
-            // `WebAssembly.Suspending`, whereas Asyncify and plain CPU builds do not.
-            if (
-              typeof suspendingCtor === 'function' &&
-              Object.values(nsRecord).some((v) => v instanceof suspendingCtor)
-            ) {
-              hasNativeBlobStreamingImport = true;
-              return;
-            }
-          }
-        };
-        const wrappedInstantiate = ((...args: unknown[]) => {
-          recordImports(args[1] as WebAssembly.Imports | undefined);
-          return (originalInstantiate as (...a: unknown[]) => unknown).apply(WebAssembly, args);
-        }) as typeof WebAssembly.instantiate;
-        const wrappedInstantiateStreaming =
-          typeof originalInstantiateStreaming === 'function'
-            ? (((...args: unknown[]) => {
-                recordImports(args[1] as WebAssembly.Imports | undefined);
-                return (originalInstantiateStreaming as (...a: unknown[]) => unknown).apply(WebAssembly, args);
-              }) as typeof WebAssembly.instantiateStreaming)
-            : undefined;
-        WebAssembly.instantiate = wrappedInstantiate;
-        if (wrappedInstantiateStreaming) {
-          WebAssembly.instantiateStreaming = wrappedInstantiateStreaming;
-        }
-        restoreWebAssembly = () => {
-          if (WebAssembly.instantiate === wrappedInstantiate) {
-            WebAssembly.instantiate = originalInstantiate;
-          }
-          if (wrappedInstantiateStreaming && WebAssembly.instantiateStreaming === wrappedInstantiateStreaming) {
-            WebAssembly.instantiateStreaming = originalInstantiateStreaming;
-          }
-        };
-      }
-
-      // promise for module initialization
-      tasks.push(
-        new Promise<OrtWasmModule>((resolve, reject) => {
-          const config: Partial<OrtWasmModule> = {
-            /**
-             * The number of threads. WebAssembly will create (Module.numThreads - 1) workers. If it is 1, no worker
-             * will be created.
-             */
-            numThreads,
-          };
-
-          if (wasmBinaryOverride) {
-            // Set a custom buffer which contains the WebAssembly binary. This will skip the wasm file fetching.
-            config.wasmBinary = wasmBinaryOverride as ArrayBuffer;
-
-            // Offer an implementation of locateFile() that returns the file name directly. This helps to avoid an error
-            // thrown later from the following code when `import.meta.url` is a blob URL:
-            // ```
-            //   return new URL("ort-wasm-simd-threaded.jsep.wasm", import.meta.url).href;
-            // ```
-            config.locateFile = (fileName) => fileName;
-          } else if (effectiveWasmPath || wasmPrefixOverride) {
-            // A callback function to locate the WebAssembly file. The function should return the full path of the file.
-            //
-            // Since Emscripten 3.1.58, this function is only called for the .wasm file.
-            config.locateFile = (fileName) => effectiveWasmPath ?? wasmPrefixOverride + fileName;
-          } else if (mjsPathOverride && mjsPathOverride.indexOf('blob:') !== 0) {
-            // if mjs path is specified, use it as the base path for the .wasm file.
-            config.locateFile = (fileName) => new URL(fileName, mjsPathOverride).href;
-          } else if (objectUrl) {
-            const inferredWasmPathPrefix = inferWasmPathPrefixFromScriptSrc();
-            if (inferredWasmPathPrefix) {
-              // if the wasm module is preloaded, use the inferred wasm path as the base path for the .wasm file.
-              config.locateFile = (fileName) => inferredWasmPathPrefix + fileName;
-            }
-          }
-
-          let factoryPromise: Promise<OrtWasmModule>;
-          try {
-            factoryPromise = ortWasmFactory(config);
-          } finally {
-            // Emscripten allocates the initial pthread pool synchronously inside ortWasmFactory(), so we can restore
-            // globalThis.Worker immediately after invoking the factory.
-            restoreWorker?.();
-          }
-
-          factoryPromise.then(
-            (module) => {
-              if (objectUrl) {
-                URL.revokeObjectURL(objectUrl);
-              }
-              resolve(module);
-            },
-            (what) => {
-              if (objectUrl) {
-                URL.revokeObjectURL(objectUrl);
-              }
-              terminateSpawnedWorkers();
-              reject(what);
-            },
-          );
-        }),
-      );
 
       try {
+        const remainingTimeout = getRemainingTimeout();
+        let isTimeout = false;
+
+        const tasks: Array<Promise<OrtWasmModule | undefined>> = [];
+
+        // promise for timeout (shares a single deadline across any fallback attempts)
+        if (remainingTimeout !== undefined) {
+          tasks.push(
+            new Promise((resolve) => {
+              timeoutHandle = setTimeout(() => {
+                isTimeout = true;
+                didTimeout = true;
+                resolve(undefined);
+              }, remainingTimeout);
+            }),
+          );
+        }
+
+        // Track any pthread Workers spawned by this attempt so we can terminate them cleanly if instantiation fails
+        // before retrying with Asyncify (Emscripten allocates the pthread pool before fetching/instantiating the .wasm).
+        const spawnedWorkers: Worker[] = [];
+        const originalWorker = typeof Worker !== 'undefined' ? Worker : undefined;
+        if (numThreads > 1 && originalWorker && typeof globalThis !== 'undefined') {
+          const trackingWorker = new Proxy(originalWorker, {
+            construct: (target, argArray, newTarget) => {
+              const w = Reflect.construct(target, argArray, newTarget) as Worker;
+              spawnedWorkers.push(w);
+              return w;
+            },
+          });
+          const globalObj = globalThis as unknown as Record<string, unknown>;
+          globalObj.Worker = trackingWorker;
+          restoreWorker = () => {
+            if (globalObj.Worker === trackingWorker) {
+              globalObj.Worker = originalWorker;
+            }
+          };
+        }
+
+        const terminateSpawnedWorkers = () => {
+          for (const w of spawnedWorkers) {
+            try {
+              w.terminate();
+            } catch {
+              // ignore worker termination errors
+            }
+          }
+          spawnedWorkers.length = 0;
+        };
+
+        // When JSPI is selected with custom mjs/wasm/wasmBinary overrides, wrap `WebAssembly.instantiate` /
+        // `WebAssembly.instantiateStreaming` during this initialization to detect whether the loaded module includes
+        // the JSPI Blob-streaming import (`__asyncjs__OrtLoadWebAssemblyExternalDataAsync`, which Emscripten wraps in a
+        // non-callable `WebAssembly.Suspending` object and may place under a minified import namespace) when the
+        // explicit `module.hasJspiBlobExternalData` flag is absent on older/custom loaders.
+        const needPositiveBlobCapabilityCheck =
+          activeUseJspi && (!!mjsPathOverride || !!wasmPathOverride || !!wasmBinaryOverride);
+        hasNativeBlobStreamingImport = false;
+        if (needPositiveBlobCapabilityCheck && typeof WebAssembly !== 'undefined') {
+          const originalInstantiate = WebAssembly.instantiate;
+          const originalInstantiateStreaming = WebAssembly.instantiateStreaming;
+          const suspendingProp = 'Suspending';
+          const suspendingCtor = (WebAssembly as unknown as Record<string, unknown>)[suspendingProp] as
+            | (new (...a: unknown[]) => unknown)
+            | undefined;
+          const isSuspendingOrFunc = (val: unknown): boolean =>
+            typeof val === 'function' || (typeof suspendingCtor === 'function' && val instanceof suspendingCtor);
+          const recordImports = (imports?: WebAssembly.Imports) => {
+            if (!imports || typeof imports !== 'object') {
+              return;
+            }
+            // Search all import namespaces because optimized Emscripten builds may minify `env` (e.g. to `a`).
+            for (const ns of Object.values(imports)) {
+              if (!ns || typeof ns !== 'object') {
+                continue;
+              }
+              const nsRecord = ns as Record<string, unknown>;
+              if (isSuspendingOrFunc(nsRecord[blobLoaderImportName])) {
+                hasNativeBlobStreamingImport = true;
+                return;
+              }
+              // Fallback for heavily minified import names: JSPI builds wrap suspending imports in
+              // `WebAssembly.Suspending`, whereas Asyncify and plain CPU builds do not.
+              if (
+                typeof suspendingCtor === 'function' &&
+                Object.values(nsRecord).some((v) => v instanceof suspendingCtor)
+              ) {
+                hasNativeBlobStreamingImport = true;
+                return;
+              }
+            }
+          };
+          const wrappedInstantiate = ((...args: unknown[]) => {
+            recordImports(args[1] as WebAssembly.Imports | undefined);
+            return (originalInstantiate as (...a: unknown[]) => unknown).apply(WebAssembly, args);
+          }) as typeof WebAssembly.instantiate;
+          const wrappedInstantiateStreaming =
+            typeof originalInstantiateStreaming === 'function'
+              ? (((...args: unknown[]) => {
+                  recordImports(args[1] as WebAssembly.Imports | undefined);
+                  return (originalInstantiateStreaming as (...a: unknown[]) => unknown).apply(WebAssembly, args);
+                }) as typeof WebAssembly.instantiateStreaming)
+              : undefined;
+          WebAssembly.instantiate = wrappedInstantiate;
+          if (wrappedInstantiateStreaming) {
+            WebAssembly.instantiateStreaming = wrappedInstantiateStreaming;
+          }
+          restoreWebAssembly = () => {
+            if (WebAssembly.instantiate === wrappedInstantiate) {
+              WebAssembly.instantiate = originalInstantiate;
+            }
+            if (wrappedInstantiateStreaming && WebAssembly.instantiateStreaming === wrappedInstantiateStreaming) {
+              WebAssembly.instantiateStreaming = originalInstantiateStreaming;
+            }
+          };
+        }
+
+        // promise for module initialization
+        tasks.push(
+          new Promise<OrtWasmModule>((resolve, reject) => {
+            const config: Partial<OrtWasmModule> = {
+              /**
+               * The number of threads. WebAssembly will create (Module.numThreads - 1) workers. If it is 1, no worker
+               * will be created.
+               */
+              numThreads,
+            };
+
+            if (wasmBinaryOverride) {
+              // Set a custom buffer which contains the WebAssembly binary. This will skip the wasm file fetching.
+              config.wasmBinary = wasmBinaryOverride as ArrayBuffer;
+
+              // Offer an implementation of locateFile() that returns the file name directly. This helps to avoid an
+              // error thrown later from the following code when `import.meta.url` is a blob URL:
+              // ```
+              //   return new URL("ort-wasm-simd-threaded.jsep.wasm", import.meta.url).href;
+              // ```
+              config.locateFile = (fileName) => fileName;
+            } else if (effectiveWasmPath || wasmPrefixOverride) {
+              // A callback function to locate the WebAssembly file. The function should return the full path of the
+              // file.
+              //
+              // Since Emscripten 3.1.58, this function is only called for the .wasm file.
+              config.locateFile = (fileName) => effectiveWasmPath ?? wasmPrefixOverride + fileName;
+            } else if (mjsPathOverride && mjsPathOverride.indexOf('blob:') !== 0) {
+              // if mjs path is specified, use it as the base path for the .wasm file.
+              config.locateFile = (fileName) => new URL(fileName, mjsPathOverride).href;
+            } else if (objectUrl) {
+              const inferredWasmPathPrefix = inferWasmPathPrefixFromScriptSrc();
+              if (inferredWasmPathPrefix) {
+                // if the wasm module is preloaded, use the inferred wasm path as the base path for the .wasm file.
+                config.locateFile = (fileName) => inferredWasmPathPrefix + fileName;
+              }
+            }
+
+            let factoryPromise: Promise<OrtWasmModule>;
+            try {
+              factoryPromise = ortWasmFactory(config);
+            } finally {
+              // Emscripten allocates the initial pthread pool synchronously inside ortWasmFactory(), so we can restore
+              // globalThis.Worker immediately after invoking the factory.
+              restoreWorker?.();
+            }
+
+            factoryPromise.then(
+              (module) => {
+                revokeObjectUrl();
+                resolve(module);
+              },
+              (what) => {
+                revokeObjectUrl();
+                terminateSpawnedWorkers();
+                reject(what);
+              },
+            );
+          }),
+        );
+
         const module = await Promise.race(tasks);
         if (isTimeout) {
           terminateSpawnedWorkers();
@@ -528,6 +537,7 @@ export const initializeWebAssembly = async (
         }
         return module!;
       } finally {
+        revokeObjectUrl();
         restoreWorker?.();
         restoreWebAssembly?.();
         if (timeoutHandle !== undefined) {
@@ -554,7 +564,7 @@ export const initializeWebAssembly = async (
     try {
       module = await loadAndInstantiate(activeUseJspi);
     } catch (e) {
-      if (!canRetryWithAsyncify || didTimeout) {
+      if (!canRetryWithAsyncify || didTimeout || (deadlineMs !== undefined && Date.now() >= deadlineMs)) {
         throw e;
       }
       // eslint-disable-next-line no-console

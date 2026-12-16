@@ -147,7 +147,7 @@ const BROWSER_TEST_CASES = [
     false,
     './browser-test-webgpu-jspi-errors.js',
     'ort.webgpu.bundle.min.mjs',
-    ['jspi_case=wasm_paths_asyncify_object', 'renamed=1', 'port=9876'],
+    ['jspi_case=wasm_paths_asyncify_object', 'renamed=1', 'num_threads=2', 'port=9876'],
   ],
   [
     true,
