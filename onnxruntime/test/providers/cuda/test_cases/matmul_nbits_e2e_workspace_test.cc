@@ -54,6 +54,7 @@
 #include "core/graph/onnx_protobuf.h"
 #include "core/providers/cuda/cuda_execution_provider.h"
 #include "core/providers/cuda/cuda_execution_provider_info.h"
+#include "core/session/onnxruntime_run_options_config_keys.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 
 #include "contrib_ops/cuda/quantization/matmul_nbits_workspace_estimate.h"
@@ -1532,8 +1533,12 @@ TEST(MatMulNBitsWorkspace, W8A8ScratchAgreementAcrossLevels) {
     SessionOptions so;
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, prefill));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBProfileM, "16"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "0"));
     InferenceSessionWrapper session(so, GetEnvironment());
-    auto cuda_ep = std::make_shared<CUDAExecutionProvider>(CUDAExecutionProviderInfo{});
+    CUDAExecutionProviderInfo cuda_info{};
+    cuda_info.enable_cuda_graph = enabled;
+    auto cuda_ep = std::make_shared<CUDAExecutionProvider>(cuda_info);
     ASSERT_STATUS_OK(session.RegisterExecutionProvider(cuda_ep));
     ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
     ASSERT_STATUS_OK(session.Initialize());
@@ -1571,16 +1576,34 @@ TEST(MatMulNBitsWorkspace, W8A8ScratchAgreementAcrossLevels) {
     feeds.emplace("A", a_value);
     const std::vector<std::string> output_names{"Y"};
     std::vector<OrtValue> fetches;
-    ASSERT_STATUS_OK(session.Run(feeds, output_names, &fetches));
-    ASSERT_EQ(fetches.size(), 1u);
-
-    EXPECT_EQ(GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel), expected_bytes(kRows));
-    const MLFloat16* output_data = fetches[0].Get<Tensor>().Data<MLFloat16>();
-    size_t mismatches = 0;
-    for (int64_t i = 0; i < kRows * kE2eN; ++i) {
-      mismatches += std::abs(static_cast<float>(output_data[i]) - static_cast<float>(8 * kE2eK)) > 8.0f ? 1 : 0;
+    const auto check_output = [&]() {
+      ASSERT_EQ(fetches.size(), 1u);
+      const Tensor& output = fetches[0].Get<Tensor>();
+      ASSERT_EQ(output.Shape(), TensorShape({kRows, kE2eN}));
+      const MLFloat16* output_data = output.Data<MLFloat16>();
+      size_t mismatches = 0;
+      for (int64_t i = 0; i < kRows * kE2eN; ++i) {
+        const float error = std::abs(static_cast<float>(output_data[i]) - static_cast<float>(8 * kE2eK));
+        mismatches += error <= 8.0f ? 0 : 1;
+      }
+      EXPECT_EQ(mismatches, 0u);
+    };
+    if (enabled) {
+      // Run performs warmup and capture internally. Only M=16 was pre-profiled, so the W8A8 warmup must prepare
+      // the M=512 CUTLASS tactic before capture.
+      ASSERT_STATUS_OK(session.Run(feeds, output_names, &fetches));
+      ASSERT_TRUE(cuda_ep->IsGraphCaptured(0));
+      EXPECT_EQ(GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel), cutlass_bytes(kRows));
+      check_output();
+      ASSERT_STATUS_OK(session.Run(feeds, output_names, &fetches));
+      check_output();
     }
-    EXPECT_EQ(mismatches, 0u);
+
+    RunOptions eager_options;
+    ASSERT_STATUS_OK(eager_options.config_options.AddConfigEntry(kOrtRunOptionsConfigCudaGraphAnnotation, "-1"));
+    ASSERT_STATUS_OK(session.Run(eager_options, feeds, output_names, &fetches));
+    EXPECT_EQ(GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel), expected_bytes(kRows));
+    check_output();
   }
 }
 

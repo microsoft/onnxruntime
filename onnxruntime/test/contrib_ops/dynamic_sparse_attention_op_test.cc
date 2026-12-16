@@ -737,11 +737,10 @@ void ComputeSelectedOnlyPrefillExpectedOutput(DynamicSparseAttentionCase& c, boo
 
 DynamicSparseAttentionCase MakeSelectedOnlyPrefillCase(bool int8_cache, int num_heads = 20, int selected_count = 509,
                                                        bool invalid_entries = false, int sequence_length = 9,
-                                                       int cache_sequence_length = 520) {
-  auto c = int8_cache ? MakeGroupedCacheCase(sequence_length, false, false, 2, num_heads, 2, true, selected_count,
-                                             cache_sequence_length)
-                      : MakeGroupedCacheCase(sequence_length, false, true, 2, num_heads, 2, false, selected_count,
-                                             cache_sequence_length);
+                                                       int cache_sequence_length = 520, int batch_size = 2,
+                                                       int kv_num_heads = 2) {
+  auto c = MakeGroupedCacheCase(sequence_length, false, !int8_cache, batch_size, num_heads, kv_num_heads, int8_cache,
+                                selected_count, cache_sequence_length);
   c.head_sink.clear();
   c.smooth_softmax = 0;
   if (int8_cache) {
@@ -918,6 +917,17 @@ TEST(DynamicSparseAttentionTest, Int8PrefillUnionTiles_CUDA) {
         }
         set_selection(c, b * kSequenceLength + s, indices);
       }
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  {
+    // At depth 32769, the second tile ends at 32768 and stays on the union path. Only the partial third tile
+    // exceeds the cutoff. One KV head and one batch keep the deep-cache fixture small.
+    SCOPED_TRACE("32K cutoff with union and fallback tiles in one launch");
+    auto c = MakeSelectedOnlyPrefillCase(true, 8, 1, false, kSequenceLength, 32769, 1, 1);
+    for (int s = 0; s < kSequenceLength; ++s) {
+      set_selection(c, s, {5 + s, 1024 + s, 32769 - kSequenceLength + s});
     }
     ComputeSelectedOnlyPrefillExpectedOutput(c, true);
     RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());

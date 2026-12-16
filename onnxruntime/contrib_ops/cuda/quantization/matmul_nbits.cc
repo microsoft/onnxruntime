@@ -1455,6 +1455,15 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // Rows of A are independent, so a large M runs as row chunks. The workspace and any lazily
       // profiled M bucket are then bounded by the chunk instead of the full M.
       const int chunk_m = static_cast<int>(FpAIntBRowsPerLaunch(m));
+      const auto profile_capture_fallback = [&]() {
+        if (graph_capture_enabled_) {
+          // Warmup takes a scratch-based route, but capture needs CUTLASS tactics and cannot profile them.
+          gemmProfiler_->getBestConfigOrProfile(chunk_m, gemmId_);
+          if (m % chunk_m != 0) {
+            gemmProfiler_->getBestConfigOrProfile(m % chunk_m, gemmId_);
+          }
+        }
+      };
 
       // SM120+ W8A8 INT8 Tensor Core fast path for large-M (prefill) 8-bit MatMulNBits:
       // Consumer Blackwell delivers 4x higher INT8 TOPS (CUBLAS_COMPUTE_32I) than BF16 FP32-acc TFLOPS.
@@ -1470,6 +1479,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         // w8a8_min_m_ is 0 otherwise.
         if (w8a8_min_m_ > 0 && m >= w8a8_min_m_ && w8a8_aligned && !stream_is_capturing &&
             !ctx->GetUseDeterministicCompute()) {
+          profile_capture_fallback();
           auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
           const int w8a8_chunk_m = static_cast<int>(MatMulNBitsW8A8ChunkRows(m, n));
           const size_t w_i8_bytes = align256(static_cast<size_t>(n) * k);
@@ -1518,15 +1528,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // and CUDA graph capture (scratch allocation), which keep the CUTLASS path.
       if (dequant_gemm_min_m_ > 0 && m >= dequant_gemm_min_m_ && bias_data == nullptr && !stream_is_capturing &&
           !ctx->GetUseDeterministicCompute()) {
-        if (graph_capture_enabled_) {
-          // A graph-enabled session captures this M on the CUTLASS path, which cannot profile during capture, and the
-          // warmup runs that would normally tune it take this route instead. Tune the buckets now, before the scratch
-          // copy exists. A failed lookup is ignored here; the capture path reports it.
-          gemmProfiler_->getBestConfigOrProfile(chunk_m, gemmId_);
-          if (m % chunk_m != 0) {
-            gemmProfiler_->getBestConfigOrProfile(m % chunk_m, gemmId_);
-          }
-        }
+        profile_capture_fallback();
         const size_t scratch_bytes = DequantGemmScratchBytes();
         auto dequant_buffer = this->template GetScratchBuffer<void>(scratch_bytes, this->GetComputeStream(ctx));
         if (onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved(

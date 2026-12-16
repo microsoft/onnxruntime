@@ -601,16 +601,71 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
 
     float hist_acc[4] = {};
     float pred[4] = {};
+    bool loses_range = false;
 #pragma unroll
     for (int m = 0; m < kMT; ++m) {
       uint32_t ka[4];
       uint32_t qa[4];
       LoadBf16A(sg.qk.k, m * 16, lane, ka);
       LoadBf16A(sg.qk.q, m * 16, lane, qa);
-      const uint32_t b0 = MovmatrixTrans(PackBf16x2(st[m][0] * pack_a * pack_b, st[m][1] * pack_a * pack_b));
-      const uint32_t b1 = MovmatrixTrans(PackBf16x2(st[m][2] * pack_a * pack_b, st[m][3] * pack_a * pack_b));
+      float scaled[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        scaled[j] = st[m][j] * pack_a * pack_b;
+        loses_range |= st[m][j] != 0.0f && fabsf(scaled[j]) < 0x1p-126f;
+      }
+      const uint32_t b0 = MovmatrixTrans(PackBf16x2(scaled[0], scaled[1]));
+      const uint32_t b1 = MovmatrixTrans(PackBf16x2(scaled[2], scaled[3]));
       MmaBf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
       MmaBf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
+    }
+
+    if (__any_sync(0xffffffffu, loses_range && head_decay != 0.0f)) {
+      // One shared exponent cannot preserve this state's range. Accumulate without packing and apply the decay
+      // before narrowing, since the undecayed products may exceed FP32 even when the decayed result fits.
+      double q_sum[4] = {};
+      double k_sum[4] = {};
+#pragma unroll
+      for (int m = 0; m < kMT; ++m) {
+#pragma unroll 1
+        for (int r = 0; r < 16; ++r) {
+          const int key = m * 16 + r;
+          const int src_lane = (r & 7) * 4 + t;
+          const double s0 = __shfl_sync(0xffffffffu, r < 8 ? st[m][0] : st[m][2], src_lane);
+          const double s1 = __shfl_sync(0xffffffffu, r < 8 ? st[m][1] : st[m][3], src_lane);
+          const int idx0 = VectorIndex(g, key);
+          const int idx1 = VectorIndex(g + 8, key);
+          const double q0 = __bfloat162float(sg.qk.q[idx0]);
+          const double q1 = __bfloat162float(sg.qk.q[idx1]);
+          const double k0 = __bfloat162float(sg.qk.k[idx0]);
+          const double k1 = __bfloat162float(sg.qk.k[idx1]);
+          q_sum[0] += q0 * s0;
+          q_sum[1] += q0 * s1;
+          q_sum[2] += q1 * s0;
+          q_sum[3] += q1 * s1;
+          k_sum[0] += k0 * s0;
+          k_sum[1] += k0 * s1;
+          k_sum[2] += k1 * s0;
+          k_sum[3] += k1 * s1;
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const double decay = static_cast<double>(head_decay) * ctl.prefix[g + (j >= 2 ? 8 : 0)];
+        pred[j] = static_cast<float>(k_sum[j] * decay);
+        hist_acc[j] = static_cast<float>(q_sum[j] * decay);
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
+        pred[j] = unpack(prefix * pred[j]);
+        hist_acc[j] = unpack(prefix * hist_acc[j]);
+      }
+    }
+
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
       // The FP32 state carries the first-token decay from here on.
       st[m][0] *= head_decay;
       st[m][1] *= head_decay;
@@ -624,10 +679,10 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
         *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g + 8, col)));
 
     const float r[4] = {
-        v0p.x - unpack(ctl.prefix[g] * pred[0]),
-        v0p.y - unpack(ctl.prefix[g] * pred[1]),
-        v1p.x - unpack(ctl.prefix[g + 8] * pred[2]),
-        v1p.y - unpack(ctl.prefix[g + 8] * pred[3]),
+        v0p.x - pred[0],
+        v0p.y - pred[1],
+        v1p.x - pred[2],
+        v1p.y - pred[3],
     };
 
     // Delta = solve * R (exact TF32 MMA in registers).
@@ -635,10 +690,6 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
     MatrixX(d, ctl.solve, r, lane);
 
     // Output = scale * (diag(prefix) * Q S + mqk * Delta).
-    hist_acc[0] = unpack(hist_acc[0] * ctl.prefix[g]);
-    hist_acc[1] = unpack(hist_acc[1] * ctl.prefix[g]);
-    hist_acc[2] = unpack(hist_acc[2] * ctl.prefix[g + 8]);
-    hist_acc[3] = unpack(hist_acc[3] * ctl.prefix[g + 8]);
     MatrixX(hist_acc, ctl.mqk, d, lane);
 
     const int t0 = (chunk_base + c_local) * kCK + g;
