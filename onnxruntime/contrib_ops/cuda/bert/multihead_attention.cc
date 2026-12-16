@@ -513,7 +513,10 @@ Status MultiHeadAttention<T, QK>::ComputeInternal(OpKernelContext* context) cons
   data.use_memory_efficient_attention = use_memory_efficient_attention;
   data.use_decoder_masked_multihead_attention = use_decoder_masked_multihead_attention;
   data.kernel_type = kernel_type;
-  ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.allocator));
+  data.allocator = Info().GetAllocator(OrtMemType::OrtMemTypeDefault);
+  if (!data.allocator) {
+    ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.allocator));
+  }
 
   // Cache of cumulated sequence length that could help when sequence length does not change (for example, image model).
   // The cache will be initialized only once, and become readonly after that.

@@ -79,6 +79,11 @@ __global__ void _BinaryElementWiseSimple(
     T* output_data,
     const FuncT func,
     NumElemT N) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // Kernels launched after this one with programmatic dependent launch (for example a weight GEMV) only read
+  // constant data before they wait for it, so they may start now.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   NumElemT start = NumElementsPerThread * NumThreadsPerBlock * blockIdx.x + threadIdx.x;
   T1 lvalue[NumElementsPerThread];
   T2 rvalue[NumElementsPerThread];

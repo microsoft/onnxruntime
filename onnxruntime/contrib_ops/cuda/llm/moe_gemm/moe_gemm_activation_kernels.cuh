@@ -72,7 +72,8 @@ __global__ void doGatedActivationKernel(ActivationOutputType* output, const Gemm
 
   ActFn<ComputeElem> fn{};
   const bool use_custom_swiglu = std::is_same_v<ActFn<float>, cutlass::epilogue::thread::SiLu<float>> &&
-                                 (activation_params.alpha != 1.0f || activation_params.beta != 0.0f || isfinite(activation_params.limit));
+                                 (activation_params.is_situ || activation_params.alpha != 1.0f ||
+                                  activation_params.beta != 0.0f || isfinite(activation_params.limit));
   const bool is_swiglu_interleaved = activation_params.swiglu_fusion == 1;
 
   for (int64_t elem_index = start_offset; elem_index < num_elems_in_col; elem_index += stride) {
@@ -98,11 +99,19 @@ __global__ void doGatedActivationKernel(ActivationOutputType* output, const Gemm
     if (use_custom_swiglu) {
       for (int i = 0; i < ACTIVATION_ELEM_PER_THREAD; ++i) {
         float g = gate_part[i];
+        float l = linear_part[i];
+        if (activation_params.is_situ) {
+          const float bg = activation_params.alpha;
+          const float bu = activation_params.beta;
+          const float act_g = (bg * tanhf(g / bg)) * (1.0f / (1.0f + expf(-g)));
+          const float act_u = (bu > 0.0f) ? (bu * tanhf(l / bu)) : l;
+          gate_act[i] = act_g * act_u;
+          continue;
+        }
         if (isfinite(activation_params.limit) && !activation_params.swiglu_limit_after_activation) {
           g = fminf(g, activation_params.limit);
         }
         float sigmoid = 1.0f / (1.0f + expf(-activation_params.alpha * g));
-        float l = linear_part[i];
         if (isfinite(activation_params.limit)) {
           l = fminf(fmaxf(l, -activation_params.limit), activation_params.limit);
         }
@@ -248,7 +257,9 @@ __global__ void doActivationKernel(T* output, const GemmOutputType* gemm_result,
 
     ActFn<ComputeElem> fn{};
     constexpr bool IsSiLu = std::is_same_v<ActFn<float>, cutlass::epilogue::thread::SiLu<float>>;
-    const bool use_custom_swiglu = gated && IsSiLu && (activation_params.alpha != 1.0f || activation_params.beta != 0.0f || isfinite(activation_params.limit));
+    const bool use_custom_swiglu = gated && IsSiLu &&
+                                   (activation_params.is_situ || activation_params.alpha != 1.0f ||
+                                    activation_params.beta != 0.0f || isfinite(activation_params.limit));
     const bool is_interleaved = gated && activation_params.swiglu_fusion == 1;
 
     for (int64_t elem_index = start_offset; elem_index < num_elems_in_col; elem_index += stride) {
@@ -289,11 +300,19 @@ __global__ void doActivationKernel(T* output, const GemmOutputType* gemm_result,
       if (use_custom_swiglu) {
         for (int i = 0; i < ACTIVATION_ELEM_PER_THREAD; ++i) {
           float g = gate_part[i];
+          float l = linear_part[i];
+          if (activation_params.is_situ) {
+            const float bg = activation_params.alpha;
+            const float bu = activation_params.beta;
+            const float act_g = (bg * tanhf(g / bg)) * (1.0f / (1.0f + expf(-g)));
+            const float act_u = (bu > 0.0f) ? (bu * tanhf(l / bu)) : l;
+            gate_act[i] = act_g * act_u;
+            continue;
+          }
           if (isfinite(activation_params.limit) && !activation_params.swiglu_limit_after_activation) {
             g = fminf(g, activation_params.limit);
           }
           float sigmoid = 1.0f / (1.0f + expf(-activation_params.alpha * g));
-          float l = linear_part[i];
           if (isfinite(activation_params.limit)) {
             l = fminf(fmaxf(l, -activation_params.limit), activation_params.limit);
           }

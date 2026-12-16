@@ -188,6 +188,53 @@ inline bool IsWinEnvEnabled(const char* name, bool default_value) noexcept {
   return std::strcmp(buf, "0") != 0;
 }
 
+// Opts the calling CPU expert thread (spin worker, doorbell or prefill split worker) out of EcoQoS power throttling.
+inline void ConfigureWindowsCpuExpertThread() noexcept {
+#if defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+  static std::once_flag proc_once;
+  std::call_once(proc_once, []() {
+    PROCESS_POWER_THROTTLING_STATE ps{};
+    ps.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    ps.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    ps.StateMask = 0;
+    static_cast<void>(SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &ps, sizeof(ps)));
+  });
+#endif
+#if defined(THREAD_POWER_THROTTLING_CURRENT_VERSION) && defined(THREAD_POWER_THROTTLING_EXECUTION_SPEED)
+  THREAD_POWER_THROTTLING_STATE ts{};
+  ts.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+  ts.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+  ts.StateMask = 0;
+  static_cast<void>(SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &ts, sizeof(ts)));
+#endif
+}
+
+// Whether the CPU expert threads of the process run at THREAD_PRIORITY_HIGHEST, where other threads cannot preempt them
+// on their cores. It is opt-in, since raised busy-waiting threads preempt the host application's normal-priority
+// threads there: ORT_QMOE_CPU_THREAD_PRIORITY=highest, or a session that asks for it (RaiseWindowsCpuExpertThreads).
+// The threads serve every session, so they stay raised once any session asked.
+inline std::atomic<bool>& WindowsCpuExpertThreadsRaised() noexcept {
+  static std::atomic<bool> raised{[] {
+    char buf[16]{};
+    const DWORD n = GetEnvironmentVariableA("ORT_QMOE_CPU_THREAD_PRIORITY", buf, static_cast<DWORD>(sizeof(buf)));
+    return n > 0 && n < sizeof(buf) && _stricmp(buf, "highest") == 0;
+  }()};
+  return raised;
+}
+
+inline void RaiseWindowsCpuExpertThreads() noexcept {
+  WindowsCpuExpertThreadsRaised().store(true, std::memory_order_relaxed);
+}
+
+// Raises the calling CPU expert thread once that is asked for; `raised` is the thread's state. The threads call it
+// before each job, so a session created after they started still raises them.
+inline void UpdateWindowsCpuExpertThreadPriority(bool& raised) noexcept {
+  if (!raised && WindowsCpuExpertThreadsRaised().load(std::memory_order_relaxed)) {
+    static_cast<void>(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
+    raised = true;
+  }
+}
+
 inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nullptr) {
   DWORD_PTR proc_mask = 0, sys_mask = 0;
   if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) || proc_mask == 0) {
@@ -223,6 +270,11 @@ inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nu
   if (out_l3_domains) *out_l3_domains = static_cast<int>(l3_masks.size());
 
   // Discover physical cores (RelationProcessorCore) and separate primary hardware threads from SMT siblings.
+  struct CoreCandidate {
+    int bit;
+    BYTE efficiency_class;
+  };
+  std::vector<std::vector<CoreCandidate>> domain_primary_raw(l3_masks.size());
   std::vector<std::vector<int>> domain_primary(l3_masks.size());
   std::vector<std::vector<int>> domain_siblings(l3_masks.size());
   DWORD core_bytes = 0;
@@ -246,11 +298,12 @@ inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nu
                 break;
               }
             }
+            const BYTE eff = info->Processor.EfficiencyClass;
             bool first = true;
             for (int bit = 0; bit < static_cast<int>(sizeof(KAFFINITY) * 8); ++bit) {
               if ((mask & (KAFFINITY{1} << bit)) != 0) {
                 if (first) {
-                  domain_primary[dom].push_back(bit);
+                  domain_primary_raw[dom].push_back({bit, eff});
                   first = false;
                 } else {
                   domain_siblings[dom].push_back(bit);
@@ -264,9 +317,22 @@ inline std::vector<int> DiscoverWindowsBalancedCpuOrder(int* out_l3_domains = nu
     }
   }
 
-  // Rotate domain 0 so physical core 0 (typically used by the main/UI/WaitCycle thread) is assigned last among primary cores.
-  if (!domain_primary.empty() && domain_primary[0].size() > 1) {
-    std::rotate(domain_primary[0].begin(), domain_primary[0].begin() + 1, domain_primary[0].end());
+  // Reserve physical core 0 of domain 0 (used by the main CUDA/WaitCycle thread) for last among primary cores,
+  // and place higher EfficiencyClass cores (Intel P-cores) ahead of lower EfficiencyClass cores (E-cores).
+  for (size_t d = 0; d < domain_primary_raw.size(); ++d) {
+    auto& raw = domain_primary_raw[d];
+    const bool has_reserved_core0 = (d == 0 && raw.size() > 1);
+    CoreCandidate reserved_core0{};
+    if (has_reserved_core0) {
+      reserved_core0 = raw.front();
+      raw.erase(raw.begin());
+    }
+    std::stable_sort(raw.begin(), raw.end(), [](const CoreCandidate& a, const CoreCandidate& b) {
+      return a.efficiency_class > b.efficiency_class;
+    });
+    domain_primary[d].reserve(raw.size() + (has_reserved_core0 ? 1u : 0u));
+    for (const auto& c : raw) domain_primary[d].push_back(c.bit);
+    if (has_reserved_core0) domain_primary[d].push_back(reserved_core0.bit);
   }
 
   std::vector<int> order;
@@ -347,6 +413,15 @@ inline size_t SpinPoolBatchSize(size_t count, size_t threads, size_t requested) 
 inline void NameCurrentThread(const char* name) noexcept {
 #if defined(__linux__)
   static_cast<void>(pthread_setname_np(pthread_self(), name));
+#elif defined(_WIN32)
+  // SetThreadDescription needs Windows 10 1607, so it is looked up; earlier systems keep the thread unnamed.
+  using SetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+  static const auto set_description = reinterpret_cast<SetThreadDescriptionFn>(
+      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"));
+  if (set_description == nullptr) return;
+  wchar_t wide[32]{};
+  for (size_t i = 0; i + 1 < std::size(wide) && name[i] != '\0'; ++i) wide[i] = static_cast<wchar_t>(name[i]);
+  static_cast<void>(set_description(GetCurrentThread(), wide));
 #else
   static_cast<void>(name);
 #endif
@@ -528,6 +603,8 @@ class SpinPool final {
       }
     }
 #elif defined(_WIN32)
+    ConfigureWindowsCpuExpertThread();
+    bool raised_priority = false;
     const int cpu = CpuForWorker(worker_idx);
     if (cpu >= 0 && cpu < static_cast<int>(sizeof(DWORD_PTR) * 8)) {
       if (SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{1} << cpu) != 0) {
@@ -540,6 +617,9 @@ class SpinPool final {
     (void)worker_idx;
 #endif
     while (!stop_.load(std::memory_order_relaxed)) {
+#if defined(_WIN32) && !defined(QMOE_SPIN_POOL_LINUX_AFFINITY)
+      UpdateWindowsCpuExpertThreadPriority(raised_priority);
+#endif
       RunTasks();
       auto idle_since = std::chrono::steady_clock::now();
       for (uint32_t spins = 1; !stop_.load(std::memory_order_relaxed); ++spins) {
@@ -599,6 +679,13 @@ class SpinPoolRegistry final {
       it = pools_.emplace(threads, std::move(pool)).first;
     }
     return *it->second;
+  }
+
+  // The pool with `threads` participants, or nullptr when it has not been built.
+  SpinPool* Find(int threads) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = pools_.find(threads);
+    return it == pools_.end() ? nullptr : it->second.get();
   }
 
   // Stops and joins every pool; callers must guarantee that none is in use. Pools are rebuilt on demand afterwards.
