@@ -13,6 +13,7 @@
 
 #include "gtest/gtest.h"
 #include "core/providers/webgpu/nn/global_average_pool.h"
+#include "core/providers/webgpu/webgpu_provider_factory_creator.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/conversion.h"
@@ -411,11 +412,14 @@ TEST(PoolTest, GlobalLpPool_ZeroBatch_WebGpu) {
 }
 
 template <typename T>
-static void RunGlobalAveragePoolReductionTest(const std::vector<int64_t>& shape, bool large_values = false) {
+static void RunGlobalAveragePoolReductionTest(const std::vector<int64_t>& shape, bool large_values = false,
+                                              uint32_t dispatch_limit = 0) {
   ConfigOptions provider_options;
   ASSERT_STATUS_OK(provider_options.AddConfigEntry("ep.webgpuexecutionprovider.validationMode", "full"));
   ASSERT_STATUS_OK(provider_options.AddConfigEntry("ep.webgpuexecutionprovider.preferredLayout", "NHWC"));
-  auto ep = WebGpuExecutionProviderWithOptions(provider_options);
+  WebGpuExecutionProviderTestOptions test_options;
+  test_options.max_compute_workgroups_per_dimension = dispatch_limit;
+  auto ep = WebGpuExecutionProviderWithTestOptions(provider_options, test_options);
   if (!ep) {
     GTEST_SKIP() << "WebGPU EP is not available";
   }
@@ -464,12 +468,16 @@ TEST(PoolTest, GlobalAveragePool_NhwcReduction_Float16NoOverflow_WebGpu) {
 }
 
 TEST(PoolTest, GlobalAveragePool_NhwcReduction_NormalizedDispatch_WebGpu) {
-  // Cover high output parallelism and a low-output partitioned reduction with 65,538 workgroups,
-  // which normalizes to a padded 2D grid. Odd channel counts keep scalar packing.
-  for (const auto& shape : std::vector<std::vector<int64_t>>{{1, 65537, 128}, {1, 3, 256 * 21846}}) {
+  struct Case {
+    std::vector<int64_t> shape;
+    uint32_t limit;
+  };
+  // Seven one-pass workgroups become 3x3; 24 partial workgroups become 3x3x3.
+  const Case cases[] = {{{1, 7, 128}, 5}, {{1, 3, 2048}, 4}};
+  for (const auto& [shape, limit] : cases) {
     SCOPED_TRACE(TensorShape(shape).ToString());
-    RunGlobalAveragePoolReductionTest<float>(shape);
-    RunGlobalAveragePoolReductionTest<MLFloat16>(shape);
+    RunGlobalAveragePoolReductionTest<float>(shape, false, limit);
+    RunGlobalAveragePoolReductionTest<MLFloat16>(shape, false, limit);
   }
 }
 
@@ -490,13 +498,16 @@ class GlobalAveragePoolTestContext final : public OpKernelContext {
 TEST(PoolTest, GlobalAveragePool_NhwcReduction_PreservesOutputPadding_WebGpu) {
   ConfigOptions options;
   ASSERT_STATUS_OK(options.AddConfigEntry("ep.webgpuexecutionprovider.validationMode", "full"));
-  auto ep = WebGpuExecutionProviderWithOptions(options);
+  WebGpuExecutionProviderTestOptions test_options;
+  test_options.max_compute_workgroups_per_dimension = 5;
+  auto ep = WebGpuExecutionProviderWithTestOptions(options, test_options);
   if (!ep) {
     GTEST_SKIP() << "WebGPU EP is not available";
   }
   auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
   webgpu_ep.SetLogger(&DefaultLoggingManager().DefaultLogger());
   auto& context = webgpu::WebGpuContextFactory::GetContext(webgpu_ep.GetDeviceId());
+  ASSERT_EQ(context.DeviceLimits().maxComputeWorkgroupsPerDimension, 5u);
   RecordProperty("gpu_vendor_id", static_cast<int>(context.AdapterInfo().vendorID));
   auto& recording = webgpu_ep.Recording();
   Model model("global_average_pool_padding", false, DefaultLoggingManager().DefaultLogger());
@@ -511,9 +522,9 @@ TEST(PoolTest, GlobalAveragePool_NhwcReduction_PreservesOutputPadding_WebGpu) {
   GlobalAveragePoolTestContext kernel_context;
   webgpu::ComputeContext compute_context(context, webgpu_ep, kernel, kernel_context);
 
-  constexpr uint32_t channels = 65537;
+  constexpr uint32_t channels = 7;
   constexpr uint32_t spatial = 128;
-  constexpr uint32_t padded_channels = 257 * 257;
+  constexpr uint32_t padded_channels = 3 * 3;
   constexpr float sentinel = -12345.0f;
   // Extra backing storage makes stray accesses observable without relying on driver OOB behavior.
   std::vector<float> input_data(2 * channels * spatial, 1.0f);
