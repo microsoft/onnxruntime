@@ -19,12 +19,17 @@ namespace onnxruntime {
 namespace contrib {
 
 namespace {
-Status ScaleOutput(const Tensor& scale, Tensor& output) {
+Status ValidateScaleOutputShape(const TensorShape& scale_shape, const TensorShape& output_shape) {
   TensorShape broadcast_shape;
-  ORT_RETURN_IF_ERROR(ComputeBroadcastOutputShape("ScaleOutput", scale.Shape(), output.Shape(), broadcast_shape));
-  ORT_RETURN_IF_NOT(broadcast_shape == output.Shape(),
-                    "ScaleOutput: scale shape ", scale.Shape().ToString(),
-                    " must not expand the output shape ", output.Shape().ToString());
+  ORT_RETURN_IF_ERROR(ComputeBroadcastOutputShape("ScaleOutput", scale_shape, output_shape, broadcast_shape));
+  ORT_RETURN_IF_NOT(broadcast_shape == output_shape,
+                    "ScaleOutput: scale shape ", scale_shape.ToString(),
+                    " must not expand the output shape ", output_shape.ToString());
+  return Status::OK();
+}
+
+Status ScaleOutput(const Tensor& scale, Tensor& output) {
+  ORT_RETURN_IF_ERROR(ValidateScaleOutputShape(scale.Shape(), output.Shape()));
   if (output.Shape().Size() == 0) {
     return Status::OK();
   }
@@ -291,6 +296,8 @@ Status DynamicQuantizeMatMul::Compute(OpKernelContext* ctx) const {
                                        // deleted during session init post prepacking
                                        nullptr,
                                        nullptr));
+    ORT_RETURN_IF_ERROR(ValidateScaleOutputShape(ctx->Input<Tensor>(IN_B_SCALE)->Shape(), helper.OutputShape()));
+
     // allocate the kernel’s output tensor from the execution context
     Tensor* y = ctx->Output(OUT_Y, helper.OutputShape());
 

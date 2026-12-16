@@ -182,9 +182,14 @@ class MatMulIntegerBase : public OpKernel {
       return false;
     }
 
-    if (!IsBShapeSupportedForDynamicQuant(tensor.Shape())) {
+    const auto& b_shape = tensor.Shape();
+    const size_t b_rank = b_shape.NumDimensions();
+    if (b_rank < 2 ||
+        !std::all_of(b_shape.GetDims().begin(), b_shape.GetDims().begin() + (b_rank - 2),
+                     [](int64_t dim) { return dim == 1; })) {
       return false;
     }
+    b_shape_ = b_shape;
 
     const auto* a_shape = Node().InputDefs()[GetAIdx()]->Shape();
     if (a_shape != nullptr && a_shape->dim_size() == 2 &&
@@ -196,8 +201,8 @@ class MatMulIntegerBase : public OpKernel {
 
     ctx.bias = GetConstantInputTensor(GetBiasIdx());
 
-    ctx.K = static_cast<size_t>(b_shape_[0]);
-    ctx.N = static_cast<size_t>(b_shape_[1]);
+    ctx.K = static_cast<size_t>(b_shape[b_rank - 2]);
+    ctx.N = static_cast<size_t>(b_shape[b_rank - 1]);
     ctx.b_data = static_cast<const uint8_t*>(tensor.DataRaw());
 
     if (IsBTransposed()) {
@@ -211,10 +216,12 @@ class MatMulIntegerBase : public OpKernel {
     }
 
     const auto& scale_shape = ctx.scale->Shape();
-    if (!(scale_shape.NumDimensions() == 0 ||
-          (scale_shape.NumDimensions() == 1 &&
-           (scale_shape[0] == 1 || scale_shape[0] == static_cast<int64_t>(ctx.N)))) ||
-        !AreScalesValid(*ctx.scale)) {
+    const auto scale_dims = scale_shape.GetDims();
+    const int64_t scale_size = scale_shape.Size();
+    // Singleton axes do not affect packing; Compute checks the original broadcast shape.
+    const bool is_per_column = scale_size == static_cast<int64_t>(ctx.N) &&
+                               !scale_dims.empty() && scale_dims.back() == scale_size;
+    if ((scale_size != 1 && !is_per_column) || !AreScalesValid(*ctx.scale)) {
       return false;
     }
 
@@ -317,39 +324,6 @@ class MatMulIntegerBase : public OpKernel {
                     [](float s) { return !std::isfinite(s) || s <= 0.0f; });
 
     return !has_invalid;
-  }
-  /*
-    Helper to promote a 1D tensor to 2D, for Arm® KleidiAI™ dynamic quantization, if necessary. Returns false if the tensor rank is 0.
-  */
-  bool PromoteBShapeIfNeeded() {
-    if (b_shape_.NumDimensions() == 0) {
-      return false;  // rank-0 tensor is not supported
-    }
-
-    if (b_shape_.NumDimensions() == 1) {
-      TensorShapeVector expanded{1, b_shape_[0]};
-      b_shape_ = TensorShape(expanded);
-    }
-
-    return true;
-  }
-  /*
-    Helper method to check the shape policy of the tensor B is passes for Arm® KleidiAI™ dynamic quantization.
-    The shape should be at least 2D and all the dimensions except the last two should be 1. 1D tensor is promoted to 2D.
-  */
-  bool IsBShapeSupportedForDynamicQuant(const TensorShape& tensor_shape) {
-    b_shape_ = tensor_shape;
-    if (!PromoteBShapeIfNeeded()) {
-      return false;
-    }
-
-    for (size_t i = 0; i < (b_shape_.NumDimensions() - 2); ++i) {
-      if (b_shape_[i] != 1) {
-        return false;
-      }
-    }
-    b_shape_ = tensor_shape;
-    return true;
   }
   /*
     Checks against the constant initialized tensor index and returns the constant tensor if present.

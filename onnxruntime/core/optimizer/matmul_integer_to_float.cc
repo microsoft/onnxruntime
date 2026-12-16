@@ -221,7 +221,8 @@ Status MatMulIntegerToFloatFusion::ApplyImpl(Graph& graph, bool& modified, int g
         for (idx = 0; idx < 2; ++idx) {
           const NodeArg& candidate = *(tmp_add_node->InputDefs()[idx]);
           if (graph_utils::IsConstantInitializer(graph, candidate.Name(), true) &&
-              CheckBiasShape(candidate.Shape())) {
+              CheckBiasShape(candidate.Shape()) &&
+              (is_dml_ep || ScalePreservesOutputShape(candidate, *cast_node.OutputDefs()[0]))) {
             p_add_node = graph.GetNode(tmp_add_node->Index());
             break;
           }
