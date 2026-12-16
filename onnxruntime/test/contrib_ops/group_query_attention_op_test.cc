@@ -957,6 +957,7 @@ struct GqaQuerySeqlensCase {
   std::optional<int> kv_sequence_length;  // length of the new key/value when it differs from S
   bool omit_present_outputs = false;      // leave present_key / present_value unconnected
   bool packed_qkv = false;
+  bool nondivisible_packed_width = false;
 };
 
 // Appends one right-padded query chunk to a past/present KV cache through query_seqlens (input 16) and
@@ -1018,7 +1019,7 @@ static void RunGQAQuerySeqlensTest(GqaTargetEp target_ep,
   tester.AddAttribute<int64_t>("num_heads", num_heads);
   tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
   if (test_case.packed_qkv) {
-    constexpr int packed_width = hidden_size + 2 * kv_hidden_size;
+    const int packed_width = hidden_size + 2 * kv_hidden_size + (test_case.nondivisible_packed_width ? 1 : 0);
     std::vector<T> packed(static_cast<size_t>(batch_size) * sequence_length * packed_width);
     for (size_t row = 0; row < static_cast<size_t>(batch_size) * sequence_length; ++row) {
       auto* dst = packed.data() + row * packed_width;
@@ -1102,6 +1103,16 @@ TEST(GroupQueryAttentionTest, QuerySeqlensPackedQKV_CPU) {
   test_case.query_seqlens = {3};
   test_case.packed_qkv = true;
   RunGQAQuerySeqlensTest<float>(GqaTargetEp::kCpu, test_case);
+}
+
+TEST(GroupQueryAttentionTest, QuerySeqlensNonDivisiblePackedQKV_CPU) {
+  GqaQuerySeqlensCase test_case;
+  test_case.seqlens_k = {10};
+  test_case.query_seqlens = {3};
+  test_case.packed_qkv = true;
+  test_case.nondivisible_packed_width = true;
+  RunGQAQuerySeqlensTest<float>(GqaTargetEp::kCpu, test_case, OpTester::ExpectResult::kExpectFailure,
+                               "Packed QKV width must fit in int and be divisible by the packed head count.");
 }
 
 template <typename T>
