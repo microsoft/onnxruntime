@@ -189,21 +189,35 @@ class SubgroupMatrixGemmImpl final : public Gemm::GemmOptImpl {
   SubgroupMatrixTilingSelector staged_tiling_selector_;
 };
 
+// A tiling with tile_k > 0 runs the shared-memory staged kernel, which has its own template
+// (no split-K, a sg_grid_m x sg_grid_n subgroup grid); tile_k == 0 runs the direct-load kernel.
 Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelper& output,
                                  bool has_c, bool trans_a, bool trans_b,
                                  uint32_t sg_mat_count_m, uint32_t sg_mat_count_n, uint32_t split_k,
                                  uint32_t sg_grid_m, uint32_t sg_grid_n, uint32_t tile_k) {
+  if (tile_k > 0) {
+    return WGSL_TEMPLATE_APPLY(shader, "math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template",
+                               WGSL_TEMPLATE_PARAMETER(has_c, has_c),
+                               WGSL_TEMPLATE_PARAMETER(sg_grid_m, sg_grid_m),
+                               WGSL_TEMPLATE_PARAMETER(sg_grid_n, sg_grid_n),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_count_m, sg_mat_count_m),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_count_n, sg_mat_count_n),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_k, 16),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_m, 8),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_n, 16),
+                               WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
+                               WGSL_TEMPLATE_PARAMETER(trans_a, trans_a),
+                               WGSL_TEMPLATE_PARAMETER(trans_b, trans_b),
+                               WGSL_TEMPLATE_VARIABLE(output, output));
+  }
   return WGSL_TEMPLATE_APPLY(shader, "math/subgroup_matrix_gemm_8x16x16.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(has_c, has_c),
-                             WGSL_TEMPLATE_PARAMETER(sg_grid_m, sg_grid_m),
-                             WGSL_TEMPLATE_PARAMETER(sg_grid_n, sg_grid_n),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_count_m, sg_mat_count_m),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_count_n, sg_mat_count_n),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_k, 16),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_m, 8),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_n, 16),
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k),
-                             WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
                              WGSL_TEMPLATE_PARAMETER(trans_a, trans_a),
                              WGSL_TEMPLATE_PARAMETER(trans_b, trans_b),
                              WGSL_TEMPLATE_VARIABLE(output, output));

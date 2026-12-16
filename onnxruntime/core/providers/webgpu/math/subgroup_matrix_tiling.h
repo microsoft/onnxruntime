@@ -44,7 +44,7 @@ using SubgroupMatrixTilingSelector =
 // the operand in its stored layout, A as [K, M] and B as [N, K], instead of [M, K] and [K, N].
 //
 // Keep this in sync with the `scratch` declaration of subgroup_matrix_matmul.wgsl.template and
-// subgroup_matrix_gemm_8x16x16.wgsl.template. If the host admits a tiling that needs more than the device
+// subgroup_matrix_gemm_staged_8x16x16.wgsl.template. If the host admits a tiling that needs more than the device
 // limit, the pipeline fails to compile instead of the problem falling back to another path.
 inline uint64_t StagedScratchElems(const SubgroupMatrixTiling& tiling, bool trans_a = false, bool trans_b = false) {
   const uint64_t elems_a = trans_a ? uint64_t{tiling.tile_k} * (tiling.tile_m + 8)

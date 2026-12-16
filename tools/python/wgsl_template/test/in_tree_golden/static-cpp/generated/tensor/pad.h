@@ -34,8 +34,8 @@ Status ApplyTemplate<"tensor/pad.wgsl.template">(ShaderHelper& shader_helper, Te
 MainFunctionStart();
 ss << __str_5;
 // 15 |   guardAgainstOutOfBoundsWorkgroupSizes(uniforms.output_size);
-ss << __str_354;
-ss << shader_helper.GuardAgainstOutOfBoundsWorkgroupSizes(__str_334);
+ss << __str_356;
+ss << shader_helper.GuardAgainstOutOfBoundsWorkgroupSizes(__str_336);
 ss << __str_29;
 // 16 |
 ss << __str_5;
@@ -59,8 +59,8 @@ ss << __str_632;
 // 26 | #else
 } else {
 // 27 |   let output_indices = output.offsetToIndices(global_idx);
-ss << __str_355;
-ss << __var_output->OffsetToIndices(__str_335);
+ss << __str_357;
+ss << __var_output->OffsetToIndices(__str_337);
 ss << __str_29;
 // 28 |   var input_index = u32(0);
 ss << __str_633;
@@ -76,7 +76,7 @@ ss << __var_output->Rank();
 ss << __str_637;
 // 33 |     let output_index = i32(getElementAt(output_indices, dim, output.rank));
 ss << __str_638;
-ss << GetElementAt(__str_336, __str_624, __var_output->Rank());
+ss << GetElementAt(__str_338, __str_624, __var_output->Rank());
 ss << __str_17;
 // 34 |     let lower_pads = getElementAt(uniforms.lower_pads, dim, output.rank);
 ss << __str_639;
@@ -113,7 +113,7 @@ ss << __str_648;
 // 48 |         in_coord = -in_coord;
 ss << __str_649;
 // 49 |       }
-ss << __str_382;
+ss << __str_384;
 // 50 |       let _2n_1 = 2 * (data_shape - 1);
 ss << __str_650;
 // 51 |       in_coord = in_coord % _2n_1;
@@ -123,7 +123,7 @@ ss << __str_652;
 // 53 |         in_coord = _2n_1 - in_coord;
 ss << __str_653;
 // 54 |       }
-ss << __str_382;
+ss << __str_384;
 // 55 | #else // PAD_MODE_WRAP
 } else {
 // 56 |     if (output_index < lower_pads) {
@@ -170,8 +170,8 @@ ss << __str_11;
 // 75 |
 ss << __str_5;
 // 76 |   output.setByOffset(global_idx, select(data[input_index], constant_value, use_pad_value));
-ss << __str_354;
-ss << __var_output->SetByOffset(__str_335, __str_628);
+ss << __str_356;
+ss << __var_output->SetByOffset(__str_337, __str_628);
 ss << __str_29;
 // 77 | #endif
 }

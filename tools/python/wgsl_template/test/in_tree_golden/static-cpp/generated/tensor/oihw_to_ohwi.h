@@ -29,7 +29,7 @@ ss << __str_603;
 // 10 |                  h_w;
 ss << __str_604;
 // 11 |     return src.getByOffset(offset);
-ss << __str_441;
+ss << __str_443;
 ss << __var_src->GetByOffset(__str_599);
 ss << __str_29;
 // 12 |   }
@@ -37,7 +37,7 @@ ss << __str_11;
 // 13 |   return src_element_t();
 ss << __str_605;
 // 14 | }
-ss << __str_435;
+ss << __str_437;
 // 15 |
 ss << __str_5;
 // 16 | fn write_output(co : u32, h_w : u32, ci : u32, value : output_element_t) {
@@ -52,12 +52,12 @@ ss << __str_608;
 ss << __str_609;
 // 21 |     output.setByOffset(offset, value);
 ss << __str_28;
-ss << __var_output->SetByOffset(__str_599, __str_412);
+ss << __var_output->SetByOffset(__str_599, __str_414);
 ss << __str_29;
 // 22 |   }
 ss << __str_11;
 // 23 | }
-ss << __str_435;
+ss << __str_437;
 // 24 |
 ss << __str_5;
 // 25 | var<workgroup> data_cache : array<array<src_element_t, 64>, 4>;
