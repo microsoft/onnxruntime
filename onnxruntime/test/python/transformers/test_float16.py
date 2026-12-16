@@ -18,6 +18,8 @@ from onnx import TensorProto, helper, numpy_helper
 from parameterized import parameterized
 from parity_utilities import find_transformers_source
 
+import onnxruntime
+
 if find_transformers_source():
     from float16 import convert_float_to_float16
 else:
@@ -171,6 +173,47 @@ def _make_constant_of_shape_model():
     ]
     graph = helper.make_graph(nodes, "constant_of_shape_test", [graph_input], [graph_output])
     return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
+
+
+def _make_resize_sizes_model(opset):
+    """Create a Resize model that gives sizes, with empty roi and scales Constant nodes (as paddle2onnx exports it)."""
+    empty = helper.make_tensor("value", TensorProto.FLOAT, [0], [])
+    sizes = helper.make_tensor("value", TensorProto.INT64, [4], [1, 1, 8, 8])
+    nodes = [
+        helper.make_node("Constant", [], ["roi"], value=empty),
+        helper.make_node("Constant", [], ["scales"], value=empty),
+        helper.make_node("Constant", [], ["sizes"], value=sizes),
+        helper.make_node("Resize", ["input", "roi", "scales", "sizes"], ["output"], mode="nearest"),
+    ]
+    graph_input = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 4, 4])
+    graph_output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 1, 8, 8])
+    graph = helper.make_graph(nodes, "resize_sizes_test", [graph_input], [graph_output])
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=8)
+
+
+def _make_resize_in_if_model(opset):
+    """Create an If whose two branches Resize with sizes, reading the empty roi and scales Constants of the parent graph."""
+    empty = helper.make_tensor("value", TensorProto.FLOAT, [0], [])
+    sizes = helper.make_tensor("value", TensorProto.INT64, [4], [1, 1, 8, 8])
+
+    def branch(name):
+        resize = helper.make_node("Resize", ["input", "roi", "scales", "sizes"], [f"{name}_out"], mode="nearest")
+        out = helper.make_tensor_value_info(f"{name}_out", TensorProto.FLOAT, [1, 1, 8, 8])
+        return helper.make_graph([resize], name, [], [out])
+
+    nodes = [
+        helper.make_node("Constant", [], ["roi"], value=empty),
+        helper.make_node("Constant", [], ["scales"], value=empty),
+        helper.make_node("Constant", [], ["sizes"], value=sizes),
+        helper.make_node("If", ["cond"], ["output"], then_branch=branch("then"), else_branch=branch("else")),
+    ]
+    inputs = [
+        helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 4, 4]),
+        helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+    ]
+    graph_output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 1, 8, 8])
+    graph = helper.make_graph(nodes, "resize_in_if_test", inputs, [graph_output])
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=8)
 
 
 class TestFloat16Conversion(unittest.TestCase):
@@ -349,6 +392,39 @@ class TestFloat16Conversion(unittest.TestCase):
         self.assertIsNotNone(value)
         self.assertEqual(value.data_type, TensorProto.FLOAT16)
         np.testing.assert_array_equal(numpy_helper.to_array(value), np.array([0], dtype=np.float16))
+
+    @parameterized.expand([(13,), (18,)])
+    def test_resize_empty_scales_with_sizes_is_omitted(self, opset):
+        """An empty Constant scales next to sizes means "not given": it must be left out, not hidden behind a Cast."""
+        model = _make_resize_sizes_model(opset)
+        converted = convert_float_to_float16(model, keep_io_types=True)
+
+        resize = next(node for node in converted.graph.node if node.op_type == "Resize")
+        self.assertEqual(resize.input[2], "")
+        self.assertEqual(resize.input[3], "sizes")
+
+        session = onnxruntime.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"])
+        data = np.arange(16, dtype=np.float32).reshape(1, 1, 4, 4)
+        expected = np.repeat(np.repeat(data, 2, axis=2), 2, axis=3)
+        np.testing.assert_array_equal(session.run(None, {"input": data})[0], expected)
+
+    @parameterized.expand([(13,), (18,)])
+    def test_resize_in_subgraph_omits_empty_scales_of_parent(self, opset):
+        """A Resize in an If branch that reads an empty scales Constant of the parent graph leaves it out too."""
+        model = _make_resize_in_if_model(opset)
+        converted = convert_float_to_float16(model, keep_io_types=True)
+
+        if_node = next(node for node in converted.graph.node if node.op_type == "If")
+        for attr in if_node.attribute:
+            resize = next(node for node in attr.g.node if node.op_type == "Resize")
+            self.assertEqual(resize.input[2], "")
+
+        session = onnxruntime.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"])
+        data = np.arange(16, dtype=np.float32).reshape(1, 1, 4, 4)
+        expected = np.repeat(np.repeat(data, 2, axis=2), 2, axis=3)
+        for cond in (True, False):
+            output = session.run(None, {"input": data, "cond": np.array(cond)})[0]
+            np.testing.assert_array_equal(output, expected)
 
 
 class TestFloat16ModelPathConversion(unittest.TestCase):
