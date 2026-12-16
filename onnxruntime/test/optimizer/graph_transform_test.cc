@@ -12499,6 +12499,8 @@ TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusionPreservesExpandingMul
   auto build_test_case = [](ModelTestBuilder& builder) {
     auto* lhs = builder.MakeInput<uint8_t>({{2, 2}});
     auto* rhs = builder.MakeInput<uint8_t>({{2, 1}});
+    auto* a_zero_point = builder.MakeScalarInitializer<uint8_t>(0);
+    auto* b_zero_point = builder.MakeScalarInitializer<uint8_t>(0);
     auto* scale_a = builder.MakeInput<float>({{1}});
     auto* scale_b = builder.MakeInput<float>({{3}});
     auto* matmul = builder.MakeIntermediate();
@@ -12506,7 +12508,7 @@ TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusionPreservesExpandingMul
     auto* scales = builder.MakeIntermediate();
     auto* output = builder.MakeOutput();
 
-    builder.AddNode("MatMulInteger", {lhs, rhs}, {matmul});
+    builder.AddNode("MatMulInteger", {lhs, rhs, a_zero_point, b_zero_point}, {matmul});
     builder.AddNode("Cast", {matmul}, {cast})
         .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
     builder.AddNode("Mul", {scale_a, scale_b}, {scales});
