@@ -972,7 +972,7 @@ static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_l
 //   "int4" (per_token_head fp32), "nvfp4" (unrotated PER_GROUP(16, fp8e4m3)),
 //   or a canonical spec "<encoding>[;key=value]*".
 // Named presets (never collide with shorthand words): "bf16k_fp16v", "int8_g64", "fp8_token_head", "nvfp4_g16",
-//   "k8v4", "k4v4_cptc", "k4v2_cptc", "fp8_tensor", "int8_token_head", "int4_token_head". Unsupported combinations fail session
+//   "k8v4", "k4v4_cptc", "k4v2_cptc", "k2v2_cptc", "fp8_tensor", "int8_token_head", "int4_token_head". Unsupported combinations fail session
 //   creation with NOT_IMPLEMENTED (strict) or leave the node unchanged with a warning (strict=0).
 //
 // The format, granularity, layer_format, window, and streamed_inputs options rewrite the graph when an ONNX model is

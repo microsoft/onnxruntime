@@ -103,6 +103,30 @@ first sweep excluded). Medians of the warm requests were:
 `step ms` is the DFlash2 decode-step latency. Decode tok/s also depends on draft acceptance,
 which differs between formats. Both runtime formats are within about 0–2.6% of calibrated INT8.
 
+### Experimental SealKV CPTC runtime formats (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`)
+
+`PagedAttention` on CUDA supports the three SealKV CPTC presets (`k4v4_cptc` / `sealkv_k4v4`, `k4v2_cptc` /
+`sealkv_k4v2`, `k2v2_cptc` / `sealkv_k2v2`) via `KvCacheLayoutTransformer` (`session.kv_cache.preset`) for
+`FP16` and `BF16` activations, `head_size in {32, 64, 128, 256}`, `block_size >= 16` (`block_size % 16 == 0`),
+and `block_table + past_seqlens` addressing (`slot_mapping`, `kv_cache_layout=LATENT`, and `tree_parent_ids`
+are rejected).
+
+- **Paged 16-token BMS side plane:** Each 16-token sub-block within a physical page `[num_blocks, block_size,
+  kv_num_heads, side_extent]` (`side_extent = 4, 8, 8, 12` for `D = 32, 64, 128, 256`) stores per-slot FP16
+  residual scales (`a_t`) at bytes `[0..1]`, the shared per-channel INT4 offset-binary mean (`u_j`) strided
+  across the 16 rows at `D / 32` bytes per slot, and the FP16 mean scale (`m_h`) in row 0 (or split across rows
+  0 and 1 for `D = 32`). Every sub-block is self-contained inside its physical page, preserving compatibility with
+  paged block reuse and host-tiered staging (`KvStageGather`).
+- **Physical-block-tagged BF16 Sink/Ring cache (`PagedCptcWindowState`):** Kernel-private device buffers cache the
+  leading 128 sink tokens and recent 256-token ring in rotated BF16, keyed by `(physical_block_id, sub_block)` and
+  logical `base_pos`. Because keys are tied to physical pages rather than batch slot indices, continuous-batching
+  slot permutation, prefix sharing, and physical block recycling stay coherent without host synchronization.
+- **Write-through sealing:** Full 16-token prefill sub-blocks contained in the step's input are sealed directly from
+  the input tensor; boundary and decode tokens stage into the tagged BF16 window and write a valid per-token CPTC
+  row (`mu = 0`) until slot 15 completes and seals the full 16-token BMS block. Attention reads from the tagged BF16
+  window on tag hit for sink/ring positions and falls back to CPTC + BMS decoding for older or evicted blocks,
+  with seed-0 forward RHT on `Q` and inverse RHT on `output`.
+
 > **Compatibility decision.** `PagedAttention` is already serialized as `com.microsoft::PagedAttention`
 > opset 1. [§4](#4-schema-the-compatible-contract) is the single normative contract for that opset and
 > evolves it **additively only**. [§21](#21-deferred-breaking-contract) records the breaking

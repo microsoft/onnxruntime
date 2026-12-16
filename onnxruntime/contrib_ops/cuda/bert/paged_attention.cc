@@ -2082,6 +2082,8 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   p.max_num_blocks_per_seq = max_num_blocks_per_seq;
   p.local_window_size = local_window_size_;
   p.sm_count = device_prop.multiProcessorCount;
+  p.max_optin_smem = static_cast<size_t>(
+      std::max<size_t>(device_prop.sharedMemPerBlock, device_prop.sharedMemPerBlockOptin));
   p.scale = scale_ == 0.0f ? (1.0f / std::sqrt(static_cast<float>(head_size))) : scale_;
   p.softcap = softcap_;
   p.is_causal = is_causal_;
@@ -2091,6 +2093,38 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
       k_format_, key_cache->GetElementType(), k_quant_type_, head_size, p.k_rt));
   ORT_RETURN_IF_ERROR(ResolveKvSideRuntime(
       v_format_, value_cache->GetElementType(), v_quant_type_, head_size, p.v_rt));
+
+  const bool is_cptc = IsCptcSideCodec(p.k_rt.codec) || IsCptcSideCodec(p.v_rt.codec);
+  std::unique_lock<std::mutex> cptc_lock;
+  if (is_cptc) {
+    ORT_RETURN_IF_NOT(IsCptcSideCodec(p.k_rt.codec) && IsCptcSideCodec(p.v_rt.codec),
+                      "PagedAttention: CPTC requires both key and value caches to use CPTC codecs.");
+    if (slot_mapping != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention: SealKV CPTC does not support 'slot_mapping'; use 'block_table' and "
+                             "'past_seqlens'.");
+    }
+    ORT_RETURN_IF_NOT(block_size >= 16 && (block_size % 16) == 0,
+                      "PagedAttention: SealKV CPTC requires block_size to be a positive multiple of 16, got ",
+                      block_size);
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(cuda_stream, &cap_status));
+    int dev_id = 0;
+    CUDA_RETURN_IF_ERROR(cudaGetDevice(&dev_id));
+    auto next_pow2 = [](int v) {
+      int r = 1;
+      while (r < v) r <<= 1;
+      return r;
+    };
+    const int sink_slots = std::max(64, next_pow2(batch_size * 16));
+    const int ring_slots = std::max(64, next_pow2(batch_size * 32));
+    cptc_lock = std::unique_lock<std::mutex>(cptc_window_mutex_);
+    if (!cptc_window_state_) cptc_window_state_ = std::make_unique<PagedCptcWindowState>();
+    ORT_RETURN_IF_ERROR(cptc_window_state_->EnsureAllocated(
+        dev_id, sink_slots, ring_slots, kv_num_heads_, head_size, /*sink_tokens=*/128, /*read_window=*/true,
+        cap_status != cudaStreamCaptureStatusNone, cuda_stream));
+    p.cptc_window = cptc_window_state_->cache;
+  }
 
   ORT_RETURN_IF_NOT(kc_dims[3] == p.k_rt.data_extent && vc_dims[3] == p.v_rt.data_extent,
                     "PagedAttention: cache last dim mismatch: key_cache=", kc_dims[3],
@@ -2348,13 +2382,19 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         nullptr, cuda_stream);
   }
 
-  // Rotate Q if K is Hadamard-rotated (exact because R is orthogonal); the fused prologue already did.
+  // Rotate Q if K is Hadamard- or RHT-rotated (exact because R is orthogonal); the fused prologue already did.
   IAllocatorUniquePtr<void> q_rot_buf;
-  if (p.k_rt.rotate_hadamard && !fused_dynamic) {
+  if ((p.k_rt.rotate_hadamard || p.k_rt.rotate_rht) && !fused_dynamic) {
     q_rot_buf = GetScratchBuffer<void>(sizeof(T) * static_cast<size_t>(token_count) * hidden_size,
                                        GetComputeStream(context));
-    ORT_RETURN_IF_ERROR(LaunchKvFormatRotateHeads(
-        kIsBf16, q_ptr, q_rot_buf.get(), static_cast<int64_t>(token_count) * num_heads_, head_size, cuda_stream));
+    if (p.k_rt.rotate_rht) {
+      ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(
+          kIsBf16, q_ptr, q_rot_buf.get(), static_cast<int64_t>(token_count) * num_heads_, head_size,
+          /*inverse=*/false, cuda_stream));
+    } else {
+      ORT_RETURN_IF_ERROR(LaunchKvFormatRotateHeads(
+          kIsBf16, q_ptr, q_rot_buf.get(), static_cast<int64_t>(token_count) * num_heads_, head_size, cuda_stream));
+    }
     q_ptr = q_rot_buf.get();
   }
 
@@ -2464,14 +2504,24 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
 
   if (rel_query != nullptr) {
     // Relative attention is BF16 with 24 x 128 heads. Its epilogue poisons on error, zeroes invalid rows, and only
-    // then rotates and gates valid rows, so a NaN gate cannot leak into a masked row.
+    // then rotates and gates valid rows, so a NaN gate cannot leak into a masked row. The epilogue only applies the
+    // Hadamard inverse, so an RHT-rotated V is restored first.
+    if (p.v_rt.rotate_rht) {
+      ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(
+          kIsBf16, output->DataRaw(), output->MutableDataRaw(),
+          static_cast<int64_t>(token_count) * num_heads_, head_size, /*inverse=*/true, cuda_stream));
+    }
     return LaunchRelDynamicKvEpilogue(
         cuda_stream, output->MutableDataRaw(), output_gate ? output_gate->DataRaw() : nullptr, active_cu_q,
         active_valid, batch_size, token_count, p.v_rt.rotate_hadamard, err_flag_buf.get(), nullptr);
   }
 
-  // Inverse Hadamard rotation on output if V is rotated (H^T = H).
-  if (p.v_rt.rotate_hadamard) {
+  // Inverse Hadamard / RHT rotation on output if V is rotated.
+  if (p.v_rt.rotate_rht) {
+    ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(
+        kIsBf16, output->DataRaw(), output->MutableDataRaw(),
+        static_cast<int64_t>(token_count) * num_heads_, head_size, /*inverse=*/true, cuda_stream));
+  } else if (p.v_rt.rotate_hadamard) {
     ORT_RETURN_IF_ERROR(LaunchKvFormatRotateHeads(
         kIsBf16, output->DataRaw(), output->MutableDataRaw(),
         static_cast<int64_t>(token_count) * num_heads_, head_size, cuda_stream));

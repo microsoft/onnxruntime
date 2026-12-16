@@ -600,11 +600,14 @@ constexpr size_t SealBlocks2BitSharedBytes() {
          static_cast<size_t>(kWarps) * (kHeadDim / 4) * sizeof(uint8_t);              // sPack
 }
 
-template <int kHeadDim, bool kFromPrefill, int kWarps = 4>
+template <int kHeadDim, bool kFromPrefill, int kWarps = 4, bool kDualRole = false>
 __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
+    const __nv_bfloat16* __restrict__ chunk_rot_k,
     const __nv_bfloat16* __restrict__ chunk_rot_v,
     DsaCptcDenseCache dense,
+    uint8_t* __restrict__ present_key,
     uint8_t* __restrict__ present_value,
+    uint8_t* __restrict__ key_side,
     uint8_t* __restrict__ value_side,
     const int32_t* __restrict__ seqlens_k,
     int sequence_length,
@@ -613,7 +616,8 @@ __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
   static_assert(kWarps == 2 || kWarps == 4, "kWarps must be 2 or 4");
   constexpr int kThreads = 32 * kWarps;
   const int batch = static_cast<int>(blockIdx.z);
-  const int kv_head = static_cast<int>(blockIdx.y);
+  const int kv_head = kDualRole ? (static_cast<int>(blockIdx.y) >> 1) : static_cast<int>(blockIdx.y);
+  const int is_val = kDualRole ? (static_cast<int>(blockIdx.y) & 1) : 1;
 
   const int total_length = seqlens_k[batch] + 1;
   if (total_length < sequence_length || total_length > capacity) return;
@@ -643,10 +647,12 @@ __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
 
   const int64_t bh = static_cast<int64_t>(batch) * kv_num_heads + kv_head;
   const __nv_bfloat16* ring_base =
-      reinterpret_cast<const __nv_bfloat16*>(dense.ring_value) + bh * kDsaCptcRingTokens * kHeadDim;
-  const __nv_bfloat16* chunk_base = kFromPrefill ? (chunk_rot_v + bh * sequence_length * kHeadDim) : nullptr;
+      reinterpret_cast<const __nv_bfloat16*>(is_val ? dense.ring_value : dense.ring_key) +
+      bh * kDsaCptcRingTokens * kHeadDim;
+  const __nv_bfloat16* chunk_base =
+      kFromPrefill ? ((is_val ? chunk_rot_v : chunk_rot_k) + bh * sequence_length * kHeadDim) : nullptr;
 
-  // Step 1: Gather 16 rotated BF16 V rows into sBlock.
+  // Step 1: Gather 16 rotated BF16 rows into sBlock.
   for (int i = tid; i < kDsaCptcBlockSize * kHeadDim; i += kThreads) {
     const int t = i / kHeadDim;
     const int d = i - t * kHeadDim;
@@ -668,7 +674,8 @@ __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
   constexpr int kBlockSideBytes = SealKvBlockSideBytes(kHeadDim);
   const int64_t kv_head_slots = bh * capacity;
   const int blk_idx = b_start >> 4;
-  uint8_t* blk_side = value_side + kv_head_slots * kSideExt + static_cast<int64_t>(blk_idx) * kBlockSideBytes;
+  uint8_t* blk_side =
+      (is_val ? value_side : key_side) + kv_head_slots * kSideExt + static_cast<int64_t>(blk_idx) * kBlockSideBytes;
 
   float local_max = 0.0f;
   for (int d = tid; d < kHeadDim; d += kThreads) {
@@ -736,7 +743,7 @@ __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
   __half* w_norm = sNorm + warp * kHeadDim;
   uint8_t* w_bp = sBp + warp * kHeadDim * 64;
   uint8_t* w_pack = sPack + warp * (kHeadDim / 4);
-  uint8_t* v_dst_base = present_value + kv_head_slots * (kHeadDim / 4);
+  uint8_t* v_dst_base = (is_val ? present_value : present_key) + kv_head_slots * (kHeadDim / 4);
   __half* a_dst = reinterpret_cast<__half*>(blk_side);
 
   constexpr int R = kHeadDim / 32;
@@ -1027,17 +1034,19 @@ __global__ void DsaCptcAppendRingSinkKernel(
   }
 }
 
-// ---- Tensor-Core (BF16 m16n8k16) SealKV k4v4_cptc / k4v2_cptc Prefill & Split-K Decode Kernel (head_dim == 256) ----
+// ---- Tensor-Core (BF16 m16n8k16) SealKV k4v4/k4v2/k2v2_cptc Prefill & Split-K Decode Kernel (head_dim == 256) ----
 // Factored BMS means (run-length deduped per tile, zero sKMean/sVMean SMEM staging), fused K/V residual scales,
-// 4x bank-replicated 32-bit LUT + IMAD BF16 packing, single-pass BF16 P*V MMA, and carried w_lo in P*V
-// (inspired by Dao-AILab sealkv/csrc/k4v4_decode.cu & k4v2_decode.cu).
+// 4x bank-replicated 32-bit LUT + IMAD BF16 packing, single-pass BF16 P*V MMA, and carried w_lo in K & V
+// (inspired by Dao-AILab sealkv/csrc/{k4v4,k4v2,k2v2}_decode.cu).
 
-template <bool kSplitK, int kVBits = 4, int kCandTile = kSplitK ? kCptcDecodeCandTile : kCptcPrefillCandTile>
+template <bool kSplitK, int kKBits = 4, int kVBits = 4, int kCandTile = kSplitK ? kCptcDecodeCandTile : kCptcPrefillCandTile>
 constexpr size_t CptcTcSharedBytes() {
+  static_assert(kKBits == 4 || kKBits == 2, "kKBits must be 4 or 2");
   static_assert(kVBits == 4 || kVBits == 2, "kVBits must be 4 or 2");
   constexpr int kPStride = kCandTile + 8;
+  constexpr int kKCodeStride = kKBits == 4 ? kCptcCodeStride : 80;
   constexpr int kVCodeStride = kVBits == 4 ? kCptcCodeStride : 80;
-  constexpr size_t kKCodeBytes = static_cast<size_t>(kCandTile) * kCptcCodeStride;
+  constexpr size_t kKCodeBytes = static_cast<size_t>(kCandTile) * kKCodeStride;
   constexpr size_t kVCodeBytes = static_cast<size_t>(kCandTile) * kVCodeStride;
   constexpr size_t kScaleBytes = 2 * static_cast<size_t>(kCandTile) * sizeof(float);  // sKA, sVA
   constexpr size_t kIdxBytes = 3 * static_cast<size_t>(kCandTile) * sizeof(int32_t);  // sIdx
@@ -1054,7 +1063,7 @@ constexpr size_t CptcTcSharedBytes() {
   return kMainBytes >= q_or_o ? kMainBytes : q_or_o;
 }
 
-template <bool kSplitK, int kVBits = 4, int kCandTile = kSplitK ? kCptcDecodeCandTile : kCptcPrefillCandTile>
+template <bool kSplitK, int kKBits = 4, int kVBits = 4, int kCandTile = kSplitK ? kCptcDecodeCandTile : kCptcPrefillCandTile>
 __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcKernel(
     const __nv_bfloat16* __restrict__ query,
     const uint8_t* __restrict__ key,
@@ -1082,11 +1091,14 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
     const __nv_bfloat16* __restrict__ output_gate = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(kCandTile == 32 || kCandTile == 64, "kCandTile must be 32 or 64");
+  static_assert(kKBits == 4 || kKBits == 2, "kKBits must be 4 or 2");
   static_assert(kVBits == 4 || kVBits == 2, "kVBits must be 4 or 2");
   constexpr int kPStride = kCandTile + 8;
+  constexpr int kKCodeBytesRow = (kCptcHeadDim * kKBits) / 8;       // 128 (4-bit) or 64 (2-bit)
+  constexpr int kKCodeStride = kKBits == 4 ? kCptcCodeStride : 80;  // 16-byte aligned + 4 wrap bytes
   constexpr int kVCodeBytesRow = (kCptcHeadDim * kVBits) / 8;       // 128 (4-bit) or 64 (2-bit)
   constexpr int kVCodeStride = kVBits == 4 ? kCptcCodeStride : 80;  // 16-byte aligned + 4 wrap bytes
-  constexpr size_t kKCodeBytes = static_cast<size_t>(kCandTile) * kCptcCodeStride;
+  constexpr size_t kKCodeBytes = static_cast<size_t>(kCandTile) * kKCodeStride;
   constexpr size_t kVCodeBytes = static_cast<size_t>(kCandTile) * kVCodeStride;
   constexpr int kSideExt = SealKvSideExtent(kCptcHeadDim);             // 12
   constexpr int kBlockSideBytes = SealKvBlockSideBytes(kCptcHeadDim);  // 192
@@ -1155,7 +1167,7 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
 
   const int64_t bh = static_cast<int64_t>(batch) * kv_num_heads + kv_head;
   const int64_t kv_head_slots = bh * capacity;
-  const uint8_t* key_base = key + kv_head_slots * (kCptcHeadDim / 2);
+  const uint8_t* key_base = key + kv_head_slots * kKCodeBytesRow;
   const uint8_t* value_base = value + kv_head_slots * kVCodeBytesRow;
   const uint8_t* key_side_base = key_side + kv_head_slots * kSideExt;
   const uint8_t* value_side_base = value_side + kv_head_slots * kSideExt;
@@ -1246,18 +1258,21 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
   const uint32_t vc_smem_base = dsa_prefill::SmemAddr(sVCode);
 
   auto issue_k = [&](int idx_buf) {
-    constexpr int kSteps = (kCandTile * 8) / kCptcThreads;
+    constexpr int kKChunks = kKCodeBytesRow / 16;  // 8 (4-bit) or 4 (2-bit)
+    constexpr int kKChunkShift = kKBits == 4 ? 3 : 2;
+    constexpr int kKChunkMask = kKChunks - 1;
+    constexpr int kSteps = (kCandTile * kKChunks) / kCptcThreads;
 #pragma unroll
     for (int step = 0; step < kSteps; ++step) {
       const int i = tid + step * kCptcThreads;
-      const int cand = i >> 3;
-      const int chunk = i & 7;
+      const int cand = i >> kKChunkShift;
+      const int chunk = i & kKChunkMask;
       const int phys = sIdx[idx_buf * kCandTile + cand];
       const bool sealed = is_sealed_pos(phys);
       const int row_idx = sealed ? phys : 0;
       dsa_dynamic_kv::CpAsync16DynZfill(
-          kc_smem_base + static_cast<uint32_t>(cand * kCptcCodeStride + chunk * 16),
-          key_base + static_cast<int64_t>(row_idx) * (kCptcHeadDim / 2) + chunk * 16, sealed);
+          kc_smem_base + static_cast<uint32_t>(cand * kKCodeStride + chunk * 16),
+          key_base + static_cast<int64_t>(row_idx) * kKCodeBytesRow + chunk * 16, sealed);
     }
     if (tid < kCandTile) {
       const int phys = sIdx[idx_buf * kCandTile + tid];
@@ -1323,8 +1338,8 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
     dsa_prefill::CpAsyncWait<0>();
     __syncthreads();
     if (tid < kCandTile) {
-      uint8_t* kr = sKCode + tid * kCptcCodeStride;
-      *reinterpret_cast<uint32_t*>(kr + 128) = *reinterpret_cast<const uint32_t*>(kr);
+      uint8_t* kr = sKCode + tid * kKCodeStride;
+      *reinterpret_cast<uint32_t*>(kr + kKCodeBytesRow) = *reinterpret_cast<const uint32_t*>(kr);
     }
     if (warp == 0) {
       int total_runs = 0;
@@ -1410,7 +1425,7 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
       }
     }
 
-    // Pure CPTC Q * bar_K^T (zero scale/mean ops inside the 16-step MMA loop).
+    // Pure CPTC Q * bar_K^T (zero scale/mean ops inside the 16-step MMA loop; 1 word/step for b=2).
     float acc_s[kSubTiles][4];
 #pragma unroll
     for (int st = 0; st < kSubTiles; ++st) {
@@ -1419,7 +1434,7 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
       const int phys = sIdx[idx_cur * kCandTile + k_cand];
       const bool sealed = is_sealed_pos(phys);
       const bool dense = phys >= 0 && !sealed;
-      const uint8_t* kr = sKCode + k_cand * kCptcCodeStride;
+      const uint8_t* kr = sKCode + k_cand * kKCodeStride;
       const __nv_bfloat16* dense_row =
           dense ? ((phys < kDsaCptcSinkTokens)
                        ? (sink_k_base + static_cast<int64_t>(phys) * kCptcHeadDim)
@@ -1427,18 +1442,29 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
                 : nullptr;
       uint32_t w_lo = sealed ? *reinterpret_cast<const uint32_t*>(kr) : 0u;
       const int shift_bits = t * 8;
+      const int k2_shift0 = t * 4;
+      const int k2_shift1 = k2_shift0 + 16;
 #pragma unroll
       for (int k = 0; k < 16; ++k) {
         uint32_t b0 = 0u;
         uint32_t b1 = 0u;
         if (sealed) {
-          const uint32_t w_hi = *reinterpret_cast<const uint32_t*>(kr + k * 8 + 4);
-          const uint32_t w_nx = *reinterpret_cast<const uint32_t*>(kr + k * 8 + 8);
-          const uint32_t bits0 = __funnelshift_r(w_lo, w_hi, shift_bits);
-          const uint32_t bits1 = __funnelshift_r(w_hi, w_nx, shift_bits);
-          b0 = PackBf16Imad(sLut[bits0 & 0x3FFu][lut_bank], sLut[(bits0 >> 4) & 0x3FFu][lut_bank]);
-          b1 = PackBf16Imad(sLut[bits1 & 0x3FFu][lut_bank], sLut[(bits1 >> 4) & 0x3FFu][lut_bank]);
-          w_lo = w_nx;
+          if constexpr (kKBits == 4) {
+            const uint32_t w_hi = *reinterpret_cast<const uint32_t*>(kr + k * 8 + 4);
+            const uint32_t w_nx = *reinterpret_cast<const uint32_t*>(kr + k * 8 + 8);
+            const uint32_t bits0 = __funnelshift_r(w_lo, w_hi, shift_bits);
+            const uint32_t bits1 = __funnelshift_r(w_hi, w_nx, shift_bits);
+            b0 = PackBf16Imad(sLut[bits0 & 0x3FFu][lut_bank], sLut[(bits0 >> 4) & 0x3FFu][lut_bank]);
+            b1 = PackBf16Imad(sLut[bits1 & 0x3FFu][lut_bank], sLut[(bits1 >> 4) & 0x3FFu][lut_bank]);
+            w_lo = w_nx;
+          } else {
+            const uint32_t w_hi = *reinterpret_cast<const uint32_t*>(kr + k * 4 + 4);
+            const uint32_t bits0 = __funnelshift_r(w_lo, w_hi, k2_shift0);
+            const uint32_t bits1 = __funnelshift_r(w_lo, w_hi, k2_shift1);
+            b0 = PackBf16Imad(sLut[bits0 & 0x3FFu][lut_bank], sLut[(bits0 >> 2) & 0x3FFu][lut_bank]);
+            b1 = PackBf16Imad(sLut[bits1 & 0x3FFu][lut_bank], sLut[(bits1 >> 2) & 0x3FFu][lut_bank]);
+            w_lo = w_hi;
+          }
         } else if (dense) {
           const int d0 = k * 16 + 2 * t;
           const int d1 = d0 + 8;
@@ -1815,9 +1841,9 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
 #endif
 }
 
-// ---- Exact FP32 Reference Fallback for SealKV k4v4_cptc / k4v2_cptc (head_dim in {32, 64, 128, 256}) ----
+// ---- Exact FP32 Reference Fallback for SealKV k4v4/k4v2/k2v2_cptc (head_dim in {32, 64, 128, 256}) ----
 
-template <typename T, int kHeadDim, int kVBits = 4>
+template <typename T, int kHeadDim, int kKBits = 4, int kVBits = 4>
 __global__ void DsaCptcReferenceKernel(
     const T* __restrict__ query,
     const uint8_t* __restrict__ key,
@@ -1890,8 +1916,9 @@ __global__ void DsaCptcReferenceKernel(
 
   constexpr int kSideExt = SealKvSideExtent(kHeadDim);
   constexpr int kBlockSideBytes = SealKvBlockSideBytes(kHeadDim);
+  constexpr int kKRowBytes = (kHeadDim * kKBits) / 8;
   constexpr int kVRowBytes = (kHeadDim * kVBits) / 8;
-  const uint8_t* k_base = key + kv_head_slots * (kHeadDim / 2);
+  const uint8_t* k_base = key + kv_head_slots * kKRowBytes;
   const uint8_t* v_base = value + kv_head_slots * kVRowBytes;
   const uint8_t* ks_base = key_side + kv_head_slots * kSideExt;
   const uint8_t* vs_base = value_side + kv_head_slots * kSideExt;
@@ -1919,27 +1946,32 @@ __global__ void DsaCptcReferenceKernel(
     return fmaf(a, KvSealKvCptcL10Value(w), m * static_cast<float>(u - 8));
   };
 
+  auto decode_cptc2_dim = [&](const uint8_t* code_row, const uint8_t* blk_side, int off_in_blk, int d) -> float {
+    const int d0 = d;
+    const int d1 = (d + 1) & (kHeadDim - 1);
+    const int d2 = (d + 2) & (kHeadDim - 1);
+    const int d3 = (d + 3) & (kHeadDim - 1);
+    const int d4 = (d + 4) & (kHeadDim - 1);
+    const uint32_t s0 = (code_row[d0 >> 2] >> ((d0 & 3) * 2)) & 0x3u;
+    const uint32_t s1 = (code_row[d1 >> 2] >> ((d1 & 3) * 2)) & 0x3u;
+    const uint32_t s2 = (code_row[d2 >> 2] >> ((d2 & 3) * 2)) & 0x3u;
+    const uint32_t s3 = (code_row[d3 >> 2] >> ((d3 & 3) * 2)) & 0x3u;
+    const uint32_t s4 = (code_row[d4 >> 2] >> ((d4 & 3) * 2)) & 0x3u;
+    const uint32_t w = s0 | (s1 << 2) | (s2 << 4) | (s3 << 6) | (s4 << 8);
+    const float a = __half2float(reinterpret_cast<const __half*>(blk_side)[off_in_blk]);
+    const uint8_t* u_ptr = blk_side + kDsaCptcBlockSize * 2;
+    const float m = __half2float(*reinterpret_cast<const __half*>(u_ptr + kHeadDim / 2));
+    const int u = (u_ptr[d >> 1] >> ((d & 1) * 4)) & 0xF;
+    return fmaf(a, KvSealKvCptcL10Value(w), m * static_cast<float>(u - 8));
+  };
+
+  auto decode_cptc_k_dim = [&](const uint8_t* code_row, const uint8_t* blk_side, int off_in_blk, int d) -> float {
+    if constexpr (kKBits == 4) return decode_cptc4_dim(code_row, blk_side, off_in_blk, d);
+    return decode_cptc2_dim(code_row, blk_side, off_in_blk, d);
+  };
   auto decode_cptc_v_dim = [&](const uint8_t* code_row, const uint8_t* blk_side, int off_in_blk, int d) -> float {
-    if constexpr (kVBits == 4) {
-      return decode_cptc4_dim(code_row, blk_side, off_in_blk, d);
-    } else {
-      const int d0 = d;
-      const int d1 = (d + 1) & (kHeadDim - 1);
-      const int d2 = (d + 2) & (kHeadDim - 1);
-      const int d3 = (d + 3) & (kHeadDim - 1);
-      const int d4 = (d + 4) & (kHeadDim - 1);
-      const uint32_t s0 = (code_row[d0 >> 2] >> ((d0 & 3) * 2)) & 0x3u;
-      const uint32_t s1 = (code_row[d1 >> 2] >> ((d1 & 3) * 2)) & 0x3u;
-      const uint32_t s2 = (code_row[d2 >> 2] >> ((d2 & 3) * 2)) & 0x3u;
-      const uint32_t s3 = (code_row[d3 >> 2] >> ((d3 & 3) * 2)) & 0x3u;
-      const uint32_t s4 = (code_row[d4 >> 2] >> ((d4 & 3) * 2)) & 0x3u;
-      const uint32_t w = s0 | (s1 << 2) | (s2 << 4) | (s3 << 6) | (s4 << 8);
-      const float a = __half2float(reinterpret_cast<const __half*>(blk_side)[off_in_blk]);
-      const uint8_t* u_ptr = blk_side + kDsaCptcBlockSize * 2;
-      const float m = __half2float(*reinterpret_cast<const __half*>(u_ptr + kHeadDim / 2));
-      const int u = (u_ptr[d >> 1] >> ((d & 1) * 4)) & 0xF;
-      return fmaf(a, KvSealKvCptcL10Value(w), m * static_cast<float>(u - 8));
-    }
+    if constexpr (kVBits == 4) return decode_cptc4_dim(code_row, blk_side, off_in_blk, d);
+    return decode_cptc2_dim(code_row, blk_side, off_in_blk, d);
   };
 
   for (int i = 0; i < count; ++i) {
@@ -1948,11 +1980,11 @@ __global__ void DsaCptcReferenceKernel(
     const bool sealed = idx >= kDsaCptcSinkTokens && idx < sealed_end;
     float dot = 0.0f;
     if (sealed) {
-      const uint8_t* kr = k_base + static_cast<int64_t>(idx) * (kHeadDim / 2);
+      const uint8_t* kr = k_base + static_cast<int64_t>(idx) * kKRowBytes;
       const uint8_t* kblk = ks_base + static_cast<int64_t>(idx >> 4) * kBlockSideBytes;
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        dot += qv[r] * decode_cptc4_dim(kr, kblk, idx & 15, lane + 32 * r);
+        dot += qv[r] * decode_cptc_k_dim(kr, kblk, idx & 15, lane + 32 * r);
       }
     } else {
       const __nv_bfloat16* kr =

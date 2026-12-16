@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <vector>
 #include "core/common/status.h"
 #include "core/framework/kv_cache_format.h"
 #include "contrib_ops/cpu/bert/attention_common.h"
@@ -21,11 +22,59 @@ namespace cuda {
 // Shared with the core capability table (kv_cache_format.h), so the kernels and caps cannot drift.
 using KvSideCodec = kv_cache::KvSideCodecKind;
 
+inline constexpr bool IsCptcSideCodec(KvSideCodec c) noexcept {
+  return c == KvSideCodec::kCptc4L10Bms16Fp16 || c == KvSideCodec::kCptc2L10Bms16Fp16;
+}
+
+// Physical-block-tagged BF16 recent-token window (sink + ring) for PagedAttention CPTC.
+// Entries are keyed by a single atomic 64-bit tag packing (block_id, sub_blk, base_pos >> 4)
+// plus a 16-bit valid_mask, so continuous batching, batch slot permutation, block recycling,
+// and shared prefix blocks never alias or corrupt each other.
+struct PagedCptcRecentCache {
+  uint64_t* sink_tags = nullptr;        // [sink_slots] = packed (block_id, sub_blk, base_pos >> 4) or UINT64_MAX
+  uint32_t* sink_valid_mask = nullptr;  // [sink_slots] = bitmask over 16 slots
+  void* sink_k = nullptr;               // [sink_slots, 16, kv_num_heads, head_size] BF16
+  void* sink_v = nullptr;               // [sink_slots, 16, kv_num_heads, head_size] BF16
+
+  uint64_t* ring_tags = nullptr;        // [ring_slots]
+  uint32_t* ring_valid_mask = nullptr;  // [ring_slots]
+  void* ring_k = nullptr;               // [ring_slots, 16, kv_num_heads, head_size] BF16
+  void* ring_v = nullptr;               // [ring_slots, 16, kv_num_heads, head_size] BF16
+
+  int32_t sink_slots = 0;  // power of 2
+  int32_t ring_slots = 0;  // power of 2
+  int32_t sink_tokens = 128;
+  bool read_window = false;  // true when decode reads BF16 hits from sink/ring
+};
+
+// Owns the device allocations backing PagedCptcRecentCache, retiring buffers referenced by
+// captured CUDA graphs until kernel destruction.
+struct PagedCptcWindowState {
+  struct Retired {
+    int device_id = -1;
+    PagedCptcRecentCache cache{};
+  };
+  int device_id = -1;
+  int allocated_sink_slots = 0;
+  int allocated_ring_slots = 0;
+  int allocated_kv_heads = 0;
+  int allocated_head_size = 0;
+  bool used_in_capture = false;
+  PagedCptcRecentCache cache{};
+  std::vector<Retired> retired;
+
+  Status EnsureAllocated(int dev_id, int sink_slots, int ring_slots, int kv_num_heads, int head_size,
+                         int sink_tokens, bool read_window, bool is_capturing, cudaStream_t stream);
+  void ReleaseAll() noexcept;
+  ~PagedCptcWindowState() { ReleaseAll(); }
+};
+
 struct KvFormatSideRuntime {
   KvSideCodec codec = KvSideCodec::kFp16;
   bool rotate_hadamard = false;
+  bool rotate_rht = false;
   bool static_per_channel = false;
-  int32_t data_extent = 0;  // last dim of cache tensor (e.g. D or D/2)
+  int32_t data_extent = 0;  // last dim of cache tensor (e.g. D, D/2, or D/4)
   int32_t side_extent = 0;  // last dim of side plane (0 if no per-row side plane)
   size_t data_elem_bytes = 2;
   size_t side_elem_bytes = 0;
@@ -45,6 +94,7 @@ struct KvFormatPagedAttentionParams {
   int32_t max_kv_len = 0;
   int32_t local_window_size = -1;
   int32_t sm_count = 1;
+  size_t max_optin_smem = 49152;
   float scale = 0.0f;
   float softcap = 0.0f;
   bool is_causal = true;
@@ -55,6 +105,7 @@ struct KvFormatPagedAttentionParams {
   int32_t value_stride = 0;
   KvFormatSideRuntime k_rt;
   KvFormatSideRuntime v_rt;
+  PagedCptcRecentCache cptc_window;
 };
 
 Status ResolveKvSideRuntime(const kv_cache::KvFormat& fmt,
@@ -119,6 +170,9 @@ Status LaunchKvFormatAppend(bool is_bf16,
 
 Status LaunchKvFormatRotateHeads(bool is_bf16, const void* src, void* dst,
                                  int64_t total_heads, int32_t head_dim, cudaStream_t stream);
+
+Status LaunchKvFormatRhtHeads(bool is_bf16, const void* src, void* dst,
+                              int64_t total_heads, int32_t head_dim, bool inverse, cudaStream_t stream);
 
 Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
                                 int64_t elements, cudaStream_t stream);

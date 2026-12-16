@@ -453,6 +453,21 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
     if (HasInput(node, 23)) {
       return "speculative tree verification (tree_parent_ids) is not implemented with " + path;
     }
+    if (pair.k.encoding == KvEncoding::kCptc || pair.v.encoding == KvEncoding::kCptc) {
+      if (HasInput(node, 10)) {
+        return "SealKV CPTC on PagedAttention does not support slot_mapping (block_table + past_seqlens required)";
+      }
+      if (HasInput(node, 3)) {
+        const NodeArg* kc = node.InputDefs()[3];
+        if (kc != nullptr && kc->Shape() != nullptr && kc->Shape()->dim_size() == 4 &&
+            kc->Shape()->dim(1).has_dim_value()) {
+          const int64_t blk = kc->Shape()->dim(1).dim_value();
+          if (blk < 16 || (blk % 16) != 0) {
+            return "SealKV CPTC on PagedAttention requires block_size to be a positive multiple of 16";
+          }
+        }
+      }
+    }
     if (GetStringAttr(node, "kv_cache_layout", "SEPARATE") == "LATENT") {
       return "kv_cache_layout=LATENT is not implemented with " + path;
     }
@@ -469,8 +484,8 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
     if ((is_dynamic(pair.k) || is_dynamic(pair.v)) &&
         (GetStringAttr(node, "attention_mode", "selected_only") != "selected_only" ||
          GetStringAttr(node, "selected_kv_source", "main") != "main")) {
-      return "dynamic KV formats (k8v4, nvfp4_g16, k4v4_cptc) support only attention_mode='selected_only' with "
-             "selected_kv_source='main'";
+      return "dynamic KV formats (k8v4, nvfp4_g16, k4v4_cptc, k4v2_cptc, k2v2_cptc) support only "
+             "attention_mode='selected_only' with selected_kv_source='main'";
     }
   }
   return {};

@@ -589,6 +589,8 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
                                 v_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && v_codec.rotate_rht;
       const bool is_k4v2_cptc = k_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && k_codec.rotate_rht &&
                                 v_codec.kind == kv_cache::KvSideCodecKind::kCptc2L10Bms16Fp16 && v_codec.rotate_rht;
+      const bool is_k2v2_cptc = k_codec.kind == kv_cache::KvSideCodecKind::kCptc2L10Bms16Fp16 && k_codec.rotate_rht &&
+                                v_codec.kind == kv_cache::KvSideCodecKind::kCptc2L10Bms16Fp16 && v_codec.rotate_rht;
 #if !(defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES) && defined(USE_INT4_KV_CACHE))
       if (is_k8v4) {
         ORT_NOT_IMPLEMENTED(
@@ -597,9 +599,9 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
       }
 #endif
 #if !defined(USE_INT4_KV_CACHE)
-      if (is_nvfp4 || is_k4v4_cptc || is_k4v2_cptc) {
+      if (is_nvfp4 || is_k4v4_cptc || is_k4v2_cptc || is_k2v2_cptc) {
         ORT_NOT_IMPLEMENTED(
-            "DynamicSparseAttention (CUDA): nvfp4_g16 / k4v4_cptc / k4v2_cptc need packed KV caches, which are not "
+            "DynamicSparseAttention (CUDA): nvfp4_g16 / CPTC presets need packed KV caches, which are not "
             "enabled in this build.");
       }
 #endif
@@ -611,6 +613,8 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
         dynamic_kv_mode_ = DsaDynamicKvMode::kK4V4Cptc;
       } else if (is_k4v2_cptc) {
         dynamic_kv_mode_ = DsaDynamicKvMode::kK4V2Cptc;
+      } else if (is_k2v2_cptc) {
+        dynamic_kv_mode_ = DsaDynamicKvMode::kK2V2Cptc;
       } else {
         auto side_ok = [&](const kv_cache::KvSideCodecInfo& codec) {
           const int32_t storage = kv_cache::KvSideCodecStorageType(codec.kind);
@@ -772,8 +776,13 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     const int64_t denom = key == nullptr ? (static_cast<int64_t>(num_heads_) + 2LL * kv_num_heads_) : num_heads_;
     if (denom > 0 && q_width % denom == 0) {
       const int hs = static_cast<int>(q_width / denom);
-      expected_past_key_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? hs : (hs / 2);
-      expected_past_value_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V2Cptc) ? (hs / 4) : (hs / 2);
+      expected_past_key_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4)       ? hs
+                                : (dynamic_kv_mode_ == DsaDynamicKvMode::kK2V2Cptc) ? (hs / 4)
+                                                                                    : (hs / 2);
+      expected_past_value_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V2Cptc ||
+                                   dynamic_kv_mode_ == DsaDynamicKvMode::kK2V2Cptc)
+                                      ? (hs / 4)
+                                      : (hs / 2);
     }
   }
 
@@ -834,11 +843,15 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   ORT_RETURN_IF_NOT(output != nullptr, "DynamicSparseAttention: output is required.");
 
   const int64_t present_key_width =
-      dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? parameters.head_size : (parameters.head_size / 2))
+      dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4)       ? parameters.head_size
+                    : (dynamic_kv_mode_ == DsaDynamicKvMode::kK2V2Cptc) ? (parameters.head_size / 4)
+                                                                        : (parameters.head_size / 2))
                  : parameters.head_size;
   const int64_t present_value_width =
-      dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK4V2Cptc) ? (parameters.head_size / 4)
-                                                                      : (parameters.head_size / 2))
+      dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK4V2Cptc ||
+                     dynamic_kv_mode_ == DsaDynamicKvMode::kK2V2Cptc)
+                        ? (parameters.head_size / 4)
+                        : (parameters.head_size / 2))
                  : parameters.head_size;
   TensorShape present_key_shape({parameters.batch_size, parameters.kv_num_heads,
                                  parameters.cache_capacity, present_key_width});

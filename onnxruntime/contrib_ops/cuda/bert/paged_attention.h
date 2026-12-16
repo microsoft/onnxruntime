@@ -4,6 +4,8 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
 #include "core/framework/kv_cache_format.h"
 #include "core/providers/cuda/cuda_kernel.h"
@@ -95,6 +97,8 @@ class PagedAttention final : public CudaKernel {
   // folds the capture-mode check internally, so a shape change or a second worker thread cannot
   // stale a global latch into a hard dispatch failure.
   const AttentionKernelOptions* kernel_options_;
+  mutable std::mutex cptc_window_mutex_;
+  mutable std::unique_ptr<PagedCptcWindowState> cptc_window_state_;
 };
 
 }  // namespace cuda

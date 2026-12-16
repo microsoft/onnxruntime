@@ -352,6 +352,61 @@ __device__ __forceinline__ void KvRhtInverseWarp(float (&v)[HeadDim / 32], int l
   KvApplyRhtSignsWarp<HeadDim>(v, lane);
 }
 
+template <typename T, int HeadDim, bool kInverse>
+__global__ void KvRhtHeadsKernel(const T* __restrict__ src, T* __restrict__ dst, int64_t total_heads) {
+  constexpr int R = HeadDim / 32;
+  const int64_t head = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (head >= total_heads) return;
+
+  const T* s = src + head * HeadDim;
+  T* d = dst + head * HeadDim;
+  float v[R];
+#pragma unroll
+  for (int r = 0; r < R; ++r) v[r] = static_cast<float>(s[lane + 32 * r]);
+  if constexpr (kInverse) {
+    KvRhtInverseWarp<HeadDim>(v, lane);
+  } else {
+    KvRhtForwardWarp<HeadDim>(v, lane);
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) d[lane + 32 * r] = static_cast<T>(v[r]);
+}
+
+template <typename T>
+inline cudaError_t LaunchKvRhtHeads(const T* src, T* dst, int64_t total_heads, int32_t head_dim,
+                                    bool inverse, cudaStream_t stream) {
+  if (total_heads <= 0) return cudaSuccess;
+  constexpr int kWarpsPerBlock = 8;
+  constexpr int kThreads = kWarpsPerBlock * 32;
+  const int blocks = static_cast<int>((total_heads + kWarpsPerBlock - 1) / kWarpsPerBlock);
+  auto launch = [&](auto hd_tag) {
+    constexpr int kHD = decltype(hd_tag)::value;
+    if (inverse) {
+      KvRhtHeadsKernel<T, kHD, true><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads);
+    } else {
+      KvRhtHeadsKernel<T, kHD, false><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads);
+    }
+  };
+  switch (head_dim) {
+    case 32:
+      launch(std::integral_constant<int, 32>{});
+      break;
+    case 64:
+      launch(std::integral_constant<int, 64>{});
+      break;
+    case 128:
+      launch(std::integral_constant<int, 128>{});
+      break;
+    case 256:
+      launch(std::integral_constant<int, 256>{});
+      break;
+    default:
+      return cudaErrorInvalidValue;
+  }
+  return cudaGetLastError();
+}
+
 // SealKV L=10 CPTC reconstruction codebook (arXiv:2612.02036v1 Appendix E & G):
 // a0 = 0x39C0, a1 = 0x4E00, 127 distinct E2M5 (bias=1) entries targeting N(0, 4) (std = 2.0008, range +-6.75).
 // All 64 entries are exact in IEEE FP16.
