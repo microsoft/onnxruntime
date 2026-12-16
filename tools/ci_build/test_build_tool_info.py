@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import copy
+import errno
 import hashlib
 import io
 import os
@@ -12,7 +13,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -40,6 +41,33 @@ UNSUPPORTED_CASES = (
 class TestBuildToolInfo(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
     def test_windows_vcpkg_bootstrap_with_spaces_in_cold_cache_path(self):
+        self.check_windows_vcpkg_bootstrap()
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
+    def test_windows_vcpkg_retries_transient_cache_rename_failure(self):
+        denied = PermissionError(errno.EACCES, "Access is denied", None, 5)
+        with (
+            patch("os.replace", wraps=os.replace, side_effect=[denied, DEFAULT]) as replace,
+            patch("time.sleep") as sleep,
+        ):
+            self.check_windows_vcpkg_bootstrap()
+        self.assertEqual(replace.call_count, 2)
+        sleep.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
+    def test_windows_vcpkg_propagates_persistent_cache_rename_failure(self):
+        failures = [PermissionError(errno.EACCES, "Sharing violation", None, 32) for _ in range(3)]
+        with (
+            patch("os.replace", side_effect=failures) as replace,
+            patch("time.sleep") as sleep,
+            self.assertRaises(PermissionError) as error,
+        ):
+            self.check_windows_vcpkg_bootstrap()
+        self.assertIs(error.exception, failures[-1])
+        self.assertEqual(replace.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def check_windows_vcpkg_bootstrap(self):
         installer = (
             Path(__file__).resolve().parents[2] / ".github" / "actions" / "setup-build-tools" / "install_build_tools.py"
         )
