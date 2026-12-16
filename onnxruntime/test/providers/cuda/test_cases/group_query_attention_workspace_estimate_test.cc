@@ -2123,6 +2123,15 @@ TEST_F(GroupQueryAttentionDispatchPolicyTest, CudnnMaxQueryLengthSelectsFallback
   decode.expected_backend = "cudnn";
   ASSERT_NO_FATAL_FAILURE(RunCase(decode));
 
+  GQAPolicyRunConfig cudnn_only;
+  cudnn_only.policy = "auto";
+  cudnn_only.head = 128;
+  cudnn_only.capacity = 4;
+  cudnn_only.kernel_selection = kCudnn;
+  cudnn_only.cudnn_max_query_length = "1";
+  cudnn_only.expected_backend = "unfused";
+  ASSERT_NO_FATAL_FAILURE(RunCase(cudnn_only));
+
   cudaDeviceProp device{};
   ASSERT_EQ(cudaGetDeviceProperties(&device, 0), cudaSuccess);
   if (device.major >= 9) {
