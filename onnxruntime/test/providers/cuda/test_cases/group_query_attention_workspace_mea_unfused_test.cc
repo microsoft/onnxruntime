@@ -91,6 +91,16 @@ TEST(GroupQueryAttentionMeaWorkspaceTest, MhaHeadsAvoidExpansionAndLargeHeadsUse
   EXPECT_EQ(result.recipe.total_backend_bytes, 24576U);
 }
 
+TEST(GroupQueryAttentionMeaWorkspaceTest, AlignedBiasFollowsTheOtherAllocations) {
+  auto problem = Problem();
+  problem.aligned_bias_rows = 2 * 4 * 3;  // B*N*S
+  const auto result = GetGQAMemoryEfficientWorkspaceRecipe(problem, 5);
+  ASSERT_TRUE(result.status.IsOK()) << result.status.message;
+  // sizeof(T)*B*N*S*8, where 8 is the row length 5 rounded up.
+  EXPECT_EQ(result.recipe.aligned_bias_bytes, 384U);
+  EXPECT_EQ(result.recipe.total_backend_bytes, 10624U);
+}
+
 TEST(GroupQueryAttentionMeaWorkspaceTest, CompleteRouteUsesStagedCapacityAndIncludesPreprocessOnce) {
   auto problem = Problem();
   problem.is_windowed_kv_cache = true;

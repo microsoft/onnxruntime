@@ -162,6 +162,16 @@ class TestBorrowedKVCache(unittest.TestCase):
         first_row = query_length - valid_length if kernel == "EFFICIENT_ATTENTION" else 0
         numpy.testing.assert_allclose(actual[:, first_row:], expected[:, first_row:], rtol=2e-3, atol=2e-3)
 
+    @parameterized.expand([(128,), (256,)])
+    def test_query_longer_than_borrowed_kv_with_bias(self, head_size):
+        if "CUDAExecutionProvider" not in get_available_providers():
+            self.skipTest("CUDAExecutionProvider unavailable")
+        _, actual = run_query_longer_than_borrowed_kv("EFFICIENT_ATTENTION", 128, 64, 64, -1, head_size, with_bias=True)
+        # The first 64 queries have no key. Query 64 + n averages values 1 to n + 1.
+        expected = (numpy.arange(128) - 62).reshape(1, 128, 1) / 2
+        expected[:, :64] = 0
+        numpy.testing.assert_allclose(actual, numpy.broadcast_to(expected, actual.shape), rtol=2e-3, atol=2e-3)
+
     def check_borrowed_cache(
         self, provider, device, dtype, tensor_type, head_size, query_length, with_past, local_window_size=16
     ):
@@ -564,13 +574,14 @@ def get_sdpa_kernel_from_debug_info(run_func, all_kernels=False):
     return None
 
 
-def run_query_longer_than_borrowed_kv(kernel, query_length, valid_length, capacity, window):
+def run_query_longer_than_borrowed_kv(
+    kernel, query_length, valid_length, capacity, window, head_size=128, with_bias=False
+):
     """Runs one borrowed-KV CUDA GQA call whose query is longer than the valid cache, forcing `kernel`.
 
     The cache holds valid_length tokens followed by poisoned rows that no kernel may read. Returns the
-    SDPA kernels reported by the debug info and the output.
+    SDPA kernels reported by the debug info and the output. `with_bias` adds a zero attention_bias.
     """
-    head_size = 128
     shapes = {
         "query": [1, query_length, 2 * head_size],
         "key": [1, 0, head_size],
@@ -584,6 +595,11 @@ def run_query_longer_than_borrowed_kv(kernel, query_length, valid_length, capaci
         feeds["past_value"][:, :, token] = token + 1
     feeds["seqlens_k"] = numpy.asarray([valid_length - 1], dtype=numpy.int32)
     feeds["total_sequence_length"] = numpy.asarray([valid_length], dtype=numpy.int32)
+    node_inputs = list(feeds)
+    if with_bias:
+        shapes["attention_bias"] = [1, 1, query_length, valid_length]
+        feeds["attention_bias"] = numpy.zeros(shapes["attention_bias"], dtype=numpy.float16)
+        node_inputs += ["", "", "", "attention_bias"]
     inputs = [helper.make_tensor_value_info(name, TensorProto.FLOAT16, shape) for name, shape in shapes.items()]
     inputs += [
         helper.make_tensor_value_info(name, TensorProto.INT32, [1]) for name in ("seqlens_k", "total_sequence_length")
@@ -591,7 +607,7 @@ def run_query_longer_than_borrowed_kv(kernel, query_length, valid_length, capaci
     output = helper.make_tensor_value_info("output", TensorProto.FLOAT16, shapes["query"])
     node = helper.make_node(
         "GroupQueryAttention",
-        list(feeds),
+        node_inputs,
         ["output"],
         domain="com.microsoft",
         num_heads=2,
@@ -2620,8 +2636,10 @@ def gqa_cuda_past_test_cases(
 def gqa_cuda_attention_bias_test_cases(is_past: bool):
     """Focused cases for the attention_bias input. Dispatch must route these away from
     the bias-incapable fused paths (flash/XQA/cuDNN), so no kernel-pinning env vars are
-    needed. Covers packed/unpacked QKV, shared/separate KV buffer, rotary, odd head
-    sizes (unfused supports any head_size) and a subsequent multi-token prompt."""
+    needed. Memory-efficient attention runs for prompts, and after a past when the heads are not
+    grouped and the total length is a multiple of 4. Other cases are unfused. Covers packed/unpacked
+    QKV, shared/separate KV buffer, rotary, odd head sizes (unfused supports any head_size) and a
+    subsequent multi-token prompt."""
     if is_past:
         # (batch, new_seq, past_seq, num_heads, kv_num_heads, head_size, packed, share_buffer,
         #  rotary, per_head_bias)
@@ -2632,6 +2650,8 @@ def gqa_cuda_attention_bias_test_cases(is_past: bool):
             (1, 3, 256, 6, 3, 128, True, True, False, False),  # subsequent prompt
             (2, 1, 128, 6, 3, 40, False, True, False, False),  # odd head size
             (2, 1, 128, 32, 8, 128, False, True, False, True),  # per-head bias (dim 1 == num_heads)
+            (2, 1, 131, 6, 6, 128, False, True, True, True),  # memory-efficient attention
+            (1, 4, 128, 6, 6, 256, True, True, False, True),  # same with an output accumulator
         ]
         cases = [(*c, False) for c in cases] + [
             (3, 1, 500, 9, 9, 80, False, False, False, False, True),  # batch-broadcast bias (dim 0 == 1)
@@ -2670,6 +2690,7 @@ def gqa_cuda_attention_bias_test_cases(is_past: bool):
             (2, 127, 6, 3, 40, True, True, False, False, False),  # odd head size
             (3, 64, 9, 9, 80, False, False, False, True, False),  # batch-broadcast bias (dim 0 == 1)
             (2, 127, 6, 3, 128, False, True, False, False, True),  # per-head bias (dim 1 == num_heads)
+            (2, 132, 6, 3, 128, False, True, False, False, True),  # per-head bias, memory-efficient
         ]
         for b, sq, n, n2, h, packed, share_buffer, rotary, bcast0, per_head in cases:
             config = GQAConfig(
@@ -3451,6 +3472,32 @@ class TestGQAAttentionBias(unittest.TestCase):
             rtol=rtol["fp16"],
             atol=atol["fp16"],
         )
+
+    @parameterized.expand([(False,), (True,)])
+    def test_unaligned_attention_bias(self, is_past):
+        # CUTLASS faults on a bias that is not 16-byte aligned, so it must be copied or run unfused.
+        bind, buffers = bind_tensor, []
+
+        def bind_unaligned(io_binding, name, tensor, device, ort_type):
+            if name == "attention_bias":
+                buffers.append(torch.cat([tensor.new_zeros(1), tensor.flatten()]))
+                tensor = buffers[-1][1:].view(tensor.shape)
+            bind(io_binding, name, tensor, device, ort_type)
+
+        check = parity_check_gqa_past if is_past else parity_check_gqa_prompt
+        with mock.patch(f"{__name__}.bind_tensor", bind_unaligned):
+            for name, config in gqa_cuda_attention_bias_test_cases(is_past):
+                with self.subTest(name):
+                    check(
+                        config=config,
+                        ep="CUDAExecutionProvider",
+                        device="cuda",
+                        torch_type=torch.float16,
+                        ort_type=TensorProto.FLOAT16,
+                        causal=True,
+                        rtol=rtol["fp16"],
+                        atol=atol["fp16"],
+                    )
 
     def test_windowed_cache_attention_bias_is_rejected(self):
         config = GQAConfig(
@@ -5185,8 +5232,8 @@ class TestGQAWindowedKvCache(unittest.TestCase):
                 with self.subTest(feature=feature):
                     self._check_parity(self._base_config(batch_size=1, rotary=True, **overrides), steps)
 
-            # attention_bias runs on the unfused path and is not available with a windowed cache. Its
-            # last dimension must equal total_sequence_length, so the padded total length is used.
+            # attention_bias is not available with a windowed cache. Its last dimension must equal
+            # total_sequence_length, so the padded total length is used.
             with self.subTest(feature="attention_bias"):
                 self._check_parity(
                     self._base_config(batch_size=1, rotary=True, has_attention_bias=True, attention_bias_per_head=True),

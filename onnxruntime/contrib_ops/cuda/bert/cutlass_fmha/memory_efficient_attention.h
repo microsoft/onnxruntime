@@ -57,6 +57,7 @@ struct MemoryEfficientAttentionParams {
   bool broadcast_attn_bias_dim_0 = false;
   bool broadcast_attn_bias_dim_1 = false;
   bool has_custom_right_padding = false;
+  int32_t attn_bias_row_stride = 0;  // elements between rows of attn_bias, or 0 if rows hold kv_sequence_length elements
   float scale = 1.0f;
   float softcap = 0.0;
 

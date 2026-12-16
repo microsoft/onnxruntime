@@ -1021,6 +1021,19 @@ TEST(GroupQueryAttentionWorkspaceBoundsTest, PartialAliasPreservationAddsFullPas
             without.total_workspace_bytes + expected_copy);
 }
 
+TEST(GroupQueryAttentionWorkspaceBoundsTest, AttentionBiasAddsAlignedCopyToMemoryEfficient) {
+  auto bounds = Bounds();
+  bounds.reachable_backends = GQAReachableBackend::MemoryEfficient;
+  const auto without = GetGQAWorkspaceAggregateForBounds(bounds);
+  bounds.has_attention_bias = true;
+  const auto with_bias = GetGQAWorkspaceAggregateForBounds(bounds);
+  ASSERT_TRUE(without.status.IsOK() && with_bias.status.IsOK());
+  EXPECT_GE(with_bias.total_workspace_bytes - without.total_workspace_bytes,
+            static_cast<size_t>(bounds.batch_size_bound * bounds.num_heads * bounds.sequence_length_bound *
+                                bounds.present_kv_cache_capacity_bound) *
+                bounds.qkv_element_size);
+}
+
 TEST(GroupQueryAttentionWorkspaceEstimateTest, SingleProvenRouteHasSameBoundAcrossPolicies) {
   AttentionKernelOptions options;
   options.InitializeOnce(kMath, true);

@@ -4762,8 +4762,8 @@ TEST(GroupQueryAttentionTest, WebGPU_SharedKV_SlidingWindow) {
 // ---------------------------------------------------------------------------
 // attention_bias parity (CUDA vs CPU).
 //
-// The CUDA GQA kernel routes attention_bias-carrying nodes to the unfused
-// fallback; the CPU EP implements attention_bias directly, so it is the
+// The CUDA GQA kernel routes attention_bias-carrying nodes to memory-efficient
+// attention or the unfused fallback; the CPU EP implements attention_bias directly, so it is the
 // reference. This runs the SAME prompt case on CUDA (fp16, the only float type
 // the CUDA kernel registers) and on CPU (fp32) and compares the outputs,
 // covering the three bias shapes that drive broadcast_attn_bias_dim_0/1:
@@ -4789,6 +4789,8 @@ static std::vector<float> RunGQAPromptWithBias(
   auto cvt = [](const std::vector<float>& v) {
     if constexpr (std::is_same_v<T, MLFloat16>) {
       return ToFloat16(v);
+    } else if constexpr (std::is_same_v<T, BFloat16>) {
+      return FloatsToBFloat16s(v);
     } else {
       return v;
     }
@@ -4821,7 +4823,8 @@ static std::vector<float> RunGQAPromptWithBias(
   tester.AddOutput<T>("present_value", {batch_size, kv_num_heads, total_seq_len, head_size},
                       std::vector<T>(present_size, T(0.0f)));
 
-  tester.SetOutputTolerance(1e6f);  // outputs are compared explicitly by the caller
+  // The caller compares the outputs, which may be NaN.
+  tester.SetCustomOutputVerifier([](const std::vector<OrtValue>&, const std::string&) {});
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(MakeExecutionProviderForGqaTest(target_ep));
@@ -4831,7 +4834,7 @@ static std::vector<float> RunGQAPromptWithBias(
   const T* out = fetches[0].Get<Tensor>().Data<T>();
   std::vector<float> result(output_size);
   for (int i = 0; i < output_size; ++i) {
-    if constexpr (std::is_same_v<T, MLFloat16>) {
+    if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
       result[i] = out[i].ToFloat();
     } else {
       result[i] = out[i];
@@ -4840,14 +4843,23 @@ static std::vector<float> RunGQAPromptWithBias(
   return result;
 }
 
-TEST(GroupQueryAttentionTest, CudaAttentionBiasParityVsCpu) {
+// Memory-efficient attention copies a bias whose total length is not a multiple of 4, so length 3 covers
+// the copy and length 4 covers the bias read in place.
+class GroupQueryAttentionBiasTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(GroupQueryAttentionBiasTest, CudaParityVsCpu) {
   auto cuda_ep = DefaultCudaExecutionProvider();
   if (!cuda_ep) {
     GTEST_SKIP() << "CUDA EP not available";
   }
 
+  ScopedEnvironmentVariables scoped_env_vars{{
+      {"ORT_DISABLE_MEMORY_EFFICIENT_ATTENTION", "0"},
+      {"ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO", "1"},
+  }};
+
   constexpr int batch_size = 2;
-  constexpr int seq_len = 3;
+  const int seq_len = GetParam();
   constexpr int num_heads = 4;
   constexpr int kv_num_heads = 2;
   constexpr int head_size = 8;
@@ -4878,9 +4890,14 @@ TEST(GroupQueryAttentionTest, CudaAttentionBiasParityVsCpu) {
       bias[i] = 0.5f * std::sin(0.7f * static_cast<float>(i));
     }
 
+    testing::internal::CaptureStdout();
     auto cuda_output = RunGQAPromptWithBias<MLFloat16>(
         batch_size, seq_len, num_heads, kv_num_heads, head_size, shape.dim0, shape.dim1,
         query, key, value, bias, GqaTargetEp::kCuda);
+    const std::string kernel_log = testing::internal::GetCapturedStdout();
+#if USE_MEMORY_EFFICIENT_ATTENTION
+    EXPECT_NE(kernel_log.find("SdpaKernel=EFFICIENT_ATTENTION"), std::string::npos) << kernel_log;
+#endif
     auto cpu_output = RunGQAPromptWithBias<float>(
         batch_size, seq_len, num_heads, kv_num_heads, head_size, shape.dim0, shape.dim1,
         query, key, value, bias, GqaTargetEp::kCpu);
@@ -4888,6 +4905,44 @@ TEST(GroupQueryAttentionTest, CudaAttentionBiasParityVsCpu) {
     ExpectOutputsMatch(cuda_output, cpu_output, 0.02f, shape.label);
   }
 }
+
+// V is 2 everywhere, so a row outputs 2 unless every key is masked with -inf (0) or a score is NaN.
+TEST_P(GroupQueryAttentionBiasTest, CudaMaskedAndNaNRows) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+  const int seq_len = GetParam();
+  const int masked_row = seq_len - 1;
+  const std::vector<float> query(seq_len * 32, 0.5f);
+  const std::vector<float> key(seq_len * 16, 0.5f);
+  const std::vector<float> value(seq_len * 16, 2.0f);
+
+  auto check = [&](auto zero, float mask_value, float expected) {
+    SCOPED_TRACE(testing::Message() << "size " << sizeof(zero) << " mask " << mask_value);
+    std::vector<float> bias(seq_len * seq_len, 0.0f);
+    std::fill_n(bias.begin() + masked_row * seq_len, std::isnan(mask_value) ? 1 : seq_len, mask_value);
+    const auto output = RunGQAPromptWithBias<decltype(zero)>(1, seq_len, 4, 2, 8, 1, 1, query, key, value, bias,
+                                                             GqaTargetEp::kCuda);
+    for (int i = 0; i < seq_len * 32; ++i) {
+      const float want = i / 32 == masked_row ? expected : 2.0f;
+      EXPECT_TRUE(std::isnan(want) ? std::isnan(output[i]) : std::abs(output[i] - want) < 0.02f)
+          << "index " << i << " value " << output[i];
+    }
+  };
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  check(MLFloat16(), -inf, 0.0f);
+#ifdef USE_CUDA
+  if (HasCudaEnvironment(800)) {
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    check(BFloat16(), -inf, 0.0f);
+    check(BFloat16(), std::numeric_limits<BFloat16>::lowest().ToFloat(), 2.0f);
+    check(BFloat16(), nan, nan);
+  }
+#endif
+}
+
+INSTANTIATE_TEST_SUITE_P(TotalLength, GroupQueryAttentionBiasTest, ::testing::Values(3, 4));
 
 #ifdef USE_CUDA
 template <typename T, int SequenceLength = 32>

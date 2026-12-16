@@ -95,6 +95,14 @@ GQAWorkspaceProblem MakeProblem(const GQAWorkspaceBounds& bounds,
   problem.is_packed_qkv = bounds.is_packed_qkv;
   problem.use_qk_norm = bounds.use_qk_norm;
   problem.has_query_seqlens = bounds.has_query_seqlens;
+  if (bounds.has_attention_bias) {
+    size_t rows = 0;
+    const auto status = Mul4(static_cast<size_t>(bounds.batch_size_bound), static_cast<size_t>(bounds.num_heads),
+                             static_cast<size_t>(sequence_length), 1, rows);
+    // A saturated row count makes the MEA workspace recipe report the overflow.
+    constexpr size_t kMaxRows = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+    problem.aligned_bias_rows = static_cast<int64_t>(status.IsOK() ? std::min(rows, kMaxRows) : kMaxRows);
+  }
   return problem;
 }
 

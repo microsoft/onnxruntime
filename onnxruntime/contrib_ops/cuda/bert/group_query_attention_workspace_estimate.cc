@@ -317,6 +317,7 @@ std::optional<GQAWorkspaceBounds> BuildBounds(
   bounds.is_packed_qkv = packed;
   bounds.use_qk_norm = Present(shapes, kQNorm);
   bounds.has_query_seqlens = Present(shapes, kQuerySeqlens);
+  bounds.has_attention_bias = Present(shapes, kAttentionBias);
   bounds.prefill_reachable = true;
   bounds.decode_reachable = true;
   bounds.chunked_prefill_reachable = sequence_bound > 1;
@@ -397,7 +398,7 @@ std::optional<GQAWorkspaceBounds> BuildBounds(
   bool mea_reachable = false;
 #if USE_MEMORY_EFFICIENT_ATTENTION
   mea_reachable =
-      !k_quantized && !has_bias && !has_sink && kernel_options.UseEfficientAttention() &&
+      !k_quantized && !has_sink && kernel_options.UseEfficientAttention() &&
       has_memory_efficient_attention_for_head_size_bounds(
           device_prop.major * 10 + device_prop.minor,
           /*is_half=*/!config.is_bf16, config.is_bf16,
@@ -438,7 +439,8 @@ std::optional<GQAWorkspaceBounds> BuildBounds(
                    last_head <= static_cast<int64_t>(onnxruntime::flash::kFlashAttentionMaxHeadSize);
 #endif
 #if USE_MEMORY_EFFICIENT_ATTENTION
-    mea_covers = mea_reachable && last_head <= kEfficientAttentionMaxHeadSize;
+    // With a bias, MEA also depends on the sequence lengths, so unfused stays reachable.
+    mea_covers = mea_reachable && !has_bias && last_head <= kEfficientAttentionMaxHeadSize;
     GroupQueryAttentionParameters parameters{};
     parameters.is_first_prompt = phase == GQAExecutionPhase::Prefill;
     // Eligibility distinguishes phase classes, not lengths within a class.

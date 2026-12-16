@@ -902,6 +902,15 @@ struct AttentionKernel {
             [&](int accum_m, int accum_n, int idx) {
               if (accum_m < problem_size_0_m && accum_n < problem_size_0_n) {
                 accum[idx] += bias_tensor_ref.at({accum_m, accum_n});
+                // The softmax multiplies by log2(e), which would turn the lowest finite bfloat16 or
+                // float bias into `-inf`. Clamp finite scores so that they stay finite, and leave
+                // `-inf` and NaN as they are. Float16 values are too small for this to happen.
+                constexpr accum_t kMinScore = -2.0e38f;
+                if (!cutlass::platform::is_same<scalar_t, cutlass::half_t>::value &&
+                    accum[idx] < kMinScore &&
+                    accum[idx] != -cutlass::platform::numeric_limits<accum_t>::infinity()) {
+                  accum[idx] = kMinScore;
+                }
               }
             },
             [&](int accum_m) {});
@@ -1406,6 +1415,11 @@ struct AttentionKernel {
         total_row += addition_storage[id + kQueriesPerBlock * i];
       }
       s_prime[id] = (use_smooth_softmax && (max_col <= kKeysPerBlock)) ? total_row + exp2f(-mi[id]) : total_row;
+      // If the bias is `-inf` for every key, the row has no weight. Normalize by 1 in the last
+      // iteration so that it outputs 0 instead of `nan = 0 / 0`.
+      if (kSupportsBias && max_col <= kKeysPerBlock && s_prime[id] == accum_t(0)) {
+        s_prime[id] = accum_t(1);
+      }
     }
   }
 
