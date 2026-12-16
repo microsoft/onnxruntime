@@ -275,6 +275,7 @@ struct CUDA_Provider : Provider {
 
   std::shared_ptr<IExecutionProviderFactory> CreateExecutionProviderFactory(const void* void_params) override {
     auto params = reinterpret_cast<const OrtCUDAProviderOptionsV2*>(void_params);
+    ORT_ENFORCE(params->conv_plan_cache_size > 0, "conv_plan_cache_size must be a positive integer.");
     ORT_ENFORCE(
         params->external_data_loader_reading_threads <=
             OrtCUDAProviderOptionsV2::kMaxExternalDataLoaderReadingThreadCount,
@@ -329,6 +330,7 @@ struct CUDA_Provider : Provider {
     info.gpu_mem_limit = params->gpu_mem_limit;
     info.arena_extend_strategy = params->arena_extend_strategy;
     info.cudnn_conv_algo_search = params->cudnn_conv_algo_search;
+    info.conv_plan_cache_size = params->conv_plan_cache_size;
     info.do_copy_in_default_stream = params->do_copy_in_default_stream != 0;
     info.has_user_compute_stream = params->has_user_compute_stream != 0;
     info.user_compute_stream = params->user_compute_stream;
@@ -377,6 +379,7 @@ struct CUDA_Provider : Provider {
 
     cuda_options.device_id = internal_options.device_id;
     cuda_options.cudnn_conv_algo_search = internal_options.cudnn_conv_algo_search;
+    cuda_options.conv_plan_cache_size = internal_options.conv_plan_cache_size;
     cuda_options.gpu_mem_limit = internal_options.gpu_mem_limit;
     cuda_options.arena_extend_strategy = internal_options.arena_extend_strategy;
     cuda_options.do_copy_in_default_stream = internal_options.do_copy_in_default_stream;

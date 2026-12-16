@@ -533,6 +533,7 @@ namespace detail {
 struct CudaKernelAdapterRuntimeConfig {
   bool use_tf32 = true;
   int cudnn_conv_algo = 0;
+  int conv_plan_cache_size = 8;
   bool cudnn_conv_use_max_workspace = true;
   bool cudnn_conv1d_pad_to_nc1d = false;
   bool enable_cudnn = true;
@@ -733,6 +734,9 @@ class CUDAExecutionProvider : public onnxruntime::IExecutionProvider {
   int GetCudnnConvAlgo() const {
     return config_->cudnn_conv_algo;
   }
+  int GetConvPlanCacheSize() const {
+    return config_->conv_plan_cache_size;
+  }
   bool GetCudnnConvUseMaxWorkspace() const {
     return config_->cudnn_conv_use_max_workspace;
   }
@@ -782,6 +786,7 @@ inline void SetCudaKernelAdapterRuntimeConfigForProvider(
   // the plain-data fields individually rather than relying on operator=.
   config->use_tf32 = init_config.use_tf32;
   config->cudnn_conv_algo = init_config.cudnn_conv_algo;
+  config->conv_plan_cache_size = init_config.conv_plan_cache_size;
   config->cudnn_conv_use_max_workspace = init_config.cudnn_conv_use_max_workspace;
   config->cudnn_conv1d_pad_to_nc1d = init_config.cudnn_conv1d_pad_to_nc1d;
   config->enable_cudnn = init_config.enable_cudnn;
@@ -1213,6 +1218,7 @@ class CudaKernel : public OpKernel {
   // Identifies the session (execution provider instance) that owns this kernel.
   const void* GetSessionKey() const { return runtime_config_.get(); }
   int GetCudnnConvAlgo() const { return runtime_config_->cudnn_conv_algo; }
+  int GetConvPlanCacheSize() const { return runtime_config_->conv_plan_cache_size; }
   bool GetCudnnConvUseMaxWorkspace() const { return runtime_config_->cudnn_conv_use_max_workspace; }
   bool GetCudnnConv1dPadToNc1d() const { return runtime_config_->cudnn_conv1d_pad_to_nc1d; }
   bool UseTF32() const { return use_tf32_; }

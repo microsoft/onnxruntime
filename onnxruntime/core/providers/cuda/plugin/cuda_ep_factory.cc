@@ -720,6 +720,7 @@ OrtStatus* ORT_API_CALL CudaEpFactory::CreateEpImpl(
   const std::string cudnn_conv1d_pad_key = ep_options_prefix + "cudnn_conv1d_pad_to_nc1d";
   const std::string cudnn_conv_algo_key = ep_options_prefix + "cudnn_conv_algo";
   const std::string cudnn_conv_algo_search_key = ep_options_prefix + "cudnn_conv_algo_search";
+  const std::string conv_plan_cache_size_key = ep_options_prefix + "conv_plan_cache_size";
   const std::string enable_cudnn_key = ep_options_prefix + "enable_cudnn";
   const std::string fuse_conv_bias_key = ep_options_prefix + "fuse_conv_bias";
   const std::string sdpa_kernel_key = ep_options_prefix + "sdpa_kernel";
@@ -762,6 +763,19 @@ OrtStatus* ORT_API_CALL CudaEpFactory::CreateEpImpl(
       {cudnn_conv_algo_search_key, cudnn_conv_algo_key, "ep.cuda.cudnn_conv_algo_search", "ep.cuda.cudnn_conv_algo",
        "cudnn_conv_algo_search", "cudnn_conv_algo"},
       config.cudnn_conv_algo);
+  for (std::string_view key : {std::string_view{conv_plan_cache_size_key},
+                               std::string_view{"ep.cuda.conv_plan_cache_size"},
+                               std::string_view{"conv_plan_cache_size"}}) {
+    const auto raw_value = try_get_session_config(key);
+    if (!raw_value) continue;
+    int parsed_value = 0;
+    const auto parsed = std::from_chars(raw_value->data(), raw_value->data() + raw_value->size(), parsed_value);
+    if (parsed.ec != std::errc{} || parsed.ptr != raw_value->data() + raw_value->size() || parsed_value <= 0) {
+      return factory->ort_api_.CreateStatus(ORT_INVALID_ARGUMENT, "conv_plan_cache_size must be a positive integer");
+    }
+    config.conv_plan_cache_size = parsed_value;
+    break;
+  }
   read_session_config_bool(
       {enable_cudnn_key, "ep.cuda.enable_cudnn", "enable_cudnn"},
       config.enable_cudnn);

@@ -90,6 +90,7 @@ struct CUDAExecutionProviderInfo {
   // By default, enable TF32 to speed up float GEMM/MatMul or cuDNN convolution of float matrices.
   bool use_tf32{true};
   bool fuse_conv_bias{false};
+  int conv_plan_cache_size{8};
 
   int sdpa_kernel{0};
 
@@ -138,6 +139,7 @@ struct std::hash<::onnxruntime::CUDAExecutionProviderInfo> {
     onnxruntime::HashCombine(info.min_num_runs_before_cuda_graph_capture, value);
     onnxruntime::HashCombine(info.tunable_op.max_tuning_duration_ms, value);
     onnxruntime::HashCombine(info.sdpa_kernel, value);
+    onnxruntime::HashCombine(info.conv_plan_cache_size, value);
     onnxruntime::HashCombine(info.enable_cudnn, value);
     onnxruntime::HashCombine(info.external_data_loader_reading_threads, value);
     onnxruntime::HashCombine(info.external_data_loader_pinned_memory_bytes, value);
