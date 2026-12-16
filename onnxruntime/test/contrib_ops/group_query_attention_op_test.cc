@@ -3476,14 +3476,21 @@ TEST(GroupQueryAttentionTest, GroupedFlashAttention_ZeroWeightNonFiniteValue_CPU
 }
 
 // The short ungrouped GEMV fallback must stay bounded too, including its KV-split path with fewer heads than threads.
-TEST(GroupQueryAttentionTest, UngroupedDecodeLargeFiniteValues_CPU) {
+TEST(GroupQueryAttentionTest, UngroupedDecodeLargeAndNonFiniteValues_CPU) {
   ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", std::string("0")}}};
   constexpr int head_size = 128;
-  constexpr float value = 1e38f;
+  // Even normalized FP32 weights can overflow the sum when 1 / total is inexact.
+  constexpr float max_value = std::numeric_limits<float>::max();
+  const float near_max = std::nextafter(std::nextafter(max_value, 0.0f), 0.0f);
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  const std::pair<int, float> cases[] = {
+      {20, near_max}, {20, -near_max}, {20, inf}, {20, -inf}, {20, nan}, {26, max_value}, {128, 1e38f}, {2048, 1e38f}};
   for (int heads : {1, 8}) {
-    for (int total : {128, 2048}) {
+    for (const auto& [total, value] : cases) {
       for (int threads : {1, 4}) {
-        SCOPED_TRACE(testing::Message() << "heads=" << heads << " total=" << total << " threads=" << threads);
+        SCOPED_TRACE(testing::Message() << "heads=" << heads << " total=" << total << " threads=" << threads
+                                        << " value=" << value);
         OpTester tester("GroupQueryAttention", 1, kMSDomain);
         tester.AddAttribute<int64_t>("num_heads", heads);
         tester.AddAttribute<int64_t>("kv_num_heads", heads);
@@ -3502,8 +3509,14 @@ TEST(GroupQueryAttentionTest, UngroupedDecodeLargeFiniteValues_CPU) {
         tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
           const float* output = fetches[0].Get<Tensor>().Data<float>();
           for (int i = 0; i < heads * head_size; ++i) {
-            ASSERT_TRUE(std::isfinite(output[i]));
-            EXPECT_NEAR(static_cast<double>(output[i]) / value, 1.0, 2e-5);
+            if (std::isnan(value)) {
+              ASSERT_TRUE(std::isnan(output[i]));
+            } else if (std::isinf(value)) {
+              ASSERT_EQ(output[i], value);
+            } else {
+              ASSERT_TRUE(std::isfinite(output[i]));
+              EXPECT_NEAR(static_cast<double>(output[i]) / value, 1.0, 2e-5);
+            }
           }
         });
         SessionOptions options;
