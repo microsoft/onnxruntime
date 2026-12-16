@@ -97,6 +97,21 @@ export declare namespace Env {
      * @defaultValue `false`
      */
     proxy?: boolean;
+
+    /**
+     * Set or get whether to use WebAssembly JSPI (JavaScript Promise Integration) when loading the WebGPU build.
+     *
+     * This option only applies to builds that support both JSPI and Asyncify (such as `onnxruntime-web/webgpu`):
+     * - `undefined` (default): automatically use JSPI when supported by the runtime, and fall back to Asyncify
+     * otherwise. When `wasmBinary` or object-form `wasmPaths` (`{ wasm, mjs }`) is supplied, the variant is inferred
+     * from the binary/filename if possible; when the auto-selected JSPI artifact cannot be loaded (e.g., a self-hosted
+     * deployment hosting only Asyncify files), it warns and falls back to Asyncify.
+     * - `true`: force JSPI; throws an error if JSPI is not supported.
+     * - `false`: force Asyncify even when JSPI is supported.
+     *
+     * @defaultValue `undefined`
+     */
+    jspi?: boolean;
   }
 
   export interface WebGLFlags {

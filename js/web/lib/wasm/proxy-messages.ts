@@ -60,9 +60,22 @@ interface MessageError {
   err?: string;
 }
 
+export interface MessageInitWasmOptions {
+  readonly env: Env;
+  /**
+   * Rebased URLs for the embedded `.wasm` asset(s) when the proxy worker cannot resolve `import.meta.url`
+   * (e.g., cross-origin Blob worker or bundler-rewritten `import.meta.url`).
+   * Kept separate from `env.wasm.wasmPaths` so automatic JSPI-to-Asyncify fallback remains enabled.
+   */
+  readonly rebasedWasmUrls?: {
+    readonly jspi?: string;
+    readonly fallback: string;
+  };
+}
+
 interface MessageInitWasm extends MessageError {
   type: 'init-wasm';
-  in?: Env;
+  in?: Env | MessageInitWasmOptions;
   out?: never;
 }
 

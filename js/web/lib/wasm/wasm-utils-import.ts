@@ -152,6 +152,9 @@ const fallbackUrl = (filename: string, prefixOverride?: string) => `${prefixOver
  */
 const preload = async (absoluteUrl: string): Promise<string> => {
   const response = await fetch(absoluteUrl, { credentials: 'same-origin' });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch WebAssembly module "${absoluteUrl}": HTTP ${response.status}`);
+  }
   const blob = await response.blob();
   return URL.createObjectURL(blob);
 };
@@ -204,12 +207,12 @@ export const importProxyWorker = async (): Promise<[undefined | string, Worker]>
 };
 
 /**
- * The embedded WebAssembly module.
+ * The embedded WebAssembly module (or factory pair when JSPI fallback is enabled).
  *
  * This is only available in ESM and when embedding is not disabled.
  */
 const embeddedWasmModule: EmscriptenModuleFactory<OrtWasmModule> | undefined =
-  BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS
+  BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS && !(BUILD_DEFS.ENABLE_JSPI && BUILD_DEFS.ENABLE_JSPI_FALLBACK)
     ? // eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires
       require(
         !BUILD_DEFS.DISABLE_JSEP
@@ -222,6 +225,18 @@ const embeddedWasmModule: EmscriptenModuleFactory<OrtWasmModule> | undefined =
                 : '../../dist/ort-wasm-simd-threaded.asyncify.mjs'
               : '../../dist/ort-wasm-simd-threaded.mjs',
       ).default
+    : undefined;
+
+const embeddedJspiWasmModule: EmscriptenModuleFactory<OrtWasmModule> | undefined =
+  BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS && BUILD_DEFS.ENABLE_JSPI && BUILD_DEFS.ENABLE_JSPI_FALLBACK
+    ? // eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires, import/no-internal-modules
+      require('../../dist/ort-wasm-simd-threaded.jspi.mjs').default
+    : undefined;
+
+const embeddedAsyncifyWasmModule: EmscriptenModuleFactory<OrtWasmModule> | undefined =
+  BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS && BUILD_DEFS.ENABLE_JSPI && BUILD_DEFS.ENABLE_JSPI_FALLBACK
+    ? // eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires, import/no-internal-modules
+      require('../../dist/ort-wasm-simd-threaded.asyncify.mjs').default
     : undefined;
 
 /**
@@ -241,13 +256,21 @@ export const importWasmModule = async (
   prefixOverride: string | undefined,
   isMultiThreaded: boolean,
   isWasmOverridden: boolean,
+  useJspi = false,
 ): Promise<[undefined | string, EmscriptenModuleFactory<OrtWasmModule>]> => {
   //
   // Check if we should use the embedded module.
   //
 
+  const selectedEmbeddedModule =
+    BUILD_DEFS.ENABLE_JSPI && BUILD_DEFS.ENABLE_JSPI_FALLBACK
+      ? useJspi
+        ? embeddedJspiWasmModule
+        : embeddedAsyncifyWasmModule
+      : embeddedWasmModule;
+
   // To use the embedded module, it should be available, and no URL override or prefix override should be specified.
-  let useEmbeddedModule = embeddedWasmModule && !(urlOverride || prefixOverride);
+  let useEmbeddedModule = selectedEmbeddedModule && !(urlOverride || prefixOverride);
   if (useEmbeddedModule) {
     if (!scriptSrc) {
       // no URL info available.
@@ -280,11 +303,11 @@ export const importWasmModule = async (
     }
   }
   if (useEmbeddedModule) {
-    return [undefined, embeddedWasmModule!];
+    return [undefined, selectedEmbeddedModule!];
   } else {
     const wasmModuleFilename = !BUILD_DEFS.DISABLE_JSEP
       ? 'ort-wasm-simd-threaded.jsep.mjs'
-      : BUILD_DEFS.ENABLE_JSPI
+      : BUILD_DEFS.ENABLE_JSPI && (!BUILD_DEFS.ENABLE_JSPI_FALLBACK || useJspi)
         ? 'ort-wasm-simd-threaded.jspi.mjs'
         : !BUILD_DEFS.DISABLE_WEBGPU
           ? BUILD_DEFS.ENABLE_ASYNCIFY_FULL
@@ -306,6 +329,13 @@ export const importWasmModule = async (
     const url = needPreload
       ? await preload(wasmModuleUrl)
       : (wasmModuleUrl ?? fallbackUrl(wasmModuleFilename, prefixOverride));
-    return [needPreload ? url : undefined, await dynamicImportDefault<EmscriptenModuleFactory<OrtWasmModule>>(url)];
+    try {
+      return [needPreload ? url : undefined, await dynamicImportDefault<EmscriptenModuleFactory<OrtWasmModule>>(url)];
+    } catch (e) {
+      if (needPreload) {
+        URL.revokeObjectURL(url);
+      }
+      throw e;
+    }
   }
 };
