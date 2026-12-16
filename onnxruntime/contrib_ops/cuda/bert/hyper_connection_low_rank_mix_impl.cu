@@ -3932,16 +3932,18 @@ __global__ void __launch_bounds__(256, 4)
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
   }
   if ((tid & 31) == 0) red[tid >> 5] = amax;
-  __syncthreads();
+  const bool nonfinite = __syncthreads_or(!isfinite(val)) != 0;
 
   float row_amax = 0.0f;
 #pragma unroll
   for (int w = 0; w < 8; ++w) row_amax = fmaxf(row_amax, red[w]);
-  const float row_s = row_amax * (1.0f / 127.0f);
+  const float row_s = nonfinite ? INFINITY : row_amax * (1.0f / 127.0f);
   if (tid == 0) down_scale[row] = row_s;
-  const float inv_s = (row_s > 0.0f) ? (1.0f / row_s) : 0.0f;
   if (tid < rank) {
-    const int q = (row_s > 0.0f) ? __float2int_rn(fminf(fmaxf(val * inv_s, -127.0f), 127.0f)) : 0;
+    int q = 0;
+    if (!nonfinite && row_s > 0.0f) {
+      q = __float2int_rn(fminf(fmaxf(val * (1.0f / row_s), -127.0f), 127.0f));
+    }
     dst[tid] = static_cast<int8_t>(q);
   }
 }
@@ -3957,13 +3959,23 @@ __device__ __forceinline__ void MmaS8M16N8K32(int32_t (&d)[4], uint32_t a0, uint
 }
 #endif
 
+template <typename T>
+__device__ __forceinline__ float2 ProjectNonfiniteDownRow(
+    const T* down, const int8_t* up_q8, const half* up_scale, int rank, int64_t cols, int64_t col) {
+  float2 sum = make_float2(0.0f, 0.0f);
+  for (int k = 0; k < rank; ++k) {
+    const int64_t w = k * cols + col;
+    const int64_t s = (k >> 5) * cols + col;
+    const float x = to_float<T>(down[k]);
+    sum.x = fmaf(x, Rnd<T>(up_q8[w] * __half2float(up_scale[s])), sum.x);
+    sum.y = fmaf(x, Rnd<T>(up_q8[w + 1] * __half2float(up_scale[s + 1])), sum.y);
+  }
+  return sum;
+}
+
 __device__ __forceinline__ float HcFastIntToFloat(int32_t c) {
   // Exact for |c| < 2^22; 32 * 127 * 127 = 516,128 < 4,194,304.
   return __uint_as_float(static_cast<uint32_t>(c) + 0x4B400000u) - 12582912.0f;
-}
-
-__device__ __forceinline__ float HcFastSigmoidF32(float x) {
-  return 1.0f / (1.0f + __expf(-x));
 }
 
 // Fused INT8 TC (m16n8k32) hc8 up projection + Sigmoid + PreMix + InjectPostGate accumulation.
@@ -3975,6 +3987,7 @@ template <typename T, int kHidden>
 __global__ void __launch_bounds__(256, 3)
     FusedHcUpPreMixInjectHc8Kernel(const int8_t* __restrict__ down_i8,
                                    const float* __restrict__ down_scale,
+                                   const T* __restrict__ down,
                                    const int8_t* __restrict__ up_q8,
                                    const half* __restrict__ up_scale_f16,
                                    const T* __restrict__ hn,
@@ -4130,8 +4143,11 @@ __global__ void __launch_bounds__(256, 3)
           hv0 = f2.x;
           hv1 = f2.y;
         }
-        const float g0 = Rnd<T>(HcFastSigmoidF32(acc_up[n][0] * ds_a));
-        const float g1 = Rnd<T>(HcFastSigmoidF32(acc_up[n][1] * ds_a));
+        const float2 up = isfinite(ds_a)
+                              ? make_float2(acc_up[n][0] * ds_a, acc_up[n][1] * ds_a)
+                              : ProjectNonfiniteDownRow(down + row_a * rank, up_q8, up_scale_f16, rank, kK, k_idx);
+        const float g0 = Rnd<T>(SigmoidF32(Rnd<T>(up.x)));
+        const float g1 = Rnd<T>(SigmoidF32(Rnd<T>(up.y)));
         pre_sum[n][0] = fmaf(hv0, g0, pre_sum[n][0]);
         pre_sum[n][1] = fmaf(hv1, g1, pre_sum[n][1]);
         inj_a[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_a[0]));
@@ -4151,8 +4167,11 @@ __global__ void __launch_bounds__(256, 3)
           hv0 = f2.x;
           hv1 = f2.y;
         }
-        const float g2 = Rnd<T>(HcFastSigmoidF32(acc_up[n][2] * ds_b));
-        const float g3 = Rnd<T>(HcFastSigmoidF32(acc_up[n][3] * ds_b));
+        const float2 up = isfinite(ds_b)
+                              ? make_float2(acc_up[n][2] * ds_b, acc_up[n][3] * ds_b)
+                              : ProjectNonfiniteDownRow(down + row_b * rank, up_q8, up_scale_f16, rank, kK, k_idx);
+        const float g2 = Rnd<T>(SigmoidF32(Rnd<T>(up.x)));
+        const float g3 = Rnd<T>(SigmoidF32(Rnd<T>(up.y)));
         pre_sum[n][2] = fmaf(hv0, g2, pre_sum[n][2]);
         pre_sum[n][3] = fmaf(hv1, g3, pre_sum[n][3]);
         inj_b[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_b[0]));
@@ -4269,11 +4288,11 @@ Status LaunchHyperConnectionLowRankMixFusedHc8Up(cudaStream_t stream,
     const dim3 grid(static_cast<unsigned>(config.hidden / 64), static_cast<unsigned>((rows + 63) / 64));
     if (config.hidden == 2048) {
       FusedHcUpPreMixInjectHc8Kernel<T, 2048><<<grid, 256, 0, stream>>>(
-          down_i8, down_sc, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
+          down_i8, down_sc, down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
           hn, tensors.inject_weight, tensors.pre_output, gate_accum, rows, rank, config.reduction_scale);
     } else {
       FusedHcUpPreMixInjectHc8Kernel<T, 2560><<<grid, 256, 0, stream>>>(
-          down_i8, down_sc, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
+          down_i8, down_sc, down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
           hn, tensors.inject_weight, tensors.pre_output, gate_accum, rows, rank, config.reduction_scale);
     }
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));

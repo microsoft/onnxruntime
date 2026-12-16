@@ -458,7 +458,8 @@ __global__ __launch_bounds__(kExl3Threads, 2) void MoEPackedExl3Fc1SplitKernel(
     if (warp < cnt) {
       float v[4];
       Exl3Finish(s_red, warp, svh, v);
-      CudaT* dst = out_base + static_cast<int64_t>(s_route[warp]) * n + o0;
+      const int64_t out_stride = (proj == 0) ? static_cast<int64_t>(n) : static_cast<int64_t>(p.hidden_size);
+      CudaT* dst = out_base + static_cast<int64_t>(s_route[warp]) * out_stride + o0;
 #pragma unroll
       for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = Exl3FromF32<CudaT>(v[j] * gu_sc);
     }
@@ -484,13 +485,16 @@ __global__ __launch_bounds__(256) void MoEPackedExl3SwiGLUKernel(
   if (tile_idx >= *d_num_tiles) return;
   const MoEPackedTile tile = tiles[tile_idx];
   const int n = p.inter_size;
+  const int hidden = p.hidden_size;
   const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (col < n) {
     for (int c = 0; c < tile.count; ++c) {
-      const int64_t idx = static_cast<int64_t>(sorted_routes[tile.start_route + c]) * n + col;
-      const float g_val = Exl3ToF32<CudaT>(fc1_out[idx]);
-      const float u_val = Exl3ToF32<CudaT>(up_scratch[idx]);
-      fc1_out[idx] = Exl3EvalGatedFromRoundedG<CudaT>(g_val, u_val, p);
+      const int64_t route = static_cast<int64_t>(sorted_routes[tile.start_route + c]);
+      const int64_t g_idx = route * n + col;
+      const int64_t u_idx = route * hidden + col;
+      const float g_val = Exl3ToF32<CudaT>(fc1_out[g_idx]);
+      const float u_val = Exl3ToF32<CudaT>(up_scratch[u_idx]);
+      fc1_out[g_idx] = Exl3EvalGatedFromRoundedG<CudaT>(g_val, u_val, p);
     }
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

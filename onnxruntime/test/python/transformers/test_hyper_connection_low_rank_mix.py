@@ -539,6 +539,66 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_hc8"):
             ort.InferenceSession(model.SerializeToString(), so, providers=["CUDAExecutionProvider"])
 
+    def test_hc8_fused_up_prefill(self):
+        """Fused INT8 TC hc8 up prefill (kBM=64) at 64/65 rows, both 16-bit dtypes, and NaN/Inf fallback rows."""
+        if not has_bf16_support():
+            self.skipTest("Requires CUDA SM80+")
+        C, H, R = 4, 2048, 256  # PrePack packs up_q8 for (C=4, H=2048, R=256)
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        for io_elem in HALF_TYPES:
+            dtype = DTYPES[io_elem]
+            weights = make_inputs(dtype, 1, C, H, R, False, seed=31)
+            weights = {k: weights[k] for k in weight_names}
+            model = build_model(io_elem, C, H, R, True, ATTRS, weights=weights)
+
+            so_fused = ort.SessionOptions()
+            so_fused.log_severity_level = 3
+            so_fused.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+            so_fused.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", "1")
+            sess_fused = ort.InferenceSession(model.SerializeToString(), so_fused, providers=["CUDAExecutionProvider"])
+
+            # Unfused hc8 reference (fused-up explicitly disabled).
+            so_unfused = ort.SessionOptions()
+            so_unfused.log_severity_level = 3
+            so_unfused.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+            so_unfused.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", "0")
+            sess_unfused = ort.InferenceSession(
+                model.SerializeToString(), so_unfused, providers=["CUDAExecutionProvider"]
+            )
+
+            for rows in (64, 65):
+                with self.subTest(io_elem=io_elem, rows=rows):
+                    inputs = {**make_inputs(dtype, rows, C, H, R, True, seed=40 + rows), **weights}
+                    feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names}
+                    pre_f, gate_f, streams_f = sess_fused.run(None, feeds)
+                    pre_ref, gate_ref, streams_ref = sess_unfused.run(None, feeds)
+                    # Fused-up quantizes down activations to per-row INT8, so allow INT8 quantization slack.
+                    atol = 3e-2 if io_elem == TP.BFLOAT16 else 1.5e-2
+                    rtol = 5e-2 if io_elem == TP.BFLOAT16 else 2.5e-2
+                    np.testing.assert_allclose(pre_f, pre_ref, rtol=rtol, atol=atol)
+                    np.testing.assert_allclose(gate_f, gate_ref, rtol=rtol, atol=atol)
+                    np.testing.assert_allclose(streams_f, streams_ref, rtol=rtol, atol=atol)
+                    # Verify against exact hc8-dequantized PyTorch reference as well.
+                    ref_in = dict(inputs)
+                    for name in ("down_weight", "up_weight"):
+                        ref_in[name] = hc8_dequantized(weights[name]).to(dtype).float()
+                    exp_pre, exp_gate, exp_streams = reference(ref_in, dtype, C, H, ATTRS)
+                    np.testing.assert_allclose(pre_f, exp_pre.numpy(), rtol=rtol, atol=atol)
+                    np.testing.assert_allclose(gate_f, exp_gate.numpy(), rtol=rtol, atol=atol)
+                    np.testing.assert_allclose(streams_f, exp_streams.numpy(), rtol=rtol, atol=atol)
+
+            # Non-finite row handling: a NaN row must propagate NaN without corrupting finite sibling rows.
+            with self.subTest(io_elem=io_elem, case="nonfinite_rows"):
+                inputs = {**make_inputs(dtype, 65, C, H, R, True, seed=99), **weights}
+                feeds = {k: v.numpy().copy() for k, v in inputs.items() if k not in weight_names}
+                feeds["streams"][0, 0] = np.nan
+                feeds["streams"][64, 0] = np.inf
+                pre_f, gate_f, _ = sess_fused.run(None, feeds)
+                self.assertTrue(np.isnan(pre_f[0]).all())
+                self.assertTrue(np.isnan(pre_f[64]).all())
+                self.assertTrue(np.isfinite(pre_f[1:64]).all())
+                self.assertTrue(np.isfinite(gate_f[1:64]).all())
+
     def test_zero_rows(self):
         C, H, R = 4, 64, 16
         inputs = make_inputs(torch.float16, 0, C, H, R, False, seed=7)
