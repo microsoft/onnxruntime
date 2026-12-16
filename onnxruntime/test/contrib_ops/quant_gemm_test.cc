@@ -204,15 +204,16 @@ TEST(QuantGemmTest, GEMM) {
 
 // A = [[1, 2], [3, 4]], B = [[1, 2], [3, 4]], C = 1 -> A * B + C = [[8, 11], [16, 23]].
 template <typename T>
-void RunQuantGemmSingleOutputQuantizationInputTest(bool has_y_scale) {
+void RunQuantGemmSingleOutputQuantizationInputTest(bool has_y_scale, bool b_is_initializer) {
   for (int64_t M : {0, 2}) {
+    SCOPED_TRACE(MakeString("M=", M, ", b_is_initializer=", b_is_initializer));
     OpTester test("QGemm", 1, onnxruntime::kMSDomain);
     std::vector<T> a_data{1, 2, 3, 4};
     a_data.resize(static_cast<size_t>(M * 2));
     test.AddInput<T>("A", {M, 2}, a_data);
     test.AddInput<float>("a_scale", {}, {1.0f});
     test.AddInput<T>("a_zero_point", {}, {0});
-    test.AddInput<T>("B", {2, 2}, {1, 2, 3, 4});
+    test.AddInput<T>("B", {2, 2}, {1, 2, 3, 4}, b_is_initializer);
     test.AddInput<float>("b_scale", {}, {1.0f});
     test.AddInput<T>("b_zero_point", {}, {0});
     test.AddInput<int32_t>("C", {}, {1});
@@ -234,13 +235,17 @@ void RunQuantGemmSingleOutputQuantizationInputTest(bool has_y_scale) {
 }
 
 TEST(QuantGemmTest, OutputZeroPointWithoutScale) {
-  RunQuantGemmSingleOutputQuantizationInputTest<uint8_t>(false);
-  RunQuantGemmSingleOutputQuantizationInputTest<int8_t>(false);
+  for (bool b_is_initializer : {false, true}) {
+    RunQuantGemmSingleOutputQuantizationInputTest<uint8_t>(false, b_is_initializer);
+    RunQuantGemmSingleOutputQuantizationInputTest<int8_t>(false, b_is_initializer);
+  }
 }
 
 TEST(QuantGemmTest, OutputScaleWithoutZeroPoint) {
-  RunQuantGemmSingleOutputQuantizationInputTest<uint8_t>(true);
-  RunQuantGemmSingleOutputQuantizationInputTest<int8_t>(true);
+  for (bool b_is_initializer : {false, true}) {
+    RunQuantGemmSingleOutputQuantizationInputTest<uint8_t>(true, b_is_initializer);
+    RunQuantGemmSingleOutputQuantizationInputTest<int8_t>(true, b_is_initializer);
+  }
 }
 
 }  // namespace test
