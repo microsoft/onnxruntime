@@ -1422,6 +1422,60 @@ TEST(PackedSparseAttentionIndexerTest, QsaRaggedPrefill) {
   RunQsaPackedTest<float>(1.0e-4f, std::move(problem));
 }
 
+// BF16 ragged prefill (batch 1, more than 64 tokens), the configuration of the opt-in BF16 tensor-core scorer
+// (ORT_PACKED_SPARSE_INDEXER_TC_SCORE=1, exercised by QsaBFloat16TensorCoreScorerInFreshProcess). Token counts leave
+// partial 16-token query tiles, the 255 past blocks plus the new ones leave a partial key tile, and later tokens see
+// more causal blocks than earlier ones. The query normalizes to all ones and every key block is constant, so the
+// scores are sums of equal terms that every scorer computes exactly:
+// - BF16 state: past blocks take 23 values that are multiples of 1/16, so the top 32 contain many stable ties;
+//   the tensor-core scorer must select exactly what the reference selects.
+// - FP32 state: past blocks 1.25 + (j + 1) * 2^-12 are distinct in FP32 but collapse to ties in BF16, so only the exact
+//   scorer, which FP32 key state must keep, reproduces the reference order.
+// New blocks (all-ones keys) normalize to about 1 and rank below the selected past blocks in both cases.
+void RunQsaBFloat16RaggedPrefillScorerCase(int tokens, bool float_state) {
+  QsaPackedProblem problem;
+  problem.batch_size = 1;
+  problem.cumulative_sequence_lengths = {0, tokens};
+  problem.past_sequence_lengths = {1022};
+  problem.head_size = 128;
+  problem.num_heads = 4;
+  problem.rotary_width = 64;
+  problem.compress_ratio = 4;
+  problem.token_budget = 128;
+  problem.state_capacity = 512;
+  problem.max_position = 2048;
+  problem = MakeQsaPackedProblem(std::move(problem));
+  std::fill(problem.query.begin(), problem.query.end(), 1.0f);
+  std::fill(problem.key.begin(), problem.key.end(), 1.0f);
+  std::fill(problem.past_kv_buffer.begin(), problem.past_kv_buffer.end(), 1.0f);
+  std::fill(problem.query_norm_weight.begin(), problem.query_norm_weight.end(), 1.0f);
+  std::fill(problem.key_norm_weight.begin(), problem.key_norm_weight.end(), 1.0f);
+  std::fill(problem.cos_cache.begin(), problem.cos_cache.end(), 1.0f);
+  std::fill(problem.sin_cache.begin(), problem.sin_cache.end(), 0.0f);
+  const int past_blocks = problem.past_state_lengths[0];
+  for (int block = 0; block < past_blocks; ++block) {
+    const float value = float_state ? 1.25f + static_cast<float>(block + 1) * (1.0f / 4096.0f)
+                                    : static_cast<float>((block * 37) % 23 - 11) / 8.0f + 1.0f / 16.0f;
+    std::fill_n(problem.past_key_state.begin() + static_cast<size_t>(block) * problem.head_size, problem.head_size,
+                value);
+  }
+  if (float_state) {
+    RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+  } else {
+    RunQsaPackedTest<BFloat16>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+  }
+}
+
+TEST(PackedSparseAttentionIndexerTest, QsaBFloat16RaggedPrefillScorer) {
+  for (int tokens : {65, 80, 97, 130}) {
+    for (bool float_state : {false, true}) {
+      SCOPED_TRACE("tokens=" + std::to_string(tokens) + " float_state=" + std::to_string(float_state));
+      RunQsaBFloat16RaggedPrefillScorerCase(tokens, float_state);
+      if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+    }
+  }
+}
+
 TEST(PackedSparseAttentionIndexerTest, QsaMalformedStateLengthsAreClamped) {
   QsaPackedProblem problem;
   problem.batch_size = 1;
@@ -1581,6 +1635,19 @@ TEST(PackedSparseAttentionIndexerTest, QsaAlternateTopKModesInFreshProcess) {
     }};
     ASSERT_EQ(RunGTestFilterInFreshProcess(filter), 0);
   }
+}
+
+// ORT_PACKED_SPARSE_INDEXER_TC_SCORE is also cached in a function-local static and defaults to off, so the opt-in BF16
+// tensor-core ragged-prefill scorer is exercised by re-running the BF16 ragged-prefill cases in a fresh process with it
+// set. The FP32-state cases of that test check that FP32 key state keeps the exact scorer even when opted in.
+TEST(PackedSparseAttentionIndexerTest, QsaBFloat16TensorCoreScorerInFreshProcess) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TC_SCORE", "1"}}};
+  ASSERT_EQ(RunGTestFilterInFreshProcess("PackedSparseAttentionIndexerTest.QsaBFloat16RaggedPrefillScorer:"
+                                         "PackedSparseAttentionIndexerTest.QsaRaggedPrefill"),
+            0);
 }
 #endif  // USE_CUDA
 

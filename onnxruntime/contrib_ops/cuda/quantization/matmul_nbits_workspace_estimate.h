@@ -50,6 +50,8 @@ struct MatMulNBitsMemoryEstimateOptions {
   std::optional<std::string_view> m_chunk_size = std::nullopt;
   // ep.cuda.fpa_intb_dequant_gemm_min_m; unset falls back to ORT_FPA_INTB_DEQUANT_GEMM_MIN_M, then the default.
   std::optional<std::string_view> dequant_gemm_min_m = std::nullopt;
+  // ep.cuda.matmul_nbits_w8a8_prefill; unset falls back to ORT_MATMUL_NBITS_W8A8_PREFILL.
+  std::optional<std::string_view> w8a8_prefill = std::nullopt;
 };
 
 // Product of all input-A dimensions except the final K dimension. A known zero takes precedence
