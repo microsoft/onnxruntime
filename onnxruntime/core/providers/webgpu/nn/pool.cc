@@ -350,7 +350,8 @@ Status Pool<PoolType, is_nhwc>::ComputeInternal(ComputeContext& context) const {
   }
 
   if constexpr (is_nhwc && PoolType::type == onnxruntime::PoolType::kAveragePool) {
-    if (pool_attrs_.global_pooling && X->Shape().Size() / Y->Shape().Size() >= 128) {
+    if (pool_attrs_.global_pooling &&
+        X->Shape().Size() / Y->Shape().Size() >= kParallelReductionWorkgroupSize) {
       // Keep the generic serial path when output parallelism is sufficient.
       const uint64_t packed_output_size = static_cast<uint64_t>(Y->Shape().Size()) / GetMaxComponents(out_channel);
       const uint32_t group_size = WORKGROUP_SIZE;
