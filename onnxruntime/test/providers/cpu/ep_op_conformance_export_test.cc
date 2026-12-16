@@ -18,6 +18,7 @@
 #include "nlohmann/json.hpp"
 #include "core/providers/get_execution_providers.h"
 #include "test/unittest_util/op_tester.h"
+#include "test/unittest_util/test_dynamic_plugin_ep.h"
 #include "test/util/include/default_providers.h"
 
 namespace onnxruntime::test {
@@ -622,6 +623,9 @@ TEST_F(EpOpConformanceExportTest, RequiresAnEpToVerifyOutputs) {
   Configure(tester, "ai.onnx.Add.opset6.unverified");
   std::unordered_set<std::string> excluded(GetAllExecutionProviderNames().begin(), GetAllExecutionProviderNames().end());
   excluded.erase(kCpuExecutionProvider);
+  if (const auto plugin_ep = dynamic_plugin_ep_infra::GetEpName()) {
+    excluded.insert(*plugin_ep);
+  }
   EXPECT_NONFATAL_FAILURE(tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", excluded),
                           "no EP ran the test and verified its outputs");
   ExpectNoExport();
