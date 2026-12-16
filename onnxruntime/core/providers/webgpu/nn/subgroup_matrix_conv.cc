@@ -29,9 +29,9 @@ namespace {
 // (sg_grid is 1x1 in direct mode, so split_k subgroups).
 constexpr uint32_t kSubgroupMatrixSubgroupSize = 32;
 
-// Max sg_mat_c<mi>_<ni> per subgroup the WGSL template unrolls in direct mode
-// (mi < 8, ni < 4); a larger tiling would be accepted by the selector but silently
-// mis-computed. Staged mode unrolls at most 2x2, enforced by IsConvStagedTilingSupported.
+// Max sg_mat_c<mi>_<ni> per subgroup the direct WGSL template unrolls (mi < 8, ni < 4);
+// a larger tiling would be accepted by the selector but silently mis-computed. The
+// staged template unrolls at most 2x2, enforced by IsConvStagedTilingSupported.
 constexpr uint32_t kMaxSgMatCountM = 8;
 constexpr uint32_t kMaxSgMatCountN = 4;
 
@@ -84,21 +84,35 @@ bool IsConvStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatri
 
 namespace {
 
+// tile_k > 0 selects the staged template, which stages A and B in workgroup memory and
+// takes the subgroup grid; otherwise the direct template loads them from global memory.
 Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelper& input_src,
                                  uint32_t sg_mat_count_m, uint32_t sg_mat_count_n,
                                  uint32_t split_k, uint32_t vec_size, bool b_is_hwio,
                                  uint32_t sg_grid_m, uint32_t sg_grid_n, uint32_t tile_k) {
+  if (tile_k > 0) {
+    return WGSL_TEMPLATE_APPLY(shader, "nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template",
+                               WGSL_TEMPLATE_PARAMETER(b_is_hwio, b_is_hwio),
+                               WGSL_TEMPLATE_PARAMETER(sg_grid_m, sg_grid_m),
+                               WGSL_TEMPLATE_PARAMETER(sg_grid_n, sg_grid_n),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_count_m, sg_mat_count_m),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_count_n, sg_mat_count_n),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_k, 16),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_m, 8),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_n, 16),
+                               WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
+                               WGSL_TEMPLATE_VARIABLE(input_src, input_src));
+  }
+  ORT_ENFORCE(sg_grid_m == 1 && sg_grid_n == 1, "The direct template runs one subgroup grid cell, got ",
+              sg_grid_m, "x", sg_grid_n);
   return WGSL_TEMPLATE_APPLY(shader, "nn/subgroup_matrix_conv_8x16x16.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(b_is_hwio, b_is_hwio),
-                             WGSL_TEMPLATE_PARAMETER(sg_grid_m, sg_grid_m),
-                             WGSL_TEMPLATE_PARAMETER(sg_grid_n, sg_grid_n),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_count_m, sg_mat_count_m),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_count_n, sg_mat_count_n),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_k, 16),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_m, 8),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_n, 16),
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k),
-                             WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
                              WGSL_TEMPLATE_PARAMETER(vec_size, vec_size),
                              WGSL_TEMPLATE_VARIABLE(input_src, input_src));
 }
