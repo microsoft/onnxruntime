@@ -10,9 +10,10 @@
 namespace onnxruntime::contrib::webgpu {
 
 // Small-M (GEMV-shaped) int4 block-32 MatMulNBits for f32 or f16 activations.
-// Covers decode-step projections (per-matrix rows M = 1..4) at any N and K; the
-// generic tile kernel is tuned for larger M. Dispatched AFTER the SmallMSimt,
-// subgroup-matrix and DP4A paths so shapes they claim keep their tuned kernels;
+// Covers decode-step projections of up to 3 flattened rows (batches flatten
+// in; M = 4 stays on WideTile, and single-scale weights are excluded at the
+// call site) at any N and K. Dispatched AFTER the SmallMSimt, subgroup-matrix
+// and DP4A paths so shapes they claim keep their tuned kernels;
 // ApplyMatMulNBits calls it just before the generic tile kernel to catch the
 // small-M shapes those paths leave behind.
 bool CanApplyMatMulNBitsGEMV(const Tensor* a, uint32_t N, uint32_t K,

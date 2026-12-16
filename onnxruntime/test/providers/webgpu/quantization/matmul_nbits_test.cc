@@ -481,7 +481,8 @@ TEST(WebGpuMatMulNBitsTest, GEMVDecodeRows) {
   for (int64_t M = 1; M <= 5; ++M) {
     // accuracy_level = 0 keeps DP4A out of the dispatch decision, and N = 40
     // keeps SmallMSimt (N >= 4096) out as well, isolating the GEMV dispatch.
-    RunMatMulNBitsGEMVTest({M, 512}, 40, M <= 4, M % 2 == 0, M % 3 == 0);
+    // The GEMV cap is 3: M = 4 stays on WideTile (kMinMForTileOptimization).
+    RunMatMulNBitsGEMVTest({M, 512}, 40, M <= 3, M % 2 == 0, M % 3 == 0);
   }
 }
 
@@ -489,13 +490,15 @@ TEST(WebGpuMatMulNBitsTest, GEMVTailsAndOptionalInputs) {
   RunMatMulNBitsGEMVTest({1, 514}, 41, true, true, true);   // K % 4 != 0 (scalar staging)
   RunMatMulNBitsGEMVTest({2, 516}, 37, true, true, false);  // N % BN != 0 (partial N tile), no zero points
   RunMatMulNBitsGEMVTest({1, 1024}, 33, true, false, true); // K == 2 * BK slab
-  RunMatMulNBitsGEMVTest({4, 1026}, 40, true, true, true, 32, 4, true);
+  RunMatMulNBitsGEMVTest({4, 1026}, 40, false, true, true, 32, 4, true);  // M = 4 stays on WideTile
 }
 
-TEST(WebGpuMatMulNBitsTest, GEMVBatchesAreNotMatrixRows) {
-  RunMatMulNBitsGEMVTest({2, 2, 512}, 40, true);   // shape[-2] = 2 rows per matrix, batch = 2
-  RunMatMulNBitsGEMVTest({1, 5, 512}, 40, false);  // shape[-2] = 5 rows > GEMV cap
-  RunMatMulNBitsGEMVTest({129, 2, 512}, 40, true); // batch = 129, rows = 2
+TEST(WebGpuMatMulNBitsTest, GEMVBatchesFlattenIntoRows) {
+  // B is shared across the batch dimension, so eligibility and tiling count
+  // flattened rows: batch * shape[-2], not shape[-2] alone.
+  RunMatMulNBitsGEMVTest({2, 1, 512}, 40, true);    // flattened rows = 2
+  RunMatMulNBitsGEMVTest({2, 2, 512}, 40, false);   // flattened rows = 4 > GEMV cap -> generic tile kernel
+  RunMatMulNBitsGEMVTest({129, 2, 512}, 40, false); // flattened rows = 258 -> generic tile kernel
 }
 
 TEST(WebGpuMatMulNBitsTest, GEMVFloat16) {

@@ -392,8 +392,11 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
   // This program is optimized for FP32/FP16 Block32 prefill.
   // Decode-shaped (small-M) projections that none of the specialized paths
   // above claimed go to the GEMV kernel. LoRA-fused calls are excluded: this
-  // kernel does not add the adapter contribution.
-  if (!has_qlora_down && !has_qlora_up && lora_b == nullptr &&
+  // kernel does not add the adapter contribution. Single-scale weights are
+  // excluded too: the GEMV assumes per-column block scales and a 16-byte
+  // packed-B component, which the shared-scale layout does not provide.
+  if (!single_scale_weights && !has_qlora_down && !has_qlora_up &&
+      lora_b == nullptr &&
       CanApplyMatMulNBitsGEMV(a, N, K, block_size, nbits, has_weight_idx_indirect,
                               override_M, context)) {
     return ApplyMatMulNBitsGEMV(a, b, scales, zero_points, bias, N, K, weight_index, context, y);
