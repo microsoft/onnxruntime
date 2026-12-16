@@ -1,6 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
-
+# CI firewall test - do not merge.
 
   if (onnxruntime_CUDA_MINIMAL)
     file(GLOB onnxruntime_providers_cuda_cc_srcs CONFIGURE_DEPENDS
