@@ -22,7 +22,7 @@ namespace onnxruntime {
 namespace test {
 
 #ifdef USE_WEBGPU
-// WebGPU chunked path (axis length > 2048, 2 <= k <= 256) and fallbacks. The reference orders by value with NaN
+// WebGPU chunked path (axis length > 2048, k <= 256) and fallbacks. The reference orders by value with NaN
 // above all numbers and -0 equal to +0, then by the lower index, like the CPU TopK. Non-NaN values must match bit
 // for bit, including the sign of zero.
 template <typename T>
@@ -124,6 +124,7 @@ static std::vector<float> WebGpuTopKData(size_t count, uint32_t seed, int levels
 TEST(TopKOperator, WebGpuChunkedDraftShape) {
   if (!DefaultWebGpuExecutionProvider()) GTEST_SKIP() << "WebGPU unavailable.";
   RunWebGpuTopKCase<float>({7, 248320}, -1, 16, 1, WebGpuTopKData(7 * 248320, 1, 0));
+  RunWebGpuTopKCase<float>({7, 248320}, -1, 1, 1, WebGpuTopKData(7 * 248320, 1, 0));
   RunWebGpuTopKCase<float>({2, 248320}, -1, 16, 1, WebGpuTopKData(2 * 248320, 2, 40));
   // The same maximum in many places, across chunk borders and at the k-th place.
   std::vector<float> rep = WebGpuTopKData(2 * 248320, 3, 50);

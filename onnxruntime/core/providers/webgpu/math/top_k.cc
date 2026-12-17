@@ -287,7 +287,11 @@ Status TopKChunkProgram::GenerateShaderCode(ShaderHelper& shader) const {
       << "}\n";
 
   auto& body = shader.MainFunctionBody();
-  body << "let row = workgroup_idx / uniforms.num_chunks;\n"
+  // A large dispatch spread over more dimensions has workgroups past the last one.
+  body << "if (workgroup_idx >= uniforms.total_workgroups) {\n"
+       << "  return;\n"
+       << "}\n"
+       << "let row = workgroup_idx / uniforms.num_chunks;\n"
        << "let chunk = workgroup_idx % uniforms.num_chunks;\n"
        << "let base = chunk * " << kChunk << "u;\n"
        << "let in_row = row * uniforms.in_len;\n";
@@ -400,15 +404,19 @@ static uint32_t NextPowerOf2(uint32_t v) {
   return v;
 }
 
-// The first merge level has the most workgroups. It must fit in one dispatch dimension, since the shader has no
-// row bound check and a dispatch spread over more dimensions would run extra workgroups past the last row.
-static bool UseChunkedTopK(ComputeContext& context, int64_t rows, int64_t cols, int64_t k) {
-  if (k < 2 || k > TopKChunkProgram::kMaxK || cols >= std::numeric_limits<int32_t>::max() ||
+// The chunked path needs 16 KiB of workgroup storage and four storage buffers. Its workgroups have kWorkgroup threads
+// and the input must fit in one binding.
+static bool UseChunkedTopK(ComputeContext& context, int64_t rows, int64_t cols, int64_t k, size_t element_size) {
+  if (k < 1 || k > TopKChunkProgram::kMaxK || cols >= std::numeric_limits<int32_t>::max() ||
       rows > std::numeric_limits<uint32_t>::max() / cols) {
     return false;
   }
-  const int64_t chunks = (cols + TopKChunkProgram::kChunk - 1) / TopKChunkProgram::kChunk;
-  return rows <= context.DeviceLimits().maxComputeWorkgroupsPerDimension / chunks;
+  const auto& limits = context.DeviceLimits();
+  return limits.maxComputeWorkgroupStorageSize >= 2 * TopKChunkProgram::kChunk * sizeof(uint32_t) &&
+         limits.maxComputeWorkgroupSizeX >= TopKChunkProgram::kWorkgroup &&
+         limits.maxComputeInvocationsPerWorkgroup >= TopKChunkProgram::kWorkgroup &&
+         limits.maxStorageBuffersPerShaderStage >= 4 &&
+         static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * element_size <= limits.maxStorageBufferBindingSize;
 }
 
 Status TopK::ComputeInternal(ComputeContext& context) const {
@@ -439,7 +447,7 @@ Status TopK::ComputeInternal(ComputeContext& context) const {
   TensorShape output_shape = input_shape;
   output_shape[onnxruntime::narrow<size_t>(axis)] = k;
 
-  if (k == 0 || output_shape.Size() == 0) {
+  if (output_shape.Size() == 0) {
     context.Output(0, output_shape);
     context.Output(1, output_shape);
     return Status::OK();
@@ -519,23 +527,20 @@ Status TopK::ComputeInternal(ComputeContext& context) const {
                               {static_cast<int32_t>(k)}});
 
     ORT_RETURN_IF_ERROR(context.RunProgram(program));
-  } else if (UseChunkedTopK(context, rows, cols, k)) {
+  } else if (UseChunkedTopK(context, rows, cols, k, input_tensor->DataType()->Size())) {
     // The chunked path takes about log(cols) / log(2048 / kp) dispatches, 2 for cols up to 2048 * 2048 / kp.
     constexpr uint32_t kChunk = TopKChunkProgram::kChunk;
     const uint32_t u_rows = static_cast<uint32_t>(rows);
     const uint32_t u_k = static_cast<uint32_t>(k);
-    const uint32_t kp = NextPowerOf2(u_k);
+    // k = 1 uses the kernel of k = 2.
+    const uint32_t kp = std::max(2u, NextPowerOf2(u_k));
     uint32_t in_len = static_cast<uint32_t>(cols);
     bool first = true;
-    // Every level keeps its own candidate buffers until the op returns.
-    InlinedVector<Tensor> cand_vals;
-    InlinedVector<Tensor> cand_idxs;
-    // Reserve so that push_back never reallocates. in_vals and in_idxs point at the previous level's entries,
-    // which a reallocation would move. Each level divides the candidates by at least 2048 / 256 = 8, so
-    // cols < 2^31 needs at most 11 levels.
-    constexpr size_t kMaxLevels = 32;
-    cand_vals.reserve(kMaxLevels);
-    cand_idxs.reserve(kMaxLevels);
+    // Levels write their candidates to two pairs of buffers in turn. Each level is smaller than the one before so the
+    // buffers made for the first two levels hold every later one.
+    Tensor cand_vals[2];
+    Tensor cand_idxs[2];
+    uint32_t level = 0;
     const Tensor* in_vals = effective_input;
     const Tensor* in_idxs = nullptr;
     while (true) {
@@ -547,12 +552,14 @@ Status TopK::ComputeInternal(ComputeContext& context) const {
       Tensor* out_vals = sort_values_out;
       Tensor* out_idxs = sort_indices_out;
       if (!last) {
-        const int64_t n = static_cast<int64_t>(u_rows) * num_chunks * kp;
-        ORT_RETURN_IF_NOT(cand_vals.size() < kMaxLevels, "TopK: too many levels");
-        cand_vals.push_back(context.CreateGPUTensor(input_tensor->DataType(), TensorShape{n}));
-        cand_idxs.push_back(context.CreateGPUTensor(DataTypeImpl::GetType<int32_t>(), TensorShape{n}));
-        out_vals = &cand_vals.back();
-        out_idxs = &cand_idxs.back();
+        const uint32_t slot = level % 2;
+        if (level < 2) {
+          const int64_t n = static_cast<int64_t>(u_rows) * num_chunks * kp;
+          cand_vals[slot] = context.CreateGPUTensor(input_tensor->DataType(), TensorShape{n});
+          cand_idxs[slot] = context.CreateGPUTensor(DataTypeImpl::GetType<int32_t>(), TensorShape{n});
+        }
+        out_vals = &cand_vals[slot];
+        out_idxs = &cand_idxs[slot];
       }
       TopKChunkProgram prog{kp, first, last, largest, is_fp16};
       prog.AddInput({in_vals, ProgramTensorMetadataDependency::TypeAndRank});
@@ -565,15 +572,16 @@ Status TopK::ComputeInternal(ComputeContext& context) const {
                      largest ? "largest" : "smallest", is_fp16 ? "fp16" : "fp32")
           .SetWorkgroupSize(TopKChunkProgram::kWorkgroup)
           .SetDispatchGroupSize(u_rows * num_chunks)
-          .AddUniformVariables({{in_len}, {num_chunks}, {u_k}});
+          .AddUniformVariables({{in_len}, {num_chunks}, {u_k}, {u_rows * num_chunks}});
       ORT_RETURN_IF_ERROR(context.RunProgram(prog));
       if (last) {
         break;
       }
-      in_vals = &cand_vals.back();
-      in_idxs = &cand_idxs.back();
+      in_vals = out_vals;
+      in_idxs = out_idxs;
       in_len = num_chunks * kp;
       first = false;
+      ++level;
     }
   } else {
     // Large path: multi-dispatch global-memory bitonic sort
