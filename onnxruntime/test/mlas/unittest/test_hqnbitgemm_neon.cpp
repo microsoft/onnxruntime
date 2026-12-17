@@ -735,6 +735,16 @@ class MlasNeonFp16DequantB8BitTest : public MlasTestBase {
   }
 };
 
+// The fp16 kernels use FEAT_FP16 instructions, so they must be unavailable on CPUs without it (e.g. Cortex-A53).
+TEST(NeonFp16QNBitGemm, AvailableOnlyWithFp16Acceleration) {
+  for (size_t blk_bit_width : {size_t{4}, size_t{8}}) {
+    for (size_t blk_len : {size_t{16}, size_t{32}, size_t{64}, size_t{128}, size_t{256}}) {
+      EXPECT_EQ(MlasIsQNBitGemmAvailable(blk_bit_width, blk_len, HQNBIT_CompFp16), MlasFp16AccelerationSupported())
+          << "blk_bit_width " << blk_bit_width << " blk_len " << blk_len;
+    }
+  }
+}
+
 static UNUSED_VARIABLE bool added_to_main = AddTestRegister([](bool is_short_execute) {
   size_t count = 0;
   if (is_short_execute) {
