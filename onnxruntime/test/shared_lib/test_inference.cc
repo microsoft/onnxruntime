@@ -8,6 +8,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -3082,6 +3083,28 @@ TEST(CApiTest, create_tensor_with_data_float16) {
   for (size_t i = 0; i < values_length; ++i) {
     ASSERT_NEAR(values[i], output_values[i], 1e-3);
   }
+}
+
+TEST(CApiTest, Float16ComparisonOperators) {
+  const Ort::Float16_t one(1.f);
+  const Ort::Float16_t two(2.f);
+  const Ort::Float16_t positive_zero(0.f);
+  const Ort::Float16_t negative_zero(-0.f);
+  const Ort::Float16_t nan(std::numeric_limits<float>::quiet_NaN());
+
+  EXPECT_TRUE(one == Ort::Float16_t(1.f));
+  EXPECT_FALSE(one != Ort::Float16_t(1.f));
+  EXPECT_TRUE(one != two);
+  EXPECT_TRUE(one < two);
+  EXPECT_FALSE(two < one);
+
+  // IEEE: zeros are equal regardless of sign, and NaN is unequal to and unordered with everything.
+  EXPECT_TRUE(positive_zero == negative_zero);
+  EXPECT_FALSE(negative_zero < positive_zero);
+  EXPECT_FALSE(nan == nan);
+  EXPECT_TRUE(nan != nan);
+  EXPECT_FALSE(nan < one);
+  EXPECT_FALSE(one < nan);
 }
 
 TEST(CApiTest, create_tensor_with_data_bfloat16) {
