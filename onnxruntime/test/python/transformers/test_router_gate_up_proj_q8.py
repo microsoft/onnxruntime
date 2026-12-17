@@ -173,7 +173,7 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
 
             # Compare at the same shape: a silent fallback must not satisfy the accuracy checks above.
             _, exact = exact_session.run(None, {"x": x.numpy()})
-            self.assertGreater(float(np.max(np.abs(act[:16] - exact))), 0.02)
+            self.assertGreater(float(np.max(np.abs(act - exact))), 0.02)
 
             repeated = x.repeat(7, 1)[:-1]
             repeated[-2, 3] = float("nan")
