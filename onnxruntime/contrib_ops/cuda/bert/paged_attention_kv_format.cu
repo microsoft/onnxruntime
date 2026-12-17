@@ -775,24 +775,7 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
       }
     }
 
-    float sum_e = 0.0f;
-#pragma unroll
-    for (int r = 0; r < R; ++r) sum_e += vals[r];
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sum_e += __shfl_xor_sync(0xffffffffu, sum_e, off);
-    const float mean_e = sum_e * (1.0f / static_cast<float>(HeadDim));
-    float var_e = 0.0f;
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-      const float diff = vals[r] - mean_e;
-      var_e = fmaf(diff, diff, var_e);
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) var_e += __shfl_xor_sync(0xffffffffu, var_e, off);
-    const float rho = fmaxf(sqrtf(var_e * (1.0f / static_cast<float>(HeadDim))), 1e-12f);
-    const __half a_h = KvCptcFp16Scale(rho * 0.5f);
-    const float a_rep = __half2float(a_h);
-    const float inv_a = a_rep > 0.0f ? (1.0f / a_rep) : 0.0f;
+    const auto [a_h, inv_a] = KvCptcResidualScale(vals);
 #pragma unroll
     for (int r = 0; r < R; ++r) w_norm[lane + 32 * r] = KvCptcNormalizeResidual(vals[r], inv_a);
     __syncwarp();
@@ -1016,28 +999,12 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   for (int t = warp; t < 16; t += kWarps) {
     const __nv_bfloat16* row_bf = sBlock + t * HeadDim;
     float e[R];
-    float sum_e = 0.0f;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const int d = lane + 32 * r;
       e[r] = __bfloat162float(row_bf[d]) - sMuHat[d];
-      sum_e += e[r];
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sum_e += __shfl_xor_sync(0xffffffffu, sum_e, off);
-    const float mean_e = sum_e * (1.0f / static_cast<float>(HeadDim));
-    float var_e = 0.0f;
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-      const float diff = e[r] - mean_e;
-      var_e = fmaf(diff, diff, var_e);
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) var_e += __shfl_xor_sync(0xffffffffu, var_e, off);
-    const float rho = fmaxf(sqrtf(var_e * (1.0f / static_cast<float>(HeadDim))), 1e-12f);
-    const __half a_h = KvCptcFp16Scale(rho * 0.5f);
-    const float a_rep = __half2float(a_h);
-    const float inv_a = a_rep > 0.0f ? (1.0f / a_rep) : 0.0f;
+    const auto [a_h, inv_a] = KvCptcResidualScale(e);
     if (lane == 0) *reinterpret_cast<__half*>(side0 + static_cast<int64_t>(t) * row_stride) = a_h;
 #pragma unroll
     for (int r = 0; r < R; ++r) w_norm[lane + 32 * r] = KvCptcNormalizeResidual(e[r], inv_a);
@@ -1319,11 +1286,11 @@ __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
   }
 }
 
-template <typename T>
+template <typename T, typename SinkT>
 __global__ void KvFormatPagedDecodeMergeKernel(const float* __restrict__ partial_out,
                                                const float* __restrict__ partial_max,
                                                const float* __restrict__ partial_sum,
-                                               const T* __restrict__ head_sink,
+                                               const SinkT* __restrict__ head_sink,
                                                T* __restrict__ output,
                                                int token_count,
                                                int num_heads,
@@ -1828,8 +1795,12 @@ Status LaunchKvFormatRhtHeads(bool is_bf16, const void* src, void* dst,
         static_cast<const __nv_bfloat16*>(src), static_cast<__nv_bfloat16*>(dst), total_heads, head_dim, inverse, stream,
         heads_per_token, src_stride));
   }
-  return CUDA_CALL(LaunchKvRhtHeads<half>(
-      static_cast<const half*>(src), static_cast<half*>(dst), total_heads, head_dim, inverse, stream,
+  if (inverse) {
+    return CUDA_CALL(LaunchKvRhtHeads(
+        static_cast<const float*>(src), static_cast<half*>(dst), total_heads, head_dim, inverse, stream));
+  }
+  return CUDA_CALL(LaunchKvRhtHeads(
+      static_cast<const half*>(src), static_cast<float*>(dst), total_heads, head_dim, inverse, stream,
       heads_per_token, src_stride));
 }
 
@@ -1945,12 +1916,12 @@ Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
   return CUDA_CALL(cudaGetLastError());
 }
 
-template <typename T>
+template <typename T, typename SinkT = T>
 Status LaunchKvFormatPagedDecodeTyped(const T* query,
                                       const KvTieredSet& pools,
                                       const float* k_static_scale,
                                       const float* v_static_scale,
-                                      const T* head_sink,
+                                      const SinkT* head_sink,
                                       const int32_t* block_table,
                                       const int32_t* cumulative_seqlens_q,
                                       const int32_t* cumulative_seqlens_kv,
@@ -1975,7 +1946,7 @@ Status LaunchKvFormatPagedDecodeTyped(const T* query,
 
   const dim3 merge_grid(params.token_count, params.num_heads);
   const int merge_threads = std::min(256, ((params.head_size + 31) / 32) * 32);
-  KvFormatPagedDecodeMergeKernel<T><<<merge_grid, merge_threads, 0, stream>>>(
+  KvFormatPagedDecodeMergeKernel<T, SinkT><<<merge_grid, merge_threads, 0, stream>>>(
       partial_out, partial_max, partial_sum, head_sink, output,
       params.token_count, params.num_heads, params.head_size, num_splits, params.sink_per_token);
   return CUDA_CALL(cudaGetLastError());
@@ -2004,6 +1975,13 @@ Status LaunchKvFormatPagedDecode(bool is_bf16,
         static_cast<const __nv_bfloat16*>(head_sink), block_table, cumulative_seqlens_q,
         cumulative_seqlens_kv, sequence_validity, params, num_splits,
         partial_out, partial_max, partial_sum, static_cast<__nv_bfloat16*>(output), stream);
+  }
+  if (IsCptcSideCodec(params.k_rt.codec)) {
+    return LaunchKvFormatPagedDecodeTyped<float, half>(
+        static_cast<const float*>(query), pools, k_static_scale, v_static_scale,
+        static_cast<const half*>(head_sink), block_table, cumulative_seqlens_q,
+        cumulative_seqlens_kv, sequence_validity, params, num_splits,
+        partial_out, partial_max, partial_sum, static_cast<float*>(output), stream);
   }
   return LaunchKvFormatPagedDecodeTyped<half>(
       static_cast<const half*>(query), pools, k_static_scale, v_static_scale,

@@ -168,6 +168,7 @@ Status LaunchKvFormatAppend(bool is_bf16,
 Status LaunchKvFormatRotateHeads(bool is_bf16, const void* src, void* dst,
                                  int64_t total_heads, int32_t head_dim, cudaStream_t stream);
 
+// FP16 activation paths use FP32 on the rotated side of the transform.
 Status LaunchKvFormatRhtHeads(bool is_bf16, const void* src, void* dst,
                               int64_t total_heads, int32_t head_dim, bool inverse, cudaStream_t stream,
                               int heads_per_token = 0, int src_stride = 0);
@@ -179,6 +180,7 @@ Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
 Status LaunchKvPoisonOutputIfFlagged(bool is_bf16, void* output, int64_t elements, const int32_t* err_flag,
                                      int32_t* host_err_flag, cudaStream_t stream);
 
+// For FP16 CPTC, rotated query/current K/V and output are FP32, but the optional sink remains FP16.
 Status LaunchKvFormatPagedDecode(bool is_bf16,
                                  const void* query,
                                  const KvTieredSet& pools,

@@ -2400,12 +2400,14 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
     return finish_window();
   }
 
+  const bool wide_cptc = is_cptc && !kIsBf16;
+  const size_t rotated_element_bytes = wide_cptc ? sizeof(float) : sizeof(T);
   IAllocatorUniquePtr<void> cptc_key_buf, cptc_value_buf;
   if (is_cptc) {
     // Read the new chunk directly. Sealing before attention could mix future tokens
     // into the reconstructed rows of a partially visible sub-block.
     const int64_t heads = static_cast<int64_t>(token_count) * kv_num_heads_;
-    const size_t bytes = SafeInt<size_t>(heads) * head_size * sizeof(T);
+    const size_t bytes = SafeInt<size_t>(heads) * head_size * rotated_element_bytes;
     cptc_key_buf = GetScratchBuffer<void>(bytes, GetComputeStream(context));
     cptc_value_buf = GetScratchBuffer<void>(bytes, GetComputeStream(context));
     ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(kIsBf16, k_ptr, cptc_key_buf.get(), heads, head_size, false,
@@ -2419,7 +2421,7 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   // Rotate Q if K is Hadamard- or RHT-rotated (exact because R is orthogonal); the fused prologue already did.
   IAllocatorUniquePtr<void> q_rot_buf;
   if ((p.k_rt.rotate_hadamard || p.k_rt.rotate_rht) && !fused_dynamic) {
-    q_rot_buf = GetScratchBuffer<void>(sizeof(T) * static_cast<size_t>(token_count) * hidden_size,
+    q_rot_buf = GetScratchBuffer<void>(rotated_element_bytes * static_cast<size_t>(token_count) * hidden_size,
                                        GetComputeStream(context));
     if (p.k_rt.rotate_rht) {
       ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(
@@ -2498,6 +2500,11 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
 
   // Compute split count and launch split-KV decode/attention + LSE merge.
   p.max_kv_len = max_kv_len_bound;
+  IAllocatorUniquePtr<float> cptc_output;
+  if (wide_cptc) {
+    cptc_output = GetScratchBuffer<float>(SafeInt<size_t>(token_count) * hidden_size, GetComputeStream(context));
+  }
+  void* rotated_output = wide_cptc ? cptc_output.get() : output->MutableDataRaw();
   if (optimized_relative) {
     RelPagedAttentionParams rp{};
     rp.batch_size = batch_size;
@@ -2533,7 +2540,7 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         head_sink ? head_sink->DataRaw() : nullptr,
         attn_bt, active_cu_q, cu_kv_buf.get(), active_valid, p, num_splits,
         partial_out.get(), partial_max.get(), partial_sum.get(),
-        output->MutableDataRaw(), cuda_stream));
+        rotated_output, cuda_stream));
   }
 
   if (rel_query != nullptr) {
@@ -2553,7 +2560,7 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   // Inverse Hadamard / RHT rotation on output if V is rotated.
   if (p.v_rt.rotate_rht) {
     ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(
-        kIsBf16, output->DataRaw(), output->MutableDataRaw(),
+        kIsBf16, rotated_output, output->MutableDataRaw(),
         static_cast<int64_t>(token_count) * num_heads_, head_size, /*inverse=*/true, cuda_stream));
   } else if (p.v_rt.rotate_hadamard) {
     ORT_RETURN_IF_ERROR(LaunchKvFormatRotateHeads(

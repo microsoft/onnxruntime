@@ -485,29 +485,12 @@ __global__ void __launch_bounds__(128, 2) DsaCptcSealBlocksKernel(
   for (int t = warp; t < kDsaCptcBlockSize; t += 4) {
     const __nv_bfloat16* row_bf = sBlock + t * kHeadDim;
     float e[R];
-    float sum_e = 0.0f;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const int d = lane + 32 * r;
       e[r] = __bfloat162float(row_bf[d]) - sMuHat[d];
-      sum_e += e[r];
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sum_e += __shfl_xor_sync(0xffffffffu, sum_e, off);
-    const float mean_e = sum_e * (1.0f / static_cast<float>(kHeadDim));
-
-    float var_e = 0.0f;
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-      const float diff = e[r] - mean_e;
-      var_e = fmaf(diff, diff, var_e);
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) var_e += __shfl_xor_sync(0xffffffffu, var_e, off);
-    const float rho = fmaxf(sqrtf(var_e * (1.0f / static_cast<float>(kHeadDim))), 1e-12f);
-    const __half a_h = KvCptcFp16Scale(rho * 0.5f);
-    const float a_rep = __half2float(a_h);
-    const float inv_a = a_rep > 0.0f ? (1.0f / a_rep) : 0.0f;
+    const auto [a_h, inv_a] = KvCptcResidualScale(e);
     if (lane == 0) {
       a_dst[t] = a_h;
     }
@@ -801,29 +784,12 @@ __global__ void __launch_bounds__(32 * kWarps, 1) DsaCptcSealBlocks2BitKernel(
   for (int t = warp; t < kDsaCptcBlockSize; t += kWarps) {
     const __nv_bfloat16* row_bf = sBlock + t * kHeadDim;
     float e[R];
-    float sum_e = 0.0f;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const int d = lane + 32 * r;
       e[r] = __bfloat162float(row_bf[d]) - sMuHat[d];
-      sum_e += e[r];
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sum_e += __shfl_xor_sync(0xffffffffu, sum_e, off);
-    const float mean_e = sum_e * (1.0f / static_cast<float>(kHeadDim));
-
-    float var_e = 0.0f;
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-      const float diff = e[r] - mean_e;
-      var_e = fmaf(diff, diff, var_e);
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) var_e += __shfl_xor_sync(0xffffffffu, var_e, off);
-    const float rho = fmaxf(sqrtf(var_e * (1.0f / static_cast<float>(kHeadDim))), 1e-12f);
-    const __half a_h = KvCptcFp16Scale(rho * 0.5f);
-    const float a_rep = __half2float(a_h);
-    const float inv_a = a_rep > 0.0f ? (1.0f / a_rep) : 0.0f;
+    const auto [a_h, inv_a] = KvCptcResidualScale(e);
     if (lane == 0) {
       a_dst[t] = a_h;
     }

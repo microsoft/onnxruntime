@@ -149,6 +149,21 @@ __device__ __forceinline__ __half KvCptcFp16Scale(float scale) {
   return __float2half_rn(fminf(scale, 65504.0f));
 }
 
+template <int Columns>
+__device__ __forceinline__ KvFp16ScaleParams KvCptcResidualScale(const float (&residual)[Columns]) {
+  // The decoder has no per-row mean, so the scale must include any DC component of the residual.
+  float sum_squares = 0.0f;
+#pragma unroll
+  for (int r = 0; r < Columns; ++r) sum_squares = fmaf(residual[r], residual[r], sum_squares);
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum_squares += __shfl_xor_sync(0xffffffffu, sum_squares, offset);
+  }
+  const __half scale = KvCptcFp16Scale(0.5f * sqrtf(sum_squares * (1.0f / (32 * Columns))));
+  const float rounded = __half2float(scale);
+  return {scale, rounded > 0.0f ? 1.0f / rounded : 0.0f};
+}
+
 __device__ __forceinline__ int KvCptcQuantizeMean(float mean, float inv_scale) {
   return inv_scale > 0.0f ? __float2int_rn(fminf(7.0f, fmaxf(-8.0f, mean * inv_scale))) + 8 : 8;
 }
@@ -365,8 +380,8 @@ __device__ __forceinline__ void KvRhtInverseWarp(float (&v)[HeadDim / 32], int l
   KvApplyRhtSignsWarp<HeadDim>(v, lane);
 }
 
-template <typename T, int HeadDim, bool kInverse>
-__global__ void KvRhtHeadsKernel(const T* src, T* dst, int64_t total_heads,
+template <typename T, typename U, int HeadDim, bool kInverse>
+__global__ void KvRhtHeadsKernel(const T* src, U* dst, int64_t total_heads,
                                  int heads_per_token, int src_stride) {
   constexpr int R = HeadDim / 32;
   const int64_t head = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5);
@@ -375,7 +390,7 @@ __global__ void KvRhtHeadsKernel(const T* src, T* dst, int64_t total_heads,
 
   const T* s = src + (src_stride == 0 ? head * HeadDim
                                       : (head / heads_per_token) * src_stride + (head % heads_per_token) * HeadDim);
-  T* d = dst + head * HeadDim;
+  U* d = dst + head * HeadDim;
   float v[R];
 #pragma unroll
   for (int r = 0; r < R; ++r) v[r] = static_cast<float>(s[lane + 32 * r]);
@@ -385,11 +400,11 @@ __global__ void KvRhtHeadsKernel(const T* src, T* dst, int64_t total_heads,
     KvRhtForwardWarp<HeadDim>(v, lane);
   }
 #pragma unroll
-  for (int r = 0; r < R; ++r) d[lane + 32 * r] = static_cast<T>(v[r]);
+  for (int r = 0; r < R; ++r) d[lane + 32 * r] = static_cast<U>(v[r]);
 }
 
-template <typename T>
-inline cudaError_t LaunchKvRhtHeads(const T* src, T* dst, int64_t total_heads, int32_t head_dim,
+template <typename T, typename U>
+inline cudaError_t LaunchKvRhtHeads(const T* src, U* dst, int64_t total_heads, int32_t head_dim,
                                     bool inverse, cudaStream_t stream, int heads_per_token = 0, int src_stride = 0) {
   if (total_heads <= 0) return cudaSuccess;
   constexpr int kWarpsPerBlock = 8;
@@ -398,9 +413,9 @@ inline cudaError_t LaunchKvRhtHeads(const T* src, T* dst, int64_t total_heads, i
   auto launch = [&](auto hd_tag) {
     constexpr int kHD = decltype(hd_tag)::value;
     if (inverse) {
-      KvRhtHeadsKernel<T, kHD, true><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads, heads_per_token, src_stride);
+      KvRhtHeadsKernel<T, U, kHD, true><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads, heads_per_token, src_stride);
     } else {
-      KvRhtHeadsKernel<T, kHD, false><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads, heads_per_token, src_stride);
+      KvRhtHeadsKernel<T, U, kHD, false><<<blocks, kThreads, 0, stream>>>(src, dst, total_heads, heads_per_token, src_stride);
     }
   };
   switch (head_dim) {

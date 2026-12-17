@@ -3184,14 +3184,13 @@ Status LaunchDynamicSparseAttention(
       auto launch_cptc_append_seal = [&](auto hd_tag) -> Status {
         constexpr int kHD = decltype(hd_tag)::value;
         constexpr size_t kSealSmem = dsa_cptc::SealBlocksSharedBytes<kHD>();
-        constexpr size_t kSeal2Smem4 = dsa_cptc::SealBlocks2BitSharedBytes<kHD, 4>();
-        constexpr size_t kSeal2Smem2 = dsa_cptc::SealBlocks2BitSharedBytes<kHD, 2>();
         const size_t max_optin_smem = static_cast<size_t>(
             std::max<size_t>(device_prop.sharedMemPerBlock, device_prop.sharedMemPerBlockOptin));
         auto launch_seal_2bit = [&](auto from_prefill_tag, auto dual_role_tag, const dim3& grid,
                                     const __nv_bfloat16* rot_k, const __nv_bfloat16* rot_v) -> Status {
           constexpr bool kFromPrefill = decltype(from_prefill_tag)::value;
           constexpr bool kDualRole = decltype(dual_role_tag)::value;
+          constexpr size_t kSeal2Smem4 = dsa_cptc::SealBlocks2BitSharedBytes<kHD, 4>();
           if (kSeal2Smem4 <= max_optin_smem) {
             auto seal_2b = dsa_cptc::DsaCptcSealBlocks2BitKernel<kHD, kFromPrefill, 4, kDualRole>;
             CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
@@ -3202,6 +3201,7 @@ Status LaunchDynamicSparseAttention(
                 reinterpret_cast<uint8_t*>(data.key_side), reinterpret_cast<uint8_t*>(data.value_side),
                 data.seqlens_k, parameters.sequence_length, parameters.kv_num_heads, parameters.cache_capacity);
           } else {
+            constexpr size_t kSeal2Smem2 = dsa_cptc::SealBlocks2BitSharedBytes<kHD, 2>();
             auto seal_2b = dsa_cptc::DsaCptcSealBlocks2BitKernel<kHD, kFromPrefill, 2, kDualRole>;
             CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
                 seal_2b, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSeal2Smem2)));

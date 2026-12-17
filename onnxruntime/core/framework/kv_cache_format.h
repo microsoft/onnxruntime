@@ -450,11 +450,11 @@ inline bool ParseLogicalType(std::string_view s, KvLogicalType& out) {
   return false;
 }
 
-// Scale dtype of the implemented codec for a quantized element type and granularity: fp8 per-(token, head) and
-// int8 per-group use fp16 scales (fp8_token_head, int8_g64); other non-group int8/int4/fp8 granularities use fp32.
+// CPTC, fp8 per-(token, head), and int8 per-group use fp16 scales. Other non-group int8/int4/fp8 use fp32.
 inline void UseImplementedScaleType(KvFormat& f) {
   const KvLogicalType lt = f.element;
-  if ((lt == KvLogicalType::kFloat8E4M3FN && f.scale.granularity == KvQuantGranularity::kPerTokenHead) ||
+  if (f.encoding == KvEncoding::kCptc ||
+      (lt == KvLogicalType::kFloat8E4M3FN && f.scale.granularity == KvQuantGranularity::kPerTokenHead) ||
       (lt == KvLogicalType::kInt8 && f.scale.granularity == KvQuantGranularity::kPerGroup)) {
     f.scale.type = kDataTypeFloat16;
   } else if ((lt == KvLogicalType::kInt8 || lt == KvLogicalType::kInt4 || lt == KvLogicalType::kFloat8E4M3FN ||
