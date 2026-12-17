@@ -482,9 +482,15 @@ Status Conv<T, Layout>::UpdateState(OpKernelContext* context, bool bias_expected
                                                                           dilations.end()),
                                                      bias_expected, fuse_bias, fuse_act, w_in_nhwc, use_tf32));
       if (s_.cached_conv_plans.insert(plan_key, s_.conv_plan)) {
-        LOGS_DEFAULT(VERBOSE) << "Conv node " << CudaKernel::Node().Name()
-                              << " evicted a cuDNN frontend plan from its cache (capacity "
-                              << this->GetConvPlanCacheSize() << ").";
+        const auto message = MakeString("Conv node ", CudaKernel::Node().Name(),
+                                        " evicted a cuDNN frontend plan from its cache (capacity ",
+                                        this->GetConvPlanCacheSize(), ").");
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+        const auto logger = context->GetLogger();
+        ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, message.c_str());
+#else
+        LOGS(context->Logger(), VERBOSE) << message;
+#endif
       }
     }
     s_.workspace_bytes = s_.conv_plan->workspace_bytes;

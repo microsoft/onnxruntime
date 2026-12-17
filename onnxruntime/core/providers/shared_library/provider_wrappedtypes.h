@@ -1350,6 +1350,8 @@ struct OpKernelContext final {
 #endif
   int OutputCount() const { return g_host->OpKernelContext__OutputCount(this); }
 
+  const logging::Logger& Logger() const { return g_host->OpKernelContext__Logger(this); }
+
   Status GetTempSpaceAllocator(AllocatorPtr* output) const { return g_host->OpKernelContext__GetTempSpaceAllocator(this, output); }
 
   Status GetTempSpaceCPUAllocator(AllocatorPtr* output) const { return g_host->OpKernelContext__GetTempSpaceCPUAllocator(this, output); }

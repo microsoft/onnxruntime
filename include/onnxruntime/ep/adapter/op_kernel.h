@@ -180,6 +180,9 @@ struct OpKernelContext {
   int OutputCount() const {
     return static_cast<int>(output_tensors_.size());
   }
+  Ort::Logger GetLogger() const {
+    return context_.GetLogger();
+  }
   bool GetUseDeterministicCompute() const {
     // TODO(fs-eire): Implement GetUseDeterministicCompute().
     // if (CurrentOrtApiVersion() >= 25) {
