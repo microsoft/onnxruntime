@@ -44,8 +44,16 @@ class GraphTransformer {
 
   virtual bool ShouldOnlyApplyOnce() const { return false; }
 
-  /** Returns true if this transformer preserves valid graph edges and NodeArg types/shapes so that
-      Graph::Resolve() can be deferred to the end of the current GraphTransformerManager step. */
+  /** Returns true if Graph::Resolve() can be deferred to the end of the current GraphTransformerManager step
+      after this transformer modifies the graph.
+
+      A transformer should only return true when ALL of the following hold:
+      1. It leaves all graph edges and topological connectivity valid (unlike transformers that rely on
+         Graph::Resolve() to rebuild connections).
+      2. It preserves valid types and shapes on all modified/output NodeArgs (e.g., by reusing existing
+         NodeArgs rather than introducing untyped/unshaped ones).
+      3. No subsequent transformer in the same step depends on OpSchema / SinceVersion() being bound on
+         any newly added nodes before the end-of-step Graph::Resolve() runs. */
   virtual bool CanDeferGraphResolve() const { return false; }
 
   /** Returns true if modifications made by this transformer may expose new opportunities for earlier
