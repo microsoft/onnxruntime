@@ -7,9 +7,9 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import ExitStack
 from pathlib import Path
-from unittest import mock
 
 _TEST_DIR = Path(__file__).resolve().parent
 _CACHE_PATH = _TEST_DIR / "onnxruntime" / "training" / "ort_triton" / "_cache.py"
@@ -24,7 +24,7 @@ class TestPyCodeCache(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         temp_dir = stack.enter_context(tempfile.TemporaryDirectory())
-        stack.enter_context(mock.patch.object(tempfile, "tempdir", temp_dir))
+        stack.enter_context(unittest.mock.patch.object(tempfile, "tempdir", temp_dir))
 
     def _load_cache(self, name):
         # Import the standalone cache without requiring the training extension or Triton.
@@ -44,7 +44,9 @@ class TestPyCodeCache(unittest.TestCase):
 
     def test_load_uses_generated_source_and_preserves_introspection(self):
         cache = self._load_cache("ort_triton_cache_test")
-        with mock.patch.object(cache, "open", create=True, side_effect=AssertionError("cache source was reopened")):
+        with unittest.mock.patch.object(
+            cache, "open", create=True, side_effect=AssertionError("cache source was reopened")
+        ):
             module = cache.PyCodeCache.load(_SOURCE)
             self.assertIs(cache.PyCodeCache.load(_SOURCE), module)
 
