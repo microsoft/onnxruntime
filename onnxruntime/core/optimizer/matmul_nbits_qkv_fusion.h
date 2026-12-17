@@ -31,6 +31,12 @@ class MatMulNBitsQkvFusion : public GraphTransformer {
       : GraphTransformer("MatMulNBitsQkvFusion", compatible_execution_providers),
         enable_qlora_fusion_(enable_qlora_fusion) {}
 
+  bool ShouldOnlyApplyOnce() const override { return true; }
+
+  bool CanDeferGraphResolve() const override { return true; }
+
+  bool ShouldTriggerAnotherStep() const override { return false; }
+
  private:
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
 

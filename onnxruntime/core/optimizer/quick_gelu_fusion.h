@@ -15,6 +15,8 @@ class QuickGeluFusion : public GraphTransformer {
   QuickGeluFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("QuickGeluFusion", compatible_execution_providers) {}
 
+  bool ShouldTriggerAnotherStep() const override { return false; }
+
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
 };
 

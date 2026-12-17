@@ -414,8 +414,6 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       transformers.emplace_back(std::make_unique<MatMulIntegerToFloatFusion>(cpu_dml_eps));
       transformers.emplace_back(std::make_unique<DynamicQuantizeMatMulFusion>(cpu_ep));
 
-      transformers.emplace_back(std::make_unique<ConvActivationFusion>(cpu_js_webgpu_eps));
-
       transformers.emplace_back(std::make_unique<GeluFusion>(cpu_cuda_dml_webgpu_eps, level));
       transformers.emplace_back(std::make_unique<LayerNormFusion>(cpu_cuda_dml_webgpu_eps, level));
       transformers.emplace_back(std::make_unique<SimplifiedLayerNormFusion>(cpu_cuda_eps));
@@ -442,9 +440,10 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       transformers.emplace_back(std::make_unique<MatMulAddFusion>(no_limit_empty_ep_list, false));
       transformers.emplace_back(std::make_unique<SkipLayerNormFusion>(cpu_cuda_dml_js_webgpu_eps));
       transformers.emplace_back(std::make_unique<BiasSkipLayerNormFusion>(cpu_cuda_dml_js_webgpu_eps));
-      // Expose pre-opset-20 tanh GELU to ConvActivationFusion on WebGPU.
+      // Expose pre-opset-20 tanh GELU and QuickGelu to ConvActivationFusion on WebGPU in Step 1.
       transformers.emplace_back(std::make_unique<FastGeluFusion>(cpu_cuda_dml_webgpu_eps));
       transformers.emplace_back(std::make_unique<QuickGeluFusion>(cpu_cuda_dml_js_webgpu_eps));
+      transformers.emplace_back(std::make_unique<ConvActivationFusion>(cpu_js_webgpu_eps));
       transformers.emplace_back(std::make_unique<SwiGluFusion>(cuda_eps));
 
       // GeluApproximation has side effects which may change results. It needs to be manually enabled,

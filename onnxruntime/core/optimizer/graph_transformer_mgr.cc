@@ -44,6 +44,8 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
                           << " for level " << static_cast<int>(level) << " started.";
 
     bool graph_changed = false;
+    bool trigger_another_step = false;
+    bool resolve_pending = false;
     for (const auto& transformer : transformers->second) {
       if (step > 0 && transformer->ShouldOnlyApplyOnce()) {
         LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
@@ -52,12 +54,25 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
       }
 
       bool modified = false;
+      const bool defer_resolve = transformer->CanDeferGraphResolve();
       LOGS(logger, VERBOSE) << "Applying graph transformer " << transformer->Name()
                             << " on step " << (step + 1) << ".";
-      ORT_RETURN_IF_ERROR(transformer->Apply(graph, modified, logger));
-      graph_changed = graph_changed || modified;
-      _is_graph_modified = _is_graph_modified || modified;
+      ORT_RETURN_IF_ERROR(transformer->Apply(graph, modified, logger, defer_resolve));
+      if (modified) {
+        graph_changed = true;
+        _is_graph_modified = true;
+        if (transformer->ShouldTriggerAnotherStep()) {
+          trigger_another_step = true;
+        }
+        resolve_pending = defer_resolve;
+      }
     }
+
+#if !defined(ORT_MINIMAL_BUILD)
+    if (resolve_pending) {
+      ORT_RETURN_IF_ERROR(graph.Resolve());
+    }
+#endif
 
     LOGS(logger, VERBOSE) << "Graph transformer step " << (step + 1) << " of " << steps_
                           << " for level " << static_cast<int>(level)
@@ -66,6 +81,12 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
     if (!graph_changed) {
       LOGS(logger, VERBOSE) << "Stopping graph transformer iteration for level " << static_cast<int>(level)
                             << " after step " << (step + 1) << " because the graph was not modified.";
+      break;
+    }
+
+    if (!trigger_another_step) {
+      LOGS(logger, VERBOSE) << "Stopping graph transformer iteration for level " << static_cast<int>(level)
+                            << " after step " << (step + 1) << " because no further step is needed.";
       break;
     }
   }

@@ -41,7 +41,18 @@ class GraphTransformer {
   */
   Status Apply(Graph& graph, bool& modified, const logging::Logger& logger) const;
 
+  /** Apply the in-place transformation, optionally deferring Graph::Resolve() when modified. */
+  Status Apply(Graph& graph, bool& modified, const logging::Logger& logger, bool defer_resolve) const;
+
   virtual bool ShouldOnlyApplyOnce() const { return false; }
+
+  /** Returns true if this transformer preserves valid graph edges and NodeArg types/shapes so that
+      Graph::Resolve() can be deferred to the end of the current GraphTransformerManager step. */
+  virtual bool CanDeferGraphResolve() const { return false; }
+
+  /** Returns true if modifications made by this transformer may expose new opportunities for earlier
+      transformers in the same level and therefore should trigger another fixpoint step. */
+  virtual bool ShouldTriggerAnotherStep() const { return true; }
 
  protected:
   /** Helper method to call ApplyImpl on any subgraphs in the Node. */
