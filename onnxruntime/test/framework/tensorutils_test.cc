@@ -1342,6 +1342,36 @@ TEST_F(HuggingFaceCachePathValidationTest, ExternalDataOutsideModelDirectoryReje
   }
 }
 
+TEST_F(HuggingFaceCachePathValidationTest, SharedShardFileFromAnotherRepoRejected) {
+  const std::string victim_hash = "28" + std::string(62, 'c');
+  const auto victim_blob = hub_dir_ / "blobs" / victim_hash.substr(0, 2) / victim_hash;
+  std::filesystem::create_directories(victim_blob.parent_path());
+  WriteFile(victim_blob, "VICTIM-PRIVATE-WEIGHTS");
+
+  const auto other_repo_dir = hub_dir_ / "models--other--repo";
+  std::filesystem::create_directories(other_repo_dir / "blobs");
+  const auto other_repo_blob = other_repo_dir / "blobs" / "other_repo_etag";
+  CreateRelativeSymlink(victim_blob, other_repo_blob);
+
+  // These leaf symlinks pass the snapshot containment and blob-store checks, but neither is bound to this
+  // repository's own blobs/ entry.
+  const auto direct_shared_link = model_dir_ / "direct_shared.bin";
+  const auto other_repo_link = model_dir_ / "other_repo.bin";
+  try {
+    CreateRelativeSymlink(victim_blob, direct_shared_link);
+    CreateRelativeSymlink(other_repo_blob, other_repo_link);
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping cross-repository symlink test: " << e.what();
+  }
+
+  for (const auto* external_data_path : {"direct_shared.bin", "other_repo.bin"}) {
+    SCOPED_TRACE(external_data_path);
+    Status status = utils::ValidateExternalDataPath(model_path_, external_data_path);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
+  }
+}
+
 TEST_F(HuggingFaceCachePathValidationTest, DanglingModelSymlinkRejected) {
   std::filesystem::remove(model_path_);
   CreateRelativeSymlink(repo_dir_ / "blobs" / "missing_model_etag", model_path_);

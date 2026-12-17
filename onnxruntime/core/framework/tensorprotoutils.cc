@@ -527,6 +527,61 @@ static bool IsInHuggingFaceCacheBlobStores(const std::filesystem::path& model_di
   return false;
 }
 
+// Checks that a file in a Hugging Face snapshot is a symlink whose first-hop target is in that repository's
+// repo-local blobs/ directory and whose resolved target is the supplied file.
+static Status IsHuggingFaceSnapshotFileBoundToRepoBlob(const std::filesystem::path& model_dir_canonical,
+                                                       const std::filesystem::path& snapshot_file_path,
+                                                       const std::filesystem::path& target_canonical,
+                                                       bool& is_bound) {
+  is_bound = false;
+
+  for (auto revision_dir = model_dir_canonical; revision_dir.has_relative_path();) {
+    if (!revision_dir.filename().empty()) {
+      const auto snapshots_dir = revision_dir.parent_path();
+      const auto repo_dir = snapshots_dir.parent_path();
+      if (snapshots_dir.filename() == ORT_TSTR("snapshots") &&
+          IsHuggingFaceCacheRepoFolderName(repo_dir.filename())) {
+        std::error_code ec;
+        if (!std::filesystem::is_symlink(snapshot_file_path, ec) || ec) {
+          return Status::OK();
+        }
+
+        const auto link_target = std::filesystem::read_symlink(snapshot_file_path, ec);
+        if (ec) {
+          return Status::OK();
+        }
+
+        std::filesystem::path repo_blobs_dir;
+        ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(repo_dir / ORT_TSTR("blobs"), repo_blobs_dir));
+
+        std::filesystem::path snapshot_parent_canonical;
+        ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(snapshot_file_path.parent_path(), snapshot_parent_canonical));
+        std::filesystem::path first_hop =
+            link_target.is_absolute()
+                ? link_target.lexically_normal()
+                : (snapshot_parent_canonical / link_target).lexically_normal();
+
+        if (!HasStrictPathComponentPrefix(repo_blobs_dir, first_hop)) {
+          return Status::OK();
+        }
+
+        std::filesystem::path first_hop_canonical;
+        ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(first_hop, first_hop_canonical));
+        is_bound = first_hop_canonical == target_canonical;
+        return Status::OK();
+      }
+    }
+
+    const auto parent = revision_dir.parent_path();
+    if (parent == revision_dir) {
+      break;
+    }
+    revision_dir = parent;
+  }
+
+  return Status::OK();
+}
+
 // Validates Hugging Face Hub shared/repo-local blob store access for both pre-open and opened-file validation:
 //   1. `model_dir_canonical` is inside a cache repo snapshot and both resolved targets are in that cache's blob stores.
 //   2. `external_data_path` stays strictly inside `model_dir_canonical` before resolving the leaf symlink.
@@ -557,7 +612,12 @@ static Status IsAllowedHuggingFaceCacheExternalData(const std::filesystem::path&
     return Status::OK();
   }
 
-  is_allowed = IsRegularFile(real_model_path) && IsRegularFile(target_data_canonical);
+  bool is_bound_to_repo_blob = false;
+  ORT_RETURN_IF_ERROR(IsHuggingFaceSnapshotFileBoundToRepoBlob(
+      model_dir_canonical, model_dir / external_data_path, target_data_canonical, is_bound_to_repo_blob));
+  is_allowed = is_bound_to_repo_blob &&
+               IsRegularFile(real_model_path) &&
+               IsRegularFile(target_data_canonical);
   return Status::OK();
 }
 #endif  // !defined(ORT_MINIMAL_BUILD)
@@ -719,7 +779,19 @@ Status ValidateExternalDataPath(const std::filesystem::path& model_path,
   std::filesystem::path real_model_dir_canonical;
   ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(real_model_dir, real_model_dir_canonical));
 
-  bool is_allowed = HasPathComponentPrefix(real_model_dir_canonical, external_data_canonical);
+  std::filesystem::path model_dir_canonical;
+  ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(model_dir, model_dir_canonical));
+
+  bool is_hugging_face_cache = false;
+#if !defined(ORT_MINIMAL_BUILD)
+  is_hugging_face_cache =
+      IsInHuggingFaceCacheBlobStores(model_dir_canonical, real_model_path, external_data_canonical);
+#endif
+
+  // Shared blob shards are not trustworthy as an ownership boundary: a model and another repository's data
+  // can reside in the same shard. Hugging Face cache access must be validated through Pass 3 instead.
+  bool is_allowed = !is_hugging_face_cache &&
+                    HasPathComponentPrefix(real_model_dir_canonical, external_data_canonical);
 
 #if !defined(ORT_MINIMAL_BUILD)
   // --- Pass 3: Hugging Face Hub cache with blobs in more than one folder ---
@@ -730,8 +802,6 @@ Status ValidateExternalDataPath(const std::filesystem::path& model_path,
   // path stays within the model directory (without escaping via ".." or intermediate directory symlinks) before
   // resolving the leaf file symlink, and that both resolved targets are regular files.
   if (!is_allowed) {
-    std::filesystem::path model_dir_canonical;
-    ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(model_dir, model_dir_canonical));
     ORT_RETURN_IF_ERROR(IsAllowedHuggingFaceCacheExternalData(
         model_dir, model_dir_canonical, real_model_path, external_data_path, external_data_canonical, is_allowed));
   }
@@ -770,7 +840,12 @@ Status ValidateExternalDataPath(const std::filesystem::path& model_path,
     ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(model_path, real_model_path));
     std::filesystem::path real_model_dir_canonical;
     ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(real_model_path.parent_path(), real_model_dir_canonical));
-    if (HasPathComponentPrefix(real_model_dir_canonical, opened_path)) {
+    bool in_hugging_face_cache = false;
+#if !defined(ORT_MINIMAL_BUILD)
+    in_hugging_face_cache =
+        IsInHuggingFaceCacheBlobStores(model_dir_canonical, real_model_path, opened_path);
+#endif
+    if (!in_hugging_face_cache && HasPathComponentPrefix(real_model_dir_canonical, opened_path)) {
       return Status::OK();
     }
 #if !defined(ORT_MINIMAL_BUILD)
