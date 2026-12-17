@@ -6,6 +6,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "core/common/path_string.h"
 #include "core/framework/data_types.h"
 #include "core/providers/cuda/shared_inc/device_memory_capacity.h"
 #include "core/session/onnxruntime_cxx_api.h"
@@ -28,6 +29,7 @@
 #include "test/autoep/test_autoep_utils.h"
 #include "test/util/include/api_asserts.h"
 #include "test/util/include/asserts.h"
+#include "test/util/include/temp_dir.h"
 
 extern std::unique_ptr<Ort::Env> ort_env;
 extern "C" void ortenv_setup();
@@ -528,7 +530,7 @@ TEST(OrtEpLibrary, LoadUnloadPluginLibraryCxxApi) {
   ASSERT_NE(metadata_library_path, nullptr) << "Expected library_path to be present in EP metadata.";
 
   // Verify the library path matches the registered path
-  std::filesystem::path metadata_path{metadata_library_path};
+  std::filesystem::path metadata_path{ToPathString(metadata_library_path)};
   ASSERT_EQ(std::filesystem::canonical(metadata_path), std::filesystem::canonical(library_path))
       << "Expected library_path in EP metadata to match the registered library path.";
 
@@ -611,6 +613,42 @@ TEST(OrtEpLibrary, FailedRegistrationLeavesEnvironmentUnchanged) {
 
   // The successful registration must still support a normal unregister lifecycle.
   EXPECT_EQ(ort_env->GetEpDevices().size(), initial_device_count);
+}
+
+TEST(OrtEpLibrary, RegisterPluginLibraryWithUnicodePath) {
+  namespace fs = std::filesystem;
+  TemporaryDirectory temp_dir(ORT_TSTR("test_register_ep_unicode"), false);
+  const std::string registration_name = "unicode_path_ep";
+
+  for (const auto& directory_name : {fs::path{u8"ep_ascii"}, fs::path{u8"ep_\u00e9"},
+                                     fs::path{u8"ep_\u6d4b\u8bd5"}, fs::path{u8"ep_\U0001f600"}}) {
+    const auto directory = fs::absolute(fs::path{temp_dir.Path()} / directory_name);
+    fs::create_directory(directory);
+    const auto library_path = directory / Utils::example_ep_info.library_path.filename();
+    fs::copy_file(Utils::example_ep_info.library_path, library_path);
+    const auto utf8_path = library_path.u8string();
+    const std::string expected_path(utf8_path.begin(), utf8_path.end());
+    SCOPED_TRACE(expected_path);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      ASSERT_ORTSTATUS_OK(Ort::GetApi().RegisterExecutionProviderLibrary(
+          *ort_env, registration_name.c_str(), library_path.c_str()));
+      auto unregister = gsl::finally([&]() {
+        Ort::Status status{Ort::GetApi().UnregisterExecutionProviderLibrary(*ort_env, registration_name.c_str())};
+        EXPECT_TRUE(status.IsOK()) << status.GetErrorMessage();
+      });
+
+      const auto devices = ort_env->GetEpDevices();
+      const auto device = std::find_if(devices.begin(), devices.end(), [&](const auto& ep_device) {
+        return ep_device.EpName() == registration_name;
+      });
+      ASSERT_NE(device, devices.end());
+      const char* metadata_path = device->EpMetadata().GetValue(kOrtEpDevice_EpMetadataKey_LibraryPath);
+      ASSERT_NE(metadata_path, nullptr);
+      EXPECT_EQ(metadata_path, expected_path);
+      EXPECT_EQ(fs::path{ToPathString(metadata_path)}, library_path);
+    }
+  }
 }
 
 // Test loading example_plugin_ep_virt_gpu and its associated OrtEpDevice/OrtHardwareDevice.
