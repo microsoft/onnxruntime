@@ -1112,7 +1112,7 @@ TEST(GroupQueryAttentionTest, QuerySeqlensNonDivisiblePackedQKV_CPU) {
   test_case.packed_qkv = true;
   test_case.nondivisible_packed_width = true;
   RunGQAQuerySeqlensTest<float>(GqaTargetEp::kCpu, test_case, OpTester::ExpectResult::kExpectFailure,
-                               "Packed QKV width must fit in int and be divisible by the packed head count.");
+                                "Packed QKV width must fit in int and be divisible by the packed head count.");
 }
 
 template <typename T>
