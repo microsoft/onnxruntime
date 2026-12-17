@@ -3103,6 +3103,75 @@ for out in outputs:
                         rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                         self.assertLess(rel_rms, 2e-2)
 
+    def test_cptc_moe_var_active_rows_graph_after_pinned_reclaim(self):
+        from test_gguf_packed_ops import _CudaDriverBuffer  # noqa: PLC0415
+
+        rng = np.random.default_rng(5161)
+        ne, hidden, inter, k = self.num_experts, self.hidden, self.inter, self.top_k
+        rates = [1, 2, 2.5, 3, 3.5, 4, 5, 6]
+        banks, dense = _make_cptc_var_banks(rng, hidden, inter, rates, rates)
+        cold_banks, cold_dense = _make_cptc_var_banks(rng, hidden, inter, rates, rates)
+        dtype = TensorProto.FLOAT16
+        model = _cptc_var_moe_model(ne, hidden, k, dtype, banks)
+        model.graph.node[2].name = "resident"
+        model.graph.initializer.extend(
+            onnx.numpy_helper.from_array(a, name) for name, a in zip(("G2", "U2", "D2"), cold_banks, strict=True)
+        )
+        cold_node = onnx.NodeProto()
+        cold_node.CopyFrom(model.graph.node[2])
+        cold_node.name = "cold"
+        cold_node.input[:] = ["Y", "R", "G2", "U2", "D2"]
+        cold_node.output[0] = "Y2"
+        model.graph.node.insert(3, cold_node)
+        model.graph.node[-1].input[0] = "Y2"
+
+        so = ort.SessionOptions()
+        so.add_session_config_entry("session.moe.offload.mode", "required")
+        so.add_session_config_entry("session.moe.offload.placement", "static")
+        so.add_session_config_entry("session.moe.offload.device_expert_bytes", str(16 << 20))
+        so.add_session_config_entry("session.moe.offload.node_overrides", "cold:max_resident_slots=0")
+        so.add_session_config_entry("session.moe.offload.async_max_tokens", "16")
+        # Two decode mailboxes fit, but the two prefill wave banks and both mailboxes do not.
+        so.add_session_config_entry("session.moe.offload.pinned_bytes", str(1 << 20))
+        sess = ort.InferenceSession(
+            model.SerializeToString(),
+            sess_options=so,
+            providers=[("CUDAExecutionProvider", {"enable_cuda_graph": "1"})],
+        )
+        eager = ort.RunOptions()
+        eager.add_run_config_entry("gpu_graph_id", "-1")
+        sess.run(None, {"X_f32": np.ones((32, hidden), np.float32), "R_f32": np.ones((32, ne), np.float32)}, eager)
+
+        rows = 4
+        x = rng.normal(0, 0.3, (rows, hidden)).astype(np.float32)
+        logits = rng.normal(0, 1, (rows, ne)).astype(np.float32)
+        device_id = sess.get_input_memory_infos()[0].device_id
+        x_dev, r_dev, y_dev, active = (
+            _CudaDriverBuffer(nbytes, device_id) for nbytes in (x.nbytes, logits.nbytes, x.nbytes, 8)
+        )
+        x_dev.copy_from_numpy(x)
+        r_dev.copy_from_numpy(logits)
+        active.copy_from_numpy(np.array([2], np.int64))
+        _CudaDriverBuffer.sync()
+        binding = sess.io_binding()
+        binding.bind_input("X_f32", "cuda", device_id, np.float32, x.shape, x_dev.data_ptr())
+        binding.bind_input("R_f32", "cuda", device_id, np.float32, logits.shape, r_dev.data_ptr())
+        binding.bind_output("Y_f32", "cuda", device_id, np.float32, x.shape, y_dev.data_ptr())
+        decode = ort.RunOptions()
+        decode.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(active.data_ptr()))
+        # The third run captures; the fourth replays, with a different active-row count.
+        for _ in range(3):
+            sess.run_with_iobinding(binding, decode)
+        active.copy_from_numpy(np.array([3], np.int64))
+        _CudaDriverBuffer.sync()
+        sess.run_with_iobinding(binding, decode)
+        _CudaDriverBuffer.sync()
+        got = y_dev.to_numpy_u8().view(np.float32).reshape(x.shape)[:3]
+        first = _cptc_moe_reference(x[:3], logits[:3], *dense, k, dtype)
+        ref = _cptc_moe_reference(first, logits[:3], *cold_dense, k, dtype)
+        rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+        self.assertLess(rel_rms, 3e-2)
+
     def test_cptc_moe_var_container_validation_errors(self):
         """Malformed kPackedTypeCptcInt8Var containers are rejected as constant initializers and as dynamic inputs."""
         rng = np.random.default_rng(5159)

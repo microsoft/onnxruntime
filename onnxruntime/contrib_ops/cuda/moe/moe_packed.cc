@@ -2454,9 +2454,6 @@ struct MoEPackedOffloadState {
   std::vector<uint8_t> var_expert_down_type;
   std::vector<uint8_t> var_expert_gate_bits;
   std::vector<uint8_t> var_expert_down_bits;
-  size_t var_max_gate_bytes{0};
-  size_t var_max_up_bytes{0};
-  size_t var_max_down_bytes{0};
   size_t var_max_slot_bytes{0};
   std::vector<size_t> var_slot_gate_off;
   std::vector<size_t> var_slot_up_off;
@@ -7591,6 +7588,7 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
       // via madvise(MADV_DONTNEED) on tail cold experts; in-memory initializers still reject caps below the cold complement.
       offload_capabilities_.supports_file_backed_bounded_host_cache = !gate_cptc_var && all_file_mapped;
       offload_capabilities_.supports_cuda_graph_capture = true;
+      offload_capabilities_.supports_peer_residency = !gate_cptc_var;
       offload_capabilities_.decode_kernel_skips_negative_slots = true;
       offload_capabilities_.source_bytes_per_expert = slot_bytes;
       offload_capabilities_.gpu_slot_bytes = slot_bytes;
@@ -7680,9 +7678,6 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
       st->var_expert_gate_bits[e] = meta.gate_entries[e].bits_code;
       st->var_expert_down_bits[e] = meta.down_entries[e].bits_code;
     }
-    st->var_max_gate_bytes = meta.max_gate_bytes;
-    st->var_max_up_bytes = meta.max_up_bytes;
-    st->var_max_down_bytes = meta.max_down_bytes;
     st->var_max_slot_bytes = meta.max_slot_bytes;
     st->gate_row_bytes = 0;
     st->up_row_bytes = 0;
@@ -8176,6 +8171,11 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
     // physical RAM allows, enabling zero-memcpy PCIe DMA during prefill & async promotion.
     bool allow_host_vmm = !plan.part_of_shared_weight_group && st->core_slots == st->resident_slots &&
                           st->evictable_host_experts.empty() && st->resident_slots < st->num_experts;
+    // Host VMM uses a fixed maximum stride for each projection even for variable-rate experts.
+    const size_t hvmm_slot_bytes = st->gate_exp_bytes + st->up_exp_bytes + st->down_exp_bytes;
+    const int32_t cold_cnt = st->num_experts - st->resident_slots;
+    const int32_t hvmm_slots = cold_cnt + 6;
+    const size_t hvmm_bytes = static_cast<size_t>(hvmm_slots) * hvmm_slot_bytes;
 #if defined(_WIN32)
     if (allow_host_vmm && GetEnvironmentVar("ORT_MOE_PACKED_ENABLE_HOST_VMM") != "1") {
       // On Windows, pinning a host complement larger than half of physical RAM starves mapped engrams, WDDM, and
@@ -8183,9 +8183,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
       const size_t est_layers = st->session_controller
                                     ? std::max<size_t>(1, st->session_controller->NumOffloadNodes())
                                     : size_t{1};
-      const size_t cold_cnt_est = static_cast<size_t>(st->num_experts - st->resident_slots);
-      const uint64_t est_total_hvmm =
-          static_cast<uint64_t>(cold_cnt_est + 6) * static_cast<uint64_t>(st->slot_bytes) * est_layers;
+      const uint64_t est_total_hvmm = static_cast<uint64_t>(hvmm_bytes) * est_layers;
       MEMORYSTATUSEX hvmm_ms{};
       hvmm_ms.dwLength = sizeof(hvmm_ms);
       if (GlobalMemoryStatusEx(&hvmm_ms) && est_total_hvmm > (hvmm_ms.ullTotalPhys / 2)) {
@@ -8194,19 +8192,13 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
     }
 #endif
     if (allow_host_vmm) {
-      const int32_t cold_cnt = st->num_experts - st->resident_slots;
-      const int32_t hvmm_slots = cold_cnt + 6;
-      const size_t hvmm_slot_g = st->is_var_cptc ? st->var_max_gate_bytes : st->gate_exp_bytes;
-      const size_t hvmm_slot_u = st->is_var_cptc ? st->var_max_up_bytes : st->up_exp_bytes;
-      const size_t hvmm_slot_d = st->is_var_cptc ? st->var_max_down_bytes : st->down_exp_bytes;
-      const size_t hvmm_bytes = static_cast<size_t>(hvmm_slots) * (hvmm_slot_g + hvmm_slot_u + hvmm_slot_d);
       if (uint8_t* hvmm_buf = HostVmmSlabPool::Instance().SubAlloc(GetDeviceId(), hvmm_bytes)) {
-        uint8_t* hvmm_up = hvmm_buf + static_cast<size_t>(hvmm_slots) * hvmm_slot_g;
-        uint8_t* hvmm_down = hvmm_up + static_cast<size_t>(hvmm_slots) * hvmm_slot_u;
+        uint8_t* hvmm_up = hvmm_buf + static_cast<size_t>(hvmm_slots) * st->gate_exp_bytes;
+        uint8_t* hvmm_down = hvmm_up + static_cast<size_t>(hvmm_slots) * st->up_exp_bytes;
         const auto slot_at = [&](size_t slot) {
-          return MoEPackedOffloadState::HostSlot{hvmm_buf + slot * hvmm_slot_g,
-                                                 hvmm_up + slot * hvmm_slot_u,
-                                                 hvmm_down + slot * hvmm_slot_d};
+          return MoEPackedOffloadState::HostSlot{hvmm_buf + slot * st->gate_exp_bytes,
+                                                 hvmm_up + slot * st->up_exp_bytes,
+                                                 hvmm_down + slot * st->down_exp_bytes};
         };
         st->host_slots.resize(st->num_experts);
         st->free_host_slots.reserve(hvmm_slots);
@@ -8382,9 +8374,6 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
     decode_ws_bytes += AlignUp256(static_cast<size_t>(kMoEPackedMaxDecodeRoutes) * st->hidden_size * sizeof(T));
     st->d_decode_ws = IAllocator::MakeUniquePtr<uint8_t>(alloc, decode_ws_bytes, false, nullptr);
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemset(st->d_decode_ws.get(), 0, decode_ws_bytes)));
-    // Pre-allocate decode pinned doorbell state outside any CUDA-graph stream capture.
-    ORT_RETURN_IF_ERROR(MoEPackedDoorbellService::Instance().EnsureDecodePinned(st.get(), policy.pinned_bytes));
-
     if (!st->peer_devices.empty() && st->peer_resident_slots > 0) {
       size_t peer_ws_bytes = 0;
       peer_ws_bytes += AlignUp256(sizeof(int));           // d_peer_last_seq
@@ -8415,6 +8404,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
       if (have_prev) static_cast<void>(cudaSetDevice(prev_dev));
     }
 
+    // Allocate before capture and after the peer workspaces, which the mapped doorbell setup queries.
     ORT_RETURN_IF_ERROR(st->TryAllocateDecodePinned(policy.pinned_bytes));
   }
 
@@ -8849,10 +8839,39 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
     };
 
     const int64_t* d_active_rows = onnxruntime::cuda::CapturedDecodeActiveRows(Stream(context));
+    const bool decode_shape = st.d_decode_ws != nullptr &&
+                              num_rows <= offload_policy_.async_max_tokens &&
+                              num_rows <= kMoEPackedMaxDecodeRows && num_rows * k_ <= kMoEPackedMaxDecodeRoutes &&
+                              hidden_size <= kMoEPackedMaxHiddenSize;
+    const auto ensure_decode_pinned = [&]() -> Status {
+      if (st.h_decode_pinned != nullptr) return Status::OK();
+      cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamIsCapturing(Stream(context), &capture)));
+      ORT_RETURN_IF(capture != cudaStreamCaptureStatusNone,
+                    "MoEPacked decode pinned buffers must be available before CUDA graph capture.");
+      {
+        auto& wave_staging = MoEPackedSharedPrefillWaveStaging::ForDevice(GetDeviceId());
+        std::lock_guard<std::mutex> wave_lk(wave_staging.mu);
+        ORT_RETURN_IF_ERROR(wave_staging.WaitForPreviousUse());
+        ORT_RETURN_IF_ERROR(wave_staging.WaitForBanks());
+        wave_staging.FreeBanks();
+        wave_staging.FreePinnedRouteBuffers();
+      }
+      return MoEPackedDoorbellService::Instance().EnsureDecodePinned(&st, offload_policy_.pinned_bytes);
+    };
     // Fast pure-GPU path (both decode AND chunked prefill!) whenever all experts of this physical layer are resident
     // and no active_rows cap is attached (the hybrid decode path below honors d_active_rows).
     const int32_t occ_slots = owner.ActiveOccupiedSlots();
     if (occ_slots >= st.num_experts && min_expert_weight <= 0.0f && d_active_rows == nullptr) {
+      // Prefill can release pinned decode state. Restore it during eager warm-up: the active-row
+      // variant of this fully resident layer will need it when the graph captures.
+      if (decode_shape && st.h_decode_pinned == nullptr && MoEPackedGraphCaptureMayBeEnabled(Info())) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamIsCapturing(Stream(context), &capture)));
+        if (capture == cudaStreamCaptureStatusNone) {
+          ORT_RETURN_IF_ERROR(ensure_decode_pinned());
+        }
+      }
       int64_t full_chunk_cap = std::min<int64_t>(num_rows, kMoEPackedMaxChunkRows);
       MoEPackedParams p{};
       fill_common_params(p);
@@ -8914,23 +8933,11 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
     }
 
     // 1. Decode path (num_rows <= min(async_max_tokens, 16), CUDA-graph-capturable)
-    if (st.d_decode_ws != nullptr &&
+    if (decode_shape &&
         (st.cpu_execution_enabled || occ_slots >= st.num_experts) &&
-        (occ_slots < st.num_experts || d_active_rows != nullptr) &&
-        num_rows <= offload_policy_.async_max_tokens &&
-        num_rows <= kMoEPackedMaxDecodeRows && num_rows * k_ <= kMoEPackedMaxDecodeRoutes &&
-        hidden_size <= kMoEPackedMaxHiddenSize) {
+        (occ_slots < st.num_experts || d_active_rows != nullptr)) {
       if (st.h_decode_pinned == nullptr) {
-        {
-          auto& wave_staging = MoEPackedSharedPrefillWaveStaging::ForDevice(GetDeviceId());
-          std::lock_guard<std::mutex> wave_lk(wave_staging.mu);
-          ORT_RETURN_IF_ERROR(wave_staging.WaitForPreviousUse());
-          ORT_RETURN_IF_ERROR(wave_staging.WaitForBanks());
-          wave_staging.FreeBanks();
-          wave_staging.FreePinnedRouteBuffers();
-        }
-        ORT_RETURN_IF_ERROR(
-            MoEPackedDoorbellService::Instance().EnsureDecodePinned(&st, offload_policy_.pinned_bytes));
+        ORT_RETURN_IF_ERROR(ensure_decode_pinned());
         ORT_RETURN_IF(st.h_decode_pinned == nullptr,
                       "MoEPacked persistent decode pinned buffer (", sizeof(MoEPackedDecodePinned),
                       " bytes) exceeds remaining session.moe.offload.pinned_bytes budget (",
